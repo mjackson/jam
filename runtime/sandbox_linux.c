@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "sandbox.h"
 
 #if defined(__linux__)

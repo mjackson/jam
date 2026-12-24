@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "zygote.h"
 
 #include "aot_abi.h"

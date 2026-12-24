@@ -119,7 +119,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # 5. Strict clang compile (-Werror) + compiled object `nm -u` unsafe-symbol audit.
 for f in "${HOST_C_FILES[@]}"; do
     obj="$TMP_DIR/$(basename "$f").o"
-    clang -c -std=c11 -DQUICKJS_NG_BUILD \
+    clang -c -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
         -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
         -Iruntime -isystem third_party/quickjs-ng \
         "$f" -o "$obj"
@@ -134,7 +134,7 @@ echo "check-c: strict clang -Werror + nm unsafe-symbol check passed (${#HOST_C_F
 # 6. Clang Static Analyzer (zero warnings).
 sa_failed=0
 for f in "${HOST_C_FILES[@]}"; do
-    out="$(clang --analyze -std=c11 -DQUICKJS_NG_BUILD \
+    out="$(clang --analyze -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
         -Iruntime -isystem third_party/quickjs-ng \
         -Xanalyzer -analyzer-output=text \
         "$f" -o "$TMP_DIR/sa.plist" 2>&1)"

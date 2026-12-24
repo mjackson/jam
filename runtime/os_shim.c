@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "os_shim.h"
 
 #include <arpa/inet.h>
