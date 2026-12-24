@@ -1,5 +1,6 @@
 #include "aot_abi.h"
 #include "qjs_adapter.h"
+#include "web_bridge.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -373,6 +374,17 @@ static void host_throw_timeout(JamRequestCtx *ctx) {
     ctx->res_status = 408;
 }
 
+static int32_t host_web_call(
+    JamArena *arena,
+    uint32_t op,
+    const uint8_t *in_ptr,
+    uint64_t in_len,
+    const uint8_t **out_ptr,
+    uint64_t *out_len
+) {
+    return jam_web_call_arena(arena, op, in_ptr, (size_t)in_len, out_ptr, out_len);
+}
+
 static const JamHostApi g_default_host_api = {
     .abi_version = JAM_AOT_ABI_VERSION,
     .reserved = 0,
@@ -394,6 +406,7 @@ static const JamHostApi g_default_host_api = {
     .qjs_box_str = jam_qjs_bridge_box_str,
     .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch,
     .throw_timeout = host_throw_timeout,
+    .web_call = host_web_call,
 };
 
 const JamHostApi *jam_host_api_default(void) {

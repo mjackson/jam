@@ -270,13 +270,13 @@ false HTTP `408`s while tight CPU loops still abort cleanly.
 
 ### Milestone 4B — Native Blood `URL`, Encoding, `JSON` & `Buffer`
 
-- [ ] **Standalone native Blood packages (zero QuickJS dependency):**
+- [x] **Standalone native Blood packages (zero QuickJS dependency):**
   - WHATWG `URL` & `URLSearchParams`.
   - WHATWG `TextEncoder` & `TextDecoder` (UTF-8, `fatal`, `ignoreBOM`,
     streaming decoder state) plus `atob` / `btoa`.
   - `JSON` (`parse` / `stringify`) backed by Blood's `std.json`.
   - Minimal Node `Buffer` (UTF-8 / Base64 / Hex encode/decode, slicing, concat).
-- [ ] **Thin dual-binding layer in `jam` (`src/worker/`, `runtime/aot_abi.*`, `runtime/qjs_adapter.c`):**
+- [x] **Thin dual-binding layer in `jam` (`src/worker/`, `runtime/aot_abi.*`, `runtime/qjs_adapter.c`):**
   - Expose native Blood implementations via `JamHostApi` (reverse-FFI / C-ABI
     function pointers) for pure-AOT workers and via thin QuickJS-NG
     `globalThis` wrappers for hybrid workers.

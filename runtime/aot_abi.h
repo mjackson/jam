@@ -113,6 +113,13 @@ struct JamHostApi {
     int32_t (*qjs_dispatch_fallback_fetch)(JamRequestCtx *ctx); /* field 18 */
     /* Milestone 3: Catch-proof preemption timeout abort */
     void (*throw_timeout)(JamRequestCtx *ctx);                  /* field 19 */
+    /* Milestone 4B+: Native Blood Web Standards (zero-QuickJS pure-AOT binding) */
+    int32_t (*web_call)(                                        /* field 20 */
+        JamArena *arena,
+        uint32_t op,
+        const uint8_t *in_ptr, uint64_t in_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */

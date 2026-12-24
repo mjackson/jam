@@ -79,6 +79,23 @@ uint64_t jam_qjs_memory_used(JamQjsRuntime *rt);
 int32_t jam_qjs_smoke_eval_i64(const uint8_t *code, size_t code_len, int64_t *out_value);
 int32_t jam_qjs_stress_handles(uint32_t iterations);
 
+/* Test-only WPT local fixture loader (never installed in worker contexts). */
+int32_t jam_qjs_install_wpt_loader(
+    JamQjsContext *ctx,
+    const uint8_t *wpt_root,
+    size_t root_len,
+    const uint8_t *test_dir,
+    size_t dir_len
+);
+int32_t jam_qjs_wpt_read_file(
+    const uint8_t *path,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t jam_qjs_pump_wpt_events(JamQjsContext *ctx, uint32_t max_timer_steps);
+
 #ifdef __cplusplus
 }
 #endif

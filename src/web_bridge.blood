@@ -1,0 +1,297 @@
+namespace jam
+
+// Dual-binding C-ABI bridge registering the native Blood Web Standards dispatcher
+// into `runtime/web_bridge.c` once at startup (CoW-clean before zygote fork).
+
+extern service JamWebBridgeApi {
+    fn register_dispatch(
+        cb: fn(u32, [u8], mut [u8], mut [u64]) -> i32,
+    ) = "jam_web_register_dispatch";
+    fn is_registered() -> i32 = "jam_web_is_registered";
+}
+
+priv const OP_URL_PARSE: u32 = 1
+priv const OP_URL_SET: u32 = 2
+priv const OP_URL_CAN_PARSE: u32 = 3
+priv const OP_URLSP_PARSE: u32 = 4
+priv const OP_URLSP_SERIALIZE: u32 = 5
+priv const OP_URLSP_SORT: u32 = 6
+priv const OP_TEXT_ENCODE: u32 = 10
+priv const OP_TEXT_ENCODE_INTO: u32 = 11
+priv const OP_TEXT_DECODER_INIT: u32 = 12
+priv const OP_TEXT_DECODE: u32 = 13
+priv const OP_BTOA: u32 = 14
+priv const OP_ATOB: u32 = 15
+priv const OP_JSON_CANONICALIZE: u32 = 20
+priv const OP_BUF_ENCODE: u32 = 21
+priv const OP_BUF_DECODE: u32 = 22
+
+priv const RC_OK: i32 = 0
+priv const RC_BUF_TOO_SMALL: i32 = -2
+priv const RC_TYPE_ERROR: i32 = -3
+priv const RC_RANGE_ERROR: i32 = -4
+priv const RC_INVALID_CHAR: i32 = -5
+priv const RC_SYNTAX_ERROR: i32 = -6
+priv const RC_OPERATION: i32 = -8
+
+priv fn br_u32(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1].to_u32() << 8)
+        | (bs[off + 2].to_u32() << 16)
+        | (bs[off + 3].to_u32() << 24)
+}
+
+priv fn br_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn br_push_str(mut out: Vec<u8>, s: str) {
+    let sb: [u8] = s
+    br_push_u32(mut out, sb.len().to_u32())
+    for i in 0..sb.len() { out.push(sb[i]) }
+}
+
+priv fn br_slice_str(bs: [u8], off: u64, len: u64) -> Option<str> {
+    if off + len > bs.len() { return .None }
+    let tmp: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { tmp.push(bs[off + i]) }
+    try { .Some(std.text.from_utf8(tmp)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn br_pack_url(p: WebUrlParts) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.href.len() * 2 + 64)
+    br_push_str(mut out, p.href)
+    br_push_str(mut out, p.origin)
+    br_push_str(mut out, p.protocol)
+    br_push_str(mut out, p.username)
+    br_push_str(mut out, p.password)
+    br_push_str(mut out, p.host)
+    br_push_str(mut out, p.hostname)
+    br_push_str(mut out, p.port)
+    br_push_str(mut out, p.pathname)
+    br_push_str(mut out, p.search)
+    br_push_str(mut out, p.hash)
+    move out
+}
+
+priv fn br_unpack_pairs(inp: [u8]) -> Option<Vec<QueryPair>> {
+    if inp.len() < 4 { return .None }
+    let count = br_u32(inp, 0).to_u64()
+    let off: u64 = 4
+    let pairs: Vec<QueryPair> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if off + 4 > inp.len() { return .None }
+        let klen = br_u32(inp, off).to_u64()
+        off += 4
+        let k = br_slice_str(inp, off, klen) ?? { return .None }
+        off += klen
+        if off + 4 > inp.len() { return .None }
+        let vlen = br_u32(inp, off).to_u64()
+        off += 4
+        let v = br_slice_str(inp, off, vlen) ?? { return .None }
+        off += vlen
+        pairs.push(QueryPair { key: move k, value: move v })
+    }
+    .Some(move pairs)
+}
+
+priv fn br_pack_pairs(pairs: [QueryPair]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pairs.len() * 16 + 4)
+    br_push_u32(mut out, pairs.len().to_u32())
+    for i in 0..pairs.len() {
+        br_push_str(mut out, pairs[i].key)
+        br_push_str(mut out, pairs[i].value)
+    }
+    move out
+}
+
+priv fn br_copy_out(res: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    if out_len.len() > 0 {
+        out_len[0] = res.len()
+    }
+    if res.len() > out.len() {
+        return RC_BUF_TOO_SMALL
+    }
+    for i in 0..res.len() {
+        out[i] = res[i]
+    }
+    RC_OK
+}
+
+priv fn jam_web_dispatch_impl(
+    op: u32,
+    inp: [u8],
+    mut out: [u8],
+    mut out_len: [u64],
+) -> i32 {
+    if op == OP_URL_PARSE || op == OP_URL_CAN_PARSE {
+        if inp.len() < 5 { return RC_TYPE_ERROR }
+        let has_base = inp[0] != 0u8
+        let in_len = br_u32(inp, 1).to_u64()
+        let off: u64 = 5
+        let url_str = br_slice_str(inp, off, in_len) ?? { return RC_TYPE_ERROR }
+        off += in_len
+        let base_opt: Option<str> = if has_base {
+            if off + 4 > inp.len() { return RC_TYPE_ERROR }
+            let blen = br_u32(inp, off).to_u64()
+            off += 4
+            let bstr = br_slice_str(inp, off, blen) ?? { return RC_TYPE_ERROR }
+            .Some(move bstr)
+        } else {
+            .None
+        }
+        if op == OP_URL_CAN_PARSE {
+            let ok = web_url_can_parse(url_str, base_opt)
+            let res: [u8; 1] = [if ok { 1u8 } else { 0u8 }]
+            return br_copy_out(res, mut out, mut out_len)
+        }
+        let parsed = web_url_parse(url_str, base_opt) ?? { return RC_TYPE_ERROR }
+        let packed = br_pack_url(parsed)
+        return br_copy_out(packed, mut out, mut out_len)
+    }
+
+    if op == OP_URL_SET {
+        if inp.len() < 9 { return RC_TYPE_ERROR }
+        let field_id = inp[0]
+        let hlen = br_u32(inp, 1).to_u64()
+        let off: u64 = 5
+        let href = br_slice_str(inp, off, hlen) ?? { return RC_TYPE_ERROR }
+        off += hlen
+        if off + 4 > inp.len() { return RC_TYPE_ERROR }
+        let vlen = br_u32(inp, off).to_u64()
+        off += 4
+        let val = br_slice_str(inp, off, vlen) ?? { return RC_TYPE_ERROR }
+        let updated = web_url_set_field(field_id, href, val) ?? { return RC_TYPE_ERROR }
+        let packed = br_pack_url(updated)
+        return br_copy_out(packed, mut out, mut out_len)
+    }
+
+    if op == OP_URLSP_PARSE {
+        let pairs = web_urlsp_parse(inp)
+        let packed = br_pack_pairs(pairs)
+        return br_copy_out(packed, mut out, mut out_len)
+    }
+
+    if op == OP_URLSP_SERIALIZE {
+        let pairs = br_unpack_pairs(inp) ?? { return RC_TYPE_ERROR }
+        let serialized = web_urlsp_serialize(pairs)
+        let sb: [u8] = serialized
+        return br_copy_out(sb, mut out, mut out_len)
+    }
+
+    if op == OP_URLSP_SORT {
+        let pairs = br_unpack_pairs(inp) ?? { return RC_TYPE_ERROR }
+        let sorted = web_urlsp_sort(pairs)
+        let packed = br_pack_pairs(sorted)
+        return br_copy_out(packed, mut out, mut out_len)
+    }
+
+    if op == OP_TEXT_ENCODE {
+        let encoded = web_text_encode_utf16(inp)
+        return br_copy_out(encoded, mut out, mut out_len)
+    }
+
+    if op == OP_TEXT_ENCODE_INTO {
+        if inp.len() < 4 { return RC_TYPE_ERROR }
+        let max_out = br_u32(inp, 0)
+        let sub: Vec<u8> = Vec.with_capacity(inp.len() - 4)
+        for i in 4..inp.len() { sub.push(inp[i]) }
+        let er = web_text_encode_into_utf16(sub, max_out)
+        let res: Vec<u8> = Vec.with_capacity(8 + er.bytes.len())
+        br_push_u32(mut res, er.read_units)
+        br_push_u32(mut res, er.written_bytes)
+        for i in 0..er.bytes.len() { res.push(er.bytes[i]) }
+        return br_copy_out(res, mut out, mut out_len)
+    }
+
+    if op == OP_TEXT_DECODER_INIT {
+        if inp.len() < 2 { return RC_RANGE_ERROR }
+        let fatal = inp[0] != 0u8
+        let ignore_bom = inp[1] != 0u8
+        let lbl: Vec<u8> = Vec.with_capacity(inp.len() - 2)
+        for i in 2..inp.len() { lbl.push(inp[i]) }
+        let resolved = web_resolve_encoding_label(lbl) ?? { return RC_RANGE_ERROR }
+        let st = web_decoder_state_new(resolved.enc_id, TextDecoderOptions { fatal, ignore_bom })
+        let res: Vec<u8> = Vec.with_capacity(32 + resolved.canonical_name.len())
+        res.push(resolved.enc_id)
+        br_push_str(mut res, resolved.canonical_name)
+        web_decoder_state_pack(st, mut res)
+        return br_copy_out(res, mut out, mut out_len)
+    }
+
+    if op == OP_TEXT_DECODE {
+        if inp.len() < 17 { return RC_TYPE_ERROR }
+        let st_raw: [u8; 16] = [
+            inp[0], inp[1], inp[2], inp[3], inp[4], inp[5], inp[6], inp[7],
+            inp[8], inp[9], inp[10], inp[11], inp[12], inp[13], inp[14], inp[15],
+        ]
+        let st = web_decoder_state_unpack(st_raw)
+        let stream = inp[16] != 0u8
+        let data: Vec<u8> = Vec.with_capacity(inp.len() - 17)
+        for i in 17..inp.len() { data.push(inp[i]) }
+        let decoded: Vec<u8> = Vec.with_capacity(data.len())
+        let ok = web_text_decode_chunk(mut st, data, stream, mut decoded)
+        if !ok {
+            return RC_TYPE_ERROR
+        }
+        let res: Vec<u8> = Vec.with_capacity(16 + decoded.len())
+        web_decoder_state_pack(st, mut res)
+        for i in 0..decoded.len() { res.push(decoded[i]) }
+        return br_copy_out(res, mut out, mut out_len)
+    }
+
+    if op == OP_BTOA {
+        let encoded = web_btoa_utf16(inp) ?? { return RC_INVALID_CHAR }
+        return br_copy_out(encoded, mut out, mut out_len)
+    }
+
+    if op == OP_ATOB {
+        let decoded = web_atob_utf16(inp) ?? { return RC_INVALID_CHAR }
+        return br_copy_out(decoded, mut out, mut out_len)
+    }
+
+    if op == OP_JSON_CANONICALIZE {
+        let canon = web_json_canonicalize(inp) ?? { return RC_SYNTAX_ERROR }
+        let cb: [u8] = canon
+        return br_copy_out(cb, mut out, mut out_len)
+    }
+
+    if op == OP_BUF_ENCODE {
+        if inp.len() < 1 { return RC_TYPE_ERROR }
+        let enc_id = inp[0]
+        let raw: Vec<u8> = Vec.with_capacity(inp.len() - 1)
+        for i in 1..inp.len() { raw.push(inp[i]) }
+        let encoded = web_buf_encode(enc_id, raw)
+        return br_copy_out(encoded, mut out, mut out_len)
+    }
+
+    if op == OP_BUF_DECODE {
+        if inp.len() < 1 { return RC_TYPE_ERROR }
+        let enc_id = inp[0]
+        let raw: Vec<u8> = Vec.with_capacity(inp.len() - 1)
+        for i in 1..inp.len() { raw.push(inp[i]) }
+        let decoded = web_buf_decode(enc_id, raw)
+        return br_copy_out(decoded, mut out, mut out_len)
+    }
+
+    RC_OPERATION
+}
+
+/// Registers the native Blood Web Standards dispatcher with the C runtime (idempotent & CoW-safe).
+pub fn init_web_standards() needs { JamWebBridgeApi } {
+    if JamWebBridgeApi.is_registered() == 0 {
+        JamWebBridgeApi.register_dispatch(jam_web_dispatch_cb)
+    }
+}
+
+priv fn jam_web_dispatch_cb(
+    op: u32,
+    inp: [u8],
+    mut out: [u8],
+    mut out_len: [u64],
+) -> i32 {
+    jam_web_dispatch_impl(op, inp, mut out, mut out_len)
+}

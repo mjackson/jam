@@ -1,8 +1,11 @@
 #include "qjs_adapter.h"
 
+#include "cutils.h"
 #include "quickjs.h"
+#include "web_qjs.h"
 #include "zygote.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +13,9 @@
 
 struct JamQjsRuntime {
     JSRuntime *rt;
+    size_t mem_limit_bytes;
+    size_t mem_used_bytes;
+    int32_t oom_hit;
 };
 
 typedef struct JamTrackedHandle {
@@ -41,6 +47,7 @@ typedef struct JamQjsTimer {
 } JamQjsTimer;
 
 struct JamQjsContext {
+    JamQjsRuntime *rt_wrap;
     JSRuntime *rt;
     JSContext *ctx;
     JamRequestCtx *active_req;
@@ -148,28 +155,133 @@ uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx) {
     return ctx ? (uint64_t)ctx->req_handle_active : 0;
 }
 
+static void *jam_qjs_mf_malloc(void *opaque, size_t size) {
+    JamQjsRuntime *w = (JamQjsRuntime *)opaque;
+    if (size == 0) {
+        return NULL;
+    }
+    if (w && w->mem_limit_bytes > 0 &&
+        (size > w->mem_limit_bytes || w->mem_used_bytes > w->mem_limit_bytes - size)) {
+        w->oom_hit = 1;
+        return NULL;
+    }
+    void *p = malloc(size);
+    if (!p) {
+        if (w) {
+            w->oom_hit = 1;
+        }
+        return NULL;
+    }
+    if (w) {
+        w->mem_used_bytes += js__malloc_usable_size(p);
+    }
+    return p;
+}
+
+static void *jam_qjs_mf_calloc(void *opaque, size_t count, size_t size) {
+    JamQjsRuntime *w = (JamQjsRuntime *)opaque;
+    if (count == 0 || size == 0) {
+        return NULL;
+    }
+    if (count > SIZE_MAX / size) {
+        if (w) {
+            w->oom_hit = 1;
+        }
+        return NULL;
+    }
+    size_t total = count * size;
+    if (w && w->mem_limit_bytes > 0 &&
+        (total > w->mem_limit_bytes || w->mem_used_bytes > w->mem_limit_bytes - total)) {
+        w->oom_hit = 1;
+        return NULL;
+    }
+    void *p = calloc(count, size);
+    if (!p) {
+        if (w) {
+            w->oom_hit = 1;
+        }
+        return NULL;
+    }
+    if (w) {
+        w->mem_used_bytes += js__malloc_usable_size(p);
+    }
+    return p;
+}
+
+static void jam_qjs_mf_free(void *opaque, void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    JamQjsRuntime *w = (JamQjsRuntime *)opaque;
+    if (w) {
+        size_t sz = js__malloc_usable_size(ptr);
+        w->mem_used_bytes = w->mem_used_bytes >= sz ? (w->mem_used_bytes - sz) : 0;
+    }
+    free(ptr);
+}
+
+static void *jam_qjs_mf_realloc(void *opaque, void *ptr, size_t size) {
+    if (!ptr) {
+        return jam_qjs_mf_malloc(opaque, size);
+    }
+    if (size == 0) {
+        jam_qjs_mf_free(opaque, ptr);
+        return NULL;
+    }
+    JamQjsRuntime *w = (JamQjsRuntime *)opaque;
+    size_t old_sz = js__malloc_usable_size(ptr);
+    if (w && w->mem_limit_bytes > 0 && size > old_sz) {
+        size_t delta = size - old_sz;
+        if (delta > w->mem_limit_bytes || w->mem_used_bytes > w->mem_limit_bytes - delta) {
+            w->oom_hit = 1;
+            return NULL;
+        }
+    }
+    void *np = realloc(ptr, size);
+    if (!np) {
+        if (w) {
+            w->oom_hit = 1;
+        }
+        return NULL;
+    }
+    if (w) {
+        size_t new_sz = js__malloc_usable_size(np);
+        w->mem_used_bytes = w->mem_used_bytes >= old_sz ? (w->mem_used_bytes - old_sz) : 0;
+        w->mem_used_bytes += new_sz;
+    }
+    return np;
+}
+
+static const JSMallocFunctions g_jam_qjs_mf = {
+    .js_calloc = jam_qjs_mf_calloc,
+    .js_malloc = jam_qjs_mf_malloc,
+    .js_free = jam_qjs_mf_free,
+    .js_realloc = jam_qjs_mf_realloc,
+    .js_malloc_usable_size = js__malloc_usable_size,
+};
+
 JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes) {
-    JSRuntime *rt = JS_NewRuntime();
-    if (!rt) {
-        return NULL;
-    }
-    if (memory_limit_bytes > 0) {
-        JS_SetMemoryLimit(rt, (size_t)memory_limit_bytes);
-    }
-    JS_SetGCThreshold(rt, 256u * 1024u);
-    JS_SetMaxStackSize(rt, 1024 * 1024);
-    JamQjsRuntime *wrap = (JamQjsRuntime *)malloc(sizeof(JamQjsRuntime));
+    JamQjsRuntime *wrap = (JamQjsRuntime *)calloc(1, sizeof(JamQjsRuntime));
     if (!wrap) {
-        JS_FreeRuntime(rt);
         return NULL;
     }
+    wrap->mem_limit_bytes = (size_t)memory_limit_bytes;
+    JSRuntime *rt = JS_NewRuntime2(&g_jam_qjs_mf, wrap);
+    if (!rt) {
+        free(wrap);
+        return NULL;
+    }
+    JS_SetMemoryLimit(rt, 0);
+    JS_SetGCThreshold(rt, 256u * 1024u);
+    JS_SetMaxStackSize(rt, 4 * 1024 * 1024);
     wrap->rt = rt;
     return wrap;
 }
 
 void jam_qjs_set_memory_limit(JamQjsRuntime *rt, uint64_t memory_limit_bytes) {
     if (rt && rt->rt && memory_limit_bytes > 0) {
-        JS_SetMemoryLimit(rt->rt, (size_t)memory_limit_bytes);
+        rt->mem_limit_bytes = (size_t)memory_limit_bytes;
+        rt->oom_hit = 0;
     }
 }
 
@@ -361,6 +473,7 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
         JS_FreeContext(ctx);
         return NULL;
     }
+    wrap->rt_wrap = rt;
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
     JS_SetContextOpaque(ctx, wrap);
@@ -378,6 +491,7 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     } else {
         JS_FreeValue(ctx, shim);
     }
+    (void)jam_qjs_install_web_globals(ctx);
     return wrap;
 }
 
@@ -656,13 +770,37 @@ void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, con
 }
 
 static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
+    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
+    JamQjsRuntime *rt_wrap = qctx ? qctx->rt_wrap : NULL;
     JSValue exc = JS_GetException(js_ctx);
-    const char *msg = JS_ToCString(js_ctx, exc);
-    if (!msg && JS_HasException(js_ctx)) {
+    int is_oom = JS_IsUninitialized(exc) ? 1 : 0;
+    if (!is_oom && rt_wrap && rt_wrap->oom_hit && (JS_IsNull(exc) || JS_IsUncatchableError(exc))) {
+        is_oom = 1;
+    }
+    const char *msg = is_oom ? NULL : JS_ToCString(js_ctx, exc);
+    if (!msg && !is_oom && JS_HasException(js_ctx)) {
         JSValue sec = JS_GetException(js_ctx);
+        if (JS_IsUninitialized(sec) || (rt_wrap && rt_wrap->oom_hit)) {
+            is_oom = 1;
+        } else {
+            const char *smsg = JS_ToCString(js_ctx, sec);
+            if (!smsg && JS_HasException(js_ctx)) {
+                JSValue sec2 = JS_GetException(js_ctx);
+                JS_FreeValue(js_ctx, sec2);
+                is_oom = 1;
+            } else if (smsg && strstr(smsg, "out of memory") != NULL) {
+                is_oom = 1;
+            }
+            if (smsg) {
+                JS_FreeCString(js_ctx, smsg);
+            }
+        }
         JS_FreeValue(js_ctx, sec);
     }
-    JSValue stack_val = JS_GetPropertyStr(js_ctx, exc, "stack");
+    if (rt_wrap) {
+        rt_wrap->oom_hit = 0;
+    }
+    JSValue stack_val = is_oom ? JS_UNDEFINED : JS_GetPropertyStr(js_ctx, exc, "stack");
     if (JS_IsException(stack_val)) {
         JSValue sec = JS_GetException(js_ctx);
         JS_FreeValue(js_ctx, sec);
@@ -675,7 +813,9 @@ static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
     }
 
     int is_timeout = (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0)));
-    int is_oom = (msg && strstr(msg, "out of memory") != NULL);
+    if (!is_oom && msg && strstr(msg, "out of memory") != NULL) {
+        is_oom = 1;
+    }
 
     if (is_timeout && req->api && req->api->throw_timeout) {
         req->api->throw_timeout(req);
@@ -808,12 +948,24 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 
 static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSValue res, int rejected) {
     if (rejected) {
-        const char *msg = JS_ToCString(js_ctx, res);
-        if (!msg && JS_HasException(js_ctx)) {
+        JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
+        JamQjsRuntime *rt_wrap = qctx ? qctx->rt_wrap : NULL;
+        int is_oom = JS_IsUninitialized(res) ? 1 : 0;
+        if (!is_oom && rt_wrap && rt_wrap->oom_hit && (JS_IsNull(res) || JS_IsUncatchableError(res))) {
+            is_oom = 1;
+        }
+        const char *msg = is_oom ? NULL : JS_ToCString(js_ctx, res);
+        if (!msg && !is_oom && JS_HasException(js_ctx)) {
             JSValue exc = JS_GetException(js_ctx);
+            if (JS_IsUninitialized(exc) || (rt_wrap && rt_wrap->oom_hit)) {
+                is_oom = 1;
+            }
             JS_FreeValue(js_ctx, exc);
         }
-        JSValue st = JS_GetPropertyStr(js_ctx, res, "stack");
+        if (rt_wrap) {
+            rt_wrap->oom_hit = 0;
+        }
+        JSValue st = is_oom ? JS_UNDEFINED : JS_GetPropertyStr(js_ctx, res, "stack");
         if (JS_IsException(st)) {
             JSValue exc = JS_GetException(js_ctx);
             JS_FreeValue(js_ctx, exc);
@@ -824,7 +976,23 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
             JSValue exc = JS_GetException(js_ctx);
             JS_FreeValue(js_ctx, exc);
         }
-        jam_qjs_format_merged_stack(req, msg ? msg : "Unhandled Promise rejection", st_s);
+        if (!is_oom && msg && strstr(msg, "out of memory") != NULL) {
+            is_oom = 1;
+        }
+        if (is_oom && req) {
+            static const char kOomMsg[] = "JamMemoryLimitError: QuickJS heap limit exceeded";
+            jam_qjs_format_merged_stack(req, kOomMsg, st_s);
+            if (!req->res_ready) {
+                req->res_body_ptr = (const uint8_t *)kOomMsg;
+                req->res_body_len = sizeof(kOomMsg) - 1;
+                req->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+                req->res_ct_len = 25;
+                req->res_ready = 1;
+            }
+            req->res_status = 507;
+        } else {
+            jam_qjs_format_merged_stack(req, msg ? msg : "Unhandled Promise rejection", st_s);
+        }
         if (st_s) {
             JS_FreeCString(js_ctx, st_s);
         }
@@ -945,6 +1113,9 @@ static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req) {
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     if (!req || !req->qjs_ctx) {
         return -1;
+    }
+    if (req->qjs_ctx->rt_wrap) {
+        req->qjs_ctx->rt_wrap->oom_hit = 0;
     }
     JS_UpdateStackTop(req->qjs_ctx->rt);
     JSContext *js_ctx = req->qjs_ctx->ctx;
@@ -1215,6 +1386,7 @@ int32_t jam_qjs_eval_f64(
     memcpy(buf, code, code_len);
     buf[code_len] = '\0';
 
+    JS_UpdateStackTop(ctx->rt);
     JSValue val = JS_Eval(ctx->ctx, buf, code_len, "<jam>", JS_EVAL_TYPE_GLOBAL);
     free(buf);
     if (JS_IsException(val)) {
@@ -1252,10 +1424,27 @@ int32_t jam_qjs_eval_utf8(
     memcpy(buf, code, code_len);
     buf[code_len] = '\0';
 
+    JS_UpdateStackTop(ctx->rt);
     JSValue val = JS_Eval(ctx->ctx, buf, code_len, "<jam>", JS_EVAL_TYPE_GLOBAL);
     free(buf);
     if (JS_IsException(val)) {
         JSValue exc = JS_GetException(ctx->ctx);
+        size_t elen = 0;
+        const char *estr = JS_ToCStringLen(ctx->ctx, &elen, exc);
+        if (estr) {
+            size_t take = elen < out_cap ? elen : out_cap;
+            if (take > 0) {
+                memcpy(out_buf, estr, take);
+            }
+            *out_len = take;
+            JS_FreeCString(ctx->ctx, estr);
+        } else {
+            if (JS_HasException(ctx->ctx)) {
+                JSValue sec = JS_GetException(ctx->ctx);
+                JS_FreeValue(ctx->ctx, sec);
+            }
+            *out_len = 0;
+        }
         JS_FreeValue(ctx->ctx, exc);
         return -3;
     }
@@ -1401,4 +1590,183 @@ fail:
     jam_qjs_context_free(qctx);
     jam_qjs_runtime_free(rt);
     return -10;
+}
+
+/* ---- WPT local fixture loader (test-harness only) ---- */
+
+static JSValue qjs_wpt_read_file_fn(
+    JSContext *ctx,
+    JSValueConst this_val,
+    int argc,
+    JSValueConst *argv,
+    int magic,
+    JSValue *func_data
+) {
+    (void)this_val;
+    (void)magic;
+    if (argc < 1) {
+        return JS_NULL;
+    }
+    const char *rel = JS_ToCString(ctx, argv[0]);
+    if (!rel) {
+        return JS_EXCEPTION;
+    }
+    /* Strip query string or fragment if present in fetch() URL. */
+    char clean[1024];
+    size_t rlen = strlen(rel);
+    size_t clen = 0;
+    while (clen < rlen && clen + 1 < sizeof(clean) && rel[clen] != '?' && rel[clen] != '#') {
+        clean[clen] = rel[clen];
+        clen++;
+    }
+    clean[clen] = '\0';
+    JS_FreeCString(ctx, rel);
+
+    const char *root = JS_ToCString(ctx, func_data[0]);
+    const char *tdir = JS_ToCString(ctx, func_data[1]);
+    if (!root || !tdir) {
+        if (root) JS_FreeCString(ctx, root);
+        if (tdir) JS_FreeCString(ctx, tdir);
+        return JS_NULL;
+    }
+    char full[2048];
+    int n = 0;
+    if (clean[0] == '/') {
+        n = snprintf(full, sizeof(full), "%s%s", root, clean);
+    } else {
+        n = snprintf(full, sizeof(full), "%s/%s", tdir, clean);
+    }
+    char resolved_root[PATH_MAX];
+    char resolved_full[PATH_MAX];
+    int ok_path = 0;
+    if (n > 0 && (size_t)n < sizeof(full) &&
+        realpath(root, resolved_root) != NULL &&
+        realpath(full, resolved_full) != NULL) {
+        size_t rrlen = strlen(resolved_root);
+        if (strncmp(resolved_full, resolved_root, rrlen) == 0 &&
+            (resolved_full[rrlen] == '/' || resolved_full[rrlen] == '\0')) {
+            ok_path = 1;
+        }
+    }
+    JS_FreeCString(ctx, root);
+    JS_FreeCString(ctx, tdir);
+    if (!ok_path) {
+        return JS_NULL;
+    }
+    FILE *fp = fopen(resolved_full, "rb");
+    if (!fp) {
+        return JS_NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return JS_NULL;
+    }
+    long fsz = ftell(fp);
+    if (fsz < 0 || fsz > 16L * 1024L * 1024L) {
+        fclose(fp);
+        return JS_NULL;
+    }
+    rewind(fp);
+    uint8_t *data = (uint8_t *)malloc((size_t)fsz + 1u);
+    if (!data) {
+        fclose(fp);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    size_t rd = fsz > 0 ? fread(data, 1, (size_t)fsz, fp) : 0;
+    fclose(fp);
+    data[rd] = '\0';
+    JSValue out = JS_NewUint8ArrayCopy(ctx, data, rd);
+    free(data);
+    return out;
+}
+
+int32_t jam_qjs_install_wpt_loader(
+    JamQjsContext *ctx,
+    const uint8_t *wpt_root,
+    size_t root_len,
+    const uint8_t *test_dir,
+    size_t dir_len
+) {
+    if (!ctx || !ctx->ctx || !wpt_root || !test_dir) {
+        return -1;
+    }
+    JS_UpdateStackTop(ctx->rt);
+    JSValue fdata[2];
+    fdata[0] = JS_NewStringLen(ctx->ctx, (const char *)wpt_root, root_len);
+    fdata[1] = JS_NewStringLen(ctx->ctx, (const char *)test_dir, dir_len);
+    JSValue fn = JS_NewCFunctionData(ctx->ctx, qjs_wpt_read_file_fn, 1, 0, 2, fdata);
+    JS_FreeValue(ctx->ctx, fdata[0]);
+    JS_FreeValue(ctx->ctx, fdata[1]);
+    if (JS_IsException(fn)) {
+        JSValue exc = JS_GetException(ctx->ctx);
+        JS_FreeValue(ctx->ctx, exc);
+        return -2;
+    }
+    JSValue global = JS_GetGlobalObject(ctx->ctx);
+    JS_SetPropertyStr(ctx->ctx, global, "__wptReadFileBytes", fn);
+    JS_FreeValue(ctx->ctx, global);
+    return 0;
+}
+
+int32_t jam_qjs_wpt_read_file(
+    const uint8_t *path,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (!path || path_len == 0 || !out_len || path_len >= 1024) {
+        return -1;
+    }
+    char full[1024];
+    memcpy(full, path, path_len);
+    full[path_len] = '\0';
+    if (strstr(full, "..") != NULL) {
+        return -2;
+    }
+    FILE *fp = fopen(full, "rb");
+    if (!fp) {
+        return -3;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -4;
+    }
+    long fsz = ftell(fp);
+    if (fsz < 0 || fsz > 16L * 1024L * 1024L) {
+        fclose(fp);
+        return -5;
+    }
+    rewind(fp);
+    *out_len = (size_t)fsz;
+    if ((size_t)fsz > out_cap) {
+        fclose(fp);
+        return -7;
+    }
+    size_t rd = fsz > 0 ? fread(out_buf, 1, (size_t)fsz, fp) : 0;
+    fclose(fp);
+    *out_len = rd;
+    return 0;
+}
+
+int32_t jam_qjs_pump_wpt_events(JamQjsContext *ctx, uint32_t max_timer_steps) {
+    if (!ctx || !ctx->rt || !ctx->ctx) {
+        return -1;
+    }
+    JS_UpdateStackTop(ctx->rt);
+    (void)drain_qjs_jobs(ctx, NULL);
+    for (uint32_t step = 0; step < max_timer_steps; step++) {
+        uint64_t next_ns = jam_qjs_next_timer_ns(ctx);
+        if (next_ns == UINT64_MAX) {
+            break;
+        }
+        /* Fast-forward virtual clock to the earliest scheduled timer for deterministic WPT runs. */
+        uint64_t now_ns = jam_now_ns();
+        uint64_t fire_ns = next_ns > now_ns ? next_ns : now_ns;
+        if (!jam_qjs_run_next_due_timer(ctx, fire_ns, NULL)) {
+            break;
+        }
+        (void)drain_qjs_jobs(ctx, NULL);
+    }
+    return 0;
 }
