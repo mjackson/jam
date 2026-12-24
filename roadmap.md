@@ -5,17 +5,21 @@ Workers runtime built in Blood on top of [`tsb`](../tsb), LLVM IR, QuickJS-NG,
 and zygote-forked Linux process sandboxes. See
 [docs/architecture.md](docs/architecture.md) for the full architecture spec.
 
-**Current milestone** — **Milestone 3 complete!** The core AOT compiler
-(`tsb` Semantic API → Jam SSA IR → LLVM IR → `.so`/`.dylib`), whole-program
-bundler with build-time QuickJS-NG bytecode, clean self-re-execed CoW zygote,
-belt-and-suspenders preemption, portable `seccomp-bpf` allowlist, and static
-ELF64/Mach-O artifact verifier are all built and passing (`19/19` tests, `0`
-lint findings, clean under `--asan` and `--ubsan`). Next up is **Milestone 4**
-(split into incremental chunks **4A–4F** covering concurrent streaming IPC,
-native Blood WinterCG Web Standards verified against WPT suites, and
-SSRF-safe host-proxied `fetch()`). Live Linux kernel verification is broken out
-into **Milestone 6** so Milestones 4–5 can be built and verified on macOS
-without blocking on a Linux machine.
+**Current milestone** — **Milestone 4B complete!** The Blood-first AOT/hybrid
+compiler (`tsb` Semantic API → symbol-ID fixpoint analysis → Jam SSA IR →
+LLVM IR → `.so`/`.dylib`), whole-program disk/VFS bundler with AST-span
+defines/DCE and precompiled QuickJS-NG bytecode, clean self-re-execed CoW
+zygote, concurrent `stream_id`-multiplexed Blood IPC & HTTP/1.1 host proxy
+(`src/ipc/host_ipc.blood`, `src/ipc/worker_loop.blood`, `src/host/http_host.blood`),
+CPU-time vs. wall-time split preemption, portable `seccomp-bpf` allowlist,
+Blood-native ELF64/Mach-O artifact verifier (`src/security/artifact_verify.blood`),
+and WPT-verified native Blood Web Standards (`URL`, `URLSearchParams`,
+`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, `Buffer` via `src/web_*.blood`
+and `tools/wpt`) are all built and passing (`0` lint findings, `scripts/check_c.sh`
+0 warnings/analyzer findings, clean under `--asan` and `--ubsan`). Next up is
+**Milestone 4C** (native Blood WebCrypto). Live Linux kernel verification is
+broken out into **Milestone 6** so Milestones 4–5 can be built and verified on
+macOS without blocking on a Linux machine.
 
 Checked boxes describe delivered and verified capabilities. Open boxes describe
 remaining work. Every milestone has an explicit **Acceptance check** that must
@@ -276,7 +280,7 @@ of truth.
 
 ### Milestone 4A — Concurrent `stream_id` multiplexing & CPU-time preemption
 
-- [x] **Concurrent `stream_id` multiplexing & credit-based backpressure (`runtime/ipc.*`, `runtime/zygote.c`):**
+- [x] **Concurrent `stream_id` multiplexing & credit-based backpressure (`src/ipc/host_ipc.blood`, `src/ipc/worker_loop.blood`, `src/host/http_host.blood`):**
   - Drive multiple suspended async coroutines and QuickJS-NG Promises
     concurrently on a single worker `epoll`/`kqueue` loop so an `await fetch()`
     never blocks other requests on the same worker.
@@ -301,7 +305,7 @@ false HTTP `408`s while tight CPU loops still abort cleanly.
     streaming decoder state) plus `atob` / `btoa`.
   - `JSON` (`parse` / `stringify`) backed by Blood's `std.json`.
   - Minimal Node `Buffer` (UTF-8 / Base64 / Hex encode/decode, slicing, concat).
-- [x] **Thin dual-binding layer in `jam` (`src/worker/`, `runtime/aot_abi.*`, `runtime/qjs_adapter.c`):**
+- [x] **Thin dual-binding layer in `jam` (`src/web_bridge.blood`, `src/web_globals.blood`, `runtime/web_bridge.*`, `runtime/web_qjs.*`):**
   - Expose native Blood implementations via `JamHostApi` (reverse-FFI / C-ABI
     function pointers) for pure-AOT workers and via thin QuickJS-NG
     `globalThis` wrappers for hybrid workers.

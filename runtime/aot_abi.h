@@ -20,7 +20,16 @@ typedef struct JamRequestCtx JamRequestCtx;
 typedef struct JamHostApi JamHostApi;
 typedef struct JamQjsContext JamQjsContext;
 
-typedef void (*JamAsyncResumeFn)(void *frame, double resolved_val);
+/* Tagged async continuation value kinds for JamAsyncResumeFn. */
+#define JAM_ASYNC_TAG_VOID     0u
+#define JAM_ASYNC_TAG_F64      1u
+#define JAM_ASYNC_TAG_I1       2u
+#define JAM_ASYNC_TAG_I32      3u
+#define JAM_ASYNC_TAG_STR      4u /* lo = (uint64_t)(uintptr_t)ptr, hi = len */
+#define JAM_ASYNC_TAG_JAMVAL   5u /* lo = JamVal handle */
+#define JAM_ASYNC_TAG_REJECTED 0x80000000u
+
+typedef void (*JamAsyncResumeFn)(void *frame, uint32_t tag, uint64_t lo, uint64_t hi);
 typedef void (*JamWorkerInitFn)(const JamHostApi *api);
 typedef int32_t (*JamFetchStartFn)(JamRequestCtx *ctx);
 typedef uint64_t (*JamQjsThunkFn)(JamRequestCtx *ctx, uint32_t argc, const uint64_t *argv);
@@ -76,7 +85,9 @@ struct JamHostApi {
         JamRequestCtx *ctx,
         void *frame,
         JamAsyncResumeFn resume_fn,
-        double resolved_val
+        uint32_t tag,
+        uint64_t lo,
+        uint64_t hi
     );
     /* Milestone 2: .jam_frames shadow stack & error propagation */
     void (*shadow_push)(JamRequestCtx *ctx, uint32_t frame_id); /* field 9 */
@@ -140,26 +151,27 @@ struct JamRequestCtx {
     uint64_t res_ct_len;                   /* field 13 (offset 96)  */
     void *pending_frame;                   /* field 14 (offset 104) */
     JamAsyncResumeFn pending_fn;           /* field 15 (offset 112) */
-    double pending_val;                    /* field 16 (offset 120) */
-    int32_t has_pending;                   /* field 17 (offset 128) */
-    int32_t pad0;                          /* field 18 (offset 132) */
+    uint64_t pending_lo;                   /* field 16 (offset 120) */
+    uint64_t pending_hi;                   /* field 17 (offset 128) */
+    uint32_t pending_tag;                  /* field 18 (offset 136) */
+    int32_t has_pending;                   /* field 19 (offset 140) */
     /* Milestone 2 extensions */
-    JamQjsContext *qjs_ctx;                /* field 19 (offset 136) */
-    const JamFrameEntry *frames;           /* field 20 (offset 144) */
-    uint32_t frame_count;                  /* field 21 (offset 152) */
-    uint32_t shadow_depth;                 /* field 22 (offset 156) */
-    uint32_t shadow_stack[JAM_SHADOW_STACK_MAX]; /* field 23 (offset 160) */
-    int32_t has_exception;                 /* field 24 (offset 416) */
-    int32_t pad1;                          /* field 25 (offset 420) */
-    const uint8_t *exc_msg_ptr;            /* field 26 (offset 424) */
-    uint64_t exc_msg_len;                  /* field 27 (offset 432) */
+    JamQjsContext *qjs_ctx;                /* field 20 (offset 144) */
+    const JamFrameEntry *frames;           /* field 21 (offset 152) */
+    uint32_t frame_count;                  /* field 22 (offset 160) */
+    uint32_t shadow_depth;                 /* field 23 (offset 164) */
+    uint32_t shadow_stack[JAM_SHADOW_STACK_MAX]; /* field 24 (offset 168) */
+    int32_t has_exception;                 /* field 25 (offset 424) */
+    int32_t pad1;                          /* field 26 (offset 428) */
+    const uint8_t *exc_msg_ptr;            /* field 27 (offset 432) */
+    uint64_t exc_msg_len;                  /* field 28 (offset 440) */
     /* Milestone 3: Belt-and-suspenders preemption flag & catch-proof timeout */
-    volatile uint8_t *interrupt_flag;      /* field 28 (offset 440) */
-    int32_t is_timeout;                    /* field 29 (offset 448) */
-    int32_t pad2;                          /* field 30 (offset 452) */
+    volatile uint8_t *interrupt_flag;      /* field 29 (offset 448) */
+    int32_t is_timeout;                    /* field 30 (offset 456) */
+    int32_t pad2;                          /* field 31 (offset 460) */
     /* Milestone 4A: Concurrent stream multiplexing metadata */
-    uint32_t stream_id;                    /* field 31 (offset 456) */
-    int32_t async_pending;                 /* field 32 (offset 460) */
+    uint32_t stream_id;                    /* field 32 (offset 464) */
+    int32_t async_pending;                 /* field 33 (offset 468) */
 };
 
 typedef struct JamWorkerDescriptor {

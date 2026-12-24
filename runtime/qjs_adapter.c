@@ -727,112 +727,70 @@ int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry
     return 0;
 }
 
-static size_t stack_append_bytes(char *dst, size_t pos, size_t cap, const char *src, size_t n) {
-    if (!src || pos >= cap) {
-        return pos;
-    }
-    size_t avail = cap - pos;
-    size_t take = n < avail ? n : avail;
-    if (take > 0) {
-        memcpy(dst + pos, src, take);
-    }
-    return pos + take;
-}
-
-static size_t stack_append_cstr(char *dst, size_t pos, size_t cap, const char *src) {
-    return src ? stack_append_bytes(dst, pos, cap, src, strlen(src)) : pos;
-}
-
-static size_t stack_append_u32(char *dst, size_t pos, size_t cap, uint32_t v) {
-    char tmp[16];
-    size_t n = 0;
-    do {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v > 0 && n < sizeof(tmp));
-    while (n > 0 && pos < cap) {
-        dst[pos++] = tmp[--n];
-    }
-    return pos;
-}
-
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack) {
     if (!req || !req->arena) {
         return;
     }
     char buf[4096];
-    const size_t cap = sizeof(buf) - 1u;
-    size_t pos = 0;
+    const size_t cap = sizeof(buf);
     const char *msg = (js_exc_msg && js_exc_msg[0]) ? js_exc_msg : "Error";
-    pos = stack_append_cstr(buf, pos, cap, msg);
+    int n = snprintf(buf, cap, "%s", msg);
+    size_t pos = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1u) : 0u;
 
     /* Append AOT .jam_frames shadow stack from innermost frame outward. */
     if (req->frames && req->shadow_depth > 0) {
-        uint32_t depth = req->shadow_depth;
-        if (depth > JAM_SHADOW_STACK_MAX) {
-            depth = JAM_SHADOW_STACK_MAX;
-        }
-        for (uint32_t idx = depth; idx > 0 && pos < cap; idx--) {
+        uint32_t depth = req->shadow_depth > JAM_SHADOW_STACK_MAX ? JAM_SHADOW_STACK_MAX : req->shadow_depth;
+        for (uint32_t idx = depth; idx > 0 && pos + 1u < cap; idx--) {
             uint32_t fid = req->shadow_stack[idx - 1u];
             if (fid < req->frame_count) {
                 const JamFrameEntry *fe = &req->frames[fid];
-                const char *fn = fe->function_name ? fe->function_name : "<anonymous>";
-                const char *file = fe->file_name ? fe->file_name : "<worker.ts>";
-                pos = stack_append_cstr(buf, pos, cap, "\n    at ");
-                pos = stack_append_cstr(buf, pos, cap, fn);
-                pos = stack_append_cstr(buf, pos, cap, " (");
-                pos = stack_append_cstr(buf, pos, cap, file);
-                pos = stack_append_cstr(buf, pos, cap, ":");
-                pos = stack_append_u32(buf, pos, cap, fe->line);
-                pos = stack_append_cstr(buf, pos, cap, ":");
-                pos = stack_append_u32(buf, pos, cap, fe->column);
-                pos = stack_append_cstr(buf, pos, cap, ")");
+                int w = snprintf(
+                    buf + pos, cap - pos, "\n    at %s (%s:%u:%u)",
+                    fe->function_name ? fe->function_name : "<anonymous>",
+                    fe->file_name ? fe->file_name : "<worker.ts>",
+                    fe->line, fe->column
+                );
+                if (w > 0) {
+                    pos = ((size_t)w < cap - pos) ? (pos + (size_t)w) : (cap - 1u);
+                }
             }
         }
     }
-    /* Append QuickJS-NG frames if present. */
-    if (js_stack && js_stack[0] && pos < cap) {
-        pos = stack_append_cstr(buf, pos, cap, "\n");
-        pos = stack_append_cstr(buf, pos, cap, js_stack);
+    if (js_stack && js_stack[0] && pos + 1u < cap) {
+        int w = snprintf(buf + pos, cap - pos, "\n%s", js_stack);
+        if (w > 0) {
+            pos = ((size_t)w < cap - pos) ? (pos + (size_t)w) : (cap - 1u);
+        }
     }
 
+    static const char kFallbackExc[] = "Error: exception formatting failed (arena OOM)";
     uint8_t *arena_copy = (uint8_t *)jam_arena_alloc(req->arena, pos + 1u, 1u);
+    const uint8_t *msg_ptr = (const uint8_t *)kFallbackExc;
+    size_t msg_len = sizeof(kFallbackExc) - 1u;
     if (arena_copy) {
         if (pos > 0) {
             memcpy(arena_copy, buf, pos);
         }
         arena_copy[pos] = '\0';
-        req->has_exception = 1;
-        req->exc_msg_ptr = arena_copy;
-        req->exc_msg_len = pos;
-        if (!req->res_ready) {
-            req->res_status = 500;
-            req->res_body_ptr = arena_copy;
-            req->res_body_len = pos;
-            req->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
-            req->res_ct_len = 25;
-            req->res_ready = 1;
-        }
-    } else {
-        static const char kFallbackExc[] = "Error: exception formatting failed (arena OOM)";
-        req->has_exception = 1;
-        req->exc_msg_ptr = (const uint8_t *)kFallbackExc;
-        req->exc_msg_len = sizeof(kFallbackExc) - 1u;
-        if (!req->res_ready) {
-            req->res_status = 500;
-            req->res_body_ptr = (const uint8_t *)kFallbackExc;
-            req->res_body_len = sizeof(kFallbackExc) - 1u;
-            req->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
-            req->res_ct_len = 25;
-            req->res_ready = 1;
-        }
+        msg_ptr = arena_copy;
+        msg_len = pos;
+    }
+    req->has_exception = 1;
+    req->exc_msg_ptr = msg_ptr;
+    req->exc_msg_len = msg_len;
+    if (!req->res_ready) {
+        req->res_status = 500;
+        req->res_body_ptr = msg_ptr;
+        req->res_body_len = msg_len;
+        req->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+        req->res_ct_len = 25;
+        req->res_ready = 1;
     }
 }
 
-static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
+static void report_qjs_error_value(JamRequestCtx *req, JSContext *js_ctx, JSValue exc, const char *fallback_msg, int check_timeout) {
     JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
     JamQjsRuntime *rt_wrap = qctx ? qctx->rt_wrap : NULL;
-    JSValue exc = JS_GetException(js_ctx);
     int is_oom = JS_IsUninitialized(exc) ? 1 : 0;
     if (!is_oom && rt_wrap && rt_wrap->oom_hit && (JS_IsNull(exc) || JS_IsUncatchableError(exc))) {
         is_oom = 1;
@@ -845,8 +803,7 @@ static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
         } else {
             const char *smsg = JS_ToCString(js_ctx, sec);
             if (!smsg && JS_HasException(js_ctx)) {
-                JSValue sec2 = JS_GetException(js_ctx);
-                JS_FreeValue(js_ctx, sec2);
+                JS_FreeValue(js_ctx, JS_GetException(js_ctx));
                 is_oom = 1;
             } else if (smsg && strstr(smsg, "out of memory") != NULL) {
                 is_oom = 1;
@@ -862,17 +819,15 @@ static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
     }
     JSValue stack_val = is_oom ? JS_UNDEFINED : JS_GetPropertyStr(js_ctx, exc, "stack");
     if (JS_IsException(stack_val)) {
-        JSValue sec = JS_GetException(js_ctx);
-        JS_FreeValue(js_ctx, sec);
+        JS_FreeValue(js_ctx, JS_GetException(js_ctx));
         stack_val = JS_UNDEFINED;
     }
     const char *stack_str = JS_IsString(stack_val) ? JS_ToCString(js_ctx, stack_val) : NULL;
     if (!stack_str && JS_HasException(js_ctx)) {
-        JSValue sec = JS_GetException(js_ctx);
-        JS_FreeValue(js_ctx, sec);
+        JS_FreeValue(js_ctx, JS_GetException(js_ctx));
     }
 
-    int is_timeout = (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0)));
+    int is_timeout = check_timeout && req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0));
     if (!is_oom && msg && strstr(msg, "out of memory") != NULL) {
         is_oom = 1;
     }
@@ -891,7 +846,7 @@ static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
         }
         req->res_status = 507;
     } else {
-        jam_qjs_format_merged_stack(req, msg ? msg : "JS Exception", stack_str);
+        jam_qjs_format_merged_stack(req, msg ? msg : fallback_msg, stack_str);
     }
     if (stack_str) {
         JS_FreeCString(js_ctx, stack_str);
@@ -901,6 +856,10 @@ static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
         JS_FreeCString(js_ctx, msg);
     }
     JS_FreeValue(js_ctx, exc);
+}
+
+static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
+    report_qjs_error_value(req, js_ctx, JS_GetException(js_ctx), "JS Exception", 1);
 }
 
 int32_t jam_qjs_bridge_guard_f64(JamRequestCtx *req, uint64_t jam_val, double *out_f64) {
@@ -1019,59 +978,7 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 
 static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSValue res, int rejected) {
     if (rejected) {
-        JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
-        JamQjsRuntime *rt_wrap = qctx ? qctx->rt_wrap : NULL;
-        int is_oom = JS_IsUninitialized(res) ? 1 : 0;
-        if (!is_oom && rt_wrap && rt_wrap->oom_hit && (JS_IsNull(res) || JS_IsUncatchableError(res))) {
-            is_oom = 1;
-        }
-        const char *msg = is_oom ? NULL : JS_ToCString(js_ctx, res);
-        if (!msg && !is_oom && JS_HasException(js_ctx)) {
-            JSValue exc = JS_GetException(js_ctx);
-            if (JS_IsUninitialized(exc) || (rt_wrap && rt_wrap->oom_hit)) {
-                is_oom = 1;
-            }
-            JS_FreeValue(js_ctx, exc);
-        }
-        if (rt_wrap) {
-            rt_wrap->oom_hit = 0;
-        }
-        JSValue st = is_oom ? JS_UNDEFINED : JS_GetPropertyStr(js_ctx, res, "stack");
-        if (JS_IsException(st)) {
-            JSValue exc = JS_GetException(js_ctx);
-            JS_FreeValue(js_ctx, exc);
-            st = JS_UNDEFINED;
-        }
-        const char *st_s = JS_IsString(st) ? JS_ToCString(js_ctx, st) : NULL;
-        if (!st_s && JS_HasException(js_ctx)) {
-            JSValue exc = JS_GetException(js_ctx);
-            JS_FreeValue(js_ctx, exc);
-        }
-        if (!is_oom && msg && strstr(msg, "out of memory") != NULL) {
-            is_oom = 1;
-        }
-        if (is_oom && req) {
-            static const char kOomMsg[] = "JamMemoryLimitError: QuickJS heap limit exceeded";
-            jam_qjs_format_merged_stack(req, kOomMsg, st_s);
-            if (!req->res_ready) {
-                req->res_body_ptr = (const uint8_t *)kOomMsg;
-                req->res_body_len = sizeof(kOomMsg) - 1;
-                req->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
-                req->res_ct_len = 25;
-                req->res_ready = 1;
-            }
-            req->res_status = 507;
-        } else {
-            jam_qjs_format_merged_stack(req, msg ? msg : "Unhandled Promise rejection", st_s);
-        }
-        if (st_s) {
-            JS_FreeCString(js_ctx, st_s);
-        }
-        JS_FreeValue(js_ctx, st);
-        if (msg) {
-            JS_FreeCString(js_ctx, msg);
-        }
-        JS_FreeValue(js_ctx, res);
+        report_qjs_error_value(req, js_ctx, res, "Unhandled Promise rejection", 0);
         return -6;
     }
 
@@ -1591,33 +1498,6 @@ uint64_t jam_qjs_memory_used(JamQjsRuntime *rt) {
     memset(&stats, 0, sizeof(stats));
     JS_ComputeMemoryUsage(rt->rt, &stats);
     return (uint64_t)stats.memory_used_size;
-}
-
-int32_t jam_qjs_smoke_eval_i64(const uint8_t *code, size_t code_len, int64_t *out_value) {
-    if (!code || !out_value) {
-        return -1;
-    }
-    JamQjsRuntime *rt = jam_qjs_runtime_new(4u * 1024u * 1024u);
-    if (!rt) {
-        return -2;
-    }
-    JamQjsContext *ctx = jam_qjs_context_new(rt);
-    if (!ctx) {
-        jam_qjs_runtime_free(rt);
-        return -3;
-    }
-    double result = 0.0;
-    int32_t rc = jam_qjs_eval_f64(ctx, code, code_len, &result);
-    jam_qjs_context_free(ctx);
-    jam_qjs_runtime_free(rt);
-    if (rc != 0) {
-        return rc;
-    }
-    if (!isfinite(result) || result < -9223372036854775808.0 || result >= 9223372036854775808.0) {
-        return -5;
-    }
-    *out_value = (int64_t)result;
-    return 0;
 }
 
 /* Minimal stateless test-request wrappers so handle stress tests live in Blood. */

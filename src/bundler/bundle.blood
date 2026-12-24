@@ -38,52 +38,132 @@ pub struct BundleGraph {
     pub fallback_js: str = ""
 }
 
-priv fn apply_defines(source: str, defines: [(str, str)]) -> str {
-    let out = source.clone()
-    for (key, val) in defines {
-        if !key.is_empty() && out.contains(key) {
-            out = out.replace(key, val)
+priv fn collect_define_edits(
+    text: str,
+    n: tsb.Node,
+    defines: [(str, str)],
+    mut edits: Vec<SpanEdit>,
+) {
+    // Only replace AST-level Identifier / PropertyAccessExpression nodes (never inside strings/comments
+    // or partial identifier substrings, and never declaration names or property keys).
+    if n.kind == .Identifier || n.kind == .PropertyAccessExpression {
+        let span_text = text[n.start..n.span.end]
+        for (key, val) in defines {
+            if !key.is_empty() && span_text == key {
+                edits.push(SpanEdit { start: n.start, end: n.span.end, text: val.clone() })
+                return
+            }
         }
     }
-    out
+    match n.kind {
+        .PropertyAccessExpression => {
+            // Only recurse into the receiver (children[0]), not the `.prop` identifier on the right.
+            if !n.children.is_empty() {
+                collect_define_edits(text, n.children[0], defines, mut edits)
+            }
+            return
+        },
+        .PropertyAssignment => {
+            // Skip property key (children[0]); recurse only into initializer expression.
+            for i in 1..n.children.len() {
+                collect_define_edits(text, n.children[i], defines, mut edits)
+            }
+            return
+        },
+        .VariableDeclaration | .Parameter | .FunctionDeclaration | .ClassDeclaration | .MethodDeclaration => {
+            // Skip declared binding name at children[0]; recurse into remaining children.
+            for i in 1..n.children.len() {
+                collect_define_edits(text, n.children[i], defines, mut edits)
+            }
+            return
+        },
+        _ => {},
+    }
+    for c in n.children {
+        collect_define_edits(text, c, defines, mut edits)
+    }
 }
 
-/// Simple source-level DCE for `if (false) { ... }` / `if ("production" !== "production") { ... }`
-/// dead branches produced by `define` constant folding.
-priv fn prune_false_if_branches(source: str) -> (str, u64) {
-    let out = source.clone()
-    let pruned: u64 = 0
-    let markers = ["if (false) {", "if (0) {"]
-    for marker in markers {
-        loop {
-            let pos = out.find(marker) ?? { break }
-            let open = pos + marker.len() - 1
-            let depth: u64 = 0
-            let i = open
-            let end_pos: Option<u64> = .None
-            while i < out.len() {
-                let b = out.byte(i)
-                if b == '{' { depth += 1 }
-                else if b == '}' {
-                    if depth > 0 { depth -= 1 }
-                    if depth == 0 {
-                        end_pos = .Some(i + 1)
-                        break
+priv fn apply_defines_ast(source: str, root: tsb.Node, defines: [(str, str)]) -> str {
+    if defines.is_empty() { return source.clone() }
+    let edits: Vec<SpanEdit> = []
+    collect_define_edits(source, root, defines, mut edits)
+    if edits.is_empty() { return source.clone() }
+    apply_span_edits(source, mut edits)
+}
+
+priv fn is_static_false_cond(text: str, n: tsb.Node) -> bool {
+    match n.kind {
+        .ParenthesizedExpression => {
+            !n.children.is_empty() && is_static_false_cond(text, n.children[0])
+        },
+        .FalseKeyword => true,
+        .NumericLiteral => {
+            let raw = tsb.semantic_node_text(text, n)
+            raw == "0" || raw == "0.0"
+        },
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            tsb.semantic_node_text(text, n).is_empty()
+        },
+        .PrefixUnaryExpression => {
+            if n.operator == .Not && !n.children.is_empty() {
+                let inner = n.children[0]
+                return inner.kind == .TrueKeyword
+                    || (inner.kind == .NumericLiteral && tsb.semantic_node_text(text, inner) == "1")
+            }
+            false
+        },
+        .BinaryExpression => {
+            if n.children.len() >= 3 {
+                let op = n.children[1].kind
+                let l = n.children[0]
+                let r = n.children[2]
+                if (l.kind == .StringLiteral || l.kind == .NoSubstitutionTemplateLiteral)
+                    && (r.kind == .StringLiteral || r.kind == .NoSubstitutionTemplateLiteral)
+                {
+                    let ls = tsb.semantic_node_text(text, l)
+                    let rs = tsb.semantic_node_text(text, r)
+                    if op == .EqualsEqualsEqualsToken || op == .EqualsEqualsToken {
+                        return ls != rs
+                    }
+                    if op == .ExclamationEqualsEqualsToken || op == .ExclamationEqualsToken {
+                        return ls == rs
                     }
                 }
-                i += 1
             }
-            if end_pos is .Some(close) {
-                let before = out[0..pos]
-                let after = out[close..out.len()]
-                out = "${before}/* jam:dce */$after"
-                pruned += 1
-            } else {
-                break
-            }
-        }
+            false
+        },
+        _ => false,
     }
-    (move out, pruned)
+}
+
+priv fn collect_dead_if_edits(text: str, n: tsb.Node, mut edits: Vec<SpanEdit>, mut pruned: u64) {
+    if n.kind == .IfStatement && n.children.len() >= 2 && is_static_false_cond(text, n.children[0]) {
+        pruned += 1
+        if n.children.len() >= 3 {
+            let else_node = n.children[2]
+            let else_src = text[else_node.start..else_node.span.end]
+            edits.push(SpanEdit { start: n.start, end: n.span.end, text: "/* jam:dce */ $else_src" })
+        } else {
+            edits.push(SpanEdit { start: n.start, end: n.span.end, text: "/* jam:dce */" })
+        }
+        return
+    }
+    for c in n.children {
+        collect_dead_if_edits(text, c, mut edits, mut pruned)
+    }
+}
+
+/// AST-span DCE for statically-false `if` statements (`if (false)`, `if (0)`, `if ("a" !== "a")`,
+/// etc.), preserving `else` branches and immune to braces inside string literals or comments.
+priv fn prune_dead_if_ast(source: str, root: tsb.Node) -> (str, u64) {
+    let edits: Vec<SpanEdit> = []
+    let pruned: u64 = 0
+    collect_dead_if_edits(source, root, mut edits, mut pruned)
+    if edits.is_empty() {
+        return (source.clone(), 0)
+    }
+    (apply_span_edits(source, mut edits), pruned)
 }
 
 priv fn collect_ast_deps(text: str, n: tsb.Node, mut specs: Vec<(str, bool, bool)>) {
@@ -580,44 +660,98 @@ priv fn crawl_module(
         fail BundleError { message: "module not found", path: move norm }
     }
     let kind = detect_module_kind(vfs, norm, raw_src)
-    let (folded_src, pruned) = if kind == .Json {
-        // Never apply source-level defines to JSON modules; strictly validate & canonicalize JSON
-        // so untrusted `.json` files cannot inject arbitrary JS statements into the bundle.
-        let jb: [u8] = raw_src
-        let canon = web_json_canonicalize(jb) ?? {
-            fail BundleError { message: "invalid JSON module", path: move norm }
-        }
-        let zero: u64 = 0
-        (move canon, zero)
-    } else {
-        let defined_src = apply_defines(raw_src, opts.defines)
-        if opts.dce {
-            prune_false_if_branches(defined_src)
-        } else {
-            let zero: u64 = 0
-            (move defined_src, zero)
-        }
-    }
-    graph.dce_pruned_branches += pruned
-
     let raw_specs: Vec<(str, bool, bool)> = []
     let fallback_reason = ""
-    if kind != .Json {
-        let prog = tsb.new_program()
+    let folded_src = raw_src.clone()
+    let pruned: u64 = 0
+    if kind == .Json {
+        // Never apply defines to JSON modules; strictly validate & canonicalize JSON
+        // so untrusted `.json` files cannot inject arbitrary JS statements into the bundle.
+        let jb: [u8] = raw_src
+        folded_src = web_json_canonicalize(jb) ?? {
+            fail BundleError { message: "invalid JSON module", path: move norm }
+        }
+        fallback_reason = "json module"
+    } else {
         let parse_path = if kind == .Ts { norm.clone() } else { "${norm}.js" }
+        let prog = tsb.new_program()
         let fid_opt: Option<u64> = try { .Some(tsb.add_source(mut prog, parse_path, folded_src.clone())?) } catch {
             tsb.Unsupported { .. } => .None,
         }
         if fid_opt is .Some(fid) {
             let root = prog.files[fid].tree.root
-            collect_ast_deps(folded_src, root, mut raw_specs)
-            fallback_reason = detect_fallback_reason(kind, folded_src, root)
+            let changed = false
+            if !opts.defines.is_empty() {
+                let defined_src = apply_defines_ast(folded_src, root, opts.defines)
+                if defined_src != folded_src {
+                    folded_src = move defined_src
+                    changed = true
+                }
+            }
+            if changed {
+                let prog2 = tsb.new_program()
+                let fid2_opt: Option<u64> = try { .Some(tsb.add_source(mut prog2, parse_path, folded_src.clone())?) } catch {
+                    tsb.Unsupported { .. } => .None,
+                }
+                if fid2_opt is .Some(fid2) {
+                    let root2 = prog2.files[fid2].tree.root
+                    if opts.dce {
+                        let (dce_src, p) = prune_dead_if_ast(folded_src, root2)
+                        pruned = p
+                        if p > 0 {
+                            folded_src = move dce_src
+                            let prog3 = tsb.new_program()
+                            let fid3_opt: Option<u64> = try { .Some(tsb.add_source(mut prog3, parse_path, folded_src.clone())?) } catch {
+                                tsb.Unsupported { .. } => .None,
+                            }
+                            if fid3_opt is .Some(fid3) {
+                                let root3 = prog3.files[fid3].tree.root
+                                collect_ast_deps(folded_src, root3, mut raw_specs)
+                                fallback_reason = detect_fallback_reason(kind, folded_src, root3)
+                            } else {
+                                fallback_reason = "unsupported syntax for AOT"
+                            }
+                        } else {
+                            collect_ast_deps(folded_src, root2, mut raw_specs)
+                            fallback_reason = detect_fallback_reason(kind, folded_src, root2)
+                        }
+                    } else {
+                        collect_ast_deps(folded_src, root2, mut raw_specs)
+                        fallback_reason = detect_fallback_reason(kind, folded_src, root2)
+                    }
+                } else {
+                    fallback_reason = "unsupported syntax for AOT"
+                }
+            } else if opts.dce {
+                let (dce_src, p) = prune_dead_if_ast(folded_src, root)
+                pruned = p
+                if p > 0 {
+                    folded_src = move dce_src
+                    let prog2 = tsb.new_program()
+                    let fid2_opt: Option<u64> = try { .Some(tsb.add_source(mut prog2, parse_path, folded_src.clone())?) } catch {
+                        tsb.Unsupported { .. } => .None,
+                    }
+                    if fid2_opt is .Some(fid2) {
+                        let root2 = prog2.files[fid2].tree.root
+                        collect_ast_deps(folded_src, root2, mut raw_specs)
+                        fallback_reason = detect_fallback_reason(kind, folded_src, root2)
+                    } else {
+                        fallback_reason = "unsupported syntax for AOT"
+                    }
+                } else {
+                    // Zero re-parse fast path: reuse original AST directly!
+                    collect_ast_deps(folded_src, root, mut raw_specs)
+                    fallback_reason = detect_fallback_reason(kind, folded_src, root)
+                }
+            } else {
+                collect_ast_deps(folded_src, root, mut raw_specs)
+                fallback_reason = detect_fallback_reason(kind, folded_src, root)
+            }
         } else {
             fallback_reason = "unsupported syntax for AOT"
         }
-    } else {
-        fallback_reason = "json module"
     }
+    graph.dce_pruned_branches += pruned
 
     let deps: Vec<DepEdge> = []
     for (spec, is_req, is_dyn) in raw_specs {

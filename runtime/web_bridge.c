@@ -104,9 +104,29 @@ int32_t jam_web_call_arena(
     if (!arena) {
         return JAM_WEB_ERR_OPERATION;
     }
-    uint8_t *tmp = NULL;
+    /* Fast path: avoid heap malloc/free for typical Web API outputs <= 1 KiB. */
+    uint8_t stack_buf[1024];
     size_t len = 0;
-    int32_t rc = jam_web_call_alloc(op, in_ptr, in_len, &tmp, &len);
+    int32_t rc = jam_web_call(op, in_ptr, in_len, stack_buf, sizeof(stack_buf), &len);
+    if (rc == JAM_WEB_OK) {
+        if (len == 0) {
+            return JAM_WEB_OK;
+        }
+        uint8_t *copy = (uint8_t *)jam_arena_alloc(arena, len, 1);
+        if (!copy) {
+            return JAM_WEB_ERR_OPERATION;
+        }
+        memcpy(copy, stack_buf, len);
+        *out_ptr = copy;
+        *out_len = (uint64_t)len;
+        return JAM_WEB_OK;
+    }
+    if (rc != JAM_WEB_ERR_BUF_TOO_SMALL) {
+        return rc;
+    }
+    uint8_t *tmp = NULL;
+    len = 0;
+    rc = jam_web_call_alloc(op, in_ptr, in_len, &tmp, &len);
     if (rc != JAM_WEB_OK) {
         return rc;
     }

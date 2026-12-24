@@ -11,6 +11,7 @@ priv struct LowerCtx {
     sem: tsb.SemanticProgram
     async_fns: Set<str>
     fn_ret_types: Map<str, IrType>
+    escape_tiers: Map<u64, AllocTier> = Map.new()
     cur_bb: u64 = 0
 }
 
@@ -25,7 +26,7 @@ priv fn ir_type_from_tsb(sem: tsb.SemanticProgram, id: u64) -> IrType {
         if name == "Request" { return .Request }
         if name == "Response" { return .Response }
     }
-    .F64
+    .JamVal
 }
 
 priv fn has_kind(n: tsb.Node, kind: tsb.Syntax) -> bool {
@@ -73,7 +74,7 @@ priv fn param_ir_type(ctx: LowerCtx, param: tsb.Node) -> IrType {
             return ir_type_from_tsb(ctx.sem, ty)
         }
     }
-    .F64
+    .JamVal
 }
 
 priv fn declared_ret_type(text: str, fn_node: tsb.Node) -> IrType {
@@ -99,7 +100,33 @@ priv fn declared_ret_type(text: str, fn_node: tsb.Node) -> IrType {
             if name == "Response" { return .Response }
         }
     }
-    .F64
+    .JamVal
+}
+
+priv fn expr_refs_aot_local(ctx: LowerCtx, f: IrFunction, n: tsb.Node) -> bool {
+    match n.kind {
+        .Identifier => {
+            let name = tsb.semantic_node_text(ctx.text, n)
+            return find_local(f, name) is .Some(_)
+        },
+        .PropertyAccessExpression => {
+            if !n.children.is_empty() {
+                return expr_refs_aot_local(ctx, f, n.children[0])
+            }
+            return false
+        },
+        .PropertyAssignment => {
+            if n.children.len() >= 2 {
+                return expr_refs_aot_local(ctx, f, n.children[1])
+            }
+            return false
+        },
+        _ => {},
+    }
+    for child in n.children {
+        if expr_refs_aot_local(ctx, f, child) { return true }
+    }
+    false
 }
 
 priv fn to_str_val(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, v: u64) -> u64 {
@@ -130,6 +157,12 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             // untyped boundary -> evaluate via guarded QuickJS-NG JamVal so type lies
             // never cause UB!
             if n.children.len() >= 2 && (n.children[1].kind == .AnyKeyword || n.children[1].kind == .UnknownKeyword) {
+                if expr_refs_aot_local(ctx, f, n.children[0]) {
+                    fail LowerError {
+                        message: "dynamic `as any/unknown` expression references AOT local variable; use hybrid bundle fallback",
+                        at: n.start,
+                    }
+                }
                 let sid = intern_string(mut m, raw_expr)
                 let dst = new_val(mut f, .JamVal)
                 emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
@@ -197,6 +230,12 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                 }
             }
             // Dynamic property access (e.g. JSON.parse(...).v) -> tracked QuickJS-NG JamVal.
+            if expr_refs_aot_local(ctx, f, n) {
+                fail LowerError {
+                    message: "dynamic property access references AOT local variable; use hybrid bundle fallback",
+                    at: n.start,
+                }
+            }
             let full_prop = ctx.text[n.start..n.span.end].trim()
             let sid = intern_string(mut m, full_prop)
             let dst = new_val(mut f, .JamVal)
@@ -207,11 +246,17 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             if n.children.is_empty() { fail LowerError { message: "empty prefix unary", at: n.start } }
             let operand = lower_expr(mut ctx, mut m, mut f, n.children[0])?
             if n.operator == .Minus {
+                if val_type(f, operand) != .F64 {
+                    fail LowerError { message: "unary '-' requires numeric operand in AOT mode", at: n.start }
+                }
                 let dst = new_val(mut f, .F64)
                 emit_inst(mut f, ctx.cur_bb, IrInst.NegF64 { dst, src: operand })
                 return dst
             }
             if n.operator == .Not {
+                if val_type(f, operand) != .I1 {
+                    fail LowerError { message: "unary '!' requires boolean operand in AOT mode", at: n.start }
+                }
                 let dst = new_val(mut f, .I1)
                 emit_inst(mut f, ctx.cur_bb, IrInst.NotI1 { dst, src: operand })
                 return dst
@@ -229,6 +274,9 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                 let slot = find_local(f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n.start } }
                 let rhs = lower_expr(mut ctx, mut m, mut f, n.children[2])?
                 let ty = f.locals[slot].ty
+                if val_type(f, rhs) != ty {
+                    fail LowerError { message: "assignment type mismatch for '$name'", at: n.start }
+                }
                 emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: rhs, ty })
                 return rhs
             }
@@ -248,6 +296,9 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                     emit_inst(mut f, ctx.cur_bb, IrInst.StrConcat { dst, lhs: cur, rhs: rs })
                     dst
                 } else {
+                    if ty != .F64 || val_type(f, rhs) != .F64 {
+                        fail LowerError { message: "compound arithmetic requires numeric operands in AOT mode", at: n.start }
+                    }
                     let bop = match op_kind {
                         .PlusEqualsToken => BinOp.Add,
                         .MinusEqualsToken => BinOp.Sub,
@@ -303,6 +354,9 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                 _ => .None,
             }
             if arith_op is .Some(op) {
+                if lty != .F64 || rty != .F64 {
+                    fail LowerError { message: "binary arithmetic requires numeric operands in AOT mode", at: n.start }
+                }
                 let dst = new_val(mut f, .F64)
                 emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst, op, lhs, rhs })
                 return dst
@@ -317,6 +371,9 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                 _ => .None,
             }
             if cmp_op is .Some(op) {
+                if lty != .F64 || rty != .F64 {
+                    fail LowerError { message: "numeric comparison requires numeric operands in AOT mode", at: n.start }
+                }
                 let dst = new_val(mut f, .I1)
                 emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst, op, lhs, rhs })
                 return dst
@@ -328,9 +385,15 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                 fail LowerError { message: "empty call expression", at: n.start }
             }
             // Dynamic JS builtins like `JSON.parse(...)` or `eval(...)` lower directly to
-            // a request-tracked QuickJS-NG JamVal so downstream operations guard cleanly!
+            // a request-tracked QuickJS-NG JamVal only when self-contained (no AOT local captures).
             let full_call = ctx.text[n.start..n.span.end].trim()
             if n.children[0].kind == .PropertyAccessExpression || (n.children[0].kind == .Identifier && tsb.semantic_node_text(ctx.text, n.children[0]) == "eval") {
+                if expr_refs_aot_local(ctx, f, n) {
+                    fail LowerError {
+                        message: "dynamic JS call references AOT local variable; use hybrid bundle fallback",
+                        at: n.start,
+                    }
+                }
                 let sid = intern_string(mut m, full_call)
                 let dst = new_val(mut f, .JamVal)
                 emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
@@ -344,7 +407,9 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             for i in 1..n.children.len() {
                 args.push(lower_expr(mut ctx, mut m, mut f, n.children[i])?)
             }
-            let ret_ty = ctx.fn_ret_types.lookup(callee) ?? .F64
+            let ret_ty = ctx.fn_ret_types.lookup(callee) ?? {
+                fail LowerError { message: "unknown callee '$callee' in AOT mode", at: n.start }
+            }
             let dst = new_val(mut f, ret_ty)
             emit_inst(mut f, ctx.cur_bb, IrInst.CallDirect { dst, callee, args: move args, ret_ty })
             dst
@@ -358,7 +423,9 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                 for i in 1..inner.children.len() {
                     args.push(lower_expr(mut ctx, mut m, mut f, inner.children[i])?)
                 }
-                let ret_ty = ctx.fn_ret_types.lookup(callee) ?? .F64
+                let ret_ty = ctx.fn_ret_types.lookup(callee) ?? {
+                    fail LowerError { message: "unknown awaited callee '$callee' in AOT mode", at: n.start }
+                }
                 let dst = new_val(mut f, ret_ty)
                 if ctx.async_fns.contains(callee) {
                     emit_inst(mut f, ctx.cur_bb, IrInst.AwaitCall { dst, callee, args: move args, ret_ty })
@@ -432,7 +499,14 @@ priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                                 z
                             }
                             let ty = val_type(f, init_val)
-                            let tier = if ty == .Str { AllocTier.RequestArena } else { AllocTier.Stack }
+                            let analyzed_tier = ctx.escape_tiers.lookup(decl.start)
+                            let tier = if analyzed_tier is .Some(.Heap) {
+                                AllocTier.Heap
+                            } else if ty == .Str || ty == .JamVal {
+                                AllocTier.RequestArena
+                            } else {
+                                AllocTier.Stack
+                            }
                             let slot = add_local(mut f, move name, ty, tier)
                             emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: init_val, ty })
                         }
@@ -451,6 +525,12 @@ priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             } else {
                 let v = lower_expr(mut ctx, mut m, mut f, n.children[0])?
                 let ty = val_type(f, v)
+                if !f.is_fetch_entry && f.ret_ty != .Void && ty != f.ret_ty {
+                    fail LowerError {
+                        message: "return type mismatch in '${f.name}': expected ${std.text.show(f.ret_ty)}, got ${std.text.show(ty)}",
+                        at: n.start,
+                    }
+                }
                 f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(v), ty }
             }
         },
@@ -565,12 +645,19 @@ priv fn lower_function(mut ctx: LowerCtx, mut m: IrModule, name: str, fn_node: t
     f
 }
 
-/// Lower a type-checked `tsb` source file into Jam SSA IR.
+/// Lower a type-checked `tsb` source file into Jam SSA IR, wired with
+/// `analyze_parsed_file` (fixpoint escape analysis + shapes + call graph).
 pub fn lower_worker_source(path: str, source: str) -> IrModule fails { tsb.Unsupported, LowerError } {
     let program = tsb.new_program()
     let id = tsb.add_source(mut program, path, source.clone())?
     let sem = tsb.check_program_semantic(mut program)
     let root = program.files[id].tree.root
+    let bindings = program.files[id].bindings
+    let analysis = analyze_parsed_file(source, root, bindings)
+    let escape_tiers: Map<u64, AllocTier> = Map.new()
+    for site in analysis.escape_sites {
+        escape_tiers.insert(site.at, site.tier)
+    }
     let async_fns: Set<str> = Set.new()
     let fn_ret_types: Map<str, IrType> = Map.new()
 
@@ -592,8 +679,9 @@ pub fn lower_worker_source(path: str, source: str) -> IrModule fails { tsb.Unsup
         sem: move sem,
         async_fns: move async_fns,
         fn_ret_types: move fn_ret_types,
+        escape_tiers: move escape_tiers,
     }
-    let m = IrModule { file_name: path.clone() }
+    let m = IrModule { file_name: path.clone(), analysis: .Some(move analysis) }
 
     for n in root.children {
         if n.kind == .FunctionDeclaration {
