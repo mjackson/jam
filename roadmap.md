@@ -51,6 +51,31 @@ pass before moving on.
    verify live `SIGSYS` seccomp & `cgroups v2` caps, measure >3,000 workers/GiB
    PSS density, sandbox deploy builds on Linux, and run the 24-hour soak test
    and CI benchmarks.
+7. **Unlock compiler-native durable continuations & time-travel replay (Milestone 7).**
+   Leverage self-describing LLVM coroutine frames, contiguous Tier-2 arenas,
+   and 100% host-proxied IPC to deliver bit-exact production request replay
+   (`jam replay`) and zero-RAM hibernatable `async` continuations across hosts.
+
+> **Forward-compatibility invariants (for Milestone 7 time-travel replay &
+> durable continuations):** Milestones 4C–5 intentionally do **not** implement
+> continuation serialization or replay yet, but every implementation in 4C–5
+> MUST preserve five lightweight seams so Milestone 7 lands without a rewrite:
+> 1. **Single Clock & Entropy seam** (`JamHostApi` / `JamRequestCtx`) for all
+>    RNG and time APIs (`getRandomValues`, `randomUUID`, `Math.random`,
+>    `Date.now`, `performance.now`, timers) — never scattered direct OS calls.
+> 2. **Opaque per-request integer handle IDs** for native resources
+>    (`CryptoKey`, timers, `AbortSignal`, streams, `Headers`/`Request`/`Response`,
+>    outbound `fetch`) — never raw C/Blood heap pointers inside coroutine frames
+>    or user-visible objects.
+> 3. **Complete IPC framing** — every nondeterministic host → worker input
+>    (requests, `fetch` responses, `env` RPCs, timer ticks, optional clock/PRNG
+>    seed) arrives as a self-contained binary IPC frame on the `socketpair`.
+> 4. **Self-describing, ASLR-independent AOT `async` frames** — `u32
+>    frame_type_id` header, `.rodata` `@jam_async_frames` descriptor/dispatch
+>    table instead of raw `on_done_fn` pointers, and tagged resume values.
+> 5. **Pinned `artifact_hash`** — embed a canonical 32-byte `artifact_hash` in
+>    `JamWorkerDescriptor` and retain pinned old signed `.so` hashes across
+>    deploys.
 
 ---
 
@@ -301,6 +326,14 @@ pure-AOT (zero QuickJS init) and QuickJS-NG fallback workers.
     RSA-PSS/RSASSA-PKCS1-v1_5/RSA-OAEP, ECDSA/ECDH (P-256/P-384), HKDF, and
     PBKDF2.
 - [ ] **Thin AOT (`JamHostApi`) & QuickJS-NG `globalThis.crypto` bindings.**
+- [ ] **Replay/durability seams (Milestone 7 prep):**
+  - Route all entropy (`crypto.getRandomValues`, `crypto.randomUUID`, key
+    generation) through a single injectable **Clock & Entropy seam** on
+    `JamHostApi` / `JamRequestCtx` rather than scattered direct OS
+    `getrandom()` calls.
+  - Represent `CryptoKey` objects behind **opaque per-request integer handle
+    IDs** rather than raw C/Blood heap pointers inside user-visible objects or
+    coroutine frames.
 
 **Acceptance check (4C — WPT).** Passes `wpt/WebCryptoAPI/`
 (`getRandomValues.any.js`, `randomUUID.https.any.js`, `digest/`,
@@ -318,6 +351,14 @@ QuickJS-NG).
   - `structuredClone` (native Blood fast path for primitives/typed arrays/plain
     data + QuickJS-NG graph cloner for arbitrary JS `Map`/`Set`/`RegExp`,
     circular references, and `ArrayBuffer` transfer lists).
+- [ ] **Replay/durability seams (Milestone 7 prep):**
+  - Route all clocks & randomness (`Date.now`, `performance.now`,
+    `Math.random`, `setTimeout` deadlines) through the shared injectable
+    **Clock & Entropy seam** on `JamHostApi` / `JamRequestCtx` (which also
+    backs Milestone 5 Spectre timer coarsening).
+  - Keep timers and `AbortSignal` registrations behind **opaque per-request
+    integer handle IDs** and drive timer wakeups through explicit scheduler /
+    IPC events.
 
 **Acceptance check (4D — WPT).** Passes:
 - `wpt/dom/events/` (`EventTarget-*.any.js`)
@@ -335,6 +376,10 @@ QuickJS-NG).
     Streams semantics: custom user `start`/`pull`/`cancel`/`write`/`transform`
     callbacks, `pipeTo`/`pipeThrough`, `tee()`, queuing strategies,
     `Symbol.asyncIterator`, and BYOB readers.
+  - Expose native byte-stream rings behind **opaque per-request integer handle
+    IDs** (never raw heap pointers embedded in coroutine frames or QuickJS
+    opaque slots) so Milestone 7 can cleanly distinguish hibernatable vs.
+    live-stream handles.
 
 **Acceptance check (4E — WPT).** Passes `wpt/streams/` (`readable-streams/`,
 `writable-streams/`, `transform-streams/`, `readable-byte-streams/`, `piping/`,
@@ -356,6 +401,14 @@ backpressure tests.
     before Tier-2 arena reset / worker shutdown).
   - Generic capability-scoped `env` binding RPC over IPC (secrets + reference
     tenant-isolated KV / SQLite host adapters) rather than ambient authority.
+- [ ] **Replay/durability seams (Milestone 7 prep):**
+  - Back `Headers`, `Request`, `Response`, and outbound `fetch()` bodies with
+    **opaque per-request integer handle IDs**.
+  - Enforce that **every nondeterministic host → worker input** (inbound
+    request, `fetch()` response, `env` RPC response, timer tick, and optional
+    request clock/PRNG seed) enters exclusively as a self-contained binary IPC
+    frame on the `socketpair` — never via out-of-band env vars or unframed
+    shared memory.
 
 **Acceptance check (4F — WPT & security).**
 1. Passes `wpt/fetch/api/headers/`, `wpt/fetch/api/request/`,
@@ -383,7 +436,9 @@ fuzz testing.
     pressure.
   - Automatic recovery and crash-loop backoff when workers exit or are killed
     by the watchdog/OOM killer, plus atomic zero-downtime deploys/rollbacks
-    (swap tenant → artifact hash and drain old workers).
+    (swap tenant → artifact hash and drain old workers, while allowing old
+    signed `.so` hashes to remain pinned in the artifact store for future
+    in-flight/hibernated continuations).
 - [ ] **Real-world JS/TS compatibility & per-function hybrid AOT (`src/ir/`, `src/llvm/`):**
   - Per-function hybrid lowering so a single unsupported construct demotes only
     that function to QuickJS-NG instead of the whole worker.
@@ -392,15 +447,23 @@ fuzz testing.
     closures with captured environments, `try/catch/finally`, `switch`, and
     direct LLVM IR calls into the native Blood `JSON`, `Headers`, and `URL`
     host fast paths.
+  - Make AOT `async` coroutine frames **self-describing & ASLR-independent**
+    (Milestone 7 prep): add a `u32 frame_type_id` frame header, store
+    `on_done_fn` as an index into a static `.rodata` `@jam_async_frames`
+    descriptor/dispatch table (`{ resume_fn, frame_size, field_offsets[],
+    field_type_tags[] }`), and generalize `JamAsyncResumeFn` from `double` to
+    a tagged result (`{ tag, payload, is_rejected }`).
   - Gate CI on real-world framework apps (**Hono**, **Zod**, **`jose`**, and
     **React SSR**) plus differential tests against QuickJS-NG/Node.
 - [ ] **Supply-chain & build hardening (`src/bundler/`, `src/security/`):**
   - Enforce strict workspace-root path canonicalization and symlink confinement
     in `src/bundler/resolve.blood` (blocking `../` traversal).
-  - Sign verified `.so`/`.dylib` artifacts with an Ed25519 build-pipeline key
-    and verify the signature in the host before loading.
+  - Embed a canonical 32-byte `artifact_hash` in `JamWorkerDescriptor`, sign
+    verified `.so`/`.dylib` artifacts with an Ed25519 build-pipeline key, and
+    verify the signature in the host before loading.
   - Coarsen high-resolution timers (`performance.now()`, `Date.now()`) exposed
-    to untrusted tenant code (Spectre side-channel mitigation).
+    to untrusted tenant code via the shared Clock & Entropy seam (Spectre
+    side-channel mitigation).
 - [ ] **Observability, local DX & fuzzing:**
   - Rate-limited per-tenant `console.log` streaming over IPC, Prometheus /
     OpenTelemetry metrics (cold-start p50/p99, active workers, RSS/PSS,
@@ -463,3 +526,43 @@ stability guarantees on real `x86_64` and `aarch64` Linux machines / CI.
 3. Measured `smaps_rollup` PSS supports **>3,000 workers/GiB**, and the 24-hour
    Linux soak test holds flat RSS with zero FD/zombie leaks while meeting all
    latency and density targets in [docs/architecture.md](docs/architecture.md).
+
+---
+
+## Milestone 7 — Compiler-native durable continuations & deterministic time-travel replay
+
+Exploit `jam`'s explicit LLVM coroutine state machines, contiguous Tier-2
+request arenas, opaque handle tables, and 100% host-proxied IPC to unlock
+bit-exact production request replay and zero-RAM hibernatable `async`
+continuations across hosts.
+
+- [ ] **Bit-exact production time-travel replay (`jam replay <capture.jrec>`):**
+  - Add an optional, zero-overhead-when-disabled host IPC frame tap recording
+    the inbound request, `fetch()` / `env` RPC responses, timer events,
+    Clock & Entropy stream, and pinned `artifact_hash` into a compact `.jrec`
+    capture file.
+  - Build `jam replay <capture.jrec>` to load the exact pinned `.so`/`.dylib`
+    locally and deterministically re-execute the recorded IPC + Clock/Entropy
+    stream, reproducing exact responses, exceptions, and `.jam_frames` traces.
+- [ ] **Compiler-native durable `async` continuations (`jam.sleep`, `jam.waitForEvent`):**
+  - Implement portable continuation snapshot & restore using the `.rodata`
+    `@jam_async_frames` field descriptors (`frame_type_id`, `state`, typed
+    spilled locals), Tier-2 bump-arena pointer relocation, opaque handle
+    validation (rejecting unserializable live streaming handles with a clear
+    error), and `JS_WriteObject` / `JS_ReadObject` serialization for hybrid
+    QuickJS-NG frames.
+  - Hibernate suspended durable requests to host storage (0 bytes worker RAM)
+    pinned to `artifact_hash`, and resume them later—even on a different host
+    with different ASLR layout—by spawning the pinned artifact from the zygote,
+    rehydrating the frame chain + arena, and invoking `resume()`.
+
+**Acceptance check.**
+1. A production-style failing request involving `fetch()`, `crypto.randomUUID()`,
+   `Date.now()`, and timers is captured to a `.jrec` file and replayed via
+   `jam replay` with byte-identical output and `.jam_frames` stack trace across
+   repeated runs.
+2. An `async` worker awaiting `jam.sleep(...)` and `jam.waitForEvent(...)`
+   serializes its coroutine chain + Tier-2 arena, terminates the worker process
+   (0 bytes RAM), survives a new deploy of a different `artifact_hash`, and
+   resumes cleanly in a fresh worker process (different PID/ASLR) to completion
+   with zero leaks under `--asan` and `--ubsan`.
