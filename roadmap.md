@@ -5,12 +5,14 @@ Workers runtime built in Blood on top of [`tsb`](../tsb), LLVM IR, QuickJS-NG,
 and zygote-forked Linux process sandboxes. See
 [docs/architecture.md](docs/architecture.md) for the full architecture spec.
 
-**Current milestone** — **Milestone 0 complete!** `tsb`'s read-only Semantic
-API is exposed, `jam` links directly to `../tsb` in Blood, QuickJS-NG and our
-Tier-2 bump arena C11 glue pass under ASan and UBSan, and `jam preflight`
-verifies LLVM IR → PIC shared-library compilation. Next up is **Milestone 1**
-(the end-to-end vertical slice and first benchmark gate against Bun 1.5 and
-QuickJS-NG).
+**Current milestone** — **Milestone 3 complete!** The core AOT compiler
+(`tsb` Semantic API → Jam SSA IR → LLVM IR → `.so`/`.dylib`), whole-program
+bundler with build-time QuickJS-NG bytecode, clean self-re-execed CoW zygote,
+belt-and-suspenders preemption, portable `seccomp-bpf` allowlist, and static
+ELF64/Mach-O artifact verifier are all built and passing (`19/19` tests, `0`
+lint findings, clean under `--asan` and `--ubsan`). Next up is **Milestone 4**
+(live Linux kernel verification, WinterCG Web Standards, host-proxied outbound
+`fetch()`, and concurrent streaming IPC).
 
 Checked boxes describe delivered and verified capabilities. Open boxes describe
 remaining work. Every milestone has an explicit **Acceptance check** that must
@@ -22,16 +24,22 @@ pass before moving on.
    `async fetch(req)` worker compiling through `tsb` → LLVM IR → `.so`/`.dylib`
    → zygote + IPC and measure cold start, RSS, and req/s before building the
    full runtime surface.
-2. **Achieve full JS/TS + npm soundness (Milestone 2).** Add whole-program
-   bundling, guarded QuickJS-NG fallback, escape analysis, and stack traces,
-   verified differentially against QuickJS-NG/Node.
-3. **Lock down the sandbox (Milestone 3).** Enforce Linux namespaces, cgroups,
-   seccomp, loop preemption, and build-time artifact verification with active
-   adversarial tests.
-4. **Deliver the v1 Workers platform (Milestone 4).** Implement WinterCG APIs,
-   Node shims, all v1 host-proxied capabilities, and scale-to-zero pooling.
-5. **Optimize for peak speed and density (Milestone 5).** Push devirtualization,
-   zero-copy streaming, `io_uring`, and continuous benchmark parity/leadership.
+2. **Achieve JS/TS + npm soundness & CoW density (Milestone 2).** Add
+   whole-program bundling, precompiled QuickJS-NG bytecode, guarded fallback,
+   escape analysis, merged `.jam_frames` stack traces, and pure-AOT CoW zygote
+   density hardening.
+3. **Lock down the sandbox & build verifier (Milestone 3).** Implement Linux
+   namespaces/cgroups/seccomp-bpf, monotonic atomic loop preemption, host
+   watchdog `SIGKILL`, and static ELF64/Mach-O + `package.json` verification.
+4. **Prove Linux isolation & deliver WinterCG streaming I/O (Milestone 4).**
+   Verify the real Linux kernel sandbox and >3,000 workers/GiB density in CI,
+   add true concurrent `stream_id` multiplexing with backpressure, CPU-time
+   preemption, WinterCG Web Standards, and SSRF-safe host-proxied `fetch()`.
+5. **Ship a production multi-tenant platform (Milestone 5).** Build the
+   multi-tenant router/pool supervisor, expand per-function AOT lowering to run
+   real frameworks (Hono, Zod, `jose`, React SSR), sandbox the compiler
+   pipeline + sign artifacts, and lock in observability, fuzzing, and 24-hour
+   soak stability.
 
 ---
 
@@ -219,81 +227,117 @@ VM emulation on macOS and ready for live Linux kernel run):
 
 ---
 
-## Milestone 4 — WinterCG Web Standards, Node shims & v1 capabilities
+## Milestone 4 — Live Linux verification, WinterCG Web Standards & concurrent streaming I/O
 
-Turn the hardened runtime into a complete, usable multi-tenant Workers platform.
+Validate the Linux sandbox and memory density on real kernels, and add the
+async I/O and Web Standard APIs that real Workers need.
 
-- [ ] Upgrade the **IPC layer** (`src/ipc/`) with per-`stream_id`
-  credit-based backpressure (`WINDOW_UPDATE`) and optional `memfd`/POSIX `shm`
-  ring buffers for zero-copy large HTTP bodies and streaming.
-- [ ] Implement the **WinterCG Web Standards core** (`src/worker/`, native
-  Blood/C fast paths):
-  - `Request`, `Response`, `Headers`, `fetch`, `URL`, `URLSearchParams`.
+- [ ] **Live Linux kernel verification & CI (`x86_64` & `aarch64`):**
+  - Wire sealed `memfd_create` + `SCM_RIGHTS` FD passing +
+    `dlopen("/proc/self/fd/N")` + empty read-only `pivot_root` end to end so
+    workers have zero filesystem visibility and zero disk TOCTOU.
+  - Run real kernel adversarial tests on Linux CI confirming `openat`,
+    `socket`, `connect`, `fork`, `clone`, and `execve` terminate immediately
+    with `WTERMSIG == SIGSYS`, and verifying `cgroups v2` (`memory.max`,
+    `cpu.max`, `pids.max`) hard caps.
+  - Measure real `smaps_rollup` PSS across 1,000+ live workers on Linux to
+    verify the **>3,000 workers/GiB** density target.
+- [ ] **Concurrent `stream_id` multiplexing & credit-based backpressure (`runtime/ipc.*`, `runtime/zygote.c`):**
+  - Drive multiple suspended async coroutines and QuickJS-NG Promises
+    concurrently on a single worker `epoll`/`kqueue` loop so an `await fetch()`
+    never blocks other requests on the same worker.
+  - Add per-`stream_id` `WINDOW_UPDATE` credits for bounded streaming request
+    and response bodies (SSE, large uploads, LLM token streams) with strict
+    frame/header/body size caps.
+- [ ] **CPU-time vs. wall-time preemption split:**
+  - Bill compute preemption against CPU time (`ITIMER_VIRTUAL` /
+    `CLOCK_PROCESS_CPUTIME_ID`) while keeping a separate wall-clock timeout so
+    waiting on async I/O (`await fetch()`) does not falsely trigger CPU timeout.
+- [ ] **WinterCG Web Standards core & minimal Node shims (`src/worker/`, native C/Blood fast paths):**
+  - `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`.
   - `ReadableStream`, `WritableStream`, `TransformStream`.
   - `TextEncoder`, `TextDecoder`, `structuredClone`, `AbortController`,
     `EventTarget`, `console`, `setTimeout`/`clearTimeout`, `queueMicrotask`.
   - WebCrypto (`crypto.getRandomValues`, `crypto.subtle` HMAC/SHA/AES/RSA/ECDSA
-    backed by native crypto).
-- [ ] Implement **lightweight Node shims**: `Buffer`, `events` (`EventEmitter`),
-  `process.env`, `util`.
-- [ ] Implement all **v1 host-proxied capabilities** (`src/host/`):
-  - **Outbound `fetch()`** with host-terminated TLS, configurable egress
-    policies, and SSRF protection (blocking loopback, RFC1918, link-local, and
-    cloud metadata IPs).
-  - **`ctx.waitUntil()`** lifecycle tracking (deferring arena reset until
-    bounded background promises settle) + structured telemetry/log batching.
-  - **WebSockets & SSE** multiplexed over the worker IPC socketpair.
-  - **KV storage binding** (`get`, `put`, `delete`, `list`) with strict tenant
-    namespace isolation and quota checks.
-  - **SQLite / relational storage binding** (`exec`, `query`, `batch`) with
-    parameterized queries and tenant-isolated databases.
-  - **Worker-to-worker service bindings** (direct host-routed IPC dispatch
-    between tenant workers bypassing public HTTP).
-- [ ] Implement the **Pool Manager** (`src/host/`):
-  - Scale-to-zero cold spawning via zygote.
-  - Per-tenant concurrency limits and horizontal scaling across multiple worker
-    processes.
-  - LRU eviction of idle worker processes under host memory pressure.
+    backed by BoringSSL/OpenSSL).
+  - Minimal Node shims: `Buffer`, `events` (`EventEmitter`), `process.env`.
+- [ ] **Host-proxied outbound `fetch()`, `ctx.waitUntil()`, and capability-scoped `env` bindings:**
+  - Host egress proxy with TLS termination, connection pooling, DNS pinning,
+    configurable allow/deny policies, and strict **SSRF protection** (blocking
+    loopback, RFC1918, link-local, and cloud metadata `169.254.169.254`).
+  - `ctx.waitUntil()` lifecycle tracking (bounded background promises drained
+    before Tier-2 arena reset / worker shutdown).
+  - Generic capability-scoped `env` binding RPC over IPC (secrets + reference
+    tenant-isolated KV / SQLite host adapters) rather than ambient authority.
 
 **Acceptance check.**
-1. Web Platform / WinterCG conformance subset passes for `URL`, `Headers`,
+1. Linux CI (`x86_64`/`aarch64`) passes all 19+ tests with live `SIGSYS`
+   syscall-escape enforcement, `memfd` + `pivot_root` loading, `cgroups v2`
+   memory/CPU/PID caps, and measured PSS supporting **>3,000 workers/GiB**.
+2. Web Platform / WinterCG conformance subset passes for `URL`, `Headers`,
    `Request`/`Response`, Streams, `TextEncoder`/`TextDecoder`, WebCrypto, and
    `Buffer`.
-2. End-to-end integration tests exercise a multi-worker app using inbound HTTP,
-   outbound `fetch()` (including blocked SSRF to `127.0.0.1` / `169.254.169.254`),
-   `ctx.waitUntil()`, WebSocket echo, SSE streaming, KV, SQLite, and
-   worker-to-worker service RPC.
-3. Scale-to-zero and LRU eviction test boots 500 distinct tenant workers under
-   a tight host RAM cap, verifying graceful eviction and `< 5 ms` cold revival.
+3. Concurrent streaming & egress integration tests verify multiplexed SSE/large
+   streaming with backpressure, blocked SSRF (`127.0.0.1`, `169.254.169.254`),
+   async `fetch()` surviving beyond the CPU-time budget, and `ctx.waitUntil()`.
 
 ---
 
-## Milestone 5 — Peak performance, density tuning & production readiness
+## Milestone 5 — Multi-tenant supervisor, real-world AOT compatibility & production readiness
 
-Push runtime throughput, build latency, and memory density to their limits.
+Turn the single-worker runtime into a deployable, hardened multi-tenant
+platform capable of running real-world TypeScript frameworks in production.
 
-- [ ] Optimize **AOT hot paths**:
-  - Whole-program devirtualization and fixed-offset class/record structs with
-    inline fast-path field loads.
-  - Native Blood/C fast paths for `JSON.parse`, `JSON.stringify`, `Headers`,
-    `URL`, and string concatenation avoiding QuickJS allocations.
-  - Linux `io_uring` async networking on the host proxy + `memfd` zero-copy
-    streaming end-to-end.
-- [ ] Optimize **developer workflow (`jam dev`)**:
-  - Fast `-O0`/`-O1` LLVM pipeline for sub-second edit-compile-reload cycles.
-  - Content-hashed caching of compiled `node_modules` IR/object units across
-    deploys.
-- [ ] Run **fuzzing & 24-hour soak testing**:
-  - Fuzz the IPC binary framing decoder, ELF verifier, and AOT compiler on
-    malformed TS/JS inputs.
-  - 24-hour continuous multi-tenant soak test verifying zero RSS drift, zero FD
-    leaks, and zero zombie processes.
-- [ ] Maintain a **continuous comparative benchmark suite** tracking cold
-  start, 1,000-worker RSS density, p50/p99 latency, and sustained req/s against
-  **Bun 1.5 AOT**, **QuickJS-NG**, and **Cloudflare `workerd`**.
+- [ ] **Multi-tenant host router & worker pool supervisor (`src/host/`):**
+  - Route incoming HTTP by `Host` / path / tenant ID across thousands of
+    isolated workers (designed to sit cleanly behind Envoy/Pingora/Caddy for
+    edge TLS & HTTP/2, with health checks and graceful request draining).
+  - Scale-to-zero cold spawning via zygote, warm worker pooling, per-tenant
+    concurrency limits, and LRU eviction of idle workers under host memory
+    pressure.
+  - Automatic recovery and crash-loop backoff when workers exit or are killed
+    by the watchdog/OOM killer, plus atomic zero-downtime deploys/rollbacks
+    (swap tenant → artifact hash and drain old workers).
+- [ ] **Real-world JS/TS compatibility & per-function hybrid AOT (`src/ir/`, `src/llvm/`):**
+  - Per-function hybrid lowering so a single unsupported construct demotes only
+    that function to QuickJS-NG instead of the whole worker.
+  - Expand native AOT lowering: closed-world object/record shapes (using
+    `fixpoint.blood` layouts), `Array<T>`/`Uint8Array`, `for`/`for..of`,
+    closures with captured environments, `try/catch/finally`, `switch`, and
+    native C/Blood fast paths for `JSON.parse`/`JSON.stringify`, `Headers`,
+    and `URL`.
+  - Gate CI on real-world framework apps (**Hono**, **Zod**, **`jose`**, and
+    **React SSR**) plus differential tests against QuickJS-NG/Node.
+- [ ] **Build-pipeline & supply-chain hardening (`src/bundler/`, `src/security/`):**
+  - Run untrusted deploy builds (`tsb` + bundler + `clang`) inside an
+    ephemeral, network-less Linux sandbox (Bubblewrap/nsjail/microVM) with
+    strict wall-clock, RAM, disk, and output caps.
+  - Enforce strict workspace-root path canonicalization and symlink confinement
+    in `src/bundler/resolve.blood` (blocking `../` traversal).
+  - Sign verified `.so` artifacts with an Ed25519 build-pipeline key and verify
+    the signature in the host before `memfd` loading.
+  - Coarsen high-resolution timers (`performance.now()`, `Date.now()`) exposed
+    to untrusted tenant code (Spectre side-channel mitigation).
+- [ ] **Observability, local DX, fuzzing & soak verification:**
+  - Rate-limited per-tenant `console.log` streaming over IPC, Prometheus /
+    OpenTelemetry metrics (cold-start p50/p99, active workers, PSS, preemption
+    and OOM counters, egress latency), and source-mapped `.jam_frames` traces.
+  - `jam dev` watch/hot-reload workflow (fast `-O0`/`-O1` compile mode) and a
+    standard declarative config file (`jam.toml` / `wrangler.toml` subset).
+  - Continuous fuzzing of the IPC framing decoder, ELF64/Mach-O verifier, and
+    AOT compiler on malformed inputs, plus a **24-hour multi-tenant soak test**
+    verifying zero RSS drift, zero FD leaks, and zero zombie processes.
+  - Continuous Linux CI benchmarks tracking cold start, 1,000-worker PSS
+    density, p50/p99 latency, and sustained req/s against **Bun AOT**,
+    **QuickJS-NG**, and **Cloudflare `workerd`**.
 
-**Acceptance check.** All target budgets from
-[docs/architecture.md](docs/architecture.md) are met and reproduced on Linux
-CI hardware: `< 5 ms` cold start, `< 2 MB` idle worker RSS post-CoW fork, zero
-leaks across a 24-hour soak, and typed TS throughput matching or exceeding
-Bun 1.5 AOT.
+**Acceptance check.**
+1. Real Hono + Zod + JWT (`jose`) + streaming SSR apps deploy cleanly via
+   `jam build` inside the ephemeral build sandbox, pass Ed25519 + ELF64
+   verification, and run end-to-end behind the multi-tenant pool supervisor.
+2. Scale-to-zero & eviction test boots 500 distinct tenant workers under a tight
+   host RAM cap, proving graceful LRU eviction, crash-loop recovery, atomic
+   zero-downtime deploy draining, and `< 5 ms` cold revival.
+3. Fuzzers run clean with zero crashes/UB, and a 24-hour Linux soak test holds
+   flat RSS, zero FD/zombie leaks, and meets all latency/density targets from
+   [docs/architecture.md](docs/architecture.md).
