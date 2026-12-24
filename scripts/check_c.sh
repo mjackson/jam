@@ -4,7 +4,7 @@ set -euo pipefail
 # Mechanical C safety & budget guardrail for Jam.
 # Enforces:
 #   1. Explicit allowlist of first-party C/H files across the ENTIRE repo (no symlinks, no deep subdirs, no stray C/C++/asm)
-#   2. package.blood `c_sources` cross-check against ALLOWED_FILES + third_party/quickjs-ng/
+#   2. package.blood `c_sources` cross-check against ALLOWED_FILES + vendor/quickjs-ng/
 #   3. Hard total line-count cap (ratcheted tightly down as C is migrated to Blood)
 #   4. Zero forbidden unsafe libc calls (source grep + compiled object `nm -u` symbol check)
 #   5. Zero diagnostic-suppression escapes (`#pragma clang diagnostic ignored`, `__clang_analyzer__`)
@@ -49,7 +49,7 @@ if find runtime -type l | grep -q .; then
     exit 1
 fi
 
-# 1b. Scan ENTIRE repo (excluding third_party/, .cache/, .blood/, .git/) for ANY C/C++/asm/inc files.
+# 1b. Scan ENTIRE repo (excluding vendor/, .cache/, .blood/, .git/) for ANY C/C++/asm/inc files.
 actual_files=()
 while IFS= read -r f; do
     f="${f#./}"
@@ -62,13 +62,13 @@ while IFS= read -r f; do
     fi
     actual_files+=("$f")
 done < <(find . \
-    \( -path './third_party' -o -path './.cache' -o -path './.blood' -o -path './.git' -o -path './target' -o -path './build' \) -prune -o \
+    \( -path './vendor' -o -path './.cache' -o -path './.blood' -o -path './.git' -o -path './target' -o -path './build' \) -prune -o \
     -type f \( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.S' -o -name '*.s' -o -name '*.inc' -o -name '*.inl' \) \
     -print | sort)
 
-# 1c. Cross-check package.blood `c_sources` entries against ALLOWED_FILES + third_party/quickjs-ng/.
+# 1c. Cross-check package.blood `c_sources` entries against ALLOWED_FILES + vendor/quickjs-ng/.
 while IFS= read -r src; do
-    if [[ "$src" == third_party/quickjs-ng/*.c ]]; then
+    if [[ "$src" == vendor/quickjs-ng/*.c ]]; then
         continue
     fi
     if ! is_allowed "$src"; then
@@ -121,7 +121,7 @@ for f in "${HOST_C_FILES[@]}"; do
     obj="$TMP_DIR/$(basename "$f").o"
     clang -c -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
         -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
-        -Iruntime -isystem third_party/quickjs-ng \
+        -Iruntime -isystem vendor/quickjs-ng \
         "$f" -o "$obj"
     if nm -u "$obj" | grep -Eq '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)'; then
         echo "FAIL: compiled object '$f' imports forbidden unsafe libc symbol!" >&2
@@ -135,7 +135,7 @@ echo "check-c: strict clang -Werror + nm unsafe-symbol check passed (${#HOST_C_F
 sa_failed=0
 for f in "${HOST_C_FILES[@]}"; do
     out="$(clang --analyze -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
-        -Iruntime -isystem third_party/quickjs-ng \
+        -Iruntime -isystem vendor/quickjs-ng \
         -Xanalyzer -analyzer-output=text \
         "$f" -o "$TMP_DIR/sa.plist" 2>&1)"
     if [[ -n "$out" ]]; then

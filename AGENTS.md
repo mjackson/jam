@@ -25,7 +25,7 @@ All changes **MUST** pass every gate before landing:
    - Exact allowlist of `runtime/*.c` and `runtime/*.h` files.
    - Hard first-party C line-count ceiling (`MAX_C_LOC`, ratcheted downward as C is replaced by Blood).
    - Zero forbidden unsafe C APIs.
-   - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `runtime/*.c` files (with `-isystem third_party/quickjs-ng`).
+   - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `runtime/*.c` files (with `-isystem vendor/quickjs-ng`).
    - Zero warnings from Clang Static Analyzer (`clang --analyze`) on all first-party `runtime/*.c` files.
 3. `make test` — runs `check` + `blood test`.
 4. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `runtime/`, FFI, or LLVM codegen.

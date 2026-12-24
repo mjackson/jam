@@ -98,7 +98,7 @@ def run_qjs_benchmark():
     print("\n=== 2. QuickJS-NG (Interpreted, in-process C harness) ===")
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "qjs_bench")
-        qjs_dir = os.path.join(ROOT, "third_party", "quickjs-ng")
+        qjs_dir = os.path.join(ROOT, "vendor", "quickjs-ng")
         subprocess.check_call([
             "clang", "-O3", "-std=c11", "-DQUICKJS_NG_BUILD",
             f"-I{qjs_dir}",

@@ -96,7 +96,7 @@ pass before moving on.
   green with zero regressions or lint warnings after exposing the Semantic API.
 - [x] Initialize `~/Projects/jam` Blood package (`package.blood` depending on
   `../tsb`, `Makefile`, CI/check targets) and verify Blood builds against `tsb`.
-- [x] Vendor pinned **QuickJS-NG** under `third_party/quickjs-ng/` and build
+- [x] Vendor pinned **QuickJS-NG** under `vendor/quickjs-ng/` and build
   a minimal C11 glue static library (`runtime/qjs_adapter.h/.c`,
   `runtime/aot_abi.h/.c`) linked cleanly on both Linux and macOS.
 - [x] Add toolchain preflight checks for `opt`, `llc`, and `clang` (verifying

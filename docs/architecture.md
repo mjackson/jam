@@ -99,7 +99,7 @@ jam/
 │   ├── aot_abi.h / .c            # Shared ABI between worker .so, bump arenas, and runtime
 │   ├── sandbox_linux.c           # namespaces, cgroups v2, seccomp-bpf, memfd
 │   └── sandbox_macos.c           # Dev-mode fallback (rlimits, POSIX shm)
-├── third_party/
+├── vendor/
 │   └── quickjs-ng/               # Pinned QuickJS-NG source
 └── bench/                        # Vertical-slice & comparative benchmarks (vs Bun 1.5, QuickJS-NG)
 ```
