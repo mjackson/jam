@@ -1,0 +1,316 @@
+#include "aot_abi.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct JamArenaChunk {
+    struct JamArenaChunk *next;
+    size_t capacity;
+    size_t used;
+    unsigned char data[];
+} JamArenaChunk;
+
+struct JamArena {
+    JamArenaChunk *head;
+    JamArenaChunk *current;
+    size_t initial_bytes;
+    size_t max_bytes;
+    size_t total_capacity;
+    size_t total_used;
+};
+
+static size_t align_up(size_t value, size_t align) {
+    if (align <= 1) {
+        return value;
+    }
+    size_t mask = align - 1;
+    return (value + mask) & ~mask;
+}
+
+static JamArenaChunk *alloc_chunk(size_t capacity) {
+    JamArenaChunk *chunk = (JamArenaChunk *)malloc(sizeof(JamArenaChunk) + capacity);
+    if (!chunk) {
+        return NULL;
+    }
+    chunk->next = NULL;
+    chunk->capacity = capacity;
+    chunk->used = 0;
+    return chunk;
+}
+
+JamArena *jam_arena_create(size_t initial_bytes, size_t max_bytes) {
+    if (initial_bytes < 4096) {
+        initial_bytes = 4096;
+    }
+    if (max_bytes < initial_bytes) {
+        max_bytes = initial_bytes;
+    }
+    JamArena *arena = (JamArena *)calloc(1, sizeof(JamArena));
+    if (!arena) {
+        return NULL;
+    }
+    JamArenaChunk *first = alloc_chunk(initial_bytes);
+    if (!first) {
+        free(arena);
+        return NULL;
+    }
+    arena->head = first;
+    arena->current = first;
+    arena->initial_bytes = initial_bytes;
+    arena->max_bytes = max_bytes;
+    arena->total_capacity = initial_bytes;
+    arena->total_used = 0;
+    return arena;
+}
+
+void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
+    if (!arena || size == 0) {
+        return NULL;
+    }
+    if (align == 0) {
+        align = 8;
+    }
+
+    JamArenaChunk *chunk = arena->current;
+    size_t offset = align_up(chunk->used, align);
+    if (offset + size <= chunk->capacity) {
+        chunk->used = offset + size;
+        arena->total_used += size;
+        return chunk->data + offset;
+    }
+
+    while (chunk->next != NULL) {
+        chunk = chunk->next;
+        offset = align_up(chunk->used, align);
+        if (offset + size <= chunk->capacity) {
+            arena->current = chunk;
+            chunk->used = offset + size;
+            arena->total_used += size;
+            return chunk->data + offset;
+        }
+    }
+
+    size_t next_cap = chunk->capacity * 2;
+    if (next_cap < size + align) {
+        next_cap = align_up(size + align, 4096);
+    }
+    if (arena->total_capacity + next_cap > arena->max_bytes) {
+        if (arena->total_capacity >= arena->max_bytes) {
+            return NULL;
+        }
+        next_cap = arena->max_bytes - arena->total_capacity;
+        if (next_cap < size + align) {
+            return NULL;
+        }
+    }
+
+    JamArenaChunk *fresh = alloc_chunk(next_cap);
+    if (!fresh) {
+        return NULL;
+    }
+    chunk->next = fresh;
+    arena->current = fresh;
+    arena->total_capacity += next_cap;
+    offset = align_up(0, align);
+    fresh->used = offset + size;
+    arena->total_used += size;
+    return fresh->data + offset;
+}
+
+void jam_arena_reset(JamArena *arena) {
+    if (!arena) {
+        return;
+    }
+    JamArenaChunk *overflow = arena->head->next;
+    while (overflow != NULL) {
+        JamArenaChunk *next = overflow->next;
+        arena->total_capacity -= overflow->capacity;
+        free(overflow);
+        overflow = next;
+    }
+    arena->head->next = NULL;
+    arena->head->used = 0;
+    arena->current = arena->head;
+    arena->total_used = 0;
+}
+
+size_t jam_arena_used(const JamArena *arena) {
+    return arena ? arena->total_used : 0;
+}
+
+void jam_arena_destroy(JamArena *arena) {
+    if (!arena) {
+        return;
+    }
+    JamArenaChunk *chunk = arena->head;
+    while (chunk != NULL) {
+        JamArenaChunk *next = chunk->next;
+        free(chunk);
+        chunk = next;
+    }
+    free(arena);
+}
+
+/* ---- Host API vtable implementations ---- */
+
+static void *host_arena_alloc(JamArena *arena, uint64_t size, uint64_t align) {
+    return jam_arena_alloc(arena, (size_t)size, (size_t)align);
+}
+
+static void host_str_concat(
+    JamArena *arena,
+    const uint8_t *a_ptr, uint64_t a_len,
+    const uint8_t *b_ptr, uint64_t b_len,
+    const uint8_t **out_ptr, uint64_t *out_len
+) {
+    uint64_t total = a_len + b_len;
+    if (total == 0) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)total, 1);
+    if (!buf) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    if (a_len > 0 && a_ptr) {
+        memcpy(buf, a_ptr, (size_t)a_len);
+    }
+    if (b_len > 0 && b_ptr) {
+        memcpy(buf + a_len, b_ptr, (size_t)b_len);
+    }
+    *out_ptr = buf;
+    *out_len = total;
+}
+
+static void host_f64_to_str(
+    JamArena *arena,
+    double val,
+    const uint8_t **out_ptr, uint64_t *out_len
+) {
+    char tmp[64];
+    int n = 0;
+    if (isnan(val)) {
+        memcpy(tmp, "NaN", 3);
+        n = 3;
+    } else if (isinf(val)) {
+        if (val < 0) {
+            memcpy(tmp, "-Infinity", 9);
+            n = 9;
+        } else {
+            memcpy(tmp, "Infinity", 8);
+            n = 8;
+        }
+    } else if (val == (double)(int64_t)val && fabs(val) < 1e15) {
+        n = snprintf(tmp, sizeof(tmp), "%lld", (long long)(int64_t)val);
+    } else {
+        n = snprintf(tmp, sizeof(tmp), "%.15g", val);
+    }
+    if (n <= 0) {
+        *out_ptr = (const uint8_t *)"0";
+        *out_len = 1;
+        return;
+    }
+    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)n, 1);
+    if (!buf) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    memcpy(buf, tmp, (size_t)n);
+    *out_ptr = buf;
+    *out_len = (uint64_t)n;
+}
+
+static void host_i64_to_str(
+    JamArena *arena,
+    int64_t val,
+    const uint8_t **out_ptr, uint64_t *out_len
+) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
+    if (n <= 0) {
+        *out_ptr = (const uint8_t *)"0";
+        *out_len = 1;
+        return;
+    }
+    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)n, 1);
+    if (!buf) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    memcpy(buf, tmp, (size_t)n);
+    *out_ptr = buf;
+    *out_len = (uint64_t)n;
+}
+
+static void host_response_set(
+    JamRequestCtx *ctx,
+    int32_t status,
+    const uint8_t *body_ptr, uint64_t body_len,
+    const uint8_t *ct_ptr, uint64_t ct_len
+) {
+    if (!ctx) {
+        return;
+    }
+    ctx->res_status = status > 0 ? status : 200;
+    ctx->res_body_ptr = body_ptr ? body_ptr : (const uint8_t *)"";
+    ctx->res_body_len = body_len;
+    if (ct_ptr && ct_len > 0) {
+        ctx->res_ct_ptr = ct_ptr;
+        ctx->res_ct_len = ct_len;
+    } else {
+        ctx->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+        ctx->res_ct_len = 25;
+    }
+    ctx->res_ready = 1;
+}
+
+static int32_t host_str_eq(
+    const uint8_t *a_ptr, uint64_t a_len,
+    const uint8_t *b_ptr, uint64_t b_len
+) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    if (a_len == 0) {
+        return 1;
+    }
+    return memcmp(a_ptr, b_ptr, (size_t)a_len) == 0 ? 1 : 0;
+}
+
+static void host_schedule_resume(
+    JamRequestCtx *ctx,
+    void *frame,
+    JamAsyncResumeFn resume_fn,
+    double resolved_val
+) {
+    if (!ctx) {
+        return;
+    }
+    ctx->pending_frame = frame;
+    ctx->pending_fn = resume_fn;
+    ctx->pending_val = resolved_val;
+    ctx->has_pending = 1;
+}
+
+static const JamHostApi g_default_host_api = {
+    .abi_version = JAM_AOT_ABI_VERSION,
+    .reserved = 0,
+    .arena_alloc = host_arena_alloc,
+    .str_concat = host_str_concat,
+    .f64_to_str = host_f64_to_str,
+    .i64_to_str = host_i64_to_str,
+    .response_set = host_response_set,
+    .str_eq = host_str_eq,
+    .schedule_resume = host_schedule_resume,
+};
+
+const JamHostApi *jam_host_api_default(void) {
+    return &g_default_host_api;
+}

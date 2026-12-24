@@ -1,0 +1,182 @@
+namespace jam
+
+extern service JamRuntimeApi {
+    fn zygote_start() -> std.ffi.MutPtr<u8> = "jam_zygote_start";
+    fn zygote_stop(z: std.ffi.MutPtr<u8>) = "jam_zygote_stop";
+    fn zygote_spawn(z: std.ffi.MutPtr<u8>, so_path: [u8]) -> std.ffi.MutPtr<u8> = "jam_zygote_spawn";
+    fn worker_pid(w: std.ffi.MutPtr<u8>) -> i32 = "jam_worker_pid";
+    fn worker_rss_bytes(w: std.ffi.MutPtr<u8>) -> u64 = "jam_worker_rss_bytes";
+    fn worker_ping(w: std.ffi.MutPtr<u8>) -> i32 = "jam_worker_ping";
+    fn worker_close(w: std.ffi.MutPtr<u8>) = "jam_worker_close";
+    fn worker_request(
+        w: std.ffi.MutPtr<u8>,
+        stream_id: u32,
+        method: [u8],
+        url: [u8],
+        body: [u8],
+        @ptr mut out_status: [i32],
+        mut out_body: [u8],
+        @ptr mut out_body_len: [std.ffi.CSize],
+    ) -> i32 = "jam_worker_request";
+    fn worker_bench_batch(
+        w: std.ffi.MutPtr<u8>,
+        total_requests: u32,
+        concurrency: u32,
+        url: [u8],
+        @ptr mut out_elapsed_ns: [u64],
+    ) -> i32 = "jam_worker_bench_batch";
+    fn http_serve(w: std.ffi.MutPtr<u8>, port: u16, max_requests: u32) -> i32 = "jam_http_serve";
+    fn now_ns() -> u64 = "jam_now_ns";
+    fn worker_compile_ll(
+        ll_bytes: [u8],
+        out_path: [u8],
+        @ptr mut out_artifact_bytes: [u64],
+    ) -> i32 = "jam_worker_compile_ll";
+    fn worker_unlink(path: [u8]) = "jam_worker_unlink";
+}
+
+pub struct WorkerResponse {
+    pub status: i32
+    pub body: str
+}
+
+pub struct BenchReport {
+    pub compile_ms: f64
+    pub artifact_bytes: u64
+    pub first_cold_start_ms: f64
+    pub steady_cold_start_ms: f64
+    pub first_req_status: i32
+    pub first_req_body: str
+    pub batch_requests: u32
+    pub batch_ms: f64
+    pub req_per_sec: f64
+    pub rss_before_kb: u64
+    pub rss_after_kb: u64
+}
+
+pub fn dispatch_worker_request(
+    worker: std.ffi.MutPtr<u8>,
+    stream_id: u32,
+    method: str,
+    url: str,
+    body: str,
+) -> Option<WorkerResponse> needs { JamRuntimeApi } {
+    let m_bytes: [u8] = method
+    let u_bytes: [u8] = url
+    let b_bytes: [u8] = body
+    let status: [i32; 1] = [0]
+    let out_len: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+    let buf: Vec<u8> = Vec.with_capacity(16384)
+    for _ in 0..16384 { buf.push(0) }
+    let rc = JamRuntimeApi.worker_request(
+        worker, stream_id, m_bytes, u_bytes, b_bytes,
+        mut status, mut buf, mut out_len,
+    )
+    if rc != 0 { return .None }
+    let n = out_len[0].to_u64()
+    let sliced: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { sliced.push(buf[i]) }
+    let text = std.text.from_utf8(sliced) ?? { return .None }
+    .Some(WorkerResponse { status: status[0], body: move text })
+}
+
+pub fn run_worker_benchmark(
+    source: str,
+    out_path: str,
+    url: str,
+    batch_requests: u32,
+    concurrency: u32,
+) -> Option<BenchReport> needs { JamRuntimeApi, std.sys.Fs, std.sys.Process } {
+    let t0 = JamRuntimeApi.now_ns()
+    let built = try { compile_worker_source("/bench_worker.ts", source, out_path)? } catch {
+        tsb.Unsupported { .. } | LowerError { .. } | BuildError { .. } | std.sys.IoError { .. } => {
+            return .None
+        },
+    }
+    let t1 = JamRuntimeApi.now_ns()
+
+    let zygote = JamRuntimeApi.zygote_start()
+    if zygote.is_null() { return .None }
+
+    let cs0 = JamRuntimeApi.now_ns()
+    let path_bytes: [u8] = out_path
+    let worker = JamRuntimeApi.zygote_spawn(zygote, path_bytes)
+    if worker.is_null() {
+        JamRuntimeApi.zygote_stop(zygote)
+        return .None
+    }
+    let first = dispatch_worker_request(worker, 1, "GET", url, "") ?? {
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        return .None
+    }
+    let cs1 = JamRuntimeApi.now_ns()
+
+    let rss_before = JamRuntimeApi.worker_rss_bytes(worker) / 1024
+    let elapsed_ns: [u64; 1] = [0]
+    let url_bytes: [u8] = url
+    let rc = JamRuntimeApi.worker_bench_batch(worker, batch_requests, concurrency, url_bytes, mut elapsed_ns)
+    let rss_after = JamRuntimeApi.worker_rss_bytes(worker) / 1024
+    JamRuntimeApi.worker_close(worker)
+
+    // Measure steady-state cold start (fresh fork + dlopen + first HTTP fetch response)
+    // across 10 independent worker processes (avoids one-time macOS AMFI first-scan skew).
+    let steady_total_ns: u64 = 0
+    let steady_runs: u64 = 10
+    for _ in 0..steady_runs {
+        let s0 = JamRuntimeApi.now_ns()
+        let w = JamRuntimeApi.zygote_spawn(zygote, path_bytes)
+        if !w.is_null() {
+            let _ = dispatch_worker_request(w, 1, "GET", url, "")
+            let s1 = JamRuntimeApi.now_ns()
+            steady_total_ns += (s1 - s0)
+            JamRuntimeApi.worker_close(w)
+        }
+    }
+
+    JamRuntimeApi.zygote_stop(zygote)
+    if rc != 0 { return .None }
+
+    let batch_ms = (elapsed_ns[0].to_f64()) / 1000000.0
+    let req_per_sec = if batch_ms > 0.0 { (batch_requests.to_f64()) / (batch_ms / 1000.0) } else { 0.0 }
+    let steady_ms = ((steady_total_ns.to_f64()) / (steady_runs.to_f64())) / 1000000.0
+    .Some(BenchReport {
+        compile_ms: ((t1 - t0).to_f64()) / 1000000.0,
+        artifact_bytes: built.artifact_bytes,
+        first_cold_start_ms: ((cs1 - cs0).to_f64()) / 1000000.0,
+        steady_cold_start_ms: steady_ms,
+        first_req_status: first.status,
+        first_req_body: move first.body,
+        batch_requests,
+        batch_ms,
+        req_per_sec,
+        rss_before_kb: rss_before,
+        rss_after_kb: rss_after,
+    })
+}
+
+pub fn run_density_benchmark(out_path: str, count: u64) -> Option<(f64, u64, u64)> needs { JamRuntimeApi } {
+    let zygote = JamRuntimeApi.zygote_start()
+    if zygote.is_null() { return .None }
+    let workers: Vec<std.ffi.MutPtr<u8>> = Vec.with_capacity(count)
+    let path_bytes: [u8] = out_path
+    let t0 = JamRuntimeApi.now_ns()
+    for _ in 0..count {
+        let w = JamRuntimeApi.zygote_spawn(zygote, path_bytes)
+        if w.is_null() { break }
+        workers.push(w)
+    }
+    let t1 = JamRuntimeApi.now_ns()
+    let total_rss: u64 = 0
+    for i in 0..workers.len() {
+        let _ = JamRuntimeApi.worker_ping(workers[i])
+        total_rss += JamRuntimeApi.worker_rss_bytes(workers[i])
+    }
+    let spawned = workers.len()
+    for i in 0..workers.len() {
+        JamRuntimeApi.worker_close(workers[i])
+    }
+    JamRuntimeApi.zygote_stop(zygote)
+    let total_ms = ((t1 - t0).to_f64()) / 1000000.0
+    .Some((total_ms, spawned, total_rss / 1024))
+}

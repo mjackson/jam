@@ -1,0 +1,792 @@
+namespace jam
+
+priv fn hex_nibble(n: u8) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3",
+        4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "A", 11 => "B",
+        12 => "C", 13 => "D", 14 => "E", _ => "F",
+    }
+}
+
+priv fn escape_llvm_bytes(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b <= 126 && b != 34 && b != 92 {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("\\")
+            out.push(hex_nibble((b >> 4) & 0x0f))
+            out.push(hex_nibble(b & 0x0f))
+        }
+    }
+    out
+}
+
+priv fn fmt_llvm_f64(v: f64) -> str {
+    let s = "$v"
+    if s.contains("e") {
+        if !s.contains(".") {
+            let idx = s.find("e") ?? s.len()
+            return "${s[0..idx]}.0${s[idx..s.len()]}"
+        }
+        return s
+    }
+    if s.contains("E") {
+        if !s.contains(".") {
+            let idx = s.find("E") ?? s.len()
+            return "${s[0..idx]}.0${s[idx..s.len()]}"
+        }
+        return s
+    }
+    if !s.contains(".") {
+        return "${s}.0"
+    }
+    s
+}
+
+priv fn llvm_ty(ty: IrType) -> str {
+    match ty {
+        .Void => "void",
+        .I1 => "i1",
+        .I32 => "i32",
+        .F64 => "double",
+        .Str => "{ ptr, i64 }",
+        .Ptr | .Request | .Response | .JamVal => "ptr",
+    }
+}
+
+priv fn llvm_storage_ty(ty: IrType) -> str {
+    match ty {
+        .Void => "i8",
+        _ => llvm_ty(ty),
+    }
+}
+
+priv fn llvm_zero(ty: IrType) -> str {
+    match ty {
+        .I1 => "false",
+        .I32 => "0",
+        .F64 => "0.0",
+        .Str => "zeroinitializer",
+        _ => "null",
+    }
+}
+
+priv struct EmitFnState {
+    is_async: bool
+    frame_ty: str
+    local_base: u64
+    spill_slots: Map<u64, u64>
+    def_bb: Map<u64, u64>
+    cur_bb: u64 = 0
+    tmp_seq: u64 = 0
+}
+
+priv fn next_tmp(mut st: EmitFnState, prefix: str) -> str {
+    let n = st.tmp_seq
+    st.tmp_seq += 1
+    "%${prefix}_${n}"
+}
+
+priv fn record_use(def_bb: Map<u64, u64>, bb: u64, val: u64, mut escaped: Vec<u64>, mut seen: Set<u64>) {
+    if val == 0 { return }
+    if def_bb.lookup(val) is .Some(dbb) {
+        if dbb != bb && !seen.contains(val) {
+            seen.insert(val)
+            escaped.push(val)
+        }
+    }
+}
+
+priv fn analyze_async_spills(f: IrFunction, split: AsyncResumeSplit) -> (Map<u64, u64>, Map<u64, u64>, Vec<u64>) {
+    let def_bb: Map<u64, u64> = Map.new()
+    for s in split.states {
+        if s.await_dst is .Some(dst) {
+            def_bb.insert(dst, s.entry_bb)
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            let dst: Option<u64> = match inst {
+                .ConstF64 { dst, .. } => .Some(dst),
+                .ConstI32 { dst, .. } => .Some(dst),
+                .ConstBool { dst, .. } => .Some(dst),
+                .ConstStr { dst, .. } => .Some(dst),
+                .LoadLocal { dst, .. } => .Some(dst),
+                .BinF64 { dst, .. } => .Some(dst),
+                .CmpF64 { dst, .. } => .Some(dst),
+                .NegF64 { dst, .. } => .Some(dst),
+                .NotI1 { dst, .. } => .Some(dst),
+                .StrConcat { dst, .. } => .Some(dst),
+                .F64ToStr { dst, .. } => .Some(dst),
+                .StrEq { dst, .. } => .Some(dst),
+                .ReqUrl { dst } => .Some(dst),
+                .ReqMethod { dst } => .Some(dst),
+                .CallDirect { dst, .. } => .Some(dst),
+                .AwaitCall { .. } => .None,
+                .StoreLocal { .. } | .SetResponse { .. } => .None,
+            }
+            if dst is .Some(d) {
+                def_bb.insert(d, b.id)
+            }
+        }
+    }
+
+    let escaped: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .StoreLocal { src, .. } => { record_use(def_bb, b.id, src, mut escaped, mut seen) },
+                .BinF64 { lhs, rhs, .. } => {
+                    record_use(def_bb, b.id, lhs, mut escaped, mut seen)
+                    record_use(def_bb, b.id, rhs, mut escaped, mut seen)
+                },
+                .CmpF64 { lhs, rhs, .. } => {
+                    record_use(def_bb, b.id, lhs, mut escaped, mut seen)
+                    record_use(def_bb, b.id, rhs, mut escaped, mut seen)
+                },
+                .NegF64 { src, .. } | .NotI1 { src, .. } | .F64ToStr { src, .. } => {
+                    record_use(def_bb, b.id, src, mut escaped, mut seen)
+                },
+                .StrConcat { lhs, rhs, .. } | .StrEq { lhs, rhs, .. } => {
+                    record_use(def_bb, b.id, lhs, mut escaped, mut seen)
+                    record_use(def_bb, b.id, rhs, mut escaped, mut seen)
+                },
+                .CallDirect { args, .. } | .AwaitCall { args, .. } => {
+                    for a in args { record_use(def_bb, b.id, a, mut escaped, mut seen) }
+                },
+                .SetResponse { body, .. } => {
+                    record_use(def_bb, b.id, body, mut escaped, mut seen)
+                },
+                _ => {},
+            }
+        }
+        match b.term {
+            .CondBr { cond, .. } => { record_use(def_bb, b.id, cond, mut escaped, mut seen) },
+            .Ret { val, ty } => {
+                if ty != .Response {
+                    if val is .Some(v) { record_use(def_bb, b.id, v, mut escaped, mut seen) }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let spill_slots: Map<u64, u64> = Map.new()
+    let base = 4 + f.locals.len()
+    for i in 0..escaped.len() {
+        spill_slots.insert(escaped[i], base + i)
+    }
+    (move def_bb, move spill_slots, move escaped)
+}
+
+priv fn load_val(mut out: str, mut st: EmitFnState, f: IrFunction, v: u64) -> str {
+    if st.is_async {
+        if st.def_bb.lookup(v) is .Some(dbb) {
+            if dbb != st.cur_bb {
+                if st.spill_slots.lookup(v) is .Some(field_idx) {
+                    let ty = val_type(f, v)
+                    let lty = llvm_storage_ty(ty)
+                    let gep = next_tmp(mut st, "sp_ptr")
+                    let ld = next_tmp(mut st, "sp_val")
+                    out.push("  $gep = getelementptr inbounds ${st.frame_ty}, ptr %frame, i32 0, i32 $field_idx\n")
+                    out.push("  $ld = load $lty, ptr $gep\n")
+                    return ld
+                }
+            }
+        }
+    }
+    "%v$v"
+}
+
+priv fn maybe_spill_def(mut out: str, mut st: EmitFnState, f: IrFunction, dst: u64, ty: IrType) {
+    if !st.is_async || ty == .Void { return }
+    if st.spill_slots.lookup(dst) is .Some(field_idx) {
+        let lty = llvm_storage_ty(ty)
+        let gep = next_tmp(mut st, "sp_dst")
+        out.push("  $gep = getelementptr inbounds ${st.frame_ty}, ptr %frame, i32 0, i32 $field_idx\n")
+        out.push("  store $lty %v$dst, ptr $gep\n")
+    }
+}
+
+priv fn local_ptr_expr(mut out: str, mut st: EmitFnState, slot: u64) -> str {
+    if st.is_async {
+        let field_idx = st.local_base + slot
+        let p = next_tmp(mut st, "loc_p")
+        out.push("  $p = getelementptr inbounds ${st.frame_ty}, ptr %frame, i32 0, i32 $field_idx\n")
+        p
+    } else {
+        "%local_$slot"
+    }
+}
+
+priv fn load_ctx_arena_and_api(mut out: str, mut st: EmitFnState) -> (str, str) {
+    let ap = next_tmp(mut st, "arena_p")
+    let arena = next_tmp(mut st, "arena")
+    let api_p = next_tmp(mut st, "api_p")
+    let api = next_tmp(mut st, "api")
+    out.push("  $ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n")
+    out.push("  $arena = load ptr, ptr $ap\n")
+    out.push("  $api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n")
+    out.push("  $api = load ptr, ptr $api_p\n")
+    (move arena, move api)
+}
+
+priv fn emit_inst_llvm(
+    mut out: str,
+    mut st: EmitFnState,
+    strings: [str],
+    f: IrFunction,
+    inst: IrInst,
+    next_await_state: Option<u64>,
+) -> bool {
+    match inst {
+        .ConstF64 { dst, val } => {
+            let fv = fmt_llvm_f64(val)
+            out.push("  %v$dst = fadd double 0.0, $fv\n")
+            maybe_spill_def(mut out, mut st, f, dst, .F64)
+        },
+        .ConstI32 { dst, val } => {
+            out.push("  %v$dst = add i32 0, $val\n")
+            maybe_spill_def(mut out, mut st, f, dst, .I32)
+        },
+        .ConstBool { dst, val } => {
+            let b = if val { "true" } else { "false" }
+            out.push("  %v$dst = or i1 false, $b\n")
+            maybe_spill_def(mut out, mut st, f, dst, .I1)
+        },
+        .ConstStr { dst, str_id } => {
+            let slen = strings[str_id].len()
+            let t0 = next_tmp(mut st, "s0")
+            out.push("  $t0 = insertvalue { ptr, i64 } undef, ptr @.str.$str_id, 0\n")
+            out.push("  %v$dst = insertvalue { ptr, i64 } $t0, i64 $slen, 1\n")
+            maybe_spill_def(mut out, mut st, f, dst, .Str)
+        },
+        .LoadLocal { dst, slot, ty } => {
+            let lty = llvm_storage_ty(ty)
+            let p = local_ptr_expr(mut out, mut st, slot)
+            out.push("  %v$dst = load $lty, ptr $p\n")
+            maybe_spill_def(mut out, mut st, f, dst, ty)
+        },
+        .StoreLocal { slot, src, ty } => {
+            let lty = llvm_storage_ty(ty)
+            let sv = load_val(mut out, mut st, f, src)
+            let p = local_ptr_expr(mut out, mut st, slot)
+            out.push("  store $lty $sv, ptr $p\n")
+        },
+        .BinF64 { dst, op, lhs, rhs } => {
+            let lv = load_val(mut out, mut st, f, lhs)
+            let rv = load_val(mut out, mut st, f, rhs)
+            let mnemonic = match op {
+                .Add => "fadd",
+                .Sub => "fsub",
+                .Mul => "fmul",
+                .Div => "fdiv",
+                .Mod => "frem",
+                _ => "fadd",
+            }
+            out.push("  %v$dst = $mnemonic double $lv, $rv\n")
+            maybe_spill_def(mut out, mut st, f, dst, .F64)
+        },
+        .CmpF64 { dst, op, lhs, rhs } => {
+            let lv = load_val(mut out, mut st, f, lhs)
+            let rv = load_val(mut out, mut st, f, rhs)
+            let pred = match op {
+                .Lt => "olt",
+                .Le => "ole",
+                .Gt => "ogt",
+                .Ge => "oge",
+                .Eq => "oeq",
+                .Ne => "une",
+                _ => "oeq",
+            }
+            out.push("  %v$dst = fcmp $pred double $lv, $rv\n")
+            maybe_spill_def(mut out, mut st, f, dst, .I1)
+        },
+        .NegF64 { dst, src } => {
+            let sv = load_val(mut out, mut st, f, src)
+            out.push("  %v$dst = fneg double $sv\n")
+            maybe_spill_def(mut out, mut st, f, dst, .F64)
+        },
+        .NotI1 { dst, src } => {
+            let sv = load_val(mut out, mut st, f, src)
+            out.push("  %v$dst = xor i1 $sv, true\n")
+            maybe_spill_def(mut out, mut st, f, dst, .I1)
+        },
+        .StrConcat { dst, lhs, rhs } => {
+            let lv = load_val(mut out, mut st, f, lhs)
+            let rv = load_val(mut out, mut st, f, rhs)
+            let (arena, api) = load_ctx_arena_and_api(mut out, mut st)
+            let lp = next_tmp(mut st, "lp")
+            let ll = next_tmp(mut st, "ll")
+            let rp = next_tmp(mut st, "rp")
+            let rl = next_tmp(mut st, "rl")
+            let fnp = next_tmp(mut st, "fnp")
+            let fnv = next_tmp(mut st, "fnv")
+            let op = next_tmp(mut st, "op")
+            let ol = next_tmp(mut st, "ol")
+            let rp2 = next_tmp(mut st, "rp2")
+            let rl2 = next_tmp(mut st, "rl2")
+            let s0 = next_tmp(mut st, "s0")
+            out.push("  $lp = extractvalue { ptr, i64 } $lv, 0\n")
+            out.push("  $ll = extractvalue { ptr, i64 } $lv, 1\n")
+            out.push("  $rp = extractvalue { ptr, i64 } $rv, 0\n")
+            out.push("  $rl = extractvalue { ptr, i64 } $rv, 1\n")
+            out.push("  $fnp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 3\n")
+            out.push("  $fnv = load ptr, ptr $fnp\n")
+            out.push("  $op = alloca ptr, align 8\n")
+            out.push("  $ol = alloca i64, align 8\n")
+            out.push("  call void $fnv(ptr $arena, ptr $lp, i64 $ll, ptr $rp, i64 $rl, ptr $op, ptr $ol)\n")
+            out.push("  $rp2 = load ptr, ptr $op\n")
+            out.push("  $rl2 = load i64, ptr $ol\n")
+            out.push("  $s0 = insertvalue { ptr, i64 } undef, ptr $rp2, 0\n")
+            out.push("  %v$dst = insertvalue { ptr, i64 } $s0, i64 $rl2, 1\n")
+            maybe_spill_def(mut out, mut st, f, dst, .Str)
+        },
+        .F64ToStr { dst, src } => {
+            let sv = load_val(mut out, mut st, f, src)
+            let (arena, api) = load_ctx_arena_and_api(mut out, mut st)
+            let fnp = next_tmp(mut st, "fnp")
+            let fnv = next_tmp(mut st, "fnv")
+            let op = next_tmp(mut st, "op")
+            let ol = next_tmp(mut st, "ol")
+            let rp2 = next_tmp(mut st, "rp2")
+            let rl2 = next_tmp(mut st, "rl2")
+            let s0 = next_tmp(mut st, "s0")
+            out.push("  $fnp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 4\n")
+            out.push("  $fnv = load ptr, ptr $fnp\n")
+            out.push("  $op = alloca ptr, align 8\n")
+            out.push("  $ol = alloca i64, align 8\n")
+            out.push("  call void $fnv(ptr $arena, double $sv, ptr $op, ptr $ol)\n")
+            out.push("  $rp2 = load ptr, ptr $op\n")
+            out.push("  $rl2 = load i64, ptr $ol\n")
+            out.push("  $s0 = insertvalue { ptr, i64 } undef, ptr $rp2, 0\n")
+            out.push("  %v$dst = insertvalue { ptr, i64 } $s0, i64 $rl2, 1\n")
+            maybe_spill_def(mut out, mut st, f, dst, .Str)
+        },
+        .StrEq { dst, lhs, rhs } => {
+            let lv = load_val(mut out, mut st, f, lhs)
+            let rv = load_val(mut out, mut st, f, rhs)
+            let (_, api) = load_ctx_arena_and_api(mut out, mut st)
+            let lp = next_tmp(mut st, "lp")
+            let ll = next_tmp(mut st, "ll")
+            let rp = next_tmp(mut st, "rp")
+            let rl = next_tmp(mut st, "rl")
+            let fnp = next_tmp(mut st, "fnp")
+            let fnv = next_tmp(mut st, "fnv")
+            let rc = next_tmp(mut st, "rc")
+            out.push("  $lp = extractvalue { ptr, i64 } $lv, 0\n")
+            out.push("  $ll = extractvalue { ptr, i64 } $lv, 1\n")
+            out.push("  $rp = extractvalue { ptr, i64 } $rv, 0\n")
+            out.push("  $rl = extractvalue { ptr, i64 } $rv, 1\n")
+            out.push("  $fnp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 7\n")
+            out.push("  $fnv = load ptr, ptr $fnp\n")
+            out.push("  $rc = call i32 $fnv(ptr $lp, i64 $ll, ptr $rp, i64 $rl)\n")
+            out.push("  %v$dst = icmp ne i32 $rc, 0\n")
+            maybe_spill_def(mut out, mut st, f, dst, .I1)
+        },
+        .ReqUrl { dst } => {
+            let pp = next_tmp(mut st, "up")
+            let pl = next_tmp(mut st, "ul")
+            let p = next_tmp(mut st, "u_ptr")
+            let l = next_tmp(mut st, "u_len")
+            let s0 = next_tmp(mut st, "s0")
+            out.push("  $pp = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 4\n")
+            out.push("  $p = load ptr, ptr $pp\n")
+            out.push("  $pl = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 5\n")
+            out.push("  $l = load i64, ptr $pl\n")
+            out.push("  $s0 = insertvalue { ptr, i64 } undef, ptr $p, 0\n")
+            out.push("  %v$dst = insertvalue { ptr, i64 } $s0, i64 $l, 1\n")
+            maybe_spill_def(mut out, mut st, f, dst, .Str)
+        },
+        .ReqMethod { dst } => {
+            let pp = next_tmp(mut st, "mp")
+            let pl = next_tmp(mut st, "ml")
+            let p = next_tmp(mut st, "m_ptr")
+            let l = next_tmp(mut st, "m_len")
+            let s0 = next_tmp(mut st, "s0")
+            out.push("  $pp = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 2\n")
+            out.push("  $p = load ptr, ptr $pp\n")
+            out.push("  $pl = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 3\n")
+            out.push("  $l = load i64, ptr $pl\n")
+            out.push("  $s0 = insertvalue { ptr, i64 } undef, ptr $p, 0\n")
+            out.push("  %v$dst = insertvalue { ptr, i64 } $s0, i64 $l, 1\n")
+            maybe_spill_def(mut out, mut st, f, dst, .Str)
+        },
+        .CallDirect { dst, callee, args, ret_ty } => {
+            let arg_list = "ptr %ctx"
+            for a in args {
+                let aty = llvm_ty(val_type(f, a))
+                let av = load_val(mut out, mut st, f, a)
+                arg_list.push(", $aty $av")
+            }
+            if ret_ty == .Void {
+                out.push("  call fastcc void @fn_${callee}($arg_list)\n")
+            } else {
+                let rty = llvm_ty(ret_ty)
+                out.push("  %v$dst = call fastcc $rty @fn_${callee}($arg_list)\n")
+                maybe_spill_def(mut out, mut st, f, dst, ret_ty)
+            }
+        },
+        .AwaitCall { callee, args, .. } => {
+            let next_state = next_await_state ?? 0
+            let sp = next_tmp(mut st, "st_p")
+            out.push("  $sp = getelementptr inbounds ${st.frame_ty}, ptr %frame, i32 0, i32 0\n")
+            out.push("  store i32 $next_state, ptr $sp\n")
+            let arg_list = "ptr %ctx, ptr %frame, ptr @fn_${f.name}_resume"
+            for a in args {
+                let aty = llvm_ty(val_type(f, a))
+                let av = load_val(mut out, mut st, f, a)
+                arg_list.push(", $aty $av")
+            }
+            out.push("  call void @fn_${callee}_start($arg_list)\n")
+            out.push("  ret void\n")
+            return true
+        },
+        .SetResponse { status, body, ct_str_id } => {
+            let bv = load_val(mut out, mut st, f, body)
+            let (_, api) = load_ctx_arena_and_api(mut out, mut st)
+            let bp = next_tmp(mut st, "bp")
+            let bl = next_tmp(mut st, "bl")
+            let fnp = next_tmp(mut st, "fnp")
+            let fnv = next_tmp(mut st, "fnv")
+            let ct_len = strings[ct_str_id].len()
+            out.push("  $bp = extractvalue { ptr, i64 } $bv, 0\n")
+            out.push("  $bl = extractvalue { ptr, i64 } $bv, 1\n")
+            out.push("  $fnp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 6\n")
+            out.push("  $fnv = load ptr, ptr $fnp\n")
+            out.push("  call void $fnv(ptr %ctx, i32 $status, ptr $bp, i64 $bl, ptr @.str.$ct_str_id, i64 $ct_len)\n")
+        },
+    }
+    false
+}
+
+priv fn emit_sync_function(mut out: str, strings: [str], f: IrFunction) {
+    let rty = llvm_ty(f.ret_ty)
+    let params = "ptr %ctx"
+    for i in 0..f.param_count {
+        let pty = llvm_ty(f.locals[i].ty)
+        params.push(", $pty %arg_$i")
+    }
+    out.push("define internal fastcc $rty @fn_${f.name}($params) {\n")
+    out.push("entry_allocas:\n")
+    for i in 0..f.locals.len() {
+        let lty = llvm_storage_ty(f.locals[i].ty)
+        out.push("  %local_$i = alloca $lty, align 8\n")
+        if i < f.param_count {
+            out.push("  store $lty %arg_$i, ptr %local_$i\n")
+        } else {
+            let z = llvm_zero(f.locals[i].ty)
+            out.push("  store $lty $z, ptr %local_$i\n")
+        }
+    }
+    if !f.blocks.is_empty() {
+        out.push("  br label %bb_${f.blocks[0].id}\n")
+    } else if f.ret_ty == .Void {
+        out.push("  ret void\n")
+    } else {
+        out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+    }
+
+    let st = EmitFnState {
+        is_async: false,
+        frame_ty: "",
+        local_base: 0,
+        spill_slots: Map.new(),
+        def_bb: Map.new(),
+    }
+
+    for b in f.blocks {
+        st.cur_bb = b.id
+        out.push("bb_${b.id}:\n")
+        for inst in b.insts {
+            let _ = emit_inst_llvm(mut out, mut st, strings, f, inst, .None)
+        }
+        match b.term {
+            .Unreachable => { out.push("  unreachable\n") },
+            .Br { target } => { out.push("  br label %bb_$target\n") },
+            .CondBr { cond, then_bb, else_bb } => {
+                let cv = load_val(mut out, mut st, f, cond)
+                out.push("  br i1 $cv, label %bb_$then_bb, label %bb_$else_bb\n")
+            },
+            .Ret { val, ty } => {
+                if f.ret_ty == .Void || ty == .Void {
+                    out.push("  ret void\n")
+                } else if val is .Some(v) {
+                    let rv = load_val(mut out, mut st, f, v)
+                    out.push("  ret $rty $rv\n")
+                } else {
+                    out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                }
+            },
+        }
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_async_function(mut out: str, strings: [str], mut f: IrFunction) {
+    let split = prepare_async_states(mut f)
+    let (def_bb, spill_slots, escaped) = analyze_async_spills(f, split)
+    let frame_ty = "%Frame.${f.name}"
+
+    // Map continuation block ID -> state ID, and pre-await block ID -> next state ID.
+    let bb_to_state: Map<u64, AsyncState> = Map.new()
+    let bb_next_state: Map<u64, u64> = Map.new()
+    for s in split.states {
+        bb_to_state.insert(s.entry_bb, s)
+    }
+    for b in f.blocks {
+        if !b.insts.is_empty() {
+            let last = b.insts[b.insts.len() - 1]
+            match last {
+                .AwaitCall { .. } => {
+                    match b.term {
+                        .Br { target } => {
+                            if bb_to_state.lookup(target) is .Some(st_info) {
+                                bb_next_state.insert(b.id, st_info.state_id)
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // 1. Frame struct type: { i32 state, ptr ctx, ptr on_done_frame, ptr on_done_fn, locals..., spills... }
+    out.push("$frame_ty = type { i32, ptr, ptr, ptr")
+    for loc in f.locals {
+        out.push(", ${llvm_storage_ty(loc.ty)}")
+    }
+    for ev in escaped {
+        out.push(", ${llvm_storage_ty(val_type(f, ev))}")
+    }
+    out.push(" }\n\n")
+
+    // 2. Start function: allocates frame in Tier-2 per-request bump arena and invokes resume(frame, 0.0).
+    let start_params = "ptr %ctx, ptr %on_done_frame, ptr %on_done_fn"
+    for i in 0..f.param_count {
+        let pty = llvm_ty(f.locals[i].ty)
+        start_params.push(", $pty %arg_$i")
+    }
+    out.push("define internal void @fn_${f.name}_start($start_params) {\n")
+    out.push("entry:\n")
+    out.push("  %arena_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n")
+    out.push("  %arena = load ptr, ptr %arena_p\n")
+    out.push("  %api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n")
+    out.push("  %api = load ptr, ptr %api_p\n")
+    out.push("  %alloc_fn_p = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 2\n")
+    out.push("  %alloc_fn = load ptr, ptr %alloc_fn_p\n")
+    out.push("  %sz_ptr = getelementptr $frame_ty, ptr null, i32 1\n")
+    out.push("  %sz = ptrtoint ptr %sz_ptr to i64\n")
+    out.push("  %frame = call ptr %alloc_fn(ptr %arena, i64 %sz, i64 8)\n")
+    out.push("  %f_st = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 0\n")
+    out.push("  store i32 0, ptr %f_st\n")
+    out.push("  %f_ctx = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 1\n")
+    out.push("  store ptr %ctx, ptr %f_ctx\n")
+    out.push("  %f_odf = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 2\n")
+    out.push("  store ptr %on_done_frame, ptr %f_odf\n")
+    out.push("  %f_odfn = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 3\n")
+    out.push("  store ptr %on_done_fn, ptr %f_odfn\n")
+    for i in 0..f.locals.len() {
+        let field_idx = 4 + i
+        let lty = llvm_storage_ty(f.locals[i].ty)
+        out.push("  %f_loc_$i = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 $field_idx\n")
+        if i < f.param_count {
+            out.push("  store $lty %arg_$i, ptr %f_loc_$i\n")
+        } else {
+            out.push("  store $lty ${llvm_zero(f.locals[i].ty)}, ptr %f_loc_$i\n")
+        }
+    }
+    out.push("  tail call void @fn_${f.name}_resume(ptr %frame, double 0.0)\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
+
+    // 3. Resume function: switch dispatch across all async coroutine states.
+    out.push("define internal void @fn_${f.name}_resume(ptr %frame, double %resolved_val) {\n")
+    out.push("dispatch:\n")
+    out.push("  %ctx_p = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 1\n")
+    out.push("  %ctx = load ptr, ptr %ctx_p\n")
+    out.push("  %st_p = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 0\n")
+    out.push("  %state = load i32, ptr %st_p\n")
+    out.push("  switch i32 %state, label %coro_done [\n")
+    for s in split.states {
+        out.push("    i32 ${s.state_id}, label %bb_${s.entry_bb}\n")
+    }
+    out.push("  ]\n")
+
+    let st = EmitFnState {
+        is_async: true,
+        frame_ty: frame_ty.clone(),
+        local_base: 4,
+        spill_slots: move spill_slots,
+        def_bb: move def_bb,
+    }
+
+    for b in f.blocks {
+        st.cur_bb = b.id
+        out.push("bb_${b.id}:\n")
+        // If this block is an await continuation entry, bind the resolved value.
+        if bb_to_state.lookup(b.id) is .Some(sinfo) {
+            if sinfo.await_dst is .Some(adst) {
+                match sinfo.await_ty {
+                    .F64 => {
+                        out.push("  %v$adst = fadd double 0.0, %resolved_val\n")
+                        maybe_spill_def(mut out, mut st, f, adst, .F64)
+                    },
+                    .I1 => {
+                        out.push("  %v$adst = fcmp one double %resolved_val, 0.0\n")
+                        maybe_spill_def(mut out, mut st, f, adst, .I1)
+                    },
+                    .I32 => {
+                        out.push("  %v$adst = fptosi double %resolved_val to i32\n")
+                        maybe_spill_def(mut out, mut st, f, adst, .I32)
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let ended_with_await = false
+        let next_st_opt = bb_next_state.lookup(b.id)
+        for inst in b.insts {
+            if emit_inst_llvm(mut out, mut st, strings, f, inst, next_st_opt) {
+                ended_with_await = true
+                break
+            }
+        }
+        if ended_with_await { continue }
+
+        match b.term {
+            .Unreachable => { out.push("  ret void\n") },
+            .Br { target } => { out.push("  br label %bb_$target\n") },
+            .CondBr { cond, then_bb, else_bb } => {
+                let cv = load_val(mut out, mut st, f, cond)
+                out.push("  br i1 $cv, label %bb_$then_bb, label %bb_$else_bb\n")
+            },
+            .Ret { val, ty } => {
+                if f.is_fetch_entry {
+                    out.push("  ret void\n")
+                } else {
+                    let res_f64 = "0.0"
+                    if val is .Some(v) {
+                        if ty == .F64 {
+                            res_f64 = load_val(mut out, mut st, f, v)
+                        } else if ty == .I1 {
+                            let bv = load_val(mut out, mut st, f, v)
+                            let cvt = next_tmp(mut st, "b2d")
+                            out.push("  $cvt = uitofp i1 $bv to double\n")
+                            res_f64 = cvt
+                        } else if ty == .I32 {
+                            let iv = load_val(mut out, mut st, f, v)
+                            let cvt = next_tmp(mut st, "i2d")
+                            out.push("  $cvt = sitofp i32 $iv to double\n")
+                            res_f64 = cvt
+                        }
+                    }
+                    let odf_p = next_tmp(mut st, "odf_p")
+                    let odf = next_tmp(mut st, "odf")
+                    let odfn_p = next_tmp(mut st, "odfn_p")
+                    let odfn = next_tmp(mut st, "odfn")
+                    let has_cb = next_tmp(mut st, "has_cb")
+                    let lbl_cb = next_tmp(mut st, "cb")
+                    let lbl_end = next_tmp(mut st, "end")
+                    // Strip leading '%' for block label names.
+                    let lb_cb = lbl_cb[1..lbl_cb.len()]
+                    let lb_end = lbl_end[1..lbl_end.len()]
+                    out.push("  $odf_p = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 2\n")
+                    out.push("  $odf = load ptr, ptr $odf_p\n")
+                    out.push("  $odfn_p = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 3\n")
+                    out.push("  $odfn = load ptr, ptr $odfn_p\n")
+                    out.push("  $has_cb = icmp ne ptr $odfn, null\n")
+                    out.push("  br i1 $has_cb, label %$lb_cb, label %$lb_end\n")
+                    out.push("$lb_cb:\n")
+                    let (_, api) = load_ctx_arena_and_api(mut out, mut st)
+                    let sch_p = next_tmp(mut st, "sch_p")
+                    let sch_fn = next_tmp(mut st, "sch_fn")
+                    out.push("  $sch_p = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 8\n")
+                    out.push("  $sch_fn = load ptr, ptr $sch_p\n")
+                    out.push("  call void $sch_fn(ptr %ctx, ptr $odf, ptr $odfn, double $res_f64)\n")
+                    out.push("  br label %$lb_end\n")
+                    out.push("$lb_end:\n")
+                    out.push("  ret void\n")
+                }
+            },
+        }
+    }
+    out.push("coro_done:\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
+}
+
+/// Emit complete, self-contained opaque-pointer LLVM IR (`.ll`) from a Jam `IrModule`.
+/// The compiled shared library imports zero external symbols (host functions are
+/// supplied via `JamHostApi*` during `jam_worker_init`).
+pub fn emit_llvm_ir(mut m: IrModule) -> str {
+    let out = "; ModuleID = 'jam_worker'\n"
+    out.push("; Direct LLVM IR emitted by Jam AOT compiler\n\n")
+
+    // Core ABI types matching runtime/aot_abi.h
+    out.push("%JamHostApi = type { i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n")
+    out.push("%JamRequestCtx = type { ptr, ptr, ptr, i64, ptr, i64, ptr, i64, i32, i32, ptr, i64, ptr, i64, ptr, ptr, double, i32, i32 }\n")
+    out.push("%JamWorkerDescriptor = type { i32, i32, ptr, ptr, i32, ptr, ptr }\n\n")
+
+    // Interned string literal globals (NUL-terminated for C interop & Mach-O safety).
+    out.push("@.entry_name = private unnamed_addr constant [6 x i8] c\"fetch\\00\"\n")
+    for i in 0..m.strings.len() {
+        let s = m.strings[i]
+        let n = s.len() + 1
+        let esc = escape_llvm_bytes(s)
+        out.push("@.str.$i = private unnamed_addr constant [$n x i8] c\"${esc}\\00\"\n")
+    }
+    out.push("\n")
+
+    // Host API global pointer + init hook.
+    out.push("@g_host_api = internal global ptr null, align 8\n\n")
+    out.push("define internal void @jam_worker_init(ptr %api) {\n")
+    out.push("entry:\n")
+    out.push("  store ptr %api, ptr @g_host_api, align 8\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
+
+    // Emit all functions (sync helpers and async coroutine state machines).
+    let fetch_param_count: u64 = 0
+    for i in 0..m.functions.len() {
+        if m.functions[i].is_fetch_entry {
+            fetch_param_count = m.functions[i].param_count
+        }
+        if m.functions[i].is_async {
+            emit_async_function(mut out, m.strings, mut m.functions[i])
+        } else {
+            emit_sync_function(mut out, m.strings, m.functions[i])
+        }
+    }
+
+    // Exported fetch entry point called by zygote worker loop.
+    out.push("define dso_local i32 @jam_worker_fetch(ptr %ctx) {\n")
+    out.push("entry:\n")
+    let fetch_args = "ptr %ctx, ptr null, ptr null"
+    if fetch_param_count >= 1 {
+        fetch_args.push(", ptr %ctx")
+    }
+    out.push("  call void @fn_fetch_start($fetch_args)\n")
+    out.push("  ret i32 0\n")
+    out.push("}\n\n")
+
+    // Exported worker descriptor symbol discovered by dlsym(handle, "jam_worker_descriptor").
+    out.push("@jam_worker_descriptor = dso_local constant %JamWorkerDescriptor {\n")
+    out.push("  i32 1,\n")
+    out.push("  i32 0,\n")
+    out.push("  ptr @.entry_name,\n")
+    out.push("  ptr null,\n")
+    out.push("  i32 0,\n")
+    out.push("  ptr @jam_worker_init,\n")
+    out.push("  ptr @jam_worker_fetch\n")
+    out.push("}\n")
+
+    out
+}

@@ -1,0 +1,205 @@
+namespace jam
+
+pub fn analyze_narrowed_demo(source: str) -> (u64, u64) fails { tsb.Unsupported } {
+    let program = tsb.new_program()
+    let id = tsb.add_source(mut program, "/worker.ts", source.clone())?
+    let sem = tsb.check_program_semantic(mut program)
+    let root = program.files[id].tree.root
+    let num_at = source.find("return x * 2") ?? 0
+    let str_at = source.find("return x.length") ?? 0
+    let num_span = find_ident_span(source, root, "x", num_at) ?? tsb.Span { start: 0, end: 0 }
+    let str_span = find_ident_span(source, root, "x", str_at) ?? tsb.Span { start: 0, end: 0 }
+    let num_ty = tsb.semantic_type_at(sem, id, num_span.start, num_span.end) ?? tsb.TYPE_BAD
+    let str_ty = tsb.semantic_type_at(sem, id, str_span.start, str_span.end) ?? tsb.TYPE_BAD
+    (tsb.semantic_widen_type(sem, num_ty), tsb.semantic_widen_type(sem, str_ty))
+}
+
+priv fn find_ident_span(text: str, n: tsb.Node, target: str, after: u64) -> Option<tsb.Span> {
+    if n.kind == .Identifier && n.start >= after && tsb.semantic_node_text(text, n) == target {
+        return .Some(tsb.Span { start: n.start, end: n.span.end })
+    }
+    for child in n.children {
+        if find_ident_span(text, child, target, after) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn default_out_ext() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let info = check_llvm_toolchain()?
+    if info.target_triple.contains("darwin") || info.target_triple.contains("apple") { "dylib" } else { "so" }
+}
+
+priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) ?? fallback
+}
+
+priv fn cmd_build(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: jam build <worker.ts> [-o <out.dylib|.so>] [--emit-ll]")
+        return 2
+    }
+    let ts_path = args[1]
+    let out_path = ""
+    let keep_ll = false
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "-o" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--emit-ll" {
+            keep_ll = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if out_path.is_empty() {
+        let ext = default_out_ext()?
+        out_path = "${ts_path}.$ext"
+    }
+    let res = try { compile_worker_file(ts_path, out_path, keep_ll)? } catch {
+        tsb.Unsupported { .. } => {
+            std.sys.Stdio.eprintln("jam build: unsupported TypeScript syntax")
+            return 1
+        },
+        LowerError { message, at } => {
+            std.sys.Stdio.eprintln("jam build: lower error at byte $at: $message")
+            return 1
+        },
+        BuildError { message } => {
+            std.sys.Stdio.eprintln("jam build: $message")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("jam build: I/O error reading/writing '$ts_path'")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("built ${res.out_path} (${res.artifact_bytes} bytes, LLVM IR ${res.ir_bytes} bytes)\n")?
+    0
+}
+
+priv fn cmd_serve(args: [str]) -> u8 needs { JamRuntimeApi, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: jam serve <worker.dylib|.so> [--port 8787] [--max-requests 0]")
+        return 2
+    }
+    let so_path = args[1]
+    let port: u64 = 8787
+    let max_reqs: u64 = 0
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--port" && i + 1 < args.len() {
+            port = parse_u64_arg(args[i + 1], 8787)
+            i += 2
+        } else if args[i] == "--max-requests" && i + 1 < args.len() {
+            max_reqs = parse_u64_arg(args[i + 1], 0)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let zygote = JamRuntimeApi.zygote_start()
+    if zygote.is_null() {
+        std.sys.Stdio.eprintln("jam serve: failed to start zygote")
+        return 1
+    }
+    let pbytes: [u8] = so_path
+    let worker = JamRuntimeApi.zygote_spawn(zygote, pbytes)
+    if worker.is_null() {
+        JamRuntimeApi.zygote_stop(zygote)
+        std.sys.Stdio.eprintln("jam serve: failed to spawn worker for $so_path")
+        return 1
+    }
+    let pid = JamRuntimeApi.worker_pid(worker)
+    let rss_kb = JamRuntimeApi.worker_rss_bytes(worker) / 1024
+    std.sys.Stdio.write_out("jam listening on http://127.0.0.1:$port (worker pid=$pid rss=${rss_kb}KB)\n")?
+    let rc = JamRuntimeApi.http_serve(worker, port.to_u16(), max_reqs.to_u32())
+    JamRuntimeApi.worker_close(worker)
+    JamRuntimeApi.zygote_stop(zygote)
+    if rc == 0 { 0 } else { 1 }
+}
+
+priv fn cmd_bench(args: [str]) -> u8 needs { JamRuntimeApi, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let ext = default_out_ext()?
+    let reqs: u32 = if args.len() >= 2 { parse_u64_arg(args[1], 10000).to_u32() } else { 10000 }
+    let conc: u32 = if args.len() >= 3 { parse_u64_arg(args[2], 32).to_u32() } else { 32 }
+    let density_n: u64 = if args.len() >= 4 { parse_u64_arg(args[3], 100) } else { 100 }
+
+    let hello_src = "export default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response(\"{\\\"ok\\\":true,\\\"url\\\":\\\"\" + req.url + \"\\\"}\");\n  }\n};\n"
+    let compute_src = "async function computeSum(n: number): Promise<number> {\n  let sum = 0;\n  let i = 1;\n  while (i <= n) {\n    sum += i;\n    i += 1;\n  }\n  return sum;\n}\nfunction bonus(x: number): number {\n  return x * 2 + 1;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    const s = await computeSum(1000);\n    const b = bonus(s);\n    return new Response(\"{\\\"url\\\":\\\"\" + req.url + \"\\\",\\\"sum\\\":\" + s + \",\\\"bonus\\\":\" + b + \"}\");\n  }\n};\n"
+
+    let hello_so = "/tmp/jam_bench_hello.$ext"
+    let compute_so = "/tmp/jam_bench_compute.$ext"
+
+    std.sys.Stdio.write_out("jam Milestone 1 benchmark (reqs=$reqs concurrency=$conc density=$density_n)\n")?
+    if run_worker_benchmark(hello_src, hello_so, "/hello", reqs, conc) is .Some(r) {
+        std.sys.Stdio.write_out("  [hello]   size=${r.artifact_bytes}B compile=${r.compile_ms}ms cold=${r.steady_cold_start_ms}ms (first_dlopen=${r.first_cold_start_ms}ms) rps=${r.req_per_sec} batch=${r.batch_ms}ms rss=${r.rss_before_kb}KB->${r.rss_after_kb}KB body=${r.first_req_body}\n")?
+    } else {
+        std.sys.Stdio.eprintln("jam bench: hello benchmark failed")
+        return 1
+    }
+    if run_worker_benchmark(compute_src, compute_so, "/compute", reqs, conc) is .Some(r) {
+        std.sys.Stdio.write_out("  [compute] size=${r.artifact_bytes}B compile=${r.compile_ms}ms cold=${r.steady_cold_start_ms}ms (first_dlopen=${r.first_cold_start_ms}ms) rps=${r.req_per_sec} batch=${r.batch_ms}ms rss=${r.rss_before_kb}KB->${r.rss_after_kb}KB body=${r.first_req_body}\n")?
+    } else {
+        std.sys.Stdio.eprintln("jam bench: compute benchmark failed")
+        return 1
+    }
+    if run_density_benchmark(hello_so, density_n) is .Some((ms, spawned, total_kb)) {
+        let avg_kb = if spawned > 0 { total_kb / spawned } else { 0 }
+        std.sys.Stdio.write_out("  [density] workers=$spawned spawn_total=${ms}ms total_rss=${total_kb}KB avg_rss=${avg_kb}KB/worker\n")?
+    } else {
+        std.sys.Stdio.eprintln("jam bench: density benchmark failed")
+        return 1
+    }
+    if std.sys.Fs.exists(hello_so)? { std.sys.Fs.remove(hello_so)? }
+    if std.sys.Fs.exists(compute_so)? { std.sys.Fs.remove(compute_so)? }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-v") {
+        std.sys.Stdio.write_out("jam 0.1.0\n")?
+        return 0
+    }
+    if args.len() >= 1 && args[0] == "build" {
+        return cmd_build(args)?
+    }
+    if args.len() >= 1 && args[0] == "serve" {
+        provide { JamRuntimeApi } {
+            return cmd_serve(args)?
+        }
+    }
+    if args.len() >= 1 && args[0] == "bench" {
+        provide { JamRuntimeApi } {
+            return cmd_bench(args)?
+        }
+    }
+    if args.len() == 1 && args[0] == "preflight" {
+        provide { QjsRuntime, JamArenaApi } {
+            let info = check_llvm_toolchain()?
+            let qjs_res = qjs_smoke_eval("21 * 2") ?? -1
+            let (qjs_f64, qjs_mem) = qjs_eval_number_with_stats("6 * 7 + 0.5") ?? (0.0, 0)
+            let arena_ok = arena_smoke_roundtrip()
+            let demo_src = "export function f(x: number | string): number {\n  if (typeof x === \"number\") { return x * 2; }\n  return x.length;\n}\n"
+            let (t_num, t_str) = try { analyze_narrowed_demo(demo_src)? } catch {
+                tsb.Unsupported { .. } => (tsb.TYPE_BAD, tsb.TYPE_BAD),
+            }
+            std.sys.Stdio.write_out("jam preflight\n")?
+            std.sys.Stdio.write_out("  clang:      ${info.clang_version}\n")?
+            std.sys.Stdio.write_out("  target:     ${info.target_triple}\n")?
+            std.sys.Stdio.write_out("  opt/llc:    opt=${info.has_opt} llc=${info.has_llc}\n")?
+            std.sys.Stdio.write_out("  ll->shared: ${info.ir_shared_ok}\n")?
+            std.sys.Stdio.write_out("  quickjs-ng: eval(21*2)=$qjs_res eval(6*7+0.5)=$qjs_f64 mem=${qjs_mem}B\n")?
+            std.sys.Stdio.write_out("  arena:      ok=$arena_ok\n")?
+            std.sys.Stdio.write_out("  tsb-seam:   narrowed=($t_num == ${tsb.TYPE_NUMBER}, $t_str == ${tsb.TYPE_STRING})\n")?
+            if info.ir_shared_ok && qjs_res == 42 && qjs_f64 == 42.5 && qjs_mem > 0 && arena_ok && t_num == tsb.TYPE_NUMBER && t_str == tsb.TYPE_STRING {
+                return 0
+            }
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("usage: jam [--version | preflight | build <worker.ts> [-o out] [--emit-ll] | serve <worker.so> [--port 8787] | bench [reqs] [conc] [density]]\n")?
+    0
+}

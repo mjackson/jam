@@ -1,0 +1,342 @@
+# Jam Architecture Design
+
+**Jam** is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript Workers runtime designed for **maximum density, sub-millisecond cold starts, and near-native throughput** on untrusted code—without embedding a heavyweight JIT engine like V8 or JavaScriptCore.
+
+Jam builds directly on [`tsb`](../tsb) (a native TypeScript compiler written in Blood), compiling TypeScript and JavaScript workers at deploy time to **LLVM IR → native machine code (`.so`/`.dylib`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes**.
+
+---
+
+## 1. Goals, Targets & Platform Matrix
+
+### Primary Goals
+1. **Strong untrusted-code isolation:** OS process boundary per tenant/worker with zero direct network or filesystem syscalls inside the worker.
+2. **Extreme worker density:** Thousands of workers per host via shared read-only AOT machine code, pre-warmed zygote copy-on-write pages, and per-request bump arenas.
+3. **Near-C speed on typed TypeScript:** Type-guided native LLVM machine code with unboxed primitives, fixed-layout structs, direct calls, and native `async`/`await` state machines—zero JIT warmup.
+4. **Full modern JS/TS + `npm` compatibility:** Guarded specialization falls back cleanly to QuickJS-NG for untyped or dynamic JavaScript with zero undefined behavior.
+
+### Target Budgets (Design North Stars)
+| Metric | Target | Notes |
+| :--- | :--- | :--- |
+| Cold start (zygote `fork` → first byte) | **< 5 ms** | Pre-warmed zygote + `dlopen` of small `.so` |
+| Base worker binary + runtime footprint | **~2–6 MB** | vs. ~19 MB+ trimmed JSC / ~95 MB full JIT runtimes |
+| Idle worker RSS (post-CoW fork) | **< 1–2 MB** | Shared `.text` + base QuickJS-NG pages across forks |
+| Typed TS hot-path throughput | **≥ Bun 1.5 AOT** | LLVM `-O3` optimizations + zero refcounting on arena/stack values |
+| Request arena teardown | **O(1) (< 1 µs)** | Single pointer reset after response + `waitUntil` finish |
+
+### Platform Matrix
+| Environment | Role | Isolation Primitives | Event Loop / Transport |
+| :--- | :--- | :--- | :--- |
+| **Linux (x86_64, ARM64)** | Production | `unshare`/namespaces, `cgroups v2`, `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf`, `memfd` | `io_uring` / `epoll`, Unix `socketpair` + `memfd` shm |
+| **macOS (ARM64, x86_64)** | Local Dev | `fork` + `dlopen` + `setrlimit` (graceful non-Linux fallback) | `kqueue`, Unix `socketpair` + POSIX `shm` |
+
+---
+
+## 2. High-Level System Architecture
+
+```mermaid
+flowchart TD
+    Upload["Untrusted Worker Upload (TS/JS + package.json)"]
+    subgraph BuildSandbox["Deploy-Time Sandboxed Build (No Network, Strict Caps)"]
+        Deps["Pre-fetched npm deps (--ignore-scripts)"]
+        TSB["tsb Semantic API (Parse + Bind + Check)"]
+        Bundler["Whole-Program Bundler & Linker"]
+        Analyzer["Fixpoint Type, Escape & Capture Analysis"]
+        Codegen["Jam SSA IR -> LLVM IR (.ll)"]
+        LLVM["opt -O3 / llc / clang -shared"]
+        Verify["ELF / Mach-O Artifact Verifier"]
+        Deps --> TSB --> Bundler --> Analyzer --> Codegen --> LLVM --> Verify
+    end
+    Upload --> BuildSandbox
+    Verify --> Store["Compiled Worker Artifact (.so / .dylib + Metadata)"]
+
+    subgraph RuntimeHost["Jam Host Process (Blood + Native I/O)"]
+        Ingress["HTTP / WS Ingress & Router"]
+        Pool["Worker Pool Manager (Scale-to-Zero, LRU Eviction, Watchdog)"]
+        CapProxy["Capability Proxy (fetch/SSRF, KV, SQLite, Service RPC, Logs)"]
+        Zygote["Pre-Warmed Zygote Fork-Server"]
+        Ingress --> Pool
+        Pool --> Zygote
+        Pool <--> CapProxy
+    end
+
+    Store -. "dlopen() before lockdown" .-> Worker1
+    Zygote -- "fork() < 5ms" --> Worker1
+
+    subgraph Worker1["Sandboxed Worker Process (seccomp + namespaces + cgroups, 0 Net/FS Syscalls)"]
+        Loop["Single-Threaded Async Event Loop"]
+        AOT["AOT Native Machine Code (.so) + Static Stack Table"]
+        Arena["Per-Request Bump Arenas (Tier 2)"]
+        QJS["QuickJS-NG via Thin C Adapter (Tier 3 Fallback)"]
+        Loop <--> AOT
+        AOT <--> Arena
+        AOT <--> QJS
+    end
+
+    CapProxy <== "Multiplexed Unix socketpair + optional memfd/shm" ==> Loop
+```
+
+### Repository Split
+- **`~/Projects/tsb`** — Remains a clean, standalone TypeScript compiler in Blood. Exposes a read-only public Semantic API for downstream Blood packages.
+- **`~/Projects/jam`** — Sibling Blood package depending on `tsb`, containing the bundler, whole-program analyzer, LLVM IR compiler, C glue (QuickJS-NG adapter + Linux sandbox primitives), zygote fork-server, and host proxy.
+
+### Planned Directory Layout (`~/Projects/jam`)
+```text
+jam/
+├── package.blood                 # Blood package manifest (depends on ../tsb)
+├── docs/
+│   └── architecture.md           # This document
+├── src/
+│   ├── main.blood                # CLI: `jam build`, `jam serve`, `jam dev`, `jam bench`
+│   ├── bundler/                  # Runtime resolution, module graph, CJS/ESM linking, DCE
+│   ├── analysis/                 # Whole-program fixpoint types, devirtualization, escape analysis
+│   ├── ir/                       # Jam SSA IR, async state-machine lowering, guard insertion
+│   ├── llvm/                     # Direct LLVM IR (.ll) emitter, static stack-trace table, driver
+│   ├── ipc/                      # Multiplexed binary framing, shm body transport, capability codecs
+│   ├── host/                     # Ingress HTTP/WS server, pool manager, capability proxy, watchdog
+│   └── worker/                   # Zygote fork-server, worker event loop, WinterCG & Node shims
+├── runtime/                      # Minimal C11 glue
+│   ├── qjs_adapter.h / .c        # Thin, swappable adapter over QuickJS-NG
+│   ├── aot_abi.h / .c            # Shared ABI between worker .so, bump arenas, and runtime
+│   ├── sandbox_linux.c           # namespaces, cgroups v2, seccomp-bpf, memfd
+│   └── sandbox_macos.c           # Dev-mode fallback (rlimits, POSIX shm)
+├── third_party/
+│   └── quickjs-ng/               # Pinned QuickJS-NG source
+└── bench/                        # Vertical-slice & comparative benchmarks (vs Bun 1.5, QuickJS-NG)
+```
+
+---
+
+## 3. The `tsb` Semantic API Seam
+
+Currently, `tsb`'s AST, binder, and checker types are private (`priv`). Rather than duplicating parsing or serializing JSON across processes, `tsb` will expose a **read-only public Semantic API** that `jam` imports directly in Blood.
+
+### Required Public Surface from `tsb`
+1. **Syntax (`src/syntax/ast.blood`, `operators.blood`, `parser.blood`):**
+   - `pub struct Span`, `pub enum Syntax`, `pub enum Operator`, `pub struct Node`, `pub struct Parsed`.
+   - Read-only helpers for source slicing (`spelling(text, node)`) and comment spans.
+2. **Bindings (`src/binder.blood`, `binder/symbols.blood`):**
+   - `pub struct Bindings`, `pub struct Symbol`, `pub struct Scope`, `pub struct Reference`, `pub struct Site`.
+   - Symbol flags constants (`VAR`, `BLOCK_VAR`, `FUNCTION`, `CLASS`, `ALIAS`, etc.) and lookup helpers (`symbol_of_reference`, `scope_of_node`, `declarations_of_symbol`).
+3. **Program & Module Graph (`src/program.blood`, `program/resolution.blood`):**
+   - Read-only inspection of loaded `SourceFile`s, normalized paths, resolved `ModuleRequest` edges, and cross-file symbol links.
+4. **Type Queries (`src/checker.blood`, `checker/model.blood`):**
+   - A `pub struct SemanticProgram` returned by a new `check_program_semantic(mut program, options)` entry point that retains:
+     - The shared `Type` arena (`pub enum Form`, `pub struct Type`, `pub struct Field`, intrinsic constants `NUMBER`, `STRING`, `BOOLEAN`, `NULL`, `UNDEFINED`, `ANY`, `UNKNOWN`, `NEVER`, `VOID`).
+     - A per-file **resolved expression-type map** keyed by `(file_id, byte_offset)` recording both declared and **flow-narrowed** types (e.g., `x` narrowed to `number` inside `if (typeof x === "number")`).
+     - Resolved call targets / overload selections and constructor/heritage metadata.
+
+Keeping this seam strictly read-only preserves `tsb`'s existing conformance guarantees and zero-mutation AST architecture.
+
+---
+
+## 4. Deploy-Time Sandboxed Build & Bundling Pipeline
+
+### Untrusted Build Security
+Because both `npm` and compilers (`opt`/`llc`/`clang`) are high-value attack surfaces:
+1. **Dependency fetch:** Runs in an isolated fetcher with `--ignore-scripts` (no `postinstall` execution).
+2. **Ephemeral build sandbox:** `tsb`, the Jam bundler/analyzer, and LLVM (`opt`/`llc`/`clang`) execute inside a fresh, **network-less** sandboxed container/process with strict caps on wall time, CPU time, RAM, temporary disk, and output `.so` size.
+3. **Artifact verification:** Before an emitted `.so` (Linux ELF) or `.dylib` (macOS Mach-O) is published to the artifact store, the verifier validates:
+   - Only expected `jam_*` runtime symbols are imported (no direct `libc` `open`/`socket`/`execve`/`syscall` imports).
+   - Valid section layout (no writable+executable `WX` segments, valid `.jam_frames` metadata table, bounded binary size).
+   - Standard exported worker entrypoint symbols (`jam_worker_descriptor`).
+
+### Whole-Program Bundling & Fixpoint Analysis
+1. **Runtime resolution:** Extends `tsb`'s resolution for bundler runtime semantics—walking `node_modules` JS/CJS/ESM (`exports` conditions `"worker"`, `"browser"`, `"import"`, `"require"`, `"default"`, plus legacy `module`/`main`/`browser`), `require(...)` calls inside expressions, dynamic `import()`, and JSON modules.
+2. **Module linking & DCE:** Links reachable modules into a whole-program graph, performs `define` constant folding and dead-code elimination, and classifies each module/function as:
+   - **AOT-eligible (LLVM IR):** Typed TS and analyzable ESM functions.
+   - **QuickJS-NG bytecode fallback:** Functions using `eval`, `with`, unanalyzable `arguments` mutations, or untyped legacy CJS wrappers that benefit little from AOT.
+3. **Whole-program fixpoint passes:**
+   - **Closed-world shape & devirtualization:** Identifies classes/object literals with fixed field sets and call sites with a single known target function, assigning fixed byte offsets and direct LLVM call targets.
+   - **Closure capture analysis:** Uses `tsb`'s `Bindings` to mark variables captured by inner functions so they are allocated in shared capture cells rather than plain stack slots.
+   - **Conservative static escape analysis:** Marks every allocation site as either `NoEscape` (provably confined to the current request lifetime) or `MayEscape` (stored in module globals, cross-request closures, or passed into untyped QuickJS objects).
+
+---
+
+## 5. LLVM IR AOT Compiler
+
+### Compilation Pipeline
+```text
+tsb SemanticProgram (AST + Bindings + Narrowed Types)
+  ──▶ Jam SSA IR (desugared control flow, explicit guards, capture cells, escape tags)
+  ──▶ Async Lowering (async/await -> explicit state-machine structs + resume fns)
+  ──▶ Direct LLVM IR (.ll) Emitter (written in Blood)
+  ──▶ opt -O3  ──▶  llc -relocation-model=pic  ──▶  clang -shared  ──▶  worker.so / .dylib
+```
+
+Emitting `.ll` directly from Blood gives full control over:
+- Custom calling conventions (`fastcc` for internal AOT-to-AOT calls).
+- Explicit `musttail` / state-machine dispatch for `async` continuations.
+- Exact atomic memory orderings for loop preemption checks.
+- Custom read-only data sections (`.jam_frames`) for zero-overhead stack traces.
+
+### Value Representation & Guarded Specialization
+TypeScript types are not sound at untrusted/dynamic boundaries (`any`, `as T`, `JSON.parse`, untyped `npm` callbacks). Jam uses **guarded specialization**:
+
+| TS / Analyzed Type | Fast Native LLVM Representation | Boundary Guard on Entry from Dynamic JS |
+| :--- | :--- | :--- |
+| `number` | Unboxed `double` (or `i32` for proven integer loops) | `jam_is_number(v)` → unbox; else deopt to slow path |
+| `boolean` | Unboxed `i1` | `jam_is_bool(v)` → unbox; else slow path |
+| Fixed-shape `class` / record | Pointer `ptr` to fixed-offset struct (`{ tag, fields... }`) | Check `shape_id` matches; else QuickJS property lookup |
+| `string` | `ptr` to `JamString` (interned UTF-8/UTF-16 view bridged to QJS) | `jam_is_string(v)` → unwrap; else slow path |
+| `any` / `unknown` / open union | Boxed `JamVal` (`i64` / QuickJS `JSValue`) | Direct QuickJS-NG C adapter helpers |
+
+- **Zero undefined behavior:** Any runtime type violation hits an explicit cold slow-path block (`llvm.expect.i1(..., 0)`) that delegates to QuickJS-NG's spec-compliant semantics.
+- **Dual entrypoints:** Exported/escaped typed functions emit both a **fast unboxed LLVM entrypoint** (`double @fn_fast(ptr %ctx, double %a, double %b)`) for direct AOT callers and a thin **boxed thunk** (`i64 @fn_qjs(ptr %qjs_ctx, i64 %this, i32 %argc, ptr %argv)`) for QuickJS callers.
+
+### `async`/`await` Lowering (Day-One Native State Machines)
+Because every Worker entrypoint (`async fetch`) is `async`, Jam lowers `async` functions directly to LLVM state machines from day one:
+1. Each `async` function compiles into:
+   - A **coroutine frame struct** `{ i32 state, ptr promise_handle, ptr req_ctx, ...spilled_locals }`.
+   - A **`start` function** that allocates the frame (in the **per-request bump arena** when proven request-bound, else on the heap), initializes parameters, and runs until the first pending `await`.
+   - A **`resume(ptr %frame, i64 %resolved_val, i1 %is_rejection)` function** containing an LLVM `switch i32 %state` dispatching directly to the continuation block after the suspended `await`.
+2. **Fast-path synchronous resolution:** If an awaited expression is already resolved (or not a thenable), execution continues inline without allocating a microtask or suspending.
+3. **Interop:** Pending promises register `(resume_fn, frame_ptr)` directly on the worker's single-threaded microtask/event loop, interoperating cleanly with QuickJS-NG `Promise` objects when crossing between AOT and fallback code.
+
+### Loop Preemption & Runaway-Code Protection
+Native LLVM loops bypass QuickJS's bytecode interrupt checks, so Jam enforces **belt-and-suspenders preemption**:
+1. **LLVM loop-backedge polling:** Every loop backedge and non-leaf function prologue emits a single relaxed/monotonic atomic load of a per-worker `volatile/atomic i8* interrupt_flag` (set by the host or a worker timer thread on request deadline):
+   ```llvm
+   %flag = load atomic i8, ptr %interrupt_ptr monotonic, align 1
+   %stop = icmp ne i8 %flag, 0
+   br i1 %stop, label %cold_interrupt, label %loop_body
+   ```
+   On trip, `%cold_interrupt` throws a catch-proof `JamTimeoutError` that unwinds *only* the offending request cleanly without killing concurrent in-flight requests.
+2. **Hard OS limits:** Linux `cgroups v2` caps total memory and CPU shares for the worker process, and the host watchdog issues `SIGKILL` if a worker exceeds its hard grace window.
+
+### Static Stack-Trace Frame Table
+To produce accurate TypeScript stack traces without DWARF bloat or runtime overhead on the happy path:
+- Each compiled `.so` embeds a compact read-only `.jam_frames` section mapping integer `frame_id`s to `(file_idx, line, col, fn_name)` (derived from `tsb`'s `Span`s).
+- AOT functions push/pop a tiny integer `frame_id` on a thread-local shadow stack *only* across calls that can throw (elided completely for leaf/non-throwing math functions).
+- On exception creation, the runtime walks the AOT shadow stack and merges it with QuickJS-NG's JS stack frames into a single standard `Error.stack` string.
+
+---
+
+## 6. 3-Tier Memory Model & QuickJS-NG Adapter
+
+### The 3 Memory Tiers
+1. **Tier 1 — Registers & Native Stack:** Unboxed primitives (`double`, `i32`, `i1`) and non-escaping fixed local structs. Zero allocation cost, zero GC/refcount overhead.
+2. **Tier 2 — Per-Request Bump Arena:**
+   - Each inbound request receives a contiguous bump arena (e.g., 64 KB initial chunk, dynamically extendable up to the tenant's per-request memory cap).
+   - Used for `async` coroutine frames, temporary AOT structs, and typed buffers **statically proven `NoEscape`** by conservative escape analysis.
+   - Tracks a compact side-list of any Tier-3 QuickJS handles borrowed during the request so `JS_FreeValue` runs automatically on teardown.
+   - Freed in **O(1)** (pointer reset) once the HTTP response finishes *and* all `ctx.waitUntil()` promises settle.
+   - **Memory safety by construction:** Any value whose escape cannot be statically disproven automatically allocates in Tier 3—never leaving dangling pointers into a reset arena.
+3. **Tier 3 — QuickJS-NG Managed Heap:**
+   - Used for module-level globals, cross-request state, closures escaping into globals, and dynamic/untyped JS values.
+   - Bounded by `JS_SetMemoryLimit()` (inner soft cap) and Linux `cgroups v2` `memory.max` (outer hard cap).
+
+### Thin QuickJS-NG C Adapter (`runtime/qjs_adapter.h`)
+All interaction between Blood/LLVM IR and QuickJS-NG passes through a small, flat C ABI (`jam_qjs_*`):
+- Value boxing/unboxing, property get/set, dynamic `call`, array/string creation, exception propagation, bytecode evaluation for fallback functions, and microtask draining (`JS_ExecutePendingJob`).
+- Keeps QuickJS-NG cleanly swappable and lets us progressively replace hot built-ins (e.g., `JSON.parse`, `URL`, `TextEncoder`, `Headers`) with native Blood/C implementations without modifying QuickJS-NG internals.
+
+---
+
+## 7. Process Isolation, Zygote Fork-Server & Worker Lifecycle
+
+### Boot & Lockdown Sequence (Linux Production)
+1. **Zygote startup (once per host):**
+   - Initializes base Blood runtime, shared WinterCG global templates, and a clean pre-warmed QuickJS-NG `JSRuntime` base image.
+   - Waits on an internal control Unix socket for spawn requests from the Pool Manager.
+2. **Cold start (`< 5 ms`):**
+   - Pool Manager requests a worker for `(tenant_id, artifact_id)` and passes a fresh pre-connected IPC `socketpair` FD + read-only artifact FD (`memfd` or read-only path).
+   - Zygote calls `fork()` (sharing read-only runtime pages via Copy-on-Write).
+   - Child closes unrelated FDs, calls `dlopen()` on the verified worker `.so`, resolves `jam_worker_descriptor`, and moves into its tenant's `cgroup v2` (CPU/RAM/PID limits).
+3. **Sandbox lockdown (before executing a single byte of untrusted module init):**
+   - Enter Linux **namespaces** (`CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`/`CLONE_NEWUTS`/`CLONE_NEWIPC`, empty read-only root via `pivot_root`).
+   - Drop all capabilities and set `PR_SET_NO_NEW_PRIVS`.
+   - Install strict **`seccomp-bpf`** filter allowing **only** the minimal syscall set needed for memory allocation, timers/epoll, futex, and reading/writing already-open IPC/shm FDs (`read`, `write`, `recvmsg`, `sendmsg`, `mmap`, `mprotect`, `munmap`, `brk`, `epoll_*`, `clock_gettime`, `futex`, `exit_group`). **Zero `open`/`openat`, `socket`, `connect`, `execve`, `fork`, or `clone` syscalls are permitted.**
+4. **Module init & Event Loop:**
+   - Execute top-level module initialization (with strict init timeout).
+   - Enter the single-threaded async event loop serving concurrent requests over the IPC channel.
+
+### macOS Dev Parity
+On macOS, the exact same zygote `fork()` → `dlopen()` → IPC event loop runs, substituting `setrlimit` for cgroups and omitting Linux-only namespaces/`seccomp-bpf` (with a prominent dev-mode warning). All compiler, IPC, arena, and WinterCG behavior stays 100% identical.
+
+### Pool & Density Management
+- **Scale-to-zero:** Tenants with zero active traffic consume zero processes and zero RAM.
+- **Warm reuse & concurrency:** Active worker processes handle multiple concurrent async requests on their single-threaded event loop; horizontal scaling spawns additional worker processes for the same tenant when CPU concurrency saturates.
+- **LRU eviction:** Under host memory pressure, the Pool Manager drains and terminates the least-recently-used idle worker processes.
+
+---
+
+## 8. Host ↔ Worker IPC Protocol & Runtime API Surface
+
+### IPC Transport
+- **Control & small payloads:** Pre-connected Unix domain `socketpair` carrying multiplexed length-prefixed binary frames:
+  ```text
+  ┌──────────────┬──────────────┬──────────┬──────────┬──────────────────┐
+  │ stream_id u32│ opcode   u16 │ flags u16│ len  u32 │ payload [len]    │
+  └──────────────┴──────────────┴──────────┴──────────┴──────────────────┘
+  ```
+- **Large HTTP bodies & streaming:** Optional `memfd` (Linux) / POSIX `shm` ring buffer passed via `SCM_RIGHTS` (prior to lockdown or pre-allocated per worker) for zero-copy streaming of large payloads.
+- **Backpressure:** Per-`stream_id` credit-based window updates (`WINDOW_UPDATE` frames) prevent a fast producer from blowing out worker or host memory.
+
+### Worker Entrypoint Contract
+```ts
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return new Response("hello from jam");
+  }
+};
+```
+
+### v1 Host-Proxied Capabilities (`env`, `ctx`, & Global I/O)
+Because the worker has zero direct syscalls for networking or storage, every external capability flows through the host Capability Proxy with per-tenant policy enforcement:
+
+| Capability | IPC Frame Family | Host Enforcement |
+| :--- | :--- | :--- |
+| **Inbound HTTP** | `REQ_HEAD`, `REQ_BODY`, `RES_HEAD`, `RES_BODY`, `STREAM_END` | Request timeouts, header/body size limits |
+| **Outbound `fetch()`** | `FETCH_START`, `FETCH_BODY`, `FETCH_RES_HEAD`, `FETCH_RES_BODY` | SSRF protection (block private/link-local IPs), egress allow/deny lists, TLS handled natively on host |
+| **`ctx.waitUntil()` & Logs** | `WAIT_UNTIL_REG`, `WAIT_UNTIL_DONE`, `LOG_BATCH` | Bounded post-response grace period; structured telemetry rate-limiting |
+| **WebSockets & SSE** | `WS_OPEN`, `WS_FRAME`, `WS_CLOSE`, `SSE_CHUNK` | Multiplexed long-lived streams on the same socketpair |
+| **Key-Value (KV)** | `KV_GET`, `KV_PUT`, `KV_DELETE`, `KV_LIST` | Tenant-scoped namespace isolation + quota caps |
+| **SQLite / Relational** | `SQL_EXEC`, `SQL_QUERY`, `SQL_BATCH` | Tenant-scoped SQLite handle managed on host (or remote storage), parameterized queries |
+| **Service Bindings (RPC)** | `SVC_FETCH`, `SVC_RPC` | Direct host-routed dispatch to another worker's IPC channel (skips public TCP/TLS/HTTP serialization) |
+
+### Runtime API Surface
+- **WinterCG Web Standards Core:** `fetch`, `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`, `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoder`, `TextDecoder`, `crypto.subtle` / `crypto.getRandomValues`, `setTimeout` / `clearTimeout`, `queueMicrotask`, `AbortController`, `EventTarget`, `WebSocket`, `console`, `structuredClone`.
+- **Lightweight Node Shims:** `Buffer`, `events` (`EventEmitter`), `process.env`, `util` (`promisify`, `TextEncoder`/`TextDecoder`, `inspect`).
+
+---
+
+## 9. Phased Implementation Plan
+
+### Milestone 0 — Architecture Spec & End-to-End Vertical Slice *(Current)*
+Validate the core thesis early with real numbers before building every feature:
+1. Expose the minimal read-only Semantic API in `~/Projects/tsb` (AST, `Bindings`, `Program`, expression types).
+2. Scaffold `~/Projects/jam` with Blood package manifest + minimal C glue (`qjs_adapter`, `aot_abi`, Linux/macOS zygote).
+3. Implement a minimal LLVM IR emitter covering typed arithmetic, strings, `async fetch(req)` state-machine lowering, per-request bump arena, and `.so`/`.dylib` linking.
+4. Build the zygote fork-server + Unix `socketpair` binary IPC host proxy serving HTTP requests.
+5. **Benchmark gate:** Measure cold start (`fork` → first byte), RSS per worker (1, 100, 1,000 workers), and req/s on typed TS workloads vs. **Bun 1.5 (`bun compile`)** and **QuickJS-NG**.
+
+### Milestone 1 — Whole-Program Bundler & Guarded QuickJS-NG Fallback
+- Complete runtime `package.json` resolution (`exports`/`browser`/`main`/`require`), CJS/ESM linking, and tree-shaking.
+- Implement guarded specialization (`any` / dynamic boundary checks + QuickJS-NG fallback) and static `.jam_frames` TS stack traces.
+- Add conservative static escape analysis driving Tier-2 vs. Tier-3 allocation.
+
+### Milestone 2 — Hardened Multi-Tenant Sandbox & Build Pipeline
+- Full Linux lockdown (`unshare` namespaces, `cgroups v2`, `seccomp-bpf` whitelist, `memfd` loading).
+- Ephemeral deploy-time build sandbox + ELF/Mach-O artifact verifier.
+- LLVM loop-backedge atomic interrupt polling + host watchdog `SIGKILL` tests (infinite loops, allocation bombs, syscall-escape fuzzing).
+
+### Milestone 3 — Full v1 Capability Suite & Web Standards
+- Native host implementations of outbound `fetch()` (with SSRF policy), `ctx.waitUntil()`, WebSockets/SSE, KV, SQLite, and worker-to-worker service bindings.
+- Complete WinterCG Web Standards APIs + lightweight Node shims (`Buffer`, `events`, `process.env`, `util`).
+- Pool Manager with scale-to-zero, concurrent request multiplexing, and LRU idle eviction.
+
+### Milestone 4 — Optimization & Density Tuning
+- Whole-program devirtualization, fixed-offset class structs, inline string/JSON fast paths, `memfd` zero-copy body streaming, and `io_uring` host I/O.
+- Continuous benchmark suite against Bun 1.5 AOT, Cloudflare `workerd`, and QuickJS-NG across real-world Workers apps.
+
+---
+
+## 10. Key Risks & Mitigations
+
+| Risk | Why It Matters | Mitigation |
+| :--- | :--- | :--- |
+| **Escape analysis bugs across `async` closures** | A dangling pointer into a reset per-request arena causes memory corruption inside the worker. | Strictly conservative static analysis: default to Tier-3 QuickJS heap whenever escape is uncertain; test with ASan/UBSan in CI. |
+| **QuickJS `JSValue` refcount leaks on exceptions/deopts** | QuickJS-NG requires exact `JS_DupValue`/`JS_FreeValue` pairing across every control-flow exit. | Track Tier-3 handles created during a request in a deterministic request cleanup table + LLVM unwind landing pads, verified by QuickJS's built-in runtime leak assertions (`JS_FreeRuntime`). |
+| **Zygote ↔ `.so` ABI drift** | Updating the runtime host could break already-compiled worker `.so` artifacts. | Version `jam_worker_descriptor.abi_version` strictly; keep `aot_abi.h` minimal and stable, and support rolling recompilation on ABI bumps. |
+| **LLVM `-O3` deploy-time latency** | Slow deploy builds hurt developer experience. | Use `-O0`/`-O1` in `jam dev` for sub-second iteration and `-O3` only in production `jam build`; cache compiled `node_modules` IR/object units by content hash. |
+| **v1 IPC capability breadth** | Supporting HTTP, `fetch`, WS/SSE, KV, SQLite, and RPC from v1 is a large surface. | Build all capabilities atop one uniform multiplexed stream/RPC framing layer (`stream_id` + `opcode`) so each binding is a small, isolated codec module. |
