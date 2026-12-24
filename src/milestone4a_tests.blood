@@ -1,0 +1,228 @@
+namespace jam
+
+priv struct RecvFrame {
+    rc: i32
+    stream_id: u32
+    opcode: u16
+    flags: u16
+    len: u32
+    payload: Vec<u8>
+}
+
+priv fn recv_frame_helper(worker: std.ffi.MutPtr<u8>, timeout_ms: u32) -> RecvFrame needs { JamRuntimeApi } {
+    let sid: [u32; 1] = [0]
+    let op: [u16; 1] = [0]
+    let fl: [u16; 1] = [0]
+    let ln: [u32; 1] = [0]
+    let buf: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 { buf.push(0) }
+    let rc = JamRuntimeApi.worker_stream_recv_frame(
+        worker, timeout_ms, mut sid, mut op, mut fl, mut buf, mut ln,
+    )
+    let n = ln[0].to_u64()
+    let take = if n < buf.len() { n } else { buf.len() }
+    let out: Vec<u8> = Vec.with_capacity(take)
+    if rc == 1 {
+        for i in 0..take { out.push(buf[i]) }
+    }
+    RecvFrame { rc, stream_id: sid[0], opcode: op[0], flags: fl[0], len: ln[0], payload: move out }
+}
+
+priv fn u16_le_at(b: Vec<u8>, off: u64) -> u16 {
+    if off + 1 >= b.len() { return 0 }
+    (b[off].to_u16()) | ((b[off + 1].to_u16()) << 8)
+}
+
+test "m4a concurrent stream_id multiplexing has zero head-of-line blocking" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js",
+            "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((resolve) => setTimeout(resolve, 140));\n      return new Response('slow-done');\n    }\n    if (req.url === '/fast') {\n      return new Response('fast-done');\n    }\n    return new Response('other');\n  }\n};\n"
+        )
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert(false); return },
+        }
+        let out_path = "/tmp/jam_test_m4a_mux.dylib"
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(JamRuntimeApi.worker_compile_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert(!zygote.is_null())
+        let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(JamRuntimeApi.worker_ping(worker) == 0)
+
+        let m_get: [u8] = "GET"
+        let u_slow: [u8] = "/slow"
+        let u_fast: [u8] = "/fast"
+        let empty: [u8] = ""
+
+        // Open stream 1 (/slow, sleeps 140ms) and immediately open stream 2 (/fast).
+        let t0 = JamRuntimeApi.now_ns()
+        assert(JamRuntimeApi.worker_stream_open(worker, 1, m_get, u_slow, empty, 200, 1500) == 0)
+        assert(JamRuntimeApi.worker_stream_open(worker, 2, m_get, u_fast, empty, 200, 1500) == 0)
+
+        // Stream 2 MUST complete FIRST (well before stream 1's 140ms timer expires).
+        let f1 = recv_frame_helper(worker, 2000)
+        assert(f1.rc == 1)
+        assert(f1.stream_id == 2)
+        assert(f1.opcode == 3) // RES_HEAD for stream 2
+        assert(u16_le_at(f1.payload, 0) == 200)
+        let f2 = recv_frame_helper(worker, 2000)
+        assert(f2.rc == 1)
+        assert(f2.stream_id == 2)
+        assert(f2.opcode == 4)
+        assert((f2.flags & 1) == 1)
+        let fast_body = std.text.from_utf8(f2.payload) ?? ""
+        assert(fast_body == "fast-done")
+        let fast_ms = (JamRuntimeApi.now_ns() - t0) / 1000000
+        assert(fast_ms < 100)
+
+        // Now stream 1 finishes after its 140ms timer wakes up.
+        let f3 = recv_frame_helper(worker, 2000)
+        assert(f3.rc == 1)
+        assert(f3.stream_id == 1)
+        assert(f3.opcode == 3)
+        assert(u16_le_at(f3.payload, 0) == 200)
+        let f4 = recv_frame_helper(worker, 2000)
+        assert(f4.rc == 1)
+        assert(f4.stream_id == 1)
+        assert(f4.opcode == 4)
+        assert((f4.flags & 1) == 1)
+        let slow_body = std.text.from_utf8(f4.payload) ?? ""
+        assert(slow_body == "slow-done")
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(out_bytes)
+    }
+}
+
+test "m4a WINDOW_UPDATE credit backpressure pauses large stream without blocking sibling stream" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js",
+            "export default {\n  fetch(req) {\n    if (req.url === '/big') {\n      let s = '';\n      for (let i = 0; i < 2048; i++) s += '0123456789';\n      return new Response(s);\n    }\n    return new Response('tiny-ok');\n  }\n};\n"
+        )
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert(false); return },
+        }
+        let out_path = "/tmp/jam_test_m4a_window.dylib"
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(JamRuntimeApi.worker_compile_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert(!zygote.is_null())
+        let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
+        assert(!worker.is_null())
+
+        // Tighten per-stream send window to 4096 bytes for a 20480-byte response body!
+        assert(JamRuntimeApi.worker_set_window(worker, 4096) == 0)
+
+        let m_get: [u8] = "GET"
+        let u_big: [u8] = "/big"
+        let u_tiny: [u8] = "/tiny"
+        let empty: [u8] = ""
+
+        assert(JamRuntimeApi.worker_stream_open(worker, 10, m_get, u_big, empty, 500, 2000) == 0)
+
+        // Receive RES_HEAD + first 4096-byte chunk (NOT END_STREAM).
+        let h1 = recv_frame_helper(worker, 1000)
+        assert(h1.rc == 1 && h1.stream_id == 10 && h1.opcode == 3)
+        let c1 = recv_frame_helper(worker, 1000)
+        assert(c1.rc == 1 && c1.stream_id == 10 && c1.opcode == 4 && c1.len == 4096 && (c1.flags & 1) == 0)
+
+        // Worker MUST pause sending stream 10 because send_window is now 0!
+        let paused = recv_frame_helper(worker, 40)
+        assert(paused.rc == 0)
+
+        // While stream 10 is paused on backpressure, sibling stream 11 MUST still succeed immediately!
+        assert(JamRuntimeApi.worker_stream_open(worker, 11, m_get, u_tiny, empty, 500, 2000) == 0)
+        let h2 = recv_frame_helper(worker, 1000)
+        assert(h2.rc == 1 && h2.stream_id == 11 && h2.opcode == 3)
+        let c2 = recv_frame_helper(worker, 1000)
+        assert(c2.rc == 1 && c2.stream_id == 11 && c2.opcode == 4 && (c2.flags & 1) == 1)
+        assert((std.text.from_utf8(c2.payload) ?? "") == "tiny-ok")
+
+        // Now feed WINDOW_UPDATE credits of 4096 bytes at a time until END_STREAM (total 20480 bytes).
+        let total_bytes: u64 = c1.len.to_u64()
+        let chunks: u32 = 1
+        let done = false
+        while !done && chunks < 20 {
+            assert(JamRuntimeApi.worker_stream_send_window_update(worker, 10, 4096) == 0)
+            let ck = recv_frame_helper(worker, 1000)
+            assert(ck.rc == 1 && ck.stream_id == 10 && ck.opcode == 4)
+            assert(ck.len <= 4096)
+            total_bytes += ck.len.to_u64()
+            chunks += 1
+            if (ck.flags & 1) == 1 {
+                done = true
+            }
+        }
+        assert(done)
+        assert(total_bytes == 20480)
+        assert(chunks == 5)
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(out_bytes)
+    }
+}
+
+test "m4a CPU-time vs wall-time preemption split lets slow async I/O succeed while aborting CPU loops and wall deadlines" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js",
+            "export default {\n  async fetch(req) {\n    if (req.url === '/io-wait') {\n      await new Promise((r) => setTimeout(r, 120));\n      return new Response('io-ok');\n    }\n    if (req.url === '/cpu-spin') {\n      while (true) {}\n    }\n    if (req.url === '/wall-hang') {\n      await new Promise((r) => setTimeout(r, 500));\n      return new Response('too-late');\n    }\n    return new Response('healthy');\n  }\n};\n"
+        )
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert(false); return },
+        }
+        let out_path = "/tmp/jam_test_m4a_cpu_wall.dylib"
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(JamRuntimeApi.worker_compile_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert(!zygote.is_null())
+        let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
+        assert(!worker.is_null())
+
+        // 1. 120ms async wait with only 40ms CPU budget & 500ms wall timeout MUST SUCCEED (HTTP 200)!
+        let r_io = dispatch_worker_request_split(worker, 1, "GET", "/io-wait", "", 40, 500, 1500)
+        assert(r_io.rc == 0)
+        assert(r_io.status == 200)
+        assert(r_io.body == "io-ok")
+
+        // 2. Tight CPU spin with 40ms CPU budget & 500ms wall timeout MUST abort via CPU timer (HTTP 408)!
+        let t0 = JamRuntimeApi.now_ns()
+        let r_cpu = dispatch_worker_request_split(worker, 2, "GET", "/cpu-spin", "", 40, 500, 1500)
+        let cpu_elapsed_ms = (JamRuntimeApi.now_ns() - t0) / 1000000
+        assert(r_cpu.rc == 0)
+        assert(r_cpu.status == 408)
+        assert(r_cpu.body.contains("JamTimeoutError"))
+        assert(cpu_elapsed_ms < 350)
+
+        // 3. 500ms sleep with 200ms CPU budget & 80ms wall timeout MUST abort via wall timer (HTTP 408)!
+        let t1 = JamRuntimeApi.now_ns()
+        let r_wall = dispatch_worker_request_split(worker, 3, "GET", "/wall-hang", "", 200, 80, 1500)
+        let wall_elapsed_ms = (JamRuntimeApi.now_ns() - t1) / 1000000
+        assert(r_wall.rc == 0)
+        assert(r_wall.status == 408)
+        assert(r_wall.body.contains("JamTimeoutError"))
+        assert(wall_elapsed_ms < 350)
+
+        // 4. Worker stays completely healthy after both CPU and wall timeouts.
+        let r_ok = dispatch_worker_request_split(worker, 4, "GET", "/ok", "", 100, 500, 1500)
+        assert(r_ok.rc == 0 && r_ok.status == 200 && r_ok.body == "healthy")
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(out_bytes)
+    }
+}

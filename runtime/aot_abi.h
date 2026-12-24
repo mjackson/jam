@@ -150,6 +150,9 @@ struct JamRequestCtx {
     volatile uint8_t *interrupt_flag;      /* field 28 (offset 440) */
     int32_t is_timeout;                    /* field 29 (offset 448) */
     int32_t pad2;                          /* field 30 (offset 452) */
+    /* Milestone 4A: Concurrent stream multiplexing metadata */
+    uint32_t stream_id;                    /* field 31 (offset 456) */
+    int32_t async_pending;                 /* field 32 (offset 460) */
 };
 
 typedef struct JamWorkerDescriptor {

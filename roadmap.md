@@ -251,14 +251,14 @@ of truth.
 
 ### Milestone 4A — Concurrent `stream_id` multiplexing & CPU-time preemption
 
-- [ ] **Concurrent `stream_id` multiplexing & credit-based backpressure (`runtime/ipc.*`, `runtime/zygote.c`):**
+- [x] **Concurrent `stream_id` multiplexing & credit-based backpressure (`runtime/ipc.*`, `runtime/zygote.c`):**
   - Drive multiple suspended async coroutines and QuickJS-NG Promises
     concurrently on a single worker `epoll`/`kqueue` loop so an `await fetch()`
     never blocks other requests on the same worker.
   - Add per-`stream_id` `WINDOW_UPDATE` credits for bounded streaming request
     and response bodies (SSE, large uploads, LLM token streams) with strict
     frame/header/body size caps.
-- [ ] **CPU-time vs. wall-time preemption split:**
+- [x] **CPU-time vs. wall-time preemption split:**
   - Bill compute preemption against CPU time (`ITIMER_VIRTUAL` /
     `CLOCK_PROCESS_CPUTIME_ID`) while keeping a separate wall-clock timeout so
     waiting on async I/O (`await fetch()`) does not falsely trigger CPU timeout.

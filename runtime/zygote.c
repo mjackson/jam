@@ -126,44 +126,620 @@ static uint32_t decode_u32(const uint8_t *src) {
 /* Worker-local monotonic interrupt byte polled by LLVM loop backedges and QuickJS-NG. */
 static volatile uint8_t g_worker_interrupt_flag = 0;
 
-static void worker_sigalrm_handler(int sig) {
+static void worker_sigvtalrm_handler(int sig) {
     (void)sig;
     g_worker_interrupt_flag = 1;
 }
 
-static void arm_request_timer_ms(uint32_t timeout_ms) {
+static uint64_t jam_cpu_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
+    return jam_now_ns();
+}
+
+static void arm_cpu_timer_ms(uint32_t timeout_ms) {
     struct itimerval it;
     memset(&it, 0, sizeof(it));
     if (timeout_ms > 0) {
         it.it_value.tv_sec = (time_t)(timeout_ms / 1000u);
         it.it_value.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
     }
-    (void)setitimer(ITIMER_REAL, &it, NULL);
+    (void)setitimer(ITIMER_VIRTUAL, &it, NULL);
 }
 
-static void disarm_request_timer(void) {
+static void disarm_cpu_timer(void) {
     struct itimerval zero;
     memset(&zero, 0, sizeof(zero));
-    (void)setitimer(ITIMER_REAL, &zero, NULL);
+    (void)setitimer(ITIMER_VIRTUAL, &zero, NULL);
 }
 
-/* ---- Worker process event loop ---- */
+static void set_fd_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
 
-static int wait_readable(int fd) {
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    for (;;) {
-        int n = poll(&pfd, 1, -1);
+/* ---- Worker process concurrent multiplexed event loop ---- */
+
+typedef enum JamStreamState {
+    JAM_STREAM_UNUSED = 0,
+    JAM_STREAM_RECV_BODY = 1,
+    JAM_STREAM_READY = 2,
+    JAM_STREAM_SUSPENDED = 3,
+    JAM_STREAM_SENDING_BODY = 4,
+} JamStreamState;
+
+typedef struct JamWorkerStream {
+    JamStreamState state;
+    uint32_t stream_id;
+    JamArena *arena;
+    JamRequestCtx ctx;
+    uint8_t *req_body;
+    size_t req_body_len;
+    size_t req_body_cap;
+    int64_t recv_window;
+    int64_t recv_consumed;
+    int64_t send_window;
+    size_t res_send_off;
+    uint32_t cpu_budget_ms;
+    uint64_t cpu_used_ns;
+    uint64_t wall_deadline_ns;
+} JamWorkerStream;
+
+typedef struct JamByteQueue {
+    uint8_t *data;
+    size_t off;
+    size_t len;
+    size_t cap;
+} JamByteQueue;
+
+static int bq_reserve(JamByteQueue *q, size_t extra) {
+    if (q->off > 0 && q->off == q->len) {
+        q->off = 0;
+        q->len = 0;
+    } else if (q->off > 0 && q->len + extra > q->cap) {
+        size_t rem = q->len - q->off;
+        memmove(q->data, q->data + q->off, rem);
+        q->off = 0;
+        q->len = rem;
+    }
+    if (q->len + extra <= q->cap) {
+        return 0;
+    }
+    size_t next_cap = q->cap == 0 ? 16384u : q->cap * 2u;
+    while (next_cap < q->len + extra) {
+        next_cap *= 2u;
+    }
+    uint8_t *grown = (uint8_t *)realloc(q->data, next_cap);
+    if (!grown) {
+        return -1;
+    }
+    q->data = grown;
+    q->cap = next_cap;
+    return 0;
+}
+
+static int bq_queue_frame(
+    JamByteQueue *tx,
+    uint32_t stream_id,
+    uint16_t opcode,
+    uint16_t flags,
+    const void *payload,
+    uint32_t len
+) {
+    if (bq_reserve(tx, JAM_IPC_HEADER_SIZE + (size_t)len) != 0) {
+        return -1;
+    }
+    uint8_t *dst = tx->data + tx->len;
+    encode_u32(dst + 0, stream_id);
+    encode_u16(dst + 4, opcode);
+    encode_u16(dst + 6, flags);
+    encode_u32(dst + 8, len);
+    if (len > 0 && payload) {
+        memcpy(dst + JAM_IPC_HEADER_SIZE, payload, len);
+    }
+    tx->len += JAM_IPC_HEADER_SIZE + (size_t)len;
+    return 0;
+}
+
+static int bq_flush_nonblocking(int fd, JamByteQueue *tx) {
+    while (tx->off < tx->len) {
+        ssize_t n = write(fd, tx->data + tx->off, tx->len - tx->off);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
             return -1;
         }
-        return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 ? 0 : -1;
+        if (n == 0) {
+            return -1;
+        }
+        tx->off += (size_t)n;
     }
+    tx->off = 0;
+    tx->len = 0;
+    return 0;
+}
+
+#define JAM_ARENA_POOL_MAX 4u
+
+typedef struct JamWorkerLoop {
+    int ipc_fd;
+    const JamWorkerDescriptor *desc;
+    const JamHostApi *api;
+    JamQjsRuntime *qjs_rt;
+    JamQjsContext *qjs_ctx;
+    JamArena *arena_pool[JAM_ARENA_POOL_MAX];
+    size_t arena_pool_len;
+    size_t arena_max_bytes;
+    uint32_t default_cpu_timeout_ms;
+    uint32_t default_window_bytes;
+    int is_first_req;
+    JamWorkerStream streams[JAM_IPC_MAX_CONCURRENT_STREAMS];
+    JamByteQueue rx;
+    JamByteQueue tx;
+} JamWorkerLoop;
+
+static JamArena *loop_acquire_arena(JamWorkerLoop *wl) {
+    if (wl->arena_pool_len > 0) {
+        JamArena *a = wl->arena_pool[--wl->arena_pool_len];
+        jam_arena_set_max_bytes(a, wl->arena_max_bytes);
+        jam_arena_reset(a);
+        return a;
+    }
+    return jam_arena_create(4096u, wl->arena_max_bytes);
+}
+
+static void loop_release_arena(JamWorkerLoop *wl, JamArena *a) {
+    if (!a) {
+        return;
+    }
+    jam_arena_reset(a);
+    if (wl->arena_pool_len < JAM_ARENA_POOL_MAX) {
+        wl->arena_pool[wl->arena_pool_len++] = a;
+    } else {
+        jam_arena_destroy(a);
+    }
+}
+
+static JamWorkerStream *loop_find_stream(JamWorkerLoop *wl, uint32_t stream_id) {
+    for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+        if (wl->streams[i].state != JAM_STREAM_UNUSED && wl->streams[i].stream_id == stream_id) {
+            return &wl->streams[i];
+        }
+    }
+    return NULL;
+}
+
+static JamWorkerStream *loop_alloc_stream(JamWorkerLoop *wl, uint32_t stream_id) {
+    for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+        if (wl->streams[i].state == JAM_STREAM_UNUSED) {
+            JamWorkerStream *s = &wl->streams[i];
+            memset(s, 0, sizeof(*s));
+            s->stream_id = stream_id;
+            s->arena = loop_acquire_arena(wl);
+            if (!s->arena) {
+                return NULL;
+            }
+            s->recv_window = (int64_t)wl->default_window_bytes;
+            s->send_window = (int64_t)wl->default_window_bytes;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void loop_finish_stream(JamWorkerLoop *wl, JamWorkerStream *s) {
+    if (!s || s->state == JAM_STREAM_UNUSED) {
+        return;
+    }
+    if (wl->qjs_ctx) {
+        jam_qjs_cancel_stream(wl->qjs_ctx, s->stream_id);
+        jam_qjs_set_active_req(wl->qjs_ctx, NULL);
+    }
+    free(s->req_body);
+    s->req_body = NULL;
+    s->req_body_len = 0;
+    s->req_body_cap = 0;
+    loop_release_arena(wl, s->arena);
+    s->arena = NULL;
+    s->state = JAM_STREAM_UNUSED;
+    s->stream_id = 0;
+
+    if (wl->is_first_req) {
+        wl->is_first_req = 0;
+        if (wl->qjs_ctx) {
+            jam_qjs_run_gc(wl->qjs_ctx);
+        }
+        trim_heap_pages();
+    }
+}
+
+static void loop_send_stream_reset(JamWorkerLoop *wl, uint32_t stream_id, uint32_t err_code) {
+    uint8_t payload[4];
+    encode_u32(payload, err_code);
+    (void)bq_queue_frame(&wl->tx, stream_id, JAM_OP_STREAM_RESET, 0, payload, 4u);
+}
+
+static void loop_pump_stream_response_body(JamWorkerLoop *wl, JamWorkerStream *s) {
+    if (!s || s->state != JAM_STREAM_SENDING_BODY) {
+        return;
+    }
+    size_t total = (size_t)s->ctx.res_body_len;
+    while (s->res_send_off < total && s->send_window > 0) {
+        size_t rem = total - s->res_send_off;
+        size_t chunk = rem;
+        if ((int64_t)chunk > s->send_window) {
+            chunk = (size_t)s->send_window;
+        }
+        if (chunk > 65536u) {
+            chunk = 65536u;
+        }
+        uint16_t flags = (s->res_send_off + chunk >= total) ? JAM_RES_FLAG_END_STREAM : 0u;
+        if (bq_queue_frame(
+                &wl->tx,
+                s->stream_id,
+                JAM_OP_RES_BODY,
+                flags,
+                s->ctx.res_body_ptr + s->res_send_off,
+                (uint32_t)chunk
+            ) != 0) {
+            loop_finish_stream(wl, s);
+            return;
+        }
+        s->res_send_off += chunk;
+        s->send_window -= (int64_t)chunk;
+    }
+    if (s->res_send_off >= total) {
+        loop_finish_stream(wl, s);
+    }
+}
+
+static void loop_begin_response(JamWorkerLoop *wl, JamWorkerStream *s) {
+    if (!s || s->state == JAM_STREAM_UNUSED) {
+        return;
+    }
+    /* Guarantee catch-proof 408 timeout or 507 arena OOM response. */
+    if ((g_worker_interrupt_flag != 0 || s->ctx.is_timeout) && s->ctx.res_status != 408) {
+        wl->api->throw_timeout(&s->ctx);
+    } else if (jam_arena_oom(s->arena) && !s->ctx.is_timeout && s->ctx.res_status != 507) {
+        static const char kArenaOom[] = "JamMemoryLimitError: per-request arena limit exceeded";
+        s->ctx.res_status = 507;
+        s->ctx.res_body_ptr = (const uint8_t *)kArenaOom;
+        s->ctx.res_body_len = sizeof(kArenaOom) - 1;
+        s->ctx.res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+        s->ctx.res_ct_len = 25;
+        s->ctx.res_ready = 1;
+    }
+    g_worker_interrupt_flag = 0;
+
+    uint8_t res_head[512];
+    uint16_t ct_len = s->ctx.res_ct_len < 500 ? (uint16_t)s->ctx.res_ct_len : 500;
+    encode_u16(res_head + 0, (uint16_t)(s->ctx.res_status > 0 ? s->ctx.res_status : 200));
+    encode_u16(res_head + 2, ct_len);
+    if (ct_len > 0 && s->ctx.res_ct_ptr) {
+        memcpy(res_head + 4, s->ctx.res_ct_ptr, ct_len);
+    }
+    uint16_t head_flags = s->ctx.res_body_len == 0 ? JAM_RES_FLAG_END_STREAM : 0u;
+    if (bq_queue_frame(&wl->tx, s->stream_id, JAM_OP_RES_HEAD, head_flags, res_head, (uint32_t)(4u + ct_len)) != 0) {
+        loop_finish_stream(wl, s);
+        return;
+    }
+    if (s->ctx.res_body_len == 0 || !s->ctx.res_body_ptr) {
+        loop_finish_stream(wl, s);
+        return;
+    }
+    s->res_send_off = 0;
+    s->state = JAM_STREAM_SENDING_BODY;
+    loop_pump_stream_response_body(wl, s);
+}
+
+static int loop_arm_stream_cpu(JamWorkerLoop *wl, JamWorkerStream *s, uint64_t *out_cpu_start_ns) {
+    (void)wl;
+    g_worker_interrupt_flag = 0;
+    *out_cpu_start_ns = jam_cpu_now_ns();
+    if (s->cpu_budget_ms == 0) {
+        return 0;
+    }
+    uint64_t budget_ns = (uint64_t)s->cpu_budget_ms * 1000000ull;
+    if (s->cpu_used_ns >= budget_ns) {
+        g_worker_interrupt_flag = 1;
+        return -1;
+    }
+    uint64_t rem_ns = budget_ns - s->cpu_used_ns;
+    uint32_t rem_ms = (uint32_t)((rem_ns + 999999ull) / 1000000ull);
+    if (rem_ms == 0) {
+        rem_ms = 1;
+    }
+    arm_cpu_timer_ms(rem_ms);
+    return 0;
+}
+
+static void loop_disarm_stream_cpu(JamWorkerStream *s, uint64_t cpu_start_ns) {
+    if (s->cpu_budget_ms > 0) {
+        disarm_cpu_timer();
+    }
+    uint64_t cpu_end_ns = jam_cpu_now_ns();
+    if (cpu_end_ns > cpu_start_ns) {
+        s->cpu_used_ns += (cpu_end_ns - cpu_start_ns);
+    }
+    if (s->cpu_budget_ms > 0) {
+        uint64_t budget_ns = (uint64_t)s->cpu_budget_ms * 1000000ull;
+        if (s->cpu_used_ns >= budget_ns) {
+            g_worker_interrupt_flag = 1;
+        }
+    }
+}
+
+static void loop_start_stream_execution(JamWorkerLoop *wl, JamWorkerStream *s) {
+    s->ctx.body_ptr = s->req_body ? s->req_body : (const uint8_t *)"";
+    s->ctx.body_len = s->req_body_len;
+    if (wl->qjs_ctx) {
+        jam_qjs_set_active_req(wl->qjs_ctx, &s->ctx);
+    }
+
+    uint64_t cpu_start_ns = 0;
+    if (loop_arm_stream_cpu(wl, s, &cpu_start_ns) != 0) {
+        wl->api->throw_timeout(&s->ctx);
+        loop_begin_response(wl, s);
+        return;
+    }
+
+    wl->desc->fetch_fn(&s->ctx);
+
+    /* Drive synchronous/chained AOT async state-machine continuations. */
+    int steps = 0;
+    while (s->ctx.has_pending && !s->ctx.has_exception && !s->ctx.is_timeout
+           && g_worker_interrupt_flag == 0 && steps < 100000) {
+        void *frame = s->ctx.pending_frame;
+        JamAsyncResumeFn fn = s->ctx.pending_fn;
+        double val = s->ctx.pending_val;
+        s->ctx.has_pending = 0;
+        s->ctx.pending_frame = NULL;
+        s->ctx.pending_fn = NULL;
+        if (fn) {
+            fn(frame, val);
+        }
+        steps++;
+    }
+
+    loop_disarm_stream_cpu(s, cpu_start_ns);
+    if (wl->qjs_ctx) {
+        jam_qjs_set_active_req(wl->qjs_ctx, NULL);
+    }
+
+    if (g_worker_interrupt_flag != 0 || s->ctx.is_timeout) {
+        if (wl->qjs_ctx) {
+            jam_qjs_cancel_stream(wl->qjs_ctx, s->stream_id);
+        }
+        wl->api->throw_timeout(&s->ctx);
+        loop_begin_response(wl, s);
+        return;
+    }
+    if (s->ctx.async_pending && !s->ctx.res_ready && !s->ctx.has_exception) {
+        s->state = JAM_STREAM_SUSPENDED;
+        return;
+    }
+    loop_begin_response(wl, s);
+}
+
+static int loop_handle_frame(JamWorkerLoop *wl, const JamIpcHeader *hdr, const uint8_t *payload) {
+    if (hdr->opcode == JAM_OP_SHUTDOWN) {
+        return 1;
+    }
+    if (hdr->opcode == JAM_OP_PING) {
+        (void)bq_queue_frame(&wl->tx, hdr->stream_id, JAM_OP_PONG, 0, NULL, 0);
+        return 0;
+    }
+    if (hdr->opcode == JAM_OP_SET_LIMITS) {
+        if (hdr->length == 16u) {
+            uint32_t t_ms = decode_u32(payload + 0);
+            uint32_t qjs_kb = decode_u32(payload + 4);
+            uint32_t arena_kb = decode_u32(payload + 8);
+            uint32_t win_bytes = decode_u32(payload + 12);
+            if (t_ms > 0) {
+                wl->default_cpu_timeout_ms = t_ms;
+            }
+            if (qjs_kb > 0 && wl->qjs_rt) {
+                jam_qjs_set_memory_limit(wl->qjs_rt, (uint64_t)qjs_kb * 1024ull);
+            }
+            if (arena_kb > 0) {
+                wl->arena_max_bytes = (size_t)arena_kb * 1024u;
+                for (size_t i = 0; i < wl->arena_pool_len; i++) {
+                    jam_arena_set_max_bytes(wl->arena_pool[i], wl->arena_max_bytes);
+                }
+            }
+            if (win_bytes > 0) {
+                wl->default_window_bytes = win_bytes;
+            }
+            (void)bq_queue_frame(&wl->tx, hdr->stream_id, JAM_OP_PONG, 0, NULL, 0);
+        }
+        return 0;
+    }
+    if (hdr->opcode == JAM_OP_WINDOW_UPDATE) {
+        if (hdr->length == 4u) {
+            uint32_t credit = decode_u32(payload);
+            JamWorkerStream *s = loop_find_stream(wl, hdr->stream_id);
+            if (s && credit > 0) {
+                s->send_window += (int64_t)credit;
+                if (s->state == JAM_STREAM_SENDING_BODY) {
+                    loop_pump_stream_response_body(wl, s);
+                }
+            }
+        }
+        return 0;
+    }
+    if (hdr->opcode == JAM_OP_STREAM_RESET) {
+        JamWorkerStream *s = loop_find_stream(wl, hdr->stream_id);
+        if (s) {
+            loop_finish_stream(wl, s);
+        }
+        return 0;
+    }
+    if (hdr->opcode == JAM_OP_REQ_HEAD) {
+        if (hdr->length < 4u || hdr->length > JAM_IPC_MAX_HEAD_BYTES) {
+            loop_send_stream_reset(wl, hdr->stream_id, 1u);
+            return 0;
+        }
+        uint16_t method_len = decode_u16(payload + 0);
+        uint16_t url_len = decode_u16(payload + 2);
+        uint32_t off = (uint32_t)(4u + method_len + url_len);
+        if (off > hdr->length) {
+            loop_send_stream_reset(wl, hdr->stream_id, 2u);
+            return 0;
+        }
+        uint32_t cpu_timeout_ms = wl->default_cpu_timeout_ms;
+        uint32_t wall_timeout_ms = 0u;
+        if ((hdr->flags & JAM_REQ_FLAG_HAS_TIMEOUT) != 0 && off + 4u <= hdr->length) {
+            cpu_timeout_ms = decode_u32(payload + off);
+            off += 4u;
+        }
+        if ((hdr->flags & JAM_REQ_FLAG_HAS_WALL_TIMEOUT) != 0 && off + 4u <= hdr->length) {
+            wall_timeout_ms = decode_u32(payload + off);
+            off += 4u;
+        }
+        if (loop_find_stream(wl, hdr->stream_id) != NULL) {
+            loop_send_stream_reset(wl, hdr->stream_id, 3u);
+            return 0;
+        }
+        JamWorkerStream *s = loop_alloc_stream(wl, hdr->stream_id);
+        if (!s) {
+            loop_send_stream_reset(wl, hdr->stream_id, 4u);
+            return 0;
+        }
+        /* Copy method & URL into per-stream Tier-2 arena so concurrent frames cannot alias them. */
+        uint8_t *mcopy = method_len > 0 ? (uint8_t *)jam_arena_alloc(s->arena, method_len, 1) : (uint8_t *)"";
+        uint8_t *ucopy = url_len > 0 ? (uint8_t *)jam_arena_alloc(s->arena, url_len, 1) : (uint8_t *)"";
+        if ((method_len > 0 && !mcopy) || (url_len > 0 && !ucopy)) {
+            loop_finish_stream(wl, s);
+            loop_send_stream_reset(wl, hdr->stream_id, 5u);
+            return 0;
+        }
+        if (method_len > 0) {
+            memcpy(mcopy, payload + 4, method_len);
+        }
+        if (url_len > 0) {
+            memcpy(ucopy, payload + 4 + method_len, url_len);
+        }
+        memset(&s->ctx, 0, sizeof(s->ctx));
+        s->ctx.arena = s->arena;
+        s->ctx.api = wl->api;
+        s->ctx.method_ptr = mcopy;
+        s->ctx.method_len = method_len;
+        s->ctx.url_ptr = ucopy;
+        s->ctx.url_len = url_len;
+        s->ctx.body_ptr = (const uint8_t *)"";
+        s->ctx.body_len = 0;
+        s->ctx.res_status = 200;
+        s->ctx.qjs_ctx = wl->qjs_ctx;
+        s->ctx.frames = wl->desc->frames;
+        s->ctx.frame_count = wl->desc->frame_count;
+        s->ctx.interrupt_flag = &g_worker_interrupt_flag;
+        s->ctx.stream_id = hdr->stream_id;
+        s->cpu_budget_ms = cpu_timeout_ms;
+        s->cpu_used_ns = 0;
+        s->wall_deadline_ns = wall_timeout_ms > 0 ? (jam_now_ns() + (uint64_t)wall_timeout_ms * 1000000ull) : 0ull;
+
+        if ((hdr->flags & JAM_REQ_FLAG_NO_BODY) != 0) {
+            s->state = JAM_STREAM_READY;
+        } else {
+            s->state = JAM_STREAM_RECV_BODY;
+        }
+        return 0;
+    }
+    if (hdr->opcode == JAM_OP_REQ_BODY) {
+        JamWorkerStream *s = loop_find_stream(wl, hdr->stream_id);
+        if (!s || s->state != JAM_STREAM_RECV_BODY) {
+            return 0;
+        }
+        if (hdr->length > 0) {
+            if (s->req_body_len + hdr->length > JAM_IPC_MAX_BODY_BYTES || (int64_t)hdr->length > s->recv_window) {
+                uint32_t sid = s->stream_id;
+                loop_finish_stream(wl, s);
+                loop_send_stream_reset(wl, sid, 6u);
+                return 0;
+            }
+            if (s->req_body_len + hdr->length > s->req_body_cap) {
+                size_t next_cap = (s->req_body_len + hdr->length) * 2u;
+                if (next_cap < 4096u) {
+                    next_cap = 4096u;
+                }
+                if (next_cap > JAM_IPC_MAX_BODY_BYTES) {
+                    next_cap = JAM_IPC_MAX_BODY_BYTES;
+                }
+                uint8_t *grown = (uint8_t *)realloc(s->req_body, next_cap);
+                if (!grown) {
+                    uint32_t sid = s->stream_id;
+                    loop_finish_stream(wl, s);
+                    loop_send_stream_reset(wl, sid, 7u);
+                    return 0;
+                }
+                s->req_body = grown;
+                s->req_body_cap = next_cap;
+            }
+            memcpy(s->req_body + s->req_body_len, payload, hdr->length);
+            s->req_body_len += hdr->length;
+            s->recv_window -= (int64_t)hdr->length;
+            s->recv_consumed += (int64_t)hdr->length;
+            if (s->recv_consumed >= (int64_t)(wl->default_window_bytes / 2u)) {
+                uint32_t credit = (uint32_t)s->recv_consumed;
+                uint8_t cbuf[4];
+                encode_u32(cbuf, credit);
+                s->recv_window += (int64_t)credit;
+                s->recv_consumed = 0;
+                (void)bq_queue_frame(&wl->tx, s->stream_id, JAM_OP_WINDOW_UPDATE, 0, cbuf, 4u);
+            }
+        }
+        return 0;
+    }
+    if (hdr->opcode == JAM_OP_STREAM_END) {
+        JamWorkerStream *s = loop_find_stream(wl, hdr->stream_id);
+        if (s && s->state == JAM_STREAM_RECV_BODY) {
+            s->state = JAM_STREAM_READY;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int loop_compute_poll_timeout_ms(const JamWorkerLoop *wl) {
+    uint64_t now = jam_now_ns();
+    uint64_t earliest = UINT64_MAX;
+    for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+        const JamWorkerStream *s = &wl->streams[i];
+        if (s->state == JAM_STREAM_READY) {
+            return 0;
+        }
+        if (s->state == JAM_STREAM_SENDING_BODY && s->send_window > 0) {
+            return 0;
+        }
+        if (s->state != JAM_STREAM_UNUSED && s->wall_deadline_ns > 0 && s->wall_deadline_ns < earliest) {
+            earliest = s->wall_deadline_ns;
+        }
+    }
+    if (wl->qjs_ctx) {
+        uint64_t next_t = jam_qjs_next_timer_ns(wl->qjs_ctx);
+        if (next_t < earliest) {
+            earliest = next_t;
+        }
+    }
+    if (earliest == UINT64_MAX) {
+        return -1;
+    }
+    if (earliest <= now) {
+        return 0;
+    }
+    uint64_t delta_ms = (earliest - now + 999999ull) / 1000000ull;
+    if (delta_ms > 60000ull) {
+        delta_ms = 60000ull;
+    }
+    return (int)delta_ms;
 }
 
 static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_has_ns) {
@@ -180,13 +756,13 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         _exit(11);
     }
 
-    /* Step 2: Install SIGALRM preemption handler and apply full OS sandbox lockdown
-     * strictly BEFORE any untrusted module init or QuickJS-NG evaluation runs. */
+    /* Step 2: Install SIGVTALRM (ITIMER_VIRTUAL CPU-time) preemption handler and apply
+     * full OS sandbox lockdown strictly BEFORE any untrusted module init runs. */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = worker_sigalrm_handler;
+    sa.sa_handler = worker_sigvtalrm_handler;
     sa.sa_flags = SA_RESTART;
-    (void)sigaction(SIGALRM, &sa, NULL);
+    (void)sigaction(SIGVTALRM, &sa, NULL);
 
     JamSandboxConfig sb_cfg;
     memset(&sb_cfg, 0, sizeof(sb_cfg));
@@ -201,10 +777,10 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         _exit(13);
     }
 
-    /* Tiny 4 KiB initial Tier-2 per-request bump arena (grows on demand up to 8 MiB
-     * and releases overflow chunks back to 4 KiB on every jam_arena_reset()). */
-    JamArena *arena = jam_arena_create(4096u, 8u * 1024u * 1024u);
-    if (!arena) {
+    /* Pre-allocate 1 tiny 4 KiB Tier-2 arena in the pool so steady-state memory footprint
+     * matches Milestone 2/3 while supporting concurrent multi-stream arenas on demand. */
+    JamArena *initial_arena = jam_arena_create(4096u, 8u * 1024u * 1024u);
+    if (!initial_arena) {
         _exit(12);
     }
 
@@ -213,11 +789,6 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         desc->init_fn(api);
     }
 
-    /* Pure AOT workers (`JAM_WORKER_FLAG_PURE_AOT`) never allocate a QuickJS-NG runtime or
-     * context (zero JS heap pages!). Hybrid/fallback workers construct a fresh JSRuntime +
-     * JSContext strictly AFTER fork() so every sibling tenant receives independent OS CSPRNG
-     * entropy and zero cross-tenant HashDoS seed leakage, loading precompiled bytecode when
-     * `JAM_WORKER_FLAG_HAS_BYTECODE` is set. */
     int pure_aot = (desc->flags & JAM_WORKER_FLAG_PURE_AOT) != 0
         && desc->fallback_js_len == 0
         && desc->qjs_thunk_count == 0;
@@ -241,241 +812,196 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         }
     }
 
-    /* Return freed dlopen/init scratch pages immediately before serving traffic. */
     trim_heap_pages();
+    set_fd_nonblocking(ipc_fd);
 
-    /* Reusable scratch buffers for decoding one incoming request frame. */
-    uint8_t head_buf[8192];
-    uint8_t *body_buf = NULL;
-    size_t body_cap = 0;
-    int is_first_req = 1;
-    uint32_t default_timeout_ms = 0;
+    JamWorkerLoop wl;
+    memset(&wl, 0, sizeof(wl));
+    wl.ipc_fd = ipc_fd;
+    wl.desc = desc;
+    wl.api = api;
+    wl.qjs_rt = qjs_rt;
+    wl.qjs_ctx = qjs_ctx;
+    wl.arena_pool[0] = initial_arena;
+    wl.arena_pool_len = 1;
+    wl.arena_max_bytes = 8u * 1024u * 1024u;
+    wl.default_cpu_timeout_ms = 0u;
+    wl.default_window_bytes = JAM_IPC_DEFAULT_WINDOW_BYTES;
+    wl.is_first_req = 1;
 
-    for (;;) {
-        JamIpcHeader hdr;
-        if (jam_ipc_recv_header(ipc_fd, &hdr) != 0) {
+    int shutdown_req = 0;
+    while (!shutdown_req) {
+        if (bq_flush_nonblocking(ipc_fd, &wl.tx) != 0) {
             break;
         }
-        if (hdr.opcode == JAM_OP_SHUTDOWN) {
+
+        int timeout_ms = loop_compute_poll_timeout_ms(&wl);
+        struct pollfd pfd;
+        pfd.fd = ipc_fd;
+        pfd.events = POLLIN | (wl.tx.off < wl.tx.len ? POLLOUT : 0);
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             break;
         }
-        if (hdr.opcode == JAM_OP_SET_LIMITS) {
-            if (hdr.length == 16u) {
-                uint8_t lbuf[16];
-                if (jam_ipc_read_all(ipc_fd, lbuf, 16u) != 0) {
-                    break;
-                }
-                default_timeout_ms = decode_u32(lbuf + 0);
-                uint32_t qjs_kb = decode_u32(lbuf + 4);
-                uint32_t arena_kb = decode_u32(lbuf + 8);
-                if (qjs_kb > 0 && qjs_rt) {
-                    jam_qjs_set_memory_limit(qjs_rt, (uint64_t)qjs_kb * 1024ull);
-                }
-                if (arena_kb > 0) {
-                    jam_arena_set_max_bytes(arena, (size_t)arena_kb * 1024u);
-                }
-                if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_PONG, 0, NULL, 0) != 0) {
-                    break;
-                }
-            }
-            continue;
-        }
-        if (hdr.opcode == JAM_OP_PING) {
-            if (hdr.length > 0) {
-                uint8_t discard[256];
-                size_t left = hdr.length;
-                while (left > 0) {
-                    size_t chunk = left > sizeof(discard) ? sizeof(discard) : left;
-                    if (jam_ipc_read_all(ipc_fd, discard, chunk) != 0) {
-                        goto done;
-                    }
-                    left -= chunk;
-                }
-            }
-            if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_PONG, 0, NULL, 0) != 0) {
+
+        if ((pfd.revents & POLLOUT) != 0) {
+            if (bq_flush_nonblocking(ipc_fd, &wl.tx) != 0) {
                 break;
             }
-            continue;
         }
-        if (hdr.opcode != JAM_OP_REQ_HEAD) {
-            /* Skip unknown/unexpected frame payload cleanly. */
-            uint8_t discard[256];
-            size_t left = hdr.length;
-            while (left > 0) {
-                size_t chunk = left > sizeof(discard) ? sizeof(discard) : left;
-                if (jam_ipc_read_all(ipc_fd, discard, chunk) != 0) {
-                    goto done;
-                }
-                left -= chunk;
-            }
-            continue;
-        }
-        if (hdr.length < 4 || hdr.length > sizeof(head_buf)) {
-            break;
-        }
-        if (jam_ipc_read_all(ipc_fd, head_buf, hdr.length) != 0) {
-            break;
-        }
-        uint16_t method_len = decode_u16(head_buf + 0);
-        uint16_t url_len = decode_u16(head_buf + 2);
-        uint32_t base_len = (uint32_t)(4u + method_len + url_len);
-        if (base_len > hdr.length) {
-            break;
-        }
-        uint32_t req_timeout_ms = default_timeout_ms;
-        if ((hdr.flags & JAM_REQ_FLAG_HAS_TIMEOUT) != 0 && base_len + 4u <= hdr.length) {
-            req_timeout_ms = decode_u32(head_buf + base_len);
-        }
-        const uint8_t *method_ptr = head_buf + 4;
-        const uint8_t *url_ptr = head_buf + 4 + method_len;
 
-        size_t body_len = 0;
-        /* Read optional REQ_BODY frames until STREAM_END. */
-        if ((hdr.flags & JAM_REQ_FLAG_NO_BODY) == 0) {
+        /* Drain all immediately available bytes from the non-blocking IPC socketpair. */
+        if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+            int eof = 0;
             for (;;) {
-                JamIpcHeader bhdr;
-                if (jam_ipc_recv_header(ipc_fd, &bhdr) != 0) {
-                    goto done;
-                }
-                if (bhdr.opcode == JAM_OP_STREAM_END) {
+                if (bq_reserve(&wl.rx, 4096u) != 0) {
+                    eof = 1;
                     break;
                 }
-                if (bhdr.opcode == JAM_OP_REQ_BODY && bhdr.length > 0) {
-                    if (body_len + bhdr.length > body_cap) {
-                        size_t next_cap = (body_len + bhdr.length) * 2;
-                        if (next_cap < 4096) {
-                            next_cap = 4096;
-                        }
-                        uint8_t *grown = (uint8_t *)realloc(body_buf, next_cap);
-                        if (!grown) {
-                            goto done;
-                        }
-                        body_buf = grown;
-                        body_cap = next_cap;
-                    }
-                    if (jam_ipc_read_all(ipc_fd, body_buf + body_len, bhdr.length) != 0) {
-                        goto done;
-                    }
-                    body_len += bhdr.length;
+                ssize_t n = read(ipc_fd, wl.rx.data + wl.rx.len, wl.rx.cap - wl.rx.len);
+                if (n > 0) {
+                    wl.rx.len += (size_t)n;
+                    continue;
+                }
+                if (n == 0) {
+                    eof = 1;
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                eof = 1;
+                break;
+            }
+
+            /* Parse all complete multiplexed frames currently in rx buffer. */
+            while (wl.rx.len - wl.rx.off >= JAM_IPC_HEADER_SIZE) {
+                const uint8_t *h = wl.rx.data + wl.rx.off;
+                JamIpcHeader hdr;
+                hdr.stream_id = decode_u32(h + 0);
+                hdr.opcode = decode_u16(h + 4);
+                hdr.flags = decode_u16(h + 6);
+                hdr.length = decode_u32(h + 8);
+                if (hdr.length > JAM_IPC_MAX_PAYLOAD) {
+                    shutdown_req = 1;
+                    break;
+                }
+                if (wl.rx.len - wl.rx.off < JAM_IPC_HEADER_SIZE + (size_t)hdr.length) {
+                    break;
+                }
+                const uint8_t *payload = h + JAM_IPC_HEADER_SIZE;
+                wl.rx.off += JAM_IPC_HEADER_SIZE + (size_t)hdr.length;
+                if (loop_handle_frame(&wl, &hdr, payload) != 0) {
+                    shutdown_req = 1;
+                    break;
                 }
             }
-        }
-
-        /* Execute AOT async fetch(req) inside Tier-2 per-request bump arena
-         * armed with the monotonic preemption interrupt flag & deadline timer. */
-        g_worker_interrupt_flag = 0;
-        JamRequestCtx ctx;
-        memset(&ctx, 0, sizeof(ctx));
-        ctx.arena = arena;
-        ctx.api = api;
-        ctx.method_ptr = method_ptr;
-        ctx.method_len = method_len;
-        ctx.url_ptr = url_ptr;
-        ctx.url_len = url_len;
-        ctx.body_ptr = body_buf ? body_buf : (const uint8_t *)"";
-        ctx.body_len = body_len;
-        ctx.res_status = 200;
-        ctx.qjs_ctx = qjs_ctx;
-        ctx.frames = desc->frames;
-        ctx.frame_count = desc->frame_count;
-        ctx.interrupt_flag = &g_worker_interrupt_flag;
-        if (qjs_ctx) {
-            jam_qjs_set_active_req(qjs_ctx, &ctx);
-        }
-
-        if (req_timeout_ms > 0) {
-            arm_request_timer_ms(req_timeout_ms);
-        }
-
-        desc->fetch_fn(&ctx);
-
-        /* Drive any suspended async state-machine continuations on the worker loop. */
-        int steps = 0;
-        while (ctx.has_pending && !ctx.has_exception && !ctx.is_timeout && g_worker_interrupt_flag == 0 && steps < 100000) {
-            void *frame = ctx.pending_frame;
-            JamAsyncResumeFn fn = ctx.pending_fn;
-            double val = ctx.pending_val;
-            ctx.has_pending = 0;
-            ctx.pending_frame = NULL;
-            ctx.pending_fn = NULL;
-            if (fn) {
-                fn(frame, val);
+            if (wl.rx.off == wl.rx.len) {
+                wl.rx.off = 0;
+                wl.rx.len = 0;
             }
-            steps++;
-        }
-
-        if (req_timeout_ms > 0) {
-            disarm_request_timer();
-        }
-        /* Guarantee catch-proof 408 timeout or 507 arena OOM response even if user code
-         * exited early without setting a response. */
-        if ((g_worker_interrupt_flag != 0 || ctx.is_timeout) && ctx.res_status != 408) {
-            api->throw_timeout(&ctx);
-        } else if (jam_arena_oom(arena) && !ctx.is_timeout && ctx.res_status != 507) {
-            static const char kArenaOom[] = "JamMemoryLimitError: per-request arena limit exceeded";
-            ctx.res_status = 507;
-            ctx.res_body_ptr = (const uint8_t *)kArenaOom;
-            ctx.res_body_len = sizeof(kArenaOom) - 1;
-            ctx.res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
-            ctx.res_ct_len = 25;
-            ctx.res_ready = 1;
-        }
-        g_worker_interrupt_flag = 0;
-
-        /* Send RES_HEAD (status u16 + ct_len u16 + ct_bytes) + RES_BODY + STREAM_END. */
-        uint8_t res_head[512];
-        uint16_t ct_len = ctx.res_ct_len < 500 ? (uint16_t)ctx.res_ct_len : 500;
-        encode_u16(res_head + 0, (uint16_t)(ctx.res_status > 0 ? ctx.res_status : 200));
-        encode_u16(res_head + 2, ct_len);
-        if (ct_len > 0 && ctx.res_ct_ptr) {
-            memcpy(res_head + 4, ctx.res_ct_ptr, ct_len);
-        }
-        uint16_t head_flags = ctx.res_body_len == 0 ? 1u : 0u;
-        if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_RES_HEAD, head_flags, res_head, (uint32_t)(4u + ct_len)) != 0) {
-            if (qjs_ctx) {
-                jam_qjs_release_request_handles(qjs_ctx);
-                jam_qjs_set_active_req(qjs_ctx, NULL);
-            }
-            jam_arena_reset(arena);
-            break;
-        }
-        if (ctx.res_body_len > 0 && ctx.res_body_ptr) {
-            if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_RES_BODY, 1u, ctx.res_body_ptr, (uint32_t)ctx.res_body_len) != 0) {
-                if (qjs_ctx) {
-                    jam_qjs_release_request_handles(qjs_ctx);
-                    jam_qjs_set_active_req(qjs_ctx, NULL);
-                }
-                jam_arena_reset(arena);
+            if (eof && wl.rx.len == 0) {
                 break;
             }
         }
-
-        /* Deterministic Tier-3 handle cleanup + O(1) Tier-2 bump arena reset! */
-        if (qjs_ctx) {
-            jam_qjs_release_request_handles(qjs_ctx);
-            jam_qjs_set_active_req(qjs_ctx, NULL);
+        if (shutdown_req) {
+            break;
         }
-        jam_arena_reset(arena);
-        if (is_first_req) {
-            /* Response #1 has already been flushed: compact cold-start GC garbage,
-             * drop temporary request-body buffer, and return freed pages to the OS. */
-            is_first_req = 0;
-            if (body_buf) {
-                free(body_buf);
-                body_buf = NULL;
-                body_cap = 0;
+
+        /* Step A: Start any streams whose request headers/bodies are ready. */
+        for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+            if (wl.streams[i].state == JAM_STREAM_READY) {
+                loop_start_stream_execution(&wl, &wl.streams[i]);
             }
-            if (qjs_ctx) {
-                jam_qjs_run_gc(qjs_ctx);
+        }
+
+        /* Step B: Fire due non-blocking QuickJS timers under their owning stream's CPU budget. */
+        if (wl.qjs_ctx) {
+            uint64_t now = jam_now_ns();
+            uint32_t owner_sid = 0;
+            int fired = 0;
+            while (fired < 64 && jam_qjs_has_due_timer(wl.qjs_ctx, now, &owner_sid)) {
+                JamWorkerStream *owner = loop_find_stream(&wl, owner_sid);
+                uint64_t cpu_start_ns = 0;
+                if (owner) {
+                    if (loop_arm_stream_cpu(&wl, owner, &cpu_start_ns) != 0) {
+                        jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
+                        wl.api->throw_timeout(&owner->ctx);
+                        loop_begin_response(&wl, owner);
+                        fired++;
+                        continue;
+                    }
+                }
+                jam_qjs_run_next_due_timer(wl.qjs_ctx, now, owner ? &owner->ctx : NULL);
+                if (owner) {
+                    loop_disarm_stream_cpu(owner, cpu_start_ns);
+                    if (g_worker_interrupt_flag != 0 || owner->ctx.is_timeout) {
+                        jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
+                        wl.api->throw_timeout(&owner->ctx);
+                        loop_begin_response(&wl, owner);
+                    } else if (owner->ctx.has_exception) {
+                        jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
+                        loop_begin_response(&wl, owner);
+                    }
+                }
+                fired++;
+                now = jam_now_ns();
             }
-            trim_heap_pages();
+
+            /* Check whether any suspended stream's Promise settled during timer/microtask turns. */
+            for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+                JamWorkerStream *s = &wl.streams[i];
+                if (s->state == JAM_STREAM_SUSPENDED) {
+                    if (jam_qjs_poll_settled_fetch(wl.qjs_ctx, s->stream_id, &s->ctx) > 0) {
+                        loop_begin_response(&wl, s);
+                    }
+                }
+            }
+        }
+
+        /* Step C: Enforce per-stream wall-clock deadlines without disturbing sibling streams. */
+        uint64_t now_wall = jam_now_ns();
+        for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+            JamWorkerStream *s = &wl.streams[i];
+            if ((s->state == JAM_STREAM_SUSPENDED || s->state == JAM_STREAM_RECV_BODY)
+                && s->wall_deadline_ns > 0 && now_wall >= s->wall_deadline_ns) {
+                if (wl.qjs_ctx) {
+                    jam_qjs_cancel_stream(wl.qjs_ctx, s->stream_id);
+                }
+                wl.api->throw_timeout(&s->ctx);
+                loop_begin_response(&wl, s);
+            }
+        }
+
+        /* Step D: Pump any credit-unblocked response body streams and flush tx queue immediately. */
+        for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+            if (wl.streams[i].state == JAM_STREAM_SENDING_BODY && wl.streams[i].send_window > 0) {
+                loop_pump_stream_response_body(&wl, &wl.streams[i]);
+            }
+        }
+        if (bq_flush_nonblocking(ipc_fd, &wl.tx) != 0) {
+            break;
         }
     }
 
-done:
-    free(body_buf);
+    for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+        if (wl.streams[i].state != JAM_STREAM_UNUSED) {
+            loop_finish_stream(&wl, &wl.streams[i]);
+        }
+    }
+    for (size_t i = 0; i < wl.arena_pool_len; i++) {
+        jam_arena_destroy(wl.arena_pool[i]);
+    }
+    free(wl.rx.data);
+    free(wl.tx.data);
     close(ipc_fd);
-    jam_arena_destroy(arena);
     if (qjs_ctx) {
         jam_qjs_context_free(qjs_ctx);
     }
@@ -486,6 +1012,23 @@ done:
 }
 
 /* ---- Zygote fork-server loop ---- */
+
+static int wait_readable(int fd) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        int n = poll(&pfd, 1, -1);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 ? 0 : -1;
+    }
+}
 
 static void zygote_process_main(int ctrl_fd) {
     /* Reap exited worker grandchildren automatically and harden baseline RLIMITs/namespaces. */
@@ -814,6 +1357,25 @@ int32_t jam_worker_set_limits(
     return 0;
 }
 
+int32_t jam_worker_set_window(JamWorkerHandle *worker, uint32_t initial_window_bytes) {
+    if (!worker || worker->ipc_fd < 0 || initial_window_bytes == 0) {
+        return -1;
+    }
+    uint8_t payload[16];
+    encode_u32(payload + 0, 0u);
+    encode_u32(payload + 4, 0u);
+    encode_u32(payload + 8, 0u);
+    encode_u32(payload + 12, initial_window_bytes);
+    if (jam_ipc_send_frame(worker->ipc_fd, 0, JAM_OP_SET_LIMITS, 0, payload, 16u) != 0) {
+        return -2;
+    }
+    JamIpcHeader hdr;
+    if (jam_ipc_recv_header(worker->ipc_fd, &hdr) != 0 || hdr.opcode != JAM_OP_PONG) {
+        return -3;
+    }
+    return 0;
+}
+
 void jam_worker_close(JamWorkerHandle *worker) {
     if (!worker) {
         return;
@@ -826,27 +1388,33 @@ void jam_worker_close(JamWorkerHandle *worker) {
     free(worker);
 }
 
-static int send_request_frames_ex(
+static int send_request_frames_split(
     int fd,
     uint32_t stream_id,
     const uint8_t *method, size_t method_len,
     const uint8_t *url, size_t url_len,
     const uint8_t *body, size_t body_len,
-    uint32_t soft_timeout_ms
+    uint32_t cpu_timeout_ms,
+    uint32_t wall_timeout_ms
 ) {
     if (method_len > 64 || url_len > 4096) {
         return -1;
     }
-    uint8_t head[4 + 64 + 4096 + 4];
+    uint8_t head[4 + 64 + 4096 + 8];
     encode_u16(head + 0, (uint16_t)method_len);
     encode_u16(head + 2, (uint16_t)url_len);
     memcpy(head + 4, method, method_len);
     memcpy(head + 4 + method_len, url, url_len);
     uint32_t head_len = (uint32_t)(4u + method_len + url_len);
     uint16_t flags = body_len == 0 ? JAM_REQ_FLAG_NO_BODY : 0u;
-    if (soft_timeout_ms > 0) {
+    if (cpu_timeout_ms > 0) {
         flags |= JAM_REQ_FLAG_HAS_TIMEOUT;
-        encode_u32(head + head_len, soft_timeout_ms);
+        encode_u32(head + head_len, cpu_timeout_ms);
+        head_len += 4u;
+    }
+    if (wall_timeout_ms > 0) {
+        flags |= JAM_REQ_FLAG_HAS_WALL_TIMEOUT;
+        encode_u32(head + head_len, wall_timeout_ms);
         head_len += 4u;
     }
     if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_HEAD, flags, head, head_len) != 0) {
@@ -870,7 +1438,20 @@ static int send_request_frames(
     const uint8_t *url, size_t url_len,
     const uint8_t *body, size_t body_len
 ) {
-    return send_request_frames_ex(fd, stream_id, method, method_len, url, url_len, body, body_len, 0u);
+    return send_request_frames_split(fd, stream_id, method, method_len, url, url_len, body, body_len, 0u, 0u);
+}
+
+static int discard_ipc_bytes(int fd, size_t len) {
+    uint8_t scratch[512];
+    size_t left = len;
+    while (left > 0) {
+        size_t chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
+        if (jam_ipc_read_all(fd, scratch, chunk) != 0) {
+            return -1;
+        }
+        left -= chunk;
+    }
+    return 0;
 }
 
 static int recv_response_frames(
@@ -880,7 +1461,19 @@ static int recv_response_frames(
     size_t *out_body_len
 ) {
     JamIpcHeader hdr;
-    if (jam_ipc_recv_header(fd, &hdr) != 0 || hdr.opcode != JAM_OP_RES_HEAD || hdr.length < 4 || hdr.length > 1024) {
+    for (;;) {
+        if (jam_ipc_recv_header(fd, &hdr) != 0) {
+            return -1;
+        }
+        if (hdr.opcode == JAM_OP_WINDOW_UPDATE) {
+            if (discard_ipc_bytes(fd, hdr.length) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        break;
+    }
+    if (hdr.opcode != JAM_OP_RES_HEAD || hdr.length < 4 || hdr.length > 1024) {
         return -1;
     }
     uint8_t head[1024];
@@ -891,34 +1484,59 @@ static int recv_response_frames(
         *out_status = (int32_t)decode_u16(head + 0);
     }
     size_t got_body = 0;
-    if ((hdr.flags & 1u) == 0) {
-        JamIpcHeader bhdr;
-        if (jam_ipc_recv_header(fd, &bhdr) != 0 || bhdr.opcode != JAM_OP_RES_BODY) {
-            return -3;
-        }
-        got_body = bhdr.length;
-        if (out_body && got_body <= out_body_cap) {
-            if (jam_ipc_read_all(fd, out_body, got_body) != 0) {
-                return -4;
+    size_t copied = 0;
+    if ((hdr.flags & JAM_RES_FLAG_END_STREAM) == 0) {
+        for (;;) {
+            JamIpcHeader bhdr;
+            if (jam_ipc_recv_header(fd, &bhdr) != 0) {
+                return -3;
             }
-        } else {
-            uint8_t scratch[512];
-            size_t left = got_body;
-            size_t copied = 0;
-            while (left > 0) {
-                size_t chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
-                if (jam_ipc_read_all(fd, scratch, chunk) != 0) {
+            if (bhdr.opcode == JAM_OP_WINDOW_UPDATE) {
+                if (discard_ipc_bytes(fd, bhdr.length) != 0) {
+                    return -3;
+                }
+                continue;
+            }
+            if (bhdr.opcode == JAM_OP_STREAM_END) {
+                break;
+            }
+            if (bhdr.opcode != JAM_OP_RES_BODY) {
+                return -3;
+            }
+            size_t chunk_len = bhdr.length;
+            if (out_body && copied + chunk_len <= out_body_cap) {
+                if (chunk_len > 0 && jam_ipc_read_all(fd, out_body + copied, chunk_len) != 0) {
                     return -4;
                 }
-                if (out_body && copied < out_body_cap) {
-                    size_t take = out_body_cap - copied;
-                    if (take > chunk) {
-                        take = chunk;
+                copied += chunk_len;
+            } else {
+                uint8_t scratch[512];
+                size_t left = chunk_len;
+                while (left > 0) {
+                    size_t take_chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
+                    if (jam_ipc_read_all(fd, scratch, take_chunk) != 0) {
+                        return -4;
                     }
-                    memcpy(out_body + copied, scratch, take);
-                    copied += take;
+                    if (out_body && copied < out_body_cap) {
+                        size_t take = out_body_cap - copied;
+                        if (take > take_chunk) {
+                            take = take_chunk;
+                        }
+                        memcpy(out_body + copied, scratch, take);
+                        copied += take;
+                    }
+                    left -= take_chunk;
                 }
-                left -= chunk;
+            }
+            got_body += chunk_len;
+            if ((bhdr.flags & JAM_RES_FLAG_END_STREAM) != 0) {
+                break;
+            }
+            /* Replenish credit window automatically for multi-chunk streamed responses. */
+            uint8_t cbuf[4];
+            encode_u32(cbuf, (uint32_t)chunk_len);
+            if (jam_ipc_send_frame(fd, bhdr.stream_id, JAM_OP_WINDOW_UPDATE, 0, cbuf, 4u) != 0) {
+                return -5;
             }
         }
     }
@@ -957,13 +1575,14 @@ static int wait_readable_timeout(int fd, uint32_t timeout_ms) {
     }
 }
 
-int32_t jam_worker_request_with_deadline(
+int32_t jam_worker_request_split_timeout(
     JamWorkerHandle *worker,
     uint32_t stream_id,
     const uint8_t *method, size_t method_len,
     const uint8_t *url, size_t url_len,
     const uint8_t *body, size_t body_len,
-    uint32_t soft_timeout_ms,
+    uint32_t cpu_timeout_ms,
+    uint32_t wall_timeout_ms,
     uint32_t host_watchdog_ms,
     int32_t *out_status,
     uint8_t *out_body, size_t out_body_cap,
@@ -972,21 +1591,22 @@ int32_t jam_worker_request_with_deadline(
     if (!worker || worker->ipc_fd < 0) {
         return -1;
     }
-    if (send_request_frames_ex(
+    if (send_request_frames_split(
             worker->ipc_fd, stream_id, method, method_len, url, url_len,
-            body, body_len, soft_timeout_ms
+            body, body_len, cpu_timeout_ms, wall_timeout_ms
         ) != 0) {
         return -2;
     }
     uint32_t watchdog = host_watchdog_ms;
-    if (watchdog == 0 && soft_timeout_ms > 0) {
-        watchdog = soft_timeout_ms + 300u;
+    if (watchdog == 0) {
+        uint32_t ref = wall_timeout_ms > cpu_timeout_ms ? wall_timeout_ms : cpu_timeout_ms;
+        if (ref > 0) {
+            watchdog = ref + 300u;
+        }
     }
     if (watchdog > 0) {
         int ready = wait_readable_timeout(worker->ipc_fd, watchdog);
         if (ready == 0) {
-            /* Belt-and-suspenders host watchdog SIGKILL backstop: kill the worker's
-             * entire process group immediately so an uncooperative worker cannot hang the host. */
             if (worker->pid > 0) {
                 (void)kill(-worker->pid, SIGKILL);
                 (void)kill(worker->pid, SIGKILL);
@@ -1002,6 +1622,106 @@ int32_t jam_worker_request_with_deadline(
         }
     }
     return recv_response_frames(worker->ipc_fd, out_status, out_body, out_body_cap, out_body_len);
+}
+
+int32_t jam_worker_request_with_deadline(
+    JamWorkerHandle *worker,
+    uint32_t stream_id,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *body, size_t body_len,
+    uint32_t soft_timeout_ms,
+    uint32_t host_watchdog_ms,
+    int32_t *out_status,
+    uint8_t *out_body, size_t out_body_cap,
+    size_t *out_body_len
+) {
+    return jam_worker_request_split_timeout(
+        worker, stream_id, method, method_len, url, url_len, body, body_len,
+        soft_timeout_ms, 0u, host_watchdog_ms, out_status, out_body, out_body_cap, out_body_len
+    );
+}
+
+int32_t jam_worker_stream_open(
+    JamWorkerHandle *worker,
+    uint32_t stream_id,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *body, size_t body_len,
+    uint32_t cpu_timeout_ms,
+    uint32_t wall_timeout_ms
+) {
+    if (!worker || worker->ipc_fd < 0) {
+        return -1;
+    }
+    return send_request_frames_split(
+        worker->ipc_fd, stream_id, method, method_len, url, url_len,
+        body, body_len, cpu_timeout_ms, wall_timeout_ms
+    );
+}
+
+int32_t jam_worker_stream_send_window_update(
+    JamWorkerHandle *worker,
+    uint32_t stream_id,
+    uint32_t credit_bytes
+) {
+    if (!worker || worker->ipc_fd < 0 || credit_bytes == 0) {
+        return -1;
+    }
+    uint8_t cbuf[4];
+    encode_u32(cbuf, credit_bytes);
+    return jam_ipc_send_frame(worker->ipc_fd, stream_id, JAM_OP_WINDOW_UPDATE, 0, cbuf, 4u);
+}
+
+int32_t jam_worker_stream_recv_frame(
+    JamWorkerHandle *worker,
+    uint32_t timeout_ms,
+    uint32_t *out_stream_id,
+    uint16_t *out_opcode,
+    uint16_t *out_flags,
+    uint8_t *out_buf, size_t out_cap,
+    uint32_t *out_len
+) {
+    if (!worker || worker->ipc_fd < 0) {
+        return -1;
+    }
+    int ready = wait_readable_timeout(worker->ipc_fd, timeout_ms);
+    if (ready <= 0) {
+        return ready;
+    }
+    JamIpcHeader hdr;
+    if (jam_ipc_recv_header(worker->ipc_fd, &hdr) != 0) {
+        return -2;
+    }
+    if (out_stream_id) *out_stream_id = hdr.stream_id;
+    if (out_opcode) *out_opcode = hdr.opcode;
+    if (out_flags) *out_flags = hdr.flags;
+    if (out_len) *out_len = hdr.length;
+    if (hdr.length > 0) {
+        if (out_buf && hdr.length <= out_cap) {
+            if (jam_ipc_read_all(worker->ipc_fd, out_buf, hdr.length) != 0) {
+                return -3;
+            }
+        } else {
+            size_t left = hdr.length;
+            size_t copied = 0;
+            uint8_t scratch[512];
+            while (left > 0) {
+                size_t chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
+                if (jam_ipc_read_all(worker->ipc_fd, scratch, chunk) != 0) {
+                    return -3;
+                }
+                if (out_buf && copied < out_cap) {
+                    size_t take = out_cap - copied;
+                    if (take > chunk) take = chunk;
+                    memcpy(out_buf + copied, scratch, take);
+                    copied += take;
+                }
+                left -= chunk;
+            }
+        }
+    }
+    return 1;
 }
 
 int32_t jam_worker_request(
