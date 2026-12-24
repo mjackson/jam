@@ -116,30 +116,53 @@ done
 TMP_DIR="$(mktemp -d /tmp/jam_check_c.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 5. Strict clang compile (-Werror) + compiled object `nm -u` unsafe-symbol audit.
+# 5. Strict clang compile (-Werror) + compiled object `nm -u` unsafe-symbol audit (parallel).
+compile_pids=()
 for f in "${HOST_C_FILES[@]}"; do
-    obj="$TMP_DIR/$(basename "$f").o"
-    clang -c -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
-        -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
-        -Iruntime -isystem vendor/quickjs-ng \
-        "$f" -o "$obj"
-    if nm -u "$obj" | grep -Eq '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)'; then
-        echo "FAIL: compiled object '$f' imports forbidden unsafe libc symbol!" >&2
-        nm -u "$obj" | grep -E '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)' >&2
-        exit 1
+    (
+        obj="$TMP_DIR/$(basename "$f").o"
+        clang -c -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
+            -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
+            -Iruntime -isystem vendor/quickjs-ng \
+            "$f" -o "$obj"
+        if nm -u "$obj" | grep -Eq '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)'; then
+            echo "FAIL: compiled object '$f' imports forbidden unsafe libc symbol!" >&2
+            nm -u "$obj" | grep -E '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)' >&2
+            exit 1
+        fi
+    ) &
+    compile_pids+=("$!")
+done
+compile_failed=0
+for pid in "${compile_pids[@]}"; do
+    if ! wait "$pid"; then
+        compile_failed=1
     fi
 done
+if [[ "$compile_failed" -ne 0 ]]; then
+    exit 1
+fi
 echo "check-c: strict clang -Werror + nm unsafe-symbol check passed (${#HOST_C_FILES[@]} files)"
 
-# 6. Clang Static Analyzer (zero warnings).
-sa_failed=0
+# 6. Clang Static Analyzer (zero warnings, parallel).
+sa_pids=()
 for f in "${HOST_C_FILES[@]}"; do
-    out="$(clang --analyze -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
-        -Iruntime -isystem vendor/quickjs-ng \
-        -Xanalyzer -analyzer-output=text \
-        "$f" -o "$TMP_DIR/sa.plist" 2>&1)"
-    if [[ -n "$out" ]]; then
-        echo "$out" >&2
+    (
+        base="$(basename "$f")"
+        out="$(clang --analyze -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
+            -Iruntime -isystem vendor/quickjs-ng \
+            -Xanalyzer -analyzer-output=text \
+            "$f" -o "$TMP_DIR/${base}.plist" 2>&1)"
+        if [[ -n "$out" ]]; then
+            echo "$out" >&2
+            exit 1
+        fi
+    ) &
+    sa_pids+=("$!")
+done
+sa_failed=0
+for pid in "${sa_pids[@]}"; do
+    if ! wait "$pid"; then
         sa_failed=1
     fi
 done

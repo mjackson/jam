@@ -1,13 +1,6 @@
 BLOOD ?= $(if $(wildcard ../tsb/.cache/blood),../tsb/.cache/blood,blood)
-# macOS fork() without exec() (used by in-process zygote tests) is unsafe in
-# multi-threaded cohorted test binaries; isolate tests per-process on Darwin.
-ifeq ($(shell uname -s),Darwin)
-BLOOD_TEST_ENV ?= BLOOD_TEST_COHORT=0
-else
-BLOOD_TEST_ENV ?=
-endif
 
-.PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures wpt wpt-report lint clean
+.PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures wpt-build wpt wpt-report lint clean
 
 .cache/wpt/resources/testharness.js:
 	bash scripts/setup_wpt.sh
@@ -15,11 +8,15 @@ endif
 wpt-fixtures:
 	bash scripts/setup_wpt.sh
 
-wpt: build .cache/wpt/resources/testharness.js
-	./jam wpt $(WPT_ARGS)
+wpt-build: check-c
+	mkdir -p .cache
+	$(BLOOD) build jam_wpt.main -o .cache/jam-wpt
 
-wpt-report: build .cache/wpt/resources/testharness.js
-	./jam wpt --markdown
+wpt: wpt-build .cache/wpt/resources/testharness.js
+	./.cache/jam-wpt $(WPT_ARGS)
+
+wpt-report: wpt-build .cache/wpt/resources/testharness.js
+	./.cache/jam-wpt --markdown
 
 gen-web-js:
 	python3 scripts/gen_web_globals.py
@@ -31,18 +28,18 @@ check-c:
 	bash scripts/check_c.sh
 
 check: check-c check-web-js
-	$(BLOOD) check jam
+	$(BLOOD) check jam jam_wpt
 
 lint: check-c
-	$(BLOOD) lint jam
+	$(BLOOD) lint jam jam_wpt
 
 test: check .cache/wpt/resources/testharness.js
-	$(BLOOD) lint jam
-	$(BLOOD_TEST_ENV) $(BLOOD) test jam
+	$(BLOOD) lint jam jam_wpt
+	$(BLOOD) test jam
 
 test-san: check .cache/wpt/resources/testharness.js
-	$(BLOOD_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
-	$(BLOOD_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam
@@ -51,4 +48,4 @@ preflight: build
 	./jam preflight
 
 clean:
-	rm -f ./jam
+	rm -f ./jam .cache/jam-wpt

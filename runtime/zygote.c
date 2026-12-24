@@ -54,7 +54,7 @@ void jam_zygote_enable_reexec(void) {
 static void trim_heap_pages(void) {
 #if !defined(JAM_HAS_ASAN)
 #if defined(__APPLE__)
-    (void)malloc_zone_pressure_relief(NULL, 0);
+    if (g_zygote_reexec_enabled) (void)malloc_zone_pressure_relief(NULL, 0);
 #elif defined(__linux__) && defined(__GLIBC__)
     (void)malloc_trim(0);
 #endif
