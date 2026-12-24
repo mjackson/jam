@@ -34,10 +34,17 @@ static void set_fd_cloexec(int fd) {
 }
 
 static void set_fd_nonblocking(int fd) {
+    if (fd < 0) {
+        return;
+    }
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+}
+
+void jam_os_fd_set_nonblocking(int32_t fd) {
+    set_fd_nonblocking((int)fd);
 }
 
 int32_t jam_os_tcp_listen(uint16_t port) {

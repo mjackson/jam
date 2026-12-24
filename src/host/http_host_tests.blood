@@ -1,7 +1,7 @@
 namespace jam
 
 // ============================================================================
-// Unit & Property Tests + Formal Verification for HTTP/1.1 Host & HttpConnSm
+// Unit, Concurrency & Formal Verification Tests for Multiplexed HTTP/1.1 Host
 // ============================================================================
 
 test "http1 parser handles keep-alive, content-length, connection close, partial, and bad requests" {
@@ -53,6 +53,8 @@ priv enum HttpConnAction {
     RecvFullNoBodyClose,
     RecvHeadersNeedBody,
     RecvBodyComplete,
+    ResponseQueued,
+    ResponseFlushed,
     RecvOverflow,
     BadRequest,
     CloseConn,
@@ -69,6 +71,8 @@ impl verify.Named<HttpConnAction> for HttpConnModel {
             .RecvFullNoBodyClose => "recv_full_no_body_close",
             .RecvHeadersNeedBody => "recv_headers_need_body",
             .RecvBodyComplete => "recv_body_complete",
+            .ResponseQueued => "response_queued",
+            .ResponseFlushed => "response_flushed",
             .RecvOverflow => "recv_overflow",
             .BadRequest => "bad_request",
             .CloseConn => "close_conn",
@@ -78,7 +82,7 @@ impl verify.Named<HttpConnAction> for HttpConnModel {
 
 priv fn apply_http_conn_action(c: HttpConnSm, a: HttpConnAction) -> Option<HttpConnSm> {
     let next = c
-    if next.requests_served >= 2 && a != .CloseConn {
+    if next.requests_served >= 2 && a != .CloseConn && a != .ResponseFlushed {
         return .None
     }
     match a {
@@ -114,6 +118,16 @@ priv fn apply_http_conn_action(c: HttpConnSm, a: HttpConnAction) -> Option<HttpC
             if !http_conn_sm_on_request_dispatched(mut next) { return .None }
             .Some(next)
         },
+        .ResponseQueued => {
+            if next.phase != .InFlight { return .None }
+            if !http_conn_sm_on_response_queued(mut next) { return .None }
+            .Some(next)
+        },
+        .ResponseFlushed => {
+            if next.phase != .WritingResponse { return .None }
+            if !http_conn_sm_on_response_flushed(mut next) { return .None }
+            .Some(next)
+        },
         .RecvOverflow => {
             if next.phase != .ReadingHeaders && next.phase != .ReadingBody { return .None }
             let _ = http_conn_sm_on_bytes(mut next, HTTP_REQ_BUF_CAP + 1)
@@ -142,6 +156,10 @@ impl verify.Model<HttpConnSm, HttpConnAction> for HttpConnModel {
             return
         }
         out.push(.CloseConn)
+        if c.phase == .WritingResponse {
+            out.push(.ResponseFlushed)
+            return
+        }
         if c.requests_served >= 2 {
             return
         }
@@ -162,7 +180,10 @@ impl verify.Model<HttpConnSm, HttpConnAction> for HttpConnModel {
                 out.push(.RecvBodyComplete)
                 out.push(.RecvOverflow)
             },
-            .Closing | .Closed => {},
+            .InFlight => {
+                out.push(.ResponseQueued)
+            },
+            .WritingResponse | .Closing | .Closed => {},
         }
     }
 
@@ -200,7 +221,7 @@ impl verify.Sut<HttpConnSm, HttpConnAction> for HttpConnSut {
 test "verify HttpConnSm exhaustive safety and conformance" {
     let sp = verify.spec<HttpConnModel, HttpConnSm, HttpConnAction>(HttpConnModel {})
     let g = sp.explore(verify.ExploreOptions { name: "http-conn-sm" })
-    assert g.states_len() >= 8
+    assert g.states_len() >= 12
     let sut = HttpConnSut { sm: http_conn_sm_new_idle() }
     sp.conform(g, mut sut, verify.ConformOptions { name: "http-conn-conform" })
 }
@@ -247,16 +268,22 @@ test "property: HTTP/1.1 streaming split equivalence & smuggling rejection" {
     let sticky_close: [u8] = "GET /x HTTP/1.1\r\nHost: a\r\nConnection: close, keep-alive\r\n\r\n"
     assert match parse_http1_request(sticky_close) { .Complete(r) => !r.keep_alive, _ => false }
 
-    // Response formatting: HEAD and 204 suppress body bytes; invalid status clamped to 502.
-    let head_resp = std.text.from_utf8(build_http1_response("HEAD", 200, "hello", true)) ?? ""
+    // Response formatting: HEAD and 204 suppress body bytes; custom Content-Type forwarded & sanitized; invalid status clamped to 502.
+    let b_hello: [u8] = "hello"
+    let head_resp = std.text.from_utf8(build_http1_response("HEAD", 200, "text/plain", b_hello, true)) ?? ""
+    assert head_resp.contains("Content-Type: text/plain\r\n")
     assert head_resp.contains("Content-Length: 5\r\n")
     assert head_resp.ends_with("\r\n\r\n")
     assert !head_resp.ends_with("hello")
-    let no_content = std.text.from_utf8(build_http1_response("GET", 204, "should-not-appear", true)) ?? ""
+    let b_nc: [u8] = "should-not-appear"
+    let no_content = std.text.from_utf8(build_http1_response("GET", 204, "text/plain", b_nc, true)) ?? ""
     assert !no_content.contains("should-not-appear")
     assert !no_content.contains("Content-Length:")
-    let bad_status = std.text.from_utf8(build_http1_response("GET", 9999, "err", false)) ?? ""
+    let b_err: [u8] = "err"
+    let bad_status = std.text.from_utf8(build_http1_response("GET", 9999, "text/plain\r\nX-Injected: 1", b_err, false)) ?? ""
     assert bad_status.starts_with("HTTP/1.1 502 ")
+    assert !bad_status.contains("X-Injected")
+    assert bad_status.contains("Content-Type: text/plain; charset=utf-8\r\n")
 
     // Property 1: valid requests split at any prefix return NeedMore, and full request parses cleanly.
     verify.property(verify.TrialOptions { seed: 42, trials: 120, name: "http1-split-roundtrip" }) { mut t =>
@@ -289,5 +316,102 @@ test "property: HTTP/1.1 streaming split equivalence & smuggling rejection" {
             .NeedMore | .BadRequest => true,
             .Complete(r) => r.consumed <= bs.len(),
         }
+    }
+}
+
+priv fn drain_fd_nonblock(fd: i32, mut dst: Vec<u8>) needs { JamRuntimeApi } {
+    let tmp: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { tmp.push(0) }
+    while true {
+        let n = JamRuntimeApi.fd_read(fd, mut tmp)
+        if n <= 0 { break }
+        for i in 0..n.to_u64() { dst.push(tmp[i]) }
+    }
+}
+
+test "multiplexed http host proxy serves fast client before slow async client completes and forwards content-type" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let out_path = "/tmp/jam_test_http_mux_hol.so"
+        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((r) => setTimeout(r, 150));\n      return new Response('slow-done', { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });\n    }\n    return new Response('<h1>fast</h1>', { status: 201, headers: { 'content-type': 'text/html; charset=utf-8' } });\n  }\n};\n"
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js", js_src)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert false; return },
+        }
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+
+        // Create two independent socketpair client connections injected directly into HttpMuxServer.
+        let pair_slow: [i32; 2] = [-1, -1]
+        let pair_fast: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut pair_slow) == 0
+        assert JamRuntimeApi.socketpair(mut pair_fast) == 0
+        JamRuntimeApi.fd_set_nonblocking(pair_slow[1])
+        JamRuntimeApi.fd_set_nonblocking(pair_fast[1])
+
+        let mux = http_mux_new(-1, worker, 2)
+        let now0 = JamRuntimeApi.now_ns()
+        http_mux_add_client(mut mux, pair_slow[0], now0)
+        http_mux_add_client(mut mux, pair_fast[0], now0)
+
+        // 1. Send /slow on client 0 first and pump until /slow is dispatched in-flight to worker.
+        let req_slow: [u8] = "GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_all(pair_slow[1], req_slow, 2000) == 0
+        for _ in 0..20 {
+            let _ = http_mux_step(mut mux, 20)
+            if mux.clients.len() >= 1 && mux.clients[0].in_flight_stream != 0 {
+                break
+            }
+        }
+        assert mux.clients[0].in_flight_stream != 0
+
+        // 2. While /slow is sleeping on its 150ms timer, send /fast on client 1.
+        let req_fast: [u8] = "GET /fast HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_all(pair_fast[1], req_fast, 2000) == 0
+
+        let fast_bytes: Vec<u8> = []
+        let slow_bytes: Vec<u8> = []
+        let fast_overtook_slow = false
+        for _ in 0..80 {
+            let _ = http_mux_step(mut mux, 20)
+            drain_fd_nonblock(pair_fast[1], mut fast_bytes)
+            drain_fd_nonblock(pair_slow[1], mut slow_bytes)
+            let fast_str = std.text.from_utf8(fast_bytes) ?? ""
+            let slow_str = std.text.from_utf8(slow_bytes) ?? ""
+            if fast_str.contains("<h1>fast</h1>") && slow_str.is_empty() {
+                fast_overtook_slow = true
+            }
+            if fast_str.contains("<h1>fast</h1>") && slow_str.contains("slow-done") {
+                break
+            }
+        }
+
+        let fast_resp = std.text.from_utf8(fast_bytes) ?? ""
+        let slow_resp = std.text.from_utf8(slow_bytes) ?? ""
+        // Proof of zero head-of-line blocking: /fast completed while /slow was still in flight!
+        assert fast_overtook_slow
+        // Proof of faithful status & Content-Type forwarding:
+        assert fast_resp.starts_with("HTTP/1.1 201 Created\r\n")
+        assert fast_resp.contains("Content-Type: text/html; charset=utf-8\r\n")
+        assert fast_resp.ends_with("<h1>fast</h1>")
+        assert slow_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert slow_resp.contains("Content-Type: text/plain; charset=utf-8\r\n")
+        assert slow_resp.ends_with("slow-done")
+
+        JamRuntimeApi.fd_close(pair_slow[1])
+        JamRuntimeApi.fd_close(pair_fast[1])
+        for i in 0..mux.clients.len() {
+            JamRuntimeApi.fd_close(mux.clients[i].fd)
+        }
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
     }
 }

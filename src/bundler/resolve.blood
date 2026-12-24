@@ -31,6 +31,184 @@ pub fn vfs_read(vfs: ModuleVfs, path: str) -> Option<str> {
     vfs.files.lookup(norm)
 }
 
+priv fn fs_read_utf8_if_exists(path: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    let ok = try { std.sys.Fs.exists(norm)? } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    let raw = try { std.sys.Fs.read(norm)? } catch { std.sys.IoError { .. } => { return .None } }
+    try { .Some(std.text.from_utf8(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn path_within_root(root_dir: str, cand: str) -> bool {
+    let nr = std.path.normalize(root_dir)
+    let nc = std.path.normalize(cand)
+    if nr == "." {
+        return !nc.starts_with("/") && nc != ".." && !nc.starts_with("../")
+    }
+    if nr == "/" {
+        return nc.starts_with("/")
+    }
+    nc == nr || nc.starts_with("${nr}/")
+}
+
+priv fn load_fs_candidates(mut vfs: ModuleVfs, root_dir: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(base)
+    if !path_within_root(root_dir, norm) { return .None }
+    let probes: Vec<str> = [norm.clone()]
+    let exts = [".ts", ".tsx", ".mts", ".mjs", ".js", ".cjs", ".json"]
+    for ext in exts {
+        probes.push("${norm}$ext")
+    }
+    if norm.ends_with(".js") {
+        let stem = norm[0..norm.len() - 3]
+        probes.push("${stem}.ts")
+    }
+    if norm.ends_with(".mjs") {
+        let stem = norm[0..norm.len() - 4]
+        probes.push("${stem}.mts")
+    }
+    let index_names = ["index.ts", "index.tsx", "index.mts", "index.mjs", "index.js", "index.cjs", "index.json"]
+    for idx in index_names {
+        probes.push(std.path.normalize(std.path.join(norm, idx)))
+    }
+    for cand in probes {
+        if !path_within_root(root_dir, cand) { continue }
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
+        if fs_read_utf8_if_exists(cand) is .Some(text) {
+            vfs_add(mut vfs, cand, text)
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+priv fn load_fs_specifier(
+    mut vfs: ModuleVfs,
+    root_dir: str,
+    from_file: str,
+    specifier: str,
+    is_require: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if specifier.is_empty() { return .None }
+    if specifier.starts_with(".") || specifier.starts_with("/") {
+        let base_dir = std.path.parent(from_file) ?? "."
+        let joined = if specifier.starts_with("/") {
+            specifier.clone()
+        } else {
+            std.path.join(base_dir, specifier)
+        }
+        return load_fs_candidates(mut vfs, root_dir, joined)
+    }
+    let (pkg_name, subpath) = split_pkg_spec(specifier) ?? { return .None }
+    for dir in ancestor_dirs(from_file) {
+        if !path_within_root(root_dir, dir) { break }
+        let pkg_dir = std.path.normalize(std.path.join(dir, "node_modules/$pkg_name"))
+        let pkg_json_path = std.path.normalize(std.path.join(pkg_dir, "package.json"))
+        if !vfs_exists(vfs, pkg_json_path) {
+            if fs_read_utf8_if_exists(pkg_json_path) is .Some(pj) {
+                vfs_add(mut vfs, pkg_json_path, pj)
+            }
+        }
+        if vfs_read(vfs, pkg_json_path) is .Some(pkg_json) {
+            if resolve_pkg_exports(pkg_json, subpath, is_require) is .Some(exp_targets) {
+                for rel in exp_targets {
+                    if safe_pkg_relative_target(pkg_dir, rel) is .Some(full) {
+                        if load_fs_candidates(mut vfs, root_dir, full) is .Some(hit) {
+                            return .Some(move hit)
+                        }
+                    }
+                }
+            }
+            let has_exports = try {
+                let c = std.json.Cursor.new(pkg_json)
+                c.get_field("exports")?.is_some()
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if has_exports { return .None }
+            if subpath == "." {
+                if resolve_pkg_legacy_entry(pkg_json, is_require) is .Some(legacy) {
+                    for rel in legacy {
+                        if safe_pkg_relative_target(pkg_dir, rel) is .Some(full) {
+                            if load_fs_candidates(mut vfs, root_dir, full) is .Some(hit) {
+                                return .Some(move hit)
+                            }
+                        }
+                    }
+                }
+                if load_fs_candidates(mut vfs, root_dir, std.path.join(pkg_dir, "index")) is .Some(hit) {
+                    return .Some(move hit)
+                }
+            } else {
+                let sub = subpath[2..subpath.len()].clone()
+                if safe_pkg_relative_target(pkg_dir, sub) is .Some(full) {
+                    if load_fs_candidates(mut vfs, root_dir, full) is .Some(hit) {
+                        return .Some(move hit)
+                    }
+                }
+            }
+        } else {
+            let target = if subpath == "." {
+                pkg_dir.clone()
+            } else {
+                let sub = subpath[2..subpath.len()].clone()
+                std.path.join(pkg_dir, sub)
+            }
+            if load_fs_candidates(mut vfs, root_dir, target) is .Some(hit) {
+                return .Some(move hit)
+            }
+        }
+    }
+    .None
+}
+
+/// Lazily populate a `ModuleVfs` from disk starting at `entry_path`, crawling reachable
+/// relative and `node_modules` imports while confining relative resolution within `entry_path`'s directory.
+pub fn vfs_load_entry_graph(entry_path: str) -> ModuleVfs needs { std.sys.Fs } fails { std.sys.IoError } {
+    let norm_entry = std.path.normalize(entry_path)
+    let root_dir = std.path.normalize(std.path.parent(norm_entry) ?? ".")
+    let raw = std.sys.Fs.read(norm_entry)?
+    let entry_src = std.text.from_utf8(raw) ?? ""
+    let vfs = vfs_new()
+    vfs_add(mut vfs, norm_entry, entry_src)
+
+    // Also load nearest package.json inside root_dir if present (for `"type": "module"`).
+    let root_pkg = std.path.normalize(std.path.join(root_dir, "package.json"))
+    if fs_read_utf8_if_exists(root_pkg) is .Some(pj) {
+        vfs_add(mut vfs, root_pkg, pj)
+    }
+
+    let queue: Vec<str> = [norm_entry.clone()]
+    let seen: Set<str> = Set.new()
+    let q_idx: u64 = 0
+    while q_idx < queue.len() && seen.len() < 1024 {
+        let cur = queue[q_idx].clone()
+        q_idx += 1
+        if seen.contains(cur) { continue }
+        seen.insert(cur.clone())
+        let src = vfs_read(vfs, cur) ?? { continue }
+        let kind = detect_module_kind(vfs, cur, src)
+        if kind == .Json { continue }
+        let prog = tsb.new_program()
+        let parse_path = if kind == .Ts { cur.clone() } else { "${cur}.js" }
+        let fid_opt: Option<u64> = try { .Some(tsb.add_source(mut prog, parse_path, src.clone())?) } catch {
+            tsb.Unsupported { .. } => .None,
+        }
+        if fid_opt is .Some(fid) {
+            let specs: Vec<(str, bool, bool)> = []
+            collect_ast_deps(src, prog.files[fid].tree.root, mut specs)
+            for (spec, is_req, _) in specs {
+                if load_fs_specifier(mut vfs, root_dir, cur, spec, is_req) is .Some(hit) {
+                    if !seen.contains(hit) {
+                        queue.push(move hit)
+                    }
+                }
+            }
+        }
+    }
+    move vfs
+}
+
 priv fn split_pkg_spec(spec: str) -> Option<(str, str)> {
     if spec.is_empty() || spec.starts_with(".") || spec.starts_with("/") || spec.contains("\\") {
         return .None
@@ -72,7 +250,7 @@ priv fn probe_file_candidates(vfs: ModuleVfs, base: str) -> Option<str> {
     let exts = [".ts", ".tsx", ".mts", ".mjs", ".js", ".cjs", ".json"]
     for ext in exts {
         let cand = "${norm}$ext"
-        if vfs_exists(vfs, cand) { return .Some(move cand) }
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
     }
     // TypeScript ESM convention: `./foo.js` -> `./foo.ts`
     if norm.ends_with(".js") {
@@ -88,7 +266,7 @@ priv fn probe_file_candidates(vfs: ModuleVfs, base: str) -> Option<str> {
     let index_names = ["index.ts", "index.tsx", "index.mts", "index.mjs", "index.js", "index.cjs", "index.json"]
     for idx in index_names {
         let cand = std.path.normalize(std.path.join(norm, idx))
-        if vfs_exists(vfs, cand) { return .Some(move cand) }
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
     }
     .None
 }

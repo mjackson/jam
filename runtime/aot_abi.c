@@ -358,14 +358,18 @@ static void host_schedule_resume(
     JamRequestCtx *ctx,
     void *frame,
     JamAsyncResumeFn resume_fn,
-    double resolved_val
+    uint32_t tag,
+    uint64_t lo,
+    uint64_t hi
 ) {
     if (!ctx || ctx->has_exception || ctx->is_timeout) {
         return;
     }
     ctx->pending_frame = frame;
     ctx->pending_fn = resume_fn;
-    ctx->pending_val = resolved_val;
+    ctx->pending_tag = tag;
+    ctx->pending_lo = lo;
+    ctx->pending_hi = hi;
     ctx->has_pending = 1;
 }
 
@@ -462,3 +466,22 @@ static const JamHostApi g_default_host_api = {
 const JamHostApi *jam_host_api_default(void) {
     return &g_default_host_api;
 }
+
+/* Compile-time ABI layout lock matching `%JamHostApi`, `%JamRequestCtx`,
+ * `%JamFrameEntry`, `%JamQjsThunkEntry`, and `%JamWorkerDescriptor` in `src/llvm/emit.blood`. */
+_Static_assert(offsetof(JamHostApi, arena_alloc) == 8u, "JamHostApi.arena_alloc offset drift");
+_Static_assert(offsetof(JamHostApi, schedule_resume) == 56u, "JamHostApi.schedule_resume offset drift");
+_Static_assert(offsetof(JamHostApi, throw_timeout) == 144u, "JamHostApi.throw_timeout offset drift");
+_Static_assert(offsetof(JamHostApi, web_call) == 152u, "JamHostApi.web_call offset drift");
+_Static_assert(sizeof(JamHostApi) == 160u, "JamHostApi size drift");
+_Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
+_Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
+_Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
+_Static_assert(offsetof(JamRequestCtx, pending_frame) == 104u, "JamRequestCtx.pending_frame offset drift");
+_Static_assert(offsetof(JamRequestCtx, pending_lo) == 120u, "JamRequestCtx.pending_lo offset drift");
+_Static_assert(offsetof(JamRequestCtx, pending_tag) == 136u, "JamRequestCtx.pending_tag offset drift");
+_Static_assert(offsetof(JamRequestCtx, interrupt_flag) == 448u, "JamRequestCtx.interrupt_flag offset drift");
+_Static_assert(sizeof(JamRequestCtx) == 472u, "JamRequestCtx size drift");
+_Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
+_Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
+_Static_assert(sizeof(JamWorkerDescriptor) == 80u, "JamWorkerDescriptor size drift");

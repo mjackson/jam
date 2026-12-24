@@ -74,9 +74,8 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
 
-/* Telemetry & smoke checks */
+/* Telemetry */
 uint64_t jam_qjs_memory_used(JamQjsRuntime *rt);
-int32_t jam_qjs_smoke_eval_i64(const uint8_t *code, size_t code_len, int64_t *out_value);
 
 /* Stateless test-only wrappers so handle stress tests & WPT fixture I/O live in Blood. */
 JamRequestCtx *jam_qjs_test_req_new(JamArena *arena, JamQjsContext *ctx);

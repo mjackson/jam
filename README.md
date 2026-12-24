@@ -10,7 +10,10 @@ An ahead-of-time (AOT) compiled, ultra-dense TypeScript/JavaScript Workers runti
 ## Quickstart
 
 ```sh
-make test          # blood check + blood lint (0 findings) + blood test
+make check         # check-c (allowlist, LOC cap, -Werror, clang --analyze) + check-web-js + blood check
+make test          # check + blood lint (0 findings) + blood test
+make test-san      # blood test --asan and --ubsan
+make wpt           # run WPT Web Standards suite via tools/wpt (.cache/jam-wpt)
 make build         # builds ./jam
 ./jam preflight    # verifies clang/LLVM, QuickJS-NG, Tier-2 arena, and tsb seam
 ./jam build bench/compute.ts -o /tmp/compute.dylib --emit-ll
@@ -23,12 +26,13 @@ python3 bench/compare.py   # head-to-head vs Bun 1.5.0 (--compile --aot) & Quick
 
 ## Status
 
-**Milestone 3 Complete (Hardened Sandbox, Preemption & Build Security) → Milestone 4 Next:**
-- **Linux & macOS sandbox layer (`runtime/sandbox.h`, `runtime/sandbox_linux.c`, `runtime/sandbox_macos.c`, `runtime/seccomp_bpf.c`):** Post-`dlopen` / pre-init worker lockdown with Linux `unshare` namespaces (`USER`/`NET`/`IPC`/`UTS`), full capability drop (`PR_CAPBSET_DROP`, `PR_CAP_AMBIENT_CLEAR_ALL`, `capset` v3), `PR_SET_PDEATHSIG(SIGKILL)`, `PR_SET_DUMPABLE(0)`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_MDWE`, `cgroups v2` attachment, sealed `memfd` helper, and a portable classic-BPF `seccomp-bpf` allowlist (`x86_64` & `aarch64`, W^X `mmap`/`mprotect`, self-only `tgkill`, blocking `openat`/`socket`/`connect`/`fork`/`clone`/`execve`/x32/foreign arch) verified cross-platform via a classic-BPF VM self-test, plus honest `macos-process-only` `setrlimit` dev-mode parity.
-- **Belt-and-suspenders preemption (`src/llvm/emit.blood`, `runtime/qjs_adapter.c`, `runtime/zygote.c`):** Monotonic atomic interrupt-flag polls (`load atomic i8 ... monotonic` + `@llvm.expect.i1`) on every LLVM loop backedge and non-leaf prologue, `JS_SetInterruptHandler` wired to the same flag in QuickJS-NG, per-request `setitimer(ITIMER_REAL)` delivering catch-proof HTTP `408` `JamTimeoutError` while keeping the worker alive for subsequent traffic, soft Tier-2 arena & QuickJS heap memory-bomb caps (HTTP `507` `JamMemoryLimitError`), and a host `poll()` watchdog `SIGKILL` backstop for uncooperative workers.
-- **ELF64 / Mach-O artifact verifier & build security (`runtime/artifact_verify.c`, `src/security/build_guard.blood`, `jam verify`):** Zero-execution static binary verifier automatically invoked on `jam build` and before `jam_zygote_spawn()`, rejecting `W^X` segments, executable stacks, disallowed external imports (`system`/`open`/`socket`/etc.), and missing `jam_worker_descriptor`, plus `package.json` lifecycle script auditing (`postinstall`/`preinstall`/`install`) and `--ignore-scripts` enforcement.
-- **Ultra-dense self-re-exec CoW Zygote, bundler & fixpoint compiler (`runtime/zygote.c`, `src/bundler/`, `src/analysis/`, `src/llvm/`):** Pure-AOT workers (`JAM_WORKER_FLAG_PURE_AOT`) run with **24 KB** live heap / **896 KB** macOS footprint (~3,000–5,000+ workers/GiB on Linux 4 KB pages), whole-program ESM/CJS/JSON bundling with build-time QuickJS `.qbc` bytecode, guarded specialization, `.jam_frames` merged TS stack traces, and non-blocking `poll(2)` HTTP/1.1 keep-alive proxy.
-- All **19/19** unit, integration, and adversarial security tests pass with `0` lint findings and zero errors under `--asan` and `--ubsan`.
+**Milestone 4B Complete (Blood-First Runtime, Concurrent Streaming IPC & WPT-Verified Web Standards) → Milestone 4C Next:**
+- **Blood-first runtime & mechanical C guardrails (`AGENTS.md`, `scripts/check_c.sh`):** All untrusted parsers, binary verifiers, IPC multiplexers, worker event loops, HTTP/1.1 host proxy, bundler, analyzer, IR/LLVM compiler, and Web Standards live in memory-safe Blood (`src/`). First-party C (`runtime/`) is strictly restricted to an allowlisted syscall/QuickJS/C-ABI shim set gated by a downward-ratcheted LOC budget, `-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, `nm -u` unsafe-symbol audit, and `clang --analyze` (0 findings).
+- **Concurrent streaming IPC & non-blocking HTTP/1.1 host proxy (`src/ipc/host_ipc.blood`, `src/ipc/worker_loop.blood`, `src/host/http_host.blood`):** Single non-blocking `poll(2)` loops on both host and worker multiplex concurrent `stream_id`s with `WINDOW_UPDATE` credit backpressure, faithful `Content-Type` forwarding, strict RFC 9112 smuggling rejection, and `pkg/verify` formally verified state machines (`WorkerStreamSm`, `HttpConnSm`).
+- **Native Blood WinterCG Web Standards (`src/web_*.blood`, `tools/wpt/`):** Standalone native Blood implementations of WHATWG `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, and Node `Buffer` exposed via a stack-fast-path `JamHostApi` bridge + QuickJS-NG `globalThis` wrappers, verified against upstream WPT suites (`make wpt`).
+- **Unified AOT + Hybrid compiler, bundler & fixpoint analysis (`src/bundler/`, `src/analysis/fixpoint.blood`, `src/ir/`, `src/llvm/`):** `jam build` compiles single-file pure-AOT workers (`JAM_WORKER_FLAG_PURE_AOT`, **24 KB** live heap / **880 KB** macOS footprint) and multi-file/hybrid ESM/CJS/JSON workers (precompiled QuickJS `.qbc` bytecode + dual-entry `jam_qjs_*` thunks) through one unified pipeline with AST-span defines/DCE, symbol-ID escape analysis wired into IR lowering, tagged `async`/`await` resume (`Void`/`F64`/`I1`/`I32`/`Str`/`JamVal`), compile-time `_Static_assert` C↔LLVM ABI locks, and `.jam_frames` merged TS stack traces.
+- **Hardened sandbox, preemption & static artifact verifier (`src/security/artifact_verify.blood`, `src/security/build_guard.blood`, `runtime/sandbox_*.c`, `runtime/seccomp_bpf.c`):** Linux namespaces/capabilities/`seccomp-bpf` allowlist (`x86_64` & `aarch64`), macOS `setrlimit` dev parity, CPU-time vs. wall-time split preemption with atomic LLVM loop-backedge polls + host watchdog `SIGKILL`, and Blood-native ELF64/Mach-O 64-bit static artifact verification.
+- All unit, property, `pkg/verify` formal verification, WPT, and adversarial security tests pass with `0` lint findings and zero errors under `--asan` and `--ubsan`.
 
 ### Benchmark Snapshot (Apple Silicon macOS)
 

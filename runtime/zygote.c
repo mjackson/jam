@@ -600,11 +600,13 @@ int32_t jam_worker_slot_exec_sync(
            && g_worker_interrupt_flag == 0 && steps < 100000) {
         void *frame = sc->ctx.pending_frame;
         JamAsyncResumeFn fn = sc->ctx.pending_fn;
-        double val = sc->ctx.pending_val;
+        uint32_t tag = sc->ctx.pending_tag;
+        uint64_t lo = sc->ctx.pending_lo;
+        uint64_t hi = sc->ctx.pending_hi;
         sc->ctx.has_pending = 0;
         sc->ctx.pending_frame = NULL;
         sc->ctx.pending_fn = NULL;
-        if (fn) fn(frame, val);
+        if (fn) fn(frame, tag, lo, hi);
         steps++;
     }
 

@@ -9,6 +9,8 @@ pub struct BuildResult {
     pub out_path: str
     pub ir_bytes: u64
     pub artifact_bytes: u64
+    pub mode: str = "aot"
+    pub modules: u64 = 1
 }
 
 priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -17,25 +19,42 @@ priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { std.s
     std.sys.Fs.write(path, bytes)?
 }
 
-/// Compile a TypeScript worker source string all the way to a native AOT shared
-/// library (`.dylib` on macOS, `.so` on Linux) via direct LLVM IR emission + `clang -O3`.
-pub fn compile_worker_source(
-    virtual_path: str,
-    source: str,
+priv fn is_linux_clang_target() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("clang")
+    cmd.args = ["-dumpmachine"]
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout.contains("linux")
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn compile_ll_to_shared(
+    ll_text: str,
     out_path: str,
-    keep_ll: bool = false,
-) -> BuildResult needs { std.sys.Fs, std.sys.Process } fails { tsb.Unsupported, LowerError, BuildError, std.sys.IoError } {
+    keep_ll: bool,
+    mode: str,
+    modules: u64,
+) -> BuildResult needs { std.sys.Fs, std.sys.Process } fails { BuildError, std.sys.IoError } {
     if out_path.is_empty() || out_path.starts_with("-") || out_path.starts_with("@") || out_path.contains("\0") {
         fail BuildError { message: "unsafe output path '$out_path'" }
     }
-    let ir_mod = lower_worker_source(virtual_path, source)?
-    let ll_text = emit_llvm_ir(mut ir_mod)
     let ir_bytes = ll_text.len()
     let ll_path = "${out_path}.ll"
     write_text_file(ll_path, ll_text)?
 
     let cmd = std.sys.command("clang")
-    cmd.args = ["-O3", "-fPIC", "-shared", "-Wno-override-module", "-o", out_path.clone(), "--", ll_path.clone()]
+    let cargs: Vec<str> = ["-O3", "-fPIC", "-shared", "-Wno-override-module"]
+    if is_linux_clang_target() {
+        cargs.push("-nostartfiles")
+        cargs.push("-Wl,-z,noexecstack")
+    }
+    cargs.push("-o")
+    cargs.push(out_path.clone())
+    cargs.push("--")
+    cargs.push(ll_path.clone())
+    cmd.args = move cargs
     let _ = try { std.sys.Process.run(cmd)? } catch {
         std.sys.Nonzero { .. } => {
             if !keep_ll {
@@ -67,20 +86,62 @@ pub fn compile_worker_source(
         out_path: out_path.clone(),
         ir_bytes,
         artifact_bytes: raw.len(),
+        mode: mode.clone(),
+        modules,
     }
 }
 
-/// Compile a TypeScript worker file on disk to a native AOT shared library.
-pub fn compile_worker_file(
-    ts_path: str,
+/// Compile a single-file TypeScript/JavaScript worker source string to a native shared
+/// library (`.dylib` on macOS, `.so` on Linux). Uses pure AOT LLVM IR when the worker
+/// lowers cleanly, and transparently falls back to the hybrid bundler + precompiled
+/// QuickJS-NG bytecode + dual-entry AOT thunks when dynamic JS features are used.
+pub fn compile_worker_source(
+    virtual_path: str,
+    source: str,
     out_path: str,
     keep_ll: bool = false,
-) -> BuildResult needs { std.sys.Fs, std.sys.Process } fails { tsb.Unsupported, LowerError, BuildError, std.sys.IoError } {
-    let raw = std.sys.Fs.read(ts_path)?
-    let source = std.text.from_utf8(raw) ?? {
-        fail BuildError { message: "source file '$ts_path' is not valid UTF-8" }
+) -> BuildResult needs { QjsRuntime, std.sys.Fs, std.sys.Process } fails { BuildError, std.sys.IoError } {
+    if virtual_path.ends_with(".ts") || virtual_path.ends_with(".tsx") {
+        let aot_ll: Option<str> = try {
+            let ir_mod = lower_worker_source(virtual_path, source)?
+            .Some(emit_llvm_ir(mut ir_mod))
+        } catch {
+            tsb.Unsupported { .. } | LowerError { .. } => .None,
+        }
+        if aot_ll is .Some(ll_text) {
+            return compile_ll_to_shared(ll_text, out_path, keep_ll, "aot", 1)?
+        }
     }
-    compile_worker_source(ts_path, source, out_path, keep_ll)?
+    let vfs = vfs_new()
+    vfs_add(mut vfs, virtual_path, source)
+    let (ll_text, graph) = try { emit_bundled_worker_ll(vfs, virtual_path)? } catch {
+        BundleError { message, .. } => {
+            fail BuildError { message: "bundle failed: $message" }
+        },
+    }
+    compile_ll_to_shared(ll_text, out_path, keep_ll, "hybrid", graph.modules.len())?
+}
+
+/// Compile a TypeScript/JavaScript worker entry file on disk (single-file pure AOT
+/// or multi-file ESM/CJS/JSON hybrid bundle) to a native shared library.
+pub fn compile_worker_file(
+    entry_path: str,
+    out_path: str,
+    keep_ll: bool = false,
+) -> BuildResult needs { QjsRuntime, std.sys.Fs, std.sys.Process } fails { BuildError, std.sys.IoError } {
+    let vfs = vfs_load_entry_graph(entry_path)?
+    let norm_entry = std.path.normalize(entry_path)
+    if vfs.files.len() == 1 && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx")) {
+        if vfs.files.lookup(norm_entry) is .Some(source) {
+            return compile_worker_source(norm_entry, source, out_path, keep_ll)?
+        }
+    }
+    let (ll_text, graph) = try { emit_bundled_worker_ll(vfs, norm_entry)? } catch {
+        BundleError { message, .. } => {
+            fail BuildError { message: "bundle failed: $message" }
+        },
+    }
+    compile_ll_to_shared(ll_text, out_path, keep_ll, "hybrid", graph.modules.len())?
 }
 
 /// Compile a bundled multi-file TS/JS/ESM/CJS/JSON worker graph into a hybrid

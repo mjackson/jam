@@ -79,26 +79,42 @@ flowchart TD
 - **`~/Projects/tsb`** — Remains a clean, standalone TypeScript compiler in Blood. Exposes a read-only public Semantic API for downstream Blood packages.
 - **`~/Projects/jam`** — Sibling Blood package depending on `tsb`, containing the bundler, whole-program analyzer, LLVM IR compiler, C glue (QuickJS-NG adapter + Linux sandbox primitives), zygote fork-server, and host proxy.
 
-### Planned Directory Layout (`~/Projects/jam`)
+### Directory Layout (`~/Projects/jam`)
 ```text
 jam/
-├── package.blood                 # Blood package manifest (depends on ../tsb)
+├── package.blood                 # Blood package manifest (depends on ../tsb & pkg/verify)
+├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
+├── scripts/
+│   ├── check_c.sh                # C allowlist, LOC ceiling, -Werror, nm -u, clang --analyze
+│   └── check_web_js.sh           # QuickJS syntax check for generated web globals JS
 ├── docs/
 │   └── architecture.md           # This document
 ├── src/
-│   ├── main.blood                # CLI: `jam build`, `jam serve`, `jam dev`, `jam bench`
-│   ├── bundler/                  # Runtime resolution, module graph, CJS/ESM linking, DCE
-│   ├── analysis/                 # Whole-program fixpoint types, devirtualization, escape analysis
+│   ├── main.blood                # CLI: `jam build`, `jam verify`, `jam analyze`, `jam serve`, `jam bench`
+│   ├── runtime.blood             # High-level worker dispatch & benchmark helpers
+│   ├── qjs.blood                 # QuickJS-NG FFI service & bytecode compilation helpers
+│   ├── bundler/                  # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
+│   ├── analysis/                 # Whole-program symbol-ID fixpoint escape, capture, shape & devirt analysis
 │   ├── ir/                       # Jam SSA IR, async state-machine lowering, guard insertion
-│   ├── llvm/                     # Direct LLVM IR (.ll) emitter, static stack-trace table, driver
-│   ├── ipc/                      # Multiplexed binary framing, shm body transport, capability codecs
-│   ├── host/                     # Ingress HTTP/WS server, pool manager, capability proxy, watchdog
-│   └── worker/                   # Zygote fork-server, worker event loop, WinterCG & Node shims
-├── runtime/                      # Minimal C11 glue
+│   ├── llvm/                     # Direct LLVM IR (.ll) emitter (named ABI constants), unified build driver
+│   ├── security/                 # Blood-native ELF64/Mach-O artifact verifier & package.json build guard
+│   ├── ipc/                      # Blood host IPC client (`host_ipc.blood`) & worker event loop (`worker_loop.blood`)
+│   ├── host/                     # Multiplexed non-blocking `poll(2)` HTTP/1.1 host proxy (`http_host.blood`)
+│   └── web_*.blood               # Native Blood Web Standards (URL, Encoding, JSON, Buffer) & bridge
+├── tools/
+│   └── wpt/                      # Internal WPT test runner package (`jam_wpt` -> `.cache/jam-wpt`)
+├── runtime/                      # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
+│   ├── aot_abi.h / .c            # Shared ABI between worker .so, bump arenas, _Static_assert layout locks
+│   ├── os_shim.h / .c            # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
 │   ├── qjs_adapter.h / .c        # Thin, swappable adapter over QuickJS-NG
-│   ├── aot_abi.h / .c            # Shared ABI between worker .so, bump arenas, and runtime
-│   ├── sandbox_linux.c           # namespaces, cgroups v2, seccomp-bpf, memfd
-│   └── sandbox_macos.c           # Dev-mode fallback (rlimits, POSIX shm)
+│   ├── web_bridge.h / .c         # Reverse-FFI Web API bridge with 1 KiB stack fast-path
+│   ├── web_qjs.h / .c            # Thin QuickJS-NG globalThis Web API class wrappers
+│   ├── zygote.h / .c             # Minimal fork/reexec & worker slot C-ABI runtime primitives
+│   ├── ipc.h                     # Shared IPC constants
+│   ├── sandbox.h                 # Sandbox C-ABI declarations
+│   ├── sandbox_linux.c           # Linux namespaces, capabilities, cgroups v2, sealed memfd
+│   ├── sandbox_macos.c           # macOS dev-mode fallback (`setrlimit`)
+│   └── seccomp_bpf.c             # Portable classic-BPF seccomp-bpf allowlist + self-test VM
 ├── vendor/
 │   └── quickjs-ng/               # Pinned QuickJS-NG source
 └── bench/                        # Vertical-slice & comparative benchmarks (vs Bun 1.5, QuickJS-NG)
