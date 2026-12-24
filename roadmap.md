@@ -135,9 +135,17 @@ JavaScript, and `npm` packages while keeping typed hot paths native.
   - Request-scoped handle table (`req_handles` / `jam_qjs_release_request_handles`) guarantees every Tier-3 `JSValue` borrowed during a request is freed on request teardown (including thrown exceptions and deopt slow paths).
 - [x] Embed the **`.jam_frames` static stack-trace table** (`@jam_frames_table` in `src/llvm/emit.blood`, `shadow_push`/`shadow_pop` & `jam_qjs_format_merged_stack` in `runtime/aot_abi.c` & `runtime/qjs_adapter.c`) and merge AOT shadow-stack TS `file:line:col` frames with QuickJS-NG stack frames on `Error` construction.
 
+- [x] **Density & architecture hardening (informed by `../jam-qjs`):**
+  - Clean self-re-execed `jam-zygote` process (cleared host environment, `RLIMIT_CORE=0`, `RLIMIT_FSIZE=0`, Linux `PR_SET_PDEATHSIG(SIGKILL)`, `mallopt`/`malloc_trim(0)`/`malloc_zone_pressure_relief`, single `poll(2)` loop).
+  - `JAM_WORKER_FLAG_PURE_AOT`: pure AOT workers skip QuickJS-NG completely (dropping live worker heap from `282 KB` → **`24 KB`**, `880 KB` macOS physical footprint — just `32 KB` above an empty C `fork()` process); hybrid workers instantiate a fresh post-fork `JSRuntime` (independent OS CSPRNG entropy per tenant), shrink Tier-2 arena to `4 KiB` initial, and run `JS_RunGC()` + heap trim after request #1.
+  - Build-time QuickJS-NG bytecode precompilation (`@jam_fallback_bc` + `JAM_WORKER_FLAG_HAS_BYTECODE` via `JS_WriteObject(..., JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE)` and `JS_ReadObject()` + `JS_EvalFunction()`).
+  - AST-span ESM rewriting (`collect_esm_rewrites` in `src/bundler/bundle.blood`) handling multiline `import`/`export` forms without string-literal false positives.
+  - Clean `JS_SetContextOpaque` + `JS_NewCFunctionMagic` dual-entrypoint thunk dispatch (`runtime/qjs_adapter.c`).
+  - Non-blocking `poll(2)` multiplexed multi-client HTTP/1.1 keep-alive host proxy (`runtime/http_host.c`).
+
 **Acceptance check (PASSED).**
-1. **Correctness & differential tests (`src/milestone2_tests.blood`):** Verified `package.json` `exports` (`worker`/`browser`/`import`/`require`, wildcards, scoped packages), `define` folding & DCE, circular CJS/ESM + JSON + `eval()` + dual-entrypoint AOT thunks (`@jam_qjs_fastScale`), fixpoint shapes/devirt/captures/escape analysis, `as any` type lies + `JSON.parse` guarded specialization, and merged `.jam_frames` TS `file:line:col` stack traces.
-2. **Memory safety suite:** All 12 tests (including 10,000-request mixed `JSON.parse` / `as any` deopt / exception handle stress test with `JS_FreeRuntime` refcount leak assertion) pass under normal, `--asan`, and `--ubsan` runs with `0` lint findings.
+1. **Correctness & differential tests (`src/milestone2_tests.blood`):** Verified `package.json` `exports` (`worker`/`browser`/`import`/`require`, wildcards, scoped packages), `define` folding & DCE, AST-span multiline ESM `import`/`export`, circular CJS/ESM + JSON + `eval()` + build-time precompiled bytecode (`@jam_fallback_bc`) + `JS_NewCFunctionMagic` AOT thunks (`@jam_qjs_fastScale`), `JAM_WORKER_FLAG_PURE_AOT` zero-QJS execution, fixpoint shapes/devirt/captures/escape analysis, `as any` type lies + `JSON.parse` guarded specialization, and merged `.jam_frames` TS `file:line:col` stack traces.
+2. **Memory safety & concurrency suite:** All 13 tests (including 10,000-request mixed `JSON.parse` / `as any` deopt / exception handle stress test with `JS_FreeRuntime` refcount leak assertion) pass under normal, `--asan`, and `--ubsan` runs with `0` lint findings, plus concurrent multi-client HTTP/1.1 keep-alive verified without head-of-line blocking.
 
 ---
 

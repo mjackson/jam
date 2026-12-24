@@ -11,6 +11,10 @@ extern "C" {
 #define JAM_AOT_ABI_VERSION 1u
 #define JAM_SHADOW_STACK_MAX 64u
 
+/* JamWorkerDescriptor.flags bits */
+#define JAM_WORKER_FLAG_PURE_AOT     (1u << 0) /* Worker uses zero QuickJS-NG ops/fallback */
+#define JAM_WORKER_FLAG_HAS_BYTECODE (1u << 1) /* fallback_js points to precompiled QJS bytecode */
+
 typedef struct JamArena JamArena;
 typedef struct JamRequestCtx JamRequestCtx;
 typedef struct JamHostApi JamHostApi;

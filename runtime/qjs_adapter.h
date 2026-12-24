@@ -42,6 +42,15 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
 
 int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename);
+int32_t jam_qjs_compile_bytecode(
+    const uint8_t *code,
+    size_t code_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len);
+void jam_qjs_run_gc(JamQjsContext *ctx);
 int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry);
 
 int32_t jam_qjs_bridge_guard_f64(JamRequestCtx *req, uint64_t jam_val, double *out_f64);

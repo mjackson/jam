@@ -6,10 +6,13 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -18,12 +21,65 @@
 
 #if defined(__APPLE__)
 #include <libproc.h>
-#include <sys/event.h>
+#include <mach-o/dyld.h>
+#include <malloc/malloc.h>
 #elif defined(__linux__)
-#include <sys/epoll.h>
+#include <sys/prctl.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#endif
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JAM_HAS_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define JAM_HAS_ASAN 1
 #endif
 
 #define JAM_SPAWN_PATH_MAX 512
+#define JAM_ZYGOTE_INHERITED_FD 3
+
+static int g_zygote_reexec_enabled = 0;
+
+void jam_zygote_enable_reexec(void) {
+    g_zygote_reexec_enabled = 1;
+}
+
+/* Release unused malloc pages back to the OS (`malloc_trim(0)` on Linux glibc,
+ * `malloc_zone_pressure_relief(NULL, 0)` on macOS), matching jam-qjs density tuning. */
+static void trim_heap_pages(void) {
+#if !defined(JAM_HAS_ASAN)
+#if defined(__APPLE__)
+    (void)malloc_zone_pressure_relief(NULL, 0);
+#elif defined(__linux__) && defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+#endif
+}
+
+static void trim_heap_before_fork(void) {
+    trim_heap_pages();
+#if !defined(JAM_HAS_ASAN) && defined(__linux__) && defined(__GLIBC__)
+    (void)mallopt(M_TOP_PAD, 256 * 1024);
+    (void)mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    (void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
+}
+
+static void apply_zygote_baseline_hardening(void) {
+    struct rlimit zero_lim;
+    zero_lim.rlim_cur = 0;
+    zero_lim.rlim_max = 0;
+    (void)setrlimit(RLIMIT_CORE, &zero_lim);
+    signal(SIGXFSZ, SIG_IGN);
+    (void)setrlimit(RLIMIT_FSIZE, &zero_lim);
+#if defined(__linux__)
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+}
 
 struct JamZygote {
     int ctrl_fd;
@@ -53,36 +109,23 @@ static uint16_t decode_u16(const uint8_t *src) {
 /* ---- Worker process event loop ---- */
 
 static int wait_readable(int fd) {
-#if defined(__APPLE__)
-    int kq = kqueue();
-    if (kq < 0) {
-        return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        int n = poll(&pfd, 1, -1);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 ? 0 : -1;
     }
-    struct kevent ev;
-    EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
-    int n = kevent(kq, &ev, 1, &ev, 1, NULL);
-    close(kq);
-    return n > 0 ? 0 : -1;
-#elif defined(__linux__)
-    int ep = epoll_create1(0);
-    if (ep < 0) {
-        return 0;
-    }
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.fd = fd;
-    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
-    int n = epoll_wait(ep, &ev, 1, -1);
-    close(ep);
-    return n > 0 ? 0 : -1;
-#else
-    (void)fd;
-    return 0;
-#endif
 }
 
-static void worker_process_main(int ipc_fd, const char *so_path, JamQjsRuntime *prewarmed_qjs, JamArena *arena) {
+static void worker_process_main(int ipc_fd, const char *so_path) {
     void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", so_path, dlerror());
@@ -94,27 +137,54 @@ static void worker_process_main(int ipc_fd, const char *so_path, JamQjsRuntime *
         _exit(11);
     }
 
+    /* Tiny 4 KiB initial Tier-2 per-request bump arena (grows on demand up to 8 MiB
+     * and releases overflow chunks back to 4 KiB on every jam_arena_reset()). */
+    JamArena *arena = jam_arena_create(4096u, 8u * 1024u * 1024u);
+    if (!arena) {
+        _exit(12);
+    }
+
     const JamHostApi *api = jam_host_api_default();
     if (desc->init_fn) {
         desc->init_fn(api);
     }
 
-    /* Create worker QuickJS-NG JSContext from the pre-warmed zygote JSRuntime,
-     * register dual-entrypoint AOT thunks, and load any bundled fallback JS. */
-    JamQjsContext *qjs_ctx = prewarmed_qjs ? jam_qjs_context_new(prewarmed_qjs) : NULL;
-    if (qjs_ctx && desc->qjs_thunks && desc->qjs_thunk_count > 0) {
-        for (uint32_t i = 0; i < desc->qjs_thunk_count; i++) {
-            jam_qjs_register_thunk(qjs_ctx, &desc->qjs_thunks[i]);
+    /* Pure AOT workers (`JAM_WORKER_FLAG_PURE_AOT`) never allocate a QuickJS-NG runtime or
+     * context (zero JS heap pages!). Hybrid/fallback workers construct a fresh JSRuntime +
+     * JSContext strictly AFTER fork() so every sibling tenant receives independent OS CSPRNG
+     * entropy and zero cross-tenant HashDoS seed leakage, loading precompiled bytecode when
+     * `JAM_WORKER_FLAG_HAS_BYTECODE` is set. */
+    int pure_aot = (desc->flags & JAM_WORKER_FLAG_PURE_AOT) != 0
+        && desc->fallback_js_len == 0
+        && desc->qjs_thunk_count == 0;
+
+    JamQjsRuntime *qjs_rt = NULL;
+    JamQjsContext *qjs_ctx = NULL;
+    if (!pure_aot) {
+        qjs_rt = jam_qjs_runtime_new(16u * 1024u * 1024u);
+        qjs_ctx = qjs_rt ? jam_qjs_context_new(qjs_rt) : NULL;
+        if (qjs_ctx && desc->qjs_thunks && desc->qjs_thunk_count > 0) {
+            for (uint32_t i = 0; i < desc->qjs_thunk_count; i++) {
+                jam_qjs_register_thunk(qjs_ctx, &desc->qjs_thunks[i]);
+            }
+        }
+        if (qjs_ctx && desc->fallback_js && desc->fallback_js_len > 0) {
+            if ((desc->flags & JAM_WORKER_FLAG_HAS_BYTECODE) != 0) {
+                jam_qjs_load_bytecode(qjs_ctx, (const uint8_t *)desc->fallback_js, (size_t)desc->fallback_js_len);
+            } else {
+                jam_qjs_load_script(qjs_ctx, desc->fallback_js, (size_t)desc->fallback_js_len, "<jam:bundle>");
+            }
         }
     }
-    if (qjs_ctx && desc->fallback_js && desc->fallback_js_len > 0) {
-        jam_qjs_load_script(qjs_ctx, desc->fallback_js, (size_t)desc->fallback_js_len, "<jam:bundle>");
-    }
+
+    /* Return freed dlopen/init scratch pages immediately before serving traffic. */
+    trim_heap_pages();
 
     /* Reusable scratch buffers for decoding one incoming request frame. */
     uint8_t head_buf[8192];
     uint8_t *body_buf = NULL;
     size_t body_cap = 0;
+    int is_first_req = 1;
 
     for (;;) {
         JamIpcHeader hdr;
@@ -270,6 +340,20 @@ static void worker_process_main(int ipc_fd, const char *so_path, JamQjsRuntime *
             jam_qjs_set_active_req(qjs_ctx, NULL);
         }
         jam_arena_reset(arena);
+        if (is_first_req) {
+            /* Response #1 has already been flushed: compact cold-start GC garbage,
+             * drop temporary request-body buffer, and return freed pages to the OS. */
+            is_first_req = 0;
+            if (body_buf) {
+                free(body_buf);
+                body_buf = NULL;
+                body_cap = 0;
+            }
+            if (qjs_ctx) {
+                jam_qjs_run_gc(qjs_ctx);
+            }
+            trim_heap_pages();
+        }
     }
 
 done:
@@ -279,8 +363,8 @@ done:
     if (qjs_ctx) {
         jam_qjs_context_free(qjs_ctx);
     }
-    if (prewarmed_qjs) {
-        jam_qjs_runtime_free(prewarmed_qjs);
+    if (qjs_rt) {
+        jam_qjs_runtime_free(qjs_rt);
     }
     _exit(0);
 }
@@ -288,14 +372,13 @@ done:
 /* ---- Zygote fork-server loop ---- */
 
 static void zygote_process_main(int ctrl_fd) {
-    /* Reap exited worker grandchildren automatically. */
+    /* Reap exited worker grandchildren automatically and harden baseline RLIMITs. */
     signal(SIGCHLD, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
+    apply_zygote_baseline_hardening();
+    trim_heap_before_fork();
 
-    /* Pre-warm base runtime + QuickJS-NG pages shared via Copy-on-Write across forks. */
-    JamQjsRuntime *prewarmed_qjs = jam_qjs_runtime_new(16u * 1024u * 1024u);
-    JamArena *base_arena = jam_arena_create(64u * 1024u, 8u * 1024u * 1024u);
-
+    pid_t zygote_pid = getpid();
     for (;;) {
         if (wait_readable(ctrl_fd) != 0) {
             break;
@@ -310,9 +393,21 @@ static void zygote_process_main(int ctrl_fd) {
 
         pid_t child = fork();
         if (child == 0) {
+            (void)setpgid(0, 0);
+#if defined(__linux__)
+            (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+            if (getppid() != zygote_pid) {
+                _exit(1);
+            }
+#else
+            (void)zygote_pid;
+#endif
             close(ctrl_fd);
-            worker_process_main(worker_ipc_fd, so_path, prewarmed_qjs, base_arena);
+            worker_process_main(worker_ipc_fd, so_path);
             _exit(0);
+        }
+        if (child > 0) {
+            (void)setpgid(child, child);
         }
         close(worker_ipc_fd);
         int32_t pid_reply = (int32_t)child;
@@ -322,11 +417,35 @@ static void zygote_process_main(int ctrl_fd) {
     }
 
     close(ctrl_fd);
-    jam_arena_destroy(base_arena);
-    if (prewarmed_qjs) {
-        jam_qjs_runtime_free(prewarmed_qjs);
-    }
     _exit(0);
+}
+
+int32_t jam_zygote_run_reexec(void) {
+    int ctrl_fd = JAM_ZYGOTE_INHERITED_FD;
+    (void)fcntl(ctrl_fd, F_SETFD, FD_CLOEXEC);
+    zygote_process_main(ctrl_fd);
+    return 0;
+}
+
+static int resolve_self_exe(char *buf, size_t cap) {
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(buf, &sz) == 0) {
+        return 0;
+    }
+    return -1;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return 0;
+    }
+    return -1;
+#else
+    (void)buf;
+    (void)cap;
+    return -1;
+#endif
 }
 
 /* ---- Host-side Zygote & Worker API ---- */
@@ -337,6 +456,9 @@ JamZygote *jam_zygote_start(void) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
         return NULL;
     }
+    char exe_path[1024];
+    int can_reexec = g_zygote_reexec_enabled && resolve_self_exe(exe_path, sizeof(exe_path)) == 0;
+
     pid_t pid = fork();
     if (pid < 0) {
         close(fds[0]);
@@ -345,6 +467,23 @@ JamZygote *jam_zygote_start(void) {
     }
     if (pid == 0) {
         close(fds[0]);
+        if (can_reexec) {
+            if (fds[1] != JAM_ZYGOTE_INHERITED_FD) {
+                if (dup2(fds[1], JAM_ZYGOTE_INHERITED_FD) < 0) {
+                    _exit(126);
+                }
+                close(fds[1]);
+            }
+            /* Clear FD_CLOEXEC on sole inherited control FD and close any extra FDs >= 4. */
+            (void)fcntl(JAM_ZYGOTE_INHERITED_FD, F_SETFD, 0);
+            for (int fd = JAM_ZYGOTE_INHERITED_FD + 1; fd < 256; fd++) {
+                close(fd);
+            }
+            char *argv[] = { "jam-zygote", "--jam-internal-zygote", NULL };
+            char *envp[] = { NULL };
+            execve(exe_path, argv, envp);
+            _exit(127);
+        }
         zygote_process_main(fds[1]);
         _exit(0);
     }
@@ -447,6 +586,58 @@ uint64_t jam_worker_rss_bytes(const JamWorkerHandle *worker) {
     return 0;
 #else
     return 0;
+#endif
+}
+
+uint64_t jam_worker_footprint_bytes(const JamWorkerHandle *worker) {
+    if (!worker || worker->pid <= 0) {
+        return 0;
+    }
+#if defined(__APPLE__)
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage((int)worker->pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        return (uint64_t)ri.ri_phys_footprint;
+    }
+    return jam_worker_rss_bytes(worker);
+#elif defined(__linux__)
+    char path[64];
+    char line[256];
+    snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", (int)worker->pid);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        uint64_t pss_kb = 0;
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long kb = 0;
+            if (sscanf(line, "Pss: %lu kB", &kb) == 1) {
+                pss_kb = (uint64_t)kb;
+                break;
+            }
+        }
+        fclose(f);
+        if (pss_kb > 0) {
+            return pss_kb * 1024ull;
+        }
+    }
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)worker->pid);
+    f = fopen(path, "r");
+    if (f) {
+        uint64_t anon_kb = 0;
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long kb = 0;
+            if (sscanf(line, "RssAnon: %lu kB", &kb) == 1) {
+                anon_kb = (uint64_t)kb;
+                break;
+            }
+        }
+        fclose(f);
+        if (anon_kb > 0) {
+            return anon_kb * 1024ull;
+        }
+    }
+    return jam_worker_rss_bytes(worker);
+#else
+    return jam_worker_rss_bytes(worker);
 #endif
 }
 

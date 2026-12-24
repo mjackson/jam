@@ -10,11 +10,6 @@ struct JamQjsRuntime {
     JSRuntime *rt;
 };
 
-typedef struct JamRegisteredThunk {
-    JamQjsContext *qctx;
-    JamQjsThunkFn thunk_fn;
-} JamRegisteredThunk;
-
 struct JamQjsContext {
     JSRuntime *rt;
     JSContext *ctx;
@@ -25,8 +20,8 @@ struct JamQjsContext {
     JSValue *req_handles;
     size_t req_handle_count;
     size_t req_handle_cap;
-    /* Registered AOT dual-entrypoint thunks owned by this context. */
-    JamRegisteredThunk **thunks;
+    /* Registered AOT dual-entrypoint thunks indexed by JS_NewCFunctionMagic magic. */
+    JamQjsThunkFn *thunks;
     size_t thunk_count;
     size_t thunk_cap;
 };
@@ -84,6 +79,7 @@ JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes) {
     if (memory_limit_bytes > 0) {
         JS_SetMemoryLimit(rt, (size_t)memory_limit_bytes);
     }
+    JS_SetGCThreshold(rt, 256u * 1024u);
     JS_SetMaxStackSize(rt, 1024 * 1024);
     JamQjsRuntime *wrap = (JamQjsRuntime *)malloc(sizeof(JamQjsRuntime));
     if (!wrap) {
@@ -133,6 +129,7 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     }
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
+    JS_SetContextOpaque(ctx, wrap);
 
     JSValue shim = JS_Eval(ctx, WORKERS_SHIM_JS, strlen(WORKERS_SHIM_JS), "<jam:workers>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(shim)) {
@@ -152,14 +149,12 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     free(ctx->req_handles);
     ctx->req_handles = NULL;
     ctx->req_handle_cap = 0;
-    if (ctx->thunks) {
-        for (size_t i = 0; i < ctx->thunk_count; i++) {
-            free(ctx->thunks[i]);
-        }
-        free(ctx->thunks);
-        ctx->thunks = NULL;
-    }
+    free(ctx->thunks);
+    ctx->thunks = NULL;
+    ctx->thunk_count = 0;
+    ctx->thunk_cap = 0;
     if (ctx->ctx) {
+        JS_SetContextOpaque(ctx->ctx, NULL);
         JS_FreeContext(ctx->ctx);
         ctx->ctx = NULL;
     }
@@ -193,23 +188,123 @@ int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_le
     return 0;
 }
 
+int32_t jam_qjs_compile_bytecode(
+    const uint8_t *code,
+    size_t code_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (!code || !out_len) {
+        return -1;
+    }
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt) {
+        return -2;
+    }
+    JS_SetMaxStackSize(rt, 1024 * 1024);
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return -3;
+    }
+    char *src = (char *)malloc(code_len + 1);
+    if (!src) {
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -4;
+    }
+    memcpy(src, code, code_len);
+    src[code_len] = '\0';
+
+    JSValue obj = JS_Eval(ctx, src, code_len, "<jam:bundle>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(src);
+    if (JS_IsException(obj)) {
+        JSValue exc = JS_GetException(ctx);
+        const char *msg = JS_ToCString(ctx, exc);
+        if (msg) {
+            fprintf(stderr, "jam_qjs_compile_bytecode error: %s\n", msg);
+            JS_FreeCString(ctx, msg);
+        }
+        JS_FreeValue(ctx, exc);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -5;
+    }
+
+    size_t bc_len = 0;
+    uint8_t *bc = JS_WriteObject(ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+    JS_FreeValue(ctx, obj);
+    if (!bc) {
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -6;
+    }
+
+    *out_len = bc_len;
+    int32_t rc = 0;
+    if (out_buf && bc_len <= out_cap) {
+        memcpy(out_buf, bc, bc_len);
+    } else {
+        rc = -7;
+    }
+    js_free(ctx, bc);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return rc;
+}
+
+int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len) {
+    if (!ctx || !ctx->ctx || !bc || bc_len == 0) {
+        return -1;
+    }
+    JS_UpdateStackTop(ctx->rt);
+    JSValue obj = JS_ReadObject(ctx->ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(obj)) {
+        JSValue exc = JS_GetException(ctx->ctx);
+        const char *msg = JS_ToCString(ctx->ctx, exc);
+        if (msg) {
+            fprintf(stderr, "jam_qjs_load_bytecode read error: %s\n", msg);
+            JS_FreeCString(ctx->ctx, msg);
+        }
+        JS_FreeValue(ctx->ctx, exc);
+        return -2;
+    }
+    JSValue val = JS_EvalFunction(ctx->ctx, obj);
+    if (JS_IsException(val)) {
+        JSValue exc = JS_GetException(ctx->ctx);
+        const char *msg = JS_ToCString(ctx->ctx, exc);
+        if (msg) {
+            fprintf(stderr, "jam_qjs_load_bytecode eval error: %s\n", msg);
+            JS_FreeCString(ctx->ctx, msg);
+        }
+        JS_FreeValue(ctx->ctx, exc);
+        return -3;
+    }
+    JS_FreeValue(ctx->ctx, val);
+    return 0;
+}
+
+void jam_qjs_run_gc(JamQjsContext *ctx) {
+    if (ctx && ctx->rt) {
+        JS_RunGC(ctx->rt);
+    }
+}
+
 static JSValue qjs_aot_thunk_trampoline(
     JSContext *js_ctx,
     JSValueConst this_val,
     int argc,
     JSValueConst *argv,
-    int magic,
-    JSValue *func_data
+    int magic
 ) {
     (void)this_val;
-    (void)magic;
-    int64_t ptr_bits = 0;
-    if (JS_ToInt64(js_ctx, &ptr_bits, func_data[0]) != 0 || ptr_bits == 0) {
+    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
+    if (!qctx || !qctx->active_req || magic < 0 || (size_t)magic >= qctx->thunk_count) {
         return JS_UNDEFINED;
     }
-    JamRegisteredThunk *reg = (JamRegisteredThunk *)(uintptr_t)ptr_bits;
-    JamQjsContext *qctx = reg->qctx;
-    if (!qctx || !qctx->active_req || !reg->thunk_fn) {
+    JamQjsThunkFn thunk_fn = qctx->thunks[magic];
+    if (!thunk_fn) {
         return JS_UNDEFINED;
     }
     uint64_t handles[16];
@@ -217,7 +312,7 @@ static JSValue qjs_aot_thunk_trampoline(
     for (uint32_t i = 0; i < n; i++) {
         handles[i] = track_jsval(qctx, JS_DupValue(js_ctx, argv[i]));
     }
-    uint64_t ret_h = reg->thunk_fn(qctx->active_req, n, handles);
+    uint64_t ret_h = thunk_fn(qctx->active_req, n, handles);
     if (qctx->active_req->has_exception) {
         const char *msg = qctx->active_req->exc_msg_ptr ? (const char *)qctx->active_req->exc_msg_ptr : "AOT exception";
         return JS_ThrowInternalError(js_ctx, "%.*s", (int)qctx->active_req->exc_msg_len, msg);
@@ -229,28 +324,26 @@ int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry
     if (!ctx || !ctx->ctx || !entry || !entry->name || !entry->thunk_fn) {
         return -1;
     }
-    JamRegisteredThunk *reg = (JamRegisteredThunk *)malloc(sizeof(JamRegisteredThunk));
-    if (!reg) {
-        return -2;
-    }
-    reg->qctx = ctx;
-    reg->thunk_fn = entry->thunk_fn;
-
     if (ctx->thunk_count == ctx->thunk_cap) {
         size_t next_cap = ctx->thunk_cap == 0 ? 8 : ctx->thunk_cap * 2;
-        JamRegisteredThunk **grown = (JamRegisteredThunk **)realloc(ctx->thunks, next_cap * sizeof(*grown));
+        JamQjsThunkFn *grown = (JamQjsThunkFn *)realloc(ctx->thunks, next_cap * sizeof(*grown));
         if (!grown) {
-            free(reg);
             return -2;
         }
         ctx->thunks = grown;
         ctx->thunk_cap = next_cap;
     }
-    ctx->thunks[ctx->thunk_count++] = reg;
+    int magic = (int)ctx->thunk_count;
+    ctx->thunks[ctx->thunk_count++] = entry->thunk_fn;
 
-    JSValue data = JS_NewInt64(ctx->ctx, (int64_t)(uintptr_t)reg);
-    JSValue fn = JS_NewCFunctionData(ctx->ctx, qjs_aot_thunk_trampoline, (int)entry->arity, 0, 1, &data);
-    JS_FreeValue(ctx->ctx, data);
+    JSValue fn = JS_NewCFunctionMagic(
+        ctx->ctx,
+        qjs_aot_thunk_trampoline,
+        entry->name,
+        (int)entry->arity,
+        JS_CFUNC_generic_magic,
+        magic
+    );
     JSValue global = JS_GetGlobalObject(ctx->ctx);
     JS_SetPropertyStr(ctx->ctx, global, entry->name, fn);
     JS_FreeValue(ctx->ctx, global);

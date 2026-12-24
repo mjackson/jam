@@ -12,6 +12,8 @@ typedef struct JamZygote JamZygote;
 typedef struct JamWorkerHandle JamWorkerHandle;
 
 /* Zygote fork-server lifecycle */
+void jam_zygote_enable_reexec(void);
+int32_t jam_zygote_run_reexec(void);
 JamZygote *jam_zygote_start(void);
 void jam_zygote_stop(JamZygote *zygote);
 
@@ -19,6 +21,7 @@ void jam_zygote_stop(JamZygote *zygote);
 JamWorkerHandle *jam_zygote_spawn(JamZygote *zygote, const uint8_t *so_path, size_t so_path_len);
 int32_t jam_worker_pid(const JamWorkerHandle *worker);
 uint64_t jam_worker_rss_bytes(const JamWorkerHandle *worker);
+uint64_t jam_worker_footprint_bytes(const JamWorkerHandle *worker);
 int32_t jam_worker_ping(JamWorkerHandle *worker);
 void jam_worker_close(JamWorkerHandle *worker);
 

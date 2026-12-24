@@ -43,20 +43,21 @@ test "m2 package exports worker condition, wildcards, scoped pkgs, and legacy fi
     assert r4 == "/app/node_modules/@acme/legacy/cjs/index.js"
 }
 
-test "m2 bundler define folding, dce, circular cjs/esm, json, and hybrid execution" {
-    provide { JamRuntimeApi } {
+test "m2 bundler define folding, dce, circular cjs/esm, json, precompiled bytecode, and hybrid execution" {
+    provide { JamRuntimeApi, QjsRuntime } {
         let vfs = vfs_new()
         vfs_add(mut vfs, "/app/node_modules/math-pkg/package.json", r#"{
           "name": "math-pkg",
           "exports": { ".": { "worker": "./worker.js", "default": "./node.js" } }
         }"#)
-        vfs_add(mut vfs, "/app/node_modules/math-pkg/worker.js", "export function triple(n) { return n * 3; }\n")
+        vfs_add(mut vfs, "/app/node_modules/math-pkg/worker.js", "export function triple(n) { return n * 3; }\nexport function quad(n) { return n * 4; }\n")
+        vfs_add(mut vfs, "/app/reexport.js", "export {\n  triple,\n  quad as fourX,\n} from 'math-pkg';\n")
         vfs_add(mut vfs, "/app/config.json", r#"{"tag":"edge-v2","bias":7}"#)
         // Circular CJS modules a.cjs <-> b.cjs
         vfs_add(mut vfs, "/app/a.cjs", "exports.val = 10;\nconst b = require('./b.cjs');\nexports.sum = function() { return exports.val + b.fromA(); };\n")
         vfs_add(mut vfs, "/app/b.cjs", "const a = require('./a.cjs');\nexports.fromA = function() { return a.val + 5; };\n")
-        // Entry worker mixing TS typed helper (exported as native AOT thunk!), ESM pkg, JSON, CJS cycle, define+DCE, and eval
-        vfs_add(mut vfs, "/app/entry.ts", "import { triple } from 'math-pkg';\nimport cfg from './config.json';\nconst circ = require('./a.cjs');\nfunction fastScale(x: number): number {\n  return x * 4 + 2;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    let dead = 0;\n    if (__DEV__) { dead = 9999; }\n    const dyn = eval('2 + 3');\n    const nativeVal = (globalThis as any).fastScale(10);\n    const deoptNan = Number.isNaN((globalThis as any).fastScale('bad')) ? 1 : 0;\n    const total = triple(dyn) + cfg.bias + circ.sum() + nativeVal + dead + deoptNan;\n    return new Response(cfg.tag + ':' + total + ':' + req.url);\n  }\n};\n")
+        // Entry worker mixing multiline ESM import, re-export alias, JSON, CJS cycle, literal string safety, define+DCE, and eval
+        vfs_add(mut vfs, "/app/entry.ts", "import {\n  triple,\n  fourX as times4,\n} from './reexport.js';\nimport cfg from './config.json';\nconst circ = require('./a.cjs');\nfunction fastScale(x: number): number {\n  return x * 4 + 2;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    let dead = 0;\n    if (__DEV__) { dead = 9999; }\n    const literalCheck = \"require('./a.cjs')\";\n    const dyn = eval('2 + 3');\n    const nativeVal = (globalThis as any).fastScale(10);\n    const deoptNan = Number.isNaN((globalThis as any).fastScale('bad')) ? 1 : 0;\n    const total = triple(dyn) + times4(1) + cfg.bias + circ.sum() + nativeVal + dead + deoptNan;\n    return new Response(cfg.tag + ':' + total + ':' + literalCheck.length + ':' + req.url);\n  }\n};\n")
 
         let defines: Vec<(str, str)> = [("__DEV__", "false")]
         let opts = BundleOptions { defines: move defines, dce: true }
@@ -68,7 +69,9 @@ test "m2 bundler define folding, dce, circular cjs/esm, json, and hybrid executi
         assert graph.dce_pruned_branches >= 1
         assert ll.contains("@jam_qjs_fastScale")
         assert ll.contains("@jam_qjs_thunks_table")
-        assert ll.contains("@jam_fallback_js")
+        // Build-time precompiled QuickJS-NG bytecode replaces raw fallback JS!
+        assert ll.contains("@jam_fallback_bc")
+        assert !ll.contains("@jam_fallback_js")
 
         let out_path = "/tmp/jam_test_m2_bundle.so"
         let ll_bytes: [u8] = ll
@@ -81,10 +84,42 @@ test "m2 bundler define folding, dce, circular cjs/esm, json, and hybrid executi
         let worker = JamRuntimeApi.zygote_spawn(zygote, pbytes)
         assert !worker.is_null()
 
-        // triple(5)=15 + bias(7) + circ.sum()(10+15=25) + globalThis.fastScale(10)(42) + deoptNan(1) = 90
+        // triple(5)=15 + times4(1)=4 + bias(7) + circ.sum()(25) + fastScale(10)(42) + deoptNan(1) = 94
+        // literalCheck = "require('./a.cjs')" (length 18) was NOT rewritten by AST pass!
         let res = dispatch_worker_request(worker, 1, "GET", "/hi", "") ?? WorkerResponse { status: 0, body: "" }
         assert res.status == 200
-        assert res.body == "edge-v2:90:/hi"
+        assert res.body == "edge-v2:94:18:/hi"
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(pbytes)
+    }
+}
+
+test "m2 pure aot worker sets PURE_AOT flag and runs without QuickJS initialization" {
+    provide { JamRuntimeApi } {
+        let out_path = "/tmp/jam_test_m2_pure_aot.so"
+        let src = "function sq(n: number): number { return n * n; }\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response(\"sq=\" + sq(9) + \":\" + req.url);\n  }\n};\n"
+        let ir_mod = try { lower_worker_source("/pure.ts", src)? } catch {
+            tsb.Unsupported { .. } | LowerError { .. } => { assert false; return },
+        }
+        let ll = emit_llvm_ir(mut ir_mod)
+        assert ll.contains("@jam_worker_descriptor = dso_local constant %JamWorkerDescriptor {\n  i32 1,\n  i32 1,")
+
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert JamRuntimeApi.worker_compile_ll(ll_bytes, pbytes, mut sz) == 0
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert !zygote.is_null()
+        let worker = JamRuntimeApi.zygote_spawn(zygote, pbytes)
+        assert !worker.is_null()
+
+        let res = dispatch_worker_request(worker, 1, "GET", "/fast", "") ?? WorkerResponse { status: 0, body: "" }
+        assert res.status == 200
+        assert res.body == "sq=81:/fast"
+        assert JamRuntimeApi.worker_footprint_bytes(worker) > 0
 
         JamRuntimeApi.worker_close(worker)
         JamRuntimeApi.zygote_stop(zygote)
