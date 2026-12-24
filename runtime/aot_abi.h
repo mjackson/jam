@@ -9,81 +9,137 @@ extern "C" {
 #endif
 
 #define JAM_AOT_ABI_VERSION 1u
+#define JAM_SHADOW_STACK_MAX 64u
 
 typedef struct JamArena JamArena;
 typedef struct JamRequestCtx JamRequestCtx;
 typedef struct JamHostApi JamHostApi;
+typedef struct JamQjsContext JamQjsContext;
 
 typedef void (*JamAsyncResumeFn)(void *frame, double resolved_val);
 typedef void (*JamWorkerInitFn)(const JamHostApi *api);
 typedef int32_t (*JamFetchStartFn)(JamRequestCtx *ctx);
+typedef uint64_t (*JamQjsThunkFn)(JamRequestCtx *ctx, uint32_t argc, const uint64_t *argv);
 
 typedef struct JamFrameEntry {
     uint32_t file_id;
     uint32_t line;
     uint32_t column;
     const char *function_name;
+    const char *file_name;
 } JamFrameEntry;
 
-struct JamHostApi {
-    uint32_t abi_version;
+typedef struct JamQjsThunkEntry {
+    const char *name;
+    uint32_t arity;
     uint32_t reserved;
-    void *(*arena_alloc)(JamArena *arena, uint64_t size, uint64_t align);
-    void (*str_concat)(
+    JamQjsThunkFn thunk_fn;
+} JamQjsThunkEntry;
+
+/* Flat function-pointer vtable passed to AOT worker .so/.dylib via init_fn.
+ * Indices 0..8 are Milestone 1 ABI; indices 9..20 are Milestone 2 extensions. */
+struct JamHostApi {
+    uint32_t abi_version;         /* field 0  */
+    uint32_t reserved;            /* field 1  */
+    void *(*arena_alloc)(JamArena *arena, uint64_t size, uint64_t align); /* field 2 */
+    void (*str_concat)(           /* field 3 */
         JamArena *arena,
         const uint8_t *a_ptr, uint64_t a_len,
         const uint8_t *b_ptr, uint64_t b_len,
         const uint8_t **out_ptr, uint64_t *out_len
     );
-    void (*f64_to_str)(
+    void (*f64_to_str)(           /* field 4 */
         JamArena *arena,
         double val,
         const uint8_t **out_ptr, uint64_t *out_len
     );
-    void (*i64_to_str)(
+    void (*i64_to_str)(           /* field 5 */
         JamArena *arena,
         int64_t val,
         const uint8_t **out_ptr, uint64_t *out_len
     );
-    void (*response_set)(
+    void (*response_set)(         /* field 6 */
         JamRequestCtx *ctx,
         int32_t status,
         const uint8_t *body_ptr, uint64_t body_len,
         const uint8_t *ct_ptr, uint64_t ct_len
     );
-    int32_t (*str_eq)(
+    int32_t (*str_eq)(            /* field 7 */
         const uint8_t *a_ptr, uint64_t a_len,
         const uint8_t *b_ptr, uint64_t b_len
     );
-    void (*schedule_resume)(
+    void (*schedule_resume)(      /* field 8 */
         JamRequestCtx *ctx,
         void *frame,
         JamAsyncResumeFn resume_fn,
         double resolved_val
     );
+    /* Milestone 2: .jam_frames shadow stack & error propagation */
+    void (*shadow_push)(JamRequestCtx *ctx, uint32_t frame_id); /* field 9 */
+    void (*shadow_pop)(JamRequestCtx *ctx);                     /* field 10 */
+    void (*throw_error)(                                        /* field 11 */
+        JamRequestCtx *ctx,
+        const uint8_t *msg_ptr, uint64_t msg_len
+    );
+    /* Milestone 2: Guarded QuickJS-NG bridge with request-scoped handle tracking */
+    int32_t (*qjs_guard_f64)(     /* field 12: returns 1 if number (writes *out), 0 on deopt */
+        JamRequestCtx *ctx,
+        uint64_t jam_val,
+        double *out_f64
+    );
+    uint64_t (*qjs_eval_val)(     /* field 13: eval JS expr -> tracked JamVal handle */
+        JamRequestCtx *ctx,
+        const uint8_t *code_ptr, uint64_t code_len
+    );
+    uint64_t (*qjs_add_vals)(     /* field 14: spec-compliant JS `+` slow path */
+        JamRequestCtx *ctx,
+        uint64_t lhs,
+        uint64_t rhs
+    );
+    void (*qjs_val_to_str)(       /* field 15: JamVal -> Tier-2 arena UTF-8 string */
+        JamRequestCtx *ctx,
+        uint64_t jam_val,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    uint64_t (*qjs_box_f64)(JamRequestCtx *ctx, double val); /* field 16 */
+    uint64_t (*qjs_box_str)(      /* field 17 */
+        JamRequestCtx *ctx,
+        const uint8_t *ptr, uint64_t len
+    );
+    int32_t (*qjs_dispatch_fallback_fetch)(JamRequestCtx *ctx); /* field 18 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
 struct JamRequestCtx {
-    JamArena *arena;              /* offset 0  */
-    const JamHostApi *api;        /* offset 8  */
-    const uint8_t *method_ptr;    /* offset 16 */
-    uint64_t method_len;          /* offset 24 */
-    const uint8_t *url_ptr;       /* offset 32 */
-    uint64_t url_len;             /* offset 40 */
-    const uint8_t *body_ptr;      /* offset 48 */
-    uint64_t body_len;            /* offset 56 */
-    int32_t res_status;           /* offset 64 */
-    int32_t res_ready;            /* offset 68 */
-    const uint8_t *res_body_ptr;  /* offset 72 */
-    uint64_t res_body_len;        /* offset 80 */
-    const uint8_t *res_ct_ptr;    /* offset 88 */
-    uint64_t res_ct_len;          /* offset 96 */
-    void *pending_frame;          /* offset 104 */
-    JamAsyncResumeFn pending_fn;  /* offset 112 */
-    double pending_val;           /* offset 120 */
-    int32_t has_pending;          /* offset 128 */
-    int32_t pad;                  /* offset 132 */
+    JamArena *arena;                       /* field 0  (offset 0)   */
+    const JamHostApi *api;                 /* field 1  (offset 8)   */
+    const uint8_t *method_ptr;             /* field 2  (offset 16)  */
+    uint64_t method_len;                   /* field 3  (offset 24)  */
+    const uint8_t *url_ptr;                /* field 4  (offset 32)  */
+    uint64_t url_len;                      /* field 5  (offset 40)  */
+    const uint8_t *body_ptr;               /* field 6  (offset 48)  */
+    uint64_t body_len;                     /* field 7  (offset 56)  */
+    int32_t res_status;                    /* field 8  (offset 64)  */
+    int32_t res_ready;                     /* field 9  (offset 68)  */
+    const uint8_t *res_body_ptr;           /* field 10 (offset 72)  */
+    uint64_t res_body_len;                 /* field 11 (offset 80)  */
+    const uint8_t *res_ct_ptr;             /* field 12 (offset 88)  */
+    uint64_t res_ct_len;                   /* field 13 (offset 96)  */
+    void *pending_frame;                   /* field 14 (offset 104) */
+    JamAsyncResumeFn pending_fn;           /* field 15 (offset 112) */
+    double pending_val;                    /* field 16 (offset 120) */
+    int32_t has_pending;                   /* field 17 (offset 128) */
+    int32_t pad0;                          /* field 18 (offset 132) */
+    /* Milestone 2 extensions */
+    JamQjsContext *qjs_ctx;                /* field 19 (offset 136) */
+    const JamFrameEntry *frames;           /* field 20 (offset 144) */
+    uint32_t frame_count;                  /* field 21 (offset 152) */
+    uint32_t shadow_depth;                 /* field 22 (offset 156) */
+    uint32_t shadow_stack[JAM_SHADOW_STACK_MAX]; /* field 23 (offset 160) */
+    int32_t has_exception;                 /* field 24 (offset 416) */
+    int32_t pad1;                          /* field 25 (offset 420) */
+    const uint8_t *exc_msg_ptr;            /* field 26 (offset 424) */
+    uint64_t exc_msg_len;                  /* field 27 (offset 432) */
 };
 
 typedef struct JamWorkerDescriptor {
@@ -94,6 +150,12 @@ typedef struct JamWorkerDescriptor {
     uint32_t frame_count;
     JamWorkerInitFn init_fn;
     JamFetchStartFn fetch_fn;
+    /* Milestone 2 extensions (safe zero-initialized when unused) */
+    const char *fallback_js;
+    uint64_t fallback_js_len;
+    const JamQjsThunkEntry *qjs_thunks;
+    uint32_t qjs_thunk_count;
+    uint32_t reserved2;
 } JamWorkerDescriptor;
 
 /* Tier-2 per-request bump arena (O(1) reset between requests). */

@@ -99,8 +99,17 @@ static void worker_process_main(int ipc_fd, const char *so_path, JamQjsRuntime *
         desc->init_fn(api);
     }
 
-    /* Keep pre-warmed QJS runtime alive for Tier-3 fallback (Milestone 2). */
-    (void)prewarmed_qjs;
+    /* Create worker QuickJS-NG JSContext from the pre-warmed zygote JSRuntime,
+     * register dual-entrypoint AOT thunks, and load any bundled fallback JS. */
+    JamQjsContext *qjs_ctx = prewarmed_qjs ? jam_qjs_context_new(prewarmed_qjs) : NULL;
+    if (qjs_ctx && desc->qjs_thunks && desc->qjs_thunk_count > 0) {
+        for (uint32_t i = 0; i < desc->qjs_thunk_count; i++) {
+            jam_qjs_register_thunk(qjs_ctx, &desc->qjs_thunks[i]);
+        }
+    }
+    if (qjs_ctx && desc->fallback_js && desc->fallback_js_len > 0) {
+        jam_qjs_load_script(qjs_ctx, desc->fallback_js, (size_t)desc->fallback_js_len, "<jam:bundle>");
+    }
 
     /* Reusable scratch buffers for decoding one incoming request frame. */
     uint8_t head_buf[8192];
@@ -203,12 +212,18 @@ static void worker_process_main(int ipc_fd, const char *so_path, JamQjsRuntime *
         ctx.body_ptr = body_buf ? body_buf : (const uint8_t *)"";
         ctx.body_len = body_len;
         ctx.res_status = 200;
+        ctx.qjs_ctx = qjs_ctx;
+        ctx.frames = desc->frames;
+        ctx.frame_count = desc->frame_count;
+        if (qjs_ctx) {
+            jam_qjs_set_active_req(qjs_ctx, &ctx);
+        }
 
         desc->fetch_fn(&ctx);
 
         /* Drive any suspended async state-machine continuations on the worker loop. */
         int steps = 0;
-        while (ctx.has_pending && steps < 100000) {
+        while (ctx.has_pending && !ctx.has_exception && steps < 100000) {
             void *frame = ctx.pending_frame;
             JamAsyncResumeFn fn = ctx.pending_fn;
             double val = ctx.pending_val;
@@ -231,15 +246,29 @@ static void worker_process_main(int ipc_fd, const char *so_path, JamQjsRuntime *
         }
         uint16_t head_flags = ctx.res_body_len == 0 ? 1u : 0u;
         if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_RES_HEAD, head_flags, res_head, (uint32_t)(4u + ct_len)) != 0) {
+            if (qjs_ctx) {
+                jam_qjs_release_request_handles(qjs_ctx);
+                jam_qjs_set_active_req(qjs_ctx, NULL);
+            }
+            jam_arena_reset(arena);
             break;
         }
         if (ctx.res_body_len > 0 && ctx.res_body_ptr) {
             if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_RES_BODY, 1u, ctx.res_body_ptr, (uint32_t)ctx.res_body_len) != 0) {
+                if (qjs_ctx) {
+                    jam_qjs_release_request_handles(qjs_ctx);
+                    jam_qjs_set_active_req(qjs_ctx, NULL);
+                }
+                jam_arena_reset(arena);
                 break;
             }
         }
 
-        /* O(1) Tier-2 per-request bump arena reset! */
+        /* Deterministic Tier-3 handle cleanup + O(1) Tier-2 bump arena reset! */
+        if (qjs_ctx) {
+            jam_qjs_release_request_handles(qjs_ctx);
+            jam_qjs_set_active_req(qjs_ctx, NULL);
+        }
         jam_arena_reset(arena);
     }
 
@@ -247,6 +276,9 @@ done:
     free(body_buf);
     close(ipc_fd);
     jam_arena_destroy(arena);
+    if (qjs_ctx) {
+        jam_qjs_context_free(qjs_ctx);
+    }
     if (prewarmed_qjs) {
         jam_qjs_runtime_free(prewarmed_qjs);
     }

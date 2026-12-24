@@ -1,4 +1,5 @@
 #include "aot_abi.h"
+#include "qjs_adapter.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -255,7 +256,7 @@ static void host_response_set(
     const uint8_t *body_ptr, uint64_t body_len,
     const uint8_t *ct_ptr, uint64_t ct_len
 ) {
-    if (!ctx) {
+    if (!ctx || ctx->has_exception) {
         return;
     }
     ctx->res_status = status > 0 ? status : 200;
@@ -290,13 +291,40 @@ static void host_schedule_resume(
     JamAsyncResumeFn resume_fn,
     double resolved_val
 ) {
-    if (!ctx) {
+    if (!ctx || ctx->has_exception) {
         return;
     }
     ctx->pending_frame = frame;
     ctx->pending_fn = resume_fn;
     ctx->pending_val = resolved_val;
     ctx->has_pending = 1;
+}
+
+static void host_shadow_push(JamRequestCtx *ctx, uint32_t frame_id) {
+    if (!ctx || ctx->shadow_depth >= JAM_SHADOW_STACK_MAX) {
+        return;
+    }
+    ctx->shadow_stack[ctx->shadow_depth++] = frame_id;
+}
+
+static void host_shadow_pop(JamRequestCtx *ctx) {
+    if (!ctx || ctx->shadow_depth == 0) {
+        return;
+    }
+    ctx->shadow_depth--;
+}
+
+static void host_throw_error(JamRequestCtx *ctx, const uint8_t *msg_ptr, uint64_t msg_len) {
+    if (!ctx || ctx->has_exception) {
+        return;
+    }
+    char tmp[512];
+    size_t n = msg_len < sizeof(tmp) - 1 ? (size_t)msg_len : sizeof(tmp) - 1;
+    if (msg_ptr && n > 0) {
+        memcpy(tmp, msg_ptr, n);
+    }
+    tmp[n] = '\0';
+    jam_qjs_format_merged_stack(ctx, tmp, NULL);
 }
 
 static const JamHostApi g_default_host_api = {
@@ -309,6 +337,16 @@ static const JamHostApi g_default_host_api = {
     .response_set = host_response_set,
     .str_eq = host_str_eq,
     .schedule_resume = host_schedule_resume,
+    .shadow_push = host_shadow_push,
+    .shadow_pop = host_shadow_pop,
+    .throw_error = host_throw_error,
+    .qjs_guard_f64 = jam_qjs_bridge_guard_f64,
+    .qjs_eval_val = jam_qjs_bridge_eval_val,
+    .qjs_add_vals = jam_qjs_bridge_add_vals,
+    .qjs_val_to_str = jam_qjs_bridge_val_to_str,
+    .qjs_box_f64 = jam_qjs_bridge_box_f64,
+    .qjs_box_str = jam_qjs_bridge_box_str,
+    .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch,
 };
 
 const JamHostApi *jam_host_api_default(void) {

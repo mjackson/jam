@@ -1,0 +1,453 @@
+namespace jam
+
+@derive(Copy, Eq)
+pub enum EscapeState {
+    NoEscape,
+    MayEscape,
+}
+
+pub struct ShapeField {
+    pub name: str
+    pub ty: IrType
+    pub offset_bytes: u64
+}
+
+pub struct ObjectShape {
+    pub shape_id: u32
+    pub name: str
+    pub fields: Vec<ShapeField> = []
+    pub total_bytes: u64 = 8
+}
+
+pub struct CallTarget {
+    pub call_start: u64
+    pub callee_name: str
+    pub is_devirtualized: bool
+    pub is_async: bool
+}
+
+pub struct CapturedVar {
+    pub name: str
+    pub decl_scope: u64
+    pub ref_scope: u64
+    pub escapes_request: bool
+}
+
+pub struct EscapeSite {
+    pub name: str
+    pub at: u64
+    pub state: EscapeState
+    pub tier: AllocTier
+    pub reason: str
+}
+
+pub struct FrameMeta {
+    pub frame_id: u32
+    pub file_id: u32
+    pub line: u32
+    pub col: u32
+    pub fn_name: str
+}
+
+pub struct ProgramAnalysis {
+    pub shapes: Vec<ObjectShape> = []
+    pub shape_by_name: Map<str, u32> = Map.new()
+    pub call_targets: Vec<CallTarget> = []
+    pub captures: Vec<CapturedVar> = []
+    pub escape_sites: Vec<EscapeSite> = []
+    pub frames: Vec<FrameMeta> = []
+    pub fixpoint_iterations: u64 = 0
+}
+
+/// Convert a 0-based byte offset in `source` into 1-based `(line, col)`.
+pub fn offset_to_line_col(source: str, offset: u64) -> (u32, u32) {
+    let line: u32 = 1
+    let col: u32 = 1
+    let limit = if offset < source.len() { offset } else { source.len() }
+    for i in 0..limit {
+        if source.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+priv fn ir_type_for_annotation(text: str, n: tsb.Node) -> IrType {
+    match n.kind {
+        .NumberKeyword => .F64,
+        .BooleanKeyword => .I1,
+        .StringKeyword => .Str,
+        .VoidKeyword => .Void,
+        .AnyKeyword | .UnknownKeyword => .JamVal,
+        _ => {
+            let _ = text
+            .JamVal
+        },
+    }
+}
+
+priv fn discover_shapes(text: str, n: tsb.Node, mut out: ProgramAnalysis) {
+    match n.kind {
+        .ClassDeclaration => {
+            let cname = ""
+            let fields: Vec<ShapeField> = []
+            // Header word: 8 bytes (u32 shape_id + u32 flags)
+            let off: u64 = 8
+            for child in n.children {
+                if child.kind == .Identifier && cname.is_empty() {
+                    cname = tsb.semantic_node_text(text, child)
+                } else if child.kind == .PropertyDeclaration && !child.children.is_empty() {
+                    let fname = tsb.semantic_node_text(text, child.children[0])
+                    let fty = IrType.F64
+                    if child.children.len() >= 2 {
+                        fty = ir_type_for_annotation(text, child.children[1])
+                    }
+                    let fsz: u64 = if fty == .Str { 16 } else { 8 }
+                    fields.push(ShapeField { name: move fname, ty: fty, offset_bytes: off })
+                    off += fsz
+                }
+            }
+            if !cname.is_empty() {
+                let sid = (out.shapes.len() + 1).to_u32()
+                out.shape_by_name.insert(cname.clone(), sid)
+                out.shapes.push(ObjectShape {
+                    shape_id: sid,
+                    name: move cname,
+                    fields: move fields,
+                    total_bytes: off,
+                })
+            }
+        },
+        .ObjectLiteralExpression => {
+            // Fixed-shape record discovery for plain object literals without spreads/computed keys.
+            let fixed = !n.children.is_empty()
+            let fields: Vec<ShapeField> = []
+            let off: u64 = 8
+            let key_sig = "{"
+            for prop in n.children {
+                if prop.kind == .PropertyAssignment && prop.children.len() >= 2 {
+                    let k = tsb.semantic_node_text(text, prop.children[0])
+                    if k.is_empty() { fixed = false; break }
+                    let fty = match prop.children[1].kind {
+                        .NumericLiteral => IrType.F64,
+                        .TrueKeyword | .FalseKeyword => IrType.I1,
+                        .StringLiteral | .NoSubstitutionTemplateLiteral => IrType.Str,
+                        _ => IrType.JamVal,
+                    }
+                    let fsz: u64 = if fty == .Str { 16 } else { 8 }
+                    if !fields.is_empty() { key_sig.push(",") }
+                    key_sig.push(k)
+                    fields.push(ShapeField { name: move k, ty: fty, offset_bytes: off })
+                    off += fsz
+                } else {
+                    fixed = false
+                    break
+                }
+            }
+            key_sig.push("}")
+            if fixed && !out.shape_by_name.contains(key_sig) {
+                let sid = (out.shapes.len() + 1).to_u32()
+                out.shape_by_name.insert(key_sig.clone(), sid)
+                out.shapes.push(ObjectShape {
+                    shape_id: sid,
+                    name: move key_sig,
+                    fields: move fields,
+                    total_bytes: off,
+                })
+            }
+        },
+        _ => {},
+    }
+    for child in n.children {
+        discover_shapes(text, child, mut out)
+    }
+}
+
+priv fn collect_top_level_fns(text: str, root: tsb.Node, mut fn_async: Map<str, bool>, mut frames: Vec<FrameMeta>) {
+    for n in root.children {
+        if n.kind == .FunctionDeclaration {
+            let name = ""
+            let is_async = false
+            for c in n.children {
+                if c.kind == .AsyncKeyword { is_async = true }
+                if c.kind == .Identifier && name.is_empty() { name = tsb.semantic_node_text(text, c) }
+            }
+            if !name.is_empty() {
+                fn_async.insert(name.clone(), is_async)
+                let (line, col) = offset_to_line_col(text, n.start)
+                let fid = frames.len().to_u32()
+                frames.push(FrameMeta { frame_id: fid, file_id: 0, line, col, fn_name: move name })
+            }
+        } else if n.kind == .ExportAssignment && !n.children.is_empty() {
+            let obj = n.children[n.children.len() - 1]
+            if obj.kind == .ObjectLiteralExpression {
+                for m in obj.children {
+                    if m.kind == .MethodDeclaration {
+                        let name = ""
+                        for c in m.children {
+                            if c.kind == .Identifier && name.is_empty() { name = tsb.semantic_node_text(text, c) }
+                        }
+                        if name == "fetch" {
+                            fn_async.insert("fetch", true)
+                            let (line, col) = offset_to_line_col(text, m.start)
+                            let fid = frames.len().to_u32()
+                            frames.push(FrameMeta { frame_id: fid, file_id: 0, line, col, fn_name: "fetch" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_devirt_calls(text: str, n: tsb.Node, fn_async: Map<str, bool>, mut out: ProgramAnalysis) {
+    if n.kind == .CallExpression && !n.children.is_empty() {
+        let callee = n.children[0]
+        if callee.kind == .Identifier {
+            let cname = tsb.semantic_node_text(text, callee)
+            if fn_async.lookup(cname) is .Some(is_async) {
+                out.call_targets.push(CallTarget {
+                    call_start: n.start,
+                    callee_name: move cname,
+                    is_devirtualized: true,
+                    is_async,
+                })
+            }
+        }
+    }
+    for child in n.children {
+        discover_devirt_calls(text, child, fn_async, mut out)
+    }
+}
+
+/// Analyze closure captures using `tsb.Bindings` function-scope hierarchy: any
+/// reference whose enclosing `function_scope` differs from its symbol's declaring
+/// `function_scope` (and is not module-global scope 0) is a captured variable.
+priv fn analyze_captures(b: tsb.Bindings, mut out: ProgramAnalysis) {
+    let sym_decl_fn: Map<u32, u32> = Map.new()
+    for s_idx in 0..b.scopes.len() {
+        let fn_sc = b.scopes[s_idx].function_scope
+        for sym_id in tsb.semantic_scope_locals(b, s_idx) {
+            sym_decl_fn.insert(sym_id, fn_sc)
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for r in b.references {
+        if r.symbol == 0 { continue }
+        let sym_idx = r.symbol.to_u64()
+        let r_sc = r.scope.to_u64()
+        if sym_idx >= b.symbols.len() || r_sc >= b.scopes.len() { continue }
+        let decl_fn = sym_decl_fn.lookup(r.symbol) ?? 0
+        let ref_fn = b.scopes[r_sc].function_scope
+        if decl_fn == 0 || decl_fn == ref_fn { continue }
+        let sym = b.symbols[sym_idx]
+        let key = "${sym.name}:${decl_fn}:${ref_fn}"
+        if seen.contains(key) { continue }
+        seen.insert(move key)
+        out.captures.push(CapturedVar {
+            name: sym.name.clone(),
+            decl_scope: decl_fn.to_u64(),
+            ref_scope: ref_fn.to_u64(),
+            escapes_request: false,
+        })
+    }
+}
+
+/// Conservative static escape analysis (fixpoint over variable assignments, returns,
+/// global writes, and closure captures).
+priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis) {
+    let globals: Set<str> = Set.new()
+    let global_list: Vec<str> = []
+    let locals: Vec<(str, u64)> = []
+    let assigns_to_global: Vec<str> = []
+    let assigned_from: Vec<(str, str)> = []
+    let passed_to_untyped: Vec<str> = []
+    let returned_vars: Vec<str> = []
+
+    // 1. Collect module-level bindings (scope 0 -> automatically MayEscape).
+    for n in root.children {
+        if n.kind == .VariableStatement {
+            for c in n.children {
+                if c.kind == .VariableDeclarationList {
+                    for d in c.children {
+                        if d.kind == .VariableDeclaration && !d.children.is_empty() {
+                            let gname = tsb.semantic_node_text(text, d.children[0])
+                            if !globals.contains(gname) {
+                                globals.insert(gname.clone())
+                                global_list.push(move gname)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Walk AST to gather local allocation sites, dataflow edges, global writes, and untyped sinks.
+    walk_escape_facts(
+        text, root, false, globals,
+        mut locals, mut assigns_to_global, mut assigned_from,
+        mut passed_to_untyped, mut returned_vars,
+    )
+
+    // 3. Seed escape map (optimistic NoEscape for local allocations, MayEscape for globals/sinks).
+    let state: Map<str, EscapeState> = Map.new()
+    let reason: Map<str, str> = Map.new()
+    for (name, _) in locals {
+        if !state.contains(name) {
+            state.insert(name.clone(), .NoEscape)
+            reason.insert(name.clone(), "request-local (Tier-2 arena)")
+        }
+    }
+    for g in global_list {
+        state.insert(g.clone(), .MayEscape)
+        reason.insert(g.clone(), "module global (Tier-3 heap)")
+    }
+    for v in assigns_to_global {
+        state.insert(v.clone(), .MayEscape)
+        reason.insert(v.clone(), "stored into module global")
+    }
+    for v in passed_to_untyped {
+        state.insert(v.clone(), .MayEscape)
+        reason.insert(v.clone(), "passed across untyped/QuickJS boundary")
+    }
+    for v in returned_vars {
+        // Conservatively treat returned non-primitive objects/closures as escaping.
+        state.insert(v.clone(), .MayEscape)
+        reason.insert(v.clone(), "returned across call boundary")
+    }
+
+    // 4. Fixpoint propagation across alias assignments and captured closure variables.
+    let iters: u64 = 0
+    loop {
+        iters += 1
+        let changed = false
+        for (dst, src) in assigned_from {
+            let dst_esc = (state.lookup(dst) ?? .NoEscape) == .MayEscape
+            let src_esc = (state.lookup(src) ?? .NoEscape) == .MayEscape
+            if dst_esc && !src_esc {
+                state.insert(src.clone(), .MayEscape)
+                reason.insert(src.clone(), "flows into escaping binding '$dst'")
+                changed = true
+            }
+        }
+        // Any variable captured by an escaping closure also escapes!
+        for i in 0..out.captures.len() {
+            let cname = out.captures[i].name
+            let c_esc = (state.lookup(cname) ?? .NoEscape) == .MayEscape
+            if c_esc && !out.captures[i].escapes_request {
+                out.captures[i].escapes_request = true
+                changed = true
+            }
+        }
+        if !changed || iters >= 32 { break }
+    }
+    out.fixpoint_iterations = iters
+
+    let emitted: Set<str> = Set.new()
+    for (name, at) in locals {
+        if emitted.contains(name) { continue }
+        emitted.insert(name.clone())
+        let st = state.lookup(name) ?? .NoEscape
+        let tier = if st == .MayEscape { AllocTier.Heap } else { AllocTier.RequestArena }
+        let r = reason.lookup(name) ?? "request-local"
+        out.escape_sites.push(EscapeSite { name: name.clone(), at, state: st, tier, reason: move r })
+    }
+}
+
+priv fn walk_escape_facts(
+    text: str,
+    n: tsb.Node,
+    in_fn: bool,
+    globals: Set<str>,
+    mut locals: Vec<(str, u64)>,
+    mut assigns_to_global: Vec<str>,
+    mut assigned_from: Vec<(str, str)>,
+    mut passed_to_untyped: Vec<str>,
+    mut returned_vars: Vec<str>,
+) {
+    let next_in_fn = in_fn || (n.kind is .FunctionDeclaration | .MethodDeclaration | .ArrowFunction | .FunctionExpression)
+    match n.kind {
+        .VariableDeclaration => {
+            if in_fn && !n.children.is_empty() {
+                let name = tsb.semantic_node_text(text, n.children[0])
+                if !name.is_empty() {
+                    locals.push((name.clone(), n.start))
+                    if n.children.len() >= 2 {
+                        let init = n.children[n.children.len() - 1]
+                        if init.kind == .Identifier {
+                            assigned_from.push((move name, tsb.semantic_node_text(text, init)))
+                        }
+                    }
+                }
+            }
+        },
+        .BinaryExpression => {
+            if n.children.len() >= 3 && n.children[1].kind == .EqualsToken {
+                let lhs = n.children[0]
+                let rhs = n.children[2]
+                if lhs.kind == .Identifier && rhs.kind == .Identifier {
+                    let lname = tsb.semantic_node_text(text, lhs)
+                    let rname = tsb.semantic_node_text(text, rhs)
+                    if globals.contains(lname) {
+                        assigns_to_global.push(rname.clone())
+                    }
+                    assigned_from.push((move lname, move rname))
+                } else if lhs.kind == .PropertyAccessExpression && !lhs.children.is_empty() && rhs.kind == .Identifier {
+                    let recv = tsb.semantic_node_text(text, lhs.children[0])
+                    if recv == "globalThis" || globals.contains(recv) {
+                        assigns_to_global.push(tsb.semantic_node_text(text, rhs))
+                    }
+                }
+            }
+        },
+        .CallExpression => {
+            if !n.children.is_empty() {
+                let callee_text = tsb.semantic_node_text(text, n.children[0])
+                let is_untyped_sink = callee_text == "eval" || callee_text.contains("JSON.") || callee_text.contains("console.")
+                if is_untyped_sink {
+                    for i in 1..n.children.len() {
+                        if n.children[i].kind == .Identifier {
+                            passed_to_untyped.push(tsb.semantic_node_text(text, n.children[i]))
+                        }
+                    }
+                }
+            }
+        },
+        .ReturnStatement => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                returned_vars.push(tsb.semantic_node_text(text, n.children[0]))
+            }
+        },
+        _ => {},
+    }
+    for child in n.children {
+        walk_escape_facts(
+            text, child, next_in_fn, globals,
+            mut locals, mut assigns_to_global, mut assigned_from,
+            mut passed_to_untyped, mut returned_vars,
+        )
+    }
+}
+
+/// Run Jam's whole-program fixpoint analysis (closed-world shapes, direct-call devirtualization,
+/// closure capture discovery, conservative static escape analysis, and `.jam_frames` metadata).
+pub fn analyze_worker_program(path: str, source: str) -> ProgramAnalysis fails { tsb.Unsupported } {
+    let prog = tsb.new_program()
+    let id = tsb.add_source(mut prog, path, source.clone())?
+    let _ = tsb.check_program_semantic(mut prog)
+    let root = prog.files[id].tree.root
+    let bindings = prog.files[id].bindings
+
+    let out = ProgramAnalysis {}
+    let fn_async: Map<str, bool> = Map.new()
+    collect_top_level_fns(source, root, mut fn_async, mut out.frames)
+    discover_shapes(source, root, mut out)
+    discover_devirt_calls(source, root, fn_async, mut out)
+    analyze_captures(bindings, mut out)
+    run_escape_fixpoint(source, root, mut out)
+    out
+}

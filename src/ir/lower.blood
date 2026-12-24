@@ -110,6 +110,11 @@ priv fn to_str_val(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, v: u64
         emit_inst(mut f, ctx.cur_bb, IrInst.F64ToStr { dst, src: v })
         return dst
     }
+    if ty == .JamVal {
+        let dst = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.JamValToStr { dst, src: v })
+        return dst
+    }
     let id = intern_string(mut m, "")
     let dst = new_val(mut f, .Str)
     emit_inst(mut f, ctx.cur_bb, IrInst.ConstStr { dst, str_id: id })
@@ -118,6 +123,20 @@ priv fn to_str_val(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, v: u64
 
 priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb.Node) -> u64 fails { LowerError } {
     match n.kind {
+        .AsExpression => {
+            if n.children.is_empty() { fail LowerError { message: "empty as expression", at: n.start } }
+            let raw_expr = ctx.text[n.children[0].start..n.children[0].span.end].trim()
+            // Type casts like `("oops" as any)` or `JSON.parse(...) as number` cross an
+            // untyped boundary -> evaluate via guarded QuickJS-NG JamVal so type lies
+            // never cause UB!
+            if n.children.len() >= 2 && (n.children[1].kind == .AnyKeyword || n.children[1].kind == .UnknownKeyword) {
+                let sid = intern_string(mut m, raw_expr)
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
+                return dst
+            }
+            lower_expr(mut ctx, mut m, mut f, n.children[0])?
+        },
         .ParenthesizedExpression => {
             if n.children.is_empty() { fail LowerError { message: "empty parens", at: n.start } }
             lower_expr(mut ctx, mut m, mut f, n.children[0])?
@@ -177,7 +196,12 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
                     }
                 }
             }
-            fail LowerError { message: "unsupported property access '.$prop'", at: n.start }
+            // Dynamic property access (e.g. JSON.parse(...).v) -> tracked QuickJS-NG JamVal.
+            let full_prop = ctx.text[n.start..n.span.end].trim()
+            let sid = intern_string(mut m, full_prop)
+            let dst = new_val(mut f, .JamVal)
+            emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
+            dst
         },
         .PrefixUnaryExpression => {
             if n.children.is_empty() { fail LowerError { message: "empty prefix unary", at: n.start } }
@@ -241,6 +265,16 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             let rhs = lower_expr(mut ctx, mut m, mut f, n.children[2])?
             let lty = val_type(f, lhs)
             let rty = val_type(f, rhs)
+            if op_kind == .PlusToken && (lty == .JamVal && rty == .F64) {
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.GuardF64Add { dst, lhs_val: lhs, rhs_f64: rhs })
+                return dst
+            }
+            if op_kind == .PlusToken && (lty == .F64 && rty == .JamVal) {
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.GuardF64Add { dst, lhs_val: rhs, rhs_f64: lhs })
+                return dst
+            }
             if op_kind == .PlusToken && (lty == .Str || rty == .Str) {
                 let ls = to_str_val(mut ctx, mut m, mut f, lhs)
                 let rs = to_str_val(mut ctx, mut m, mut f, rhs)
@@ -290,7 +324,19 @@ priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             fail LowerError { message: "unsupported binary operator ${std.text.show(op_kind)}", at: n.start }
         },
         .CallExpression => {
-            if n.children.is_empty() || n.children[0].kind != .Identifier {
+            if n.children.is_empty() {
+                fail LowerError { message: "empty call expression", at: n.start }
+            }
+            // Dynamic JS builtins like `JSON.parse(...)` or `eval(...)` lower directly to
+            // a request-tracked QuickJS-NG JamVal so downstream operations guard cleanly!
+            let full_call = ctx.text[n.start..n.span.end].trim()
+            if n.children[0].kind == .PropertyAccessExpression || (n.children[0].kind == .Identifier && tsb.semantic_node_text(ctx.text, n.children[0]) == "eval") {
+                let sid = intern_string(mut m, full_call)
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
+                return dst
+            }
+            if n.children[0].kind != .Identifier {
                 fail LowerError { message: "only direct identifier calls supported in v1 slice", at: n.start }
             }
             let callee = tsb.semantic_node_text(ctx.text, n.children[0])
@@ -447,6 +493,28 @@ priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
             }
             ctx.cur_bb = end_bb
         },
+        .ThrowStatement => {
+            let msg = "Error"
+            if !n.children.is_empty() {
+                let expr = n.children[0]
+                if expr.kind == .NewExpression && expr.children.len() >= 2 && expr.children[1].kind == .StringLiteral {
+                    msg = tsb.semantic_node_text(ctx.text, expr.children[1])
+                } else if expr.kind == .StringLiteral {
+                    msg = tsb.semantic_node_text(ctx.text, expr)
+                } else {
+                    msg = ctx.text[expr.start..expr.span.end].trim().clone()
+                }
+            }
+            let sid = intern_string(mut m, msg)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ThrowErr { msg_str_id: sid })
+            if f.ret_ty == .F64 {
+                let z = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+                f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+            } else {
+                f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+            }
+        },
         .EmptyStatement => {},
         _ => fail LowerError { message: "unsupported statement ${std.text.show(n.kind)}", at: n.start },
     }
@@ -455,20 +523,29 @@ priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: tsb
 priv fn lower_function(mut ctx: LowerCtx, mut m: IrModule, name: str, fn_node: tsb.Node, is_fetch: bool) -> IrFunction fails { LowerError } {
     let is_async = has_kind(fn_node, .AsyncKeyword) || is_fetch
     let ret_ty = if is_fetch { IrType.Response } else { declared_ret_type(ctx.text, fn_node) }
+    let (line, col) = offset_to_line_col(ctx.text, fn_node.start)
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line, col, fn_name: name.clone() })
     let f = IrFunction {
         name: name.clone(),
         param_count: 0,
         ret_ty,
         is_async,
         is_fetch_entry: is_fetch,
+        frame_id: .Some(fid),
     }
+    let all_f64_params = true
     for child in fn_node.children {
         if child.kind == .Parameter && !child.children.is_empty() {
             let pname = tsb.semantic_node_text(ctx.text, child.children[0])
             let pty = param_ir_type(ctx, child)
+            if pty != .F64 { all_f64_params = false }
             let _ = add_local(mut f, move pname, pty, .Stack, true)
             f.param_count += 1
         }
+    }
+    if !is_async && !is_fetch && all_f64_params && ret_ty == .F64 && f.param_count >= 1 && f.param_count <= 4 {
+        f.emit_qjs_thunk = true
     }
     let entry = new_block(mut f, "entry")
     ctx.cur_bb = entry
@@ -516,7 +593,7 @@ pub fn lower_worker_source(path: str, source: str) -> IrModule fails { tsb.Unsup
         async_fns: move async_fns,
         fn_ret_types: move fn_ret_types,
     }
-    let m = IrModule {}
+    let m = IrModule { file_name: path.clone() }
 
     for n in root.children {
         if n.kind == .FunctionDeclaration {
@@ -548,5 +625,79 @@ pub fn lower_worker_source(path: str, source: str) -> IrModule fails { tsb.Unsup
     if m.fetch_entry_name.is_empty() {
         fail LowerError { message: "worker must export default `{ async fetch(req) { ... } }`", at: 0 }
     }
+    m
+}
+
+/// Build an `IrModule` that embeds a whole-program QuickJS-NG fallback bundle
+/// (with circular ESM/CJS/JSON support) AND optionally compiles AOT-eligible typed
+/// helper functions with dual-entrypoint `jam_qjs_*` thunks registered on `globalThis`.
+pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
+    let m = IrModule {
+        file_name: graph.entry_path.clone(),
+        fallback_js: graph.fallback_js.clone(),
+        fetch_entry_name: "fetch",
+    }
+
+    // Extract and AOT-compile any pure typed numeric helper functions from TS modules
+    // in the bundle so QuickJS-NG fallback code can invoke them natively via `jam_qjs_*` thunks!
+    for bm in graph.modules {
+        if bm.kind != .Ts { continue }
+        let prog = tsb.new_program()
+        let fid_opt: Option<u64> = try { .Some(tsb.add_source(mut prog, bm.path, bm.folded_source.clone())?) } catch {
+            tsb.Unsupported { .. } => .None,
+        }
+        if fid_opt is .Some(fid) {
+            let sem = tsb.check_program_semantic(mut prog)
+            let root = prog.files[fid].tree.root
+            let fn_ret_types: Map<str, IrType> = Map.new()
+            for n in root.children {
+                if n.kind == .FunctionDeclaration {
+                    if first_of_kind_idx(n, .Identifier) is .Some(id_idx) {
+                        let name = tsb.semantic_node_text(bm.folded_source, n.children[id_idx])
+                        fn_ret_types.insert(move name, declared_ret_type(bm.folded_source, n))
+                    }
+                }
+            }
+            let ctx = LowerCtx {
+                text: bm.folded_source.clone(),
+                file_id: fid,
+                sem: move sem,
+                async_fns: Set.new(),
+                fn_ret_types: move fn_ret_types,
+            }
+            for n in root.children {
+                if n.kind == .FunctionDeclaration && !has_kind(n, .AsyncKeyword) {
+                    if first_of_kind_idx(n, .Identifier) is .Some(id_idx) {
+                        let name = tsb.semantic_node_text(bm.folded_source, n.children[id_idx])
+                        let ok_fn: Option<IrFunction> = try { .Some(lower_function(mut ctx, mut m, name, n, false)?) } catch {
+                            LowerError { .. } => .None,
+                        }
+                        if ok_fn is .Some(f) {
+                            if f.emit_qjs_thunk {
+                                m.functions.push(move f)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Synthesize `fetch` entry delegating cleanly into QuickJS-NG's `globalThis.__jam_entry.fetch`.
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line: 1, col: 1, fn_name: "fetch" })
+    let fetch_fn = IrFunction {
+        name: "fetch",
+        param_count: 1,
+        ret_ty: .Response,
+        is_async: true,
+        is_fetch_entry: true,
+        frame_id: .Some(fid),
+    }
+    let _ = add_local(mut fetch_fn, "req", .Request, .Stack, true)
+    let entry = new_block(mut fetch_fn, "entry")
+    emit_inst(mut fetch_fn, entry, IrInst.QjsFallbackFetch)
+    fetch_fn.blocks[entry].term = IrTerm.Ret { val: .None, ty: .Response }
+    m.functions.push(move fetch_fn)
     m
 }

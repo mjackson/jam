@@ -1,6 +1,8 @@
 #ifndef JAM_QJS_ADAPTER_H
 #define JAM_QJS_ADAPTER_H
 
+#include "aot_abi.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,9 +36,27 @@ int32_t jam_qjs_eval_utf8(
     size_t *out_len
 );
 
-/* Telemetry & smoke verification */
+/* Milestone 2: Request-scoped deterministic JSValue handle tracking & AOT bridge */
+void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
+void jam_qjs_release_request_handles(JamQjsContext *ctx);
+uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
+
+int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename);
+int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry);
+
+int32_t jam_qjs_bridge_guard_f64(JamRequestCtx *req, uint64_t jam_val, double *out_f64);
+uint64_t jam_qjs_bridge_eval_val(JamRequestCtx *req, const uint8_t *code, uint64_t code_len);
+uint64_t jam_qjs_bridge_add_vals(JamRequestCtx *req, uint64_t lhs, uint64_t rhs);
+void jam_qjs_bridge_val_to_str(JamRequestCtx *req, uint64_t jam_val, const uint8_t **out_ptr, uint64_t *out_len);
+uint64_t jam_qjs_bridge_box_f64(JamRequestCtx *req, double val);
+uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t len);
+int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
+void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
+
+/* Telemetry, stress verification & smoke checks */
 uint64_t jam_qjs_memory_used(JamQjsRuntime *rt);
 int32_t jam_qjs_smoke_eval_i64(const uint8_t *code, size_t code_len, int64_t *out_value);
+int32_t jam_qjs_stress_handles(uint32_t iterations);
 
 #ifdef __cplusplus
 }

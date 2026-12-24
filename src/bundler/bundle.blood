@@ -1,0 +1,503 @@
+namespace jam
+
+pub struct BundleError {
+    pub message: str
+    pub path: str
+}
+
+pub struct BundleOptions {
+    pub defines: Vec<(str, str)> = []
+    pub dce: bool = true
+}
+
+pub struct DepEdge {
+    pub specifier: str
+    pub resolved: str
+    pub is_require: bool
+    pub is_dynamic: bool
+}
+
+pub struct BundledModule {
+    pub id: u64
+    pub path: str
+    pub kind: ModuleKind
+    pub source: str
+    pub folded_source: str
+    pub deps: Vec<DepEdge> = []
+    pub aot_eligible: bool = true
+    pub fallback_reason: str = ""
+}
+
+pub struct BundleGraph {
+    pub entry_path: str
+    pub modules: Vec<BundledModule> = []
+    pub path_to_id: Map<str, u64> = Map.new()
+    pub circular_edges: Vec<(str, str)> = []
+    pub dce_pruned_branches: u64 = 0
+    pub all_aot_eligible: bool = true
+    pub fallback_js: str = ""
+}
+
+priv fn apply_defines(source: str, defines: [(str, str)]) -> str {
+    let out = source.clone()
+    for (key, val) in defines {
+        if !key.is_empty() && out.contains(key) {
+            out = out.replace(key, val)
+        }
+    }
+    out
+}
+
+/// Simple source-level DCE for `if (false) { ... }` / `if ("production" !== "production") { ... }`
+/// dead branches produced by `define` constant folding.
+priv fn prune_false_if_branches(source: str) -> (str, u64) {
+    let out = source.clone()
+    let pruned: u64 = 0
+    let markers = ["if (false) {", "if (0) {"]
+    for marker in markers {
+        loop {
+            let pos = out.find(marker) ?? { break }
+            let open = pos + marker.len() - 1
+            let depth: u64 = 0
+            let i = open
+            let end_pos: Option<u64> = .None
+            while i < out.len() {
+                let b = out.byte(i)
+                if b == '{' { depth += 1 }
+                else if b == '}' {
+                    if depth > 0 { depth -= 1 }
+                    if depth == 0 {
+                        end_pos = .Some(i + 1)
+                        break
+                    }
+                }
+                i += 1
+            }
+            if end_pos is .Some(close) {
+                let before = out[0..pos]
+                let after = out[close..out.len()]
+                out = "${before}/* jam:dce */$after"
+                pruned += 1
+            } else {
+                break
+            }
+        }
+    }
+    (move out, pruned)
+}
+
+priv fn collect_ast_deps(text: str, n: tsb.Node, mut specs: Vec<(str, bool, bool)>) {
+    match n.kind {
+        .ImportDeclaration | .ExportDeclaration => {
+            for child in n.children {
+                if child.kind == .StringLiteral {
+                    let s = tsb.semantic_node_text(text, child)
+                    if !s.is_empty() { specs.push((move s, false, false)) }
+                }
+            }
+        },
+        .CallExpression => {
+            if n.children.len() >= 2 && n.children[1].kind == .StringLiteral {
+                let callee = n.children[0]
+                if callee.kind == .Identifier {
+                    let cname = tsb.semantic_node_text(text, callee)
+                    if cname == "require" {
+                        let s = tsb.semantic_node_text(text, n.children[1])
+                        if !s.is_empty() { specs.push((move s, true, false)) }
+                    }
+                } else if callee.kind == .ImportKeyword {
+                    let s = tsb.semantic_node_text(text, n.children[1])
+                    if !s.is_empty() { specs.push((move s, false, true)) }
+                }
+            }
+        },
+        _ => {},
+    }
+    for child in n.children {
+        collect_ast_deps(text, child, mut specs)
+    }
+}
+
+priv fn detect_fallback_reason(kind: ModuleKind, text: str, n: tsb.Node) -> str {
+    if kind == .Cjs { return "commonjs module" }
+    if kind == .Json { return "json module" }
+    match n.kind {
+        .WithStatement => { return "with statement" },
+        .CallExpression => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                let name = tsb.semantic_node_text(text, n.children[0])
+                if name == "eval" { return "direct eval()" }
+                if name == "require" { return "cjs require()" }
+            }
+        },
+        .NewExpression => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                let name = tsb.semantic_node_text(text, n.children[0])
+                if name == "Function" { return "dynamic new Function()" }
+            }
+        },
+        .Identifier => {
+            if tsb.semantic_node_text(text, n) == "arguments" { return "dynamic arguments object" }
+        },
+        _ => {},
+    }
+    for child in n.children {
+        let r = detect_fallback_reason(kind, text, child)
+        if !r.is_empty() { return r }
+    }
+    ""
+}
+
+priv fn is_type_syntax(k: tsb.Syntax) -> bool {
+    k is .TypeReference | .NumberKeyword | .StringKeyword | .BooleanKeyword | .VoidKeyword |
+        .AnyKeyword | .UnknownKeyword | .NeverKeyword | .UndefinedKeyword | .ObjectKeyword |
+        .ArrayType | .TupleType | .UnionType | .IntersectionType | .FunctionType |
+        .TypeLiteral | .ParenthesizedType | .LiteralType | .TypeQuery | .IndexedAccessType |
+        .ConditionalType | .MappedType | .TypeOperator | .TypePredicate
+}
+
+priv fn find_colon_before(text: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 {
+        i -= 1
+        let b = text.byte(i)
+        if b == ':' { return i }
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { break }
+    }
+    pos
+}
+
+priv fn collect_type_erasure_ranges(text: str, n: tsb.Node, mut ranges: Vec<(u64, u64)>) {
+    match n.kind {
+        .InterfaceDeclaration | .TypeAliasDeclaration => {
+            ranges.push((n.start, n.span.end))
+            return
+        },
+        .AsExpression | .SatisfiesExpression => {
+            if !n.children.is_empty() {
+                collect_type_erasure_ranges(text, n.children[0], mut ranges)
+                ranges.push((n.children[0].span.end, n.span.end))
+            }
+            return
+        },
+        .Parameter | .VariableDeclaration | .PropertyDeclaration => {
+            for c in n.children {
+                if is_type_syntax(c.kind) {
+                    ranges.push((find_colon_before(text, c.start), c.span.end))
+                } else {
+                    collect_type_erasure_ranges(text, c, mut ranges)
+                }
+            }
+            return
+        },
+        .FunctionDeclaration | .MethodDeclaration | .ArrowFunction | .FunctionExpression => {
+            for c in n.children {
+                if is_type_syntax(c.kind) {
+                    ranges.push((find_colon_before(text, c.start), c.span.end))
+                } else {
+                    collect_type_erasure_ranges(text, c, mut ranges)
+                }
+            }
+            return
+        },
+        _ => {},
+    }
+    for c in n.children {
+        collect_type_erasure_ranges(text, c, mut ranges)
+    }
+}
+
+/// Line-preserving TypeScript type stripper powered by `tsb`'s AST spans.
+/// Blanks out type annotations with spaces while preserving `\n` so line numbers stay exact!
+priv fn strip_ts_types(path: str, source: str) -> str {
+    let prog = tsb.new_program()
+    let fid_opt: Option<u64> = try { .Some(tsb.add_source(mut prog, path, source.clone())?) } catch {
+        tsb.Unsupported { .. } => .None,
+    }
+    let fid = fid_opt ?? { return source.clone() }
+    let root = prog.files[fid].tree.root
+    let ranges: Vec<(u64, u64)> = []
+    collect_type_erasure_ranges(source, root, mut ranges)
+    if ranges.is_empty() { return source.clone() }
+
+    let bytes: Vec<u8> = Vec.with_capacity(source.len())
+    for i in 0..source.len() { bytes.push(source.byte(i)) }
+    for (s, e) in ranges {
+        let end = if e <= bytes.len() { e } else { bytes.len() }
+        let i = s
+        while i < end {
+            if bytes[i] != '\n' && bytes[i] != '\r' {
+                bytes[i] = ' '
+            }
+            i += 1
+        }
+    }
+    std.text.from_utf8(bytes) ?? source.clone()
+}
+
+/// Strip TypeScript type annotations / `import` / `export` syntax into executable QuickJS-NG JS
+/// module body wired to `__jam_req(resolved_id)` and `exports`.
+priv fn transpile_module_for_qjs(m: BundledModule, dep_map: Map<str, u64>) -> str {
+    if m.kind == .Json {
+        return "module.exports = ${m.folded_source.trim()}; exports.default = module.exports;"
+    }
+    let js = if m.kind == .Ts {
+        strip_ts_types(m.path, m.folded_source)
+    } else {
+        m.folded_source.clone()
+    }
+
+    // Rewrite `require("spec")` and `import("spec")` to `__jam_req(id)` / `Promise.resolve(__jam_req(id))`.
+    for dep in m.deps {
+        if dep_map.lookup(dep.resolved) is .Some(tid) {
+            let q1 = "\"${dep.specifier}\""
+            let q2 = "'${dep.specifier}'"
+            if dep.is_dynamic {
+                js = js.replace("import($q1)", "Promise.resolve(__jam_req($tid))")
+                js = js.replace("import($q2)", "Promise.resolve(__jam_req($tid))")
+            } else if dep.is_require {
+                js = js.replace("require($q1)", "__jam_req($tid)")
+                js = js.replace("require($q2)", "__jam_req($tid)")
+            }
+        }
+    }
+
+    // Rewrite line-oriented ESM `import` / `export` forms into CJS-compatible registry calls
+    // so circular ESM <-> CJS interop works inside a single QuickJS-NG script evaluation.
+    let out = ""
+    let lines = js.split("\n")
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("import ") && trimmed.contains(" from ") {
+            let from_idx = trimmed.find(" from ") ?? 0
+            let binding = trimmed[7..from_idx].trim()
+            let rhs = trimmed[from_idx + 6..trimmed.len()].trim()
+            let spec = strip_quotes_and_semi(rhs)
+            let tid_opt = lookup_dep_id(m.deps, dep_map, spec)
+            if tid_opt is .Some(tid) {
+                if binding.starts_with("{") && binding.ends_with("}") {
+                    let inner = binding[1..binding.len() - 1].clone().replace(" as ", ": ")
+                    out.push("const { $inner } = __jam_req($tid);\n")
+                } else if binding.starts_with("* as ") {
+                    let ns = binding[5..binding.len()].trim()
+                    out.push("const $ns = __jam_req($tid);\n")
+                } else {
+                    out.push("const __imp_$tid = __jam_req($tid); const $binding = (__imp_$tid && __imp_$tid.__esModule && 'default' in __imp_$tid) ? __imp_$tid.default : __imp_$tid;\n")
+                }
+                continue
+            }
+        }
+        if trimmed.starts_with("export {") && trimmed.contains("} from ") {
+            let from_idx = trimmed.find("} from ") ?? 0
+            let inner = trimmed[8..from_idx].trim()
+            let rhs = trimmed[from_idx + 7..trimmed.len()].trim()
+            let spec = strip_quotes_and_semi(rhs)
+            if lookup_dep_id(m.deps, dep_map, spec) is .Some(tid) {
+                out.push("const __re_$tid = __jam_req($tid);\n")
+                for part in inner.split(",") {
+                    let p = part.trim()
+                    if p.is_empty() { continue }
+                    if p.contains(" as ") {
+                        let aidx = p.find(" as ") ?? 0
+                        let src_k = p[0..aidx].trim()
+                        let dst_k = p[aidx + 4..p.len()].trim()
+                        out.push("exports.$dst_k = __re_$tid.$src_k;\n")
+                    } else {
+                        out.push("exports.$p = __re_$tid.$p;\n")
+                    }
+                }
+                continue
+            }
+        }
+        if trimmed.starts_with("export * from ") {
+            let spec = strip_quotes_and_semi(trimmed[14..trimmed.len()].trim())
+            if lookup_dep_id(m.deps, dep_map, spec) is .Some(tid) {
+                out.push("Object.assign(exports, __jam_req($tid));\n")
+                continue
+            }
+        }
+        if trimmed.starts_with("export default ") {
+            let rest = trimmed[15..trimmed.len()]
+            out.push("exports.__esModule = true; exports.default = $rest\n")
+            continue
+        }
+        if trimmed.starts_with("export async function ") {
+            let rest = trimmed[7..trimmed.len()]
+            let name = extract_decl_name(trimmed[22..trimmed.len()])
+            out.push("$rest\n")
+            if !name.is_empty() { out.push("exports.__esModule = true; exports.$name = $name;\n") }
+            continue
+        }
+        if trimmed.starts_with("export function ") {
+            let rest = trimmed[7..trimmed.len()]
+            let name = extract_decl_name(trimmed[16..trimmed.len()])
+            out.push("$rest\n")
+            if !name.is_empty() { out.push("exports.__esModule = true; exports.$name = $name;\n") }
+            continue
+        }
+        if trimmed.starts_with("export const ") || trimmed.starts_with("export let ") || trimmed.starts_with("export var ") {
+            let rest = trimmed[7..trimmed.len()]
+            let after_kw = if trimmed.starts_with("export const ") {
+                trimmed[13..trimmed.len()]
+            } else {
+                trimmed[11..trimmed.len()]
+            }
+            let name = extract_decl_name(after_kw)
+            out.push("$rest\n")
+            if !name.is_empty() { out.push("exports.__esModule = true; exports.$name = $name;\n") }
+            continue
+        }
+        if trimmed.starts_with("export class ") {
+            let rest = trimmed[7..trimmed.len()]
+            let name = extract_decl_name(trimmed[13..trimmed.len()])
+            out.push("$rest\n")
+            if !name.is_empty() { out.push("exports.__esModule = true; exports.$name = $name;\n") }
+            continue
+        }
+        out.push("$raw_line\n")
+    }
+    out
+}
+
+priv fn strip_quotes_and_semi(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with(";") { s = s[0..s.len() - 1].trim() }
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn extract_decl_name(rest: str) -> str {
+    let s = rest.trim()
+    let end: u64 = 0
+    while end < s.len() {
+        let b = s.byte(end)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+        if !ok { break }
+        end += 1
+    }
+    s[0..end].clone()
+}
+
+priv fn lookup_dep_id(deps: [DepEdge], dep_map: Map<str, u64>, spec: str) -> Option<u64> {
+    for d in deps {
+        if d.specifier == spec {
+            return dep_map.lookup(d.resolved)
+        }
+    }
+    .None
+}
+
+priv fn crawl_module(
+    vfs: ModuleVfs,
+    path: str,
+    opts: BundleOptions,
+    mut graph: BundleGraph,
+    mut visiting: Set<str>,
+    mut visited: Set<str>,
+) fails { BundleError } {
+    let norm = std.path.normalize(path)
+    if visited.contains(norm) { return }
+    visiting.insert(norm.clone())
+
+    let raw_src = vfs_read(vfs, norm) ?? {
+        fail BundleError { message: "module not found", path: move norm }
+    }
+    let kind = detect_module_kind(vfs, norm, raw_src)
+    let defined_src = apply_defines(raw_src, opts.defines)
+    let (folded_src, pruned) = if opts.dce && kind != .Json {
+        prune_false_if_branches(defined_src)
+    } else {
+        let zero: u64 = 0
+        (move defined_src, zero)
+    }
+    graph.dce_pruned_branches += pruned
+
+    let raw_specs: Vec<(str, bool, bool)> = []
+    let fallback_reason = ""
+    if kind != .Json {
+        let prog = tsb.new_program()
+        let parse_path = if kind == .Ts { norm.clone() } else { "${norm}.js" }
+        let fid_opt: Option<u64> = try { .Some(tsb.add_source(mut prog, parse_path, folded_src.clone())?) } catch {
+            tsb.Unsupported { .. } => .None,
+        }
+        if fid_opt is .Some(fid) {
+            let root = prog.files[fid].tree.root
+            collect_ast_deps(folded_src, root, mut raw_specs)
+            fallback_reason = detect_fallback_reason(kind, folded_src, root)
+        } else {
+            fallback_reason = "unsupported syntax for AOT"
+        }
+    } else {
+        fallback_reason = "json module"
+    }
+
+    let deps: Vec<DepEdge> = []
+    for (spec, is_req, is_dyn) in raw_specs {
+        let resolved = resolve_specifier(vfs, norm, spec, is_req) ?? {
+            fail BundleError { message: "cannot resolve specifier '$spec'", path: norm.clone() }
+        }
+        deps.push(DepEdge { specifier: spec.clone(), resolved: resolved.clone(), is_require: is_req, is_dynamic: is_dyn })
+        if visiting.contains(resolved) {
+            graph.circular_edges.push((norm.clone(), resolved.clone()))
+        } else if !visited.contains(resolved) {
+            crawl_module(vfs, resolved, opts, mut graph, mut visiting, mut visited)?
+        }
+    }
+
+    visiting.remove(norm)
+    visited.insert(norm.clone())
+
+    let mod_id = graph.modules.len()
+    let aot_ok = fallback_reason.is_empty()
+    if !aot_ok { graph.all_aot_eligible = false }
+    graph.path_to_id.insert(norm.clone(), mod_id)
+    graph.modules.push(BundledModule {
+        id: mod_id,
+        path: move norm,
+        kind,
+        source: move raw_src,
+        folded_source: move folded_src,
+        deps: move deps,
+        aot_eligible: aot_ok,
+        fallback_reason: move fallback_reason,
+    })
+}
+
+/// Crawl, link, constant-fold, DCE, and bundle a whole-program Worker dependency graph.
+pub fn bundle_worker_graph(
+    vfs: ModuleVfs,
+    entry_path: str,
+    opts: BundleOptions = BundleOptions {},
+) -> BundleGraph fails { BundleError } {
+    let norm_entry = std.path.normalize(entry_path)
+    let graph = BundleGraph { entry_path: norm_entry.clone() }
+    let visiting: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    crawl_module(vfs, norm_entry, opts, mut graph, mut visiting, mut visited)?
+
+    // Assemble QuickJS-NG fallback bundle with circular-safe CJS/ESM module registry.
+    let js = "(function() {\n"
+    js.push("  const __jam_factories = {};\n")
+    js.push("  const __jam_cache = {};\n")
+    js.push("  function __jam_req(id) {\n")
+    js.push("    if (__jam_cache[id]) return __jam_cache[id].exports;\n")
+    js.push("    const module = { exports: {} };\n")
+    js.push("    __jam_cache[id] = module;\n")
+    js.push("    __jam_factories[id](module, module.exports, __jam_req);\n")
+    js.push("    return module.exports;\n")
+    js.push("  }\n")
+    for m in graph.modules {
+        let body = transpile_module_for_qjs(m, graph.path_to_id)
+        js.push("  __jam_factories[${m.id}] = function(module, exports, require) {\n")
+        js.push(body)
+        js.push("\n  };\n")
+    }
+    let entry_id = graph.path_to_id.lookup(graph.entry_path) ?? 0
+    js.push("  const __entry = __jam_req($entry_id);\n")
+    js.push("  globalThis.__jam_entry = (__entry && __entry.default) ? __entry.default : __entry;\n")
+    js.push("})();\n")
+    graph.fallback_js = move js
+    graph
+}

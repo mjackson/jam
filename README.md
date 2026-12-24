@@ -14,6 +14,7 @@ make test          # blood check + blood lint (0 findings) + blood test
 make build         # builds ./jam
 ./jam preflight    # verifies clang/LLVM, QuickJS-NG, Tier-2 arena, and tsb seam
 ./jam build bench/compute.ts -o /tmp/compute.dylib --emit-ll
+./jam analyze bench/compute.ts
 ./jam serve /tmp/compute.dylib --port 8787
 ./jam bench        # runs cold-start, density (100 workers), and 10k-req IPC benchmarks
 python3 bench/compare.py   # head-to-head vs Bun 1.5.0 (--compile --aot) & QuickJS-NG
@@ -21,10 +22,11 @@ python3 bench/compare.py   # head-to-head vs Bun 1.5.0 (--compile --aot) & Quick
 
 ## Status
 
-**Milestone 1 Complete → Milestone 2 Next:**
-- Full TypeScript (`tsb` semantic checker) → Jam SSA IR (`src/ir/`) → day-one `async`/`await` coroutine state machines → direct opaque-pointer LLVM IR (`src/llvm/`) → native `.dylib`/`.so` (`clang -O3 -fPIC -shared`) with zero external libc imports.
-- Pre-warmed zygote fork-server (`runtime/zygote.c`), multiplexed Unix `socketpair` binary IPC (`runtime/ipc.c`), Tier-2 O(1)-reset per-request bump arena (`runtime/aot_abi.c`), and HTTP/1.1 keep-alive host proxy (`runtime/http_host.c`).
-- All unit and integration tests pass with `0` lint findings and zero memory/UB errors under `--asan` and `--ubsan`.
+**Milestone 2 Complete → Milestone 3 Next:**
+- **Whole-program bundler & resolver (`src/bundler/`):** `node_modules` resolution (`package.json` `exports` with `worker` > `browser` > `import`/`require` > `default`, subpath wildcards, legacy fields), circular ESM/CJS/JSON bundling, line-preserving `tsb`-AST type stripping, `define` constant folding, and DCE.
+- **Whole-program fixpoint analysis (`src/analysis/`):** closed-world shape discovery, direct-call devirtualization, closure capture analysis via `tsb.Bindings`, and conservative static escape analysis (`NoEscape` Tier-2 arena vs `MayEscape` Tier-3 QuickJS heap).
+- **Guarded specialization & QuickJS-NG fallback (`src/ir/`, `src/llvm/`, `runtime/`):** `llvm.expect.i1` tag guards with spec-compliant QuickJS-NG slow paths, dual-entrypoint `@jam_qjs_*` thunks, deterministic per-request QuickJS handle table (10,000-request stress test with zero `JS_FreeRuntime` refcount leaks), and `.jam_frames` merged TS `file:line:col` stack traces.
+- All 12 unit & integration tests pass with `0` lint findings and zero memory/UB errors under `--asan` and `--ubsan`.
 
 ### Milestone 1 Benchmark Snapshot (Apple Silicon macOS)
 
