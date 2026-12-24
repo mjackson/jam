@@ -1,0 +1,445 @@
+namespace jam
+
+// Zero-execution static ELF64 / Mach-O 64-bit worker binary verifier in native Blood.
+// Replaces `runtime/artifact_verify.c` so untrusted binary parsing is 100% bounds-checked.
+
+priv const VERIFY_OK: i32 = 0
+priv const VERIFY_ERR_SIZE: i32 = -2
+priv const VERIFY_ERR_FORMAT: i32 = -3
+priv const VERIFY_ERR_WX_SEGMENT: i32 = -4
+priv const VERIFY_ERR_BAD_IMPORT: i32 = -5
+priv const VERIFY_ERR_NO_DESC: i32 = -6
+priv const VERIFY_ERR_CORRUPT: i32 = -7
+
+priv const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 16777216
+
+priv struct VerifyFailure {
+    code: i32
+    message: str
+}
+
+priv fn av_u16(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn av_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn av_u64(buf: [u8], off: u64) -> u64 {
+    av_u32(buf, off).to_u64() | (av_u32(buf, off + 4).to_u64() << 32)
+}
+
+priv fn av_read_cstr(buf: [u8], start: u64, max_len: u64) -> Option<str> {
+    if start > buf.len() || max_len > buf.len() - start {
+        return .None
+    }
+    let end = start + max_len
+    let pos = start
+    let found_nul = false
+    while pos < end {
+        if buf[pos] == 0 {
+            found_nul = true
+            break
+        }
+        pos += 1
+    }
+    if !found_nul {
+        return .None
+    }
+    let n = pos - start
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(buf[start + i])
+    }
+    try { .Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn av_read_fixed_cstr(buf: [u8], start: u64, max_len: u64) -> str {
+    let end = if start + max_len <= buf.len() { start + max_len } else { buf.len() }
+    let out: Vec<u8> = Vec.with_capacity(max_len)
+    let pos = start
+    while pos < end && buf[pos] != 0 {
+        out.push(buf[pos])
+        pos += 1
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+// Strict whitelist of permissible undefined external symbols in AOT-compiled worker
+// shared libraries. All runtime operations go through `%JamHostApi` passed to `init_fn`,
+// so only `jam_*` hooks, benign compiler-rt/math intrinsics, and CRT weak hooks are allowed.
+priv fn is_allowed_import_symbol(raw_name: str) -> bool {
+    if raw_name.is_empty() {
+        return true
+    }
+    let name = if raw_name.byte(0) == 95 {
+        raw_name[1..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+    if name.starts_with("jam_") {
+        return true
+    }
+    let whitelist = [
+        "dyld_stub_binder",
+        "memcpy",
+        "memmove",
+        "memset",
+        "memcmp",
+        "bzero",
+        "__bzero",
+        "__memcpy_chk",
+        "__memmove_chk",
+        "__memset_chk",
+        "__chkstk_darwin",
+        "fmod",
+        "fmodf",
+        "floor",
+        "ceil",
+        "trunc",
+        "round",
+        "sqrt",
+        "__cxa_finalize",
+        "__gmon_start__",
+        "_ITM_deregisterTMCloneTable",
+        "_ITM_registerTMCloneTable",
+        "ITM_deregisterTMCloneTable",
+        "ITM_registerTMCloneTable",
+    ]
+    for w in whitelist {
+        if name == w || raw_name == w {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_worker_descriptor_symbol(raw_name: str) -> bool {
+    raw_name == "jam_worker_descriptor" || raw_name == "_jam_worker_descriptor"
+}
+
+// ---- Portable Mach-O 64-bit static verifier ----
+
+priv const MH_MAGIC_64: u32 = 0xFEEDFACFu32
+priv const MH_DYLIB: u32 = 6
+priv const MH_BUNDLE: u32 = 8
+priv const LC_SYMTAB: u32 = 0x02
+priv const LC_SEGMENT_64: u32 = 0x19
+priv const VM_PROT_WRITE: u32 = 0x02
+priv const VM_PROT_EXECUTE: u32 = 0x04
+priv const N_STAB: u8 = 0xE0
+priv const N_TYPE: u8 = 0x0E
+priv const N_EXT: u8 = 0x01
+priv const N_UNDF: u8 = 0x00
+
+priv fn verify_macho64(buf: [u8]) -> Option<VerifyFailure> {
+    let len = buf.len()
+    if len < 32 {
+        return .Some(VerifyFailure { code: VERIFY_ERR_CORRUPT, message: "Mach-O header truncated" })
+    }
+    let filetype = av_u32(buf, 12)
+    let ncmds = av_u32(buf, 16)
+    let sizeofcmds = av_u32(buf, 20).to_u64()
+    if filetype != MH_DYLIB && filetype != MH_BUNDLE {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_FORMAT,
+            message: "Mach-O binary is not a shared library (MH_DYLIB/MH_BUNDLE)",
+        })
+    }
+    if sizeofcmds > len - 32 {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_CORRUPT,
+            message: "Mach-O load commands exceed file length",
+        })
+    }
+
+    let found_descriptor = false
+    let off: u64 = 32
+    let cmd_end = 32 + sizeofcmds
+
+    for _ in 0..ncmds.to_u64() {
+        if cmd_end - off < 8 {
+            return .Some(VerifyFailure {
+                code: VERIFY_ERR_CORRUPT,
+                message: "Mach-O load command truncated",
+            })
+        }
+        let cmd = av_u32(buf, off)
+        let cmdsize = av_u32(buf, off + 4).to_u64()
+        if cmdsize < 8 || cmdsize > cmd_end - off {
+            return .Some(VerifyFailure {
+                code: VERIFY_ERR_CORRUPT,
+                message: "Mach-O load command size out of bounds",
+            })
+        }
+
+        if cmd == LC_SEGMENT_64 {
+            if cmdsize < 72 {
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_CORRUPT,
+                    message: "Mach-O LC_SEGMENT_64 truncated",
+                })
+            }
+            let maxprot = av_u32(buf, off + 56)
+            let initprot = av_u32(buf, off + 60)
+            let wx = VM_PROT_WRITE | VM_PROT_EXECUTE
+            if (initprot & wx) == wx || (maxprot & wx) == wx {
+                let seg = av_read_fixed_cstr(buf, off + 8, 16)
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_WX_SEGMENT,
+                    message: "W^X violation: Mach-O segment '$seg' is writable and executable",
+                })
+            }
+        } else if cmd == LC_SYMTAB {
+            if cmdsize < 24 {
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_CORRUPT,
+                    message: "Mach-O LC_SYMTAB truncated",
+                })
+            }
+            let symoff = av_u32(buf, off + 8).to_u64()
+            let nsyms = av_u32(buf, off + 12).to_u64()
+            let stroff = av_u32(buf, off + 16).to_u64()
+            let strsize = av_u32(buf, off + 20).to_u64()
+            if symoff > len || nsyms > (len - symoff) / 16 || stroff > len || strsize > len - stroff {
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_CORRUPT,
+                    message: "Mach-O symbol/string table out of bounds",
+                })
+            }
+            for s in 0..nsyms {
+                let se = symoff + s * 16
+                let strx = av_u32(buf, se).to_u64()
+                let n_type = buf[se + 4]
+                if (n_type & N_STAB) != 0 {
+                    continue
+                }
+                if strx >= strsize {
+                    continue
+                }
+                let sym_name = av_read_cstr(buf, stroff + strx, strsize - strx) ?? {
+                    return .Some(VerifyFailure {
+                        code: VERIFY_ERR_CORRUPT,
+                        message: "Mach-O unterminated symbol string",
+                    })
+                }
+                let kind = n_type & N_TYPE
+                let is_ext = (n_type & N_EXT) != 0
+                if is_ext && kind == N_UNDF {
+                    if !is_allowed_import_symbol(sym_name) {
+                        return .Some(VerifyFailure {
+                            code: VERIFY_ERR_BAD_IMPORT,
+                            message: "disallowed external import symbol '$sym_name'",
+                        })
+                    }
+                } else if is_ext && kind != N_UNDF {
+                    if is_worker_descriptor_symbol(sym_name) {
+                        found_descriptor = true
+                    }
+                }
+            }
+        }
+
+        off += cmdsize
+    }
+
+    if !found_descriptor {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_NO_DESC,
+            message: "missing required exported symbol 'jam_worker_descriptor'",
+        })
+    }
+    .None
+}
+
+// ---- Portable ELF64 static verifier ----
+
+priv const ELFCLASS64: u8 = 2
+priv const ELFDATA2LSB: u8 = 1
+priv const ET_DYN: u16 = 3
+priv const PT_LOAD: u32 = 1
+priv const PT_GNU_STACK: u32 = 0x6474e551u32
+priv const PF_X: u32 = 1
+priv const PF_W: u32 = 2
+priv const SHT_DYNSYM: u32 = 11
+priv const SHN_UNDEF: u16 = 0
+priv const STB_GLOBAL: u8 = 1
+
+priv fn verify_elf64(buf: [u8]) -> Option<VerifyFailure> {
+    let len = buf.len()
+    if len < 64 {
+        return .Some(VerifyFailure { code: VERIFY_ERR_CORRUPT, message: "ELF64 header truncated" })
+    }
+    if buf[4] != ELFCLASS64 || buf[5] != ELFDATA2LSB {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_FORMAT,
+            message: "ELF artifact must be 64-bit little-endian (ELF64)",
+        })
+    }
+    let e_type = av_u16(buf, 16)
+    if e_type != ET_DYN {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_FORMAT,
+            message: "ELF artifact must be a shared object (ET_DYN)",
+        })
+    }
+
+    let e_phoff = av_u64(buf, 32)
+    let e_shoff = av_u64(buf, 40)
+    let e_phentsize = av_u16(buf, 54).to_u64()
+    let e_phnum = av_u16(buf, 56).to_u64()
+    let e_shentsize = av_u16(buf, 58).to_u64()
+    let e_shnum = av_u16(buf, 60).to_u64()
+
+    // 1. Verify program headers for strict W^X and non-executable stack.
+    if e_phnum > 0 {
+        if e_phentsize < 56 || e_phoff > len || e_phnum > (len - e_phoff) / e_phentsize {
+            return .Some(VerifyFailure {
+                code: VERIFY_ERR_CORRUPT,
+                message: "ELF64 program header table out of bounds",
+            })
+        }
+        for i in 0..e_phnum {
+            let ph = e_phoff + i * e_phentsize
+            let p_type = av_u32(buf, ph)
+            let p_flags = av_u32(buf, ph + 4)
+            if p_type == PT_LOAD && (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_WX_SEGMENT,
+                    message: "W^X violation: ELF64 PT_LOAD segment is writable and executable",
+                })
+            }
+            if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_WX_SEGMENT,
+                    message: "W^X violation: ELF64 PT_GNU_STACK is executable",
+                })
+            }
+        }
+    }
+
+    // 2. Walk SHT_DYNSYM to validate imports and confirm `jam_worker_descriptor` export.
+    let found_descriptor = false
+    if e_shnum == 0 || e_shentsize < 64 || e_shoff > len || e_shnum > (len - e_shoff) / e_shentsize {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_CORRUPT,
+            message: "ELF64 section header table missing or out of bounds",
+        })
+    }
+
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * e_shentsize
+        let sh_type = av_u32(buf, sh + 4)
+        if sh_type != SHT_DYNSYM {
+            continue
+        }
+        let sym_off = av_u64(buf, sh + 24)
+        let sym_size = av_u64(buf, sh + 32)
+        let sh_link = av_u32(buf, sh + 40).to_u64()
+        let sh_entsize = av_u64(buf, sh + 56)
+        if sh_entsize < 24 || sh_link >= e_shnum || sym_off > len || sym_size > len - sym_off {
+            return .Some(VerifyFailure {
+                code: VERIFY_ERR_CORRUPT,
+                message: "ELF64 SHT_DYNSYM invalid or out of bounds",
+            })
+        }
+        let str_sh = e_shoff + sh_link * e_shentsize
+        let str_off = av_u64(buf, str_sh + 24)
+        let str_size = av_u64(buf, str_sh + 32)
+        if str_off > len || str_size > len - str_off {
+            return .Some(VerifyFailure {
+                code: VERIFY_ERR_CORRUPT,
+                message: "ELF64 dynstr out of bounds",
+            })
+        }
+
+        let count = sym_size / sh_entsize
+        for s in 0..count {
+            let se = sym_off + s * sh_entsize
+            let st_name = av_u32(buf, se).to_u64()
+            let st_info = buf[se + 4]
+            let st_shndx = av_u16(buf, se + 6)
+            if st_name == 0 || st_name >= str_size {
+                continue
+            }
+            let sym_name = av_read_cstr(buf, str_off + st_name, str_size - st_name) ?? {
+                return .Some(VerifyFailure {
+                    code: VERIFY_ERR_CORRUPT,
+                    message: "ELF64 unterminated symbol name",
+                })
+            }
+            let bind = st_info >> 4
+            if st_shndx == SHN_UNDEF {
+                if !is_allowed_import_symbol(sym_name) {
+                    return .Some(VerifyFailure {
+                        code: VERIFY_ERR_BAD_IMPORT,
+                        message: "disallowed external import symbol '$sym_name'",
+                    })
+                }
+            } else if bind == STB_GLOBAL {
+                if is_worker_descriptor_symbol(sym_name) {
+                    found_descriptor = true
+                }
+            }
+        }
+    }
+
+    if !found_descriptor {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_NO_DESC,
+            message: "missing required exported symbol 'jam_worker_descriptor'",
+        })
+    }
+    .None
+}
+
+priv fn verify_artifact_bytes_inner(data: [u8], max_bytes: u64) -> Option<VerifyFailure> {
+    let cap = if max_bytes > 0 { max_bytes } else { DEFAULT_MAX_ARTIFACT_BYTES }
+    if data.len() < 32 {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_SIZE,
+            message: "artifact is empty or smaller than binary header",
+        })
+    }
+    if data.len() > cap {
+        return .Some(VerifyFailure {
+            code: VERIFY_ERR_SIZE,
+            message: "artifact exceeds maximum permitted size cap",
+        })
+    }
+    let magic = av_u32(data, 0)
+    if magic == MH_MAGIC_64 {
+        return verify_macho64(data)
+    }
+    if data[0] == 0x7F && data[1] == 69 && data[2] == 76 && data[3] == 70 {
+        return verify_elf64(data)
+    }
+    .Some(VerifyFailure {
+        code: VERIFY_ERR_FORMAT,
+        message: "unrecognized binary format (expected ELF64 or Mach-O 64-bit)",
+    })
+}
+
+/// Verify in-memory ELF64 or Mach-O 64-bit binary bytes without touching disk or executing code.
+pub fn verify_worker_artifact_bytes(data: [u8], max_bytes: u64 = 16777216) -> Option<str> {
+    if verify_artifact_bytes_inner(data, max_bytes) is .Some(fail) {
+        return .Some(fail.message)
+    }
+    .None
+}
+
+/// Verify an ELF64 (`.so`) or Mach-O 64-bit (`.dylib`) worker binary on disk without executing it.
+/// Returns `.None` when valid, or `.Some(reason)` describing the security rejection.
+pub fn verify_worker_artifact(path: str, max_bytes: u64 = 16777216) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path.len() >= 512 {
+        return .Some("invalid artifact path")
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { return .Some("failed to read artifact file") },
+    }
+    verify_worker_artifact_bytes(raw, max_bytes)
+}

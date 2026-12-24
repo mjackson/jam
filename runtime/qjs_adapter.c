@@ -1,9 +1,9 @@
 #include "qjs_adapter.h"
 
 #include "cutils.h"
+#include "os_shim.h"
 #include "quickjs.h"
 #include "web_qjs.h"
-#include "zygote.h"
 
 #include <limits.h>
 #include <math.h>
@@ -1669,7 +1669,10 @@ static JSValue qjs_wpt_read_file_fn(
         fclose(fp);
         return JS_NULL;
     }
-    rewind(fp);
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return JS_NULL;
+    }
     uint8_t *data = (uint8_t *)malloc((size_t)fsz + 1u);
     if (!data) {
         fclose(fp);
@@ -1708,58 +1711,6 @@ int32_t jam_qjs_install_wpt_loader(
     JSValue global = JS_GetGlobalObject(ctx->ctx);
     JS_SetPropertyStr(ctx->ctx, global, "__wptReadFileBytes", fn);
     JS_FreeValue(ctx->ctx, global);
-    return 0;
-}
-
-int32_t jam_qjs_wpt_read_file(
-    const uint8_t *path,
-    size_t path_len,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len
-) {
-    if (!path || path_len == 0 || !out_len || path_len >= 1024 || (!out_buf && out_cap > 0)) {
-        return -1;
-    }
-    char full[1024];
-    memcpy(full, path, path_len);
-    full[path_len] = '\0';
-    if (strstr(full, "..") != NULL) {
-        return -2;
-    }
-    char resolved_root[PATH_MAX];
-    char resolved_full[PATH_MAX];
-    if (realpath(".cache/wpt", resolved_root) == NULL ||
-        realpath(full, resolved_full) == NULL) {
-        return -3;
-    }
-    size_t rrlen = strlen(resolved_root);
-    if (strncmp(resolved_full, resolved_root, rrlen) != 0 ||
-        (resolved_full[rrlen] != '/' && resolved_full[rrlen] != '\0')) {
-        return -2;
-    }
-    FILE *fp = fopen(resolved_full, "rb");
-    if (!fp) {
-        return -3;
-    }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return -4;
-    }
-    long fsz = ftell(fp);
-    if (fsz < 0 || fsz > 16L * 1024L * 1024L) {
-        fclose(fp);
-        return -5;
-    }
-    rewind(fp);
-    *out_len = (size_t)fsz;
-    if ((size_t)fsz > out_cap) {
-        fclose(fp);
-        return -7;
-    }
-    size_t rd = fsz > 0 ? fread(out_buf, 1, (size_t)fsz, fp) : 0;
-    fclose(fp);
-    *out_len = rd;
     return 0;
 }
 

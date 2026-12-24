@@ -1,0 +1,831 @@
+namespace jam
+
+// Memory-safe host-side IPC protocol, multiplexed framing, credit flow-control,
+// watchdog deadlines, and zygote/worker lifecycle management in native Blood.
+// Replaces ~1,100 lines of host-side C in `runtime/zygote.c` and `runtime/ipc.c`.
+
+extern service JamRuntimeApi {
+    // Minimal C zygote fork/reexec bootstrap (`runtime/zygote.c`).
+    fn zygote_enable_reexec() = "jam_zygote_enable_reexec";
+    fn zygote_run_reexec() -> i32 = "jam_zygote_run_reexec";
+    fn zygote_start_fd(
+        mut out_ctrl_fd: [i32],
+        mut out_pid: [i32],
+    ) -> i32 = "jam_zygote_start_fd";
+
+    // Stateless POSIX/OS syscall shims (`runtime/os_shim.c`).
+    fn now_ns() -> u64 = "jam_now_ns";
+    fn tcp_listen(port: u16) -> i32 = "jam_os_tcp_listen";
+    fn tcp_accept(listen_fd: i32) -> i32 = "jam_os_tcp_accept";
+    fn fd_read(fd: i32, mut buf: [u8]) -> i32 = "jam_os_fd_read";
+    fn fd_write_some(fd: i32, buf: [u8]) -> i32 = "jam_os_fd_write_some";
+    fn fd_write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i32 = "jam_os_fd_write_all";
+    fn fd_close(fd: i32) = "jam_os_fd_close";
+    fn poll(
+        fds: [i32],
+        events: [i16],
+        mut revents: [i16],
+        timeout_ms: i32,
+    ) -> i32 = "jam_os_poll";
+    fn socketpair(mut out_fds: [i32]) -> i32 = "jam_os_socketpair";
+    fn send_fd(sock_fd: i32, fd_to_send: i32, data: [u8]) -> i32 = "jam_os_send_fd";
+    fn pid_is_alive(pid: i32) -> i32 = "jam_os_pid_is_alive";
+    fn kill_pgrp_sigkill(pid: i32) = "jam_os_kill_pgrp_sigkill";
+    fn waitpid(pid: i32) = "jam_os_waitpid";
+    fn pid_rss_bytes(pid: i32) -> u64 = "jam_os_pid_rss_bytes";
+    fn pid_footprint_bytes(pid: i32) -> u64 = "jam_os_pid_footprint_bytes";
+    fn file_size(path: [u8]) -> i64 = "jam_os_file_size";
+    fn read_file(path: [u8], mut out_buf: [u8]) -> i64 = "jam_os_read_file";
+    fn unlink(path: [u8]) = "jam_os_unlink";
+    fn compile_ll_rlimit(ll_bytes: [u8], out_path: [u8]) -> i32 = "jam_os_compile_ll_rlimit";
+}
+
+@derive(Copy)
+pub struct ZygoteHandle {
+    pub ctrl_fd: i32
+    pub pid: i32
+}
+
+pub fn ZygoteHandle.is_null(z: ZygoteHandle) -> bool {
+    z.ctrl_fd < 0
+}
+
+@derive(Copy)
+pub struct WorkerHandle {
+    pub ipc_fd: i32
+    pub pid: i32
+    pub initial_window_bytes: u32
+}
+
+pub fn WorkerHandle.is_null(w: WorkerHandle) -> bool {
+    w.ipc_fd < 0
+}
+
+@derive(Copy)
+pub struct IpcHeader {
+    pub stream_id: u32
+    pub opcode: u16
+    pub flags: u16
+    pub length: u32
+}
+
+pub struct IpcRecvFrame {
+    pub rc: i32
+    pub stream_id: u32
+    pub opcode: u16
+    pub flags: u16
+    pub len: u32
+    pub payload: Vec<u8>
+}
+
+priv const IPC_HEADER_SIZE: u64 = 12
+priv const IPC_MAX_PAYLOAD: u32 = 16777216
+priv const IPC_MAX_BODY_BYTES: u32 = 4194304
+priv const IPC_DEFAULT_WINDOW_BYTES: u32 = 65536
+priv const IPC_SPAWN_PATH_MAX: u64 = 512
+
+priv const OP_REQ_HEAD: u16 = 1
+priv const OP_REQ_BODY: u16 = 2
+priv const OP_RES_HEAD: u16 = 3
+priv const OP_RES_BODY: u16 = 4
+priv const OP_STREAM_END: u16 = 5
+priv const OP_PING: u16 = 6
+priv const OP_PONG: u16 = 7
+priv const OP_SHUTDOWN: u16 = 8
+priv const OP_SET_LIMITS: u16 = 9
+priv const OP_WINDOW_UPDATE: u16 = 10
+priv const OP_STREAM_RESET: u16 = 11
+
+priv const REQ_FLAG_NO_BODY: u16 = 1
+priv const REQ_FLAG_HAS_TIMEOUT: u16 = 2
+priv const REQ_FLAG_HAS_WALL_TIMEOUT: u16 = 4
+priv const RES_FLAG_END_STREAM: u16 = 1
+
+priv const ERR_IPC_DESYNC: i32 = -9
+priv const ERR_WATCHDOG_KILLED: i32 = -10
+
+priv const IPC_POLLIN: i16 = 1
+priv const IPC_POLLOUT: i16 = 4
+
+priv fn ipc_push_u16(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn ipc_push_u32(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8) & 0xFFu32).to_u8())
+    dst.push(((v >> 16) & 0xFFu32).to_u8())
+    dst.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn ipc_u16(src: [u8], off: u64) -> u16 {
+    src[off].to_u16() | (src[off + 1].to_u16() << 8)
+}
+
+priv fn ipc_u32(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1].to_u32() << 8)
+        | (src[off + 2].to_u32() << 16)
+        | (src[off + 3].to_u32() << 24)
+}
+
+priv fn ipc_i32(src: [u8], off: u64) -> i32 {
+    ipc_u32(src, off).to_i32()
+}
+
+priv fn wait_fd_until(fd: i32, event: i16, deadline_ns: u64) -> i32 needs { JamRuntimeApi } {
+    if deadline_ns == 0 {
+        return 1
+    }
+    let fds: [i32; 1] = [fd]
+    let events: [i16; 1] = [event]
+    let revents: [i16; 1] = [0]
+    while true {
+        let now = JamRuntimeApi.now_ns()
+        if now >= deadline_ns {
+            return 0
+        }
+        let rem_ns = deadline_ns - now
+        let rem_ms_u64 = (rem_ns + 999999) / 1000000
+        let rem_ms: i32 = if rem_ms_u64 == 0 { 1 } else if rem_ms_u64 > 2147483647 { 2147483647 } else { rem_ms_u64.to_i32() }
+        revents[0] = 0
+        let n = JamRuntimeApi.poll(fds, events, mut revents, rem_ms)
+        if n == -2 {
+            continue
+        }
+        if n < 0 {
+            return -1
+        }
+        if n == 0 {
+            return 0
+        }
+        return 1
+    }
+    0
+}
+
+priv fn wait_readable_timeout(fd: i32, timeout_ms: u32) -> i32 needs { JamRuntimeApi } {
+    if timeout_ms == 0 {
+        let fds: [i32; 1] = [fd]
+        let events: [i16; 1] = [IPC_POLLIN]
+        let revents: [i16; 1] = [0]
+        let n = JamRuntimeApi.poll(fds, events, mut revents, 0)
+        if n == -2 { return 0 }
+        if n < 0 { return -1 }
+        return if n > 0 { 1 } else { 0 }
+    }
+    wait_fd_until(fd, IPC_POLLIN, JamRuntimeApi.now_ns() + timeout_ms.to_u64() * 1000000)
+}
+
+priv fn ipc_read_exact_until(fd: i32, count: u64, deadline_ns: u64) -> (i32, Vec<u8>) needs { JamRuntimeApi } {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let tmp_cap: u64 = if count < 65536 { count } else { 65536 }
+    let tmp: Vec<u8> = Vec.with_capacity(tmp_cap)
+    for _ in 0..tmp_cap { tmp.push(0) }
+
+    while out.len() < count {
+        if deadline_ns > 0 {
+            let ready = wait_fd_until(fd, IPC_POLLIN, deadline_ns)
+            if ready == 0 {
+                return (ERR_WATCHDOG_KILLED, [])
+            }
+            if ready < 0 {
+                return (-1, [])
+            }
+        }
+        let rem = count - out.len()
+        let want = if rem < tmp_cap { rem } else { tmp_cap }
+        let chunk = tmp.slice_mut(0, want)
+        let n = JamRuntimeApi.fd_read(fd, mut chunk)
+        if n == -2 {
+            continue
+        }
+        if n <= 0 {
+            return (-1, [])
+        }
+        let got = n.to_u64()
+        for i in 0..got {
+            out.push(tmp[i])
+        }
+    }
+    (0, move out)
+}
+
+priv fn ipc_write_all_until(fd: i32, data: [u8], deadline_ns: u64) -> i32 needs { JamRuntimeApi } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        if deadline_ns > 0 {
+            let ready = wait_fd_until(fd, IPC_POLLOUT, deadline_ns)
+            if ready == 0 {
+                return ERR_WATCHDOG_KILLED
+            }
+            if ready < 0 {
+                return -1
+            }
+        }
+        let rem = data[sent..data.len()]
+        let n = JamRuntimeApi.fd_write_some(fd, rem)
+        if n == -2 {
+            continue
+        }
+        if n <= 0 {
+            return -1
+        }
+        sent += n.to_u64()
+    }
+    0
+}
+
+priv fn ipc_send_frame_until(
+    fd: i32,
+    stream_id: u32,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+    deadline_ns: u64,
+) -> i32 needs { JamRuntimeApi } {
+    let frame: Vec<u8> = Vec.with_capacity(IPC_HEADER_SIZE + payload.len())
+    ipc_push_u32(mut frame, stream_id)
+    ipc_push_u16(mut frame, opcode)
+    ipc_push_u16(mut frame, flags)
+    ipc_push_u32(mut frame, payload.len().to_u32())
+    for i in 0..payload.len() {
+        frame.push(payload[i])
+    }
+    ipc_write_all_until(fd, frame, deadline_ns)
+}
+
+priv fn ipc_recv_header_until(fd: i32, deadline_ns: u64) -> (i32, IpcHeader) needs { JamRuntimeApi } {
+    let empty = IpcHeader { stream_id: 0, opcode: 0, flags: 0, length: 0 }
+    let (rc, hdr) = ipc_read_exact_until(fd, IPC_HEADER_SIZE, deadline_ns)
+    if rc != 0 {
+        return (rc, move empty)
+    }
+    let parsed = IpcHeader {
+        stream_id: ipc_u32(hdr, 0),
+        opcode: ipc_u16(hdr, 4),
+        flags: ipc_u16(hdr, 6),
+        length: ipc_u32(hdr, 8),
+    }
+    if parsed.length > IPC_MAX_PAYLOAD {
+        return (-1, move empty)
+    }
+    (0, move parsed)
+}
+
+priv fn ipc_discard_until(fd: i32, count: u64, deadline_ns: u64) -> i32 needs { JamRuntimeApi } {
+    let left = count
+    while left > 0 {
+        let take = if left > 4096 { 4096 } else { left }
+        let (rc, _) = ipc_read_exact_until(fd, take, deadline_ns)
+        if rc != 0 {
+            return rc
+        }
+        left -= take
+    }
+    0
+}
+
+priv fn send_request_frames_split(
+    fd: i32,
+    stream_id: u32,
+    method: [u8],
+    url: [u8],
+    body: [u8],
+    cpu_timeout_ms: u32,
+    wall_timeout_ms: u32,
+    initial_window_bytes: u32,
+    allow_window_wait: bool,
+    deadline_ns: u64,
+) -> i32 needs { JamRuntimeApi } {
+    if method.len() > 64 || url.len() > 4096 || body.len() > IPC_MAX_BODY_BYTES.to_u64() {
+        return -1
+    }
+    let head: Vec<u8> = Vec.with_capacity(4 + method.len() + url.len() + 8)
+    ipc_push_u16(mut head, method.len().to_u16())
+    ipc_push_u16(mut head, url.len().to_u16())
+    for i in 0..method.len() { head.push(method[i]) }
+    for i in 0..url.len() { head.push(url[i]) }
+    let flags: u16 = if body.is_empty() { REQ_FLAG_NO_BODY } else { 0 }
+    if cpu_timeout_ms > 0 {
+        flags = flags | REQ_FLAG_HAS_TIMEOUT
+        ipc_push_u32(mut head, cpu_timeout_ms)
+    }
+    if wall_timeout_ms > 0 {
+        flags = flags | REQ_FLAG_HAS_WALL_TIMEOUT
+        ipc_push_u32(mut head, wall_timeout_ms)
+    }
+    let hrc = ipc_send_frame_until(fd, stream_id, OP_REQ_HEAD, flags, head, deadline_ns)
+    if hrc != 0 {
+        return if hrc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { -2 }
+    }
+    if !body.is_empty() {
+        let win = if initial_window_bytes > 0 { initial_window_bytes } else { IPC_DEFAULT_WINDOW_BYTES }
+        let chunk_max = (win / 2).to_u64()
+        if chunk_max == 0 { chunk_max = 1 }
+        if chunk_max > 32768 { chunk_max = 32768 }
+        let peer_win: i64 = win.to_i64()
+        let off: u64 = 0
+        while off < body.len() {
+            let rem = body.len() - off
+            let chunk = if rem > chunk_max { chunk_max } else { rem }
+            if allow_window_wait {
+                while chunk.to_i64() > peer_win {
+                    let (wrc, whdr) = ipc_recv_header_until(fd, deadline_ns)
+                    if wrc == ERR_WATCHDOG_KILLED {
+                        return ERR_WATCHDOG_KILLED
+                    }
+                    if wrc != 0 {
+                        return ERR_IPC_DESYNC
+                    }
+                    if whdr.opcode == OP_WINDOW_UPDATE && whdr.length == 4 {
+                        let (brc, cbuf) = ipc_read_exact_until(fd, 4, deadline_ns)
+                        if brc != 0 {
+                            return if brc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { ERR_IPC_DESYNC }
+                        }
+                        if whdr.stream_id == stream_id {
+                            peer_win += ipc_u32(cbuf, 0).to_i64()
+                        }
+                    } else if whdr.opcode == OP_STREAM_RESET && whdr.length <= 64 {
+                        let drc = ipc_discard_until(fd, whdr.length.to_u64(), deadline_ns)
+                        if drc != 0 {
+                            return if drc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { ERR_IPC_DESYNC }
+                        }
+                        return -3
+                    } else {
+                        return ERR_IPC_DESYNC
+                    }
+                }
+            }
+            let slice = body[off..off + chunk]
+            let src = ipc_send_frame_until(fd, stream_id, OP_REQ_BODY, 0, slice, deadline_ns)
+            if src != 0 {
+                return if src == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { -3 }
+            }
+            off += chunk
+            if allow_window_wait {
+                peer_win -= chunk.to_i64()
+            }
+        }
+        let empty: Vec<u8> = []
+        let erc = ipc_send_frame_until(fd, stream_id, OP_STREAM_END, 0, empty, deadline_ns)
+        if erc != 0 {
+            return if erc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { -4 }
+        }
+    }
+    0
+}
+
+priv fn recv_response_frames(
+    fd: i32,
+    deadline_ns: u64,
+    max_body_bytes: u64,
+) -> (i32, i32, Vec<u8>) needs { JamRuntimeApi } {
+    let hdr = IpcHeader { stream_id: 0, opcode: 0, flags: 0, length: 0 }
+    while true {
+        let (hrc, h) = ipc_recv_header_until(fd, deadline_ns)
+        if hrc == ERR_WATCHDOG_KILLED {
+            return (ERR_WATCHDOG_KILLED, 504, [])
+        }
+        if hrc != 0 {
+            return (-1, 0, [])
+        }
+        if h.opcode == OP_WINDOW_UPDATE {
+            let drc = ipc_discard_until(fd, h.length.to_u64(), deadline_ns)
+            if drc != 0 {
+                return (if drc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { ERR_IPC_DESYNC }, 0, [])
+            }
+            continue
+        }
+        hdr = move h
+        break
+    }
+    if hdr.opcode != OP_RES_HEAD || hdr.length < 4 || hdr.length > 1024 {
+        if hdr.length > 0 {
+            let drc = ipc_discard_until(fd, hdr.length.to_u64(), deadline_ns)
+            if drc == ERR_WATCHDOG_KILLED {
+                return (ERR_WATCHDOG_KILLED, 504, [])
+            }
+            if drc != 0 {
+                return (ERR_IPC_DESYNC, 0, [])
+            }
+        }
+        return (-1, 0, [])
+    }
+    let (brc, head) = ipc_read_exact_until(fd, hdr.length.to_u64(), deadline_ns)
+    if brc != 0 {
+        return (if brc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { -2 }, 0, [])
+    }
+    let status = ipc_u16(head, 0).to_i32()
+    let body_out: Vec<u8> = []
+
+    if (hdr.flags & RES_FLAG_END_STREAM) == 0 {
+        while true {
+            let (bhrc, bhdr) = ipc_recv_header_until(fd, deadline_ns)
+            if bhrc == ERR_WATCHDOG_KILLED {
+                return (ERR_WATCHDOG_KILLED, 504, [])
+            }
+            if bhrc != 0 {
+                return (-3, status, [])
+            }
+            if bhdr.opcode == OP_WINDOW_UPDATE {
+                let drc = ipc_discard_until(fd, bhdr.length.to_u64(), deadline_ns)
+                if drc != 0 {
+                    return (if drc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { ERR_IPC_DESYNC }, status, [])
+                }
+                continue
+            }
+            if bhdr.opcode == OP_STREAM_END {
+                if bhdr.length > 0 {
+                    let drc = ipc_discard_until(fd, bhdr.length.to_u64(), deadline_ns)
+                    if drc != 0 {
+                        return (if drc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { ERR_IPC_DESYNC }, status, [])
+                    }
+                }
+                break
+            }
+            if bhdr.opcode != OP_RES_BODY {
+                if bhdr.length > 0 {
+                    let drc = ipc_discard_until(fd, bhdr.length.to_u64(), deadline_ns)
+                    if drc == ERR_WATCHDOG_KILLED {
+                        return (ERR_WATCHDOG_KILLED, 504, [])
+                    }
+                    if drc != 0 {
+                        return (ERR_IPC_DESYNC, status, [])
+                    }
+                }
+                return (-3, status, [])
+            }
+            let chunk_len = bhdr.length.to_u64()
+            if chunk_len > 0 {
+                let (rrc, chunk) = ipc_read_exact_until(fd, chunk_len, deadline_ns)
+                if rrc != 0 {
+                    return (if rrc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { -4 }, status, [])
+                }
+                if body_out.len() < max_body_bytes {
+                    let room = max_body_bytes - body_out.len()
+                    let take = if chunk.len() < room { chunk.len() } else { room }
+                    for i in 0..take {
+                        body_out.push(chunk[i])
+                    }
+                }
+            }
+            if (bhdr.flags & RES_FLAG_END_STREAM) != 0 {
+                break
+            }
+            let cbuf: Vec<u8> = Vec.with_capacity(4)
+            ipc_push_u32(mut cbuf, chunk_len.to_u32())
+            let wrc = ipc_send_frame_until(fd, bhdr.stream_id, OP_WINDOW_UPDATE, 0, cbuf, deadline_ns)
+            if wrc != 0 {
+                return (if wrc == ERR_WATCHDOG_KILLED { ERR_WATCHDOG_KILLED } else { -5 }, status, [])
+            }
+        }
+    }
+    (0, status, move body_out)
+}
+
+// ---- Host-side Zygote & Worker Lifecycle (100% Blood) ----
+
+priv fn verify_artifact_file_via_os(path: [u8]) -> Option<str> needs { JamRuntimeApi } {
+    let sz_i64 = JamRuntimeApi.file_size(path)
+    if sz_i64 < 0 {
+        return .Some("failed to open or stat artifact file")
+    }
+    let sz = sz_i64.to_u64()
+    if sz > 16777216 {
+        return .Some("artifact exceeds maximum permitted size cap")
+    }
+    let buf: Vec<u8> = Vec.with_capacity(sz)
+    for _ in 0..sz { buf.push(0) }
+    let got = JamRuntimeApi.read_file(path, mut buf)
+    if got != sz_i64 {
+        return .Some("short read while reading artifact")
+    }
+    verify_worker_artifact_bytes(buf, 16777216)
+}
+
+pub fn zygote_start() -> ZygoteHandle needs { JamRuntimeApi } {
+    let ctrl: [i32; 1] = [-1]
+    let pid: [i32; 1] = [-1]
+    let rc = JamRuntimeApi.zygote_start_fd(mut ctrl, mut pid)
+    if rc != 0 || ctrl[0] < 0 {
+        return ZygoteHandle { ctrl_fd: -1, pid: -1 }
+    }
+    ZygoteHandle { ctrl_fd: ctrl[0], pid: pid[0] }
+}
+
+pub fn zygote_stop(mut z: ZygoteHandle) needs { JamRuntimeApi } {
+    if z.ctrl_fd >= 0 {
+        JamRuntimeApi.fd_close(z.ctrl_fd)
+        z.ctrl_fd = -1
+    }
+    if z.pid > 0 {
+        JamRuntimeApi.waitpid(z.pid)
+        z.pid = -1
+    }
+}
+
+pub fn spawn_verified_worker(z: ZygoteHandle, so_path: [u8]) -> WorkerHandle needs { JamRuntimeApi } {
+    let bad = WorkerHandle { ipc_fd: -1, pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+    if z.ctrl_fd < 0 || so_path.is_empty() || so_path.len() >= IPC_SPAWN_PATH_MAX {
+        return move bad
+    }
+    if verify_artifact_file_via_os(so_path).is_some() {
+        return move bad
+    }
+    let fds: [i32; 2] = [-1, -1]
+    if JamRuntimeApi.socketpair(mut fds) != 0 {
+        return move bad
+    }
+    let path_buf: Vec<u8> = Vec.with_capacity(IPC_SPAWN_PATH_MAX)
+    for i in 0..so_path.len() { path_buf.push(so_path[i]) }
+    for _ in so_path.len()..IPC_SPAWN_PATH_MAX { path_buf.push(0) }
+
+    if JamRuntimeApi.send_fd(z.ctrl_fd, fds[1], path_buf) != 0 {
+        JamRuntimeApi.fd_close(fds[0])
+        JamRuntimeApi.fd_close(fds[1])
+        return move bad
+    }
+    JamRuntimeApi.fd_close(fds[1])
+
+    let (prc, pid_bytes) = ipc_read_exact_until(z.ctrl_fd, 4, 0)
+    if prc != 0 {
+        JamRuntimeApi.fd_close(fds[0])
+        return move bad
+    }
+    let wpid = ipc_i32(pid_bytes, 0)
+    if wpid <= 0 {
+        JamRuntimeApi.fd_close(fds[0])
+        return move bad
+    }
+    WorkerHandle {
+        ipc_fd: fds[0],
+        pid: wpid,
+        initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
+    }
+}
+
+pub fn worker_pid(w: WorkerHandle) -> i32 { w.pid }
+
+priv fn worker_is_alive(w: WorkerHandle) -> i32 needs { JamRuntimeApi } {
+    JamRuntimeApi.pid_is_alive(w.pid)
+}
+
+pub fn worker_rss_bytes(w: WorkerHandle) -> u64 needs { JamRuntimeApi } {
+    JamRuntimeApi.pid_rss_bytes(w.pid)
+}
+
+pub fn worker_footprint_bytes(w: WorkerHandle) -> u64 needs { JamRuntimeApi } {
+    JamRuntimeApi.pid_footprint_bytes(w.pid)
+}
+
+priv fn worker_ping(w: WorkerHandle) -> i32 needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 { return -1 }
+    let empty: Vec<u8> = []
+    if ipc_send_frame_until(w.ipc_fd, 0, OP_PING, 0, empty, 0) != 0 {
+        return -2
+    }
+    let (rc, hdr) = ipc_recv_header_until(w.ipc_fd, 0)
+    if rc != 0 || hdr.opcode != OP_PONG {
+        return -3
+    }
+    0
+}
+
+priv fn worker_set_limits(
+    w: WorkerHandle,
+    default_timeout_ms: u32,
+    qjs_mem_limit_kb: u32,
+    arena_max_kb: u32,
+) -> i32 needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 { return -1 }
+    let payload: Vec<u8> = Vec.with_capacity(16)
+    ipc_push_u32(mut payload, default_timeout_ms)
+    ipc_push_u32(mut payload, qjs_mem_limit_kb)
+    ipc_push_u32(mut payload, arena_max_kb)
+    ipc_push_u32(mut payload, 0)
+    if ipc_send_frame_until(w.ipc_fd, 0, OP_SET_LIMITS, 0, payload, 0) != 0 {
+        return -2
+    }
+    let (rc, hdr) = ipc_recv_header_until(w.ipc_fd, 0)
+    if rc != 0 || hdr.opcode != OP_PONG {
+        return -3
+    }
+    0
+}
+
+priv fn worker_set_window(mut w: WorkerHandle, initial_window_bytes: u32) -> i32 needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 || initial_window_bytes == 0 || initial_window_bytes > IPC_MAX_BODY_BYTES {
+        return -1
+    }
+    let payload: Vec<u8> = Vec.with_capacity(16)
+    ipc_push_u32(mut payload, 0)
+    ipc_push_u32(mut payload, 0)
+    ipc_push_u32(mut payload, 0)
+    ipc_push_u32(mut payload, initial_window_bytes)
+    if ipc_send_frame_until(w.ipc_fd, 0, OP_SET_LIMITS, 0, payload, 0) != 0 {
+        return -2
+    }
+    let (rc, hdr) = ipc_recv_header_until(w.ipc_fd, 0)
+    if rc != 0 || hdr.opcode != OP_PONG {
+        return -3
+    }
+    w.initial_window_bytes = initial_window_bytes
+    0
+}
+
+pub fn worker_close(mut w: WorkerHandle) needs { JamRuntimeApi } {
+    if w.ipc_fd >= 0 {
+        let empty: Vec<u8> = []
+        let _ = ipc_send_frame_until(w.ipc_fd, 0, OP_SHUTDOWN, 0, empty, 0)
+        JamRuntimeApi.fd_close(w.ipc_fd)
+        w.ipc_fd = -1
+    }
+}
+
+priv fn worker_stream_open(
+    w: WorkerHandle,
+    stream_id: u32,
+    method: [u8],
+    url: [u8],
+    body: [u8],
+    cpu_timeout_ms: u32,
+    wall_timeout_ms: u32,
+) -> i32 needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 { return -1 }
+    send_request_frames_split(
+        w.ipc_fd, stream_id, method, url, body,
+        cpu_timeout_ms, wall_timeout_ms,
+        w.initial_window_bytes, false, 0,
+    )
+}
+
+priv fn worker_stream_send_window_update(
+    w: WorkerHandle,
+    stream_id: u32,
+    credit_bytes: u32,
+) -> i32 needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 || credit_bytes == 0 { return -1 }
+    let cbuf: Vec<u8> = Vec.with_capacity(4)
+    ipc_push_u32(mut cbuf, credit_bytes)
+    ipc_send_frame_until(w.ipc_fd, stream_id, OP_WINDOW_UPDATE, 0, cbuf, 0)
+}
+
+priv fn worker_stream_recv_frame(
+    w: WorkerHandle,
+    timeout_ms: u32,
+) -> IpcRecvFrame needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 {
+        return IpcRecvFrame { rc: -1, stream_id: 0, opcode: 0, flags: 0, len: 0, payload: [] }
+    }
+    let ready = wait_readable_timeout(w.ipc_fd, timeout_ms)
+    if ready <= 0 {
+        return IpcRecvFrame { rc: ready, stream_id: 0, opcode: 0, flags: 0, len: 0, payload: [] }
+    }
+    let (hrc, hdr) = ipc_recv_header_until(w.ipc_fd, 0)
+    if hrc != 0 {
+        return IpcRecvFrame { rc: -2, stream_id: 0, opcode: 0, flags: 0, len: 0, payload: [] }
+    }
+    let payload: Vec<u8> = []
+    if hdr.length > 0 {
+        let (brc, bytes) = ipc_read_exact_until(w.ipc_fd, hdr.length.to_u64(), 0)
+        if brc != 0 {
+            return IpcRecvFrame { rc: -3, stream_id: 0, opcode: 0, flags: 0, len: 0, payload: [] }
+        }
+        payload = move bytes
+    }
+    IpcRecvFrame {
+        rc: 1,
+        stream_id: hdr.stream_id,
+        opcode: hdr.opcode,
+        flags: hdr.flags,
+        len: hdr.length,
+        payload: move payload,
+    }
+}
+
+pub fn worker_bench_batch(
+    w: WorkerHandle,
+    total_requests: u32,
+    concurrency: u32,
+    url: [u8],
+) -> Option<u64> needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 { return .None }
+    let conc = if concurrency == 0 { 1u32 } else if concurrency > 64 { 64u32 } else { concurrency }
+    let m_get: [u8] = "GET"
+    let empty: Vec<u8> = []
+    let start = JamRuntimeApi.now_ns()
+    let done: u32 = 0
+    let stream_id: u32 = 1
+    while done < total_requests {
+        let rem = total_requests - done
+        let batch = if rem > conc { conc } else { rem }
+        for _ in 0..batch.to_u64() {
+            let sid = stream_id
+            stream_id += 1
+            if send_request_frames_split(
+                w.ipc_fd, sid, m_get, url, empty,
+                0, 0, IPC_DEFAULT_WINDOW_BYTES, false, 0,
+            ) != 0 {
+                return .None
+            }
+        }
+        for _ in 0..batch.to_u64() {
+            let (rc, status, _) = recv_response_frames(w.ipc_fd, 0, 4096)
+            if rc != 0 || status < 200 || status >= 300 {
+                return .None
+            }
+        }
+        done += batch
+    }
+    .Some(JamRuntimeApi.now_ns() - start)
+}
+
+pub fn compile_verified_worker_ll(
+    ll_bytes: [u8],
+    out_path: [u8],
+    mut out_artifact_bytes: [u64],
+) -> i32 needs { JamRuntimeApi } {
+    let rc = JamRuntimeApi.compile_ll_rlimit(ll_bytes, out_path)
+    if rc != 0 {
+        return rc
+    }
+    if verify_artifact_file_via_os(out_path).is_some() {
+        JamRuntimeApi.unlink(out_path)
+        return -8
+    }
+    let sz = JamRuntimeApi.file_size(out_path)
+    if sz < 0 {
+        return -7
+    }
+    if out_artifact_bytes.len() > 0 {
+        out_artifact_bytes[0] = sz.to_u64()
+    }
+    0
+}
+
+priv fn worker_unlink(path: [u8]) needs { JamRuntimeApi } {
+    JamRuntimeApi.unlink(path)
+}
+
+pub fn host_request_split(
+    mut w: WorkerHandle,
+    stream_id: u32,
+    method: [u8],
+    url: [u8],
+    body: [u8],
+    cpu_timeout_ms: u32,
+    wall_timeout_ms: u32,
+    host_watchdog_ms: u32,
+) -> (i32, i32, Vec<u8>) needs { JamRuntimeApi } {
+    if w.ipc_fd < 0 {
+        return (-1, 0, [])
+    }
+    let watchdog = host_watchdog_ms
+    if watchdog == 0 {
+        let ref_ms = if wall_timeout_ms > cpu_timeout_ms { wall_timeout_ms } else { cpu_timeout_ms }
+        if ref_ms > 0 {
+            watchdog = ref_ms + 300
+        }
+    }
+    let deadline_ns: u64 = if watchdog > 0 {
+        JamRuntimeApi.now_ns() + watchdog.to_u64() * 1000000
+    } else {
+        0
+    }
+
+    let send_rc = send_request_frames_split(
+        w.ipc_fd, stream_id, method, url, body,
+        cpu_timeout_ms, wall_timeout_ms,
+        w.initial_window_bytes, true, deadline_ns,
+    )
+    if send_rc == ERR_WATCHDOG_KILLED {
+        JamRuntimeApi.kill_pgrp_sigkill(w.pid)
+        JamRuntimeApi.fd_close(w.ipc_fd)
+        w.ipc_fd = -1
+        return (ERR_WATCHDOG_KILLED, 504, [])
+    }
+    if send_rc == ERR_IPC_DESYNC {
+        JamRuntimeApi.fd_close(w.ipc_fd)
+        w.ipc_fd = -1
+        return (-2, 0, [])
+    }
+    if send_rc != 0 {
+        return (-2, 0, [])
+    }
+
+    let (recv_rc, status, body_bytes) = recv_response_frames(w.ipc_fd, deadline_ns, 131072)
+    if recv_rc == ERR_WATCHDOG_KILLED {
+        JamRuntimeApi.kill_pgrp_sigkill(w.pid)
+        JamRuntimeApi.fd_close(w.ipc_fd)
+        w.ipc_fd = -1
+        return (ERR_WATCHDOG_KILLED, 504, [])
+    }
+    if recv_rc == ERR_IPC_DESYNC {
+        JamRuntimeApi.fd_close(w.ipc_fd)
+        w.ipc_fd = -1
+        return (-3, 0, [])
+    }
+    (recv_rc, status, move body_bytes)
+}

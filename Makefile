@@ -1,19 +1,25 @@
 BLOOD ?= $(if $(wildcard ../tsb/.cache/blood),../tsb/.cache/blood,blood)
 
-.PHONY: test build preflight check lint clean
+.PHONY: test test-san build preflight check check-c lint clean
 
-check:
+check-c:
+	bash scripts/check_c.sh
+
+check: check-c
 	$(BLOOD) check jam
 
-lint:
+lint: check-c
 	$(BLOOD) lint jam
 
-test:
-	$(BLOOD) check jam
+test: check
 	$(BLOOD) lint jam
 	$(BLOOD) test jam
 
-build:
+test-san: check
+	$(BLOOD) test jam --asan
+	$(BLOOD) test jam --ubsan
+
+build: check-c
 	$(BLOOD) build jam.main -o ./jam
 
 preflight: build

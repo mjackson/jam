@@ -28,7 +28,14 @@ static size_t align_up(size_t value, size_t align) {
     if (align <= 1) {
         return value;
     }
+    /* Ensure power-of-2 alignment and prevent unsigned wraparound. */
+    if ((align & (align - 1)) != 0) {
+        align = 8;
+    }
     size_t mask = align - 1;
+    if (value > SIZE_MAX - mask) {
+        return SIZE_MAX;
+    }
     return (value + mask) & ~mask;
 }
 
@@ -78,7 +85,7 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
 
     JamArenaChunk *chunk = arena->current;
     size_t offset = align_up(chunk->used, align);
-    if (offset + size <= chunk->capacity) {
+    if (offset <= chunk->capacity && size <= chunk->capacity - offset) {
         chunk->used = offset + size;
         arena->total_used += size;
         return chunk->data + offset;
@@ -87,7 +94,7 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
     while (chunk->next != NULL) {
         chunk = chunk->next;
         offset = align_up(chunk->used, align);
-        if (offset + size <= chunk->capacity) {
+        if (offset <= chunk->capacity && size <= chunk->capacity - offset) {
             arena->current = chunk;
             chunk->used = offset + size;
             arena->total_used += size;
@@ -95,17 +102,23 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
         }
     }
 
-    size_t next_cap = chunk->capacity * 2;
-    if (next_cap < size + align) {
-        next_cap = align_up(size + align, 4096);
+    if (size > arena->max_bytes || align > arena->max_bytes - size) {
+        arena->oom_hit = 1;
+        return NULL;
     }
-    if (arena->total_capacity + next_cap > arena->max_bytes) {
-        if (arena->total_capacity >= arena->max_bytes) {
-            arena->oom_hit = 1;
-            return NULL;
-        }
-        next_cap = arena->max_bytes - arena->total_capacity;
-        if (next_cap < size + align) {
+    size_t min_needed = size + align;
+    size_t next_cap = chunk->capacity <= (SIZE_MAX / 2) ? (chunk->capacity * 2) : arena->max_bytes;
+    if (next_cap < min_needed) {
+        next_cap = align_up(min_needed, 4096);
+    }
+    if (arena->total_capacity >= arena->max_bytes) {
+        arena->oom_hit = 1;
+        return NULL;
+    }
+    size_t remaining = arena->max_bytes - arena->total_capacity;
+    if (next_cap > remaining) {
+        next_cap = remaining;
+        if (next_cap < min_needed) {
             arena->oom_hit = 1;
             return NULL;
         }

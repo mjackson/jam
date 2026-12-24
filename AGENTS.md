@@ -1,0 +1,38 @@
+# Jam Engineering Guardrails (AGENTS.md)
+
+This repository is a **Blood-first** runtime. Memory safety is a first-class invariant, not an afterthought.
+
+## 1. Language Boundary Policy (Blood Default, Strict C Allowlist)
+
+- **Default language is Blood (`src/`).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
+- **C (`runtime/`) is strictly restricted to thin, stateless glue** for capabilities Blood cannot express directly:
+  1. Raw OS/POSIX/Linux/macOS syscall wrappers (`fork`, `dlopen`/`dlsym`, `socketpair`/`SCM_RIGHTS`, `poll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`).
+  2. Flat QuickJS-NG C-API marshaling (because QuickJS-NG relies on C inline functions/macros/unions).
+  3. Minimal AOT `.so` C-ABI glue (`aot_abi`).
+- **Strictly forbidden in `runtime/*.c`:**
+  - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O, JSON, URLs, IPC payload codecs).
+  - Complex multi-stream state machines, schedulers, or routing tables.
+  - Embedding large JavaScript source files as C string literals.
+  - Unsafe libc functions (`strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `sscanf`).
+  - Adding new `.c`/`.h` files without updating the explicit allowlist in `scripts/check_c.sh` and justifying why Blood cannot do it directly.
+
+## 2. Mechanical Verification Gates
+
+All changes **MUST** pass every gate before landing:
+
+1. `make check` — runs `blood check`, `blood lint` (0 findings), and `make check-c`.
+2. `make check-c` (`scripts/check_c.sh`) — enforces:
+   - Exact allowlist of `runtime/*.c` and `runtime/*.h` files.
+   - Hard first-party C line-count ceiling (`MAX_C_LOC`, ratcheted downward as C is replaced by Blood).
+   - Zero forbidden unsafe C APIs.
+   - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `runtime/*.c` files (with `-isystem third_party/quickjs-ng`).
+   - Zero warnings from Clang Static Analyzer (`clang --analyze`) on all first-party `runtime/*.c` files.
+3. `make test` — runs `check` + `blood test`.
+4. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `runtime/`, FFI, or LLVM codegen.
+
+## 3. Milestone & Feature Workflow
+
+Before writing code for any new feature or milestone:
+1. State the exact files to add/modify and the language of each file.
+2. List any new FFI symbol in `package.blood` and explain why Blood cannot implement it directly.
+3. Keep C shims stateless and minimal; keep ownership, state, and parsing in Blood.

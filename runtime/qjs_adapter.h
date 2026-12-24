@@ -87,13 +87,6 @@ int32_t jam_qjs_install_wpt_loader(
     const uint8_t *test_dir,
     size_t dir_len
 );
-int32_t jam_qjs_wpt_read_file(
-    const uint8_t *path,
-    size_t path_len,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len
-);
 int32_t jam_qjs_pump_wpt_events(JamQjsContext *ctx, uint32_t max_timer_steps);
 
 #ifdef __cplusplus
