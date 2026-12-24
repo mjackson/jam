@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define JAM_AOT_ABI_VERSION 1u
+#define JAM_AOT_ABI_VERSION 2u
 #define JAM_SHADOW_STACK_MAX 64u
 
 /* JamWorkerDescriptor.flags bits */
@@ -126,10 +126,17 @@ struct JamHostApi {
     void (*throw_timeout)(JamRequestCtx *ctx);                  /* field 19 */
     /* Milestone 4B+: Native Blood Web Standards (zero-QuickJS pure-AOT binding) */
     int32_t (*web_call)(                                        /* field 20 */
-        JamArena *arena,
+        JamRequestCtx *ctx,
         uint32_t op,
         const uint8_t *in_ptr, uint64_t in_len,
         const uint8_t **out_ptr, uint64_t *out_len
+    );
+    /* Milestone 4C+/7: Injectable Clock & Entropy seam (never direct OS calls) */
+    uint64_t (*clock_now_ns)(JamRequestCtx *ctx);               /* field 21 */
+    int64_t (*clock_epoch_ms)(JamRequestCtx *ctx);              /* field 22 */
+    int32_t (*fill_random)(                                     /* field 23 */
+        JamRequestCtx *ctx,
+        uint8_t *buf, uint64_t len
     );
 };
 
@@ -172,6 +179,8 @@ struct JamRequestCtx {
     /* Milestone 4A: Concurrent stream multiplexing metadata */
     uint32_t stream_id;                    /* field 32 (offset 464) */
     int32_t async_pending;                 /* field 33 (offset 468) */
+    /* Milestone 4C+/7: Opaque per-request handle table slot */
+    void *web_handles;                     /* field 34 (offset 472) */
 };
 
 typedef struct JamWorkerDescriptor {
@@ -188,6 +197,8 @@ typedef struct JamWorkerDescriptor {
     const JamQjsThunkEntry *qjs_thunks;
     uint32_t qjs_thunk_count;
     uint32_t reserved2;
+    /* Milestone 7 forward-compat: pinned SHA-256 artifact hash */
+    uint8_t artifact_hash[32];
 } JamWorkerDescriptor;
 
 /* Tier-2 per-request bump arena (O(1) reset between requests). */

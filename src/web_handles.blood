@@ -1,0 +1,208 @@
+namespace jam
+
+// Per-request opaque integer handle table for native resources (Milestone 4C–4F / Milestone 7).
+// Guarantees user-visible JS/AOT objects and coroutine frames hold only opaque 32-bit
+// generational handle IDs `(gen << 16) | slot_idx` — never raw C/Blood heap pointers —
+// and enforces strict per-stream ownership isolation + O(N) deterministic stream teardown.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WebHandleKind {
+    Unused,
+    CryptoKey,
+    Timer,
+    AbortSignal,
+    ByteStream,
+    Headers,
+    Request,
+    Response,
+    Fetch,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct WebHandleSlot {
+    pub active: bool
+    pub gen: u16
+    pub stream_id: u32
+    pub kind: WebHandleKind
+    pub payload: u64
+}
+
+priv struct WebHandleTable {
+    pub slots: Vec<WebHandleSlot>
+    pub active_count: u64
+    pub max_slots: u64
+}
+
+priv fn web_handle_encode(slot_idx: u64, gen: u16) -> u32 {
+    ((gen.to_u32()) << 16) | (slot_idx.to_u32() & 0xFFFFu32)
+}
+
+priv fn web_handle_slot_idx(handle_id: u32) -> u64 {
+    (handle_id & 0xFFFFu32).to_u64()
+}
+
+priv fn web_handle_gen(handle_id: u32) -> u16 {
+    ((handle_id >> 16) & 0xFFFFu32).to_u16()
+}
+
+priv fn web_handle_next_gen(cur: u16) -> u16 {
+    let n = cur + 1u16
+    if n == 0u16 { 1u16 } else { n }
+}
+
+priv fn web_handles_new(max_slots: u64) -> WebHandleTable {
+    let cap = if max_slots == 0 {
+        1u64
+    } else if max_slots > 65535u64 {
+        65535u64
+    } else {
+        max_slots
+    }
+    WebHandleTable {
+        slots: Vec.new(),
+        active_count: 0,
+        max_slots: cap,
+    }
+}
+
+priv fn web_handles_invariants_hold(t: WebHandleTable) -> bool {
+    if t.slots.len() > t.max_slots { return false }
+    let counted: u64 = 0
+    for i in 0..t.slots.len() {
+        let s = t.slots[i]
+        if s.active {
+            if s.gen == 0u16 || s.kind == .Unused { return false }
+            counted += 1
+        } else {
+            if s.kind != .Unused || s.stream_id != 0u32 || s.payload != 0u64 { return false }
+        }
+    }
+    counted == t.active_count
+}
+
+/// Allocate a new opaque generational handle owned by `stream_id`.
+/// Returns `.None` if `kind == .Unused` or table capacity `max_slots` is exhausted.
+priv fn web_handles_alloc(
+    mut t: WebHandleTable,
+    stream_id: u32,
+    kind: WebHandleKind,
+    payload: u64,
+) -> Option<u32> {
+    if kind == .Unused {
+        return .None
+    }
+    // Reuse first inactive slot with incremented generation (prevents ABA stale-handle access).
+    if t.active_count < t.slots.len() {
+        for i in 0..t.slots.len() {
+            if !t.slots[i].active {
+                let g = web_handle_next_gen(t.slots[i].gen)
+                t.slots[i] = WebHandleSlot {
+                    active: true,
+                    gen: g,
+                    stream_id,
+                    kind,
+                    payload,
+                }
+                t.active_count += 1
+                return .Some(web_handle_encode(i, g))
+            }
+        }
+    }
+    if t.slots.len() >= t.max_slots {
+        return .None
+    }
+    let idx = t.slots.len()
+    let g = 1u16
+    t.slots.push(WebHandleSlot {
+        active: true,
+        gen: g,
+        stream_id,
+        kind,
+        payload,
+    })
+    t.active_count += 1
+    .Some(web_handle_encode(idx, g))
+}
+
+/// Look up an active handle, enforcing exact generation, owning `stream_id`, and `expected_kind`.
+priv fn web_handles_get(
+    t: WebHandleTable,
+    stream_id: u32,
+    handle_id: u32,
+    expected_kind: WebHandleKind,
+) -> Option<u64> {
+    let idx = web_handle_slot_idx(handle_id)
+    let g = web_handle_gen(handle_id)
+    if g == 0u16 || idx >= t.slots.len() || expected_kind == .Unused {
+        return .None
+    }
+    let s = t.slots[idx]
+    if !s.active || s.gen != g || s.stream_id != stream_id || s.kind != expected_kind {
+        return .None
+    }
+    .Some(s.payload)
+}
+
+/// Release a single handle owned by `stream_id`. Returns its payload if released, `.None` on mismatch.
+priv fn web_handles_release(
+    mut t: WebHandleTable,
+    stream_id: u32,
+    handle_id: u32,
+) -> Option<u64> {
+    let idx = web_handle_slot_idx(handle_id)
+    let g = web_handle_gen(handle_id)
+    if g == 0u16 || idx >= t.slots.len() {
+        return .None
+    }
+    let s = t.slots[idx]
+    if !s.active || s.gen != g || s.stream_id != stream_id {
+        return .None
+    }
+    let payload = s.payload
+    t.slots[idx] = WebHandleSlot {
+        active: false,
+        gen: s.gen,
+        stream_id: 0u32,
+        kind: .Unused,
+        payload: 0u64,
+    }
+    if t.active_count > 0 {
+        t.active_count -= 1
+    }
+    .Some(payload)
+}
+
+/// Deterministically release all handles belonging to `stream_id` (called on request/stream teardown).
+/// Returns the number of handles freed without affecting any sibling stream.
+priv fn web_handles_release_stream(mut t: WebHandleTable, stream_id: u32) -> u64 {
+    let freed: u64 = 0
+    for i in 0..t.slots.len() {
+        if t.slots[i].active && t.slots[i].stream_id == stream_id {
+            let g = t.slots[i].gen
+            t.slots[i] = WebHandleSlot {
+                active: false,
+                gen: g,
+                stream_id: 0u32,
+                kind: .Unused,
+                payload: 0u64,
+            }
+            freed += 1
+        }
+    }
+    if freed <= t.active_count {
+        t.active_count -= freed
+    } else {
+        t.active_count = 0
+    }
+    freed
+}
+
+priv fn web_handles_count_for_stream(t: WebHandleTable, stream_id: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.slots.len() {
+        if t.slots[i].active && t.slots[i].stream_id == stream_id {
+            n += 1
+        }
+    }
+    n
+}

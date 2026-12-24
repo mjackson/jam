@@ -11,7 +11,7 @@ set -euo pipefail
 #   6. Zero strict clang warnings (-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror)
 #   7. Zero Clang Static Analyzer warnings
 
-MAX_C_LOC=5510
+MAX_C_LOC=5450
 
 ALLOWED_FILES=(
     "runtime/aot_abi.c"

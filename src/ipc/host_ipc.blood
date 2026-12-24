@@ -16,11 +16,12 @@ extern service JamRuntimeApi {
     fn zygote_recv_spawn_req(
         ctrl_fd: i32,
         mut out_ipc_fd: [i32],
+        mut out_artifact_fd: [i32],
         mut out_path: [u8],
     ) -> i32 = "jam_zygote_recv_spawn_req";
-    fn zygote_fork_worker(ctrl_fd: i32, worker_ipc_fd: i32) -> i32 = "jam_zygote_fork_worker";
+    fn zygote_fork_worker(ctrl_fd: i32, worker_ipc_fd: i32, artifact_fd: i32) -> i32 = "jam_zygote_fork_worker";
     fn zygote_exit(code: i32) = "jam_zygote_exit";
-    fn worker_rt_open(ipc_fd: i32, so_path: [u8], zygote_has_ns: i32) -> std.ffi.MutPtr<u8> = "jam_worker_rt_open";
+    fn worker_rt_open(ipc_fd: i32, artifact_fd: i32, so_path: [u8], zygote_has_ns: i32) -> std.ffi.MutPtr<u8> = "jam_worker_rt_open";
     fn worker_rt_close(rt: std.ffi.MutPtr<u8>, ipc_fd: i32) = "jam_worker_rt_close";
     fn worker_rt_has_qjs(rt: std.ffi.MutPtr<u8>) -> i32 = "jam_worker_rt_has_qjs";
     fn worker_rt_set_limits(rt: std.ffi.MutPtr<u8>, qjs_kb: u32, arena_kb: u32) = "jam_worker_rt_set_limits";
@@ -89,15 +90,14 @@ extern service JamRuntimeApi {
     fn worker_qjs_poll_settled(rt: std.ffi.MutPtr<u8>, slot_idx: u32, stream_id: u32) -> i32 = "jam_worker_qjs_poll_settled";
     fn web_is_registered() -> i32 = "jam_web_is_registered";
     fn web_register_globals_js(js: [u8]) = "jam_web_register_globals_js";
-    fn web_register_dispatch(cb: fn(u32, [u8], mut [u8], mut [u64]) -> i32) = "jam_web_register_dispatch";
+    fn web_register_dispatch(cb: fn(u32, u32, [u8], mut [u8], mut [u64]) -> i32) = "jam_web_register_dispatch";
 
-    // Stateless POSIX/OS syscall shims (`runtime/os_shim.c`).
+    // Stateless POSIX/OS syscall shims (`runtime/os_shim.c` & `runtime/sandbox_*.c`).
     fn now_ns() -> u64 = "jam_now_ns";
     fn tcp_listen(port: u16) -> i32 = "jam_os_tcp_listen";
     fn tcp_accept(listen_fd: i32) -> i32 = "jam_os_tcp_accept";
     fn fd_read(fd: i32, mut buf: [u8]) -> i32 = "jam_os_fd_read";
     fn fd_write_some(fd: i32, buf: [u8]) -> i32 = "jam_os_fd_write_some";
-    fn fd_write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i32 = "jam_os_fd_write_all";
     fn fd_set_nonblocking(fd: i32) = "jam_os_fd_set_nonblocking";
     fn fd_close(fd: i32) = "jam_os_fd_close";
     fn poll(
@@ -107,7 +107,8 @@ extern service JamRuntimeApi {
         timeout_ms: i32,
     ) -> i32 = "jam_os_poll";
     fn socketpair(mut out_fds: [i32]) -> i32 = "jam_os_socketpair";
-    fn send_fd(sock_fd: i32, fd_to_send: i32, data: [u8]) -> i32 = "jam_os_send_fd";
+    fn send_fd2(sock_fd: i32, fd1: i32, fd2: i32, data: [u8]) -> i32 = "jam_os_send_fd2";
+    fn sandbox_create_sealed_memfd(data: [u8]) -> i32 = "jam_sandbox_create_sealed_memfd";
     fn pid_is_alive(pid: i32) -> i32 = "jam_os_pid_is_alive";
     fn kill_pgrp_sigkill(pid: i32) = "jam_os_kill_pgrp_sigkill";
     fn waitpid(pid: i32) = "jam_os_waitpid";
@@ -589,6 +590,27 @@ priv fn recv_response_frames(
 
 // ---- Host-side Zygote & Worker Lifecycle (100% Blood) ----
 
+priv fn read_and_verify_artifact_via_os(path: [u8]) -> Option<Vec<u8>> needs { JamRuntimeApi } {
+    let sz_i64 = JamRuntimeApi.file_size(path)
+    if sz_i64 <= 0 {
+        return .None
+    }
+    let sz = sz_i64.to_u64()
+    if sz > 16777216 {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.with_capacity(sz)
+    for _ in 0..sz { buf.push(0) }
+    let got = JamRuntimeApi.read_file(path, mut buf)
+    if got != sz_i64 {
+        return .None
+    }
+    if verify_worker_artifact_bytes(buf, 16777216).is_some() {
+        return .None
+    }
+    .Some(move buf)
+}
+
 priv fn verify_artifact_file_via_os(path: [u8]) -> Option<str> needs { JamRuntimeApi } {
     let sz_i64 = JamRuntimeApi.file_size(path)
     if sz_i64 < 0 {
@@ -643,28 +665,35 @@ pub fn spawn_verified_worker(z: ZygoteHandle, so_path: [u8]) -> WorkerHandle nee
     if z.ctrl_fd < 0 || so_path.is_empty() || so_path.len() >= IPC_SPAWN_PATH_MAX {
         return move bad
     }
-    if verify_artifact_file_via_os(so_path).is_some() {
+    let verified_bytes = read_and_verify_artifact_via_os(so_path) ?? {
         return move bad
     }
+    // On Linux, seal the exact verified artifact bytes into an immutable memfd so the
+    // worker dlopen()s /proc/self/fd/<fd> with zero verify->dlopen filesystem TOCTOU.
+    // On macOS this returns -1 and the worker falls back to path-based dlopen.
+    let artifact_fd = JamRuntimeApi.sandbox_create_sealed_memfd(verified_bytes)
     let fds: [i32; 2] = [-1, -1]
     if JamRuntimeApi.socketpair(mut fds) != 0 {
+        if artifact_fd >= 0 { JamRuntimeApi.fd_close(artifact_fd) }
         return move bad
     }
     let path_buf: Vec<u8> = Vec.with_capacity(IPC_SPAWN_PATH_MAX)
     for i in 0..so_path.len() { path_buf.push(so_path[i]) }
     for _ in so_path.len()..IPC_SPAWN_PATH_MAX { path_buf.push(0) }
 
-    if JamRuntimeApi.send_fd(z.ctrl_fd, fds[1], path_buf) != 0 {
+    if JamRuntimeApi.send_fd2(z.ctrl_fd, fds[1], artifact_fd, path_buf) != 0 {
+        if artifact_fd >= 0 { JamRuntimeApi.fd_close(artifact_fd) }
         JamRuntimeApi.fd_close(fds[0])
         JamRuntimeApi.fd_close(fds[1])
         return move bad
     }
 
-    // Keep fds[1] open until the zygote acknowledges receipt + fork (4-byte pid reply).
+    // Keep fds[1] (and artifact_fd) open until the zygote acknowledges receipt + fork (4-byte pid reply).
     // Closing an AF_UNIX socketpair endpoint while it is still in-flight in SCM_RIGHTS
     // triggers XNU's unp_gc() false-positive disconnect bug on macOS under concurrent spawns.
     let (prc, pid_bytes) = ipc_read_exact_until(z.ctrl_fd, 4, 0)
     JamRuntimeApi.fd_close(fds[1])
+    if artifact_fd >= 0 { JamRuntimeApi.fd_close(artifact_fd) }
     if prc != 0 {
         JamRuntimeApi.fd_close(fds[0])
         return move bad
