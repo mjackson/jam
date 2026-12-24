@@ -42,3 +42,10 @@ Before writing code for any new feature or milestone:
 1. State the exact files to add/modify and the language of each file.
 2. List any new FFI symbol in `package.blood` and explain why Blood cannot implement it directly.
 3. Keep C shims stateless and minimal; keep ownership, state, and parsing in Blood.
+
+## 5. Git & Worktree Workflow
+
+- **Always keep `main` synced with `origin/main`:** Do not work directly in the `main` checkout or leave uncommitted changes on `main`. Fetch/fast-forward `main` against `origin/main` before branching and after landing.
+- **Do all work in a separate `git worktree`:** Create a dedicated worktree and branch for every task (e.g., `git worktree add ../jam-<topic> -b <topic> origin/main`) so concurrent agents never collide in the same working tree.
+- **Clean landing:** Once all verification gates pass, rebase/fast-forward onto `main`, push to `origin/main`, and remove the temporary worktree (`git worktree remove ../jam-<topic>`).
+- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt`) rather than exposing them on the public `jam` CLI (`src/main.blood`).
