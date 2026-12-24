@@ -182,16 +182,20 @@ int32_t jam_zygote_prepare_reexec_fd(void) {
     return JAM_ZYGOTE_INHERITED_FD;
 }
 
-static void close_fds_except(int keep_fd) {
+static void close_fds_except2(int keep_fd1, int keep_fd2) {
     long max_fd = sysconf(_SC_OPEN_MAX);
     if (max_fd < 256 || max_fd > 4096) {
         max_fd = 1024;
     }
     for (int fd = 3; fd < (int)max_fd; fd++) {
-        if (fd != keep_fd) {
+        if (fd != keep_fd1 && fd != keep_fd2) {
             close(fd);
         }
     }
+}
+
+static void close_fds_except(int keep_fd) {
+    close_fds_except2(keep_fd, -1);
 }
 
 int32_t jam_zygote_start_or_child(
@@ -271,11 +275,15 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
 int32_t jam_zygote_recv_spawn_req(
     int32_t ctrl_fd,
     int32_t *out_ipc_fd, size_t out_ipc_cap,
+    int32_t *out_artifact_fd, size_t out_artifact_cap,
     uint8_t *out_path, size_t out_path_cap
 ) {
-    if (!out_ipc_fd || out_ipc_cap < 1u || !out_path || out_path_cap < JAM_SPAWN_PATH_MAX) {
+    if (!out_ipc_fd || out_ipc_cap < 1u || !out_artifact_fd || out_artifact_cap < 1u
+        || !out_path || out_path_cap < JAM_SPAWN_PATH_MAX) {
         return -1;
     }
+    *out_ipc_fd = -1;
+    *out_artifact_fd = -1;
     struct pollfd pfd;
     pfd.fd = ctrl_fd;
     pfd.events = POLLIN;
@@ -293,15 +301,17 @@ int32_t jam_zygote_recv_spawn_req(
     }
     memset(out_path, 0, JAM_SPAWN_PATH_MAX);
     int worker_ipc_fd = -1;
-    if (jam_os_recv_fd(ctrl_fd, &worker_ipc_fd, out_path, JAM_SPAWN_PATH_MAX) != 0) {
+    int artifact_fd = -1;
+    if (jam_os_recv_fds(ctrl_fd, &worker_ipc_fd, &artifact_fd, out_path, JAM_SPAWN_PATH_MAX) != 0) {
         return -4;
     }
     out_path[JAM_SPAWN_PATH_MAX - 1u] = '\0';
     *out_ipc_fd = (int32_t)worker_ipc_fd;
+    *out_artifact_fd = (int32_t)artifact_fd;
     return (int32_t)strlen((const char *)out_path);
 }
 
-int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd) {
+int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t artifact_fd) {
     pid_t zygote_pid = getpid();
     pid_t child = fork();
     if (child == 0) {
@@ -314,13 +324,16 @@ int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd) {
 #else
         (void)zygote_pid;
 #endif
-        close_fds_except(worker_ipc_fd);
+        close_fds_except2(worker_ipc_fd, artifact_fd);
         return 0;
     }
     if (child > 0) {
         (void)setpgid(child, child);
     }
     close(worker_ipc_fd);
+    if (artifact_fd >= 0) {
+        close(artifact_fd);
+    }
     int32_t pid_reply = (int32_t)child;
     if (jam_os_write_all_blocking(ctrl_fd, &pid_reply, sizeof(pid_reply)) != 0) {
         return -1;
@@ -372,20 +385,44 @@ static void rt_release_arena(JamWorkerRt *rt, JamArena *a) {
 
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
+    int32_t artifact_fd,
     const uint8_t *so_path, size_t so_path_len,
     int32_t zygote_has_ns
 ) {
     if (!so_path || so_path_len == 0 || so_path_len >= JAM_SPAWN_PATH_MAX) {
+        if (artifact_fd >= 0) close(artifact_fd);
         return NULL;
     }
     char path_cstr[JAM_SPAWN_PATH_MAX];
     memcpy(path_cstr, so_path, so_path_len);
     path_cstr[so_path_len] = '\0';
 
-    void *handle = dlopen(path_cstr, RTLD_NOW | RTLD_LOCAL);
+    void *handle = NULL;
+#if defined(__linux__)
+    if (artifact_fd >= 0) {
+        /* Temporarily restore dumpable so /proc/self/fd/<fd> is accessible even under
+         * non-root PR_SET_DUMPABLE=0, then immediately re-lock before running any user code. */
+        (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+        char fd_path[64];
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", (int)artifact_fd);
+        handle = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
+        (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+        close(artifact_fd);
+        if (!handle) {
+            fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", fd_path, dlerror());
+            return NULL;
+        }
+    }
+#endif
     if (!handle) {
-        fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", path_cstr, dlerror());
-        return NULL;
+        if (artifact_fd >= 0) {
+            close(artifact_fd);
+        }
+        handle = dlopen(path_cstr, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", path_cstr, dlerror());
+            return NULL;
+        }
     }
     const JamWorkerDescriptor *desc = (const JamWorkerDescriptor *)dlsym(handle, "jam_worker_descriptor");
     if (!desc || desc->abi_version != JAM_AOT_ABI_VERSION || !desc->fetch_fn) {
@@ -609,6 +646,14 @@ int32_t jam_worker_slot_exec_sync(
         if (fn) fn(frame, tag, lo, hi);
         steps++;
     }
+    if (sc->ctx.has_pending && !sc->ctx.has_exception && !sc->ctx.is_timeout
+        && g_worker_interrupt_flag == 0) {
+        static const char kStepCap[] = "JamRuntimeError: async coroutine exceeded synchronous resume step limit";
+        sc->ctx.has_pending = 0;
+        sc->ctx.pending_frame = NULL;
+        sc->ctx.pending_fn = NULL;
+        rt->api->throw_error(&sc->ctx, (const uint8_t *)kStepCap, sizeof(kStepCap) - 1u);
+    }
 
     *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
     if (rt->qjs_ctx) {
@@ -751,9 +796,10 @@ int32_t jam_worker_qjs_has_due_timer(
     return jam_qjs_has_due_timer(rt->qjs_ctx, now_ns, out_sid);
 }
 
-int32_t jam_worker_qjs_run_due_timer(
+static int32_t run_qjs_step(
     JamWorkerRt *rt,
     int32_t slot_idx,
+    int is_timer,
     uint64_t now_ns,
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
@@ -761,9 +807,7 @@ int32_t jam_worker_qjs_run_due_timer(
     uint32_t default_cpu_ms,
     uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 ) {
-    if (!rt || !rt->qjs_ctx || !out_cpu_used_ns || out_cpu_cap < 1u) {
-        return 0;
-    }
+    if (!rt || !rt->qjs_ctx || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
     if (slot_idx >= 0 && (uint32_t)slot_idx < JAM_IPC_MAX_CONCURRENT_STREAMS) {
         JamWorkerSlotC *sc = &rt->slots[slot_idx];
         uint64_t cpu_start_ns = 0;
@@ -771,62 +815,43 @@ int32_t jam_worker_qjs_run_due_timer(
             *out_cpu_used_ns = cpu_used_ns;
             return 1;
         }
-        jam_qjs_run_next_due_timer(rt->qjs_ctx, now_ns, &sc->ctx);
+        if (is_timer) jam_qjs_run_next_due_timer(rt->qjs_ctx, now_ns, &sc->ctx);
+        else jam_qjs_pump_pending_jobs(rt->qjs_ctx, &sc->ctx);
         *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
         if (g_worker_interrupt_flag != 0 || sc->ctx.is_timeout) return 1;
-        if (sc->ctx.has_exception) return 2;
-        return 0;
+        return sc->ctx.has_exception ? 2 : 0;
     }
     JamRequestCtx orphan_ctx;
     memset(&orphan_ctx, 0, sizeof(orphan_ctx));
     orphan_ctx.api = rt->api;
     orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
     g_worker_interrupt_flag = 0;
-    arm_itimer_ms(1, default_cpu_ms > 0 ? default_cpu_ms : 250u);
-    jam_qjs_run_next_due_timer(rt->qjs_ctx, now_ns, &orphan_ctx);
+    arm_itimer_ms(1, default_cpu_ms > 0 ? default_cpu_ms : (is_timer ? 250u : 100u));
+    if (is_timer) jam_qjs_run_next_due_timer(rt->qjs_ctx, now_ns, &orphan_ctx);
+    else jam_qjs_pump_pending_jobs(rt->qjs_ctx, &orphan_ctx);
     arm_itimer_ms(1, 0);
+    int32_t rc = (!is_timer && (g_worker_interrupt_flag != 0 || jam_qjs_has_pending_jobs(rt->qjs_ctx))) ? 4 : 0;
     g_worker_interrupt_flag = 0;
     *out_cpu_used_ns = cpu_used_ns;
-    return 0;
+    return rc;
+}
+
+int32_t jam_worker_qjs_run_due_timer(
+    JamWorkerRt *rt, int32_t slot_idx, uint64_t now_ns,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms, uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+) {
+    return run_qjs_step(rt, slot_idx, 1, now_ns, cpu_budget_ms, cpu_used_ns,
+                        wall_deadline_ns, default_cpu_ms, out_cpu_used_ns, out_cpu_cap);
 }
 
 int32_t jam_worker_qjs_pump_jobs(
-    JamWorkerRt *rt,
-    int32_t slot_idx,
-    uint32_t cpu_budget_ms,
-    uint64_t cpu_used_ns,
-    uint64_t wall_deadline_ns,
-    uint32_t default_cpu_ms,
-    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+    JamWorkerRt *rt, int32_t slot_idx,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms, uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 ) {
-    if (!rt || !rt->qjs_ctx || !out_cpu_used_ns || out_cpu_cap < 1u) {
-        return 0;
-    }
-    if (slot_idx >= 0 && (uint32_t)slot_idx < JAM_IPC_MAX_CONCURRENT_STREAMS) {
-        JamWorkerSlotC *sc = &rt->slots[slot_idx];
-        uint64_t cpu_start_ns = 0;
-        if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &cpu_start_ns) != 0) {
-            *out_cpu_used_ns = cpu_used_ns;
-            return 1;
-        }
-        jam_qjs_pump_pending_jobs(rt->qjs_ctx, &sc->ctx);
-        *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
-        if (g_worker_interrupt_flag != 0 || sc->ctx.is_timeout) return 1;
-        if (sc->ctx.has_exception) return 2;
-        return 0;
-    }
-    JamRequestCtx orphan_ctx;
-    memset(&orphan_ctx, 0, sizeof(orphan_ctx));
-    orphan_ctx.api = rt->api;
-    orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
-    g_worker_interrupt_flag = 0;
-    arm_itimer_ms(1, default_cpu_ms > 0 ? default_cpu_ms : 100u);
-    jam_qjs_pump_pending_jobs(rt->qjs_ctx, &orphan_ctx);
-    arm_itimer_ms(1, 0);
-    int poisoned = (g_worker_interrupt_flag != 0 || jam_qjs_has_pending_jobs(rt->qjs_ctx)) ? 4 : 0;
-    g_worker_interrupt_flag = 0;
-    *out_cpu_used_ns = cpu_used_ns;
-    return poisoned;
+    return run_qjs_step(rt, slot_idx, 0, 0, cpu_budget_ms, cpu_used_ns,
+                        wall_deadline_ns, default_cpu_ms, out_cpu_used_ns, out_cpu_cap);
 }
 
 int32_t jam_worker_qjs_poll_settled(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id) {

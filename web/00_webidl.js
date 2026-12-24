@@ -43,32 +43,6 @@
   const _SymbolIterator = Symbol.iterator;
   const _SymbolToStringTag = Symbol.toStringTag;
 
-  // ---- Native Blood Web Standards opcodes & status codes ----
-  const OP_URL_PARSE = 1;
-  const OP_URL_SET = 2;
-  const OP_URL_CAN_PARSE = 3;
-  const OP_URLSP_PARSE = 4;
-  const OP_URLSP_SERIALIZE = 5;
-  const OP_URLSP_SORT = 6;
-  const OP_TEXT_ENCODE = 10;
-  const OP_TEXT_ENCODE_INTO = 11;
-  const OP_TEXT_DECODER_INIT = 12;
-  const OP_TEXT_DECODE = 13;
-  const OP_BTOA = 14;
-  const OP_ATOB = 15;
-  const OP_BUF_ENCODE = 21;
-  const OP_BUF_DECODE = 22;
-
-  const RC_OK = 0;
-  const RC_BUF_TOO_SMALL = -2;
-  const RC_TYPE_ERROR = -3;
-  const RC_RANGE_ERROR = -4;
-  const RC_INVALID_CHAR = -5;
-  const RC_SYNTAX_ERROR = -6;
-  const RC_NOT_SUPPORTED = -7;
-  const RC_OPERATION = -8;
-  const RC_DATA_ERROR = -9;
-
   // ---- Tamper-proof internal slot / brand-check helper ----
   function makeBrand(ifaceName) {
     const wm = new _WeakMap();

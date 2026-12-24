@@ -10,12 +10,13 @@ extern "C" {
 
 /* Stateless POSIX/OS syscall wrappers for Blood host & runtime modules. */
 uint64_t jam_now_ns(void);
+int64_t jam_os_epoch_ms(void);
+int32_t jam_os_fill_random(uint8_t *buf, size_t len);
 
 int32_t jam_os_tcp_listen(uint16_t port);
 int32_t jam_os_tcp_accept(int32_t listen_fd);
 int32_t jam_os_fd_read(int32_t fd, uint8_t *buf, size_t cap);
 int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len);
-int32_t jam_os_fd_write_all(int32_t fd, const uint8_t *buf, size_t len, int32_t timeout_ms);
 void jam_os_fd_set_nonblocking(int32_t fd);
 void jam_os_fd_close(int32_t fd);
 int32_t jam_os_poll(
@@ -26,8 +27,14 @@ int32_t jam_os_poll(
 );
 
 int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len);
-int32_t jam_os_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *data, size_t data_len);
-int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len);
+int32_t jam_os_send_fd2(
+    int32_t sock_fd,
+    int32_t fd1,
+    int32_t fd2,
+    const uint8_t *data,
+    size_t data_len
+);
+int jam_os_recv_fds(int sock_fd, int *out_fd1, int *out_fd2, void *data, size_t data_len);
 int jam_os_write_all_blocking(int fd, const void *buf, size_t len);
 
 int32_t jam_os_pid_is_alive(int32_t pid);

@@ -19,12 +19,53 @@
 
 #if defined(__APPLE__)
 #include <libproc.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
 #endif
 
 uint64_t jam_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+int64_t jam_os_epoch_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000ll + (int64_t)(ts.tv_nsec / 1000000l);
+}
+
+int32_t jam_os_fill_random(uint8_t *buf, size_t len) {
+    if (!buf && len > 0) {
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+#if defined(__APPLE__)
+    arc4random_buf(buf, len);
+    return 0;
+#elif defined(__linux__)
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = syscall(SYS_getrandom, buf + off, len - off, 0u);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -2;
+        }
+        if (n == 0) {
+            return -2;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+#else
+    (void)buf;
+    (void)len;
+    return -3;
+#endif
 }
 
 static void set_fd_cloexec(int fd) {
@@ -129,53 +170,6 @@ int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len) {
     return (int32_t)n;
 }
 
-int32_t jam_os_fd_write_all(int32_t fd, const uint8_t *buf, size_t len, int32_t timeout_ms) {
-    if (fd < 0 || (!buf && len > 0)) {
-        return -1;
-    }
-    uint64_t deadline_ns = (timeout_ms > 0)
-        ? (jam_now_ns() + (uint64_t)timeout_ms * 1000000ull)
-        : 0ull;
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = write(fd, buf + sent, len - sent);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                int32_t wait_ms = timeout_ms;
-                if (deadline_ns > 0) {
-                    uint64_t now = jam_now_ns();
-                    if (now >= deadline_ns) {
-                        return -1;
-                    }
-                    uint64_t rem_ms = (deadline_ns - now + 999999ull) / 1000000ull;
-                    wait_ms = rem_ms > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)rem_ms;
-                }
-                struct pollfd pfd;
-                pfd.fd = fd;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                int prc = poll(&pfd, 1, wait_ms);
-                if (prc < 0 && errno == EINTR) {
-                    continue;
-                }
-                if (prc <= 0) {
-                    return -1;
-                }
-                continue;
-            }
-            return -1;
-        }
-        if (n == 0) {
-            return -1;
-        }
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
 void jam_os_fd_close(int32_t fd) {
     if (fd >= 0) {
         close(fd);
@@ -226,8 +220,14 @@ int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len) {
     return 0;
 }
 
-int32_t jam_os_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *data, size_t data_len) {
-    if (sock_fd < 0 || fd_to_send < 0 || (!data && data_len > 0)) {
+int32_t jam_os_send_fd2(
+    int32_t sock_fd,
+    int32_t fd1,
+    int32_t fd2,
+    const uint8_t *data,
+    size_t data_len
+) {
+    if (sock_fd < 0 || fd1 < 0 || (!data && data_len > 0)) {
         return -1;
     }
     struct msghdr msg;
@@ -238,20 +238,21 @@ int32_t jam_os_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *data,
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
 
+    int send_fds[2] = { (int)fd1, (int)fd2 };
+    size_t payload_sz = (fd2 >= 0) ? sizeof(send_fds) : sizeof(int);
     union {
-        char buf[CMSG_SPACE(sizeof(int))];
+        char buf[CMSG_SPACE(sizeof(int) * 2u)];
         struct cmsghdr align;
     } u;
     memset(&u, 0, sizeof(u));
     msg.msg_control = u.buf;
-    msg.msg_controllen = sizeof(u.buf);
+    msg.msg_controllen = (socklen_t)CMSG_SPACE(payload_sz);
 
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SOL_SOCKET;
     cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-    int fd_int = (int)fd_to_send;
-    memcpy(CMSG_DATA(cmsg), &fd_int, sizeof(int));
+    cmsg->cmsg_len = (socklen_t)CMSG_LEN(payload_sz);
+    memcpy(CMSG_DATA(cmsg), send_fds, payload_sz);
 
     for (;;) {
         ssize_t n = sendmsg(sock_fd, &msg, 0);
@@ -262,9 +263,13 @@ int32_t jam_os_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *data,
     }
 }
 
-int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
-    if (sock_fd < 0 || !out_fd || !data || data_len == 0) {
+int jam_os_recv_fds(int sock_fd, int *out_fd1, int *out_fd2, void *data, size_t data_len) {
+    if (sock_fd < 0 || !out_fd1 || !data || data_len == 0) {
         return -1;
+    }
+    *out_fd1 = -1;
+    if (out_fd2) {
+        *out_fd2 = -1;
     }
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
@@ -275,7 +280,7 @@ int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
     msg.msg_iovlen = 1;
 
     union {
-        char buf[CMSG_SPACE(sizeof(int))];
+        char buf[CMSG_SPACE(sizeof(int) * 2u)];
         struct cmsghdr align;
     } u;
     memset(&u, 0, sizeof(u));
@@ -291,10 +296,7 @@ int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
         if (n < 0 && errno == EINTR) {
             continue;
         }
-        if (n <= 0) {
-            return -1;
-        }
-        if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+        if (n <= 0 || (msg.msg_flags & MSG_CTRUNC) != 0) {
             return -1;
         }
         struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
@@ -302,12 +304,19 @@ int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
             cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
             return -1;
         }
-        int fd = -1;
-        memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
-        if (fd < 0) {
+        int fd1 = -1;
+        int fd2 = -1;
+        memcpy(&fd1, CMSG_DATA(cmsg), sizeof(int));
+        if (fd1 < 0) {
             return -1;
         }
-        set_fd_cloexec(fd);
+        set_fd_cloexec(fd1);
+        if (cmsg->cmsg_len >= CMSG_LEN(sizeof(int) * 2u)) {
+            memcpy(&fd2, CMSG_DATA(cmsg) + sizeof(int), sizeof(int));
+            if (fd2 >= 0) {
+                set_fd_cloexec(fd2);
+            }
+        }
         size_t got = (size_t)n;
         uint8_t *p = (uint8_t *)data;
         while (got < data_len) {
@@ -316,12 +325,18 @@ int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
                 continue;
             }
             if (r <= 0) {
-                close(fd);
+                close(fd1);
+                if (fd2 >= 0) close(fd2);
                 return -1;
             }
             got += (size_t)r;
         }
-        *out_fd = fd;
+        *out_fd1 = fd1;
+        if (out_fd2) {
+            *out_fd2 = fd2;
+        } else if (fd2 >= 0) {
+            close(fd2);
+        }
         return 0;
     }
 }
@@ -409,10 +424,31 @@ uint64_t jam_os_pid_rss_bytes(int32_t pid) {
 #endif
 }
 
-uint64_t jam_os_pid_footprint_bytes(int32_t pid) {
-    if (pid <= 0) {
-        return 0;
+#if defined(__linux__)
+static uint64_t read_proc_kb(int32_t pid, const char *file, const char *prefix) {
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/%d/%s", (int)pid, file);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t plen = strlen(prefix);
+    uint64_t kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, prefix, plen) == 0) {
+            char *endp = NULL;
+            unsigned long long v = strtoull(line + plen, &endp, 10);
+            if (endp && endp != line + plen) {
+                kb = (uint64_t)v;
+                break;
+            }
+        }
     }
+    fclose(f);
+    return kb * 1024ull;
+}
+#endif
+
+uint64_t jam_os_pid_footprint_bytes(int32_t pid) {
+    if (pid <= 0) return 0;
 #if defined(__APPLE__)
     struct rusage_info_v4 ri;
     memset(&ri, 0, sizeof(ri));
@@ -421,84 +457,39 @@ uint64_t jam_os_pid_footprint_bytes(int32_t pid) {
     }
     return jam_os_pid_rss_bytes(pid);
 #elif defined(__linux__)
-    char path[64];
-    char line[256];
-    snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", (int)pid);
-    FILE *f = fopen(path, "r");
-    if (f) {
-        uint64_t pss_kb = 0;
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "Pss:", 4) == 0) {
-                char *endp = NULL;
-                unsigned long long kb = strtoull(line + 4, &endp, 10);
-                if (endp && endp != line + 4) {
-                    pss_kb = (uint64_t)kb;
-                    break;
-                }
-            }
-        }
-        fclose(f);
-        if (pss_kb > 0) {
-            return pss_kb * 1024ull;
-        }
-    }
-    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-    f = fopen(path, "r");
-    if (f) {
-        uint64_t anon_kb = 0;
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "RssAnon:", 8) == 0) {
-                char *endp = NULL;
-                unsigned long long kb = strtoull(line + 8, &endp, 10);
-                if (endp && endp != line + 8) {
-                    anon_kb = (uint64_t)kb;
-                    break;
-                }
-            }
-        }
-        fclose(f);
-        if (anon_kb > 0) {
-            return anon_kb * 1024ull;
-        }
-    }
-    return jam_os_pid_rss_bytes(pid);
+    uint64_t pss = read_proc_kb(pid, "smaps_rollup", "Pss:");
+    if (pss > 0) return pss;
+    uint64_t anon = read_proc_kb(pid, "status", "RssAnon:");
+    return anon > 0 ? anon : jam_os_pid_rss_bytes(pid);
 #else
     return jam_os_pid_rss_bytes(pid);
 #endif
 }
 
-int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {
+static int copy_cpath(const uint8_t *path, size_t path_len, char out[512]) {
     if (!path || path_len == 0 || path_len >= 512u || memchr(path, '\0', path_len) != NULL) {
         return -1;
     }
+    memcpy(out, path, path_len);
+    out[path_len] = '\0';
+    return 0;
+}
+
+int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {
     char cpath[512];
-    memcpy(cpath, path, path_len);
-    cpath[path_len] = '\0';
+    if (copy_cpath(path, path_len, cpath) != 0) return -1;
     FILE *f = fopen(cpath, "rb");
-    if (!f) {
-        return -1;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return -1;
-    }
-    long sz = ftell(f);
+    if (!f) return -1;
+    long sz = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
     fclose(f);
     return sz >= 0 ? (int64_t)sz : -1;
 }
 
 int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap) {
-    if (!path || path_len == 0 || path_len >= 512u ||
-        memchr(path, '\0', path_len) != NULL || (!out_buf && out_cap > 0)) {
-        return -1;
-    }
     char cpath[512];
-    memcpy(cpath, path, path_len);
-    cpath[path_len] = '\0';
+    if (copy_cpath(path, path_len, cpath) != 0 || (!out_buf && out_cap > 0)) return -1;
     FILE *f = fopen(cpath, "rb");
-    if (!f) {
-        return -1;
-    }
+    if (!f) return -1;
     size_t got = out_cap > 0 ? fread(out_buf, 1, out_cap, f) : 0;
     int err = ferror(f);
     fclose(f);
@@ -506,13 +497,10 @@ int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf,
 }
 
 void jam_os_unlink(const uint8_t *path, size_t path_len) {
-    if (!path || path_len == 0 || path_len >= 512u || memchr(path, '\0', path_len) != NULL) {
-        return;
-    }
     char cstr[512];
-    memcpy(cstr, path, path_len);
-    cstr[path_len] = '\0';
-    unlink(cstr);
+    if (copy_cpath(path, path_len, cstr) == 0) {
+        unlink(cstr);
+    }
 }
 
 int32_t jam_os_compile_ll_rlimit(

@@ -70,6 +70,7 @@ enum JamBufEncoding {
 };
 
 typedef int32_t (*JamWebDispatchFn)(
+    uint32_t stream_id,
     uint32_t op,
     const uint8_t *in_ptr,
     size_t in_len,
@@ -85,6 +86,7 @@ int32_t jam_web_is_registered(void);
 
 /* Low-level call into native Blood dispatcher. */
 int32_t jam_web_call(
+    uint32_t stream_id,
     uint32_t op,
     const uint8_t *in_ptr,
     size_t in_len,
@@ -93,17 +95,9 @@ int32_t jam_web_call(
     size_t *out_len
 );
 
-/* Auto-growing malloc wrapper (caller must free(*out_ptr)). */
-int32_t jam_web_call_alloc(
-    uint32_t op,
-    const uint8_t *in_ptr,
-    size_t in_len,
-    uint8_t **out_ptr,
-    size_t *out_len
-);
-
 /* Tier-2 arena-backed wrapper (zero manual frees, used by JamHostApi pure-AOT workers). */
 int32_t jam_web_call_arena(
+    uint32_t stream_id,
     JamArena *arena,
     uint32_t op,
     const uint8_t *in_ptr,

@@ -35,11 +35,11 @@ lint: check-c
 
 test: check .cache/wpt/resources/testharness.js
 	$(BLOOD) lint jam jam_wpt
-	$(BLOOD) test jam
+	$(BLOOD) test jam jam_wpt
 
 test-san: check .cache/wpt/resources/testharness.js
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam jam_wpt --asan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam jam_wpt --ubsan
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam

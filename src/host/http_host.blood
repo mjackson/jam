@@ -184,6 +184,10 @@ priv struct HttpClientSlot {
     in_flight_method: str = ""
     in_flight_ka: bool = true
     stream_deadline_ns: u64 = 0
+    req_send_window: i64 = 0
+    req_body_pending: Vec<u8> = []
+    req_body_off: u64 = 0
+    req_body_done: bool = true
     res_head_seen: bool = false
     res_status: i32 = 200
     res_ct: str = "text/plain; charset=utf-8"
@@ -195,10 +199,8 @@ priv struct HttpMuxServer {
     srv_fd: i32
     worker: WorkerHandle
     clients: Vec<HttpClientSlot> = []
-    ipc_rx: Vec<u8> = []
-    ipc_rx_off: u64 = 0
-    ipc_tx: Vec<u8> = []
-    ipc_tx_off: u64 = 0
+    ipc_rx: IpcByteQueue
+    ipc_tx: IpcByteQueue
     next_stream_id: u32 = 1
     served: u32 = 0
     max_requests: u32 = 0
@@ -551,8 +553,8 @@ priv fn http_mux_new(srv_fd: i32, worker: WorkerHandle, max_requests: u32) -> Ht
         srv_fd,
         worker,
         clients: Vec.with_capacity(HTTP_MAX_CLIENTS),
-        ipc_rx: Vec.with_capacity(8192),
-        ipc_tx: Vec.with_capacity(8192),
+        ipc_rx: iq_with_capacity(8192),
+        ipc_tx: iq_with_capacity(8192),
         next_stream_id: 1,
         served: 0,
         max_requests,
@@ -578,34 +580,13 @@ priv fn http_mux_queue_ipc_frame(
     flags: u16,
     payload: [u8],
 ) {
-    ipc_push_u32(mut mux.ipc_tx, stream_id)
-    ipc_push_u16(mut mux.ipc_tx, opcode)
-    ipc_push_u16(mut mux.ipc_tx, flags)
-    ipc_push_u32(mut mux.ipc_tx, payload.len().to_u32())
-    for i in 0..payload.len() {
-        mux.ipc_tx.push(payload[i])
-    }
+    let _ = iq_queue_frame(mut mux.ipc_tx, stream_id, opcode, flags, payload, 0)
 }
 
 priv fn http_mux_flush_ipc_tx(mut mux: HttpMuxServer) -> bool needs { JamRuntimeApi } {
-    while mux.ipc_tx_off < mux.ipc_tx.len() {
-        let slice = mux.ipc_tx[mux.ipc_tx_off..mux.ipc_tx.len()]
-        let n = JamRuntimeApi.fd_write_some(mux.worker.ipc_fd, slice)
-        if n == -2 {
-            break
-        }
-        if n <= 0 {
-            mux.worker_dead = true
-            return false
-        }
-        mux.ipc_tx_off += n.to_u64()
-    }
-    if mux.ipc_tx_off >= mux.ipc_tx.len() {
-        mux.ipc_tx.clear()
-        mux.ipc_tx_off = 0
-    } else if mux.ipc_tx_off >= 4096 {
-        shift_buffer_front(mut mux.ipc_tx, mux.ipc_tx_off)
-        mux.ipc_tx_off = 0
+    if !iq_flush_nonblocking(mux.worker.ipc_fd, mut mux.ipc_tx) {
+        mux.worker_dead = true
+        return false
     }
     true
 }
@@ -617,6 +598,10 @@ priv fn http_mux_queue_client_error(mut client: HttpClientSlot, raw_http: str) {
         client.tx_buf.push(eb[i])
     }
     client.in_flight_stream = 0
+    client.req_send_window = 0
+    client.req_body_pending.clear()
+    client.req_body_off = 0
+    client.req_body_done = true
     client.close_after_tx = true
 }
 
@@ -647,6 +632,54 @@ priv fn http_mux_flush_client_tx(mut client: HttpClientSlot, now_ns: u64) -> boo
         }
     }
     true
+}
+
+priv fn http_mux_pump_req_body(mut mux: HttpMuxServer, cidx: u64) {
+    let init_win = if mux.worker.initial_window_bytes > 0 {
+        mux.worker.initial_window_bytes.to_u64()
+    } else {
+        IPC_DEFAULT_WINDOW_BYTES.to_u64()
+    }
+    let chunk_cap = init_win / 2
+    if chunk_cap == 0 { chunk_cap = 1 }
+    if chunk_cap > 32768 { chunk_cap = 32768 }
+
+    while !mux.clients[cidx].req_body_done && mux.clients[cidx].in_flight_stream != 0 {
+        let sid = mux.clients[cidx].in_flight_stream
+        let total = mux.clients[cidx].req_body_pending.len()
+        let off = mux.clients[cidx].req_body_off
+        if off >= total {
+            let empty: Vec<u8> = []
+            http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
+            mux.clients[cidx].req_body_pending.clear()
+            mux.clients[cidx].req_body_off = 0
+            mux.clients[cidx].req_body_done = true
+            return
+        }
+        if mux.clients[cidx].req_send_window <= 0 {
+            return
+        }
+        let rem = total - off
+        let avail_win = mux.clients[cidx].req_send_window.to_u64()
+        let take = rem
+        if take > avail_win { take = avail_win }
+        if take > chunk_cap { take = chunk_cap }
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        for i in 0..take {
+            chunk.push(mux.clients[cidx].req_body_pending[off + i])
+        }
+        http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_BODY, 0, chunk)
+        mux.clients[cidx].req_body_off = off + take
+        mux.clients[cidx].req_send_window -= take.to_i64()
+        if mux.clients[cidx].req_body_off >= total {
+            let empty: Vec<u8> = []
+            http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
+            mux.clients[cidx].req_body_pending.clear()
+            mux.clients[cidx].req_body_off = 0
+            mux.clients[cidx].req_body_done = true
+            return
+        }
+    }
 }
 
 priv fn http_mux_dispatch_request(
@@ -680,18 +713,6 @@ priv fn http_mux_dispatch_request(
     ipc_push_u32(mut head, HTTP_DEFAULT_WALL_MS)
     http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_HEAD, flags, head)
 
-    if !bb.is_empty() {
-        let off: u64 = 0
-        while off < bb.len() {
-            let rem = bb.len() - off
-            let chunk = if rem > 32768 { 32768 } else { rem }
-            http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_BODY, 0, bb[off..off + chunk])
-            off += chunk
-        }
-        let empty: Vec<u8> = []
-        http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
-    }
-
     let _ = http_conn_sm_on_request_dispatched(mut mux.clients[cidx].sm)
     mux.clients[cidx].in_flight_stream = sid
     mux.clients[cidx].in_flight_method = req.method.clone()
@@ -701,6 +722,26 @@ priv fn http_mux_dispatch_request(
     mux.clients[cidx].res_status = 200
     mux.clients[cidx].res_ct = "text/plain; charset=utf-8"
     mux.clients[cidx].res_body.clear()
+    mux.clients[cidx].req_body_pending.clear()
+    mux.clients[cidx].req_body_off = 0
+
+    if !bb.is_empty() {
+        let init_win = if mux.worker.initial_window_bytes > 0 {
+            mux.worker.initial_window_bytes
+        } else {
+            IPC_DEFAULT_WINDOW_BYTES
+        }
+        mux.clients[cidx].req_send_window = init_win.to_i64()
+        let pending: Vec<u8> = Vec.with_capacity(bb.len())
+        for i in 0..bb.len() { pending.push(bb[i]) }
+        mux.clients[cidx].req_body_pending = move pending
+        mux.clients[cidx].req_body_done = false
+        http_mux_pump_req_body(mut mux, cidx)
+    } else {
+        mux.clients[cidx].req_send_window = 0
+        mux.clients[cidx].req_body_done = true
+    }
+
     shift_buffer_front(mut mux.clients[cidx].rx_buf, req.consumed)
 }
 
@@ -761,6 +802,10 @@ priv fn http_mux_complete_stream(mut mux: HttpMuxServer, cidx: u64, now_ns: u64)
     }
     mux.clients[cidx].in_flight_stream = 0
     mux.clients[cidx].stream_deadline_ns = 0
+    mux.clients[cidx].req_send_window = 0
+    mux.clients[cidx].req_body_pending.clear()
+    mux.clients[cidx].req_body_off = 0
+    mux.clients[cidx].req_body_done = true
     mux.clients[cidx].res_head_seen = false
     mux.clients[cidx].res_body.clear()
     mux.clients[cidx].last_activity_ns = now_ns
@@ -771,35 +816,45 @@ priv fn http_mux_complete_stream(mut mux: HttpMuxServer, cidx: u64, now_ns: u64)
 }
 
 priv fn http_mux_process_ipc_rx(mut mux: HttpMuxServer, now_ns: u64) -> bool needs { JamRuntimeApi } {
-    while mux.ipc_rx.len() - mux.ipc_rx_off >= IPC_HEADER_SIZE {
-        let base = mux.ipc_rx_off
-        let sid = ipc_u32(mux.ipc_rx, base)
-        let opcode = ipc_u16(mux.ipc_rx, base + 4)
-        let flags = ipc_u16(mux.ipc_rx, base + 6)
-        let plen_u32 = ipc_u32(mux.ipc_rx, base + 8)
+    while iq_len(mux.ipc_rx) >= IPC_HEADER_SIZE {
+        let base = mux.ipc_rx.off
+        let sid = ipc_u32(mux.ipc_rx.data, base)
+        let opcode = ipc_u16(mux.ipc_rx.data, base + 4)
+        let flags = ipc_u16(mux.ipc_rx.data, base + 6)
+        let plen_u32 = ipc_u32(mux.ipc_rx.data, base + 8)
         if plen_u32 > IPC_MAX_PAYLOAD {
             mux.worker_dead = true
             return false
         }
         let plen = plen_u32.to_u64()
-        if mux.ipc_rx.len() - base < IPC_HEADER_SIZE + plen {
+        if mux.ipc_rx.data.len() - base < IPC_HEADER_SIZE + plen {
             break
         }
         let pstart = base + IPC_HEADER_SIZE
         let pend = pstart + plen
-        mux.ipc_rx_off = pend
+        mux.ipc_rx.off = pend
 
-        if opcode == OP_RES_HEAD {
+        if opcode == OP_WINDOW_UPDATE {
+            if plen == 4 {
+                let credit = ipc_u32(mux.ipc_rx.data, pstart)
+                if credit > 0 {
+                    if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
+                        mux.clients[cidx].req_send_window += credit.to_i64()
+                        http_mux_pump_req_body(mut mux, cidx)
+                    }
+                }
+            }
+        } else if opcode == OP_RES_HEAD {
             if plen < 4 || plen > 1024 {
                 mux.worker_dead = true
                 return false
             }
             if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
-                let status = ipc_u16(mux.ipc_rx, pstart).to_i32()
-                let ct_len = ipc_u16(mux.ipc_rx, pstart + 2).to_u64()
+                let status = ipc_u16(mux.ipc_rx.data, pstart).to_i32()
+                let ct_len = ipc_u16(mux.ipc_rx.data, pstart + 2).to_u64()
                 let ct_end = if 4 + ct_len <= plen { pstart + 4 + ct_len } else { pend }
                 let ct = if ct_end > pstart + 4 {
-                    sanitize_content_type(mux.ipc_rx[pstart + 4..ct_end])
+                    sanitize_content_type(mux.ipc_rx.data[pstart + 4..ct_end])
                 } else {
                     "text/plain; charset=utf-8"
                 }
@@ -824,7 +879,7 @@ priv fn http_mux_process_ipc_rx(mut mux: HttpMuxServer, now_ns: u64) -> bool nee
                     return false
                 }
                 for j in pstart..pend {
-                    mux.clients[cidx].res_body.push(mux.ipc_rx[j])
+                    mux.clients[cidx].res_body.push(mux.ipc_rx.data[j])
                 }
                 if (flags & RES_FLAG_END_STREAM) != 0 {
                     http_mux_complete_stream(mut mux, cidx, now_ns)
@@ -855,13 +910,7 @@ priv fn http_mux_process_ipc_rx(mut mux: HttpMuxServer, now_ns: u64) -> bool nee
         }
     }
 
-    if mux.ipc_rx_off >= mux.ipc_rx.len() {
-        mux.ipc_rx.clear()
-        mux.ipc_rx_off = 0
-    } else if mux.ipc_rx_off >= 4096 {
-        shift_buffer_front(mut mux.ipc_rx, mux.ipc_rx_off)
-        mux.ipc_rx_off = 0
-    }
+    iq_maybe_compact(mut mux.ipc_rx)
     true
 }
 
@@ -889,7 +938,7 @@ priv fn http_mux_step(mut mux: HttpMuxServer, poll_ms: i32) -> bool needs { JamR
 
     // Slot 0: worker IPC socket (multiplexed non-blockingly with all clients!).
     fds.push(mux.worker.ipc_fd)
-    let ipc_ev: i16 = OS_POLLIN | (if mux.ipc_tx_off < mux.ipc_tx.len() { OS_POLLOUT } else { 0i16 })
+    let ipc_ev: i16 = OS_POLLIN | (if iq_len(mux.ipc_tx) > 0 { OS_POLLOUT } else { 0i16 })
     events.push(ipc_ev)
     revents.push(0)
 
@@ -948,7 +997,7 @@ priv fn http_mux_step(mut mux: HttpMuxServer, poll_ms: i32) -> bool needs { JamR
                 return false
             }
             let got = n.to_u64()
-            for i in 0..got { mux.ipc_rx.push(tmp[i]) }
+            for i in 0..got { mux.ipc_rx.data.push(tmp[i]) }
             if got < 8192 { break }
         }
         if !http_mux_process_ipc_rx(mut mux, now_ns) {
@@ -1058,7 +1107,7 @@ priv fn http_mux_step(mut mux: HttpMuxServer, poll_ms: i32) -> bool needs { JamR
     }
 
     // Opportunistically flush any newly enqueued IPC request/window-update frames immediately.
-    if mux.ipc_tx_off < mux.ipc_tx.len() {
+    if iq_len(mux.ipc_tx) > 0 {
         let _ = http_mux_flush_ipc_tx(mut mux)
     }
     !mux.worker_dead

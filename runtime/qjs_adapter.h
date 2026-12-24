@@ -39,6 +39,7 @@ int32_t jam_qjs_eval_utf8(
 
 /* Milestone 2: Request-scoped deterministic JSValue handle tracking & AOT bridge */
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
+uint32_t jam_qjs_get_active_stream_id(void *js_ctx);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
 void jam_qjs_release_stream_handles(JamQjsContext *ctx, uint32_t stream_id);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
@@ -94,15 +95,13 @@ int32_t jam_qjs_test_req_exc_utf8(
     size_t *out_len
 );
 
-typedef int32_t (*JamWptReadCb)(
-    const uint8_t *path,
-    size_t path_len,
-    uint8_t *out_buf,
-    size_t out_cap,
-    uint64_t *out_len,
-    size_t out_len_count
+int32_t jam_qjs_set_global_bytes(
+    JamQjsContext *ctx,
+    const uint8_t *name,
+    size_t name_len,
+    const uint8_t *data,
+    size_t data_len
 );
-int32_t jam_qjs_install_wpt_read_cb(JamQjsContext *ctx, JamWptReadCb cb);
 
 #ifdef __cplusplus
 }

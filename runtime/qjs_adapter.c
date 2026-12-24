@@ -5,14 +5,10 @@
 #include "quickjs.h"
 #include "web_qjs.h"
 
-#include <fcntl.h>
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 struct JamQjsRuntime {
     JSRuntime *rt;
@@ -118,6 +114,14 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
     if (ctx) {
         ctx->active_req = req;
     }
+}
+
+uint32_t jam_qjs_get_active_stream_id(void *js_ctx) {
+    if (!js_ctx) {
+        return 0u;
+    }
+    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque((JSContext *)js_ctx);
+    return (qctx && qctx->active_req) ? qctx->active_req->stream_id : 0u;
 }
 
 void jam_qjs_release_request_handles(JamQjsContext *ctx) {
@@ -358,7 +362,10 @@ static JSValue qjs_set_timeout(JSContext *js_ctx, JSValueConst this_val, int arg
     }
     slot->id = tid;
     slot->stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
-    slot->wake_at_ns = jam_now_ns() + (uint64_t)(delay_ms * 1000000.0);
+    uint64_t now_ns = (qctx->active_req && qctx->active_req->api && qctx->active_req->api->clock_now_ns)
+        ? qctx->active_req->api->clock_now_ns(qctx->active_req)
+        : jam_now_ns();
+    slot->wake_at_ns = now_ns + (uint64_t)(delay_ms * 1000000.0);
     slot->fn = JS_DupValue(js_ctx, argv[0]);
     slot->argc = argc > 2 ? (argc - 2) : 0;
     slot->args = NULL;
@@ -1394,79 +1401,48 @@ void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
     jam_qjs_release_stream_handles(ctx, stream_id);
 }
 
-int32_t jam_qjs_eval_f64(
-    JamQjsContext *ctx,
-    const uint8_t *code,
-    size_t code_len,
-    double *out_value
-) {
-    if (!ctx || !ctx->ctx || !code || !out_value || code_len > 64u * 1024u * 1024u) {
-        return -1;
-    }
-    char *buf = (char *)malloc(code_len + 1);
-    if (!buf) {
-        return -2;
-    }
+static int qjs_eval_global(JamQjsContext *ctx, const uint8_t *code, size_t code_len, JSValue *out_val) {
+    char *buf = (char *)malloc(code_len + 1u);
+    if (!buf) return -2;
     memcpy(buf, code, code_len);
     buf[code_len] = '\0';
-
     JS_UpdateStackTop(ctx->rt);
-    JSValue val = JS_Eval(ctx->ctx, buf, code_len, "<jam>", JS_EVAL_TYPE_GLOBAL);
+    *out_val = JS_Eval(ctx->ctx, buf, code_len, "<jam>", JS_EVAL_TYPE_GLOBAL);
     free(buf);
-    if (JS_IsException(val)) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        JS_FreeValue(ctx->ctx, exc);
-        return -3;
-    }
+    return 0;
+}
+
+int32_t jam_qjs_eval_f64(JamQjsContext *ctx, const uint8_t *code, size_t code_len, double *out_value) {
+    if (!ctx || !ctx->ctx || !code || !out_value || code_len > 64u * 1024u * 1024u) return -1;
+    JSValue val = JS_UNDEFINED;
+    if (qjs_eval_global(ctx, code, code_len, &val) != 0) return -2;
+    if (JS_IsException(val)) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -3; }
     double num = 0.0;
     int rc = JS_ToFloat64(ctx->ctx, &num, val);
     JS_FreeValue(ctx->ctx, val);
-    if (rc != 0) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        JS_FreeValue(ctx->ctx, exc);
-        return -4;
-    }
+    if (rc != 0) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -4; }
     *out_value = num;
     return 0;
 }
 
 int32_t jam_qjs_eval_utf8(
-    JamQjsContext *ctx,
-    const uint8_t *code,
-    size_t code_len,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len
+    JamQjsContext *ctx, const uint8_t *code, size_t code_len,
+    uint8_t *out_buf, size_t out_cap, size_t *out_len
 ) {
-    if (!ctx || !ctx->ctx || !code || !out_buf || !out_len || code_len > 64u * 1024u * 1024u) {
-        return -1;
-    }
-    char *buf = (char *)malloc(code_len + 1);
-    if (!buf) {
-        return -2;
-    }
-    memcpy(buf, code, code_len);
-    buf[code_len] = '\0';
-
-    JS_UpdateStackTop(ctx->rt);
-    JSValue val = JS_Eval(ctx->ctx, buf, code_len, "<jam>", JS_EVAL_TYPE_GLOBAL);
-    free(buf);
+    if (!ctx || !ctx->ctx || !code || !out_buf || !out_len || code_len > 64u * 1024u * 1024u) return -1;
+    JSValue val = JS_UNDEFINED;
+    if (qjs_eval_global(ctx, code, code_len, &val) != 0) return -2;
     if (JS_IsException(val)) {
         JSValue exc = JS_GetException(ctx->ctx);
         size_t elen = 0;
         const char *estr = JS_ToCStringLen(ctx->ctx, &elen, exc);
         if (estr) {
             size_t take = elen < out_cap ? elen : out_cap;
-            if (take > 0) {
-                memcpy(out_buf, estr, take);
-            }
+            if (take > 0) memcpy(out_buf, estr, take);
             *out_len = take;
             JS_FreeCString(ctx->ctx, estr);
         } else {
-            if (JS_HasException(ctx->ctx)) {
-                JSValue sec = JS_GetException(ctx->ctx);
-                JS_FreeValue(ctx->ctx, sec);
-            }
+            if (JS_HasException(ctx->ctx)) JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
             *out_len = 0;
         }
         JS_FreeValue(ctx->ctx, exc);
@@ -1475,16 +1451,9 @@ int32_t jam_qjs_eval_utf8(
     size_t len = 0;
     const char *str = JS_ToCStringLen(ctx->ctx, &len, val);
     JS_FreeValue(ctx->ctx, val);
-    if (!str) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        JS_FreeValue(ctx->ctx, exc);
-        return -4;
-    }
+    if (!str) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -4; }
     *out_len = len;
-    if (len > out_cap) {
-        JS_FreeCString(ctx->ctx, str);
-        return -5;
-    }
+    if (len > out_cap) { JS_FreeCString(ctx->ctx, str); return -5; }
     memcpy(out_buf, str, len);
     JS_FreeCString(ctx->ctx, str);
     return 0;
@@ -1585,96 +1554,21 @@ int32_t jam_qjs_test_req_exc_utf8(
     return 0;
 }
 
-/* ---- Stateless WPT read callback trampoline (path checks & file I/O live in Blood) ---- */
-
-static JamWptReadCb g_wpt_read_cb = NULL;
-
-static JSValue qjs_wpt_read_trampoline(
-    JSContext *ctx,
-    JSValueConst this_val,
-    int argc,
-    JSValueConst *argv
+int32_t jam_qjs_set_global_bytes(
+    JamQjsContext *ctx,
+    const uint8_t *name, size_t name_len,
+    const uint8_t *data, size_t data_len
 ) {
-    (void)this_val;
-    if (argc < 1 || !g_wpt_read_cb) {
-        return JS_NULL;
-    }
-    size_t plen = 0;
-    const char *path = JS_ToCStringLen(ctx, &plen, argv[0]);
-    if (!path) {
-        return JS_EXCEPTION;
-    }
-    uint8_t clean[512];
-    uint64_t clean_len = 0;
-    int32_t rc = g_wpt_read_cb((const uint8_t *)path, plen, clean, sizeof(clean) - 1u, &clean_len, 1u);
-    JS_FreeCString(ctx, path);
-    if (rc != 0 || clean_len == 0 || clean_len >= sizeof(clean)) {
-        return JS_NULL;
-    }
-    clean[clean_len] = '\0';
-    if (memchr(clean, '\0', (size_t)clean_len) != NULL) {
-        return JS_NULL;
-    }
-    /* Canonicalize both root and target via realpath to defeat symlinks escaping .cache/wpt/. */
-    char root_real[PATH_MAX];
-    char file_real[PATH_MAX];
-    if (!realpath(".cache/wpt", root_real) || !realpath((const char *)clean, file_real)) {
-        return JS_NULL;
-    }
-    size_t root_len = strlen(root_real);
-    if (strncmp(file_real, root_real, root_len) != 0 || file_real[root_len] != '/') {
-        return JS_NULL;
-    }
-    int fd = open(file_real, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return JS_NULL;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 16 * 1024 * 1024) {
-        close(fd);
-        return JS_NULL;
-    }
-    size_t need = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(need > 0 ? need : 1u);
-    if (!buf) {
-        close(fd);
-        return JS_ThrowOutOfMemory(ctx);
-    }
-    size_t off = 0;
-    while (off < need) {
-        ssize_t n = read(fd, buf + off, need - off);
-        if (n <= 0) {
-            free(buf);
-            close(fd);
-            return JS_NULL;
-        }
-        off += (size_t)n;
-    }
-    close(fd);
-    JSValue out = JS_NewUint8ArrayCopy(ctx, buf, need);
-    free(buf);
-    return out;
-}
-
-int32_t jam_qjs_install_wpt_read_cb(JamQjsContext *ctx, JamWptReadCb cb) {
-    if (!ctx || !ctx->ctx || !cb) {
-        return -1;
-    }
-    g_wpt_read_cb = cb;
+    if (!ctx || !ctx->ctx || !name || name_len == 0 || name_len >= 64u || (!data && data_len > 0)) return -1;
+    char cname[64];
+    memcpy(cname, name, name_len);
+    cname[name_len] = '\0';
     JS_UpdateStackTop(ctx->rt);
-    JSValue fn = JS_NewCFunction(ctx->ctx, qjs_wpt_read_trampoline, "__wptReadFileBytes", 1);
-    if (JS_IsException(fn)) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        JS_FreeValue(ctx->ctx, exc);
-        return -2;
-    }
+    JSValue arr = JS_NewUint8ArrayCopy(ctx->ctx, data ? data : (const uint8_t *)"", data_len);
+    if (JS_IsException(arr)) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -2; }
     JSValue global = JS_GetGlobalObject(ctx->ctx);
-    int set_rc = JS_SetPropertyStr(ctx->ctx, global, "__wptReadFileBytes", fn);
+    int set_rc = JS_SetPropertyStr(ctx->ctx, global, cname, arr);
     JS_FreeValue(ctx->ctx, global);
-    if (set_rc < 0) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        JS_FreeValue(ctx->ctx, exc);
-        return -3;
-    }
+    if (set_rc < 0) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -3; }
     return 0;
 }

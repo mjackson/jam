@@ -79,7 +79,18 @@ static int qjs_extract_typed_array(JSContext *ctx, JSValueConst val, const uint8
     return 1;
 }
 
-/* Native C bridge: webCall(op, inputBufferSource) -> { rc, data: Uint8Array | null } */
+static void *qjs_js_ab_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
+    (void)opaque;
+    if (size == 0) {
+        js_free_rt(rt, ptr);
+        return NULL;
+    }
+    return js_realloc_rt(rt, ptr, size);
+}
+
+/* Native C bridge: webCall(op, inputBufferSource) -> { rc, data: Uint8Array | null }
+ * Uses a 1 KiB stack fast-path (zero malloc) and exact-sized js_malloc zero-copy ownership
+ * transfer for larger payloads (enforced against QuickJS per-worker memory limits). */
 static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1) return JS_ThrowTypeError(ctx, "__jamWebCall requires op");
@@ -103,17 +114,44 @@ static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, 
         }
     }
 
-    uint8_t *out_ptr = NULL;
+    uint32_t sid = jam_qjs_get_active_stream_id(ctx);
+    uint8_t stack_buf[1024];
     size_t out_len = 0;
-    int32_t rc = jam_web_call_alloc(op, in_ptr, in_len, &out_ptr, &out_len);
-    JSValue ret = JS_NewObject(ctx);
-    if (JS_IsException(ret)) { free(out_ptr); return JS_EXCEPTION; }
-    if (JS_SetPropertyStr(ctx, ret, "rc", JS_NewInt32(ctx, rc)) < 0) {
-        free(out_ptr); JS_FreeValue(ctx, ret); return JS_EXCEPTION;
+    int32_t rc = jam_web_call(sid, op, in_ptr, in_len, stack_buf, sizeof(stack_buf), &out_len);
+    JSValue data_val = JS_NULL;
+    if (rc == JAM_WEB_OK) {
+        data_val = qjs_new_uint8array_copy(ctx, stack_buf, out_len);
+        if (JS_IsException(data_val)) return JS_EXCEPTION;
+    } else if (rc == JAM_WEB_ERR_BUF_TOO_SMALL && out_len > 0 && out_len <= 32u * 1024u * 1024u) {
+        uint8_t *buf = (uint8_t *)js_malloc(ctx, out_len);
+        if (!buf) return JS_ThrowOutOfMemory(ctx);
+        size_t written = 0;
+        rc = jam_web_call(sid, op, in_ptr, in_len, buf, out_len, &written);
+        if (rc == JAM_WEB_OK) {
+            JSValue ab = JS_NewArrayBuffer(ctx, buf, written, 0, qjs_js_ab_realloc, NULL, false);
+            if (JS_IsException(ab)) {
+                js_free(ctx, buf);
+                return JS_EXCEPTION;
+            }
+            data_val = JS_NewTypedArray(ctx, 1, &ab, JS_TYPED_ARRAY_UINT8);
+            JS_FreeValue(ctx, ab);
+            if (JS_IsException(data_val)) return JS_EXCEPTION;
+        } else {
+            js_free(ctx, buf);
+        }
     }
-    JSValue data_val = (rc == JAM_WEB_OK) ? qjs_new_uint8array_copy(ctx, out_ptr, out_len) : JS_NULL;
-    free(out_ptr);
-    if (JS_IsException(data_val) || JS_SetPropertyStr(ctx, ret, "data", data_val) < 0) {
+
+    JSValue ret = JS_NewObject(ctx);
+    if (JS_IsException(ret)) {
+        JS_FreeValue(ctx, data_val);
+        return JS_EXCEPTION;
+    }
+    if (JS_SetPropertyStr(ctx, ret, "rc", JS_NewInt32(ctx, rc)) < 0) {
+        JS_FreeValue(ctx, data_val);
+        JS_FreeValue(ctx, ret);
+        return JS_EXCEPTION;
+    }
+    if (JS_SetPropertyStr(ctx, ret, "data", data_val) < 0) {
         JS_FreeValue(ctx, ret);
         return JS_EXCEPTION;
     }

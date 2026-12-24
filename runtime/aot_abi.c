@@ -1,4 +1,5 @@
 #include "aot_abi.h"
+#include "os_shim.h"
 #include "qjs_adapter.h"
 #include "web_bridge.h"
 
@@ -429,14 +430,37 @@ static void host_throw_timeout(JamRequestCtx *ctx) {
 }
 
 static int32_t host_web_call(
-    JamArena *arena,
+    JamRequestCtx *ctx,
     uint32_t op,
     const uint8_t *in_ptr,
     uint64_t in_len,
     const uint8_t **out_ptr,
     uint64_t *out_len
 ) {
-    return jam_web_call_arena(arena, op, in_ptr, (size_t)in_len, out_ptr, out_len);
+    if (!ctx || !ctx->arena) {
+        if (out_ptr) *out_ptr = (const uint8_t *)"";
+        if (out_len) *out_len = 0;
+        return JAM_WEB_ERR_OPERATION;
+    }
+    return jam_web_call_arena(ctx->stream_id, ctx->arena, op, in_ptr, (size_t)in_len, out_ptr, out_len);
+}
+
+static uint64_t host_clock_now_ns(JamRequestCtx *ctx) {
+    (void)ctx;
+    return jam_now_ns();
+}
+
+static int64_t host_clock_epoch_ms(JamRequestCtx *ctx) {
+    (void)ctx;
+    return jam_os_epoch_ms();
+}
+
+static int32_t host_fill_random(JamRequestCtx *ctx, uint8_t *buf, uint64_t len) {
+    (void)ctx;
+    if (len > (uint64_t)SIZE_MAX) {
+        return -1;
+    }
+    return jam_os_fill_random(buf, (size_t)len);
 }
 
 static const JamHostApi g_default_host_api = {
@@ -461,6 +485,9 @@ static const JamHostApi g_default_host_api = {
     .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch,
     .throw_timeout = host_throw_timeout,
     .web_call = host_web_call,
+    .clock_now_ns = host_clock_now_ns,
+    .clock_epoch_ms = host_clock_epoch_ms,
+    .fill_random = host_fill_random,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -473,7 +500,10 @@ _Static_assert(offsetof(JamHostApi, arena_alloc) == 8u, "JamHostApi.arena_alloc 
 _Static_assert(offsetof(JamHostApi, schedule_resume) == 56u, "JamHostApi.schedule_resume offset drift");
 _Static_assert(offsetof(JamHostApi, throw_timeout) == 144u, "JamHostApi.throw_timeout offset drift");
 _Static_assert(offsetof(JamHostApi, web_call) == 152u, "JamHostApi.web_call offset drift");
-_Static_assert(sizeof(JamHostApi) == 160u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, clock_now_ns) == 160u, "JamHostApi.clock_now_ns offset drift");
+_Static_assert(offsetof(JamHostApi, clock_epoch_ms) == 168u, "JamHostApi.clock_epoch_ms offset drift");
+_Static_assert(offsetof(JamHostApi, fill_random) == 176u, "JamHostApi.fill_random offset drift");
+_Static_assert(sizeof(JamHostApi) == 184u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
@@ -481,7 +511,9 @@ _Static_assert(offsetof(JamRequestCtx, pending_frame) == 104u, "JamRequestCtx.pe
 _Static_assert(offsetof(JamRequestCtx, pending_lo) == 120u, "JamRequestCtx.pending_lo offset drift");
 _Static_assert(offsetof(JamRequestCtx, pending_tag) == 136u, "JamRequestCtx.pending_tag offset drift");
 _Static_assert(offsetof(JamRequestCtx, interrupt_flag) == 448u, "JamRequestCtx.interrupt_flag offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 472u, "JamRequestCtx size drift");
+_Static_assert(offsetof(JamRequestCtx, web_handles) == 472u, "JamRequestCtx.web_handles offset drift");
+_Static_assert(sizeof(JamRequestCtx) == 480u, "JamRequestCtx size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
-_Static_assert(sizeof(JamWorkerDescriptor) == 80u, "JamWorkerDescriptor size drift");
+_Static_assert(offsetof(JamWorkerDescriptor, artifact_hash) == 80u, "JamWorkerDescriptor.artifact_hash offset drift");
+_Static_assert(sizeof(JamWorkerDescriptor) == 112u, "JamWorkerDescriptor size drift");
