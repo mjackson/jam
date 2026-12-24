@@ -7,10 +7,19 @@ else
 BLOOD_TEST_ENV ?=
 endif
 
-.PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures lint clean
+.PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures wpt wpt-report lint clean
+
+.cache/wpt/resources/testharness.js:
+	bash scripts/setup_wpt.sh
 
 wpt-fixtures:
 	bash scripts/setup_wpt.sh
+
+wpt: build .cache/wpt/resources/testharness.js
+	./jam wpt $(WPT_ARGS)
+
+wpt-report: build .cache/wpt/resources/testharness.js
+	./jam wpt --markdown
 
 gen-web-js:
 	python3 scripts/gen_web_globals.py
@@ -27,11 +36,11 @@ check: check-c check-web-js
 lint: check-c
 	$(BLOOD) lint jam
 
-test: check
+test: check .cache/wpt/resources/testharness.js
 	$(BLOOD) lint jam
 	$(BLOOD_TEST_ENV) $(BLOOD) test jam
 
-test-san: check
+test-san: check .cache/wpt/resources/testharness.js
 	$(BLOOD_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
 	$(BLOOD_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
 
