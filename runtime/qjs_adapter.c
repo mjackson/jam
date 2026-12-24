@@ -280,7 +280,10 @@ static JSValue qjs_clear_timeout(JSContext *js_ctx, JSValueConst this_val, int a
         return JS_UNDEFINED;
     }
     uint32_t tid = 0;
-    if (JS_ToUint32(js_ctx, &tid, argv[0]) != 0 || tid == 0) {
+    if (JS_ToUint32(js_ctx, &tid, argv[0]) != 0) {
+        return JS_EXCEPTION;
+    }
+    if (tid == 0) {
         return JS_UNDEFINED;
     }
     for (size_t i = 0; i < JAM_QJS_MAX_TIMERS; i++) {
@@ -793,8 +796,21 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSValue res, int rejected) {
     if (rejected) {
         const char *msg = JS_ToCString(js_ctx, res);
+        if (!msg && JS_HasException(js_ctx)) {
+            JSValue exc = JS_GetException(js_ctx);
+            JS_FreeValue(js_ctx, exc);
+        }
         JSValue st = JS_GetPropertyStr(js_ctx, res, "stack");
+        if (JS_IsException(st)) {
+            JSValue exc = JS_GetException(js_ctx);
+            JS_FreeValue(js_ctx, exc);
+            st = JS_UNDEFINED;
+        }
         const char *st_s = JS_IsString(st) ? JS_ToCString(js_ctx, st) : NULL;
+        if (!st_s && JS_HasException(js_ctx)) {
+            JSValue exc = JS_GetException(js_ctx);
+            JS_FreeValue(js_ctx, exc);
+        }
         jam_qjs_format_merged_stack(req, msg ? msg : "Unhandled Promise rejection", st_s);
         if (st_s) {
             JS_FreeCString(js_ctx, st_s);
@@ -809,17 +825,33 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
 
     int32_t status = 200;
     JSValue st_prop = JS_GetPropertyStr(js_ctx, res, "status");
+    if (JS_IsException(st_prop)) {
+        JS_FreeValue(js_ctx, res);
+        capture_qjs_exception(req, js_ctx);
+        return -6;
+    }
     if (JS_IsNumber(st_prop)) {
-        JS_ToInt32(js_ctx, &status, st_prop);
+        (void)JS_ToInt32(js_ctx, &status, st_prop);
     }
     JS_FreeValue(js_ctx, st_prop);
 
     JSValue ct_prop = JS_GetPropertyStr(js_ctx, res, "contentType");
+    if (JS_IsException(ct_prop)) {
+        JS_FreeValue(js_ctx, res);
+        capture_qjs_exception(req, js_ctx);
+        return -6;
+    }
     const uint8_t *ct_ptr = (const uint8_t *)"application/json; charset=utf-8";
     size_t ct_len = 31;
     if (JS_IsString(ct_prop)) {
         size_t clen = 0;
         const char *cstr = JS_ToCStringLen(js_ctx, &clen, ct_prop);
+        if (!cstr && JS_HasException(js_ctx)) {
+            JS_FreeValue(js_ctx, ct_prop);
+            JS_FreeValue(js_ctx, res);
+            capture_qjs_exception(req, js_ctx);
+            return -6;
+        }
         if (cstr && clen > 0 && req->arena) {
             uint8_t *ccopy = (uint8_t *)jam_arena_alloc(req->arena, clen, 1);
             if (ccopy) {
@@ -835,9 +867,20 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
     JS_FreeValue(js_ctx, ct_prop);
 
     JSValue body_prop = JS_GetPropertyStr(js_ctx, res, "body");
+    if (JS_IsException(body_prop)) {
+        JS_FreeValue(js_ctx, res);
+        capture_qjs_exception(req, js_ctx);
+        return -6;
+    }
     JSValue body_src = JS_IsUndefined(body_prop) ? res : body_prop;
     size_t blen = 0;
     const char *bstr = JS_ToCStringLen(js_ctx, &blen, body_src);
+    if (!bstr && JS_HasException(js_ctx)) {
+        JS_FreeValue(js_ctx, body_prop);
+        JS_FreeValue(js_ctx, res);
+        capture_qjs_exception(req, js_ctx);
+        return -6;
+    }
     uint8_t *copy = NULL;
     if (bstr && blen > 0 && req->arena) {
         copy = (uint8_t *)jam_arena_alloc(req->arena, blen, 1);
@@ -976,6 +1019,13 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
 
         JSValue gen_val = JS_NewUint32(js_ctx, gen);
         JSValue then_fn = JS_GetPropertyStr(js_ctx, res, "then");
+        if (JS_IsException(then_fn)) {
+            JS_FreeValue(js_ctx, gen_val);
+            JS_FreeValue(js_ctx, res);
+            memset(pf, 0, sizeof(*pf));
+            capture_qjs_exception(req, js_ctx);
+            return -8;
+        }
         JSValue on_ok = JS_NewCFunctionData(js_ctx, qjs_fetch_on_fulfill, 1, slot_idx, 1, &gen_val);
         JSValue on_err = JS_NewCFunctionData(js_ctx, qjs_fetch_on_reject, 1, slot_idx, 1, &gen_val);
         JSValue args[2] = { on_ok, on_err };
@@ -986,6 +1036,9 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
         JS_FreeValue(js_ctx, then_fn);
         JS_FreeValue(js_ctx, res);
         if (JS_IsException(chained)) {
+            if (pf->settled) {
+                JS_FreeValue(js_ctx, pf->result);
+            }
             memset(pf, 0, sizeof(*pf));
             capture_qjs_exception(req, js_ctx);
             return -8;

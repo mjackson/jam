@@ -240,6 +240,8 @@ static int bq_reserve(JamByteQueue *q, size_t extra) {
     return 0;
 }
 
+#define JAM_IPC_MAX_TX_BYTES (8u * 1024u * 1024u)
+
 static int bq_queue_frame(
     JamByteQueue *tx,
     uint32_t stream_id,
@@ -248,7 +250,12 @@ static int bq_queue_frame(
     const void *payload,
     uint32_t len
 ) {
-    if (bq_reserve(tx, JAM_IPC_HEADER_SIZE + (size_t)len) != 0) {
+    size_t queued = tx->len - tx->off;
+    size_t frame_bytes = JAM_IPC_HEADER_SIZE + (size_t)len;
+    if (queued > JAM_IPC_MAX_TX_BYTES || frame_bytes > JAM_IPC_MAX_TX_BYTES - queued) {
+        return -1;
+    }
+    if (bq_reserve(tx, frame_bytes) != 0) {
         return -1;
     }
     uint8_t *dst = tx->data + tx->len;
@@ -259,7 +266,7 @@ static int bq_queue_frame(
     if (len > 0 && payload) {
         memcpy(dst + JAM_IPC_HEADER_SIZE, payload, len);
     }
-    tx->len += JAM_IPC_HEADER_SIZE + (size_t)len;
+    tx->len += frame_bytes;
     return 0;
 }
 
@@ -310,6 +317,8 @@ typedef struct JamWorkerLoop {
     uint32_t default_cpu_timeout_ms;
     uint32_t default_window_bytes;
     uint32_t last_js_stream_id;
+    uint32_t orphan_job_turns;
+    int poisoned_microtasks;
     int is_first_req;
     JamWorkerStream streams[JAM_IPC_MAX_CONCURRENT_STREAMS];
     JamByteQueue rx;
@@ -445,6 +454,21 @@ static void loop_begin_response(JamWorkerLoop *wl, JamWorkerStream *s) {
     /* Cancel any remaining timers/pending handles owned by this stream before sending response. */
     if (wl->qjs_ctx) {
         jam_qjs_cancel_stream(wl->qjs_ctx, s->stream_id);
+        /* If a timed-out or finished stream left runaway microtasks in QuickJS's global job queue
+         * with no other suspended stream owning them, mark worker poisoned so it recycles cleanly
+         * after flushing this response instead of spinning at 100% CPU or sabotaging future streams. */
+        if (jam_qjs_has_pending_jobs(wl->qjs_ctx)) {
+            int other_suspended = 0;
+            for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+                if (&wl->streams[i] != s && wl->streams[i].state == JAM_STREAM_SUSPENDED) {
+                    other_suspended = 1;
+                    break;
+                }
+            }
+            if (!other_suspended) {
+                wl->poisoned_microtasks = 1;
+            }
+        }
     }
 
     /* Guarantee catch-proof 408 timeout or 507 arena OOM response. */
@@ -639,6 +663,9 @@ static int loop_handle_frame(JamWorkerLoop *wl, const JamIpcHeader *hdr, const u
                 }
             }
             if (win_bytes > 0) {
+                if (win_bytes > JAM_IPC_MAX_BODY_BYTES) {
+                    win_bytes = JAM_IPC_MAX_BODY_BYTES;
+                }
                 wl->default_window_bytes = win_bytes;
             }
             (void)bq_queue_frame(&wl->tx, hdr->stream_id, JAM_OP_PONG, 0, NULL, 0);
@@ -829,7 +856,7 @@ static int loop_compute_poll_timeout_ms(const JamWorkerLoop *wl) {
         }
     }
     if (wl->qjs_ctx) {
-        if (jam_qjs_has_pending_jobs(wl->qjs_ctx)) {
+        if (!wl->poisoned_microtasks && jam_qjs_has_pending_jobs(wl->qjs_ctx)) {
             return 0;
         }
         uint64_t next_t = jam_qjs_next_timer_ns(wl->qjs_ctx);
@@ -945,17 +972,33 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         if (bq_flush_nonblocking(ipc_fd, &wl.tx) != 0) {
             break;
         }
+        if (wl.poisoned_microtasks && wl.tx.off == wl.tx.len) {
+            int any_sending = 0;
+            for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+                if (wl.streams[i].state == JAM_STREAM_SENDING_BODY) {
+                    any_sending = 1;
+                    break;
+                }
+            }
+            if (!any_sending) {
+                break;
+            }
+        }
 
+        int tx_high_water = (wl.tx.len - wl.tx.off) >= (JAM_IPC_MAX_TX_BYTES / 2u);
         int timeout_ms = loop_compute_poll_timeout_ms(&wl);
         struct pollfd pfd;
         pfd.fd = ipc_fd;
-        pfd.events = POLLIN | (wl.tx.off < wl.tx.len ? POLLOUT : 0);
+        pfd.events = (tx_high_water ? 0 : POLLIN) | (wl.tx.off < wl.tx.len ? POLLOUT : 0);
         pfd.revents = 0;
         int ready = poll(&pfd, 1, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            break;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
             break;
         }
 
@@ -1102,7 +1145,7 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
 
             /* Continue pumping any queued microtasks (e.g. >10,000 chained Promises) across turns
              * under the owning stream's CPU and wall-time budgets. */
-            if (jam_qjs_has_pending_jobs(wl.qjs_ctx)) {
+            if (!wl.poisoned_microtasks && jam_qjs_has_pending_jobs(wl.qjs_ctx)) {
                 JamWorkerStream *owner = loop_find_stream(&wl, wl.last_js_stream_id);
                 if (!owner || owner->state != JAM_STREAM_SUSPENDED) {
                     owner = NULL;
@@ -1114,6 +1157,7 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
                     }
                 }
                 if (owner) {
+                    wl.orphan_job_turns = 0;
                     uint64_t cpu_start_ns = 0;
                     if (loop_arm_stream_cpu(&wl, owner, &cpu_start_ns) != 0) {
                         jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
@@ -1132,17 +1176,27 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
                         }
                     }
                 } else {
-                    JamRequestCtx orphan_ctx;
-                    memset(&orphan_ctx, 0, sizeof(orphan_ctx));
-                    orphan_ctx.api = wl.api;
-                    orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
-                    g_worker_interrupt_flag = 0;
-                    uint32_t orphan_ms = wl.default_cpu_timeout_ms > 0 ? wl.default_cpu_timeout_ms : 250u;
-                    arm_cpu_timer_ms(orphan_ms);
-                    jam_qjs_pump_pending_jobs(wl.qjs_ctx, &orphan_ctx);
-                    disarm_cpu_timer();
-                    g_worker_interrupt_flag = 0;
+                    wl.orphan_job_turns++;
+                    if (wl.orphan_job_turns > 4u) {
+                        wl.poisoned_microtasks = 1;
+                    } else {
+                        JamRequestCtx orphan_ctx;
+                        memset(&orphan_ctx, 0, sizeof(orphan_ctx));
+                        orphan_ctx.api = wl.api;
+                        orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
+                        g_worker_interrupt_flag = 0;
+                        uint32_t orphan_ms = wl.default_cpu_timeout_ms > 0 ? wl.default_cpu_timeout_ms : 100u;
+                        arm_cpu_timer_ms(orphan_ms);
+                        jam_qjs_pump_pending_jobs(wl.qjs_ctx, &orphan_ctx);
+                        disarm_cpu_timer();
+                        if (g_worker_interrupt_flag != 0 || jam_qjs_has_pending_jobs(wl.qjs_ctx)) {
+                            wl.poisoned_microtasks = 1;
+                        }
+                        g_worker_interrupt_flag = 0;
+                    }
                 }
+            } else if (!jam_qjs_has_pending_jobs(wl.qjs_ctx)) {
+                wl.orphan_job_turns = 0;
             }
 
             /* Check whether any suspended stream's Promise settled during timer/microtask turns. */
@@ -1171,13 +1225,27 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         }
 
         /* Step D: Pump any credit-unblocked response body streams and flush tx queue immediately. */
-        for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
-            if (wl.streams[i].state == JAM_STREAM_SENDING_BODY && wl.streams[i].send_window > 0) {
-                loop_pump_stream_response_body(&wl, &wl.streams[i]);
+        if ((wl.tx.len - wl.tx.off) < (JAM_IPC_MAX_TX_BYTES / 2u)) {
+            for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+                if (wl.streams[i].state == JAM_STREAM_SENDING_BODY && wl.streams[i].send_window > 0) {
+                    loop_pump_stream_response_body(&wl, &wl.streams[i]);
+                }
             }
         }
         if (bq_flush_nonblocking(ipc_fd, &wl.tx) != 0) {
             break;
+        }
+        if (wl.poisoned_microtasks && wl.tx.off == wl.tx.len) {
+            int any_sending = 0;
+            for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+                if (wl.streams[i].state == JAM_STREAM_SENDING_BODY) {
+                    any_sending = 1;
+                    break;
+                }
+            }
+            if (!any_sending) {
+                break;
+            }
         }
     }
 
@@ -1549,7 +1617,7 @@ int32_t jam_worker_set_limits(
 }
 
 int32_t jam_worker_set_window(JamWorkerHandle *worker, uint32_t initial_window_bytes) {
-    if (!worker || worker->ipc_fd < 0 || initial_window_bytes == 0) {
+    if (!worker || worker->ipc_fd < 0 || initial_window_bytes == 0 || initial_window_bytes > JAM_IPC_MAX_BODY_BYTES) {
         return -1;
     }
     uint8_t payload[16];
@@ -1626,18 +1694,160 @@ static int wait_readable_timeout(int fd, uint32_t timeout_ms) {
     return wait_readable_until(fd, jam_now_ns() + (uint64_t)timeout_ms * 1000000ull);
 }
 
-static int discard_ipc_bytes(int fd, size_t len) {
+static int wait_writable_until(int fd, uint64_t deadline_ns) {
+    if (deadline_ns == 0) {
+        return 1;
+    }
+    for (;;) {
+        uint64_t now = jam_now_ns();
+        if (now >= deadline_ns) {
+            return 0;
+        }
+        int rem_ms = (int)((deadline_ns - now + 999999ull) / 1000000ull);
+        if (rem_ms <= 0) {
+            rem_ms = 1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int n = poll(&pfd, 1, rem_ms);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        return 1;
+    }
+}
+
+static int ipc_read_all_until(int fd, void *buf, size_t len, uint64_t deadline_ns) {
+    if (deadline_ns == 0) {
+        return jam_ipc_read_all(fd, buf, len);
+    }
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        int r = wait_readable_until(fd, deadline_ns);
+        if (r == 0) {
+            return JAM_ERR_WATCHDOG_KILLED;
+        }
+        if (r < 0) {
+            return -1;
+        }
+        ssize_t n = read(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int ipc_recv_header_until(int fd, JamIpcHeader *out_hdr, uint64_t deadline_ns) {
+    if (deadline_ns == 0) {
+        return jam_ipc_recv_header(fd, out_hdr);
+    }
+    uint8_t raw[JAM_IPC_HEADER_SIZE];
+    int rc = ipc_read_all_until(fd, raw, sizeof(raw), deadline_ns);
+    if (rc != 0) {
+        return rc;
+    }
+    out_hdr->stream_id = decode_u32(raw + 0);
+    out_hdr->opcode = decode_u16(raw + 4);
+    out_hdr->flags = decode_u16(raw + 6);
+    out_hdr->length = decode_u32(raw + 8);
+    if (out_hdr->length > JAM_IPC_MAX_PAYLOAD) {
+        return -2;
+    }
+    return 0;
+}
+
+static int ipc_write_all_until(int fd, const void *buf, size_t len, uint64_t deadline_ns) {
+    if (deadline_ns == 0) {
+        return jam_ipc_write_all(fd, buf, len);
+    }
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        int r = wait_writable_until(fd, deadline_ns);
+        if (r == 0) {
+            return JAM_ERR_WATCHDOG_KILLED;
+        }
+        if (r < 0) {
+            return -1;
+        }
+        size_t chunk = len - off;
+        if (chunk > 4096u) {
+            chunk = 4096u;
+        }
+        ssize_t n = write(fd, p + off, chunk);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int ipc_send_frame_until(
+    int fd,
+    uint32_t stream_id,
+    uint16_t opcode,
+    uint16_t flags,
+    const void *payload,
+    uint32_t len,
+    uint64_t deadline_ns
+) {
+    if (deadline_ns == 0) {
+        return jam_ipc_send_frame(fd, stream_id, opcode, flags, payload, len);
+    }
+    uint8_t hdr[JAM_IPC_HEADER_SIZE];
+    encode_u32(hdr + 0, stream_id);
+    encode_u16(hdr + 4, opcode);
+    encode_u16(hdr + 6, flags);
+    encode_u32(hdr + 8, len);
+    int rc = ipc_write_all_until(fd, hdr, sizeof(hdr), deadline_ns);
+    if (rc != 0) {
+        return rc;
+    }
+    if (len > 0 && payload) {
+        return ipc_write_all_until(fd, payload, len, deadline_ns);
+    }
+    return 0;
+}
+
+static int discard_ipc_bytes_until(int fd, size_t len, uint64_t deadline_ns) {
     uint8_t scratch[512];
     size_t left = len;
     while (left > 0) {
         size_t chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
-        if (jam_ipc_read_all(fd, scratch, chunk) != 0) {
-            return -1;
+        int rc = ipc_read_all_until(fd, scratch, chunk, deadline_ns);
+        if (rc != 0) {
+            return rc;
         }
         left -= chunk;
     }
     return 0;
 }
+
+#define JAM_ERR_IPC_DESYNC (-9)
 
 static int send_request_frames_split(
     int fd,
@@ -1674,8 +1884,9 @@ static int send_request_frames_split(
         encode_u32(head + head_len, wall_timeout_ms);
         head_len += 4u;
     }
-    if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_HEAD, flags, head, head_len) != 0) {
-        return -2;
+    int rc = ipc_send_frame_until(fd, stream_id, JAM_OP_REQ_HEAD, flags, head, head_len, deadline_ns);
+    if (rc != 0) {
+        return rc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -2;
     }
     if (body_len > 0) {
         uint32_t win = initial_window_bytes > 0 ? initial_window_bytes : JAM_IPC_DEFAULT_WINDOW_BYTES;
@@ -1693,43 +1904,48 @@ static int send_request_frames_split(
             size_t chunk = rem > chunk_max ? chunk_max : rem;
             if (allow_window_wait) {
                 while ((int64_t)chunk > peer_win) {
-                    int ready = wait_readable_until(fd, deadline_ns);
-                    if (ready == 0) {
+                    JamIpcHeader whdr;
+                    int hrc = ipc_recv_header_until(fd, &whdr, deadline_ns);
+                    if (hrc == JAM_ERR_WATCHDOG_KILLED) {
                         return JAM_ERR_WATCHDOG_KILLED;
                     }
-                    if (ready < 0) {
-                        return -3;
-                    }
-                    JamIpcHeader whdr;
-                    if (jam_ipc_recv_header(fd, &whdr) != 0) {
-                        return -3;
+                    if (hrc != 0) {
+                        return JAM_ERR_IPC_DESYNC;
                     }
                     if (whdr.opcode == JAM_OP_WINDOW_UPDATE && whdr.length == 4u) {
                         uint8_t cbuf[4];
-                        if (jam_ipc_read_all(fd, cbuf, 4u) != 0) {
-                            return -3;
+                        int brc = ipc_read_all_until(fd, cbuf, 4u, deadline_ns);
+                        if (brc != 0) {
+                            return brc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : JAM_ERR_IPC_DESYNC;
                         }
                         if (whdr.stream_id == stream_id) {
                             peer_win += (int64_t)decode_u32(cbuf);
                         }
-                    } else {
-                        if (whdr.length > 0 && discard_ipc_bytes(fd, whdr.length) != 0) {
-                            return -3;
+                    } else if (whdr.opcode == JAM_OP_STREAM_RESET && whdr.length <= 64u) {
+                        int drc = discard_ipc_bytes_until(fd, whdr.length, deadline_ns);
+                        if (drc != 0) {
+                            return drc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : JAM_ERR_IPC_DESYNC;
                         }
                         return -3;
+                    } else {
+                        /* Early response frame (e.g. wall timeout RES_HEAD+RES_BODY) mid-upload:
+                         * mark connection desynced so host tears down the socket cleanly. */
+                        return JAM_ERR_IPC_DESYNC;
                     }
                 }
             }
-            if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_BODY, 0, body + off, (uint32_t)chunk) != 0) {
-                return -3;
+            int wrc = ipc_send_frame_until(fd, stream_id, JAM_OP_REQ_BODY, 0, body + off, (uint32_t)chunk, deadline_ns);
+            if (wrc != 0) {
+                return wrc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -3;
             }
             off += chunk;
             if (allow_window_wait) {
                 peer_win -= (int64_t)chunk;
             }
         }
-        if (jam_ipc_send_frame(fd, stream_id, JAM_OP_STREAM_END, 0, NULL, 0) != 0) {
-            return -4;
+        int erc = ipc_send_frame_until(fd, stream_id, JAM_OP_STREAM_END, 0, NULL, 0, deadline_ns);
+        if (erc != 0) {
+            return erc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -4;
         }
     }
     return 0;
@@ -1757,30 +1973,39 @@ static int recv_response_frames(
 ) {
     JamIpcHeader hdr;
     for (;;) {
-        int r = wait_readable_until(fd, deadline_ns);
-        if (r == 0) {
+        int hrc = ipc_recv_header_until(fd, &hdr, deadline_ns);
+        if (hrc == JAM_ERR_WATCHDOG_KILLED) {
             return JAM_ERR_WATCHDOG_KILLED;
         }
-        if (r < 0) {
-            return -1;
-        }
-        if (jam_ipc_recv_header(fd, &hdr) != 0) {
+        if (hrc != 0) {
             return -1;
         }
         if (hdr.opcode == JAM_OP_WINDOW_UPDATE) {
-            if (discard_ipc_bytes(fd, hdr.length) != 0) {
-                return -1;
+            int drc = discard_ipc_bytes_until(fd, hdr.length, deadline_ns);
+            if (drc != 0) {
+                return drc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : JAM_ERR_IPC_DESYNC;
             }
             continue;
         }
         break;
     }
     if (hdr.opcode != JAM_OP_RES_HEAD || hdr.length < 4 || hdr.length > 1024) {
+        /* Drain unexpected frame payload (e.g. 4-byte STREAM_RESET) so socket stays frame-aligned! */
+        if (hdr.length > 0) {
+            int drc = discard_ipc_bytes_until(fd, hdr.length, deadline_ns);
+            if (drc == JAM_ERR_WATCHDOG_KILLED) {
+                return JAM_ERR_WATCHDOG_KILLED;
+            }
+            if (drc != 0) {
+                return JAM_ERR_IPC_DESYNC;
+            }
+        }
         return -1;
     }
     uint8_t head[1024];
-    if (jam_ipc_read_all(fd, head, hdr.length) != 0) {
-        return -2;
+    int brc = ipc_read_all_until(fd, head, hdr.length, deadline_ns);
+    if (brc != 0) {
+        return brc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -2;
     }
     if (out_status) {
         *out_status = (int32_t)decode_u16(head + 0);
@@ -1789,33 +2014,49 @@ static int recv_response_frames(
     size_t copied = 0;
     if ((hdr.flags & JAM_RES_FLAG_END_STREAM) == 0) {
         for (;;) {
-            int r = wait_readable_until(fd, deadline_ns);
-            if (r == 0) {
+            JamIpcHeader bhdr;
+            int bhrc = ipc_recv_header_until(fd, &bhdr, deadline_ns);
+            if (bhrc == JAM_ERR_WATCHDOG_KILLED) {
                 return JAM_ERR_WATCHDOG_KILLED;
             }
-            if (r < 0) {
-                return -3;
-            }
-            JamIpcHeader bhdr;
-            if (jam_ipc_recv_header(fd, &bhdr) != 0) {
+            if (bhrc != 0) {
                 return -3;
             }
             if (bhdr.opcode == JAM_OP_WINDOW_UPDATE) {
-                if (discard_ipc_bytes(fd, bhdr.length) != 0) {
-                    return -3;
+                int drc = discard_ipc_bytes_until(fd, bhdr.length, deadline_ns);
+                if (drc != 0) {
+                    return drc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : JAM_ERR_IPC_DESYNC;
                 }
                 continue;
             }
             if (bhdr.opcode == JAM_OP_STREAM_END) {
+                if (bhdr.length > 0) {
+                    int drc = discard_ipc_bytes_until(fd, bhdr.length, deadline_ns);
+                    if (drc != 0) {
+                        return drc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : JAM_ERR_IPC_DESYNC;
+                    }
+                }
                 break;
             }
             if (bhdr.opcode != JAM_OP_RES_BODY) {
+                if (bhdr.length > 0) {
+                    int drc = discard_ipc_bytes_until(fd, bhdr.length, deadline_ns);
+                    if (drc == JAM_ERR_WATCHDOG_KILLED) {
+                        return JAM_ERR_WATCHDOG_KILLED;
+                    }
+                    if (drc != 0) {
+                        return JAM_ERR_IPC_DESYNC;
+                    }
+                }
                 return -3;
             }
             size_t chunk_len = bhdr.length;
             if (out_body && copied + chunk_len <= out_body_cap) {
-                if (chunk_len > 0 && jam_ipc_read_all(fd, out_body + copied, chunk_len) != 0) {
-                    return -4;
+                if (chunk_len > 0) {
+                    int rrc = ipc_read_all_until(fd, out_body + copied, chunk_len, deadline_ns);
+                    if (rrc != 0) {
+                        return rrc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -4;
+                    }
                 }
                 copied += chunk_len;
             } else {
@@ -1823,8 +2064,9 @@ static int recv_response_frames(
                 size_t left = chunk_len;
                 while (left > 0) {
                     size_t take_chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
-                    if (jam_ipc_read_all(fd, scratch, take_chunk) != 0) {
-                        return -4;
+                    int rrc = ipc_read_all_until(fd, scratch, take_chunk, deadline_ns);
+                    if (rrc != 0) {
+                        return rrc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -4;
                     }
                     if (out_body && copied < out_body_cap) {
                         size_t take = out_body_cap - copied;
@@ -1844,8 +2086,9 @@ static int recv_response_frames(
             /* Replenish credit window automatically for multi-chunk streamed responses. */
             uint8_t cbuf[4];
             encode_u32(cbuf, (uint32_t)chunk_len);
-            if (jam_ipc_send_frame(fd, bhdr.stream_id, JAM_OP_WINDOW_UPDATE, 0, cbuf, 4u) != 0) {
-                return -5;
+            int wrc = ipc_send_frame_until(fd, bhdr.stream_id, JAM_OP_WINDOW_UPDATE, 0, cbuf, 4u, deadline_ns);
+            if (wrc != 0) {
+                return wrc == JAM_ERR_WATCHDOG_KILLED ? JAM_ERR_WATCHDOG_KILLED : -5;
             }
         }
     }
@@ -1896,6 +2139,11 @@ int32_t jam_worker_request_split_timeout(
         if (out_body_len) *out_body_len = 0;
         return JAM_ERR_WATCHDOG_KILLED;
     }
+    if (send_rc == JAM_ERR_IPC_DESYNC) {
+        close(worker->ipc_fd);
+        worker->ipc_fd = -1;
+        return -2;
+    }
     if (send_rc != 0) {
         return -2;
     }
@@ -1911,6 +2159,11 @@ int32_t jam_worker_request_split_timeout(
         if (out_status) *out_status = 504;
         if (out_body_len) *out_body_len = 0;
         return JAM_ERR_WATCHDOG_KILLED;
+    }
+    if (recv_rc == JAM_ERR_IPC_DESYNC) {
+        close(worker->ipc_fd);
+        worker->ipc_fd = -1;
+        return -3;
     }
     return recv_rc;
 }
