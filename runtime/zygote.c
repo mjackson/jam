@@ -516,6 +516,7 @@ static void loop_begin_response(JamWorkerLoop *wl, JamWorkerStream *s) {
         return;
     }
     s->res_head_sent = 1;
+    s->wall_deadline_ns = 0;
     if (eff_body_len == 0) {
         loop_finish_stream(wl, s);
         return;
@@ -856,7 +857,8 @@ static int loop_compute_poll_timeout_ms(const JamWorkerLoop *wl) {
         if (s->state == JAM_STREAM_SENDING_BODY && s->send_window > 0 && tx_ok) {
             return 0;
         }
-        if (s->state != JAM_STREAM_UNUSED && s->wall_deadline_ns > 0 && s->wall_deadline_ns < earliest) {
+        if ((s->state == JAM_STREAM_SUSPENDED || s->state == JAM_STREAM_RECV_BODY)
+            && s->wall_deadline_ns > 0 && s->wall_deadline_ns < earliest) {
             earliest = s->wall_deadline_ns;
         }
     }
