@@ -74,20 +74,36 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
 
-/* Telemetry, stress verification & smoke checks */
+/* Telemetry & smoke checks */
 uint64_t jam_qjs_memory_used(JamQjsRuntime *rt);
 int32_t jam_qjs_smoke_eval_i64(const uint8_t *code, size_t code_len, int64_t *out_value);
-int32_t jam_qjs_stress_handles(uint32_t iterations);
 
-/* Test-only WPT local fixture loader (never installed in worker contexts). */
-int32_t jam_qjs_install_wpt_loader(
-    JamQjsContext *ctx,
-    const uint8_t *wpt_root,
-    size_t root_len,
-    const uint8_t *test_dir,
-    size_t dir_len
+/* Stateless test-only wrappers so handle stress tests & WPT fixture I/O live in Blood. */
+JamRequestCtx *jam_qjs_test_req_new(JamArena *arena, JamQjsContext *ctx);
+void jam_qjs_test_req_free(JamRequestCtx *req);
+int32_t jam_qjs_test_req_val_to_str(
+    JamRequestCtx *req,
+    uint64_t val,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
 );
-int32_t jam_qjs_pump_wpt_events(JamQjsContext *ctx, uint32_t max_timer_steps);
+int32_t jam_qjs_test_req_exc_utf8(
+    const JamRequestCtx *req,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+typedef int32_t (*JamWptReadCb)(
+    const uint8_t *path,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    size_t out_len_count
+);
+int32_t jam_qjs_install_wpt_read_cb(JamQjsContext *ctx, JamWptReadCb cb);
 
 #ifdef __cplusplus
 }

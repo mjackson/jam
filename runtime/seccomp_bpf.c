@@ -43,7 +43,6 @@ static const uint32_t ALLOWED_X86_64[] = {
     8,   /* lseek */
     11,  /* munmap */
     12,  /* brk */
-    13,  /* rt_sigaction */
     14,  /* rt_sigprocmask */
     15,  /* rt_sigreturn */
     19,  /* readv */
@@ -88,7 +87,6 @@ static const uint32_t ALLOWED_AARCH64[] = {
     113, /* clock_gettime */
     115, /* clock_nanosleep */
     124, /* sched_yield */
-    134, /* rt_sigaction */
     135, /* rt_sigprocmask */
     139, /* rt_sigreturn */
     172, /* getpid */
@@ -158,21 +156,27 @@ int32_t jam_sandbox_build_seccomp(int32_t arch, int32_t self_pid, JamSeccompProg
         if (emit_insn(out_prog, JAM_BPF_RET_K, 0, 0, JAM_SECCOMP_RET_KILL_PROCESS) != 0) return -3;
     }
 
-    /* 3. Conditional W^X syscalls: mmap & mprotect allowed ONLY if (arg2 & PROT_EXEC) == 0.
-     *    Layout for each conditional block (5 instructions):
-     *      JEQ nr_mmap, jt=0, jf=4
+    /* 3. Conditional W^X syscalls: mmap & mprotect allowed ONLY if arg2_hi == 0 && (arg2_lo & PROT_EXEC) == 0.
+     *    Layout for each conditional block (7 instructions):
+     *      JEQ nr_mmap, jt=0, jf=6
+     *      LD_W_ABS OFF_ARG2_HI
+     *      JEQ 0, jt=0, jf=2
      *      LD_W_ABS OFF_ARG2_LO
      *      JSET PROT_EXEC, jt=0, jf=1
      *      RET KILL_PROCESS
      *      RET ALLOW
      */
-    if (emit_insn(out_prog, JAM_BPF_JMP_JEQ_K, 0, 4, nr_mmap) != 0) return -3;
+    if (emit_insn(out_prog, JAM_BPF_JMP_JEQ_K, 0, 6, nr_mmap) != 0) return -3;
+    if (emit_insn(out_prog, JAM_BPF_LD_W_ABS, 0, 0, OFF_ARG2_HI) != 0) return -3;
+    if (emit_insn(out_prog, JAM_BPF_JMP_JEQ_K, 0, 2, 0u) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_LD_W_ABS, 0, 0, OFF_ARG2_LO) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_JMP_JSET_K, 0, 1, JAM_PROT_EXEC) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_RET_K, 0, 0, JAM_SECCOMP_RET_KILL_PROCESS) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_RET_K, 0, 0, JAM_SECCOMP_RET_ALLOW) != 0) return -3;
 
-    if (emit_insn(out_prog, JAM_BPF_JMP_JEQ_K, 0, 4, nr_mprotect) != 0) return -3;
+    if (emit_insn(out_prog, JAM_BPF_JMP_JEQ_K, 0, 6, nr_mprotect) != 0) return -3;
+    if (emit_insn(out_prog, JAM_BPF_LD_W_ABS, 0, 0, OFF_ARG2_HI) != 0) return -3;
+    if (emit_insn(out_prog, JAM_BPF_JMP_JEQ_K, 0, 2, 0u) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_LD_W_ABS, 0, 0, OFF_ARG2_LO) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_JMP_JSET_K, 0, 1, JAM_PROT_EXEC) != 0) return -3;
     if (emit_insn(out_prog, JAM_BPF_RET_K, 0, 0, JAM_SECCOMP_RET_KILL_PROCESS) != 0) return -3;
@@ -182,7 +186,7 @@ int32_t jam_sandbox_build_seccomp(int32_t arch, int32_t self_pid, JamSeccompProg
      *    Layout (7 instructions):
      *      JEQ nr_tgkill, jt=0, jf=6
      *      LD_W_ABS OFF_ARG0_HI
-     *      JEQ 0, jt=0, jf=3
+     *      JEQ 0, jt=0, jf=2
      *      LD_W_ABS OFF_ARG0_LO
      *      JEQ self_pid, jt=1, jf=0
      *      RET KILL_PROCESS
@@ -230,7 +234,7 @@ uint32_t jam_sandbox_eval_seccomp(const JamSeccompProgram *prog, const JamSeccom
         const JamSeccompInsn *in = &prog->insns[pc];
         switch (in->code) {
             case JAM_BPF_LD_W_ABS: {
-                if (in->k + 4u > sizeof(JamSeccompData)) {
+                if (in->k > sizeof(JamSeccompData) - 4u) {
                     return JAM_SECCOMP_RET_KILL_PROCESS;
                 }
                 uint32_t v = 0;

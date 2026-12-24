@@ -30,7 +30,13 @@ All changes **MUST** pass every gate before landing:
 3. `make test` — runs `check` + `blood test`.
 4. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `runtime/`, FFI, or LLVM codegen.
 
-## 3. Milestone & Feature Workflow
+## 3. Test Organization & Formal Verification
+
+- **Module-named sibling tests (Blood convention):** Place tests in sibling `*_tests.blood` files beside the module they test (e.g., `src/host/http_host_tests.blood` for `src/host/http_host.blood`, `src/ipc/worker_loop_tests.blood` for `src/ipc/worker_loop.blood`). This matches Blood's `blood test src/<module>.blood` auto-discovery convention.
+- **Never name test files or test titles after ephemeral milestones** (no `milestone*_tests.blood`, no `m0`/`m1`/`m2` prefixes).
+- **Explicit state machines & `pkg/verify`:** Model stateful protocol/connection/stream lifecycles as pure Blood structs/enums with `requires` contracts, and verify them with `pkg/verify` (`verify.spec` exhaustive exploration, temporal liveness, SUT conformance, mutation checks, and `verify.property` fuzzing).
+
+## 4. Milestone & Feature Workflow
 
 Before writing code for any new feature or milestone:
 1. State the exact files to add/modify and the language of each file.

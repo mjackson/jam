@@ -302,7 +302,8 @@ void jam_web_register_globals_js(const uint8_t *js_ptr, size_t js_len) {
     if (!js_ptr || js_len == 0) {
         return;
     }
-    if (g_web_globals_js != NULL && g_web_globals_js_len == js_len) {
+    if (g_web_globals_js != NULL && g_web_globals_js_len == js_len &&
+        memcmp(g_web_globals_js, js_ptr, js_len) == 0) {
         return;
     }
     if (js_len == SIZE_MAX) {
@@ -338,6 +339,16 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     args[2] = JS_NewCFunction(ctx, qjs_utf8_to_str_fn, "utf8ToStr", 1);
     args[3] = JS_NewCFunction(ctx, qjs_latin1_to_str_fn, "latin1ToStr", 1);
     args[4] = JS_NewCFunction(ctx, qjs_buffer_source_bytes_fn, "bufSrcFast", 1);
+    for (int i = 0; i < 5; i++) {
+        if (JS_IsException(args[i])) {
+            for (int j = 0; j < 5; j++) {
+                if (!JS_IsException(args[j])) JS_FreeValue(ctx, args[j]);
+            }
+            JS_FreeValue(ctx, factory);
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return -3;
+        }
+    }
     JSValue rv = JS_Call(ctx, factory, JS_UNDEFINED, 5, args);
     for (int i = 0; i < 5; i++) {
         JS_FreeValue(ctx, args[i]);

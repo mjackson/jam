@@ -38,6 +38,9 @@ int32_t jam_sandbox_apply_worker(
     signal(SIGXFSZ, SIG_IGN);
     (void)setrlimit(RLIMIT_FSIZE, &zero_lim);
 
+    if (cfg && cfg->require_namespaces) {
+        return -1;
+    }
     if (cfg && cfg->max_open_files > 0) {
         struct rlimit nofile;
         nofile.rlim_cur = cfg->max_open_files;

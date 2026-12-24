@@ -1,0 +1,128 @@
+namespace jam
+
+test "package exports worker condition, wildcards, scoped pkgs, and legacy fields" {
+    let vfs = vfs_new()
+    vfs_add(mut vfs, "/app/src/index.ts", "import { x } from 'edge-lib';\n")
+    // Package with conditional `exports` preferring `worker` > `browser` > `import` > `default`
+    vfs_add(mut vfs, "/app/node_modules/edge-lib/package.json", r#"{
+      "name": "edge-lib",
+      "exports": {
+        ".": {
+          "worker": "./dist/worker.mjs",
+          "browser": "./dist/browser.mjs",
+          "import": "./dist/node.mjs",
+          "require": "./dist/node.cjs",
+          "default": "./dist/fallback.js"
+        },
+        "./utils/*": "./dist/utils/*.mjs"
+      }
+    }"#)
+    vfs_add(mut vfs, "/app/node_modules/edge-lib/dist/worker.mjs", "export const x = 1;")
+    vfs_add(mut vfs, "/app/node_modules/edge-lib/dist/node.mjs", "export const x = 2;")
+    vfs_add(mut vfs, "/app/node_modules/edge-lib/dist/utils/hash.mjs", "export const h = 99;")
+
+    // Scoped package with legacy `module` / `main` fields
+    vfs_add(mut vfs, "/app/node_modules/@acme/legacy/package.json", r#"{
+      "name": "@acme/legacy",
+      "module": "./esm/index.js",
+      "main": "./cjs/index.js"
+    }"#)
+    vfs_add(mut vfs, "/app/node_modules/@acme/legacy/esm/index.js", "export const m = 10;")
+    vfs_add(mut vfs, "/app/node_modules/@acme/legacy/cjs/index.js", "module.exports = { m: 20 };")
+
+    let r1 = resolve_specifier(vfs, "/app/src/index.ts", "edge-lib", false) ?? ""
+    assert r1 == "/app/node_modules/edge-lib/dist/worker.mjs"
+
+    let r2 = resolve_specifier(vfs, "/app/src/index.ts", "edge-lib/utils/hash", false) ?? ""
+    assert r2 == "/app/node_modules/edge-lib/dist/utils/hash.mjs"
+
+    let r3 = resolve_specifier(vfs, "/app/src/index.ts", "@acme/legacy", false) ?? ""
+    assert r3 == "/app/node_modules/@acme/legacy/esm/index.js"
+
+    let r4 = resolve_specifier(vfs, "/app/src/index.ts", "@acme/legacy", true) ?? ""
+    assert r4 == "/app/node_modules/@acme/legacy/cjs/index.js"
+
+    // Security regressions: legacy `main` traversal blocked; unexported subpath does NOT fall through to ancestor node_modules.
+    vfs_add(mut vfs, "/secret.js", "export const leak = 1;")
+    vfs_add(mut vfs, "/app/node_modules/evil-pkg/package.json", r#"{"name":"evil-pkg","main":"../../../secret.js"}"#)
+    assert resolve_specifier(vfs, "/app/src/index.ts", "evil-pkg", false).is_none()
+
+    vfs_add(mut vfs, "/node_modules/edge-lib/secret.js", "export const anc = 1;")
+    assert resolve_specifier(vfs, "/app/src/index.ts", "edge-lib/secret", false).is_none()
+}
+
+test "bundler rejects invalid JSON injection and handles duplicate/dual imports cleanly" {
+    let bad_vfs = vfs_new()
+    vfs_add(mut bad_vfs, "/app/entry.js", "import cfg from './bad.json'; export default { fetch() { return new Response(cfg); } };")
+    vfs_add(mut bad_vfs, "/app/bad.json", "{}; process.exit(1); //")
+    let rejected = try {
+        let _ = bundle_worker_graph(bad_vfs, "/app/entry.js")?
+        false
+    } catch {
+        BundleError { .. } => true,
+    }
+    assert rejected
+
+    // Duplicate default imports of the same module must generate distinct `__imp_` temps (no SyntaxError).
+    let dup_vfs = vfs_new()
+    vfs_add(mut dup_vfs, "/app/val.js", "export default 21;")
+    vfs_add(mut dup_vfs, "/app/entry.js", "import a from './val.js';\nimport b from './val.js';\nexport default { fetch() { return new Response(String(a + b)); } };")
+    let g = try { bundle_worker_graph(dup_vfs, "/app/entry.js")? } catch {
+        BundleError { .. } => { assert false; return },
+    }
+    assert g.fallback_js.contains("__imp_0_0")
+    assert g.fallback_js.contains("__imp_0_1")
+}
+
+test "bundler define folding, dce, circular cjs/esm, json, precompiled bytecode, and hybrid execution" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/app/node_modules/math-pkg/package.json", r#"{
+          "name": "math-pkg",
+          "exports": { ".": { "worker": "./worker.js", "default": "./node.js" } }
+        }"#)
+        vfs_add(mut vfs, "/app/node_modules/math-pkg/worker.js", "export function triple(n) { return n * 3; }\nexport function quad(n) { return n * 4; }\n")
+        vfs_add(mut vfs, "/app/reexport.js", "export {\n  triple,\n  quad as fourX,\n} from 'math-pkg';\n")
+        vfs_add(mut vfs, "/app/config.json", r#"{"tag":"edge-v2","bias":7}"#)
+        // Circular CJS modules a.cjs <-> b.cjs
+        vfs_add(mut vfs, "/app/a.cjs", "exports.val = 10;\nconst b = require('./b.cjs');\nexports.sum = function() { return exports.val + b.fromA(); };\n")
+        vfs_add(mut vfs, "/app/b.cjs", "const a = require('./a.cjs');\nexports.fromA = function() { return a.val + 5; };\n")
+        // Entry worker mixing multiline ESM import, re-export alias, JSON, CJS cycle, literal string safety, define+DCE, and eval
+        vfs_add(mut vfs, "/app/entry.ts", "import {\n  triple,\n  fourX as times4,\n} from './reexport.js';\nimport cfg from './config.json';\nconst circ = require('./a.cjs');\nfunction fastScale(x: number): number {\n  return x * 4 + 2;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    let dead = 0;\n    if (__DEV__) { dead = 9999; }\n    const literalCheck = \"require('./a.cjs')\";\n    const dyn = eval('2 + 3');\n    const nativeVal = (globalThis as any).fastScale(10);\n    const deoptNan = Number.isNaN((globalThis as any).fastScale('bad')) ? 1 : 0;\n    const total = triple(dyn) + times4(1) + cfg.bias + circ.sum() + nativeVal + dead + deoptNan;\n    return new Response(cfg.tag + ':' + total + ':' + literalCheck.length + ':' + req.url);\n  }\n};\n")
+
+        let defines: Vec<(str, str)> = [("__DEV__", "false")]
+        let opts = BundleOptions { defines: move defines, dce: true }
+
+        let (ll, graph) = try { emit_bundled_worker_ll(vfs, "/app/entry.ts", opts)? } catch {
+            BundleError { .. } => { assert false; return },
+        }
+        assert graph.circular_edges.len() == 1
+        assert graph.dce_pruned_branches >= 1
+        assert ll.contains("@jam_qjs_fastScale")
+        assert ll.contains("@jam_qjs_thunks_table")
+        // Build-time precompiled QuickJS-NG bytecode replaces raw fallback JS!
+        assert ll.contains("@jam_fallback_bc")
+        assert !ll.contains("@jam_fallback_js")
+
+        let out_path = "/tmp/jam_test_bundle_hybrid.so"
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+
+        // triple(5)=15 + times4(1)=4 + bias(7) + circ.sum()(25) + fastScale(10)(42) + deoptNan(1) = 94
+        // literalCheck = "require('./a.cjs')" (length 18) was NOT rewritten by AST pass!
+        let res = dispatch_worker_request(mut worker, 1, "GET", "/hi", "") ?? WorkerResponse { status: 0, body: "" }
+        assert res.status == 200
+        assert res.body == "edge-v2:94:18:/hi"
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}

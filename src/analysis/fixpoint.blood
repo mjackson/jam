@@ -264,6 +264,7 @@ priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis)
     let locals: Vec<(str, u64)> = []
     let assigns_to_global: Vec<str> = []
     let assigned_from: Vec<(str, str)> = []
+    let closure_captures: Vec<(str, str)> = []
     let passed_to_untyped: Vec<str> = []
     let returned_vars: Vec<str> = []
 
@@ -286,10 +287,10 @@ priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis)
         }
     }
 
-    // 2. Walk AST to gather local allocation sites, dataflow edges, global writes, and untyped sinks.
+    // 2. Walk AST to gather local allocation sites, dataflow edges, closure captures, global writes, and untyped sinks.
     walk_escape_facts(
         text, root, false, globals,
-        mut locals, mut assigns_to_global, mut assigned_from,
+        mut locals, mut assigns_to_global, mut assigned_from, mut closure_captures,
         mut passed_to_untyped, mut returned_vars,
     )
 
@@ -322,6 +323,7 @@ priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis)
 
     // 4. Fixpoint propagation across alias assignments and captured closure variables.
     let iters: u64 = 0
+    let converged = false
     loop {
         iters += 1
         let changed = false
@@ -334,7 +336,16 @@ priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis)
                 changed = true
             }
         }
-        // Any variable captured by an escaping closure also escapes!
+        // Any variable captured by an escaping closure MUST also escape!
+        for (cl_name, cap_var) in closure_captures {
+            let cl_esc = (state.lookup(cl_name) ?? .NoEscape) == .MayEscape
+            let cap_esc = (state.lookup(cap_var) ?? .NoEscape) == .MayEscape
+            if cl_esc && !cap_esc {
+                state.insert(cap_var.clone(), .MayEscape)
+                reason.insert(cap_var.clone(), "captured by escaping closure '$cl_name'")
+                changed = true
+            }
+        }
         for i in 0..out.captures.len() {
             let cname = out.captures[i].name
             let c_esc = (state.lookup(cname) ?? .NoEscape) == .MayEscape
@@ -343,7 +354,21 @@ priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis)
                 changed = true
             }
         }
-        if !changed || iters >= 32 { break }
+        if !changed {
+            converged = true
+            break
+        }
+        if iters >= 32 { break }
+    }
+    // Fail-closed if the fixpoint did not converge within the iteration budget.
+    if !converged {
+        for (name, _) in locals {
+            state.insert(name.clone(), .MayEscape)
+            reason.insert(name.clone(), "escape fixpoint non-convergent (conservative Tier-3 heap)")
+        }
+        for cap in mut out.captures {
+            cap.escapes_request = true
+        }
     }
     out.fixpoint_iterations = iters
 
@@ -358,6 +383,19 @@ priv fn run_escape_fixpoint(text: str, root: tsb.Node, mut out: ProgramAnalysis)
     }
 }
 
+priv fn collect_closure_refs(text: str, n: tsb.Node, closure_name: str, mut closure_captures: Vec<(str, str)>) {
+    if n.kind == .Identifier {
+        let nm = tsb.semantic_node_text(text, n)
+        if !nm.is_empty() && nm != closure_name {
+            closure_captures.push((closure_name.clone(), move nm))
+        }
+        return
+    }
+    for c in n.children {
+        collect_closure_refs(text, c, closure_name, mut closure_captures)
+    }
+}
+
 priv fn walk_escape_facts(
     text: str,
     n: tsb.Node,
@@ -366,6 +404,7 @@ priv fn walk_escape_facts(
     mut locals: Vec<(str, u64)>,
     mut assigns_to_global: Vec<str>,
     mut assigned_from: Vec<(str, str)>,
+    mut closure_captures: Vec<(str, str)>,
     mut passed_to_untyped: Vec<str>,
     mut returned_vars: Vec<str>,
 ) {
@@ -380,6 +419,8 @@ priv fn walk_escape_facts(
                         let init = n.children[n.children.len() - 1]
                         if init.kind == .Identifier {
                             assigned_from.push((move name, tsb.semantic_node_text(text, init)))
+                        } else if init.kind is .ArrowFunction | .FunctionExpression {
+                            collect_closure_refs(text, init, name, mut closure_captures)
                         }
                     }
                 }
@@ -396,6 +437,11 @@ priv fn walk_escape_facts(
                         assigns_to_global.push(rname.clone())
                     }
                     assigned_from.push((move lname, move rname))
+                } else if lhs.kind == .Identifier && (rhs.kind is .ArrowFunction | .FunctionExpression) {
+                    let lname = tsb.semantic_node_text(text, lhs)
+                    if globals.contains(lname) {
+                        collect_closure_refs(text, rhs, lname, mut closure_captures)
+                    }
                 } else if lhs.kind == .PropertyAccessExpression && !lhs.children.is_empty() && rhs.kind == .Identifier {
                     let recv = tsb.semantic_node_text(text, lhs.children[0])
                     if recv == "globalThis" || globals.contains(recv) {
@@ -418,8 +464,15 @@ priv fn walk_escape_facts(
             }
         },
         .ReturnStatement => {
-            if !n.children.is_empty() && n.children[0].kind == .Identifier {
-                returned_vars.push(tsb.semantic_node_text(text, n.children[0]))
+            if !n.children.is_empty() {
+                let r = n.children[0]
+                if r.kind == .Identifier {
+                    returned_vars.push(tsb.semantic_node_text(text, r))
+                } else if r.kind is .ArrowFunction | .FunctionExpression {
+                    // Anonymous returned closure escapes directly -> every referenced outer var escapes.
+                    collect_closure_refs(text, r, "__return__", mut closure_captures)
+                    returned_vars.push("__return__")
+                }
             }
         },
         _ => {},
@@ -427,7 +480,7 @@ priv fn walk_escape_facts(
     for child in n.children {
         walk_escape_facts(
             text, child, next_in_fn, globals,
-            mut locals, mut assigns_to_global, mut assigned_from,
+            mut locals, mut assigns_to_global, mut assigned_from, mut closure_captures,
             mut passed_to_untyped, mut returned_vars,
         )
     }

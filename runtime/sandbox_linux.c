@@ -59,7 +59,7 @@ static int setup_userns_id_maps(uid_t uid, gid_t gid) {
     return 0;
 }
 
-static void drop_all_capabilities(void) {
+static int drop_all_capabilities(void) {
     for (int cap = 0; cap < 64; cap++) {
         if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 && errno == EINVAL) {
             break;
@@ -80,7 +80,7 @@ static void drop_all_capabilities(void) {
     hdr.version = 0x20080522u; /* _LINUX_CAPABILITY_VERSION_3 */
     hdr.pid = 0;
     memset(data, 0, sizeof(data));
-    (void)syscall(SYS_capset, &hdr, data);
+    return syscall(SYS_capset, &hdr, data) == 0 ? 0 : -1;
 }
 
 int32_t jam_sandbox_posture(void) {
@@ -130,6 +130,12 @@ int32_t jam_sandbox_apply_worker(
         nofile.rlim_max = cfg->max_open_files;
         (void)setrlimit(RLIMIT_NOFILE, &nofile);
     }
+    if (cfg && cfg->max_memory_bytes > 0) {
+        struct rlimit as_lim;
+        as_lim.rlim_cur = cfg->max_memory_bytes;
+        as_lim.rlim_max = cfg->max_memory_bytes;
+        (void)setrlimit(RLIMIT_AS, &as_lim);
+    }
 
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 
@@ -141,15 +147,16 @@ int32_t jam_sandbox_apply_worker(
         ns_flags |= CLONE_NEWNET;
     }
     int ns_ok = 0;
-    if (unshare(ns_flags) == 0) {
-        if (setup_userns_id_maps(uid, gid) == 0) {
-            ns_ok = 1;
-        }
-    } else if (cfg && cfg->require_namespaces) {
+    if (unshare(ns_flags) == 0 && setup_userns_id_maps(uid, gid) == 0) {
+        ns_ok = 1;
+    }
+    if (!ns_ok && cfg && cfg->require_namespaces) {
         return -1;
     }
 
-    drop_all_capabilities();
+    if (drop_all_capabilities() != 0 && cfg && cfg->require_namespaces) {
+        return -6;
+    }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return -2;
@@ -167,17 +174,18 @@ int32_t jam_sandbox_apply_worker(
 #elif defined(__aarch64__)
         host_arch = JAM_ARCH_AARCH64;
 #endif
-        if (host_arch >= 0) {
-            JamSeccompProgram prog;
-            if (jam_sandbox_build_seccomp(host_arch, (int32_t)getpid(), &prog) != 0) {
-                return -3;
-            }
-            struct sock_fprog fprog;
-            fprog.len = prog.len;
-            fprog.filter = (struct sock_filter *)prog.insns;
-            if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog) != 0) {
-                return -4;
-            }
+        if (host_arch < 0) {
+            return -5;
+        }
+        JamSeccompProgram prog;
+        if (jam_sandbox_build_seccomp(host_arch, (int32_t)getpid(), &prog) != 0) {
+            return -3;
+        }
+        struct sock_fprog fprog;
+        fprog.len = prog.len;
+        fprog.filter = (struct sock_filter *)prog.insns;
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog) != 0) {
+            return -4;
         }
     }
 
@@ -202,14 +210,16 @@ int32_t jam_sandbox_attach_cgroup(
     char val[128];
 
     if (memory_max_bytes > 0) {
-        snprintf(path, sizeof(path), "%s/memory.max", cgroup_dir);
+        int pn = snprintf(path, sizeof(path), "%s/memory.max", cgroup_dir);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) return -2;
         snprintf(val, sizeof(val), "%llu\n", (unsigned long long)memory_max_bytes);
         if (write_proc_str(path, val) != 0) {
             return -2;
         }
     }
     if (cpu_quota_us > 0 && cpu_period_us > 0) {
-        snprintf(path, sizeof(path), "%s/cpu.max", cgroup_dir);
+        int pn = snprintf(path, sizeof(path), "%s/cpu.max", cgroup_dir);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) return -3;
         snprintf(val, sizeof(val), "%llu %llu\n",
                  (unsigned long long)cpu_quota_us,
                  (unsigned long long)cpu_period_us);
@@ -218,13 +228,15 @@ int32_t jam_sandbox_attach_cgroup(
         }
     }
     if (pids_max > 0) {
-        snprintf(path, sizeof(path), "%s/pids.max", cgroup_dir);
+        int pn = snprintf(path, sizeof(path), "%s/pids.max", cgroup_dir);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) return -4;
         snprintf(val, sizeof(val), "%u\n", pids_max);
         if (write_proc_str(path, val) != 0) {
             return -4;
         }
     }
-    snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup_dir);
+    int pn = snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) return -5;
     snprintf(val, sizeof(val), "%d\n", pid);
     if (write_proc_str(path, val) != 0) {
         return -5;
@@ -245,6 +257,10 @@ int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
         ssize_t n = write(fd, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
+            close(fd);
+            return -2;
+        }
+        if (n == 0) {
             close(fd);
             return -2;
         }

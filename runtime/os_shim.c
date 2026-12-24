@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -26,6 +27,12 @@ uint64_t jam_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static void set_fd_cloexec(int fd) {
+    if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+}
+
 static void set_fd_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
@@ -38,6 +45,7 @@ int32_t jam_os_tcp_listen(uint16_t port) {
     if (srv < 0) {
         return -2;
     }
+    set_fd_cloexec(srv);
     int yes = 1;
     (void)setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -70,6 +78,7 @@ int32_t jam_os_tcp_accept(int32_t listen_fd) {
         }
         return -1;
     }
+    set_fd_cloexec(cfd);
     int yes = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     set_fd_nonblocking(cfd);
@@ -79,6 +88,9 @@ int32_t jam_os_tcp_accept(int32_t listen_fd) {
 int32_t jam_os_fd_read(int32_t fd, uint8_t *buf, size_t cap) {
     if (fd < 0 || !buf || cap == 0) {
         return -1;
+    }
+    if (cap > (size_t)INT32_MAX) {
+        cap = (size_t)INT32_MAX;
     }
     ssize_t n = read(fd, buf, cap);
     if (n < 0) {
@@ -97,6 +109,9 @@ int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len) {
     if (len == 0) {
         return 0;
     }
+    if (len > (size_t)INT32_MAX) {
+        len = (size_t)INT32_MAX;
+    }
     ssize_t n = write(fd, buf, len);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -108,9 +123,12 @@ int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len) {
 }
 
 int32_t jam_os_fd_write_all(int32_t fd, const uint8_t *buf, size_t len, int32_t timeout_ms) {
-    if (fd < 0) {
+    if (fd < 0 || (!buf && len > 0)) {
         return -1;
     }
+    uint64_t deadline_ns = (timeout_ms > 0)
+        ? (jam_now_ns() + (uint64_t)timeout_ms * 1000000ull)
+        : 0ull;
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = write(fd, buf + sent, len - sent);
@@ -119,11 +137,24 @@ int32_t jam_os_fd_write_all(int32_t fd, const uint8_t *buf, size_t len, int32_t 
                 continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int32_t wait_ms = timeout_ms;
+                if (deadline_ns > 0) {
+                    uint64_t now = jam_now_ns();
+                    if (now >= deadline_ns) {
+                        return -1;
+                    }
+                    uint64_t rem_ms = (deadline_ns - now + 999999ull) / 1000000ull;
+                    wait_ms = rem_ms > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)rem_ms;
+                }
                 struct pollfd pfd;
                 pfd.fd = fd;
                 pfd.events = POLLOUT;
                 pfd.revents = 0;
-                if (poll(&pfd, 1, timeout_ms) <= 0) {
+                int prc = poll(&pfd, 1, wait_ms);
+                if (prc < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (prc <= 0) {
                     return -1;
                 }
                 continue;
@@ -181,6 +212,8 @@ int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
         return -1;
     }
+    set_fd_cloexec(fds[0]);
+    set_fd_cloexec(fds[1]);
     out_fds[0] = (int32_t)fds[0];
     out_fds[1] = (int32_t)fds[1];
     return 0;
@@ -223,6 +256,9 @@ int32_t jam_os_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *data,
 }
 
 int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
+    if (sock_fd < 0 || !out_fd || !data || data_len == 0) {
+        return -1;
+    }
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
     struct iovec iov;
@@ -239,20 +275,45 @@ int jam_os_recv_fd(int sock_fd, int *out_fd, void *data, size_t data_len) {
     msg.msg_control = u.buf;
     msg.msg_controllen = sizeof(u.buf);
 
+    int recv_flags = 0;
+#if defined(MSG_CMSG_CLOEXEC)
+    recv_flags = MSG_CMSG_CLOEXEC;
+#endif
     for (;;) {
-        ssize_t n = recvmsg(sock_fd, &msg, 0);
+        ssize_t n = recvmsg(sock_fd, &msg, recv_flags);
         if (n < 0 && errno == EINTR) {
             continue;
         }
         if (n <= 0) {
             return -1;
         }
+        if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+            return -1;
+        }
         struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-        if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+        if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
             return -1;
         }
         int fd = -1;
         memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
+        if (fd < 0) {
+            return -1;
+        }
+        set_fd_cloexec(fd);
+        size_t got = (size_t)n;
+        uint8_t *p = (uint8_t *)data;
+        while (got < data_len) {
+            ssize_t r = read(sock_fd, p + got, data_len - got);
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r <= 0) {
+                close(fd);
+                return -1;
+            }
+            got += (size_t)r;
+        }
         *out_fd = fd;
         return 0;
     }
@@ -285,7 +346,7 @@ int32_t jam_os_pid_is_alive(int32_t pid) {
 }
 
 void jam_os_kill_pgrp_sigkill(int32_t pid) {
-    if (pid > 0) {
+    if (pid > 1) {
         (void)kill(-(pid_t)pid, SIGKILL);
         (void)kill((pid_t)pid, SIGKILL);
     }
@@ -400,7 +461,7 @@ uint64_t jam_os_pid_footprint_bytes(int32_t pid) {
 }
 
 int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {
-    if (!path || path_len == 0 || path_len >= 512u) {
+    if (!path || path_len == 0 || path_len >= 512u || memchr(path, '\0', path_len) != NULL) {
         return -1;
     }
     char cpath[512];
@@ -420,7 +481,8 @@ int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {
 }
 
 int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap) {
-    if (!path || path_len == 0 || path_len >= 512u || (!out_buf && out_cap > 0)) {
+    if (!path || path_len == 0 || path_len >= 512u ||
+        memchr(path, '\0', path_len) != NULL || (!out_buf && out_cap > 0)) {
         return -1;
     }
     char cpath[512];
@@ -437,7 +499,7 @@ int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf,
 }
 
 void jam_os_unlink(const uint8_t *path, size_t path_len) {
-    if (!path || path_len == 0 || path_len >= 512u) {
+    if (!path || path_len == 0 || path_len >= 512u || memchr(path, '\0', path_len) != NULL) {
         return;
     }
     char cstr[512];
@@ -450,25 +512,39 @@ int32_t jam_os_compile_ll_rlimit(
     const uint8_t *ll_bytes, size_t ll_len,
     const uint8_t *out_path, size_t out_path_len
 ) {
-    if (!ll_bytes || !out_path || out_path_len == 0 || out_path_len >= 480u) {
+    if (!ll_bytes || !out_path || out_path_len == 0 || out_path_len >= 440u ||
+        memchr(out_path, '\0', out_path_len) != NULL) {
         return -1;
     }
     char out_cstr[512];
-    char ll_cstr[520];
     memcpy(out_cstr, out_path, out_path_len);
     out_cstr[out_path_len] = '\0';
-    snprintf(ll_cstr, sizeof(ll_cstr), "%s.ll", out_cstr);
+    if (out_cstr[0] == '-' || out_cstr[0] == '@') {
+        return -1;
+    }
+    static uint32_t g_ll_seq = 0;
+    char ll_cstr[512];
+    int ln = snprintf(ll_cstr, sizeof(ll_cstr), "%s.%d.%u.ll", out_cstr, (int)getpid(), ++g_ll_seq);
+    if (ln <= 0 || (size_t)ln >= sizeof(ll_cstr)) {
+        return -1;
+    }
 
-    FILE *f = fopen(ll_cstr, "wb");
-    if (!f) {
+    int fd = open(ll_cstr, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
         return -2;
     }
-    if (ll_len > 0 && fwrite(ll_bytes, 1, ll_len, f) != ll_len) {
-        fclose(f);
-        unlink(ll_cstr);
-        return -3;
+    size_t written = 0;
+    while (written < ll_len) {
+        ssize_t n = write(fd, ll_bytes + written, ll_len - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(fd);
+            unlink(ll_cstr);
+            return -3;
+        }
+        written += (size_t)n;
     }
-    fclose(f);
+    close(fd);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -488,7 +564,7 @@ int32_t jam_os_compile_ll_rlimit(
         (void)setrlimit(RLIMIT_CORE, &lim);
         char *argv[] = {
             "clang", "-O3", "-fPIC", "-shared", "-Wno-override-module",
-            ll_cstr, "-o", out_cstr, NULL
+            "-o", out_cstr, "--", ll_cstr, NULL
         };
         execvp("clang", argv);
         _exit(127);

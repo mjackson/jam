@@ -3,13 +3,15 @@ set -euo pipefail
 
 # Mechanical C safety & budget guardrail for Jam.
 # Enforces:
-#   1. Explicit allowlist of first-party C files under runtime/
-#   2. Hard total line-count cap (ratcheted down as C is migrated to Blood)
-#   3. Zero forbidden unsafe libc calls
-#   4. Zero strict clang warnings (-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror)
-#   5. Zero Clang Static Analyzer warnings
+#   1. Explicit allowlist of first-party C/H files across the ENTIRE repo (no symlinks, no deep subdirs, no stray C/C++/asm)
+#   2. package.blood `c_sources` cross-check against ALLOWED_FILES + third_party/quickjs-ng/
+#   3. Hard total line-count cap (ratcheted tightly down as C is migrated to Blood)
+#   4. Zero forbidden unsafe libc calls (source grep + compiled object `nm -u` symbol check)
+#   5. Zero diagnostic-suppression escapes (`#pragma clang diagnostic ignored`, `__clang_analyzer__`)
+#   6. Zero strict clang warnings (-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror)
+#   7. Zero Clang Static Analyzer warnings
 
-MAX_C_LOC=5900
+MAX_C_LOC=5650
 
 ALLOWED_FILES=(
     "runtime/aot_abi.c"
@@ -31,25 +33,49 @@ ALLOWED_FILES=(
     "runtime/zygote.h"
 )
 
-# 1. Verify exact allowlist (no unapproved C/H files added under runtime/).
-actual_files=()
-while IFS= read -r f; do
-    actual_files+=("$f")
-done < <(find runtime -maxdepth 2 -type f \( -name '*.c' -o -name '*.h' \) | sort)
-
-for f in "${actual_files[@]}"; do
-    found=0
+is_allowed() {
+    local target="$1"
     for a in "${ALLOWED_FILES[@]}"; do
-        if [[ "$f" == "$a" ]]; then
-            found=1
-            break
+        if [[ "$target" == "$a" ]]; then
+            return 0
         fi
     done
-    if [[ "$found" -eq 0 ]]; then
-        echo "FAIL: unapproved C file '$f' (see AGENTS.md and scripts/check_c.sh)" >&2
+    return 1
+}
+
+# 1a. Forbid symlinks anywhere under runtime/.
+if find runtime -type l | grep -q .; then
+    echo "FAIL: symlinks are forbidden under runtime/" >&2
+    exit 1
+fi
+
+# 1b. Scan ENTIRE repo (excluding third_party/, .cache/, .blood/, .git/) for ANY C/C++/asm/inc files.
+actual_files=()
+while IFS= read -r f; do
+    f="${f#./}"
+    if [[ "$f" == "bench/qjs_bench.c" ]]; then
+        continue
+    fi
+    if ! is_allowed "$f"; then
+        echo "FAIL: unapproved C/C++/asm file '$f' (see AGENTS.md and scripts/check_c.sh)" >&2
         exit 1
     fi
-done
+    actual_files+=("$f")
+done < <(find . \
+    \( -path './third_party' -o -path './.cache' -o -path './.blood' -o -path './.git' -o -path './target' -o -path './build' \) -prune -o \
+    -type f \( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.S' -o -name '*.s' -o -name '*.inc' -o -name '*.inl' \) \
+    -print | sort)
+
+# 1c. Cross-check package.blood `c_sources` entries against ALLOWED_FILES + third_party/quickjs-ng/.
+while IFS= read -r src; do
+    if [[ "$src" == third_party/quickjs-ng/*.c ]]; then
+        continue
+    fi
+    if ! is_allowed "$src"; then
+        echo "FAIL: unapproved c_sources entry '$src' in package.blood" >&2
+        exit 1
+    fi
+done < <(awk '/c_sources:/{flag=1;next} /\]/{if(flag)flag=0} flag' package.blood | grep -Eo '"[^"]+"' | tr -d '"')
 
 # 2. Enforce hard C line-count cap.
 total_loc=0
@@ -63,9 +89,13 @@ if [[ "$total_loc" -gt "$MAX_C_LOC" ]]; then
     exit 1
 fi
 
-# 3. Forbid unsafe libc functions in runtime/*.c and runtime/*.h.
-if grep -En '\b(strcpy|strcat|sprintf|vsprintf|gets|sscanf)\s*\(' "${actual_files[@]}"; then
-    echo "FAIL: forbidden unsafe C string function found in runtime/" >&2
+# 3. Forbid unsafe libc functions & analyzer/diagnostic-suppression pragmas in runtime/*.
+if grep -En '\b(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)\s*\(' "${actual_files[@]}"; then
+    echo "FAIL: forbidden unsafe C API found in runtime/" >&2
+    exit 1
+fi
+if grep -En 'pragma\s+clang\s+diagnostic\s+ignored|__clang_analyzer__|GCC\s+diagnostic\s+ignored' "${actual_files[@]}"; then
+    echo "FAIL: diagnostic/analyzer suppression pragma found in runtime/" >&2
     exit 1
 fi
 
@@ -83,22 +113,31 @@ for f in "${actual_files[@]}"; do
     HOST_C_FILES+=("$f")
 done
 
-# 5. Strict clang syntax + warning check (-Werror) with third_party as -isystem.
-clang -fsyntax-only -std=c11 -DQUICKJS_NG_BUILD \
-    -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
-    -Iruntime -isystem third_party/quickjs-ng \
-    "${HOST_C_FILES[@]}"
-echo "check-c: strict clang -Werror passed (${#HOST_C_FILES[@]} files)"
+TMP_DIR="$(mktemp -d /tmp/jam_check_c.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# 5. Strict clang compile (-Werror) + compiled object `nm -u` unsafe-symbol audit.
+for f in "${HOST_C_FILES[@]}"; do
+    obj="$TMP_DIR/$(basename "$f").o"
+    clang -c -std=c11 -DQUICKJS_NG_BUILD \
+        -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
+        -Iruntime -isystem third_party/quickjs-ng \
+        "$f" -o "$obj"
+    if nm -u "$obj" | grep -Eq '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)'; then
+        echo "FAIL: compiled object '$f' imports forbidden unsafe libc symbol!" >&2
+        nm -u "$obj" | grep -E '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)' >&2
+        exit 1
+    fi
+done
+echo "check-c: strict clang -Werror + nm unsafe-symbol check passed (${#HOST_C_FILES[@]} files)"
 
 # 6. Clang Static Analyzer (zero warnings).
-TMP_PLIST="$(mktemp /tmp/jam_clang_sa.XXXXXX.plist)"
-trap 'rm -f "$TMP_PLIST"' EXIT
 sa_failed=0
 for f in "${HOST_C_FILES[@]}"; do
     out="$(clang --analyze -std=c11 -DQUICKJS_NG_BUILD \
         -Iruntime -isystem third_party/quickjs-ng \
         -Xanalyzer -analyzer-output=text \
-        "$f" -o "$TMP_PLIST" 2>&1)"
+        "$f" -o "$TMP_DIR/sa.plist" 2>&1)"
     if [[ -n "$out" ]]; then
         echo "$out" >&2
         sa_failed=1

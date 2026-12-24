@@ -60,12 +60,13 @@ enum JamUrlField {
 
 /* Buffer encoding IDs for JAM_WEB_OP_BUF_ENCODE / JAM_WEB_OP_BUF_DECODE. */
 enum JamBufEncoding {
-    JAM_BUF_ENC_UTF8      = 0,
-    JAM_BUF_ENC_HEX       = 1,
-    JAM_BUF_ENC_BASE64    = 2,
-    JAM_BUF_ENC_BASE64URL = 3,
-    JAM_BUF_ENC_LATIN1    = 4,
-    JAM_BUF_ENC_ASCII     = 5,
+    JAM_BUF_ENC_UTF8         = 0,
+    JAM_BUF_ENC_HEX          = 1,
+    JAM_BUF_ENC_BASE64       = 2,
+    JAM_BUF_ENC_BASE64URL    = 3,
+    JAM_BUF_ENC_LATIN1       = 4,
+    JAM_BUF_ENC_ASCII        = 5,
+    JAM_BUF_ENC_LATIN1_UTF16 = 6,
 };
 
 typedef int32_t (*JamWebDispatchFn)(

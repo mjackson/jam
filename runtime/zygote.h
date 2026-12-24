@@ -8,10 +8,101 @@
 extern "C" {
 #endif
 
-/* Minimal C zygote fork-server bootstrap; all host IPC & lifecycle live in Blood. */
+/* Minimal OS/C-ABI bootstrap primitives for the Blood Zygote & Worker event loops
+ * (`src/ipc/worker_loop.blood`). All IPC framing, stream state machines, flow control,
+ * and scheduling live in native Blood. */
+
+typedef struct JamWorkerRt JamWorkerRt;
+
 void jam_zygote_enable_reexec(void);
-int32_t jam_zygote_run_reexec(void);
-int32_t jam_zygote_start_fd(int32_t *out_ctrl_fd, size_t out_ctrl_cap, int32_t *out_pid, size_t out_pid_cap);
+int32_t jam_zygote_prepare_reexec_fd(void);
+int32_t jam_zygote_start_or_child(
+    int32_t *out_ctrl_fd, size_t out_ctrl_cap,
+    int32_t *out_pid, size_t out_pid_cap
+);
+int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap);
+int32_t jam_zygote_recv_spawn_req(
+    int32_t ctrl_fd,
+    int32_t *out_ipc_fd, size_t out_ipc_cap,
+    uint8_t *out_path, size_t out_path_cap
+);
+int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd);
+void jam_zygote_exit(int32_t code);
+
+/* Worker C-ABI runtime & per-slot execution primitives (dlopen, seccomp, ITIMER, QuickJS). */
+JamWorkerRt *jam_worker_rt_open(
+    int32_t ipc_fd,
+    const uint8_t *so_path, size_t so_path_len,
+    int32_t zygote_has_ns
+);
+void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd);
+int32_t jam_worker_rt_has_qjs(const JamWorkerRt *rt);
+void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb);
+void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt);
+
+int32_t jam_worker_slot_init(
+    JamWorkerRt *rt,
+    uint32_t slot_idx,
+    uint32_t stream_id,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len
+);
+int32_t jam_worker_slot_exec_sync(
+    JamWorkerRt *rt,
+    uint32_t slot_idx,
+    const uint8_t *body, size_t body_len,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+void jam_worker_slot_force_timeout(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
+int32_t jam_worker_slot_prepare_response(
+    JamWorkerRt *rt,
+    uint32_t slot_idx,
+    uint32_t stream_id,
+    int32_t any_other_suspended,
+    uint16_t *out_status, size_t out_status_cap,
+    uint8_t *out_ct, size_t out_ct_cap,
+    uint16_t *out_ct_len, size_t out_ct_len_cap,
+    uint64_t *out_body_len, size_t out_body_len_cap,
+    int32_t *out_poisoned, size_t out_poisoned_cap
+);
+uint64_t jam_worker_slot_copy_body(
+    const JamWorkerRt *rt,
+    uint32_t slot_idx,
+    uint64_t offset,
+    uint8_t *out_buf, size_t out_cap
+);
+void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
+
+int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt);
+uint64_t jam_worker_qjs_next_timer_ns(const JamWorkerRt *rt);
+int32_t jam_worker_qjs_has_due_timer(
+    const JamWorkerRt *rt,
+    uint64_t now_ns,
+    uint32_t *out_sid, size_t out_sid_cap
+);
+int32_t jam_worker_qjs_run_due_timer(
+    JamWorkerRt *rt,
+    int32_t slot_idx,
+    uint64_t now_ns,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+int32_t jam_worker_qjs_pump_jobs(
+    JamWorkerRt *rt,
+    int32_t slot_idx,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+int32_t jam_worker_qjs_poll_settled(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
 
 #ifdef __cplusplus
 }

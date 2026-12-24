@@ -11,6 +11,7 @@ typedef struct JamArenaChunk {
     struct JamArenaChunk *next;
     size_t capacity;
     size_t used;
+    size_t pad;
     unsigned char data[];
 } JamArenaChunk;
 
@@ -39,7 +40,27 @@ static size_t align_up(size_t value, size_t align) {
     return (value + mask) & ~mask;
 }
 
+static size_t chunk_aligned_offset(const JamArenaChunk *chunk, size_t align) {
+    if (align <= 1) {
+        return chunk->used;
+    }
+    if ((align & (align - 1)) != 0) {
+        align = 8;
+    }
+    uintptr_t cur = (uintptr_t)(chunk->data + chunk->used);
+    uintptr_t mask = (uintptr_t)(align - 1u);
+    uintptr_t rem = cur & mask;
+    size_t pad = rem == 0 ? 0u : (size_t)(align - rem);
+    if (chunk->used > SIZE_MAX - pad) {
+        return SIZE_MAX;
+    }
+    return chunk->used + pad;
+}
+
 static JamArenaChunk *alloc_chunk(size_t capacity) {
+    if (capacity > SIZE_MAX - sizeof(JamArenaChunk)) {
+        return NULL;
+    }
     JamArenaChunk *chunk = (JamArenaChunk *)malloc(sizeof(JamArenaChunk) + capacity);
     if (!chunk) {
         return NULL;
@@ -47,6 +68,7 @@ static JamArenaChunk *alloc_chunk(size_t capacity) {
     chunk->next = NULL;
     chunk->capacity = capacity;
     chunk->used = 0;
+    chunk->pad = 0;
     return chunk;
 }
 
@@ -84,7 +106,7 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
     }
 
     JamArenaChunk *chunk = arena->current;
-    size_t offset = align_up(chunk->used, align);
+    size_t offset = chunk_aligned_offset(chunk, align);
     if (offset <= chunk->capacity && size <= chunk->capacity - offset) {
         chunk->used = offset + size;
         arena->total_used += size;
@@ -93,7 +115,7 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
 
     while (chunk->next != NULL) {
         chunk = chunk->next;
-        offset = align_up(chunk->used, align);
+        offset = chunk_aligned_offset(chunk, align);
         if (offset <= chunk->capacity && size <= chunk->capacity - offset) {
             arena->current = chunk;
             chunk->used = offset + size;
@@ -132,7 +154,11 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
     chunk->next = fresh;
     arena->current = fresh;
     arena->total_capacity += next_cap;
-    offset = align_up(0, align);
+    offset = chunk_aligned_offset(fresh, align);
+    if (offset > fresh->capacity || size > fresh->capacity - offset) {
+        arena->oom_hit = 1;
+        return NULL;
+    }
     fresh->used = offset + size;
     arena->total_used += size;
     return fresh->data + offset;
@@ -199,6 +225,13 @@ static void host_str_concat(
     const uint8_t *b_ptr, uint64_t b_len,
     const uint8_t **out_ptr, uint64_t *out_len
 ) {
+    if (!a_ptr) a_len = 0;
+    if (!b_ptr) b_len = 0;
+    if (a_len > (uint64_t)SIZE_MAX || b_len > (uint64_t)SIZE_MAX - a_len) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
     uint64_t total = a_len + b_len;
     if (total == 0) {
         *out_ptr = (const uint8_t *)"";
@@ -211,10 +244,10 @@ static void host_str_concat(
         *out_len = 0;
         return;
     }
-    if (a_len > 0 && a_ptr) {
+    if (a_len > 0) {
         memcpy(buf, a_ptr, (size_t)a_len);
     }
-    if (b_len > 0 && b_ptr) {
+    if (b_len > 0) {
         memcpy(buf + a_len, b_ptr, (size_t)b_len);
     }
     *out_ptr = buf;
@@ -239,7 +272,7 @@ static void host_f64_to_str(
             memcpy(tmp, "Infinity", 8);
             n = 8;
         }
-    } else if (val == (double)(int64_t)val && fabs(val) < 1e15) {
+    } else if (fabs(val) < 1e15 && val == (double)(int64_t)val) {
         n = snprintf(tmp, sizeof(tmp), "%lld", (long long)(int64_t)val);
     } else {
         n = snprintf(tmp, sizeof(tmp), "%.15g", val);
@@ -294,7 +327,7 @@ static void host_response_set(
     }
     ctx->res_status = status > 0 ? status : 200;
     ctx->res_body_ptr = body_ptr ? body_ptr : (const uint8_t *)"";
-    ctx->res_body_len = body_len;
+    ctx->res_body_len = body_ptr ? body_len : 0u;
     if (ct_ptr && ct_len > 0) {
         ctx->res_ct_ptr = ct_ptr;
         ctx->res_ct_len = ct_len;
@@ -314,6 +347,9 @@ static int32_t host_str_eq(
     }
     if (a_len == 0) {
         return 1;
+    }
+    if (!a_ptr || !b_ptr) {
+        return 0;
     }
     return memcmp(a_ptr, b_ptr, (size_t)a_len) == 0 ? 1 : 0;
 }
@@ -352,8 +388,9 @@ static void host_throw_error(JamRequestCtx *ctx, const uint8_t *msg_ptr, uint64_
         return;
     }
     char tmp[512];
-    size_t n = msg_len < sizeof(tmp) - 1 ? (size_t)msg_len : sizeof(tmp) - 1;
-    if (msg_ptr && n > 0) {
+    uint64_t eff_len = msg_ptr ? msg_len : 0u;
+    size_t n = eff_len < sizeof(tmp) - 1 ? (size_t)eff_len : sizeof(tmp) - 1;
+    if (n > 0) {
         memcpy(tmp, msg_ptr, n);
     }
     tmp[n] = '\0';
