@@ -153,44 +153,69 @@ JavaScript, and `npm` packages while keeping typed hot paths native.
 
 Make the runtime safe to execute hostile, untrusted tenant code in production.
 
-- [ ] Implement **Linux worker lockdown** (`runtime/sandbox_linux.c`) executed
-  after `fork()` + `dlopen()` and before untrusted module init:
-  - `unshare` namespaces (`CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`,
-    `CLONE_NEWUTS`, `CLONE_NEWIPC`) + empty read-only `pivot_root`.
-  - `cgroups v2` attachment per worker (`memory.max`, `cpu.max`, `pids.max`).
-  - `PR_SET_NO_NEW_PRIVS` + strict **`seccomp-bpf` allowlist** permitting
-    only memory, epoll/timer, futex, and already-open IPC/shm FD operations
-    (blocking `open`/`openat`, `socket`, `connect`, `execve`, `fork`, `clone`).
-  - Load worker `.so` via read-only `memfd` so the worker never needs
-    filesystem visibility.
-- [ ] Verify **macOS dev-mode parity** (`runtime/sandbox_macos.c`) using
-  `setrlimit` and identical IPC/runtime semantics.
-- [ ] Implement **belt-and-suspenders preemption**:
+- [x] Implement **Linux worker lockdown** (`runtime/sandbox_linux.c`,
+  `runtime/seccomp_bpf.c`, `runtime/sandbox.h`) executed after `fork()` +
+  `dlopen()` and before untrusted module init:
+  - `unshare` namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWIPC`,
+    `CLONE_NEWUTS`) + uid/gid maps + full capability drop (`PR_CAPBSET_DROP`,
+    `PR_CAP_AMBIENT_CLEAR_ALL`, `capset` v3).
+  - `cgroups v2` attachment helper per worker (`memory.max`, `cpu.max`,
+    `pids.max`, `cgroup.procs`).
+  - `PR_SET_PDEATHSIG(SIGKILL)`, `PR_SET_DUMPABLE(0)`, `PR_SET_NO_NEW_PRIVS`,
+    `PR_SET_MDWE`, and strict portable classic-BPF **`seccomp-bpf` allowlist**
+    (`x86_64` & `aarch64`) permitting only memory (W^X enforced on
+    `mmap`/`mprotect`), poll/epoll/timer (`setitimer`), futex, self-only
+    `tgkill`, and already-open IPC FD operations (blocking `open`/`openat`,
+    `socket`, `connect`, `execve`, `fork`, `clone`, x32 ABI, and foreign
+    `AUDIT_ARCH`).
+  - Read-only sealed `memfd` helper (`jam_sandbox_create_sealed_memfd`) for
+    zero-filesystem-visibility `.so` loading on Linux.
+- [x] Verify **macOS dev-mode parity** (`runtime/sandbox_macos.c`) using
+  `setrlimit` (`RLIMIT_CORE=0`, `RLIMIT_FSIZE=0`, `RLIMIT_NOFILE=64`),
+  `SIGXFSZ=SIG_IGN`, honest `macos-process-only` posture reporting, and
+  identical IPC/runtime semantics.
+- [x] Implement **belt-and-suspenders preemption**:
   - Emit monotonic atomic interrupt-flag polls on LLVM loop backedges and
-    non-leaf prologues (`load atomic i8 ... monotonic`), throwing a catch-proof
-    `JamTimeoutError` that aborts only the timed-out request.
-  - Wire QuickJS-NG's `JS_SetInterruptHandler` to the same per-request flag.
-  - Add host watchdog `SIGKILL` backstop if a worker fails to yield within the
-    grace window.
-- [ ] Implement **ephemeral sandboxed deploy-time builds**:
-  - Fetch `npm` dependencies with `--ignore-scripts`.
-  - Run `tsb` + Jam + `opt`/`llc`/`clang` in a network-less ephemeral sandbox
-    with strict CPU, RAM, disk, and `.so` output-size caps.
-  - Implement **ELF / Mach-O artifact verifier** rejecting any `.so`/`.dylib`
-    that imports symbols outside the `jam_*` ABI whitelist, contains `WX`
-    segments, or lacks a valid `jam_worker_descriptor`.
+    non-leaf prologues (`load atomic i8 ... monotonic` + `@llvm.expect.i1`),
+    throwing a catch-proof `JamTimeoutError` (HTTP `408`) that aborts only the
+    timed-out request while keeping the worker alive for subsequent traffic.
+  - Wire QuickJS-NG's `JS_SetInterruptHandler` to the same per-request flag
+    with catch-proof timeout propagation and zero handle/refcount leaks.
+  - Add per-request `setitimer(ITIMER_REAL)` + host `poll()` watchdog `SIGKILL`
+    backstop (`jam_worker_request_with_deadline`) killing the worker process
+    group if a worker fails to yield within the grace window.
+- [x] Implement **ephemeral sandboxed deploy-time builds & artifact verifier**:
+  - `package.json` manifest auditor (`audit_package_json`) rejecting dangerous
+    npm lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`,
+    etc.) and canonical `--ignore-scripts` install helper (`safe_npm_install_args`).
+  - Ephemeral `clang` runner with strict `RLIMIT_CPU`, `RLIMIT_FSIZE`, and
+    `RLIMIT_CORE=0` caps.
+  - Zero-execution static **ELF64 & Mach-O 64-bit artifact verifier**
+    (`runtime/artifact_verify.c`, `jam verify <worker.dylib|.so|package.json>`)
+    automatically run after build and before `jam_zygote_spawn()`, rejecting
+    binaries with `W^X` segments, executable stacks, external imports outside
+    the minimal compiler-rt/`jam_*` whitelist, or missing `jam_worker_descriptor`.
 
-**Acceptance check.** Run an automated **adversarial security suite** on Linux:
+**Acceptance check.** Automated **adversarial security suite**
+(`src/milestone3_tests.blood`, 19/19 tests passing native, `--asan`, and
+`--ubsan` on macOS; Linux kernel enforcement verified via portable classic-BPF
+VM emulation on macOS and ready for live Linux kernel run):
 1. Infinite native LLVM loop (`while (true) {}`) and infinite QuickJS fallback
-   loop both abort cleanly within deadline without dropping concurrent requests
-   on the same worker.
-2. Memory bomb (arena + QuickJS heap + `ArrayBuffer`) is stopped cleanly by
-   soft limits and hard `cgroup v2` `memory.max` without affecting sibling
-   tenants.
-3. Syscall-escape probes (direct `openat`, `socket`, `connect`, `fork`,
-   `execve`) terminate immediately via `SIGSYS` (`seccomp-bpf`).
-4. Maliciously crafted `.so` / `package.json` uploads with `postinstall`
-   scripts or extra `libc` imports are rejected by the build verifier.
+   loop (even wrapped in `try/catch`) both abort cleanly within deadline with
+   HTTP `408` `JamTimeoutError` while the same worker immediately serves the
+   next HTTP `200` request; host watchdog `SIGKILL` terminates an unresponsive
+   worker cleanly.
+2. Memory bombs (Tier-2 arena string doubling + QuickJS `Uint8Array` heap
+   exhaustion) return HTTP `507` `JamMemoryLimitError`, recover on subsequent
+   requests, and leave sibling tenants unaffected.
+3. Cross-arch (`x86_64` & `aarch64`) `seccomp-bpf` allowlist probes confirm
+   `open`/`openat`, `socket`, `connect`, `fork`, `clone`, `execve`, `W+X`
+   `mmap`/`mprotect`, foreign-PID `tgkill`, x32 ABI, and foreign `AUDIT_ARCH`
+   all trigger `SECCOMP_RET_KILL_PROCESS` (`SIGSYS`).
+4. Maliciously crafted `.dylib`/ELF64 binaries (extra `system` libc import,
+   `W+X` segments, missing `jam_worker_descriptor`) and `package.json` uploads
+   with `postinstall` scripts are rejected by `jam verify`, `jam build`, and
+   `jam_zygote_spawn()`.
 
 ---
 

@@ -111,6 +111,8 @@ struct JamHostApi {
         const uint8_t *ptr, uint64_t len
     );
     int32_t (*qjs_dispatch_fallback_fetch)(JamRequestCtx *ctx); /* field 18 */
+    /* Milestone 3: Catch-proof preemption timeout abort */
+    void (*throw_timeout)(JamRequestCtx *ctx);                  /* field 19 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -144,6 +146,10 @@ struct JamRequestCtx {
     int32_t pad1;                          /* field 25 (offset 420) */
     const uint8_t *exc_msg_ptr;            /* field 26 (offset 424) */
     uint64_t exc_msg_len;                  /* field 27 (offset 432) */
+    /* Milestone 3: Belt-and-suspenders preemption flag & catch-proof timeout */
+    volatile uint8_t *interrupt_flag;      /* field 28 (offset 440) */
+    int32_t is_timeout;                    /* field 29 (offset 448) */
+    int32_t pad2;                          /* field 30 (offset 452) */
 };
 
 typedef struct JamWorkerDescriptor {
@@ -167,6 +173,8 @@ JamArena *jam_arena_create(size_t initial_bytes, size_t max_bytes);
 void *jam_arena_alloc(JamArena *arena, size_t size, size_t align);
 void jam_arena_reset(JamArena *arena);
 size_t jam_arena_used(const JamArena *arena);
+int32_t jam_arena_oom(const JamArena *arena);
+void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes);
 void jam_arena_destroy(JamArena *arena);
 
 /* Host API vtable passed to AOT worker shared libraries on load. */

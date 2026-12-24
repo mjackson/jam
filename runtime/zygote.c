@@ -1,8 +1,10 @@
 #include "zygote.h"
 
 #include "aot_abi.h"
+#include "artifact_verify.h"
 #include "ipc.h"
 #include "qjs_adapter.h"
+#include "sandbox.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -106,6 +109,44 @@ static uint16_t decode_u16(const uint8_t *src) {
     return (uint16_t)(((uint16_t)src[0]) | ((uint16_t)src[1] << 8));
 }
 
+static void encode_u32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xffu);
+    dst[1] = (uint8_t)((v >> 8) & 0xffu);
+    dst[2] = (uint8_t)((v >> 16) & 0xffu);
+    dst[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t decode_u32(const uint8_t *src) {
+    return ((uint32_t)src[0])
+         | ((uint32_t)src[1] << 8)
+         | ((uint32_t)src[2] << 16)
+         | ((uint32_t)src[3] << 24);
+}
+
+/* Worker-local monotonic interrupt byte polled by LLVM loop backedges and QuickJS-NG. */
+static volatile uint8_t g_worker_interrupt_flag = 0;
+
+static void worker_sigalrm_handler(int sig) {
+    (void)sig;
+    g_worker_interrupt_flag = 1;
+}
+
+static void arm_request_timer_ms(uint32_t timeout_ms) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    if (timeout_ms > 0) {
+        it.it_value.tv_sec = (time_t)(timeout_ms / 1000u);
+        it.it_value.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
+    }
+    (void)setitimer(ITIMER_REAL, &it, NULL);
+}
+
+static void disarm_request_timer(void) {
+    struct itimerval zero;
+    memset(&zero, 0, sizeof(zero));
+    (void)setitimer(ITIMER_REAL, &zero, NULL);
+}
+
 /* ---- Worker process event loop ---- */
 
 static int wait_readable(int fd) {
@@ -125,7 +166,9 @@ static int wait_readable(int fd) {
     }
 }
 
-static void worker_process_main(int ipc_fd, const char *so_path) {
+static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_has_ns) {
+    /* Step 1: Load and resolve the verified worker artifact BEFORE installing
+     * seccomp-bpf / W^X lockdown (dlopen requires openat + mmap(PROT_EXEC)). */
     void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", so_path, dlerror());
@@ -135,6 +178,27 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
     if (!desc || desc->abi_version != JAM_AOT_ABI_VERSION || !desc->fetch_fn) {
         fprintf(stderr, "jam worker: invalid jam_worker_descriptor in %s\n", so_path);
         _exit(11);
+    }
+
+    /* Step 2: Install SIGALRM preemption handler and apply full OS sandbox lockdown
+     * strictly BEFORE any untrusted module init or QuickJS-NG evaluation runs. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = worker_sigalrm_handler;
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGALRM, &sa, NULL);
+
+    JamSandboxConfig sb_cfg;
+    memset(&sb_cfg, 0, sizeof(sb_cfg));
+    sb_cfg.max_memory_bytes = 64u * 1024u * 1024u;
+    sb_cfg.max_open_files = 64u;
+    sb_cfg.require_namespaces = 0;
+    sb_cfg.enable_seccomp = 1;
+    sb_cfg.enable_mdwe = 1;
+    int32_t worker_posture = JAM_SANDBOX_PROCESS_ONLY;
+    if (jam_sandbox_apply_worker(&sb_cfg, zygote_has_ns, &worker_posture) != 0) {
+        fprintf(stderr, "jam worker: sandbox lockdown failed\n");
+        _exit(13);
     }
 
     /* Tiny 4 KiB initial Tier-2 per-request bump arena (grows on demand up to 8 MiB
@@ -185,6 +249,7 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
     uint8_t *body_buf = NULL;
     size_t body_cap = 0;
     int is_first_req = 1;
+    uint32_t default_timeout_ms = 0;
 
     for (;;) {
         JamIpcHeader hdr;
@@ -193,6 +258,27 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
         }
         if (hdr.opcode == JAM_OP_SHUTDOWN) {
             break;
+        }
+        if (hdr.opcode == JAM_OP_SET_LIMITS) {
+            if (hdr.length == 16u) {
+                uint8_t lbuf[16];
+                if (jam_ipc_read_all(ipc_fd, lbuf, 16u) != 0) {
+                    break;
+                }
+                default_timeout_ms = decode_u32(lbuf + 0);
+                uint32_t qjs_kb = decode_u32(lbuf + 4);
+                uint32_t arena_kb = decode_u32(lbuf + 8);
+                if (qjs_kb > 0 && qjs_rt) {
+                    jam_qjs_set_memory_limit(qjs_rt, (uint64_t)qjs_kb * 1024ull);
+                }
+                if (arena_kb > 0) {
+                    jam_arena_set_max_bytes(arena, (size_t)arena_kb * 1024u);
+                }
+                if (jam_ipc_send_frame(ipc_fd, hdr.stream_id, JAM_OP_PONG, 0, NULL, 0) != 0) {
+                    break;
+                }
+            }
+            continue;
         }
         if (hdr.opcode == JAM_OP_PING) {
             if (hdr.length > 0) {
@@ -232,15 +318,20 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
         }
         uint16_t method_len = decode_u16(head_buf + 0);
         uint16_t url_len = decode_u16(head_buf + 2);
-        if ((uint32_t)(4u + method_len + url_len) > hdr.length) {
+        uint32_t base_len = (uint32_t)(4u + method_len + url_len);
+        if (base_len > hdr.length) {
             break;
+        }
+        uint32_t req_timeout_ms = default_timeout_ms;
+        if ((hdr.flags & JAM_REQ_FLAG_HAS_TIMEOUT) != 0 && base_len + 4u <= hdr.length) {
+            req_timeout_ms = decode_u32(head_buf + base_len);
         }
         const uint8_t *method_ptr = head_buf + 4;
         const uint8_t *url_ptr = head_buf + 4 + method_len;
 
         size_t body_len = 0;
         /* Read optional REQ_BODY frames until STREAM_END. */
-        if ((hdr.flags & 1u) == 0) {
+        if ((hdr.flags & JAM_REQ_FLAG_NO_BODY) == 0) {
             for (;;) {
                 JamIpcHeader bhdr;
                 if (jam_ipc_recv_header(ipc_fd, &bhdr) != 0) {
@@ -270,7 +361,9 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
             }
         }
 
-        /* Execute AOT async fetch(req) inside Tier-2 per-request bump arena. */
+        /* Execute AOT async fetch(req) inside Tier-2 per-request bump arena
+         * armed with the monotonic preemption interrupt flag & deadline timer. */
+        g_worker_interrupt_flag = 0;
         JamRequestCtx ctx;
         memset(&ctx, 0, sizeof(ctx));
         ctx.arena = arena;
@@ -285,15 +378,20 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
         ctx.qjs_ctx = qjs_ctx;
         ctx.frames = desc->frames;
         ctx.frame_count = desc->frame_count;
+        ctx.interrupt_flag = &g_worker_interrupt_flag;
         if (qjs_ctx) {
             jam_qjs_set_active_req(qjs_ctx, &ctx);
+        }
+
+        if (req_timeout_ms > 0) {
+            arm_request_timer_ms(req_timeout_ms);
         }
 
         desc->fetch_fn(&ctx);
 
         /* Drive any suspended async state-machine continuations on the worker loop. */
         int steps = 0;
-        while (ctx.has_pending && !ctx.has_exception && steps < 100000) {
+        while (ctx.has_pending && !ctx.has_exception && !ctx.is_timeout && g_worker_interrupt_flag == 0 && steps < 100000) {
             void *frame = ctx.pending_frame;
             JamAsyncResumeFn fn = ctx.pending_fn;
             double val = ctx.pending_val;
@@ -305,6 +403,24 @@ static void worker_process_main(int ipc_fd, const char *so_path) {
             }
             steps++;
         }
+
+        if (req_timeout_ms > 0) {
+            disarm_request_timer();
+        }
+        /* Guarantee catch-proof 408 timeout or 507 arena OOM response even if user code
+         * exited early without setting a response. */
+        if ((g_worker_interrupt_flag != 0 || ctx.is_timeout) && ctx.res_status != 408) {
+            api->throw_timeout(&ctx);
+        } else if (jam_arena_oom(arena) && !ctx.is_timeout && ctx.res_status != 507) {
+            static const char kArenaOom[] = "JamMemoryLimitError: per-request arena limit exceeded";
+            ctx.res_status = 507;
+            ctx.res_body_ptr = (const uint8_t *)kArenaOom;
+            ctx.res_body_len = sizeof(kArenaOom) - 1;
+            ctx.res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+            ctx.res_ct_len = 25;
+            ctx.res_ready = 1;
+        }
+        g_worker_interrupt_flag = 0;
 
         /* Send RES_HEAD (status u16 + ct_len u16 + ct_bytes) + RES_BODY + STREAM_END. */
         uint8_t res_head[512];
@@ -372,10 +488,12 @@ done:
 /* ---- Zygote fork-server loop ---- */
 
 static void zygote_process_main(int ctrl_fd) {
-    /* Reap exited worker grandchildren automatically and harden baseline RLIMITs. */
+    /* Reap exited worker grandchildren automatically and harden baseline RLIMITs/namespaces. */
     signal(SIGCHLD, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     apply_zygote_baseline_hardening();
+    int32_t zygote_has_ns = 0;
+    (void)jam_sandbox_apply_zygote(&zygote_has_ns);
     trim_heap_before_fork();
 
     pid_t zygote_pid = getpid();
@@ -403,7 +521,7 @@ static void zygote_process_main(int ctrl_fd) {
             (void)zygote_pid;
 #endif
             close(ctrl_fd);
-            worker_process_main(worker_ipc_fd, so_path);
+            worker_process_main(worker_ipc_fd, so_path, zygote_has_ns);
             _exit(0);
         }
         if (child > 0) {
@@ -521,6 +639,16 @@ JamWorkerHandle *jam_zygote_spawn(JamZygote *zygote, const uint8_t *so_path, siz
     if (!zygote || !so_path || so_path_len == 0 || so_path_len >= JAM_SPAWN_PATH_MAX) {
         return NULL;
     }
+    /* Zero-execution static ELF64 / Mach-O verification strictly BEFORE sending the
+     * shared library path to the zygote for dlopen(). */
+    uint8_t verify_err[256];
+    size_t verify_err_len = 0;
+    if (jam_verify_artifact(so_path, so_path_len, JAM_ARTIFACT_DEFAULT_MAX_BYTES,
+                            verify_err, sizeof(verify_err) - 1, &verify_err_len) != JAM_VERIFY_OK) {
+        verify_err[verify_err_len] = '\0';
+        fprintf(stderr, "jam host: rejected worker artifact: %s\n", (const char *)verify_err);
+        return NULL;
+    }
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
         return NULL;
@@ -555,6 +683,13 @@ JamWorkerHandle *jam_zygote_spawn(JamZygote *zygote, const uint8_t *so_path, siz
 
 int32_t jam_worker_pid(const JamWorkerHandle *worker) {
     return worker ? (int32_t)worker->pid : -1;
+}
+
+int32_t jam_worker_is_alive(const JamWorkerHandle *worker) {
+    if (!worker || worker->pid <= 0) {
+        return 0;
+    }
+    return (kill(worker->pid, 0) == 0) ? 1 : 0;
 }
 
 uint64_t jam_worker_rss_bytes(const JamWorkerHandle *worker) {
@@ -655,6 +790,30 @@ int32_t jam_worker_ping(JamWorkerHandle *worker) {
     return 0;
 }
 
+int32_t jam_worker_set_limits(
+    JamWorkerHandle *worker,
+    uint32_t default_timeout_ms,
+    uint32_t qjs_mem_limit_kb,
+    uint32_t arena_max_kb
+) {
+    if (!worker || worker->ipc_fd < 0) {
+        return -1;
+    }
+    uint8_t payload[16];
+    encode_u32(payload + 0, default_timeout_ms);
+    encode_u32(payload + 4, qjs_mem_limit_kb);
+    encode_u32(payload + 8, arena_max_kb);
+    encode_u32(payload + 12, 0u);
+    if (jam_ipc_send_frame(worker->ipc_fd, 0, JAM_OP_SET_LIMITS, 0, payload, 16u) != 0) {
+        return -2;
+    }
+    JamIpcHeader hdr;
+    if (jam_ipc_recv_header(worker->ipc_fd, &hdr) != 0 || hdr.opcode != JAM_OP_PONG) {
+        return -3;
+    }
+    return 0;
+}
+
 void jam_worker_close(JamWorkerHandle *worker) {
     if (!worker) {
         return;
@@ -667,23 +826,30 @@ void jam_worker_close(JamWorkerHandle *worker) {
     free(worker);
 }
 
-static int send_request_frames(
+static int send_request_frames_ex(
     int fd,
     uint32_t stream_id,
     const uint8_t *method, size_t method_len,
     const uint8_t *url, size_t url_len,
-    const uint8_t *body, size_t body_len
+    const uint8_t *body, size_t body_len,
+    uint32_t soft_timeout_ms
 ) {
     if (method_len > 64 || url_len > 4096) {
         return -1;
     }
-    uint8_t head[4 + 64 + 4096];
+    uint8_t head[4 + 64 + 4096 + 4];
     encode_u16(head + 0, (uint16_t)method_len);
     encode_u16(head + 2, (uint16_t)url_len);
     memcpy(head + 4, method, method_len);
     memcpy(head + 4 + method_len, url, url_len);
-    uint16_t flags = body_len == 0 ? 1u : 0u;
-    if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_HEAD, flags, head, (uint32_t)(4u + method_len + url_len)) != 0) {
+    uint32_t head_len = (uint32_t)(4u + method_len + url_len);
+    uint16_t flags = body_len == 0 ? JAM_REQ_FLAG_NO_BODY : 0u;
+    if (soft_timeout_ms > 0) {
+        flags |= JAM_REQ_FLAG_HAS_TIMEOUT;
+        encode_u32(head + head_len, soft_timeout_ms);
+        head_len += 4u;
+    }
+    if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_HEAD, flags, head, head_len) != 0) {
         return -2;
     }
     if (body_len > 0 && body) {
@@ -695,6 +861,16 @@ static int send_request_frames(
         }
     }
     return 0;
+}
+
+static int send_request_frames(
+    int fd,
+    uint32_t stream_id,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *body, size_t body_len
+) {
+    return send_request_frames_ex(fd, stream_id, method, method_len, url, url_len, body, body_len, 0u);
 }
 
 static int recv_response_frames(
@@ -752,6 +928,82 @@ static int recv_response_frames(
     return 0;
 }
 
+static int wait_readable_timeout(int fd, uint32_t timeout_ms) {
+    uint64_t deadline = jam_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+    for (;;) {
+        uint64_t now = jam_now_ns();
+        if (now >= deadline) {
+            return 0; /* timed out */
+        }
+        int rem_ms = (int)((deadline - now + 999999ull) / 1000000ull);
+        if (rem_ms <= 0) {
+            rem_ms = 1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int n = poll(&pfd, 1, rem_ms);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return 0; /* timed out */
+        }
+        return 1; /* readable / hup */
+    }
+}
+
+int32_t jam_worker_request_with_deadline(
+    JamWorkerHandle *worker,
+    uint32_t stream_id,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *body, size_t body_len,
+    uint32_t soft_timeout_ms,
+    uint32_t host_watchdog_ms,
+    int32_t *out_status,
+    uint8_t *out_body, size_t out_body_cap,
+    size_t *out_body_len
+) {
+    if (!worker || worker->ipc_fd < 0) {
+        return -1;
+    }
+    if (send_request_frames_ex(
+            worker->ipc_fd, stream_id, method, method_len, url, url_len,
+            body, body_len, soft_timeout_ms
+        ) != 0) {
+        return -2;
+    }
+    uint32_t watchdog = host_watchdog_ms;
+    if (watchdog == 0 && soft_timeout_ms > 0) {
+        watchdog = soft_timeout_ms + 300u;
+    }
+    if (watchdog > 0) {
+        int ready = wait_readable_timeout(worker->ipc_fd, watchdog);
+        if (ready == 0) {
+            /* Belt-and-suspenders host watchdog SIGKILL backstop: kill the worker's
+             * entire process group immediately so an uncooperative worker cannot hang the host. */
+            if (worker->pid > 0) {
+                (void)kill(-worker->pid, SIGKILL);
+                (void)kill(worker->pid, SIGKILL);
+            }
+            close(worker->ipc_fd);
+            worker->ipc_fd = -1;
+            if (out_status) *out_status = 504;
+            if (out_body_len) *out_body_len = 0;
+            return JAM_ERR_WATCHDOG_KILLED;
+        }
+        if (ready < 0) {
+            return -3;
+        }
+    }
+    return recv_response_frames(worker->ipc_fd, out_status, out_body, out_body_cap, out_body_len);
+}
+
 int32_t jam_worker_request(
     JamWorkerHandle *worker,
     uint32_t stream_id,
@@ -762,13 +1014,10 @@ int32_t jam_worker_request(
     uint8_t *out_body, size_t out_body_cap,
     size_t *out_body_len
 ) {
-    if (!worker || worker->ipc_fd < 0) {
-        return -1;
-    }
-    if (send_request_frames(worker->ipc_fd, stream_id, method, method_len, url, url_len, body, body_len) != 0) {
-        return -2;
-    }
-    return recv_response_frames(worker->ipc_fd, out_status, out_body, out_body_cap, out_body_len);
+    return jam_worker_request_with_deadline(
+        worker, stream_id, method, method_len, url, url_len,
+        body, body_len, 0u, 0u, out_status, out_body, out_body_cap, out_body_len
+    );
 }
 
 int32_t jam_worker_bench_batch(
@@ -850,6 +1099,17 @@ int32_t jam_worker_compile_ll(
         return -4;
     }
     if (pid == 0) {
+        /* Ephemeral deploy-time compiler limits: strict CPU, output size, and no core dumps. */
+        struct rlimit lim;
+        lim.rlim_cur = 30;
+        lim.rlim_max = 30;
+        (void)setrlimit(RLIMIT_CPU, &lim);
+        lim.rlim_cur = 32u * 1024u * 1024u;
+        lim.rlim_max = 32u * 1024u * 1024u;
+        (void)setrlimit(RLIMIT_FSIZE, &lim);
+        lim.rlim_cur = 0;
+        lim.rlim_max = 0;
+        (void)setrlimit(RLIMIT_CORE, &lim);
         char *argv[] = {
             "clang", "-O3", "-fPIC", "-shared", "-Wno-override-module",
             ll_cstr, "-o", out_cstr, NULL
@@ -868,6 +1128,13 @@ int32_t jam_worker_compile_ll(
     unlink(ll_cstr);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return -6;
+    }
+    uint8_t verify_err[256];
+    size_t verify_err_len = 0;
+    if (jam_verify_artifact(out_path, out_path_len, JAM_ARTIFACT_DEFAULT_MAX_BYTES,
+                            verify_err, sizeof(verify_err) - 1, &verify_err_len) != JAM_VERIFY_OK) {
+        unlink(out_cstr);
+        return -8;
     }
     if (out_artifact_bytes) {
         FILE *of = fopen(out_cstr, "rb");

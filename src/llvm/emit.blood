@@ -289,6 +289,74 @@ priv fn emit_shadow_pop(mut out: str, mut st: EmitFnState, frame_id: Option<u32>
     }
 }
 
+priv fn find_loop_headers(f: IrFunction) -> Set<u64> {
+    let headers: Set<u64> = Set.new()
+    for b in f.blocks {
+        match b.term {
+            .Br { target } => {
+                if target <= b.id { headers.insert(target) }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if then_bb <= b.id { headers.insert(then_bb) }
+                if else_bb <= b.id { headers.insert(else_bb) }
+            },
+            _ => {},
+        }
+    }
+    headers
+}
+
+priv fn is_non_leaf_fn(f: IrFunction, loop_headers: Set<u64>) -> bool {
+    if !loop_headers.is_empty() { return true }
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .CallDirect { .. } | .AwaitCall { .. } | .QjsEvalVal { .. } | .QjsFallbackFetch => {
+                    return true
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Emit monotonic atomic interrupt-flag poll on loop backedges & non-leaf prologues.
+/// On trip, calls `api->throw_timeout(%ctx)` (catch-proof HTTP 408 `JamTimeoutError`),
+/// pops the shadow frame, and returns immediately without touching sibling state.
+priv fn emit_interrupt_poll(mut out: str, mut st: EmitFnState, f: IrFunction, is_async_resume: bool) {
+    let ip = next_tmp(mut st, "intr_p")
+    let fptr = next_tmp(mut st, "intr_ptr")
+    let fval = next_tmp(mut st, "intr_val")
+    let hit = next_tmp(mut st, "intr_hit")
+    let exp = next_tmp(mut st, "intr_exp")
+    let trip_t = next_tmp(mut st, "intr_trip")
+    let ok_t = next_tmp(mut st, "intr_ok")
+    let trip_lbl = trip_t[1..trip_t.len()]
+    let ok_lbl = ok_t[1..ok_t.len()]
+    out.push("  $ip = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 28\n")
+    out.push("  $fptr = load ptr, ptr $ip\n")
+    out.push("  $fval = load atomic i8, ptr $fptr monotonic, align 1\n")
+    out.push("  $hit = icmp ne i8 $fval, 0\n")
+    out.push("  $exp = call i1 @llvm.expect.i1(i1 $hit, i1 false)\n")
+    out.push("  br i1 $exp, label %$trip_lbl, label %$ok_lbl\n")
+    out.push("$trip_lbl:\n")
+    let (_, api) = load_ctx_arena_and_api(mut out, mut st)
+    let to_p = next_tmp(mut st, "to_p")
+    let to_fn = next_tmp(mut st, "to_fn")
+    out.push("  $to_p = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 19\n")
+    out.push("  $to_fn = load ptr, ptr $to_p\n")
+    out.push("  call void $to_fn(ptr %ctx)\n")
+    emit_shadow_pop(mut out, mut st, f.frame_id)
+    if is_async_resume || f.ret_ty == .Void {
+        out.push("  ret void\n")
+    } else {
+        let rty = llvm_ty(f.ret_ty)
+        out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+    }
+    out.push("$ok_lbl:\n")
+}
+
 priv fn emit_inst_llvm(
     mut out: str,
     mut st: EmitFnState,
@@ -618,6 +686,8 @@ priv fn emit_inst_llvm(
 }
 
 priv fn emit_sync_function(mut out: str, strings: [str], f: IrFunction, emit_thunks: bool) {
+    let loop_headers = find_loop_headers(f)
+    let non_leaf = is_non_leaf_fn(f, loop_headers)
     let rty = llvm_ty(f.ret_ty)
     let params = "ptr %ctx"
     for i in 0..f.param_count {
@@ -644,6 +714,9 @@ priv fn emit_sync_function(mut out: str, strings: [str], f: IrFunction, emit_thu
             out.push("  store $lty $z, ptr %local_$i\n")
         }
     }
+    if non_leaf {
+        emit_interrupt_poll(mut out, mut st, f, false)
+    }
     if !f.blocks.is_empty() {
         out.push("  br label %bb_${f.blocks[0].id}\n")
     } else {
@@ -658,6 +731,9 @@ priv fn emit_sync_function(mut out: str, strings: [str], f: IrFunction, emit_thu
     for b in f.blocks {
         st.cur_bb = b.id
         out.push("bb_${b.id}:\n")
+        if loop_headers.contains(b.id) {
+            emit_interrupt_poll(mut out, mut st, f, false)
+        }
         for inst in b.insts {
             let _ = emit_inst_llvm(mut out, mut st, strings, f, inst, .None)
         }
@@ -787,6 +863,12 @@ priv fn emit_async_function(mut out: str, strings: [str], mut f: IrFunction) {
     out.push("  %sz_ptr = getelementptr $frame_ty, ptr null, i32 1\n")
     out.push("  %sz = ptrtoint ptr %sz_ptr to i64\n")
     out.push("  %frame = call ptr %alloc_fn(ptr %arena, i64 %sz, i64 8)\n")
+    out.push("  %frame_null = icmp eq ptr %frame, null\n")
+    out.push("  %frame_null_exp = call i1 @llvm.expect.i1(i1 %frame_null, i1 false)\n")
+    out.push("  br i1 %frame_null_exp, label %oom_abort, label %frame_ok\n")
+    out.push("oom_abort:\n")
+    out.push("  ret void\n")
+    out.push("frame_ok:\n")
     out.push("  %f_st = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 0\n")
     out.push("  store i32 0, ptr %f_st\n")
     out.push("  %f_ctx = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 1\n")
@@ -820,7 +902,12 @@ priv fn emit_async_function(mut out: str, strings: [str], mut f: IrFunction) {
         spill_slots: move spill_slots,
         def_bb: move def_bb,
     }
+    let loop_headers = find_loop_headers(f)
+    let non_leaf = is_non_leaf_fn(f, loop_headers)
     emit_shadow_push(mut out, mut st, f.frame_id)
+    if non_leaf {
+        emit_interrupt_poll(mut out, mut st, f, true)
+    }
     out.push("  %st_p = getelementptr inbounds $frame_ty, ptr %frame, i32 0, i32 0\n")
     out.push("  %state = load i32, ptr %st_p\n")
     out.push("  switch i32 %state, label %coro_done [\n")
@@ -832,6 +919,9 @@ priv fn emit_async_function(mut out: str, strings: [str], mut f: IrFunction) {
     for b in f.blocks {
         st.cur_bb = b.id
         out.push("bb_${b.id}:\n")
+        if loop_headers.contains(b.id) {
+            emit_interrupt_poll(mut out, mut st, f, true)
+        }
         if bb_to_state.lookup(b.id) is .Some(sinfo) {
             if sinfo.await_dst is .Some(adst) {
                 match sinfo.await_ty {
@@ -938,9 +1028,9 @@ pub fn emit_llvm_ir(mut m: IrModule) -> str {
 
     out.push("declare i1 @llvm.expect.i1(i1, i1)\n\n")
 
-    // Core ABI types matching runtime/aot_abi.h
-    out.push("%JamHostApi = type { i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n")
-    out.push("%JamRequestCtx = type { ptr, ptr, ptr, i64, ptr, i64, ptr, i64, i32, i32, ptr, i64, ptr, i64, ptr, ptr, double, i32, i32, ptr, ptr, i32, i32, [64 x i32], i32, i32, ptr, i64 }\n")
+    // Core ABI types matching runtime/aot_abi.h (Milestone 3: 20-field JamHostApi, 31-field JamRequestCtx)
+    out.push("%JamHostApi = type { i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n")
+    out.push("%JamRequestCtx = type { ptr, ptr, ptr, i64, ptr, i64, ptr, i64, i32, i32, ptr, i64, ptr, i64, ptr, ptr, double, i32, i32, ptr, ptr, i32, i32, [64 x i32], i32, i32, ptr, i64, ptr, i32, i32 }\n")
     out.push("%JamFrameEntry = type { i32, i32, i32, ptr, ptr }\n")
     out.push("%JamQjsThunkEntry = type { ptr, i32, i32, ptr }\n")
     out.push("%JamWorkerDescriptor = type { i32, i32, ptr, ptr, i32, ptr, ptr, ptr, i64, ptr, i32, i32 }\n\n")

@@ -21,7 +21,11 @@ enum JamIpcOpcode {
     JAM_OP_PING       = 6,
     JAM_OP_PONG       = 7,
     JAM_OP_SHUTDOWN   = 8,
+    JAM_OP_SET_LIMITS = 9,
 };
+
+#define JAM_REQ_FLAG_NO_BODY     1u
+#define JAM_REQ_FLAG_HAS_TIMEOUT 2u
 
 typedef struct JamIpcHeader {
     uint32_t stream_id;

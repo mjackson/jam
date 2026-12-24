@@ -20,9 +20,16 @@ void jam_zygote_stop(JamZygote *zygote);
 /* Spawn a new sandboxed worker process by forking the pre-warmed zygote */
 JamWorkerHandle *jam_zygote_spawn(JamZygote *zygote, const uint8_t *so_path, size_t so_path_len);
 int32_t jam_worker_pid(const JamWorkerHandle *worker);
+int32_t jam_worker_is_alive(const JamWorkerHandle *worker);
 uint64_t jam_worker_rss_bytes(const JamWorkerHandle *worker);
 uint64_t jam_worker_footprint_bytes(const JamWorkerHandle *worker);
 int32_t jam_worker_ping(JamWorkerHandle *worker);
+int32_t jam_worker_set_limits(
+    JamWorkerHandle *worker,
+    uint32_t default_timeout_ms,
+    uint32_t qjs_mem_limit_kb,
+    uint32_t arena_max_kb
+);
 void jam_worker_close(JamWorkerHandle *worker);
 
 /* Dispatch a single HTTP request over the multiplexed Unix socketpair */
@@ -32,6 +39,24 @@ int32_t jam_worker_request(
     const uint8_t *method, size_t method_len,
     const uint8_t *url, size_t url_len,
     const uint8_t *body, size_t body_len,
+    int32_t *out_status,
+    uint8_t *out_body, size_t out_body_cap,
+    size_t *out_body_len
+);
+
+/* Dispatch a request with belt-and-suspenders preemption deadlines:
+ * - soft_timeout_ms: worker-side setitimer(ITIMER_REAL) setting the atomic interrupt flag.
+ * - host_watchdog_ms: host-side poll() deadline; kills worker process group with SIGKILL
+ *   (returning -10) if the worker fails to respond within the grace window. */
+#define JAM_ERR_WATCHDOG_KILLED (-10)
+int32_t jam_worker_request_with_deadline(
+    JamWorkerHandle *worker,
+    uint32_t stream_id,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *body, size_t body_len,
+    uint32_t soft_timeout_ms,
+    uint32_t host_watchdog_ms,
     int32_t *out_status,
     uint8_t *out_body, size_t out_body_cap,
     size_t *out_body_len

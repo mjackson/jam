@@ -90,6 +90,12 @@ JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes) {
     return wrap;
 }
 
+void jam_qjs_set_memory_limit(JamQjsRuntime *rt, uint64_t memory_limit_bytes) {
+    if (rt && rt->rt && memory_limit_bytes > 0) {
+        JS_SetMemoryLimit(rt->rt, (size_t)memory_limit_bytes);
+    }
+}
+
 void jam_qjs_runtime_free(JamQjsRuntime *rt) {
     if (!rt) {
         return;
@@ -113,6 +119,16 @@ static const char *WORKERS_SHIM_JS =
     "  };\n"
     "}\n";
 
+static int qjs_interrupt_handler(JSContext *ctx, void *opaque) {
+    (void)ctx;
+    JamQjsContext *qctx = (JamQjsContext *)opaque;
+    if (qctx && qctx->active_req && qctx->active_req->interrupt_flag
+        && *qctx->active_req->interrupt_flag != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     if (!rt || !rt->rt) {
         return NULL;
@@ -130,6 +146,7 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
     JS_SetContextOpaque(ctx, wrap);
+    JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
     JSValue shim = JS_Eval(ctx, WORKERS_SHIM_JS, strlen(WORKERS_SHIM_JS), "<jam:workers>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(shim)) {
@@ -153,6 +170,9 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     ctx->thunks = NULL;
     ctx->thunk_count = 0;
     ctx->thunk_cap = 0;
+    if (ctx->rt) {
+        JS_SetInterruptHandler(ctx->rt, NULL, NULL);
+    }
     if (ctx->ctx) {
         JS_SetContextOpaque(ctx->ctx, NULL);
         JS_FreeContext(ctx->ctx);
@@ -404,7 +424,26 @@ static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
     const char *msg = JS_ToCString(js_ctx, exc);
     JSValue stack_val = JS_GetPropertyStr(js_ctx, exc, "stack");
     const char *stack_str = JS_IsString(stack_val) ? JS_ToCString(js_ctx, stack_val) : NULL;
-    jam_qjs_format_merged_stack(req, msg ? msg : "JS Exception", stack_str);
+
+    int is_timeout = (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0)));
+    int is_oom = (msg && strstr(msg, "out of memory") != NULL);
+
+    if (is_timeout && req->api && req->api->throw_timeout) {
+        req->api->throw_timeout(req);
+    } else if (is_oom && req) {
+        static const char kOomMsg[] = "JamMemoryLimitError: QuickJS heap limit exceeded";
+        jam_qjs_format_merged_stack(req, kOomMsg, stack_str);
+        if (!req->res_ready) {
+            req->res_body_ptr = (const uint8_t *)kOomMsg;
+            req->res_body_len = sizeof(kOomMsg) - 1;
+            req->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+            req->res_ct_len = 25;
+            req->res_ready = 1;
+        }
+        req->res_status = 507;
+    } else {
+        jam_qjs_format_merged_stack(req, msg ? msg : "JS Exception", stack_str);
+    }
     if (stack_str) {
         JS_FreeCString(js_ctx, stack_str);
     }
@@ -551,6 +590,13 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
 
     if (JS_IsException(res)) {
         capture_qjs_exception(req, js_ctx);
+        return -4;
+    }
+    if (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0)) {
+        JS_FreeValue(js_ctx, res);
+        if (req->api && req->api->throw_timeout) {
+            req->api->throw_timeout(req);
+        }
         return -4;
     }
 

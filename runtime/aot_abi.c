@@ -20,6 +20,7 @@ struct JamArena {
     size_t max_bytes;
     size_t total_capacity;
     size_t total_used;
+    int32_t oom_hit;
 };
 
 static size_t align_up(size_t value, size_t align) {
@@ -99,16 +100,19 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
     }
     if (arena->total_capacity + next_cap > arena->max_bytes) {
         if (arena->total_capacity >= arena->max_bytes) {
+            arena->oom_hit = 1;
             return NULL;
         }
         next_cap = arena->max_bytes - arena->total_capacity;
         if (next_cap < size + align) {
+            arena->oom_hit = 1;
             return NULL;
         }
     }
 
     JamArenaChunk *fresh = alloc_chunk(next_cap);
     if (!fresh) {
+        arena->oom_hit = 1;
         return NULL;
     }
     chunk->next = fresh;
@@ -135,10 +139,25 @@ void jam_arena_reset(JamArena *arena) {
     arena->head->used = 0;
     arena->current = arena->head;
     arena->total_used = 0;
+    arena->oom_hit = 0;
 }
 
 size_t jam_arena_used(const JamArena *arena) {
     return arena ? arena->total_used : 0;
+}
+
+int32_t jam_arena_oom(const JamArena *arena) {
+    return arena ? arena->oom_hit : 0;
+}
+
+void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes) {
+    if (!arena) {
+        return;
+    }
+    if (max_bytes < arena->initial_bytes) {
+        max_bytes = arena->initial_bytes;
+    }
+    arena->max_bytes = max_bytes;
 }
 
 void jam_arena_destroy(JamArena *arena) {
@@ -256,7 +275,7 @@ static void host_response_set(
     const uint8_t *body_ptr, uint64_t body_len,
     const uint8_t *ct_ptr, uint64_t ct_len
 ) {
-    if (!ctx || ctx->has_exception) {
+    if (!ctx || ctx->has_exception || ctx->is_timeout) {
         return;
     }
     ctx->res_status = status > 0 ? status : 200;
@@ -291,7 +310,7 @@ static void host_schedule_resume(
     JamAsyncResumeFn resume_fn,
     double resolved_val
 ) {
-    if (!ctx || ctx->has_exception) {
+    if (!ctx || ctx->has_exception || ctx->is_timeout) {
         return;
     }
     ctx->pending_frame = frame;
@@ -315,7 +334,7 @@ static void host_shadow_pop(JamRequestCtx *ctx) {
 }
 
 static void host_throw_error(JamRequestCtx *ctx, const uint8_t *msg_ptr, uint64_t msg_len) {
-    if (!ctx || ctx->has_exception) {
+    if (!ctx || ctx->has_exception || ctx->is_timeout) {
         return;
     }
     char tmp[512];
@@ -325,6 +344,33 @@ static void host_throw_error(JamRequestCtx *ctx, const uint8_t *msg_ptr, uint64_
     }
     tmp[n] = '\0';
     jam_qjs_format_merged_stack(ctx, tmp, NULL);
+}
+
+static void host_throw_timeout(JamRequestCtx *ctx) {
+    if (!ctx) {
+        return;
+    }
+    ctx->is_timeout = 1;
+    ctx->has_exception = 1;
+    ctx->has_pending = 0;
+    ctx->pending_frame = NULL;
+    ctx->pending_fn = NULL;
+
+    static const char kTimeoutMsg[] = "JamTimeoutError: request execution deadline exceeded";
+    /* Force status 408 unconditionally so user code cannot catch or overwrite it. */
+    ctx->res_ready = 0;
+    jam_qjs_format_merged_stack(ctx, kTimeoutMsg, NULL);
+    if (!ctx->res_ready) {
+        /* Arena exhausted fallback: point directly to static string literal. */
+        ctx->exc_msg_ptr = (const uint8_t *)kTimeoutMsg;
+        ctx->exc_msg_len = sizeof(kTimeoutMsg) - 1;
+        ctx->res_body_ptr = (const uint8_t *)kTimeoutMsg;
+        ctx->res_body_len = sizeof(kTimeoutMsg) - 1;
+        ctx->res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+        ctx->res_ct_len = 25;
+        ctx->res_ready = 1;
+    }
+    ctx->res_status = 408;
 }
 
 static const JamHostApi g_default_host_api = {
@@ -347,6 +393,7 @@ static const JamHostApi g_default_host_api = {
     .qjs_box_f64 = jam_qjs_bridge_box_f64,
     .qjs_box_str = jam_qjs_bridge_box_str,
     .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch,
+    .throw_timeout = host_throw_timeout,
 };
 
 const JamHostApi *jam_host_api_default(void) {
