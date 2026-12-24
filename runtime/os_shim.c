@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "os_shim.h"
 
 #include <arpa/inet.h>
@@ -564,6 +565,9 @@ int32_t jam_os_compile_ll_rlimit(
         (void)setrlimit(RLIMIT_CORE, &lim);
         char *argv[] = {
             "clang", "-O3", "-fPIC", "-shared", "-Wno-override-module",
+#if defined(__linux__)
+            "-nostartfiles", "-Wl,-z,noexecstack",
+#endif
             "-o", out_cstr, "--", ll_cstr, NULL
         };
         execvp("clang", argv);

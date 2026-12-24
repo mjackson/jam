@@ -1,8 +1,8 @@
+#define _GNU_SOURCE
 #include "sandbox.h"
 
 #if defined(__linux__)
 
-#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/filter.h>
@@ -130,12 +130,25 @@ int32_t jam_sandbox_apply_worker(
         nofile.rlim_max = cfg->max_open_files;
         (void)setrlimit(RLIMIT_NOFILE, &nofile);
     }
+#if defined(__SANITIZE_ADDRESS__)
+#define JAM_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JAM_HAS_ASAN 1
+#else
+#define JAM_HAS_ASAN 0
+#endif
+#else
+#define JAM_HAS_ASAN 0
+#endif
+#if !JAM_HAS_ASAN
     if (cfg && cfg->max_memory_bytes > 0) {
-        struct rlimit as_lim;
-        as_lim.rlim_cur = cfg->max_memory_bytes;
-        as_lim.rlim_max = cfg->max_memory_bytes;
-        (void)setrlimit(RLIMIT_AS, &as_lim);
+        struct rlimit data_lim;
+        data_lim.rlim_cur = cfg->max_memory_bytes;
+        data_lim.rlim_max = cfg->max_memory_bytes;
+        (void)setrlimit(RLIMIT_DATA, &data_lim);
     }
+#endif
 
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 
@@ -153,7 +166,6 @@ int32_t jam_sandbox_apply_worker(
     if (!ns_ok && cfg && cfg->require_namespaces) {
         return -1;
     }
-
     if (drop_all_capabilities() != 0 && cfg && cfg->require_namespaces) {
         return -6;
     }
@@ -194,7 +206,6 @@ int32_t jam_sandbox_apply_worker(
     }
     return 0;
 }
-
 int32_t jam_sandbox_attach_cgroup(
     int32_t pid,
     const char *cgroup_dir,
