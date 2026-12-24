@@ -1,4 +1,11 @@
 BLOOD ?= $(if $(wildcard ../tsb/.cache/blood),../tsb/.cache/blood,blood)
+# macOS fork() without exec() (used by in-process zygote tests) is unsafe in
+# multi-threaded cohorted test binaries; isolate tests per-process on Darwin.
+ifeq ($(shell uname -s),Darwin)
+BLOOD_TEST_ENV ?= BLOOD_TEST_COHORT=0
+else
+BLOOD_TEST_ENV ?=
+endif
 
 .PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures lint clean
 
@@ -22,11 +29,11 @@ lint: check-c
 
 test: check
 	$(BLOOD) lint jam
-	$(BLOOD) test jam
+	$(BLOOD_TEST_ENV) $(BLOOD) test jam
 
 test-san: check
-	$(BLOOD) test jam --asan
-	$(BLOOD) test jam --ubsan
+	$(BLOOD_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
+	$(BLOOD_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam
