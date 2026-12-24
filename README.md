@@ -5,7 +5,7 @@ An ahead-of-time (AOT) compiled, ultra-dense TypeScript/JavaScript Workers runti
 ## Documentation
 
 - [Architecture Design](docs/architecture.md) — Complete system architecture, `tsb` Semantic API seam, LLVM IR AOT lowering, 3-tier memory model, zygote/seccomp isolation, IPC protocol, and key risks.
-- [Implementation Roadmap](roadmap.md) — Step-by-step milestones (Milestones 0–5), build order, and concrete acceptance/verification checks for every subsystem.
+- [Implementation Roadmap](roadmap.md) — Step-by-step milestones (Milestones 0–6), build order, and concrete acceptance/verification checks for every subsystem.
 
 ## Quickstart
 
