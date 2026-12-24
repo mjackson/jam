@@ -1,11 +1,17 @@
 BLOOD ?= $(if $(wildcard ../tsb/.cache/blood),../tsb/.cache/blood,blood)
 
-.PHONY: test test-san build preflight check check-c lint clean
+.PHONY: test test-san build preflight check check-c check-web-js gen-web-js lint clean
+
+gen-web-js:
+	python3 scripts/gen_web_globals.py
+
+check-web-js:
+	python3 scripts/gen_web_globals.py --check
 
 check-c:
 	bash scripts/check_c.sh
 
-check: check-c
+check: check-c check-web-js
 	$(BLOOD) check jam
 
 lint: check-c
