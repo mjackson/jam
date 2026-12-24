@@ -48,6 +48,8 @@ uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
 uint64_t jam_qjs_next_timer_ns(const JamQjsContext *ctx);
 int32_t jam_qjs_has_due_timer(const JamQjsContext *ctx, uint64_t now_ns, uint32_t *out_stream_id);
 int32_t jam_qjs_run_next_due_timer(JamQjsContext *ctx, uint64_t now_ns, JamRequestCtx *owner_req);
+int32_t jam_qjs_has_pending_jobs(const JamQjsContext *ctx);
+int32_t jam_qjs_pump_pending_jobs(JamQjsContext *ctx, JamRequestCtx *req);
 int32_t jam_qjs_poll_settled_fetch(JamQjsContext *ctx, uint32_t stream_id, JamRequestCtx *req);
 void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id);
 

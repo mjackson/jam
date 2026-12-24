@@ -92,6 +92,7 @@ struct JamZygote {
 struct JamWorkerHandle {
     int ipc_fd;
     pid_t pid;
+    uint32_t initial_window_bytes;
 };
 
 uint64_t jam_now_ns(void) {
@@ -155,6 +156,22 @@ static void disarm_cpu_timer(void) {
     (void)setitimer(ITIMER_VIRTUAL, &zero, NULL);
 }
 
+static void arm_wall_timer_ms(uint32_t timeout_ms) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    if (timeout_ms > 0) {
+        it.it_value.tv_sec = (time_t)(timeout_ms / 1000u);
+        it.it_value.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
+    }
+    (void)setitimer(ITIMER_REAL, &it, NULL);
+}
+
+static void disarm_wall_timer(void) {
+    struct itimerval zero;
+    memset(&zero, 0, sizeof(zero));
+    (void)setitimer(ITIMER_REAL, &zero, NULL);
+}
+
 static void set_fd_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
@@ -187,6 +204,7 @@ typedef struct JamWorkerStream {
     uint32_t cpu_budget_ms;
     uint64_t cpu_used_ns;
     uint64_t wall_deadline_ns;
+    uint8_t res_head_sent;
 } JamWorkerStream;
 
 typedef struct JamByteQueue {
@@ -245,6 +263,18 @@ static int bq_queue_frame(
     return 0;
 }
 
+static void bq_maybe_shrink(JamByteQueue *q) {
+    if (q->off == q->len) {
+        q->off = 0;
+        q->len = 0;
+        if (q->cap > 65536u) {
+            free(q->data);
+            q->data = NULL;
+            q->cap = 0;
+        }
+    }
+}
+
 static int bq_flush_nonblocking(int fd, JamByteQueue *tx) {
     while (tx->off < tx->len) {
         ssize_t n = write(fd, tx->data + tx->off, tx->len - tx->off);
@@ -262,8 +292,7 @@ static int bq_flush_nonblocking(int fd, JamByteQueue *tx) {
         }
         tx->off += (size_t)n;
     }
-    tx->off = 0;
-    tx->len = 0;
+    bq_maybe_shrink(tx);
     return 0;
 }
 
@@ -280,6 +309,7 @@ typedef struct JamWorkerLoop {
     size_t arena_max_bytes;
     uint32_t default_cpu_timeout_ms;
     uint32_t default_window_bytes;
+    uint32_t last_js_stream_id;
     int is_first_req;
     JamWorkerStream streams[JAM_IPC_MAX_CONCURRENT_STREAMS];
     JamByteQueue rx;
@@ -405,6 +435,18 @@ static void loop_begin_response(JamWorkerLoop *wl, JamWorkerStream *s) {
     if (!s || s->state == JAM_STREAM_UNUSED) {
         return;
     }
+    /* Never emit a duplicate RES_HEAD on a stream that is already sending its body. */
+    if (s->res_head_sent) {
+        uint32_t sid = s->stream_id;
+        loop_finish_stream(wl, s);
+        loop_send_stream_reset(wl, sid, 9u);
+        return;
+    }
+    /* Cancel any remaining timers/pending handles owned by this stream before sending response. */
+    if (wl->qjs_ctx) {
+        jam_qjs_cancel_stream(wl->qjs_ctx, s->stream_id);
+    }
+
     /* Guarantee catch-proof 408 timeout or 507 arena OOM response. */
     if ((g_worker_interrupt_flag != 0 || s->ctx.is_timeout) && s->ctx.res_status != 408) {
         wl->api->throw_timeout(&s->ctx);
@@ -419,6 +461,20 @@ static void loop_begin_response(JamWorkerLoop *wl, JamWorkerStream *s) {
     }
     g_worker_interrupt_flag = 0;
 
+    uint64_t eff_body_len = (s->ctx.res_body_ptr != NULL && s->ctx.res_body_len > 0)
+        ? s->ctx.res_body_len
+        : 0ull;
+    if (eff_body_len > JAM_IPC_MAX_BODY_BYTES) {
+        static const char kBodyTooBig[] = "JamMemoryLimitError: response body exceeds IPC limit";
+        s->ctx.res_status = 507;
+        s->ctx.res_body_ptr = (const uint8_t *)kBodyTooBig;
+        s->ctx.res_body_len = sizeof(kBodyTooBig) - 1;
+        s->ctx.res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
+        s->ctx.res_ct_len = 25;
+        eff_body_len = s->ctx.res_body_len;
+    }
+    s->ctx.res_body_len = eff_body_len;
+
     uint8_t res_head[512];
     uint16_t ct_len = s->ctx.res_ct_len < 500 ? (uint16_t)s->ctx.res_ct_len : 500;
     encode_u16(res_head + 0, (uint16_t)(s->ctx.res_status > 0 ? s->ctx.res_status : 200));
@@ -426,12 +482,13 @@ static void loop_begin_response(JamWorkerLoop *wl, JamWorkerStream *s) {
     if (ct_len > 0 && s->ctx.res_ct_ptr) {
         memcpy(res_head + 4, s->ctx.res_ct_ptr, ct_len);
     }
-    uint16_t head_flags = s->ctx.res_body_len == 0 ? JAM_RES_FLAG_END_STREAM : 0u;
+    uint16_t head_flags = eff_body_len == 0 ? JAM_RES_FLAG_END_STREAM : 0u;
     if (bq_queue_frame(&wl->tx, s->stream_id, JAM_OP_RES_HEAD, head_flags, res_head, (uint32_t)(4u + ct_len)) != 0) {
         loop_finish_stream(wl, s);
         return;
     }
-    if (s->ctx.res_body_len == 0 || !s->ctx.res_body_ptr) {
+    s->res_head_sent = 1;
+    if (eff_body_len == 0) {
         loop_finish_stream(wl, s);
         return;
     }
@@ -444,11 +501,30 @@ static int loop_arm_stream_cpu(JamWorkerLoop *wl, JamWorkerStream *s, uint64_t *
     (void)wl;
     g_worker_interrupt_flag = 0;
     *out_cpu_start_ns = jam_cpu_now_ns();
+    if (s->wall_deadline_ns > 0) {
+        uint64_t now = jam_now_ns();
+        if (now >= s->wall_deadline_ns) {
+            g_worker_interrupt_flag = 1;
+            return -1;
+        }
+        uint64_t rem_wall_ns = s->wall_deadline_ns - now;
+        uint32_t rem_wall_ms = (uint32_t)((rem_wall_ns + 999999ull) / 1000000ull);
+        if (rem_wall_ms == 0) {
+            rem_wall_ms = 1;
+        }
+        if (rem_wall_ms > 600000u) {
+            rem_wall_ms = 600000u;
+        }
+        arm_wall_timer_ms(rem_wall_ms);
+    }
     if (s->cpu_budget_ms == 0) {
         return 0;
     }
     uint64_t budget_ns = (uint64_t)s->cpu_budget_ms * 1000000ull;
     if (s->cpu_used_ns >= budget_ns) {
+        if (s->wall_deadline_ns > 0) {
+            disarm_wall_timer();
+        }
         g_worker_interrupt_flag = 1;
         return -1;
     }
@@ -465,6 +541,9 @@ static void loop_disarm_stream_cpu(JamWorkerStream *s, uint64_t cpu_start_ns) {
     if (s->cpu_budget_ms > 0) {
         disarm_cpu_timer();
     }
+    if (s->wall_deadline_ns > 0) {
+        disarm_wall_timer();
+    }
     uint64_t cpu_end_ns = jam_cpu_now_ns();
     if (cpu_end_ns > cpu_start_ns) {
         s->cpu_used_ns += (cpu_end_ns - cpu_start_ns);
@@ -475,11 +554,15 @@ static void loop_disarm_stream_cpu(JamWorkerStream *s, uint64_t cpu_start_ns) {
             g_worker_interrupt_flag = 1;
         }
     }
+    if (s->wall_deadline_ns > 0 && jam_now_ns() >= s->wall_deadline_ns) {
+        g_worker_interrupt_flag = 1;
+    }
 }
 
 static void loop_start_stream_execution(JamWorkerLoop *wl, JamWorkerStream *s) {
     s->ctx.body_ptr = s->req_body ? s->req_body : (const uint8_t *)"";
     s->ctx.body_len = s->req_body_len;
+    wl->last_js_stream_id = s->stream_id;
     if (wl->qjs_ctx) {
         jam_qjs_set_active_req(wl->qjs_ctx, &s->ctx);
     }
@@ -563,14 +646,28 @@ static int loop_handle_frame(JamWorkerLoop *wl, const JamIpcHeader *hdr, const u
         return 0;
     }
     if (hdr->opcode == JAM_OP_WINDOW_UPDATE) {
-        if (hdr->length == 4u) {
-            uint32_t credit = decode_u32(payload);
-            JamWorkerStream *s = loop_find_stream(wl, hdr->stream_id);
-            if (s && credit > 0) {
-                s->send_window += (int64_t)credit;
-                if (s->state == JAM_STREAM_SENDING_BODY) {
-                    loop_pump_stream_response_body(wl, s);
-                }
+        JamWorkerStream *s = loop_find_stream(wl, hdr->stream_id);
+        if (hdr->length != 4u) {
+            if (s) {
+                uint32_t sid = s->stream_id;
+                loop_finish_stream(wl, s);
+                loop_send_stream_reset(wl, sid, 8u);
+            } else if (hdr->stream_id != 0u) {
+                loop_send_stream_reset(wl, hdr->stream_id, 8u);
+            }
+            return 0;
+        }
+        uint32_t credit = decode_u32(payload);
+        if (s) {
+            if (credit == 0u || s->send_window > (int64_t)0x7FFFFFFFull - (int64_t)credit) {
+                uint32_t sid = s->stream_id;
+                loop_finish_stream(wl, s);
+                loop_send_stream_reset(wl, sid, 8u);
+                return 0;
+            }
+            s->send_window += (int64_t)credit;
+            if (s->state == JAM_STREAM_SENDING_BODY) {
+                loop_pump_stream_response_body(wl, s);
             }
         }
         return 0;
@@ -583,6 +680,10 @@ static int loop_handle_frame(JamWorkerLoop *wl, const JamIpcHeader *hdr, const u
         return 0;
     }
     if (hdr->opcode == JAM_OP_REQ_HEAD) {
+        if (hdr->stream_id == 0u) {
+            loop_send_stream_reset(wl, 0u, 10u);
+            return 0;
+        }
         if (hdr->length < 4u || hdr->length > JAM_IPC_MAX_HEAD_BYTES) {
             loop_send_stream_reset(wl, hdr->stream_id, 1u);
             return 0;
@@ -687,7 +788,11 @@ static int loop_handle_frame(JamWorkerLoop *wl, const JamIpcHeader *hdr, const u
             s->req_body_len += hdr->length;
             s->recv_window -= (int64_t)hdr->length;
             s->recv_consumed += (int64_t)hdr->length;
-            if (s->recv_consumed >= (int64_t)(wl->default_window_bytes / 2u)) {
+            int64_t half_win = (int64_t)(wl->default_window_bytes / 2u);
+            if (half_win < 1) {
+                half_win = 1;
+            }
+            if (s->recv_consumed >= half_win) {
                 uint32_t credit = (uint32_t)s->recv_consumed;
                 uint8_t cbuf[4];
                 encode_u32(cbuf, credit);
@@ -724,6 +829,9 @@ static int loop_compute_poll_timeout_ms(const JamWorkerLoop *wl) {
         }
     }
     if (wl->qjs_ctx) {
+        if (jam_qjs_has_pending_jobs(wl->qjs_ctx)) {
+            return 0;
+        }
         uint64_t next_t = jam_qjs_next_timer_ns(wl->qjs_ctx);
         if (next_t < earliest) {
             earliest = next_t;
@@ -756,13 +864,17 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
         _exit(11);
     }
 
-    /* Step 2: Install SIGVTALRM (ITIMER_VIRTUAL CPU-time) preemption handler and apply
-     * full OS sandbox lockdown strictly BEFORE any untrusted module init runs. */
+    /* Step 2: Configure non-blocking IPC and install SIGVTALRM (ITIMER_VIRTUAL CPU-time) +
+     * SIGALRM (ITIMER_REAL wall-time) handlers strictly BEFORE seccomp-bpf lockdown so fcntl
+     * is never invoked after the seccomp filter is installed. */
+    set_fd_nonblocking(ipc_fd);
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = worker_sigvtalrm_handler;
     sa.sa_flags = SA_RESTART;
     (void)sigaction(SIGVTALRM, &sa, NULL);
+    (void)sigaction(SIGALRM, &sa, NULL);
 
     JamSandboxConfig sb_cfg;
     memset(&sb_cfg, 0, sizeof(sb_cfg));
@@ -813,7 +925,6 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
     }
 
     trim_heap_pages();
-    set_fd_nonblocking(ipc_fd);
 
     JamWorkerLoop wl;
     memset(&wl, 0, sizeof(wl));
@@ -854,17 +965,40 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
             }
         }
 
-        /* Drain all immediately available bytes from the non-blocking IPC socketpair. */
+        /* Drain immediately available bytes from the non-blocking IPC socketpair with a
+         * bounded per-turn cap and early header length validation. */
         if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
             int eof = 0;
-            for (;;) {
+            size_t read_this_turn = 0;
+            const size_t max_rx_buffered = JAM_IPC_HEADER_SIZE + JAM_IPC_MAX_PAYLOAD;
+            while (read_this_turn < 262144u) {
+                size_t buffered = wl.rx.len - wl.rx.off;
+                if (buffered >= JAM_IPC_HEADER_SIZE) {
+                    uint32_t peek_len = decode_u32(wl.rx.data + wl.rx.off + 8);
+                    if (peek_len > JAM_IPC_MAX_PAYLOAD) {
+                        shutdown_req = 1;
+                        break;
+                    }
+                }
+                if (buffered >= max_rx_buffered) {
+                    break;
+                }
                 if (bq_reserve(&wl.rx, 4096u) != 0) {
                     eof = 1;
                     break;
                 }
-                ssize_t n = read(ipc_fd, wl.rx.data + wl.rx.len, wl.rx.cap - wl.rx.len);
+                size_t avail_cap = wl.rx.cap - wl.rx.len;
+                size_t max_want = max_rx_buffered - buffered;
+                if (avail_cap > max_want) {
+                    avail_cap = max_want;
+                }
+                if (avail_cap > 65536u) {
+                    avail_cap = 65536u;
+                }
+                ssize_t n = read(ipc_fd, wl.rx.data + wl.rx.len, avail_cap);
                 if (n > 0) {
                     wl.rx.len += (size_t)n;
+                    read_this_turn += (size_t)n;
                     continue;
                 }
                 if (n == 0) {
@@ -882,7 +1016,7 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
             }
 
             /* Parse all complete multiplexed frames currently in rx buffer. */
-            while (wl.rx.len - wl.rx.off >= JAM_IPC_HEADER_SIZE) {
+            while (!shutdown_req && wl.rx.len - wl.rx.off >= JAM_IPC_HEADER_SIZE) {
                 const uint8_t *h = wl.rx.data + wl.rx.off;
                 JamIpcHeader hdr;
                 hdr.stream_id = decode_u32(h + 0);
@@ -903,11 +1037,8 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
                     break;
                 }
             }
-            if (wl.rx.off == wl.rx.len) {
-                wl.rx.off = 0;
-                wl.rx.len = 0;
-            }
-            if (eof && wl.rx.len == 0) {
+            bq_maybe_shrink(&wl.rx);
+            if (eof) {
                 break;
             }
         }
@@ -922,15 +1053,19 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
             }
         }
 
-        /* Step B: Fire due non-blocking QuickJS timers under their owning stream's CPU budget. */
+        /* Step B: Fire due non-blocking QuickJS timers & pump pending microtasks under CPU/wall budgets. */
         if (wl.qjs_ctx) {
             uint64_t now = jam_now_ns();
             uint32_t owner_sid = 0;
             int fired = 0;
             while (fired < 64 && jam_qjs_has_due_timer(wl.qjs_ctx, now, &owner_sid)) {
                 JamWorkerStream *owner = loop_find_stream(&wl, owner_sid);
+                if (owner && owner->state == JAM_STREAM_SENDING_BODY) {
+                    owner = NULL;
+                }
                 uint64_t cpu_start_ns = 0;
                 if (owner) {
+                    wl.last_js_stream_id = owner->stream_id;
                     if (loop_arm_stream_cpu(&wl, owner, &cpu_start_ns) != 0) {
                         jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
                         wl.api->throw_timeout(&owner->ctx);
@@ -938,9 +1073,7 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
                         fired++;
                         continue;
                     }
-                }
-                jam_qjs_run_next_due_timer(wl.qjs_ctx, now, owner ? &owner->ctx : NULL);
-                if (owner) {
+                    jam_qjs_run_next_due_timer(wl.qjs_ctx, now, &owner->ctx);
                     loop_disarm_stream_cpu(owner, cpu_start_ns);
                     if (g_worker_interrupt_flag != 0 || owner->ctx.is_timeout) {
                         jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
@@ -950,9 +1083,66 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
                         jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
                         loop_begin_response(&wl, owner);
                     }
+                } else {
+                    /* Orphan/top-level timer (stream_id == 0 or already finished): still enforce CPU preemption! */
+                    JamRequestCtx orphan_ctx;
+                    memset(&orphan_ctx, 0, sizeof(orphan_ctx));
+                    orphan_ctx.api = wl.api;
+                    orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
+                    g_worker_interrupt_flag = 0;
+                    uint32_t orphan_ms = wl.default_cpu_timeout_ms > 0 ? wl.default_cpu_timeout_ms : 250u;
+                    arm_cpu_timer_ms(orphan_ms);
+                    jam_qjs_run_next_due_timer(wl.qjs_ctx, now, &orphan_ctx);
+                    disarm_cpu_timer();
+                    g_worker_interrupt_flag = 0;
                 }
                 fired++;
                 now = jam_now_ns();
+            }
+
+            /* Continue pumping any queued microtasks (e.g. >10,000 chained Promises) across turns
+             * under the owning stream's CPU and wall-time budgets. */
+            if (jam_qjs_has_pending_jobs(wl.qjs_ctx)) {
+                JamWorkerStream *owner = loop_find_stream(&wl, wl.last_js_stream_id);
+                if (!owner || owner->state != JAM_STREAM_SUSPENDED) {
+                    owner = NULL;
+                    for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+                        if (wl.streams[i].state == JAM_STREAM_SUSPENDED) {
+                            owner = &wl.streams[i];
+                            break;
+                        }
+                    }
+                }
+                if (owner) {
+                    uint64_t cpu_start_ns = 0;
+                    if (loop_arm_stream_cpu(&wl, owner, &cpu_start_ns) != 0) {
+                        jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
+                        wl.api->throw_timeout(&owner->ctx);
+                        loop_begin_response(&wl, owner);
+                    } else {
+                        jam_qjs_pump_pending_jobs(wl.qjs_ctx, &owner->ctx);
+                        loop_disarm_stream_cpu(owner, cpu_start_ns);
+                        if (g_worker_interrupt_flag != 0 || owner->ctx.is_timeout) {
+                            jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
+                            wl.api->throw_timeout(&owner->ctx);
+                            loop_begin_response(&wl, owner);
+                        } else if (owner->ctx.has_exception) {
+                            jam_qjs_cancel_stream(wl.qjs_ctx, owner->stream_id);
+                            loop_begin_response(&wl, owner);
+                        }
+                    }
+                } else {
+                    JamRequestCtx orphan_ctx;
+                    memset(&orphan_ctx, 0, sizeof(orphan_ctx));
+                    orphan_ctx.api = wl.api;
+                    orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
+                    g_worker_interrupt_flag = 0;
+                    uint32_t orphan_ms = wl.default_cpu_timeout_ms > 0 ? wl.default_cpu_timeout_ms : 250u;
+                    arm_cpu_timer_ms(orphan_ms);
+                    jam_qjs_pump_pending_jobs(wl.qjs_ctx, &orphan_ctx);
+                    disarm_cpu_timer();
+                    g_worker_interrupt_flag = 0;
+                }
             }
 
             /* Check whether any suspended stream's Promise settled during timer/microtask turns. */
@@ -1221,6 +1411,7 @@ JamWorkerHandle *jam_zygote_spawn(JamZygote *zygote, const uint8_t *so_path, siz
     }
     w->ipc_fd = fds[0];
     w->pid = (pid_t)worker_pid;
+    w->initial_window_bytes = JAM_IPC_DEFAULT_WINDOW_BYTES;
     return w;
 }
 
@@ -1373,6 +1564,7 @@ int32_t jam_worker_set_window(JamWorkerHandle *worker, uint32_t initial_window_b
     if (jam_ipc_recv_header(worker->ipc_fd, &hdr) != 0 || hdr.opcode != JAM_OP_PONG) {
         return -3;
     }
+    worker->initial_window_bytes = initial_window_bytes;
     return 0;
 }
 
@@ -1388,6 +1580,65 @@ void jam_worker_close(JamWorkerHandle *worker) {
     free(worker);
 }
 
+static int wait_readable_until(int fd, uint64_t deadline_ns) {
+    if (deadline_ns == 0) {
+        return 1;
+    }
+    for (;;) {
+        uint64_t now = jam_now_ns();
+        if (now >= deadline_ns) {
+            return 0; /* timed out */
+        }
+        int rem_ms = (int)((deadline_ns - now + 999999ull) / 1000000ull);
+        if (rem_ms <= 0) {
+            rem_ms = 1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int n = poll(&pfd, 1, rem_ms);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        return 1;
+    }
+}
+
+static int wait_readable_timeout(int fd, uint32_t timeout_ms) {
+    if (timeout_ms == 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int n = poll(&pfd, 1, 0);
+        if (n < 0) {
+            return errno == EINTR ? 0 : -1;
+        }
+        return n > 0 ? 1 : 0;
+    }
+    return wait_readable_until(fd, jam_now_ns() + (uint64_t)timeout_ms * 1000000ull);
+}
+
+static int discard_ipc_bytes(int fd, size_t len) {
+    uint8_t scratch[512];
+    size_t left = len;
+    while (left > 0) {
+        size_t chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
+        if (jam_ipc_read_all(fd, scratch, chunk) != 0) {
+            return -1;
+        }
+        left -= chunk;
+    }
+    return 0;
+}
+
 static int send_request_frames_split(
     int fd,
     uint32_t stream_id,
@@ -1395,9 +1646,15 @@ static int send_request_frames_split(
     const uint8_t *url, size_t url_len,
     const uint8_t *body, size_t body_len,
     uint32_t cpu_timeout_ms,
-    uint32_t wall_timeout_ms
+    uint32_t wall_timeout_ms,
+    uint32_t initial_window_bytes,
+    int allow_window_wait,
+    uint64_t deadline_ns
 ) {
-    if (method_len > 64 || url_len > 4096) {
+    if (method_len > 64 || url_len > 4096 || body_len > JAM_IPC_MAX_BODY_BYTES) {
+        return -1;
+    }
+    if (body_len > 0 && !body) {
         return -1;
     }
     uint8_t head[4 + 64 + 4096 + 8];
@@ -1420,9 +1677,56 @@ static int send_request_frames_split(
     if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_HEAD, flags, head, head_len) != 0) {
         return -2;
     }
-    if (body_len > 0 && body) {
-        if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_BODY, 0, body, (uint32_t)body_len) != 0) {
-            return -3;
+    if (body_len > 0) {
+        uint32_t win = initial_window_bytes > 0 ? initial_window_bytes : JAM_IPC_DEFAULT_WINDOW_BYTES;
+        size_t chunk_max = (size_t)(win / 2u);
+        if (chunk_max == 0) {
+            chunk_max = 1u;
+        }
+        if (chunk_max > 32768u) {
+            chunk_max = 32768u;
+        }
+        int64_t peer_win = (int64_t)win;
+        size_t off = 0;
+        while (off < body_len) {
+            size_t rem = body_len - off;
+            size_t chunk = rem > chunk_max ? chunk_max : rem;
+            if (allow_window_wait) {
+                while ((int64_t)chunk > peer_win) {
+                    int ready = wait_readable_until(fd, deadline_ns);
+                    if (ready == 0) {
+                        return JAM_ERR_WATCHDOG_KILLED;
+                    }
+                    if (ready < 0) {
+                        return -3;
+                    }
+                    JamIpcHeader whdr;
+                    if (jam_ipc_recv_header(fd, &whdr) != 0) {
+                        return -3;
+                    }
+                    if (whdr.opcode == JAM_OP_WINDOW_UPDATE && whdr.length == 4u) {
+                        uint8_t cbuf[4];
+                        if (jam_ipc_read_all(fd, cbuf, 4u) != 0) {
+                            return -3;
+                        }
+                        if (whdr.stream_id == stream_id) {
+                            peer_win += (int64_t)decode_u32(cbuf);
+                        }
+                    } else {
+                        if (whdr.length > 0 && discard_ipc_bytes(fd, whdr.length) != 0) {
+                            return -3;
+                        }
+                        return -3;
+                    }
+                }
+            }
+            if (jam_ipc_send_frame(fd, stream_id, JAM_OP_REQ_BODY, 0, body + off, (uint32_t)chunk) != 0) {
+                return -3;
+            }
+            off += chunk;
+            if (allow_window_wait) {
+                peer_win -= (int64_t)chunk;
+            }
         }
         if (jam_ipc_send_frame(fd, stream_id, JAM_OP_STREAM_END, 0, NULL, 0) != 0) {
             return -4;
@@ -1438,30 +1742,28 @@ static int send_request_frames(
     const uint8_t *url, size_t url_len,
     const uint8_t *body, size_t body_len
 ) {
-    return send_request_frames_split(fd, stream_id, method, method_len, url, url_len, body, body_len, 0u, 0u);
-}
-
-static int discard_ipc_bytes(int fd, size_t len) {
-    uint8_t scratch[512];
-    size_t left = len;
-    while (left > 0) {
-        size_t chunk = left > sizeof(scratch) ? sizeof(scratch) : left;
-        if (jam_ipc_read_all(fd, scratch, chunk) != 0) {
-            return -1;
-        }
-        left -= chunk;
-    }
-    return 0;
+    return send_request_frames_split(
+        fd, stream_id, method, method_len, url, url_len, body, body_len,
+        0u, 0u, JAM_IPC_DEFAULT_WINDOW_BYTES, 0, 0ull
+    );
 }
 
 static int recv_response_frames(
     int fd,
+    uint64_t deadline_ns,
     int32_t *out_status,
     uint8_t *out_body, size_t out_body_cap,
     size_t *out_body_len
 ) {
     JamIpcHeader hdr;
     for (;;) {
+        int r = wait_readable_until(fd, deadline_ns);
+        if (r == 0) {
+            return JAM_ERR_WATCHDOG_KILLED;
+        }
+        if (r < 0) {
+            return -1;
+        }
         if (jam_ipc_recv_header(fd, &hdr) != 0) {
             return -1;
         }
@@ -1487,6 +1789,13 @@ static int recv_response_frames(
     size_t copied = 0;
     if ((hdr.flags & JAM_RES_FLAG_END_STREAM) == 0) {
         for (;;) {
+            int r = wait_readable_until(fd, deadline_ns);
+            if (r == 0) {
+                return JAM_ERR_WATCHDOG_KILLED;
+            }
+            if (r < 0) {
+                return -3;
+            }
             JamIpcHeader bhdr;
             if (jam_ipc_recv_header(fd, &bhdr) != 0) {
                 return -3;
@@ -1546,35 +1855,6 @@ static int recv_response_frames(
     return 0;
 }
 
-static int wait_readable_timeout(int fd, uint32_t timeout_ms) {
-    uint64_t deadline = jam_now_ns() + (uint64_t)timeout_ms * 1000000ull;
-    for (;;) {
-        uint64_t now = jam_now_ns();
-        if (now >= deadline) {
-            return 0; /* timed out */
-        }
-        int rem_ms = (int)((deadline - now + 999999ull) / 1000000ull);
-        if (rem_ms <= 0) {
-            rem_ms = 1;
-        }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int n = poll(&pfd, 1, rem_ms);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (n == 0) {
-            return 0; /* timed out */
-        }
-        return 1; /* readable / hup */
-    }
-}
-
 int32_t jam_worker_request_split_timeout(
     JamWorkerHandle *worker,
     uint32_t stream_id,
@@ -1591,12 +1871,6 @@ int32_t jam_worker_request_split_timeout(
     if (!worker || worker->ipc_fd < 0) {
         return -1;
     }
-    if (send_request_frames_split(
-            worker->ipc_fd, stream_id, method, method_len, url, url_len,
-            body, body_len, cpu_timeout_ms, wall_timeout_ms
-        ) != 0) {
-        return -2;
-    }
     uint32_t watchdog = host_watchdog_ms;
     if (watchdog == 0) {
         uint32_t ref = wall_timeout_ms > cpu_timeout_ms ? wall_timeout_ms : cpu_timeout_ms;
@@ -1604,24 +1878,41 @@ int32_t jam_worker_request_split_timeout(
             watchdog = ref + 300u;
         }
     }
-    if (watchdog > 0) {
-        int ready = wait_readable_timeout(worker->ipc_fd, watchdog);
-        if (ready == 0) {
-            if (worker->pid > 0) {
-                (void)kill(-worker->pid, SIGKILL);
-                (void)kill(worker->pid, SIGKILL);
-            }
-            close(worker->ipc_fd);
-            worker->ipc_fd = -1;
-            if (out_status) *out_status = 504;
-            if (out_body_len) *out_body_len = 0;
-            return JAM_ERR_WATCHDOG_KILLED;
+    uint64_t deadline_ns = watchdog > 0 ? (jam_now_ns() + (uint64_t)watchdog * 1000000ull) : 0ull;
+
+    int send_rc = send_request_frames_split(
+        worker->ipc_fd, stream_id, method, method_len, url, url_len,
+        body, body_len, cpu_timeout_ms, wall_timeout_ms,
+        worker->initial_window_bytes, 1, deadline_ns
+    );
+    if (send_rc == JAM_ERR_WATCHDOG_KILLED) {
+        if (worker->pid > 0) {
+            (void)kill(-worker->pid, SIGKILL);
+            (void)kill(worker->pid, SIGKILL);
         }
-        if (ready < 0) {
-            return -3;
-        }
+        close(worker->ipc_fd);
+        worker->ipc_fd = -1;
+        if (out_status) *out_status = 504;
+        if (out_body_len) *out_body_len = 0;
+        return JAM_ERR_WATCHDOG_KILLED;
     }
-    return recv_response_frames(worker->ipc_fd, out_status, out_body, out_body_cap, out_body_len);
+    if (send_rc != 0) {
+        return -2;
+    }
+
+    int recv_rc = recv_response_frames(worker->ipc_fd, deadline_ns, out_status, out_body, out_body_cap, out_body_len);
+    if (recv_rc == JAM_ERR_WATCHDOG_KILLED) {
+        if (worker->pid > 0) {
+            (void)kill(-worker->pid, SIGKILL);
+            (void)kill(worker->pid, SIGKILL);
+        }
+        close(worker->ipc_fd);
+        worker->ipc_fd = -1;
+        if (out_status) *out_status = 504;
+        if (out_body_len) *out_body_len = 0;
+        return JAM_ERR_WATCHDOG_KILLED;
+    }
+    return recv_rc;
 }
 
 int32_t jam_worker_request_with_deadline(
@@ -1656,7 +1947,8 @@ int32_t jam_worker_stream_open(
     }
     return send_request_frames_split(
         worker->ipc_fd, stream_id, method, method_len, url, url_len,
-        body, body_len, cpu_timeout_ms, wall_timeout_ms
+        body, body_len, cpu_timeout_ms, wall_timeout_ms,
+        worker->initial_window_bytes, 0, 0ull
     );
 }
 
@@ -1775,7 +2067,7 @@ int32_t jam_worker_bench_batch(
             }
         }
         for (uint32_t i = 0; i < batch; i++) {
-            if (recv_response_frames(worker->ipc_fd, &status, discard, sizeof(discard), &body_len) != 0) {
+            if (recv_response_frames(worker->ipc_fd, 0ull, &status, discard, sizeof(discard), &body_len) != 0) {
                 return -3;
             }
             if (status < 200 || status >= 300) {

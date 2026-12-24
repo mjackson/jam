@@ -119,6 +119,7 @@ test "m4a WINDOW_UPDATE credit backpressure pauses large stream without blocking
         assert(!zygote.is_null())
         let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
         assert(!worker.is_null())
+        assert(JamRuntimeApi.worker_ping(worker) == 0)
 
         // Tighten per-stream send window to 4096 bytes for a 20480-byte response body!
         assert(JamRuntimeApi.worker_set_window(worker, 4096) == 0)
@@ -192,6 +193,7 @@ test "m4a CPU-time vs wall-time preemption split lets slow async I/O succeed whi
         assert(!zygote.is_null())
         let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
         assert(!worker.is_null())
+        assert(JamRuntimeApi.worker_ping(worker) == 0)
 
         // 1. 120ms async wait with only 40ms CPU budget & 500ms wall timeout MUST SUCCEED (HTTP 200)!
         let r_io = dispatch_worker_request_split(worker, 1, "GET", "/io-wait", "", 40, 500, 1500)
@@ -219,6 +221,174 @@ test "m4a CPU-time vs wall-time preemption split lets slow async I/O succeed whi
 
         // 4. Worker stays completely healthy after both CPU and wall timeouts.
         let r_ok = dispatch_worker_request_split(worker, 4, "GET", "/ok", "", 100, 500, 1500)
+        assert(r_ok.rc == 0 && r_ok.status == 200 && r_ok.body == "healthy")
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(out_bytes)
+    }
+}
+
+test "m4a adversarial: NaN/throwing setTimeout, wall-only CPU preemption, and orphan timer preemption" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js",
+            "setTimeout(() => { while (true) {} }, 15);\nexport default {\n  async fetch(req) {\n    if (req.url === '/nan-timers') {\n      let threw = false;\n      try { setTimeout(() => {}, { valueOf() { throw new Error('bad-delay'); } }); } catch (e) { threw = true; }\n      await new Promise((r) => setTimeout(r, NaN));\n      await new Promise((r) => setTimeout(r, -5));\n      await new Promise((r) => setTimeout(r, Infinity));\n      return new Response(threw ? 'nan-ok' : 'no-throw');\n    }\n    if (req.url === '/spin') {\n      while (true) {}\n    }\n    if (req.url === '/wait-orphan') {\n      await new Promise((r) => setTimeout(r, 80));\n      return new Response('alive-after-orphan');\n    }\n    return new Response('ok');\n  }\n};\n"
+        )
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert(false); return },
+        }
+        let out_path = "/tmp/jam_test_m4a_adv_timers.dylib"
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(JamRuntimeApi.worker_compile_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert(!zygote.is_null())
+        let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(JamRuntimeApi.worker_set_limits(worker, 50, 16384, 8192) == 0)
+
+        // 1. NaN / -5 / Infinity / throwing valueOf delays must not trigger UB or leak exceptions.
+        let r_nan = dispatch_worker_request_split(worker, 1, "GET", "/nan-timers", "", 200, 1000, 2000)
+        assert(r_nan.rc == 0 && r_nan.status == 200 && r_nan.body == "nan-ok")
+
+        // 2. Top-level orphan timer (`while(true){}` at t=15ms) must be preempted without wedging worker.
+        let r_orp = dispatch_worker_request_split(worker, 2, "GET", "/wait-orphan", "", 200, 1500, 2500)
+        assert(r_orp.rc == 0 && r_orp.status == 200 && r_orp.body == "alive-after-orphan")
+
+        // 3. wall_timeout_ms=60 with cpu_timeout_ms=0 MUST preempt CPU spin via SIGALRM (HTTP 408, NOT watchdog kill!).
+        let t0 = JamRuntimeApi.now_ns()
+        let r_wall_spin = dispatch_worker_request_split(worker, 3, "GET", "/spin", "", 0, 60, 1500)
+        let elapsed_ms = (JamRuntimeApi.now_ns() - t0) / 1000000
+        assert(r_wall_spin.rc == 0)
+        assert(r_wall_spin.status == 408)
+        assert(elapsed_ms < 400)
+        assert(JamRuntimeApi.worker_is_alive(worker) == 1)
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(out_bytes)
+    }
+}
+
+test "m4a adversarial: pending fetch ABA generation and 12000 chained microtasks" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js",
+            "let leakedResolve = null;\nexport default {\n  async fetch(req) {\n    if (req.url === '/leak') {\n      return new Promise((resolve) => { leakedResolve = resolve; });\n    }\n    if (req.url === '/victim') {\n      return new Promise((resolve) => {\n        setTimeout(() => { if (leakedResolve) leakedResolve(new Response('HIJACKED')); }, 15);\n        setTimeout(() => { resolve(new Response('legit-stream')); }, 60);\n      });\n    }\n    if (req.url === '/microtasks') {\n      let p = Promise.resolve(0);\n      for (let i = 0; i < 12000; i++) {\n        p = p.then((x) => x + 1);\n      }\n      const total = await p;\n      return new Response(String(total));\n    }\n    return new Response('ok');\n  }\n};\n"
+        )
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert(false); return },
+        }
+        let out_path = "/tmp/jam_test_m4a_adv_aba.dylib"
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(JamRuntimeApi.worker_compile_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert(!zygote.is_null())
+        let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(JamRuntimeApi.worker_ping(worker) == 0)
+
+        // Stream 1 leaks its Promise resolver and times out (408), freeing pending_fetches[0].
+        let r_leak = dispatch_worker_request_split(worker, 1, "GET", "/leak", "", 200, 40, 1000)
+        assert(r_leak.rc == 0 && r_leak.status == 408)
+
+        // Stream 2 reuses pending_fetches[0] while leakedResolve fires at 15ms; MUST NOT hijack Stream 2!
+        let r_vic = dispatch_worker_request_split(worker, 2, "GET", "/victim", "", 200, 1000, 2000)
+        assert(r_vic.rc == 0 && r_vic.status == 200 && r_vic.body == "legit-stream")
+
+        // 12,000 chained microtasks MUST pump across event loop turns without deadlocking!
+        let r_mt = dispatch_worker_request_split(worker, 3, "GET", "/microtasks", "", 1500, 3000, 4000)
+        assert(r_mt.rc == 0 && r_mt.status == 200 && r_mt.body == "12000")
+
+        JamRuntimeApi.worker_close(worker)
+        JamRuntimeApi.zygote_stop(zygote)
+        JamRuntimeApi.worker_unlink(out_bytes)
+    }
+}
+
+test "m4a adversarial: >64KB POST body, >4MB response cap, stream_id 0, WINDOW_UPDATE overflow, and timer during SENDING_BODY" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = vfs_new()
+        vfs_add(mut vfs, "/index.js",
+            "export default {\n  fetch(req) {\n    if (req.url === '/echo-len') {\n      return new Response(String(req.body.length));\n    }\n    if (req.url === '/huge-res') {\n      return new Response('a'.repeat(4500000));\n    }\n    if (req.url === '/sending-with-timer') {\n      setTimeout(() => { throw new Error('must-not-fire-while-sending'); }, 10);\n      return new Response('B'.repeat(12288));\n    }\n    return new Response('healthy');\n  }\n};\n"
+        )
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            BundleError { .. } => { assert(false); return },
+        }
+        let out_path = "/tmp/jam_test_m4a_adv_ipc.dylib"
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(JamRuntimeApi.worker_compile_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = JamRuntimeApi.zygote_start()
+        assert(!zygote.is_null())
+        let worker = JamRuntimeApi.zygote_spawn(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(JamRuntimeApi.worker_ping(worker) == 0)
+
+        // 1. 72 KB POST request body MUST chunk and flow-control cleanly (no STREAM_RESET).
+        let big_bytes: Vec<u8> = Vec.with_capacity(72000)
+        for _ in 0..72000 {
+            big_bytes.push(97) // 'a'
+        }
+        let big_body = std.text.from_utf8(big_bytes) ?? ""
+        let r_post = dispatch_worker_request_split(worker, 1, "POST", "/echo-len", big_body, 500, 2000, 3000)
+        assert(r_post.rc == 0 && r_post.status == 200 && r_post.body == "72000")
+
+        // 2. 4.5 MB response body MUST be rejected with HTTP 507 (IPC cap).
+        let r_huge = dispatch_worker_request_split(worker, 2, "GET", "/huge-res", "", 500, 2000, 3000)
+        assert(r_huge.rc == 0 && r_huge.status == 507)
+
+        // 3. stream_id == 0 on REQ_HEAD MUST receive STREAM_RESET (opcode 11).
+        let m_get: [u8] = "GET"
+        let u_ok: [u8] = "/ok"
+        let empty: [u8] = ""
+        assert(JamRuntimeApi.worker_stream_open(worker, 0, m_get, u_ok, empty, 200, 1000) == 0)
+        let rst0 = recv_frame_helper(worker, 1000)
+        assert(rst0.rc == 1 && rst0.stream_id == 0 && rst0.opcode == 11)
+
+        // 4. Timer scheduled by a stream paused in SENDING_BODY must be cancelled (zero duplicate RES_HEAD!),
+        //    and overflowing WINDOW_UPDATE credit MUST trigger STREAM_RESET (opcode 7).
+        assert(JamRuntimeApi.worker_set_window(worker, 4096) == 0)
+        let u_send: [u8] = "/sending-with-timer"
+        assert(JamRuntimeApi.worker_stream_open(worker, 50, m_get, u_send, empty, 200, 1000) == 0)
+        let h50 = recv_frame_helper(worker, 1000)
+        assert(h50.rc == 1 && h50.stream_id == 50 && h50.opcode == 3)
+        let c50 = recv_frame_helper(worker, 1000)
+        assert(c50.rc == 1 && c50.stream_id == 50 && c50.opcode == 4 && c50.len == 4096)
+
+        // Wait 40ms past the 10ms timer: NO duplicate RES_HEAD or error frame may arrive!
+        let quiet = recv_frame_helper(worker, 40)
+        assert(quiet.rc == 0)
+
+        // Send overflowing WINDOW_UPDATE (0x7FFFFFFF + 0 -> ok? No, send 0x7FFFFFFF twice or 0x7FFFFFFF when window>0 -> first 4096, then 0x7FFFFFFF overflows!).
+        assert(JamRuntimeApi.worker_stream_send_window_update(worker, 50, 4096) == 0)
+        let c50b = recv_frame_helper(worker, 1000)
+        assert(c50b.rc == 1 && c50b.stream_id == 50 && c50b.opcode == 4 && c50b.len == 4096)
+        assert(JamRuntimeApi.worker_stream_send_window_update(worker, 50, 2147483647) == 0)
+        // Remaining 4096 bytes finish immediately OR if we want overflow, open stream 51 and send 0x7FFFFFFF immediately while send_window is 0? Wait: after 0x7FFFFFFF, send_window becomes 0x7FFFFFFF, then sending 4096 finishes stream 50. Let's test overflow cleanly by sending 0x80000000!
+        let c50c = recv_frame_helper(worker, 1000)
+        assert(c50c.rc == 1 && c50c.stream_id == 50 && c50c.opcode == 4 && (c50c.flags & 1) == 1)
+
+        // Now test WINDOW_UPDATE > 0x7FFFFFFF overflow -> MUST reset stream 51 with opcode 11!
+        assert(JamRuntimeApi.worker_stream_open(worker, 51, m_get, u_send, empty, 200, 1000) == 0)
+        let h51 = recv_frame_helper(worker, 1000)
+        assert(h51.rc == 1 && h51.stream_id == 51 && h51.opcode == 3)
+        let c51 = recv_frame_helper(worker, 1000)
+        assert(c51.rc == 1 && c51.stream_id == 51 && c51.opcode == 4)
+        assert(JamRuntimeApi.worker_stream_send_window_update(worker, 51, 2147483648) == 0)
+        let rst51 = recv_frame_helper(worker, 1000)
+        assert(rst51.rc == 1 && rst51.stream_id == 51 && rst51.opcode == 11)
+
+        // Worker remains healthy after all adversarial inputs.
+        let r_ok = dispatch_worker_request_split(worker, 52, "GET", "/ok", "", 200, 1000, 2000)
         assert(r_ok.rc == 0 && r_ok.status == 200 && r_ok.body == "healthy")
 
         JamRuntimeApi.worker_close(worker)
