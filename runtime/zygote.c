@@ -83,14 +83,14 @@ static uint64_t jam_cpu_now_ns(void) {
     return jam_now_ns();
 }
 
-static void arm_itimer_ms(int which, uint32_t timeout_ms) {
+static void arm_itimer_ms(int is_virtual, uint32_t timeout_ms) {
     struct itimerval it;
     memset(&it, 0, sizeof(it));
     if (timeout_ms > 0) {
         it.it_value.tv_sec = (time_t)(timeout_ms / 1000u);
         it.it_value.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
     }
-    (void)setitimer(which, &it, NULL);
+    (void)setitimer(is_virtual ? ITIMER_VIRTUAL : ITIMER_REAL, &it, NULL);
 }
 
 static int arm_stream_timers(
@@ -111,7 +111,7 @@ static int arm_stream_timers(
         uint64_t rem_ms64 = (rem_ns + 999999ull) / 1000000ull;
         if (rem_ms64 == 0) rem_ms64 = 1;
         if (rem_ms64 > 600000ull) rem_ms64 = 600000ull;
-        arm_itimer_ms(ITIMER_REAL, (uint32_t)rem_ms64);
+        arm_itimer_ms(0, (uint32_t)rem_ms64);
     }
     if (cpu_budget_ms == 0) {
         return 0;
@@ -119,7 +119,7 @@ static int arm_stream_timers(
     uint64_t budget_ns = (uint64_t)cpu_budget_ms * 1000000ull;
     if (cpu_used_ns >= budget_ns) {
         if (wall_deadline_ns > 0) {
-            arm_itimer_ms(ITIMER_REAL, 0);
+            arm_itimer_ms(0, 0);
         }
         g_worker_interrupt_flag = 1;
         return -1;
@@ -127,7 +127,7 @@ static int arm_stream_timers(
     uint64_t rem_ns = budget_ns - cpu_used_ns;
     uint32_t rem_ms = (uint32_t)((rem_ns + 999999ull) / 1000000ull);
     if (rem_ms == 0) rem_ms = 1;
-    arm_itimer_ms(ITIMER_VIRTUAL, rem_ms);
+    arm_itimer_ms(1, rem_ms);
     return 0;
 }
 
@@ -138,10 +138,10 @@ static uint64_t disarm_stream_timers(
     uint64_t cpu_start_ns
 ) {
     if (cpu_budget_ms > 0) {
-        arm_itimer_ms(ITIMER_VIRTUAL, 0);
+        arm_itimer_ms(1, 0);
     }
     if (wall_deadline_ns > 0) {
-        arm_itimer_ms(ITIMER_REAL, 0);
+        arm_itimer_ms(0, 0);
     }
     uint64_t cpu_end_ns = jam_cpu_now_ns();
     uint64_t next_used = cpu_used_ns;
@@ -780,9 +780,9 @@ int32_t jam_worker_qjs_run_due_timer(
     orphan_ctx.api = rt->api;
     orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
     g_worker_interrupt_flag = 0;
-    arm_itimer_ms(ITIMER_VIRTUAL, default_cpu_ms > 0 ? default_cpu_ms : 250u);
+    arm_itimer_ms(1, default_cpu_ms > 0 ? default_cpu_ms : 250u);
     jam_qjs_run_next_due_timer(rt->qjs_ctx, now_ns, &orphan_ctx);
-    arm_itimer_ms(ITIMER_VIRTUAL, 0);
+    arm_itimer_ms(1, 0);
     g_worker_interrupt_flag = 0;
     *out_cpu_used_ns = cpu_used_ns;
     return 0;
@@ -818,9 +818,9 @@ int32_t jam_worker_qjs_pump_jobs(
     orphan_ctx.api = rt->api;
     orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
     g_worker_interrupt_flag = 0;
-    arm_itimer_ms(ITIMER_VIRTUAL, default_cpu_ms > 0 ? default_cpu_ms : 100u);
+    arm_itimer_ms(1, default_cpu_ms > 0 ? default_cpu_ms : 100u);
     jam_qjs_pump_pending_jobs(rt->qjs_ctx, &orphan_ctx);
-    arm_itimer_ms(ITIMER_VIRTUAL, 0);
+    arm_itimer_ms(1, 0);
     int poisoned = (g_worker_interrupt_flag != 0 || jam_qjs_has_pending_jobs(rt->qjs_ctx)) ? 4 : 0;
     g_worker_interrupt_flag = 0;
     *out_cpu_used_ns = cpu_used_ns;
