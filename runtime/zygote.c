@@ -412,6 +412,10 @@ static void loop_pump_stream_response_body(JamWorkerLoop *wl, JamWorkerStream *s
     }
     size_t total = (size_t)s->ctx.res_body_len;
     while (s->res_send_off < total && s->send_window > 0) {
+        if ((wl->tx.len - wl->tx.off) >= (JAM_IPC_MAX_TX_BYTES / 2u)) {
+            /* Pause cleanly on tx high-water backpressure; Step D resumes after POLLOUT drains. */
+            return;
+        }
         size_t rem = total - s->res_send_off;
         size_t chunk = rem;
         if ((int64_t)chunk > s->send_window) {
@@ -429,7 +433,7 @@ static void loop_pump_stream_response_body(JamWorkerLoop *wl, JamWorkerStream *s
                 s->ctx.res_body_ptr + s->res_send_off,
                 (uint32_t)chunk
             ) != 0) {
-            loop_finish_stream(wl, s);
+            /* Keep stream paused in JAM_STREAM_SENDING_BODY so POLLOUT drain can resume it. */
             return;
         }
         s->res_send_off += chunk;
@@ -843,12 +847,13 @@ static int loop_handle_frame(JamWorkerLoop *wl, const JamIpcHeader *hdr, const u
 static int loop_compute_poll_timeout_ms(const JamWorkerLoop *wl) {
     uint64_t now = jam_now_ns();
     uint64_t earliest = UINT64_MAX;
+    int tx_ok = (wl->tx.len - wl->tx.off) < (JAM_IPC_MAX_TX_BYTES / 2u);
     for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
         const JamWorkerStream *s = &wl->streams[i];
-        if (s->state == JAM_STREAM_READY) {
+        if (s->state == JAM_STREAM_READY && tx_ok) {
             return 0;
         }
-        if (s->state == JAM_STREAM_SENDING_BODY && s->send_window > 0) {
+        if (s->state == JAM_STREAM_SENDING_BODY && s->send_window > 0 && tx_ok) {
             return 0;
         }
         if (s->state != JAM_STREAM_UNUSED && s->wall_deadline_ns > 0 && s->wall_deadline_ns < earliest) {
@@ -1089,8 +1094,11 @@ static void worker_process_main(int ipc_fd, const char *so_path, int32_t zygote_
             break;
         }
 
-        /* Step A: Start any streams whose request headers/bodies are ready. */
+        /* Step A: Start any streams whose request headers/bodies are ready (respecting tx high-water). */
         for (size_t i = 0; i < JAM_IPC_MAX_CONCURRENT_STREAMS; i++) {
+            if ((wl.tx.len - wl.tx.off) >= (JAM_IPC_MAX_TX_BYTES / 2u)) {
+                break;
+            }
             if (wl.streams[i].state == JAM_STREAM_READY) {
                 loop_start_stream_execution(&wl, &wl.streams[i]);
             }

@@ -658,8 +658,21 @@ void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, con
 static void capture_qjs_exception(JamRequestCtx *req, JSContext *js_ctx) {
     JSValue exc = JS_GetException(js_ctx);
     const char *msg = JS_ToCString(js_ctx, exc);
+    if (!msg && JS_HasException(js_ctx)) {
+        JSValue sec = JS_GetException(js_ctx);
+        JS_FreeValue(js_ctx, sec);
+    }
     JSValue stack_val = JS_GetPropertyStr(js_ctx, exc, "stack");
+    if (JS_IsException(stack_val)) {
+        JSValue sec = JS_GetException(js_ctx);
+        JS_FreeValue(js_ctx, sec);
+        stack_val = JS_UNDEFINED;
+    }
     const char *stack_str = JS_IsString(stack_val) ? JS_ToCString(js_ctx, stack_val) : NULL;
+    if (!stack_str && JS_HasException(js_ctx)) {
+        JSValue sec = JS_GetException(js_ctx);
+        JS_FreeValue(js_ctx, sec);
+    }
 
     int is_timeout = (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0)));
     int is_oom = (msg && strstr(msg, "out of memory") != NULL);
