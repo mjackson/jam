@@ -55,9 +55,12 @@ int32_t jam_web_call_alloc(
         return JAM_WEB_ERR_UNREGISTERED;
     }
 
-    size_t cap = in_len < 512u ? 1024u : (in_len * 2u + 512u);
-    if (cap > 16u * 1024u * 1024u) {
-        cap = 16u * 1024u * 1024u;
+    const size_t kMaxInitCap = 16u * 1024u * 1024u;
+    size_t cap = kMaxInitCap;
+    if (in_len < 512u) {
+        cap = 1024u;
+    } else if (in_len < (kMaxInitCap - 512u) / 2u) {
+        cap = in_len * 2u + 512u;
     }
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {

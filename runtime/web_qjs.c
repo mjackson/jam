@@ -12,6 +12,11 @@ static uint8_t *qjs_val_to_utf16le(JSContext *ctx, JSValueConst val, size_t *out
         return NULL;
     }
     /* Worst case: every byte becomes 2 UTF-16 bytes. */
+    if (slen > (SIZE_MAX - 2u) / 2u) {
+        JS_FreeCString(ctx, s);
+        JS_ThrowRangeError(ctx, "String too large");
+        return NULL;
+    }
     size_t cap = slen * 2u + 2u;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
@@ -87,23 +92,32 @@ static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, 
             size_t ab_sz = 0;
             uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, ab);
             JS_FreeValue(ctx, ab);
-            if (!ab_ptr && blen > 0) {
+            if (!ab_ptr) {
+                if (JS_HasException(ctx)) {
+                    JSValue exc = JS_GetException(ctx);
+                    JS_FreeValue(ctx, exc);
+                }
                 return JS_ThrowTypeError(ctx, "Detached buffer");
             }
-            in_ptr = ab_ptr ? (ab_ptr + boff) : NULL;
+            if (boff > ab_sz || blen > ab_sz - boff) {
+                return JS_ThrowRangeError(ctx, "TypedArray bounds out of range");
+            }
+            in_ptr = ab_ptr + boff;
             in_len = blen;
         } else {
             JSValue exc = JS_GetException(ctx);
             JS_FreeValue(ctx, exc);
             size_t ab_sz = 0;
             uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, argv[1]);
-            if (!ab_ptr && ab_sz > 0) {
+            if (!ab_ptr) {
+                if (JS_HasException(ctx)) {
+                    JSValue exc2 = JS_GetException(ctx);
+                    JS_FreeValue(ctx, exc2);
+                }
                 return JS_ThrowTypeError(ctx, "Expected BufferSource");
             }
-            if (ab_ptr) {
-                in_ptr = ab_ptr;
-                in_len = ab_sz;
-            }
+            in_ptr = ab_ptr;
+            in_len = ab_sz;
         }
     }
 
@@ -116,7 +130,11 @@ static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, 
         free(out_ptr);
         return JS_EXCEPTION;
     }
-    JS_SetPropertyStr(ctx, ret, "rc", JS_NewInt32(ctx, rc));
+    if (JS_SetPropertyStr(ctx, ret, "rc", JS_NewInt32(ctx, rc)) < 0) {
+        free(out_ptr);
+        JS_FreeValue(ctx, ret);
+        return JS_EXCEPTION;
+    }
     if (rc == JAM_WEB_OK) {
         JSValue arr = qjs_new_uint8array_copy(ctx, out_ptr, out_len);
         free(out_ptr);
@@ -124,10 +142,16 @@ static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, 
             JS_FreeValue(ctx, ret);
             return JS_EXCEPTION;
         }
-        JS_SetPropertyStr(ctx, ret, "data", arr);
+        if (JS_SetPropertyStr(ctx, ret, "data", arr) < 0) {
+            JS_FreeValue(ctx, ret);
+            return JS_EXCEPTION;
+        }
     } else {
         free(out_ptr);
-        JS_SetPropertyStr(ctx, ret, "data", JS_NULL);
+        if (JS_SetPropertyStr(ctx, ret, "data", JS_NULL) < 0) {
+            JS_FreeValue(ctx, ret);
+            return JS_EXCEPTION;
+        }
     }
     return ret;
 }
@@ -162,7 +186,17 @@ static JSValue qjs_utf8_to_str_fn(JSContext *ctx, JSValueConst this_val, int arg
     size_t ab_sz = 0;
     uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, ab);
     JS_FreeValue(ctx, ab);
-    if (!ab_ptr || blen == 0) {
+    if (!ab_ptr) {
+        if (JS_HasException(ctx)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+        }
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    if (boff > ab_sz || blen > ab_sz - boff) {
+        return JS_ThrowRangeError(ctx, "TypedArray bounds out of range");
+    }
+    if (blen == 0) {
         return JS_NewStringLen(ctx, "", 0);
     }
     return JS_NewStringLen(ctx, (const char *)(ab_ptr + boff), blen);
@@ -182,8 +216,21 @@ static JSValue qjs_latin1_to_str_fn(JSContext *ctx, JSValueConst this_val, int a
     size_t ab_sz = 0;
     uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, ab);
     JS_FreeValue(ctx, ab);
-    if (!ab_ptr || blen == 0) {
+    if (!ab_ptr) {
+        if (JS_HasException(ctx)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+        }
         return JS_NewStringLen(ctx, "", 0);
+    }
+    if (boff > ab_sz || blen > ab_sz - boff) {
+        return JS_ThrowRangeError(ctx, "TypedArray bounds out of range");
+    }
+    if (blen == 0) {
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    if (blen > (SIZE_MAX - 1u) / 2u) {
+        return JS_ThrowRangeError(ctx, "Buffer too large");
     }
     const uint8_t *src = ab_ptr + boff;
     uint8_t *utf8 = (uint8_t *)malloc(blen * 2u + 1u);
@@ -226,7 +273,7 @@ static JSValue qjs_buffer_source_bytes_fn(JSContext *ctx, JSValueConst this_val,
             }
             return qjs_new_uint8array_copy(ctx, NULL, 0);
         }
-        if (boff + blen > ab_sz) {
+        if (boff > ab_sz || blen > ab_sz - boff) {
             return qjs_new_uint8array_copy(ctx, NULL, 0);
         }
         return qjs_new_uint8array_copy(ctx, ab_ptr + boff, blen);
@@ -414,6 +461,13 @@ static const char *WEB_GLOBALS_4B_JS =
 "  globalThis.TextEncoder = TextEncoder;\n"
 "\n"
 "  // ---- TextDecoder (native Blood streaming state machine) ----\n"
+"  const TD_SLOT = Symbol('TextDecoder');\n"
+"  function tdSlot(self) {\n"
+"    if (!self || typeof self !== 'object' || !Object.prototype.hasOwnProperty.call(self, TD_SLOT)) {\n"
+"      throw new TypeError('Illegal invocation');\n"
+"    }\n"
+"    return self[TD_SLOT];\n"
+"  }\n"
 "  class TextDecoder {\n"
 "    constructor(label = 'utf-8', options = undefined) {\n"
 "      const lbl = label === undefined ? 'utf-8' : String(label);\n"
@@ -430,15 +484,21 @@ static const char *WEB_GLOBALS_4B_JS =
 "      const r = webCall(OP_TEXT_DECODER_INIT, req);\n"
 "      if (r.rc !== 0) throw new RangeError('The encoding label provided (\"' + lbl + '\") is invalid.');\n"
 "      const nameLen = readU32(r.data, 1);\n"
-"      this._encoding = utf8ToStr(r.data.subarray(5, 5 + nameLen));\n"
-"      this._fatal = fatal;\n"
-"      this._ignoreBOM = ignoreBOM;\n"
-"      this._state = r.data.subarray(5 + nameLen, 5 + nameLen + 16).slice();\n"
+"      Object.defineProperty(this, TD_SLOT, {\n"
+"        value: {\n"
+"          encoding: utf8ToStr(r.data.subarray(5, 5 + nameLen)),\n"
+"          fatal,\n"
+"          ignoreBOM,\n"
+"          state: r.data.subarray(5 + nameLen, 5 + nameLen + 16).slice(),\n"
+"        },\n"
+"        enumerable: false, writable: false, configurable: false,\n"
+"      });\n"
 "    }\n"
-"    get encoding() { return this._encoding; }\n"
-"    get fatal() { return this._fatal; }\n"
-"    get ignoreBOM() { return this._ignoreBOM; }\n"
+"    get encoding() { return tdSlot(this).encoding; }\n"
+"    get fatal() { return tdSlot(this).fatal; }\n"
+"    get ignoreBOM() { return tdSlot(this).ignoreBOM; }\n"
 "    decode(input = undefined, options = undefined) {\n"
+"      const slot = tdSlot(this);\n"
 "      validateBufferSource(input);\n"
 "      if (options !== undefined && options !== null && typeof options !== 'object') {\n"
 "        throw new TypeError('options must be an object');\n"
@@ -446,24 +506,25 @@ static const char *WEB_GLOBALS_4B_JS =
 "      const stream = Boolean(options && options.stream);\n"
 "      const bytes = toBufferSourceBytes(input);\n"
 "      const req = new Uint8Array(17 + bytes.length);\n"
-"      req.set(this._state, 0);\n"
+"      req.set(slot.state, 0);\n"
 "      req[16] = stream ? 1 : 0;\n"
 "      req.set(bytes, 17);\n"
 "      const r = webCall(OP_TEXT_DECODE, req);\n"
 "      if (r.rc !== 0) {\n"
 "        // Reset streaming state on fatal error per WHATWG §7.1.1.\n"
-"        const resetReq = new Uint8Array(2 + this._encoding.length);\n"
-"        resetReq[0] = this._fatal ? 1 : 0;\n"
-"        resetReq[1] = this._ignoreBOM ? 1 : 0;\n"
-"        resetReq.set(strToUtf8Bytes(this._encoding), 2);\n"
+"        const encBytes = strToUtf8Bytes(slot.encoding);\n"
+"        const resetReq = new Uint8Array(2 + encBytes.length);\n"
+"        resetReq[0] = slot.fatal ? 1 : 0;\n"
+"        resetReq[1] = slot.ignoreBOM ? 1 : 0;\n"
+"        resetReq.set(encBytes, 2);\n"
 "        const rr = webCall(OP_TEXT_DECODER_INIT, resetReq);\n"
 "        if (rr.rc === 0) {\n"
 "          const nl = readU32(rr.data, 1);\n"
-"          this._state = rr.data.subarray(5 + nl, 5 + nl + 16).slice();\n"
+"          slot.state = rr.data.subarray(5 + nl, 5 + nl + 16).slice();\n"
 "        }\n"
-"        throw new TypeError('The encoded data was not valid for encoding ' + this._encoding);\n"
+"        throw new TypeError('The encoded data was not valid for encoding ' + slot.encoding);\n"
 "      }\n"
-"      this._state = r.data.subarray(0, 16).slice();\n"
+"      slot.state = r.data.subarray(0, 16).slice();\n"
 "      return utf8ToStr(r.data.subarray(16));\n"
 "    }\n"
 "  }\n"
@@ -510,15 +571,30 @@ static const char *WEB_GLOBALS_4B_JS =
 "    return utf8ToStr(strToUtf8Bytes(String(v)));\n"
 "  }\n"
 "\n"
+"  const USP_SLOT = Symbol('URLSearchParams');\n"
+"  function uspSlot(self) {\n"
+"    if (!self || typeof self !== 'object' || !Object.prototype.hasOwnProperty.call(self, USP_SLOT)) {\n"
+"      throw new TypeError('Illegal invocation');\n"
+"    }\n"
+"    return self[USP_SLOT];\n"
+"  }\n"
+"  function syncUspToUrl(self) {\n"
+"    const slot = uspSlot(self);\n"
+"    if (slot.url) {\n"
+"      const ser = self.toString();\n"
+"      applyUrlSetter(slot.url, 8, ser.length > 0 ? '?' + ser : '', true);\n"
+"    }\n"
+"  }\n"
+"\n"
 "  class URLSearchParams {\n"
 "    constructor(init = '') {\n"
-"      this._list = [];\n"
-"      this._url = null;\n"
+"      const slot = { list: [], url: null };\n"
+"      Object.defineProperty(this, USP_SLOT, { value: slot, enumerable: false, writable: false, configurable: false });\n"
 "      if (init === undefined || init === '') return;\n"
 "      if (typeof init === 'string') {\n"
 "        const s = init.startsWith('?') ? init.slice(1) : init;\n"
 "        const r = webCall(OP_URLSP_PARSE, strToUtf8Bytes(s));\n"
-"        if (r.rc === 0) this._list = unpackPairs(r.data);\n"
+"        if (r.rc === 0) slot.list = unpackPairs(r.data);\n"
 "        return;\n"
 "      }\n"
 "      if (init !== null && (typeof init === 'object' || typeof init === 'function')) {\n"
@@ -532,7 +608,7 @@ static const char *WEB_GLOBALS_4B_JS =
 "            if (pair.length !== 2) {\n"
 "              throw new TypeError('Failed to construct URLSearchParams: sequence tuple must have length 2');\n"
 "            }\n"
-"            this._list.push([toUSVString(pair[0]), toUSVString(pair[1])]);\n"
+"            slot.list.push([toUSVString(pair[0]), toUSVString(pair[1])]);\n"
 "          }\n"
 "          return;\n"
 "        }\n"
@@ -541,10 +617,10 @@ static const char *WEB_GLOBALS_4B_JS =
 "          const uk = toUSVString(k);\n"
 "          const uv = toUSVString(init[k]);\n"
 "          if (seen.has(uk)) {\n"
-"            this._list[seen.get(uk)][1] = uv;\n"
+"            slot.list[seen.get(uk)][1] = uv;\n"
 "          } else {\n"
-"            seen.set(uk, this._list.length);\n"
-"            this._list.push([uk, uv]);\n"
+"            seen.set(uk, slot.list.length);\n"
+"            slot.list.push([uk, uv]);\n"
 "          }\n"
 "        }\n"
 "        return;\n"
@@ -552,94 +628,100 @@ static const char *WEB_GLOBALS_4B_JS =
 "      const s = String(init);\n"
 "      const clean = s.startsWith('?') ? s.slice(1) : s;\n"
 "      const r = webCall(OP_URLSP_PARSE, strToUtf8Bytes(clean));\n"
-"      if (r.rc === 0) this._list = unpackPairs(r.data);\n"
+"      if (r.rc === 0) slot.list = unpackPairs(r.data);\n"
 "    }\n"
-"    _syncToUrl() {\n"
-"      if (this._url) {\n"
-"        const ser = this.toString();\n"
-"        this._url._applySetter(8, ser.length > 0 ? '?' + ser : '', true);\n"
-"      }\n"
-"    }\n"
-"    get size() { return this._list.length; }\n"
+"    get size() { return uspSlot(this).list.length; }\n"
 "    append(name, value) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (arguments.length < 2) throw new TypeError('2 arguments required');\n"
-"      this._list.push([toUSVString(name), toUSVString(value)]);\n"
-"      this._syncToUrl();\n"
+"      slot.list.push([toUSVString(name), toUSVString(value)]);\n"
+"      syncUspToUrl(this);\n"
 "    }\n"
 "    delete(name, value = undefined) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (arguments.length < 1) throw new TypeError('1 argument required');\n"
 "      const k = toUSVString(name);\n"
 "      const hasVal = value !== undefined;\n"
 "      const v = hasVal ? toUSVString(value) : '';\n"
-"      this._list = this._list.filter(([ek, ev]) => !(ek === k && (!hasVal || ev === v)));\n"
-"      this._syncToUrl();\n"
+"      slot.list = slot.list.filter(([ek, ev]) => !(ek === k && (!hasVal || ev === v)));\n"
+"      syncUspToUrl(this);\n"
 "    }\n"
 "    get(name) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (arguments.length < 1) throw new TypeError('1 argument required');\n"
 "      const k = toUSVString(name);\n"
-"      for (let i = 0; i < this._list.length; i++) {\n"
-"        if (this._list[i][0] === k) return this._list[i][1];\n"
+"      for (let i = 0; i < slot.list.length; i++) {\n"
+"        if (slot.list[i][0] === k) return slot.list[i][1];\n"
 "      }\n"
 "      return null;\n"
 "    }\n"
 "    getAll(name) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (arguments.length < 1) throw new TypeError('1 argument required');\n"
 "      const k = toUSVString(name);\n"
 "      const out = [];\n"
-"      for (let i = 0; i < this._list.length; i++) {\n"
-"        if (this._list[i][0] === k) out.push(this._list[i][1]);\n"
+"      for (let i = 0; i < slot.list.length; i++) {\n"
+"        if (slot.list[i][0] === k) out.push(slot.list[i][1]);\n"
 "      }\n"
 "      return out;\n"
 "    }\n"
 "    has(name, value = undefined) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (arguments.length < 1) throw new TypeError('1 argument required');\n"
 "      const k = toUSVString(name);\n"
 "      const hasVal = value !== undefined;\n"
 "      const v = hasVal ? toUSVString(value) : '';\n"
-"      for (let i = 0; i < this._list.length; i++) {\n"
-"        if (this._list[i][0] === k && (!hasVal || this._list[i][1] === v)) return true;\n"
+"      for (let i = 0; i < slot.list.length; i++) {\n"
+"        if (slot.list[i][0] === k && (!hasVal || slot.list[i][1] === v)) return true;\n"
 "      }\n"
 "      return false;\n"
 "    }\n"
 "    set(name, value) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (arguments.length < 2) throw new TypeError('2 arguments required');\n"
 "      const k = toUSVString(name);\n"
 "      const v = toUSVString(value);\n"
 "      let found = false;\n"
 "      const next = [];\n"
-"      for (let i = 0; i < this._list.length; i++) {\n"
-"        if (this._list[i][0] === k) {\n"
+"      for (let i = 0; i < slot.list.length; i++) {\n"
+"        if (slot.list[i][0] === k) {\n"
 "          if (!found) { next.push([k, v]); found = true; }\n"
 "        } else {\n"
-"          next.push(this._list[i]);\n"
+"          next.push(slot.list[i]);\n"
 "        }\n"
 "      }\n"
 "      if (!found) next.push([k, v]);\n"
-"      this._list = next;\n"
-"      this._syncToUrl();\n"
+"      slot.list = next;\n"
+"      syncUspToUrl(this);\n"
 "    }\n"
 "    sort() {\n"
-"      const r = webCall(OP_URLSP_SORT, packPairs(this._list));\n"
-"      if (r.rc === 0) this._list = unpackPairs(r.data);\n"
-"      this._syncToUrl();\n"
+"      const slot = uspSlot(this);\n"
+"      const r = webCall(OP_URLSP_SORT, packPairs(slot.list));\n"
+"      if (r.rc === 0) slot.list = unpackPairs(r.data);\n"
+"      syncUspToUrl(this);\n"
 "    }\n"
 "    toString() {\n"
-"      const r = webCall(OP_URLSP_SERIALIZE, packPairs(this._list));\n"
+"      const slot = uspSlot(this);\n"
+"      const r = webCall(OP_URLSP_SERIALIZE, packPairs(slot.list));\n"
 "      return r.rc === 0 ? utf8ToStr(r.data) : '';\n"
 "    }\n"
 "    *entries() {\n"
-"      for (let i = 0; i < this._list.length; i++) yield [this._list[i][0], this._list[i][1]];\n"
+"      const slot = uspSlot(this);\n"
+"      for (let i = 0; i < slot.list.length; i++) yield [slot.list[i][0], slot.list[i][1]];\n"
 "    }\n"
 "    *keys() {\n"
-"      for (let i = 0; i < this._list.length; i++) yield this._list[i][0];\n"
+"      const slot = uspSlot(this);\n"
+"      for (let i = 0; i < slot.list.length; i++) yield slot.list[i][0];\n"
 "    }\n"
 "    *values() {\n"
-"      for (let i = 0; i < this._list.length; i++) yield this._list[i][1];\n"
+"      const slot = uspSlot(this);\n"
+"      for (let i = 0; i < slot.list.length; i++) yield slot.list[i][1];\n"
 "    }\n"
 "    forEach(cb, thisArg = undefined) {\n"
+"      const slot = uspSlot(this);\n"
 "      if (typeof cb !== 'function') throw new TypeError('callback must be a function');\n"
-"      for (let i = 0; i < this._list.length; i++) {\n"
-"        cb.call(thisArg, this._list[i][1], this._list[i][0], this);\n"
+"      for (let i = 0; i < slot.list.length; i++) {\n"
+"        cb.call(thisArg, slot.list[i][1], slot.list[i][0], this);\n"
 "      }\n"
 "    }\n"
 "  }\n"
@@ -648,51 +730,67 @@ static const char *WEB_GLOBALS_4B_JS =
 "  globalThis.URLSearchParams = URLSearchParams;\n"
 "\n"
 "  // ---- Minimal FormData (iterable [name, value] pairs; extended in 4F with Blob/File) ----\n"
+"  const FD_SLOT = Symbol('FormData');\n"
+"  function fdSlot(self) {\n"
+"    if (!self || typeof self !== 'object' || !Object.prototype.hasOwnProperty.call(self, FD_SLOT)) {\n"
+"      throw new TypeError('Illegal invocation');\n"
+"    }\n"
+"    return self[FD_SLOT];\n"
+"  }\n"
 "  class FormData {\n"
-"    constructor() { this._entries = []; }\n"
+"    constructor() {\n"
+"      Object.defineProperty(this, FD_SLOT, { value: { entries: [] }, enumerable: false, writable: false, configurable: false });\n"
+"    }\n"
 "    append(name, value) {\n"
+"      const slot = fdSlot(this);\n"
 "      if (arguments.length < 2) throw new TypeError('2 arguments required');\n"
-"      this._entries.push([String(name), String(value)]);\n"
+"      slot.entries.push([String(name), String(value)]);\n"
 "    }\n"
 "    delete(name) {\n"
+"      const slot = fdSlot(this);\n"
 "      const k = String(name);\n"
-"      this._entries = this._entries.filter(([ek]) => ek !== k);\n"
+"      slot.entries = slot.entries.filter(([ek]) => ek !== k);\n"
 "    }\n"
 "    get(name) {\n"
+"      const slot = fdSlot(this);\n"
 "      const k = String(name);\n"
-"      for (let i = 0; i < this._entries.length; i++) { if (this._entries[i][0] === k) return this._entries[i][1]; }\n"
+"      for (let i = 0; i < slot.entries.length; i++) { if (slot.entries[i][0] === k) return slot.entries[i][1]; }\n"
 "      return null;\n"
 "    }\n"
 "    getAll(name) {\n"
+"      const slot = fdSlot(this);\n"
 "      const k = String(name);\n"
 "      const out = [];\n"
-"      for (let i = 0; i < this._entries.length; i++) { if (this._entries[i][0] === k) out.push(this._entries[i][1]); }\n"
+"      for (let i = 0; i < slot.entries.length; i++) { if (slot.entries[i][0] === k) out.push(slot.entries[i][1]); }\n"
 "      return out;\n"
 "    }\n"
 "    has(name) {\n"
+"      const slot = fdSlot(this);\n"
 "      const k = String(name);\n"
-"      for (let i = 0; i < this._entries.length; i++) { if (this._entries[i][0] === k) return true; }\n"
+"      for (let i = 0; i < slot.entries.length; i++) { if (slot.entries[i][0] === k) return true; }\n"
 "      return false;\n"
 "    }\n"
 "    set(name, value) {\n"
+"      const slot = fdSlot(this);\n"
 "      if (arguments.length < 2) throw new TypeError('2 arguments required');\n"
 "      const k = String(name), v = String(value);\n"
 "      let found = false;\n"
 "      const next = [];\n"
-"      for (let i = 0; i < this._entries.length; i++) {\n"
-"        if (this._entries[i][0] === k) {\n"
+"      for (let i = 0; i < slot.entries.length; i++) {\n"
+"        if (slot.entries[i][0] === k) {\n"
 "          if (!found) { next.push([k, v]); found = true; }\n"
-"        } else { next.push(this._entries[i]); }\n"
+"        } else { next.push(slot.entries[i]); }\n"
 "      }\n"
 "      if (!found) next.push([k, v]);\n"
-"      this._entries = next;\n"
+"      slot.entries = next;\n"
 "    }\n"
 "    forEach(cb, thisArg) {\n"
-"      for (let i = 0; i < this._entries.length; i++) cb.call(thisArg, this._entries[i][1], this._entries[i][0], this);\n"
+"      const slot = fdSlot(this);\n"
+"      for (let i = 0; i < slot.entries.length; i++) cb.call(thisArg, slot.entries[i][1], slot.entries[i][0], this);\n"
 "    }\n"
-"    *entries() { for (let i = 0; i < this._entries.length; i++) yield [this._entries[i][0], this._entries[i][1]]; }\n"
-"    *keys() { for (let i = 0; i < this._entries.length; i++) yield this._entries[i][0]; }\n"
-"    *values() { for (let i = 0; i < this._entries.length; i++) yield this._entries[i][1]; }\n"
+"    *entries() { const slot = fdSlot(this); for (let i = 0; i < slot.entries.length; i++) yield [slot.entries[i][0], slot.entries[i][1]]; }\n"
+"    *keys() { const slot = fdSlot(this); for (let i = 0; i < slot.entries.length; i++) yield slot.entries[i][0]; }\n"
+"    *values() { const slot = fdSlot(this); for (let i = 0; i < slot.entries.length; i++) yield slot.entries[i][1]; }\n"
 "    [Symbol.iterator]() { return this.entries(); }\n"
 "  }\n"
 "  Object.defineProperty(FormData.prototype, Symbol.toStringTag, { value: 'FormData', configurable: true });\n"
@@ -729,60 +827,70 @@ static const char *WEB_GLOBALS_4B_JS =
 "    };\n"
 "  }\n"
 "\n"
+"  const URL_SLOT = Symbol('URL');\n"
+"  function urlSlot(self) {\n"
+"    if (!self || typeof self !== 'object' || !Object.prototype.hasOwnProperty.call(self, URL_SLOT)) {\n"
+"      throw new TypeError('Illegal invocation');\n"
+"    }\n"
+"    return self[URL_SLOT];\n"
+"  }\n"
+"  function applyUrlSetter(self, fieldId, val, fromSp) {\n"
+"    const slot = urlSlot(self);\n"
+"    const hb = strToUtf8Bytes(slot.parts.href);\n"
+"    const vb = strToUtf8Bytes(String(val));\n"
+"    const req = new Uint8Array(9 + hb.length + vb.length);\n"
+"    req[0] = fieldId;\n"
+"    writeU32(req, 1, hb.length);\n"
+"    req.set(hb, 5);\n"
+"    writeU32(req, 5 + hb.length, vb.length);\n"
+"    req.set(vb, 9 + hb.length);\n"
+"    const r = webCall(OP_URL_SET, req);\n"
+"    if (r.rc !== 0) {\n"
+"      if (fieldId === 0) throw new TypeError('Invalid URL');\n"
+"      return;\n"
+"    }\n"
+"    slot.parts = unpackUrlParts(r.data);\n"
+"    if (!fromSp && (fieldId === 0 || fieldId === 8)) {\n"
+"      const s = slot.parts.search.startsWith('?') ? slot.parts.search.slice(1) : slot.parts.search;\n"
+"      const pr = webCall(OP_URLSP_PARSE, strToUtf8Bytes(s));\n"
+"      uspSlot(slot.sp).list = pr.rc === 0 ? unpackPairs(pr.data) : [];\n"
+"    }\n"
+"  }\n"
+"\n"
 "  class URL {\n"
 "    constructor(url, base = undefined) {\n"
 "      if (arguments.length < 1) throw new TypeError('Failed to construct URL: 1 argument required');\n"
 "      const r = webCall(OP_URL_PARSE, packUrlParseReq(url, base));\n"
 "      if (r.rc !== 0) throw new TypeError('Invalid URL');\n"
-"      this._parts = unpackUrlParts(r.data);\n"
-"      this._sp = new URLSearchParams(this._parts.search);\n"
-"      this._sp._url = this;\n"
+"      const parts = unpackUrlParts(r.data);\n"
+"      const sp = new URLSearchParams(parts.search);\n"
+"      uspSlot(sp).url = this;\n"
+"      Object.defineProperty(this, URL_SLOT, { value: { parts, sp }, enumerable: false, writable: false, configurable: false });\n"
 "    }\n"
-"    _applySetter(fieldId, val, fromSp) {\n"
-"      const hb = strToUtf8Bytes(this._parts.href);\n"
-"      const vb = strToUtf8Bytes(String(val));\n"
-"      const req = new Uint8Array(9 + hb.length + vb.length);\n"
-"      req[0] = fieldId;\n"
-"      writeU32(req, 1, hb.length);\n"
-"      req.set(hb, 5);\n"
-"      writeU32(req, 5 + hb.length, vb.length);\n"
-"      req.set(vb, 9 + hb.length);\n"
-"      const r = webCall(OP_URL_SET, req);\n"
-"      if (r.rc !== 0) {\n"
-"        if (fieldId === 0) throw new TypeError('Invalid URL');\n"
-"        return;\n"
-"      }\n"
-"      this._parts = unpackUrlParts(r.data);\n"
-"      if (!fromSp && (fieldId === 0 || fieldId === 8)) {\n"
-"        const s = this._parts.search.startsWith('?') ? this._parts.search.slice(1) : this._parts.search;\n"
-"        const pr = webCall(OP_URLSP_PARSE, strToUtf8Bytes(s));\n"
-"        this._sp._list = pr.rc === 0 ? unpackPairs(pr.data) : [];\n"
-"      }\n"
-"    }\n"
-"    get href() { return this._parts.href; }\n"
-"    set href(v) { this._applySetter(0, v, false); }\n"
-"    get origin() { return this._parts.origin; }\n"
-"    get protocol() { return this._parts.protocol; }\n"
-"    set protocol(v) { this._applySetter(1, v, false); }\n"
-"    get username() { return this._parts.username; }\n"
-"    set username(v) { this._applySetter(2, v, false); }\n"
-"    get password() { return this._parts.password; }\n"
-"    set password(v) { this._applySetter(3, v, false); }\n"
-"    get host() { return this._parts.host; }\n"
-"    set host(v) { this._applySetter(4, v, false); }\n"
-"    get hostname() { return this._parts.hostname; }\n"
-"    set hostname(v) { this._applySetter(5, v, false); }\n"
-"    get port() { return this._parts.port; }\n"
-"    set port(v) { this._applySetter(6, v, false); }\n"
-"    get pathname() { return this._parts.pathname; }\n"
-"    set pathname(v) { this._applySetter(7, v, false); }\n"
-"    get search() { return this._parts.search; }\n"
-"    set search(v) { this._applySetter(8, v, false); }\n"
-"    get searchParams() { return this._sp; }\n"
-"    get hash() { return this._parts.hash; }\n"
-"    set hash(v) { this._applySetter(9, v, false); }\n"
-"    toString() { return this._parts.href; }\n"
-"    toJSON() { return this._parts.href; }\n"
+"    get href() { return urlSlot(this).parts.href; }\n"
+"    set href(v) { applyUrlSetter(this, 0, v, false); }\n"
+"    get origin() { return urlSlot(this).parts.origin; }\n"
+"    get protocol() { return urlSlot(this).parts.protocol; }\n"
+"    set protocol(v) { applyUrlSetter(this, 1, v, false); }\n"
+"    get username() { return urlSlot(this).parts.username; }\n"
+"    set username(v) { applyUrlSetter(this, 2, v, false); }\n"
+"    get password() { return urlSlot(this).parts.password; }\n"
+"    set password(v) { applyUrlSetter(this, 3, v, false); }\n"
+"    get host() { return urlSlot(this).parts.host; }\n"
+"    set host(v) { applyUrlSetter(this, 4, v, false); }\n"
+"    get hostname() { return urlSlot(this).parts.hostname; }\n"
+"    set hostname(v) { applyUrlSetter(this, 5, v, false); }\n"
+"    get port() { return urlSlot(this).parts.port; }\n"
+"    set port(v) { applyUrlSetter(this, 6, v, false); }\n"
+"    get pathname() { return urlSlot(this).parts.pathname; }\n"
+"    set pathname(v) { applyUrlSetter(this, 7, v, false); }\n"
+"    get search() { return urlSlot(this).parts.search; }\n"
+"    set search(v) { applyUrlSetter(this, 8, v, false); }\n"
+"    get searchParams() { return urlSlot(this).sp; }\n"
+"    get hash() { return urlSlot(this).parts.hash; }\n"
+"    set hash(v) { applyUrlSetter(this, 9, v, false); }\n"
+"    toString() { return urlSlot(this).parts.href; }\n"
+"    toJSON() { return urlSlot(this).parts.href; }\n"
 "    static canParse(url, base = undefined) {\n"
 "      if (arguments.length < 1) throw new TypeError('1 argument required');\n"
 "      const r = webCall(OP_URL_CAN_PARSE, packUrlParseReq(url, base));\n"
@@ -807,15 +915,22 @@ static const char *WEB_GLOBALS_4B_JS =
 "    if (e === 'ascii') return 5;\n"
 "    throw new TypeError('Unknown encoding: ' + enc);\n"
 "  }\n"
+"  function checkBufSize(size) {\n"
+"    if (typeof size !== 'number') throw new TypeError('The \"size\" argument must be of type number');\n"
+"    if (!Number.isFinite(size) || size < 0 || size > 0x7fffffff) throw new RangeError('The value of \"size\" is out of range');\n"
+"    return Math.trunc(size);\n"
+"  }\n"
 "  class Buffer extends Uint8Array {\n"
 "    static from(value, encodingOrOffset, length) {\n"
 "      if (typeof value === 'string') {\n"
 "        const id = bufEncId(encodingOrOffset);\n"
-"        const sb = strToUtf8Bytes(value);\n"
+"        const useUtf16 = (id === 4 || id === 5);\n"
+"        const sb = useUtf16 ? strToUtf16(value) : strToUtf8Bytes(value);\n"
 "        const req = new Uint8Array(1 + sb.length);\n"
-"        req[0] = id;\n"
+"        req[0] = useUtf16 ? 6 : id;\n"
 "        req.set(sb, 1);\n"
 "        const r = webCall(OP_BUF_DECODE, req);\n"
+"        if (r.rc !== 0) throw new TypeError('Buffer.from decode failed');\n"
 "        const b = new Buffer(r.data.length);\n"
 "        b.set(r.data);\n"
 "        return b;\n"
@@ -839,7 +954,7 @@ static const char *WEB_GLOBALS_4B_JS =
 "      throw new TypeError('The first argument must be a string, Buffer, ArrayBuffer, or Array');\n"
 "    }\n"
 "    static alloc(size, fill, encoding) {\n"
-"      const n = Number(size) >>> 0;\n"
+"      const n = checkBufSize(size);\n"
 "      const b = new Buffer(n);\n"
 "      if (fill !== undefined && n > 0) {\n"
 "        if (typeof fill === 'number') { b.fill(fill & 0xff); }\n"
@@ -850,7 +965,7 @@ static const char *WEB_GLOBALS_4B_JS =
 "      }\n"
 "      return b;\n"
 "    }\n"
-"    static allocUnsafe(size) { return new Buffer(Number(size) >>> 0); }\n"
+"    static allocUnsafe(size) { return new Buffer(checkBufSize(size)); }\n"
 "    static isBuffer(obj) { return obj instanceof Buffer; }\n"
 "    static byteLength(str, encoding) {\n"
 "      if (ArrayBuffer.isView(str)) return str.byteLength;\n"

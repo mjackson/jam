@@ -491,7 +491,10 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     } else {
         JS_FreeValue(ctx, shim);
     }
-    (void)jam_qjs_install_web_globals(ctx);
+    if (jam_qjs_install_web_globals(ctx) != 0) {
+        jam_qjs_context_free(wrap);
+        return NULL;
+    }
     return wrap;
 }
 
@@ -1627,7 +1630,7 @@ static JSValue qjs_wpt_read_file_fn(
     if (!root || !tdir) {
         if (root) JS_FreeCString(ctx, root);
         if (tdir) JS_FreeCString(ctx, tdir);
-        return JS_NULL;
+        return JS_EXCEPTION;
     }
     char full[2048];
     int n = 0;
@@ -1715,7 +1718,7 @@ int32_t jam_qjs_wpt_read_file(
     size_t out_cap,
     size_t *out_len
 ) {
-    if (!path || path_len == 0 || !out_len || path_len >= 1024) {
+    if (!path || path_len == 0 || !out_len || path_len >= 1024 || (!out_buf && out_cap > 0)) {
         return -1;
     }
     char full[1024];
@@ -1724,7 +1727,18 @@ int32_t jam_qjs_wpt_read_file(
     if (strstr(full, "..") != NULL) {
         return -2;
     }
-    FILE *fp = fopen(full, "rb");
+    char resolved_root[PATH_MAX];
+    char resolved_full[PATH_MAX];
+    if (realpath(".cache/wpt", resolved_root) == NULL ||
+        realpath(full, resolved_full) == NULL) {
+        return -3;
+    }
+    size_t rrlen = strlen(resolved_root);
+    if (strncmp(resolved_full, resolved_root, rrlen) != 0 ||
+        (resolved_full[rrlen] != '/' && resolved_full[rrlen] != '\0')) {
+        return -2;
+    }
+    FILE *fp = fopen(resolved_full, "rb");
     if (!fp) {
         return -3;
     }
