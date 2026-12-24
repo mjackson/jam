@@ -1,4 +1,10 @@
 BLOOD ?= $(if $(wildcard ../tsb/.cache/blood),../tsb/.cache/blood,blood)
+# macOS ASan allocator locks are unsafe across fork() without exec() in cohorted test binaries.
+ifeq ($(shell uname -s),Darwin)
+SAN_TEST_ENV ?= BLOOD_TEST_COHORT=0
+else
+SAN_TEST_ENV ?=
+endif
 
 .PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures wpt-build wpt wpt-report lint clean
 
@@ -38,8 +44,8 @@ test: check .cache/wpt/resources/testharness.js
 	$(BLOOD) test jam
 
 test-san: check .cache/wpt/resources/testharness.js
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
+	$(SAN_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --asan
+	$(SAN_TEST_ENV) BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam --ubsan
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam
