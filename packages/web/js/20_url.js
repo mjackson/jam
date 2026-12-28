@@ -1,5 +1,14 @@
+  const {
+    _ObjectCreate, _fnCall, _strStartsWith, _strSlice, _SymbolIterator, _TypeError,
+    _arrPush, _Map, _ObjectKeys, _mapHas, _mapGet, _mapSet, _taLength,
+  } = rt.I;
+  const { webCall, strToUtf8, utf8ToStr } = rt.bridge;
+  const { makeBrand, configureInterface, installPairIterable, makeWireWriter, makeWireReader, webidl, throwWebError, callWeb } = rt;
+
   // ---- URLSearchParams (WHATWG URL §6.1, native Blood) ----
-  const [getUsp, setUsp] = makeBrand('URLSearchParams');
+  const uspBrand = makeBrand();
+  const getUsp = uspBrand[0];
+  const setUsp = uspBrand[1];
 
   function packPairsWire(list) {
     const w = makeWireWriter(4 + list.length * 16);
@@ -38,11 +47,25 @@
       if (init !== null && (typeof init === 'object' || typeof init === 'function')) {
         const iterMethod = init[_SymbolIterator];
         if (typeof iterMethod === 'function') {
-          for (const item of init) {
-            if (item === null || typeof item !== 'object' || typeof item[_SymbolIterator] !== 'function') {
+          const iter = _fnCall(iterMethod, init);
+          for (;;) {
+            const step = iter.next();
+            if (step.done) break;
+            const item = step.value;
+            if (item === null || (typeof item !== 'object' && typeof item !== 'function')) {
               throw new _TypeError('Failed to construct URLSearchParams: sequence element is not iterable');
             }
-            const pair = _ArrayFrom(item);
+            const itemIterFn = item[_SymbolIterator];
+            if (typeof itemIterFn !== 'function') {
+              throw new _TypeError('Failed to construct URLSearchParams: sequence element is not iterable');
+            }
+            const pair = [];
+            const itemIter = _fnCall(itemIterFn, item);
+            for (;;) {
+              const s2 = itemIter.next();
+              if (s2.done) break;
+              _arrPush(pair, s2.value);
+            }
             if (pair.length !== 2) {
               throw new _TypeError('Failed to construct URLSearchParams: sequence tuple must have length 2');
             }
@@ -150,10 +173,11 @@
   }
   installPairIterable(URLSearchParams, (self) => getUsp(self).list);
   configureInterface(URLSearchParams, 'URLSearchParams');
-  globalThis.URLSearchParams = URLSearchParams;
 
   // ---- URL (WHATWG URL §6, native Blood) ----
-  const [getUrl, setUrl] = makeBrand('URL');
+  const urlBrand = makeBrand();
+  const getUrl = urlBrand[0];
+  const setUrl = urlBrand[1];
 
   function packUrlParseReq(url, base) {
     const w = makeWireWriter(64);
@@ -238,7 +262,7 @@
     static canParse(url, base = undefined) {
       webidl.requiredArgs(arguments.length, 1);
       const r = webCall(OP_URL_CAN_PARSE, packUrlParseReq(url, base));
-      return r.rc === RC_OK && r.data.length > 0 && r.data[0] === 1;
+      return r.rc === RC_OK && _taLength(r.data) > 0 && r.data[0] === 1;
     }
     static parse(url, base = undefined) {
       webidl.requiredArgs(arguments.length, 1);
@@ -248,4 +272,8 @@
     }
   }
   configureInterface(URL, 'URL');
-  globalThis.URL = URL;
+
+  const exp = _ObjectCreate(null);
+  exp.URL = URL;
+  exp.URLSearchParams = URLSearchParams;
+  return exp;

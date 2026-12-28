@@ -1,5 +1,10 @@
+  const { _ObjectCreate, _arrPush } = rt.I;
+  const { makeBrand, configureInterface, installPairIterable, webidl } = rt;
+
   // ---- Minimal FormData (pair-iterable [name, value] entries) ----
-  const [getFd, setFd] = makeBrand('FormData');
+  const fdBrand = makeBrand();
+  const getFd = fdBrand[0];
+  const setFd = fdBrand[1];
   class FormData {
     constructor() {
       setFd(this, { entries: [] });
@@ -67,4 +72,7 @@
   }
   installPairIterable(FormData, (self) => getFd(self).entries);
   configureInterface(FormData, 'FormData');
-  globalThis.FormData = FormData;
+
+  const exp = _ObjectCreate(null);
+  exp.FormData = FormData;
+  return exp;

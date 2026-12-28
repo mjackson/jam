@@ -478,17 +478,18 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
+    static const struct { const char *name; JSCFunction *fn; int arity; } kTimers[2] = {
+        { "setTimeout", qjs_set_timeout, 2 }, { "clearTimeout", qjs_clear_timeout, 1 },
+    };
     JSValue global = JS_GetGlobalObject(ctx);
-    JSValue fn_st = JS_NewCFunction(ctx, qjs_set_timeout, "setTimeout", 2);
-    JSValue fn_ct = JS_NewCFunction(ctx, qjs_clear_timeout, "clearTimeout", 1);
-    if (JS_IsException(fn_st) || JS_IsException(fn_ct) ||
-        JS_SetPropertyStr(ctx, global, "setTimeout", fn_st) < 0 ||
-        JS_SetPropertyStr(ctx, global, "clearTimeout", fn_ct) < 0) {
-        if (JS_IsException(fn_st)) JS_FreeValue(ctx, JS_GetException(ctx));
-        if (JS_IsException(fn_ct)) JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, global);
-        jam_qjs_context_free(wrap);
-        return NULL;
+    for (int i = 0; i < 2; i++) {
+        JSValue fn = JS_NewCFunction(ctx, kTimers[i].fn, kTimers[i].name, kTimers[i].arity);
+        if (JS_IsException(fn) || JS_SetPropertyStr(ctx, global, kTimers[i].name, fn) < 0) {
+            if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, global);
+            jam_qjs_context_free(wrap);
+            return NULL;
+        }
     }
     JS_FreeValue(ctx, global);
 
@@ -554,6 +555,8 @@ int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_le
         if (msg) {
             fprintf(stderr, "jam_qjs_load_script error: %s\n", msg);
             JS_FreeCString(ctx->ctx, msg);
+        } else if (JS_HasException(ctx->ctx)) {
+            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
         }
         JS_FreeValue(ctx->ctx, exc);
         return -3;
@@ -577,11 +580,13 @@ int32_t jam_qjs_compile_bytecode(
         return -2;
     }
     JS_SetMaxStackSize(rt, 1024 * 1024);
-    JSContext *ctx = JS_NewContext(rt);
-    if (!ctx) {
+    JSContext *ctx = JS_NewContextRaw(rt);
+    if (!ctx || JS_AddIntrinsicBaseObjects(ctx) < 0 || JS_AddIntrinsicEval(ctx) < 0 || JS_AddIntrinsicBigInt(ctx) < 0) {
+        if (ctx) JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
         return -3;
     }
+    JS_AddIntrinsicRegExpCompiler(ctx);
     char *src = (char *)malloc(code_len + 1);
     if (!src) {
         JS_FreeContext(ctx);
@@ -640,6 +645,8 @@ int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_l
         if (msg) {
             fprintf(stderr, "jam_qjs_load_bytecode read error: %s\n", msg);
             JS_FreeCString(ctx->ctx, msg);
+        } else if (JS_HasException(ctx->ctx)) {
+            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
         }
         JS_FreeValue(ctx->ctx, exc);
         return -2;
@@ -651,6 +658,8 @@ int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_l
         if (msg) {
             fprintf(stderr, "jam_qjs_load_bytecode eval error: %s\n", msg);
             JS_FreeCString(ctx->ctx, msg);
+        } else if (JS_HasException(ctx->ctx)) {
+            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
         }
         JS_FreeValue(ctx->ctx, exc);
         return -3;

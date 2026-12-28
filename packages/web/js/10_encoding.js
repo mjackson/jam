@@ -1,5 +1,9 @@
+  const { _ObjectCreate, _TypeError, _u8Set, _isU8, _isAB, _taLength, _taBuffer, _taByteLength, _abDetached } = rt.I;
+  const { webCall, strToUtf16, strToUtf8, utf8ToStr, latin1ToStr } = rt.bridge;
+  const { makeBrand, configureInterface, makeWireWriter, makeWireReader, webidl, throwWebError, callWeb } = rt;
+
   // ---- atob / btoa (WHATWG HTML forgiving-base64, native Blood) ----
-  globalThis.btoa = function btoa(data) {
+  function btoa(data) {
     webidl.requiredArgs(arguments.length, 1);
     const out = callWeb(
       OP_BTOA,
@@ -8,9 +12,9 @@
       'The string to be encoded contains characters outside of the Latin1 range.'
     );
     return utf8ToStr(out);
-  };
+  }
 
-  globalThis.atob = function atob(data) {
+  function atob(data) {
     webidl.requiredArgs(arguments.length, 1);
     const out = callWeb(
       OP_ATOB,
@@ -19,10 +23,12 @@
       'The string to be decoded is not correctly encoded.'
     );
     return latin1ToStr(out);
-  };
+  }
 
   // ---- TextEncoder (WHATWG Encoding §7.2, native Blood) ----
-  const [getTe, setTe] = makeBrand('TextEncoder');
+  const teBrand = makeBrand();
+  const getTe = teBrand[0];
+  const setTe = teBrand[1];
   class TextEncoder {
     constructor() {
       setTe(this, true);
@@ -39,18 +45,19 @@
     encodeInto(source, destination) {
       getTe(this);
       webidl.requiredArgs(arguments.length, 2);
-      if (!(destination instanceof _Uint8Array)) {
+      if (!_isU8(destination)) {
         throw new _TypeError('destination must be a Uint8Array');
       }
       const s = webidl.DOMString(source);
-      if (destination.buffer && destination.buffer.detached) {
+      const dbuf = _taBuffer(destination);
+      if (_isAB(dbuf) && _abDetached(dbuf)) {
         return { read: 0, written: 0 };
       }
       const u16 = strToUtf16(s);
       let maxOut = 0;
-      try { maxOut = destination.byteLength; } catch (_) { return { read: 0, written: 0 }; }
+      try { maxOut = _taByteLength(destination); } catch (_) { return { read: 0, written: 0 }; }
       if (maxOut === 0) return { read: 0, written: 0 };
-      const w = makeWireWriter(4 + u16.length);
+      const w = makeWireWriter(4 + _taLength(u16));
       w.u32(maxOut);
       w.bytes(u16);
       const data = callWeb(OP_TEXT_ENCODE_INTO, w.finish(), 'TextEncoder.encodeInto');
@@ -64,13 +71,14 @@
     }
   }
   configureInterface(TextEncoder, 'TextEncoder');
-  globalThis.TextEncoder = TextEncoder;
 
   // ---- TextDecoder (WHATWG Encoding §7.1, native Blood streaming state machine) ----
-  const [getTd, setTd] = makeBrand('TextDecoder');
+  const tdBrand = makeBrand();
+  const getTd = tdBrand[0];
+  const setTd = tdBrand[1];
   function initTdState(label, fatal, ignoreBOM) {
     const lblBytes = strToUtf8(label);
-    const w = makeWireWriter(2 + lblBytes.length);
+    const w = makeWireWriter(2 + _taLength(lblBytes));
     w.u8(fatal ? 1 : 0);
     w.u8(ignoreBOM ? 1 : 0);
     w.bytes(lblBytes);
@@ -110,7 +118,7 @@
       const opts = webidl.dictionary(options, 'options');
       const stream = webidl.boolean(opts && opts.stream);
       const bytes = webidl.BufferSource(input, 'decode');
-      const w = makeWireWriter(17 + bytes.length);
+      const w = makeWireWriter(17 + _taLength(bytes));
       w.bytes(slot.state);
       w.u8(stream ? 1 : 0);
       w.bytes(bytes);
@@ -131,4 +139,10 @@
     }
   }
   configureInterface(TextDecoder, 'TextDecoder');
-  globalThis.TextDecoder = TextDecoder;
+
+  const exp = _ObjectCreate(null);
+  exp.atob = atob;
+  exp.btoa = btoa;
+  exp.TextEncoder = TextEncoder;
+  exp.TextDecoder = TextDecoder;
+  return exp;

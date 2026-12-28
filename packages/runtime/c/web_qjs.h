@@ -9,8 +9,10 @@
 extern "C" {
 #endif
 
-/* Register the WebIDL wrapper JS source once at startup from Blood (CoW-safe). */
-void jam_web_register_globals_js(const uint8_t *js_ptr, size_t js_len);
+#define JAM_WEB_MAX_MODULES 16u
+
+/* Register a lazy WebIDL wrapper JS module once at startup from Blood (CoW-safe; mod 0 = boot). */
+int32_t jam_web_register_module_js(uint32_t mod_id, const uint8_t *js_ptr, size_t js_len);
 
 /* Install Milestone 4B+ Web Standard globals (DOMException, URL, URLSearchParams,
  * TextEncoder, TextDecoder, atob, btoa, Buffer) backed by native Blood via web_bridge. */

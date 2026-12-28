@@ -12,7 +12,7 @@ SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
 wpt-fixtures:
 	bash scripts/setup_wpt.sh
 
-wpt-build: check-c
+wpt-build: check-c check-web-js
 	mkdir -p .cache
 	$(BLOOD) build jam_wpt.main -o .cache/jam-wpt
 
@@ -49,7 +49,7 @@ check-c:
 check: check-c check-web-js
 	$(BLOOD) check $(PKGS)
 
-lint: check-c
+lint: check-c check-web-js
 	$(BLOOD) lint $(PKGS)
 
 test: check .cache/wpt/resources/testharness.js
@@ -60,7 +60,7 @@ test-san: check .cache/wpt/resources/testharness.js
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --asan
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --ubsan
 
-build: check-c
+build: check-c check-web-js
 	$(BLOOD) build jam.main -o ./jam
 
 preflight: build

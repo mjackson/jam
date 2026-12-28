@@ -2,6 +2,7 @@
 #include "qjs_adapter.h"
 #include "web_bridge.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -91,8 +92,8 @@ static void *qjs_js_ab_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t si
 /* Native C bridge: webCall(op, inputBufferSource) -> { rc, data: Uint8Array | null }
  * Uses a 1 KiB stack fast-path (zero malloc) and exact-sized js_malloc zero-copy ownership
  * transfer for larger payloads (enforced against QuickJS per-worker memory limits). */
-static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
     if (argc < 1) return JS_ThrowTypeError(ctx, "__jamWebCall requires op");
     uint32_t op = 0;
     if (JS_ToUint32(ctx, &op, argv[0]) != 0) return JS_EXCEPTION;
@@ -141,26 +142,18 @@ static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, 
         }
     }
 
-    JSValue ret = JS_NewObject(ctx);
-    if (JS_IsException(ret)) {
-        JS_FreeValue(ctx, data_val);
-        return JS_EXCEPTION;
-    }
+    JSValue ret = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(ret)) { JS_FreeValue(ctx, data_val); return JS_EXCEPTION; }
     if (JS_SetPropertyStr(ctx, ret, "rc", JS_NewInt32(ctx, rc)) < 0) {
-        JS_FreeValue(ctx, data_val);
-        JS_FreeValue(ctx, ret);
-        return JS_EXCEPTION;
+        JS_FreeValue(ctx, data_val); JS_FreeValue(ctx, ret); return JS_EXCEPTION;
     }
-    if (JS_SetPropertyStr(ctx, ret, "data", data_val) < 0) {
-        JS_FreeValue(ctx, ret);
-        return JS_EXCEPTION;
-    }
+    if (JS_SetPropertyStr(ctx, ret, "data", data_val) < 0) { JS_FreeValue(ctx, ret); return JS_EXCEPTION; }
     return ret;
 }
 
 /* Native C helper: strToUtf16(str) -> Uint8Array (exact UTF-16LE bytes, preserving lone surrogates) */
-static JSValue qjs_str_to_utf16_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue qjs_str_to_utf16_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
     if (argc < 1) return qjs_new_uint8array_copy(ctx, NULL, 0);
     size_t nbytes = 0;
     uint8_t *buf = qjs_val_to_utf16le(ctx, argv[0], &nbytes);
@@ -171,8 +164,8 @@ static JSValue qjs_str_to_utf16_fn(JSContext *ctx, JSValueConst this_val, int ar
 }
 
 /* Native C helper: strToUtf8(str) -> Uint8Array (WebIDL USVString UTF-8; lone surrogates -> U+FFFD) */
-static JSValue qjs_str_to_utf8_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue qjs_str_to_utf8_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
     if (argc < 1) return qjs_new_uint8array_copy(ctx, NULL, 0);
     size_t slen = 0;
     const char *s = JS_ToCStringLen2(ctx, &slen, argv[0], 0 /* cesu8=false -> WTF-8 */);
@@ -202,8 +195,8 @@ static JSValue qjs_str_to_utf8_fn(JSContext *ctx, JSValueConst this_val, int arg
 }
 
 /* Native C helper: utf8ToStr(Uint8Array) -> string */
-static JSValue qjs_utf8_to_str_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue qjs_utf8_to_str_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
     if (argc < 1) return JS_NewStringLen(ctx, "", 0);
     const uint8_t *src = NULL;
     size_t blen = 0;
@@ -213,8 +206,8 @@ static JSValue qjs_utf8_to_str_fn(JSContext *ctx, JSValueConst this_val, int arg
 }
 
 /* Native C helper: latin1ToStr(Uint8Array) -> string (each byte 0..255 -> U+0000..U+00FF) */
-static JSValue qjs_latin1_to_str_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue qjs_latin1_to_str_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
     if (argc < 1) return JS_NewStringLen(ctx, "", 0);
     const uint8_t *src = NULL;
     size_t blen = 0;
@@ -240,8 +233,8 @@ static JSValue qjs_latin1_to_str_fn(JSContext *ctx, JSValueConst this_val, int a
 }
 
 /* Native C helper: bufSrcFast(val) -> Uint8Array (fast copy for TypedArray/ArrayBuffer/SharedArrayBuffer) */
-static JSValue qjs_buffer_source_bytes_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue qjs_buffer_source_bytes_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
     if (argc < 1 || JS_IsUndefined(argv[0])) return qjs_new_uint8array_copy(ctx, NULL, 0);
     const uint8_t *src = NULL;
     size_t blen = 0;
@@ -256,58 +249,72 @@ static JSValue qjs_buffer_source_bytes_fn(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED; /* JS wrapper handles DataView & detached/zero-length ArrayBuffer & TypeError. */
 }
 
-/* Precompiled QuickJS bytecode for the Blood-owned WebIDL globals (`src/web_globals.blood`). */
-static uint8_t *g_web_globals_bc = NULL;
-static size_t g_web_globals_bc_len = 0;
+/* Precompiled QuickJS bytecode per lazy Web Standards module (write-once, CoW/thread-safe). */
+typedef struct { size_t len; uint8_t bc[]; } JamWebMod;
+static _Atomic(JamWebMod *) g_web_mods[JAM_WEB_MAX_MODULES];
 
-void jam_web_register_globals_js(const uint8_t *js_ptr, size_t js_len) {
-    if (!js_ptr || js_len == 0 || js_len > 16u * 1024u * 1024u) return;
-    size_t cap = js_len * 2u + 8192u;
+int32_t jam_web_register_module_js(uint32_t mod_id, const uint8_t *js_ptr, size_t js_len) {
+    if (mod_id >= JAM_WEB_MAX_MODULES || !js_ptr || js_len == 0 || js_len > 16u * 1024u * 1024u) return -1;
+    if (atomic_load_explicit(&g_web_mods[mod_id], memory_order_acquire) != NULL) return 0;
+    size_t cap = js_len * 2u + 8192u, bc_len = 0;
     uint8_t *bc = (uint8_t *)malloc(cap);
-    if (!bc) return;
-    size_t bc_len = 0;
+    if (!bc) return -2;
     int32_t rc = jam_qjs_compile_bytecode(js_ptr, js_len, bc, cap, &bc_len);
     if (rc == -7 && bc_len > cap && bc_len <= 16u * 1024u * 1024u) {
         uint8_t *grown = (uint8_t *)realloc(bc, bc_len);
-        if (!grown) { free(bc); return; }
-        bc = grown;
-        cap = bc_len;
+        if (!grown) { free(bc); return -2; }
+        bc = grown; cap = bc_len;
         rc = jam_qjs_compile_bytecode(js_ptr, js_len, bc, cap, &bc_len);
     }
-    if (rc != 0 || bc_len == 0) { free(bc); return; }
-    free(g_web_globals_bc);
-    g_web_globals_bc = bc;
-    g_web_globals_bc_len = bc_len;
+    if (rc != 0 || bc_len == 0 || bc_len > 16u * 1024u * 1024u) { free(bc); return -3; }
+    JamWebMod *m = (JamWebMod *)malloc(sizeof(JamWebMod) + bc_len);
+    if (!m) { free(bc); return -2; }
+    m->len = bc_len;
+    memcpy(m->bc, bc, bc_len);
+    free(bc);
+    JamWebMod *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&g_web_mods[mod_id], &expected, m, memory_order_release, memory_order_acquire)) free(m);
+    return 0;
+}
+
+static JSValue eval_web_mod(JSContext *ctx, const JamWebMod *m) {
+    JSValue obj = JS_ReadObject(ctx, m->bc, m->len, JS_READ_OBJ_BYTECODE);
+    return JS_IsException(obj) ? JS_EXCEPTION : JS_EvalFunction(ctx, obj);
+}
+
+static JSValue qjs_web_load_mod_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic; (void)func_data;
+    uint32_t mod_id = 0;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "loadMod requires module id");
+    if (JS_ToUint32(ctx, &mod_id, argv[0]) != 0) return JS_EXCEPTION;
+    if (mod_id == 0u) {
+        static const struct { const char *name; JSCFunctionData *fn; int arity; } kFns[6] = {
+            { "webCall", qjs_web_call_fn, 2 }, { "strToUtf16", qjs_str_to_utf16_fn, 1 },
+            { "strToUtf8", qjs_str_to_utf8_fn, 1 }, { "utf8ToStr", qjs_utf8_to_str_fn, 1 },
+            { "latin1ToStr", qjs_latin1_to_str_fn, 1 }, { "bufSrcFast", qjs_buffer_source_bytes_fn, 1 },
+        };
+        JSValue bridge = JS_NewObjectProto(ctx, JS_NULL);
+        if (JS_IsException(bridge)) return JS_EXCEPTION;
+        for (int i = 0; i < 6; i++) {
+            JSValue f = JS_NewCFunctionData2(ctx, kFns[i].fn, kFns[i].name, kFns[i].arity, 0, 0, NULL);
+            if (JS_IsException(f) || JS_SetPropertyStr(ctx, bridge, kFns[i].name, f) < 0) { JS_FreeValue(ctx, bridge); return JS_EXCEPTION; }
+        }
+        return bridge;
+    }
+    const JamWebMod *m = mod_id < JAM_WEB_MAX_MODULES ? atomic_load_explicit(&g_web_mods[mod_id], memory_order_acquire) : NULL;
+    return m ? eval_web_mod(ctx, m) : JS_ThrowRangeError(ctx, "Unknown web module");
 }
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
     if (!ctx) return -1;
-    if (!g_web_globals_bc || g_web_globals_bc_len == 0) return 0;
-    JSValue obj = JS_ReadObject(ctx, g_web_globals_bc, g_web_globals_bc_len, JS_READ_OBJ_BYTECODE);
-    if (JS_IsException(obj)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -2; }
-    JSValue factory = JS_EvalFunction(ctx, obj);
+    const JamWebMod *m0 = jam_web_is_registered() ? atomic_load_explicit(&g_web_mods[0], memory_order_acquire) : NULL;
+    if (!m0) return 0;
+    JSValue factory = eval_web_mod(ctx, m0);
     if (JS_IsException(factory)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -2; }
-
-    static const struct { const char *name; JSCFunction *fn; int arity; } kFns[6] = {
-        { "webCall", qjs_web_call_fn, 2 },
-        { "strToUtf16", qjs_str_to_utf16_fn, 1 },
-        { "strToUtf8", qjs_str_to_utf8_fn, 1 },
-        { "utf8ToStr", qjs_utf8_to_str_fn, 1 },
-        { "latin1ToStr", qjs_latin1_to_str_fn, 1 },
-        { "bufSrcFast", qjs_buffer_source_bytes_fn, 1 },
-    };
-    JSValue args[6];
-    for (int i = 0; i < 6; i++) {
-        args[i] = JS_NewCFunction(ctx, kFns[i].fn, kFns[i].name, kFns[i].arity);
-        if (JS_IsException(args[i])) {
-            for (int j = 0; j < i; j++) JS_FreeValue(ctx, args[j]);
-            JS_FreeValue(ctx, factory);
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            return -3;
-        }
-    }
-    JSValue rv = JS_Call(ctx, factory, JS_UNDEFINED, 6, args);
-    for (int i = 0; i < 6; i++) JS_FreeValue(ctx, args[i]);
+    JSValue loader = JS_NewCFunctionData2(ctx, qjs_web_load_mod_fn, "loadMod", 1, 0, 0, NULL);
+    if (JS_IsException(loader)) { JS_FreeValue(ctx, factory); JS_FreeValue(ctx, JS_GetException(ctx)); return -3; }
+    JSValue rv = JS_Call(ctx, factory, JS_UNDEFINED, 1, &loader);
+    JS_FreeValue(ctx, loader);
     JS_FreeValue(ctx, factory);
     if (JS_IsException(rv)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -3; }
     JS_FreeValue(ctx, rv);
