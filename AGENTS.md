@@ -35,12 +35,17 @@ All changes **MUST** pass every gate before landing:
 - **Never name test files or test titles after ephemeral milestones** (no `milestone*_tests.blood`, no `m0`/`m1`/`m2` prefixes).
 - **Explicit state machines & `pkg/verify`:** Model stateful protocol/connection/stream lifecycles as pure Blood structs/enums with `requires` contracts, and verify them with `pkg/verify` (`verify.spec` exhaustive exploration, temporal liveness, SUT conformance, mutation checks, and `verify.property` fuzzing).
 
-## 4. Milestone & Feature Workflow
+## 4. Roadmap, Milestone & Feature Workflow
 
-Before writing code for any new feature or milestone:
-1. State the exact files to add/modify and the language of each file.
-2. List any new FFI symbol in `packages/runtime/package.blood` and explain why Blood cannot implement it directly.
-3. Keep C shims stateless and minimal; keep ownership, state, and parsing in Blood.
+- **Roadmap (`ROADMAP.md`) conventions:**
+  - Track **remaining (unshipped) work only** in `ROADMAP.md` at the repository root. Prune completed milestones rather than keeping a "Current Baseline" or shipped log there (shipped capabilities belong in `README.md`, `DEVELOPMENT.md`, and `CHANGELOG.md`).
+  - Always **number milestones sequentially from `Milestone 1`** (`## Milestone 1 — ...`, `## Milestone 2 — ...`, etc.). Never use unnumbered headings like `## Next Milestone`, decimal gaps (`4.5`), or stale historical numbering after pruning earlier milestones.
+  - Whenever milestones are added, reordered, or pruned, renumber remaining milestones sequentially from `Milestone 1` and update active cross-references across the repo (especially `docs/architecture.md` and `tools/wpt/manifest.json` `"reason"` fields).
+  - Format each milestone with `- [ ]` checklists referencing concrete packages/paths and a bold `**Acceptance:**` verification criterion; keep cross-cutting invariants in `## Shared Invariants for Remaining Work`.
+- **Before writing code for any new feature or milestone:**
+  1. State the exact files to add/modify and the language of each file.
+  2. List any new FFI symbol in `packages/runtime/package.blood` and explain why Blood cannot implement it directly.
+  3. Keep C shims stateless and minimal; keep ownership, state, and parsing in Blood.
 
 ## 5. Git & Worktree Workflow
 
