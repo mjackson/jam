@@ -1,6 +1,6 @@
 # Jam Architecture Design
 
-**Jam** is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript Workers runtime designed for **maximum density, sub-millisecond cold starts, and near-native throughput** on untrusted code—without embedding a heavyweight JIT engine like V8 or JavaScriptCore.
+**Jam** delivers **zero-JIT, isolated JavaScript workers in under 1ms**—an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript workers runtime built to pack thousands of OS-sandboxed workers onto a single machine with near-native throughput and no heavyweight JIT engine like V8 or JavaScriptCore.
 
 Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package `jam_ts`), compiling TypeScript and JavaScript workers at deploy time via **LLVM IR → `clang -c` → pure-Blood flat `JAM1` linker (`.jam`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes** with zero `dlopen()`.
 
