@@ -1,0 +1,233 @@
+name: Publish
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check release readiness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      target_sha: ${{ steps.check.outputs.target_sha }}
+      should_release: ${{ steps.check.outputs.should_release }}
+      should_publish_npm: ${{ steps.check.outputs.should_publish_npm }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Inspect pending changes and release state
+        id: check
+        run: node scripts/publish.mjs --check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build:
+    name: Package (${{ matrix.target }})
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: ubuntu-latest
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+          - target: darwin-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout target release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.target_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Blood toolchain
+        uses: ./.github/actions/setup-blood
+
+      - name: Build and smoke-test release archive
+        run: make package
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: .cache/dist/*
+
+  release:
+    name: Create GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout target release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.target_sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives, generate SHA256SUMS.txt, SBOM, and release notes
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          node scripts/publish.mjs --release-notes --out release-notes.md
+          (cd dist && LC_ALL=C sha256sum -c *.tar.gz.sha256 && rm -f *.tar.gz.sha256)
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            const version = process.env.VERSION;
+            const targets = ["darwin-arm64", "linux-x64", "linux-arm64"];
+            const expectedArchives = targets.map((t) => `jam-${version}-${t}.tar.gz`).sort();
+            const actualFiles = fs.readdirSync("dist").sort();
+            assert.deepEqual(actualFiles, expectedArchives, `Unexpected files in dist/: ${actualFiles.join(", ")}`);
+
+            const vendorText = fs.readFileSync("packages/runtime/vendor/quickjs-ng/VENDOR.txt", "utf8");
+            const qjsCommit = vendorText.match(/quickjs-ng commit:\s*([0-9a-f]+)/i)?.[1];
+            assert.ok(qjsCommit, "Could not parse quickjs-ng commit from VENDOR.txt");
+            const workspaceText = fs.readFileSync("workspace.blood", "utf8");
+            const bloodVersion = workspaceText.match(/toolchain:\s*"([^"]+)"/)?.[1];
+            assert.ok(bloodVersion, "Could not parse Blood toolchain version from workspace.blood");
+            const sbom = {
+              bomFormat: "CycloneDX",
+              specVersion: "1.5",
+              version: 1,
+              metadata: {
+                component: {
+                  type: "application",
+                  name: "jam",
+                  version,
+                  description: "A small, fast, secure AOT TypeScript and JavaScript Workers runtime written in Blood",
+                },
+              },
+              components: [
+                {
+                  type: "library",
+                  name: "quickjs-ng",
+                  version: qjsCommit,
+                  licenses: [
+                    { license: { id: "MIT" } },
+                    { license: { id: "Unicode-3.0" } },
+                  ],
+                },
+                {
+                  type: "library",
+                  name: "blood",
+                  version: bloodVersion,
+                  licenses: [
+                    { license: { id: "MIT" } },
+                    { license: { id: "Unicode-3.0" } },
+                    { license: { id: "Apache-2.0" } },
+                    { license: { name: "See share/doc/jam/blood/THIRD-PARTY-NOTICES.md" } },
+                  ],
+                },
+              ],
+            };
+            fs.writeFileSync("dist/jam-sbom.cdx.json", JSON.stringify(sbom, null, 2) + "\n");
+          '
+          (cd dist && LC_ALL=C sha256sum *.tar.gz > SHA256SUMS.txt)
+
+      - name: Create and push git tag
+        run: node scripts/publish.mjs --tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*.tar.gz,dist/SHA256SUMS.txt,dist/jam-sbom.cdx.json'
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          name: jam ${{ needs.check.outputs.tag }}
+          body_path: release-notes.md
+          files: dist/*
+          fail_on_unmatched_files: true
+
+  publish-npm:
+    name: Publish jam to npm
+    needs: [check, release]
+    if: ${{ !failure() && !cancelled() && needs.check.outputs.should_publish_npm == 'true' && (needs.release.result == 'success' || needs.release.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout target release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.target_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1) and version parity
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { readFileSync } from "node:fs";
+            const npmVer = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+            const [maj, min, pat] = npmVer.split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            assert.ok(ok, `npm >= 11.5.1 required for OIDC Trusted Publishing, found ${npmVer}`);
+            const pkgVer = JSON.parse(readFileSync("npm/package.json", "utf8")).version;
+            assert.equal(pkgVer, process.env.VERSION, "npm/package.json version mismatch");
+            console.log(`npm ${npmVer} ready to publish jam@${pkgVer}`);
+          '
+
+      - name: Publish jam to npm
+        run: |
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md npm/
+          cd npm && npm publish --access public --provenance

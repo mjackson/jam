@@ -10,6 +10,19 @@ An ahead-of-time (AOT) compiled, ultra-dense TypeScript and JavaScript Workers r
 - **Unified AOT + hybrid pipeline:** Typed single-file workers lower straight to native LLVM machine code (`mode=aot`); multi-file ESM/CJS/JSON projects and dynamic JavaScript bundle automatically into a `hybrid` artifact (`mode=hybrid`) with precompiled QuickJS-NG bytecode.
 - **Zero-`dlopen` sandboxing:** Strict `JAM1` header + SHA-256 verification (with optional Ed25519 signatures), anonymous sealed-FD transfer, symlink-confined bundling with automatic `package.json` lifecycle-script audits, CPU-time/wall-time preemption, and Linux namespaces + `MDWE` + `seccomp-bpf` isolation (with `setrlimit` + `MAP_JIT` parity on macOS).
 
+## Install
+
+Run `jam` directly with `npx` or install it globally from npm (prebuilt standalone binaries for `darwin-arm64`, `linux-x64`, and `linux-arm64`, Node.js `>=20`, no Blood toolchain required):
+
+```sh
+npx jam --version
+npm install -g jam
+```
+
+Or download a standalone archive directly from [GitHub Releases](https://github.com/mjackson/jam/releases).
+
+> **Note:** `jam build` invokes your system `clang` to compile LLVM IR into a flat `.jam` object image (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). `jam serve` requires no external toolchain.
+
 ## Quick Example
 
 ```ts
@@ -84,3 +97,5 @@ Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#be
 - [Development Guide](DEVELOPMENT.md) — Building `jam` from source, installing dependencies, running tests, conformance suites, benchmarks, and contributing.
 - [Architecture Design](docs/architecture.md) — System architecture, TypeScript frontend, LLVM IR lowering, memory model, zygote/seccomp isolation, IPC protocol, and host networking engine.
 - [Roadmap](ROADMAP.md) — Upcoming milestones, shared invariants, and acceptance criteria.
+- [LICENSE](LICENSE) — MIT License.
+- [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) — QuickJS-NG and Blood toolchain notices.

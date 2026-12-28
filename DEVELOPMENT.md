@@ -60,6 +60,7 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils make git pytho
 
 ```sh
 make build        # runs check-c and check-web-opcodes, then builds ./jam
+make package      # builds a clean relocatable release archive + .sha256 in .cache/dist/ and runs a relocated smoke test
 make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-bench, and .cache/jam-ts-conformance
 ```
 
@@ -87,6 +88,8 @@ make check        # check-c (allowlist, unsafe APIs, clang -Werror, nm -u, clang
 make lint         # check-c + check-web-opcodes + blood lint (0 findings)
 make test         # check + blood lint + blood test
 make test-san     # check + blood test --asan and --ubsan
+make changes-validate   # validate pending release notes in .changes/ and 7-file version parity
+make changes-preview    # preview the next version and CHANGELOG.md section
 ```
 
 - `scripts/check_c.sh` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.

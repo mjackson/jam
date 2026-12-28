@@ -4,7 +4,7 @@ export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_ts_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_ts_conformance
 
-.PHONY: test test-san build bench-build bench check check-c check-web-opcodes wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean
+.PHONY: test test-san build bench-build bench check check-c check-web-opcodes wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	bash scripts/setup_wpt.sh
@@ -66,6 +66,15 @@ bench-build: check-c check-web-opcodes
 
 bench: bench-build
 	./.cache/jam-bench $(BENCH_ARGS)
+
+changes-validate:
+	node scripts/changes-validate.mjs
+
+changes-preview:
+	node scripts/changes-preview.mjs
+
+package: check-c check-web-opcodes
+	BLOOD="$(BLOOD)" node tools/package.mjs
 
 clean:
 	rm -f ./jam .cache/jam-wpt .cache/jam-bench .cache/jam-ts-conformance

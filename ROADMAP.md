@@ -22,83 +22,7 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 
 ---
 
-## Milestone 1 — Changesets, Native Packaging & npm Publish (`jam` / `npx jam`)
-
-Adopt the same `.changes/` + automated Release PR + GitHub Releases + npm OIDC
-Trusted Publishing workflow used in `mjackson/tsb`, distributing prebuilt
-standalone `jam` binaries so users can run `npx jam` or install `jam` globally
-without installing the Blood toolchain.
-
-- [ ] **Version centralization & workspace lockstep:**
-  - Extract `packages/cli/src/version.blood` (`pub fn jam_version() -> str`) so
-    `jam --version` / `-v` reads a single source constant instead of a hardcoded
-    literal in `packages/cli/src/main.blood`.
-  - Keep `npm/package.json`, all five workspace manifests
-    (`packages/{web,ts,compiler,runtime,cli}/package.blood`), and
-    `packages/cli/src/version.blood` strictly in sync.
-  - Account for legacy `jam` versions on npm (`0.1.0`–`0.11.1`): seed the
-    baseline at `0.11.1` (guarded in `scripts/publish.mjs --check` like
-    `0.0.0`) so the first published release of the Blood runtime cuts cleanly as
-    `0.12.0`.
-  - Add `LICENSE` and `THIRD-PARTY-NOTICES.md` (covering Blood and vendored
-    QuickJS-NG) at the repo root for inclusion in release archives and the npm
-    tarball.
-- [ ] **`.changes/` release-note workflow & automated Release PR:**
-  - Add `.changes/README.md`, `.agents/skills/make-changes/SKILL.md`, and
-    release-note guidelines in `AGENTS.md` (`.changes/[major|minor|patch].<slug>.md`,
-    no leading bullets, `####`–`######` headings only, `BREAKING CHANGE: ` rules
-    for `0.x` vs `1.0+`).
-  - Port `scripts/lib/changes.mjs`, `scripts/lib/github.mjs`,
-    `scripts/changes-validate.mjs`, `scripts/changes-preview.mjs`,
-    `scripts/changes-version.mjs`, `scripts/release-pr.mjs`, and
-    `scripts/publish.mjs` adapted for `mjackson/jam` and the multi-package Blood
-    workspace, plus `make changes-validate`, `make changes-preview`, and
-    `make package` targets in `Makefile`.
-  - Add `.github/workflows/release-pr.yml` to maintain the rolling
-    `Release vX.Y.Z` PR (`release-pr/main` -> `main`) on every push to `main`
-    (using `secrets.GH_RELEASE_PAT`), and update `.github/workflows/ci.yml` to
-    validate `.changes/` on PRs and enforce the `release-pr/main` file
-    allowlist + version-parity check.
-- [ ] **Relocatable native release archives (`tools/package.mjs`):**
-  - Build release `jam` binaries from a clean workspace copy for `darwin-arm64`,
-    `linux-x64`, and `linux-arm64`, producing deterministic
-    `jam-<version>-<platform>-<arch>.tar.gz` archives + `.sha256` sidecars
-    containing `bin/jam` and `share/doc/jam/{LICENSE,README.md,THIRD-PARTY-NOTICES.md,ROADMAP.md}`.
-  - Run a relocated smoke test in an isolated temp directory (clean `HOME` /
-    `TMPDIR` and `PATH` lookup) verifying `jam --version`, `jam --help`,
-    `jam build`, and `jam serve` (confirming clean self-re-exec
-    zygote discovery via `_NSGetExecutablePath` / `/proc/self/exe`).
-- [ ] **npm wrapper package (`npm/`) for `npx jam` & Publish pipeline:**
-  - Add `npm/package.json` (`"name": "jam"`, `"bin": { "jam": "bin/jam.mjs" }`,
-    `"os": ["darwin", "linux"]`, `"cpu": ["arm64", "x64"]`,
-    `"engines": { "node": ">=20" }`, `postinstall`), `npm/bin/install.mjs`
-    (downloads `jam-<version>-<target>.tar.gz` + `SHA256SUMS.txt` from GitHub
-    Releases, verifies SHA-256, extracts atomically into `npm/vendor/` with
-    fallback to user cache `~/Library/Caches/jam` / `$XDG_CACHE_HOME/jam` /
-    `~/.cache/jam` or `tmpdir()` for read-only `npx` stores, with
-    `JAM_SKIP_DOWNLOAD`, `JAM_CACHE_DIR`, `JAM_DOWNLOAD_BASE_URL`, and
-    `JAM_REPO` overrides), and `npm/bin/jam.mjs` (lazy `ensureBinary()` +
-    `stdio: 'inherit'` spawn forwarding `SIGINT`/`SIGTERM` and exit codes).
-  - Add `.github/workflows/publish.yml` (`check` -> 3-target `build` matrix ->
-    `release` generating `SHA256SUMS.txt`, CycloneDX SBOM `jam-sbom.cdx.json`
-    covering vendored `quickjs-ng`, SLSA build provenance via
-    `actions/attest-build-provenance@v2`, git tag `vX.Y.Z`, and GitHub Release
-    -> `publish-npm` via OIDC Trusted Publishing with `id-token: write`, no
-    long-lived `NPM_TOKEN`).
-  - Document `npx jam` / `npm install -g jam` installation (and system `clang`
-    prerequisite for `jam build`) in `README.md`.
-
-**Acceptance:** `make changes-validate`, `make changes-preview`, and
-`make package` pass on `darwin-arm64`, `linux-x64`, and `linux-arm64`; merging
-the automated `Release v0.12.0` PR tags `v0.12.0`, publishes signed-provenance
-GitHub Release archives + `SHA256SUMS.txt` + CycloneDX SBOM, publishes `jam` to
-npm via OIDC Trusted Publishing, and `npx jam --version` / `npx jam build` / `npx jam serve`
-succeeds on a clean machine without Blood installed (including with
-`--ignore-scripts` via lazy download fallback).
-
----
-
-## Milestone 2 — WebCrypto (`crypto` & `SubtleCrypto`)
+## Milestone 1 — WebCrypto (`crypto` & `SubtleCrypto`)
 
 - [ ] Native Blood WebCrypto core (`packages/web`) backed by BoringSSL/OpenSSL
   via a minimal stateless shim in `packages/runtime/c/`:
@@ -116,7 +40,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 3 — Events, Abort, Timers, `console` & `structuredClone`
+## Milestone 2 — Events, Abort, Timers, `console` & `structuredClone`
 
 - [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
   `timeout`, `any`), `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`,
@@ -137,7 +61,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 4 — WHATWG Streams & Encoding Streams
+## Milestone 3 — WHATWG Streams & Encoding Streams
 
 - [ ] Native Blood zero-copy byte-stream ring buffer & backpressure queue
   (backed by `WebHandleTable`), integrated with IPC `WINDOW_UPDATE` streaming
@@ -153,7 +77,7 @@ large-body backpressure tests.
 
 ---
 
-## Milestone 5 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
+## Milestone 4 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `30_form_data.js`
@@ -176,7 +100,7 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
 
 ---
 
-## Milestone 6 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
+## Milestone 5 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
 
 - [ ] **Per-function hybrid AOT & native lowering (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of the whole
@@ -212,7 +136,7 @@ clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 7 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
