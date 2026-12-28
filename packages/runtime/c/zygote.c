@@ -892,8 +892,12 @@ JamWorkerRt *jam_worker_rt_open(
     }
 
     /* Pre-initialize OpenSSL 3 default provider & DRBG in this forked worker BEFORE seccomp-bpf sealing
-     * so hybrid workers can run SubtleCrypto without relaxing the zero-FS seccomp allowlist. */
-    if (fallback_len > 0u && jam_crypto_init() != 0) {
+     * whenever the worker may initialize QuickJS-NG (matches `pure_aot` check below), so WebCrypto
+     * works without relaxing the zero-FS seccomp allowlist. */
+    int pre_pure_aot = (flags & JAM_WORKER_FLAG_PURE_AOT) != 0u
+        && fallback_len == 0u
+        && thunk_count == 0u;
+    if (!pre_pure_aot && jam_crypto_init() != 0) {
         fprintf(stderr, "jam worker: crypto initialization failed\n");
         munmap(image_base, image_map_len);
         free(raw_frames);
