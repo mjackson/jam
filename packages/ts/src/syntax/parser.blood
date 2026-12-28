@@ -1,0 +1,382 @@
+namespace jam_ts
+
+@derive(Copy)
+pub struct ParseOptions {
+    pub javascript: bool = false
+    pub jsx: bool = false
+}
+
+pub struct Parsed {
+    pub tree: SyntaxTree
+    pub root: NodeId
+    pub comments: Vec<Span>
+    pub doc_errors: Vec<Diagnostic> = []
+    pub errors: Vec<Diagnostic>
+    /// Errors for TypeScript syntax in a JavaScript file. They do not stop checking or emit.
+    pub javascript_errors: Vec<Diagnostic> = []
+    jsx: bool = false
+}
+
+priv fn empty_parsed() -> Parsed {
+    let tree = SyntaxTree {}
+    let root = alloc_node(mut tree, .SourceFile)
+    Parsed { tree: move tree, root, comments: [], errors: [] }
+}
+
+pub fn parse(source: str, options: ParseOptions = ParseOptions {}) -> Parsed fails { Unsupported } {
+    parse_context(source, options, false)?
+}
+
+// `attach_docs` is false for callers that want only the nodes written in the
+// source, without the types and modifiers that JavaScript reads from JSDoc.
+priv fn parse_context(source: str, options: ParseOptions, module_await: bool, attach_docs: bool = true, await_spans: Vec<Span> = []) -> Parsed fails { Unsupported } {
+    let s = Scanner {}
+    let token = scan(mut s, source)
+    let est = source.len() / 10 + 8
+    let tree = SyntaxTree {
+        nodes: Vec.with_capacity(est),
+        children: Vec.with_capacity(est),
+    }
+    let p = Parser {
+        javascript: options.javascript,
+        attach_docs: options.javascript && attach_docs,
+        jsx: options.jsx,
+        async_body: module_await,
+        await_reparse_spans: await_spans.clone(),
+        text: source,
+        s: move s,
+        token: move token,
+        tree: move tree,
+        child_stack: Vec.with_capacity(64),
+    }
+    let root_mark = begin(mut p, .SourceFile)
+    statements(mut p, .SourceFile, .SourceElements)
+    if p.limited { fail Unsupported { at: p.pos } }
+    // An export can follow an ambiguous expression like await(x). Only
+    // retry files that used await as a possible identifier in the first pass.
+    if !module_await && p.possible_await && module_source_stack(p, root_mark) {
+        return parse_context(source, options, true, attach_docs, p.await_reparse_spans)?
+    }
+    // A binary file marker skips the remaining file as trivia, so EOF starts at the end.
+    if eof(p) && p.pos < p.token.span.start {
+        let has_binary_err = for d in p.s.errors { if d.code == 1490 { break true } } else { false }
+        if has_binary_err {
+            if p.pos > 0 {
+                report(mut p.s, p.pos, p.token.span.start - p.pos, 1128, "Declaration or statement expected.")
+            }
+            p.pos = p.token.span.start
+        }
+    }
+    // A trailing comment can declare types even in an otherwise empty JS file.
+    let eof_node = take_node(mut p, .EndOfFile)
+    if p.attach_docs {
+        let eof_start = node_span_start(p.tree, eof_node)
+        let comments = p.s.comments.clone()
+        for comment in comments {
+            if comment.start >= eof_start && is_jsdoc(source, comment) {
+                attach_jsdoc(mut p, comment, .SourceFile, eof_node, false)
+            }
+        }
+    }
+    for extra in std.mem.take(mut p.reparse_list) { push_child(mut p, extra) }
+    push_child(mut p, eof_node)
+    let root = finish_at(mut p, root_mark, source.len())
+    validate_reference_pragmas(source, p.s.comments, mut p.s)
+    let errors: Vec<Diagnostic> = []
+    for d in move p.s.errors {
+        if errors.is_empty() || errors[errors.len() - 1].span.start != d.span.start {
+            errors.push(move d)
+        }
+    }
+    let javascript_errors = if options.javascript { javascript_syntax_errors(source, p.tree, root, p.s.comments) } else { [] }
+    Parsed { tree: move p.tree, root, comments: p.s.comments, errors: move errors, doc_errors: p.doc_errors, javascript_errors: move javascript_errors, jsx: options.jsx }
+}
+
+priv fn parse_trace(source: str, javascript: bool, jsx: bool = false) -> str fails { Unsupported } {
+    let result = parse(source, ParseOptions { javascript, jsx })?
+    let out = format_tree(result.tree, result.root)
+    for d in result.errors {
+        out.push("error ${d.code} ${d.span.start} ${d.span.end}\n")
+    }
+    out
+}
+
+@inline
+priv fn eof(p: Parser) -> bool { p.token.kind == .EndOfFile }
+
+@inline
+priv fn at(p: Parser, word: str) -> bool {
+    if word.len() == 1 { return p.token.value.len() == 1 && p.token.value.byte(0) == word.byte(0) }
+    p.token.value == word
+}
+
+@inline
+priv fn word_token(t: Token) -> bool { t.kind is .Identifier | .Keyword }
+
+// The token that follows `t`.
+priv fn after(p: Parser, t: Token) -> Token {
+    let s = Scanner { pos: t.span.end }
+    scan(mut s, p.text)
+}
+
+priv fn look(p: Parser) -> Token {
+    let s = Scanner { pos: p.s.pos }
+    scan(mut s, p.text)
+}
+
+@inline
+priv fn eat(mut p: Parser, word: str) -> bool {
+    if !at(p, word) { return false }
+    bump(mut p)
+    true
+}
+
+priv fn issue(mut p: Parser, code: u64, move message: str) {
+    let span = p.token.span
+    report(mut p.s, span.start, span.end - span.start, code, move message)
+}
+
+// A missing name, expression or type. At the end of the file it is missing
+// right after the last token, not after trailing blank lines and comments.
+priv fn missing(mut p: Parser, code: u64, move message: str) {
+    if eof(p) { report(mut p.s, p.pos, 0, code, move message) }
+    else { issue(mut p, code, move message) }
+}
+
+priv fn check_escaped_keyword(mut p: Parser) {
+    if p.token.span.end - p.token.span.start != p.token.value.len() {
+        issue(mut p, 1260, "Keywords cannot contain escape characters.")
+    }
+}
+
+// The JSDoc comments between the end of one token and the start of a node. A
+// comment on the line of that token belongs to it, except before parameters,
+// variables and parenthesized or function expressions.
+priv fn leading_docs(p: Parser, before: u64, start: u64, same_line: bool) -> Vec<Span> {
+    let docs: Vec<Span> = []
+    if !p.attach_docs { return docs }
+    let first = p.s.comments.len()
+    while first > 0 && p.s.comments[first - 1].start >= before { first -= 1 }
+    let leading = same_line || before == 0
+    let end = before
+    for comment in p.s.comments[first..p.s.comments.len()] {
+        if comment.start >= start { break }
+        if p.text[end..comment.start].contains("\n") { leading = true }
+        if leading && is_jsdoc(p.text, comment) { docs.push(comment) }
+        end = comment.end
+    }
+    docs
+}
+
+// Every comment can declare unhosted types, imports, and overloads, while only
+// the last comment attaches hosted tags to the node that follows.
+priv fn attach_leading_jsdoc(mut p: Parser, before: u64, parent_kind: Syntax, item: NodeId) {
+    let docs = leading_docs(p, before, node_start(p.tree, item), false)
+    for i in 0..docs.len() {
+        attach_jsdoc(mut p, docs[i], parent_kind, item, i + 1 == docs.len())
+    }
+}
+
+priv fn expect(mut p: Parser, word: str) {
+    if !eat(mut p, word) { issue(mut p, 1005, "'$word' expected.") }
+}
+
+priv fn semicolon(mut p: Parser) {
+    if eat(mut p, ";") || eof(p) || at(p, "}") || p.token.line_break { return }
+    issue(mut p, 1005, "';' expected.")
+}
+
+@inline
+priv fn progress(mut p: Parser, before: u64) {
+    if !eof(p) && p.pos == before {
+        issue(mut p, 1128, "Declaration or statement expected.")
+        bump(mut p)
+    }
+}
+
+// Recursive productions consume the nesting budget. Iterative productions that
+// wrap their left operand also bound the depth of the resulting owned tree.
+priv const MAX_CHAIN: u64 = 512
+// The binder walks binary chains iteratively, including the upstream stress inputs.
+priv const MAX_BINARY_CHAIN: u64 = 8192
+
+priv fn stop_parsing(mut p: Parser) {
+    p.limited = true
+    p.token = Token { kind: .EndOfFile, span: Span { start: p.pos, end: p.pos }, line_break: false }
+}
+
+@inline
+priv fn enter(mut p: Parser) -> bool {
+    if p.depth >= 96 {
+        stop_parsing(mut p)
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+@inline
+priv fn name_node(mut p: Parser) -> NodeId {
+    if word_token(p.token) { return take_node(mut p, .Identifier) }
+    if p.token.kind == .PrivateIdentifier { return take_node(mut p, .PrivateIdentifier) }
+    missing(mut p, 1003, "Identifier expected.")
+    empty_node(mut p, .Identifier)
+}
+
+// A reserved word can't name a declaration. It stays in place for the
+// enclosing production to recover from.
+priv fn declaration_name(mut p: Parser) -> NodeId {
+    if !(p.token.kind == .Keyword && reserved(p.token.value)) { return name_node(mut p) }
+    let word = p.token.value.clone()
+    issue(mut p, 1359, "Identifier expected. '$word' is a reserved word that cannot be used here.")
+    empty_node(mut p, .Identifier)
+}
+
+priv fn literal(mut p: Parser) -> NodeId {
+    let kind: Syntax = match p.token.kind {
+        .StringLiteral => .StringLiteral,
+        .NumericLiteral => .NumericLiteral,
+        .BigIntLiteral => .BigIntLiteral,
+        .NoSubstitutionTemplateLiteral => .NoSubstitutionTemplateLiteral,
+        _ => .Identifier,
+    }
+    take_node(mut p, kind)
+}
+
+priv fn property_name(mut p: Parser) -> NodeId {
+    if at(p, "[") {
+        let m = begin(mut p, .ComputedPropertyName)
+        bump(mut p)
+        let expr = enclosed_expression(mut p, 1)
+        push_child(mut p, expr)
+        expect(mut p, "]")
+        return finish(mut p, m)
+    }
+    if p.token.kind is .StringLiteral | .NumericLiteral | .BigIntLiteral { return literal(mut p) }
+    name_node(mut p)
+}
+
+// Lookahead uses a separate scanner so speculation can't leak diagnostics.
+priv struct Ahead {
+    s: Scanner
+    // Open braces inside each enclosing template span.
+    spans: Vec<u64> = []
+}
+
+// Resumes a template literal at the brace that closes its span.
+priv fn scan_ahead(mut a: Ahead, text: str) -> Token {
+    let t = scan(mut a.s, text)
+    if t.kind == .TemplateHead { a.spans.push(0) }
+    else if !a.spans.is_empty() {
+        let last = a.spans.len() - 1
+        if t.value == "{" { a.spans[last] += 1 }
+        else if t.value == "}" {
+            if a.spans[last] > 0 { a.spans[last] -= 1 }
+            else {
+                t = rescan_template(mut a.s, text, t)
+                if t.kind != .TemplateMiddle { a.spans.truncate(last) }
+            }
+        }
+    }
+    t
+}
+
+priv fn after_group(p: Parser, start: u64, open: str, close: str) -> Token {
+    let a = Ahead { s: Scanner { pos: start } }
+    let depth: u64 = 1
+    loop {
+        let t = scan_ahead(mut a, p.text)
+        if t.kind == .EndOfFile || depth == 0 { return t }
+        if !a.spans.is_empty() { continue }
+        if t.value == open { depth += 1 }
+        else if open == "<" && t.value == "<<" { depth += 2 }
+        else if t.value == close { depth -= 1 }
+    }
+}
+
+priv fn modifier_kind(word: str) -> Syntax {
+    match word {
+        "public" => .PublicKeyword, "private" => .PrivateKeyword, "protected" => .ProtectedKeyword,
+        "export" => .ExportKeyword, "declare" => .DeclareKeyword, "default" => .DefaultKeyword,
+        "static" => .StaticKeyword, "readonly" => .ReadonlyKeyword, "abstract" => .AbstractKeyword,
+        "async" => .AsyncKeyword, "override" => .OverrideKeyword, "accessor" => .AccessorKeyword,
+        "const" => .ConstKeyword, _ => .Identifier,
+    }
+}
+
+priv fn parse_decorator(mut p: Parser) -> NodeId {
+    let m = begin(mut p, .Decorator)
+    bump(mut p)
+    let left = if (p.async_body || p.static_block) && at(p, "await") {
+        let missing_id = empty_node(mut p, .Identifier)
+        issue(mut p, 1109, "Expression expected.")
+        bump(mut p)
+        missing_id
+    } else {
+        primary(mut p, true)
+    }
+    let expr = suffix(mut p, left, false)
+    push_child(mut p, expr)
+    finish(mut p, m)
+}
+
+priv fn can_start_modifier(p: Parser, m: NodeMark, k: Syntax, top: bool) -> bool {
+    let next = look(p)
+    if top && k == .AsyncKeyword && !starts_declaration(p) { return false }
+    if top && k == .DeclareKeyword && !starts_declaration(p) { return false }
+    if k == .ConstKeyword && top && next.value != "enum" { return false }
+    if top && k == .ExportKeyword {
+        if next.value == "=" || next.value == "{" || next.value == "*" || next.value == "as" { return false }
+        if is_default_expression_export(p) { return false }
+        if next.value == "type" {
+            let s = Scanner { pos: next.span.end }
+            let after = scan(mut s, p.text)
+            if after.value == "{" || after.value == "*" { return false }
+        }
+    }
+    if !top && k == .DefaultKeyword { return false }
+    if top && (k is .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .StaticKeyword | .ReadonlyKeyword) &&
+        !declaration_start(next.value) { return false }
+    if k == .StaticKeyword && has_open_child(p, m, .StaticKeyword) { return false }
+    if !(word_token(next) || next.kind is .StringLiteral | .NumericLiteral | .PrivateIdentifier ||
+        next.value == "[" || next.value == "..." || next.value == "*" ||
+        (top && (k is .ExportKeyword | .DefaultKeyword) && next.value == "@") ||
+        (top && k == .DefaultKeyword)) { return false }
+    !next.line_break || k is .ExportKeyword | .DefaultKeyword | .StaticKeyword
+}
+
+priv fn modifiers(mut p: Parser, m: NodeMark, top: bool) {
+    loop {
+        if at(p, "@") {
+            let dec = parse_decorator(mut p)
+            push_child(mut p, dec)
+            continue
+        }
+        if p.token.kind != .Keyword { break }
+        let k = modifier_kind(p.token.value)
+        if k == .Identifier || !can_start_modifier(p, m, k, top) { break }
+        let mod_node = take_node(mut p, k)
+        push_child(mut p, mod_node)
+    }
+}
+
+// A punctuation test need not scan a complete second token when its first
+// byte already rules it out. Use normal lookahead for comments and UTF-8.
+priv fn follows(p: Parser, token: str) -> bool {
+    let bytes: [u8] = p.text
+    let i = p.s.pos
+    while i < bytes.len() {
+        let b = bytes[i]
+        let group = BYTE_CLASS[b.to_u64()]
+        if group == .Space || group == .Newline {
+            i += 1
+            continue
+        }
+        if group == .Special && (b >= 128 || b == '/' || (i + 1 < bytes.len() && bytes[i + 1] == b)) {
+            return look(p).value == token
+        }
+        if b != token.byte(0) { return false }
+        return punctuation_at(b, bytes, i, bytes.len()) == token
+    }
+    false
+}

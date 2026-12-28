@@ -1,0 +1,332 @@
+namespace jam_ts
+
+// A deferred expando property assignment (`fn.prop = ...`, `fn[k] = ...`, or
+// `Object.defineProperty(obj, 'prop', ...)`). Resolved after lexical
+// declarations are collected so forward assignments see hoisted targets and
+// chained JS assignments (`a.b = {}; a.b.c = 1`) build in source order.
+priv struct PropertyWrite {
+    scope: u64
+    path: Vec<str>
+    property: str
+    dynamic: bool = false
+    decl: Site
+    rhs_scope: u32 = 0
+}
+
+priv fn skip_parens(tree: SyntaxTree, n: NodeId) -> NodeId {
+    let cur = n
+    while node_kind(tree, cur) == .ParenthesizedExpression && node_has_children(tree, cur) {
+        cur = node_first_child(tree, cur)
+    }
+    cur
+}
+
+@inline
+priv fn is_string_or_numeric_literal_like(tree: SyntaxTree, n: NodeId) -> bool {
+    node_kind(tree, n) is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral
+}
+
+priv fn is_signed_numeric_literal(tree: SyntaxTree, n: NodeId) -> bool {
+    let d = node_data(tree, n)
+    d.kind == .PrefixUnaryExpression && (d.operator == .Plus || d.operator == .Minus) &&
+        d.child_len > 0u32 && node_kind(tree, node_first_child(tree, n)) == .NumericLiteral
+}
+
+priv fn access_key_spelling(text: str, tree: SyntaxTree, n: NodeId) -> str {
+    if node_kind(tree, n) is .StringLiteral | .NoSubstitutionTemplateLiteral {
+        return literal_key(text, tree, n)
+    }
+    spelling(text, tree, n)
+}
+
+priv fn access_name_node(tree: SyntaxTree, n: NodeId) -> Option<NodeId> {
+    let d = node_data(tree, n)
+    if d.kind == .PropertyAccessExpression && d.child_len == 2u32 && node_kind(tree, node_child(tree, n, 1)) == .Identifier {
+        return .Some(node_child(tree, n, 1))
+    }
+    if d.kind == .ElementAccessExpression && d.child_len == 2u32 {
+        let arg = skip_parens(tree, node_child(tree, n, 1))
+        if is_string_or_numeric_literal_like(tree, arg) { return .Some(arg) }
+    }
+    .None
+}
+
+priv fn is_exports_id(text: str, tree: SyntaxTree, n: NodeId) -> bool {
+    node_kind(tree, n) == .Identifier && spelling(text, tree, n) == "exports"
+}
+
+priv fn is_module_exports_access(text: str, tree: SyntaxTree, n: NodeId) -> bool {
+    let d = node_data(tree, n)
+    if !(d.kind is .PropertyAccessExpression | .ElementAccessExpression) || d.child_len != 2u32 {
+        return false
+    }
+    let first = node_first_child(tree, n)
+    if node_kind(tree, first) != .Identifier || spelling(text, tree, first) != "module" {
+        return false
+    }
+    let .Some(name) = access_name_node(tree, n) else { return false }
+    spelling(text, tree, name) == "exports"
+}
+
+priv fn is_commonjs_lhs(text: str, tree: SyntaxTree, lhs: NodeId, rhs: NodeId) -> bool {
+    if is_module_exports_access(text, tree, lhs) && !is_exports_id(text, tree, rhs) {
+        return true
+    }
+    let ld = node_data(tree, lhs)
+    if (ld.kind is .PropertyAccessExpression | .ElementAccessExpression) && ld.child_len == 2u32 {
+        let base = node_first_child(tree, lhs)
+        if (is_exports_id(text, tree, base) || is_module_exports_access(text, tree, base)) && access_name_node(tree, lhs).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_entity_path(text: str, tree: SyntaxTree, n: NodeId, allow_js: bool, mut path: Vec<str>) -> bool {
+    let d = node_data(tree, n)
+    if d.kind == .Identifier {
+        if d.start >= d.span_end { return false }
+        path.push(spelling(text, tree, n))
+        return true
+    }
+    if d.kind == .PropertyAccessExpression && d.child_len == 2u32 && node_kind(tree, node_child(tree, n, 1)) == .Identifier {
+        if !collect_entity_path(text, tree, node_first_child(tree, n), allow_js, mut path) {
+            return false
+        }
+        path.push(spelling(text, tree, node_child(tree, n, 1)))
+        return true
+    }
+    if allow_js && d.kind == .ElementAccessExpression && d.child_len == 2u32 &&
+        is_string_or_numeric_literal_like(tree, node_child(tree, n, 1)) {
+        if !collect_entity_path(text, tree, node_first_child(tree, n), allow_js, mut path) {
+            return false
+        }
+        path.push(access_key_spelling(text, tree, node_child(tree, n, 1)))
+        return true
+    }
+    false
+}
+
+priv fn is_expando_initializer(tree: SyntaxTree, javascript: bool, has_type: bool, init: NodeId) -> bool {
+    let d = node_data(tree, init)
+    if d.kind is .FunctionExpression | .ArrowFunction { return true }
+    if javascript {
+        if d.kind == .ClassExpression { return true }
+        if d.kind == .ObjectLiteralExpression && d.child_len == 0u32 && !has_type { return true }
+    }
+    false
+}
+
+priv fn var_decl_has_type(tree: SyntaxTree, n: NodeId, name_idx: u64) -> bool {
+    let len = node_child_count(tree, n)
+    if len <= name_idx + 2 { return false }
+    for j in name_idx + 1..len - 1 {
+        if node_kind(tree, node_child(tree, n, j)) != .ExclamationToken { return true }
+    }
+    false
+}
+
+priv fn is_first_var_value_declaration(b: Bindings, sym: u64) -> bool {
+    if !is_merged(b.symbols[sym]) { return true }
+    let decls = declarations(b, b.symbols[sym])
+    if decls.len() <= 1 { return true }
+    for j in 0..decls.len() - 1 {
+        if decls[j].kind is .VariableDeclaration | .FunctionDeclaration | .ClassDeclaration |
+            .EnumDeclaration | .Parameter | .BindingElement {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record_expando_initializer(mut b: Bindings, sym: u64, init_scope: u64, first_value: bool = true) {
+    if sym == 0 || init_scope == 0 || !first_value { return }
+    if (b.symbols[sym].flags.to_u64() & VALUES) == 0 { return }
+    b.expando_targets.insert(sym, init_scope.to_u32())
+    if b.symbols[sym].contents == 0 {
+        b.symbols[sym].contents = init_scope.to_u32()
+    }
+}
+
+priv fn expando_target_scope(b: Bindings, sym: u64) -> u64 {
+    if sym == 0 { return 0 }
+    if b.expando_targets.lookup(sym) is .Some(sc) { return sc.to_u64() }
+    let table = b.symbols[sym].contents.to_u64()
+    if table == 0 { return 0 }
+    let kind = b.scopes[table].owner.kind
+    if kind == .FunctionDeclaration ||
+        (kind == .ModuleDeclaration && (b.symbols[sym].flags.to_u64() & FUNCTION) != 0) ||
+        (b.javascript && kind == .ClassDeclaration) {
+        return table
+    }
+    0
+}
+
+priv fn container_scope(b: Bindings, scope: u64) -> u64 {
+    let s = scope
+    while s != 0 && b.scopes[s].owner.kind is .Block | .CaseBlock | .CatchClause |
+        .ForStatement | .ForInStatement | .ForOfStatement {
+        s = b.scopes[s].parent.to_u64()
+    }
+    s
+}
+
+priv fn lookup_expando_name(b: Bindings, scope: u64, name: str) -> u64 {
+    let local = find_name(b, b.scopes[scope].locals, name)
+    if local != 0 {
+        let exp = b.symbols[local].exported.to_u64()
+        return if exp != 0 { exp } else { local }
+    }
+    let tables = b.scopes[scope].tables.to_u64()
+    find_name(b, scope_exports(b, b.scopes[tables]), name)
+}
+
+priv fn lookup_expando_entity(b: Bindings, write: PropertyWrite, container: u64) -> u64 {
+    if write.path.is_empty() { return 0 }
+    let sym = lookup_expando_name(b, container, write.path[0])
+    for i in 1..write.path.len() {
+        let target = expando_target_scope(b, sym)
+        if target == 0 { return 0 }
+        sym = find_name(b, scope_exports(b, b.scopes[target]), write.path[i])
+        if sym == 0 { return 0 }
+    }
+    sym
+}
+
+priv fn bind_writes(mut b: Bindings) {
+    for i in 0..b.writes.len() {
+        let write = b.writes[i]
+        let block_container = write.scope
+        let fn_container = container_scope(b, write.scope)
+        let sym = lookup_expando_entity(b, write, block_container)
+        if sym == 0 && fn_container != block_container {
+            sym = lookup_expando_entity(b, write, fn_container)
+        }
+        let table = expando_target_scope(b, sym)
+        if table == 0 { continue }
+        if write.dynamic {
+            let _ = declare_symbol(mut b, table, .Export, "@assignment", 0, write.decl)
+        } else {
+            let existing = find_name(b, scope_exports(b, b.scopes[table]), write.property)
+            if existing == 0 || (b.symbols[existing].flags.to_u64() & ASSIGNMENT) != 0 {
+                let first_value = existing == 0 || (b.symbols[existing].flags.to_u64() & VALUES) == 0
+                let id = declare_symbol(mut b, table, .Export, write.property.clone(), PROPERTY | ASSIGNMENT, write.decl)
+                if write.rhs_scope != 0 {
+                    record_expando_initializer(mut b, id, write.rhs_scope.to_u64(), first_value)
+                }
+            }
+        }
+    }
+}
+
+priv fn bind_this_property_assignment(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, lhs: NodeId, ctx: Context) {
+    let lk = node_kind(tree, lhs)
+    let key = node_child(tree, lhs, 1)
+    if lk == .PropertyAccessExpression && node_kind(tree, key) != .Identifier { return }
+    let tc = ctx.this_container
+    if !(tc.kind is .Constructor | .PropertyDeclaration | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) {
+        return
+    }
+    let owner_scope = tc.parent_scope.to_u64()
+    if !(b.scopes[owner_scope].owner.kind is .ClassDeclaration | .ClassExpression | .ObjectLiteralExpression) {
+        return
+    }
+    let table_scope = b.scopes[owner_scope].tables.to_u64()
+    let table: Table = if tc.is_static { .Export } else { .Member }
+    if lk == .PropertyAccessExpression {
+        let _ = declare_symbol_with_excludes(mut b, table_scope, table, spelling(text, tree, key), PROPERTY | ASSIGNMENT | REPLACEABLE, site(tree, n, key), 0)
+        return
+    }
+    let arg = skip_parens(tree, key)
+    if is_string_or_numeric_literal_like(tree, arg) {
+        let _ = declare_symbol_with_excludes(mut b, table_scope, table, access_key_spelling(text, tree, arg), PROPERTY | ASSIGNMENT | REPLACEABLE, site(tree, n, arg), 0)
+    } else if !is_signed_numeric_literal(tree, arg) {
+        let decl = site(tree, n, lhs)
+        let _ = declare_symbol_with_excludes(mut b, table_scope, table, "@computed", PROPERTY | REPLACEABLE, decl, 0)
+        let _ = declare_symbol_with_excludes(mut b, table_scope, .Export, "@assignment", 0, decl, 0)
+    }
+}
+
+priv fn property_write(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context, rhs_scope: u64) {
+    let lhs = node_child(tree, n, binary_lhs_index(tree, n))
+    let rhs = node_last_child(tree, n)
+    let ld = node_data(tree, lhs)
+    if !(ld.kind is .PropertyAccessExpression | .ElementAccessExpression) || ld.child_len != 2u32 {
+        return
+    }
+    if b.javascript && is_commonjs_lhs(text, tree, lhs, rhs) { return }
+    let base = node_first_child(tree, lhs)
+    let key = node_child(tree, lhs, 1)
+    if b.javascript && node_kind(tree, base) == .ThisKeyword {
+        // tsgo's ExpandoAssignmentInfo does not preserve `thisContainer` across
+        // deferred expando binding, so `this.member = {}; this.member.a = 0`
+        // binds `member` on the class without chaining expandos onto `{}`.
+        bind_this_property_assignment(mut b, text, tree, n, lhs, ctx)
+        return
+    }
+    if ld.kind == .PropertyAccessExpression && node_kind(tree, key) != .Identifier { return }
+    let path: Vec<str> = []
+    if !collect_entity_path(text, tree, base, b.javascript, mut path) {
+        return
+    }
+    if ld.kind == .PropertyAccessExpression {
+        b.writes.push(PropertyWrite {
+            scope: ctx.scope,
+            path: move path,
+            property: spelling(text, tree, key),
+            decl: site(tree, n, key),
+            rhs_scope: rhs_scope.to_u32(),
+        })
+        return
+    }
+    let arg = skip_parens(tree, key)
+    if is_string_or_numeric_literal_like(tree, arg) {
+        b.writes.push(PropertyWrite {
+            scope: ctx.scope,
+            path: move path,
+            property: access_key_spelling(text, tree, arg),
+            decl: site(tree, n, arg),
+            rhs_scope: rhs_scope.to_u32(),
+        })
+    } else if !is_signed_numeric_literal(tree, arg) {
+        b.writes.push(PropertyWrite {
+            scope: ctx.scope,
+            path: move path,
+            property: "",
+            dynamic: true,
+            decl: site(tree, n, lhs),
+        })
+    }
+}
+
+priv fn object_define_property_write(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    if !b.javascript || node_child_count(tree, n) != 4 { return }
+    let callee = node_first_child(tree, n)
+    if node_kind(tree, callee) != .PropertyAccessExpression || node_child_count(tree, callee) != 2 ||
+        node_kind(tree, node_first_child(tree, callee)) != .Identifier || node_kind(tree, node_child(tree, callee, 1)) != .Identifier {
+        return
+    }
+    if spelling(text, tree, node_first_child(tree, callee)) != "Object" || spelling(text, tree, node_child(tree, callee, 1)) != "defineProperty" {
+        return
+    }
+    let target = node_child(tree, n, 1)
+    let key = node_child(tree, n, 2)
+    if !is_string_or_numeric_literal_like(tree, key) { return }
+    if is_exports_id(text, tree, target) || is_module_exports_access(text, tree, target) {
+        if mark_commonjs_module(mut b) {
+            let _ = declare_symbol_with_excludes(mut b, 0, .Export, access_key_spelling(text, tree, key), VAR, site(tree, n, key), VALUES & (~VAR))
+        }
+        return
+    }
+    let path: Vec<str> = []
+    if !collect_entity_path(text, tree, target, true, mut path) {
+        return
+    }
+    b.writes.push(PropertyWrite {
+        scope: ctx.scope,
+        path: move path,
+        property: access_key_spelling(text, tree, key),
+        decl: site(tree, n, key),
+    })
+}

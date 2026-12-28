@@ -1,14 +1,14 @@
 # jam implementation roadmap
 
 Jam is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript
-Workers runtime built in Blood on top of [`tsb`](../tsb), LLVM IR, QuickJS-NG,
-and zygote-forked Linux process sandboxes. See
+Workers runtime built in Blood with a native TypeScript frontend (`packages/ts`),
+LLVM IR, QuickJS-NG, and zygote-forked Linux process sandboxes. See
 [docs/architecture.md](docs/architecture.md) for the full architecture spec.
 
 **Current milestone** — **Milestone 4B complete!** The Blood-first AOT/hybrid
-compiler (`tsb` Semantic API → symbol-ID fixpoint analysis → Jam SSA IR →
+compiler (`jam_ts` frontend → `WorkerTypes` & symbol-ID fixpoint analysis → Jam SSA IR →
 LLVM IR → `.so`/`.dylib`), whole-program disk/VFS bundler with AST-span
-defines/DCE and precompiled QuickJS-NG bytecode, clean self-re-execed CoW
+defines/DCE, modern TS/JSX transpilation, and precompiled QuickJS-NG bytecode, clean self-re-execed CoW
 zygote, concurrent `stream_id`-multiplexed Blood IPC & HTTP/1.1 host proxy
 (`src/ipc/host_ipc.blood`, `src/ipc/worker_loop.blood`, `src/host/http_host.blood`),
 CPU-time vs. wall-time split preemption, portable `seccomp-bpf` allowlist,
@@ -28,7 +28,7 @@ pass before moving on.
 ## Build order
 
 1. **Validate the thesis early (Milestones 0–1).** Get a single typed
-   `async fetch(req)` worker compiling through `tsb` → LLVM IR → `.so`/`.dylib`
+   `async fetch(req)` worker compiling through `jam_ts` → LLVM IR → `.so`/`.dylib`
    → zygote + IPC and measure cold start, RSS, and req/s before building the
    full runtime surface.
 2. **Achieve JS/TS + npm soundness & CoW density (Milestone 2).** Add
@@ -83,33 +83,26 @@ pass before moving on.
 
 ---
 
-## Milestone 0 — `tsb` Semantic API seam & repository scaffold
+## Milestone 0 — Built-in TypeScript frontend (`packages/ts`) & repository scaffold
 
 - [x] Finalize [docs/architecture.md](docs/architecture.md) covering the
   compiler, memory model, sandbox, IPC protocol, and capability set.
-- [x] Expose a read-only public Semantic API in [`../tsb`](../tsb):
-  - Make syntax types public (`Span`, `Syntax`, `Operator`, `Node`, `Parsed`,
-    `spelling`).
-  - Make binder types public (`Bindings`, `Symbol`, `Scope`, `Reference`,
-    `Site`, symbol flag constants, lookup helpers).
-  - Add `check_program_semantic(mut program, options) -> SemanticProgram`
-    retaining the `Type` arena (`Form`, `Type`, `Field`, intrinsic IDs) and a
-    per-file map of declared and **flow-narrowed** expression types keyed by
-    `(file_id, byte_offset)`.
-- [x] Verify `make test` (`check`, `lint`, and unit tests) in `../tsb` stays 100%
-  green with zero regressions or lint warnings after exposing the Semantic API.
-- [x] Initialize `~/Projects/jam` Blood package (`package.blood` depending on
-  `../tsb`, `Makefile`, CI/check targets) and verify Blood builds against `tsb`.
+- [x] Integrate the zero-capability native TypeScript frontend (`packages/ts`, package `jam_ts`):
+  - SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, `LineIndex`, and `Bindings` (100% parity on the upstream TypeScript 7.1.2 scanner and syntax/binder corpus via `make ts-upstream`).
+  - Checker-free modern ESNext TS/JSX transpiler and Source Map v3 encoder/decoder (`packages/ts/src/emit/`).
+  - Jam-local `IrType` inference and `typeof` control-flow narrowing (`src/analysis/types.blood`).
+- [x] Initialize `~/Projects/jam` Blood workspace (`workspace.blood`, `package.blood` depending on local `jam_ts`, `Makefile`, CI/check targets) with zero external TypeScript compiler dependencies.
 - [x] Vendor pinned **QuickJS-NG** under `vendor/quickjs-ng/` and build
   a minimal C11 glue static library (`runtime/qjs_adapter.h/.c`,
   `runtime/aot_abi.h/.c`) linked cleanly on both Linux and macOS.
 - [x] Add toolchain preflight checks for `opt`, `llc`, and `clang` (verifying
   LLVM version, PIC `.so`/`.dylib` emission, and target triple detection).
 
-**Acceptance check.** A Blood unit test in `jam` imports `tsb`, type-checks an
-in-memory TypeScript module with flow narrowing (e.g. `typeof x === "number"`),
-queries the narrowed type of an expression, and invokes a smoke-test C call
-into QuickJS-NG—passing on both macOS and Linux with zero leaks.
+**Acceptance check.** Blood unit tests and upstream conformance suites verify
+`jam_ts` (100% of upstream TypeScript 7.1.2 scanner + syntax/binder corpus +
+single-file ESNext/JSX transpile tests), flow-narrowed `IrType` inference
+(e.g. `typeof x === "number"`), and QuickJS-NG execution with zero leaks on
+both macOS and Linux.
 
 ---
 
@@ -166,12 +159,12 @@ JavaScript, and `npm` packages while keeping typed hot paths native.
     `browser`, `module`, `main` fields; scoped `@scope/pkg`).
   - Crawl `require(...)` calls inside expressions, dynamic `import()`, JSON
     modules, and re-exports (including circular ESM/CJS dependencies).
-  - Perform whole-program linking, line-preserving `tsb`-AST TypeScript type stripping,
+  - Perform whole-program linking, `jam_ts` modern ESNext/JSX transpilation (type erasure, enums, namespaces, parameter properties, `import type` pruning, JSX),
     ESM↔CJS interop registry (`__jam_req`), `define` constant folding, and dead-code elimination (DCE).
 - [x] Implement **whole-program fixpoint analysis** (`src/analysis/fixpoint.blood`, `jam analyze <worker.ts>`):
   - Closed-world class & object-literal shape discovery (assigning fixed `shape_id` and field offsets).
   - Direct-call devirtualization for single-target call sites.
-  - Closure capture analysis (lifting captured locals via `tsb.Bindings` function-scope hierarchy).
+  - Closure capture analysis (lifting captured locals via `jam_ts.Bindings` function-scope hierarchy).
   - **Conservative static escape analysis:** fixpoint proving `NoEscape` (Tier-2
     per-request arena) vs. `MayEscape` (Tier-3 QuickJS heap) across global writes,
     returns, alias assignments, and untyped boundaries.
@@ -507,7 +500,7 @@ stability guarantees on real `x86_64` and `aarch64` Linux machines / CI.
   - Verify live `cgroups v2` (`memory.max`, `cpu.max`, `pids.max`) hard caps
     under memory/CPU/fork bomb workloads.
 - [ ] **Linux deploy-time build sandbox:**
-  - Run untrusted deploy builds (`tsb` + bundler + `clang`) inside an
+  - Run untrusted deploy builds (`jam_ts` + bundler + `clang`) inside an
     ephemeral, network-less Linux sandbox (Bubblewrap/nsjail/microVM) with
     strict wall-clock, RAM, disk, and output caps, emitting Ed25519-signed
     `.so` artifacts for `memfd` loading.

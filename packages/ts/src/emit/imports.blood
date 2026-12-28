@@ -1,0 +1,426 @@
+namespace jam_ts
+
+@derive(Copy)
+priv struct EmitMode {
+    preserve_enums: bool = true
+    keep_imports: bool = false
+}
+
+priv fn erased_at(edits: Vec<Edit>, pos: u64) -> bool {
+    let low: u64 = 0
+    let high = edits.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if edits[middle].start <= pos { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && edits[low - 1].end > pos
+}
+
+priv fn runtime_symbol_by_name(b: Bindings, name: str) -> u64 {
+    let id = find_name(b, b.scopes[0].locals, name)
+    if id == 0 { return exported_alias(b, name) }
+    let sym = b.symbols[id]
+    if sym.exported == 0 { id } else { sym.exported.to_u64() }
+}
+
+priv fn runtime_symbol(b: Bindings, source: str, tree: SyntaxTree, name: NodeId) -> u64 {
+    runtime_symbol_by_name(b, spelling(source, tree, name))
+}
+
+// Delete runs together with their separator. An optional trailing comma
+// remains valid after removing the final run of named specifiers.
+priv fn prune_list(mut plan: Transform, tree: SyntaxTree, list: NodeId, keep: Vec<bool>) {
+    let i: u64 = 0
+    while i < keep.len() {
+        if keep[i] {
+            i += 1
+            continue
+        }
+        let first = i
+        while i < keep.len() && !keep[i] { i += 1 }
+        if i < keep.len() {
+            erase(mut plan, node_start(tree, node_child(tree, list, first)), node_start(tree, node_child(tree, list, i)))
+        } else if first > 0 {
+            erase(mut plan, node_end(tree, node_child(tree, list, first - 1)), node_end(tree, node_child(tree, list, i - 1)))
+        }
+    }
+}
+
+priv fn ensure_trailing_semicolon(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId) {
+    let end = node_end(tree, n)
+    if end > node_start(tree, n) && source.byte(end - 1) != ';' {
+        insert_at(mut plan, end, ";", CLOSE_STMT)
+    }
+}
+
+priv fn erase_leading_modifiers(mut plan: Transform, tree: SyntaxTree, n: NodeId, stop: NodeId) {
+    for ch in node_children(tree, n) {
+        if ch == stop { break }
+        if is_modifier(node_kind(tree, ch)) { erase(mut plan, node_start(tree, ch), node_end(tree, ch)) }
+    }
+}
+
+priv fn export_clause_node(tree: SyntaxTree, n: NodeId) -> Option<NodeId> {
+    for ch in node_children(tree, n) {
+        let ck = node_kind(tree, ch)
+        if !is_modifier(ck) { return .Some(ch) }
+    }
+    .None
+}
+
+priv fn prune_export_declaration(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId, b: Bindings,
+    mode: EmitMode, mut used: Set<u64>) {
+    if node_op(tree, n) == .Type {
+        erase(mut plan, node_start(tree, n), node_end(tree, n))
+        return
+    }
+    let clause = export_clause_node(tree, n)
+    if clause is .Some(list) && node_kind(tree, list) == .NamedExports {
+        let keep: Vec<bool> = []
+        let local_only = !has_child(tree, n, .StringLiteral)
+        for spec in node_children(tree, list) {
+            let retained = node_op(tree, spec) != .Type &&
+                !(local_only && node_has_children(tree, spec) && plan.type_imports.contains(spelling(source, tree, node_first_child(tree, spec))))
+            if retained && local_only && node_has_children(tree, spec) {
+                let id = runtime_symbol(b, source, tree, node_first_child(tree, spec))
+                if id != 0 {
+                    let flags = b.symbols[id].flags.to_u64()
+                    retained = (flags & (VALUES | ALIAS)) != 0 && (mode.preserve_enums || (flags & CONST_ENUM) == 0)
+                    if retained { used.insert(id) }
+                }
+            }
+            keep.push(retained)
+        }
+        if !keep.contains(true) && (!keep.is_empty() || (!mode.keep_imports && !b.javascript)) {
+            erase(mut plan, node_start(tree, n), node_end(tree, n))
+            return
+        }
+        erase_leading_modifiers(mut plan, tree, n, list)
+        prune_list(mut plan, tree, list, keep)
+    } else if clause is .Some(stop) {
+        erase_leading_modifiers(mut plan, tree, n, stop)
+    }
+    ensure_trailing_semicolon(mut plan, source, tree, n)
+    plan.has_module_syntax = true
+}
+
+// A local value may share its name with an imported type. Uses then mean the
+// local value, so they do not keep the import.
+priv fn local_value(b: Bindings, id: u64) -> bool { (b.symbols[id].flags.to_u64() & VALUES) != 0 }
+
+// JavaScript imports are kept unless they are marked as types.
+priv fn import_used(b: Bindings, used: Set<u64>, source: str, tree: SyntaxTree, name: NodeId, mode: EmitMode) -> bool {
+    let id = runtime_symbol(b, source, tree, name)
+    b.javascript || (used.contains(id) && (mode.keep_imports || !local_value(b, id)))
+}
+
+priv fn import_clause_node(tree: SyntaxTree, n: NodeId) -> Option<NodeId> {
+    for ch in node_children(tree, n) {
+        let ck = node_kind(tree, ch)
+        if ck is .ImportClause | .StringLiteral { return .Some(ch) }
+    }
+    .None
+}
+
+priv fn prune_import_declaration(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId, b: Bindings, used: Set<u64>, mode: EmitMode) {
+    let .Some(clause) = import_clause_node(tree, n) else { return }
+    if node_kind(tree, clause) == .StringLiteral {
+        erase_leading_modifiers(mut plan, tree, n, clause)
+        ensure_trailing_semicolon(mut plan, source, tree, n)
+        plan.has_module_syntax = true
+        return
+    }
+    if node_op(tree, clause) == .Type {
+        erase(mut plan, node_start(tree, n), node_end(tree, n))
+        return
+    }
+    let groups: Vec<bool> = []
+    for child in node_children(tree, clause) {
+        let ck = node_kind(tree, child)
+        if ck == .NamedImports {
+            let keep: Vec<bool> = []
+            for spec in node_children(tree, child) {
+                let key = node_last_child(tree, spec)
+                keep.push(node_op(tree, spec) != .Type && import_used(b, used, source, tree, key, mode))
+            }
+            let survives = keep.contains(true) || ((mode.keep_imports || b.javascript) && keep.is_empty())
+            if keep.contains(true) { prune_list(mut plan, tree, child, keep) }
+            groups.push(survives)
+        } else if ck == .NamespaceImport {
+            groups.push(import_used(b, used, source, tree, node_first_child(tree, child), mode))
+        } else {
+            groups.push(import_used(b, used, source, tree, child, mode))
+        }
+    }
+    if !groups.contains(true) { erase(mut plan, node_start(tree, n), node_end(tree, n)) }
+    else {
+        erase_leading_modifiers(mut plan, tree, n, clause)
+        prune_list(mut plan, tree, clause, groups)
+        ensure_trailing_semicolon(mut plan, source, tree, n)
+        plan.has_module_syntax = true
+    }
+}
+
+priv fn module_edits(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings, mode: EmitMode) {
+    if !b.module_file { return }
+    let used = runtime_uses(plan, b, mode)
+    for n in node_children(tree, root) {
+        if node_kind(tree, n) == .ExportDeclaration {
+            prune_export_declaration(mut plan, source, tree, n, b, mode, mut used)
+        }
+    }
+    for n in node_children(tree, root) {
+        if node_kind(tree, n) == .ImportDeclaration { prune_import_declaration(mut plan, source, tree, n, b, used, mode) }
+    }
+}
+
+// Imported names without a runtime value: explicit `type` imports.
+priv fn type_only_imports(source: str, tree: SyntaxTree, root: NodeId, b: Bindings) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for n in node_children(tree, root) {
+        let nk = node_kind(tree, n)
+        if nk == .ImportEqualsDeclaration && node_op(tree, n) == .Type {
+            names.insert(spelling(source, tree, node_child(tree, n, name_index(tree, n))))
+        }
+        if nk != .ImportDeclaration { continue }
+        let .Some(clause) = import_clause_node(tree, n) else { continue }
+        if node_kind(tree, clause) != .ImportClause { continue }
+        let whole = node_op(tree, clause) == .Type
+        for group in node_children(tree, clause) {
+            let gk = node_kind(tree, group)
+            if gk == .NamedImports {
+                for item in node_children(tree, group) {
+                    if (whole || node_op(tree, item) == .Type) && node_has_children(tree, item) {
+                        names.insert(spelling(source, tree, node_last_child(tree, item)))
+                    }
+                }
+            } else if whole && gk == .NamespaceImport { names.insert(spelling(source, tree, node_first_child(tree, group))) }
+            else if whole && gk == .Identifier { names.insert(spelling(source, tree, group)) }
+        }
+    }
+    let types: Set<str> = Set.new()
+    for name in names.items_view() { if !local_value(b, runtime_symbol_by_name(b, name)) { types.insert(name.clone()) } }
+    move types
+}
+
+// `export = T` and `export default T` where T is an explicit `import type` or a
+// local type-only symbol (interface/type alias).
+priv fn erased_assignment(plan: Transform, source: str, tree: SyntaxTree, n: NodeId, mode: EmitMode, b: Bindings) -> bool {
+    if mode.keep_imports || node_kind(tree, n) != .ExportAssignment { return false }
+    let .Some(expr) = export_assignment_expr(tree, n) else { return false }
+    if node_kind(tree, expr) != .Identifier { return false }
+    let name = spelling(source, tree, expr)
+    if plan.type_imports.contains(name) { return true }
+    let id = runtime_symbol_by_name(b, name)
+    if id != 0 {
+        let flags = b.symbols[id].flags.to_u64()
+        if (flags & (VALUES | ALIAS)) == 0 { return true }
+        if !mode.preserve_enums && (flags & CONST_ENUM) != 0 && (flags & (VALUES ^ CONST_ENUM)) == 0 { return true }
+    }
+    false
+}
+
+priv fn exported_import_uses(plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings, mut used: Set<u64>) {
+    for n in node_children(tree, root) {
+        if node_kind(tree, n) != .ExportDeclaration || node_op(tree, n) == .Type || has_child(tree, n, .StringLiteral) { continue }
+        for group in node_children(tree, n) {
+            for item in node_children(tree, group) {
+                if node_op(tree, item) != .Type && node_has_children(tree, item) &&
+                    !plan.type_imports.contains(spelling(source, tree, node_first_child(tree, item))) {
+                    used.insert(runtime_symbol(b, source, tree, node_first_child(tree, item)))
+                }
+            }
+        }
+    }
+}
+
+priv fn alias_root(tree: SyntaxTree, n: NodeId) -> NodeId {
+    first_identifier(tree, node_last_child(tree, n))
+}
+
+// In a module, `import x = ...` only survives when something uses x as a value.
+// A surviving alias is itself a use of the import it starts from.
+priv fn elide_import_equals(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings, mode: EmitMode) {
+    let targets: Map<u64, u64> = Map.new()
+    let own_refs: Set<u64> = Set.new()
+    let used: Set<u64> = Set.new()
+    for n in node_children(tree, root) {
+        if node_kind(tree, n) != .ImportEqualsDeclaration || erased_at(plan.edits, node_start(tree, n)) { continue }
+        let symbol = runtime_symbol(b, source, tree, node_child(tree, n, name_index(tree, n)))
+        if has_child(tree, n, .ExportKeyword) { used.insert(symbol) }
+        let left = alias_root(tree, n)
+        if node_kind(tree, left) != .Identifier { continue }
+        targets.insert(symbol, runtime_symbol(b, source, tree, left))
+        own_refs.insert(node_start(tree, left))
+    }
+    let uses = runtime_uses(plan, b, mode, own_refs)
+    for symbol in uses.items_view() { used.insert(symbol) }
+    exported_import_uses(plan, source, tree, root, b, mut used)
+    let pending: Vec<u64> = []
+    for symbol in used.items_view() { pending.push(symbol) }
+    while !pending.is_empty() {
+        let symbol = pending.pop() ?? { break }
+        if targets.lookup(symbol) is .Some(next) && used.insert(next) { pending.push(next) }
+    }
+    let unused: Vec<Edit> = []
+    for n in node_children(tree, root) {
+        let n_start = node_start(tree, n)
+        if node_kind(tree, n) != .ImportEqualsDeclaration || erased_at(plan.edits, n_start) { continue }
+        if !used.contains(runtime_symbol(b, source, tree, node_child(tree, n, name_index(tree, n)))) {
+            unused.push(Edit { start: n_start, end: node_end(tree, n) })
+        }
+    }
+    for edit in move unused { plan.edits.push(move edit) }
+    plan.edits.sort_by_key { edit => edit_order(edit) }
+}
+
+priv fn elide_namespace_import_equals(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings) {
+    if !has_child(tree, root, .ModuleDeclaration) { return }
+    let mod_scopes: Map<u64, u64> = Map.new()
+    for i in 0..b.scopes.len() {
+        let sc = b.scopes[i]
+        if sc.owner.kind != .ModuleDeclaration { continue }
+        mod_scopes.insert(sc.owner.span.start.to_u64(), i)
+    }
+    if mod_scopes.is_empty() { return }
+    let aliases: Vec<(u64, u64, u64, u64)> = []
+    let own_refs: Set<u64> = Set.new()
+    let stack: Vec<(NodeId, u64)> = [(root, 0)]
+    while !stack.is_empty() {
+        let (n, cur_scope) = stack.pop() ?? { break }
+        let nk = node_kind(tree, n)
+        let next_scope = if nk == .ModuleDeclaration { mod_scopes.lookup(node_span_start(tree, n)) ?? cur_scope } else { cur_scope }
+        if nk == .ImportEqualsDeclaration && cur_scope != 0 && !has_child(tree, n, .ExportKeyword) {
+            let n_start = node_start(tree, n)
+            let n_end = node_end(tree, n)
+            let already_erased = for e in plan.edits {
+                if e.start <= n_start && e.end >= n_end && e.replacement.is_empty() { break true }
+            } else { false }
+            if !already_erased {
+                let idx = name_index(tree, n)
+                if idx < node_child_count(tree, n) {
+                    let local = spelling(source, tree, node_child(tree, n, idx))
+                    let sym = find_name(b, b.scopes[cur_scope].locals, local)
+                    if sym != 0 {
+                        let left = alias_root(tree, n)
+                        let left_start = if node_kind(tree, left) == .Identifier { node_start(tree, left) } else { 0 }
+                        if left_start != 0 { own_refs.insert(left_start) }
+                        aliases.push((n_start, n_end, sym, left_start))
+                    }
+                }
+            }
+            continue
+        }
+        for child in node_children(tree, n) { stack.push((child, next_scope)) }
+    }
+    if aliases.is_empty() { return }
+    let ref_syms: Map<u64, u64> = Map.new()
+    for r in b.references {
+        if r.symbol == 0 { continue }
+        let start = r.span.start.to_u64()
+        if own_refs.contains(start) { ref_syms.insert(start, r.symbol.to_u64()) }
+    }
+    let targets: Map<u64, u64> = Map.new()
+    for (_, _, sym, left_start) in aliases {
+        if left_start != 0 && ref_syms.lookup(left_start) is .Some(target_sym) {
+            targets.insert(sym, target_sym)
+        }
+    }
+    let used: Set<u64> = Set.new()
+    for (_, _, sym, _) in aliases {
+        if plan.runtime.jsx_symbols.contains(sym) && !local_value(b, sym) {
+            used.insert(sym)
+        }
+    }
+    for r in b.references {
+        if r.symbol == 0 { continue }
+        let start = r.span.start.to_u64()
+        if own_refs.contains(start) { continue }
+        if !erased_at(plan.edits, start) || plan.moved_refs.contains(start) {
+            let sym = r.symbol.to_u64()
+            if !local_value(b, sym) { used.insert(sym) }
+        }
+    }
+    let pending: Vec<u64> = []
+    for sym in used.items_view() { pending.push(sym) }
+    while !pending.is_empty() {
+        let sym = pending.pop() ?? { break }
+        if targets.lookup(sym) is .Some(next) && !local_value(b, next) && used.insert(next) {
+            pending.push(next)
+        }
+    }
+    let erase_ranges: Vec<(u64, u64)> = []
+    for (n_start, n_end, sym, _) in aliases {
+        if !used.contains(sym) || local_value(b, sym) {
+            erase_ranges.push((n_start, n_end))
+        }
+    }
+    if erase_ranges.is_empty() { return }
+    let filtered: Vec<Edit> = []
+    for edit in move std.mem.take(mut plan.edits) {
+        let dropped = for (r_start, r_end) in erase_ranges {
+            if edit.start >= r_start && edit.end <= r_end &&
+                !(edit.start == r_end && edit.end == r_end && edit.replacement != ";") {
+                break true
+            }
+        } else { false }
+        if !dropped { filtered.push(move edit) }
+    }
+    for (r_start, r_end) in erase_ranges {
+        filtered.push(Edit { start: r_start, end: r_end })
+    }
+    filtered.sort_by_key { edit => edit_order(edit) }
+    plan.edits = move filtered
+}
+
+priv fn import_equals_edits(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings, mode: EmitMode) fails { Unsupported } {
+    if !mode.keep_imports { elide_namespace_import_equals(mut plan, source, tree, root, b) }
+    if !has_child(tree, root, .ImportEqualsDeclaration) { return }
+    if b.module_file && !mode.keep_imports { elide_import_equals(mut plan, source, tree, root, b, mode) }
+    // Lookups need sorted edits, so add the new ones afterwards.
+    let added: Vec<Edit> = []
+    for n in node_children(tree, root) {
+        let n_start = node_start(tree, n)
+        if node_kind(tree, n) != .ImportEqualsDeclaration || erased_at(plan.edits, n_start) { continue }
+        let exported = has_child(tree, n, .ExportKeyword)
+        let i = name_index(tree, n)
+        if i + 1 < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, i + 1)) == .ExternalModuleReference {
+            fail Unsupported { at: n_start }
+        }
+        let js = internal_alias(source, tree, n, exported)?
+        plan.moved_refs.insert(node_start(tree, alias_root(tree, n)))
+        if exported { plan.has_module_syntax = true }
+        added.push(Edit { start: n_start, end: node_end(tree, n), replacement: move js })
+    }
+    for edit in move added { plan.edits.push(move edit) }
+    plan.edits.sort_by_key { edit => edit_order(edit) }
+}
+
+priv fn internal_alias(source: str, tree: SyntaxTree, n: NodeId, exported: bool) -> str fails { Unsupported } {
+    let i = name_index(tree, n)
+    if i + 1 >= node_child_count(tree, n) || node_kind(tree, node_child(tree, n, i + 1)) == .ExternalModuleReference {
+        fail Unsupported { at: node_start(tree, n) }
+    }
+    let name = spelling(source, tree, node_child(tree, n, i))
+    let target = node_child(tree, n, i + 1)
+    let prefix = if exported { "export " } else { "" }
+    "${prefix}var $name = ${source[node_start(tree, target)..node_end(tree, target)]};"
+}
+
+priv fn runtime_uses(plan: Transform, b: Bindings, mode: EmitMode, ignored: Set<u64> = Set.new()) -> Set<u64> {
+    let used: Set<u64> = Set.new()
+    if mode.keep_imports { for id in 1..b.symbols.len() { used.insert(id) } }
+    for name in plan.jsx_names.items_view() {
+        let id = runtime_symbol_by_name(b, name)
+        if id != 0 { used.insert(id) }
+    }
+    for r in b.references {
+        if r.symbol == 0 { continue }
+        let start = r.span.start.to_u64()
+        if ignored.contains(start) { continue }
+        if !erased_at(plan.edits, start) || plan.moved_refs.contains(start) {
+            used.insert(r.symbol.to_u64())
+        }
+    }
+    move used
+}

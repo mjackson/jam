@@ -1,11 +1,11 @@
 # jam
 
-An ahead-of-time (AOT) compiled, ultra-dense TypeScript/JavaScript Workers runtime for untrusted code—built in Blood on top of [`tsb`](https://github.com/mjackson/tsb), direct LLVM IR emission, QuickJS-NG, and zygote-forked process sandboxes.
+An ahead-of-time (AOT) compiled, ultra-dense TypeScript/JavaScript Workers runtime for untrusted code—built in Blood with a native TypeScript frontend (`packages/ts`), direct LLVM IR emission, QuickJS-NG, and zygote-forked process sandboxes.
 
 ## Documentation
 
-- [Architecture Design](docs/architecture.md) — Complete system architecture, `tsb` Semantic API seam, LLVM IR AOT lowering, 3-tier memory model, zygote/seccomp isolation, IPC protocol, and key risks.
-- [Implementation Roadmap](roadmap.md) — Step-by-step milestones (Milestones 0–6), build order, and concrete acceptance/verification checks for every subsystem.
+- [Architecture Design](docs/architecture.md) — Complete system architecture, built-in TypeScript frontend (`packages/ts`), LLVM IR AOT lowering, 3-tier memory model, zygote/seccomp isolation, IPC protocol, and key risks.
+- [Implementation Roadmap](roadmap.md) — Step-by-step milestones (Milestones 0–7), build order, and concrete acceptance/verification checks for every subsystem.
 
 ## Quickstart
 
@@ -14,8 +14,9 @@ make check         # check-c (allowlist, LOC cap, -Werror, clang --analyze) + ch
 make test          # check + blood lint (0 findings) + blood test
 make test-san      # blood test --asan and --ubsan
 make wpt           # run WPT Web Standards suite via tools/wpt (.cache/jam-wpt)
+make ts-upstream   # run upstream TypeScript 7.1.2 scanner, syntax/binder corpus, and transpile suites
 make build         # builds ./jam
-./jam preflight    # verifies clang/LLVM, QuickJS-NG, Tier-2 arena, and tsb seam
+./jam preflight    # verifies clang/LLVM, QuickJS-NG, Tier-2 arena, and built-in TS frontend
 ./jam build bench/compute.ts -o /tmp/compute.dylib --emit-ll
 ./jam verify /tmp/compute.dylib
 ./jam analyze bench/compute.ts

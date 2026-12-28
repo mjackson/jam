@@ -1,0 +1,1222 @@
+namespace jam_ts
+
+// In tsgo's JSDoc scanner, identifiers preceded by a newline and leading `*`
+// report `TokenStart()` as their `Pos()` rather than `TokenFullStart()`.
+priv fn has_jsdoc_leading_asterisk(source: str, from: u64, to: u64) -> bool {
+    if from >= to || to > source.len() { return false }
+    let at_line_start = false
+    let i = from
+    while i < to {
+        let b = source.byte(i)
+        if b < 128 {
+            if b == '\n' || b == '\r' { at_line_start = true }
+            else if at_line_start {
+                if b == '*' { return true }
+                else if b != ' ' && b != '\t' { at_line_start = false }
+            }
+            i += 1
+        } else {
+            let d = std.text.decode_char(source, i)
+            if is_line_break(d.c) { at_line_start = true }
+            else if at_line_start && !space(d.c) { at_line_start = false }
+            i += d.len
+        }
+    }
+    false
+}
+
+priv fn trim_jsdoc_asterisk_idents(mut tree: SyntaxTree, source: str, id: NodeId) {
+    let d = tree.nodes[id.raw.to_u64()]
+    if d.kind == .Identifier && !is_synthetic_text_data(d) && d.span_start < d.start && d.start < d.span_end &&
+        has_jsdoc_leading_asterisk(source, d.span_start.to_u64(), d.start.to_u64()) {
+        tree.nodes[id.raw.to_u64()].span_start = d.start
+    }
+    let lo = d.first_child.to_u64()
+    let len = d.child_len.to_u64()
+    for i in 0..len {
+        let ch = tree.children[lo + i]
+        trim_jsdoc_asterisk_idents(mut tree, source, ch)
+    }
+}
+
+priv fn import_jsdoc_subtree(mut dst: SyntaxTree, text: str, src: SyntaxTree, id: NodeId, offset: u64) -> NodeId {
+    let imported = import_subtree(mut dst, src, id, offset.to_u32())
+    trim_jsdoc_asterisk_idents(mut dst, text, imported)
+    imported
+}
+
+// Parse braced types with the normal TypeScript grammar. The inner scanner
+// borrows the comment's coordinate system until relocation to the source file.
+priv fn doc_parser(raw: str, at: u64) -> Parser from { raw } {
+    let s = Scanner { pos: at }
+    let token = scan(mut s, raw)
+    Parser { jsdoc: true, text: raw, s: move s, token: move token, pos: at }
+}
+
+priv fn doc_type(mut p: Parser) -> NodeId {
+    expect(mut p, "{")
+    let t = parse_jsdoc_type(mut p)
+    expect(mut p, "}")
+    t
+}
+
+priv fn is_object_or_object_array_type(text: str, tree: SyntaxTree, ty: NodeId) -> bool {
+    let kind = node_kind(tree, ty)
+    if kind == .ObjectKeyword { return true }
+    if kind == .ArrayType && node_has_children(tree, ty) {
+        return is_object_or_object_array_type(text, tree, node_child(tree, ty, 0))
+    }
+    kind == .TypeReference && node_child_count(tree, ty) == 1 &&
+        node_kind(tree, node_child(tree, ty, 0)) == .Identifier &&
+        spelling(text, tree, node_child(tree, ty, 0)) == "Object"
+}
+
+priv struct JSDocNamespaceName {
+    parents: Vec<NodeId>,
+    leaf: NodeId,
+    is_namespace: bool,
+    name_end: u64,
+    has_name: bool,
+}
+
+priv fn parse_jsdoc_namespace_name(mut p: Parser) -> JSDocNamespaceName {
+    let parts: Vec<NodeId> = []
+    if !word_token(p.token) {
+        let miss = p.pos
+        let ident = alloc_node(mut p.tree, .Identifier, .None, Span { start: miss, end: miss }, miss)
+        return JSDocNamespaceName { parents: parts, leaf: ident, is_namespace: false, name_end: miss, has_name: false }
+    }
+    let first = name_node(mut p)
+    let fd = node_data(p.tree, first)
+    p.tree.nodes[first.raw.to_u64()].span_start = std.num.min(fd.start, fd.span_end)
+    parts.push(first)
+    let has_trailing_dot = false
+    while eat(mut p, ".") {
+        if word_token(p.token) {
+            let seg = name_node(mut p)
+            let sd = node_data(p.tree, seg)
+            p.tree.nodes[seg.raw.to_u64()].span_start = std.num.min(sd.start, sd.span_end)
+            parts.push(seg)
+        } else {
+            has_trailing_dot = true
+            break
+        }
+    }
+    let is_namespace = parts.len() > 1 || has_trailing_dot
+    let leaf = if has_trailing_dot {
+        parts[parts.len() - 1]
+    } else {
+        parts.pop() ?? first
+    }
+    JSDocNamespaceName { parents: parts, leaf, is_namespace, name_end: p.pos, has_name: true }
+}
+
+priv fn wrap_in_jsdoc_namespace(
+    mut dst: SyntaxTree,
+    text: str,
+    src_tree: SyntaxTree,
+    parts: [NodeId],
+    name_end: u64,
+    offset: u64,
+    statement: NodeId,
+) -> NodeId {
+    let wrapped = statement
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let part_src = parts[i]
+        let part_start = node_start(src_tree, part_src) + offset
+        let span = Span { start: part_start, end: name_end + offset }
+        let part_dst = import_jsdoc_subtree(mut dst, text, src_tree, part_src, offset)
+        let body_node = alloc_node(mut dst, .ModuleBlock, .None, span, span.start, [wrapped])
+        wrapped = if i > 0 {
+            let exp = alloc_node(mut dst, .ExportKeyword, .None, span, span.start)
+            alloc_node(mut dst, .ModuleDeclaration, .None, span, span.start, [exp, part_dst, body_node])
+        } else {
+            alloc_node(mut dst, .ModuleDeclaration, .None, span, span.start, [part_dst, body_node])
+        }
+    }
+    wrapped
+}
+
+priv fn doc_alias_at(
+    mut p: Parser,
+    body: str,
+    offset: u64,
+    tags: [u64],
+    tag_idx: u64,
+) -> (Option<(NodeId, NodeId)>, u64) {
+    let tag = tags[tag_idx]
+    let dp = doc_parser(body, tag + 8)
+    let annotated = at(dp, "{") && look(dp).value != "@"
+    let ty = if annotated { doc_type(mut dp) } else { NODE_NONE }
+    let ns = parse_jsdoc_namespace_name(mut dp)
+    let name_end = ns.name_end
+    let is_namespace = ns.is_namespace
+    let leaf = ns.leaf
+    let can_have_children = !annotated || is_object_or_object_array_type(body, dp.tree, ty)
+    let has_children = false
+    let child_type_tag: Option<(NodeId, u64)> = .None
+    let prop_nodes: Vec<NodeId> = []
+    let first_prop_start: Option<u64> = .None
+    let last_child_end: u64 = name_end
+    let j = tag_idx + 1
+    if can_have_children {
+        while j < tags.len() {
+            let t_at = tags[j]
+            let t_name = tag_name_at(body, t_at)
+            if t_name is "prop" | "property" {
+                has_children = true
+                if first_prop_start.is_none() { first_prop_start = .Some(t_at) }
+                let pt = parse_param_tag_at(mut p.tree, p.text, body, offset, tags, j)
+                j += 1
+                nest_param_tag_checked(mut p.tree, p.text, body, offset, tags, mut j, true, mut pt, mut p.doc_errors)
+                last_child_end = pt.end
+                prop_nodes.push(build_property_signature(mut p.tree, body, offset, pt))
+            } else if t_name == "type" {
+                has_children = true
+                let t_end = if j + 1 < tags.len() { tags[j + 1] } else { body.len() }
+                last_child_end = t_end
+                if child_type_tag.is_none() {
+                    child_type_tag = parse_type_tag_expr(mut p.tree, p.text, body, t_at, offset)
+                } else {
+                    let dup_end = match parse_type_tag_expr(mut p.tree, p.text, body, t_at, offset) {
+                        .Some(ct2) => offset + ct2.1,
+                        .None => offset + t_end,
+                    }
+                    let dup_end2 = if dup_end < p.text.len() { dup_end + 1 } else { dup_end }
+                    p.doc_errors.push(Diagnostic {
+                        code: 8033,
+                        span: Span { start: dup_end, end: dup_end2 },
+                        message: "A JSDoc '@typedef' comment may not contain multiple '@type' tags.",
+                    })
+                }
+                j += 1
+            } else if t_name == "this" {
+                has_children = true
+                if first_prop_start.is_none() { first_prop_start = .Some(t_at) }
+                let t_end = if j + 1 < tags.len() { tags[j + 1] } else { body.len() }
+                last_child_end = t_end
+                j += 1
+            } else if t_name == "template" {
+                has_children = true
+                p.doc_errors.push(Diagnostic {
+                    code: 8039,
+                    span: Span { start: offset + t_at + 1, end: offset + t_at + 9 },
+                    message: "A JSDoc '@template' tag may not follow a '@typedef', '@callback', or '@overload' tag",
+                })
+                let t_end = if j + 1 < tags.len() { tags[j + 1] } else { body.len() }
+                last_child_end = t_end
+                j += 1
+            } else {
+                break
+            }
+        }
+    }
+    let final_ty: Option<NodeId> = .None
+    let alias_end: u64 = name_end
+    if has_children {
+        let use_child_type = match child_type_tag {
+            .Some(ct) => !is_object_or_object_array_type(p.text, p.tree, ct.0),
+            .None => false,
+        }
+        if use_child_type && child_type_tag is .Some(ct) {
+            final_ty = .Some(ct.0)
+            alias_end = ct.1
+        } else {
+            let is_arr = annotated && node_kind(dp.tree, ty) == .ArrayType
+            let lit_start = first_prop_start ?? tag
+            let lit_span = Span { start: lit_start + offset, end: last_child_end + offset }
+            let lit = alloc_node(mut p.tree, .TypeLiteral, .None, lit_span, lit_span.start)
+            for prop in prop_nodes { append_child(mut p.tree, lit, prop) }
+            let wrapped_lit = if is_arr {
+                alloc_node(mut p.tree, .ArrayType, .None, lit_span, lit_span.start, [lit])
+            } else {
+                lit
+            }
+            final_ty = .Some(wrapped_lit)
+            alias_end = last_child_end
+        }
+    } else if annotated {
+        final_ty = .Some(import_jsdoc_subtree(mut p.tree, p.text, dp.tree, ty, offset))
+        let boundary = if j < tags.len() { tags[j] } else { body.len() }
+        alias_end = if !only_leading_space(body, name_end, boundary) { boundary } else { name_end }
+    } else {
+        return (.None, j)
+    }
+    let .Some(type_node) = final_ty else { return (.None, j) }
+    if !ns.has_name {
+        let err_end = name_end + offset
+        let err_start = if err_end > 0 { err_end - 1 } else { 0 }
+        p.s.errors.push(Diagnostic {
+            code: 1003,
+            span: Span { start: err_start, end: err_end },
+            message: "Identifier expected.",
+        })
+    }
+    let alias_span = Span { start: tag + offset, end: alias_end + offset }
+    let alias = alloc_node(mut p.tree, .JSTypeAliasDeclaration, .None, alias_span, alias_span.start)
+    if is_namespace {
+        let export_kw = alloc_node(mut p.tree, .ExportKeyword, .None, alias_span, alias_span.start)
+        append_child(mut p.tree, alias, export_kw)
+    }
+    let leaf_dst = import_jsdoc_subtree(mut p.tree, p.text, dp.tree, leaf, offset)
+    append_child(mut p.tree, alias, leaf_dst)
+    append_child(mut p.tree, alias, type_node)
+    let outer = if is_namespace {
+        wrap_in_jsdoc_namespace(mut p.tree, p.text, dp.tree, ns.parents, name_end, offset, alias)
+    } else {
+        alias
+    }
+    (.Some((outer, alias)), j)
+}
+
+priv fn is_valid_jsdoc_ident(s: view str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !name_char(d.c, i == 0) { return false }
+        i += d.len
+    }
+    true
+}
+
+priv fn extend_jsdoc_ident_end(body: str, end: u64, bound: u64) -> u64 {
+    let i = end
+    while i < bound {
+        let b = body.byte(i)
+        if b == '-' {
+            i += 1
+        } else if b < 128 {
+            if !name_char(b.to_u32(), false) { break }
+            i += 1
+        } else {
+            let d = std.text.decode_char(body, i)
+            if !name_char(d.c, false) { break }
+            i += d.len
+        }
+    }
+    i
+}
+
+priv fn build_param_node(mut dst: SyntaxTree, offset: u64, tag: ParamTag) -> NodeId {
+    let span = Span { start: offset + tag.start, end: offset + tag.end }
+    let param = alloc_node(mut dst, .Parameter, .None, span, span.start)
+    let param_ty = tag.ty
+    let is_variadic = false
+    if param_ty is .Some(t) && node_kind(dst, t) == .JSDocVariadicType {
+        is_variadic = true
+        param_ty = if node_has_children(dst, t) { .Some(node_first_child(dst, t)) } else { .None }
+    }
+    if is_variadic {
+        let dots = alloc_node(mut dst, .DotDotDotToken, .None, span, span.start)
+        append_child(mut dst, param, dots)
+    }
+    let ident_span = if tag.has_name {
+        Span { start: offset + tag.name_start, end: offset + tag.name_end }
+    } else {
+        Span { start: offset + tag.name_start, end: offset + tag.name_start }
+    }
+    let ident = alloc_node(mut dst, .Identifier, .None, ident_span, ident_span.start)
+    append_child(mut dst, param, ident)
+    if tag.optional {
+        let q = alloc_node(mut dst, .QuestionToken, .None, span, span.start)
+        append_child(mut dst, param, q)
+    }
+    if param_ty is .Some(t) { append_child(mut dst, param, t) }
+    param
+}
+
+priv fn build_property_signature(mut dst: SyntaxTree, body: str, offset: u64, tag: ParamTag) -> NodeId {
+    let span = Span { start: offset + tag.start, end: offset + tag.end }
+    let key = if tag.has_name && tag.leaf_start < tag.leaf_end {
+        let kspan = Span { start: offset + tag.leaf_start, end: offset + tag.leaf_end }
+        let kkind: Syntax = if is_valid_jsdoc_ident(body[tag.leaf_start..tag.leaf_end]) { .Identifier } else { .StringLiteral }
+        alloc_node(mut dst, kkind, .None, kspan, kspan.start)
+    } else {
+        let kspan = Span { start: offset + tag.leaf_start, end: offset + tag.leaf_start }
+        alloc_node(mut dst, .StringLiteral, .None, kspan, kspan.start)
+    }
+    let prop = alloc_node(mut dst, .PropertySignature, .None, span, span.start, [key])
+    if tag.optional {
+        let q = alloc_node(mut dst, .QuestionToken, .None, span, span.start)
+        append_child(mut dst, prop, q)
+    }
+    if tag.ty is .Some(t) { append_child(mut dst, prop, t) }
+    prop
+}
+
+
+priv fn skip_jsdoc_space(body: str, from: u64) -> u64 {
+    let i = from
+    while i < body.len() {
+        let b = body.byte(i)
+        if b < 128 {
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 11 && b != 12 { return i }
+            i += 1
+        } else {
+            let d = std.text.decode_char(body, i)
+            if !space(d.c) && !is_line_break(d.c) { return i }
+            i += d.len
+        }
+    }
+    from
+}
+
+priv fn jsdoc_ident_name(mut p: Parser) -> (NodeId, bool) {
+    if !word_token(p.token) {
+        return (alloc_node(mut p.tree, .Identifier, .None, Span { start: p.pos, end: p.pos }, p.pos), false)
+    }
+    let start = p.token.span.start
+    let end = p.token.span.end
+    bump(mut p)
+    (alloc_node(mut p.tree, .Identifier, .None, Span { start, end }, start), true)
+}
+
+priv fn parse_jsdoc_heritage_type_ref(body: str, after_tag: u64) -> (SyntaxTree, NodeId, u64, bool) {
+    let start = skip_jsdoc_space(body, after_tag)
+    let p = doc_parser(body, start)
+    let used_brace = eat(mut p, "{")
+    let pos = p.pos
+    let first = jsdoc_ident_name(mut p)
+    let type_name = first.0
+    let had_ident = first.1
+    let had_first = had_ident
+    let count: u64 = 0
+    while (!had_ident || p.token.span.start == p.pos) && eat(mut p, ".") {
+        if count >= MAX_CHAIN {
+            stop_parsing(mut p)
+            break
+        }
+        count += 1
+        let next = jsdoc_ident_name(mut p)
+        let right = next.0
+        had_ident = next.1
+        let name_start = node_start(p.tree, type_name)
+        type_name = alloc_node(mut p.tree, .QualifiedName, .None, Span { start: pos, end: p.pos }, name_start, [type_name, right])
+    }
+    let ref_start = node_start(p.tree, type_name)
+    let node_mark = begin_at(mut p, .TypeReference, pos, ref_start)
+    push_child(mut p, type_name)
+    if !had_ident || p.token.span.start == p.pos { type_arguments(mut p) }
+    let node = finish(mut p, node_mark)
+    if used_brace { expect(mut p, "}") }
+    (move p.tree, node, p.pos, had_first)
+}
+
+priv fn jsdoc_entity_name_expr(tree: SyntaxTree, n: NodeId) -> bool {
+    let kind = node_kind(tree, n)
+    if kind == .Identifier { return true }
+    kind == .PropertyAccessExpression && node_child_count(tree, n) == 2 &&
+        node_kind(tree, node_child(tree, n, 1)) == .Identifier && jsdoc_entity_name_expr(tree, node_child(tree, n, 0))
+}
+
+priv fn same_entity_name(text: str, expr_tree: SyntaxTree, expr: NodeId, body: str, name_tree: SyntaxTree, name: NodeId) -> bool {
+    let ek = node_kind(expr_tree, expr)
+    let nk = node_kind(name_tree, name)
+    if ek == .Identifier && nk == .Identifier {
+        return spelling(text, expr_tree, expr) == spelling(body, name_tree, name)
+    }
+    if ek == .PropertyAccessExpression && nk == .QualifiedName &&
+        node_child_count(expr_tree, expr) == 2 && node_child_count(name_tree, name) == 2 &&
+        node_kind(expr_tree, node_child(expr_tree, expr, 1)) == .Identifier &&
+        node_kind(name_tree, node_child(name_tree, name, 1)) == .Identifier {
+        return spelling(text, expr_tree, node_child(expr_tree, expr, 1)) == spelling(body, name_tree, node_child(name_tree, name, 1)) &&
+            same_entity_name(text, expr_tree, node_child(expr_tree, expr, 0), body, name_tree, node_child(name_tree, name, 0))
+    }
+    false
+}
+
+priv fn next_extends_tag(body: str, from: u64) -> Option<(u64, u64)> {
+    let ext = find_placed_tag(body, "@extends", from)
+    let aug = find_placed_tag(body, "@augments", from)
+    match (ext, aug) {
+        (.Some(a), .Some(b)) => if a < b { .Some((a, 8)) } else { .Some((b, 9)) },
+        (.Some(a), .None) => .Some((a, 8)),
+        (.None, .Some(b)) => .Some((b, 9)),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn attach_extends_jsdoc(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, mut doc_errors: Vec<Diagnostic>) {
+    let ext_check: u64 = 0
+    while next_extends_tag(body, ext_check) is .Some(found) {
+        let tag_pos = found.0
+        let tag_len = found.1
+        let parsed = parse_jsdoc_heritage_type_ref(body, tag_pos + tag_len)
+        if !parsed.3 {
+            let es = offset + tag_pos + tag_len
+            let ee = if es < text.len() { es + 1 } else { es }
+            doc_errors.push(Diagnostic {
+                code: 1003,
+                span: Span { start: es, end: ee },
+                message: "Identifier expected.",
+            })
+        }
+        ext_check = std.num.max(tag_pos + tag_len, parsed.2)
+    }
+    let clause_id = NODE_NONE
+    for i in 0..node_child_count(tree, item) {
+        let ch = node_child(tree, item, i)
+        if node_kind(tree, ch) == .HeritageClause && node_op(tree, ch) == .Extends {
+            clause_id = ch
+            break
+        }
+    }
+    if clause_id == NODE_NONE { return }
+    if node_child_count(tree, clause_id) != 1 { return }
+    let target = node_child(tree, clause_id, 0)
+    if node_child_count(tree, target) != 1 { return }
+    let expr = node_child(tree, target, 0)
+    if node_kind(tree, expr) == .NullKeyword { return }
+    let ext_pos: u64 = 0
+    while next_extends_tag(body, ext_pos) is .Some(found) {
+        let tag_pos = found.0
+        let tag_len = found.1
+        let parsed = parse_jsdoc_heritage_type_ref(body, tag_pos + tag_len)
+        let src_tree = move parsed.0
+        let source = parsed.1
+        let end_pos = parsed.2
+        let src_len = node_child_count(src_tree, source)
+        if src_len > 1 {
+            let matches = !jsdoc_entity_name_expr(tree, expr) ||
+                same_entity_name(text, tree, expr, body, src_tree, node_child(src_tree, source, 0))
+            if matches {
+                for i in 1..src_len {
+                    let arg = import_jsdoc_subtree(mut tree, text, src_tree, node_child(src_tree, source, i), offset)
+                    append_child(mut tree, target, arg)
+                }
+                return
+            }
+        }
+        ext_pos = std.num.max(tag_pos + tag_len, end_pos)
+    }
+}
+
+priv fn attach_implements_jsdoc(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, mut doc_errors: Vec<Diagnostic>) {
+    let impl_pos: u64 = 0
+    while find_placed_tag(body, "@implements", impl_pos) is .Some(at_impl) {
+        let parsed = parse_jsdoc_heritage_type_ref(body, at_impl + 11)
+        let src_tree = move parsed.0
+        let src_t = parsed.1
+        let end_pos = parsed.2
+        if !parsed.3 {
+            let es = offset + at_impl + 11
+            let ee = if es < text.len() { es + 1 } else { es }
+            doc_errors.push(Diagnostic {
+                code: 1003,
+                span: Span { start: es, end: ee },
+                message: "Identifier expected.",
+            })
+        }
+        let t = import_jsdoc_subtree(mut tree, text, src_tree, src_t, offset)
+        let existing = NODE_NONE
+        for i in 0..node_child_count(tree, item) {
+            let ch = node_child(tree, item, i)
+            if node_kind(tree, ch) == .HeritageClause && node_op(tree, ch) == .Implements {
+                existing = ch
+                break
+            }
+        }
+        if existing != NODE_NONE {
+            append_child(mut tree, existing, t)
+        } else {
+            let td = node_data(tree, t)
+            let span = Span { start: td.span_start.to_u64(), end: td.span_end.to_u64() }
+            let clause = alloc_node(mut tree, .HeritageClause, .Implements, span, td.start.to_u64(), [t])
+            let insert_at = modifier_insert_index(tree, item)
+            let item_len = node_child_count(tree, item)
+            if insert_at < item_len && node_kind(tree, node_child(tree, item, insert_at)) == .Identifier { insert_at += 1 }
+            while insert_at < item_len && node_kind(tree, node_child(tree, item, insert_at)) is .TypeParameter | .HeritageClause { insert_at += 1 }
+            insert_child(mut tree, item, insert_at, clause)
+        }
+        impl_pos = std.num.max(at_impl + 11, end_pos)
+    }
+}
+
+priv fn attach_heritage_jsdoc(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, mut doc_errors: Vec<Diagnostic>) {
+    if !(node_kind(tree, item) is .ClassDeclaration | .ClassExpression) { return }
+    attach_extends_jsdoc(mut tree, text, body, offset, item, mut doc_errors)
+    attach_implements_jsdoc(mut tree, text, body, offset, item, mut doc_errors)
+}
+
+
+// A callback tag defines a named function type. Parameters span their
+// entire tag, while the name and type keep their own source locations.
+priv fn doc_callback_at(
+    mut dst: SyntaxTree,
+    text: str,
+    body: str,
+    offset: u64,
+    tags: [u64],
+    tag_idx: u64,
+    mut doc_errors: Vec<Diagnostic>,
+) -> (Option<(NodeId, NodeId)>, u64) {
+    let tag = tags[tag_idx]
+    let dp = doc_parser(body, tag + 9)
+    let ns = parse_jsdoc_namespace_name(mut dp)
+    let name_end = ns.name_end
+    let is_namespace = ns.is_namespace
+    let leaf = ns.leaf
+    let params: Vec<NodeId> = []
+    let ret_ty: Option<NodeId> = .None
+    let j = tag_idx + 1
+    while j < tags.len() {
+        let t_at = tags[j]
+        let t_end = if j + 1 < tags.len() { tags[j + 1] } else { body.len() }
+        let t_name = tag_name_at(body, t_at)
+        if t_name == "this" {
+            if tagged_type(mut dst, text, body, t_at, offset) is .Some(ty) {
+                let span = Span { start: offset + t_at, end: offset + t_end }
+                let receiver = alloc_node(mut dst, .Identifier, .None, span, span.start)
+                let param = alloc_node(mut dst, .Parameter, .None, span, span.start, [receiver, ty])
+                params.push(param)
+            }
+            j += 1
+        } else if t_name is "param" | "arg" | "argument" {
+            let pt = parse_param_tag_at(mut dst, text, body, offset, tags, j)
+            j += 1
+            nest_param_tag_checked(mut dst, text, body, offset, tags, mut j, false, mut pt, mut doc_errors)
+            if !pt.qualified {
+                params.push(build_param_node(mut dst, offset, pt))
+            }
+        } else if t_name == "template" {
+            doc_errors.push(Diagnostic {
+                code: 8039,
+                span: Span { start: offset + t_at + 1, end: offset + t_at + 9 },
+                message: "A JSDoc '@template' tag may not follow a '@typedef', '@callback', or '@overload' tag",
+            })
+            j += 1
+        } else {
+            break
+        }
+    }
+    if j < tags.len() {
+        let r_at = tags[j]
+        let r_name = tag_name_at(body, r_at)
+        if r_name is "return" | "returns" {
+            let r_len: u64 = if r_name == "returns" { 8 } else { 7 }
+            let parsed = parse_param_brace_type(mut dst, text, body, r_at + r_len, offset)
+            if parsed.0 is .Some(rt) { ret_ty = .Some(rt) }
+            j += 1
+        }
+    }
+    let has_sig_tags = j > tag_idx + 1
+    let boundary = if j < tags.len() { tags[j] } else { body.len() }
+    let cb_end = boundary
+    let sig_start = if has_sig_tags { tags[tag_idx + 1] } else { cb_end }
+    let alias_span = Span { start: tag + offset, end: cb_end + offset }
+    let alias = alloc_node(mut dst, .JSTypeAliasDeclaration, .None, alias_span, alias_span.start)
+    if is_namespace {
+        let export_kw = alloc_node(mut dst, .ExportKeyword, .None, alias_span, alias_span.start)
+        append_child(mut dst, alias, export_kw)
+    }
+    let leaf_dst = import_jsdoc_subtree(mut dst, text, dp.tree, leaf, offset)
+    append_child(mut dst, alias, leaf_dst)
+    let signature = alloc_node(
+        mut dst,
+        .FunctionType,
+        .None,
+        Span { start: sig_start + offset, end: cb_end + offset },
+        sig_start + offset,
+    )
+    for param in params { append_child(mut dst, signature, param) }
+    let result = match ret_ty {
+        .Some(rt) => rt,
+        .None => alloc_node(mut dst, .AnyKeyword, .None, Span { start: cb_end + offset, end: cb_end + offset }, cb_end + offset),
+    }
+    append_child(mut dst, signature, result)
+    append_child(mut dst, alias, signature)
+    let outer = if is_namespace {
+        wrap_in_jsdoc_namespace(mut dst, text, dp.tree, ns.parents, name_end, offset, alias)
+    } else {
+        alias
+    }
+    (.Some((outer, alias)), j)
+}
+
+priv fn attach_this_doc(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, consumed: [Span]) {
+    let .Some(this_at) = find_placed_tag_outside(body, "@this", consumed) else { return }
+    let this_ty = match tagged_type(mut tree, text, body, this_at, offset) {
+        .Some(ty) => ty,
+        .None => {
+            let at = offset + this_at + 5
+            let miss = Span { start: at, end: at }
+            let ident = alloc_node(mut tree, .Identifier, .None, miss, at)
+            alloc_node(mut tree, .TypeReference, .None, miss, at, [ident])
+        },
+    }
+    let has_this = for i in 0..node_child_count(tree, item) {
+        let ch = node_child(tree, item, i)
+        if node_kind(tree, ch) == .Parameter {
+            let ni = name_index(tree, ch)
+            if ni < node_child_count(tree, ch) {
+                let nm = node_child(tree, ch, ni)
+                if node_kind(tree, nm) == .Identifier && spelling(text, tree, nm) == "this" {
+                    break true
+                }
+            }
+        }
+    } else { false }
+    if has_this { return }
+    let span = Span { start: offset + this_at + 1, end: offset + this_at + 5 }
+    let receiver = alloc_node(mut tree, .Identifier, .Type, span, span.start)
+    let param = alloc_node(mut tree, .Parameter, .None, span, span.start, [receiver, this_ty])
+    let insert_at: u64 = 0
+    let item_len = node_child_count(tree, item)
+    while insert_at < item_len {
+        let kind = node_kind(tree, node_child(tree, item, insert_at))
+        if kind is .Parameter | .FullSignature | .EqualsGreaterThanToken | .Block || annotation_node(kind) { break }
+        insert_at += 1
+    }
+    insert_child(mut tree, item, insert_at, param)
+}
+
+priv struct ParamTag {
+    start: u64,
+    end: u64,
+    next_pos: u64,
+    name: str,
+    name_start: u64,
+    name_end: u64,
+    segments: Vec<str>,
+    leaf_start: u64,
+    leaf_end: u64,
+    has_name: bool,
+    variadic: bool,
+    optional_type: bool,
+    qualified: bool,
+    optional: bool,
+    ty: Option<NodeId>,
+}
+
+priv fn param_tag_len(name: str) -> u64 {
+    if name == "property" { 9 }
+    else if name == "prop" { 5 }
+    else if name == "argument" { 9 }
+    else if name == "param" { 6 }
+    else { 4 }
+}
+
+priv fn parse_param_tag_at(mut dst: SyntaxTree, text: str, body: str, offset: u64, tags: [u64], idx: u64) -> ParamTag {
+    let tag_pos = tags[idx]
+    let t_name = tag_name_at(body, tag_pos)
+    let tag_len = param_tag_len(t_name)
+    let tag_end = if idx + 1 < tags.len() { tags[idx + 1] } else { body.len() }
+    parse_param_tag_bounded(mut dst, text, body, offset, tag_pos, tag_len, tag_end)
+}
+
+priv fn is_child_param_of(parent: ParamTag, child: ParamTag) -> bool {
+    if !child.has_name { return true }
+    if !parent.has_name { return false }
+    if child.segments.len() != parent.segments.len() + 1 { return false }
+    for i in 0..parent.segments.len() {
+        if child.segments[i] != parent.segments[i] { return false }
+    }
+    true
+}
+
+priv fn nest_param_tag_checked(
+    mut dst: SyntaxTree,
+    text: str,
+    body: str,
+    offset: u64,
+    tags: [u64],
+    mut idx: u64,
+    is_property_mode: bool,
+    mut parent: ParamTag,
+    mut doc_errors: Vec<Diagnostic>,
+) {
+    nest_param_tag_impl(mut dst, text, body, offset, tags, mut idx, is_property_mode, mut parent, true, mut doc_errors)
+}
+
+priv fn nest_param_tag(
+    mut dst: SyntaxTree,
+    text: str,
+    body: str,
+    offset: u64,
+    tags: [u64],
+    mut idx: u64,
+    is_property_mode: bool,
+    mut parent: ParamTag,
+) {
+    let ignored: Vec<Diagnostic> = []
+    nest_param_tag_impl(mut dst, text, body, offset, tags, mut idx, is_property_mode, mut parent, false, mut ignored)
+}
+
+priv fn nest_param_tag_impl(
+    mut dst: SyntaxTree,
+    text: str,
+    body: str,
+    offset: u64,
+    tags: [u64],
+    mut idx: u64,
+    is_property_mode: bool,
+    mut parent: ParamTag,
+    report_template: bool,
+    mut doc_errors: Vec<Diagnostic>,
+) {
+    if parent.optional_type || parent.variadic { return }
+    let .Some(orig_ty) = parent.ty else { return }
+    if !is_object_or_object_array_type(text, dst, orig_ty) { return }
+    if idx >= tags.len() { return }
+    let lit_start = tags[idx]
+    let last_end = lit_start
+    let children: Vec<NodeId> = []
+    while idx < tags.len() {
+        let t_name = tag_name_at(body, tags[idx])
+        let matching_tag = if is_property_mode {
+            t_name is "prop" | "property"
+        } else {
+            t_name is "param" | "arg" | "argument"
+        }
+        if matching_tag {
+            let child = parse_param_tag_at(mut dst, text, body, offset, tags, idx)
+            if !is_child_param_of(parent, child) { break }
+            idx += 1
+            nest_param_tag_impl(mut dst, text, body, offset, tags, mut idx, is_property_mode, mut child, report_template, mut doc_errors)
+            last_end = child.end
+            children.push(build_property_signature(mut dst, body, offset, child))
+        } else if t_name == "template" {
+            if report_template {
+                let t_at = tags[idx]
+                doc_errors.push(Diagnostic {
+                    code: 8039,
+                    span: Span { start: offset + t_at + 1, end: offset + t_at + 9 },
+                    message: "A JSDoc '@template' tag may not follow a '@typedef', '@callback', or '@overload' tag",
+                })
+            }
+            let t_end = if idx + 1 < tags.len() { tags[idx + 1] } else { body.len() }
+            last_end = t_end
+            idx += 1
+        } else {
+            break
+        }
+    }
+    if !children.is_empty() {
+        let span = Span { start: offset + lit_start, end: offset + last_end }
+        let lit = alloc_node(mut dst, .TypeLiteral, .None, span, span.start)
+        for ch in children { append_child(mut dst, lit, ch) }
+        let wrapped = if node_kind(dst, orig_ty) == .ArrayType {
+            alloc_node(mut dst, .ArrayType, .None, span, span.start, [lit])
+        } else {
+            lit
+        }
+        parent.ty = .Some(wrapped)
+        parent.end = last_end
+        parent.next_pos = last_end
+    }
+}
+
+priv fn next_param_tag(body: str, from: u64) -> Option<(u64, u64)> {
+    let p = find_placed_tag(body, "@param", from)
+    let a = find_placed_tag(body, "@arg", from)
+    let arg = find_placed_tag(body, "@argument", from)
+    let best: Option<(u64, u64)> = match p { .Some(pos) => .Some((pos, 6)), .None => .None }
+    if a is .Some(pos) {
+        best = match best {
+            .Some(cur) if cur.0 <= pos => .Some(cur),
+            _ => .Some((pos, 4)),
+        }
+    }
+    if arg is .Some(pos) {
+        best = match best {
+            .Some(cur) if cur.0 <= pos => .Some(cur),
+            _ => .Some((pos, 9)),
+        }
+    }
+    best
+}
+
+priv fn parse_param_brace_type(mut dst: SyntaxTree, text: str, body: str, start: u64, offset: u64) -> (Option<NodeId>, bool, bool, u64) {
+    let p = doc_parser(body, start)
+    if eof(p) || !at(p, "{") || look(p).value == "@" { return (.None, false, false, start) }
+    expect(mut p, "{")
+    let t = parse_jsdoc_type(mut p)
+    let tk = node_kind(p.tree, t)
+    let variadic = tk == .JSDocVariadicType
+    let optional_type = tk == .JSDocOptionalType
+    expect(mut p, "}")
+    let end = p.pos
+    let td = node_data(p.tree, t)
+    if p.limited || td.start >= td.span_end { return (.None, variadic, optional_type, end) }
+    let t_dst = import_jsdoc_subtree(mut dst, text, p.tree, t, offset)
+    (.Some(t_dst), variadic, optional_type, end)
+}
+
+priv fn skip_entity_brackets(body: str, pos: u64) -> u64 {
+    if pos < body.len() && body.byte(pos) == '[' {
+        let bp = doc_parser(body, pos)
+        bump(mut bp)
+        let _ = eat(mut bp, "]")
+        return bp.pos
+    }
+    pos
+}
+
+priv fn parse_param_tag_bounded(mut dst: SyntaxTree, text: str, body: str, offset: u64, tag_pos: u64, tag_len: u64, tag_end: u64) -> ParamTag {
+    let bound = tag_end
+    let after_tag = tag_pos + tag_len
+    let first_type = parse_param_brace_type(mut dst, text, body, after_tag, offset)
+    let ty = first_type.0
+    let variadic = first_type.1
+    let optional_type = first_type.2
+    let is_name_first = first_type.3 == after_tag
+    let cur_pos = first_type.3
+    let name = ""
+    let name_start: u64 = cur_pos
+    let name_end: u64 = cur_pos
+    let segments: Vec<str> = []
+    let leaf_start: u64 = cur_pos
+    let leaf_end: u64 = cur_pos
+    let has_name = false
+    let qualified = false
+    let bracketed = false
+    let closed_bracket = false
+    let closed_backtick = false
+    let after_name = cur_pos
+    let scan_start = skip_jsdoc_space(body, cur_pos)
+    if scan_start < bound && !(body.byte(scan_start) == '@' && starts_doc_tag(body, scan_start)) {
+        bracketed = body.byte(scan_start) == '['
+        let pos = if bracketed { skip_jsdoc_space(body, scan_start + 1) } else { scan_start }
+        let backquoted = pos < bound && body.byte(pos) == '`'
+        if backquoted { pos += 1 }
+        let np = doc_parser(body, pos)
+        if word_token(np.token) && np.token.span.start == pos {
+            name_start = np.token.span.start
+            name_end = extend_jsdoc_ident_end(body, np.token.span.end, bound)
+            leaf_start = name_start
+            leaf_end = name_end
+            has_name = true
+            let name_id = alloc_node(mut np.tree, .Identifier, .None, Span { start: name_start, end: name_end }, name_start)
+            name = spelling(body, np.tree, name_id)
+            segments.push(name.clone())
+            after_name = skip_entity_brackets(body, name_end)
+            while after_name < bound && body.byte(after_name) == '.' {
+                qualified = true
+                let seg_pos = after_name + 1
+                let sp = doc_parser(body, seg_pos)
+                if word_token(sp.token) && sp.token.span.start == seg_pos {
+                    let seg_end = extend_jsdoc_ident_end(body, sp.token.span.end, bound)
+                    let seg_id = alloc_node(mut sp.tree, .Identifier, .None, Span { start: seg_pos, end: seg_end }, seg_pos)
+                    segments.push(spelling(body, sp.tree, seg_id))
+                    leaf_start = sp.token.span.start
+                    leaf_end = seg_end
+                    after_name = skip_entity_brackets(body, seg_end)
+                } else {
+                    segments.push("")
+                    leaf_start = seg_pos
+                    leaf_end = seg_pos
+                    after_name = seg_pos
+                    break
+                }
+            }
+        } else {
+            name_start = pos
+            name_end = pos
+            leaf_start = pos
+            leaf_end = pos
+            after_name = pos
+        }
+        if backquoted && after_name < bound && body.byte(after_name) == '`' {
+            after_name += 1
+            closed_backtick = true
+        }
+        if bracketed {
+            let bp = doc_parser(body[0..bound].clone(), after_name)
+            if eat(mut bp, "=") { let _ = expression(mut bp, 1) }
+            closed_bracket = eat(mut bp, "]")
+            after_name = bp.pos
+        }
+    }
+    if is_name_first && after_name < bound {
+        let second_type = parse_param_brace_type(mut dst, text, body[0..bound].clone(), after_name, offset)
+        if second_type.3 > after_name {
+            ty = second_type.0
+            variadic = second_type.1
+            optional_type = second_type.2
+            after_name = second_type.3
+            closed_bracket = false
+            closed_backtick = false
+        }
+    }
+    let trim_end = (closed_bracket || (closed_backtick && !bracketed)) &&
+        only_leading_space(body, after_name, body.len())
+    let end: u64 = if tag_end == body.len() && trim_end { after_name } else { tag_end }
+    let next_pos: u64 = std.num.max(tag_end, after_tag)
+    ParamTag {
+        start: tag_pos,
+        end,
+        next_pos,
+        name,
+        name_start,
+        name_end,
+        segments,
+        leaf_start,
+        leaf_end,
+        has_name,
+        variadic,
+        optional_type,
+        qualified,
+        optional: bracketed || optional_type,
+        ty,
+    }
+}
+
+priv fn has_param_type(tree: SyntaxTree, param: NodeId) -> bool {
+    let len = node_child_count(tree, param)
+    let limit = if node_op(tree, param) == .Equals && len > 0 { len - 1 } else { len }
+    for i in 0..limit {
+        if annotation_node(node_kind(tree, node_child(tree, param, i))) { return true }
+    }
+    false
+}
+
+priv fn has_return_type(tree: SyntaxTree, item: NodeId) -> bool {
+    let len = node_child_count(tree, item)
+    let limit = if node_kind(tree, item) == .ArrowFunction && len >= 2 { len - 2 }
+        else if has_child(tree, item, .Block) { len - 1 }
+        else { len }
+    for i in 0..limit {
+        let ck = node_kind(tree, node_child(tree, item, i))
+        if annotation_node(ck) || ck == .FullSignature { return true }
+    }
+    false
+}
+
+priv fn find_matching_param(text: str, tree: SyntaxTree, item: NodeId, tag: ParamTag, tag_index: u64) -> Option<NodeId> {
+    let param_index: u64 = 0
+    for child in node_children(tree, item) {
+        if node_kind(tree, child) != .Parameter { continue }
+        let ni = name_index(tree, child)
+        let matched = if ni < node_child_count(tree, child) && node_kind(tree, node_child(tree, child, ni)) == .Identifier {
+            !tag.qualified && (spelling(text, tree, node_child(tree, child, ni)) == tag.name || (param_index == tag_index && tag.name.is_empty()))
+        } else {
+            param_index == tag_index
+        }
+        if matched { return .Some(child) }
+        param_index += 1
+    }
+    .None
+}
+
+priv fn attach_param_docs(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, consumed: [Span]) {
+    let tags = jsdoc_tag_positions(body)
+    let idx: u64 = 0
+    let tag_index: u64 = 0
+    while idx < tags.len() {
+        let t_at = tags[idx]
+        if in_spans(t_at, consumed) {
+            idx += 1
+            continue
+        }
+        let t_name = tag_name_at(body, t_at)
+        if !(t_name is "param" | "arg" | "argument") {
+            idx += 1
+            continue
+        }
+        let tag = parse_param_tag_at(mut tree, text, body, offset, tags, idx)
+        idx += 1
+        nest_param_tag(mut tree, text, body, offset, tags, mut idx, false, mut tag)
+        if find_matching_param(text, tree, item, tag, tag_index) is .Some(param) {
+            if tag.optional && !has_child(tree, param, .QuestionToken) {
+                let q_idx = name_index(tree, param) + 1
+                let q = alloc_node(mut tree, .QuestionToken, .None, Span { start: offset + tag.start, end: offset + tag.end }, offset + tag.start)
+                insert_child(mut tree, param, q_idx, q)
+            }
+            if !has_param_type(tree, param) {
+                if tag.ty is .Some(t) {
+                    let plen = node_child_count(tree, param)
+                    let t_idx = if node_op(tree, param) == .Equals { plen - 1 } else { plen }
+                    insert_child(mut tree, param, t_idx, t)
+                }
+            }
+        }
+        tag_index += 1
+    }
+}
+
+priv fn next_return_tag(body: str, from: u64 = 0) -> Option<(u64, u64)> {
+    let r1 = find_placed_tag(body, "@return", from)
+    let r2 = find_placed_tag(body, "@returns", from)
+    match (r1, r2) {
+        (.Some(a), .Some(b)) => if a < b { .Some((a, 7)) } else { .Some((b, 8)) },
+        (.Some(a), .None) => .Some((a, 7)),
+        (.None, .Some(b)) => .Some((b, 8)),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn attach_return_doc(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, consumed: [Span]) {
+    if has_return_type(tree, item) { return }
+    let pos: u64 = 0
+    while next_return_tag(body, pos) is .Some(found) {
+        let after = found.0 + found.1
+        if in_spans(found.0, consumed) {
+            pos = after
+            continue
+        }
+        let parsed = parse_param_brace_type(mut tree, text, body, after, offset)
+        if parsed.0 is .Some(ty) {
+            let len = node_child_count(tree, item)
+            let index = if node_kind(tree, item) == .ArrowFunction && len >= 2 { len - 2 }
+                else if has_child(tree, item, .Block) { len - 1 } else { len }
+            insert_child(mut tree, item, index, ty)
+            return
+        }
+        pos = std.num.max(parsed.3, after)
+    }
+}
+
+priv fn attach_signature_doc(mut tree: SyntaxTree, text: str, body: str, offset: u64, item: NodeId, consumed: [Span]) {
+    let this_pos = find_placed_tag_outside(body, "@this", consumed)
+    let first_param: Option<(u64, u64)> = .None
+    let scan_p: u64 = 0
+    while next_param_tag(body, scan_p) is .Some(found) {
+        if !in_spans(found.0, consumed) {
+            first_param = .Some(found)
+            break
+        }
+        scan_p = found.0 + found.1
+    }
+    let this_before_param = match (this_pos, first_param) {
+        (.Some(t), .Some(p)) => t < p.0,
+        _ => true,
+    }
+    if this_before_param { attach_this_doc(mut tree, text, body, offset, item, consumed) }
+    attach_return_doc(mut tree, text, body, offset, item, consumed)
+    attach_param_docs(mut tree, text, body, offset, item, consumed)
+    if !this_before_param { attach_this_doc(mut tree, text, body, offset, item, consumed) }
+}
+
+priv fn parse_type_tag_expr(mut dst: SyntaxTree, text: str, raw: str, tag: u64, offset: u64) -> Option<(NodeId, u64)> {
+    let start = tag
+    while start < raw.len() && raw.byte(start) != ' ' && raw.byte(start) != '\t' && raw.byte(start) != '{' && raw.byte(start) != '\n' && raw.byte(start) != '\r' {
+        start += 1
+    }
+    let p = doc_parser(raw, start)
+    let ty = if at(p, "{") {
+        doc_type(mut p)
+    } else if !eof(p) && !at(p, "@") {
+        p.pos = p.token.span.start
+        parse_jsdoc_type(mut p)
+    } else {
+        return .None
+    }
+    let end_pos = p.pos
+    let td = node_data(p.tree, ty)
+    if p.limited || td.start == td.span_end { return .None }
+    .Some((import_jsdoc_subtree(mut dst, text, p.tree, ty, offset), end_pos))
+}
+
+priv fn tagged_type(mut dst: SyntaxTree, text: str, raw: str, tag: u64, offset: u64) -> Option<NodeId> {
+    match parse_type_tag_expr(mut dst, text, raw, tag, offset) {
+        .Some(res) => .Some(res.0),
+        .None => .None,
+    }
+}
+
+priv fn jsdoc_import_body(mut p: Parser) {
+    if p.token.kind != .StringLiteral {
+        let clause = begin(mut p, .ImportClause)
+        p.tree.nodes[clause.id.raw.to_u64()].operator = .Type
+        let has_default = word_token(p.token)
+        if has_default { push_child(mut p, name_node(mut p)) }
+        if !has_default || eat(mut p, ",") {
+            match p.token.value {
+                "{" => push_child(mut p, named_list(mut p, true)),
+                "*" => {
+                    let ns = begin(mut p, .NamespaceImport)
+                    bump(mut p)
+                    let _ = eat(mut p, "as")
+                    push_child(mut p, name_node(mut p))
+                    push_child(mut p, finish(mut p, ns))
+                },
+                _ => {},
+            }
+        }
+        push_child(mut p, finish(mut p, clause))
+        expect(mut p, "from")
+    }
+    module_specification(mut p)
+    semicolon(mut p)
+}
+
+priv fn doc_templates_for_host(mut tree: SyntaxTree, text: str, raw: str, offset: u64, item: NodeId, consumed: [Span], mut doc_errors: Vec<Diagnostic>) {
+    if find_placed_tag(raw, "@typedef").is_some() || find_placed_tag(raw, "@callback").is_some() {
+        return
+    }
+    doc_templates_outside(mut tree, text, raw, offset, item, consumed, mut doc_errors)
+}
+
+priv fn doc_templates_outside(mut tree: SyntaxTree, text: str, raw: str, offset: u64, item: NodeId, consumed: [Span], mut doc_errors: Vec<Diagnostic>) {
+    if has_child(tree, item, .TypeParameter) || has_child(tree, item, .FullSignature) { return }
+    let from: u64 = 0
+    while find_placed_tag_outside(raw, "@template", consumed, from) is .Some(template) {
+        let p = doc_parser(raw, template + 9)
+        let constraint: Option<NodeId> = if at(p, "{") && look(p).value != "@" { .Some(doc_type(mut p)) } else { .None }
+        let after_constraint = p.pos
+        let first = true
+        loop {
+            if eof(p) { break }
+            let tp_start = p.token.span.start
+            p.pos = tp_start
+            let bracketed = eat(mut p, "[")
+            let mods: Vec<NodeId> = []
+            while modifier_kind(p.token.value) != .Identifier || at(p, "in") || at(p, "out") {
+                let next = look(p)
+                if !word_token(next) || next.line_break { break }
+                let mk: Syntax = if at(p, "in") { .InKeyword }
+                    else if at(p, "out") { .OutKeyword }
+                    else { modifier_kind(p.token.value) }
+                mods.push(take_node(mut p, mk))
+            }
+            if !word_token(p.token) { break }
+            let key = name_node(mut p)
+            p.tree.nodes[key.raw.to_u64()].span_start = p.tree.nodes[key.raw.to_u64()].start
+            let default_ty: Option<NodeId> = .None
+            if bracketed {
+                let _ = eat(mut p, "=")
+                let def = parse_type(mut p)
+                default_ty = .Some(def)
+                let _ = eat(mut p, "]")
+            }
+            let tp_end = p.pos
+            let op: Operator = if default_ty is .Some(_) { .Equals } else { .None }
+            let param = alloc_node(mut tree, .TypeParameter, op, Span { start: tp_start + offset, end: tp_end + offset }, tp_start + offset)
+            for m in mods {
+                let m_dst = import_jsdoc_subtree(mut tree, text, p.tree, m, offset)
+                append_child(mut tree, param, m_dst)
+            }
+            let key_dst = import_jsdoc_subtree(mut tree, text, p.tree, key, offset)
+            append_child(mut tree, param, key_dst)
+            if first {
+                if constraint is .Some(c) {
+                    let c_dst = import_jsdoc_subtree(mut tree, text, p.tree, c, offset)
+                    append_child(mut tree, param, c_dst)
+                }
+                first = false
+            }
+            if default_ty is .Some(def) {
+                let d_dst = import_jsdoc_subtree(mut tree, text, p.tree, def, offset)
+                append_child(mut tree, param, d_dst)
+            }
+            let index = type_param_insert_index(tree, item)
+            insert_child(mut tree, item, index, param)
+            if !eat(mut p, ",") { break }
+        }
+        if first {
+            let es = offset + after_constraint
+            let limit = std.num.min(offset + raw.len(), text.len())
+            while es < limit && (text.byte(es) is ' ' | '\t' | '\r' | '\n') { es += 1 }
+            let ee = if es < text.len() { es + 1 } else { es }
+            doc_errors.push(Diagnostic {
+                code: 1069,
+                span: Span { start: es, end: ee },
+                message: "Unexpected token. A type parameter name was expected without curly braces.",
+            })
+        }
+        from = std.num.max(template + 9, p.pos)
+    }
+}

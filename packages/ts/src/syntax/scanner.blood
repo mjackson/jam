@@ -1,0 +1,447 @@
+// Kernel: skip_spaces, scan_line_comment_end, and scan_block_comment_stop use u8x16 SIMD to advance across ASCII runs.
+// Reference: src/syntax/scanner_tests.blood#ref_skip_spaces
+// Test: src/syntax/scanner_tests.blood#SIMD trivia and string kernels match scalar references across all alignments
+namespace jam_ts
+
+@derive(Copy, Eq)
+pub enum Kind {
+    NumericLiteral, BigIntLiteral, StringLiteral, Identifier, PrivateIdentifier,
+    Keyword, Punct, NoSubstitutionTemplateLiteral, TemplateHead, TemplateMiddle,
+    TemplateTail, RegularExpressionLiteral, Unknown, EndOfFile,
+}
+
+pub struct Token {
+    pub kind: Kind
+    pub span: Span
+    pub line_break: bool
+    // Punctuator, keyword or decoded identifier. Plain identifiers borrow
+    // their spelling from the token span, like other source-backed literals.
+    pub value: str = ""
+}
+
+priv fn identifier_value(text: str, token: Token) -> str {
+    token_text(text, token)
+}
+
+/// Return the token's decoded spelling (for keywords, punctuators, and escaped
+/// identifiers) or its raw source slice.
+pub fn token_text(text: str, token: Token) -> str {
+    if !token.value.is_empty() { return token.value.clone() }
+    let end = std.num.min(token.span.end, text.len())
+    let start = std.num.min(token.span.start, end)
+    text[start..end].clone()
+}
+
+pub struct Scanner {
+    pub pos: u64 = 0
+    minus: bool = false
+    pub decode_units: bool = false
+    // Reused buffer for the current string. JavaScript allows lone UTF-16 surrogates.
+    pub units: Vec<u16> = []
+    invalid_escape: bool = false
+    pub comments: Vec<Span> = []
+    pub errors: Vec<Diagnostic> = []
+}
+
+priv fn report(mut s: Scanner, at: u64, len: u64, code: u64, move message: str) {
+    s.errors.push(Diagnostic { code, span: Span { start: at, end: at + len }, message: move message })
+}
+
+// Lookahead for ASCII delimiters only. Loops that consume NUL check length.
+@inline
+priv fn peek(text: str, i: u64) -> u8 {
+    if i < text.len() { text.byte(i) } else { 0 }
+}
+
+@inline
+priv fn peek_byte(input: [u8], i: u64) -> u8 {
+    if i < input.len() { input[i] } else { 0 }
+}
+
+priv fn skip_spaces(input: [u8], start: u64) -> u64
+    requires start <= input.len()
+    ensures { r => r >= start && r <= input.len() } {
+    let i = start
+    let sp = std.simd.u8x16.splat(32u8)
+    while i + 16 <= input.len() {
+        let v = std.simd.u8x16.load_slice(input, i)
+        let mask = std.simd.boolx16.bitmask(v != sp) & 0xffffu32
+        if mask != 0 { return i + mask.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < input.len() && input[i] == 32 { i += 1 }
+    i
+}
+
+priv fn scan_line_comment_end(input: [u8], start: u64) -> u64
+    requires start <= input.len()
+    ensures { r => r >= start && r <= input.len() } {
+    let i = start
+    let lf = std.simd.u8x16.splat(10u8)
+    let cr = std.simd.u8x16.splat(13u8)
+    let ls = std.simd.u8x16.splat(0xe2u8)
+    while i + 16 <= input.len() {
+        let v = std.simd.u8x16.load_slice(input, i)
+        let hit = (v == lf) | (v == cr) | (v == ls)
+        let mask = std.simd.boolx16.bitmask(hit) & 0xffffu32
+        if mask != 0 { return i + mask.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < input.len() {
+        let b = input[i]
+        if b == 10u8 || b == 13u8 || b == 0xe2u8 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn scan_block_comment_stop(input: [u8], start: u64) -> u64
+    requires start <= input.len()
+    ensures { r => r >= start && r <= input.len() } {
+    let i = start
+    let star = std.simd.u8x16.splat(42u8)
+    let lf = std.simd.u8x16.splat(10u8)
+    let cr = std.simd.u8x16.splat(13u8)
+    let ls = std.simd.u8x16.splat(0xe2u8)
+    while i + 16 <= input.len() {
+        let v = std.simd.u8x16.load_slice(input, i)
+        let hit = (v == star) | (v == lf) | (v == cr) | (v == ls)
+        let mask = std.simd.boolx16.bitmask(hit) & 0xffffu32
+        if mask != 0 { return i + mask.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < input.len() {
+        let b = input[i]
+        if b == 42u8 || b == 10u8 || b == 13u8 || b == 0xe2u8 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn is_line_break(c: u32) -> bool {
+    c == 10 || c == 13 || c == 0x2028 || c == 0x2029
+}
+
+priv fn space(c: u32) -> bool {
+    c == 9 || c == 11 || c == 12 || c == 32 || c == 0x85 || c == 160 || c == 0xfeff ||
+    c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+@inline
+priv fn at_line_break(text: str, input: [u8], i: u64) -> bool {
+    let b = input[i]
+    b == '\n' || b == '\r' || (b == 0xe2 && is_line_break(std.text.decode_char(text, i).c))
+}
+
+priv fn skip_comment(mut s: Scanner, text: str, start: u64, block: bool) -> bool {
+    let input: [u8] = text
+    let i = start + 2
+    let newline = false
+    let closed = false
+    if block {
+        while i < input.len() {
+            i = scan_block_comment_stop(input, i)
+            if i == input.len() { break }
+            if input[i] == '*' && peek_byte(input, i + 1) == '/' {
+                i += 2
+                closed = true
+                break
+            }
+            if at_line_break(text, input, i) { newline = true }
+            i += 1
+        }
+    } else {
+        while i < input.len() {
+            i = scan_line_comment_end(input, i)
+            if i == input.len() || at_line_break(text, input, i) { break }
+            i += 1
+        }
+    }
+    s.pos = i
+    if block && !closed { report(mut s, s.pos, 0, 1010, "'*/' expected.") }
+    s.comments.push(Span { start, end: s.pos })
+    newline
+}
+
+// Skip one non-ASCII space, line separator, comment or merge marker.
+// Return whether it contains a line break. No progress means a token starts here.
+@inline(never)
+priv fn special_trivia(mut s: Scanner, text: str, start: u64, b: u8) -> bool {
+    let input: [u8] = text
+    s.pos = start
+    if b >= 128 {
+        let d = std.text.decode_char(text, start)
+        let newline = is_line_break(d.c)
+        if !newline && !space(d.c) { return false }
+        s.pos += d.len
+        return newline
+    }
+    if b != '/' && b != '#' {
+        if !conflict_marker(text, start) { return false }
+        skip_conflict(mut s, text)
+        return false
+    }
+    let next = peek_byte(input, start + 1)
+    if b == '#' {
+        if start != 0 || next != '!' { return false }
+    } else if next != '/' && next != '*' { return false }
+    skip_comment(mut s, text, start, next == '*')
+}
+
+// Classify once at compile time. Identifier continuations are the union of
+// Name and Digit. The scanner only needs Unicode decoding on the slow path.
+@derive(Copy, Eq)
+priv enum ByteClass { Name, Digit, Other, Space, Newline, Special }
+
+priv fn byte_classes() -> [ByteClass; 256] {
+    let table: [ByteClass; 256] = [ByteClass.Other; 256]
+    for i in 0..256 {
+        let b = i.to_u8()
+        table[i] = if ascii_start(b) { .Name }
+            else if digit(b) { .Digit }
+            else if b >= 128 { .Special }
+            else if is_line_break(i.to_u32()) { .Newline }
+            else if space(i.to_u32()) { .Space }
+            else if b == '/' || b == '#' { .Special }
+            else { .Other }
+    }
+    table
+}
+
+priv fn ident_cont_table() -> [bool; 256] {
+    let table: [bool; 256] = [false; 256]
+    for i in 0..256 {
+        let b = i.to_u8()
+        table[i] = ascii_start(b) || digit(b)
+    }
+    table
+}
+
+priv const BYTE_CLASS: [ByteClass; 256] = byte_classes()
+priv const IDENT_CONT: [bool; 256] = ident_cont_table()
+
+@inline
+priv fn punctuation_single(b: u8) -> str {
+    match b {
+        ';' => ";", ',' => ",", '(' => "(", ')' => ")", '{' => "{", '}' => "}",
+        '[' => "[", ']' => "]", ':' => ":", '>' => ">", '@' => "@", '~' => "~",
+        _ => "",
+    }
+}
+
+@inline
+priv fn punctuation_at(b: u8, input: [u8], i: u64, len: u64) -> str {
+    let s = punctuation_single(b)
+    if !s.is_empty() { return move s }
+    punctuation_multi(b, input, i, len)
+}
+
+// '>' stays separate until the parser knows if it closes a type argument list.
+priv fn punctuation_multi(b: u8, input: [u8], i: u64, len: u64) -> str {
+    let next = if i + 1 < len { input[i + 1] } else { 0 }
+    match b {
+        '+' => match next { '+' => "++", '=' => "+=", _ => "+" },
+        '-' => match next { '-' => "--", '=' => "-=", _ => "-" },
+        '=' => match next {
+            '=' => if i + 2 < len && input[i + 2] == '=' { "===" } else { "==" },
+            '>' => "=>",
+            _ => "=",
+        },
+        '*' => match next {
+            '*' => if i + 2 < len && input[i + 2] == '=' { "**=" } else { "**" },
+            '=' => "*=",
+            _ => "*",
+        },
+        '!' => if next != '=' { "!" } else if i + 2 < len && input[i + 2] == '=' { "!==" } else { "!=" },
+        '&' => match next {
+            '&' => if i + 2 < len && input[i + 2] == '=' { "&&=" } else { "&&" },
+            '=' => "&=",
+            _ => "&",
+        },
+        '|' => match next {
+            '|' => if i + 2 < len && input[i + 2] == '=' { "||=" } else { "||" },
+            '=' => "|=",
+            _ => "|",
+        },
+        '<' => match next {
+            '<' => if i + 2 < len && input[i + 2] == '=' { "<<=" } else { "<<" },
+            '=' => "<=",
+            _ => "<",
+        },
+        '.' => if next == '.' && i + 2 < len && input[i + 2] == '.' { "..." } else if digit(next) { "" } else { "." },
+        '?' => match next {
+            '?' => if i + 2 < len && input[i + 2] == '=' { "??=" } else { "??" },
+            '.' if !(i + 2 < len && digit(input[i + 2])) => "?.",
+            _ => "?",
+        },
+        '%' => if next == '=' { "%=" } else { "%" },
+        '^' => if next == '=' { "^=" } else { "^" },
+        '/' => if next == '=' { "/=" } else { "/" },
+        _ => "",
+    }
+}
+
+@inline
+priv fn advance_spaces(input: [u8], pos: u64) -> u64 {
+    if pos < input.len() && input[pos] == ' ' { return skip_spaces(input, pos + 1) }
+    pos
+}
+
+pub fn scan(mut s: Scanner, text: str) -> Token {
+    let input: [u8] = text
+    let len = input.len()
+    let i = s.pos
+    let line_break = false
+    if i < len {
+        let b0 = input[i]
+        if b0 == ' ' {
+            i = advance_spaces(input, i + 1)
+        } else if b0 == '\n' {
+            line_break = true
+            i = advance_spaces(input, i + 1)
+        }
+    }
+    if i >= len {
+        s.pos = i
+        return Token { kind: .EndOfFile, span: Span { start: i, end: i }, line_break }
+    }
+    let b = input[i]
+    let group = BYTE_CLASS[b.to_u64()]
+    if group != .Name && group != .Digit &&
+        !(group == .Other && !(i == 0 || line_break)) {
+        while i < len {
+            b = input[i]
+            group = BYTE_CLASS[b.to_u64()]
+            if group == .Name || group == .Digit { break }
+            if group == .Space {
+                i = advance_spaces(input, i + 1)
+            } else if group == .Newline {
+                line_break = true
+                i = advance_spaces(input, i + 1)
+            } else if group == .Special ||
+                ((i == 0 || line_break) && (b == '<' || b == '>' || b == '=' || b == '|') &&
+                 i + 7 < len && input[i + 1] == b) {
+                if special_trivia(mut s, text, i, b) { line_break = true }
+                if s.pos == i { break }
+                i = s.pos
+            } else { break }
+        }
+        if i >= len {
+            s.pos = i
+            return Token { kind: .EndOfFile, span: Span { start: i, end: i }, line_break }
+        }
+    }
+    // Borrow the bytes for the common case. A backslash or non-ASCII
+    // suffix needs the full identifier scanner, starting at the same byte.
+    if group == .Name {
+        let end = i + 1
+        while end < len && IDENT_CONT[input[end].to_u64()] { end += 1 }
+        if end >= len || (input[end] < 128 && input[end] != '\\') {
+            s.pos = end
+            s.minus = false
+            let kw_len = end - i
+            if kw_len >= 2 && kw_len <= 11 && b >= 'a' && b <= 'z' {
+                let index = keyword_index(input, i, end)
+                if index != 0 && index <= WORDS.len() {
+                    return Token { kind: .Keyword, span: Span { start: i, end }, line_break, value: WORDS[index-1].clone() }
+                }
+            }
+            return Token { kind: .Identifier, span: Span { start: i, end }, line_break }
+        }
+    }
+    // Only plain decimal integers can stop here. Prefixes, separators,
+    // fractions, exponents and invalid suffixes all need number()'s diagnostics.
+    if group == .Digit {
+        let end = i + 1
+        while end < len && BYTE_CLASS[input[end].to_u64()] == .Digit { end += 1 }
+        if (b != '0' || end == i + 1) && (end >= len ||
+            (input[end] < 128 && input[end] != '.' && input[end] != '\\' && BYTE_CLASS[input[end].to_u64()] != .Name)) {
+            s.pos = end
+            s.minus = false
+            return Token { kind: .NumericLiteral, span: Span { start: i, end }, line_break }
+        }
+    }
+    let single = punctuation_single(b)
+    if !single.is_empty() {
+        s.pos = i + 1
+        s.minus = false
+        return Token { kind: .Punct, span: Span { start: i, end: i + 1 }, line_break, value: move single }
+    }
+    let fixed = punctuation_multi(b, input, i, len)
+    if !fixed.is_empty() {
+        s.pos = i + fixed.len()
+        s.minus = b == '-' && fixed.len() == 1
+        return Token { kind: .Punct, span: Span { start: i, end: s.pos }, line_break, value: move fixed }
+    }
+    s.pos = i
+    scan_other(mut s, text, b, i, line_break)
+}
+
+@inline(never)
+priv fn scan_other(mut s: Scanner, text: str, b: u8, start: u64, line_break: bool) -> Token {
+    let token = Token { kind: .Unknown, span: Span { start, end: start }, line_break }
+    let next = peek(text, start + 1)
+    if digit(b) || (b == '.' && digit(next)) {
+        token.kind = number(mut s, text)
+    } else if b == '"' || b == '\'' || b == '`' {
+        token.kind = quoted(mut s, text, b, false)
+    } else if b == '#' && next == '!' {
+        report(mut s, start, 2, 18026, "'#!' can only be used at the start of a file.")
+        token.kind = .Unknown
+        s.pos = start + 2
+    } else if b == '#' || name_start(text, start) {
+        if b == '#' { s.pos += 1 }
+        let name = identifier(text, s.pos)
+        if b == '#' {
+            if name.1 == s.pos { report(mut s, start, 1, 1127, "Invalid character.") }
+            token.kind = .PrivateIdentifier
+            token.value = "#${name.0}"
+        } else {
+            token.kind = if keyword(name.0) { .Keyword } else { .Identifier }
+            token.value = name.0
+        }
+        s.pos = name.1
+    } else {
+        let ch = std.text.decode_char(text, start)
+        if ch.c == 0xfffd {
+            report(mut s, 0, 0, 1490, "File appears to be binary.")
+            s.pos = text.len()
+            s.minus = false
+            return Token { kind: .EndOfFile, span: Span { start: s.pos, end: s.pos }, line_break }
+        }
+        report(mut s, start, ch.len, 1127, "Invalid character.")
+        token.kind = .Unknown
+        s.pos += ch.len
+    }
+    s.minus = false
+    token.span.end = s.pos
+    token
+}
+
+// Markers are trivia only in column one. Ignore the base and incoming sections.
+priv fn conflict_marker(text: str, i: u64) -> bool {
+    if i + 7 >= text.len() { return false }
+    let b = text.byte(i)
+    if b != '<' && b != '>' && b != '=' && b != '|' { return false }
+    if b != '=' && text.byte(i + 7) != ' ' { return false }
+    if i > 0 && !is_line_break(std.text.decode_char(text, text.floor_char_boundary(i - 1)).c) {
+        return false
+    }
+    for j in i + 1..i + 7 {
+        if text.byte(j) != b { return false }
+    }
+    true
+}
+
+priv fn skip_conflict(mut s: Scanner, text: str) {
+    let b = text.byte(s.pos)
+    report(mut s, s.pos, 7, 1185, "Merge conflict marker encountered.")
+    s.pos += 7
+    while s.pos < text.len() {
+        let ch = std.text.decode_char(text, s.pos)
+        if b == '=' || b == '|' {
+            if conflict_marker(text, s.pos) { break }
+        } else if is_line_break(ch.c) { break }
+        s.pos += ch.len
+    }
+}

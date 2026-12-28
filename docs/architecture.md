@@ -2,7 +2,7 @@
 
 **Jam** is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript Workers runtime designed for **maximum density, sub-millisecond cold starts, and near-native throughput** on untrusted code—without embedding a heavyweight JIT engine like V8 or JavaScriptCore.
 
-Jam builds directly on [`tsb`](../tsb) (a native TypeScript compiler written in Blood), compiling TypeScript and JavaScript workers at deploy time to **LLVM IR → native machine code (`.so`/`.dylib`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes**.
+Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package `jam_ts`), compiling TypeScript and JavaScript workers at deploy time to **LLVM IR → native machine code (`.so`/`.dylib`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes**.
 
 ---
 
@@ -38,13 +38,13 @@ flowchart TD
     Upload["Untrusted Worker Upload (TS/JS + package.json)"]
     subgraph BuildSandbox["Deploy-Time Sandboxed Build (No Network, Strict Caps)"]
         Deps["Pre-fetched npm deps (--ignore-scripts)"]
-        TSB["tsb Semantic API (Parse + Bind + Check)"]
+        TSFront["jam_ts Frontend (Scan + Parse + Bind + Transpile)"]
         Bundler["Whole-Program Bundler & Linker"]
         Analyzer["Fixpoint Type, Escape & Capture Analysis"]
         Codegen["Jam SSA IR -> LLVM IR (.ll)"]
         LLVM["opt -O3 / llc / clang -shared"]
         Verify["ELF / Mach-O Artifact Verifier"]
-        Deps --> TSB --> Bundler --> Analyzer --> Codegen --> LLVM --> Verify
+        Deps --> TSFront --> Bundler --> Analyzer --> Codegen --> LLVM --> Verify
     end
     Upload --> BuildSandbox
     Verify --> Store["Compiled Worker Artifact (.so / .dylib + Metadata)"]
@@ -75,14 +75,16 @@ flowchart TD
     CapProxy <== "Multiplexed Unix socketpair + optional memfd/shm" ==> Loop
 ```
 
-### Repository Split
-- **`~/Projects/tsb`** — Remains a clean, standalone TypeScript compiler in Blood. Exposes a read-only public Semantic API for downstream Blood packages.
-- **`~/Projects/jam`** — Sibling Blood package depending on `tsb`, containing the bundler, whole-program analyzer, LLVM IR compiler, C glue (QuickJS-NG adapter + Linux sandbox primitives), zygote fork-server, and host proxy.
+### Workspace Layout (`~/Projects/jam`)
+- **`.` (`jam`)** — Main Blood package containing the bundler, whole-program analyzer (`types.blood` & `fixpoint.blood`), LLVM IR compiler, C glue (QuickJS-NG adapter + Linux sandbox primitives), zygote fork-server, and host proxy.
+- **`packages/ts` (`jam_ts`)** — Zero-capability (`caps: []`) native TypeScript frontend: SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, lexical binder, modern ESNext TS/JSX transpiler, and Source Map v3 encoder/decoder.
+- **`tools/wpt` (`jam_wpt`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test/conformance drivers for WPT Web Standards and upstream TypeScript 7.1.2 suites.
 
 ### Directory Layout (`~/Projects/jam`)
 ```text
 jam/
-├── package.blood                 # Blood package manifest (depends on ../tsb & pkg/verify)
+├── workspace.blood               # Blood workspace manifest (jam, jam_ts, jam_wpt, jam_ts_conformance)
+├── package.blood                 # Blood package manifest (depends on local jam_ts & pkg/verify)
 ├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
 ├── scripts/
 │   ├── check_c.sh                # C allowlist, LOC ceiling, -Werror, nm -u, clang --analyze
@@ -101,8 +103,11 @@ jam/
 │   ├── ipc/                      # Blood host IPC client (`host_ipc.blood`) & worker event loop (`worker_loop.blood`)
 │   ├── host/                     # Multiplexed non-blocking `poll(2)` HTTP/1.1 host proxy (`http_host.blood`)
 │   └── web_*.blood               # Native Blood Web Standards (URL, Encoding, JSON, Buffer) & bridge
+├── packages/
+│   └── ts/                       # Pure zero-capability TypeScript frontend (`jam_ts`)
 ├── tools/
-│   └── wpt/                      # Internal WPT test runner package (`jam_wpt` -> `.cache/jam-wpt`)
+│   ├── wpt/                      # Internal WPT test runner package (`jam_wpt` -> `.cache/jam-wpt`)
+│   └── ts_conformance/           # Internal TS 7.1.2 conformance driver (`jam_ts_conformance`)
 ├── runtime/                      # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
 │   ├── aot_abi.h / .c            # Shared ABI between worker .so, bump arenas, _Static_assert layout locks
 │   ├── os_shim.h / .c            # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
@@ -122,26 +127,21 @@ jam/
 
 ---
 
-## 3. The `tsb` Semantic API Seam
+## 3. Built-In TypeScript Frontend (`packages/ts`, `jam_ts`)
 
-Currently, `tsb`'s AST, binder, and checker types are private (`priv`). Rather than duplicating parsing or serializing JSON across processes, `tsb` will expose a **read-only public Semantic API** that `jam` imports directly in Blood.
+Rather than depending on an external full TypeScript type checker, Jam owns a pure, zero-capability (`caps: []`) TypeScript frontend directly in the workspace (`packages/ts`) verified against the pinned TypeScript 7.1.2 upstream conformance suites (`make ts-upstream`):
 
-### Required Public Surface from `tsb`
-1. **Syntax (`src/syntax/ast.blood`, `operators.blood`, `parser.blood`):**
-   - `pub struct Span`, `pub enum Syntax`, `pub enum Operator`, `pub struct Node`, `pub struct Parsed`.
-   - Read-only helpers for source slicing (`spelling(text, node)`) and comment spans.
-2. **Bindings (`src/binder.blood`, `binder/symbols.blood`):**
-   - `pub struct Bindings`, `pub struct Symbol`, `pub struct Scope`, `pub struct Reference`, `pub struct Site`.
-   - Symbol flags constants (`VAR`, `BLOCK_VAR`, `FUNCTION`, `CLASS`, `ALIAS`, etc.) and lookup helpers (`symbol_of_reference`, `scope_of_node`, `declarations_of_symbol`).
-3. **Program & Module Graph (`src/program.blood`, `program/resolution.blood`):**
-   - Read-only inspection of loaded `SourceFile`s, normalized paths, resolved `ModuleRequest` edges, and cross-file symbol links.
-4. **Type Queries (`src/checker.blood`, `checker/model.blood`):**
-   - A `pub struct SemanticProgram` returned by a new `check_program_semantic(mut program, options)` entry point that retains:
-     - The shared `Type` arena (`pub enum Form`, `pub struct Type`, `pub struct Field`, intrinsic constants `NUMBER`, `STRING`, `BOOLEAN`, `NULL`, `UNDEFINED`, `ANY`, `UNKNOWN`, `NEVER`, `VOID`).
-     - A per-file **resolved expression-type map** keyed by `(file_id, byte_offset)` recording both declared and **flow-narrowed** types (e.g., `x` narrowed to `number` inside `if (typeof x === "number")`).
-     - Resolved call targets / overload selections and constructor/heritage metadata.
-
-Keeping this seam strictly read-only preserves `tsb`'s existing conformance guarantees and zero-mutation AST architecture.
+### Core Capabilities in `jam_ts`
+1. **Scanner, Flat AST Parser & Diagnostics (`packages/ts/src/syntax/`, `diagnostics.blood`):**
+   - SIMD-accelerated lexer, full TS/TSX/JS/JSX parser producing compact `SyntaxTree` + `NodeId(u32)` handles (`Span`, `Syntax`, `Operator`, `Parsed`, `node_spelling`), and O(log N) `LineIndex` / `position_at`.
+   - 100% parity on the upstream TypeScript 7.1.2 scanner and syntax corpus.
+2. **Lexical Binder (`packages/ts/src/binder/`):**
+   - File-local scopes, symbols, declaration sites, and lexical reference resolution (`Bindings`, `Symbol`, `Scope`, `Reference`, `Site`, `scope_locals`, `symbol_declarations`, `reference_at`).
+   - 100% parity on the upstream TypeScript 7.1.2 binder corpus.
+3. **Modern ESNext TS/JSX Transpiler & Source Map v3 (`packages/ts/src/emit/`):**
+   - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encode/decode.
+4. **Jam-Local `IrType` Inference & Narrowing (`src/analysis/types.blood`):**
+   - Lightweight `infer_worker_types(source, tree, root, bindings) -> WorkerTypes` pass computing `IrType`s and `typeof` control-flow narrowing tailored directly to Jam's AOT lowering, without carrying a full TypeScript type checker.
 
 ---
 
@@ -150,20 +150,20 @@ Keeping this seam strictly read-only preserves `tsb`'s existing conformance guar
 ### Untrusted Build Security
 Because both `npm` and compilers (`opt`/`llc`/`clang`) are high-value attack surfaces:
 1. **Dependency fetch:** Runs in an isolated fetcher with `--ignore-scripts` (no `postinstall` execution).
-2. **Ephemeral build sandbox:** `tsb`, the Jam bundler/analyzer, and LLVM (`opt`/`llc`/`clang`) execute inside a fresh, **network-less** sandboxed container/process with strict caps on wall time, CPU time, RAM, temporary disk, and output `.so` size.
+2. **Ephemeral build sandbox:** `jam_ts`, the Jam bundler/analyzer, and LLVM (`opt`/`llc`/`clang`) execute inside a fresh, **network-less** sandboxed container/process with strict caps on wall time, CPU time, RAM, temporary disk, and output `.so` size.
 3. **Artifact verification:** Before an emitted `.so` (Linux ELF) or `.dylib` (macOS Mach-O) is published to the artifact store, the verifier validates:
    - Only expected `jam_*` runtime symbols are imported (no direct `libc` `open`/`socket`/`execve`/`syscall` imports).
    - Valid section layout (no writable+executable `WX` segments, valid `.jam_frames` metadata table, bounded binary size).
    - Standard exported worker entrypoint symbols (`jam_worker_descriptor`).
 
 ### Whole-Program Bundling & Fixpoint Analysis
-1. **Runtime resolution:** Extends `tsb`'s resolution for bundler runtime semantics—walking `node_modules` JS/CJS/ESM (`exports` conditions `"worker"`, `"browser"`, `"import"`, `"require"`, `"default"`, plus legacy `module`/`main`/`browser`), `require(...)` calls inside expressions, dynamic `import()`, and JSON modules.
+1. **Runtime resolution:** Walks `node_modules` JS/CJS/ESM (`exports` conditions `"worker"`, `"browser"`, `"import"`, `"require"`, `"default"`, plus legacy `module`/`main`/`browser`), `require(...)` calls inside expressions, dynamic `import()`, and JSON modules using `jam_ts` AST spans.
 2. **Module linking & DCE:** Links reachable modules into a whole-program graph, performs `define` constant folding and dead-code elimination, and classifies each module/function as:
    - **AOT-eligible (LLVM IR):** Typed TS and analyzable ESM functions.
    - **QuickJS-NG bytecode fallback:** Functions using `eval`, `with`, unanalyzable `arguments` mutations, or untyped legacy CJS wrappers that benefit little from AOT.
 3. **Whole-program fixpoint passes:**
    - **Closed-world shape & devirtualization:** Identifies classes/object literals with fixed field sets and call sites with a single known target function, assigning fixed byte offsets and direct LLVM call targets.
-   - **Closure capture analysis:** Uses `tsb`'s `Bindings` to mark variables captured by inner functions so they are allocated in shared capture cells rather than plain stack slots.
+   - **Closure capture analysis:** Uses `jam_ts.Bindings` to mark variables captured by inner functions so they are allocated in shared capture cells rather than plain stack slots.
    - **Conservative static escape analysis:** Marks every allocation site as either `NoEscape` (provably confined to the current request lifetime) or `MayEscape` (stored in module globals, cross-request closures, or passed into untyped QuickJS objects).
 
 ---
@@ -172,7 +172,7 @@ Because both `npm` and compilers (`opt`/`llc`/`clang`) are high-value attack sur
 
 ### Compilation Pipeline
 ```text
-tsb SemanticProgram (AST + Bindings + Narrowed Types)
+jam_ts SyntaxTree + Bindings + WorkerTypes (Narrowed IrTypes)
   ──▶ Jam SSA IR (desugared control flow, explicit guards, capture cells, escape tags)
   ──▶ Async Lowering (async/await -> explicit state-machine structs + resume fns)
   ──▶ Direct LLVM IR (.ll) Emitter (written in Blood)
@@ -221,7 +221,7 @@ Native LLVM loops bypass QuickJS's bytecode interrupt checks, so Jam enforces **
 
 ### Static Stack-Trace Frame Table
 To produce accurate TypeScript stack traces without DWARF bloat or runtime overhead on the happy path:
-- Each compiled `.so` embeds a compact read-only `.jam_frames` section mapping integer `frame_id`s to `(file_idx, line, col, fn_name)` (derived from `tsb`'s `Span`s).
+- Each compiled `.so` embeds a compact read-only `.jam_frames` section mapping integer `frame_id`s to `(file_idx, line, col, fn_name)` (derived from `jam_ts` `Span`s and `LineIndex`).
 - AOT functions push/pop a tiny integer `frame_id` on a thread-local shadow stack *only* across calls that can throw (elided completely for leaf/non-throwing math functions).
 - On exception creation, the runtime walks the AOT shadow stack and merges it with QuickJS-NG's JS stack frames into a single standard `Error.stack` string.
 
@@ -320,7 +320,7 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 
 ### Milestone 0 — Architecture Spec & End-to-End Vertical Slice *(Current)*
 Validate the core thesis early with real numbers before building every feature:
-1. Expose the minimal read-only Semantic API in `~/Projects/tsb` (AST, `Bindings`, `Program`, expression types).
+1. Integrate the native TypeScript frontend (`packages/ts`, `jam_ts`) and local `IrType` narrowing pass (`src/analysis/types.blood`).
 2. Scaffold `~/Projects/jam` with Blood package manifest + minimal C glue (`qjs_adapter`, `aot_abi`, Linux/macOS zygote).
 3. Implement a minimal LLVM IR emitter covering typed arithmetic, strings, `async fetch(req)` state-machine lowering, per-request bump arena, and `.so`/`.dylib` linking.
 4. Build the zygote fork-server + Unix `socketpair` binary IPC host proxy serving HTTP requests.

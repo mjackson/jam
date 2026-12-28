@@ -1,0 +1,746 @@
+namespace jam_ts
+
+// Source spans keep repeated uses of a name from allocating separate strings.
+@derive(Copy)
+pub struct Reference {
+    pub span: SmallSpan
+    pub scope: u32
+    pub meaning: u32
+    pub symbol: u32 = 0
+}
+
+@derive(Copy)
+pub struct BindOptions {
+    pub javascript: bool = false
+    pub ambient: bool = false
+}
+
+pub fn bind_file(text: str, file: Parsed, options: BindOptions = BindOptions {}) -> Bindings {
+    bind_with_comments(text, file.tree, file.root, options.javascript, options.ambient, !file.errors.is_empty(), file.comments.view_of())
+}
+
+priv fn bind(text: str, tree: SyntaxTree, root: NodeId, javascript: bool = false, ambient: bool = false,
+    recovering: bool = false) -> Bindings {
+    let empty: Vec<Span> = []
+    bind_with_comments(text, tree, root, javascript, ambient, recovering, empty.view_of())
+}
+
+priv fn bind_with_comments(text: str, tree: SyntaxTree, root: NodeId, javascript: bool, ambient: bool,
+    recovering: bool, comments: [Span]) -> Bindings {
+    let b = Bindings { javascript, module_file: binder_module_source(text, tree, root) }
+    let module_flags: u8 = if ambient && !has_child(tree, root, .ExportDeclaration) && !has_child(tree, root, .ExportAssignment) {
+        SCOPE_IMPLICIT_EXPORTS
+    } else { 0 }
+    let rd = node_data(tree, root)
+    b.scopes.push(Scope { owner: ScopeSite { kind: rd.kind, span: SmallSpan { start: rd.span_start, end: rd.span_end } }, parent: 0, tables: 0, function_scope: 0, ambient, module_flags })
+    b.symbols.push(Symbol { name: "", flags: 0, first: [site(tree, root, root)] })
+    bind_node(mut b, text, tree, root, Context { recovering })
+    if b.javascript {
+        bind_deferred_js_typedefs(mut b, text, tree, root, Context { recovering })
+        declare_commonjs_locals(mut b)
+    }
+    promote_exports(mut b)
+    bind_writes(mut b)
+    bind_jsdoc_link_references(mut b, text, comments)
+    // Resolution follows collection so it can see declarations later in the file.
+    for i in 0..b.references.len() {
+        let r = b.references[i]
+        let target = resolve_reference(b, text, r, r.meaning.to_u64())
+        b.references[i].symbol = target.to_u32()
+    }
+    for field in std.mem.take(mut b.fields) { find_constructor_conflicts(mut b, text, field) }
+    b
+}
+
+priv fn scope_containing_pos(b: Bindings, pos: u64) -> u64 {
+    let best: u64 = 0
+    let best_len: u64 = ~0u64
+    for i in 1..b.scopes.len() {
+        let sp = b.scopes[i].owner.span
+        let s = sp.start.to_u64()
+        let e = sp.end.to_u64()
+        if s <= pos && pos < e && (e - s) <= best_len {
+            best = i
+            best_len = e - s
+        }
+    }
+    best
+}
+
+priv fn bind_jsdoc_link_references(mut b: Bindings, text: str, comments: [Span]) {
+    if comments.is_empty() || !text.contains("{@link") { return }
+    for sp in comments {
+        if !is_jsdoc(text, sp) || sp.end < sp.start + 5 { continue }
+        let end = sp.end - 2
+        let pos = sp.start + 3
+        while pos + 6 < end {
+            if text.byte(pos) == '{' && text.byte(pos + 1) == '@' && text[pos + 2..std.num.min(pos + 6, end)] == "link" {
+                let after = pos + 6
+                if after + 4 <= end && text[after..after + 4] == "code" { after += 4 }
+                else if after + 5 <= end && text[after..after + 5] == "plain" { after += 5 }
+                if after < end && (text.byte(after) is ' ' | '\t' | '\n' | '\r') {
+                    let cur = after
+                    while cur < end && (text.byte(cur) is ' ' | '\t' | '\n' | '\r' | '*') { cur += 1 }
+                    let close = cur
+                    while close < end && text.byte(close) != '}' { close += 1 }
+                    if cur < close && !text[cur..close].starts_with("http://") && !text[cur..close].starts_with("https://") {
+                        let d = std.text.decode_char(text, cur)
+                        if name_char(d.c, true) {
+                            let id_end = cur + d.len
+                            while id_end < close {
+                                let d2 = std.text.decode_char(text, id_end)
+                                if !name_char(d2.c, false) { break }
+                                id_end += d2.len
+                            }
+                            let scope = scope_containing_pos(b, cur)
+                            b.references.push(Reference {
+                                span: SmallSpan { start: cur.to_u32(), end: id_end.to_u32() },
+                                scope: scope.to_u32(),
+                                meaning: (VALUES | TYPES | NAMESPACE).to_u32(),
+                            })
+                        }
+                    }
+                    pos = close + 1
+                    continue
+                }
+            }
+            pos += 1
+        }
+    }
+}
+
+priv fn is_entity_name_expression(tree: SyntaxTree, n: NodeId) -> bool {
+    let kind = node_kind(tree, n)
+    if kind == .Identifier { return true }
+    if kind == .PropertyAccessExpression && node_child_count(tree, n) == 2 && node_kind(tree, node_child(tree, n, 1)) == .Identifier {
+        return is_entity_name_expression(tree, node_first_child(tree, n))
+    }
+    false
+}
+
+priv fn function_like(kind: Syntax) -> bool {
+    kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .MethodSignature | .Constructor | .GetAccessor | .SetAccessor | .CallSignature |
+        .ConstructSignature | .IndexSignature | .FunctionType | .ConstructorType
+}
+
+@inline
+priv fn is_assignment(k: Syntax) -> bool {
+    k is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken | .AmpersandEqualsToken |
+        .BarEqualsToken | .CaretEqualsToken | .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken | .AmpersandAmpersandEqualsToken |
+        .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+priv fn check_statement(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    let nd = node_data(tree, n)
+    if nd.kind == .WithStatement {
+        let ns = nd.start.to_u64()
+        bind_error(mut b, Span { start: ns, end: ns + 4 }, 1101, "'with' statements are not allowed in strict mode.")
+    }
+    if nd.kind == .DeleteExpression && node_kind(tree, node_first_child(tree, n)) == .Identifier {
+        let arg = node_first_child(tree, n)
+        bind_error(mut b, to_span(site(tree, arg, arg).name), 1102, "'delete' cannot be called on an identifier in strict mode.")
+    }
+    if nd.kind == .LabeledStatement {
+        let body = node_child(tree, n, 1)
+        let bk = node_kind(tree, body)
+        let disallowed = bk is .VariableStatement | .FunctionDeclaration | .ClassDeclaration |
+            .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration |
+            .EnumDeclaration | .ModuleDeclaration | .ImportDeclaration | .JSImportDeclaration |
+            .ImportEqualsDeclaration | .ExportDeclaration | .ExportAssignment |
+            .NamespaceExportDeclaration
+        if disallowed {
+            let label = node_first_child(tree, n)
+            bind_error(mut b, to_span(site(tree, label, label).name), 1344, "A label is not allowed here.")
+        }
+    }
+    if nd.kind is .PrefixUnaryExpression | .PostfixUnaryExpression && (nd.operator == .Increment || nd.operator == .Decrement) {
+        let operand = node_first_child(tree, n)
+        assignment_target(mut b, tree, operand)
+        if node_kind(tree, operand) == .Identifier { check_eval_or_arguments(mut b, ctx, spelling(text, tree, operand), to_span(site(tree, operand, operand).name)) }
+    }
+}
+
+// Record assignment targets before any body is checked. A saved guard
+// cannot narrow a mutable parameter even if the first write comes later.
+priv fn assignment_target(mut b: Bindings, tree: SyntaxTree, n: NodeId) {
+    let nd = node_data(tree, n)
+    if nd.kind == .Identifier { b.assignments.push(nd.start); return }
+    if nd.child_len == 0u32 { return }
+    if nd.kind is .ArrayLiteralExpression | .ObjectLiteralExpression {
+        for part in node_children(tree, n) { assignment_target(mut b, tree, part) }
+    } else if nd.kind == .PropertyAssignment {
+        assignment_target(mut b, tree, node_last_child(tree, n))
+    } else if nd.kind is .ShorthandPropertyAssignment | .ParenthesizedExpression | .SpreadAssignment | .SpreadElement {
+        assignment_target(mut b, tree, node_first_child(tree, n))
+    }
+}
+
+// JSDoc modifiers precede `lhs`, and JSDoc `@type` inserts a type child before the operator.
+@inline
+priv fn binary_lhs_index(tree: SyntaxTree, n: NodeId) -> u64 {
+    let len = node_child_count(tree, n)
+    if len <= 3 { return 0 }
+    let i: u64 = 0
+    while i + 3 <= len && is_modifier(node_kind(tree, node_child(tree, n, i))) { i += 1 }
+    i
+}
+
+@inline
+priv fn binary_op_index(tree: SyntaxTree, n: NodeId) -> u64 {
+    let len = node_child_count(tree, n)
+    if len >= 2 { len - 2 } else { 1 }
+}
+
+priv fn check_assignment(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    let lhs_idx = binary_lhs_index(tree, n)
+    let lhs = node_child(tree, n, lhs_idx)
+    assignment_target(mut b, tree, lhs)
+    if node_kind(tree, lhs) == .Identifier { validate_name(mut b, text, to_span(site(tree, lhs, lhs).name), ctx, true) }
+    let op_idx = binary_op_index(tree, n)
+    if node_kind(tree, node_child(tree, n, op_idx)) == .EqualsToken {
+        let rhs = node_child(tree, n, op_idx + 1)
+        let has_doc_type = op_idx == lhs_idx + 2
+        let rhs_scope: u64 = if b.javascript && is_expando_initializer(tree, true, has_doc_type, rhs) { b.scopes.len() } else { 0 }
+        if b.javascript {
+            let (handled, sym) = commonjs_assignment(mut b, text, tree, n)
+            if handled {
+                if rhs_scope != 0 { record_expando_initializer(mut b, sym, rhs_scope) }
+                return
+            }
+        }
+        property_write(mut b, text, tree, n, ctx, rhs_scope)
+    }
+}
+
+@inline
+priv fn bind_binary_rhs(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    let lhs_idx = binary_lhs_index(tree, n)
+    let op_idx = binary_op_index(tree, n)
+    if op_idx == lhs_idx + 2 {
+        let type_ctx = ctx
+        type_ctx.meaning = TYPES
+        bind_node(mut b, text, tree, node_child(tree, n, lhs_idx + 1), type_ctx)
+    }
+    if is_assignment(node_kind(tree, node_child(tree, n, op_idx))) { check_assignment(mut b, text, tree, n, ctx) }
+    bind_node(mut b, text, tree, node_child(tree, n, op_idx + 1), ctx)
+}
+
+priv fn bind_binary(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    // Keep simple binary expressions off the heap.
+    let first_lhs = node_child(tree, n, binary_lhs_index(tree, n))
+    if node_kind(tree, first_lhs) != .BinaryExpression {
+        bind_node(mut b, text, tree, first_lhs, ctx)
+        bind_binary_rhs(mut b, text, tree, n, ctx)
+        return
+    }
+    // Walk the left spine iteratively. A flat concatenation may contain
+    // thousands of terms without any nested source-level scopes.
+    let stack: Vec<NodeId> = []
+    let current = n
+    while node_kind(tree, current) == .BinaryExpression {
+        stack.push(current)
+        current = node_child(tree, current, binary_lhs_index(tree, current))
+    }
+    bind_node(mut b, text, tree, current, ctx)
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        bind_binary_rhs(mut b, text, tree, stack[i], ctx)
+    }
+}
+
+priv fn check_namespace_export(mut b: Bindings, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    let span = to_span(site(tree, n, n).name)
+    if node_child_count(tree, n) > 0 && is_modifier(node_kind(tree, node_first_child(tree, n))) {
+        bind_error(mut b, span, 1184, "Modifiers cannot appear here.")
+    }
+    if ctx.scope != 0 {
+        bind_error(mut b, span, 1316, "Global module exports may only appear at top level.")
+    } else if !b.module_file {
+        bind_error(mut b, span, 1314, "Global module exports may only appear in module files.")
+    } else if !b.scopes[0].ambient {
+        bind_error(mut b, span, 1315, "Global module exports may only appear in declaration files.")
+    }
+}
+
+priv fn bind_conditional_type(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    // Only the true arm sees bindings introduced by the extends pattern.
+    // Keep ordinary names in the pattern in their enclosing scope.
+    let local = open_scope(mut b, ctx.scope, tree, n, 0, false)
+    bind_node(mut b, text, tree, node_first_child(tree, n), ctx)
+    let previous = b.infer_scope
+    b.infer_scope = local
+    bind_node(mut b, text, tree, node_child(tree, n, 1), ctx)
+    b.infer_scope = previous
+    let yes = ctx
+    yes.scope = local
+    bind_node(mut b, text, tree, node_child(tree, n, 2), yes)
+    bind_node(mut b, text, tree, node_child(tree, n, 3), ctx)
+}
+
+priv fn bind_infer_type(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    let parameter = node_first_child(tree, n)
+    let symbol: u64 = 0
+    if b.infer_scope != 0 {
+        let owner = ctx
+        owner.scope = b.infer_scope
+        symbol = declare_node(mut b, text, tree, parameter, owner)
+    } else {
+        let idx = name_index(tree, parameter)
+        if idx < node_child_count(tree, parameter) {
+            let id = node_child(tree, parameter, idx)
+            if node_kind(tree, id) == .Identifier {
+                let decl = site(tree, parameter, id)
+                let name = spelling(text, tree, id)
+                if !b.scopes[ctx.scope].ambient {
+                    check_reserved(mut b, ctx, name, to_span(decl.name))
+                }
+                symbol = b.symbols.len()
+                b.symbols.push(Symbol { name: move name, flags: TYPE_PARAM.to_u32(), first: [decl] })
+            }
+        }
+    }
+    if node_child_count(tree, parameter) > 1 {
+        // Self references must remain visible to circularity checks.
+        let constraint_ctx = ctx
+        constraint_ctx.scope = open_scope(mut b, ctx.scope, tree, n, 0, false)
+        b.scopes[constraint_ctx.scope].self_symbol = symbol.to_u32()
+        bind_node(mut b, text, tree, node_child(tree, parameter, 1), constraint_ctx)
+    }
+}
+
+priv fn bind_node(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, context: Context) {
+    let ctx = context
+    let nd = node_data(tree, n)
+    if nd.kind == .Identifier {
+        if nd.start < nd.span_end && ctx.meaning != 0 {
+            let span = Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() }
+            validate_name(mut b, text, span, ctx, false)
+            b.references.push(Reference { span: SmallSpan { start: nd.start, end: nd.span_end }, scope: ctx.scope.to_u32(), meaning: ctx.meaning.to_u32() })
+        }
+        return
+    }
+    if nd.kind == .BinaryExpression {
+        bind_binary(mut b, text, tree, n, ctx)
+        return
+    }
+    if nd.child_len == 0u32 && nd.kind is .NumericLiteral | .StringLiteral | .BigIntLiteral |
+        .TrueKeyword | .FalseKeyword | .NumberKeyword | .StringKeyword | .BooleanKeyword |
+        .NullKeyword | .ThisKeyword | .ExportKeyword | .EndOfFile { return }
+    if nd.kind is .ExpressionStatement | .ParenthesizedExpression | .ReturnStatement | .ThrowStatement |
+        .NonNullExpression | .ConditionalExpression | .ArrayLiteralExpression | .SpreadElement {
+        for expr in node_children(tree, n) { bind_node(mut b, text, tree, expr, ctx) }
+        return
+    }
+    if nd.kind == .NamespaceExportDeclaration {
+        check_namespace_export(mut b, tree, n, ctx)
+        return
+    }
+    if nd.kind is .ForOfStatement | .ForInStatement {
+        let offset: u64 = if has_child(tree, n, .AwaitKeyword) { 1 } else { 0 }
+        if nd.child_len.to_u64() > offset { assignment_target(mut b, tree, node_child(tree, n, offset)) }
+    }
+    if nd.kind == .VariableStatement {
+        ctx.exported = has_child(tree, n, .ExportKeyword)
+        for child in node_children(tree, n) { bind_node(mut b, text, tree, child, ctx) }
+        return
+    }
+    if nd.kind == .VariableDeclarationList {
+        ctx.variable = if nd.operator == .Var { VAR } else { BLOCK_VAR }
+        ctx.const_var = nd.operator == .Const
+        for decl in node_children(tree, n) { bind_node(mut b, text, tree, decl, ctx) }
+        return
+    }
+    if nd.kind == .CallExpression {
+        if (nd.child_len == 2u32 || nd.child_len == 3u32) && node_kind(tree, node_first_child(tree, n)) == .ImportKeyword &&
+            node_kind(tree, node_child(tree, n, 1)) == .StringLiteral {
+            b.type_imports.push((to_span(site(tree, n, node_child(tree, n, 1)).name), .Some(false)))
+        } else if b.javascript {
+            object_define_property_write(mut b, text, tree, n, ctx)
+            if !b.commonjs_file && is_require_call(text, tree, n, false) {
+                let _ = mark_commonjs_module(mut b)
+            }
+        }
+    }
+    if nd.kind == .ImportType && nd.child_len > 0u32 {
+        let arg = node_first_child(tree, n)
+        if node_kind(tree, arg) == .LiteralType && node_has_children(tree, arg) && node_kind(tree, node_first_child(tree, arg)) == .StringLiteral {
+            b.type_imports.push((to_span(site(tree, arg, node_first_child(tree, arg)).name), resolution_mode(text, tree, n)))
+        }
+        ctx.meaning = TYPES
+        for part in node_children(tree, n) {
+            if !(node_kind(tree, part) is .Identifier | .QualifiedName) { bind_node(mut b, text, tree, part, ctx) }
+        }
+        return
+    }
+    if nd.kind == .ConditionalType && nd.child_len == 4u32 {
+        bind_conditional_type(mut b, text, tree, n, ctx)
+        return
+    }
+    if nd.kind == .InferType {
+        if nd.child_len > 0u32 { bind_infer_type(mut b, text, tree, n, ctx) }
+        return
+    }
+    if nd.kind == .TypeReference {
+        ctx.meaning = TYPES
+        for t in node_children(tree, n) { bind_node(mut b, text, tree, t, ctx) }
+        return
+    }
+    bind_container(mut b, text, tree, n, ctx)
+}
+
+// An expression name is visible to its body but absent from both the
+// enclosing table and the parameter table.
+priv fn bind_expression_name(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context, outer_async: bool) {
+    let i = name_index(tree, n)
+    if i >= node_child_count(tree, n) || node_kind(tree, node_child(tree, n, i)) != .Identifier { return }
+    let id = node_child(tree, n, i)
+    let name = spelling(text, tree, id)
+    let name_ctx = ctx
+    let kind = node_kind(tree, n)
+    name_ctx.in_class = kind == .ClassExpression || ctx.in_class
+    name_ctx.async_fn = outer_async || has_child(tree, n, .AsyncKeyword)
+    check_binding(mut b, name_ctx, name, to_span(site(tree, id, id).name))
+    let flags = if kind == .ClassExpression { CLASS } else { FUNCTION }
+    b.scopes[ctx.scope].self_symbol = b.symbols.len().to_u32()
+    b.symbols.push(Symbol { name: move name, flags: flags.to_u32(), first: [site(tree, n, id)], contents: ctx.scope.to_u32() })
+}
+
+priv fn should_skip_child(text: str, tree: SyntaxTree, n: NodeId, i: u64, child: NodeId, named: bool, idx: u64) -> bool {
+    let nk = node_kind(tree, n)
+    let ck = node_kind(tree, child)
+    if named && i == idx && name_syntax(tree, child) && ck != .ComputedPropertyName &&
+        nk != .ShorthandPropertyAssignment { return true }
+    if nk == .BindingElement && i < idx && ck == .Identifier { return true }
+    if (nk is .JsxAttribute | .ImportAttribute && i == 0) ||
+        nk == .JsxNamespacedName { return true }
+    if nk is .JsxSelfClosingElement | .JsxOpeningElement | .JsxClosingElement && i == 0 &&
+        ck == .Identifier && jsx_intrinsic(text, tree, child) { return true }
+    if nk is .PropertyAccessExpression | .QualifiedName && i != 0 { return true }
+    if nk == .LabeledStatement && i == 0 { return true }
+    nk is .BreakStatement | .ContinueStatement | .ImportSpecifier | .ExportSpecifier
+}
+
+priv fn child_context(tree: SyntaxTree, n: NodeId, ctx: Context, binding_node: bool, i: u64, idx: u64) -> Context {
+    let nd = node_data(tree, n)
+    let next = ctx
+    if nd.kind == .HeritageClause && nd.operator == .Implements { next.meaning = TYPES }
+    if nd.kind == .TypePredicate { next.meaning = TYPES }
+    if nd.kind == .TypeQuery { next.meaning = VALUES }
+    if nd.kind == .QualifiedName && ctx.meaning != VALUES { next.meaning = NAMESPACE | MODULE | ENUM | CONST_ENUM }
+    if nd.kind == .ComputedPropertyName { next.meaning = VALUES }
+    if binding_node && i != idx {
+        next.variable = 0
+        next.const_var = false
+        next.parameter = false
+        next.require_flags = 0
+        next.exported = false
+    }
+    next
+}
+
+@inline(never)
+priv fn bind_container(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, context: Context) {
+    let ctx = context
+    let nd = node_data(tree, n)
+    if nd.kind is .WithStatement | .DeleteExpression | .LabeledStatement |
+        .PrefixUnaryExpression | .PostfixUnaryExpression { check_statement(mut b, text, tree, n, ctx) }
+    let binding_node = nd.kind is .VariableDeclaration | .BindingElement | .Parameter
+    let deferred_typedef = b.javascript && nd.kind == .JSTypeAliasDeclaration && ctx.scope == 0
+    let symbol = if binding_node || deferred_typedef { 0 } else { declare_node(mut b, text, tree, n, ctx) }
+    let fn_like = function_like(nd.kind) || nd.kind == .ClassStaticBlockDeclaration
+    let container = nd.kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration |
+        .ModuleDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .JsxAttributes | .TypeLiteral | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .ConditionalType
+    let lexical = nd.kind is .Block | .CaseBlock | .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement
+    if fn_like || container || lexical {
+        ctx.scope = open_scope(mut b, ctx.scope, tree, n, symbol, fn_like || nd.kind == .ModuleDeclaration)
+    }
+    if nd.kind is .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor |
+        .ClassStaticBlockDeclaration | .FunctionDeclaration | .FunctionExpression ||
+        (nd.kind == .PropertyDeclaration && nd.operator == .Equals) {
+        ctx.this_container = ThisContainer {
+            kind: nd.kind,
+            parent_scope: context.scope.to_u32(),
+            is_static: nd.kind == .ClassStaticBlockDeclaration || has_child(tree, n, .StaticKeyword),
+        }
+    }
+    if nd.kind is .FunctionExpression | .ClassExpression {
+        bind_expression_name(mut b, text, tree, n, ctx, context.async_fn)
+    }
+    if fn_like {
+        ctx.in_function = true
+        ctx.async_fn = has_child(tree, n, .AsyncKeyword) || nd.kind == .ClassStaticBlockDeclaration
+        if nd.kind is .FunctionType | .ConstructorType {
+            let key = if nd.kind == .FunctionType { "@call" } else { "@new" }
+            declare_symbol(mut b, ctx.scope, .Member, move key, SIGNATURE, site(tree, n, n))
+            ctx.meaning = TYPES
+        }
+    }
+    if nd.kind is .ClassDeclaration | .ClassExpression {
+        ctx.in_class = true
+        let table = b.scopes[ctx.scope].tables.to_u64()
+        let proto_site = site(tree, n, n)
+        let existing = find_name(b, scope_exports(b, b.scopes[table]), "prototype")
+        let proto_id = b.symbols.len()
+        b.symbols.push(Symbol { name: "prototype", flags: (PROPERTY | PROTOTYPE).to_u32(), first: [proto_site] })
+        if existing != 0 {
+            let decls = declarations(b, b.symbols[existing])
+            if !decls.is_empty() {
+                let first_decl = decls[0]
+                bind_error(mut b, to_span(first_decl.name), 2300, "Duplicate identifier 'prototype'.")
+            }
+            replace_symbol(mut b, table, .Export, existing, proto_id)
+        } else {
+            insert_symbol(mut b, table, .Export, proto_id)
+        }
+        ctx.meaning = VALUES
+    }
+    if nd.kind == .ExportAssignment && nd.child_len > 0u32 {
+        let container_scope = b.scopes[ctx.scope].function_scope.to_u64()
+        if container_has_symbol(b, container_scope) {
+            let expr = node_last_child(tree, n)
+            let ek = node_kind(tree, expr)
+            let flags = if is_entity_name_expression(tree, expr) ||
+                (nd.operator == .ExportEquals && ek == .ClassExpression) { ALIAS } else { PROPERTY }
+            let table = b.scopes[container_scope].tables.to_u64()
+            let decl = if ek == .Identifier { site(tree, n, expr) } else { site(tree, n, n) }
+            declare_symbol_with_excludes(mut b, table, .Export, operator_text(nd.operator), flags, decl, ~0u64)
+        }
+        ctx.meaning = VALUES
+    }
+    if nd.kind == .ExportDeclaration && !has_child(tree, n, .NamedExports) && !has_child(tree, n, .NamespaceExport) {
+        let container_scope = b.scopes[ctx.scope].function_scope.to_u64()
+        if container_has_symbol(b, container_scope) {
+            let table = b.scopes[container_scope].tables.to_u64()
+            declare_symbol(mut b, table, .Export, "@export", EXPORT_STAR, site(tree, n, n))
+        }
+        ctx.meaning = VALUES
+    }
+    if b.javascript && nd.kind == .VariableDeclaration && require_binding(text, tree, n, ctx.exported) {
+        ctx.require_flags = ctx.variable
+        ctx.variable = ALIAS
+    }
+    if nd.kind == .BindingElement && ctx.require_flags != 0 {
+        let i = name_index(tree, n)
+        if i < nd.child_len.to_u64() && node_kind(tree, node_child(tree, n, i)) is .ArrayBindingPattern | .ObjectBindingPattern {
+            ctx.variable = ctx.require_flags
+            ctx.require_flags = 0
+        }
+    }
+    if nd.kind == .Parameter {
+        ctx.variable = VAR
+        ctx.parameter = true
+    }
+    if nd.kind == .CatchClause { ctx.variable = BLOCK_VAR }
+    let binding_id = if binding_node { declare_binding(mut b, text, tree, n, ctx) } else { 0 }
+    let named = binding_node || symbol != 0 || deferred_typedef || nd.kind is .FunctionExpression | .ClassExpression
+    let idx = if named { name_index(tree, n) } else { 0 }
+    if nd.kind is .SourceFile | .Block | .ModuleBlock {
+        bind_statements(mut b, text, tree, n, ctx)
+        return
+    }
+    if nd.kind == .MetaProperty { return }
+    if nd.kind is .ClassDeclaration | .ClassExpression && has_child(tree, n, .Constructor) {
+        bind_class_with_constructor(mut b, text, tree, n, ctx, named, idx)
+        return
+    }
+    let child_len = nd.child_len.to_u64()
+    for i in 0..child_len {
+        let child = node_child(tree, n, i)
+        if should_skip_child(text, tree, n, i, child, named, idx) { continue }
+        let ck = node_kind(tree, child)
+        let next = child_context(tree, n, ctx, binding_node, i, idx)
+        // Computed names and decorators run outside the function they belong to.
+        if fn_like && ck is .ComputedPropertyName | .Decorator {
+            next = context
+            next.this_container = ctx.this_container
+            next.meaning = VALUES
+        }
+        if nd.kind == .Parameter && ck == .Decorator {
+            next.scope = b.scopes[ctx.scope].parent.to_u64()
+        }
+        if binding_id != 0 && nd.kind == .VariableDeclaration && nd.operator == .Equals &&
+            i + 1 == child_len && (ctx.const_var || b.javascript) &&
+            is_expando_initializer(tree, b.javascript, var_decl_has_type(tree, n, idx), child) {
+            record_expando_initializer(mut b, binding_id, b.scopes.len(), is_first_var_value_declaration(b, binding_id))
+        }
+        if fn_like && ck == .Block {
+            bind_statements(mut b, text, tree, child, next)
+        } else { bind_node(mut b, text, tree, child, next) }
+    }
+}
+
+// Keep the references of each instance field, to compare them with the names
+// declared in the constructor.
+priv fn bind_class_with_constructor(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context, named: bool, idx: u64) {
+    let constructor: u64 = 0
+    let fields: Vec<FieldReferences> = []
+    for i in 0..node_child_count(tree, n) {
+        let child = node_child(tree, n, i)
+        if should_skip_child(text, tree, n, i, child, named, idx) { continue }
+        let cd = node_data(tree, child)
+        if cd.kind == .Constructor && constructor == 0 && has_child(tree, child, .Block) { constructor = b.scopes.len() }
+        let first = b.references.len()
+        bind_node(mut b, text, tree, child, ctx)
+        if cd.kind == .PropertyDeclaration && !has_child(tree, child, .StaticKeyword) && b.references.len() > first {
+            let name = name_index(tree, child)
+            let annotation = SmallSpan { start: 0, end: 0 }
+            let start = cd.span_start
+            for j in 0..name {
+                let sub = node_child(tree, child, j)
+                if node_kind(tree, sub) == .Decorator { start = node_data(tree, sub).span_end }
+            }
+            for j in name + 1..cd.child_len.to_u64() {
+                let sub = node_child(tree, child, j)
+                let sd = node_data(tree, sub)
+                if annotation_node(sd.kind) { annotation = SmallSpan { start: sd.span_start, end: sd.span_end } }
+            }
+            fields.push(FieldReferences { span: SmallSpan { start, end: cd.span_end }, name: site(tree, child, node_child(tree, child, name)).name, annotation,
+                first: first.to_u32(), end: b.references.len().to_u32(), class_scope: ctx.scope.to_u32() })
+        }
+    }
+    if constructor == 0 { return }
+    for field in fields { b.fields.push(FieldReferences { constructor: constructor.to_u32(), ..field }) }
+}
+
+// Fields initialized in the constructor see its names, so a field can't refer to
+// an outer name which the constructor also declares.
+priv fn find_constructor_conflicts(mut b: Bindings, text: str, field: FieldReferences) {
+    for i in field.first.to_u64()..field.end.to_u64() {
+        let r = b.references[i]
+        // The field's own decorators are resolved outside the class body.
+        if r.span.start < field.span.start { continue }
+        let start = r.span.start.to_u64()
+        let raw = text[start..r.span.end.to_u64()]
+        let name = if raw.contains("\\") { identifier(text, start).0 } else { raw.clone() }
+        let local = find_name(b, b.scopes[field.constructor.to_u64()].locals, name)
+        if local == 0 || (b.symbols[local].flags.to_u64() & r.meaning.to_u64() & VALUES) == 0 { continue }
+        if r.symbol != 0 {
+            let declared = b.symbols[r.symbol.to_u64()].first[0].name.start
+            if declared >= field.span.start && declared < field.span.end { continue }
+        }
+        b.constructor_conflicts.insert(start, ConstructorConflict {
+            field: field.name,
+            annotation: r.span.start >= field.annotation.start && r.span.start < field.annotation.end,
+            member: names_member(b, r.scope.to_u64(), field.class_scope.to_u64(), name),
+        })
+    }
+}
+
+// Whether a member of the class could have been meant by an unresolved name.
+priv fn names_member(b: Bindings, scope: u64, class_scope: u64, name: str) -> bool {
+    let tables = b.scopes[b.scopes[class_scope].tables.to_u64()]
+    if find_name(b, scope_exports(b, tables), name) != 0 { return true }
+    if find_name(b, scope_members(b, tables), name) == 0 { return false }
+    let current = scope
+    while current != class_scope {
+        // Only arrow functions keep the receiver of the field.
+        let owner = b.scopes[current].owner.kind
+        if (function_like(owner) && owner != .ArrowFunction) || owner is .ClassDeclaration | .ClassExpression { return false }
+        current = b.scopes[current].parent.to_u64()
+    }
+    true
+}
+
+// Register function declarations first. This determines the surviving symbol
+// and overload order when a later function conflicts with an earlier variable.
+priv fn bind_statements(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context) {
+    let count = node_child_count(tree, n)
+    if node_kind(tree, n) == .SourceFile && b.scopes[0].ambient { b.ranges.reserve(count) }
+    let functions: u64 = 0
+    for stmt in node_children(tree, n) {
+        if node_kind(tree, stmt) == .FunctionDeclaration { functions += 1 }
+    }
+    if functions > 0 { bind_sequence(mut b, text, tree, n, ctx, true, functions) }
+    if functions < count {
+        bind_sequence(mut b, text, tree, n, ctx, false, count - functions)
+    }
+}
+
+// Measure the first few statements of large lists to avoid repeated growth
+// and copying. A poor estimate only affects capacity, never binding order.
+priv const SAMPLE_SIZE: u64 = 16
+
+priv fn bind_sequence(mut b: Bindings, text: str, tree: SyntaxTree, n: NodeId, ctx: Context, hoisted: bool, count: u64) {
+    let scopes = b.scopes.len()
+    let symbols = b.symbols.len()
+    let refs = b.references.len()
+    let assignments = b.assignments.len()
+    let locals = b.scopes[ctx.scope].locals.count.to_u64()
+    let table = b.scopes[ctx.scope].tables.to_u64()
+    let exports = scope_exports(b, b.scopes[table]).count.to_u64()
+    let seen: u64 = 0
+    let nd = node_data(tree, n)
+    let record_ranges = nd.kind == .SourceFile && b.scopes[0].ambient
+    let record_module_ranges = nd.kind == .ModuleBlock && b.scopes[0].ambient
+    for index in 0..nd.child_len.to_u64() {
+        let stmt = node_child(tree, n, index)
+        if (node_kind(tree, stmt) == .FunctionDeclaration) != hoisted { continue }
+        let first = b.references.len()
+        let sym_first = b.symbols.len()
+        bind_node(mut b, text, tree, stmt, ctx)
+        if record_ranges { b.ranges.push(DeclarationRange { index: index.to_u32(), first: first.to_u32(), end: b.references.len().to_u32(), sym_first: sym_first.to_u32(), sym_end: b.symbols.len().to_u32() }) }
+        else if record_module_ranges {
+            b.module_ranges.push(ModuleRange { block_start: nd.start, index: index.to_u32(), first: first.to_u32(), end: b.references.len().to_u32(), sym_first: sym_first.to_u32(), sym_end: b.symbols.len().to_u32() })
+        }
+        seen += 1
+        if seen == SAMPLE_SIZE && count > 2 * SAMPLE_SIZE {
+            let rest = count - seen
+            reserve_estimate(mut b.scopes, scopes, rest)
+            reserve_estimate(mut b.symbols, symbols, rest)
+            reserve_estimate(mut b.references, refs, rest)
+            reserve_estimate(mut b.assignments, assignments, rest)
+            reserve_names(b.scopes[ctx.scope].locals, mut b.indexes, locals, rest)
+            reserve_names(scope_exports(b, b.scopes[table]), mut b.indexes, exports, rest)
+        }
+    }
+}
+
+priv fn reserve_estimate<T>(mut list: Vec<T>, old: u64, remaining: u64) {
+    let growth = list.len() - old
+    if growth <= 1 { return }
+    // Cap speculation when an unusually dense prefix precedes a sparse tail.
+    // Allow a little headroom for variation across the rest of the list.
+    let per_sample = std.num.min(growth + (growth + 7) / 8, SAMPLE_SIZE * 8)
+    let estimate = per_sample * remaining / SAMPLE_SIZE
+    list.reserve(estimate)
+}
+
+priv fn reserve_names(names: Names, mut indexes: Vec<Map<str, u32>>, old: u64, remaining: u64) {
+    if names.count.to_u64() <= names.small.len() { return }
+    let size = names.count.to_u64() - old
+    let estimate = std.num.min(size, SAMPLE_SIZE * 4) * remaining / SAMPLE_SIZE
+    indexes[names.small[0].to_u64()].reserve(estimate)
+}
+
+@inline
+priv fn check_name(mut b: Bindings, ctx: Context, name: str, span: Span, assignment: bool) {
+    if assignment { check_eval_or_arguments(mut b, ctx, name, span) }
+    else { check_reserved(mut b, ctx, name, span) }
+}
+
+@inline
+priv fn validate_name(mut b: Bindings, text: str, span: Span, ctx: Context, assignment: bool) {
+    if span.end - span.start < 3 { return }
+    let raw = text[span.start..span.end]
+    if raw.len() >= 6 && raw.contains("\\") {
+        check_name(mut b, ctx, identifier(text, span.start).0, span, assignment)
+    } else {
+        check_name(mut b, ctx, raw, span, assignment)
+    }
+}
+
+@inline
+priv fn resolve_reference(b: Bindings, text: str, r: Reference, meaning: u64) -> u64 {
+    let start = r.span.start.to_u64()
+    let end = r.span.end.to_u64()
+    let raw = text[start..end]
+    if raw.len() >= 6 && raw.contains("\\") {
+        let cooked = identifier(text, start)
+        return resolve(b, r.scope.to_u64(), cooked.0, meaning)
+    }
+    resolve(b, r.scope.to_u64(), raw, meaning)
+}

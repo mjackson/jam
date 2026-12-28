@@ -1,0 +1,248 @@
+namespace jam_ts
+
+// Each declaration gets its own closure, even when several declarations
+// share an export table. A parameter distinct from every user binding
+// keeps exported variable accesses valid inside shadowing functions.
+priv struct NamespaceEmit {
+    receivers: Map<u64,str> = Map.new()
+    bodies: Map<u64,str> = Map.new()
+}
+
+priv const LOCAL_NAME_CONFLICT: u64 = VALUES | EXPORTED_VALUE | ALIAS
+
+priv fn scope_descends_from(b: Bindings, scope: u64, ancestor: u64) -> bool {
+    let cur = scope
+    while cur > ancestor { cur = b.scopes[cur].parent.to_u64() }
+    cur == ancestor
+}
+
+// Match TypeScript's isUniqueLocalName: a namespace can reuse its own name as
+// its IIFE parameter unless its scope or any descendant scope declares a value,
+// exported value, or alias local with that name.
+priv fn is_unique_local_name(b: Bindings, name: str, container_scope: u64) -> bool {
+    let end = b.scopes[container_scope].owner.span.end.to_u64()
+    for i in container_scope..b.scopes.len() {
+        if i > container_scope && !scope_descends_from(b, i, container_scope) {
+            if b.scopes[i].owner.span.start.to_u64() >= end { break }
+            continue
+        }
+        let id = find_name(b, b.scopes[i].locals, name)
+        if id != 0 && (b.symbols[id].flags.to_u64() & LOCAL_NAME_CONFLICT) != 0 { return false }
+    }
+    true
+}
+
+priv fn make_unique_namespace_name(name: str, source_ids: Set<str>, mut generated: Set<str>) -> str {
+    let base = if !name.is_empty() && name.byte(name.len() - 1) == '_' { name.clone() } else { "${name}_" }
+    let i: u64 = 1
+    loop {
+        let candidate = "$base$i"
+        if !source_ids.contains(candidate) && !generated.contains(candidate) {
+            generated.insert(candidate.clone())
+            return move candidate
+        }
+        i += 1
+    }
+}
+
+// Name every namespace and enum before the transforms run, so that text they move out
+// of place can refer to their members.
+priv fn namespace_receivers(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings,
+    preserve_enums: bool = true) -> Map<u64,str> {
+    let out: Map<u64,str> = Map.new()
+    for sym in b.symbols {
+        if (sym.flags.to_u64() & (ENUM | CONST_ENUM)) == 0 { continue }
+        for decl in declarations(b, sym) {
+            if decl.kind == .EnumDeclaration { out.insert(decl.span.start.to_u64(), source[decl.name.start.to_u64()..decl.name.end.to_u64()].clone()) }
+        }
+    }
+    let mod_scopes: Map<u64,u64> = Map.new()
+    for i in 0..b.scopes.len() {
+        if b.scopes[i].owner.kind == .ModuleDeclaration {
+            mod_scopes.insert(b.scopes[i].owner.span.start.to_u64(), i)
+        }
+    }
+    if mod_scopes.is_empty() { return move out }
+    let source_ids: Set<str> = Set.new()
+    let collected_ids = false
+    let pending: Vec<NodeId> = [root]
+    while !pending.is_empty() {
+        let n = pending.pop() ?? { break }
+        if node_kind(tree, n) == .ModuleDeclaration {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
+                let name = spelling(source, tree, node_child(tree, n, idx))
+                let sp_start = node_span_of(tree, n).start
+                let unique = if mod_scopes.lookup(sp_start) is .Some(scope_id) {
+                    is_unique_local_name(b, name, scope_id)
+                } else { true }
+                let receiver = if unique {
+                    move name
+                } else {
+                    if !collected_ids {
+                        source_ids = collect_file_identifiers(source, tree, root)
+                        collected_ids = true
+                    }
+                    make_unique_namespace_name(name, source_ids, mut plan.generated_names)
+                }
+                out.insert(sp_start, move receiver)
+            }
+        }
+        // Push children in reverse so pop() visits namespaces in source order.
+        let i = node_child_count(tree, n)
+        while i > 0 {
+            i -= 1
+            let child = node_child(tree, n, i)
+            if node_kind(tree, child) is .ModuleDeclaration | .ModuleBlock && !type_only_statement(tree, child, preserve_enums) {
+                pending.push(child)
+            }
+        }
+    }
+    move out
+}
+
+priv fn namespace_body(mut plan: Transform, mut ns: NamespaceEmit, source: str, tree: SyntaxTree, n: NodeId,
+    parent: str, mut block: EnumScope, nested: bool = false) -> NodeId fails { Unsupported } {
+    let current = n
+    let n_start = node_start(tree, n)
+    let outer = parent.clone()
+    let prefix = ""
+    let suffix = ""
+    loop {
+        let i = name_index(tree, current)
+        let cur_start = node_start(tree, current)
+        if i + 1 >= node_child_count(tree, current) || node_kind(tree, node_child(tree, current, i)) != .Identifier {
+            fail Unsupported { at: cur_start }
+        }
+        let name = spelling(source, tree, node_child(tree, current, i))
+        let exported = has_child(tree, current, .ExportKeyword)
+        let receiver = ns.receivers.lookup(node_span_of(tree, current).start) ?? { fail Unsupported { at: cur_start } }
+        if cur_start != n_start || block.declared.insert(name.clone()) {
+            if outer.is_empty() && exported {
+                prefix.push("export ")
+                plan.has_module_syntax = true
+            }
+            prefix.push("${if nested { "let" } else { "var" }} $name;\n")
+        }
+        prefix.push("(function ($receiver) {")
+        if !outer.is_empty() && exported {
+            suffix = "})($name = $outer.$name || ($outer.$name = {}));$suffix"
+        } else {
+            suffix = "})($name || ($name = {}));$suffix"
+        }
+        let body = node_child(tree, current, i + 1)
+        let bk = node_kind(tree, body)
+        let body_start = node_start(tree, body)
+        if bk == .ModuleBlock {
+            ns.bodies.insert(body_start, move receiver)
+            plan.edits.push(Edit { start: n_start, end: body_start + 1, replacement: move prefix })
+            plan.edits.push(Edit { start: node_end(tree, body) - 1, end: node_end(tree, n), replacement: move suffix })
+            return body
+        }
+        if bk != .ModuleDeclaration { fail Unsupported { at: body_start } }
+        outer = move receiver
+        current = body
+    }
+}
+
+priv fn namespace_pattern(mut plan: Transform, source: str, tree: SyntaxTree, owner: str, target: NodeId,
+    shorthand: bool) fails { Unsupported } {
+    let tk = node_kind(tree, target)
+    let t_start = node_start(tree, target)
+    if tk == .Identifier {
+        let name = spelling(source, tree, target)
+        let key = if shorthand { "$name: " } else { "" }
+        plan.edits.push(Edit { start: t_start, end: node_end(tree, target), replacement: "$key$owner.$name" })
+        return
+    }
+    if !(tk is .ObjectBindingPattern | .ArrayBindingPattern) { fail Unsupported { at: t_start } }
+    for item in node_children(tree, target) {
+        if node_kind(tree, item) != .BindingElement || !node_has_children(tree, item) { continue }
+        let i = name_index(tree, item)
+        if i >= node_child_count(tree, item) { fail Unsupported { at: node_start(tree, item) } }
+        namespace_pattern(mut plan, source, tree, owner, node_child(tree, item, i), tk == .ObjectBindingPattern && i == 0)?
+    }
+}
+
+// Emit assignments in source order. Uninitialized exports create no own
+// property until their first write. Only a leading object destructuring
+// needs parentheses so `{` does not start a block.
+priv fn namespace_variables(mut plan: Transform, source: str, tree: SyntaxTree, owner: str, n: NodeId) fails { Unsupported } {
+    let n_start = node_start(tree, n)
+    let start = n_start
+    let close = ""
+    for list in node_children(tree, n) {
+        if node_kind(tree, list) != .VariableDeclarationList { continue }
+        if node_op(tree, list) is .Using | .AwaitUsing { fail Unsupported { at: node_start(tree, list) } }
+        for decl in node_children(tree, list) {
+            if node_op(tree, decl) != .Equals { continue }
+            let d_start = node_start(tree, decl)
+            if !node_has_children(tree, decl) { fail Unsupported { at: d_start } }
+            let first = start == n_start
+            let first_ch = node_first_child(tree, decl)
+            let grouped = first && node_kind(tree, first_ch) == .ObjectBindingPattern
+            let prefix = if first { if grouped { "(" } else { "" } } else { "$close, " }
+            plan.edits.push(Edit { start, end: d_start, replacement: move prefix })
+            namespace_pattern(mut plan, source, tree, owner, first_ch, false)?
+            close = if grouped { ")" } else { "" }
+            start = node_end(tree, decl)
+        }
+    }
+    let tail = if start == n_start { "" } else { "$close;" }
+    plan.edits.push(Edit { start, end: node_end(tree, n), replacement: move tail })
+}
+
+priv fn namespace_publish(mut plan: Transform, source: str, tree: SyntaxTree, owner: str, n: NodeId) fails { Unsupported } {
+    let n_start = node_start(tree, n)
+    let n_end = node_end(tree, n)
+    let i = name_index(tree, n)
+    if i >= node_child_count(tree, n) || node_kind(tree, node_child(tree, n, i)) != .Identifier { fail Unsupported { at: n_start } }
+    let name = spelling(source, tree, node_child(tree, n, i))
+    for modifier in node_children(tree, n) {
+        if node_kind(tree, modifier) == .ExportKeyword { erase(mut plan, node_start(tree, modifier), node_end(tree, modifier)) }
+    }
+    let publish = Edit { start: n_end, end: n_end, replacement: "\n$owner.$name = $name;" }
+    if node_kind(tree, n) == .ClassDeclaration { plan.published_classes.insert(n_start, publish) } else { plan.edits.push(publish) }
+}
+
+// Functions, classes and namespaces have local bindings in their declaring
+// block. Other reopenings reach them through the shared namespace object.
+// Variables always live on the object so external writes remain observable.
+priv fn namespace_access(ns: NamespaceEmit, b: Bindings, r: Reference) -> Option<str> {
+    if r.symbol == 0 { return .None }
+    let sym = b.symbols[r.symbol.to_u64()]
+    let scope = r.scope.to_u64()
+    while scope != 0 {
+        let env = b.scopes[scope]
+        scope = env.parent.to_u64()
+        if !(env.owner.kind is .ModuleDeclaration | .EnumDeclaration) ||
+            find_name(b, scope_exports(b, b.scopes[env.tables.to_u64()]), sym.name) != r.symbol.to_u64() { continue }
+        if (sym.flags.to_u64() & (VAR | BLOCK_VAR | ALIAS)) == 0 && find_name(b, env.locals, sym.name) != 0 { break }
+        let owner = ns.receivers.get_view(env.owner.span.start.to_u64()) ?? { break }
+        return .Some("$owner.${sym.name}")
+    }
+    .None
+}
+
+priv fn namespace_replacements(mut plan: Transform, ns: NamespaceEmit, b: Bindings) {
+    for r in b.references {
+        if r.meaning.to_u64() != VALUES { continue }
+        if namespace_access(ns, b, r) is .Some(access) {
+            plan.replacements.insert((r.span.start.to_u64(), r.span.end.to_u64()), move access)
+        }
+    }
+}
+
+priv fn namespace_references(mut plan: Transform, ns: NamespaceEmit, b: Bindings) {
+    let edits: Vec<Edit> = []
+    for r in b.references {
+        let start = r.span.start.to_u64()
+        let end = r.span.end.to_u64()
+        if r.meaning.to_u64() != VALUES || erased_at(plan.edits, start) { continue }
+        if namespace_access(ns, b, r) is .Some(access) {
+            let key = if plan.shorthand.contains(start) { "${b.symbols[r.symbol.to_u64()].name}: " } else { "" }
+            edits.push(Edit { start, end, replacement: "$key$access" })
+        }
+    }
+    for edit in move edits { plan.edits.push(move edit) }
+}
