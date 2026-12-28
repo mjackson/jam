@@ -3,18 +3,18 @@
 Jam is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript
 Workers runtime built in Blood with a native TypeScript frontend (`packages/ts`),
 LLVM IR, QuickJS-NG, and zygote-forked Linux process sandboxes. See
-[docs/architecture.md](docs/architecture.md) for the full architecture spec.
+[docs/architecture.md](architecture.md) for the full architecture spec.
 
 **Current milestone** — **Milestone 4B complete!** The Blood-first AOT/hybrid
 compiler (`jam_ts` frontend → `WorkerTypes` & symbol-ID fixpoint analysis → Jam SSA IR →
 LLVM IR → `.so`/`.dylib`), whole-program disk/VFS bundler with AST-span
 defines/DCE, modern TS/JSX transpilation, and precompiled QuickJS-NG bytecode, clean self-re-execed CoW
 zygote, concurrent `stream_id`-multiplexed Blood IPC & HTTP/1.1 host proxy
-(`src/ipc/host_ipc.blood`, `src/ipc/worker_loop.blood`, `src/host/http_host.blood`),
+(`packages/runtime/src/ipc/host_ipc.blood`, `packages/runtime/src/ipc/worker_loop.blood`, `packages/runtime/src/host/http_host.blood`),
 CPU-time vs. wall-time split preemption, portable `seccomp-bpf` allowlist,
-Blood-native ELF64/Mach-O artifact verifier (`src/security/artifact_verify.blood`),
+Blood-native ELF64/Mach-O artifact verifier (`packages/compiler/src/security/artifact_verify.blood`),
 and WPT-verified native Blood Web Standards (`URL`, `URLSearchParams`,
-`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, `Buffer` via `src/web_*.blood`
+`TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, `Buffer` via `packages/web/src/web_*.blood`
 and `tools/wpt`) are all built and passing (`0` lint findings, `scripts/check_c.sh`
 0 warnings/analyzer findings, clean under `--asan` and `--ubsan`). Next up is
 **Milestone 4C** (native Blood WebCrypto). Live Linux kernel verification is
@@ -85,16 +85,16 @@ pass before moving on.
 
 ## Milestone 0 — Built-in TypeScript frontend (`packages/ts`) & repository scaffold
 
-- [x] Finalize [docs/architecture.md](docs/architecture.md) covering the
+- [x] Finalize [docs/architecture.md](architecture.md) covering the
   compiler, memory model, sandbox, IPC protocol, and capability set.
 - [x] Integrate the zero-capability native TypeScript frontend (`packages/ts`, package `jam_ts`):
   - SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, `LineIndex`, and `Bindings` (100% parity on the upstream TypeScript 7.1.2 scanner and syntax/binder corpus via `make ts-upstream`).
   - Checker-free modern ESNext TS/JSX transpiler and Source Map v3 encoder/decoder (`packages/ts/src/emit/`).
-  - Jam-local `IrType` inference and `typeof` control-flow narrowing (`src/analysis/types.blood`).
-- [x] Initialize `~/Projects/jam` Blood workspace (`workspace.blood`, `package.blood` depending on local `jam_ts`, `Makefile`, CI/check targets) with zero external TypeScript compiler dependencies.
-- [x] Vendor pinned **QuickJS-NG** under `vendor/quickjs-ng/` and build
-  a minimal C11 glue static library (`runtime/qjs_adapter.h/.c`,
-  `runtime/aot_abi.h/.c`) linked cleanly on both Linux and macOS.
+  - Jam-local `IrType` inference and `typeof` control-flow narrowing (`packages/compiler/src/analysis/types.blood`).
+- [x] Initialize `~/Projects/jam` Blood workspace (`workspace.blood`, member packages like `packages/ts`, `packages/compiler`, `packages/runtime`, `packages/cli`, `packages/web` depending on local `packages/ts` and standard libraries, `Makefile`, CI/check targets) with zero external TypeScript compiler dependencies.
+- [x] Vendor pinned **QuickJS-NG** under `packages/runtime/vendor/quickjs-ng/` and build
+  a minimal C11 glue static library (`packages/runtime/c/qjs_adapter.h/.c`,
+  `packages/runtime/c/aot_abi.h/.c`) linked cleanly on both Linux and macOS.
 - [x] Add toolchain preflight checks for `opt`, `llc`, and `clang` (verifying
   LLVM version, PIC `.so`/`.dylib` emission, and target triple detection).
 
@@ -111,27 +111,27 @@ both macOS and Linux.
 Prove the core AOT + zygote + IPC pipeline end to end on a minimal typed
 Worker before expanding language or API coverage.
 
-- [x] Define **Jam SSA IR** (`src/ir/ir.blood`, `src/ir/lower.blood`) with explicit types (`f64`, `i32`,
+- [x] Define **Jam SSA IR** (`packages/compiler/src/ir/ir.blood`, `packages/compiler/src/ir/lower.blood`) with explicit types (`f64`, `i32`,
   `i1`, `str`, `ptr`, `jam_val`), basic blocks, direct calls, and explicit
   allocation-tier tags (`Stack`, `RequestArena`, `Heap`).
-- [x] Implement **day-one `async`/`await` state-machine lowering** (`src/ir/async.blood`, `src/llvm/emit.blood`):
+- [x] Implement **day-one `async`/`await` state-machine lowering** (`packages/compiler/src/ir/async.blood`, `packages/compiler/src/llvm/emit.blood`):
   - Split `async` functions into Tier-2 arena-allocated coroutine frame structs (`state`, `ctx`,
     `on_done_frame`, `on_done_fn`, locals, and cross-suspension spilled SSA values), a `start` function, and a `switch`-dispatched
     `resume` function.
   - Drive synchronous/chained `await` continuations via tail-invoked `resume` and the worker scheduler trampoline.
-- [x] Implement the **direct LLVM IR (`.ll`) emitter** (`src/llvm/emit.blood`, `src/llvm/build.blood`) for the
+- [x] Implement the **direct LLVM IR (`.ll`) emitter** (`packages/compiler/src/llvm/emit.blood`, `packages/runtime/src/build/build.blood`) for the
   vertical-slice subset:
   - Numeric/boolean math, conditionals, loops, strings, local variables, direct
     `fastcc` function calls, `async fetch(req)` state machines, zero-external-symbol `JamHostApi` vtable dispatch, and exported
     `jam_worker_descriptor`.
   - Driver invoking `clang -O3 -fPIC -shared` to produce `worker.so` (Linux) / `worker.dylib` (macOS).
-- [x] Implement **Tier-2 per-request bump arena** in `runtime/aot_abi.c`
+- [x] Implement **Tier-2 per-request bump arena** in `packages/runtime/c/aot_abi.c`
   (64 KB initial chunk, bounded growth, `O(1)` reset on request completion).
-- [x] Implement the **pre-warmed zygote fork-server** (`runtime/zygote.c`, `src/runtime.blood`)
+- [x] Implement the **pre-warmed zygote fork-server** (`packages/runtime/c/zygote.c`, `packages/runtime/src/runtime.blood`)
   with `fork()` → `dlopen()` → `kqueue`/`epoll` event loop serving concurrent requests.
-- [x] Implement minimal **multiplexed binary IPC** (`runtime/ipc.c`) over Unix
+- [x] Implement minimal **multiplexed binary IPC** (`packages/runtime/c/ipc.h`, `packages/runtime/src/ipc/host_ipc.blood`, `packages/runtime/src/ipc/worker_loop.blood`) over Unix
   domain `socketpair` (`REQ_HEAD`, `REQ_BODY`, `RES_HEAD`, `RES_BODY`,
-  `STREAM_END`, `SCM_RIGHTS` FD passing) and a minimal HTTP/1.1 keep-alive host proxy (`runtime/http_host.c`) with `Request` and
+  `STREAM_END`, `SCM_RIGHTS` FD passing) and a minimal HTTP/1.1 keep-alive host proxy (`packages/runtime/src/host/http_host.blood`) with `Request` and
   `Response` objects.
 - [x] Build the **Milestone 1 benchmark harness** (`bench/compare.py`, `bench/hello.ts`, `bench/compute.ts`, `bench/qjs_bench.c`, `jam bench`):
   - Workloads: hello-world JSON response, typed numeric `async fetch` loop (`computeSum(1000)` + `bonus`), and multi-tenant density test (100 workers).
@@ -153,7 +153,7 @@ benchmark numbers against Bun 1.5.0 and QuickJS-NG (`python3 bench/compare.py`).
 Expand from the typed vertical slice to arbitrary real-world TypeScript,
 JavaScript, and `npm` packages while keeping typed hot paths native.
 
-- [x] Build the **runtime module resolver & bundler** (`src/bundler/resolve.blood`, `src/bundler/bundle.blood`):
+- [x] Build the **runtime module resolver & bundler** (`packages/compiler/src/bundler/resolve.blood`, `packages/compiler/src/bundler/bundle.blood`):
   - Walk `node_modules` JS/ESM/CJS (`package.json` `exports` with `"worker"`,
     `"browser"`, `"import"`, `"require"`, `"default"` priority conditions, subpath wildcards `./*`; legacy
     `browser`, `module`, `main` fields; scoped `@scope/pkg`).
@@ -161,31 +161,31 @@ JavaScript, and `npm` packages while keeping typed hot paths native.
     modules, and re-exports (including circular ESM/CJS dependencies).
   - Perform whole-program linking, `jam_ts` modern ESNext/JSX transpilation (type erasure, enums, namespaces, parameter properties, `import type` pruning, JSX),
     ESM↔CJS interop registry (`__jam_req`), `define` constant folding, and dead-code elimination (DCE).
-- [x] Implement **whole-program fixpoint analysis** (`src/analysis/fixpoint.blood`, `jam analyze <worker.ts>`):
+- [x] Implement **whole-program fixpoint analysis** (`packages/compiler/src/analysis/fixpoint.blood`, `jam analyze <worker.ts>`):
   - Closed-world class & object-literal shape discovery (assigning fixed `shape_id` and field offsets).
   - Direct-call devirtualization for single-target call sites.
   - Closure capture analysis (lifting captured locals via `jam_ts.Bindings` function-scope hierarchy).
   - **Conservative static escape analysis:** fixpoint proving `NoEscape` (Tier-2
     per-request arena) vs. `MayEscape` (Tier-3 QuickJS heap) across global writes,
     returns, alias assignments, and untyped boundaries.
-- [x] Implement **guarded specialization & QuickJS-NG fallback** (`src/ir/`, `src/llvm/emit.blood`, `runtime/qjs_adapter.c`):
+- [x] Implement **guarded specialization & QuickJS-NG fallback** (`packages/compiler/src/ir/`, `packages/compiler/src/llvm/emit.blood`, `packages/runtime/c/qjs_adapter.c`):
   - Emit dual entrypoints (unboxed `fastcc` + boxed `@jam_qjs_*` thunk registered on `globalThis`) for exported/escaped typed numeric functions.
   - Insert lightweight tag guards (`llvm.expect.i1`) at `any`/untyped boundaries (`as any`, `JSON.parse`) with cold slow-path fallback to QuickJS-NG (`qjs_add_vals`) for zero undefined behavior.
   - Route unsupported dynamic constructs (`eval`, `with`, dynamic `arguments`, legacy CJS, npm packages) to QuickJS-NG seamlessly sharing the same `JSContext` and microtask queue (`JS_ExecutePendingJob`).
-- [x] Implement **deterministic QuickJS handle cleanup** (`runtime/qjs_adapter.c`, `runtime/zygote.c`):
+- [x] Implement **deterministic QuickJS handle cleanup** (`packages/runtime/c/qjs_adapter.c`, `packages/runtime/c/zygote.c`):
   - Request-scoped handle table (`req_handles` / `jam_qjs_release_request_handles`) guarantees every Tier-3 `JSValue` borrowed during a request is freed on request teardown (including thrown exceptions and deopt slow paths).
-- [x] Embed the **`.jam_frames` static stack-trace table** (`@jam_frames_table` in `src/llvm/emit.blood`, `shadow_push`/`shadow_pop` & `jam_qjs_format_merged_stack` in `runtime/aot_abi.c` & `runtime/qjs_adapter.c`) and merge AOT shadow-stack TS `file:line:col` frames with QuickJS-NG stack frames on `Error` construction.
+- [x] Embed the **`.jam_frames` static stack-trace table** (`@jam_frames_table` in `packages/compiler/src/llvm/emit.blood`, `shadow_push`/`shadow_pop` & `jam_qjs_format_merged_stack` in `packages/runtime/c/aot_abi.c` & `packages/runtime/c/qjs_adapter.c`) and merge AOT shadow-stack TS `file:line:col` frames with QuickJS-NG stack frames on `Error` construction.
 
 - [x] **Density & architecture hardening (informed by `../jam-qjs`):**
   - Clean self-re-execed `jam-zygote` process (cleared host environment, `RLIMIT_CORE=0`, `RLIMIT_FSIZE=0`, Linux `PR_SET_PDEATHSIG(SIGKILL)`, `mallopt`/`malloc_trim(0)`/`malloc_zone_pressure_relief`, single `poll(2)` loop).
   - `JAM_WORKER_FLAG_PURE_AOT`: pure AOT workers skip QuickJS-NG completely (dropping live worker heap from `282 KB` → **`24 KB`**, `880 KB` macOS physical footprint — just `32 KB` above an empty C `fork()` process); hybrid workers instantiate a fresh post-fork `JSRuntime` (independent OS CSPRNG entropy per tenant), shrink Tier-2 arena to `4 KiB` initial, and run `JS_RunGC()` + heap trim after request #1.
   - Build-time QuickJS-NG bytecode precompilation (`@jam_fallback_bc` + `JAM_WORKER_FLAG_HAS_BYTECODE` via `JS_WriteObject(..., JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE)` and `JS_ReadObject()` + `JS_EvalFunction()`).
-  - AST-span ESM rewriting (`collect_esm_rewrites` in `src/bundler/bundle.blood`) handling multiline `import`/`export` forms without string-literal false positives.
-  - Clean `JS_SetContextOpaque` + `JS_NewCFunctionMagic` dual-entrypoint thunk dispatch (`runtime/qjs_adapter.c`).
-  - Non-blocking `poll(2)` multiplexed multi-client HTTP/1.1 keep-alive host proxy (`runtime/http_host.c`).
+  - AST-span ESM rewriting (`collect_esm_rewrites` in `packages/compiler/src/bundler/bundle.blood`) handling multiline `import`/`export` forms without string-literal false positives.
+  - Clean `JS_SetContextOpaque` + `JS_NewCFunctionMagic` dual-entrypoint thunk dispatch (`packages/runtime/c/qjs_adapter.c`).
+  - Non-blocking `poll(2)` multiplexed multi-client HTTP/1.1 keep-alive host proxy (`packages/runtime/src/host/http_host.blood`).
 
 **Acceptance check (PASSED).**
-1. **Correctness & differential tests (`src/milestone2_tests.blood`):** Verified `package.json` `exports` (`worker`/`browser`/`import`/`require`, wildcards, scoped packages), `define` folding & DCE, AST-span multiline ESM `import`/`export`, circular CJS/ESM + JSON + `eval()` + build-time precompiled bytecode (`@jam_fallback_bc`) + `JS_NewCFunctionMagic` AOT thunks (`@jam_qjs_fastScale`), `JAM_WORKER_FLAG_PURE_AOT` zero-QJS execution, fixpoint shapes/devirt/captures/escape analysis, `as any` type lies + `JSON.parse` guarded specialization, and merged `.jam_frames` TS `file:line:col` stack traces.
+1. **Correctness & differential tests (`packages/runtime/src/build/build_tests.blood` and compiler sibling tests):** Verified `package.json` `exports` (`worker`/`browser`/`import`/`require`, wildcards, scoped packages), `define` folding & DCE, AST-span multiline ESM `import`/`export`, circular CJS/ESM + JSON + `eval()` + build-time precompiled bytecode (`@jam_fallback_bc`) + `JS_NewCFunctionMagic` AOT thunks (`@jam_qjs_fastScale`), `JAM_WORKER_FLAG_PURE_AOT` zero-QJS execution, fixpoint shapes/devirt/captures/escape analysis, `as any` type lies + `JSON.parse` guarded specialization, and merged `.jam_frames` TS `file:line:col` stack traces.
 2. **Memory safety & concurrency suite:** All 13 tests (including 10,000-request mixed `JSON.parse` / `as any` deopt / exception handle stress test with `JS_FreeRuntime` refcount leak assertion) pass under normal, `--asan`, and `--ubsan` runs with `0` lint findings, plus concurrent multi-client HTTP/1.1 keep-alive verified without head-of-line blocking.
 
 ---
@@ -194,8 +194,8 @@ JavaScript, and `npm` packages while keeping typed hot paths native.
 
 Make the runtime safe to execute hostile, untrusted tenant code in production.
 
-- [x] Implement **Linux worker lockdown** (`runtime/sandbox_linux.c`,
-  `runtime/seccomp_bpf.c`, `runtime/sandbox.h`) executed after `fork()` +
+- [x] Implement **Linux worker lockdown** (`packages/runtime/c/sandbox_linux.c`,
+  `packages/runtime/c/seccomp_bpf.c`, `packages/runtime/c/sandbox.h`) executed after `fork()` +
   `dlopen()` and before untrusted module init:
   - `unshare` namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWIPC`,
     `CLONE_NEWUTS`) + uid/gid maps + full capability drop (`PR_CAPBSET_DROP`,
@@ -211,7 +211,7 @@ Make the runtime safe to execute hostile, untrusted tenant code in production.
     `AUDIT_ARCH`).
   - Read-only sealed `memfd` helper (`jam_sandbox_create_sealed_memfd`) for
     zero-filesystem-visibility `.so` loading on Linux.
-- [x] Verify **macOS dev-mode parity** (`runtime/sandbox_macos.c`) using
+- [x] Verify **macOS dev-mode parity** (`packages/runtime/c/sandbox_macos.c`) using
   `setrlimit` (`RLIMIT_CORE=0`, `RLIMIT_FSIZE=0`, `RLIMIT_NOFILE=64`),
   `SIGXFSZ=SIG_IGN`, honest `macos-process-only` posture reporting, and
   identical IPC/runtime semantics.
@@ -232,13 +232,13 @@ Make the runtime safe to execute hostile, untrusted tenant code in production.
   - Ephemeral `clang` runner with strict `RLIMIT_CPU`, `RLIMIT_FSIZE`, and
     `RLIMIT_CORE=0` caps.
   - Zero-execution static **ELF64 & Mach-O 64-bit artifact verifier**
-    (`runtime/artifact_verify.c`, `jam verify <worker.dylib|.so|package.json>`)
+    (`packages/compiler/src/security/artifact_verify.blood`, `jam verify <worker.dylib|.so|package.json>`)
     automatically run after build and before `jam_zygote_spawn()`, rejecting
     binaries with `W^X` segments, executable stacks, external imports outside
     the minimal compiler-rt/`jam_*` whitelist, or missing `jam_worker_descriptor`.
 
 **Acceptance check.** Automated **adversarial security suite**
-(`src/milestone3_tests.blood`, 19/19 tests passing native, `--asan`, and
+(`packages/runtime/src/security/build_guard_tests.blood` and `packages/compiler/src/security/artifact_verify_tests.blood`, 19/19 tests passing native, `--asan`, and
 `--ubsan` on macOS; Linux kernel enforcement verified via portable classic-BPF
 VM emulation on macOS and ready for live Linux kernel run):
 1. Infinite native LLVM loop (`while (true) {}`) and infinite QuickJS fallback
@@ -273,7 +273,7 @@ of truth.
 
 ### Milestone 4A — Concurrent `stream_id` multiplexing & CPU-time preemption
 
-- [x] **Concurrent `stream_id` multiplexing & credit-based backpressure (`src/ipc/host_ipc.blood`, `src/ipc/worker_loop.blood`, `src/host/http_host.blood`):**
+- [x] **Concurrent `stream_id` multiplexing & credit-based backpressure (`packages/runtime/src/ipc/host_ipc.blood`, `packages/runtime/src/ipc/worker_loop.blood`, `packages/runtime/src/host/http_host.blood`):**
   - Drive multiple suspended async coroutines and QuickJS-NG Promises
     concurrently on a single worker `epoll`/`kqueue` loop so an `await fetch()`
     never blocks other requests on the same worker.
@@ -298,7 +298,7 @@ false HTTP `408`s while tight CPU loops still abort cleanly.
     streaming decoder state) plus `atob` / `btoa`.
   - `JSON` (`parse` / `stringify`) backed by Blood's `std.json`.
   - Minimal Node `Buffer` (UTF-8 / Base64 / Hex encode/decode, slicing, concat).
-- [x] **Thin dual-binding layer in `jam` (`src/web_bridge.blood`, `src/web_globals.blood`, `runtime/web_bridge.*`, `runtime/web_qjs.*`):**
+- [x] **Thin dual-binding layer in `jam` (`packages/runtime/src/web/web_bridge.blood`, `packages/web/src/web_globals.blood`, `packages/runtime/c/web_bridge.*`, `packages/runtime/c/web_qjs.*`):**
   - Expose native Blood implementations via `JamHostApi` (reverse-FFI / C-ABI
     function pointers) for pure-AOT workers and via thin QuickJS-NG
     `globalThis` wrappers for hybrid workers.
@@ -424,7 +424,7 @@ Turn the single-worker runtime into a multi-tenant platform capable of running
 real-world TypeScript frameworks with supply-chain signing, observability, and
 fuzz testing.
 
-- [ ] **Multi-tenant host router & worker pool supervisor (`src/host/`):**
+- [ ] **Multi-tenant host router & worker pool supervisor (`packages/runtime/src/host/`):**
   - Route incoming HTTP by `Host` / path / tenant ID across thousands of
     isolated workers (designed to sit cleanly behind Envoy/Pingora/Caddy for
     edge TLS & HTTP/2, with health checks and graceful request draining).
@@ -436,7 +436,7 @@ fuzz testing.
     (swap tenant → artifact hash and drain old workers, while allowing old
     signed `.so` hashes to remain pinned in the artifact store for future
     in-flight/hibernated continuations).
-- [ ] **Real-world JS/TS compatibility & per-function hybrid AOT (`src/ir/`, `src/llvm/`):**
+- [ ] **Real-world JS/TS compatibility & per-function hybrid AOT (`packages/compiler/src/ir/`, `packages/compiler/src/llvm/`):**
   - Per-function hybrid lowering so a single unsupported construct demotes only
     that function to QuickJS-NG instead of the whole worker.
   - Expand native AOT lowering: closed-world object/record shapes (using
@@ -452,9 +452,9 @@ fuzz testing.
     a tagged result (`{ tag, payload, is_rejected }`).
   - Gate CI on real-world framework apps (**Hono**, **Zod**, **`jose`**, and
     **React SSR**) plus differential tests against QuickJS-NG/Node.
-- [ ] **Supply-chain & build hardening (`src/bundler/`, `src/security/`):**
+- [ ] **Supply-chain & build hardening (`packages/compiler/src/bundler/`, `packages/compiler/src/security/`):**
   - Enforce strict workspace-root path canonicalization and symlink confinement
-    in `src/bundler/resolve.blood` (blocking `../` traversal).
+    in `packages/compiler/src/bundler/resolve.blood` (blocking `../` traversal).
   - Embed a canonical 32-byte `artifact_hash` in `JamWorkerDescriptor`, sign
     verified `.so`/`.dylib` artifacts with an Ed25519 build-pipeline key, and
     verify the signature in the host before loading.
@@ -490,7 +490,7 @@ fuzz testing.
 Validate all Linux-only kernel isolation, build-sandbox, density, and long-run
 stability guarantees on real `x86_64` and `aarch64` Linux machines / CI.
 
-- [ ] **Live Linux worker sandbox & zero-FS loading (`runtime/sandbox_linux.c`, `runtime/zygote.c`):**
+- [ ] **Live Linux worker sandbox & zero-FS loading (`packages/runtime/c/sandbox_linux.c`, `packages/runtime/c/zygote.c`):**
   - Wire sealed `memfd_create` + `SCM_RIGHTS` FD passing +
     `dlopen("/proc/self/fd/N")` + empty read-only `pivot_root` end to end so
     workers have zero filesystem visibility and zero disk TOCTOU.
@@ -522,7 +522,7 @@ stability guarantees on real `x86_64` and `aarch64` Linux machines / CI.
    artifacts.
 3. Measured `smaps_rollup` PSS supports **>3,000 workers/GiB**, and the 24-hour
    Linux soak test holds flat RSS with zero FD/zombie leaks while meeting all
-   latency and density targets in [docs/architecture.md](docs/architecture.md).
+   latency and density targets in [docs/architecture.md](architecture.md).
 
 ---
 

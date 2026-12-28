@@ -76,19 +76,22 @@ flowchart TD
 ```
 
 ### Workspace Layout (`~/Projects/jam`)
-- **`.` (`jam`)** — Main Blood package containing the bundler, whole-program analyzer (`types.blood` & `fixpoint.blood`), LLVM IR compiler, C glue (QuickJS-NG adapter + Linux sandbox primitives), zygote fork-server, and host proxy.
+- **`packages/cli` (`jam`)** — Public `jam` CLI binary containing the entry points, command-line routing, and dev server/watch mode.
 - **`packages/ts` (`jam_ts`)** — Zero-capability (`caps: []`) native TypeScript frontend: SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, lexical binder, modern ESNext TS/JSX transpiler, and Source Map v3 encoder/decoder.
+- **`packages/web` (`jam_web`)** — WHATWG/WinterCG Web standard globals and APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, and Node `Buffer`).
+- **`packages/compiler` (`jam_compiler`)** — The bundler, AST-span defines/DCE, escape/devirtualization analyzer, SSA IR compiler, LLVM IR generator, and static artifact verifier.
+- **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, zygote copy-on-write fork server, Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
 - **`tools/wpt` (`jam_wpt`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test/conformance drivers for WPT Web Standards and upstream TypeScript 7.1.2 suites.
 
 ### Directory Layout (`~/Projects/jam`)
 ```text
 jam/
-├── workspace.blood               # Blood workspace manifest (jam, jam_ts, jam_wpt, jam_ts_conformance)
-├── package.blood                 # Blood package manifest (depends on local jam_ts & pkg/verify)
+├── workspace.blood               # Blood workspace manifest (all 5 packages and 2 tools)
 ├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
 ├── scripts/
 │   ├── check_c.sh                # C allowlist, LOC ceiling, -Werror, nm -u, clang --analyze
-│   └── check_web_js.sh           # QuickJS syntax check for generated web globals JS
+│   ├── gen_web_globals.py        # Generates Web globals Blood code and C headers
+│   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
 ├── docs/
 │   └── architecture.md           # This document
 ├── packages/
@@ -318,7 +321,7 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 
 ### Milestone 0 — Architecture Spec & End-to-End Vertical Slice *(Current)*
 Validate the core thesis early with real numbers before building every feature:
-1. Integrate the native TypeScript frontend (`packages/ts`, `jam_ts`) and local `IrType` narrowing pass (`src/analysis/types.blood`).
+1. Integrate the native TypeScript frontend (`packages/ts`, `jam_ts`) and local `IrType` narrowing pass (`packages/compiler/src/analysis/types.blood`).
 2. Scaffold `~/Projects/jam` with Blood package manifest + minimal C glue (`qjs_adapter`, `aot_abi`, Linux/macOS zygote).
 3. Implement a minimal LLVM IR emitter covering typed arithmetic, strings, `async fetch(req)` state-machine lowering, per-request bump arena, and `.so`/`.dylib` linking.
 4. Build the zygote fork-server + Unix `socketpair` binary IPC host proxy serving HTTP requests.
