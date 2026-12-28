@@ -152,8 +152,8 @@ Rather than depending on an external full TypeScript type checker, Jam owns a pu
    - 100% parity on the upstream TypeScript 7.1.2 binder corpus.
 3. **Modern ESNext TS/JSX Transpiler & Source Map v3 Encode (`packages/ts/src/emit/`):**
    - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encoding.
-4. **Future Typed SSA Analysis (Milestone 6):**
-   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 6, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
+4. **Future Typed SSA Analysis (Milestone 7):**
+   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 7, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
 
 ---
 
@@ -413,13 +413,13 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 - Reuse the linked **OpenSSL 3** (`libcrypto` / `libssl`) via a thin stateless C11 shim (~120 lines) exposing non-blocking `SSL_do_handshake`, `SSL_read`, and `SSL_write` returning explicit tri-state codes (`OK(n)`, `WANT_READ`, `WANT_WRITE`, `EOF`, `ERR`), with SNI, ALPN, and root CA verification.
 - Because the shim is purely non-blocking and poll-driven by Blood's `kqueue`/`epoll` loop, **the exact same TLS transport powers both**:
   1. **Inbound HTTPS / WSS** termination (when running directly without an external L7 proxy).
-  2. **Outbound `fetch()` egress** (Milestone 3): host DNS resolution → strict SSRF IP validation (blocking loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`, cloud metadata `169.254.169.254`) → IP-pinned `jam_os_tcp_connect_nonblocking` (anti-DNS-rebinding) → non-blocking TLS handshake → HTTP/1.1 keep-alive connection pool.
+  2. **Outbound `fetch()` egress** (Milestone 4): host DNS resolution → strict SSRF IP validation (blocking loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`, cloud metadata `169.254.169.254`) → IP-pinned `jam_os_tcp_connect_nonblocking` (anti-DNS-rebinding) → non-blocking TLS handshake → HTTP/1.1 keep-alive connection pool.
 
 ### 9.6 Phased Implementation Plan
 1. **Phase 1 (Event Loop & Zero-Copy Buffers):** Add `jam_os_ev_*` (`kqueue`/`epoll`) + `SO_REUSEPORT` + `TCP_NODELAY` in `packages/runtime/c/os_shim.{h,c}`; migrate `http_host.blood` off `poll(2)` to generational `ConnToken` slots, shared `rx`/`tx` cork buffers, 1 s cached `Date:`, and coarse sweep timers.
 2. **Phase 2 (Fast HTTP/1.1 & Streaming Bodies):** Convert `parse_http1_request` to zero-copy spans with SIMD scanning, add streaming `Transfer-Encoding: chunked` wired to `WINDOW_UPDATE` credits, and extend `pkg/verify` `HttpConnSm`.
-3. **Phase 3 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` reusing existing OpenSSL 3 linkage; build the SSRF-pinned outbound `fetch()` egress pool (Milestone 3) on the same loop.
-4. **Phase 4 (WebSockets & Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks) and a radix `HttpRouter` for Milestone 4 host/path/tenant routing.
+3. **Phase 3 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` reusing existing OpenSSL 3 linkage; build the SSRF-pinned outbound `fetch()` egress pool (Milestone 4) on the same loop.
+4. **Phase 4 (WebSockets & Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks) and a radix `HttpRouter` for Milestone 5 radix host/path/tenant routing.
 
 ---
 
