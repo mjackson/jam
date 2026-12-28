@@ -27,13 +27,13 @@ ts-conformance-build:
 	$(BLOOD) build --release jam_ts_conformance.main -o .cache/jam-ts-conformance
 
 ts-scanner:
-	BLOOD=$(BLOOD) node --test tests/ts/scanner.mjs
+	BLOOD=$(BLOOD) node --test tools/ts_conformance/harness/scanner.mjs
 
 ts-corpus:
-	BLOOD=$(BLOOD) node tests/ts/corpus.mjs
+	BLOOD=$(BLOOD) node tools/ts_conformance/harness/corpus.mjs
 
 ts-transpile:
-	BLOOD=$(BLOOD) node tests/ts/transpile.mjs
+	BLOOD=$(BLOOD) node tools/ts_conformance/harness/transpile.mjs
 
 ts-upstream: ts-scanner ts-corpus ts-transpile
 

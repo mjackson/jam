@@ -45,7 +45,7 @@ export function buildReference(name) {
   h.update(`${process.platform}:${process.arch}:${revision}:${cwd}\n`)
   for (const source of adapters) {
     h.update(source + '\0')
-    h.update(readFileSync(join('tests', 'ts', source)))
+    h.update(readFileSync(join('tools', 'ts_conformance', 'harness', source)))
   }
   const digest = h.digest('hex')
   const stamp = binary + '.sha256'
@@ -64,7 +64,7 @@ export function buildReference(name) {
     execFileSync('tar', ['-xf', archive, '-C', root])
     rmSync(archive)
   }
-  for (const source of adapters) copyFileSync(join('tests', 'ts', source), join(cwd, source))
+  for (const source of adapters) copyFileSync(join('tools', 'ts_conformance', 'harness', source), join(cwd, source))
   execFileSync('go', ['build', '-o', binary, ...adapters], { cwd, stdio: 'inherit' })
   writeFileSync(stamp, digest + '\n')
   return binary
