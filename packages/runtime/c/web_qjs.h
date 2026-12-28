@@ -9,22 +9,89 @@
 extern "C" {
 #endif
 
-typedef struct JamJsFrame JamJsFrame;
+typedef struct JamWebClasses {
+    JSClassID cache;
+    JSClassID dom_exception;
+    JSClassID text_encoder;
+    JSClassID text_decoder;
+    JSClassID url;
+    JSClassID url_search_params;
+    JSClassID form_data;
+    JSClassID pair_iter;
+} JamWebClasses;
 
-/* Blood `@c_fn("jam_web_native_cb")` callback statically linked and gated on `jam_web_is_registered()`. */
-void jam_web_native_cb(JamJsFrame *frame, uint32_t kind, uint32_t id);
-int jam_web_init_runtime(JSRuntime *rt, JSClassID *out_obj_cls, JSClassID *out_cache_cls);
+int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls);
 int jam_qjs_install_web_globals(JSContext *ctx);
 
-/* Flat, stateless QuickJS-NG marshaling primitives for Blood WebIDL bindings. */
-int32_t jam_web_js_op(JamJsFrame *f, uint32_t op, int32_t a, int32_t b, int32_t c);
-int32_t jam_web_js_num(JamJsFrame *f, uint32_t op, int32_t v, double *val);
-int32_t jam_web_js_bytes_out(JamJsFrame *f, uint32_t op, int32_t v, int32_t arg, uint8_t *buf, size_t cap, size_t *out_len);
-int32_t jam_web_js_bytes_in(JamJsFrame *f, uint32_t op, int32_t a, int32_t b, const uint8_t *data, size_t len);
-int32_t jam_web_js_new_native(JamJsFrame *f, int32_t proto, int32_t new_target, uint32_t tag, uint32_t aux, const uint8_t *bytes, size_t len);
-int32_t jam_web_js_prop(JamJsFrame *f, uint32_t op, int32_t obj, const uint8_t *name, size_t len, int32_t a, int32_t b, int32_t flags);
-int32_t jam_web_js_call(JamJsFrame *f, int32_t fn, int32_t this_val, const int32_t *args, size_t argc);
-int32_t jam_web_js_u8_subarray(JamJsFrame *f, int32_t src, size_t start, size_t end, int32_t proto);
+/* Direct Blood `@c_fn("jam_web_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
+int32_t jam_web_url_parse(
+    const uint8_t *input, size_t input_len,
+    uint32_t has_base,
+    const uint8_t *base, size_t base_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_url_can_parse(
+    const uint8_t *input, size_t input_len,
+    uint32_t has_base,
+    const uint8_t *base, size_t base_len);
+int32_t jam_web_url_set(
+    uint32_t field_id,
+    const uint8_t *href, size_t href_len,
+    const uint8_t *val, size_t val_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_urlsp_parse(
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_urlsp_serialize(
+    const uint8_t *packed, size_t packed_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_urlsp_sort(
+    const uint8_t *packed, size_t packed_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_text_encode_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_text_encode_into_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *dst, size_t dst_cap,
+    uint32_t *out_counts, size_t out_counts_cap);
+int32_t jam_web_text_decoder_init(
+    const uint8_t *label, size_t label_len,
+    uint32_t fatal, uint32_t ignore_bom,
+    uint8_t *out_state, size_t out_state_cap,
+    uint8_t *out_name, size_t out_name_cap,
+    uint64_t *out_name_len, size_t out_name_len_cap);
+int32_t jam_web_text_decode(
+    uint8_t *state_buf, size_t state_buf_cap,
+    const uint8_t *input, size_t input_len,
+    uint32_t stream,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_btoa_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_atob_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_buf_resolve_encoding(const uint8_t *label, size_t label_len);
+int32_t jam_web_buf_encode(
+    uint32_t enc_id,
+    const uint8_t *raw, size_t raw_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_buf_decode(
+    uint32_t enc_id,
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+uint32_t jam_web_dom_exception_code(const uint8_t *name, size_t name_len);
 
 #ifdef __cplusplus
 }

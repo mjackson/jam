@@ -78,7 +78,7 @@ flowchart TD
 ### Workspace Layout (`~/Projects/jam`)
 - **`packages/cli` (`jam`)** — Public `jam` CLI binary containing the entry points, command-line routing, and dev server/watch mode.
 - **`packages/ts` (`jam_ts`)** — Zero-capability (`caps: []`) native TypeScript frontend: SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, lexical binder, modern ESNext TS/JSX transpiler, and Source Map v3 encoder/decoder.
-- **`packages/web` (`jam_web`)** — WHATWG/WinterCG Web standard globals and APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, and Node `Buffer`).
+- **`packages/web` (`jam_web`)** — Pure-Blood WHATWG/WinterCG Web standard APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, and Node `Buffer`), exporting typed `@c_fn` C-ABI entrypoints shared by QuickJS-NG and pure-AOT LLVM workers.
 - **`packages/compiler` (`jam_compiler`)** — The bundler, AST-span defines/DCE, escape/devirtualization analyzer, SSA IR compiler, LLVM IR generator, and static artifact verifier.
 - **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, zygote copy-on-write fork server, Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
 - **`tools/wpt` (`jam_wpt`), `tools/bench` (`jam_bench`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test, benchmark, and conformance drivers for WPT Web Standards, runtime benchmarks, and upstream TypeScript 7.1.2 suites.
@@ -103,7 +103,7 @@ jam/
 │   │       ├── binder/           # Lexical scope binder, module export resolver, symbols, binder.blood
 │   │       └── emit/             # Checker-free TS/JSX ESNext transpiler & Source Map v3 encode
 │   ├── web/                      # Standalone native Web Standards (`jam_web`)
-│   │   └── src/                  # pure-Blood Web Standards (web_url.blood, web_encoding.blood, web_json_buffer.blood)
+│   │   └── src/                  # pure-Blood Web Standards (web_url.blood, web_encoding.blood, web_buffer.blood, web_cabi.blood)
 │   ├── compiler/                 # Pure-Blood compiler (`jam_compiler`, zero FFI/QuickJS)
 │   │   └── src/
 │   │       ├── bundler/          # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
@@ -114,14 +114,14 @@ jam/
 │   │   ├── src/                  # Event loop, FFI, IPC, HTTP host proxy, zygote fork server, build engine
 │   │   │   ├── runtime.blood     # Core runtime setup
 │   │   │   ├── ffi/              # FFI bindings (ffi.blood)
-│   │   │   ├── web/              # Native Blood QuickJS-NG WebIDL bindings (web_js.blood, web_native.blood)
+│   │   │   ├── web/              # QuickJS-NG Web Standards integration tests (web_native_tests.blood)
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
 │   │   │   └── ipc/              # Backpressured host/worker IPC, zygote process fork-servers (zygote.blood, host_ipc.blood)
 │   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
 │   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .jam, bump arenas, _Static_assert layout locks
 │   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
 │   │   │   ├── qjs_adapter.h/.c  # Thin, swappable adapter over QuickJS-NG
-│   │   │   ├── web_qjs.h / .c    # Stateless QuickJS-NG C-API marshaling primitives for Blood WebIDL bindings
+│   │   │   ├── web_qjs.h / .c    # Thin declarative QuickJS-NG C bindings calling Blood `@c_fn` entrypoints
 │   │   │   ├── zygote.h / .c     # Minimal fork/reexec & worker slot C-ABI runtime primitives
 │   │   │   ├── sandbox.h         # Sandbox C-ABI declarations
 │   │   │   ├── sandbox_linux.c   # Linux namespaces, capabilities, cgroups v2, sealed memfd
@@ -152,8 +152,8 @@ Rather than depending on an external full TypeScript type checker, Jam owns a pu
    - 100% parity on the upstream TypeScript 7.1.2 binder corpus.
 3. **Modern ESNext TS/JSX Transpiler & Source Map v3 Encode (`packages/ts/src/emit/`):**
    - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encoding.
-4. **Future Typed SSA Analysis (Milestone 8):**
-   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 8, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
+4. **Future Typed SSA Analysis (Milestone 7):**
+   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 7, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
 
 ---
 
@@ -410,16 +410,16 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 - **Single-format pub/sub fan-out:** Broadcast topics frame a message **once** into a byte buffer and fan out the pre-framed bytes across subscribed sockets.
 
 ### 9.5 Unified Non-Blocking TLS Shim (`packages/runtime/c/tls_shim.{h,c}`)
-- Link **BoringSSL / OpenSSL** once (shared with Milestone 2 WebCrypto) via a thin stateless C11 shim (~120 lines) exposing non-blocking `SSL_do_handshake`, `SSL_read`, and `SSL_write` returning explicit tri-state codes (`OK(n)`, `WANT_READ`, `WANT_WRITE`, `EOF`, `ERR`), with SNI, ALPN, and root CA verification.
+- Link **BoringSSL / OpenSSL** once (shared with Milestone 1 WebCrypto) via a thin stateless C11 shim (~120 lines) exposing non-blocking `SSL_do_handshake`, `SSL_read`, and `SSL_write` returning explicit tri-state codes (`OK(n)`, `WANT_READ`, `WANT_WRITE`, `EOF`, `ERR`), with SNI, ALPN, and root CA verification.
 - Because the shim is purely non-blocking and poll-driven by Blood's `kqueue`/`epoll` loop, **the exact same TLS transport powers both**:
   1. **Inbound HTTPS / WSS** termination (when running directly without an external L7 proxy).
-  2. **Outbound `fetch()` egress** (Milestone 5): host DNS resolution → strict SSRF IP validation (blocking loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`, cloud metadata `169.254.169.254`) → IP-pinned `jam_os_tcp_connect_nonblocking` (anti-DNS-rebinding) → non-blocking TLS handshake → HTTP/1.1 keep-alive connection pool.
+  2. **Outbound `fetch()` egress** (Milestone 4): host DNS resolution → strict SSRF IP validation (blocking loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`, cloud metadata `169.254.169.254`) → IP-pinned `jam_os_tcp_connect_nonblocking` (anti-DNS-rebinding) → non-blocking TLS handshake → HTTP/1.1 keep-alive connection pool.
 
 ### 9.6 Phased Implementation Plan
 1. **Phase 1 (Event Loop & Zero-Copy Buffers):** Add `jam_os_ev_*` (`kqueue`/`epoll`) + `SO_REUSEPORT` + `TCP_NODELAY` in `packages/runtime/c/os_shim.{h,c}`; migrate `http_host.blood` off `poll(2)` to generational `ConnToken` slots, shared `rx`/`tx` cork buffers, 1 s cached `Date:`, and coarse sweep timers.
 2. **Phase 2 (Fast HTTP/1.1 & Streaming Bodies):** Convert `parse_http1_request` to zero-copy spans with SIMD scanning, add streaming `Transfer-Encoding: chunked` wired to `WINDOW_UPDATE` credits, and extend `pkg/verify` `HttpConnSm`.
-3. **Phase 3 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` alongside Milestone 2 BoringSSL/OpenSSL linkage; build the SSRF-pinned outbound `fetch()` egress pool (Milestone 5) on the same loop.
-4. **Phase 4 (WebSockets & Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks) and a radix `HttpRouter` for Milestone 6 host/path/tenant routing.
+3. **Phase 3 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` alongside Milestone 1 BoringSSL/OpenSSL linkage; build the SSRF-pinned outbound `fetch()` egress pool (Milestone 4) on the same loop.
+4. **Phase 4 (WebSockets & Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks) and a radix `HttpRouter` for Milestone 5 host/path/tenant routing.
 
 ---
 

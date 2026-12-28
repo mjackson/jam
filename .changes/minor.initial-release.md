@@ -7,4 +7,4 @@ npx jam build worker.ts -o worker.jam
 npx jam serve worker.jam --port 8787
 ```
 
-Includes native implementations of `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `JSON`, `FormData`, `DOMException`, `Buffer`, and a minimal `Response` shim.
+Includes native implementations of `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `FormData`, `DOMException`, `Buffer`, and a minimal `Response` shim.

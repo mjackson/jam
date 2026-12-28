@@ -70,13 +70,12 @@ See [examples/](examples/) for more runnable apps, including [`hello`](examples/
 - `URL`, `URLSearchParams`
 - `TextEncoder`, `TextDecoder`
 - `atob`, `btoa`
-- `JSON`
 - `FormData`
 - `DOMException`
 - `Buffer`
 - `Response` (minimal shim)
 
-See the [Roadmap](ROADMAP.md) for upcoming WebCrypto, Events/Abort/Timers, Streams, and full Fetch (`Headers`, `Request`, `Response`, outbound `fetch()`).
+QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers. See the [Roadmap](ROADMAP.md) for upcoming WebCrypto, Events/Abort/Timers, Streams, and full Fetch (`Headers`, `Request`, `Response`, outbound `fetch()`).
 
 ## Benchmarks
 

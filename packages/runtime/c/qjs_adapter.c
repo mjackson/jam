@@ -15,8 +15,7 @@ struct JamQjsRuntime {
     size_t mem_limit_bytes;
     size_t mem_used_bytes;
     int32_t oom_hit;
-    JSClassID web_obj_cls;
-    JSClassID web_cache_cls;
+    JamWebClasses web_cls;
 };
 
 typedef struct JamTrackedHandle {
@@ -145,13 +144,9 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
     }
 }
 
-uint32_t jam_qjs_web_obj_class(void *js_ctx) {
+const JamWebClasses *jam_qjs_web_classes(void *js_ctx) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque((JSContext *)js_ctx) : NULL;
-    return (qctx && qctx->rt_wrap) ? qctx->rt_wrap->web_obj_cls : 0u;
-}
-uint32_t jam_qjs_web_cache_class(void *js_ctx) {
-    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque((JSContext *)js_ctx) : NULL;
-    return (qctx && qctx->rt_wrap) ? qctx->rt_wrap->web_cache_cls : 0u;
+    return (qctx && qctx->rt_wrap) ? &qctx->rt_wrap->web_cls : NULL;
 }
 
 void jam_qjs_release_request_handles(JamQjsContext *ctx) {
@@ -321,7 +316,7 @@ JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes) {
     JS_SetMemoryLimit(rt, 0);
     JS_SetGCThreshold(rt, 256u * 1024u);
     JS_SetMaxStackSize(rt, 4 * 1024 * 1024);
-    if (jam_web_init_runtime(rt, &wrap->web_obj_cls, &wrap->web_cache_cls) != 0) {
+    if (jam_web_init_runtime(rt, &wrap->web_cls) != 0) {
         JS_FreeRuntime(rt);
         free(wrap);
         return NULL;
