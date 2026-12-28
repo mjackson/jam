@@ -31,14 +31,6 @@ uint64_t jam_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-int64_t jam_os_epoch_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-        return 0;
-    }
-    return (int64_t)ts.tv_sec * 1000ll + (int64_t)(ts.tv_nsec / 1000000l);
-}
-
 int32_t jam_os_fill_random(uint8_t *buf, size_t len) {
     if (!buf && len > 0) {
         return -1;

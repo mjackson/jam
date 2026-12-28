@@ -10,7 +10,6 @@ extern "C" {
 
 /* Stateless POSIX/OS syscall wrappers for Blood host & runtime modules. */
 uint64_t jam_now_ns(void);
-int64_t jam_os_epoch_ms(void);
 int32_t jam_os_fill_random(uint8_t *buf, size_t len);
 
 int32_t jam_os_tcp_listen(uint16_t port);

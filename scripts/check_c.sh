@@ -13,7 +13,6 @@ set -euo pipefail
 ALLOWED_FILES=(
     "packages/runtime/c/aot_abi.c"
     "packages/runtime/c/aot_abi.h"
-    "packages/runtime/c/ipc.h"
     "packages/runtime/c/os_shim.c"
     "packages/runtime/c/os_shim.h"
     "packages/runtime/c/qjs_adapter.c"

@@ -145,11 +145,6 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
     }
 }
 
-uint32_t jam_qjs_get_active_stream_id(void *js_ctx) {
-    if (!js_ctx) return 0u;
-    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque((JSContext *)js_ctx);
-    return (qctx && qctx->active_req) ? qctx->active_req->stream_id : 0u;
-}
 uint32_t jam_qjs_web_obj_class(void *js_ctx) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque((JSContext *)js_ctx) : NULL;
     return (qctx && qctx->rt_wrap) ? qctx->rt_wrap->web_obj_cls : 0u;

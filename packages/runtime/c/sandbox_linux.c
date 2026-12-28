@@ -85,10 +85,6 @@ static int drop_all_capabilities(void) {
     return syscall(SYS_capset, &hdr, data) == 0 ? 0 : -1;
 }
 
-int32_t jam_sandbox_posture(void) {
-    return JAM_SANDBOX_LINUX_FULL;
-}
-
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
     if (out_has_namespaces) {
         *out_has_namespaces = 0;

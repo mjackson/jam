@@ -12,10 +12,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-int32_t jam_sandbox_posture(void) {
-    return JAM_SANDBOX_PROCESS_ONLY;
-}
-
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
     if (out_has_namespaces) {
         *out_has_namespaces = 0;
