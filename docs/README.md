@@ -17,14 +17,13 @@ Zero-JIT, isolated JavaScript workers in under 1ms. `jam` compiles TypeScript an
 ### Security & Reference
 
 5. **[Security & Isolation](./05-security-and-isolation.md)** — Threat model, artifact verification, sealed-FD loading, and Linux vs. macOS sandboxing.
-6. **[Web APIs & CLI Reference](./06-web-apis-and-cli-reference.md)** — Built-in Web Platform globals, usage examples, upcoming APIs, and the full CLI reference.
+6. **[Web APIs & CLI Reference](./06-web-apis-and-cli-reference.md)** — Built-in Web Platform globals, usage examples, and the full CLI reference.
 
 ## Further Reading
 
 - [Examples](../examples/) — Runnable worker apps (`hello`, `aot-compute`, `web-api`, `multi-file`).
 - [Architecture Design (DESIGN.md)](../DESIGN.md) — System internals, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC protocol, and host networking engine.
 - [Development Guide](../DEVELOPMENT.md) — Building `jam` from source, running tests, conformance suites, and benchmarks.
-- [Roadmap](../ROADMAP.md) — Planned milestones, including `jam.json` configuration, multi-tenant routing, WebCrypto, Streams, and Fetch.
 
 ---
 
