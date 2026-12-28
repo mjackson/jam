@@ -137,7 +137,7 @@ python3 bench/compare.py
 
 See [AGENTS.md](AGENTS.md) for the full set of engineering rules. Highlights:
 
-- **Blood-first language boundary:** Parsers, verifiers, protocol codecs, multiplexers, schedulers, HTTP proxy, compiler, and Web Standards must be written in Blood. First-party C in `packages/runtime/c/` is strictly limited to thin, stateless syscall, QuickJS-NG marshaling, and `aot_abi` glue listed in `scripts/check_c.sh`.
+- **Blood-first language boundary:** Parsers, verifiers, protocol codecs, multiplexers, schedulers, HTTP proxy, compiler, and Web Standards must be written in Blood. First-party C in `packages/runtime/c/` is restricted to cohesive, verified OS/sandbox, C-library, and `aot_abi` shims listed in `scripts/check_c.sh`.
 - **Test organization:** Place tests in sibling `*_tests.blood` files next to the module under test, and verify stateful protocols with `pkg/verify`. Never name tests after ephemeral milestones.
 - **Git worktrees:** Keep `main` synced with `origin/main` and do all work in a dedicated worktree and branch:
 

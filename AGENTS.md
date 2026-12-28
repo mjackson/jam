@@ -11,7 +11,7 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
   3. AOT `.jam` (`JAM1`) C-ABI glue (`aot_abi`).
 - **Optimize for clean FFI boundaries, not artificial C line-count minimization:** Prefer a cohesive, `-Werror`/`clang --analyze`/sanitizer-verified C shim with a narrow FFI boundary over fine-grained raw-pointer FFI ping-pong from Blood—while keeping untrusted parsing, protocol state machines, and resource ownership policy in Blood.
 - **Strictly forbidden in `packages/runtime/c/*.c`:**
-  - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O/JAM1 verification, JSON, URLs, IPC payload codecs).
+  - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O object linking, JAM1 verification, JSON, URLs, IPC payload codecs).
   - Complex multi-stream state machines, schedulers, or routing tables.
   - Embedding large JavaScript source files as C string literals.
   - Unsafe libc functions (`strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `sscanf`).

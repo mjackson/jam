@@ -85,8 +85,8 @@ without installing the Blood toolchain.
     `actions/attest-build-provenance@v2`, git tag `vX.Y.Z`, and GitHub Release
     -> `publish-npm` via OIDC Trusted Publishing with `id-token: write`, no
     long-lived `NPM_TOKEN`).
-  - Document `npx jam` / `npm install -g jam` installation (and system `clang` /
-    `ld.lld` prerequisite for `jam build`) in `README.md`.
+  - Document `npx jam` / `npm install -g jam` installation (and system `clang`
+    prerequisite for `jam build`) in `README.md`.
 
 **Acceptance:** `make changes-validate`, `make changes-preview`, and
 `make package` pass on `darwin-arm64`, `linux-x64`, and `linux-arm64`; merging
