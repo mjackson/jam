@@ -71,7 +71,7 @@ The Blood workspace (`workspace.blood`) contains eight members:
 
 | Path | Package | Purpose |
 | --- | --- | --- |
-| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, `Buffer`) and typed `@c_fn` C-ABI entrypoints. |
+| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, `Buffer`, WebCrypto `crypto`/`SubtleCrypto`/`CryptoKey`) and typed `@c_fn` C-ABI entrypoints. |
 | `packages/ts` | `jam_ts` | Native Blood TypeScript/JavaScript lexer, parser, and binder. |
 | `packages/compiler` | `jam_compiler` | Bundler, IR lowering, LLVM IR emitter, pure-Blood flat `.o` → `.jam` linker (`jam_linker.blood`), and `JAM1` artifact verifier. |
 | `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
