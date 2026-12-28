@@ -4,7 +4,7 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
 
 ## 1. Language Boundary Policy (Blood Default, Strict C Allowlist)
 
-- **Default language is Blood (`packages/*/src/`).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
+- **Default language is Blood (`packages/*/src/` across five layered packages: `packages/ts` (`jam_ts`), `packages/web` (`jam_web`), `packages/compiler` (`jam_compiler`), `packages/runtime` (`jam_runtime`), `packages/cli` (`jam`)).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
 - **C (`packages/runtime/c/`) is strictly restricted to thin, stateless glue** for capabilities Blood cannot express directly:
   1. Raw OS/POSIX/Linux/macOS syscall wrappers (`fork`, `dlopen`/`dlsym`, `socketpair`/`SCM_RIGHTS`, `poll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`).
   2. Flat QuickJS-NG C-API marshaling (because QuickJS-NG relies on C inline functions/macros/unions).
@@ -20,7 +20,7 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
 
 All changes **MUST** pass every gate before landing:
 
-1. `make check` — runs `blood check`, `blood lint` (0 findings), and `make check-c`.
+1. `make check` — runs `make check-c` (`scripts/check_c.sh`), `make check-web-js` (`scripts/gen_web_globals.py --check`), and `blood check` (note `blood lint` runs under `make lint` and `make test`).
 2. `make check-c` (`scripts/check_c.sh`) — enforces:
    - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files.
    - Hard first-party C line-count ceiling (`MAX_C_LOC`, ratcheted downward as C is replaced by Blood).
@@ -40,7 +40,7 @@ All changes **MUST** pass every gate before landing:
 
 Before writing code for any new feature or milestone:
 1. State the exact files to add/modify and the language of each file.
-2. List any new FFI symbol in `package.blood` and explain why Blood cannot implement it directly.
+2. List any new FFI symbol in `packages/runtime/package.blood` and explain why Blood cannot implement it directly.
 3. Keep C shims stateless and minimal; keep ownership, state, and parsing in Blood.
 
 ## 5. Git & Worktree Workflow
@@ -48,4 +48,4 @@ Before writing code for any new feature or milestone:
 - **Always keep `main` synced with `origin/main`:** Do not work directly in the `main` checkout or leave uncommitted changes on `main`. Fetch/fast-forward `main` against `origin/main` before branching and after landing.
 - **Do all work in a separate `git worktree`:** Create a dedicated worktree and branch for every task (e.g., `git worktree add ../jam-<topic> -b <topic> origin/main`) so concurrent agents never collide in the same working tree.
 - **Clean landing:** Once all verification gates pass, rebase/fast-forward onto `main`, push to `origin/main`, and remove the temporary worktree (`git worktree remove ../jam-<topic>`).
-- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt`, `tools/ts_conformance` → `.cache/jam-ts-conformance`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
+- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.sh`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).

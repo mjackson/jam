@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Minimal OS/C-ABI bootstrap primitives for the Blood Zygote & Worker event loops
- * (`src/ipc/worker_loop.blood`). All IPC framing, stream state machines, flow control,
+ * (`packages/runtime/src/ipc/worker_loop.blood` and `packages/runtime/src/ipc/zygote.blood`). All IPC framing, stream state machines, flow control,
  * and scheduling live in native Blood. */
 
 typedef struct JamWorkerRt JamWorkerRt;

@@ -88,13 +88,13 @@ pass before moving on.
 - [x] Finalize [docs/architecture.md](architecture.md) covering the
   compiler, memory model, sandbox, IPC protocol, and capability set.
 - [x] Integrate the zero-capability native TypeScript frontend (`packages/ts`, package `jam_ts`):
-  - SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, `LineIndex`, and `Bindings` (100% parity on the upstream TypeScript 7.1.2 scanner and syntax/binder corpus via `make ts-upstream`).
+  - SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, `LineIndex`, and `Bindings` (100% parity on the upstream TypeScript 7.1.2 scanner and syntax/binder corpus including `packages/ts/src/binder/binder.blood` via `make ts-upstream` and `tools/ts_conformance/harness/`).
   - Checker-free modern ESNext TS/JSX transpiler and Source Map v3 encoder/decoder (`packages/ts/src/emit/`).
   - Jam-local `IrType` inference and `typeof` control-flow narrowing (`packages/compiler/src/analysis/types.blood`).
 - [x] Initialize `~/Projects/jam` Blood workspace (`workspace.blood`, member packages like `packages/ts`, `packages/compiler`, `packages/runtime`, `packages/cli`, `packages/web` depending on local `packages/ts` and standard libraries, `Makefile`, CI/check targets) with zero external TypeScript compiler dependencies.
 - [x] Vendor pinned **QuickJS-NG** under `packages/runtime/vendor/quickjs-ng/` and build
-  a minimal C11 glue static library (`packages/runtime/c/qjs_adapter.h/.c`,
-  `packages/runtime/c/aot_abi.h/.c`) linked cleanly on both Linux and macOS.
+  a minimal C11 glue static library (`packages/runtime/c/qjs_adapter.*`,
+  `packages/runtime/c/aot_abi.*`) linked cleanly on both Linux and macOS.
 - [x] Add toolchain preflight checks for `opt`, `llc`, and `clang` (verifying
   LLVM version, PIC `.so`/`.dylib` emission, and target triple detection).
 
@@ -127,13 +127,13 @@ Worker before expanding language or API coverage.
   - Driver invoking `clang -O3 -fPIC -shared` to produce `worker.so` (Linux) / `worker.dylib` (macOS).
 - [x] Implement **Tier-2 per-request bump arena** in `packages/runtime/c/aot_abi.c`
   (64 KB initial chunk, bounded growth, `O(1)` reset on request completion).
-- [x] Implement the **pre-warmed zygote fork-server** (`packages/runtime/c/zygote.c`, `packages/runtime/src/runtime.blood`)
+- [x] Implement the **pre-warmed zygote fork-server** (`packages/runtime/c/zygote.c`, `packages/runtime/src/runtime.blood`, `packages/runtime/src/ipc/zygote.blood`, and `packages/runtime/src/ffi/ffi.blood`)
   with `fork()` → `dlopen()` → `kqueue`/`epoll` event loop serving concurrent requests.
 - [x] Implement minimal **multiplexed binary IPC** (`packages/runtime/c/ipc.h`, `packages/runtime/src/ipc/host_ipc.blood`, `packages/runtime/src/ipc/worker_loop.blood`) over Unix
   domain `socketpair` (`REQ_HEAD`, `REQ_BODY`, `RES_HEAD`, `RES_BODY`,
   `STREAM_END`, `SCM_RIGHTS` FD passing) and a minimal HTTP/1.1 keep-alive host proxy (`packages/runtime/src/host/http_host.blood`) with `Request` and
   `Response` objects.
-- [x] Build the **Milestone 1 benchmark harness** (`bench/compare.py`, `bench/hello.ts`, `bench/compute.ts`, `bench/qjs_bench.c`, `jam bench`):
+- [x] Build the **Milestone 1 benchmark harness** (`bench/compare.py`, `bench/hello.ts`, `bench/compute.ts`, `bench/qjs_bench.c`, `packages/runtime/src/bench.blood`, `jam bench`):
   - Workloads: hello-world JSON response, typed numeric `async fetch` loop (`computeSum(1000)` + `bonus`), and multi-tenant density test (100 workers).
   - Measured head-to-head on Apple Silicon macOS (2026-12-23) against **Bun 1.5.0 (`--compile --aot`)** and **QuickJS-NG**:
     - **Artifact size:** `jam` **33.5 KB** (`.dylib`) vs Bun 1.5.0 **51.1 MB** standalone / **606.6 KB** `--no-compile-runtime` vs QuickJS-NG **1.16 MB**.
@@ -298,17 +298,17 @@ false HTTP `408`s while tight CPU loops still abort cleanly.
     streaming decoder state) plus `atob` / `btoa`.
   - `JSON` (`parse` / `stringify`) backed by Blood's `std.json`.
   - Minimal Node `Buffer` (UTF-8 / Base64 / Hex encode/decode, slicing, concat).
-- [x] **Thin dual-binding layer in `jam` (`packages/runtime/src/web/web_bridge.blood`, `packages/web/src/web_globals.blood`, `packages/runtime/c/web_bridge.*`, `packages/runtime/c/web_qjs.*`):**
+- [x] **Thin dual-binding layer in `jam` (`packages/runtime/src/web/web_bridge.blood`, `packages/web/src/web_globals.blood`, `packages/web/js/*.js`, `tools/wpt/manifest.json`, `packages/runtime/c/web_bridge.*`, `packages/runtime/c/web_qjs.*`):**
   - Expose native Blood implementations via `JamHostApi` (reverse-FFI / C-ABI
     function pointers) for pure-AOT workers and via thin QuickJS-NG
     `globalThis` wrappers for hybrid workers.
 
 **Acceptance check (4B — WPT).** Passes:
-- `wpt/url/` (`urltestdata.json`, `setters_tests.json`, `toascii.json`,
-  `urlsearchparams-*.any.js`)
-- `wpt/encoding/` (`textencoder-*.any.js`, `textdecoder-*.any.js`, UTF-8
-  BOM/fatal/streaming tests)
-- `wpt/html/webappapis/atob/`
+- `.cache/wpt/url/` (`urltestdata.json`, `setters_tests.json`, `toascii.json`,
+  `urlsearchparams-*.any.js` inside `tools/wpt/manifest.json`)
+- `.cache/wpt/encoding/` (`textencoder-*.any.js`, `textdecoder-*.any.js`, UTF-8
+  BOM/fatal/streaming tests inside `tools/wpt/manifest.json`)
+- `.cache/wpt/html/webappapis/atob/` (defined in `tools/wpt/manifest.json`)
 
 Verified both standalone in Blood (zero QuickJS) and inside `jam` across
 pure-AOT (zero QuickJS init) and QuickJS-NG fallback workers.
@@ -332,7 +332,7 @@ pure-AOT (zero QuickJS init) and QuickJS-NG fallback workers.
     IDs** rather than raw C/Blood heap pointers inside user-visible objects or
     coroutine frames.
 
-**Acceptance check (4C — WPT).** Passes `wpt/WebCryptoAPI/`
+**Acceptance check (4C — WPT).** Passes `.cache/wpt/WebCryptoAPI/` (as mapped in `tools/wpt/manifest.json`)
 (`getRandomValues.any.js`, `randomUUID.https.any.js`, `digest/`,
 `sign_verify/`, `encrypt_decrypt/`, `generateKey/`, `import_export/`,
 `derive_bits_keys/`) both standalone in Blood and inside `jam` (pure-AOT +
@@ -358,11 +358,11 @@ QuickJS-NG).
     IPC events.
 
 **Acceptance check (4D — WPT).** Passes:
-- `wpt/dom/events/` (`EventTarget-*.any.js`)
-- `wpt/dom/abort/` (`AbortController-*.any.js`, `AbortSignal-*.any.js`)
-- `wpt/html/webappapis/timers/` and `wpt/html/webappapis/microtask-queuing/`
-- `wpt/html/webappapis/structured-clone/` (Workers-relevant subset)
-- `wpt/console/`
+- `.cache/wpt/dom/events/` (`EventTarget-*.any.js` inside `tools/wpt/manifest.json`)
+- `.cache/wpt/dom/abort/` (`AbortController-*.any.js`, `AbortSignal-*.any.js` inside `tools/wpt/manifest.json`)
+- `.cache/wpt/html/webappapis/timers/` and `.cache/wpt/html/webappapis/microtask-queuing/` (mapped in `tools/wpt/manifest.json`)
+- `.cache/wpt/html/webappapis/structured-clone/` (Workers-relevant subset inside `tools/wpt/manifest.json`)
+- `.cache/wpt/console/` (mapped in `tools/wpt/manifest.json`)
 
 ### Milestone 4E — WHATWG Streams (`ReadableStream`, `WritableStream`, `TransformStream`)
 
@@ -378,9 +378,9 @@ QuickJS-NG).
     opaque slots) so Milestone 7 can cleanly distinguish hibernatable vs.
     live-stream handles.
 
-**Acceptance check (4E — WPT).** Passes `wpt/streams/` (`readable-streams/`,
+**Acceptance check (4E — WPT).** Passes `.cache/wpt/streams/` (`readable-streams/`,
 `writable-streams/`, `transform-streams/`, `readable-byte-streams/`, `piping/`,
-`queuing-strategies-*.any.js`) plus `jam` multiplexed SSE / large-body
+`queuing-strategies-*.any.js` as registered in `tools/wpt/manifest.json`) plus `jam` multiplexed SSE / large-body
 backpressure tests.
 
 ### Milestone 4F — `Headers`, `Request`, `Response`, outbound `fetch()`, `ctx.waitUntil()` & `env` bindings
@@ -408,9 +408,9 @@ backpressure tests.
     shared memory.
 
 **Acceptance check (4F — WPT & security).**
-1. Passes `wpt/fetch/api/headers/`, `wpt/fetch/api/request/`,
-   `wpt/fetch/api/response/`, and local-server `wpt/fetch/api/basic/`,
-   `wpt/fetch/api/redirect/`, and `wpt/fetch/api/abort/`.
+1. Passes `.cache/wpt/fetch/api/headers/`, `.cache/wpt/fetch/api/request/`,
+   `.cache/wpt/fetch/api/response/`, and local-server `.cache/wpt/fetch/api/basic/`,
+   `.cache/wpt/fetch/api/redirect/`, and `.cache/wpt/fetch/api/abort/` (all defined in `tools/wpt/manifest.json`).
 2. Egress & lifecycle integration tests verify blocked SSRF targets/redirects
    (`127.0.0.1`, `::ffff:127.0.0.1`, `169.254.169.254`), streaming `fetch()`
    request/response bodies with backpressure, `await fetch()` surviving beyond
@@ -440,7 +440,7 @@ fuzz testing.
   - Per-function hybrid lowering so a single unsupported construct demotes only
     that function to QuickJS-NG instead of the whole worker.
   - Expand native AOT lowering: closed-world object/record shapes (using
-    `fixpoint.blood` layouts), `Array<T>`/`Uint8Array`, `for`/`for..of`,
+    `packages/compiler/src/analysis/fixpoint.blood` layouts), `Array<T>`/`Uint8Array`, `for`/`for..of`,
     closures with captured environments, `try/catch/finally`, `switch`, and
     direct LLVM IR calls into the native Blood `JSON`, `Headers`, and `URL`
     host fast paths.
