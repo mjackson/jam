@@ -56,15 +56,6 @@ curl http://127.0.0.1:8787/world
 
 See [examples/](examples/) for more runnable apps, including [`hello`](examples/hello/), [`aot-compute`](examples/aot-compute/), [`web-api`](examples/web-api/), and [`multi-file`](examples/multi-file/).
 
-## CLI Reference
-
-| Command | Description |
-| --- | --- |
-| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Compile (and bundle if multi-file) a worker into a verified flat `.jam` (`JAM1`) artifact, auditing any `package.json` manifests automatically. |
-| `jam serve <worker.jam> [--port 8787]` | Spawn a sandboxed worker from a zygote and serve it over HTTP/1.1. |
-| `jam --version` / `-v` | Print the `jam` version. |
-| `jam --help` / `-h` | Print CLI usage information. |
-
 ## Supported Web APIs
 
 `jam` currently provides built-in native implementations of:
