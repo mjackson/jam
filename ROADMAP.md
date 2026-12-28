@@ -8,13 +8,18 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 ## Shared Invariants for Remaining Work
 
 1. **Blood-first dual bindings:** Core Web APIs live in pure Blood
-   (`packages/web`, CoW-clean with no mutable global caches) exposed via
-   `JamHostApi` for pure-AOT workers and zero-JS per-global lazy native Blood
-   bindings (`packages/runtime/src/web/web_{js,native}.blood`) for QuickJS-NG.
-2. **Opaque handles:** Native per-request resources (`CryptoKey`, timers,
-   `AbortSignal`, streams, `Headers`/`Request`/`Response`, outbound `fetch`)
-   use generational IDs in `WebHandleTable`—never raw pointers exposed to JS—and
-   tear down deterministically on stream close.
+   (`packages/web`, CoW-clean with no mutable global caches, owning untrusted
+   parsing, state machines, codecs, and resource ownership) and export typed
+   `@c_fn` C-ABI entrypoints shared directly by pure-AOT LLVM workers
+   (`JamHostApi`) and thin, declarative QuickJS-NG C bindings
+   (`JSCFunctionListEntry` tables in `.rodata` under `packages/runtime/c/`)—no
+   fine-grained FFI ping-pong trampolines or duplicate binary wire bridges.
+2. **Opaque handles:** Once Milestones 2–5 introduce handle-backed native
+   per-request resources (`CryptoKey`, timers, `AbortSignal`, streams,
+   `Headers`/`Request`/`Response`, outbound `fetch`), they use generational IDs
+   in `WebHandleTable`—never raw pointers exposed to JS—and tear down
+   deterministically on stream close. (Avoid allocating an unused handle table
+   before those resources exist.)
 3. **Zero ambient authority:** All clocks, randomness, and external I/O flow
    exclusively through `JamHostApi` (`clock_now_ns`, `clock_epoch_ms`,
    `fill_random`) and framed host↔worker IPC—zero direct worker OS/net/FS
@@ -22,7 +27,73 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 
 ---
 
-## Milestone 1 — WebCrypto (`crypto` & `SubtleCrypto`)
+## Milestone 1 — Codebase Cleanup & Native Web Binding Simplification
+
+- [ ] **Native Web binding simplification (`packages/web/`, `packages/runtime/c/`, `packages/runtime/src/web/`):**
+  - Export direct, typed `@c_fn` C-ABI entrypoints from pure Blood
+    (`packages/web`) for `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`,
+    `atob`/`btoa`, `FormData`, `DOMException`, and `Buffer`.
+  - Replace the 2,958-LOC integer-handle trampoline VM
+    (`packages/runtime/c/web_qjs.{h,c}`, `packages/runtime/src/web/web_js.blood`,
+    `packages/runtime/src/web/web_native.blood`) with thin, declarative
+    QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` +
+    `JS_GetOpaque2`, zero untrusted parsing in C, 1 C→Blood call per mutating
+    operation, and 0 crossings for cached property getters).
+  - Delete the dead binary wire-protocol bridge
+    (`packages/runtime/c/web_bridge.{h,c}`,
+    `packages/runtime/src/web/web_bridge.blood`,
+    `packages/web/src/web_opcodes.blood`, `scripts/check_web_opcodes.py`, and
+    `make check-web-opcodes`), and remove the inaccurate native `JSON` global
+    claim (`web_json_canonicalize` in `packages/web/src/web_json_buffer.blood`,
+    `README.md`, `docs/architecture.md`) where QuickJS-NG's built-in `JSON` is
+    used.
+- [ ] **Remove orphaned forward-compatibility seams & dead runtime/ABI plumbing (`packages/runtime/`, `packages/compiler/`, `packages/web/`):**
+  - Remove the unallocated per-worker `WebHandleTable` wiring
+    (`packages/web/src/web_handles*.blood`,
+    `packages/runtime/src/ipc/worker_loop.blood`, `JamRequestCtx.web_handles`)
+    until Milestones 2–5 add handle-backed resources.
+  - Remove unused `JamHostApi` slots (`web_call`, `clock_now_ns`,
+    `clock_epoch_ms`, `fill_random`) until emitted/wired by the compiler, and
+    drop the unused `JamWorkerDescriptor.artifact_hash[32]` field along with the
+    duplicate hand-rolled `sha256_bytes` in
+    `packages/compiler/src/llvm/emit.blood` (`JAM1` already computes and
+    verifies its header SHA-256 via `std.crypto.Sha256` in `jam_linker.blood`).
+  - Remove dead `so_path` serialization across zygote spawn IPC
+    (`packages/runtime/src/ipc/{zygote,worker_loop}.blood`,
+    `packages/runtime/src/ffi/ffi.blood`, `packages/runtime/c/zygote.{h,c}`).
+  - Remove dead production helpers only called by tests
+    (`is_safe_npm_pkg_spec` / `safe_npm_install_args` in
+    `packages/runtime/src/security/build_guard.blood`, smoke wrappers in
+    `packages/runtime/src/qjs.blood`, and `jam_qjs_test_req_*` test harness
+    exports in `packages/runtime/c/qjs_adapter.c` / `ffi.blood`).
+  - Clean up stale `.so`/`dlopen`/historical-milestone references
+    (`compile_ll_to_shared` in `packages/runtime/src/build/build.blood`,
+    `.so`/`.dylib` temp paths and `dlopen` comments in tests, and obsolete
+    `Milestone *` comments in `aot_abi.h`, `qjs_adapter.{h,c}`, and
+    `emit.blood`).
+- [ ] **Trim unused `packages/ts` baggage & audit unwired compiler analysis (`packages/ts/`, `packages/compiler/`, `tools/ts_conformance/`):**
+  - Prune unused `jam_ts` subsystems never called by `packages/compiler`:
+    JSDoc type-system parser (`packages/ts/src/syntax/jsdoc*.blood`), Source Map
+    v3 encoder/decoder (`packages/ts/src/emit/source_map*.blood`), unused AST
+    query/visitor library (`packages/ts/src/syntax/query*.blood`), and
+    `tsc`-oracle-only binder quirks/traces
+    (`packages/ts/src/binder/{expando,commonjs}*.blood`, `trace.blood`, and
+    unused `tools/ts_conformance/` harness files).
+  - Audit `packages/compiler/src/analysis/{fixpoint,types}.blood` and either wire
+    or trim unused analysis outputs (`shapes`, `call_targets`, `captures`,
+    unread `AllocTier`, and unused `typeof` narrowing results) so compiler
+    analysis matches actual IR lowering rather than dead pass-through structs.
+
+**Acceptance:** `make test`, `make test-san` (`--asan` / `--ubsan`), and
+`make wpt` pass with zero leaks and full WPT pass parity (`atob`, `encoding`,
+`url`, `urlsearchparams`); `scripts/check_c.sh` passes with updated allowlist
+and zero warnings/analyzer findings; net repo LOC drops substantially with zero
+dead `web_bridge`, unused ABI/IPC plumbing, or trampoline FFI ping-pong
+remaining.
+
+---
+
+## Milestone 2 — WebCrypto (`crypto` & `SubtleCrypto`)
 
 - [ ] Native Blood WebCrypto core (`packages/web`) backed by BoringSSL/OpenSSL
   via a minimal stateless shim in `packages/runtime/c/`:
@@ -40,7 +111,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 2 — Events, Abort, Timers, `console` & `structuredClone`
+## Milestone 3 — Events, Abort, Timers, `console` & `structuredClone`
 
 - [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
   `timeout`, `any`), `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`,
@@ -61,7 +132,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 3 — WHATWG Streams & Encoding Streams
+## Milestone 4 — WHATWG Streams & Encoding Streams
 
 - [ ] Native Blood zero-copy byte-stream ring buffer & backpressure queue
   (backed by `WebHandleTable`), integrated with IPC `WINDOW_UPDATE` streaming
@@ -77,11 +148,11 @@ large-body backpressure tests.
 
 ---
 
-## Milestone 4 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
+## Milestone 5 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
-  `Blob`/`File`, and full `FormData` (replacing the minimal `30_form_data.js`
-  and `50_response.js` shims, including `formData()` body parsing).
+  `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
+  `Response` stubs, including `formData()` body parsing).
 - [ ] SSRF-safe host egress proxy for outbound `fetch()` over framed IPC
   (built on the unified Blood-owned `kqueue`/`epoll` + non-blocking TLS
   networking engine in [docs/architecture.md §9](docs/architecture.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls)):
@@ -100,7 +171,7 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
 
 ---
 
-## Milestone 5 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
+## Milestone 6 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
 
 - [ ] **Per-function hybrid AOT & native lowering (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of the whole
@@ -136,7 +207,7 @@ clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 7 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
