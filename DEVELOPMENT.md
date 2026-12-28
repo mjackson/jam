@@ -146,7 +146,7 @@ See [AGENTS.md](AGENTS.md) for the full set of engineering rules. Highlights:
   git worktree add ../jam-<topic> -b <topic> origin/main
   ```
 
-  Once checks pass, rebase/fast-forward onto `main`, push to `origin/main`, and remove the worktree with `git worktree remove ../jam-<topic>`.
+  Once local checks pass, push the branch, open a PR targeting `main`, wait for the required `CI Gate` check to pass, merge the PR, sync `main` with `git pull --ff-only origin main`, and remove the worktree with `git worktree remove ../jam-<topic>`.
 - **Internal developer tools:** Keep internal dev and conformance CLIs under `tools/` rather than exposing them on the public `jam` CLI.
 
 ## Further Reading
