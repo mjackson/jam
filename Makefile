@@ -1,8 +1,8 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
-PKGS = jam_ts jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
-SAN_PKGS = jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
+PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
+SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
 
 .PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean
 
