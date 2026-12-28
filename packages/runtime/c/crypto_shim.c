@@ -8,11 +8,13 @@
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
+#include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static inline uint32_t read_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -25,9 +27,30 @@ static inline void write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static pid_t g_crypto_init_pid = 0;
+
 int jam_crypto_init(void) {
+    pid_t pid = getpid();
+    if (g_crypto_init_pid == pid) {
+        return 0;
+    }
     /* Never read /etc/ssl/openssl.cnf inside sandboxed workers (seccomp zero-FS). */
-    return OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT, NULL) == 1 ? 0 : -1;
+    if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT, NULL) != 1) {
+        return -1;
+    }
+    /* Eagerly activate the default OpenSSL 3 provider, method store, and DRBG before
+     * Linux seccomp-bpf sealing so post-seal crypto calls require zero filesystem syscalls. */
+    EVP_CIPHER *c = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
+    if (!c) return -1;
+    EVP_CIPHER_free(c);
+    EVP_MD *md = EVP_MD_fetch(NULL, "SHA2-256", NULL);
+    if (!md) return -1;
+    EVP_MD_free(md);
+    uint8_t seed_probe = 0;
+    if (RAND_bytes(&seed_probe, 1) != 1) return -1;
+    OPENSSL_cleanse(&seed_probe, 1);
+    g_crypto_init_pid = pid;
+    return 0;
 }
 
 void jam_crypto_cleanse(void *ptr, size_t len) {
