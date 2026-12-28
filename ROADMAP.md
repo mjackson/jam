@@ -3,7 +3,7 @@
 **Goal:** Zero-JIT, isolated JavaScript workers in under 1ms—packing thousands
 of OS-sandboxed TypeScript and JavaScript workers onto a single machine via
 Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
-[docs/architecture.md](docs/architecture.md) for system design and
+[DESIGN.md](DESIGN.md) for system design and
 [AGENTS.md](AGENTS.md) for language-boundary and verification guardrails.
 
 ## Shared Invariants for Remaining Work
@@ -106,7 +106,7 @@ large-body backpressure tests.
   `Response` stubs, including `formData()` body parsing).
 - [ ] SSRF-safe host egress proxy for outbound `fetch()` over framed IPC
   (built on the unified Blood-owned `kqueue`/`epoll` + non-blocking TLS
-  networking engine in [docs/architecture.md §9](docs/architecture.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls)):
+  networking engine in [DESIGN.md §9](DESIGN.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls)):
   - TLS termination, connection pooling, DNS resolution with IP pinning
     (anti-DNS-rebinding), configurable allow/deny policies, and strict SSRF
     blocking (loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`,
@@ -128,7 +128,7 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
   - Upgrade the host proxy to the Blood-owned `kqueue`/`epoll` + shared
     `rx`/`tx` cork buffer + zero-copy span HTTP/1.1 + WebSocket engine + radix
     `HttpRouter`
-    ([docs/architecture.md §9](docs/architecture.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls))
+    ([DESIGN.md §9](DESIGN.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls))
     behind standard edge proxies (Envoy/Caddy/Pingora) with `trusted_proxies`,
     health checks, and graceful request draining.
   - Build on Milestone 1's sticky pool supervisor with crash-loop backoff,

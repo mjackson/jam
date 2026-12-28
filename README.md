@@ -94,9 +94,10 @@ Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#be
 
 ## Documentation & Contributing
 
+- [User Guide](docs/README.md) — Book-style guide to installing `jam`, writing and building workers, serving `.jam` binaries, security/isolation, and built-in Web APIs.
 - [Examples](examples/) — Runnable worker apps covering pure-AOT compute, Web Standards APIs, and multi-file bundling.
 - [Development Guide](DEVELOPMENT.md) — Building `jam` from source, installing dependencies, running tests, conformance suites, benchmarks, and contributing.
-- [Architecture Design](docs/architecture.md) — System architecture, TypeScript frontend, LLVM IR lowering, memory model, zygote/seccomp isolation, IPC protocol, and host networking engine.
+- [Architecture Design](DESIGN.md) — System architecture, TypeScript frontend, LLVM IR lowering, memory model, zygote/seccomp isolation, IPC protocol, and host networking engine.
 - [Roadmap](ROADMAP.md) — Upcoming milestones, shared invariants, and acceptance criteria.
 - [LICENSE](LICENSE) — MIT License.
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) — QuickJS-NG and Blood toolchain notices.
