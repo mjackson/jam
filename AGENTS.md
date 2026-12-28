@@ -52,7 +52,7 @@ All changes **MUST** pass every gate before landing:
 
 - **Always keep `main` synced with `origin/main`:** Do not work directly in the `main` checkout or leave uncommitted changes on `main`. Fetch/fast-forward `main` against `origin/main` before branching and after landing.
 - **Do all work in a separate `git worktree`:** Create a dedicated worktree and branch for every task (e.g., `git worktree add ../jam-<topic> -b <topic> origin/main`) so concurrent agents never collide in the same working tree.
-- **Clean landing:** Once all verification gates pass, rebase/fast-forward onto `main`, push to `origin/main`, and remove the temporary worktree (`git worktree remove ../jam-<topic>`).
+- **Clean landing via pull request:** `main` is protected by a GitHub ruleset requiring pull requests and the `CI Gate` check (with deletions and force pushes blocked; `v*` release tags are likewise protected from deletion and force-updates). Once local verification gates pass, push the worktree branch to `origin`, open a PR targeting `main`, wait for `CI Gate` to pass, merge the PR (squash, rebase, or merge), sync local `main` (`git pull --ff-only origin main`), and remove the temporary worktree and branch (`git worktree remove ../jam-<topic>` and `git branch -D <topic>`).
 - **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.sh`, `tools/bench` → `.cache/jam-bench`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
 
 ## 6. Release Notes (`.changes/`)

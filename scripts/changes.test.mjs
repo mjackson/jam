@@ -423,11 +423,17 @@ test('npm installer verifies SHA-256, rejects tampering/symlinks/HTTP, recovers 
   const symlinkSha = createHash('sha256').update(symlinkArchive).digest('hex')
 
   const work = mkdtempSync(join(tmpdir(), 'jam-npm-test-'))
+  const baseNpm = join(work, 'npm-base')
   const roNpm = join(work, 'npm-ro')
   const rwNpm = join(work, 'npm-rw')
   const cacheDir = join(work, 'cache')
+  cpSync(join(REPO_ROOT, 'npm'), baseNpm, { recursive: true })
   cpSync(join(REPO_ROOT, 'npm'), roNpm, { recursive: true })
   cpSync(join(REPO_ROOT, 'npm'), rwNpm, { recursive: true })
+  const basePkgPath = join(baseNpm, 'package.json')
+  const basePkg = JSON.parse(readFileSync(basePkgPath, 'utf8'))
+  basePkg.version = '0.11.1'
+  writeFileSync(basePkgPath, JSON.stringify(basePkg, null, 2) + '\n')
   for (const dir of [roNpm, rwNpm]) {
     const pkgPath = join(dir, 'package.json')
     const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
@@ -460,7 +466,7 @@ test('npm installer verifies SHA-256, rejects tampering/symlinks/HTTP, recovers 
     })
     assert.equal(skipRes.status, 0, skipRes.stderr)
 
-    const baselineRes = spawnSync(process.execPath, [join(REPO_ROOT, 'npm', 'bin', 'install.mjs')], {
+    const baselineRes = spawnSync(process.execPath, [join(baseNpm, 'bin', 'install.mjs')], {
       env: { ...process.env, JAM_DOWNLOAD_BASE_URL: 'http://127.0.0.1:1', JAM_CACHE_DIR: cacheDir },
       encoding: 'utf8',
     })
