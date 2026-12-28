@@ -10,163 +10,36 @@ An ahead-of-time (AOT) compiled, ultra-dense TypeScript and JavaScript Workers r
 - **Unified AOT + hybrid pipeline:** Typed single-file workers lower straight to native LLVM machine code (`mode=aot`); multi-file ESM/CJS/JSON projects and dynamic JavaScript bundle automatically into a `hybrid` artifact (`mode=hybrid`) with precompiled QuickJS-NG bytecode.
 - **Zero-`dlopen` sandboxing:** Strict `JAM1` header + SHA-256 verification (with optional Ed25519 signatures), anonymous sealed-FD transfer, symlink-confined bundling with automatic `package.json` lifecycle-script audits, CPU-time/wall-time preemption, and Linux namespaces + `MDWE` + `seccomp-bpf` isolation (with `setrlimit` + `MAP_JIT` parity on macOS).
 
-## Usage Examples
-
-### 1. Pure-AOT TypeScript Worker
-
-Typed single-file workers with `async`/`await` computation and route branching compile directly to native machine code (`mode=aot`).
+## Quick Example
 
 ```ts
 // worker.ts
-async function sumTo(n: number): Promise<number> {
-  let total = 0;
-  let i = 1;
-  while (i <= n) {
-    total += i;
-    i += 1;
-  }
-  return total;
-}
-
 export default {
   async fetch(req: Request): Promise<Response> {
     if (req.url === "/health") {
       return new Response("ok", { status: 200 });
     }
-    const total = await sumTo(1000);
-    return new Response("{\"url\":\"" + req.url + "\",\"sum\":" + total + "}");
+    return new Response("Hello from jam! You requested " + req.url);
   },
 };
 ```
 
-Build and run the worker (pass `--emit-ll` to `jam build` to keep the generated LLVM IR alongside the binary):
+Build and run it as a verified flat `.jam` image:
 
 ```sh
 jam build worker.ts -o worker.jam
 jam serve worker.jam --port 8787
 ```
 
-Query both routes:
-
 ```sh
 curl http://127.0.0.1:8787/health
 # ok
 
-curl http://127.0.0.1:8787/
-# {"url":"/","sum":500500}
+curl http://127.0.0.1:8787/world
+# Hello from jam! You requested /world
 ```
 
-### 2. Web Standards Routing & JSON API
-
-Built-in Web APIs like `URL`, `URLSearchParams`, `btoa`, `TextEncoder`, and `JSON` let you handle query parameters, request bodies, status codes, and response headers with zero external dependencies.
-
-```ts
-// api.ts
-export default {
-  async fetch(req: Request): Promise<Response> {
-    const url = new URL(req.url, "http://localhost");
-
-    if (url.pathname === "/greet") {
-      const name = url.searchParams.get("name") ?? "world";
-      const body = JSON.stringify({
-        greeting: `Hello, ${name}!`,
-        encoded: btoa(name),
-      });
-      return new Response(body, {
-        status: 200,
-        headers: { "content-type": "application/json; charset=utf-8" },
-      });
-    }
-
-    if (req.method === "POST" && url.pathname === "/echo") {
-      const bytes = new TextEncoder().encode(req.body);
-      return new Response(
-        JSON.stringify({ bytes: bytes.byteLength, body: req.body }),
-        { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
-      );
-    }
-
-    return new Response("Not Found", {
-      status: 404,
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    });
-  },
-};
-```
-
-Build, serve, and test each route:
-
-```sh
-jam build api.ts -o api.jam
-jam serve api.jam --port 8787
-```
-
-```sh
-curl "http://127.0.0.1:8787/greet?name=Ada"
-# {"greeting":"Hello, Ada!","encoded":"QWRh"}
-
-curl -X POST -d "hello jam" http://127.0.0.1:8787/echo
-# {"bytes":9,"body":"hello jam"}
-
-curl -i http://127.0.0.1:8787/missing
-# HTTP/1.1 404 Not Found
-# ...
-# Not Found
-```
-
-### 3. Multi-File Bundle, Static Analysis & Verification
-
-`jam build` automatically bundles ESM TypeScript modules and JSON imports into a single verified artifact. You can inspect the bundle and analysis results with `jam analyze`, and verify compiled binaries (or audit `package.json` for risky lifecycle scripts) with `jam verify`.
-
-```json
-// config.json
-{ "service": "pricing", "taxRate": 0.08 }
-```
-
-```ts
-// math.ts
-export function withTax(amount: number, rate: number): number {
-  return Math.round(amount * (1 + rate) * 100) / 100;
-}
-```
-
-```ts
-// index.ts
-import config from "./config.json";
-import { withTax } from "./math";
-
-export default {
-  async fetch(req: Request): Promise<Response> {
-    const url = new URL(req.url, "http://localhost");
-    const amount = Number(url.searchParams.get("amount") ?? "0");
-    const total = withTax(amount, config.taxRate);
-    return new Response(
-      JSON.stringify({ service: config.service, amount, total }),
-      { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
-    );
-  },
-};
-```
-
-Build, inspect, verify, and serve:
-
-```sh
-jam build index.ts -o pricing.jam
-jam analyze index.ts
-jam verify pricing.jam
-jam serve pricing.jam --port 8787
-```
-
-```sh
-curl "http://127.0.0.1:8787/quote?amount=25"
-# {"service":"pricing","amount":25,"total":27}
-```
-
-You can also audit a project manifest for unsafe lifecycle scripts before bundling:
-
-```sh
-jam verify package.json
-```
+See [examples/](examples/) for more runnable apps, including [`hello`](examples/hello/), [`aot-compute`](examples/aot-compute/), [`web-api`](examples/web-api/), and [`multi-file`](examples/multi-file/).
 
 ## CLI Reference
 
@@ -210,6 +83,7 @@ Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#be
 
 ## Documentation & Contributing
 
+- [Examples](examples/) — Runnable worker apps covering pure-AOT compute, Web Standards APIs, and multi-file bundling.
 - [Development Guide](DEVELOPMENT.md) — Building `jam` from source, installing dependencies, running tests, conformance suites, benchmarks, and contributing.
 - [Architecture Design](docs/architecture.md) — System architecture, TypeScript frontend, LLVM IR lowering, memory model, zygote/seccomp isolation, IPC protocol, and host networking engine.
 - [Roadmap](ROADMAP.md) — Upcoming milestones, shared invariants, and acceptance criteria.
