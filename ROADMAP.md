@@ -1,7 +1,8 @@
 # Jam Roadmap
 
-**Goal:** A small, fast, secure, standards-compliant web runtime—Blood-first AOT
-LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
+**Goal:** Zero-JIT, isolated JavaScript workers in under 1ms—packing thousands
+of OS-sandboxed TypeScript and JavaScript workers onto a single machine via
+Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 [docs/architecture.md](docs/architecture.md) for system design and
 [AGENTS.md](AGENTS.md) for language-boundary and verification guardrails.
 

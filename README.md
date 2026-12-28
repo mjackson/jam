@@ -1,6 +1,8 @@
 # jam
 
-An ahead-of-time (AOT) compiled, ultra-dense TypeScript and JavaScript Workers runtime for untrusted code. `jam` compiles standard `fetch` workers into tiny, relocation-free flat `.jam` (`JAM1`) binary images via LLVM IR—falling back seamlessly to precompiled QuickJS-NG bytecode for dynamic JavaScript—and maps them directly into zygote-forked process sandboxes with zero `dlopen()`.
+Zero-JIT, isolated JavaScript workers in under 1ms.
+
+Pack thousands of OS-sandboxed TypeScript and JavaScript workers onto a single machine—~0.44 ms cold starts, ~880 KB memory footprint, no V8, no JIT, no containers. `jam` compiles `fetch` workers ahead of time into tiny `.jam` binaries via LLVM, with QuickJS-NG as a built-in fallback for dynamic JavaScript.
 
 ## Highlights
 
