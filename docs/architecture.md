@@ -333,34 +333,10 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 
 ---
 
-## 9. Phased Implementation Plan
+## 9. Implementation Roadmap
 
-### Milestone 0 — Architecture Spec & End-to-End Vertical Slice *(Current)*
-Validate the core thesis early with real numbers before building every feature:
-1. Integrate the native TypeScript frontend (`packages/ts`, `jam_ts`) and local `IrType` narrowing pass (`packages/compiler/src/analysis/types.blood`).
-2. Scaffold `~/Projects/jam` with Blood package manifest + minimal C glue (`qjs_adapter`, `aot_abi`, Linux/macOS zygote).
-3. Implement a minimal LLVM IR emitter covering typed arithmetic, strings, `async fetch(req)` state-machine lowering, per-request bump arena, and `.so`/`.dylib` linking.
-4. Build the zygote fork-server + Unix `socketpair` binary IPC host proxy serving HTTP requests.
-5. **Benchmark gate:** Measure cold start (`fork` → first byte), RSS per worker (1, 100, 1,000 workers), and req/s on typed TS workloads vs. **Bun 1.5 (`bun compile`)** and **QuickJS-NG**.
-
-### Milestone 1 — Whole-Program Bundler & Guarded QuickJS-NG Fallback
-- Complete runtime `package.json` resolution (`exports`/`browser`/`main`/`require`), CJS/ESM linking, and tree-shaking.
-- Implement guarded specialization (`any` / dynamic boundary checks + QuickJS-NG fallback) and static `.jam_frames` TS stack traces.
-- Add conservative static escape analysis driving Tier-2 vs. Tier-3 allocation.
-
-### Milestone 2 — Hardened Multi-Tenant Sandbox & Build Pipeline
-- Full Linux lockdown (`unshare` namespaces, `cgroups v2`, `seccomp-bpf` whitelist, `memfd` loading).
-- Ephemeral deploy-time build sandbox + ELF/Mach-O artifact verifier.
-- LLVM loop-backedge atomic interrupt polling + host watchdog `SIGKILL` tests (infinite loops, allocation bombs, syscall-escape fuzzing).
-
-### Milestone 3 — Full v1 Capability Suite & Web Standards
-- Native host implementations of outbound `fetch()` (with SSRF policy), `ctx.waitUntil()`, WebSockets/SSE, KV, SQLite, and worker-to-worker service bindings.
-- Complete WinterCG Web Standards APIs + lightweight Node shims (`Buffer`, `events`, `process.env`, `util`).
-- Pool Manager with scale-to-zero, concurrent request multiplexing, and LRU idle eviction.
-
-### Milestone 4 — Optimization & Density Tuning
-- Whole-program devirtualization, fixed-offset class structs, inline string/JSON fast paths, `memfd` zero-copy body streaming, and `io_uring` host I/O.
-- Continuous benchmark suite against Bun 1.5 AOT, Cloudflare `workerd`, and QuickJS-NG across real-world Workers apps.
+See [ROADMAP.md](../ROADMAP.md) for the current baseline, remaining milestones,
+and concrete acceptance checks.
 
 ---
 
