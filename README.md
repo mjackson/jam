@@ -45,13 +45,10 @@ See [examples/](examples/) for more runnable apps, including [`hello`](examples/
 
 | Command | Description |
 | --- | --- |
-| `jam build <worker.ts\|worker.js> [-o <out.jam>] [--emit-ll]` | Compile (and bundle if multi-file) a worker into a verified flat `.jam` (`JAM1`) artifact. Optionally keep generated LLVM IR with `--emit-ll`. |
-| `jam serve <worker.jam> [--port 8787] [--max-requests 0]` | Spawn a sandboxed worker from a zygote and serve it over HTTP/1.1 (`--max-requests 0` runs indefinitely). |
-| `jam verify <worker.jam\|package.json>` | Run static `JAM1` header/bounds/SHA-256 verification on a compiled worker artifact, or audit `package.json` for risky lifecycle scripts. |
-| `jam analyze <worker.ts>` | Print module count and static analysis summary (shapes, devirtualization targets, captures, escapes, frames). |
-| `jam preflight` | Check the local toolchain (Clang/LLVM, QuickJS-NG, arena, sandbox posture, `seccomp-bpf` self-test, TypeScript frontend). |
-| `jam bench [reqs] [conc] [density]` | Run built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000 32 100`). |
+| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Compile (and bundle if multi-file) a worker into a verified flat `.jam` (`JAM1`) artifact, auditing any `package.json` manifests automatically. |
+| `jam serve <worker.jam> [--port 8787]` | Spawn a sandboxed worker from a zygote and serve it over HTTP/1.1. |
 | `jam --version` / `-v` | Print the `jam` version. |
+| `jam --help` / `-h` | Print CLI usage information. |
 
 ## Supported Web APIs
 

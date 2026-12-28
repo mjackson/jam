@@ -56,19 +56,16 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils make git pytho
    make wpt-fixtures
    ```
 
-## Building & Preflight
+## Building
 
 ```sh
 make build        # runs check-c and check-web-opcodes, then builds ./jam
-make preflight    # builds ./jam and runs ./jam preflight
-make clean        # removes ./jam, .cache/jam-wpt, and .cache/jam-ts-conformance
+make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-bench, and .cache/jam-ts-conformance
 ```
-
-`./jam preflight` verifies Clang/LLVM, QuickJS-NG, the Tier-2 arena, the platform sandbox posture (`linux-full` vs `macos-process-only`), the `seccomp-bpf` self-test, and the TypeScript frontend.
 
 ## Repository Layout
 
-The Blood workspace (`workspace.blood`) contains seven members:
+The Blood workspace (`workspace.blood`) contains eight members:
 
 | Path | Package | Purpose |
 | --- | --- | --- |
@@ -78,6 +75,7 @@ The Blood workspace (`workspace.blood`) contains seven members:
 | `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
 | `packages/cli` | `jam` | Public CLI entrypoint (`packages/cli/src/main.blood`). |
 | `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
+| `tools/bench` | `jam_bench` | Internal cold-start, worker density, and IPC throughput benchmark runner (builds to `.cache/jam-bench`). |
 | `tools/ts_conformance` | `jam_ts_conformance` | Internal upstream TypeScript conformance CLI and harness (`tools/ts_conformance/harness/`). |
 
 ## Checks, Tests & Sanitizers
@@ -123,11 +121,11 @@ make ts-transpile   # transpilation tests
 Built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000` requests, `32` concurrency, `100` workers):
 
 ```sh
-./jam bench
-./jam bench 200 8 3   # quick smoke run
+make bench
+make bench BENCH_ARGS="200 8 3"   # quick smoke run
 ```
 
-Head-to-head comparison against Bun (`--compile --aot`) and QuickJS-NG (using `bench/hello.ts`, `bench/compute.ts`, and `bench/qjs_bench.c`):
+Head-to-head comparison against Bun (`--compile --aot`) and QuickJS-NG (using `bench/hello.ts`, `bench/compute.ts`, and `bench/qjs_bench.c`). Run `make build bench-build` first:
 
 ```sh
 python3 bench/compare.py

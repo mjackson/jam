@@ -1,13 +1,13 @@
 # Examples
 
-Runnable worker apps demonstrating `jam`'s AOT and hybrid pipelines, built-in Web Standards APIs, multi-file bundling, static analysis, and artifact verification.
+Runnable worker apps demonstrating `jam`'s AOT and hybrid pipelines, built-in Web Standards APIs, and multi-file bundling.
 
 | Example | Mode | What it demonstrates |
 | --- | --- | --- |
 | [`hello/`](./hello/) | `aot` | Minimal single-file TypeScript worker with a `/health` check route. |
-| [`aot-compute/`](./aot-compute/) | `aot` | Typed `async`/`await` computation and route branching lowered directly to native machine code (plus `--emit-ll`). |
+| [`aot-compute/`](./aot-compute/) | `aot` | Typed `async`/`await` computation and route branching lowered directly to native machine code. |
 | [`web-api/`](./web-api/) | `hybrid` | Built-in Web APIs (`URL`, `URLSearchParams`, `btoa`, `TextEncoder`, `JSON`) for routing, query params, request bodies, status codes, and headers. |
-| [`multi-file/`](./multi-file/) | `hybrid` | ESM TypeScript module and JSON bundling, static analysis (`jam analyze`), `JAM1` artifact verification, and `package.json` auditing (`jam verify`). |
+| [`multi-file/`](./multi-file/) | `hybrid` | ESM TypeScript module and JSON bundling with automatic `package.json` auditing and `JAM1` artifact verification during `jam build`. |
 
 ## Prerequisites
 
@@ -34,10 +34,10 @@ curl http://127.0.0.1:8787/world
 
 ### 2. [`aot-compute/`](./aot-compute/)
 
-Typed single-file worker with `async`/`await` computation and route branching compiled directly to native machine code (`mode=aot`). Pass `--emit-ll` to keep the generated LLVM IR alongside the `.jam` image.
+Typed single-file worker with `async`/`await` computation and route branching compiled directly to native machine code (`mode=aot`).
 
 ```sh
-jam build examples/aot-compute/worker.ts -o examples/aot-compute/worker.jam --emit-ll
+jam build examples/aot-compute/worker.ts -o examples/aot-compute/worker.jam
 jam serve examples/aot-compute/worker.jam --port 8787
 ```
 
@@ -73,13 +73,10 @@ curl -i http://127.0.0.1:8787/missing
 
 ### 4. [`multi-file/`](./multi-file/)
 
-Bundles ESM TypeScript modules (`math.ts`) and JSON imports (`config.json`) into a single verified `.jam` artifact, and demonstrates `jam analyze` and `jam verify` (including auditing `package.json` for risky lifecycle scripts).
+Bundles ESM TypeScript modules (`math.ts`) and JSON imports (`config.json`) into a single verified `.jam` artifact. `jam build` automatically audits `package.json` for risky lifecycle scripts and verifies the generated `JAM1` image.
 
 ```sh
 jam build examples/multi-file/index.ts -o examples/multi-file/pricing.jam
-jam analyze examples/multi-file/index.ts
-jam verify examples/multi-file/pricing.jam
-jam verify examples/multi-file/package.json
 jam serve examples/multi-file/pricing.jam --port 8787
 ```
 

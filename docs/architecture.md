@@ -81,12 +81,12 @@ flowchart TD
 - **`packages/web` (`jam_web`)** — WHATWG/WinterCG Web standard globals and APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, and Node `Buffer`).
 - **`packages/compiler` (`jam_compiler`)** — The bundler, AST-span defines/DCE, escape/devirtualization analyzer, SSA IR compiler, LLVM IR generator, and static artifact verifier.
 - **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, zygote copy-on-write fork server, Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
-- **`tools/wpt` (`jam_wpt`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test/conformance drivers for WPT Web Standards and upstream TypeScript 7.1.2 suites.
+- **`tools/wpt` (`jam_wpt`), `tools/bench` (`jam_bench`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test, benchmark, and conformance drivers for WPT Web Standards, runtime benchmarks, and upstream TypeScript 7.1.2 suites.
 
 ### Directory Layout (`~/Projects/jam`)
 ```text
 jam/
-├── workspace.blood               # Blood workspace manifest (all 5 packages and 2 tools)
+├── workspace.blood               # Blood workspace manifest (all 5 packages and 3 tools)
 ├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
 ├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
@@ -114,8 +114,7 @@ jam/
 │   │       └── security/         # Pure-Blood flat `.o` -> `.jam` linker (`jam_linker.blood`) & `JAM1` verifier
 │   ├── runtime/                  # High-performance runtime & sandbox (`jam_runtime`)
 │   │   ├── src/                  # Event loop, FFI, IPC, HTTP host proxy, zygote fork server, build engine
-│   │   │   ├── runtime.blood     # Core runtime setup and preflight integration
-│   │   │   ├── bench.blood       # Benchmark suite runners
+│   │   │   ├── runtime.blood     # Core runtime setup
 │   │   │   ├── ffi/              # FFI bindings (ffi.blood)
 │   │   │   ├── web/              # Native Blood QuickJS-NG WebIDL bindings & AOT bridge (web_bridge.blood, web_js.blood, web_native.blood)
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
@@ -137,6 +136,7 @@ jam/
 │   └── cli/                      # Public `jam` CLI binary (`jam.main`)
 ├── tools/
 │   ├── wpt/                      # Internal WPT test runner package (`jam_wpt` -> `.cache/jam-wpt`, tools/wpt/manifest.json)
+│   ├── bench/                    # Internal benchmark runner package (`jam_bench` -> `.cache/jam-bench`)
 │   └── ts_conformance/           # Internal TS 7.1.2 conformance driver (`jam_ts_conformance`, tools/ts_conformance/harness/)
 └── bench/                        # Vertical-slice & comparative benchmarks (vs Bun 1.5, QuickJS-NG)
 ```

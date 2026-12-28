@@ -1,10 +1,10 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
-PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
-SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
+PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_ts_conformance
+SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_ts_conformance
 
-.PHONY: test test-san build preflight check check-c check-web-opcodes wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean
+.PHONY: test test-san build bench-build bench check check-c check-web-opcodes wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean
 
 .cache/wpt/resources/testharness.js:
 	bash scripts/setup_wpt.sh
@@ -60,8 +60,12 @@ test-san: check .cache/wpt/resources/testharness.js
 build: check-c check-web-opcodes
 	$(BLOOD) build jam.main -o ./jam
 
-preflight: build
-	./jam preflight
+bench-build: check-c check-web-opcodes
+	mkdir -p .cache
+	$(BLOOD) build jam_bench.main -o .cache/jam-bench
+
+bench: bench-build
+	./.cache/jam-bench $(BENCH_ARGS)
 
 clean:
-	rm -f ./jam .cache/jam-wpt .cache/jam-ts-conformance
+	rm -f ./jam .cache/jam-wpt .cache/jam-bench .cache/jam-ts-conformance

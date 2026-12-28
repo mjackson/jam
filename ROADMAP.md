@@ -65,8 +65,8 @@ without installing the Blood toolchain.
     `jam-<version>-<platform>-<arch>.tar.gz` archives + `.sha256` sidecars
     containing `bin/jam` and `share/doc/jam/{LICENSE,README.md,THIRD-PARTY-NOTICES.md,ROADMAP.md}`.
   - Run a relocated smoke test in an isolated temp directory (clean `HOME` /
-    `TMPDIR` and `PATH` lookup) verifying `jam --version`, `jam preflight`,
-    `jam build`, `jam verify`, and `jam serve` (confirming clean self-re-exec
+    `TMPDIR` and `PATH` lookup) verifying `jam --version`, `jam --help`,
+    `jam build`, and `jam serve` (confirming clean self-re-exec
     zygote discovery via `_NSGetExecutablePath` / `/proc/self/exe`).
 - [ ] **npm wrapper package (`npm/`) for `npx jam` & Publish pipeline:**
   - Add `npm/package.json` (`"name": "jam"`, `"bin": { "jam": "bin/jam.mjs" }`,
@@ -92,7 +92,7 @@ without installing the Blood toolchain.
 `make package` pass on `darwin-arm64`, `linux-x64`, and `linux-arm64`; merging
 the automated `Release v0.12.0` PR tags `v0.12.0`, publishes signed-provenance
 GitHub Release archives + `SHA256SUMS.txt` + CycloneDX SBOM, publishes `jam` to
-npm via OIDC Trusted Publishing, and `npx jam --version` / `npx jam preflight`
+npm via OIDC Trusted Publishing, and `npx jam --version` / `npx jam build` / `npx jam serve`
 succeeds on a clean machine without Blood installed (including with
 `--ignore-scripts` via lazy download fallback).
 
@@ -197,9 +197,9 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
     limits, LRU idle eviction under host memory pressure, crash-loop backoff,
     and zero-downtime artifact swaps.
 - [ ] **Supply-chain hardening, DX & fuzzing:**
-  - Sign verified `JAM1` artifacts at build time (`sign_jam_artifact`) and
-    verify Ed25519 signatures (`verify_worker_artifact_signed`) in the host
-    before spawn.
+  - Sign verified `JAM1` artifacts at build time (`sign_jam_artifact`), expose
+    `jam verify <worker.jam>` on the CLI, and verify Ed25519 signatures
+    (`verify_worker_artifact_signed`) in the host before spawn.
   - Add `jam dev` watch/reload (`-O0`/`-O1`), minimal `jam.json` config,
     lightweight runtime metrics (cold starts, active workers, RSS/PSS,
     preemptions/OOMs), and continuous fuzzing of the IPC decoder, `JAM1`

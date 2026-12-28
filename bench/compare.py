@@ -12,6 +12,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JAM_BIN = os.path.join(ROOT, "jam")
+JAM_BENCH_BIN = os.path.join(ROOT, ".cache", "jam-bench")
 BUN_BIN = shutil.which("bun") or os.environ.get("BUN_BIN") or ""
 
 
@@ -65,7 +66,7 @@ def bench_http_keepalive(port: int, path: str, total_reqs: int = 5000):
 
 def run_jam_benchmarks():
     print("=== 1. JAM (AOT LLVM IR + Pre-warmed Zygote) ===")
-    out = subprocess.check_output([JAM_BIN, "bench", "10000", "32", "100"], text=True)
+    out = subprocess.check_output([JAM_BENCH_BIN, "10000", "32", "100"], text=True)
     print(out.strip())
 
     # Also measure real TCP HTTP/1.1 keep-alive via `jam serve`
