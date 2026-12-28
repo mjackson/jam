@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head Milestone 1 benchmark: jam vs Bun 1.5.0 (AOT) vs QuickJS-NG."""
+"""Head-to-head performance benchmark: jam vs Bun 1.5.0 (AOT) vs QuickJS-NG."""
 
 import http.client
 import os
@@ -12,7 +12,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JAM_BIN = os.path.join(ROOT, "jam")
-BUN_BIN = shutil.which("bun") or "/Users/michael.jackson/.local/state/tec/toolchain/base_profile/bin/bun"
+BUN_BIN = shutil.which("bun") or os.environ.get("BUN_BIN") or ""
 
 
 def get_rss_kb(pid: int) -> int:
@@ -125,7 +125,7 @@ def run_qjs_benchmark():
 
 
 def run_bun_benchmarks():
-    if not os.path.exists(BUN_BIN):
+    if not BUN_BIN or not os.path.exists(BUN_BIN):
         print("\n=== 3. Bun: not installed ===")
         return
     ver = subprocess.check_output([BUN_BIN, "--version"], text=True).strip()
