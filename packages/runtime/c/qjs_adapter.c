@@ -736,6 +736,12 @@ void jam_qjs_run_gc(JamQjsContext *ctx) {
     }
 }
 
+static JAM_NO_SANITIZE_FUNCTION uint64_t call_jam_worker_thunk(
+    JamQjsThunkFn fn, JamRequestCtx *ctx, uint32_t argc, const uint64_t *argv
+) {
+    return fn(ctx, argc, argv);
+}
+
 static JSValue qjs_aot_thunk_trampoline(
     JSContext *js_ctx,
     JSValueConst this_val,
@@ -757,7 +763,7 @@ static JSValue qjs_aot_thunk_trampoline(
     for (uint32_t i = 0; i < n; i++) {
         handles[i] = track_jsval(qctx, JS_DupValue(js_ctx, argv[i]));
     }
-    uint64_t ret_h = thunk_fn(qctx->active_req, n, handles);
+    uint64_t ret_h = call_jam_worker_thunk(thunk_fn, qctx->active_req, n, handles);
     if (qctx->active_req->has_exception) {
         const char *msg = qctx->active_req->exc_msg_ptr ? (const char *)qctx->active_req->exc_msg_ptr : "AOT exception";
         uint64_t raw_len = qctx->active_req->exc_msg_ptr ? qctx->active_req->exc_msg_len : (uint64_t)strlen(msg);

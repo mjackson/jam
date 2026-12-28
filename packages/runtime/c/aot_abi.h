@@ -29,6 +29,20 @@ typedef struct JamQjsContext JamQjsContext;
 #define JAM_ASYNC_TAG_JAMVAL   5u /* lo = JamVal handle */
 #define JAM_ASYNC_TAG_REJECTED 0x80000000u
 
+/* Calls into mmap'd JAM1 flat worker images cross into uninstrumented AOT code
+ * starting at page offset 0; Clang's -fsanitize=function reads *(fn - 8) before
+ * every indirect call, which faults on the unmapped page before image_base. */
+#if defined(__clang__)
+#if defined(__has_attribute)
+#if __has_attribute(no_sanitize)
+#define JAM_NO_SANITIZE_FUNCTION __attribute__((no_sanitize("function"), noinline))
+#endif
+#endif
+#endif
+#ifndef JAM_NO_SANITIZE_FUNCTION
+#define JAM_NO_SANITIZE_FUNCTION
+#endif
+
 typedef void (*JamAsyncResumeFn)(void *frame, uint32_t tag, uint64_t lo, uint64_t hi);
 typedef void (*JamWorkerInitFn)(const JamHostApi *api);
 typedef int32_t (*JamFetchStartFn)(JamRequestCtx *ctx);

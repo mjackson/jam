@@ -689,6 +689,20 @@ static int map_jam_image(
 #endif
 }
 
+static JAM_NO_SANITIZE_FUNCTION void call_jam_worker_init(JamWorkerInitFn fn, const JamHostApi *api) {
+    fn(api);
+}
+
+static JAM_NO_SANITIZE_FUNCTION int32_t call_jam_worker_fetch(JamFetchStartFn fn, JamRequestCtx *ctx) {
+    return fn(ctx);
+}
+
+static JAM_NO_SANITIZE_FUNCTION void call_jam_worker_resume(
+    JamAsyncResumeFn fn, void *frame, uint32_t tag, uint64_t lo, uint64_t hi
+) {
+    fn(frame, tag, lo, hi);
+}
+
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,
@@ -1007,7 +1021,7 @@ JamWorkerRt *jam_worker_rt_open(
     rt->arena_pool_len = 1;
 
     if (rt->desc->init_fn) {
-        rt->desc->init_fn(rt->api);
+        call_jam_worker_init(rt->desc->init_fn, rt->api);
     }
 
     int pure_aot = (rt->desc->flags & JAM_WORKER_FLAG_PURE_AOT) != 0
@@ -1172,7 +1186,7 @@ int32_t jam_worker_slot_exec_sync(
         return 2;
     }
 
-    rt->desc->fetch_fn(&sc->ctx);
+    (void)call_jam_worker_fetch(rt->desc->fetch_fn, &sc->ctx);
 
     int steps = 0;
     while (sc->ctx.has_pending && !sc->ctx.has_exception && !sc->ctx.is_timeout
@@ -1185,7 +1199,7 @@ int32_t jam_worker_slot_exec_sync(
         sc->ctx.has_pending = 0;
         sc->ctx.pending_frame = NULL;
         sc->ctx.pending_fn = NULL;
-        if (fn) fn(frame, tag, lo, hi);
+        if (fn) call_jam_worker_resume(fn, frame, tag, lo, hi);
         steps++;
     }
     if (sc->ctx.has_pending && !sc->ctx.has_exception && !sc->ctx.is_timeout
