@@ -46,7 +46,6 @@
 #define JAM_HAS_ASAN 1
 #endif
 
-#define JAM_SPAWN_PATH_MAX 512u
 #define JAM_ZYGOTE_INHERITED_FD 3
 #define JAM_ARENA_POOL_MAX 4u
 
@@ -356,11 +355,9 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
 int32_t jam_zygote_recv_spawn_req(
     int32_t ctrl_fd,
     int32_t *out_ipc_fd, size_t out_ipc_cap,
-    int32_t *out_artifact_fd, size_t out_artifact_cap,
-    uint8_t *out_path, size_t out_path_cap
+    int32_t *out_artifact_fd, size_t out_artifact_cap
 ) {
-    if (!out_ipc_fd || out_ipc_cap < 1u || !out_artifact_fd || out_artifact_cap < 1u
-        || !out_path || out_path_cap < JAM_SPAWN_PATH_MAX) {
+    if (!out_ipc_fd || out_ipc_cap < 1u || !out_artifact_fd || out_artifact_cap < 1u) {
         return -1;
     }
     *out_ipc_fd = -1;
@@ -380,16 +377,15 @@ int32_t jam_zygote_recv_spawn_req(
         }
         return -3;
     }
-    memset(out_path, 0, JAM_SPAWN_PATH_MAX);
+    uint8_t dummy = 0;
     int worker_ipc_fd = -1;
     int artifact_fd = -1;
-    if (jam_os_recv_fds(ctrl_fd, &worker_ipc_fd, &artifact_fd, out_path, JAM_SPAWN_PATH_MAX) != 0) {
+    if (jam_os_recv_fds(ctrl_fd, &worker_ipc_fd, &artifact_fd, &dummy, 1u) != 0) {
         return -4;
     }
-    out_path[JAM_SPAWN_PATH_MAX - 1u] = '\0';
     *out_ipc_fd = (int32_t)worker_ipc_fd;
     *out_artifact_fd = (int32_t)artifact_fd;
-    return (int32_t)strlen((const char *)out_path);
+    return 0;
 }
 
 int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t artifact_fd) {
@@ -706,11 +702,8 @@ static JAM_NO_SANITIZE_FUNCTION void call_jam_worker_resume(
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,
-    const uint8_t *so_path, size_t so_path_len,
     int32_t zygote_has_ns
 ) {
-    (void)so_path;
-    (void)so_path_len;
     /* Fail closed: never open a filesystem path inside the worker process. */
     if (artifact_fd < 0) {
         fprintf(stderr, "jam worker: missing anonymous JAM1 artifact FD\n");
@@ -1006,7 +999,6 @@ JamWorkerRt *jam_worker_rt_open(
     rt->owned_desc.qjs_thunks = rt->owned_thunks;
     rt->owned_desc.qjs_thunk_count = thunk_count;
     rt->owned_desc.reserved2 = 0u;
-    memcpy(rt->owned_desc.artifact_hash, hdr + 72, 32u);
 
     rt->desc = &rt->owned_desc;
     rt->api = jam_host_api_default();

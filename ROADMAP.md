@@ -14,16 +14,13 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
    (`JamHostApi`) and thin, declarative QuickJS-NG C bindings
    (`JSCFunctionListEntry` tables in `.rodata` under `packages/runtime/c/`)—no
    fine-grained FFI ping-pong trampolines or duplicate binary wire bridges.
-2. **Opaque handles:** Once Milestones 2–5 introduce handle-backed native
-   per-request resources (`CryptoKey`, timers, `AbortSignal`, streams,
-   `Headers`/`Request`/`Response`, outbound `fetch`), they use generational IDs
-   in `WebHandleTable`—never raw pointers exposed to JS—and tear down
-   deterministically on stream close. (Avoid allocating an unused handle table
-   before those resources exist.)
-3. **Zero ambient authority:** All clocks, randomness, and external I/O flow
-   exclusively through `JamHostApi` (`clock_now_ns`, `clock_epoch_ms`,
-   `fill_random`) and framed host↔worker IPC—zero direct worker OS/net/FS
-   syscalls.
+2. **Opaque handles:** When Milestones 2–5 introduce native per-request
+   resources (`CryptoKey`, timers, `AbortSignal`, streams,
+   `Headers`/`Request`/`Response`, outbound `fetch`), expose them via opaque
+   generational IDs—never raw pointers exposed to JS—and tear them down
+   deterministically on stream close.
+3. **Zero ambient authority:** Workers have zero direct OS/net/FS syscalls; all
+   external I/O flows exclusively through framed host↔worker IPC.
 
 ---
 
@@ -39,15 +36,16 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
     QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` +
     `JS_GetOpaque2`, zero untrusted parsing in C, 1 C→Blood call per mutating
     operation, and 0 crossings for cached property getters).
-  - Delete the dead binary wire-protocol bridge
+  - [x] Delete the dead binary wire-protocol bridge
     (`packages/runtime/c/web_bridge.{h,c}`,
     `packages/runtime/src/web/web_bridge.blood`,
     `packages/web/src/web_opcodes.blood`, `scripts/check_web_opcodes.py`, and
-    `make check-web-opcodes`), and remove the inaccurate native `JSON` global
-    claim (`web_json_canonicalize` in `packages/web/src/web_json_buffer.blood`,
+    `make check-web-opcodes`).
+  - [ ] Remove the inaccurate native `JSON` global claim
+    (`web_json_canonicalize` in `packages/web/src/web_json_buffer.blood`,
     `README.md`, `docs/architecture.md`) where QuickJS-NG's built-in `JSON` is
     used.
-- [ ] **Remove orphaned forward-compatibility seams & dead runtime/ABI plumbing (`packages/runtime/`, `packages/compiler/`, `packages/web/`):**
+- [x] **Remove orphaned forward-compatibility seams & dead runtime/ABI plumbing (`packages/runtime/`, `packages/compiler/`, `packages/web/`):**
   - Remove the unallocated per-worker `WebHandleTable` wiring
     (`packages/web/src/web_handles*.blood`,
     `packages/runtime/src/ipc/worker_loop.blood`, `JamRequestCtx.web_handles`)
@@ -64,29 +62,28 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
   - Remove dead production helpers only called by tests
     (`is_safe_npm_pkg_spec` / `safe_npm_install_args` in
     `packages/runtime/src/security/build_guard.blood`, smoke wrappers in
-    `packages/runtime/src/qjs.blood`, and `jam_qjs_test_req_*` test harness
-    exports in `packages/runtime/c/qjs_adapter.c` / `ffi.blood`).
+    `packages/runtime/src/qjs.blood`). *(Note: `jam_qjs_test_req_*` test harness
+    exports remain until the Milestone 1 QuickJS test/binding cleanup.)*
   - Clean up stale `.so`/`dlopen`/historical-milestone references
     (`compile_ll_to_shared` in `packages/runtime/src/build/build.blood`,
     `.so`/`.dylib` temp paths and `dlopen` comments in tests, and obsolete
     `Milestone *` comments in `aot_abi.h`, `qjs_adapter.{h,c}`, and
     `emit.blood`).
-- [ ] **Trim self-contained `packages/ts` & delete unwired compiler analysis (`packages/ts/`, `packages/compiler/`, `tools/ts_conformance/`):**
-  - Keep `jam_ts` self-contained inside this repo (`packages/ts/`) with its lean
-    scanner, parser, lexical binder, and TS/JSX transpiler core intact, while
-    deleting the ~10k LOC of unused `tsc`-oracle baggage: JSDoc type-system
-    parser (`packages/ts/src/syntax/jsdoc*.blood`), Source Map v3
-    encoder/decoder (`packages/ts/src/emit/source_map*.blood`), unused AST
-    query/visitor library (`packages/ts/src/syntax/query*.blood`), and
-    `tsc`-oracle-only binder quirks/traces
-    (`packages/ts/src/binder/{expando,commonjs}*.blood`, `trace.blood`, and
-    `tools/ts_conformance/`).
+- [x] **Trim unused `packages/ts` helpers & delete unwired compiler analysis (`packages/ts/`, `packages/compiler/`):**
+  - Keep `jam_ts` self-contained in `packages/ts/` with full 13,213-fixture
+    TypeScript 7.1.2 (`tsgo`) parity intact (`tools/ts_conformance/`, `jsdoc*`,
+    `expando`/`commonjs`, and `trace.blood` untouched), and delete only the
+    genuinely unused, non-oracle modules: the unused AST query/visitor library
+    (`packages/ts/src/syntax/query.blood`,
+    `packages/ts/src/syntax/query_tests.blood`) and unused Source Map v3
+    decoder/tests (`packages/ts/src/emit/source_map_decode.blood`,
+    `packages/ts/src/emit/source_map_tests.blood`).
   - Delete the unwired AST-span analysis passes
     (`packages/compiler/src/analysis/fixpoint.blood`,
     `packages/compiler/src/analysis/types.blood`, and their tests), keeping only
-    minimal `offset_to_line_col` and annotation helpers in `lower.blood`
-    alongside the working `JAM1` linker, verifier, bundler, and minimal AOT
-    vertical slice—deferring real SSA-based compiler analyses until Milestone 8.
+    minimal `offset_to_line_col` and annotation helpers alongside the working
+    `JAM1` linker, verifier, bundler, and minimal AOT vertical slice—deferring
+    real SSA-based compiler analyses until Milestone 8.
 
 **Acceptance:** `make test`, `make test-san` (`--asan` / `--ubsan`), and
 `make wpt` pass with zero leaks and full WPT pass parity (`atob`, `encoding`,

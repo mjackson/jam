@@ -37,7 +37,7 @@ int32_t jam_qjs_eval_utf8(
     size_t *out_len
 );
 
-/* Milestone 2: Request-scoped deterministic JSValue handle tracking & AOT bridge */
+/* Request-scoped deterministic JSValue handle tracking & AOT bridge */
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
 uint32_t jam_qjs_get_active_stream_id(void *js_ctx);
 uint32_t jam_qjs_web_obj_class(void *js_ctx);
@@ -46,7 +46,7 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx);
 void jam_qjs_release_stream_handles(JamQjsContext *ctx, uint32_t stream_id);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
 
-/* Milestone 4A: Concurrent async Promise & timer scheduling inside a single JSContext */
+/* Concurrent async Promise & timer scheduling inside a single JSContext */
 #define JAM_FETCH_PENDING 1
 uint64_t jam_qjs_next_timer_ns(const JamQjsContext *ctx);
 int32_t jam_qjs_has_due_timer(const JamQjsContext *ctx, uint64_t now_ns, uint32_t *out_stream_id);
