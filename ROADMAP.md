@@ -71,16 +71,16 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
     `.so`/`.dylib` temp paths and `dlopen` comments in tests, and obsolete
     `Milestone *` comments in `aot_abi.h`, `qjs_adapter.{h,c}`, and
     `emit.blood`).
-- [ ] **Trim self-contained `packages/ts` & delete unwired compiler analysis (`packages/ts/`, `packages/compiler/`, `tools/ts_conformance/`):**
-  - Keep `jam_ts` self-contained inside this repo (`packages/ts/`) with its lean
-    scanner, parser, lexical binder, and TS/JSX transpiler core intact, while
-    deleting the ~10k LOC of unused `tsc`-oracle baggage: JSDoc type-system
-    parser (`packages/ts/src/syntax/jsdoc*.blood`), Source Map v3
-    encoder/decoder (`packages/ts/src/emit/source_map*.blood`), unused AST
-    query/visitor library (`packages/ts/src/syntax/query*.blood`), and
-    `tsc`-oracle-only binder quirks/traces
-    (`packages/ts/src/binder/{expando,commonjs}*.blood`, `trace.blood`, and
-    `tools/ts_conformance/`).
+- [ ] **Trim unused `packages/ts` helpers & delete unwired compiler analysis (`packages/ts/`, `packages/compiler/`):**
+  - Keep `jam_ts` self-contained in `packages/ts/` with full 13,213-fixture
+    TypeScript 7.1.2 (`tsgo`) parity intact (`tools/ts_conformance/`, `jsdoc*`,
+    `expando`/`commonjs`, and `trace.blood` untouched), and delete only the
+    genuinely unused, non-oracle modules (~3,130 LOC): the unused AST
+    query/visitor library (`packages/ts/src/syntax/query.blood`,
+    `packages/ts/src/syntax/query_tests.blood`) and unused Source Map v3
+    encoder/decoder (`packages/ts/src/emit/source_map_decode.blood`,
+    `packages/ts/src/emit/source_map.blood`,
+    `packages/ts/src/emit/source_map_tests.blood`).
   - Delete the unwired AST-span analysis passes
     (`packages/compiler/src/analysis/fixpoint.blood`,
     `packages/compiler/src/analysis/types.blood`, and their tests), keeping only
@@ -88,12 +88,13 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
     alongside the working `JAM1` linker, verifier, bundler, and minimal AOT
     vertical slice—deferring real SSA-based compiler analyses until Milestone 8.
 
-**Acceptance:** `make test`, `make test-san` (`--asan` / `--ubsan`), and
-`make wpt` pass with zero leaks and full WPT pass parity (`atob`, `encoding`,
-`url`, `urlsearchparams`); `scripts/check_c.sh` passes with updated allowlist
-and zero warnings/analyzer findings; net repo LOC drops substantially with zero
-dead `web_bridge`, unused ABI/IPC plumbing, or trampoline FFI ping-pong
-remaining.
+**Acceptance:** `make test`, `make test-san` (`--asan` / `--ubsan`),
+`make wpt`, and `make ts-upstream` pass with zero leaks and full WPT/TS
+conformance parity (`atob`, `encoding`, `url`, `urlsearchparams`, and the
+13,213-fixture TypeScript 7.1.2 corpus); `scripts/check_c.sh` passes with
+updated allowlist and zero warnings/analyzer findings; net repo LOC drops
+substantially with zero dead `web_bridge`, unused ABI/IPC plumbing, or
+trampoline FFI ping-pong remaining.
 
 ---
 
