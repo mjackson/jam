@@ -3,7 +3,7 @@
 Jam is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript
 Workers runtime built in Blood with a native TypeScript frontend (`packages/ts`),
 LLVM IR, QuickJS-NG, and zygote-forked Linux process sandboxes. See
-[docs/architecture.md](architecture.md) for the full architecture spec.
+[docs/architecture.md](docs/architecture.md) for the full architecture spec.
 
 **Current milestone** — **Milestone 4B complete!** The Blood-first AOT/hybrid
 compiler (`jam_ts` frontend → `WorkerTypes` & symbol-ID fixpoint analysis → Jam SSA IR →
@@ -85,7 +85,7 @@ pass before moving on.
 
 ## Milestone 0 — Built-in TypeScript frontend (`packages/ts`) & repository scaffold
 
-- [x] Finalize [docs/architecture.md](architecture.md) covering the
+- [x] Finalize [docs/architecture.md](docs/architecture.md) covering the
   compiler, memory model, sandbox, IPC protocol, and capability set.
 - [x] Integrate the zero-capability native TypeScript frontend (`packages/ts`, package `jam_ts`):
   - SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, `LineIndex`, and `Bindings` (100% parity on the upstream TypeScript 7.1.2 scanner and syntax/binder corpus including `packages/ts/src/binder/binder.blood` via `make ts-upstream` and `tools/ts_conformance/harness/`).
@@ -522,7 +522,7 @@ stability guarantees on real `x86_64` and `aarch64` Linux machines / CI.
    artifacts.
 3. Measured `smaps_rollup` PSS supports **>3,000 workers/GiB**, and the 24-hour
    Linux soak test holds flat RSS with zero FD/zombie leaks while meeting all
-   latency and density targets in [docs/architecture.md](architecture.md).
+   latency and density targets in [docs/architecture.md](docs/architecture.md).
 
 ---
 

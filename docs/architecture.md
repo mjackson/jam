@@ -88,13 +88,13 @@ flowchart TD
 jam/
 ├── workspace.blood               # Blood workspace manifest (all 5 packages and 2 tools)
 ├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
+├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
 │   ├── check_c.sh                # C allowlist, LOC ceiling, -Werror, nm -u, clang --analyze
 │   ├── gen_web_globals.py        # Generates Web globals Blood code and C headers
 │   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
 ├── docs/
-│   ├── architecture.md           # System Architecture Design spec (this document)
-│   └── roadmap.md                # Step-by-step Milestones and acceptance criteria
+│   └── architecture.md           # System Architecture Design spec (this document)
 ├── packages/
 │   ├── ts/                       # Pure zero-capability TypeScript frontend (`jam_ts`, `caps: []`)
 │   │   └── src/
