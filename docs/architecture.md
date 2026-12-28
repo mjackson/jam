@@ -332,14 +332,109 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 
 ---
 
-## 9. Implementation Roadmap
+## 9. Host Networking Engine (Blood-Owned I/O, Zero-Copy Buffering & TLS)
+
+### Design Principle: Steal uWebSockets' Architecture, Keep Blood in Control
+Jam does **not** embed `uWebSockets` (`uWS`/`uSockets`) directly:
+- `uWebSockets` is header-only C++20 tightly coupled to `uSockets`'s callback-driven loop (`us_loop_run`), which would invert control away from Blood's event loop (where `worker.ipc_fd`, streaming `WINDOW_UPDATE` credits, watchdogs, and worker death detection are multiplexed) and add a C++20 toolchain/ABI boundary.
+- `uWebSockets` parses untrusted wire bytes (HTTP/1.1, chunked encoding, WebSocket frames) in raw C++ pointer arithmetic, conflicting with `AGENTS.md`'s invariant that all untrusted wire parsing runs in memory-safe Blood.
+- `uWebSockets` is inbound server-only—it provides no outbound `fetch()` client, DNS/SSRF IP pinning, or egress connection pool.
+
+Instead, Jam adopts the high-ROI systems techniques that make `uWebSockets` fast directly inside Blood (`packages/runtime/src/host/`) on top of thin, **pull-based** stateless C11 syscall and TLS shims—giving both inbound HTTP/WebSockets and outbound `fetch()` egress one unified, non-inverted event loop.
+
+```mermaid
+flowchart LR
+    subgraph CShim["Stateless C11 Shims (os_shim.c + tls_shim.c)"]
+        EV["kqueue (macOS) / epoll (Linux)\njam_os_ev_wait() [pull-based]"]
+        SOCK["Non-blocking TCP + SO_REUSEPORT\n+ TCP_NODELAY + IP-pinned connect()"]
+        TLS["BoringSSL / OpenSSL non-blocking SSL\n(WANT_READ / WANT_WRITE)"]
+    end
+
+    subgraph BloodLoop["Blood Host Event Loop (packages/runtime/src/host/)"]
+        RX["Shared 64 KiB Loop rx Buffer\n(spill to per-conn rx_buf only on partial)"]
+        CORK["Shared 16-64 KiB Loop tx Cork Buffer\n(spill to per-conn tx_buf only on EAGAIN)"]
+        PARSE["Zero-Copy Span HTTP/1.1 + SIMD Scan\n+ RFC 6455 WebSocket Framing"]
+        SM["pkg/verify State Machines\n(HttpConnSm / WsConnSm / EgressConnSm)"]
+        IPC["Multiplexed worker.ipc_fd\n(WINDOW_UPDATE streaming frames)"]
+    end
+
+    EV --> BloodLoop
+    SOCK <--> TLS
+    TLS <--> RX
+    CORK --> TLS
+    RX --> PARSE --> SM <--> IPC
+    IPC --> CORK
+```
+
+### 9.1 Pull-Based `kqueue` / `epoll` Multiplexer (`packages/runtime/c/os_shim.{h,c}`)
+Replaces `poll(2)` (currently `O(N)` per tick with `HTTP_MAX_CLIENTS = 64`) with a ~90-line stateless C11 readiness wrapper that keeps Blood in 100% ownership of the loop:
+
+```c
+// Readiness flags
+#define JAM_EV_READ   (1u << 0)
+#define JAM_EV_WRITE  (1u << 1)
+#define JAM_EV_ERR    (1u << 2)
+#define JAM_EV_HUP    (1u << 3)
+
+// Control operations
+#define JAM_EV_ADD 1
+#define JAM_EV_MOD 2
+#define JAM_EV_DEL 3
+
+int32_t jam_os_ev_create(void);
+int32_t jam_os_ev_ctl(int32_t ev_fd, int32_t op, int32_t fd, uint32_t events, uint64_t token);
+int32_t jam_os_ev_wait(int32_t ev_fd, uint64_t *out_tokens, uint32_t *out_events, size_t cap, int32_t timeout_ms);
+int32_t jam_os_tcp_listen_reuseport(uint16_t port);
+int32_t jam_os_tcp_connect_nonblocking(const uint8_t *ip_bytes, size_t ip_len, uint16_t port);
+```
+
+- **Generational tokens (never raw pointers):** `token` packs `(kind: u8 | generation: u24 | slot_idx: u32)` so stale readiness events after a connection closes in the same batch are ignored in O(1) with zero use-after-free risk.
+- **Socket tuning:** Enable `TCP_NODELAY` (paired with user-space corking below) and `SO_REUSEPORT` (multi-core accept scaling without cross-thread lock contention).
+- **Unified multiplexing:** Listener FDs, inbound client sockets, outbound `fetch()` sockets, and `worker.ipc_fd` all register on the exact same `ev_fd`.
+
+### 9.2 Shared Per-Loop `rx` Scratch & `tx` Cork Buffers (`http_host.blood`)
+Eliminates per-connection buffer bloat and collapses response syscalls:
+- **Shared `rx` scratch buffer (64 KiB per loop):** Read directly into `server.shared_rx`. On the common fast path (a full HTTP/1.1 request or pipelined batch arrives in one TCP read), parse in-place via byte spans and dispatch without ever allocating `client.rx_buf`. Only allocate/append to a per-connection `rx_buf` when a request spans multiple reads; release or shrink it once drained.
+- **Shared `tx` cork buffer (16–64 KiB per loop):** Serialize status line + cached `Date:` + response headers + small body directly into `server.shared_cork`, then flush in **one `write()` syscall**. Only spill unwritten tail bytes into a lazily allocated per-connection `tx_buf` and arm `JAM_EV_WRITE` when the kernel returns `EAGAIN` or a short write.
+- **Idle connection density:** Idle keep-alive and WebSocket connections hold only compact slot metadata (`~128 bytes`), rather than permanent 64 KiB read/write buffers.
+
+### 9.3 Zero-Copy Span HTTP/1.1 Parser, Cached `Date:` & Coarse Sweep Timers
+Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.blood`:
+- **Span-based parsing:** Return `(offset: u32, len: u32)` spans (`HttpRequestSpans`) pointing into `shared_rx` / `client.rx_buf` instead of allocating per-header/target `str`s on the hot path; drain pipelined requests in a loop over the same read buffer.
+- **SIMD header scanning:** Scan for `\r\n` and `:` using Blood SIMD (`u8x16`), matching `packages/ts/src/syntax/`.
+- **Strict RFC 9112 + streaming chunked bodies:** Preserve strict smuggling checks (single `Host`, no duplicate `Content-Length`, no obs-fold/CTL bytes, strict mutual exclusion of `Transfer-Encoding` and `Content-Length`) while adding streaming `Transfer-Encoding: chunked` decoding coupled to IPC `WINDOW_UPDATE` backpressure.
+- **1-second cached `Date:` header:** Pre-format the 37-byte RFC 7231 `Date: ...` header once per second on `HttpMuxServer` rather than formatting timestamps per response.
+- **Coarse idle sweep:** Set a 1-bit `active_since_sweep` flag on socket I/O and sweep idle connections on a 1 s coarse timer tick, avoiding `clock_gettime()` syscalls on every read/write event.
+- **Formal state-machine verification:** Keep `HttpConnSm` (and sibling `WsConnSm` / `EgressConnSm`) modeled as pure Blood enums/structs verified by `pkg/verify`.
+
+### 9.4 Native Blood WebSockets (RFC 6455) & Single-Format Pub/Sub
+- Pure Blood RFC 6455 upgrade handshake + frame codec (~250 lines) reusing the same `kqueue`/`epoll` connection slots after HTTP `101 Switching Protocols`.
+- **Word-wide / SIMD XOR unmasking** (8–16 bytes per cycle) rather than byte-at-a-time loops.
+- **Corked writes & backpressure watermarks:** Small outbound WS frames coalesce in `shared_cork`; per-connection `max_backpressure` byte caps pause or drop slow consumers before host memory grows unbounded.
+- **Single-format pub/sub fan-out:** Broadcast topics frame a message **once** into a byte buffer and fan out the pre-framed bytes across subscribed sockets.
+
+### 9.5 Unified Non-Blocking TLS Shim (`packages/runtime/c/tls_shim.{h,c}`)
+- Link **BoringSSL / OpenSSL** once (shared with Milestone 4C WebCrypto) via a thin stateless C11 shim (~120 lines) exposing non-blocking `SSL_do_handshake`, `SSL_read`, and `SSL_write` returning explicit tri-state codes (`OK(n)`, `WANT_READ`, `WANT_WRITE`, `EOF`, `ERR`), with SNI, ALPN, and root CA verification.
+- Because the shim is purely non-blocking and poll-driven by Blood's `kqueue`/`epoll` loop, **the exact same TLS transport powers both**:
+  1. **Inbound HTTPS / WSS** termination (when running directly without an external L7 proxy).
+  2. **Outbound `fetch()` egress** (Milestone 4F): host DNS resolution → strict SSRF IP validation (blocking loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`, cloud metadata `169.254.169.254`) → IP-pinned `jam_os_tcp_connect_nonblocking` (anti-DNS-rebinding) → non-blocking TLS handshake → HTTP/1.1 keep-alive connection pool.
+
+### 9.6 Phased Implementation Plan
+1. **Phase 1 (Event Loop & Zero-Copy Buffers):** Add `jam_os_ev_*` (`kqueue`/`epoll`) + `SO_REUSEPORT` + `TCP_NODELAY` in `packages/runtime/c/os_shim.{h,c}`; migrate `http_host.blood` off `poll(2)` to generational `ConnToken` slots, shared `rx`/`tx` cork buffers, 1 s cached `Date:`, and coarse sweep timers.
+2. **Phase 2 (Fast HTTP/1.1 & Streaming Bodies):** Convert `parse_http1_request` to zero-copy spans with SIMD scanning, add streaming `Transfer-Encoding: chunked` wired to `WINDOW_UPDATE` credits, and extend `pkg/verify` `HttpConnSm`.
+3. **Phase 3 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` alongside Milestone 4C BoringSSL/OpenSSL linkage; build the SSRF-pinned outbound `fetch()` egress pool (Milestone 4F) on the same loop.
+4. **Phase 4 (WebSockets & Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks) and a radix `HttpRouter` for Milestone 5 host/path/tenant routing.
+
+---
+
+## 10. Implementation Roadmap
 
 See [ROADMAP.md](../ROADMAP.md) for remaining milestones and concrete acceptance
 checks.
 
 ---
 
-## 10. Key Risks & Mitigations
+## 11. Key Risks & Mitigations
 
 | Risk | Why It Matters | Mitigation |
 | :--- | :--- | :--- |

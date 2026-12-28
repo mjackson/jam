@@ -82,7 +82,9 @@ large-body backpressure tests.
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `30_form_data.js`
   and `50_response.js` shims, including `formData()` body parsing).
-- [ ] SSRF-safe host egress proxy for outbound `fetch()` over framed IPC:
+- [ ] SSRF-safe host egress proxy for outbound `fetch()` over framed IPC
+  (built on the unified Blood-owned `kqueue`/`epoll` + non-blocking TLS
+  networking engine in [docs/architecture.md §9](docs/architecture.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls)):
   - TLS termination, connection pooling, DNS resolution with IP pinning
     (anti-DNS-rebinding), configurable allow/deny policies, and strict SSRF
     blocking (loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`,
@@ -110,7 +112,10 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
   - Gate CI on real-world WinterCG apps (**Hono**, **Zod**, **`jose`**,
     **React SSR**) with differential tests against QuickJS-NG.
 - [ ] **Multi-tenant router & worker pool supervisor (`packages/runtime/src/host/`):**
-  - Route HTTP by `Host`/path/tenant behind standard edge proxies
+  - Upgrade the host proxy to the Blood-owned `kqueue`/`epoll` + shared
+    `rx`/`tx` cork buffer + zero-copy span HTTP/1.1 + WebSocket engine
+    ([docs/architecture.md §9](docs/architecture.md#9-host-networking-engine-blood-owned-io-zero-copy-buffering--tls))
+    and route HTTP by `Host`/path/tenant behind standard edge proxies
     (Envoy/Caddy/Pingora) with health checks and graceful request draining.
   - Scale-to-zero zygote spawning, warm worker reuse, per-tenant concurrency
     limits, LRU idle eviction under host memory pressure, crash-loop backoff,
