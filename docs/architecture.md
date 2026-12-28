@@ -335,8 +335,8 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 
 ## 9. Implementation Roadmap
 
-See [ROADMAP.md](../ROADMAP.md) for the current baseline, remaining milestones,
-and concrete acceptance checks.
+See [ROADMAP.md](../ROADMAP.md) for remaining milestones and concrete acceptance
+checks.
 
 ---
 

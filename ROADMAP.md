@@ -5,31 +5,6 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 [docs/architecture.md](docs/architecture.md) for system design and
 [AGENTS.md](AGENTS.md) for language-boundary and C-budget guardrails.
 
-## Current Baseline (Shipped & Verified)
-
-Through **Milestone 4B**, the core runtime and compiler pipeline are built and
-passing CI (`linux-x64`, `linux-arm64`, `darwin-arm64`, `--asan`/`--ubsan`,
-`0` lint/analyzer findings):
-
-- **Frontend, bundler & AOT/hybrid compiler (`packages/ts`, `packages/compiler`):**
-  Native TypeScript 7.1.2 frontend (`jam_ts`), whole-program ESM/CJS/JSON
-  bundler with AST-span defines/DCE, symbol-ID escape/fixpoint analysis, direct
-  LLVM IR emission with tagged `async`/`await` state machines, embedded
-  32-byte SHA-256 `artifact_hash`, precompiled QuickJS-NG bytecode fallback,
-  guarded deopt paths, `.jam_frames` stack traces, and Blood-native ELF64/Mach-O
-  static artifact verification.
-- **Zygote, sandbox & multiplexed IPC (`packages/runtime`):** Clean self-re-exec
-  CoW zygote (24 KB live heap / 880 KB macOS footprint for pure-AOT workers),
-  Linux sealed-`memfd` `dlopen()` + namespaces/capabilities/`seccomp-bpf`
-  allowlist + macOS `setrlimit` parity, CPU- vs. wall-time split preemption with
-  atomic LLVM backedge polls and host `SIGKILL` watchdog, and credit-windowed
-  `stream_id`-multiplexed IPC + non-blocking HTTP/1.1 host proxy.
-- **Web Standards foundation (`packages/web`, `tools/wpt`):** Lazy per-API
-  precompiled bytecode globals, opaque generational handle table
-  (`WebHandleTable`), injectable `JamHostApi` clock/entropy seams, and
-  WPT-verified native Blood `URL`, `URLSearchParams`, `TextEncoder`/
-  `TextDecoder`, `atob`/`btoa`, `JSON`, and `Buffer`.
-
 ## Shared Invariants for Remaining Work
 
 1. **Blood-first dual bindings:** Core Web APIs live in pure Blood
