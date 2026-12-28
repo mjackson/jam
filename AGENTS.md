@@ -5,12 +5,13 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
 ## 1. Language Boundary Policy (Blood Default, Strict C Allowlist)
 
 - **Default language is Blood (`packages/*/src/` across five layered packages: `packages/ts` (`jam_ts`), `packages/web` (`jam_web`), `packages/compiler` (`jam_compiler`), `packages/runtime` (`jam_runtime`), `packages/cli` (`jam`)).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
-- **C (`packages/runtime/c/`) is strictly restricted to thin, stateless glue** for capabilities Blood cannot express directly:
-  1. Raw OS/POSIX/Linux/macOS syscall wrappers (`fork`, `socketpair`/`SCM_RIGHTS`, `poll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`/`memfd_create`).
-  2. Flat QuickJS-NG C-API marshaling (because QuickJS-NG relies on C inline functions/macros/unions).
-  3. Minimal AOT `.jam` (`JAM1`) C-ABI glue (`aot_abi`).
+- **C (`packages/runtime/c/`) is restricted to cohesive, verified shims** for low-level OS, C-ABI, and C-library interfaces Blood cannot express directly:
+  1. OS/POSIX/Linux/macOS syscall, sandbox, and `mmap`/`mprotect` loader glue (`fork`, `socketpair`/`SCM_RIGHTS`, `poll`/`kqueue`/`epoll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`/`memfd_create`).
+  2. C-library adapters whose APIs rely on C macros, inline functions, unions, or opaque C handles (QuickJS-NG, BoringSSL/OpenSSL for WebCrypto and non-blocking TLS).
+  3. AOT `.jam` (`JAM1`) C-ABI glue (`aot_abi`).
+- **Optimize for clean FFI boundaries, not artificial C line-count minimization:** Prefer a cohesive, `-Werror`/`clang --analyze`/sanitizer-verified C shim with a narrow FFI boundary over fine-grained raw-pointer FFI ping-pong from Blood—while keeping untrusted parsing, protocol state machines, and resource ownership policy in Blood.
 - **Strictly forbidden in `packages/runtime/c/*.c`:**
-  - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O, JSON, URLs, IPC payload codecs).
+  - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O/JAM1 verification, JSON, URLs, IPC payload codecs).
   - Complex multi-stream state machines, schedulers, or routing tables.
   - Embedding large JavaScript source files as C string literals.
   - Unsafe libc functions (`strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `sscanf`).
@@ -45,7 +46,7 @@ All changes **MUST** pass every gate before landing:
 - **Before writing code for any new feature or milestone:**
   1. State the exact files to add/modify and the language of each file.
   2. List any new FFI symbol in `packages/runtime/package.blood` and explain why Blood cannot implement it directly.
-  3. Keep C shims stateless and minimal; keep ownership, state, and parsing in Blood.
+  3. Keep C shims cohesive with narrow FFI boundaries; keep untrusted byte parsing, protocol state machines, and ownership policy in Blood.
 
 ## 5. Git & Worktree Workflow
 
