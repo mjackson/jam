@@ -21,10 +21,10 @@ wpt-build: check-c
 	mkdir -p .cache
 	$(BLOOD) build jam_wpt.main -o .cache/jam-wpt
 
-wpt: wpt-build .cache/wpt/resources/testharness.js
+wpt: wpt-build wpt-fixtures
 	./.cache/jam-wpt $(WPT_ARGS)
 
-wpt-report: wpt-build .cache/wpt/resources/testharness.js
+wpt-report: wpt-build wpt-fixtures
 	./.cache/jam-wpt --markdown
 
 ts-conformance-build:
@@ -48,11 +48,11 @@ check: check-c
 lint: check-c
 	$(BLOOD) lint $(PKGS)
 
-test: check .cache/wpt/resources/testharness.js
+test: check wpt-fixtures
 	$(BLOOD) lint $(PKGS)
 	$(BLOOD) test $(PKGS)
 
-test-san: check .cache/wpt/resources/testharness.js
+test-san: check wpt-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --asan
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --ubsan
 
