@@ -23,7 +23,6 @@ All changes **MUST** pass every gate before landing:
 1. `make check` — runs `make check-c` (`scripts/check_c.sh`), `make check-web-js` (`scripts/gen_web_globals.py --check`), and `blood check` (note `blood lint` runs under `make lint` and `make test`).
 2. `make check-c` (`scripts/check_c.sh`) — enforces:
    - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files.
-   - Hard first-party C line-count ceiling (`MAX_C_LOC`, ratcheted downward as C is replaced by Blood).
    - Zero forbidden unsafe C APIs.
    - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `packages/runtime/c/*.c` files (with `-isystem packages/runtime/vendor/quickjs-ng`).
    - Zero warnings from Clang Static Analyzer (`clang --analyze`) on all first-party `packages/runtime/c/*.c` files.

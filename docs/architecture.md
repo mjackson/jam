@@ -90,7 +90,7 @@ jam/
 ├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
 ├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
-│   ├── check_c.sh                # C allowlist, LOC ceiling, -Werror, nm -u, clang --analyze
+│   ├── check_c.sh                # C allowlist, -Werror, nm -u, clang --analyze
 │   ├── gen_web_globals.py        # Generates Web globals Blood code and C headers
 │   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
 ├── docs/

@@ -3,7 +3,7 @@
 **Goal:** A small, fast, secure, standards-compliant web runtime—Blood-first AOT
 LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 [docs/architecture.md](docs/architecture.md) for system design and
-[AGENTS.md](AGENTS.md) for language-boundary and C-budget guardrails.
+[AGENTS.md](AGENTS.md) for language-boundary and verification guardrails.
 
 ## Shared Invariants for Remaining Work
 

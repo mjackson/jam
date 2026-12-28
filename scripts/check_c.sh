@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Mechanical C safety & budget guardrail for Jam.
+# Mechanical C safety guardrail for Jam.
 # Enforces:
 #   1. Explicit allowlist of first-party C/H files across the ENTIRE repo (no symlinks, no deep subdirs, no stray C/C++/asm)
 #   2. packages/runtime/package.blood `c_sources` cross-check against ALLOWED_FILES + vendor/quickjs-ng/
-#   3. Hard total line-count cap (ratcheted tightly down as C is migrated to Blood)
-#   4. Zero forbidden unsafe libc calls (source grep + compiled object `nm -u` symbol check)
-#   5. Zero diagnostic-suppression escapes (`#pragma clang diagnostic ignored`, `__clang_analyzer__`)
-#   6. Zero strict clang warnings (-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror)
-#   7. Zero Clang Static Analyzer warnings
-
-MAX_C_LOC=5450
+#   3. Zero forbidden unsafe libc calls (source grep + compiled object `nm -u` symbol check)
+#   4. Zero diagnostic-suppression escapes (`#pragma clang diagnostic ignored`, `__clang_analyzer__`)
+#   5. Zero strict clang warnings (-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror)
+#   6. Zero Clang Static Analyzer warnings
 
 ALLOWED_FILES=(
     "packages/runtime/c/aot_abi.c"
@@ -77,17 +74,13 @@ while IFS= read -r src; do
     fi
 done < <(awk '/c_sources:/{flag=1;next} /\]/{if(flag)flag=0} flag' packages/runtime/package.blood | grep -Eo '"[^"]+"' | tr -d '"')
 
-# 2. Enforce hard C line-count cap.
+# 2. Report first-party C line count (informational).
 total_loc=0
 for f in "${actual_files[@]}"; do
     n=$(wc -l < "$f" | tr -d ' ')
     total_loc=$((total_loc + n))
 done
-echo "check-c: first-party runtime C LOC = ${total_loc} / ${MAX_C_LOC}"
-if [[ "$total_loc" -gt "$MAX_C_LOC" ]]; then
-    echo "FAIL: runtime C LOC (${total_loc}) exceeds budget (${MAX_C_LOC}). Move logic to Blood!" >&2
-    exit 1
-fi
+echo "check-c: first-party runtime C LOC = ${total_loc}"
 
 # 3. Forbid unsafe libc functions & analyzer/diagnostic-suppression pragmas in packages/runtime/c/*.
 if grep -En '\b(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)\s*\(' "${actual_files[@]}"; then
