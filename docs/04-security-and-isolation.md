@@ -1,4 +1,4 @@
-# 5. Security & Isolation
+# 4. Security & Isolation
 
 `jam` treats worker code as untrusted. Rather than relying solely on a JavaScript sandbox or heavyweight container runtime, `jam` combines strict build/load verification, OS process isolation, and resource preemption.
 
@@ -7,8 +7,8 @@
 | Attack or failure mode | What stops it | Observed outcome |
 | --- | --- | --- |
 | Tampered or malformed `.jam` binary | Pure-Blood `JAM1` verifier + SHA-256 integrity check before load; zero `dlopen` or relocations | Worker spawn refused at startup |
-| Malicious `package.json` install/build scripts | Fail-closed `package.json` lifecycle-script audit during `jam build` | Build fails before emitting `.jam` |
-| Bundler path traversal via symlinks | Symlink-confined module resolution in `jam build` | Build fails |
+| Malicious `package.json` install/build scripts | Fail-closed `package.json` lifecycle-script audit when compiling sources (`jam serve` / `jam build`) | Build fails before emitting `.jam` |
+| Bundler path traversal via symlinks | Symlink-confined module resolution when compiling sources (`jam serve` / `jam build`) | Build fails |
 | Direct host filesystem or network access | No OS/FS/net APIs exposed to workers; Linux `seccomp-bpf` allowlist and namespaces | Denied by runtime / kernel |
 | Process spawning (`fork`, `execve`, `clone`) | Blocked by worker isolation and Linux `seccomp-bpf` allowlist | Denied by kernel |
 | Infinite loop or stalled handler | Per-request CPU-time and wall-clock preemption plus hard host watchdog | HTTP `408` (`JamTimeoutError`) |
@@ -39,4 +39,4 @@ For deeper architectural details on the `JAM1` format, zygote bootstrap, and `se
 
 ---
 
-[← 4. Serving Workers](./04-serving-workers.md) · [Table of Contents](./README.md) · [6. Web APIs & CLI Reference →](./06-web-apis-and-cli-reference.md)
+[← 3. Serving Workers](./03-serving-workers.md) · [Table of Contents](./README.md) · [5. Building & Packaging for Production →](./05-building-and-packaging.md)

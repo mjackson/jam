@@ -1,6 +1,6 @@
 # 1. Getting Started
 
-This chapter walks you through installing `jam` and running your first isolated TypeScript worker over HTTP.
+This chapter walks you through installing `jam` and running your first isolated TypeScript or JavaScript worker over HTTP.
 
 ## Installing `jam`
 
@@ -23,12 +23,13 @@ To build `jam` locally or contribute to the runtime, follow the [Development Gui
 
 ## Prerequisites
 
-`jam` separates building from serving so production runtime environments stay minimal:
+`jam` separates compiling from serving prebuilt artifacts so production runtime environments stay minimal:
 
 | Command | External toolchain required | Notes |
 | --- | --- | --- |
-| `jam build` | `clang` | Invokes your system `clang` to compile LLVM IR into a flat `.jam` object image (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). |
-| `jam serve` | None | Runs verified `.jam` artifacts directly with no external compiler or linker required. |
+| `jam serve <worker.ts\|worker.js>` | `clang` | Compiles your worker automatically before serving (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). |
+| `jam build <worker.ts\|worker.js>` | `clang` | Pre-builds a reusable `.jam` artifact for production deployments. |
+| `jam serve <worker.jam>` | None | Runs a prebuilt `.jam` artifact with no external compiler or linker required. |
 
 ## Quickstart
 
@@ -47,33 +48,19 @@ export default {
 };
 ```
 
-### 2. Build a `.jam` Artifact
+### 2. Serve the Worker Directly
 
-Compile `worker.ts` into a self-contained, verified flat `.jam` binary:
-
-```sh
-jam build worker.ts -o worker.jam
-```
-
-You should see output similar to:
-
-```text
-built worker.jam (mode=aot, modules=1, 8496 bytes)
-```
-
-### 3. Serve the Worker
-
-Launch a sandboxed worker process and listen on port `8787`:
+Run `worker.ts` (or a `.js` file) directly—`jam` compiles, audits, and verifies it automatically, then launches an isolated worker process on port `8787`:
 
 ```sh
-jam serve worker.jam --port 8787
+jam serve worker.ts --port 8787
 ```
 
 ```text
 jam listening on http://127.0.0.1:8787 (worker pid=... rss=...KB footprint=...KB)
 ```
 
-### 4. Send Requests
+### 3. Send Requests
 
 In another terminal:
 
@@ -84,6 +71,8 @@ curl http://127.0.0.1:8787/health
 curl http://127.0.0.1:8787/world
 # Hello from jam! You requested /world
 ```
+
+When you are ready to deploy to production without `clang` or source compilation on startup, see [5. Building & Packaging for Production (`.jam`)](./05-building-and-packaging.md).
 
 ## Explore the Examples
 

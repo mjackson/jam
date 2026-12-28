@@ -7,7 +7,7 @@ Runnable worker apps demonstrating `jam`'s AOT and hybrid pipelines, built-in We
 | [`hello/`](./hello/) | `aot` | Minimal single-file TypeScript worker with a `/health` check route. |
 | [`aot-compute/`](./aot-compute/) | `aot` | Typed `async`/`await` computation and route branching lowered directly to native machine code. |
 | [`web-api/`](./web-api/) | `hybrid` | Built-in Web APIs (`URL`, `URLSearchParams`, `btoa`, `TextEncoder`, `JSON`) for routing, query params, request bodies, status codes, and headers. |
-| [`multi-file/`](./multi-file/) | `hybrid` | ESM TypeScript module and JSON bundling with automatic `package.json` auditing and `JAM1` artifact verification during `jam build`. |
+| [`multi-file/`](./multi-file/) | `hybrid` | ESM TypeScript module and JSON bundling with automatic `package.json` auditing and `JAM1` artifact verification. |
 
 ## Prerequisites
 
@@ -20,8 +20,7 @@ Build `jam` from the repository root (`make build` produces `./jam`), or ensure 
 Minimal single-file worker with a health endpoint.
 
 ```sh
-jam build examples/hello/worker.ts -o examples/hello/worker.jam
-jam serve examples/hello/worker.jam --port 8787
+jam serve examples/hello/worker.ts --port 8787
 ```
 
 ```sh
@@ -37,8 +36,7 @@ curl http://127.0.0.1:8787/world
 Typed single-file worker with `async`/`await` computation and route branching compiled directly to native machine code (`mode=aot`).
 
 ```sh
-jam build examples/aot-compute/worker.ts -o examples/aot-compute/worker.jam
-jam serve examples/aot-compute/worker.jam --port 8787
+jam serve examples/aot-compute/worker.ts --port 8787
 ```
 
 ```sh
@@ -54,8 +52,7 @@ curl http://127.0.0.1:8787/
 Handles query parameters, JSON responses, Base64 encoding, UTF-8 byte lengths, status codes, and response headers using built-in Web APIs with zero external dependencies.
 
 ```sh
-jam build examples/web-api/api.ts -o examples/web-api/api.jam
-jam serve examples/web-api/api.jam --port 8787
+jam serve examples/web-api/api.ts --port 8787
 ```
 
 ```sh
@@ -73,14 +70,22 @@ curl -i http://127.0.0.1:8787/missing
 
 ### 4. [`multi-file/`](./multi-file/)
 
-Bundles ESM TypeScript modules (`math.ts`) and JSON imports (`config.json`) into a single verified `.jam` artifact. `jam build` automatically audits `package.json` for risky lifecycle scripts and verifies the generated `JAM1` image.
+Bundles ESM TypeScript modules (`math.ts`) and JSON imports (`config.json`) automatically. `jam` audits `package.json` for risky lifecycle scripts and verifies the generated `JAM1` image before serving.
 
 ```sh
-jam build examples/multi-file/index.ts -o examples/multi-file/pricing.jam
-jam serve examples/multi-file/pricing.jam --port 8787
+jam serve examples/multi-file/index.ts --port 8787
 ```
 
 ```sh
 curl "http://127.0.0.1:8787/quote?amount=25"
 # {"service":"pricing","amount":25,"total":27}
+```
+
+## Pre-Building for Production
+
+For zero-toolchain production deployments, pre-compile any example into a reusable `.jam` artifact with `jam build` and serve the built file:
+
+```sh
+jam build examples/multi-file/index.ts -o pricing.jam
+jam serve pricing.jam --port 8787
 ```

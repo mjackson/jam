@@ -60,24 +60,24 @@ const decoded = atob(encoded); // "Ada"
 ## CLI Reference
 
 ```text
-jam <build <worker.ts|worker.js> [-o <out.jam>] | serve <worker.jam> [--port 8787] | --version | --help>
+jam <serve <worker.ts|worker.js|worker.jam> [--port 8787] | build <worker.ts|worker.js> [-o <out.jam>] | --version | --help>
 ```
 
 ### Commands
 
 | Command | Description | Exit codes |
 | --- | --- | --- |
-| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Compile (and bundle if multi-file) a TypeScript or JavaScript worker into a verified flat `.jam` (`JAM1`) artifact, auditing `package.json` manifests automatically. When `-o` is omitted, writes `<input>.jam`. | `0` success, `1` build/audit/I/O error, `2` usage error |
-| `jam serve <worker.jam> [--port 8787]` | Verify a `.jam` artifact, spawn an isolated worker from a clean zygote, and serve it over HTTP/1.1 on `127.0.0.1:<port>` (valid ports: `1`–`65535`, default `8787`). | `0` clean exit, `1` startup/runtime error, `2` usage error |
+| `jam serve <worker.ts\|worker.js\|worker.jam> [--port 8787]` | Serve a TypeScript, JavaScript, or prebuilt `.jam` worker over HTTP/1.1 on `127.0.0.1:<port>` (valid ports: `1`–`65535`, default `8787`). Source files (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) are compiled, audited, and verified automatically before spawning. | `0` clean exit, `1` build/startup/runtime error, `2` usage error |
+| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Pre-compile (and bundle if multi-file) a TypeScript or JavaScript worker into a verified flat `.jam` (`JAM1`) artifact for production deployment, auditing `package.json` manifests automatically. When `-o` is omitted, writes `<input>.jam`. | `0` success, `1` build/audit/I/O error, `2` usage error |
 | `jam --version` / `jam -v` | Print the installed `jam` version. | `0` |
 | `jam --help` / `jam -h` | Print CLI usage summary. | `0` (also shown with exit code `2` on unknown commands) |
 
 ### Environment Notes
 
-- `jam build` invokes `clang` from your `PATH` to compile LLVM IR into an object file.
-- `jam serve` requires no external toolchain.
+- Compiling source files (`jam serve <worker.ts|worker.js>` or `jam build`) invokes `clang` from your `PATH` to compile LLVM IR into an object file.
+- Serving prebuilt `.jam` artifacts (`jam serve <worker.jam>`) requires no external toolchain.
 - Internal developer and conformance tools (`tools/wpt`, `tools/bench`, `tools/ts_conformance`) are intentionally separate from the public `jam` CLI; see the [Development Guide](../DEVELOPMENT.md).
 
 ---
 
-[← 5. Security & Isolation](./05-security-and-isolation.md) · [Table of Contents](./README.md)
+[← 5. Building & Packaging for Production](./05-building-and-packaging.md) · [Table of Contents](./README.md)

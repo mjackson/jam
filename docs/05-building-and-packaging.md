@@ -1,6 +1,10 @@
-# 3. Building & Packaging (`.jam`)
+# 5. Building & Packaging for Production (`.jam`)
 
-`jam build` compiles a TypeScript or JavaScript worker into a self-contained, verified `.jam` binary ready to run with `jam serve`.
+For local development you can run TypeScript and JavaScript files directly with `jam serve worker.ts`. In production, `jam build` lets you pre-compile a worker ahead of time into a tiny, verified `.jam` binary so runtime hosts:
+
+- Require **no `clang`** or build toolchain at all.
+- Skip bundling, `package.json` auditing, and compilation on startup.
+- Deploy an immutable, integrity-checked `JAM1` artifact.
 
 ## Command Usage
 
@@ -13,6 +17,16 @@ jam build <worker.ts|worker.js> [-o <out.jam>]
 
 > [!NOTE]
 > `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`.
+
+### Deploy & Run
+
+```sh
+# In CI / build stage (requires clang)
+jam build worker.ts -o worker.jam
+
+# In production (no clang required)
+jam serve worker.jam --port 8787
+```
 
 ## Understanding Build Output
 
@@ -31,7 +45,7 @@ built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
 
 ## Compilation Modes: `aot` vs. `hybrid`
 
-`jam build` chooses the fastest valid mode automatically:
+`jam` chooses the fastest valid mode automatically when compiling your worker (whether invoked via `jam build` or `jam serve <worker.ts|worker.js>`):
 
 ### `mode=aot` (Pure Native)
 
@@ -59,11 +73,11 @@ See [DESIGN.md](../DESIGN.md) for the full `JAM1` binary layout and linker speci
 
 ## Automatic Supply-Chain Guardrails
 
-During `jam build`, Jam applies two build-time security checks automatically:
+Whenever Jam compiles source files (via `jam build` or direct `jam serve`), it applies two build-time security checks automatically:
 
 1. **Symlink-confined bundling:** Module resolution refuses to escape the project root through symlinks or unsafe paths.
 2. **Fail-closed `package.json` audits:** Jam inspects `package.json` manifests across the bundled graph, ancestor directories above the entry file, and every imported package under `node_modules/`. Builds fail if a manifest is unreadable, contains invalid UTF-8, or defines risky lifecycle scripts.
 
 ---
 
-[← 2. Writing Workers](./02-writing-workers.md) · [Table of Contents](./README.md) · [4. Serving Workers →](./04-serving-workers.md)
+[← 4. Security & Isolation](./04-security-and-isolation.md) · [Table of Contents](./README.md) · [6. Web APIs & CLI Reference →](./06-web-apis-and-cli-reference.md)
