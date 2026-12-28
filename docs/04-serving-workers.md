@@ -41,10 +41,6 @@ Each request executes inside its own per-request bump arena (`O(1)` reset after 
 
 Because bump arenas discard all overflow chunks and reset to 4 KB when a request finishes, a single memory-heavy request does not permanently inflate the worker's idle memory footprint.
 
-## What's Next: `jam.json` & Multi-Tenant Pools
-
-Today `jam serve` hosts a single verified `.jam` artifact per invocation with built-in default limits. Declarative `jam.json` configuration (per-worker memory/CPU/wall-time/response limits, `host` bind address, `Host`/path-prefix routing, and sticky per-tenant worker pools with scale-to-zero and LRU eviction) is planned as **Milestone 1** in [ROADMAP.md](../ROADMAP.md).
-
 ---
 
 [← 3. Building & Packaging](./03-building-and-packaging.md) · [Table of Contents](./README.md) · [5. Security & Isolation →](./05-security-and-isolation.md)

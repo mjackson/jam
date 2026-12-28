@@ -69,7 +69,7 @@ See [examples/](examples/) for more runnable apps, including [`hello`](examples/
 - `Buffer`
 - `Response` (minimal shim)
 
-QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers. See the [Roadmap](ROADMAP.md) for upcoming Events/Abort/Timers, Streams, and full Fetch (`Headers`, `Request`, `Response`, outbound `fetch()`).
+QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers.
 
 ## Benchmarks
 

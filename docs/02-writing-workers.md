@@ -64,9 +64,6 @@ return new Response(JSON.stringify({ ok: true }), {
 - `status` defaults to `200` (valid HTTP status codes are `100`–`599`).
 - `headers` accepts `"content-type"` (defaults to `"text/plain; charset=utf-8"` when omitted).
 
-> [!NOTE]
-> `jam` currently provides a minimal `Response` shim. Full spec-compliant `Headers`, `Request`, `Response`, `Blob`/`File`, and outbound `fetch()` are tracked in [ROADMAP.md](../ROADMAP.md) (Milestone 5).
-
 ## Typed `async`/`await` for Pure AOT
 
 Single-file TypeScript workers that use straightforward typed logic compile straight to native machine code via LLVM (`mode=aot`), with zero QuickJS runtime overhead. Here is [`examples/aot-compute/worker.ts`](../examples/aot-compute/worker.ts):

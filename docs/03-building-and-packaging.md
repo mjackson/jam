@@ -43,7 +43,7 @@ Used transparently whenever a worker:
 
 - Imports multiple modules (`.ts`, `.js`, ESM, CommonJS, or `.json`),
 - Starts from a `.js` entry file, or
-- Uses dynamic JavaScript features or Web APIs not yet lowered directly to pure LLVM IR.
+- Uses dynamic JavaScript features or Web APIs executed via QuickJS-NG.
 
 In hybrid mode, `jam` bundles the module graph, precompiles the JavaScript bundle into QuickJS-NG bytecode at build time (avoiding source parsing on cold start), and packages it inside a verified `.jam` image.
 

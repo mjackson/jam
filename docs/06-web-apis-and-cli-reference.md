@@ -1,6 +1,6 @@
 # 6. Web APIs & CLI Reference
 
-This chapter lists the built-in Web Platform APIs available inside `jam` workers today and provides a complete reference for the `jam` CLI.
+This chapter lists the built-in Web Platform APIs available inside `jam` workers and provides a complete reference for the `jam` CLI.
 
 ## Built-In Web APIs
 
@@ -8,15 +8,16 @@ Core Web Standards APIs are implemented in pure Blood (`packages/web`) and expos
 
 | Global | Status | Notes |
 | --- | --- | --- |
+| `crypto`, `Crypto`, `SubtleCrypto`, `CryptoKey` | Available | WebCrypto: `getRandomValues`, `randomUUID` (including pure-AOT), `digest`, `sign`/`verify`, `encrypt`/`decrypt`, `generateKey`, `importKey`/`exportKey`, `deriveBits`/`deriveKey`, `wrapKey`/`unwrapKey` for SHA-1/256/384/512, HMAC, AES-GCM/CBC/CTR/KW, RSA-PSS, RSASSA-PKCS1-v1_5, RSA-OAEP, ECDSA/ECDH (P-256/P-384/P-521), HKDF, and PBKDF2. |
 | `URL` | Available | WHATWG URL parser, getters/setters, `URL.canParse`, and `toJSON`. |
 | `URLSearchParams` | Available | Parsing, mutation, iteration, sorting, and serialization. |
 | `TextEncoder` | Available | UTF-8 `encode` and `encodeInto`. |
 | `TextDecoder` | Available | Encoding label resolution, `fatal`/`ignoreBOM` options, and streaming `decode`. |
 | `atob` / `btoa` | Available | Base64 decoding and encoding. |
 | `Buffer` | Available | Encoding resolution, `encode`, and `decode`. |
-| `FormData` | Minimal | Minimal stub implementation (full `formData()` body parsing planned in Milestone 5). |
-| `DOMException` | Available | Error names and legacy numeric codes. |
-| `Response` | Minimal | Minimal shim supporting status, body, and headers (full Fetch API planned in Milestone 5). |
+| `FormData` | Minimal | Minimal stub implementation. |
+| `DOMException`, `QuotaExceededError` | Available | Error names and legacy numeric codes. |
+| `Response` | Minimal | Minimal shim supporting status, body, and headers. |
 | `JSON` | Available | Provided by QuickJS-NG's built-in `JSON` implementation. |
 
 ### Quick Examples
@@ -39,15 +40,22 @@ const bytes = encoder.encode("hello jam");
 const text = new TextDecoder().decode(bytes); // "hello jam"
 ```
 
+#### WebCrypto (`crypto`)
+
+```ts
+const id = crypto.randomUUID();
+const hash = await crypto.subtle.digest(
+  "SHA-256",
+  new TextEncoder().encode("hello jam"),
+);
+```
+
 #### `btoa` & `atob`
 
 ```ts
 const encoded = btoa("Ada"); // "QWRh"
 const decoded = atob(encoded); // "Ada"
 ```
-
-> [!NOTE]
-> **Upcoming APIs:** WebCrypto (`crypto` / `SubtleCrypto`), Events/`AbortController`/Timers/`console`/`structuredClone`, WHATWG Streams (`ReadableStream`/`WritableStream`/`TransformStream`), and full Fetch (`Headers`, `Request`, `Response`, `Blob`/`File`, outbound `fetch()`) are tracked in [ROADMAP.md](../ROADMAP.md) (Milestones 2–5).
 
 ## CLI Reference
 
