@@ -2407,7 +2407,7 @@ static JSValue fd_has(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
     const JamWebClasses *cls = get_cls(ctx);
     return cls ? pair_op_has(ctx, this_val, argc, argv, cls->form_data, false, false) : JS_EXCEPTION;
 }
-static JSValue fd_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+static JSValue fd_set_entry(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     const JamWebClasses *cls = get_cls(ctx);
     return cls ? pair_op_set(ctx, this_val, argc, argv, cls->form_data, false, false) : JS_EXCEPTION;
 }
@@ -2430,7 +2430,7 @@ static const JSCFunctionListEntry kFdProto[] = {
     JS_CFUNC_DEF2("get", 1, fd_get, JS_PROP_C_W_E),
     JS_CFUNC_DEF2("getAll", 1, fd_get_all, JS_PROP_C_W_E),
     JS_CFUNC_DEF2("has", 1, fd_has, JS_PROP_C_W_E),
-    JS_CFUNC_DEF2("set", 2, fd_set, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("set", 2, fd_set_entry, JS_PROP_C_W_E),
     { "entries", JS_PROP_C_W_E, JS_DEF_CFUNC, 0, { .func = { 0, JS_CFUNC_generic_magic, { .generic_magic = fd_iter_fn } } } },
     { "keys",    JS_PROP_C_W_E, JS_DEF_CFUNC, 1, { .func = { 0, JS_CFUNC_generic_magic, { .generic_magic = fd_iter_fn } } } },
     { "values",  JS_PROP_C_W_E, JS_DEF_CFUNC, 2, { .func = { 0, JS_CFUNC_generic_magic, { .generic_magic = fd_iter_fn } } } },
