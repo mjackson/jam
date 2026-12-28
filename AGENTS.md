@@ -41,7 +41,7 @@ All changes **MUST** pass every gate before landing:
 - **Roadmap (`ROADMAP.md`) conventions:**
   - Track **remaining (unshipped) work only** in `ROADMAP.md` at the repository root. Prune completed milestones rather than keeping a "Current Baseline" or shipped log there (shipped capabilities belong in `README.md`, `DEVELOPMENT.md`, and `CHANGELOG.md`).
   - Always **number milestones sequentially from `Milestone 1`** (`## Milestone 1 — ...`, `## Milestone 2 — ...`, etc.). Never use unnumbered headings like `## Next Milestone`, decimal gaps (`4.5`), or stale historical numbering after pruning earlier milestones.
-  - Whenever milestones are added, reordered, or pruned, renumber remaining milestones sequentially from `Milestone 1` and update active cross-references across the repo (especially `docs/architecture.md` and `tools/wpt/manifest.json` `"reason"` fields).
+  - Whenever milestones are added, reordered, or pruned, renumber remaining milestones sequentially from `Milestone 1` and update active cross-references across the repo (especially `DESIGN.md` and `tools/wpt/manifest.json` `"reason"` fields).
   - Format each milestone with `- [ ]` checklists referencing concrete packages/paths and a bold `**Acceptance:**` verification criterion; keep cross-cutting invariants in `## Shared Invariants for Remaining Work`.
 - **Before writing code for any new feature or milestone:**
   1. State the exact files to add/modify and the language of each file.

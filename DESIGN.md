@@ -88,12 +88,13 @@ flowchart TD
 jam/
 ├── workspace.blood               # Blood workspace manifest (all 5 packages and 3 tools)
 ├── AGENTS.md                     # Blood-first language boundary & mechanical C guardrails
+├── DESIGN.md                     # System Architecture Design spec (this document)
 ├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
 │   ├── check_c.sh                # C allowlist, -Werror, nm -u, clang --analyze
 │   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
 ├── docs/
-│   └── architecture.md           # System Architecture Design spec (this document)
+│   └── README.md                 # Jam User Guide (book-style chapters)
 ├── packages/
 │   ├── ts/                       # Pure zero-capability TypeScript frontend (`jam_ts`, `caps: []`)
 │   │   └── src/
@@ -425,7 +426,7 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 
 ## 10. Implementation Roadmap
 
-See [ROADMAP.md](../ROADMAP.md) for remaining milestones and concrete acceptance
+See [ROADMAP.md](./ROADMAP.md) for remaining milestones and concrete acceptance
 checks.
 
 ---

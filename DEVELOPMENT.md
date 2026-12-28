@@ -151,6 +151,7 @@ See [AGENTS.md](AGENTS.md) for the full set of engineering rules. Highlights:
 
 ## Further Reading
 
-- [Architecture Design](docs/architecture.md) — Full system architecture, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC, and host networking engine.
+- [User Guide](docs/README.md) — End-user guide covering installation, authoring workers, building, serving, security, and Web APIs.
+- [Architecture Design](DESIGN.md) — Full system architecture, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC, and host networking engine.
 - [Roadmap](ROADMAP.md) — Planned milestones, shared invariants, and acceptance criteria.
 - [Engineering Guardrails](AGENTS.md) — Language boundary policy, mechanical gates, and workflow requirements.
