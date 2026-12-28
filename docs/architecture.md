@@ -91,37 +91,35 @@ jam/
 │   └── check_web_js.sh           # QuickJS syntax check for generated web globals JS
 ├── docs/
 │   └── architecture.md           # This document
-├── src/
-│   ├── main.blood                # CLI: `jam build`, `jam verify`, `jam analyze`, `jam serve`, `jam bench`
-│   ├── runtime.blood             # High-level worker dispatch & benchmark helpers
-│   ├── qjs.blood                 # QuickJS-NG FFI service & bytecode compilation helpers
-│   ├── bundler/                  # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
-│   ├── analysis/                 # Whole-program symbol-ID fixpoint escape, capture, shape & devirt analysis
-│   ├── ir/                       # Jam SSA IR, async state-machine lowering, guard insertion
-│   ├── llvm/                     # Direct LLVM IR (.ll) emitter (named ABI constants), unified build driver
-│   ├── security/                 # Blood-native ELF64/Mach-O artifact verifier & package.json build guard
-│   ├── ipc/                      # Blood host IPC client (`host_ipc.blood`) & worker event loop (`worker_loop.blood`)
-│   ├── host/                     # Multiplexed non-blocking `poll(2)` HTTP/1.1 host proxy (`http_host.blood`)
-│   └── web_*.blood               # Native Blood Web Standards (URL, Encoding, JSON, Buffer) & bridge
 ├── packages/
-│   └── ts/                       # Pure zero-capability TypeScript frontend (`jam_ts`)
+│   ├── ts/                       # Pure zero-capability TypeScript frontend (`jam_ts`, `caps: []`)
+│   ├── compiler/                 # Pure-Blood compiler (`jam_compiler`, zero FFI/QuickJS)
+│   │   └── src/
+│   │       ├── analysis/         # IrType narrowing (`types.blood`) & fixpoint escape/devirt (`fixpoint.blood`)
+│   │       ├── bundler/          # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
+│   │       ├── ir/               # Jam SSA IR, async state-machine lowering, guard insertion
+│   │       ├── llvm/             # Direct LLVM IR (.ll) emitter (named ABI constants)
+│   │       └── security/         # Blood-native ELF64/Mach-O static artifact verifier
+│   ├── runtime/                  # Runtime & FFI layer (`jam_runtime`)
+│   │   ├── src/                  # QuickJS-NG bridge, Web Standards, IPC, HTTP host, worker build & bench
+│   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
+│   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .so, bump arenas, _Static_assert layout locks
+│   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
+│   │   │   ├── qjs_adapter.h/.c  # Thin, swappable adapter over QuickJS-NG
+│   │   │   ├── web_bridge.h / .c # Reverse-FFI Web API bridge with 1 KiB stack fast-path
+│   │   │   ├── web_qjs.h / .c    # Thin QuickJS-NG globalThis Web API class wrappers
+│   │   │   ├── zygote.h / .c     # Minimal fork/reexec & worker slot C-ABI runtime primitives
+│   │   │   ├── ipc.h             # Shared IPC constants
+│   │   │   ├── sandbox.h         # Sandbox C-ABI declarations
+│   │   │   ├── sandbox_linux.c   # Linux namespaces, capabilities, cgroups v2, sealed memfd
+│   │   │   ├── sandbox_macos.c   # macOS dev-mode fallback (`setrlimit`)
+│   │   │   └── seccomp_bpf.c     # Portable classic-BPF seccomp-bpf allowlist + self-test VM
+│   │   └── vendor/
+│   │       └── quickjs-ng/       # Pinned QuickJS-NG source
+│   └── cli/                      # Public `jam` CLI binary (`jam.main`)
 ├── tools/
 │   ├── wpt/                      # Internal WPT test runner package (`jam_wpt` -> `.cache/jam-wpt`)
 │   └── ts_conformance/           # Internal TS 7.1.2 conformance driver (`jam_ts_conformance`)
-├── runtime/                      # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
-│   ├── aot_abi.h / .c            # Shared ABI between worker .so, bump arenas, _Static_assert layout locks
-│   ├── os_shim.h / .c            # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
-│   ├── qjs_adapter.h / .c        # Thin, swappable adapter over QuickJS-NG
-│   ├── web_bridge.h / .c         # Reverse-FFI Web API bridge with 1 KiB stack fast-path
-│   ├── web_qjs.h / .c            # Thin QuickJS-NG globalThis Web API class wrappers
-│   ├── zygote.h / .c             # Minimal fork/reexec & worker slot C-ABI runtime primitives
-│   ├── ipc.h                     # Shared IPC constants
-│   ├── sandbox.h                 # Sandbox C-ABI declarations
-│   ├── sandbox_linux.c           # Linux namespaces, capabilities, cgroups v2, sealed memfd
-│   ├── sandbox_macos.c           # macOS dev-mode fallback (`setrlimit`)
-│   └── seccomp_bpf.c             # Portable classic-BPF seccomp-bpf allowlist + self-test VM
-├── vendor/
-│   └── quickjs-ng/               # Pinned QuickJS-NG source
 └── bench/                        # Vertical-slice & comparative benchmarks (vs Bun 1.5, QuickJS-NG)
 ```
 
@@ -140,7 +138,7 @@ Rather than depending on an external full TypeScript type checker, Jam owns a pu
    - 100% parity on the upstream TypeScript 7.1.2 binder corpus.
 3. **Modern ESNext TS/JSX Transpiler & Source Map v3 (`packages/ts/src/emit/`):**
    - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encode/decode.
-4. **Jam-Local `IrType` Inference & Narrowing (`src/analysis/types.blood`):**
+4. **Jam-Local `IrType` Inference & Narrowing (`packages/compiler/src/analysis/types.blood`):**
    - Lightweight `infer_worker_types(source, tree, root, bindings) -> WorkerTypes` pass computing `IrType`s and `typeof` control-flow narrowing tailored directly to Jam's AOT lowering, without carrying a full TypeScript type checker.
 
 ---

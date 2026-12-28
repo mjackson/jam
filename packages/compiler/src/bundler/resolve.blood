@@ -1,0 +1,548 @@
+namespace jam_compiler
+
+@derive(Copy, Eq)
+pub enum ModuleKind {
+    Ts,
+    Esm,
+    Cjs,
+    Json,
+}
+
+pub struct ModuleVfs {
+    pub files: Map<str, str> = Map.new()
+}
+
+pub fn vfs_new() -> ModuleVfs {
+    ModuleVfs {}
+}
+
+pub fn vfs_add(mut vfs: ModuleVfs, path: str, content: str) {
+    let norm = std.path.normalize(path)
+    vfs.files.insert(move norm, content.clone())
+}
+
+pub fn vfs_exists(vfs: ModuleVfs, path: str) -> bool {
+    let norm = std.path.normalize(path)
+    vfs.files.contains(norm)
+}
+
+pub fn vfs_read(vfs: ModuleVfs, path: str) -> Option<str> {
+    let norm = std.path.normalize(path)
+    vfs.files.lookup(norm)
+}
+
+priv fn fs_read_utf8_if_exists(path: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    let ok = try { std.sys.Fs.exists(norm)? } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    let raw = try { std.sys.Fs.read(norm)? } catch { std.sys.IoError { .. } => { return .None } }
+    try { .Some(std.text.from_utf8(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn path_within_root(root_dir: str, cand: str) -> bool {
+    let nr = std.path.normalize(root_dir)
+    let nc = std.path.normalize(cand)
+    if nr == "." {
+        return !nc.starts_with("/") && nc != ".." && !nc.starts_with("../")
+    }
+    if nr == "/" {
+        return nc.starts_with("/")
+    }
+    nc == nr || nc.starts_with("${nr}/")
+}
+
+priv fn load_fs_candidates(mut vfs: ModuleVfs, root_dir: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(base)
+    if !path_within_root(root_dir, norm) { return .None }
+    let probes: Vec<str> = [norm.clone()]
+    let exts = [".ts", ".tsx", ".mts", ".mjs", ".js", ".cjs", ".json"]
+    for ext in exts {
+        probes.push("${norm}$ext")
+    }
+    if norm.ends_with(".js") {
+        let stem = norm[0..norm.len() - 3]
+        probes.push("${stem}.ts")
+    }
+    if norm.ends_with(".mjs") {
+        let stem = norm[0..norm.len() - 4]
+        probes.push("${stem}.mts")
+    }
+    let index_names = ["index.ts", "index.tsx", "index.mts", "index.mjs", "index.js", "index.cjs", "index.json"]
+    for idx in index_names {
+        probes.push(std.path.normalize(std.path.join(norm, idx)))
+    }
+    for cand in probes {
+        if !path_within_root(root_dir, cand) { continue }
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
+        if fs_read_utf8_if_exists(cand) is .Some(text) {
+            vfs_add(mut vfs, cand, text)
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+priv fn load_fs_specifier(
+    mut vfs: ModuleVfs,
+    root_dir: str,
+    from_file: str,
+    specifier: str,
+    is_require: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if specifier.is_empty() { return .None }
+    if specifier.starts_with(".") || specifier.starts_with("/") {
+        let base_dir = std.path.parent(from_file) ?? "."
+        let joined = if specifier.starts_with("/") {
+            specifier.clone()
+        } else {
+            std.path.join(base_dir, specifier)
+        }
+        return load_fs_candidates(mut vfs, root_dir, joined)
+    }
+    let (pkg_name, subpath) = split_pkg_spec(specifier) ?? { return .None }
+    for dir in ancestor_dirs(from_file) {
+        if !path_within_root(root_dir, dir) { break }
+        let pkg_dir = std.path.normalize(std.path.join(dir, "node_modules/$pkg_name"))
+        let pkg_json_path = std.path.normalize(std.path.join(pkg_dir, "package.json"))
+        if !vfs_exists(vfs, pkg_json_path) {
+            if fs_read_utf8_if_exists(pkg_json_path) is .Some(pj) {
+                vfs_add(mut vfs, pkg_json_path, pj)
+            }
+        }
+        if vfs_read(vfs, pkg_json_path) is .Some(pkg_json) {
+            if resolve_pkg_exports(pkg_json, subpath, is_require) is .Some(exp_targets) {
+                for rel in exp_targets {
+                    if safe_pkg_relative_target(pkg_dir, rel) is .Some(full) {
+                        if load_fs_candidates(mut vfs, root_dir, full) is .Some(hit) {
+                            return .Some(move hit)
+                        }
+                    }
+                }
+            }
+            let has_exports = try {
+                let c = std.json.Cursor.new(pkg_json)
+                c.get_field("exports")?.is_some()
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if has_exports { return .None }
+            if subpath == "." {
+                if resolve_pkg_legacy_entry(pkg_json, is_require) is .Some(legacy) {
+                    for rel in legacy {
+                        if safe_pkg_relative_target(pkg_dir, rel) is .Some(full) {
+                            if load_fs_candidates(mut vfs, root_dir, full) is .Some(hit) {
+                                return .Some(move hit)
+                            }
+                        }
+                    }
+                }
+                if load_fs_candidates(mut vfs, root_dir, std.path.join(pkg_dir, "index")) is .Some(hit) {
+                    return .Some(move hit)
+                }
+            } else {
+                let sub = subpath[2..subpath.len()].clone()
+                if safe_pkg_relative_target(pkg_dir, sub) is .Some(full) {
+                    if load_fs_candidates(mut vfs, root_dir, full) is .Some(hit) {
+                        return .Some(move hit)
+                    }
+                }
+            }
+        } else {
+            let target = if subpath == "." {
+                pkg_dir.clone()
+            } else {
+                let sub = subpath[2..subpath.len()].clone()
+                std.path.join(pkg_dir, sub)
+            }
+            if load_fs_candidates(mut vfs, root_dir, target) is .Some(hit) {
+                return .Some(move hit)
+            }
+        }
+    }
+    .None
+}
+
+/// Lazily populate a `ModuleVfs` from disk starting at `entry_path`, crawling reachable
+/// relative and `node_modules` imports while confining relative resolution within `entry_path`'s directory.
+pub fn vfs_load_entry_graph(entry_path: str) -> ModuleVfs needs { std.sys.Fs } fails { std.sys.IoError } {
+    let norm_entry = std.path.normalize(entry_path)
+    let root_dir = std.path.normalize(std.path.parent(norm_entry) ?? ".")
+    let raw = std.sys.Fs.read(norm_entry)?
+    let entry_src = std.text.from_utf8(raw) ?? ""
+    let vfs = vfs_new()
+    vfs_add(mut vfs, norm_entry, entry_src)
+
+    // Also load nearest package.json inside root_dir if present (for `"type": "module"`).
+    let root_pkg = std.path.normalize(std.path.join(root_dir, "package.json"))
+    if fs_read_utf8_if_exists(root_pkg) is .Some(pj) {
+        vfs_add(mut vfs, root_pkg, pj)
+    }
+
+    let queue: Vec<str> = [norm_entry.clone()]
+    let seen: Set<str> = Set.new()
+    let q_idx: u64 = 0
+    while q_idx < queue.len() && seen.len() < 1024 {
+        let cur = queue[q_idx].clone()
+        q_idx += 1
+        if seen.contains(cur) { continue }
+        seen.insert(cur.clone())
+        let src = vfs_read(vfs, cur) ?? { continue }
+        let kind = detect_module_kind(vfs, cur, src)
+        if kind == .Json { continue }
+        let opts = jam_ts.ParseOptions {
+            javascript: kind != .Ts,
+            jsx: jam_ts.is_jsx_path(cur),
+        }
+        let parsed_opt: Option<jam_ts.Parsed> = try { .Some(jam_ts.parse(src, opts)?) } catch {
+            jam_ts.Unsupported { .. } => .None,
+        }
+        if parsed_opt is .Some(parsed) {
+            let specs: Vec<(str, bool, bool)> = []
+            collect_ast_deps(src, parsed.tree, parsed.root, mut specs)
+            for (spec, is_req, _) in specs {
+                if load_fs_specifier(mut vfs, root_dir, cur, spec, is_req) is .Some(hit) {
+                    if !seen.contains(hit) {
+                        queue.push(move hit)
+                    }
+                }
+            }
+        }
+    }
+    move vfs
+}
+
+priv fn split_pkg_spec(spec: str) -> Option<(str, str)> {
+    if spec.is_empty() || spec.starts_with(".") || spec.starts_with("/") || spec.contains("\\") {
+        return .None
+    }
+    let parts = spec.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part == "node_modules" {
+            return .None
+        }
+    }
+    if spec.starts_with("@") {
+        if parts.len() < 2 || parts[0].len() < 2 { return .None }
+        let name = "${parts[0]}/${parts[1]}"
+        let subpath = if name.len() == spec.len() { "." } else { ".${spec[name.len()..spec.len()]}" }
+        return .Some((move name, move subpath))
+    }
+    let name = parts[0].clone()
+    let subpath = if name.len() == spec.len() { "." } else { ".${spec[name.len()..spec.len()]}" }
+    .Some((move name, move subpath))
+}
+
+priv fn ancestor_dirs(file_path: str) -> Vec<str> {
+    let dir = std.path.normalize(std.path.parent(file_path) ?? ".")
+    let out: Vec<str> = []
+    loop {
+        if dir.is_empty() { dir = "." }
+        out.push(dir.clone())
+        if dir == "." || dir == "/" { break }
+        let next = std.path.normalize(std.path.parent(dir) ?? ".")
+        if next == dir { break }
+        dir = move next
+    }
+    move out
+}
+
+priv fn probe_file_candidates(vfs: ModuleVfs, base: str) -> Option<str> {
+    let norm = std.path.normalize(base)
+    if vfs_exists(vfs, norm) { return .Some(move norm) }
+    let exts = [".ts", ".tsx", ".mts", ".mjs", ".js", ".cjs", ".json"]
+    for ext in exts {
+        let cand = "${norm}$ext"
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
+    }
+    // TypeScript ESM convention: `./foo.js` -> `./foo.ts`
+    if norm.ends_with(".js") {
+        let stem = norm[0..norm.len() - 3]
+        let ts_cand = "${stem}.ts"
+        if vfs_exists(vfs, ts_cand) { return .Some(move ts_cand) }
+    }
+    if norm.ends_with(".mjs") {
+        let stem = norm[0..norm.len() - 4]
+        let mts_cand = "${stem}.mts"
+        if vfs_exists(vfs, mts_cand) { return .Some(move mts_cand) }
+    }
+    let index_names = ["index.ts", "index.tsx", "index.mts", "index.mjs", "index.js", "index.cjs", "index.json"]
+    for idx in index_names {
+        let cand = std.path.normalize(std.path.join(norm, idx))
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+priv fn safe_pkg_relative_target(pkg_dir: str, rel: str) -> Option<str> {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || rel.contains("\0") {
+        return .None
+    }
+    for part in rel.split("/") {
+        if part == ".." || part == "node_modules" {
+            return .None
+        }
+    }
+    let norm_pkg = std.path.normalize(pkg_dir)
+    let norm_full = std.path.normalize(std.path.join(norm_pkg, rel))
+    if norm_pkg == "/" {
+        if !norm_full.starts_with("/") { return .None }
+    } else {
+        let prefix = "${norm_pkg}/"
+        if norm_full != norm_pkg && !norm_full.starts_with(prefix) {
+            return .None
+        }
+    }
+    .Some(move norm_full)
+}
+
+priv fn safe_export_target(target: str) -> bool {
+    if !target.starts_with("./") || target.contains("\\") || target.contains("\0") { return false }
+    let rest = target[2..target.len()].clone()
+    for part in rest.split("/") {
+        if part == ".." || part == "node_modules" { return false }
+    }
+    true
+}
+
+priv fn condition_rank(key: str, is_require: bool) -> u64 {
+    if key == "worker" { return 1 }
+    if key == "browser" { return 2 }
+    if !is_require && key == "import" { return 3 }
+    if is_require && key == "require" { return 3 }
+    if key == "default" { return 4 }
+    0
+}
+
+priv fn collect_export_targets(
+    value: std.json.Cursor,
+    capture: str,
+    is_require: bool,
+    depth: u64,
+    mut out: Vec<str>,
+) fails { std.json.Bad } {
+    if depth >= 24 { return }
+    let node = value
+    match node.kind()? {
+        .Str => {
+            let resolved = node.as_str()?.replace("*", capture)
+            if safe_export_target(resolved) { out.push(move resolved) }
+        },
+        .Array => {
+            while node.next_elem()? is .Some(item) {
+                collect_export_targets(item, capture, is_require, depth + 1, mut out)?
+            }
+        },
+        .Object => {
+            // Evaluate matching conditions in Jam's Worker priority order:
+            // worker > browser > import/require > default
+            let prio = if is_require {
+                ["worker", "browser", "require", "default"]
+            } else {
+                ["worker", "browser", "import", "default"]
+            }
+            for cond in prio {
+                if value.get_field(cond)? is .Some(sub) {
+                    if sub.kind()? != .Null {
+                        collect_export_targets(sub, capture, is_require, depth + 1, mut out)?
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn resolve_pkg_exports_inner(
+    pkg_json: str,
+    subpath: str,
+    is_require: bool,
+) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let root = std.json.Cursor.new(pkg_json)
+    let exp = root.get_field("exports")? ?? { return move out }
+    if exp.kind()? != .Object {
+        if subpath == "." {
+            collect_export_targets(exp, "", is_require, 0, mut out)?
+        }
+        return move out
+    }
+    if exp.get_field(subpath)? is .Some(exact) {
+        collect_export_targets(exact, "", is_require, 0, mut out)?
+        return move out
+    }
+    let scan = exp
+    let has_subpaths = false
+    let best_key = ""
+    let best_prefix: u64 = 0
+    while scan.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key.starts_with(".") { has_subpaths = true }
+        let star = key.find("*") ?? { continue }
+        if key.len() - 1 > subpath.len() { continue }
+        let pre = key[0..star]
+        let suf = key[star + 1..key.len()]
+        if !subpath.starts_with(pre) || !subpath.ends_with(suf) { continue }
+        if best_key.is_empty() || star > best_prefix || (star == best_prefix && key.len() > best_key.len()) {
+            best_key = move key
+            best_prefix = star
+        }
+    }
+    if !best_key.is_empty() {
+        let suf_len = best_key.len() - best_prefix - 1
+        let capture = subpath[best_prefix..subpath.len() - suf_len]
+        if exp.get_field(best_key)? is .Some(matched) {
+            collect_export_targets(matched, capture, is_require, 0, mut out)?
+        }
+    } else if !has_subpaths && subpath == "." {
+        collect_export_targets(exp, "", is_require, 0, mut out)?
+    }
+    let _ = condition_rank("worker", is_require)
+    move out
+}
+
+priv fn resolve_pkg_exports(pkg_json: str, subpath: str, is_require: bool) -> Option<Vec<str>> {
+    try { .Some(resolve_pkg_exports_inner(pkg_json, subpath, is_require)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn resolve_pkg_legacy_inner(pkg_json: str, is_require: bool) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let root = std.json.Cursor.new(pkg_json)
+    let fields: Vec<str> = if is_require {
+        ["browser", "main"]
+    } else {
+        ["browser", "module", "main"]
+    }
+    for fname in fields {
+        if root.get_field(fname)? is .Some(v) {
+            if v.kind()? == .Str {
+                let s = v.as_str()?
+                if !s.is_empty() { out.push(move s) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn resolve_pkg_legacy_entry(pkg_json: str, is_require: bool) -> Option<Vec<str>> {
+    try { .Some(resolve_pkg_legacy_inner(pkg_json, is_require)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Detect module format (`Ts`, `Esm`, `Cjs`, `Json`) from file path, ancestor `package.json`,
+/// and source syntax cues.
+pub fn detect_module_kind(vfs: ModuleVfs, path: str, source: str) -> ModuleKind {
+    if path.ends_with(".json") { return .Json }
+    if path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts") {
+        return .Ts
+    }
+    if path.ends_with(".mjs") { return .Esm }
+    if path.ends_with(".cjs") { return .Cjs }
+
+    // Check nearest package.json "type": "module"
+    for dir in ancestor_dirs(path) {
+        let pj = std.path.normalize(std.path.join(dir, "package.json"))
+        if vfs_read(vfs, pj) is .Some(json) {
+            let pkg_type = try {
+                let c = std.json.Cursor.new(json)
+                c.opt_str("type")? ?? "unknown"
+            } catch {
+                std.json.Bad { .. } => "unknown",
+            }
+            if pkg_type == "module" { return .Esm }
+            if pkg_type == "commonjs" { return .Cjs }
+            break
+        }
+    }
+
+    if source.contains("module.exports") || source.contains("exports.") || source.contains("require(") {
+        if !source.contains("export default") && !source.contains("export function") && !source.contains("import ") {
+            return .Cjs
+        }
+    }
+    .Esm
+}
+
+/// Resolve a runtime module specifier (`import`, `export ... from`, `require()`, or dynamic `import()`)
+/// against `vfs` using Workers/Bundler package resolution (`worker` > `browser` > `import`/`require` > `default`).
+pub fn resolve_specifier(
+    vfs: ModuleVfs,
+    from_file: str,
+    specifier: str,
+    is_require: bool = false,
+) -> Option<str> {
+    if specifier.is_empty() { return .None }
+    if specifier.starts_with(".") || specifier.starts_with("/") {
+        let base_dir = std.path.parent(from_file) ?? "."
+        let joined = if specifier.starts_with("/") {
+            specifier.clone()
+        } else {
+            std.path.join(base_dir, specifier)
+        }
+        return probe_file_candidates(vfs, joined)
+    }
+
+    let (pkg_name, subpath) = split_pkg_spec(specifier) ?? { return .None }
+    for dir in ancestor_dirs(from_file) {
+        let pkg_dir = std.path.normalize(std.path.join(dir, "node_modules/$pkg_name"))
+        let pkg_json_path = std.path.normalize(std.path.join(pkg_dir, "package.json"))
+        if vfs_read(vfs, pkg_json_path) is .Some(pkg_json) {
+            // 1. Check modern `exports` map first.
+            if resolve_pkg_exports(pkg_json, subpath, is_require) is .Some(exp_targets) {
+                for rel in exp_targets {
+                    if safe_pkg_relative_target(pkg_dir, rel) is .Some(full) {
+                        if probe_file_candidates(vfs, full) is .Some(hit) {
+                            return .Some(move hit)
+                        }
+                    }
+                }
+            }
+            // Per Node/Workers ESM spec: if package.json defines `exports` and nothing matched,
+            // resolution MUST fail (do NOT walk up to ancestor node_modules or fall back to main).
+            let has_exports = try {
+                let c = std.json.Cursor.new(pkg_json)
+                c.get_field("exports")?.is_some()
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if has_exports { return .None }
+
+            // 2. Legacy `browser` / `module` / `main` fields for root imports (strictly confined to pkg_dir).
+            if subpath == "." {
+                if resolve_pkg_legacy_entry(pkg_json, is_require) is .Some(legacy) {
+                    for rel in legacy {
+                        if safe_pkg_relative_target(pkg_dir, rel) is .Some(full) {
+                            if probe_file_candidates(vfs, full) is .Some(hit) {
+                                return .Some(move hit)
+                            }
+                        }
+                    }
+                }
+                if probe_file_candidates(vfs, std.path.join(pkg_dir, "index")) is .Some(hit) {
+                    return .Some(move hit)
+                }
+            } else {
+                let sub = subpath[2..subpath.len()].clone()
+                if safe_pkg_relative_target(pkg_dir, sub) is .Some(full) {
+                    if probe_file_candidates(vfs, full) is .Some(hit) {
+                        return .Some(move hit)
+                    }
+                }
+            }
+        } else {
+            // Bare directory inside node_modules without package.json.
+            let target = if subpath == "." {
+                pkg_dir.clone()
+            } else {
+                let sub = subpath[2..subpath.len()].clone()
+                std.path.join(pkg_dir, sub)
+            }
+            if probe_file_candidates(vfs, target) is .Some(hit) {
+                return .Some(move hit)
+            }
+        }
+    }
+    .None
+}

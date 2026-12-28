@@ -1,0 +1,155 @@
+namespace jam_runtime
+
+test "bundler define folding, dce, circular cjs/esm, json, precompiled bytecode, and hybrid execution" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/app/node_modules/math-pkg/package.json", r#"{
+          "name": "math-pkg",
+          "exports": { ".": { "worker": "./worker.js", "default": "./node.js" } }
+        }"#)
+        jam_compiler.vfs_add(mut vfs, "/app/node_modules/math-pkg/worker.js", "export function triple(n) { return n * 3; }\nexport function quad(n) { return n * 4; }\n")
+        jam_compiler.vfs_add(mut vfs, "/app/reexport.js", "export {\n  triple,\n  quad as fourX,\n} from 'math-pkg';\n")
+        jam_compiler.vfs_add(mut vfs, "/app/config.json", r#"{"tag":"edge-v2","bias":7}"#)
+        // Circular CJS modules a.cjs <-> b.cjs
+        jam_compiler.vfs_add(mut vfs, "/app/a.cjs", "exports.val = 10;\nconst b = require('./b.cjs');\nexports.sum = function() { return exports.val + b.fromA(); };\n")
+        jam_compiler.vfs_add(mut vfs, "/app/b.cjs", "const a = require('./a.cjs');\nexports.fromA = function() { return a.val + 5; };\n")
+        // Entry worker mixing multiline ESM import, re-export alias, JSON, CJS cycle, literal string safety, define+DCE, and eval
+        jam_compiler.vfs_add(mut vfs, "/app/entry.ts", "import {\n  triple,\n  fourX as times4,\n} from './reexport.js';\nimport cfg from './config.json';\nconst circ = require('./a.cjs');\nfunction fastScale(x: number): number {\n  return x * 4 + 2;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    let dead = 0;\n    if (__DEV__) { dead = 9999; }\n    const literalCheck = \"require('./a.cjs')\";\n    const dyn = eval('2 + 3');\n    const nativeVal = (globalThis as any).fastScale(10);\n    const deoptNan = Number.isNaN((globalThis as any).fastScale('bad')) ? 1 : 0;\n    const total = triple(dyn) + times4(1) + cfg.bias + circ.sum() + nativeVal + dead + deoptNan;\n    return new Response(cfg.tag + ':' + total + ':' + literalCheck.length + ':' + req.url);\n  }\n};\n")
+
+        let defines: Vec<(str, str)> = [("__DEV__", "false")]
+        let opts = jam_compiler.BundleOptions { defines: move defines, dce: true }
+
+        let (ll, graph) = try { emit_bundled_worker_ll(vfs, "/app/entry.ts", opts)? } catch {
+            jam_compiler.BundleError { .. } => { assert false; return },
+        }
+        assert graph.circular_edges.len() == 1
+        assert graph.dce_pruned_branches >= 1
+        assert ll.contains("@jam_qjs_fastScale")
+        assert ll.contains("@jam_qjs_thunks_table")
+        // Build-time precompiled QuickJS-NG bytecode replaces raw fallback JS!
+        assert ll.contains("@jam_fallback_bc")
+        assert !ll.contains("@jam_fallback_js")
+
+        let out_path = "/tmp/jam_test_bundle_hybrid.so"
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+
+        // triple(5)=15 + times4(1)=4 + bias(7) + circ.sum()(25) + fastScale(10)(42) + deoptNan(1) = 94
+        // literalCheck = "require('./a.cjs')" (length 18) was NOT rewritten by AST pass!
+        let res = dispatch_worker_request(mut worker, 1, "GET", "/hi", "") ?? WorkerResponse { status: 0, body: "" }
+        assert res.status == 200
+        assert res.body == "edge-v2:94:18:/hi"
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "nested await across expression spill" {
+    provide { JamRuntimeApi } {
+        let out_path = "/tmp/jam_test_lower_spill.so"
+        let src = "async function doubleAsync(x: number): Promise<number> {\n  return x * 2;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    const total = 10 + (await doubleAsync(21));\n    return new Response(\"total=\" + total);\n  }\n};\n"
+        let ir_mod = try { jam_compiler.lower_worker_source("/lower_spill.ts", src)? } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert false; return },
+        }
+        let ll = jam_compiler.emit_llvm_ir(mut ir_mod)
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        let crc = compile_verified_worker_ll(ll_bytes, pbytes, mut sz)
+        assert crc == 0
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+        let res = dispatch_worker_request(mut worker, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        assert res.status == 200
+        assert res.body == "total=52"
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "compile_worker_source falls back to hybrid build when QjsEvalVal references AOT local" {
+    let src = "export default {\n  async fetch(req: Request): Promise<Response> {\n    const raw = '{\"n\":41}';\n    const parsed = JSON.parse(raw).n + 1;\n    return new Response(\"val=\" + parsed);\n  }\n};\n"
+    provide { QjsRuntime, JamRuntimeApi, std.sys.Host } {
+        let out_path = "/tmp/jam_test_unified_hybrid.so"
+        let res = try { compile_worker_source("/local_json.ts", src, out_path)? } catch {
+            BuildError { .. } | std.sys.IoError { .. } => { assert false; return },
+        }
+        assert res.mode == "hybrid"
+        let pbytes: [u8] = out_path
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+        let r = dispatch_worker_request(mut worker, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        assert r.status == 200
+        assert r.body == "val=42"
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "compile_worker_file bundles multi-file workers from disk with hybrid AOT thunks" {
+    provide { QjsRuntime, JamRuntimeApi, std.sys.Host } {
+        let dir = "/tmp/jam_test_multifile_build"
+        let helper_path = "$dir/math.ts"
+        let entry_path = "$dir/entry.ts"
+        let out_path = "$dir/worker.so"
+        let dir_ok = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert dir_ok
+        let helper_src = "export function addMul(a: number, b: number): number {\n  return (a + b) * 2;\n}\n"
+        let entry_src = "import { addMul } from './math';\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response(\"res=\" + addMul(10, 11));\n  }\n};\n"
+        let hbytes: Vec<u8> = []
+        for i in 0..helper_src.len() { hbytes.push(helper_src.byte(i)) }
+        let ebytes: Vec<u8> = []
+        for i in 0..entry_src.len() { ebytes.push(entry_src.byte(i)) }
+        let _ = try {
+            std.sys.Fs.write(helper_path, hbytes)?
+            std.sys.Fs.write(entry_path, ebytes)?
+        } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let res = try { compile_worker_file(entry_path, out_path)? } catch {
+            BuildError { .. } | std.sys.IoError { .. } => { assert false; return },
+        }
+        assert res.mode == "hybrid"
+        assert res.modules == 2
+
+        let pbytes: [u8] = out_path
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+        let r = dispatch_worker_request(mut worker, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        assert r.status == 200
+        assert r.body == "res=42"
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        let clean_ok = try {
+            std.sys.Fs.remove(out_path)?
+            std.sys.Fs.remove(entry_path)?
+            std.sys.Fs.remove(helper_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert clean_ok
+    }
+}

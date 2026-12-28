@@ -1,6 +1,9 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
+PKGS = jam_ts jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
+SAN_PKGS = jam_compiler jam_runtime jam jam_wpt jam_ts_conformance
+
 .PHONY: test test-san build preflight check check-c check-web-js gen-web-js wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean
 
 .cache/wpt/resources/testharness.js:
@@ -44,18 +47,18 @@ check-c:
 	bash scripts/check_c.sh
 
 check: check-c check-web-js
-	$(BLOOD) check jam jam_ts jam_wpt jam_ts_conformance
+	$(BLOOD) check $(PKGS)
 
 lint: check-c
-	$(BLOOD) lint jam jam_ts jam_wpt jam_ts_conformance
+	$(BLOOD) lint $(PKGS)
 
 test: check .cache/wpt/resources/testharness.js
-	$(BLOOD) lint jam jam_ts jam_wpt jam_ts_conformance
-	$(BLOOD) test jam jam_ts jam_wpt jam_ts_conformance
+	$(BLOOD) lint $(PKGS)
+	$(BLOOD) test $(PKGS)
 
 test-san: check .cache/wpt/resources/testharness.js
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam jam_wpt jam_ts_conformance --asan
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test jam jam_wpt jam_ts_conformance --ubsan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --asan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --ubsan
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam

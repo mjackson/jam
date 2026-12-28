@@ -4,12 +4,12 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
 
 ## 1. Language Boundary Policy (Blood Default, Strict C Allowlist)
 
-- **Default language is Blood (`src/`).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
-- **C (`runtime/`) is strictly restricted to thin, stateless glue** for capabilities Blood cannot express directly:
+- **Default language is Blood (`packages/*/src/`).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
+- **C (`packages/runtime/c/`) is strictly restricted to thin, stateless glue** for capabilities Blood cannot express directly:
   1. Raw OS/POSIX/Linux/macOS syscall wrappers (`fork`, `dlopen`/`dlsym`, `socketpair`/`SCM_RIGHTS`, `poll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`).
   2. Flat QuickJS-NG C-API marshaling (because QuickJS-NG relies on C inline functions/macros/unions).
   3. Minimal AOT `.so` C-ABI glue (`aot_abi`).
-- **Strictly forbidden in `runtime/*.c`:**
+- **Strictly forbidden in `packages/runtime/c/*.c`:**
   - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O, JSON, URLs, IPC payload codecs).
   - Complex multi-stream state machines, schedulers, or routing tables.
   - Embedding large JavaScript source files as C string literals.
@@ -22,17 +22,17 @@ All changes **MUST** pass every gate before landing:
 
 1. `make check` — runs `blood check`, `blood lint` (0 findings), and `make check-c`.
 2. `make check-c` (`scripts/check_c.sh`) — enforces:
-   - Exact allowlist of `runtime/*.c` and `runtime/*.h` files.
+   - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files.
    - Hard first-party C line-count ceiling (`MAX_C_LOC`, ratcheted downward as C is replaced by Blood).
    - Zero forbidden unsafe C APIs.
-   - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `runtime/*.c` files (with `-isystem vendor/quickjs-ng`).
-   - Zero warnings from Clang Static Analyzer (`clang --analyze`) on all first-party `runtime/*.c` files.
+   - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `packages/runtime/c/*.c` files (with `-isystem packages/runtime/vendor/quickjs-ng`).
+   - Zero warnings from Clang Static Analyzer (`clang --analyze`) on all first-party `packages/runtime/c/*.c` files.
 3. `make test` — runs `check` + `blood test`.
-4. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `runtime/`, FFI, or LLVM codegen.
+4. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
 
 ## 3. Test Organization & Formal Verification
 
-- **Module-named sibling tests (Blood convention):** Place tests in sibling `*_tests.blood` files beside the module they test (e.g., `src/host/http_host_tests.blood` for `src/host/http_host.blood`, `src/ipc/worker_loop_tests.blood` for `src/ipc/worker_loop.blood`). This matches Blood's `blood test src/<module>.blood` auto-discovery convention.
+- **Module-named sibling tests (Blood convention):** Place tests in sibling `*_tests.blood` files beside the module they test (e.g., `packages/runtime/src/host/http_host_tests.blood` for `packages/runtime/src/host/http_host.blood`, `packages/runtime/src/ipc/worker_loop_tests.blood` for `packages/runtime/src/ipc/worker_loop.blood`). This matches Blood's sibling test auto-discovery convention.
 - **Never name test files or test titles after ephemeral milestones** (no `milestone*_tests.blood`, no `m0`/`m1`/`m2` prefixes).
 - **Explicit state machines & `pkg/verify`:** Model stateful protocol/connection/stream lifecycles as pure Blood structs/enums with `requires` contracts, and verify them with `pkg/verify` (`verify.spec` exhaustive exploration, temporal liveness, SUT conformance, mutation checks, and `verify.property` fuzzing).
 
@@ -48,4 +48,4 @@ Before writing code for any new feature or milestone:
 - **Always keep `main` synced with `origin/main`:** Do not work directly in the `main` checkout or leave uncommitted changes on `main`. Fetch/fast-forward `main` against `origin/main` before branching and after landing.
 - **Do all work in a separate `git worktree`:** Create a dedicated worktree and branch for every task (e.g., `git worktree add ../jam-<topic> -b <topic> origin/main`) so concurrent agents never collide in the same working tree.
 - **Clean landing:** Once all verification gates pass, rebase/fast-forward onto `main`, push to `origin/main`, and remove the temporary worktree (`git worktree remove ../jam-<topic>`).
-- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt`) rather than exposing them on the public `jam` CLI (`src/main.blood`).
+- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt`, `tools/ts_conformance` → `.cache/jam-ts-conformance`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).

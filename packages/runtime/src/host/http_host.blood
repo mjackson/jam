@@ -1,0 +1,1148 @@
+namespace jam_runtime
+
+// Memory-safe, fully non-blocking `poll(2)` multiplexed HTTP/1.1 keep-alive host proxy
+// in native Blood. Multiplexes listener, all TCP clients, AND `worker.ipc_fd` in a single
+// event loop so slow streams NEVER head-of-line block concurrent fast clients.
+
+priv const HTTP_MAX_CLIENTS: u64 = 64
+priv const HTTP_REQ_BUF_CAP: u64 = 65536
+priv const HTTP_CLIENT_IDLE_TIMEOUT_NS: u64 = 15000000000u64
+priv const HTTP_STREAM_WATCHDOG_NS: u64 = 20000000000u64
+priv const HTTP_DEFAULT_CPU_MS: u32 = 5000
+priv const HTTP_DEFAULT_WALL_MS: u32 = 15000
+priv const OS_POLLIN: i16 = 1
+priv const OS_POLLOUT: i16 = 4
+priv const OS_POLLERR: i16 = 8
+priv const OS_POLLHUP: i16 = 16
+priv const OS_POLLNVAL: i16 = 32
+
+@derive(Copy, Eq, Hash, Show)
+priv enum HttpConnPhase {
+    Closed,
+    Idle,
+    ReadingHeaders,
+    ReadingBody,
+    InFlight,
+    WritingResponse,
+    Closing,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct HttpConnSm {
+    pub phase: HttpConnPhase
+    pub buffered_bytes: u64
+    pub expected_total: u64
+    pub keep_alive: bool
+    pub has_in_flight: bool
+    pub requests_served: u32
+}
+
+priv fn http_conn_sm_new_idle() -> HttpConnSm {
+    HttpConnSm {
+        phase: .Idle,
+        buffered_bytes: 0,
+        expected_total: 0,
+        keep_alive: true,
+        has_in_flight: false,
+        requests_served: 0,
+    }
+}
+
+priv fn http_conn_sm_invariants_hold(c: HttpConnSm) -> bool {
+    if c.buffered_bytes > HTTP_REQ_BUF_CAP { return false }
+    match c.phase {
+        .Closed | .Closing => c.expected_total == 0 && !c.has_in_flight,
+        .Idle => c.buffered_bytes == 0 && c.expected_total == 0 && !c.has_in_flight,
+        .ReadingHeaders => c.buffered_bytes > 0 && c.expected_total == 0 && !c.has_in_flight,
+        .ReadingBody => c.expected_total > 0 && c.expected_total <= HTTP_REQ_BUF_CAP
+            && c.buffered_bytes < c.expected_total && !c.has_in_flight,
+        .InFlight => c.expected_total == 0 && c.has_in_flight,
+        .WritingResponse => c.expected_total == 0 && !c.has_in_flight,
+    }
+}
+
+priv fn http_conn_sm_on_bytes(mut c: HttpConnSm, n: u64) -> bool requires n > 0 {
+    if c.phase != .Idle && c.phase != .ReadingHeaders && c.phase != .ReadingBody {
+        return false
+    }
+    if n > HTTP_REQ_BUF_CAP || c.buffered_bytes > HTTP_REQ_BUF_CAP - n {
+        c.phase = .Closing
+        c.buffered_bytes = 0
+        c.expected_total = 0
+        c.has_in_flight = false
+        return false
+    }
+    c.buffered_bytes += n
+    if c.phase == .Idle {
+        c.phase = .ReadingHeaders
+    }
+    true
+}
+
+priv fn http_conn_sm_on_headers_parsed(
+    mut c: HttpConnSm,
+    expected_total: u64,
+    keep_alive: bool,
+) -> bool requires expected_total > 0 {
+    if c.phase != .ReadingHeaders {
+        return false
+    }
+    if expected_total > HTTP_REQ_BUF_CAP {
+        c.phase = .Closing
+        c.buffered_bytes = 0
+        c.expected_total = 0
+        c.has_in_flight = false
+        return false
+    }
+    c.keep_alive = keep_alive
+    if c.buffered_bytes >= expected_total {
+        // Ready to dispatch immediately; caller calls on_request_dispatched.
+        c.expected_total = expected_total
+        return true
+    }
+    c.expected_total = expected_total
+    c.phase = .ReadingBody
+    true
+}
+
+priv fn http_conn_sm_on_request_dispatched(mut c: HttpConnSm) -> bool {
+    if (c.phase != .ReadingHeaders && c.phase != .ReadingBody)
+        || c.expected_total == 0
+        || c.buffered_bytes < c.expected_total
+        || c.has_in_flight
+    {
+        return false
+    }
+    c.buffered_bytes -= c.expected_total
+    c.expected_total = 0
+    c.has_in_flight = true
+    c.phase = .InFlight
+    true
+}
+
+priv fn http_conn_sm_on_response_queued(mut c: HttpConnSm) -> bool {
+    if c.phase != .InFlight || !c.has_in_flight {
+        return false
+    }
+    c.has_in_flight = false
+    c.requests_served += 1
+    c.phase = .WritingResponse
+    true
+}
+
+priv fn http_conn_sm_on_response_flushed(mut c: HttpConnSm) -> bool {
+    if c.phase != .WritingResponse || c.has_in_flight {
+        return false
+    }
+    if !c.keep_alive {
+        c.phase = .Closing
+        c.buffered_bytes = 0
+        return true
+    }
+    c.phase = if c.buffered_bytes == 0 { .Idle } else { .ReadingHeaders }
+    true
+}
+
+priv fn http_conn_sm_on_bad_request(mut c: HttpConnSm) {
+    c.phase = .Closing
+    c.buffered_bytes = 0
+    c.expected_total = 0
+    c.has_in_flight = false
+    c.keep_alive = false
+}
+
+priv fn http_conn_sm_on_close(mut c: HttpConnSm) {
+    c.phase = .Closed
+    c.buffered_bytes = 0
+    c.expected_total = 0
+    c.has_in_flight = false
+    c.keep_alive = false
+}
+
+priv struct ParsedHttpRequest {
+    method: str
+    target: str
+    body: str
+    keep_alive: bool
+    consumed: u64
+}
+
+priv enum HttpParseStatus {
+    NeedMore,
+    BadRequest,
+    Complete(ParsedHttpRequest),
+}
+
+priv struct HttpClientSlot {
+    fd: i32
+    sm: HttpConnSm
+    last_activity_ns: u64
+    rx_buf: Vec<u8>
+    tx_buf: Vec<u8>
+    tx_off: u64 = 0
+    in_flight_stream: u32 = 0
+    in_flight_method: str = ""
+    in_flight_ka: bool = true
+    stream_deadline_ns: u64 = 0
+    req_send_window: i64 = 0
+    req_body_pending: Vec<u8> = []
+    req_body_off: u64 = 0
+    req_body_done: bool = true
+    res_head_seen: bool = false
+    res_status: i32 = 200
+    res_ct: str = "text/plain; charset=utf-8"
+    res_body: Vec<u8> = []
+    close_after_tx: bool = false
+}
+
+priv struct HttpMuxServer {
+    srv_fd: i32
+    worker: WorkerHandle
+    clients: Vec<HttpClientSlot> = []
+    ipc_rx: IpcByteQueue
+    ipc_tx: IpcByteQueue
+    next_stream_id: u32 = 1
+    served: u32 = 0
+    max_requests: u32 = 0
+    worker_dead: bool = false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn eq_ascii_ci(buf: [u8], start: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if start > buf.len() || lb.len() > buf.len() - start {
+        return false
+    }
+    for i in 0..lb.len() {
+        if ascii_lower_byte(buf[start + i]) != ascii_lower_byte(lb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eq_ascii_exact(buf: [u8], start: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if start > buf.len() || lb.len() > buf.len() - start {
+        return false
+    }
+    for i in 0..lb.len() {
+        if buf[start + i] != lb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_http_token_ci(buf: [u8], start: u64, end: u64, token: str) -> bool {
+    let tb: [u8] = token
+    let pos = start
+    while pos < end {
+        while pos < end && (buf[pos] == 32 || buf[pos] == 9 || buf[pos] == 44) {
+            pos += 1
+        }
+        let tstart = pos
+        while pos < end && buf[pos] != 44 {
+            pos += 1
+        }
+        let tend = pos
+        while tend > tstart && (buf[tend - 1] == 32 || buf[tend - 1] == 9) {
+            tend -= 1
+        }
+        if tend - tstart == tb.len() && eq_ascii_ci(buf, tstart, token) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let limit = buf.len() - 3
+    let i: u64 = 0
+    while i < limit {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn slice_to_utf8(buf: [u8], start: u64, end: u64) -> Option<str> {
+    if start > end || end > buf.len() {
+        return .None
+    }
+    let n = end - start
+    let tmp: Vec<u8> = Vec.with_capacity(n)
+    for i in start..end {
+        tmp.push(buf[i])
+    }
+    try { .Some(std.text.from_utf8(tmp)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_content_length_value(buf: [u8], start: u64, end: u64) -> Option<u64> {
+    let p = start
+    while p < end && (buf[p] == 32 || buf[p] == 9) {
+        p += 1
+    }
+    let q = end
+    while q > p && (buf[q - 1] == 32 || buf[q - 1] == 9 || buf[q - 1] == 13) {
+        q -= 1
+    }
+    if p >= q {
+        return .None
+    }
+    let val: u64 = 0
+    for i in p..q {
+        let b = buf[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+        let digit = (b - 48).to_u64()
+        if val > (HTTP_REQ_BUF_CAP - digit) / 10 {
+            return .None
+        }
+        val = val * 10 + digit
+    }
+    .Some(val)
+}
+
+priv fn is_http_token_byte(b: u8) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+        return true
+    }
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+        || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96
+        || b == 124 || b == 126
+}
+
+priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
+    let hdr_end = find_header_end(buf) ?? {
+        if buf.len() >= HTTP_REQ_BUF_CAP {
+            return .BadRequest
+        }
+        return .NeedMore
+    }
+    let hdr_bytes = hdr_end + 4
+
+    // Parse request line: METHOD SP TARGET SP HTTP/1.x\r\n
+    let line_end = hdr_end
+    for i in 0..hdr_end {
+        if buf[i] == 10 {
+            line_end = i
+            break
+        }
+    }
+    if line_end < hdr_end && (line_end == 0 || buf[line_end - 1] != 13) {
+        return .BadRequest
+    }
+    let line_trim = if line_end < hdr_end { line_end - 1 } else { line_end }
+    let sp1_opt: Option<u64> = .None
+    let sp2_opt: Option<u64> = .None
+    for i in 0..line_trim {
+        if buf[i] == 32 {
+            if sp1_opt.is_none() {
+                sp1_opt = .Some(i)
+            } else if sp2_opt.is_none() {
+                sp2_opt = .Some(i)
+            } else {
+                // Reject extra spaces in request-line.
+                return .BadRequest
+            }
+        } else if buf[i] < 32 || buf[i] == 127 {
+            return .BadRequest
+        }
+    }
+    let sp1 = sp1_opt ?? { return .BadRequest }
+    let sp2 = sp2_opt ?? { return .BadRequest }
+    if sp1 == 0 || sp2 <= sp1 + 1 || line_trim <= sp2 + 1 {
+        return .BadRequest
+    }
+    for i in 0..sp1 {
+        if !is_http_token_byte(buf[i]) {
+            return .BadRequest
+        }
+    }
+    let is_http11 = (line_trim - (sp2 + 1) == 8) && eq_ascii_exact(buf, sp2 + 1, "HTTP/1.1")
+    let is_http10 = (line_trim - (sp2 + 1) == 8) && eq_ascii_exact(buf, sp2 + 1, "HTTP/1.0")
+    if !is_http11 && !is_http10 {
+        return .BadRequest
+    }
+    let method = slice_to_utf8(buf, 0, sp1) ?? { return .BadRequest }
+    let target = slice_to_utf8(buf, sp1 + 1, sp2) ?? { return .BadRequest }
+
+    // Walk header lines strictly within [line_end + 1 .. hdr_end].
+    let seen_content_len = false
+    let host_count: u32 = 0
+    let saw_conn_close = false
+    let content_len: u64 = 0
+    let keep_alive = is_http11
+    let pos = if line_end < hdr_end { line_end + 1 } else { hdr_end }
+    while pos < hdr_end {
+        let nl = hdr_end
+        for i in pos..hdr_end {
+            if buf[i] == 10 {
+                nl = i
+                break
+            }
+        }
+        // Require strict CRLF line termination inside headers.
+        if nl < hdr_end && (nl == pos || buf[nl - 1] != 13) {
+            return .BadRequest
+        }
+        let line_clean_end = if nl < hdr_end { nl - 1 } else { nl }
+        let ll = line_clean_end - pos
+        if ll == 0 {
+            return .BadRequest
+        }
+        // Validate header field-name (no obs-fold / no whitespace before ':') and reject CTLs.
+        let colon_opt: Option<u64> = .None
+        for i in pos..line_clean_end {
+            let b = buf[i]
+            if (b < 32 && b != 9) || b == 127 {
+                return .BadRequest
+            }
+            if colon_opt.is_none() {
+                if b == 58 {
+                    colon_opt = .Some(i)
+                } else if !is_http_token_byte(b) {
+                    return .BadRequest
+                }
+            }
+        }
+        let colon = colon_opt ?? { return .BadRequest }
+        if colon == pos {
+            return .BadRequest
+        }
+        let name_len = colon - pos
+        if name_len == 17 && eq_ascii_ci(buf, pos, "transfer-encoding") {
+            // Reject Transfer-Encoding to eliminate TE.CL / CL.TE request smuggling.
+            return .BadRequest
+        } else if name_len == 4 && eq_ascii_ci(buf, pos, "host") {
+            host_count += 1
+        } else if name_len == 14 && eq_ascii_ci(buf, pos, "content-length") {
+            // Reject duplicate Content-Length headers to eliminate CL.CL smuggling.
+            if seen_content_len {
+                return .BadRequest
+            }
+            seen_content_len = true
+            content_len = parse_content_length_value(buf, colon + 1, line_clean_end) ?? { return .BadRequest }
+        } else if name_len == 10 && eq_ascii_ci(buf, pos, "connection") {
+            if has_http_token_ci(buf, colon + 1, line_clean_end, "close") {
+                saw_conn_close = true
+                keep_alive = false
+            } else if is_http10 && !saw_conn_close && has_http_token_ci(buf, colon + 1, line_clean_end, "keep-alive") {
+                keep_alive = true
+            }
+        }
+        pos = if nl < hdr_end { nl + 1 } else { hdr_end }
+    }
+    if is_http11 && host_count != 1 {
+        return .BadRequest
+    }
+
+    if content_len > HTTP_REQ_BUF_CAP || hdr_bytes > HTTP_REQ_BUF_CAP - content_len {
+        return .BadRequest
+    }
+    let total = hdr_bytes + content_len
+    if buf.len() < total {
+        return .NeedMore
+    }
+    let body = if content_len > 0 {
+        slice_to_utf8(buf, hdr_bytes, total) ?? { return .BadRequest }
+    } else {
+        ""
+    }
+    .Complete(ParsedHttpRequest {
+        method: move method,
+        target: move target,
+        body: move body,
+        keep_alive,
+        consumed: total,
+    })
+}
+
+priv fn http_status_text(status: i32) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 400 { return "Bad Request" }
+    if status == 404 { return "Not Found" }
+    if status == 408 { return "Request Timeout" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 502 { return "Bad Gateway" }
+    if status == 504 { return "Gateway Timeout" }
+    if status == 507 { return "Insufficient Storage" }
+    "OK"
+}
+
+priv fn sanitize_content_type(raw: [u8]) -> str {
+    if raw.is_empty() {
+        return "text/plain; charset=utf-8"
+    }
+    let clean: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        // Disallow CR/LF/NUL/CTLs to prevent HTTP response splitting.
+        if (b >= 32 && b <= 126) || b == 9 {
+            clean.push(b)
+        } else {
+            return "text/plain; charset=utf-8"
+        }
+    }
+    let s = try { std.text.from_utf8(clean)? } catch { std.Malformed { .. } => "text/plain; charset=utf-8" }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { "text/plain; charset=utf-8" } else { trimmed.clone() }
+}
+
+priv fn build_http1_response(
+    method: str,
+    raw_status: i32,
+    content_type: str,
+    body: [u8],
+    keep_alive: bool,
+) -> Vec<u8> {
+    let status = if raw_status >= 100 && raw_status <= 599 { raw_status } else { 502 }
+    let no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304
+    let is_head = method == "HEAD"
+    let ct_bytes: [u8] = content_type
+    let ct = sanitize_content_type(ct_bytes)
+    let conn = if keep_alive { "keep-alive" } else { "close" }
+    let st_text = http_status_text(status)
+    let body_len = if no_body_status { 0u64 } else { body.len() }
+    let hdr = if no_body_status {
+        "HTTP/1.1 $status $st_text\r\nConnection: $conn\r\n\r\n"
+    } else {
+        "HTTP/1.1 $status $st_text\r\nContent-Type: $ct\r\nContent-Length: $body_len\r\nConnection: $conn\r\n\r\n"
+    }
+    let hb: [u8] = hdr
+    let write_body = !no_body_status && !is_head
+    let out: Vec<u8> = Vec.with_capacity(hb.len() + (if write_body { body_len } else { 0 }))
+    for i in 0..hb.len() { out.push(hb[i]) }
+    if write_body {
+        for i in 0..body.len() { out.push(body[i]) }
+    }
+    move out
+}
+
+priv fn shift_buffer_front(mut buf: Vec<u8>, consumed: u64) {
+    if consumed >= buf.len() {
+        buf.clear()
+        return
+    }
+    if consumed == 0 {
+        return
+    }
+    let rem = buf.len() - consumed
+    let next: Vec<u8> = Vec.with_capacity(rem)
+    for i in consumed..buf.len() {
+        next.push(buf[i])
+    }
+    buf = move next
+}
+
+priv fn http_mux_new(srv_fd: i32, worker: WorkerHandle, max_requests: u32) -> HttpMuxServer needs { JamRuntimeApi } {
+    JamRuntimeApi.fd_set_nonblocking(worker.ipc_fd)
+    HttpMuxServer {
+        srv_fd,
+        worker,
+        clients: Vec.with_capacity(HTTP_MAX_CLIENTS),
+        ipc_rx: iq_with_capacity(8192),
+        ipc_tx: iq_with_capacity(8192),
+        next_stream_id: 1,
+        served: 0,
+        max_requests,
+        worker_dead: false,
+    }
+}
+
+priv fn http_mux_add_client(mut mux: HttpMuxServer, cfd: i32, now_ns: u64) needs { JamRuntimeApi } {
+    JamRuntimeApi.fd_set_nonblocking(cfd)
+    mux.clients.push(HttpClientSlot {
+        fd: cfd,
+        sm: http_conn_sm_new_idle(),
+        last_activity_ns: now_ns,
+        rx_buf: Vec.with_capacity(1024),
+        tx_buf: Vec.with_capacity(1024),
+    })
+}
+
+priv fn http_mux_queue_ipc_frame(
+    mut mux: HttpMuxServer,
+    stream_id: u32,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+) {
+    let _ = iq_queue_frame(mut mux.ipc_tx, stream_id, opcode, flags, payload, 0)
+}
+
+priv fn http_mux_flush_ipc_tx(mut mux: HttpMuxServer) -> bool needs { JamRuntimeApi } {
+    if !iq_flush_nonblocking(mux.worker.ipc_fd, mut mux.ipc_tx) {
+        mux.worker_dead = true
+        return false
+    }
+    true
+}
+
+priv fn http_mux_queue_client_error(mut client: HttpClientSlot, raw_http: str) {
+    http_conn_sm_on_bad_request(mut client.sm)
+    let eb: [u8] = raw_http
+    for i in 0..eb.len() {
+        client.tx_buf.push(eb[i])
+    }
+    client.in_flight_stream = 0
+    client.req_send_window = 0
+    client.req_body_pending.clear()
+    client.req_body_off = 0
+    client.req_body_done = true
+    client.close_after_tx = true
+}
+
+priv fn http_mux_flush_client_tx(mut client: HttpClientSlot, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    while client.tx_off < client.tx_buf.len() {
+        let slice = client.tx_buf[client.tx_off..client.tx_buf.len()]
+        let n = JamRuntimeApi.fd_write_some(client.fd, slice)
+        if n == -2 {
+            return true
+        }
+        if n <= 0 {
+            http_conn_sm_on_close(mut client.sm)
+            return false
+        }
+        client.tx_off += n.to_u64()
+        client.last_activity_ns = now_ns
+    }
+    if client.tx_off >= client.tx_buf.len() && !client.tx_buf.is_empty() {
+        client.tx_buf.clear()
+        client.tx_off = 0
+        if client.close_after_tx {
+            http_conn_sm_on_close(mut client.sm)
+            return false
+        }
+        let _ = http_conn_sm_on_response_flushed(mut client.sm)
+        if client.sm.phase == .Closing {
+            return false
+        }
+    }
+    true
+}
+
+priv fn http_mux_pump_req_body(mut mux: HttpMuxServer, cidx: u64) {
+    let init_win = if mux.worker.initial_window_bytes > 0 {
+        mux.worker.initial_window_bytes.to_u64()
+    } else {
+        IPC_DEFAULT_WINDOW_BYTES.to_u64()
+    }
+    let chunk_cap = init_win / 2
+    if chunk_cap == 0 { chunk_cap = 1 }
+    if chunk_cap > 32768 { chunk_cap = 32768 }
+
+    while !mux.clients[cidx].req_body_done && mux.clients[cidx].in_flight_stream != 0 {
+        let sid = mux.clients[cidx].in_flight_stream
+        let total = mux.clients[cidx].req_body_pending.len()
+        let off = mux.clients[cidx].req_body_off
+        if off >= total {
+            let empty: Vec<u8> = []
+            http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
+            mux.clients[cidx].req_body_pending.clear()
+            mux.clients[cidx].req_body_off = 0
+            mux.clients[cidx].req_body_done = true
+            return
+        }
+        if mux.clients[cidx].req_send_window <= 0 {
+            return
+        }
+        let rem = total - off
+        let avail_win = mux.clients[cidx].req_send_window.to_u64()
+        let take = rem
+        if take > avail_win { take = avail_win }
+        if take > chunk_cap { take = chunk_cap }
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        for i in 0..take {
+            chunk.push(mux.clients[cidx].req_body_pending[off + i])
+        }
+        http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_BODY, 0, chunk)
+        mux.clients[cidx].req_body_off = off + take
+        mux.clients[cidx].req_send_window -= take.to_i64()
+        if mux.clients[cidx].req_body_off >= total {
+            let empty: Vec<u8> = []
+            http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
+            mux.clients[cidx].req_body_pending.clear()
+            mux.clients[cidx].req_body_off = 0
+            mux.clients[cidx].req_body_done = true
+            return
+        }
+    }
+}
+
+priv fn http_mux_dispatch_request(
+    mut mux: HttpMuxServer,
+    cidx: u64,
+    req: ParsedHttpRequest,
+    now_ns: u64,
+) {
+    let mb: [u8] = req.method
+    let ub: [u8] = req.target
+    let bb: [u8] = req.body
+    if mb.len() > 64 || ub.len() > 4096 || bb.len() > IPC_MAX_BODY_BYTES.to_u64() {
+        http_mux_queue_client_error(
+            mut mux.clients[cidx],
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request",
+        )
+        return
+    }
+    let sid = mux.next_stream_id
+    mux.next_stream_id = if mux.next_stream_id == 0xFFFFFFFFu32 { 1 } else { mux.next_stream_id + 1 }
+
+    let head: Vec<u8> = Vec.with_capacity(4 + mb.len() + ub.len() + 8)
+    ipc_push_u16(mut head, mb.len().to_u16())
+    ipc_push_u16(mut head, ub.len().to_u16())
+    for i in 0..mb.len() { head.push(mb[i]) }
+    for i in 0..ub.len() { head.push(ub[i]) }
+    let flags: u16 = (if bb.is_empty() { REQ_FLAG_NO_BODY } else { 0u16 })
+        | REQ_FLAG_HAS_TIMEOUT
+        | REQ_FLAG_HAS_WALL_TIMEOUT
+    ipc_push_u32(mut head, HTTP_DEFAULT_CPU_MS)
+    ipc_push_u32(mut head, HTTP_DEFAULT_WALL_MS)
+    http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_HEAD, flags, head)
+
+    let _ = http_conn_sm_on_request_dispatched(mut mux.clients[cidx].sm)
+    mux.clients[cidx].in_flight_stream = sid
+    mux.clients[cidx].in_flight_method = req.method.clone()
+    mux.clients[cidx].in_flight_ka = req.keep_alive
+    mux.clients[cidx].stream_deadline_ns = now_ns + HTTP_STREAM_WATCHDOG_NS
+    mux.clients[cidx].res_head_seen = false
+    mux.clients[cidx].res_status = 200
+    mux.clients[cidx].res_ct = "text/plain; charset=utf-8"
+    mux.clients[cidx].res_body.clear()
+    mux.clients[cidx].req_body_pending.clear()
+    mux.clients[cidx].req_body_off = 0
+
+    if !bb.is_empty() {
+        let init_win = if mux.worker.initial_window_bytes > 0 {
+            mux.worker.initial_window_bytes
+        } else {
+            IPC_DEFAULT_WINDOW_BYTES
+        }
+        mux.clients[cidx].req_send_window = init_win.to_i64()
+        let pending: Vec<u8> = Vec.with_capacity(bb.len())
+        for i in 0..bb.len() { pending.push(bb[i]) }
+        mux.clients[cidx].req_body_pending = move pending
+        mux.clients[cidx].req_body_done = false
+        http_mux_pump_req_body(mut mux, cidx)
+    } else {
+        mux.clients[cidx].req_send_window = 0
+        mux.clients[cidx].req_body_done = true
+    }
+
+    shift_buffer_front(mut mux.clients[cidx].rx_buf, req.consumed)
+}
+
+priv fn http_mux_try_parse_client(mut mux: HttpMuxServer, cidx: u64, now_ns: u64) {
+    if mux.clients[cidx].in_flight_stream != 0
+        || !mux.clients[cidx].tx_buf.is_empty()
+        || mux.clients[cidx].close_after_tx
+        || mux.clients[cidx].rx_buf.is_empty()
+    {
+        return
+    }
+    if mux.max_requests > 0 && mux.served >= mux.max_requests {
+        return
+    }
+    match parse_http1_request(mux.clients[cidx].rx_buf) {
+        .NeedMore => {},
+        .BadRequest => {
+            http_mux_queue_client_error(
+                mut mux.clients[cidx],
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request",
+            )
+        },
+        .Complete(req) => {
+            if mux.clients[cidx].sm.phase == .ReadingHeaders {
+                if !http_conn_sm_on_headers_parsed(mut mux.clients[cidx].sm, req.consumed, req.keep_alive) {
+                    http_mux_queue_client_error(
+                        mut mux.clients[cidx],
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request",
+                    )
+                    return
+                }
+            }
+            http_mux_dispatch_request(mut mux, cidx, req, now_ns)
+        },
+    }
+}
+
+priv fn http_mux_find_client_by_stream(mux: HttpMuxServer, sid: u32) -> Option<u64> {
+    if sid == 0 { return .None }
+    for i in 0..mux.clients.len() {
+        if mux.clients[i].in_flight_stream == sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn http_mux_complete_stream(mut mux: HttpMuxServer, cidx: u64, now_ns: u64) needs { JamRuntimeApi } {
+    let wire = build_http1_response(
+        mux.clients[cidx].in_flight_method,
+        mux.clients[cidx].res_status,
+        mux.clients[cidx].res_ct,
+        mux.clients[cidx].res_body,
+        mux.clients[cidx].in_flight_ka,
+    )
+    for i in 0..wire.len() {
+        mux.clients[cidx].tx_buf.push(wire[i])
+    }
+    mux.clients[cidx].in_flight_stream = 0
+    mux.clients[cidx].stream_deadline_ns = 0
+    mux.clients[cidx].req_send_window = 0
+    mux.clients[cidx].req_body_pending.clear()
+    mux.clients[cidx].req_body_off = 0
+    mux.clients[cidx].req_body_done = true
+    mux.clients[cidx].res_head_seen = false
+    mux.clients[cidx].res_body.clear()
+    mux.clients[cidx].last_activity_ns = now_ns
+    let _ = http_conn_sm_on_response_queued(mut mux.clients[cidx].sm)
+    mux.served += 1
+    // Opportunistic non-blocking flush to cut response latency without extra poll tick.
+    let _ = http_mux_flush_client_tx(mut mux.clients[cidx], now_ns)
+}
+
+priv fn http_mux_process_ipc_rx(mut mux: HttpMuxServer, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    while iq_len(mux.ipc_rx) >= IPC_HEADER_SIZE {
+        let base = mux.ipc_rx.off
+        let sid = ipc_u32(mux.ipc_rx.data, base)
+        let opcode = ipc_u16(mux.ipc_rx.data, base + 4)
+        let flags = ipc_u16(mux.ipc_rx.data, base + 6)
+        let plen_u32 = ipc_u32(mux.ipc_rx.data, base + 8)
+        if plen_u32 > IPC_MAX_PAYLOAD {
+            mux.worker_dead = true
+            return false
+        }
+        let plen = plen_u32.to_u64()
+        if mux.ipc_rx.data.len() - base < IPC_HEADER_SIZE + plen {
+            break
+        }
+        let pstart = base + IPC_HEADER_SIZE
+        let pend = pstart + plen
+        mux.ipc_rx.off = pend
+
+        if opcode == OP_WINDOW_UPDATE {
+            if plen == 4 {
+                let credit = ipc_u32(mux.ipc_rx.data, pstart)
+                if credit > 0 {
+                    if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
+                        mux.clients[cidx].req_send_window += credit.to_i64()
+                        http_mux_pump_req_body(mut mux, cidx)
+                    }
+                }
+            }
+        } else if opcode == OP_RES_HEAD {
+            if plen < 4 || plen > 1024 {
+                mux.worker_dead = true
+                return false
+            }
+            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
+                let status = ipc_u16(mux.ipc_rx.data, pstart).to_i32()
+                let ct_len = ipc_u16(mux.ipc_rx.data, pstart + 2).to_u64()
+                let ct_end = if 4 + ct_len <= plen { pstart + 4 + ct_len } else { pend }
+                let ct = if ct_end > pstart + 4 {
+                    sanitize_content_type(mux.ipc_rx.data[pstart + 4..ct_end])
+                } else {
+                    "text/plain; charset=utf-8"
+                }
+                mux.clients[cidx].res_head_seen = true
+                mux.clients[cidx].res_status = status
+                mux.clients[cidx].res_ct = move ct
+                mux.clients[cidx].res_body.clear()
+                if (flags & RES_FLAG_END_STREAM) != 0 {
+                    http_mux_complete_stream(mut mux, cidx, now_ns)
+                }
+            }
+        } else if opcode == OP_RES_BODY {
+            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
+                if !mux.clients[cidx].res_head_seen {
+                    mux.worker_dead = true
+                    return false
+                }
+                if plen > IPC_MAX_BODY_BYTES.to_u64()
+                    || mux.clients[cidx].res_body.len() > IPC_MAX_BODY_BYTES.to_u64() - plen
+                {
+                    mux.worker_dead = true
+                    return false
+                }
+                for j in pstart..pend {
+                    mux.clients[cidx].res_body.push(mux.ipc_rx.data[j])
+                }
+                if (flags & RES_FLAG_END_STREAM) != 0 {
+                    http_mux_complete_stream(mut mux, cidx, now_ns)
+                } else if plen > 0 {
+                    let cbuf: Vec<u8> = Vec.with_capacity(4)
+                    ipc_push_u32(mut cbuf, plen_u32)
+                    http_mux_queue_ipc_frame(mut mux, sid, OP_WINDOW_UPDATE, 0, cbuf)
+                }
+            }
+        } else if opcode == OP_STREAM_END {
+            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
+                if mux.clients[cidx].res_head_seen {
+                    http_mux_complete_stream(mut mux, cidx, now_ns)
+                } else {
+                    http_mux_queue_client_error(
+                        mut mux.clients[cidx],
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway",
+                    )
+                }
+            }
+        } else if opcode == OP_STREAM_RESET {
+            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
+                http_mux_queue_client_error(
+                    mut mux.clients[cidx],
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway",
+                )
+            }
+        }
+    }
+
+    iq_maybe_compact(mut mux.ipc_rx)
+    true
+}
+
+priv fn http_mux_has_pending_tx(mux: HttpMuxServer) -> bool {
+    for i in 0..mux.clients.len() {
+        if mux.clients[i].tx_off < mux.clients[i].tx_buf.len() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn http_mux_step(mut mux: HttpMuxServer, poll_ms: i32) -> bool needs { JamRuntimeApi } {
+    if mux.worker_dead || mux.worker.ipc_fd < 0 {
+        return false
+    }
+    let has_srv = mux.srv_fd >= 0
+    let can_accept = has_srv && mux.clients.len() < HTTP_MAX_CLIENTS
+        && (mux.max_requests == 0 || mux.served < mux.max_requests)
+    let client_base: u64 = if has_srv { 2 } else { 1 }
+    let nfds = client_base + mux.clients.len()
+    let fds: Vec<i32> = Vec.with_capacity(nfds)
+    let events: Vec<i16> = Vec.with_capacity(nfds)
+    let revents: Vec<i16> = Vec.with_capacity(nfds)
+
+    // Slot 0: worker IPC socket (multiplexed non-blockingly with all clients!).
+    fds.push(mux.worker.ipc_fd)
+    let ipc_ev: i16 = OS_POLLIN | (if iq_len(mux.ipc_tx) > 0 { OS_POLLOUT } else { 0i16 })
+    events.push(ipc_ev)
+    revents.push(0)
+
+    // Slot 1 (optional): TCP listening socket.
+    if has_srv {
+        fds.push(mux.srv_fd)
+        events.push(if can_accept { OS_POLLIN } else { 0i16 })
+        revents.push(0)
+    }
+
+    // Remaining slots: active HTTP client connections.
+    for i in 0..mux.clients.len() {
+        fds.push(mux.clients[i].fd)
+        let cev: i16 = 0
+        let want_read = mux.clients[i].in_flight_stream == 0
+            && !mux.clients[i].close_after_tx
+            && mux.clients[i].tx_buf.is_empty()
+            && mux.clients[i].rx_buf.len() < HTTP_REQ_BUF_CAP
+            && (mux.max_requests == 0 || mux.served < mux.max_requests)
+        if want_read { cev = cev | OS_POLLIN }
+        if mux.clients[i].tx_off < mux.clients[i].tx_buf.len() { cev = cev | OS_POLLOUT }
+        events.push(cev)
+        revents.push(0)
+    }
+
+    let ready = JamRuntimeApi.poll(fds, events, mut revents, poll_ms)
+    if ready == -2 {
+        return true
+    }
+    if ready < 0 {
+        return false
+    }
+    let now_ns = JamRuntimeApi.now_ns()
+
+    // 1. Service worker IPC socket first so ready responses immediately unblock clients.
+    let ipc_rev = revents[0]
+    if (ipc_rev & (OS_POLLERR | OS_POLLNVAL)) != 0 {
+        mux.worker_dead = true
+        return false
+    }
+    if (ipc_rev & OS_POLLOUT) != 0 {
+        if !http_mux_flush_ipc_tx(mut mux) {
+            return false
+        }
+    }
+    if (ipc_rev & (OS_POLLIN | OS_POLLHUP)) != 0 {
+        let tmp: Vec<u8> = Vec.with_capacity(8192)
+        for _ in 0..8192 { tmp.push(0) }
+        while true {
+            let n = JamRuntimeApi.fd_read(mux.worker.ipc_fd, mut tmp)
+            if n == -2 {
+                break
+            }
+            if n <= 0 {
+                mux.worker_dead = true
+                return false
+            }
+            let got = n.to_u64()
+            for i in 0..got { mux.ipc_rx.data.push(tmp[i]) }
+            if got < 8192 { break }
+        }
+        if !http_mux_process_ipc_rx(mut mux, now_ns) {
+            return false
+        }
+    }
+
+    // 2. Accept waiting TCP connections non-blockingly.
+    if can_accept && (revents[1] & OS_POLLIN) != 0 {
+        while mux.clients.len() < HTTP_MAX_CLIENTS {
+            let cfd = JamRuntimeApi.tcp_accept(mux.srv_fd)
+            if cfd < 0 {
+                break
+            }
+            http_mux_add_client(mut mux, cfd, now_ns)
+        }
+    }
+
+    // 3. Service client read/write/timeout events non-blockingly.
+    let poll_count = revents.len()
+    let idx: u64 = 0
+    while idx < mux.clients.len() {
+        let p_idx = client_base + idx
+        let rev: i16 = if p_idx < poll_count { revents[p_idx] } else { 0 }
+        let stay_open = true
+
+        if (rev & (OS_POLLERR | OS_POLLNVAL)) != 0 {
+            stay_open = false
+        } else {
+            if (rev & OS_POLLOUT) != 0 {
+                stay_open = http_mux_flush_client_tx(mut mux.clients[idx], now_ns)
+            }
+            if stay_open && (rev & (OS_POLLIN | OS_POLLHUP)) != 0 {
+                let avail = if mux.clients[idx].rx_buf.len() < HTTP_REQ_BUF_CAP {
+                    HTTP_REQ_BUF_CAP - mux.clients[idx].rx_buf.len()
+                } else {
+                    0
+                }
+                if avail > 0 {
+                    let cap = if avail > 8192 { 8192 } else { avail }
+                    let rtmp: Vec<u8> = Vec.with_capacity(cap)
+                    for _ in 0..cap { rtmp.push(0) }
+                    let n = JamRuntimeApi.fd_read(mux.clients[idx].fd, mut rtmp)
+                    if n == -2 {
+                        // EAGAIN
+                    } else if n <= 0 {
+                        stay_open = false
+                    } else {
+                        let got = n.to_u64()
+                        if !http_conn_sm_on_bytes(mut mux.clients[idx].sm, got) {
+                            stay_open = false
+                        } else {
+                            mux.clients[idx].last_activity_ns = now_ns
+                            for j in 0..got { mux.clients[idx].rx_buf.push(rtmp[j]) }
+                        }
+                    }
+                }
+            }
+            if stay_open {
+                // Parse either freshly read bytes OR pipelined bytes uncovered after tx flush.
+                http_mux_try_parse_client(mut mux, idx, now_ns)
+                if !mux.clients[idx].tx_buf.is_empty() {
+                    stay_open = http_mux_flush_client_tx(mut mux.clients[idx], now_ns)
+                }
+            }
+            if stay_open && mux.clients[idx].in_flight_stream != 0
+                && mux.clients[idx].stream_deadline_ns > 0
+                && now_ns >= mux.clients[idx].stream_deadline_ns
+            {
+                http_mux_queue_client_error(
+                    mut mux.clients[idx],
+                    "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 15\r\nConnection: close\r\n\r\nGateway Timeout",
+                )
+                let _ = http_mux_flush_client_tx(mut mux.clients[idx], now_ns)
+                mux.worker_dead = true
+                stay_open = false
+            }
+            if stay_open && mux.clients[idx].in_flight_stream == 0
+                && mux.clients[idx].tx_buf.is_empty()
+                && now_ns > mux.clients[idx].last_activity_ns
+                && (now_ns - mux.clients[idx].last_activity_ns) >= HTTP_CLIENT_IDLE_TIMEOUT_NS
+            {
+                stay_open = false
+            }
+        }
+
+        if stay_open {
+            idx += 1
+        } else {
+            http_conn_sm_on_close(mut mux.clients[idx].sm)
+            JamRuntimeApi.fd_close(mux.clients[idx].fd)
+            let removed = try {
+                let _ = mux.clients.swap_remove(idx)?
+                true
+            } catch {
+                std.NotFound {} => false,
+            }
+            if removed && p_idx < poll_count {
+                let last_p = client_base + mux.clients.len()
+                if last_p < poll_count {
+                    revents[p_idx] = revents[last_p]
+                } else {
+                    revents[p_idx] = 0
+                }
+            }
+        }
+    }
+
+    // Opportunistically flush any newly enqueued IPC request/window-update frames immediately.
+    if iq_len(mux.ipc_tx) > 0 {
+        let _ = http_mux_flush_ipc_tx(mut mux)
+    }
+    !mux.worker_dead
+}
+
+/// Non-blocking `poll(2)` multiplexed HTTP/1.1 keep-alive host proxy written in Blood.
+pub fn http_serve_worker(
+    mut worker: WorkerHandle,
+    port: u16,
+    max_requests: u32,
+) -> i32 needs { JamRuntimeApi } {
+    if worker.is_null() {
+        return -1
+    }
+    let srv = JamRuntimeApi.tcp_listen(port)
+    if srv < 0 {
+        return srv
+    }
+    let mux = http_mux_new(srv, worker, max_requests)
+
+    while (max_requests == 0 || mux.served < max_requests || http_mux_has_pending_tx(mux)) && !mux.worker_dead {
+        let poll_ms: i32 = if mux.clients.is_empty() { -1 } else { 250 }
+        if !http_mux_step(mut mux, poll_ms) {
+            break
+        }
+    }
+
+    if mux.worker_dead {
+        JamRuntimeApi.kill_pgrp_sigkill(worker.pid)
+        JamRuntimeApi.fd_close(worker.ipc_fd)
+        worker.ipc_fd = -1
+    }
+    for i in 0..mux.clients.len() {
+        JamRuntimeApi.fd_close(mux.clients[i].fd)
+    }
+    JamRuntimeApi.fd_close(srv)
+    if mux.worker_dead { -1 } else { 0 }
+}

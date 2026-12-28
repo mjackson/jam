@@ -1,0 +1,817 @@
+namespace jam_compiler
+
+pub struct LowerError {
+    pub message: str
+    pub at: u64
+}
+
+priv struct LowerCtx {
+    text: str
+    tree: jam_ts.SyntaxTree
+    types: WorkerTypes
+    async_fns: Set<str>
+    fn_ret_types: Map<str, IrType>
+    escape_tiers: Map<u64, AllocTier> = Map.new()
+    cur_bb: u64 = 0
+}
+
+priv fn has_kind(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, kind: jam_ts.Syntax) -> bool {
+    for child in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, child) == kind { return true }
+    }
+    false
+}
+
+priv fn first_of_kind_idx(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, kind: jam_ts.Syntax) -> Option<u64> {
+    let count = jam_ts.node_child_count(tree, n)
+    for i in 0..count {
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, n, i)) == kind { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_f64_literal(raw: str) -> f64 {
+    std.num.parse_f64(raw) ?? 0.0
+}
+
+priv fn emit_inst(mut f: IrFunction, bb: u64, move inst: IrInst) {
+    f.blocks[bb].insts.push(move inst)
+}
+
+priv fn is_terminated(f: IrFunction, bb: u64) -> bool {
+    match f.blocks[bb].term {
+        .Unreachable => false,
+        _ => true,
+    }
+}
+
+priv fn param_ir_type(ctx: LowerCtx, param: jam_ts.NodeId) -> IrType {
+    for child in jam_ts.node_children(ctx.tree, param) {
+        let ck = jam_ts.node_kind(ctx.tree, child)
+        if ck == .NumberKeyword { return .F64 }
+        if ck == .BooleanKeyword { return .I1 }
+        if ck == .StringKeyword { return .Str }
+        if ck == .TypeReference && jam_ts.node_has_children(ctx.tree, child) {
+            let name = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, child))
+            if name == "Request" { return .Request }
+            if name == "Response" { return .Response }
+        }
+    }
+    if first_of_kind_idx(ctx.tree, param, .Identifier) is .Some(id_idx) {
+        if inferred_type_of_node(ctx.types, ctx.tree, jam_ts.node_child(ctx.tree, param, id_idx)) is .Some(ty) {
+            return ty
+        }
+    }
+    .JamVal
+}
+
+priv fn declared_ret_type(text: str, tree: jam_ts.SyntaxTree, fn_node: jam_ts.NodeId) -> IrType {
+    for child in jam_ts.node_children(tree, fn_node) {
+        let ck = jam_ts.node_kind(tree, child)
+        if ck == .Block { break }
+        if ck == .NumberKeyword { return .F64 }
+        if ck == .BooleanKeyword { return .I1 }
+        if ck == .StringKeyword { return .Str }
+        if ck == .VoidKeyword { return .Void }
+        if ck == .TypeReference && jam_ts.node_has_children(tree, child) {
+            let name = jam_ts.node_spelling(text, tree, jam_ts.node_first_child(tree, child))
+            if name == "Promise" && jam_ts.node_child_count(tree, child) >= 2 {
+                let inner = jam_ts.node_child(tree, child, 1)
+                let ik = jam_ts.node_kind(tree, inner)
+                if ik == .NumberKeyword { return .F64 }
+                if ik == .BooleanKeyword { return .I1 }
+                if ik == .StringKeyword { return .Str }
+                if ik == .VoidKeyword { return .Void }
+                if ik == .TypeReference && jam_ts.node_has_children(tree, inner) {
+                    let inner_name = jam_ts.node_spelling(text, tree, jam_ts.node_first_child(tree, inner))
+                    if inner_name == "Response" { return .Response }
+                }
+            }
+            if name == "Response" { return .Response }
+        }
+    }
+    .JamVal
+}
+
+priv fn expr_refs_aot_local(ctx: LowerCtx, f: IrFunction, n: jam_ts.NodeId) -> bool {
+    match jam_ts.node_kind(ctx.tree, n) {
+        .Identifier => {
+            let name = jam_ts.node_spelling(ctx.text, ctx.tree, n)
+            return find_local(f, name) is .Some(_)
+        },
+        .PropertyAccessExpression => {
+            if jam_ts.node_has_children(ctx.tree, n) {
+                return expr_refs_aot_local(ctx, f, jam_ts.node_first_child(ctx.tree, n))
+            }
+            return false
+        },
+        .PropertyAssignment => {
+            if jam_ts.node_child_count(ctx.tree, n) >= 2 {
+                return expr_refs_aot_local(ctx, f, jam_ts.node_child(ctx.tree, n, 1))
+            }
+            return false
+        },
+        _ => {},
+    }
+    for child in jam_ts.node_children(ctx.tree, n) {
+        if expr_refs_aot_local(ctx, f, child) { return true }
+    }
+    false
+}
+
+priv fn to_str_val(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, v: u64) -> u64 {
+    let ty = val_type(f, v)
+    if ty == .Str { return v }
+    if ty == .F64 {
+        let dst = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.F64ToStr { dst, src: v })
+        return dst
+    }
+    if ty == .JamVal {
+        let dst = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.JamValToStr { dst, src: v })
+        return dst
+    }
+    let id = intern_string(mut m, "")
+    let dst = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ConstStr { dst, str_id: id })
+    dst
+}
+
+priv fn lower_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) -> u64 fails { LowerError } {
+    let nk = jam_ts.node_kind(ctx.tree, n)
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    let n_end = jam_ts.node_end(ctx.tree, n)
+    let count = jam_ts.node_child_count(ctx.tree, n)
+    match nk {
+        .AsExpression => {
+            if count == 0 { fail LowerError { message: "empty as expression", at: n_start } }
+            let first = jam_ts.node_first_child(ctx.tree, n)
+            let raw_expr = ctx.text[jam_ts.node_start(ctx.tree, first)..jam_ts.node_end(ctx.tree, first)].trim()
+            // Type casts like `("oops" as any)` or `JSON.parse(...) as number` cross an
+            // untyped boundary -> evaluate via guarded QuickJS-NG JamVal so type lies
+            // never cause UB!
+            if count >= 2 && (jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, n, 1)) is .AnyKeyword | .UnknownKeyword) {
+                if expr_refs_aot_local(ctx, f, first) {
+                    fail LowerError {
+                        message: "dynamic `as any/unknown` expression references AOT local variable; use hybrid bundle fallback",
+                        at: n_start,
+                    }
+                }
+                let sid = intern_string(mut m, raw_expr)
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
+                return dst
+            }
+            lower_expr(mut ctx, mut m, mut f, first)?
+        },
+        .ParenthesizedExpression => {
+            if count == 0 { fail LowerError { message: "empty parens", at: n_start } }
+            lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, n))?
+        },
+        .NumericLiteral => {
+            let raw = jam_ts.node_spelling(ctx.text, ctx.tree, n)
+            let dst = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst, val: parse_f64_literal(raw) })
+            dst
+        },
+        .TrueKeyword => {
+            let dst = new_val(mut f, .I1)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst, val: true })
+            dst
+        },
+        .FalseKeyword => {
+            let dst = new_val(mut f, .I1)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst, val: false })
+            dst
+        },
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            let decoded = jam_ts.node_spelling(ctx.text, ctx.tree, n)
+            let str_id = intern_string(mut m, decoded)
+            let dst = new_val(mut f, .Str)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstStr { dst, str_id })
+            dst
+        },
+        .Identifier => {
+            let name = jam_ts.node_spelling(ctx.text, ctx.tree, n)
+            let slot = find_local(f, name) ?? {
+                fail LowerError { message: "unknown identifier '$name'", at: n_start }
+            }
+            let ty = f.locals[slot].ty
+            let dst = new_val(mut f, ty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst, slot, ty })
+            dst
+        },
+        .PropertyAccessExpression => {
+            if count < 2 { fail LowerError { message: "malformed property access", at: n_start } }
+            let recv = jam_ts.node_child(ctx.tree, n, 0)
+            let prop = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_child(ctx.tree, n, 1))
+            if jam_ts.node_kind(ctx.tree, recv) == .Identifier {
+                let rname = jam_ts.node_spelling(ctx.text, ctx.tree, recv)
+                if find_local(f, rname) is .Some(slot) {
+                    let rty = f.locals[slot].ty
+                    if rty == .Request {
+                        if prop == "url" {
+                            let dst = new_val(mut f, .Str)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.ReqUrl { dst })
+                            return dst
+                        }
+                        if prop == "method" {
+                            let dst = new_val(mut f, .Str)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.ReqMethod { dst })
+                            return dst
+                        }
+                    }
+                }
+            }
+            // Dynamic property access (e.g. JSON.parse(...).v) -> tracked QuickJS-NG JamVal.
+            if expr_refs_aot_local(ctx, f, n) {
+                fail LowerError {
+                    message: "dynamic property access references AOT local variable; use hybrid bundle fallback",
+                    at: n_start,
+                }
+            }
+            let full_prop = ctx.text[n_start..n_end].trim()
+            let sid = intern_string(mut m, full_prop)
+            let dst = new_val(mut f, .JamVal)
+            emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
+            dst
+        },
+        .PrefixUnaryExpression => {
+            if count == 0 { fail LowerError { message: "empty prefix unary", at: n_start } }
+            let operand = lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, n))?
+            let op = jam_ts.node_op(ctx.tree, n)
+            if op == .Minus {
+                if val_type(f, operand) != .F64 {
+                    fail LowerError { message: "unary '-' requires numeric operand in AOT mode", at: n_start }
+                }
+                let dst = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.NegF64 { dst, src: operand })
+                return dst
+            }
+            if op == .Not {
+                if val_type(f, operand) != .I1 {
+                    fail LowerError { message: "unary '!' requires boolean operand in AOT mode", at: n_start }
+                }
+                let dst = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.NotI1 { dst, src: operand })
+                return dst
+            }
+            operand
+        },
+        .BinaryExpression => {
+            if count < 3 { fail LowerError { message: "malformed binary expr", at: n_start } }
+            let lhs_node = jam_ts.node_child(ctx.tree, n, 0)
+            let op_kind = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, n, 1))
+            let rhs_node = jam_ts.node_child(ctx.tree, n, 2)
+            if op_kind == .EqualsToken {
+                if jam_ts.node_kind(ctx.tree, lhs_node) != .Identifier {
+                    fail LowerError { message: "only identifier assignment supported in v1 slice", at: n_start }
+                }
+                let name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs_node)
+                let slot = find_local(f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n_start } }
+                let rhs = lower_expr(mut ctx, mut m, mut f, rhs_node)?
+                let ty = f.locals[slot].ty
+                if val_type(f, rhs) != ty {
+                    fail LowerError { message: "assignment type mismatch for '$name'", at: n_start }
+                }
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: rhs, ty })
+                return rhs
+            }
+            if op_kind is .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken | .SlashEqualsToken {
+                if jam_ts.node_kind(ctx.tree, lhs_node) != .Identifier {
+                    fail LowerError { message: "only identifier compound assignment supported in v1 slice", at: n_start }
+                }
+                let name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs_node)
+                let slot = find_local(f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n_start } }
+                let ty = f.locals[slot].ty
+                let cur = new_val(mut f, ty)
+                emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: cur, slot, ty })
+                let rhs = lower_expr(mut ctx, mut m, mut f, rhs_node)?
+                let next_val = if op_kind == .PlusEqualsToken && ty == .Str {
+                    let rs = to_str_val(mut ctx, mut m, mut f, rhs)
+                    let dst = new_val(mut f, .Str)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.StrConcat { dst, lhs: cur, rhs: rs })
+                    dst
+                } else {
+                    if ty != .F64 || val_type(f, rhs) != .F64 {
+                        fail LowerError { message: "compound arithmetic requires numeric operands in AOT mode", at: n_start }
+                    }
+                    let bop = match op_kind {
+                        .PlusEqualsToken => BinOp.Add,
+                        .MinusEqualsToken => BinOp.Sub,
+                        .AsteriskEqualsToken => BinOp.Mul,
+                        _ => BinOp.Div,
+                    }
+                    let dst = new_val(mut f, .F64)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst, op: bop, lhs: cur, rhs })
+                    dst
+                }
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: next_val, ty })
+                return next_val
+            }
+            let lhs = lower_expr(mut ctx, mut m, mut f, lhs_node)?
+            let rhs = lower_expr(mut ctx, mut m, mut f, rhs_node)?
+            let lty = val_type(f, lhs)
+            let rty = val_type(f, rhs)
+            if op_kind == .PlusToken && (lty == .JamVal && rty == .F64) {
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.GuardF64Add { dst, lhs_val: lhs, rhs_f64: rhs, f64_is_lhs: false })
+                return dst
+            }
+            if op_kind == .PlusToken && (lty == .F64 && rty == .JamVal) {
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.GuardF64Add { dst, lhs_val: rhs, rhs_f64: lhs, f64_is_lhs: true })
+                return dst
+            }
+            if op_kind == .PlusToken && (lty == .Str || rty == .Str) {
+                let ls = to_str_val(mut ctx, mut m, mut f, lhs)
+                let rs = to_str_val(mut ctx, mut m, mut f, rhs)
+                let dst = new_val(mut f, .Str)
+                emit_inst(mut f, ctx.cur_bb, IrInst.StrConcat { dst, lhs: ls, rhs: rs })
+                return dst
+            }
+            if (op_kind == .EqualsEqualsEqualsToken || op_kind == .EqualsEqualsToken) && (lty == .Str && rty == .Str) {
+                let dst = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.StrEq { dst, lhs, rhs })
+                return dst
+            }
+            if (op_kind == .ExclamationEqualsEqualsToken || op_kind == .ExclamationEqualsToken) && (lty == .Str && rty == .Str) {
+                let eq = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.StrEq { dst: eq, lhs, rhs })
+                let dst = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.NotI1 { dst, src: eq })
+                return dst
+            }
+            let arith_op: Option<BinOp> = match op_kind {
+                .PlusToken => .Some(.Add),
+                .MinusToken => .Some(.Sub),
+                .AsteriskToken => .Some(.Mul),
+                .SlashToken => .Some(.Div),
+                .PercentToken => .Some(.Mod),
+                _ => .None,
+            }
+            if arith_op is .Some(op) {
+                if lty != .F64 || rty != .F64 {
+                    fail LowerError { message: "binary arithmetic requires numeric operands in AOT mode", at: n_start }
+                }
+                let dst = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst, op, lhs, rhs })
+                return dst
+            }
+            let cmp_op: Option<BinOp> = match op_kind {
+                .LessThanToken => .Some(.Lt),
+                .LessThanEqualsToken => .Some(.Le),
+                .GreaterThanToken => .Some(.Gt),
+                .GreaterThanEqualsToken => .Some(.Ge),
+                .EqualsEqualsToken | .EqualsEqualsEqualsToken => .Some(.Eq),
+                .ExclamationEqualsToken | .ExclamationEqualsEqualsToken => .Some(.Ne),
+                _ => .None,
+            }
+            if cmp_op is .Some(op) {
+                if lty != .F64 || rty != .F64 {
+                    fail LowerError { message: "numeric comparison requires numeric operands in AOT mode", at: n_start }
+                }
+                let dst = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst, op, lhs, rhs })
+                return dst
+            }
+            fail LowerError { message: "unsupported binary operator ${std.text.show(op_kind)}", at: n_start }
+        },
+        .CallExpression => {
+            if count == 0 {
+                fail LowerError { message: "empty call expression", at: n_start }
+            }
+            let callee_node = jam_ts.node_first_child(ctx.tree, n)
+            let callee_kind = jam_ts.node_kind(ctx.tree, callee_node)
+            // Dynamic JS builtins like `JSON.parse(...)` or `eval(...)` lower directly to
+            // a request-tracked QuickJS-NG JamVal only when self-contained (no AOT local captures).
+            let full_call = ctx.text[n_start..n_end].trim()
+            if callee_kind == .PropertyAccessExpression
+                || (callee_kind == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, callee_node) == "eval")
+            {
+                if expr_refs_aot_local(ctx, f, n) {
+                    fail LowerError {
+                        message: "dynamic JS call references AOT local variable; use hybrid bundle fallback",
+                        at: n_start,
+                    }
+                }
+                let sid = intern_string(mut m, full_call)
+                let dst = new_val(mut f, .JamVal)
+                emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
+                return dst
+            }
+            if callee_kind != .Identifier {
+                fail LowerError { message: "only direct identifier calls supported in v1 slice", at: n_start }
+            }
+            let callee = jam_ts.node_spelling(ctx.text, ctx.tree, callee_node)
+            let args: Vec<u64> = []
+            for i in 1..count {
+                args.push(lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, i))?)
+            }
+            let ret_ty = ctx.fn_ret_types.lookup(callee) ?? {
+                fail LowerError { message: "unknown callee '$callee' in AOT mode", at: n_start }
+            }
+            let dst = new_val(mut f, ret_ty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.CallDirect { dst, callee, args: move args, ret_ty })
+            dst
+        },
+        .AwaitExpression => {
+            if count == 0 { fail LowerError { message: "empty await", at: n_start } }
+            let inner = jam_ts.node_first_child(ctx.tree, n)
+            if jam_ts.node_kind(ctx.tree, inner) == .CallExpression && jam_ts.node_has_children(ctx.tree, inner) {
+                let inner_callee = jam_ts.node_first_child(ctx.tree, inner)
+                if jam_ts.node_kind(ctx.tree, inner_callee) == .Identifier {
+                    let callee = jam_ts.node_spelling(ctx.text, ctx.tree, inner_callee)
+                    let args: Vec<u64> = []
+                    for i in 1..jam_ts.node_child_count(ctx.tree, inner) {
+                        args.push(lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, inner, i))?)
+                    }
+                    let ret_ty = ctx.fn_ret_types.lookup(callee) ?? {
+                        fail LowerError { message: "unknown awaited callee '$callee' in AOT mode", at: n_start }
+                    }
+                    let dst = new_val(mut f, ret_ty)
+                    if ctx.async_fns.contains(callee) {
+                        emit_inst(mut f, ctx.cur_bb, IrInst.AwaitCall { dst, callee, args: move args, ret_ty })
+                    } else {
+                        emit_inst(mut f, ctx.cur_bb, IrInst.CallDirect { dst, callee, args: move args, ret_ty })
+                    }
+                    return dst
+                }
+            }
+            lower_expr(mut ctx, mut m, mut f, inner)?
+        },
+        .NewExpression => {
+            if count == 0 || jam_ts.node_kind(ctx.tree, jam_ts.node_first_child(ctx.tree, n)) != .Identifier {
+                fail LowerError { message: "unsupported new expression", at: n_start }
+            }
+            let ctor = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, n))
+            if ctor != "Response" {
+                fail LowerError { message: "only `new Response(...)` supported in v1 slice", at: n_start }
+            }
+            let body = if count >= 2 {
+                let raw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1))?
+                to_str_val(mut ctx, mut m, mut f, raw)
+            } else {
+                let sid = intern_string(mut m, "")
+                let empty = new_val(mut f, .Str)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstStr { dst: empty, str_id: sid })
+                empty
+            }
+            let status: i32 = 200
+            let ct = "application/json; charset=utf-8"
+            if count >= 3 && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, n, 2)) == .ObjectLiteralExpression {
+                let opts_obj = jam_ts.node_child(ctx.tree, n, 2)
+                for prop in jam_ts.node_children(ctx.tree, opts_obj) {
+                    if jam_ts.node_kind(ctx.tree, prop) == .PropertyAssignment && jam_ts.node_child_count(ctx.tree, prop) >= 2 {
+                        let key = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_child(ctx.tree, prop, 0))
+                        let val_node = jam_ts.node_child(ctx.tree, prop, 1)
+                        if key == "status" && jam_ts.node_kind(ctx.tree, val_node) == .NumericLiteral {
+                            let s = parse_f64_literal(jam_ts.node_spelling(ctx.text, ctx.tree, val_node))
+                            status = s.to_i32()
+                        }
+                    }
+                }
+            }
+            let ct_id = intern_string(mut m, ct)
+            let dst = new_val(mut f, .Response)
+            emit_inst(mut f, ctx.cur_bb, IrInst.SetResponse { dst, status, body, ct_str_id: ct_id })
+            dst
+        },
+        _ => fail LowerError { message: "unsupported expression ${std.text.show(nk)}", at: n_start },
+    }
+}
+
+priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    if is_terminated(f, ctx.cur_bb) { return }
+    let nk = jam_ts.node_kind(ctx.tree, n)
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    let count = jam_ts.node_child_count(ctx.tree, n)
+    match nk {
+        .Block => {
+            for child in jam_ts.node_children(ctx.tree, n) {
+                lower_stmt(mut ctx, mut m, mut f, child)?
+                if is_terminated(f, ctx.cur_bb) { break }
+            }
+        },
+        .VariableStatement => {
+            for child in jam_ts.node_children(ctx.tree, n) {
+                if jam_ts.node_kind(ctx.tree, child) == .VariableDeclarationList {
+                    for decl in jam_ts.node_children(ctx.tree, child) {
+                        let dcount = jam_ts.node_child_count(ctx.tree, decl)
+                        if jam_ts.node_kind(ctx.tree, decl) == .VariableDeclaration && dcount > 0 {
+                            let name = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, decl))
+                            let init_idx = dcount - 1
+                            let init_val = if jam_ts.node_op(ctx.tree, decl) == .Equals && init_idx >= 1 {
+                                lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, decl, init_idx))?
+                            } else {
+                                let z = new_val(mut f, .F64)
+                                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+                                z
+                            }
+                            let ty = val_type(f, init_val)
+                            let analyzed_tier = ctx.escape_tiers.lookup(jam_ts.node_start(ctx.tree, decl))
+                            let tier = if analyzed_tier is .Some(.Heap) {
+                                AllocTier.Heap
+                            } else if ty == .Str || ty == .JamVal {
+                                AllocTier.RequestArena
+                            } else {
+                                AllocTier.Stack
+                            }
+                            let slot = add_local(mut f, move name, ty, tier)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: init_val, ty })
+                        }
+                    }
+                }
+            }
+        },
+        .ExpressionStatement => {
+            if count > 0 {
+                let _ = lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, n))?
+            }
+        },
+        .ReturnStatement => {
+            if count == 0 {
+                f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+            } else {
+                let v = lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, n))?
+                let ty = val_type(f, v)
+                if !f.is_fetch_entry && f.ret_ty != .Void && ty != f.ret_ty {
+                    fail LowerError {
+                        message: "return type mismatch in '${f.name}': expected ${std.text.show(f.ret_ty)}, got ${std.text.show(ty)}",
+                        at: n_start,
+                    }
+                }
+                f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(v), ty }
+            }
+        },
+        .IfStatement => {
+            if count < 2 { fail LowerError { message: "malformed if", at: n_start } }
+            let cond = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 0))?
+            let then_bb = new_block(mut f, "if_then")
+            let has_else = count >= 3
+            let else_bb = if has_else { new_block(mut f, "if_else") } else { 0 }
+            let merge_bb = new_block(mut f, "if_end")
+            let false_target = if has_else { else_bb } else { merge_bb }
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond, then_bb, else_bb: false_target }
+            ctx.cur_bb = then_bb
+            lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1))?
+            if !is_terminated(f, ctx.cur_bb) {
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: merge_bb }
+            }
+            if has_else {
+                ctx.cur_bb = else_bb
+                lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2))?
+                if !is_terminated(f, ctx.cur_bb) {
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: merge_bb }
+                }
+            }
+            ctx.cur_bb = merge_bb
+        },
+        .WhileStatement => {
+            if count < 2 { fail LowerError { message: "malformed while", at: n_start } }
+            let cond_bb = new_block(mut f, "while_cond")
+            let body_bb = new_block(mut f, "while_body")
+            let end_bb = new_block(mut f, "while_end")
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            ctx.cur_bb = cond_bb
+            let cond = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 0))?
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond, then_bb: body_bb, else_bb: end_bb }
+            ctx.cur_bb = body_bb
+            lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1))?
+            if !is_terminated(f, ctx.cur_bb) {
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            }
+            ctx.cur_bb = end_bb
+        },
+        .ThrowStatement => {
+            let msg = "Error"
+            if count > 0 {
+                let expr = jam_ts.node_first_child(ctx.tree, n)
+                let ek = jam_ts.node_kind(ctx.tree, expr)
+                if ek == .NewExpression && jam_ts.node_child_count(ctx.tree, expr) >= 2
+                    && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, expr, 1)) == .StringLiteral
+                {
+                    msg = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_child(ctx.tree, expr, 1))
+                } else if ek == .StringLiteral {
+                    msg = jam_ts.node_spelling(ctx.text, ctx.tree, expr)
+                } else {
+                    msg = ctx.text[jam_ts.node_start(ctx.tree, expr)..jam_ts.node_end(ctx.tree, expr)].trim().clone()
+                }
+            }
+            let sid = intern_string(mut m, msg)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ThrowErr { msg_str_id: sid })
+            if f.ret_ty == .F64 {
+                let z = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+                f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+            } else {
+                f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+            }
+        },
+        .EmptyStatement => {},
+        _ => fail LowerError { message: "unsupported statement ${std.text.show(nk)}", at: n_start },
+    }
+}
+
+priv fn lower_function(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    name: str,
+    fn_node: jam_ts.NodeId,
+    is_fetch: bool,
+) -> IrFunction fails { LowerError } {
+    let is_async = has_kind(ctx.tree, fn_node, .AsyncKeyword) || is_fetch
+    let ret_ty = if is_fetch { IrType.Response } else { declared_ret_type(ctx.text, ctx.tree, fn_node) }
+    let (line, col) = offset_to_line_col(ctx.text, jam_ts.node_start(ctx.tree, fn_node))
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line, col, fn_name: name.clone() })
+    let f = IrFunction {
+        name: name.clone(),
+        param_count: 0,
+        ret_ty,
+        is_async,
+        is_fetch_entry: is_fetch,
+        frame_id: .Some(fid),
+    }
+    let all_f64_params = true
+    for child in jam_ts.node_children(ctx.tree, fn_node) {
+        if jam_ts.node_kind(ctx.tree, child) == .Parameter && jam_ts.node_has_children(ctx.tree, child) {
+            let pname = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, child))
+            let pty = param_ir_type(ctx, child)
+            if pty != .F64 { all_f64_params = false }
+            let _ = add_local(mut f, move pname, pty, .Stack, true)
+            f.param_count += 1
+        }
+    }
+    if !is_async && !is_fetch && all_f64_params && ret_ty == .F64 && f.param_count >= 1 && f.param_count <= 4 {
+        f.emit_qjs_thunk = true
+    }
+    let entry = new_block(mut f, "entry")
+    ctx.cur_bb = entry
+    let body_idx = first_of_kind_idx(ctx.tree, fn_node, .Block) ?? {
+        fail LowerError { message: "function missing body block", at: jam_ts.node_start(ctx.tree, fn_node) }
+    }
+    lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, fn_node, body_idx))?
+    if !is_terminated(f, ctx.cur_bb) {
+        if ret_ty == .F64 {
+            let z = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+        } else {
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+        }
+    }
+    f
+}
+
+/// Lower a parsed & analyzed TypeScript source file into Jam SSA IR, wired with
+/// `analyze_parsed_file` (fixpoint escape analysis + shapes + call graph) and `infer_worker_types`.
+pub fn lower_worker_source(path: str, source: str) -> IrModule fails { jam_ts.Unsupported, LowerError } {
+    let opts = jam_ts.ParseOptions {
+        javascript: jam_ts.javascript_source(path),
+        jsx: jam_ts.is_jsx_path(path),
+    }
+    let parsed = jam_ts.parse(source, opts)?
+    let bindings = jam_ts.bind_file(source, parsed)
+    let types = infer_worker_types(source, parsed.tree, parsed.root, bindings)
+    let analysis = analyze_parsed_file(source, parsed.tree, parsed.root, bindings)
+    let escape_tiers: Map<u64, AllocTier> = Map.new()
+    for site in analysis.escape_sites {
+        escape_tiers.insert(site.at, site.tier)
+    }
+    let async_fns: Set<str> = Set.new()
+    let fn_ret_types: Map<str, IrType> = Map.new()
+
+    // First pass: register function signatures and async flags.
+    for n in jam_ts.node_children(parsed.tree, parsed.root) {
+        if jam_ts.node_kind(parsed.tree, n) == .FunctionDeclaration {
+            if first_of_kind_idx(parsed.tree, n, .Identifier) is .Some(id_idx) {
+                let name = jam_ts.node_spelling(source, parsed.tree, jam_ts.node_child(parsed.tree, n, id_idx))
+                if has_kind(parsed.tree, n, .AsyncKeyword) { async_fns.insert(name.clone()) }
+                let rty = declared_ret_type(source, parsed.tree, n)
+                fn_ret_types.insert(move name, rty)
+            }
+        }
+    }
+
+    let ctx = LowerCtx {
+        text: source.clone(),
+        tree: parsed.tree,
+        types: move types,
+        async_fns: move async_fns,
+        fn_ret_types: move fn_ret_types,
+        escape_tiers: move escape_tiers,
+    }
+    let m = IrModule { file_name: path.clone(), analysis: .Some(move analysis) }
+
+    for n in jam_ts.node_children(ctx.tree, parsed.root) {
+        let nk = jam_ts.node_kind(ctx.tree, n)
+        if nk == .FunctionDeclaration {
+            if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                let name = jam_ts.node_spelling(source, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                let f = lower_function(mut ctx, mut m, name, n, false)?
+                m.functions.push(move f)
+            }
+        } else if nk == .ExportAssignment && jam_ts.node_has_children(ctx.tree, n) {
+            // export default { async fetch(req: Request): Promise<Response> { ... } }
+            let obj = jam_ts.node_last_child(ctx.tree, n)
+            if jam_ts.node_kind(ctx.tree, obj) == .ObjectLiteralExpression {
+                for member in jam_ts.node_children(ctx.tree, obj) {
+                    if jam_ts.node_kind(ctx.tree, member) == .MethodDeclaration {
+                        if first_of_kind_idx(ctx.tree, member, .Identifier) is .Some(mid_idx) {
+                            let mname = jam_ts.node_spelling(source, ctx.tree, jam_ts.node_child(ctx.tree, member, mid_idx))
+                            if mname == "fetch" {
+                                let f = lower_function(mut ctx, mut m, "fetch", member, true)?
+                                m.fetch_entry_name = "fetch"
+                                m.functions.push(move f)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if m.fetch_entry_name.is_empty() {
+        fail LowerError { message: "worker must export default `{ async fetch(req) { ... } }`", at: 0 }
+    }
+    m
+}
+
+/// Build an `IrModule` that embeds a whole-program QuickJS-NG fallback bundle
+/// (with circular ESM/CJS/JSON support) AND optionally compiles AOT-eligible typed
+/// helper functions with dual-entrypoint `jam_qjs_*` thunks registered on `globalThis`.
+pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
+    let m = IrModule {
+        file_name: graph.entry_path.clone(),
+        fallback_js: graph.fallback_js.clone(),
+        fetch_entry_name: "fetch",
+    }
+
+    // Extract and AOT-compile any pure typed numeric helper functions from TS modules
+    // in the bundle so QuickJS-NG fallback code can invoke them natively via `jam_qjs_*` thunks!
+    for bm in graph.modules {
+        if bm.kind != .Ts { continue }
+        let opts = jam_ts.ParseOptions {
+            javascript: false,
+            jsx: jam_ts.is_jsx_path(bm.path),
+        }
+        let parsed_opt: Option<jam_ts.Parsed> = try { .Some(jam_ts.parse(bm.folded_source, opts)?) } catch {
+            jam_ts.Unsupported { .. } => .None,
+        }
+        if parsed_opt is .Some(parsed) {
+            let bindings = jam_ts.bind_file(bm.folded_source, parsed)
+            let types = infer_worker_types(bm.folded_source, parsed.tree, parsed.root, bindings)
+            let fn_ret_types: Map<str, IrType> = Map.new()
+            for n in jam_ts.node_children(parsed.tree, parsed.root) {
+                if jam_ts.node_kind(parsed.tree, n) == .FunctionDeclaration {
+                    if first_of_kind_idx(parsed.tree, n, .Identifier) is .Some(id_idx) {
+                        let name = jam_ts.node_spelling(bm.folded_source, parsed.tree, jam_ts.node_child(parsed.tree, n, id_idx))
+                        fn_ret_types.insert(move name, declared_ret_type(bm.folded_source, parsed.tree, n))
+                    }
+                }
+            }
+            let ctx = LowerCtx {
+                text: bm.folded_source.clone(),
+                tree: parsed.tree,
+                types: move types,
+                async_fns: Set.new(),
+                fn_ret_types: move fn_ret_types,
+            }
+            for n in jam_ts.node_children(ctx.tree, parsed.root) {
+                if jam_ts.node_kind(ctx.tree, n) == .FunctionDeclaration && !has_kind(ctx.tree, n, .AsyncKeyword) {
+                    if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                        let name = jam_ts.node_spelling(bm.folded_source, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                        let ok_fn: Option<IrFunction> = try { .Some(lower_function(mut ctx, mut m, name, n, false)?) } catch {
+                            LowerError { .. } => .None,
+                        }
+                        if ok_fn is .Some(f) {
+                            if f.emit_qjs_thunk {
+                                m.functions.push(move f)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Synthesize `fetch` entry delegating cleanly into QuickJS-NG's `globalThis.__jam_entry.fetch`.
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line: 1, col: 1, fn_name: "fetch" })
+    let fetch_fn = IrFunction {
+        name: "fetch",
+        param_count: 1,
+        ret_ty: .Response,
+        is_async: true,
+        is_fetch_entry: true,
+        frame_id: .Some(fid),
+    }
+    let _ = add_local(mut fetch_fn, "req", .Request, .Stack, true)
+    let entry = new_block(mut fetch_fn, "entry")
+    emit_inst(mut fetch_fn, entry, IrInst.QjsFallbackFetch)
+    fetch_fn.blocks[entry].term = IrTerm.Ret { val: .None, ty: .Response }
+    m.functions.push(move fetch_fn)
+    m
+}
