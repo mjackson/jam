@@ -7,9 +7,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { bounds, buildDriver, sources } from './driver.mjs'
-import { buildReference, git, revision } from './upstream.mjs'
+import { buildReference, git, revision, buildTsc } from './upstream.mjs'
 
-const tsgoBin = resolve('.cache/oracle/node_modules/.bin/tsc')
+const tsgoBin = process.env.TSGO_BIN ? resolve(process.env.TSGO_BIN) : buildTsc()
 const cacheRoot = resolve('.cache/ts-transpile-' + revision)
 mkdirSync(cacheRoot, { recursive: true })
 const details = process.argv.includes('--details')

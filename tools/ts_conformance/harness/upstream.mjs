@@ -56,16 +56,40 @@ export function buildReference(name) {
     }
     return binary
   }
-  if (!existsSync(join(cwd, 'internal'))) {
+  if (!existsSync(join(cwd, 'internal')) || !existsSync(join(cwd, 'cmd', 'tsc'))) {
     mkdirSync(root, { recursive: true })
     const archive = join(root, 'reference.tar')
-    git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/go.mod', 'tsc/go.sum',
+    git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/cmd', 'tsc/go.mod', 'tsc/go.sum',
       'LICENSE.txt', 'NOTICE.txt')
     execFileSync('tar', ['-xf', archive, '-C', root])
     rmSync(archive)
   }
   for (const source of adapters) copyFileSync(join('tools', 'ts_conformance', 'harness', source), join(cwd, source))
   execFileSync('go', ['build', '-o', binary, ...adapters], { cwd, stdio: 'inherit' })
+  writeFileSync(stamp, digest + '\n')
+  return binary
+}
+
+export function buildTsc() {
+  const root = resolve('.cache', 'ts-reference-' + revision)
+  const cwd = join(root, 'tsc')
+  const binary = join(root, 'ts-tsc')
+  if (!existsSync(join(cwd, 'internal')) || !existsSync(join(cwd, 'cmd', 'tsc'))) {
+    mkdirSync(root, { recursive: true })
+    const archive = join(root, 'reference.tar')
+    git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/cmd', 'tsc/go.mod', 'tsc/go.sum',
+      'LICENSE.txt', 'NOTICE.txt')
+    execFileSync('tar', ['-xf', archive, '-C', root])
+    rmSync(archive)
+  }
+  const h = createHash('sha256')
+  h.update(`${process.platform}:${process.arch}:${revision}:${cwd}\ntsc-binary\n`)
+  const digest = h.digest('hex')
+  const stamp = binary + '.sha256'
+  if (existsSync(binary) && existsSync(stamp) && readFileSync(stamp, 'utf8').trim() === digest) {
+    return binary
+  }
+  execFileSync('go', ['build', '-o', binary, './cmd/tsc'], { cwd, stdio: 'inherit' })
   writeFileSync(stamp, digest + '\n')
   return binary
 }
