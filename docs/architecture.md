@@ -91,7 +91,7 @@ jam/
 ├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
 │   ├── check_c.sh                # C allowlist, -Werror, nm -u, clang --analyze
-│   ├── gen_web_globals.py        # Generates Web globals Blood code and C headers
+│   ├── check_web_opcodes.py      # Verifies two-way parity between web_opcodes.blood and web_bridge.h
 │   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
 ├── docs/
 │   └── architecture.md           # System Architecture Design spec (this document)
@@ -104,8 +104,7 @@ jam/
 │   │       ├── binder/           # Lexical scope binder, module export resolver, symbols, binder.blood
 │   │       └── emit/             # Checker-free TS/JSX ESNext transpiler & Source Map v3
 │   ├── web/                      # Standalone native Web Standards (`jam_web`)
-│   │   ├── src/                  # pure-Blood Web Standards (web_url.blood, web_encoding.blood, web_globals.blood)
-│   │   └── js/                   # global JS class/WebIDL bindings (00_webidl.js, 10_encoding.js, 20_url.js, etc.)
+│   │   └── src/                  # pure-Blood Web Standards (web_url.blood, web_encoding.blood, web_json_buffer.blood, web_opcodes.blood)
 │   ├── compiler/                 # Pure-Blood compiler (`jam_compiler`, zero FFI/QuickJS)
 │   │   └── src/
 │   │       ├── analysis/         # IrType narrowing (`types.blood`) & fixpoint escape/devirt (`fixpoint.blood`)
@@ -118,7 +117,7 @@ jam/
 │   │   │   ├── runtime.blood     # Core runtime setup and preflight integration
 │   │   │   ├── bench.blood       # Benchmark suite runners
 │   │   │   ├── ffi/              # FFI bindings (ffi.blood)
-│   │   │   ├── web/              # Web bridge native implementation (web_bridge.blood)
+│   │   │   ├── web/              # Native Blood QuickJS-NG WebIDL bindings & AOT bridge (web_bridge.blood, web_js.blood, web_native.blood)
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
 │   │   │   └── ipc/              # Backpressured host/worker IPC, zygote process fork-servers (zygote.blood, host_ipc.blood)
 │   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
@@ -126,7 +125,7 @@ jam/
 │   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
 │   │   │   ├── qjs_adapter.h/.c  # Thin, swappable adapter over QuickJS-NG
 │   │   │   ├── web_bridge.h / .c # Reverse-FFI Web API bridge with 1 KiB stack fast-path
-│   │   │   ├── web_qjs.h / .c    # Thin QuickJS-NG globalThis Web API class wrappers
+│   │   │   ├── web_qjs.h / .c    # Stateless QuickJS-NG C-API marshaling primitives for Blood WebIDL bindings
 │   │   │   ├── zygote.h / .c     # Minimal fork/reexec & worker slot C-ABI runtime primitives
 │   │   │   ├── ipc.h             # Shared IPC constants
 │   │   │   ├── sandbox.h         # Sandbox C-ABI declarations

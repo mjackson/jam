@@ -9,8 +9,8 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 
 1. **Blood-first dual bindings:** Core Web APIs live in pure Blood
    (`packages/web`, CoW-clean with no mutable global caches) exposed via
-   `JamHostApi` for pure-AOT workers and lazy `packages/web/js/*.js` wrappers
-   for QuickJS-NG.
+   `JamHostApi` for pure-AOT workers and zero-JS per-global lazy native Blood
+   bindings (`packages/runtime/src/web/web_{js,native}.blood`) for QuickJS-NG.
 2. **Opaque handles:** Native per-request resources (`CryptoKey`, timers,
    `AbortSignal`, streams, `Headers`/`Request`/`Response`, outbound `fetch`)
    use generational IDs in `WebHandleTable`—never raw pointers exposed to JS—and

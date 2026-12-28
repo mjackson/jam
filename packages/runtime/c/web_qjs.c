@@ -2,321 +2,320 @@
 #include "qjs_adapter.h"
 #include "web_bridge.h"
 
-#include <stdatomic.h>
-#include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 
-/* Decode QuickJS CESU-8 string into exact UTF-16LE bytes (preserving lone surrogates). */
-static uint8_t *qjs_val_to_utf16le(JSContext *ctx, JSValueConst val, size_t *out_bytes) {
-    size_t slen = 0;
-    const char *s = JS_ToCStringLen2(ctx, &slen, val, 1 /* cesu8=true */);
-    if (!s) return NULL;
-    if (slen > (SIZE_MAX - 2u) / 2u) {
-        JS_FreeCString(ctx, s);
-        JS_ThrowRangeError(ctx, "String too large");
-        return NULL;
-    }
-    uint8_t *buf = (uint8_t *)malloc(slen * 2u + 2u);
-    if (!buf) {
-        JS_FreeCString(ctx, s);
-        JS_ThrowOutOfMemory(ctx);
-        return NULL;
-    }
-    size_t pos = 0, i = 0;
-    const uint8_t *p = (const uint8_t *)s;
-    while (i < slen) {
-        uint32_t cp = 0xFFFDu;
-        uint8_t b0 = p[i];
-        if (b0 < 0x80u) {
-            cp = b0; i += 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < slen) {
-            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu); i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < slen) {
-            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu); i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < slen) {
-            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12) | ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (uint32_t)(p[i + 3] & 0x3Fu); i += 4;
-        } else {
-            i += 1;
-        }
-        if (cp <= 0xFFFFu) {
-            buf[pos++] = (uint8_t)(cp & 0xFFu);
-            buf[pos++] = (uint8_t)((cp >> 8) & 0xFFu);
-        } else {
-            uint32_t rem = cp - 0x10000u;
-            uint16_t hi = (uint16_t)(0xD800u + (rem >> 10));
-            uint16_t lo = (uint16_t)(0xDC00u + (rem & 0x3FFu));
-            buf[pos++] = (uint8_t)(hi & 0xFFu); buf[pos++] = (uint8_t)((hi >> 8) & 0xFFu);
-            buf[pos++] = (uint8_t)(lo & 0xFFu); buf[pos++] = (uint8_t)((lo >> 8) & 0xFFu);
-        }
-    }
-    JS_FreeCString(ctx, s);
-    *out_bytes = pos;
-    return buf;
+#define JAM_TEMP_BASE 0x40000000u
+#define JAM_MAX_TEMPS (1u << 20)
+
+typedef struct { uint32_t tag, aux; uint8_t *bytes; size_t len; JSValue slots[2]; } JamNativeObj;
+
+struct JamJsFrame {
+    JSContext *ctx; JSValueConst this_val; int argc; JSValueConst *argv; JSValue ret; int has_exc;
+    JSValue *temps, inline_temps[16]; uint32_t t_cnt, t_cap;
+};
+
+static void web_obj_fin(JSRuntime *rt, JSValue val) {
+    JamNativeObj *o = (JamNativeObj *)JS_GetOpaque(val, JS_GetClassID(val));
+    if (!o) return;
+    JS_FreeValueRT(rt, o->slots[0]); JS_FreeValueRT(rt, o->slots[1]);
+    js_free_rt(rt, o->bytes); js_free_rt(rt, o);
 }
 
-static JSValue qjs_new_uint8array_copy(JSContext *ctx, const uint8_t *data, size_t len) {
-    return JS_NewUint8ArrayCopy(ctx, data ? data : (const uint8_t *)"", len);
+static void web_obj_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mf) {
+    JamNativeObj *o = (JamNativeObj *)JS_GetOpaque(val, JS_GetClassID(val));
+    if (o) { JS_MarkValue(rt, o->slots[0], mf); JS_MarkValue(rt, o->slots[1], mf); }
 }
 
-/* Extract raw slice from a TypedArray. Returns 1 on valid slice, 0 on detached, -1 on exception. */
-static int qjs_extract_typed_array(JSContext *ctx, JSValueConst val, const uint8_t **out_ptr, size_t *out_len) {
-    size_t boff = 0, blen = 0, bpe = 0;
-    JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &boff, &blen, &bpe);
-    if (JS_IsException(ab)) return -1;
-    size_t ab_sz = 0;
-    uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, ab);
-    JS_FreeValue(ctx, ab);
-    if (!ab_ptr) {
-        if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-        *out_ptr = NULL; *out_len = 0;
-        return 0;
-    }
-    if (boff > ab_sz || blen > ab_sz - boff) {
-        JS_ThrowRangeError(ctx, "TypedArray bounds out of range");
-        return -1;
-    }
-    *out_ptr = ab_ptr + boff;
-    *out_len = blen;
-    return 1;
+int jam_web_init_runtime(JSRuntime *rt, JSClassID *out_obj_cls, JSClassID *out_cache_cls) {
+    static const JSClassDef kO = { .class_name = "JamWebObj", .finalizer = web_obj_fin, .gc_mark = web_obj_mark };
+    static const JSClassDef kC = { .class_name = "JamWebCache" };
+    *out_obj_cls = 0; *out_cache_cls = 0;
+    JS_NewClassID(rt, out_obj_cls); JS_NewClassID(rt, out_cache_cls);
+    return (JS_NewClass(rt, *out_obj_cls, &kO) < 0 || JS_NewClass(rt, *out_cache_cls, &kC) < 0) ? -1 : 0;
 }
 
-static void *qjs_js_ab_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
-    (void)opaque;
-    if (size == 0) {
-        js_free_rt(rt, ptr);
-        return NULL;
-    }
-    return js_realloc_rt(rt, ptr, size);
+static JSValueConst f_get(const JamJsFrame *f, int32_t v) {
+    if (v >= (int32_t)JAM_TEMP_BASE) { uint32_t i = (uint32_t)v - JAM_TEMP_BASE; return i < f->t_cnt ? f->temps[i] : JS_UNDEFINED; }
+    if (v == 0) return f->this_val;
+    if (v > 0 && v <= f->argc) return f->argv[v - 1];
+    if (v == -2) return JS_NULL;
+    return (v == -3 || v == -4) ? (v == -3 ? JS_FALSE : JS_TRUE) : JS_UNDEFINED;
 }
 
-/* Native C bridge: webCall(op, inputBufferSource) -> { rc, data: Uint8Array | null }
- * Uses a 1 KiB stack fast-path (zero malloc) and exact-sized js_malloc zero-copy ownership
- * transfer for larger payloads (enforced against QuickJS per-worker memory limits). */
-static JSValue qjs_web_call_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    if (argc < 1) return JS_ThrowTypeError(ctx, "__jamWebCall requires op");
-    uint32_t op = 0;
-    if (JS_ToUint32(ctx, &op, argv[0]) != 0) return JS_EXCEPTION;
-    const uint8_t *in_ptr = NULL;
-    size_t in_len = 0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
-        int ta_rc = qjs_extract_typed_array(ctx, argv[1], &in_ptr, &in_len);
-        if (ta_rc == 0) return JS_ThrowTypeError(ctx, "Detached buffer");
-        if (ta_rc < 0) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            size_t ab_sz = 0;
-            uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, argv[1]);
-            if (!ab_ptr) {
-                if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-                return JS_ThrowTypeError(ctx, "Expected BufferSource");
-            }
-            in_ptr = ab_ptr;
-            in_len = ab_sz;
+static int32_t f_add(JamJsFrame *f, JSValue v) {
+    if (JS_IsException(v)) { f->has_exc = 1; return -99; }
+    if (f->t_cnt == f->t_cap) {
+        if (f->t_cap >= JAM_MAX_TEMPS) { JS_FreeValue(f->ctx, v); JS_ThrowOutOfMemory(f->ctx); f->has_exc = 1; return -99; }
+        uint32_t nc = f->t_cap * 2u;
+        JSValue *arr = (JSValue *)js_malloc(f->ctx, (size_t)nc * sizeof(JSValue));
+        if (!arr) { JS_FreeValue(f->ctx, v); JS_ThrowOutOfMemory(f->ctx); f->has_exc = 1; return -99; }
+        memcpy(arr, f->temps, (size_t)f->t_cnt * sizeof(JSValue));
+        if (f->temps != f->inline_temps) js_free(f->ctx, f->temps);
+        f->temps = arr; f->t_cap = nc;
+    }
+    f->temps[f->t_cnt] = v;
+    return (int32_t)(JAM_TEMP_BASE + f->t_cnt++);
+}
+
+static JSValue run_frame(JSContext *ctx, JSValueConst tv, int ac, JSValueConst *av, uint32_t kind, uint32_t id) {
+    JamJsFrame f = { .ctx = ctx, .this_val = tv, .argc = ac, .argv = av, .ret = JS_UNDEFINED, .t_cap = 16u };
+    f.temps = f.inline_temps;
+    jam_web_native_cb(&f, kind, id);
+    for (uint32_t i = f.t_cnt; i > 0; i--) JS_FreeValue(ctx, f.temps[i - 1u]);
+    if (f.temps != f.inline_temps) js_free(ctx, f.temps);
+    if (f.has_exc || JS_HasException(ctx)) {
+        if (!JS_HasException(ctx)) JS_ThrowInternalError(ctx, "web binding error");
+        JS_FreeValue(ctx, f.ret); return JS_EXCEPTION;
+    }
+    return f.ret;
+}
+
+static JSValue tramp_fn(JSContext *c, JSValueConst t, int a, JSValueConst *v, int m) { return run_frame(c, t, a, v, 1u, (uint32_t)m); }
+static JSValue tramp_ctor(JSContext *c, JSValueConst t, int a, JSValueConst *v, int m) { return run_frame(c, t, a, v, 2u, (uint32_t)m); }
+
+int jam_qjs_install_web_globals(JSContext *ctx) {
+    if (!ctx || !jam_web_is_registered()) return 0;
+    JSValue c = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(c)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -2; }
+    JS_SetClassProto(ctx, jam_qjs_web_cache_class(ctx), c);
+    JSValue r = run_frame(ctx, JS_UNDEFINED, 0, NULL, 0u, 0u);
+    if (JS_IsException(r)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -3; }
+    JS_FreeValue(ctx, r);
+    return 0;
+}
+
+static JamNativeObj *get_nat(const JamJsFrame *f, int32_t v, uint32_t tag) {
+    JamNativeObj *o = (JamNativeObj *)JS_GetOpaque(f_get(f, v), jam_qjs_web_obj_class(f->ctx));
+    return (o && o->tag == tag) ? o : NULL;
+}
+
+int32_t jam_web_js_op(JamJsFrame *f, uint32_t op, int32_t a, int32_t b, int32_t c) {
+    JSValueConst x = f_get(f, a);
+    switch (op) {
+    case 0: return f->argc;
+    case 1: return f->has_exc;
+    case 2:
+        if (JS_IsUndefined(x) || JS_IsNull(x)) return JS_IsUndefined(x) ? 0 : 1;
+        if (JS_IsBool(x) || JS_IsNumber(x) || JS_IsString(x)) return JS_IsBool(x) ? 2 : (JS_IsNumber(x) ? 3 : 4);
+        return JS_IsFunction(f->ctx, x) ? 6 : (JS_IsObject(x) ? 5 : (JS_IsSymbol(x) ? 7 : 8));
+    case 3: { int r = JS_ToBool(f->ctx, x); if (r < 0) f->has_exc = 1; return r; }
+    case 4: { JSValue old = f->ret; f->ret = JS_DupValue(f->ctx, x); JS_FreeValue(f->ctx, old); return 0; }
+    case 5: JS_Throw(f->ctx, JS_DupValue(f->ctx, x)); f->has_exc = 1; return 0;
+    case 6: return a == -1 ? f_add(f, JS_NewObject(f->ctx)) : f_add(f, JS_NewObjectProto(f->ctx, a == -2 ? JS_NULL : x));
+    case 7: return f_add(f, JS_NewArray(f->ctx));
+    case 8: return f_add(f, JS_GetPropertyUint32(f->ctx, x, (uint32_t)b));
+    case 9: { int r = JS_DefinePropertyValueUint32(f->ctx, x, (uint32_t)b, JS_DupValue(f->ctx, f_get(f, c)), JS_PROP_C_W_E | JS_PROP_THROW); if (r < 0) f->has_exc = 1; return r; }
+    case 10: { int r = JS_SetConstructor(f->ctx, x, f_get(f, b)); if (r < 0) f->has_exc = 1; return r; }
+    case 11: { int r = JS_SetPrototype(f->ctx, x, f_get(f, b)); if (r < 0) f->has_exc = 1; return r; }
+    case 12: return f_add(f, JS_GetPrototype(f->ctx, x));
+    case 13: return f_add(f, a == 0 ? JS_GetGlobalObject(f->ctx) : (a == 1 ? JS_GetClassProto(f->ctx, jam_qjs_web_cache_class(f->ctx)) : JS_NewError(f->ctx)));
+    case 14: { JSAtom at = JS_ValueToAtom(f->ctx, f_get(f, b)); if (at == JS_ATOM_NULL) { f->has_exc = 1; return -99; } JSValue v = JS_GetProperty(f->ctx, x, at); JS_FreeAtom(f->ctx, at); return f_add(f, v); }
+    case 15: {
+        JSPropertyEnum *tab = NULL; uint32_t len = 0;
+        if (JS_GetOwnPropertyNames(f->ctx, &tab, &len, x, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) { f->has_exc = 1; return -99; }
+        JSValue arr = JS_NewArray(f->ctx);
+        for (uint32_t i = 0; i < len && !JS_IsException(arr); i++) {
+            JSValue s = JS_AtomToString(f->ctx, tab[i].atom);
+            if (JS_IsException(s) || JS_DefinePropertyValueUint32(f->ctx, arr, i, s, JS_PROP_C_W_E) < 0) { JS_FreeValue(f->ctx, arr); arr = JS_EXCEPTION; }
         }
+        JS_FreePropertyEnum(f->ctx, tab, len); return f_add(f, arr);
     }
+    case 16: return JS_IsArray(x) ? 1 : 0;
+    case 17: { int r = JS_IsInstanceOf(f->ctx, x, f_get(f, b)); if (r < 0) f->has_exc = 1; return r; }
+    case 18: { JSValueConst y = f_get(f, b); return (JS_VALUE_GET_TAG(x) == JS_VALUE_GET_TAG(y) && JS_VALUE_GET_PTR(x) == JS_VALUE_GET_PTR(y)) ? 1 : 0; }
+    case 19: return JS_IsDataView(x) ? 1 : 0;
+    case 20: return get_nat(f, a, (uint32_t)b) ? 1 : 0;
+    case 21: { JamNativeObj *o = get_nat(f, a, (uint32_t)b); return o ? (int32_t)o->aux : 0; }
+    case 22: { JamNativeObj *o = get_nat(f, a, (uint32_t)b); if (!o) return -3; o->aux = (uint32_t)c; return 0; }
+    case 23: { JamNativeObj *o = get_nat(f, a, (uint32_t)b); return (o && (uint32_t)c < 2u) ? f_add(f, JS_DupValue(f->ctx, o->slots[c])) : -1; }
+    case 24: {
+        uint32_t tag = (uint32_t)b & 0xFFFFu, sl = ((uint32_t)b >> 16) & 1u;
+        JamNativeObj *o = get_nat(f, a, tag);
+        if (!o) return -3;
+        JSValue old = o->slots[sl]; o->slots[sl] = JS_DupValue(f->ctx, f_get(f, c)); JS_FreeValue(f->ctx, old); return 0;
+    }
+    case 25: return (int32_t)f->t_cnt;
+    case 26: { uint32_t m = a >= 0 ? (uint32_t)a : 0u; while (f->t_cnt > m) JS_FreeValue(f->ctx, f->temps[--f->t_cnt]); return 0; }
+    case 27: return f_add(f, JS_ToString(f->ctx, x));
+    default: return -1;
+    }
+}
 
-    uint32_t sid = jam_qjs_get_active_stream_id(ctx);
-    uint8_t stack_buf[1024];
-    size_t out_len = 0;
-    int32_t rc = jam_web_call(sid, op, in_ptr, in_len, stack_buf, sizeof(stack_buf), &out_len);
-    JSValue data_val = JS_NULL;
-    if (rc == JAM_WEB_OK) {
-        data_val = qjs_new_uint8array_copy(ctx, stack_buf, out_len);
-        if (JS_IsException(data_val)) return JS_EXCEPTION;
-    } else if (rc == JAM_WEB_ERR_BUF_TOO_SMALL && out_len > 0 && out_len <= 32u * 1024u * 1024u) {
-        uint8_t *buf = (uint8_t *)js_malloc(ctx, out_len);
-        if (!buf) return JS_ThrowOutOfMemory(ctx);
-        size_t written = 0;
-        rc = jam_web_call(sid, op, in_ptr, in_len, buf, out_len, &written);
-        if (rc == JAM_WEB_OK) {
-            JSValue ab = JS_NewArrayBuffer(ctx, buf, written, 0, qjs_js_ab_realloc, NULL, false);
-            if (JS_IsException(ab)) {
-                js_free(ctx, buf);
-                return JS_EXCEPTION;
-            }
-            data_val = JS_NewTypedArray(ctx, 1, &ab, JS_TYPED_ARRAY_UINT8);
-            JS_FreeValue(ctx, ab);
-            if (JS_IsException(data_val)) return JS_EXCEPTION;
-        } else {
-            js_free(ctx, buf);
-        }
-    }
+int32_t jam_web_js_num(JamJsFrame *f, uint32_t op, int32_t v, double *val) {
+    if (op == 0) { if (JS_ToFloat64(f->ctx, val, f_get(f, v)) != 0) { f->has_exc = 1; return -1; } return 0; }
+    return f_add(f, JS_NewFloat64(f->ctx, *val));
+}
 
-    JSValue ret = JS_NewObjectProto(ctx, JS_NULL);
-    if (JS_IsException(ret)) { JS_FreeValue(ctx, data_val); return JS_EXCEPTION; }
-    if (JS_SetPropertyStr(ctx, ret, "rc", JS_NewInt32(ctx, rc)) < 0) {
-        JS_FreeValue(ctx, data_val); JS_FreeValue(ctx, ret); return JS_EXCEPTION;
+static int extract_buf(JSContext *ctx, JSValueConst x, int32_t mode, uint8_t **ptr, size_t *len) {
+    *ptr = NULL; *len = 0;
+    if (JS_HasException(ctx)) return -4;
+    int ta = JS_GetTypedArrayType(x);
+    if (mode == 1 && ta != JS_TYPED_ARRAY_UINT8) return -3;
+    if (ta >= 0) {
+        if (mode == 2) return -3;
+        size_t bo = 0, bl = 0, asz = 0;
+        JSValue ab = JS_GetTypedArrayBuffer(ctx, x, &bo, &bl, NULL);
+        if (JS_IsException(ab)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -4; }
+        uint8_t *ap = JS_GetArrayBuffer(ctx, &asz, ab); JS_FreeValue(ctx, ab);
+        if (!ap) { if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx)); return -4; }
+        if (bo > asz || bl > asz - bo) return -4;
+        *ptr = ap + bo; *len = bl; return 0;
     }
-    if (JS_SetPropertyStr(ctx, ret, "data", data_val) < 0) { JS_FreeValue(ctx, ret); return JS_EXCEPTION; }
+    if (mode == 3) return -3;
+    size_t asz = 0; uint8_t *ap = JS_GetArrayBuffer(ctx, &asz, x);
+    if (ap) { *ptr = ap; *len = asz; return 0; }
+    if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+    return JS_IsArrayBuffer(x) ? -4 : -3;
+}
+
+int32_t jam_web_js_bytes_out(JamJsFrame *f, uint32_t op, int32_t v, int32_t arg, uint8_t *buf, size_t cap, size_t *out_len) {
+    const uint8_t *p = NULL; size_t l = 0; const char *cs = NULL;
+    if (op == 0) {
+        cs = JS_ToCStringLen2(f->ctx, &l, f_get(f, v), arg ? 1 : 0);
+        if (!cs) { f->has_exc = 1; *out_len = 0; return -1; }
+        p = (const uint8_t *)cs;
+    } else if (op == 1) {
+        uint8_t *bp = NULL; int rc = extract_buf(f->ctx, f_get(f, v), arg, &bp, &l);
+        *out_len = l; if (rc != 0) return rc; p = bp;
+    } else {
+        JamNativeObj *o = get_nat(f, v, (uint32_t)arg);
+        if (!o) { *out_len = 0; return -3; }
+        p = o->bytes; l = o->len;
+    }
+    *out_len = l;
+    int32_t ret = l > cap ? -2 : 0;
+    if (ret == 0 && l > 0 && buf && p) memcpy(buf, p, l);
+    if (cs) JS_FreeCString(f->ctx, cs);
     return ret;
 }
 
-/* Native C helper: strToUtf16(str) -> Uint8Array (exact UTF-16LE bytes, preserving lone surrogates) */
-static JSValue qjs_str_to_utf16_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    if (argc < 1) return qjs_new_uint8array_copy(ctx, NULL, 0);
-    size_t nbytes = 0;
-    uint8_t *buf = qjs_val_to_utf16le(ctx, argv[0], &nbytes);
-    if (!buf) return JS_EXCEPTION;
-    JSValue arr = qjs_new_uint8array_copy(ctx, buf, nbytes);
-    free(buf);
-    return arr;
+int32_t jam_web_js_bytes_in(JamJsFrame *f, uint32_t op, int32_t a, int32_t b, const uint8_t *data, size_t len) {
+    if (op == 0) return f_add(f, JS_NewStringLen(f->ctx, data ? (const char *)data : "", len));
+    if (op == 1 || op == 6) {
+        JSValue lv = JS_NewInt32(f->ctx, b);
+        JSValue u = (op == 6) ? JS_NewTypedArray(f->ctx, 1, &lv, JS_TYPED_ARRAY_UINT8)
+                              : JS_NewUint8ArrayCopy(f->ctx, data ? data : (const uint8_t *)"", len);
+        if (!JS_IsException(u) && a >= 0 && JS_SetPrototype(f->ctx, u, f_get(f, a)) < 0) { JS_FreeValue(f->ctx, u); f->has_exc = 1; return -99; }
+        return f_add(f, u);
+    }
+    if (op == 2) {
+        char m[256]; size_t n = len < 255u ? len : 255u;
+        if (n > 0 && data) memcpy(m, data, n); m[n] = '\0';
+        if (a == 1) JS_ThrowRangeError(f->ctx, "%s", m); else JS_ThrowTypeError(f->ctx, "%s", m);
+        f->has_exc = 1; return 0;
+    }
+    if (op == 3) {
+        if (b < 0 || (len > 0 && !data)) return -2;
+        uint8_t *p = NULL; size_t dl = 0; JSValueConst tv = f_get(f, a);
+        if (extract_buf(f->ctx, tv, 1, &p, &dl) != 0) return -1;
+        JSValue ab = JS_GetTypedArrayBuffer(f->ctx, tv, NULL, NULL, NULL);
+        if (JS_IsException(ab)) { f->has_exc = 1; return -1; }
+        int imm = JS_IsImmutableArrayBuffer(ab); JS_FreeValue(f->ctx, ab);
+        if (imm == 1) { JS_ThrowTypeError(f->ctx, "ArrayBuffer is immutable"); f->has_exc = 1; return -1; }
+        size_t off = (size_t)b;
+        if (off > dl || len > dl - off) return -2;
+        if (len > 0 && p) memcpy(p + off, data, len);
+        return 0;
+    }
+    if (op == 4) {
+        if (len > 0 && !data) return -2;
+        JamNativeObj *o = get_nat(f, a, (uint32_t)b);
+        if (!o) return -3;
+        if (len == 0) { js_free(f->ctx, o->bytes); o->bytes = NULL; o->len = 0; return 0; }
+        uint8_t *nb = (uint8_t *)js_realloc(f->ctx, o->bytes, len);
+        if (!nb) { JS_ThrowOutOfMemory(f->ctx); f->has_exc = 1; return -1; }
+        memcpy(nb, data, len); o->bytes = nb; o->len = len; return 0;
+    }
+    JSAtom at = JS_NewAtomLen(f->ctx, data ? (const char *)data : "", len);
+    if (at == JS_ATOM_NULL) { f->has_exc = 1; return -99; }
+    JSValue v = JS_GetProperty(f->ctx, f_get(f, a), at);
+    JS_FreeAtom(f->ctx, at); return f_add(f, v);
 }
 
-/* Native C helper: strToUtf8(str) -> Uint8Array (WebIDL USVString UTF-8; lone surrogates -> U+FFFD) */
-static JSValue qjs_str_to_utf8_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    if (argc < 1) return qjs_new_uint8array_copy(ctx, NULL, 0);
-    size_t slen = 0;
-    const char *s = JS_ToCStringLen2(ctx, &slen, argv[0], 0 /* cesu8=false -> WTF-8 */);
-    if (!s) return JS_EXCEPTION;
-    const uint8_t *p = (const uint8_t *)s;
-    if (slen < 3u || memchr(p, 0xED, slen) == NULL) {
-        JSValue arr = qjs_new_uint8array_copy(ctx, p, slen);
-        JS_FreeCString(ctx, s);
-        return arr;
+int32_t jam_web_js_new_native(JamJsFrame *f, int32_t proto, int32_t nt, uint32_t tag, uint32_t aux, const uint8_t *bytes, size_t len) {
+    JSValue p = JS_UNDEFINED;
+    if (nt >= 0 && JS_IsObject(f_get(f, nt))) {
+        JSValue ntp = JS_GetPropertyStr(f->ctx, f_get(f, nt), "prototype");
+        if (JS_IsException(ntp)) { f->has_exc = 1; return -99; }
+        if (JS_IsObject(ntp)) p = ntp; else JS_FreeValue(f->ctx, ntp);
     }
-    uint8_t *tmp = (uint8_t *)malloc(slen);
-    if (!tmp) {
-        JS_FreeCString(ctx, s);
-        return JS_ThrowOutOfMemory(ctx);
+    if (JS_IsUndefined(p)) p = JS_DupValue(f->ctx, f_get(f, proto));
+    JSValue obj = JS_NewObjectProtoClass(f->ctx, p, jam_qjs_web_obj_class(f->ctx));
+    JS_FreeValue(f->ctx, p);
+    if (JS_IsException(obj)) { f->has_exc = 1; return -99; }
+    JamNativeObj *o = (JamNativeObj *)js_mallocz(f->ctx, sizeof(JamNativeObj));
+    if (!o) { JS_FreeValue(f->ctx, obj); JS_ThrowOutOfMemory(f->ctx); f->has_exc = 1; return -99; }
+    o->tag = tag; o->aux = aux; o->slots[0] = JS_UNDEFINED; o->slots[1] = JS_UNDEFINED;
+    if (len > 0 && bytes) {
+        o->bytes = (uint8_t *)js_malloc(f->ctx, len);
+        if (!o->bytes) { js_free(f->ctx, o); JS_FreeValue(f->ctx, obj); JS_ThrowOutOfMemory(f->ctx); f->has_exc = 1; return -99; }
+        memcpy(o->bytes, bytes, len); o->len = len;
     }
-    memcpy(tmp, p, slen);
-    JS_FreeCString(ctx, s);
-    for (size_t i = 0; i <= slen - 3u; i++) {
-        if (tmp[i] == 0xEDu && (tmp[i + 1u] & 0xE0u) == 0xA0u) {
-            tmp[i] = 0xEFu; tmp[i + 1u] = 0xBFu; tmp[i + 2u] = 0xBDu;
-            i += 2u;
+    JS_SetOpaque(obj, o); return f_add(f, obj);
+}
+
+int32_t jam_web_js_prop(JamJsFrame *f, uint32_t op, int32_t obj, const uint8_t *name, size_t len, int32_t a, int32_t b, int32_t fl) {
+    if (op == 2) {
+        if (b < 0 || b > INT16_MAX) { JS_ThrowRangeError(f->ctx, "invalid handler id"); f->has_exc = 1; return -99; }
+        char nm[64]; size_t n = len < 63u ? len : 63u;
+        if (n > 0 && name) memcpy(nm, name, n); nm[n] = '\0';
+        return f_add(f, JS_NewCFunctionMagic(f->ctx, fl ? tramp_ctor : tramp_fn, nm, a, fl ? JS_CFUNC_constructor_magic : JS_CFUNC_generic_magic, b));
+    }
+    JSAtom at = (op == 3) ? JS_ValueToAtom(f->ctx, f_get(f, a)) : JS_NewAtomLen(f->ctx, name ? (const char *)name : "", len);
+    if (at == JS_ATOM_NULL) { f->has_exc = 1; return -1; }
+    if (op == 4) {
+        JSPropertyDescriptor d; int has = JS_GetOwnProperty(f->ctx, &d, f_get(f, obj), at); JS_FreeAtom(f->ctx, at);
+        if (has <= 0) { if (has < 0) f->has_exc = 1; return has; }
+        int out = (int)(1u | (((uint32_t)d.flags & 0xFFu) << 1));
+        if (a >= 0) {
+            JSValue ca = JS_GetClassProto(f->ctx, jam_qjs_web_cache_class(f->ctx));
+            int sr = JS_SetPropertyUint32(f->ctx, ca, (uint32_t)a, d.getter); JS_FreeValue(f->ctx, ca);
+            if (sr < 0) { JS_FreeValue(f->ctx, d.value); JS_FreeValue(f->ctx, d.setter); f->has_exc = 1; return -1; }
+        } else JS_FreeValue(f->ctx, d.getter);
+        JS_FreeValue(f->ctx, d.value); JS_FreeValue(f->ctx, d.setter); return out;
+    }
+    int pf = ((fl & 1) ? JS_PROP_WRITABLE : 0) | ((fl & 2) ? JS_PROP_ENUMERABLE : 0) | ((fl & 4) ? JS_PROP_CONFIGURABLE : 0) | ((fl & 8) ? JS_PROP_THROW : 0), rc;
+    int32_t gh = 0;
+    if (op == 0 || op == 3) {
+        JSValueConst val = f_get(f, op == 3 ? b : a);
+        rc = (fl & 128) ? JS_SetProperty(f->ctx, f_get(f, obj), at, JS_DupValue(f->ctx, val))
+           : ((fl & 16) ? JS_DefineProperty(f->ctx, f_get(f, obj), at, val, JS_UNDEFINED, JS_UNDEFINED, JS_PROP_HAS_VALUE | JS_PROP_THROW)
+                        : JS_DefinePropertyValue(f->ctx, f_get(f, obj), at, JS_DupValue(f->ctx, val), pf));
+    } else {
+        char gn[72] = "get ", sn[72] = "set "; size_t n = len < 60u ? len : 60u;
+        if (n > 0 && name) { memcpy(gn + 4, name, n); memcpy(sn + 4, name, n); }
+        gn[4 + n] = '\0'; sn[4 + n] = '\0';
+        JSValue g = a >= 0 ? JS_NewCFunctionMagic(f->ctx, tramp_fn, (fl & 32) ? gn : "", 0, JS_CFUNC_generic_magic, a) : JS_UNDEFINED;
+        JSValue s = b >= 0 ? JS_NewCFunctionMagic(f->ctx, tramp_fn, (fl & 32) ? sn : "", 1, JS_CFUNC_generic_magic, b) : JS_UNDEFINED;
+        if (JS_IsException(g) || JS_IsException(s) || ((fl & 64) && (gh = f_add(f, JS_DupValue(f->ctx, g))) < 0)) {
+            JS_FreeValue(f->ctx, g); JS_FreeValue(f->ctx, s); JS_FreeAtom(f->ctx, at); f->has_exc = 1; return -1;
         }
+        rc = JS_DefinePropertyGetSet(f->ctx, f_get(f, obj), at, g, s, pf);
     }
-    JSValue arr = qjs_new_uint8array_copy(ctx, tmp, slen);
-    free(tmp);
-    return arr;
+    JS_FreeAtom(f->ctx, at);
+    if (rc < 0) { f->has_exc = 1; return -1; }
+    return (fl & 64) ? gh : 0;
 }
 
-/* Native C helper: utf8ToStr(Uint8Array) -> string */
-static JSValue qjs_utf8_to_str_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    if (argc < 1) return JS_NewStringLen(ctx, "", 0);
-    const uint8_t *src = NULL;
-    size_t blen = 0;
-    int rc = qjs_extract_typed_array(ctx, argv[0], &src, &blen);
-    if (rc < 0) return JS_EXCEPTION;
-    return (rc == 0 || blen == 0) ? JS_NewStringLen(ctx, "", 0) : JS_NewStringLen(ctx, (const char *)src, blen);
+int32_t jam_web_js_call(JamJsFrame *f, int32_t fn, int32_t tv, const int32_t *args, size_t ac) {
+    JSValueConst av[4]; size_t n = (args && ac > 0) ? (ac < 4u ? ac : 4u) : 0u;
+    for (size_t i = 0; i < n; i++) av[i] = f_get(f, args[i]);
+    return f_add(f, JS_Call(f->ctx, f_get(f, fn), f_get(f, tv), (int)n, av));
 }
 
-/* Native C helper: latin1ToStr(Uint8Array) -> string (each byte 0..255 -> U+0000..U+00FF) */
-static JSValue qjs_latin1_to_str_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    if (argc < 1) return JS_NewStringLen(ctx, "", 0);
-    const uint8_t *src = NULL;
-    size_t blen = 0;
-    int rc = qjs_extract_typed_array(ctx, argv[0], &src, &blen);
-    if (rc < 0) return JS_EXCEPTION;
-    if (rc == 0 || blen == 0) return JS_NewStringLen(ctx, "", 0);
-    if (blen > (SIZE_MAX - 1u) / 2u) return JS_ThrowRangeError(ctx, "Buffer too large");
-    uint8_t *utf8 = (uint8_t *)malloc(blen * 2u + 1u);
-    if (!utf8) return JS_ThrowOutOfMemory(ctx);
-    size_t out = 0;
-    for (size_t i = 0; i < blen; i++) {
-        uint8_t b = src[i];
-        if (b < 0x80u) {
-            utf8[out++] = b;
-        } else {
-            utf8[out++] = (uint8_t)(0xC0u | (b >> 6));
-            utf8[out++] = (uint8_t)(0x80u | (b & 0x3Fu));
-        }
-    }
-    JSValue s = JS_NewStringLen(ctx, (const char *)utf8, out);
-    free(utf8);
-    return s;
-}
-
-/* Native C helper: bufSrcFast(val) -> Uint8Array (fast copy for TypedArray/ArrayBuffer/SharedArrayBuffer) */
-static JSValue qjs_buffer_source_bytes_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    if (argc < 1 || JS_IsUndefined(argv[0])) return qjs_new_uint8array_copy(ctx, NULL, 0);
-    const uint8_t *src = NULL;
-    size_t blen = 0;
-    int rc = qjs_extract_typed_array(ctx, argv[0], &src, &blen);
-    if (rc > 0) return qjs_new_uint8array_copy(ctx, src, blen);
-    if (rc == 0) return qjs_new_uint8array_copy(ctx, NULL, 0); /* Detached ArrayBuffer -> empty bytes. */
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    size_t ab_sz = 0;
-    uint8_t *ab_ptr = JS_GetArrayBuffer(ctx, &ab_sz, argv[0]);
-    if (ab_ptr) return qjs_new_uint8array_copy(ctx, ab_ptr, ab_sz);
-    if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-    return JS_UNDEFINED; /* JS wrapper handles DataView & detached/zero-length ArrayBuffer & TypeError. */
-}
-
-/* Precompiled QuickJS bytecode per lazy Web Standards module (write-once, CoW/thread-safe). */
-typedef struct { size_t len; uint8_t bc[]; } JamWebMod;
-static _Atomic(JamWebMod *) g_web_mods[JAM_WEB_MAX_MODULES];
-
-int32_t jam_web_register_module_js(uint32_t mod_id, const uint8_t *js_ptr, size_t js_len) {
-    if (mod_id >= JAM_WEB_MAX_MODULES || !js_ptr || js_len == 0 || js_len > 16u * 1024u * 1024u) return -1;
-    if (atomic_load_explicit(&g_web_mods[mod_id], memory_order_acquire) != NULL) return 0;
-    size_t cap = js_len * 2u + 8192u, bc_len = 0;
-    uint8_t *bc = (uint8_t *)malloc(cap);
-    if (!bc) return -2;
-    int32_t rc = jam_qjs_compile_bytecode(js_ptr, js_len, bc, cap, &bc_len);
-    if (rc == -7 && bc_len > cap && bc_len <= 16u * 1024u * 1024u) {
-        uint8_t *grown = (uint8_t *)realloc(bc, bc_len);
-        if (!grown) { free(bc); return -2; }
-        bc = grown; cap = bc_len;
-        rc = jam_qjs_compile_bytecode(js_ptr, js_len, bc, cap, &bc_len);
-    }
-    if (rc != 0 || bc_len == 0 || bc_len > 16u * 1024u * 1024u) { free(bc); return -3; }
-    JamWebMod *m = (JamWebMod *)malloc(sizeof(JamWebMod) + bc_len);
-    if (!m) { free(bc); return -2; }
-    m->len = bc_len;
-    memcpy(m->bc, bc, bc_len);
-    free(bc);
-    JamWebMod *expected = NULL;
-    if (!atomic_compare_exchange_strong_explicit(&g_web_mods[mod_id], &expected, m, memory_order_release, memory_order_acquire)) free(m);
-    return 0;
-}
-
-static JSValue eval_web_mod(JSContext *ctx, const JamWebMod *m) {
-    JSValue obj = JS_ReadObject(ctx, m->bc, m->len, JS_READ_OBJ_BYTECODE);
-    return JS_IsException(obj) ? JS_EXCEPTION : JS_EvalFunction(ctx, obj);
-}
-
-static JSValue qjs_web_load_mod_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
-    (void)this_val; (void)magic; (void)func_data;
-    uint32_t mod_id = 0;
-    if (argc < 1) return JS_ThrowTypeError(ctx, "loadMod requires module id");
-    if (JS_ToUint32(ctx, &mod_id, argv[0]) != 0) return JS_EXCEPTION;
-    if (mod_id == 0u) {
-        static const struct { const char *name; JSCFunctionData *fn; int arity; } kFns[6] = {
-            { "webCall", qjs_web_call_fn, 2 }, { "strToUtf16", qjs_str_to_utf16_fn, 1 },
-            { "strToUtf8", qjs_str_to_utf8_fn, 1 }, { "utf8ToStr", qjs_utf8_to_str_fn, 1 },
-            { "latin1ToStr", qjs_latin1_to_str_fn, 1 }, { "bufSrcFast", qjs_buffer_source_bytes_fn, 1 },
-        };
-        JSValue bridge = JS_NewObjectProto(ctx, JS_NULL);
-        if (JS_IsException(bridge)) return JS_EXCEPTION;
-        for (int i = 0; i < 6; i++) {
-            JSValue f = JS_NewCFunctionData2(ctx, kFns[i].fn, kFns[i].name, kFns[i].arity, 0, 0, NULL);
-            if (JS_IsException(f) || JS_SetPropertyStr(ctx, bridge, kFns[i].name, f) < 0) { JS_FreeValue(ctx, bridge); return JS_EXCEPTION; }
-        }
-        return bridge;
-    }
-    const JamWebMod *m = mod_id < JAM_WEB_MAX_MODULES ? atomic_load_explicit(&g_web_mods[mod_id], memory_order_acquire) : NULL;
-    return m ? eval_web_mod(ctx, m) : JS_ThrowRangeError(ctx, "Unknown web module");
-}
-
-int jam_qjs_install_web_globals(JSContext *ctx) {
-    if (!ctx) return -1;
-    const JamWebMod *m0 = jam_web_is_registered() ? atomic_load_explicit(&g_web_mods[0], memory_order_acquire) : NULL;
-    if (!m0) return 0;
-    JSValue factory = eval_web_mod(ctx, m0);
-    if (JS_IsException(factory)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -2; }
-    JSValue loader = JS_NewCFunctionData2(ctx, qjs_web_load_mod_fn, "loadMod", 1, 0, 0, NULL);
-    if (JS_IsException(loader)) { JS_FreeValue(ctx, factory); JS_FreeValue(ctx, JS_GetException(ctx)); return -3; }
-    JSValue rv = JS_Call(ctx, factory, JS_UNDEFINED, 1, &loader);
-    JS_FreeValue(ctx, loader);
-    JS_FreeValue(ctx, factory);
-    if (JS_IsException(rv)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -3; }
-    JS_FreeValue(ctx, rv);
-    return 0;
+int32_t jam_web_js_u8_subarray(JamJsFrame *f, int32_t src, size_t start, size_t end, int32_t proto) {
+    JSValueConst x = f_get(f, src); JSValue ab = JS_UNDEFINED; size_t bo = 0, bl = 0;
+    if (JS_GetTypedArrayType(x) == JS_TYPED_ARRAY_UINT8) {
+        ab = JS_GetTypedArrayBuffer(f->ctx, x, &bo, &bl, NULL);
+        if (JS_IsException(ab)) { f->has_exc = 1; return -99; }
+    } else if (JS_GetArrayBuffer(f->ctx, &bl, x)) {
+        ab = JS_DupValue(f->ctx, x);
+    } else { f->has_exc = 1; return -99; }
+    if (start > bl) start = bl; if (end < start) end = start; if (end > bl) end = bl;
+    JSValueConst av[3] = { ab, JS_NewInt64(f->ctx, (int64_t)(bo + start)), JS_NewInt64(f->ctx, (int64_t)(end - start)) };
+    JSValue view = JS_NewTypedArray(f->ctx, 3, av, JS_TYPED_ARRAY_UINT8);
+    JS_FreeValue(f->ctx, ab);
+    if (!JS_IsException(view) && proto >= 0 && JS_SetPrototype(f->ctx, view, f_get(f, proto)) < 0) { JS_FreeValue(f->ctx, view); f->has_exc = 1; return -99; }
+    return f_add(f, view);
 }

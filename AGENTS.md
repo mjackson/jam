@@ -20,7 +20,7 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
 
 All changes **MUST** pass every gate before landing:
 
-1. `make check` — runs `make check-c` (`scripts/check_c.sh`), `make check-web-js` (`scripts/gen_web_globals.py --check`), and `blood check` (note `blood lint` runs under `make lint` and `make test`).
+1. `make check` — runs `make check-c` (`scripts/check_c.sh`), `make check-web-opcodes` (`scripts/check_web_opcodes.py`), and `blood check` (note `blood lint` runs under `make lint` and `make test`).
 2. `make check-c` (`scripts/check_c.sh`) — enforces:
    - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files.
    - Zero forbidden unsafe C APIs.
