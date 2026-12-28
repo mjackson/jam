@@ -63,8 +63,7 @@ typedef struct JamQjsThunkEntry {
     JamQjsThunkFn thunk_fn;
 } JamQjsThunkEntry;
 
-/* Flat function-pointer vtable passed to AOT worker flat images via init_fn.
- * Indices 0..8 are Milestone 1 ABI; indices 9..24 are Milestone 2+ extensions. */
+/* Flat function-pointer vtable passed to AOT worker flat images via init_fn. */
 struct JamHostApi {
     uint32_t abi_version;         /* field 0  */
     uint32_t reserved;            /* field 1  */
@@ -103,14 +102,14 @@ struct JamHostApi {
         uint64_t lo,
         uint64_t hi
     );
-    /* Milestone 2: .jam_frames shadow stack & error propagation */
+    /* .jam_frames shadow stack & error propagation */
     void (*shadow_push)(JamRequestCtx *ctx, uint32_t frame_id); /* field 9 */
     void (*shadow_pop)(JamRequestCtx *ctx);                     /* field 10 */
     void (*throw_error)(                                        /* field 11 */
         JamRequestCtx *ctx,
         const uint8_t *msg_ptr, uint64_t msg_len
     );
-    /* Milestone 2: Guarded QuickJS-NG bridge with request-scoped handle tracking */
+    /* Guarded QuickJS-NG bridge with request-scoped handle tracking */
     int32_t (*qjs_guard_f64)(     /* field 12: returns 1 if number (writes *out), 0 on deopt */
         JamRequestCtx *ctx,
         uint64_t jam_val,
@@ -136,24 +135,10 @@ struct JamHostApi {
         const uint8_t *ptr, uint64_t len
     );
     int32_t (*qjs_dispatch_fallback_fetch)(JamRequestCtx *ctx); /* field 18 */
-    /* Milestone 3: Catch-proof preemption timeout abort */
+    /* Catch-proof preemption timeout abort */
     void (*throw_timeout)(JamRequestCtx *ctx);                  /* field 19 */
-    /* Milestone 4B+: Native Blood Web Standards (zero-QuickJS pure-AOT binding) */
-    int32_t (*web_call)(                                        /* field 20 */
-        JamRequestCtx *ctx,
-        uint32_t op,
-        const uint8_t *in_ptr, uint64_t in_len,
-        const uint8_t **out_ptr, uint64_t *out_len
-    );
-    /* Milestone 4C+/7: Injectable Clock & Entropy seam (never direct OS calls) */
-    uint64_t (*clock_now_ns)(JamRequestCtx *ctx);               /* field 21 */
-    int64_t (*clock_epoch_ms)(JamRequestCtx *ctx);              /* field 22 */
-    int32_t (*fill_random)(                                     /* field 23 */
-        JamRequestCtx *ctx,
-        uint8_t *buf, uint64_t len
-    );
     /* Flat .jam image math intrinsic (eliminates external libc fmod imports) */
-    double (*fmod_f64)(double a, double b);                     /* field 24 */
+    double (*fmod_f64)(double a, double b);                     /* field 20 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -178,7 +163,7 @@ struct JamRequestCtx {
     uint64_t pending_hi;                   /* field 17 (offset 128) */
     uint32_t pending_tag;                  /* field 18 (offset 136) */
     int32_t has_pending;                   /* field 19 (offset 140) */
-    /* Milestone 2 extensions */
+    /* Shadow stack, QuickJS context & exception state */
     JamQjsContext *qjs_ctx;                /* field 20 (offset 144) */
     const JamFrameEntry *frames;           /* field 21 (offset 152) */
     uint32_t frame_count;                  /* field 22 (offset 160) */
@@ -188,15 +173,13 @@ struct JamRequestCtx {
     int32_t pad1;                          /* field 26 (offset 428) */
     const uint8_t *exc_msg_ptr;            /* field 27 (offset 432) */
     uint64_t exc_msg_len;                  /* field 28 (offset 440) */
-    /* Milestone 3: Belt-and-suspenders preemption flag & catch-proof timeout */
+    /* Belt-and-suspenders preemption flag & catch-proof timeout */
     volatile uint8_t *interrupt_flag;      /* field 29 (offset 448) */
     int32_t is_timeout;                    /* field 30 (offset 456) */
     int32_t pad2;                          /* field 31 (offset 460) */
-    /* Milestone 4A: Concurrent stream multiplexing metadata */
+    /* Concurrent stream multiplexing metadata */
     uint32_t stream_id;                    /* field 32 (offset 464) */
     int32_t async_pending;                 /* field 33 (offset 468) */
-    /* Milestone 4C+/7: Opaque per-request handle table slot */
-    void *web_handles;                     /* field 34 (offset 472) */
 };
 
 typedef struct JamWorkerDescriptor {
@@ -207,14 +190,12 @@ typedef struct JamWorkerDescriptor {
     uint32_t frame_count;
     JamWorkerInitFn init_fn;
     JamFetchStartFn fetch_fn;
-    /* Milestone 2 extensions (safe zero-initialized when unused) */
+    /* Optional QuickJS-NG fallback & dual-entry thunks (zero-initialized when unused) */
     const char *fallback_js;
     uint64_t fallback_js_len;
     const JamQjsThunkEntry *qjs_thunks;
     uint32_t qjs_thunk_count;
     uint32_t reserved2;
-    /* Milestone 7 forward-compat: pinned SHA-256 artifact hash */
-    uint8_t artifact_hash[32];
 } JamWorkerDescriptor;
 
 /* Tier-2 per-request bump arena (O(1) reset between requests). */

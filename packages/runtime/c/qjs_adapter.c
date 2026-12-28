@@ -64,7 +64,7 @@ struct JamQjsContext {
     JamQjsThunkFn *thunks;
     size_t thunk_count;
     size_t thunk_cap;
-    /* Milestone 4A: Concurrent pending async fetch() Promises & non-blocking timers. */
+    /* Concurrent pending async fetch() Promises & non-blocking timers. */
     JamPendingFetch pending_fetches[JAM_QJS_MAX_PENDING_FETCHES];
     uint32_t next_fetch_gen;
     JamQjsTimer timers[JAM_QJS_MAX_TIMERS];
@@ -412,9 +412,7 @@ static JSValue qjs_set_timeout(JSContext *js_ctx, JSValueConst this_val, int arg
     }
     slot->id = tid;
     slot->stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
-    uint64_t now_ns = (qctx->active_req && qctx->active_req->api && qctx->active_req->api->clock_now_ns)
-        ? qctx->active_req->api->clock_now_ns(qctx->active_req)
-        : jam_now_ns();
+    uint64_t now_ns = jam_now_ns();
     slot->wake_at_ns = now_ns + (uint64_t)(delay_ms * 1000000.0);
     slot->fn = JS_DupValue(js_ctx, argv[0]);
     slot->argc = argc > 2 ? (argc - 2) : 0;

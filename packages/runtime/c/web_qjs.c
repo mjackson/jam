@@ -1,6 +1,5 @@
 #include "web_qjs.h"
 #include "qjs_adapter.h"
-#include "web_bridge.h"
 
 #include <limits.h>
 #include <string.h>
@@ -75,7 +74,7 @@ static JSValue tramp_fn(JSContext *c, JSValueConst t, int a, JSValueConst *v, in
 static JSValue tramp_ctor(JSContext *c, JSValueConst t, int a, JSValueConst *v, int m) { return run_frame(c, t, a, v, 2u, (uint32_t)m); }
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
-    if (!ctx || !jam_web_is_registered()) return 0;
+    if (!ctx) return 0;
     JSValue c = JS_NewObjectProto(ctx, JS_NULL);
     if (JS_IsException(c)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -2; }
     JS_SetClassProto(ctx, jam_qjs_web_cache_class(ctx), c);

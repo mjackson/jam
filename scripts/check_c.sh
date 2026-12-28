@@ -22,8 +22,6 @@ ALLOWED_FILES=(
     "packages/runtime/c/sandbox_linux.c"
     "packages/runtime/c/sandbox_macos.c"
     "packages/runtime/c/seccomp_bpf.c"
-    "packages/runtime/c/web_bridge.c"
-    "packages/runtime/c/web_bridge.h"
     "packages/runtime/c/web_qjs.c"
     "packages/runtime/c/web_qjs.h"
     "packages/runtime/c/zygote.c"
