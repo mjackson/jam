@@ -977,8 +977,18 @@ static int32_t run_sign(
     return JAM_CRYPTO_ERR_NOT_SUPPORTED;
 }
 
+static bool require_crypto_brand(JSContext *ctx, JSValueConst this_val) {
+    const JamWebClasses *cls = jam_qjs_web_classes(ctx);
+    return cls && JS_GetOpaque2(ctx, this_val, cls->crypto) != NULL;
+}
+
+static bool require_subtle_brand(JSContext *ctx, JSValueConst this_val) {
+    const JamWebClasses *cls = jam_qjs_web_classes(ctx);
+    return cls && JS_GetOpaque2(ctx, this_val, cls->subtle_crypto) != NULL;
+}
+
 static JSValue subtle_sign(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 3) return reject_promise(ctx, JS_NewTypeError(ctx, "sign requires 3 arguments"));
     uint32_t alg_id = WC_ALG_UNKNOWN;
     JSValue alg_obj = JS_UNDEFINED;
@@ -1012,7 +1022,7 @@ static JSValue subtle_sign(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 }
 
 static JSValue subtle_verify(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 4) return reject_promise(ctx, JS_NewTypeError(ctx, "verify requires 4 arguments"));
     uint32_t alg_id = WC_ALG_UNKNOWN;
     JSValue alg_obj = JS_UNDEFINED;
@@ -1283,7 +1293,7 @@ static JSValue subtle_crypt(JSContext *ctx, int argc, JSValueConst *argv, bool i
 }
 
 static JSValue subtle_digest(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 2) return reject_promise(ctx, JS_NewTypeError(ctx, "digest requires 2 arguments"));
     JSValue ab = subtle_digest_impl(ctx, argv[0], argv[1]);
     if (JS_IsException(ab)) return reject_current_exception(ctx);
@@ -1291,19 +1301,19 @@ static JSValue subtle_digest(JSContext *ctx, JSValueConst this_val, int argc, JS
 }
 
 static JSValue subtle_encrypt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     return subtle_crypt(ctx, argc, argv, true);
 }
 
 static JSValue subtle_decrypt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     return subtle_crypt(ctx, argc, argv, false);
 }
 
 /* ---- generateKey ---- */
 
 static JSValue subtle_generate_key(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 3) return reject_promise(ctx, JS_NewTypeError(ctx, "generateKey requires 3 arguments"));
     uint32_t alg_id = WC_ALG_UNKNOWN;
     JSValue alg_obj = JS_UNDEFINED;
@@ -2006,7 +2016,7 @@ static JSValue import_key_impl(
 }
 
 static JSValue subtle_import_key(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 5) return reject_promise(ctx, JS_NewTypeError(ctx, "importKey requires 5 arguments"));
     int fmt_id = parse_key_format(ctx, argv[0]);
     if (fmt_id < 0) return reject_current_exception(ctx);
@@ -2194,7 +2204,7 @@ static JSValue export_key_impl(
 }
 
 static JSValue subtle_export_key(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 2) return reject_promise(ctx, JS_NewTypeError(ctx, "exportKey requires 2 arguments"));
     JamCryptoKeyRef key_ref;
     if (!unwrap_crypto_key_ref(ctx, argv[1], "key", &key_ref)) return reject_current_exception(ctx);
@@ -2318,7 +2328,7 @@ static int32_t run_derive_bits(
 }
 
 static JSValue subtle_derive_bits(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 2) return reject_promise(ctx, JS_NewTypeError(ctx, "deriveBits requires at least 2 arguments"));
     uint32_t alg_id = WC_ALG_UNKNOWN;
     JSValue alg_obj = JS_UNDEFINED;
@@ -2363,7 +2373,7 @@ static JSValue subtle_derive_bits(JSContext *ctx, JSValueConst this_val, int arg
 }
 
 static JSValue subtle_derive_key(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 5) return reject_promise(ctx, JS_NewTypeError(ctx, "deriveKey requires 5 arguments"));
     uint32_t alg_id = WC_ALG_UNKNOWN, dk_alg = WC_ALG_UNKNOWN;
     JSValue alg_obj = JS_UNDEFINED, dk_obj = JS_UNDEFINED;
@@ -2433,7 +2443,7 @@ static JSValue subtle_derive_key(JSContext *ctx, JSValueConst this_val, int argc
 /* ---- wrapKey & unwrapKey ---- */
 
 static JSValue subtle_wrap_key(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 4) return reject_promise(ctx, JS_NewTypeError(ctx, "wrapKey requires 4 arguments"));
     JamCryptoKeyRef key_ref, wkey_ref;
     if (!unwrap_crypto_key_ref(ctx, argv[1], "key", &key_ref)) return reject_current_exception(ctx);
@@ -2500,7 +2510,7 @@ static JSValue subtle_wrap_key(JSContext *ctx, JSValueConst this_val, int argc, 
 }
 
 static JSValue subtle_unwrap_key(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_subtle_brand(ctx, this_val)) return reject_current_exception(ctx);
     if (argc < 7) return reject_promise(ctx, JS_NewTypeError(ctx, "unwrapKey requires 7 arguments"));
     JamCryptoKeyRef ukey_ref;
     if (!unwrap_crypto_key_ref(ctx, argv[2], "unwrappingKey", &ukey_ref)) return reject_current_exception(ctx);
@@ -2563,7 +2573,7 @@ static JSValue illegal_ctor(JSContext *ctx, JSValueConst new_target, int argc, J
 }
 
 static JSValue crypto_get_random_values(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+    if (!require_crypto_brand(ctx, this_val)) return JS_EXCEPTION;
     if (argc < 1) return JS_ThrowTypeError(ctx, "getRandomValues requires 1 argument");
     int ta = JS_GetTypedArrayType(argv[0]);
     if (ta < 0 || ta == JS_TYPED_ARRAY_FLOAT16 || ta == JS_TYPED_ARRAY_FLOAT32 || ta == JS_TYPED_ARRAY_FLOAT64) {
@@ -2584,7 +2594,8 @@ static JSValue crypto_get_random_values(JSContext *ctx, JSValueConst this_val, i
 }
 
 static JSValue crypto_random_uuid(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val; (void)argc; (void)argv;
+    if (!require_crypto_brand(ctx, this_val)) return JS_EXCEPTION;
+    (void)argc; (void)argv;
     uint8_t rand16[16];
     if (jam_os_fill_random(rand16, sizeof(rand16)) != 0) {
         return jam_web_throw_dom_exception(ctx, "OS CSPRNG failure", "OperationError");
@@ -2609,31 +2620,31 @@ static JSValue crypto_get_subtle(JSContext *ctx, JSValueConst this_val) {
 /* ---- Builders ---- */
 
 static const JSCFunctionListEntry kSubtleFuncs[] = {
-    JS_CFUNC_DEF("digest", 2, subtle_digest),
-    JS_CFUNC_DEF("sign", 3, subtle_sign),
-    JS_CFUNC_DEF("verify", 4, subtle_verify),
-    JS_CFUNC_DEF("encrypt", 3, subtle_encrypt),
-    JS_CFUNC_DEF("decrypt", 3, subtle_decrypt),
-    JS_CFUNC_DEF("generateKey", 3, subtle_generate_key),
-    JS_CFUNC_DEF("importKey", 5, subtle_import_key),
-    JS_CFUNC_DEF("exportKey", 2, subtle_export_key),
-    JS_CFUNC_DEF("deriveBits", 3, subtle_derive_bits),
-    JS_CFUNC_DEF("deriveKey", 5, subtle_derive_key),
-    JS_CFUNC_DEF("wrapKey", 4, subtle_wrap_key),
-    JS_CFUNC_DEF("unwrapKey", 7, subtle_unwrap_key),
+    JS_CFUNC_DEF2("digest", 2, subtle_digest, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("sign", 3, subtle_sign, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("verify", 4, subtle_verify, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("encrypt", 3, subtle_encrypt, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("decrypt", 3, subtle_decrypt, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("generateKey", 3, subtle_generate_key, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("importKey", 5, subtle_import_key, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("exportKey", 2, subtle_export_key, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("deriveBits", 2, subtle_derive_bits, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("deriveKey", 5, subtle_derive_key, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("wrapKey", 4, subtle_wrap_key, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("unwrapKey", 7, subtle_unwrap_key, JS_PROP_C_W_E),
 };
 
 static const JSCFunctionListEntry kCryptoFuncs[] = {
-    JS_CFUNC_DEF("getRandomValues", 1, crypto_get_random_values),
-    JS_CFUNC_DEF("randomUUID", 0, crypto_random_uuid),
-    JS_CGETSET_DEF("subtle", crypto_get_subtle, NULL),
+    JS_CFUNC_DEF2("getRandomValues", 1, crypto_get_random_values, JS_PROP_C_W_E),
+    JS_CFUNC_DEF2("randomUUID", 0, crypto_random_uuid, JS_PROP_C_W_E),
+    JS_CGETSET_DEF2("subtle", crypto_get_subtle, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
 };
 
 static const JSCFunctionListEntry kKeyFuncs[] = {
-    JS_CGETSET_DEF("type", ck_get_type, NULL),
-    JS_CGETSET_DEF("extractable", ck_get_extractable, NULL),
-    JS_CGETSET_DEF("algorithm", ck_get_algorithm, NULL),
-    JS_CGETSET_DEF("usages", ck_get_usages, NULL),
+    JS_CGETSET_DEF2("type", ck_get_type, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
+    JS_CGETSET_DEF2("extractable", ck_get_extractable, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
+    JS_CGETSET_DEF2("algorithm", ck_get_algorithm, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
+    JS_CGETSET_DEF2("usages", ck_get_usages, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
 };
 
 static void set_tostring_tag(JSContext *ctx, JSValueConst proto, const char *tag) {
@@ -2708,6 +2719,7 @@ JSValue jam_web_build_crypto_instance(JSContext *ctx) {
     JSValue subtle = JS_NewObjectProtoClass(ctx, sproto, cls->subtle_crypto);
     JS_FreeValue(ctx, sproto);
     if (JS_IsException(subtle)) return JS_EXCEPTION;
+    JS_SetOpaque(subtle, (void *)(uintptr_t)1);
 
     JSValue cproto = JS_GetClassProto(ctx, cls->crypto);
     JSValue crypto = JS_NewObjectProtoClass(ctx, cproto, cls->crypto);
