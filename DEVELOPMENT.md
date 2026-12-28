@@ -1,0 +1,155 @@
+# Development Guide
+
+This guide covers setting up a local development environment, building `jam` from source, running checks/tests/conformance suites, reproducing benchmarks, and contributing changes.
+
+For a high-level overview and usage examples, see [README.md](README.md).
+
+## Prerequisites
+
+### macOS
+
+- Xcode Command Line Tools (`clang`, `nm`, `make`, `git`)
+- `python3`
+
+### Linux
+
+- `clang`, `lld` (`ld.lld`), `binutils`, `make`, `git`, `python3`
+
+On Debian/Ubuntu:
+
+```sh
+sudo apt-get update && sudo apt-get install -y clang lld binutils make git python3
+```
+
+### Optional
+
+- **Node.js and Go** — required for running the upstream TypeScript 7.1.2 conformance suites (`make ts-upstream`).
+- **Bun** — required for head-to-head comparison benchmarks (`python3 bench/compare.py`).
+
+## Cloning & Installing Dependencies
+
+1. Clone the repository:
+
+   ```sh
+   git clone https://github.com/mjackson/jam.git
+   cd jam
+   ```
+
+2. Install the pinned Blood toolchain declared in `workspace.blood` (currently `0.0.22`):
+
+   ```sh
+   BLOOD_VERSION="$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood)"
+   curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+   export PATH="$HOME/.blood/bin:$PATH"
+   blood --version
+   ```
+
+3. Fetch Blood package dependencies:
+
+   ```sh
+   blood pkg fetch
+   ```
+
+4. Fetch the pinned Web Platform Tests (WPT) fixtures (also fetched automatically by `make test` and `make wpt`):
+
+   ```sh
+   make wpt-fixtures
+   ```
+
+## Building & Preflight
+
+```sh
+make build        # runs check-c and check-web-opcodes, then builds ./jam
+make preflight    # builds ./jam and runs ./jam preflight
+make clean        # removes ./jam, .cache/jam-wpt, and .cache/jam-ts-conformance
+```
+
+`./jam preflight` verifies Clang/LLVM, QuickJS-NG, the Tier-2 arena, the platform sandbox posture (`linux-full` vs `macos-process-only`), the `seccomp-bpf` self-test, and the TypeScript frontend.
+
+## Repository Layout
+
+The Blood workspace (`workspace.blood`) contains seven members:
+
+| Path | Package | Purpose |
+| --- | --- | --- |
+| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, JSON/Buffer, opaque handles). |
+| `packages/ts` | `jam_ts` | Native Blood TypeScript/JavaScript lexer, parser, and binder. |
+| `packages/compiler` | `jam_compiler` | Bundler, static analysis, IR lowering, LLVM IR emitter, and ELF64/Mach-O artifact verifier. |
+| `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
+| `packages/cli` | `jam` | Public CLI entrypoint (`packages/cli/src/main.blood`). |
+| `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
+| `tools/ts_conformance` | `jam_ts_conformance` | Internal upstream TypeScript conformance CLI and harness (`tools/ts_conformance/harness/`). |
+
+## Checks, Tests & Sanitizers
+
+All changes must pass the mechanical verification gates before landing:
+
+```sh
+make check        # check-c (allowlist, unsafe APIs, clang -Werror, nm -u, clang --analyze) + check-web-opcodes + blood check
+make lint         # check-c + check-web-opcodes + blood lint (0 findings)
+make test         # check + blood lint + blood test
+make test-san     # check + blood test --asan and --ubsan
+```
+
+- `scripts/check_c.sh` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
+- `scripts/check_web_opcodes.py` keeps Web API opcodes in sync across Blood and C.
+- `make test-san` is required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
+
+## Conformance Suites
+
+### Web Platform Tests (WPT)
+
+`make wpt-fixtures` clones a minimal sparse checkout of upstream WPT at the pinned commit into `.cache/wpt`.
+
+```sh
+make wpt                           # run WPT suites listed in tools/wpt/manifest.json
+make wpt WPT_ARGS="--filter url"   # pass arguments through to .cache/jam-wpt
+make wpt-report                    # print a Markdown coverage summary
+```
+
+### Upstream TypeScript 7.1.2 Conformance
+
+Requires Node.js and Go. Running these targets caches a bare clone of `microsoft/TypeScript` (`v7.1.2`) and compiled reference binaries under `.cache/`.
+
+```sh
+make ts-upstream    # runs ts-scanner, ts-corpus, and ts-transpile
+make ts-scanner     # scanner conformance tests
+make ts-corpus      # syntax/binder corpus tests
+make ts-transpile   # transpilation tests
+```
+
+## Benchmarks
+
+Built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000` requests, `32` concurrency, `100` workers):
+
+```sh
+./jam bench
+./jam bench 200 8 3   # quick smoke run
+```
+
+Head-to-head comparison against Bun (`--compile --aot`) and QuickJS-NG (using `bench/hello.ts`, `bench/compute.ts`, and `bench/qjs_bench.c`):
+
+```sh
+python3 bench/compare.py
+```
+
+## Engineering Guardrails & Git Workflow
+
+See [AGENTS.md](AGENTS.md) for the full set of engineering rules. Highlights:
+
+- **Blood-first language boundary:** Parsers, verifiers, protocol codecs, multiplexers, schedulers, HTTP proxy, compiler, and Web Standards must be written in Blood. First-party C in `packages/runtime/c/` is strictly limited to thin, stateless syscall, QuickJS-NG marshaling, and `aot_abi` glue listed in `scripts/check_c.sh`.
+- **Test organization:** Place tests in sibling `*_tests.blood` files next to the module under test, and verify stateful protocols with `pkg/verify`. Never name tests after ephemeral milestones.
+- **Git worktrees:** Keep `main` synced with `origin/main` and do all work in a dedicated worktree and branch:
+
+  ```sh
+  git worktree add ../jam-<topic> -b <topic> origin/main
+  ```
+
+  Once checks pass, rebase/fast-forward onto `main`, push to `origin/main`, and remove the worktree with `git worktree remove ../jam-<topic>`.
+- **Internal developer tools:** Keep internal dev and conformance CLIs under `tools/` rather than exposing them on the public `jam` CLI.
+
+## Further Reading
+
+- [Architecture Design](docs/architecture.md) — Full system architecture, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC, and host networking engine.
+- [Roadmap](ROADMAP.md) — Planned milestones, shared invariants, and acceptance criteria.
+- [Engineering Guardrails](AGENTS.md) — Language boundary policy, mechanical gates, and workflow requirements.

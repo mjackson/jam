@@ -1,41 +1,205 @@
 # jam
 
-An ahead-of-time (AOT) compiled, ultra-dense TypeScript/JavaScript Workers runtime for untrusted code—built in Blood with a native TypeScript frontend (`packages/ts`), direct LLVM IR emission, QuickJS-NG, and zygote-forked process sandboxes.
+An ahead-of-time (AOT) compiled, ultra-dense TypeScript and JavaScript Workers runtime for untrusted code. `jam` compiles standard `fetch` workers into tiny native shared libraries (`.dylib` on macOS, `.so` on Linux) via LLVM IR—falling back seamlessly to precompiled QuickJS-NG bytecode for dynamic JavaScript—and runs them inside zygote-forked process sandboxes.
 
-## Documentation
+## Highlights
 
-- [Architecture Design](docs/architecture.md) — Complete system architecture, built-in TypeScript frontend (`packages/ts`), LLVM IR AOT lowering, 3-tier memory model, zygote/seccomp isolation, IPC protocol, and key risks.
-- [Implementation Roadmap](ROADMAP.md) — Remaining milestones (4C–6), shared invariants, and concrete acceptance checks for completing the runtime.
+- **Tiny native artifacts:** Pure-AOT workers compile to ~34 KB shared libraries with no per-worker runtime overhead.
+- **Sub-millisecond cold starts:** ~0.44 ms steady-state cold start from a pre-warmed copy-on-write zygote.
+- **High worker density:** ~880 KB physical footprint (~24 KB live heap) per worker on Apple Silicon macOS.
+- **Unified AOT + hybrid pipeline:** Typed single-file workers lower straight to native LLVM machine code (`mode=aot`); multi-file ESM/CJS/JSON projects and dynamic JavaScript bundle automatically into a `hybrid` artifact (`mode=hybrid`) with precompiled QuickJS-NG bytecode.
+- **Sandboxed by default:** Static ELF64/Mach-O binary verification (`jam verify`), CPU-time and wall-time preemption, and Linux namespaces + `seccomp-bpf` isolation (with `setrlimit` parity on macOS).
 
-## Quickstart
+## Usage Examples
 
-```sh
-make check         # check-c (allowlist, -Werror, nm -u, clang --analyze) + check-web-opcodes + blood check
-make test          # check + blood lint (0 findings) + blood test
-make test-san      # blood test --asan and --ubsan
-make wpt           # run WPT Web Standards suite via tools/wpt (.cache/jam-wpt)
-make ts-upstream   # run upstream TypeScript 7.1.2 scanner, syntax/binder corpus, and transpile suites via tools/ts_conformance (tools/ts_conformance/harness/)
-make build         # builds ./jam
-./jam preflight    # verifies clang/LLVM, QuickJS-NG, Tier-2 arena, and built-in TS frontend
-./jam build bench/compute.ts -o /tmp/compute.dylib --emit-ll
-./jam verify /tmp/compute.dylib
-./jam analyze bench/compute.ts
-./jam serve /tmp/compute.dylib --port 8787
-./jam bench        # runs cold-start, density (100 workers), and 10k-req IPC benchmarks
-python3 bench/compare.py   # head-to-head vs Bun 1.5.0 (--compile --aot) & QuickJS-NG
+On Linux, replace `.dylib` with `.so` in the output paths below.
+
+### 1. Pure-AOT TypeScript Worker
+
+Typed single-file workers with `async`/`await` computation and route branching compile directly to native machine code (`mode=aot`).
+
+```ts
+// worker.ts
+async function sumTo(n: number): Promise<number> {
+  let total = 0;
+  let i = 1;
+  while (i <= n) {
+    total += i;
+    i += 1;
+  }
+  return total;
+}
+
+export default {
+  async fetch(req: Request): Promise<Response> {
+    if (req.url === "/health") {
+      return new Response("ok", { status: 200 });
+    }
+    const total = await sumTo(1000);
+    return new Response("{\"url\":\"" + req.url + "\",\"sum\":" + total + "}");
+  },
+};
 ```
 
-## Status
+Build and run the worker (pass `--emit-ll` to `jam build` to keep the generated LLVM IR alongside the binary):
 
-**Milestone 4B Complete (Blood-First Runtime, Concurrent Streaming IPC & WPT-Verified Web Standards) → Milestone 4C Next:**
-- **Blood-first workspace & mechanical C guardrails (`AGENTS.md`, `scripts/check_c.sh`):** All untrusted parsers, binary verifiers, IPC multiplexers, worker event loops, HTTP/1.1 host proxy, bundler, analyzer, IR/LLVM compiler, TypeScript frontend, and Web Standards live in memory-safe Blood across five layered workspace packages (`packages/ts`, `packages/web`, `packages/compiler`, `packages/runtime`, `packages/cli`). First-party C (`packages/runtime/c/`) is strictly restricted to an allowlisted syscall/QuickJS/C-ABI shim set gated by `-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, `nm -u` unsafe-symbol audit, and `clang --analyze` (0 findings).
-- **Concurrent streaming IPC & non-blocking HTTP/1.1 host proxy (`packages/runtime/src/ipc/`, `packages/runtime/src/host/http_host.blood`):** Single non-blocking `poll(2)` loops on both host and worker multiplex concurrent `stream_id`s with `WINDOW_UPDATE` credit backpressure, faithful `Content-Type` forwarding, strict RFC 9112 smuggling rejection, and `pkg/verify` formally verified state machines (`WorkerStreamSm`, `HttpConnSm`).
-- **Native Blood WinterCG Web Standards (`packages/web/src/web_*.blood`, `packages/runtime/src/web/web_{bridge,js,native}.blood`, plus `tools/wpt/manifest.json`):** Standalone native Blood implementations of WHATWG `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `JSON`, `FormData`, `DOMException`, and Node `Buffer` exposed via a stack-fast-path `JamHostApi` bridge (for pure-AOT workers) and zero-JS per-global lazy native QuickJS-NG bindings, verified against upstream WPT suites (`make wpt`).
-- **Unified AOT + Hybrid compiler, bundler & fixpoint analysis (`packages/compiler/`, `packages/runtime/src/build/build.blood`):** `jam build` compiles single-file pure-AOT workers (`JAM_WORKER_FLAG_PURE_AOT`, **24 KB** live heap / **880 KB** macOS footprint) and multi-file/hybrid ESM/CJS/JSON workers (precompiled QuickJS `.qbc` bytecode + dual-entry `jam_qjs_*` thunks) through one unified pipeline with AST-span defines/DCE, symbol-ID escape analysis wired into IR lowering, tagged `async`/`await` resume (`Void`/`F64`/`I1`/`I32`/`Str`/`JamVal`), compile-time `_Static_assert` C↔LLVM ABI locks, and `.jam_frames` merged TS stack traces.
-- **Hardened sandbox, preemption & static artifact verifier (`packages/compiler/src/security/artifact_verify.blood`, `packages/runtime/src/security/build_guard.blood`, `packages/runtime/c/sandbox_*.c`, `packages/runtime/c/seccomp_bpf.c`):** Linux namespaces/capabilities/`seccomp-bpf` allowlist (`x86_64` & `aarch64`), macOS `setrlimit` dev parity, CPU-time vs. wall-time split preemption with atomic LLVM loop-backedge polls + host watchdog `SIGKILL`, and Blood-native ELF64/Mach-O 64-bit static artifact verification.
-- All unit, property, `pkg/verify` formal verification, WPT, and adversarial security tests pass with `0` lint findings and zero errors under `--asan` and `--ubsan`.
+```sh
+jam build worker.ts -o worker.dylib
+jam serve worker.dylib --port 8787
+```
 
-### Benchmark Snapshot (Apple Silicon macOS)
+Query both routes:
+
+```sh
+curl http://127.0.0.1:8787/health
+# ok
+
+curl http://127.0.0.1:8787/
+# {"url":"/","sum":500500}
+```
+
+### 2. Web Standards Routing & JSON API
+
+Built-in Web APIs like `URL`, `URLSearchParams`, `btoa`, `TextEncoder`, and `JSON` let you handle query parameters, request bodies, status codes, and response headers with zero external dependencies.
+
+```ts
+// api.ts
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url, "http://localhost");
+
+    if (url.pathname === "/greet") {
+      const name = url.searchParams.get("name") ?? "world";
+      const body = JSON.stringify({
+        greeting: `Hello, ${name}!`,
+        encoded: btoa(name),
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/echo") {
+      const bytes = new TextEncoder().encode(req.body);
+      return new Response(
+        JSON.stringify({ bytes: bytes.byteLength, body: req.body }),
+        { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+      );
+    }
+
+    return new Response("Not Found", {
+      status: 404,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  },
+};
+```
+
+Build, serve, and test each route:
+
+```sh
+jam build api.ts -o api.dylib
+jam serve api.dylib --port 8787
+```
+
+```sh
+curl "http://127.0.0.1:8787/greet?name=Ada"
+# {"greeting":"Hello, Ada!","encoded":"QWRh"}
+
+curl -X POST -d "hello jam" http://127.0.0.1:8787/echo
+# {"bytes":9,"body":"hello jam"}
+
+curl -i http://127.0.0.1:8787/missing
+# HTTP/1.1 404 Not Found
+# ...
+# Not Found
+```
+
+### 3. Multi-File Bundle, Static Analysis & Verification
+
+`jam build` automatically bundles ESM TypeScript modules and JSON imports into a single verified artifact. You can inspect the bundle and analysis results with `jam analyze`, and verify compiled binaries (or audit `package.json` for risky lifecycle scripts) with `jam verify`.
+
+```json
+// config.json
+{ "service": "pricing", "taxRate": 0.08 }
+```
+
+```ts
+// math.ts
+export function withTax(amount: number, rate: number): number {
+  return Math.round(amount * (1 + rate) * 100) / 100;
+}
+```
+
+```ts
+// index.ts
+import config from "./config.json";
+import { withTax } from "./math";
+
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url, "http://localhost");
+    const amount = Number(url.searchParams.get("amount") ?? "0");
+    const total = withTax(amount, config.taxRate);
+    return new Response(
+      JSON.stringify({ service: config.service, amount, total }),
+      { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+    );
+  },
+};
+```
+
+Build, inspect, verify, and serve:
+
+```sh
+jam build index.ts -o pricing.dylib
+jam analyze index.ts
+jam verify pricing.dylib
+jam serve pricing.dylib --port 8787
+```
+
+```sh
+curl "http://127.0.0.1:8787/quote?amount=25"
+# {"service":"pricing","amount":25,"total":27}
+```
+
+You can also audit a project manifest for unsafe lifecycle scripts before bundling:
+
+```sh
+jam verify package.json
+```
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `jam build <worker.ts\|worker.js> [-o <out.dylib\|.so>] [--emit-ll]` | Compile (and bundle if multi-file) a worker into a verified native artifact. Optionally keep generated LLVM IR with `--emit-ll`. |
+| `jam serve <worker.dylib\|.so> [--port 8787] [--max-requests 0]` | Spawn a sandboxed worker from a zygote and serve it over HTTP/1.1 (`--max-requests 0` runs indefinitely). |
+| `jam verify <worker.dylib\|.so\|package.json>` | Run static ELF64/Mach-O verification on a compiled worker artifact, or audit `package.json` for risky lifecycle scripts. |
+| `jam analyze <worker.ts>` | Print module count and static analysis summary (shapes, devirtualization targets, captures, escapes, frames). |
+| `jam preflight` | Check the local toolchain (Clang/LLVM, QuickJS-NG, arena, sandbox posture, `seccomp-bpf` self-test, TypeScript frontend). |
+| `jam bench [reqs] [conc] [density]` | Run built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000 32 100`). |
+| `jam --version` / `-v` | Print the `jam` version. |
+
+## Supported Web APIs
+
+`jam` currently provides built-in native implementations of:
+
+- `URL`, `URLSearchParams`
+- `TextEncoder`, `TextDecoder`
+- `atob`, `btoa`
+- `JSON`
+- `FormData`
+- `DOMException`
+- `Buffer`
+- `Response` (minimal shim)
+
+See the [Roadmap](ROADMAP.md) for upcoming WebCrypto, Events/Abort/Timers, Streams, and full Fetch (`Headers`, `Request`, `Response`, outbound `fetch()`).
+
+## Benchmarks
+
+Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#benchmarks) to reproduce):
 
 | Metric | **jam** (AOT LLVM IR + Clean Re-exec Zygote) | **Bun 1.5.0** (`--compile --aot`) | **QuickJS-NG** (Interpreted) |
 |---|---:|---:|---:|
@@ -45,3 +209,9 @@ python3 bench/compare.py   # head-to-head vs Bun 1.5.0 (--compile --aot) & Quick
 | Hello throughput (multiplexed IPC) | **348,310 req/s** | — | — |
 | Compute throughput (`computeSum(1000)` + JSON) | **276,533 req/s** (multiplexed IPC) | — | 66,346 req/s (in-proc) |
 | HTTP/1.1 keep-alive (single Python client) | **9,449 req/s** (sandboxed + `poll(2)` IPC) | 11,353 req/s (in-proc) | — |
+
+## Documentation & Contributing
+
+- [Development Guide](DEVELOPMENT.md) — Building `jam` from source, installing dependencies, running tests, conformance suites, benchmarks, and contributing.
+- [Architecture Design](docs/architecture.md) — System architecture, TypeScript frontend, LLVM IR lowering, memory model, zygote/seccomp isolation, IPC protocol, and host networking engine.
+- [Roadmap](ROADMAP.md) — Upcoming milestones, shared invariants, and acceptance criteria.
