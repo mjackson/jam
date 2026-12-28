@@ -1,6 +1,11 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
+ifeq ($(shell uname -s),Darwin)
+export BLOOD_CC := $(CURDIR)/scripts/blood-cc-macos.sh
+export BLOOD_LD := $(CURDIR)/scripts/blood-ld-macos.sh
+endif
+
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_ts_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_ts_conformance
 

@@ -15,35 +15,16 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    (`JamHostApi`) and thin, declarative QuickJS-NG C bindings
    (`JSCFunctionListEntry` tables in `.rodata` under `packages/runtime/c/`)—no
    fine-grained FFI ping-pong trampolines or duplicate binary wire bridges.
-2. **Opaque handles:** When Milestones 1–4 introduce native per-request
-   resources (`CryptoKey`, timers, `AbortSignal`, streams,
-   `Headers`/`Request`/`Response`, outbound `fetch`), expose them via opaque
-   generational IDs—never raw pointers exposed to JS—and tear them down
-   deterministically on stream close.
+2. **Opaque handles:** When Milestones 1–3 introduce native per-request
+   resources (timers, `AbortSignal`, streams, `Headers`/`Request`/`Response`,
+   outbound `fetch`), expose them via opaque generational IDs—never raw
+   pointers exposed to JS—and tear them down deterministically on stream close.
 3. **Zero ambient authority:** Workers have zero direct OS/net/FS syscalls; all
    external I/O flows exclusively through framed host↔worker IPC.
 
 ---
 
-## Milestone 1 — WebCrypto (`crypto` & `SubtleCrypto`)
-
-- [ ] Native Blood WebCrypto core (`packages/web`) backed by BoringSSL/OpenSSL
-  via a minimal stateless shim in `packages/runtime/c/`:
-  - `crypto.getRandomValues` and `crypto.randomUUID` (via `JamHostApi.fill_random`).
-  - `crypto.subtle`: `digest`, `sign`/`verify`, `encrypt`/`decrypt`,
-    `generateKey`, `importKey`/`exportKey` (raw/JWK/SPKI/PKCS8), and
-    `deriveBits`/`deriveKey` for SHA-256/384/512, HMAC, AES-GCM/CBC/CTR,
-    RSA-PSS/RSASSA-PKCS1-v1_5/RSA-OAEP, ECDSA/ECDH (P-256/P-384), HKDF, and
-    PBKDF2 (`CryptoKey` stored in `WebHandleTable`).
-- [ ] Pure-AOT (`JamHostApi`) and lazy QuickJS-NG `globalThis.crypto` bindings.
-
-**Acceptance:** Passes WPT `WebCryptoAPI/` suites (registered in
-`tools/wpt/manifest.json`) in standalone Blood and inside `jam` (pure-AOT +
-hybrid), clean under `--asan`/`--ubsan`.
-
----
-
-## Milestone 2 — Events, Abort, Timers, `console` & `structuredClone`
+## Milestone 1 — Events, Abort, Timers, `console` & `structuredClone`
 
 - [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
   `timeout`, `any`), `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`,
@@ -64,7 +45,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 3 — WHATWG Streams & Encoding Streams
+## Milestone 2 — WHATWG Streams & Encoding Streams
 
 - [ ] Native Blood zero-copy byte-stream ring buffer & backpressure queue
   (backed by `WebHandleTable`), integrated with IPC `WINDOW_UPDATE` streaming
@@ -80,7 +61,7 @@ large-body backpressure tests.
 
 ---
 
-## Milestone 4 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
+## Milestone 3 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
@@ -103,7 +84,7 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
 
 ---
 
-## Milestone 5 — Multi-Tenant Supervisor, Host Networking & Hardening
+## Milestone 4 — Multi-Tenant Supervisor, Host Networking & Hardening
 
 - [ ] **Multi-tenant router & worker pool supervisor (`packages/runtime/src/host/`):**
   - Upgrade the host proxy to the Blood-owned `kqueue`/`epoll` + shared
@@ -133,7 +114,7 @@ clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 5 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -161,7 +142,7 @@ exceeds 3,000 workers/GiB; 24-hour soak holds flat RSS with zero leaks.
 
 ---
 
-## Milestone 7 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 6 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out

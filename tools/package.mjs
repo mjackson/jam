@@ -18,6 +18,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
@@ -354,11 +355,88 @@ async function main() {
       })
     }
 
+    const buildEnv = { ...process.env }
+    if (process.platform === 'darwin') {
+      let opensslPrefix = ''
+      try {
+        opensslPrefix = execFileSync('brew', ['--prefix', 'openssl@3'], { encoding: 'utf8' }).trim()
+      } catch {
+        // Fallback to standard Homebrew prefixes.
+      }
+      if (!opensslPrefix || !existsSync(join(opensslPrefix, 'lib', 'libcrypto.a'))) {
+        for (const cand of ['/opt/homebrew/opt/openssl@3', '/usr/local/opt/openssl@3']) {
+          if (existsSync(join(cand, 'lib', 'libcrypto.a'))) {
+            opensslPrefix = cand
+            break
+          }
+        }
+      }
+      assert.ok(
+        opensslPrefix && existsSync(join(opensslPrefix, 'lib', 'libcrypto.a')),
+        'Could not locate OpenSSL 3 static libcrypto.a on macOS. Install via `brew install openssl@3`.',
+      )
+      const staticLibDir = join(temp, 'openssl-static-lib')
+      mkdirSync(staticLibDir, { recursive: true })
+      symlinkSync(join(opensslPrefix, 'lib', 'libcrypto.a'), join(staticLibDir, 'libcrypto.a'))
+      const incDir = join(opensslPrefix, 'include')
+      const ccWrap = join(temp, 'blood-cc-static.sh')
+      const ldWrap = join(temp, 'blood-ld-static.sh')
+      const q = (s) => `'${s.replaceAll("'", "'\\''")}'`
+      writeFileSync(
+        ccWrap,
+        [
+          '#!/usr/bin/env bash',
+          'set -euo pipefail',
+          'REAL_CLANG="/usr/bin/clang"',
+          'if [ ! -x "$REAL_CLANG" ]; then REAL_CLANG="$(command -v clang)"; fi',
+          'HAS_C=0; HAS_LC=0',
+          'for a in "$@"; do',
+          '  if [ "$a" = "-c" ]; then HAS_C=1; elif [ "$a" = "-lcrypto" ]; then HAS_LC=1; fi',
+          'done',
+          'EXTRA=()',
+          `if [ "$HAS_C" = "1" ]; then EXTRA+=("-isystem" ${q(incDir)}); fi`,
+          `if [ "$HAS_LC" = "1" ]; then EXTRA+=("-L"${q(staticLibDir)}); fi`,
+          'if [ "${#EXTRA[@]}" -gt 0 ]; then exec "$REAL_CLANG" "${EXTRA[@]}" "$@"; fi',
+          'exec "$REAL_CLANG" "$@"',
+          '',
+        ].join('\n'),
+      )
+      writeFileSync(
+        ldWrap,
+        [
+          '#!/usr/bin/env bash',
+          'set -euo pipefail',
+          'HAS_LC=0',
+          'for a in "$@"; do if [ "$a" = "-lcrypto" ]; then HAS_LC=1; break; fi; done',
+          `if [ "$HAS_LC" = "1" ]; then exec /usr/bin/ld "-L"${q(staticLibDir)} "$@"; fi`,
+          'exec /usr/bin/ld "$@"',
+          '',
+        ].join('\n'),
+      )
+      chmodSync(ccWrap, 0o755)
+      chmodSync(ldWrap, 0o755)
+      delete buildEnv.CPATH
+      delete buildEnv.LIBRARY_PATH
+      buildEnv.BLOOD_CC = ccWrap
+      buildEnv.BLOOD_LD = ldWrap
+    }
+
     execFileSync(
       tool,
       ['build', '--release', '--lto', 'thin', '--opt', '3', 'jam.main', '-o', bin],
-      { ...buildOptions, cwd: buildDir, stdio: 'inherit' },
+      { ...buildOptions, cwd: buildDir, env: buildEnv, stdio: 'inherit' },
     )
+
+    if (process.platform === 'darwin') {
+      const otoolOut = execFileSync('otool', ['-L', bin], { encoding: 'utf8' })
+      for (const line of otoolOut.split('\n').slice(1)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        if (trimmed.includes('/opt/homebrew/') || trimmed.includes('/usr/local/')) {
+          throw new Error(`Packaged macOS binary links non-system library: ${trimmed}`)
+        }
+      }
+    }
 
     put('share/doc/jam/LICENSE', readFileSync('LICENSE'))
     put('share/doc/jam/README.md', readFileSync('README.md'))

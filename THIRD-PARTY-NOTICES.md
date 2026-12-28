@@ -23,6 +23,13 @@
 - **Licenses:** MIT License, plus additional incorporated licenses (including Unicode License V3, Apache-2.0, and BSD notices) documented in Blood's `THIRD-PARTY-NOTICES.md`.
 - **Usage:** `jam` is compiled with the Blood toolchain and links against Blood's runtime and standard library (`std`). Blood's `LICENSE`, `THIRD-PARTY-NOTICES.md`, and `UNICODE-LICENSE.txt` are bundled in `share/doc/jam/blood/` inside every release archive built by `tools/package.mjs`.
 
-## 3. Development and Test Fixtures (Not Distributed)
+## 3. OpenSSL 3
+
+- **Project:** OpenSSL (`libcrypto`)
+- **Source:** https://github.com/openssl/openssl
+- **License:** Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+- **Usage:** Linked dynamically on Linux and statically on macOS release archives to back WebCrypto cryptographic primitives via `packages/runtime/c/crypto_shim.{h,c}`.
+
+## 4. Development and Test Fixtures (Not Distributed)
 
 Upstream Web Platform Tests (WPT) and Microsoft TypeScript 7.1.2 conformance fixtures fetched under `.cache/` are used strictly for development and CI testing. They are not included in release archives or the npm package.

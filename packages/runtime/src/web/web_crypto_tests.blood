@@ -1,0 +1,237 @@
+namespace jam_runtime
+
+priv fn is_uuid_v4(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36 { return false }
+    for i in 0..36u64 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b[i] != 45u8 { return false } // '-'
+        } else {
+            let c = b[i]
+            let is_hex = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+            if !is_hex { return false }
+        }
+    }
+    if b[14] != 52u8 { return false } // version '4'
+    let v = b[19]
+    v == 56u8 || v == 57u8 || v == 97u8 || v == 98u8 // variant '8', '9', 'a', 'b'
+}
+
+test "pure-AOT crypto.randomUUID worker runs without QuickJS fallback" {
+    provide { JamRuntimeApi } {
+        let out_path = get_unique_temp_path("test_aot_crypto_uuid", "jam")
+        let src = "export default {\n  fetch(req: Request): Response {\n    return new Response(crypto.randomUUID(), { status: 200 });\n  }\n};\n"
+        let ir_mod = try { jam_compiler.lower_worker_source("/uuid.ts", src)? } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert false; return },
+        }
+        let ll = jam_compiler.emit_llvm_ir(mut ir_mod)
+        assert(ll.contains("i32 1,\n  ptr @.entry_name")) // JAM_WORKER_FLAG_PURE_AOT == 1
+        assert(!ll.contains("@jam_fallback"))
+
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert(!worker.is_null())
+
+        let r1 = dispatch_worker_request(mut worker, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        let r2 = dispatch_worker_request(mut worker, 2, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        assert(r1.status == 200 && is_uuid_v4(r1.body))
+        assert(r2.status == 200 && is_uuid_v4(r2.body))
+        assert(r1.body != r2.body)
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "hybrid worker executes WebCrypto digest and AES-GCM inside zygote sandbox" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = jam_compiler.vfs_new()
+        let js = "export default {\n"
+        js.push("  async fetch(req) {\n")
+        js.push("    const msg = new TextEncoder().encode('jam-webcrypto');\n")
+        js.push("    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', msg));\n")
+        js.push("    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);\n")
+        js.push("    const iv = crypto.getRandomValues(new Uint8Array(12));\n")
+        js.push("    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, msg);\n")
+        js.push("    const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct));\n")
+        js.push("    const hex = Array.from(digest.slice(0, 4)).map(b => b.toString(16).padStart(2, '0')).join('');\n")
+        js.push("    return new Response(hex + ':' + new TextDecoder().decode(pt), { status: 200 });\n")
+        js.push("  }\n")
+        js.push("};\n")
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let art_path = get_unique_temp_path("test_hybrid_webcrypto", "jam")
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = art_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert(!worker.is_null())
+
+        let r = dispatch_worker_request(mut worker, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        assert(r.status == 200)
+        assert(r.body.ends_with(":jam-webcrypto"))
+        assert(r.body.len() == 22)
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "QuickJS WebCrypto ECDSA P-256/P-384/P-521, lazy loading, tamper resistance, SAB rejection, and GC cleanup" {
+    provide { QjsRuntime } {
+        let rt = QjsRuntime.runtime_new(64 * 1024 * 1024)
+        assert(!rt.is_null())
+        let ctx = QjsRuntime.context_new(rt)
+        assert(!ctx.is_null())
+
+        // 1. Lazy loading: crypto is an accessor until accessed; constructors cannot be invoked with `new`.
+        let lazy_js = "(() => {\n"
+        lazy_js.push("  const desc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');\n")
+        lazy_js.push("  if (!desc || typeof desc.get !== 'function') return 'not-lazy';\n")
+        lazy_js.push("  const c1 = globalThis.crypto;\n")
+        lazy_js.push("  const desc2 = Object.getOwnPropertyDescriptor(globalThis, 'crypto');\n")
+        lazy_js.push("  if (!desc2 || desc2.value !== c1) return 'not-memoized';\n")
+        lazy_js.push("  for (const name of ['Crypto', 'SubtleCrypto', 'CryptoKey']) {\n")
+        lazy_js.push("    try { new globalThis[name](); return 'allowed-' + name; } catch (e) { if (!(e instanceof TypeError)) return 'bad-err-' + name; }\n")
+        lazy_js.push("  }\n")
+        lazy_js.push("  if (c1.subtle !== c1.subtle) return 'subtle-not-cached';\n")
+        lazy_js.push("  return 'ok';\n")
+        lazy_js.push("})()")
+        let lb: [u8] = lazy_js
+        let out: [u8; 64] = [0u8; 64]
+        let olen: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+        assert(QjsRuntime.eval_utf8(ctx, lb, mut out, mut olen) == 0)
+        assert(olen[0].to_u64() == 2 && out[0] == 111u8 && out[1] == 107u8) // "ok"
+
+        // 2. ECDSA P-256/P-384/P-521 sign/verify + tampered signature rejection + cached slots + SAB rejection + GC churn.
+        let async_js = "globalThis.__wcOut = 'PENDING';\n"
+        async_js.push("(async () => {\n")
+        async_js.push("  const msg = new TextEncoder().encode('ecdsa-roundtrip-payload');\n")
+        async_js.push("  for (const curve of ['P-256', 'P-384', 'P-521']) {\n")
+        async_js.push("    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: curve }, true, ['sign', 'verify']);\n")
+        async_js.push("    if (kp.privateKey.algorithm !== kp.privateKey.algorithm) throw new Error('alg slot not cached');\n")
+        async_js.push("    if (kp.privateKey.usages !== kp.privateKey.usages) throw new Error('usages slot not cached');\n")
+        async_js.push("    for (const hash of ['SHA-256', 'SHA-384', 'SHA-512']) {\n")
+        async_js.push("      const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash }, kp.privateKey, msg));\n")
+        async_js.push("      const ok = await crypto.subtle.verify({ name: 'ECDSA', hash }, kp.publicKey, sig, msg);\n")
+        async_js.push("      if (!ok) throw new Error('valid sig failed ' + curve + '/' + hash);\n")
+        async_js.push("      sig[sig.length - 1] ^= 0x01;\n")
+        async_js.push("      const bad = await crypto.subtle.verify({ name: 'ECDSA', hash }, kp.publicKey, sig, msg);\n")
+        async_js.push("      if (bad) throw new Error('tampered sig accepted ' + curve + '/' + hash);\n")
+        async_js.push("    }\n")
+        async_js.push("    const jwk = await crypto.subtle.exportKey('jwk', kp.privateKey);\n")
+        async_js.push("    const reimp = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: curve }, false, ['sign']);\n")
+        async_js.push("    if (reimp.extractable) throw new Error('extractable mismatch');\n")
+        async_js.push("  }\n")
+        async_js.push("  // SharedArrayBuffer rejection on SubtleCrypto.\n")
+        async_js.push("  if (typeof SharedArrayBuffer === 'function') {\n")
+        async_js.push("    const sab = new SharedArrayBuffer(16);\n")
+        async_js.push("    let rejected = false;\n")
+        async_js.push("    try { await crypto.subtle.digest('SHA-256', sab); } catch (e) { rejected = e instanceof TypeError; }\n")
+        async_js.push("    if (!rejected) throw new Error('SAB digest was not rejected with TypeError');\n")
+        async_js.push("  }\n")
+        async_js.push("  // Tamper DataView.prototype getters and verify digest still reads real bounds.\n")
+        async_js.push("  const savedOff = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset');\n")
+        async_js.push("  Object.defineProperty(DataView.prototype, 'byteOffset', { get() { return 99999; }, configurable: true });\n")
+        async_js.push("  const dv = new DataView(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2);\n")
+        async_js.push("  const d1 = new Uint8Array(await crypto.subtle.digest('SHA-256', dv));\n")
+        async_js.push("  const d2 = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([2, 3])));\n")
+        async_js.push("  Object.defineProperty(DataView.prototype, 'byteOffset', savedOff);\n")
+        async_js.push("  if (d1.length !== d2.length || d1[0] !== d2[0] || d1[31] !== d2[31]) throw new Error('DataView tamper bypassed');\n")
+        async_js.push("  // Key churn to exercise generational store alloc/cleanse/GC teardown.\n")
+        async_js.push("  for (let i = 0; i < 64; i++) {\n")
+        async_js.push("    await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);\n")
+        async_js.push("  }\n")
+        async_js.push("  // Audit regressions: re-entrant store realloc inside JS callbacks, ECDH length overflow,\n")
+        async_js.push("  // JWK toJSON ignored, exportKey format check before extractable, QuotaExceededError, OOB DataView.\n")
+        async_js.push("  const raw16 = new Uint8Array(16);\n")
+        async_js.push("  const aesKey = await crypto.subtle.importKey('raw', raw16, 'AES-GCM', false, ['encrypt', 'decrypt']);\n")
+        async_js.push("  const growStore = () => {\n")
+        async_js.push("    for (let i = 0; i < 48; i++) {\n")
+        async_js.push("      crypto.subtle.importKey('raw', raw16, 'AES-GCM', false, ['encrypt']);\n")
+        async_js.push("    }\n")
+        async_js.push("  };\n")
+        async_js.push("  const ctRe = await crypto.subtle.encrypt({ name: 'AES-GCM', get iv() { growStore(); return new Uint8Array(12); } }, aesKey, raw16);\n")
+        async_js.push("  if (ctRe.byteLength !== 32) throw new Error('re-entrant AES-GCM encrypt failed');\n")
+        async_js.push("  const ecdsaKp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);\n")
+        async_js.push("  const sigRe = await crypto.subtle.sign({ name: 'ECDSA', get hash() { growStore(); return 'SHA-256'; } }, ecdsaKp.privateKey, raw16);\n")
+        async_js.push("  if (sigRe.byteLength !== 64) throw new Error('re-entrant ECDSA sign failed');\n")
+        async_js.push("  const ecdhKp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);\n")
+        async_js.push("  const bitsRe = await crypto.subtle.deriveBits({ name: 'ECDH', get public() { growStore(); return ecdhKp.publicKey; } }, ecdhKp.privateKey, 128);\n")
+        async_js.push("  if (bitsRe.byteLength !== 16) throw new Error('re-entrant ECDH deriveBits failed');\n")
+        async_js.push("  let ecdhOverflow = false;\n")
+        async_js.push("  try { await crypto.subtle.deriveBits({ name: 'ECDH', public: ecdhKp.publicKey }, ecdhKp.privateKey, 0xFFFFFFFF); } catch (e) { ecdhOverflow = e.name === 'OperationError'; }\n")
+        async_js.push("  if (!ecdhOverflow) throw new Error('ECDH 0xFFFFFFFF length was not rejected with OperationError');\n")
+        async_js.push("  const rsaKp = await crypto.subtle.generateKey({ name: 'RSA-PSS', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, false, ['sign', 'verify']);\n")
+        async_js.push("  const pssRe = await crypto.subtle.sign({ name: 'RSA-PSS', get saltLength() { growStore(); return 16; } }, rsaKp.privateKey, raw16);\n")
+        async_js.push("  if (pssRe.byteLength !== 128) throw new Error('re-entrant RSA-PSS sign failed');\n")
+        async_js.push("  let fmtRe = '';\n")
+        async_js.push("  try { await crypto.subtle.exportKey({ toString() { growStore(); return 'raw'; } }, rsaKp.privateKey); } catch (e) { fmtRe = e.name; }\n")
+        async_js.push("  if (fmtRe !== 'NotSupportedError') throw new Error('exportKey format check did not run before extractable: ' + fmtRe);\n")
+        async_js.push("  const jwkWithToJson = { kty: 'oct', k: 'AAAAAAAAAAAAAAAAAAAAAA', toJSON() { return { kty: 'oct', k: 'INVALID!!!' }; } };\n")
+        async_js.push("  const jwkImp = await crypto.subtle.importKey('jwk', jwkWithToJson, 'AES-GCM', true, ['encrypt']);\n")
+        async_js.push("  if (jwkImp.type !== 'secret') throw new Error('JWK toJSON was not ignored');\n")
+        async_js.push("  const qe = new QuotaExceededError('over quota', { quota: 10, requested: 20 });\n")
+        async_js.push("  if (qe.quota !== 10 || qe.requested !== 20 || qe.code !== 22 || typeof qe.stack !== 'string') throw new Error('QuotaExceededError properties invalid');\n")
+        async_js.push("  let qeType = false, qeRange1 = false, qeRange2 = false;\n")
+        async_js.push("  try { new QuotaExceededError('x', { quota: NaN }); } catch (e) { qeType = e instanceof TypeError; }\n")
+        async_js.push("  try { new QuotaExceededError('x', { quota: -1 }); } catch (e) { qeRange1 = e instanceof RangeError; }\n")
+        async_js.push("  try { new QuotaExceededError('x', { quota: 10, requested: 5 }); } catch (e) { qeRange2 = e instanceof RangeError; }\n")
+        async_js.push("  if (!qeType || !qeRange1 || !qeRange2) throw new Error('QuotaExceededError option validation failed');\n")
+        async_js.push("  if (typeof ArrayBuffer.prototype.resize === 'function') {\n")
+        async_js.push("    const rab = new ArrayBuffer(16, { maxByteLength: 32 });\n")
+        async_js.push("    const rdv = new DataView(rab, 8, 8);\n")
+        async_js.push("    const rta = new Uint8Array(rab, 8, 8);\n")
+        async_js.push("    rab.resize(4);\n")
+        async_js.push("    let oobDvErr = false, oobTaErr = false;\n")
+        async_js.push("    try { await crypto.subtle.digest('SHA-256', rdv); } catch (e) { oobDvErr = e instanceof TypeError; }\n")
+        async_js.push("    try { await crypto.subtle.digest('SHA-256', rta); } catch (e) { oobTaErr = e instanceof TypeError; }\n")
+        async_js.push("    if (!oobDvErr || !oobTaErr) throw new Error('OOB DataView/TypedArray did not reject with TypeError');\n")
+        async_js.push("  }\n")
+        async_js.push("  globalThis.__wcOut = 'OK';\n")
+        async_js.push("})().catch(e => { globalThis.__wcOut = 'ERR:' + String(e); });\n")
+        async_js.push("'started'")
+        let ab: [u8] = async_js
+        assert(QjsRuntime.eval_utf8(ctx, ab, mut out, mut olen) == 0)
+        assert(QjsRuntime.pump_pending_jobs(ctx, .None) == 0)
+        let rb: [u8] = "globalThis.__wcOut"
+        let res_buf: [u8; 256] = [0u8; 256]
+        let rlen: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+        assert(QjsRuntime.eval_utf8(ctx, rb, mut res_buf, mut rlen) == 0)
+        assert(rlen[0].to_u64() == 2 && res_buf[0] == 79u8 && res_buf[1] == 75u8) // "OK"
+
+        QjsRuntime.context_free(ctx)
+        QjsRuntime.runtime_free(rt)
+    }
+}
+
+test "globalThis.crypto.randomUUID respects local globalThis shadowing" {
+    let ok_src = "export default {\n  fetch(req: Request): Response {\n    return new Response(globalThis.crypto.randomUUID(), { status: 200 });\n  }\n};\n"
+    let ok_mod = try { jam_compiler.lower_worker_source("/ok_global_uuid.ts", ok_src)? } catch {
+        jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert false; return },
+    }
+    let ok_ll = jam_compiler.emit_llvm_ir(mut ok_mod)
+    assert(ok_ll.contains("i32 1,\n  ptr @.entry_name"))
+    assert(!ok_ll.contains("@jam_fallback"))
+
+    let sh_src = "export default {\n  fetch(globalThis: Request): Response {\n    return new Response(globalThis.crypto.randomUUID(), { status: 200 });\n  }\n};\n"
+    let sh_lowered = try { jam_compiler.lower_worker_source("/shadow_global_uuid.ts", sh_src)? } catch {
+        jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { return },
+    }
+    let sh_ll = jam_compiler.emit_llvm_ir(mut sh_lowered)
+    assert(!sh_ll.contains("i32 1,\n  ptr @.entry_name"))
+}

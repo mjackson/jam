@@ -69,15 +69,16 @@ See [examples/](examples/) for more runnable apps, including [`hello`](examples/
 
 `jam` currently provides built-in native implementations of:
 
+- `crypto`, `Crypto`, `SubtleCrypto`, `CryptoKey` (WebCrypto: `getRandomValues`, `randomUUID` including pure-AOT, `digest`, `sign`/`verify`, `encrypt`/`decrypt`, `generateKey`, `importKey`/`exportKey`, `deriveBits`/`deriveKey`, `wrapKey`/`unwrapKey` for SHA-1/256/384/512, HMAC, AES-GCM/CBC/CTR/KW, RSA-PSS, RSASSA-PKCS1-v1_5, RSA-OAEP, ECDSA/ECDH P-256/P-384/P-521, HKDF, PBKDF2)
 - `URL`, `URLSearchParams`
 - `TextEncoder`, `TextDecoder`
 - `atob`, `btoa`
 - `FormData`
-- `DOMException`
+- `DOMException`, `QuotaExceededError`
 - `Buffer`
 - `Response` (minimal shim)
 
-QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers. See the [Roadmap](ROADMAP.md) for upcoming WebCrypto, Events/Abort/Timers, Streams, and full Fetch (`Headers`, `Request`, `Response`, outbound `fetch()`).
+QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers. See the [Roadmap](ROADMAP.md) for upcoming Events/Abort/Timers, Streams, and full Fetch (`Headers`, `Request`, `Response`, outbound `fetch()`).
 
 ## Benchmarks
 

@@ -1,4 +1,6 @@
 #include "web_qjs.h"
+#include "web_crypto_qjs.h"
+#include "crypto_shim.h"
 #include "qjs_adapter.h"
 
 #include <limits.h>
@@ -49,6 +51,7 @@
 /* Per-global lazy slots. */
 enum {
     GID_DOM_EXCEPTION = 0,
+    GID_QUOTA_EXCEEDED_ERROR,
     GID_ATOB,
     GID_BTOA,
     GID_TEXT_ENCODER,
@@ -58,11 +61,16 @@ enum {
     GID_FORM_DATA,
     GID_BUFFER,
     GID_RESPONSE,
+    GID_CRYPTO,
+    GID_CRYPTO_CTOR,
+    GID_SUBTLE_CRYPTO,
+    GID_CRYPTO_KEY,
     GID_COUNT
 };
 
 static const char *const kGlobalNames[GID_COUNT] = {
     "DOMException",
+    "QuotaExceededError",
     "atob",
     "btoa",
     "TextEncoder",
@@ -72,6 +80,10 @@ static const char *const kGlobalNames[GID_COUNT] = {
     "FormData",
     "Buffer",
     "Response",
+    "crypto",
+    "Crypto",
+    "SubtleCrypto",
+    "CryptoKey",
 };
 
 static inline const uint8_t *safe_cp(const uint8_t *p, size_t n) {
@@ -124,15 +136,19 @@ typedef struct JamWebCtx {
     JSValue err_stack_get;
     JSValue u8_ctor;
     JSValue u8_proto;
+    JSValue ta_buf_get;
     JSValue iter_proto;
     JSValue dv_buf_get;
     JSValue dv_off_get;
     JSValue dv_len_get;
+    void *crypto_store;
 } JamWebCtx;
 
 typedef struct JSDomException {
     JSValue name;
     JSValue message;
+    JSValue requested;
+    JSValue quota;
     uint32_t code;
 } JSDomException;
 
@@ -179,6 +195,7 @@ typedef struct JSPairIter {
         FN(__VA_ARGS__, (wc)->err_stack_get); \
         FN(__VA_ARGS__, (wc)->u8_ctor); \
         FN(__VA_ARGS__, (wc)->u8_proto); \
+        FN(__VA_ARGS__, (wc)->ta_buf_get); \
         FN(__VA_ARGS__, (wc)->iter_proto); \
         FN(__VA_ARGS__, (wc)->dv_buf_get); \
         FN(__VA_ARGS__, (wc)->dv_off_get); \
@@ -206,6 +223,10 @@ static void web_cache_fin(JSRuntime *rt, JSValue val) {
         JS_FreeValueRT(rt, wc->lazy_getters[i]);
     }
     FOR_EACH_WC_VAL(wc, WC_FREE_ONE, rt);
+    if (wc->crypto_store) {
+        jam_web_crypto_store_free(wc->crypto_store);
+        wc->crypto_store = NULL;
+    }
     js_free_rt(rt, wc);
 }
 
@@ -214,6 +235,8 @@ static void dom_exc_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mf) {
     if (!d) return;
     JS_MarkValue(rt, d->name, mf);
     JS_MarkValue(rt, d->message, mf);
+    JS_MarkValue(rt, d->requested, mf);
+    JS_MarkValue(rt, d->quota, mf);
 }
 
 static void dom_exc_fin(JSRuntime *rt, JSValue val) {
@@ -221,6 +244,8 @@ static void dom_exc_fin(JSRuntime *rt, JSValue val) {
     if (!d) return;
     JS_FreeValueRT(rt, d->name);
     JS_FreeValueRT(rt, d->message);
+    JS_FreeValueRT(rt, d->requested);
+    JS_FreeValueRT(rt, d->quota);
     js_free_rt(rt, d);
 }
 
@@ -319,6 +344,12 @@ int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls) {
         JS_NewClass(rt, out_cls->url_search_params, &kUsp) < 0 ||
         JS_NewClass(rt, out_cls->form_data, &kFd) < 0 ||
         JS_NewClass(rt, out_cls->pair_iter, &kIter) < 0) {
+        return -1;
+    }
+    if (jam_crypto_init() != 0) {
+        return -1;
+    }
+    if (jam_web_crypto_init_runtime(rt, out_cls) != 0) {
         return -1;
     }
     return 0;
@@ -675,6 +706,8 @@ static JSValue new_dom_exception_obj(JSContext *ctx, JSValueConst new_target, JS
     }
     d->name = name;
     d->message = message;
+    d->requested = JS_UNDEFINED;
+    d->quota = JS_UNDEFINED;
     d->code = code;
     JS_SetOpaque(obj, d);
 
@@ -711,6 +744,276 @@ static JSValue throw_dom_exception(JSContext *ctx, const char *msg, const char *
     JSValue exc = new_dom_exception_obj(ctx, JS_UNDEFINED, n, m, code);
     if (JS_IsException(exc)) return JS_EXCEPTION;
     return JS_Throw(ctx, exc);
+}
+
+JSValue jam_web_make_dom_exception(JSContext *ctx, const char *msg, const char *name) {
+    uint32_t code = jam_web_dom_exception_code((const uint8_t *)name, strlen(name));
+    JSValue m = JS_NewString(ctx, msg);
+    JSValue n = JS_NewString(ctx, name);
+    if (JS_IsException(m) || JS_IsException(n)) {
+        JS_FreeValue(ctx, m);
+        JS_FreeValue(ctx, n);
+        return JS_EXCEPTION;
+    }
+    return new_dom_exception_obj(ctx, JS_UNDEFINED, n, m, code);
+}
+
+JSValue jam_web_throw_dom_exception(JSContext *ctx, const char *msg, const char *name) {
+    return throw_dom_exception(ctx, msg, name);
+}
+
+static JSValue quota_exc_get_requested(JSContext *ctx, JSValueConst this_val) {
+    const JamWebClasses *cls = get_cls(ctx);
+    if (!cls) return JS_ThrowInternalError(ctx, "web context missing");
+    JSDomException *d = (JSDomException *)JS_GetOpaque2(ctx, this_val, cls->dom_exception);
+    if (!d) return JS_EXCEPTION;
+    if (d->code != 22u) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return JS_DupValue(ctx, d->requested);
+}
+
+static JSValue quota_exc_get_quota(JSContext *ctx, JSValueConst this_val) {
+    const JamWebClasses *cls = get_cls(ctx);
+    if (!cls) return JS_ThrowInternalError(ctx, "web context missing");
+    JSDomException *d = (JSDomException *)JS_GetOpaque2(ctx, this_val, cls->dom_exception);
+    if (!d) return JS_EXCEPTION;
+    if (d->code != 22u) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return JS_DupValue(ctx, d->quota);
+}
+
+static JSValue new_quota_exceeded_obj(JSContext *ctx, JSValueConst new_target, JSValue msg, JSValue requested, JSValue quota) {
+    const JamWebClasses *cls = get_cls(ctx);
+    JamWebCtx *wc = get_web_ctx(ctx);
+    if (!cls || !wc) {
+        JS_FreeValue(ctx, msg);
+        JS_FreeValue(ctx, requested);
+        JS_FreeValue(ctx, quota);
+        return JS_ThrowInternalError(ctx, "web context missing");
+    }
+    JSValue proto = resolve_subclass_proto(ctx, new_target, GID_QUOTA_EXCEEDED_ERROR);
+    if (JS_IsException(proto)) {
+        JS_FreeValue(ctx, msg);
+        JS_FreeValue(ctx, requested);
+        JS_FreeValue(ctx, quota);
+        return JS_EXCEPTION;
+    }
+    JSValue obj = JS_NewObjectProtoClass(ctx, proto, cls->dom_exception);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj)) {
+        JS_FreeValue(ctx, msg);
+        JS_FreeValue(ctx, requested);
+        JS_FreeValue(ctx, quota);
+        return JS_EXCEPTION;
+    }
+    JSDomException *d = (JSDomException *)js_mallocz(ctx, sizeof(*d));
+    if (!d) {
+        JS_FreeValue(ctx, obj);
+        JS_FreeValue(ctx, msg);
+        JS_FreeValue(ctx, requested);
+        JS_FreeValue(ctx, quota);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    d->name = JS_NewString(ctx, "QuotaExceededError");
+    d->message = msg;
+    d->requested = requested;
+    d->quota = quota;
+    d->code = 22u;
+    JS_SetOpaque(obj, d);
+
+    /* Capture stack via cached intrinsic `Error.prototype.stack` getter (tamper-proof). */
+    JSValue tmp_err = JS_NewError(ctx);
+    if (!JS_IsException(tmp_err)) {
+        JSValue st = JS_IsFunction(ctx, wc->err_stack_get)
+            ? JS_Call(ctx, wc->err_stack_get, tmp_err, 0, NULL)
+            : JS_GetPropertyStr(ctx, tmp_err, "stack");
+        JS_FreeValue(ctx, tmp_err);
+        if (!JS_IsException(st)) {
+            if (JS_DefinePropertyValueStr(ctx, obj, "stack", st, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
+                JS_HasException(ctx)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    } else {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    return obj;
+}
+
+static JSValue quota_exc_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
+    JSValue msg = (argc >= 1 && !JS_IsUndefined(argv[0])) ? JS_ToString(ctx, argv[0]) : JS_NewString(ctx, "");
+    if (JS_IsException(msg)) return JS_EXCEPTION;
+    JSValue requested = JS_NULL;
+    JSValue quota = JS_NULL;
+    bool has_req = false, has_quo = false;
+    double req_d = 0.0, quo_d = 0.0;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        if (!JS_IsObject(argv[1])) {
+            JS_FreeValue(ctx, msg);
+            return JS_ThrowTypeError(ctx, "QuotaExceededError options must be an object");
+        }
+        JSValue r = JS_GetPropertyStr(ctx, argv[1], "requested");
+        if (JS_IsException(r)) { JS_FreeValue(ctx, msg); return JS_EXCEPTION; }
+        if (!JS_IsUndefined(r)) {
+            if (JS_ToFloat64(ctx, &req_d, r) < 0) { JS_FreeValue(ctx, r); JS_FreeValue(ctx, msg); return JS_EXCEPTION; }
+            JS_FreeValue(ctx, r);
+            if (!isfinite(req_d)) { JS_FreeValue(ctx, msg); return JS_ThrowTypeError(ctx, "requested must be finite"); }
+            if (req_d < 0.0) { JS_FreeValue(ctx, msg); return JS_ThrowRangeError(ctx, "requested must be non-negative"); }
+            has_req = true;
+            requested = JS_NewFloat64(ctx, req_d);
+        }
+        JSValue q = JS_GetPropertyStr(ctx, argv[1], "quota");
+        if (JS_IsException(q)) { JS_FreeValue(ctx, requested); JS_FreeValue(ctx, msg); return JS_EXCEPTION; }
+        if (!JS_IsUndefined(q)) {
+            if (JS_ToFloat64(ctx, &quo_d, q) < 0) { JS_FreeValue(ctx, q); JS_FreeValue(ctx, requested); JS_FreeValue(ctx, msg); return JS_EXCEPTION; }
+            JS_FreeValue(ctx, q);
+            if (!isfinite(quo_d)) { JS_FreeValue(ctx, requested); JS_FreeValue(ctx, msg); return JS_ThrowTypeError(ctx, "quota must be finite"); }
+            if (quo_d < 0.0) { JS_FreeValue(ctx, requested); JS_FreeValue(ctx, msg); return JS_ThrowRangeError(ctx, "quota must be non-negative"); }
+            has_quo = true;
+            quota = JS_NewFloat64(ctx, quo_d);
+        }
+        if (has_req && has_quo && req_d < quo_d) {
+            JS_FreeValue(ctx, requested); JS_FreeValue(ctx, quota); JS_FreeValue(ctx, msg);
+            return JS_ThrowRangeError(ctx, "requested must not be less than quota");
+        }
+    }
+    return new_quota_exceeded_obj(ctx, new_target, msg, requested, quota);
+}
+
+JSValue jam_web_throw_quota_exceeded_error(JSContext *ctx, const char *msg) {
+    JSValue m = JS_NewString(ctx, msg);
+    if (JS_IsException(m)) return JS_EXCEPTION;
+    JSValue exc = new_quota_exceeded_obj(ctx, JS_UNDEFINED, m, JS_NULL, JS_NULL);
+    if (JS_IsException(exc)) return JS_EXCEPTION;
+    return JS_Throw(ctx, exc);
+}
+
+int jam_web_extract_buf(JSContext *ctx, JSValueConst x, int mode, uint8_t **ptr, size_t *len) {
+    return extract_buf(ctx, x, mode, ptr, len);
+}
+
+int jam_web_extract_unshared_buf(JSContext *ctx, JSValueConst x, uint8_t **ptr, size_t *len) {
+    *ptr = NULL;
+    *len = 0;
+    if (JS_HasException(ctx)) return -4;
+
+    if (JS_IsDataView(x)) {
+        JamWebCtx *wc = get_web_ctx(ctx);
+        if (!wc) return -4;
+        JSValue ab = JS_Call(ctx, wc->dv_buf_get, x, 0, NULL);
+        if (JS_IsException(ab)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return -3;
+        }
+        if (!JS_IsArrayBuffer(ab)) {
+            JS_FreeValue(ctx, ab);
+            return -3;
+        }
+        size_t asz = 0;
+        uint8_t *ap = JS_GetArrayBuffer(ctx, &asz, ab);
+        if (!ap && JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, ab);
+            return -4;
+        }
+        JSValue vo = JS_Call(ctx, wc->dv_off_get, x, 0, NULL);
+        if (JS_IsException(vo)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, ab);
+            return -3;
+        }
+        JSValue vl = JS_Call(ctx, wc->dv_len_get, x, 0, NULL);
+        if (JS_IsException(vl)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, vo);
+            JS_FreeValue(ctx, ab);
+            return -3;
+        }
+        double off_f = 0.0, len_f = 0.0;
+        int ro = JS_ToFloat64(ctx, &off_f, vo);
+        int rl = JS_ToFloat64(ctx, &len_f, vl);
+        JS_FreeValue(ctx, vo);
+        JS_FreeValue(ctx, vl);
+        JS_FreeValue(ctx, ab);
+        if (ro != 0 || rl != 0 || !isfinite(off_f) || !isfinite(len_f) ||
+            off_f < 0.0 || len_f < 0.0 || off_f > (double)asz || len_f > (double)asz) return -3;
+        size_t bo = (size_t)off_f;
+        size_t bl = (size_t)len_f;
+        if (bo > asz || bl > asz - bo) return -3;
+        *ptr = (bl > 0 && ap) ? (ap + bo) : NULL;
+        *len = bl;
+        return 0;
+    }
+
+    int ta = JS_GetTypedArrayType(x);
+    if (ta >= 0) {
+        size_t bo = 0, bl = 0, asz = 0;
+        JSValue ab = JS_GetTypedArrayBuffer(ctx, x, &bo, &bl, NULL);
+        if (JS_IsException(ab)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            JamWebCtx *wc = get_web_ctx(ctx);
+            if (!wc) return -4;
+            JSValue raw_ab = JS_Call(ctx, wc->ta_buf_get, x, 0, NULL);
+            if (JS_IsException(raw_ab)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                return -3;
+            }
+            if (!JS_IsArrayBuffer(raw_ab)) {
+                JS_FreeValue(ctx, raw_ab);
+                return -3;
+            }
+            size_t tmp_sz = 0;
+            uint8_t *raw_ap = JS_GetArrayBuffer(ctx, &tmp_sz, raw_ab);
+            JS_FreeValue(ctx, raw_ab);
+            if (!raw_ap && JS_HasException(ctx)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                return -4;
+            }
+            return -3;
+        }
+        if (!JS_IsArrayBuffer(ab)) {
+            JS_FreeValue(ctx, ab);
+            return -3;
+        }
+        uint8_t *ap = JS_GetArrayBuffer(ctx, &asz, ab);
+        JS_FreeValue(ctx, ab);
+        if (!ap && JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return -4;
+        }
+        if (bo > asz || bl > asz - bo) return -3;
+        *ptr = (bl > 0 && ap) ? (ap + bo) : NULL;
+        *len = bl;
+        return 0;
+    }
+
+    if (!JS_IsArrayBuffer(x)) {
+        return -3;
+    }
+    size_t asz = 0;
+    uint8_t *ap = JS_GetArrayBuffer(ctx, &asz, x);
+    if (!ap && JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return -4;
+    }
+    *ptr = (asz > 0) ? ap : NULL;
+    *len = asz;
+    return 0;
+}
+
+void *jam_web_get_crypto_store(JSContext *ctx) {
+    JamWebCtx *wc = get_web_ctx(ctx);
+    return wc ? wc->crypto_store : NULL;
+}
+
+JSValue jam_web_sym_tag(JSContext *ctx) {
+    JamWebCtx *wc = get_web_ctx(ctx);
+    return wc ? wc->sym_tag : JS_UNDEFINED;
+}
+
+JSValue jam_web_u8_ctor(JSContext *ctx) {
+    JamWebCtx *wc = get_web_ctx(ctx);
+    return wc ? wc->u8_ctor : JS_UNDEFINED;
 }
 
 static JSValue dom_exc_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
@@ -805,6 +1108,24 @@ static JSValue build_dom_exception(JSContext *ctx, JamWebCtx *wc) {
     return build_class_ctor(ctx, "DOMException", 0, dom_exc_ctor, wc->err_ctor, wc->err_proto,
                             kDomExcProto, sizeof(kDomExcProto) / sizeof(kDomExcProto[0]),
                             kDomExcCtor, sizeof(kDomExcCtor) / sizeof(kDomExcCtor[0]));
+}
+
+static JSValue build_quota_exceeded_error(JSContext *ctx, JamWebCtx *wc) {
+    (void)wc;
+    JSValue dom_ctor = get_cached_global(ctx, GID_DOM_EXCEPTION);
+    if (JS_IsException(dom_ctor)) return JS_EXCEPTION;
+    JSValue dom_proto = JS_GetPropertyStr(ctx, dom_ctor, "prototype");
+    if (JS_IsException(dom_proto)) { JS_FreeValue(ctx, dom_ctor); return JS_EXCEPTION; }
+    static const JSCFunctionListEntry kQuotaProto[] = {
+        JS_CGETSET_DEF2("requested", quota_exc_get_requested, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
+        JS_CGETSET_DEF2("quota", quota_exc_get_quota, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
+        JS_PROP_STRING_DEF("[Symbol.toStringTag]", "QuotaExceededError", JS_PROP_CONFIGURABLE),
+    };
+    JSValue ctor = build_class_ctor(ctx, "QuotaExceededError", 0, quota_exc_ctor, dom_ctor, dom_proto,
+                                    kQuotaProto, sizeof(kQuotaProto) / sizeof(kQuotaProto[0]), NULL, 0);
+    JS_FreeValue(ctx, dom_proto);
+    JS_FreeValue(ctx, dom_ctor);
+    return ctor;
 }
 
 /* ---- atob / btoa (WHATWG HTML forgiving-base64) ---- */
@@ -3216,6 +3537,7 @@ static JSValue build_response(JSContext *ctx, JamWebCtx *wc) {
 static JSValue build_global(JSContext *ctx, JamWebCtx *wc, int gid) {
     switch (gid) {
     case GID_DOM_EXCEPTION:     return build_dom_exception(ctx, wc);
+    case GID_QUOTA_EXCEEDED_ERROR: return build_quota_exceeded_error(ctx, wc);
     case GID_ATOB:              return JS_NewCFunction(ctx, fn_atob, "atob", 1);
     case GID_BTOA:              return JS_NewCFunction(ctx, fn_btoa, "btoa", 1);
     case GID_TEXT_ENCODER:      return build_text_encoder(ctx, wc);
@@ -3225,6 +3547,10 @@ static JSValue build_global(JSContext *ctx, JamWebCtx *wc, int gid) {
     case GID_FORM_DATA:         return build_form_data(ctx, wc);
     case GID_BUFFER:            return build_buffer(ctx, wc);
     case GID_RESPONSE:          return build_response(ctx, wc);
+    case GID_CRYPTO:            return jam_web_build_crypto_instance(ctx);
+    case GID_CRYPTO_CTOR:       return jam_web_build_crypto_ctor(ctx);
+    case GID_SUBTLE_CRYPTO:     return jam_web_build_subtle_ctor(ctx);
+    case GID_CRYPTO_KEY:        return jam_web_build_crypto_key_ctor(ctx);
     default:                    return JS_ThrowInternalError(ctx, "invalid web global");
     }
 }
@@ -3308,7 +3634,7 @@ static JSValue lazy_set(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     bool is_g = JS_VALUE_GET_TAG(this_val) == JS_VALUE_GET_TAG(g) &&
                 JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(g);
     JS_FreeValue(ctx, g);
-    bool is_enm = (magic == GID_ATOB || magic == GID_BTOA);
+    bool is_enm = (magic == GID_ATOB || magic == GID_BTOA || magic == GID_CRYPTO);
     int pf = JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_THROW | ((is_g && !is_enm) ? 0 : JS_PROP_ENUMERABLE);
     int rc = JS_DefinePropertyValue(ctx, this_val, at, JS_DupValue(ctx, v), pf);
     JS_FreeAtom(ctx, at);
@@ -3374,10 +3700,12 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->err_stack_get = JS_UNDEFINED;
     wc->u8_ctor = JS_UNDEFINED;
     wc->u8_proto = JS_UNDEFINED;
+    wc->ta_buf_get = JS_UNDEFINED;
     wc->iter_proto = JS_UNDEFINED;
     wc->dv_buf_get = JS_UNDEFINED;
     wc->dv_off_get = JS_UNDEFINED;
     wc->dv_len_get = JS_UNDEFINED;
+    wc->crypto_store = NULL;
 }
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
@@ -3388,9 +3716,15 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     JamWebCtx *wc = (JamWebCtx *)js_mallocz(ctx, sizeof(*wc));
     if (!wc) return -2;
     init_web_ctx_undef(wc);
+    wc->crypto_store = jam_web_crypto_store_new();
+    if (!wc->crypto_store) {
+        js_free(ctx, wc);
+        return -2;
+    }
 
     JSValue cache_obj = JS_NewObjectProtoClass(ctx, JS_NULL, cls->cache);
     if (JS_IsException(cache_obj)) {
+        jam_web_crypto_store_free(wc->crypto_store);
         js_free(ctx, wc);
         JS_FreeValue(ctx, JS_GetException(ctx));
         return -2;
@@ -3412,6 +3746,9 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
 
     wc->u8_ctor = JS_GetPropertyStr(ctx, g, "Uint8Array");
     wc->u8_proto = JS_GetPropertyStr(ctx, wc->u8_ctor, "prototype");
+    JSValue ta_proto = JS_GetPrototype(ctx, wc->u8_proto);
+    wc->ta_buf_get = cache_own_getter(ctx, ta_proto, "buffer");
+    JS_FreeValue(ctx, ta_proto);
 
     JSValue tmp_arr = JS_NewArray(ctx);
     JSAtom iter_at = JS_ValueToAtom(ctx, wc->sym_iter);
@@ -3470,7 +3807,7 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
             return -3;
         }
         wc->lazy_getters[gid] = JS_DupValue(ctx, getter);
-        int fl = JS_PROP_CONFIGURABLE | ((gid == GID_ATOB || gid == GID_BTOA) ? JS_PROP_ENUMERABLE : 0);
+        int fl = JS_PROP_CONFIGURABLE | ((gid == GID_ATOB || gid == GID_BTOA || gid == GID_CRYPTO) ? JS_PROP_ENUMERABLE : 0);
         int rc = JS_DefinePropertyGetSet(ctx, g, at, getter, setter, fl);
         JS_FreeAtom(ctx, at);
         if (rc < 0) {

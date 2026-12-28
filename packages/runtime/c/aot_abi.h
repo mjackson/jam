@@ -139,6 +139,12 @@ struct JamHostApi {
     void (*throw_timeout)(JamRequestCtx *ctx);                  /* field 19 */
     /* Flat .jam image math intrinsic (eliminates external libc fmod imports) */
     double (*fmod_f64)(double a, double b);                     /* field 20 */
+    /* Pure-AOT CSPRNG & RFC 4122 v4 UUID */
+    int32_t (*fill_random)(uint8_t *buf, uint64_t len);         /* field 21 */
+    void (*crypto_random_uuid)(                                 /* field 22 */
+        JamArena *arena,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
