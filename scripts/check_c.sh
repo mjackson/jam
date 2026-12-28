@@ -13,6 +13,8 @@ set -euo pipefail
 ALLOWED_FILES=(
     "packages/runtime/c/aot_abi.c"
     "packages/runtime/c/aot_abi.h"
+    "packages/runtime/c/crypto_shim.c"
+    "packages/runtime/c/crypto_shim.h"
     "packages/runtime/c/os_shim.c"
     "packages/runtime/c/os_shim.h"
     "packages/runtime/c/qjs_adapter.c"
@@ -21,6 +23,8 @@ ALLOWED_FILES=(
     "packages/runtime/c/sandbox_linux.c"
     "packages/runtime/c/sandbox_macos.c"
     "packages/runtime/c/seccomp_bpf.c"
+    "packages/runtime/c/web_crypto_qjs.c"
+    "packages/runtime/c/web_crypto_qjs.h"
     "packages/runtime/c/web_qjs.c"
     "packages/runtime/c/web_qjs.h"
     "packages/runtime/c/zygote.c"
@@ -106,6 +110,12 @@ done
 TMP_DIR="$(mktemp -d /tmp/jam_check_c.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+EXTRA_ISYSTEM=()
+if [[ "$OS" == "Darwin" ]]; then
+    OPENSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || echo /opt/homebrew/opt/openssl@3)"
+    EXTRA_ISYSTEM=(-isystem "${OPENSSL_PREFIX}/include")
+fi
+
 # 5. Strict clang compile (-Werror) + compiled object `nm -u` unsafe-symbol audit (parallel).
 compile_pids=()
 for f in "${HOST_C_FILES[@]}"; do
@@ -113,7 +123,7 @@ for f in "${HOST_C_FILES[@]}"; do
         obj="$TMP_DIR/$(basename "$f").o"
         clang -c -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
             -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror \
-            -Ipackages/runtime/c -isystem packages/runtime/vendor/quickjs-ng \
+            -Ipackages/runtime/c -isystem packages/runtime/vendor/quickjs-ng "${EXTRA_ISYSTEM[@]}" \
             "$f" -o "$obj"
         if nm -u "$obj" | grep -Eq '(^|[[:space:]])_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)'; then
             echo "FAIL: compiled object '$f' imports forbidden unsafe libc symbol!" >&2
@@ -140,7 +150,7 @@ for f in "${HOST_C_FILES[@]}"; do
     (
         base="$(basename "$f")"
         out="$(clang --analyze -std=c11 -D_GNU_SOURCE -DQUICKJS_NG_BUILD \
-            -Ipackages/runtime/c -isystem packages/runtime/vendor/quickjs-ng \
+            -Ipackages/runtime/c -isystem packages/runtime/vendor/quickjs-ng "${EXTRA_ISYSTEM[@]}" \
             -Xanalyzer -analyzer-output=text \
             "$f" -o "$TMP_DIR/${base}.plist" 2>&1)"
         if [[ -n "$out" ]]; then

@@ -18,10 +18,23 @@ typedef struct JamWebClasses {
     JSClassID url_search_params;
     JSClassID form_data;
     JSClassID pair_iter;
+    JSClassID crypto;
+    JSClassID subtle_crypto;
+    JSClassID crypto_key;
 } JamWebClasses;
 
 int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls);
 int jam_qjs_install_web_globals(JSContext *ctx);
+
+/* Shared helpers exported by web_qjs.c for web_crypto_qjs.c. */
+JSValue jam_web_make_dom_exception(JSContext *ctx, const char *msg, const char *name);
+JSValue jam_web_throw_dom_exception(JSContext *ctx, const char *msg, const char *name);
+JSValue jam_web_throw_quota_exceeded_error(JSContext *ctx, const char *msg);
+int jam_web_extract_buf(JSContext *ctx, JSValueConst x, int mode, uint8_t **ptr, size_t *len);
+int jam_web_extract_unshared_buf(JSContext *ctx, JSValueConst x, uint8_t **ptr, size_t *len);
+void *jam_web_get_crypto_store(JSContext *ctx);
+JSValue jam_web_sym_tag(JSContext *ctx);
+JSValue jam_web_u8_ctor(JSContext *ctx);
 
 /* Direct Blood `@c_fn("jam_web_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
 int32_t jam_web_url_parse(
@@ -92,6 +105,58 @@ int32_t jam_web_buf_decode(
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
 uint32_t jam_web_dom_exception_code(const uint8_t *name, size_t name_len);
+
+/* Direct Blood `@c_fn("jam_web_crypto_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
+int32_t jam_web_crypto_random_uuid(
+    const uint8_t *rand16, size_t rand16_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+uint32_t jam_web_crypto_normalize_alg(const uint8_t *name, size_t name_len);
+uint32_t jam_web_crypto_normalize_hash(const uint8_t *name, size_t name_len);
+uint32_t jam_web_crypto_normalize_curve(const uint8_t *name, size_t name_len);
+uint32_t jam_web_crypto_parse_usage(const uint8_t *name, size_t name_len);
+int32_t jam_web_crypto_validate_usages(
+    uint32_t alg_id, uint32_t key_type, uint32_t usages, uint32_t allow_empty);
+int32_t jam_web_crypto_digest(
+    uint32_t hash_id,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_hmac_sign(
+    uint32_t hash_id,
+    const uint8_t *key, size_t key_len,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_hmac_verify(
+    uint32_t hash_id,
+    const uint8_t *key, size_t key_len,
+    const uint8_t *sig, size_t sig_len,
+    const uint8_t *data, size_t data_len);
+int32_t jam_web_crypto_hkdf_derive(
+    uint32_t hash_id,
+    const uint8_t *ikm, size_t ikm_len,
+    const uint8_t *salt, size_t salt_len,
+    const uint8_t *info, size_t info_len,
+    uint64_t out_bytes_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_pbkdf2_derive(
+    uint32_t hash_id,
+    const uint8_t *password, size_t password_len,
+    const uint8_t *salt, size_t salt_len,
+    uint32_t iterations,
+    uint64_t out_bytes_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_jwk_parse(
+    const uint8_t *json_bytes, size_t json_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_jwk_format(
+    const uint8_t *packed, size_t packed_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
 
 #ifdef __cplusplus
 }

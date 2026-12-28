@@ -1,6 +1,7 @@
 #include "aot_abi.h"
 #include "os_shim.h"
 #include "qjs_adapter.h"
+#include "web_qjs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -432,6 +433,48 @@ static double host_fmod_f64(double a, double b) {
     return fmod(a, b);
 }
 
+static int32_t host_fill_random(uint8_t *buf, uint64_t len) {
+    if (!buf && len > 0) {
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (len > (uint64_t)SIZE_MAX) {
+        return -1;
+    }
+    return jam_os_fill_random(buf, (size_t)len);
+}
+
+static void host_crypto_random_uuid(
+    JamArena *arena,
+    const uint8_t **out_ptr, uint64_t *out_len
+) {
+    if (!out_ptr || !out_len) {
+        return;
+    }
+    uint8_t rand16[16];
+    if (jam_os_fill_random(rand16, sizeof(rand16)) != 0) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, 36u, 1u);
+    if (!buf) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    uint64_t n = 0;
+    if (jam_web_crypto_random_uuid(rand16, sizeof(rand16), buf, 36u, &n, 1u) != 0 || n != 36u) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return;
+    }
+    *out_ptr = buf;
+    *out_len = n;
+}
+
 static const JamHostApi g_default_host_api = {
     .abi_version = JAM_AOT_ABI_VERSION,
     .reserved = 0,
@@ -454,6 +497,8 @@ static const JamHostApi g_default_host_api = {
     .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch,
     .throw_timeout = host_throw_timeout,
     .fmod_f64 = host_fmod_f64,
+    .fill_random = host_fill_random,
+    .crypto_random_uuid = host_crypto_random_uuid,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -466,7 +511,9 @@ _Static_assert(offsetof(JamHostApi, arena_alloc) == 8u, "JamHostApi.arena_alloc 
 _Static_assert(offsetof(JamHostApi, schedule_resume) == 56u, "JamHostApi.schedule_resume offset drift");
 _Static_assert(offsetof(JamHostApi, throw_timeout) == 144u, "JamHostApi.throw_timeout offset drift");
 _Static_assert(offsetof(JamHostApi, fmod_f64) == 152u, "JamHostApi.fmod_f64 offset drift");
-_Static_assert(sizeof(JamHostApi) == 160u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, fill_random) == 160u, "JamHostApi.fill_random offset drift");
+_Static_assert(offsetof(JamHostApi, crypto_random_uuid) == 168u, "JamHostApi.crypto_random_uuid offset drift");
+_Static_assert(sizeof(JamHostApi) == 176u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");

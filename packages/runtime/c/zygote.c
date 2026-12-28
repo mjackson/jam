@@ -1,6 +1,7 @@
 #include "zygote.h"
 
 #include "aot_abi.h"
+#include "crypto_shim.h"
 #include "os_shim.h"
 #include "qjs_adapter.h"
 #include "sandbox.h"
@@ -885,6 +886,20 @@ JamWorkerRt *jam_worker_rt_open(
     close(artifact_fd);
     if (map_rc != 0 || !image_base) {
         fprintf(stderr, "jam worker: JAM1 mmap failed (rc=%d)\n", map_rc);
+        free(raw_frames);
+        free(raw_thunks);
+        return NULL;
+    }
+
+    /* Pre-initialize OpenSSL 3 default provider & DRBG in this forked worker BEFORE seccomp-bpf sealing
+     * whenever the worker may initialize QuickJS-NG (matches `pure_aot` check below), so WebCrypto
+     * works without relaxing the zero-FS seccomp allowlist. */
+    int pre_pure_aot = (flags & JAM_WORKER_FLAG_PURE_AOT) != 0u
+        && fallback_len == 0u
+        && thunk_count == 0u;
+    if (!pre_pure_aot && jam_crypto_init() != 0) {
+        fprintf(stderr, "jam worker: crypto initialization failed\n");
+        munmap(image_base, image_map_len);
         free(raw_frames);
         free(raw_thunks);
         return NULL;

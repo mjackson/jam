@@ -9,16 +9,17 @@ For a high-level overview and usage examples, see [README.md](README.md).
 ### macOS
 
 - Xcode Command Line Tools (`clang`, `nm`, `make`, `git`)
+- OpenSSL 3 (`brew install openssl@3` — statically linked into release archives by `make package`)
 - `python3`
 
 ### Linux
 
-- `clang`, `lld` (`ld.lld`), `binutils`, `make`, `git`, `python3`
+- `clang`, `lld` (`ld.lld`), `binutils`, `libssl-dev` (OpenSSL 3 development headers), `make`, `git`, `python3`
 
 On Debian/Ubuntu:
 
 ```sh
-sudo apt-get update && sudo apt-get install -y clang lld binutils make git python3
+sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev make git python3
 ```
 
 ### Optional
