@@ -6,9 +6,9 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
 
 - **Default language is Blood (`packages/*/src/` across five layered packages: `packages/ts` (`jam_ts`), `packages/web` (`jam_web`), `packages/compiler` (`jam_compiler`), `packages/runtime` (`jam_runtime`), `packages/cli` (`jam`)).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
 - **C (`packages/runtime/c/`) is strictly restricted to thin, stateless glue** for capabilities Blood cannot express directly:
-  1. Raw OS/POSIX/Linux/macOS syscall wrappers (`fork`, `dlopen`/`dlsym`, `socketpair`/`SCM_RIGHTS`, `poll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`).
+  1. Raw OS/POSIX/Linux/macOS syscall wrappers (`fork`, `socketpair`/`SCM_RIGHTS`, `poll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`/`memfd_create`).
   2. Flat QuickJS-NG C-API marshaling (because QuickJS-NG relies on C inline functions/macros/unions).
-  3. Minimal AOT `.so` C-ABI glue (`aot_abi`).
+  3. Minimal AOT `.jam` (`JAM1`) C-ABI glue (`aot_abi`).
 - **Strictly forbidden in `packages/runtime/c/*.c`:**
   - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O, JSON, URLs, IPC payload codecs).
   - Complex multi-stream state machines, schedulers, or routing tables.

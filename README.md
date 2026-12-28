@@ -1,18 +1,16 @@
 # jam
 
-An ahead-of-time (AOT) compiled, ultra-dense TypeScript and JavaScript Workers runtime for untrusted code. `jam` compiles standard `fetch` workers into tiny native shared libraries (`.dylib` on macOS, `.so` on Linux) via LLVM IR—falling back seamlessly to precompiled QuickJS-NG bytecode for dynamic JavaScript—and runs them inside zygote-forked process sandboxes.
+An ahead-of-time (AOT) compiled, ultra-dense TypeScript and JavaScript Workers runtime for untrusted code. `jam` compiles standard `fetch` workers into tiny, relocation-free flat `.jam` (`JAM1`) binary images via LLVM IR—falling back seamlessly to precompiled QuickJS-NG bytecode for dynamic JavaScript—and maps them directly into zygote-forked process sandboxes with zero `dlopen()`.
 
 ## Highlights
 
-- **Tiny native artifacts:** Pure-AOT workers compile to ~34 KB shared libraries with no per-worker runtime overhead.
+- **Tiny flat `.jam` artifacts:** Pure-AOT workers link in pure Blood directly from `clang -c` object files into self-contained `JAM1` images with zero relocations, zero writable globals, and zero dynamic linker dependency.
 - **Sub-millisecond cold starts:** ~0.44 ms steady-state cold start from a pre-warmed copy-on-write zygote.
 - **High worker density:** ~880 KB physical footprint (~24 KB live heap) per worker on Apple Silicon macOS.
 - **Unified AOT + hybrid pipeline:** Typed single-file workers lower straight to native LLVM machine code (`mode=aot`); multi-file ESM/CJS/JSON projects and dynamic JavaScript bundle automatically into a `hybrid` artifact (`mode=hybrid`) with precompiled QuickJS-NG bytecode.
-- **Sandboxed by default:** Static ELF64/Mach-O binary verification (`jam verify`), CPU-time and wall-time preemption, and Linux namespaces + `seccomp-bpf` isolation (with `setrlimit` parity on macOS).
+- **Zero-`dlopen` sandboxing:** Strict `JAM1` header + SHA-256 verification (with optional Ed25519 signatures), anonymous sealed-FD transfer, symlink-confined bundling with automatic `package.json` lifecycle-script audits, CPU-time/wall-time preemption, and Linux namespaces + `MDWE` + `seccomp-bpf` isolation (with `setrlimit` + `MAP_JIT` parity on macOS).
 
 ## Usage Examples
-
-On Linux, replace `.dylib` with `.so` in the output paths below.
 
 ### 1. Pure-AOT TypeScript Worker
 
@@ -44,8 +42,8 @@ export default {
 Build and run the worker (pass `--emit-ll` to `jam build` to keep the generated LLVM IR alongside the binary):
 
 ```sh
-jam build worker.ts -o worker.dylib
-jam serve worker.dylib --port 8787
+jam build worker.ts -o worker.jam
+jam serve worker.jam --port 8787
 ```
 
 Query both routes:
@@ -99,8 +97,8 @@ export default {
 Build, serve, and test each route:
 
 ```sh
-jam build api.ts -o api.dylib
-jam serve api.dylib --port 8787
+jam build api.ts -o api.jam
+jam serve api.jam --port 8787
 ```
 
 ```sh
@@ -153,10 +151,10 @@ export default {
 Build, inspect, verify, and serve:
 
 ```sh
-jam build index.ts -o pricing.dylib
+jam build index.ts -o pricing.jam
 jam analyze index.ts
-jam verify pricing.dylib
-jam serve pricing.dylib --port 8787
+jam verify pricing.jam
+jam serve pricing.jam --port 8787
 ```
 
 ```sh
@@ -174,9 +172,9 @@ jam verify package.json
 
 | Command | Description |
 | --- | --- |
-| `jam build <worker.ts\|worker.js> [-o <out.dylib\|.so>] [--emit-ll]` | Compile (and bundle if multi-file) a worker into a verified native artifact. Optionally keep generated LLVM IR with `--emit-ll`. |
-| `jam serve <worker.dylib\|.so> [--port 8787] [--max-requests 0]` | Spawn a sandboxed worker from a zygote and serve it over HTTP/1.1 (`--max-requests 0` runs indefinitely). |
-| `jam verify <worker.dylib\|.so\|package.json>` | Run static ELF64/Mach-O verification on a compiled worker artifact, or audit `package.json` for risky lifecycle scripts. |
+| `jam build <worker.ts\|worker.js> [-o <out.jam>] [--emit-ll]` | Compile (and bundle if multi-file) a worker into a verified flat `.jam` (`JAM1`) artifact. Optionally keep generated LLVM IR with `--emit-ll`. |
+| `jam serve <worker.jam> [--port 8787] [--max-requests 0]` | Spawn a sandboxed worker from a zygote and serve it over HTTP/1.1 (`--max-requests 0` runs indefinitely). |
+| `jam verify <worker.jam\|package.json>` | Run static `JAM1` header/bounds/SHA-256 verification on a compiled worker artifact, or audit `package.json` for risky lifecycle scripts. |
 | `jam analyze <worker.ts>` | Print module count and static analysis summary (shapes, devirtualization targets, captures, escapes, frames). |
 | `jam preflight` | Check the local toolchain (Clang/LLVM, QuickJS-NG, arena, sandbox posture, `seccomp-bpf` self-test, TypeScript frontend). |
 | `jam bench [reqs] [conc] [density]` | Run built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000 32 100`). |
@@ -203,7 +201,7 @@ Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#be
 
 | Metric | **jam** (AOT LLVM IR + Clean Re-exec Zygote) | **Bun 1.5.0** (`--compile --aot`) | **QuickJS-NG** (Interpreted) |
 |---|---:|---:|---:|
-| Worker artifact size | **33.5 KB** (`.dylib`) | 51.1 MB standalone / 606.6 KB module | 1.16 MB |
+| Worker artifact size | **8.3 KB** (`.jam`) | 51.1 MB standalone / 606.6 KB module | 1.16 MB |
 | Steady-state cold start | **0.44 ms** | 13.48 ms | 2.94 ms |
 | Footprint / worker (macOS 16 KB pages) | **880 KB** physical footprint (**24 KB** live heap; **1.2 MB** RSS) | 20.7 MB RSS | 2.35 MB RSS |
 | Hello throughput (multiplexed IPC) | **348,310 req/s** | — | — |

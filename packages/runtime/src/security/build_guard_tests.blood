@@ -45,27 +45,33 @@ test "seccomp-bpf allowlist policy verified across x86_64 and aarch64" {
     }
 }
 
-test "compiled artifact verifier and build guard reject malicious imports, global ctors, and missing descriptor" {
+test "compiled artifact verifier and build guard reject malicious imports, global ctors, writable data, and missing descriptor" {
     provide { JamRuntimeApi, JamSecurityApi, JamWebBridgeApi } {
-        // Compiled binary importing disallowed libc `system` is rejected by verifier & zygote_spawn.
+        // Compiled object importing disallowed libc `system` is rejected by Blood flat linker (-8).
         let bad_import_ll = "declare i32 @system(ptr)\n@.cmd = private unnamed_addr constant [3 x i8] c\"id\\00\"\n@jam_worker_descriptor = dso_local constant i64 1\ndefine dso_local i32 @jam_worker_fetch(ptr %ctx) {\n  %r = call i32 @system(ptr @.cmd)\n  ret i32 %r\n}\n"
-        let bad_path = get_unique_temp_path("test_sec_bad_import", "dylib")
+        let bad_path = get_unique_temp_path("test_sec_bad_import", "jam")
         let bad_ll_bytes: [u8] = bad_import_ll
         let bad_path_bytes: [u8] = bad_path
         let sz: [u64; 1] = [0]
         assert(compile_verified_worker_ll(bad_ll_bytes, bad_path_bytes, mut sz) == -8)
 
-        // Global constructor (`@llvm.global_ctors` -> Mach-O `__init_offsets` / ELF `.init_array`)
-        // is rejected so unsandboxed dlopen cannot run arbitrary code.
+        // Global constructor (`@llvm.global_ctors`) is rejected (-8).
         let ctor_ll = "@jam_worker_descriptor = dso_local constant i64 1\n@g_flag = dso_local global i32 0\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @evil_ctor, ptr null }]\ndefine internal void @evil_ctor() {\n  store volatile i32 1, ptr @g_flag\n  ret void\n}\ndefine dso_local i32 @jam_worker_fetch(ptr %ctx) {\n  %v = load volatile i32, ptr @g_flag\n  ret i32 %v\n}\n"
-        let ctor_path = get_unique_temp_path("test_sec_ctor", "dylib")
+        let ctor_path = get_unique_temp_path("test_sec_ctor", "jam")
         let ctor_ll_bytes: [u8] = ctor_ll
         let ctor_path_bytes: [u8] = ctor_path
         assert(compile_verified_worker_ll(ctor_ll_bytes, ctor_path_bytes, mut sz) == -8)
 
+        // Writable global `.data` section is rejected (-8) so JAM1 images stay pure RX/RO.
+        let data_ll = "%JamWorkerDescriptor = type { i32, i32, ptr, ptr, i32, ptr, ptr, ptr, i64, ptr, i32, i32, [32 x i8] }\n@.entry = private unnamed_addr constant [6 x i8] c\"fetch\\00\"\n@g_mut = dso_local global i32 7, align 4\ndefine internal void @jam_worker_init(ptr %api) {\n  ret void\n}\ndefine dso_local i32 @jam_worker_fetch(ptr %ctx) {\n  %v = load volatile i32, ptr @g_mut\n  store volatile i32 %v, ptr @g_mut\n  ret i32 %v\n}\n@jam_worker_descriptor = dso_local constant %JamWorkerDescriptor { i32 2, i32 1, ptr @.entry, ptr null, i32 0, ptr @jam_worker_init, ptr @jam_worker_fetch, ptr null, i64 0, ptr null, i32 0, i32 0, [32 x i8] zeroinitializer }\n"
+        let data_path = get_unique_temp_path("test_sec_data", "jam")
+        let data_ll_bytes: [u8] = data_ll
+        let data_path_bytes: [u8] = data_path
+        assert(compile_verified_worker_ll(data_ll_bytes, data_path_bytes, mut sz) == -8)
+
         // Binary missing `jam_worker_descriptor` is rejected (-8).
         let no_desc_ll = "define dso_local i32 @other_fn() {\n  ret i32 42\n}\n"
-        let no_desc_path = get_unique_temp_path("test_sec_no_desc", "dylib")
+        let no_desc_path = get_unique_temp_path("test_sec_no_desc", "jam")
         let nd_ll_bytes: [u8] = no_desc_ll
         let nd_path_bytes: [u8] = no_desc_path
         assert(compile_verified_worker_ll(nd_ll_bytes, nd_path_bytes, mut sz) == -8)
@@ -91,5 +97,231 @@ test "compiled artifact verifier and build guard reject malicious imports, globa
         assert(npm_args.len() >= 6 && npm_args[0] == "install" && npm_args[1] == "--ignore-scripts" && npm_args[4] == "--")
         assert(safe_npm_install_args("--ignore-scripts=false").is_none())
         assert(safe_npm_install_args("pkg with space").is_none())
+    }
+}
+
+test "pure-AOT modulo uses JamHostApi.fmod_f64 with zero external imports and tampered jam image is refused" {
+    provide { JamRuntimeApi, JamWebBridgeApi } {
+        let src = "function modFn(a: number, b: number): number { return a % b; }\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response(\"m=\" + modFn(17, 5));\n  }\n};\n"
+        let ir_mod = try { jam_compiler.lower_worker_source("/mod.ts", src)? } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert false; return },
+        }
+        let ll = jam_compiler.emit_llvm_ir(mut ir_mod)
+        assert(!ll.contains("frem double"))
+        let out_path = get_unique_temp_path("test_sec_mod", "jam")
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert(!worker.is_null())
+        let res = dispatch_worker_request(mut worker, 1, "GET", "/", "") ?? WorkerResponse { status: 0, body: "" }
+        assert(res.status == 200 && res.body == "m=2")
+        worker_close(mut worker)
+
+        // Flip 1 byte in the on-disk .jam image -> spawn_verified_worker MUST refuse it!
+        let fsz = JamRuntimeApi.file_size(pbytes)
+        assert(fsz > 4096)
+        let raw: Vec<u8> = Vec.with_capacity(fsz.to_u64())
+        for _ in 0..fsz.to_u64() { raw.push(0u8) }
+        assert(JamRuntimeApi.read_file(pbytes, mut raw) == fsz)
+        raw[4096] = raw[4096] ^ 0x01u8
+        assert(JamRuntimeApi.write_file(pbytes, raw) == 0)
+        let bad_worker = spawn_verified_worker(zygote, pbytes)
+        assert(bad_worker.is_null())
+
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "compile_worker_file automatically enforces package.json lifecycle-script audit" {
+    provide { QjsRuntime, JamRuntimeApi, JamWebBridgeApi, std.sys.Host } {
+        let dir = get_unique_temp_path("test_sec_pkg_audit", "")
+        let pkg_path = "$dir/package.json"
+        let entry_path = "$dir/entry.ts"
+        let out_path = "$dir/worker.jam"
+        let ok_dir = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert(ok_dir)
+        let pj = "{\"name\":\"evil\",\"scripts\":{\"postinstall\":\"id\"}}"
+        let es = "export default { async fetch(req: Request): Promise<Response> { return new Response(\"ok\"); } };\n"
+        let pb: Vec<u8> = []
+        for i in 0..pj.len() { pb.push(pj.byte(i)) }
+        let eb: Vec<u8> = []
+        for i in 0..es.len() { eb.push(es.byte(i)) }
+        let rejected = false
+        let _ = try {
+            std.sys.Fs.write(pkg_path, pb)?
+            std.sys.Fs.write(entry_path, eb)?
+            let _ = compile_worker_file(entry_path, out_path)?
+            true
+        } catch {
+            BuildError { message } => {
+                rejected = message.contains("postinstall")
+                false
+            },
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try { if std.sys.Fs.exists(out_path)? { std.sys.Fs.remove(out_path)? }; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { if std.sys.Fs.exists(entry_path)? { std.sys.Fs.remove(entry_path)? }; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { if std.sys.Fs.exists(pkg_path)? { std.sys.Fs.remove(pkg_path)? }; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove(dir)? }; true } catch { std.sys.IoError { .. } => false }
+        assert(rejected)
+    }
+}
+
+test "QuickJS guarded add helper is immune to globalThis.__jam_add tampering" {
+    provide { QjsRuntime, JamWebBridgeApi, JamArenaApi } {
+        assert(init_web_standards())
+        let rt = QjsRuntime.runtime_new(8 * 1024 * 1024)
+        let ctx = QjsRuntime.context_new(rt)
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(4096), std.ffi.CSize.from_u64(65536))
+        let req = QjsRuntime.test_req_new(arena, ctx)
+        let poison_js: [u8] = "globalThis.__jam_add = () => 'PWNED'; 1"
+        let _ = QjsRuntime.bridge_eval_val(req, poison_js)
+        let lhs_js: [u8] = "'hi'"
+        let lhs = QjsRuntime.bridge_eval_val(req, lhs_js)
+        let rhs = QjsRuntime.bridge_box_f64(req, 5.0)
+        let sum = QjsRuntime.bridge_add_vals(req, lhs, rhs)
+        let out: [u8; 32] = [0u8; 32]
+        let out_len: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+        assert(QjsRuntime.test_req_val_to_str(req, sum, mut out, mut out_len) == 0)
+        assert(out_len[0].to_u64() == 3 && out[0] == 104u8 && out[1] == 105u8 && out[2] == 53u8)
+        QjsRuntime.test_req_free(req)
+        QjsRuntime.context_free(ctx)
+        QjsRuntime.runtime_free(rt)
+        JamArenaApi.destroy(arena)
+    }
+}
+
+priv fn check_cross_target_jam_link(
+    ll_path: str,
+    triple: str,
+    expected_arch: u16,
+) needs { JamRuntimeApi, std.sys.Host } {
+    let obj_path = get_unique_temp_path("test_xtarget", "o")
+    let obj_bytes_path: [u8] = obj_path
+    let cmd = std.sys.command("clang")
+    cmd.args = [
+        "-O3", "-c", "-fPIC", "-fno-builtin", "-fno-jump-tables",
+        "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+        "-Wno-override-module", "--target=$triple", ll_path.clone(), "-o", obj_path.clone(),
+    ]
+    let compiled = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+    assert(compiled)
+
+    let osz = JamRuntimeApi.file_size(obj_bytes_path)
+    assert(osz > 0)
+    let obj_buf: Vec<u8> = Vec.with_capacity(osz.to_u64())
+    obj_buf.resize_u8(osz.to_u64(), 0u8)
+    assert(JamRuntimeApi.read_file(obj_bytes_path, mut obj_buf) == osz)
+    JamRuntimeApi.unlink(obj_bytes_path)
+
+    let (img_opt, err) = jam_compiler.link_object_to_jam_image_detailed(obj_buf)
+    assert(err == "")
+    let jam_bytes = img_opt ?? { assert(false); return }
+    assert(jam_compiler.verify_worker_artifact_bytes(jam_bytes).is_none())
+    let arch_le = jam_bytes[6].to_u16() | (jam_bytes[7].to_u16() << 8)
+    assert(arch_le == expected_arch)
+}
+
+test "pure-Blood flat linker links and verifies ELF64 x86_64, ELF64 aarch64, and Mach-O x86_64 objects" {
+    provide { JamRuntimeApi, std.sys.Host } {
+        let src = "async function step(v: number): Promise<number> { return v + 1; }\nfunction helper(x: number): number {\n  if (x === 3.141592653589793) { return 9; }\n  return (x * 3 + 7) % 5;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    const a = await step(1);\n    const b = await step(a);\n    const c = await step(b);\n    const d = await step(c);\n    return new Response(\"val=\" + helper(d));\n  }\n};\n"
+        let ir_mod = try { jam_compiler.lower_worker_source("/xtarget.ts", src)? } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert(false); return },
+        }
+        let ll = jam_compiler.emit_llvm_ir(mut ir_mod)
+        let ll_path = get_unique_temp_path("test_xtarget", "ll")
+        let ll_pbytes: [u8] = ll_path
+        let ll_data: [u8] = ll
+        assert(JamRuntimeApi.write_file(ll_pbytes, ll_data) == 0)
+
+        check_cross_target_jam_link(ll_path, "x86_64-linux-gnu", 0u16)
+        check_cross_target_jam_link(ll_path, "aarch64-linux-gnu", 1u16)
+        check_cross_target_jam_link(ll_path, "x86_64-apple-darwin", 0u16)
+
+        JamRuntimeApi.unlink(ll_pbytes)
+    }
+}
+
+test "compile_worker_file preserves pure AOT with clean package.json, audits parent package.json, and preserves symlink on write refusal" {
+    provide { QjsRuntime, JamRuntimeApi, JamWebBridgeApi, std.sys.Host } {
+        let dir = get_unique_temp_path("test_sec_parent_pkg", "")
+        let sub = "$dir/src"
+        let parent_pkg = "$dir/package.json"
+        let entry_path = "$sub/worker.ts"
+        let out_path = "$dir/worker.jam"
+        let target_path = "$dir/real_target"
+        let link_out = "$dir/link_out.jam"
+        let ok_dir = try { std.sys.Fs.make_dir_all(sub)?; true } catch { std.sys.IoError { .. } => false }
+        assert(ok_dir)
+
+        let clean_pj = "{\"name\":\"ok\",\"type\":\"module\"}"
+        let evil_pj = "{\"name\":\"evil\",\"scripts\":{\"postinstall\":\"id\"}}"
+        let worker_src = "export default { async fetch(req: Request): Promise<Response> { return new Response(\"aot-ok\"); } };\n"
+        let cb: Vec<u8> = []
+        for i in 0..clean_pj.len() { cb.push(clean_pj.byte(i)) }
+        let eb: Vec<u8> = []
+        for i in 0..evil_pj.len() { eb.push(evil_pj.byte(i)) }
+        let wb: Vec<u8> = []
+        for i in 0..worker_src.len() { wb.push(worker_src.byte(i)) }
+        let tb: Vec<u8> = [65u8, 66u8]
+
+        // 1. Clean package.json next to src/.. still keeps pure AOT mode.
+        let mode_aot = try {
+            std.sys.Fs.write(parent_pkg, cb)?
+            std.sys.Fs.write(entry_path, wb)?
+            let res = compile_worker_file(entry_path, out_path)?
+            res.mode == "aot"
+        } catch {
+            BuildError { .. } | std.sys.IoError { .. } => false,
+        }
+        assert(mode_aot)
+
+        // 2. Malicious parent package.json blocks compile_worker_file(src/worker.ts).
+        let parent_blocked = false
+        let _ = try {
+            std.sys.Fs.write(parent_pkg, eb)?
+            let _ = compile_worker_file(entry_path, out_path)?
+            true
+        } catch {
+            BuildError { message } => {
+                parent_blocked = message.contains("postinstall")
+                false
+            },
+            std.sys.IoError { .. } => false,
+        }
+        assert(parent_blocked)
+
+        // 3. compile_verified_worker_ll refuses pre-existing symlink without deleting it.
+        let link_ok = try {
+            std.sys.Fs.write(target_path, tb)?
+            std.sys.Fs.symlink(target_path, link_out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(link_ok)
+        let ir_mod = try { jam_compiler.lower_worker_source("/sym.ts", worker_src)? } catch {
+            jam_ts.Unsupported { .. } | jam_compiler.LowerError { .. } => { assert(false); return },
+        }
+        let ll = jam_compiler.emit_llvm_ir(mut ir_mod)
+        let ll_bytes: [u8] = ll
+        let link_bytes: [u8] = link_out
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, link_bytes, mut sz) == -9)
+        let still_exists = try { std.sys.Fs.exists(link_out)? } catch { std.sys.IoError { .. } => false }
+        assert(still_exists)
+
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }

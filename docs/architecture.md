@@ -2,7 +2,7 @@
 
 **Jam** is an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript Workers runtime designed for **maximum density, sub-millisecond cold starts, and near-native throughput** on untrusted code—without embedding a heavyweight JIT engine like V8 or JavaScriptCore.
 
-Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package `jam_ts`), compiling TypeScript and JavaScript workers at deploy time to **LLVM IR → native machine code (`.so`/`.dylib`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes**.
+Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package `jam_ts`), compiling TypeScript and JavaScript workers at deploy time via **LLVM IR → `clang -c` → pure-Blood flat `JAM1` linker (`.jam`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes** with zero `dlopen()`.
 
 ---
 
@@ -17,7 +17,7 @@ Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package
 ### Target Budgets (Design North Stars)
 | Metric | Target | Notes |
 | :--- | :--- | :--- |
-| Cold start (zygote `fork` → first byte) | **< 5 ms** | Pre-warmed zygote + `dlopen` of small `.so` |
+| Cold start (zygote `fork` → first byte) | **< 5 ms** | Pre-warmed zygote + single `mmap()` of flat `.jam` image |
 | Base worker binary + runtime footprint | **~2–6 MB** | vs. ~19 MB+ trimmed JSC / ~95 MB full JIT runtimes |
 | Idle worker RSS (post-CoW fork) | **< 1–2 MB** | Shared `.text` + base QuickJS-NG pages across forks |
 | Typed TS hot-path throughput | **≥ Bun 1.5 AOT** | LLVM `-O3` optimizations + zero refcounting on arena/stack values |
@@ -27,7 +27,7 @@ Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package
 | Environment | Role | Isolation Primitives | Event Loop / Transport |
 | :--- | :--- | :--- | :--- |
 | **Linux (x86_64, ARM64)** | Production | `unshare`/namespaces, `cgroups v2`, `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf`, `memfd` | `io_uring` / `epoll`, Unix `socketpair` + `memfd` shm |
-| **macOS (ARM64, x86_64)** | Local Dev | `fork` + `dlopen` + `setrlimit` (graceful non-Linux fallback) | `kqueue`, Unix `socketpair` + POSIX `shm` |
+| **macOS (ARM64, x86_64)** | Local Dev | `fork` + anonymous unlinked FD + `MAP_JIT` + `setrlimit` (graceful non-Linux fallback) | `kqueue`, Unix `socketpair` + POSIX `shm` |
 
 ---
 
@@ -42,12 +42,12 @@ flowchart TD
         Bundler["Whole-Program Bundler & Linker"]
         Analyzer["Fixpoint Type, Escape & Capture Analysis"]
         Codegen["Jam SSA IR -> LLVM IR (.ll)"]
-        LLVM["opt -O3 / llc / clang -shared"]
-        Verify["ELF / Mach-O Artifact Verifier"]
+        LLVM["clang -O3 -c -fPIC -> Blood jam_linker"]
+        Verify["JAM1 Verifier (Bounds + SHA-256 + Ed25519)"]
         Deps --> TSFront --> Bundler --> Analyzer --> Codegen --> LLVM --> Verify
     end
     Upload --> BuildSandbox
-    Verify --> Store["Compiled Worker Artifact (.so / .dylib + Metadata)"]
+    Verify --> Store["Compiled Worker Artifact (.jam Flat Image)"]
 
     subgraph RuntimeHost["Jam Host Process (Blood + Native I/O)"]
         Ingress["HTTP / WS Ingress & Router"]
@@ -59,12 +59,12 @@ flowchart TD
         Pool <--> CapProxy
     end
 
-    Store -. "dlopen() before lockdown" .-> Worker1
+    Store -. "sealed memfd mmap() (zero dlopen)" .-> Worker1
     Zygote -- "fork() < 5ms" --> Worker1
 
     subgraph Worker1["Sandboxed Worker Process (seccomp + namespaces + cgroups, 0 Net/FS Syscalls)"]
         Loop["Single-Threaded Async Event Loop"]
-        AOT["AOT Native Machine Code (.so) + Static Stack Table"]
+        AOT["AOT Native Machine Code (.jam) + Static Stack Table"]
         Arena["Per-Request Bump Arenas (Tier 2)"]
         QJS["QuickJS-NG via Thin C Adapter (Tier 3 Fallback)"]
         Loop <--> AOT
@@ -111,7 +111,7 @@ jam/
 │   │       ├── bundler/          # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
 │   │       ├── ir/               # Jam SSA IR, async state-machine lowering, guard insertion
 │   │       ├── llvm/             # Direct LLVM IR (.ll) emitter (named ABI constants)
-│   │       └── security/         # Blood-native ELF64/Mach-O static artifact verifier
+│   │       └── security/         # Pure-Blood flat `.o` -> `.jam` linker (`jam_linker.blood`) & `JAM1` verifier
 │   ├── runtime/                  # High-performance runtime & sandbox (`jam_runtime`)
 │   │   ├── src/                  # Event loop, FFI, IPC, HTTP host proxy, zygote fork server, build engine
 │   │   │   ├── runtime.blood     # Core runtime setup and preflight integration
@@ -121,7 +121,7 @@ jam/
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
 │   │   │   └── ipc/              # Backpressured host/worker IPC, zygote process fork-servers (zygote.blood, host_ipc.blood)
 │   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
-│   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .so, bump arenas, _Static_assert layout locks
+│   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .jam, bump arenas, _Static_assert layout locks
 │   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
 │   │   │   ├── qjs_adapter.h/.c  # Thin, swappable adapter over QuickJS-NG
 │   │   │   ├── web_bridge.h / .c # Reverse-FFI Web API bridge with 1 KiB stack fast-path
@@ -166,8 +166,8 @@ Rather than depending on an external full TypeScript type checker, Jam owns a pu
 ### Untrusted Build Security
 Because both `npm` and compilers (`opt`/`llc`/`clang`) are high-value attack surfaces:
 1. **Dependency fetch:** Runs in an isolated fetcher with `--ignore-scripts` (no `postinstall` execution).
-2. **Ephemeral build sandbox:** `jam_ts`, the Jam bundler/analyzer, and LLVM (`opt`/`llc`/`clang`) execute inside a fresh, **network-less** sandboxed container/process with strict caps on wall time, CPU time, RAM, temporary disk, and output `.so` size.
-3. **Artifact verification:** Before an emitted `.so` (Linux ELF) or `.dylib` (macOS Mach-O) is published to the artifact store, the verifier validates:
+2. **Ephemeral build sandbox:** `jam_ts`, the Jam bundler/analyzer, and LLVM (`clang -c`) execute inside a fresh, **network-less** sandboxed container/process with strict caps on wall time, CPU time, RAM, temporary disk, and output `.jam` size.
+3. **Artifact verification:** Before an emitted `.jam` (`JAM1`) flat image is published to the artifact store, the verifier validates:
    - Only expected `jam_*` runtime symbols are imported (no direct `libc` `open`/`socket`/`execve`/`syscall` imports).
    - Valid section layout (no writable+executable `WX` segments, valid `.jam_frames` metadata table, bounded binary size).
    - Standard exported worker entrypoint symbols (`jam_worker_descriptor`).
@@ -192,7 +192,7 @@ jam_ts SyntaxTree + Bindings + WorkerTypes (Narrowed IrTypes)
   ──▶ Jam SSA IR (desugared control flow, explicit guards, capture cells, escape tags)
   ──▶ Async Lowering (async/await -> explicit state-machine structs + resume fns)
   ──▶ Direct LLVM IR (.ll) Emitter (written in Blood)
-  ──▶ opt -O3  ──▶  llc -relocation-model=pic  ──▶  clang -shared  ──▶  worker.so / .dylib
+  ──▶ clang -O3 -c -fPIC -fno-builtin  ──▶  jam_linker.blood  ──▶  worker.jam (JAM1)
 ```
 
 Emitting `.ll` directly from Blood gives full control over:
@@ -237,7 +237,7 @@ Native LLVM loops bypass QuickJS's bytecode interrupt checks, so Jam enforces **
 
 ### Static Stack-Trace Frame Table
 To produce accurate TypeScript stack traces without DWARF bloat or runtime overhead on the happy path:
-- Each compiled `.so` embeds a compact read-only `.jam_frames` section mapping integer `frame_id`s to `(file_idx, line, col, fn_name)` (derived from `jam_ts` `Span`s and `LineIndex`).
+- Each compiled `.jam` embeds a compact pointer-free `JamImageFrame` table referencing NUL-terminated strings in `.rodata` mapping integer `frame_id`s to `(file_idx, line, col, fn_name)` (derived from `jam_ts` `Span`s and `LineIndex`).
 - AOT functions push/pop a tiny integer `frame_id` on a thread-local shadow stack *only* across calls that can throw (elided completely for leaf/non-throwing math functions).
 - On exception creation, the runtime walks the AOT shadow stack and merges it with QuickJS-NG's JS stack frames into a single standard `Error.stack` string.
 
@@ -273,7 +273,7 @@ All interaction between Blood/LLVM IR and QuickJS-NG passes through a small, fla
 2. **Cold start (`< 5 ms`):**
    - Pool Manager requests a worker for `(tenant_id, artifact_id)` and passes a fresh pre-connected IPC `socketpair` FD + read-only artifact FD (`memfd` or read-only path).
    - Zygote calls `fork()` (sharing read-only runtime pages via Copy-on-Write).
-   - Child closes unrelated FDs, calls `dlopen()` on the verified worker `.so`, resolves `jam_worker_descriptor`, and moves into its tenant's `cgroup v2` (CPU/RAM/PID limits).
+   - Child closes unrelated FDs (via `close_range` / `/proc/self/fd`), prepares isolation (rlimits, `PR_SET_DUMPABLE=0`, namespaces, capabilities drop, `PR_SET_NO_NEW_PRIVS`), maps the verified `.jam` image from its sealed `memfd` (`PROT_READ | PROT_EXEC` + `PROT_READ`, zero `dlopen()`), closes the FD, and seals with `MDWE` + `seccomp-bpf`.
 3. **Sandbox lockdown (before executing a single byte of untrusted module init):**
    - Enter Linux **namespaces** (`CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`/`CLONE_NEWUTS`/`CLONE_NEWIPC`, empty read-only root via `pivot_root`).
    - Drop all capabilities and set `PR_SET_NO_NEW_PRIVS`.
@@ -283,7 +283,7 @@ All interaction between Blood/LLVM IR and QuickJS-NG passes through a small, fla
    - Enter the single-threaded async event loop serving concurrent requests over the IPC channel.
 
 ### macOS Dev Parity
-On macOS, the exact same zygote `fork()` → `dlopen()` → IPC event loop runs, substituting `setrlimit` for cgroups and omitting Linux-only namespaces/`seccomp-bpf` (with a prominent dev-mode warning). All compiler, IPC, arena, and WinterCG behavior stays 100% identical.
+On macOS, the exact same zygote `fork()` → anonymous unlinked FD → `MAP_JIT` `JAM1` mapping → IPC event loop runs, substituting `setrlimit` for cgroups and omitting Linux-only namespaces/`seccomp-bpf` (with a prominent dev-mode warning). All compiler, IPC, arena, and WinterCG behavior stays 100% identical.
 
 ### Pool & Density Management
 - **Scale-to-zero:** Tenants with zero active traffic consume zero processes and zero RAM.
@@ -440,6 +440,6 @@ checks.
 | :--- | :--- | :--- |
 | **Escape analysis bugs across `async` closures** | A dangling pointer into a reset per-request arena causes memory corruption inside the worker. | Strictly conservative static analysis: default to Tier-3 QuickJS heap whenever escape is uncertain; test with ASan/UBSan in CI. |
 | **QuickJS `JSValue` refcount leaks on exceptions/deopts** | QuickJS-NG requires exact `JS_DupValue`/`JS_FreeValue` pairing across every control-flow exit. | Track Tier-3 handles created during a request in a deterministic request cleanup table + LLVM unwind landing pads, verified by QuickJS's built-in runtime leak assertions (`JS_FreeRuntime`). |
-| **Zygote ↔ `.so` ABI drift** | Updating the runtime host could break already-compiled worker `.so` artifacts. | Version `jam_worker_descriptor.abi_version` strictly; keep `packages/runtime/c/aot_abi.h` minimal and stable, and support rolling recompilation on ABI bumps. |
+| **Zygote ↔ `.jam` ABI drift** | Updating the runtime host could break already-compiled worker `.jam` artifacts. | Version `jam_worker_descriptor.abi_version` strictly; keep `packages/runtime/c/aot_abi.h` minimal and stable, and support rolling recompilation on ABI bumps. |
 | **LLVM `-O3` deploy-time latency** | Slow deploy builds hurt developer experience. | Use `-O0`/`-O1` in `jam dev` for sub-second iteration and `-O3` only in production `jam build`; cache compiled `node_modules` IR/object units by content hash. |
 | **v1 IPC capability breadth** | Supporting HTTP, `fetch`, WS/SSE, KV, SQLite, and RPC from v1 is a large surface. | Build all capabilities atop one uniform multiplexed stream/RPC framing layer (`stream_id` + `opcode`) so each binding is a small, isolated codec module. |

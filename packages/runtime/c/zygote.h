@@ -30,7 +30,7 @@ int32_t jam_zygote_recv_spawn_req(
 int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t artifact_fd);
 void jam_zygote_exit(int32_t code);
 
-/* Worker C-ABI runtime & per-slot execution primitives (dlopen, seccomp, ITIMER, QuickJS). */
+/* Worker C-ABI runtime & per-slot execution primitives (flat JAM1 mmap, seccomp, ITIMER, QuickJS). */
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,

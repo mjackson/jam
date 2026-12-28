@@ -50,46 +50,48 @@ pub struct BuildResult {
     pub modules: u64 = 1
 }
 
-priv fn verify_artifact_file_via_os(path: [u8]) -> Option<str> needs { JamRuntimeApi } {
-    let sz_i64 = JamRuntimeApi.file_size(path)
-    if sz_i64 < 0 {
-        return .Some("failed to open or stat artifact file")
-    }
-    let sz = sz_i64.to_u64()
-    if sz > 16777216 {
-        return .Some("artifact exceeds maximum permitted size cap")
-    }
-    let buf: Vec<u8> = Vec.with_capacity(sz)
-    for _ in 0..sz { buf.push(0) }
-    let got = JamRuntimeApi.read_file(path, mut buf)
-    if got != sz_i64 {
-        return .Some("short read while reading artifact")
-    }
-    jam_compiler.verify_worker_artifact_bytes(buf, 16777216)
-}
-
 pub fn compile_verified_worker_ll(
     ll_bytes: [u8],
     out_path: [u8],
     mut out_artifact_bytes: [u64],
 ) -> i32 needs { JamRuntimeApi } {
-    if out_path.len() == 0 || out_path[0] == 45 || out_path[0] == 64 { // '-' is 45, '@' is 64
+    if out_path.len() == 0 || out_path.len() >= 512 || out_path[0] == 45 || out_path[0] == 64 { // '-' is 45, '@' is 64
         return -1
     }
-    let rc = JamRuntimeApi.compile_ll_rlimit(ll_bytes, out_path)
+    for b in out_path {
+        if b == 0u8 { return -1 }
+    }
+    let tmp_obj_path = get_unique_temp_path("worker_obj", "o")
+    let tmp_obj_bytes: [u8] = tmp_obj_path
+    let rc = JamRuntimeApi.compile_ll_rlimit(ll_bytes, tmp_obj_bytes)
     if rc != 0 {
+        JamRuntimeApi.unlink(tmp_obj_bytes)
         return rc
     }
-    if verify_artifact_file_via_os(out_path).is_some() {
-        JamRuntimeApi.unlink(out_path)
-        return -8
-    }
-    let sz = JamRuntimeApi.file_size(out_path)
-    if sz < 0 {
+    let obj_sz_i64 = JamRuntimeApi.file_size(tmp_obj_bytes)
+    if obj_sz_i64 <= 0 || obj_sz_i64.to_u64() > 33554432u64 {
+        JamRuntimeApi.unlink(tmp_obj_bytes)
         return -7
     }
+    let obj_sz = obj_sz_i64.to_u64()
+    let obj_buf: Vec<u8> = Vec.with_capacity(obj_sz)
+    for _ in 0..obj_sz { obj_buf.push(0u8) }
+    let got = JamRuntimeApi.read_file(tmp_obj_bytes, mut obj_buf)
+    JamRuntimeApi.unlink(tmp_obj_bytes)
+    if got != obj_sz_i64 {
+        return -7
+    }
+    let jam_bytes = jam_compiler.link_object_to_jam_image(obj_buf) ?? {
+        return -8
+    }
+    if jam_compiler.verify_worker_artifact_bytes(jam_bytes, 16777216u64).is_some() {
+        return -8
+    }
+    if JamRuntimeApi.write_file(out_path, jam_bytes) != 0 {
+        return -9
+    }
     if out_artifact_bytes.len() > 0 {
-        out_artifact_bytes[0] = sz.to_u64()
+        out_artifact_bytes[0] = jam_bytes.len()
     }
     0
 }
@@ -109,7 +111,7 @@ pub fn compile_ll_to_shared(
     let out_sz: [u64; 1] = [0]
     let rc = compile_verified_worker_ll(ll_bytes, out_path_bytes, mut out_sz)
     if rc != 0 {
-        fail BuildError { message: "failed to compile LLVM IR to shared library: rc = $rc" }
+        fail BuildError { message: "failed to build verified JAM1 worker image: rc = $rc" }
     }
 
     let ll_path = "${out_path}.ll"
@@ -136,8 +138,8 @@ pub fn compile_ll_to_shared(
     }
 }
 
-/// Compile a single-file TypeScript/JavaScript worker source string to a native shared
-/// library (`.dylib` on macOS, `.so` on Linux). Uses pure AOT LLVM IR when the worker
+/// Compile a single-file TypeScript/JavaScript worker source string to a verified
+/// relocation-free `JAM1` flat worker image (`.jam`). Uses pure AOT LLVM IR when the worker
 /// lowers cleanly, and transparently falls back to the hybrid bundler + precompiled
 /// QuickJS-NG bytecode + dual-entry AOT thunks when dynamic JS features are used.
 pub fn compile_worker_source(
@@ -167,16 +169,97 @@ pub fn compile_worker_source(
     compile_ll_to_shared(ll_text, out_path, keep_ll, "hybrid", graph.modules.len())?
 }
 
+priv fn audit_package_json_file_fail_closed(path: str) needs { std.sys.Fs } fails { BuildError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => {
+            fail BuildError { message: "package.json security audit failed: cannot stat '$path'" }
+        },
+    }
+    if !exists { return }
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            fail BuildError { message: "package.json security audit failed: cannot read '$path'" }
+        },
+    }
+    let text = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => {
+            fail BuildError { message: "package.json security audit failed for '$path': invalid UTF-8" }
+        },
+    }
+    if audit_package_json(text) is .Some(reason) {
+        fail BuildError { message: "package.json security audit failed for '$path': $reason" }
+    }
+}
+
+priv fn audit_workspace_manifests(entry_path: str, vfs: jam_compiler.ModuleVfs) needs { std.sys.Fs } fails { BuildError } {
+    let audited: Set<str> = Set.new()
+    // 1. Audit all package.json manifests already loaded into VFS.
+    for path in vfs.files.keys() {
+        if path == "package.json" || path.ends_with("/package.json") {
+            audited.insert(path.clone())
+            if vfs.files.lookup(path) is .Some(pj) {
+                if audit_package_json(pj) is .Some(reason) {
+                    fail BuildError { message: "package.json security audit failed for '$path': $reason" }
+                }
+            }
+        }
+    }
+    // 2. Audit ancestor package.json files above entry_path (covers proj/src/worker.ts + proj/package.json).
+    let dir = std.path.normalize(std.path.parent(entry_path) ?? ".")
+    loop {
+        if dir.is_empty() { dir = "." }
+        let cand = std.path.normalize(std.path.join(dir, "package.json"))
+        if !audited.contains(cand) {
+            audited.insert(cand.clone())
+            audit_package_json_file_fail_closed(cand)?
+        }
+        if dir == "." || dir == "/" { break }
+        let next = std.path.normalize(std.path.parent(dir) ?? ".")
+        if next == dir { break }
+        dir = move next
+    }
+    // 3. Audit package.json for any imported file residing under node_modules/.
+    for path in vfs.files.keys() {
+        let nm_pos: Option<u64> = try { .Some(path.find("/node_modules/")?) } catch { std.NotFound { .. } => .None }
+        if nm_pos is .Some(pos) {
+            let prefix = path[0..pos + 14].clone()
+            let rest = path[pos + 14..path.len()].clone()
+            let parts = rest.split("/")
+            let pkg_rel = if !parts.is_empty() && parts[0].starts_with("@") && parts.len() >= 2 {
+                "${parts[0]}/${parts[1]}"
+            } else if !parts.is_empty() {
+                parts[0].clone()
+            } else {
+                ""
+            }
+            if !pkg_rel.is_empty() {
+                let pj_path = std.path.normalize("${prefix}${pkg_rel}/package.json")
+                if !audited.contains(pj_path) {
+                    audited.insert(pj_path.clone())
+                    audit_package_json_file_fail_closed(pj_path)?
+                }
+            }
+        }
+    }
+}
+
 /// Compile a TypeScript/JavaScript worker entry file on disk (single-file pure AOT
-/// or multi-file ESM/CJS/JSON hybrid bundle) to a native shared library.
+/// or multi-file ESM/CJS/JSON hybrid bundle) to a verified `JAM1` flat worker image.
 pub fn compile_worker_file(
     entry_path: str,
     out_path: str,
     keep_ll: bool = false,
 ) -> BuildResult needs { QjsRuntime, JamRuntimeApi, std.sys.Fs } fails { BuildError, std.sys.IoError } {
-    let vfs = jam_compiler.vfs_load_entry_graph(entry_path)?
     let norm_entry = std.path.normalize(entry_path)
-    if vfs.files.len() == 1 && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx")) {
+    let vfs = jam_compiler.vfs_load_entry_graph(norm_entry)?
+    audit_workspace_manifests(norm_entry, vfs)?
+    let non_pkg_count: u64 = 0
+    for path in vfs.files.keys() {
+        if path != "package.json" && !path.ends_with("/package.json") {
+            non_pkg_count += 1
+        }
+    }
+    if non_pkg_count == 1 && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx")) {
         if vfs.files.lookup(norm_entry) is .Some(source) {
             return compile_worker_source(norm_entry, source, out_path, keep_ll)?
         }
@@ -190,7 +273,7 @@ pub fn compile_worker_file(
 }
 
 /// Compile a bundled multi-file TS/JS/ESM/CJS/JSON worker graph into a hybrid
-/// AOT + precompiled QuickJS-NG bytecode native shared library (`.dylib`/`.so`).
+/// AOT + precompiled QuickJS-NG bytecode `JAM1` flat worker image (`.jam`).
 pub fn emit_bundled_worker_ll(
     vfs: jam_compiler.ModuleVfs,
     entry_path: str,

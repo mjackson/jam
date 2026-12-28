@@ -197,14 +197,13 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
     limits, LRU idle eviction under host memory pressure, crash-loop backoff,
     and zero-downtime artifact swaps.
 - [ ] **Supply-chain hardening, DX & fuzzing:**
-  - Enforce symlink canonicalization (`realpath`) confinement inside the
-    workspace root in `packages/compiler/src/bundler/resolve.blood`.
-  - Sign verified artifacts (`artifact_hash`) with Ed25519 at build time and
-    verify signatures in the host before spawn.
+  - Sign verified `JAM1` artifacts at build time (`sign_jam_artifact`) and
+    verify Ed25519 signatures (`verify_worker_artifact_signed`) in the host
+    before spawn.
   - Add `jam dev` watch/reload (`-O0`/`-O1`), minimal `jam.json` config,
     lightweight runtime metrics (cold starts, active workers, RSS/PSS,
-    preemptions/OOMs), and continuous fuzzing of the IPC decoder, ELF64/Mach-O
-    verifier, and AOT compiler.
+    preemptions/OOMs), and continuous fuzzing of the IPC decoder, `JAM1`
+    linker/verifier, and AOT compiler.
 
 **Acceptance:** Hono + Zod + `jose` + React SSR deploy, pass Ed25519 + binary
 verification, and run behind the pool supervisor; a 500-tenant scale-to-zero /
@@ -217,8 +216,9 @@ clean under `--asan`/`--ubsan`.
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
-  - Add empty read-only root (`CLONE_NEWNS` + `pivot_root`) after sealed-`memfd`
-    `dlopen()` so workers have zero filesystem visibility.
+  - Add empty read-only root (`CLONE_NEWNS` + `pivot_root`) before mapping the
+    anonymous sealed-`memfd` `.jam` (`JAM1`) image so workers have zero
+    filesystem visibility.
   - Gate Linux CI (`linux-x64`, `linux-arm64`) on live kernel adversarial tests
     confirming forbidden syscalls (`openat`, `socket`, `connect`, `fork`,
     `clone`, `execve`) terminate with `SIGSYS`, and live `cgroups v2`

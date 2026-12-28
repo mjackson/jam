@@ -8,11 +8,13 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -478,22 +480,84 @@ static int copy_cpath(const uint8_t *path, size_t path_len, char out[512]) {
 int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {
     char cpath[512];
     if (copy_cpath(path, path_len, cpath) != 0) return -1;
-    FILE *f = fopen(cpath, "rb");
-    if (!f) return -1;
-    long sz = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
-    fclose(f);
-    return sz >= 0 ? (int64_t)sz : -1;
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    int ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0);
+    close(fd);
+    return ok ? (int64_t)st.st_size : -1;
 }
 
 int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap) {
     char cpath[512];
     if (copy_cpath(path, path_len, cpath) != 0 || (!out_buf && out_cap > 0)) return -1;
-    FILE *f = fopen(cpath, "rb");
-    if (!f) return -1;
-    size_t got = out_cap > 0 ? fread(out_buf, 1, out_cap, f) : 0;
-    int err = ferror(f);
-    fclose(f);
-    return err ? -1 : (int64_t)got;
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    size_t got = 0;
+    while (got < out_cap) {
+        ssize_t n = read(fd, out_buf + got, out_cap - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    return (int64_t)got;
+}
+
+int32_t jam_os_write_file(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len) {
+    char cpath[512];
+    if (copy_cpath(path, path_len, cpath) != 0 || (!data && len > 0)) return -1;
+    struct stat lst;
+    if (lstat(cpath, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        return -2;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    uint8_t rnd[8];
+    if (jam_os_fill_random(rnd, sizeof(rnd)) != 0) {
+        return -2;
+    }
+    char hex[17];
+    for (size_t i = 0; i < sizeof(rnd); i++) {
+        hex[i * 2] = kHex[(rnd[i] >> 4) & 0x0Fu];
+        hex[i * 2 + 1] = kHex[rnd[i] & 0x0Fu];
+    }
+    hex[16] = '\0';
+    char tmp_path[512];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%s", cpath, hex);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        return -1;
+    }
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -2;
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = write(fd, data + written, len - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(fd);
+            unlink(tmp_path);
+            return -3;
+        }
+        written += (size_t)n;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        return -4;
+    }
+    if (rename(tmp_path, cpath) != 0) {
+        unlink(tmp_path);
+        return -5;
+    }
+    return 0;
 }
 
 void jam_os_unlink(const uint8_t *path, size_t path_len) {
@@ -517,9 +581,10 @@ int32_t jam_os_compile_ll_rlimit(
     if (out_cstr[0] == '-' || out_cstr[0] == '@') {
         return -1;
     }
-    static uint32_t g_ll_seq = 0;
+    static _Atomic uint32_t g_ll_seq = 0;
+    uint32_t seq = atomic_fetch_add_explicit(&g_ll_seq, 1u, memory_order_relaxed) + 1u;
     char ll_cstr[512];
-    int ln = snprintf(ll_cstr, sizeof(ll_cstr), "%s.%d.%u.ll", out_cstr, (int)getpid(), ++g_ll_seq);
+    int ln = snprintf(ll_cstr, sizeof(ll_cstr), "%s.%d.%u.ll", out_cstr, (int)getpid(), seq);
     if (ln <= 0 || (size_t)ln >= sizeof(ll_cstr)) {
         return -1;
     }
@@ -539,7 +604,10 @@ int32_t jam_os_compile_ll_rlimit(
         }
         written += (size_t)n;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        unlink(ll_cstr);
+        return -3;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -558,10 +626,9 @@ int32_t jam_os_compile_ll_rlimit(
         lim.rlim_max = 0;
         (void)setrlimit(RLIMIT_CORE, &lim);
         char *argv[] = {
-            "clang", "-O3", "-fPIC", "-shared", "-Wno-override-module",
-#if defined(__linux__)
-            "-nostartfiles", "-Wl,-z,noexecstack",
-#endif
+            "clang", "-O3", "-c", "-fPIC", "-fno-builtin",
+            "-fno-jump-tables", "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables", "-Wno-override-module",
             "-o", out_cstr, "--", ll_cstr, NULL
         };
         execvp("clang", argv);

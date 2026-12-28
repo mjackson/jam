@@ -27,6 +27,8 @@ typedef struct JamTrackedHandle {
 
 #define JAM_QJS_MAX_PENDING_FETCHES 64u
 #define JAM_QJS_MAX_TIMERS          256u
+#define JAM_QJS_MAX_TIMER_ARGS      64
+#define JAM_QJS_MAX_REQ_HANDLES     16384u
 
 typedef struct JamPendingFetch {
     uint32_t stream_id;
@@ -67,6 +69,8 @@ struct JamQjsContext {
     uint32_t next_fetch_gen;
     JamQjsTimer timers[JAM_QJS_MAX_TIMERS];
     uint32_t next_timer_id;
+    /* Tamper-proof hidden JS `+` helper (never stored on globalThis). */
+    JSValue add_fn;
 };
 
 static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
@@ -87,9 +91,32 @@ static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
         }
     }
     if (qctx->req_handle_count == qctx->req_handle_cap) {
+        if (qctx->req_handle_cap >= JAM_QJS_MAX_REQ_HANDLES) {
+            if (qctx->active_req) {
+                static const uint8_t kHandleCapMsg[] = "JS handle table limit exceeded";
+                qctx->active_req->has_exception = 1;
+                qctx->active_req->res_status = 507;
+                qctx->active_req->exc_msg_ptr = kHandleCapMsg;
+                qctx->active_req->exc_msg_len = sizeof(kHandleCapMsg) - 1u;
+            }
+            (void)JS_ThrowOutOfMemory(qctx->ctx);
+            JS_FreeValue(qctx->ctx, v);
+            return 0;
+        }
         size_t next_cap = qctx->req_handle_cap == 0 ? 64 : qctx->req_handle_cap * 2;
+        if (next_cap > JAM_QJS_MAX_REQ_HANDLES) {
+            next_cap = JAM_QJS_MAX_REQ_HANDLES;
+        }
         JamTrackedHandle *grown = (JamTrackedHandle *)realloc(qctx->req_handles, next_cap * sizeof(JamTrackedHandle));
         if (!grown) {
+            if (qctx->active_req) {
+                static const uint8_t kHandleOomMsg[] = "out of memory growing JS handle table";
+                qctx->active_req->has_exception = 1;
+                qctx->active_req->res_status = 507;
+                qctx->active_req->exc_msg_ptr = kHandleOomMsg;
+                qctx->active_req->exc_msg_len = sizeof(kHandleOomMsg) - 1u;
+            }
+            (void)JS_ThrowOutOfMemory(qctx->ctx);
             JS_FreeValue(qctx->ctx, v);
             return 0;
         }
@@ -145,6 +172,11 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     }
     ctx->req_handle_count = 0;
     ctx->req_handle_active = 0;
+    if (ctx->req_handle_cap > 256u) {
+        free(ctx->req_handles);
+        ctx->req_handles = NULL;
+        ctx->req_handle_cap = 0;
+    }
 }
 
 void jam_qjs_release_stream_handles(JamQjsContext *ctx, uint32_t stream_id) {
@@ -163,6 +195,11 @@ void jam_qjs_release_stream_handles(JamQjsContext *ctx, uint32_t stream_id) {
     }
     if (ctx->req_handle_active == 0) {
         ctx->req_handle_count = 0;
+        if (ctx->req_handle_cap > 256u) {
+            free(ctx->req_handles);
+            ctx->req_handles = NULL;
+            ctx->req_handle_cap = 0;
+        }
     }
 }
 
@@ -336,7 +373,7 @@ static void free_timer_slot(JSContext *js_ctx, JamQjsTimer *t) {
         for (int i = 0; i < t->argc; i++) {
             JS_FreeValue(js_ctx, t->args[i]);
         }
-        free(t->args);
+        js_free(js_ctx, t->args);
     }
     memset(t, 0, sizeof(*t));
 }
@@ -381,9 +418,14 @@ static JSValue qjs_set_timeout(JSContext *js_ctx, JSValueConst this_val, int arg
     slot->wake_at_ns = now_ns + (uint64_t)(delay_ms * 1000000.0);
     slot->fn = JS_DupValue(js_ctx, argv[0]);
     slot->argc = argc > 2 ? (argc - 2) : 0;
+    if (slot->argc > JAM_QJS_MAX_TIMER_ARGS) {
+        JS_FreeValue(js_ctx, slot->fn);
+        memset(slot, 0, sizeof(*slot));
+        return JS_ThrowRangeError(js_ctx, "too many timer arguments");
+    }
     slot->args = NULL;
     if (slot->argc > 0) {
-        slot->args = (JSValue *)malloc((size_t)slot->argc * sizeof(JSValue));
+        slot->args = (JSValue *)js_malloc(js_ctx, (size_t)slot->argc * sizeof(JSValue));
         if (!slot->args) {
             JS_FreeValue(js_ctx, slot->fn);
             memset(slot, 0, sizeof(*slot));
@@ -410,9 +452,13 @@ static JSValue qjs_clear_timeout(JSContext *js_ctx, JSValueConst this_val, int a
     if (tid == 0) {
         return JS_UNDEFINED;
     }
+    uint32_t active_sid = qctx->active_req ? qctx->active_req->stream_id : 0u;
     for (size_t i = 0; i < JAM_QJS_MAX_TIMERS; i++) {
         if (qctx->timers[i].active && qctx->timers[i].id == tid) {
-            free_timer_slot(js_ctx, &qctx->timers[i]);
+            /* Scope timer cancellation strictly to the owning stream. */
+            if (qctx->timers[i].stream_id == active_sid) {
+                free_timer_slot(js_ctx, &qctx->timers[i]);
+            }
             break;
         }
     }
@@ -488,6 +534,7 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     wrap->rt_wrap = rt;
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
+    wrap->add_fn = JS_UNDEFINED;
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
@@ -518,6 +565,8 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
         return;
     }
     if (ctx->ctx) {
+        JS_FreeValue(ctx->ctx, ctx->add_fn);
+        ctx->add_fn = JS_UNDEFINED;
         for (size_t i = 0; i < JAM_QJS_MAX_TIMERS; i++) {
             free_timer_slot(ctx->ctx, &ctx->timers[i]);
         }
@@ -721,6 +770,9 @@ static JSValue qjs_aot_thunk_trampoline(
 int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry) {
     if (!ctx || !ctx->ctx || !entry || !entry->name || !entry->thunk_fn) {
         return -1;
+    }
+    if (ctx->thunk_count >= 32767u || entry->arity > 16u) {
+        return -5;
     }
     if (ctx->thunk_count == ctx->thunk_cap) {
         size_t next_cap = ctx->thunk_cap == 0 ? 8 : ctx->thunk_cap * 2;
@@ -933,27 +985,20 @@ uint64_t jam_qjs_bridge_add_vals(JamRequestCtx *req, uint64_t lhs, uint64_t rhs)
     JSContext *js_ctx = req->qjs_ctx->ctx;
     JSValue a = lookup_jsval(req->qjs_ctx, lhs);
     JSValue b = lookup_jsval(req->qjs_ctx, rhs);
-    /* Use JS `+` helper inside QuickJS-NG for 100% ECMAScript ToPrimitive/string/number semantics. */
-    JSValue global = JS_GetGlobalObject(js_ctx);
-    JSValue fn = JS_GetPropertyStr(js_ctx, global, "__jam_add");
-    if (JS_IsException(fn)) {
-        JS_FreeValue(js_ctx, global);
-        capture_qjs_exception(req, js_ctx);
-        return 0;
-    }
-    if (!JS_IsFunction(js_ctx, fn)) {
-        JS_FreeValue(js_ctx, fn);
-        const char *add_src = "globalThis.__jam_add = function(a, b) { return a + b; }; globalThis.__jam_add;";
-        fn = JS_Eval(js_ctx, add_src, strlen(add_src), "<jam:add>", JS_EVAL_TYPE_GLOBAL);
-    }
-    JS_FreeValue(js_ctx, global);
-    if (JS_IsException(fn)) {
-        capture_qjs_exception(req, js_ctx);
-        return 0;
+    /* Use a hidden JS `+` helper stored inside JamQjsContext (never on globalThis)
+     * for 100% ECMAScript ToPrimitive/string/number semantics without tampering risk. */
+    if (!JS_IsFunction(js_ctx, req->qjs_ctx->add_fn)) {
+        const char *add_src = "(function(a, b) { return a + b; })";
+        JSValue compiled = JS_Eval(js_ctx, add_src, strlen(add_src), "<jam:add>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(compiled)) {
+            capture_qjs_exception(req, js_ctx);
+            return 0;
+        }
+        JS_FreeValue(js_ctx, req->qjs_ctx->add_fn);
+        req->qjs_ctx->add_fn = compiled;
     }
     JSValue args[2] = { a, b };
-    JSValue res = JS_Call(js_ctx, fn, JS_UNDEFINED, 2, args);
-    JS_FreeValue(js_ctx, fn);
+    JSValue res = JS_Call(js_ctx, req->qjs_ctx->add_fn, JS_UNDEFINED, 2, args);
     if (JS_IsException(res)) {
         capture_qjs_exception(req, js_ctx);
         return 0;
@@ -1377,7 +1422,7 @@ int32_t jam_qjs_run_next_due_timer(JamQjsContext *ctx, uint64_t now_ns, JamReque
         for (int i = 0; i < t.argc; i++) {
             JS_FreeValue(ctx->ctx, t.args[i]);
         }
-        free(t.args);
+        js_free(ctx->ctx, t.args);
     }
     (void)drain_qjs_jobs(ctx, owner_req);
     ctx->active_req = NULL;

@@ -65,7 +65,19 @@ int32_t jam_sandbox_posture(void);
 /* Apply baseline hardening inside the clean zygote process before accepting spawns. */
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces);
 
-/* Apply full worker lockdown strictly AFTER dlopen() and strictly BEFORE untrusted module init. */
+/* Prepare worker isolation (rlimits, dumpable=0, namespaces, caps drop, NO_NEW_PRIVS)
+ * strictly BEFORE mapping the verified flat JAM1 image. */
+int32_t jam_sandbox_prepare_worker(
+    const JamSandboxConfig *cfg,
+    int32_t zygote_has_namespaces,
+    int32_t *out_posture
+);
+
+/* Seal worker (MDWE + seccomp-bpf) strictly AFTER mapping JAM1 & closing artifact_fd,
+ * and strictly BEFORE executing any worker code or QuickJS. */
+int32_t jam_sandbox_seal_worker(const JamSandboxConfig *cfg);
+
+/* Apply full worker lockdown (prepare + seal). */
 int32_t jam_sandbox_apply_worker(
     const JamSandboxConfig *cfg,
     int32_t zygote_has_namespaces,
@@ -82,7 +94,8 @@ int32_t jam_sandbox_attach_cgroup(
     uint32_t pids_max
 );
 
-/* Create a read-only sealed memfd holding worker .so bytes so workers need zero FS visibility (Linux). */
+/* Create an anonymous, read-only/sealed FD holding verified JAM1 bytes (sealed memfd on Linux;
+ * unlinked temporary file FD on macOS) so workers never open filesystem paths. */
 int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len);
 
 /* Portable classic-BPF seccomp allowlist builder & VM verifier (compiled on all OSes). */

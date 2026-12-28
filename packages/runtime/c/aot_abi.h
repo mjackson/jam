@@ -49,8 +49,8 @@ typedef struct JamQjsThunkEntry {
     JamQjsThunkFn thunk_fn;
 } JamQjsThunkEntry;
 
-/* Flat function-pointer vtable passed to AOT worker .so/.dylib via init_fn.
- * Indices 0..8 are Milestone 1 ABI; indices 9..20 are Milestone 2 extensions. */
+/* Flat function-pointer vtable passed to AOT worker flat images via init_fn.
+ * Indices 0..8 are Milestone 1 ABI; indices 9..24 are Milestone 2+ extensions. */
 struct JamHostApi {
     uint32_t abi_version;         /* field 0  */
     uint32_t reserved;            /* field 1  */
@@ -138,6 +138,8 @@ struct JamHostApi {
         JamRequestCtx *ctx,
         uint8_t *buf, uint64_t len
     );
+    /* Flat .jam image math intrinsic (eliminates external libc fmod imports) */
+    double (*fmod_f64)(double a, double b);                     /* field 24 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -210,7 +212,7 @@ int32_t jam_arena_oom(const JamArena *arena);
 void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes);
 void jam_arena_destroy(JamArena *arena);
 
-/* Host API vtable passed to AOT worker shared libraries on load. */
+/* Host API vtable passed to AOT flat worker images on load. */
 const JamHostApi *jam_host_api_default(void);
 
 #ifdef __cplusplus

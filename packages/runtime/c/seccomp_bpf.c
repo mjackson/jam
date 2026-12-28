@@ -31,7 +31,7 @@
 #define X32_SYSCALL_BIT 0x40000000u
 #define JAM_PROT_EXEC   0x4u
 
-/* Unconditionally allowed syscalls for sandboxed Jam workers (post-dlopen).
+/* Unconditionally allowed syscalls for sandboxed Jam workers (post-mmap).
  * Strictly excludes filesystem open/openat, network socket/connect/bind/listen,
  * process creation fork/vfork/clone/execve, ptrace, and executable memory. */
 static const uint32_t ALLOWED_X86_64[] = {

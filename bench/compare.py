@@ -70,7 +70,7 @@ def run_jam_benchmarks():
 
     # Also measure real TCP HTTP/1.1 keep-alive via `jam serve`
     with tempfile.TemporaryDirectory() as td:
-        so_path = os.path.join(td, "compute.dylib")
+        so_path = os.path.join(td, "compute.jam")
         subprocess.check_call(
             [JAM_BIN, "build", os.path.join(ROOT, "bench", "compute.ts"), "-o", so_path],
             stdout=subprocess.DEVNULL,

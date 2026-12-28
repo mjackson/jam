@@ -463,6 +463,10 @@ static int32_t host_fill_random(JamRequestCtx *ctx, uint8_t *buf, uint64_t len) 
     return jam_os_fill_random(buf, (size_t)len);
 }
 
+static double host_fmod_f64(double a, double b) {
+    return fmod(a, b);
+}
+
 static const JamHostApi g_default_host_api = {
     .abi_version = JAM_AOT_ABI_VERSION,
     .reserved = 0,
@@ -488,6 +492,7 @@ static const JamHostApi g_default_host_api = {
     .clock_now_ns = host_clock_now_ns,
     .clock_epoch_ms = host_clock_epoch_ms,
     .fill_random = host_fill_random,
+    .fmod_f64 = host_fmod_f64,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -503,7 +508,8 @@ _Static_assert(offsetof(JamHostApi, web_call) == 152u, "JamHostApi.web_call offs
 _Static_assert(offsetof(JamHostApi, clock_now_ns) == 160u, "JamHostApi.clock_now_ns offset drift");
 _Static_assert(offsetof(JamHostApi, clock_epoch_ms) == 168u, "JamHostApi.clock_epoch_ms offset drift");
 _Static_assert(offsetof(JamHostApi, fill_random) == 176u, "JamHostApi.fill_random offset drift");
-_Static_assert(sizeof(JamHostApi) == 184u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, fmod_f64) == 184u, "JamHostApi.fmod_f64 offset drift");
+_Static_assert(sizeof(JamHostApi) == 192u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");

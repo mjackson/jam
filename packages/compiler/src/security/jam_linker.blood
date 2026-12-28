@@ -1,0 +1,1553 @@
+namespace jam_compiler
+
+// Pure-Blood flat linker converting a single relocatable `.o` file (ELF64 ET_REL or
+// Mach-O 64-bit MH_OBJECT) into a self-contained, relocation-free `JAM1` flat image.
+// Zero external linker, zero dynamic loader (`dlopen`), zero writable globals,
+// zero undefined external symbols, and zero constructors.
+
+pub const JAM_FORMAT_VERSION: u16 = 1u16
+pub const JAM_ARCH_X86_64: u16 = 0u16
+pub const JAM_ARCH_AARCH64: u16 = 1u16
+pub const JAM_ABI_VERSION: u32 = 2u32
+pub const JAM_HEADER_SIZE: u64 = 192u64
+pub const JAM_FRAME_SIZE: u64 = 20u64
+pub const JAM_THUNK_SIZE: u64 = 12u64
+pub const JAM_PAGE_SIZE: u64 = 4096u64
+pub const JAM_NONE_U32: u32 = 0xFFFFFFFFu32
+pub const JAM_SIG_FLAG_UNSIGNED: u32 = 0u32
+pub const JAM_SIG_FLAG_ED25519: u32 = 1u32
+
+@derive(Copy, Eq)
+priv enum SecKind {
+    Skip,
+    Code,
+    Rodata,
+    Meta,
+}
+
+@derive(Copy, Eq)
+priv enum RelocKind {
+    None,
+    // ELF64 x86_64
+    X64Abs64,
+    X64Pc32,
+    X64Plt32,
+    X64Pc64,
+    // ELF64 aarch64
+    A64Abs64,
+    A64AdrPrelLo21,
+    A64AdrPrelPgHi21,
+    A64AddLo12,
+    A64Ldst8Lo12,
+    A64Ldst16Lo12,
+    A64Ldst32Lo12,
+    A64Ldst64Lo12,
+    A64Ldst128Lo12,
+    A64Jump26,
+    A64Call26,
+    // Mach-O 64-bit arm64
+    MacA64Unsigned64,
+    MacA64Branch26,
+    MacA64Page21,
+    MacA64Pageoff12,
+    // Mach-O 64-bit x86_64
+    MacX64Unsigned64,
+    MacX64Branch,
+    MacX64Signed,
+    MacX64Signed1,
+    MacX64Signed2,
+    MacX64Signed4,
+}
+
+priv struct LinkSec {
+    name: str
+    kind: SecKind
+    file_off: u64
+    size: u64
+    align: u64
+    vm_addr: u64
+    out_off: u64 = 0
+}
+
+@derive(Copy)
+priv struct LinkSym {
+    kind: SecKind
+    sec_idx: u64
+    sec_off: u64
+    is_defined: bool
+    is_bad: bool
+}
+
+@derive(Copy)
+priv struct LinkReloc {
+    in_sec_idx: u64
+    offset: u64
+    kind: RelocKind
+    is_extern: bool
+    sym_idx: u64
+    addend: i64
+    has_explicit_addend: bool
+}
+
+@derive(Copy)
+priv struct ResolvedTarget {
+    kind: SecKind
+    off: u64
+}
+
+@derive(Copy)
+priv struct JamImageFrame {
+    file_id: u32
+    line: u32
+    column: u32
+    fn_name_ro_off: u32
+    file_name_ro_off: u32
+}
+
+@derive(Copy)
+priv struct JamImageThunk {
+    name_ro_off: u32
+    arity: u32
+    fn_code_off: u32
+}
+
+// ---- Little-endian read/write helpers ----
+
+priv fn jl_u16(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn jl_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn jl_u64(buf: [u8], off: u64) -> u64 {
+    jl_u32(buf, off).to_u64() | (jl_u32(buf, off + 4).to_u64() << 32)
+}
+
+priv fn jl_i64(buf: [u8], off: u64) -> i64 {
+    jl_u64(buf, off).to_i64()
+}
+
+priv fn jl_put_u16(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn jl_put_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn jl_put_i32(mut buf: Vec<u8>, off: u64, v: i64) {
+    jl_put_u32(mut buf, off, (v.to_u64() & 0xFFFFFFFFu64).to_u32())
+}
+
+@overflow(wrap)
+priv fn jl_put_i64(mut buf: Vec<u8>, off: u64, v: i64) {
+    let u = v.to_u64()
+    jl_put_u32(mut buf, off, (u & 0xFFFFFFFFu64).to_u32())
+    jl_put_u32(mut buf, off + 4, ((u >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn jl_push_u16(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn jl_push_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8) & 0xFFu32).to_u8())
+    buf.push(((v >> 16) & 0xFFu32).to_u8())
+    buf.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn jl_is_valid_align(align: u64) -> bool {
+    align > 0u64 && align <= JAM_PAGE_SIZE && (align & (align - 1u64)) == 0u64
+}
+
+priv fn reloc_byte_width(k: RelocKind) -> u64 {
+    if is_abs64_reloc(k) || k == .X64Pc64 { 8u64 } else { 4u64 }
+}
+
+priv fn jl_align_up(val: u64, align: u64) -> Option<u64> {
+    if align <= 1 { return .Some(val) }
+    if (align & (align - 1u64)) != 0u64 { return .None }
+    let mask = align - 1u64
+    if val > 0xFFFFFFFFFFFFFFFFu64 - mask { return .None }
+    .Some((val + mask) & (0xFFFFFFFFFFFFFFFFu64 - mask))
+}
+
+priv fn jl_read_cstr(buf: [u8], start: u64, max_len: u64) -> Option<str> {
+    if start > buf.len() || max_len > buf.len() - start { return .None }
+    let end = start + max_len
+    let pos = start
+    let found = false
+    while pos < end {
+        if buf[pos] == 0 {
+            found = true
+            break
+        }
+        pos += 1
+    }
+    if !found { return .None }
+    let n = pos - start
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(buf[start + i]) }
+    try { .Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn jl_read_fixed_cstr(buf: [u8], start: u64, max_len: u64) -> str {
+    let end = if start <= buf.len() && max_len <= buf.len() - start { start + max_len } else { buf.len() }
+    let out: Vec<u8> = Vec.with_capacity(max_len)
+    let pos = start
+    while pos < end && buf[pos] != 0 {
+        out.push(buf[pos])
+        pos += 1
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn jl_last_nul_in_rodata(rodata: [u8]) -> Option<u64> {
+    let rem = rodata.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if rodata[rem] == 0u8 {
+            return .Some(rem)
+        }
+    }
+    .None
+}
+
+priv fn jl_check_rodata_cstr(ro_len: u64, last_nul: Option<u64>, off: u64) -> bool {
+    if off >= ro_len { return false }
+    if last_nul is .Some(last_idx) {
+        return off <= last_idx
+    }
+    false
+}
+
+priv fn jl_is_desc_sym(name: str) -> bool {
+    name == "jam_worker_descriptor" || name == "_jam_worker_descriptor"
+}
+
+priv fn jl_sign_ext_32(v: u32) -> i64 {
+    let u = v.to_u64()
+    if (u & 0x80000000u64) != 0u64 {
+        (u | 0xFFFFFFFF00000000u64).to_i64()
+    } else {
+        u.to_i64()
+    }
+}
+
+priv fn jl_sign_ext_24(v: u32) -> i64 {
+    let u = (v & 0x00FFFFFFu32).to_u64()
+    if (u & 0x00800000u64) != 0u64 {
+        (u | 0xFFFFFFFFFF000000u64).to_i64()
+    } else {
+        u.to_i64()
+    }
+}
+
+priv fn jl_u64_to_i64(v: u64) -> i64 {
+    v.to_i64()
+}
+
+@overflow(wrap)
+priv fn jl_i64_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn jl_i64_sub(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+priv fn jl_i64_and(a: i64, b: i64) -> i64 {
+    a & b
+}
+
+@overflow(wrap)
+priv fn jl_i64_shr(a: i64, sh: u32) -> i64 {
+    a >> sh.to_i64()
+}
+
+/// Streaming SHA-256 over a `JAM1` image with bytes `72..192` (`sha256`, `sig_flags`,
+/// `reserved`, `ed25519_sig`) treated as zero.
+pub fn jam_image_sha256(data: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let zeros: [u8; 120] = [0u8; 120]
+    let head_len = if data.len() < 72 { data.len() } else { 72 }
+    h.update(data[0..head_len])
+    h.update(zeros)
+    if data.len() > JAM_HEADER_SIZE {
+        h.update(data[JAM_HEADER_SIZE..data.len()])
+    }
+    h.finish()
+}
+
+/// Sign a verified `JAM1` image in-place with an Ed25519 private seed (over its SHA-256 digest).
+/// Note: SHA-256 covers bytes `72..192` as zero, so setting `sig_flags` and `ed25519_sig`
+/// leaves the digest unchanged.
+pub fn sign_jam_artifact(mut data: Vec<u8>, seed: [u8; 32]) -> bool {
+    if verify_worker_artifact_bytes(data).is_some() {
+        return false
+    }
+    let digest = jam_image_sha256(data)
+    for i in 0..32u64 {
+        data[72 + i] = digest[i]
+    }
+    let sig = std.crypto.ed25519_sign_bytes(seed, digest)
+    jl_put_u32(mut data, 104, JAM_SIG_FLAG_ED25519)
+    for i in 0..20u64 {
+        data[108 + i] = 0u8
+    }
+    for i in 0..64u64 {
+        data[128 + i] = sig[i]
+    }
+    true
+}
+
+// ---- ARM64 instruction patching helpers ----
+
+priv fn a64_patch_branch26(mut code: Vec<u8>, off: u64, target_addr: i64, pc_addr: i64) -> Option<str> {
+    if (off & 3u64) != 0u64 || off > code.len() || code.len() - off < 4 {
+        return .Some("arm64 branch26 relocation misaligned or out of bounds")
+    }
+    let diff = jl_i64_sub(target_addr, pc_addr)
+    if (jl_i64_and(diff, 3)) != 0 {
+        return .Some("arm64 branch26 target misaligned")
+    }
+    let imm26 = jl_i64_shr(diff, 2)
+    if imm26 < -33554432 || imm26 > 33554431 {
+        return .Some("arm64 branch26 displacement out of range")
+    }
+    let insn = jl_u32(code, off)
+    let bits = (imm26.to_u64() & 0x03FFFFFFu64).to_u32()
+    jl_put_u32(mut code, off, (insn & 0xFC000000u32) | bits)
+    .None
+}
+
+priv fn a64_patch_adr_lo21(mut code: Vec<u8>, off: u64, target_addr: i64, pc_addr: i64) -> Option<str> {
+    if (off & 3u64) != 0u64 || off > code.len() || code.len() - off < 4 {
+        return .Some("arm64 adr relocation misaligned or out of bounds")
+    }
+    let diff = jl_i64_sub(target_addr, pc_addr)
+    if diff < -1048576 || diff > 1048575 {
+        return .Some("arm64 adr displacement out of range")
+    }
+    let u = diff.to_u64()
+    let immlo = (u & 3u64).to_u32()
+    let immhi = ((u >> 2) & 0x7FFFFu64).to_u32()
+    let insn = jl_u32(code, off)
+    jl_put_u32(mut code, off, (insn & 0x9F00001Fu32) | (immlo << 29) | (immhi << 5))
+    .None
+}
+
+priv fn a64_patch_page21(mut code: Vec<u8>, off: u64, target_addr: i64, pc_addr: i64) -> Option<str> {
+    if (off & 3u64) != 0u64 || off > code.len() || code.len() - off < 4 {
+        return .Some("arm64 adrp relocation misaligned or out of bounds")
+    }
+    let mask: i64 = jl_u64_to_i64(0xFFFFFFFFFFFFF000u64)
+    let diff_pages = jl_i64_shr(jl_i64_sub(jl_i64_and(target_addr, mask), jl_i64_and(pc_addr, mask)), 12)
+    if diff_pages < -1048576 || diff_pages > 1048575 {
+        return .Some("arm64 adrp page displacement out of range")
+    }
+    let u = diff_pages.to_u64()
+    let immlo = (u & 3u64).to_u32()
+    let immhi = ((u >> 2) & 0x7FFFFu64).to_u32()
+    let insn = jl_u32(code, off)
+    jl_put_u32(mut code, off, (insn & 0x9F00001Fu32) | (immlo << 29) | (immhi << 5))
+    .None
+}
+
+priv fn a64_patch_lo12_scaled(mut code: Vec<u8>, off: u64, target_addr: i64, shift: u32) -> Option<str> {
+    if (off & 3u64) != 0u64 || off > code.len() || code.len() - off < 4 {
+        return .Some("arm64 lo12 relocation misaligned or out of bounds")
+    }
+    let page_off = target_addr.to_u64() & 0xFFFu64
+    let align_mask = (1u64 << shift) - 1u64
+    if (page_off & align_mask) != 0u64 {
+        return .Some("arm64 lo12 target misaligned for instruction width")
+    }
+    let imm12 = ((page_off >> shift) & 0xFFFu64).to_u32()
+    let insn = jl_u32(code, off)
+    jl_put_u32(mut code, off, (insn & 0xFFC003FFu32) | (imm12 << 10))
+    .None
+}
+
+priv fn a64_infer_pageoff12_shift(insn: u32) -> Option<u32> {
+    // ADD (immediate): 64-bit 0x91xxxxxx or 32-bit 0x11xxxxxx
+    if (insn & 0x7FC00000u32) == 0x11000000u32 {
+        return .Some(0u32)
+    }
+    // Load/store register (unsigned immediate): bits [29:27]=111, [25:24]=01
+    if (insn & 0x3B000000u32) == 0x39000000u32 {
+        let size = (insn >> 30) & 3u32
+        let vr = (insn >> 26) & 1u32
+        let opc = (insn >> 22) & 3u32
+        if vr == 1u32 && size == 0u32 && opc >= 2u32 {
+            return .Some(4u32) // 128-bit SIMD/FP Q-register load/store
+        }
+        return .Some(size)
+    }
+    .None
+}
+
+// ---- Common image assembly from parsed sections/symbols/relocs ----
+
+priv fn target_virtual_addr(t: ResolvedTarget, rodata_voff: u64) -> Option<i64> {
+    match t.kind {
+        .Code => .Some(jl_u64_to_i64(t.off)),
+        .Rodata => .Some(jl_u64_to_i64(rodata_voff + t.off)),
+        _ => .None,
+    }
+}
+
+priv fn is_macho_x64_pcrel(k: RelocKind) -> bool {
+    k == .MacX64Branch
+        || k == .MacX64Signed
+        || k == .MacX64Signed1
+        || k == .MacX64Signed2
+        || k == .MacX64Signed4
+}
+
+priv fn resolve_code_reloc_vaddr(
+    r: LinkReloc,
+    in_sec: LinkSec,
+    secs: [LinkSec],
+    syms: [LinkSym],
+    rodata_voff: u64,
+    code_buf: [u8],
+    patch_off: u64,
+) -> Option<i64> {
+    if is_macho_x64_pcrel(r.kind) {
+        if patch_off > code_buf.len() || code_buf.len() - patch_off < 4 {
+            return .None
+        }
+        let extra: i64 = match r.kind {
+            .MacX64Signed1 => 1,
+            .MacX64Signed2 => 2,
+            .MacX64Signed4 => 4,
+            _ => 0,
+        }
+        let inline_add = jl_sign_ext_32(jl_u32(code_buf, patch_off))
+        if r.is_extern {
+            if r.sym_idx >= syms.len() { return .None }
+            let sym = syms[r.sym_idx]
+            if !sym.is_defined || sym.is_bad || sym.sec_idx >= secs.len() { return .None }
+            let sec = secs[sym.sec_idx]
+            if sec.kind == .Skip || sym.sec_off > sec.size { return .None }
+            let base_vaddr = target_virtual_addr(
+                ResolvedTarget { kind: sec.kind, off: sec.out_off + sym.sec_off },
+                rodata_voff,
+            ) ?? { return .None }
+            return .Some(jl_i64_add(jl_i64_add(base_vaddr, inline_add), extra))
+        }
+        if r.sym_idx >= secs.len() { return .None }
+        let sec = secs[r.sym_idx]
+        if sec.kind == .Skip { return .None }
+        if in_sec.vm_addr > 0xFFFFFFFFFFFFFFFFu64 - r.offset { return .None }
+        let orig_pc_next = jl_i64_add(jl_u64_to_i64(in_sec.vm_addr + r.offset), 4 + extra)
+        let orig_target_vm = jl_i64_add(orig_pc_next, inline_add)
+        let rel_in_sec = jl_i64_sub(orig_target_vm, jl_u64_to_i64(sec.vm_addr))
+        if rel_in_sec < 0 || rel_in_sec.to_u64() > sec.size { return .None }
+        return target_virtual_addr(
+            ResolvedTarget { kind: sec.kind, off: sec.out_off + rel_in_sec.to_u64() },
+            rodata_voff,
+        )
+    }
+    if r.addend < -33554432 || r.addend > 33554432 { return .None }
+    if r.is_extern {
+        if r.sym_idx >= syms.len() { return .None }
+        let sym = syms[r.sym_idx]
+        if !sym.is_defined || sym.is_bad || sym.sec_idx >= secs.len() { return .None }
+        let sec = secs[sym.sec_idx]
+        if sec.kind == .Skip || sym.sec_off > sec.size { return .None }
+        let base_vaddr = target_virtual_addr(
+            ResolvedTarget { kind: sec.kind, off: sec.out_off + sym.sec_off },
+            rodata_voff,
+        ) ?? { return .None }
+        return .Some(jl_i64_add(base_vaddr, r.addend))
+    }
+    // Section-relative relocation (Mach-O arm64 r_extern == 0).
+    if r.sym_idx >= secs.len() { return .None }
+    let sec = secs[r.sym_idx]
+    if sec.kind == .Skip { return .None }
+    let base_vaddr = target_virtual_addr(
+        ResolvedTarget { kind: sec.kind, off: sec.out_off },
+        rodata_voff,
+    ) ?? { return .None }
+    .Some(jl_i64_add(base_vaddr, r.addend))
+}
+
+priv fn resolve_reloc_target(
+    r: LinkReloc,
+    secs: [LinkSec],
+    syms: [LinkSym],
+    obj_bytes: [u8],
+    is_macho: bool,
+) -> Option<ResolvedTarget> {
+    if r.is_extern {
+        if r.sym_idx >= syms.len() { return .None }
+        let sym = syms[r.sym_idx]
+        if !sym.is_defined || sym.is_bad { return .None }
+        if sym.sec_idx >= secs.len() { return .None }
+        let sec = secs[sym.sec_idx]
+        if sec.kind == .Skip { return .None }
+        let base_off = jl_i64_add(jl_u64_to_i64(sym.sec_off), r.addend)
+        if base_off < 0 { return .None }
+        let bo = base_off.to_u64()
+        if bo > sec.size { return .None }
+        return .Some(ResolvedTarget { kind: sec.kind, off: sec.out_off + bo })
+    }
+    // Section-relative relocation (Mach-O r_extern == 0).
+    if r.sym_idx >= secs.len() { return .None }
+    let sec = secs[r.sym_idx]
+    if sec.kind == .Skip { return .None }
+    let raw_off = if is_macho {
+        if r.has_explicit_addend {
+            r.addend
+        } else {
+            jl_i64_sub(r.addend, jl_u64_to_i64(sec.vm_addr))
+        }
+    } else {
+        r.addend
+    }
+    let _ = obj_bytes
+    if raw_off < 0 { return .None }
+    let ro = raw_off.to_u64()
+    if ro > sec.size { return .None }
+    .Some(ResolvedTarget { kind: sec.kind, off: sec.out_off + ro })
+}
+
+priv fn is_abs64_reloc(k: RelocKind) -> bool {
+    k == .X64Abs64 || k == .A64Abs64 || k == .MacA64Unsigned64 || k == .MacX64Unsigned64
+}
+
+@derive(Copy)
+priv enum PtrRelocLookup {
+    Absent,
+    Resolved(ResolvedTarget),
+    Invalid,
+}
+
+priv fn find_ptr_reloc(
+    relocs: [LinkReloc],
+    mut consumed: Vec<u8>,
+    secs: [LinkSec],
+    syms: [LinkSym],
+    obj_bytes: [u8],
+    is_macho: bool,
+    target_kind: SecKind,
+    target_off: u64,
+) -> PtrRelocLookup {
+    let found_idx: Option<u64> = .None
+    let found_target: Option<ResolvedTarget> = .None
+    for idx in 0..relocs.len() {
+        let r = relocs[idx]
+        if !is_abs64_reloc(r.kind) { continue }
+        if r.in_sec_idx >= secs.len() { continue }
+        let in_sec = secs[r.in_sec_idx]
+        if in_sec.kind != target_kind { continue }
+        if in_sec.out_off + r.offset == target_off {
+            if found_idx.is_some() {
+                return .Invalid // duplicate relocation at same slot
+            }
+            let t = resolve_reloc_target(r, secs, syms, obj_bytes, is_macho) ?? {
+                return .Invalid
+            }
+            found_idx = .Some(idx)
+            found_target = .Some(t)
+        }
+    }
+    if found_idx is .Some(i) && found_target is .Some(t) {
+        consumed[i] = 1u8
+        return .Resolved(t)
+    }
+    .Absent
+}
+
+priv fn read_region_u32(
+    meta_buf: [u8],
+    rodata_buf: [u8],
+    kind: SecKind,
+    off: u64,
+) -> Option<u32> {
+    let buf = if kind == .Meta { meta_buf } else if kind == .Rodata { rodata_buf } else { return .None }
+    if off > buf.len() || buf.len() - off < 4 { return .None }
+    .Some(jl_u32(buf, off))
+}
+
+priv fn read_region_u64(
+    meta_buf: [u8],
+    rodata_buf: [u8],
+    kind: SecKind,
+    off: u64,
+) -> Option<u64> {
+    let buf = if kind == .Meta { meta_buf } else if kind == .Rodata { rodata_buf } else { return .None }
+    if off > buf.len() || buf.len() - off < 8 { return .None }
+    .Some(jl_u64(buf, off))
+}
+
+priv fn assemble_jam_image(
+    arch: u16,
+    is_macho: bool,
+    obj_bytes: [u8],
+    mut secs: Vec<LinkSec>,
+    syms: [LinkSym],
+    relocs: [LinkReloc],
+    desc_sym: LinkSym,
+) -> (Option<Vec<u8>>, str) {
+    // 1. Lay out Code, Rodata, and Meta buffers with proper alignments.
+    let code_buf: Vec<u8> = Vec.new()
+    let rodata_buf: Vec<u8> = Vec.new()
+    let meta_buf: Vec<u8> = Vec.new()
+
+    for i in 0..secs.len() {
+        let kind = secs[i].kind
+        if kind == .Skip { continue }
+        let al = if secs[i].align > 0 { secs[i].align } else { 1 }
+        if !jl_is_valid_align(al) {
+            return (.None, "section '${secs[i].name}' has invalid or excessive alignment")
+        }
+        if secs[i].file_off > obj_bytes.len() || secs[i].size > obj_bytes.len() - secs[i].file_off {
+            return (.None, "section '${secs[i].name}' out of bounds")
+        }
+        if kind == .Code {
+            let aligned = jl_align_up(code_buf.len(), al) ?? { return (.None, "code section overflow") }
+            if aligned > 16777216u64 || secs[i].size > 16777216u64 - aligned {
+                return (.None, "code section exceeds 16 MiB image limit")
+            }
+            if aligned > code_buf.len() { code_buf.resize_u8(aligned, 0u8) }
+            secs[i].out_off = aligned
+            for j in 0..secs[i].size { code_buf.push(obj_bytes[secs[i].file_off + j]) }
+        } else if kind == .Rodata {
+            let aligned = jl_align_up(rodata_buf.len(), al) ?? { return (.None, "rodata section overflow") }
+            if aligned > 16777216u64 || secs[i].size > 16777216u64 - aligned {
+                return (.None, "rodata section exceeds 16 MiB image limit")
+            }
+            if aligned > rodata_buf.len() { rodata_buf.resize_u8(aligned, 0u8) }
+            secs[i].out_off = aligned
+            for j in 0..secs[i].size { rodata_buf.push(obj_bytes[secs[i].file_off + j]) }
+        } else {
+            let aligned = jl_align_up(meta_buf.len(), al) ?? { return (.None, "meta section overflow") }
+            if aligned > 16777216u64 || secs[i].size > 16777216u64 - aligned {
+                return (.None, "meta section exceeds 16 MiB image limit")
+            }
+            if aligned > meta_buf.len() { meta_buf.resize_u8(aligned, 0u8) }
+            secs[i].out_off = aligned
+            for j in 0..secs[i].size { meta_buf.push(obj_bytes[secs[i].file_off + j]) }
+        }
+    }
+
+    if code_buf.is_empty() {
+        return (.None, "object contains no executable code")
+    }
+    let rodata_voff = jl_align_up(code_buf.len(), JAM_PAGE_SIZE) ?? {
+        return (.None, "code section alignment overflow")
+    }
+
+    // 2. Patch all .text relocations strictly PC-relatively.
+    for r in relocs {
+        if r.in_sec_idx >= secs.len() {
+            return (.None, "relocation references invalid section index")
+        }
+        let in_sec = secs[r.in_sec_idx]
+        if in_sec.kind == .Skip { continue }
+        if in_sec.kind != .Code {
+            if !is_abs64_reloc(r.kind) {
+                return (.None, "unsupported non-abs64 relocation in data/meta section '${in_sec.name}'")
+            }
+            continue
+        }
+        let patch_off = in_sec.out_off + r.offset
+        let target_addr = resolve_code_reloc_vaddr(r, in_sec, secs, syms, rodata_voff, code_buf, patch_off) ?? {
+            return (.None, "unresolved or disallowed relocation target in code section")
+        }
+        let pc_addr = jl_u64_to_i64(patch_off)
+
+        match r.kind {
+            .X64Pc32 | .X64Plt32 => {
+                if patch_off > code_buf.len() || code_buf.len() - patch_off < 4 {
+                    return (.None, "x86_64 PC32 relocation out of bounds")
+                }
+                let val = jl_i64_sub(target_addr, pc_addr)
+                if val < -2147483648 || val > 2147483647 {
+                    return (.None, "x86_64 PC32 displacement out of range")
+                }
+                jl_put_i32(mut code_buf, patch_off, val)
+            },
+            .X64Pc64 => {
+                if patch_off > code_buf.len() || code_buf.len() - patch_off < 8 {
+                    return (.None, "x86_64 PC64 relocation out of bounds")
+                }
+                jl_put_i64(mut code_buf, patch_off, jl_i64_sub(target_addr, pc_addr))
+            },
+            .A64Jump26 | .A64Call26 | .MacA64Branch26 => {
+                if a64_patch_branch26(mut code_buf, patch_off, target_addr, pc_addr) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64AdrPrelLo21 => {
+                if a64_patch_adr_lo21(mut code_buf, patch_off, target_addr, pc_addr) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64AdrPrelPgHi21 | .MacA64Page21 => {
+                if a64_patch_page21(mut code_buf, patch_off, target_addr, pc_addr) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64AddLo12 | .A64Ldst8Lo12 => {
+                if a64_patch_lo12_scaled(mut code_buf, patch_off, target_addr, 0u32) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64Ldst16Lo12 => {
+                if a64_patch_lo12_scaled(mut code_buf, patch_off, target_addr, 1u32) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64Ldst32Lo12 => {
+                if a64_patch_lo12_scaled(mut code_buf, patch_off, target_addr, 2u32) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64Ldst64Lo12 => {
+                if a64_patch_lo12_scaled(mut code_buf, patch_off, target_addr, 3u32) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .A64Ldst128Lo12 => {
+                if a64_patch_lo12_scaled(mut code_buf, patch_off, target_addr, 4u32) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .MacA64Pageoff12 => {
+                if patch_off > code_buf.len() || code_buf.len() - patch_off < 4 {
+                    return (.None, "arm64 PAGEOFF12 relocation out of bounds")
+                }
+                let insn = jl_u32(code_buf, patch_off)
+                let shift = a64_infer_pageoff12_shift(insn) ?? {
+                    return (.None, "arm64 PAGEOFF12 on unsupported instruction encoding")
+                }
+                if a64_patch_lo12_scaled(mut code_buf, patch_off, target_addr, shift) is .Some(err) {
+                    return (.None, err)
+                }
+            },
+            .MacX64Branch | .MacX64Signed | .MacX64Signed1 | .MacX64Signed2 | .MacX64Signed4 => {
+                if patch_off > code_buf.len() || code_buf.len() - patch_off < 4 {
+                    return (.None, "macOS x86_64 signed relocation out of bounds")
+                }
+                let extra: i64 = match r.kind {
+                    .MacX64Signed1 => 1,
+                    .MacX64Signed2 => 2,
+                    .MacX64Signed4 => 4,
+                    _ => 0,
+                }
+                let val = jl_i64_sub(target_addr, jl_i64_add(pc_addr, 4 + extra))
+                if val < -2147483648 || val > 2147483647 {
+                    return (.None, "macOS x86_64 signed displacement out of range")
+                }
+                jl_put_i32(mut code_buf, patch_off, val)
+            },
+            _ => {
+                return (.None, "unsupported relocation kind in code section")
+            },
+        }
+    }
+
+    // 3. Locate and decode JamWorkerDescriptor (112 bytes).
+    if !desc_sym.is_defined || desc_sym.is_bad || desc_sym.sec_idx >= secs.len() {
+        return (.None, "missing required exported symbol 'jam_worker_descriptor'")
+    }
+    let desc_sec = secs[desc_sym.sec_idx]
+    if desc_sec.kind != .Meta && desc_sec.kind != .Rodata {
+        return (.None, "jam_worker_descriptor must live in read-only or relro section")
+    }
+    if desc_sym.sec_off > desc_sec.size || desc_sec.size - desc_sym.sec_off < 112u64 {
+        return (.None, "jam_worker_descriptor offset out of section bounds")
+    }
+    let desc_off = desc_sec.out_off + desc_sym.sec_off
+    let desc_abi = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    if desc_abi != JAM_ABI_VERSION {
+        return (.None, "jam_worker_descriptor abi_version mismatch (expected 2)")
+    }
+    let desc_flags = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 4) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    if (desc_flags & 0xFFFFFFFCu32) != 0u32 {
+        return (.None, "jam_worker_descriptor has unknown flags")
+    }
+    let frame_count = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 24) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    let fallback_len = read_region_u64(meta_buf, rodata_buf, desc_sec.kind, desc_off + 56) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    let thunk_count = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 72) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    // Ensure entire 112-byte struct fits.
+    let _ = read_region_u64(meta_buf, rodata_buf, desc_sec.kind, desc_off + 104) ?? {
+        return (.None, "jam_worker_descriptor truncated (< 112 bytes)")
+    }
+
+    let consumed_relocs: Vec<u8> = Vec.with_capacity(relocs.len())
+    consumed_relocs.resize_u8(relocs.len(), 0u8)
+    let rodata_last_nul = jl_last_nul_in_rodata(rodata_buf)
+
+    let entry_name_ro_off: u32 = JAM_NONE_U32
+    match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 8) {
+        .Resolved(et) => {
+            if et.kind != .Rodata || !jl_check_rodata_cstr(rodata_buf.len(), rodata_last_nul, et.off) {
+                return (.None, "jam_worker_descriptor.entry_name must be NUL-terminated rodata string")
+            }
+            entry_name_ro_off = et.off.to_u32()
+        },
+        .Invalid => {
+            return (.None, "jam_worker_descriptor.entry_name relocation invalid")
+        },
+        .Absent => {},
+    }
+
+    let init_fn_off: u32 = JAM_NONE_U32
+    match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 32) {
+        .Resolved(it) => {
+            if it.kind != .Code || it.off >= code_buf.len() {
+                return (.None, "jam_worker_descriptor.init_fn must point inside code section")
+            }
+            if arch == JAM_ARCH_AARCH64 && (it.off & 3u64) != 0u64 {
+                return (.None, "jam_worker_descriptor.init_fn misaligned on aarch64")
+            }
+            init_fn_off = it.off.to_u32()
+        },
+        .Invalid => {
+            return (.None, "jam_worker_descriptor.init_fn relocation invalid")
+        },
+        .Absent => {},
+    }
+
+    let fetch_target = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 40) {
+        .Resolved(ft) => ft,
+        .Invalid => { return (.None, "jam_worker_descriptor.fetch_fn relocation invalid") },
+        .Absent => { return (.None, "jam_worker_descriptor.fetch_fn is missing or null") },
+    }
+    if fetch_target.kind != .Code || fetch_target.off >= code_buf.len() {
+        return (.None, "jam_worker_descriptor.fetch_fn must point inside code section")
+    }
+    if arch == JAM_ARCH_AARCH64 && (fetch_target.off & 3u64) != 0u64 {
+        return (.None, "jam_worker_descriptor.fetch_fn misaligned on aarch64")
+    }
+    let fetch_fn_off = fetch_target.off.to_u32()
+
+    let fallback_ro_off: u32 = JAM_NONE_U32
+    if fallback_len > 0 {
+        let fb_target = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 48) {
+            .Resolved(fbt) => fbt,
+            .Invalid => { return (.None, "jam_worker_descriptor.fallback_js relocation invalid") },
+            .Absent => { return (.None, "jam_worker_descriptor.fallback_js pointer missing for non-zero length") },
+        }
+        if fb_target.kind != .Rodata || fb_target.off > rodata_buf.len() || fallback_len > rodata_buf.len() - fb_target.off {
+            return (.None, "jam_worker_descriptor.fallback_js out of rodata bounds")
+        }
+        fallback_ro_off = fb_target.off.to_u32()
+    }
+
+    // 4. Decode frames table (JamFrameEntry = 32 bytes each -> JamImageFrame = 20 bytes each).
+    if frame_count > 65536u32 {
+        return (.None, "frame_count exceeds limit")
+    }
+    let frames: Vec<JamImageFrame> = Vec.with_capacity(frame_count.to_u64())
+    if frame_count > 0 {
+        let ft = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 16) {
+            .Resolved(t) => t,
+            .Invalid => { return (.None, "jam_worker_descriptor.frames relocation invalid") },
+            .Absent => { return (.None, "jam_worker_descriptor.frames pointer missing") },
+        }
+        for fi in 0..frame_count.to_u64() {
+            let foff = ft.off + fi * 32u64
+            let file_id = read_region_u32(meta_buf, rodata_buf, ft.kind, foff) ?? {
+                return (.None, "jam_frames_table entry truncated")
+            }
+            let line = read_region_u32(meta_buf, rodata_buf, ft.kind, foff + 4) ?? {
+                return (.None, "jam_frames_table entry truncated")
+            }
+            let column = read_region_u32(meta_buf, rodata_buf, ft.kind, foff + 8) ?? {
+                return (.None, "jam_frames_table entry truncated")
+            }
+            let fn_ro: u32 = JAM_NONE_U32
+            match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, ft.kind, foff + 16) {
+                .Resolved(fnt) => {
+                    if fnt.kind != .Rodata || !jl_check_rodata_cstr(rodata_buf.len(), rodata_last_nul, fnt.off) {
+                        return (.None, "frame function_name must be NUL-terminated rodata string")
+                    }
+                    fn_ro = fnt.off.to_u32()
+                },
+                .Invalid => { return (.None, "frame function_name relocation invalid") },
+                .Absent => {},
+            }
+            let file_ro: u32 = JAM_NONE_U32
+            match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, ft.kind, foff + 24) {
+                .Resolved(flt) => {
+                    if flt.kind != .Rodata || !jl_check_rodata_cstr(rodata_buf.len(), rodata_last_nul, flt.off) {
+                        return (.None, "frame file_name must be NUL-terminated rodata string")
+                    }
+                    file_ro = flt.off.to_u32()
+                },
+                .Invalid => { return (.None, "frame file_name relocation invalid") },
+                .Absent => {},
+            }
+            frames.push(JamImageFrame { file_id, line, column, fn_name_ro_off: fn_ro, file_name_ro_off: file_ro })
+        }
+    }
+
+    // 5. Decode qjs thunks table (JamQjsThunkEntry = 24 bytes each -> JamImageThunk = 12 bytes each).
+    if thunk_count > 32767u32 {
+        return (.None, "thunk_count exceeds QuickJS limit (32767)")
+    }
+    let thunks: Vec<JamImageThunk> = Vec.with_capacity(thunk_count.to_u64())
+    if thunk_count > 0 {
+        let tt = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 64) {
+            .Resolved(t) => t,
+            .Invalid => { return (.None, "jam_worker_descriptor.qjs_thunks relocation invalid") },
+            .Absent => { return (.None, "jam_worker_descriptor.qjs_thunks pointer missing") },
+        }
+        for ti in 0..thunk_count.to_u64() {
+            let toff = tt.off + ti * 24u64
+            let nt = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, tt.kind, toff) {
+                .Resolved(t) => t,
+                .Invalid => { return (.None, "qjs thunk name relocation invalid") },
+                .Absent => { return (.None, "qjs thunk name pointer missing") },
+            }
+            if nt.kind != .Rodata || !jl_check_rodata_cstr(rodata_buf.len(), rodata_last_nul, nt.off) {
+                return (.None, "qjs thunk name must be NUL-terminated rodata string")
+            }
+            let arity = read_region_u32(meta_buf, rodata_buf, tt.kind, toff + 8) ?? {
+                return (.None, "qjs thunk entry truncated")
+            }
+            if arity > 16u32 {
+                return (.None, "qjs thunk arity exceeds limit (16)")
+            }
+            let fnt = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, tt.kind, toff + 16) {
+                .Resolved(t) => t,
+                .Invalid => { return (.None, "qjs thunk function relocation invalid") },
+                .Absent => { return (.None, "qjs thunk function pointer missing") },
+            }
+            if fnt.kind != .Code || fnt.off >= code_buf.len() {
+                return (.None, "qjs thunk function must point inside code section")
+            }
+            if arch == JAM_ARCH_AARCH64 && (fnt.off & 3u64) != 0u64 {
+                return (.None, "qjs thunk function misaligned on aarch64")
+            }
+            thunks.push(JamImageThunk { name_ro_off: nt.off.to_u32(), arity, fn_code_off: fnt.off.to_u32() })
+        }
+    }
+
+    // Reject any unconsumed relocation inside mapped .Rodata (would ship unpatched pointers!).
+    for idx in 0..relocs.len() {
+        let r = relocs[idx]
+        if r.in_sec_idx < secs.len() && secs[r.in_sec_idx].kind == .Rodata && consumed_relocs[idx] == 0u8 {
+            return (.None, "unpatchable absolute pointer relocation in flat rodata section")
+        }
+    }
+
+    // 6. Compute final offsets and serialize JAM1 flat image.
+    let frames_file_off = JAM_HEADER_SIZE
+    let frames_bytes = frames.len() * JAM_FRAME_SIZE
+    let thunks_file_off = frames_file_off + frames_bytes
+    let thunks_bytes = thunks.len() * JAM_THUNK_SIZE
+    let meta_end = thunks_file_off + thunks_bytes
+    let code_file_off = jl_align_up(meta_end, JAM_PAGE_SIZE) ?? {
+        return (.None, "image metadata overflow")
+    }
+    let rodata_file_off = code_file_off + rodata_voff
+    let total_size = rodata_file_off + rodata_buf.len()
+    if total_size > 16777216u64 {
+        return (.None, "JAM1 image exceeds 16 MiB size cap")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(total_size)
+    // Magic "JAM1"
+    out.push(0x4Au8); out.push(0x41u8); out.push(0x4Du8); out.push(0x31u8)
+    jl_push_u16(mut out, JAM_FORMAT_VERSION)
+    jl_push_u16(mut out, arch)
+    jl_push_u32(mut out, JAM_ABI_VERSION)
+    jl_push_u32(mut out, desc_flags)
+    jl_push_u32(mut out, code_file_off.to_u32())
+    jl_push_u32(mut out, code_buf.len().to_u32())
+    jl_push_u32(mut out, rodata_file_off.to_u32())
+    jl_push_u32(mut out, rodata_buf.len().to_u32())
+    jl_push_u32(mut out, fetch_fn_off)
+    jl_push_u32(mut out, init_fn_off)
+    jl_push_u32(mut out, fallback_ro_off)
+    jl_push_u32(mut out, fallback_len.to_u32())
+    jl_push_u32(mut out, frames_file_off.to_u32())
+    jl_push_u32(mut out, frames.len().to_u32())
+    jl_push_u32(mut out, thunks_file_off.to_u32())
+    jl_push_u32(mut out, thunks.len().to_u32())
+    jl_push_u32(mut out, entry_name_ro_off)
+    jl_push_u32(mut out, total_size.to_u32())
+    // Bytes 72..192: sha256 (32) + sig_flags (4) + reserved (20) + ed25519_sig (64)
+    for _ in 72..JAM_HEADER_SIZE { out.push(0u8) }
+
+    // Metadata tables
+    for fr in frames {
+        jl_push_u32(mut out, fr.file_id)
+        jl_push_u32(mut out, fr.line)
+        jl_push_u32(mut out, fr.column)
+        jl_push_u32(mut out, fr.fn_name_ro_off)
+        jl_push_u32(mut out, fr.file_name_ro_off)
+    }
+    for th in thunks {
+        jl_push_u32(mut out, th.name_ro_off)
+        jl_push_u32(mut out, th.arity)
+        jl_push_u32(mut out, th.fn_code_off)
+    }
+    if code_file_off > out.len() { out.resize_u8(code_file_off, 0u8) }
+    for i in 0..code_buf.len() { out.push(code_buf[i]) }
+    if rodata_file_off > out.len() { out.resize_u8(rodata_file_off, 0u8) }
+    for i in 0..rodata_buf.len() { out.push(rodata_buf[i]) }
+
+    let digest = jam_image_sha256(out)
+    for i in 0..32u64 {
+        out[72 + i] = digest[i]
+    }
+    (.Some(move out), "")
+}
+
+// ---- ELF64 ET_REL parser ----
+
+priv fn is_bad_elf_sec_name(name: str) -> bool {
+    name.starts_with(".init")
+        || name.starts_with(".fini")
+        || name.starts_with(".ctors")
+        || name.starts_with(".dtors")
+        || name.starts_with(".preinit")
+}
+
+priv fn is_relro_elf_sec_name(name: str) -> bool {
+    name == ".data.rel.ro" || name.starts_with(".data.rel.ro.")
+}
+
+priv fn map_elf_reloc(e_machine: u16, r_type: u32) -> RelocKind {
+    if e_machine == 62u16 {
+        if r_type == 1u32 { return .X64Abs64 }
+        if r_type == 2u32 { return .X64Pc32 }
+        if r_type == 4u32 { return .X64Plt32 }
+        if r_type == 24u32 { return .X64Pc64 }
+        return .None
+    }
+    if e_machine == 183u16 {
+        if r_type == 257u32 { return .A64Abs64 }
+        if r_type == 274u32 { return .A64AdrPrelLo21 }
+        if r_type == 275u32 { return .A64AdrPrelPgHi21 }
+        if r_type == 277u32 { return .A64AddLo12 }
+        if r_type == 278u32 { return .A64Ldst8Lo12 }
+        if r_type == 282u32 { return .A64Jump26 }
+        if r_type == 283u32 { return .A64Call26 }
+        if r_type == 284u32 { return .A64Ldst16Lo12 }
+        if r_type == 285u32 { return .A64Ldst32Lo12 }
+        if r_type == 286u32 { return .A64Ldst64Lo12 }
+        if r_type == 299u32 { return .A64Ldst128Lo12 }
+        return .None
+    }
+    .None
+}
+
+priv fn link_elf64_object(buf: [u8]) -> (Option<Vec<u8>>, str) {
+    let len = buf.len()
+    if len < 64 { return (.None, "ELF64 object truncated") }
+    if buf[4] != 2u8 || buf[5] != 1u8 {
+        return (.None, "ELF64 object must be 64-bit little-endian")
+    }
+    let e_type = jl_u16(buf, 16)
+    let e_machine = jl_u16(buf, 18)
+    if e_type != 1u16 {
+        return (.None, "ELF object must be relocatable (ET_REL)")
+    }
+    let arch: u16 = if e_machine == 62u16 {
+        JAM_ARCH_X86_64
+    } else if e_machine == 183u16 {
+        JAM_ARCH_AARCH64
+    } else {
+        return (.None, "unsupported ELF64 machine architecture")
+    }
+
+    let e_shoff = jl_u64(buf, 40)
+    let e_shentsize = jl_u16(buf, 58).to_u64()
+    let e_shnum = jl_u16(buf, 60).to_u64()
+    let e_shstrndx = jl_u16(buf, 62).to_u64()
+    if e_shnum == 0 || e_shentsize != 64u64 || e_shoff > len || e_shnum > (len - e_shoff) / 64u64 {
+        return (.None, "ELF64 section header table invalid or out of bounds")
+    }
+    if e_shstrndx >= e_shnum {
+        return (.None, "ELF64 shstrndx out of bounds")
+    }
+    let shstr_sh = e_shoff + e_shstrndx * 64u64
+    let shstr_off = jl_u64(buf, shstr_sh + 24)
+    let shstr_sz = jl_u64(buf, shstr_sh + 32)
+    if shstr_off > len || shstr_sz > len - shstr_off {
+        return (.None, "ELF64 shstrtab out of bounds")
+    }
+
+    let secs: Vec<LinkSec> = Vec.with_capacity(e_shnum)
+    let symtab_idx: Option<u64> = .None
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * 64u64
+        let sh_name = jl_u32(buf, sh).to_u64()
+        let sh_type = jl_u32(buf, sh + 4)
+        let sh_flags = jl_u64(buf, sh + 8)
+        let sh_addr = jl_u64(buf, sh + 16)
+        let sh_offset = jl_u64(buf, sh + 24)
+        let sh_size = jl_u64(buf, sh + 32)
+        let sh_addralign = jl_u64(buf, sh + 48)
+        let name = if sh_name < shstr_sz {
+            jl_read_cstr(buf, shstr_off + sh_name, shstr_sz - sh_name) ?? ""
+        } else {
+            ""
+        }
+
+        if sh_type == 14u32 || sh_type == 15u32 || sh_type == 16u32 || is_bad_elf_sec_name(name) {
+            return (.None, "constructor/destructor section '$name' is not permitted")
+        }
+        if sh_type == 2u32 { // SHT_SYMTAB
+            if symtab_idx.is_some() {
+                return (.None, "multiple SHT_SYMTAB sections not permitted")
+            }
+            symtab_idx = .Some(i)
+        }
+
+        let is_alloc = (sh_flags & 2u64) != 0u64
+        let is_write = (sh_flags & 1u64) != 0u64
+        let is_exec = (sh_flags & 4u64) != 0u64
+        let is_tls = (sh_flags & 0x400u64) != 0u64
+        if is_alloc && is_tls {
+            return (.None, "TLS section '$name' is not permitted")
+        }
+        if is_write && is_exec {
+            return (.None, "W^X violation: section '$name' is writable and executable")
+        }
+
+        let kind = SecKind.Skip
+        if is_alloc && sh_size > 0 {
+            if name == ".eh_frame" || name.starts_with(".note.") || name.starts_with(".debug_") {
+                kind = .Skip
+            } else if sh_type == 8u32 { // SHT_NOBITS (.bss)
+                return (.None, "writable .bss/NOBITS section '$name' is not permitted")
+            } else if is_exec {
+                kind = .Code
+            } else if is_write {
+                if is_relro_elf_sec_name(name) {
+                    kind = .Meta
+                } else {
+                    return (.None, "writable data section '$name' is not permitted")
+                }
+            } else {
+                kind = .Rodata
+            }
+        }
+        secs.push(LinkSec {
+            name: move name,
+            kind,
+            file_off: sh_offset,
+            size: sh_size,
+            align: if sh_addralign > 0 { sh_addralign } else { 1 },
+            vm_addr: sh_addr,
+        })
+    }
+
+    let st_i = symtab_idx ?? { return (.None, "ELF64 object missing SHT_SYMTAB") }
+    let st_sh = e_shoff + st_i * 64u64
+    let st_off = jl_u64(buf, st_sh + 24)
+    let st_sz = jl_u64(buf, st_sh + 32)
+    let st_link = jl_u32(buf, st_sh + 40).to_u64()
+    let st_ent = jl_u64(buf, st_sh + 56)
+    if st_ent != 24u64 || st_off > len || st_sz > len - st_off || st_link >= e_shnum {
+        return (.None, "ELF64 SHT_SYMTAB invalid")
+    }
+    let str_sh = e_shoff + st_link * 64u64
+    let str_off = jl_u64(buf, str_sh + 24)
+    let str_sz = jl_u64(buf, str_sh + 32)
+    if str_off > len || str_sz > len - str_off {
+        return (.None, "ELF64 strtab out of bounds")
+    }
+
+    let nsyms = st_sz / 24u64
+    let syms: Vec<LinkSym> = Vec.with_capacity(nsyms)
+    let desc_sym = LinkSym { kind: .Skip, sec_idx: 0, sec_off: 0, is_defined: false, is_bad: false }
+    for i in 0..nsyms {
+        let se = st_off + i * 24u64
+        let st_name = jl_u32(buf, se).to_u64()
+        let st_info = buf[se + 4]
+        let st_shndx = jl_u16(buf, se + 6).to_u64()
+        let st_value = jl_u64(buf, se + 8)
+        let sym_type = st_info & 0x0Fu8
+        let sname = if st_name > 0 && st_name < str_sz {
+            jl_read_cstr(buf, str_off + st_name, str_sz - st_name) ?? ""
+        } else {
+            ""
+        }
+        if sym_type == 10u8 { // STT_GNU_IFUNC
+            return (.None, "STT_GNU_IFUNC symbol '$sname' is not permitted")
+        }
+        if i == 0 || sym_type == 4u8 { // STN_UNDEF or STT_FILE
+            syms.push(LinkSym { kind: .Skip, sec_idx: 0, sec_off: 0, is_defined: false, is_bad: false })
+            continue
+        }
+        if st_shndx == 0u64 {
+            return (.None, "disallowed undefined external symbol '$sname'")
+        }
+        if st_shndx >= secs.len() {
+            // SHN_ABS or reserved special index
+            syms.push(LinkSym { kind: .Skip, sec_idx: 0, sec_off: 0, is_defined: false, is_bad: true })
+            continue
+        }
+        let sec_size = secs[st_shndx].size
+        let is_oob = st_value > sec_size
+        let ls = LinkSym {
+            kind: secs[st_shndx].kind,
+            sec_idx: st_shndx,
+            sec_off: st_value,
+            is_defined: !is_oob,
+            is_bad: is_oob,
+        }
+        if jl_is_desc_sym(sname) && (st_info >> 4) == 1u8 {
+            desc_sym = ls
+        }
+        syms.push(ls)
+    }
+
+    let relocs: Vec<LinkReloc> = Vec.new()
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * 64u64
+        let sh_type = jl_u32(buf, sh + 4)
+        if sh_type == 9u32 { // SHT_REL
+            return (.None, "legacy SHT_REL relocations not supported")
+        }
+        if sh_type != 4u32 { continue } // SHT_RELA
+        let sh_off = jl_u64(buf, sh + 24)
+        let sh_sz = jl_u64(buf, sh + 32)
+        let sh_link = jl_u32(buf, sh + 40).to_u64()
+        let sh_info = jl_u32(buf, sh + 44).to_u64()
+        let sh_ent = jl_u64(buf, sh + 56)
+        if sh_info >= secs.len() { return (.None, "ELF64 RELA sh_info out of bounds") }
+        if secs[sh_info].kind == .Skip { continue }
+        if sh_link != st_i { return (.None, "ELF64 RELA sh_link does not match SHT_SYMTAB") }
+        if sh_ent != 24u64 || sh_off > len || sh_sz > len - sh_off {
+            return (.None, "ELF64 RELA table invalid")
+        }
+        let target_sec_sz = secs[sh_info].size
+        let cnt = sh_sz / 24u64
+        for j in 0..cnt {
+            let re = sh_off + j * 24u64
+            let r_offset = jl_u64(buf, re)
+            let r_info = jl_u64(buf, re + 8)
+            let r_addend = jl_i64(buf, re + 16)
+            let r_sym = r_info >> 32
+            let r_type = (r_info & 0xFFFFFFFFu64).to_u32()
+            let rk = map_elf_reloc(e_machine, r_type)
+            if rk == .None {
+                return (.None, "unsupported ELF64 relocation type $r_type in '${secs[sh_info].name}'")
+            }
+            let rwidth = reloc_byte_width(rk)
+            if r_offset >= target_sec_sz || target_sec_sz - r_offset < rwidth {
+                return (.None, "ELF64 relocation offset out of section bounds in '${secs[sh_info].name}'")
+            }
+            relocs.push(LinkReloc {
+                in_sec_idx: sh_info,
+                offset: r_offset,
+                kind: rk,
+                is_extern: true,
+                sym_idx: r_sym,
+                addend: r_addend,
+                has_explicit_addend: true,
+            })
+        }
+    }
+
+    assemble_jam_image(arch, false, buf, mut secs, syms, relocs, desc_sym)
+}
+
+// ---- Mach-O 64-bit MH_OBJECT parser ----
+
+priv fn classify_macho_sec(seg: str, sect: str, flags: u32) -> Option<SecKind> {
+    let stype = flags & 0xFFu32
+    if stype == 0x09u32 || stype == 0x0Au32 || stype == 0x16u32 || stype == 0x17u32 {
+        return .None // constructor/destructor section
+    }
+    if stype == 0x01u32 || stype == 0x0Cu32 || (stype >= 0x11u32 && stype <= 0x15u32) {
+        return .None // S_ZEROFILL / S_GB_ZEROFILL / S_THREAD_LOCAL_*
+    }
+    if seg == "__LD" || seg == "__DWARF" || sect == "__eh_frame" || sect == "__unwind_info" || sect == "__compact_unwind" {
+        return .Some(.Skip)
+    }
+    if (flags & (0x80000000u32 | 0x00000400u32)) != 0u32 || (seg == "__TEXT" && sect == "__text") {
+        if seg != "__TEXT" { return .None }
+        return .Some(.Code)
+    }
+    if seg == "__TEXT" {
+        return .Some(.Rodata)
+    }
+    if (seg == "__DATA" || seg == "__DATA_CONST") && (sect == "__const" || sect == "__rodata") {
+        return .Some(.Meta)
+    }
+    .None
+}
+
+priv fn link_macho64_object(buf: [u8]) -> (Option<Vec<u8>>, str) {
+    let len = buf.len()
+    if len < 32 { return (.None, "Mach-O object truncated") }
+    let cputype = jl_u32(buf, 4)
+    let filetype = jl_u32(buf, 12)
+    let ncmds = jl_u32(buf, 16).to_u64()
+    let sizeofcmds = jl_u32(buf, 20).to_u64()
+    if filetype != 1u32 { // MH_OBJECT
+        return (.None, "Mach-O artifact must be an object file (MH_OBJECT)")
+    }
+    let arch: u16 = if cputype == 0x0100000Cu32 {
+        JAM_ARCH_AARCH64
+    } else if cputype == 0x01000007u32 {
+        JAM_ARCH_X86_64
+    } else {
+        return (.None, "unsupported Mach-O CPU architecture")
+    }
+    if sizeofcmds > len - 32 {
+        return (.None, "Mach-O load commands exceed file length")
+    }
+
+    let secs: Vec<LinkSec> = Vec.new()
+    let sec_reloffs: Vec<(u64, u64)> = Vec.new()
+    let symoff: u64 = 0
+    let nsyms: u64 = 0
+    let stroff: u64 = 0
+    let strsize: u64 = 0
+    let has_symtab = false
+
+    let off: u64 = 32
+    let cmd_end = 32 + sizeofcmds
+    for _ in 0..ncmds {
+        if cmd_end - off < 8 { return (.None, "Mach-O load command truncated") }
+        let cmd = jl_u32(buf, off)
+        let cmdsize = jl_u32(buf, off + 4).to_u64()
+        if cmdsize < 8 || cmdsize > cmd_end - off {
+            return (.None, "Mach-O load command size out of bounds")
+        }
+        if cmd == 0x19u32 { // LC_SEGMENT_64
+            if cmdsize < 72 { return (.None, "Mach-O LC_SEGMENT_64 truncated") }
+            let nsects = jl_u32(buf, off + 64).to_u64()
+            if nsects > (cmdsize - 72) / 80 {
+                return (.None, "Mach-O section table out of bounds")
+            }
+            for s in 0..nsects {
+                let so = off + 72 + s * 80
+                let sect_name = jl_read_fixed_cstr(buf, so, 16)
+                let seg_name = jl_read_fixed_cstr(buf, so + 16, 16)
+                let vm_addr = jl_u64(buf, so + 32)
+                let s_size = jl_u64(buf, so + 40)
+                let s_off = jl_u32(buf, so + 48).to_u64()
+                let s_align_pow = jl_u32(buf, so + 52)
+                let s_reloff = jl_u32(buf, so + 56).to_u64()
+                let s_nreloc = jl_u32(buf, so + 60).to_u64()
+                let s_flags = jl_u32(buf, so + 64)
+                let kind = classify_macho_sec(seg_name, sect_name, s_flags) ?? {
+                    return (.None, "disallowed Mach-O section ($seg_name,$sect_name)")
+                }
+                if s_align_pow > 12u32 {
+                    return (.None, "Mach-O section alignment exceeds 4096 bytes in ($seg_name,$sect_name)")
+                }
+                let s_align = 1u64 << s_align_pow
+                secs.push(LinkSec {
+                    name: "$seg_name,$sect_name",
+                    kind,
+                    file_off: s_off,
+                    size: s_size,
+                    align: s_align,
+                    vm_addr,
+                })
+                sec_reloffs.push((s_reloff, s_nreloc))
+            }
+        } else if cmd == 0x02u32 { // LC_SYMTAB
+            if cmdsize < 24 { return (.None, "Mach-O LC_SYMTAB truncated") }
+            symoff = jl_u32(buf, off + 8).to_u64()
+            nsyms = jl_u32(buf, off + 12).to_u64()
+            stroff = jl_u32(buf, off + 16).to_u64()
+            strsize = jl_u32(buf, off + 20).to_u64()
+            has_symtab = true
+        }
+        off += cmdsize
+    }
+
+    if !has_symtab || symoff > len || nsyms > (len - symoff) / 16 || stroff > len || strsize > len - stroff {
+        return (.None, "Mach-O symbol/string table missing or out of bounds")
+    }
+
+    let syms: Vec<LinkSym> = Vec.with_capacity(nsyms)
+    let desc_sym = LinkSym { kind: .Skip, sec_idx: 0, sec_off: 0, is_defined: false, is_bad: false }
+    for i in 0..nsyms {
+        let se = symoff + i * 16
+        let strx = jl_u32(buf, se).to_u64()
+        let n_type = buf[se + 4]
+        let n_sect = buf[se + 5].to_u64()
+        let n_value = jl_u64(buf, se + 8)
+        if (n_type & 0xE0u8) != 0u8 { // N_STAB
+            syms.push(LinkSym { kind: .Skip, sec_idx: 0, sec_off: 0, is_defined: false, is_bad: false })
+            continue
+        }
+        let sname = if strx < strsize {
+            jl_read_cstr(buf, stroff + strx, strsize - strx) ?? ""
+        } else {
+            ""
+        }
+        let nkind = n_type & 0x0Eu8
+        if nkind == 0x0Au8 || nkind == 0x0Cu8 { // N_INDR / N_PBUD
+            return (.None, "disallowed indirect/prebound Mach-O symbol '$sname'")
+        }
+        if nkind == 0x00u8 { // N_UNDF
+            return (.None, "disallowed undefined external symbol '$sname'")
+        }
+        if nkind == 0x0Eu8 && n_sect > 0 && n_sect <= secs.len() { // N_SECT
+            let s_idx = n_sect - 1
+            let sec = secs[s_idx]
+            let is_bad_sym = n_value < sec.vm_addr || n_value - sec.vm_addr > sec.size
+            let sec_rel_off = if !is_bad_sym { n_value - sec.vm_addr } else { 0 }
+            let ls = LinkSym {
+                kind: sec.kind,
+                sec_idx: s_idx,
+                sec_off: sec_rel_off,
+                is_defined: !is_bad_sym,
+                is_bad: is_bad_sym,
+            }
+            if jl_is_desc_sym(sname) && (n_type & 0x01u8) != 0u8 {
+                desc_sym = ls
+            }
+            syms.push(ls)
+        } else {
+            syms.push(LinkSym { kind: .Skip, sec_idx: 0, sec_off: 0, is_defined: false, is_bad: true })
+        }
+    }
+
+    let relocs: Vec<LinkReloc> = Vec.new()
+    for si in 0..secs.len() {
+        if secs[si].kind == .Skip { continue }
+        let (reloff, nreloc) = sec_reloffs[si]
+        if nreloc == 0 { continue }
+        if reloff > len || nreloc > (len - reloff) / 8 {
+            return (.None, "Mach-O relocation table out of bounds in '${secs[si].name}'")
+        }
+        let pending_addend: i64 = 0
+        let has_pending_addend = false
+        let pending_addr: u64 = 0
+        for ri in 0..nreloc {
+            let ro = reloff + ri * 8
+            let r_addr = jl_u32(buf, ro).to_u64()
+            let r_info = jl_u32(buf, ro + 4)
+            let r_symnum = (r_info & 0x00FFFFFFu32)
+            let r_length = (r_info >> 25) & 3u32
+            let r_extern = ((r_info >> 27) & 1u32) != 0u32
+            let r_type = (r_info >> 28) & 0x0Fu32
+
+            if arch == JAM_ARCH_AARCH64 && r_type == 10u32 { // ARM64_RELOC_ADDEND
+                pending_addend = jl_sign_ext_24(r_symnum)
+                has_pending_addend = true
+                pending_addr = r_addr
+                continue
+            }
+
+            let eff_addend: i64 = 0
+            let has_explicit = false
+            if has_pending_addend {
+                if pending_addr != r_addr {
+                    return (.None, "dangling Mach-O ARM64_RELOC_ADDEND in '${secs[si].name}'")
+                }
+                eff_addend = pending_addend
+                has_explicit = true
+                has_pending_addend = false
+            }
+
+            let rk = RelocKind.None
+            if arch == JAM_ARCH_AARCH64 {
+                if r_type == 0u32 && r_length == 3u32 { rk = .MacA64Unsigned64 }
+                else if r_type == 2u32 && r_length == 2u32 { rk = .MacA64Branch26 }
+                else if r_type == 3u32 && r_length == 2u32 { rk = .MacA64Page21 }
+                else if r_type == 4u32 && r_length == 2u32 { rk = .MacA64Pageoff12 }
+            } else {
+                if r_type == 0u32 && r_length == 3u32 { rk = .MacX64Unsigned64 }
+                else if r_type == 1u32 && r_length == 2u32 { rk = .MacX64Signed }
+                else if r_type == 2u32 && r_length == 2u32 { rk = .MacX64Branch }
+                else if r_type == 6u32 && r_length == 2u32 { rk = .MacX64Signed1 }
+                else if r_type == 7u32 && r_length == 2u32 { rk = .MacX64Signed2 }
+                else if r_type == 8u32 && r_length == 2u32 { rk = .MacX64Signed4 }
+            }
+            if rk == .None {
+                return (.None, "unsupported Mach-O relocation type $r_type (len=$r_length) in '${secs[si].name}'")
+            }
+            if is_abs64_reloc(rk) && has_explicit {
+                return (.None, "unexpected ARM64_RELOC_ADDEND on 64-bit unsigned relocation in '${secs[si].name}'")
+            }
+            let rwidth = reloc_byte_width(rk)
+            if r_addr >= secs[si].size || secs[si].size - r_addr < rwidth {
+                return (.None, "Mach-O relocation offset out of section bounds in '${secs[si].name}'")
+            }
+
+            if is_abs64_reloc(rk) && !has_explicit {
+                // Read inline 64-bit addend from section bytes.
+                if secs[si].file_off <= len && r_addr <= secs[si].size && secs[si].size - r_addr >= 8 {
+                    let pos = secs[si].file_off + r_addr
+                    if pos <= len && len - pos >= 8 {
+                        eff_addend = jl_i64(buf, pos)
+                    }
+                }
+            }
+
+            let sym_idx = if r_extern {
+                r_symnum.to_u64()
+            } else {
+                if r_symnum == 0u32 {
+                    return (.None, "invalid Mach-O section-relative relocation ordinal 0")
+                }
+                (r_symnum - 1u32).to_u64()
+            }
+            relocs.push(LinkReloc {
+                in_sec_idx: si,
+                offset: r_addr,
+                kind: rk,
+                is_extern: r_extern,
+                sym_idx,
+                addend: eff_addend,
+                has_explicit_addend: has_explicit,
+            })
+        }
+    }
+
+    assemble_jam_image(arch, true, buf, mut secs, syms, relocs, desc_sym)
+}
+
+/// Link a relocatable `.o` file (ELF64 ET_REL or Mach-O 64-bit MH_OBJECT) into a
+/// flat, relocation-free `JAM1` worker image, returning `(image_opt, error_message)`.
+pub fn link_object_to_jam_image_detailed(obj_bytes: [u8]) -> (Option<Vec<u8>>, str) {
+    if obj_bytes.len() < 32 {
+        return (.None, "object file is empty or smaller than header")
+    }
+    if obj_bytes[0] == 0x7Fu8 && obj_bytes[1] == 69u8 && obj_bytes[2] == 76u8 && obj_bytes[3] == 70u8 {
+        return link_elf64_object(obj_bytes)
+    }
+    if jl_u32(obj_bytes, 0) == 0xFEEDFACFu32 {
+        return link_macho64_object(obj_bytes)
+    }
+    (.None, "unrecognized object file format (expected ELF64 ET_REL or Mach-O 64-bit MH_OBJECT)")
+}
+
+/// Link a relocatable `.o` file into a flat `JAM1` worker image. Returns `.None` on failure.
+pub fn link_object_to_jam_image(obj_bytes: [u8]) -> Option<Vec<u8>> {
+    let (img, _) = link_object_to_jam_image_detailed(obj_bytes)
+    move img
+}

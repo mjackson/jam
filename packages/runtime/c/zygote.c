@@ -6,7 +6,7 @@
 #include "qjs_adapter.h"
 #include "sandbox.h"
 
-#include <dlfcn.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -14,18 +14,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <malloc/malloc.h>
+#include <pthread.h>
 #elif defined(__linux__)
+#include <linux/memfd.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -182,10 +188,84 @@ int32_t jam_zygote_prepare_reexec_fd(void) {
     return JAM_ZYGOTE_INHERITED_FD;
 }
 
+static int close_fds_from_dir(const char *dir_path, int keep_fd1, int keep_fd2) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) {
+        return -1;
+    }
+    int dfd = dirfd(dir);
+    for (;;) {
+        int to_close[256];
+        size_t count = 0;
+        rewinddir(dir);
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL && count < 256u) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+                continue;
+            }
+            char *endp = NULL;
+            long fd_l = strtol(ent->d_name, &endp, 10);
+            if (!endp || *endp != '\0' || fd_l < 3L || fd_l > 2147483647L) {
+                continue;
+            }
+            int fd = (int)fd_l;
+            if (fd == dfd || fd == keep_fd1 || fd == keep_fd2) {
+                continue;
+            }
+            to_close[count++] = fd;
+        }
+        for (size_t i = 0; i < count; i++) {
+            close(to_close[i]);
+        }
+        if (count < 256u) {
+            break;
+        }
+    }
+    closedir(dir);
+    return 0;
+}
+
 static void close_fds_except2(int keep_fd1, int keep_fd2) {
+#if defined(__linux__) && defined(SYS_close_range)
+    int k1 = keep_fd1;
+    int k2 = keep_fd2;
+    if (k1 > k2) {
+        int tmp = k1;
+        k1 = k2;
+        k2 = tmp;
+    }
+    int ok = 1;
+    unsigned int cur = 3u;
+    if (k1 >= 3) {
+        if ((unsigned int)k1 > cur) {
+            if (syscall(SYS_close_range, cur, (unsigned int)(k1 - 1), 0u) != 0) ok = 0;
+        }
+        cur = (unsigned int)k1 + 1u;
+    }
+    if (ok && k2 >= 3) {
+        if ((unsigned int)k2 > cur) {
+            if (syscall(SYS_close_range, cur, (unsigned int)(k2 - 1), 0u) != 0) ok = 0;
+        }
+        cur = (unsigned int)k2 + 1u;
+    }
+    if (ok && syscall(SYS_close_range, cur, ~0u, 0u) == 0) {
+        return;
+    }
+#endif
+#if defined(__linux__)
+    if (close_fds_from_dir("/proc/self/fd", keep_fd1, keep_fd2) == 0) {
+        return;
+    }
+#elif defined(__APPLE__)
+    if (close_fds_from_dir("/dev/fd", keep_fd1, keep_fd2) == 0) {
+        return;
+    }
+#endif
     long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 256 || max_fd > 4096) {
-        max_fd = 1024;
+    if (max_fd < 256L) {
+        max_fd = 1024L;
+    } else if (max_fd > 65536L) {
+        max_fd = 65536L;
     }
     for (int fd = 3; fd < (int)max_fd; fd++) {
         if (fd != keep_fd1 && fd != keep_fd2) {
@@ -261,10 +341,11 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     zero_lim.rlim_max = 0;
     (void)setrlimit(RLIMIT_CORE, &zero_lim);
     signal(SIGXFSZ, SIG_IGN);
-    (void)setrlimit(RLIMIT_FSIZE, &zero_lim);
-#if defined(__linux__)
-    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-#endif
+    /* Allow temporary memfd sizing during map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
+    struct rlimit fsize_lim;
+    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
+    fsize_lim.rlim_max = 16u * 1024u * 1024u;
+    (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
     int32_t has_ns = 0;
     (void)jam_sandbox_apply_zygote(&has_ns);
     *out_has_ns = has_ns;
@@ -345,7 +426,64 @@ void jam_zygote_exit(int32_t code) {
     _exit(code);
 }
 
-/* ---- Worker C-ABI runtime & per-slot execution primitives ---- */
+/* ---- Worker C-ABI runtime & per-slot execution primitives (zero-dlopen JAM1 loader) ---- */
+
+#define JAM_IMAGE_HEADER_SIZE 192u
+#define JAM_IMAGE_FRAME_SIZE  20u
+#define JAM_IMAGE_THUNK_SIZE  12u
+#define JAM_IMAGE_NONE_U32    0xFFFFFFFFu
+#define JAM_IMAGE_MAX_BYTES   (16u * 1024u * 1024u)
+
+static uint16_t jam_rd_u16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t jam_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+static size_t jam_align_up_sz(size_t val, size_t align) {
+    if (align <= 1u) return val;
+    size_t mask = align - 1u;
+    if (val > SIZE_MAX - mask) return 0u;
+    return (val + mask) & ~mask;
+}
+
+static int pread_all_exact(int fd, uint8_t *buf, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int64_t find_last_nul_ro(const uint8_t *ro, size_t ro_len) {
+    size_t rem = ro_len;
+    while (rem > 0u) {
+        rem--;
+        if (ro[rem] == 0u) {
+            return (int64_t)rem;
+        }
+    }
+    return -1;
+}
+
+static const char *ro_cstr_checked(const uint8_t *ro, size_t ro_len, int64_t last_nul, uint32_t rel_off) {
+    if (rel_off == JAM_IMAGE_NONE_U32 || (size_t)rel_off >= ro_len || last_nul < 0 ||
+        (int64_t)rel_off > last_nul) {
+        return NULL;
+    }
+    return (const char *)(ro + rel_off);
+}
 
 typedef struct JamWorkerSlotC {
     JamArena *arena;
@@ -353,6 +491,11 @@ typedef struct JamWorkerSlotC {
 } JamWorkerSlotC;
 
 struct JamWorkerRt {
+    JamWorkerDescriptor owned_desc;
+    JamFrameEntry *owned_frames;
+    JamQjsThunkEntry *owned_thunks;
+    uint8_t *image_base;
+    size_t image_map_len;
     const JamWorkerDescriptor *desc;
     const JamHostApi *api;
     JamQjsRuntime *qjs_rt;
@@ -383,56 +526,323 @@ static void rt_release_arena(JamWorkerRt *rt, JamArena *a) {
     }
 }
 
+static int map_jam_image(
+    int artifact_fd,
+    uint32_t code_file_off,
+    uint32_t code_size,
+    uint32_t rodata_file_off,
+    uint32_t rodata_size,
+    uint8_t **out_base,
+    size_t *out_map_len,
+    size_t *out_rodata_off
+) {
+    *out_base = NULL;
+    *out_map_len = 0;
+    *out_rodata_off = 0;
+    long ps_l = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (ps_l >= 4096L) ? (size_t)ps_l : 4096u;
+    size_t rodata_voff = (size_t)rodata_file_off - (size_t)code_file_off;
+    if ((size_t)rodata_size > SIZE_MAX - rodata_voff) return -1;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    size_t raw_len = rodata_voff + (size_t)rodata_size;
+    size_t map_len = jam_align_up_sz(raw_len, page_sz);
+    if (map_len == 0u) return -1;
+    uint8_t *tmp_code = (uint8_t *)malloc((size_t)code_size);
+    uint8_t *tmp_ro = (rodata_size > 0u) ? (uint8_t *)malloc((size_t)rodata_size) : NULL;
+    if (!tmp_code || (rodata_size > 0u && !tmp_ro)) {
+        free(tmp_code);
+        free(tmp_ro);
+        return -2;
+    }
+    int r1 = pread_all_exact(artifact_fd, tmp_code, (size_t)code_size, (uint64_t)code_file_off);
+    int r2 = (r1 == 0 && rodata_size > 0u)
+        ? pread_all_exact(artifact_fd, tmp_ro, (size_t)rodata_size, (uint64_t)rodata_file_off)
+        : r1;
+    if (r2 != 0) {
+        free(tmp_code);
+        free(tmp_ro);
+        return -3;
+    }
+    void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) {
+        free(tmp_code);
+        free(tmp_ro);
+        return -4;
+    }
+    uint8_t *base = (uint8_t *)mem;
+    pthread_jit_write_protect_np(0);
+    memcpy(base, tmp_code, (size_t)code_size);
+    if (rodata_size > 0u) {
+        memcpy(base + rodata_voff, tmp_ro, (size_t)rodata_size);
+    }
+    pthread_jit_write_protect_np(1);
+    free(tmp_code);
+    free(tmp_ro);
+    sys_icache_invalidate(base, (size_t)code_size);
+    size_t exec_end = jam_align_up_sz(rodata_voff, page_sz);
+    if (exec_end > 0u && map_len > exec_end) {
+        (void)mprotect(base + exec_end, map_len - exec_end, PROT_READ);
+    }
+    *out_base = base;
+    *out_map_len = map_len;
+    *out_rodata_off = rodata_voff;
+    return 0;
+#elif defined(__linux__)
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+    if ((code_file_off % page_sz) == 0u && (rodata_file_off % page_sz) == 0u) {
+        size_t raw_len = rodata_voff + (size_t)rodata_size;
+        size_t map_len = jam_align_up_sz(raw_len, page_sz);
+        if (map_len == 0u) return -1;
+        void *mem = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, artifact_fd, (off_t)code_file_off);
+        if (mem == MAP_FAILED) return -2;
+        void *exec_m = mmap(mem, rodata_voff, PROT_READ | PROT_EXEC,
+                            MAP_PRIVATE | MAP_FIXED, artifact_fd, (off_t)code_file_off);
+        if (exec_m != mem) {
+            munmap(mem, map_len);
+            return -3;
+        }
+        *out_base = (uint8_t *)mem;
+        *out_map_len = map_len;
+        *out_rodata_off = rodata_voff;
+        return 0;
+    }
+    /* Larger page kernel fallback (e.g. 16 KiB / 64 KiB): re-stage code+rodata into a sealed memfd,
+     * preserving the link-time rodata_voff so adrp/PC-relative offsets remain exact. */
+    size_t raw_len = rodata_voff + (size_t)rodata_size;
+    size_t map_len = jam_align_up_sz(raw_len, page_sz);
+    if (map_len == 0u) return -4;
+    int mfd = (int)syscall(SYS_memfd_create, "jam_code", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC);
+    if (mfd < 0 && errno == EINVAL) {
+        mfd = (int)syscall(SYS_memfd_create, "jam_code", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    }
+    if (mfd < 0) return -5;
+    if (ftruncate(mfd, (off_t)map_len) != 0) {
+        close(mfd);
+        return -6;
+    }
+    void *wmem = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (wmem == MAP_FAILED) {
+        close(mfd);
+        return -7;
+    }
+    uint8_t *wb = (uint8_t *)wmem;
+    int r1 = pread_all_exact(artifact_fd, wb, (size_t)code_size, (uint64_t)code_file_off);
+    int r2 = (r1 == 0 && rodata_size > 0u)
+        ? pread_all_exact(artifact_fd, wb + rodata_voff, (size_t)rodata_size, (uint64_t)rodata_file_off)
+        : r1;
+    munmap(wmem, map_len);
+    if (r2 != 0 || fcntl(mfd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) != 0) {
+        close(mfd);
+        return -8;
+    }
+    size_t exec_end = jam_align_up_sz(rodata_voff, page_sz);
+    if (exec_end == 0u || exec_end > map_len) {
+        close(mfd);
+        return -9;
+    }
+    void *mem = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, mfd, 0);
+    if (mem == MAP_FAILED) {
+        close(mfd);
+        return -9;
+    }
+    void *exec_m = mmap(mem, exec_end, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, mfd, 0);
+    close(mfd);
+    if (exec_m != mem) {
+        munmap(mem, map_len);
+        return -10;
+    }
+    *out_base = (uint8_t *)mem;
+    *out_map_len = map_len;
+    *out_rodata_off = rodata_voff;
+    return 0;
+#else
+    size_t raw_len = rodata_voff + (size_t)rodata_size;
+    size_t map_len = jam_align_up_sz(raw_len, page_sz);
+    if (map_len == 0u) return -1;
+    void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return -2;
+    uint8_t *base = (uint8_t *)mem;
+    int r1 = pread_all_exact(artifact_fd, base, (size_t)code_size, (uint64_t)code_file_off);
+    int r2 = (r1 == 0 && rodata_size > 0u)
+        ? pread_all_exact(artifact_fd, base + rodata_voff, (size_t)rodata_size, (uint64_t)rodata_file_off)
+        : r1;
+    if (r2 != 0) {
+        munmap(mem, map_len);
+        return -3;
+    }
+    size_t exec_end = jam_align_up_sz(rodata_voff, page_sz);
+    if (exec_end == 0u || exec_end > map_len ||
+        mprotect(base, exec_end, PROT_READ | PROT_EXEC) != 0 ||
+        (map_len > exec_end && mprotect(base + exec_end, map_len - exec_end, PROT_READ) != 0)) {
+        munmap(mem, map_len);
+        return -4;
+    }
+    __builtin___clear_cache((char *)base, (char *)base + code_size);
+    *out_base = base;
+    *out_map_len = map_len;
+    *out_rodata_off = rodata_voff;
+    return 0;
+#endif
+}
+
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,
     const uint8_t *so_path, size_t so_path_len,
     int32_t zygote_has_ns
 ) {
-    if (!so_path || so_path_len == 0 || so_path_len >= JAM_SPAWN_PATH_MAX) {
-        if (artifact_fd >= 0) close(artifact_fd);
+    (void)so_path;
+    (void)so_path_len;
+    /* Fail closed: never open a filesystem path inside the worker process. */
+    if (artifact_fd < 0) {
+        fprintf(stderr, "jam worker: missing anonymous JAM1 artifact FD\n");
         return NULL;
     }
-    char path_cstr[JAM_SPAWN_PATH_MAX];
-    memcpy(path_cstr, so_path, so_path_len);
-    path_cstr[so_path_len] = '\0';
-
-    void *handle = NULL;
 #if defined(__linux__)
-    if (artifact_fd >= 0) {
-        /* Temporarily restore dumpable so /proc/self/fd/<fd> is accessible even under
-         * non-root PR_SET_DUMPABLE=0, then immediately re-lock before running any user code. */
-        (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        char fd_path[64];
-        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", (int)artifact_fd);
-        handle = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
-        (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    int req_seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    int cur_seals = fcntl(artifact_fd, F_GET_SEALS);
+    if (cur_seals < 0 || (cur_seals & req_seals) != req_seals) {
+        fprintf(stderr, "jam worker: artifact FD is not fully sealed\n");
         close(artifact_fd);
-        if (!handle) {
-            fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", fd_path, dlerror());
-            return NULL;
-        }
+        return NULL;
     }
 #endif
-    if (!handle) {
-        if (artifact_fd >= 0) {
+
+    struct stat st;
+    if (fstat(artifact_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)JAM_IMAGE_HEADER_SIZE ||
+        (uint64_t)st.st_size > (uint64_t)JAM_IMAGE_MAX_BYTES) {
+        close(artifact_fd);
+        return NULL;
+    }
+    uint64_t file_len = (uint64_t)st.st_size;
+
+    uint8_t hdr[JAM_IMAGE_HEADER_SIZE];
+    if (pread_all_exact(artifact_fd, hdr, sizeof(hdr), 0u) != 0) {
+        close(artifact_fd);
+        return NULL;
+    }
+    if (hdr[0] != 'J' || hdr[1] != 'A' || hdr[2] != 'M' || hdr[3] != '1') {
+        fprintf(stderr, "jam worker: invalid JAM1 magic\n");
+        close(artifact_fd);
+        return NULL;
+    }
+    uint16_t fmt_ver = jam_rd_u16(hdr + 4);
+    uint16_t arch = jam_rd_u16(hdr + 6);
+    uint32_t abi_ver = jam_rd_u32(hdr + 8);
+    uint32_t flags = jam_rd_u32(hdr + 12);
+    uint32_t code_file_off = jam_rd_u32(hdr + 16);
+    uint32_t code_size = jam_rd_u32(hdr + 20);
+    uint32_t rodata_file_off = jam_rd_u32(hdr + 24);
+    uint32_t rodata_size = jam_rd_u32(hdr + 28);
+    uint32_t fetch_fn_off = jam_rd_u32(hdr + 32);
+    uint32_t init_fn_off = jam_rd_u32(hdr + 36);
+    uint32_t fallback_ro_off = jam_rd_u32(hdr + 40);
+    uint32_t fallback_len = jam_rd_u32(hdr + 44);
+    uint32_t frames_file_off = jam_rd_u32(hdr + 48);
+    uint32_t frame_count = jam_rd_u32(hdr + 52);
+    uint32_t thunks_file_off = jam_rd_u32(hdr + 56);
+    uint32_t thunk_count = jam_rd_u32(hdr + 60);
+    uint32_t entry_name_ro_off = jam_rd_u32(hdr + 64);
+    uint32_t total_file_size = jam_rd_u32(hdr + 68);
+
+    uint16_t host_arch = 0xFFFFu;
+#if defined(__x86_64__)
+    host_arch = 0u;
+#elif defined(__aarch64__)
+    host_arch = 1u;
+#endif
+    size_t code_padded = jam_align_up_sz((size_t)code_size, 4096u);
+    if (fmt_ver != 1u || arch != host_arch || abi_ver != JAM_AOT_ABI_VERSION ||
+        (flags & ~3u) != 0u || (uint64_t)total_file_size != file_len ||
+        code_file_off < JAM_IMAGE_HEADER_SIZE || (code_file_off & 4095u) != 0u ||
+        code_size == 0u || code_padded == 0u ||
+        (uint64_t)code_file_off + (uint64_t)code_padded != (uint64_t)rodata_file_off ||
+        (uint64_t)rodata_file_off > file_len ||
+        (uint64_t)rodata_size != file_len - (uint64_t)rodata_file_off ||
+        fetch_fn_off >= code_size ||
+        (init_fn_off != JAM_IMAGE_NONE_U32 && init_fn_off >= code_size)) {
+        fprintf(stderr, "jam worker: invalid JAM1 header bounds/arch/abi\n");
+        close(artifact_fd);
+        return NULL;
+    }
+    if (arch == 1u && ((fetch_fn_off & 3u) != 0u ||
+        (init_fn_off != JAM_IMAGE_NONE_U32 && (init_fn_off & 3u) != 0u))) {
+        close(artifact_fd);
+        return NULL;
+    }
+    uint32_t sig_flags = jam_rd_u32(hdr + 104);
+    if (sig_flags != 0u && sig_flags != 1u) {
+        close(artifact_fd);
+        return NULL;
+    }
+    for (size_t i = 108u; i < 128u; i++) {
+        if (hdr[i] != 0u) {
             close(artifact_fd);
-        }
-        handle = dlopen(path_cstr, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) {
-            fprintf(stderr, "jam worker: dlopen(%s) failed: %s\n", path_cstr, dlerror());
             return NULL;
         }
     }
-    const JamWorkerDescriptor *desc = (const JamWorkerDescriptor *)dlsym(handle, "jam_worker_descriptor");
-    if (!desc || desc->abi_version != JAM_AOT_ABI_VERSION || !desc->fetch_fn) {
-        fprintf(stderr, "jam worker: invalid jam_worker_descriptor in %s\n", path_cstr);
+    if (sig_flags == 0u) {
+        for (size_t i = 128u; i < 192u; i++) {
+            if (hdr[i] != 0u) {
+                close(artifact_fd);
+                return NULL;
+            }
+        }
+    }
+    if (fallback_len > 0u) {
+        if (fallback_ro_off == JAM_IMAGE_NONE_U32 ||
+            fallback_ro_off > rodata_size ||
+            fallback_len > rodata_size - fallback_ro_off) {
+            close(artifact_fd);
+            return NULL;
+        }
+    } else if (fallback_ro_off != JAM_IMAGE_NONE_U32) {
+        close(artifact_fd);
+        return NULL;
+    }
+    if (frame_count > 65536u || thunk_count > 32767u ||
+        frame_count > (code_file_off - JAM_IMAGE_HEADER_SIZE) / JAM_IMAGE_FRAME_SIZE ||
+        frames_file_off < JAM_IMAGE_HEADER_SIZE ||
+        frames_file_off > code_file_off ||
+        frame_count * JAM_IMAGE_FRAME_SIZE > code_file_off - frames_file_off ||
+        thunk_count > (code_file_off - JAM_IMAGE_HEADER_SIZE) / JAM_IMAGE_THUNK_SIZE ||
+        thunks_file_off < frames_file_off + frame_count * JAM_IMAGE_FRAME_SIZE ||
+        thunks_file_off > code_file_off ||
+        thunk_count * JAM_IMAGE_THUNK_SIZE > code_file_off - thunks_file_off) {
+        close(artifact_fd);
         return NULL;
     }
 
-    int flags = fcntl(ipc_fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)fcntl(ipc_fd, F_SETFL, flags | O_NONBLOCK);
+    uint8_t *raw_frames = NULL;
+    if (frame_count > 0u) {
+        size_t fbytes = (size_t)frame_count * JAM_IMAGE_FRAME_SIZE;
+        raw_frames = (uint8_t *)malloc(fbytes);
+        if (!raw_frames || pread_all_exact(artifact_fd, raw_frames, fbytes, (uint64_t)frames_file_off) != 0) {
+            free(raw_frames);
+            close(artifact_fd);
+            return NULL;
+        }
+    }
+    uint8_t *raw_thunks = NULL;
+    if (thunk_count > 0u) {
+        size_t tbytes = (size_t)thunk_count * JAM_IMAGE_THUNK_SIZE;
+        raw_thunks = (uint8_t *)malloc(tbytes);
+        if (!raw_thunks || pread_all_exact(artifact_fd, raw_thunks, tbytes, (uint64_t)thunks_file_off) != 0) {
+            free(raw_frames);
+            free(raw_thunks);
+            close(artifact_fd);
+            return NULL;
+        }
+    }
+
+    int fd_flags = fcntl(ipc_fd, F_GETFL, 0);
+    if (fd_flags >= 0) {
+        (void)fcntl(ipc_fd, F_SETFL, fd_flags | O_NONBLOCK);
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -441,6 +851,7 @@ JamWorkerRt *jam_worker_rt_open(
     (void)sigaction(SIGVTALRM, &sa, NULL);
     (void)sigaction(SIGALRM, &sa, NULL);
 
+    /* Phase 1 isolation BEFORE mapping executable memory (namespaces, caps drop, NO_NEW_PRIVS). */
     JamSandboxConfig sb_cfg;
     memset(&sb_cfg, 0, sizeof(sb_cfg));
     sb_cfg.max_memory_bytes = 64u * 1024u * 1024u;
@@ -448,34 +859,160 @@ JamWorkerRt *jam_worker_rt_open(
     sb_cfg.enable_seccomp = 1;
     sb_cfg.enable_mdwe = 1;
     int32_t worker_posture = JAM_SANDBOX_PROCESS_ONLY;
-    if (jam_sandbox_apply_worker(&sb_cfg, zygote_has_ns, &worker_posture) != 0) {
-        fprintf(stderr, "jam worker: sandbox lockdown failed\n");
+    if (jam_sandbox_prepare_worker(&sb_cfg, zygote_has_ns, &worker_posture) != 0) {
+        fprintf(stderr, "jam worker: sandbox preparation failed\n");
+        free(raw_frames);
+        free(raw_thunks);
+        close(artifact_fd);
+        return NULL;
+    }
+
+    uint8_t *image_base = NULL;
+    size_t image_map_len = 0;
+    size_t rodata_off = 0;
+    int map_rc = map_jam_image(
+        artifact_fd, code_file_off, code_size, rodata_file_off, rodata_size,
+        &image_base, &image_map_len, &rodata_off
+    );
+    close(artifact_fd);
+    if (map_rc != 0 || !image_base) {
+        fprintf(stderr, "jam worker: JAM1 mmap failed (rc=%d)\n", map_rc);
+        free(raw_frames);
+        free(raw_thunks);
+        return NULL;
+    }
+
+    /* Phase 2 sealing (MDWE + seccomp-bpf) strictly BEFORE running any worker code or QuickJS. */
+    if (jam_sandbox_seal_worker(&sb_cfg) != 0) {
+        fprintf(stderr, "jam worker: sandbox sealing failed\n");
+        munmap(image_base, image_map_len);
+        free(raw_frames);
+        free(raw_thunks);
         return NULL;
     }
 
     JamWorkerRt *rt = (JamWorkerRt *)calloc(1, sizeof(JamWorkerRt));
     if (!rt) {
+        munmap(image_base, image_map_len);
+        free(raw_frames);
+        free(raw_thunks);
         return NULL;
     }
-    rt->desc = desc;
+    rt->image_base = image_base;
+    rt->image_map_len = image_map_len;
+    const uint8_t *ro_base = image_base + rodata_off;
+    size_t ro_len = (size_t)rodata_size;
+    int64_t ro_last_nul = find_last_nul_ro(ro_base, ro_len);
+
+    if (frame_count > 0u) {
+        rt->owned_frames = (JamFrameEntry *)calloc((size_t)frame_count, sizeof(JamFrameEntry));
+        if (!rt->owned_frames) {
+            free(raw_frames);
+            free(raw_thunks);
+            jam_worker_rt_close(rt, -1);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < frame_count; i++) {
+            const uint8_t *fp = raw_frames + (size_t)i * JAM_IMAGE_FRAME_SIZE;
+            uint32_t fn_ro = jam_rd_u32(fp + 12);
+            uint32_t file_ro = jam_rd_u32(fp + 16);
+            const char *fn_name = (fn_ro == JAM_IMAGE_NONE_U32) ? NULL : ro_cstr_checked(ro_base, ro_len, ro_last_nul, fn_ro);
+            const char *fl_name = (file_ro == JAM_IMAGE_NONE_U32) ? NULL : ro_cstr_checked(ro_base, ro_len, ro_last_nul, file_ro);
+            if ((fn_ro != JAM_IMAGE_NONE_U32 && !fn_name) || (file_ro != JAM_IMAGE_NONE_U32 && !fl_name)) {
+                free(raw_frames);
+                free(raw_thunks);
+                jam_worker_rt_close(rt, -1);
+                return NULL;
+            }
+            rt->owned_frames[i].file_id = jam_rd_u32(fp + 0);
+            rt->owned_frames[i].line = jam_rd_u32(fp + 4);
+            rt->owned_frames[i].column = jam_rd_u32(fp + 8);
+            rt->owned_frames[i].function_name = fn_name;
+            rt->owned_frames[i].file_name = fl_name;
+        }
+    }
+    free(raw_frames);
+
+    if (thunk_count > 0u) {
+        rt->owned_thunks = (JamQjsThunkEntry *)calloc((size_t)thunk_count, sizeof(JamQjsThunkEntry));
+        if (!rt->owned_thunks) {
+            free(raw_thunks);
+            jam_worker_rt_close(rt, -1);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < thunk_count; i++) {
+            const uint8_t *tp = raw_thunks + (size_t)i * JAM_IMAGE_THUNK_SIZE;
+            uint32_t name_ro = jam_rd_u32(tp + 0);
+            uint32_t arity = jam_rd_u32(tp + 4);
+            uint32_t fn_off = jam_rd_u32(tp + 8);
+            const char *tname = ro_cstr_checked(ro_base, ro_len, ro_last_nul, name_ro);
+            if (!tname || arity > 16u || fn_off >= code_size || (arch == 1u && (fn_off & 3u) != 0u)) {
+                free(raw_thunks);
+                jam_worker_rt_close(rt, -1);
+                return NULL;
+            }
+            rt->owned_thunks[i].name = tname;
+            rt->owned_thunks[i].arity = arity;
+            rt->owned_thunks[i].reserved = 0u;
+            JamQjsThunkFn tfn = NULL;
+            void *tptr = image_base + fn_off;
+            memcpy(&tfn, &tptr, sizeof(tfn));
+            rt->owned_thunks[i].thunk_fn = tfn;
+        }
+    }
+    free(raw_thunks);
+
+    const char *entry_name = (entry_name_ro_off == JAM_IMAGE_NONE_U32)
+        ? "fetch"
+        : ro_cstr_checked(ro_base, ro_len, ro_last_nul, entry_name_ro_off);
+    if (!entry_name) {
+        jam_worker_rt_close(rt, -1);
+        return NULL;
+    }
+
+    JamFetchStartFn fetch_fn = NULL;
+    void *fetch_ptr = image_base + fetch_fn_off;
+    memcpy(&fetch_fn, &fetch_ptr, sizeof(fetch_fn));
+
+    JamWorkerInitFn init_fn = NULL;
+    if (init_fn_off != JAM_IMAGE_NONE_U32) {
+        void *init_ptr = image_base + init_fn_off;
+        memcpy(&init_fn, &init_ptr, sizeof(init_fn));
+    }
+
+    rt->owned_desc.abi_version = abi_ver;
+    rt->owned_desc.flags = flags;
+    rt->owned_desc.entry_name = entry_name;
+    rt->owned_desc.frames = rt->owned_frames;
+    rt->owned_desc.frame_count = frame_count;
+    rt->owned_desc.init_fn = init_fn;
+    rt->owned_desc.fetch_fn = fetch_fn;
+    rt->owned_desc.fallback_js = (fallback_len > 0u) ? (const char *)(ro_base + fallback_ro_off) : NULL;
+    rt->owned_desc.fallback_js_len = (uint64_t)fallback_len;
+    rt->owned_desc.qjs_thunks = rt->owned_thunks;
+    rt->owned_desc.qjs_thunk_count = thunk_count;
+    rt->owned_desc.reserved2 = 0u;
+    memcpy(rt->owned_desc.artifact_hash, hdr + 72, 32u);
+
+    rt->desc = &rt->owned_desc;
     rt->api = jam_host_api_default();
     rt->arena_max_bytes = 8u * 1024u * 1024u;
 
     JamArena *initial_arena = jam_arena_create(4096u, rt->arena_max_bytes);
     if (!initial_arena) {
-        free(rt);
+        jam_worker_rt_close(rt, -1);
         return NULL;
     }
     rt->arena_pool[0] = initial_arena;
     rt->arena_pool_len = 1;
 
-    if (desc->init_fn) {
-        desc->init_fn(rt->api);
+    if (rt->desc->init_fn) {
+        rt->desc->init_fn(rt->api);
     }
 
-    int pure_aot = (desc->flags & JAM_WORKER_FLAG_PURE_AOT) != 0
-        && desc->fallback_js_len == 0
-        && desc->qjs_thunk_count == 0;
+    int pure_aot = (rt->desc->flags & JAM_WORKER_FLAG_PURE_AOT) != 0
+        && rt->desc->fallback_js_len == 0
+        && rt->desc->qjs_thunk_count == 0;
     if (!pure_aot) {
         rt->qjs_rt = jam_qjs_runtime_new(16u * 1024u * 1024u);
         rt->qjs_ctx = rt->qjs_rt ? jam_qjs_context_new(rt->qjs_rt) : NULL;
@@ -483,18 +1020,18 @@ JamWorkerRt *jam_worker_rt_open(
             jam_worker_rt_close(rt, -1);
             return NULL;
         }
-        if (desc->qjs_thunks && desc->qjs_thunk_count > 0) {
-            for (uint32_t i = 0; i < desc->qjs_thunk_count; i++) {
-                if (jam_qjs_register_thunk(rt->qjs_ctx, &desc->qjs_thunks[i]) != 0) {
+        if (rt->desc->qjs_thunks && rt->desc->qjs_thunk_count > 0) {
+            for (uint32_t i = 0; i < rt->desc->qjs_thunk_count; i++) {
+                if (jam_qjs_register_thunk(rt->qjs_ctx, &rt->desc->qjs_thunks[i]) != 0) {
                     jam_worker_rt_close(rt, -1);
                     return NULL;
                 }
             }
         }
-        if (desc->fallback_js && desc->fallback_js_len > 0) {
-            int32_t lrc = ((desc->flags & JAM_WORKER_FLAG_HAS_BYTECODE) != 0)
-                ? jam_qjs_load_bytecode(rt->qjs_ctx, (const uint8_t *)desc->fallback_js, (size_t)desc->fallback_js_len)
-                : jam_qjs_load_script(rt->qjs_ctx, desc->fallback_js, (size_t)desc->fallback_js_len, "<jam:bundle>");
+        if (rt->desc->fallback_js && rt->desc->fallback_js_len > 0) {
+            int32_t lrc = ((rt->desc->flags & JAM_WORKER_FLAG_HAS_BYTECODE) != 0)
+                ? jam_qjs_load_bytecode(rt->qjs_ctx, (const uint8_t *)rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len)
+                : jam_qjs_load_script(rt->qjs_ctx, rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len, "<jam:bundle>");
             if (lrc != 0) {
                 jam_worker_rt_close(rt, -1);
                 return NULL;
@@ -518,6 +1055,11 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
         }
         if (rt->qjs_ctx) jam_qjs_context_free(rt->qjs_ctx);
         if (rt->qjs_rt) jam_qjs_runtime_free(rt->qjs_rt);
+        free(rt->owned_thunks);
+        free(rt->owned_frames);
+        if (rt->image_base && rt->image_map_len > 0u) {
+            munmap(rt->image_base, rt->image_map_len);
+        }
         free(rt);
     }
     if (ipc_fd >= 0) {

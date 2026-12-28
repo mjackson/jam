@@ -30,6 +30,9 @@
 #ifndef PR_CAP_AMBIENT_CLEAR_ALL
 #define PR_CAP_AMBIENT_CLEAR_ALL 4
 #endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
 
 static int write_proc_str(const char *path, const char *content) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -95,8 +98,11 @@ int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
     zero_lim.rlim_max = 0;
     (void)setrlimit(RLIMIT_CORE, &zero_lim);
     signal(SIGXFSZ, SIG_IGN);
-    (void)setrlimit(RLIMIT_FSIZE, &zero_lim);
-    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    /* Allow temporary memfd sizing during worker map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
+    struct rlimit fsize_lim;
+    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
+    fsize_lim.rlim_max = 16u * 1024u * 1024u;
+    (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
 
     uid_t uid = getuid();
     gid_t gid = getgid();
@@ -105,10 +111,12 @@ int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
             *out_has_namespaces = 1;
         }
     }
+    /* Lock dumpable AFTER userns uid_map/gid_map writes so /proc/self/uid_map stays writable. */
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     return 0;
 }
 
-int32_t jam_sandbox_apply_worker(
+int32_t jam_sandbox_prepare_worker(
     const JamSandboxConfig *cfg,
     int32_t zygote_has_namespaces,
     int32_t *out_posture
@@ -121,7 +129,11 @@ int32_t jam_sandbox_apply_worker(
     zero_lim.rlim_max = 0;
     (void)setrlimit(RLIMIT_CORE, &zero_lim);
     signal(SIGXFSZ, SIG_IGN);
-    (void)setrlimit(RLIMIT_FSIZE, &zero_lim);
+    /* Allow temporary memfd sizing during map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
+    struct rlimit fsize_lim;
+    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
+    fsize_lim.rlim_max = 16u * 1024u * 1024u;
+    (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
 
     if (cfg && cfg->max_open_files > 0) {
         struct rlimit nofile;
@@ -149,9 +161,10 @@ int32_t jam_sandbox_apply_worker(
     }
 #endif
 
-    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-
-    /* Per-tenant nested user/IPC/UTS/(and NET if zygote didn't unshare) isolation. */
+    /* Per-tenant nested user/IPC/UTS/(and NET if zygote didn't unshare) isolation.
+     * Temporarily allow dumpable=1 strictly across unshare+id_map so /proc/self/uid_map is writable,
+     * then unconditionally lock PR_SET_DUMPABLE=0 immediately afterward (still pre-mmap). */
+    (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
     uid_t uid = getuid();
     gid_t gid = getgid();
     int ns_flags = CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWUTS;
@@ -162,10 +175,16 @@ int32_t jam_sandbox_apply_worker(
     if (unshare(ns_flags) == 0 && setup_userns_id_maps(uid, gid) == 0) {
         ns_ok = 1;
     }
-    if (!ns_ok && cfg && cfg->require_namespaces) {
-        return -1;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        return -7;
     }
-    if (drop_all_capabilities() != 0 && cfg && cfg->require_namespaces) {
+    if (!ns_ok && !zygote_has_namespaces) {
+        if (cfg && cfg->require_namespaces) {
+            return -1;
+        }
+        fprintf(stderr, "jam worker warning: Linux namespace isolation unavailable; running without user/net namespace\n");
+    }
+    if (drop_all_capabilities() != 0) {
         return -6;
     }
 
@@ -173,12 +192,26 @@ int32_t jam_sandbox_apply_worker(
         return -2;
     }
 
+    if (out_posture) {
+        *out_posture = (ns_ok || zygote_has_namespaces) ? JAM_SANDBOX_LINUX_FULL : JAM_SANDBOX_PROCESS_ONLY;
+    }
+    return 0;
+}
+
+int32_t jam_sandbox_seal_worker(const JamSandboxConfig *cfg) {
+    struct rlimit zero_lim;
+    zero_lim.rlim_cur = 0;
+    zero_lim.rlim_max = 0;
+    (void)setrlimit(RLIMIT_FSIZE, &zero_lim);
+
     if (!cfg || cfg->enable_mdwe) {
         /* Linux >= 6.3 Memory-Deny-Write-Execute; EINVAL on older kernels is non-fatal. */
         (void)prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0);
     }
 
     if (!cfg || cfg->enable_seccomp) {
+        _Static_assert(sizeof(JamSeccompInsn) == sizeof(struct sock_filter),
+                       "JamSeccompInsn must match struct sock_filter");
         int32_t host_arch = -1;
 #if defined(__x86_64__)
         host_arch = JAM_ARCH_X86_64;
@@ -199,11 +232,19 @@ int32_t jam_sandbox_apply_worker(
             return -4;
         }
     }
-
-    if (out_posture) {
-        *out_posture = (ns_ok || zygote_has_namespaces) ? JAM_SANDBOX_LINUX_FULL : JAM_SANDBOX_PROCESS_ONLY;
-    }
     return 0;
+}
+
+int32_t jam_sandbox_apply_worker(
+    const JamSandboxConfig *cfg,
+    int32_t zygote_has_namespaces,
+    int32_t *out_posture
+) {
+    int32_t rc = jam_sandbox_prepare_worker(cfg, zygote_has_namespaces, out_posture);
+    if (rc != 0) {
+        return rc;
+    }
+    return jam_sandbox_seal_worker(cfg);
 }
 int32_t jam_sandbox_attach_cgroup(
     int32_t pid,
@@ -258,7 +299,10 @@ int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
     if (!data || len == 0) {
         return -1;
     }
-    int fd = (int)syscall(SYS_memfd_create, "jam_worker", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int fd = (int)syscall(SYS_memfd_create, "jam_worker", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC);
+    if (fd < 0 && errno == EINVAL) {
+        fd = (int)syscall(SYS_memfd_create, "jam_worker", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    }
     if (fd < 0) {
         return -1;
     }
@@ -280,6 +324,7 @@ int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
         close(fd);
         return -3;
     }
+    (void)lseek(fd, 0, SEEK_SET);
     return fd;
 }
 
