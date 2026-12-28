@@ -22,7 +22,7 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
 
 ---
 
-## Next Milestone — Changesets, Native Packaging & npm Publish (`jam` / `npx jam`)
+## Milestone 1 — Changesets, Native Packaging & npm Publish (`jam` / `npx jam`)
 
 Adopt the same `.changes/` + automated Release PR + GitHub Releases + npm OIDC
 Trusted Publishing workflow used in `mjackson/tsb`, distributing prebuilt
@@ -98,7 +98,7 @@ succeeds on a clean machine without Blood installed (including with
 
 ---
 
-## Milestone 4C — WebCrypto (`crypto` & `SubtleCrypto`)
+## Milestone 2 — WebCrypto (`crypto` & `SubtleCrypto`)
 
 - [ ] Native Blood WebCrypto core (`packages/web`) backed by BoringSSL/OpenSSL
   via a minimal stateless shim in `packages/runtime/c/`:
@@ -116,7 +116,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 4D — Events, Abort, Timers, `console` & `structuredClone`
+## Milestone 3 — Events, Abort, Timers, `console` & `structuredClone`
 
 - [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
   `timeout`, `any`), `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`,
@@ -137,7 +137,7 @@ hybrid), clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 4E — WHATWG Streams & Encoding Streams
+## Milestone 4 — WHATWG Streams & Encoding Streams
 
 - [ ] Native Blood zero-copy byte-stream ring buffer & backpressure queue
   (backed by `WebHandleTable`), integrated with IPC `WINDOW_UPDATE` streaming
@@ -153,7 +153,7 @@ large-body backpressure tests.
 
 ---
 
-## Milestone 4F — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
+## Milestone 5 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`) & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `30_form_data.js`
@@ -176,7 +176,7 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
 
 ---
 
-## Milestone 5 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
+## Milestone 6 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
 
 - [ ] **Per-function hybrid AOT & native lowering (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of the whole
@@ -213,7 +213,7 @@ clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 7 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
