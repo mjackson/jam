@@ -91,7 +91,6 @@ jam/
 ├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
 │   ├── check_c.sh                # C allowlist, -Werror, nm -u, clang --analyze
-│   ├── check_web_opcodes.py      # Verifies two-way parity between web_opcodes.blood and web_bridge.h
 │   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
 ├── docs/
 │   └── architecture.md           # System Architecture Design spec (this document)
@@ -102,12 +101,11 @@ jam/
 │   │       ├── diagnostics.blood # Scanner/Parser diagnostics
 │   │       ├── syntax/           # SIMD-accelerated lexer, parser, JSX, recover, flat AST
 │   │       ├── binder/           # Lexical scope binder, module export resolver, symbols, binder.blood
-│   │       └── emit/             # Checker-free TS/JSX ESNext transpiler & Source Map v3
+│   │       └── emit/             # Checker-free TS/JSX ESNext transpiler & Source Map v3 encode
 │   ├── web/                      # Standalone native Web Standards (`jam_web`)
-│   │   └── src/                  # pure-Blood Web Standards (web_url.blood, web_encoding.blood, web_json_buffer.blood, web_opcodes.blood)
+│   │   └── src/                  # pure-Blood Web Standards (web_url.blood, web_encoding.blood, web_json_buffer.blood)
 │   ├── compiler/                 # Pure-Blood compiler (`jam_compiler`, zero FFI/QuickJS)
 │   │   └── src/
-│   │       ├── analysis/         # IrType narrowing (`types.blood`) & fixpoint escape/devirt (`fixpoint.blood`)
 │   │       ├── bundler/          # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
 │   │       ├── ir/               # Jam SSA IR, async state-machine lowering, guard insertion
 │   │       ├── llvm/             # Direct LLVM IR (.ll) emitter (named ABI constants)
@@ -116,17 +114,15 @@ jam/
 │   │   ├── src/                  # Event loop, FFI, IPC, HTTP host proxy, zygote fork server, build engine
 │   │   │   ├── runtime.blood     # Core runtime setup
 │   │   │   ├── ffi/              # FFI bindings (ffi.blood)
-│   │   │   ├── web/              # Native Blood QuickJS-NG WebIDL bindings & AOT bridge (web_bridge.blood, web_js.blood, web_native.blood)
+│   │   │   ├── web/              # Native Blood QuickJS-NG WebIDL bindings (web_js.blood, web_native.blood)
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
 │   │   │   └── ipc/              # Backpressured host/worker IPC, zygote process fork-servers (zygote.blood, host_ipc.blood)
 │   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
 │   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .jam, bump arenas, _Static_assert layout locks
 │   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
 │   │   │   ├── qjs_adapter.h/.c  # Thin, swappable adapter over QuickJS-NG
-│   │   │   ├── web_bridge.h / .c # Reverse-FFI Web API bridge with 1 KiB stack fast-path
 │   │   │   ├── web_qjs.h / .c    # Stateless QuickJS-NG C-API marshaling primitives for Blood WebIDL bindings
 │   │   │   ├── zygote.h / .c     # Minimal fork/reexec & worker slot C-ABI runtime primitives
-│   │   │   ├── ipc.h             # Shared IPC constants
 │   │   │   ├── sandbox.h         # Sandbox C-ABI declarations
 │   │   │   ├── sandbox_linux.c   # Linux namespaces, capabilities, cgroups v2, sealed memfd
 │   │   │   ├── sandbox_macos.c   # macOS dev-mode fallback (`setrlimit`)
@@ -154,10 +150,10 @@ Rather than depending on an external full TypeScript type checker, Jam owns a pu
 2. **Lexical Binder (`packages/ts/src/binder/binder.blood`, `packages/ts/src/binder/`):**
    - File-local scopes, symbols, declaration sites, and lexical reference resolution (`Bindings`, `Symbol`, `Scope`, `Reference`, `Site`, `scope_locals`, `symbol_declarations`, `reference_at`).
    - 100% parity on the upstream TypeScript 7.1.2 binder corpus.
-3. **Modern ESNext TS/JSX Transpiler & Source Map v3 (`packages/ts/src/emit/`):**
-   - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encode/decode.
-4. **Jam-Local `IrType` Inference & Narrowing (`packages/compiler/src/analysis/types.blood`):**
-   - Lightweight `infer_worker_types(source, tree, root, bindings) -> WorkerTypes` pass computing `IrType`s and `typeof` control-flow narrowing tailored directly to Jam's AOT lowering, without carrying a full TypeScript type checker.
+3. **Modern ESNext TS/JSX Transpiler & Source Map v3 Encode (`packages/ts/src/emit/`):**
+   - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encoding.
+4. **Future Typed SSA Analysis (Milestone 8):**
+   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 8, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
 
 ---
 

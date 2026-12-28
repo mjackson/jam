@@ -59,9 +59,6 @@ typedef struct JamSandboxConfig {
     const char *cgroup_dir;
 } JamSandboxConfig;
 
-/* Platform posture query (JAM_SANDBOX_LINUX_FULL on Linux, JAM_SANDBOX_PROCESS_ONLY on macOS). */
-int32_t jam_sandbox_posture(void);
-
 /* Apply baseline hardening inside the clean zygote process before accepting spawns. */
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces);
 

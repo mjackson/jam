@@ -70,9 +70,9 @@ The Blood workspace (`workspace.blood`) contains eight members:
 
 | Path | Package | Purpose |
 | --- | --- | --- |
-| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, JSON/Buffer, opaque handles). |
+| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, JSON/Buffer). |
 | `packages/ts` | `jam_ts` | Native Blood TypeScript/JavaScript lexer, parser, and binder. |
-| `packages/compiler` | `jam_compiler` | Bundler, static analysis, IR lowering, LLVM IR emitter, pure-Blood flat `.o` → `.jam` linker (`jam_linker.blood`), and `JAM1` artifact verifier. |
+| `packages/compiler` | `jam_compiler` | Bundler, IR lowering, LLVM IR emitter, pure-Blood flat `.o` → `.jam` linker (`jam_linker.blood`), and `JAM1` artifact verifier. |
 | `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
 | `packages/cli` | `jam` | Public CLI entrypoint (`packages/cli/src/main.blood`). |
 | `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
@@ -84,8 +84,8 @@ The Blood workspace (`workspace.blood`) contains eight members:
 All changes must pass the mechanical verification gates before landing:
 
 ```sh
-make check        # check-c (allowlist, unsafe APIs, clang -Werror, nm -u, clang --analyze) + check-web-opcodes + blood check
-make lint         # check-c + check-web-opcodes + blood lint (0 findings)
+make check        # check-c (allowlist, unsafe APIs, clang -Werror, nm -u, clang --analyze) + blood check
+make lint         # check-c + blood lint (0 findings)
 make test         # check + blood lint + blood test
 make test-san     # check + blood test --asan and --ubsan
 make changes-validate   # validate pending release notes in .changes/ and 7-file version parity
@@ -93,7 +93,6 @@ make changes-preview    # preview the next version and CHANGELOG.md section
 ```
 
 - `scripts/check_c.sh` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
-- `scripts/check_web_opcodes.py` keeps Web API opcodes in sync across Blood and C.
 - `make test-san` is required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
 
 ## Conformance Suites

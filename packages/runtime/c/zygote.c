@@ -1,7 +1,6 @@
 #include "zygote.h"
 
 #include "aot_abi.h"
-#include "ipc.h"
 #include "os_shim.h"
 #include "qjs_adapter.h"
 #include "sandbox.h"
@@ -46,6 +45,8 @@
 #define JAM_HAS_ASAN 1
 #endif
 
+#define JAM_IPC_MAX_BODY_BYTES         (4u * 1024u * 1024u)
+#define JAM_IPC_MAX_CONCURRENT_STREAMS 64u
 #define JAM_ZYGOTE_INHERITED_FD 3
 #define JAM_ARENA_POOL_MAX 4u
 

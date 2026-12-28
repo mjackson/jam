@@ -39,7 +39,6 @@ int32_t jam_qjs_eval_utf8(
 
 /* Request-scoped deterministic JSValue handle tracking & AOT bridge */
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
-uint32_t jam_qjs_get_active_stream_id(void *js_ctx);
 uint32_t jam_qjs_web_obj_class(void *js_ctx);
 uint32_t jam_qjs_web_cache_class(void *js_ctx);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
