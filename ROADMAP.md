@@ -71,18 +71,22 @@ LLVM IR + QuickJS-NG fallback inside zygote-forked process sandboxes. See
     `.so`/`.dylib` temp paths and `dlopen` comments in tests, and obsolete
     `Milestone *` comments in `aot_abi.h`, `qjs_adapter.{h,c}`, and
     `emit.blood`).
-- [ ] **Trim unused `packages/ts` baggage & audit unwired compiler analysis (`packages/ts/`, `packages/compiler/`, `tools/ts_conformance/`):**
-  - Prune unused `jam_ts` subsystems never called by `packages/compiler`:
-    JSDoc type-system parser (`packages/ts/src/syntax/jsdoc*.blood`), Source Map
-    v3 encoder/decoder (`packages/ts/src/emit/source_map*.blood`), unused AST
+- [ ] **Trim self-contained `packages/ts` & delete unwired compiler analysis (`packages/ts/`, `packages/compiler/`, `tools/ts_conformance/`):**
+  - Keep `jam_ts` self-contained inside this repo (`packages/ts/`) with its lean
+    scanner, parser, lexical binder, and TS/JSX transpiler core intact, while
+    deleting the ~10k LOC of unused `tsc`-oracle baggage: JSDoc type-system
+    parser (`packages/ts/src/syntax/jsdoc*.blood`), Source Map v3
+    encoder/decoder (`packages/ts/src/emit/source_map*.blood`), unused AST
     query/visitor library (`packages/ts/src/syntax/query*.blood`), and
     `tsc`-oracle-only binder quirks/traces
     (`packages/ts/src/binder/{expando,commonjs}*.blood`, `trace.blood`, and
-    unused `tools/ts_conformance/` harness files).
-  - Audit `packages/compiler/src/analysis/{fixpoint,types}.blood` and either wire
-    or trim unused analysis outputs (`shapes`, `call_targets`, `captures`,
-    unread `AllocTier`, and unused `typeof` narrowing results) so compiler
-    analysis matches actual IR lowering rather than dead pass-through structs.
+    `tools/ts_conformance/`).
+  - Delete the unwired AST-span analysis passes
+    (`packages/compiler/src/analysis/fixpoint.blood`,
+    `packages/compiler/src/analysis/types.blood`, and their tests), keeping only
+    minimal `offset_to_line_col` and annotation helpers in `lower.blood`
+    alongside the working `JAM1` linker, verifier, bundler, and minimal AOT
+    vertical slice—deferring real SSA-based compiler analyses until Milestone 8.
 
 **Acceptance:** `make test`, `make test-san` (`--asan` / `--ubsan`), and
 `make wpt` pass with zero leaks and full WPT pass parity (`atob`, `encoding`,
@@ -171,17 +175,8 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
 
 ---
 
-## Milestone 6 — AOT Compiler Depth, Multi-Tenant Supervisor & Hardening
+## Milestone 6 — Multi-Tenant Supervisor, Host Networking & Hardening
 
-- [ ] **Per-function hybrid AOT & native lowering (`packages/compiler/`):**
-  - Demote individual unsupported functions to QuickJS-NG instead of the whole
-    worker.
-  - Lower closed-world object shapes (`fixpoint.blood` layouts),
-    `Array<T>`/`Uint8Array`, `for`/`for..of`, captured closures,
-    `try/catch/finally`, `switch`, and direct LLVM fast paths into native Blood
-    `JSON`, `URL`, and `Headers`.
-  - Gate CI on real-world WinterCG apps (**Hono**, **Zod**, **`jose`**,
-    **React SSR**) with differential tests against QuickJS-NG.
 - [ ] **Multi-tenant router & worker pool supervisor (`packages/runtime/src/host/`):**
   - Upgrade the host proxy to the Blood-owned `kqueue`/`epoll` + shared
     `rx`/`tx` cork buffer + zero-copy span HTTP/1.1 + WebSocket engine
@@ -191,6 +186,9 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
   - Scale-to-zero zygote spawning, warm worker reuse, per-tenant concurrency
     limits, LRU idle eviction under host memory pressure, crash-loop backoff,
     and zero-downtime artifact swaps.
+  - Deploy and gate CI on real-world WinterCG apps (**Hono**, **Zod**,
+    **`jose`**, **React SSR**) running on the hybrid runtime + native Blood Web
+    APIs behind the pool supervisor.
 - [ ] **Supply-chain hardening, DX & fuzzing:**
   - Sign verified `JAM1` artifacts at build time (`sign_jam_artifact`), expose
     `jam verify <worker.jam>` on the CLI, and verify Ed25519 signatures
@@ -198,7 +196,7 @@ beyond CPU-time budgets, and `ctx.waitUntil()` drains cleanly.
   - Add `jam dev` watch/reload (`-O0`/`-O1`), minimal `jam.json` config,
     lightweight runtime metrics (cold starts, active workers, RSS/PSS,
     preemptions/OOMs), and continuous fuzzing of the IPC decoder, `JAM1`
-    linker/verifier, and AOT compiler.
+    linker/verifier, and bundler.
 
 **Acceptance:** Hono + Zod + `jose` + React SSR deploy, pass Ed25519 + binary
 verification, and run behind the pool supervisor; a 500-tenant scale-to-zero /
@@ -232,3 +230,29 @@ clean under `--asan`/`--ubsan`.
 **Acceptance:** Linux `x86_64` & `aarch64` CI passes live `SIGSYS`,
 `pivot_root`, `cgroups v2`, and sandboxed build tests; `smaps_rollup` PSS
 exceeds 3,000 workers/GiB; 24-hour soak holds flat RSS with zero leaks.
+
+---
+
+## Milestone 8 — AOT LLVM Compiler Depth & Typed Specialization
+
+- [ ] **Per-function hybrid AOT (`packages/compiler/`):**
+  - Demote individual unsupported functions to QuickJS-NG instead of bailing out
+    the entire worker, compiling AOT-eligible functions and `fetch` handlers to
+    native LLVM IR while interoperating cleanly with QuickJS-NG for dynamic JS
+    (`eval`, `with`, `Proxy`, dynamic prototypes, untyped CJS).
+- [ ] **SSA-based analysis & typed lowering (`packages/compiler/src/ir/`, `packages/compiler/src/llvm/`):**
+  - Build type propagation/narrowing, closed-world object shape layouts, and
+    conservative escape analysis directly on typed SSA IR with live codegen
+    consumers (no unwired AST-span passes).
+  - Lower fixed-layout classes/objects, `Array<T>`/`Uint8Array`,
+    `for`/`for..of`, template strings, captured closures, `try/catch/finally`,
+    `switch`, and `async`/`await` over host IPC `fetch()`/KV/SQL promises.
+- [ ] **Direct native Web API fast paths in LLVM IR:**
+  - Emit direct `@c_fn` / `JamHostApi` calls into `packages/web` (`URL`,
+    `Headers`, `TextEncoder`/`TextDecoder`, `Response`, known-shape
+    `JSON.stringify`) to bypass QuickJS boxing on hot request paths.
+
+**Acceptance:** Differential tests against QuickJS-NG pass with zero UB across
+**Hono**, **Zod**, **`jose`**, and **React SSR** (clean under
+`--asan`/`--ubsan`), and profiling confirms measurable throughput improvements
+over hybrid QuickJS-NG execution on typed hot paths.
