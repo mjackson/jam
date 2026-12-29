@@ -155,9 +155,12 @@ static int arm_stream_timers(
             } else {
                 uint64_t rem_ms64 = (wall_rem_ns + 999999ull) / 1000000ull;
                 if (rem_ms64 > 600000ull) rem_ms64 = 600000ull;
+                g_worker_in_exec = 0;
                 g_rtimer_expire_mono_ns = mono_now + rem_ms64 * 1000000ull;
                 g_rtimer_armed = 1;
                 arm_itimer_ms(0, (uint32_t)rem_ms64);
+                g_worker_interrupt_flag = 0;
+                g_worker_in_exec = 1;
                 out_state->lazy_rtimer = 1;
             }
         } else {
@@ -183,23 +186,29 @@ static int arm_stream_timers(
     }
     if (cpu_budget_ms >= 20u && cpu_used_ns == 0) {
         if (g_vtimer_armed != 0
-            && g_vtimer_armed_ms <= cpu_budget_ms
+            && g_vtimer_armed_ms == cpu_budget_ms
             && mono_now >= g_vtimer_armed_mono_ns
-            && (mono_now - g_vtimer_armed_mono_ns) <= (uint64_t)cpu_budget_ms * 50000ull) {
+            && (mono_now - g_vtimer_armed_mono_ns) <= (uint64_t)g_vtimer_armed_ms * 50000ull) {
             out_state->lazy_vtimer = 1;
         } else {
+            g_worker_in_exec = 0;
             g_vtimer_armed_ms = cpu_budget_ms;
             g_vtimer_armed_mono_ns = mono_now;
             g_vtimer_armed = 1;
             arm_itimer_ms(1, cpu_budget_ms);
+            g_worker_interrupt_flag = 0;
+            g_worker_in_exec = 1;
             out_state->lazy_vtimer = 1;
         }
     } else {
         uint64_t rem_ns = budget_ns - cpu_used_ns;
         uint32_t rem_ms = (uint32_t)((rem_ns + 999999ull) / 1000000ull);
         if (rem_ms == 0) rem_ms = 1;
+        g_worker_in_exec = 0;
         g_vtimer_armed = 0;
         arm_itimer_ms(1, rem_ms);
+        g_worker_interrupt_flag = 0;
+        g_worker_in_exec = 1;
         out_state->lazy_vtimer = 0;
     }
     return 0;
