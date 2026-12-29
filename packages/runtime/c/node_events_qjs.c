@@ -181,7 +181,7 @@ static void ee_sync_events_prop(JSContext *ctx, JSValueConst target, const JSEve
     JS_FreeValue(ctx, ev_obj);
 }
 
-static void ee_check_listener_leak(JSContext *ctx, JSValueConst target, const JSEventEmitter *ee, JSValueConst key) {
+static void ee_check_listener_leak(JSContext *ctx, JSValueConst target, const JSEventEmitter *ee, JSValueConst key, JSValueConst raw_type) {
     JamWebCtx *wc = jam_web_get_ctx(ctx);
     uint32_t max = ee->has_custom_max ? ee->max_listeners : (wc ? wc->ee_default_max_listeners : 10u);
     if (max == 0) return;
@@ -221,6 +221,55 @@ static void ee_check_listener_leak(JSContext *ctx, JSValueConst target, const JS
                 jam_node_clear_pending_exception(ctx);
             }
             w_at = JS_ATOM_NULL;
+            /* Emit MaxListenersExceededWarning via process.emitWarning on nextTick. */
+            char kbuf[128] = "event";
+            if (JS_IsSymbol(key)) {
+                JSValue sv = jam_node_sym_to_desc_string(ctx, key);
+                const char *ks = JS_ToCString(ctx, sv);
+                if (ks) { (void)snprintf(kbuf, sizeof(kbuf), "%.120s", ks); JS_FreeCString(ctx, ks); }
+                else jam_node_clear_pending_exception(ctx);
+                JS_FreeValue(ctx, sv);
+            } else {
+                JSValue sv = JS_ToString(ctx, key);
+                if (!JS_IsException(sv)) {
+                    const char *ks = JS_ToCString(ctx, sv);
+                    if (ks) { (void)snprintf(kbuf, sizeof(kbuf), "%.120s", ks); JS_FreeCString(ctx, ks); }
+                    else jam_node_clear_pending_exception(ctx);
+                    JS_FreeValue(ctx, sv);
+                } else jam_node_clear_pending_exception(ctx);
+            }
+            char cbuf[96] = "Object";
+            JSValue ctor = JS_GetPropertyStr(ctx, target, "constructor");
+            if (!JS_IsException(ctor) && is_obj_or_fn(ctx, ctor)) {
+                JSValue nm = JS_GetPropertyStr(ctx, ctor, "name");
+                if (!JS_IsException(nm) && JS_IsString(nm)) {
+                    const char *ns = JS_ToCString(ctx, nm);
+                    if (ns && ns[0] != '\0') (void)snprintf(cbuf, sizeof(cbuf), "%.90s", ns);
+                    if (ns) JS_FreeCString(ctx, ns);
+                    else jam_node_clear_pending_exception(ctx);
+                } else jam_node_clear_pending_exception(ctx);
+                JS_FreeValue(ctx, nm);
+            } else jam_node_clear_pending_exception(ctx);
+            JS_FreeValue(ctx, ctor);
+
+            char wmsg[384];
+            (void)snprintf(
+                wmsg, sizeof(wmsg),
+                "Possible EventEmitter memory leak detected. %zu %s listeners added to [%s]. "
+                "MaxListeners is %u. Use emitter.setMaxListeners() to increase limit",
+                count, kbuf, cbuf, (unsigned int)max
+            );
+            JSValue werr = jam_node_make_err(ctx, JAM_NODE_ERR_ERROR, NULL, wmsg);
+            if (!JS_IsException(werr)) {
+                (void)JS_DefinePropertyValueStr(ctx, werr, "name", JS_NewString(ctx, "MaxListenersExceededWarning"), JS_PROP_C_W_E);
+                (void)JS_DefinePropertyValueStr(ctx, werr, "emitter", JS_DupValue(ctx, target), JS_PROP_C_W_E);
+                (void)JS_DefinePropertyValueStr(ctx, werr, "type", JS_DupValue(ctx, raw_type), JS_PROP_C_W_E);
+                (void)JS_DefinePropertyValueStr(ctx, werr, "count", JS_NewUint32(ctx, (uint32_t)count), JS_PROP_C_W_E);
+                jam_node_process_emit_warning(ctx, werr);
+                JS_FreeValue(ctx, werr);
+            } else {
+                jam_node_clear_pending_exception(ctx);
+            }
         } else {
             jam_node_clear_pending_exception(ctx);
         }
@@ -566,7 +615,7 @@ static JSValue ee_add_common(
     ee->entries[idx].once = once ? 1u : 0u;
     ee->len++;
     ee_sync_events_prop(ctx, this_val, ee, key);
-    ee_check_listener_leak(ctx, this_val, ee, key);
+    ee_check_listener_leak(ctx, this_val, ee, key, argv[0]);
     return JS_DupValue(ctx, this_val);
 }
 
@@ -701,29 +750,42 @@ static JSValue ee_remove_all(JSContext *ctx, JSValueConst this_val, int argc, JS
         }
         free(rkeys);
         free(rfns);
-        /* Remove remaining 'removeListener' entries last. */
-        ee = ee_get_existing(ctx, this_val);
-        if (ee) {
-            dst = 0;
-            for (size_t i = 0; i < ee->len; i++) {
-                if (ee_key_is_cstr(ctx, ee->entries[i].key, "removeListener")) {
-                    JS_FreeValue(ctx, ee->entries[i].key);
-                    JS_FreeValue(ctx, ee->entries[i].fn);
-                    JS_FreeValue(ctx, ee->entries[i].wrapper);
-                } else {
-                    if (dst != i) ee->entries[dst] = ee->entries[i];
-                    dst++;
+        /* Remove remaining 'removeListener' entries last, LIFO, notifying earlier ones. */
+        while ((ee = ee_get_existing(ctx, this_val)) != NULL) {
+            size_t found_idx = ee->len;
+            for (size_t i = ee->len; i > 0; i--) {
+                if (ee_key_is_cstr(ctx, ee->entries[i - 1u].key, "removeListener")) {
+                    found_idx = i - 1u;
+                    break;
                 }
             }
-            ee->len = dst;
-            JSValue empty_ev = JS_NewObjectProto(ctx, JS_NULL);
-            if (!JS_IsException(empty_ev)) {
-                if (JS_DefinePropertyValueStr(ctx, this_val, "_events", empty_ev, JS_PROP_C_W_E) < 0) {
-                    jam_node_clear_pending_exception(ctx);
-                }
-            } else {
+            if (found_idx == ee->len) break;
+            JSValue rfn = ee->entries[found_idx].fn;
+            JSValue rkey = ee->entries[found_idx].key;
+            JS_FreeValue(ctx, ee->entries[found_idx].wrapper);
+            if (found_idx + 1u < ee->len) {
+                memmove(ee->entries + found_idx, ee->entries + found_idx + 1u, (ee->len - found_idx - 1u) * sizeof(EeEntry));
+            }
+            ee->len--;
+            ee_sync_events_prop(ctx, this_val, ee, rl_key);
+            if (ee_count_for_key(ctx, ee, rl_key) > 0) {
+                JSValue rl_args[2] = { rkey, rfn };
+                (void)ee_emit_internal(ctx, this_val, rl_key, 2, rl_args);
+            }
+            JS_FreeValue(ctx, rkey);
+            JS_FreeValue(ctx, rfn);
+            if (JS_HasException(ctx)) {
+                JS_FreeValue(ctx, rl_key);
+                return JS_EXCEPTION;
+            }
+        }
+        JSValue empty_ev = JS_NewObjectProto(ctx, JS_NULL);
+        if (!JS_IsException(empty_ev)) {
+            if (JS_DefinePropertyValueStr(ctx, this_val, "_events", empty_ev, JS_PROP_C_W_E) < 0) {
                 jam_node_clear_pending_exception(ctx);
             }
+        } else {
+            jam_node_clear_pending_exception(ctx);
         }
         JS_FreeValue(ctx, rl_key);
         return JS_DupValue(ctx, this_val);
@@ -732,41 +794,52 @@ static JSValue ee_remove_all(JSContext *ctx, JSValueConst this_val, int argc, JS
     JSValue key = ee_normalize_key(ctx, argv[0]);
     if (JS_IsException(key)) { JS_FreeValue(ctx, rl_key); return JS_EXCEPTION; }
     bool has_rl = ee_count_for_key(ctx, ee, rl_key) > 0;
-    size_t cap = ee_count_for_key(ctx, ee, key);
-    JSValue *rfns = (has_rl && cap > 0) ? (JSValue *)malloc(cap * sizeof(JSValue)) : NULL;
-    size_t rcount = 0;
-    size_t dst = 0;
-    for (size_t i = 0; i < ee->len; i++) {
-        if (ee_keys_equal(ctx, ee->entries[i].key, key)) {
-            if (rfns && rcount < cap) {
-                rfns[rcount++] = ee->entries[i].fn;
-            } else {
+    if (!has_rl) {
+        size_t dst = 0;
+        for (size_t i = 0; i < ee->len; i++) {
+            if (ee_keys_equal(ctx, ee->entries[i].key, key)) {
                 JS_FreeValue(ctx, ee->entries[i].fn);
+                JS_FreeValue(ctx, ee->entries[i].key);
+                JS_FreeValue(ctx, ee->entries[i].wrapper);
+            } else {
+                if (dst != i) ee->entries[dst] = ee->entries[i];
+                dst++;
             }
-            JS_FreeValue(ctx, ee->entries[i].key);
-            JS_FreeValue(ctx, ee->entries[i].wrapper);
-        } else {
-            if (dst != i) ee->entries[dst] = ee->entries[i];
-            dst++;
         }
+        ee->len = dst;
+        ee_sync_events_prop(ctx, this_val, ee, key);
+        JS_FreeValue(ctx, key);
+        JS_FreeValue(ctx, rl_key);
+        return JS_DupValue(ctx, this_val);
     }
-    ee->len = dst;
-    ee_sync_events_prop(ctx, this_val, ee, key);
-    if (rfns) {
-        for (size_t i = rcount; i > 0; i--) {
-            size_t idx = i - 1u;
-            JSValue rl_args[2] = { key, rfns[idx] };
-            (void)ee_emit_internal(ctx, this_val, rl_key, 2, rl_args);
-            JS_FreeValue(ctx, rfns[idx]);
-            if (JS_HasException(ctx)) {
-                for (size_t j = idx; j > 0; j--) JS_FreeValue(ctx, rfns[j - 1u]);
-                free(rfns);
-                JS_FreeValue(ctx, key);
-                JS_FreeValue(ctx, rl_key);
-                return JS_EXCEPTION;
+    /* Remove one listener at a time in LIFO order so 'removeListener' sees live length. */
+    for (;;) {
+        ee = ee_get_existing(ctx, this_val);
+        if (!ee) break;
+        size_t found_idx = ee->len;
+        for (size_t i = ee->len; i > 0; i--) {
+            if (ee_keys_equal(ctx, ee->entries[i - 1u].key, key)) {
+                found_idx = i - 1u;
+                break;
             }
         }
-        free(rfns);
+        if (found_idx == ee->len) break;
+        JSValue rfn = ee->entries[found_idx].fn;
+        JS_FreeValue(ctx, ee->entries[found_idx].key);
+        JS_FreeValue(ctx, ee->entries[found_idx].wrapper);
+        if (found_idx + 1u < ee->len) {
+            memmove(ee->entries + found_idx, ee->entries + found_idx + 1u, (ee->len - found_idx - 1u) * sizeof(EeEntry));
+        }
+        ee->len--;
+        ee_sync_events_prop(ctx, this_val, ee, key);
+        JSValue rl_args[2] = { key, rfn };
+        (void)ee_emit_internal(ctx, this_val, rl_key, 2, rl_args);
+        JS_FreeValue(ctx, rfn);
+        if (JS_HasException(ctx)) {
+            JS_FreeValue(ctx, key);
+            JS_FreeValue(ctx, rl_key);
+            return JS_EXCEPTION;
+        }
     }
     JS_FreeValue(ctx, key);
     JS_FreeValue(ctx, rl_key);
@@ -915,6 +988,17 @@ static JSValue ee_default_max_set(JSContext *ctx, JSValueConst this_val, int arg
 static JSValue ee_static_listener_count(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (!jam_web_require_args(ctx, argc, 2, "events.listenerCount")) return JS_EXCEPTION;
+    JSValue et_res = jam_web_et_get_listeners(ctx, argv[0], argv[1]);
+    if (JS_IsException(et_res)) return JS_EXCEPTION;
+    if (!JS_IsUndefined(et_res)) {
+        uint32_t len = 0u;
+        JSValue lv = JS_GetPropertyStr(ctx, et_res, "length");
+        if (!JS_IsException(lv)) (void)JS_ToUint32(ctx, &len, lv);
+        else jam_node_clear_pending_exception(ctx);
+        JS_FreeValue(ctx, lv);
+        JS_FreeValue(ctx, et_res);
+        return JS_NewUint32(ctx, len);
+    }
     return ee_listener_count(ctx, argv[0], argc - 1, argv + 1);
 }
 
@@ -1145,9 +1229,11 @@ static JSValue events_once_executor(
     JSValue sig = fd[2];
 
     if (!is_obj_or_fn(ctx, emitter)) {
-        JSValue err = JS_NewError(ctx);
+        JSValue err = jam_node_make_err(
+            ctx, JAM_NODE_ERR_TYPE, "ERR_INVALID_ARG_TYPE",
+            "The \"emitter\" argument must be an instance of EventEmitter or EventTarget"
+        );
         if (!JS_IsException(err)) {
-            (void)JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, "The \"emitter\" argument must be an EventEmitter or EventTarget"));
             JSValue rv = JS_Call(ctx, reject, JS_UNDEFINED, 1, &err);
             JS_FreeValue(ctx, err);
             return rv;
@@ -1167,8 +1253,22 @@ static JSValue events_once_executor(
     if (JS_IsException(add_el)) return JS_EXCEPTION;
     JSValue on_fn = JS_GetPropertyStr(ctx, emitter, "on");
     if (JS_IsException(on_fn)) { JS_FreeValue(ctx, add_el); return JS_EXCEPTION; }
-    bool is_et = !JS_IsFunction(ctx, on_fn) && JS_IsFunction(ctx, add_el);
+    bool is_ee_like = JS_IsFunction(ctx, on_fn);
+    bool is_et = !is_ee_like && JS_IsFunction(ctx, add_el);
     JS_FreeValue(ctx, on_fn);
+    if (!is_ee_like && !is_et) {
+        JS_FreeValue(ctx, add_el);
+        JSValue err = jam_node_make_err(
+            ctx, JAM_NODE_ERR_TYPE, "ERR_INVALID_ARG_TYPE",
+            "The \"emitter\" argument must be an instance of EventEmitter or EventTarget"
+        );
+        if (!JS_IsException(err)) {
+            JSValue rv = JS_Call(ctx, reject, JS_UNDEFINED, 1, &err);
+            JS_FreeValue(ctx, err);
+            return rv;
+        }
+        return JS_EXCEPTION;
+    }
 
     JSValue state = JS_NewArray(ctx);
     if (JS_IsException(state)) { JS_FreeValue(ctx, add_el); return JS_EXCEPTION; }
@@ -1256,26 +1356,30 @@ static JSValue events_once_executor(
     JS_FreeValue(ctx, add_el);
 
     if (!failed && !JS_IsUndefined(sig) && JS_IsFunction(ctx, on_ab)) {
-        JSValue add_ab = JS_GetPropertyStr(ctx, sig, "addEventListener");
-        if (JS_IsException(add_ab)) {
-            failed = true; call_err = JS_GetException(ctx);
-        } else if (JS_IsFunction(ctx, add_ab)) {
-            JSValue opts = JS_NewObject(ctx);
-            JSValue ak = JS_NewString(ctx, "abort");
-            if (JS_IsException(opts) || JS_IsException(ak)) {
-                JS_FreeValue(ctx, opts); JS_FreeValue(ctx, ak);
+        if (is_et && jam_web_is_abort_signal(ctx, sig)) {
+            (void)jam_web_abort_signal_add_cb(ctx, sig, on_ab);
+        } else {
+            JSValue add_ab = JS_GetPropertyStr(ctx, sig, "addEventListener");
+            if (JS_IsException(add_ab)) {
                 failed = true; call_err = JS_GetException(ctx);
-            } else {
-                (void)JS_SetPropertyStr(ctx, opts, "once", JS_NewBool(ctx, 1));
-                JSValue a[3] = { ak, on_ab, opts };
-                JSValue r = JS_Call(ctx, add_ab, sig, 3, a);
-                JS_FreeValue(ctx, ak);
-                JS_FreeValue(ctx, opts);
-                if (JS_IsException(r)) { failed = true; call_err = JS_GetException(ctx); }
-                else JS_FreeValue(ctx, r);
+            } else if (JS_IsFunction(ctx, add_ab)) {
+                JSValue opts = JS_NewObject(ctx);
+                JSValue ak = JS_NewString(ctx, "abort");
+                if (JS_IsException(opts) || JS_IsException(ak)) {
+                    JS_FreeValue(ctx, opts); JS_FreeValue(ctx, ak);
+                    failed = true; call_err = JS_GetException(ctx);
+                } else {
+                    (void)JS_SetPropertyStr(ctx, opts, "once", JS_NewBool(ctx, 1));
+                    JSValue a[3] = { ak, on_ab, opts };
+                    JSValue r = JS_Call(ctx, add_ab, sig, 3, a);
+                    JS_FreeValue(ctx, ak);
+                    JS_FreeValue(ctx, opts);
+                    if (JS_IsException(r)) { failed = true; call_err = JS_GetException(ctx); }
+                    else JS_FreeValue(ctx, r);
+                }
             }
+            JS_FreeValue(ctx, add_ab);
         }
-        JS_FreeValue(ctx, add_ab);
     }
 
     if (failed) {
@@ -1328,8 +1432,8 @@ static JSValue events_static_once(JSContext *ctx, JSValueConst this_val, int arg
         return reject_promise_with_type_error(ctx, wc, "events.once requires at least 2 arguments");
     }
     JSValue sig = JS_UNDEFINED;
-    if (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
-        if (!is_obj_or_fn(ctx, argv[2])) {
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+        if (!JS_IsObject(argv[2]) || JS_IsFunction(ctx, argv[2])) {
             return reject_promise_with_type_error(ctx, wc, "events.once: options must be an object");
         }
         JSValue sv = JS_GetPropertyStr(ctx, argv[2], "signal");
@@ -1452,27 +1556,11 @@ static JSValue events_add_abort_listener(JSContext *ctx, JSValueConst this_val, 
         if (JS_IsException(ch)) { JS_FreeValue(ctx, state); return JS_EXCEPTION; }
         JS_FreeValue(ctx, ch);
     } else {
-        JSValue add = JS_GetPropertyStr(ctx, argv[0], "addEventListener");
-        if (JS_IsException(add)) { JS_FreeValue(ctx, state); return JS_EXCEPTION; }
-        if (JS_IsFunction(ctx, add)) {
-            JSValue opts = JS_NewObject(ctx);
-            JSValue ak = JS_NewString(ctx, "abort");
-            if (JS_IsException(opts) || JS_IsException(ak)) {
-                JS_FreeValue(ctx, opts); JS_FreeValue(ctx, ak);
-                JS_FreeValue(ctx, add); JS_FreeValue(ctx, state);
-                return JS_EXCEPTION;
-            }
-            (void)JS_SetPropertyStr(ctx, opts, "once", JS_NewBool(ctx, 1));
-            JSValue a[3] = { ak, argv[1], opts };
-            JSValue r = JS_Call(ctx, add, argv[0], 3, a);
-            JS_FreeValue(ctx, ak);
-            JS_FreeValue(ctx, opts);
-            JS_FreeValue(ctx, add);
-            if (JS_IsException(r)) { JS_FreeValue(ctx, state); return JS_EXCEPTION; }
-            JS_FreeValue(ctx, r);
-        } else {
-            JS_FreeValue(ctx, add);
-        }
+        JSValue mfd[3] = { argv[0], argv[1], state };
+        JSValue fire_fn = JS_NewCFunctionData(ctx, abort_microtask_fire, 0, 0, 3, mfd);
+        if (JS_IsException(fire_fn)) { JS_FreeValue(ctx, state); return JS_EXCEPTION; }
+        (void)jam_web_abort_signal_add_cb(ctx, argv[0], fire_fn);
+        JS_FreeValue(ctx, fire_fn);
     }
     JSValue disp = JS_NewObject(ctx);
     if (JS_IsException(disp)) { JS_FreeValue(ctx, state); return JS_EXCEPTION; }
@@ -1497,21 +1585,12 @@ static JSValue events_add_abort_listener(JSContext *ctx, JSValueConst this_val, 
     return disp;
 }
 
-static JSValue ee_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
-    (void)argc; (void)argv;
-    JSValue proto = JS_UNDEFINED;
-    if (is_obj_or_fn(ctx, new_target)) {
-        proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-        if (JS_IsException(proto)) return JS_EXCEPTION;
+static JSValue ee_init_this_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc >= 1 && is_obj_or_fn(ctx, argv[0])) {
+        if (!ee_ensure(ctx, argv[0])) return JS_EXCEPTION;
     }
-    JSValue obj = is_obj_or_fn(ctx, proto) ? JS_NewObjectProto(ctx, proto) : JS_NewObject(ctx);
-    JS_FreeValue(ctx, proto);
-    if (JS_IsException(obj)) return JS_EXCEPTION;
-    if (!ee_ensure(ctx, obj)) {
-        JS_FreeValue(ctx, obj);
-        return JS_EXCEPTION;
-    }
-    return obj;
+    return JS_UNDEFINED;
 }
 
 static JSValue build_event_emitter_ctor(JSContext *ctx) {
@@ -1532,24 +1611,37 @@ static JSValue build_event_emitter_ctor(JSContext *ctx) {
         JS_CFUNC_DEF("setMaxListeners", 1, ee_set_max_listeners),
         JS_CFUNC_DEF("getMaxListeners", 0, ee_get_max_listeners),
     };
-    JSValue ctor = jam_web_build_class_ctor(
-        ctx, "EventEmitter", 0, ee_ctor, JS_UNDEFINED, JS_UNDEFINED,
-        kEeProto, sizeof(kEeProto) / sizeof(kEeProto[0]), NULL, 0);
+    const char *ee_src = "(function(init){return function EventEmitter(){if(this&&typeof this==='object')init(this);};})";
+    JSValue factory = JS_Eval(ctx, ee_src, strlen(ee_src), "<node:events>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(factory)) return JS_EXCEPTION;
+    JSValue init_fn = JS_NewCFunction(ctx, ee_init_this_fn, "", 1);
+    JSValue ctor = JS_Call(ctx, factory, JS_UNDEFINED, 1, &init_fn);
+    JS_FreeValue(ctx, init_fn);
+    JS_FreeValue(ctx, factory);
     if (JS_IsException(ctor)) return JS_EXCEPTION;
+    JSValue proto = JS_NewObject(ctx);
+    if (JS_IsException(proto)) { JS_FreeValue(ctx, ctor); return JS_EXCEPTION; }
+    if (JS_SetConstructor(ctx, ctor, proto) < 0 ||
+        JS_SetPropertyFunctionList(ctx, proto, kEeProto, (int)(sizeof(kEeProto) / sizeof(kEeProto[0]))) < 0) {
+        JS_FreeValue(ctx, proto);
+        JS_FreeValue(ctx, ctor);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, proto);
     /* Match Node.js identity: proto.on === proto.addListener and proto.off === proto.removeListener. */
     {
-        JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
-        if (JS_IsObject(proto)) {
-            JSValue add_fn = JS_GetPropertyStr(ctx, proto, "addListener");
+        JSValue ep = JS_GetPropertyStr(ctx, ctor, "prototype");
+        if (JS_IsObject(ep)) {
+            JSValue add_fn = JS_GetPropertyStr(ctx, ep, "addListener");
             if (!JS_IsException(add_fn)) {
-                (void)JS_DefinePropertyValueStr(ctx, proto, "on", add_fn, JS_PROP_C_W_E);
+                (void)JS_DefinePropertyValueStr(ctx, ep, "on", add_fn, JS_PROP_C_W_E);
             }
-            JSValue rem_fn = JS_GetPropertyStr(ctx, proto, "removeListener");
+            JSValue rem_fn = JS_GetPropertyStr(ctx, ep, "removeListener");
             if (!JS_IsException(rem_fn)) {
-                (void)JS_DefinePropertyValueStr(ctx, proto, "off", rem_fn, JS_PROP_C_W_E);
+                (void)JS_DefinePropertyValueStr(ctx, ep, "off", rem_fn, JS_PROP_C_W_E);
             }
         }
-        JS_FreeValue(ctx, proto);
+        JS_FreeValue(ctx, ep);
     }
 
     JSAtom dml_at = JS_NewAtom(ctx, "defaultMaxListeners");
@@ -1579,8 +1671,24 @@ static JSValue build_event_emitter_ctor(JSContext *ctx) {
     return ctor;
 }
 
-int jam_node_init_events_module(JSContext *ctx, JSModuleDef *m) {
+JSValue jam_node_get_ee_ctor(JSContext *ctx) {
+    JamWebCtx *wc = jam_web_get_ctx(ctx);
+    if (!wc) return JS_ThrowInternalError(ctx, "web context missing");
+    if (!JS_IsUndefined(wc->ee_ctor)) {
+        return JS_DupValue(ctx, wc->ee_ctor);
+    }
     JSValue ctor = build_event_emitter_ctor(ctx);
+    if (JS_IsException(ctor)) return JS_EXCEPTION;
+    wc->ee_ctor = JS_DupValue(ctx, ctor);
+    return ctor;
+}
+
+int jam_node_ee_init_obj(JSContext *ctx, JSValueConst target) {
+    return ee_ensure(ctx, target) ? 0 : -1;
+}
+
+int jam_node_init_events_module(JSContext *ctx, JSModuleDef *m) {
+    JSValue ctor = jam_node_get_ee_ctor(ctx);
     if (JS_IsException(ctor)) return -1;
     int rc = 0;
     if (jam_node_set_export_checked(ctx, m, "default", JS_DupValue(ctx, ctor)) < 0 ||

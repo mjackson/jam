@@ -57,6 +57,9 @@ static const char *const kGlobalNames[GID_COUNT] = {
     "CountQueuingStrategy",
     "TextEncoderStream",
     "TextDecoderStream",
+    "process",
+    "setImmediate",
+    "clearImmediate",
 };
 
 #define FOR_EACH_WC_VAL(wc, FN, ...) \
@@ -135,6 +138,13 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->blqs_size_fn); \
         FN(__VA_ARGS__, (wc)->cqs_size_fn); \
         FN(__VA_ARGS__, (wc)->rs_values_fn); \
+        FN(__VA_ARGS__, (wc)->ee_ctor); \
+        FN(__VA_ARGS__, (wc)->next_tick_queue); \
+        FN(__VA_ARGS__, (wc)->uncaught_exc_cb); \
+        FN(__VA_ARGS__, (wc)->assertion_error_ctor); \
+        FN(__VA_ARGS__, (wc)->assert_ns); \
+        FN(__VA_ARGS__, (wc)->assert_strict_ns); \
+        FN(__VA_ARGS__, (wc)->timers_promises_obj); \
     } while (0)
 
 #define WC_MARK_ONE(rt, mf, v) JS_MarkValue((rt), (v), (mf))
@@ -1301,6 +1311,9 @@ static JSValue build_global(JSContext *ctx, JamWebCtx *wc, int gid) {
     case GID_COUNT_QS:                return jam_web_build_count_qs(ctx, wc);
     case GID_TEXT_ENCODER_STREAM:     return jam_web_build_text_encoder_stream(ctx, wc);
     case GID_TEXT_DECODER_STREAM:     return jam_web_build_text_decoder_stream(ctx, wc);
+    case GID_PROCESS:                 return jam_web_build_process(ctx, wc);
+    case GID_SET_IMMEDIATE:           return JS_NewCFunction(ctx, jam_node_fn_set_immediate, "setImmediate", 1);
+    case GID_CLEAR_IMMEDIATE:         return JS_NewCFunction(ctx, jam_node_fn_clear_immediate, "clearImmediate", 1);
     default:                          return JS_ThrowInternalError(ctx, "invalid web global");
     }
 }
@@ -1440,9 +1453,19 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->blqs_size_fn = JS_UNDEFINED;
     wc->cqs_size_fn = JS_UNDEFINED;
     wc->rs_values_fn = JS_UNDEFINED;
+    wc->ee_ctor = JS_UNDEFINED;
+    wc->next_tick_queue = JS_UNDEFINED;
+    wc->uncaught_exc_cb = JS_UNDEFINED;
+    wc->assertion_error_ctor = JS_UNDEFINED;
+    wc->assert_ns = JS_UNDEFINED;
+    wc->assert_strict_ns = JS_UNDEFINED;
+    wc->timers_promises_obj = JS_UNDEFINED;
     wc->ee_default_max_listeners = 10u;
     wc->inspect_active_depth = 0u;
     wc->inspect_max_bytes = 50u;
+    wc->process_exit_code = 0;
+    wc->process_has_exit_code = 0u;
+    wc->next_tick_scheduled = 0u;
     wc->console_state = NULL;
     wc->crypto_store = NULL;
 }
@@ -1859,7 +1882,8 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
             bool is_enum = (gid == GID_ATOB || gid == GID_BTOA || gid == GID_STRUCTURED_CLONE ||
                             gid == GID_SET_TIMEOUT || gid == GID_CLEAR_TIMEOUT ||
                             gid == GID_SET_INTERVAL || gid == GID_CLEAR_INTERVAL ||
-                            gid == GID_QUEUE_MICROTASK || gid == GID_REPORT_ERROR);
+                            gid == GID_QUEUE_MICROTASK || gid == GID_REPORT_ERROR ||
+                            gid == GID_SET_IMMEDIATE || gid == GID_CLEAR_IMMEDIATE);
             int fl = is_enum ? JS_PROP_C_W_E : (JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
             rc = JS_DefinePropertyValue(ctx, g, at, val, fl);
         }

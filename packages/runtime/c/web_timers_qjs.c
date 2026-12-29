@@ -66,6 +66,9 @@ static JSValue clear_timer_common(JSContext *ctx, int argc, JSValueConst *argv) 
     if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
         return JS_UNDEFINED;
     }
+    if (JS_IsObject(argv[0]) && jam_node_timer_destroy_if_obj(ctx, argv[0])) {
+        return JS_UNDEFINED;
+    }
     int32_t id = 0;
     if (JS_ToInt32(ctx, &id, argv[0]) != 0) return JS_EXCEPTION;
     if (id > 0) {

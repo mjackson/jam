@@ -21,9 +21,12 @@ NODE_TESTS_DIR = REPO_ROOT / ".cache" / "node-tests"
 NODE_REPO_URL = "https://github.com/nodejs/node.git"
 
 DEFAULT_PREFIXES: tuple[str, ...] = (
+    "test/parallel/test-assert",
     "test/parallel/test-buffer-",
     "test/parallel/test-event-emitter-",
     "test/parallel/test-events-",
+    "test/parallel/test-process-",
+    "test/parallel/test-timers-",
     "test/parallel/test-util-",
 )
 
@@ -65,8 +68,18 @@ def _sparse_patterns(prefixes: list[str]) -> list[str]:
     return [f"/{p.lstrip('/')}*" for p in prefixes]
 
 
-def _is_at_pinned_rev(checkout_dir: Path, rev: str) -> bool:
+def _is_at_pinned_rev(checkout_dir: Path, rev: str, patterns: list[str]) -> bool:
     if not all((checkout_dir / rel).is_file() for rel in SENTINEL_FILES):
+        return False
+    sparse_file = checkout_dir / ".git" / "info" / "sparse-checkout"
+    if not sparse_file.is_file():
+        return False
+    existing_patterns = {
+        line.strip()
+        for line in sparse_file.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    if not all(p in existing_patterns for p in patterns):
         return False
     proc = subprocess.run(
         ["git", "-C", str(checkout_dir), "rev-parse", "HEAD"],
@@ -112,7 +125,7 @@ def main() -> int:
     prefixes = _load_tracked_prefixes()
     patterns = _sparse_patterns(prefixes)
 
-    if _is_at_pinned_rev(NODE_TESTS_DIR, rev):
+    if _is_at_pinned_rev(NODE_TESTS_DIR, rev, patterns):
         print(f"setup-node-tests: already at pinned {tag} ({rev})")
         return 0
 

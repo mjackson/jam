@@ -96,6 +96,9 @@ enum {
     GID_COUNT_QS,
     GID_TEXT_ENCODER_STREAM,
     GID_TEXT_DECODER_STREAM,
+    GID_PROCESS,
+    GID_SET_IMMEDIATE,
+    GID_CLEAR_IMMEDIATE,
     GID_COUNT
 };
 
@@ -215,9 +218,19 @@ typedef struct JamWebCtx {
     JSValue blqs_size_fn;
     JSValue cqs_size_fn;
     JSValue rs_values_fn;
+    JSValue ee_ctor;
+    JSValue next_tick_queue;
+    JSValue uncaught_exc_cb;
+    JSValue assertion_error_ctor;
+    JSValue assert_ns;
+    JSValue assert_strict_ns;
+    JSValue timers_promises_obj;
     uint32_t ee_default_max_listeners;
     uint32_t inspect_active_depth;
     uint32_t inspect_max_bytes;
+    int32_t process_exit_code;
+    uint8_t process_has_exit_code;
+    uint8_t next_tick_scheduled;
     uint64_t perf_origin_mono_ns;
     double perf_time_origin_ms;
     uint64_t prng_s[4];
@@ -406,7 +419,11 @@ void *jam_web_console_state_new(void);
 void jam_web_console_state_free(void *st);
 JSValue jam_web_build_console(JSContext *ctx, JamWebCtx *wc);
 
-/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`) implemented in node_qjs.c / node_*_qjs.c. */
+/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`, `node:process`, `node:timers`) implemented in node_qjs.c / node_*_qjs.c. */
+JSValue jam_web_build_process(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_node_fn_set_immediate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JSValue jam_node_fn_clear_immediate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+bool jam_node_timer_destroy_if_obj(JSContext *ctx, JSValueConst val);
 int jam_web_node_init_runtime(JSRuntime *rt, JamWebClasses *cls);
 char *jam_web_node_module_normalize(JSContext *ctx, const char *base_name, const char *name, void *opaque);
 int jam_web_node_check_import_attrs(JSContext *ctx, void *opaque, JSValueConst attributes);
