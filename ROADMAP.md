@@ -253,3 +253,80 @@ zero leaks.
 **Hono**, **Zod**, **`jose`**, and **React SSR** (clean under
 `--asan`/`--ubsan`), and profiling confirms measurable throughput improvements
 over hybrid QuickJS-NG execution on typed hot paths.
+
+---
+
+## Milestone 7 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
+
+- [ ] **Caddy-style inbound TLS termination & automatic HTTPS (`packages/runtime/src/host/`, `packages/runtime/c/tls_shim.{h,c}`, `packages/runtime/c/crypto_shim.{h,c}`, `packages/runtime/src/config/`):**
+  - Reuse Milestone 3's stateless non-blocking `tls_shim.{h,c}` (`libssl`) on the
+    unified `kqueue`/`epoll` loop for inbound HTTPS/WSS termination (TLS 1.2
+    minimum, TLS 1.3 preferred, SNI dispatch, ALPN `http/1.1` and
+    `acme-tls/1`).
+  - Support manual PEM `cert`/`key` configuration (global and per-host SNI) with
+    zero-downtime `SIGHUP` hot-reload; manual certs override automatic TLS.
+  - Build a pure-Blood RFC 8555 ACME client (Let's Encrypt and configurable ACME
+    directory/staging URLs) using `libcrypto` (`crypto_shim.c`) for JWS/CSR
+    generation and the host's outbound HTTPS loop: automatic HTTPS for
+    configured public hostnames (binding `:443` + `:80` for HTTP-01 and
+    automatic `308 Permanent Redirect` HTTP→HTTPS), both HTTP-01
+    (`/.well-known/acme-challenge/*`) and TLS-ALPN-01 (`acme-tls/1`)
+    challenges, background renewal (~2/3 lifetime) with atomic locked disk
+    storage (`tls.storage`), automatic local self-signed/internal-CA certs for
+    dev hosts (`localhost`, `*.localhost`, IP literals, `.internal`), and opt-in
+    on-demand TLS for custom/wildcard domains strictly gated by an allowlist /
+    `ask` verifier and rate limiter.
+- [ ] **Native static file serving — disk directories & embedded `.jam` assets (`packages/runtime/src/host/`, `packages/compiler/src/security/`, `packages/runtime/src/ipc/`, `packages/runtime/src/config/`):**
+  - Support both worker-attached `assets` (assets-first by default so static hits
+    never wake or invoke JS, with fallthrough to the worker on miss, optional
+    `run_worker_first` patterns, and configurable SPA fallback) and standalone
+    static-only routes with no `"main"` worker.
+  - Disk-backed host serving with strict `openat`/`O_NOFOLLOW` symlink and
+    path-traversal confinement, MIME detection, `ETag`/`Last-Modified`,
+    conditional `304 Not Modified`, `HEAD`, `Range`/`206 Partial Content`/`416`,
+    directory index (`index.html`), pre-indexed metadata + bounded in-memory
+    LRU hot cache for small files, and streaming / zero-copy transfer
+    (`sendfile` on plaintext, corked chunked TLS writes on HTTPS) for large
+    files.
+  - Optional embedded asset bundles inside `.jam` (`JAM1`) artifacts via a
+    verified read-only `.jam_assets` section (with optional build-time
+    pre-compressed `.zst`/`.br`/`.gz` variants, covered by SHA-256 + Ed25519
+    signature) mapped read-only by the host so single-file `.jam` deploys serve
+    assets directly from host `mmap` with zero disk I/O and zero JS execution.
+  - Optional programmatic worker access via `env.ASSETS.fetch(request)` over
+    framed host↔worker IPC (zero worker filesystem syscalls) for auth-gated
+    assets, custom headers, or SSR fallback.
+- [ ] **Native response compression (`packages/runtime/src/host/`, `packages/runtime/c/compress_shim.{h,c}`, `packages/runtime/package.blood`, `scripts/check_c.py`):**
+  - Pure-Blood RFC 9110 `Accept-Encoding` negotiation (`zstd > br > gzip`,
+    q-values, `Vary: Accept-Encoding`) and zero-CPU serving of pre-compressed
+    `.zst`/`.br`/`.gz` static files (disk and embedded `.jam` assets).
+  - Thin stateless allowlisted `packages/runtime/c/compress_shim.{h,c}` wrapping
+    streaming `libzstd`/`libbrotli`/`zlib` encoders with bounded output buffers
+    composed with `shared_cork` and chunked HTTP/1.1 streaming, automatically
+    skipping tiny bodies (below threshold, e.g. 1 KiB), already-encoded
+    responses, `Cache-Control: no-transform`, `Range`/`206` responses, and
+    non-compressible MIME types.
+- [ ] **Declarative redirects, rewrites, headers & host-handled CORS (`packages/runtime/src/host/`, `packages/runtime/src/config/`):**
+  - Pure `jam.json` rules using deterministic radix/segment patterns (exact,
+    `:param`, `/*` splat — zero regex / zero ReDoS): `301`/`302`/`307`/`308`
+    redirects, bounded internal path rewrites, route-scoped response/security
+    header set/add/remove rules, and declarative CORS where `OPTIONS` preflight
+    requests return `204 No Content` directly in Blood without waking JS.
+- [ ] **Structured access logging (`packages/runtime/src/host/`, `packages/runtime/src/config/`):**
+  - Opt-in via `jam.json` (`access_log`: `json` or `clf`, targeting
+    `stdout`/`stderr`/file path; default `off` in `jam serve` for zero
+    benchmark/hot-path overhead, concise human log enabled in `jam dev`), using
+    buffered non-blocking flushes, sensitive-header redaction (`Authorization`,
+    `Cookie`, `Set-Cookie`), and handler-source attribution (`static`,
+    `embedded_asset`, `redirect`, `cors`, `acme`, `worker`).
+
+**Acceptance:** End-to-end tests verify inbound TLS (manual PEM + SNI + `SIGHUP`
+reload, local dev certs, ACME HTTP-01 & TLS-ALPN-01 against a local ACME test
+server like Pebble, and on-demand `ask` gating); static file tests confirm zero
+worker spawns/invocations on asset hits for both disk-backed and embedded `.jam`
+assets, symlink/traversal confinement, `304`/`206` semantics, SPA fallback, and
+`env.ASSETS.fetch()` IPC; compression tests verify pre-compressed negotiation
+and streaming `zstd`/`br`/`gzip` with skip rules; declarative rule tests verify
+redirects, rewrites, headers, and zero-JS `OPTIONS` CORS preflights; access-log
+tests confirm JSON/CLF formatting, redaction, and zero overhead when disabled;
+and all new C shims pass `make check-c` and `make test-san`.
