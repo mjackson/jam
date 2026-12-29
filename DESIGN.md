@@ -20,14 +20,14 @@ Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package
 | Cold start (template process `fork` → first byte) | **< 1 ms** steady-state (**< 5 ms** pool revival SLA) | Pre-warmed template process + single `mmap()` of flat `.jam` image |
 | Base worker binary + runtime footprint | **~2–6 MB** | vs. ~19 MB+ trimmed JSC / ~95 MB full JIT runtimes |
 | Idle worker RSS (shared read-only pages across forks) | **< 1–2 MB** | Shared `.text` + base QuickJS-NG pages across forks |
-| Worker density (Linux `smaps_rollup` PSS) | **> 3,000 workers/GiB** | Verified across 1,000+ live workers (Milestone 4) |
+| Worker density (Linux `smaps_rollup` PSS) | **> 3,000 workers/GiB** | Verified across 1,000+ live workers (Milestone 6) |
 | Typed TS hot-path throughput | **≥ Bun 1.5 AOT** | LLVM `-O3` optimizations + zero refcounting on arena/stack values |
 | Request arena teardown | **O(1) (< 1 µs)** | Single pointer reset after response + `waitUntil` finish |
 
 ### Platform Matrix
 | Environment | Role | Isolation Primitives | Event Loop / Transport |
 | :--- | :--- | :--- | :--- |
-| **Linux (x86_64, ARM64)** | Production | `unshare`/namespaces (`CLONE_NEWNS` + `pivot_root` in Milestone 4), `cgroups v2`, `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf`, `memfd` | `epoll`, Unix `socketpair` + `memfd` shm |
+| **Linux (x86_64, ARM64)** | Production | `unshare`/namespaces (`CLONE_NEWNS` + `pivot_root` in Milestone 6), `cgroups v2`, `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf`, `memfd` | `epoll`, Unix `socketpair` + `memfd` shm |
 | **macOS (ARM64, x86_64)** | Local Dev | `fork` + anonymous unlinked FD + `MAP_JIT` + `setrlimit` (graceful non-Linux fallback) | `kqueue`, Unix `socketpair` + POSIX `shm` |
 
 ---
@@ -82,7 +82,7 @@ flowchart TD
 - **`packages/cli` (`jam`)** — Public `jam` CLI binary containing the entry points, command-line routing, and dev server/watch mode.
 - **`packages/ts` (`jam_ts`)** — Zero-capability (`caps: []`) native TypeScript frontend: SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, lexical binder, modern ESNext TS/JSX transpiler, and Source Map v3 encoder/decoder.
 - **`packages/web` (`jam_web`)** — Pure-Blood WHATWG/WinterCG Web standard APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, WebCrypto `crypto`/`SubtleCrypto`/`CryptoKey`, `WebHandleTable`, and Node `Buffer`), exporting typed `@c_fn` C-ABI entrypoints shared by QuickJS-NG and pure-AOT LLVM workers.
-- **`packages/compiler` (`jam_compiler`)** — The bundler, SSA IR compiler, LLVM IR generator, pure-Blood `JAM1` linker, and static artifact verifier (with typed SSA analysis planned in Milestone 5).
+- **`packages/compiler` (`jam_compiler`)** — The bundler, SSA IR compiler, LLVM IR generator, pure-Blood `JAM1` linker, and static artifact verifier (with typed SSA analysis planned in Milestone 7).
 - **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, pre-warmed worker launcher process (copy-on-write fork server), Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
 - **`tools/wpt` (`jam_wpt`), `tools/bench` (`jam_bench`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test, benchmark, and conformance drivers for WPT Web Standards, runtime benchmarks, and upstream TypeScript 7.1.2 suites.
 
@@ -161,8 +161,8 @@ Rather than depending on an external full TypeScript type checker, Jam owns a pu
    - 100% parity on the upstream TypeScript 7.1.2 binder corpus.
 3. **Modern ESNext TS/JSX Transpiler & Source Map v3 Encode (`packages/ts/src/emit/`):**
    - Checker-free, source-coordinate-preserving ESNext JS emitter (`transpile`, `emit_parsed`, `EmitOptions`, `JsxEmit`) supporting type erasure, `import type` pruning, `enum` / `const enum`, `namespace`, parameter properties, and classic/automatic JSX (`react`, `react-jsx`, `react-jsxdev`) plus VLQ Source Map v3 encoding.
-4. **Future Typed SSA Analysis (Milestone 5):**
-   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 5, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
+4. **Future Typed SSA Analysis (Milestone 7):**
+   - Jam defers type narrowing, closed-world object shapes, and escape analysis until Milestone 7, where they will be built directly on typed SSA IR with live LLVM codegen consumers rather than as unwired AST-span passes.
 
 ---
 
@@ -182,8 +182,8 @@ Because both `npm` and compilers (`opt`/`llc`/`clang`) are high-value attack sur
 2. **Module linking & DCE:** Links reachable modules into a whole-program graph, performs `define` constant folding and dead-code elimination, and classifies each module/function as:
    - **AOT-eligible (LLVM IR):** Typed TS and analyzable ESM functions.
    - **QuickJS-NG bytecode fallback:** Functions using `eval`, `with`, unanalyzable `arguments` mutations, or untyped legacy CJS wrappers that benefit little from AOT.
-3. **Whole-program fixpoint passes (Milestone 5 — typed SSA IR):**
-   - Scheduled directly on typed SSA IR with live LLVM codegen consumers (per §3.4 and `ROADMAP.md` Milestone 5):
+3. **Whole-program fixpoint passes (Milestone 7 — typed SSA IR):**
+   - Scheduled directly on typed SSA IR with live LLVM codegen consumers (per §3.4 and `ROADMAP.md` Milestone 7):
    - **Closed-world shape & devirtualization:** Identifies classes/object literals with fixed field sets and call sites with a single known target function, assigning fixed byte offsets and direct LLVM call targets.
    - **Closure capture analysis:** Uses `jam_ts.Bindings` to mark variables captured by inner functions so they are allocated in shared capture cells rather than plain stack slots.
    - **Conservative static escape analysis:** Marks every allocation site as either `NoEscape` (provably confined to the current request lifetime) or `MayEscape` (stored in module globals, cross-request closures, or passed into untyped QuickJS objects).
@@ -282,7 +282,7 @@ All interaction between Blood/LLVM IR and QuickJS-NG passes through a small, fla
    - The worker launcher calls `fork()` (sharing read-only runtime pages via Copy-on-Write).
    - Child closes unrelated FDs (via `close_range` / `/proc/self/fd`), prepares isolation (rlimits, `PR_SET_DUMPABLE=0`, namespaces, capabilities drop, `PR_SET_NO_NEW_PRIVS`), maps the verified `.jam` image from its sealed `memfd` (`PROT_READ | PROT_EXEC` + `PROT_READ`, zero `dlopen()`), closes the FD, and seals with `MDWE` + `seccomp-bpf`.
 3. **Sandbox lockdown (before executing a single byte of untrusted module init):**
-   - Enter Linux **namespaces**: `CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS` (shipped in `sandbox_linux.c`), plus `CLONE_NEWNS` + empty read-only root via `pivot_root` (Milestone 4).
+   - Enter Linux **namespaces**: `CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS` (shipped in `sandbox_linux.c`), plus `CLONE_NEWNS` + empty read-only root via `pivot_root` (Milestone 6).
    - Drop all capabilities and set `PR_SET_NO_NEW_PRIVS`.
    - Install strict **`seccomp-bpf`** filter allowing **only** the minimal syscall set needed for memory allocation, timers/epoll, futex, and reading/writing already-open IPC/shm FDs (`read`, `write`, `recvmsg`, `sendmsg`, `mmap`, `mprotect`, `munmap`, `brk`, `epoll_*`, `clock_gettime`, `futex`, `exit_group`). **Zero `open`/`openat`, `socket`, `connect`, `execve`, `fork`, or `clone` syscalls are permitted.**
 4. **Module init & Event Loop:**
@@ -294,7 +294,7 @@ On macOS, the exact same template-process `fork()` → anonymous unlinked FD →
 
 ### Configuration (`jam.json`), Multi-Tenant Routing & Sticky Pool Management
 Declarative JSONC configuration (`jam.json`, single-worker `"main"` or multi-worker `"workers"` shapes, mutually exclusive) runs over the unified `kqueue`/`epoll` host loop (§9.6 Phase 1):
-- **Inherited/overridable defaults:** `host` (`"127.0.0.1"`), `port` (`8787`), `max_memory` (`"16mb"`, auto-deriving QuickJS heap cap, OS limit, and per-request bump arena cap `min(max_memory / 2, 8mb)`), `max_cpu` (`"50ms"`), `max_wall_time` (`"15s"`), `max_response` (`"4mb"`), `max_workers` (auto-sized up to `4,096` within host/cgroup limits), `max_workers_per_tenant` (`8`, `0` = elastic up to `max_workers`), `idle_timeout` (`"30s"`, `0` = disable age eviction), `max_connections`, and `env` (plain string map merged over top-level `env`, with `TENANT_ID` defaulting to the worker key name). Fields not yet enforced (`outbound`/`ca_certs` in Milestone 2; `fs_mounts`/`trusted_proxies` in Milestone 3; `tls`, `assets`, `redirects`, `rewrites`, `headers`, `cors`, `compression`, and `access_log` in Milestone 6) are rejected until implemented.
+- **Inherited/overridable defaults:** `host` (`"127.0.0.1"`), `port` (`8787`), `max_memory` (`"16mb"`, auto-deriving QuickJS heap cap, OS limit, and per-request bump arena cap `min(max_memory / 2, 8mb)`), `max_cpu` (`"50ms"`), `max_wall_time` (`"15s"`), `max_response` (`"4mb"`), `max_workers` (auto-sized up to `4,096` within host/cgroup limits), `max_workers_per_tenant` (`8`, `0` = elastic up to `max_workers`), `idle_timeout` (`"30s"`, `0` = disable age eviction), `max_connections`, and `env` (plain string map merged over top-level `env`, with `TENANT_ID` defaulting to the worker key name). Fields not yet enforced (`outbound`/`ca_certs` in Milestone 2; `fs_mounts`/`trusted_proxies` in Milestone 3; `tls`, `assets`, `redirects`, `rewrites`, `headers`, `cors`, `compression`, and `access_log` in Milestone 8) are rejected until implemented.
 - **Toolchain boundary:** Serving prebuilt `.jam` artifacts requires zero external toolchain; `.ts`/`.js` entries in `jam.json` compile automatically on demand when `clang` is available.
 - **Multi-tenant routing.** The byte matcher validates the request target and normalizes the host. The compiled router indexes routes by exact hostname, leading-dot suffix or `*`. It checks each group’s longest matching segment prefix before falling back to the next less specific group. It applies `strip_prefix` after choosing the winning route and uses the configured default on a miss. The string matcher remains a linear reference for differential tests. Milestone 3 extends routing with a radix tree.
 - **Batched worker writes.** Dispatch sets one bit per worker with queued request bytes. Each flush visits marked slots in ascending order, clears the bit and lets the worker’s writable event handle partial writes. Retiring a slot clears its bit before reuse.
@@ -343,7 +343,7 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 | **WebSockets & SSE** | `WS_OPEN`, `WS_FRAME`, `WS_CLOSE`, `SSE_CHUNK` | Multiplexed long-lived streams on the same socketpair |
 | **Worker Virtual File System (VFS)** | `VFS_OPEN`, `VFS_READ`, `VFS_WRITE`, `VFS_SYNC`, `VFS_TRUNCATE`, `VFS_STAT`, `VFS_LOCK`, `VFS_UNLINK`, `VFS_CLOSE` | Tenant-scoped host `fs_mounts`, symlink confinement, path normalization, storage quotas (paired with in-worker memory VFS for `:memory:` / ephemeral scratch) |
 
-In Milestone 6, workers with attached `assets` can also optionally call `env.ASSETS.fetch(request)` over framed host↔worker IPC (with zero worker filesystem syscalls) to gate or transform static assets served from host directories or embedded `.jam_assets` sections.
+In Milestone 8, workers with attached `assets` can also optionally call `env.ASSETS.fetch(request)` over framed host↔worker IPC (with zero worker filesystem syscalls) to gate or transform static assets served from host directories or embedded `.jam_assets` sections.
 
 ### Worker VFS & `node:sqlite` (Milestone 3)
 Every worker is provided a sandboxed **Virtual File System (VFS)** with zero direct OS filesystem syscalls:
@@ -355,8 +355,8 @@ Every worker is provided a sandboxed **Virtual File System (VFS)** with zero dir
 Key-Value (KV) storage and Worker-to-Worker Service Bindings (RPC) are intentionally **out of scope for v1**.
 
 ### Runtime API Surface
-- **WinterCG Web Standards Core:** `fetch`, `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`, `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoder`, `TextDecoder`, `crypto.subtle` / `crypto.getRandomValues` / `randomUUID` (including `Ed25519`/`X25519` OKP curves), `setTimeout` / `clearTimeout`, `setInterval` / `clearInterval`, `queueMicrotask`, `AbortController`, `EventTarget`, `WebSocket`, `console`, `structuredClone`.
-- **Lightweight Node Shims (v1):** `Buffer` (shipped), `node:events` (`EventEmitter`), `process.env` (backed by tenant `env`, alongside `fetch(request, env, ctx)`), `node:util` (`promisify`, `TextEncoder`/`TextDecoder`, `inspect`), and `node:sqlite` (built on the per-worker VFS).
+- **WinterCG Web Standards Core:** `fetch`, `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`, `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoder`, `TextDecoder`, `crypto.subtle` / `crypto.getRandomValues` / `randomUUID` (including `Ed25519`/`X25519` OKP curves), `setTimeout` / `clearTimeout`, `setInterval` / `clearInterval`, `queueMicrotask`, `AbortController`, `EventTarget`, `WebSocket`, `console`, `structuredClone`; planned `Intl` (ECMA-402) and `Temporal` backed by shared read-only CLDR + IANA `tzdata` pages in the pre-warmed template process (Milestone 5).
+- **Node.js Built-Ins (v1):** `Buffer` (shipped), `node:events` (`EventEmitter`), `node:util` (`promisify`, `TextEncoder`/`TextDecoder`, `inspect`), `process.env` (backed by tenant `env`, alongside `fetch(request, env, ctx)`), and `node:sqlite` (built on the per-worker VFS, Milestone 3); planned Milestone 4 built-ins cover `node:async_hooks`, `node:crypto`, `node:stream` / `node:stream/web` / `node:stream/promises`, `node:string_decoder`, VFS-scoped `node:fs` / `node:fs/promises`, `node:zlib`, `node:path`, `node:process`, `node:timers` / `node:timers/promises`, `node:url`, `node:querystring`, `node:assert`, `node:diagnostics_channel`, and complete `Buffer`.
 
 ---
 
@@ -444,7 +444,7 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 ### 9.5 Unified Non-Blocking TLS Shim (`packages/runtime/c/tls_shim.{h,c}`)
 - `packages/runtime/package.blood` currently links OpenSSL 3 `libcrypto` (for WebCrypto) and will add `libssl` linkage in Milestone 2 for a thin stateless C11 shim (~120 lines) exposing non-blocking `SSL_do_handshake`, `SSL_read`, and `SSL_write` returning explicit tri-state codes (`OK(n)`, `WANT_READ`, `WANT_WRITE`, `EOF`, `ERR`), with SNI, ALPN, and root CA verification.
 - Because the shim is purely non-blocking and poll-driven by Blood's `kqueue`/`epoll` loop, **the exact same TLS transport powers both**:
-  1. **Inbound HTTPS / WSS** termination (Milestone 6): Caddy-style automatic HTTPS with manual PEM `cert`/`key` + per-host SNI + `SIGHUP` hot-reload, a pure-Blood RFC 8555 ACME client (HTTP-01 on `:80` + `308` HTTP→HTTPS redirect, TLS-ALPN-01 `acme-tls/1`, atomic disk storage, background renewal), automatic local dev certs (`localhost`, `*.localhost`, IP literals, `.internal`), and opt-in on-demand TLS gated by an allowlist / `ask` verifier and rate limiter.
+  1. **Inbound HTTPS / WSS** termination (Milestone 8): Caddy-style automatic HTTPS with manual PEM `cert`/`key` + per-host SNI + `SIGHUP` hot-reload, a pure-Blood RFC 8555 ACME client (HTTP-01 on `:80` + `308` HTTP→HTTPS redirect, TLS-ALPN-01 `acme-tls/1`, atomic disk storage, background renewal), automatic local dev certs (`localhost`, `*.localhost`, IP literals, `.internal`), and opt-in on-demand TLS gated by an allowlist / `ask` verifier and rate limiter.
   2. **Outbound `fetch()` egress** (Milestone 2): host DNS resolution → strict SSRF IP validation (blocking loopback, RFC1918, IPv6 link-local/ULA, `::ffff:127.0.0.1`, cloud metadata `169.254.169.254`) → IP-pinned `jam_os_tcp_connect_nonblocking` (anti-DNS-rebinding) → non-blocking TLS handshake → HTTP/1.1 keep-alive connection pool.
 
 ### 9.6 Phased Implementation Plan
@@ -452,9 +452,9 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 2. **Phase 2 — Milestone 1 (Fast HTTP/1.1 & Streaming Bodies):** Convert `parse_http1_request` to zero-copy spans with SIMD scanning, add streaming `Transfer-Encoding: chunked` wired to `WINDOW_UPDATE` credits, and extend `pkg/verify` `HttpConnSm`.
 3. **Phase 3 — Milestone 2 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` + `libssl` linkage; build the SSRF-pinned outbound `fetch()` egress pool, `outbound` policies, and `ca_certs` directly on the unified loop.
 4. **Phase 4 — Milestone 3 (WebSockets & Radix Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks, single-format pub/sub), worker JS `WebSocket` API (`WS_*` IPC), radix `HttpRouter`, and `trusted_proxies`.
-5. **Phase 5 — Milestone 6 (Native Edge Host Offload):** Add Caddy-style inbound TLS termination and automatic HTTPS (ACME HTTP-01/TLS-ALPN-01, local dev certs, gated on-demand TLS), native static asset serving (disk-backed directories and embedded `.jam_assets`, plus optional `env.ASSETS.fetch()` IPC), native response compression (pre-compressed files + streaming `compress_shim.{h,c}`), declarative redirects/rewrites/headers/CORS rules, and opt-in structured access logging.
+5. **Phase 5 — Milestone 8 (Native Edge Host Offload):** Add Caddy-style inbound TLS termination and automatic HTTPS (ACME HTTP-01/TLS-ALPN-01, local dev certs, gated on-demand TLS), native static asset serving (disk-backed directories and embedded `.jam_assets`, plus optional `env.ASSETS.fetch()` IPC), native response compression (pre-compressed files + reusing Milestone 4's stateless allowlisted `compress_shim.{h,c}`), declarative redirects/rewrites/headers/CORS rules, and opt-in structured access logging.
 
-### 9.7 Native Host-Layer Offload Pipeline (Milestone 6)
+### 9.7 Native Host-Layer Offload Pipeline (Milestone 8)
 Part of Jam's core thesis is keeping non-dynamic work completely out of JavaScript. Offloading TLS termination, HTTP→HTTPS redirects, ACME challenges, CORS preflights, redirects/rewrites, static assets, response headers, compression, and access logging into Blood lets those requests finish natively on the unified host event loop without waking or spawning a worker.
 
 Every inbound request traverses a deterministic Blood pipeline:
@@ -464,10 +464,10 @@ Every inbound request traverses a deterministic Blood pipeline:
 4. **Declarative redirects & bounded internal rewrites:** Serve `301`/`302`/`307`/`308` redirects immediately or apply a bounded internal path rewrite before asset/worker lookup.
 5. **Native static file server:** Serve disk-backed directories (strict `openat`/`O_NOFOLLOW` confinement, bounded in-memory LRU hot cache for small files, `sendfile` on plaintext and corked chunked TLS writes on HTTPS) or host-`mmap`ped read-only `.jam_assets` sections embedded in `.jam` (`JAM1`) artifacts. Worker-attached `assets` run assets-first by default (with optional `run_worker_first` patterns and SPA fallback); standalone static routes require no JS worker.
 6. **Worker dispatch:** Only requests that miss static assets or match `run_worker_first` enter a worker (which may optionally call `env.ASSETS.fetch(request)` over framed IPC for auth-gated assets or SSR fallback).
-7. **Declarative response headers & native compression:** Apply route-scoped header set/add/remove rules and negotiate `Accept-Encoding` (`zstd > br > gzip`, `Vary: Accept-Encoding`), serving pre-compressed `.zst`/`.br`/`.gz` assets directly or streaming dynamic responses through the stateless allowlisted `packages/runtime/c/compress_shim.{h,c}` (`libzstd`/`libbrotli`/`zlib`), skipping tiny bodies, already-encoded responses, `Cache-Control: no-transform`, `Range`/`206`, and non-compressible MIME types.
+7. **Declarative response headers & native compression:** Apply route-scoped header set/add/remove rules and negotiate `Accept-Encoding` (`zstd > br > gzip`, `Vary: Accept-Encoding`), serving pre-compressed `.zst`/`.br`/`.gz` assets directly or streaming dynamic responses through Milestone 4's stateless allowlisted `packages/runtime/c/compress_shim.{h,c}` (`libzstd`/`libbrotli`/`zlib`), skipping tiny bodies, already-encoded responses, `Cache-Control: no-transform`, `Range`/`206`, and non-compressible MIME types.
 8. **Opt-in buffered structured access log:** When enabled via `jam.json` (`access_log`: `json` or `clf`, default `off` in `jam serve`), emit non-blocking buffered records with sensitive-header redaction and handler-source attribution (`static`, `embedded_asset`, `redirect`, `cors`, `acme`, `worker`).
 
-**Deferred non-goals (out of scope for Milestone 6):** host-layer HTTP response caching (`Cache-Control`/`Vary` LRU), host-layer rate limiting, and inbound HTTP/2 (`h2` over ALPN).
+**Deferred non-goals (out of scope for Milestone 8):** host-layer HTTP response caching (`Cache-Control`/`Vary` LRU), host-layer rate limiting, and inbound HTTP/2 (`h2` over ALPN).
 
 ---
 

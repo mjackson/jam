@@ -41,6 +41,8 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | | [`performance`](https://developer.mozilla.org/en-US/docs/Web/API/Performance) | ✅ Supported | `performance.now()` (100 µs coarsened monotonic clock), `performance.timeOrigin`, and `performance.toJSON()`. |
 | | [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) | ❌ Not supported | Planned. |
 | **JavaScript Built-Ins** | [`JSON`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON) & ECMAScript standard library | ✅ Supported | Provided by QuickJS-NG in hybrid and JavaScript workers (`Promise`, `Uint8Array`, `ArrayBuffer`, `DataView`, `Map`, `Set`, `RegExp`, etc.). |
+| | [`Intl`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl) | ❌ Not supported | Planned (ECMA-402 internationalization). |
+| | [`Temporal`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal) | ❌ Not supported | Planned. |
 
 ## Partial Support Details
 
