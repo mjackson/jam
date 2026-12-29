@@ -1,0 +1,28 @@
+# 6. CLI Reference
+
+This chapter provides a complete reference for the `jam` CLI. For built-in Web Platform and Node.js compatibility APIs available inside workers, see [Appendix A: Supported APIs](./appendix-a-supported-apis.md).
+
+## Usage
+
+```text
+jam <build <worker.ts|worker.js> [-o <out.jam>] | serve [<jam.json|worker.jam|worker.ts|worker.js>] [flags] | --version | --help>
+```
+
+## Commands
+
+| Command | Description | Exit codes |
+| --- | --- | --- |
+| `jam serve [<jam.json\|worker.jam\|worker.ts\|worker.js>] [flags]` | Auto-discover `./jam.json` or load the specified config/`.jam`/`.ts`/`.js` worker (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), route requests by `Host` and `path_prefix`, and serve via a unified `kqueue`/`epoll` event loop with sticky per-tenant worker pooling and CLI overrides (`--host`, `--port`, `--max-workers`, `--max-workers-per-tenant`, `--max-concurrent-requests`, `--max-memory`, `--max-cpu`, `--max-wall-time`, `--idle-timeout`, `--max-connections`). | `0` clean exit, `1` build/startup/runtime error, `2` usage error |
+| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Pre-compile (and bundle if multi-file) a TypeScript or JavaScript worker into a verified, self-contained `.jam` (`JAM1`) artifact for production deployment, checking `package.json` manifests automatically. When `-o` is omitted, writes `<input>.jam`. | `0` success, `1` build/audit/I/O error, `2` usage error |
+| `jam --version` / `jam -v` | Print the installed `jam` version. | `0` |
+| `jam --help` / `jam -h` | Print CLI usage summary. | `0` (also shown with exit code `2` on unknown commands) |
+
+## Environment Notes
+
+- Compiling source files (`jam serve <worker.ts|worker.js>`, `jam build`, or `jam.json` entries pointing to `.ts`/`.js`) invokes `clang` from your `PATH` to compile LLVM IR into an object file.
+- Serving prebuilt `.jam` artifacts (`jam serve <worker.jam>` or `.jam`-only `jam.json`) requires no external toolchain.
+- Internal developer and conformance tools (`tools/wpt`, `tools/bench`, `tools/ts_conformance`) are intentionally separate from the public `jam` CLI; see the [Development Guide](../DEVELOPMENT.md).
+
+---
+
+[← 5. Building & Packaging for Production](./05-building-and-packaging.md) · [Table of Contents](./README.md) · [Appendix A: Supported APIs →](./appendix-a-supported-apis.md)

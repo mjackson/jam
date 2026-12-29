@@ -80,4 +80,4 @@ Whenever Jam compiles source files (via `jam build` or direct `jam serve`), it a
 
 ---
 
-[← 4. Security & Isolation](./04-security-and-isolation.md) · [Table of Contents](./README.md) · [6. Web APIs & CLI Reference →](./06-web-apis-and-cli-reference.md)
+[← 4. Security & Isolation](./04-security-and-isolation.md) · [Table of Contents](./README.md) · [6. CLI Reference →](./06-cli-reference.md)

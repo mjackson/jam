@@ -121,6 +121,8 @@ make ts-transpile   # transpilation tests
 
 ## Benchmarks
 
+See [bench/README.md](bench/README.md) for the latest benchmark summary and [bench/results.json](bench/results.json) for the raw JSON results from the last run.
+
 Built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000` requests, `32` concurrency, `100` workers):
 
 ```sh
@@ -128,11 +130,13 @@ make bench
 make bench BENCH_ARGS="200 8 3"   # quick smoke run
 ```
 
-Head-to-head comparison against Bun (`--compile --aot`) and QuickJS-NG (using `bench/hello.ts`, `bench/compute.ts`, and `bench/qjs_bench.c`). Run `make build bench-build` first:
+Head-to-head comparison against QuickJS-NG and Bun (using `bench/hello.ts`, `bench/compute.ts`, and `bench/qjs_bench.c`). Run `make build bench-build` first:
 
 ```sh
 python3 bench/compare.py
 ```
+
+Running `bench/compare.py` writes raw results to `bench/results.json` (pass `--output <path>` to write elsewhere or `--no-write` to skip saving).
 
 ## Engineering Guardrails & Git Workflow
 
