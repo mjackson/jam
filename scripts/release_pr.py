@@ -40,7 +40,8 @@ def _run(cmd: str, args: list[str]) -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Open or update the release PR (release-pr/main -> main)."
+        description="Open or update the release PR (release-pr/main -> main).",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--preview", action="store_true", help="Print the PR preview without pushing."

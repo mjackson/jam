@@ -315,7 +315,10 @@ def run_check_npm(version_arg: str | None = None) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Release helper for publish.yml.")
+    parser = argparse.ArgumentParser(
+        description="Release helper for publish.yml.",
+        allow_abbrev=False,
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--tag", action="store_true")

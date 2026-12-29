@@ -76,15 +76,16 @@ def _get_token() -> str:
 
 def _read_text_with_limit(response: Any, max_bytes: int, label: str) -> str:
     content_length = response.headers.get("Content-Length")
+    declared: int | None = None
     if content_length:
         try:
-            if int(content_length) > max_bytes:
-                raise ValueError(
-                    f"Response from {label} exceeds maximum allowed size ({max_bytes} bytes)"
-                )
-        except ValueError as exc:
-            if "exceeds maximum allowed size" in str(exc):
-                raise
+            declared = int(content_length)
+        except ValueError:
+            declared = None
+    if declared is not None and declared > max_bytes:
+        raise ValueError(
+            f"Response from {label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )
 
     chunks: list[bytes] = []
     total = 0
@@ -104,6 +105,7 @@ def _fetch_json(
     *,
     headers: dict[str, str],
     label: str,
+    source: str,
     body: dict[str, Any] | None = None,
     allow_not_found: bool = False,
     include_error_body: bool = True,
@@ -120,7 +122,7 @@ def _fetch_json(
             with _OPENER.open(req, timeout=FETCH_TIMEOUT_SEC) as response:
                 if response.status == 204:
                     return None
-                text = _read_text_with_limit(response, MAX_RESPONSE_BYTES, label)
+                text = _read_text_with_limit(response, MAX_RESPONSE_BYTES, source)
                 return json.loads(text)
         except HTTPError as err:
             try:
@@ -129,7 +131,7 @@ def _fetch_json(
                 text = ""
                 if include_error_body:
                     try:
-                        text = _read_text_with_limit(err, MAX_RESPONSE_BYTES, label)
+                        text = _read_text_with_limit(err, MAX_RESPONSE_BYTES, source)
                     except (OSError, http.client.HTTPException):
                         text = ""
                 err_code = err.code
@@ -178,6 +180,7 @@ def _github_request(
             "X-GitHub-Api-Version": "2022-11-28",
         },
         label=f"GitHub API {method} {api_path}",
+        source=f"{method} {api_path}",
         body=body,
         allow_not_found=allow_not_found,
         include_error_body=True,
@@ -238,11 +241,13 @@ def get_release_by_tag(tag: str) -> dict[str, Any] | None:
 
 
 def is_npm_version_published(package_name: str, version: str) -> bool:
+    url = f"{NPM_REGISTRY_BASE}/{quote(package_name, safe='')}"
     data = _fetch_json(
         "GET",
-        f"{NPM_REGISTRY_BASE}/{quote(package_name, safe='')}",
+        url,
         headers={"Accept": "application/vnd.npm.install-v1+json"},
         label=f"Failed to query npm registry for {package_name}",
+        source=url,
         allow_not_found=True,
         include_error_body=False,
     )

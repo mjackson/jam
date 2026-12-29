@@ -176,19 +176,38 @@ def cmd_verify_release_pr(base_sha: str) -> int:
     return 0
 
 
+class _SingleValueAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"duplicate option: {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Manage .changes/ files, version bumps, and release PR checks."
+        description="Manage .changes/ files, version bumps, and release PR checks.",
+        allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("validate", help="Validate pending change files.")
-    sub.add_parser("preview", help="Preview the next version and changelog section.")
-    ver_p = sub.add_parser("version", help="Bump versions, update changelog, and commit.")
+    sub.add_parser("validate", help="Validate pending change files.", allow_abbrev=False)
+    sub.add_parser(
+        "preview", help="Preview the next version and changelog section.", allow_abbrev=False
+    )
+    ver_p = sub.add_parser(
+        "version", help="Bump versions, update changelog, and commit.", allow_abbrev=False
+    )
     ver_p.add_argument("--no-commit", action="store_true", help="Skip git commit.")
     verify_p = sub.add_parser(
-        "verify-release-pr", help="Verify a release PR only modifies version literals."
+        "verify-release-pr",
+        help="Verify a release PR only modifies version literals.",
+        allow_abbrev=False,
     )
-    verify_p.add_argument("--base", required=True, help="Base commit SHA to diff against.")
+    verify_p.add_argument(
+        "--base",
+        required=True,
+        action=_SingleValueAction,
+        help="Base commit SHA to diff against.",
+    )
     return parser
 
 

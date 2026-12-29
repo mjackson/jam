@@ -59,6 +59,16 @@ def _detect_target() -> str:
     return target
 
 
+def _which(executable: str) -> str | None:
+    raw = os.environ.get("PATH", "")
+    sanitized = os.pathsep.join(
+        os.path.abspath(d) for d in raw.split(os.pathsep) if d
+    )
+    if not sanitized:
+        return None
+    return shutil.which(executable, path=sanitized)
+
+
 def _locate_blood(toolchain_version: str) -> str:
     env_blood = os.environ.get("BLOOD")
     if env_blood:
@@ -66,7 +76,7 @@ def _locate_blood(toolchain_version: str) -> str:
             if not Path(env_blood).exists():
                 raise RuntimeError(f"BLOOD binary not found at {env_blood}")
             return os.path.realpath(env_blood)
-        found = shutil.which(env_blood)
+        found = _which(env_blood)
         if not found:
             raise RuntimeError(
                 f'BLOOD="{env_blood}" was not found as an executable in PATH.'
@@ -75,7 +85,7 @@ def _locate_blood(toolchain_version: str) -> str:
 
     home = Path.home()
     candidates = [
-        shutil.which("blood"),
+        _which("blood"),
         str(home / ".blood" / "bin" / "blood"),
         str(home / ".blood" / "toolchains" / f"v{toolchain_version}" / "blood"),
     ]
@@ -118,13 +128,13 @@ def _locate_blood_home(blood_bin: str, toolchain_version: str) -> Path:
 
 
 def _locate_clang_dir(excluded_dir: str) -> str:
-    clang_path = shutil.which("clang")
+    clang_path = _which("clang")
     if not clang_path:
         raise RuntimeError(
             "System clang is required for the relocated `jam build` smoke test."
         )
     real_clang_dir = os.path.realpath(os.path.dirname(clang_path))
-    raw_clang_dir = os.path.dirname(clang_path)
+    raw_clang_dir = os.path.abspath(os.path.dirname(clang_path))
     resolved_excluded = os.path.realpath(excluded_dir)
     # Avoid leaking the Blood toolchain directory into the smoke test PATH.
     if real_clang_dir == resolved_excluded or raw_clang_dir == resolved_excluded:
@@ -368,7 +378,8 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Assemble and smoke-test a relocatable native jam release archive."
+        description="Assemble and smoke-test a relocatable native jam release archive.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--stage",
@@ -376,8 +387,8 @@ def main(argv: list[str]) -> int:
         help="Optional destination path to copy the verified jam binary.",
     )
     args = parser.parse_args(argv)
-    if args.stage is not None and not args.stage:
-        raise RuntimeError("Missing path argument for --stage")
+    if args.stage is not None and (not args.stage or args.stage.startswith("-")):
+        raise RuntimeError("Missing or invalid path argument for --stage")
     stage_path: Path | None = Path(args.stage).resolve() if args.stage else None
 
     version = get_current_version()
@@ -489,21 +500,22 @@ def main(argv: list[str]) -> int:
             Path("packages/runtime/vendor/quickjs-ng/LICENSE").read_bytes(),
         )
 
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-            for rel_file in sorted(files):
-                data = (root / rel_file).read_bytes()
-                info = tarfile.TarInfo(name=f"{name}/{rel_file}")
-                info.size = len(data)
-                info.mode = 0o755 if rel_file == "bin/jam" else 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = "root"
-                info.gname = "root"
-                info.mtime = 0
-                tf.addfile(info, io.BytesIO(data))
+        gz_buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=gz_buf, mode="wb", compresslevel=9, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                for rel_file in sorted(files):
+                    data = (root / rel_file).read_bytes()
+                    info = tarfile.TarInfo(name=f"{name}/{rel_file}")
+                    info.size = len(data)
+                    info.mode = 0o755 if rel_file == "bin/jam" else 0o644
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = "root"
+                    info.gname = "root"
+                    info.mtime = 0
+                    tf.addfile(info, io.BytesIO(data))
         archive = f"{name}.tar.gz"
-        gz_bytes = gzip.compress(tar_buf.getvalue(), compresslevel=9, mtime=0)
+        gz_bytes = gz_buf.getvalue()
         (temp / archive).write_bytes(gz_bytes)
         subprocess.run(
             ["tar", "-xzf", str(temp / archive), "-C", str(test_dir)],

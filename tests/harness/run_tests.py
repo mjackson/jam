@@ -233,7 +233,8 @@ def _run_node_esm(
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Run differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E) app tests."
+        description="Run differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E) app tests.",
+        allow_abbrev=False,
     )
     parser.add_argument("--app", default=None, help="Filter tests to apps matching substring.")
     parser.add_argument(
