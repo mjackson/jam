@@ -114,6 +114,7 @@ int32_t jam_web_crypto_random_uuid(
 uint32_t jam_web_crypto_normalize_alg(const uint8_t *name, size_t name_len);
 uint32_t jam_web_crypto_normalize_hash(const uint8_t *name, size_t name_len);
 uint32_t jam_web_crypto_normalize_curve(const uint8_t *name, size_t name_len);
+uint32_t jam_web_crypto_normalize_okp_curve(const uint8_t *name, size_t name_len);
 uint32_t jam_web_crypto_parse_usage(const uint8_t *name, size_t name_len);
 int32_t jam_web_crypto_validate_usages(
     uint32_t alg_id, uint32_t key_type, uint32_t usages, uint32_t allow_empty);
@@ -155,6 +156,26 @@ int32_t jam_web_crypto_jwk_parse(
     uint64_t *out_len, size_t out_len_cap);
 int32_t jam_web_crypto_jwk_format(
     const uint8_t *packed, size_t packed_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_okp_parse_spki(
+    uint32_t alg_id,
+    const uint8_t *spki, size_t spki_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_okp_encode_spki(
+    uint32_t alg_id,
+    const uint8_t *pub_key, size_t pub_key_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_okp_parse_pkcs8(
+    uint32_t alg_id,
+    const uint8_t *pkcs8, size_t pkcs8_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_crypto_okp_encode_pkcs8(
+    uint32_t alg_id,
+    const uint8_t *priv_key, size_t priv_key_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
 

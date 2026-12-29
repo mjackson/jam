@@ -15,7 +15,7 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | Category | API | Support | Notes |
 | --- | --- | --- | --- |
 | **Web Crypto** | [`crypto`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto) / [`Crypto`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto) | ✅ Supported | `getRandomValues()` and `randomUUID()` (including pure-AOT `mode=aot`). |
-| | [`SubtleCrypto`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto) / [`CryptoKey`](https://developer.mozilla.org/en-US/docs/Web/API/CryptoKey) | 🟡 Partial | All 12 operations for RSA, EC (P-256/P-384/P-521), AES, HMAC, SHA, HKDF, and PBKDF2; OKP curves not yet supported ([details](#subtlecrypto--cryptokey)). |
+| | [`SubtleCrypto`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto) / [`CryptoKey`](https://developer.mozilla.org/en-US/docs/Web/API/CryptoKey) | 🟡 Partial | All 12 operations for RSA, EC (P-256/P-384/P-521), OKP (Ed25519/X25519), AES, HMAC, SHA, HKDF, and PBKDF2 ([details](#subtlecrypto--cryptokey)). |
 | **URL** | [`URL`](https://developer.mozilla.org/en-US/docs/Web/API/URL) | 🟡 Partial | WHATWG parser, setters, `URL.canParse()`, `URL.parse()`, `toJSON()`; full UTS #46 IDNA table not yet supported ([details](#url)). |
 | | [`URLSearchParams`](https://developer.mozilla.org/en-US/docs/Web/API/URLSearchParams) | ✅ Supported | Parsing, mutation, lookup, `size`, iteration, `sort()`, and serialization. |
 | **Encoding** | [`TextEncoder`](https://developer.mozilla.org/en-US/docs/Web/API/TextEncoder) | ✅ Supported | UTF-8 `encode()` and `encodeInto()`. |
@@ -50,10 +50,10 @@ Reference: [`SubtleCrypto` (MDN)](https://developer.mozilla.org/en-US/docs/Web/A
 
 - **Supported:**
   - All 12 `SubtleCrypto` methods: [`digest()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/digest), [`sign()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/sign), [`verify()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/verify), [`encrypt()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/encrypt), [`decrypt()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/decrypt), [`generateKey()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/generateKey), [`importKey()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/importKey), [`exportKey()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/exportKey), [`deriveBits()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveBits), [`deriveKey()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey), [`wrapKey()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/wrapKey), and [`unwrapKey()`](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/unwrapKey).
-  - Algorithms: SHA-1, SHA-256, SHA-384, SHA-512; HMAC; AES-GCM, AES-CBC, AES-CTR, AES-KW; RSA-PSS, RSASSA-PKCS1-v1_5, RSA-OAEP; ECDSA and ECDH (P-256, P-384, P-521); HKDF; and PBKDF2.
+  - Algorithms: SHA-1, SHA-256, SHA-384, SHA-512; HMAC; AES-GCM, AES-CBC, AES-CTR, AES-KW; RSA-PSS, RSASSA-PKCS1-v1_5, RSA-OAEP; ECDSA and ECDH (P-256, P-384, P-521); Ed25519 and X25519; HKDF; and PBKDF2.
   - Key formats: `raw`, `pkcs8`, `spki`, and `jwk`.
 - **Not supported:**
-  - OKP curves (`Ed25519`, `X25519`).
+  - Ed448 and X448 curves.
   - WebCrypto Level 2 modern algorithms (`Argon2`, `ChaCha20-Poly1305`, `AES-OCB`, `SHA-3`, `cSHAKE`, `KMAC`, `ML-KEM`, `ML-DSA`).
   - `structuredClone()` serialization of `CryptoKey`.
 
