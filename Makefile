@@ -9,13 +9,13 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
 
-.PHONY: test test-san test-apps bundle-test-build build bench-build bench bench-box-test check check-c wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
+.PHONY: test test-san test-apps bundle-test-build build bench-build bench bench-box-test scripts-test check check-c wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
-	bash scripts/setup_wpt.sh
+	python3 scripts/setup_wpt.py
 
 wpt-fixtures:
-	bash scripts/setup_wpt.sh
+	python3 scripts/setup_wpt.py
 
 wpt-build: check-c
 	mkdir -p .cache
@@ -64,7 +64,10 @@ test-apps: build bundle-test-build
 	node tests/harness/run-tests.mjs
 
 check-c:
-	bash scripts/check_c.sh
+	python3 scripts/check_c.py
+
+scripts-test:
+	python3 -m unittest scripts/test_check_c.py bench/box/test_benchbox.py
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam
@@ -77,7 +80,7 @@ bench: bench-build
 	./.cache/jam-bench $(BENCH_ARGS)
 
 bench-box-test:
-	bash bench/box/benchbox.test.sh
+	python3 -m unittest bench/box/test_benchbox.py
 	node --test bench/box/http-ab.test.mjs
 
 changes-validate:

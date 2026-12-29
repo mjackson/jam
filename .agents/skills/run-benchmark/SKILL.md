@@ -13,7 +13,7 @@ To explain a performance gap after measuring it, use [profile-performance](../pr
 
 ## Prerequisites
 
-- Install Git, Bash, OpenSSH, `jq`, and the Hetzner `hcloud` CLI locally.
+- Install Git, Python 3, OpenSSH, and the Hetzner `hcloud` CLI locally.
 - Use the dedicated `jam-bench` project read/write token from `~/.config/jam-bench/hcloud-token` (mode `600`) or `HCLOUD_TOKEN`. Never print or commit the token. Override the directory with `JAM_BENCH_BOX_CONFIG_DIR` if needed.
 - The shared `jam-bench` setup must already provide:
   - Registered `id_ed25519` / `id_ed25519.pub` key pair in `~/.config/jam-bench` (matched as `jam-benchbox-<first-12-md5-hex>`).

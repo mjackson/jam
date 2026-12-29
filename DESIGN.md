@@ -94,8 +94,8 @@ jam/
 ├── DESIGN.md                     # System Architecture Design spec (this document)
 ├── ROADMAP.md                    # Step-by-step Milestones and acceptance criteria
 ├── scripts/
-│   ├── check_c.sh                # C allowlist, -Werror, nm -u, clang --analyze
-│   └── setup_wpt.sh              # Sets up Web Platform Tests fixtures and resources
+│   ├── check_c.py                # C allowlist, -Werror, nm -u, clang --analyze
+│   └── setup_wpt.py              # Sets up Web Platform Tests fixtures and resources
 ├── docs/
 │   └── README.md                 # Jam User Guide (book-style chapters)
 ├── packages/
@@ -124,7 +124,7 @@ jam/
 │   │   │   ├── web/              # QuickJS-NG Web Standards & WebCrypto tests (web_native_tests.blood, web_crypto_tests.blood)
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
 │   │   │   └── ipc/              # Backpressured host/worker IPC, worker launcher, scheduler & loop (zygote.blood, host_ipc.blood, worker_scheduler.blood, worker_loop.blood)
-│   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
+│   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.py`)
 │   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .jam, bump arenas, _Static_assert layout locks
 │   │   │   ├── crypto_shim.h/.c  # OpenSSL 3 `libcrypto` WebCrypto adapter
 │   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers

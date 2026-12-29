@@ -15,14 +15,18 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
   - Complex multi-stream state machines, schedulers, or routing tables.
   - Embedding large JavaScript source files as C string literals.
   - Unsafe libc functions (`strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `sscanf`).
-  - Adding new `.c`/`.h` files without updating the explicit allowlist in `scripts/check_c.sh` and justifying why Blood cannot do it directly.
+  - Adding new `.c`/`.h` files without updating the explicit allowlist in `scripts/check_c.py` and justifying why Blood cannot do it directly.
+- **Repository scripting & internal tools policy:**
+  - **Internal developer tools (`tools/*`)** are written in Blood as workspace packages (`tools/wpt`, `tools/bench`, `tools/bundle_test`, `tools/ts_conformance`).
+  - **Repository scripts, CI/release automation, and test/benchmark harnesses** (`scripts/`, `bench/`, `tests/harness/`, `tools/ts_conformance/harness/`) use **stdlib-only Python 3** (remaining `.mjs` scripts are slated for migration; Node is invoked only where JS execution parity is explicitly tested).
+  - **Shell scripts (`.sh`)** are restricted to minimal OS/bootstrap shims (`scripts/blood-cc-macos.sh`, `scripts/blood-ld-macos.sh`, and remote Ubuntu cloud-init/bootstrap payloads under `bench/box/`: `self-destruct.sh`, `build.sh`, `http-prepare.sh`).
 
 ## 2. Mechanical Verification Gates
 
 All changes **MUST** pass every gate before landing:
 
-1. `make check` — runs `make check-c` (`scripts/check_c.sh`) and `blood check` (note `blood lint` runs under `make lint` and `make test`).
-2. `make check-c` (`scripts/check_c.sh`) — enforces:
+1. `make check` — runs `make check-c` (`scripts/check_c.py`) and `blood check` (note `blood lint` runs under `make lint` and `make test`).
+2. `make check-c` (`scripts/check_c.py`) — enforces:
    - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files.
    - Zero forbidden unsafe C APIs.
    - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `packages/runtime/c/*.c` files (with `-isystem packages/runtime/vendor/quickjs-ng`).
@@ -60,7 +64,7 @@ All changes **MUST** pass every gate before landing:
   ```
   Do all editing, building, testing, committing, and pushing from inside `../jam-<topic>` (never modify or delete sibling worktrees belonging to other tasks).
 - **Clean landing via pull request:** `main` is protected by a GitHub ruleset requiring pull requests and the `CI Gate` check (with deletions and force pushes blocked; `v*` release tags are likewise protected from deletion and force-updates). Once local verification gates pass, push the worktree branch (`git push -u origin <topic>`), open a PR targeting `main`, wait for `CI Gate` to pass, merge the PR (squash, rebase, or merge), immediately fast-forward `main` in the main repository directory (`git fetch origin --prune && git pull --ff-only origin main`), and clean up the finished worktree and local branch (`git worktree remove ../jam-<topic>` and `git branch -D <topic>`).
-- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.sh`, `tools/bench` → `.cache/jam-bench`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
+- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.py`, `tools/bench` → `.cache/jam-bench`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
 
 ## 6. Release Notes (`.changes/`)
 
