@@ -9,7 +9,7 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
 
-.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
+.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c check-size wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -84,6 +84,9 @@ changes-preview:
 
 package: check-c
 	BLOOD="$(BLOOD)" python3 scripts/package.py
+
+check-size:
+	python3 scripts/check_binary_size.py
 
 clean:
 	rm -f ./jam .cache/jam-wpt .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance

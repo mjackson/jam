@@ -1714,3 +1714,260 @@ test "response writer keeps a pending socket through a sweep and revives reads a
         JamRuntimeApi.fd_close(pair[1])
     }
 }
+
+priv fn hs_test_ka_exchange(
+    mut hs: HostServer,
+    mut tokens: [u64],
+    mut events: [u32],
+    client_fd: i32,
+    path: str,
+    expect_suffix: str,
+    deadline: u64,
+) needs { JamRuntimeApi } {
+    let req = "GET $path HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+    let rb: [u8] = req
+    assert ipc_write_all_until(client_fd, rb, deadline) == 0
+    let acc: Vec<u8> = []
+    while JamRuntimeApi.now_ns() < deadline {
+        assert hs_step(mut hs, mut tokens, mut events, 50)
+        let _ = drain_fd_nonblock(client_fd, mut acc)
+        let txt = std.text.from_utf8(acc) ?? ""
+        if txt.ends_with(expect_suffix) {
+            assert txt.starts_with("HTTP/1.1 200 OK\r\n")
+            return
+        }
+    }
+    assert false
+}
+
+priv fn hs_test_compile_artifact(prefix: str, js_src: str) -> (Vec<u8>, str) needs { JamRuntimeApi, QjsRuntime } {
+    let out_path = get_unique_temp_path(prefix, "jam")
+    let vfs = jam_compiler.vfs_new()
+    jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
+    let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+        jam_compiler.BundleError { .. } => {
+            assert false
+            return ([], out_path)
+        },
+    }
+    let ll_bytes: [u8] = ll
+    let pbytes: [u8] = out_path
+    let sz: [u64; 1] = [0]
+    assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+    let art = read_and_verify_artifact_bytes(pbytes) ?? {
+        worker_unlink(pbytes)
+        assert false
+        return ([], out_path)
+    }
+    (move art, out_path)
+}
+
+test "steady-state keep-alive fast path incurs zero ev_ctl, zero spawns, zero spills, and uses SHM on Linux" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        let out_path = get_unique_temp_path("test_ka_fastpath", "jam")
+        let pbytes: [u8] = out_path
+        let ts_src = "export default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response('{\"ok\":true,\"url\":\"' + req.url + '\"}');\n  }\n};\n"
+        let built = try { compile_worker_source("/index.ts", ts_src, out_path, false)? } catch {
+            BuildError { .. } => { assert false; return },
+        }
+        assert built.mode == "aot"
+        let art = read_and_verify_artifact_bytes(pbytes) ?? {
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        assert jam_compiler.inspect_jam_artifact(art).pure_aot
+        let arts: Vec<Vec<u8>> = []
+        arts.push(move art)
+
+        let cfg = config_for_single_worker("a.jam")
+        cfg.max_workers = 4
+        cfg.max_workers_per_tenant = 4
+        cfg.workers[0].max_workers_per_tenant = 4
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { worker_unlink(pbytes); assert false; return }
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+
+        let hs = hs_new_common(-1, true, zygote, cfg, router, arts, 0) ?? {
+            zygote_stop(mut zygote)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        let p0: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut p0) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p0[1]) == 0
+        let now0 = JamRuntimeApi.now_ns()
+        let deadline = now0 + 10000000000u64
+        assert hs_alloc_client(mut hs, p0[0], now0)
+
+        // Warm up worker 0 and let the background spare worker finish booting before measuring steady state.
+        hs_test_ka_exchange(mut hs, mut tokens, mut events, p0[1], "/warm", "{\"ok\":true,\"url\":\"/warm\"}", deadline)
+        while hs.pool.spare != .Ready && JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.pool.spare == .Ready
+
+        let before = hs.stats.clone()
+        let served_before = hs.served
+        for i in 0..20 {
+            let path = "/ka-$i"
+            hs_test_ka_exchange(mut hs, mut tokens, mut events, p0[1], path, "{\"ok\":true,\"url\":\"$path\"}", deadline)
+        }
+        assert hs.served - served_before == 20u32
+        assert hs.stats.worker_spawns - before.worker_spawns == 0u64
+        assert hs.stats.worker_reuses - before.worker_reuses == 20u64
+        assert hs.stats.ev_ctl_calls - before.ev_ctl_calls == 0u64
+        assert hs.stats.tx_spills - before.tx_spills == 0u64
+        if hs.shm_done_efd >= 0 {
+            assert hs.stats.shm_dispatches - before.shm_dispatches == 20u64
+            assert hs.stats.shm_completions - before.shm_completions == 20u64
+            assert hs.stats.shm_worker_fallbacks - before.shm_worker_fallbacks == 0u64
+            assert hs.stats.af_unix_dispatches - before.af_unix_dispatches == 0u64
+        } else {
+            assert hs.stats.af_unix_dispatches - before.af_unix_dispatches == 20u64
+            assert hs.stats.shm_dispatches - before.shm_dispatches == 0u64
+            assert hs.stats.shm_completions - before.shm_completions == 0u64
+        }
+
+        hs_shutdown(mut hs)
+        JamRuntimeApi.fd_close(p0[1])
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "queued waiter dispatch uses SHM fast path and worker fallback recovers cleanly to SHM" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let js_src = "export default {\n  fetch(req) {\n    if (req.url === '/log') {\n      console.log('fb');\n      return new Response('logged');\n    }\n    return new Response('ok:' + req.url);\n  }\n};\n"
+        let (art, out_path) = hs_test_compile_artifact("test_shm_waiter_fb", js_src)
+        let pbytes: [u8] = out_path
+        let arts: Vec<Vec<u8>> = []
+        arts.push(move art)
+
+        let cfg = config_for_single_worker("a.jam")
+        cfg.max_workers = 1
+        cfg.max_workers_per_tenant = 1
+        cfg.workers[0].max_workers_per_tenant = 1
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { worker_unlink(pbytes); assert false; return }
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+
+        let hs = hs_new_common(-1, true, zygote, cfg, router, arts, 0) ?? {
+            zygote_stop(mut zygote)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        let p0: [i32; 2] = [-1, -1]
+        let p1: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut p0) == 0
+        assert JamRuntimeApi.socketpair(mut p1) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p0[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p1[1]) == 0
+        let now0 = JamRuntimeApi.now_ns()
+        let deadline = now0 + 10000000000u64
+        assert hs_alloc_client(mut hs, p0[0], now0)
+        assert hs_alloc_client(mut hs, p1[0], now0)
+
+        // Warm worker 0 so it is Ready before measuring waiter SHM dispatch and fallback recovery.
+        hs_test_ka_exchange(mut hs, mut tokens, mut events, p0[1], "/warm", "ok:/warm", deadline)
+
+        let b1 = hs.stats.clone()
+        let now1 = JamRuntimeApi.now_ns()
+        // Submit client 0 and client 1 synchronously so client 1 deterministically enters the waiter queue.
+        let req0: [u8] = "GET /fast-a HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        let req1: [u8] = "GET /fast-b HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert http_conn_sm_on_bytes(mut hs.clients[0].sm, req0.len())
+        assert http_conn_sm_on_bytes(mut hs.clients[1].sm, req1.len())
+        hs_try_handle_client_buf(mut hs, 0, req0, false, now1)
+        hs_try_handle_client_buf(mut hs, 1, req1, false, now1)
+        assert hs.pool.total_waiters == 1u32
+        hs_flush_dirty_workers(mut hs, now1)
+
+        let acc0: Vec<u8> = []
+        let acc1: Vec<u8> = []
+        while JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+            let _ = drain_fd_nonblock(p0[1], mut acc0)
+            let _ = drain_fd_nonblock(p1[1], mut acc1)
+            let t0 = std.text.from_utf8(acc0) ?? ""
+            let t1 = std.text.from_utf8(acc1) ?? ""
+            if t0.ends_with("ok:/fast-a") && t1.ends_with("ok:/fast-b") {
+                break
+            }
+        }
+        assert (std.text.from_utf8(acc0) ?? "").ends_with("ok:/fast-a")
+        assert (std.text.from_utf8(acc1) ?? "").ends_with("ok:/fast-b")
+        assert hs.pool.total_waiters == 0u32
+        assert hs.stats.worker_spawns - b1.worker_spawns == 0u64
+        assert hs.stats.worker_reuses - b1.worker_reuses == 2u64
+        assert hs.stats.ev_ctl_calls - b1.ev_ctl_calls == 0u64
+        assert hs.stats.tx_spills - b1.tx_spills == 0u64
+        if hs.shm_done_efd >= 0 {
+            assert hs.stats.shm_dispatches - b1.shm_dispatches == 2u64
+            assert hs.stats.shm_completions - b1.shm_completions == 2u64
+            assert hs.stats.shm_worker_fallbacks - b1.shm_worker_fallbacks == 0u64
+            assert hs.stats.af_unix_dispatches - b1.af_unix_dispatches == 0u64
+        } else {
+            assert hs.stats.af_unix_dispatches - b1.af_unix_dispatches == 2u64
+            assert hs.stats.shm_dispatches - b1.shm_dispatches == 0u64
+        }
+
+        // Verify /log forces AF_UNIX worker fallback on Linux and the immediately following /fast returns to SHM.
+        let b2 = hs.stats.clone()
+        hs_test_ka_exchange(mut hs, mut tokens, mut events, p0[1], "/log", "logged", deadline)
+        hs_test_ka_exchange(mut hs, mut tokens, mut events, p0[1], "/fast-after-log", "ok:/fast-after-log", deadline)
+        assert hs.stats.worker_spawns - b2.worker_spawns == 0u64
+        assert hs.stats.worker_reuses - b2.worker_reuses == 2u64
+        assert hs.stats.ev_ctl_calls - b2.ev_ctl_calls == 0u64
+        assert hs.stats.tx_spills - b2.tx_spills == 0u64
+        if hs.shm_done_efd >= 0 {
+            assert hs.stats.shm_dispatches - b2.shm_dispatches == 2u64
+            assert hs.stats.shm_worker_fallbacks - b2.shm_worker_fallbacks == 1u64
+            assert hs.stats.shm_completions - b2.shm_completions == 1u64
+            assert hs.stats.af_unix_dispatches - b2.af_unix_dispatches == 0u64
+        } else {
+            assert hs.stats.af_unix_dispatches - b2.af_unix_dispatches == 2u64
+            assert hs.stats.shm_dispatches - b2.shm_dispatches == 0u64
+        }
+
+        hs_shutdown(mut hs)
+        JamRuntimeApi.fd_close(p0[1])
+        JamRuntimeApi.fd_close(p1[1])
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "hs_refresh_date caches RFC 7231 date header across synthetic 250ms windows" {
+    provide { JamRuntimeApi } {
+        let hs = upload_host() ?? { assert false; return }
+        hs.cached_date_hdr.clear()
+        hs.last_date_mono_ns = 0u64
+        let b = hs.stats.date_refreshes
+        hs_refresh_date(mut hs, 1000000000u64)
+        assert hs.stats.date_refreshes - b == 1u64
+        assert (std.text.from_utf8(hs.cached_date_hdr) ?? "").starts_with("Date: ")
+        for i in 0..20u64 {
+            hs_refresh_date(mut hs, 1000000000u64 + i * 10000000u64)
+        }
+        assert hs.stats.date_refreshes - b == 1u64
+        hs_refresh_date(mut hs, 1250000000u64)
+        assert hs.stats.date_refreshes - b == 2u64
+        // Backward monotonic jump must refresh safely instead of underflowing.
+        hs_refresh_date(mut hs, 1249999999u64)
+        assert hs.stats.date_refreshes - b == 3u64
+        hs_shutdown(mut hs)
+    }
+}
