@@ -110,7 +110,7 @@ make wpt-report                    # print a Markdown coverage summary
 
 ### Upstream TypeScript 7.1.2 Conformance
 
-Requires Node.js and Go. Running these targets caches a bare clone of `microsoft/TypeScript` (`v7.1.2`) and compiled reference binaries under `.cache/`.
+Requires Python 3, Go, and Node.js (for JS runtime execution parity in `ts-transpile`). Running these targets caches a bare clone of `microsoft/TypeScript` (`v7.1.2`) and compiled reference binaries under `.cache/`.
 
 ```sh
 make ts-upstream    # runs ts-scanner, ts-corpus, and ts-transpile

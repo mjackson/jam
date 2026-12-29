@@ -18,7 +18,7 @@ This repository is a **Blood-first** runtime. Memory safety is a first-class inv
   - Adding new `.c`/`.h` files without updating the explicit allowlist in `scripts/check_c.py` and justifying why Blood cannot do it directly.
 - **Repository scripting & internal tools policy:**
   - **Internal developer tools (`tools/*`)** are written in Blood as workspace packages (`tools/wpt`, `tools/bench`, `tools/bundle_test`, `tools/ts_conformance`).
-  - **Repository scripts, CI/release automation, and test/benchmark harnesses** (`scripts/`, `bench/`, `tests/harness/`, `tools/ts_conformance/harness/`) use **stdlib-only Python 3** (remaining `.mjs` scripts are slated for migration; Node is invoked only where JS execution parity is explicitly tested).
+  - **Repository scripts, CI/release automation, and test/benchmark harnesses** (`scripts/`, `bench/`, `tests/harness/`, `tools/ts_conformance/harness/`) use **stdlib-only Python 3** (Node is invoked only where JS execution parity is explicitly tested; `npm/bin/*.mjs` are the published npm package wrappers).
   - **Shell scripts (`.sh`)** are restricted to minimal OS/bootstrap shims (`scripts/blood-cc-macos.sh`, `scripts/blood-ld-macos.sh`, and remote Ubuntu cloud-init/bootstrap payloads under `bench/box/`: `self-destruct.sh`, `build.sh`, `http-prepare.sh`).
 
 ## 2. Mechanical Verification Gates

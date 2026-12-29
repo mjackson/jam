@@ -9,7 +9,7 @@ This root `tests/` directory hosts Jam's integration and real-world npm compatib
   - `@jam-test/diamond-a` — depends on `ms@2.0.0`.
   - `@jam-test/diamond-b` — depends on `ms@2.1.3`.
 - `tests/apps/` — Realistic Worker apps covering ESM semantics, CJS interop, pnpm diamond isolation, and popular npm packages (`zod`, `jose`, `preact`, `lodash`, `qs`, `cookie`, `ms`, `marked`, `yaml`, `nanoid`, `date-fns`, `superjson`, `ulid`, `hono`).
-- `tests/harness/run-tests.mjs` — Zero-dependency Node.js runner executing:
+- `tests/harness/run_tests.py` — Stdlib-only Python 3 runner (invoking Node.js only for Layer 2 ESM execution parity) executing:
   - **Layer 2 (Differential Bundler Verification):** Runs the internal `tools/bundle_test` binary (`.cache/jam-bundle-test <entry> --root . --out <out.mjs>`) and verifies the bundled ESM produces identical responses to Node running the unbundled source (and contains no `globalThis.__jam_entry`).
   - **Layer 3 (Full Jam Runtime + Security E2E):** Runs `jam build <entry> -o <out.jam>`, verifies `jam inspect <out.jam> --json`, serves via `jam serve`, asserts HTTP responses match Node, and runs negative security build checks.
 
