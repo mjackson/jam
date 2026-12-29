@@ -1,165 +1,56 @@
-#!/usr/bin/env bash
-# Adapted from jam-qjs/benchmarks/box/benchbox (originally jam-jsc/bench/box/benchbox).
-# Reuse the dedicated jam-bench project's session image, key and firewall.
-# Never bake, prune or reap another session.
-set -euo pipefail
-umask 077
-dir=$(cd -- "$(dirname -- "$0")" && pwd)
-root=$(git -C "$dir" rev-parse --show-toplevel)
-config=${JAM_BENCH_BOX_CONFIG_DIR:-$HOME/.config/jam-bench}
-key="$config/id_ed25519"
-cache="$root/.cache/bench"
-state="$cache/box.json"
-hosts="$cache/known_hosts"
-label=managed-by=jam-blood-benchbox
-type=${JAM_BENCH_BOX_TYPE:-ccx33}
-location=${JAM_BENCH_BOX_LOCATION:-hil}
-ttl=${JAM_BENCH_BOX_TTL_HOURS:-2}
+#!/usr/bin/env python3
+"""Manage isolated Hetzner Cloud Linux benchmark boxes for Jam.
 
-die() { echo "benchbox: $*" >&2; exit 1; }
-usage() {
-  echo 'benchbox list | create | status | sync [ref] | build <name> | prepare | bench <result> <build> [reqs] [concurrency] [density] | http-ab <base> <candidate> [flags...] | http-pull <result> | exec <command> [args...] | pull <filename> | destroy'
-}
+Adapted from jam-qjs/benchmarks/box/benchbox (originally jam-jsc/bench/box/benchbox).
+Reuse the dedicated jam-bench project's session image, key and firewall.
+Never bake, prune or reap another session.
+"""
 
-sha256_check() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@"
-  else
-    shasum -a 256 "$@"
-  fi
-}
+from __future__ import annotations
 
-render() {
-  [[ $ttl =~ ^[1-8]$ ]] || die "TTL must be 1 to 8 whole hours"
-  local data script
-  script=$(base64 < "$dir/self-destruct.sh" | tr -d '\n')
-  data=$(cat "$dir/cloud-init-session.yaml")
-  data=${data//@@SELF_DESTRUCT_B64@@/$script}
-  printf '%s\n' "${data//@@DEADLINE_EPOCH@@/$(( $(date +%s) + ttl * 3600 ))}"
-}
+import base64
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, NoReturn
 
-case ${1:-} in
-  ''|help|--help) usage; exit ;;
-  render) render; exit ;;
-esac
-if [ -z "${HCLOUD_TOKEN:-}" ]; then
-  [ -s "$config/hcloud-token" ] || die "missing jam-bench project token"
-  HCLOUD_TOKEN=$(tr -d '[:space:]' < "$config/hcloud-token")
-fi
-[ -n "$HCLOUD_TOKEN" ] || die "empty token"
-# Do not pass cloud credentials to local git/ssh or their remote children.
-export -n HCLOUD_TOKEN
-cloud() { HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud "$@"; }
-mkdir -p "$cache"
+LABEL = "managed-by=jam-blood-benchbox"
+MANAGED_BY = "jam-blood-benchbox"
+USAGE = (
+    "benchbox list | create | status | sync [ref] | build <name> | prepare | "
+    "bench <result> <build> [reqs] [concurrency] [density] | "
+    "http-ab <base> <candidate> [flags...] | http-pull <result> | "
+    "exec <command> [args...] | pull <filename> | destroy"
+)
 
-list() {
-  cloud server list -l "$label" -o json |
-    jq -r '.[] | [.id,.name,.status,.server_type.name,.created,.labels["ttl-hours"]] | @tsv'
-}
+NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+FILENAME_RE = re.compile(r"^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$")
+ID_RE = re.compile(r"^[0-9]+$")
+SESSION_NAME_RE = re.compile(r"^jam-blood-[a-f0-9]+$")
+IP_RE = re.compile(r"^[0-9.]+$")
+TYPE_RE = re.compile(r"^ccx[0-9]+$")
+TTL_RE = re.compile(r"^[1-8]$")
 
-# Recheck ID, session-specific label and address before using persisted state.
-lookup() {
-  [ -s "$state" ] || die "no recorded session"
-  id=$(jq -er .id "$state")
-  name=$(jq -er .name "$state")
-  ip=$(jq -er .ip "$state")
-  [[ $id =~ ^[0-9]+$ && $name =~ ^jam-blood-[a-f0-9]+$ && $ip =~ ^[0-9.]+$ ]] || die "invalid state"
-  local current
-  current=$(cloud server list -o json)
-  if [ "${1:-}" = destroy ] && gone "$current"; then
-    echo "Session $name ($id) is already gone"
-    rm -f "$state" "$hosts"
-    exit 0
-  fi
-  jq -e --arg name "$name" --arg ip "$ip" --arg id "$id" \
-    'any(.[]; (.id|tostring)==$id and .name==$name and .public_net.ipv4.ip==$ip and .labels.session==$name and .labels["managed-by"]=="jam-blood-benchbox")' \
-    <<< "$current" >/dev/null || die "session identity mismatch or expired. Check benchbox list"
-}
+HTTP_FILES = (
+    "README.md",
+    "metadata.json",
+    "raw.jsonl",
+    "summary.csv",
+    "report.md",
+)
 
-gone() {
-  jq -e --arg id "$id" 'type=="array" and all(.[]; (.id|tostring)!=$id)' <<<"$1" >/dev/null
-}
-
-ssh_args=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10
-  -o ServerAliveInterval=30 -o ServerAliveCountMax=8 -o UserKnownHostsFile="$hosts"
-  -o ForwardAgent=no)
-remote() {
-  ssh "${ssh_args[@]}" -o StrictHostKeyChecking=yes "root@$ip" "$@"
-}
-# Only the timer and provisioning steps run as root. The workload never needs
-# the cloud token, privileged home directory, or access to the local SSH agent.
-run() {
-  local args
-  [ $# -gt 0 ] || die "missing command"
-  printf -v args ' %q' "$@"
-  remote "cd /home/jamrun && exec runuser -u jamrun -- env -i HOME=/home/jamrun PATH=/home/jamrun/.blood/bin:/home/jamrun/bin:/usr/local/bin:/usr/bin:/bin $args"
-}
-
-cleanup_create() {
-  rm -f "$user_data"
-  local found
-  found=$(cloud server list -l "$label,session=$name" -o json |
-    jq -er --arg name "$name" '[.[] | select(.name==$name)] | if length==1 then .[0].id else empty end') ||
-    { echo "Check $name with benchbox list" >&2; return; }
-  cloud server delete "$found" >/dev/null || echo "Check $name ($found) with benchbox list" >&2
-}
-
-create() {
-  [ ! -e "$state" ] || die "session already recorded"
-  mkdir "$cache/creating" || die "creation already in progress"
-  trap 'rmdir "$cache/creating"' EXIT
-  [[ $type =~ ^ccx[0-9]+$ ]] || die "use a dedicated x86 ccx server"
-  local image fingerprint ssh_key deadline
-  id=""
-  image=$(cloud image list -t snapshot -o json -l 'managed-by=jam-benchbox,role=image,arch=x86' |
-    jq -er 'map(select(.status=="available")) | max_by(.created) | .id // empty')
-  [ -s "$key" ] && [ -s "$key.pub" ] || die "missing dedicated jam-bench SSH key"
-  fingerprint=$(ssh-keygen -E md5 -lf "$key.pub" | awk '{print $2}' | sed 's/^MD5://;s/://g' | cut -c1-12)
-  ssh_key="jam-benchbox-$fingerprint"
-  cloud ssh-key describe "$ssh_key" >/dev/null
-  cloud firewall describe jam-benchbox >/dev/null
-  name=jam-blood-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
-  user_data=$(mktemp)
-  trap 'rm -f "$user_data"; rmdir "$cache/creating"' EXIT
-  render >"$user_data"
-  # The server name alone is reusable. On partial creation, delete only
-  # the server carrying the label generated for this exact request.
-  trap 'rmdir "$cache/creating"; cleanup_create' EXIT
-  trap 'exit 130' INT TERM HUP
-  echo "Creating $name ($type, $location, image $image, ${ttl}h expiry)" >&2
-  cloud server create --name "$name" --type "$type" --image "$image" --location "$location" \
-    --ssh-key "$ssh_key" --firewall jam-benchbox --label "$label" --label "session=$name" \
-    --label "ttl-hours=$ttl" --user-data-from-file "$user_data" >/dev/null
-  id=$(cloud server describe "$name" -o json | jq -er .id)
-  ip=$(cloud server describe "$id" -o json | jq -er .public_net.ipv4.ip)
-  : >"$hosts"
-  deadline=$((SECONDS+360))
-  until ssh "${ssh_args[@]}" -o StrictHostKeyChecking=accept-new "root@$ip" true 2>/dev/null; do
-    (( SECONDS < deadline )) || die "SSH did not become ready"
-    sleep 4
-  done
-  remote "timeout 240 cloud-init status --wait >/dev/null || true
-    test -s /var/lib/jam-bench/deadline && systemctl is-active --quiet jam-bench-self-destruct.timer &&
-    test \"\$(curl -fsS --max-time 10 http://169.254.169.254/hetzner/v1/metadata/instance-id)\" = '$id'"
-  printf '%s' "$HCLOUD_TOKEN" | remote 'umask 077 && cat > /root/.hcloud-token && chmod 600 /root/.hcloud-token'
-  remote 'set -e
-    useradd --create-home --shell /bin/bash jamrun
-    install -d -o jamrun -g jamrun /home/jamrun/{bins,results,bin,.blood,.blood/bin}
-    command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v nm >/dev/null && command -v python3 >/dev/null
-    test -f /usr/include/openssl/evp.h
-    test -s /root/.hcloud-token
-    ! runuser -u jamrun -- test -r /root/.hcloud-token'
-  jq -n --arg id "$id" --arg name "$name" --arg ip "$ip" --arg image "$image" \
-    --arg type "$type" --arg location "$location" --argjson ttl "$ttl" \
-    '{id:$id,name:$name,ip:$ip,image:$image,type:$type,location:$location,ttl_hours:$ttl}' >"$state.tmp"
-  mv "$state.tmp" "$state"
-  trap - EXIT INT TERM HUP
-  rmdir "$cache/creating"
-  rm -f "$user_data"
-  echo "Ready: $name ($id). Delete with bench/box/benchbox destroy" >&2
-}
-
-prepare_oha='
+PREPARE_OHA_SCRIPT = """
   bash src/bench/box/http-prepare.sh --install-only
   uname -smr
   lscpu -p=cpu,core
@@ -167,74 +58,15 @@ prepare_oha='
   ld.lld --version | head -n 1
   python3 --version
   node -v
-  oha --version'
+  oha --version
+"""
 
-pull_http() (
-  local result=$1 tmp file
-  mkdir -p "$cache/results"
-  [ ! -e "$cache/results/$result" ] || die "local result already exists: $result"
-  tmp=$(mktemp -d "$cache/results/.http.XXXXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
-  for file in README.md metadata.json raw.jsonl summary.csv report.md checksums.txt; do
-    # Retry a dropped read before the caller's EXIT trap deletes the box.
-    if ! run cat "results/$result/$file" >"$tmp/$file"; then
-      echo "Retrying $result/$file" >&2
-      run cat "results/$result/$file" >"$tmp/$file" || return 1
-    fi
-  done
-  (cd "$tmp"; sha256_check README.md metadata.json raw.jsonl summary.csv report.md | cmp - checksums.txt) || return 1
-  mv "$tmp" "$cache/results/$result"
-  echo "Saved $cache/results/$result"
+SYNC_REMOTE_SCRIPT = (
+    "rm -rf incoming; mkdir incoming; tar -x --touch -C incoming; "
+    'rm -rf src; mv incoming src; echo "$1" > revision'
 )
 
-case $1 in
-  list) list ;;
-  create) create ;;
-  status) lookup; jq 'del(.ip)' "$state"; remote 'systemctl is-active jam-bench-self-destruct.timer; cat /var/lib/jam-bench/deadline' ;;
-  destroy)
-    [ $# -eq 1 ] || die "destroy takes no arguments"
-    [ -e "$state" ] || { list; exit; }
-    lookup destroy
-    cloud server delete "$id"
-    for _ in {1..30}; do
-      servers=$(cloud server list -o json)
-      if gone "$servers"; then
-        echo "Confirmed deletion of $name ($id)"
-        rm -f "$state" "$hosts"
-        exit 0
-      fi
-      sleep 2
-    done
-    die "could not confirm deletion of $name ($id)" ;;
-  sync)
-    ref=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
-    lookup
-    paths=(workspace.blood Makefile packages scripts)
-    for opt in package.lock tools bench examples; do
-      if git -C "$root" cat-file -e "$ref:$opt" 2>/dev/null; then
-        paths+=("$opt")
-      fi
-    done
-    git -C "$root" archive "$ref" "${paths[@]}" |
-      run flock -n session.lock bash -ec 'rm -rf incoming; mkdir incoming; tar -x --touch -C incoming; rm -rf src; mv incoming src; echo "$1" > revision' bash "$ref"
-    echo "Synced $ref" ;;
-  build)
-    [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply a binary name"
-    lookup
-    run flock -n session.lock bash -s -- "$2" <"$dir/build.sh" ;;
-  prepare)
-    lookup
-    run flock -n session.lock bash -ec "$prepare_oha" ;;
-  bench)
-    result=${2:-}
-    build=${3:-}
-    [[ $result =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply a result name"
-    [[ $build =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply a build name"
-    [ ! -e "$cache/results/$result.txt" ] || die "local result already exists: $result.txt"
-    shift 3
-    lookup
-    run env JAM_SERVER_CPUS="${JAM_SERVER_CPUS:-}" \
-      flock -n session.lock bash -ec '
+BENCH_REMOTE_SCRIPT = """
         ulimit -Sn "$(ulimit -Hn)"
         result=$1; build=$2; shift 2
         test -x "bins/${build}-bench" || { echo "build ${build} with jam-bench first" >&2; exit 1; }
@@ -256,39 +88,733 @@ case $1 in
           fi
         } > "$out"
         cat "$out"
-      ' bash "$result" "$build" "$@"
-    mkdir -p "$cache/results"
-    run cat "results/$result.txt" > "$cache/results/$result.txt.part"
-    mv "$cache/results/$result.txt.part" "$cache/results/$result.txt"
-    echo "Saved $cache/results/$result.txt" ;;
-  http-ab)
-    [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ && ${3:-} =~ ^[a-zA-Z0-9_-]+$ && $2 != "$3" ]] ||
-      die "supply two distinct build names"
-    result=${JAM_HTTP_RESULT:-http-$(date -u +%Y%m%dT%H%M%SZ)}
-    [[ $result =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid HTTP result name"
-    [ ! -e "$cache/results/$result" ] || die "local result already exists: $result"
-    lookup
-    shift
-    echo "HTTP result: $result (recover with benchbox http-pull $result)" >&2
-    run env JAM_SERVER_CPUS="${JAM_SERVER_CPUS:-}" JAM_CLIENT_CPUS="${JAM_CLIENT_CPUS:-}" \
-      flock -n session.lock bash -ec '
+      """
+
+HTTP_AB_REMOTE_SCRIPT = """
         ulimit -Sn "$(ulimit -Hn)"
         test -x "bins/$2" && test -x "bins/$3" || { echo "build both binaries first" >&2; exit 1; }
         test ! -e "results/$1" || { echo "result already exists" >&2; exit 1; }
         exec bash src/bench/box/http-prepare.sh "$@"
-      ' bash "$result" "$@"
-    pull_http "$result" ;;
-  http-pull)
-    [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply an HTTP result name"
-    lookup
-    pull_http "$2" ;;
-  exec) shift; lookup; run "$@" ;;
-  pull)
-    [[ ${2:-} =~ ^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$ ]] || die "supply a results filename"
-    lookup
-    mkdir -p "$cache/results"
-    run cat "results/$2" > "$cache/results/$2.part"
-    mv "$cache/results/$2.part" "$cache/results/$2"
-    echo "Saved $cache/results/$2" ;;
-  *) usage >&2; exit 2 ;;
-esac
+      """
+
+
+def die(message: str) -> NoReturn:
+    print(f"benchbox: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+class Benchbox:
+    def __init__(self, script_dir: Path) -> None:
+        self.dir = script_dir
+        self.root = Path(
+            subprocess.check_output(
+                ["git", "-C", str(self.dir), "rev-parse", "--show-toplevel"],
+                text=True,
+            ).strip()
+        )
+        home = Path(os.environ.get("HOME", str(Path.home())))
+        self.config = Path(
+            os.environ.get("JAM_BENCH_BOX_CONFIG_DIR", str(home / ".config" / "jam-bench"))
+        )
+        self.key = self.config / "id_ed25519"
+        self.cache = self.root / ".cache" / "bench"
+        self.state = self.cache / "box.json"
+        self.hosts = self.cache / "known_hosts"
+        self.server_type = os.environ.get("JAM_BENCH_BOX_TYPE", "ccx33")
+        self.location = os.environ.get("JAM_BENCH_BOX_LOCATION", "hil")
+        self.ttl = os.environ.get("JAM_BENCH_BOX_TTL_HOURS", "2")
+        self._token: str | None = None
+
+    def load_token(self) -> None:
+        # Remove HCLOUD_TOKEN from os.environ immediately so it can never leak
+        # to git, ssh, or any remote child process.
+        token = os.environ.pop("HCLOUD_TOKEN", "")
+        if not token:
+            token_path = self.config / "hcloud-token"
+            if not token_path.is_file() or token_path.stat().st_size == 0:
+                die("missing jam-bench project token")
+            token = re.sub(r"\s+", "", token_path.read_text(encoding="utf-8"))
+        if not token:
+            die("empty token")
+        self._token = token
+        self.cache.mkdir(parents=True, exist_ok=True)
+
+    def _cloud_env(self) -> dict[str, str]:
+        if not self._token:
+            die("empty token")
+        env = dict(os.environ)
+        env["HCLOUD_TOKEN"] = self._token
+        return env
+
+    def cloud(
+        self, *args: str, capture: bool = False, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["hcloud", *args],
+            env=self._cloud_env(),
+            capture_output=capture,
+            text=True,
+            check=check,
+        )
+
+    def cloud_json(self, *args: str) -> Any:
+        proc = self.cloud(*args, capture=True, check=True)
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            die(f"invalid JSON from hcloud {' '.join(args)}: {exc}")
+
+    def ssh_args(self, strict_host_key: str = "yes") -> list[str]:
+        return [
+            "-i",
+            str(self.key),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=8",
+            "-o",
+            f"UserKnownHostsFile={self.hosts}",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            f"StrictHostKeyChecking={strict_host_key}",
+        ]
+
+    def remote_cmd(self, ip: str, command: str, strict_host_key: str = "yes") -> list[str]:
+        return ["ssh", *self.ssh_args(strict_host_key), f"root@{ip}", command]
+
+    def remote(
+        self,
+        ip: str,
+        command: str,
+        *,
+        input_bytes: bytes | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        capture_stderr: bool = False,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        kwargs: dict[str, Any] = {"check": check}
+        if input_bytes is not None:
+            kwargs["input"] = input_bytes
+        elif stdin is not None:
+            kwargs["stdin"] = stdin
+        if stdout is not None:
+            kwargs["stdout"] = stdout
+        if capture_stderr:
+            kwargs["stderr"] = subprocess.PIPE
+        return subprocess.run(self.remote_cmd(ip, command), **kwargs)
+
+    def _run_remote_command_str(self, args: tuple[str, ...]) -> str:
+        if not args:
+            die("missing command")
+        quoted = " ".join(shlex.quote(a) for a in args)
+        return (
+            "cd /home/jamrun && exec runuser -u jamrun -- env -i "
+            "HOME=/home/jamrun "
+            "PATH=/home/jamrun/.blood/bin:/home/jamrun/bin:/usr/local/bin:/usr/bin:/bin "
+            f"{quoted}"
+        )
+
+    def run_as_jamrun(
+        self,
+        ip: str,
+        *args: str,
+        stdin: Any = None,
+        stdout: Any = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        return self.remote(
+            ip,
+            self._run_remote_command_str(args),
+            stdin=stdin,
+            stdout=stdout,
+            check=check,
+        )
+
+    def render(self) -> str:
+        if not TTL_RE.fullmatch(self.ttl):
+            die("TTL must be 1 to 8 whole hours")
+        script_b64 = base64.b64encode(
+            (self.dir / "self-destruct.sh").read_bytes()
+        ).decode("ascii")
+        template = (self.dir / "cloud-init-session.yaml").read_text(encoding="utf-8")
+        deadline = int(time.time()) + int(self.ttl) * 3600
+        rendered = template.replace("@@SELF_DESTRUCT_B64@@", script_b64)
+        rendered = rendered.replace("@@DEADLINE_EPOCH@@", str(deadline))
+        return rendered
+
+    @staticmethod
+    def is_gone(servers: Any, server_id: str) -> bool:
+        return isinstance(servers, list) and all(
+            isinstance(s, dict) and str(s.get("id", "")) != server_id for s in servers
+        )
+
+    def lookup(self, mode: str | None = None) -> dict[str, str]:
+        if not self.state.is_file() or self.state.stat().st_size == 0:
+            die("no recorded session")
+        try:
+            data = json.loads(self.state.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            die("invalid state")
+        if not isinstance(data, dict):
+            die("invalid state")
+        server_id = str(data.get("id", "")) if data.get("id") is not None else ""
+        name = str(data.get("name", "")) if isinstance(data.get("name"), str) else ""
+        ip = str(data.get("ip", "")) if isinstance(data.get("ip"), str) else ""
+        if not (
+            ID_RE.fullmatch(server_id)
+            and SESSION_NAME_RE.fullmatch(name)
+            and IP_RE.fullmatch(ip)
+        ):
+            die("invalid state")
+
+        current = self.cloud_json("server", "list", "-o", "json")
+        if mode == "destroy" and self.is_gone(current, server_id):
+            print(f"Session {name} ({server_id}) is already gone")
+            self.state.unlink(missing_ok=True)
+            self.hosts.unlink(missing_ok=True)
+            raise SystemExit(0)
+
+        matched = isinstance(current, list) and any(
+            isinstance(s, dict)
+            and str(s.get("id", "")) == server_id
+            and s.get("name") == name
+            and isinstance(s.get("public_net"), dict)
+            and isinstance(s["public_net"].get("ipv4"), dict)
+            and s["public_net"]["ipv4"].get("ip") == ip
+            and isinstance(s.get("labels"), dict)
+            and s["labels"].get("session") == name
+            and s["labels"].get("managed-by") == MANAGED_BY
+            for s in current
+        )
+        if not matched:
+            die("session identity mismatch or expired. Check benchbox list")
+        return {"id": server_id, "name": name, "ip": ip}
+
+    def cmd_list(self) -> None:
+        servers = self.cloud_json("server", "list", "-l", LABEL, "-o", "json")
+        if not isinstance(servers, list):
+            die("unexpected server list response")
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            server_type = (
+                s.get("server_type", {}).get("name", "")
+                if isinstance(s.get("server_type"), dict)
+                else ""
+            )
+            ttl_hours = (
+                s.get("labels", {}).get("ttl-hours", "")
+                if isinstance(s.get("labels"), dict)
+                else ""
+            )
+            cols = [
+                str(s.get("id", "")),
+                str(s.get("name", "")),
+                str(s.get("status", "")),
+                str(server_type),
+                str(s.get("created", "")),
+                str(ttl_hours),
+            ]
+            print("\t".join(cols))
+
+    def _cleanup_partial_create(self, name: str) -> None:
+        try:
+            proc = self.cloud(
+                "server",
+                "list",
+                "-l",
+                f"{LABEL},session={name}",
+                "-o",
+                "json",
+                capture=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                print(f"Check {name} with benchbox list", file=sys.stderr)
+                return
+            servers = json.loads(proc.stdout)
+            matches = [
+                s["id"]
+                for s in servers
+                if isinstance(s, dict) and s.get("name") == name and "id" in s
+            ]
+            if len(matches) != 1:
+                print(f"Check {name} with benchbox list", file=sys.stderr)
+                return
+            found = str(matches[0])
+            del_proc = self.cloud("server", "delete", found, capture=True, check=False)
+            if del_proc.returncode != 0:
+                print(f"Check {name} ({found}) with benchbox list", file=sys.stderr)
+        except Exception:
+            print(f"Check {name} with benchbox list", file=sys.stderr)
+
+    def cmd_create(self) -> None:
+        if self.state.exists():
+            die("session already recorded")
+        creating_dir = self.cache / "creating"
+        try:
+            creating_dir.mkdir(exist_ok=False)
+        except FileExistsError:
+            die("creation already in progress")
+
+        user_data_path: Path | None = None
+        name: str | None = None
+        committed = False
+        prev_handlers: dict[int, Any] = {}
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            raise SystemExit(130)
+
+        try:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                prev_handlers[sig] = signal.signal(sig, _handle_signal)
+
+            if not TYPE_RE.fullmatch(self.server_type):
+                die("use a dedicated x86 ccx server")
+
+            images = self.cloud_json(
+                "image",
+                "list",
+                "-t",
+                "snapshot",
+                "-o",
+                "json",
+                "-l",
+                "managed-by=jam-benchbox,role=image,arch=x86",
+            )
+            available = [
+                img
+                for img in (images if isinstance(images, list) else [])
+                if isinstance(img, dict)
+                and img.get("status") == "available"
+                and img.get("id") is not None
+            ]
+            if not available:
+                die("no available x86 jam-benchbox snapshot image found")
+            image_obj = max(available, key=lambda img: str(img.get("created", "")))
+            image = str(image_obj["id"])
+
+            pub_key = Path(f"{self.key}.pub")
+            if (
+                not self.key.is_file()
+                or self.key.stat().st_size == 0
+                or not pub_key.is_file()
+                or pub_key.stat().st_size == 0
+            ):
+                die("missing dedicated jam-bench SSH key")
+
+            fp_out = subprocess.check_output(
+                ["ssh-keygen", "-E", "md5", "-lf", str(pub_key)], text=True
+            )
+            fp_field = fp_out.split()[1]
+            fingerprint = fp_field.removeprefix("MD5:").replace(":", "")[:12]
+            ssh_key = f"jam-benchbox-{fingerprint}"
+            self.cloud("ssh-key", "describe", ssh_key, capture=True, check=True)
+            self.cloud("firewall", "describe", "jam-benchbox", capture=True, check=True)
+
+            rendered = self.render()
+            fd, tmp_name = tempfile.mkstemp()
+            user_data_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(rendered)
+
+            name = f"jam-blood-{secrets.token_hex(6)}"
+            print(
+                f"Creating {name} ({self.server_type}, {self.location}, "
+                f"image {image}, {self.ttl}h expiry)",
+                file=sys.stderr,
+            )
+            self.cloud(
+                "server",
+                "create",
+                "--name",
+                name,
+                "--type",
+                self.server_type,
+                "--image",
+                image,
+                "--location",
+                self.location,
+                "--ssh-key",
+                ssh_key,
+                "--firewall",
+                "jam-benchbox",
+                "--label",
+                LABEL,
+                "--label",
+                f"session={name}",
+                "--label",
+                f"ttl-hours={self.ttl}",
+                "--user-data-from-file",
+                str(user_data_path),
+                capture=True,
+                check=True,
+            )
+
+            desc_by_name = self.cloud_json("server", "describe", name, "-o", "json")
+            server_id = str(desc_by_name["id"])
+            desc_by_id = self.cloud_json("server", "describe", server_id, "-o", "json")
+            ip = str(desc_by_id["public_net"]["ipv4"]["ip"])
+
+            self.hosts.write_text("", encoding="utf-8")
+            deadline = time.monotonic() + 360
+            while True:
+                probe = subprocess.run(
+                    self.remote_cmd(ip, "true", strict_host_key="accept-new"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    die("SSH did not become ready")
+                time.sleep(4)
+
+            self.remote(
+                ip,
+                "timeout 240 cloud-init status --wait >/dev/null || true\n"
+                "test -s /var/lib/jam-bench/deadline && "
+                "systemctl is-active --quiet jam-bench-self-destruct.timer && "
+                'test "$(curl -fsS --max-time 10 http://169.254.169.254/hetzner/v1/metadata/instance-id)" = '
+                f"{shlex.quote(server_id)}",
+            )
+            assert self._token is not None
+            self.remote(
+                ip,
+                "umask 077 && cat > /root/.hcloud-token && chmod 600 /root/.hcloud-token",
+                input_bytes=self._token.encode("utf-8"),
+            )
+            self.remote(
+                ip,
+                "set -e\n"
+                "useradd --create-home --shell /bin/bash jamrun\n"
+                "install -d -o jamrun -g jamrun /home/jamrun/{bins,results,bin,.blood,.blood/bin}\n"
+                "command -v clang >/dev/null && command -v ld.lld >/dev/null && "
+                "command -v nm >/dev/null && command -v python3 >/dev/null\n"
+                "test -f /usr/include/openssl/evp.h\n"
+                "test -s /root/.hcloud-token\n"
+                "! runuser -u jamrun -- test -r /root/.hcloud-token",
+            )
+
+            state_payload = {
+                "id": server_id,
+                "name": name,
+                "ip": ip,
+                "image": image,
+                "type": self.server_type,
+                "location": self.location,
+                "ttl_hours": int(self.ttl),
+            }
+            tmp_state = Path(f"{self.state}.tmp")
+            tmp_state.write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_state, self.state)
+            committed = True
+            print(
+                f"Ready: {name} ({server_id}). Delete with bench/box/benchbox destroy",
+                file=sys.stderr,
+            )
+        finally:
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
+            if user_data_path is not None:
+                user_data_path.unlink(missing_ok=True)
+            if not committed and name is not None:
+                self._cleanup_partial_create(name)
+            try:
+                creating_dir.rmdir()
+            except OSError:
+                pass
+
+    def cmd_status(self) -> None:
+        session = self.lookup()
+        data = json.loads(self.state.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.pop("ip", None)
+        print(json.dumps(data, indent=2))
+        self.remote(
+            session["ip"],
+            "systemctl is-active jam-bench-self-destruct.timer; cat /var/lib/jam-bench/deadline",
+        )
+
+    def cmd_destroy(self, extra: list[str]) -> None:
+        if extra:
+            die("destroy takes no arguments")
+        if not self.state.exists():
+            self.cmd_list()
+            return
+        session = self.lookup(mode="destroy")
+        server_id = session["id"]
+        name = session["name"]
+        self.cloud("server", "delete", server_id, check=True)
+        for _ in range(30):
+            servers = self.cloud_json("server", "list", "-o", "json")
+            if self.is_gone(servers, server_id):
+                print(f"Confirmed deletion of {name} ({server_id})")
+                self.state.unlink(missing_ok=True)
+                self.hosts.unlink(missing_ok=True)
+                return
+            time.sleep(2)
+        die(f"could not confirm deletion of {name} ({server_id})")
+
+    def cmd_sync(self, ref_arg: str) -> None:
+        ref = subprocess.check_output(
+            ["git", "-C", str(self.root), "rev-parse", "--verify", "--end-of-options", f"{ref_arg}^{{commit}}"],
+            text=True,
+        ).strip()
+        session = self.lookup()
+        paths = ["workspace.blood", "Makefile", "packages", "scripts"]
+        for opt in ("package.lock", "tools", "bench", "examples"):
+            probe = subprocess.run(
+                ["git", "-C", str(self.root), "cat-file", "-e", f"{ref}:{opt}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if probe.returncode == 0:
+                paths.append(opt)
+
+        git_proc = subprocess.Popen(
+            ["git", "-C", str(self.root), "archive", ref, *paths],
+            stdout=subprocess.PIPE,
+        )
+        assert git_proc.stdout is not None
+        ssh_cmd = self.remote_cmd(
+            session["ip"],
+            self._run_remote_command_str(
+                ("flock", "-n", "session.lock", "bash", "-ec", SYNC_REMOTE_SCRIPT, "bash", ref)
+            ),
+        )
+        ssh_proc = subprocess.Popen(ssh_cmd, stdin=git_proc.stdout)
+        git_proc.stdout.close()
+        ssh_rc = ssh_proc.wait()
+        git_rc = git_proc.wait()
+        if git_rc != 0:
+            raise SystemExit(git_rc)
+        if ssh_rc != 0:
+            raise SystemExit(ssh_rc)
+        print(f"Synced {ref}")
+
+    def cmd_build(self, name: str) -> None:
+        if not NAME_RE.fullmatch(name):
+            die("supply a binary name")
+        session = self.lookup()
+        with (self.dir / "build.sh").open("rb") as script_fh:
+            self.run_as_jamrun(
+                session["ip"],
+                "flock",
+                "-n",
+                "session.lock",
+                "bash",
+                "-s",
+                "--",
+                name,
+                stdin=script_fh,
+            )
+
+    def cmd_prepare(self) -> None:
+        session = self.lookup()
+        self.run_as_jamrun(
+            session["ip"],
+            "flock",
+            "-n",
+            "session.lock",
+            "bash",
+            "-ec",
+            PREPARE_OHA_SCRIPT,
+        )
+
+    def cmd_bench(self, args: list[str]) -> None:
+        result = args[0] if len(args) >= 1 else ""
+        build = args[1] if len(args) >= 2 else ""
+        bench_args = args[2:]
+        if not NAME_RE.fullmatch(result):
+            die("supply a result name")
+        if not NAME_RE.fullmatch(build):
+            die("supply a build name")
+        results_dir = self.cache / "results"
+        dest = results_dir / f"{result}.txt"
+        if dest.exists():
+            die(f"local result already exists: {result}.txt")
+        session = self.lookup()
+        self.run_as_jamrun(
+            session["ip"],
+            "env",
+            f"JAM_SERVER_CPUS={os.environ.get('JAM_SERVER_CPUS', '')}",
+            "flock",
+            "-n",
+            "session.lock",
+            "bash",
+            "-ec",
+            BENCH_REMOTE_SCRIPT,
+            "bash",
+            result,
+            build,
+            *bench_args,
+        )
+        results_dir.mkdir(parents=True, exist_ok=True)
+        part = results_dir / f"{result}.txt.part"
+        with part.open("wb") as out_fh:
+            self.run_as_jamrun(session["ip"], "cat", f"results/{result}.txt", stdout=out_fh)
+        os.replace(part, dest)
+        print(f"Saved {dest}")
+
+    def pull_http(self, ip: str, result: str) -> None:
+        results_dir = self.cache / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        dest = results_dir / result
+        if dest.exists():
+            die(f"local result already exists: {result}")
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".http.", dir=results_dir))
+        try:
+            for filename in (*HTTP_FILES, "checksums.txt"):
+                target = tmp_dir / filename
+                with target.open("wb") as out_fh:
+                    proc = self.run_as_jamrun(
+                        ip, "cat", f"results/{result}/{filename}", stdout=out_fh, check=False
+                    )
+                if proc.returncode != 0:
+                    print(f"Retrying {result}/{filename}", file=sys.stderr)
+                    with target.open("wb") as out_fh:
+                        retry = self.run_as_jamrun(
+                            ip,
+                            "cat",
+                            f"results/{result}/{filename}",
+                            stdout=out_fh,
+                            check=False,
+                        )
+                    if retry.returncode != 0:
+                        die(f"failed to fetch {result}/{filename}")
+
+            expected = "".join(
+                f"{hashlib.sha256((tmp_dir / name).read_bytes()).hexdigest()}  {name}\n"
+                for name in HTTP_FILES
+            ).encode("utf-8")
+            actual = (tmp_dir / "checksums.txt").read_bytes()
+            if expected != actual:
+                die(f"checksum mismatch for {result}")
+
+            os.replace(tmp_dir, dest)
+            print(f"Saved {dest}")
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def cmd_http_ab(self, args: list[str]) -> None:
+        base = args[0] if len(args) >= 1 else ""
+        candidate = args[1] if len(args) >= 2 else ""
+        if not (
+            NAME_RE.fullmatch(base)
+            and NAME_RE.fullmatch(candidate)
+            and base != candidate
+        ):
+            die("supply two distinct build names")
+        default_result = datetime.now(timezone.utc).strftime("http-%Y%m%dT%H%M%SZ")
+        result = os.environ.get("JAM_HTTP_RESULT") or default_result
+        if not NAME_RE.fullmatch(result):
+            die("invalid HTTP result name")
+        if (self.cache / "results" / result).exists():
+            die(f"local result already exists: {result}")
+        session = self.lookup()
+        print(
+            f"HTTP result: {result} (recover with benchbox http-pull {result})",
+            file=sys.stderr,
+        )
+        self.run_as_jamrun(
+            session["ip"],
+            "env",
+            f"JAM_SERVER_CPUS={os.environ.get('JAM_SERVER_CPUS', '')}",
+            f"JAM_CLIENT_CPUS={os.environ.get('JAM_CLIENT_CPUS', '')}",
+            "flock",
+            "-n",
+            "session.lock",
+            "bash",
+            "-ec",
+            HTTP_AB_REMOTE_SCRIPT,
+            "bash",
+            result,
+            *args,
+        )
+        self.pull_http(session["ip"], result)
+
+    def cmd_http_pull(self, result: str) -> None:
+        if not NAME_RE.fullmatch(result):
+            die("supply an HTTP result name")
+        session = self.lookup()
+        self.pull_http(session["ip"], result)
+
+    def cmd_exec(self, args: list[str]) -> None:
+        session = self.lookup()
+        self.run_as_jamrun(session["ip"], *args)
+
+    def cmd_pull(self, filename: str) -> None:
+        if not FILENAME_RE.fullmatch(filename):
+            die("supply a results filename")
+        session = self.lookup()
+        results_dir = self.cache / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        part = results_dir / f"{filename}.part"
+        dest = results_dir / filename
+        with part.open("wb") as out_fh:
+            self.run_as_jamrun(session["ip"], "cat", f"results/{filename}", stdout=out_fh)
+        os.replace(part, dest)
+        print(f"Saved {dest}")
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    script_dir = Path(__file__).resolve().parent
+    cmd = argv[0] if argv else ""
+    box = Benchbox(script_dir)
+
+    if cmd in ("", "help", "--help"):
+        print(USAGE)
+        return 0
+    if cmd == "render":
+        sys.stdout.write(box.render())
+        return 0
+
+    box.load_token()
+    try:
+        if cmd == "list":
+            box.cmd_list()
+        elif cmd == "create":
+            box.cmd_create()
+        elif cmd == "status":
+            box.cmd_status()
+        elif cmd == "destroy":
+            box.cmd_destroy(argv[1:])
+        elif cmd == "sync":
+            box.cmd_sync(argv[1] if len(argv) >= 2 else "HEAD")
+        elif cmd == "build":
+            box.cmd_build(argv[1] if len(argv) >= 2 else "")
+        elif cmd == "prepare":
+            box.cmd_prepare()
+        elif cmd == "bench":
+            box.cmd_bench(argv[1:])
+        elif cmd == "http-ab":
+            box.cmd_http_ab(argv[1:])
+        elif cmd == "http-pull":
+            box.cmd_http_pull(argv[1] if len(argv) >= 2 else "")
+        elif cmd == "exec":
+            box.cmd_exec(argv[1:])
+        elif cmd == "pull":
+            box.cmd_pull(argv[1] if len(argv) >= 2 else "")
+        else:
+            print(USAGE, file=sys.stderr)
+            return 2
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode or 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

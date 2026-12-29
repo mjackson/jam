@@ -93,7 +93,7 @@ make changes-validate   # validate pending release notes in .changes/ and 7-file
 make changes-preview    # preview the next version and CHANGELOG.md section
 ```
 
-- `scripts/check_c.sh` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
+- `scripts/check_c.py` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
 - `make test-san` is required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
 
 ## Conformance Suites
@@ -152,7 +152,7 @@ Running `bench/compare.py` writes raw results to `bench/results.json` (pass `--o
 
 See [AGENTS.md](AGENTS.md) for the full set of engineering rules. Highlights:
 
-- **Blood-first language boundary:** Parsers, verifiers, protocol codecs, multiplexers, schedulers, HTTP proxy, compiler, and Web Standards must be written in Blood. First-party C in `packages/runtime/c/` is restricted to cohesive, verified OS/sandbox, C-library, and `aot_abi` shims listed in `scripts/check_c.sh`.
+- **Blood-first language boundary:** Parsers, verifiers, protocol codecs, multiplexers, schedulers, HTTP proxy, compiler, and Web Standards must be written in Blood. First-party C in `packages/runtime/c/` is restricted to cohesive, verified OS/sandbox, C-library, and `aot_abi` shims listed in `scripts/check_c.py`.
 - **Test organization:** Place tests in sibling `*_tests.blood` files next to the module under test, and verify stateful protocols with `pkg/verify`. Never name tests after ephemeral milestones.
 - **Git worktrees:** Keep the main repository directory checked out on `main`, clean, and in sync with `origin/main` at all times—never switch branches or edit files directly there. Sync `main`, then develop each change in an independent sibling worktree and branch:
 
