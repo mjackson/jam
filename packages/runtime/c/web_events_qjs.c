@@ -1125,6 +1125,30 @@ JSValue jam_web_et_get_onhandler(JSContext *ctx, JSValueConst target, const char
     return JS_NULL;
 }
 
+JSValue jam_web_et_get_listeners(JSContext *ctx, JSValueConst target, JSValueConst type) {
+    JSEventTarget *et = find_et(ctx, target);
+    if (!et) return JS_UNDEFINED;
+    JSAtom at = JS_ValueToAtom(ctx, type);
+    if (at == JS_ATOM_NULL) return JS_EXCEPTION;
+    JSValue arr = JS_NewArray(ctx);
+    if (JS_IsException(arr)) {
+        JS_FreeAtom(ctx, at);
+        return JS_EXCEPTION;
+    }
+    uint32_t out_n = 0;
+    for (size_t i = 0; i < et->len; i++) {
+        if (!et->listeners[i].removed && et->listeners[i].type == at) {
+            if (JS_DefinePropertyValueUint32(ctx, arr, out_n++, JS_DupValue(ctx, et->listeners[i].callback), JS_PROP_C_W_E) < 0) {
+                JS_FreeAtom(ctx, at);
+                JS_FreeValue(ctx, arr);
+                return JS_EXCEPTION;
+            }
+        }
+    }
+    JS_FreeAtom(ctx, at);
+    return arr;
+}
+
 static bool dispatch_event_internal(JSContext *ctx, JSValueConst target, JSEventTarget *et, JSValueConst ev_obj, JSEvent *e) {
     JSAtom type_at = JS_ValueToAtom(ctx, e->type);
     if (type_at == JS_ATOM_NULL) return true;

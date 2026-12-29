@@ -16,8 +16,8 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` under
    `packages/runtime/c/`)—no fine-grained FFI wrapper layers or duplicate binary
    wire bridges.
-2. **Opaque handles:** When Milestones 1–5 introduce native per-request and
-   per-worker resources (timers, `AbortSignal`, streams,
+2. **Opaque handles:** When Milestones 2–4 introduce native per-request and
+   per-worker resources (streams,
    `Headers`/`Request`/`Response`, outbound `fetch`, VFS file handles,
    `node:sqlite` databases/statements), expose them via opaque generational IDs
    (`WebHandleTable`)—never raw pointers exposed to JS—and tear them down
@@ -39,42 +39,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ---
 
-## Milestone 1 — Events, Abort, Timers, `console`, `structuredClone`, WebCrypto OKP & Core Node Shims
-
-- [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
-  `timeout`, `any`), `setInterval`/`clearInterval`, `queueMicrotask`,
-  `performance.now()`, and rate-limited IPC `console` output, plus upgrading
-  `setTimeout`/`clearTimeout` to full HTML spec-compliant timer semantics
-  (nested-timer clamping, string/arg handling, interval rescheduling) on top of
-  the shipped Blood `WorkerScheduler` (`std.sys.TimerHeap` + `WebHandleTable`).
-  - Wire `Date.now()`, `performance.now()`, `Math.random()`, and JS timer
-    deadlines through the shipped `JamHostApi` clock & entropy seam with
-    Spectre timer coarsening for untrusted tenant code, and register
-    `AbortSignal` / `AbortSignal.timeout()` directly on `WebHandleTable` +
-    `WorkerScheduler`.
-- [ ] `structuredClone` (native Blood fast path for primitives, typed arrays,
-  and plain data + QuickJS-NG graph cloner for `Map`/`Set`/`RegExp`,
-  `CryptoKey`, circular references, and `ArrayBuffer` transfer lists).
-- [ ] **Complete v1 WebCrypto OKP curves (`Ed25519` / `X25519`):** implement
-  `Ed25519` (`EdDSA` `sign`/`verify`/`generateKey`/`importKey`/`exportKey`) and
-  `X25519` (`deriveBits`/`deriveKey`/`generateKey`/`importKey`/`exportKey`) in
-  `packages/web`, `packages/runtime/c/crypto_shim.c`, and `web_crypto_qjs.c`.
-- [ ] **Core Node shims (`node:events`, `node:util`):** provide `EventEmitter`
-  (`node:events`) and `promisify`/`TextEncoder`/`TextDecoder`/`inspect`
-  (`node:util`) alongside existing `Buffer` (`process.env` wires in Milestone 4;
-  `node:sqlite` ships in Milestone 5).
-
-**Acceptance:** Passes WPT `dom/events/`, `dom/abort/`,
-`html/webappapis/timers/`, `html/webappapis/microtask-queuing/`,
-`html/webappapis/structured-clone/` (Workers subset, unblocking
-`url/historical.any.js`, all 13 `WebCryptoAPI/serialization/*` and
-`WebCryptoAPI/sign_verify/ecdsa.https.any.js` entries in
-`tools/wpt/manifest.json`), all `Ed25519`/`X25519` WebCrypto WPT tests in
-`tools/wpt/manifest.json`, `console/`, and `node:events`/`node:util` tests.
-
----
-
-## Milestone 2 — Single-Request-Per-Worker Runtime & Auto-Sized High-Scale Worker Pool
+## Milestone 1 — Single-Request-Per-Worker Runtime & Auto-Sized High-Scale Worker Pool
 
 - [ ] **Single active inbound request per warm worker (`packages/runtime/src/ipc/`, `packages/runtime/c/zygote.c`, `packages/runtime/c/qjs_adapter.c`, `packages/runtime/src/config/`):**
   - Simplify `worker_loop.blood`, `worker_scheduler.blood`, `zygote.c`, and
@@ -134,7 +99,7 @@ confirm high-concurrency bursts scale cleanly across hundreds of workers with
 
 ---
 
-## Milestone 3 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
+## Milestone 2 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
 
 - [ ] **Zero-copy span HTTP/1.1 & streaming chunked bodies (`packages/runtime/src/host/`):**
   - Implement [DESIGN.md §9.6 Phase 2](DESIGN.md#96-phased-implementation-plan):
@@ -157,7 +122,7 @@ tests.
 
 ---
 
-## Milestone 4 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
+## Milestone 3 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
@@ -187,7 +152,7 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
 
 ---
 
-## Milestone 5 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
+## Milestone 4 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
 
 - [ ] **Per-worker Virtual File System (VFS) & `node:sqlite` (`packages/runtime/src/host/`, `packages/runtime/src/ipc/`, `packages/runtime/c/`):**
   - Implement a per-worker Virtual File System (VFS) with an in-worker in-memory
@@ -234,7 +199,7 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 
 ---
 
-## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 5 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -264,7 +229,7 @@ zero leaks.
 
 ---
 
-## Milestone 7 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 6 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out

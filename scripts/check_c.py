@@ -46,6 +46,7 @@ ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/web_crypto_qjs.h",
     "packages/runtime/c/web_encoding_qjs.c",
     "packages/runtime/c/web_events_qjs.c",
+    "packages/runtime/c/web_node_qjs.c",
     "packages/runtime/c/web_qjs.c",
     "packages/runtime/c/web_qjs.h",
     "packages/runtime/c/web_qjs_internal.h",

@@ -513,8 +513,25 @@ priv fn crawl_module(
     mut visited: Set<str>,
     mut chain: Vec<str>,
 ) fails { BundleError } {
-    let norm = if is_stub_path(path) { path.clone() } else { std.path.normalize(path) }
+    let norm = if is_stub_path(path) || is_builtin_path(path) { path.clone() } else { std.path.normalize(path) }
     if visited.contains(norm) { return }
+    if is_builtin_path(norm) {
+        visited.insert(norm.clone())
+        let mod_id = graph.modules.len()
+        graph.all_aot_eligible = false
+        graph.path_to_id.insert(norm.clone(), mod_id)
+        graph.modules.push(BundledModule {
+            id: mod_id,
+            path: move norm,
+            kind: .Esm,
+            source: "",
+            folded_source: "",
+            deps: [],
+            aot_eligible: false,
+            fallback_reason: "built-in module",
+        })
+        return
+    }
     visiting.insert(norm.clone())
 
     let raw_src = vfs_read(vfs, norm) ?? {
@@ -581,6 +598,12 @@ priv fn crawl_module(
     for (spec, is_req, is_dyn) in raw_specs {
         let resolved = resolve_specifier(vfs, norm, spec, is_req) ?? {
             let trace = format_chain(chain, spec)
+            if is_node_builtin_specifier(spec) {
+                fail BundleError {
+                    message: "unsupported Node.js built-in module '$spec' (supported: node:events, node:util, node:buffer) ($trace)",
+                    path: norm.clone(),
+                }
+            }
             fail BundleError { message: "cannot resolve specifier '$spec' ($trace)", path: norm.clone() }
         }
         deps.push(DepEdge { specifier: spec.clone(), resolved: resolved.clone(), is_require: is_req, is_dynamic: is_dyn })
@@ -652,6 +675,8 @@ priv struct ModInfo {
     is_cjs: bool
     is_json: bool
     is_stub: bool
+    is_builtin: bool
+    builtin_spec: str
     has_eval_or_with: bool
     needs_lazy_init: bool
     needs_ns: bool
@@ -692,7 +717,7 @@ priv fn detect_jsx_options(path: str, source: str) -> jam_ts.JsxEmit {
 }
 
 priv fn transpile_to_js(m: BundledModule) -> str {
-    if m.kind == .Json || is_stub_path(m.path) {
+    if m.kind == .Json || is_stub_path(m.path) || is_builtin_path(m.path) {
         return m.folded_source.clone()
     }
     let is_jsx = jam_ts.is_jsx_path(m.path)
@@ -1026,7 +1051,9 @@ priv fn collect_meta_and_dynamic_edits(
         if jam_ts.node_kind(tree, callee) == .ImportKeyword {
             let spec = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
             if lookup_dep_id_any(deps, dep_map, spec) is .Some(tid) {
-                let repl = if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                let repl = if infos[tid].is_builtin {
+                    "Promise.resolve().then(() => __builtin_m$tid)"
+                } else if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
                     "Promise.resolve().then(() => __jam_toESM(__cjs_m${tid}()))"
                 } else if infos[tid].needs_lazy_init {
                     "Promise.resolve().then(() => (__init_m${tid}(), __ns_m${tid}))"
@@ -1074,7 +1101,9 @@ priv fn collect_unbound_require_edits(
                 if lookup_dep_id(deps, dep_map, spec, true) is .Some(tid) {
                     let n_start = jam_ts.node_start(tree, n)
                     let n_end = jam_ts.node_end(tree, n)
-                    let repl = if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                    let repl = if infos[tid].is_builtin {
+                        "__builtin_m${tid}.default"
+                    } else if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
                         "__cjs_m${tid}()"
                     } else if infos[tid].needs_lazy_init {
                         "(__init_m${tid}(), __ns_m${tid})"
@@ -1119,6 +1148,9 @@ priv fn resolve_export_expr(
 ) -> str {
     if depth >= 32 { return "undefined" }
     let info = infos[mod_id]
+    if info.is_builtin {
+        return js_prop_access("__builtin_m${mod_id}", export_name)
+    }
     if info.is_cjs || info.is_json || info.is_stub {
         return js_prop_access("__imp_m${mod_id}", export_name)
     }
@@ -1135,7 +1167,9 @@ priv fn resolve_export_expr(
                                 .Default => resolve_export_expr(infos, imp.dep_id, "default", depth + 1),
                                 .Named => resolve_export_expr(infos, imp.dep_id, imp.imported_name, depth + 1),
                                 .Namespace => {
-                                    if infos[imp.dep_id].is_cjs || infos[imp.dep_id].is_json || infos[imp.dep_id].is_stub {
+                                    if infos[imp.dep_id].is_builtin {
+                                        "__builtin_m${imp.dep_id}"
+                                    } else if infos[imp.dep_id].is_cjs || infos[imp.dep_id].is_json || infos[imp.dep_id].is_stub {
                                         "__imp_m${imp.dep_id}"
                                     } else {
                                         "__ns_m${imp.dep_id}"
@@ -1159,6 +1193,9 @@ priv fn resolve_export_expr(
                     return resolve_export_expr(infos, dep_id, "default", depth + 1)
                 },
                 .ReexportNamespace(dep_id) => {
+                    if infos[dep_id].is_builtin {
+                        return "__builtin_m${dep_id}"
+                    }
                     if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
                         return "__imp_m${dep_id}"
                     }
@@ -1170,6 +1207,12 @@ priv fn resolve_export_expr(
     // Check `export * from` (excluding `default` per ECMAScript spec).
     if export_name != "default" {
         for star_dep in info.export_stars {
+            if infos[star_dep].is_builtin {
+                if has_esm_export(infos, star_dep, export_name, depth + 1) {
+                    return js_prop_access("__builtin_m${star_dep}", export_name)
+                }
+                continue
+            }
             if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
                 return js_prop_access("__imp_m${star_dep}", export_name)
             }
@@ -1188,6 +1231,13 @@ priv fn resolve_export_expr(
 priv fn has_esm_export(infos: [ModInfo], mod_id: u64, export_name: str, depth: u64) -> bool {
     if depth >= 32 { return false }
     let info = infos[mod_id]
+    if info.is_builtin {
+        if export_name == "default" { return true }
+        for nm in builtin_named_exports(info.builtin_spec) {
+            if nm == export_name { return true }
+        }
+        return false
+    }
     if info.is_cjs || info.is_json || info.is_stub { return false }
     for ex in info.exports {
         if ex.export_name == export_name { return true }
@@ -1210,6 +1260,15 @@ priv fn collect_all_esm_export_names(
     if seen_mods.contains(mod_id) { return }
     seen_mods.insert(mod_id)
     let info = infos[mod_id]
+    if info.is_builtin {
+        for nm in builtin_named_exports(info.builtin_spec) {
+            if nm != "default" && !seen_names.contains(nm) {
+                seen_names.insert(nm.clone())
+                out.push(nm.clone())
+            }
+        }
+        return
+    }
     if info.is_cjs || info.is_json || info.is_stub { return }
     for ex in info.exports {
         if !seen_names.contains(ex.export_name) {
@@ -1255,6 +1314,8 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
     for i in 0..n {
         let m = graph.modules[i]
         let is_stub = is_stub_path(m.path)
+        let is_builtin = is_builtin_path(m.path)
+        let builtin_spec = if is_builtin { builtin_specifier(m.path) } else { "" }
         let is_json = m.kind == .Json
         let is_cjs = m.kind == .Cjs
         let js = transpile_to_js(m)
@@ -1265,13 +1326,15 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
             is_cjs,
             is_json,
             is_stub,
+            is_builtin,
+            builtin_spec: move builtin_spec,
             has_eval_or_with: false,
             needs_lazy_init: false,
             needs_ns: false,
             js: move js,
             default_expr_var: "__jam_m${m.id}_default",
         }
-        if !is_cjs && !is_json && !is_stub {
+        if !is_cjs && !is_json && !is_stub && !is_builtin {
             if parse_module_ast(m.path, .Esm, info.js) is .Some(parsed) {
                 info.has_eval_or_with = has_direct_eval_or_with(info.js, parsed.tree, parsed.root)
                 for stmt in jam_ts.node_children(parsed.tree, parsed.root) {
@@ -1347,7 +1410,9 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
         for ex in infos[i].exports {
             match ex.kind {
                 .ReexportNamespace(dep_id) => {
-                    if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
+                    if infos[dep_id].is_builtin {
+                        // Imported directly via `__builtin_m<dep_id>`.
+                    } else if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
                         cjs_esm_wrappers.insert(dep_id)
                     } else {
                         infos[dep_id].needs_ns = true
@@ -1363,7 +1428,9 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
             }
         }
         for star_dep in infos[i].export_stars {
-            if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
+            if infos[star_dep].is_builtin {
+                // Static named exports are resolved via `builtin_named_exports`.
+            } else if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
                 cjs_esm_wrappers.insert(star_dep)
                 has_any_reexport_cjs = true
                 infos[i].needs_ns = true
@@ -1373,7 +1440,7 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
         for d in m.deps {
             if graph.path_to_id.lookup(d.resolved) is .Some(tid) {
                 if d.is_require {
-                    if !infos[tid].is_cjs && !infos[tid].is_json && !infos[tid].is_stub {
+                    if !infos[tid].is_builtin && !infos[tid].is_cjs && !infos[tid].is_json && !infos[tid].is_stub {
                         infos[tid].needs_ns = true
                         infos[tid].needs_lazy_init = true
                         has_any_ns = true
@@ -1381,7 +1448,9 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
                     }
                 }
                 if d.is_dynamic {
-                    if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                    if infos[tid].is_builtin {
+                        // Resolved directly via `import * as __builtin_m<tid>`.
+                    } else if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
                         cjs_esm_wrappers.insert(tid)
                         has_cjs_or_json = true
                     } else {
@@ -1403,7 +1472,7 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
         used_names.insert(h.clone())
     }
     for i in 0..n {
-        if infos[i].is_cjs || infos[i].is_json || infos[i].is_stub || infos[i].has_eval_or_with {
+        if infos[i].is_cjs || infos[i].is_json || infos[i].is_stub || infos[i].is_builtin || infos[i].has_eval_or_with {
             continue
         }
         let imp_set: Set<str> = Set.new()
@@ -1423,8 +1492,13 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
         }
     }
 
-    // Phase D: Emit standalone ES Module header + minimal helpers.
+    // Phase D: Emit standalone ES Module header + built-in imports + minimal helpers.
     let out = "// Bundled by Jam (ESM)\n"
+    for i in 0..n {
+        if infos[i].is_builtin {
+            out.push("import * as __builtin_m$i from ${js_escape_string(infos[i].builtin_spec)};\n")
+        }
+    }
     if has_cjs_or_json || has_any_ns || has_any_reexport_cjs {
         out.push("var __jam_create = Object.create;\n")
         out.push("var __jam_defProp = Object.defineProperty;\n")
@@ -1468,7 +1542,7 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
     // For lazy-init ESM modules (`needs_lazy_init`), emit `__jam_export(...)` inside `__init_m<id>`
     // so getters close over declarations scoped inside the lazy factory.
     for i in 0..n {
-        if infos[i].needs_ns && !infos[i].is_cjs && !infos[i].is_json && !infos[i].is_stub {
+        if infos[i].needs_ns && !infos[i].is_cjs && !infos[i].is_json && !infos[i].is_stub && !infos[i].is_builtin {
             out.push("var __ns_m$i = {};\n")
             if !infos[i].needs_lazy_init {
                 out.push(format_ns_export_block(infos, i))
@@ -1484,6 +1558,9 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
         let m = graph.modules[i]
         let info = infos[i]
 
+        if info.is_builtin {
+            continue
+        }
         if info.is_stub {
             out.push("// stub: ${info.path}\n")
             out.push("var __cjs_m$i = __jam_cjs((exports, module) => { module.exports = {}; });\n")
@@ -1570,7 +1647,9 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
                                         .Default => resolve_export_expr(infos, tid, "default", 0),
                                         .Named => resolve_export_expr(infos, tid, ti.imported_name, 0),
                                         .Namespace => {
-                                            if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                                            if infos[tid].is_builtin {
+                                                "__builtin_m$tid"
+                                            } else if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
                                                 "__imp_m$tid"
                                             } else {
                                                 "__ns_m$tid"
@@ -1658,7 +1737,9 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
                             .Default => resolve_export_expr(infos, imp.dep_id, "default", 0),
                             .Named => resolve_export_expr(infos, imp.dep_id, imp.imported_name, 0),
                             .Namespace => {
-                                if infos[imp.dep_id].is_cjs || infos[imp.dep_id].is_json || infos[imp.dep_id].is_stub {
+                                if infos[imp.dep_id].is_builtin {
+                                    "__builtin_m${imp.dep_id}"
+                                } else if infos[imp.dep_id].is_cjs || infos[imp.dep_id].is_json || infos[imp.dep_id].is_stub {
                                     "__imp_m${imp.dep_id}"
                                 } else {
                                     "__ns_m${imp.dep_id}"
@@ -1737,7 +1818,7 @@ priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
 
         // Propagate any `export * from '<cjs>'` live getters onto this module's namespace object.
         for star_dep in info.export_stars {
-            if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
+            if !infos[star_dep].is_builtin && (infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub) {
                 out.push("__jam_copyProps(__ns_m$i, __imp_m$star_dep, \"default\");\n")
             }
         }
