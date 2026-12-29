@@ -30,6 +30,9 @@ pub struct WorkerPoolSm {
     pub admission_ceiling: u32
     pub tenants: Vec<PoolTenantPolicy>
     pub tenant_live: Vec<u32>
+    // XOR of the live indices. Adding and removing a slot both toggle its
+    // index, so a 2 -> 1 transition recovers the survivor without a search.
+    pub tenant_slot_xor: Vec<u32>
     pub slots: Vec<PoolSlotSm>
     pub total_live: u32
 }
@@ -59,6 +62,7 @@ pub fn pool_sm_new(max_workers: u32, tenants: Vec<PoolTenantPolicy>) -> WorkerPo
         max_workers,
         admission_ceiling: max_workers,
         tenants: tenants.clone(),
+        tenant_slot_xor: tenant_live.clone(),
         tenant_live: move tenant_live,
         slots: move slots,
         total_live: 0,
@@ -72,11 +76,12 @@ pub fn pool_sm_eff_cap(sm: WorkerPoolSm, tenant_idx: u32) -> u32 {
 
 pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
     if sm.slots.len() != sm.max_workers.to_u64() { return false }
-    if sm.tenant_live.len() != sm.tenants.len() { return false }
+    if sm.tenant_slot_xor.len() != sm.tenants.len() || sm.tenant_live.len() != sm.tenants.len() { return false }
     if sm.admission_ceiling == 0 || sm.admission_ceiling > sm.max_workers { return false }
     if sm.total_live > sm.max_workers { return false }
     let counted: Vec<u32> = Vec.with_capacity(sm.tenants.len())
     for _ in 0..sm.tenants.len() { counted.push(0) }
+    let indices = counted.clone()
     let total: u32 = 0
     for i in 0..sm.slots.len() {
         let s = sm.slots[i]
@@ -85,6 +90,7 @@ pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
             let pol = sm.tenants[s.tenant_idx.to_u64()]
             if s.in_flight > pol.max_concurrent_requests { return false }
             counted[s.tenant_idx.to_u64()] += 1
+            indices[s.tenant_idx.to_u64()] = indices[s.tenant_idx.to_u64()] ^ i.to_u32()
             total += 1
         } else {
             if s.in_flight != 0 { return false }
@@ -92,7 +98,7 @@ pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
     }
     if total != sm.total_live { return false }
     for t in 0..sm.tenants.len() {
-        if counted[t] != sm.tenant_live[t] { return false }
+        if indices[t] != sm.tenant_slot_xor[t] || counted[t] != sm.tenant_live[t] { return false }
         let cap = pool_sm_eff_cap(sm, t.to_u32())
         if counted[t] > cap { return false }
     }
@@ -112,34 +118,31 @@ pub fn pool_sm_plan_acquire_ex(
     }
     let pol = sm.tenants[tid]
 
-    // Step 1: Reuse warmest existing worker for this tenant with remaining concurrency capacity.
-    // Reusing the most-recently-used worker keeps duplicate workers idle so age reaping trims them.
-    let found_warm = false
-    let best_warm: u32 = 0
-    let best_warm_ts: u64 = 0
-    let seen_alive: u32 = 0
-    for i in 0..sm.slots.len() {
-        let s = sm.slots[i]
-        if s.alive {
-            seen_alive += 1
-            if s.tenant_idx == tenant_idx && s.in_flight < pol.max_concurrent_requests {
-                if !found_warm || s.last_used_ns >= best_warm_ts {
-                    found_warm = true
-                    best_warm = i.to_u32()
-                    best_warm_ts = s.last_used_ns
-                }
-            }
-            if seen_alive == sm.total_live {
-                break
-            }
+    let tlive = sm.tenant_live[tid]
+    if tlive == 1 {
+        let slot = sm.tenant_slot_xor[tid]
+        let worker = sm.slots[slot.to_u64()]
+        if worker.alive && worker.tenant_idx == tenant_idx && worker.in_flight < pol.max_concurrent_requests {
+            return .Reuse { slot }
         }
-    }
-    if found_warm {
-        return .Reuse { slot: best_warm }
+    } else if tlive > 1 {
+        // Preserve MRU reuse and the existing equal-timestamp tie break.
+        let best: Option<u32> = .None
+        let latest: u64 = 0
+        let seen: u32 = 0
+        for i in 0..sm.slots.len() {
+            let s = sm.slots[i]
+            if !s.alive || s.tenant_idx != tenant_idx { continue }
+            if s.in_flight < pol.max_concurrent_requests && s.last_used_ns >= latest {
+                best = .Some(i.to_u32())
+                latest = s.last_used_ns
+            }
+            seen += 1
+            if seen == tlive { break }
+        }
+        if best is .Some(slot) { return .Reuse { slot } }
     }
 
-    // Step 2: Scale out if tenant hasn't hit its per-tenant cap.
-    let tlive = sm.tenant_live[tid]
     let tcap = pool_sm_eff_cap(sm, tenant_idx)
     if tlive >= tcap {
         return .RejectBusy
@@ -189,6 +192,7 @@ pub fn pool_sm_remove(mut sm: WorkerPoolSm, slot: u32) {
     let old_t = sm.slots[idx].tenant_idx.to_u64()
     if old_t < sm.tenant_live.len() && sm.tenant_live[old_t] > 0 {
         sm.tenant_live[old_t] -= 1
+        sm.tenant_slot_xor[old_t] = sm.tenant_slot_xor[old_t] ^ slot
     }
     if sm.total_live > 0 {
         sm.total_live -= 1
@@ -218,7 +222,9 @@ pub fn pool_sm_commit_spawn(mut sm: WorkerPoolSm, slot: u32, tenant_idx: u32, no
         in_flight: 1,
         last_used_ns: now_ns,
     }
-    sm.tenant_live[tenant_idx.to_u64()] += 1
+    let tid = tenant_idx.to_u64()
+    sm.tenant_live[tid] += 1
+    sm.tenant_slot_xor[tid] = sm.tenant_slot_xor[tid] ^ slot
     sm.total_live += 1
 }
 

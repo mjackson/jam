@@ -24,6 +24,7 @@
 #include <sys/event.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/syscall.h>
 #endif
 
@@ -757,6 +758,28 @@ static int copy_cpath(const uint8_t *path, size_t path_len, char out[512]) {
     memcpy(out, path, path_len);
     out[path_len] = '\0';
     return 0;
+}
+
+/* Add a file to a shared nonblocking change notification descriptor.
+ * The host treats every notification as a hint to resample its counters. */
+int32_t jam_os_watch_changes(int32_t fd, const uint8_t *path, size_t path_len) {
+#if defined(__linux__)
+    char cpath[512];
+    if (copy_cpath(path, path_len, cpath) != 0) return -1;
+    int watch = fd;
+    if (watch < 0) watch = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (watch < 0) return -1;
+    if (inotify_add_watch(watch, cpath, IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        if (fd < 0) close(watch);
+        return -1;
+    }
+    return (int32_t)watch;
+#else
+    (void)fd;
+    (void)path;
+    (void)path_len;
+    return -1;
+#endif
 }
 
 int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {

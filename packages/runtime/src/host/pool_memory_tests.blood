@@ -21,22 +21,30 @@ test "sampling follows both limits and compares parent usage to parent limits" {
     provide { JamRuntimeApi, std.sys.Host } {
         let parent = get_unique_temp_path("pool_pressure", "dir")
         let leaf = "$parent/leaf"
-        let paths: Vec<str> = [parent.clone(), leaf.clone()]
+        let paths: Vec<PoolLevel> = [PoolLevel { dir: parent.clone(), last: PoolCounters {} }, PoolLevel { dir: leaf.clone(), last: PoolCounters {} }]
         let _ = try {
             std.sys.Fs.make_dir_all(leaf)?
-            assert pool_sample_pressure(paths) == .Room
+            assert pool_sample_pressure(mut paths) == .Room
             std.sys.Fs.write_atomic("$leaf/memory.current", "960\n")?
             std.sys.Fs.write_atomic("$leaf/memory.max", "max\n")?
             std.sys.Fs.write_atomic("$leaf/memory.high", "1000\n")?
-            assert pool_sample_pressure(paths) == .Tight
+            assert pool_sample_pressure(mut paths) == .Tight
+            // A soft crossing alone is insufficient once telemetry is available.
+            std.sys.Fs.write_atomic("$leaf/memory.pressure", "some avg10=0.00 total=92000\n")?
+            std.sys.Fs.write_atomic("$leaf/memory.events", "low 0\nhigh 201\n")?
+            std.sys.Fs.write_atomic("$leaf/memory.stat", "pgscan 90\npgsteal 40\n")?
+            assert pool_sample_pressure(mut paths) == .Hold
+            std.sys.Fs.write_atomic("$leaf/memory.pressure", "some avg10=0.00 total=95000\n")?
+            assert pool_sample_pressure(mut paths) == .Tight
+            assert pool_sample_pressure(mut paths) == .Hold
             std.sys.Fs.write_atomic("$leaf/memory.high", "max\n")?
             std.sys.Fs.write_atomic("$parent/memory.current", "1700\n")?
             std.sys.Fs.write_atomic("$parent/memory.max", "2000\n")?
-            assert pool_sample_pressure(paths) == .Hold
+            assert pool_sample_pressure(mut paths) == .Hold
             std.sys.Fs.write_atomic("$parent/memory.current", "1950\n")?
-            assert pool_sample_pressure(paths) == .Tight
+            assert pool_sample_pressure(mut paths) == .Tight
             std.sys.Fs.write_atomic("$parent/memory.max", "max\n")?
-            assert pool_sample_pressure(paths) == .Room
+            assert pool_sample_pressure(mut paths) == .Room
             std.sys.Fs.remove_tree(parent)?
             true
         } catch { std.sys.IoError { .. } => { assert false; false } }
@@ -64,5 +72,81 @@ test "memory control has separate trim and recovery thresholds and bounded steps
         let restored = shrunk
         for _ in 0..16 { restored = pool_next_ceiling(maximum, restored, live, .Room) }
         shrunk >= 1 && shrunk <= ceiling && restored == maximum
+    }
+}
+
+test "kernel counter parser ignores similarly named fields and missing samples" {
+    let stats = "pgscan_direct 914\npgsteal_direct 900\npgscan 1234\npgsteal 1011\n"
+    assert pool_field(stats, "pgscan") == .Some(1234)
+    assert pool_field(stats, "pgsteal") == .Some(1011)
+    assert pool_field("high 999999999999999999999\n", "high").is_none()
+    assert pool_field("high 1 2\n", "high").is_none()
+    assert pool_psi_total("full avg10=0 total=321\n").is_none()
+    assert pool_psi_total("some avg10=0.00 avg60=0.00 avg300=0.00 total=735\nfull avg10=0 total=12\n") == .Some(735)
+    assert pool_psi_total("some total=bad\n").is_none()
+    assert pool_delta(.Some(983), .Some(10)) == 0
+    assert pool_delta(.None, .Some(1000000)) == 0
+}
+
+test "soft limits require current stalls or reclaim and never replay cumulative history" {
+    let base = PoolCounters { stalled_us: .Some(120000), scanned: .Some(2400), reclaimed: .Some(1700), high: .Some(200) }
+    assert pool_feedback(true, PoolCounters {}, base) == .Hold
+    assert pool_feedback(true, base, base) == .Hold
+    assert pool_feedback(false, base, base) == .Room
+    let cur = base
+    cur.stalled_us = .Some(120335)
+    cur.high = .Some(235)
+    assert pool_feedback(true, base, cur) == .Hold
+    cur.scanned = .Some(2500)
+    cur.reclaimed = .Some(1790)
+    assert pool_feedback(true, base, cur) == .Hold
+    cur.reclaimed = .Some(1710)
+    assert pool_feedback(true, base, cur) == .Tight
+    assert pool_feedback(false, base, cur) == .Room
+    cur.stalled_us = .Some(121000)
+    assert pool_feedback(false, base, cur) == .Tight
+    cur = base
+    cur.stalled_us = .Some(121000)
+    assert pool_feedback(true, base, cur) == .Tight
+    cur = base
+    cur.high = .Some(328)
+    assert pool_feedback(true, base, cur) == .Tight
+    assert pool_feedback(true, cur, base) == .Hold
+    assert pool_feedback(true, base, PoolCounters {}) == .Tight
+    verify.property(verify.TrialOptions { seed: 931, trials: 128, name: "no-stale-pressure" }) { mut t =>
+        let x = t.uint_span(0, 1000000000)
+        let y = t.uint_span(0, 1000000000)
+        let past = PoolCounters { high: .Some(x), stalled_us: .Some(y) }
+        let reset = PoolCounters { high: .Some(x / 2), stalled_us: .Some(y / 2) }
+        pool_feedback(true, past, reset) == .Hold && pool_feedback(false, past, reset) == .Room
+    }
+}
+
+test "Linux memory watcher shares a nonblocking descriptor and reports changes" {
+    if std.os.target() is .Linux {
+        provide { JamRuntimeApi, std.sys.Host } {
+            let d = get_unique_temp_path("pool_watch", "dir")
+            let _ = try {
+                std.sys.Fs.make_dir_all(d)?
+                std.sys.Fs.write_atomic("$d/high", "max\n")?
+                std.sys.Fs.write_atomic("$d/events", "high 0\n")?
+                let fd = JamRuntimeApi.watch_changes(-1, "$d/high")
+                assert fd >= 0
+                assert JamRuntimeApi.watch_changes(fd, "$d/events") == fd
+                assert JamRuntimeApi.watch_changes(fd, "$d/missing") < 0
+                let buf: [u8; 512] = [0; 512]
+                assert JamRuntimeApi.fd_read(fd, mut buf) == -2
+                std.sys.Fs.write("$d/events", [104, 105, 103, 104, 32, 49, 10])?
+                assert wait_readable_timeout(fd, 500) == 1
+                assert JamRuntimeApi.fd_read(fd, mut buf) > 0
+                JamRuntimeApi.fd_close(fd)
+                std.sys.Fs.remove_tree(d)?
+                true
+            } catch { std.sys.IoError { .. } => { assert false; false } }
+        }
+    } else {
+        provide { JamRuntimeApi } {
+            assert JamRuntimeApi.watch_changes(-1, "/") == -1
+        }
     }
 }
