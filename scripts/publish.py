@@ -28,17 +28,18 @@ import sys
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from jam_lib.changes import (  # noqa: E402
+from lib.changes import (  # noqa: E402
     BASELINE_VERSIONS,
     PACKAGE_NAME,
+    configure_git_bot,
     find_version_introduction_commit,
     get_changelog_entry,
     get_current_version,
     get_local_tag_target,
     get_remote_tag_target,
 )
-from jam_lib.common import parse_toolchain_version  # noqa: E402
-from jam_lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
+from lib.common import parse_toolchain_version  # noqa: E402
+from lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
 
 RELEASE_TARGETS: tuple[str, ...] = ("darwin-arm64", "linux-x64", "linux-arm64")
 _NPM_SEMVER_RE = re.compile(
@@ -198,18 +199,7 @@ def run_tag() -> None:
         return
 
     if not local_target:
-        subprocess.run(
-            ["git", "config", "user.name", "github-actions[bot]"], check=True
-        )
-        subprocess.run(
-            [
-                "git",
-                "config",
-                "user.email",
-                "41898282+github-actions[bot]@users.noreply.github.com",
-            ],
-            check=True,
-        )
+        configure_git_bot()
         subprocess.run(["git", "tag", tag, target_commit], check=True)
         print(f"Created tag {tag} -> {target_commit[:12]}")
 

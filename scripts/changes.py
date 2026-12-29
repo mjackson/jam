@@ -10,17 +10,19 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from jam_lib.changes import (  # noqa: E402
+from lib.changes import (  # noqa: E402
     PACKAGE_BLOOD_PATHS,
+    PKG_VERSION_RE,
+    SRC_VERSION_RE,
     VERSION_BLOOD_PATH,
     delete_change_files,
     format_validation_errors,
@@ -35,18 +37,22 @@ from jam_lib.changes import (  # noqa: E402
 )
 
 
-def cmd_validate() -> int:
+def _load_valid_release() -> tuple[bool, dict | None]:
     result = parse_change_files()
     if not result["valid"]:
         print("Change file validation failed:\n", file=sys.stderr)
         print(format_validation_errors(result["errors"]), file=sys.stderr)
-        return 1
+        return False, None
+    return True, result["release"]
 
-    release = result["release"]
+
+def cmd_validate() -> int:
+    ok, release = _load_valid_release()
+    if not ok:
+        return 1
     if not release:
         print("No pending change files found.")
         return 0
-
     count = len(release["changes"])
     suffix = "" if count == 1 else "s"
     print(
@@ -57,17 +63,12 @@ def cmd_validate() -> int:
 
 
 def cmd_preview() -> int:
-    result = parse_change_files()
-    if not result["valid"]:
-        print("Change file validation failed:\n", file=sys.stderr)
-        print(format_validation_errors(result["errors"]), file=sys.stderr)
+    ok, release = _load_valid_release()
+    if not ok:
         return 1
-
-    release = result["release"]
     if not release:
         print("No pending change files to release.")
         return 0
-
     print(
         f"Next release: {release['packageName']} "
         f"{release['currentVersion']} -> {release['nextVersion']} ({release['bump']})\n"
@@ -78,22 +79,10 @@ def cmd_preview() -> int:
     return 0
 
 
-def cmd_version(argv: list[str]) -> int:
-    skip_commit = False
-    for arg in argv:
-        if arg == "--no-commit":
-            skip_commit = True
-        else:
-            print(f"Unknown option for version: {arg}", file=sys.stderr)
-            return 1
-
-    result = parse_change_files()
-    if not result["valid"]:
-        print("Change file validation failed:\n", file=sys.stderr)
-        print(format_validation_errors(result["errors"]), file=sys.stderr)
+def cmd_version(skip_commit: bool) -> int:
+    ok, release = _load_valid_release()
+    if not ok:
         return 1
-
-    release = result["release"]
     if not release:
         print("No pending change files to version.")
         return 0
@@ -146,35 +135,9 @@ def cmd_version(argv: list[str]) -> int:
     return 0
 
 
-def cmd_verify_release_pr(argv: list[str]) -> int:
-    base_sha = ""
-    i = 0
-    while i < len(argv):
-        if argv[i] == "--base":
-            if base_sha:
-                print("Duplicate --base option", file=sys.stderr)
-                return 1
-            if i + 1 >= len(argv) or not argv[i + 1] or argv[i + 1].startswith("-"):
-                print("Missing value for --base", file=sys.stderr)
-                return 1
-            base_sha = argv[i + 1]
-            i += 2
-        elif argv[i].startswith("--base="):
-            if base_sha:
-                print("Duplicate --base option", file=sys.stderr)
-                return 1
-            base_sha = argv[i].split("=", 1)[1]
-            if not base_sha or base_sha.startswith("-"):
-                print("Missing or invalid value for --base", file=sys.stderr)
-                return 1
-            i += 1
-        else:
-            print(f"Unknown option for verify-release-pr: {argv[i]}", file=sys.stderr)
-            return 1
-
-    if not base_sha:
-        print("Usage: python3 scripts/changes.py verify-release-pr --base <sha>", file=sys.stderr)
-        return 1
+def cmd_verify_release_pr(base_sha: str) -> int:
+    if not base_sha or base_sha.startswith("-"):
+        raise ValueError(f"Invalid --base value: {base_sha!r}")
 
     version = get_current_version()
 
@@ -193,19 +156,19 @@ def cmd_verify_release_pr(argv: list[str]) -> int:
         raise AssertionError("npm/package.json modified fields other than version")
 
     # Verify each packages/*/package.blood only changed its top-level version literal.
-    pkg_ver_re = re.compile(r'^(\s*version:\s*)"[^"]+"', re.MULTILINE)
     for rel_path in PACKAGE_BLOOD_PATHS:
         base_text = show_base(rel_path)
         head_text = Path(rel_path).read_text(encoding="utf-8")
-        expected = pkg_ver_re.sub(lambda m: f'{m.group(1)}"{version}"', base_text, count=1)
+        expected = PKG_VERSION_RE.sub(lambda m: f'{m.group(1)}"{version}"', base_text, count=1)
         if head_text != expected:
             raise AssertionError(f"{rel_path} modified content other than version")
 
     # Verify packages/cli/src/version.blood only changed the jam_version() literal.
-    src_ver_re = re.compile(r'(pub fn jam_version\(\) -> str \{\s*)"[^"]+"(\s*\})')
     base_ver = show_base(VERSION_BLOOD_PATH)
     head_ver = Path(VERSION_BLOOD_PATH).read_text(encoding="utf-8")
-    expected_ver = src_ver_re.sub(lambda m: f'{m.group(1)}"{version}"{m.group(2)}', base_ver, count=1)
+    expected_ver = SRC_VERSION_RE.sub(
+        lambda m: f'{m.group(1)}"{version}"{m.group(3)}', base_ver, count=1
+    )
     if head_ver != expected_ver:
         raise AssertionError(f"{VERSION_BLOOD_PATH} modified content other than version")
 
@@ -213,41 +176,41 @@ def cmd_verify_release_pr(argv: list[str]) -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
-    if not argv:
-        print(
-            "Usage: python3 scripts/changes.py "
-            "{validate | preview | version [--no-commit] | verify-release-pr --base <sha>}",
-            file=sys.stderr,
-        )
-        return 1
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Manage .changes/ files, version bumps, and release PR checks."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("validate", help="Validate pending change files.")
+    sub.add_parser("preview", help="Preview the next version and changelog section.")
+    ver_p = sub.add_parser("version", help="Bump versions, update changelog, and commit.")
+    ver_p.add_argument("--no-commit", action="store_true", help="Skip git commit.")
+    verify_p = sub.add_parser(
+        "verify-release-pr", help="Verify a release PR only modifies version literals."
+    )
+    verify_p.add_argument("--base", required=True, help="Base commit SHA to diff against.")
+    return parser
 
-    cmd, rest = argv[0], argv[1:]
+
+def main(argv: list[str]) -> int:
     try:
-        if cmd == "validate":
-            if rest:
-                print(f"Unexpected arguments for validate: {' '.join(rest)}", file=sys.stderr)
-                return 1
+        args = _build_parser().parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+
+    try:
+        if args.command == "validate":
             return cmd_validate()
-        if cmd == "preview":
-            if rest:
-                print(f"Unexpected arguments for preview: {' '.join(rest)}", file=sys.stderr)
-                return 1
+        if args.command == "preview":
             return cmd_preview()
-        if cmd == "version":
-            return cmd_version(rest)
-        if cmd == "verify-release-pr":
-            return cmd_verify_release_pr(rest)
-        print(
-            f"Unknown subcommand: {cmd}\n"
-            "Usage: python3 scripts/changes.py "
-            "{validate | preview | version [--no-commit] | verify-release-pr --base <sha>}",
-            file=sys.stderr,
-        )
-        return 1
+        if args.command == "version":
+            return cmd_version(args.no_commit)
+        if args.command == "verify-release-pr":
+            return cmd_verify_release_pr(args.base)
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    return 1
 
 
 if __name__ == "__main__":

@@ -7,7 +7,9 @@ never leak into releases.
 
 from __future__ import annotations
 
+import argparse
 import gzip
+import io
 import os
 from pathlib import Path
 import re
@@ -15,13 +17,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from jam_lib.changes import get_current_version  # noqa: E402
-from jam_lib.common import (  # noqa: E402
+from lib.changes import get_current_version  # noqa: E402
+from lib.common import (  # noqa: E402
     ManagedProcess,
     free_port,
     host_target,
@@ -56,17 +59,6 @@ def _detect_target() -> str:
     return target
 
 
-def _find_in_path(executable: str) -> str | None:
-    path_env = os.environ.get("PATH", "")
-    for directory in path_env.split(os.pathsep):
-        if not directory:
-            continue
-        candidate = Path(directory) / executable
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
 def _locate_blood(toolchain_version: str) -> str:
     env_blood = os.environ.get("BLOOD")
     if env_blood:
@@ -74,7 +66,7 @@ def _locate_blood(toolchain_version: str) -> str:
             if not Path(env_blood).exists():
                 raise RuntimeError(f"BLOOD binary not found at {env_blood}")
             return os.path.realpath(env_blood)
-        found = _find_in_path(env_blood)
+        found = shutil.which(env_blood)
         if not found:
             raise RuntimeError(
                 f'BLOOD="{env_blood}" was not found as an executable in PATH.'
@@ -83,7 +75,7 @@ def _locate_blood(toolchain_version: str) -> str:
 
     home = Path.home()
     candidates = [
-        _find_in_path("blood"),
+        shutil.which("blood"),
         str(home / ".blood" / "bin" / "blood"),
         str(home / ".blood" / "toolchains" / f"v{toolchain_version}" / "blood"),
     ]
@@ -126,7 +118,7 @@ def _locate_blood_home(blood_bin: str, toolchain_version: str) -> Path:
 
 
 def _locate_clang_dir(excluded_dir: str) -> str:
-    clang_path = _find_in_path("clang")
+    clang_path = shutil.which("clang")
     if not clang_path:
         raise RuntimeError(
             "System clang is required for the relocated `jam build` smoke test."
@@ -375,6 +367,19 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
 
 
 def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Assemble and smoke-test a relocatable native jam release archive."
+    )
+    parser.add_argument(
+        "--stage",
+        default=None,
+        help="Optional destination path to copy the verified jam binary.",
+    )
+    args = parser.parse_args(argv)
+    if args.stage is not None and not args.stage:
+        raise RuntimeError("Missing path argument for --stage")
+    stage_path: Path | None = Path(args.stage).resolve() if args.stage else None
+
     version = get_current_version()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise RuntimeError(f"Invalid version: {version!r}")
@@ -384,14 +389,6 @@ def main(argv: list[str]) -> int:
     tool = _locate_blood(toolchain_version)
     blood_home = _locate_blood_home(tool, toolchain_version)
     clang_dir = _locate_clang_dir(os.path.dirname(tool))
-
-    stage_path: Path | None = None
-    if "--stage" in argv:
-        stage_idx = argv.index("--stage")
-        stage_arg = argv[stage_idx + 1] if stage_idx + 1 < len(argv) else ""
-        if not stage_arg or stage_arg.startswith("-"):
-            raise RuntimeError("Missing path argument for --stage")
-        stage_path = Path(stage_arg).resolve()
 
     name = f"jam-{version}-{target}"
     dist = Path(".cache/dist").resolve()
@@ -492,45 +489,21 @@ def main(argv: list[str]) -> int:
             Path("packages/runtime/vendor/quickjs-ng/LICENSE").read_bytes(),
         )
 
-        for rel_file in files:
-            full = root / rel_file
-            full.chmod(0o755 if rel_file == "bin/jam" else 0o644)
-            os.utime(full, (0, 0))
-
-        tar_ver = subprocess.check_output(["tar", "--version"], text=True)
-        if "bsdtar" in tar_ver:
-            tar_flags = [
-                "--no-xattrs",
-                "--no-mac-metadata",
-                "--uid",
-                "0",
-                "--gid",
-                "0",
-                "--uname",
-                "root",
-                "--gname",
-                "root",
-            ]
-        else:
-            tar_flags = ["--owner=0", "--group=0", "--numeric-owner"]
-
-        tar_env = dict(os.environ, COPYFILE_DISABLE="1")
-        tar_bytes = subprocess.check_output(
-            [
-                "tar",
-                "--format",
-                "ustar",
-                *tar_flags,
-                "-cf",
-                "-",
-                *[f"{name}/{f}" for f in sorted(files)],
-            ],
-            cwd=temp,
-            env=tar_env,
-            timeout=SMOKE_TIMEOUT_SEC,
-        )
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for rel_file in sorted(files):
+                data = (root / rel_file).read_bytes()
+                info = tarfile.TarInfo(name=f"{name}/{rel_file}")
+                info.size = len(data)
+                info.mode = 0o755 if rel_file == "bin/jam" else 0o644
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = 0
+                tf.addfile(info, io.BytesIO(data))
         archive = f"{name}.tar.gz"
-        gz_bytes = gzip.compress(tar_bytes, compresslevel=9, mtime=0)
+        gz_bytes = gzip.compress(tar_buf.getvalue(), compresslevel=9, mtime=0)
         (temp / archive).write_bytes(gz_bytes)
         subprocess.run(
             ["tar", "-xzf", str(temp / archive), "-C", str(test_dir)],

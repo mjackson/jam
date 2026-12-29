@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SCRIPTS_DIR = os.path.join(ROOT, "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from jam_lib.common import ManagedProcess, free_port  # noqa: E402
+from lib.common import ManagedProcess, free_port  # noqa: E402
 JAM_BIN = os.path.join(ROOT, "jam")
 JAM_BENCH_BIN = os.path.join(ROOT, ".cache", "jam-bench")
 BUN_BIN = shutil.which("bun") or os.environ.get("BUN_BIN") or ""

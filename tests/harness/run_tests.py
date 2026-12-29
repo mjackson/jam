@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import shutil
@@ -20,7 +21,7 @@ BUNDLE_TEST_BIN = REPO_ROOT / ".cache" / "jam-bundle-test"
 _SCRIPTS_DIR = str(REPO_ROOT / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from jam_lib.common import ManagedProcess, free_port, http_request, run_checked  # noqa: E402
+from lib.common import ManagedProcess, free_port, http_request, run_checked  # noqa: E402
 
 NODE_EVAL_ESM_SCRIPT = r"""
 import fs from "node:fs";
@@ -231,26 +232,18 @@ def _run_node_esm(
 
 
 def main(argv: list[str]) -> int:
-    app_filter: str | None = None
-    skip_layer3 = False
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--app":
-            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
-                raise RuntimeError("Missing value for --app")
-            app_filter = argv[i + 1]
-            i += 2
-        elif arg.startswith("--app="):
-            app_filter = arg.split("=", 1)[1]
-            if not app_filter:
-                raise RuntimeError("Missing value for --app")
-            i += 1
-        elif arg == "--esm-only":
-            skip_layer3 = True
-            i += 1
-        else:
-            raise RuntimeError(f"Unknown argument: {arg}")
+    parser = argparse.ArgumentParser(
+        description="Run differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E) app tests."
+    )
+    parser.add_argument("--app", default=None, help="Filter tests to apps matching substring.")
+    parser.add_argument(
+        "--esm-only", action="store_true", help="Skip Layer 3 Jam HTTP E2E and security tests."
+    )
+    args = parser.parse_args(argv)
+    if args.app is not None and not args.app:
+        raise RuntimeError("Missing value for --app")
+    app_filter: str | None = args.app
+    skip_layer3: bool = args.esm_only
 
     if not JAM_BIN.exists():
         raise RuntimeError(f"jam binary not found at {JAM_BIN}; run 'make build' first")
