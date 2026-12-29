@@ -1069,7 +1069,7 @@ priv fn hs_update_ev(mut hs: HostServer, fd: i32, old_mask: u32, new_mask: u32, 
 
 priv fn hs_sync_listener_ev(mut hs: HostServer) needs { JamRuntimeApi } {
     if hs.srv_fd < 0 { return }
-    let can_accept = hs.active_client_count < hs.cfg.max_connections
+    let can_accept = hs.memory.cut_until_ns == 0 && hs.active_client_count < hs.cfg.max_connections
         && (hs.max_requests == 0 || hs.served < hs.max_requests)
     let want: u32 = if can_accept { JAM_EV_READ } else { 0u32 }
     let tok = conn_token_pack(TOKEN_KIND_LISTENER, 1u32, 0u32)
@@ -2804,6 +2804,7 @@ priv fn hs_has_pending_tx(hs: HostServer) -> bool {
 }
 
 priv struct HostMemory {
+    cut_until_ns: u64 = 0
     levels: Vec<PoolLevel>
     watch_fd: i32 = -1
     interval_ms: i32 = 0
@@ -2839,14 +2840,61 @@ priv fn hs_memory_new(enabled: bool, ev_fd: i32) -> HostMemory needs { JamRuntim
     move mem
 }
 
+priv fn hs_schedule_memory(mut mem: HostMemory, now_ns: u64, delay: i32) {
+    mem.interval_ms = delay
+    mem.next_ns = now_ns + delay.to_u64() * 1000000
+}
+
+// Retire only idle processes. Their address spaces can outlive their pool
+// slots, so briefly leave incoming connections on the kernel backlog while
+// existing client, worker and launcher events continue to make progress.
+priv fn hs_check_memory_cut(mut hs: HostServer, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    let limit = pool_check_cuts(mut hs.memory.levels, hs.pool.total_live) ?? { return false }
+    hs_drop_spare(mut hs)
+    let ordinary = pool_next_ceiling(hs.pool.max_workers, hs.pool.admission_ceiling, hs.pool.total_live, .Tight)
+    hs.pool.admission_ceiling = if limit < ordinary { limit } else { ordinary }
+    let batch = hs.pool.total_live
+    hs_trim_pool(mut hs, now_ns, batch)
+    hs.memory.cut_until_ns = now_ns + POOL_DRAIN_TIMEOUT_NS
+    hs_schedule_memory(mut hs.memory, now_ns, POOL_DRAIN_MS)
+    true
+}
+
 priv fn hs_sample_memory(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
-    let signal = pool_sample_pressure(mut hs.memory.levels)
+    if hs_check_memory_cut(mut hs, now_ns) { return }
+    if hs.memory.cut_until_ns != 0 {
+        if now_ns < hs.memory.cut_until_ns && pool_above_high(hs.memory.levels) {
+            hs_trim_pool(mut hs, now_ns)
+            hs_schedule_memory(mut hs.memory, now_ns, POOL_DRAIN_MS)
+            return
+        }
+        hs.memory.cut_until_ns = 0
+        hs_schedule_memory(mut hs.memory, now_ns, POOL_SAMPLE_MS)
+        return
+    }
+    let (signal, mild) = pool_feedback_sample(mut hs.memory.levels, hs.pool.total_live)
+    if mild is .Some(limit) {
+        hs_drop_spare(mut hs)
+        if limit < hs.pool.admission_ceiling { hs.pool.admission_ceiling = limit }
+        hs_trim_pool(mut hs, now_ns)
+        hs_schedule_memory(mut hs.memory, now_ns, POOL_SAMPLE_MS)
+        return
+    }
+    // Pending launches are counted in total_live before the kernel charges
+    // their pages. Do not grow into this transient gap.
+    if signal == .Room && !hs.launch_queue.is_empty() && hs.pool.admission_ceiling < hs.pool.max_workers {
+        for level in hs.memory.levels {
+            if (level.previous_high ?? 18446744073709551615u64) != 18446744073709551615u64 {
+                signal = .Hold
+                break
+            }
+        }
+    }
     hs_apply_pressure(mut hs, signal, now_ns)
     let delay = if hs.pool.total_live > hs.pool.admission_ceiling { 5 }
         else if signal != .Room || hs.pool.admission_ceiling < hs.pool.max_workers || hs.memory.watch_fd < 0 { POOL_SAMPLE_MS }
         else { 0 }
-    hs.memory.interval_ms = delay
-    hs.memory.next_ns = now_ns + delay.to_u64() * 1000000
+    hs_schedule_memory(mut hs.memory, now_ns, delay)
 }
 
 priv fn hs_apply_pressure(mut hs: HostServer, signal: PoolPressure, now_ns: u64) needs { JamRuntimeApi } {
@@ -2859,8 +2907,8 @@ priv fn hs_apply_pressure(mut hs: HostServer, signal: PoolPressure, now_ns: u64)
     hs_trim_pool(mut hs, now_ns)
 }
 
-priv fn hs_trim_pool(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
-    for _ in 0..POOL_TRIM_BATCH {
+priv fn hs_trim_pool(mut hs: HostServer, now_ns: u64, batch: u32 = POOL_TRIM_BATCH) needs { JamRuntimeApi } {
+    for _ in 0..batch {
         if hs.pool.total_live <= hs.pool.admission_ceiling { break }
         let slot = pool_idle_victim(hs.pool, true) ?? { break }
         hs_stop_worker_slot(mut hs, slot.to_u64(), false, now_ns, true)
@@ -3227,7 +3275,11 @@ priv fn hs_step_tx(
                 JamRuntimeApi.fd_close(fd)
                 hs.memory.watch_fd = -1
             }
-            if hs.memory.interval_ms == 0 { hs_sample_memory(mut hs, now_ns) }
+            if !hs_check_memory_cut(mut hs, now_ns) && hs.memory.interval_ms == 0 {
+                // Defer fresh file opens until a coalesced limit change can
+                // be observed through the pre-opened descriptors.
+                hs_schedule_memory(mut hs.memory, now_ns, POOL_DRAIN_MS)
+            }
             continue
         }
         if conn_token_kind(tok) == TOKEN_KIND_LAUNCHER {
@@ -3465,6 +3517,9 @@ priv fn hs_step_tx(
         let ev = events[i]
         let kind = conn_token_kind(tok)
         if kind == TOKEN_KIND_LISTENER {
+            // Listener readiness can race the change notification. Even
+            // accept() itself can be throttled before the first worker exits.
+            if hs.memory.cut_until_ns != 0 || hs_check_memory_cut(mut hs, now_ns) { continue }
             if (ev & JAM_EV_READ) != 0u32 {
                 while hs.active_client_count < hs.cfg.max_connections
                     && (hs.max_requests == 0 || hs.served < hs.max_requests)
@@ -3559,9 +3614,9 @@ priv fn hs_step_tx(
         hs_coarse_sweep(mut hs, now_ns)
     }
 
-    if !hs.launch_writable && !hs.launch_queue.is_empty() {
+    if hs.memory.cut_until_ns == 0 && !hs.launch_writable && !hs.launch_queue.is_empty() {
         hs_launch_next(mut hs, now_ns)
-    } else if hs.use_pool && hs.launch_queue.is_empty() && hs.fork_token == 0 {
+    } else if hs.memory.cut_until_ns == 0 && hs.use_pool && hs.launch_queue.is_empty() && hs.fork_token == 0 {
         hs_maybe_launch_spare(mut hs)
     }
     !hs.fatal_err && (hs.use_pool || !hs.single_worker_dead)
