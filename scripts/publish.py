@@ -16,6 +16,7 @@ Modes:
 
 from __future__ import annotations
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -40,6 +41,10 @@ from jam_lib.common import parse_toolchain_version  # noqa: E402
 from jam_lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
 
 RELEASE_TARGETS: tuple[str, ...] = ("darwin-arm64", "linux-x64", "linux-arm64")
+_NPM_SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 
 def _write_outputs(values: dict[str, str]) -> None:
@@ -212,15 +217,13 @@ def run_tag() -> None:
     print(f"Pushed tag {tag} to origin.")
 
 
-def run_release_notes(argv: list[str]) -> None:
+def run_release_notes(out_path: str | None = None) -> None:
     version = get_current_version()
     entry = get_changelog_entry(version)
     body = (entry["body"].strip() if entry and entry.get("body") else "") or f"Release v{version}"
 
-    if "--out" in argv:
-        out_idx = argv.index("--out")
-        out_path = argv[out_idx + 1] if out_idx + 1 < len(argv) else ""
-        if not out_path or out_path.startswith("-"):
+    if out_path is not None:
+        if not out_path:
             raise RuntimeError("Missing file path argument for --out")
         Path(out_path).write_text(body + "\n", encoding="utf-8")
         print(f"Wrote release notes for v{version} to {out_path}")
@@ -228,19 +231,9 @@ def run_release_notes(argv: list[str]) -> None:
         sys.stdout.write(body + "\n")
 
 
-def _flag_value(argv: list[str], flag: str) -> str | None:
-    if flag not in argv:
-        return None
-    idx = argv.index(flag)
-    val = argv[idx + 1] if idx + 1 < len(argv) else ""
-    if not val or val.startswith("-"):
-        raise RuntimeError(f"Missing file or value argument for {flag}")
-    return val
-
-
-def run_sbom(argv: list[str]) -> None:
-    version = _flag_value(argv, "--version") or os.environ.get("VERSION") or get_current_version()
-    dist_dir = Path(_flag_value(argv, "--dist") or "dist")
+def run_sbom(version_arg: str | None = None, dist_arg: str | None = None) -> None:
+    version = version_arg or os.environ.get("VERSION") or get_current_version()
+    dist_dir = Path(dist_arg or "dist")
     expected_archives = sorted(f"jam-{version}-{t}.tar.gz" for t in RELEASE_TARGETS)
     actual_files = sorted(p.name for p in dist_dir.iterdir())
     if actual_files != expected_archives:
@@ -302,17 +295,22 @@ def run_sbom(argv: list[str]) -> None:
     print(f"Wrote SBOM for jam@{version} to {out_path}")
 
 
-def run_check_npm(argv: list[str]) -> None:
-    expected_version = _flag_value(argv, "--version") or os.environ.get("VERSION")
+def run_check_npm(version_arg: str | None = None) -> None:
+    expected_version = version_arg or os.environ.get("VERSION")
     if not expected_version:
         raise RuntimeError("Missing expected version (pass --version or set VERSION)")
 
     npm_ver = subprocess.check_output(["npm", "--version"], text=True).strip()
-    core_parts = npm_ver.split("-", 1)[0].split("+")[0].split(".")
-    if len(core_parts) < 3:
+    match = _NPM_SEMVER_RE.fullmatch(npm_ver)
+    if not match:
         raise RuntimeError(f"Could not parse npm version: {npm_ver}")
-    maj, min_, pat = (int(x) for x in core_parts[:3])
-    ok = maj > 11 or (maj == 11 and (min_ > 5 or (min_ == 5 and pat >= 1)))
+    maj, min_, pat = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4)
+    ok = (
+        maj > 11
+        or (maj == 11 and min_ > 5)
+        or (maj == 11 and min_ == 5 and (pat > 1 or (pat == 1 and prerelease is None)))
+    )
     if not ok:
         raise RuntimeError(
             f"npm >= 11.5.1 required for OIDC Trusted Publishing, found {npm_ver}"
@@ -326,26 +324,48 @@ def run_check_npm(argv: list[str]) -> None:
     print(f"npm {npm_ver} ready to publish jam@{pkg_ver}")
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Release helper for publish.yml.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--tag", action="store_true")
+    mode.add_argument("--release-notes", action="store_true")
+    mode.add_argument("--sbom", action="store_true")
+    mode.add_argument("--check-npm", action="store_true")
+    parser.add_argument("--out", default=None, help="Output file for --release-notes.")
+    parser.add_argument("--version", default=None, help="Target version for --sbom/--check-npm.")
+    parser.add_argument("--dist", default=None, help="Archive directory for --sbom.")
+    return parser
+
+
 def main(argv: list[str]) -> int:
+    parser = _build_parser()
     try:
-        if "--check" in argv:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+
+    if args.out is not None and not args.release_notes:
+        print("--out is only valid with --release-notes", file=sys.stderr)
+        return 1
+    if args.dist is not None and not args.sbom:
+        print("--dist is only valid with --sbom", file=sys.stderr)
+        return 1
+    if args.version is not None and not (args.sbom or args.check_npm):
+        print("--version is only valid with --sbom or --check-npm", file=sys.stderr)
+        return 1
+
+    try:
+        if args.check:
             run_check()
-        elif "--tag" in argv:
+        elif args.tag:
             run_tag()
-        elif "--release-notes" in argv:
-            run_release_notes(argv)
-        elif "--sbom" in argv:
-            run_sbom(argv)
-        elif "--check-npm" in argv:
-            run_check_npm(argv)
-        else:
-            print(
-                "Usage: python3 scripts/publish.py "
-                "[--check | --tag | --release-notes [--out FILE] | "
-                "--sbom [--version VER] [--dist DIR] | --check-npm --version VER]",
-                file=sys.stderr,
-            )
-            return 1
+        elif args.release_notes:
+            run_release_notes(args.out)
+        elif args.sbom:
+            run_sbom(args.version, args.dist)
+        elif args.check_npm:
+            run_check_npm(args.version)
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1

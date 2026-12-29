@@ -151,15 +151,21 @@ def cmd_verify_release_pr(argv: list[str]) -> int:
     i = 0
     while i < len(argv):
         if argv[i] == "--base":
-            if i + 1 >= len(argv) or not argv[i + 1]:
+            if base_sha:
+                print("Duplicate --base option", file=sys.stderr)
+                return 1
+            if i + 1 >= len(argv) or not argv[i + 1] or argv[i + 1].startswith("-"):
                 print("Missing value for --base", file=sys.stderr)
                 return 1
             base_sha = argv[i + 1]
             i += 2
         elif argv[i].startswith("--base="):
+            if base_sha:
+                print("Duplicate --base option", file=sys.stderr)
+                return 1
             base_sha = argv[i].split("=", 1)[1]
-            if not base_sha:
-                print("Missing value for --base", file=sys.stderr)
+            if not base_sha or base_sha.startswith("-"):
+                print("Missing or invalid value for --base", file=sys.stderr)
                 return 1
             i += 1
         else:
