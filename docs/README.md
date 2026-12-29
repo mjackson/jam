@@ -17,11 +17,16 @@ Zero-JIT, isolated JavaScript workers in under 1ms. `jam` compiles TypeScript an
 
 ### Reference
 
-6. **[Web APIs & CLI Reference](./06-web-apis-and-cli-reference.md)** — Built-in Web Platform globals, usage examples, and the full CLI reference.
+6. **[CLI Reference](./06-cli-reference.md)** — Complete `jam` CLI commands, flags, exit codes, and environment notes.
+
+### Appendices
+
+A. **[Appendix A: Supported APIs](./appendix-a-supported-apis.md)** — Supported Web Platform and Node.js compatibility APIs with links to MDN and Node.js documentation.
 
 ## Further Reading
 
 - [Examples](../examples/) — Runnable worker apps (`hello`, `aot-compute`, `web-api`, `multi-file`).
+- [Benchmarks](../bench/README.md) — Latest benchmark summary, raw results, and reproduction instructions.
 - [Architecture Design (DESIGN.md)](../DESIGN.md) — System internals, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC protocol, and host networking engine.
 - [Development Guide](../DEVELOPMENT.md) — Building `jam` from source, running tests, conformance suites, and benchmarks.
 
