@@ -1,0 +1,1 @@
+Reduced delays when a burst of requests arrives just as the Linux memory limit drops. `jam serve` now sizes the initial idle worker reduction to the new budget and lets memory drain before accepting more work.

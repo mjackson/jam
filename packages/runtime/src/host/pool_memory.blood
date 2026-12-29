@@ -4,6 +4,9 @@ namespace jam_runtime
 // count while in-flight requests finish. No memory reads on request dispatch.
 priv const POOL_SAMPLE_MS: i32 = 50
 priv const POOL_TRIM_BATCH: u32 = 32
+priv const POOL_DRAIN_MS: i32 = 2
+priv const POOL_DRAIN_TIMEOUT_NS: u64 = 75000000
+priv const POOL_CUT_RESERVE: u32 = 12
 
 @derive(Copy, Eq, Hash, Show)
 priv enum PoolPressure { Tight, Hold, Room }
@@ -143,8 +146,33 @@ priv fn pool_severe_cut(previous: u64, high: u64, used: u64) -> bool {
     high < previous && used > high && used - high > high / 32
 }
 
-priv fn pool_check_cuts(mut levels: Vec<PoolLevel>) -> bool needs { JamRuntimeApi } {
-    let urgent = false
+// Estimate the worker population that fits using the observed group cost
+// per live worker. Round up the cost, avoiding a product of byte counters.
+priv fn pool_cut_ceiling(live: u32, high: u64, used: u64) -> u32 requires used > high {
+    if live <= 1 { return 1 }
+    let cost = 1 + (used - 1) / live.to_u64()
+    let fit = (high / cost).to_u32()
+    if fit <= 1 { return 1 }
+    // Reserve at most 1/16 of the estimate for charges that do not scale with
+    // worker count. Cap the reserve so large pools keep their density.
+    let reserve = fit / 16
+    if reserve > POOL_CUT_RESERVE { reserve = POOL_CUT_RESERVE }
+    fit - reserve
+}
+
+priv fn pool_above_high(levels: Vec<PoolLevel>) -> bool needs { JamRuntimeApi } {
+    for level in levels {
+        if level.current_fd < 0 { continue }
+        let high = level.previous_high ?? { continue }
+        if high == 18446744073709551615u64 { continue }
+        let used = pool_snapshot(level.current_fd) ?? { continue }
+        if used > high { return true }
+    }
+    false
+}
+
+priv fn pool_check_cuts(mut levels: Vec<PoolLevel>, live: u32) -> Option<u32> needs { JamRuntimeApi } {
+    let target: Option<u32> = .None
     for i in 0..levels.len() {
         if levels[i].high_fd < 0 { continue }
         let high = pool_snapshot(levels[i].high_fd) ?? {
@@ -158,9 +186,12 @@ priv fn pool_check_cuts(mut levels: Vec<PoolLevel>) -> bool needs { JamRuntimeAp
             pool_level_close(mut levels[i])
             continue
         }
-        if pool_severe_cut(old, high, used) { urgent = true }
+        if pool_severe_cut(old, high, used) {
+            let fit = pool_cut_ceiling(live, high, used)
+            if fit < (target ?? 4294967295u32) { target = .Some(fit) }
+        }
     }
-    urgent
+    target
 }
 
 priv fn pool_delta(old: Option<u64>, value: Option<u64>) -> u64 {
@@ -231,16 +262,15 @@ priv fn pool_feedback(near_soft: bool, prev: PoolCounters, cur: PoolCounters) ->
     .Hold
 }
 
-priv fn pool_sample_pressure(mut levels: Vec<PoolLevel>) -> PoolPressure needs { JamRuntimeApi } {
-    // Check every visible level before opening any other file, including
-    // files in an otherwise healthy ancestor of the constrained cgroup.
-    if pool_check_cuts(mut levels) { return .Tight }
+priv fn pool_feedback_sample(mut levels: Vec<PoolLevel>) -> PoolPressure needs { JamRuntimeApi } {
     let result = PoolPressure.Room
     for i in 0..levels.len() {
         let dir = levels[i].dir
-        let used = pool_read_counter("$dir/memory.current") ?? { continue }
+        let current: Option<u64> = if levels[i].current_fd >= 0 { pool_snapshot(levels[i].current_fd) } else { .None }
+        if current.is_none() && levels[i].current_fd >= 0 { pool_level_close(mut levels[i]) }
+        let used = current ?? (pool_read_counter("$dir/memory.current") ?? { continue })
         let hard = pool_read_counter("$dir/memory.max") ?? 18446744073709551615u64
-        let soft = pool_read_counter("$dir/memory.high") ?? 18446744073709551615u64
+        let soft = levels[i].previous_high ?? (pool_read_counter("$dir/memory.high") ?? 18446744073709551615u64)
         let hard_state = pool_pressure(used, hard)
         let soft_state = pool_pressure(used, soft)
         let cur = pool_counters(dir)
