@@ -64,6 +64,22 @@ enum {
     GID_SUBTLE_CRYPTO,
     GID_CRYPTO_KEY,
     GID_STRUCTURED_CLONE,
+    GID_EVENT,
+    GID_CUSTOM_EVENT,
+    GID_ERROR_EVENT,
+    GID_MESSAGE_EVENT,
+    GID_EVENT_TARGET,
+    GID_ABORT_CONTROLLER,
+    GID_ABORT_SIGNAL,
+    GID_PERFORMANCE_CTOR,
+    GID_PERFORMANCE,
+    GID_SET_TIMEOUT,
+    GID_CLEAR_TIMEOUT,
+    GID_SET_INTERVAL,
+    GID_CLEAR_INTERVAL,
+    GID_QUEUE_MICROTASK,
+    GID_REPORT_ERROR,
+    GID_CONSOLE,
     GID_COUNT
 };
 
@@ -158,6 +174,15 @@ typedef struct JamWebCtx {
     JSValue str_val;
     JSValue bi_val;
     JSValue err_ctors[8];
+    JSValue et_map;
+    JSValue ev_is_trusted_get;
+    uint64_t perf_origin_mono_ns;
+    double perf_time_origin_ms;
+    uint64_t prng_s[4];
+    uint8_t prng_seeded;
+    uint32_t next_abort_signal_id;
+    uint8_t in_error_report;
+    void *console_state;
     void *crypto_store;
 } JamWebCtx;
 
@@ -244,5 +269,65 @@ JSValue jam_web_build_form_data(JSContext *ctx, JamWebCtx *wc);
 
 /* Builder implemented in web_buffer_qjs.c. */
 JSValue jam_web_build_buffer(JSContext *ctx, JamWebCtx *wc);
+
+/* Internal timer/log helpers implemented in qjs_adapter.c. */
+uint32_t jam_qjs_active_stream_id(JSContext *js_ctx);
+JamSchedOutbox *jam_qjs_get_outbox(JSContext *js_ctx);
+uint32_t jam_qjs_get_timer_nesting(JSContext *js_ctx);
+int32_t jam_qjs_arm_timer(
+    JSContext *js_ctx,
+    JSValueConst fn_or_code,
+    int is_code_str,
+    int is_interval,
+    int is_abort_timeout,
+    uint32_t delay_ms,
+    int targc,
+    JSValueConst *targv,
+    uint32_t *out_id
+);
+void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid, int allow_abort_timeout);
+void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len);
+
+/* Events implemented in web_events_qjs.c. */
+int jam_web_events_init_runtime(JSRuntime *rt, JamWebClasses *cls);
+JSValue jam_web_build_event(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_custom_event(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_error_event(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_message_event(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_event_target(JSContext *ctx, JamWebCtx *wc);
+int jam_web_et_register(JSContext *ctx, JSValueConst obj);
+bool jam_web_et_remove_listener_by_id(JSContext *ctx, JSValueConst target, uint64_t listener_id);
+bool jam_web_et_set_onhandler(JSContext *ctx, JSValueConst target, const char *type, JSValueConst fn);
+JSValue jam_web_et_get_onhandler(JSContext *ctx, JSValueConst target, const char *type);
+int jam_web_dispatch_trusted_event(JSContext *ctx, JSValueConst target, const char *type);
+bool jam_web_has_error_listener(JSContext *ctx);
+bool jam_web_report_error_val(JSContext *ctx, JSValueConst err);
+JSValue jam_web_fn_report_error(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+
+/* Abort implemented in web_abort_qjs.c. */
+int jam_web_abort_init_runtime(JSRuntime *rt, JamWebClasses *cls);
+JSValue jam_web_build_abort_controller(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_abort_signal(JSContext *ctx, JamWebCtx *wc);
+bool jam_web_is_abort_signal(JSContext *ctx, JSValueConst v);
+bool jam_web_abort_signal_is_aborted(JSContext *ctx, JSValueConst v);
+bool jam_web_abort_signal_add_listener_step(JSContext *ctx, JSValueConst sig, JSValueConst target, uint64_t listener_id);
+void jam_web_abort_signal_timeout_fire(JSContext *ctx, JSValueConst sig_val);
+
+/* Timers, microtasks, Performance, Date.now & Math.random implemented in web_timers_qjs.c. */
+int jam_web_perf_init_runtime(JSRuntime *rt, JamWebClasses *cls);
+JSValue jam_web_fn_set_timeout(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JSValue jam_web_fn_clear_timeout(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JSValue jam_web_fn_set_interval(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JSValue jam_web_fn_clear_interval(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JSValue jam_web_fn_queue_microtask(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+double jam_web_perf_now_ms(JSContext *ctx);
+JSValue jam_web_build_performance_ctor(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_performance_instance(JSContext *ctx, JamWebCtx *wc);
+void jam_web_install_clock_and_random(JSContext *ctx, JamWebCtx *wc, JSValueConst global);
+
+/* Console implemented in web_console_qjs.c. */
+void *jam_web_console_state_new(void);
+void jam_web_console_state_free(void *st);
+JSValue jam_web_build_console(JSContext *ctx, JamWebCtx *wc);
 
 #endif /* JAM_WEB_QJS_INTERNAL_H */

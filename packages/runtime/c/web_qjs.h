@@ -19,6 +19,11 @@ typedef struct JamWebClasses {
     JSClassID form_data;
     JSClassID pair_iter;
     JSClassID response;
+    JSClassID event;
+    JSClassID event_target;
+    JSClassID abort_controller;
+    JSClassID abort_signal;
+    JSClassID performance;
     JSClassID crypto;
     JSClassID subtle_crypto;
     JSClassID crypto_key;

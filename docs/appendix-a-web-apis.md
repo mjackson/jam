@@ -23,9 +23,9 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | | [`TextEncoderStream`](https://developer.mozilla.org/en-US/docs/Web/API/TextEncoderStream) / [`TextDecoderStream`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream) | ❌ Not supported | Requires WHATWG Streams (planned). |
 | **Base64** | [`atob()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/atob) / [`btoa()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/btoa) | ✅ Supported | Base64 decoding and encoding. |
 | **Errors** | [`DOMException`](https://developer.mozilla.org/en-US/docs/Web/API/DOMException) / [`QuotaExceededError`](https://developer.mozilla.org/en-US/docs/Web/API/QuotaExceededError) | ✅ Supported | Standard error names, legacy numeric codes, and quota error subclass. |
-| **Timers & Scheduling** | [`setTimeout()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout) / [`clearTimeout()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearTimeout) | 🟡 Partial | Request-scoped timers bounded by worker CPU and wall-clock limits ([details](#settimeout--cleartimeout)). |
-| | [`setInterval()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/setInterval) / [`clearInterval()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearInterval) | ❌ Not supported | Planned. |
-| | [`queueMicrotask()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/queueMicrotask) | ❌ Not supported | Planned. |
+| **Timers & Scheduling** | [`setTimeout()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout) / [`clearTimeout()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearTimeout) | ✅ Supported | HTML timer semantics (string handlers, forwarded args, `this === globalThis`, nested >5 4 ms clamping), request-scoped and bounded by worker CPU/wall limits. |
+| | [`setInterval()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/setInterval) / [`clearInterval()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearInterval) | ✅ Supported | Rescheduling interval timers with HTML clamping and safe in-callback cancellation. |
+| | [`queueMicrotask()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/queueMicrotask) | ✅ Supported | Enqueues microtasks on the ECMAScript job queue and reports thrown exceptions via `error` events. |
 | **Fetch & HTTP** | [`Response`](https://developer.mozilla.org/en-US/docs/Web/API/Response) | 🟡 Partial | Minimal string-body, status, and `content-type` implementation ([details](#response)). |
 | | [`FormData`](https://developer.mozilla.org/en-US/docs/Web/API/FormData) | 🟡 Partial | Minimal string-entry key/value store and iteration ([details](#formdata)). |
 | | [`fetch()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch) | ❌ Not supported | Outbound `fetch()` planned. |
@@ -34,11 +34,11 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | | [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) / [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File) | ❌ Not supported | Planned. |
 | **Streams & Compression** | [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) / [`WritableStream`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream) / [`TransformStream`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) | ❌ Not supported | Planned. |
 | | [`CompressionStream`](https://developer.mozilla.org/en-US/docs/Web/API/CompressionStream) / [`DecompressionStream`](https://developer.mozilla.org/en-US/docs/Web/API/DecompressionStream) | ❌ Not supported | Not currently implemented. |
-| **Events & Abort** | [`Event`](https://developer.mozilla.org/en-US/docs/Web/API/Event) / [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) | ❌ Not supported | Planned. |
-| | [`AbortController`](https://developer.mozilla.org/en-US/docs/Web/API/AbortController) / [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | ❌ Not supported | Planned. |
-| **Utilities & Networking** | [`console`](https://developer.mozilla.org/en-US/docs/Web/API/console) | ❌ Not supported | Rate-limited IPC `console` planned. |
+| **Events & Abort** | [`Event`](https://developer.mozilla.org/en-US/docs/Web/API/Event) / [`CustomEvent`](https://developer.mozilla.org/en-US/docs/Web/API/CustomEvent) / [`ErrorEvent`](https://developer.mozilla.org/en-US/docs/Web/API/ErrorEvent) / [`MessageEvent`](https://developer.mozilla.org/en-US/docs/Web/API/MessageEvent) / [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) | ✅ Supported | Supports `once`, `passive`, `signal`, `{ handleEvent }`, unforgeable `isTrusted`, `reportError()`, and `globalThis instanceof EventTarget`. |
+| | [`AbortController`](https://developer.mozilla.org/en-US/docs/Web/API/AbortController) / [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | ✅ Supported | Supports `abort()`, `reason`, `onabort`, `throwIfAborted()`, `AbortSignal.abort()`, `AbortSignal.timeout()`, and `AbortSignal.any()`. |
+| **Utilities & Networking** | [`console`](https://developer.mozilla.org/en-US/docs/Web/API/console) | ✅ Supported | `log`, `info`, `warn`, `error`, `debug`, `dir`, `dirxml`, `table`, `assert`, `count`/`countReset`, `time`/`timeLog`/`timeEnd`, `group`/`groupCollapsed`/`groupEnd`, `trace`, `clear`, and `%s`/`%d`/`%i`/`%f`/`%o`/`%O`/`%c` formatting, streamed over IPC to host stderr (64 msgs/s, 4 KiB/msg cap with suppressed-count notices). |
 | | [`structuredClone()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone) | ✅ Supported | Supports primitives, plain objects/arrays (including circular references and sparse arrays), `Date`, `RegExp`, `Map`, `Set`, `Error`/`AggregateError`, `DOMException`/`QuotaExceededError`, `CryptoKey` (including non-extractable), `ArrayBuffer` (including resizable and `transfer` lists), `TypedArray`, and `DataView`. |
-| | [`performance`](https://developer.mozilla.org/en-US/docs/Web/API/Performance) | ❌ Not supported | `performance.now()` planned. |
+| | [`performance`](https://developer.mozilla.org/en-US/docs/Web/API/Performance) | ✅ Supported | `performance.now()` (100 µs coarsened monotonic clock), `performance.timeOrigin`, and `performance.toJSON()`. |
 | | [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) | ❌ Not supported | Planned. |
 | **JavaScript Built-Ins** | [`JSON`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON) & ECMAScript standard library | ✅ Supported | Provided by QuickJS-NG in hybrid and JavaScript workers (`Promise`, `Uint8Array`, `ArrayBuffer`, `DataView`, `Map`, `Set`, `RegExp`, etc.). |
 
@@ -77,17 +77,6 @@ Reference: [`TextDecoder` (MDN)](https://developer.mozilla.org/en-US/docs/Web/AP
 - **Not supported:**
   - Legacy single-byte encodings (`ISO-8859-*`, `IBM866`, `windows-1250`–`windows-1258` other than `windows-1252`).
   - Legacy multi-byte encodings (`GBK`, `gb18030`, `Big5`, `Shift_JIS`, `EUC-JP`, `EUC-KR`, `ISO-2022-JP`).
-
-### setTimeout() / clearTimeout()
-
-Reference: [`setTimeout()` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout), [`clearTimeout()` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearTimeout)
-
-- **Supported:**
-  - Scheduling a callback function with a millisecond delay and cancelling it with `clearTimeout()`, scoped to the active request and bounded by worker CPU and wall-clock limits.
-- **Not supported:**
-  - Evaluating string code arguments.
-  - Forwarding extra callback arguments (`setTimeout(fn, delay, ...args)`).
-  - HTML nested-timer 4 ms clamping semantics.
 
 ### Response
 

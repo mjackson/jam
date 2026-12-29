@@ -49,6 +49,7 @@ uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
 #define JAM_FETCH_PENDING 1
 void jam_qjs_set_sched_outbox(JamQjsContext *ctx, JamSchedOutbox *outbox);
 uint64_t jam_qjs_drain_sched_events(JamQjsContext *ctx, JamSchedEvent *out, size_t out_cap);
+uint64_t jam_qjs_drain_logs(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap, uint32_t *out_dropped, size_t out_dropped_cap);
 uint64_t jam_qjs_take_settled_fetches(JamQjsContext *ctx, uint32_t *out_gens, size_t out_gens_cap);
 int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCtx *owner_req);
 int32_t jam_qjs_has_pending_jobs(const JamQjsContext *ctx);

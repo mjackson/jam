@@ -27,8 +27,10 @@ typedef struct JamSchedOutbox JamSchedOutbox;
 #define JAM_SCHED_EV_CANCEL_QJS_TIMER 2u
 #define JAM_SCHED_EV_REG_QJS_FETCH    3u
 #define JAM_SCHED_EV_SETTLE_QJS_FETCH 4u
-#define JAM_SCHED_EV_ARM_AOT_TIMER    5u
-#define JAM_SCHED_EV_CANCEL_AOT_OP    6u
+#define JAM_SCHED_EV_ARM_AOT_TIMER        5u
+#define JAM_SCHED_EV_CANCEL_AOT_OP        6u
+#define JAM_SCHED_EV_REG_ABORT_SIGNAL     7u
+#define JAM_SCHED_EV_RELEASE_ABORT_SIGNAL 8u
 
 typedef struct JamSchedEvent {
     uint32_t kind;
