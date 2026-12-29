@@ -28,7 +28,7 @@ import tempfile
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from jam_lib.common import resolve_darwin_openssl_prefix  # noqa: E402
+from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 
 ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/aot_abi.c",

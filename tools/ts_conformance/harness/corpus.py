@@ -17,7 +17,7 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 from driver import TIMEOUT_SEC, build_driver, sources  # noqa: E402
-from jam_lib.common import run_checked  # noqa: E402
+from lib.common import run_checked  # noqa: E402
 from upstream import REVISION, build_reference, git  # noqa: E402
 
 ROOT = "tsc/testdata/tests/cases/"
