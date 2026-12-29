@@ -16,7 +16,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` under
    `packages/runtime/c/`)—no fine-grained FFI wrapper layers or duplicate binary
    wire bridges.
-2. **Opaque handles:** When Milestones 1–4 introduce native per-request and
+2. **Opaque handles:** When Milestones 1–5 introduce native per-request and
    per-worker resources (timers, `AbortSignal`, streams,
    `Headers`/`Request`/`Response`, outbound `fetch`, VFS file handles,
    `node:sqlite` databases/statements), expose them via opaque generational IDs
@@ -26,22 +26,56 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    external I/O (HTTP, outbound `fetch()`, persistent VFS storage for
    `fs_mounts`/`node:sqlite`, WebSockets, logs) flows exclusively through framed
    host↔worker IPC.
+4. **Unified single-threaded Blood worker scheduler:** Inside each sandboxed
+   worker, one Blood-owned `WorkerScheduler`
+   (`packages/runtime/src/ipc/worker_scheduler.blood`) drives all timers and
+   stream wall deadlines via `std.sys.TimerHeap` and dispatches all pending
+   async completions via a single `WebHandleTable`-keyed `Continuation` table
+   supporting both AOT LLVM coroutines (`JamAsyncResumeFn`) and QuickJS-NG
+   Promises—preserving strict ECMAScript microtask turn-checkpoint draining
+   (`JS_ExecutePendingJob`) on the worker's single `poll(2)` `ipc_fd` loop
+   without OS threads (`std.tasks.PoolTasks` is disallowed under
+   `seccomp-bpf`) or C-side linear polling arrays.
 
 ---
 
-## Milestone 1 — Events, Abort, Timers, `console`, `structuredClone`, WebCrypto OKP & Core Node Shims
+## Milestone 1 — Unified Blood Worker Scheduler, Timer Heap & Async Continuation Engine
+
+- [ ] **Blood-owned timer & deadline scheduler via `std.sys.TimerHeap` + `WebHandleTable` (`packages/runtime/src/ipc/worker_scheduler.blood`, `packages/runtime/src/ipc/worker_loop.blood`, `packages/web/src/web_handles.blood`):**
+  - Move timer scheduling, deadline tracking, and cancellation out of C (`JamQjsTimer timers[256]` linear arrays in `packages/runtime/c/qjs_adapter.c`) into a pure-Blood `WorkerScheduler` backed by Blood's zero-syscall indexed binary min-heap **`std.sys.TimerHeap`** ($O(\log N)$ arm/cancel/pop, $O(1)$ next-deadline peek) and **`WebHandleTable`** (`WebHandleKind.Timer`) for opaque generational handle IDs `(gen << 16) | slot_idx` and deterministic per-stream teardown.
+  - Unify **both** JS timers (`setTimeout`, and subsequent `setInterval` / `AbortSignal.timeout`) **and** per-stream wall-clock deadlines on the same `std.sys.TimerHeap` (partitioning dense heap slot IDs between stream wall slots `0..64` and `WebHandleTable` timer slots `64..`) so `wl_compute_poll_timeout_ms` computes the `poll(2)` timeout in $O(1)$ without scanning 64 slots or polling C over FFI.
+  - Reduce `packages/runtime/c/qjs_adapter.c` timer state to a thin callback payload table (`JSValue fn` + `args` keyed by opaque Blood handle ID), registering and cancelling deadlines through a narrow `@c_fn` / callback seam while keeping `poll(2)` on the worker's single `ipc_fd` (avoiding OS-threaded `std.tasks.PoolTasks` and multi-FD `std.sync.IoSlot`/`std.sys.Poller` syscalls outside the `seccomp-bpf` allowlist).
+- [ ] **Unified `PendingOp` → `Continuation` dispatcher for AOT coroutines & QuickJS Promises (`packages/runtime/src/ipc/worker_scheduler.blood`, `packages/runtime/src/ipc/worker_loop.blood`, `packages/runtime/c/aot_abi.{h,c}`, `packages/runtime/c/zygote.{h,c}`, `packages/runtime/c/qjs_adapter.{h,c}`):**
+  - Replace C's `JamPendingFetch pending_fetches[64]` linear polling array (`jam_worker_qjs_poll_settled`) and the synchronous-only AOT resume loop (`while (sc->ctx.has_pending)` in `packages/runtime/c/zygote.c`) with one Blood-owned `PendingOp` → `Continuation` table keyed by opaque generational `WebHandleTable` IDs (`WebHandleKind.Fetch`, `Timer`, and future `ByteStream` / WebSocket / VFS ops).
+  - Support two continuation variants in the same table:
+    - `Continuation.Qjs { cb_handle }` (settles QuickJS-NG `Promise` resolvers/rejecters or invokes timer callbacks), and
+    - `Continuation.Aot { slot_idx, frame_ptr, resume_fn }` (suspends and resumes AOT LLVM coroutine frames across `poll(2)` turns via `JamAsyncResumeFn`).
+  - Extend `JamHostApi` / `JamRequestCtx` (`packages/runtime/c/aot_abi.{h,c}`) so AOT `async` coroutines can suspend on a timer or host IPC op (`async_pending = 1`) and resume in a later `worker_process_loop` turn rather than bailing out to QuickJS-NG.
+  - Preserve strict ECMAScript/HTML turn-checkpoint ordering: after each macrotask (IPC frame dispatch, due timer callback, or async op settlement), drain QuickJS microtasks (`JS_ExecutePendingJob`) completely before the next macrotask, attributing CPU budgets directly to the active continuation's owning `stream_id` (eliminating the `last_js_stream_id` heuristic).
+  - Deterministically cancel and release all pending ops, timers, and AOT/QJS continuations for a `stream_id` from one owner table on `OP_STREAM_RESET`, timeout, OOM, or stream completion.
+- [ ] **Unified `JamHostApi` clock seam (`packages/runtime/c/aot_abi.{h,c}`, `packages/runtime/c/os_shim.{h,c}`, `packages/runtime/src/ipc/worker_loop.blood`):**
+  - Add monotonic and wall-clock entrypoints to `JamHostApi` (alongside the existing `fill_random`/`crypto_random_uuid` entropy seam) with Spectre timer coarsening for untrusted tenant code, shared by Blood's `std.sys.TimerHeap` and Milestone 2's Web timer/clock APIs.
+- [ ] **Formal verification & C-shim reduction (`packages/runtime/src/ipc/worker_scheduler_tests.blood`, `packages/runtime/src/ffi/ffi.blood`):**
+  - Model `WorkerSchedulerSm` (timer arm/cancel/fire, pending-op register/settle/cancel, deterministic per-stream teardown, and microtask checkpoint invariants) as a pure Blood state machine verified with `pkg/verify` (`verify.spec` exhaustive exploration + `verify.property` fuzzing).
+  - Remove redundant per-tick C polling FFI symbols (`jam_worker_qjs_next_timer_ns`, `jam_worker_qjs_has_due_timer`, `jam_worker_qjs_poll_settled`) and linear timer/fetch arrays from `packages/runtime/c/qjs_adapter.{h,c}` and `packages/runtime/c/zygote.{h,c}`.
+
+**Acceptance:** `pkg/verify` exhaustive and property specs pass for `WorkerSchedulerSm` (zero leaked timers or continuations on stream reset/timeout/OOM, earliest-deadline ordering, strict cross-stream isolation); `worker_loop_tests.blood`, `http_host_tests.blood`, `qjs_tests.blood`, and new tests covering >256 concurrent timers, AOT coroutine suspension/resumption across `poll(2)` turns, and deterministic stream cancellation pass under `make test` and `make test-san` (`--asan`/`--ubsan`) with zero `make check-c` warnings.
+
+---
+
+## Milestone 2 — Events, Abort, Timers, `console`, `structuredClone`, WebCrypto OKP & Core Node Shims
 
 - [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
   `timeout`, `any`), `setInterval`/`clearInterval`, `queueMicrotask`,
   `performance.now()`, and rate-limited IPC `console` output, plus upgrading
-  the existing minimal `setTimeout`/`clearTimeout` in
-  `packages/runtime/c/qjs_adapter.c` to full spec-compliant timer semantics.
-  - Add a clock entrypoint to `JamHostApi` alongside the existing
-    `fill_random`/`crypto_random_uuid` entropy seam, and wire `Date.now()`,
-    `performance.now()`, `Math.random()`, and timer deadlines through it with
-    Spectre timer coarsening for untrusted tenant code.
-  - Drive active timers and `AbortSignal` registrations via `WebHandleTable` on
-    the worker `poll(2)` loop.
+  `setTimeout`/`clearTimeout` to full HTML spec-compliant timer semantics
+  (nested-timer clamping, string/arg handling, interval rescheduling) on top of
+  Milestone 1's Blood `WorkerScheduler` (`std.sys.TimerHeap` + `WebHandleTable`).
+  - Wire `Date.now()`, `performance.now()`, `Math.random()`, and JS timer
+    deadlines through Milestone 1's `JamHostApi` clock & entropy seam with
+    Spectre timer coarsening for untrusted tenant code, and register
+    `AbortSignal` / `AbortSignal.timeout()` directly on `WebHandleTable` +
+    `WorkerScheduler`.
 - [ ] `structuredClone` (native Blood fast path for primitives, typed arrays,
   and plain data + QuickJS-NG graph cloner for `Map`/`Set`/`RegExp`,
   `CryptoKey`, circular references, and `ArrayBuffer` transfer lists).
@@ -51,8 +85,8 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
   `packages/web`, `packages/runtime/c/crypto_shim.c`, and `web_crypto_qjs.c`.
 - [ ] **Core Node shims (`node:events`, `node:util`):** provide `EventEmitter`
   (`node:events`) and `promisify`/`TextEncoder`/`TextDecoder`/`inspect`
-  (`node:util`) alongside existing `Buffer` (`process.env` wires in Milestone 3;
-  `node:sqlite` ships in Milestone 4).
+  (`node:util`) alongside existing `Buffer` (`process.env` wires in Milestone 4;
+  `node:sqlite` ships in Milestone 5).
 
 **Acceptance:** Passes WPT `dom/events/`, `dom/abort/`,
 `html/webappapis/timers/`, `html/webappapis/microtask-queuing/`,
@@ -64,7 +98,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ---
 
-## Milestone 2 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
+## Milestone 3 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
 
 - [ ] **Zero-copy span HTTP/1.1 & streaming chunked bodies (`packages/runtime/src/host/`):**
   - Implement [DESIGN.md §9.6 Phase 2](DESIGN.md#96-phased-implementation-plan):
@@ -87,7 +121,7 @@ tests.
 
 ---
 
-## Milestone 3 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
+## Milestone 4 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
@@ -117,7 +151,7 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
 
 ---
 
-## Milestone 4 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
+## Milestone 5 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
 
 - [ ] **Per-worker Virtual File System (VFS) & `node:sqlite` (`packages/runtime/src/host/`, `packages/runtime/src/ipc/`, `packages/runtime/c/`):**
   - Implement a per-worker Virtual File System (VFS) with an in-worker in-memory
@@ -164,7 +198,7 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 
 ---
 
-## Milestone 5 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -194,7 +228,7 @@ zero leaks.
 
 ---
 
-## Milestone 6 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 7 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out
