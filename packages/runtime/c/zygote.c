@@ -786,7 +786,7 @@ JamWorkerRt *jam_worker_rt_open(
 #endif
     size_t code_padded = jam_align_up_sz((size_t)code_size, 4096u);
     if (fmt_ver != 1u || arch != host_arch || abi_ver != JAM_AOT_ABI_VERSION ||
-        (flags & ~3u) != 0u || (uint64_t)total_file_size != file_len ||
+        (flags & ~7u) != 0u || (uint64_t)total_file_size != file_len ||
         code_file_off < JAM_IMAGE_HEADER_SIZE || (code_file_off & 4095u) != 0u ||
         code_size == 0u || code_padded == 0u ||
         (uint64_t)code_file_off + (uint64_t)code_padded != (uint64_t)rodata_file_off ||
@@ -913,9 +913,12 @@ JamWorkerRt *jam_worker_rt_open(
         return NULL;
     }
 
-    /* Pre-initialize OpenSSL 3 default provider & DRBG in this forked worker BEFORE seccomp-bpf sealing
-     * whenever the worker may initialize QuickJS-NG (matches `pure_aot` check below), so WebCrypto
-     * works without relaxing the zero-FS seccomp allowlist. */
+    /* Pre-initialize OpenSSL 3 default provider & DRBG and pin worker timezone to UTC
+     * in this forked worker BEFORE seccomp-bpf sealing so WebCrypto and Date/localtime_r
+     * work without relaxing the zero-FS seccomp allowlist (glibc skips /etc/localtime when
+     * TZ is explicitly set to "UTC"). */
+    (void)setenv("TZ", "UTC", 1);
+    tzset();
     int pre_pure_aot = (flags & JAM_WORKER_FLAG_PURE_AOT) != 0u
         && fallback_len == 0u
         && thunk_count == 0u;
@@ -1074,9 +1077,18 @@ JamWorkerRt *jam_worker_rt_open(
             }
         }
         if (rt->desc->fallback_js && rt->desc->fallback_js_len > 0) {
-            int32_t lrc = ((rt->desc->flags & JAM_WORKER_FLAG_HAS_BYTECODE) != 0)
-                ? jam_qjs_load_bytecode(rt->qjs_ctx, (const uint8_t *)rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len)
-                : jam_qjs_load_script(rt->qjs_ctx, rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len, "<jam:bundle>");
+            int is_bc = (rt->desc->flags & JAM_WORKER_FLAG_HAS_BYTECODE) != 0;
+            int is_esm = (rt->desc->flags & JAM_WORKER_FLAG_ESM_BUNDLE) != 0;
+            int32_t lrc = 0;
+            if (is_esm) {
+                lrc = is_bc
+                    ? jam_qjs_load_module_bytecode(rt->qjs_ctx, (const uint8_t *)rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len)
+                    : jam_qjs_load_module_script(rt->qjs_ctx, rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len, "<jam:bundle>");
+            } else {
+                lrc = is_bc
+                    ? jam_qjs_load_bytecode(rt->qjs_ctx, (const uint8_t *)rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len)
+                    : jam_qjs_load_script(rt->qjs_ctx, rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len, "<jam:bundle>");
+            }
             if (lrc != 0) {
                 jam_worker_rt_close(rt, -1);
                 return NULL;

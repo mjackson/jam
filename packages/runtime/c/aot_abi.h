@@ -14,6 +14,7 @@ extern "C" {
 /* JamWorkerDescriptor.flags bits */
 #define JAM_WORKER_FLAG_PURE_AOT     (1u << 0) /* Worker uses zero QuickJS-NG ops/fallback */
 #define JAM_WORKER_FLAG_HAS_BYTECODE (1u << 1) /* fallback_js points to precompiled QJS bytecode */
+#define JAM_WORKER_FLAG_ESM_BUNDLE   (1u << 2) /* fallback_js is an ES module (JS_EVAL_TYPE_MODULE) */
 
 typedef struct JamArena JamArena;
 typedef struct JamRequestCtx JamRequestCtx;
