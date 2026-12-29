@@ -6,10 +6,10 @@ export BLOOD_CC := $(CURDIR)/scripts/blood-cc-macos.sh
 export BLOOD_LD := $(CURDIR)/scripts/blood-ld-macos.sh
 endif
 
-PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
-SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
+PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_node_compat jam_bench jam_bundle_test jam_ts_conformance
+SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_node_compat jam_bench jam_bundle_test jam_ts_conformance
 
-.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c check-size wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
+.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c check-size wpt-fixtures wpt-build wpt wpt-report node-tests-fixtures node-compat-build node-compat node-compat-report node-compat-update ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -26,6 +26,22 @@ wpt: wpt-build wpt-fixtures
 
 wpt-report: wpt-build wpt-fixtures
 	./.cache/jam-wpt --markdown
+
+node-tests-fixtures:
+	python3 scripts/setup_node_tests.py
+
+node-compat-build: check-c
+	mkdir -p .cache
+	$(BLOOD) build jam_node_compat.main -o .cache/jam-node-compat
+
+node-compat: node-compat-build node-tests-fixtures
+	./.cache/jam-node-compat $(NODE_COMPAT_ARGS)
+
+node-compat-report: node-compat-build node-tests-fixtures
+	./.cache/jam-node-compat --markdown
+
+node-compat-update:
+	python3 scripts/update_node_pin.py --apply
 
 ts-conformance-build:
 	mkdir -p .cache
@@ -48,11 +64,11 @@ check: check-c
 lint: check-c
 	$(BLOOD) lint $(PKGS)
 
-test: check wpt-fixtures
+test: check wpt-fixtures node-tests-fixtures
 	$(BLOOD) lint $(PKGS)
 	$(BLOOD) test $(PKGS)
 
-test-san: check wpt-fixtures
+test-san: check wpt-fixtures node-tests-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --asan
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --ubsan
 
@@ -89,4 +105,4 @@ check-size:
 	python3 scripts/check_binary_size.py
 
 clean:
-	rm -f ./jam .cache/jam-wpt .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance
+	rm -f ./jam .cache/jam-wpt .cache/jam-node-compat .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance

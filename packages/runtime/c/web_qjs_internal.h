@@ -190,6 +190,7 @@ typedef struct JamWebCtx {
     JSValue reflect_apply;
     JSValue reflect_construct;
     JSValue util_inspect_default_opts;
+    JSValue node_test_state;
     uint32_t ee_default_max_listeners;
     uint32_t inspect_active_depth;
     uint64_t perf_origin_mono_ns;
@@ -347,7 +348,7 @@ void *jam_web_console_state_new(void);
 void jam_web_console_state_free(void *st);
 JSValue jam_web_build_console(JSContext *ctx, JamWebCtx *wc);
 
-/* Node built-in modules (`node:events`, `node:util`, `node:buffer`) implemented in web_node_qjs.c. */
+/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`) implemented in web_node_qjs.c. */
 int jam_web_node_init_runtime(JSRuntime *rt, JamWebClasses *cls);
 char *jam_web_node_module_normalize(JSContext *ctx, const char *base_name, const char *name, void *opaque);
 int jam_web_node_check_import_attrs(JSContext *ctx, void *opaque, JSValueConst attributes);

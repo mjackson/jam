@@ -111,6 +111,7 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->reflect_apply); \
         FN(__VA_ARGS__, (wc)->reflect_construct); \
         FN(__VA_ARGS__, (wc)->util_inspect_default_opts); \
+        FN(__VA_ARGS__, (wc)->node_test_state); \
     } while (0)
 
 #define WC_MARK_ONE(rt, mf, v) JS_MarkValue((rt), (v), (mf))
@@ -1383,6 +1384,7 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->reflect_apply = JS_UNDEFINED;
     wc->reflect_construct = JS_UNDEFINED;
     wc->util_inspect_default_opts = JS_UNDEFINED;
+    wc->node_test_state = JS_UNDEFINED;
     wc->ee_default_max_listeners = 10u;
     wc->inspect_active_depth = 0u;
     wc->console_state = NULL;
