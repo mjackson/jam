@@ -2,22 +2,53 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .changes import get_github_repo
 
 TRANSIENT_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 FETCH_TIMEOUT_SEC = 30
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return scheme, host, port
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """Strip Authorization when following a redirect across origins or schemes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _origin(req.full_url) != _origin(new_req.full_url):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in list(hdr_map) if k.lower() == "authorization"]:
+                    hdr_map.pop(key, None)
+        return new_req
+
+
+_OPENER = build_opener(_SafeRedirectHandler())
 
 
 class GitHubError(RuntimeError):
@@ -28,7 +59,7 @@ class GitHubError(RuntimeError):
 
 def _get_owner_repo() -> tuple[str, str]:
     repo_full = get_github_repo()
-    if not _REPO_RE.match(repo_full):
+    if not _REPO_RE.fullmatch(repo_full):
         raise ValueError(f'Invalid GITHUB_REPOSITORY: "{repo_full}"')
     owner, repo = repo_full.split("/", 1)
     return owner, repo
@@ -43,15 +74,16 @@ def _get_token() -> str:
 
 def _read_text_with_limit(response: Any, max_bytes: int, label: str) -> str:
     content_length = response.headers.get("Content-Length")
+    declared: int | None = None
     if content_length:
         try:
-            if int(content_length) > max_bytes:
-                raise ValueError(
-                    f"Response from {label} exceeds maximum allowed size ({max_bytes} bytes)"
-                )
-        except ValueError as exc:
-            if "exceeds maximum" in str(exc):
-                raise
+            declared = int(content_length)
+        except ValueError:
+            declared = None
+    if declared is not None and declared > max_bytes:
+        raise ValueError(
+            f"Response from {label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )
 
     chunks: list[bytes] = []
     total = 0
@@ -92,7 +124,7 @@ def github_request(
     for attempt in range(1, 4):
         try:
             req = Request(url, data=data, headers=headers, method=method)
-            with urlopen(req, timeout=FETCH_TIMEOUT_SEC) as response:
+            with _OPENER.open(req, timeout=FETCH_TIMEOUT_SEC) as response:
                 if response.status == 204:
                     return None
                 text = _read_text_with_limit(
@@ -103,9 +135,12 @@ def github_request(
             try:
                 if allow_not_found and err.code == 404:
                     return None
-                text = _read_text_with_limit(
-                    err, MAX_RESPONSE_BYTES, f"{method} {api_path}"
-                )
+                try:
+                    text = _read_text_with_limit(
+                        err, MAX_RESPONSE_BYTES, f"{method} {api_path}"
+                    )
+                except (OSError, http.client.HTTPException):
+                    text = ""
             finally:
                 err.close()
             wrapped = GitHubError(
@@ -117,7 +152,13 @@ def github_request(
                 time.sleep(1.0 * (2 ** (attempt - 1)))
                 continue
             raise wrapped from err
-        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
+        except (
+            URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+        ) as err:
             last_error = err
             if attempt == 3:
                 raise
@@ -195,7 +236,7 @@ def is_npm_version_published(
                 headers={"Accept": "application/vnd.npm.install-v1+json"},
                 method="GET",
             )
-            with urlopen(req, timeout=FETCH_TIMEOUT_SEC) as response:
+            with _OPENER.open(req, timeout=FETCH_TIMEOUT_SEC) as response:
                 text = _read_text_with_limit(response, MAX_RESPONSE_BYTES, url)
                 data = json.loads(text)
                 versions = data.get("versions") if isinstance(data, dict) else None
@@ -216,7 +257,13 @@ def is_npm_version_published(
                 time.sleep(1.0 * (2 ** (attempt - 1)))
                 continue
             raise wrapped from err
-        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
+        except (
+            URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+        ) as err:
             last_error = err
             if attempt == 3:
                 raise

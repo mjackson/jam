@@ -367,7 +367,11 @@ class TestChanges(unittest.TestCase):
 
         def git(*args: str) -> str:
             return subprocess.check_output(
-                ["git", *args], cwd=root, env=git_env, text=True
+                ["git", *args],
+                cwd=root,
+                env=git_env,
+                text=True,
+                stderr=subprocess.PIPE,
             ).strip()
 
         try:
@@ -443,7 +447,26 @@ class TestChanges(unittest.TestCase):
             shutil.rmtree(rel_dir, ignore_errors=True)
 
     def test_github_and_npm_helpers(self) -> None:
-        calls = {"npm": 0, "gh": 0}
+        calls = {"npm": 0, "gh": 0, "redirect_auth": ""}
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self_inner) -> None:
+                calls["redirect_auth"] = self_inner.headers.get("Authorization", "")
+                payload = b'{"redirected": true}'
+                self_inner.send_response(200)
+                self_inner.send_header("Content-Length", str(len(payload)))
+                self_inner.end_headers()
+                self_inner.wfile.write(payload)
+
+            def log_message(self_inner, format: str, *args) -> None:  # noqa: A002
+                pass
+
+        target_server = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_url = f"http://127.0.0.1:{target_server.server_address[1]}/final"
+        target_thread = threading.Thread(
+            target=target_server.serve_forever, daemon=True
+        )
+        target_thread.start()
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self_inner) -> None:
@@ -459,14 +482,48 @@ class TestChanges(unittest.TestCase):
                     self_inner.end_headers()
                     self_inner.wfile.write(payload)
                     return
+                if self_inner.path == "/retry-gh":
+                    calls["gh"] += 1
+                    if calls["gh"] == 1:
+                        self_inner.send_response(502)
+                        self_inner.end_headers()
+                        return
+                    payload = b'{"ok": true}'
+                    self_inner.send_response(200)
+                    self_inner.send_header("Content-Length", str(len(payload)))
+                    self_inner.end_headers()
+                    self_inner.wfile.write(payload)
+                    return
+                if self_inner.path == "/forbidden":
+                    calls["gh"] += 1
+                    self_inner.send_response(403)
+                    self_inner.end_headers()
+                    self_inner.wfile.write(b"nope")
+                    return
+                if self_inner.path == "/nocontent":
+                    self_inner.send_response(204)
+                    self_inner.end_headers()
+                    return
+                if self_inner.path == "/redirect":
+                    self_inner.send_response(302)
+                    self_inner.send_header("Location", target_url)
+                    self_inner.end_headers()
+                    return
                 if self_inner.path == "/repos/mjackson/jam/releases/tags/v9.9.9":
                     self_inner.send_response(404)
                     self_inner.end_headers()
                     return
                 if self_inner.path == "/big":
                     self_inner.send_response(200)
-                    self_inner.send_header("Content-Length", str(github.MAX_RESPONSE_BYTES + 1))
+                    self_inner.send_header(
+                        "Content-Length", str(github.MAX_RESPONSE_BYTES + 1)
+                    )
                     self_inner.end_headers()
+                    return
+                if self_inner.path == "/stream-big":
+                    self_inner.send_response(200)
+                    self_inner.end_headers()
+                    self_inner.wfile.write(b"x" * 256)
                     return
                 self_inner.send_response(404)
                 self_inner.end_headers()
@@ -489,21 +546,46 @@ class TestChanges(unittest.TestCase):
                         "missing", "0.12.0", registry_url=base_url
                     )
                 )
-            with patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}):
-                self.assertIsNone(
-                    github.github_request(
-                        "GET",
-                        "/repos/mjackson/jam/releases/tags/v9.9.9",
-                        allow_not_found=True,
-                        base_url=base_url,
+                with patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}):
+                    self.assertEqual(
+                        github.github_request("GET", "/retry-gh", base_url=base_url),
+                        {"ok": True},
                     )
-                )
-                with self.assertRaisesRegex(ValueError, "exceeds maximum"):
-                    github.github_request("GET", "/big", base_url=base_url)
+                    self.assertEqual(calls["gh"], 2)
+                    with self.assertRaises(github.GitHubError) as ctx:
+                        github.github_request("GET", "/forbidden", base_url=base_url)
+                    self.assertEqual(ctx.exception.status, 403)
+                    self.assertEqual(calls["gh"], 3)
+                    self.assertIsNone(
+                        github.github_request("GET", "/nocontent", base_url=base_url)
+                    )
+                    self.assertEqual(
+                        github.github_request("GET", "/redirect", base_url=base_url),
+                        {"redirected": True},
+                    )
+                    self.assertEqual(calls["redirect_auth"], "")
+                    self.assertIsNone(
+                        github.github_request(
+                            "GET",
+                            "/repos/mjackson/jam/releases/tags/v9.9.9",
+                            allow_not_found=True,
+                            base_url=base_url,
+                        )
+                    )
+                    with self.assertRaisesRegex(ValueError, "exceeds maximum"):
+                        github.github_request("GET", "/big", base_url=base_url)
+                    with patch.object(github, "MAX_RESPONSE_BYTES", 64):
+                        with self.assertRaisesRegex(ValueError, "exceeds maximum"):
+                            github.github_request(
+                                "GET", "/stream-big", base_url=base_url
+                            )
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+            target_server.shutdown()
+            target_server.server_close()
+            target_thread.join(timeout=2.0)
 
     def test_npm_installer_security_and_signals(self) -> None:
         node = shutil.which("node")
@@ -699,20 +781,30 @@ assert.equal(installMod.findInstalledBinary(version, target, roNpm), null);
             self.assertTrue((rw_npm / "vendor" / dir_name / "bin" / "jam").exists())
 
             # 6. Signal forwarding terminates wrapper with SIGTERM (never exits 0).
-            sig_child = subprocess.Popen(
+            with subprocess.Popen(
                 [node, str(ro_npm / "bin" / "jam.mjs"), "--wait-sigterm"],
                 env=dict(os.environ, JAM_CACHE_DIR=str(cache_dir)),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-            )
-            assert sig_child.stdout is not None
-            ready_line = sig_child.stdout.readline()
-            self.assertIn("ready", ready_line)
-            sig_child.send_signal(signal.SIGTERM)
-            rc = sig_child.wait(timeout=5.0)
-            self.assertEqual(rc, -signal.SIGTERM)
+            ) as sig_child:
+                try:
+                    assert sig_child.stdout is not None
+                    assert sig_child.stderr is not None
+                    ready_line = sig_child.stdout.readline()
+                    if "ready" not in ready_line:
+                        err = sig_child.stderr.read()
+                        self.fail(
+                            f"Expected 'ready' on stdout, got {ready_line!r}; stderr={err!r}"
+                        )
+                    sig_child.send_signal(signal.SIGTERM)
+                    rc = sig_child.wait(timeout=5.0)
+                    self.assertEqual(rc, -signal.SIGTERM)
+                finally:
+                    if sig_child.poll() is None:
+                        sig_child.kill()
+                        sig_child.wait(timeout=5.0)
         finally:
             ro_npm.chmod(0o755)
             bad_server.close()

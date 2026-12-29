@@ -205,6 +205,7 @@ def _stop_child(proc: subprocess.Popen[bytes]) -> None:
 def _wait_for_http(
     proc: subprocess.Popen[bytes],
     stderr_chunks: list[bytes],
+    err_thread: threading.Thread,
     port: int,
     path: str,
     *,
@@ -215,11 +216,12 @@ def _wait_for_http(
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            err_thread.join(timeout=1.0)
             err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
             raise RuntimeError(f"{label} exited early ({proc.returncode}): {err}")
         try:
             return _http_get(port, path, headers=headers)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             time.sleep(0.025)
     err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
     raise RuntimeError(f"{label} on port {port} did not respond in time: {err}")
@@ -260,11 +262,18 @@ def _smoke_test(
         via_path: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = dict(base_env, PATH=env_path)
-        cmd_bin = shutil.which("jam", path=env_path) if via_path else str(executable)
-        if not cmd_bin:
-            raise RuntimeError(f"Could not find 'jam' in PATH={env_path!r}")
+        if via_path:
+            cmd_bin = shutil.which("jam", path=env_path)
+            if not cmd_bin:
+                raise RuntimeError(f"Could not find 'jam' in PATH={env_path!r}")
+            argv = ["jam", *args]
+            exe: str | None = cmd_bin
+        else:
+            argv = [str(executable), *args]
+            exe = None
         proc = subprocess.run(
-            [cmd_bin, *args],
+            argv,
+            executable=exe,
             cwd=cwd,
             env=env,
             capture_output=True,
@@ -326,8 +335,12 @@ def _smoke_test(
     # Single-worker serve smoke test with zero clang in PATH.
     port = _get_ephemeral_port()
     srv_env = dict(base_env, PATH=bin_dir)
+    jam_in_path = shutil.which("jam", path=bin_dir)
+    if not jam_in_path:
+        raise RuntimeError(f"Could not find 'jam' in PATH={bin_dir!r}")
     srv = subprocess.Popen(
-        [str(executable), "serve", "worker.jam", "--port", str(port)],
+        ["jam", "serve", "worker.jam", "--port", str(port)],
+        executable=jam_in_path,
         cwd=cwd,
         env=srv_env,
         stdin=subprocess.DEVNULL,
@@ -339,7 +352,7 @@ def _smoke_test(
     err_thread.start()
     try:
         status, _headers, body = _wait_for_http(
-            srv, srv_err, port, "/health", label="relocated jam serve"
+            srv, srv_err, err_thread, port, "/health", label="relocated jam serve"
         )
         if status != 200 or body != "ok":
             raise AssertionError(f"Unexpected /health response: {status} {body!r}")
@@ -375,7 +388,8 @@ def _smoke_test(
         encoding="utf-8",
     )
     cfg_srv = subprocess.Popen(
-        [str(executable), "serve"],
+        ["jam", "serve"],
+        executable=jam_in_path,
         cwd=cwd,
         env=srv_env,
         stdin=subprocess.DEVNULL,
@@ -389,6 +403,7 @@ def _smoke_test(
         status, headers, body = _wait_for_http(
             cfg_srv,
             cfg_err,
+            cfg_thread,
             cfg_port,
             "/v1/health",
             headers={"Host": "api.local"},
@@ -496,7 +511,7 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
 
 def main(argv: list[str]) -> int:
     version = get_current_version()
-    if not re.match(r"^\d+\.\d+\.\d+$", version):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise RuntimeError(f"Invalid version: {version!r}")
 
     target = _detect_target()
@@ -553,6 +568,7 @@ def main(argv: list[str]) -> int:
             shutil.copytree(
                 Path("packages") / pkg,
                 build_dir / "packages" / pkg,
+                symlinks=True,
                 ignore=_ignore_build_artifacts,
             )
 

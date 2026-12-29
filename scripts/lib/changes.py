@@ -32,7 +32,7 @@ SECTION_TITLES: dict[str, str] = {
     "patch": "Patch Changes",
 }
 
-_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+_SEMVER_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 _DEP_SPLIT_RE = re.compile(r"\b(?:deps|test_deps|ffi)\s*:")
 _PKG_VERSION_RE = re.compile(r'^\s*version:\s*"([^"]+)"', re.MULTILINE)
 _PKG_VERSION_SUB_RE = re.compile(r'^(\s*version:\s*)"[^"]+"', re.MULTILINE)
@@ -42,10 +42,10 @@ _LEADING_EMPHASIS_RE = re.compile(r"^[*_]+")
 _BACKTICK_FENCE_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
 _TILDE_FENCE_RE = re.compile(r"^ {0,3}(~{3,})")
 _INVALID_HEADING_RE = re.compile(r"^(#{1,3}|#{7,})\s+", re.MULTILINE)
-_PR_PAREN_RE = re.compile(r"\(#(\d+)\)\s*$")
-_PR_MERGE_RE = re.compile(r"^Merge pull request #(\d+)\b", re.IGNORECASE)
+_PR_PAREN_RE = re.compile(r"\(#([0-9]+)\)\s*\Z")
+_PR_MERGE_RE = re.compile(r"\AMerge pull request #([0-9]+)\b", re.IGNORECASE)
 _CHANGELOG_HEADING_RE = re.compile(r"^## ([^\n]+)$", re.MULTILINE)
-_CHANGELOG_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+)(?:\s+\(([^)]+)\))?$")
+_CHANGELOG_VERSION_RE = re.compile(r"v?([0-9]+\.[0-9]+\.[0-9]+)(?:\s+\(([^)]+)\))?")
 
 
 def get_github_repo() -> str:
@@ -65,7 +65,7 @@ def _as_root(root_dir: Path | str | None) -> Path:
 
 
 def parse_semver(version: str) -> dict[str, int]:
-    match = _SEMVER_RE.match(version.strip())
+    match = _SEMVER_RE.fullmatch(version.strip())
     if not match:
         raise ValueError(f'Invalid semver version: "{version}"')
     return {
@@ -342,6 +342,8 @@ def _exec_git(args: list[str], cwd: Path) -> str:
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         return proc.stdout.strip()
@@ -511,7 +513,9 @@ def update_package_json_version(
     pkg_path = _as_root(root_dir) / "npm" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
     pkg["version"] = next_version
-    pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+    pkg_path.write_text(
+        json.dumps(pkg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
 
 def update_package_blood_versions(
@@ -598,7 +602,7 @@ def parse_changelog(changelog_text: str) -> list[dict[str, str]]:
         body_start = match.end()
         body_end = matches[i + 1].start() if i + 1 < len(matches) else len(changelog_text)
         body = changelog_text[body_start:body_end].strip()
-        version_match = _CHANGELOG_VERSION_RE.match(heading)
+        version_match = _CHANGELOG_VERSION_RE.fullmatch(heading)
         if not version_match:
             continue
         entries.append({"version": version_match.group(1), "body": body})
@@ -623,6 +627,8 @@ def _exec_git_strict(args: list[str], cwd: Path) -> str:
         cwd=cwd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     ).stdout.strip()
 
