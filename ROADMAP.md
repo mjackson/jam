@@ -16,10 +16,11 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` under
    `packages/runtime/c/`)—no fine-grained FFI wrapper layers or duplicate binary
    wire bridges.
-2. **Opaque handles:** When Milestones 2–4 introduce native per-request and
+2. **Opaque handles:** When Milestones 2–5 introduce native per-request and
    per-worker resources (streams,
    `Headers`/`Request`/`Response`, outbound `fetch`, VFS file handles,
-   `node:sqlite` databases/statements), expose them via opaque generational IDs
+   `node:sqlite` databases/statements, `node:crypto`/`node:fs`/`node:zlib`
+   handles), expose them via opaque generational IDs
    (`WebHandleTable`)—never raw pointers exposed to JS—and tear them down
    deterministically on stream/worker close.
 3. **No direct OS access:** Workers have zero direct OS/net/FS syscalls; all
@@ -139,7 +140,113 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 
 ---
 
-## Milestone 4 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 4 — Core Node.js Compatibility (`node:async_hooks`, `node:crypto`, `node:stream`, VFS `node:fs`, `node:zlib` & Core Built-ins)
+
+- [ ] **`node:async_hooks` (`packages/runtime/src/ipc/worker_scheduler.blood`, `packages/web/`, `packages/runtime/c/`):**
+  - Implement `AsyncLocalStorage` and `AsyncResource` with per-worker async
+    context propagation wired into `WorkerScheduler`, Promises/microtasks,
+    timers, WHATWG Streams, and IPC `fetch()`/VFS continuations—establishing
+    the context-slot ABI before Milestone 7's AOT `async`/`await` lowering.
+- [ ] **`node:crypto` (`packages/web/`, `packages/runtime/c/crypto_shim.{h,c}`):**
+  - Reuse the existing OpenSSL 3 `libcrypto` linkage (zero new C library
+    dependencies) and `WebHandleTable` handles to expose `createHash`,
+    `createHmac`, `createCipheriv`/`createDecipheriv`,
+    `createSign`/`createVerify`, `randomBytes`, `randomFill`/`randomFillSync`,
+    `randomInt`, `randomUUID`, `timingSafeEqual`, `pbkdf2`/`pbkdf2Sync`,
+    `scrypt`/`scryptSync`, `hkdf`/`hkdfSync`, `KeyObject`
+    (`createSecretKey`/`createPublicKey`/`createPrivateKey`), and `webcrypto`.
+- [ ] **`node:stream` & `node:string_decoder` (`packages/web/`, `packages/runtime/c/`):**
+  - Implement `node:stream` (`Readable`, `Writable`, `Duplex`, `Transform`,
+    `PassThrough`, `pipeline`, `finished`, `addAbortSignal`),
+    `node:stream/promises`, and `node:stream/web` (re-exporting Milestone 1's
+    native Blood WHATWG Streams with `toWeb()`/`fromWeb()` interop), plus
+    `node:string_decoder` (`StringDecoder`) backed by `TextDecoder`.
+- [ ] **VFS-scoped `node:fs` & `node:fs/promises` (`packages/runtime/src/ipc/`, `packages/web/`):**
+  - Expose a sandboxed filesystem subset (`readFile`/`readFileSync`,
+    `writeFile`/`writeFileSync`, `appendFile`, `stat`/`statSync`, `lstat`,
+    `readdir`/`readdirSync`, `mkdir`/`mkdirSync`, `rm`/`unlink`/`rename`,
+    `existsSync`, `open`/`FileHandle` via `WebHandleTable`, and
+    `createReadStream`/`createWriteStream`) routed exclusively through
+    Milestone 3's per-worker VFS (`:memory:` and `fs_mounts` over `VFS_*` IPC)
+    with zero direct worker OS syscalls.
+- [ ] **`node:zlib` (`packages/web/`, `packages/runtime/c/compress_shim.{h,c}`, `packages/runtime/package.blood`, `scripts/check_c.py`):**
+  - Add the thin stateless allowlisted `packages/runtime/c/compress_shim.{h,c}`
+    wrapping streaming `zlib`/`libbrotli`/`libzstd` compression and
+    decompression with bounded buffers and `WebHandleTable` handles (later reused
+    by Milestone 8 for host HTTP response compression), exposing sync, callback,
+    and stream APIs (`gzip`/`gunzip`, `deflate`/`inflate`,
+    `deflateRaw`/`inflateRaw`, `brotliCompress`/`brotliDecompress`,
+    `zstdCompress`/`zstdDecompress`).
+- [ ] **Core utility built-ins & `Buffer` completion (`packages/web/`, `packages/runtime/c/`):**
+  - Ship `node:path` (`posix`/`win32`), `node:process` (expanding Milestone 2's
+    `process.env` with `process.nextTick`, `process.hrtime.bigint()`,
+    `process.uptime()`, `process.versions`, `process.platform`/`arch`,
+    `process.cwd()` rooted at VFS `/`, and `process.stdout`/`stderr` bridged to
+    the worker log stream), `node:timers` & `node:timers/promises`
+    (`setTimeout`, `setInterval`, `setImmediate` over `WorkerScheduler`),
+    `node:url`, `node:querystring`, `node:assert` / `node:assert/strict`, and
+    `node:diagnostics_channel`.
+  - Complete `Buffer` / `node:buffer` (numeric readers/writers
+    `readInt*`/`readUInt*`/`readFloat*`/`readDouble*`/`readBigInt64*`/`write*`,
+    `write()`, `copy()`, `fill()`, `indexOf()`, `lastIndexOf()`, `includes()`,
+    `swap16`/`swap32`/`swap64`, `toJSON()`, `Buffer.isEncoding()`,
+    `utf16le`/`ucs2`, and `Blob`/`File` exports).
+
+**Acceptance:** Conformance and unit tests pass across `node:async_hooks`
+(`AsyncLocalStorage` across nested `await`/timers/concurrent `fetch()`),
+`node:crypto` (OpenSSL test vectors and `scrypt`/`pbkdf2`/ciphers/HMAC/keys),
+`node:stream` + `node:string_decoder` (backpressure and WHATWG
+`toWeb`/`fromWeb` interop), VFS-backed `node:fs` (confinement and quota
+enforcement with zero worker FS syscalls), `node:zlib`
+(gzip/deflate/brotli/zstd round-trips and streaming),
+`node:path`/`node:process`/`node:timers`/`node:url`/`node:querystring`/`node:assert`/`node:diagnostics_channel`,
+and complete `Buffer`; `compress_shim.{h,c}` passes `make check-c` and all
+suites run clean under `--asan`/`--ubsan`.
+
+---
+
+## Milestone 5 — Internationalization (`Intl` / ECMA-402) & `Temporal`
+
+- [ ] **Shared read-only CLDR & IANA `tzdata` layer (`packages/web/`, `packages/runtime/c/`):**
+  - Pre-load immutable CLDR locale data and IANA time zone (`tzdata`) +
+    calendar tables as read-only pages in the pre-warmed template process (zero
+    mutable global caches, zero worker filesystem reads of
+    `/usr/share/zoneinfo`, preserving Copy-on-Write page sharing across forked
+    workers per Invariant 1).
+  - Keep BCP 47 locale tag parsing, RFC 9557/ISO 8601 Temporal string parsing,
+    option validation, and calendar/formatter state machines in pure Blood
+    (`packages/web`), with a thin stateless allowlisted C adapter
+    (`packages/runtime/c/intl_shim.{h,c}`, e.g. over ICU4X C-ABI) if delegating
+    CLDR formatting/collation/segmentation tables, exposed via `@c_fn` /
+    QuickJS-NG bindings.
+- [ ] **`Intl` (ECMA-402) (`packages/web/`, `packages/runtime/c/`):**
+  - Implement `Intl.DateTimeFormat` (including IANA time zones and
+    `formatRange`), `Intl.NumberFormat` (decimal, currency, percent, unit,
+    compact notation, `formatRange`), `Intl.PluralRules`, `Intl.Collator`,
+    `Intl.RelativeTimeFormat`, `Intl.ListFormat`, `Intl.DisplayNames`,
+    `Intl.Segmenter`, `Intl.Locale`, `Intl.DurationFormat`, and
+    `Intl.supportedValuesOf`, wired into
+    `Date.prototype.toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`,
+    `Number.prototype.toLocaleString`, and `String.prototype.localeCompare`.
+- [ ] **`Temporal` (ECMA-262 / TC39 Temporal) (`packages/web/`, `packages/runtime/c/`):**
+  - Implement the `Temporal` namespace (`Temporal.Now`, `Temporal.Instant`,
+    `Temporal.ZonedDateTime`, `Temporal.PlainDate`, `Temporal.PlainTime`,
+    `Temporal.PlainDateTime`, `Temporal.PlainYearMonth`,
+    `Temporal.PlainMonthDay`, `Temporal.Duration`) wired to `JamHostApi` clocks
+    (`clock_wall_ms` / `clock_monotonic_ns`) and the shared read-only IANA
+    `tzdata` + calendar tables, plus `Date.prototype.toTemporalInstant()` and
+    `Intl.DateTimeFormat` interop with `Temporal` types.
+
+**Acceptance:** Passes targeted Test262 `intl402/` and `built-ins/Temporal/`
+conformance suites (locales, IANA time zones, DST transitions, calendar math,
+rounding, and `Intl`–`Temporal` interop) and real-world i18n/date libraries
+with zero worker filesystem syscalls; any allowlisted C shim passes
+`make check-c` and `make test-san`; shared read-only CLDR/`tzdata` pages add
+negligible per-worker private RSS across forks.
+
+---
+
+## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -148,28 +255,31 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
     filesystem visibility.
   - Gate Linux CI (`linux-x64`, `linux-arm64`) on live kernel adversarial tests
     confirming forbidden syscalls (`openat`, `socket`, `connect`, `fork`,
-    `clone`, `execve`) terminate with `SIGSYS`, VFS/`node:sqlite` workers run
-    cleanly under zero-FS `pivot_root` + `seccomp-bpf` lockdown, and live
-    `cgroups v2` (`memory.max`, `cpu.max`, `pids.max`) enforce hard caps.
+    `clone`, `execve`) terminate with `SIGSYS`, VFS/`node:sqlite`/`node:fs`,
+    `node:crypto`, `node:zlib`, and `Intl`/`Temporal` (shared read-only
+    CLDR/`tzdata` with zero `/usr/share/zoneinfo` lookups) run cleanly under
+    zero-FS `pivot_root` + `seccomp-bpf` lockdown, and live `cgroups v2`
+    (`memory.max`, `cpu.max`, `pids.max`) enforce hard caps.
 - [ ] **Ephemeral network-less Linux deploy build sandbox:**
   - Run untrusted `jam build` (`jam_ts` + bundler + `clang`) inside an isolated,
     network-less Linux sandbox (Bubblewrap/nsjail) with strict wall-clock, RAM,
     disk, and artifact-size caps.
 - [ ] **Linux density, soak & comparative benchmarks:**
   - Measure real `smaps_rollup` PSS across 1,000+ live workers to verify
-    **>3,000 workers/GiB** density.
+    **>3,000 workers/GiB** density (including shared read-only CLDR/`tzdata`
+    pages).
   - Run a 24-hour multi-tenant Linux soak test verifying flat RSS, zero FD
     leaks, and zero zombie processes, plus reproducible Linux benchmarks against
     Bun AOT, QuickJS-NG, and `workerd`.
 
 **Acceptance:** Linux `x86_64` & `aarch64` CI passes live `SIGSYS`,
-`pivot_root`, `cgroups v2`, VFS/`node:sqlite`, and sandboxed build tests;
-`smaps_rollup` PSS exceeds 3,000 workers/GiB; 24-hour soak holds flat RSS with
-zero leaks.
+`pivot_root`, `cgroups v2`, VFS/`node:sqlite`/`node:fs`, `node:crypto`,
+`node:zlib`, `Intl`/`Temporal`, and sandboxed build tests; `smaps_rollup` PSS
+exceeds 3,000 workers/GiB; 24-hour soak holds flat RSS with zero leaks.
 
 ---
 
-## Milestone 5 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 7 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out
@@ -183,7 +293,8 @@ zero leaks.
   - Lower fixed-layout classes/objects, `Array<T>`/`Uint8Array`,
     `for`/`for..of`, template strings, captured closures, `try/catch/finally`,
     `switch`, and `async`/`await` over host IPC `fetch()` / VFS / async runtime
-    promises.
+    promises while preserving Milestone 4's `AsyncLocalStorage` context across
+    AOT `async`/`await` suspensions.
 - [ ] **Direct native Web API fast paths in LLVM IR:**
   - Emit direct `@c_fn` / `JamHostApi` calls into `packages/web` (`URL`,
     `Headers`, `TextEncoder`/`TextDecoder`, `Response`, known-shape
@@ -196,7 +307,7 @@ over hybrid QuickJS-NG execution on typed hot paths.
 
 ---
 
-## Milestone 6 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
+## Milestone 8 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
 
 - [ ] **Caddy-style inbound TLS termination & automatic HTTPS (`packages/runtime/src/host/`, `packages/runtime/c/tls_shim.{h,c}`, `packages/runtime/c/crypto_shim.{h,c}`, `packages/runtime/src/config/`):**
   - Reuse Milestone 2's stateless non-blocking `tls_shim.{h,c}` (`libssl`) on the
@@ -236,16 +347,17 @@ over hybrid QuickJS-NG execution on typed hot paths.
   - Optional programmatic worker access via `env.ASSETS.fetch(request)` over
     framed host↔worker IPC (zero worker filesystem syscalls) for auth-gated
     assets, custom headers, or SSR fallback.
-- [ ] **Native response compression (`packages/runtime/src/host/`, `packages/runtime/c/compress_shim.{h,c}`, `packages/runtime/package.blood`, `scripts/check_c.py`):**
+- [ ] **Native response compression (`packages/runtime/src/host/`, `packages/runtime/c/compress_shim.{h,c}`):**
   - Pure-Blood RFC 9110 `Accept-Encoding` negotiation (`zstd > br > gzip`,
     q-values, `Vary: Accept-Encoding`) and zero-CPU serving of pre-compressed
     `.zst`/`.br`/`.gz` static files (disk and embedded `.jam` assets).
-  - Thin stateless allowlisted `packages/runtime/c/compress_shim.{h,c}` wrapping
-    streaming `libzstd`/`libbrotli`/`zlib` encoders with bounded output buffers
-    composed with `shared_cork` and chunked HTTP/1.1 streaming, automatically
-    skipping tiny bodies (below threshold, e.g. 1 KiB), already-encoded
-    responses, `Cache-Control: no-transform`, `Range`/`206` responses, and
-    non-compressible MIME types.
+  - Reuse Milestone 4's stateless allowlisted
+    `packages/runtime/c/compress_shim.{h,c}` (`libzstd`/`libbrotli`/`zlib`) on
+    the host loop with bounded output buffers composed with `shared_cork` and
+    chunked HTTP/1.1 streaming, automatically skipping tiny bodies (below
+    threshold, e.g. 1 KiB), already-encoded responses,
+    `Cache-Control: no-transform`, `Range`/`206` responses, and non-compressible
+    MIME types.
 - [ ] **Declarative redirects, rewrites, headers & host-handled CORS (`packages/runtime/src/host/`, `packages/runtime/src/config/`):**
   - Pure `jam.json` rules using deterministic radix/segment patterns (exact,
     `:param`, `/*` splat — zero regex / zero ReDoS): `301`/`302`/`307`/`308`
