@@ -1,23 +1,32 @@
 namespace jam_runtime
 
-// Pure-Blood sticky per-tenant WorkerPoolSm state machine (formally verified via `pkg/verify`).
+// Pure-Blood O(1) sticky per-tenant single-request-per-worker pool state machine
+// (formally verified via `pkg/verify`).
 // Guarantees:
 // 1. Workers are strictly sticky to a single tenant (never reused across tenants).
-// 2. Scale-to-zero: tenants start with 0 workers and spawn on first request.
-// 3. Warm reuse up to `max_concurrent_requests` before scaling out up to `max_workers_per_tenant` (0 = elastic).
-// 4. Fair eviction at `max_workers`: duplicate idle workers from multi-worker tenants are evicted LRU-first;
-//    a tenant that already has >= 1 live worker NEVER evicts another tenant's sole remaining warm worker.
+// 2. Single active request per live worker (`busy: bool`); warm reuse in O(1) via per-tenant MRU stack.
+// 3. Scale-to-zero: tenants start with 0 workers and spawn on first request.
+// 4. O(1) fair duplicate-first LRU eviction via intrusive idle lists (`dup_lru`, `prob_lru`, `all_idle`)
+//    and `tenant_slot_xor` O(1) survivor recovery on 2 -> 1 transitions.
 // 5. Cold admissions prefer one-use replacements among idle singletons,
 //    except every eighth swap, which uses ordinary LRU to age out stale workers.
-// 6. Idle reaping after `idle_timeout_ns` (0 = disabled).
+// 6. Optional pre-forked unassigned spare skips `fork()` without occupying a slot or evicting any tenant.
+// 7. Bounded per-tenant checkout waiter queue accounting (`waiter_counts`, `total_waiters <= max_waiters`).
+// 8. Idle reaping after `idle_timeout_ns` (0 = disabled).
 
 priv const POOL_LRU_PERIOD: u32 = 8
 
 @derive(Copy, Eq, Hash, Show)
 pub struct PoolTenantPolicy {
     pub max_workers_per_tenant: u32
-    pub max_concurrent_requests: u32
     pub idle_timeout_ns: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SpareState {
+    None,
+    Launching,
+    Ready,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -25,8 +34,38 @@ pub struct PoolSlotSm {
     pub alive: bool
     pub probationary: bool = false
     pub tenant_idx: u32
-    pub in_flight: u32
+    pub busy: bool
     pub last_used_ns: u64
+    pub t_idle_prev: i32
+    pub t_idle_next: i32
+    pub all_prev: i32
+    pub all_next: i32
+    pub in_dup_lru: bool
+    pub dup_prev: i32
+    pub dup_next: i32
+    pub in_prob_lru: bool
+    pub prob_prev: i32
+    pub prob_next: i32
+}
+
+priv fn pool_slot_empty() -> PoolSlotSm {
+    PoolSlotSm {
+        alive: false,
+        probationary: false,
+        tenant_idx: 0u32,
+        busy: false,
+        last_used_ns: 0u64,
+        t_idle_prev: -1,
+        t_idle_next: -1,
+        all_prev: -1,
+        all_next: -1,
+        in_dup_lru: false,
+        dup_prev: -1,
+        dup_next: -1,
+        in_prob_lru: false,
+        prob_prev: -1,
+        prob_next: -1,
+    }
 }
 
 @derive(Eq, Hash, Show)
@@ -35,11 +74,27 @@ pub struct WorkerPoolSm {
     pub admission_ceiling: u32
     pub tenants: Vec<PoolTenantPolicy>
     pub tenant_live: Vec<u32>
-    // XOR of the live indices. Adding and removing a slot both toggle its
-    // index, so a 2 -> 1 transition recovers the survivor without a search.
+    // XOR of live slot indices for O(1) survivor recovery on 2 -> 1 transitions.
     pub tenant_slot_xor: Vec<u32>
+    // Per-tenant intrusive idle MRU stack heads (-1 = none).
+    pub tenant_idle_head: Vec<i32>
+    // Global chronological idle LRU list (head = oldest, tail = newest).
+    pub all_idle_head: i32
+    pub all_idle_tail: i32
+    // Duplicate-only chronological idle LRU list (tenants with tenant_live > 1).
+    pub dup_lru_head: i32
+    pub dup_lru_tail: i32
+    // Probationary singleton chronological idle LRU list (alive && !busy && tenant_live == 1 && probationary).
+    pub prob_lru_head: i32
+    pub prob_lru_tail: i32
+    // Free-list of vacant slot indices (LIFO).
+    pub free_slots: Vec<u32>
     pub slots: Vec<PoolSlotSm>
     pub total_live: u32
+    pub spare: SpareState
+    pub waiter_counts: Vec<u32>
+    pub total_waiters: u32
+    pub max_waiters: u32
     pub replacement_turn: u32 = 0
     // Remember a recent cold admission even when that process is gone.
     // This is request order, not wall time. Zero denotes no prior admission.
@@ -50,23 +105,25 @@ pub struct WorkerPoolSm {
 @derive(Copy, Eq, Hash, Show)
 pub enum AcquireDecision {
     Reuse { slot: u32 },
-    Spawn { slot: u32, evict_slot: i32 }, // evict_slot == -1 means free slot
+    Spawn { slot: u32, evict_slot: i32, use_spare: bool },
     RejectBusy,
 }
 
-pub fn pool_sm_new(max_workers: u32, tenants: Vec<PoolTenantPolicy>) -> WorkerPoolSm {
-    let slots: Vec<PoolSlotSm> = Vec.with_capacity(max_workers.to_u64())
-    for _ in 0..max_workers {
-        slots.push(PoolSlotSm {
-            alive: false,
-            tenant_idx: 0,
-            in_flight: 0,
-            last_used_ns: 0,
-        })
+pub fn pool_sm_new_ex(max_workers: u32, tenants: Vec<PoolTenantPolicy>, max_waiters: u32) -> WorkerPoolSm {
+    let mw = max_workers.to_u64()
+    let slots: Vec<PoolSlotSm> = Vec.with_capacity(mw)
+    let free_slots: Vec<u32> = Vec.with_capacity(mw)
+    for i in 0..max_workers {
+        slots.push(pool_slot_empty())
+        // Push descending so slot 0 pops first.
+        free_slots.push(max_workers - 1u32 - i)
     }
-    let tenant_live: Vec<u32> = Vec.with_capacity(tenants.len())
-    for _ in 0..tenants.len() {
-        tenant_live.push(0)
+    let nt = tenants.len()
+    let zeros: Vec<u32> = Vec.with_capacity(nt)
+    let heads: Vec<i32> = Vec.with_capacity(nt)
+    for _ in 0..nt {
+        zeros.push(0u32)
+        heads.push(-1)
     }
     let last_swap: Vec<u64> = Vec.with_capacity(tenants.len())
     for _ in 0..tenants.len() { last_swap.push(0) }
@@ -75,11 +132,28 @@ pub fn pool_sm_new(max_workers: u32, tenants: Vec<PoolTenantPolicy>) -> WorkerPo
         max_workers,
         admission_ceiling: max_workers,
         tenants: tenants.clone(),
-        tenant_slot_xor: tenant_live.clone(),
-        tenant_live: move tenant_live,
+        tenant_live: zeros.clone(),
+        tenant_slot_xor: zeros.clone(),
+        tenant_idle_head: move heads,
+        all_idle_head: -1,
+        all_idle_tail: -1,
+        dup_lru_head: -1,
+        dup_lru_tail: -1,
+        prob_lru_head: -1,
+        prob_lru_tail: -1,
+        free_slots: move free_slots,
         slots: move slots,
-        total_live: 0,
+        total_live: 0u32,
+        spare: .None,
+        waiter_counts: move zeros,
+        total_waiters: 0u32,
+        max_waiters,
     }
+}
+
+pub fn pool_sm_new(max_workers: u32, tenants: Vec<PoolTenantPolicy>) -> WorkerPoolSm {
+    let default_waiters = if max_workers > 64u32 { 4096u32 } else { max_workers * 64u32 }
+    pool_sm_new_ex(max_workers, tenants, default_waiters)
 }
 
 pub fn pool_sm_eff_cap(sm: WorkerPoolSm, tenant_idx: u32) -> u32 {
@@ -87,42 +161,307 @@ pub fn pool_sm_eff_cap(sm: WorkerPoolSm, tenant_idx: u32) -> u32 {
     if raw == 0 || raw > sm.max_workers { sm.max_workers } else { raw }
 }
 
+priv fn pool_t_idle_push(mut sm: WorkerPoolSm, tid: u64, slot: u32) {
+    let idx = slot.to_u64()
+    let old_head = sm.tenant_idle_head[tid]
+    sm.slots[idx].t_idle_prev = -1
+    sm.slots[idx].t_idle_next = old_head
+    if old_head >= 0 {
+        sm.slots[old_head.to_u64()].t_idle_prev = slot.to_i32()
+    }
+    sm.tenant_idle_head[tid] = slot.to_i32()
+}
+
+priv fn pool_t_idle_unlink(mut sm: WorkerPoolSm, tid: u64, slot: u32) {
+    let idx = slot.to_u64()
+    let prev = sm.slots[idx].t_idle_prev
+    let next = sm.slots[idx].t_idle_next
+    if prev >= 0 {
+        sm.slots[prev.to_u64()].t_idle_next = next
+    } else if sm.tenant_idle_head[tid] == slot.to_i32() {
+        sm.tenant_idle_head[tid] = next
+    }
+    if next >= 0 {
+        sm.slots[next.to_u64()].t_idle_prev = prev
+    }
+    sm.slots[idx].t_idle_prev = -1
+    sm.slots[idx].t_idle_next = -1
+}
+
+priv fn pool_all_idle_push_tail(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    let tail = sm.all_idle_tail
+    sm.slots[idx].all_prev = tail
+    sm.slots[idx].all_next = -1
+    if tail >= 0 {
+        sm.slots[tail.to_u64()].all_next = slot.to_i32()
+    } else {
+        sm.all_idle_head = slot.to_i32()
+    }
+    sm.all_idle_tail = slot.to_i32()
+}
+
+priv fn pool_all_idle_unlink(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    let prev = sm.slots[idx].all_prev
+    let next = sm.slots[idx].all_next
+    if prev >= 0 {
+        sm.slots[prev.to_u64()].all_next = next
+    } else {
+        sm.all_idle_head = next
+    }
+    if next >= 0 {
+        sm.slots[next.to_u64()].all_prev = prev
+    } else {
+        sm.all_idle_tail = prev
+    }
+    sm.slots[idx].all_prev = -1
+    sm.slots[idx].all_next = -1
+}
+
+priv fn pool_dup_push_tail(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if sm.slots[idx].in_dup_lru { return }
+    let tail = sm.dup_lru_tail
+    sm.slots[idx].dup_prev = tail
+    sm.slots[idx].dup_next = -1
+    sm.slots[idx].in_dup_lru = true
+    if tail >= 0 {
+        sm.slots[tail.to_u64()].dup_next = slot.to_i32()
+    } else {
+        sm.dup_lru_head = slot.to_i32()
+    }
+    sm.dup_lru_tail = slot.to_i32()
+}
+
+priv fn pool_dup_push_head(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if sm.slots[idx].in_dup_lru { return }
+    let head = sm.dup_lru_head
+    sm.slots[idx].dup_prev = -1
+    sm.slots[idx].dup_next = head
+    sm.slots[idx].in_dup_lru = true
+    if head >= 0 {
+        sm.slots[head.to_u64()].dup_prev = slot.to_i32()
+    } else {
+        sm.dup_lru_tail = slot.to_i32()
+    }
+    sm.dup_lru_head = slot.to_i32()
+}
+
+priv fn pool_dup_unlink(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if !sm.slots[idx].in_dup_lru { return }
+    let prev = sm.slots[idx].dup_prev
+    let next = sm.slots[idx].dup_next
+    if prev >= 0 {
+        sm.slots[prev.to_u64()].dup_next = next
+    } else {
+        sm.dup_lru_head = next
+    }
+    if next >= 0 {
+        sm.slots[next.to_u64()].dup_prev = prev
+    } else {
+        sm.dup_lru_tail = prev
+    }
+    sm.slots[idx].in_dup_lru = false
+    sm.slots[idx].dup_prev = -1
+    sm.slots[idx].dup_next = -1
+}
+
+priv fn pool_prob_push_tail(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if sm.slots[idx].in_prob_lru { return }
+    let tail = sm.prob_lru_tail
+    sm.slots[idx].prob_prev = tail
+    sm.slots[idx].prob_next = -1
+    sm.slots[idx].in_prob_lru = true
+    if tail >= 0 {
+        sm.slots[tail.to_u64()].prob_next = slot.to_i32()
+    } else {
+        sm.prob_lru_head = slot.to_i32()
+    }
+    sm.prob_lru_tail = slot.to_i32()
+}
+
+priv fn pool_prob_push_head(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if sm.slots[idx].in_prob_lru { return }
+    let head = sm.prob_lru_head
+    sm.slots[idx].prob_prev = -1
+    sm.slots[idx].prob_next = head
+    sm.slots[idx].in_prob_lru = true
+    if head >= 0 {
+        sm.slots[head.to_u64()].prob_prev = slot.to_i32()
+    } else {
+        sm.prob_lru_tail = slot.to_i32()
+    }
+    sm.prob_lru_head = slot.to_i32()
+}
+
+priv fn pool_prob_unlink(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if !sm.slots[idx].in_prob_lru { return }
+    let prev = sm.slots[idx].prob_prev
+    let next = sm.slots[idx].prob_next
+    if prev >= 0 {
+        sm.slots[prev.to_u64()].prob_next = next
+    } else {
+        sm.prob_lru_head = next
+    }
+    if next >= 0 {
+        sm.slots[next.to_u64()].prob_prev = prev
+    } else {
+        sm.prob_lru_tail = prev
+    }
+    sm.slots[idx].in_prob_lru = false
+    sm.slots[idx].prob_prev = -1
+    sm.slots[idx].prob_next = -1
+}
+
+priv fn pool_unlink_idle(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    let tid = sm.slots[idx].tenant_idx.to_u64()
+    pool_t_idle_unlink(mut sm, tid, slot)
+    pool_all_idle_unlink(mut sm, slot)
+    if sm.slots[idx].in_dup_lru {
+        pool_dup_unlink(mut sm, slot)
+    }
+    if sm.slots[idx].in_prob_lru {
+        pool_prob_unlink(mut sm, slot)
+    }
+}
+
 pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
+    let nt = sm.tenants.len()
     if sm.slots.len() != sm.max_workers.to_u64() { return false }
-    if sm.tenant_slot_xor.len() != sm.tenants.len() || sm.tenant_live.len() != sm.tenants.len() { return false }
+    if sm.tenant_slot_xor.len() != nt || sm.tenant_live.len() != nt || sm.tenant_idle_head.len() != nt || sm.waiter_counts.len() != nt {
+        return false
+    }
     if sm.admission_ceiling == 0 || sm.admission_ceiling > sm.max_workers { return false }
     if sm.last_swap.len() != sm.tenants.len() { return false }
     if sm.replacement_turn >= POOL_LRU_PERIOD { return false }
     if sm.total_live > sm.max_workers { return false }
-    let counted: Vec<u32> = Vec.with_capacity(sm.tenants.len())
-    for _ in 0..sm.tenants.len() { counted.push(0) }
+    if sm.total_live.to_u64() + sm.free_slots.len() != sm.slots.len() { return false }
+    if sm.total_waiters > sm.max_waiters { return false }
+
+    let counted: Vec<u32> = Vec.with_capacity(nt)
+    for _ in 0..nt { counted.push(0u32) }
     let indices = counted.clone()
-    let total: u32 = 0
+    let total: u32 = 0u32
+    let idle_total: u32 = 0u32
+    let dup_idle_total: u32 = 0u32
     for i in 0..sm.slots.len() {
         let s = sm.slots[i]
         if s.alive {
-            if s.tenant_idx.to_u64() >= sm.tenants.len() { return false }
-            let pol = sm.tenants[s.tenant_idx.to_u64()]
-            if s.in_flight > pol.max_concurrent_requests { return false }
-            counted[s.tenant_idx.to_u64()] += 1
+            if s.tenant_idx.to_u64() >= nt { return false }
+            counted[s.tenant_idx.to_u64()] += 1u32
             indices[s.tenant_idx.to_u64()] = indices[s.tenant_idx.to_u64()] ^ i.to_u32()
-            total += 1
+            total += 1u32
+            if s.busy {
+                if s.in_dup_lru || s.in_prob_lru || s.all_prev != -1 || s.all_next != -1 || s.t_idle_prev != -1 || s.t_idle_next != -1 {
+                    return false
+                }
+            } else {
+                idle_total += 1u32
+            }
         } else {
-            if s.in_flight != 0 || s.probationary { return false }
+            if s.busy || s.probationary || s.in_dup_lru || s.in_prob_lru || s.all_prev != -1 || s.all_next != -1 || s.t_idle_prev != -1 || s.t_idle_next != -1 {
+                return false
+            }
         }
     }
     if total != sm.total_live { return false }
-    for t in 0..sm.tenants.len() {
+    for t in 0..nt {
         if sm.last_swap[t] > sm.request_seq { return false }
         if indices[t] != sm.tenant_slot_xor[t] || counted[t] != sm.tenant_live[t] { return false }
         let cap = pool_sm_eff_cap(sm, t.to_u32())
         if counted[t] > cap { return false }
     }
-    true
+    // Verify `in_dup_lru` and `in_prob_lru` match live/idle/probationary state.
+    let prob_idle_total: u32 = 0u32
+    for i in 0..sm.slots.len() {
+        let s = sm.slots[i]
+        if s.alive && !s.busy {
+            let live_t = sm.tenant_live[s.tenant_idx.to_u64()]
+            let want_dup = live_t > 1u32
+            let want_prob = live_t == 1u32 && s.probationary
+            if s.in_dup_lru != want_dup || s.in_prob_lru != want_prob { return false }
+            if want_dup { dup_idle_total += 1u32 }
+            if want_prob { prob_idle_total += 1u32 }
+        }
+    }
+    // Walk `all_idle` forward and verify count and links.
+    let seen_all: u32 = 0u32
+    let prev = -1
+    let cur = sm.all_idle_head
+    while cur >= 0 {
+        let ci = cur.to_u64()
+        if ci >= sm.slots.len() || seen_all >= idle_total { return false }
+        if !sm.slots[ci].alive || sm.slots[ci].busy || sm.slots[ci].all_prev != prev { return false }
+        prev = cur
+        cur = sm.slots[ci].all_next
+        seen_all += 1u32
+    }
+    if seen_all != idle_total || prev != sm.all_idle_tail { return false }
+    // Walk `dup_lru` forward and verify count and links.
+    let seen_dup: u32 = 0u32
+    let dprev = -1
+    let dcur = sm.dup_lru_head
+    while dcur >= 0 {
+        let ci = dcur.to_u64()
+        if ci >= sm.slots.len() || seen_dup >= dup_idle_total { return false }
+        if !sm.slots[ci].alive || sm.slots[ci].busy || !sm.slots[ci].in_dup_lru || sm.slots[ci].dup_prev != dprev {
+            return false
+        }
+        dprev = dcur
+        dcur = sm.slots[ci].dup_next
+        seen_dup += 1u32
+    }
+    if seen_dup != dup_idle_total || dprev != sm.dup_lru_tail { return false }
+    // Walk `prob_lru` forward and verify count and links.
+    let seen_prob: u32 = 0u32
+    let pprev = -1
+    let pcur = sm.prob_lru_head
+    while pcur >= 0 {
+        let ci = pcur.to_u64()
+        if ci >= sm.slots.len() || seen_prob >= prob_idle_total { return false }
+        if !sm.slots[ci].alive || sm.slots[ci].busy || !sm.slots[ci].in_prob_lru || sm.slots[ci].prob_prev != pprev {
+            return false
+        }
+        pprev = pcur
+        pcur = sm.slots[ci].prob_next
+        seen_prob += 1u32
+    }
+    if seen_prob != prob_idle_total || pprev != sm.prob_lru_tail { return false }
+    // Verify waiter sum.
+    let wsum: u32 = 0u32
+    for t in 0..nt { wsum += sm.waiter_counts[t] }
+    wsum == sm.total_waiters
 }
 
-/// Decide how to acquire a worker slot for `tenant_idx` WITHOUT mutating state.
-/// If `allow_singleton_evict` is true, it models the fair eviction rule cleanly.
+/// O(1) duplicate-first LRU victim selection (memory trimming keeps default LRU order).
+pub fn pool_idle_victim(sm: WorkerPoolSm, allow_singleton: bool) -> Option<u32> {
+    pool_idle_victim_ex(sm, allow_singleton, false)
+}
+
+priv fn pool_idle_victim_ex(sm: WorkerPoolSm, allow_singleton: bool, prefer_probation: bool) -> Option<u32> {
+    if sm.dup_lru_head >= 0 {
+        return .Some(sm.dup_lru_head.to_u32())
+    }
+    if !allow_singleton {
+        return .None
+    }
+    if prefer_probation && sm.prob_lru_head >= 0 {
+        return .Some(sm.prob_lru_head.to_u32())
+    }
+    if sm.all_idle_head >= 0 {
+        return .Some(sm.all_idle_head.to_u32())
+    }
+    .None
+}
+
+/// O(1) single-request-per-worker acquire planner (no state mutation).
 pub fn pool_sm_plan_acquire_ex(
     sm: WorkerPoolSm,
     tenant_idx: u32,
@@ -132,76 +471,27 @@ pub fn pool_sm_plan_acquire_ex(
     if tid >= sm.tenants.len() {
         return .RejectBusy
     }
-    let pol = sm.tenants[tid]
-
-    let tlive = sm.tenant_live[tid]
-    if tlive == 1 {
-        let slot = sm.tenant_slot_xor[tid]
-        let worker = sm.slots[slot.to_u64()]
-        if worker.alive && worker.tenant_idx == tenant_idx && worker.in_flight < pol.max_concurrent_requests {
-            return .Reuse { slot }
-        }
-    } else if tlive > 1 {
-        // Preserve MRU reuse and the existing equal-timestamp tie break.
-        let best: Option<u32> = .None
-        let latest: u64 = 0
-        let seen: u32 = 0
-        for i in 0..sm.slots.len() {
-            let s = sm.slots[i]
-            if !s.alive || s.tenant_idx != tenant_idx { continue }
-            if s.in_flight < pol.max_concurrent_requests && s.last_used_ns >= latest {
-                best = .Some(i.to_u32())
-                latest = s.last_used_ns
-            }
-            seen += 1
-            if seen == tlive { break }
-        }
-        if best is .Some(slot) { return .Reuse { slot } }
+    let head = sm.tenant_idle_head[tid]
+    if head >= 0 {
+        return .Reuse { slot: head.to_u32() }
     }
-
+    let tlive = sm.tenant_live[tid]
     let tcap = pool_sm_eff_cap(sm, tenant_idx)
     if tlive >= tcap {
         return .RejectBusy
     }
-
-    // Above the current ceiling even a physically vacant slot cannot be
-    // used to grow the pool. Reuse and fair, one-for-one swaps still work.
-    if sm.total_live < sm.admission_ceiling {
-        for i in 0..sm.slots.len() {
-            if !sm.slots[i].alive {
-                return .Spawn { slot: i.to_u32(), evict_slot: -1 }
-            }
-        }
+    let use_spare = sm.spare == .Ready
+    if sm.total_live < sm.admission_ceiling && !sm.free_slots.is_empty() {
+        let slot = sm.free_slots[sm.free_slots.len() - 1]
+        return .Spawn { slot, evict_slot: -1, use_spare }
     }
     // Keep a scan of cold tenants from evicting the next tenant in the scan.
     // Use an unmodified LRU pass periodically, even with idle_timeout disabled.
     let prefer_probation = tlive == 0 && sm.replacement_turn < POOL_LRU_PERIOD - 1
-    let victim = pool_idle_victim(sm, tlive == 0 || allow_live_tenant_evict_singleton, prefer_probation) ?? {
+    let victim = pool_idle_victim_ex(sm, tlive == 0 || allow_live_tenant_evict_singleton, prefer_probation) ?? {
         return .RejectBusy
     }
-    .Spawn { slot: victim, evict_slot: victim.to_i32() }
-}
-
-// Evict an idle duplicate before taking a tenant's last warm worker.
-// Re-evaluate tenant_live after every removal so a batch stays fair.
-// Memory trimming keeps the default LRU order, independent of admission.
-priv fn pool_idle_victim(sm: WorkerPoolSm, allow_singleton: bool, prefer_probation: bool = false) -> Option<u32> {
-    let best: Option<u32> = .None
-    let best_rank: u32 = 0
-    let oldest: u64 = 0
-    for i in 0..sm.slots.len() {
-        let s = sm.slots[i]
-        if !s.alive || s.in_flight != 0 { continue }
-        let duplicate = sm.tenant_live[s.tenant_idx.to_u64()] > 1
-        if !duplicate && !allow_singleton { continue }
-        let rank: u32 = if duplicate { 3 } else if prefer_probation && s.probationary { 2 } else { 1 }
-        if rank > best_rank || (rank == best_rank && s.last_used_ns < oldest) {
-            best = .Some(i.to_u32())
-            oldest = s.last_used_ns
-            best_rank = rank
-        }
-    }
-    best
+    .Spawn { slot: victim, evict_slot: victim.to_i32(), use_spare }
 }
 
 pub fn pool_sm_plan_acquire(sm: WorkerPoolSm, tenant_idx: u32) -> AcquireDecision {
@@ -210,21 +500,34 @@ pub fn pool_sm_plan_acquire(sm: WorkerPoolSm, tenant_idx: u32) -> AcquireDecisio
 
 pub fn pool_sm_remove(mut sm: WorkerPoolSm, slot: u32) {
     let idx = slot.to_u64()
-    if idx >= sm.slots.len() { return }
-    if !sm.slots[idx].alive { return }
+    if idx >= sm.slots.len() || !sm.slots[idx].alive { return }
     let old_t = sm.slots[idx].tenant_idx.to_u64()
-    if old_t < sm.tenant_live.len() && sm.tenant_live[old_t] > 0 {
-        sm.tenant_live[old_t] -= 1
-        sm.tenant_slot_xor[old_t] = sm.tenant_slot_xor[old_t] ^ slot
+    let was_idle = !sm.slots[idx].busy
+    if was_idle {
+        pool_unlink_idle(mut sm, slot)
     }
-    if sm.total_live > 0 {
-        sm.total_live -= 1
+    let old_live = sm.tenant_live[old_t]
+    sm.tenant_live[old_t] = old_live - 1u32
+    sm.tenant_slot_xor[old_t] = sm.tenant_slot_xor[old_t] ^ slot
+    if sm.total_live > 0u32 {
+        sm.total_live -= 1u32
     }
-    sm.slots[idx] = PoolSlotSm {
-        alive: false,
-        tenant_idx: 0,
-        in_flight: 0,
-        last_used_ns: 0,
+    sm.slots[idx] = pool_slot_empty()
+    sm.free_slots.push(slot)
+    // On 2 -> 1 transition, recover survivor in O(1) via XOR and unlink from dup_lru.
+    if old_live == 2u32 {
+        let surv = sm.tenant_slot_xor[old_t]
+        let sidx = surv.to_u64()
+        if sidx < sm.slots.len() && sm.slots[sidx].in_dup_lru {
+            pool_dup_unlink(mut sm, surv)
+        }
+        if sidx < sm.slots.len() && sm.slots[sidx].alive && !sm.slots[sidx].busy && sm.slots[sidx].probationary {
+            if sm.prob_lru_head >= 0 && sm.slots[sidx].last_used_ns <= sm.slots[sm.prob_lru_head.to_u64()].last_used_ns {
+                pool_prob_push_head(mut sm, surv)
+            } else {
+                pool_prob_push_tail(mut sm, surv)
+            }
+        }
     }
 }
 
@@ -238,12 +541,14 @@ priv fn pool_advance_request(mut sm: WorkerPoolSm) {
 
 pub fn pool_sm_commit_reuse(mut sm: WorkerPoolSm, slot: u32, now_ns: u64) {
     let idx = slot.to_u64()
+    if idx >= sm.slots.len() || !sm.slots[idx].alive || sm.slots[idx].busy { return }
+    pool_unlink_idle(mut sm, slot)
     // A pool that has never swapped a cold tenant has no history to age.
     if sm.request_seq != 0 {
         pool_advance_request(mut sm)
         sm.slots[idx].probationary = false
     }
-    sm.slots[idx].in_flight += 1
+    sm.slots[idx].busy = true
     sm.slots[idx].last_used_ns = now_ns
 }
 
@@ -269,37 +574,142 @@ pub fn pool_sm_commit_spawn(
         // whole pool on probation. Also protect quick returns after eviction.
         probationary = sm.replacement_turn != 0 && !returning
     }
+    // Remove `slot` from `free_slots` (O(1) when popping top, which plan_acquire always chooses).
+    if !sm.free_slots.is_empty() && sm.free_slots[sm.free_slots.len() - 1] == slot {
+        let _ = try { sm.free_slots.pop()? } catch { std.NotFound {} => 0u32 }
+    } else {
+        for i in 0..sm.free_slots.len() {
+            if sm.free_slots[i] == slot {
+                let last = sm.free_slots.len() - 1
+                sm.free_slots[i] = sm.free_slots[last]
+                let _ = try { sm.free_slots.pop()? } catch { std.NotFound {} => 0u32 }
+                break
+            }
+        }
+    }
+    let prev_live = sm.tenant_live[tid]
+    let prev_xor = sm.tenant_slot_xor[tid]
     sm.slots[idx] = PoolSlotSm {
         alive: true,
         probationary,
         tenant_idx,
-        in_flight: 1,
+        busy: true,
         last_used_ns: now_ns,
+        t_idle_prev: -1,
+        t_idle_next: -1,
+        all_prev: -1,
+        all_next: -1,
+        in_dup_lru: false,
+        dup_prev: -1,
+        dup_next: -1,
+        in_prob_lru: false,
+        prob_prev: -1,
+        prob_next: -1,
     }
-    sm.tenant_live[tid] += 1
-    sm.tenant_slot_xor[tid] = sm.tenant_slot_xor[tid] ^ slot
-    sm.total_live += 1
+    sm.tenant_live[tid] = prev_live + 1u32
+    sm.tenant_slot_xor[tid] = prev_xor ^ slot
+    sm.total_live += 1u32
+    // On 1 -> 2 transition, if the prior sole worker is idle, move it from prob_lru (if any) to dup_lru in O(1).
+    if prev_live == 1u32 {
+        let sidx = prev_xor.to_u64()
+        if sidx < sm.slots.len() && sm.slots[sidx].alive && !sm.slots[sidx].busy {
+            if sm.slots[sidx].in_prob_lru {
+                pool_prob_unlink(mut sm, prev_xor)
+            }
+            if sm.dup_lru_head >= 0 && sm.slots[sidx].last_used_ns <= sm.slots[sm.dup_lru_head.to_u64()].last_used_ns {
+                pool_dup_push_head(mut sm, prev_xor)
+            } else {
+                pool_dup_push_tail(mut sm, prev_xor)
+            }
+        }
+    }
 }
 
 pub fn pool_sm_release(mut sm: WorkerPoolSm, slot: u32, now_ns: u64) {
     let idx = slot.to_u64()
-    if idx >= sm.slots.len() || !sm.slots[idx].alive { return }
-    if sm.slots[idx].in_flight > 0 {
-        sm.slots[idx].in_flight -= 1
-    }
+    if idx >= sm.slots.len() || !sm.slots[idx].alive || !sm.slots[idx].busy { return }
+    let tid = sm.slots[idx].tenant_idx.to_u64()
+    sm.slots[idx].busy = false
     sm.slots[idx].last_used_ns = now_ns
+    pool_t_idle_push(mut sm, tid, slot)
+    pool_all_idle_push_tail(mut sm, slot)
+    if sm.tenant_live[tid] > 1u32 {
+        pool_dup_push_tail(mut sm, slot)
+    } else if sm.slots[idx].probationary {
+        pool_prob_push_tail(mut sm, slot)
+    }
 }
 
 pub fn pool_sm_collect_idle(sm: WorkerPoolSm, now_ns: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.new()
-    for i in 0..sm.slots.len() {
-        let s = sm.slots[i]
-        if !s.alive || s.in_flight > 0 { continue }
+    let cur = sm.all_idle_head
+    while cur >= 0 {
+        let idx = cur.to_u64()
+        let s = sm.slots[idx]
         let timeout_ns = sm.tenants[s.tenant_idx.to_u64()].idle_timeout_ns
-        if timeout_ns == 0 { continue }
-        if now_ns >= s.last_used_ns && (now_ns - s.last_used_ns) >= timeout_ns {
-            out.push(i.to_u32())
+        if timeout_ns != 0 && now_ns >= s.last_used_ns && (now_ns - s.last_used_ns) >= timeout_ns {
+            out.push(cur.to_u32())
         }
+        cur = s.all_next
     }
     move out
+}
+
+// ---- Unassigned Spare Lifecycle ----
+
+pub fn pool_sm_can_launch_spare(sm: WorkerPoolSm) -> bool {
+    sm.spare == .None && sm.max_workers > 0u32 && sm.total_live < sm.admission_ceiling
+}
+
+pub fn pool_sm_begin_spare_launch(mut sm: WorkerPoolSm) -> bool {
+    if !pool_sm_can_launch_spare(sm) { return false }
+    sm.spare = .Launching
+    true
+}
+
+pub fn pool_sm_spare_ready(mut sm: WorkerPoolSm) {
+    if sm.spare == .Launching {
+        sm.spare = .Ready
+    }
+}
+
+pub fn pool_sm_consume_spare(mut sm: WorkerPoolSm) -> bool {
+    if sm.spare == .Ready {
+        sm.spare = .None
+        return true
+    }
+    false
+}
+
+pub fn pool_sm_drop_spare(mut sm: WorkerPoolSm) {
+    sm.spare = .None
+}
+
+// ---- Bounded Waiter Queue Accounting ----
+
+pub fn pool_sm_enqueue_waiter(mut sm: WorkerPoolSm, tenant_idx: u32) -> bool {
+    let tid = tenant_idx.to_u64()
+    if tid >= sm.waiter_counts.len() || sm.total_waiters >= sm.max_waiters {
+        return false
+    }
+    sm.waiter_counts[tid] += 1u32
+    sm.total_waiters += 1u32
+    true
+}
+
+pub fn pool_sm_dequeue_waiter(mut sm: WorkerPoolSm, tenant_idx: u32) -> bool {
+    let tid = tenant_idx.to_u64()
+    if tid >= sm.waiter_counts.len() || sm.waiter_counts[tid] == 0u32 {
+        return false
+    }
+    sm.waiter_counts[tid] -= 1u32
+    if sm.total_waiters > 0u32 {
+        sm.total_waiters -= 1u32
+    }
+    true
+}
+
+pub fn pool_sm_has_waiters(sm: WorkerPoolSm, tenant_idx: u32) -> bool {
+    let tid = tenant_idx.to_u64()
+    tid < sm.waiter_counts.len() && sm.waiter_counts[tid] > 0u32
 }

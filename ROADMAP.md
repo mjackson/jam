@@ -39,67 +39,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ---
 
-## Milestone 1 — Single-Request-Per-Worker Runtime & Auto-Sized High-Scale Worker Pool
-
-- [ ] **Single active inbound request per warm worker (`packages/runtime/src/ipc/`, `packages/runtime/c/zygote.c`, `packages/runtime/c/qjs_adapter.c`, `packages/runtime/src/config/`):**
-  - Simplify `worker_loop.blood`, `worker_scheduler.blood`, `zygote.c`, and
-    `qjs_adapter.c` to run at most **one active inbound HTTP request per
-    worker process** (sequential warm reuse across requests), while keeping
-    framed IPC multiplexing (`stream_id` / opcodes) for *within-request*
-    concurrent async work (parallel outbound `fetch()`es, streaming bodies,
-    VFS, timers, and `ctx.waitUntil()`).
-  - Remove the 64-slot inbound request multiplexer (`WORKER_MAX_STREAMS`),
-    `stream_id`-tagged QuickJS handle tables, cross-request microtask
-    attribution heuristics (`active_microtask_stream_id`,
-    `any_other_suspended`, `orphan_job_turns`), and per-slot arena pooling in
-    favor of one `JamArena` reset in O(1) after each request plus unambiguous
-    per-request `setitimer`, `oom_hit`, and fail-closed recycle on fault.
-  - Remove `max_concurrent_requests` from `jam.json`
-    (`packages/runtime/src/config/config.blood`, `docs/`) and simplify
-    `WorkerPoolSm` (`packages/runtime/src/host/pool.blood`) so each live
-    worker is either idle or serving one active request.
-- [ ] **Startup host/container capacity probing & FD-table prewarm (`packages/runtime/src/host/`, `packages/runtime/c/os_shim.{h,c}`):**
-  - Probe host and Linux cgroup v2/v1 limits at startup: raise soft
-    `RLIMIT_NOFILE` toward `min(rlim_max, 65536)` (`10240` on macOS), walk
-    cgroup ancestor hierarchies for `memory.max`/`memory.high`, `pids.max`,
-    and `cpu.max` (with `/proc/meminfo`, `RLIMIT_NPROC`,
-    `/proc/sys/user/max_user_namespaces`, and macOS `hw.memsize` fallbacks),
-    and auto-size `max_workers` (up to `4,096` default auto-cap, reserving 1
-    FD per deployed tenant for sealed `memfd`s on Linux) and `max_connections`
-    (up to `16,384` within FD headroom) while keeping explicit
-    `jam.json`/CLI overrides.
-  - Pair startup auto-sizing with the shipped live cgroup v2 memory-pressure
-    feedback loop (`packages/runtime/src/host/pool_memory.blood`) so
-    lightweight AOT workers scale to high density automatically while live
-    kernel pressure (PSI/reclaim/`memory.max`) ratchets `admission_ceiling`
-    down before OOM.
-  - Pre-expand the Linux kernel FD table once at host startup
-    (`fcntl(F_DUPFD_CLOEXEC)` in `os_shim.c`) to avoid ~9–13 ms
-    `expand_fdtable()` RCU stalls when crossing 64 FDs during cold bursts.
-- [ ] **High-scale `O(1)` pool, bounded checkout waiter queue, unassigned spare & client scaling (`packages/runtime/src/host/`):**
-  - Lift the fixed `HTTP_MAX_CLIENTS = 64` cap in
-    `packages/runtime/src/host/http_host.blood` so client slots scale
-    dynamically with resolved `max_connections`.
-  - Upgrade `WorkerPoolSm` (`packages/runtime/src/host/pool.blood`, verified
-    with `pkg/verify`) to `O(1)` per-tenant idle buckets and `O(1)` global
-    duplicate-first LRU eviction, add a bounded checkout waiter queue (short
-    timeout instead of immediate `503` on micro-bursts), and maintain an
-    optional pre-forked unassigned spare child so the first cold request skips
-    `fork()` without evicting any tenant.
-
-**Acceptance:** `pkg/verify` passes on the simplified single-request
-`WorkerStreamSm` and high-scale `O(1)` `WorkerPoolSm` (including waiter-queue
-and unassigned-spare invariants); fault tests confirm OOM/timeout/crash
-affects only the offending request with zero sibling `502` blast radius;
-capacity probing tests cover Linux cgroup v2/v1, `NOFILE`, `RLIMIT_NPROC`,
-`max_user_namespaces`, and macOS `hw.memsize`; and multi-worker load tests
-confirm high-concurrency bursts scale cleanly across hundreds of workers with
-`< 1 ms` steady-state cold starts and zero FD/zombie leaks under
-`--asan`/`--ubsan`.
-
----
-
-## Milestone 2 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
+## Milestone 1 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
 
 - [ ] **Zero-copy span HTTP/1.1 & streaming chunked bodies (`packages/runtime/src/host/`):**
   - Implement [DESIGN.md §9.6 Phase 2](DESIGN.md#96-phased-implementation-plan):
@@ -122,7 +62,7 @@ tests.
 
 ---
 
-## Milestone 3 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
+## Milestone 2 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
@@ -152,7 +92,7 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
 
 ---
 
-## Milestone 4 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
+## Milestone 3 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
 
 - [ ] **Per-worker Virtual File System (VFS) & `node:sqlite` (`packages/runtime/src/host/`, `packages/runtime/src/ipc/`, `packages/runtime/c/`):**
   - Implement a per-worker Virtual File System (VFS) with an in-worker in-memory
@@ -199,7 +139,7 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 
 ---
 
-## Milestone 5 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 4 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -229,7 +169,7 @@ zero leaks.
 
 ---
 
-## Milestone 6 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 5 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out
@@ -256,10 +196,10 @@ over hybrid QuickJS-NG execution on typed hot paths.
 
 ---
 
-## Milestone 7 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
+## Milestone 6 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
 
 - [ ] **Caddy-style inbound TLS termination & automatic HTTPS (`packages/runtime/src/host/`, `packages/runtime/c/tls_shim.{h,c}`, `packages/runtime/c/crypto_shim.{h,c}`, `packages/runtime/src/config/`):**
-  - Reuse Milestone 3's stateless non-blocking `tls_shim.{h,c}` (`libssl`) on the
+  - Reuse Milestone 2's stateless non-blocking `tls_shim.{h,c}` (`libssl`) on the
     unified `kqueue`/`epoll` loop for inbound HTTPS/WSS termination (TLS 1.2
     minimum, TLS 1.3 preferred, SNI dispatch, ALPN `http/1.1` and
     `acme-tls/1`).

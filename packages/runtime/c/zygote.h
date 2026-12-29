@@ -32,7 +32,7 @@ int32_t jam_zygote_recv_spawn_req(
 int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t artifact_fd);
 void jam_zygote_exit(int32_t code);
 
-/* Worker C-ABI runtime & per-slot execution primitives (flat JAM1 mmap, seccomp, ITIMER, QuickJS). */
+/* Worker C-ABI runtime & single-request execution primitives (flat JAM1 mmap, seccomp, ITIMER, QuickJS). */
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,
@@ -46,26 +46,22 @@ void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt);
 
 int32_t jam_worker_slot_init(
     JamWorkerRt *rt,
-    uint32_t slot_idx,
     uint32_t stream_id,
     const uint8_t *method, size_t method_len,
     const uint8_t *url, size_t url_len
 );
 int32_t jam_worker_slot_exec_sync(
     JamWorkerRt *rt,
-    uint32_t slot_idx,
     const uint8_t *body, size_t body_len,
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
     uint64_t wall_deadline_ns,
     uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 );
-void jam_worker_slot_force_timeout(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
+void jam_worker_slot_force_timeout(JamWorkerRt *rt, uint32_t stream_id);
 int32_t jam_worker_slot_prepare_response(
     JamWorkerRt *rt,
-    uint32_t slot_idx,
     uint32_t stream_id,
-    int32_t any_other_suspended,
     uint16_t *out_status, size_t out_status_cap,
     uint8_t *out_ct, size_t out_ct_cap,
     uint16_t *out_ct_len, size_t out_ct_len_cap,
@@ -74,11 +70,10 @@ int32_t jam_worker_slot_prepare_response(
 );
 uint64_t jam_worker_slot_copy_body(
     const JamWorkerRt *rt,
-    uint32_t slot_idx,
     uint64_t offset,
     uint8_t *out_buf, size_t out_cap
 );
-void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
+void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id);
 
 int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt);
 uint64_t jam_worker_drain_sched_events(JamWorkerRt *rt, JamSchedEvent *out, size_t out_cap);
@@ -90,7 +85,7 @@ uint64_t jam_worker_drain_logs(
 uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap);
 int32_t jam_worker_qjs_invoke_timer(
     JamWorkerRt *rt,
-    int32_t slot_idx,
+    int32_t is_req,
     uint32_t timer_id,
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
@@ -100,7 +95,7 @@ int32_t jam_worker_qjs_invoke_timer(
 );
 int32_t jam_worker_qjs_pump_jobs(
     JamWorkerRt *rt,
-    int32_t slot_idx,
+    int32_t is_req,
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
     uint64_t wall_deadline_ns,
@@ -109,7 +104,6 @@ int32_t jam_worker_qjs_pump_jobs(
 );
 int32_t jam_worker_qjs_finalize_fetch(
     JamWorkerRt *rt,
-    uint32_t slot_idx,
     uint32_t fetch_slot,
     uint32_t gen,
     uint32_t cpu_budget_ms,
@@ -119,7 +113,6 @@ int32_t jam_worker_qjs_finalize_fetch(
 );
 int32_t jam_worker_slot_resume_aot(
     JamWorkerRt *rt,
-    uint32_t slot_idx,
     uint64_t frame_ptr,
     uint64_t resume_fn,
     uint32_t tag,

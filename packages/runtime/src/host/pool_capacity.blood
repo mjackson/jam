@@ -1,0 +1,286 @@
+namespace jam_runtime
+
+// Startup host and Linux cgroup v2/v1 capacity probing and auto-sizing.
+// Pure parsers keep all policy testable without requiring a live container.
+
+pub const CAP_U64_MAX: u64 = 18446744073709551615u64
+pub const CAP_BASE_RESERVED_FDS: u64 = 32u64
+pub const CAP_WORKER_MEM_BUDGET_BYTES: u64 = 2097152u64 // 2 MiB nominal per AOT worker for startup ceiling
+pub const CAP_HOST_PID_MARGIN: u64 = 32u64
+pub const CAP_MIN_TARGET_NOFILE_LINUX: u64 = 65536u64
+pub const CAP_MIN_TARGET_NOFILE_MACOS: u64 = 10240u64
+
+@derive(Copy, Eq, Show)
+pub struct HostCapacityProbe {
+    pub is_linux: bool
+    pub nofile: u64
+    pub rlimit_nproc: u64
+    pub max_user_namespaces: u64
+    pub host_memory_bytes: u64
+    pub cgroup_memory_bytes: u64
+    pub cgroup_pids_max: u64
+    pub available_cpus: u32
+}
+
+pub fn cap_parse_limit_u64(text: str) -> Option<u64> {
+    let v = text.trim()
+    if v.is_empty() { return .None }
+    if v == "max" || v == "-1" { return .Some(CAP_U64_MAX) }
+    try { Option.Some(std.num.parse_u64(v)?) } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn cap_parse_meminfo_total(text: str) -> Option<u64> {
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with("MemTotal:") { continue }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 2 { return .None }
+        let kb = std.num.parse_u64(fields[1]) ?? { return .None }
+        let unit = if fields.len() >= 3 { fields[2] } else { "kB" }
+        if unit == "kB" || unit == "KB" {
+            if kb > CAP_U64_MAX / 1024u64 { return .Some(CAP_U64_MAX) }
+            return .Some(kb * 1024u64)
+        }
+        return .Some(kb)
+    }
+    .None
+}
+
+pub fn cap_parse_cgroup_v2_cpu_max(text: str) -> Option<u32> {
+    let v = text.trim()
+    if v.is_empty() { return .None }
+    let fields = std.text.split_whitespace(v)
+    if fields.len() < 2 || fields[0] == "max" { return .None }
+    let quota = std.num.parse_u64(fields[0]) ?? { return .None }
+    let period = std.num.parse_u64(fields[1]) ?? { return .None }
+    if quota == 0 || period == 0 { return .None }
+    let cores = (quota + period - 1u64) / period
+    if cores < 1u64 { .Some(1u32) } else if cores > 1024u64 { .Some(1024u32) } else { .Some(cores.to_u32()) }
+}
+
+pub fn cap_parse_cgroup_v1_cpu_quota(quota_text: str, period_text: str) -> Option<u32> {
+    let qt = quota_text.trim()
+    if qt.is_empty() || qt == "-1" || qt.starts_with("-") { return .None }
+    let quota = std.num.parse_u64(qt) ?? { return .None }
+    let period = std.num.parse_u64(period_text.trim()) ?? { return .None }
+    if quota == 0 || period == 0 { return .None }
+    let cores = (quota + period - 1u64) / period
+    if cores < 1u64 { .Some(1u32) } else if cores > 1024u64 { .Some(1024u32) } else { .Some(cores.to_u32()) }
+}
+
+pub fn cap_cgroup_v1_rel_path(membership: str, controller: str) -> Option<str> {
+    for line in std.text.split(membership, "\n") {
+        // Format: hierarchy:controller[,controller...]:/path
+        let parts = std.text.split(line, ":")
+        if parts.len() < 3 { continue }
+        let ctrls = parts[1]
+        let rel = parts[2].trim()
+        let matched = for part in std.text.split(ctrls, ",") {
+            if part == controller {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched { continue }
+        if !rel.starts_with("/") || rel.contains("..") { return .None }
+        return .Some(rel.clone())
+    }
+    .None
+}
+
+pub fn cap_tighten_min_u64(cur: u64, candidate: u64) -> u64 {
+    if candidate == 0 { return cur }
+    if cur == 0 || candidate < cur { candidate } else { cur }
+}
+
+priv fn cap_parse_cgroup_v1_memory_limit(text: str) -> Option<u64> {
+    let v = cap_parse_limit_u64(text) ?? { return .None }
+    // Linux cgroup v1 reports ~9e18 (PAGE_COUNTER_MAX) when effectively unlimited.
+    if v >= 0x4000000000000000u64 { return .Some(CAP_U64_MAX) }
+    .Some(v)
+}
+
+priv fn cap_v1_dirs(mount_root: str, rel: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let path = mount_root.clone()
+    dirs.push(path.clone())
+    for part in std.text.split_views(rel, "/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." || path.len() + part.len() > 490 {
+            return []
+        }
+        path = "$path/$part"
+        dirs.push(path.clone())
+    }
+    move dirs
+}
+
+pub fn probe_host_capacity() -> HostCapacityProbe needs { JamRuntimeApi } {
+    let is_linux = JamRuntimeApi.is_linux() != 0
+    let target_nofile = if is_linux { CAP_MIN_TARGET_NOFILE_LINUX } else { CAP_MIN_TARGET_NOFILE_MACOS }
+    let nofile = JamRuntimeApi.raise_nofile(target_nofile)
+    let rlimit_nproc = JamRuntimeApi.rlimit_nproc()
+    let host_mem = JamRuntimeApi.host_memory_bytes()
+    let cpus = JamRuntimeApi.available_cpus()
+    let max_user_ns: u64 = 0u64
+    let cg_mem: u64 = 0u64
+    let cg_pids: u64 = 0u64
+
+    if is_linux {
+        let meminfo = pool_read_text("/proc/meminfo", 4096)
+        if cap_parse_meminfo_total(meminfo) is .Some(m) && m > 0 {
+            host_mem = cap_tighten_min_u64(host_mem, m)
+        }
+        let userns_txt = pool_read_text("/proc/sys/user/max_user_namespaces", 64)
+        if cap_parse_limit_u64(userns_txt) is .Some(ns) && ns > 0 {
+            max_user_ns = ns
+        }
+        let membership = pool_read_text("/proc/self/cgroup", 4096)
+        let v2_dirs = pool_cgroup_dirs(membership)
+        if !v2_dirs.is_empty() {
+            for dir in v2_dirs {
+                let mmax = pool_read_text("$dir/memory.max", 64)
+                if cap_parse_limit_u64(mmax) is .Some(v) && v > 0 && v < CAP_U64_MAX {
+                    cg_mem = cap_tighten_min_u64(cg_mem, v)
+                }
+                let mhigh = pool_read_text("$dir/memory.high", 64)
+                if cap_parse_limit_u64(mhigh) is .Some(v) && v > 0 && v < CAP_U64_MAX {
+                    cg_mem = cap_tighten_min_u64(cg_mem, v)
+                }
+                let pmax = pool_read_text("$dir/pids.max", 64)
+                if cap_parse_limit_u64(pmax) is .Some(v) && v > 0 && v < CAP_U64_MAX {
+                    cg_pids = cap_tighten_min_u64(cg_pids, v)
+                }
+                let cmax = pool_read_text("$dir/cpu.max", 64)
+                if cap_parse_cgroup_v2_cpu_max(cmax) is .Some(c) && c < cpus {
+                    cpus = c
+                }
+            }
+        } else {
+            // cgroup v1 fallback across memory, pids, and cpu ancestor hierarchies.
+            if cap_cgroup_v1_rel_path(membership, "memory") is .Some(rel) {
+                for dir in cap_v1_dirs("/sys/fs/cgroup/memory", rel) {
+                    let lim = pool_read_text("$dir/memory.limit_in_bytes", 64)
+                    if cap_parse_cgroup_v1_memory_limit(lim) is .Some(v) && v > 0 && v < CAP_U64_MAX {
+                        cg_mem = cap_tighten_min_u64(cg_mem, v)
+                    }
+                }
+            }
+            if cap_cgroup_v1_rel_path(membership, "pids") is .Some(rel) {
+                for dir in cap_v1_dirs("/sys/fs/cgroup/pids", rel) {
+                    let lim = pool_read_text("$dir/pids.max", 64)
+                    if cap_parse_limit_u64(lim) is .Some(v) && v > 0 && v < CAP_U64_MAX {
+                        cg_pids = cap_tighten_min_u64(cg_pids, v)
+                    }
+                }
+            }
+            if cap_cgroup_v1_rel_path(membership, "cpu") is .Some(rel) {
+                for dir in cap_v1_dirs("/sys/fs/cgroup/cpu", rel) {
+                    let q = pool_read_text("$dir/cpu.cfs_quota_us", 64)
+                    let p = pool_read_text("$dir/cpu.cfs_period_us", 64)
+                    if cap_parse_cgroup_v1_cpu_quota(q, p) is .Some(c) && c < cpus {
+                        cpus = c
+                    }
+                }
+            }
+        }
+    }
+
+    HostCapacityProbe {
+        is_linux,
+        nofile,
+        rlimit_nproc,
+        max_user_namespaces: max_user_ns,
+        host_memory_bytes: host_mem,
+        cgroup_memory_bytes: cg_mem,
+        cgroup_pids_max: cg_pids,
+        available_cpus: if cpus == 0u32 { 1u32 } else { cpus },
+    }
+}
+
+/// Resolve startup `max_workers`, `max_connections`, and `max_workers_per_tenant`
+/// from host/container limits while preserving explicit `jam.json`/CLI overrides.
+pub fn resolve_host_capacity(cfg: JamConfig, probe: HostCapacityProbe) -> JamConfig {
+    let out = cfg.clone()
+    let tenant_memfds: u64 = if probe.is_linux { out.workers.len() } else { 0u64 }
+    let reserved_fds = CAP_BASE_RESERVED_FDS + tenant_memfds
+    let eff_nofile = if probe.nofile > 0u64 { probe.nofile } else { 1024u64 }
+    let avail_fds: u64 = if eff_nofile > reserved_fds { eff_nofile - reserved_fds } else { 16u64 }
+
+    if !out.has_explicit_max_workers {
+        let cap_w = CFG_AUTO_MAX_WORKERS.to_u64()
+        let by_fd = avail_fds / 4u64
+        if by_fd < 1u64 { by_fd = 1u64 }
+        if by_fd < cap_w { cap_w = by_fd }
+
+        let eff_pid_lim: u64 = 0u64
+        if probe.cgroup_pids_max > 0u64 && probe.cgroup_pids_max < CAP_U64_MAX {
+            eff_pid_lim = cap_tighten_min_u64(eff_pid_lim, probe.cgroup_pids_max)
+        }
+        if probe.rlimit_nproc > 0u64 && probe.rlimit_nproc < CAP_U64_MAX {
+            eff_pid_lim = cap_tighten_min_u64(eff_pid_lim, probe.rlimit_nproc)
+        }
+        if probe.max_user_namespaces > 0u64 && probe.max_user_namespaces < CAP_U64_MAX {
+            eff_pid_lim = cap_tighten_min_u64(eff_pid_lim, probe.max_user_namespaces)
+        }
+        if eff_pid_lim > 0u64 {
+            let usable = (eff_pid_lim * 3u64) / 4u64
+            let by_pid = if usable > CAP_HOST_PID_MARGIN { usable - CAP_HOST_PID_MARGIN } else { 1u64 }
+            if by_pid < cap_w { cap_w = by_pid }
+        }
+
+        let eff_mem: u64 = 0u64
+        if probe.host_memory_bytes > 0u64 && probe.host_memory_bytes < CAP_U64_MAX {
+            eff_mem = cap_tighten_min_u64(eff_mem, probe.host_memory_bytes)
+        }
+        if probe.cgroup_memory_bytes > 0u64 && probe.cgroup_memory_bytes < CAP_U64_MAX {
+            eff_mem = cap_tighten_min_u64(eff_mem, probe.cgroup_memory_bytes)
+        }
+        if eff_mem > 0u64 {
+            let by_mem = eff_mem / CAP_WORKER_MEM_BUDGET_BYTES
+            if by_mem < 1u64 { by_mem = 1u64 }
+            if by_mem < cap_w { cap_w = by_mem }
+        }
+
+        if cap_w < 1u64 { cap_w = 1u64 }
+        if cap_w > CFG_HARD_MAX_WORKERS.to_u64() { cap_w = CFG_HARD_MAX_WORKERS.to_u64() }
+        out.max_workers = cap_w.to_u32()
+    }
+
+    if !out.has_explicit_max_connections {
+        let w_u64 = out.max_workers.to_u64()
+        let rem_fds = if avail_fds > w_u64 { avail_fds - w_u64 } else { 16u64 }
+        let cap_c = CFG_AUTO_MAX_CONNECTIONS.to_u64()
+        if rem_fds < cap_c { cap_c = rem_fds }
+        if cap_c < 1u64 { cap_c = 1u64 }
+        out.max_connections = cap_c.to_u32()
+    }
+
+    if !out.has_explicit_max_workers_per_tenant {
+        if out.workers.len() == 1 {
+            // Single-worker deployments are elastic up to resolved max_workers.
+            out.max_workers_per_tenant = 0u32
+            out.workers[0].max_workers_per_tenant = 0u32
+        } else {
+            if out.max_workers_per_tenant > out.max_workers {
+                out.max_workers_per_tenant = out.max_workers
+            }
+            for w in mut out.workers {
+                if w.max_workers_per_tenant > out.max_workers {
+                    w.max_workers_per_tenant = out.max_workers
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn prewarm_host_fdtable(cfg: JamConfig, is_linux: bool) needs { JamRuntimeApi } {
+    if !is_linux { return }
+    let want: u64 = cfg.max_workers.to_u64() + 128u64
+    let clamped: u32 = if want > 65535u64 { 65535u32 } else { want.to_u32() }
+    let _ = JamRuntimeApi.prewarm_fdtable(clamped)
+}

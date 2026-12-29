@@ -356,7 +356,6 @@ priv fn hs_test_single_worker(worker: WorkerHandle, max_requests: u32) -> Option
     let cfg = config_for_single_worker("")
     cfg.max_workers = 1
     cfg.max_workers_per_tenant = 1
-    cfg.max_concurrent_requests = 64
     cfg.max_connections = 64
     let router = HostRouter { routes: Vec.new(), has_default: true, default_worker_idx: 0 }
     let empty_arts: Vec<Vec<u8>> = Vec.new()
@@ -375,6 +374,9 @@ priv fn hs_test_single_worker(worker: WorkerHandle, max_requests: u32) -> Option
         ipc_rx: iq_with_capacity(8192),
         ipc_tx: iq_with_capacity(8192),
         next_stream_id: 1u32,
+        active_client: -1,
+        active_client_gen: 0,
+        active_stream: 0,
         max_cpu_ms: HTTP_DEFAULT_CPU_MS,
         max_wall_ms: HTTP_DEFAULT_WALL_MS,
         max_response_bytes: IPC_MAX_BODY_BYTES,
@@ -399,10 +401,10 @@ test "conn_token packs kind, 24-bit generation, and slot and format_rfc7231_date
     assert(d2 == "Date: Mon, 28 Dec 2026 00:00:00 GMT\r\n")
 }
 
-test "multiplexed http host proxy serves fast client before slow async client completes and forwards content-type" {
+test "http host waiter queue serializes burst on single worker and forwards content-type" {
     provide { JamRuntimeApi, QjsRuntime } {
-        let out_path = get_unique_temp_path("test_http_mux_hol", "jam")
-        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((r) => setTimeout(r, 150));\n      return new Response('slow-done', { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });\n    }\n    return new Response('<h1>fast</h1>', { status: 201, headers: { 'content-type': 'text/html; charset=utf-8' } });\n  }\n};\n"
+        let out_path = get_unique_temp_path("test_http_waiter_q", "jam")
+        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((r) => setTimeout(r, 80));\n      return new Response('slow-done', { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });\n    }\n    return new Response('<h1>fast</h1>', { status: 201, headers: { 'content-type': 'text/html; charset=utf-8' } });\n  }\n};\n"
         let vfs = jam_compiler.vfs_new()
         jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
         let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
@@ -448,16 +450,14 @@ test "multiplexed http host proxy serves fast client before slow async client co
 
         let fast_bytes: Vec<u8> = []
         let slow_bytes: Vec<u8> = []
-        let fast_overtook_slow = false
-        for _ in 0..80 {
+        let saw_queued = false
+        for _ in 0..100 {
             let _ = hs_step(mut hs, mut tokens, mut events, 20)
+            if hs.pool.total_waiters > 0 { saw_queued = true }
             drain_fd_nonblock(pair_fast[1], mut fast_bytes)
             drain_fd_nonblock(pair_slow[1], mut slow_bytes)
             let fast_str = std.text.from_utf8(fast_bytes) ?? ""
             let slow_str = std.text.from_utf8(slow_bytes) ?? ""
-            if fast_str.contains("<h1>fast</h1>") && slow_str.is_empty() {
-                fast_overtook_slow = true
-            }
             if fast_str.contains("<h1>fast</h1>") && slow_str.contains("slow-done") {
                 break
             }
@@ -465,7 +465,7 @@ test "multiplexed http host proxy serves fast client before slow async client co
 
         let fast_resp = std.text.from_utf8(fast_bytes) ?? ""
         let slow_resp = std.text.from_utf8(slow_bytes) ?? ""
-        assert fast_overtook_slow
+        assert saw_queued
         assert fast_resp.starts_with("HTTP/1.1 201 Created\r\n")
         assert fast_resp.contains("Date: ")
         assert fast_resp.contains(" GMT\r\n")
@@ -666,13 +666,22 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
         assert r5b.starts_with("HTTP/1.1 200 OK\r\n")
         assert r5b.ends_with("logged-ok")
 
-        // 6. Enforced max_cpu (80ms) returns 408.
+        // 6. Enforced max_cpu (80ms) returns 408 and fail-closed recycles alpha without affecting beta.
         let r6 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/spin HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
         assert r6.starts_with("HTTP/1.1 408 ")
+        let r6_beta = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /still-ok HTTP/1.1\r\nHost: app.beta.test\r\nConnection: close\r\n\r\n")
+        assert r6_beta.ends_with("tenant-b:/still-ok")
 
-        // 7. Crash recovery: kill alpha's worker PID externally, next request still succeeds on fresh worker.
-        JamRuntimeApi.kill_pgrp_sigkill(alpha_pid_1)
-        JamRuntimeApi.waitpid(alpha_pid_1)
+        // 7. Crash recovery: kill a fresh alpha worker externally, next request still succeeds on fresh worker.
+        let r7a = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/pre-crash HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
+        assert r7a.ends_with("tenant-a:/pre-crash")
+        for wi in 0..hs.workers.len() {
+            if hs.workers[wi].phase == .Ready && hs.workers[wi].tenant_idx == 0u32 {
+                let apid = hs.workers[wi].handle.pid
+                JamRuntimeApi.kill_pgrp_sigkill(apid)
+                JamRuntimeApi.waitpid(apid)
+            }
+        }
         let r7 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/recovered HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
         if r7.starts_with("HTTP/1.1 502 ") {
             let r7b = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/recovered HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
@@ -735,9 +744,9 @@ test "warm HTTP completes while the launcher or limits acknowledgement is stalle
         assert JamRuntimeApi.fd_write_some(c2[1], cold) == cold.len().to_i32()
         for _ in 0..10 {
             assert hs_step(mut hs, mut tokens, mut events, 10)
-            if hs.pool.slots[1].in_flight == 2 { break }
+            if hs.pool.slots[1].busy && hs.pool.waiter_counts[1] == 1 { break }
         }
-        assert hs.pool.slots[1].in_flight == 2
+        assert hs.pool.slots[1].busy && hs.pool.waiter_counts[1] == 1
         assert hs.fork_token != 0 && hs.launch_queue.is_empty()
         let peer: [i32; 1] = [-1]
         let image: [i32; 1] = [-1]
@@ -759,7 +768,8 @@ test "warm HTTP completes while the launcher or limits acknowledgement is stalle
         assert rc == 0 && ipc_u16(frame, 4) == OP_SET_LIMITS
         assert wait_readable_timeout(peer[0], 0) == 0
         hs_close_client(mut hs, 0, JamRuntimeApi.now_ns())
-        assert hs.pool.slots[1].in_flight == 1
+        hs_drain_waiters(mut hs, JamRuntimeApi.now_ns())
+        assert hs.pool.slots[1].busy && hs.pool.waiter_counts[1] == 0
         hs_coarse_sweep(mut hs, hs.workers[1].startup_deadline_ns)
         assert hs.pool.total_live == 1 && pool_sm_invariants_hold(hs.pool)
         let (err, response) = ipc_read_exact_until(c2[1], 12, JamRuntimeApi.now_ns() + 1000000000)
@@ -1125,6 +1135,9 @@ priv fn upload_begin(mut hs: HostServer, body: Vec<u8>, window: u32) requires wi
     c.req_send_window = window.to_i64()
     c.req_body_done = false
     c.req_body_pending = body.clone()
+    hs.workers[0].active_client = 0
+    hs.workers[0].active_client_gen = c.gen
+    hs.workers[0].active_stream = 0x20001
     hs.clients.clear()
     hs.clients.push(move c)
 }
@@ -1217,5 +1230,290 @@ test "property: host upload conserves bytes and credit across uneven windows" {
             hs_shutdown(mut hs)
             ok
         }
+    }
+}
+
+test "pooled multi-worker host serves fast client before slow client and claims unassigned spare" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let out_path = get_unique_temp_path("test_http_pool_spare", "jam")
+        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((r) => setTimeout(r, 300));\n      return new Response('slow-done');\n    }\n    return new Response('fast-done');\n  }\n};\n"
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert false; return },
+        }
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+        let art = read_and_verify_artifact_bytes(pbytes) ?? { assert false; return }
+        worker_unlink(pbytes)
+        let arts: Vec<Vec<u8>> = []
+        arts.push(move art)
+
+        let cfg = config_for_single_worker("a.jam")
+        cfg.max_workers = 4
+        cfg.max_workers_per_tenant = 4
+        cfg.workers[0].max_workers_per_tenant = 4
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { assert false; return }
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+
+        let hs = hs_new_common(-1, true, zygote, cfg, router, arts, 0) ?? { assert false; return }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        // First request warms worker 0 and triggers pre-forking an unassigned spare.
+        let r0 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /fast HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n")
+        assert r0.contains("fast-done")
+        for _ in 0..40 {
+            let _ = hs_step(mut hs, mut tokens, mut events, 10)
+            if hs.pool.spare == .Ready { break }
+        }
+        assert hs.pool.spare == .Ready
+
+        // Concurrent /slow + /fast spawn a second worker using the pre-forked spare; /fast completes before /slow!
+        let p_slow: [i32; 2] = [-1, -1]
+        let p_fast: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut p_slow) == 0
+        assert JamRuntimeApi.socketpair(mut p_fast) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p_slow[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p_fast[1]) == 0
+        let now0 = JamRuntimeApi.now_ns()
+        assert hs_alloc_client(mut hs, p_slow[0], now0)
+        assert hs_alloc_client(mut hs, p_fast[0], now0)
+        assert ipc_write_all_until(p_slow[1], "GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n", now0 + 2000000000u64) == 0
+        for _ in 0..10 {
+            let _ = hs_step(mut hs, mut tokens, mut events, 10)
+            if hs.clients[0].in_flight_stream != 0 { break }
+        }
+        assert ipc_write_all_until(p_fast[1], "GET /fast HTTP/1.1\r\nHost: edge.test\r\n\r\n", JamRuntimeApi.now_ns() + 2000000000u64) == 0
+
+        let fast_bytes: Vec<u8> = []
+        let slow_bytes: Vec<u8> = []
+        let fast_overtook = false
+        for _ in 0..100 {
+            let _ = hs_step(mut hs, mut tokens, mut events, 10)
+            drain_fd_nonblock(p_fast[1], mut fast_bytes)
+            drain_fd_nonblock(p_slow[1], mut slow_bytes)
+            let fs = std.text.from_utf8(fast_bytes) ?? ""
+            let ss = std.text.from_utf8(slow_bytes) ?? ""
+            if fs.contains("fast-done") && ss.is_empty() { fast_overtook = true }
+            if fs.contains("fast-done") && ss.contains("slow-done") { break }
+        }
+        assert fast_overtook
+        assert (std.text.from_utf8(fast_bytes) ?? "").ends_with("fast-done")
+        assert (std.text.from_utf8(slow_bytes) ?? "").ends_with("slow-done")
+        assert hs.pool.total_live == 2
+
+        JamRuntimeApi.fd_close(p_slow[1])
+        JamRuntimeApi.fd_close(p_fast[1])
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+    }
+}
+
+test "waiter queue expires timed-out requests with 503 Service Unavailable" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let out_path = get_unique_temp_path("test_http_waiter_timeout", "jam")
+        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/hold') {\n      await new Promise((r) => setTimeout(r, 250));\n      return new Response('held');\n    }\n    return new Response('ok');\n  }\n};\n"
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert false; return },
+        }
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let worker = spawn_verified_worker(zygote, pbytes)
+        assert !worker.is_null()
+
+        let hs = hs_test_single_worker(worker, 0) ?? { assert false; return }
+        hs.cfg.workers[0].max_wall_ms = 40u32
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        let p0: [i32; 2] = [-1, -1]
+        let p1: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut p0) == 0
+        assert JamRuntimeApi.socketpair(mut p1) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p0[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p1[1]) == 0
+        let now0 = JamRuntimeApi.now_ns()
+        assert hs_alloc_client(mut hs, p0[0], now0)
+        assert hs_alloc_client(mut hs, p1[0], now0)
+        assert ipc_write_all_until(p0[1], "GET /hold HTTP/1.1\r\nHost: edge.test\r\n\r\n", now0 + 2000000000u64) == 0
+        for _ in 0..15 {
+            let _ = hs_step(mut hs, mut tokens, mut events, 10)
+            if hs.clients[0].in_flight_stream != 0 { break }
+        }
+        assert ipc_write_all_until(p1[1], "GET /queued HTTP/1.1\r\nHost: edge.test\r\n\r\n", JamRuntimeApi.now_ns() + 2000000000u64) == 0
+
+        let out1: Vec<u8> = []
+        for _ in 0..40 {
+            let _ = hs_step(mut hs, mut tokens, mut events, 15)
+            drain_fd_nonblock(p1[1], mut out1)
+            if (std.text.from_utf8(out1) ?? "").contains("Service Unavailable") { break }
+        }
+        let r1 = std.text.from_utf8(out1) ?? ""
+        assert r1.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+
+        JamRuntimeApi.fd_close(p0[1])
+        JamRuntimeApi.fd_close(p1[1])
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+    }
+}
+
+test "plan_reactor_shards and partition_config_for_shard preserve worker and connection limits" {
+    let single = config_for_single_worker("w.jam")
+    single.max_workers = 6
+    single.max_workers_per_tenant = 6
+    single.workers[0].max_workers_per_tenant = 6
+    single.max_connections = 100
+
+    assert plan_reactor_shards(single, 6, false) == 1u32
+    assert plan_reactor_shards(single, 1, true) == 1u32
+    assert plan_reactor_shards(single, 6, true) == 3u32
+    assert plan_reactor_shards(single, 16, true) == 3u32
+
+    single.max_workers = 1
+    assert plan_reactor_shards(single, 6, true) == 1u32
+
+    single.max_workers = 64
+    single.max_workers_per_tenant = 8
+    single.workers[0].max_workers_per_tenant = 8
+    assert plan_reactor_shards(single, 6, true) == 3u32
+
+    // Multi-tenant with singleton per-tenant cap must stay single-reactor.
+    let multi = config_for_single_worker("a.jam")
+    multi.max_workers = 64
+    multi.max_workers_per_tenant = 1
+    multi.workers[0].max_workers_per_tenant = 1
+    let b = multi.workers[0].clone()
+    multi.workers.push(move b)
+    assert plan_reactor_shards(multi, 6, true) == 1u32
+
+    // Partitioning sums exactly to global max_workers, max_connections, and per-tenant caps.
+    let pcfg = config_for_single_worker("a.jam")
+    pcfg.max_workers = 7
+    pcfg.max_workers_per_tenant = 5
+    pcfg.workers[0].max_workers_per_tenant = 5
+    pcfg.max_connections = 101
+    let sum_w: u32 = 0
+    let sum_c: u32 = 0
+    let sum_t: u32 = 0
+    for s in 0..3u32 {
+        let part = partition_config_for_shard(pcfg, s, 3u32)
+        assert part.max_workers >= 1u32
+        assert part.max_connections >= 1u32
+        sum_w += part.max_workers
+        sum_c += part.max_connections
+        sum_t += part.workers[0].max_workers_per_tenant
+    }
+    assert sum_w == 7u32
+    assert sum_c == 101u32
+    assert sum_t == 5u32
+}
+
+priv fn sharded_test_req_ok(port: u16, path: str, expect_body: str) -> bool needs { JamRuntimeApi, std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port }
+    let sock = try { std.sys.Net.connect(addr, .None)? } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    let fd = sock.borrow().raw_fd()
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let rb: [u8] = req
+    if ipc_write_all_until(fd, rb, JamRuntimeApi.now_ns() + 3000000000u64) != 0 {
+        return false
+    }
+    let acc: Vec<u8> = []
+    let tmp: [u8; 512] = [0u8; 512]
+    let deadline = JamRuntimeApi.now_ns() + 5000000000u64
+    while JamRuntimeApi.now_ns() < deadline {
+        let n = JamRuntimeApi.fd_read(fd, mut tmp)
+        if n == -2 {
+            let _ = wait_readable_timeout(fd, 25)
+            continue
+        }
+        if n <= 0 { break }
+        for i in 0..n.to_u64() { acc.push(tmp[i]) }
+    }
+    let text = std.text.from_utf8(acc) ?? ""
+    text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with(expect_body)
+}
+
+test "http_serve_config_sharded serves concurrent requests across multiple shards via shared zygote proxy" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let out_path = get_unique_temp_path("test_http_sharded", "jam")
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", "export default { fetch(req) { return new Response('shard:' + req.url); } };\n")
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert false; return },
+        }
+        let ll_bytes: [u8] = ll
+        let pbytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
+        let art = read_and_verify_artifact_bytes(pbytes) ?? { assert false; return }
+        let arts: Vec<Vec<u8>> = []
+        arts.push(move art)
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+
+        let srv0 = JamRuntimeApi.tcp_listen_host("127.0.0.1", 0u16, 0)
+        let srv1 = JamRuntimeApi.tcp_listen_host("127.0.0.1", 0u16, 0)
+        assert srv0 >= 0 && srv1 >= 0
+        let port0 = JamRuntimeApi.tcp_local_port(srv0).to_u16()
+        let port1 = JamRuntimeApi.tcp_local_port(srv1).to_u16()
+        assert port0 > 0u16 && port1 > 0u16 && port0 != port1
+        let srv_fds: Vec<i32> = []
+        let multi_shard = std.tasks.Tasks.width() >= 4u64
+        srv_fds.push(srv0)
+        if multi_shard {
+            srv_fds.push(srv1)
+        } else {
+            JamRuntimeApi.fd_close(srv1)
+        }
+
+        let cfg = config_for_single_worker(out_path)
+        cfg.max_workers = 4
+        cfg.max_workers_per_tenant = 4
+        cfg.workers[0].max_workers_per_tenant = 4
+        cfg.max_connections = 32
+
+        let server_rc: i32 = -1
+        let ok0 = false
+        let ok1 = true
+        if multi_shard {
+            scope {
+                let srv_task = fork { http_serve_config_sharded(cfg, arts, srv_fds, zygote, 2u32) }
+                let c0 = fork { sharded_test_req_ok(port0, "/from-s0", "shard:/from-s0") }
+                let c1 = fork { sharded_test_req_ok(port1, "/from-s1", "shard:/from-s1") }
+                ok0 = std.tasks.Task.join_ok(move c0)
+                ok1 = std.tasks.Task.join_ok(move c1)
+                server_rc = std.tasks.Task.join_ok(move srv_task)
+            }
+        } else {
+            scope {
+                let srv_task = fork { http_serve_config_sharded(cfg, arts, srv_fds, zygote, 1u32) }
+                let c0 = fork { sharded_test_req_ok(port0, "/from-s0", "shard:/from-s0") }
+                ok0 = std.tasks.Task.join_ok(move c0)
+                server_rc = std.tasks.Task.join_ok(move srv_task)
+            }
+        }
+        zygote_stop(mut zygote)
+        worker_unlink(pbytes)
+        assert ok0 && ok1 && server_rc == 0
     }
 }

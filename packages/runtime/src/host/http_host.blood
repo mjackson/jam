@@ -9,13 +9,13 @@ namespace jam_runtime
 //   - 1-second coarse idle sweep (client idle, request wall watchdog, worker idle reaping)
 //   - Multi-tenant `Host`/`path_prefix` routing & sticky per-tenant `WorkerPoolSm`
 
-priv const HTTP_MAX_CLIENTS: u64 = 64
 priv const HTTP_REQ_BUF_CAP: u64 = 65536
 priv const HTTP_SCRATCH_CAP: u64 = 65536
 priv const HTTP_CORK_CAP: u64 = 65536
 priv const HTTP_CLIENT_IDLE_TIMEOUT_NS: u64 = 15000000000u64
 priv const HTTP_SWEEP_INTERVAL_NS: u64 = 1000000000u64
-priv const HTTP_EV_BATCH_CAP: u64 = 64
+priv const HTTP_WAITER_MAX_TIMEOUT_MS: u32 = 1000u32
+priv const HTTP_EV_BATCH_CAP: u64 = 256
 priv const HTTP_MAX_IPC_RX_TURN_BYTES: u64 = 262144       // 256 KiB per worker per event turn
 priv const HTTP_MAX_IPC_RX_BYTES: u64 = 16777228          // IPC_HEADER_SIZE + IPC_MAX_PAYLOAD
 priv const HTTP_MAX_IPC_TX_BYTES: u64 = 8388608           // 8 MiB per worker outbound queue
@@ -34,6 +34,7 @@ priv const TOKEN_KIND_CLIENT: u8 = 2u8
 priv const TOKEN_KIND_WORKER: u8 = 3u8
 priv const TOKEN_KIND_LAUNCHER: u8 = 4u8
 priv const TOKEN_KIND_MEMORY: u8 = 5u8
+priv const TOKEN_KIND_SPARE: u8 = 6u8
 
 priv const HTTP_DEFAULT_CPU_MS: u32 = 5000
 priv const HTTP_DEFAULT_WALL_MS: u32 = 15000
@@ -856,6 +857,13 @@ priv struct HostClientSlot {
     res_ct_buf: Vec<u8>
     res_body: Vec<u8>
     close_after_tx: bool
+    waiting_tenant: i32
+    wait_deadline_ns: u64
+    wait_method: Vec<u8>
+    wait_target: Vec<u8>
+    wait_body: Vec<u8>
+    wait_is_head: bool
+    wait_keep_alive: bool
 }
 
 priv fn client_slot_empty() -> HostClientSlot {
@@ -885,6 +893,13 @@ priv fn client_slot_empty() -> HostClientSlot {
         res_ct_buf: Vec.with_capacity(64),
         res_body: Vec.new(),
         close_after_tx: false,
+        waiting_tenant: -1,
+        wait_deadline_ns: 0,
+        wait_method: Vec.new(),
+        wait_target: Vec.new(),
+        wait_body: Vec.new(),
+        wait_is_head: false,
+        wait_keep_alive: true,
     }
 }
 
@@ -914,6 +929,10 @@ priv struct HostWorkerSlot {
     ipc_rx: IpcByteQueue
     ipc_tx: IpcByteQueue
     next_stream_id: u32
+    active_client: i32 = -1
+    active_client_gen: u32 = 0
+    active_stream: u32 = 0
+    spare_handoff_fd: i32 = -1
     max_cpu_ms: u32
     max_wall_ms: u32
     max_response_bytes: u32
@@ -930,6 +949,10 @@ priv fn worker_slot_empty() -> HostWorkerSlot {
         ipc_rx: iq_new(),
         ipc_tx: iq_new(),
         next_stream_id: 1u32,
+        active_client: -1,
+        active_client_gen: 0,
+        active_stream: 0,
+        spare_handoff_fd: -1,
         max_cpu_ms: HTTP_DEFAULT_CPU_MS,
         max_wall_ms: HTTP_DEFAULT_WALL_MS,
         max_response_bytes: IPC_MAX_BODY_BYTES,
@@ -950,9 +973,12 @@ priv struct HostServer {
     pid_bytes: Vec<u8>
     launch_failed: bool
     launch_writable: bool
+    spare_ctrl_fd: i32 = -1
+    spare_pid: i32 = -1
     pool: WorkerPoolSm
     memory: HostMemory
     workers: Vec<HostWorkerSlot>
+    tenant_waiters: Vec<std.VecDeque<u64>>
     clients: Vec<HostClientSlot>
     free_clients: Vec<u32>
     active_client_count: u32
@@ -1084,6 +1110,13 @@ priv fn hs_alloc_client(mut hs: HostServer, cfd: i32, now_ns: u64) -> bool needs
         res_ct_buf: Vec.with_capacity(64),
         res_body: Vec.new(),
         close_after_tx: false,
+        waiting_tenant: -1,
+        wait_deadline_ns: 0,
+        wait_method: Vec.new(),
+        wait_target: Vec.new(),
+        wait_body: Vec.new(),
+        wait_is_head: false,
+        wait_keep_alive: true,
     }
     hs.active_client_count += 1
     hs_sync_client_ev(mut hs, cidx)
@@ -1092,6 +1125,22 @@ priv fn hs_alloc_client(mut hs: HostServer, cfd: i32, now_ns: u64) -> bool needs
         return false
     }
     true
+}
+
+priv fn hs_clear_client_waiter(mut hs: HostServer, cidx: u64) {
+    let wt = hs.clients[cidx].waiting_tenant
+    if wt >= 0 {
+        hs.clients[cidx].waiting_tenant = -1
+        hs.clients[cidx].wait_deadline_ns = 0
+        hs.clients[cidx].wait_method.clear()
+        hs.clients[cidx].wait_target.clear()
+        if hs.clients[cidx].wait_body.len() <= 4096 {
+            hs.clients[cidx].wait_body.clear()
+        } else {
+            hs.clients[cidx].wait_body = Vec.new()
+        }
+        let _ = pool_sm_dequeue_waiter(mut hs.pool, wt.to_u32())
+    }
 }
 
 priv fn hs_release_client_worker_slot(mut hs: HostServer, cidx: u64, now_ns: u64) {
@@ -1115,6 +1164,9 @@ priv fn hs_release_client_worker_slot(mut hs: HostServer, cidx: u64, now_ns: u64
     if wi >= 0 {
         let widx = wi.to_u64()
         if widx < hs.workers.len() && hs.workers[widx].phase != .Vacant && hs.workers[widx].gen == wg {
+            hs.workers[widx].active_client = -1
+            hs.workers[widx].active_client_gen = 0
+            hs.workers[widx].active_stream = 0
             if hs.use_pool {
                 pool_sm_release(mut hs.pool, widx.to_u32(), now_ns)
             }
@@ -1144,6 +1196,7 @@ priv fn hs_close_client(mut hs: HostServer, cidx: u64, now_ns: u64) needs { JamR
             hs_send_worker_reset(mut hs, widx, sid, 10u32)
         }
     }
+    hs_clear_client_waiter(mut hs, cidx)
     hs_release_client_worker_slot(mut hs, cidx, now_ns)
 
     let fd = hs.clients[cidx].fd
@@ -1278,6 +1331,7 @@ priv fn hs_flush_client_tx(mut hs: HostServer, cidx: u64, now_ns: u64) -> bool n
 
 priv fn hs_send_error_close(mut hs: HostServer, cidx: u64, status: i32, msg: str, now_ns: u64) needs { JamRuntimeApi } {
     http_conn_sm_on_bad_request(mut hs.clients[cidx].sm)
+    hs_clear_client_waiter(mut hs, cidx)
     hs_release_client_worker_slot(mut hs, cidx, now_ns)
     let mb: [u8] = msg
     let stay = hs_send_wire_response(
@@ -1288,6 +1342,42 @@ priv fn hs_send_error_close(mut hs: HostServer, cidx: u64, status: i32, msg: str
     }
 }
 
+priv fn hs_drop_spare(mut hs: HostServer) needs { JamRuntimeApi } {
+    if hs.spare_ctrl_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.spare_ctrl_fd)
+        hs.spare_ctrl_fd = -1
+    }
+    hs.spare_pid = -1
+    pool_sm_drop_spare(mut hs.pool)
+}
+
+priv fn hs_maybe_launch_spare(mut hs: HostServer) needs { JamRuntimeApi } {
+    if !hs.use_pool || hs.launch_failed || hs.fork_token != 0 || !hs.launch_queue.is_empty() {
+        return
+    }
+    // Only pre-fork a spare once traffic has warmed the pool so zero-traffic startups stay idle.
+    if hs.served == 0 || hs.pool.total_live == 0 || !pool_sm_can_launch_spare(hs.pool) {
+        return
+    }
+    let pair: [i32; 2] = [-1, -1]
+    if JamRuntimeApi.socketpair(mut pair) != 0 {
+        return
+    }
+    let meta: Vec<u8> = Vec.with_capacity(8)
+    push_u64_le(mut meta, 0u64)
+    // artifact_fd = -1 tells `zygote_process_loop` to park this child as an unassigned spare.
+    let rc = JamRuntimeApi.send_fd2(hs.zygote.ctrl_fd, pair[1], -1, meta)
+    JamRuntimeApi.fd_close(pair[1])
+    if rc != 0 {
+        JamRuntimeApi.fd_close(pair[0])
+        return
+    }
+    hs.spare_ctrl_fd = pair[0]
+    hs.fork_token = conn_token_pack(TOKEN_KIND_SPARE, 1u32, 0u32)
+    hs.pid_bytes.clear()
+    let _ = pool_sm_begin_spare_launch(mut hs.pool)
+}
+
 priv fn hs_stop_worker_slot(
     mut hs: HostServer, widx: u64, kill_hard: bool, now_ns: u64, idle_eof: bool = false,
 ) needs { JamRuntimeApi } {
@@ -1296,9 +1386,17 @@ priv fn hs_stop_worker_slot(
     let fd = hs.workers[widx].handle.ipc_fd
     let pid = hs.workers[widx].handle.pid
 
-    // Fail ONLY clients bound to this worker instance with 502 Bad Gateway.
-    for ci in 0..hs.clients.len() {
-        if hs.clients[ci].active
+    // O(1) fault isolation: fail ONLY the single client bound to this worker instance.
+    let ac = hs.workers[widx].active_client
+    let ag = hs.workers[widx].active_client_gen
+    hs.workers[widx].active_client = -1
+    hs.workers[widx].active_client_gen = 0
+    hs.workers[widx].active_stream = 0
+    if ac >= 0 {
+        let ci = ac.to_u64()
+        if ci < hs.clients.len()
+            && hs.clients[ci].active
+            && hs.clients[ci].gen == ag
             && hs.clients[ci].in_flight_worker == widx.to_i32()
             && hs.clients[ci].in_flight_worker_gen == wgen
         {
@@ -1327,6 +1425,10 @@ priv fn hs_stop_worker_slot(
             JamRuntimeApi.fd_close(fd)
         }
     }
+    if hs.workers[widx].spare_handoff_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.workers[widx].spare_handoff_fd)
+        hs.workers[widx].spare_handoff_fd = -1
+    }
     let next_g = next_nonzero_gen24(wgen)
     hs.workers[widx].phase = .Vacant
     hs.workers[widx].gen = next_g
@@ -1351,6 +1453,7 @@ priv fn hs_launcher_failed(mut hs: HostServer, now_ns: u64) needs { JamRuntimeAp
     let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, hs.zygote.ctrl_fd, 0, 0)
     hs.launch_failed = true
     hs.launch_queue.clear()
+    hs_drop_spare(mut hs)
     for wi in 0..hs.workers.len() {
         if hs.workers[wi].phase == .Launching {
             hs_stop_worker_slot(mut hs, wi, true, now_ns)
@@ -1358,8 +1461,71 @@ priv fn hs_launcher_failed(mut hs: HostServer, now_ns: u64) needs { JamRuntimeAp
     }
 }
 
+priv fn hs_claim_spare_for_worker(mut hs: HostServer, wi: u64, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    if hs.pool.spare != .Ready || hs.spare_ctrl_fd < 0 || hs.spare_pid <= 1 {
+        return false
+    }
+    let tenant = hs.workers[wi].tenant_idx.to_u64()
+    let mem = derive_memory_limits(hs.cfg.workers[tenant].max_memory_bytes)
+    let pair: [i32; 2] = [-1, -1]
+    if JamRuntimeApi.socketpair(mut pair) != 0 {
+        return false
+    }
+    let meta: Vec<u8> = Vec.with_capacity(8)
+    push_u64_le(mut meta, mem.os_mem_limit_bytes)
+    let rc = JamRuntimeApi.send_fd2(hs.spare_ctrl_fd, pair[1], hs.artifact_fds[tenant], meta)
+    JamRuntimeApi.fd_close(pair[1])
+    if rc != 0 {
+        hs_drop_spare(mut hs)
+        JamRuntimeApi.fd_close(pair[0])
+        return false
+    }
+    let handoff_fd = hs.spare_ctrl_fd
+    let spid = hs.spare_pid
+    hs.spare_ctrl_fd = -1
+    hs.spare_pid = -1
+    let _ = pool_sm_consume_spare(mut hs.pool)
+    if JamRuntimeApi.fd_set_nonblocking(pair[0]) != 0 {
+        JamRuntimeApi.fd_close(handoff_fd)
+        JamRuntimeApi.kill_pgrp_sigkill(spid)
+        JamRuntimeApi.fd_close(pair[0])
+        return false
+    }
+    hs.workers[wi].spare_handoff_fd = handoff_fd
+    hs.workers[wi].handle = WorkerHandle {
+        ipc_fd: pair[0],
+        pid: spid,
+        initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
+    }
+    hs.workers[wi].phase = .SettingLimits
+    let cfg = hs.cfg.workers[tenant]
+    let payload = limits_payload(cfg.max_cpu_ms, mem.qjs_mem_limit_kb, mem.arena_max_kb, cfg.max_response_bytes)
+    if !iq_queue_frame(mut hs.workers[wi].limits_tx, 0, OP_SET_LIMITS, 0, payload, 32)
+        || !hs_flush_worker(mut hs, wi)
+    {
+        hs_stop_worker_slot(mut hs, wi, true, now_ns)
+        return true
+    }
+    hs_sync_worker_ev(mut hs, wi)
+    if hs.workers[wi].ev_mask == 0 {
+        hs_stop_worker_slot(mut hs, wi, true, now_ns)
+    }
+    true
+}
+
 priv fn hs_launch_next(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
-    if hs.launch_failed || hs.fork_token != 0 { return }
+    if hs.launch_failed { return }
+    // Fast-path: consume pre-forked unassigned spare without touching the zygote launcher.
+    while hs.pool.spare == .Ready && !hs.launch_queue.is_empty() {
+        let token = hs.launch_queue.pop_front() ?? { break }
+        let wi = conn_token_slot(token).to_u64()
+        if hs.workers[wi].phase != .Launching || hs.workers[wi].gen != conn_token_gen(token) { continue }
+        if !hs_claim_spare_for_worker(mut hs, wi, now_ns) {
+            hs.launch_queue.push_front(token)
+            break
+        }
+    }
+    if hs.fork_token != 0 { return }
     while hs.launch_queue.pop_front() is .Some(token) {
         let wi = conn_token_slot(token).to_u64()
         if hs.workers[wi].phase != .Launching || hs.workers[wi].gen != conn_token_gen(token) { continue }
@@ -1420,12 +1586,21 @@ priv fn hs_read_pid(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
     for j in 0..n.to_u64() { hs.pid_bytes.push(chunk[j]) }
     if hs.pid_bytes.len() != 4 { return }
     hs.fork_token = 0
+    let pid = ipc_i32(hs.pid_bytes, 0)
+    if conn_token_kind(token) == TOKEN_KIND_SPARE {
+        if pid > 1 && hs.spare_ctrl_fd >= 0 && hs.pool.spare == .Launching {
+            hs.spare_pid = pid
+            pool_sm_spare_ready(mut hs.pool)
+        } else {
+            hs_drop_spare(mut hs)
+        }
+        return
+    }
     let wi = conn_token_slot(token).to_u64()
     if hs.workers[wi].phase != .Launching || hs.workers[wi].gen != conn_token_gen(token) {
         // The old IPC peer has already been closed. Never signal a stale PID.
         return
     }
-    let pid = ipc_i32(hs.pid_bytes, 0)
     let next = worker_after_pid(hs.workers[wi].phase, pid)
     if next == .Vacant {
         hs_stop_worker_slot(mut hs, wi, true, now_ns)
@@ -1463,6 +1638,9 @@ priv fn hs_acquire_worker(mut hs: HostServer, tenant_idx: u64, now_ns: u64) -> (
         if hs.single_worker_dead || hs.workers.is_empty() || hs.workers[0].phase == .Vacant {
             return (.None, 502)
         }
+        if hs.workers[0].active_client >= 0 {
+            return (.None, 503)
+        }
         return (.Some(0), 200)
     }
 
@@ -1476,7 +1654,7 @@ priv fn hs_acquire_worker(mut hs: HostServer, tenant_idx: u64, now_ns: u64) -> (
             pool_sm_commit_reuse(mut hs.pool, slot, now_ns)
             (.Some(widx), 200)
         },
-        .Spawn { slot, evict_slot } => {
+        .Spawn { slot, evict_slot, .. } => {
             let widx = slot.to_u64()
             if hs.launch_failed || tenant_idx >= hs.artifact_fds.len() {
                 return (.None, 502)
@@ -1485,8 +1663,6 @@ priv fn hs_acquire_worker(mut hs: HostServer, tenant_idx: u64, now_ns: u64) -> (
             if evict_slot >= 0 {
                 hs_stop_worker_slot(mut hs, evict_slot.to_u64(), false, now_ns)
             }
-            // Reserve capacity immediately. Other requests for this tenant
-            // share the same bounded IPC queue up to its concurrency limit.
             let gen = hs.workers[widx].gen
             let wc = hs.cfg.workers[tenant_idx]
             let worker = worker_slot_empty()
@@ -1561,6 +1737,10 @@ priv fn hs_pump_req_body(mut hs: HostServer, cidx: u64, widx: u64) -> bool {
     true
 }
 
+priv fn hs_mark_worker_dirty(mut hs: HostServer, widx: u64) {
+    let _ = hs.dirty_worker_tx.set(widx)
+}
+
 priv fn hs_flush_dirty_workers(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
     // Coalesce multiple requests for the same worker. The bitset keeps
     // slot order without walking every idle worker twice per event turn.
@@ -1576,6 +1756,286 @@ priv fn hs_flush_dirty_workers(mut hs: HostServer, now_ns: u64) needs { JamRunti
         }
         next = hs.dirty_worker_tx.next_set(widx)
     }
+}
+
+priv fn hs_bind_and_send_request(
+    mut hs: HostServer,
+    cidx: u64,
+    widx: u64,
+    method: [u8],
+    target: [u8],
+    body: [u8],
+    is_head: bool,
+    keep_alive: bool,
+    now_ns: u64,
+) needs { JamRuntimeApi } {
+    let seq = hs.workers[widx].next_stream_id
+    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
+    let sid = if cidx < 65535 {
+        (seq << 16) | (cidx.to_u32() + 1u32)
+    } else {
+        seq << 16
+    }
+    let cpu_ms = hs.workers[widx].max_cpu_ms
+    let wall_ms = hs.workers[widx].max_wall_ms
+    let m_len = method.len()
+    let u_len = target.len()
+    let body_len = body.len()
+    let head_plen = 4 + m_len + u_len + 8
+    let frame_bytes = IPC_HEADER_SIZE + head_plen
+    let queued = iq_len(hs.workers[widx].ipc_tx)
+    if queued > HTTP_MAX_IPC_TX_BYTES || frame_bytes > HTTP_MAX_IPC_TX_BYTES - queued {
+        hs_stop_worker_slot(mut hs, widx, true, now_ns)
+        hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
+        return
+    }
+    let flags: u16 = (if body_len == 0 { REQ_FLAG_NO_BODY } else { 0u16 })
+        | REQ_FLAG_HAS_TIMEOUT
+        | REQ_FLAG_HAS_WALL_TIMEOUT
+    iq_maybe_compact(mut hs.workers[widx].ipc_tx)
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, sid)
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, OP_REQ_HEAD)
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, flags)
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, head_plen.to_u32())
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, m_len.to_u16())
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, u_len.to_u16())
+    for i in 0..m_len { hs.workers[widx].ipc_tx.data.push(method[i]) }
+    for i in 0..u_len { hs.workers[widx].ipc_tx.data.push(target[i]) }
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, cpu_ms)
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, wall_ms)
+
+    let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
+    hs.clients[cidx].in_flight_worker = widx.to_i32()
+    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
+    hs.clients[cidx].in_flight_stream = sid
+    hs.clients[cidx].in_flight_is_head = is_head
+    hs.clients[cidx].in_flight_ka = keep_alive
+    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
+    hs.clients[cidx].res_head_seen = false
+    hs.clients[cidx].res_status = 200
+    hs.clients[cidx].res_ct_buf.clear()
+    if hs.clients[cidx].res_body.len() <= 65536 {
+        hs.clients[cidx].res_body.clear()
+    } else {
+        hs.clients[cidx].res_body = Vec.new()
+    }
+    hs.clients[cidx].req_body_pending = Vec.new()
+    hs.clients[cidx].req_body_off = 0
+    hs.workers[widx].active_client = cidx.to_i32()
+    hs.workers[widx].active_client_gen = hs.clients[cidx].gen
+    hs.workers[widx].active_stream = sid
+
+    if body_len > 0 {
+        let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
+            hs.workers[widx].handle.initial_window_bytes
+        } else {
+            IPC_DEFAULT_WINDOW_BYTES
+        }
+        hs.clients[cidx].req_send_window = init_win.to_i64()
+        let pending: Vec<u8> = Vec.with_capacity(body_len)
+        for i in 0..body_len { pending.push(body[i]) }
+        hs.clients[cidx].req_body_pending = move pending
+        hs.clients[cidx].req_body_done = false
+        if !hs_pump_req_body(mut hs, cidx, widx) {
+            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+            return
+        }
+    } else {
+        hs.clients[cidx].req_send_window = 0
+        hs.clients[cidx].req_body_done = true
+    }
+
+    hs_mark_worker_dirty(mut hs, widx)
+    hs_sync_client_ev(mut hs, cidx)
+}
+
+priv fn hs_reply_busy_or_err(
+    mut hs: HostServer,
+    cidx: u64,
+    status: i32,
+    is_head: bool,
+    keep_alive: bool,
+    now_ns: u64,
+) needs { JamRuntimeApi } {
+    let msg = if status == 503 { "Service Unavailable" } else { "Bad Gateway" }
+    let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
+    let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
+    let em: [u8] = msg
+    let ct_def: [u8] = "text/plain; charset=utf-8"
+    let stay = hs_send_wire_response_raw(
+        mut hs, cidx, is_head, status, ct_def, em, keep_alive, false, now_ns,
+    )
+    if !stay {
+        hs_close_client(mut hs, cidx, now_ns)
+        return
+    }
+    if hs.clients[cidx].active && !hs.clients[cidx].rx_spill.is_empty() && hs.clients[cidx].tx_spill.is_empty() {
+        let spill_copy = hs.clients[cidx].rx_spill.clone()
+        hs_try_handle_client_buf(mut hs, cidx, spill_copy, true, now_ns)
+    }
+}
+
+priv fn hs_bind_and_send_waiter(
+    mut hs: HostServer,
+    cidx: u64,
+    widx: u64,
+    now_ns: u64,
+) needs { JamRuntimeApi } {
+    let seq = hs.workers[widx].next_stream_id
+    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
+    let sid = if cidx < 65535 {
+        (seq << 16) | (cidx.to_u32() + 1u32)
+    } else {
+        seq << 16
+    }
+    let cpu_ms = hs.workers[widx].max_cpu_ms
+    let wall_ms = hs.workers[widx].max_wall_ms
+    let m_len = hs.clients[cidx].wait_method.len()
+    let u_len = hs.clients[cidx].wait_target.len()
+    let body_len = hs.clients[cidx].wait_body.len()
+    let is_head = hs.clients[cidx].wait_is_head
+    let keep_alive = hs.clients[cidx].wait_keep_alive
+    let head_plen = 4 + m_len + u_len + 8
+    let frame_bytes = IPC_HEADER_SIZE + head_plen
+    let queued = iq_len(hs.workers[widx].ipc_tx)
+    if queued > HTTP_MAX_IPC_TX_BYTES || frame_bytes > HTTP_MAX_IPC_TX_BYTES - queued {
+        hs_clear_client_waiter(mut hs, cidx)
+        hs_stop_worker_slot(mut hs, widx, true, now_ns)
+        hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
+        return
+    }
+    let flags: u16 = (if body_len == 0 { REQ_FLAG_NO_BODY } else { 0u16 })
+        | REQ_FLAG_HAS_TIMEOUT
+        | REQ_FLAG_HAS_WALL_TIMEOUT
+    iq_maybe_compact(mut hs.workers[widx].ipc_tx)
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, sid)
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, OP_REQ_HEAD)
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, flags)
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, head_plen.to_u32())
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, m_len.to_u16())
+    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, u_len.to_u16())
+    for i in 0..m_len { hs.workers[widx].ipc_tx.data.push(hs.clients[cidx].wait_method[i]) }
+    for i in 0..u_len { hs.workers[widx].ipc_tx.data.push(hs.clients[cidx].wait_target[i]) }
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, cpu_ms)
+    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, wall_ms)
+
+    let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
+    hs.clients[cidx].in_flight_worker = widx.to_i32()
+    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
+    hs.clients[cidx].in_flight_stream = sid
+    hs.clients[cidx].in_flight_is_head = is_head
+    hs.clients[cidx].in_flight_ka = keep_alive
+    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
+    hs.clients[cidx].res_head_seen = false
+    hs.clients[cidx].res_status = 200
+    hs.clients[cidx].res_ct_buf.clear()
+    if hs.clients[cidx].res_body.len() <= 65536 {
+        hs.clients[cidx].res_body.clear()
+    } else {
+        hs.clients[cidx].res_body = Vec.new()
+    }
+    hs.clients[cidx].req_body_pending = Vec.new()
+    hs.clients[cidx].req_body_off = 0
+    hs.workers[widx].active_client = cidx.to_i32()
+    hs.workers[widx].active_client_gen = hs.clients[cidx].gen
+    hs.workers[widx].active_stream = sid
+
+    if body_len > 0 {
+        let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
+            hs.workers[widx].handle.initial_window_bytes
+        } else {
+            IPC_DEFAULT_WINDOW_BYTES
+        }
+        hs.clients[cidx].req_send_window = init_win.to_i64()
+        let pending: Vec<u8> = Vec.with_capacity(body_len)
+        for i in 0..body_len { pending.push(hs.clients[cidx].wait_body[i]) }
+        hs.clients[cidx].req_body_pending = move pending
+        hs.clients[cidx].req_body_done = false
+        hs_clear_client_waiter(mut hs, cidx)
+        if !hs_pump_req_body(mut hs, cidx, widx) {
+            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+            return
+        }
+    } else {
+        hs.clients[cidx].req_send_window = 0
+        hs.clients[cidx].req_body_done = true
+        hs_clear_client_waiter(mut hs, cidx)
+    }
+
+    hs_mark_worker_dirty(mut hs, widx)
+    hs_sync_client_ev(mut hs, cidx)
+}
+
+priv fn hs_enqueue_waiter(
+    mut hs: HostServer,
+    cidx: u64,
+    tenant_idx: u64,
+    method: [u8],
+    target: [u8],
+    body: [u8],
+    is_head: bool,
+    keep_alive: bool,
+    now_ns: u64,
+) -> bool needs { JamRuntimeApi } {
+    if tenant_idx >= hs.tenant_waiters.len() { return false }
+    if !pool_sm_enqueue_waiter(mut hs.pool, tenant_idx.to_u32()) { return false }
+    let wall_ms = if tenant_idx < hs.cfg.workers.len() { hs.cfg.workers[tenant_idx].max_wall_ms } else { HTTP_DEFAULT_WALL_MS }
+    let wait_ms = if wall_ms < HTTP_WAITER_MAX_TIMEOUT_MS { wall_ms } else { HTTP_WAITER_MAX_TIMEOUT_MS }
+    hs.clients[cidx].wait_method.clear()
+    for i in 0..method.len() { hs.clients[cidx].wait_method.push(method[i]) }
+    hs.clients[cidx].wait_target.clear()
+    for i in 0..target.len() { hs.clients[cidx].wait_target.push(target[i]) }
+    hs.clients[cidx].wait_body.clear()
+    for i in 0..body.len() { hs.clients[cidx].wait_body.push(body[i]) }
+    hs.clients[cidx].waiting_tenant = tenant_idx.to_i32()
+    hs.clients[cidx].wait_deadline_ns = now_ns + wait_ms.to_u64() * 1000000u64
+    hs.clients[cidx].wait_is_head = is_head
+    hs.clients[cidx].wait_keep_alive = keep_alive
+    hs.tenant_waiters[tenant_idx].push_back(conn_token_pack(TOKEN_KIND_CLIENT, hs.clients[cidx].gen, cidx.to_u32()))
+    true
+}
+
+priv fn hs_drain_waiters(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
+    if hs.pool.total_waiters == 0u32 { return }
+    for tid in 0..hs.tenant_waiters.len() {
+        while !hs.tenant_waiters[tid].is_empty() {
+            let tok = hs.tenant_waiters[tid].front() ?? { break }
+            let ci = conn_token_slot(tok).to_u64()
+            let cg = conn_token_gen(tok)
+            if ci >= hs.clients.len() || !hs.clients[ci].active || hs.clients[ci].gen != cg || hs.clients[ci].waiting_tenant != tid.to_i32() {
+                let _ = hs.tenant_waiters[tid].pop_front()
+                continue
+            }
+            if now_ns >= hs.clients[ci].wait_deadline_ns {
+                let _ = hs.tenant_waiters[tid].pop_front()
+                let is_h = hs.clients[ci].wait_is_head
+                let ka = hs.clients[ci].wait_keep_alive
+                hs_clear_client_waiter(mut hs, ci)
+                hs_reply_busy_or_err(mut hs, ci, 503, is_h, ka, now_ns)
+                continue
+            }
+            let (wopt, err_status) = hs_acquire_worker(mut hs, tid, now_ns)
+            match wopt {
+                .Some(widx) => {
+                    let _ = hs.tenant_waiters[tid].pop_front()
+                    hs_bind_and_send_waiter(mut hs, ci, widx, now_ns)
+                },
+                .None => {
+                    if err_status == 502 {
+                        let _ = hs.tenant_waiters[tid].pop_front()
+                        let is_h = hs.clients[ci].wait_is_head
+                        let ka = hs.clients[ci].wait_keep_alive
+                        hs_clear_client_waiter(mut hs, ci)
+                        hs_reply_busy_or_err(mut hs, ci, 502, is_h, ka, now_ns)
+                        continue
+                    }
+                    // Still busy; leave FIFO head in queue.
+                    break
+                },
+            }
+        }
+    }
+    hs_flush_dirty_workers(mut hs, now_ns)
 }
 
 priv fn hs_dispatch_request_spans(
@@ -1630,111 +2090,70 @@ priv fn hs_dispatch_request_spans(
         return
     }
 
-    let (wopt, err_status) = hs_acquire_worker(mut hs, tenant_idx, now_ns)
+    // If this tenant already has waiters queued, preserve FIFO fairness by queueing directly.
+    let (wopt, err_status): (Option<u64>, i32) = if pool_sm_has_waiters(hs.pool, tenant_idx.to_u32()) {
+        (.None, 503i32)
+    } else {
+        hs_acquire_worker(mut hs, tenant_idx, now_ns)
+    }
     let widx = wopt ?? {
-        let msg = if err_status == 503 { "Service Unavailable" } else { "Bad Gateway" }
-        let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
-        let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
-        let em: [u8] = msg
-        let ct_def: [u8] = "text/plain; charset=utf-8"
-        let stay = hs_send_wire_response_raw(
-            mut hs, cidx, is_head, err_status, ct_def, em, sp.keep_alive, false, now_ns,
-        )
-        if !stay {
-            hs_close_client(mut hs, cidx, now_ns)
-            return
+        if err_status == 503 {
+            if strip_prefix_len == 0 {
+                if hs_enqueue_waiter(
+                    mut hs, cidx, tenant_idx,
+                    buf[sp.method_start..sp.method_end], buf[sp.target_start..sp.target_end], buf[sp.body_start..sp.body_end],
+                    is_head, sp.keep_alive, now_ns,
+                ) {
+                    return
+                }
+            } else {
+                let target_buf: Vec<u8> = Vec.with_capacity(u_len)
+                if need_leading_slash { target_buf.push(0x2Fu8) }
+                if sp.target_start + strip_prefix_len < q_abs {
+                    for i in (sp.target_start + strip_prefix_len)..q_abs { target_buf.push(buf[i]) }
+                }
+                for i in q_abs..sp.target_end { target_buf.push(buf[i]) }
+                if hs_enqueue_waiter(
+                    mut hs, cidx, tenant_idx,
+                    buf[sp.method_start..sp.method_end], target_buf, buf[sp.body_start..sp.body_end],
+                    is_head, sp.keep_alive, now_ns,
+                ) {
+                    return
+                }
+            }
         }
-        if hs.clients[cidx].active && !hs.clients[cidx].rx_spill.is_empty() && hs.clients[cidx].tx_spill.is_empty() {
-            let spill_copy = hs.clients[cidx].rx_spill.clone()
-            hs_try_handle_client_buf(mut hs, cidx, spill_copy, true, now_ns)
-        }
+        hs_reply_busy_or_err(mut hs, cidx, err_status, is_head, sp.keep_alive, now_ns)
         return
     }
 
-    let seq = hs.workers[widx].next_stream_id
-    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
-    let sid = if cidx < 65535 {
-        (seq << 16) | (cidx.to_u32() + 1u32)
-    } else {
-        seq << 16
-    }
-    let cpu_ms = hs.workers[widx].max_cpu_ms
-    let wall_ms = hs.workers[widx].max_wall_ms
-    let head_plen = 4 + m_len + u_len + 8
-    let frame_bytes = IPC_HEADER_SIZE + head_plen
-    let queued = iq_len(hs.workers[widx].ipc_tx)
-    if queued > HTTP_MAX_IPC_TX_BYTES || frame_bytes > HTTP_MAX_IPC_TX_BYTES - queued {
-        hs_stop_worker_slot(mut hs, widx, true, now_ns)
-        hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
-        return
-    }
-    let flags: u16 = (if body_len == 0 { REQ_FLAG_NO_BODY } else { 0u16 })
-        | REQ_FLAG_HAS_TIMEOUT
-        | REQ_FLAG_HAS_WALL_TIMEOUT
-    iq_maybe_compact(mut hs.workers[widx].ipc_tx)
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, sid)
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, OP_REQ_HEAD)
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, flags)
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, head_plen.to_u32())
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, m_len.to_u16())
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, u_len.to_u16())
-    for i in sp.method_start..sp.method_end { hs.workers[widx].ipc_tx.data.push(buf[i]) }
     if strip_prefix_len == 0 {
-        for i in sp.target_start..sp.target_end { hs.workers[widx].ipc_tx.data.push(buf[i]) }
+        hs_bind_and_send_request(
+            mut hs, cidx, widx,
+            buf[sp.method_start..sp.method_end],
+            buf[sp.target_start..sp.target_end],
+            buf[sp.body_start..sp.body_end],
+            is_head, sp.keep_alive, now_ns,
+        )
     } else {
-        if need_leading_slash { hs.workers[widx].ipc_tx.data.push(0x2Fu8) }
+        let target_buf: Vec<u8> = Vec.with_capacity(u_len)
+        if need_leading_slash { target_buf.push(0x2Fu8) }
         if sp.target_start + strip_prefix_len < q_abs {
-            for i in (sp.target_start + strip_prefix_len)..q_abs { hs.workers[widx].ipc_tx.data.push(buf[i]) }
+            for i in (sp.target_start + strip_prefix_len)..q_abs { target_buf.push(buf[i]) }
         }
-        for i in q_abs..sp.target_end { hs.workers[widx].ipc_tx.data.push(buf[i]) }
+        for i in q_abs..sp.target_end { target_buf.push(buf[i]) }
+        hs_bind_and_send_request(
+            mut hs, cidx, widx,
+            buf[sp.method_start..sp.method_end],
+            target_buf,
+            buf[sp.body_start..sp.body_end],
+            is_head, sp.keep_alive, now_ns,
+        )
     }
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, cpu_ms)
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, wall_ms)
-
-    let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
-    hs.clients[cidx].in_flight_worker = widx.to_i32()
-    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
-    hs.clients[cidx].in_flight_stream = sid
-    hs.clients[cidx].in_flight_is_head = is_head
-    hs.clients[cidx].in_flight_ka = sp.keep_alive
-    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
-    hs.clients[cidx].res_head_seen = false
-    hs.clients[cidx].res_status = 200
-    hs.clients[cidx].res_ct_buf.clear()
-    if hs.clients[cidx].res_body.len() <= 65536 {
-        hs.clients[cidx].res_body.clear()
-    } else {
-        hs.clients[cidx].res_body = Vec.new()
-    }
-    hs.clients[cidx].req_body_pending = Vec.new()
-    hs.clients[cidx].req_body_off = 0
-
-    if body_len > 0 {
-        let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
-            hs.workers[widx].handle.initial_window_bytes
-        } else {
-            IPC_DEFAULT_WINDOW_BYTES
-        }
-        hs.clients[cidx].req_send_window = init_win.to_i64()
-        let pending: Vec<u8> = Vec.with_capacity(body_len)
-        for i in sp.body_start..sp.body_end { pending.push(buf[i]) }
-        hs.clients[cidx].req_body_pending = move pending
-        hs.clients[cidx].req_body_done = false
-        if !hs_pump_req_body(mut hs, cidx, widx) {
-            hs_stop_worker_slot(mut hs, widx, true, now_ns)
-            return
-        }
-    } else {
-        hs.clients[cidx].req_send_window = 0
-        hs.clients[cidx].req_body_done = true
-    }
-
-    let _ = hs.dirty_worker_tx.set(widx)
-    hs_sync_client_ev(mut hs, cidx)
 }
 
 priv fn hs_try_handle_client_buf(mut hs: HostServer, cidx: u64, buf: [u8], from_spill: bool, now_ns: u64) needs { JamRuntimeApi } {
     if hs.clients[cidx].in_flight_stream != 0
+        || hs.clients[cidx].waiting_tenant >= 0
         || !hs.clients[cidx].tx_spill.is_empty()
         || hs.clients[cidx].close_after_tx
     {
@@ -1781,28 +2200,20 @@ priv fn hs_try_handle_client_buf(mut hs: HostServer, cidx: u64, buf: [u8], from_
 }
 
 priv fn hs_find_client_by_stream(hs: HostServer, widx: u64, wgen: u32, sid: u32) -> Option<u64> {
-    if sid == 0 { return .None }
-    let wi = widx.to_i32()
-    let low = sid & 0xFFFFu32
-    if low > 0 {
-        let ci = (low - 1u32).to_u64()
-        if ci < hs.clients.len()
-            && hs.clients[ci].active
-            && hs.clients[ci].in_flight_worker == wi
-            && hs.clients[ci].in_flight_worker_gen == wgen
-            && hs.clients[ci].in_flight_stream == sid
-        {
-            return .Some(ci)
-        }
+    if sid == 0 || widx >= hs.workers.len() || hs.workers[widx].gen != wgen || hs.workers[widx].active_stream != sid {
+        return .None
     }
-    for i in 0..hs.clients.len() {
-        if hs.clients[i].active
-            && hs.clients[i].in_flight_worker == wi
-            && hs.clients[i].in_flight_worker_gen == wgen
-            && hs.clients[i].in_flight_stream == sid
-        {
-            return .Some(i)
-        }
+    let ac = hs.workers[widx].active_client
+    if ac < 0 { return .None }
+    let ci = ac.to_u64()
+    if ci < hs.clients.len()
+        && hs.clients[ci].active
+        && hs.clients[ci].gen == hs.workers[widx].active_client_gen
+        && hs.clients[ci].in_flight_worker == widx.to_i32()
+        && hs.clients[ci].in_flight_worker_gen == wgen
+        && hs.clients[ci].in_flight_stream == sid
+    {
+        return .Some(ci)
     }
     .None
 }
@@ -1834,7 +2245,8 @@ priv fn hs_complete_stream_direct(mut hs: HostServer, cidx: u64, body: [u8], now
                 for i in off..total { spill.push(hs.tx_cork[i]) }
                 hs.clients[cidx].tx_spill = move spill
                 hs.clients[cidx].tx_off = 0
-                hs_release_client_worker_slot(mut hs, cidx, now_ns)
+                hs_clear_client_waiter(mut hs, cidx)
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
                 let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
                 hs.served += 1
                 hs_sync_client_ev(mut hs, cidx)
@@ -1843,7 +2255,8 @@ priv fn hs_complete_stream_direct(mut hs: HostServer, cidx: u64, body: [u8], now
             stay = false
             break
         }
-        hs_release_client_worker_slot(mut hs, cidx, now_ns)
+        hs_clear_client_waiter(mut hs, cidx)
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
         let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
         hs.served += 1
         if stay {
@@ -1861,7 +2274,8 @@ priv fn hs_complete_stream_direct(mut hs: HostServer, cidx: u64, body: [u8], now
             mut buf, is_head, status, hs.clients[cidx].res_ct_buf, true, body, hs.cached_date_hdr, ka,
         )
         for i in 0..buf.len() { hs.clients[cidx].tx_spill.push(buf[i]) }
-        hs_release_client_worker_slot(mut hs, cidx, now_ns)
+        hs_clear_client_waiter(mut hs, cidx)
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
         let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
         hs.served += 1
         stay = hs_flush_client_tx(mut hs, cidx, now_ns)
@@ -1903,6 +2317,10 @@ priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> 
                 return false
             }
             hs.workers[widx].phase = next
+            if hs.workers[widx].spare_handoff_fd >= 0 {
+                JamRuntimeApi.fd_close(hs.workers[widx].spare_handoff_fd)
+                hs.workers[widx].spare_handoff_fd = -1
+            }
             hs.workers[widx].ipc_rx.off += IPC_HEADER_SIZE
             continue
         }
@@ -2023,7 +2441,8 @@ priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> 
                         stay = false
                         break
                     }
-                    hs_release_client_worker_slot(mut hs, cidx, now_ns)
+                    hs_clear_client_waiter(mut hs, cidx)
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
                     let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
                     hs.served += 1
                     if spilled {
@@ -2121,6 +2540,7 @@ priv fn hs_coarse_sweep(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi }
         }
         // Reap idle keep-alive clients AND stalled slow-reader `tx_spill`/`close_after_tx` connections.
         if hs.clients[ci].in_flight_stream == 0
+            && hs.clients[ci].waiting_tenant < 0
             && now_ns > hs.clients[ci].last_activity_ns
             && (now_ns - hs.clients[ci].last_activity_ns) >= HTTP_CLIENT_IDLE_TIMEOUT_NS
         {
@@ -2198,6 +2618,9 @@ priv fn hs_sample_memory(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi 
 }
 
 priv fn hs_apply_pressure(mut hs: HostServer, signal: PoolPressure, now_ns: u64) needs { JamRuntimeApi } {
+    if signal == .Tight {
+        hs_drop_spare(mut hs)
+    }
     hs.pool.admission_ceiling = pool_next_ceiling(
         hs.pool.max_workers, hs.pool.admission_ceiling, hs.pool.total_live, signal,
     )
@@ -2218,11 +2641,14 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
     }
     hs_sync_listener_ev(mut hs)
 
-    // Wake during quiet periods too, before the next burst starts.
+    // Wake during quiet periods too, before the next burst starts or a waiter expires.
     let interval = hs.memory.interval_ms
     let wait_ms = if interval > 0 && (timeout_ms < 0 || timeout_ms > interval) {
         interval
     } else { timeout_ms }
+    if hs.pool.total_waiters > 0u32 && (wait_ms < 0 || wait_ms > 25) {
+        wait_ms = 25
+    }
     let ready = JamRuntimeApi.ev_wait(hs.ev_fd, mut tokens, mut events, wait_ms)
     if ready == -2 {
         return true
@@ -2400,7 +2826,8 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
                                             stay = false
                                             break
                                         }
-                                        hs_release_client_worker_slot(mut hs, cidx, now_ns)
+                                        hs_clear_client_waiter(mut hs, cidx)
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
                                         let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
                                         hs.served += 1
                                         if spilled {
@@ -2472,6 +2899,7 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
         }
     }
 
+    hs_drain_waiters(mut hs, now_ns)
     hs_flush_dirty_workers(mut hs, now_ns)
 
     // Second pass: listener accepts & client socket events.
@@ -2511,6 +2939,7 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
         }
         if stay && hs.clients[cidx].active && (ev & (JAM_EV_READ | JAM_EV_HUP)) != 0u32 {
             if hs.clients[cidx].in_flight_stream != 0
+                || hs.clients[cidx].waiting_tenant >= 0
                 || !hs.clients[cidx].tx_spill.is_empty()
                 || hs.clients[cidx].close_after_tx
             {
@@ -2548,6 +2977,7 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
         }
     }
 
+    hs_drain_waiters(mut hs, now_ns)
     hs_flush_dirty_workers(mut hs, now_ns)
 
     if now_ns >= hs.last_sweep_ns && (now_ns - hs.last_sweep_ns) >= HTTP_SWEEP_INTERVAL_NS {
@@ -2559,6 +2989,8 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
 
     if !hs.launch_writable && !hs.launch_queue.is_empty() {
         hs_launch_next(mut hs, now_ns)
+    } else if hs.use_pool && hs.launch_queue.is_empty() && hs.fork_token == 0 {
+        hs_maybe_launch_spare(mut hs)
     }
     !hs.fatal_err && (hs.use_pool || !hs.single_worker_dead)
 }
@@ -2603,6 +3035,7 @@ priv fn hs_new_common(
     let tx_cork: Vec<u8> = Vec.with_capacity(HTTP_CORK_CAP)
 
     let policies: Vec<PoolTenantPolicy> = Vec.with_capacity(cfg.workers.len())
+    let tenant_waiters: Vec<std.VecDeque<u64>> = Vec.with_capacity(cfg.workers.len())
     for i in 0..cfg.workers.len() {
         let wc = cfg.workers[i]
         let idle_ns: u64 = if wc.idle_timeout_ms > 18446744073709u64 {
@@ -2612,11 +3045,12 @@ priv fn hs_new_common(
         }
         policies.push(PoolTenantPolicy {
             max_workers_per_tenant: wc.max_workers_per_tenant,
-            max_concurrent_requests: wc.max_concurrent_requests,
             idle_timeout_ns: idle_ns,
         })
+        tenant_waiters.push(std.VecDeque.new())
     }
-    let pool = pool_sm_new(cfg.max_workers, policies)
+    let max_waiters = if cfg.max_connections > 4096u32 { 4096u32 } else { cfg.max_connections }
+    let pool = pool_sm_new_ex(cfg.max_workers, policies, max_waiters)
     let workers: Vec<HostWorkerSlot> = Vec.with_capacity(cfg.max_workers.to_u64())
     for _ in 0..cfg.max_workers {
         workers.push(worker_slot_empty())
@@ -2637,9 +3071,12 @@ priv fn hs_new_common(
         pid_bytes: Vec.with_capacity(4),
         launch_failed: false,
         launch_writable: false,
+        spare_ctrl_fd: -1,
+        spare_pid: -1,
         pool: move pool,
         memory: hs_memory_new(use_pool, ev_fd),
         workers: move workers,
+        tenant_waiters: move tenant_waiters,
         clients: Vec.new(),
         free_clients: Vec.new(),
         active_client_count: 0,
@@ -2659,6 +3096,7 @@ priv fn hs_new_common(
 
 priv fn hs_shutdown(mut hs: HostServer) needs { JamRuntimeApi } {
     let now = JamRuntimeApi.now_ns()
+    hs_drop_spare(mut hs)
     for ci in 0..hs.clients.len() {
         if hs.clients[ci].active {
             hs_close_client(mut hs, ci, now)
@@ -2758,6 +3196,316 @@ pub fn http_serve_config(
     http_serve_config_ex(zygote, cfg, artifacts, max_requests, mut dummy, -1)
 }
 
+/// Pure planner selecting how many parallel `SO_REUSEPORT` HTTP reactor shards to run.
+/// Requires kernel load-balancing `SO_REUSEPORT` (Linux) and at least 2 workers per shard
+/// so each shard can absorb uneven connection hashing without spurious 503s.
+pub fn plan_reactor_shards(cfg: JamConfig, avail_cpus: u64, supports_reuseport_lb: bool) -> u32 {
+    if !supports_reuseport_lb || avail_cpus <= 1 || cfg.max_workers <= 1 || cfg.workers.is_empty() {
+        return 1u32
+    }
+    let min_tenant_cap = cfg.max_workers
+    for i in 0..cfg.workers.len() {
+        let raw = cfg.workers[i].max_workers_per_tenant
+        let eff = if raw == 0 || raw > cfg.max_workers { cfg.max_workers } else { raw }
+        if eff < min_tenant_cap {
+            min_tenant_cap = eff
+        }
+    }
+    let by_cpu = (avail_cpus / 2).to_u32()
+    let worker_denom = cfg.workers.len().to_u32() * 2u32
+    if worker_denom == 0 { return 1u32 }
+    let by_workers = cfg.max_workers / worker_denom
+    let by_tenant = min_tenant_cap / 2u32
+    let by_conns = if cfg.max_connections >= 2 { cfg.max_connections } else { 1u32 }
+
+    let n = by_cpu
+    if by_workers < n { n = by_workers }
+    if by_tenant < n { n = by_tenant }
+    if by_conns < n { n = by_conns }
+    if n > 16u32 { n = 16u32 }
+    if n < 2u32 { 1u32 } else { n }
+}
+
+priv fn partition_u32(total: u32, shard_idx: u32, shard_count: u32) -> u32 {
+    let base = total / shard_count
+    let rem = total % shard_count
+    base + (if shard_idx < rem { 1u32 } else { 0u32 })
+}
+
+/// Partition global worker/connection/per-tenant caps evenly across `shard_count` reactors.
+pub fn partition_config_for_shard(cfg: JamConfig, shard_idx: u32, shard_count: u32) -> JamConfig {
+    let out = cfg.clone()
+    if shard_count <= 1u32 {
+        return move out
+    }
+    let mw = partition_u32(cfg.max_workers, shard_idx, shard_count)
+    out.max_workers = if mw == 0u32 { 1u32 } else { mw }
+    let mc = partition_u32(cfg.max_connections, shard_idx, shard_count)
+    out.max_connections = if mc == 0u32 { 1u32 } else { mc }
+    if cfg.max_workers_per_tenant > 0u32 {
+        let eff = if cfg.max_workers_per_tenant > cfg.max_workers {
+            cfg.max_workers
+        } else {
+            cfg.max_workers_per_tenant
+        }
+        let part = partition_u32(eff, shard_idx, shard_count)
+        out.max_workers_per_tenant = if part == 0u32 {
+            1u32
+        } else if part > out.max_workers {
+            out.max_workers
+        } else {
+            part
+        }
+    }
+    for i in 0..out.workers.len() {
+        let raw = cfg.workers[i].max_workers_per_tenant
+        if raw > 0u32 {
+            let eff = if raw > cfg.max_workers { cfg.max_workers } else { raw }
+            let part = partition_u32(eff, shard_idx, shard_count)
+            out.workers[i].max_workers_per_tenant = if part == 0u32 {
+                1u32
+            } else if part > out.max_workers {
+                out.max_workers
+            } else {
+                part
+            }
+        }
+    }
+    move out
+}
+
+/// Bind `shard_count` TCP listening sockets on `cfg.host:port` (with `SO_REUSEPORT` when > 1).
+/// Falls back cleanly to a single listener if secondary binds fail.
+pub fn hs_bind_listeners(
+    cfg: JamConfig,
+    shard_count: u32,
+    bind_port_override: i32,
+    mut out_port: [u16],
+) -> Vec<i32> needs { JamRuntimeApi } {
+    let fds: Vec<i32> = Vec.with_capacity(if shard_count == 0u32 { 1 } else { shard_count.to_u64() })
+    let bind_port: u16 = if bind_port_override >= 0 { bind_port_override.to_u16() } else { cfg.port }
+    let want_reuse: i32 = if shard_count > 1u32 { 1 } else { 0 }
+    let hb: [u8] = cfg.host
+    let srv0 = JamRuntimeApi.tcp_listen_host(hb, bind_port, want_reuse)
+    if srv0 < 0 {
+        return move fds
+    }
+    let actual_port = JamRuntimeApi.tcp_local_port(srv0)
+    if out_port.len() > 0 && actual_port > 0 {
+        out_port[0] = actual_port.to_u16()
+    }
+    fds.push(srv0)
+    if shard_count <= 1u32 || actual_port <= 0 {
+        return move fds
+    }
+    for _ in 1..shard_count {
+        let fd = JamRuntimeApi.tcp_listen_host(hb, actual_port.to_u16(), 1)
+        if fd < 0 {
+            for j in 1..fds.len() {
+                JamRuntimeApi.fd_close(fds[j])
+            }
+            let single: Vec<i32> = Vec.with_capacity(1)
+            single.push(srv0)
+            return move single
+        }
+        fds.push(fd)
+    }
+    move fds
+}
+
+priv fn hs_launcher_proxy_loop(zygote: ZygoteHandle, proxy_fds: [i32]) needs { JamRuntimeApi } {
+    let active: Vec<i32> = Vec.with_capacity(proxy_fds.len())
+    for i in 0..proxy_fds.len() { active.push(proxy_fds[i]) }
+    let alive_count = active.len()
+    let pfds: Vec<i32> = Vec.with_capacity(active.len())
+    let pevents: Vec<i16> = Vec.with_capacity(active.len())
+    let prevents: Vec<i16> = Vec.with_capacity(active.len())
+    let pidx_map: Vec<u64> = Vec.with_capacity(active.len())
+
+    while alive_count > 0 {
+        pfds.clear()
+        pevents.clear()
+        prevents.clear()
+        pidx_map.clear()
+        for i in 0..active.len() {
+            if active[i] >= 0 {
+                pfds.push(active[i])
+                pevents.push(IPC_POLLIN)
+                prevents.push(0i16)
+                pidx_map.push(i)
+            }
+        }
+        if pfds.is_empty() { break }
+        let ready = JamRuntimeApi.poll(pfds, pevents, mut prevents, 500)
+        if ready == -2 || ready == 0 {
+            continue
+        }
+        if ready < 0 {
+            break
+        }
+        for j in 0..pfds.len() {
+            let rev = prevents[j]
+            if rev == 0i16 { continue }
+            let slot = pidx_map[j]
+            let pfd = active[slot]
+            if (rev & (IPC_POLLIN | 16i16)) != 0i16 {
+                let rfds: [i32; 2] = [-1, -1]
+                let meta: [u8; 8] = [0u8; 8]
+                if JamRuntimeApi.recv_fd2(pfd, mut rfds, mut meta) != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                    continue
+                }
+                let src = JamRuntimeApi.send_fd2(zygote.ctrl_fd, rfds[0], rfds[1], meta)
+                if rfds[0] >= 0 { JamRuntimeApi.fd_close(rfds[0]) }
+                if rfds[1] >= 0 { JamRuntimeApi.fd_close(rfds[1]) }
+                if src != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                    continue
+                }
+                let deadline = JamRuntimeApi.now_ns() + 10000000000u64
+                let (rrc, pid_bytes) = ipc_read_exact_until(zygote.ctrl_fd, 4, deadline)
+                if rrc != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                    continue
+                }
+                if ipc_write_all_until(pfd, pid_bytes, deadline) != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                }
+            } else if (rev & (8i16 | 32i16)) != 0i16 {
+                JamRuntimeApi.fd_close(pfd)
+                active[slot] = -1
+                alive_count -= 1
+            }
+        }
+    }
+    for i in 0..active.len() {
+        if active[i] >= 0 {
+            JamRuntimeApi.fd_close(active[i])
+            active[i] = -1
+        }
+    }
+}
+
+priv fn hs_run_shard_loop(
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    srv_fd: i32,
+    max_requests: u32,
+    total_served: std.sync.Atomic<u32>,
+    any_err: std.sync.Atomic<u32>,
+) needs { JamRuntimeApi } {
+    let (ropt, _) = router_compile(cfg.workers)
+    let router = ropt ?? {
+        JamRuntimeApi.fd_close(srv_fd)
+        JamRuntimeApi.fd_close(zygote.ctrl_fd)
+        any_err.store(1u32, .Relaxed)
+        return
+    }
+    let hs = hs_new_common(srv_fd, true, zygote, cfg, router, artifacts, 0u32) ?? {
+        JamRuntimeApi.fd_close(srv_fd)
+        JamRuntimeApi.fd_close(zygote.ctrl_fd)
+        any_err.store(1u32, .Relaxed)
+        return
+    }
+    let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    for _ in 0..HTTP_EV_BATCH_CAP {
+        tokens.push(0u64)
+        events.push(0u32)
+    }
+
+    if max_requests == 0u32 {
+        while hs_step(mut hs, mut tokens, mut events, 1000) {}
+    } else {
+        while total_served.load(.Relaxed) < max_requests || hs_has_pending_tx(hs) {
+            let prev = hs.served
+            let ok = hs_step(mut hs, mut tokens, mut events, 25)
+            let delta = hs.served - prev
+            if delta > 0u32 {
+                let _ = total_served.fetch_add(delta, .Relaxed)
+            }
+            if !ok { break }
+        }
+    }
+    let failed = hs.fatal_err
+    hs_shutdown(mut hs)
+    JamRuntimeApi.fd_close(zygote.ctrl_fd)
+    if failed {
+        any_err.store(1u32, .Relaxed)
+    }
+}
+
+/// Serve a validated multi-tenant `JamConfig` across `srv_fds.len()` parallel `SO_REUSEPORT`
+/// HTTP/1.1 `epoll` reactor threads sharing one `jam-zygote` process via a launcher proxy thread.
+pub fn http_serve_config_sharded(
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    srv_fds: Vec<i32>,
+    zygote: ZygoteHandle,
+    max_requests: u32,
+) -> i32 needs { JamRuntimeApi, std.tasks.Tasks } {
+    if zygote.is_null() || srv_fds.is_empty() || artifacts.len() != cfg.workers.len() {
+        for i in 0..srv_fds.len() { JamRuntimeApi.fd_close(srv_fds[i]) }
+        return -1
+    }
+    let n = srv_fds.len()
+    if n == 1 {
+        return http_serve_config_on_listener(zygote, cfg, artifacts, srv_fds[0], max_requests)
+    }
+
+    let shard_ctrl_fds: Vec<i32> = Vec.with_capacity(n)
+    let proxy_ctrl_fds: Vec<i32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let pair: [i32; 2] = [-1, -1]
+        if JamRuntimeApi.socketpair(mut pair) != 0 {
+            for j in 0..shard_ctrl_fds.len() {
+                JamRuntimeApi.fd_close(shard_ctrl_fds[j])
+                JamRuntimeApi.fd_close(proxy_ctrl_fds[j])
+            }
+            for j in 0..n { JamRuntimeApi.fd_close(srv_fds[j]) }
+            return -1
+        }
+        shard_ctrl_fds.push(pair[0])
+        proxy_ctrl_fds.push(pair[1])
+    }
+
+    let total_served = std.sync.Atomic.new(0u32)
+    let any_err = std.sync.Atomic.new(0u32)
+    let shard_indices: Vec<u64> = Vec.with_capacity(n - 1)
+    for s in 1..n { shard_indices.push(s) }
+
+    scope {
+        let proxy_task = fork { hs_launcher_proxy_loop(zygote, proxy_ctrl_fds) }
+        let rest_task = fork {
+            let _ = std.tasks.for_n_bounded<u8>(n - 1, n - 1) { idx =>
+                let s = shard_indices[idx]
+                let scfg = partition_config_for_shard(cfg, s.to_u32(), n.to_u32())
+                let sarts = artifacts.clone()
+                let sz = ZygoteHandle { ctrl_fd: shard_ctrl_fds[s], pid: zygote.pid }
+                hs_run_shard_loop(sz, scfg, sarts, srv_fds[s], max_requests, total_served, any_err)
+                0u8
+            }
+        }
+        let shard0_cfg = partition_config_for_shard(cfg, 0u32, n.to_u32())
+        let shard0_arts = artifacts.clone()
+        let shard0_z = ZygoteHandle { ctrl_fd: shard_ctrl_fds[0], pid: zygote.pid }
+        hs_run_shard_loop(shard0_z, shard0_cfg, shard0_arts, srv_fds[0], max_requests, total_served, any_err)
+        let _ = std.tasks.Task.join_ok(move rest_task)
+        let _ = std.tasks.Task.join_ok(move proxy_task)
+    }
+
+    if any_err.load(.Relaxed) != 0u32 { -1 } else { 0 }
+}
+
 /// Backward-compatible single pre-warmed worker HTTP/1.1 proxy running on the `kqueue`/`epoll` engine.
 pub fn http_serve_worker(
     mut worker: WorkerHandle,
@@ -2775,8 +3523,7 @@ pub fn http_serve_worker(
     cfg.port = port
     cfg.max_workers = 1
     cfg.max_workers_per_tenant = 1
-    cfg.max_concurrent_requests = 64
-    cfg.max_connections = HTTP_MAX_CLIENTS.to_u32()
+    cfg.max_connections = CFG_DEFAULT_MAX_CONNECTIONS
     let router = HostRouter { routes: Vec.new(), has_default: true, default_worker_idx: 0 }
     let empty_arts: Vec<Vec<u8>> = Vec.new()
     let no_z = ZygoteHandle { ctrl_fd: -1, pid: -1 }
@@ -2798,6 +3545,10 @@ pub fn http_serve_worker(
         ipc_rx: iq_with_capacity(8192),
         ipc_tx: iq_with_capacity(8192),
         next_stream_id: 1u32,
+        active_client: -1,
+        active_client_gen: 0,
+        active_stream: 0,
+        spare_handoff_fd: -1,
         max_cpu_ms: HTTP_DEFAULT_CPU_MS,
         max_wall_ms: HTTP_DEFAULT_WALL_MS,
         max_response_bytes: IPC_MAX_BODY_BYTES,

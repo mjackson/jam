@@ -22,7 +22,9 @@
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #elif defined(__linux__)
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/syscall.h>
@@ -502,6 +504,34 @@ int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len) {
     return 0;
 }
 
+int32_t jam_os_supports_reuseport_lb(void) {
+#if defined(__linux__) && defined(SO_REUSEPORT)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t jam_os_recv_fd2(
+    int32_t sock_fd,
+    int32_t *out_fds,
+    size_t out_fds_cap,
+    uint8_t *out_data,
+    size_t out_data_cap
+) {
+    if (!out_fds || out_fds_cap < 2u || !out_data || out_data_cap == 0u) {
+        return -1;
+    }
+    int fd1 = -1;
+    int fd2 = -1;
+    if (jam_os_recv_fds((int)sock_fd, &fd1, &fd2, out_data, out_data_cap) != 0) {
+        return -1;
+    }
+    out_fds[0] = (int32_t)fd1;
+    out_fds[1] = (int32_t)fd2;
+    return 0;
+}
+
 int32_t jam_os_send_fd2(
     int32_t sock_fd,
     int32_t fd1,
@@ -894,6 +924,132 @@ void jam_os_unlink(const uint8_t *path, size_t path_len) {
     if (copy_cpath(path, path_len, cstr) == 0) {
         unlink(cstr);
     }
+}
+
+uint64_t jam_os_raise_nofile(uint64_t target) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        return 0u;
+    }
+    uint64_t cur = (uint64_t)rl.rlim_cur;
+    uint64_t max_lim = (rl.rlim_max == RLIM_INFINITY) ? UINT64_MAX : (uint64_t)rl.rlim_max;
+    uint64_t want = target;
+#if defined(__APPLE__)
+    if (rl.rlim_max == RLIM_INFINITY && want > 10240u) {
+        want = 10240u;
+    }
+#endif
+    if (want > max_lim) {
+        want = max_lim;
+    }
+    if (want > cur) {
+        rl.rlim_cur = (rlim_t)want;
+        if (setrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            return want;
+        }
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            return (uint64_t)rl.rlim_cur;
+        }
+    }
+    return cur;
+}
+
+int32_t jam_os_prewarm_fdtable(uint32_t target_fd) {
+#if defined(__linux__)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur < 8u) {
+        return -1;
+    }
+    uint64_t cap = (uint64_t)rl.rlim_cur - 1u;
+    if (cap > 65535u) {
+        cap = 65535u;
+    }
+    uint64_t clamped = (uint64_t)target_fd;
+    if (clamped < 64u) {
+        clamped = 64u;
+    }
+    if (clamped > cap) {
+        clamped = cap;
+    }
+    int fd = fcntl(0, F_DUPFD_CLOEXEC, (int)clamped);
+    if (fd >= 0) {
+        close(fd);
+        return 0;
+    }
+    return -1;
+#else
+    (void)target_fd;
+    return 0;
+#endif
+}
+
+uint64_t jam_os_rlimit_nproc(void) {
+#if defined(RLIMIT_NPROC)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NPROC, &rl) != 0) {
+        return 0u;
+    }
+    if (rl.rlim_cur == RLIM_INFINITY) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)rl.rlim_cur;
+#else
+    return 0u;
+#endif
+}
+
+uint64_t jam_os_host_memory_bytes(void) {
+#if defined(__APPLE__)
+    uint64_t mem = 0u;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0 && len == sizeof(mem)) {
+        return mem;
+    }
+    return 0u;
+#elif defined(__linux__)
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_sz > 0) {
+        uint64_t up = (uint64_t)pages;
+        uint64_t us = (uint64_t)page_sz;
+        if (up > UINT64_MAX / us) {
+            return UINT64_MAX;
+        }
+        return up * us;
+    }
+    return 0u;
+#else
+    return 0u;
+#endif
+}
+
+uint32_t jam_os_available_cpus(void) {
+    long n = 0;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        n = (long)CPU_COUNT(&set);
+    }
+#endif
+    if (n <= 0) {
+        n = sysconf(_SC_NPROCESSORS_ONLN);
+    }
+    if (n < 1L) {
+        return 1u;
+    }
+    if (n > 1024L) {
+        return 1024u;
+    }
+    return (uint32_t)n;
+}
+
+int32_t jam_os_is_linux(void) {
+#if defined(__linux__)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 int32_t jam_os_compile_ll_rlimit(

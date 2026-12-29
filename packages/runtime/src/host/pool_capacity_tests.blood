@@ -1,0 +1,115 @@
+namespace jam_runtime
+
+test "capacity parsers handle cgroup v2, cgroup v1, meminfo, and cpu limits" {
+    assert cap_parse_limit_u64("max\n") == .Some(CAP_U64_MAX)
+    assert cap_parse_limit_u64("-1") == .Some(CAP_U64_MAX)
+    assert cap_parse_limit_u64("536870912\n") == .Some(536870912u64)
+    assert cap_parse_limit_u64("bad").is_none()
+
+    let meminfo = "MemTotal:       32768000 kB\nMemFree:        12345678 kB\n"
+    assert cap_parse_meminfo_total(meminfo) == .Some(32768000u64 * 1024u64)
+    assert cap_parse_meminfo_total("MemFree: 100 kB\n").is_none()
+
+    assert cap_parse_cgroup_v2_cpu_max("max 100000\n").is_none()
+    assert cap_parse_cgroup_v2_cpu_max("250000 100000\n") == .Some(3u32)
+    assert cap_parse_cgroup_v1_cpu_quota("-1\n", "100000\n").is_none()
+    assert cap_parse_cgroup_v1_cpu_quota("400000\n", "100000\n") == .Some(4u32)
+
+    let v1_mem = "12:memory:/kubepods/burstable/pod1\n4:cpu,cpuacct:/kubepods/pod1\n2:pids:/kubepods/pod1\n"
+    assert cap_cgroup_v1_rel_path(v1_mem, "memory") == .Some("/kubepods/burstable/pod1")
+    assert cap_cgroup_v1_rel_path(v1_mem, "cpu") == .Some("/kubepods/pod1")
+    assert cap_cgroup_v1_rel_path(v1_mem, "pids") == .Some("/kubepods/pod1")
+    assert cap_cgroup_v1_rel_path(v1_mem, "io").is_none()
+    assert cap_cgroup_v1_rel_path("12:memory:/../escape\n", "memory").is_none()
+}
+
+test "resolve_host_capacity scales within FD, PID, userns, memory, and tenant memfd limits" {
+    // 1. Generous Linux host hits auto caps (4096 workers, 16384 connections) and makes single worker elastic.
+    let base = config_for_single_worker("a.jam")
+    let big_probe = HostCapacityProbe {
+        is_linux: true,
+        nofile: 65536u64,
+        rlimit_nproc: CAP_U64_MAX,
+        max_user_namespaces: CAP_U64_MAX,
+        host_memory_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
+        cgroup_memory_bytes: 0u64,
+        cgroup_pids_max: 0u64,
+        available_cpus: 16u32,
+    }
+    let big = resolve_host_capacity(base, big_probe)
+    assert big.max_workers == 4096u32
+    assert big.max_connections == 16384u32
+    assert big.max_workers_per_tenant == 0u32
+    assert big.workers[0].max_workers_per_tenant == 0u32
+
+    // 2. Tight cgroup memory (512 MiB -> 256 workers at 2 MiB nominal).
+    let mem_probe = big_probe
+    mem_probe.cgroup_memory_bytes = 512u64 * 1024u64 * 1024u64
+    let mem_cfg = resolve_host_capacity(base, mem_probe)
+    assert mem_cfg.max_workers == 256u32
+    assert mem_cfg.max_connections == 16384u32
+
+    // 3. Tight cgroup pids.max (200 -> 75% = 150 - 32 = 118).
+    let pid_probe = big_probe
+    pid_probe.cgroup_pids_max = 200u64
+    let pid_cfg = resolve_host_capacity(base, pid_probe)
+    assert pid_cfg.max_workers == 118u32
+
+    // 4. Tight max_user_namespaces (128 -> 75% = 96 - 32 = 64).
+    let ns_probe = big_probe
+    ns_probe.max_user_namespaces = 128u64
+    let ns_cfg = resolve_host_capacity(base, ns_probe)
+    assert ns_cfg.max_workers == 64u32
+
+    // 5. macOS FD limit (10240) and no Linux tenant memfd deduction.
+    let mac_probe = HostCapacityProbe {
+        is_linux: false,
+        nofile: 10240u64,
+        rlimit_nproc: 4096u64,
+        max_user_namespaces: 0u64,
+        host_memory_bytes: 16u64 * 1024u64 * 1024u64 * 1024u64,
+        cgroup_memory_bytes: 0u64,
+        cgroup_pids_max: 0u64,
+        available_cpus: 8u32,
+    }
+    let mac_cfg = resolve_host_capacity(base, mac_probe)
+    // avail_fds = 10240 - 32 = 10208 -> by_fd = 2552, by_pid = 4096*3/4 - 32 = 3040 -> 2552.
+    assert mac_cfg.max_workers == 2552u32
+    assert mac_cfg.max_connections == 7656u32
+
+    // 6. Explicit overrides are never clobbered by auto-sizing.
+    let expl = config_for_single_worker("a.jam")
+    expl.max_workers = 12u32
+    expl.has_explicit_max_workers = true
+    expl.max_connections = 500u32
+    expl.has_explicit_max_connections = true
+    expl.max_workers_per_tenant = 4u32
+    expl.has_explicit_max_workers_per_tenant = true
+    expl.workers[0].max_workers_per_tenant = 4u32
+    let kept = resolve_host_capacity(expl, big_probe)
+    assert kept.max_workers == 12u32
+    assert kept.max_connections == 500u32
+    assert kept.max_workers_per_tenant == 4u32
+    assert kept.workers[0].max_workers_per_tenant == 4u32
+
+    // 7. Linux deducts 1 FD per deployed tenant for sealed memfds.
+    let multi = config_for_single_worker("a.jam")
+    for _ in 0..99 {
+        let clone_w = multi.workers[0].clone()
+        multi.workers.push(move clone_w)
+    }
+    // 100 tenants, nofile = 532 -> avail_fds = 532 - 32 - 100 = 400 -> max_workers = 100, max_conns = 300.
+    let tight_fd = HostCapacityProbe {
+        is_linux: true,
+        nofile: 532u64,
+        rlimit_nproc: CAP_U64_MAX,
+        max_user_namespaces: CAP_U64_MAX,
+        host_memory_bytes: 16u64 * 1024u64 * 1024u64 * 1024u64,
+        cgroup_memory_bytes: 0u64,
+        cgroup_pids_max: 0u64,
+        available_cpus: 4u32,
+    }
+    let mcfg = resolve_host_capacity(multi, tight_fd)
+    assert mcfg.max_workers == 100u32
+    assert mcfg.max_connections == 300u32
+}
