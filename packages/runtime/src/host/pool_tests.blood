@@ -19,13 +19,26 @@ priv struct PoolModel {
 
 priv fn mk_pool_model_init() -> WorkerPoolSm {
     let tenants: Vec<PoolTenantPolicy> = Vec.new()
-    // 2 tenants, max_workers = 2, each cap = 2, concurrency = 1, idle = 10
+    // Three tenants compete for two slots, including singleton replacement.
+    tenants.push(PoolTenantPolicy { max_workers_per_tenant: 2, max_concurrent_requests: 1, idle_timeout_ns: 10 })
     tenants.push(PoolTenantPolicy { max_workers_per_tenant: 2, max_concurrent_requests: 1, idle_timeout_ns: 10 })
     tenants.push(PoolTenantPolicy { max_workers_per_tenant: 2, max_concurrent_requests: 1, idle_timeout_ns: 10 })
     pool_sm_new(2, tenants)
 }
 
-priv fn pool_apply_action(sm: WorkerPoolSm, a: PoolAction, tick: u64, allow_bad_evict: bool) -> (WorkerPoolSm, bool) {
+// Quotient the unbounded request timeline by observable history. Gaps
+// older than max_workers cannot qualify even after full capacity recovery.
+priv fn pool_model_rebase(mut s: WorkerPoolSm) {
+    let bound = s.max_workers.to_u64()
+    if s.request_seq <= bound { return }
+    let offset = s.request_seq - bound
+    for stamp in mut s.last_swap {
+        stamp = if stamp <= offset { 0 } else { stamp - offset }
+    }
+    s.request_seq = bound
+}
+
+priv fn pool_apply_action(sm: WorkerPoolSm, a: PoolAction, tick: u64, allow_bad_evict: bool, separate_close: bool = false) -> (WorkerPoolSm, bool) {
     let next = sm.clone()
     match a {
         .Acquire { tenant } => {
@@ -35,8 +48,13 @@ priv fn pool_apply_action(sm: WorkerPoolSm, a: PoolAction, tick: u64, allow_bad_
                     (move next, true)
                 },
                 .Spawn { slot, evict_slot } => {
-                    let _ = evict_slot
-                    pool_sm_commit_spawn(mut next, slot, tenant, tick)
+                    if separate_close && evict_slot >= 0 {
+                        // Mirror the HTTP host: the old process is already closed at commit.
+                        pool_sm_remove(mut next, evict_slot.to_u32())
+                        pool_sm_commit_spawn(mut next, slot, tenant, tick, true)
+                    } else {
+                        pool_sm_commit_spawn(mut next, slot, tenant, tick)
+                    }
                     (move next, true)
                 },
                 .RejectBusy => (move next, false),
@@ -97,6 +115,7 @@ impl verify.Model<WorkerPoolSm, PoolAction> for PoolModel {
     fn actions(_m: PoolModel, _s: WorkerPoolSm, mut out: Vec<PoolAction>) {
         out.push(.Acquire { tenant: 0 })
         out.push(.Acquire { tenant: 1 })
+        out.push(.Acquire { tenant: 2 })
         out.push(.Release { slot: 0 })
         out.push(.Release { slot: 1 })
         out.push(.Crash { slot: 0 })
@@ -108,6 +127,7 @@ impl verify.Model<WorkerPoolSm, PoolAction> for PoolModel {
 
     fn step(m: PoolModel, s: WorkerPoolSm, a: PoolAction) -> Option<WorkerPoolSm> {
         let (next, ok) = pool_apply_action(s, a, 100, m.allow_bad_evict)
+        pool_model_rebase(mut next)
         // Sampling can legitimately leave the ceiling unchanged.
         if ok {
             return .Some(move next)
@@ -152,8 +172,9 @@ impl verify.Sut<WorkerPoolSm, PoolAction> for PoolSut {
         sut.sm = mk_pool_model_init()
     }
     fn apply(mut sut: PoolSut, a: PoolAction) fails { verify.Refused } {
-        let (next, ok) = pool_apply_action(sut.sm, a, 100, sut.allow_bad_evict)
+        let (next, ok) = pool_apply_action(sut.sm, a, 100, sut.allow_bad_evict, true)
         if !ok { fail verify.Refused {} }
+        pool_model_rebase(mut next)
         sut.sm = move next
     }
     fn observe(sut: PoolSut) -> WorkerPoolSm {
@@ -313,4 +334,113 @@ test "single worker lookup follows removal, slot recycling and equal-time MRU ti
     pool_sm_release(mut sm, 0, 6)
     assert pool_sm_plan_acquire(sm, 1) == .Reuse { slot: 0 }
     assert pool_sm_invariants_hold(sm)
+}
+
+priv fn pool_test_visit(mut sm: WorkerPoolSm, tid: u32, tick: u64) -> bool {
+    match pool_sm_plan_acquire(sm, tid) {
+        .Reuse { slot } => {
+            pool_sm_commit_reuse(mut sm, slot, tick)
+            pool_sm_release(mut sm, slot, tick)
+            false
+        },
+        .Spawn { slot, evict_slot } => {
+            if evict_slot >= 0 { pool_sm_remove(mut sm, evict_slot.to_u32()) }
+            pool_sm_commit_spawn(mut sm, slot, tid, tick, evict_slot >= 0)
+            pool_sm_release(mut sm, slot, tick)
+            true
+        },
+        .RejectBusy => { assert false; false },
+    }
+}
+
+test "one-use replacements yield to cold arrivals until reuse, without changing pressure LRU" {
+    let sm = mk_pool_model_init()
+    assert pool_test_visit(mut sm, 0, 1)
+    assert pool_test_visit(mut sm, 1, 2)
+    assert pool_test_visit(mut sm, 2, 3)
+    assert sm.slots[0].probationary
+    assert sm.replacement_turn == 1
+    // Slot 1 is older. Ordinary pressure trimming still chooses it.
+    assert pool_idle_victim(sm, true) == .Some(1)
+    assert pool_sm_plan_acquire(sm, 0) == .Spawn { slot: 0, evict_slot: 0 }
+    // Planning alone never spends the periodic LRU turn.
+    assert sm.replacement_turn == 1
+    assert !pool_test_visit(mut sm, 2, 4)
+    assert !sm.slots[0].probationary
+    assert pool_sm_plan_acquire(sm, 0) == .Spawn { slot: 1, evict_slot: 1 }
+    pool_sm_remove(mut sm, 0)
+    assert pool_test_visit(mut sm, 0, 5)
+    assert !sm.slots[0].probationary && sm.replacement_turn == 1
+    assert pool_sm_invariants_hold(sm)
+}
+
+test "cold swaps periodically age out stale residents even with idle reaping disabled" {
+    let tenants: Vec<PoolTenantPolicy> = []
+    for _ in 0..(POOL_LRU_PERIOD + 2) {
+        tenants.push(PoolTenantPolicy { max_workers_per_tenant: 1, max_concurrent_requests: 1, idle_timeout_ns: 0 })
+    }
+    let sm = pool_sm_new(2, tenants)
+    assert pool_test_visit(mut sm, 0, 1)
+    assert pool_test_visit(mut sm, 1, 2)
+    for i in 0..POOL_LRU_PERIOD {
+        assert sm.tenant_live[1] == 1
+        assert pool_test_visit(mut sm, 2 + i, 3 + i.to_u64())
+    }
+    assert sm.tenant_live[1] == 0 && sm.replacement_turn == 0
+    assert pool_sm_invariants_hold(sm)
+}
+
+test "a cyclic working set just above capacity retains warm workers across scans" {
+    let tenants: Vec<PoolTenantPolicy> = []
+    for _ in 0..100 {
+        tenants.push(PoolTenantPolicy { max_workers_per_tenant: 1, max_concurrent_requests: 1, idle_timeout_ns: 0 })
+    }
+    let sm = pool_sm_new(90, tenants)
+    for tid in 0..100u32 { assert pool_test_visit(mut sm, tid, tid.to_u64()) }
+    for pass in 1..40u64 {
+        let spawns: u32 = 0
+        for tid in 0..100u32 {
+            if pool_test_visit(mut sm, tid, pass * 100 + tid.to_u64()) { spawns += 1 }
+        }
+        // Strict LRU would miss all 100 despite only ten tenants not fitting.
+        assert spawns >= 10 && spawns <= 25
+        assert sm.total_live == 90 && pool_sm_invariants_hold(sm)
+    }
+}
+
+test "an idle duplicate outranks a one-use singleton, even when the singleton is older" {
+    let initial = mk_pool_model_init()
+    let larger = pool_sm_new(3, initial.tenants)
+    pool_sm_commit_spawn(mut larger, 0, 0, 1)
+    pool_sm_release(mut larger, 0, 1)
+    pool_sm_commit_spawn(mut larger, 0, 2, 3)
+    pool_sm_release(mut larger, 0, 3)
+    pool_sm_commit_spawn(mut larger, 1, 1, 4)
+    pool_sm_commit_spawn(mut larger, 2, 1, 5)
+    pool_sm_release(mut larger, 1, 6)
+    assert pool_sm_plan_acquire(larger, 0) == .Spawn { slot: 1, evict_slot: 1 }
+    assert larger.slots[0].probationary && pool_sm_invariants_hold(larger)
+}
+
+test "a new working set that fits the pool stops churning after two passes" {
+    let tenants: Vec<PoolTenantPolicy> = []
+    for _ in 0..100 {
+        tenants.push(PoolTenantPolicy { max_workers_per_tenant: 1, max_concurrent_requests: 1, idle_timeout_ns: 0 })
+    }
+    let sm = pool_sm_new(90, tenants)
+    for tid in 0..90u32 { assert pool_test_visit(mut sm, tid, 1) }
+    for pass in 0..2u64 {
+        for tid in 90..100u32 { let _ = pool_test_visit(mut sm, tid, 2 + pass) }
+    }
+    for tid in 90..100u32 { assert !pool_test_visit(mut sm, tid, 4) }
+    assert pool_sm_invariants_hold(sm)
+}
+
+test "request sequence rollover clears stale admission history" {
+    let sm = mk_pool_model_init()
+    assert pool_test_visit(mut sm, 0, 1)
+    sm.request_seq = 18446744073709551615u64
+    sm.last_swap[2] = sm.request_seq
+    assert !pool_test_visit(mut sm, 0, 2)
+    assert sm.last_swap[2] == 0 && sm.request_seq == 1
 }

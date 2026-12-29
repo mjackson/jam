@@ -7,7 +7,11 @@ namespace jam_runtime
 // 3. Warm reuse up to `max_concurrent_requests` before scaling out up to `max_workers_per_tenant` (0 = elastic).
 // 4. Fair eviction at `max_workers`: duplicate idle workers from multi-worker tenants are evicted LRU-first;
 //    a tenant that already has >= 1 live worker NEVER evicts another tenant's sole remaining warm worker.
-// 5. Idle reaping after `idle_timeout_ns` (0 = disabled).
+// 5. Cold admissions prefer one-use replacements among idle singletons,
+//    except every eighth swap, which uses ordinary LRU to age out stale workers.
+// 6. Idle reaping after `idle_timeout_ns` (0 = disabled).
+
+priv const POOL_LRU_PERIOD: u32 = 8
 
 @derive(Copy, Eq, Hash, Show)
 pub struct PoolTenantPolicy {
@@ -19,6 +23,7 @@ pub struct PoolTenantPolicy {
 @derive(Copy, Eq, Hash, Show)
 pub struct PoolSlotSm {
     pub alive: bool
+    pub probationary: bool = false
     pub tenant_idx: u32
     pub in_flight: u32
     pub last_used_ns: u64
@@ -35,6 +40,11 @@ pub struct WorkerPoolSm {
     pub tenant_slot_xor: Vec<u32>
     pub slots: Vec<PoolSlotSm>
     pub total_live: u32
+    pub replacement_turn: u32 = 0
+    // Remember a recent cold admission even when that process is gone.
+    // This is request order, not wall time. Zero denotes no prior admission.
+    pub request_seq: u64 = 0
+    pub last_swap: Vec<u64>
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -58,7 +68,10 @@ pub fn pool_sm_new(max_workers: u32, tenants: Vec<PoolTenantPolicy>) -> WorkerPo
     for _ in 0..tenants.len() {
         tenant_live.push(0)
     }
+    let last_swap: Vec<u64> = Vec.with_capacity(tenants.len())
+    for _ in 0..tenants.len() { last_swap.push(0) }
     WorkerPoolSm {
+        last_swap: move last_swap,
         max_workers,
         admission_ceiling: max_workers,
         tenants: tenants.clone(),
@@ -78,6 +91,8 @@ pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
     if sm.slots.len() != sm.max_workers.to_u64() { return false }
     if sm.tenant_slot_xor.len() != sm.tenants.len() || sm.tenant_live.len() != sm.tenants.len() { return false }
     if sm.admission_ceiling == 0 || sm.admission_ceiling > sm.max_workers { return false }
+    if sm.last_swap.len() != sm.tenants.len() { return false }
+    if sm.replacement_turn >= POOL_LRU_PERIOD { return false }
     if sm.total_live > sm.max_workers { return false }
     let counted: Vec<u32> = Vec.with_capacity(sm.tenants.len())
     for _ in 0..sm.tenants.len() { counted.push(0) }
@@ -93,11 +108,12 @@ pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
             indices[s.tenant_idx.to_u64()] = indices[s.tenant_idx.to_u64()] ^ i.to_u32()
             total += 1
         } else {
-            if s.in_flight != 0 { return false }
+            if s.in_flight != 0 || s.probationary { return false }
         }
     }
     if total != sm.total_live { return false }
     for t in 0..sm.tenants.len() {
+        if sm.last_swap[t] > sm.request_seq { return false }
         if indices[t] != sm.tenant_slot_xor[t] || counted[t] != sm.tenant_live[t] { return false }
         let cap = pool_sm_eff_cap(sm, t.to_u32())
         if counted[t] > cap { return false }
@@ -157,25 +173,32 @@ pub fn pool_sm_plan_acquire_ex(
             }
         }
     }
-    let victim = pool_idle_victim(sm, tlive == 0 || allow_live_tenant_evict_singleton) ?? { return .RejectBusy }
+    // Keep a scan of cold tenants from evicting the next tenant in the scan.
+    // Use an unmodified LRU pass periodically, even with idle_timeout disabled.
+    let prefer_probation = tlive == 0 && sm.replacement_turn < POOL_LRU_PERIOD - 1
+    let victim = pool_idle_victim(sm, tlive == 0 || allow_live_tenant_evict_singleton, prefer_probation) ?? {
+        return .RejectBusy
+    }
     .Spawn { slot: victim, evict_slot: victim.to_i32() }
 }
 
 // Evict an idle duplicate before taking a tenant's last warm worker.
 // Re-evaluate tenant_live after every removal so a batch stays fair.
-priv fn pool_idle_victim(sm: WorkerPoolSm, allow_singleton: bool) -> Option<u32> {
+// Memory trimming keeps the default LRU order, independent of admission.
+priv fn pool_idle_victim(sm: WorkerPoolSm, allow_singleton: bool, prefer_probation: bool = false) -> Option<u32> {
     let best: Option<u32> = .None
-    let best_dup = false
+    let best_rank: u32 = 0
     let oldest: u64 = 0
     for i in 0..sm.slots.len() {
         let s = sm.slots[i]
         if !s.alive || s.in_flight != 0 { continue }
         let duplicate = sm.tenant_live[s.tenant_idx.to_u64()] > 1
-        if !duplicate && (!allow_singleton || best_dup) { continue }
-        if best.is_none() || (duplicate && !best_dup) || s.last_used_ns < oldest {
+        if !duplicate && !allow_singleton { continue }
+        let rank: u32 = if duplicate { 3 } else if prefer_probation && s.probationary { 2 } else { 1 }
+        if rank > best_rank || (rank == best_rank && s.last_used_ns < oldest) {
             best = .Some(i.to_u32())
             oldest = s.last_used_ns
-            best_dup = duplicate
+            best_rank = rank
         }
     }
     best
@@ -205,24 +228,54 @@ pub fn pool_sm_remove(mut sm: WorkerPoolSm, slot: u32) {
     }
 }
 
+priv fn pool_advance_request(mut sm: WorkerPoolSm) {
+    if sm.request_seq == 18446744073709551615u64 {
+        for stamp in mut sm.last_swap { stamp = 0 }
+        sm.request_seq = 0
+    }
+    sm.request_seq += 1
+}
+
 pub fn pool_sm_commit_reuse(mut sm: WorkerPoolSm, slot: u32, now_ns: u64) {
     let idx = slot.to_u64()
+    // A pool that has never swapped a cold tenant has no history to age.
+    if sm.request_seq != 0 {
+        pool_advance_request(mut sm)
+        sm.slots[idx].probationary = false
+    }
     sm.slots[idx].in_flight += 1
     sm.slots[idx].last_used_ns = now_ns
 }
 
-pub fn pool_sm_commit_spawn(mut sm: WorkerPoolSm, slot: u32, tenant_idx: u32, now_ns: u64) {
+pub fn pool_sm_commit_spawn(
+    mut sm: WorkerPoolSm, slot: u32, tenant_idx: u32, now_ns: u64, evicted: bool = false,
+) {
     let idx = slot.to_u64()
+    let tid = tenant_idx.to_u64()
+    // The HTTP host closes the old process before committing its replacement.
+    // Direct state-machine callers can replace an occupied slot in one step.
+    let cold_swap = (evicted || sm.slots[idx].alive) && sm.tenant_live[tid] == 0
     if sm.slots[idx].alive {
         pool_sm_remove(mut sm, slot)
     }
+    if cold_swap || sm.request_seq != 0 { pool_advance_request(mut sm) }
+    let probationary = false
+    if cold_swap {
+        let recent = sm.last_swap[tid]
+        let returning = recent != 0 && sm.request_seq - recent <= sm.admission_ceiling.to_u64()
+        sm.replacement_turn = (sm.replacement_turn + 1) % POOL_LRU_PERIOD
+        sm.last_swap[tid] = sm.request_seq
+        // Admit normally on the LRU turn so scans cannot gradually put the
+        // whole pool on probation. Also protect quick returns after eviction.
+        probationary = sm.replacement_turn != 0 && !returning
+    }
     sm.slots[idx] = PoolSlotSm {
         alive: true,
+        probationary,
         tenant_idx,
         in_flight: 1,
         last_used_ns: now_ns,
     }
-    let tid = tenant_idx.to_u64()
     sm.tenant_live[tid] += 1
     sm.tenant_slot_xor[tid] = sm.tenant_slot_xor[tid] ^ slot
     sm.total_live += 1
