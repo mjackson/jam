@@ -35,8 +35,68 @@ pub struct BundleGraph {
     pub circular_edges: Vec<(str, str)> = []
     pub dce_pruned_branches: u64 = 0
     pub all_aot_eligible: bool = true
+    pub is_esm_bundle: bool = true
     pub fallback_js: str = ""
 }
+
+// ---- AST Span Edit utilities ----
+
+priv struct SpanEdit {
+    start: u64
+    end: u64
+    text: str
+}
+
+priv fn apply_span_edits(source: str, mut edits: Vec<SpanEdit>) -> str {
+    if edits.is_empty() { return source.clone() }
+    // Sort edits by (start, end) ascending.
+    // Use shell-like gap sort for O(N log N)-ish performance on large npm bundles.
+    let n = edits.len()
+    let gap = n / 2
+    while gap > 0 {
+        let i = gap
+        while i < n {
+            let cur = edits[i].clone()
+            let j = i
+            while j >= gap {
+                let ps = edits[j - gap].start
+                let pe = edits[j - gap].end
+                if ps < cur.start || (ps == cur.start && pe <= cur.end) { break }
+                edits[j] = edits[j - gap].clone()
+                j -= gap
+            }
+            edits[j] = move cur
+            i += 1
+        }
+        gap = gap / 2
+    }
+    let out = ""
+    let cursor: u64 = 0
+    for ed in edits {
+        if ed.start < cursor { continue }
+        let s = if ed.start <= source.len() { ed.start } else { source.len() }
+        let e = if ed.end <= source.len() { ed.end } else { source.len() }
+        if s > cursor {
+            out.push(source[cursor..s])
+        }
+        out.push(ed.text)
+        cursor = e
+    }
+    if cursor < source.len() {
+        out.push(source[cursor..source.len()])
+    }
+    out
+}
+
+priv fn span_overlaps_any(ranges: [(u64, u64)], start: u64, end: u64) -> bool {
+    for (rs, re) in ranges {
+        if start < re && end > rs { return true }
+        if rs == re && start <= rs && rs <= end { return true }
+    }
+    false
+}
+
+// ---- Defines & Dead-Branch Elimination ----
 
 priv fn collect_define_edits(
     text: str,
@@ -170,8 +230,6 @@ priv fn collect_dead_if_edits(
     }
 }
 
-/// AST-span DCE for statically-false `if` statements (`if (false)`, `if (0)`, `if ("a" !== "a")`,
-/// etc.), preserving `else` branches and immune to braces inside string literals or comments.
 priv fn prune_dead_if_ast(source: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId) -> (str, u64) {
     let edits: Vec<SpanEdit> = []
     let pruned: u64 = 0
@@ -181,6 +239,8 @@ priv fn prune_dead_if_ast(source: str, tree: jam_ts.SyntaxTree, root: jam_ts.Nod
     }
     (apply_span_edits(source, mut edits), pruned)
 }
+
+// ---- Dependency collection (shared with resolve.blood) ----
 
 priv fn is_type_only_import_decl(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
     for child in jam_ts.node_children(tree, n) {
@@ -193,6 +253,65 @@ priv fn is_type_only_import_decl(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> b
 
 priv fn is_type_only_export_decl(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
     jam_ts.node_op(tree, n) == .Type
+}
+
+priv fn collect_ast_deps_bound(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    n: jam_ts.NodeId,
+    bindings: jam_ts.Bindings,
+    mut specs: Vec<(str, bool, bool)>,
+) {
+    match jam_ts.node_kind(tree, n) {
+        .ImportDeclaration => {
+            if !is_type_only_import_decl(tree, n) {
+                for child in jam_ts.node_children(tree, n) {
+                    if jam_ts.node_kind(tree, child) == .StringLiteral {
+                        let s = jam_ts.node_spelling(text, tree, child)
+                        if !s.is_empty() { specs.push((move s, false, false)) }
+                    }
+                }
+            }
+        },
+        .ExportDeclaration => {
+            if !is_type_only_export_decl(tree, n) {
+                for child in jam_ts.node_children(tree, n) {
+                    if jam_ts.node_kind(tree, child) == .StringLiteral {
+                        let s = jam_ts.node_spelling(text, tree, child)
+                        if !s.is_empty() { specs.push((move s, false, false)) }
+                    }
+                }
+            }
+        },
+        .CallExpression => {
+            if jam_ts.node_child_count(tree, n) >= 2 && jam_ts.node_kind(tree, jam_ts.node_child(tree, n, 1)) == .StringLiteral {
+                let callee = jam_ts.node_first_child(tree, n)
+                let ck = jam_ts.node_kind(tree, callee)
+                if ck == .Identifier {
+                    let cname = jam_ts.node_spelling(text, tree, callee)
+                    if cname == "require" {
+                        let cstart = jam_ts.node_start(tree, callee)
+                        let is_bound = if jam_ts.reference_at(bindings, cstart) is .Some(r) {
+                            r.symbol != 0u32
+                        } else {
+                            false
+                        }
+                        if !is_bound {
+                            let s = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
+                            if !s.is_empty() { specs.push((move s, true, false)) }
+                        }
+                    }
+                } else if ck == .ImportKeyword {
+                    let s = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
+                    if !s.is_empty() { specs.push((move s, false, true)) }
+                }
+            }
+        },
+        _ => {},
+    }
+    for child in jam_ts.node_children(tree, n) {
+        collect_ast_deps_bound(text, tree, child, bindings, mut specs)
+    }
 }
 
 priv fn collect_ast_deps(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, mut specs: Vec<(str, bool, bool)>) {
@@ -270,358 +389,94 @@ priv fn detect_fallback_reason(kind: ModuleKind, text: str, tree: jam_ts.SyntaxT
     ""
 }
 
-priv struct SpanEdit {
-    start: u64
-    end: u64
-    text: str
-}
-
-priv fn collapse_ws(s: str) -> str {
-    let out = ""
-    let prev_sp = false
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-            if !prev_sp && !out.is_empty() {
-                out.push(" ")
-                prev_sp = true
-            }
-        } else {
-            out.push(s[i..i + 1])
-            prev_sp = false
-        }
-    }
-    out.trim().clone()
-}
-
-priv fn format_named_destructure(raw_braced: str) -> str {
-    let inner = raw_braced.trim()
-    if inner.starts_with("{") && inner.ends_with("}") {
-        inner = inner[1..inner.len() - 1].trim()
-    }
-    let out = ""
-    let first = true
-    for part in inner.split(",") {
-        let p = collapse_ws(part)
-        if p.is_empty() { continue }
-        if !first { out.push(", ") }
-        first = false
-        if p.contains(" as ") {
-            let aidx = p.find(" as ") ?? 0
-            let src_k = p[0..aidx].trim()
-            let dst_k = p[aidx + 4..p.len()].trim()
-            out.push("$src_k: $dst_k")
-        } else {
-            out.push(p)
-        }
-    }
-    out
-}
-
-priv fn collect_var_decl_entries(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, mut entries: Vec<(str, bool)>) {
-    if jam_ts.node_kind(tree, n) == .VariableDeclaration && jam_ts.node_has_children(tree, n) {
-        let first = jam_ts.node_first_child(tree, n)
-        if jam_ts.node_kind(tree, first) == .Identifier {
-            let nm = jam_ts.node_spelling(text, tree, first)
-            if !nm.is_empty() {
-                let has_init = jam_ts.node_op(tree, n) == .Equals
-                entries.push((move nm, has_init))
-            }
-        }
-        return
-    }
-    for c in jam_ts.node_children(tree, n) {
-        collect_var_decl_entries(text, tree, c, mut entries)
-    }
-}
-
-priv fn find_export_kw_span(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<(u64, u64)> {
-    for c in jam_ts.node_children(tree, n) {
-        if jam_ts.node_kind(tree, c) == .ExportKeyword {
-            return .Some((jam_ts.node_start(tree, c), jam_ts.node_end(tree, c)))
-        }
-    }
-    .None
-}
-
-priv fn collect_esm_rewrites(
-    text: str,
-    tree: jam_ts.SyntaxTree,
-    n: jam_ts.NodeId,
-    deps: [DepEdge],
-    dep_map: Map<str, u64>,
-    mut seq: u64,
-    mut edits: Vec<SpanEdit>,
-) {
-    let nk = jam_ts.node_kind(tree, n)
-    let n_start = jam_ts.node_start(tree, n)
-    let n_end = jam_ts.node_end(tree, n)
-    match nk {
-        .ImportDeclaration => {
-            let spec_info: Option<(u64, str)> = .None
-            for c in jam_ts.node_children(tree, n) {
-                if jam_ts.node_kind(tree, c) == .StringLiteral {
-                    spec_info = .Some((jam_ts.node_start(tree, c), jam_ts.node_spelling(text, tree, c)))
-                    break
-                }
-            }
-            if spec_info is .Some((sn_start, spec)) {
-                if lookup_dep_id(deps, dep_map, spec, false) is .Some(tid) {
-                    let prefix = collapse_ws(text[n_start..sn_start])
-                    if prefix.starts_with("import") {
-                        prefix = prefix[6..prefix.len()].trim().clone()
-                    }
-                    if prefix.ends_with("from") {
-                        prefix = prefix[0..prefix.len() - 4].trim().clone()
-                    }
-                    let tmp_id = seq
-                    seq += 1
-                    let repl = if prefix.is_empty() {
-                        "__jam_req($tid);"
-                    } else if prefix.starts_with("* as ") {
-                        let ns = prefix[5..prefix.len()].trim()
-                        "const $ns = __jam_req($tid);"
-                    } else if prefix.starts_with("{") && prefix.ends_with("}") {
-                        let inner = format_named_destructure(prefix)
-                        "const { $inner } = __jam_req($tid);"
-                    } else if prefix.contains("{") && prefix.ends_with("}") {
-                        let bidx = prefix.find("{") ?? 0
-                        let def_part = prefix[0..bidx].trim()
-                        if def_part.ends_with(",") {
-                            def_part = def_part[0..def_part.len() - 1].trim()
-                        }
-                        let inner = format_named_destructure(prefix[bidx..prefix.len()])
-                        "const __imp_${tid}_${tmp_id} = __jam_req($tid); const $def_part = (__imp_${tid}_${tmp_id} && __imp_${tid}_${tmp_id}.__esModule && 'default' in __imp_${tid}_${tmp_id}) ? __imp_${tid}_${tmp_id}.default : __imp_${tid}_${tmp_id}; const { $inner } = __imp_${tid}_${tmp_id};"
-                    } else {
-                        "const __imp_${tid}_${tmp_id} = __jam_req($tid); const $prefix = (__imp_${tid}_${tmp_id} && __imp_${tid}_${tmp_id}.__esModule && 'default' in __imp_${tid}_${tmp_id}) ? __imp_${tid}_${tmp_id}.default : __imp_${tid}_${tmp_id};"
-                    }
-                    edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
-                }
-            }
-            return
-        },
-        .ExportDeclaration => {
-            let raw = collapse_ws(text[n_start..n_end])
-            let spec_opt: Option<str> = .None
-            for c in jam_ts.node_children(tree, n) {
-                if jam_ts.node_kind(tree, c) == .StringLiteral {
-                    spec_opt = .Some(jam_ts.node_spelling(text, tree, c))
-                    break
-                }
-            }
-            if spec_opt is .Some(spec) {
-                if lookup_dep_id(deps, dep_map, spec, false) is .Some(tid) {
-                    if raw.contains("*") && !raw.contains("{") {
-                        edits.push(SpanEdit {
-                            start: n_start,
-                            end: n_end,
-                            text: "Object.assign(exports, __jam_req($tid));",
-                        })
-                    } else if raw.contains("{") && raw.contains("}") {
-                        let tmp_id = seq
-                        seq += 1
-                        let lb = raw.find("{") ?? 0
-                        let rb = raw.find("}") ?? raw.len()
-                        let inner = raw[lb + 1..rb].clone()
-                        let repl = "const __re_${tid}_${tmp_id} = __jam_req($tid); exports.__esModule = true;"
-                        for part in inner.split(",") {
-                            let p = part.trim()
-                            if p.is_empty() { continue }
-                            if p.contains(" as ") {
-                                let aidx = p.find(" as ") ?? 0
-                                let src_k = p[0..aidx].trim()
-                                let dst_k = p[aidx + 4..p.len()].trim()
-                                repl.push(" exports.$dst_k = __re_${tid}_${tmp_id}.$src_k;")
-                            } else {
-                                repl.push(" exports.$p = __re_${tid}_${tmp_id}.$p;")
-                            }
-                        }
-                        edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
-                    }
-                }
-            } else if raw.contains("{") && raw.contains("}") {
-                let lb = raw.find("{") ?? 0
-                let rb = raw.find("}") ?? raw.len()
-                let inner = raw[lb + 1..rb].clone()
-                let repl = "exports.__esModule = true;"
-                for part in inner.split(",") {
-                    let p = part.trim()
-                    if p.is_empty() { continue }
-                    if p.contains(" as ") {
-                        let aidx = p.find(" as ") ?? 0
-                        let src_k = p[0..aidx].trim()
-                        let dst_k = p[aidx + 4..p.len()].trim()
-                        repl.push(" exports.$dst_k = $src_k;")
-                    } else {
-                        repl.push(" exports.$p = $p;")
-                    }
-                }
-                edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
-            }
-            return
-        },
-        .ExportAssignment => {
-            if jam_ts.node_has_children(tree, n) {
-                let expr = jam_ts.node_last_child(tree, n)
-                edits.push(SpanEdit {
-                    start: n_start,
-                    end: jam_ts.node_start(tree, expr),
-                    text: "exports.__esModule = true; exports.default = ",
-                })
-                collect_esm_rewrites(text, tree, expr, deps, dep_map, mut seq, mut edits)
-            }
-            return
-        },
-        .FunctionDeclaration | .ClassDeclaration => {
-            if find_export_kw_span(tree, n) is .Some((ks, ke)) {
-                edits.push(SpanEdit { start: ks, end: ke, text: "" })
-                for c in jam_ts.node_children(tree, n) {
-                    if jam_ts.node_kind(tree, c) == .Identifier {
-                        let nm = jam_ts.node_spelling(text, tree, c)
-                        if !nm.is_empty() {
-                            edits.push(SpanEdit {
-                                start: n_end,
-                                end: n_end,
-                                text: "\nexports.__esModule = true; exports.$nm = $nm;",
-                            })
-                        }
-                        break
-                    }
-                }
-            }
-        },
-        .VariableStatement => {
-            if find_export_kw_span(tree, n) is .Some((ks, ke)) {
-                edits.push(SpanEdit { start: ks, end: ke, text: "" })
-                let entries: Vec<(str, bool)> = []
-                collect_var_decl_entries(text, tree, n, mut entries)
-                if !entries.is_empty() {
-                    let suffix = "\nexports.__esModule = true;"
-                    for (nm, has_init) in entries {
-                        if has_init {
-                            suffix.push(" exports.$nm = $nm;")
-                        } else {
-                            // Uninitialized `export var E;` (e.g. from transpiled enums/namespaces)
-                            // uses a live getter so the subsequent IIFE population is visible on `exports`.
-                            suffix.push(" Object.defineProperty(exports, \"$nm\", { enumerable: true, configurable: true, get: function() { return $nm; } });")
-                        }
-                    }
-                    edits.push(SpanEdit { start: n_end, end: n_end, text: move suffix })
-                }
-            }
-        },
+priv fn has_direct_eval_or_with(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
+    match jam_ts.node_kind(tree, n) {
+        .WithStatement => { return true },
         .CallExpression => {
-            if jam_ts.node_child_count(tree, n) >= 2 && jam_ts.node_kind(tree, jam_ts.node_child(tree, n, 1)) == .StringLiteral {
-                let callee = jam_ts.node_first_child(tree, n)
-                let ck = jam_ts.node_kind(tree, callee)
-                if ck == .Identifier && jam_ts.node_spelling(text, tree, callee) == "require" {
-                    let spec = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
-                    if lookup_dep_id(deps, dep_map, spec, true) is .Some(tid) {
-                        edits.push(SpanEdit { start: n_start, end: n_end, text: "__jam_req($tid)" })
-                        return
-                    }
-                } else if ck == .ImportKeyword {
-                    let spec = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
-                    if lookup_dep_id(deps, dep_map, spec, false) is .Some(tid) {
-                        edits.push(SpanEdit {
-                            start: n_start,
-                            end: n_end,
-                            text: "Promise.resolve(__jam_req($tid))",
-                        })
-                        return
-                    }
+            if jam_ts.node_has_children(tree, n) && jam_ts.node_kind(tree, jam_ts.node_first_child(tree, n)) == .Identifier {
+                if jam_ts.node_spelling(text, tree, jam_ts.node_first_child(tree, n)) == "eval" {
+                    return true
                 }
             }
         },
         _ => {},
     }
-    for c in jam_ts.node_children(tree, n) {
-        collect_esm_rewrites(text, tree, c, deps, dep_map, mut seq, mut edits)
+    for child in jam_ts.node_children(tree, n) {
+        if has_direct_eval_or_with(text, tree, child) { return true }
     }
+    false
 }
 
-priv fn apply_span_edits(source: str, mut edits: Vec<SpanEdit>) -> str {
-    if edits.is_empty() { return source.clone() }
-    // Insertion sort by (start, end) to preserve deterministic application order.
-    let i: u64 = 1
-    while i < edits.len() {
-        let j = i
-        while j > 0 {
-            let ps = edits[j - 1].start
-            let pe = edits[j - 1].end
-            let cs = edits[j].start
-            let ce = edits[j].end
-            let swap = ps > cs || (ps == cs && pe > ce)
-            if !swap { break }
-            let tmp = edits[j - 1].clone()
-            edits[j - 1] = edits[j].clone()
-            edits[j] = move tmp
-            j -= 1
-        }
-        i += 1
+priv fn is_valid_js_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b0 = s.byte(0)
+    let first_ok = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8 || b0 == 36u8
+    if !first_ok { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8
+        if !ok { return false }
     }
-    let out = ""
-    let cursor: u64 = 0
-    for ed in edits {
-        if ed.start < cursor { continue }
-        let s = if ed.start <= source.len() { ed.start } else { source.len() }
-        let e = if ed.end <= source.len() { ed.end } else { source.len() }
-        if s > cursor {
-            out.push(source[cursor..s])
-        }
-        out.push(ed.text)
-        cursor = e
+    true
+}
+
+priv fn is_js_reserved_word(s: str) -> bool {
+    s == "break" || s == "case" || s == "catch" || s == "class" || s == "const"
+        || s == "continue" || s == "debugger" || s == "default" || s == "delete"
+        || s == "do" || s == "else" || s == "enum" || s == "export" || s == "extends"
+        || s == "false" || s == "finally" || s == "for" || s == "function" || s == "if"
+        || s == "import" || s == "in" || s == "instanceof" || s == "new" || s == "null"
+        || s == "return" || s == "super" || s == "switch" || s == "this" || s == "throw"
+        || s == "true" || s == "try" || s == "typeof" || s == "var" || s == "void"
+        || s == "while" || s == "with" || s == "let" || s == "static" || s == "yield"
+        || s == "await" || s == "implements" || s == "interface" || s == "package"
+        || s == "private" || s == "protected" || s == "public"
+}
+
+priv fn js_escape_string(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else { out.push(s[i..i + 1]) }
     }
-    if cursor < source.len() {
-        out.push(source[cursor..source.len()])
-    }
+    out.push("\"")
     out
 }
 
-/// Transpile TypeScript/TSX to modern ESNext JS via `jam_ts.transpile` (supporting enums,
-/// namespaces, parameter properties, type-only import elision, and JSX) and rewrite ESM/CJS
-/// `import` / `export` / `require` using `jam_ts` AST spans into an executable QuickJS-NG
-/// module body wired to `__jam_req(id)` and `exports`.
-priv fn transpile_module_for_qjs(m: BundledModule, dep_map: Map<str, u64>) -> str {
-    if m.kind == .Json {
-        return "module.exports = ${m.folded_source.trim()}; exports.default = module.exports;"
-    }
-    let is_jsx = jam_ts.is_jsx_path(m.path)
-    let js = if m.kind == .Ts || is_jsx {
-        let jsx_opts = if is_jsx {
-            jam_ts.JsxEmit { mode: "react", file_name: m.path.clone() }
-        } else {
-            jam_ts.JsxEmit {}
-        }
-        let emit_opts = jam_ts.EmitOptions {
-            jsx: move jsx_opts,
-            strict: false,
-            javascript: m.kind != .Ts,
-        }
-        try { jam_ts.transpile(m.folded_source, emit_opts)?.js } catch {
-            jam_ts.Unsupported { .. } => m.folded_source.clone(),
-        }
+priv fn js_prop_access(obj: str, name: str) -> str {
+    if is_valid_js_ident(name) && !is_js_reserved_word(name) {
+        "${obj}.$name"
     } else {
-        m.folded_source.clone()
+        "${obj}[${js_escape_string(name)}]"
     }
+}
 
-    let parsed_opt: Option<jam_ts.Parsed> = try {
-        .Some(jam_ts.parse(js, jam_ts.ParseOptions { javascript: true, jsx: false })?)
-    } catch {
-        jam_ts.Unsupported { .. } => .None,
+priv fn js_obj_key(name: str) -> str {
+    if is_valid_js_ident(name) {
+        name.clone()
+    } else {
+        js_escape_string(name)
     }
-    if parsed_opt is .Some(parsed) {
-        let seq: u64 = 0
-        let edits: Vec<SpanEdit> = []
-        collect_esm_rewrites(js, parsed.tree, parsed.root, m.deps, dep_map, mut seq, mut edits)
-        return apply_span_edits(js, mut edits)
-    }
-    js
 }
 
 priv fn lookup_dep_id(deps: [DepEdge], dep_map: Map<str, u64>, spec: str, is_require: bool) -> Option<u64> {
     for d in deps {
         if d.specifier == spec && d.is_require == is_require {
+            return dep_map.lookup(d.resolved)
+        }
+    }
+    .None
+}
+
+priv fn lookup_dep_id_any(deps: [DepEdge], dep_map: Map<str, u64>, spec: str) -> Option<u64> {
+    for d in deps {
+        if d.specifier == spec {
             return dep_map.lookup(d.resolved)
         }
     }
@@ -638,6 +493,17 @@ priv fn parse_module_ast(path: str, kind: ModuleKind, source: str) -> Option<jam
     }
 }
 
+priv fn format_chain(chain: [str], cur: str) -> str {
+    let out = ""
+    for item in chain {
+        if !out.is_empty() { out.push(" -> ") }
+        out.push(item)
+    }
+    if !out.is_empty() { out.push(" -> ") }
+    out.push(cur)
+    out
+}
+
 priv fn crawl_module(
     vfs: ModuleVfs,
     path: str,
@@ -645,13 +511,15 @@ priv fn crawl_module(
     mut graph: BundleGraph,
     mut visiting: Set<str>,
     mut visited: Set<str>,
+    mut chain: Vec<str>,
 ) fails { BundleError } {
-    let norm = std.path.normalize(path)
+    let norm = if is_stub_path(path) { path.clone() } else { std.path.normalize(path) }
     if visited.contains(norm) { return }
     visiting.insert(norm.clone())
 
     let raw_src = vfs_read(vfs, norm) ?? {
-        fail BundleError { message: "module not found", path: move norm }
+        let trace = format_chain(chain, norm)
+        fail BundleError { message: "module not found ($trace)", path: move norm }
     }
     let kind = detect_module_kind(vfs, norm, raw_src)
     let raw_specs: Vec<(str, bool, bool)> = []
@@ -659,8 +527,7 @@ priv fn crawl_module(
     let folded_src = raw_src.clone()
     let pruned: u64 = 0
     if kind == .Json {
-        // Never apply defines to JSON modules; strictly validate & canonicalize JSON
-        // so untrusted `.json` files cannot inject arbitrary JS statements into the bundle.
+        // Strictly validate & canonicalize JSON so untrusted `.json` files cannot inject JS.
         folded_src = try {
             let doc = std.json.Doc.parse(raw_src)?
             doc.encode()
@@ -670,51 +537,61 @@ priv fn crawl_module(
             },
         }
         fallback_reason = "json module"
-    } else if parse_module_ast(norm, kind, folded_src) is .Some(parsed) {
-        let cur_parsed = move parsed
-        if !opts.defines.is_empty() {
-            let defined_src = apply_defines_ast(folded_src, cur_parsed.tree, cur_parsed.root, opts.defines)
-            if defined_src != folded_src {
-                folded_src = move defined_src
-                if parse_module_ast(norm, kind, folded_src) is .Some(reparsed) {
-                    cur_parsed = move reparsed
-                } else {
-                    fallback_reason = "unsupported syntax for AOT"
+    } else if !is_stub_path(norm) {
+        if parse_module_ast(norm, kind, folded_src) is .Some(parsed) {
+            let cur_parsed = move parsed
+            if !opts.defines.is_empty() {
+                let defined_src = apply_defines_ast(folded_src, cur_parsed.tree, cur_parsed.root, opts.defines)
+                if defined_src != folded_src {
+                    folded_src = move defined_src
+                    if parse_module_ast(norm, kind, folded_src) is .Some(reparsed) {
+                        cur_parsed = move reparsed
+                    } else {
+                        fallback_reason = "unsupported syntax for AOT"
+                    }
                 }
             }
-        }
-        if fallback_reason.is_empty() && opts.dce {
-            let (dce_src, p) = prune_dead_if_ast(folded_src, cur_parsed.tree, cur_parsed.root)
-            pruned = p
-            if p > 0 {
-                folded_src = move dce_src
-                if parse_module_ast(norm, kind, folded_src) is .Some(reparsed) {
-                    cur_parsed = move reparsed
-                } else {
-                    fallback_reason = "unsupported syntax for AOT"
+            if fallback_reason.is_empty() && opts.dce {
+                let (dce_src, p) = prune_dead_if_ast(folded_src, cur_parsed.tree, cur_parsed.root)
+                pruned = p
+                if p > 0 {
+                    folded_src = move dce_src
+                    if parse_module_ast(norm, kind, folded_src) is .Some(reparsed) {
+                        cur_parsed = move reparsed
+                    } else {
+                        fallback_reason = "unsupported syntax for AOT"
+                    }
                 }
             }
-        }
-        if fallback_reason.is_empty() {
-            collect_ast_deps(folded_src, cur_parsed.tree, cur_parsed.root, mut raw_specs)
-            fallback_reason = detect_fallback_reason(kind, folded_src, cur_parsed.tree, cur_parsed.root)
+            if fallback_reason.is_empty() {
+                let b = jam_ts.bind_file(folded_src, cur_parsed, jam_ts.BindOptions { javascript: kind != .Ts })
+                collect_ast_deps_bound(folded_src, cur_parsed.tree, cur_parsed.root, b, mut raw_specs)
+                fallback_reason = detect_fallback_reason(kind, folded_src, cur_parsed.tree, cur_parsed.root)
+            }
+        } else {
+            fallback_reason = "unsupported syntax for AOT"
         }
     } else {
-        fallback_reason = "unsupported syntax for AOT"
+        fallback_reason = "browser disabled stub"
     }
     graph.dce_pruned_branches += pruned
 
+    chain.push(norm.clone())
     let deps: Vec<DepEdge> = []
     for (spec, is_req, is_dyn) in raw_specs {
         let resolved = resolve_specifier(vfs, norm, spec, is_req) ?? {
-            fail BundleError { message: "cannot resolve specifier '$spec'", path: norm.clone() }
+            let trace = format_chain(chain, spec)
+            fail BundleError { message: "cannot resolve specifier '$spec' ($trace)", path: norm.clone() }
         }
         deps.push(DepEdge { specifier: spec.clone(), resolved: resolved.clone(), is_require: is_req, is_dynamic: is_dyn })
         if visiting.contains(resolved) {
             graph.circular_edges.push((norm.clone(), resolved.clone()))
         } else if !visited.contains(resolved) {
-            crawl_module(vfs, resolved, opts, mut graph, mut visiting, mut visited)?
+            crawl_module(vfs, resolved, opts, mut graph, mut visiting, mut visited, mut chain)?
         }
+    }
+    if !chain.is_empty() {
+        chain.truncate(chain.len() - 1)
     }
 
     visiting.remove(norm)
@@ -736,39 +613,1188 @@ priv fn crawl_module(
     })
 }
 
-/// Crawl, link, constant-fold, DCE, and bundle a whole-program Worker dependency graph.
+// ============================================================================
+// Binder-Backed Single-File ESM Linker
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ImportBindKind {
+    Named,      // import { orig as local } from 'dep'
+    Default,    // import local from 'dep'
+    Namespace,  // import * as local from 'dep'
+}
+
+priv struct ModImport {
+    local_name: str
+    imported_name: str
+    kind: ImportBindKind
+    dep_id: u64
+}
+
+priv enum LocalExportKind {
+    Local(str),                 // exported name -> local binding name in this module
+    Reexport(u64, str),         // exported name -> (dep_id, imported_name)
+    ReexportDefault(u64),       // exported name -> dep_id default
+    ReexportNamespace(u64),     // export * as name from 'dep'
+    DefaultLocal(str),          // export default <named fn/class>
+    DefaultExpr,                // export default <expr> stored in __jam_m<id>_default
+}
+
+priv struct ModExport {
+    export_name: str
+    kind: LocalExportKind
+}
+
+priv struct ModInfo {
+    id: u64
+    path: str
+    virt_url: str
+    is_cjs: bool
+    is_json: bool
+    is_stub: bool
+    has_eval_or_with: bool
+    needs_lazy_init: bool
+    needs_ns: bool
+    js: str
+    imports: Vec<ModImport> = []
+    exports: Vec<ModExport> = []
+    export_stars: Vec<u64> = []
+    has_default_export: bool = false
+    default_expr_var: str = ""
+    // Filled during symbol allocation:
+    local_renames: Map<str, str> = Map.new()
+    top_level_decls: Vec<str> = []
+}
+
+priv fn detect_jsx_options(path: str, source: str) -> jam_ts.JsxEmit {
+    if source.contains("@jsxImportSource") {
+        // Basic automatic JSX import source detection.
+        let src_pkg = "react"
+        let found_pos: Option<u64> = try { .Some(source.find("@jsxImportSource")?) } catch { std.NotFound { .. } => .None }
+        if found_pos is .Some(pos) {
+            let rest = source[pos + 16..source.len()].trim()
+            let end: u64 = 0
+            while end < rest.len() {
+                let b = rest.byte(end)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 42u8 || b == 47u8 { break }
+                end += 1
+            }
+            if end > 0 {
+                src_pkg = rest[0..end].trim().clone()
+            }
+        }
+        return jam_ts.JsxEmit { mode: "react-jsx", import_source: move src_pkg, file_name: path.clone() }
+    }
+    if jam_ts.is_jsx_path(path) {
+        return jam_ts.JsxEmit { mode: "react", file_name: path.clone() }
+    }
+    jam_ts.JsxEmit {}
+}
+
+priv fn transpile_to_js(m: BundledModule) -> str {
+    if m.kind == .Json || is_stub_path(m.path) {
+        return m.folded_source.clone()
+    }
+    let is_jsx = jam_ts.is_jsx_path(m.path)
+    if m.kind == .Ts || is_jsx {
+        let jsx_opts = detect_jsx_options(m.path, m.folded_source)
+        let emit_opts = jam_ts.EmitOptions {
+            jsx: move jsx_opts,
+            strict: false,
+            javascript: m.kind != .Ts,
+        }
+        return try { jam_ts.transpile(m.folded_source, emit_opts)?.js } catch {
+            jam_ts.Unsupported { .. } => m.folded_source.clone(),
+        }
+    }
+    m.folded_source.clone()
+}
+
+priv fn make_virt_url(path: str, workspace_root: str) -> str {
+    if is_stub_path(path) { return "jam:///__stub__" }
+    if !workspace_root.is_empty() && path.starts_with(workspace_root) {
+        let rel = path[workspace_root.len()..path.len()].clone()
+        if rel.starts_with("/") {
+            return "jam://$rel"
+        }
+        return "jam:///$rel"
+    }
+    if path.starts_with("/") {
+        return "jam://$path"
+    }
+    "jam:///$path"
+}
+
+priv fn module_export_name_spelling(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> str {
+    jam_ts.node_spelling(text, tree, n)
+}
+
+priv fn collect_binding_pattern_names(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    n: jam_ts.NodeId,
+    mut names: Vec<str>,
+) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .Identifier {
+        let nm = jam_ts.node_spelling(text, tree, n)
+        if !nm.is_empty() { names.push(move nm) }
+        return
+    }
+    if nk == .BindingElement {
+        let count = jam_ts.node_child_count(tree, n)
+        if count == 0 { return }
+        // Skip leading DotDotDotToken and optional property key before Colon.
+        let idx: u64 = 0
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, n, idx)) == .DotDotDotToken {
+            idx += 1
+        }
+        if jam_ts.node_op(tree, n) == .Colon && idx + 1 < count {
+            idx += 1
+        }
+        if idx < count {
+            collect_binding_pattern_names(text, tree, jam_ts.node_child(tree, n, idx), mut names)
+        }
+        return
+    }
+    if nk == .ObjectBindingPattern || nk == .ArrayBindingPattern {
+        for c in jam_ts.node_children(tree, n) {
+            collect_binding_pattern_names(text, tree, c, mut names)
+        }
+    }
+}
+
+priv fn collect_var_stmt_binding_names(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    var_stmt: jam_ts.NodeId,
+    mut names: Vec<str>,
+) {
+    for c in jam_ts.node_children(tree, var_stmt) {
+        if jam_ts.node_kind(tree, c) == .VariableDeclarationList {
+            for decl in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                    collect_binding_pattern_names(text, tree, jam_ts.node_first_child(tree, decl), mut names)
+                }
+            }
+        }
+    }
+}
+
+priv fn find_first_child_kind(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, k: jam_ts.Syntax) -> Option<jam_ts.NodeId> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == k { return .Some(c) }
+    }
+    .None
+}
+
+priv fn find_export_kw(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<(u64, u64)> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .ExportKeyword {
+            return .Some((jam_ts.node_start(tree, c), jam_ts.node_end(tree, c)))
+        }
+    }
+    .None
+}
+
+priv fn is_default_exported_decl(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .DefaultKeyword { return true }
+    }
+    false
+}
+
+priv fn get_decl_name_ident(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<str> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, c)
+            if !nm.is_empty() { return .Some(move nm) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn collect_import_decl_info(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    decl: jam_ts.NodeId,
+    deps: [DepEdge],
+    dep_map: Map<str, u64>,
+    mut imports: Vec<ModImport>,
+) {
+    let spec_opt: Option<str> = .None
+    for c in jam_ts.node_children(tree, decl) {
+        if jam_ts.node_kind(tree, c) == .StringLiteral {
+            spec_opt = .Some(jam_ts.node_spelling(text, tree, c))
+            break
+        }
+    }
+    let spec = spec_opt ?? { return }
+    let dep_id = lookup_dep_id(deps, dep_map, spec, false) ?? { return }
+    let clause = find_first_child_kind(tree, decl, .ImportClause) ?? { return }
+    for c in jam_ts.node_children(tree, clause) {
+        let ck = jam_ts.node_kind(tree, c)
+        if ck == .Identifier {
+            let local = jam_ts.node_spelling(text, tree, c)
+            if !local.is_empty() {
+                imports.push(ModImport { local_name: move local, imported_name: "default", kind: .Default, dep_id })
+            }
+        } else if ck == .NamespaceImport {
+            if find_first_child_kind(tree, c, .Identifier) is .Some(idn) {
+                let local = jam_ts.node_spelling(text, tree, idn)
+                if !local.is_empty() {
+                    imports.push(ModImport { local_name: move local, imported_name: "*", kind: .Namespace, dep_id })
+                }
+            }
+        } else if ck == .NamedImports {
+            for sp in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, sp) == .ImportSpecifier {
+                    let sc = jam_ts.node_child_count(tree, sp)
+                    if sc == 1 {
+                        let nm = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                        if !nm.is_empty() {
+                            imports.push(ModImport { local_name: nm.clone(), imported_name: move nm, kind: .Named, dep_id })
+                        }
+                    } else if sc >= 2 {
+                        let orig = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                        let local = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, sc - 1))
+                        if !orig.is_empty() && !local.is_empty() {
+                            imports.push(ModImport { local_name: move local, imported_name: move orig, kind: .Named, dep_id })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_export_decl_info(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    decl: jam_ts.NodeId,
+    deps: [DepEdge],
+    dep_map: Map<str, u64>,
+    mut info: ModInfo,
+) {
+    let spec_opt: Option<str> = .None
+    for c in jam_ts.node_children(tree, decl) {
+        if jam_ts.node_kind(tree, c) == .StringLiteral {
+            spec_opt = .Some(jam_ts.node_spelling(text, tree, c))
+            break
+        }
+    }
+    let ns_exp = find_first_child_kind(tree, decl, .NamespaceExport)
+    let named_exp = find_first_child_kind(tree, decl, .NamedExports)
+    if spec_opt is .Some(spec) {
+        let dep_id = lookup_dep_id(deps, dep_map, spec, false) ?? { return }
+        if ns_exp is .Some(ns) {
+            if jam_ts.node_has_children(tree, ns) {
+                let nm = module_export_name_spelling(text, tree, jam_ts.node_first_child(tree, ns))
+                if !nm.is_empty() {
+                    info.exports.push(ModExport { export_name: move nm, kind: .ReexportNamespace(dep_id) })
+                }
+            }
+        } else if named_exp is .Some(ne) {
+            for sp in jam_ts.node_children(tree, ne) {
+                if jam_ts.node_kind(tree, sp) == .ExportSpecifier {
+                    let sc = jam_ts.node_child_count(tree, sp)
+                    if sc == 1 {
+                        let nm = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                        if !nm.is_empty() {
+                            if nm == "default" {
+                                info.has_default_export = true
+                                info.exports.push(ModExport { export_name: "default", kind: .ReexportDefault(dep_id) })
+                            } else {
+                                info.exports.push(ModExport { export_name: nm.clone(), kind: .Reexport(dep_id, move nm) })
+                            }
+                        }
+                    } else if sc >= 2 {
+                        let orig = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                        let exp_nm = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, sc - 1))
+                        if !orig.is_empty() && !exp_nm.is_empty() {
+                            if exp_nm == "default" { info.has_default_export = true }
+                            if orig == "default" {
+                                info.exports.push(ModExport { export_name: move exp_nm, kind: .ReexportDefault(dep_id) })
+                            } else {
+                                info.exports.push(ModExport { export_name: move exp_nm, kind: .Reexport(dep_id, move orig) })
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // `export * from './dep'`
+            info.export_stars.push(dep_id)
+        }
+    } else if named_exp is .Some(ne) {
+        for sp in jam_ts.node_children(tree, ne) {
+            if jam_ts.node_kind(tree, sp) == .ExportSpecifier {
+                let sc = jam_ts.node_child_count(tree, sp)
+                if sc == 1 {
+                    let nm = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                    if !nm.is_empty() {
+                        if nm == "default" { info.has_default_export = true }
+                        info.exports.push(ModExport { export_name: nm.clone(), kind: .Local(move nm) })
+                    }
+                } else if sc >= 2 {
+                    let local = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                    let exp_nm = module_export_name_spelling(text, tree, jam_ts.node_child(tree, sp, sc - 1))
+                    if !local.is_empty() && !exp_nm.is_empty() {
+                        if exp_nm == "default" { info.has_default_export = true }
+                        info.exports.push(ModExport { export_name: move exp_nm, kind: .Local(move local) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_special_rename_positions(
+    tree: jam_ts.SyntaxTree,
+    n: jam_ts.NodeId,
+    mut pos_kind: Map<u64, u8>,
+) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .ShorthandPropertyAssignment && jam_ts.node_has_children(tree, n) {
+        let first = jam_ts.node_first_child(tree, n)
+        if jam_ts.node_kind(tree, first) == .Identifier {
+            pos_kind.insert(jam_ts.node_start(tree, first), 1u8) // emit `orig: new`
+        }
+    } else if nk == .ObjectBindingPattern {
+        for c in jam_ts.node_children(tree, n) {
+            if jam_ts.node_kind(tree, c) == .BindingElement {
+                let has_colon = jam_ts.node_op(tree, c) == .Colon
+                let has_rest = false
+                if jam_ts.node_has_children(tree, c) {
+                    let fc = jam_ts.node_first_child(tree, c)
+                    if jam_ts.node_kind(tree, fc) == .DotDotDotToken { has_rest = true }
+                    if !has_colon && !has_rest && jam_ts.node_kind(tree, fc) == .Identifier {
+                        pos_kind.insert(jam_ts.node_start(tree, fc), 2u8) // emit `orig: new`
+                    }
+                }
+            }
+        }
+    }
+    for c in jam_ts.node_children(tree, n) {
+        collect_special_rename_positions(tree, c, mut pos_kind)
+    }
+}
+
+priv fn collect_meta_and_dynamic_edits(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    n: jam_ts.NodeId,
+    virt_url: str,
+    deps: [DepEdge],
+    dep_map: Map<str, u64>,
+    infos: [ModInfo],
+    mut edits: Vec<SpanEdit>,
+    mut replaced: Vec<(u64, u64)>,
+) {
+    let nk = jam_ts.node_kind(tree, n)
+    let n_start = jam_ts.node_start(tree, n)
+    let n_end = jam_ts.node_end(tree, n)
+    // Skip import/export declaration subtrees (handled separately).
+    if nk == .ImportDeclaration || nk == .ExportDeclaration {
+        return
+    }
+    if nk == .PropertyAccessExpression && jam_ts.node_child_count(tree, n) >= 2 {
+        let obj = jam_ts.node_first_child(tree, n)
+        let prop = jam_ts.node_child(tree, n, 1)
+        if jam_ts.node_kind(tree, obj) == .MetaProperty
+            && text[jam_ts.node_start(tree, obj)..jam_ts.node_end(tree, obj)].starts_with("import")
+            && jam_ts.node_kind(tree, prop) == .Identifier
+            && jam_ts.node_spelling(text, tree, prop) == "url"
+        {
+            let repl = js_escape_string(virt_url)
+            edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
+            replaced.push((n_start, n_end))
+            return
+        }
+    }
+    if nk == .MetaProperty && text[n_start..n_end].starts_with("import") {
+        let repl = "({ url: ${js_escape_string(virt_url)} })"
+        edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
+        replaced.push((n_start, n_end))
+        return
+    }
+    if nk == .CallExpression && jam_ts.node_child_count(tree, n) >= 2
+        && jam_ts.node_kind(tree, jam_ts.node_child(tree, n, 1)) == .StringLiteral
+    {
+        let callee = jam_ts.node_first_child(tree, n)
+        if jam_ts.node_kind(tree, callee) == .ImportKeyword {
+            let spec = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
+            if lookup_dep_id_any(deps, dep_map, spec) is .Some(tid) {
+                let repl = if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                    "Promise.resolve().then(() => __jam_toESM(__cjs_m${tid}()))"
+                } else if infos[tid].needs_lazy_init {
+                    "Promise.resolve().then(() => (__init_m${tid}(), __ns_m${tid}))"
+                } else {
+                    "Promise.resolve().then(() => __ns_m${tid})"
+                }
+                edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
+                replaced.push((n_start, n_end))
+                return
+            }
+        }
+    }
+    for c in jam_ts.node_children(tree, n) {
+        collect_meta_and_dynamic_edits(text, tree, c, virt_url, deps, dep_map, infos, mut edits, mut replaced)
+    }
+}
+
+priv fn collect_unbound_require_edits(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    n: jam_ts.NodeId,
+    bindings: jam_ts.Bindings,
+    deps: [DepEdge],
+    dep_map: Map<str, u64>,
+    infos: [ModInfo],
+    mut edits: Vec<SpanEdit>,
+    mut replaced: Vec<(u64, u64)>,
+) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .CallExpression && jam_ts.node_child_count(tree, n) >= 2
+        && jam_ts.node_kind(tree, jam_ts.node_child(tree, n, 1)) == .StringLiteral
+    {
+        let callee = jam_ts.node_first_child(tree, n)
+        if jam_ts.node_kind(tree, callee) == .Identifier
+            && jam_ts.node_spelling(text, tree, callee) == "require"
+        {
+            let cstart = jam_ts.node_start(tree, callee)
+            let is_bound = if jam_ts.reference_at(bindings, cstart) is .Some(r) {
+                r.symbol != 0u32
+            } else {
+                false
+            }
+            if !is_bound {
+                let spec = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, 1))
+                if lookup_dep_id(deps, dep_map, spec, true) is .Some(tid) {
+                    let n_start = jam_ts.node_start(tree, n)
+                    let n_end = jam_ts.node_end(tree, n)
+                    let repl = if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                        "__cjs_m${tid}()"
+                    } else if infos[tid].needs_lazy_init {
+                        "(__init_m${tid}(), __ns_m${tid})"
+                    } else {
+                        "__ns_m${tid}"
+                    }
+                    edits.push(SpanEdit { start: n_start, end: n_end, text: move repl })
+                    replaced.push((n_start, n_end))
+                    return
+                }
+            }
+        }
+    }
+    for c in jam_ts.node_children(tree, n) {
+        collect_unbound_require_edits(text, tree, c, bindings, deps, dep_map, infos, mut edits, mut replaced)
+    }
+}
+
+// Resolve a module's export `export_name` to a JS expression string (cycle-safe).
+priv fn format_ns_export_block(infos: [ModInfo], i: u64) -> str {
+    let seen_mods: Set<u64> = Set.new()
+    let enames: Vec<str> = []
+    let seen_names: Set<str> = Set.new()
+    collect_all_esm_export_names(infos, i, mut seen_mods, mut enames, mut seen_names)
+    if enames.is_empty() { return "" }
+    let s = "__jam_export(__ns_m$i, {\n"
+    for ei in 0..enames.len() {
+        let ename = enames[ei]
+        let expr = resolve_export_expr(infos, i, ename, 0)
+        let comma = if ei + 1 < enames.len() { "," } else { "" }
+        s.push("  ${js_obj_key(ename)}: () => $expr$comma\n")
+    }
+    s.push("});\n")
+    s
+}
+
+priv fn resolve_export_expr(
+    infos: [ModInfo],
+    mod_id: u64,
+    export_name: str,
+    depth: u64,
+) -> str {
+    if depth >= 32 { return "undefined" }
+    let info = infos[mod_id]
+    if info.is_cjs || info.is_json || info.is_stub {
+        return js_prop_access("__imp_m${mod_id}", export_name)
+    }
+    for ex in info.exports {
+        if ex.export_name == export_name {
+            match ex.kind {
+                .Local(local_nm) => {
+                    if info.local_renames.lookup(local_nm) is .Some(ren) {
+                        return ren
+                    }
+                    for imp in info.imports {
+                        if imp.local_name == local_nm {
+                            return match imp.kind {
+                                .Default => resolve_export_expr(infos, imp.dep_id, "default", depth + 1),
+                                .Named => resolve_export_expr(infos, imp.dep_id, imp.imported_name, depth + 1),
+                                .Namespace => {
+                                    if infos[imp.dep_id].is_cjs || infos[imp.dep_id].is_json || infos[imp.dep_id].is_stub {
+                                        "__imp_m${imp.dep_id}"
+                                    } else {
+                                        "__ns_m${imp.dep_id}"
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    return local_nm.clone()
+                },
+                .DefaultLocal(local_nm) => {
+                    return info.local_renames.lookup(local_nm) ?? local_nm.clone()
+                },
+                .DefaultExpr => {
+                    return info.default_expr_var.clone()
+                },
+                .Reexport(dep_id, imp_nm) => {
+                    return resolve_export_expr(infos, dep_id, imp_nm, depth + 1)
+                },
+                .ReexportDefault(dep_id) => {
+                    return resolve_export_expr(infos, dep_id, "default", depth + 1)
+                },
+                .ReexportNamespace(dep_id) => {
+                    if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
+                        return "__imp_m${dep_id}"
+                    }
+                    return "__ns_m${dep_id}"
+                },
+            }
+        }
+    }
+    // Check `export * from` (excluding `default` per ECMAScript spec).
+    if export_name != "default" {
+        for star_dep in info.export_stars {
+            if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
+                return js_prop_access("__imp_m${star_dep}", export_name)
+            }
+            if has_esm_export(infos, star_dep, export_name, depth + 1) {
+                return resolve_export_expr(infos, star_dep, export_name, depth + 1)
+            }
+        }
+    }
+    // Fallback to namespace property access if unknown (e.g. dynamic CJS star re-export).
+    if info.needs_ns {
+        return js_prop_access("__ns_m${mod_id}", export_name)
+    }
+    "undefined"
+}
+
+priv fn has_esm_export(infos: [ModInfo], mod_id: u64, export_name: str, depth: u64) -> bool {
+    if depth >= 32 { return false }
+    let info = infos[mod_id]
+    if info.is_cjs || info.is_json || info.is_stub { return false }
+    for ex in info.exports {
+        if ex.export_name == export_name { return true }
+    }
+    if export_name != "default" {
+        for star_dep in info.export_stars {
+            if has_esm_export(infos, star_dep, export_name, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn collect_all_esm_export_names(
+    infos: [ModInfo],
+    mod_id: u64,
+    mut seen_mods: Set<u64>,
+    mut out: Vec<str>,
+    mut seen_names: Set<str>,
+) {
+    if seen_mods.contains(mod_id) { return }
+    seen_mods.insert(mod_id)
+    let info = infos[mod_id]
+    if info.is_cjs || info.is_json || info.is_stub { return }
+    for ex in info.exports {
+        if !seen_names.contains(ex.export_name) {
+            seen_names.insert(ex.export_name.clone())
+            out.push(ex.export_name.clone())
+        }
+    }
+    for star_dep in info.export_stars {
+        if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub { continue }
+        let sub_names: Vec<str> = []
+        let sub_seen: Set<str> = Set.new()
+        collect_all_esm_export_names(infos, star_dep, mut seen_mods, mut sub_names, mut sub_seen)
+        for nm in sub_names {
+            if nm != "default" && !seen_names.contains(nm) {
+                seen_names.insert(nm.clone())
+                out.push(nm.clone())
+            }
+        }
+    }
+}
+
+priv fn alloc_unique_name(mut used: Set<str>, preferred: str) -> str {
+    if !used.contains(preferred) {
+        used.insert(preferred.clone())
+        return preferred.clone()
+    }
+    let idx: u64 = 1
+    loop {
+        let cand = "${preferred}_$idx"
+        if !used.contains(cand) {
+            used.insert(cand.clone())
+            return cand
+        }
+        idx += 1
+    }
+}
+
+priv fn assemble_esm_bundle(graph: BundleGraph, workspace_root: str) -> str {
+    let n = graph.modules.len()
+    let infos: Vec<ModInfo> = Vec.with_capacity(n)
+
+    // Phase A: Transpile each module and analyze top-level imports/exports via jam_ts AST.
+    for i in 0..n {
+        let m = graph.modules[i]
+        let is_stub = is_stub_path(m.path)
+        let is_json = m.kind == .Json
+        let is_cjs = m.kind == .Cjs
+        let js = transpile_to_js(m)
+        let info = ModInfo {
+            id: m.id,
+            path: m.path.clone(),
+            virt_url: make_virt_url(m.path, workspace_root),
+            is_cjs,
+            is_json,
+            is_stub,
+            has_eval_or_with: false,
+            needs_lazy_init: false,
+            needs_ns: false,
+            js: move js,
+            default_expr_var: "__jam_m${m.id}_default",
+        }
+        if !is_cjs && !is_json && !is_stub {
+            if parse_module_ast(m.path, .Esm, info.js) is .Some(parsed) {
+                info.has_eval_or_with = has_direct_eval_or_with(info.js, parsed.tree, parsed.root)
+                for stmt in jam_ts.node_children(parsed.tree, parsed.root) {
+                    let sk = jam_ts.node_kind(parsed.tree, stmt)
+                    if sk == .ImportDeclaration {
+                        collect_import_decl_info(info.js, parsed.tree, stmt, m.deps, graph.path_to_id, mut info.imports)
+                    } else if sk == .ExportDeclaration {
+                        collect_export_decl_info(info.js, parsed.tree, stmt, m.deps, graph.path_to_id, mut info)
+                    } else if sk == .ExportAssignment {
+                        info.has_default_export = true
+                        if jam_ts.node_has_children(parsed.tree, stmt) {
+                            let expr = jam_ts.node_last_child(parsed.tree, stmt)
+                            let ek = jam_ts.node_kind(parsed.tree, expr)
+                            if (ek == .FunctionDeclaration || ek == .ClassDeclaration)
+                                && get_decl_name_ident(info.js, parsed.tree, expr) is .Some(dnm)
+                            {
+                                info.exports.push(ModExport { export_name: "default", kind: .DefaultLocal(move dnm) })
+                            } else {
+                                info.exports.push(ModExport { export_name: "default", kind: .DefaultExpr })
+                            }
+                        }
+                    } else if sk == .FunctionDeclaration || sk == .ClassDeclaration {
+                        if find_export_kw(parsed.tree, stmt).is_some() {
+                            if get_decl_name_ident(info.js, parsed.tree, stmt) is .Some(dnm) {
+                                if is_default_exported_decl(parsed.tree, stmt) {
+                                    info.has_default_export = true
+                                    info.exports.push(ModExport { export_name: "default", kind: .DefaultLocal(move dnm) })
+                                } else {
+                                    info.exports.push(ModExport { export_name: dnm.clone(), kind: .Local(move dnm) })
+                                }
+                            } else if is_default_exported_decl(parsed.tree, stmt) {
+                                info.has_default_export = true
+                                info.exports.push(ModExport { export_name: "default", kind: .DefaultExpr })
+                            }
+                        }
+                    } else if sk == .VariableStatement {
+                        if find_export_kw(parsed.tree, stmt).is_some() {
+                            let bnames: Vec<str> = []
+                            collect_var_stmt_binding_names(info.js, parsed.tree, stmt, mut bnames)
+                            for bn in bnames {
+                                info.exports.push(ModExport { export_name: bn.clone(), kind: .Local(bn.clone()) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        infos.push(move info)
+    }
+
+    // Phase B: Determine which modules need namespace objects, lazy init, or CJS->ESM wrappers.
+    let cjs_esm_wrappers: Set<u64> = Set.new()
+    let has_cjs_or_json = false
+    let has_any_ns = false
+    let has_any_lazy_esm = false
+    let has_any_reexport_cjs = false
+
+    for i in 0..n {
+        let m = graph.modules[i]
+        if infos[i].is_cjs || infos[i].is_json || infos[i].is_stub {
+            has_cjs_or_json = true
+        }
+        for imp in infos[i].imports {
+            let dep_id = imp.dep_id
+            if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
+                cjs_esm_wrappers.insert(dep_id)
+                has_cjs_or_json = true
+            } else if imp.kind == .Namespace {
+                infos[dep_id].needs_ns = true
+                has_any_ns = true
+            }
+        }
+        for ex in infos[i].exports {
+            match ex.kind {
+                .ReexportNamespace(dep_id) => {
+                    if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
+                        cjs_esm_wrappers.insert(dep_id)
+                    } else {
+                        infos[dep_id].needs_ns = true
+                        has_any_ns = true
+                    }
+                },
+                .Reexport(dep_id, _) | .ReexportDefault(dep_id) => {
+                    if infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub {
+                        cjs_esm_wrappers.insert(dep_id)
+                    }
+                },
+                _ => {},
+            }
+        }
+        for star_dep in infos[i].export_stars {
+            if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
+                cjs_esm_wrappers.insert(star_dep)
+                has_any_reexport_cjs = true
+                infos[i].needs_ns = true
+                has_any_ns = true
+            }
+        }
+        for d in m.deps {
+            if graph.path_to_id.lookup(d.resolved) is .Some(tid) {
+                if d.is_require {
+                    if !infos[tid].is_cjs && !infos[tid].is_json && !infos[tid].is_stub {
+                        infos[tid].needs_ns = true
+                        infos[tid].needs_lazy_init = true
+                        has_any_ns = true
+                        has_any_lazy_esm = true
+                    }
+                }
+                if d.is_dynamic {
+                    if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                        cjs_esm_wrappers.insert(tid)
+                        has_cjs_or_json = true
+                    } else {
+                        infos[tid].needs_ns = true
+                        has_any_ns = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase C: Allocate collision-free renamed identifiers for all top-level ESM declarations.
+    let used_names: Set<str> = Set.new()
+    // Reserve helper names.
+    for h in [
+        "__jam_defProp", "__jam_getOwnPropNames", "__jam_hasOwnProp", "__jam_getProtoOf",
+        "__jam_create", "__jam_esm", "__jam_cjs", "__jam_export", "__jam_copyProps", "__jam_toESM",
+    ] {
+        used_names.insert(h.clone())
+    }
+    for i in 0..n {
+        if infos[i].is_cjs || infos[i].is_json || infos[i].is_stub || infos[i].has_eval_or_with {
+            continue
+        }
+        let imp_set: Set<str> = Set.new()
+        for imp in infos[i].imports {
+            imp_set.insert(imp.local_name.clone())
+        }
+        if parse_module_ast(infos[i].path, .Esm, infos[i].js) is .Some(parsed) {
+            let b = jam_ts.bind_file(infos[i].js, parsed, jam_ts.BindOptions { javascript: true })
+            let local_ids = jam_ts.scope_locals(b, 0)
+            for sym_id in local_ids {
+                let sname = b.symbols[sym_id.to_u64()].name
+                if sname.is_empty() || imp_set.contains(sname) { continue }
+                let renamed = alloc_unique_name(mut used_names, "__jam_m${i}_$sname")
+                infos[i].local_renames.insert(sname.clone(), move renamed)
+                infos[i].top_level_decls.push(sname.clone())
+            }
+        }
+    }
+
+    // Phase D: Emit standalone ES Module header + minimal helpers.
+    let out = "// Bundled by Jam (ESM)\n"
+    if has_cjs_or_json || has_any_ns || has_any_reexport_cjs {
+        out.push("var __jam_create = Object.create;\n")
+        out.push("var __jam_defProp = Object.defineProperty;\n")
+        out.push("var __jam_getOwnPropDesc = Object.getOwnPropertyDescriptor;\n")
+        out.push("var __jam_getOwnPropNames = Object.getOwnPropertyNames;\n")
+        out.push("var __jam_getProtoOf = Object.getPrototypeOf;\n")
+        out.push("var __jam_hasOwnProp = Object.prototype.hasOwnProperty;\n")
+    }
+    if has_any_lazy_esm {
+        out.push("var __jam_esm = (fn, res) => function __init() {\n")
+        out.push("  return fn && (res = fn(fn = 0)), res;\n")
+        out.push("};\n")
+    }
+    if has_cjs_or_json {
+        out.push("var __jam_cjs = (cb, mod) => function __require() {\n")
+        out.push("  return mod || (0, cb).call((mod = { exports: {} }).exports, mod.exports, mod), mod.exports;\n")
+        out.push("};\n")
+    }
+    if has_any_ns {
+        out.push("var __jam_export = (target, all) => {\n")
+        out.push("  for (var name in all)\n")
+        out.push("    __jam_defProp(target, name, { get: all[name], enumerable: true });\n")
+        out.push("};\n")
+    }
+    if has_cjs_or_json || has_any_reexport_cjs {
+        out.push("var __jam_copyProps = (to, from, except, desc) => {\n")
+        out.push("  if (from && typeof from === \"object\" || typeof from === \"function\") {\n")
+        out.push("    for (let key of __jam_getOwnPropNames(from))\n")
+        out.push("      if (!__jam_hasOwnProp.call(to, key) && key !== except)\n")
+        out.push("        __jam_defProp(to, key, { get: () => from[key], enumerable: !(desc = __jam_getOwnPropDesc(from, key)) || desc.enumerable });\n")
+        out.push("  }\n")
+        out.push("  return to;\n")
+        out.push("};\n")
+        out.push("var __jam_toESM = (mod, isNodeMode, target) => (target = mod != null ? __jam_create(__jam_getProtoOf(mod)) : {}, __jam_copyProps(\n")
+        out.push("  isNodeMode || !mod || !mod.__esModule ? __jam_defProp(target, \"default\", { value: mod, enumerable: true }) : target,\n")
+        out.push("  mod\n")
+        out.push("));\n")
+    }
+
+    // Declare ESM namespace objects up front so live getters work across cycles & dynamic imports.
+    // For lazy-init ESM modules (`needs_lazy_init`), emit `__jam_export(...)` inside `__init_m<id>`
+    // so getters close over declarations scoped inside the lazy factory.
+    for i in 0..n {
+        if infos[i].needs_ns && !infos[i].is_cjs && !infos[i].is_json && !infos[i].is_stub {
+            out.push("var __ns_m$i = {};\n")
+            if !infos[i].needs_lazy_init {
+                out.push(format_ns_export_block(infos, i))
+            }
+        }
+    }
+
+    // Track which CJS->ESM wrappers have already been emitted so we emit each once.
+    let emitted_cjs_esm: Set<u64> = Set.new()
+
+    // Phase E: Emit module bodies in dependency post-order.
+    for i in 0..n {
+        let m = graph.modules[i]
+        let info = infos[i]
+
+        if info.is_stub {
+            out.push("// stub: ${info.path}\n")
+            out.push("var __cjs_m$i = __jam_cjs((exports, module) => { module.exports = {}; });\n")
+            continue
+        }
+        if info.is_json {
+            out.push("// json: ${info.path}\n")
+            out.push("var __cjs_m$i = __jam_cjs((exports, module) => {\n  module.exports = ${info.js.trim()};\n});\n")
+            continue
+        }
+        if info.is_cjs {
+            let body = info.js.clone()
+            if parse_module_ast(info.path, .Cjs, info.js) is .Some(parsed) {
+                let b = jam_ts.bind_file(info.js, parsed, jam_ts.BindOptions { javascript: true })
+                let edits: Vec<SpanEdit> = []
+                let replaced: Vec<(u64, u64)> = []
+                collect_unbound_require_edits(info.js, parsed.tree, parsed.root, b, m.deps, graph.path_to_id, infos, mut edits, mut replaced)
+                collect_meta_and_dynamic_edits(info.js, parsed.tree, parsed.root, info.virt_url, m.deps, graph.path_to_id, infos, mut edits, mut replaced)
+                body = apply_span_edits(info.js, mut edits)
+            }
+            out.push("// cjs: ${info.path}\n")
+            out.push("var __cjs_m$i = __jam_cjs(function(exports, module) {\n")
+            out.push("  var require = function(id) { throw new Error(\"Dynamic require of \\\"\" + id + \"\\\" is not supported in Jam bundle\"); };\n")
+            out.push(body)
+            out.push("\n});\n")
+            continue
+        }
+
+        // Emit any CJS->ESM interop variables required by this ESM module.
+        for imp in info.imports {
+            let dep_id = imp.dep_id
+            if (infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub) && !emitted_cjs_esm.contains(dep_id) {
+                emitted_cjs_esm.insert(dep_id)
+                out.push("var __imp_m$dep_id = __jam_toESM(__cjs_m$dep_id());\n")
+            }
+        }
+        for star_dep in info.export_stars {
+            if (infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub) && !emitted_cjs_esm.contains(star_dep) {
+                emitted_cjs_esm.insert(star_dep)
+                out.push("var __imp_m$star_dep = __jam_toESM(__cjs_m$star_dep());\n")
+            }
+        }
+        for ex in info.exports {
+            match ex.kind {
+                .Reexport(dep_id, _) | .ReexportDefault(dep_id) | .ReexportNamespace(dep_id) => {
+                    if (infos[dep_id].is_cjs || infos[dep_id].is_json || infos[dep_id].is_stub) && !emitted_cjs_esm.contains(dep_id) {
+                        emitted_cjs_esm.insert(dep_id)
+                        out.push("var __imp_m$dep_id = __jam_toESM(__cjs_m$dep_id());\n")
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        // Transform ESM module body using jam_ts AST + Bindings.
+        let body = info.js.clone()
+        if parse_module_ast(info.path, .Esm, info.js) is .Some(parsed) {
+            let b = jam_ts.bind_file(info.js, parsed, jam_ts.BindOptions { javascript: true })
+            let edits: Vec<SpanEdit> = []
+            let replaced: Vec<(u64, u64)> = []
+
+            // 1. Handle ImportDeclaration, ExportDeclaration, ExportAssignment, exported decls.
+            for stmt in jam_ts.node_children(parsed.tree, parsed.root) {
+                let sk = jam_ts.node_kind(parsed.tree, stmt)
+                let ss = jam_ts.node_start(parsed.tree, stmt)
+                let se = jam_ts.node_end(parsed.tree, stmt)
+                if sk == .ImportDeclaration {
+                    let repl = if info.has_eval_or_with {
+                        // In eval/with modules, keep local alias const bindings so eval sees names.
+                        let line = ""
+                        let spec_opt: Option<str> = .None
+                        for c in jam_ts.node_children(parsed.tree, stmt) {
+                            if jam_ts.node_kind(parsed.tree, c) == .StringLiteral {
+                                spec_opt = .Some(jam_ts.node_spelling(info.js, parsed.tree, c))
+                                break
+                            }
+                        }
+                        if spec_opt is .Some(sp) {
+                            if lookup_dep_id(m.deps, graph.path_to_id, sp, false) is .Some(tid) {
+                                let tmp_imps: Vec<ModImport> = []
+                                collect_import_decl_info(info.js, parsed.tree, stmt, m.deps, graph.path_to_id, mut tmp_imps)
+                                for ti in tmp_imps {
+                                    let expr = match ti.kind {
+                                        .Default => resolve_export_expr(infos, tid, "default", 0),
+                                        .Named => resolve_export_expr(infos, tid, ti.imported_name, 0),
+                                        .Namespace => {
+                                            if infos[tid].is_cjs || infos[tid].is_json || infos[tid].is_stub {
+                                                "__imp_m$tid"
+                                            } else {
+                                                "__ns_m$tid"
+                                            }
+                                        },
+                                    }
+                                    line.push("const ${ti.local_name} = $expr; ")
+                                }
+                            }
+                        }
+                        line
+                    } else {
+                        ""
+                    }
+                    edits.push(SpanEdit { start: ss, end: se, text: move repl })
+                    replaced.push((ss, se))
+                } else if sk == .ExportDeclaration {
+                    edits.push(SpanEdit { start: ss, end: se, text: "" })
+                    replaced.push((ss, se))
+                } else if sk == .ExportAssignment {
+                    if jam_ts.node_has_children(parsed.tree, stmt) {
+                        let expr = jam_ts.node_last_child(parsed.tree, stmt)
+                        let ek = jam_ts.node_kind(parsed.tree, expr)
+                        let es = jam_ts.node_start(parsed.tree, expr)
+                        if (ek == .FunctionDeclaration || ek == .ClassDeclaration)
+                            && get_decl_name_ident(info.js, parsed.tree, expr) is .Some(_)
+                        {
+                            edits.push(SpanEdit { start: ss, end: es, text: "" })
+                            replaced.push((ss, es))
+                        } else {
+                            let ee = jam_ts.node_end(parsed.tree, expr)
+                            edits.push(SpanEdit { start: ss, end: es, text: "var ${info.default_expr_var} = (" })
+                            replaced.push((ss, es))
+                            edits.push(SpanEdit { start: ee, end: ee, text: ")" })
+                        }
+                    }
+                } else if sk == .FunctionDeclaration || sk == .ClassDeclaration {
+                    if find_export_kw(parsed.tree, stmt) is .Some((ks, ke)) {
+                        if is_default_exported_decl(parsed.tree, stmt) {
+                            let def_end = ke
+                            for c in jam_ts.node_children(parsed.tree, stmt) {
+                                if jam_ts.node_kind(parsed.tree, c) == .DefaultKeyword {
+                                    def_end = jam_ts.node_end(parsed.tree, c)
+                                    break
+                                }
+                            }
+                            if get_decl_name_ident(info.js, parsed.tree, stmt).is_some() {
+                                edits.push(SpanEdit { start: ks, end: def_end, text: "" })
+                                replaced.push((ks, def_end))
+                            } else {
+                                edits.push(SpanEdit { start: ks, end: def_end, text: "var ${info.default_expr_var} = (" })
+                                replaced.push((ks, def_end))
+                                edits.push(SpanEdit { start: se, end: se, text: ");" })
+                            }
+                        } else {
+                            edits.push(SpanEdit { start: ks, end: ke, text: "" })
+                            replaced.push((ks, ke))
+                        }
+                    }
+                } else if sk == .VariableStatement {
+                    if find_export_kw(parsed.tree, stmt) is .Some((ks, ke)) {
+                        edits.push(SpanEdit { start: ks, end: ke, text: "" })
+                        replaced.push((ks, ke))
+                    }
+                }
+            }
+
+            // 2. Rewrite `import.meta(.url)`, dynamic `import()`, and unbound `require()`.
+            collect_meta_and_dynamic_edits(info.js, parsed.tree, parsed.root, info.virt_url, m.deps, graph.path_to_id, infos, mut edits, mut replaced)
+            collect_unbound_require_edits(info.js, parsed.tree, parsed.root, b, m.deps, graph.path_to_id, infos, mut edits, mut replaced)
+
+            // 3. Apply binder-backed top-level renaming & live import substitution.
+            if !info.has_eval_or_with {
+                let sym_target: Map<u64, str> = Map.new()
+                let imp_lookup: Map<str, ModImport> = Map.new()
+                for imp in info.imports {
+                    imp_lookup.insert(imp.local_name.clone(), imp.clone())
+                }
+                for sym_id_u32 in jam_ts.scope_locals(b, 0) {
+                    let sym_id = sym_id_u32.to_u64()
+                    let sname = b.symbols[sym_id].name
+                    if sname.is_empty() { continue }
+                    let target_expr = if imp_lookup.lookup(sname) is .Some(imp) {
+                        match imp.kind {
+                            .Default => resolve_export_expr(infos, imp.dep_id, "default", 0),
+                            .Named => resolve_export_expr(infos, imp.dep_id, imp.imported_name, 0),
+                            .Namespace => {
+                                if infos[imp.dep_id].is_cjs || infos[imp.dep_id].is_json || infos[imp.dep_id].is_stub {
+                                    "__imp_m${imp.dep_id}"
+                                } else {
+                                    "__ns_m${imp.dep_id}"
+                                }
+                            },
+                        }
+                    } else if info.local_renames.lookup(sname) is .Some(renamed) {
+                        renamed
+                    } else {
+                        continue
+                    }
+                    let exp_sym_id = jam_ts.symbol_exported(b.symbols[sym_id]).to_u64()
+                    if exp_sym_id != 0 {
+                        sym_target.insert(exp_sym_id, target_expr.clone())
+                    }
+                    sym_target.insert(sym_id, move target_expr)
+                }
+
+                let special_pos: Map<u64, u8> = Map.new()
+                collect_special_rename_positions(parsed.tree, parsed.root, mut special_pos)
+
+                // Rename declaration sites for local top-level symbols (skipping import decls).
+                for sym_id_u32 in jam_ts.scope_locals(b, 0) {
+                    let sym_id = sym_id_u32.to_u64()
+                    let sname = b.symbols[sym_id].name
+                    if sname.is_empty() || imp_lookup.contains(sname) { continue }
+                    let target = sym_target.lookup(sym_id) ?? { continue }
+                    for site in jam_ts.symbol_declarations(b, b.symbols[sym_id]) {
+                        let ds = site.name.start.to_u64()
+                        let de = site.name.end.to_u64()
+                        if de <= ds || de > info.js.len() { continue }
+                        if span_overlaps_any(replaced, ds, de) { continue }
+                        let repl = if (special_pos.lookup(ds) ?? 0u8) == 2u8 {
+                            "${info.js[ds..de]}: $target"
+                        } else {
+                            target.clone()
+                        }
+                        edits.push(SpanEdit { start: ds, end: de, text: move repl })
+                    }
+                }
+
+                // Rename every resolved reference to top-level/imported symbols.
+                for r in b.references {
+                    let sym_id = r.symbol.to_u64()
+                    if sym_id == 0 { continue }
+                    let target = sym_target.lookup(sym_id) ?? { continue }
+                    let rs = r.span.start.to_u64()
+                    let re = r.span.end.to_u64()
+                    if re <= rs || re > info.js.len() { continue }
+                    if span_overlaps_any(replaced, rs, re) { continue }
+                    let repl = if (special_pos.lookup(rs) ?? 0u8) == 1u8 {
+                        "${info.js[rs..re]}: $target"
+                    } else {
+                        target.clone()
+                    }
+                    edits.push(SpanEdit { start: rs, end: re, text: move repl })
+                }
+            }
+
+            body = apply_span_edits(info.js, mut edits)
+        }
+
+        out.push("// esm: ${info.path}\n")
+        if info.needs_lazy_init {
+            out.push("var __init_m$i = __jam_esm(() => {\n")
+            out.push(body)
+            out.push("\n")
+            if info.needs_ns {
+                out.push(format_ns_export_block(infos, i))
+            }
+            out.push("});\n")
+        } else {
+            out.push(body)
+            out.push("\n")
+        }
+
+        // Propagate any `export * from '<cjs>'` live getters onto this module's namespace object.
+        for star_dep in info.export_stars {
+            if infos[star_dep].is_cjs || infos[star_dep].is_json || infos[star_dep].is_stub {
+                out.push("__jam_copyProps(__ns_m$i, __imp_m$star_dep, \"default\");\n")
+            }
+        }
+    }
+
+    // Phase F: Emit clean ES Module exports for the entry module.
+    let entry_id = graph.path_to_id.lookup(graph.entry_path) ?? 0
+    let entry_info = infos[entry_id]
+    if entry_info.is_cjs || entry_info.is_json || entry_info.is_stub {
+        out.push("var __entry_cjs = __jam_toESM(__cjs_m$entry_id());\n")
+        out.push("export default __entry_cjs.default;\n")
+    } else {
+        if entry_info.has_default_export {
+            let def_expr = resolve_export_expr(infos, entry_id, "default", 0)
+            out.push("export default $def_expr;\n")
+        }
+        let seen_mods: Set<u64> = Set.new()
+        let enames: Vec<str> = []
+        let seen_names: Set<str> = Set.new()
+        collect_all_esm_export_names(infos, entry_id, mut seen_mods, mut enames, mut seen_names)
+        let exp_idx: u64 = 0
+        for ename in enames {
+            if ename == "default" { continue }
+            let expr = resolve_export_expr(infos, entry_id, ename, 0)
+            if is_valid_js_ident(expr) {
+                out.push("export { $expr as $ename };\n")
+            } else {
+                out.push("var __jam_exp_$exp_idx = $expr;\nexport { __jam_exp_$exp_idx as $ename };\n")
+                exp_idx += 1
+            }
+        }
+    }
+    out
+}
+
+/// Crawl, link, constant-fold, DCE, and bundle a whole-program Worker dependency graph
+/// into a standalone ES Module (`export default ...`) evaluated via QuickJS-NG `JS_EVAL_TYPE_MODULE`.
 pub fn bundle_worker_graph(
     vfs: ModuleVfs,
     entry_path: str,
     opts: BundleOptions = BundleOptions {},
 ) -> BundleGraph fails { BundleError } {
-    let norm_entry = std.path.normalize(entry_path)
-    let graph = BundleGraph { entry_path: norm_entry.clone() }
+    if vfs.max_modules_exceeded {
+        fail BundleError { message: "module graph exceeded max_modules limit", path: entry_path.clone() }
+    }
+    let norm_entry = if !vfs.entry_canonical.is_empty() && entry_path == vfs.entry_canonical {
+        vfs.entry_canonical.clone()
+    } else if is_stub_path(entry_path) {
+        entry_path.clone()
+    } else {
+        std.path.normalize(entry_path)
+    }
+    let graph = BundleGraph { entry_path: norm_entry.clone(), is_esm_bundle: true }
     let visiting: Set<str> = Set.new()
     let visited: Set<str> = Set.new()
-    crawl_module(vfs, norm_entry, opts, mut graph, mut visiting, mut visited)?
-
-    // Assemble QuickJS-NG fallback bundle with circular-safe CJS/ESM module registry.
-    let js = "(function() {\n"
-    js.push("  const __jam_factories = {};\n")
-    js.push("  const __jam_cache = {};\n")
-    js.push("  function __jam_req(id) {\n")
-    js.push("    if (__jam_cache[id]) return __jam_cache[id].exports;\n")
-    js.push("    const module = { exports: {} };\n")
-    js.push("    __jam_cache[id] = module;\n")
-    js.push("    __jam_factories[id](module, module.exports, __jam_req);\n")
-    js.push("    return module.exports;\n")
-    js.push("  }\n")
-    for m in graph.modules {
-        let body = transpile_module_for_qjs(m, graph.path_to_id)
-        js.push("  __jam_factories[${m.id}] = function(module, exports, require) {\n")
-        js.push(body)
-        js.push("\n  };\n")
-    }
-    let entry_id = graph.path_to_id.lookup(graph.entry_path) ?? 0
-    js.push("  const __entry = __jam_req($entry_id);\n")
-    js.push("  globalThis.__jam_entry = (__entry && __entry.default) ? __entry.default : __entry;\n")
-    js.push("})();\n")
-    graph.fallback_js = move js
+    let chain: Vec<str> = []
+    crawl_module(vfs, norm_entry, opts, mut graph, mut visiting, mut visited, mut chain)?
+    graph.fallback_js = assemble_esm_bundle(graph, vfs.workspace_root)
     graph
 }

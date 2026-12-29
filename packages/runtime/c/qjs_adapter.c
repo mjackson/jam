@@ -70,6 +70,8 @@ struct JamQjsContext {
     uint32_t next_timer_id;
     /* Tamper-proof hidden JS `+` helper (never stored on globalThis). */
     JSValue add_fn;
+    /* Native ES module default/namespace entry (avoids polluting globalThis.__jam_entry). */
+    JSValue entry_obj;
 };
 
 static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
@@ -523,6 +525,7 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
     wrap->add_fn = JS_UNDEFINED;
+    wrap->entry_obj = JS_UNDEFINED;
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
@@ -555,6 +558,8 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     if (ctx->ctx) {
         JS_FreeValue(ctx->ctx, ctx->add_fn);
         ctx->add_fn = JS_UNDEFINED;
+        JS_FreeValue(ctx->ctx, ctx->entry_obj);
+        ctx->entry_obj = JS_UNDEFINED;
         for (size_t i = 0; i < JAM_QJS_MAX_TIMERS; i++) {
             free_timer_slot(ctx->ctx, &ctx->timers[i]);
         }
@@ -716,6 +721,199 @@ int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_l
     }
     JS_FreeValue(ctx->ctx, val);
     return 0;
+}
+
+static void log_qjs_exc(JSContext *js_ctx, const char *prefix) {
+    JSValue exc = JS_GetException(js_ctx);
+    const char *msg = JS_ToCString(js_ctx, exc);
+    if (msg) {
+        fprintf(stderr, "%s: %s\n", prefix, msg);
+        JS_FreeCString(js_ctx, msg);
+    } else if (JS_HasException(js_ctx)) {
+        JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+    }
+    JS_FreeValue(js_ctx, exc);
+}
+
+static int32_t eval_and_bind_module(JamQjsContext *ctx, JSValue mod_obj, const char *label) {
+    if (JS_VALUE_GET_TAG(mod_obj) != JS_TAG_MODULE) {
+        JS_FreeValue(ctx->ctx, mod_obj);
+        return -2;
+    }
+    JSModuleDef *mod = (JSModuleDef *)JS_VALUE_GET_PTR(mod_obj);
+    if (JS_ResolveModule(ctx->ctx, mod_obj) < 0) {
+        log_qjs_exc(ctx->ctx, label);
+        JS_FreeValue(ctx->ctx, mod_obj);
+        return -3;
+    }
+    /* JS_EvalFunction takes ownership of mod_obj. */
+    JSValue eval_res = JS_EvalFunction(ctx->ctx, mod_obj);
+    if (JS_IsException(eval_res)) {
+        log_qjs_exc(ctx->ctx, label);
+        return -4;
+    }
+
+    /* QuickJS-NG always returns a Promise from module evaluation; drain microtasks
+     * (supporting top-level await) and surface rejections loudly. */
+    if (JS_PromiseState(ctx->ctx, eval_res) == JS_PROMISE_PENDING) {
+        int jobs = 0;
+        const int kMaxInitJobs = 100000;
+        while (JS_IsJobPending(ctx->rt) && jobs < kMaxInitJobs) {
+            JSContext *jctx = NULL;
+            int jrc = JS_ExecutePendingJob(ctx->rt, &jctx);
+            if (jrc < 0) {
+                if (jctx) {
+                    log_qjs_exc(jctx, label);
+                }
+                JS_FreeValue(ctx->ctx, eval_res);
+                return -5;
+            }
+            if (jrc == 0) {
+                break;
+            }
+            jobs++;
+        }
+    }
+
+    JSPromiseStateEnum pst = JS_PromiseState(ctx->ctx, eval_res);
+    if (pst == JS_PROMISE_REJECTED) {
+        JSValue reason = JS_PromiseResult(ctx->ctx, eval_res);
+        const char *msg = JS_ToCString(ctx->ctx, reason);
+        if (msg) {
+            fprintf(stderr, "%s (rejected): %s\n", label, msg);
+            JS_FreeCString(ctx->ctx, msg);
+        } else if (JS_HasException(ctx->ctx)) {
+            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
+        }
+        JS_FreeValue(ctx->ctx, reason);
+        JS_FreeValue(ctx->ctx, eval_res);
+        return -6;
+    }
+    if (pst == JS_PROMISE_PENDING) {
+        fprintf(stderr, "%s: unresolved top-level await during module init\n", label);
+        JS_FreeValue(ctx->ctx, eval_res);
+        return -7;
+    }
+    JS_FreeValue(ctx->ctx, eval_res);
+
+    JSValue ns = JS_GetModuleNamespace(ctx->ctx, mod);
+    if (JS_IsException(ns)) {
+        log_qjs_exc(ctx->ctx, label);
+        return -8;
+    }
+    JSValue def = JS_GetPropertyStr(ctx->ctx, ns, "default");
+    JS_FreeValue(ctx->ctx, ctx->entry_obj);
+    ctx->entry_obj = JS_UNDEFINED;
+    if (JS_IsException(def)) {
+        JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
+        ctx->entry_obj = ns;
+    } else if (!JS_IsUndefined(def) && !JS_IsNull(def)) {
+        ctx->entry_obj = def;
+        JS_FreeValue(ctx->ctx, ns);
+    } else {
+        JS_FreeValue(ctx->ctx, def);
+        ctx->entry_obj = ns;
+    }
+    return 0;
+}
+
+int32_t jam_qjs_compile_module_bytecode(
+    const uint8_t *code,
+    size_t code_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (!code || !out_len || code_len > 64u * 1024u * 1024u) {
+        return -1;
+    }
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt) {
+        return -2;
+    }
+    JS_SetMaxStackSize(rt, 2u * 1024u * 1024u);
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return -3;
+    }
+    char *src = (char *)malloc(code_len + 1u);
+    if (!src) {
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -4;
+    }
+    memcpy(src, code, code_len);
+    src[code_len] = '\0';
+
+    JSValue obj = JS_Eval(ctx, src, code_len, "<jam:bundle>", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(src);
+    if (JS_IsException(obj)) {
+        log_qjs_exc(ctx, "jam_qjs_compile_module_bytecode error");
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -5;
+    }
+
+    size_t bc_len = 0;
+    uint8_t *bc = JS_WriteObject(ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+    JS_FreeValue(ctx, obj);
+    if (!bc) {
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -6;
+    }
+
+    *out_len = bc_len;
+    int32_t rc = 0;
+    if (out_buf && bc_len <= out_cap) {
+        memcpy(out_buf, bc, bc_len);
+    } else {
+        rc = -7;
+    }
+    js_free(ctx, bc);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return rc;
+}
+
+int32_t jam_qjs_load_module_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len) {
+    if (!ctx || !ctx->ctx || !bc || bc_len == 0u) {
+        return -1;
+    }
+    JS_UpdateStackTop(ctx->rt);
+    JSValue obj = JS_ReadObject(ctx->ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(obj)) {
+        log_qjs_exc(ctx->ctx, "jam_qjs_load_module_bytecode read error");
+        return -2;
+    }
+    return eval_and_bind_module(ctx, obj, "jam_qjs_load_module_bytecode");
+}
+
+int32_t jam_qjs_load_module_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename) {
+    if (!ctx || !ctx->ctx || !code || code_len > 64u * 1024u * 1024u) {
+        return -1;
+    }
+    JS_UpdateStackTop(ctx->rt);
+    char *buf = (char *)malloc(code_len + 1u);
+    if (!buf) {
+        return -2;
+    }
+    memcpy(buf, code, code_len);
+    buf[code_len] = '\0';
+    JSValue obj = JS_Eval(
+        ctx->ctx,
+        buf,
+        code_len,
+        filename ? filename : "<jam:bundle>",
+        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
+    );
+    free(buf);
+    if (JS_IsException(obj)) {
+        log_qjs_exc(ctx->ctx, "jam_qjs_load_module_script compile error");
+        return -3;
+    }
+    return eval_and_bind_module(ctx, obj, "jam_qjs_load_module_script");
 }
 
 void jam_qjs_run_gc(JamQjsContext *ctx) {
@@ -1165,12 +1363,17 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     }
     JS_UpdateStackTop(req->qjs_ctx->rt);
     JSContext *js_ctx = req->qjs_ctx->ctx;
-    JSValue global = JS_GetGlobalObject(js_ctx);
-    JSValue entry = JS_GetPropertyStr(js_ctx, global, "__jam_entry");
-    JS_FreeValue(js_ctx, global);
-    if (JS_IsException(entry)) {
-        capture_qjs_exception(req, js_ctx);
-        return -4;
+    JSValue entry = JS_UNDEFINED;
+    if (!JS_IsUndefined(req->qjs_ctx->entry_obj) && !JS_IsNull(req->qjs_ctx->entry_obj)) {
+        entry = JS_DupValue(js_ctx, req->qjs_ctx->entry_obj);
+    } else {
+        JSValue global = JS_GetGlobalObject(js_ctx);
+        entry = JS_GetPropertyStr(js_ctx, global, "__jam_entry");
+        JS_FreeValue(js_ctx, global);
+        if (JS_IsException(entry)) {
+            capture_qjs_exception(req, js_ctx);
+            return -4;
+        }
     }
     if (JS_IsUndefined(entry) || JS_IsNull(entry)) {
         JS_FreeValue(js_ctx, entry);

@@ -243,6 +243,95 @@ priv fn audit_workspace_manifests(entry_path: str, vfs: jam_compiler.ModuleVfs) 
     }
 }
 
+pub struct CompileOptions {
+    pub out_path: str = ""
+    pub workspace_root: str = ""
+    pub emit_esm_path: str = ""
+    pub defines: Vec<(str, str)> = []
+    pub keep_ll: bool = false
+}
+
+priv fn write_utf8_output(path: str, content: str) needs { std.sys.Fs } fails { BuildError } {
+    if path.is_empty() || path.starts_with("-") || path.contains("\0") {
+        fail BuildError { message: "unsafe output path '$path'" }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(content.len())
+    for i in 0..content.len() { bytes.push(content.byte(i)) }
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail BuildError { message: "failed to write output file '$path'" }
+        },
+    }
+}
+
+/// Compile a TypeScript/JavaScript worker entry file on disk with explicit workspace root,
+/// `--emit-esm` output, and `--define` replacements.
+pub fn compile_worker_file_with_options(
+    entry_path: str,
+    opts: CompileOptions,
+) -> BuildResult needs { QjsRuntime, JamRuntimeApi, std.sys.Fs } fails { BuildError, std.sys.IoError } {
+    let norm_entry = std.path.normalize(entry_path)
+    let r_opts = jam_compiler.ResolveOptions {
+        workspace_root: opts.workspace_root.clone(),
+        max_modules: 8192,
+    }
+    let vfs = jam_compiler.vfs_load_entry_graph_with_options(norm_entry, r_opts)?
+    let graph_entry = if !vfs.entry_canonical.is_empty() {
+        vfs.entry_canonical.clone()
+    } else {
+        norm_entry.clone()
+    }
+    audit_workspace_manifests(graph_entry, vfs)?
+
+    let b_opts = jam_compiler.BundleOptions {
+        defines: opts.defines.clone(),
+        dce: true,
+    }
+
+    // Emit standalone ESM bundle without invoking clang when only `--emit-esm` is requested.
+    if opts.out_path.is_empty() && !opts.emit_esm_path.is_empty() {
+        let graph = try { jam_compiler.bundle_worker_graph(vfs, graph_entry, b_opts)? } catch {
+            jam_compiler.BundleError { message, .. } => {
+                fail BuildError { message: "bundle failed: $message" }
+            },
+        }
+        write_utf8_output(opts.emit_esm_path, graph.fallback_js)?
+        return BuildResult {
+            ll_path: "",
+            out_path: opts.emit_esm_path.clone(),
+            ir_bytes: 0,
+            artifact_bytes: graph.fallback_js.len(),
+            mode: "esm",
+            modules: graph.modules.len(),
+        }
+    }
+
+    let non_pkg_count: u64 = 0
+    for path in vfs.files.keys() {
+        if path != "package.json" && !path.ends_with("/package.json") && !path.ends_with("/tsconfig.json") && path != "tsconfig.json" {
+            non_pkg_count += 1
+        }
+    }
+    if non_pkg_count == 1 && opts.defines.is_empty() && opts.emit_esm_path.is_empty()
+        && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx"))
+    {
+        if vfs.files.lookup(graph_entry) is .Some(source) {
+            return compile_worker_source(graph_entry, source, opts.out_path, opts.keep_ll)?
+        }
+    }
+    let (ll_text, graph) = try { emit_bundled_worker_ll(vfs, graph_entry, b_opts)? } catch {
+        jam_compiler.BundleError { message, .. } => {
+            fail BuildError { message: "bundle failed: $message" }
+        },
+    }
+    if !opts.emit_esm_path.is_empty() {
+        write_utf8_output(opts.emit_esm_path, graph.fallback_js)?
+    }
+    compile_ll_to_jam(ll_text, opts.out_path, opts.keep_ll, "hybrid", graph.modules.len())?
+}
+
 /// Compile a TypeScript/JavaScript worker entry file on disk (single-file pure AOT
 /// or multi-file ESM/CJS/JSON hybrid bundle) to a verified `JAM1` flat worker image.
 pub fn compile_worker_file(
@@ -250,26 +339,7 @@ pub fn compile_worker_file(
     out_path: str,
     keep_ll: bool = false,
 ) -> BuildResult needs { QjsRuntime, JamRuntimeApi, std.sys.Fs } fails { BuildError, std.sys.IoError } {
-    let norm_entry = std.path.normalize(entry_path)
-    let vfs = jam_compiler.vfs_load_entry_graph(norm_entry)?
-    audit_workspace_manifests(norm_entry, vfs)?
-    let non_pkg_count: u64 = 0
-    for path in vfs.files.keys() {
-        if path != "package.json" && !path.ends_with("/package.json") {
-            non_pkg_count += 1
-        }
-    }
-    if non_pkg_count == 1 && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx")) {
-        if vfs.files.lookup(norm_entry) is .Some(source) {
-            return compile_worker_source(norm_entry, source, out_path, keep_ll)?
-        }
-    }
-    let (ll_text, graph) = try { emit_bundled_worker_ll(vfs, norm_entry)? } catch {
-        jam_compiler.BundleError { message, .. } => {
-            fail BuildError { message: "bundle failed: $message" }
-        },
-    }
-    compile_ll_to_jam(ll_text, out_path, keep_ll, "hybrid", graph.modules.len())?
+    compile_worker_file_with_options(entry_path, CompileOptions { out_path: out_path.clone(), keep_ll })?
 }
 
 /// Compile a bundled multi-file TS/JS/ESM/CJS/JSON worker graph into a hybrid
@@ -282,7 +352,16 @@ pub fn emit_bundled_worker_ll(
     let graph = jam_compiler.bundle_worker_graph(vfs, entry_path, opts)?
     let ir_mod = jam_compiler.lower_hybrid_bundle(graph)
     if !ir_mod.fallback_js.is_empty() {
-        if qjs_compile_bytecode(ir_mod.fallback_js) is .Some(bc) {
+        if ir_mod.fallback_is_esm {
+            let bc = qjs_compile_module_bytecode(ir_mod.fallback_js) ?? {
+                fail jam_compiler.BundleError {
+                    message: "QuickJS ES module bytecode compilation failed (syntax error in generated ESM bundle)",
+                    path: entry_path.clone(),
+                }
+            }
+            ir_mod.fallback_bc = move bc
+            ir_mod.fallback_js = ""
+        } else if qjs_compile_bytecode(ir_mod.fallback_js) is .Some(bc) {
             ir_mod.fallback_bc = move bc
             ir_mod.fallback_js = ""
         }
