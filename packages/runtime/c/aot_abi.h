@@ -87,6 +87,17 @@ typedef struct JamQjsThunkEntry {
     JamQjsThunkFn thunk_fn;
 } JamQjsThunkEntry;
 
+typedef struct JamAotStr {
+    const uint8_t *ptr;
+    uint64_t len;
+} JamAotStr;
+
+typedef struct JamAotArray {
+    void *data;
+    int64_t len;
+    int64_t cap;
+} JamAotArray;
+
 /* Flat function-pointer vtable passed to AOT worker flat images via init_fn. */
 struct JamHostApi {
     uint32_t abi_version;         /* field 0  */
@@ -183,6 +194,80 @@ struct JamHostApi {
         uint64_t hi
     );
     int32_t (*cancel_op)(JamRequestCtx *ctx, uint32_t op_id);   /* field 26 */
+    /* URL, Base64, Number, JSON, Math, String, Arena Array & Multi-type QJS bridge (fields 27-42) */
+    int32_t (*url_parse_path_and_query)(                        /* field 27 */
+        JamRequestCtx *ctx,
+        const uint8_t *input_ptr, uint64_t input_len,
+        const uint8_t *base_ptr, uint64_t base_len,
+        const uint8_t **out_path_ptr, uint64_t *out_path_len,
+        const uint8_t **out_search_ptr, uint64_t *out_search_len
+    );
+    int32_t (*urlsp_get)(                                       /* field 28 */
+        JamRequestCtx *ctx,
+        const uint8_t *search_ptr, uint64_t search_len,
+        const uint8_t *key_ptr, uint64_t key_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    void (*btoa_str)(                                           /* field 29 */
+        JamRequestCtx *ctx,
+        const uint8_t *in_ptr, uint64_t in_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    void (*atob_str)(                                           /* field 30 */
+        JamRequestCtx *ctx,
+        const uint8_t *in_ptr, uint64_t in_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    double (*str_to_f64)(const uint8_t *ptr, uint64_t len);     /* field 31 */
+    void (*json_escape_str)(                                    /* field 32 */
+        JamArena *arena,
+        const uint8_t *in_ptr, uint64_t in_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    double (*math_op_f64)(uint32_t op, double x);               /* field 33: 0=round,1=floor,2=ceil,3=trunc,4=abs */
+    int64_t (*str_index_of)(                                    /* field 34 */
+        const uint8_t *hay_ptr, uint64_t hay_len,
+        const uint8_t *needle_ptr, uint64_t needle_len
+    );
+    int32_t (*str_match)(                                       /* field 35: 0=startsWith,1=endsWith,2=includes */
+        uint32_t op,
+        const uint8_t *hay_ptr, uint64_t hay_len,
+        const uint8_t *needle_ptr, uint64_t needle_len
+    );
+    void (*str_slice)(                                          /* field 36 */
+        const uint8_t *in_ptr, uint64_t in_len,
+        int64_t start, int64_t end, int32_t has_end,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    void (*str_transform)(                                      /* field 37: 0=trim,1=toLowerCase,2=toUpperCase */
+        JamArena *arena, uint32_t op,
+        const uint8_t *in_ptr, uint64_t in_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    void (*str_split_arena)(                                    /* field 38 */
+        JamArena *arena,
+        const uint8_t *in_ptr, uint64_t in_len,
+        const uint8_t *sep_ptr, uint64_t sep_len,
+        JamAotArray *out
+    );
+    int64_t (*arena_array_push)(                                /* field 39 */
+        JamArena *arena,
+        JamAotArray *arr,
+        const void *elem,
+        uint64_t elem_size,
+        uint64_t elem_align
+    );
+    int32_t (*qjs_guard_str)(                                   /* field 40 */
+        JamRequestCtx *ctx,
+        uint64_t jam_val,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
+    int32_t (*qjs_guard_bool)(                                  /* field 41 */
+        JamRequestCtx *ctx,
+        uint64_t jam_val,
+        int32_t *out_bool
+    );
+    uint64_t (*qjs_box_bool)(JamRequestCtx *ctx, int32_t val);  /* field 42 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
