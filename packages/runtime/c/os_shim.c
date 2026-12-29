@@ -24,9 +24,13 @@
 #include <sys/event.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
+#include <linux/futex.h>
+#include <linux/memfd.h>
 #include <sched.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
 
@@ -394,6 +398,261 @@ int32_t jam_os_tcp_local_port(int32_t listen_fd) {
         return (int32_t)ntohs(s6->sin6_port);
     }
     return -1;
+}
+
+/* ---- Per-worker 64 KiB single-slot shared-memory IPC fast-path ---- */
+
+#if defined(__linux__)
+static void jam_shm_futex_wake(uint32_t *addr) {
+    (void)syscall(SYS_futex, addr, FUTEX_WAKE, 1, NULL, NULL, 0);
+}
+#endif
+
+static inline void jam_shm_cpu_pause(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+int32_t jam_os_eventfd_create(void) {
+#if defined(__linux__)
+    int fd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
+    return (fd >= 0) ? (int32_t)fd : -1;
+#else
+    return -1;
+#endif
+}
+
+void jam_os_eventfd_drain(int32_t efd) {
+#if defined(__linux__)
+    if (efd < 0) return;
+    uint64_t val = 0;
+    for (;;) {
+        ssize_t n = read((int)efd, &val, sizeof(val));
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+#else
+    (void)efd;
+#endif
+}
+
+void *jam_os_shm_create(int32_t *out_fd, size_t out_fd_cap) {
+    if (out_fd && out_fd_cap > 0u) out_fd[0] = -1;
+#if defined(__linux__)
+    if (!out_fd || out_fd_cap < 1u) return NULL;
+    int fd = (int)syscall(SYS_memfd_create, "jam-shm", (unsigned int)MFD_CLOEXEC);
+    if (fd < 0) return NULL;
+    if (ftruncate(fd, (off_t)JAM_SHM_SIZE) != 0) {
+        close(fd);
+        return NULL;
+    }
+    void *ptr = mmap(NULL, (size_t)JAM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    memset(ptr, 0, 192u);
+    out_fd[0] = (int32_t)fd;
+    return ptr;
+#else
+    return NULL;
+#endif
+}
+
+void *jam_os_shm_map(int32_t fd) {
+#if defined(__linux__)
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat((int)fd, &st) != 0 || st.st_size != (off_t)JAM_SHM_SIZE) {
+        return NULL;
+    }
+    void *ptr = mmap(NULL, (size_t)JAM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+    return (ptr == MAP_FAILED) ? NULL : ptr;
+#else
+    (void)fd;
+    return NULL;
+#endif
+}
+
+void jam_os_shm_unmap(void *ptr) {
+#if defined(__linux__)
+    if (ptr) {
+        (void)munmap(ptr, (size_t)JAM_SHM_SIZE);
+    }
+#else
+    (void)ptr;
+#endif
+}
+
+void jam_os_shm_signal_state(void *ptr, uint32_t new_state) {
+    if (!ptr) return;
+    JamShmSlot *s = (JamShmSlot *)ptr;
+    __atomic_store_n(&s->state, new_state, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__linux__)
+    if (__atomic_load_n(&s->worker_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+        jam_shm_futex_wake(&s->state);
+    }
+#endif
+}
+
+int32_t jam_os_shm_submit_req(
+    void *ptr,
+    uint32_t stream_id,
+    uint32_t cpu_budget_ms,
+    uint32_t wall_timeout_ms,
+    uint32_t spin_iters,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *target, size_t target_len,
+    const uint8_t *body, size_t body_len
+) {
+    if (!ptr || stream_id == 0u || (!method && method_len > 0u) ||
+        (!target && target_len > 0u) || (!body && body_len > 0u)) {
+        return -1;
+    }
+    if (method_len > 64u || target_len > 4096u ||
+        body_len > (size_t)JAM_SHM_REQ_CAP ||
+        method_len + target_len + body_len > (size_t)JAM_SHM_REQ_CAP) {
+        return -1;
+    }
+    JamShmSlot *s = (JamShmSlot *)ptr;
+    if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != JAM_SHM_STATE_IDLE) {
+        return -1;
+    }
+    s->stream_id = stream_id;
+    s->cpu_budget_ms = cpu_budget_ms;
+    s->wall_timeout_ms = wall_timeout_ms;
+    s->method_len = (uint16_t)method_len;
+    s->target_len = (uint16_t)target_len;
+    s->body_len = (uint32_t)body_len;
+    if (method_len > 0u) memcpy(s->req_buf, method, method_len);
+    if (target_len > 0u) memcpy(s->req_buf + method_len, target, target_len);
+    if (body_len > 0u) memcpy(s->req_buf + method_len + target_len, body, body_len);
+    __atomic_store_n(&s->spin_iters, spin_iters, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->host_sleeping, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->state, JAM_SHM_STATE_REQ_READY, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__linux__)
+    if (__atomic_load_n(&s->worker_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+        jam_shm_futex_wake(&s->state);
+    }
+#endif
+    return 0;
+}
+
+void jam_os_shm_set_host_sleeping(void *ptr, int32_t sleeping) {
+    if (!ptr) return;
+    JamShmSlot *s = (JamShmSlot *)ptr;
+    __atomic_store_n(&s->host_sleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (sleeping) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+}
+
+int32_t jam_os_shm_try_take_res(
+    void *ptr,
+    uint32_t expected_stream_id,
+    uint32_t max_resp_bytes,
+    uint32_t *out_meta, size_t out_meta_cap,
+    uint8_t *out_buf, size_t out_buf_cap
+) {
+    if (!ptr || !out_meta || out_meta_cap < 4u || !out_buf) {
+        return -1;
+    }
+    JamShmSlot *s = (JamShmSlot *)ptr;
+    uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (st == JAM_SHM_STATE_REQ_READY) {
+        return 0;
+    }
+    if (st == JAM_SHM_STATE_FALLBACK) {
+        __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
+        return 2;
+    }
+    if (st != JAM_SHM_STATE_RES_READY) {
+        return -1;
+    }
+    /* Single fetch of untrusted worker-written header fields to prevent TOCTOU. */
+    uint32_t rsid = __atomic_load_n(&s->res_stream_id, __ATOMIC_RELAXED);
+    uint16_t status = __atomic_load_n(&s->res_status, __ATOMIC_RELAXED);
+    uint16_t ct_len = __atomic_load_n(&s->res_ct_len, __ATOMIC_RELAXED);
+    uint32_t body_len = __atomic_load_n(&s->res_body_len, __ATOMIC_RELAXED);
+    uint32_t poisoned = __atomic_load_n(&s->res_poisoned, __ATOMIC_RELAXED);
+    if (rsid != expected_stream_id || ct_len > 1024u || body_len > max_resp_bytes) {
+        return -2;
+    }
+    size_t total = (size_t)ct_len + (size_t)body_len;
+    if (total > (size_t)JAM_SHM_RES_CAP || total > out_buf_cap) {
+        return -2;
+    }
+    if (total > 0u) {
+        memcpy(out_buf, s->res_buf, total);
+    }
+    __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
+    out_meta[0] = (uint32_t)status;
+    out_meta[1] = (uint32_t)ct_len;
+    out_meta[2] = body_len;
+    out_meta[3] = poisoned;
+    return 1;
+}
+
+int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
+    if (!ptr) return -1;
+    JamShmSlot *s = (JamShmSlot *)ptr;
+    uint32_t spin = __atomic_load_n(&s->spin_iters, __ATOMIC_RELAXED);
+    if (spin > 8192u) spin = 8192u;
+    for (uint32_t i = 0u; i < spin; i++) {
+        uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        if (st == JAM_SHM_STATE_REQ_READY) return 1;
+        if (st == JAM_SHM_STATE_FALLBACK) {
+            __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
+            return 2;
+        }
+        if (st == JAM_SHM_STATE_CLOSED) return -1;
+        jam_shm_cpu_pause();
+    }
+#if defined(__linux__)
+    struct pollfd pfd;
+    pfd.fd = (int)ipc_fd;
+    pfd.events = POLLIN;
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 250000000L;
+    for (;;) {
+        uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        if (st == JAM_SHM_STATE_REQ_READY) return 1;
+        if (st == JAM_SHM_STATE_FALLBACK) {
+            __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
+            return 2;
+        }
+        if (st == JAM_SHM_STATE_CLOSED) return -1;
+        if (st != JAM_SHM_STATE_IDLE && st != JAM_SHM_STATE_RES_READY) return -1;
+        __atomic_store_n(&s->worker_sleeping, 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        if (st == JAM_SHM_STATE_IDLE || st == JAM_SHM_STATE_RES_READY) {
+            long frc = syscall(SYS_futex, &s->state, FUTEX_WAIT, st, &ts, NULL, 0);
+            __atomic_store_n(&s->worker_sleeping, 0u, __ATOMIC_RELEASE);
+            if (frc < 0 && errno == ETIMEDOUT) {
+                pfd.revents = 0;
+                int prc = poll(&pfd, 1, 0);
+                if (prc > 0 && (pfd.revents & POLLIN) != 0) {
+                    return 2;
+                }
+                if (prc > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    return -1;
+                }
+            }
+        } else {
+            __atomic_store_n(&s->worker_sleeping, 0u, __ATOMIC_RELEASE);
+        }
+    }
+#else
+    (void)ipc_fd;
+    return 2;
+#endif
 }
 
 int32_t jam_os_tcp_accept(int32_t listen_fd) {

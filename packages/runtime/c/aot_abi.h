@@ -266,6 +266,7 @@ int32_t jam_sched_outbox_cancel_undrained_arm(
 uint32_t jam_sched_outbox_next_op_id(JamSchedOutbox *box);
 uint64_t jam_sched_outbox_next_timer_clock_ns(JamSchedOutbox *box);
 uint64_t jam_sched_outbox_drain(JamSchedOutbox *box, JamSchedEvent *out, size_t out_cap);
+size_t jam_sched_outbox_len(const JamSchedOutbox *box);
 void jam_sched_outbox_clear(JamSchedOutbox *box);
 
 /* Host API vtable passed to AOT flat worker images on load. */

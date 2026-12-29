@@ -8,6 +8,7 @@ priv const WORKER_MAX_HEAD_BYTES: u32 = 16384
 priv const WORKER_MAX_TX_BYTES: u64 = 8388608 // 8 MiB
 priv const WORKER_TX_HIGH_WATER: u64 = 4194304 // 4 MiB
 priv const WORKER_MAX_RX_READ_TURN: u64 = 262144 // 256 KiB
+pub const JAM_SPAWN_FLAG_HAS_SHM: u64 = 0x8000000000000000u64
 priv const WORKER_MAX_BODY_CHUNK: u64 = 65536 // 64 KiB
 priv const WORKER_MAX_WINDOW: i64 = 2147483647 // 0x7FFFFFFF
 
@@ -265,6 +266,7 @@ priv struct WorkerLoopState {
     poisoned_microtasks: bool
     ipc_tx_overflow: bool
     is_first_req: bool
+    limits_acked: bool = false
     sched: WorkerScheduler
     console_rl: jam_web.ConsoleRateLimiter
     log_scratch: Vec<u8>
@@ -576,6 +578,7 @@ priv fn wl_handle_frame(
             if win_bytes > 0 {
                 wl.default_window_bytes = if win_bytes > IPC_MAX_BODY_BYTES { IPC_MAX_BODY_BYTES } else { win_bytes }
             }
+            wl.limits_acked = true
             let empty: Vec<u8> = []
             let _ = wl_queue_frame(mut wl, hdr.stream_id, OP_PONG, 0, empty)
         }
@@ -752,10 +755,30 @@ priv fn worker_process_loop(
     ipc_fd: i32,
     artifact_fd: i32,
     zygote_has_ns: i32,
-    os_mem_limit_bytes: u64,
+    raw_os_mem_limit_bytes: u64,
 ) needs { JamRuntimeApi } {
+    let has_shm = (raw_os_mem_limit_bytes & JAM_SPAWN_FLAG_HAS_SHM) != 0u64
+    let os_mem_limit_bytes = raw_os_mem_limit_bytes & 0x7FFFFFFFFFFFFFFFu64
+    let shm_ptr: Option<std.ffi.MutPtr<u8>> = .None
+    let done_efd: i32 = -1
+    if has_shm {
+        let sfds: [i32; 2] = [-1, -1]
+        let stag: [u8; 4] = [0u8; 4]
+        if JamRuntimeApi.recv_fd2(ipc_fd, mut sfds, mut stag) == 0 {
+            let mapped = JamRuntimeApi.shm_map(sfds[0])
+            if sfds[0] >= 0 { JamRuntimeApi.fd_close(sfds[0]) }
+            if !mapped.is_null() && sfds[1] >= 0 {
+                shm_ptr = .Some(mapped)
+                done_efd = sfds[1]
+            } else if sfds[1] >= 0 {
+                JamRuntimeApi.fd_close(sfds[1])
+            }
+        }
+    }
     let rt = JamRuntimeApi.worker_rt_open(ipc_fd, artifact_fd, zygote_has_ns, os_mem_limit_bytes)
     if rt.is_null() {
+        if shm_ptr is .Some(p) { JamRuntimeApi.shm_unmap(p) }
+        if done_efd >= 0 { JamRuntimeApi.fd_close(done_efd) }
         JamRuntimeApi.zygote_exit(10)
     }
 
@@ -771,6 +794,7 @@ priv fn worker_process_loop(
         poisoned_microtasks: false,
         ipc_tx_overflow: false,
         is_first_req: true,
+        limits_acked: false,
         sched: ws_new(WS_DEFAULT_MAX_HANDLES),
         console_rl: jam_web.web_console_rl_new(),
         log_scratch: move log_scratch,
@@ -795,12 +819,64 @@ priv fn worker_process_loop(
     let shutdown_req = false
     let max_rx_buffered = IPC_HEADER_SIZE + IPC_MAX_PAYLOAD.to_u64()
 
+    let fb_meta: [u64; 5] = [0u64; 5]
     while !shutdown_req && !wl.ipc_tx_overflow {
         if !iq_flush_nonblocking(ipc_fd, mut wl.tx) {
             break
         }
         if wl.poisoned_microtasks && iq_len(wl.tx) == 0 && wl.slot.sm.phase != .SendingBody {
             break
+        }
+
+        // Fast-path: wait directly on 64 KiB memfd SHM slot when idle with zero pending IPC/timers/jobs.
+        if shm_ptr is .Some(sptr)
+            && wl.limits_acked
+            && wl.slot.sm.phase == .Unused
+            && iq_len(wl.tx) == 0
+            && iq_len(wl.rx) == 0
+            && !wl.poisoned_microtasks
+            && ws_next_deadline_ns(wl.sched).is_none()
+            && !(wl.has_qjs && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0)
+        {
+            let wrc = JamRuntimeApi.shm_worker_wait(sptr, ipc_fd)
+            if wrc < 0 {
+                break
+            }
+            if wrc == 1 {
+                let erc = JamRuntimeApi.worker_shm_exec_fast(
+                    wl.rt, sptr, done_efd, wl.default_cpu_timeout_ms, mut fb_meta,
+                )
+                if erc == 0 {
+                    if wl.is_first_req {
+                        wl.is_first_req = false
+                        JamRuntimeApi.worker_rt_trim_after_first_req(wl.rt)
+                    }
+                    continue
+                }
+                if erc == 3 || erc < 0 {
+                    break
+                }
+                // erc == 2: seamless fallback to AF_UNIX for async timers/fetches, logs, or large responses.
+                if wl.is_first_req {
+                    wl.is_first_req = false
+                    JamRuntimeApi.worker_rt_trim_after_first_req(wl.rt)
+                }
+                let sid = fb_meta[0].to_u32()
+                wl.slot.sm.stream_id = sid
+                wl.slot.sm.phase = .Ready
+                wl.slot.sm.send_window = wl.default_window_bytes.to_i64()
+                wl.slot.cpu_budget_ms = fb_meta[1].to_u32()
+                wl.slot.wall_deadline_ns = fb_meta[2]
+                wl.slot.cpu_used_ns = fb_meta[3]
+                wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+                if fb_meta[4] == 1u64 && ws_stream_has_pending_ops(wl.sched, sid) {
+                    worker_sm_mark_suspended(mut wl.slot.sm)
+                } else {
+                    wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+                }
+                continue
+            }
+            // wrc == 2: control/fallback frame pending on ipc_fd; fall through to poll().
         }
 
         let tx_high_water = iq_len(wl.tx) >= WORKER_TX_HIGH_WATER
@@ -1105,6 +1181,8 @@ priv fn worker_process_loop(
         let sid = wl.slot.sm.stream_id
         wl_finish_slot(mut wl, sid)
     }
+    if shm_ptr is .Some(p) { JamRuntimeApi.shm_unmap(p) }
+    if done_efd >= 0 { JamRuntimeApi.fd_close(done_efd) }
     JamRuntimeApi.worker_rt_close(wl.rt, ipc_fd)
     JamRuntimeApi.zygote_exit(0)
 }

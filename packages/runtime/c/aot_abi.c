@@ -642,6 +642,10 @@ uint64_t jam_sched_outbox_drain(JamSchedOutbox *box, JamSchedEvent *out, size_t 
     return (uint64_t)take;
 }
 
+size_t jam_sched_outbox_len(const JamSchedOutbox *box) {
+    return box ? box->len : 0u;
+}
+
 void jam_sched_outbox_clear(JamSchedOutbox *box) {
     if (!box) {
         return;

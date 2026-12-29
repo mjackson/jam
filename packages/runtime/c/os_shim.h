@@ -90,6 +90,74 @@ int32_t jam_os_compile_ll_rlimit(
     const uint8_t *out_path, size_t out_path_len
 );
 
+/* Per-worker 64 KiB single-slot shared-memory IPC fast-path (Linux memfd + futex + eventfd). */
+#define JAM_SHM_SIZE           65536u
+#define JAM_SHM_REQ_CAP        16384u
+#define JAM_SHM_RES_CAP        45056u
+
+#define JAM_SHM_STATE_IDLE     0u
+#define JAM_SHM_STATE_REQ_READY 1u
+#define JAM_SHM_STATE_RES_READY 2u
+#define JAM_SHM_STATE_FALLBACK 3u
+#define JAM_SHM_STATE_CLOSED   4u
+
+#define JAM_SPAWN_FLAG_HAS_SHM 0x8000000000000000ull
+
+typedef struct JamShmSlot {
+    /* Cache line 0: synchronization flags */
+    uint32_t state;
+    uint32_t worker_sleeping;
+    uint32_t host_sleeping;
+    uint32_t spin_iters;
+    uint32_t _pad0[12];
+    /* Cache line 1: host -> worker request header */
+    uint32_t stream_id;
+    uint32_t cpu_budget_ms;
+    uint32_t wall_timeout_ms;
+    uint16_t method_len;
+    uint16_t target_len;
+    uint32_t body_len;
+    uint32_t _pad1[11];
+    /* Cache line 2: worker -> host response header (untrusted by host) */
+    uint32_t res_stream_id;
+    uint16_t res_status;
+    uint16_t res_ct_len;
+    uint32_t res_body_len;
+    uint32_t res_poisoned;
+    uint32_t _pad2[12];
+    /* Inline request and response payload buffers */
+    uint8_t req_buf[JAM_SHM_REQ_CAP];
+    uint8_t res_buf[JAM_SHM_RES_CAP];
+} JamShmSlot;
+
+_Static_assert(sizeof(JamShmSlot) <= JAM_SHM_SIZE, "JamShmSlot exceeds 64KiB");
+
+int32_t jam_os_eventfd_create(void);
+void jam_os_eventfd_drain(int32_t efd);
+void *jam_os_shm_create(int32_t *out_fd, size_t out_fd_cap);
+void *jam_os_shm_map(int32_t fd);
+void jam_os_shm_unmap(void *ptr);
+void jam_os_shm_signal_state(void *ptr, uint32_t new_state);
+int32_t jam_os_shm_submit_req(
+    void *ptr,
+    uint32_t stream_id,
+    uint32_t cpu_budget_ms,
+    uint32_t wall_timeout_ms,
+    uint32_t spin_iters,
+    const uint8_t *method, size_t method_len,
+    const uint8_t *target, size_t target_len,
+    const uint8_t *body, size_t body_len
+);
+void jam_os_shm_set_host_sleeping(void *ptr, int32_t sleeping);
+int32_t jam_os_shm_try_take_res(
+    void *ptr,
+    uint32_t expected_stream_id,
+    uint32_t max_resp_bytes,
+    uint32_t *out_meta, size_t out_meta_cap,
+    uint8_t *out_buf, size_t out_buf_cap
+);
+int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd);
+
 #ifdef __cplusplus
 }
 #endif
