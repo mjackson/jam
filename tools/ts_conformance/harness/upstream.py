@@ -12,7 +12,7 @@ import sys
 _SCRIPTS_DIR = str(Path(__file__).resolve().parents[3] / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from lib.common import host_target, run_checked  # noqa: E402
+from jam_lib.common import host_target, run_checked  # noqa: E402
 
 VERSION = "7.1.2"
 REVISION = "715a8bf8d11b6ffac48be74167ea8caefa09e7a7"

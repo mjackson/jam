@@ -31,7 +31,7 @@ for _p in (
         sys.path.insert(0, _p)
 from http_cpus import placement, unique  # noqa: E402
 from http_report import reports, window_stats  # noqa: E402
-from lib.common import free_port, http_request, run_checked, sha256_bytes, sha256_file  # noqa: E402
+from jam_lib.common import free_port, http_request, run_checked, sha256_bytes, sha256_file  # noqa: E402
 
 T = TypeVar("T")
 

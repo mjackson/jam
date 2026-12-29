@@ -337,6 +337,7 @@ class ManagedProcess:
         *,
         headers: dict[str, str] | None = None,
         timeout: float = 8.0,
+        poll_interval: float = 0.025,
         label: str = "server",
     ) -> tuple[int, dict[str, str], str]:
         assert self.proc is not None
@@ -355,7 +356,7 @@ class ManagedProcess:
                     port, path, headers=headers, timeout=max(0.05, min(1.0, remaining))
                 )
             except (OSError, http.client.HTTPException):
-                time.sleep(min(0.025, max(0.0, deadline - time.monotonic())))
+                time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
         rc = self._check_exited()
         if rc is not None:
             if self._thread is not None:

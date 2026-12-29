@@ -20,7 +20,7 @@ BUNDLE_TEST_BIN = REPO_ROOT / ".cache" / "jam-bundle-test"
 _SCRIPTS_DIR = str(REPO_ROOT / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from lib.common import ManagedProcess, free_port, http_request, run_checked  # noqa: E402
+from jam_lib.common import ManagedProcess, free_port, http_request, run_checked  # noqa: E402
 
 NODE_EVAL_ESM_SCRIPT = r"""
 import fs from "node:fs";

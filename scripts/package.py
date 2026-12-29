@@ -17,9 +17,11 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.changes import get_current_version  # noqa: E402
-from lib.common import (  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from jam_lib.changes import get_current_version  # noqa: E402
+from jam_lib.common import (  # noqa: E402
     ManagedProcess,
     free_port,
     host_target,

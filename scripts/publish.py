@@ -8,18 +8,26 @@ Modes:
                    that introduced `<version>` in `npm/package.json`.
   --release-notes  Write CHANGELOG.md release notes for `<version>` to stdout
                    (or to `--out <file>`).
+  --sbom           Validate `dist/` release archives and write CycloneDX 1.5
+                   SBOM (`jam-sbom.cdx.json`) into `--dist <dir>`.
+  --check-npm      Verify `npm >= 11.5.1` (OIDC Trusted Publishing) and
+                   `npm/package.json` version parity with `--version <ver>`.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.changes import (  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from jam_lib.changes import (  # noqa: E402
     BASELINE_VERSIONS,
     PACKAGE_NAME,
     find_version_introduction_commit,
@@ -28,7 +36,10 @@ from lib.changes import (  # noqa: E402
     get_local_tag_target,
     get_remote_tag_target,
 )
-from lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
+from jam_lib.common import parse_toolchain_version  # noqa: E402
+from jam_lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
+
+RELEASE_TARGETS: tuple[str, ...] = ("darwin-arm64", "linux-x64", "linux-arm64")
 
 
 def _write_outputs(values: dict[str, str]) -> None:
@@ -217,6 +228,104 @@ def run_release_notes(argv: list[str]) -> None:
         sys.stdout.write(body + "\n")
 
 
+def _flag_value(argv: list[str], flag: str) -> str | None:
+    if flag not in argv:
+        return None
+    idx = argv.index(flag)
+    val = argv[idx + 1] if idx + 1 < len(argv) else ""
+    if not val or val.startswith("-"):
+        raise RuntimeError(f"Missing file or value argument for {flag}")
+    return val
+
+
+def run_sbom(argv: list[str]) -> None:
+    version = _flag_value(argv, "--version") or os.environ.get("VERSION") or get_current_version()
+    dist_dir = Path(_flag_value(argv, "--dist") or "dist")
+    expected_archives = sorted(f"jam-{version}-{t}.tar.gz" for t in RELEASE_TARGETS)
+    actual_files = sorted(p.name for p in dist_dir.iterdir())
+    if actual_files != expected_archives:
+        raise RuntimeError(
+            f"Unexpected files in {dist_dir}/: {', '.join(actual_files)}"
+        )
+
+    vendor_text = Path("packages/runtime/vendor/quickjs-ng/VENDOR.txt").read_text(
+        encoding="utf-8"
+    )
+    qjs_match = re.search(r"quickjs-ng commit:\s*([0-9a-f]+)", vendor_text, re.IGNORECASE)
+    if not qjs_match:
+        raise RuntimeError("Could not parse quickjs-ng commit from VENDOR.txt")
+    qjs_commit = qjs_match.group(1)
+
+    blood_version = parse_toolchain_version("workspace.blood")
+
+    npm_pkg = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))
+    if not npm_pkg.get("description"):
+        raise RuntimeError("Could not parse description from npm/package.json")
+
+    sbom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "component": {
+                "type": "application",
+                "name": "jam",
+                "version": version,
+                "description": npm_pkg["description"],
+            },
+        },
+        "components": [
+            {
+                "type": "library",
+                "name": "quickjs-ng",
+                "version": qjs_commit,
+                "licenses": [
+                    {"license": {"id": "MIT"}},
+                    {"license": {"id": "Unicode-3.0"}},
+                ],
+            },
+            {
+                "type": "library",
+                "name": "blood",
+                "version": blood_version,
+                "licenses": [
+                    {"license": {"id": "MIT"}},
+                    {"license": {"id": "Unicode-3.0"}},
+                    {"license": {"id": "Apache-2.0"}},
+                    {"license": {"name": "See share/doc/jam/blood/THIRD-PARTY-NOTICES.md"}},
+                ],
+            },
+        ],
+    }
+    out_path = dist_dir / "jam-sbom.cdx.json"
+    out_path.write_text(json.dumps(sbom, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Wrote SBOM for jam@{version} to {out_path}")
+
+
+def run_check_npm(argv: list[str]) -> None:
+    expected_version = _flag_value(argv, "--version") or os.environ.get("VERSION")
+    if not expected_version:
+        raise RuntimeError("Missing expected version (pass --version or set VERSION)")
+
+    npm_ver = subprocess.check_output(["npm", "--version"], text=True).strip()
+    core_parts = npm_ver.split("-", 1)[0].split("+")[0].split(".")
+    if len(core_parts) < 3:
+        raise RuntimeError(f"Could not parse npm version: {npm_ver}")
+    maj, min_, pat = (int(x) for x in core_parts[:3])
+    ok = maj > 11 or (maj == 11 and (min_ > 5 or (min_ == 5 and pat >= 1)))
+    if not ok:
+        raise RuntimeError(
+            f"npm >= 11.5.1 required for OIDC Trusted Publishing, found {npm_ver}"
+        )
+
+    pkg_ver = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))["version"]
+    if pkg_ver != expected_version:
+        raise RuntimeError(
+            f"npm/package.json version mismatch: expected {expected_version}, found {pkg_ver}"
+        )
+    print(f"npm {npm_ver} ready to publish jam@{pkg_ver}")
+
+
 def main(argv: list[str]) -> int:
     try:
         if "--check" in argv:
@@ -225,10 +334,15 @@ def main(argv: list[str]) -> int:
             run_tag()
         elif "--release-notes" in argv:
             run_release_notes(argv)
+        elif "--sbom" in argv:
+            run_sbom(argv)
+        elif "--check-npm" in argv:
+            run_check_npm(argv)
         else:
             print(
                 "Usage: python3 scripts/publish.py "
-                "[--check | --tag | --release-notes [--out FILE]]",
+                "[--check | --tag | --release-notes [--out FILE] | "
+                "--sbom [--version VER] [--dist DIR] | --check-npm --version VER]",
                 file=sys.stderr,
             )
             return 1
