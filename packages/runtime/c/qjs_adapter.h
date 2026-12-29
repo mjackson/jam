@@ -48,6 +48,11 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx);
 
 /* Concurrent async Promise & timer callbacks driven by the Blood WorkerScheduler outbox */
 #define JAM_FETCH_PENDING 1
+#define JAM_STREAM_FLAG_CLOSED        1u
+#define JAM_STREAM_FLAG_ERRORED       2u
+#define JAM_STREAM_FLAG_PULL_PENDING  4u
+#define JAM_STREAM_FLAG_MORE_BUFFERED 8u
+#define JAM_STREAM_FLAG_POISONED      16u
 void jam_qjs_set_sched_outbox(JamQjsContext *ctx, JamSchedOutbox *outbox);
 uint64_t jam_qjs_drain_sched_events(JamQjsContext *ctx, JamSchedEvent *out, size_t out_cap);
 uint64_t jam_qjs_drain_logs(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap, uint32_t *out_dropped, size_t out_dropped_cap);
@@ -57,6 +62,17 @@ int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCt
 int32_t jam_qjs_has_pending_jobs(const JamQjsContext *ctx);
 int32_t jam_qjs_pump_pending_jobs(JamQjsContext *ctx, JamRequestCtx *req);
 int32_t jam_qjs_finalize_fetch(JamQjsContext *ctx, uint32_t fetch_slot, uint32_t gen, JamRequestCtx *req);
+int32_t jam_qjs_has_active_res_stream(const JamQjsContext *ctx, uint32_t stream_id);
+int32_t jam_qjs_res_stream_needs_pull(const JamQjsContext *ctx);
+int32_t jam_qjs_step_res_stream(
+    JamQjsContext *ctx,
+    JamRequestCtx *req,
+    int32_t invoke_pull,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    uint32_t *out_flags
+);
 void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id);
 
 int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename);

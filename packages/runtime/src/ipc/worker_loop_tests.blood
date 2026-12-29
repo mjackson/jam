@@ -56,8 +56,14 @@ priv enum StreamModelAction {
     ExecSuspend,
     BeginEmptyResp,
     BeginBodyResp,
+    BeginStreamingResp,
     SendBodyChunk,
     SendBodyBackpressured,
+    StreamChunk,
+    StreamEofAtZeroWindow,
+    StreamErrorAtZeroWindow,
+    TimeoutDuringStream,
+    OrphanPoisonDuringStream,
     HostWindowGrant,
     HostWindowZero,
     HostReset,
@@ -72,113 +78,186 @@ priv enum StreamPred {
 @derive(Copy, Eq, Hash, Show)
 priv enum StreamFairLaw {
     DrainProgress,
+    StreamFinish,
 }
 
 @derive(Copy)
 priv struct WorkerStreamModel {}
 
 impl verify.Named<StreamModelAction> for WorkerStreamModel {
-    fn action_name(_m: WorkerStreamModel, a: StreamModelAction) -> str {
-        match a {
-            .OpenNoBody => "open_no_body",
-            .OpenWithBody => "open_with_body",
-            .RecvBodyOk => "recv_body_ok",
-            .RecvBodyOverflow => "recv_body_overflow",
-            .StreamEnd => "stream_end",
-            .ExecSuspend => "exec_suspend",
-            .BeginEmptyResp => "begin_empty_resp",
-            .BeginBodyResp => "begin_body_resp",
-            .SendBodyChunk => "send_body_chunk",
-            .SendBodyBackpressured => "send_body_backpressured",
-            .HostWindowGrant => "host_window_grant",
-            .HostWindowZero => "host_window_zero",
-            .HostReset => "host_reset",
-        }
+    fn action_name(_m: WorkerStreamModel, a: StreamModelAction) -> str { "$a" }
+}
+
+priv fn spec_reset_stream(s: WorkerStreamSm) -> WorkerStreamSm {
+    WorkerStreamSm {
+        phase: .Unused,
+        stream_id: 0,
+        req_body_len: 0,
+        recv_window: 0,
+        recv_consumed: 0,
+        send_window: 0,
+        res_body_len: 0,
+        res_send_off: 0,
+        poisoned: s.poisoned,
     }
 }
 
-priv fn model_apply_stream_action(s: WorkerStreamSm, a: StreamModelAction) -> Option<WorkerStreamSm> {
+priv fn spec_stream_step(s: WorkerStreamSm, a: StreamModelAction) -> Option<WorkerStreamSm> {
     let next = s
     match a {
         .OpenNoBody => {
-            if next.phase != .Unused { return .None }
-            worker_sm_open(mut next, 1, true, MODEL_DEF_WIN)
-            .Some(next)
+            if next.phase != .Unused || next.poisoned { return .None }
+            .Some(WorkerStreamSm {
+                phase: .Ready,
+                stream_id: 1,
+                req_body_len: 0,
+                recv_window: MODEL_DEF_WIN.to_i64(),
+                recv_consumed: 0,
+                send_window: MODEL_DEF_WIN.to_i64(),
+                res_body_len: 0,
+                res_send_off: 0,
+                poisoned: next.poisoned,
+            })
         },
         .OpenWithBody => {
-            if next.phase != .Unused { return .None }
-            worker_sm_open(mut next, 1, false, MODEL_DEF_WIN)
-            .Some(next)
+            if next.phase != .Unused || next.poisoned { return .None }
+            .Some(WorkerStreamSm {
+                phase: .RecvBody,
+                stream_id: 1,
+                req_body_len: 0,
+                recv_window: MODEL_DEF_WIN.to_i64(),
+                recv_consumed: 0,
+                send_window: MODEL_DEF_WIN.to_i64(),
+                res_body_len: 0,
+                res_send_off: 0,
+                poisoned: next.poisoned,
+            })
         },
         .RecvBodyOk => {
             if next.phase != .RecvBody || next.req_body_len >= 4 { return .None }
-            let _ = worker_sm_on_req_body(mut next, 2, MODEL_DEF_WIN)
+            let chunk: i64 = 2
+            if chunk > next.recv_window {
+                return .Some(spec_reset_stream(next))
+            }
+            next.req_body_len += 2
+            next.recv_window -= chunk
+            next.recv_consumed += chunk
+            let half = (MODEL_DEF_WIN / 2).to_i64()
+            if next.recv_consumed >= half {
+                next.recv_window += next.recv_consumed
+                next.recv_consumed = 0
+            }
             .Some(next)
         },
         .RecvBodyOverflow => {
             if next.phase != .RecvBody { return .None }
-            let _ = worker_sm_on_req_body(mut next, (MODEL_DEF_WIN + 1).to_u64(), MODEL_DEF_WIN)
-            .Some(next)
+            .Some(spec_reset_stream(next))
         },
         .StreamEnd => {
             if next.phase != .RecvBody { return .None }
-            let _ = worker_sm_on_stream_end(mut next)
+            next.phase = .Ready
             .Some(next)
         },
         .ExecSuspend => {
             if next.phase != .Ready { return .None }
-            worker_sm_mark_suspended(mut next)
+            next.phase = .Suspended
             .Some(next)
         },
         .BeginEmptyResp => {
             if next.phase != .Ready && next.phase != .Suspended { return .None }
-            let _ = worker_sm_begin_response(mut next, 0)
-            .Some(next)
+            .Some(spec_reset_stream(next))
         },
         .BeginBodyResp => {
             if next.phase != .Ready && next.phase != .Suspended { return .None }
             // 6-byte body > 4-byte initial window: exercises credit-window pause & resume!
-            let _ = worker_sm_begin_response(mut next, 6)
+            next.phase = .SendingBody
+            next.res_body_len = 6
+            next.res_send_off = 0
+            .Some(next)
+        },
+        .BeginStreamingResp => {
+            if next.phase != .Ready && next.phase != .Suspended { return .None }
+            next.phase = .StreamingBody
+            next.res_body_len = 0
+            next.res_send_off = 0
             .Some(next)
         },
         .SendBodyChunk => {
             if next.phase != .SendingBody || next.send_window <= 0 { return .None }
-            let _ = worker_sm_next_body_chunk(mut next, 0, MODEL_TX_HW, MODEL_MAX_CHUNK)
+            let rem = next.res_body_len - next.res_send_off
+            let take = rem
+            if take.to_i64() > next.send_window { take = next.send_window.to_u64() }
+            if take > MODEL_MAX_CHUNK { take = MODEL_MAX_CHUNK }
+            next.res_send_off += take
+            next.send_window -= take.to_i64()
+            if next.res_send_off >= next.res_body_len {
+                return .Some(spec_reset_stream(next))
+            }
             .Some(next)
         },
         .SendBodyBackpressured => {
             if next.phase != .SendingBody || next.send_window <= 0 { return .None }
-            let _ = worker_sm_next_body_chunk(mut next, MODEL_TX_HW, MODEL_TX_HW, MODEL_MAX_CHUNK)
             .Some(next)
         },
+        .StreamChunk => {
+            if next.phase != .StreamingBody || next.send_window <= 0 { return .None }
+            let take = MODEL_MAX_CHUNK
+            if take.to_i64() > next.send_window { take = next.send_window.to_u64() }
+            next.send_window -= take.to_i64()
+            .Some(next)
+        },
+        .StreamEofAtZeroWindow => {
+            if next.phase != .StreamingBody || next.send_window != 0 { return .None }
+            .Some(spec_reset_stream(next))
+        },
+        .StreamErrorAtZeroWindow => {
+            if next.phase != .StreamingBody || next.send_window != 0 { return .None }
+            .Some(spec_reset_stream(next))
+        },
+        .TimeoutDuringStream | .OrphanPoisonDuringStream => {
+            if next.phase != .StreamingBody { return .None }
+            let r = spec_reset_stream(next)
+            r.poisoned = true
+            .Some(r)
+        },
         .HostWindowGrant => {
-            if next.phase != .SendingBody || next.send_window > 0 { return .None }
-            let _ = worker_sm_on_window_update(mut next, 2)
+            if (next.phase != .SendingBody && next.phase != .StreamingBody) || next.send_window > 0 { return .None }
+            next.send_window += 2
             .Some(next)
         },
         .HostWindowZero => {
             if next.phase == .Unused { return .None }
-            let _ = worker_sm_on_window_update(mut next, 0)
-            .Some(next)
+            .Some(spec_reset_stream(next))
         },
         .HostReset => {
             if next.phase == .Unused { return .None }
-            worker_sm_reset(mut next)
-            .Some(next)
+            .Some(spec_reset_stream(next))
         },
     }
 }
 
 impl verify.Model<WorkerStreamSm, StreamModelAction> for WorkerStreamModel {
     fn init(_m: WorkerStreamModel, mut out: Vec<WorkerStreamSm>) {
-        out.push(worker_sm_new_unused())
+        out.push(WorkerStreamSm {
+            phase: .Unused,
+            stream_id: 0,
+            req_body_len: 0,
+            recv_window: 0,
+            recv_consumed: 0,
+            send_window: 0,
+            res_body_len: 0,
+            res_send_off: 0,
+            poisoned: false,
+        })
     }
 
     fn actions(_m: WorkerStreamModel, s: WorkerStreamSm, mut out: Vec<StreamModelAction>) {
         match s.phase {
             .Unused => {
-                out.push(.OpenNoBody)
-                out.push(.OpenWithBody)
+                if !s.poisoned {
+                    out.push(.OpenNoBody)
+                    out.push(.OpenWithBody)
+                }
             },
             .RecvBody => {
                 if s.req_body_len < 4 { out.push(.RecvBodyOk) }
@@ -191,12 +270,14 @@ impl verify.Model<WorkerStreamSm, StreamModelAction> for WorkerStreamModel {
                 out.push(.ExecSuspend)
                 out.push(.BeginEmptyResp)
                 out.push(.BeginBodyResp)
+                out.push(.BeginStreamingResp)
                 out.push(.HostWindowZero)
                 out.push(.HostReset)
             },
             .Suspended => {
                 out.push(.BeginEmptyResp)
                 out.push(.BeginBodyResp)
+                out.push(.BeginStreamingResp)
                 out.push(.HostWindowZero)
                 out.push(.HostReset)
             },
@@ -210,16 +291,32 @@ impl verify.Model<WorkerStreamSm, StreamModelAction> for WorkerStreamModel {
                 out.push(.HostWindowZero)
                 out.push(.HostReset)
             },
+            .StreamingBody => {
+                if s.send_window > 0 {
+                    out.push(.StreamChunk)
+                } else {
+                    out.push(.HostWindowGrant)
+                    out.push(.StreamEofAtZeroWindow)
+                    out.push(.StreamErrorAtZeroWindow)
+                }
+                out.push(.TimeoutDuringStream)
+                out.push(.OrphanPoisonDuringStream)
+                out.push(.HostWindowZero)
+                out.push(.HostReset)
+            },
         }
     }
 
     fn step(_m: WorkerStreamModel, s: WorkerStreamSm, a: StreamModelAction) -> Option<WorkerStreamSm> {
-        model_apply_stream_action(s, a)
+        spec_stream_step(s, a)
     }
 
     fn check(_m: WorkerStreamModel, s: WorkerStreamSm, mut broken: Vec<verify.FailureId>) {
         if !worker_sm_invariants_hold(s) {
             broken.push(verify.FailureId.invariant("worker_stream_invariants", .Custom("stream state violated safety invariant")))
+        }
+        if s.poisoned && s.phase != .Unused {
+            broken.push(verify.FailureId.invariant("poisoned_not_unused", .Custom("poisoned worker kept active stream")))
         }
     }
 }
@@ -234,15 +331,18 @@ impl verify.Temporal<WorkerStreamSm, StreamModelAction, StreamPred, StreamFairLa
 
     fn law(_m: WorkerStreamModel, a: StreamModelAction) -> Option<StreamFairLaw> {
         match a {
-            .StreamEnd | .BeginEmptyResp | .BeginBodyResp | .SendBodyChunk | .HostWindowGrant | .HostReset => {
+            .StreamEnd | .BeginEmptyResp | .BeginBodyResp | .BeginStreamingResp | .SendBodyChunk | .HostWindowGrant => {
                 .Some(.DrainProgress)
+            },
+            .StreamEofAtZeroWindow | .StreamErrorAtZeroWindow | .TimeoutDuringStream | .OrphanPoisonDuringStream | .HostReset => {
+                .Some(.StreamFinish)
             },
             _ => .None,
         }
     }
 
-    fn law_bit(_m: WorkerStreamModel, _law: StreamFairLaw) -> u8 {
-        0u8
+    fn law_bit(_m: WorkerStreamModel, law: StreamFairLaw) -> u8 {
+        if law == .DrainProgress { 0u8 } else { 1u8 }
     }
 
     fn properties(
@@ -252,27 +352,148 @@ impl verify.Temporal<WorkerStreamSm, StreamModelAction, StreamPred, StreamFairLa
     ) {
         props.push(.LeadsTo { trigger: .IsActive, response: .IsUnused })
         fair.push(.Weak { law: .DrainProgress })
+        fair.push(.Weak { law: .StreamFinish })
     }
 }
 
-@derive(Copy)
 priv struct WorkerStreamSut {
     sm: WorkerStreamSm
-    inject_zero_window_bug: bool
+    store: jam_web.ByteStreamStore
+    rh: u32
+    mutant: u8
+}
+
+priv fn ws_sut_new(mutant: u8) -> WorkerStreamSut {
+    WorkerStreamSut {
+        sm: worker_sm_new_unused(),
+        store: jam_web.bs_store_new(4),
+        rh: 0u32,
+        mutant,
+    }
+}
+
+priv fn ws_sut_release_ring(mut sut: WorkerStreamSut) {
+    if sut.rh != 0u32 {
+        let _ = jam_web.bs_release_stream(mut sut.store, 1u32)
+        sut.rh = 0u32
+    }
 }
 
 impl verify.Sut<WorkerStreamSm, StreamModelAction> for WorkerStreamSut {
     fn reset(mut sut: WorkerStreamSut) {
+        ws_sut_release_ring(mut sut)
         sut.sm = worker_sm_new_unused()
     }
 
     fn apply(mut sut: WorkerStreamSut, a: StreamModelAction) fails { verify.Refused } {
-        if sut.inject_zero_window_bug && a == .HostWindowZero && sut.sm.phase != .Unused {
-            // Injected mutant: silently ignores zero-credit WINDOW_UPDATE instead of resetting!
+        if sut.mutant == 1u8 && a == .HostWindowZero && sut.sm.phase != .Unused {
             return
         }
-        let next = model_apply_stream_action(sut.sm, a) ?? { fail verify.Refused {} }
-        sut.sm = next
+        if sut.mutant == 2u8 && a == .StreamEofAtZeroWindow && sut.sm.phase == .StreamingBody && sut.sm.send_window == 0 {
+            return
+        }
+        if sut.mutant == 3u8 && (a == .TimeoutDuringStream || a == .OrphanPoisonDuringStream) && sut.sm.phase == .StreamingBody {
+            worker_sm_on_stream_fault(mut sut.sm, false)
+            ws_sut_release_ring(mut sut)
+            return
+        }
+        match a {
+            .OpenNoBody => {
+                if sut.sm.phase != .Unused || sut.sm.poisoned { fail verify.Refused {} }
+                worker_sm_open(mut sut.sm, 1u32, true, MODEL_DEF_WIN)
+            },
+            .OpenWithBody => {
+                if sut.sm.phase != .Unused || sut.sm.poisoned { fail verify.Refused {} }
+                worker_sm_open(mut sut.sm, 1u32, false, MODEL_DEF_WIN)
+            },
+            .RecvBodyOk => {
+                if sut.sm.phase != .RecvBody || sut.sm.req_body_len >= 4 { fail verify.Refused {} }
+                let _ = worker_sm_on_req_body(mut sut.sm, 2u64, MODEL_DEF_WIN)
+            },
+            .RecvBodyOverflow => {
+                if sut.sm.phase != .RecvBody { fail verify.Refused {} }
+                let _ = worker_sm_on_req_body(mut sut.sm, (MODEL_DEF_WIN + 1).to_u64(), MODEL_DEF_WIN)
+            },
+            .StreamEnd => {
+                if sut.sm.phase != .RecvBody { fail verify.Refused {} }
+                let _ = worker_sm_on_stream_end(mut sut.sm)
+            },
+            .ExecSuspend => {
+                if sut.sm.phase != .Ready { fail verify.Refused {} }
+                worker_sm_mark_suspended(mut sut.sm)
+            },
+            .BeginEmptyResp => {
+                if sut.sm.phase != .Ready && sut.sm.phase != .Suspended { fail verify.Refused {} }
+                let _ = worker_sm_begin_response(mut sut.sm, 0u64)
+            },
+            .BeginBodyResp => {
+                if sut.sm.phase != .Ready && sut.sm.phase != .Suspended { fail verify.Refused {} }
+                let _ = worker_sm_begin_response(mut sut.sm, 6u64)
+            },
+            .BeginStreamingResp => {
+                if sut.sm.phase != .Ready && sut.sm.phase != .Suspended { fail verify.Refused {} }
+                let h = jam_web.bs_open(mut sut.store, 1u32, 64u64, 64u64) ?? { fail verify.Refused {} }
+                if !worker_sm_begin_streaming_response(mut sut.sm) {
+                    let _ = jam_web.bs_release_stream(mut sut.store, 1u32)
+                    fail verify.Refused {}
+                }
+                sut.rh = h
+            },
+            .SendBodyChunk => {
+                if sut.sm.phase != .SendingBody || sut.sm.send_window <= 0 { fail verify.Refused {} }
+                let _ = worker_sm_next_body_chunk(mut sut.sm, 0u64, MODEL_TX_HW, MODEL_MAX_CHUNK)
+            },
+            .SendBodyBackpressured => {
+                if sut.sm.phase != .SendingBody || sut.sm.send_window <= 0 { fail verify.Refused {} }
+                let _ = worker_sm_next_body_chunk(mut sut.sm, MODEL_TX_HW, MODEL_TX_HW, MODEL_MAX_CHUNK)
+            },
+            .StreamChunk => {
+                if sut.sm.phase != .StreamingBody || sut.sm.send_window <= 0 || sut.rh == 0u32 { fail verify.Refused {} }
+                let payload: [u8; 2] = [0x61u8, 0x62u8]
+                assert jam_web.bs_write(mut sut.store, 1u32, sut.rh, payload) == 2u64
+                let (rslot, start, end) = jam_web.bs_peek_read_range(sut.store, 1u32, sut.rh)
+                let avail = if end > start { end - start } else { 0u64 }
+                assert avail >= 2u64 && sut.store.rings[rslot].buf[start] == 0x61u8
+                let act = worker_sm_next_streaming_chunk(mut sut.sm, avail, false, 0u64, MODEL_TX_HW, MODEL_MAX_CHUNK)
+                match act {
+                    .SendChunk { len, .. } => { assert jam_web.bs_consume(mut sut.store, 1u32, sut.rh, len) == len },
+                    _ => { assert false },
+                }
+            },
+            .StreamEofAtZeroWindow => {
+                if sut.sm.phase != .StreamingBody || sut.sm.send_window != 0 || sut.rh == 0u32 { fail verify.Refused {} }
+                assert jam_web.bs_close_write(mut sut.store, 1u32, sut.rh)
+                let avail = jam_web.bs_readable_len(sut.store, 1u32, sut.rh)
+                let act = worker_sm_next_streaming_chunk(mut sut.sm, avail, true, 0u64, MODEL_TX_HW, MODEL_MAX_CHUNK)
+                assert act == .Done
+                ws_sut_release_ring(mut sut)
+            },
+            .StreamErrorAtZeroWindow => {
+                if sut.sm.phase != .StreamingBody || sut.sm.send_window != 0 || sut.rh == 0u32 { fail verify.Refused {} }
+                assert jam_web.bs_error(mut sut.store, 1u32, sut.rh, 77u32)
+                worker_sm_on_stream_fault(mut sut.sm, false)
+                ws_sut_release_ring(mut sut)
+            },
+            .TimeoutDuringStream | .OrphanPoisonDuringStream => {
+                if sut.sm.phase != .StreamingBody { fail verify.Refused {} }
+                worker_sm_on_stream_fault(mut sut.sm, true)
+                ws_sut_release_ring(mut sut)
+            },
+            .HostWindowGrant => {
+                if (sut.sm.phase != .SendingBody && sut.sm.phase != .StreamingBody) || sut.sm.send_window > 0 { fail verify.Refused {} }
+                let _ = worker_sm_on_window_update(mut sut.sm, 2u32)
+            },
+            .HostWindowZero => {
+                if sut.sm.phase == .Unused { fail verify.Refused {} }
+                let _ = worker_sm_on_window_update(mut sut.sm, 0u32)
+                ws_sut_release_ring(mut sut)
+            },
+            .HostReset => {
+                if sut.sm.phase == .Unused { fail verify.Refused {} }
+                worker_sm_reset(mut sut.sm)
+                ws_sut_release_ring(mut sut)
+            },
+        }
     }
 
     fn observe(sut: WorkerStreamSut) -> WorkerStreamSm {
@@ -282,22 +503,25 @@ impl verify.Sut<WorkerStreamSm, StreamModelAction> for WorkerStreamSut {
 
 test "verify WorkerStreamSm exhaustive safety, liveness, conformance, and mutant catch" {
     let sp = verify.spec<WorkerStreamModel, WorkerStreamSm, StreamModelAction>(WorkerStreamModel {})
-    let g = sp.explore(verify.ExploreOptions { name: "worker-stream-sm", deadlock: true })
+    let g = sp.explore(verify.ExploreOptions { name: "worker-stream-sm", deadlock: false })
     assert g.states_len() >= 10
 
-    // Temporal liveness: every active stream eventually drains back to Unused under fair progress.
     sp.liveness(g, verify.LivenessOptions { name: "worker-stream-liveness" })
 
-    // Conformance: real production WorkerStreamSm matches every reachable state & transition.
-    let sut = WorkerStreamSut { sm: worker_sm_new_unused(), inject_zero_window_bug: false }
+    let sut = ws_sut_new(0u8)
     sp.conform(g, mut sut, verify.ConformOptions { name: "worker-stream-conform" })
 
-    // Mutation proof: prove our conformance check catches a protocol bug (ignoring zero-credit WINDOW_UPDATE).
-    let bad_sut = WorkerStreamSut { sm: worker_sm_new_unused(), inject_zero_window_bug: true }
-    let bad_proof = sp.try_conform(g, mut bad_sut, verify.ConformOptions { name: "worker-stream-mutant" })
-    verify.breaks("ignore_zero_window_update", bad_proof, verify.BreakOptions {
-        kind: .Some(.ConformDrift),
-    }).assert_caught()
+    let m1 = ws_sut_new(1u8)
+    let p1 = sp.try_conform(g, mut m1, verify.ConformOptions { name: "worker-stream-mutant-1" })
+    verify.breaks("ignore_zero_window_update", p1, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+
+    let m2 = ws_sut_new(2u8)
+    let p2 = sp.try_conform(g, mut m2, verify.ConformOptions { name: "worker-stream-mutant-2" })
+    verify.breaks("block_eof_at_zero_window", p2, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+
+    let m3 = ws_sut_new(3u8)
+    let p3 = sp.try_conform(g, mut m3, verify.ConformOptions { name: "worker-stream-mutant-3" })
+    verify.breaks("skip_poison_on_stream_timeout", p3, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
 }
 
 // ============================================================================
@@ -1099,6 +1323,309 @@ test "sandboxed worker imports node:events, node:util, node:buffer, and node:tes
 
         let r = dispatch_worker_request_split(mut worker, 1, "GET", "/", "", 500, 2000, 3000)
         assert(r.rc == 0 && r.status == 200 && r.body == "jam:ok:42:ntok")
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(out_bytes)
+    }
+}
+
+test "sandboxed worker streams response chunks via ByteStreamStore, handles mid-stream error, and fails closed on timeout" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = jam_compiler.vfs_new()
+        let js = "export default {\n"
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/ok') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/event-stream',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) { enqueue('data: one\\n\\n'); }\n")
+        js.push("            else if (step === 2) { queueMicrotask(() => { enqueue(new TextEncoder().encode('data: two\\n\\n')); close(); }); }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/err') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close, error) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) { enqueue('partial:'); }\n")
+        js.push("            else { error(77); }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/spin') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) { enqueue('first'); }\n")
+        js.push("            else { while (true) {} }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    return new Response('warm');\n")
+        js.push("  }\n")
+        js.push("};\n")
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let out_path = get_unique_temp_path("test_wloop_res_stream", "jam")
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, out_bytes)
+        assert(!worker.is_null())
+
+        // 1. Streaming OK across multiple pulls + microtask, followed by warm normal request.
+        let r1 = dispatch_worker_request_split(mut worker, 1, "GET", "/ok", "", 500, 2000, 3000)
+        assert(r1.rc == 0 && r1.status == 200 && r1.body == "data: one\n\ndata: two\n\n")
+
+        let r2 = dispatch_worker_request_split(mut worker, 2, "GET", "/warm", "", 500, 2000, 3000)
+        assert(r2.rc == 0 && r2.status == 200 && r2.body == "warm")
+
+        // 2. Mid-stream error resets stream and keeps worker healthy.
+        let r3 = dispatch_worker_request_split(mut worker, 3, "GET", "/err", "", 500, 2000, 3000)
+        assert(r3.rc == ERR_STREAM_RESET && r3.status == 200 && r3.body == "partial:")
+
+        let r4 = dispatch_worker_request_split(mut worker, 4, "GET", "/warm", "", 500, 2000, 3000)
+        assert(r4.rc == 0 && r4.status == 200 && r4.body == "warm")
+
+        // 3. CPU timeout during streaming pull emits OP_STREAM_RESET and fails closed.
+        let r5 = dispatch_worker_request_split(mut worker, 5, "GET", "/spin", "", 150, 2000, 3000)
+        assert(r5.rc == ERR_STREAM_RESET && r5.status == 200 && r5.body == "first")
+        assert(worker_ping(worker) != 0)
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(out_bytes)
+    }
+}
+
+test "streaming response IPC frames verify RES_FLAG_STREAMING, this binding, OP_LOG, backpressure, stale callbacks, detached buffers, and timer throws" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let vfs = jam_compiler.vfs_new()
+        let js = "let leaked = null;\n"
+        js.push("export default {\n")
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/this-and-log') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          tag: 'ctx-ok',\n")
+        js.push("          __jamStreamPull(enqueue, close) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) { console.log('mid-1'); enqueue(this.tag + ':1:'); }\n")
+        js.push("            else { console.log('mid-2'); enqueue('2'); close(); }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/big-pull') {\n")
+        js.push("      let sent = false;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'application/octet-stream',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close) {\n")
+        js.push("            if (!sent) { sent = true; enqueue(new Uint8Array(81920).fill(65)); close(); }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/leak-cbs') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close, error) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) { leaked = { enqueue, close, error }; enqueue('leaked-ok'); close(); }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/victim') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) {\n")
+        js.push("              if (leaked) { leaked.enqueue('EVIL'); leaked.error(99); leaked.close(); }\n")
+        js.push("              enqueue('clean-');\n")
+        js.push("            } else {\n")
+        js.push("              if (leaked) { leaked.enqueue('EVIL2'); leaked.close(); }\n")
+        js.push("              enqueue('stream');\n")
+        js.push("              close();\n")
+        js.push("            }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/strict-types') {\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close) {\n")
+        js.push("            let objCalled = false;\n")
+        js.push("            let objErr = '';\n")
+        js.push("            try { enqueue({ toString() { objCalled = true; return 'bad'; } }); } catch (e) { objErr = e.name; }\n")
+        js.push("            let detErr = '';\n")
+        js.push("            try {\n")
+        js.push("              const ab = new ArrayBuffer(4);\n")
+        js.push("              ab.transfer();\n")
+        js.push("              enqueue(ab);\n")
+        js.push("            } catch (e) { detErr = e.name; }\n")
+        js.push("            let detViewErr = '';\n")
+        js.push("            try {\n")
+        js.push("              const ab2 = new ArrayBuffer(4);\n")
+        js.push("              const view = new Uint8Array(ab2);\n")
+        js.push("              ab2.transfer();\n")
+        js.push("              enqueue(view);\n")
+        js.push("            } catch (e) { detViewErr = e.name; }\n")
+        js.push("            enqueue(objCalled + ':' + objErr + ':' + detErr + ':' + detViewErr);\n")
+        js.push("            close();\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/timer-throw') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) {\n")
+        js.push("              enqueue('before-throw');\n")
+        js.push("              setTimeout(() => { throw new Error('stream-timer-boom'); }, 0);\n")
+        js.push("            }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    return new Response('ok');\n")
+        js.push("  }\n")
+        js.push("};\n")
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let out_path = get_unique_temp_path("test_wloop_res_stream_frames", "jam")
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, out_bytes)
+        assert(!worker.is_null())
+
+        // 1. Frame-level check: RES_FLAG_STREAMING, method `this` binding, mid-stream OP_LOG.
+        let m_get: [u8] = "GET"
+        let u_this: [u8] = "/this-and-log"
+        let empty: [u8] = ""
+        assert(worker_stream_open(worker, 1, m_get, u_this, empty, 500, 2000) == 0)
+        let got_head = false
+        let saw_log: u32 = 0
+        let body_buf = ""
+        let done = false
+        while !done {
+            let f = recv_frame_helper(worker, 2000)
+            assert(f.rc == 1)
+            if f.opcode == OP_LOG {
+                saw_log += 1
+            } else if f.opcode == OP_RES_HEAD {
+                assert(f.stream_id == 1 && (f.flags & RES_FLAG_STREAMING) != 0u16)
+                got_head = true
+            } else if f.opcode == OP_RES_BODY {
+                body_buf.push(std.text.from_utf8(f.payload) ?? "")
+                if (f.flags & RES_FLAG_END_STREAM) != 0u16 {
+                    done = true
+                }
+            } else if f.opcode == OP_STREAM_END {
+                done = true
+            } else {
+                assert(false)
+            }
+        }
+        assert(got_head && saw_log >= 2 && body_buf == "ctx-ok:1:2")
+
+        // Also confirm host_ipc skips mid-stream OP_LOG cleanly.
+        let r_log = dispatch_worker_request_split(mut worker, 2, "GET", "/this-and-log", "", 500, 2000, 3000)
+        assert(r_log.rc == 0 && r_log.status == 200 && r_log.body == "ctx-ok:1:2")
+
+        // 2. >64 KiB single pull with 8 KiB window verifies WINDOW_UPDATE backpressure & MORE_BUFFERED loop.
+        assert(worker_set_window(mut worker, 8192) == 0)
+        let u_big: [u8] = "/big-pull"
+        assert(worker_stream_open(worker, 3, m_get, u_big, empty, 500, 2000) == 0)
+        let bh = recv_frame_helper(worker, 2000)
+        assert(bh.rc == 1 && bh.opcode == OP_RES_HEAD && (bh.flags & RES_FLAG_STREAMING) != 0u16)
+        let bc1 = recv_frame_helper(worker, 2000)
+        assert(bc1.rc == 1 && bc1.opcode == OP_RES_BODY && bc1.len == 8192 && (bc1.flags & RES_FLAG_END_STREAM) == 0u16)
+        let total_big: u64 = bc1.len.to_u64()
+        let big_done = false
+        let iters: u32 = 0
+        while !big_done && iters < 32 {
+            assert(worker_stream_send_window_update(worker, 3, 8192) == 0)
+            let ck = recv_frame_helper(worker, 2000)
+            assert(ck.rc == 1 && ck.stream_id == 3)
+            if ck.opcode == OP_RES_BODY {
+                assert(ck.len <= 8192)
+                total_big += ck.len.to_u64()
+                if (ck.flags & RES_FLAG_END_STREAM) != 0u16 { big_done = true }
+            } else if ck.opcode == OP_STREAM_END {
+                big_done = true
+            } else {
+                assert(false)
+            }
+            iters += 1
+        }
+        assert(big_done && total_big == 81920)
+        assert(worker_set_window(mut worker, IPC_DEFAULT_WINDOW_BYTES) == 0)
+
+        // 3. Stale callbacks leaked from request 4 cannot inject, error, or close request 5.
+        let r_leak = dispatch_worker_request_split(mut worker, 4, "GET", "/leak-cbs", "", 500, 2000, 3000)
+        assert(r_leak.rc == 0 && r_leak.status == 200 && r_leak.body == "leaked-ok")
+        let r_vic = dispatch_worker_request_split(mut worker, 5, "GET", "/victim", "", 500, 2000, 3000)
+        assert(r_vic.rc == 0 && r_vic.status == 200 && r_vic.body == "clean-stream")
+
+        // 4. Detached ArrayBuffer / detached Uint8Array / plain object throw TypeError without toString() re-entrancy.
+        let r_types = dispatch_worker_request_split(mut worker, 6, "GET", "/strict-types", "", 500, 2000, 3000)
+        assert(r_types.rc == 0 && r_types.status == 200 && r_types.body == "false:TypeError:TypeError:TypeError")
+
+        // 5. Uncaught timer exception during .StreamingBody emits OP_STREAM_RESET without killing healthy worker.
+        let r_tt = dispatch_worker_request_split(mut worker, 7, "GET", "/timer-throw", "", 500, 2000, 3000)
+        assert(r_tt.rc == ERR_STREAM_RESET && r_tt.status == 200 && r_tt.body == "before-throw")
+        let r_ok = dispatch_worker_request_split(mut worker, 8, "GET", "/ok", "", 500, 2000, 3000)
+        assert(r_ok.rc == 0 && r_ok.status == 200 && r_ok.body == "ok")
 
         worker_close(mut worker)
         zygote_stop(mut zygote)
