@@ -32,13 +32,13 @@ ts-conformance-build:
 	$(BLOOD) build --release jam_ts_conformance.main -o .cache/jam-ts-conformance
 
 ts-scanner:
-	BLOOD=$(BLOOD) node --test tools/ts_conformance/harness/scanner.mjs
+	BLOOD=$(BLOOD) python3 -m unittest tools/ts_conformance/harness/scanner.py
 
 ts-corpus:
-	BLOOD=$(BLOOD) node tools/ts_conformance/harness/corpus.mjs
+	BLOOD=$(BLOOD) python3 tools/ts_conformance/harness/corpus.py
 
 ts-transpile:
-	BLOOD=$(BLOOD) node tools/ts_conformance/harness/transpile.mjs
+	BLOOD=$(BLOOD) python3 tools/ts_conformance/harness/transpile.py
 
 ts-upstream: ts-scanner ts-corpus ts-transpile
 
@@ -61,7 +61,7 @@ bundle-test-build: check-c
 	$(BLOOD) build jam_bundle_test.main -o .cache/jam-bundle-test
 
 test-apps: build bundle-test-build
-	node tests/harness/run-tests.mjs
+	python3 tests/harness/run_tests.py
 
 check-c:
 	python3 scripts/check_c.py
