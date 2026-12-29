@@ -74,6 +74,13 @@ uint64_t jam_worker_slot_copy_body(
     uint8_t *out_buf, size_t out_cap
 );
 void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id);
+int32_t jam_worker_shm_exec_fast(
+    JamWorkerRt *rt,
+    void *shm_ptr,
+    int32_t done_efd,
+    uint32_t default_cpu_ms,
+    uint64_t *out_fallback_meta, size_t out_meta_cap
+);
 
 int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt);
 uint64_t jam_worker_drain_sched_events(JamWorkerRt *rt, JamSchedEvent *out, size_t out_cap);

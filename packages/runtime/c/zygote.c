@@ -1514,6 +1514,103 @@ void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id) {
     memset(&rt->ctx, 0, sizeof(rt->ctx));
 }
 
+static void shm_wake_host(JamShmSlot *s, int32_t done_efd) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s->host_sleeping, __ATOMIC_ACQUIRE) != 0u && done_efd >= 0) {
+        uint64_t one = 1ull;
+        ssize_t n = write((int)done_efd, &one, sizeof(one));
+        (void)n;
+    }
+}
+
+int32_t jam_worker_shm_exec_fast(
+    JamWorkerRt *rt,
+    void *shm_ptr,
+    int32_t done_efd,
+    uint32_t default_cpu_ms,
+    uint64_t *out_fallback_meta, size_t out_meta_cap
+) {
+    if (!rt || !shm_ptr || !out_fallback_meta || out_meta_cap < 5u) {
+        return -1;
+    }
+    JamShmSlot *s = (JamShmSlot *)shm_ptr;
+    uint32_t stream_id = s->stream_id;
+    uint32_t cpu_budget_ms = s->cpu_budget_ms;
+    uint32_t wall_timeout_ms = s->wall_timeout_ms;
+    uint16_t method_len = s->method_len;
+    uint16_t target_len = s->target_len;
+    uint32_t body_len = s->body_len;
+    if (stream_id == 0u || method_len > 64u || target_len > 4096u ||
+        (size_t)method_len + (size_t)target_len + (size_t)body_len > (size_t)JAM_SHM_REQ_CAP) {
+        __atomic_store_n(&s->state, JAM_SHM_STATE_CLOSED, __ATOMIC_RELEASE);
+        shm_wake_host(s, done_efd);
+        return -1;
+    }
+    uint32_t eff_cpu = (cpu_budget_ms > 0u) ? cpu_budget_ms : default_cpu_ms;
+    uint64_t wall_deadline_ns = (wall_timeout_ms > 0u)
+        ? jam_now_ns() + (uint64_t)wall_timeout_ms * 1000000ull
+        : 0ull;
+    const uint8_t *method = s->req_buf;
+    const uint8_t *target = s->req_buf + method_len;
+    const uint8_t *req_body = s->req_buf + method_len + target_len;
+    if (jam_worker_slot_init(rt, stream_id, method, (size_t)method_len, target, (size_t)target_len) != 0) {
+        __atomic_store_n(&s->state, JAM_SHM_STATE_CLOSED, __ATOMIC_RELEASE);
+        shm_wake_host(s, done_efd);
+        return -1;
+    }
+    uint64_t cpu_used_ns = 0ull;
+    int32_t exec_rc = jam_worker_slot_exec_sync(
+        rt, req_body, (size_t)body_len, eff_cpu, 0ull, wall_deadline_ns, &cpu_used_ns, 1u
+    );
+    int has_sched = (rt->sched_outbox && jam_sched_outbox_len(rt->sched_outbox) > 0u);
+    int has_logs = (rt->qjs_ctx && jam_qjs_has_pending_logs(rt->qjs_ctx) != 0);
+    int too_large = (!rt->ctx.is_timeout && !rt->ctx.has_exception
+        && rt->ctx.res_ready
+        && (rt->ctx.res_body_len <= (size_t)rt->max_response_bytes)
+        && ((size_t)rt->ctx.res_ct_len + rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP));
+    if (exec_rc != 1 && !has_sched && !has_logs && !too_large) {
+        uint16_t status = 200u;
+        uint8_t ct_tmp[512];
+        uint16_t ct_len = 0u;
+        uint64_t res_body_len = 0ull;
+        int32_t poisoned = 0;
+        int32_t prc = jam_worker_slot_prepare_response(
+            rt, stream_id, &status, 1u, ct_tmp, sizeof(ct_tmp), &ct_len, 1u, &res_body_len, 1u, &poisoned, 1u
+        );
+        if (prc == 0 && (size_t)ct_len + res_body_len <= (size_t)JAM_SHM_RES_CAP) {
+            if (ct_len > 0u) {
+                memcpy(s->res_buf, ct_tmp, (size_t)ct_len);
+            }
+            if (res_body_len > 0ull) {
+                uint64_t copied = jam_worker_slot_copy_body(
+                    rt, 0ull, s->res_buf + ct_len, (size_t)res_body_len
+                );
+                if (copied != res_body_len) {
+                    res_body_len = copied;
+                }
+            }
+            __atomic_store_n(&s->res_stream_id, stream_id, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->res_status, status, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->res_ct_len, ct_len, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->res_body_len, (uint32_t)res_body_len, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->res_poisoned, (uint32_t)(poisoned != 0 ? 1u : 0u), __ATOMIC_RELAXED);
+            jam_worker_slot_finish(rt, stream_id);
+            __atomic_store_n(&s->state, JAM_SHM_STATE_RES_READY, __ATOMIC_RELEASE);
+            shm_wake_host(s, done_efd);
+            return (poisoned != 0) ? 3 : 0;
+        }
+    }
+    /* Fallback to AF_UNIX for async timers/fetches, console logs, or large responses. */
+    out_fallback_meta[0] = (uint64_t)stream_id;
+    out_fallback_meta[1] = (uint64_t)eff_cpu;
+    out_fallback_meta[2] = wall_deadline_ns;
+    out_fallback_meta[3] = cpu_used_ns;
+    out_fallback_meta[4] = (uint64_t)(exec_rc < 0 ? 0 : exec_rc);
+    __atomic_store_n(&s->state, JAM_SHM_STATE_WORKER_FALLBACK, __ATOMIC_RELEASE);
+    shm_wake_host(s, done_efd);
+    return 2;
+}
+
 int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt) {
     return (rt && rt->qjs_ctx) ? jam_qjs_has_pending_jobs(rt->qjs_ctx) : 0;
 }

@@ -313,7 +313,8 @@ Declarative JSONC configuration (`jam.json`, single-worker `"main"` or multi-wor
 ## 8. Host ↔ Worker IPC Protocol & Runtime API Surface
 
 ### IPC Transport
-- **Control & small payloads:** Pre-connected Unix domain `socketpair` carrying multiplexed length-prefixed binary frames:
+- **Linux synchronous fast path (per-worker `memfd` SHM):** On Linux, each worker receives a private 64 KiB `memfd` single-slot shared-memory ring plus a per-shard `eventfd` via `SCM_RIGHTS` before `seccomp-bpf` lockdown. Short synchronous requests (up to 16 KiB request, 44 KiB response, zero pending timers/fetches/logs) execute end-to-end through `jam_worker_shm_exec_fast` using `futex` + `eventfd` signaling with adaptive worker/host micro-spinning, preserving strict per-worker isolation (workers never share writable memory). Any async timer/fetch, log frame, larger response, or non-Linux host falls back seamlessly to the `AF_UNIX` `socketpair`.
+- **Control & general payloads:** Pre-connected Unix domain `socketpair` carrying multiplexed length-prefixed binary frames:
   ```text
   ┌──────────────┬──────────────┬──────────┬──────────┬──────────────────┐
   │ stream_id u32│ opcode   u16 │ flags u16│ len  u32 │ payload [len]    │

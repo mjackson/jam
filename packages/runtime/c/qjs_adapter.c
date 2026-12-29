@@ -611,6 +611,10 @@ void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size
     e->msg = copy;
 }
 
+int32_t jam_qjs_has_pending_logs(const JamQjsContext *ctx) {
+    return (ctx && (ctx->log_len > 0u || ctx->log_dropped > 0u)) ? 1 : 0;
+}
+
 uint64_t jam_qjs_drain_logs(
     JamQjsContext *ctx,
     uint8_t *out_buf,
