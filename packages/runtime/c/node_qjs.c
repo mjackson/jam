@@ -1,6 +1,7 @@
 #include "node_qjs_internal.h"
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ---- Native QuickJS-NG built-in module registry: node:* ---- */
@@ -13,6 +14,7 @@ static bool is_supported_builtin_name(const char *name) {
     if (!name) return false;
     return strcmp(name, "node:events") == 0 ||
            strcmp(name, "node:util") == 0 ||
+           strcmp(name, "node:util/types") == 0 ||
            strcmp(name, "node:buffer") == 0 ||
            strcmp(name, "node:test") == 0;
 }
@@ -45,6 +47,127 @@ int jam_web_node_check_import_attrs(JSContext *ctx, void *opaque, JSValueConst a
         return -1;
     }
     return 0;
+}
+
+JSValue jam_node_make_err(JSContext *ctx, int err_kind, const char *code, const char *msg) {
+    JamWebCtx *wc = jam_web_get_ctx(ctx);
+    JSValue err = JS_UNDEFINED;
+    int ctor_idx = (err_kind == JAM_NODE_ERR_TYPE) ? 5 : (err_kind == JAM_NODE_ERR_RANGE) ? 2 : 0;
+    const char *name = (err_kind == JAM_NODE_ERR_TYPE) ? "TypeError" : (err_kind == JAM_NODE_ERR_RANGE) ? "RangeError" : "Error";
+    JSValue msg_v = JS_NewString(ctx, msg ? msg : "");
+    if (wc && JS_IsFunction(ctx, wc->err_ctors[ctor_idx])) {
+        err = JS_CallConstructor(ctx, wc->err_ctors[ctor_idx], 1, &msg_v);
+    } else {
+        err = JS_NewError(ctx);
+        if (!JS_IsException(err)) {
+            (void)JS_DefinePropertyValueStr(ctx, err, "name", JS_NewString(ctx, name), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            (void)JS_DefinePropertyValueStr(ctx, err, "message", JS_DupValue(ctx, msg_v), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        }
+    }
+    JS_FreeValue(ctx, msg_v);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    if (code) {
+        (void)JS_DefinePropertyValueStr(ctx, err, "code", JS_NewString(ctx, code), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    }
+    return err;
+}
+
+JSValue jam_node_throw_err(JSContext *ctx, int err_kind, const char *code, const char *msg) {
+    JSValue err = jam_node_make_err(ctx, err_kind, code, msg);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    return JS_Throw(ctx, err);
+}
+
+static const char *jam_node_received_type(JSContext *ctx, JSValueConst v, char *buf, size_t cap) {
+    if (JS_IsUndefined(v)) return "Received undefined";
+    if (JS_IsNull(v)) return "Received null";
+    if (JS_IsBool(v)) {
+        (void)snprintf(buf, cap, "Received type boolean (%s)", JS_ToBool(ctx, v) ? "true" : "false");
+        return buf;
+    }
+    if (JS_IsNumber(v)) {
+        JSValue sv = JS_ToString(ctx, v);
+        if (!JS_IsException(sv)) {
+            const char *cs = JS_ToCString(ctx, sv);
+            if (cs) {
+                (void)snprintf(buf, cap, "Received type number (%s)", cs);
+                JS_FreeCString(ctx, cs);
+                JS_FreeValue(ctx, sv);
+                return buf;
+            }
+            jam_node_clear_pending_exception(ctx);
+            JS_FreeValue(ctx, sv);
+        } else {
+            jam_node_clear_pending_exception(ctx);
+        }
+        return "Received type number";
+    }
+    if (JS_IsBigInt(v)) {
+        JSValue sv = JS_ToString(ctx, v);
+        if (!JS_IsException(sv)) {
+            const char *cs = JS_ToCString(ctx, sv);
+            if (cs) {
+                (void)snprintf(buf, cap, "Received type bigint (%sn)", cs);
+                JS_FreeCString(ctx, cs);
+                JS_FreeValue(ctx, sv);
+                return buf;
+            }
+            jam_node_clear_pending_exception(ctx);
+            JS_FreeValue(ctx, sv);
+        } else {
+            jam_node_clear_pending_exception(ctx);
+        }
+        return "Received type bigint";
+    }
+    if (JS_IsString(v)) {
+        const char *cs = JS_ToCString(ctx, v);
+        if (cs) {
+            (void)snprintf(buf, cap, "Received type string ('%.40s')", cs);
+            JS_FreeCString(ctx, cs);
+            return buf;
+        }
+        jam_node_clear_pending_exception(ctx);
+        return "Received type string";
+    }
+    if (JS_IsSymbol(v)) return "Received type symbol";
+    if (JS_IsFunction(ctx, v)) {
+        JSValue nv = JS_GetPropertyStr(ctx, v, "name");
+        const char *ns = (!JS_IsException(nv) && JS_IsString(nv)) ? JS_ToCString(ctx, nv) : NULL;
+        (void)snprintf(buf, cap, "Received function %.64s", (ns && ns[0] != '\0') ? ns : "anonymous");
+        if (ns) JS_FreeCString(ctx, ns);
+        else jam_node_clear_pending_exception(ctx);
+        JS_FreeValue(ctx, nv);
+        return buf;
+    }
+    if (JS_IsObject(v)) {
+        JSValue ctor = JS_GetPropertyStr(ctx, v, "constructor");
+        if (!JS_IsException(ctor) && is_obj_or_fn(ctx, ctor)) {
+            JSValue nm = JS_GetPropertyStr(ctx, ctor, "name");
+            if (!JS_IsException(nm) && JS_IsString(nm)) {
+                const char *ns = JS_ToCString(ctx, nm);
+                if (ns && ns[0] != '\0') {
+                    (void)snprintf(buf, cap, "Received an instance of %.64s", ns);
+                    JS_FreeCString(ctx, ns);
+                    JS_FreeValue(ctx, nm);
+                    JS_FreeValue(ctx, ctor);
+                    return buf;
+                }
+                if (ns) JS_FreeCString(ctx, ns);
+                else jam_node_clear_pending_exception(ctx);
+            } else jam_node_clear_pending_exception(ctx);
+            JS_FreeValue(ctx, nm);
+        } else jam_node_clear_pending_exception(ctx);
+        JS_FreeValue(ctx, ctor);
+    }
+    return "Received an instance of Object";
+}
+
+JSValue jam_node_throw_invalid_arg_type(JSContext *ctx, const char *name, const char *expected, JSValueConst actual) {
+    char rbuf[96];
+    char msg[512];
+    const char *rec = jam_node_received_type(ctx, actual, rbuf, sizeof(rbuf));
+    (void)snprintf(msg, sizeof(msg), "The \"%s\" argument must be %s. %s", name ? name : "value", expected ? expected : "valid", rec);
+    return jam_node_throw_err(ctx, JAM_NODE_ERR_TYPE, "ERR_INVALID_ARG_TYPE", msg);
 }
 
 JSValue jam_node_sym_to_desc_string(JSContext *ctx, JSValueConst v) {
@@ -89,8 +212,8 @@ JSModuleDef *jam_web_node_module_loader(JSContext *ctx, const char *module_name,
     if (strcmp(module_name, "node:events") == 0) {
         static const char *const kExp[] = {
             "default", "EventEmitter", "once", "listenerCount", "getEventListeners",
-            "setMaxListeners", "addAbortListener", "errorMonitor", "captureRejectionSymbol",
-            "defaultMaxListeners",
+            "setMaxListeners", "getMaxListeners", "addAbortListener", "errorMonitor",
+            "captureRejectionSymbol", "defaultMaxListeners",
         };
         return create_builtin_module(ctx, module_name, jam_node_init_events_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
     }
@@ -98,6 +221,7 @@ JSModuleDef *jam_web_node_module_loader(JSContext *ctx, const char *module_name,
         static const char *const kExp[] = {
             "default", "Buffer", "SlowBuffer", "INSPECT_MAX_BYTES",
             "kMaxLength", "kStringMaxLength", "constants", "atob", "btoa",
+            "isAscii", "isUtf8", "isLatin1",
         };
         return create_builtin_module(ctx, module_name, jam_node_init_buffer_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
     }
@@ -106,8 +230,24 @@ JSModuleDef *jam_web_node_module_loader(JSContext *ctx, const char *module_name,
             "default", "promisify", "callbackify", "TextEncoder", "TextDecoder",
             "inspect", "format", "formatWithOptions", "inherits", "deprecate",
             "stripVTControlCharacters", "types",
+            "isDeepStrictEqual", "isPartialDeepStrictEqual",
         };
         return create_builtin_module(ctx, module_name, jam_node_init_util_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
+    }
+    if (strcmp(module_name, "node:util/types") == 0) {
+        static const char *const kExp[] = {
+            "default",
+            "isDate", "isRegExp", "isMap", "isSet", "isPromise",
+            "isArrayBuffer", "isSharedArrayBuffer", "isAnyArrayBuffer",
+            "isDataView", "isTypedArray", "isArrayBufferView",
+            "isUint8ClampedArray", "isInt8Array", "isUint8Array",
+            "isInt16Array", "isUint16Array", "isInt32Array", "isUint32Array",
+            "isBigInt64Array", "isBigUint64Array", "isFloat32Array", "isFloat64Array",
+            "isNativeError", "isProxy", "isCryptoKey",
+            "isBoxedPrimitive", "isBooleanObject", "isNumberObject",
+            "isStringObject", "isBigIntObject",
+        };
+        return create_builtin_module(ctx, module_name, jam_node_init_util_types_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
     }
     if (strcmp(module_name, "node:test") == 0) {
         static const char *const kExp[] = {

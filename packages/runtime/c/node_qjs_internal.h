@@ -3,6 +3,14 @@
 
 #include "web_qjs_internal.h"
 
+/* Node error kinds for jam_node_make_err / jam_node_throw_err. */
+#define JAM_NODE_ERR_ERROR 0
+#define JAM_NODE_ERR_TYPE  1
+#define JAM_NODE_ERR_RANGE 2
+
+JSValue jam_node_make_err(JSContext *ctx, int err_kind, const char *code, const char *msg);
+JSValue jam_node_throw_err(JSContext *ctx, int err_kind, const char *code, const char *msg);
+JSValue jam_node_throw_invalid_arg_type(JSContext *ctx, const char *name, const char *expected, JSValueConst actual);
 JSValue jam_node_sym_to_desc_string(JSContext *ctx, JSValueConst v);
 int jam_node_set_export_checked(JSContext *ctx, JSModuleDef *m, const char *name, JSValue val);
 
@@ -16,6 +24,8 @@ int jam_node_events_init_runtime(JSRuntime *rt, JamWebClasses *cls);
 int jam_node_init_events_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_buffer_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_util_module(JSContext *ctx, JSModuleDef *m);
+int jam_node_init_util_types_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_test_module(JSContext *ctx, JSModuleDef *m);
+JSValue jam_node_inspect_val(JSContext *ctx, JSValueConst val);
 
 #endif /* JAM_NODE_QJS_INTERNAL_H */

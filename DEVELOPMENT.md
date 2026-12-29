@@ -117,8 +117,10 @@ make wpt-report                    # print a Markdown coverage summary
 
 `make node-tests-fixtures` fetches a minimal sparse checkout of upstream `nodejs/node` tests at the Active LTS release pinned in `tools/node_compat/pin.json` into `.cache/node-tests`.
 
+`make node-compat` enforces a strict monotone compatibility ratchet using per-suite `max_xfail` and `max_skip` budgets in `tools/node_compat/manifest.json` (failing if actual counts exceed or sit below the declared budget). All supported suites currently target `max_xfail: 0`.
+
 ```sh
-make node-compat                                  # run suites in tools/node_compat/manifest.json + drift check
+make node-compat                                  # run suites in tools/node_compat/manifest.json + drift & ratchet check
 make node-compat NODE_COMPAT_ARGS="--suite buffer" # run one suite
 make node-compat-report                           # print a Markdown coverage summary
 make node-compat-update                           # check for a newer Active LTS release and print a diff report

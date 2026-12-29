@@ -1268,6 +1268,17 @@ static JSValue et_dispatch_event(JSContext *ctx, JSValueConst this_val, int argc
     return JS_NewBool(ctx, res ? 1 : 0);
 }
 
+JSValue jam_web_new_trusted_event(JSContext *ctx, JSValueConst target, const char *type) {
+    JSEvent *e = alloc_event_struct(ctx, EV_KIND_BASE);
+    if (!e) return JS_EXCEPTION;
+    JS_FreeValue(ctx, e->type);
+    e->type = JS_NewString(ctx, type);
+    e->target = JS_DupValue(ctx, target);
+    e->current_target = JS_DupValue(ctx, target);
+    e->is_trusted = 1u;
+    return wrap_event_obj(ctx, JS_UNDEFINED, GID_EVENT, e);
+}
+
 int jam_web_dispatch_trusted_event(JSContext *ctx, JSValueConst target, const char *type) {
     JSEventTarget *et = find_et(ctx, target);
     if (!et) return 1;
