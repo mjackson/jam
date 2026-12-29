@@ -2,7 +2,7 @@
 
 **Jam** delivers **zero-JIT, isolated JavaScript workers in under 1ms**—an ahead-of-time (AOT) compiled, multi-tenant TypeScript/JavaScript workers runtime built to pack thousands of OS-sandboxed workers onto a single machine with near-native throughput and no heavyweight JIT engine like V8 or JavaScriptCore.
 
-Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package `jam_ts`), compiling TypeScript and JavaScript workers at deploy time via **LLVM IR → `clang -c` → pure-Blood flat `JAM1` linker (`.jam`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **zygote-forked, seccomp-sandboxed Linux processes** with zero `dlopen()`.
+Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package `jam_ts`), compiling TypeScript and JavaScript workers at deploy time via **LLVM IR → `clang -c` → pure-Blood flat `JAM1` linker (`.jam`)**, backed by **QuickJS-NG** as a tiny, spec-compliant dynamic fallback runtime inside **isolated Linux worker processes forked from a pre-warmed template process** with `seccomp-bpf` and zero `dlopen()`.
 
 ---
 
@@ -10,16 +10,16 @@ Jam includes its own native TypeScript frontend in Blood (`packages/ts`, package
 
 ### Primary Goals
 1. **Strong untrusted-code isolation:** OS process boundary per tenant/worker with zero direct network or filesystem syscalls inside the worker.
-2. **Extreme worker density:** Thousands of workers per host via shared read-only AOT machine code, pre-warmed zygote copy-on-write pages, and per-request bump arenas.
+2. **Extreme worker density:** Thousands of workers per host via shared read-only AOT machine code, shared read-only pages from a pre-warmed template process, and per-request bump arenas.
 3. **Near-C speed on typed TypeScript:** Type-guided native LLVM machine code with unboxed primitives, fixed-layout structs, direct calls, and native `async`/`await` state machines—zero JIT warmup.
 4. **Full modern JS/TS + `npm` compatibility:** Guarded specialization falls back cleanly to QuickJS-NG for untyped or dynamic JavaScript with zero undefined behavior.
 
 ### Target Budgets (Design North Stars)
 | Metric | Target | Notes |
 | :--- | :--- | :--- |
-| Cold start (zygote `fork` → first byte) | **< 1 ms** steady-state (**< 5 ms** pool revival SLA) | Pre-warmed zygote + single `mmap()` of flat `.jam` image |
+| Cold start (template process `fork` → first byte) | **< 1 ms** steady-state (**< 5 ms** pool revival SLA) | Pre-warmed template process + single `mmap()` of flat `.jam` image |
 | Base worker binary + runtime footprint | **~2–6 MB** | vs. ~19 MB+ trimmed JSC / ~95 MB full JIT runtimes |
-| Idle worker RSS (post-CoW fork) | **< 1–2 MB** | Shared `.text` + base QuickJS-NG pages across forks |
+| Idle worker RSS (shared read-only pages across forks) | **< 1–2 MB** | Shared `.text` + base QuickJS-NG pages across forks |
 | Worker density (Linux `smaps_rollup` PSS) | **> 3,000 workers/GiB** | Verified across 1,000+ live workers (Milestone 5) |
 | Typed TS hot-path throughput | **≥ Bun 1.5 AOT** | LLVM `-O3` optimizations + zero refcounting on arena/stack values |
 | Request arena teardown | **O(1) (< 1 µs)** | Single pointer reset after response + `waitUntil` finish |
@@ -54,14 +54,14 @@ flowchart TD
         Ingress["HTTP / WS Ingress & Router"]
         Pool["Worker Pool Manager (Scale-to-Zero, LRU Eviction, Watchdog)"]
         CapProxy["Capability Proxy (fetch/SSRF, VFS / fs_mounts, WebSockets, Logs)"]
-        Zygote["Pre-Warmed Zygote Fork-Server"]
+        Launcher["Pre-Warmed Worker Launcher"]
         Ingress --> Pool
-        Pool --> Zygote
+        Pool --> Launcher
         Pool <--> CapProxy
     end
 
     Store -. "sealed memfd mmap() (zero dlopen)" .-> Worker1
-    Zygote -- "fork() < 5ms" --> Worker1
+    Launcher -- "fork() < 5ms" --> Worker1
 
     subgraph Worker1["Sandboxed Worker Process (seccomp + namespaces + cgroups, 0 Net/FS Syscalls)"]
         Loop["Single-Threaded Async Event Loop"]
@@ -83,7 +83,7 @@ flowchart TD
 - **`packages/ts` (`jam_ts`)** — Zero-capability (`caps: []`) native TypeScript frontend: SIMD-accelerated scanner, flat `NodeId(u32)` AST parser, lexical binder, modern ESNext TS/JSX transpiler, and Source Map v3 encoder/decoder.
 - **`packages/web` (`jam_web`)** — Pure-Blood WHATWG/WinterCG Web standard APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, WebCrypto `crypto`/`SubtleCrypto`/`CryptoKey`, `WebHandleTable`, and Node `Buffer`), exporting typed `@c_fn` C-ABI entrypoints shared by QuickJS-NG and pure-AOT LLVM workers.
 - **`packages/compiler` (`jam_compiler`)** — The bundler, SSA IR compiler, LLVM IR generator, pure-Blood `JAM1` linker, and static artifact verifier (with typed SSA analysis planned in Milestone 6).
-- **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, zygote copy-on-write fork server, Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
+- **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, pre-warmed worker launcher process (copy-on-write fork server), Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
 - **`tools/wpt` (`jam_wpt`), `tools/bench` (`jam_bench`) & `tools/ts_conformance` (`jam_ts_conformance`)** — Internal test, benchmark, and conformance drivers for WPT Web Standards, runtime benchmarks, and upstream TypeScript 7.1.2 suites.
 
 ### Directory Layout (`~/Projects/jam`)
@@ -115,7 +115,7 @@ jam/
 │   │       ├── llvm/             # Direct LLVM IR (.ll) emitter (named ABI constants)
 │   │       └── security/         # Pure-Blood flat `.o` -> `.jam` linker (`jam_linker.blood`) & `JAM1` verifier
 │   ├── runtime/                  # High-performance runtime & sandbox (`jam_runtime`)
-│   │   ├── src/                  # Event loop, FFI, IPC, HTTP host proxy, zygote fork server, build engine
+│   │   ├── src/                  # Event loop, FFI, IPC, HTTP host proxy, worker launcher, build engine
 │   │   │   ├── runtime.blood     # Core runtime setup
 │   │   │   ├── ffi/              # FFI bindings (ffi.blood)
 │   │   │   ├── config/           # JSONC `jam.json` parser & strict schema
@@ -123,7 +123,7 @@ jam/
 │   │   │   ├── security/         # Build-time lifecycle-script & symlink guard (build_guard.blood)
 │   │   │   ├── web/              # QuickJS-NG Web Standards & WebCrypto tests (web_native_tests.blood, web_crypto_tests.blood)
 │   │   │   ├── build/            # Unified AOT build pipelines (build.blood)
-│   │   │   └── ipc/              # Backpressured host/worker IPC, zygote & worker loop (zygote.blood, host_ipc.blood, worker_loop.blood)
+│   │   │   └── ipc/              # Backpressured host/worker IPC, worker launcher & loop (zygote.blood, host_ipc.blood, worker_loop.blood)
 │   │   ├── c/                    # Strictly allowlisted stateless C11 glue (`scripts/check_c.sh`)
 │   │   │   ├── aot_abi.h / .c    # Shared ABI between worker .jam, bump arenas, _Static_assert layout locks
 │   │   │   ├── crypto_shim.h/.c  # OpenSSL 3 `libcrypto` WebCrypto adapter
@@ -271,15 +271,15 @@ All interaction between Blood/LLVM IR and QuickJS-NG passes through a small, fla
 
 ---
 
-## 7. Process Isolation, Zygote Fork-Server & Worker Lifecycle
+## 7. Process Isolation, Worker Launcher & Worker Lifecycle
 
 ### Boot & Lockdown Sequence (Linux Production)
-1. **Zygote startup (once per host):**
+1. **Worker launcher startup (once per host):**
    - Initializes base Blood runtime, shared WinterCG global templates, and a clean pre-warmed QuickJS-NG `JSRuntime` base image.
    - Waits on an internal control Unix socket for spawn requests from the Pool Manager.
 2. **Cold start (`< 5 ms`):**
    - Pool Manager requests a worker for `(tenant_id, artifact_id)` and passes a fresh pre-connected IPC `socketpair` FD + read-only artifact FD (`memfd` or read-only path).
-   - Zygote calls `fork()` (sharing read-only runtime pages via Copy-on-Write).
+   - The worker launcher calls `fork()` (sharing read-only runtime pages via Copy-on-Write).
    - Child closes unrelated FDs (via `close_range` / `/proc/self/fd`), prepares isolation (rlimits, `PR_SET_DUMPABLE=0`, namespaces, capabilities drop, `PR_SET_NO_NEW_PRIVS`), maps the verified `.jam` image from its sealed `memfd` (`PROT_READ | PROT_EXEC` + `PROT_READ`, zero `dlopen()`), closes the FD, and seals with `MDWE` + `seccomp-bpf`.
 3. **Sandbox lockdown (before executing a single byte of untrusted module init):**
    - Enter Linux **namespaces**: `CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS` (shipped in `sandbox_linux.c`), plus `CLONE_NEWNS` + empty read-only root via `pivot_root` (Milestone 5).
@@ -290,7 +290,7 @@ All interaction between Blood/LLVM IR and QuickJS-NG passes through a small, fla
    - Enter the single-threaded async event loop serving concurrent requests over the IPC channel.
 
 ### macOS Dev Parity
-On macOS, the exact same zygote `fork()` → anonymous unlinked FD → `MAP_JIT` `JAM1` mapping → IPC event loop runs, substituting `setrlimit` for cgroups and omitting Linux-only namespaces/`seccomp-bpf` (with a prominent dev-mode warning). All compiler, IPC, arena, and WinterCG behavior stays 100% identical.
+On macOS, the exact same template-process `fork()` → anonymous unlinked FD → `MAP_JIT` `JAM1` mapping → IPC event loop runs, substituting `setrlimit` for cgroups and omitting Linux-only namespaces/`seccomp-bpf` (with a prominent dev-mode warning). All compiler, IPC, arena, and WinterCG behavior stays 100% identical.
 
 ### Configuration (`jam.json`), Multi-Tenant Routing & Sticky Pool Management
 Declarative JSONC configuration (`jam.json`, single-worker `"main"` or multi-worker `"workers"` shapes, mutually exclusive) runs over the unified `kqueue`/`epoll` host loop (§9.6 Phase 1):
@@ -298,7 +298,7 @@ Declarative JSONC configuration (`jam.json`, single-worker `"main"` or multi-wor
 - **Toolchain boundary:** Serving prebuilt `.jam` artifacts requires zero external toolchain; `.ts`/`.js` entries in `jam.json` compile automatically on demand when `clang` is available.
 - **Multi-tenant routing:** Incoming requests match per-worker `routes` (exact hostname, `*.example.com` suffix wildcard, `*`) and/or longest `path_prefix`, with optional `strip_prefix` and a `default` fallback worker (upgraded to radix `HttpRouter` in Milestone 4).
 - **Scale-to-zero & sticky buckets:** Tenants with zero active traffic consume zero processes and zero RAM. Warm worker processes live in O(1) sticky per-tenant buckets (never shared across tenants), reusing a warm worker up to `max_concurrent_requests` before scaling out to a new process up to `max_workers_per_tenant`.
-- **Duplicate-first fair LRU eviction:** When `max_workers` is reached, the Pool Manager protects each tenant's single warm worker by evicting duplicate idle workers from multi-worker tenants before falling back to global LRU eviction—never allowing one tenant to starve sibling tenants. Idle workers are reaped after `idle_timeout`.
+- **Duplicate-first fair LRU eviction:** When `max_workers` is reached, the Pool Manager protects each tenant's single warm worker by evicting duplicate idle workers from multi-worker tenants before falling back to global LRU eviction—never allowing one tenant to starve sibling tenants. Idle workers are shut down after `idle_timeout`.
 
 ---
 
@@ -457,6 +457,6 @@ checks.
 | :--- | :--- | :--- |
 | **Escape analysis bugs across `async` closures** | A dangling pointer into a reset per-request arena causes memory corruption inside the worker. | Strictly conservative static analysis: default to Tier-3 QuickJS heap whenever escape is uncertain; test with ASan/UBSan in CI. |
 | **QuickJS `JSValue` refcount leaks on exceptions/deopts** | QuickJS-NG requires exact `JS_DupValue`/`JS_FreeValue` pairing across every control-flow exit. | Track Tier-3 handles created during a request in a deterministic request cleanup table + LLVM unwind landing pads, verified by QuickJS's built-in runtime leak assertions (`JS_FreeRuntime`). |
-| **Zygote ↔ `.jam` ABI drift** | Updating the runtime host could break already-compiled worker `.jam` artifacts. | Version `jam_worker_descriptor.abi_version` strictly; keep `packages/runtime/c/aot_abi.h` minimal and stable, and support rolling recompilation on ABI bumps. |
+| **Worker launcher ↔ `.jam` ABI drift** | Updating the runtime host could break already-compiled worker `.jam` artifacts. | Version `jam_worker_descriptor.abi_version` strictly; keep `packages/runtime/c/aot_abi.h` minimal and stable, and support rolling recompilation on ABI bumps. |
 | **LLVM `-O3` deploy-time latency** | Slow deploy builds hurt developer experience. | Use `-O0`/`-O1` in `jam dev` for sub-second iteration and `-O3` only in production `jam build`; cache compiled `node_modules` IR/object units by content hash. |
 | **v1 IPC capability breadth** | Supporting HTTP, `fetch`, WS/SSE, and VFS in v1 is a substantial surface. | Build all capabilities atop one uniform multiplexed stream/RPC framing layer (`stream_id` + `opcode`) so each binding is a small, isolated codec module. |

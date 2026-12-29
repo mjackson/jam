@@ -4,7 +4,7 @@ This chapter lists the built-in Web Platform APIs available inside `jam` workers
 
 ## Built-In Web APIs
 
-Core Web Standards APIs are implemented in pure Blood (`packages/web`) and exposed lazily on `globalThis` for hybrid/JavaScript workers via thin QuickJS-NG bindings:
+Core Web Standards APIs are implemented in pure Blood (`packages/web`) and loaded on demand on `globalThis` for hybrid/JavaScript workers via thin QuickJS-NG bindings:
 
 | Global | Status | Notes |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Core Web Standards APIs are implemented in pure Blood (`packages/web`) and expos
 | `Buffer` | Available | Encoding resolution, `encode`, and `decode`. |
 | `FormData` | Minimal | Minimal stub implementation. |
 | `DOMException`, `QuotaExceededError` | Available | Error names and legacy numeric codes. |
-| `Response` | Minimal | Minimal shim supporting status, body, and headers. |
+| `Response` | Minimal | Minimal implementation supporting status, body, and headers. |
 | `JSON` | Available | Provided by QuickJS-NG's built-in `JSON` implementation. |
 
 ### Quick Examples
@@ -68,7 +68,7 @@ jam <build <worker.ts|worker.js> [-o <out.jam>] | serve [<jam.json|worker.jam|wo
 | Command | Description | Exit codes |
 | --- | --- | --- |
 | `jam serve [<jam.json\|worker.jam\|worker.ts\|worker.js>] [flags]` | Auto-discover `./jam.json` or load the specified config/`.jam`/`.ts`/`.js` worker (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), route requests by `Host` and `path_prefix`, and serve via a unified `kqueue`/`epoll` event loop with sticky per-tenant worker pooling and CLI overrides (`--host`, `--port`, `--max-workers`, `--max-workers-per-tenant`, `--max-concurrent-requests`, `--max-memory`, `--max-cpu`, `--max-wall-time`, `--idle-timeout`, `--max-connections`). | `0` clean exit, `1` build/startup/runtime error, `2` usage error |
-| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Pre-compile (and bundle if multi-file) a TypeScript or JavaScript worker into a verified flat `.jam` (`JAM1`) artifact for production deployment, auditing `package.json` manifests automatically. When `-o` is omitted, writes `<input>.jam`. | `0` success, `1` build/audit/I/O error, `2` usage error |
+| `jam build <worker.ts\|worker.js> [-o <out.jam>]` | Pre-compile (and bundle if multi-file) a TypeScript or JavaScript worker into a verified, self-contained `.jam` (`JAM1`) artifact for production deployment, checking `package.json` manifests automatically. When `-o` is omitted, writes `<input>.jam`. | `0` success, `1` build/audit/I/O error, `2` usage error |
 | `jam --version` / `jam -v` | Print the installed `jam` version. | `0` |
 | `jam --help` / `jam -h` | Print CLI usage summary. | `0` (also shown with exit code `2` on unknown commands) |
 

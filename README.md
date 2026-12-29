@@ -6,11 +6,11 @@ Pack thousands of OS-sandboxed TypeScript and JavaScript workers onto a single m
 
 ## Highlights
 
-- **Tiny flat `.jam` artifacts:** Pure-AOT workers link in pure Blood directly from `clang -c` object files into self-contained `JAM1` images with zero relocations, zero writable globals, and zero dynamic linker dependency.
-- **Sub-millisecond cold starts:** ~0.44 ms steady-state cold start from a pre-warmed copy-on-write zygote.
+- **Self-contained `.jam` artifacts:** Pure-AOT workers link directly from `clang -c` object files into self-contained `JAM1` binaries with no dynamic linker, shared-library relocations, or writable global state.
+- **Sub-millisecond cold starts:** ~0.44 ms steady-state cold start from a pre-warmed template process.
 - **High worker density:** ~880 KB physical footprint (~24 KB live heap) per worker on Apple Silicon macOS.
-- **Unified AOT + hybrid pipeline:** Typed single-file workers lower straight to native LLVM machine code (`mode=aot`); multi-file ESM/CJS/JSON projects and dynamic JavaScript bundle automatically into a `hybrid` artifact (`mode=hybrid`) with precompiled QuickJS-NG bytecode.
-- **Zero-`dlopen` sandboxing:** Strict `JAM1` header + SHA-256 verification (with optional Ed25519 signatures), anonymous sealed-FD transfer, symlink-confined bundling with automatic `package.json` lifecycle-script audits, CPU-time/wall-time preemption, and Linux namespaces + `MDWE` + `seccomp-bpf` isolation (with `setrlimit` + `MAP_JIT` parity on macOS).
+- **Unified AOT + hybrid pipeline:** Typed single-file workers compile straight to native machine code (`mode=aot`); multi-file ESM/CJS/JSON projects and dynamic JavaScript bundle automatically into a `hybrid` artifact (`mode=hybrid`) with precompiled QuickJS-NG bytecode.
+- **Sandboxed loading with no dynamic linker:** Strict `JAM1` header and SHA-256 verification (with optional Ed25519 signatures), in-memory file descriptor transfer, safe module bundling that blocks symlinks outside your project, automatic `package.json` security checks for risky install/build scripts, CPU and wall-clock timeouts, and Linux namespaces + write-or-execute memory protection + `seccomp-bpf` isolation (with `setrlimit` + `MAP_JIT` parity on macOS).
 
 ## Install
 
@@ -66,7 +66,7 @@ See [examples/](examples/) for more runnable apps, including [`hello`](examples/
 - `FormData`
 - `DOMException`, `QuotaExceededError`
 - `Buffer`
-- `Response` (minimal shim)
+- `Response` (minimal implementation)
 
 QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers.
 
@@ -74,7 +74,7 @@ QuickJS-NG's built-in `JSON` is used directly in hybrid/JS workers.
 
 Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#benchmarks) to reproduce):
 
-| Metric | **jam** (AOT LLVM IR + Clean Re-exec Zygote) | **Bun 1.5.0** (`--compile --aot`) | **QuickJS-NG** (Interpreted) |
+| Metric | **jam** (AOT LLVM + Pre-Warmed Worker Launcher) | **Bun 1.5.0** (`--compile --aot`) | **QuickJS-NG** (Interpreted) |
 |---|---:|---:|---:|
 | Worker artifact size | **8.3 KB** (`.jam`) | 51.1 MB standalone / 606.6 KB module | 1.16 MB |
 | Steady-state cold start | **0.44 ms** | 13.48 ms | 2.94 ms |

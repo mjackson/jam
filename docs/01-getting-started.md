@@ -57,7 +57,7 @@ jam serve worker.ts --port 8787
 ```
 
 ```text
-jam listening on http://127.0.0.1:8787 (worker pid=... rss=...KB footprint=...KB)
+jam listening on http://127.0.0.1:8787 (workers=1 max_workers=64 max_cpu=50ms)
 ```
 
 ### 3. Send Requests
@@ -79,7 +79,7 @@ When you are ready to deploy to production without `clang` or source compilation
 The repository includes runnable examples under [examples/](../examples/):
 
 - [`hello/`](../examples/hello/) — Minimal single-file worker with a `/health` route (`mode=aot`).
-- [`aot-compute/`](../examples/aot-compute/) — Typed `async`/`await` computation lowered directly to native machine code (`mode=aot`).
+- [`aot-compute/`](../examples/aot-compute/) — Typed `async`/`await` computation compiled directly to native machine code (`mode=aot`).
 - [`web-api/`](../examples/web-api/) — Built-in Web Standards APIs (`URL`, `URLSearchParams`, `btoa`, `TextEncoder`, `JSON`) (`mode=hybrid`).
 - [`multi-file/`](../examples/multi-file/) — ESM TypeScript module and JSON bundling (`mode=hybrid`).
 

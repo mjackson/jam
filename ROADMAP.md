@@ -9,19 +9,20 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 ## Shared Invariants for Remaining Work
 
 1. **Blood-first dual bindings:** Core Web APIs live in pure Blood
-   (`packages/web`, CoW-clean with no mutable global caches, owning untrusted
-   parsing, state machines, codecs, and resource ownership) and export typed
-   `@c_fn` C-ABI entrypoints shared directly by pure-AOT LLVM workers
-   (`JamHostApi`) and thin, declarative QuickJS-NG C bindings
-   (`JSCFunctionListEntry` tables in `.rodata` under `packages/runtime/c/`)—no
-   fine-grained FFI ping-pong trampolines or duplicate binary wire bridges.
+   (`packages/web`, with no mutable global caches so worker processes can share
+   read-only memory, owning untrusted parsing, state machines, codecs, and
+   resource ownership) and export typed `@c_fn` C-ABI entrypoints shared
+   directly by pure-AOT LLVM workers (`JamHostApi`) and thin, declarative
+   QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` under
+   `packages/runtime/c/`)—no fine-grained FFI wrapper layers or duplicate binary
+   wire bridges.
 2. **Opaque handles:** When Milestones 1–4 introduce native per-request and
    per-worker resources (timers, `AbortSignal`, streams,
    `Headers`/`Request`/`Response`, outbound `fetch`, VFS file handles,
    `node:sqlite` databases/statements), expose them via opaque generational IDs
    (`WebHandleTable`)—never raw pointers exposed to JS—and tear them down
    deterministically on stream/worker close.
-3. **Zero ambient authority:** Workers have zero direct OS/net/FS syscalls; all
+3. **No direct OS access:** Workers have zero direct OS/net/FS syscalls; all
    external I/O (HTTP, outbound `fetch()`, persistent VFS storage for
    `fs_mounts`/`node:sqlite`, WebSockets, logs) flows exclusively through framed
    host↔worker IPC.

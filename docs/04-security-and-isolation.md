@@ -1,41 +1,41 @@
 # 4. Security & Isolation
 
-`jam` treats worker code as untrusted. Rather than relying solely on a JavaScript sandbox or heavyweight container runtime, `jam` combines strict build/load verification, OS process isolation, and resource preemption.
+`jam` treats worker code as untrusted. Rather than relying solely on a JavaScript sandbox or heavyweight container runtime, `jam` combines strict build/load verification, OS process isolation, and resource limits and timeouts.
 
 ## Threat Model
 
 | Attack or failure mode | What stops it | Observed outcome |
 | --- | --- | --- |
 | Tampered or malformed `.jam` binary | Pure-Blood `JAM1` verifier + SHA-256 integrity check before load; zero `dlopen` or relocations | Worker spawn refused at startup |
-| Malicious `package.json` install/build scripts | Fail-closed `package.json` lifecycle-script audit when compiling sources (`jam serve` / `jam build`) | Build fails before emitting `.jam` |
-| Bundler path traversal via symlinks | Symlink-confined module resolution when compiling sources (`jam serve` / `jam build`) | Build fails |
+| Malicious `package.json` install/build scripts | Automatic `package.json` security check (blocks risky install/build scripts) when compiling sources (`jam serve` / `jam build`) | Build fails before emitting `.jam` |
+| Bundler path traversal via symlinks | Safe module resolution (blocks symlinks from escaping the project directory) when compiling sources (`jam serve` / `jam build`) | Build fails |
 | Direct host filesystem or network access | No OS/FS/net APIs exposed to workers; Linux `seccomp-bpf` allowlist and namespaces | Denied by runtime / kernel |
 | Process spawning (`fork`, `execve`, `clone`) | Blocked by worker isolation and Linux `seccomp-bpf` allowlist | Denied by kernel |
-| Infinite loop or stalled handler | Per-request CPU-time and wall-clock preemption plus hard host watchdog | HTTP `408` (`JamTimeoutError`) |
-| Runaway per-request allocation | Bounded per-request bump arena (default `8 MB`) + QuickJS heap limits | HTTP `507` (`JamMemoryLimitError`) |
+| Infinite loop or stalled handler | CPU and wall-clock timeouts plus hard host watchdog | HTTP `408` (`JamTimeoutError`) |
+| Runaway per-request allocation | Bounded per-request memory arena (default `8 MB`) + QuickJS heap limits | HTTP `507` (`JamMemoryLimitError`) |
 | Oversized HTTP response body | Hard `4 MB` IPC response body cap | HTTP `507` (`JamMemoryLimitError`) |
-| Host environment variable leakage | Clean self-re-execed zygote launched with an empty environment | Host env never enters worker |
+| Host environment variable leakage | Clean worker launcher process started with an empty environment | Host env never enters worker |
 
 ## Artifact & Load-Time Verification
 
-1. **Zero `dlopen`:** Workers are compiled into flat, relocation-free `JAM1` images with zero writable globals and zero undefined external symbols—the runtime never invokes the dynamic linker on worker artifacts.
+1. **No dynamic linker:** Workers are compiled into self-contained, relocation-free `JAM1` images with zero writable globals and zero undefined external symbols—the runtime never invokes the dynamic linker (`dlopen`) on worker artifacts.
 2. **Integrity checked before spawn:** The host reads the artifact, verifies the `JAM1` header, bounds, and SHA-256 digest in pure Blood, and rejects any invalid image before forking a worker.
-3. **Anonymous sealed-FD transfer:** Verified bytes are placed into an anonymous sealed file descriptor (`memfd` on Linux; unlinked temporary file descriptor on macOS) and sent to the worker over a Unix socket (`SCM_RIGHTS`). Workers never open filesystem paths directly.
+3. **In-memory artifact loading (no worker filesystem access):** Verified bytes are placed into an in-memory file descriptor (`memfd` on Linux; unlinked temporary file descriptor on macOS) and sent to the worker over a Unix socket (`SCM_RIGHTS`). Workers never open filesystem paths directly.
 
 ## OS Isolation Layers
 
-Every worker runs inside a dedicated OS process forked from a clean, pre-warmed copy-on-write zygote:
+Every worker runs inside a dedicated OS process forked from a clean, pre-warmed template process:
 
 | Platform | Isolation guarantees |
 | --- | --- |
-| **Linux (`x86_64`, `aarch64`)** | Dedicated OS process, cleared environment, `setrlimit` caps, Linux namespaces (`USER`/`NET`/`IPC`/`UTS` where available), capability drop, `NO_NEW_PRIVS`, `MDWE` (non-executable writable memory), and a `seccomp-bpf` syscall allowlist installed before executing worker code. |
-| **macOS (`arm64`)** | Dedicated OS process, cleared environment, `setrlimit` caps, `MAP_JIT` parity for loading verified `JAM1` code pages, and hard preemption/watchdog enforcement. Does not have Linux `seccomp-bpf` or namespaces—use Linux for multi-tenant production deployments. |
+| **Linux (`x86_64`, `aarch64`)** | Dedicated OS process, cleared environment, `setrlimit` caps, Linux namespaces (`USER`/`NET`/`IPC`/`UTS` where available), capability drop, `NO_NEW_PRIVS`, write-or-execute memory protection (`MDWE`), and a `seccomp-bpf` syscall allowlist installed before executing worker code. |
+| **macOS (`arm64`)** | Dedicated OS process, cleared environment, `setrlimit` caps, `MAP_JIT` parity for loading verified `JAM1` code pages, and hard timeout/watchdog enforcement. Does not have Linux `seccomp-bpf` or namespaces—use Linux for multi-tenant production deployments. |
 
 ## Memory-Safety Boundary
 
-`jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code under `packages/runtime/c/` is restricted to a small, explicitly allowlisted set of OS/sandbox, QuickJS-NG adapter, and AOT ABI shims enforced on every build by `scripts/check_c.sh` (`clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
+`jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code under `packages/runtime/c/` is restricted to a small, explicitly allowlisted set of OS/sandbox, QuickJS-NG, and AOT ABI adapters enforced on every build by `scripts/check_c.sh` (`clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
 
-For deeper architectural details on the `JAM1` format, zygote bootstrap, and `seccomp-bpf` policy, see [DESIGN.md](../DESIGN.md).
+For deeper architectural details on the `JAM1` format, worker launcher bootstrap, and `seccomp-bpf` policy, see [DESIGN.md](../DESIGN.md).
 
 ---
 

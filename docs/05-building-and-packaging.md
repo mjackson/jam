@@ -49,7 +49,7 @@ built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
 
 ### `mode=aot` (Pure Native)
 
-Used when the worker is a single `.ts` or `.tsx` file that lowers cleanly to typed LLVM IR. The resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
+Used when the worker is a single `.ts` or `.tsx` file that compiles cleanly to native machine code. The resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
 
 ### `mode=hybrid` (Bundled + QuickJS-NG Bytecode)
 
@@ -63,7 +63,7 @@ In hybrid mode, `jam` bundles the module graph, precompiles the JavaScript bundl
 
 ## What Is Inside a `.jam` (`JAM1`) Artifact?
 
-Unlike a standalone executable or container image, a `.jam` file is a tiny, flat, relocation-free `JAM1` image:
+Unlike a standalone executable or container image, a `.jam` file is a tiny, self-contained `.jam` (`JAM1`) binary image:
 
 - **Self-contained:** Linked directly from `clang -c` object output by Jam's pure-Blood linker with zero dynamic linker (`dlopen`) dependencies.
 - **Hardened layout:** Zero writable globals, zero relocations, and zero undefined external symbols.
@@ -75,8 +75,8 @@ See [DESIGN.md](../DESIGN.md) for the full `JAM1` binary layout and linker speci
 
 Whenever Jam compiles source files (via `jam build` or direct `jam serve`), it applies two build-time security checks automatically:
 
-1. **Symlink-confined bundling:** Module resolution refuses to escape the project root through symlinks or unsafe paths.
-2. **Fail-closed `package.json` audits:** Jam inspects `package.json` manifests across the bundled graph, ancestor directories above the entry file, and every imported package under `node_modules/`. Builds fail if a manifest is unreadable, contains invalid UTF-8, or defines risky lifecycle scripts.
+1. **Safe module resolution:** Module resolution refuses to escape the project root through symlinks or unsafe paths.
+2. **Automatic `package.json` security checks:** Jam inspects `package.json` manifests across the bundled graph, ancestor directories above the entry file, and every imported package under `node_modules/`. Builds fail if a manifest is unreadable, contains invalid UTF-8, or defines risky install/build scripts.
 
 ---
 

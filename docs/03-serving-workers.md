@@ -19,7 +19,7 @@ jam serve [<jam.json|worker.jam|worker.ts|worker.js>] [flags]
   - `--max-memory <size>` (default `16mb`; accepts `b`/`kb`/`mb`/`gb`)
   - `--max-cpu <dur>` (default `50ms`; accepts `us`/`ms`/`s`/`m`/`h`)
   - `--max-wall-time <dur>` (default `15s`)
-  - `--idle-timeout <dur>` (default `30s`; `0` disables idle worker reaping)
+  - `--idle-timeout <dur>` (default `30s`; `0` disables shutting down idle workers)
   - `--max-connections <1-65535>` (default `1024`)
 
 ## `jam.json` (JSONC) Configuration
@@ -71,15 +71,15 @@ Incoming requests are routed by normalized `Host` header (case-insensitive, port
 
 ## Sticky Worker Pooling & Runtime Limits
 
-- **Scale-to-zero & sticky reuse:** Workers spawn from a clean copy-on-write zygote on first request and stay strictly isolated per tenant. Requests reuse a warm worker up to `max_concurrent_requests` before scaling out to `max_workers_per_tenant`.
-- **Fair eviction at `max_workers`:** Duplicate idle workers from multi-worker tenants are evicted LRU-first. A tenant with live workers never evicts another tenant's sole remaining warm worker; cold tenants may evict the global LRU idle worker to avoid starvation.
-- **Unified `kqueue`/`epoll` event loop:** Listener sockets, client sockets, and active worker IPC sockets share a single event loop with generational `ConnToken` slots, shared 64 KiB `rx` scratch and `tx` cork buffers (spilling to per-connection buffers only on partial reads or `EAGAIN`), a 1-second cached RFC 7231 `Date:` header, and a 1-second coarse sweep for idle clients, request deadlines, and idle workers.
+- **Scale-to-zero & sticky reuse:** Workers start from a clean, pre-warmed template process on first request and stay strictly isolated per tenant. Requests reuse a warm worker up to `max_concurrent_requests` before scaling out to `max_workers_per_tenant`.
+- **Fair eviction at `max_workers`:** When `max_workers` is reached, least-recently-used idle workers from tenants with multiple workers are stopped first. A tenant with live workers never evicts another tenant's sole remaining warm worker; cold tenants may evict the oldest idle worker overall to avoid starvation.
+- **Unified `kqueue`/`epoll` event loop:** Listener sockets, client sockets, and active worker IPC sockets share a single non-blocking event loop with shared 64 KiB read/write buffers (only allocating per-connection buffers on partial reads or writes), a 1-second cached RFC 7231 `Date:` header, and automatic once-per-second cleanup of idle connections, timed-out requests, and idle workers.
 - **Enforced limits:**
 
 | Condition | Default limit | Observed HTTP response |
 | --- | --- | --- |
-| Request execution timeout (CPU/wall-clock preemption) | `50ms` CPU / `15s` wall-clock | `408 Request Timeout` (`JamTimeoutError: request execution deadline exceeded`) |
-| Per-request bump arena exhausted | `min(max_memory / 2, 8mb)` | `507 Insufficient Storage` (`JamMemoryLimitError: per-request arena limit exceeded`) |
+| CPU or wall-clock timeout | `50ms` CPU / `15s` wall-clock | `408 Request Timeout` (`JamTimeoutError: request execution deadline exceeded`) |
+| Per-request memory limit exceeded | `min(max_memory / 2, 8mb)` | `507 Insufficient Storage` (`JamMemoryLimitError: per-request arena limit exceeded`) |
 | Response body exceeds `max_response` | `4mb` (max `64mb`) | `507 Insufficient Storage` (`JamMemoryLimitError: response body exceeds IPC limit`) |
 | All workers busy at capacity | `max_workers` / `max_workers_per_tenant` | `503 Service Unavailable` |
 | Worker crash during request | — | `502 Bad Gateway` (next request spawns a fresh worker) |
