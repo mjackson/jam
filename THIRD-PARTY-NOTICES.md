@@ -21,7 +21,7 @@
 - **Project:** Blood Programming Language Toolchain (`0.0.22`)
 - **Source:** https://github.com/anomalyco/blood
 - **Licenses:** MIT License, plus additional incorporated licenses (including Unicode License V3, Apache-2.0, and BSD notices) documented in Blood's `THIRD-PARTY-NOTICES.md`.
-- **Usage:** `jam` is compiled with the Blood toolchain and links against Blood's runtime and standard library (`std`). Blood's `LICENSE`, `THIRD-PARTY-NOTICES.md`, and `UNICODE-LICENSE.txt` are bundled in `share/doc/jam/blood/` inside every release archive built by `tools/package.mjs`.
+- **Usage:** `jam` is compiled with the Blood toolchain and links against Blood's runtime and standard library (`std`). Blood's `LICENSE`, `THIRD-PARTY-NOTICES.md`, and `UNICODE-LICENSE.txt` are bundled in `share/doc/jam/blood/` inside every release archive built by `scripts/package.py`.
 
 ## 3. OpenSSL 3
 
