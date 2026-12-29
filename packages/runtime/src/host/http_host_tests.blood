@@ -342,13 +342,13 @@ test "property: HTTP/1.1 streaming split equivalence & smuggling rejection" {
     }
 }
 
-priv fn drain_fd_nonblock(fd: i32, mut dst: Vec<u8>) needs { JamRuntimeApi } {
+priv fn drain_fd_nonblock(fd: i32, mut dst: Vec<u8>) -> bool needs { JamRuntimeApi } {
     let tmp: Vec<u8> = Vec.with_capacity(4096)
     for _ in 0..4096 { tmp.push(0) }
-    while true {
+    loop {
         let n = JamRuntimeApi.fd_read(fd, mut tmp)
-        if n <= 0 { break }
-        for i in 0..n.to_u64() { dst.push(tmp[i]) }
+        if n <= 0 { return n == 0 }
+        dst.push_bytes(tmp[0..n.to_u64()])
     }
 }
 
@@ -454,8 +454,8 @@ test "http host waiter queue serializes burst on single worker and forwards cont
         for _ in 0..100 {
             let _ = hs_step(mut hs, mut tokens, mut events, 20)
             if hs.pool.total_waiters > 0 { saw_queued = true }
-            drain_fd_nonblock(pair_fast[1], mut fast_bytes)
-            drain_fd_nonblock(pair_slow[1], mut slow_bytes)
+            let _ = drain_fd_nonblock(pair_fast[1], mut fast_bytes)
+            let _ = drain_fd_nonblock(pair_slow[1], mut slow_bytes)
             let fast_str = std.text.from_utf8(fast_bytes) ?? ""
             let slow_str = std.text.from_utf8(slow_bytes) ?? ""
             if fast_str.contains("<h1>fast</h1>") && slow_str.contains("slow-done") {
@@ -528,7 +528,7 @@ test "multiplexed http host streams request body exceeding worker recv window vi
                 if n > 0 { req_sent += n.to_u64() } else { break }
             }
             let _ = hs_step(mut hs, mut tokens, mut events, 20)
-            drain_fd_nonblock(pair[1], mut resp_bytes)
+            let _ = drain_fd_nonblock(pair[1], mut resp_bytes)
             let s = std.text.from_utf8(resp_bytes) ?? ""
             if s.contains("len=20480:") {
                 break
@@ -561,19 +561,21 @@ priv fn hs_test_roundtrip(
     let out: Vec<u8> = []
     for _ in 0..120 {
         let _ = hs_step(mut hs, mut tokens, mut events, 20)
-        drain_fd_nonblock(p[1], mut out)
-        let s = std.text.from_utf8(out) ?? ""
-        if s.contains("\r\n\r\n") && s.contains("Date: ") {
-            if s.contains("tenant-a:") || s.contains("tenant-b:") || s.contains("Not Found")
-                || s.contains("JamMemoryLimitError") || s.contains("JamTimeoutError")
-                || s.contains("Bad Gateway")
-            {
-                break
-            }
-        }
+        // Every caller requests Connection: close. Waiting for EOF avoids
+        // mistaking a partial response for success or running idle sweeps
+        // while waiting for a particular body string after a complete reply.
+        if drain_fd_nonblock(p[1], mut out) { break }
     }
     JamRuntimeApi.fd_close(p[1])
     std.text.from_utf8(out) ?? ""
+}
+
+priv fn hs_wait_for_alpha_exit(mut hs: HostServer, mut tokens: [u64], mut events: [u32]) needs { JamRuntimeApi } {
+    let retire_by = JamRuntimeApi.now_ns() + 2000000000u64
+    while hs.pool.tenant_live[0] != 0 && JamRuntimeApi.now_ns() < retire_by {
+        assert hs_step(mut hs, mut tokens, mut events, 20)
+    }
+    assert hs.pool.tenant_live[0] == 0
 }
 
 test "multi-tenant host pool routes by Host and path_prefix, enforces limits, reaps idle, and recovers crashes" {
@@ -672,23 +674,24 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
         let r6_beta = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /still-ok HTTP/1.1\r\nHost: app.beta.test\r\nConnection: close\r\n\r\n")
         assert r6_beta.ends_with("tenant-b:/still-ok")
 
+        // The poisoned worker sends the 408 before exiting. Wait for the
+        // host to observe EOF so the crash scenario starts on a fresh PID.
+        hs_wait_for_alpha_exit(mut hs, mut tokens, mut events)
+
         // 7. Crash recovery: kill a fresh alpha worker externally, next request still succeeds on fresh worker.
         let r7a = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/pre-crash HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
         assert r7a.ends_with("tenant-a:/pre-crash")
-        for wi in 0..hs.workers.len() {
-            if hs.workers[wi].phase == .Ready && hs.workers[wi].tenant_idx == 0u32 {
-                let apid = hs.workers[wi].handle.pid
-                JamRuntimeApi.kill_pgrp_sigkill(apid)
-                JamRuntimeApi.waitpid(apid)
-            }
-        }
+        assert hs.pool.tenant_live[0] == 1
+        let apid = hs.workers[hs.pool.tenant_slot_xor[0].to_u64()].handle.pid
+        assert apid > 1 && apid != alpha_pid_1
+        JamRuntimeApi.kill_pgrp_sigkill(apid)
+        // The zygote is the parent. Only the host observing IPC EOF proves
+        // the crashed worker has actually left its pool slot.
+        hs_wait_for_alpha_exit(mut hs, mut tokens, mut events)
         let r7 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/recovered HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
-        if r7.starts_with("HTTP/1.1 502 ") {
-            let r7b = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /api/recovered HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n")
-            assert r7b.ends_with("tenant-a:/recovered")
-        } else {
-            assert r7.ends_with("tenant-a:/recovered")
-        }
+        assert r7.ends_with("tenant-a:/recovered")
+        assert hs.pool.tenant_live[0] == 1
+        assert hs.workers[hs.pool.tenant_slot_xor[0].to_u64()].handle.pid != apid
 
         // 8. Idle sweep reaps workers past idle_timeout (1s).
         hs_coarse_sweep(mut hs, JamRuntimeApi.now_ns() + 2000000000u64)
@@ -1296,8 +1299,8 @@ test "pooled multi-worker host serves fast client before slow client and claims 
         let fast_overtook = false
         for _ in 0..100 {
             let _ = hs_step(mut hs, mut tokens, mut events, 10)
-            drain_fd_nonblock(p_fast[1], mut fast_bytes)
-            drain_fd_nonblock(p_slow[1], mut slow_bytes)
+            let _ = drain_fd_nonblock(p_fast[1], mut fast_bytes)
+            let _ = drain_fd_nonblock(p_slow[1], mut slow_bytes)
             let fs = std.text.from_utf8(fast_bytes) ?? ""
             let ss = std.text.from_utf8(slow_bytes) ?? ""
             if fs.contains("fast-done") && ss.is_empty() { fast_overtook = true }
@@ -1359,7 +1362,7 @@ test "waiter queue expires timed-out requests with 503 Service Unavailable" {
         let out1: Vec<u8> = []
         for _ in 0..40 {
             let _ = hs_step(mut hs, mut tokens, mut events, 15)
-            drain_fd_nonblock(p1[1], mut out1)
+            let _ = drain_fd_nonblock(p1[1], mut out1)
             if (std.text.from_utf8(out1) ?? "").contains("Service Unavailable") { break }
         }
         let r1 = std.text.from_utf8(out1) ?? ""
@@ -1515,5 +1518,93 @@ test "http_serve_config_sharded serves concurrent requests across multiple shard
         zygote_stop(mut zygote)
         worker_unlink(pbytes)
         assert ok0 && ok1 && server_rc == 0
+    }
+}
+
+test "response writer preserves the exact unsent suffix and closes failed clients" {
+    provide { JamRuntimeApi } {
+        let hs = upload_host() ?? { assert false; return }
+        let pair: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut pair) == 0
+        assert hs_alloc_client(mut hs, pair[0], 10)
+        for result in [-2i32, 1i32, 3i32, -1i32] {
+            hs.clients[0].sm.phase = .WritingResponse
+            hs.clients[0].sm.keep_alive = true
+            hs.clients[0].write_pending = true
+            hs.pending_writes = 1
+            hs_finish_write(mut hs, HttpWrite { fd: pair[0], client: 0, bytes: [1, 2, 3], written: result }, 11)
+            assert hs.pending_writes == 0 && !hs.clients[0].write_pending
+            if result == -1 {
+                assert !hs.clients[0].active && hs.active_client_count == 0
+                continue
+            }
+            if result != 3 {
+                let offset: u64 = if result == -2 { 0 } else { 1 }
+                assert hs.clients[0].tx_off == offset && hs.clients[0].sm.phase == .WritingResponse
+                assert (hs.clients[0].ev_mask & JAM_EV_WRITE) != 0
+                assert hs_flush_client_tx(mut hs, 0, 12)
+                let (rc, data) = ipc_read_exact_until(pair[1], 3 - offset, JamRuntimeApi.now_ns() + 500000000)
+                assert rc == 0
+                for i in 0..data.len() { assert data[i] == (offset + i + 1).to_u8() }
+            }
+            assert hs.clients[0].sm.phase == .Idle && hs.clients[0].tx_spill.is_empty()
+            assert wait_readable_timeout(pair[1], 0) == 0
+        }
+        JamRuntimeApi.fd_close(pair[1])
+        hs_shutdown(mut hs)
+    }
+}
+
+test "response writer selection requires CPU headroom and a mostly resident pool" {
+    let cfg = config_for_single_worker("")
+    cfg.max_workers = 8
+    cfg.max_connections = 8
+    assert !plan_response_writer(cfg, 8, true)
+    for _ in 0..8 {
+        let worker = cfg.workers[0].clone()
+        cfg.workers.push(move worker)
+    }
+    assert plan_response_writer(cfg, 4, true)
+    assert !plan_response_writer(cfg, 3, true)
+    assert !plan_response_writer(cfg, 4, false)
+    cfg.max_connections = 2
+    assert !plan_response_writer(cfg, 4, true)
+    cfg.max_connections = 8
+    let worker = cfg.workers[0].clone()
+    cfg.workers.push(move worker)
+    assert !plan_response_writer(cfg, 8, true)
+}
+
+test "response writer keeps a pending socket through a sweep and revives reads after completion" {
+    provide { JamRuntimeApi } {
+        let hs = upload_host() ?? { assert false; return }
+        let pair: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut pair) == 0
+        assert hs_alloc_client(mut hs, pair[0], 1)
+        hs.clients[0].sm.phase = .InFlight
+        hs.clients[0].sm.has_in_flight = true
+        hs.clients[0].sm.keep_alive = true
+        hs.tx_cork.push_bytes([7, 8, 9])
+        let writer = Option.Some(HttpWriter { tx: std.sync.Channel.new(1), rx: std.sync.Channel.new(1) })
+        if writer is .Some(pipe) {
+            hs.clients[0].rx_spill.push(1)
+            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            hs.clients[0].rx_spill.clear()
+            assert hs_submit_write(mut hs, pipe, 0, 2)
+            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            assert hs_has_pending_tx(hs) && hs.clients[0].sm.phase == .WritingResponse
+            hs_coarse_sweep(mut hs, 2 + HTTP_CLIENT_IDLE_TIMEOUT_NS)
+            assert hs.clients[0].active && hs.clients[0].write_pending
+            std.sync.Channel.close(pipe.tx)
+            hs_writer(pipe.tx, pipe.rx)
+            hs_collect_writes(mut hs, pipe, 3 + HTTP_CLIENT_IDLE_TIMEOUT_NS, false)
+            assert !hs_has_pending_tx(hs) && hs.clients[0].sm.phase == .Idle
+            assert hs.clients[0].sm.requests_served == 1 && hs.served == 1
+            let (rc, data) = ipc_read_exact_until(pair[1], 3, JamRuntimeApi.now_ns() + 500000000)
+            assert rc == 0 && data[0] == 7 && data[1] == 8 && data[2] == 9
+        }
+        hs_release_writer(move writer)
+        hs_shutdown(mut hs)
+        JamRuntimeApi.fd_close(pair[1])
     }
 }

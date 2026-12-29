@@ -77,8 +77,7 @@ priv fn push_4d(mut out: Vec<u8>, v: i64) {
 }
 
 priv fn push_ascii(mut out: Vec<u8>, s: str) {
-    let b: [u8] = s
-    for i in 0..b.len() { out.push(b[i]) }
+    out.push_str(s)
 }
 
 /// Howard Hinnant's branchless `civil_from_days` algorithm formatted as RFC 7231 IMF-fixdate:
@@ -765,7 +764,7 @@ priv fn write_http1_response_into_raw(
         dst.push(0x0Du8)
         dst.push(0x0Au8)
     }
-    for i in 0..date_hdr.len() { dst.push(date_hdr[i]) }
+    dst.push_bytes(date_hdr)
     let no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304
     let conn_tail = if keep_alive { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" }
     if no_body_status {
@@ -773,7 +772,7 @@ priv fn write_http1_response_into_raw(
     } else {
         push_ascii(mut dst, "Content-Type: ")
         if ct_pre_sanitized {
-            for i in 0..raw_ct.len() { dst.push(raw_ct[i]) }
+            dst.push_bytes(raw_ct)
         } else {
             push_sanitized_ct(mut dst, raw_ct)
         }
@@ -782,7 +781,7 @@ priv fn write_http1_response_into_raw(
         push_ascii(mut dst, "\r\n")
         push_ascii(mut dst, conn_tail)
         if !is_head {
-            for i in 0..body.len() { dst.push(body[i]) }
+            dst.push_bytes(body)
         }
     }
 }
@@ -832,6 +831,7 @@ priv fn shift_buffer_front(mut buf: Vec<u8>, consumed: u64) {
 // ---- Unified `kqueue`/`epoll` Multi-Tenant Host Engine ----
 
 priv struct HostClientSlot {
+    write_pending: bool = false
     active: bool
     gen: u32
     fd: i32
@@ -960,6 +960,7 @@ priv fn worker_slot_empty() -> HostWorkerSlot {
 }
 
 priv struct HostServer {
+    pending_writes: u64 = 0
     ev_fd: i32
     srv_fd: i32
     listener_ev_mask: u32
@@ -2519,7 +2520,7 @@ priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> 
 
 priv fn hs_coarse_sweep(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
     for ci in 0..hs.clients.len() {
-        if !hs.clients[ci].active { continue }
+        if !hs.clients[ci].active || hs.clients[ci].write_pending { continue }
         if hs.clients[ci].in_flight_stream != 0
             && hs.clients[ci].stream_deadline_ns > 0
             && now_ns >= hs.clients[ci].stream_deadline_ns
@@ -2563,6 +2564,7 @@ priv fn hs_coarse_sweep(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi }
 }
 
 priv fn hs_has_pending_tx(hs: HostServer) -> bool {
+    if hs.pending_writes != 0 { return true }
     for i in 0..hs.clients.len() {
         if hs.clients[i].active && hs.clients[i].tx_off < hs.clients[i].tx_spill.len() {
             return true
@@ -2635,7 +2637,104 @@ priv fn hs_trim_pool(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
     }
 }
 
+// The reactor owns every descriptor. After a complete keep-alive response
+// detaches from its worker, write_pending pins that client's slot and fd.
+// Only the reactor may resume reads, register backpressure or close it.
+priv const HTTP_WRITER_CAP: u64 = 16
+priv const HTTP_WRITER_BYTES: u64 = 2048
+
+priv struct HttpWrite {
+    fd: i32
+    client: u64
+    bytes: Vec<u8>
+    written: i32 = 0
+}
+
+priv struct HttpWriter {
+    tx: std.sync.Channel<HttpWrite>
+    rx: std.sync.Channel<HttpWrite>
+}
+
+priv fn hs_writer(tx: std.sync.Channel<HttpWrite>, rx: std.sync.Channel<HttpWrite>) needs { JamRuntimeApi } {
+    loop {
+        let job = try { tx.recv()? } catch { std.sync.ChannelClosed => { return } }
+        job.written = JamRuntimeApi.fd_write_some(job.fd, job.bytes)
+        // A slot is reserved for every completion until the host consumes it.
+        let sent = rx.try_send(move job)
+        assert sent is .Ok(_)
+    }
+}
+
+priv fn hs_submit_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, now_ns: u64) -> bool {
+    if hs.pending_writes >= HTTP_WRITER_CAP || hs.tx_cork.len() > HTTP_WRITER_BYTES
+        || !hs.clients[ci].rx_spill.is_empty() || !hs.clients[ci].tx_spill.is_empty()
+        || !hs.clients[ci].in_flight_ka || hs.clients[ci].write_pending
+    { return false }
+    let bytes = std.mem.take(mut hs.clients[ci].tx_spill)
+    bytes.push_bytes(hs.tx_cork)
+    let job = HttpWrite { fd: hs.clients[ci].fd, client: ci, bytes: move bytes }
+    if pipe.tx.try_send(move job) is .Err(_) { return false }
+    hs.pending_writes += 1
+    hs.clients[ci].write_pending = true
+    hs_clear_client_waiter(mut hs, ci)
+    hs_release_client_worker_slot(mut hs, ci, now_ns)
+    let _ = http_conn_sm_on_response_queued(mut hs.clients[ci].sm)
+    hs.served += 1
+    true
+}
+
+priv fn hs_finish_write(mut hs: HostServer, move job: HttpWrite, now_ns: u64) needs { JamRuntimeApi } {
+    let ci = job.client
+    assert hs.clients[ci].write_pending && hs.clients[ci].fd == job.fd
+    hs.clients[ci].write_pending = false
+    hs.pending_writes -= 1
+    if job.written > 0 { hs.clients[ci].last_activity_ns = now_ns }
+    if job.written == -2 || (job.written > 0 && job.written.to_u64() < job.bytes.len()) {
+        let offset = if job.written == -2 { 0 } else { job.written.to_u64() }
+        hs.clients[ci].tx_spill = move job.bytes
+        hs.clients[ci].tx_off = offset
+        hs_sync_client_ev(mut hs, ci)
+        return
+    }
+    if job.written <= 0 {
+        hs_close_client(mut hs, ci, now_ns)
+        return
+    }
+    hs.clients[ci].tx_spill = move job.bytes
+    hs.clients[ci].tx_spill.clear()
+    let _ = http_conn_sm_on_response_flushed(mut hs.clients[ci].sm)
+    if hs.clients[ci].sm.phase == .Closing {
+        hs_close_client(mut hs, ci, now_ns)
+        return
+    }
+    hs.clients[ci].read_muted = false
+    hs_sync_client_ev(mut hs, ci)
+}
+
+priv fn hs_collect_writes(mut hs: HostServer, pipe: HttpWriter, now_ns: u64, drain: bool) needs { JamRuntimeApi } {
+    while hs.pending_writes > 0 {
+        if pipe.rx.try_recv() is .Ok(job) {
+            hs_finish_write(mut hs, move job, now_ns)
+        } else if drain {
+            // A cancelled task may wake recv before the in-progress write
+            // returns. Do not release the descriptor until it completes.
+            let value = try { pipe.rx.recv()? } catch { std.sync.ChannelClosed => { continue } }
+            hs_finish_write(mut hs, move value, now_ns)
+        } else { break }
+    }
+}
+
 priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeout_ms: i32) -> bool needs { JamRuntimeApi } {
+    let writer: Option<HttpWriter> = .None
+    let ok = hs_step_tx(mut hs, mut tokens, mut events, timeout_ms, writer)
+    hs_release_writer(move writer)
+    ok
+}
+
+priv fn hs_step_tx(
+    mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeout_ms: i32,
+    writer: Option<HttpWriter>,
+) -> bool needs { JamRuntimeApi } {
     if hs.fatal_err || (!hs.use_pool && hs.single_worker_dead) {
         return false
     }
@@ -2649,6 +2748,9 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
     if hs.pool.total_waiters > 0u32 && (wait_ms < 0 || wait_ms > 25) {
         wait_ms = 25
     }
+    // Never sleep in epoll with a write completion outstanding. If no
+    // other work is ready, sleep on the completion channel instead.
+    if hs.pending_writes != 0 { wait_ms = 0 }
     let ready = JamRuntimeApi.ev_wait(hs.ev_fd, mut tokens, mut events, wait_ms)
     if ready == -2 {
         return true
@@ -2663,6 +2765,7 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
         hs_sample_memory(mut hs, now_ns)
     }
 
+    if writer is .Some(pipe) { hs_collect_writes(mut hs, pipe, now_ns, ready == 0) }
     // First pass: service worker events so ready responses unblock clients immediately.
     for i in 0..ready.to_u64() {
         let tok = tokens[i]
@@ -2803,6 +2906,12 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
                                             hs.cached_date_hdr,
                                             ka,
                                         )
+                                        if writer is .Some(pipe) {
+                                            if ready >= 4 && hs_submit_write(mut hs, pipe, cidx, now_ns) {
+                                                off += btotal
+                                                continue
+                                            }
+                                        }
                                         let total_w = hs.tx_cork.len()
                                         let woff: u64 = 0
                                         let stay = true
@@ -2827,7 +2936,7 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
                                             break
                                         }
                                         hs_clear_client_waiter(mut hs, cidx)
-    hs_release_client_worker_slot(mut hs, cidx, now_ns)
+                                        hs_release_client_worker_slot(mut hs, cidx, now_ns)
                                         let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
                                         hs.served += 1
                                         if spilled {
@@ -2925,6 +3034,9 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
         if cidx >= hs.clients.len() || !hs.clients[cidx].active || hs.clients[cidx].gen != cgen {
             continue
         }
+        // A pending writer still owns a send on this descriptor, even on
+        // HUP/ERR. Level-triggered readiness persists until we collect it.
+        if hs.clients[cidx].write_pending { continue }
         if (ev & JAM_EV_ERR) != 0u32 {
             hs_close_client(mut hs, cidx, now_ns)
             continue
@@ -2980,6 +3092,18 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
     hs_drain_waiters(mut hs, now_ns)
     hs_flush_dirty_workers(mut hs, now_ns)
 
+    // Take any unstarted writes back before polling. At most one write
+    // can still be executing. Other clients can advance in the next turn.
+    if writer is .Some(pipe) {
+        while hs.pending_writes > 0 {
+            if pipe.tx.try_recv() is .Ok(job) {
+                let local = move job
+                local.written = JamRuntimeApi.fd_write_some(local.fd, local.bytes)
+                hs_finish_write(mut hs, move local, now_ns)
+            } else { break }
+        }
+        hs_collect_writes(mut hs, pipe, now_ns, false)
+    }
     if now_ns >= hs.last_sweep_ns && (now_ns - hs.last_sweep_ns) >= HTTP_SWEEP_INTERVAL_NS {
         if hs.memory.interval_ms == 0 && !hs.memory.levels.is_empty() {
             hs_sample_memory(mut hs, now_ns)
@@ -3130,12 +3254,57 @@ priv fn hs_shutdown(mut hs: HostServer) needs { JamRuntimeApi } {
 }
 
 /// Serve a validated multi-tenant `JamConfig` on an already-bound listener FD.
+priv fn hs_serve_with_writer(
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    srv_fd: i32,
+    max_requests: u32,
+) -> i32 needs { JamRuntimeApi, std.tasks.Tasks } {
+    if std.tasks.Tasks.width() < 2 {
+        return http_serve_config_on_listener(zygote, cfg, artifacts, srv_fd, max_requests)
+    }
+    let writer = Option.Some(HttpWriter {
+        tx: std.sync.Channel.new(HTTP_WRITER_CAP),
+        rx: std.sync.Channel.new(HTTP_WRITER_CAP),
+    })
+    let rc = -1
+    if writer is .Some(pipe) {
+        scope {
+            let task = fork { hs_writer(pipe.tx, pipe.rx) }
+            rc = hs_serve_listener(zygote, cfg, artifacts, srv_fd, max_requests, writer)
+            std.sync.Channel.close(pipe.tx)
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+    }
+    hs_release_writer(move writer)
+    rc
+}
+
+priv fn hs_release_writer(move writer: Option<HttpWriter>) {
+    if move writer is .Some(pipe) {
+        let HttpWriter { tx, rx } = move pipe
+        std.sync.Channel.release(move tx)
+        std.sync.Channel.release(move rx)
+    }
+}
+
 pub fn http_serve_config_on_listener(
     zygote: ZygoteHandle,
     cfg: JamConfig,
     artifacts: Vec<Vec<u8>>,
     srv_fd: i32,
     max_requests: u32,
+) -> i32 needs { JamRuntimeApi } {
+    let writer: Option<HttpWriter> = .None
+    let code = hs_serve_listener(zygote, cfg, artifacts, srv_fd, max_requests, writer)
+    hs_release_writer(move writer)
+    code
+}
+
+priv fn hs_serve_listener(
+    zygote: ZygoteHandle, cfg: JamConfig, artifacts: Vec<Vec<u8>>, srv_fd: i32, max_requests: u32,
+    writer: Option<HttpWriter>,
 ) -> i32 needs { JamRuntimeApi } {
     if zygote.is_null() || srv_fd < 0 || artifacts.len() != cfg.workers.len() {
         return -1
@@ -3154,10 +3323,11 @@ pub fn http_serve_config_on_listener(
     }
 
     while max_requests == 0 || hs.served < max_requests || hs_has_pending_tx(hs) {
-        if !hs_step(mut hs, mut tokens, mut events, 1000) {
+        if !hs_step_tx(mut hs, mut tokens, mut events, 1000, writer) {
             break
         }
     }
+    if writer is .Some(pipe) { hs_collect_writes(mut hs, pipe, JamRuntimeApi.now_ns(), true) }
     let failed = hs.fatal_err
     hs_shutdown(mut hs)
     if failed { -1 } else { 0 }
@@ -3194,6 +3364,13 @@ pub fn http_serve_config(
 ) -> i32 needs { JamRuntimeApi } {
     let dummy: [u16; 0] = []
     http_serve_config_ex(zygote, cfg, artifacts, max_requests, mut dummy, -1)
+}
+
+/// Reserve a writer only for multi-tenant Linux servers with enough CPU
+/// and resident capacity. Multiple reactors already divide socket work.
+pub fn plan_response_writer(cfg: JamConfig, avail_cpus: u64, supports_reuseport_lb: bool) -> bool {
+    supports_reuseport_lb && avail_cpus >= 4 && cfg.max_workers >= 4 && cfg.max_connections >= 4
+        && cfg.workers.len() > 1 && pool_near_capacity(cfg.workers.len(), cfg.max_workers)
 }
 
 /// Pure planner selecting how many parallel `SO_REUSEPORT` HTTP reactor shards to run.
@@ -3459,7 +3636,7 @@ pub fn http_serve_config_sharded(
     }
     let n = srv_fds.len()
     if n == 1 {
-        return http_serve_config_on_listener(zygote, cfg, artifacts, srv_fds[0], max_requests)
+        return hs_serve_with_writer(zygote, cfg, artifacts, srv_fds[0], max_requests)
     }
 
     let shard_ctrl_fds: Vec<i32> = Vec.with_capacity(n)
