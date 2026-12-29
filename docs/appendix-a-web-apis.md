@@ -86,7 +86,7 @@ Reference: [`ReadableStream` (MDN)](https://developer.mozilla.org/en-US/docs/Web
 
 - **Supported:**
   - `ReadableStream`, `ReadableStreamDefaultReader`, `ReadableStreamBYOBReader`, `ReadableStreamDefaultController`, `ReadableByteStreamController`, `ReadableStreamBYOBRequest`, `WritableStream`, `WritableStreamDefaultWriter`, `WritableStreamDefaultController`, `TransformStream`, `TransformStreamDefaultController`, `ByteLengthQueuingStrategy`, and `CountQueuingStrategy`.
-  - `tee()`, `pipeTo()` (including `AbortSignal`), `pipeThrough()`, `values()`, `[Symbol.asyncIterator]`, `ReadableStream.from()`, and streaming `new Response(readableStream)`.
+  - `tee()`, `pipeTo()` (including `AbortSignal`), `pipeThrough()`, `values()`, `[Symbol.asyncIterator]` (shared `%ReadableStreamAsyncIteratorPrototype%`), `ReadableStream.from()`, `autoAllocateChunkSize` byte streams, and streaming `new Response(readableStream)`.
 - **Not supported:**
   - Tentative `owning` stream types (`MessagePort`, `VideoFrame`), transferable streams (`structuredClone`/`postMessage`), and non-transferable buffer view edge cases (`SharedArrayBuffer`/`WebAssembly.Memory`).
   - Remaining edge cases in advanced re-entrant/backpressure/cancellation WPT suites (tracked as `xfail`/`skip` in `tools/wpt/manifest.json`).

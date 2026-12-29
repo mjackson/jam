@@ -226,6 +226,9 @@ int32_t jam_web_text_encoder_stream_transform(
     uint64_t *out_len, size_t out_len_cap);
 int32_t jam_web_stream_validate_hwm(double hwm);
 int32_t jam_web_stream_validate_chunk_size(double size);
+int32_t jam_web_rs_sm_step(uint64_t *bits, size_t bits_cap, uint32_t op, uint32_t flags);
+int32_t jam_web_ws_sm_step(uint64_t *bits, size_t bits_cap, uint32_t op, uint32_t flags);
+int32_t jam_web_pipe_sm_step(uint64_t *bits, size_t bits_cap, uint32_t op, uint32_t flags);
 
 /* ReadableStream bridge exported to `qjs_adapter.c` & `web_qjs.c`. */
 int jam_web_is_readable_stream(JSContext *ctx, JSValueConst val);
