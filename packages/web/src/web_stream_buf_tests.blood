@@ -1,0 +1,420 @@
+namespace jam_web
+
+priv fn bs_slice_str(b: [u8], s: u64, e: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    for i in s..e { out.push(b[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+test "ByteStreamStore wrap-around writes, zero-copy peeks, credit threshold, and terminal invariants" {
+    let store = bs_store_new(4)
+    assert(bs_invariants_hold(store))
+
+    let h1 = bs_open(mut store, 1u32, 16, 12) ?? { assert(false); return }
+    let h2 = bs_open(mut store, 2u32, 16, 16) ?? { assert(false); return }
+    assert(bs_invariants_hold(store))
+    assert(bs_desired_size(store, 1u32, h1) == 12)
+
+    // Write 10 bytes, consume 8 so head advances to 8 (setting up wrap-around).
+    let d1: [u8] = "0123456789"
+    assert(bs_write(mut store, 1u32, h1, d1) == 10)
+    assert(bs_readable_len(store, 1u32, h1) == 10)
+    assert(bs_desired_size(store, 1u32, h1) == 2)
+    let (slot0, st0, en0) = bs_peek_read_range(store, 1u32, h1)
+    assert(st0 == 0 && en0 == 10)
+    assert(store.rings[slot0].buf[st0] == 0x30u8 && store.rings[slot0].buf[en0 - 1] == 0x39u8)
+    assert(bs_consume(mut store, 1u32, h1, 8) == 8)
+    assert(bs_readable_len(store, 1u32, h1) == 2)
+    // Credit withheld below threshold (8 < 10), released at threshold (8 >= 8).
+    assert(bs_take_window_credit(mut store, 1u32, h1, 10) == 0u32)
+    assert(bs_take_window_credit(mut store, 1u32, h1, 8) == 8u32)
+    assert(bs_take_window_credit(mut store, 1u32, h1, 1) == 0u32)
+
+    // Write 16 bytes -> only 14 fit (cap 16 - len 2). Wraps around end of buffer!
+    let d2: [u8] = "abcdefghijklmnop"
+    assert(bs_write(mut store, 1u32, h1, d2) == 14)
+    assert(bs_readable_len(store, 1u32, h1) == 16)
+    assert(bs_desired_size(store, 1u32, h1) == -4)
+    assert(bs_invariants_hold(store))
+
+    // First contiguous peek covers indices 8..16 ("89abcdef").
+    let (s_a, start_a, end_a) = bs_peek_read_range(store, 1u32, h1)
+    assert(start_a == 8 && end_a == 16)
+    let part_a = bs_slice_str(store.rings[s_a].buf, start_a, end_a)
+    assert(part_a == "89abcdef")
+    assert(bs_consume(mut store, 1u32, h1, end_a - start_a) == 8)
+
+    // Close write side while 8 wrapped bytes remain -> Closing; credit & desiredSize freeze at 0.
+    assert(bs_close_write(mut store, 1u32, h1))
+    assert(bs_phase(store, 1u32, h1) == .Closing)
+    assert(bs_desired_size(store, 1u32, h1) == 0)
+    assert(bs_take_window_credit(mut store, 1u32, h1, 1) == 0u32)
+    assert(bs_write(mut store, 1u32, h1, "x") == 0)
+
+    // Second contiguous peek covers indices 0..8 ("ghijklmn").
+    let (s_b, start_b, end_b) = bs_peek_read_range(store, 1u32, h1)
+    assert(start_b == 0 && end_b == 8)
+    let part_b = bs_slice_str(store.rings[s_b].buf, start_b, end_b)
+    assert(part_b == "ghijklmn")
+    assert(bs_consume(mut store, 1u32, h1, end_b - start_b) == 8)
+    assert(bs_phase(store, 1u32, h1) == .Closed)
+    // Terminal monotonicity: credit stays 0, cancel cannot overwrite Closed.
+    assert(bs_take_window_credit(mut store, 1u32, h1, 1) == 0u32)
+    assert(!bs_cancel(mut store, 1u32, h1))
+    assert(bs_phase(store, 1u32, h1) == .Closed)
+
+    // Cross-stream isolation: stream 2 cannot touch stream 1; releasing stream 1 keeps stream 2 alive.
+    assert(bs_write(mut store, 2u32, h1, "z") == 0)
+    assert(bs_write(mut store, 2u32, h2, "hello") == 5)
+    assert(bs_release_stream(mut store, 1u32) == 1)
+    assert(bs_phase(store, 1u32, h1) == .Unused)
+    assert(bs_readable_len(store, 2u32, h2) == 5)
+    assert(bs_error(mut store, 2u32, h2, 7u32))
+    assert(bs_phase(store, 2u32, h2) == .Errored { code: 7u32 })
+    assert(bs_readable_len(store, 2u32, h2) == 0)
+    assert(bs_desired_size(store, 2u32, h2) == 0)
+    // Terminal monotonicity: cancel cannot overwrite Errored.
+    assert(!bs_cancel(mut store, 2u32, h2))
+    assert(bs_phase(store, 2u32, h2) == .Errored { code: 7u32 })
+    assert(bs_release_stream(mut store, 2u32) == 1)
+    assert(bs_invariants_hold(store))
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BsModelState {
+    phase: ByteStreamPhase
+    len: u8
+    unacked: u8
+}
+
+priv const BS_MODEL_CAP: u8 = 16u8
+priv const BS_MODEL_STEP: u8 = 8u8
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BsAction {
+    Write8,
+    Consume8,
+    CloseWrite,
+    Error1,
+    Cancel,
+    TakeCredit,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BsPred { Active, Terminal }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BsLaw { Drain, Finish }
+
+@derive(Copy)
+priv struct BsModel {}
+
+impl verify.Named<BsAction> for BsModel {
+    fn action_name(_m: BsModel, a: BsAction) -> str { "$a" }
+}
+
+priv fn bs_model_step(s: BsModelState, a: BsAction) -> Option<BsModelState> {
+    let next = s
+    match a {
+        .Write8 => {
+            if next.phase != .Open || next.len >= BS_MODEL_CAP || next.unacked > 16u8 { return .None }
+            let avail = BS_MODEL_CAP - next.len
+            let take = if BS_MODEL_STEP < avail { BS_MODEL_STEP } else { avail }
+            next.len += take
+            .Some(next)
+        },
+        .Consume8 => {
+            if next.len == 0 { return .None }
+            let take = if BS_MODEL_STEP < next.len { BS_MODEL_STEP } else { next.len }
+            next.len -= take
+            if next.phase == .Open {
+                next.unacked += take
+            }
+            if next.len == 0 && next.phase == .Closing {
+                next.phase = .Closed
+            }
+            .Some(next)
+        },
+        .CloseWrite => {
+            if next.phase != .Open { return .None }
+            next.unacked = 0u8
+            next.phase = if next.len > 0u8 { .Closing } else { .Closed }
+            .Some(next)
+        },
+        .Error1 => {
+            match next.phase {
+                .Open | .Closing => {
+                    next.phase = .Errored { code: 1u32 }
+                    next.len = 0u8
+                    next.unacked = 0u8
+                    .Some(next)
+                },
+                _ => .None,
+            }
+        },
+        .Cancel => {
+            match next.phase {
+                .Open | .Closing => {
+                    next.phase = .Cancelled
+                    next.len = 0u8
+                    next.unacked = 0u8
+                    .Some(next)
+                },
+                _ => .None,
+            }
+        },
+        .TakeCredit => {
+            if next.phase != .Open || next.unacked < BS_MODEL_STEP { return .None }
+            next.unacked = 0u8
+            .Some(next)
+        },
+    }
+}
+
+impl verify.Model<BsModelState, BsAction> for BsModel {
+    fn init(_m: BsModel, mut out: Vec<BsModelState>) {
+        out.push(BsModelState { phase: .Open, len: 0u8, unacked: 0u8 })
+    }
+
+    fn actions(_m: BsModel, s: BsModelState, mut out: Vec<BsAction>) {
+        if s.phase == .Open && s.len < BS_MODEL_CAP && s.unacked <= 16u8 { out.push(.Write8) }
+        if s.len > 0u8 { out.push(.Consume8) }
+        if s.phase == .Open { out.push(.CloseWrite) }
+        if s.phase == .Open || s.phase == .Closing {
+            out.push(.Error1)
+            out.push(.Cancel)
+        }
+        if s.phase == .Open && s.unacked >= BS_MODEL_STEP { out.push(.TakeCredit) }
+    }
+
+    fn step(_m: BsModel, s: BsModelState, a: BsAction) -> Option<BsModelState> {
+        bs_model_step(s, a)
+    }
+
+    fn check(_m: BsModel, s: BsModelState, mut broken: Vec<verify.FailureId>) {
+        if s.len > BS_MODEL_CAP {
+            broken.push(verify.FailureId.invariant("bs_cap", .Custom("byte stream exceeded capacity")))
+        }
+        match s.phase {
+            .Closing => {
+                if s.len == 0u8 || s.unacked != 0u8 {
+                    broken.push(verify.FailureId.invariant("bs_closing", .Custom("invalid Closing state")))
+                }
+            },
+            .Closed | .Errored { .. } | .Cancelled => {
+                if s.len != 0u8 || s.unacked != 0u8 {
+                    broken.push(verify.FailureId.invariant("bs_terminal", .Custom("terminal state retained data or credit")))
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl verify.Temporal<BsModelState, BsAction, BsPred, BsLaw> for BsModel {
+    fn holds(_m: BsModel, p: BsPred, s: BsModelState) -> bool {
+        match p {
+            .Active => s.phase == .Open || s.phase == .Closing,
+            .Terminal => s.phase == .Closed || s.phase == .Cancelled || (s.phase is .Errored { .. }),
+        }
+    }
+    fn law(_m: BsModel, a: BsAction) -> Option<BsLaw> {
+        match a {
+            .Consume8 => .Some(.Drain),
+            .CloseWrite | .Cancel => .Some(.Finish),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: BsModel, law: BsLaw) -> u8 {
+        match law {
+            .Drain => 0u8,
+            .Finish => 1u8,
+        }
+    }
+    fn properties(_m: BsModel, mut props: Vec<verify.Property<BsPred>>, mut fair: Vec<verify.Fairness<BsLaw>>) {
+        props.push(.LeadsTo { trigger: .Active, response: .Terminal })
+        fair.push(.Weak { law: .Drain })
+        fair.push(.Weak { law: .Finish })
+    }
+}
+
+priv struct BsSut {
+    store: ByteStreamStore
+    hid: u32
+    expected: Vec<u8>
+    next_byte: u8
+    inject_keep_unacked_on_close: bool
+}
+
+priv fn bs_sut_reset_inner(mut sut: BsSut) {
+    sut.store = bs_store_new(2)
+    sut.hid = bs_open(mut sut.store, 1u32, 16, 16) ?? 0u32
+    sut.expected = Vec.new()
+    sut.next_byte = 0u8
+}
+
+impl verify.Sut<BsModelState, BsAction> for BsSut {
+    fn reset(mut sut: BsSut) {
+        bs_sut_reset_inner(mut sut)
+    }
+    fn apply(mut sut: BsSut, a: BsAction) fails { verify.Refused } {
+        let ph = bs_phase(sut.store, 1u32, sut.hid)
+        match a {
+            .Write8 => {
+                if ph != .Open || bs_readable_len(sut.store, 1u32, sut.hid) >= 16 {
+                    fail verify.Refused {}
+                }
+                let chunk: [u8; 8] = [0u8; 8]
+                for i in 0..8 {
+                    chunk[i] = sut.next_byte + i.to_u8()
+                }
+                let wrote = bs_write(mut sut.store, 1u32, sut.hid, chunk)
+                if wrote == 0 { fail verify.Refused {} }
+                for i in 0..wrote {
+                    sut.expected.push(chunk[i])
+                }
+                sut.next_byte = sut.next_byte + wrote.to_u8()
+            },
+            .Consume8 => {
+                let avail = bs_readable_len(sut.store, 1u32, sut.hid)
+                if avail == 0 { fail verify.Refused {} }
+                let want = if avail < 8 { avail } else { 8 }
+                let rem = want
+                while rem > 0 {
+                    let (rslot, st, en) = bs_peek_read_range(sut.store, 1u32, sut.hid)
+                    let seg = en - st
+                    if seg == 0 { fail verify.Refused {} }
+                    let take = if seg < rem { seg } else { rem }
+                    for i in 0..take {
+                        if sut.store.rings[rslot].buf[st + i] != sut.expected[i] {
+                            fail verify.Refused {}
+                        }
+                    }
+                    let got = bs_consume(mut sut.store, 1u32, sut.hid, take)
+                    if got != take { fail verify.Refused {} }
+                    let rest: Vec<u8> = Vec.with_capacity(sut.expected.len() - got)
+                    for i in got..sut.expected.len() { rest.push(sut.expected[i]) }
+                    sut.expected = move rest
+                    rem -= got
+                }
+            },
+            .CloseWrite => {
+                if !bs_close_write(mut sut.store, 1u32, sut.hid) { fail verify.Refused {} }
+                if sut.inject_keep_unacked_on_close {
+                    let slot = web_handle_slot_idx(sut.hid)
+                    sut.store.rings[slot].unacked_consumed = 8u64
+                }
+            },
+            .Error1 => {
+                if !bs_error(mut sut.store, 1u32, sut.hid, 1u32) { fail verify.Refused {} }
+                sut.expected.clear()
+            },
+            .Cancel => {
+                if !bs_cancel(mut sut.store, 1u32, sut.hid) { fail verify.Refused {} }
+                sut.expected.clear()
+            },
+            .TakeCredit => {
+                if bs_take_window_credit(mut sut.store, 1u32, sut.hid, 8) == 0u32 {
+                    fail verify.Refused {}
+                }
+            },
+        }
+    }
+    fn observe(sut: BsSut) -> BsModelState {
+        if !bs_invariants_hold(sut.store) {
+            return BsModelState { phase: .Unused, len: 255u8, unacked: 255u8 }
+        }
+        let slot = web_handle_slot_idx(sut.hid)
+        let ph = bs_phase(sut.store, 1u32, sut.hid)
+        let rlen = bs_readable_len(sut.store, 1u32, sut.hid)
+        if rlen != sut.expected.len() {
+            return BsModelState { phase: .Unused, len: 255u8, unacked: 255u8 }
+        }
+        BsModelState {
+            phase: ph,
+            len: rlen.to_u8(),
+            unacked: sut.store.rings[slot].unacked_consumed.to_u8(),
+        }
+    }
+}
+
+test "verify real ByteStreamStore exhaustive safety, liveness, conformance, and mutant catch" {
+    let sp = verify.spec<BsModel, BsModelState, BsAction>(BsModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "byte-stream-store-sm", deadlock: false })
+    assert g.states_len() >= 10
+    sp.liveness(g, verify.LivenessOptions { name: "byte-stream-store-liveness" })
+    let sut = BsSut {
+        store: bs_store_new(2),
+        hid: 0u32,
+        expected: Vec.new(),
+        next_byte: 0u8,
+        inject_keep_unacked_on_close: false,
+    }
+    bs_sut_reset_inner(mut sut)
+    sp.conform(g, mut sut, verify.ConformOptions { name: "byte-stream-store-conform" })
+    sut.inject_keep_unacked_on_close = true
+    let bad = sp.try_conform(g, mut sut, verify.ConformOptions { name: "byte-stream-store-mutant" })
+    verify.breaks("keep_unacked_on_close", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "property: ByteStreamStore conserves bytes and credit across random wrap-around sequences" {
+    verify.property(verify.TrialOptions { name: "bs-wrap-fuzz", seed: 202612, trials: 200 }) { mut t =>
+        let cap: u64 = match t.uint_span(0, 2) {
+            0 => 16u64,
+            1 => 32u64,
+            _ => 64u64,
+        }
+        let store = bs_store_new(2)
+        let hid = bs_open(mut store, 7u32, cap, cap) ?? { return false }
+        let expected: Vec<u8> = Vec.new()
+        let read_off: u64 = 0
+        let total_consumed: u64 = 0
+        let total_credited: u64 = 0
+        let seq: u8 = 0u8
+        let steps = t.uint_span(10, 60)
+        for _ in 0..steps {
+            match t.uint_span(0, 3) {
+                0 | 1 => {
+                    let n = t.uint_span(1, cap + 8)
+                    let buf: Vec<u8> = Vec.with_capacity(n)
+                    for _ in 0..n {
+                        buf.push(seq)
+                        seq = if seq == 255u8 { 0u8 } else { seq + 1u8 }
+                    }
+                    let wrote = bs_write(mut store, 7u32, hid, buf)
+                    for i in 0..wrote { expected.push(buf[i]) }
+                },
+                2 => {
+                    let want = t.uint_span(1, cap + 4)
+                    while want > 0 && bs_readable_len(store, 7u32, hid) > 0 {
+                        let (rs, st, en) = bs_peek_read_range(store, 7u32, hid)
+                        let seg = en - st
+                        if seg == 0 { return false }
+                        let take = if seg < want { seg } else { want }
+                        for i in 0..take {
+                            if store.rings[rs].buf[st + i] != expected[read_off + i] {
+                                return false
+                            }
+                        }
+                        let got = bs_consume(mut store, 7u32, hid, take)
+                        if got != take { return false }
+                        read_off += got
+                        total_consumed += got
+                        want -= got
+                    }
+                },
+                _ => {
+                    let thresh = t.uint_span(1, cap)
+                    total_credited += bs_take_window_credit(mut store, 7u32, hid, thresh).to_u64()
+                },
+            }
+            if !bs_invariants_hold(store) { return false }
+            if bs_readable_len(store, 7u32, hid) != expected.len() - read_off { return false }
+        }
+        total_credited += bs_take_window_credit(mut store, 7u32, hid, 1).to_u64()
+        if total_credited != total_consumed { return false }
+        if !bs_close_write(mut store, 7u32, hid) { return false }
+        if bs_take_window_credit(mut store, 7u32, hid, 1) != 0u32 { return false }
+        bs_invariants_hold(store)
+    }
+}

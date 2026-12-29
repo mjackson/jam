@@ -328,7 +328,16 @@ Declarative JSONC configuration (`jam.json`, single-worker `"main"` or multi-wor
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     return new Response("hello from jam");
-  }
+  },
+  // Optional Bun-style event-driven WebSocket hooks (Milestone 3).
+  // Connections are held by the Blood host; workers stay single-request-per-worker
+  // and scale to zero while sockets are idle.
+  websocket: {
+    open(ws, env, ctx) {},
+    message(ws, message, env, ctx) {},
+    close(ws, code, reason, env, ctx) {},
+    drain(ws, env, ctx) {},
+  },
 };
 ```
 
@@ -340,7 +349,7 @@ Because the worker has zero direct syscalls for networking or storage, every ext
 | **Inbound HTTP** | `REQ_HEAD`, `REQ_BODY`, `RES_HEAD`, `RES_BODY`, `STREAM_END` | Request timeouts, header/body size limits |
 | **Outbound `fetch()`** | `FETCH_START`, `FETCH_BODY`, `FETCH_RES_HEAD`, `FETCH_RES_BODY` | SSRF protection (block private/link-local IPs), `outbound` allow/deny policies, `ca_certs`, TLS handled natively on host |
 | **`ctx.waitUntil()` & Logs** | `WAIT_UNTIL_REG`, `WAIT_UNTIL_DONE`, `LOG_BATCH` | Bounded post-response grace period; structured telemetry rate-limiting |
-| **WebSockets & SSE** | `WS_OPEN`, `WS_FRAME`, `WS_CLOSE`, `SSE_CHUNK` | Multiplexed long-lived streams on the same socketpair |
+| **Host-Held WebSockets & Fan-Out SSE** | `WS_OPEN`, `WS_MESSAGE`, `WS_CLOSE`, `WS_ACTION`, `SSE_HOLD`, `TOPIC_PUBLISH` | Host retains idle sockets (~200 B/conn); single-request worker dispatch per event with optional `JamShmSlot` fast path |
 | **Worker Virtual File System (VFS)** | `VFS_OPEN`, `VFS_READ`, `VFS_WRITE`, `VFS_SYNC`, `VFS_TRUNCATE`, `VFS_STAT`, `VFS_LOCK`, `VFS_UNLINK`, `VFS_CLOSE` | Tenant-scoped host `fs_mounts`, symlink confinement, path normalization, storage quotas (paired with in-worker memory VFS for `:memory:` / ephemeral scratch) |
 
 In Milestone 8, workers with attached `assets` can also optionally call `env.ASSETS.fetch(request)` over framed host↔worker IPC (with zero worker filesystem syscalls) to gate or transform static assets served from host directories or embedded `.jam_assets` sections.
@@ -435,11 +444,13 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 - **Coarse idle sweep:** Set a 1-bit `active_since_sweep` flag on socket I/O and sweep idle connections on a 1 s coarse timer tick, avoiding `clock_gettime()` syscalls on every read/write event.
 - **Formal state-machine verification:** Keep `HttpConnSm` (and sibling `WsConnSm` / `EgressConnSm`) modeled as pure Blood enums/structs verified by `pkg/verify`.
 
-### 9.4 Native Blood WebSockets (RFC 6455) & Single-Format Pub/Sub
-- Pure Blood RFC 6455 upgrade handshake + frame codec (~250 lines) reusing the same `kqueue`/`epoll` connection slots after HTTP `101 Switching Protocols`.
+### 9.4 Host-Held Event-Driven WebSockets (RFC 6455), Fan-Out SSE & Single-Format Pub/Sub
+Jam permanently retains the **single-request-per-worker** process model (preserving O(1) `WorkerPoolSm`, per-request `JamArena` resets, exact `ITIMER_VIRTUAL` CPU accounting, fault isolation, and the 64 KiB Linux `JamShmSlot` fast path). Long-lived WebSockets and fan-out SSE decouple connection ownership from worker execution using a **Bun-style host-held event-driven model** (`export default { fetch, websocket: { open, message, close, drain } }` plus `ctx.upgradeWebSocket`, `ctx.subscribeSSE`, and `ctx.publish`):
+- **Host-held idle sockets (~200 B/conn):** The Blood host owns TCP/TLS/RFC 6455/SSE sockets directly on `kqueue`/`epoll`, handling RFC 6455 `PING`/`PONG`, SSE `: keepalive\n\n` heartbeats, and `autoResponse` request/response pairs with zero JS wakeups. Idle connections pin zero worker processes (workers can scale to zero while sockets stay open, and zero-downtime `.jam` reloads never drop connected clients).
+- **Per-connection state & serial dispatch (`WsConnSm`):** Bounded per-connection `data` attachments (≤ 4 KiB) persist in the host across worker evictions. Incoming WebSocket events dispatch serially per connection (`event_in_flight` gating) to any warm worker of the tenant via single-request IPC (including the 64 KiB Linux `JamShmSlot` fast path for small frames), guaranteeing FIFO ordering and automatic TCP backpressure.
 - **Word-wide / SIMD XOR unmasking** (8–16 bytes per cycle) rather than byte-at-a-time loops.
 - **Corked writes & backpressure watermarks:** Small outbound WS frames coalesce in `shared_cork`; per-connection `max_backpressure` byte caps pause or drop slow consumers before host memory grows unbounded.
-- **Single-format pub/sub fan-out:** Broadcast topics frame a message **once** into a byte buffer and fan out the pre-framed bytes across subscribed sockets.
+- **Cross-shard single-format pub/sub fan-out:** Across `SO_REUSEPORT` reactors, broadcast topics frame a message **once** into an immutable shared byte buffer and dispatch via a tenant-scoped `(tenant_idx, topic) -> shard_bitmask` index + per-shard inbox + `eventfd`/pipe wake; unicast `connId` packs `(shard_id: u8 | gen: u24 | client_slot: u32)`.
 
 ### 9.5 Unified Non-Blocking TLS Shim (`packages/runtime/c/tls_shim.{h,c}`)
 - `packages/runtime/package.blood` currently links OpenSSL 3 `libcrypto` (for WebCrypto) and will add `libssl` linkage in Milestone 2 for a thin stateless C11 shim (~120 lines) exposing non-blocking `SSL_do_handshake`, `SSL_read`, and `SSL_write` returning explicit tri-state codes (`OK(n)`, `WANT_READ`, `WANT_WRITE`, `EOF`, `ERR`), with SNI, ALPN, and root CA verification.
@@ -449,9 +460,9 @@ Upgrades the existing RFC 9112 parser in `packages/runtime/src/host/http_host.bl
 
 ### 9.6 Phased Implementation Plan
 1. **Phase 1 — Shipped (Event Loop & Zero-Copy Buffers):** `jam_os_ev_*` (`kqueue`/`epoll`) + `SO_REUSEPORT` + `TCP_NODELAY` in `packages/runtime/c/os_shim.{h,c}`; `http_host.blood` runs on generational `ConnToken` slots, shared `rx`/`tx` cork buffers, 1 s cached `Date:`, and coarse sweep timers—unified with `jam.json`, multi-tenant routing, and the sticky per-tenant pool.
-2. **Phase 2 — Milestone 1 (Fast HTTP/1.1 & Streaming Bodies):** Convert `parse_http1_request` to zero-copy spans with SIMD scanning, add streaming `Transfer-Encoding: chunked` wired to `WINDOW_UPDATE` credits, and extend `pkg/verify` `HttpConnSm`.
+2. **Phase 2 — Milestone 1 (Fast HTTP/1.1 & Zero-Copy Streaming Bodies):** Convert `parse_http1_request` to zero-copy header/request spans with Blood SIMD (`u8x16`) scanning, add zero-copy vectored IPC writes (`writev(2)`), add streaming `Transfer-Encoding: chunked` decoding/encoding and > 64 KiB uploads wired to TCP↔IPC `WINDOW_UPDATE` backpressure, embed a CoW-clean Blood `ByteStream` ring buffer (`WebHandleTable`), and extend `pkg/verify` `HttpConnSm` and `WorkerStreamSm`.
 3. **Phase 3 — Milestone 2 (Unified Non-Blocking TLS & Outbound `fetch()`):** Add `tls_shim.{h,c}` + `libssl` linkage; build the SSRF-pinned outbound `fetch()` egress pool, `outbound` policies, and `ca_certs` directly on the unified loop.
-4. **Phase 4 — Milestone 3 (WebSockets & Radix Multi-Tenant Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks, single-format pub/sub), worker JS `WebSocket` API (`WS_*` IPC), radix `HttpRouter`, and `trusted_proxies`.
+4. **Phase 4 — Milestone 3 (Host-Held Event-Driven WebSockets, Fan-Out SSE & Radix Router):** Add native Blood RFC 6455 WebSocket upgrade/framing (word-wide unmasking, backpressure watermarks, `autoResponse`, bounded `data` attachments, cross-shard single-format pub/sub), Bun-style worker `websocket: { open, message, close, drain }` + `ctx.upgradeWebSocket` / `ctx.subscribeSSE` / `ctx.publish` over single-request IPC, radix `HttpRouter`, and `trusted_proxies`.
 5. **Phase 5 — Milestone 8 (Native Edge Host Offload):** Add Caddy-style inbound TLS termination and automatic HTTPS (ACME HTTP-01/TLS-ALPN-01, local dev certs, gated on-demand TLS), native static asset serving (disk-backed directories and embedded `.jam_assets`, plus optional `env.ASSETS.fetch()` IPC), native response compression (pre-compressed files + reusing Milestone 4's stateless allowlisted `compress_shim.{h,c}`), declarative redirects/rewrites/headers/CORS rules, and opt-in structured access logging.
 
 ### 9.7 Native Host-Layer Offload Pipeline (Milestone 8)
