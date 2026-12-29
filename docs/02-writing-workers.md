@@ -62,7 +62,31 @@ return new Response(JSON.stringify({ ok: true }), {
 ```
 
 - `status` defaults to `200` (valid HTTP status codes are `100`–`599`).
-- `headers` accepts `"content-type"` (defaults to `"text/plain; charset=utf-8"` when omitted).
+- `headers` accepts `"content-type"` (defaults to `"application/json; charset=utf-8"` for string bodies and `"application/octet-stream"` for `ReadableStream` bodies).
+
+## Streaming Responses
+
+You can pass a `ReadableStream` directly to `new Response()` to stream chunked HTTP/1.1 responses such as Server-Sent Events (SSE), and compose transforms with `TextEncoderStream`, `TextDecoderStream`, or `TransformStream`:
+
+```ts
+export default {
+  async fetch(): Promise<Response> {
+    const text = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("data: hello\n\n");
+        controller.enqueue("data: world\n\n");
+        controller.close();
+      },
+    });
+    return new Response(text.pipeThrough(new TextEncoderStream()), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  },
+};
+```
+
+`TextEncoderStream` handles UTF-16 surrogate pairs split across chunks, and `TextDecoderStream` handles multi-byte UTF-8/UTF-16 sequences split across chunks. Passing a locked `ReadableStream` to `new Response()` fails the request without poisoning the worker.
 
 ## Typed `async`/`await` for Pure AOT
 

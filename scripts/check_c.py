@@ -60,6 +60,7 @@ ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/web_qjs.c",
     "packages/runtime/c/web_qjs.h",
     "packages/runtime/c/web_qjs_internal.h",
+    "packages/runtime/c/web_streams_qjs.c",
     "packages/runtime/c/web_timers_qjs.c",
     "packages/runtime/c/web_url_qjs.c",
     "packages/runtime/c/zygote.c",

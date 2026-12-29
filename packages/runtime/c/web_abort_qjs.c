@@ -14,6 +14,11 @@ typedef struct AbortStep {
     uint64_t listener_id;
 } AbortStep;
 
+typedef struct AbortCbStep {
+    uint64_t id;
+    JSValue fn;
+} AbortCbStep;
+
 typedef struct JSAbortSignal {
     uint32_t signal_id;
     uint32_t stream_id;
@@ -31,6 +36,10 @@ typedef struct JSAbortSignal {
     AbortStep *steps;
     size_t step_len;
     size_t step_cap;
+    AbortCbStep *cbs;
+    size_t cb_len;
+    size_t cb_cap;
+    uint64_t next_cb_id;
 } JSAbortSignal;
 
 typedef struct JSAbortController {
@@ -55,6 +64,7 @@ static void abort_sig_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mf) {
     for (size_t i = 0; i < s->source_len; i++) JS_MarkValue(rt, s->sources[i], mf);
     for (size_t i = 0; i < s->dep_len; i++) JS_MarkValue(rt, s->dependents[i], mf);
     for (size_t i = 0; i < s->step_len; i++) JS_MarkValue(rt, s->steps[i].target, mf);
+    for (size_t i = 0; i < s->cb_len; i++) JS_MarkValue(rt, s->cbs[i].fn, mf);
 }
 
 static void abort_sig_fin(JSRuntime *rt, JSValue val) {
@@ -67,6 +77,8 @@ static void abort_sig_fin(JSRuntime *rt, JSValue val) {
     js_free_rt(rt, s->dependents);
     for (size_t i = 0; i < s->step_len; i++) JS_FreeValueRT(rt, s->steps[i].target);
     js_free_rt(rt, s->steps);
+    for (size_t i = 0; i < s->cb_len; i++) JS_FreeValueRT(rt, s->cbs[i].fn);
+    js_free_rt(rt, s->cbs);
     js_free_rt(rt, s);
 }
 
@@ -204,6 +216,22 @@ static void run_abort_steps(JSContext *ctx, JSAbortSignal *s) {
         JS_FreeValue(ctx, steps[i].target);
     }
     js_free(ctx, steps);
+
+    AbortCbStep *cbs = s->cbs;
+    size_t clen = s->cb_len;
+    s->cbs = NULL;
+    s->cb_len = 0;
+    s->cb_cap = 0;
+    for (size_t i = 0; i < clen; i++) {
+        JSValue rv = JS_Call(ctx, cbs[i].fn, JS_UNDEFINED, 0, NULL);
+        if (JS_IsException(rv)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else {
+            JS_FreeValue(ctx, rv);
+        }
+        JS_FreeValue(ctx, cbs[i].fn);
+    }
+    js_free(ctx, cbs);
 }
 
 static void clear_sig_links(JSContext *ctx, JSAbortSignal *s) {
@@ -289,6 +317,52 @@ void jam_web_abort_signal_timeout_fire(JSContext *ctx, JSValueConst sig_val) {
     }
     signal_abort(ctx, sig_val, exc);
     JS_FreeValue(ctx, exc);
+}
+
+JSValue jam_web_abort_signal_new_internal(JSContext *ctx) {
+    return new_abort_signal_obj(ctx);
+}
+
+void jam_web_abort_signal_abort_internal(JSContext *ctx, JSValueConst sig, JSValueConst reason) {
+    signal_abort(ctx, sig, reason);
+}
+
+JSValue jam_web_abort_signal_reason(JSContext *ctx, JSValueConst sig) {
+    JSAbortSignal *s = get_sig_no_throw(ctx, sig);
+    return s ? JS_DupValue(ctx, s->reason) : JS_UNDEFINED;
+}
+
+uint64_t jam_web_abort_signal_add_cb(JSContext *ctx, JSValueConst sig, JSValueConst fn) {
+    JSAbortSignal *s = get_sig_no_throw(ctx, sig);
+    if (!s || s->aborted || !JS_IsFunction(ctx, fn)) return 0u;
+    if (s->cb_len == s->cb_cap) {
+        size_t ncap = s->cb_cap == 0u ? 4u : s->cb_cap * 2u;
+        AbortCbStep *nc = (AbortCbStep *)js_realloc(ctx, s->cbs, ncap * sizeof(AbortCbStep));
+        if (!nc) return 0u;
+        s->cbs = nc;
+        s->cb_cap = ncap;
+    }
+    uint64_t id = ++s->next_cb_id;
+    if (id == 0u) id = ++s->next_cb_id;
+    s->cbs[s->cb_len].id = id;
+    s->cbs[s->cb_len].fn = JS_DupValue(ctx, fn);
+    s->cb_len++;
+    return id;
+}
+
+void jam_web_abort_signal_remove_cb(JSContext *ctx, JSValueConst sig, uint64_t id) {
+    JSAbortSignal *s = get_sig_no_throw(ctx, sig);
+    if (!s || id == 0u) return;
+    for (size_t i = 0; i < s->cb_len; i++) {
+        if (s->cbs[i].id == id) {
+            JS_FreeValue(ctx, s->cbs[i].fn);
+            for (size_t j = i + 1; j < s->cb_len; j++) {
+                s->cbs[j - 1] = s->cbs[j];
+            }
+            s->cb_len--;
+            return;
+        }
+    }
 }
 
 /* ---- AbortSignal methods & statics ---- */

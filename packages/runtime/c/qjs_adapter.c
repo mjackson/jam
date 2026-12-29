@@ -1509,6 +1509,9 @@ static void res_stream_reset(JamQjsContext *qctx) {
     if (!qctx) return;
     JamQjsResStream *rs = &qctx->res_stream;
     if (qctx->ctx) {
+        if (rs->active && !JS_IsUndefined(rs->body_obj)) {
+            jam_web_rs_bridge_release(qctx->ctx, rs->body_obj);
+        }
         JS_FreeValue(qctx->ctx, rs->pull_fn);
         JS_FreeValue(qctx->ctx, rs->body_obj);
         JS_FreeValue(qctx->ctx, rs->enqueue_fn);
@@ -1621,6 +1624,15 @@ static JSValue res_stream_enqueue_cb(
             rc = res_stream_append_bytes(rs, tptr + boff, blen);
         }
         JS_FreeValue(js_ctx, backing);
+    } else if (JS_IsDataView(argv[0])) {
+        uint8_t *dv_ptr = NULL;
+        size_t dv_len = 0u;
+        if (jam_web_extract_buf(js_ctx, argv[0], 0, &dv_ptr, &dv_len) != 0) {
+            return JS_EXCEPTION;
+        }
+        if (dv_len > 0u) {
+            rc = res_stream_append_bytes(rs, dv_ptr, dv_len);
+        }
     } else if (JS_IsArrayBuffer(argv[0])) {
         size_t raw_len = 0u;
         uint8_t *raw_ptr = JS_GetArrayBuffer(js_ctx, &raw_len, argv[0]);
@@ -1911,12 +1923,23 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
         return -6;
     }
     if (JS_IsObject(body_prop)) {
-        JSValue pull_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamStreamPull");
-        if (JS_IsException(pull_prop)) {
-            JS_FreeValue(js_ctx, body_prop);
-            JS_FreeValue(js_ctx, res);
-            capture_qjs_exception(req, js_ctx);
-            return -6;
+        JSValue pull_prop = JS_UNDEFINED;
+        if (jam_web_is_readable_stream(js_ctx, body_prop) != 0) {
+            pull_prop = jam_web_rs_make_pull_fn(js_ctx, body_prop);
+            if (JS_IsException(pull_prop)) {
+                JS_FreeValue(js_ctx, body_prop);
+                JS_FreeValue(js_ctx, res);
+                capture_qjs_exception(req, js_ctx);
+                return -6;
+            }
+        } else {
+            pull_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamStreamPull");
+            if (JS_IsException(pull_prop)) {
+                JS_FreeValue(js_ctx, body_prop);
+                JS_FreeValue(js_ctx, res);
+                capture_qjs_exception(req, js_ctx);
+                return -6;
+            }
         }
         if (JS_IsFunction(js_ctx, pull_prop)) {
             if (req->qjs_ctx) {
