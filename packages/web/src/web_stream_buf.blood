@@ -1,0 +1,334 @@
+namespace jam_web
+
+// Per-context, CoW-clean (zero mutable globals) circular byte-stream ring buffer store
+// backed by `WebHandleTable` (`WebHandleKind.ByteStream`) with consumption-gated
+// backpressure credit accounting (`unacked_consumed`).
+
+pub const BS_DEFAULT_CAPACITY: u64 = 65536
+pub const BS_MIN_CAPACITY: u64 = 16
+pub const BS_MAX_CAPACITY: u64 = 16777216 // 16 MiB
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ByteStreamPhase {
+    Unused,
+    Open,
+    Closing,
+    Closed,
+    Errored { code: u32 },
+    Cancelled,
+}
+
+pub struct ByteStreamRing {
+    pub buf: Vec<u8>
+    pub head: u64
+    pub len: u64
+    pub cap: u64
+    pub high_water: u64
+    pub unacked_consumed: u64
+    pub phase: ByteStreamPhase
+}
+
+pub struct ByteStreamStore {
+    pub handles: WebHandleTable
+    pub rings: Vec<ByteStreamRing>
+}
+
+priv fn bs_ring_empty() -> ByteStreamRing {
+    ByteStreamRing {
+        buf: Vec.new(),
+        head: 0,
+        len: 0,
+        cap: 0,
+        high_water: 0,
+        unacked_consumed: 0,
+        phase: .Unused,
+    }
+}
+
+priv fn bs_round_pow2(raw: u64) -> u64 {
+    let target = if raw < BS_MIN_CAPACITY {
+        BS_MIN_CAPACITY
+    } else if raw > BS_MAX_CAPACITY {
+        BS_MAX_CAPACITY
+    } else {
+        raw
+    }
+    let p: u64 = 1
+    while p < target {
+        p = p << 1
+    }
+    p
+}
+
+priv fn bs_lookup_slot(s: ByteStreamStore, stream_id: u32, handle: u32) -> Option<u64> {
+    let _ = web_handles_get(s.handles, stream_id, handle, .ByteStream) ?? {
+        return .None
+    }
+    let slot = web_handle_slot_idx(handle)
+    if slot >= s.rings.len() {
+        return .None
+    }
+    .Some(slot)
+}
+
+pub fn bs_store_new(max_streams: u64) -> ByteStreamStore {
+    let cap = if max_streams == 0 { 1u64 } else { max_streams }
+    ByteStreamStore {
+        handles: web_handles_new(cap),
+        rings: Vec.new(),
+    }
+}
+
+pub fn bs_open(
+    mut s: ByteStreamStore,
+    stream_id: u32,
+    capacity: u64,
+    high_water: u64,
+) -> Option<u32> {
+    let cap = bs_round_pow2(capacity)
+    let hw = if high_water == 0 {
+        cap
+    } else if high_water > cap {
+        cap
+    } else {
+        high_water
+    }
+
+    let hid = web_handles_alloc(mut s.handles, stream_id, .ByteStream, 0u64) ?? {
+        return .None
+    }
+    let slot = web_handle_slot_idx(hid)
+    while s.rings.len() <= slot {
+        s.rings.push(bs_ring_empty())
+    }
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    s.rings[slot] = ByteStreamRing {
+        buf: move buf,
+        head: 0,
+        len: 0,
+        cap,
+        high_water: hw,
+        unacked_consumed: 0,
+        phase: .Open,
+    }
+    .Some(hid)
+}
+
+/// Write up to available ring capacity in at most two contiguous spans.
+/// Returns the number of bytes actually written (0 if closed/errored/cancelled/full).
+pub fn bs_write(
+    mut s: ByteStreamStore,
+    stream_id: u32,
+    handle: u32,
+    data: [u8],
+) -> u64 {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return 0 }
+    if s.rings[slot].phase != .Open || data.is_empty() {
+        return 0
+    }
+    let cap = s.rings[slot].cap
+    let cur_len = s.rings[slot].len
+    if cur_len >= cap {
+        return 0
+    }
+    let avail = cap - cur_len
+    let take = if data.len() < avail { data.len() } else { avail }
+    let mask = cap - 1
+    let tail = (s.rings[slot].head + cur_len) & mask
+    let first = cap - tail
+    let n1 = if take < first { take } else { first }
+    for i in 0..n1 {
+        s.rings[slot].buf[tail + i] = data[i]
+    }
+    let n2 = take - n1
+    for i in 0..n2 {
+        s.rings[slot].buf[i] = data[n1 + i]
+    }
+    s.rings[slot].len = cur_len + take
+    take
+}
+
+/// Zero-copy peek returning `(ring_slot, start, end)` for the longest contiguous
+/// readable slice directly inside `s.rings[ring_slot].buf[start..end]`.
+/// Returns `(0, 0, 0)` when invalid or empty.
+pub fn bs_peek_read_range(
+    s: ByteStreamStore,
+    stream_id: u32,
+    handle: u32,
+) -> (u64, u64, u64) {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return (0, 0, 0) }
+    let rlen = s.rings[slot].len
+    if rlen == 0 {
+        return (0, 0, 0)
+    }
+    let head = s.rings[slot].head
+    let cap = s.rings[slot].cap
+    let to_end = cap - head
+    let avail = if rlen < to_end { rlen } else { to_end }
+    (slot, head, head + avail)
+}
+
+/// Advance the read cursor by `min(n, len)` bytes, record `unacked_consumed`,
+/// and transition `Closing -> Closed` once drained.
+pub fn bs_consume(
+    mut s: ByteStreamStore,
+    stream_id: u32,
+    handle: u32,
+    n: u64,
+) -> u64 {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return 0 }
+    let cur_len = s.rings[slot].len
+    let take = if n < cur_len { n } else { cur_len }
+    if take == 0 {
+        return 0
+    }
+    let mask = s.rings[slot].cap - 1
+    s.rings[slot].head = (s.rings[slot].head + take) & mask
+    let next_len = cur_len - take
+    s.rings[slot].len = next_len
+    if s.rings[slot].phase == .Open {
+        let max_u64: u64 = 18446744073709551615
+        if s.rings[slot].unacked_consumed <= max_u64 - take {
+            s.rings[slot].unacked_consumed += take
+        } else {
+            s.rings[slot].unacked_consumed = max_u64
+        }
+    }
+    if next_len == 0 && s.rings[slot].phase == .Closing {
+        s.rings[slot].phase = .Closed
+    }
+    take
+}
+
+/// Return consumed credit to grant as `OP_WINDOW_UPDATE` ONLY while the stream
+/// is `.Open` and `unacked_consumed >= threshold` (clamped to `u32::MAX`).
+pub fn bs_take_window_credit(
+    mut s: ByteStreamStore,
+    stream_id: u32,
+    handle: u32,
+    threshold: u64,
+) -> u32 {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return 0u32 }
+    if s.rings[slot].phase != .Open {
+        return 0u32
+    }
+    let unacked = s.rings[slot].unacked_consumed
+    if unacked == 0 || unacked < threshold {
+        return 0u32
+    }
+    let max_u32: u64 = 4294967295u64
+    if unacked > max_u32 {
+        s.rings[slot].unacked_consumed = unacked - max_u32
+        return 4294967295u32
+    }
+    s.rings[slot].unacked_consumed = 0
+    unacked.to_u32()
+}
+
+pub fn bs_desired_size(s: ByteStreamStore, stream_id: u32, handle: u32) -> i64 {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return 0i64 }
+    if s.rings[slot].phase != .Open {
+        return 0i64
+    }
+    s.rings[slot].high_water.to_i64() - s.rings[slot].len.to_i64()
+}
+
+pub fn bs_readable_len(s: ByteStreamStore, stream_id: u32, handle: u32) -> u64 {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return 0 }
+    s.rings[slot].len
+}
+
+pub fn bs_close_write(mut s: ByteStreamStore, stream_id: u32, handle: u32) -> bool {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return false }
+    if s.rings[slot].phase != .Open {
+        return false
+    }
+    s.rings[slot].unacked_consumed = 0
+    s.rings[slot].phase = if s.rings[slot].len > 0 { .Closing } else { .Closed }
+    true
+}
+
+pub fn bs_error(mut s: ByteStreamStore, stream_id: u32, handle: u32, code: u32) -> bool {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return false }
+    match s.rings[slot].phase {
+        .Open | .Closing => {
+            s.rings[slot].phase = .Errored { code }
+            s.rings[slot].head = 0
+            s.rings[slot].len = 0
+            s.rings[slot].unacked_consumed = 0
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn bs_cancel(mut s: ByteStreamStore, stream_id: u32, handle: u32) -> bool {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return false }
+    match s.rings[slot].phase {
+        .Open | .Closing => {
+            s.rings[slot].phase = .Cancelled
+            s.rings[slot].head = 0
+            s.rings[slot].len = 0
+            s.rings[slot].unacked_consumed = 0
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn bs_phase(s: ByteStreamStore, stream_id: u32, handle: u32) -> ByteStreamPhase {
+    let slot = bs_lookup_slot(s, stream_id, handle) ?? { return .Unused }
+    s.rings[slot].phase
+}
+
+pub fn bs_release(mut s: ByteStreamStore, stream_id: u32, handle: u32) -> bool {
+    let _ = web_handles_release(mut s.handles, stream_id, handle) ?? { return false }
+    let slot = web_handle_slot_idx(handle)
+    if slot < s.rings.len() {
+        s.rings[slot] = bs_ring_empty()
+    }
+    true
+}
+
+/// Deterministically release all byte streams owned by `stream_id`.
+pub fn bs_release_stream(mut s: ByteStreamStore, stream_id: u32) -> u64 {
+    let ids = web_handles_ids_for_stream(s.handles, stream_id)
+    let freed: u64 = 0
+    for hid in ids {
+        if bs_release(mut s, stream_id, hid) {
+            freed += 1
+        }
+    }
+    freed
+}
+
+pub fn bs_invariants_hold(s: ByteStreamStore) -> bool {
+    if !web_handles_invariants_hold(s.handles) { return false }
+    let active_rings: u64 = 0
+    for i in 0..s.rings.len() {
+        let r = s.rings[i]
+        if r.phase == .Unused {
+            if r.len != 0 || r.head != 0 || r.cap != 0 || r.unacked_consumed != 0 {
+                return false
+            }
+        } else {
+            active_rings += 1
+            if r.cap < BS_MIN_CAPACITY || r.cap > BS_MAX_CAPACITY { return false }
+            if (r.cap & (r.cap - 1)) != 0 { return false }
+            if r.buf.len() != r.cap { return false }
+            if r.head >= r.cap || r.len > r.cap { return false }
+            if r.high_water == 0 || r.high_water > r.cap { return false }
+            match r.phase {
+                .Closing => {
+                    if r.len == 0 || r.unacked_consumed != 0 { return false }
+                },
+                .Closed | .Errored { .. } | .Cancelled => {
+                    if r.len != 0 || r.unacked_consumed != 0 { return false }
+                },
+                _ => {},
+            }
+        }
+    }
+    active_rings == s.handles.active_count
+}

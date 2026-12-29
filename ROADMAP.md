@@ -42,15 +42,19 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ## Milestone 1 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
 
-- [ ] **Zero-copy span HTTP/1.1 & streaming chunked bodies (`packages/runtime/src/host/`):**
+- [x] **Host-side zero-copy span HTTP/1.1 & streaming chunked substrate (`packages/runtime/src/host/`):**
   - Implement [DESIGN.md §9.6 Phase 2](DESIGN.md#96-phased-implementation-plan):
-    convert `parse_http1_request` to zero-copy byte spans (`HttpRequestSpans`)
-    with Blood SIMD (`u8x16`) header scanning, add streaming
-    `Transfer-Encoding: chunked` decoding/encoding coupled to IPC
-    `WINDOW_UPDATE` backpressure, and extend `pkg/verify` `HttpConnSm`.
-- [ ] Native Blood zero-copy byte-stream ring buffer & backpressure queue
-  (backed by `WebHandleTable`), integrated with IPC `WINDOW_UPDATE` streaming
-  bodies.
+    zero-copy byte spans (`HttpHeadSpans` / `HttpRequestSpans`) with Blood SIMD
+    (`u8x16`) header scanning, incremental `Transfer-Encoding: chunked` request
+    decoding, host-side chunked response streaming coupled to IPC
+    `WINDOW_UPDATE` backpressure, and formally verified `HttpConnSm`,
+    `HttpChunkDecoder`, and host streaming response fault/credit models.
+- [x] Standalone native Blood zero-copy byte-stream ring buffer & backpressure
+  queue (`packages/web/src/web_stream_buf.blood`, backed by `WebHandleTable` and
+  formally verified against the real ring store via `pkg/verify`).
+- [ ] Worker-side `ByteStreamStore` integration with `worker_loop.blood`, AOT/QJS
+  streaming ABI, and full-duplex IPC `WINDOW_UPDATE` streaming bodies (replacing
+  worker-side request body buffering and enabling end-to-end streaming responses).
 - [ ] WHATWG `ReadableStream`, `WritableStream`, `TransformStream`,
   `ByteLengthQueuingStrategy`, `CountQueuingStrategy` (custom user callbacks,
   `pipeTo`/`pipeThrough`, `tee()`, `Symbol.asyncIterator`, BYOB readers), plus
@@ -58,8 +62,8 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 **Acceptance:** Passes zero-copy HTTP/1.1 chunked streaming tests, WPT
 `streams/` and `encoding/streams/` (unblocking all 11 skipped entries in
-`tools/wpt/manifest.json`), plus multiplexed SSE and large-body backpressure
-tests.
+`tools/wpt/manifest.json`), plus concurrent streaming SSE across worker pool
+slots and large-body backpressure tests.
 
 ---
 
@@ -107,12 +111,17 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
     parameter binding, transactions) built on a custom `sqlite3_vfs` adapter
     routed exclusively through the worker's VFS (both `:memory:` and `fs_mounts`
     paths) with deterministic handle teardown via `WebHandleTable`.
-- [ ] **WebSockets, radix router & supervisor hardening (`packages/runtime/src/host/`):**
+- [ ] **Host-held event-driven WebSockets, fan-out SSE, radix router & supervisor hardening (`packages/runtime/src/host/`):**
   - Implement [DESIGN.md §9.6 Phase 4](DESIGN.md#96-phased-implementation-plan):
     pure-Blood RFC 6455 WebSocket upgrade/framing engine (word-wide/SIMD
-    unmasking, corked writes, backpressure watermarks, single-format pub/sub
-    fan-out) wired to worker JS `WebSocket` API over `WS_*` IPC frames, plus a
-    radix `HttpRouter` for host/path/tenant routing.
+    unmasking, corked writes, backpressure watermarks, zero-JS `PING`/`PONG`
+    and `autoResponse`, bounded per-connection `data` attachments, cross-shard
+    single-format pub/sub fan-out) keeping the single-request-per-worker model
+    with zero pinned workers for idle sockets, exposed as Bun-style worker hooks
+    (`export default { fetch, websocket: { open, message, close, drain } }`)
+    plus `ctx.upgradeWebSocket`, host-held fan-out SSE (`ctx.subscribeSSE`),
+    and `ctx.publish`, alongside a radix `HttpRouter` for host/path/tenant
+    routing.
   - Harden behind standard edge proxies (Envoy/Caddy/Pingora) with
     `trusted_proxies`, health checks, and graceful request draining.
   - Build on the sticky pool supervisor with crash-loop backoff,

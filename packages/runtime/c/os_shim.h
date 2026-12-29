@@ -38,6 +38,12 @@ int32_t jam_os_tcp_local_port(int32_t listen_fd);
 int32_t jam_os_tcp_accept(int32_t listen_fd);
 int32_t jam_os_fd_read(int32_t fd, uint8_t *buf, size_t cap);
 int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len);
+int32_t jam_os_fd_writev3(
+    int32_t fd,
+    const uint8_t *buf1, size_t len1,
+    const uint8_t *buf2, size_t len2,
+    const uint8_t *buf3, size_t len3
+);
 int32_t jam_os_fd_set_nonblocking(int32_t fd);
 void jam_os_fd_close(int32_t fd);
 int32_t jam_os_poll(

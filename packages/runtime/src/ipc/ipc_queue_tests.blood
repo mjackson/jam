@@ -203,3 +203,110 @@ test "property: IPC admission preserves the unread suffix at changing byte limit
         true
     }
 }
+
+priv fn iq_slice_str(b: [u8], s: u64, e: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    for i in s..e { out.push(b[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+test "iq_write_or_queue_frame uses zero-copy writev3 and splits partial tails cleanly" {
+    // Verify tail splitting for header split, exact header boundary, payload split, EAGAIN, and overflow.
+    let hdr = iq_encode_header(0x01020304u32, OP_RES_BODY, RES_FLAG_STREAMING, 5u32)
+    let payload: [u8] = "hello"
+
+    let q1 = iq_new()
+    assert iq_queue_frame_tail(mut q1, hdr, payload, 5, 100)
+    assert iq_len(q1) == 12
+    assert q1.data[0] == hdr[5] && q1.data[6] == hdr[11]
+    assert iq_slice_str(q1.data, 7, 12) == "hello"
+
+    let q2 = iq_new()
+    assert iq_queue_frame_tail(mut q2, hdr, payload, 12, 100)
+    assert iq_len(q2) == 5
+    assert iq_slice_str(q2.data, 0, 5) == "hello"
+
+    let q3 = iq_new()
+    assert iq_queue_frame_tail(mut q3, hdr, payload, 14, 100)
+    assert iq_len(q3) == 3
+    assert iq_slice_str(q3.data, 0, 3) == "llo"
+
+    // EAGAIN (written == 0) exceeding max_bytes fails closed without mutating queue.
+    let q4 = iq_new()
+    assert !iq_queue_frame_tail(mut q4, hdr, payload, 0, 16)
+    assert iq_len(q4) == 0
+
+    // Real socketpair zero-copy writev3 round-trip.
+    provide { JamRuntimeApi } {
+        let fds: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut fds) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(fds[0]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(fds[1]) == 0
+        let tx = iq_new()
+
+        // Overflow check MUST reject before calling writev3 (zero bytes written to peer).
+        assert !iq_write_or_queue_frame(fds[0], mut tx, 99u32, OP_RES_BODY, 0u16, payload, 16)
+        assert iq_len(tx) == 0
+        let probe: [u8; 8] = [0u8; 8]
+        assert JamRuntimeApi.fd_read(fds[1], mut probe) == -2
+
+        assert iq_write_or_queue_frame(fds[0], mut tx, 42u32, OP_RES_BODY, RES_FLAG_STREAMING, payload, 1024)
+        assert iq_len(tx) == 0
+        let rb: [u8; 32] = [0u8; 32]
+        let got = JamRuntimeApi.fd_read(fds[1], mut rb)
+        assert got == 17
+        assert ipc_u32(rb, 0) == 42u32
+        assert ipc_u16(rb, 4) == OP_RES_BODY
+        assert ipc_u16(rb, 6) == RES_FLAG_STREAMING
+        assert ipc_u32(rb, 8) == 5u32
+        assert iq_slice_str(rb, 12, 17) == "hello"
+
+        // Saturate the non-blocking socket send buffer to force partial/EAGAIN spillover into tx.
+        let big: Vec<u8> = Vec.with_capacity(32768)
+        for i in 0..32768 { big.push((i & 0xFF).to_u8()) }
+        let spilled = false
+        for s in 1u32..1024u32 {
+            assert iq_write_or_queue_frame(fds[0], mut tx, s, OP_RES_BODY, 0u16, big, 1048576)
+            if iq_len(tx) > 0 {
+                spilled = true
+                break
+            }
+        }
+        assert spilled
+        JamRuntimeApi.fd_close(fds[0])
+        JamRuntimeApi.fd_close(fds[1])
+    }
+}
+
+test "property: iq_queue_frame_tail preserves exact wire bytes across all split points" {
+    verify.property(verify.TrialOptions { name: "iq-tail-splits", seed: 9112, trials: 200 }) { mut t =>
+        let sid = t.uint_span(1, 0xFFFF).to_u32()
+        let op = t.uint_span(1, 12).to_u16()
+        let fl = t.uint_span(0, 7).to_u16()
+        let n = t.uint_span(0, 96)
+        let payload: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n { payload.push(t.uint_span(0, 255).to_u8()) }
+        let full = iq_new()
+        if !iq_queue_frame(mut full, sid, op, fl, payload, 0) { return false }
+        let total = 12 + n
+        let split = t.uint_span(0, total)
+        let hdr = iq_encode_header(sid, op, fl, n.to_u32())
+        let rem = total - split
+        let limit = match t.uint_span(0, 3) {
+            0 => 0u64,
+            1 => if rem == 0 { 1u64 } else { rem },
+            2 => rem,
+            _ => if rem > 0 { rem - 1 } else { 0u64 },
+        }
+        let q = iq_new()
+        let ok = iq_queue_frame_tail(mut q, hdr, payload, split, limit)
+        let expect_ok = rem == 0 || limit == 0 || rem <= limit
+        if ok != expect_ok { return false }
+        if !ok { return iq_len(q) == 0 }
+        if iq_len(q) != rem { return false }
+        for i in 0..rem {
+            if q.data[q.off + i] != full.data[split + i] { return false }
+        }
+        true
+    }
+}

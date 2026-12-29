@@ -15,6 +15,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -727,6 +728,65 @@ int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len) {
     return (int32_t)n;
 }
 
+static int32_t writev_append_iov(
+    struct iovec *iov,
+    int *iov_cnt,
+    size_t *total_len,
+    const uint8_t *buf,
+    size_t len
+) {
+    if (len == 0u) {
+        return 0;
+    }
+    if (!buf) {
+        return -1;
+    }
+    size_t max_total = (size_t)INT32_MAX;
+    if (*total_len >= max_total) {
+        return 0;
+    }
+    size_t rem = max_total - *total_len;
+    size_t take = len < rem ? len : rem;
+    iov[*iov_cnt].iov_base = (void *)(uintptr_t)buf;
+    iov[*iov_cnt].iov_len = take;
+    (*iov_cnt)++;
+    *total_len += take;
+    return 0;
+}
+
+int32_t jam_os_fd_writev3(
+    int32_t fd,
+    const uint8_t *buf1, size_t len1,
+    const uint8_t *buf2, size_t len2,
+    const uint8_t *buf3, size_t len3
+) {
+    if (fd < 0) {
+        return -1;
+    }
+    struct iovec iov[3];
+    int iov_cnt = 0;
+    size_t total_len = 0u;
+    if (writev_append_iov(iov, &iov_cnt, &total_len, buf1, len1) != 0 ||
+        writev_append_iov(iov, &iov_cnt, &total_len, buf2, len2) != 0 ||
+        writev_append_iov(iov, &iov_cnt, &total_len, buf3, len3) != 0) {
+        return -1;
+    }
+    if (iov_cnt == 0) {
+        return 0;
+    }
+    ssize_t n;
+    do {
+        n = writev(fd, iov, iov_cnt);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return -2;
+        }
+        return -1;
+    }
+    return (int32_t)n;
+}
+
 void jam_os_fd_close(int32_t fd) {
     if (fd >= 0) {
         close(fd);
@@ -766,12 +826,18 @@ int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len) {
     if (!out_fds || out_len < 2u) {
         return -1;
     }
+    (void)signal(SIGPIPE, SIG_IGN);
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
         return -1;
     }
     set_fd_cloexec(fds[0]);
     set_fd_cloexec(fds[1]);
+#if defined(SO_NOSIGPIPE)
+    int yes = 1;
+    (void)setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    (void)setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
     out_fds[0] = (int32_t)fds[0];
     out_fds[1] = (int32_t)fds[1];
     return 0;
