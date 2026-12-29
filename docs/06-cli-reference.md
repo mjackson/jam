@@ -1,6 +1,6 @@
 # 6. CLI Reference
 
-This chapter provides a complete reference for the `jam` CLI. For built-in Web Platform and Node.js compatibility APIs available inside workers, see [Appendix A: Supported APIs](./appendix-a-supported-apis.md).
+This chapter provides a complete reference for the `jam` CLI. For API compatibility tables, see [Appendix A: Web API Compatibility](./appendix-a-web-apis.md) and [Appendix B: Node.js API Compatibility](./appendix-b-node-apis.md).
 
 ## Usage
 
@@ -25,4 +25,4 @@ jam <build <worker.ts|worker.js> [-o <out.jam>] | serve [<jam.json|worker.jam|wo
 
 ---
 
-[← 5. Building & Packaging for Production](./05-building-and-packaging.md) · [Table of Contents](./README.md) · [Appendix A: Supported APIs →](./appendix-a-supported-apis.md)
+[← 5. Building & Packaging for Production](./05-building-and-packaging.md) · [Table of Contents](./README.md) · [Appendix A: Web API Compatibility →](./appendix-a-web-apis.md)

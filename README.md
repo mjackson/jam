@@ -55,7 +55,7 @@ When you are ready to deploy, pre-build a standalone artifact with `jam build wo
 
 ## Documentation
 
-- [User Guide](docs/README.md) — Installing `jam`, writing and serving workers, security, production builds, CLI reference, and supported APIs.
+- [User Guide](docs/README.md) — Installing `jam`, writing and serving workers, security, production builds, CLI reference, and Web & Node.js API compatibility.
 - [Benchmarks](bench/README.md) — Latest benchmark summary, raw JSON results, and reproduction instructions.
 - [Examples](examples/) — Runnable worker apps (`hello`, `aot-compute`, `web-api`, `multi-file`).
 

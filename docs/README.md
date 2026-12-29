@@ -21,7 +21,8 @@ Zero-JIT, isolated JavaScript workers in under 1ms. `jam` compiles TypeScript an
 
 ### Appendices
 
-A. **[Appendix A: Supported APIs](./appendix-a-supported-apis.md)** — Supported Web Platform and Node.js compatibility APIs with links to MDN and Node.js documentation.
+- **[Appendix A: Web API Compatibility](./appendix-a-web-apis.md)** — Compatibility matrix for Web Platform APIs (supported, partial, and unsupported) with MDN documentation links.
+- **[Appendix B: Node.js API Compatibility](./appendix-b-node-apis.md)** — Compatibility matrix for Node.js globals and built-in `node:*` modules with Node.js documentation links.
 
 ## Further Reading
 
