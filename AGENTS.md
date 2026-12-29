@@ -39,6 +39,12 @@ All changes **MUST** pass every gate before landing:
 - **Module-named sibling tests (Blood convention):** Place tests in sibling `*_tests.blood` files beside the module they test (e.g., `packages/runtime/src/host/http_host_tests.blood` for `packages/runtime/src/host/http_host.blood`, `packages/runtime/src/ipc/worker_loop_tests.blood` for `packages/runtime/src/ipc/worker_loop.blood`). This matches Blood's sibling test auto-discovery convention.
 - **Never name test files or test titles after ephemeral milestones** (no `milestone*_tests.blood`, no `m0`/`m1`/`m2` prefixes).
 - **Explicit state machines & `pkg/verify`:** Model stateful protocol/connection/stream lifecycles as pure Blood structs/enums with `requires` contracts, and verify them with `pkg/verify` (`verify.spec` exhaustive exploration, temporal liveness, SUT conformance, mutation checks, and `verify.property` fuzzing).
+- **Deterministic tests only (no sleeps, timers, or wall-clock races):**
+  - Never use `sleep`, `usleep`, `time.sleep`, `setTimeout`/`setInterval` delays, or tight fixed poll-iteration loops (`for _ in 0..N`) to coordinate concurrency, ordering, or readiness in tests.
+  - Use explicit synchronization seams instead: controlled `socketpair`/IPC peers (holding requests open until assertions observe queued/in-flight state), streaming request bodies (`OP_REQ_HEAD` without `REQ_FLAG_NO_BODY`), channels/barriers, atomic multi-frame writes, or completion callbacks (resolving a Promise once all expected items finish).
+  - Use synthetic timestamps or virtual clocks to test timeouts, idle sweeps, and scheduler deadlines (for example `hs_coarse_sweep(mut hs, deadline_ns)`, `hs_drain_waiters(mut hs, deadline_ns)`, and `ws_pop_due(mut ws, virtual_now_ns)`).
+  - Never add tight wall-clock latency or elapsed-time assertions (for example `elapsed_ms < 250`/`350`/`500`) in unit or e2e tests; performance gates belong exclusively in `tools/bench` on isolated hardware (§7).
+  - **Narrow exception for OS timer preemption tests:** Tests that directly exercise `ITIMER_VIRTUAL`/`ITIMER_REAL`, `setTimeout`/`setInterval`, or `AbortSignal.timeout` must pair preemption budgets with infinite or unresolved work (`while (true) {}` or `new Promise(() => {})`) so outcomes never race a competing timer, and must use generous multi-second safety deadlines (including ASan/UBSan headroom) for all unrelated requests and I/O waits.
 
 ## 4. Roadmap, Milestone & Feature Workflow
 

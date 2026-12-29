@@ -940,6 +940,9 @@ priv struct HostWorkerSlot {
     spare_handoff_fd: i32 = -1
     shm_ptr: Option<std.ffi.MutPtr<u8>> = .None
     shm_active: bool = false
+    // Keep the SCM_RIGHTS peer FD open until receipt is confirmed (PID reply or OP_PONG)
+    // so macOS XNU's unp_gc() cannot prematurely disconnect the in-flight socketpair.
+    ipc_peer_fd: i32 = -1
     max_cpu_ms: u32
     max_wall_ms: u32
     max_response_bytes: u32
@@ -962,6 +965,7 @@ priv fn worker_slot_empty() -> HostWorkerSlot {
         spare_handoff_fd: -1,
         shm_ptr: .None,
         shm_active: false,
+        ipc_peer_fd: -1,
         max_cpu_ms: HTTP_DEFAULT_CPU_MS,
         max_wall_ms: HTTP_DEFAULT_WALL_MS,
         max_response_bytes: IPC_MAX_BODY_BYTES,
@@ -984,6 +988,7 @@ priv struct HostServer {
     launch_failed: bool
     launch_writable: bool
     spare_ctrl_fd: i32 = -1
+    spare_peer_fd: i32 = -1
     spare_pid: i32 = -1
     shm_done_efd: i32 = -1
     shm_busy_workers: Vec<u32>
@@ -1368,6 +1373,10 @@ priv fn hs_send_error_close(mut hs: HostServer, cidx: u64, status: i32, msg: str
 }
 
 priv fn hs_drop_spare(mut hs: HostServer) needs { JamRuntimeApi } {
+    if hs.spare_peer_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.spare_peer_fd)
+        hs.spare_peer_fd = -1
+    }
     if hs.spare_ctrl_fd >= 0 {
         JamRuntimeApi.fd_close(hs.spare_ctrl_fd)
         hs.spare_ctrl_fd = -1
@@ -1392,12 +1401,14 @@ priv fn hs_maybe_launch_spare(mut hs: HostServer) needs { JamRuntimeApi } {
     push_u64_le(mut meta, 0u64)
     // artifact_fd = -1 tells `zygote_process_loop` to park this child as an unassigned spare.
     let rc = JamRuntimeApi.send_fd2(hs.zygote.ctrl_fd, pair[1], -1, meta)
-    JamRuntimeApi.fd_close(pair[1])
     if rc != 0 {
+        JamRuntimeApi.fd_close(pair[1])
         JamRuntimeApi.fd_close(pair[0])
         return
     }
     hs.spare_ctrl_fd = pair[0]
+    // Retain pair[1] until the zygote replies with the child PID (avoids XNU unp_gc race).
+    hs.spare_peer_fd = pair[1]
     hs.fork_token = conn_token_pack(TOKEN_KIND_SPARE, 1u32, 0u32)
     hs.pid_bytes.clear()
     let _ = pool_sm_begin_spare_launch(mut hs.pool)
@@ -1459,6 +1470,10 @@ priv fn hs_stop_worker_slot(
     if hs.workers[widx].spare_handoff_fd >= 0 {
         JamRuntimeApi.fd_close(hs.workers[widx].spare_handoff_fd)
         hs.workers[widx].spare_handoff_fd = -1
+    }
+    if hs.workers[widx].ipc_peer_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.workers[widx].ipc_peer_fd)
+        hs.workers[widx].ipc_peer_fd = -1
     }
     let next_g = next_nonzero_gen24(wgen)
     hs.workers[widx].phase = .Vacant
@@ -1527,8 +1542,8 @@ priv fn hs_claim_spare_for_worker(mut hs: HostServer, wi: u64, now_ns: u64) -> b
     let meta: Vec<u8> = Vec.with_capacity(8)
     push_u64_le(mut meta, meta_val)
     let rc = JamRuntimeApi.send_fd2(hs.spare_ctrl_fd, pair[1], hs.artifact_fds[tenant], meta)
-    JamRuntimeApi.fd_close(pair[1])
     if rc != 0 {
+        JamRuntimeApi.fd_close(pair[1])
         if shm_opt is .Some(p) { JamRuntimeApi.shm_unmap(p) }
         hs_drop_spare(mut hs)
         JamRuntimeApi.fd_close(pair[0])
@@ -1540,6 +1555,7 @@ priv fn hs_claim_spare_for_worker(mut hs: HostServer, wi: u64, now_ns: u64) -> b
     hs.spare_pid = -1
     let _ = pool_sm_consume_spare(mut hs.pool)
     if JamRuntimeApi.fd_set_nonblocking(pair[0]) != 0 {
+        JamRuntimeApi.fd_close(pair[1])
         if shm_opt is .Some(p) { JamRuntimeApi.shm_unmap(p) }
         JamRuntimeApi.fd_close(handoff_fd)
         JamRuntimeApi.kill_pgrp_sigkill(spid)
@@ -1549,6 +1565,8 @@ priv fn hs_claim_spare_for_worker(mut hs: HostServer, wi: u64, now_ns: u64) -> b
     hs.workers[wi].shm_ptr = shm_opt
     hs.workers[wi].shm_active = false
     hs.workers[wi].spare_handoff_fd = handoff_fd
+    // Retain pair[1] until the worker sends OP_PONG confirming it received the FD (avoids XNU unp_gc race).
+    hs.workers[wi].ipc_peer_fd = pair[1]
     hs.workers[wi].handle = WorkerHandle {
         ipc_fd: pair[0],
         pid: spid,
@@ -1598,8 +1616,8 @@ priv fn hs_launch_next(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } 
         let meta: Vec<u8> = Vec.with_capacity(8)
         push_u64_le(mut meta, meta_val)
         let rc = JamRuntimeApi.send_fd2(hs.zygote.ctrl_fd, pair[1], hs.artifact_fds[tenant], meta)
-        JamRuntimeApi.fd_close(pair[1])
         if rc != 0 {
+            JamRuntimeApi.fd_close(pair[1])
             if shm_opt is .Some(p) { JamRuntimeApi.shm_unmap(p) }
             JamRuntimeApi.fd_close(pair[0])
             if rc == -2 {
@@ -1616,6 +1634,8 @@ priv fn hs_launch_next(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } 
         hs.workers[wi].shm_ptr = shm_opt
         hs.workers[wi].shm_active = false
         hs.workers[wi].handle.ipc_fd = pair[0]
+        // Retain pair[1] until the zygote replies with the child PID (avoids XNU unp_gc race).
+        hs.workers[wi].ipc_peer_fd = pair[1]
         hs.fork_token = token
         hs.pid_bytes.clear()
         if JamRuntimeApi.fd_set_nonblocking(pair[0]) != 0 {
@@ -1650,6 +1670,10 @@ priv fn hs_read_pid(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
     hs.fork_token = 0
     let pid = ipc_i32(hs.pid_bytes, 0)
     if conn_token_kind(token) == TOKEN_KIND_SPARE {
+        if hs.spare_peer_fd >= 0 {
+            JamRuntimeApi.fd_close(hs.spare_peer_fd)
+            hs.spare_peer_fd = -1
+        }
         if pid > 1 && hs.spare_ctrl_fd >= 0 && hs.pool.spare == .Launching {
             hs.spare_pid = pid
             pool_sm_spare_ready(mut hs.pool)
@@ -1662,6 +1686,10 @@ priv fn hs_read_pid(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
     if hs.workers[wi].phase != .Launching || hs.workers[wi].gen != conn_token_gen(token) {
         // The old IPC peer has already been closed. Never signal a stale PID.
         return
+    }
+    if hs.workers[wi].ipc_peer_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.workers[wi].ipc_peer_fd)
+        hs.workers[wi].ipc_peer_fd = -1
     }
     let next = worker_after_pid(hs.workers[wi].phase, pid)
     if next == .Vacant {
@@ -2474,6 +2502,10 @@ priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> 
             if hs.workers[widx].spare_handoff_fd >= 0 {
                 JamRuntimeApi.fd_close(hs.workers[widx].spare_handoff_fd)
                 hs.workers[widx].spare_handoff_fd = -1
+            }
+            if hs.workers[widx].ipc_peer_fd >= 0 {
+                JamRuntimeApi.fd_close(hs.workers[widx].ipc_peer_fd)
+                hs.workers[widx].ipc_peer_fd = -1
             }
             if iq_len(hs.workers[widx].ipc_tx) > 0 {
                 hs_wake_shm_fallback(hs, widx)
@@ -3571,6 +3603,7 @@ priv fn hs_new_common(
         launch_failed: false,
         launch_writable: false,
         spare_ctrl_fd: -1,
+        spare_peer_fd: -1,
         spare_pid: -1,
         shm_done_efd,
         shm_busy_workers: Vec.new(),
@@ -3916,16 +3949,19 @@ priv fn hs_launcher_proxy_loop(zygote: ZygoteHandle, proxy_fds: [i32]) needs { J
                     continue
                 }
                 let src = JamRuntimeApi.send_fd2(zygote.ctrl_fd, rfds[0], rfds[1], meta)
-                if rfds[0] >= 0 { JamRuntimeApi.fd_close(rfds[0]) }
-                if rfds[1] >= 0 { JamRuntimeApi.fd_close(rfds[1]) }
                 if src != 0 {
+                    if rfds[0] >= 0 { JamRuntimeApi.fd_close(rfds[0]) }
+                    if rfds[1] >= 0 { JamRuntimeApi.fd_close(rfds[1]) }
                     JamRuntimeApi.fd_close(pfd)
                     active[slot] = -1
                     alive_count -= 1
                     continue
                 }
+                // Retain rfds until the zygote replies with the child PID (avoids XNU unp_gc race).
                 let deadline = JamRuntimeApi.now_ns() + 10000000000u64
                 let (rrc, pid_bytes) = ipc_read_exact_until(zygote.ctrl_fd, 4, deadline)
+                if rfds[0] >= 0 { JamRuntimeApi.fd_close(rfds[0]) }
+                if rfds[1] >= 0 { JamRuntimeApi.fd_close(rfds[1]) }
                 if rrc != 0 {
                     JamRuntimeApi.fd_close(pfd)
                     active[slot] = -1
@@ -4109,6 +4145,7 @@ pub fn http_serve_worker(
         spare_handoff_fd: -1,
         shm_ptr: .None,
         shm_active: false,
+        ipc_peer_fd: -1,
         max_cpu_ms: HTTP_DEFAULT_CPU_MS,
         max_wall_ms: HTTP_DEFAULT_WALL_MS,
         max_response_bytes: IPC_MAX_BODY_BYTES,
