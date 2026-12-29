@@ -504,6 +504,34 @@ int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len) {
     return 0;
 }
 
+int32_t jam_os_supports_reuseport_lb(void) {
+#if defined(__linux__) && defined(SO_REUSEPORT)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t jam_os_recv_fd2(
+    int32_t sock_fd,
+    int32_t *out_fds,
+    size_t out_fds_cap,
+    uint8_t *out_data,
+    size_t out_data_cap
+) {
+    if (!out_fds || out_fds_cap < 2u || !out_data || out_data_cap == 0u) {
+        return -1;
+    }
+    int fd1 = -1;
+    int fd2 = -1;
+    if (jam_os_recv_fds((int)sock_fd, &fd1, &fd2, out_data, out_data_cap) != 0) {
+        return -1;
+    }
+    out_fds[0] = (int32_t)fd1;
+    out_fds[1] = (int32_t)fd2;
+    return 0;
+}
+
 int32_t jam_os_send_fd2(
     int32_t sock_fd,
     int32_t fd1,

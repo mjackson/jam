@@ -3196,6 +3196,316 @@ pub fn http_serve_config(
     http_serve_config_ex(zygote, cfg, artifacts, max_requests, mut dummy, -1)
 }
 
+/// Pure planner selecting how many parallel `SO_REUSEPORT` HTTP reactor shards to run.
+/// Requires kernel load-balancing `SO_REUSEPORT` (Linux) and at least 2 workers per shard
+/// so each shard can absorb uneven connection hashing without spurious 503s.
+pub fn plan_reactor_shards(cfg: JamConfig, avail_cpus: u64, supports_reuseport_lb: bool) -> u32 {
+    if !supports_reuseport_lb || avail_cpus <= 1 || cfg.max_workers <= 1 || cfg.workers.is_empty() {
+        return 1u32
+    }
+    let min_tenant_cap = cfg.max_workers
+    for i in 0..cfg.workers.len() {
+        let raw = cfg.workers[i].max_workers_per_tenant
+        let eff = if raw == 0 || raw > cfg.max_workers { cfg.max_workers } else { raw }
+        if eff < min_tenant_cap {
+            min_tenant_cap = eff
+        }
+    }
+    let by_cpu = (avail_cpus / 2).to_u32()
+    let worker_denom = cfg.workers.len().to_u32() * 2u32
+    if worker_denom == 0 { return 1u32 }
+    let by_workers = cfg.max_workers / worker_denom
+    let by_tenant = min_tenant_cap / 2u32
+    let by_conns = if cfg.max_connections >= 2 { cfg.max_connections } else { 1u32 }
+
+    let n = by_cpu
+    if by_workers < n { n = by_workers }
+    if by_tenant < n { n = by_tenant }
+    if by_conns < n { n = by_conns }
+    if n > 16u32 { n = 16u32 }
+    if n < 2u32 { 1u32 } else { n }
+}
+
+priv fn partition_u32(total: u32, shard_idx: u32, shard_count: u32) -> u32 {
+    let base = total / shard_count
+    let rem = total % shard_count
+    base + (if shard_idx < rem { 1u32 } else { 0u32 })
+}
+
+/// Partition global worker/connection/per-tenant caps evenly across `shard_count` reactors.
+pub fn partition_config_for_shard(cfg: JamConfig, shard_idx: u32, shard_count: u32) -> JamConfig {
+    let out = cfg.clone()
+    if shard_count <= 1u32 {
+        return move out
+    }
+    let mw = partition_u32(cfg.max_workers, shard_idx, shard_count)
+    out.max_workers = if mw == 0u32 { 1u32 } else { mw }
+    let mc = partition_u32(cfg.max_connections, shard_idx, shard_count)
+    out.max_connections = if mc == 0u32 { 1u32 } else { mc }
+    if cfg.max_workers_per_tenant > 0u32 {
+        let eff = if cfg.max_workers_per_tenant > cfg.max_workers {
+            cfg.max_workers
+        } else {
+            cfg.max_workers_per_tenant
+        }
+        let part = partition_u32(eff, shard_idx, shard_count)
+        out.max_workers_per_tenant = if part == 0u32 {
+            1u32
+        } else if part > out.max_workers {
+            out.max_workers
+        } else {
+            part
+        }
+    }
+    for i in 0..out.workers.len() {
+        let raw = cfg.workers[i].max_workers_per_tenant
+        if raw > 0u32 {
+            let eff = if raw > cfg.max_workers { cfg.max_workers } else { raw }
+            let part = partition_u32(eff, shard_idx, shard_count)
+            out.workers[i].max_workers_per_tenant = if part == 0u32 {
+                1u32
+            } else if part > out.max_workers {
+                out.max_workers
+            } else {
+                part
+            }
+        }
+    }
+    move out
+}
+
+/// Bind `shard_count` TCP listening sockets on `cfg.host:port` (with `SO_REUSEPORT` when > 1).
+/// Falls back cleanly to a single listener if secondary binds fail.
+pub fn hs_bind_listeners(
+    cfg: JamConfig,
+    shard_count: u32,
+    bind_port_override: i32,
+    mut out_port: [u16],
+) -> Vec<i32> needs { JamRuntimeApi } {
+    let fds: Vec<i32> = Vec.with_capacity(if shard_count == 0u32 { 1 } else { shard_count.to_u64() })
+    let bind_port: u16 = if bind_port_override >= 0 { bind_port_override.to_u16() } else { cfg.port }
+    let want_reuse: i32 = if shard_count > 1u32 { 1 } else { 0 }
+    let hb: [u8] = cfg.host
+    let srv0 = JamRuntimeApi.tcp_listen_host(hb, bind_port, want_reuse)
+    if srv0 < 0 {
+        return move fds
+    }
+    let actual_port = JamRuntimeApi.tcp_local_port(srv0)
+    if out_port.len() > 0 && actual_port > 0 {
+        out_port[0] = actual_port.to_u16()
+    }
+    fds.push(srv0)
+    if shard_count <= 1u32 || actual_port <= 0 {
+        return move fds
+    }
+    for _ in 1..shard_count {
+        let fd = JamRuntimeApi.tcp_listen_host(hb, actual_port.to_u16(), 1)
+        if fd < 0 {
+            for j in 1..fds.len() {
+                JamRuntimeApi.fd_close(fds[j])
+            }
+            let single: Vec<i32> = Vec.with_capacity(1)
+            single.push(srv0)
+            return move single
+        }
+        fds.push(fd)
+    }
+    move fds
+}
+
+priv fn hs_launcher_proxy_loop(zygote: ZygoteHandle, proxy_fds: [i32]) needs { JamRuntimeApi } {
+    let active: Vec<i32> = Vec.with_capacity(proxy_fds.len())
+    for i in 0..proxy_fds.len() { active.push(proxy_fds[i]) }
+    let alive_count = active.len()
+    let pfds: Vec<i32> = Vec.with_capacity(active.len())
+    let pevents: Vec<i16> = Vec.with_capacity(active.len())
+    let prevents: Vec<i16> = Vec.with_capacity(active.len())
+    let pidx_map: Vec<u64> = Vec.with_capacity(active.len())
+
+    while alive_count > 0 {
+        pfds.clear()
+        pevents.clear()
+        prevents.clear()
+        pidx_map.clear()
+        for i in 0..active.len() {
+            if active[i] >= 0 {
+                pfds.push(active[i])
+                pevents.push(IPC_POLLIN)
+                prevents.push(0i16)
+                pidx_map.push(i)
+            }
+        }
+        if pfds.is_empty() { break }
+        let ready = JamRuntimeApi.poll(pfds, pevents, mut prevents, 500)
+        if ready == -2 || ready == 0 {
+            continue
+        }
+        if ready < 0 {
+            break
+        }
+        for j in 0..pfds.len() {
+            let rev = prevents[j]
+            if rev == 0i16 { continue }
+            let slot = pidx_map[j]
+            let pfd = active[slot]
+            if (rev & (IPC_POLLIN | 16i16)) != 0i16 {
+                let rfds: [i32; 2] = [-1, -1]
+                let meta: [u8; 8] = [0u8; 8]
+                if JamRuntimeApi.recv_fd2(pfd, mut rfds, mut meta) != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                    continue
+                }
+                let src = JamRuntimeApi.send_fd2(zygote.ctrl_fd, rfds[0], rfds[1], meta)
+                if rfds[0] >= 0 { JamRuntimeApi.fd_close(rfds[0]) }
+                if rfds[1] >= 0 { JamRuntimeApi.fd_close(rfds[1]) }
+                if src != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                    continue
+                }
+                let deadline = JamRuntimeApi.now_ns() + 10000000000u64
+                let (rrc, pid_bytes) = ipc_read_exact_until(zygote.ctrl_fd, 4, deadline)
+                if rrc != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                    continue
+                }
+                if ipc_write_all_until(pfd, pid_bytes, deadline) != 0 {
+                    JamRuntimeApi.fd_close(pfd)
+                    active[slot] = -1
+                    alive_count -= 1
+                }
+            } else if (rev & (8i16 | 32i16)) != 0i16 {
+                JamRuntimeApi.fd_close(pfd)
+                active[slot] = -1
+                alive_count -= 1
+            }
+        }
+    }
+    for i in 0..active.len() {
+        if active[i] >= 0 {
+            JamRuntimeApi.fd_close(active[i])
+            active[i] = -1
+        }
+    }
+}
+
+priv fn hs_run_shard_loop(
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    srv_fd: i32,
+    max_requests: u32,
+    total_served: std.sync.Atomic<u32>,
+    any_err: std.sync.Atomic<u32>,
+) needs { JamRuntimeApi } {
+    let (ropt, _) = router_compile(cfg.workers)
+    let router = ropt ?? {
+        JamRuntimeApi.fd_close(srv_fd)
+        JamRuntimeApi.fd_close(zygote.ctrl_fd)
+        any_err.store(1u32, .Relaxed)
+        return
+    }
+    let hs = hs_new_common(srv_fd, true, zygote, cfg, router, artifacts, 0u32) ?? {
+        JamRuntimeApi.fd_close(srv_fd)
+        JamRuntimeApi.fd_close(zygote.ctrl_fd)
+        any_err.store(1u32, .Relaxed)
+        return
+    }
+    let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    for _ in 0..HTTP_EV_BATCH_CAP {
+        tokens.push(0u64)
+        events.push(0u32)
+    }
+
+    if max_requests == 0u32 {
+        while hs_step(mut hs, mut tokens, mut events, 1000) {}
+    } else {
+        while total_served.load(.Relaxed) < max_requests || hs_has_pending_tx(hs) {
+            let prev = hs.served
+            let ok = hs_step(mut hs, mut tokens, mut events, 25)
+            let delta = hs.served - prev
+            if delta > 0u32 {
+                let _ = total_served.fetch_add(delta, .Relaxed)
+            }
+            if !ok { break }
+        }
+    }
+    let failed = hs.fatal_err
+    hs_shutdown(mut hs)
+    JamRuntimeApi.fd_close(zygote.ctrl_fd)
+    if failed {
+        any_err.store(1u32, .Relaxed)
+    }
+}
+
+/// Serve a validated multi-tenant `JamConfig` across `srv_fds.len()` parallel `SO_REUSEPORT`
+/// HTTP/1.1 `epoll` reactor threads sharing one `jam-zygote` process via a launcher proxy thread.
+pub fn http_serve_config_sharded(
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    srv_fds: Vec<i32>,
+    zygote: ZygoteHandle,
+    max_requests: u32,
+) -> i32 needs { JamRuntimeApi, std.tasks.Tasks } {
+    if zygote.is_null() || srv_fds.is_empty() || artifacts.len() != cfg.workers.len() {
+        for i in 0..srv_fds.len() { JamRuntimeApi.fd_close(srv_fds[i]) }
+        return -1
+    }
+    let n = srv_fds.len()
+    if n == 1 {
+        return http_serve_config_on_listener(zygote, cfg, artifacts, srv_fds[0], max_requests)
+    }
+
+    let shard_ctrl_fds: Vec<i32> = Vec.with_capacity(n)
+    let proxy_ctrl_fds: Vec<i32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let pair: [i32; 2] = [-1, -1]
+        if JamRuntimeApi.socketpair(mut pair) != 0 {
+            for j in 0..shard_ctrl_fds.len() {
+                JamRuntimeApi.fd_close(shard_ctrl_fds[j])
+                JamRuntimeApi.fd_close(proxy_ctrl_fds[j])
+            }
+            for j in 0..n { JamRuntimeApi.fd_close(srv_fds[j]) }
+            return -1
+        }
+        shard_ctrl_fds.push(pair[0])
+        proxy_ctrl_fds.push(pair[1])
+    }
+
+    let total_served = std.sync.Atomic.new(0u32)
+    let any_err = std.sync.Atomic.new(0u32)
+    let shard_indices: Vec<u64> = Vec.with_capacity(n - 1)
+    for s in 1..n { shard_indices.push(s) }
+
+    scope {
+        let proxy_task = fork { hs_launcher_proxy_loop(zygote, proxy_ctrl_fds) }
+        let rest_task = fork {
+            let _ = std.tasks.for_n_bounded<u8>(n - 1, n - 1) { idx =>
+                let s = shard_indices[idx]
+                let scfg = partition_config_for_shard(cfg, s.to_u32(), n.to_u32())
+                let sarts = artifacts.clone()
+                let sz = ZygoteHandle { ctrl_fd: shard_ctrl_fds[s], pid: zygote.pid }
+                hs_run_shard_loop(sz, scfg, sarts, srv_fds[s], max_requests, total_served, any_err)
+                0u8
+            }
+        }
+        let shard0_cfg = partition_config_for_shard(cfg, 0u32, n.to_u32())
+        let shard0_arts = artifacts.clone()
+        let shard0_z = ZygoteHandle { ctrl_fd: shard_ctrl_fds[0], pid: zygote.pid }
+        hs_run_shard_loop(shard0_z, shard0_cfg, shard0_arts, srv_fds[0], max_requests, total_served, any_err)
+        let _ = std.tasks.Task.join_ok(move rest_task)
+        let _ = std.tasks.Task.join_ok(move proxy_task)
+    }
+
+    if any_err.load(.Relaxed) != 0u32 { -1 } else { 0 }
+}
+
 /// Backward-compatible single pre-warmed worker HTTP/1.1 proxy running on the `kqueue`/`epoll` engine.
 pub fn http_serve_worker(
     mut worker: WorkerHandle,

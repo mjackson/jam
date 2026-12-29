@@ -48,12 +48,20 @@ int32_t jam_os_poll(
 );
 
 int32_t jam_os_socketpair(int32_t *out_fds, size_t out_len);
+int32_t jam_os_supports_reuseport_lb(void);
 int32_t jam_os_send_fd2(
     int32_t sock_fd,
     int32_t fd1,
     int32_t fd2,
     const uint8_t *data,
     size_t data_len
+);
+int32_t jam_os_recv_fd2(
+    int32_t sock_fd,
+    int32_t *out_fds,
+    size_t out_fds_cap,
+    uint8_t *out_data,
+    size_t out_data_cap
 );
 int jam_os_recv_fds(int sock_fd, int *out_fd1, int *out_fd2, void *data, size_t data_len);
 int jam_os_write_all_blocking(int fd, const void *buf, size_t len);
