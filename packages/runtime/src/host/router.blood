@@ -17,10 +17,14 @@ pub struct CompiledRoute {
     pub host_value: str // Exact hostname, ".example.com" suffix (with leading dot), or "*"
     pub path_prefix: str // Normalized: "/" or "/foo/bar" (no trailing slash)
     pub strip_prefix: bool
+    previous: Option<u64> = .None
 }
 
 pub struct HostRouter {
     pub routes: Vec<CompiledRoute>
+    // Exact hosts, leading-dot suffixes and "*" have disjoint normalized keys.
+    heads: Map<str, u64> = Map.new()
+    has_suffixes: bool = false
     pub has_default: bool
     pub default_worker_idx: u64
 }
@@ -231,27 +235,10 @@ pub fn normalize_host_header_into(raw: [u8], mut out: [u8]) -> Option<u64> {
     .Some(host_end)
 }
 
-priv fn rtr_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
 priv fn rtr_bytes_starts_with(hay: [u8], pre: [u8]) -> bool {
     if pre.len() > hay.len() { return false }
     for i in 0..pre.len() {
         if hay[i] != pre[i] { return false }
-    }
-    true
-}
-
-priv fn rtr_bytes_ends_with(hay: [u8], suf: [u8]) -> bool {
-    if suf.len() > hay.len() { return false }
-    let off = hay.len() - suf.len()
-    for i in 0..suf.len() {
-        if hay[off + i] != suf[i] { return false }
     }
     true
 }
@@ -267,15 +254,6 @@ priv fn rtr_path_bytes_match_prefix(path: [u8], prefix: [u8]) -> bool {
         return true
     }
     path[prefix.len()] == 0x2F
-}
-
-priv fn rtr_host_matches_bytes(route: CompiledRoute, norm_host: [u8]) -> bool {
-    let hv: [u8] = route.host_value
-    match route.host_kind {
-        .WildcardAll => true,
-        .Exact => rtr_bytes_eq(norm_host, hv),
-        .SuffixWildcard => norm_host.len() > hv.len() && rtr_bytes_ends_with(norm_host, hv),
-    }
 }
 
 priv fn rtr_is_safe_origin_path_bytes(b: [u8]) -> bool {
@@ -318,6 +296,28 @@ priv fn rtr_is_safe_origin_path_bytes(b: [u8]) -> bool {
     true
 }
 
+// Compare only the prefixes configured for this host pattern. Looking up
+// the byte slice directly avoids allocating a string for every request.
+priv fn rtr_match_group(router: HostRouter, key: [u8], path: [u8]) -> Option<RouteMatchSpan> {
+    let next = router.heads.lookup_bytes(key)
+    let best: Option<RouteMatchSpan> = .None
+    let longest: u64 = 0
+    while next is .Some(idx) {
+        let route = router.routes[idx]
+        next = route.previous
+        let prefix: [u8] = route.path_prefix
+        if prefix.len() > longest && rtr_path_bytes_match_prefix(path, prefix) {
+            longest = prefix.len()
+            best = .Some(.Matched {
+                worker_idx: route.worker_idx,
+                strip_prefix_len: if route.strip_prefix && longest > 1 { longest } else { 0 },
+            })
+            if longest == path.len() { break }
+        }
+    }
+    best
+}
+
 /// Zero-allocation byte-slice variant of `router_match`.
 /// Enforces the exact same Host normalization, path safety, specificity ranking,
 /// and `strip_prefix` semantics as `router_match` without allocating strings.
@@ -346,47 +346,17 @@ pub fn router_match_bytes(router: HostRouter, raw_host: [u8], req_url: [u8]) -> 
         }
     }
     let norm_host = norm_buf[0..nh_len]
-    let found = false
-    let best_idx: u64 = 0
-    let best_rank: u32 = 0
-    let best_host_len: u64 = 0
-    let best_prefix_len: u64 = 0
-
-    for i in 0..router.routes.len() {
-        let rt = router.routes[i]
-        if !rtr_host_matches_bytes(rt, norm_host) { continue }
-        let pb: [u8] = rt.path_prefix
-        if !rtr_path_bytes_match_prefix(path, pb) { continue }
-        let rank = rtr_host_rank(rt.host_kind)
-        let hlen = rt.host_value.len()
-        let plen = pb.len()
-        let better = if !found {
-            true
-        } else if rank != best_rank {
-            rank > best_rank
-        } else if rank == 2u32 && hlen != best_host_len {
-            hlen > best_host_len
-        } else {
-            plen > best_prefix_len
-        }
-        if better {
-            found = true
-            best_idx = i
-            best_rank = rank
-            best_host_len = hlen
-            best_prefix_len = plen
+    // Fall through on a path miss, even when the exact host exists.
+    if rtr_match_group(router, norm_host, path) is .Some(hit) { return hit }
+    if router.has_suffixes {
+        // Each dot after the first label starts a successively shorter suffix.
+        for i in 1..nh_len {
+            if norm_host[i] == 0x2E {
+                if rtr_match_group(router, norm_host[i..nh_len], path) is .Some(hit) { return hit }
+            }
         }
     }
-
-    if found {
-        let chosen = router.routes[best_idx]
-        let strip_len: u64 = if chosen.strip_prefix && chosen.path_prefix != "/" {
-            chosen.path_prefix.len()
-        } else {
-            0
-        }
-        return .Matched { worker_idx: chosen.worker_idx, strip_prefix_len: strip_len }
-    }
+    if rtr_match_group(router, "*", path) is .Some(hit) { return hit }
     if router.has_default {
         return .Matched { worker_idx: router.default_worker_idx, strip_prefix_len: 0 }
     }
@@ -479,6 +449,8 @@ pub fn normalize_path_prefix(raw: str) -> (Option<str>, str) {
 
 pub fn router_compile(workers: [WorkerConfig]) -> (Option<HostRouter>, str) {
     let routes: Vec<CompiledRoute> = Vec.new()
+    let heads: Map<str, u64> = Map.new()
+    let has_suffixes = false
     let has_default = false
     let default_worker_idx: u64 = 0
 
@@ -497,16 +469,18 @@ pub fn router_compile(workers: [WorkerConfig]) -> (Option<HostRouter>, str) {
             let (popt, perr) = normalize_path_prefix(r.path_prefix)
             let norm_prefix = popt ?? { return (.None, "worker '${workers[wi].name}': ${perr}") }
 
-            // Reject duplicate identical (host_kind, host_value, path_prefix) routes.
-            for ei in 0..routes.len() {
-                if routes[ei].host_kind == hk
-                    && routes[ei].host_value == hv
-                    && routes[ei].path_prefix == norm_prefix
-                {
+            let previous = heads.lookup(hv)
+            let cursor = previous
+            while cursor is .Some(ei) {
+                if routes[ei].path_prefix == norm_prefix {
                     return (.None, "duplicate route (${r.host}, ${norm_prefix}) in worker '${workers[wi].name}'")
                 }
+                cursor = routes[ei].previous
             }
+            if hk == .SuffixWildcard { has_suffixes = true }
+            heads.insert(hv.clone(), routes.len())
             routes.push(CompiledRoute {
+                previous,
                 worker_idx: wi,
                 host_kind: hk,
                 host_value: move hv,
@@ -518,6 +492,8 @@ pub fn router_compile(workers: [WorkerConfig]) -> (Option<HostRouter>, str) {
 
     (.Some(HostRouter {
         routes: move routes,
+        heads: move heads,
+        has_suffixes,
         has_default,
         default_worker_idx,
     }), "")
