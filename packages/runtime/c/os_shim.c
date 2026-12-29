@@ -552,6 +552,19 @@ void jam_os_shm_set_host_sleeping(void *ptr, int32_t sleeping) {
     }
 }
 
+int32_t jam_os_shm_host_spin_one(void *ptr, uint32_t spin_iters) {
+    if (!ptr) return 0;
+    JamShmSlot *s = (JamShmSlot *)ptr;
+    if (spin_iters > 8192u) spin_iters = 8192u;
+    for (uint32_t i = 0u; i < spin_iters; i++) {
+        if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != JAM_SHM_STATE_REQ_READY) {
+            return 1;
+        }
+        jam_shm_cpu_pause();
+    }
+    return 0;
+}
+
 int32_t jam_os_shm_try_take_res(
     void *ptr,
     uint32_t expected_stream_id,

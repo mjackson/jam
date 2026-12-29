@@ -149,6 +149,7 @@ int32_t jam_os_shm_submit_req(
     const uint8_t *body, size_t body_len
 );
 void jam_os_shm_set_host_sleeping(void *ptr, int32_t sleeping);
+int32_t jam_os_shm_host_spin_one(void *ptr, uint32_t spin_iters);
 int32_t jam_os_shm_try_take_res(
     void *ptr,
     uint32_t expected_stream_id,
