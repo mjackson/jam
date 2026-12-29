@@ -76,3 +76,9 @@ All changes **MUST** pass every gate before landing:
 - **Official benchmarks require an isolated Linux box:** Run all official benchmarks and paired A/B comparisons on a dedicated Hetzner Cloud Linux server (default `ccx33`) using the `jam-bench` project via `bench/box/benchbox` and follow [`.agents/skills/run-benchmark/SKILL.md`](.agents/skills/run-benchmark/SKILL.md).
 - **Local benchmarks are directional only:** Light/quick local benchmarks (e.g., `make bench BENCH_ARGS="200 8 3"`, `python3 bench/compare.py`) may be run locally during development to get quick directional numbers, but must never be reported as official benchmark results.
 - **Cleanup and secret hygiene:** Always destroy provisioned Hetzner servers (`bench/box/benchbox destroy`) and confirm deletion (`bench/box/benchbox list`) using an `EXIT` trap. Never print or commit `HCLOUD_TOKEN` or `~/.config/jam-bench/hcloud-token`, and never modify shared `jam-bench` project resources (snapshots, firewall, SSH key) or sessions belonging to other repos.
+
+## 8. Documentation Updates (`docs/`)
+
+- **Keep docs updated in the same PR:** Whenever adding a new feature or modifying/removing an existing user-facing feature, do a quick scan through `docs/` (and `README.md`, `examples/`, `DEVELOPMENT.md`, `DESIGN.md`, and `ROADMAP.md` as applicable) and update all affected documentation in the same PR following [`.agents/skills/update-docs/SKILL.md`](.agents/skills/update-docs/SKILL.md).
+- **Large features:** Add a new numbered chapter in `docs/` (updating `docs/README.md`, adjacent prev/next footers, and cross-references) when a major subsystem or workflow does not fit cleanly into an existing chapter.
+- **Editorial guardrails:** Keep `docs/` and `README.md` focused on current shipped behavior in plain, user-facing language (no internal jargon or milestone numbers), and keep Appendices A and B synchronized with implemented Web and Node.js APIs.
