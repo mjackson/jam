@@ -348,7 +348,7 @@ void *jam_web_console_state_new(void);
 void jam_web_console_state_free(void *st);
 JSValue jam_web_build_console(JSContext *ctx, JamWebCtx *wc);
 
-/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`) implemented in web_node_qjs.c. */
+/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`) implemented in node_qjs.c / node_*_qjs.c. */
 int jam_web_node_init_runtime(JSRuntime *rt, JamWebClasses *cls);
 char *jam_web_node_module_normalize(JSContext *ctx, const char *base_name, const char *name, void *opaque);
 int jam_web_node_check_import_attrs(JSContext *ctx, void *opaque, JSValueConst attributes);
