@@ -138,25 +138,88 @@ def find_repo_c_files(
     return actual, unapproved
 
 
+def _strip_comments_outside_strings(text: str) -> str:
+    """Strip `//` line comments and `/* ... */` block comments outside double quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            newline = text.find("\n", i + 2)
+            if newline == -1:
+                break
+            out.append("\n")
+            i = newline + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            # Preserve line breaks for clarity while removing comment body.
+            out.append("\n" * text.count("\n", i + 2, end))
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def check_package_blood_c_sources(
     package_blood: Path, allowed: frozenset[str] = ALLOWED_SET
 ) -> list[str]:
     """Return unapproved `c_sources` entries from `packages/runtime/package.blood`."""
+    raw = package_blood.read_text(encoding="utf-8", errors="replace")
+    stripped = _strip_comments_outside_strings(raw)
     unapproved: list[str] = []
-    in_c_sources = False
-    for line in package_blood.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not in_c_sources:
-            if "c_sources:" in line:
-                in_c_sources = True
-            continue
-        for match in QUOTED_STRING_RE.finditer(line):
-            src = match.group(1)
+
+    for match in re.finditer(r"\bc_sources\s*:\s*\[", stripped):
+        pos = match.end()
+        in_string = False
+        end_pos = -1
+        while pos < len(stripped):
+            ch = stripped[pos]
+            if in_string:
+                if ch == "\\" and pos + 1 < len(stripped):
+                    pos += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "]":
+                    end_pos = pos
+                    break
+            pos += 1
+
+        if end_pos == -1:
+            unapproved.append("<unclosed c_sources>")
+            break
+
+        body = stripped[match.end() : end_pos]
+        for str_match in QUOTED_STRING_RE.finditer(body):
+            src = str_match.group(1)
             if VENDOR_QUICKJS_C_RE.match(src):
                 continue
             if f"packages/runtime/{src}" not in allowed:
                 unapproved.append(src)
-        if "]" in line:
-            in_c_sources = False
     return unapproved
 
 
@@ -230,7 +293,8 @@ def check_nm_output(nm_stdout: str) -> list[str]:
 def _compile_and_audit(
     rel: str, tmp_dir: Path, extra_isystem: list[str]
 ) -> tuple[bool, str]:
-    obj = tmp_dir / f"{Path(rel).name}.o"
+    safe_name = rel.replace("/", "_")
+    obj = tmp_dir / f"{safe_name}.o"
     cmd = [
         "clang",
         "-c",
@@ -275,7 +339,8 @@ def _compile_and_audit(
 def _analyze_file(
     rel: str, tmp_dir: Path, extra_isystem: list[str]
 ) -> tuple[bool, str]:
-    plist = tmp_dir / f"{Path(rel).name}.plist"
+    safe_name = rel.replace("/", "_")
+    plist = tmp_dir / f"{safe_name}.plist"
     cmd = [
         "clang",
         "--analyze",

@@ -87,6 +87,37 @@ class TestCheckC(unittest.TestCase):
                 ],
             )
 
+            # Single-line, opening-line, `]` inside `//` comment, and whitespace before colon.
+            edge_pkg = Path(tmp) / "edge.blood"
+            edge_pkg.write_text(
+                """Package {
+    c_sources: ["vendor/evil/backdoor.c"]
+}
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_c.check_package_blood_c_sources(edge_pkg),
+                ["vendor/evil/backdoor.c"],
+            )
+
+            edge_pkg.write_text(
+                """Package {
+    c_sources : ["vendor/evil/open.c",
+        // [comment with bracket]
+        "c/os_shim.c",
+        /* [block bracket] */
+        "c/after_comment.c",
+    ],
+}
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_c.check_package_blood_c_sources(edge_pkg),
+                ["vendor/evil/open.c", "c/after_comment.c"],
+            )
+
     def test_scan_forbidden_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

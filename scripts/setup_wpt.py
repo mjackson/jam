@@ -6,8 +6,10 @@ Pinned to the verified commit under `.cache/wpt/` for running WPT suites.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 
 WPT_DIR = Path(".cache/wpt")
@@ -57,12 +59,40 @@ def _is_at_pinned_rev(wpt_dir: Path, rev: str) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == rev
 
 
+def _remove_path(path: Path) -> None:
+    """Remove a file, symlink, or directory tree (including read-only entries)."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+
+    def _on_error(func, failed_path: str, _exc_info) -> None:
+        parent = os.path.dirname(failed_path)
+        if parent:
+            try:
+                os.chmod(parent, os.stat(parent).st_mode | stat.S_IRWXU)
+            except OSError:
+                pass
+        try:
+            mode = os.lstat(failed_path).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(failed_path, mode | stat.S_IRWXU)
+            elif not stat.S_ISLNK(mode):
+                os.chmod(failed_path, mode | stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+        func(failed_path)
+
+    shutil.rmtree(path, onerror=_on_error)
+
+
 def main() -> int:
     if _is_at_pinned_rev(WPT_DIR, WPT_REV):
         print(f"setup-wpt: already at pinned revision {WPT_REV}")
         return 0
 
-    shutil.rmtree(WPT_DIR, ignore_errors=True)
+    _remove_path(WPT_DIR)
     WPT_DIR.parent.mkdir(parents=True, exist_ok=True)
 
     commands = [
@@ -83,8 +113,11 @@ def main() -> int:
         ],
         ["git", "-C", str(WPT_DIR), "checkout", "-q", "FETCH_HEAD"],
     ]
-    for cmd in commands:
-        subprocess.run(cmd, check=True)
+    try:
+        for cmd in commands:
+            subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode or 1
 
     print(f"setup-wpt: checked out pinned WPT revision {WPT_REV}")
     return 0

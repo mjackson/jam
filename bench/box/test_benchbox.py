@@ -340,6 +340,77 @@ esac
             self.assertFalse((tmp / "bins" / "bad.d").exists())
             self.assertFalse((tmp / "bins" / "bad-bench").exists())
 
+    def test_hcloud_stderr_empty_env_token_strip_and_null_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            benchbox, env = self._setup_sandbox(tmp)
+
+            # 1. hcloud stderr must propagate directly to caller on failure.
+            _write_executable(
+                tmp / "hcloud",
+                """#!/usr/bin/env bash
+set -eu
+echo "mock hcloud unauthorized" >&2
+exit 1
+""",
+            )
+            res = subprocess.run(
+                [str(benchbox), "list"],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("mock hcloud unauthorized", res.stderr)
+
+            # 2. JSON null fields in `list` format as empty strings, not "None".
+            _write_executable(
+                tmp / "hcloud",
+                """#!/usr/bin/env bash
+set -eu
+echo '[{"id":1,"name":"jam-blood-abc","status":"running","server_type":{"name":"ccx33"},"created":null,"labels":{"ttl-hours":null}}]'
+""",
+            )
+            listed = subprocess.run(
+                [str(benchbox), "list"],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn("None", listed.stdout)
+            self.assertEqual(
+                listed.stdout.rstrip("\n"), "1\tjam-blood-abc\trunning\tccx33\t\t"
+            )
+
+            # 3. Empty JAM_BENCH_BOX_TTL_HOURS falls back to default 2, and
+            #    HCLOUD_TOKEN is stripped before invoking git during render.
+            token_marker = tmp / "git-saw-token"
+            real_git = shutil.which("git")
+            assert real_git is not None
+            _write_executable(
+                tmp / "git",
+                f"""#!/usr/bin/env bash
+set -eu
+if [ -n "${{HCLOUD_TOKEN:-}}" ]; then echo leaked > "{token_marker}"; fi
+exec "{real_git}" "$@"
+""",
+            )
+            empty_ttl_env = dict(env, JAM_BENCH_BOX_TTL_HOURS="")
+            rendered = subprocess.run(
+                [str(benchbox), "render"],
+                cwd=tmp,
+                env=empty_ttl_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn("@@", rendered.stdout)
+            self.assertFalse(token_marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
