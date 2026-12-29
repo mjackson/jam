@@ -195,6 +195,22 @@ int32_t jam_crypto_ec_import_jwk_fields(
     const uint8_t *fields, size_t fields_len, uint32_t field_count, int is_priv,
     uint8_t *out_der, size_t out_cap, size_t *out_der_len);
 
+/* OKP primitives (Ed25519 / X25519; raw 32-byte keys, 64-byte Ed25519 signatures). */
+int32_t jam_crypto_okp_generate(int is_x25519, uint8_t out_pub[32], uint8_t out_priv[32]);
+int32_t jam_crypto_okp_pub_from_priv(int is_x25519, const uint8_t priv[32], uint8_t out_pub[32]);
+int32_t jam_crypto_ed25519_sign(
+    const uint8_t priv[32],
+    const uint8_t *msg, size_t msg_len,
+    uint8_t out_sig[64]);
+int32_t jam_crypto_ed25519_verify(
+    const uint8_t pub[32],
+    const uint8_t *sig, size_t sig_len,
+    const uint8_t *msg, size_t msg_len);
+int32_t jam_crypto_x25519_derive(
+    const uint8_t priv[32],
+    const uint8_t pub[32],
+    uint8_t out_secret[32]);
+
 /* Secret buffer wipe wrapper for web_crypto_qjs.c. */
 void jam_crypto_cleanse(void *ptr, size_t len);
 

@@ -26,6 +26,8 @@
 #define WC_ALG_RSA_OAEP  22u
 #define WC_ALG_ECDSA     30u
 #define WC_ALG_ECDH      31u
+#define WC_ALG_ED25519   32u
+#define WC_ALG_X25519    33u
 #define WC_ALG_HKDF      40u
 #define WC_ALG_PBKDF2    41u
 
@@ -33,6 +35,8 @@
 #define WC_CRV_P256    1u
 #define WC_CRV_P384    2u
 #define WC_CRV_P521    3u
+#define WC_CRV_ED25519 4u
+#define WC_CRV_X25519  5u
 
 #define WC_KEY_SECRET  0u
 #define WC_KEY_PUBLIC  1u
@@ -50,6 +54,7 @@
 #define WC_JWK_KTY_OCT 0u
 #define WC_JWK_KTY_RSA 1u
 #define WC_JWK_KTY_EC  2u
+#define WC_JWK_KTY_OKP 3u
 
 #define WC_JWK_F_ALG  1u
 #define WC_JWK_F_USE  2u
@@ -107,6 +112,8 @@ static const char *alg_canonical_name(uint32_t alg_id) {
     case WC_ALG_RSA_OAEP:  return "RSA-OAEP";
     case WC_ALG_ECDSA:     return "ECDSA";
     case WC_ALG_ECDH:      return "ECDH";
+    case WC_ALG_ED25519:   return "Ed25519";
+    case WC_ALG_X25519:    return "X25519";
     case WC_ALG_HKDF:      return "HKDF";
     case WC_ALG_PBKDF2:    return "PBKDF2";
     default:               return "";
@@ -143,6 +150,18 @@ static bool is_rsa_alg(uint32_t alg_id) {
 
 static bool is_ec_alg(uint32_t alg_id) {
     return alg_id == WC_ALG_ECDSA || alg_id == WC_ALG_ECDH;
+}
+
+static bool is_okp_alg(uint32_t alg_id) {
+    return alg_id == WC_ALG_ED25519 || alg_id == WC_ALG_X25519;
+}
+
+static bool ct_eq_32(const uint8_t a[32], const uint8_t b[32]) {
+    uint8_t diff = 0u;
+    for (size_t i = 0; i < 32u; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0u;
 }
 
 static bool is_aes_alg(uint32_t alg_id) {
@@ -974,6 +993,17 @@ static int32_t run_sign(
         *out_len = olen;
         return 0;
     }
+    if (alg_id == WC_ALG_ED25519) {
+        if (key->material_len != 32u) return JAM_CRYPTO_ERR_OPERATION;
+        uint8_t *res = (uint8_t *)malloc(64u);
+        if (!res) return JAM_CRYPTO_ERR_OPERATION;
+        int32_t rc = jam_crypto_ed25519_sign(
+            key->material, safe_cp(data, data_len), data_len, res);
+        if (rc != 0) { free(res); return rc; }
+        *out_sig = res;
+        *out_len = 64u;
+        return 0;
+    }
     return JAM_CRYPTO_ERR_NOT_SUPPORTED;
 }
 
@@ -1070,6 +1100,13 @@ static JSValue subtle_verify(JSContext *ctx, JSValueConst this_val, int argc, JS
         rc = jam_crypto_ec_verify(
             key->crv_id, ecdsa_hash_id, key->material, key->material_len,
             safe_cp(sig, sig_len), sig_len, safe_cp(data, data_len), data_len);
+    } else if (alg_id == WC_ALG_ED25519) {
+        if (key->material_len != 32u) {
+            rc = JAM_CRYPTO_ERR_OPERATION;
+        } else {
+            rc = jam_crypto_ed25519_verify(
+                key->material, safe_cp(sig, sig_len), sig_len, safe_cp(data, data_len), data_len);
+        }
     }
     free(sig);
     free(data);
@@ -1491,6 +1528,40 @@ static JSValue subtle_generate_key(JSContext *ctx, JSValueConst this_val, int ar
         return resolve_promise(ctx, pair);
     }
 
+    if (is_okp_alg(alg_id)) {
+        JS_FreeValue(ctx, alg_obj);
+        uint16_t pub_allowed = (alg_id == WC_ALG_ED25519) ? WC_USE_VERIFY : 0u;
+        uint16_t priv_allowed = (alg_id == WC_ALG_ED25519) ? WC_USE_SIGN : (WC_USE_DERIVE_KEY | WC_USE_DERIVE_BITS);
+        if ((usages & (uint16_t)~(pub_allowed | priv_allowed)) != 0u) {
+            return reject_crypto_rc(ctx, JAM_CRYPTO_ERR_SYNTAX, "Invalid keyUsages for OKP key pair");
+        }
+        uint16_t pub_u = usages & pub_allowed;
+        uint16_t priv_u = usages & priv_allowed;
+        if (priv_u == 0u) {
+            return reject_crypto_rc(ctx, JAM_CRYPTO_ERR_SYNTAX, "OKP private key usages must not be empty");
+        }
+        uint8_t pub32[32], priv32[32];
+        int32_t rc = jam_crypto_okp_generate(alg_id == WC_ALG_X25519 ? 1 : 0, pub32, priv32);
+        if (rc != 0) {
+            jam_crypto_cleanse(priv32, sizeof(priv32));
+            return reject_crypto_rc(ctx, rc, "OKP key generation failed");
+        }
+        uint8_t crv_id = (alg_id == WC_ALG_ED25519) ? WC_CRV_ED25519 : WC_CRV_X25519;
+        JSValue pub_k = create_crypto_key(ctx, (uint8_t)alg_id, 0u, crv_id, WC_KEY_PUBLIC,
+                                          1u, pub_u, 0u, NULL, 0u, pub32, sizeof(pub32));
+        JSValue priv_k = create_crypto_key(ctx, (uint8_t)alg_id, 0u, crv_id, WC_KEY_PRIVATE,
+                                           extractable ? 1u : 0u, priv_u, 0u, NULL, 0u, priv32, sizeof(priv32));
+        jam_crypto_cleanse(priv32, sizeof(priv32));
+        if (JS_IsException(pub_k) || JS_IsException(priv_k)) {
+            JS_FreeValue(ctx, pub_k); JS_FreeValue(ctx, priv_k);
+            return reject_current_exception(ctx);
+        }
+        JSValue pair = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, pair, "publicKey", pub_k);
+        JS_SetPropertyStr(ctx, pair, "privateKey", priv_k);
+        return resolve_promise(ctx, pair);
+    }
+
     JS_FreeValue(ctx, alg_obj);
     return reject_crypto_rc(ctx, JAM_CRYPTO_ERR_NOT_SUPPORTED, "Unsupported algorithm for generateKey");
 }
@@ -1558,6 +1629,9 @@ static bool jwk_check_alg_str(uint32_t alg_id, uint32_t hash_id, uint32_t crv_id
         if (crv_id == WC_CRV_P384) return n == 5 && memcmp(a, "ES384", 5) == 0;
         if (crv_id == WC_CRV_P521) return n == 5 && memcmp(a, "ES512", 5) == 0;
     }
+    if (alg_id == WC_ALG_ED25519) {
+        return (n == 5 && memcmp(a, "EdDSA", 5) == 0) || (n == 7 && memcmp(a, "Ed25519", 7) == 0);
+    }
     return true;
 }
 
@@ -1594,6 +1668,10 @@ static bool jwk_alg_str_for(uint32_t alg_id, uint32_t hash_id, uint32_t key_bits
         else if (hash_id == WC_ALG_SHA384) *out = "RSA-OAEP-384";
         else if (hash_id == WC_ALG_SHA512) *out = "RSA-OAEP-512";
         return *out != NULL;
+    }
+    if (alg_id == WC_ALG_ED25519) {
+        *out = "Ed25519";
+        return true;
     }
     return false;
 }
@@ -1816,9 +1894,11 @@ static JSValue import_key_impl(
         const uint8_t *up = NULL; size_t un = 0;
         if (jwk_find_field(packed + 32u, packed_len - 32u, fcount, WC_JWK_F_USE, &up, &un)) {
             const char *want = (alg_id == WC_ALG_HMAC || alg_id == WC_ALG_RSA_PKCS1 ||
-                                alg_id == WC_ALG_RSA_PSS || alg_id == WC_ALG_ECDSA)
+                                alg_id == WC_ALG_RSA_PSS || alg_id == WC_ALG_ECDSA ||
+                                alg_id == WC_ALG_ED25519)
                 ? "sig"
-                : ((is_aes_alg(alg_id) || alg_id == WC_ALG_RSA_OAEP || alg_id == WC_ALG_ECDH) ? "enc" : NULL);
+                : ((is_aes_alg(alg_id) || alg_id == WC_ALG_RSA_OAEP || alg_id == WC_ALG_ECDH ||
+                    alg_id == WC_ALG_X25519) ? "enc" : NULL);
             if (want && (un != 3u || memcmp(up, want, 3u) != 0)) {
                 jam_crypto_cleanse(packed, pcap); free(packed); JS_FreeValue(ctx, alg_obj);
                 return jam_web_throw_dom_exception(ctx, "JWK 'use' does not match algorithm", "DataError");
@@ -2006,6 +2086,82 @@ static JSValue import_key_impl(
         out_key = create_crypto_key(ctx, (uint8_t)alg_id, 0u, (uint8_t)crv_id, (uint8_t)ktype,
                                     extractable ? 1u : 0u, usages, 0u, NULL, 0u, der, der_len);
         jam_crypto_cleanse(der, sizeof(der));
+    } else if (is_okp_alg(alg_id)) {
+        uint32_t expected_crv = (alg_id == WC_ALG_ED25519) ? WC_CRV_ED25519 : WC_CRV_X25519;
+        uint32_t ktype = (f_raw || f_spki) ? WC_KEY_PUBLIC : (f_pkcs8 ? WC_KEY_PRIVATE : (jwk_is_priv ? WC_KEY_PRIVATE : WC_KEY_PUBLIC));
+        if (jam_web_crypto_validate_usages(alg_id, ktype, usages, ktype == WC_KEY_PUBLIC ? 1u : 0u) != 0) {
+            if (packed) { jam_crypto_cleanse(packed, packed_len); free(packed); }
+            JS_FreeValue(ctx, alg_obj);
+            return jam_web_throw_dom_exception(ctx, "Invalid keyUsages for OKP key", "SyntaxError");
+        }
+        uint8_t mat[32];
+        int32_t rc = JAM_CRYPTO_ERR_DATA;
+        if (f_raw) {
+            if (raw_len == 32u) {
+                memcpy(mat, raw_data, 32u);
+                rc = JAM_CRYPTO_OK;
+            }
+        } else if (f_spki) {
+            uint64_t mlen = 0u;
+            rc = jam_web_crypto_okp_parse_spki(alg_id, safe_cp(raw_data, raw_len), raw_len, mat, sizeof(mat), &mlen, 1);
+            if (rc == JAM_CRYPTO_OK && mlen != 32u) rc = JAM_CRYPTO_ERR_DATA;
+        } else if (f_pkcs8) {
+            uint8_t parsed[64];
+            uint64_t plen = 0u;
+            rc = jam_web_crypto_okp_parse_pkcs8(alg_id, safe_cp(raw_data, raw_len), raw_len, parsed, sizeof(parsed), &plen, 1);
+            if (rc == JAM_CRYPTO_OK && (plen == 32u || plen == 64u)) {
+                memcpy(mat, parsed, 32u);
+                if (plen == 64u) {
+                    uint8_t derived_pub[32];
+                    rc = jam_crypto_okp_pub_from_priv(alg_id == WC_ALG_X25519 ? 1 : 0, mat, derived_pub);
+                    if (rc == JAM_CRYPTO_OK && !ct_eq_32(derived_pub, parsed + 32u)) {
+                        rc = JAM_CRYPTO_ERR_DATA;
+                    }
+                }
+            } else if (rc == JAM_CRYPTO_OK) {
+                rc = JAM_CRYPTO_ERR_DATA;
+            }
+            jam_crypto_cleanse(parsed, sizeof(parsed));
+        } else {
+            if (kty != WC_JWK_KTY_OKP || jwk_crv != expected_crv) {
+                jam_crypto_cleanse(packed, packed_len); free(packed); JS_FreeValue(ctx, alg_obj);
+                return jam_web_throw_dom_exception(ctx, "OKP JWK kty/crv mismatch", "DataError");
+            }
+            const uint8_t *ap = NULL; size_t an = 0;
+            if (jwk_find_field(packed + 32u, packed_len - 32u, fcount, WC_JWK_F_ALG, &ap, &an) &&
+                !jwk_check_alg_str(alg_id, 0u, expected_crv, 0u, ap, an)) {
+                jam_crypto_cleanse(packed, packed_len); free(packed); JS_FreeValue(ctx, alg_obj);
+                return jam_web_throw_dom_exception(ctx, "OKP JWK alg mismatch", "DataError");
+            }
+            const uint8_t *xp = NULL; size_t xn = 0;
+            if (!jwk_find_field(packed + 32u, packed_len - 32u, fcount, WC_JWK_F_X, &xp, &xn) || xn != 32u) {
+                rc = JAM_CRYPTO_ERR_DATA;
+            } else if (jwk_is_priv) {
+                const uint8_t *dp = NULL; size_t dn = 0;
+                if (!jwk_find_field(packed + 32u, packed_len - 32u, fcount, WC_JWK_F_EC_D, &dp, &dn) || dn != 32u) {
+                    rc = JAM_CRYPTO_ERR_DATA;
+                } else {
+                    memcpy(mat, dp, 32u);
+                    uint8_t derived_pub[32];
+                    rc = jam_crypto_okp_pub_from_priv(alg_id == WC_ALG_X25519 ? 1 : 0, mat, derived_pub);
+                    if (rc == JAM_CRYPTO_OK && !ct_eq_32(derived_pub, xp)) {
+                        rc = JAM_CRYPTO_ERR_DATA;
+                    }
+                }
+            } else {
+                memcpy(mat, xp, 32u);
+                rc = JAM_CRYPTO_OK;
+            }
+        }
+        if (rc != JAM_CRYPTO_OK) {
+            jam_crypto_cleanse(mat, sizeof(mat));
+            if (packed) { jam_crypto_cleanse(packed, packed_len); free(packed); }
+            JS_FreeValue(ctx, alg_obj);
+            return throw_crypto_rc(ctx, rc, "Invalid OKP key data");
+        }
+        out_key = create_crypto_key(ctx, (uint8_t)alg_id, 0u, (uint8_t)expected_crv, (uint8_t)ktype,
+                                    extractable ? 1u : 0u, usages, 0u, NULL, 0u, mat, sizeof(mat));
+        jam_crypto_cleanse(mat, sizeof(mat));
     } else {
         out_key = jam_web_throw_dom_exception(ctx, "Unsupported importKey algorithm", "NotSupportedError");
     }
@@ -2102,7 +2258,7 @@ static JSValue export_key_impl(
     if (!f_raw && !f_spki && !f_pkcs8 && !f_jwk) {
         return jam_web_throw_dom_exception(ctx, "Unsupported export format", "NotSupportedError");
     }
-    if (f_raw && (is_rsa_alg(key->alg_id) || (is_ec_alg(key->alg_id) && key->key_type != WC_KEY_PUBLIC))) {
+    if (f_raw && (is_rsa_alg(key->alg_id) || ((is_ec_alg(key->alg_id) || is_okp_alg(key->alg_id)) && key->key_type != WC_KEY_PUBLIC))) {
         return jam_web_throw_dom_exception(ctx, "Format 'raw' is not supported for this key", "NotSupportedError");
     }
     if ((f_spki || f_pkcs8) && key->key_type == WC_KEY_SECRET) {
@@ -2121,11 +2277,20 @@ static JSValue export_key_impl(
             if (rc != 0) return throw_crypto_rc(ctx, rc, "EC raw export failed");
             return new_array_buffer_copy(ctx, raw, rlen);
         }
+        if (is_okp_alg(key->alg_id) && key->key_type == WC_KEY_PUBLIC) {
+            return new_array_buffer_copy(ctx, key->material, key->material_len);
+        }
         return jam_web_throw_dom_exception(ctx, "Key does not support raw export", "NotSupportedError");
     }
     if (f_spki) {
         if (key->key_type != WC_KEY_PUBLIC) {
             return jam_web_throw_dom_exception(ctx, "Only public keys support spki export", "InvalidAccessError");
+        }
+        if (is_okp_alg(key->alg_id)) {
+            uint8_t spki[44]; uint64_t slen = 0u;
+            int32_t rc = jam_web_crypto_okp_encode_spki(key->alg_id, key->material, key->material_len, spki, sizeof(spki), &slen, 1);
+            if (rc != 0 || slen != 44u) return throw_crypto_rc(ctx, rc != 0 ? rc : JAM_CRYPTO_ERR_OPERATION, "OKP spki export failed");
+            return new_array_buffer_copy(ctx, spki, (size_t)slen);
         }
         return new_array_buffer_copy(ctx, key->material, key->material_len);
     }
@@ -2133,11 +2298,26 @@ static JSValue export_key_impl(
         if (key->key_type != WC_KEY_PRIVATE) {
             return jam_web_throw_dom_exception(ctx, "Only private keys support pkcs8 export", "InvalidAccessError");
         }
+        if (is_okp_alg(key->alg_id)) {
+            uint8_t pkcs8[48]; uint64_t plen = 0u;
+            int32_t rc = jam_web_crypto_okp_encode_pkcs8(key->alg_id, key->material, key->material_len, pkcs8, sizeof(pkcs8), &plen, 1);
+            if (rc != 0 || plen != 48u) {
+                jam_crypto_cleanse(pkcs8, sizeof(pkcs8));
+                return throw_crypto_rc(ctx, rc != 0 ? rc : JAM_CRYPTO_ERR_OPERATION, "OKP pkcs8 export failed");
+            }
+            JSValue ab = new_array_buffer_copy(ctx, pkcs8, (size_t)plen);
+            jam_crypto_cleanse(pkcs8, sizeof(pkcs8));
+            return ab;
+        }
         return new_array_buffer_copy(ctx, key->material, key->material_len);
     }
     /* f_jwk */
     if (out_is_jwk) *out_is_jwk = true;
-    uint32_t kty = (key->key_type == WC_KEY_SECRET) ? WC_JWK_KTY_OCT : (is_rsa_alg(key->alg_id) ? WC_JWK_KTY_RSA : WC_JWK_KTY_EC);
+    uint32_t kty = (key->key_type == WC_KEY_SECRET)
+        ? WC_JWK_KTY_OCT
+        : (is_rsa_alg(key->alg_id)
+            ? WC_JWK_KTY_RSA
+            : (is_okp_alg(key->alg_id) ? WC_JWK_KTY_OKP : WC_JWK_KTY_EC));
     const char *alg_s = NULL;
     bool has_alg = jwk_alg_str_for(key->alg_id, key->hash_id, key->length_bits, &alg_s);
     size_t pcap = key->material_len * 2u + 512u;
@@ -2166,6 +2346,33 @@ static JSValue export_key_impl(
         if (rc != 0) { jam_crypto_cleanse(packed, pcap); free(packed); return throw_crypto_rc(ctx, rc, "RSA JWK export failed"); }
         pos += flen;
         fcount += rcnt;
+    } else if (kty == WC_JWK_KTY_OKP) {
+        if (key->material_len != 32u) {
+            jam_crypto_cleanse(packed, pcap); free(packed);
+            return throw_crypto_rc(ctx, JAM_CRYPTO_ERR_OPERATION, "OKP key material invalid");
+        }
+        uint8_t pub32[32];
+        if (key->key_type == WC_KEY_PRIVATE) {
+            int32_t rc = jam_crypto_okp_pub_from_priv(key->alg_id == WC_ALG_X25519 ? 1 : 0, key->material, pub32);
+            if (rc != 0) {
+                jam_crypto_cleanse(packed, pcap); free(packed);
+                return throw_crypto_rc(ctx, rc, "OKP public key derivation failed");
+            }
+        } else {
+            memcpy(pub32, key->material, 32u);
+        }
+        write_u32_le(packed + pos, WC_JWK_F_X);
+        write_u32_le(packed + pos + 4u, 32u);
+        memcpy(packed + pos + 8u, pub32, 32u);
+        pos += 40u;
+        fcount++;
+        if (key->key_type == WC_KEY_PRIVATE) {
+            write_u32_le(packed + pos, WC_JWK_F_EC_D);
+            write_u32_le(packed + pos + 4u, 32u);
+            memcpy(packed + pos + 8u, key->material, 32u);
+            pos += 40u;
+            fcount++;
+        }
     } else {
         size_t flen = 0; uint32_t ecnt = 0;
         int32_t rc = jam_crypto_ec_export_jwk_fields(key->crv_id, key->material, key->material_len, key->key_type == WC_KEY_PRIVATE ? 1 : 0,
@@ -2286,7 +2493,7 @@ static int32_t run_derive_bits(
         *out_buf = res; *out_len = nbytes;
         return 0;
     }
-    if (alg_id == WC_ALG_ECDH) {
+    if (alg_id == WC_ALG_ECDH || alg_id == WC_ALG_X25519) {
         if (!JS_IsObject(alg_obj)) return JAM_CRYPTO_ERR_TYPE;
         JSValue pv = JS_GetPropertyStr(ctx, alg_obj, "public");
         if (JS_IsException(pv)) return -999;
@@ -2297,15 +2504,26 @@ static int32_t run_derive_bits(
         }
         const JamCryptoKeySlot *base_key = key_store_get(base_ref->store, base_ref->handle);
         const JamCryptoKeySlot *pub = key_store_get(pub_ref.store, pub_ref.handle);
-        if (!base_key || !pub || pub->alg_id != WC_ALG_ECDH || pub->key_type != WC_KEY_PUBLIC || pub->crv_id != base_key->crv_id) {
+        if (!base_key || !pub || pub->alg_id != alg_id || pub->key_type != WC_KEY_PUBLIC ||
+            (alg_id == WC_ALG_ECDH && pub->crv_id != base_key->crv_id)) {
             JS_FreeValue(ctx, pv);
             return JAM_CRYPTO_ERR_INVALID_ACCESS;
         }
         uint8_t full[128];
         size_t full_len = 0;
-        int32_t rc = jam_crypto_ec_derive_bits(
-            base_key->crv_id, base_key->material, base_key->material_len,
-            pub->material, pub->material_len, full, sizeof(full), &full_len);
+        int32_t rc = 0;
+        if (alg_id == WC_ALG_X25519) {
+            if (base_key->material_len != 32u || pub->material_len != 32u) {
+                rc = JAM_CRYPTO_ERR_OPERATION;
+            } else {
+                rc = jam_crypto_x25519_derive(base_key->material, pub->material, full);
+                full_len = 32u;
+            }
+        } else {
+            rc = jam_crypto_ec_derive_bits(
+                base_key->crv_id, base_key->material, base_key->material_len,
+                pub->material, pub->material_len, full, sizeof(full), &full_len);
+        }
         JS_FreeValue(ctx, pv);
         if (rc != 0) return rc;
         if (has_len && (uint64_t)length_bits > (uint64_t)full_len * 8u) {
