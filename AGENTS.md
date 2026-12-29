@@ -50,9 +50,16 @@ All changes **MUST** pass every gate before landing:
 
 ## 5. Git & Worktree Workflow
 
-- **Always keep `main` synced with `origin/main`:** Do not work directly in the `main` checkout or leave uncommitted changes on `main`. Fetch/fast-forward `main` against `origin/main` before branching and after landing.
-- **Do all work in a separate `git worktree`:** Create a dedicated worktree and branch for every task (e.g., `git worktree add ../jam-<topic> -b <topic> origin/main`) so concurrent agents never collide in the same working tree.
-- **Clean landing via pull request:** `main` is protected by a GitHub ruleset requiring pull requests and the `CI Gate` check (with deletions and force pushes blocked; `v*` release tags are likewise protected from deletion and force-updates). Once local verification gates pass, push the worktree branch to `origin`, open a PR targeting `main`, wait for `CI Gate` to pass, merge the PR (squash, rebase, or merge), sync local `main` (`git pull --ff-only origin main`), and remove the temporary worktree and branch (`git worktree remove ../jam-<topic>` and `git branch -D <topic>`).
+- **Keep `main` checked out and synced in the main repository directory:** The primary repository checkout (the main worktree, e.g., `jam/`) **MUST always remain on the `main` branch**, clean, and fast-forwarded in sync with `origin/main`. Never switch branches (`git checkout`/`git switch`), edit files, stage changes, or commit directly inside the main repository directory. Sync it before starting new work and immediately after merging any PR:
+  ```sh
+  git fetch origin --prune && git pull --ff-only origin main
+  ```
+- **Develop every feature, fix, or docs change in an independent `git worktree`:** Create a dedicated sibling worktree and new branch from `origin/main` for every task so the main checkout stays untouched and concurrent agents never collide:
+  ```sh
+  git worktree add --no-track -b <topic> ../jam-<topic> origin/main
+  ```
+  Do all editing, building, testing, committing, and pushing from inside `../jam-<topic>` (never modify or delete sibling worktrees belonging to other tasks).
+- **Clean landing via pull request:** `main` is protected by a GitHub ruleset requiring pull requests and the `CI Gate` check (with deletions and force pushes blocked; `v*` release tags are likewise protected from deletion and force-updates). Once local verification gates pass, push the worktree branch (`git push -u origin <topic>`), open a PR targeting `main`, wait for `CI Gate` to pass, merge the PR (squash, rebase, or merge), immediately fast-forward `main` in the main repository directory (`git fetch origin --prune && git pull --ff-only origin main`), and clean up the finished worktree and local branch (`git worktree remove ../jam-<topic>` and `git branch -D <topic>`).
 - **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.sh`, `tools/bench` → `.cache/jam-bench`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
 
 ## 6. Release Notes (`.changes/`)
