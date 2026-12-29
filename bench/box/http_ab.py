@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
@@ -49,6 +50,82 @@ _OPTION_KEYS: frozenset[str] = frozenset(
         "connections",
     }
 )
+MAX_OHA_BUFFER = 16 * 1024 * 1024
+
+# Async-signal-safe, nestable self-pipe dispatcher for SIGINT/SIGTERM/SIGHUP.
+_SIGNAL_LOCK = threading.Lock()
+_ACTIVE_ABORTS: list[Callable[[str], None]] = []
+_ORIG_HANDLERS: dict[int, Any] = {}
+_WAKE_R: int | None = None
+_WAKE_W: int | None = None
+_WAKE_THREAD: threading.Thread | None = None
+
+
+def _ensure_wake_pipe() -> None:
+    global _WAKE_R, _WAKE_W, _WAKE_THREAD
+    if _WAKE_R is not None and _WAKE_W is not None:
+        return
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(w_fd, False)
+    _WAKE_R = r_fd
+    _WAKE_W = w_fd
+
+    def _watcher() -> None:
+        assert _WAKE_R is not None
+        while True:
+            try:
+                data = os.read(_WAKE_R, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            with _SIGNAL_LOCK:
+                callbacks = list(_ACTIVE_ABORTS)
+            for cb in callbacks:
+                try:
+                    cb("benchmark interrupted")
+                except Exception:
+                    pass
+
+    _WAKE_THREAD = threading.Thread(target=_watcher, daemon=True)
+    _WAKE_THREAD.start()
+
+
+def _handle_sig(_signum: int, _frame: Any) -> None:
+    w_fd = _WAKE_W
+    if w_fd is None:
+        return
+    try:
+        os.write(w_fd, b"\x01")
+    except OSError:
+        pass
+
+
+def _register_abort(callback: Callable[[str], None]) -> bool:
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    with _SIGNAL_LOCK:
+        _ensure_wake_pipe()
+        first = len(_ACTIVE_ABORTS) == 0
+        _ACTIVE_ABORTS.append(callback)
+        if first:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                _ORIG_HANDLERS[sig] = signal.signal(sig, _handle_sig)
+    return True
+
+
+def _unregister_abort(callback: Callable[[str], None], registered: bool) -> None:
+    if not registered:
+        return
+    with _SIGNAL_LOCK:
+        if callback in _ACTIVE_ABORTS:
+            _ACTIVE_ABORTS.remove(callback)
+        if not _ACTIVE_ABORTS and _ORIG_HANDLERS:
+            for sig, handler in _ORIG_HANDLERS.items():
+                signal.signal(sig, handler)
+            _ORIG_HANDLERS.clear()
 
 
 def _sha(data: bytes | str) -> str:
@@ -64,7 +141,7 @@ def _exec(cmd: list[str], *, cwd: Path | str | None = None) -> str:
     return subprocess.run(
         cmd,
         cwd=cwd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         check=True,
@@ -94,15 +171,17 @@ def _parse_cli_flags(args: list[str]) -> dict[str, str]:
         body = arg[2:]
         if "=" in body:
             key, val = body.split("=", 1)
+            if key not in _OPTION_KEYS:
+                raise ValueError(f"unknown option: --{key}")
             i += 1
         else:
             key = body
+            if key not in _OPTION_KEYS:
+                raise ValueError(f"unknown option: --{key}")
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for --{key}")
             val = args[i + 1]
             i += 2
-        if key not in _OPTION_KEYS:
-            raise ValueError(f"unknown option: --{key}")
         values[key] = val
     return values
 
@@ -277,6 +356,9 @@ def _load(
     warmup: bool,
     abort_event: threading.Event,
 ) -> dict[str, Any]:
+    if abort_event.is_set():
+        raise RuntimeError("benchmark interrupted")
+
     requests = opts.get("requests")
     if requests:
         limit = ["-n", str(requests)]
@@ -300,12 +382,18 @@ def _load(
     ]
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    buf_state: dict[str, Any] = {"overflow": False}
 
     def _reader(stream, bucket: list[bytes]) -> None:
+        total = 0
         try:
             while True:
                 data = stream.read(65536)
                 if not data:
+                    break
+                total += len(data)
+                if total > MAX_OHA_BUFFER:
+                    buf_state["overflow"] = True
                     break
                 bucket.append(data)
         finally:
@@ -324,6 +412,10 @@ def _load(
         deadline = time.monotonic() + timeout_sec
         try:
             while proc.poll() is None:
+                if buf_state["overflow"]:
+                    _kill_process(proc)
+                    proc.wait()
+                    raise RuntimeError("oha output exceeded 16 MiB limit")
                 if abort_event.is_set():
                     _kill_process(proc)
                     proc.wait()
@@ -340,6 +432,8 @@ def _load(
                 proc.wait()
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
+    if buf_state["overflow"]:
+        raise RuntimeError("oha output exceeded 16 MiB limit")
     if rc != 0:
         err_text = b"".join(err_chunks).decode("utf-8", errors="replace")
         raise RuntimeError(f"oha failed ({rc}): {err_text}")
@@ -354,29 +448,25 @@ def with_server(
 ) -> T:
     """Spawn Jam and wait for its listening banner, guaranteeing cleanup on exit/signal."""
     abort_event = threading.Event()
+    teardown = threading.Event()
+    abort_lock = threading.Lock()
     abort_state: dict[str, Any] = {"reason": None}
     err_state: dict[str, Any] = {"stderr": ""}
     err_lock = threading.Lock()
     child_holder: dict[str, subprocess.Popen[bytes] | None] = {"proc": None}
 
     def _trigger_abort(reason: str) -> None:
-        if abort_state["reason"] is None:
-            abort_state["reason"] = reason
+        with abort_lock:
+            if abort_state["reason"] is None:
+                abort_state["reason"] = reason
         abort_event.set()
         _kill_process(child_holder["proc"])
 
-    prev_handlers: dict[int, Any] = {}
-    is_main_thread = threading.current_thread() is threading.main_thread()
-    if is_main_thread:
-        def _on_signal(_signum: int, _frame: Any) -> None:
-            _trigger_abort("benchmark interrupted")
-
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            prev_handlers[sig] = signal.signal(sig, _on_signal)
-
+    registered = _register_abort(_trigger_abort)
     timer: threading.Timer | None = None
     err_thread: threading.Thread | None = None
     out_thread: threading.Thread | None = None
+    exit_thread: threading.Thread | None = None
 
     try:
         try:
@@ -390,22 +480,32 @@ def with_server(
             _trigger_abort(str(exc))
             raise RuntimeError(f"{exc}: ") from exc
 
-        child_holder["proc"] = child
-        assert child.stdout is not None
-        assert child.stderr is not None
-
-        err_thread = threading.Thread(
-            target=_drain_stderr, args=(child.stderr, err_state, err_lock), daemon=True
-        )
-        err_thread.start()
-
-        timer = threading.Timer(30.0, _trigger_abort, args=("Jam startup timed out",))
-        timer.daemon = True
-        timer.start()
-
         try:
+            child_holder["proc"] = child
+            if abort_event.is_set():
+                _kill_process(child)
+            assert child.stdout is not None
+            assert child.stderr is not None
+
+            err_thread = threading.Thread(
+                target=_drain_stderr, args=(child.stderr, err_state, err_lock), daemon=True
+            )
+            err_thread.start()
+
+            def _watch_exit() -> None:
+                rc = child.wait()
+                if not teardown.is_set():
+                    _trigger_abort(f"Jam exited ({rc})")
+
+            exit_thread = threading.Thread(target=_watch_exit, daemon=True)
+            exit_thread.start()
+
+            timer = threading.Timer(30.0, _trigger_abort, args=("Jam startup timed out",))
+            timer.daemon = True
+            timer.start()
+
             address: str | None = None
-            while True:
+            while not abort_event.is_set():
                 raw_line = child.stdout.readline()
                 if not raw_line:
                     break
@@ -415,8 +515,8 @@ def with_server(
                     address = match.group(1)
                     break
 
+            timer.cancel()
             if address is None:
-                timer.cancel()
                 if abort_event.is_set():
                     raise RuntimeError(abort_state["reason"] or "benchmark aborted")
                 rc = child.poll()
@@ -429,7 +529,6 @@ def with_server(
                     raise RuntimeError(f"Jam exited ({rc})")
                 raise RuntimeError("Jam closed stdout before reporting its address")
 
-            timer.cancel()
             out_thread = threading.Thread(
                 target=_drain_stdout, args=(child.stdout,), daemon=True
             )
@@ -442,33 +541,46 @@ def with_server(
                 raise RuntimeError(abort_state["reason"] or "benchmark aborted")
             return result
         except BaseException as cause:
+            if timer is not None:
+                timer.cancel()
+            teardown.set()
             _kill_process(child)
             child.wait()
             if err_thread is not None:
                 err_thread.join(timeout=1.0)
             with err_lock:
                 stderr_tail = err_state["stderr"]
-            reason = abort_state["reason"] or str(cause)
+            with abort_lock:
+                reason = abort_state["reason"] or str(cause)
             raise RuntimeError(f"{reason}: {stderr_tail}") from cause
         finally:
             if timer is not None:
                 timer.cancel()
+            teardown.set()
             _kill_process(child)
             child.wait()
+            if exit_thread is not None:
+                exit_thread.join(timeout=1.0)
             if out_thread is not None:
                 out_thread.join(timeout=1.0)
             if err_thread is not None:
                 err_thread.join(timeout=1.0)
-            if child.stdout is not None and not child.stdout.closed:
+            if (
+                child.stdout is not None
+                and not child.stdout.closed
+                and (out_thread is None or not out_thread.is_alive())
+            ):
                 child.stdout.close()
-            if child.stderr is not None and not child.stderr.closed:
+            if (
+                child.stderr is not None
+                and not child.stderr.closed
+                and (err_thread is None or not err_thread.is_alive())
+            ):
                 child.stderr.close()
     finally:
         if timer is not None:
             timer.cancel()
-        if is_main_thread:
-            for sig, handler in prev_handlers.items():
-                signal.signal(sig, handler)
+        _unregister_abort(_trigger_abort, registered)
 
 
 def process_tree_rss_kb(root_pid: int) -> int:
@@ -480,7 +592,7 @@ def process_tree_rss_kb(root_pid: int) -> int:
         if not _DIGITS_RE.fullmatch(name):
             continue
         try:
-            stat_text = (entry / "stat").read_text(encoding="utf-8")
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
             rparen = stat_text.rfind(")")
             if rparen == -1:
                 continue
@@ -499,7 +611,9 @@ def process_tree_rss_kb(root_pid: int) -> int:
             continue
         seen.add(cur)
         try:
-            status_text = (proc_dir / str(cur) / "status").read_text(encoding="utf-8")
+            status_text = (proc_dir / str(cur) / "status").read_text(
+                encoding="utf-8", errors="replace"
+            )
             match = _VMRSS_RE.search(status_text)
             if match:
                 if cur == root_pid:
@@ -653,7 +767,7 @@ def main(argv: list[str]) -> int:
     artifact_out.mkdir(parents=True, exist_ok=True)
     routes = prepare_workloads(opts["workloads"], [a, b], {"outDir": str(artifact_out)})
 
-    cwd_prefix = len(str(Path.cwd())) + 1
+    cwd_resolved = Path.cwd().resolve()
     oha_bin = shutil.which("oha")
     if not oha_bin:
         raise RuntimeError("oha binary not found in PATH")
@@ -687,11 +801,11 @@ def main(argv: list[str]) -> int:
                 ),
                 "artifacts": {
                     a: {
-                        "path": r["artifactsByBinary"][a][cwd_prefix:],
+                        "path": os.path.relpath(r["artifactsByBinary"][a], cwd_resolved),
                         "sha256": _digest(r["artifactsByBinary"][a]),
                     },
                     b: {
-                        "path": r["artifactsByBinary"][b][cwd_prefix:],
+                        "path": os.path.relpath(r["artifactsByBinary"][b], cwd_resolved),
                         "sha256": _digest(r["artifactsByBinary"][b]),
                     },
                 },
@@ -762,5 +876,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main(sys.argv[1:]))
     except Exception as exc:
-        print(str(exc), file=sys.stderr)
+        traceback.print_exception(exc, file=sys.stderr)
         raise SystemExit(1)

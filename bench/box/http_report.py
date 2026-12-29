@@ -235,6 +235,8 @@ def summarize(
 
 def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
     summary = summarize(meta, rows)
+    if not summary:
+        raise ValueError("empty study summary")
     columns = list(summary[0].keys())
     csv_lines = [",".join(columns)]
     for row in summary:
@@ -244,6 +246,8 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
     def pct(n: float | None) -> str:
         if n is None:
             return "—"
+        if n == 0:
+            n = 0.0
         return ("+" if n > 0 else "") + f"{n:.1f}%"
 
     def cell(r: dict[str, Any], k: str, places: int = 2) -> str:

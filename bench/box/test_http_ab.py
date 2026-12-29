@@ -309,6 +309,43 @@ class TestHttpAb(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(captured_pid["pid"], 0)
 
+    def test_early_child_exit_during_run_aborts(self) -> None:
+        code = (
+            "import sys, time\n"
+            "print('jam listening on http://127.0.0.1:12345 (workers=1)', flush=True)\n"
+            "time.sleep(0.05)\n"
+            "sys.exit(42)\n"
+        )
+
+        def _run(_addr: str, _pid: int, abort_event: threading.Event) -> None:
+            self.assertTrue(abort_event.wait(timeout=2.0))
+
+        with self.assertRaisesRegex(RuntimeError, r"Jam exited \(42\)"):
+            with_server(sys.executable, ["-c", code], _run)
+
+    def test_nested_with_server_signal_aborts_both(self) -> None:
+        pids: list[int] = []
+        events: list[threading.Event] = []
+
+        def outer(_a: str, pid: int, ev_outer: threading.Event) -> None:
+            pids.append(pid)
+            events.append(ev_outer)
+
+            def inner(_b: str, pid2: int, ev_inner: threading.Event) -> None:
+                pids.append(pid2)
+                events.append(ev_inner)
+                os.kill(os.getpid(), signal.SIGTERM)
+                self.assertTrue(ev_inner.wait(timeout=2.0))
+                self.assertTrue(ev_outer.wait(timeout=2.0))
+
+            _serve(inner)
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            _serve(outer)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
     def test_pair_route_artifacts(self) -> None:
         paired = pair_route_artifacts(
             [{"id": "hello", "artifact": "results/hello-a.jam"}],
@@ -361,8 +398,8 @@ class TestHttpAb(unittest.TestCase):
                 ["hello", "compute"],
                 ["base", "cand"],
                 {
-                    "benchDir": str(bench_dir),
-                    "outDir": str(out_dir),
+                    "benchDir": os.path.relpath(bench_dir, Path.cwd()),
+                    "outDir": os.path.relpath(out_dir, Path.cwd()),
                     "compilerFor": lambda _name: str(stub_bin),
                 },
             )
