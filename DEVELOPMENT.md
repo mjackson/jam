@@ -60,7 +60,7 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev mak
 ## Building
 
 ```sh
-make build        # runs check-c and check-web-opcodes, then builds ./jam
+make build        # runs check-c, then builds ./jam
 make package      # builds a clean relocatable release archive + .sha256 in .cache/dist/ and runs a relocated smoke test
 make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-bench, and .cache/jam-ts-conformance
 ```

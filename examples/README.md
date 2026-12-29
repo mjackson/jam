@@ -5,7 +5,7 @@ Runnable worker apps demonstrating `jam`'s AOT and hybrid pipelines, built-in We
 | Example | Mode | What it demonstrates |
 | --- | --- | --- |
 | [`hello/`](./hello/) | `aot` | Minimal single-file TypeScript worker with a `/health` check route. |
-| [`aot-compute/`](./aot-compute/) | `aot` | Typed `async`/`await` computation and route branching lowered directly to native machine code. |
+| [`aot-compute/`](./aot-compute/) | `aot` | Typed `async`/`await` computation and route branching compiled directly to native machine code. |
 | [`web-api/`](./web-api/) | `hybrid` | Built-in Web APIs (`URL`, `URLSearchParams`, `btoa`, `TextEncoder`, `JSON`) for routing, query params, request bodies, status codes, and headers. |
 | [`multi-file/`](./multi-file/) | `hybrid` | ESM TypeScript module and JSON bundling with automatic `package.json` auditing and `JAM1` artifact verification. |
 

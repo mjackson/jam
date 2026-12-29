@@ -1,4 +1,4 @@
-Added the unified `kqueue`/`epoll` HTTP/1.1 host event loop with `jam.json` (JSONC) configuration, multi-tenant `Host` and `path_prefix` routing, sticky per-tenant worker pooling with fair eviction and idle reaping, RFC 7231 `Date` headers, and full `jam serve` CLI flag overrides.
+Added the unified `kqueue`/`epoll` HTTP/1.1 host event loop with `jam.json` (JSONC) configuration, multi-tenant `Host` and `path_prefix` routing, sticky per-tenant worker pooling with fair eviction and automatic idle shutdown, RFC 7231 `Date` headers, and full `jam serve` CLI flag overrides.
 
 ```jsonc
 {
