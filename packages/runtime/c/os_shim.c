@@ -580,7 +580,7 @@ int32_t jam_os_shm_try_take_res(
     if (st == JAM_SHM_STATE_REQ_READY) {
         return 0;
     }
-    if (st == JAM_SHM_STATE_FALLBACK) {
+    if (st == JAM_SHM_STATE_WORKER_FALLBACK) {
         __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
         return 2;
     }
@@ -593,7 +593,8 @@ int32_t jam_os_shm_try_take_res(
     uint16_t ct_len = __atomic_load_n(&s->res_ct_len, __ATOMIC_RELAXED);
     uint32_t body_len = __atomic_load_n(&s->res_body_len, __ATOMIC_RELAXED);
     uint32_t poisoned = __atomic_load_n(&s->res_poisoned, __ATOMIC_RELAXED);
-    if (rsid != expected_stream_id || ct_len > 1024u || body_len > max_resp_bytes) {
+    uint32_t eff_max_resp = (status == 507u && max_resp_bytes < 256u) ? 256u : max_resp_bytes;
+    if (rsid != expected_stream_id || ct_len > 1024u || body_len > eff_max_resp) {
         return -2;
     }
     size_t total = (size_t)ct_len + (size_t)body_len;
@@ -619,7 +620,7 @@ int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
     for (uint32_t i = 0u; i < spin; i++) {
         uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         if (st == JAM_SHM_STATE_REQ_READY) return 1;
-        if (st == JAM_SHM_STATE_FALLBACK) {
+        if (st == JAM_SHM_STATE_HOST_WAKE) {
             __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
             return 2;
         }
@@ -636,16 +637,16 @@ int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
     for (;;) {
         uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         if (st == JAM_SHM_STATE_REQ_READY) return 1;
-        if (st == JAM_SHM_STATE_FALLBACK) {
+        if (st == JAM_SHM_STATE_HOST_WAKE) {
             __atomic_store_n(&s->state, JAM_SHM_STATE_IDLE, __ATOMIC_RELEASE);
             return 2;
         }
         if (st == JAM_SHM_STATE_CLOSED) return -1;
-        if (st != JAM_SHM_STATE_IDLE && st != JAM_SHM_STATE_RES_READY) return -1;
+        if (st != JAM_SHM_STATE_IDLE && st != JAM_SHM_STATE_RES_READY && st != JAM_SHM_STATE_WORKER_FALLBACK) return -1;
         __atomic_store_n(&s->worker_sleeping, 1u, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
-        if (st == JAM_SHM_STATE_IDLE || st == JAM_SHM_STATE_RES_READY) {
+        if (st == JAM_SHM_STATE_IDLE || st == JAM_SHM_STATE_RES_READY || st == JAM_SHM_STATE_WORKER_FALLBACK) {
             long frc = syscall(SYS_futex, &s->state, FUTEX_WAIT, st, &ts, NULL, 0);
             __atomic_store_n(&s->worker_sleeping, 0u, __ATOMIC_RELEASE);
             if (frc < 0 && errno == ETIMEDOUT) {

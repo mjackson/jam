@@ -98,8 +98,9 @@ int32_t jam_os_compile_ll_rlimit(
 #define JAM_SHM_STATE_IDLE     0u
 #define JAM_SHM_STATE_REQ_READY 1u
 #define JAM_SHM_STATE_RES_READY 2u
-#define JAM_SHM_STATE_FALLBACK 3u
-#define JAM_SHM_STATE_CLOSED   4u
+#define JAM_SHM_STATE_HOST_WAKE       3u
+#define JAM_SHM_STATE_CLOSED          4u
+#define JAM_SHM_STATE_WORKER_FALLBACK 5u
 
 #define JAM_SPAWN_FLAG_HAS_SHM 0x8000000000000000ull
 

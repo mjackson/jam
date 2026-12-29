@@ -1606,7 +1606,7 @@ int32_t jam_worker_shm_exec_fast(
     out_fallback_meta[2] = wall_deadline_ns;
     out_fallback_meta[3] = cpu_used_ns;
     out_fallback_meta[4] = (uint64_t)(exec_rc < 0 ? 0 : exec_rc);
-    __atomic_store_n(&s->state, JAM_SHM_STATE_FALLBACK, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->state, JAM_SHM_STATE_WORKER_FALLBACK, __ATOMIC_RELEASE);
     shm_wake_host(s, done_efd);
     return 2;
 }
