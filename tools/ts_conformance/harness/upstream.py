@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
 import sys
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[3] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from lib.common import host_target, run_checked  # noqa: E402
 
 VERSION = "7.1.2"
 REVISION = "715a8bf8d11b6ffac48be74167ea8caefa09e7a7"
@@ -19,15 +23,9 @@ _OPTION_RE = re.compile(r"^//\s*@([A-Za-z0-9_]+)\s*:\s*(.*)")
 
 
 def _raw_git(*args: str) -> str:
-    proc = subprocess.run(
-        ["git", "--git-dir", REPO, *args],
-        capture_output=True,
-        check=False,
+    return run_checked(["git", "--git-dir", REPO, *args]).decode(
+        "utf-8", errors="replace"
     )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace")
-        raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {err}")
-    return proc.stdout.decode("utf-8", errors="replace")
 
 
 def ensure_repo() -> None:
@@ -118,19 +116,6 @@ def _ensure_reference_sources(root: Path, cwd: Path) -> None:
     archive.unlink(missing_ok=True)
 
 
-def _node_like_platform() -> str:
-    if sys.platform == "darwin":
-        return "darwin"
-    if sys.platform.startswith("linux"):
-        return "linux"
-    return sys.platform
-
-
-def _node_like_arch() -> str:
-    m = platform.machine().lower()
-    return "arm64" if m in ("arm64", "aarch64") else ("x64" if m in ("x86_64", "amd64") else m)
-
-
 def build_reference(name: str) -> str:
     root = Path(".cache") / f"ts-reference-{REVISION}"
     cwd = root / "tsc"
@@ -140,7 +125,7 @@ def build_reference(name: str) -> str:
         adapters.append("traces.go")
 
     h = hashlib.sha256()
-    h.update(f"{_node_like_platform()}:{_node_like_arch()}:{REVISION}:{cwd.resolve()}\n".encode("utf-8"))
+    h.update(f"{host_target().replace('-', ':', 1)}:{REVISION}:{cwd.resolve()}\n".encode("utf-8"))
     harness_dir = Path("tools/ts_conformance/harness")
     for source in adapters:
         h.update(f"{source}\0".encode("utf-8"))
@@ -169,7 +154,7 @@ def build_tsc() -> str:
 
     h = hashlib.sha256()
     h.update(
-        f"{_node_like_platform()}:{_node_like_arch()}:{REVISION}:{cwd.resolve()}\ntsc-binary\n".encode(
+        f"{host_target().replace('-', ':', 1)}:{REVISION}:{cwd.resolve()}\ntsc-binary\n".encode(
             "utf-8"
         )
     )

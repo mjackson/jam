@@ -6,13 +6,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+for _p in (
+    str(Path(__file__).resolve().parents[3] / "scripts"),
+    str(Path(__file__).resolve().parent),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from driver import TIMEOUT_SEC, build_driver, sources  # noqa: E402
+from lib.common import run_checked  # noqa: E402
 from upstream import REVISION, build_reference, git  # noqa: E402
 
 ROOT = "tsc/testdata/tests/cases/"
@@ -21,17 +26,14 @@ ROOT = "tsc/testdata/tests/cases/"
 def _run(
     cmd: str, args: list[str], payload: str | None, count: int
 ) -> list[dict[str, Any]]:
-    proc = subprocess.run(
+    raw = run_checked(
         [cmd, *args],
-        input=payload.encode("utf-8") if payload is not None else None,
-        capture_output=True,
+        input_bytes=payload.encode("utf-8") if payload is not None else None,
         timeout=TIMEOUT_SEC,
-        check=False,
+        fallback_stdout=False,
+        max_err_chars=400,
     )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace")[:400]
-        raise RuntimeError(f"{proc.returncode} {err}")
-    trimmed = proc.stdout.decode("utf-8", errors="replace").rstrip("\n")
+    trimmed = raw.decode("utf-8", errors="replace").rstrip("\n")
     rows = [json.loads(line) for line in trimmed.split("\n")] if trimmed else []
     if len(rows) != count:
         raise AssertionError(f"row count mismatch: expected {count}, got {len(rows)}")

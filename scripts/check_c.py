@@ -25,6 +25,11 @@ import subprocess
 import sys
 import tempfile
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
+
 ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/aot_abi.c",
     "packages/runtime/c/aot_abi.h",
@@ -251,25 +256,10 @@ def scan_forbidden_patterns(
 
 def resolve_darwin_openssl_include() -> str:
     """Locate OpenSSL 3 include directory on macOS."""
-    for candidate in (
-        "/opt/homebrew/opt/openssl@3/include",
-        "/usr/local/opt/openssl@3/include",
-    ):
-        if Path(candidate).is_dir():
-            return candidate
-    try:
-        proc = subprocess.run(
-            ["brew", "--prefix", "openssl@3"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        prefix = proc.stdout.strip()
-        if proc.returncode == 0 and prefix:
-            return f"{prefix}/include"
-    except OSError:
-        pass
-    return "/opt/homebrew/opt/openssl@3/include"
+    prefix = resolve_darwin_openssl_prefix(
+        required_path="include", fallback="/opt/homebrew/opt/openssl@3"
+    )
+    return f"{prefix}/include"
 
 
 def host_c_files(files: list[str], system: str) -> list[str]:

@@ -15,8 +15,14 @@ import sys
 import tempfile
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+for _p in (
+    str(Path(__file__).resolve().parents[3] / "scripts"),
+    str(Path(__file__).resolve().parent),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from driver import TIMEOUT_SEC, build_driver, sources  # noqa: E402
+from lib.common import run_checked, write_atomic  # noqa: E402
 from upstream import REVISION, build_reference, build_tsc, git  # noqa: E402
 
 ROOT = "tsc/testdata/tests/cases/"
@@ -57,22 +63,15 @@ _JS_EXT_RE = re.compile(r"\.[cm]?jsx?$")
 _CM_TS_RE = re.compile(r"\.[cm]ts$")
 
 
-def _run_checked(
+def _run_text(
     cmd: list[str], *, input_text: str | None = None, timeout: int = TIMEOUT_SEC
 ) -> str:
-    proc = subprocess.run(
+    raw = run_checked(
         cmd,
-        input=input_text.encode("utf-8") if input_text is not None else None,
-        capture_output=True,
+        input_bytes=input_text.encode("utf-8") if input_text is not None else None,
         timeout=timeout,
-        check=False,
     )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace") or proc.stdout.decode(
-            "utf-8", errors="replace"
-        )
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {err}")
-    return proc.stdout.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 RUNTIME_PROGRAMS: tuple[dict[str, str], ...] = (
     {
@@ -393,23 +392,7 @@ def _run_oracle_unit(
             "hasSyntaxError": has_syntax_error,
             "js": js,
         }
-        tmp_name: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=cache_root,
-                prefix=f".{key}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_fh:
-                tmp_name = tmp_fh.name
-                tmp_fh.write(json.dumps(result))
-            os.replace(tmp_name, cache_file)
-            tmp_name = None
-        finally:
-            if tmp_name is not None:
-                Path(tmp_name).unlink(missing_ok=True)
+        write_atomic(cache_file, json.dumps(result))
         return result
     finally:
         shutil.rmtree(unit_dir, ignore_errors=True)
@@ -457,7 +440,7 @@ def main(argv: list[str]) -> int:
         for i in range(0, len(all_cases), 128):
             batch = all_cases[i : i + 128]
             pairs = sources(batch, invalid)
-            rows = _run_checked([split, "--split"], input_text=json.dumps(pairs)).rstrip("\n").split("\n")
+            rows = _run_text([split, "--split"], input_text=json.dumps(pairs)).rstrip("\n").split("\n")
             for j, raw_row in enumerate(rows):
                 if batch[j]["path"] in invalid:
                     continue
@@ -487,7 +470,7 @@ def main(argv: list[str]) -> int:
         input_file.write_text(
             json.dumps([u["driverUnit"] for u in valid_units]), encoding="utf-8"
         )
-        raw_driver = _run_checked([binary, "--transpile", str(input_file)])
+        raw_driver = _run_text([binary, "--transpile", str(input_file)])
         rows = [json.loads(line) for line in raw_driver.rstrip("\n").split("\n") if line]
         if len(rows) != len(valid_units):
             raise AssertionError(f"driver row mismatch: {len(rows)} != {len(valid_units)}")
@@ -538,7 +521,7 @@ def main(argv: list[str]) -> int:
         ]
         rt_input = work / "runtime.json"
         rt_input.write_text(json.dumps(runtime_units), encoding="utf-8")
-        rt_out = _run_checked([binary, "--transpile", str(rt_input)])
+        rt_out = _run_text([binary, "--transpile", str(rt_input)])
         rt_rows = [json.loads(line) for line in rt_out.rstrip("\n").split("\n") if line]
         if len(rt_rows) != len(RUNTIME_PROGRAMS):
             raise AssertionError(
@@ -578,32 +561,12 @@ def main(argv: list[str]) -> int:
                 got_js = rt_row["js"]
                 (rt_dir / "want.mjs").write_bytes(oracle_js.encode("utf-8"))
                 (rt_dir / "got.mjs").write_bytes(got_js.encode("utf-8"))
-                want_proc = subprocess.run(
-                    [node_bin, str(rt_dir / "want.mjs")],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
-                if want_proc.returncode != 0:
-                    raise RuntimeError(
-                        f"node want.mjs failed ({want_proc.returncode}): "
-                        f"{want_proc.stderr.decode('utf-8', errors='replace')}"
-                    )
-                got_proc = subprocess.run(
-                    [node_bin, str(rt_dir / "got.mjs")],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
-                if got_proc.returncode != 0:
-                    raise RuntimeError(
-                        f"node got.mjs failed ({got_proc.returncode}): "
-                        f"{got_proc.stderr.decode('utf-8', errors='replace')}"
-                    )
-                if got_proc.stdout != want_proc.stdout:
+                want_stdout = run_checked([node_bin, str(rt_dir / "want.mjs")], timeout=30)
+                got_stdout = run_checked([node_bin, str(rt_dir / "got.mjs")], timeout=30)
+                if got_stdout != want_stdout:
                     raise AssertionError(
                         f"runtime mismatch in {p['name']}: "
-                        f"want={want_proc.stdout!r}, got={got_proc.stdout!r}"
+                        f"want={want_stdout!r}, got={got_stdout!r}"
                     )
                 runtime_passed += 1
             finally:

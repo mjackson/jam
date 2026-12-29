@@ -126,9 +126,6 @@ See [bench/README.md](bench/README.md) for the latest benchmark summary and [ben
 All **official** benchmarks must run on a dedicated, isolated Linux server provisioned via the Hetzner `jam-bench` project (`bench/box/benchbox`) so numbers are not skewed by local desktop noise. See [`.agents/skills/run-benchmark/SKILL.md`](.agents/skills/run-benchmark/SKILL.md) for prerequisites, CPU pinning, paired HTTP A/B comparisons, and mandatory cleanup procedures.
 
 ```sh
-# Offline tests for the Hetzner benchbox runner and HTTP A/B aggregator
-make bench-box-test
-
 # Quick local directional checks only (not official results)
 make bench BENCH_ARGS="200 8 3"
 python3 bench/compare.py   # requires `make build bench-build` first (vs. Bun and QuickJS-NG)
