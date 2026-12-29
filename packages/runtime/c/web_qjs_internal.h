@@ -45,6 +45,7 @@
 #define BUF_ENC_LATIN1       4u
 #define BUF_ENC_ASCII        5u
 #define BUF_ENC_LATIN1_UTF16 6u
+#define BUF_ENC_UTF16LE      7u
 
 /* Per-global lazy slots. */
 enum {
@@ -190,9 +191,14 @@ typedef struct JamWebCtx {
     JSValue reflect_apply;
     JSValue reflect_construct;
     JSValue util_inspect_default_opts;
+    JSValue util_inspect_styles;
+    JSValue util_inspect_colors;
+    JSValue util_types_obj;
+    JSValue null_proto_ctor_map;
     JSValue node_test_state;
     uint32_t ee_default_max_listeners;
     uint32_t inspect_active_depth;
+    uint32_t inspect_max_bytes;
     uint64_t perf_origin_mono_ns;
     double perf_time_origin_ms;
     uint64_t prng_s[4];
@@ -317,6 +323,7 @@ bool jam_web_et_remove_listener_by_id(JSContext *ctx, JSValueConst target, uint6
 bool jam_web_et_set_onhandler(JSContext *ctx, JSValueConst target, const char *type, JSValueConst fn);
 JSValue jam_web_et_get_onhandler(JSContext *ctx, JSValueConst target, const char *type);
 JSValue jam_web_et_get_listeners(JSContext *ctx, JSValueConst target, JSValueConst type);
+JSValue jam_web_new_trusted_event(JSContext *ctx, JSValueConst target, const char *type);
 int jam_web_dispatch_trusted_event(JSContext *ctx, JSValueConst target, const char *type);
 bool jam_web_has_error_listener(JSContext *ctx);
 bool jam_web_report_error_val(JSContext *ctx, JSValueConst err);

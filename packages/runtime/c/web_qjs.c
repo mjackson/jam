@@ -111,6 +111,10 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->reflect_apply); \
         FN(__VA_ARGS__, (wc)->reflect_construct); \
         FN(__VA_ARGS__, (wc)->util_inspect_default_opts); \
+        FN(__VA_ARGS__, (wc)->util_inspect_styles); \
+        FN(__VA_ARGS__, (wc)->util_inspect_colors); \
+        FN(__VA_ARGS__, (wc)->util_types_obj); \
+        FN(__VA_ARGS__, (wc)->null_proto_ctor_map); \
         FN(__VA_ARGS__, (wc)->node_test_state); \
     } while (0)
 
@@ -1384,11 +1388,50 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->reflect_apply = JS_UNDEFINED;
     wc->reflect_construct = JS_UNDEFINED;
     wc->util_inspect_default_opts = JS_UNDEFINED;
+    wc->util_inspect_styles = JS_UNDEFINED;
+    wc->util_inspect_colors = JS_UNDEFINED;
+    wc->util_types_obj = JS_UNDEFINED;
+    wc->null_proto_ctor_map = JS_UNDEFINED;
     wc->node_test_state = JS_UNDEFINED;
     wc->ee_default_max_listeners = 10u;
     wc->inspect_active_depth = 0u;
+    wc->inspect_max_bytes = 50u;
     wc->console_state = NULL;
     wc->crypto_store = NULL;
+}
+
+static JSValue jam_web_object_set_proto_wrap(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *fd
+) {
+    (void)magic;
+    JSValue orig = fd[0];
+    if (argc >= 2 && JS_IsNull(argv[1]) && JS_IsObject(argv[0])) {
+        JamWebCtx *wc = jam_web_get_ctx(ctx);
+        if (wc && !JS_IsUndefined(wc->null_proto_ctor_map)) {
+            JSValue ctor = JS_GetPropertyStr(ctx, argv[0], "constructor");
+            if (!JS_IsException(ctor) && is_obj_or_fn(ctx, ctor)) {
+                JSValue nm = JS_GetPropertyStr(ctx, ctor, "name");
+                if (!JS_IsException(nm) && JS_IsString(nm)) {
+                    const char *ns = JS_ToCString(ctx, nm);
+                    if (ns && ns[0] != '\0' && strcmp(ns, "Object") != 0) {
+                        JSValue args[2] = { argv[0], nm };
+                        JSValue r = JS_Call(ctx, wc->wm_set, wc->null_proto_ctor_map, 2, args);
+                        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+                        else JS_FreeValue(ctx, r);
+                    }
+                    if (ns) JS_FreeCString(ctx, ns);
+                    else if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+                } else if (JS_HasException(ctx)) {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                }
+                JS_FreeValue(ctx, nm);
+            } else if (JS_HasException(ctx)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, ctor);
+        }
+    }
+    return JS_Call(ctx, orig, this_val, argc, argv);
 }
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
@@ -1522,14 +1565,39 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     wc->dom_exc_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
     wc->et_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
     wc->ee_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
+    wc->null_proto_ctor_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
     JS_FreeValue(ctx, wm_proto);
     JS_FreeValue(ctx, wm_ctor);
-    if (JS_IsException(wc->dom_exc_map) || JS_IsException(wc->et_map) || JS_IsException(wc->ee_map)) {
+    if (JS_IsException(wc->dom_exc_map) || JS_IsException(wc->et_map) || JS_IsException(wc->ee_map) || JS_IsException(wc->null_proto_ctor_map)) {
         if (JS_IsException(wc->dom_exc_map)) wc->dom_exc_map = JS_UNDEFINED;
         if (JS_IsException(wc->et_map)) wc->et_map = JS_UNDEFINED;
         if (JS_IsException(wc->ee_map)) wc->ee_map = JS_UNDEFINED;
+        if (JS_IsException(wc->null_proto_ctor_map)) wc->null_proto_ctor_map = JS_UNDEFINED;
         JS_FreeValue(ctx, g);
         return -3;
+    }
+
+    /* Track constructor name across Object.setPrototypeOf(x, null) for util.inspect parity. */
+    {
+        JSValue obj_c = JS_GetPropertyStr(ctx, g, "Object");
+        if (JS_IsObject(obj_c)) {
+            JSValue orig_spo = JS_GetPropertyStr(ctx, obj_c, "setPrototypeOf");
+            if (JS_IsFunction(ctx, orig_spo)) {
+                JSValue wrap = JS_NewCFunctionData(ctx, jam_web_object_set_proto_wrap, 2, 0, 1, &orig_spo);
+                if (!JS_IsException(wrap)) {
+                    (void)JS_DefinePropertyValueStr(ctx, wrap, "name", JS_NewString(ctx, "setPrototypeOf"), JS_PROP_CONFIGURABLE);
+                    (void)JS_DefinePropertyValueStr(ctx, obj_c, "setPrototypeOf", wrap, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+                } else {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                }
+            } else if (JS_HasException(ctx)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, orig_spo);
+        } else if (JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, obj_c);
     }
 
     wc->u8_ctor = JS_GetPropertyStr(ctx, g, "Uint8Array");
