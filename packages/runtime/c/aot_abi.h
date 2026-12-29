@@ -20,6 +20,27 @@ typedef struct JamArena JamArena;
 typedef struct JamRequestCtx JamRequestCtx;
 typedef struct JamHostApi JamHostApi;
 typedef struct JamQjsContext JamQjsContext;
+typedef struct JamSchedOutbox JamSchedOutbox;
+
+/* Scheduler event kinds pushed from C callbacks into the Blood WorkerScheduler outbox. */
+#define JAM_SCHED_EV_ARM_QJS_TIMER    1u
+#define JAM_SCHED_EV_CANCEL_QJS_TIMER 2u
+#define JAM_SCHED_EV_REG_QJS_FETCH    3u
+#define JAM_SCHED_EV_SETTLE_QJS_FETCH 4u
+#define JAM_SCHED_EV_ARM_AOT_TIMER    5u
+#define JAM_SCHED_EV_CANCEL_AOT_OP    6u
+
+typedef struct JamSchedEvent {
+    uint32_t kind;
+    uint32_t stream_id;
+    uint32_t op_id;
+    uint32_t aux;
+    uint64_t wake_at_ns;
+    uint64_t p1;
+    uint64_t p2;
+    uint64_t lo;
+    uint64_t hi;
+} JamSchedEvent;
 
 /* Tagged async continuation value kinds for JamAsyncResumeFn. */
 #define JAM_ASYNC_TAG_VOID     0u
@@ -146,6 +167,20 @@ struct JamHostApi {
         JamArena *arena,
         const uint8_t **out_ptr, uint64_t *out_len
     );
+    /* Coarsened monotonic clock (100 us Spectre mitigation) & wall clock (ms) */
+    uint64_t (*clock_monotonic_ns)(void);                       /* field 23 */
+    int64_t (*clock_wall_ms)(void);                             /* field 24 */
+    /* Async coroutine timer suspension & op cancellation (Blood WorkerScheduler outbox) */
+    uint32_t (*suspend_timer)(                                  /* field 25 */
+        JamRequestCtx *ctx,
+        uint64_t delay_ms,
+        void *frame,
+        JamAsyncResumeFn resume_fn,
+        uint32_t tag,
+        uint64_t lo,
+        uint64_t hi
+    );
+    int32_t (*cancel_op)(JamRequestCtx *ctx, uint32_t op_id);   /* field 26 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -187,6 +222,8 @@ struct JamRequestCtx {
     /* Concurrent stream multiplexing metadata */
     uint32_t stream_id;                    /* field 32 (offset 464) */
     int32_t async_pending;                 /* field 33 (offset 468) */
+    /* Per-worker scheduler event outbox drained by Blood WorkerScheduler */
+    JamSchedOutbox *sched_outbox;          /* field 34 (offset 472) */
 };
 
 typedef struct JamWorkerDescriptor {
@@ -213,6 +250,21 @@ size_t jam_arena_used(const JamArena *arena);
 int32_t jam_arena_oom(const JamArena *arena);
 void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes);
 void jam_arena_destroy(JamArena *arena);
+
+/* Scheduler event outbox (C -> Blood pull-based queue, zero C->Blood re-entrancy). */
+JamSchedOutbox *jam_sched_outbox_new(void);
+void jam_sched_outbox_free(JamSchedOutbox *box);
+int32_t jam_sched_outbox_push(JamSchedOutbox *box, const JamSchedEvent *ev);
+int32_t jam_sched_outbox_cancel_undrained_arm(
+    JamSchedOutbox *box,
+    uint32_t arm_kind,
+    uint32_t stream_id,
+    uint32_t op_id
+);
+uint32_t jam_sched_outbox_next_op_id(JamSchedOutbox *box);
+uint64_t jam_sched_outbox_next_timer_clock_ns(JamSchedOutbox *box);
+uint64_t jam_sched_outbox_drain(JamSchedOutbox *box, JamSchedEvent *out, size_t out_cap);
+void jam_sched_outbox_clear(JamSchedOutbox *box);
 
 /* Host API vtable passed to AOT flat worker images on load. */
 const JamHostApi *jam_host_api_default(void);

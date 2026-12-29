@@ -41,6 +41,19 @@ int64_t jam_os_wall_time_sec(void) {
     return (int64_t)ts.tv_sec;
 }
 
+int64_t jam_os_wall_time_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    int64_t sec = (int64_t)ts.tv_sec;
+    int64_t max_sec = (INT64_MAX - 999) / 1000;
+    int64_t min_sec = (INT64_MIN + 999) / 1000;
+    if (sec > max_sec) return INT64_MAX;
+    if (sec < min_sec) return INT64_MIN;
+    return sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 int32_t jam_os_fill_random(uint8_t *buf, size_t len) {
     if (!buf && len > 0) {
         return -1;

@@ -1,0 +1,557 @@
+namespace jam_runtime
+
+// Unified single-threaded Blood worker scheduler built on `std.sys.TimerHeap`
+// (indexed 4-ary min-heap, zero syscalls) and `jam_web.WebHandleTable` (opaque
+// generational handle IDs with deterministic per-stream teardown).
+//
+// TimerHeap slot partitioning:
+//   0 .. WS_STREAM_WALL_SLOTS          -> per-stream wall-clock deadlines
+//   WS_STREAM_WALL_SLOTS + handle_slot -> JS timers and AOT coroutine timers
+
+pub const WS_STREAM_WALL_SLOTS: u64 = 64
+pub const WS_DEFAULT_MAX_HANDLES: u64 = 8192
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Continuation {
+    None,
+    QjsTimer { stream_id: u32, cb_id: u32 },
+    QjsFetch { stream_id: u32, fetch_slot: u32, gen: u32, settled: bool },
+    AotTimer {
+        stream_id: u32
+        slot_idx: u32
+        op_id: u32
+        frame_ptr: u64
+        resume_fn: u64
+        tag: u32
+        lo: u64
+        hi: u64
+    },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ReadyFetch {
+    pub stream_id: u32
+    pub fetch_slot: u32
+    pub gen: u32
+    pub handle_id: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DueEvent {
+    StreamWallDeadline { slot_idx: u64 },
+    QjsTimer { stream_id: u32, cb_id: u32 },
+    AotTimer {
+        stream_id: u32
+        slot_idx: u32
+        op_id: u32
+        frame_ptr: u64
+        resume_fn: u64
+        tag: u32
+        lo: u64
+        hi: u64
+    },
+}
+
+pub struct WorkerScheduler {
+    pub timers: std.sys.TimerHeap
+    pub handles: jam_web.WebHandleTable
+    pub continuations: Vec<Continuation>
+    pub handle_streams: Vec<u32>
+    pub handle_ids: Vec<u32>
+    pub qjs_timer_handles: Map<u64, u32>
+    pub aot_op_handles: Map<u64, u32>
+    pub qjs_fetch_handles: Map<u64, u32>
+    pub ready_fetches: Vec<ReadyFetch>
+    pub ready_fetch_head: u64
+    pub active_microtask_stream_id: u32
+}
+
+priv fn ws_pair_key(hi: u32, lo: u32) -> u64 {
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+priv fn ws_ensure_slot_vecs(mut ws: WorkerScheduler, h_slot: u64) {
+    while ws.continuations.len() <= h_slot {
+        ws.continuations.push(.None)
+        ws.handle_streams.push(0)
+        ws.handle_ids.push(0)
+    }
+}
+
+priv fn ws_clear_handle_slot(mut ws: WorkerScheduler, h_slot: u64) {
+    ws.timers.set(WS_STREAM_WALL_SLOTS + h_slot, .None)
+    if h_slot < ws.continuations.len() {
+        ws.continuations[h_slot] = .None
+        ws.handle_streams[h_slot] = 0
+        ws.handle_ids[h_slot] = 0
+    }
+}
+
+priv fn ws_release_handle_full(mut ws: WorkerScheduler, stream_id: u32, handle_id: u32) {
+    let h_slot = jam_web.web_handle_slot_index(handle_id)
+    if h_slot < ws.continuations.len() {
+        match ws.continuations[h_slot] {
+            .QjsTimer { stream_id: sid, cb_id } => {
+                let _ = ws.qjs_timer_handles.remove(ws_pair_key(sid, cb_id))
+            },
+            .QjsFetch { fetch_slot, gen, .. } => {
+                let _ = ws.qjs_fetch_handles.remove(ws_pair_key(fetch_slot, gen))
+            },
+            .AotTimer { stream_id: sid, op_id, .. } => {
+                let _ = ws.aot_op_handles.remove(ws_pair_key(sid, op_id))
+            },
+            .None => {},
+        }
+    }
+    ws_clear_handle_slot(mut ws, h_slot)
+    let _ = jam_web.web_handles_release(mut ws.handles, stream_id, handle_id)
+}
+
+pub fn ws_new(max_handles: u64) -> WorkerScheduler {
+    let cap = if max_handles == 0 { WS_DEFAULT_MAX_HANDLES } else { max_handles }
+    WorkerScheduler {
+        timers: std.sys.TimerHeap.new(),
+        handles: jam_web.web_handles_new(cap),
+        continuations: Vec.new(),
+        handle_streams: Vec.new(),
+        handle_ids: Vec.new(),
+        qjs_timer_handles: Map.new(),
+        aot_op_handles: Map.new(),
+        qjs_fetch_handles: Map.new(),
+        ready_fetches: Vec.new(),
+        ready_fetch_head: 0,
+        active_microtask_stream_id: 0,
+    }
+}
+
+pub fn ws_set_stream_wall_deadline(mut ws: WorkerScheduler, slot_idx: u64, deadline_ns: Option<u64>) {
+    if slot_idx < WS_STREAM_WALL_SLOTS {
+        ws.timers.set(slot_idx, deadline_ns)
+    }
+}
+
+pub fn ws_arm_qjs_timer(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    cb_id: u32,
+    wake_at_ns: u64,
+) -> Option<u32> {
+    if cb_id == 0 { return .None }
+    let key = ws_pair_key(stream_id, cb_id)
+    if ws.qjs_timer_handles.lookup(key) is .Some(old_hid) {
+        ws_release_handle_full(mut ws, stream_id, old_hid)
+    }
+    let hid = jam_web.web_handles_alloc(mut ws.handles, stream_id, .Timer, cb_id.to_u64()) ?? {
+        return .None
+    }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    ws_ensure_slot_vecs(mut ws, h_slot)
+    ws.continuations[h_slot] = .QjsTimer { stream_id, cb_id }
+    ws.handle_streams[h_slot] = stream_id
+    ws.handle_ids[h_slot] = hid
+    ws.qjs_timer_handles.insert(key, hid)
+    ws.timers.set(WS_STREAM_WALL_SLOTS + h_slot, .Some(wake_at_ns))
+    .Some(hid)
+}
+
+pub fn ws_cancel_qjs_timer(mut ws: WorkerScheduler, stream_id: u32, cb_id: u32) -> bool {
+    if cb_id == 0 { return false }
+    let key = ws_pair_key(stream_id, cb_id)
+    let hid = ws.qjs_timer_handles.lookup(key) ?? { return false }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .Timer).is_none() {
+        return false
+    }
+    ws_release_handle_full(mut ws, stream_id, hid)
+    true
+}
+
+pub fn ws_arm_aot_timer(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    slot_idx: u32,
+    op_id: u32,
+    wake_at_ns: u64,
+    frame_ptr: u64,
+    resume_fn: u64,
+    tag: u32,
+    lo: u64,
+    hi: u64,
+) -> Option<u32> {
+    if stream_id == 0 || op_id == 0 || resume_fn == 0 { return .None }
+    let key = ws_pair_key(stream_id, op_id)
+    if ws.aot_op_handles.lookup(key) is .Some(old_hid) {
+        ws_release_handle_full(mut ws, stream_id, old_hid)
+    }
+    let hid = jam_web.web_handles_alloc(mut ws.handles, stream_id, .Timer, op_id.to_u64()) ?? {
+        return .None
+    }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    ws_ensure_slot_vecs(mut ws, h_slot)
+    ws.continuations[h_slot] = .AotTimer {
+        stream_id,
+        slot_idx,
+        op_id,
+        frame_ptr,
+        resume_fn,
+        tag,
+        lo,
+        hi,
+    }
+    ws.handle_streams[h_slot] = stream_id
+    ws.handle_ids[h_slot] = hid
+    ws.aot_op_handles.insert(key, hid)
+    ws.timers.set(WS_STREAM_WALL_SLOTS + h_slot, .Some(wake_at_ns))
+    .Some(hid)
+}
+
+pub fn ws_cancel_aot_op(mut ws: WorkerScheduler, stream_id: u32, op_id: u32) -> bool {
+    if stream_id == 0 || op_id == 0 { return false }
+    let key = ws_pair_key(stream_id, op_id)
+    let hid = ws.aot_op_handles.lookup(key) ?? { return false }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .Timer).is_none() {
+        return false
+    }
+    ws_release_handle_full(mut ws, stream_id, hid)
+    true
+}
+
+pub fn ws_register_qjs_fetch(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    fetch_slot: u32,
+    gen: u32,
+) -> Option<u32> {
+    if stream_id == 0 || gen == 0 { return .None }
+    let key = ws_pair_key(fetch_slot, gen)
+    if ws.qjs_fetch_handles.lookup(key) is .Some(old_hid) {
+        let old_slot = jam_web.web_handle_slot_index(old_hid)
+        let old_sid = if old_slot < ws.handle_streams.len() { ws.handle_streams[old_slot] } else { stream_id }
+        ws_release_handle_full(mut ws, old_sid, old_hid)
+    }
+    let hid = jam_web.web_handles_alloc(mut ws.handles, stream_id, .Fetch, key) ?? {
+        return .None
+    }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    ws_ensure_slot_vecs(mut ws, h_slot)
+    ws.continuations[h_slot] = .QjsFetch { stream_id, fetch_slot, gen, settled: false }
+    ws.handle_streams[h_slot] = stream_id
+    ws.handle_ids[h_slot] = hid
+    ws.qjs_fetch_handles.insert(key, hid)
+    .Some(hid)
+}
+
+pub fn ws_mark_qjs_fetch_settled(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    fetch_slot: u32,
+    gen: u32,
+) -> bool {
+    if stream_id == 0 || gen == 0 { return false }
+    let key = ws_pair_key(fetch_slot, gen)
+    let hid = ws.qjs_fetch_handles.lookup(key) ?? { return false }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .Fetch).is_none() {
+        return false
+    }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    if h_slot >= ws.continuations.len() { return false }
+    match ws.continuations[h_slot] {
+        .QjsFetch { stream_id: fsid, fetch_slot: fs, gen: fg, settled } => {
+            if settled || fsid != stream_id || fs != fetch_slot || fg != gen {
+                return false
+            }
+            ws.continuations[h_slot] = .QjsFetch { stream_id: fsid, fetch_slot: fs, gen: fg, settled: true }
+        },
+        _ => { return false },
+    }
+    ws.ready_fetches.push(ReadyFetch { stream_id, fetch_slot, gen, handle_id: hid })
+    true
+}
+
+pub fn ws_mark_qjs_fetch_settled_any_stream(
+    mut ws: WorkerScheduler,
+    fetch_slot: u32,
+    gen: u32,
+) -> bool {
+    if gen == 0 { return false }
+    let key = ws_pair_key(fetch_slot, gen)
+    let hid = ws.qjs_fetch_handles.lookup(key) ?? { return false }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    if h_slot >= ws.handle_streams.len() { return false }
+    let sid = ws.handle_streams[h_slot]
+    ws_mark_qjs_fetch_settled(mut ws, sid, fetch_slot, gen)
+}
+
+priv fn ws_ready_fetch_is_live(ws: WorkerScheduler, rf: ReadyFetch) -> bool {
+    let key = ws_pair_key(rf.fetch_slot, rf.gen)
+    match ws.qjs_fetch_handles.lookup(key) {
+        .Some(hid) => {
+            hid == rf.handle_id && jam_web.web_handles_get(ws.handles, rf.stream_id, hid, .Fetch).is_some()
+        },
+        .None => false,
+    }
+}
+
+pub fn ws_has_ready_fetches(ws: WorkerScheduler) -> bool {
+    for i in ws.ready_fetch_head..ws.ready_fetches.len() {
+        if ws_ready_fetch_is_live(ws, ws.ready_fetches[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ws_pop_ready_fetch(mut ws: WorkerScheduler) -> Option<ReadyFetch> {
+    while ws.ready_fetch_head < ws.ready_fetches.len() {
+        let rf = ws.ready_fetches[ws.ready_fetch_head]
+        ws.ready_fetch_head += 1
+        if ws.ready_fetch_head == ws.ready_fetches.len() {
+            ws.ready_fetches.clear()
+            ws.ready_fetch_head = 0
+        }
+        if ws_ready_fetch_is_live(ws, rf) {
+            ws_release_handle_full(mut ws, rf.stream_id, rf.handle_id)
+            return .Some(rf)
+        }
+    }
+    .None
+}
+
+pub fn ws_next_deadline_ns(ws: WorkerScheduler) -> Option<u64> {
+    ws.timers.next()
+}
+
+pub fn ws_pop_due(mut ws: WorkerScheduler, now_ns: u64) -> Option<DueEvent> {
+    while ws.timers.pop_due(now_ns) is .Some(t_slot) {
+        if t_slot < WS_STREAM_WALL_SLOTS {
+            return .Some(.StreamWallDeadline { slot_idx: t_slot })
+        }
+        let h_slot = t_slot - WS_STREAM_WALL_SLOTS
+        if h_slot >= ws.continuations.len() {
+            continue
+        }
+        let cont = ws.continuations[h_slot]
+        let sid = ws.handle_streams[h_slot]
+        let hid = ws.handle_ids[h_slot]
+        ws.continuations[h_slot] = .None
+        ws.handle_streams[h_slot] = 0
+        ws.handle_ids[h_slot] = 0
+        if hid != 0 {
+            let _ = jam_web.web_handles_release(mut ws.handles, sid, hid)
+        }
+        match cont {
+            .QjsTimer { stream_id, cb_id } => {
+                let _ = ws.qjs_timer_handles.remove(ws_pair_key(stream_id, cb_id))
+                return .Some(.QjsTimer { stream_id, cb_id })
+            },
+            .AotTimer { stream_id, slot_idx, op_id, frame_ptr, resume_fn, tag, lo, hi } => {
+                let _ = ws.aot_op_handles.remove(ws_pair_key(stream_id, op_id))
+                return .Some(.AotTimer {
+                    stream_id,
+                    slot_idx,
+                    op_id,
+                    frame_ptr,
+                    resume_fn,
+                    tag,
+                    lo,
+                    hi,
+                })
+            },
+            .QjsFetch { fetch_slot, gen, .. } => {
+                let _ = ws.qjs_fetch_handles.remove(ws_pair_key(fetch_slot, gen))
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn ws_cancel_stream(mut ws: WorkerScheduler, slot_idx: u64, stream_id: u32) {
+    if slot_idx < WS_STREAM_WALL_SLOTS {
+        ws.timers.set(slot_idx, .None)
+    }
+    // Never wipe top-level module-init timers (stream_id == 0) when a request stream closes.
+    if stream_id == 0 {
+        return
+    }
+    if ws.active_microtask_stream_id == stream_id {
+        ws.active_microtask_stream_id = 0
+    }
+    let ids = jam_web.web_handles_ids_for_stream(ws.handles, stream_id)
+    for hid in ids {
+        ws_release_handle_full(mut ws, stream_id, hid)
+    }
+    // Compact ready_fetches when idle so stale entries never accumulate.
+    if ws.ready_fetch_head == ws.ready_fetches.len() {
+        ws.ready_fetches.clear()
+        ws.ready_fetch_head = 0
+    }
+}
+
+pub fn ws_stream_has_pending_ops(ws: WorkerScheduler, stream_id: u32) -> bool {
+    if stream_id == 0 { return false }
+    jam_web.web_handles_count_for_stream(ws.handles, stream_id) > 0
+}
+
+pub fn ws_apply_raw_event(mut ws: WorkerScheduler, ev: RawSchedEvent, slot_idx_opt: Option<u32>) -> bool {
+    if ev.kind == 0 {
+        return true
+    } else if ev.kind == SCHED_EV_ARM_QJS_TIMER {
+        return ws_arm_qjs_timer(mut ws, ev.stream_id, ev.op_id, ev.wake_at_ns).is_some()
+    } else if ev.kind == SCHED_EV_CANCEL_QJS_TIMER {
+        let _ = ws_cancel_qjs_timer(mut ws, ev.stream_id, ev.op_id)
+        return true
+    } else if ev.kind == SCHED_EV_REG_QJS_FETCH {
+        return ws_register_qjs_fetch(mut ws, ev.stream_id, ev.op_id, ev.aux).is_some()
+    } else if ev.kind == SCHED_EV_SETTLE_QJS_FETCH {
+        let _ = ws_mark_qjs_fetch_settled(mut ws, ev.stream_id, ev.op_id, ev.aux)
+        return true
+    } else if ev.kind == SCHED_EV_ARM_AOT_TIMER {
+        if slot_idx_opt is .Some(sidx) {
+            return ws_arm_aot_timer(
+                mut ws,
+                ev.stream_id,
+                sidx,
+                ev.op_id,
+                ev.wake_at_ns,
+                ev.p1,
+                ev.p2,
+                ev.aux,
+                ev.lo,
+                ev.hi,
+            ).is_some()
+        }
+        return false
+    } else if ev.kind == SCHED_EV_CANCEL_AOT_OP {
+        let _ = ws_cancel_aot_op(mut ws, ev.stream_id, ev.op_id)
+        return true
+    }
+    true
+}
+
+pub fn ws_invariants_hold(ws: WorkerScheduler) -> bool {
+    if !jam_web.web_handles_invariants_hold(ws.handles) { return false }
+    if ws.continuations.len() < ws.handles.slots.len() { return false }
+    if ws.continuations.len() != ws.handle_streams.len() { return false }
+    if ws.continuations.len() != ws.handle_ids.len() { return false }
+    if ws.ready_fetch_head > ws.ready_fetches.len() { return false }
+    let map_total = ws.qjs_timer_handles.len() + ws.aot_op_handles.len() + ws.qjs_fetch_handles.len()
+    if map_total != ws.handles.active_count { return false }
+    for i in 0..ws.continuations.len() {
+        match ws.continuations[i] {
+            .None => {
+                if ws.handle_streams[i] != 0 || ws.handle_ids[i] != 0 { return false }
+                if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_some() { return false }
+            },
+            .QjsTimer { stream_id, cb_id } => {
+                let hid = ws.handle_ids[i]
+                if ws.handle_streams[i] != stream_id { return false }
+                if jam_web.web_handles_get(ws.handles, stream_id, hid, .Timer).is_none() { return false }
+                if ws.qjs_timer_handles.lookup(ws_pair_key(stream_id, cb_id)) != .Some(hid) { return false }
+                if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_none() { return false }
+            },
+            .AotTimer { stream_id, op_id, .. } => {
+                let hid = ws.handle_ids[i]
+                if ws.handle_streams[i] != stream_id { return false }
+                if jam_web.web_handles_get(ws.handles, stream_id, hid, .Timer).is_none() { return false }
+                if ws.aot_op_handles.lookup(ws_pair_key(stream_id, op_id)) != .Some(hid) { return false }
+                if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_none() { return false }
+            },
+            .QjsFetch { stream_id, fetch_slot, gen, .. } => {
+                let hid = ws.handle_ids[i]
+                if ws.handle_streams[i] != stream_id { return false }
+                if jam_web.web_handles_get(ws.handles, stream_id, hid, .Fetch).is_none() { return false }
+                if ws.qjs_fetch_handles.lookup(ws_pair_key(fetch_slot, gen)) != .Some(hid) { return false }
+                if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_some() { return false }
+            },
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Pure Finite State Machine for `pkg/verify` Exhaustive Model Checking
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkerSchedulerSm {
+    pub s1_wall_due: u8      // 0 = none, 2 = t2, 3 = t3
+    pub s1_qjs_timer_due: u8 // 0 = none, 1 = t1, 2 = t2
+    pub s1_aot_timer_due: u8 // 0 = none, 1 = t1, 3 = t3
+    pub s1_fetch_state: u8   // 0 = none, 1 = pending(gen=1), 2 = settled(gen=1)
+    pub s2_qjs_timer_due: u8 // 0 = none, 1 = t1, 2 = t2
+    pub s2_fetch_state: u8   // 0 = none, 1 = pending(gen=1), 2 = settled(gen=1)
+    pub microtask_pending: bool
+    pub s1_closed: bool
+    pub s2_closed: bool
+    pub mt_done: bool
+    pub s1_last_due: u8      // 0 = none, 1 = qjs, 2 = aot, 3 = wall
+}
+
+pub fn ws_sm_new() -> WorkerSchedulerSm {
+    WorkerSchedulerSm {
+        s1_wall_due: 0,
+        s1_qjs_timer_due: 0,
+        s1_aot_timer_due: 0,
+        s1_fetch_state: 0,
+        s2_qjs_timer_due: 0,
+        s2_fetch_state: 0,
+        microtask_pending: false,
+        s1_closed: false,
+        s2_closed: false,
+        mt_done: false,
+        s1_last_due: 0,
+    }
+}
+
+pub fn ws_sm_is_idle(s: WorkerSchedulerSm) -> bool {
+    s.s1_wall_due == 0
+        && s.s1_qjs_timer_due == 0
+        && s.s1_aot_timer_due == 0
+        && s.s1_fetch_state == 0
+        && s.s2_qjs_timer_due == 0
+        && s.s2_fetch_state == 0
+        && !s.microtask_pending
+}
+
+pub fn ws_sm_invariants_hold(s: WorkerSchedulerSm) -> bool {
+    if s.s1_wall_due != 0 && s.s1_wall_due != 2 && s.s1_wall_due != 3 { return false }
+    if s.s1_qjs_timer_due > 2 || s.s2_qjs_timer_due > 2 { return false }
+    if s.s1_aot_timer_due != 0 && s.s1_aot_timer_due != 1 && s.s1_aot_timer_due != 3 { return false }
+    if s.s1_fetch_state > 2 || s.s2_fetch_state > 2 { return false }
+    if s.s1_last_due > 3 { return false }
+    true
+}
+
+pub fn ws_sm_min_due(s: WorkerSchedulerSm) -> u8 {
+    let best: u8 = 255
+    if s.s1_wall_due != 0 && s.s1_wall_due < best { best = s.s1_wall_due }
+    if s.s1_qjs_timer_due != 0 && s.s1_qjs_timer_due < best { best = s.s1_qjs_timer_due }
+    if s.s1_aot_timer_due != 0 && s.s1_aot_timer_due < best { best = s.s1_aot_timer_due }
+    if s.s2_qjs_timer_due != 0 && s.s2_qjs_timer_due < best { best = s.s2_qjs_timer_due }
+    if best == 255 { 0 } else { best }
+}
+
+pub fn ws_sm_pop_earliest(mut s: WorkerSchedulerSm) -> bool {
+    let target = ws_sm_min_due(s)
+    if target == 0 { return false }
+    if s.s1_wall_due == target {
+        s.s1_wall_due = 0
+        s.s1_last_due = 3
+        return true
+    }
+    if s.s1_qjs_timer_due == target {
+        s.s1_qjs_timer_due = 0
+        s.s1_last_due = 1
+        return true
+    }
+    if s.s1_aot_timer_due == target {
+        s.s1_aot_timer_due = 0
+        s.s1_last_due = 2
+        return true
+    }
+    if s.s2_qjs_timer_due == target {
+        s.s2_qjs_timer_due = 0
+        return true
+    }
+    false
+}

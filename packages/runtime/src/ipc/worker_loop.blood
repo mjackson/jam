@@ -263,12 +263,13 @@ priv struct WorkerLoopState {
     default_cpu_timeout_ms: u32
     default_window_bytes: u32
     max_response_bytes: u32
-    last_js_stream_id: u32
     orphan_job_turns: u32
+    orphan_timer_timeouts: u32
     poisoned_microtasks: bool
     ipc_tx_overflow: bool
     is_first_req: bool
     total_req_body_bytes: u64
+    sched: WorkerScheduler
     slots: Vec<WorkerSlot>
     rx: IpcByteQueue
     tx: IpcByteQueue
@@ -313,8 +314,70 @@ priv fn wl_send_reset(mut wl: WorkerLoopState, stream_id: u32, err_code: u32) {
     let _ = wl_queue_frame(mut wl, stream_id, OP_STREAM_RESET, 0, payload)
 }
 
+priv fn wl_drain_sched_events(mut wl: WorkerLoopState) needs { JamRuntimeApi } {
+    let batch: Vec<RawSchedEvent> = Vec.with_capacity(64)
+    for _ in 0..64 { batch.push(raw_sched_event_zero()) }
+    let drained_any = true
+    while drained_any {
+        let n = JamRuntimeApi.worker_drain_sched_events(wl.rt, mut batch)
+        if n == 0 {
+            drained_any = false
+            break
+        }
+        for i in 0..n {
+            let ev = batch[i]
+            let sidx_opt: Option<u32> = if ev.kind == SCHED_EV_ARM_AOT_TIMER || ev.kind == SCHED_EV_ARM_QJS_TIMER {
+                if ev.stream_id == 0 {
+                    .None
+                } else {
+                    match wl_find_slot(wl, ev.stream_id) {
+                        .Some(idx) => {
+                            if wl.slots[idx].sm.phase != .SendingBody {
+                                .Some(idx.to_u32())
+                            } else {
+                                .None
+                            }
+                        },
+                        .None => .None,
+                    }
+                }
+            } else {
+                .None
+            }
+            if ev.kind == SCHED_EV_ARM_QJS_TIMER && ev.stream_id != 0 && sidx_opt.is_none() {
+                continue
+            }
+            let ok = ws_apply_raw_event(mut wl.sched, ev, sidx_opt)
+            if !ok && ev.stream_id != 0 {
+                if wl_find_slot(wl, ev.stream_id) is .Some(idx) {
+                    if wl.slots[idx].sm.phase != .SendingBody && wl.slots[idx].sm.phase != .Unused {
+                        JamRuntimeApi.worker_slot_force_timeout(wl.rt, idx.to_u32(), ev.stream_id)
+                        wl_begin_response(mut wl, idx)
+                    }
+                }
+            }
+        }
+        if n < 64 {
+            drained_any = false
+        }
+    }
+    // Always drain the non-droppable 64-bit settled fetch mask alongside the outbox.
+    if wl.has_qjs {
+        let gens: [u32; 64] = [0u32; 64]
+        let mask = JamRuntimeApi.worker_qjs_take_settled_fetches(wl.rt, mut gens)
+        if mask != 0 {
+            for fslot in 0..64u64 {
+                if (mask & (1u64 << fslot)) != 0 {
+                    let _ = ws_mark_qjs_fetch_settled_any_stream(mut wl.sched, fslot.to_u32(), gens[fslot])
+                }
+            }
+        }
+    }
+}
+
 priv fn wl_finish_slot(mut wl: WorkerLoopState, idx: u64, saved_sid: u32) needs { JamRuntimeApi } {
     let sid = if saved_sid != 0 { saved_sid } else { wl.slots[idx].sm.stream_id }
+    ws_cancel_stream(mut wl.sched, idx, sid)
     JamRuntimeApi.worker_slot_finish(wl.rt, idx.to_u32(), sid)
     let blen = wl.slots[idx].req_body.len()
     if blen <= wl.total_req_body_bytes {
@@ -393,6 +456,9 @@ priv fn wl_begin_response(mut wl: WorkerLoopState, idx: u64) needs { JamRuntimeA
         wl_send_reset(mut wl, sid, 9)
         return
     }
+    // Cancel pending timers/ops for this stream before entering SendingBody or finishing.
+    ws_cancel_stream(mut wl.sched, idx, sid)
+    wl.slots[idx].wall_deadline_ns = 0
     let other_susp: i32 = if wl_any_other_suspended(wl, idx) { 1 } else { 0 }
     let out_status: [u16; 1] = [200u16]
     let out_ct: Vec<u8> = Vec.with_capacity(512)
@@ -448,7 +514,7 @@ priv fn wl_begin_response(mut wl: WorkerLoopState, idx: u64) needs { JamRuntimeA
 
 priv fn wl_start_stream_exec(mut wl: WorkerLoopState, idx: u64) needs { JamRuntimeApi } {
     let sid = wl.slots[idx].sm.stream_id
-    wl.last_js_stream_id = sid
+    wl.sched.active_microtask_stream_id = sid
     let out_cpu: [u64; 1] = [wl.slots[idx].cpu_used_ns]
     let rc = JamRuntimeApi.worker_slot_exec_sync(
         wl.rt,
@@ -460,7 +526,8 @@ priv fn wl_start_stream_exec(mut wl: WorkerLoopState, idx: u64) needs { JamRunti
         mut out_cpu,
     )
     wl.slots[idx].cpu_used_ns = out_cpu[0]
-    if rc == 1 {
+    wl_drain_sched_events(mut wl)
+    if rc == 1 && ws_stream_has_pending_ops(wl.sched, sid) {
         worker_sm_mark_suspended(mut wl.slots[idx].sm)
         return
     }
@@ -602,6 +669,12 @@ priv fn wl_handle_frame(
         } else {
             0
         }
+        let wopt: Option<u64> = if wl.slots[idx].wall_deadline_ns > 0 {
+            .Some(wl.slots[idx].wall_deadline_ns)
+        } else {
+            .None
+        }
+        ws_set_stream_wall_deadline(mut wl.sched, idx, wopt)
         return false
     }
     if hdr.opcode == OP_REQ_BODY {
@@ -655,9 +728,6 @@ priv fn wl_handle_frame(
 }
 
 priv fn wl_compute_poll_timeout_ms(wl: WorkerLoopState) -> i32 needs { JamRuntimeApi } {
-    let max_u64 = 18446744073709551615u64
-    let now = JamRuntimeApi.now_ns()
-    let earliest = max_u64
     let tx_ok = iq_len(wl.tx) < WORKER_TX_HIGH_WATER
     for i in 0..wl.slots.len() {
         let ph = wl.slots[i].sm.phase
@@ -667,23 +737,15 @@ priv fn wl_compute_poll_timeout_ms(wl: WorkerLoopState) -> i32 needs { JamRuntim
         if ph == .SendingBody && wl.slots[i].sm.send_window > 0 && tx_ok {
             return 0
         }
-        if (ph == .Suspended || ph == .RecvBody)
-            && wl.slots[i].wall_deadline_ns > 0
-            && wl.slots[i].wall_deadline_ns < earliest
-        {
-            earliest = wl.slots[i].wall_deadline_ns
-        }
     }
-    if wl.has_qjs {
-        if !wl.poisoned_microtasks && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 {
-            return 0
-        }
-        let next_t = JamRuntimeApi.worker_qjs_next_timer_ns(wl.rt)
-        if next_t < earliest {
-            earliest = next_t
-        }
+    if ws_has_ready_fetches(wl.sched) {
+        return 0
     }
-    if earliest == max_u64 { return -1 }
+    if wl.has_qjs && !wl.poisoned_microtasks && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 {
+        return 0
+    }
+    let earliest = ws_next_deadline_ns(wl.sched) ?? { return -1 }
+    let now = JamRuntimeApi.now_ns()
     if earliest <= now { return 0 }
     let delta_ms = (earliest - now + 999999) / 1000000
     if delta_ms > 60000 { 60000 } else { delta_ms.to_i32() }
@@ -711,16 +773,19 @@ priv fn worker_process_loop(
         default_cpu_timeout_ms: 0,
         default_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
         max_response_bytes: IPC_MAX_BODY_BYTES,
-        last_js_stream_id: 0,
         orphan_job_turns: 0,
+        orphan_timer_timeouts: 0,
         poisoned_microtasks: false,
         ipc_tx_overflow: false,
         is_first_req: true,
         total_req_body_bytes: 0,
+        sched: ws_new(WS_DEFAULT_MAX_HANDLES),
         slots: move slots,
         rx: iq_new(),
         tx: iq_new(),
     }
+    // Drain top-level module-init timers (stream_id == 0) scheduled during worker_rt_open.
+    wl_drain_sched_events(mut wl)
 
     let rbuf: Vec<u8> = Vec.with_capacity(65536)
     for _ in 0..65536 { rbuf.push(0) }
@@ -845,9 +910,13 @@ priv fn worker_process_loop(
             break
         }
 
-        // Step A: Start ready streams while respecting tx high-water backpressure.
+        // Step A: Start ready streams while respecting tx high-water backpressure
+        // and draining any queued microtasks on their owning stream before switching.
         for i in 0..wl.slots.len() {
             if iq_len(wl.tx) >= WORKER_TX_HIGH_WATER {
+                break
+            }
+            if wl.has_qjs && !wl.poisoned_microtasks && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 {
                 break
             }
             if wl.slots[i].sm.phase == .Ready {
@@ -855,53 +924,108 @@ priv fn worker_process_loop(
             }
         }
 
-        // Step B: Fire due QuickJS timers, pump microtasks, and poll settled fetch Promises.
-        if wl.has_qjs {
-            let now = JamRuntimeApi.now_ns()
-            let owner_sid_arr: [u32; 1] = [0]
-            let fired: u32 = 0
-            while fired < 64 && JamRuntimeApi.worker_qjs_has_due_timer(wl.rt, now, mut owner_sid_arr) != 0 {
-                let owner_opt = wl_find_slot(wl, owner_sid_arr[0])
-                let valid_idx: i32 = match owner_opt {
-                    .Some(idx) => {
-                        if wl.slots[idx].sm.phase == .SendingBody { -1 } else { idx.to_i32() }
-                    },
-                    .None => -1,
-                }
-                if valid_idx >= 0 {
-                    let uidx = valid_idx.to_u64()
-                    let sid = wl.slots[uidx].sm.stream_id
-                    wl.last_js_stream_id = sid
-                    let out_cpu: [u64; 1] = [wl.slots[uidx].cpu_used_ns]
-                    let trc = JamRuntimeApi.worker_qjs_run_due_timer(
-                        wl.rt, valid_idx, now,
-                        wl.slots[uidx].cpu_budget_ms,
-                        wl.slots[uidx].cpu_used_ns,
-                        wl.slots[uidx].wall_deadline_ns,
-                        wl.default_cpu_timeout_ms,
-                        mut out_cpu,
-                    )
-                    wl.slots[uidx].cpu_used_ns = out_cpu[0]
-                    if trc == 1 {
-                        JamRuntimeApi.worker_slot_force_timeout(wl.rt, uidx.to_u32(), sid)
-                        wl_begin_response(mut wl, uidx)
-                    } else if trc == 2 {
-                        wl_begin_response(mut wl, uidx)
-                    }
-                } else {
-                    let out_cpu: [u64; 1] = [0]
-                    let _ = JamRuntimeApi.worker_qjs_run_due_timer(
-                        wl.rt, -1, now, 0, 0, 0, wl.default_cpu_timeout_ms, mut out_cpu,
-                    )
-                }
-                fired += 1
-                now = JamRuntimeApi.now_ns()
+        // Step B: Unified Blood scheduler — fire due timers/deadlines (TimerHeap),
+        // drain QuickJS microtask turn checkpoints, and finalize push-settled fetches.
+        let now = JamRuntimeApi.now_ns()
+        let fired: u32 = 0
+        while fired < 64 {
+            if wl.has_qjs && !wl.poisoned_microtasks && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 {
+                break
             }
+            let due = ws_pop_due(mut wl.sched, now) ?? { break }
+            match due {
+                .StreamWallDeadline { slot_idx } => {
+                    if slot_idx < wl.slots.len() {
+                        let ph = wl.slots[slot_idx].sm.phase
+                        if (ph == .Suspended || ph == .RecvBody) && wl.slots[slot_idx].wall_deadline_ns > 0 {
+                            let sid = wl.slots[slot_idx].sm.stream_id
+                            JamRuntimeApi.worker_slot_force_timeout(wl.rt, slot_idx.to_u32(), sid)
+                            wl_begin_response(mut wl, slot_idx)
+                        }
+                    }
+                },
+                .QjsTimer { stream_id, cb_id } => {
+                    if wl.has_qjs && !wl.poisoned_microtasks {
+                        let valid_idx: i32 = match wl_find_slot(wl, stream_id) {
+                            .Some(idx) => {
+                                if wl.slots[idx].sm.phase == .SendingBody { -1 } else { idx.to_i32() }
+                            },
+                            .None => -1,
+                        }
+                        if valid_idx >= 0 {
+                            let uidx = valid_idx.to_u64()
+                            let sid = wl.slots[uidx].sm.stream_id
+                            wl.sched.active_microtask_stream_id = sid
+                            let out_cpu: [u64; 1] = [wl.slots[uidx].cpu_used_ns]
+                            let trc = JamRuntimeApi.worker_qjs_invoke_timer(
+                                wl.rt, valid_idx, cb_id,
+                                wl.slots[uidx].cpu_budget_ms,
+                                wl.slots[uidx].cpu_used_ns,
+                                wl.slots[uidx].wall_deadline_ns,
+                                wl.default_cpu_timeout_ms,
+                                mut out_cpu,
+                            )
+                            wl.slots[uidx].cpu_used_ns = out_cpu[0]
+                            wl_drain_sched_events(mut wl)
+                            if trc == 1 {
+                                JamRuntimeApi.worker_slot_force_timeout(wl.rt, uidx.to_u32(), sid)
+                                wl_begin_response(mut wl, uidx)
+                            } else if trc == 2 {
+                                wl_begin_response(mut wl, uidx)
+                            }
+                        } else {
+                            wl.sched.active_microtask_stream_id = 0
+                            let out_cpu: [u64; 1] = [0]
+                            let trc = JamRuntimeApi.worker_qjs_invoke_timer(
+                                wl.rt, -1, cb_id, 0, 0, 0, wl.default_cpu_timeout_ms, mut out_cpu,
+                            )
+                            wl_drain_sched_events(mut wl)
+                            if trc == 4 {
+                                wl.orphan_timer_timeouts += 1
+                                if wl.orphan_timer_timeouts > 4 {
+                                    wl.poisoned_microtasks = true
+                                }
+                            } else {
+                                wl.orphan_timer_timeouts = 0
+                            }
+                        }
+                    }
+                },
+                .AotTimer { stream_id, slot_idx, frame_ptr, resume_fn, tag, lo, hi, .. } => {
+                    let uidx = slot_idx.to_u64()
+                    if uidx < wl.slots.len()
+                        && wl.slots[uidx].sm.phase == .Suspended
+                        && wl.slots[uidx].sm.stream_id == stream_id
+                    {
+                        wl.sched.active_microtask_stream_id = stream_id
+                        let out_cpu: [u64; 1] = [wl.slots[uidx].cpu_used_ns]
+                        let rrc = JamRuntimeApi.worker_slot_resume_aot(
+                            wl.rt, slot_idx, frame_ptr, resume_fn, tag, lo, hi,
+                            wl.slots[uidx].cpu_budget_ms,
+                            wl.slots[uidx].cpu_used_ns,
+                            wl.slots[uidx].wall_deadline_ns,
+                            mut out_cpu,
+                        )
+                        wl.slots[uidx].cpu_used_ns = out_cpu[0]
+                        wl_drain_sched_events(mut wl)
+                        if rrc == 2 || rrc == 3 || (rrc == 0 && !ws_stream_has_pending_ops(wl.sched, stream_id)) {
+                            wl_begin_response(mut wl, uidx)
+                        } else if rrc < 0 {
+                            JamRuntimeApi.worker_slot_force_timeout(wl.rt, slot_idx, stream_id)
+                            wl_begin_response(mut wl, uidx)
+                        }
+                    }
+                },
+            }
+            fired += 1
+            now = JamRuntimeApi.now_ns()
+        }
 
+        if wl.has_qjs {
             if !wl.poisoned_microtasks && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 {
                 // Only attribute microtasks to the stream that actually scheduled them;
                 // never misattribute leaked microtasks to an unrelated innocent suspended stream.
-                let owner_idx: i32 = match wl_find_slot(wl, wl.last_js_stream_id) {
+                let owner_idx: i32 = match wl_find_slot(wl, wl.sched.active_microtask_stream_id) {
                     .Some(idx) => if wl.slots[idx].sm.phase == .Suspended { idx.to_i32() } else { -1 },
                     .None => -1,
                 }
@@ -919,6 +1043,7 @@ priv fn worker_process_loop(
                         mut out_cpu,
                     )
                     wl.slots[uidx].cpu_used_ns = out_cpu[0]
+                    wl_drain_sched_events(mut wl)
                     if jrc == 1 {
                         JamRuntimeApi.worker_slot_force_timeout(wl.rt, uidx.to_u32(), sid)
                         wl_begin_response(mut wl, uidx)
@@ -934,6 +1059,7 @@ priv fn worker_process_loop(
                         let jrc = JamRuntimeApi.worker_qjs_pump_jobs(
                             wl.rt, -1, 0, 0, 0, wl.default_cpu_timeout_ms, mut out_cpu,
                         )
+                        wl_drain_sched_events(mut wl)
                         if jrc == 4 {
                             wl.poisoned_microtasks = true
                         }
@@ -943,27 +1069,30 @@ priv fn worker_process_loop(
                 wl.orphan_job_turns = 0
             }
 
-            for i in 0..wl.slots.len() {
-                if wl.slots[i].sm.phase == .Suspended {
-                    let sid = wl.slots[i].sm.stream_id
-                    if JamRuntimeApi.worker_qjs_poll_settled(wl.rt, i.to_u32(), sid) > 0 {
-                        wl_begin_response(mut wl, i)
+            while ws_pop_ready_fetch(mut wl.sched) is .Some(rf) {
+                if wl_find_slot(wl, rf.stream_id) is .Some(idx) {
+                    if wl.slots[idx].sm.phase == .Suspended {
+                        let out_cpu: [u64; 1] = [wl.slots[idx].cpu_used_ns]
+                        let frc = JamRuntimeApi.worker_qjs_finalize_fetch(
+                            wl.rt,
+                            idx.to_u32(),
+                            rf.fetch_slot,
+                            rf.gen,
+                            wl.slots[idx].cpu_budget_ms,
+                            wl.slots[idx].cpu_used_ns,
+                            wl.slots[idx].wall_deadline_ns,
+                            mut out_cpu,
+                        )
+                        wl.slots[idx].cpu_used_ns = out_cpu[0]
+                        wl_drain_sched_events(mut wl)
+                        if frc == 2 {
+                            JamRuntimeApi.worker_slot_force_timeout(wl.rt, idx.to_u32(), rf.stream_id)
+                            wl_begin_response(mut wl, idx)
+                        } else if frc > 0 {
+                            wl_begin_response(mut wl, idx)
+                        }
                     }
                 }
-            }
-        }
-
-        // Step C: Enforce per-stream wall-clock deadlines.
-        let now_wall = JamRuntimeApi.now_ns()
-        for i in 0..wl.slots.len() {
-            let ph = wl.slots[i].sm.phase
-            if (ph == .Suspended || ph == .RecvBody)
-                && wl.slots[i].wall_deadline_ns > 0
-                && now_wall >= wl.slots[i].wall_deadline_ns
-            {
-                let sid = wl.slots[i].sm.stream_id
-                JamRuntimeApi.worker_slot_force_timeout(wl.rt, i.to_u32(), sid)
-                wl_begin_response(mut wl, i)
             }
         }
 
