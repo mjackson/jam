@@ -93,3 +93,195 @@ test "property: WebHandleTable invariants and stream isolation under random inte
         true
     }
 }
+
+// Explore two slots through their first reuse. A token from either generation
+// can be presented by either stream, including before allocation and after
+// teardown. The existing randomized test covers longer allocation histories.
+@derive(Copy, Eq, Hash, Show)
+priv struct Lease {
+    owner: u32
+    generation: u32
+}
+
+@derive(Eq, Hash, Show)
+priv struct LeaseBook {
+    slots: Vec<Lease>
+    reply: u64 = 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LeaseAction {
+    Open { owner: u32 },
+    Close { caller: u32, token: u32 },
+    Teardown { owner: u32 },
+}
+
+@derive(Copy)
+priv struct LeaseModel {}
+
+impl verify.Named<LeaseAction> for LeaseModel {
+    fn action_name(_m: LeaseModel, a: LeaseAction) -> str { "$a" }
+}
+
+impl verify.Model<LeaseBook, LeaseAction> for LeaseModel {
+    fn init(_m: LeaseModel, mut out: Vec<LeaseBook>) {
+        out.push(LeaseBook { slots: [] })
+    }
+
+    fn actions(_m: LeaseModel, s: LeaseBook, mut out: Vec<LeaseAction>) {
+        // Keep full-table allocation attempts, but stop before a third
+        // generation would be needed in the first available slot.
+        let open = for slot in s.slots {
+            if slot.owner == 0 { break slot.generation < 2 }
+        } else { true }
+        for owner in 1u32..3u32 {
+            if open { out.push(.Open { owner }) }
+            out.push(.Teardown { owner })
+            for token in [65536u32, 65537u32, 131072u32, 131073u32] {
+                out.push(.Close { caller: owner, token })
+            }
+        }
+    }
+
+    fn step(_m: LeaseModel, s: LeaseBook, a: LeaseAction) -> Option<LeaseBook> {
+        let next = s.clone()
+        next.reply = 0
+        match a {
+            .Open { owner } => {
+                let i = for j in 0..s.slots.len() {
+                    if s.slots[j].owner == 0 { break j }
+                } else { s.slots.len() }
+                if i < 2 {
+                    if i == s.slots.len() { next.slots.push(Lease { owner: 0, generation: 0 }) }
+                    next.slots[i].owner = owner
+                    next.slots[i].generation += 1
+                    next.reply = next.slots[i].generation.to_u64() * 65536 + i
+                }
+            },
+            .Close { caller, token } => {
+                let i = (token % 65536).to_u64()
+                if i < s.slots.len() && s.slots[i].owner == caller && s.slots[i].generation == token / 65536 {
+                    next.slots[i].owner = 0
+                    next.reply = 100 + caller.to_u64()
+                }
+            },
+            .Teardown { owner } => {
+                for i in 0..s.slots.len() {
+                    if s.slots[i].owner == owner {
+                        next.slots[i].owner = 0
+                        next.reply += 1
+                    }
+                }
+            },
+        }
+        .Some(move next)
+    }
+
+    fn check(_m: LeaseModel, s: LeaseBook, mut broken: Vec<verify.FailureId>) {
+        if s.slots.len() > 2 {
+            broken.push(verify.FailureId.invariant("handle_capacity", .Custom("too many slots")))
+        }
+        for slot in s.slots {
+            if slot.generation == 0 || slot.generation > 2 || slot.owner > 2 {
+                broken.push(verify.FailureId.invariant("handle_identity", .Custom("invalid lease")))
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LeasePred { FirstFree, SecondFree }
+@derive(Copy, Eq)
+priv enum LeaseLaw { FirstTeardown, SecondTeardown }
+
+impl verify.Temporal<LeaseBook, LeaseAction, LeasePred, LeaseLaw> for LeaseModel {
+    fn holds(_m: LeaseModel, p: LeasePred, s: LeaseBook) -> bool {
+        let owner: u32 = if p == .FirstFree { 1 } else { 2 }
+        for slot in s.slots { if slot.owner == owner { return false } }
+        true
+    }
+    fn law(_m: LeaseModel, a: LeaseAction) -> Option<LeaseLaw> {
+        if a is .Teardown { owner } {
+            if owner == 1 { return .Some(.FirstTeardown) }
+            return .Some(.SecondTeardown)
+        }
+        .None
+    }
+    fn law_bit(_m: LeaseModel, law: LeaseLaw) -> u8 {
+        if law == .FirstTeardown { 0u8 } else { 1u8 }
+    }
+    fn properties(_m: LeaseModel, mut props: Vec<verify.Property<LeasePred>>, mut fair: Vec<verify.Fairness<LeaseLaw>>) {
+        props.push(.AlwaysEventually { pred: .FirstFree })
+        props.push(.AlwaysEventually { pred: .SecondFree })
+        fair.push(.Weak { law: .FirstTeardown })
+        fair.push(.Weak { law: .SecondTeardown })
+    }
+}
+
+priv struct LeaseSut {
+    table: WebHandleTable
+    reply: u64 = 0
+    ignore_generation: bool = false
+}
+
+impl verify.Sut<LeaseBook, LeaseAction> for LeaseSut {
+    fn reset(mut sut: LeaseSut) {
+        sut.table = web_handles_new(2)
+        sut.reply = 0
+    }
+
+    fn apply(mut sut: LeaseSut, a: LeaseAction) fails { verify.Refused } {
+        match a {
+            .Open { owner } => {
+                let id = web_handles_alloc(mut sut.table, owner, .Timer, 100 + owner.to_u64()) ?? 0u32
+                sut.reply = id.to_u64()
+            },
+            .Close { caller, token } => {
+                let i = web_handle_slot_index(token)
+                let id = if sut.ignore_generation && i < sut.table.slots.len() && token < 131072 {
+                    web_handle_encode(i, sut.table.slots[i].gen)
+                } else { token }
+                sut.reply = web_handles_release(mut sut.table, caller, id) ?? 0u64
+            },
+            .Teardown { owner } => {
+                sut.reply = web_handles_release_stream(mut sut.table, owner)
+            },
+        }
+    }
+
+    fn observe(sut: LeaseSut) -> LeaseBook {
+        let invalid = LeaseBook { slots: [], reply: 999 }
+        if !web_handles_invariants_hold(sut.table) { return move invalid }
+        let slots: Vec<Lease> = []
+        for i in 0..sut.table.slots.len() {
+            let slot = sut.table.slots[i]
+            if slot.active != (slot.stream_id != 0) { return move invalid }
+            slots.push(Lease { owner: slot.stream_id, generation: slot.gen.to_u32() })
+            // Check every readable identity, including stale and wrong-kind
+            // lookups, even on transitions that only touch the sibling slot.
+            for caller in 1u32..3u32 {
+                for gen in 1u32..3u32 {
+                    let id = gen * 65536 + i.to_u32()
+                    let expected: Option<u64> = if slot.active && caller == slot.stream_id && gen == slot.gen.to_u32() {
+                        .Some(100 + caller.to_u64())
+                    } else { .None }
+                    if web_handles_get(sut.table, caller, id, .Timer) != expected
+                        || web_handles_get(sut.table, caller, id, .Fetch).is_some() { return move invalid }
+                }
+            }
+        }
+        LeaseBook { slots: move slots, reply: sut.reply }
+    }
+}
+
+test "verify web handle reuse, stale releases and sibling stream teardown" {
+    let sp = verify.spec<LeaseModel, LeaseBook, LeaseAction>(LeaseModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "web-leases", deadlock: true })
+    assert g.states_len() >= 100 && g.generated_edges() >= 1000
+    sp.liveness(g, verify.LivenessOptions { name: "web-lease-reclamation" })
+    let sut = LeaseSut { table: web_handles_new(2) }
+    sp.conform(g, mut sut, verify.ConformOptions { name: "web-leases" })
+    sut.ignore_generation = true
+    let bad = sp.try_conform(g, mut sut, verify.ConformOptions { name: "ignore-generation" })
+    verify.breaks("ignore-generation", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+}

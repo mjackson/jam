@@ -946,3 +946,229 @@ test "a healthy watched pool needs no periodic wake and pressure checks resume o
         assert hs.memory.watch_fd == -1
     }
 }
+
+// Model a nine-byte upload with four bytes of initial credit. The oracle
+// accounts for bytes, independent of how the host splits them into frames.
+@derive(Copy, Eq, Hash, Show)
+priv struct UploadState {
+    sent: u64 = 0
+    credit: i64 = 4
+    released: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UploadAction { Pump, GrantOne, GrantThree, OldStream, OldWorker, Release }
+
+@derive(Copy)
+priv struct UploadModel {}
+
+impl verify.Named<UploadAction> for UploadModel {
+    fn action_name(_m: UploadModel, a: UploadAction) -> str { "$a" }
+}
+
+impl verify.Model<UploadState, UploadAction> for UploadModel {
+    fn init(_m: UploadModel, mut out: Vec<UploadState>) {
+        out.push(UploadState {})
+    }
+
+    fn actions(_m: UploadModel, s: UploadState, mut out: Vec<UploadAction>) {
+        out.push(.Pump)
+        out.push(.OldStream)
+        out.push(.OldWorker)
+        out.push(.Release)
+        // Delayed grants for the just-released stream must also be inert.
+        if s.released || (s.sent > 0 && s.sent < 9) {
+            out.push(.GrantOne)
+            out.push(.GrantThree)
+        }
+    }
+
+    fn step(_m: UploadModel, s: UploadState, a: UploadAction) -> Option<UploadState> {
+        let next = s
+        if a == .Release {
+            next.released = true
+            next.credit = 0
+        } else if !s.released && a != .OldStream && a != .OldWorker {
+            let available = s.credit + (if a == .GrantOne { 1i64 } else if a == .GrantThree { 3i64 } else { 0i64 })
+            let budget = s.sent + available.to_u64()
+            next.sent = if budget > 9 { 9 } else { budget }
+            next.credit = (budget - next.sent).to_i64()
+        }
+        .Some(next)
+    }
+
+    fn check(_m: UploadModel, s: UploadState, mut broken: Vec<verify.FailureId>) {
+        if s.sent > 9 || s.credit < 0 || (s.released && s.credit != 0)
+            || (s.sent > 0 && s.sent < 9 && s.credit != 0) {
+            broken.push(verify.FailureId.invariant("upload_credit", .Custom("invalid upload balance")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum UploadPred { Pending, Finished }
+@derive(Copy, Eq)
+priv enum UploadLaw { Pump, Credit }
+
+impl verify.Temporal<UploadState, UploadAction, UploadPred, UploadLaw> for UploadModel {
+    fn holds(_m: UploadModel, p: UploadPred, s: UploadState) -> bool {
+        let done = s.released || s.sent == 9
+        if p == .Finished { done } else { !done }
+    }
+    fn law(_m: UploadModel, a: UploadAction) -> Option<UploadLaw> {
+        match a {
+            .Pump => .Some(.Pump),
+            .GrantOne | .GrantThree => .Some(.Credit),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: UploadModel, law: UploadLaw) -> u8 {
+        if law == .Pump { 0u8 } else { 1u8 }
+    }
+    fn properties(_m: UploadModel, mut props: Vec<verify.Property<UploadPred>>, mut fair: Vec<verify.Fairness<UploadLaw>>) {
+        props.push(.LeadsTo { trigger: .Pending, response: .Finished })
+        fair.push(.Weak { law: .Pump })
+        fair.push(.Weak { law: .Credit })
+    }
+}
+
+priv struct UploadSut {
+    hs: HostServer
+    accept_stale: bool = false
+}
+
+// Decode the entire unflushed trace. Check framing, payload order and exactly
+// one terminal END even when the last byte consumed the last unit of credit.
+priv fn upload_trace(tx: IpcByteQueue, body: [u8], chunk_cap: u64) -> Option<u64> {
+    let sent: u64 = 0
+    let ended = false
+    let pos = tx.off
+    while pos < tx.data.len() {
+        if ended || tx.data.len() - pos < 12 || ipc_u32(tx.data, pos) != 0x20001
+            || ipc_u16(tx.data, pos + 6) != 0 { return .None }
+        let op = ipc_u16(tx.data, pos + 4)
+        let n = ipc_u32(tx.data, pos + 8).to_u64()
+        pos += 12
+        if op == OP_STREAM_END {
+            if n != 0 || sent != body.len() { return .None }
+            ended = true
+        } else {
+            if op != OP_REQ_BODY || n == 0 || n > chunk_cap || n > tx.data.len() - pos
+                || n > body.len() - sent { return .None }
+            for i in 0..n {
+                if tx.data[pos + i] != body[sent + i] { return .None }
+            }
+            sent += n
+            pos += n
+        }
+    }
+    if ended != (sent == body.len()) { return .None }
+    .Some(sent)
+}
+
+priv fn upload_begin(mut hs: HostServer, body: Vec<u8>, window: u32) requires window > 0 && !body.is_empty() {
+    hs.workers[0].gen = 2
+    hs.workers[0].handle.initial_window_bytes = window
+    hs.workers[0].ipc_tx = iq_new()
+    let c = client_slot_empty()
+    c.active = true
+    c.in_flight_worker = 0
+    c.in_flight_worker_gen = hs.workers[0].gen
+    c.in_flight_stream = 0x20001
+    c.req_send_window = window.to_i64()
+    c.req_body_done = false
+    c.req_body_pending = body.clone()
+    hs.clients.clear()
+    hs.clients.push(move c)
+}
+
+impl verify.Sut<UploadState, UploadAction> for UploadSut {
+    fn reset(mut sut: UploadSut) {
+        upload_begin(mut sut.hs, [1, 2, 3, 4, 5, 6, 7, 8, 9], 4)
+    }
+
+    fn apply(mut sut: UploadSut, a: UploadAction) fails { verify.Refused } {
+        if a == .Release {
+            hs_release_client_worker_slot(mut sut.hs, 0, 0)
+            return
+        }
+        if a != .Pump {
+            // Same client slot hint, but an older stream sequence or worker.
+            let sid: u32 = if a == .OldStream && !sut.accept_stale { 0x10001 } else { 0x20001 }
+            let gen: u32 = if a == .OldWorker { 1 } else { 2 }
+            let idx = hs_find_client_by_stream(sut.hs, 0, gen, sid) ?? { return }
+            sut.hs.clients[idx].req_send_window += if a == .GrantThree { 3i64 } else { 1i64 }
+        }
+        if !hs_pump_req_body(mut sut.hs, 0, 0) { fail verify.Refused {} }
+    }
+
+    fn observe(sut: UploadSut) -> UploadState {
+        let invalid = UploadState { credit: -1 }
+        let sent = upload_trace(sut.hs.workers[0].ipc_tx, [1, 2, 3, 4, 5, 6, 7, 8, 9], 2) ?? { return invalid }
+        let c = sut.hs.clients[0]
+        let released = c.in_flight_stream == 0
+        if released && (c.in_flight_worker != -1 || c.in_flight_worker_gen != 0) { return invalid }
+        if c.req_body_done != (released || sent == 9) { return invalid }
+        if c.req_body_done {
+            if !c.req_body_pending.is_empty() || c.req_body_off != 0 { return invalid }
+        } else if c.req_body_off != sent || c.req_body_pending.len() != 9 { return invalid }
+        UploadState { sent, credit: c.req_send_window, released }
+    }
+}
+
+priv fn upload_host() -> Option<HostServer> needs { JamRuntimeApi } {
+    let cfg = config_for_single_worker("")
+    let router = HostRouter { routes: [], has_default: true, default_worker_idx: 0 }
+    let no_z = ZygoteHandle { ctrl_fd: -1, pid: -1 }
+    hs_new_common(-1, false, no_z, cfg, router, [], 0)
+}
+
+test "verify host upload credit, stream release and stale window updates" {
+    let sp = verify.spec<UploadModel, UploadState, UploadAction>(UploadModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "host-upload", deadlock: true })
+    assert g.states_len() == 16 && g.generated_edges() == 88
+    sp.liveness(g, verify.LivenessOptions { name: "host-upload-progress" })
+    provide { JamRuntimeApi } {
+        let hs = upload_host() ?? { assert false; return }
+        let sut = UploadSut { hs: move hs }
+        sp.conform(g, mut sut, verify.ConformOptions { name: "host-upload" })
+        sut.accept_stale = true
+        let bad = sp.try_conform(g, mut sut, verify.ConformOptions { name: "stale-credit" })
+        sut.hs.clients.clear()
+        hs_shutdown(mut sut.hs)
+        verify.breaks("stale-credit", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+priv fn upload_trial(mut hs: HostServer, body: Vec<u8>, window: u32, mut t: std.Tape) -> bool {
+    upload_begin(mut hs, body, window)
+    let cap = if window == 1 { 1u64 } else { window.to_u64() / 2 }
+    let granted = window.to_u64()
+    loop {
+        if !hs_pump_req_body(mut hs, 0, 0) { return false }
+        let sent = upload_trace(hs.workers[0].ipc_tx, body, cap) ?? { return false }
+        let complete = granted >= body.len()
+        if sent != (if complete { body.len() } else { granted }) { return false }
+        if hs.clients[0].req_send_window != (granted - sent).to_i64() { return false }
+        if complete { return hs.clients[0].req_body_done }
+        let credit = t.uint_span(1, 32)
+        granted += credit
+        hs.clients[0].req_send_window += credit.to_i64()
+    }
+}
+
+test "property: host upload conserves bytes and credit across uneven windows" {
+    verify.property(verify.TrialOptions { name: "upload-windows", seed: 821, trials: 100 }) { mut t =>
+        let window = t.uint_span(1, 64).to_u32()
+        let n = t.uint_span(1, 256)
+        let body: Vec<u8> = []
+        for _ in 0..n { body.push(t.uint_span(0, 255).to_u8()) }
+        provide { JamRuntimeApi } {
+            let hs = upload_host() ?? { return false }
+            let ok = upload_trial(mut hs, body, window, mut t)
+            hs.clients.clear()
+            hs_shutdown(mut hs)
+            ok
+        }
+    }
+}
