@@ -123,17 +123,27 @@ make ts-transpile   # transpilation tests
 
 See [bench/README.md](bench/README.md) for the latest benchmark summary and [bench/results.json](bench/results.json) for the raw JSON results from the last run.
 
-Built-in cold-start, worker density, and multiplexed IPC throughput benchmarks (defaults: `10000` requests, `32` concurrency, `100` workers):
+All **official** benchmarks must run on a dedicated, isolated Linux server provisioned via the Hetzner `jam-bench` project (`bench/box/benchbox`) so numbers are not skewed by local desktop noise. See [`.agents/skills/run-benchmark/SKILL.md`](.agents/skills/run-benchmark/SKILL.md) for prerequisites, CPU pinning, paired HTTP A/B comparisons, and mandatory cleanup procedures.
 
 ```sh
-make bench
-make bench BENCH_ARGS="200 8 3"   # quick smoke run
+# Offline tests for the Hetzner benchbox runner and HTTP A/B aggregator
+make bench-box-test
+
+# Quick local directional checks only (not official results)
+make bench BENCH_ARGS="200 8 3"
+python3 bench/compare.py   # requires `make build bench-build` first (vs. Bun and QuickJS-NG)
 ```
 
-Head-to-head comparison against QuickJS-NG and Bun (using `bench/hello.ts`, `bench/compute.ts`, and `bench/qjs_bench.c`). Run `make build bench-build` first:
+For full isolated Linux runs on Hetzner (`ccx33`, `jam-bench` project), use `bench/box/benchbox` with an `EXIT` trap that destroys the server and verifies deletion:
 
 ```sh
-python3 bench/compare.py
+box=bench/box/benchbox
+"$box" create
+trap '"$box" destroy && "$box" list' EXIT
+"$box" sync HEAD
+"$box" build candidate
+"$box" prepare
+"$box" bench smoke candidate 10000 32 100
 ```
 
 Running `bench/compare.py` writes raw results to `bench/results.json` (pass `--output <path>` to write elsewhere or `--no-write` to skip saving).
