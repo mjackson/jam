@@ -19,7 +19,7 @@ To explain a performance gap after measuring it, use [profile-performance](../pr
   - Registered `id_ed25519` / `id_ed25519.pub` key pair in `~/.config/jam-bench` (matched as `jam-benchbox-<first-12-md5-hex>`).
   - The `jam-benchbox` firewall.
   - An available trusted x86 snapshot labeled `managed-by=jam-benchbox,role=image,arch=x86`.
-  - Preinstalled Ubuntu build tools (`clang`, `ld.lld`, `nm`, `python3`, `libssl-dev`, Node.js).
+  - Preinstalled Ubuntu build tools (`clang`, `ld.lld`, `nm`, `python3`, `libssl-dev`).
 - On build, `bench/box/build.sh` reads the pinned Blood toolchain version from each synced revision's `workspace.blood` and installs it automatically under `/home/jamrun/.blood` if not already present.
 - `benchbox` delivers the Hetzner token over SSH to a root-only file (`/root/.hcloud-token`, mode `600`) for the on-box TTL self-destruct timer. Cloud-init never contains the token. Builds and benchmarks run as the unprivileged `jamrun` user. Only sync trusted, reviewed commits.
 - This repository's sessions use label `managed-by=jam-blood-benchbox` and names `jam-blood-<hex>`, keeping them isolated from `jam-jsc` and `jam-qjs` sessions.
@@ -75,14 +75,14 @@ Use the same session and deletion trap as above. Replace the `sync`/`build`/`pre
 JAM_HTTP_RESULT=hello-compute "$box" http-ab before after \
   --workloads hello,compute --workers 1,6 --pairs 6
 study=.cache/bench/results/hello-compute
-node bench/box/http-report.mjs "$study"
+python3 bench/box/http_report.py "$study"
 (cd "$study" && shasum -a 256 -c checksums.txt)
 ```
 
 How `http-ab` works:
 
 - Compiles separate `.jam` artifacts for each binary from the synced harness (`bench/hello.ts`, `bench/compute.ts`).
-- Reserves the final physical core and its SMT siblings for the client (`Node` + `oha`) by default, and pins `jam serve` to the remaining physical cores. If overriding, set **both** `JAM_SERVER_CPUS` and `JAM_CLIENT_CPUS`; the runner rejects shared physical cores.
+- Reserves the final physical core and its SMT siblings for the client (`Python` + `oha`) by default, and pins `jam serve` to the remaining physical cores. If overriding, set **both** `JAM_SERVER_CPUS` and `JAM_CLIENT_CPUS`; the runner rejects shared physical cores.
 - Defaults are `--workloads hello,compute --pairs 6 --samples 5 --warmup-ms 1000 --duration-ms 1000` (and `--workers 1,<server-cpu-count>`). Use `--connections` to override the default `32`. Use `--requests N` instead of `--warmup-ms`/`--duration-ms` for fixed-work windows. One pair with short windows is a smoke test only.
 - Runs alternating paired blocks (`A,B` then `B,A`) with a fresh `jam serve` process on an ephemeral `127.0.0.1` port per arm. Measures time to first HTTP 200 response (`coldMs`), validates startup response bodies and SHA-256 `responseHash`, requires 100% HTTP 200 and zero `oha` errors in warmup and measured windows, and sums Linux `VmRSS` across the full process tree via `/proc/<pid>/status`.
 - `JAM_HTTP_RESULT` sets a unique study directory name (defaults to UTC timestamp). Dropped SSH reads are retried once before cleanup; recover manually with `"$box" http-pull <name>` before destroying the box.
