@@ -15,7 +15,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    (`JamHostApi`) and thin, declarative QuickJS-NG C bindings
    (`JSCFunctionListEntry` tables in `.rodata` under `packages/runtime/c/`)—no
    fine-grained FFI ping-pong trampolines or duplicate binary wire bridges.
-2. **Opaque handles:** When Milestones 2–5 introduce native per-request and
+2. **Opaque handles:** When Milestones 1–4 introduce native per-request and
    per-worker resources (timers, `AbortSignal`, streams,
    `Headers`/`Request`/`Response`, outbound `fetch`, VFS file handles,
    `node:sqlite` databases/statements), expose them via opaque generational IDs
@@ -28,30 +28,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ---
 
-## Milestone 1 — Host Event Loop (`kqueue`/`epoll`), `jam.json`, Multi-Tenant Routing & Sticky Worker Pool
-
-- [ ] **Pull-based `kqueue`/`epoll` host engine & zero-copy buffers (`packages/runtime/c/os_shim.{h,c}`, `packages/runtime/src/host/`):**
-  - Implement [DESIGN.md §9.6 Phase 1](DESIGN.md#96-phased-implementation-plan): stateless pull-based `jam_os_ev_*` (`kqueue` on macOS, `epoll` on Linux), `SO_REUSEPORT`, `TCP_NODELAY`, and generational `ConnToken` slots replacing the 64-client `poll(2)` loop.
-  - Adopt shared per-loop `rx` scratch (64 KiB) and `tx` cork (16–64 KiB) buffers (spilling to per-connection buffers only on partial read / `EAGAIN`), 1-second cached `Date:` header, and 1-second coarse idle-connection sweep timers.
-  - Multiplex listener FDs, inbound client sockets, and all active worker `ipc_fd`s on the unified `ev_fd`.
-- [ ] **JSONC `jam.json` parser, strict schema & CLI integration (`packages/runtime/src/config/`, `packages/cli/src/main.blood`):**
-  - Parse JSONC (`//` and `/* */` comments, trailing commas) with `snake_case` keys, human-readable byte sizes (`"16mb"`, `b`/`kb`/`mb`/`gb`) and durations (`"50ms"`, `"30s"`, `us`/`ms`/`s`/`m`/`h`), and fail-fast unknown-key rejection.
-  - Support both single-worker (`"main"`) and multi-worker (`"workers": { "<name>": { ... } }`) shapes (mutually exclusive). Allow `"main"` to point to `.ts`/`.js` sources (compiled automatically on demand by `jam serve` via `clang`, or prebuilt via `jam build`) or prebuilt `.jam` artifacts (which `jam serve` runs with zero external toolchain).
-  - Support top-level defaults inherited and overridable per worker: `host` (`"127.0.0.1"`), `port` (`8787`), `max_memory` (`"16mb"`, auto-deriving QuickJS heap cap, OS limit, and per-request bump arena cap `min(max_memory / 2, 8mb)`), `max_cpu` (`"50ms"`, tightening the legacy `5s` prototype default), `max_wall_time` (`"15s"`), `max_response` (`"4mb"`), `max_workers` (`64`), `max_workers_per_tenant` (`8`, `0` = elastic up to `max_workers`), `max_concurrent_requests` (`16`, capped at `64`), `idle_timeout` (`"30s"`, `0` = disable age eviction), `max_connections`, and `env` (plain string map merged over top-level `env`, with `TENANT_ID` defaulting to the worker key name; runtime JS `fetch(request, env, ctx)` / `process.env` exposure wired in Milestone 4). Reject unimplemented security/networking fields (`outbound`, `fs_mounts`, `trusted_proxies`, `ca_certs`) until enforced in Milestones 4–5.
-  - Update `jam serve` to auto-discover `./jam.json` with zero args, accept `jam serve <path/to/jam.json>` or `jam serve <worker.jam>`, and allow CLI flags (`--host`, `--port`, `--max-workers`, `--max-workers-per-tenant`, `--max-concurrent-requests`, `--max-memory`, `--max-cpu`, `--max-wall-time`, `--idle-timeout`, `--max-connections`) to override `jam.json`.
-- [ ] **Multi-tenant `Host` & path-prefix router (`packages/runtime/src/host/`):**
-  - Route incoming HTTP requests by per-worker `domains` (exact hostname, `*.example.com` suffix wildcard, `*`) and/or `path_prefix` with exact-host / longest-prefix precedence and an optional `default` fallback worker.
-  - Preserve the original request path by default with an optional `strip_prefix: true` flag per worker.
-- [ ] **Sticky per-tenant worker pool & enforced runtime limits (`packages/runtime/src/host/`, `packages/runtime/src/ipc/zygote.blood`, `packages/runtime/c/os_shim.c`):**
-  - Scale-to-zero zygote spawning with O(1) sticky per-tenant warm worker buckets (never shared across tenants): reuse a warm worker up to `max_concurrent_requests` before scaling out to a new process up to `max_workers_per_tenant`.
-  - Fair eviction when `max_workers` is reached: protect each tenant's single warm worker by evicting duplicate idle workers from multi-worker tenants before global LRU eviction, never allowing a tenant with live workers to evict sibling tenants; reap idle workers after `idle_timeout` and recover cleanly from worker crashes.
-  - Enforce configured `host` bind address, `OP_SET_LIMITS` (`qjs_mem_limit_kb`, derived `arena_max_kb`), per-request `max_cpu`/`max_wall_time`, and `max_response` limits end-to-end.
-
-**Acceptance:** Unit and `pkg/verify` state-machine tests verify generational `ConnToken` slots, the `kqueue`/`epoll` host loop, JSONC/schema validation (including unknown-key rejection), `Host`/path-prefix routing precedence, sticky per-tenant pooling, concurrency-driven scale-out, and duplicate-first LRU eviction; end-to-end `jam serve jam.json` tests verify multi-tenant routing, `.ts`/`.js` & `.jam` loading, CLI flag overrides, idle reaping, and enforced `max_memory`/`max_cpu`/`max_wall_time` limits; clean under `make test` and `make test-san`.
-
----
-
-## Milestone 2 — Events, Abort, Timers, `console`, `structuredClone`, WebCrypto OKP & Core Node Shims
+## Milestone 1 — Events, Abort, Timers, `console`, `structuredClone`, WebCrypto OKP & Core Node Shims
 
 - [ ] `EventTarget`/`Event`, `AbortController`/`AbortSignal` (`abort`,
   `timeout`, `any`), `setInterval`/`clearInterval`, `queueMicrotask`,
@@ -73,8 +50,8 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
   `packages/web`, `packages/runtime/c/crypto_shim.c`, and `web_crypto_qjs.c`.
 - [ ] **Core Node shims (`node:events`, `node:util`):** provide `EventEmitter`
   (`node:events`) and `promisify`/`TextEncoder`/`TextDecoder`/`inspect`
-  (`node:util`) alongside existing `Buffer` (`process.env` wires in Milestone 4;
-  `node:sqlite` ships in Milestone 5).
+  (`node:util`) alongside existing `Buffer` (`process.env` wires in Milestone 3;
+  `node:sqlite` ships in Milestone 4).
 
 **Acceptance:** Passes WPT `dom/events/`, `dom/abort/`,
 `html/webappapis/timers/`, `html/webappapis/microtask-queuing/`,
@@ -86,7 +63,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ---
 
-## Milestone 3 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
+## Milestone 2 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
 
 - [ ] **Zero-copy span HTTP/1.1 & streaming chunked bodies (`packages/runtime/src/host/`):**
   - Implement [DESIGN.md §9.6 Phase 2](DESIGN.md#96-phased-implementation-plan):
@@ -109,7 +86,7 @@ tests.
 
 ---
 
-## Milestone 4 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
+## Milestone 3 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
@@ -119,7 +96,7 @@ tests.
   [DESIGN.md §9.6 Phase 3](DESIGN.md#96-phased-implementation-plan):
   - Add OpenSSL 3 `libssl` linkage in `packages/runtime/package.blood` and
     stateless non-blocking `packages/runtime/c/tls_shim.{h,c}`, running outbound
-    `fetch()` directly on Milestone 1's unified `kqueue`/`epoll` loop.
+    `fetch()` directly on the unified `kqueue`/`epoll` loop.
   - TLS termination, connection pooling, DNS resolution with IP pinning
     (anti-DNS-rebinding), `jam.json` `outbound` allow/deny policies and
     `ca_certs`, and strict SSRF blocking (loopback, RFC1918, IPv6
@@ -127,7 +104,7 @@ tests.
     unsafe 30x redirects).
 - [ ] `ctx.waitUntil()` bounded post-response promise draining (before Tier-2
   arena reset) and tenant `env` wiring into `fetch(request, env, ctx)` and
-  `process.env` (using Milestone 1's `jam.json` `env` map, with `TENANT_ID`
+  `process.env` (using the `jam.json` `env` map, with `TENANT_ID`
   defaulting to the worker key name).
 
 **Acceptance:** Passes WPT `fetch/api/{headers,request,response,basic,redirect,abort}/`
@@ -139,7 +116,7 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
 
 ---
 
-## Milestone 5 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
+## Milestone 4 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
 
 - [ ] **Per-worker Virtual File System (VFS) & `node:sqlite` (`packages/runtime/src/host/`, `packages/runtime/src/ipc/`, `packages/runtime/c/`):**
   - Implement a per-worker Virtual File System (VFS) with an in-worker in-memory
@@ -161,7 +138,7 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
     radix `HttpRouter` for host/path/tenant routing.
   - Harden behind standard edge proxies (Envoy/Caddy/Pingora) with
     `trusted_proxies`, health checks, and graceful request draining.
-  - Build on Milestone 1's sticky pool supervisor with crash-loop backoff,
+  - Build on the sticky pool supervisor with crash-loop backoff,
     zero-downtime artifact swaps, and `SIGHUP` reload.
   - Deploy and gate CI on real-world WinterCG apps (**Hono**, **Zod**,
     **`jose`** including `EdDSA`, **React SSR**, and a **`node:sqlite`/VFS
@@ -186,7 +163,7 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 
 ---
 
-## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 5 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -216,7 +193,7 @@ zero leaks.
 
 ---
 
-## Milestone 7 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 6 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out

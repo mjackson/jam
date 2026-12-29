@@ -148,16 +148,17 @@ function getEphemeralPort() {
   })
 }
 
-function httpGet(port, path) {
+function httpGet(port, path, headers = {}) {
   return new Promise((resolveResp, reject) => {
     const req = http.get(
-      { host: '127.0.0.1', port, path, timeout: 1000 },
+      { host: '127.0.0.1', port, path, headers, timeout: 1000 },
       (res) => {
         const chunks = []
         res.on('data', (chunk) => chunks.push(chunk))
         res.on('end', () => {
           resolveResp({
             status: res.statusCode ?? 0,
+            headers: res.headers,
             body: Buffer.concat(chunks).toString('utf8'),
           })
         })
@@ -320,11 +321,65 @@ async function smoke() {
     const smokeResp = await httpGet(port, '/smoke')
     assert.equal(smokeResp.status, 200)
     assert.ok(smokeResp.body.includes('/smoke'), `unexpected body: ${smokeResp.body}`)
+    assert.ok(smokeResp.headers.date, 'expected RFC 7231 Date header on response')
   } finally {
     await stopChild(server)
   }
 
-  console.log('Relocated jam binary passed version, help, PATH lookup, build, and serve smoke tests.')
+  // Multi-tenant jam.json smoke test with zero clang in PATH (precompiled .jam).
+  const cfgPort = await getEphemeralPort()
+  writeFileSync(
+    join(cwd, 'jam.json'),
+    [
+      '{',
+      '  // Multi-tenant JSONC smoke config',
+      `  "port": ${cfgPort},`,
+      '  "max_cpu": "100ms",',
+      '  "workers": {',
+      '    "api": {',
+      '      "main": "worker.jam",',
+      '      "routes": [{ "host": "api.local", "path_prefix": "/v1", "strip_prefix": true }],',
+      '    },',
+      '  },',
+      '}',
+      '',
+    ].join('\n'),
+  )
+  const cfgServer = spawn('jam', ['serve'], {
+    cwd,
+    env: { ...baseEnv, PATH: binDir },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  let cfgStderr = ''
+  cfgServer.stderr.on('data', (chunk) => {
+    cfgStderr += chunk.toString('utf8')
+  })
+  try {
+    const deadline = Date.now() + 8000
+    let routed = null
+    while (Date.now() < deadline) {
+      if (cfgServer.exitCode !== null) {
+        throw new Error(`relocated jam serve (jam.json) exited early (${cfgServer.exitCode}): ${cfgStderr}`)
+      }
+      try {
+        routed = await httpGet(cfgPort, '/v1/health', { Host: 'api.local' })
+        break
+      } catch {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+    }
+    assert.ok(routed, `relocated jam serve (jam.json) did not respond in time: ${cfgStderr}`)
+    assert.equal(routed.status, 200)
+    assert.equal(routed.body, 'ok')
+    assert.ok(routed.headers.date, 'expected Date header from jam.json server')
+
+    const miss = await httpGet(cfgPort, '/', { Host: 'unknown.local' })
+    assert.equal(miss.status, 404)
+  } finally {
+    await stopChild(cfgServer)
+  }
+
+  console.log('Relocated jam binary passed version, help, PATH lookup, build, single-worker, and jam.json serve smoke tests.')
 }
 
 async function main() {

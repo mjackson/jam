@@ -1,0 +1,253 @@
+namespace jam_runtime
+
+// Pure-Blood sticky per-tenant WorkerPoolSm state machine (formally verified via `pkg/verify`).
+// Guarantees:
+// 1. Workers are strictly sticky to a single tenant (never reused across tenants).
+// 2. Scale-to-zero: tenants start with 0 workers and spawn on first request.
+// 3. Warm reuse up to `max_concurrent_requests` before scaling out up to `max_workers_per_tenant` (0 = elastic).
+// 4. Fair eviction at `max_workers`: duplicate idle workers from multi-worker tenants are evicted LRU-first;
+//    a tenant that already has >= 1 live worker NEVER evicts another tenant's sole remaining warm worker.
+// 5. Idle reaping after `idle_timeout_ns` (0 = disabled).
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PoolTenantPolicy {
+    pub max_workers_per_tenant: u32
+    pub max_concurrent_requests: u32
+    pub idle_timeout_ns: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PoolSlotSm {
+    pub alive: bool
+    pub tenant_idx: u32
+    pub in_flight: u32
+    pub last_used_ns: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct WorkerPoolSm {
+    pub max_workers: u32
+    pub tenants: Vec<PoolTenantPolicy>
+    pub tenant_live: Vec<u32>
+    pub slots: Vec<PoolSlotSm>
+    pub total_live: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AcquireDecision {
+    Reuse { slot: u32 },
+    Spawn { slot: u32, evict_slot: i32 }, // evict_slot == -1 means free slot
+    RejectBusy,
+}
+
+pub fn pool_sm_new(max_workers: u32, tenants: Vec<PoolTenantPolicy>) -> WorkerPoolSm {
+    let slots: Vec<PoolSlotSm> = Vec.with_capacity(max_workers.to_u64())
+    for _ in 0..max_workers {
+        slots.push(PoolSlotSm {
+            alive: false,
+            tenant_idx: 0,
+            in_flight: 0,
+            last_used_ns: 0,
+        })
+    }
+    let tenant_live: Vec<u32> = Vec.with_capacity(tenants.len())
+    for _ in 0..tenants.len() {
+        tenant_live.push(0)
+    }
+    WorkerPoolSm {
+        max_workers,
+        tenants: tenants.clone(),
+        tenant_live: move tenant_live,
+        slots: move slots,
+        total_live: 0,
+    }
+}
+
+pub fn pool_sm_eff_cap(sm: WorkerPoolSm, tenant_idx: u32) -> u32 {
+    let raw = sm.tenants[tenant_idx.to_u64()].max_workers_per_tenant
+    if raw == 0 || raw > sm.max_workers { sm.max_workers } else { raw }
+}
+
+pub fn pool_sm_invariants_hold(sm: WorkerPoolSm) -> bool {
+    if sm.slots.len() != sm.max_workers.to_u64() { return false }
+    if sm.tenant_live.len() != sm.tenants.len() { return false }
+    if sm.total_live > sm.max_workers { return false }
+    let counted: Vec<u32> = Vec.with_capacity(sm.tenants.len())
+    for _ in 0..sm.tenants.len() { counted.push(0) }
+    let total: u32 = 0
+    for i in 0..sm.slots.len() {
+        let s = sm.slots[i]
+        if s.alive {
+            if s.tenant_idx.to_u64() >= sm.tenants.len() { return false }
+            let pol = sm.tenants[s.tenant_idx.to_u64()]
+            if s.in_flight > pol.max_concurrent_requests { return false }
+            counted[s.tenant_idx.to_u64()] += 1
+            total += 1
+        } else {
+            if s.in_flight != 0 { return false }
+        }
+    }
+    if total != sm.total_live { return false }
+    for t in 0..sm.tenants.len() {
+        if counted[t] != sm.tenant_live[t] { return false }
+        let cap = pool_sm_eff_cap(sm, t.to_u32())
+        if counted[t] > cap { return false }
+    }
+    true
+}
+
+/// Decide how to acquire a worker slot for `tenant_idx` WITHOUT mutating state.
+/// If `allow_singleton_evict` is true, it models the fair eviction rule cleanly.
+pub fn pool_sm_plan_acquire_ex(
+    sm: WorkerPoolSm,
+    tenant_idx: u32,
+    allow_live_tenant_evict_singleton: bool,
+) -> AcquireDecision {
+    let tid = tenant_idx.to_u64()
+    if tid >= sm.tenants.len() {
+        return .RejectBusy
+    }
+    let pol = sm.tenants[tid]
+
+    // Step 1: Reuse warmest existing worker for this tenant with remaining concurrency capacity.
+    // Reusing the most-recently-used worker keeps duplicate workers idle so age reaping trims them.
+    let found_warm = false
+    let best_warm: u32 = 0
+    let best_warm_ts: u64 = 0
+    for i in 0..sm.slots.len() {
+        let s = sm.slots[i]
+        if s.alive && s.tenant_idx == tenant_idx && s.in_flight < pol.max_concurrent_requests {
+            if !found_warm || s.last_used_ns >= best_warm_ts {
+                found_warm = true
+                best_warm = i.to_u32()
+                best_warm_ts = s.last_used_ns
+            }
+        }
+    }
+    if found_warm {
+        return .Reuse { slot: best_warm }
+    }
+
+    // Step 2: Scale out if tenant hasn't hit its per-tenant cap.
+    let tlive = sm.tenant_live[tid]
+    let tcap = pool_sm_eff_cap(sm, tenant_idx)
+    if tlive >= tcap {
+        return .RejectBusy
+    }
+
+    // Step 3: Prefer an empty slot if under global `max_workers`.
+    for i in 0..sm.slots.len() {
+        if !sm.slots[i].alive {
+            return .Spawn { slot: i.to_u32(), evict_slot: -1 }
+        }
+    }
+
+    // Step 4A: Fair eviction — LRU idle worker from a tenant with > 1 live workers.
+    let found_dup = false
+    let best_dup: u32 = 0
+    let best_dup_ts: u64 = 0
+    for i in 0..sm.slots.len() {
+        let s = sm.slots[i]
+        if s.alive && s.in_flight == 0 && sm.tenant_live[s.tenant_idx.to_u64()] > 1 {
+            if !found_dup || s.last_used_ns < best_dup_ts {
+                found_dup = true
+                best_dup = i.to_u32()
+                best_dup_ts = s.last_used_ns
+            }
+        }
+    }
+    if found_dup {
+        return .Spawn { slot: best_dup, evict_slot: best_dup.to_i32() }
+    }
+
+    // Step 4B: Protect every tenant's sole remaining warm worker from tenants that already have >= 1 worker.
+    if tlive > 0 && !allow_live_tenant_evict_singleton {
+        return .RejectBusy
+    }
+
+    // Cold tenant (tlive == 0) may evict the global LRU idle worker to prevent starvation.
+    let found_any = false
+    let best_any: u32 = 0
+    let best_any_ts: u64 = 0
+    for i in 0..sm.slots.len() {
+        let s = sm.slots[i]
+        if s.alive && s.in_flight == 0 {
+            if !found_any || s.last_used_ns < best_any_ts {
+                found_any = true
+                best_any = i.to_u32()
+                best_any_ts = s.last_used_ns
+            }
+        }
+    }
+    if found_any {
+        return .Spawn { slot: best_any, evict_slot: best_any.to_i32() }
+    }
+    .RejectBusy
+}
+
+pub fn pool_sm_plan_acquire(sm: WorkerPoolSm, tenant_idx: u32) -> AcquireDecision {
+    pool_sm_plan_acquire_ex(sm, tenant_idx, false)
+}
+
+pub fn pool_sm_remove(mut sm: WorkerPoolSm, slot: u32) {
+    let idx = slot.to_u64()
+    if idx >= sm.slots.len() { return }
+    if !sm.slots[idx].alive { return }
+    let old_t = sm.slots[idx].tenant_idx.to_u64()
+    if old_t < sm.tenant_live.len() && sm.tenant_live[old_t] > 0 {
+        sm.tenant_live[old_t] -= 1
+    }
+    if sm.total_live > 0 {
+        sm.total_live -= 1
+    }
+    sm.slots[idx] = PoolSlotSm {
+        alive: false,
+        tenant_idx: 0,
+        in_flight: 0,
+        last_used_ns: 0,
+    }
+}
+
+pub fn pool_sm_commit_reuse(mut sm: WorkerPoolSm, slot: u32, now_ns: u64) {
+    let idx = slot.to_u64()
+    sm.slots[idx].in_flight += 1
+    sm.slots[idx].last_used_ns = now_ns
+}
+
+pub fn pool_sm_commit_spawn(mut sm: WorkerPoolSm, slot: u32, tenant_idx: u32, now_ns: u64) {
+    let idx = slot.to_u64()
+    if sm.slots[idx].alive {
+        pool_sm_remove(mut sm, slot)
+    }
+    sm.slots[idx] = PoolSlotSm {
+        alive: true,
+        tenant_idx,
+        in_flight: 1,
+        last_used_ns: now_ns,
+    }
+    sm.tenant_live[tenant_idx.to_u64()] += 1
+    sm.total_live += 1
+}
+
+pub fn pool_sm_release(mut sm: WorkerPoolSm, slot: u32, now_ns: u64) {
+    let idx = slot.to_u64()
+    if idx >= sm.slots.len() || !sm.slots[idx].alive { return }
+    if sm.slots[idx].in_flight > 0 {
+        sm.slots[idx].in_flight -= 1
+    }
+    sm.slots[idx].last_used_ns = now_ns
+}
+
+pub fn pool_sm_collect_idle(sm: WorkerPoolSm, now_ns: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for i in 0..sm.slots.len() {
+        let s = sm.slots[i]
+        if !s.alive || s.in_flight > 0 { continue }
+        let timeout_ns = sm.tenants[s.tenant_idx.to_u64()].idle_timeout_ns
+        if timeout_ns == 0 { continue }
+        if now_ns >= s.last_used_ns && (now_ns - s.last_used_ns) >= timeout_ns {
+            out.push(i.to_u32())
+        }
+    }
+    move out
+}

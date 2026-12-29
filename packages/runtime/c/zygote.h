@@ -24,7 +24,8 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap);
 int32_t jam_zygote_recv_spawn_req(
     int32_t ctrl_fd,
     int32_t *out_ipc_fd, size_t out_ipc_cap,
-    int32_t *out_artifact_fd, size_t out_artifact_cap
+    int32_t *out_artifact_fd, size_t out_artifact_cap,
+    uint64_t *out_mem_limit_bytes, size_t out_mem_cap
 );
 int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t artifact_fd);
 void jam_zygote_exit(int32_t code);
@@ -33,11 +34,12 @@ void jam_zygote_exit(int32_t code);
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,
-    int32_t zygote_has_ns
+    int32_t zygote_has_ns,
+    uint64_t os_mem_limit_bytes
 );
 void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd);
 int32_t jam_worker_rt_has_qjs(const JamWorkerRt *rt);
-void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb);
+void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb, uint32_t max_response_bytes);
 void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt);
 
 int32_t jam_worker_slot_init(
