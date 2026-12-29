@@ -69,8 +69,8 @@ test: check wpt-fixtures node-tests-fixtures
 	$(BLOOD) test $(PKGS) --all-reaching
 
 test-san: check wpt-fixtures node-tests-fixtures
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --asan
-	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --ubsan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --asan
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --ubsan
 
 bundle-test-build: check-c
 	mkdir -p .cache

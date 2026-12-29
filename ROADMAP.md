@@ -52,9 +52,11 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 - [x] Standalone native Blood zero-copy byte-stream ring buffer & backpressure
   queue (`packages/web/src/web_stream_buf.blood`, backed by `WebHandleTable` and
   formally verified against the real ring store via `pkg/verify`).
-- [ ] Worker-side `ByteStreamStore` integration with `worker_loop.blood`, AOT/QJS
-  streaming ABI, and full-duplex IPC `WINDOW_UPDATE` streaming bodies (replacing
-  worker-side request body buffering and enabling end-to-end streaming responses).
+- [x] Worker-side `ByteStreamStore` integration for streaming responses in
+  `worker_loop.blood` with QuickJS `__jamStreamPull` bridge, credit-window
+  `WINDOW_UPDATE` backpressure, and formal `WorkerStreamSm` conformance.
+- [ ] Full-duplex streaming request bodies over IPC `WINDOW_UPDATE` (replacing
+  worker-side request body buffering) and AOT streaming ABI.
 - [ ] WHATWG `ReadableStream`, `WritableStream`, `TransformStream`,
   `ByteLengthQueuingStrategy`, `CountQueuingStrategy` (custom user callbacks,
   `pipeTo`/`pipeThrough`, `tee()`, `Symbol.asyncIterator`, BYOB readers), plus

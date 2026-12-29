@@ -66,7 +66,20 @@ int32_t jam_worker_slot_prepare_response(
     uint8_t *out_ct, size_t out_ct_cap,
     uint16_t *out_ct_len, size_t out_ct_len_cap,
     uint64_t *out_body_len, size_t out_body_len_cap,
-    int32_t *out_poisoned, size_t out_poisoned_cap
+    int32_t *out_poisoned, size_t out_poisoned_cap,
+    int32_t *out_is_streaming, size_t out_is_streaming_cap
+);
+int32_t jam_worker_slot_step_res_stream(
+    JamWorkerRt *rt,
+    int32_t invoke_pull,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap,
+    uint32_t *out_flags, size_t out_flags_cap
 );
 uint64_t jam_worker_slot_copy_body(
     const JamWorkerRt *rt,

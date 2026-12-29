@@ -2675,6 +2675,117 @@ priv fn hs_pump_client_rx_spill(mut hs: HostServer, cidx: u64, now_ns: u64) -> b
     hs_pump_client_upload(mut hs, cidx, spill, now_ns)
 }
 
+priv fn hs_alloc_stream_id(mut hs: HostServer, cidx: u64, widx: u64) -> u32 {
+    let seq = hs.workers[widx].next_stream_id
+    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
+    if cidx < 65535 {
+        (seq << 16) | (cidx.to_u32() + 1u32)
+    } else {
+        seq << 16
+    }
+}
+
+priv fn hs_bind_client_slot_common(
+    mut hs: HostServer,
+    cidx: u64,
+    widx: u64,
+    sid: u32,
+    is_head: bool,
+    keep_alive: bool,
+    now_ns: u64,
+) {
+    let wall_ms = hs.workers[widx].max_wall_ms
+    hs.clients[cidx].in_flight_worker = widx.to_i32()
+    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
+    hs.clients[cidx].in_flight_stream = sid
+    hs.clients[cidx].in_flight_is_head = is_head
+    hs.clients[cidx].in_flight_ka = keep_alive
+    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
+    hs.clients[cidx].res_head_seen = false
+    hs.clients[cidx].res_streaming = false
+    hs.clients[cidx].res_unacked_bytes = 0
+    hs.clients[cidx].res_status = 200
+    hs.clients[cidx].res_ct_buf.clear()
+    if hs.clients[cidx].res_body.len() <= 65536 {
+        hs.clients[cidx].res_body.clear()
+    } else {
+        hs.clients[cidx].res_body = Vec.new()
+    }
+    hs.clients[cidx].req_body_pending = Vec.new()
+    hs.clients[cidx].req_body_off = 0
+    hs.clients[cidx].req_body_kind = .None
+    hs.clients[cidx].req_body_rem = 0
+    hs.clients[cidx].req_chunk_dec = chunk_dec_new()
+    hs.workers[widx].active_client = cidx.to_i32()
+    hs.workers[widx].active_client_gen = hs.clients[cidx].gen
+    hs.workers[widx].active_stream = sid
+}
+
+priv enum RouteTargetResult {
+    NotFound,
+    BadRequest,
+    Matched { tenant_idx: u64, target_override: Option<Vec<u8>> },
+}
+
+priv fn hs_resolve_route_and_target(
+    hs: HostServer,
+    buf: [u8],
+    host_start: u64,
+    host_end: u64,
+    target_start: u64,
+    target_end: u64,
+    m_len: u64,
+    body_ok: bool,
+) -> RouteTargetResult {
+    let tenant_idx: u64 = 0
+    let strip_prefix_len: u64 = 0
+    if hs.use_pool {
+        match router_match_bytes(hs.router, buf[host_start..host_end], buf[target_start..target_end]) {
+            .Matched { worker_idx, strip_prefix_len: spl } => {
+                tenant_idx = worker_idx
+                strip_prefix_len = spl
+            },
+            .NotFound => {
+                return .NotFound
+            },
+        }
+    }
+    if strip_prefix_len == 0 {
+        if m_len > 64 || (target_end - target_start) > 4096 || !body_ok {
+            return .BadRequest
+        }
+        return .Matched { tenant_idx, target_override: .None }
+    }
+    let q_abs = for i in target_start..target_end {
+        if buf[i] == 0x3F { break i }
+    } else {
+        target_end
+    }
+    let q_len = target_end - q_abs
+    let path_len = q_abs - target_start
+    let need_leading_slash = false
+    let u_len: u64 = 0
+    if strip_prefix_len >= path_len {
+        need_leading_slash = true
+        u_len = 1 + q_len
+    } else {
+        let rem_start = target_start + strip_prefix_len
+        let rem_len = q_abs - rem_start
+        need_leading_slash = buf[rem_start] != 0x2Fu8
+        u_len = (if need_leading_slash { 1u64 } else { 0u64 }) + rem_len + q_len
+    }
+    if m_len > 64 || u_len > 4096 || !body_ok {
+        return .BadRequest
+    }
+    let tb: Vec<u8> = Vec.with_capacity(u_len)
+    if need_leading_slash { tb.push(0x2Fu8) }
+    if target_start + strip_prefix_len < q_abs {
+        tb.push_bytes(buf[(target_start + strip_prefix_len)..q_abs])
+    }
+    tb.push_bytes(buf[q_abs..target_end])
+    .Matched { tenant_idx, target_override: .Some(move tb) }
+}
+
 priv fn hs_bind_and_send_stream_head(
     mut hs: HostServer,
     cidx: u64,
@@ -2685,13 +2796,7 @@ priv fn hs_bind_and_send_stream_head(
     keep_alive: bool,
     now_ns: u64,
 ) -> bool needs { JamRuntimeApi } {
-    let seq = hs.workers[widx].next_stream_id
-    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
-    let sid = if cidx < 65535 {
-        (seq << 16) | (cidx.to_u32() + 1u32)
-    } else {
-        seq << 16
-    }
+    let sid = hs_alloc_stream_id(mut hs, cidx, widx)
     let cpu_ms = hs.workers[widx].max_cpu_ms
     let wall_ms = hs.workers[widx].max_wall_ms
     let m_len = method.len()
@@ -2725,32 +2830,11 @@ priv fn hs_bind_and_send_stream_head(
         IPC_DEFAULT_WINDOW_BYTES
     }
     let is_head = m_len == 4 && eq_ascii_exact(method, 0, "HEAD")
-    hs.clients[cidx].in_flight_worker = widx.to_i32()
-    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
-    hs.clients[cidx].in_flight_stream = sid
-    hs.clients[cidx].in_flight_is_head = is_head
-    hs.clients[cidx].in_flight_ka = keep_alive
-    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
-    hs.clients[cidx].res_head_seen = false
-    hs.clients[cidx].res_streaming = false
-    hs.clients[cidx].res_unacked_bytes = 0
-    hs.clients[cidx].res_status = 200
-    hs.clients[cidx].res_ct_buf.clear()
-    if hs.clients[cidx].res_body.len() <= 65536 {
-        hs.clients[cidx].res_body.clear()
-    } else {
-        hs.clients[cidx].res_body = Vec.new()
-    }
-    hs.clients[cidx].req_body_pending = Vec.new()
-    hs.clients[cidx].req_body_off = 0
+    hs_bind_client_slot_common(mut hs, cidx, widx, sid, is_head, keep_alive, now_ns)
     hs.clients[cidx].req_body_done = false
     hs.clients[cidx].req_body_kind = body_kind
     hs.clients[cidx].req_body_rem = match body_kind { .ContentLength(n) => n, _ => 0u64 }
-    hs.clients[cidx].req_chunk_dec = chunk_dec_new()
     hs.clients[cidx].req_send_window = init_win.to_i64()
-    hs.workers[widx].active_client = cidx.to_i32()
-    hs.workers[widx].active_client_gen = hs.clients[cidx].gen
-    hs.workers[widx].active_stream = sid
 
     hs_mark_worker_dirty(mut hs, widx)
     hs_sync_client_ev(mut hs, cidx)
@@ -2844,13 +2928,7 @@ priv fn hs_bind_and_send_request(
     keep_alive: bool,
     now_ns: u64,
 ) needs { JamRuntimeApi } {
-    let seq = hs.workers[widx].next_stream_id
-    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
-    let sid = if cidx < 65535 {
-        (seq << 16) | (cidx.to_u32() + 1u32)
-    } else {
-        seq << 16
-    }
+    let sid = hs_alloc_stream_id(mut hs, cidx, widx)
     let cpu_ms = hs.workers[widx].max_cpu_ms
     let wall_ms = hs.workers[widx].max_wall_ms
     let m_len = method.len()
@@ -2872,27 +2950,9 @@ priv fn hs_bind_and_send_request(
             }
             if JamRuntimeApi.shm_submit_req(sptr, sid, cpu_ms, wall_ms, spin_iters, method, target, body) == 0 {
                 let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
-                hs.clients[cidx].in_flight_worker = widx.to_i32()
-                hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
-                hs.clients[cidx].in_flight_stream = sid
-                hs.clients[cidx].in_flight_is_head = is_head
-                hs.clients[cidx].in_flight_ka = keep_alive
-                hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
-                hs.clients[cidx].res_head_seen = false
-                hs.clients[cidx].res_status = 200
-                hs.clients[cidx].res_ct_buf.clear()
-                if hs.clients[cidx].res_body.len() <= 65536 {
-                    hs.clients[cidx].res_body.clear()
-                } else {
-                    hs.clients[cidx].res_body = Vec.new()
-                }
-                hs.clients[cidx].req_body_pending = Vec.new()
-                hs.clients[cidx].req_body_off = 0
+                hs_bind_client_slot_common(mut hs, cidx, widx, sid, is_head, keep_alive, now_ns)
                 hs.clients[cidx].req_send_window = 0
                 hs.clients[cidx].req_body_done = true
-                hs.workers[widx].active_client = cidx.to_i32()
-                hs.workers[widx].active_client_gen = hs.clients[cidx].gen
-                hs.workers[widx].active_stream = sid
                 hs.workers[widx].shm_active = true
                 hs.shm_busy_workers.push(widx.to_u32())
                 hs.stats.shm_dispatches += 1u64
@@ -2920,31 +2980,13 @@ priv fn hs_bind_and_send_request(
     ipc_push_u32(mut hs.workers[widx].ipc_tx.data, head_plen.to_u32())
     ipc_push_u16(mut hs.workers[widx].ipc_tx.data, m_len.to_u16())
     ipc_push_u16(mut hs.workers[widx].ipc_tx.data, u_len.to_u16())
-    for i in 0..m_len { hs.workers[widx].ipc_tx.data.push(method[i]) }
-    for i in 0..u_len { hs.workers[widx].ipc_tx.data.push(target[i]) }
+    hs.workers[widx].ipc_tx.data.push_bytes(method)
+    hs.workers[widx].ipc_tx.data.push_bytes(target)
     ipc_push_u32(mut hs.workers[widx].ipc_tx.data, cpu_ms)
     ipc_push_u32(mut hs.workers[widx].ipc_tx.data, wall_ms)
 
     let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
-    hs.clients[cidx].in_flight_worker = widx.to_i32()
-    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
-    hs.clients[cidx].in_flight_stream = sid
-    hs.clients[cidx].in_flight_is_head = is_head
-    hs.clients[cidx].in_flight_ka = keep_alive
-    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
-    hs.clients[cidx].res_head_seen = false
-    hs.clients[cidx].res_status = 200
-    hs.clients[cidx].res_ct_buf.clear()
-    if hs.clients[cidx].res_body.len() <= 65536 {
-        hs.clients[cidx].res_body.clear()
-    } else {
-        hs.clients[cidx].res_body = Vec.new()
-    }
-    hs.clients[cidx].req_body_pending = Vec.new()
-    hs.clients[cidx].req_body_off = 0
-    hs.workers[widx].active_client = cidx.to_i32()
-    hs.workers[widx].active_client_gen = hs.clients[cidx].gen
-    hs.workers[widx].active_stream = sid
+    hs_bind_client_slot_common(mut hs, cidx, widx, sid, is_head, keep_alive, now_ns)
 
     if body_len > 0 {
         let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
@@ -3002,24 +3044,12 @@ priv fn hs_bind_and_send_waiter(
     widx: u64,
     now_ns: u64,
 ) needs { JamRuntimeApi } {
-    let seq = hs.workers[widx].next_stream_id
-    hs.workers[widx].next_stream_id = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
-    let sid = if cidx < 65535 {
-        (seq << 16) | (cidx.to_u32() + 1u32)
-    } else {
-        seq << 16
-    }
-    let cpu_ms = hs.workers[widx].max_cpu_ms
-    let wall_ms = hs.workers[widx].max_wall_ms
-    let m_len = hs.clients[cidx].wait_method.len()
-    let u_len = hs.clients[cidx].wait_target.len()
-    let body_len = hs.clients[cidx].wait_body.len()
     let is_head = hs.clients[cidx].wait_is_head
     let keep_alive = hs.clients[cidx].wait_keep_alive
+    let wm = std.mem.take(mut hs.clients[cidx].wait_method)
+    let wt = std.mem.take(mut hs.clients[cidx].wait_target)
     if hs.clients[cidx].wait_body_kind != .None {
         let bk = hs.clients[cidx].wait_body_kind
-        let wm = std.mem.take(mut hs.clients[cidx].wait_method)
-        let wt = std.mem.take(mut hs.clients[cidx].wait_target)
         hs_clear_client_waiter(mut hs, cidx)
         let _ = http_conn_sm_on_stream_req_dispatched(mut hs.clients[cidx].sm, keep_alive)
         if hs_bind_and_send_stream_head(mut hs, cidx, widx, wm, wt, bk, keep_alive, now_ns) {
@@ -3027,125 +3057,9 @@ priv fn hs_bind_and_send_waiter(
         }
         return
     }
-    // SHM fast-path for queued waiters.
-    if hs.workers[widx].phase == .Ready
-        && !hs.workers[widx].shm_active
-        && iq_len(hs.workers[widx].ipc_tx) == 0
-        && (m_len + u_len + body_len) <= JAM_SHM_REQ_CAP
-    {
-        if hs.workers[widx].shm_ptr is .Some(sptr) {
-            let spin_iters: u32 = if hs.pool.total_live <= 1u32 {
-                4000u32
-            } else if hs.pool.total_live == 2u32 {
-                400u32
-            } else {
-                0u32
-            }
-            if JamRuntimeApi.shm_submit_req(
-                sptr, sid, cpu_ms, wall_ms, spin_iters,
-                hs.clients[cidx].wait_method, hs.clients[cidx].wait_target, hs.clients[cidx].wait_body,
-            ) == 0 {
-                let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
-                hs.clients[cidx].in_flight_worker = widx.to_i32()
-                hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
-                hs.clients[cidx].in_flight_stream = sid
-                hs.clients[cidx].in_flight_is_head = is_head
-                hs.clients[cidx].in_flight_ka = keep_alive
-                hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
-                hs.clients[cidx].res_head_seen = false
-                hs.clients[cidx].res_status = 200
-                hs.clients[cidx].res_ct_buf.clear()
-                if hs.clients[cidx].res_body.len() <= 65536 {
-                    hs.clients[cidx].res_body.clear()
-                } else {
-                    hs.clients[cidx].res_body = Vec.new()
-                }
-                hs.clients[cidx].req_body_pending = Vec.new()
-                hs.clients[cidx].req_body_off = 0
-                hs.clients[cidx].req_send_window = 0
-                hs.clients[cidx].req_body_done = true
-                hs.workers[widx].active_client = cidx.to_i32()
-                hs.workers[widx].active_client_gen = hs.clients[cidx].gen
-                hs.workers[widx].active_stream = sid
-                hs.workers[widx].shm_active = true
-                hs.shm_busy_workers.push(widx.to_u32())
-                hs.stats.shm_dispatches += 1u64
-                hs_clear_client_waiter(mut hs, cidx)
-                return
-            }
-        }
-    }
-    let head_plen = 4 + m_len + u_len + 8
-    let frame_bytes = IPC_HEADER_SIZE + head_plen
-    let queued = iq_len(hs.workers[widx].ipc_tx)
-    if queued > HTTP_MAX_IPC_TX_BYTES || frame_bytes > HTTP_MAX_IPC_TX_BYTES - queued {
-        hs_clear_client_waiter(mut hs, cidx)
-        hs_stop_worker_slot(mut hs, widx, true, now_ns)
-        hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
-        return
-    }
-    hs.stats.af_unix_dispatches += 1u64
-    hs_wake_shm_fallback(hs, widx)
-    let flags: u16 = (if body_len == 0 { REQ_FLAG_NO_BODY } else { 0u16 })
-        | REQ_FLAG_HAS_TIMEOUT
-        | REQ_FLAG_HAS_WALL_TIMEOUT
-    iq_maybe_compact(mut hs.workers[widx].ipc_tx)
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, sid)
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, OP_REQ_HEAD)
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, flags)
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, head_plen.to_u32())
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, m_len.to_u16())
-    ipc_push_u16(mut hs.workers[widx].ipc_tx.data, u_len.to_u16())
-    for i in 0..m_len { hs.workers[widx].ipc_tx.data.push(hs.clients[cidx].wait_method[i]) }
-    for i in 0..u_len { hs.workers[widx].ipc_tx.data.push(hs.clients[cidx].wait_target[i]) }
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, cpu_ms)
-    ipc_push_u32(mut hs.workers[widx].ipc_tx.data, wall_ms)
-
-    let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
-    hs.clients[cidx].in_flight_worker = widx.to_i32()
-    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
-    hs.clients[cidx].in_flight_stream = sid
-    hs.clients[cidx].in_flight_is_head = is_head
-    hs.clients[cidx].in_flight_ka = keep_alive
-    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
-    hs.clients[cidx].res_head_seen = false
-    hs.clients[cidx].res_status = 200
-    hs.clients[cidx].res_ct_buf.clear()
-    if hs.clients[cidx].res_body.len() <= 65536 {
-        hs.clients[cidx].res_body.clear()
-    } else {
-        hs.clients[cidx].res_body = Vec.new()
-    }
-    hs.clients[cidx].req_body_pending = Vec.new()
-    hs.clients[cidx].req_body_off = 0
-    hs.workers[widx].active_client = cidx.to_i32()
-    hs.workers[widx].active_client_gen = hs.clients[cidx].gen
-    hs.workers[widx].active_stream = sid
-
-    if body_len > 0 {
-        let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
-            hs.workers[widx].handle.initial_window_bytes
-        } else {
-            IPC_DEFAULT_WINDOW_BYTES
-        }
-        hs.clients[cidx].req_send_window = init_win.to_i64()
-        let pending: Vec<u8> = Vec.with_capacity(body_len)
-        for i in 0..body_len { pending.push(hs.clients[cidx].wait_body[i]) }
-        hs.clients[cidx].req_body_pending = move pending
-        hs.clients[cidx].req_body_done = false
-        hs_clear_client_waiter(mut hs, cidx)
-        if !hs_pump_req_body(mut hs, cidx, widx) {
-            hs_stop_worker_slot(mut hs, widx, true, now_ns)
-            return
-        }
-    } else {
-        hs.clients[cidx].req_send_window = 0
-        hs.clients[cidx].req_body_done = true
-        hs_clear_client_waiter(mut hs, cidx)
-    }
-
-    hs_mark_worker_dirty(mut hs, widx)
-    hs_sync_client_ev(mut hs, cidx)
+    let wb = std.mem.take(mut hs.clients[cidx].wait_body)
+    hs_clear_client_waiter(mut hs, cidx)
+    hs_bind_and_send_request(mut hs, cidx, widx, wm, wt, wb, is_head, keep_alive, now_ns)
 }
 
 priv fn hs_enqueue_waiter(
@@ -3230,46 +3144,13 @@ priv fn hs_dispatch_request_spans(
     let m_len = sp.method_end - sp.method_start
     let is_head = m_len == 4 && eq_ascii_exact(buf, sp.method_start, "HEAD")
     let body_len = sp.body_end - sp.body_start
-    let tenant_idx: u64 = 0
-    let strip_prefix_len: u64 = 0
-    if hs.use_pool {
-        match router_match_bytes(hs.router, buf[sp.host_start..sp.host_end], buf[sp.target_start..sp.target_end]) {
-            .Matched { worker_idx, strip_prefix_len: spl } => {
-                tenant_idx = worker_idx
-                strip_prefix_len = spl
-            },
-            .NotFound => {
-                hs_send_error_close(mut hs, cidx, 404, "Not Found", now_ns)
-                return
-            },
-        }
-    }
-
-    let raw_t_len = sp.target_end - sp.target_start
-    let q_abs = sp.target_end
-    let need_leading_slash = false
-    let u_len: u64 = raw_t_len
-    if strip_prefix_len > 0 {
-        q_abs = for i in sp.target_start..sp.target_end {
-            if buf[i] == 0x3F { break i }
-        } else {
-            sp.target_end
-        }
-        let q_len = sp.target_end - q_abs
-        let path_len = q_abs - sp.target_start
-        if strip_prefix_len >= path_len {
-            need_leading_slash = true
-            u_len = 1 + q_len
-        } else {
-            let rem_start = sp.target_start + strip_prefix_len
-            let rem_len = q_abs - rem_start
-            need_leading_slash = buf[rem_start] != 0x2Fu8
-            u_len = (if need_leading_slash { 1u64 } else { 0u64 }) + rem_len + q_len
-        }
-    }
-    if m_len > 64 || u_len > 4096 || body_len > IPC_MAX_BODY_BYTES.to_u64() {
-        hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns)
-        return
+    let (tenant_idx, target_override) = match hs_resolve_route_and_target(
+        hs, buf, sp.host_start, sp.host_end, sp.target_start, sp.target_end,
+        m_len, body_len <= IPC_MAX_BODY_BYTES.to_u64(),
+    ) {
+        .NotFound => { hs_send_error_close(mut hs, cidx, 404, "Not Found", now_ns); return },
+        .BadRequest => { hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns); return },
+        .Matched { tenant_idx: ti, target_override: ov } => (ti, ov),
     }
 
     // If this tenant already has waiters queued, preserve FIFO fairness by queueing directly.
@@ -3280,56 +3161,35 @@ priv fn hs_dispatch_request_spans(
     }
     let widx = wopt ?? {
         if err_status == 503 {
-            if strip_prefix_len == 0 {
-                if hs_enqueue_waiter(
+            let queued = match target_override {
+                .None => hs_enqueue_waiter(
                     mut hs, cidx, tenant_idx,
                     buf[sp.method_start..sp.method_end], buf[sp.target_start..sp.target_end], buf[sp.body_start..sp.body_end],
                     is_head, sp.keep_alive, now_ns,
-                ) {
-                    return
-                }
-            } else {
-                let target_buf: Vec<u8> = Vec.with_capacity(u_len)
-                if need_leading_slash { target_buf.push(0x2Fu8) }
-                if sp.target_start + strip_prefix_len < q_abs {
-                    for i in (sp.target_start + strip_prefix_len)..q_abs { target_buf.push(buf[i]) }
-                }
-                for i in q_abs..sp.target_end { target_buf.push(buf[i]) }
-                if hs_enqueue_waiter(
+                ),
+                .Some(tb) => hs_enqueue_waiter(
                     mut hs, cidx, tenant_idx,
-                    buf[sp.method_start..sp.method_end], target_buf, buf[sp.body_start..sp.body_end],
+                    buf[sp.method_start..sp.method_end], tb, buf[sp.body_start..sp.body_end],
                     is_head, sp.keep_alive, now_ns,
-                ) {
-                    return
-                }
+                ),
             }
+            if queued { return }
         }
         hs_reply_busy_or_err(mut hs, cidx, err_status, is_head, sp.keep_alive, now_ns)
         return
     }
 
-    if strip_prefix_len == 0 {
-        hs_bind_and_send_request(
+    match target_override {
+        .None => hs_bind_and_send_request(
             mut hs, cidx, widx,
-            buf[sp.method_start..sp.method_end],
-            buf[sp.target_start..sp.target_end],
-            buf[sp.body_start..sp.body_end],
+            buf[sp.method_start..sp.method_end], buf[sp.target_start..sp.target_end], buf[sp.body_start..sp.body_end],
             is_head, sp.keep_alive, now_ns,
-        )
-    } else {
-        let target_buf: Vec<u8> = Vec.with_capacity(u_len)
-        if need_leading_slash { target_buf.push(0x2Fu8) }
-        if sp.target_start + strip_prefix_len < q_abs {
-            for i in (sp.target_start + strip_prefix_len)..q_abs { target_buf.push(buf[i]) }
-        }
-        for i in q_abs..sp.target_end { target_buf.push(buf[i]) }
-        hs_bind_and_send_request(
+        ),
+        .Some(tb) => hs_bind_and_send_request(
             mut hs, cidx, widx,
-            buf[sp.method_start..sp.method_end],
-            target_buf,
-            buf[sp.body_start..sp.body_end],
+            buf[sp.method_start..sp.method_end], tb, buf[sp.body_start..sp.body_end],
             is_head, sp.keep_alive, now_ns,
-        )
+        ),
     }
 }
 
@@ -3343,58 +3203,12 @@ priv fn hs_dispatch_head_spans(
 ) needs { JamRuntimeApi } {
     let m_len = hd.method_end - hd.method_start
     let is_head = m_len == 4 && eq_ascii_exact(buf, hd.method_start, "HEAD")
-    let tenant_idx: u64 = 0
-    let strip_prefix_len: u64 = 0
-    if hs.use_pool {
-        match router_match_bytes(hs.router, buf[hd.host_start..hd.host_end], buf[hd.target_start..hd.target_end]) {
-            .Matched { worker_idx, strip_prefix_len: spl } => {
-                tenant_idx = worker_idx
-                strip_prefix_len = spl
-            },
-            .NotFound => {
-                hs_send_error_close(mut hs, cidx, 404, "Not Found", now_ns)
-                return
-            },
-        }
-    }
-
-    let raw_t_len = hd.target_end - hd.target_start
-    let q_abs = hd.target_end
-    let need_leading_slash = false
-    let u_len: u64 = raw_t_len
-    if strip_prefix_len > 0 {
-        q_abs = for i in hd.target_start..hd.target_end {
-            if buf[i] == 0x3F { break i }
-        } else {
-            hd.target_end
-        }
-        let q_len = hd.target_end - q_abs
-        let path_len = q_abs - hd.target_start
-        if strip_prefix_len >= path_len {
-            need_leading_slash = true
-            u_len = 1 + q_len
-        } else {
-            let rem_start = hd.target_start + strip_prefix_len
-            let rem_len = q_abs - rem_start
-            need_leading_slash = buf[rem_start] != 0x2Fu8
-            u_len = (if need_leading_slash { 1u64 } else { 0u64 }) + rem_len + q_len
-        }
-    }
-    if m_len > 64 || u_len > 4096 {
-        hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns)
-        return
-    }
-
-    let target_buf: Vec<u8> = if strip_prefix_len > 0 {
-        let tb: Vec<u8> = Vec.with_capacity(u_len)
-        if need_leading_slash { tb.push(0x2Fu8) }
-        if hd.target_start + strip_prefix_len < q_abs {
-            tb.push_bytes(buf[(hd.target_start + strip_prefix_len)..q_abs])
-        }
-        tb.push_bytes(buf[q_abs..hd.target_end])
-        move tb
-    } else {
-        Vec.new()
+    let (tenant_idx, target_override) = match hs_resolve_route_and_target(
+        hs, buf, hd.host_start, hd.host_end, hd.target_start, hd.target_end, m_len, true,
+    ) {
+        .NotFound => { hs_send_error_close(mut hs, cidx, 404, "Not Found", now_ns); return },
+        .BadRequest => { hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns); return },
+        .Matched { tenant_idx: ti, target_override: ov } => (ti, ov),
     }
 
     let (wopt, err_status): (Option<u64>, i32) = if pool_sm_has_waiters(hs.pool, tenant_idx.to_u32()) {
@@ -3405,18 +3219,17 @@ priv fn hs_dispatch_head_spans(
     let widx = wopt ?? {
         if err_status == 503 {
             let empty_b: [u8; 0] = []
-            let queued = if strip_prefix_len == 0 {
-                hs_enqueue_waiter(
+            let queued = match target_override {
+                .None => hs_enqueue_waiter(
                     mut hs, cidx, tenant_idx,
                     buf[hd.method_start..hd.method_end], buf[hd.target_start..hd.target_end], empty_b,
                     is_head, hd.keep_alive, now_ns,
-                )
-            } else {
-                hs_enqueue_waiter(
+                ),
+                .Some(tb) => hs_enqueue_waiter(
                     mut hs, cidx, tenant_idx,
-                    buf[hd.method_start..hd.method_end], target_buf, empty_b,
+                    buf[hd.method_start..hd.method_end], tb, empty_b,
                     is_head, hd.keep_alive, now_ns,
-                )
+                ),
             }
             if queued {
                 hs.clients[cidx].wait_body_kind = hd.body_kind
@@ -3446,20 +3259,17 @@ priv fn hs_dispatch_head_spans(
             return
         }
     }
-    let ok = if strip_prefix_len == 0 {
-        hs_bind_and_send_stream_head(
+    let ok = match target_override {
+        .None => hs_bind_and_send_stream_head(
             mut hs, cidx, widx,
-            buf[hd.method_start..hd.method_end],
-            buf[hd.target_start..hd.target_end],
+            buf[hd.method_start..hd.method_end], buf[hd.target_start..hd.target_end],
             hd.body_kind, hd.keep_alive, now_ns,
-        )
-    } else {
-        hs_bind_and_send_stream_head(
+        ),
+        .Some(tb) => hs_bind_and_send_stream_head(
             mut hs, cidx, widx,
-            buf[hd.method_start..hd.method_end],
-            target_buf,
+            buf[hd.method_start..hd.method_end], tb,
             hd.body_kind, hd.keep_alive, now_ns,
-        )
+        ),
     }
     if !ok { return }
     let hdr_end = hd.hdr_end

@@ -25,6 +25,26 @@ struct JamQjsRuntime {
 #define JAM_QJS_MAX_REQ_HANDLES     16384u
 #define JAM_QJS_MAX_QUEUED_LOGS     128u
 #define JAM_QJS_LOG_MAX_MSG         4096u
+#define JAM_QJS_RES_STREAM_MAX_BUF  1048576u
+
+typedef struct JamQjsResStream {
+    uint8_t active;
+    uint8_t closed;
+    uint8_t errored;
+    uint8_t pulling;
+    uint32_t stream_id;
+    uint32_t generation;
+    uint32_t error_code;
+    JSValue pull_fn;
+    JSValue body_obj;
+    JSValue enqueue_fn;
+    JSValue close_fn;
+    JSValue error_fn;
+    uint8_t *buf;
+    size_t buf_len;
+    size_t buf_off;
+    size_t buf_cap;
+} JamQjsResStream;
 
 typedef struct JamQjsLogEntry {
     uint32_t stream_id;
@@ -98,6 +118,9 @@ struct JamQjsContext {
     JSValue add_fn;
     /* Native ES module default/namespace entry (avoids polluting globalThis.__jam_entry). */
     JSValue entry_obj;
+    /* Active streaming response source (`__jamStreamPull`). */
+    uint32_t next_res_stream_gen;
+    JamQjsResStream res_stream;
 };
 
 static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
@@ -752,6 +775,11 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     wrap->ctx = ctx;
     wrap->add_fn = JS_UNDEFINED;
     wrap->entry_obj = JS_UNDEFINED;
+    wrap->res_stream.pull_fn = JS_UNDEFINED;
+    wrap->res_stream.body_obj = JS_UNDEFINED;
+    wrap->res_stream.enqueue_fn = JS_UNDEFINED;
+    wrap->res_stream.close_fn = JS_UNDEFINED;
+    wrap->res_stream.error_fn = JS_UNDEFINED;
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
@@ -761,6 +789,8 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     }
     return wrap;
 }
+
+static void res_stream_reset(JamQjsContext *qctx);
 
 void jam_qjs_context_free(JamQjsContext *ctx) {
     if (!ctx) {
@@ -781,6 +811,7 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
             memset(&ctx->pending_fetch, 0, sizeof(ctx->pending_fetch));
         }
     }
+    res_stream_reset(ctx);
     free(ctx->timer_payloads);
     ctx->timer_payloads = NULL;
     ctx->timer_payload_len = 0;
@@ -1472,6 +1503,358 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
     return track_jsval(req->qjs_ctx, v);
 }
 
+static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req);
+
+static void res_stream_reset(JamQjsContext *qctx) {
+    if (!qctx) return;
+    JamQjsResStream *rs = &qctx->res_stream;
+    if (qctx->ctx) {
+        JS_FreeValue(qctx->ctx, rs->pull_fn);
+        JS_FreeValue(qctx->ctx, rs->body_obj);
+        JS_FreeValue(qctx->ctx, rs->enqueue_fn);
+        JS_FreeValue(qctx->ctx, rs->close_fn);
+        JS_FreeValue(qctx->ctx, rs->error_fn);
+    }
+    free(rs->buf);
+    rs->active = 0u;
+    rs->closed = 0u;
+    rs->errored = 0u;
+    rs->pulling = 0u;
+    rs->stream_id = 0u;
+    rs->generation = 0u;
+    rs->error_code = 0u;
+    rs->pull_fn = JS_UNDEFINED;
+    rs->body_obj = JS_UNDEFINED;
+    rs->enqueue_fn = JS_UNDEFINED;
+    rs->close_fn = JS_UNDEFINED;
+    rs->error_fn = JS_UNDEFINED;
+    rs->buf = NULL;
+    rs->buf_len = 0u;
+    rs->buf_off = 0u;
+    rs->buf_cap = 0u;
+}
+
+static int res_stream_cb_matches(JSContext *js_ctx, const JamQjsContext *qctx, JSValueConst *func_data) {
+    if (!js_ctx || !qctx || !func_data || !qctx->res_stream.active || qctx->res_stream.generation == 0u) {
+        return 0;
+    }
+    uint32_t cb_gen = 0u;
+    if (JS_ToUint32(js_ctx, &cb_gen, func_data[0]) != 0) {
+        if (JS_HasException(js_ctx)) {
+            JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+        }
+        return 0;
+    }
+    return cb_gen == qctx->res_stream.generation ? 1 : 0;
+}
+
+static int res_stream_append_bytes(JamQjsResStream *rs, const uint8_t *data, size_t len) {
+    if (len == 0u) return 0;
+    if (!data || len > JAM_QJS_RES_STREAM_MAX_BUF) return -2;
+    size_t pending = rs->buf_len - rs->buf_off;
+    if (len > JAM_QJS_RES_STREAM_MAX_BUF - pending) return -2;
+    if (rs->buf_off > 0u && rs->buf_len + len > rs->buf_cap) {
+        if (pending > 0u) {
+            memmove(rs->buf, rs->buf + rs->buf_off, pending);
+        }
+        rs->buf_len = pending;
+        rs->buf_off = 0u;
+    }
+    size_t need = rs->buf_len + len;
+    if (need > rs->buf_cap) {
+        size_t next_cap = rs->buf_cap == 0u ? 4096u : rs->buf_cap;
+        while (next_cap < need) {
+            if (next_cap >= JAM_QJS_RES_STREAM_MAX_BUF) {
+                next_cap = JAM_QJS_RES_STREAM_MAX_BUF;
+                break;
+            }
+            next_cap = (next_cap > JAM_QJS_RES_STREAM_MAX_BUF / 2u)
+                ? JAM_QJS_RES_STREAM_MAX_BUF
+                : next_cap * 2u;
+        }
+        uint8_t *grown = (uint8_t *)realloc(rs->buf, next_cap);
+        if (!grown) return -1;
+        rs->buf = grown;
+        rs->buf_cap = next_cap;
+    }
+    memcpy(rs->buf + rs->buf_len, data, len);
+    rs->buf_len += len;
+    return 0;
+}
+
+static JSValue res_stream_enqueue_cb(
+    JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+) {
+    (void)this_val; (void)magic;
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!res_stream_cb_matches(js_ctx, qctx, func_data) || qctx->res_stream.closed || qctx->res_stream.errored) {
+        return JS_FALSE;
+    }
+    if (argc < 1) {
+        return JS_ThrowTypeError(js_ctx, "stream enqueue expects a Uint8Array, ArrayBuffer, or string");
+    }
+    JamQjsResStream *rs = &qctx->res_stream;
+    int rc = 0;
+    if (JS_IsString(argv[0])) {
+        size_t slen = 0u;
+        const char *sptr = JS_ToCStringLen(js_ctx, &slen, argv[0]);
+        if (!sptr) return JS_EXCEPTION;
+        rc = res_stream_append_bytes(rs, (const uint8_t *)sptr, slen);
+        JS_FreeCString(js_ctx, sptr);
+    } else if (JS_GetTypedArrayType(argv[0]) >= 0) {
+        size_t boff = 0u, blen = 0u, bpe = 0u;
+        JSValue backing = JS_GetTypedArrayBuffer(js_ctx, argv[0], &boff, &blen, &bpe);
+        if (JS_IsException(backing)) {
+            return JS_EXCEPTION;
+        }
+        size_t tlen = 0u;
+        uint8_t *tptr = JS_GetArrayBuffer(js_ctx, &tlen, backing);
+        if (!tptr || boff > tlen || blen > tlen - boff) {
+            JS_FreeValue(js_ctx, backing);
+            if (JS_HasException(js_ctx)) {
+                JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+            }
+            return JS_ThrowTypeError(js_ctx, "stream enqueue received detached buffer view");
+        }
+        if (blen > 0u) {
+            rc = res_stream_append_bytes(rs, tptr + boff, blen);
+        }
+        JS_FreeValue(js_ctx, backing);
+    } else if (JS_IsArrayBuffer(argv[0])) {
+        size_t raw_len = 0u;
+        uint8_t *raw_ptr = JS_GetArrayBuffer(js_ctx, &raw_len, argv[0]);
+        if (!raw_ptr) {
+            if (JS_HasException(js_ctx)) {
+                JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+            }
+            return JS_ThrowTypeError(js_ctx, "stream enqueue received detached ArrayBuffer");
+        }
+        if (raw_len > 0u) {
+            rc = res_stream_append_bytes(rs, raw_ptr, raw_len);
+        }
+    } else {
+        return JS_ThrowTypeError(js_ctx, "stream enqueue expects a Uint8Array, ArrayBuffer, or string");
+    }
+    if (rc == -2) {
+        return JS_ThrowRangeError(js_ctx, "stream buffer limit exceeded");
+    }
+    if (rc != 0) {
+        return JS_ThrowOutOfMemory(js_ctx);
+    }
+    rs->pulling = 0u;
+    return JS_TRUE;
+}
+
+static JSValue res_stream_close_cb(
+    JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+) {
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (res_stream_cb_matches(js_ctx, qctx, func_data) && !qctx->res_stream.errored) {
+        qctx->res_stream.closed = 1u;
+        qctx->res_stream.pulling = 0u;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue res_stream_error_cb(
+    JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+) {
+    (void)this_val; (void)magic;
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (res_stream_cb_matches(js_ctx, qctx, func_data) && !qctx->res_stream.closed && !qctx->res_stream.errored) {
+        uint32_t code = 12u;
+        if (argc >= 1 && JS_IsNumber(argv[0])) {
+            uint32_t parsed = 0u;
+            if (JS_ToUint32(js_ctx, &parsed, argv[0]) == 0 && parsed != 0u) {
+                code = parsed;
+            }
+        }
+        qctx->res_stream.errored = 1u;
+        qctx->res_stream.pulling = 0u;
+        qctx->res_stream.error_code = code;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue res_stream_reject_cb(
+    JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+) {
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (res_stream_cb_matches(js_ctx, qctx, func_data) && !qctx->res_stream.closed && !qctx->res_stream.errored) {
+        qctx->res_stream.errored = 1u;
+        qctx->res_stream.pulling = 0u;
+        if (qctx->res_stream.error_code == 0u) {
+            qctx->res_stream.error_code = 12u;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+int32_t jam_qjs_has_active_res_stream(const JamQjsContext *ctx, uint32_t stream_id) {
+    if (!ctx || stream_id == 0u) return 0;
+    return (ctx->res_stream.active && ctx->res_stream.stream_id == stream_id) ? 1 : 0;
+}
+
+int32_t jam_qjs_res_stream_needs_pull(const JamQjsContext *ctx) {
+    if (!ctx) return 0;
+    const JamQjsResStream *rs = &ctx->res_stream;
+    return (rs->active && !rs->pulling && !rs->closed && !rs->errored && rs->buf_off == rs->buf_len) ? 1 : 0;
+}
+
+int32_t jam_qjs_step_res_stream(
+    JamQjsContext *ctx,
+    JamRequestCtx *req,
+    int32_t invoke_pull,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    uint32_t *out_flags
+) {
+    if (!ctx || !ctx->ctx || !out_len || !out_flags) return -1;
+    *out_len = 0u;
+    *out_flags = 0u;
+    JamQjsResStream *rs = &ctx->res_stream;
+    if (!rs->active) {
+        *out_flags = JAM_STREAM_FLAG_CLOSED;
+        return 0;
+    }
+    int oom = 0;
+    if (invoke_pull != 0 && jam_qjs_res_stream_needs_pull(ctx)) {
+        JS_UpdateStackTop(ctx->rt);
+        JSContext *js_ctx = ctx->ctx;
+        ctx->active_req = req;
+        rs->pulling = 1u;
+        JSValue fns[3] = { rs->enqueue_fn, rs->close_fn, rs->error_fn };
+        JSValue rv = JS_Call(js_ctx, rs->pull_fn, rs->body_obj, 3, fns);
+        if (JS_IsException(rv)) {
+            JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+            rs->pulling = 0u;
+            if (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0))) {
+                ctx->active_req = NULL;
+                return 1;
+            }
+            rs->errored = 1u;
+            rs->error_code = 12u;
+        } else {
+            int step_err = 0;
+            if (JS_IsObject(rv)) {
+                JSValue then_fn = JS_GetPropertyStr(js_ctx, rv, "then");
+                if (JS_IsException(then_fn)) {
+                    JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+                    step_err = 1;
+                } else if (JS_IsFunction(js_ctx, then_fn)) {
+                    JSValue gen_val = JS_NewUint32(js_ctx, rs->generation);
+                    JSValue rej_fn = JS_NewCFunctionData2(
+                        js_ctx, res_stream_reject_cb, "onReject", 1, 0, 1, &gen_val
+                    );
+                    JS_FreeValue(js_ctx, gen_val);
+                    if (JS_IsException(rej_fn)) {
+                        JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+                        step_err = 1;
+                    } else {
+                        JSValue args[2] = { JS_UNDEFINED, rej_fn };
+                        JSValue chained = JS_Call(js_ctx, then_fn, rv, 2, args);
+                        if (JS_IsException(chained)) {
+                            JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+                            step_err = 1;
+                        } else {
+                            JS_FreeValue(js_ctx, chained);
+                        }
+                        JS_FreeValue(js_ctx, rej_fn);
+                    }
+                }
+                JS_FreeValue(js_ctx, then_fn);
+            }
+            JS_FreeValue(js_ctx, rv);
+            if (step_err) {
+                if (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0))) {
+                    ctx->active_req = NULL;
+                    return 1;
+                }
+                if (!rs->closed && !rs->errored) {
+                    rs->errored = 1u;
+                    rs->pulling = 0u;
+                    rs->error_code = 12u;
+                }
+            } else {
+                int jrc = drain_qjs_jobs(ctx, req);
+                if (jrc == -1) {
+                    ctx->active_req = NULL;
+                    return 1;
+                }
+                if (jrc == -2) {
+                    if (req && (req->is_timeout || (req->interrupt_flag && *req->interrupt_flag != 0))) {
+                        ctx->active_req = NULL;
+                        return 1;
+                    }
+                    if (!rs->closed && !rs->errored) {
+                        rs->errored = 1u;
+                        rs->pulling = 0u;
+                        rs->error_code = 12u;
+                    }
+                }
+            }
+        }
+        ctx->active_req = NULL;
+    }
+
+    if (jam_qjs_oom_hit(ctx)) {
+        oom = 1;
+        if (!rs->errored) {
+            rs->errored = 1u;
+            rs->pulling = 0u;
+            rs->error_code = 12u;
+        }
+    }
+
+    if (rs->errored) {
+        rs->buf_off = 0u;
+        rs->buf_len = 0u;
+        *out_len = 0u;
+        uint32_t ec = rs->error_code & 0xFFFFu;
+        if (ec == 0u) ec = 12u;
+        uint32_t flags = JAM_STREAM_FLAG_ERRORED | (ec << 16);
+        if (oom || jam_qjs_has_pending_jobs(ctx)) {
+            flags |= JAM_STREAM_FLAG_POISONED;
+        }
+        *out_flags = flags;
+        return 0;
+    }
+
+    size_t pending = rs->buf_len - rs->buf_off;
+    size_t take = (out_buf && out_cap > 0u) ? (pending < out_cap ? pending : out_cap) : 0u;
+    if (take > 0u) {
+        memcpy(out_buf, rs->buf + rs->buf_off, take);
+        rs->buf_off += take;
+        if (rs->buf_off >= rs->buf_len) {
+            rs->buf_off = 0u;
+            rs->buf_len = 0u;
+        }
+    }
+    *out_len = (uint64_t)take;
+    uint32_t flags = 0u;
+    if (rs->buf_off < rs->buf_len) {
+        flags |= JAM_STREAM_FLAG_MORE_BUFFERED;
+    }
+    if (rs->closed) {
+        flags |= JAM_STREAM_FLAG_CLOSED;
+        if (rs->buf_off == rs->buf_len && jam_qjs_has_pending_jobs(ctx)) {
+            flags |= JAM_STREAM_FLAG_POISONED;
+        }
+    }
+    if (rs->pulling) {
+        flags |= JAM_STREAM_FLAG_PULL_PENDING;
+    }
+    *out_flags = flags;
+    return 0;
+}
+
 static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSValue res, int rejected) {
     if (rejected) {
         report_qjs_error_value(req, js_ctx, res, "Unhandled Promise rejection", 0);
@@ -1526,6 +1909,58 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
         JS_FreeValue(js_ctx, res);
         capture_qjs_exception(req, js_ctx);
         return -6;
+    }
+    if (JS_IsObject(body_prop)) {
+        JSValue pull_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamStreamPull");
+        if (JS_IsException(pull_prop)) {
+            JS_FreeValue(js_ctx, body_prop);
+            JS_FreeValue(js_ctx, res);
+            capture_qjs_exception(req, js_ctx);
+            return -6;
+        }
+        if (JS_IsFunction(js_ctx, pull_prop)) {
+            if (req->qjs_ctx) {
+                res_stream_reset(req->qjs_ctx);
+                uint32_t gen = ++req->qjs_ctx->next_res_stream_gen;
+                if (gen == 0u) gen = ++req->qjs_ctx->next_res_stream_gen;
+                JSValue gen_val = JS_NewUint32(js_ctx, gen);
+                JSValue enq_fn = JS_NewCFunctionData2(js_ctx, res_stream_enqueue_cb, "enqueue", 1, 0, 1, &gen_val);
+                JSValue cls_fn = JS_NewCFunctionData2(js_ctx, res_stream_close_cb, "close", 0, 0, 1, &gen_val);
+                JSValue err_fn = JS_NewCFunctionData2(js_ctx, res_stream_error_cb, "error", 1, 0, 1, &gen_val);
+                JS_FreeValue(js_ctx, gen_val);
+                if (JS_IsException(enq_fn) || JS_IsException(cls_fn) || JS_IsException(err_fn)) {
+                    JS_FreeValue(js_ctx, enq_fn);
+                    JS_FreeValue(js_ctx, cls_fn);
+                    JS_FreeValue(js_ctx, err_fn);
+                    JS_FreeValue(js_ctx, pull_prop);
+                    JS_FreeValue(js_ctx, body_prop);
+                    JS_FreeValue(js_ctx, res);
+                    capture_qjs_exception(req, js_ctx);
+                    return -6;
+                }
+                req->qjs_ctx->res_stream.active = 1u;
+                req->qjs_ctx->res_stream.stream_id = req->stream_id;
+                req->qjs_ctx->res_stream.generation = gen;
+                req->qjs_ctx->res_stream.pull_fn = pull_prop;
+                req->qjs_ctx->res_stream.body_obj = body_prop;
+                req->qjs_ctx->res_stream.enqueue_fn = enq_fn;
+                req->qjs_ctx->res_stream.close_fn = cls_fn;
+                req->qjs_ctx->res_stream.error_fn = err_fn;
+            } else {
+                JS_FreeValue(js_ctx, pull_prop);
+                JS_FreeValue(js_ctx, body_prop);
+            }
+            JS_FreeValue(js_ctx, res);
+            req->res_status = status > 0 ? status : 200;
+            req->res_body_ptr = (const uint8_t *)"";
+            req->res_body_len = 0u;
+            req->res_ct_ptr = ct_ptr;
+            req->res_ct_len = ct_len;
+            req->res_ready = 1;
+            req->async_pending = 0;
+            return 0;
+        }
+        JS_FreeValue(js_ctx, pull_prop);
     }
     JSValue body_src = JS_IsUndefined(body_prop) ? res : body_prop;
     size_t blen = 0;
@@ -2041,6 +2476,9 @@ void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
             JS_FreeValue(ctx->ctx, ctx->pending_fetch.result);
         }
         memset(&ctx->pending_fetch, 0, sizeof(ctx->pending_fetch));
+    }
+    if (ctx->res_stream.active && ctx->res_stream.stream_id == stream_id) {
+        res_stream_reset(ctx);
     }
     if (stream_id != 0u) {
         jam_qjs_release_request_handles(ctx);

@@ -3497,3 +3497,96 @@ test "SHM handoffs stay local for small batches and share work when callers queu
     assert hs_can_overlap_shm(8, 10, 3)
     assert !hs_can_overlap_shm(8, 10, 4)
 }
+
+test "HostServer streams sandboxed worker response as chunked HTTP/1.1 including SHM fallback and mid-stream reset" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let p = get_unique_temp_path("test_host_res_stream", "jam")
+        let js = "export default {\n"
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/stream') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/event-stream',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) enqueue('data: a\\n\\n');\n")
+        js.push("            else { enqueue('data: b\\n\\n'); close(); }\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/err') {\n")
+        js.push("      let step = 0;\n")
+        js.push("      return {\n")
+        js.push("        status: 200,\n")
+        js.push("        contentType: 'text/plain',\n")
+        js.push("        body: {\n")
+        js.push("          __jamStreamPull(enqueue, close, error) {\n")
+        js.push("            step += 1;\n")
+        js.push("            if (step === 1) enqueue('partial-wire');\n")
+        js.push("            else error(55);\n")
+        js.push("          }\n")
+        js.push("        }\n")
+        js.push("      };\n")
+        js.push("    }\n")
+        js.push("    return new Response('host-warm');\n")
+        js.push("  }\n")
+        js.push("};\n")
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert false; return },
+        }
+        let sz: [u64; 1] = [0]
+        assert compile_verified_worker_ll(ll, p, mut sz) == 0
+        let art = read_and_verify_artifact_bytes(p) ?? { assert false; return }
+        worker_unlink(p)
+
+        let cfg_raw = "{
+            \"max_workers\": 2,
+            \"max_workers_per_tenant\": 2,
+            \"idle_timeout\": \"60s\",
+            \"workers\": {
+                \"stream\": { \"main\": \"s.jam\", \"max_cpu\": \"500ms\", \"routes\": [{ \"host\": \"stream.test\", \"path_prefix\": \"/\" }] }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(cfg_raw, ".")
+        let cfg = cfg_opt ?? { assert false; return }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { assert false; return }
+        let artifacts: Vec<Vec<u8>> = Vec.new()
+        artifacts.push(move art)
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let hs = hs_new_common(-1, true, zygote, cfg, router, artifacts, 0) ?? { assert false; return }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        // 1. Streaming response over real HostServer + sandboxed worker (exercises SHM fallback -> chunked HTTP/1.1).
+        let r1 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /stream HTTP/1.1\r\nHost: stream.test\r\nConnection: close\r\n\r\n")
+        assert r1.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r1.contains("Transfer-Encoding: chunked\r\n")
+        assert r1.contains("data: a\n\n")
+        assert r1.contains("data: b\n\n")
+        assert r1.ends_with("\r\n0\r\n\r\n")
+
+        // 2. Mid-stream error emits partial chunked bytes and closes TCP WITHOUT 0\r\n\r\n or 502.
+        let r2 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /err HTTP/1.1\r\nHost: stream.test\r\nConnection: close\r\n\r\n")
+        assert r2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r2.contains("partial-wire")
+        assert !r2.contains("0\r\n\r\n")
+        assert !r2.contains("502")
+
+        // 3. Worker remains healthy and serves subsequent request.
+        let r3 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /warm HTTP/1.1\r\nHost: stream.test\r\nConnection: close\r\n\r\n")
+        assert r3.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r3.ends_with("host-warm")
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+    }
+}
