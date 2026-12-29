@@ -67,7 +67,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 **Acceptance:** Passes zero-copy HTTP/1.1 chunked streaming tests, WPT
 `encoding/idlharness.any.js` (57/57), `encoding/streams/` (9/11 passing, 1
-legacy `iso-8859-2` xfail, 1 legacy non-UTF skip), `streams/` (45/74 passing, 20 xfail, 9 skip [5 PENDING, 4 unsupported/tentative]), concurrent streaming SSE across worker pool slots,
+legacy `iso-8859-2` xfail, 1 legacy non-UTF skip), `streams/` (45/74 passing, 25 xfail, 4 skip [unsupported/tentative], 0 pending), concurrent streaming SSE across worker pool slots,
 and full-duplex request-body / AOT streaming ABI tests.
 
 ---

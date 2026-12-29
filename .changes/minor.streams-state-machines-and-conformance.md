@@ -1,0 +1,3 @@
+Fixed WHATWG Streams lifecycle edge cases that could leave promises unsettled when canceling a `tee()` branch on an errored source, closing a backpressured `WritableStream`, releasing a writer lock during an in-flight `abort()`, or canceling/closing a byte stream with pending BYOB reads.
+
+Added `autoAllocateChunkSize` support for byte streams, moved `ReadableStream` async iterator methods onto a shared prototype, corrected `AbortSignal` firing on writable errors (abort-only) and `read({ min })` validation (`TypeError` for non-positive values), and prioritized source errors over destination errors in `pipeTo()`.
