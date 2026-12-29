@@ -1768,6 +1768,41 @@ priv fn hs_close_client(mut hs: HostServer, cidx: u64, now_ns: u64) needs { JamR
     hs.free_clients.push(cidx.to_u32())
 }
 
+priv fn hs_send_corked(mut hs: HostServer, cidx: u64, force_close: bool, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    let total = hs.tx_cork.len()
+    let off: u64 = 0
+    while off < total {
+        let n = JamRuntimeApi.fd_write_some(hs.clients[cidx].fd, hs.tx_cork[off..total])
+        if n > 0 {
+            off += n.to_u64()
+            hs.clients[cidx].last_activity_ns = now_ns
+            continue
+        }
+        if n == -2 {
+            let rem = total - off
+            let spill: Vec<u8> = Vec.with_capacity(rem)
+            for i in off..total { spill.push(hs.tx_cork[i]) }
+            hs.clients[cidx].tx_spill = move spill
+            hs.clients[cidx].tx_off = 0
+            hs.stats.tx_spills += 1u64
+            if force_close { hs.clients[cidx].close_after_tx = true }
+            hs_sync_client_ev(mut hs, cidx)
+            return true
+        }
+        return false
+    }
+    if force_close {
+        return false
+    }
+    let _ = http_conn_sm_on_response_flushed(mut hs.clients[cidx].sm)
+    if hs.clients[cidx].sm.phase == .Closing {
+        return false
+    }
+    hs.clients[cidx].read_muted = false
+    hs_sync_client_ev(mut hs, cidx)
+    return true
+}
+
 // Fast-path write through shared `tx_cork` buffer; only allocates `tx_spill` on partial write / EAGAIN.
 priv fn hs_send_wire_response_raw(
     mut hs: HostServer,
@@ -1786,38 +1821,7 @@ priv fn hs_send_wire_response_raw(
         write_http1_response_into_raw(
             mut hs.tx_cork, is_head, status, raw_ct, false, body, hs.cached_date_hdr, keep_alive && !force_close,
         )
-        let total = hs.tx_cork.len()
-        let off: u64 = 0
-        while off < total {
-            let n = JamRuntimeApi.fd_write_some(hs.clients[cidx].fd, hs.tx_cork[off..total])
-            if n > 0 {
-                off += n.to_u64()
-                hs.clients[cidx].last_activity_ns = now_ns
-                continue
-            }
-            if n == -2 {
-                let rem = total - off
-                let spill: Vec<u8> = Vec.with_capacity(rem)
-                for i in off..total { spill.push(hs.tx_cork[i]) }
-                hs.clients[cidx].tx_spill = move spill
-                hs.clients[cidx].tx_off = 0
-                hs.stats.tx_spills += 1u64
-                if force_close { hs.clients[cidx].close_after_tx = true }
-                hs_sync_client_ev(mut hs, cidx)
-                return true
-            }
-            return false
-        }
-        if force_close {
-            return false
-        }
-        let _ = http_conn_sm_on_response_flushed(mut hs.clients[cidx].sm)
-        if hs.clients[cidx].sm.phase == .Closing {
-            return false
-        }
-        hs.clients[cidx].read_muted = false
-        hs_sync_client_ev(mut hs, cidx)
-        return true
+        return hs_send_corked(mut hs, cidx, force_close, now_ns)
     }
 
     let buf: Vec<u8> = Vec.with_capacity(256 + body.len())
@@ -4128,10 +4132,12 @@ priv fn hs_writer(tx: std.sync.Channel<HttpWrite>, rx: std.sync.Channel<HttpWrit
     }
 }
 
-priv fn hs_submit_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, now_ns: u64) -> bool {
+// Pin only the client descriptor. The job owns its wire bytes, so neither
+// the shared worker slot nor the reactor scratch buffers need to stay live.
+priv fn hs_handoff_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, keep_alive: bool) -> bool {
     if hs.pending_writes >= HTTP_WRITER_CAP || hs.tx_cork.len() > HTTP_WRITER_BYTES
         || !hs.clients[ci].rx_spill.is_empty() || !hs.clients[ci].tx_spill.is_empty()
-        || !hs.clients[ci].in_flight_ka || hs.clients[ci].write_pending
+        || !keep_alive || hs.clients[ci].write_pending
     { return false }
     let bytes = std.mem.take(mut hs.clients[ci].tx_spill)
     bytes.push_bytes(hs.tx_cork)
@@ -4139,10 +4145,20 @@ priv fn hs_submit_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, now_ns: u
     if pipe.tx.try_send(move job) is .Err(_) { return false }
     hs.pending_writes += 1
     hs.clients[ci].write_pending = true
+    true
+}
+
+priv fn hs_queue_completed_response(mut hs: HostServer, ci: u64, now_ns: u64) {
     hs_clear_client_waiter(mut hs, ci)
     hs_release_client_worker_slot(mut hs, ci, now_ns)
     let _ = http_conn_sm_on_response_queued(mut hs.clients[ci].sm)
     hs.served += 1
+}
+
+priv fn hs_submit_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, now_ns: u64) -> bool {
+    let ka = hs.clients[ci].in_flight_ka
+    if !hs_handoff_write(mut hs, pipe, ci, ka) { return false }
+    hs_queue_completed_response(mut hs, ci, now_ns)
     true
 }
 
@@ -4188,7 +4204,26 @@ priv fn hs_collect_writes(mut hs: HostServer, pipe: HttpWriter, now_ns: u64, dra
     }
 }
 
-priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { JamRuntimeApi } {
+priv fn hs_reclaim_writes(mut hs: HostServer, writer: Option<HttpWriter>, now_ns: u64) needs { JamRuntimeApi } {
+    // Take any unstarted writes back before polling. At most one write
+    // can still be executing. Other clients can advance in the next turn.
+    if writer is .Some(pipe) {
+        while hs.pending_writes > 0 {
+            if pipe.tx.try_recv() is .Ok(job) {
+                let local = move job
+                local.written = JamRuntimeApi.fd_write_some(local.fd, local.bytes)
+                hs_finish_write(mut hs, move local, now_ns)
+            } else { break }
+        }
+        hs_collect_writes(mut hs, pipe, now_ns, false)
+    }
+}
+
+priv fn hs_can_overlap_shm(busy: u64, waiters: u32, pending: u64) -> bool {
+    busy >= 4 && (waiters == 0 || pending < busy / 2)
+}
+
+priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<HttpWriter>) -> u32 needs { JamRuntimeApi } {
     if hs.shm_busy_workers.is_empty() {
         return 0u32
     }
@@ -4243,10 +4278,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { 
             }
             let is_head = hs.clients[cidx].in_flight_is_head
             let ka = hs.clients[cidx].in_flight_ka
-            hs_clear_client_waiter(mut hs, cidx)
-            hs_release_client_worker_slot(mut hs, cidx, now_ns)
-            let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
-            hs.served += 1
+            hs_queue_completed_response(mut hs, cidx, now_ns)
             let stay = true
             hs_refresh_date(mut hs, now_ns)
             if hs.clients[cidx].tx_spill.is_empty() && body_len + 1024 <= HTTP_CORK_CAP {
@@ -4254,37 +4286,16 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { 
                     mut hs.tx_cork, is_head, status, hs.clients[cidx].res_ct_buf, false,
                     hs.rx_scratch[ct_len..ct_len + body_len], hs.cached_date_hdr, ka,
                 )
-                let total = hs.tx_cork.len()
-                let off: u64 = 0
-                while off < total {
-                    let n = JamRuntimeApi.fd_write_some(hs.clients[cidx].fd, hs.tx_cork[off..total])
-                    if n > 0 {
-                        off += n.to_u64()
-                        hs.clients[cidx].last_activity_ns = now_ns
-                        continue
-                    }
-                    if n == -2 {
-                        let rem = total - off
-                        let spill: Vec<u8> = Vec.with_capacity(rem)
-                        for i in off..total { spill.push(hs.tx_cork[i]) }
-                        hs.clients[cidx].tx_spill = move spill
-                        hs.clients[cidx].tx_off = 0
-                        hs.stats.tx_spills += 1u64
-                        hs_sync_client_ev(mut hs, cidx)
-                        break
-                    }
-                    stay = false
-                    break
-                }
-                if stay && hs.clients[cidx].tx_spill.is_empty() {
-                    let _ = http_conn_sm_on_response_flushed(mut hs.clients[cidx].sm)
-                    if hs.clients[cidx].sm.phase == .Closing {
-                        stay = false
-                    } else {
-                        hs.clients[cidx].read_muted = false
-                        hs_sync_client_ev(mut hs, cidx)
+                // One eventfd can represent many completions. Use the busy
+                // list at poll entry to decide when to overlap sends. With
+                // waiters, split the work to avoid a long writer backlog.
+                let handed_off = false
+                if writer is .Some(pipe) {
+                    if hs_can_overlap_shm(n, hs.pool.total_waiters, hs.pending_writes) {
+                        handed_off = hs_handoff_write(mut hs, pipe, cidx, ka)
                     }
                 }
+                if !handed_off { stay = hs_send_corked(mut hs, cidx, false, now_ns) }
             } else {
                 let buf: Vec<u8> = Vec.with_capacity(256 + body_len)
                 write_http1_response_into_raw(
@@ -4384,33 +4395,34 @@ priv fn hs_step_tx(
     if hs.pool.total_waiters > 0u32 && (wait_ms < 0 || wait_ms > 25) {
         wait_ms = 25
     }
+    let pending_at_entry = hs.pending_writes
     // Never sleep in epoll with a write completion outstanding. If no
     // other work is ready, sleep on the completion channel instead.
     if hs.pending_writes != 0 {
         wait_ms = 0
         if !hs.shm_busy_workers.is_empty() {
             let pre_now = JamRuntimeApi.now_ns()
-            if hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
+            if hs_poll_shm_completions(mut hs, pre_now, writer) > 0u32 {
                 hs_drain_waiters(mut hs, pre_now)
                 hs_flush_dirty_workers(mut hs, pre_now)
             }
         }
     } else if !hs.shm_busy_workers.is_empty() {
         let pre_now = JamRuntimeApi.now_ns()
-        if hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
+        if hs_poll_shm_completions(mut hs, pre_now, writer) > 0u32 {
             hs_drain_waiters(mut hs, pre_now)
             hs_flush_dirty_workers(mut hs, pre_now)
             wait_ms = 0
         } else {
             let spun = hs_spin_wait_shm(hs)
-            if spun && hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
+            if spun && hs_poll_shm_completions(mut hs, pre_now, writer) > 0u32 {
                 hs.stats.shm_host_spin_hits += 1u64
                 hs_drain_waiters(mut hs, pre_now)
                 hs_flush_dirty_workers(mut hs, pre_now)
                 wait_ms = 0
             } else {
                 hs_set_all_shm_host_sleeping(hs, 1)
-                if hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
+                if hs_poll_shm_completions(mut hs, pre_now, writer) > 0u32 {
                     hs_set_all_shm_host_sleeping(hs, 0)
                     hs_drain_waiters(mut hs, pre_now)
                     hs_flush_dirty_workers(mut hs, pre_now)
@@ -4421,6 +4433,11 @@ priv fn hs_step_tx(
     }
     let ready = JamRuntimeApi.ev_wait(hs.ev_fd, mut tokens, mut events, wait_ms)
     hs_set_all_shm_host_sleeping(hs, 0)
+    // SHM may already have submitted writes before the poll. On an
+    // interrupted or failed wait, do not strand them in the input queue.
+    if ready < 0 && hs.pending_writes > pending_at_entry {
+        hs_reclaim_writes(mut hs, writer, JamRuntimeApi.now_ns())
+    }
     if ready == -2 {
         return true
     }
@@ -4434,7 +4451,11 @@ priv fn hs_step_tx(
         hs_sample_memory(mut hs, now_ns)
     }
 
-    if writer is .Some(pipe) { hs_collect_writes(mut hs, pipe, now_ns, ready == 0) }
+    if writer is .Some(pipe) {
+        // A pre-poll SHM completion forces a zero-timeout poll. Let the
+        // reactor take back unstarted jobs below before waiting on them.
+        hs_collect_writes(mut hs, pipe, now_ns, ready == 0 && hs.pending_writes == pending_at_entry)
+    }
     // Drain any completed SHM fast-path workers before servicing socket events.
     for i in 0..ready.to_u64() {
         if conn_token_kind(tokens[i]) == TOKEN_KIND_SHM_DONE && hs.shm_done_efd >= 0 {
@@ -4442,7 +4463,7 @@ priv fn hs_step_tx(
         }
     }
     if !hs.shm_busy_workers.is_empty() {
-        if hs_poll_shm_completions(mut hs, now_ns) > 0u32 && hs.pool.total_waiters > 0u32 {
+        if hs_poll_shm_completions(mut hs, now_ns, writer) > 0u32 && hs.pool.total_waiters > 0u32 {
             hs_drain_waiters(mut hs, now_ns)
         }
     }
@@ -4832,18 +4853,7 @@ priv fn hs_step_tx(
     hs_drain_waiters(mut hs, now_ns)
     hs_flush_dirty_workers(mut hs, now_ns)
 
-    // Take any unstarted writes back before polling. At most one write
-    // can still be executing. Other clients can advance in the next turn.
-    if writer is .Some(pipe) {
-        while hs.pending_writes > 0 {
-            if pipe.tx.try_recv() is .Ok(job) {
-                let local = move job
-                local.written = JamRuntimeApi.fd_write_some(local.fd, local.bytes)
-                hs_finish_write(mut hs, move local, now_ns)
-            } else { break }
-        }
-        hs_collect_writes(mut hs, pipe, now_ns, false)
-    }
+    hs_reclaim_writes(mut hs, writer, now_ns)
     if now_ns >= hs.last_sweep_ns && (now_ns - hs.last_sweep_ns) >= HTTP_SWEEP_INTERVAL_NS {
         if hs.memory.interval_ms == 0 && !hs.memory.levels.is_empty() {
             hs_sample_memory(mut hs, now_ns)
