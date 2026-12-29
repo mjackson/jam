@@ -913,9 +913,12 @@ JamWorkerRt *jam_worker_rt_open(
         return NULL;
     }
 
-    /* Pre-initialize OpenSSL 3 default provider & DRBG in this forked worker BEFORE seccomp-bpf sealing
-     * whenever the worker may initialize QuickJS-NG (matches `pure_aot` check below), so WebCrypto
-     * works without relaxing the zero-FS seccomp allowlist. */
+    /* Pre-initialize OpenSSL 3 default provider & DRBG and pin worker timezone to UTC
+     * in this forked worker BEFORE seccomp-bpf sealing so WebCrypto and Date/localtime_r
+     * work without relaxing the zero-FS seccomp allowlist (glibc skips /etc/localtime when
+     * TZ is explicitly set to "UTC"). */
+    (void)setenv("TZ", "UTC", 1);
+    tzset();
     int pre_pure_aot = (flags & JAM_WORKER_FLAG_PURE_AOT) != 0u
         && fallback_len == 0u
         && thunk_count == 0u;
