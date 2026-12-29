@@ -90,11 +90,11 @@ export default {
 };
 ```
 
-When a worker uses dynamic JavaScript features, built-in Web APIs like `URL` or `TextEncoder`, or multiple modules, `jam build` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target.
+When a worker uses dynamic JavaScript features, built-in Web APIs like `URL` or `TextEncoder`, or multiple modules, `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target.
 
 ## Multi-File Projects
 
-You can split workers across multiple TypeScript/JavaScript ESM modules, CommonJS modules, and `.json` files. `jam build` resolves and bundles the dependency graph into a single `.jam` artifact.
+You can split workers across multiple TypeScript/JavaScript ESM modules, CommonJS modules, and `.json` files. `jam` resolves and bundles the dependency graph automatically when serving or building.
 
 From [`examples/multi-file/`](../examples/multi-file/):
 
@@ -131,13 +131,12 @@ export default {
 };
 ```
 
-Build and run it just like a single-file worker:
+Run it directly just like a single-file worker:
 
 ```sh
-jam build examples/multi-file/index.ts -o pricing.jam
-jam serve pricing.jam --port 8787
+jam serve examples/multi-file/index.ts --port 8787
 ```
 
 ---
 
-[← 1. Getting Started](./01-getting-started.md) · [Table of Contents](./README.md) · [3. Building & Packaging →](./03-building-and-packaging.md)
+[← 1. Getting Started](./01-getting-started.md) · [Table of Contents](./README.md) · [3. Serving Workers →](./03-serving-workers.md)

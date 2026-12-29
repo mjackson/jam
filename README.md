@@ -23,7 +23,7 @@ npm install -g jam
 
 Or download a standalone archive directly from [GitHub Releases](https://github.com/mjackson/jam/releases).
 
-> **Note:** `jam build` invokes your system `clang` to compile LLVM IR into a flat `.jam` object image (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). `jam serve` requires no external toolchain.
+> **Note:** Compiling `.ts`/`.js` workers (`jam serve worker.ts` or `jam build`) invokes your system `clang` to produce a flat `.jam` object image (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). Serving prebuilt `.jam` artifacts (`jam serve worker.jam`) requires no external toolchain.
 
 ## Quick Example
 
@@ -39,11 +39,10 @@ export default {
 };
 ```
 
-Build and run it as a verified flat `.jam` image:
+Run it directly over HTTP (or pre-build a `.jam` artifact for production with `jam build worker.ts -o worker.jam`):
 
 ```sh
-jam build worker.ts -o worker.jam
-jam serve worker.jam --port 8787
+jam serve worker.ts --port 8787
 ```
 
 ```sh
@@ -86,7 +85,7 @@ Snapshot measured on Apple Silicon macOS (see [DEVELOPMENT.md](DEVELOPMENT.md#be
 
 ## Documentation
 
-- [User Guide](docs/README.md) — Book-style guide to installing `jam`, writing and building workers, serving `.jam` binaries, security/isolation, and built-in Web APIs.
+- [User Guide](docs/README.md) — Book-style guide to installing `jam`, writing and serving workers, security/isolation, production `.jam` builds, and built-in Web APIs.
 - [Examples](examples/) — Runnable worker apps covering pure-AOT compute, Web Standards APIs, and multi-file bundling.
 
 ## License
