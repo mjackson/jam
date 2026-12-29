@@ -67,7 +67,7 @@ check-c:
 	python3 scripts/check_c.py
 
 scripts-test:
-	python3 -m unittest scripts/test_check_c.py bench/box/test_benchbox.py
+	python3 -m unittest scripts/test_changes.py scripts/test_check_c.py bench/box/test_benchbox.py
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam
@@ -84,13 +84,13 @@ bench-box-test:
 	node --test bench/box/http-ab.test.mjs
 
 changes-validate:
-	node scripts/changes-validate.mjs
+	python3 scripts/changes_validate.py
 
 changes-preview:
-	node scripts/changes-preview.mjs
+	python3 scripts/changes_preview.py
 
 package: check-c
-	BLOOD="$(BLOOD)" node tools/package.mjs
+	BLOOD="$(BLOOD)" python3 scripts/package.py
 
 clean:
 	rm -f ./jam .cache/jam-wpt .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance

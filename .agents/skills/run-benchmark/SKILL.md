@@ -52,7 +52,7 @@ export JAM_SERVER_CPUS=0,1,2,4,5,6
 ```
 
 - `sync [ref]` transfers a committed source archive (`workspace.blood`, `Makefile`, `packages`, `scripts`, and conditional `package.lock`, `tools`, `bench`, `examples`), excluding local caches and credentials, and atomically replaces `/home/jamrun/src`. Release binaries in `~/bins` and results in `~/results` survive syncs.
-- `build <name>` runs `blood build --release --lto thin --opt 3` for `jam.main` (and `jam_bench.main` if `tools/bench/package.blood` exists), matching `tools/package.mjs`, and records compiler metadata plus `readelf -p .comment` in `~/bins/<name>.toolchain`.
+- `build <name>` runs `blood build --release --lto thin --opt 3` for `jam.main` (and `jam_bench.main` if `tools/bench/package.blood` exists), matching `scripts/package.py`, and records compiler metadata plus `readelf -p .comment` in `~/bins/<name>.toolchain`.
 - `prepare` installs and SHA-256-verifies the pinned Linux x86-64 `oha` (`v1.17.0`) binary into `~/bin/oha` and prints host CPU topology and tool versions.
 - `bench <result> <build> [reqs] [concurrency] [density]` runs `bins/<build>-bench` (pinned with `JAM_SERVER_CPUS` if set) and saves metadata plus output to `.cache/bench/results/<result>.txt`.
 - `exec <cmd> [args...]` runs inspection commands as `jamrun`.
