@@ -100,6 +100,67 @@ priv struct PoolCounters {
 priv struct PoolLevel {
     dir: str
     last: PoolCounters
+    high_fd: i32 = -1
+    current_fd: i32 = -1
+    previous_high: Option<u64> = .None
+}
+
+// A fresh open or first read of a kernfs file can charge the host cgroup
+// and put the HTTP loop to sleep in mem_cgroup_handle_over_high. Prime the
+// two tiny snapshots at startup. The ordinary path works without them.
+priv fn pool_snapshot(fd: i32) -> Option<u64> needs { JamRuntimeApi } {
+    let buf: [u8; 32] = [0; 32]
+    let n = JamRuntimeApi.read_counter(fd, mut buf)
+    if n <= 0 || n.to_u64() >= buf.len() || buf[n.to_u64() - 1] != 10 { return .None }
+    let text = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? { return .None }
+    pool_parse_counter(text)
+}
+
+priv fn pool_level_close(mut level: PoolLevel) needs { JamRuntimeApi } {
+    if level.high_fd >= 0 { JamRuntimeApi.fd_close(level.high_fd) }
+    if level.current_fd >= 0 { JamRuntimeApi.fd_close(level.current_fd) }
+    level.high_fd = -1
+    level.current_fd = -1
+    level.previous_high = .None
+}
+
+priv fn pool_level_open(dir: str) -> PoolLevel needs { JamRuntimeApi } {
+    let level = PoolLevel { dir: dir.clone(), last: pool_counters(dir) }
+    level.high_fd = JamRuntimeApi.open_counter("$dir/memory.high")
+    if level.high_fd < 0 { return move level }
+    level.current_fd = JamRuntimeApi.open_counter("$dir/memory.current")
+    level.previous_high = pool_snapshot(level.high_fd)
+    if level.current_fd < 0 || level.previous_high.is_none() || pool_snapshot(level.current_fd).is_none() {
+        pool_level_close(mut level)
+    }
+    move level
+}
+
+// Only a downward edge qualifies. A small overshoot can be harmless. A
+// deficit larger than 1/32 of the new budget warrants one immediate trim
+// before the kernel can throttle the observer itself. Subtract, don't multiply.
+priv fn pool_severe_cut(previous: u64, high: u64, used: u64) -> bool {
+    high < previous && used > high && used - high > high / 32
+}
+
+priv fn pool_check_cuts(mut levels: Vec<PoolLevel>) -> bool needs { JamRuntimeApi } {
+    let urgent = false
+    for i in 0..levels.len() {
+        if levels[i].high_fd < 0 { continue }
+        let high = pool_snapshot(levels[i].high_fd) ?? {
+            pool_level_close(mut levels[i])
+            continue
+        }
+        let old = levels[i].previous_high ?? high
+        levels[i].previous_high = .Some(high)
+        if high >= old { continue }
+        let used = pool_snapshot(levels[i].current_fd) ?? {
+            pool_level_close(mut levels[i])
+            continue
+        }
+        if pool_severe_cut(old, high, used) { urgent = true }
+    }
+    urgent
 }
 
 priv fn pool_delta(old: Option<u64>, value: Option<u64>) -> u64 {
@@ -171,6 +232,9 @@ priv fn pool_feedback(near_soft: bool, prev: PoolCounters, cur: PoolCounters) ->
 }
 
 priv fn pool_sample_pressure(mut levels: Vec<PoolLevel>) -> PoolPressure needs { JamRuntimeApi } {
+    // Check every visible level before opening any other file, including
+    // files in an otherwise healthy ancestor of the constrained cgroup.
+    if pool_check_cuts(mut levels) { return .Tight }
     let result = PoolPressure.Room
     for i in 0..levels.len() {
         let dir = levels[i].dir

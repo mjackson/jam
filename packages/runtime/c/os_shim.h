@@ -65,6 +65,8 @@ uint64_t jam_os_pid_rss_bytes(int32_t pid);
 uint64_t jam_os_pid_footprint_bytes(int32_t pid);
 
 int64_t jam_os_file_size(const uint8_t *path, size_t path_len);
+int32_t jam_os_open_counter(const uint8_t *path, size_t path_len);
+int32_t jam_os_read_counter(int32_t fd, uint8_t *buf, size_t cap);
 int32_t jam_os_watch_changes(int32_t fd, const uint8_t *path, size_t path_len);
 int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap);
 int32_t jam_os_write_file(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len);

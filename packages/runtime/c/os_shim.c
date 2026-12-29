@@ -782,6 +782,30 @@ int32_t jam_os_watch_changes(int32_t fd, const uint8_t *path, size_t path_len) {
 #endif
 }
 
+/* Keep the kernfs file and its read buffer across samples. Policy, paths,
+ * value parsing and ownership of the returned descriptor stay in Blood. */
+int32_t jam_os_open_counter(const uint8_t *path, size_t path_len) {
+    char cpath[512];
+    if (copy_cpath(path, path_len, cpath) != 0) return -1;
+    int fd = open(cpath, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    return (int32_t)fd;
+}
+
+int32_t jam_os_read_counter(int32_t fd, uint8_t *buf, size_t cap) {
+    if (fd < 0 || !buf || cap == 0 || cap > (size_t)INT32_MAX) return -1;
+    ssize_t n;
+    do {
+        n = pread(fd, buf, cap, 0);
+    } while (n < 0 && errno == EINTR);
+    return n < 0 ? -1 : (int32_t)n;
+}
+
 int64_t jam_os_file_size(const uint8_t *path, size_t path_len) {
     char cpath[512];
     if (copy_cpath(path, path_len, cpath) != 0) return -1;
