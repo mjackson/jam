@@ -66,7 +66,7 @@ lint: check-c
 
 test: check wpt-fixtures node-tests-fixtures
 	$(BLOOD) lint $(PKGS)
-	$(BLOOD) test --all-reaching $(PKGS)
+	$(BLOOD) test $(PKGS) --all-reaching
 
 test-san: check wpt-fixtures node-tests-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --asan

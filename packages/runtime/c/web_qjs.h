@@ -111,6 +111,9 @@ int32_t jam_web_buf_decode(
     const uint8_t *input, size_t input_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_buf_is_utf8(const uint8_t *raw, size_t raw_len);
+int32_t jam_web_buf_is_ascii(const uint8_t *raw, size_t raw_len);
+int32_t jam_web_buf_is_latin1_utf16(const uint8_t *utf16le, size_t utf16le_len);
 uint32_t jam_web_dom_exception_code(const uint8_t *name, size_t name_len);
 
 /* Direct Blood `@c_fn("jam_web_crypto_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
