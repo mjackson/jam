@@ -16,7 +16,12 @@ static bool is_supported_builtin_name(const char *name) {
            strcmp(name, "node:util") == 0 ||
            strcmp(name, "node:util/types") == 0 ||
            strcmp(name, "node:buffer") == 0 ||
-           strcmp(name, "node:test") == 0;
+           strcmp(name, "node:test") == 0 ||
+           strcmp(name, "node:process") == 0 ||
+           strcmp(name, "node:timers") == 0 ||
+           strcmp(name, "node:timers/promises") == 0 ||
+           strcmp(name, "node:assert") == 0 ||
+           strcmp(name, "node:assert/strict") == 0;
 }
 
 char *jam_web_node_module_normalize(JSContext *ctx, const char *base_name, const char *name, void *opaque) {
@@ -256,6 +261,45 @@ JSModuleDef *jam_web_node_module_loader(JSContext *ctx, const char *module_name,
             "mock", "run",
         };
         return create_builtin_module(ctx, module_name, jam_node_init_test_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
+    }
+    if (strcmp(module_name, "node:process") == 0) {
+        static const char *const kExp[] = {
+            "default", "env", "version", "versions", "platform", "arch",
+            "argv", "argv0", "execArgv", "execPath", "pid", "ppid",
+            "title", "exitCode", "features", "allowedNodeEnvironmentFlags",
+            "cwd", "uptime", "hrtime", "nextTick", "emitWarning",
+            "setUncaughtExceptionCaptureCallback", "hasUncaughtExceptionCaptureCallback",
+            "on", "once", "off", "emit", "addListener", "removeListener",
+            "removeAllListeners", "listeners", "rawListeners", "listenerCount",
+            "eventNames", "setMaxListeners", "getMaxListeners",
+        };
+        return create_builtin_module(ctx, module_name, jam_node_init_process_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
+    }
+    if (strcmp(module_name, "node:timers") == 0) {
+        static const char *const kExp[] = {
+            "default", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+            "setImmediate", "clearImmediate", "promises",
+        };
+        return create_builtin_module(ctx, module_name, jam_node_init_timers_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
+    }
+    if (strcmp(module_name, "node:timers/promises") == 0) {
+        static const char *const kExp[] = {
+            "default", "setTimeout", "setImmediate", "setInterval", "scheduler",
+        };
+        return create_builtin_module(ctx, module_name, jam_node_init_timers_promises_module, kExp, sizeof(kExp) / sizeof(kExp[0]));
+    }
+    if (strcmp(module_name, "node:assert") == 0 || strcmp(module_name, "node:assert/strict") == 0) {
+        static const char *const kExp[] = {
+            "default", "AssertionError", "Assert", "ok", "fail",
+            "equal", "notEqual", "strictEqual", "notStrictEqual",
+            "deepEqual", "notDeepEqual", "deepStrictEqual", "notDeepStrictEqual",
+            "partialDeepStrictEqual", "throws", "doesNotThrow",
+            "rejects", "doesNotReject", "ifError", "match", "doesNotMatch", "strict",
+        };
+        JSModuleInitFunc *fn = strcmp(module_name, "node:assert/strict") == 0
+            ? jam_node_init_assert_strict_module
+            : jam_node_init_assert_module;
+        return create_builtin_module(ctx, module_name, fn, kExp, sizeof(kExp) / sizeof(kExp[0]));
     }
     JS_ThrowReferenceError(ctx, "Cannot find module '%s'", module_name);
     return NULL;

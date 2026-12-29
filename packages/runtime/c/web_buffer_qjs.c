@@ -432,6 +432,18 @@ static JSValue buf_new_over_ab(JSContext *ctx, JSValueConst ab, JSValueConst off
             len = (size_t)lf;
         }
     }
+    if (!has_len) {
+        JSValue av[2] = { JS_DupValue(ctx, ab), JS_NewInt64(ctx, (int64_t)off) };
+        JSValue view = JS_NewTypedArray(ctx, 2, av, JS_TYPED_ARRAY_UINT8);
+        JS_FreeValue(ctx, av[0]);
+        JS_FreeValue(ctx, av[1]);
+        if (JS_IsException(view)) return JS_EXCEPTION;
+        if (JS_SetPrototype(ctx, view, proto) < 0) {
+            JS_FreeValue(ctx, view);
+            return JS_EXCEPTION;
+        }
+        return view;
+    }
     return u8_subarray_proto(ctx, ab, off, off + len, proto);
 }
 

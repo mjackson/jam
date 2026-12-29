@@ -2422,6 +2422,7 @@ typedef struct EqCtx {
     size_t len;
     bool skip_proto;
     bool partial;
+    bool loose;
 } EqCtx;
 
 static int boxed_kind(JSContext *ctx, JSValueConst v) {
@@ -2483,8 +2484,24 @@ static JSValue unbox_val(JSContext *ctx, JSValueConst v, int kind) {
 }
 
 static bool deep_eq(JSContext *ctx, EqCtx *ec, JSValueConst a, JSValueConst b) {
-    if (JS_IsSameValue(ctx, a, b) == 1) return true;
-    if (!JS_IsObject(a) || !JS_IsObject(b)) return false;
+    if (ec->loose) {
+        if (JS_IsStrictEqual(ctx, a, b) == 1) return true;
+        if (!JS_IsObject(a) || !JS_IsObject(b)) {
+            const char *src = "(function(x, y) { return x == y; })";
+            JSValue fn = JS_Eval(ctx, src, strlen(src), "<deepEq>", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(fn)) { jam_node_clear_pending_exception(ctx); return false; }
+            JSValue args[2] = { a, b };
+            JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+            JS_FreeValue(ctx, fn);
+            if (JS_IsException(r)) { jam_node_clear_pending_exception(ctx); return false; }
+            bool ok = JS_ToBool(ctx, r) != 0;
+            JS_FreeValue(ctx, r);
+            return ok;
+        }
+    } else {
+        if (JS_IsSameValue(ctx, a, b) == 1) return true;
+        if (!JS_IsObject(a) || !JS_IsObject(b)) return false;
+    }
 
     uintptr_t pa = (uintptr_t)JS_VALUE_GET_PTR(a);
     uintptr_t pb = (uintptr_t)JS_VALUE_GET_PTR(b);
@@ -2493,7 +2510,7 @@ static bool deep_eq(JSContext *ctx, EqCtx *ec, JSValueConst a, JSValueConst b) {
     }
     if (ec->len >= NODE_DEEP_EQ_MAX_PAIRS) return false;
 
-    if (!ec->skip_proto && !ec->partial) {
+    if (!ec->skip_proto && !ec->partial && !ec->loose) {
         JSValue pta = JS_GetPrototype(ctx, a);
         JSValue ptb = JS_GetPrototype(ctx, b);
         bool same_p = (JS_VALUE_GET_PTR(pta) == JS_VALUE_GET_PTR(ptb));
@@ -2549,10 +2566,28 @@ static bool deep_eq(JSContext *ctx, EqCtx *ec, JSValueConst a, JSValueConst b) {
         if (!eq) { ec->len = save_len; return false; }
     }
 
+    {
+        JamWebCtx *wc_ab = jam_web_get_ctx(ctx);
+        bool sab_a = wc_ab && wc_ab->cid_sab != 0 && JS_GetClassID(a) == wc_ab->cid_sab;
+        bool sab_b = wc_ab && wc_ab->cid_sab != 0 && JS_GetClassID(b) == wc_ab->cid_sab;
+        bool ab_a = JS_IsArrayBuffer(a) || sab_a;
+        bool ab_b = JS_IsArrayBuffer(b) || sab_b;
+        if (ab_a || ab_b) {
+            if (!(ab_a && ab_b && sab_a == sab_b)) { ec->len = save_len; return false; }
+            size_t sza = 0, szb = 0;
+            const uint8_t *pa_buf = JS_GetArrayBuffer(ctx, &sza, a);
+            const uint8_t *pb_buf = JS_GetArrayBuffer(ctx, &szb, b);
+            eq = (pa_buf && pb_buf &&
+                  (ec->partial ? (sza >= szb && (szb == 0 || memcmp(pa_buf, pb_buf, szb) == 0))
+                               : (sza == szb && (sza == 0 || memcmp(pa_buf, pb_buf, sza) == 0))));
+            if (!eq) { ec->len = save_len; return false; }
+        }
+    }
+
     int taa = JS_GetTypedArrayType(a);
     int tab = JS_GetTypedArrayType(b);
     if (taa >= 0 || tab >= 0) {
-        if (taa < 0 || tab < 0 || (!ec->skip_proto && taa != tab)) {
+        if (taa < 0 || tab < 0 || ((!ec->skip_proto || ec->loose) && taa != tab)) {
             ec->len = save_len; return false;
         }
         size_t boa = 0, bla = 0, bpea = 1, bob = 0, blb = 0, bpeb = 1;
@@ -2566,8 +2601,30 @@ static bool deep_eq(JSContext *ctx, EqCtx *ec, JSValueConst a, JSValueConst b) {
         size_t sza = 0, szb = 0;
         uint8_t *dpa = JS_GetArrayBuffer(ctx, &sza, aba);
         uint8_t *dpb = JS_GetArrayBuffer(ctx, &szb, abb);
-        eq = (dpa && dpb && bla == blb && boa + bla <= sza && bob + blb <= szb &&
-              (bla == 0 || memcmp(dpa + boa, dpb + bob, bla) == 0));
+        eq = (dpa && dpb && boa + bla <= sza && bob + blb <= szb &&
+              (ec->partial ? (bla >= blb && (blb == 0 || memcmp(dpa + boa, dpb + bob, blb) == 0))
+                           : (bla == blb && (bla == 0 || memcmp(dpa + boa, dpb + bob, bla) == 0))));
+        if (!eq && ec->loose && dpa && dpb && bla == blb && bpea == bpeb && bpea > 0 &&
+            (taa == JS_TYPED_ARRAY_FLOAT32 || taa == JS_TYPED_ARRAY_FLOAT64 ||
+             taa == JS_TYPED_ARRAY_FLOAT16)) {
+            size_t cnt = bla / bpea;
+            bool ok_f = true;
+            for (size_t i = 0; i < cnt && ok_f; i++) {
+                JSValue va = JS_GetPropertyUint32(ctx, a, (uint32_t)i);
+                JSValue vb = JS_GetPropertyUint32(ctx, b, (uint32_t)i);
+                double da = 0.0, db = 0.0;
+                if (JS_IsException(va) || JS_IsException(vb) ||
+                    JS_ToFloat64(ctx, &da, va) != 0 || JS_ToFloat64(ctx, &db, vb) != 0) {
+                    jam_node_clear_pending_exception(ctx);
+                    ok_f = false;
+                } else {
+                    ok_f = (da == db);
+                }
+                JS_FreeValue(ctx, va);
+                JS_FreeValue(ctx, vb);
+            }
+            eq = ok_f;
+        }
         JS_FreeValue(ctx, aba);
         JS_FreeValue(ctx, abb);
         if (!eq) { ec->len = save_len; return false; }
@@ -2685,27 +2742,46 @@ static bool deep_eq(JSContext *ctx, EqCtx *ec, JSValueConst a, JSValueConst b) {
     return eq;
 }
 
+bool jam_node_is_deep_strict_equal(JSContext *ctx, JSValueConst a, JSValueConst b, bool skip_proto) {
+    EqCtx ec;
+    ec.len = 0;
+    ec.skip_proto = skip_proto;
+    ec.partial = false;
+    ec.loose = false;
+    return deep_eq(ctx, &ec, a, b);
+}
+
+bool jam_node_is_partial_deep_strict_equal(JSContext *ctx, JSValueConst a, JSValueConst b) {
+    EqCtx ec;
+    ec.len = 0;
+    ec.skip_proto = false;
+    ec.partial = true;
+    ec.loose = false;
+    return deep_eq(ctx, &ec, a, b);
+}
+
+bool jam_node_is_deep_equal(JSContext *ctx, JSValueConst a, JSValueConst b) {
+    EqCtx ec;
+    ec.len = 0;
+    ec.skip_proto = true;
+    ec.partial = false;
+    ec.loose = true;
+    return deep_eq(ctx, &ec, a, b);
+}
+
 static JSValue util_is_deep_strict_equal(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     JSValueConst a = argc >= 1 ? argv[0] : JS_UNDEFINED;
     JSValueConst b = argc >= 2 ? argv[1] : JS_UNDEFINED;
     bool skip_proto = (argc >= 3 && JS_IsBool(argv[2]) && JS_ToBool(ctx, argv[2]) == 1);
-    EqCtx ec;
-    ec.len = 0;
-    ec.skip_proto = skip_proto;
-    ec.partial = false;
-    return JS_NewBool(ctx, deep_eq(ctx, &ec, a, b) ? 1 : 0);
+    return JS_NewBool(ctx, jam_node_is_deep_strict_equal(ctx, a, b, skip_proto) ? 1 : 0);
 }
 
 static JSValue util_is_partial_deep_strict_equal(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     JSValueConst a = argc >= 1 ? argv[0] : JS_UNDEFINED;
     JSValueConst b = argc >= 2 ? argv[1] : JS_UNDEFINED;
-    EqCtx ec;
-    ec.len = 0;
-    ec.skip_proto = false;
-    ec.partial = true;
-    return JS_NewBool(ctx, deep_eq(ctx, &ec, a, b) ? 1 : 0);
+    return JS_NewBool(ctx, jam_node_is_partial_deep_strict_equal(ctx, a, b) ? 1 : 0);
 }
 
 /* ============================================================================

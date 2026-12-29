@@ -21,11 +21,24 @@ static inline void jam_node_clear_pending_exception(JSContext *ctx) {
 }
 
 int jam_node_events_init_runtime(JSRuntime *rt, JamWebClasses *cls);
+JSValue jam_node_get_ee_ctor(JSContext *ctx);
+int jam_node_ee_init_obj(JSContext *ctx, JSValueConst target);
 int jam_node_init_events_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_buffer_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_util_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_util_types_module(JSContext *ctx, JSModuleDef *m);
 int jam_node_init_test_module(JSContext *ctx, JSModuleDef *m);
+int jam_node_init_process_module(JSContext *ctx, JSModuleDef *m);
+int jam_node_init_timers_module(JSContext *ctx, JSModuleDef *m);
+int jam_node_init_timers_promises_module(JSContext *ctx, JSModuleDef *m);
+int jam_node_init_assert_module(JSContext *ctx, JSModuleDef *m);
+int jam_node_init_assert_strict_module(JSContext *ctx, JSModuleDef *m);
+JSValue jam_node_get_assertion_error_ctor(JSContext *ctx);
+bool jam_node_is_deep_strict_equal(JSContext *ctx, JSValueConst a, JSValueConst b, bool skip_proto);
+bool jam_node_is_partial_deep_strict_equal(JSContext *ctx, JSValueConst a, JSValueConst b);
+bool jam_node_is_deep_equal(JSContext *ctx, JSValueConst a, JSValueConst b);
+void jam_node_process_emit_warning(JSContext *ctx, JSValueConst warning_err);
+bool jam_node_process_dispatch_uncaught(JSContext *ctx, JSValueConst err);
 JSValue jam_node_inspect_val(JSContext *ctx, JSValueConst val);
 
 #endif /* JAM_NODE_QJS_INTERNAL_H */
