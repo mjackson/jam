@@ -15,15 +15,17 @@ from pathlib import Path
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.changes import (  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from jam_lib.changes import (  # noqa: E402
     format_validation_errors,
     generate_commit_message,
     generate_pr_body,
     generate_pr_title,
     parse_change_files,
 )
-from lib.github import close_pr, create_pr, find_open_pr, update_pr  # noqa: E402
+from jam_lib.github import close_pr, create_pr, find_open_pr, update_pr  # noqa: E402
 
 BASE_BRANCH = "main"
 PR_BRANCH = "release-pr/main"
@@ -77,7 +79,7 @@ def main(argv: list[str]) -> int:
             print("GITHUB_TOKEN environment variable is required", file=sys.stderr)
             return 1
 
-        changes_version_script = str(Path(__file__).resolve().parent / "changes_version.py")
+        changes_script = str(Path(__file__).resolve().parent / "changes.py")
         _run("git", ["config", "user.name", "github-actions[bot]"])
         _run(
             "git",
@@ -88,7 +90,7 @@ def main(argv: list[str]) -> int:
             ],
         )
         _run("git", ["checkout", "-B", PR_BRANCH])
-        _run(sys.executable, [changes_version_script])
+        _run(sys.executable, [changes_script, "version"])
         _run("git", ["push", "origin", PR_BRANCH, "--force"])
 
         existing_pr = find_open_pr(PR_BRANCH, BASE_BRANCH)

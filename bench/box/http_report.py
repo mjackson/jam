@@ -9,7 +9,9 @@ from pathlib import Path
 import sys
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 from http_cpus import placement, unique  # noqa: E402
 
 METRICS: tuple[str, ...] = ("rps", "p50Ms", "p99Ms", "coldMs", "rssMiB")

@@ -77,10 +77,10 @@ bench: bench-build
 	./.cache/jam-bench $(BENCH_ARGS)
 
 changes-validate:
-	python3 scripts/changes_validate.py
+	python3 scripts/changes.py validate
 
 changes-preview:
-	python3 scripts/changes_preview.py
+	python3 scripts/changes.py preview
 
 package: check-c
 	BLOOD="$(BLOOD)" python3 scripts/package.py

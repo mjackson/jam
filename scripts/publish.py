@@ -8,18 +8,27 @@ Modes:
                    that introduced `<version>` in `npm/package.json`.
   --release-notes  Write CHANGELOG.md release notes for `<version>` to stdout
                    (or to `--out <file>`).
+  --sbom           Validate `dist/` release archives and write CycloneDX 1.5
+                   SBOM (`jam-sbom.cdx.json`) into `--dist <dir>`.
+  --check-npm      Verify `npm >= 11.5.1` (OIDC Trusted Publishing) and
+                   `npm/package.json` version parity with `--version <ver>`.
 """
 
 from __future__ import annotations
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.changes import (  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from jam_lib.changes import (  # noqa: E402
     BASELINE_VERSIONS,
     PACKAGE_NAME,
     find_version_introduction_commit,
@@ -28,7 +37,14 @@ from lib.changes import (  # noqa: E402
     get_local_tag_target,
     get_remote_tag_target,
 )
-from lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
+from jam_lib.common import parse_toolchain_version  # noqa: E402
+from jam_lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
+
+RELEASE_TARGETS: tuple[str, ...] = ("darwin-arm64", "linux-x64", "linux-arm64")
+_NPM_SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 
 def _write_outputs(values: dict[str, str]) -> None:
@@ -201,15 +217,13 @@ def run_tag() -> None:
     print(f"Pushed tag {tag} to origin.")
 
 
-def run_release_notes(argv: list[str]) -> None:
+def run_release_notes(out_path: str | None = None) -> None:
     version = get_current_version()
     entry = get_changelog_entry(version)
     body = (entry["body"].strip() if entry and entry.get("body") else "") or f"Release v{version}"
 
-    if "--out" in argv:
-        out_idx = argv.index("--out")
-        out_path = argv[out_idx + 1] if out_idx + 1 < len(argv) else ""
-        if not out_path or out_path.startswith("-"):
+    if out_path is not None:
+        if not out_path:
             raise RuntimeError("Missing file path argument for --out")
         Path(out_path).write_text(body + "\n", encoding="utf-8")
         print(f"Wrote release notes for v{version} to {out_path}")
@@ -217,21 +231,141 @@ def run_release_notes(argv: list[str]) -> None:
         sys.stdout.write(body + "\n")
 
 
+def run_sbom(version_arg: str | None = None, dist_arg: str | None = None) -> None:
+    version = version_arg or os.environ.get("VERSION") or get_current_version()
+    dist_dir = Path(dist_arg or "dist")
+    expected_archives = sorted(f"jam-{version}-{t}.tar.gz" for t in RELEASE_TARGETS)
+    actual_files = sorted(p.name for p in dist_dir.iterdir())
+    if actual_files != expected_archives:
+        raise RuntimeError(
+            f"Unexpected files in {dist_dir}/: {', '.join(actual_files)}"
+        )
+
+    vendor_text = Path("packages/runtime/vendor/quickjs-ng/VENDOR.txt").read_text(
+        encoding="utf-8"
+    )
+    qjs_match = re.search(r"quickjs-ng commit:\s*([0-9a-f]+)", vendor_text, re.IGNORECASE)
+    if not qjs_match:
+        raise RuntimeError("Could not parse quickjs-ng commit from VENDOR.txt")
+    qjs_commit = qjs_match.group(1)
+
+    blood_version = parse_toolchain_version("workspace.blood")
+
+    npm_pkg = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))
+    if not npm_pkg.get("description"):
+        raise RuntimeError("Could not parse description from npm/package.json")
+
+    sbom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "component": {
+                "type": "application",
+                "name": "jam",
+                "version": version,
+                "description": npm_pkg["description"],
+            },
+        },
+        "components": [
+            {
+                "type": "library",
+                "name": "quickjs-ng",
+                "version": qjs_commit,
+                "licenses": [
+                    {"license": {"id": "MIT"}},
+                    {"license": {"id": "Unicode-3.0"}},
+                ],
+            },
+            {
+                "type": "library",
+                "name": "blood",
+                "version": blood_version,
+                "licenses": [
+                    {"license": {"id": "MIT"}},
+                    {"license": {"id": "Unicode-3.0"}},
+                    {"license": {"id": "Apache-2.0"}},
+                    {"license": {"name": "See share/doc/jam/blood/THIRD-PARTY-NOTICES.md"}},
+                ],
+            },
+        ],
+    }
+    out_path = dist_dir / "jam-sbom.cdx.json"
+    out_path.write_text(json.dumps(sbom, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Wrote SBOM for jam@{version} to {out_path}")
+
+
+def run_check_npm(version_arg: str | None = None) -> None:
+    expected_version = version_arg or os.environ.get("VERSION")
+    if not expected_version:
+        raise RuntimeError("Missing expected version (pass --version or set VERSION)")
+
+    npm_ver = subprocess.check_output(["npm", "--version"], text=True).strip()
+    match = _NPM_SEMVER_RE.fullmatch(npm_ver)
+    if not match:
+        raise RuntimeError(f"Could not parse npm version: {npm_ver}")
+    maj, min_, pat = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4)
+    ok = (
+        maj > 11
+        or (maj == 11 and min_ > 5)
+        or (maj == 11 and min_ == 5 and (pat > 1 or (pat == 1 and prerelease is None)))
+    )
+    if not ok:
+        raise RuntimeError(
+            f"npm >= 11.5.1 required for OIDC Trusted Publishing, found {npm_ver}"
+        )
+
+    pkg_ver = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))["version"]
+    if pkg_ver != expected_version:
+        raise RuntimeError(
+            f"npm/package.json version mismatch: expected {expected_version}, found {pkg_ver}"
+        )
+    print(f"npm {npm_ver} ready to publish jam@{pkg_ver}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Release helper for publish.yml.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--tag", action="store_true")
+    mode.add_argument("--release-notes", action="store_true")
+    mode.add_argument("--sbom", action="store_true")
+    mode.add_argument("--check-npm", action="store_true")
+    parser.add_argument("--out", default=None, help="Output file for --release-notes.")
+    parser.add_argument("--version", default=None, help="Target version for --sbom/--check-npm.")
+    parser.add_argument("--dist", default=None, help="Archive directory for --sbom.")
+    return parser
+
+
 def main(argv: list[str]) -> int:
+    parser = _build_parser()
     try:
-        if "--check" in argv:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+
+    if args.out is not None and not args.release_notes:
+        print("--out is only valid with --release-notes", file=sys.stderr)
+        return 1
+    if args.dist is not None and not args.sbom:
+        print("--dist is only valid with --sbom", file=sys.stderr)
+        return 1
+    if args.version is not None and not (args.sbom or args.check_npm):
+        print("--version is only valid with --sbom or --check-npm", file=sys.stderr)
+        return 1
+
+    try:
+        if args.check:
             run_check()
-        elif "--tag" in argv:
+        elif args.tag:
             run_tag()
-        elif "--release-notes" in argv:
-            run_release_notes(argv)
-        else:
-            print(
-                "Usage: python3 scripts/publish.py "
-                "[--check | --tag | --release-notes [--out FILE]]",
-                file=sys.stderr,
-            )
-            return 1
+        elif args.release_notes:
+            run_release_notes(args.out)
+        elif args.sbom:
+            run_sbom(args.version, args.dist)
+        elif args.check_npm:
+            run_check_npm(args.version)
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1

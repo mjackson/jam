@@ -9,13 +9,16 @@ import os
 import platform
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SCRIPTS_DIR = os.path.join(ROOT, "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from jam_lib.common import ManagedProcess, free_port  # noqa: E402
 JAM_BIN = os.path.join(ROOT, "jam")
 JAM_BENCH_BIN = os.path.join(ROOT, ".cache", "jam-bench")
 BUN_BIN = shutil.which("bun") or os.environ.get("BUN_BIN") or ""
@@ -120,42 +123,23 @@ def get_rss_kb(pid: int) -> int:
         return 0
 
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def wait_and_fetch(port: int, path: str, timeout_s: float = 5.0):
-    deadline = time.perf_counter() + timeout_s
-    while time.perf_counter() < deadline:
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
-            conn.request("GET", path)
-            resp = conn.getresponse()
-            body = resp.read()
-            conn.close()
-            return resp.status, body.decode("utf-8", errors="replace")
-        except Exception:
-            time.sleep(0.001)
-    raise RuntimeError(f"server on port {port} did not respond in {timeout_s}s")
-
-
 def bench_http_keepalive(port: int, path: str, total_reqs: int = HTTP_KEEPALIVE_REQUESTS):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-    # Warmup
-    for _ in range(50):
-        conn.request("GET", path)
-        conn.getresponse().read()
-    t0 = time.perf_counter()
-    for _ in range(total_reqs):
-        conn.request("GET", path)
-        r = conn.getresponse()
-        r.read()
-        if r.status != 200:
-            raise RuntimeError(f"unexpected HTTP status {r.status}")
-    t1 = time.perf_counter()
-    conn.close()
+    try:
+        # Warmup
+        for _ in range(50):
+            conn.request("GET", path)
+            conn.getresponse().read()
+        t0 = time.perf_counter()
+        for _ in range(total_reqs):
+            conn.request("GET", path)
+            r = conn.getresponse()
+            r.read()
+            if r.status != 200:
+                raise RuntimeError(f"unexpected HTTP status {r.status}")
+        t1 = time.perf_counter()
+    finally:
+        conn.close()
     dt = t1 - t0
     return total_reqs / dt, dt * 1000.0
 
@@ -230,14 +214,10 @@ def run_jam_benchmarks() -> dict:
             stdout=subprocess.DEVNULL,
         )
         port = free_port()
-        proc = subprocess.Popen(
-            [JAM_BIN, "serve", so_path, "--port", str(port)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            status, body = wait_and_fetch(port, "/compute")
+        with ManagedProcess([JAM_BIN, "serve", so_path, "--port", str(port)]) as srv:
+            status, _hdrs, body = srv.wait_for_http(
+                port, "/compute", timeout=5.0, poll_interval=0.001, label="jam serve"
+            )
             rps, ms = bench_http_keepalive(port, "/compute", HTTP_KEEPALIVE_REQUESTS)
             print(
                 f"  [http1.1] {HTTP_KEEPALIVE_REQUESTS} keep-alive reqs: "
@@ -249,12 +229,6 @@ def run_jam_benchmarks() -> dict:
                 "elapsed_ms": ms,
                 "status": status,
             }
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
     return result
 
 
@@ -388,27 +362,20 @@ Bun.serve({
             env = os.environ.copy()
             env["PORT"] = str(port)
             s0 = time.perf_counter()
-            proc = subprocess.Popen(
-                [standalone_bin],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                status, body = wait_and_fetch(port, "/compute")
+            with ManagedProcess([standalone_bin], env=env) as srv:
+                _status, _hdrs, body = srv.wait_for_http(
+                    port, "/compute", timeout=5.0, poll_interval=0.001, label="bun"
+                )
                 s1 = time.perf_counter()
                 if run_idx > 0:
                     cold_samples.append((s1 - s0) * 1000.0)
                 if run_idx == 5:
                     first_body = body
-                    http_rps, http_ms = bench_http_keepalive(port, "/compute", HTTP_KEEPALIVE_REQUESTS)
-                    rss_kb = get_rss_kb(proc.pid)
-            finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                    http_rps, http_ms = bench_http_keepalive(
+                        port, "/compute", HTTP_KEEPALIVE_REQUESTS
+                    )
+                    assert srv.proc is not None
+                    rss_kb = get_rss_kb(srv.proc.pid)
 
         avg_cold = sum(cold_samples) / len(cold_samples)
         mod_str = f"{aot_mod_sz:,}B" if aot_mod_sz is not None else "n/a"
