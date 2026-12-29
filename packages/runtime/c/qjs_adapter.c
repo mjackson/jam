@@ -356,6 +356,7 @@ JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes) {
         free(wrap);
         return NULL;
     }
+    JS_SetModuleLoaderFunc2(rt, jam_web_node_module_normalize, jam_web_node_module_loader2, jam_web_node_check_import_attrs, NULL);
     wrap->rt = rt;
     return wrap;
 }
@@ -1094,6 +1095,7 @@ int32_t jam_qjs_compile_module_bytecode(
         return -2;
     }
     JS_SetMaxStackSize(rt, 2u * 1024u * 1024u);
+    JS_SetModuleLoaderFunc2(rt, jam_web_node_module_normalize, jam_web_node_module_loader2, jam_web_node_check_import_attrs, NULL);
     JSContext *ctx = JS_NewContext(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);
