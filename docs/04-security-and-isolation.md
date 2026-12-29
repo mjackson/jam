@@ -35,8 +35,6 @@ Every worker runs inside a dedicated OS process forked from a clean, pre-warmed 
 
 `jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code under `packages/runtime/c/` is restricted to a small, explicitly allowlisted set of OS/sandbox, QuickJS-NG, and AOT ABI adapters enforced on every build by `scripts/check_c.py` (`clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
 
-For deeper architectural details on the `JAM1` format, worker launcher bootstrap, and `seccomp-bpf` policy, see [DESIGN.md](../DESIGN.md).
-
 ---
 
 [← 3. Serving Workers](./03-serving-workers.md) · [Table of Contents](./README.md) · [5. Building & Packaging for Production →](./05-building-and-packaging.md)
