@@ -972,8 +972,25 @@ priv fn worker_slot_empty() -> HostWorkerSlot {
     }
 }
 
+// Internal host fast-path counters (pool-mode spawn/reuse, spill/non-cork allocations,
+// and spin loop completions; not exposed on the public CLI).
+@derive(Eq, Show)
+priv struct HostFastPathStats {
+    ev_ctl_calls: u64 = 0
+    shm_dispatches: u64 = 0
+    shm_completions: u64 = 0
+    shm_worker_fallbacks: u64 = 0
+    shm_host_spin_hits: u64 = 0
+    af_unix_dispatches: u64 = 0
+    tx_spills: u64 = 0
+    date_refreshes: u64 = 0
+    worker_spawns: u64 = 0
+    worker_reuses: u64 = 0
+}
+
 priv struct HostServer {
     pending_writes: u64 = 0
+    stats: HostFastPathStats = HostFastPathStats {}
     ev_fd: i32
     srv_fd: i32
     listener_ev_mask: u32
@@ -1019,6 +1036,7 @@ priv fn hs_refresh_date(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi }
     {
         return
     }
+    hs.stats.date_refreshes += 1u64
     let sec = JamRuntimeApi.wall_time_sec()
     hs.last_date_mono_ns = now_ns
     if sec != hs.cached_date_sec || hs.cached_date_hdr.is_empty() {
@@ -1027,18 +1045,23 @@ priv fn hs_refresh_date(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi }
     }
 }
 
-priv fn hs_update_ev(ev_fd: i32, fd: i32, old_mask: u32, new_mask: u32, token: u64) -> u32 needs { JamRuntimeApi } {
-    if ev_fd < 0 || fd < 0 || old_mask == new_mask {
+priv fn hs_ev_ctl(mut hs: HostServer, op: i32, fd: i32, mask: u32, token: u64) -> i32 needs { JamRuntimeApi } {
+    hs.stats.ev_ctl_calls += 1u64
+    JamRuntimeApi.ev_ctl(hs.ev_fd, op, fd, mask, token)
+}
+
+priv fn hs_update_ev(mut hs: HostServer, fd: i32, old_mask: u32, new_mask: u32, token: u64) -> u32 needs { JamRuntimeApi } {
+    if hs.ev_fd < 0 || fd < 0 || old_mask == new_mask {
         return old_mask
     }
     if new_mask == 0u32 {
-        if JamRuntimeApi.ev_ctl(ev_fd, JAM_EV_DEL, fd, 0u32, token) == 0 {
+        if hs_ev_ctl(mut hs, JAM_EV_DEL, fd, 0u32, token) == 0 {
             return 0u32
         }
         return old_mask
     }
     let op = if old_mask == 0u32 { JAM_EV_ADD } else { JAM_EV_MOD }
-    if JamRuntimeApi.ev_ctl(ev_fd, op, fd, new_mask, token) == 0 {
+    if hs_ev_ctl(mut hs, op, fd, new_mask, token) == 0 {
         return new_mask
     }
     old_mask
@@ -1050,7 +1073,10 @@ priv fn hs_sync_listener_ev(mut hs: HostServer) needs { JamRuntimeApi } {
         && (hs.max_requests == 0 || hs.served < hs.max_requests)
     let want: u32 = if can_accept { JAM_EV_READ } else { 0u32 }
     let tok = conn_token_pack(TOKEN_KIND_LISTENER, 1u32, 0u32)
-    hs.listener_ev_mask = hs_update_ev(hs.ev_fd, hs.srv_fd, hs.listener_ev_mask, want, tok)
+    let srv_fd = hs.srv_fd
+    let old_m = hs.listener_ev_mask
+    let next_m = hs_update_ev(mut hs, srv_fd, old_m, want, tok)
+    hs.listener_ev_mask = next_m
 }
 
 priv fn hs_sync_client_ev(mut hs: HostServer, cidx: u64) needs { JamRuntimeApi } {
@@ -1066,7 +1092,8 @@ priv fn hs_sync_client_ev(mut hs: HostServer, cidx: u64) needs { JamRuntimeApi }
     let tok = conn_token_pack(TOKEN_KIND_CLIENT, hs.clients[cidx].gen, cidx.to_u32())
     let fd = hs.clients[cidx].fd
     let old_m = hs.clients[cidx].ev_mask
-    hs.clients[cidx].ev_mask = hs_update_ev(hs.ev_fd, fd, old_m, want, tok)
+    let next_m = hs_update_ev(mut hs, fd, old_m, want, tok)
+    hs.clients[cidx].ev_mask = next_m
 }
 
 priv fn hs_sync_worker_ev(mut hs: HostServer, widx: u64) needs { JamRuntimeApi } {
@@ -1080,7 +1107,8 @@ priv fn hs_sync_worker_ev(mut hs: HostServer, widx: u64) needs { JamRuntimeApi }
     let tok = conn_token_pack(TOKEN_KIND_WORKER, hs.workers[widx].gen, widx.to_u32())
     let fd = hs.workers[widx].handle.ipc_fd
     let old_m = hs.workers[widx].ev_mask
-    hs.workers[widx].ev_mask = hs_update_ev(hs.ev_fd, fd, old_m, want, tok)
+    let next_m = hs_update_ev(mut hs, fd, old_m, want, tok)
+    hs.workers[widx].ev_mask = next_m
 }
 
 priv fn hs_alloc_client(mut hs: HostServer, cfd: i32, now_ns: u64) -> bool needs { JamRuntimeApi } {
@@ -1232,7 +1260,7 @@ priv fn hs_close_client(mut hs: HostServer, cidx: u64, now_ns: u64) needs { JamR
     let fd = hs.clients[cidx].fd
     if fd >= 0 {
         if hs.clients[cidx].ev_mask != 0u32 {
-            let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, fd, 0u32, 0u64)
+            let _ = hs_ev_ctl(mut hs, JAM_EV_DEL, fd, 0u32, 0u64)
         }
         JamRuntimeApi.fd_close(fd)
     }
@@ -1286,6 +1314,7 @@ priv fn hs_send_wire_response_raw(
                 for i in off..total { spill.push(hs.tx_cork[i]) }
                 hs.clients[cidx].tx_spill = move spill
                 hs.clients[cidx].tx_off = 0
+                hs.stats.tx_spills += 1u64
                 if force_close { hs.clients[cidx].close_after_tx = true }
                 hs_sync_client_ev(mut hs, cidx)
                 return true
@@ -1309,6 +1338,7 @@ priv fn hs_send_wire_response_raw(
         mut buf, is_head, status, raw_ct, false, body, hs.cached_date_hdr, keep_alive && !force_close,
     )
     for i in 0..buf.len() { hs.clients[cidx].tx_spill.push(buf[i]) }
+    hs.stats.tx_spills += 1u64
     if force_close { hs.clients[cidx].close_after_tx = true }
     hs_flush_client_tx(mut hs, cidx, now_ns)
 }
@@ -1448,7 +1478,7 @@ priv fn hs_stop_worker_slot(
     hs.workers[widx].shm_active = false
     if fd >= 0 {
         if hs.workers[widx].ev_mask != 0u32 {
-            let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, fd, 0u32, 0u64)
+            let _ = hs_ev_ctl(mut hs, JAM_EV_DEL, fd, 0u32, 0u64)
         }
         if kill_hard || hs.workers[widx].phase != .Ready {
             if pid > 1 { JamRuntimeApi.kill_pgrp_sigkill(pid) }
@@ -1496,7 +1526,8 @@ priv fn hs_stop_worker_slot(
 // outstanding, but overlap worker initialization and every other HTTP stream.
 // A cancelled fork still owns its reply until all four bytes have been read.
 priv fn hs_launcher_failed(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
-    let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, hs.zygote.ctrl_fd, 0, 0)
+    let zctrl = hs.zygote.ctrl_fd
+    let _ = hs_ev_ctl(mut hs, JAM_EV_DEL, zctrl, 0, 0)
     hs.launch_failed = true
     hs.launch_queue.clear()
     hs_drop_spare(mut hs)
@@ -1622,7 +1653,8 @@ priv fn hs_launch_next(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } 
             JamRuntimeApi.fd_close(pair[0])
             if rc == -2 {
                 hs.launch_queue.push_front(token)
-                if JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_MOD, hs.zygote.ctrl_fd, JAM_EV_WRITE, token) == 0 {
+                let zctrl = hs.zygote.ctrl_fd
+                if hs_ev_ctl(mut hs, JAM_EV_MOD, zctrl, JAM_EV_WRITE, token) == 0 {
                     hs.launch_writable = true
                     return
                 }
@@ -1646,7 +1678,8 @@ priv fn hs_launch_next(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } 
     if hs.launch_writable {
         hs.launch_writable = false
         let tok = conn_token_pack(TOKEN_KIND_LAUNCHER, 1, 0)
-        if JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_MOD, hs.zygote.ctrl_fd, JAM_EV_READ, tok) != 0 {
+        let zctrl = hs.zygote.ctrl_fd
+        if hs_ev_ctl(mut hs, JAM_EV_MOD, zctrl, JAM_EV_READ, tok) != 0 {
             hs_launcher_failed(mut hs, now_ns)
         }
     }
@@ -1742,6 +1775,7 @@ priv fn hs_acquire_worker(mut hs: HostServer, tenant_idx: u64, now_ns: u64) -> (
                 return (.None, 502)
             }
             pool_sm_commit_reuse(mut hs.pool, slot, now_ns)
+            hs.stats.worker_reuses += 1u64
             (.Some(widx), 200)
         },
         .Spawn { slot, evict_slot, .. } => {
@@ -1766,6 +1800,7 @@ priv fn hs_acquire_worker(mut hs: HostServer, tenant_idx: u64, now_ns: u64) -> (
             hs.workers[widx] = move worker
             hs.launch_queue.push_back(conn_token_pack(TOKEN_KIND_LAUNCHER, gen, slot))
             pool_sm_commit_spawn(mut hs.pool, slot, tenant_idx.to_u32(), now_ns, evict_slot >= 0)
+            hs.stats.worker_spawns += 1u64
             (.Some(widx), 200)
         },
         .RejectBusy => (.None, 503),
@@ -1910,6 +1945,7 @@ priv fn hs_bind_and_send_request(
                 hs.workers[widx].active_stream = sid
                 hs.workers[widx].shm_active = true
                 hs.shm_busy_workers.push(widx.to_u32())
+                hs.stats.shm_dispatches += 1u64
                 return
             }
         }
@@ -1922,6 +1958,7 @@ priv fn hs_bind_and_send_request(
         hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
         return
     }
+    hs.stats.af_unix_dispatches += 1u64
     hs_wake_shm_fallback(hs, widx)
     let flags: u16 = (if body_len == 0 { REQ_FLAG_NO_BODY } else { 0u16 })
         | REQ_FLAG_HAS_TIMEOUT
@@ -2071,6 +2108,7 @@ priv fn hs_bind_and_send_waiter(
                 hs.workers[widx].active_stream = sid
                 hs.workers[widx].shm_active = true
                 hs.shm_busy_workers.push(widx.to_u32())
+                hs.stats.shm_dispatches += 1u64
                 hs_clear_client_waiter(mut hs, cidx)
                 return
             }
@@ -2085,6 +2123,7 @@ priv fn hs_bind_and_send_waiter(
         hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
         return
     }
+    hs.stats.af_unix_dispatches += 1u64
     hs_wake_shm_fallback(hs, widx)
     let flags: u16 = (if body_len == 0 { REQ_FLAG_NO_BODY } else { 0u16 })
         | REQ_FLAG_HAS_TIMEOUT
@@ -2427,6 +2466,7 @@ priv fn hs_complete_stream_direct(mut hs: HostServer, cidx: u64, body: [u8], now
                 for i in off..total { spill.push(hs.tx_cork[i]) }
                 hs.clients[cidx].tx_spill = move spill
                 hs.clients[cidx].tx_off = 0
+                hs.stats.tx_spills += 1u64
                 hs_clear_client_waiter(mut hs, cidx)
     hs_release_client_worker_slot(mut hs, cidx, now_ns)
                 let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
@@ -2456,6 +2496,7 @@ priv fn hs_complete_stream_direct(mut hs: HostServer, cidx: u64, body: [u8], now
             mut buf, is_head, status, hs.clients[cidx].res_ct_buf, true, body, hs.cached_date_hdr, ka,
         )
         for i in 0..buf.len() { hs.clients[cidx].tx_spill.push(buf[i]) }
+        hs.stats.tx_spills += 1u64
         hs_clear_client_waiter(mut hs, cidx)
     hs_release_client_worker_slot(mut hs, cidx, now_ns)
         let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
@@ -2624,6 +2665,7 @@ priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> 
                             for i in off..total { spill.push(hs.tx_cork[i]) }
                             hs.clients[cidx].tx_spill = move spill
                             hs.clients[cidx].tx_off = 0
+                            hs.stats.tx_spills += 1u64
                             spilled = true
                             break
                         }
@@ -2881,6 +2923,7 @@ priv fn hs_finish_write(mut hs: HostServer, move job: HttpWrite, now_ns: u64) ne
         let offset = if job.written == -2 { 0 } else { job.written.to_u64() }
         hs.clients[ci].tx_spill = move job.bytes
         hs.clients[ci].tx_off = offset
+        hs.stats.tx_spills += 1u64
         hs_sync_client_ev(mut hs, ci)
         return
     }
@@ -2942,6 +2985,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { 
         hs.workers[widx].shm_active = false
         if rc == 2 {
             // Worker switched to AF_UNIX for this request (async, logs, or >44 KiB response).
+            hs.stats.shm_worker_fallbacks += 1u64
             done += 1u32
             continue
         }
@@ -2950,6 +2994,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { 
             done += 1u32
             continue
         }
+        hs.stats.shm_completions += 1u64
         done += 1u32
         let status = meta[0].to_i32()
         let ct_len = meta[1].to_u64()
@@ -2991,6 +3036,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { 
                         for i in off..total { spill.push(hs.tx_cork[i]) }
                         hs.clients[cidx].tx_spill = move spill
                         hs.clients[cidx].tx_off = 0
+                        hs.stats.tx_spills += 1u64
                         hs_sync_client_ev(mut hs, cidx)
                         break
                     }
@@ -3013,6 +3059,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64) -> u32 needs { 
                     hs.rx_scratch[ct_len..ct_len + body_len], hs.cached_date_hdr, ka,
                 )
                 for i in 0..buf.len() { hs.clients[cidx].tx_spill.push(buf[i]) }
+                hs.stats.tx_spills += 1u64
                 stay = hs_flush_client_tx(mut hs, cidx, now_ns)
             }
             if !stay {
@@ -3121,17 +3168,21 @@ priv fn hs_step_tx(
             hs_drain_waiters(mut hs, pre_now)
             hs_flush_dirty_workers(mut hs, pre_now)
             wait_ms = 0
-        } else if hs_spin_wait_shm(hs) && hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
-            hs_drain_waiters(mut hs, pre_now)
-            hs_flush_dirty_workers(mut hs, pre_now)
-            wait_ms = 0
         } else {
-            hs_set_all_shm_host_sleeping(hs, 1)
-            if hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
-                hs_set_all_shm_host_sleeping(hs, 0)
+            let spun = hs_spin_wait_shm(hs)
+            if spun && hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
+                hs.stats.shm_host_spin_hits += 1u64
                 hs_drain_waiters(mut hs, pre_now)
                 hs_flush_dirty_workers(mut hs, pre_now)
                 wait_ms = 0
+            } else {
+                hs_set_all_shm_host_sleeping(hs, 1)
+                if hs_poll_shm_completions(mut hs, pre_now) > 0u32 {
+                    hs_set_all_shm_host_sleeping(hs, 0)
+                    hs_drain_waiters(mut hs, pre_now)
+                    hs_flush_dirty_workers(mut hs, pre_now)
+                    wait_ms = 0
+                }
             }
         }
     }
@@ -3325,6 +3376,7 @@ priv fn hs_step_tx(
                                                 for k in woff..total_w { spill.push(hs.tx_cork[k]) }
                                                 hs.clients[cidx].tx_spill = move spill
                                                 hs.clients[cidx].tx_off = 0
+                                                hs.stats.tx_spills += 1u64
                                                 spilled = true
                                                 break
                                             }
@@ -3656,7 +3708,8 @@ priv fn hs_shutdown(mut hs: HostServer) needs { JamRuntimeApi } {
     hs.artifact_fds.clear()
     if hs.srv_fd >= 0 {
         if hs.listener_ev_mask != 0u32 {
-            let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, hs.srv_fd, 0u32, 0u64)
+            let srv_fd = hs.srv_fd
+            let _ = hs_ev_ctl(mut hs, JAM_EV_DEL, srv_fd, 0u32, 0u64)
         }
         JamRuntimeApi.fd_close(hs.srv_fd)
         hs.srv_fd = -1
@@ -4176,7 +4229,8 @@ pub fn http_serve_worker(
         return -1
     }
     if hs.workers[0].ev_mask != 0u32 {
-        let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, hs.workers[0].handle.ipc_fd, 0u32, 0u64)
+        let wfd = hs.workers[0].handle.ipc_fd
+        let _ = hs_ev_ctl(mut hs, JAM_EV_DEL, wfd, 0u32, 0u64)
     }
     hs.workers[0].phase = .Vacant
     hs.workers[0].handle = WorkerHandle { ipc_fd: -1, pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }

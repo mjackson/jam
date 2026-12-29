@@ -89,11 +89,14 @@ make check        # check-c (allowlist, unsafe APIs, clang -Werror, nm -u, clang
 make lint         # check-c + blood lint (0 findings)
 make test         # check + blood lint + blood test
 make test-san     # check + blood test --asan and --ubsan
+make check-size   # verify packaged release bin/jam and .tar.gz stay within scripts/binary_size_budgets.json
 make changes-validate   # validate pending release notes in .changes/ and 7-file version parity
 make changes-preview    # preview the next version and CHANGELOG.md section
 ```
 
 - `scripts/check_c.py` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
+- `make test` includes deterministic host fast-path regression assertions (zero `ev_ctl`, zero spawns, zero `tx_spill`, SHM fast-path & fallback recovery, date header caching) and Pure-AOT `.jam` artifact size budgets for `bench/hello.ts` and `bench/compute.ts`.
+- `make check-size` runs `scripts/check_binary_size.py` locally; CI invokes `python3 scripts/check_binary_size.py --summary "$GITHUB_STEP_SUMMARY"` after `make package` on `linux-x64`, `linux-arm64`, and `darwin-arm64` to reject unintended binary or archive bloat against `scripts/binary_size_budgets.json`.
 - `make test-san` is required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
 
 ## Conformance Suites
