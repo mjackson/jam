@@ -132,7 +132,6 @@ typedef struct JamWebCtx {
     JSValue sym_tag;
     JSValue err_ctor;
     JSValue err_proto;
-    JSValue err_stack_get;
     JSValue wm_get;
     JSValue wm_set;
     JSValue dom_exc_map;
@@ -195,7 +194,6 @@ typedef struct JSPairIter {
         FN(__VA_ARGS__, (wc)->sym_tag); \
         FN(__VA_ARGS__, (wc)->err_ctor); \
         FN(__VA_ARGS__, (wc)->err_proto); \
-        FN(__VA_ARGS__, (wc)->err_stack_get); \
         FN(__VA_ARGS__, (wc)->wm_get); \
         FN(__VA_ARGS__, (wc)->wm_set); \
         FN(__VA_ARGS__, (wc)->dom_exc_map); \
@@ -3615,7 +3613,6 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->sym_tag = JS_UNDEFINED;
     wc->err_ctor = JS_UNDEFINED;
     wc->err_proto = JS_UNDEFINED;
-    wc->err_stack_get = JS_UNDEFINED;
     wc->wm_get = JS_UNDEFINED;
     wc->wm_set = JS_UNDEFINED;
     wc->dom_exc_map = JS_UNDEFINED;
@@ -3663,7 +3660,6 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
 
     wc->err_ctor = JS_GetPropertyStr(ctx, g, "Error");
     wc->err_proto = JS_GetPropertyStr(ctx, wc->err_ctor, "prototype");
-    wc->err_stack_get = cache_own_getter(ctx, wc->err_proto, "stack");
 
     JSValue wm_ctor = JS_GetPropertyStr(ctx, g, "WeakMap");
     JSValue wm_proto = JS_GetPropertyStr(ctx, wm_ctor, "prototype");

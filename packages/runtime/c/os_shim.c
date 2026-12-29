@@ -21,7 +21,9 @@
 
 #if defined(__APPLE__)
 #include <libproc.h>
+#include <sys/event.h>
 #elif defined(__linux__)
+#include <sys/epoll.h>
 #include <sys/syscall.h>
 #endif
 
@@ -29,6 +31,14 @@ uint64_t jam_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+int64_t jam_os_wall_time_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec;
 }
 
 int32_t jam_os_fill_random(uint8_t *buf, size_t len) {
@@ -82,31 +92,297 @@ void jam_os_fd_set_nonblocking(int32_t fd) {
     set_fd_nonblocking((int)fd);
 }
 
-int32_t jam_os_tcp_listen(uint16_t port) {
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
+int32_t jam_os_ev_create(void) {
+#if defined(__APPLE__)
+    int fd = kqueue();
+    if (fd < 0) {
+        return -1;
+    }
+    set_fd_cloexec(fd);
+    return (int32_t)fd;
+#elif defined(__linux__)
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+    return (fd < 0) ? -1 : (int32_t)fd;
+#else
+    return -1;
+#endif
+}
+
+#if defined(__APPLE__)
+static int kq_apply_changes(int kq, int fd, int op, uint32_t events, uint64_t token) {
+    struct kevent kev[2];
+    struct kevent out[2];
+    int ignore_del[2] = { 0, 0 };
+    int n = 0;
+
+    if (op == JAM_EV_DEL) {
+        EV_SET(&kev[0], (uintptr_t)fd, EVFILT_READ, (uint16_t)(EV_DELETE | EV_RECEIPT), 0, 0, NULL);
+        EV_SET(&kev[1], (uintptr_t)fd, EVFILT_WRITE, (uint16_t)(EV_DELETE | EV_RECEIPT), 0, 0, NULL);
+        ignore_del[0] = 1;
+        ignore_del[1] = 1;
+        n = 2;
+    } else if (op == JAM_EV_ADD || op == JAM_EV_MOD) {
+        int want_r = (events & JAM_EV_READ) != 0u;
+        int want_w = (events & JAM_EV_WRITE) != 0u;
+        if (want_r) {
+            EV_SET(&kev[n], (uintptr_t)fd, EVFILT_READ, (uint16_t)(EV_ADD | EV_ENABLE | EV_RECEIPT), 0, 0, (void *)(uintptr_t)token);
+            ignore_del[n] = 0;
+            n++;
+        } else if (op == JAM_EV_MOD) {
+            EV_SET(&kev[n], (uintptr_t)fd, EVFILT_READ, (uint16_t)(EV_DELETE | EV_RECEIPT), 0, 0, NULL);
+            ignore_del[n] = 1;
+            n++;
+        }
+        if (want_w) {
+            EV_SET(&kev[n], (uintptr_t)fd, EVFILT_WRITE, (uint16_t)(EV_ADD | EV_ENABLE | EV_RECEIPT), 0, 0, (void *)(uintptr_t)token);
+            ignore_del[n] = 0;
+            n++;
+        } else if (op == JAM_EV_MOD) {
+            EV_SET(&kev[n], (uintptr_t)fd, EVFILT_WRITE, (uint16_t)(EV_DELETE | EV_RECEIPT), 0, 0, NULL);
+            ignore_del[n] = 1;
+            n++;
+        }
+        if (n == 0) {
+            return 0;
+        }
+    } else {
+        return -1;
+    }
+
+    int rc = kevent(kq, kev, n, out, n, NULL);
+    if (rc < 0) {
+        return -1;
+    }
+    for (int i = 0; i < rc; i++) {
+        if ((out[i].flags & EV_ERROR) != 0 && out[i].data != 0) {
+            if (ignore_del[i] && (out[i].data == ENOENT || out[i].data == EBADF)) {
+                continue;
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+#endif
+
+int32_t jam_os_ev_ctl(int32_t ev_fd, int32_t op, int32_t fd, uint32_t events, uint64_t token) {
+    if (ev_fd < 0 || fd < 0) {
+        return -1;
+    }
+#if defined(__APPLE__)
+    return kq_apply_changes((int)ev_fd, (int)fd, op, events, token);
+#elif defined(__linux__)
+    int ep_op = 0;
+    if (op == JAM_EV_ADD) {
+        ep_op = EPOLL_CTL_ADD;
+    } else if (op == JAM_EV_MOD) {
+        ep_op = EPOLL_CTL_MOD;
+    } else if (op == JAM_EV_DEL) {
+        ep_op = EPOLL_CTL_DEL;
+    } else {
+        return -1;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = ((events & JAM_EV_READ) != 0u ? (uint32_t)(EPOLLIN | EPOLLRDHUP) : 0u)
+        | ((events & JAM_EV_WRITE) != 0u ? (uint32_t)EPOLLOUT : 0u);
+    ev.data.u64 = token;
+    if (epoll_ctl((int)ev_fd, ep_op, (int)fd, (op == JAM_EV_DEL) ? NULL : &ev) != 0) {
+        if (op == JAM_EV_DEL && (errno == ENOENT || errno == EBADF)) {
+            return 0;
+        }
+        return -1;
+    }
+    return 0;
+#else
+    (void)op;
+    (void)events;
+    (void)token;
+    return -1;
+#endif
+}
+
+int32_t jam_os_ev_wait(
+    int32_t ev_fd,
+    uint64_t *out_tokens, size_t out_tokens_cap,
+    uint32_t *out_events, size_t out_events_cap,
+    int32_t timeout_ms
+) {
+    if (ev_fd < 0 || !out_tokens || !out_events || out_tokens_cap == 0 || out_events_cap == 0) {
+        return -1;
+    }
+    size_t cap = out_tokens_cap < out_events_cap ? out_tokens_cap : out_events_cap;
+    if (cap > 64u) {
+        cap = 64u;
+    }
+#if defined(__APPLE__)
+    struct kevent evs[64];
+    struct timespec ts;
+    struct timespec *pts = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        pts = &ts;
+    }
+    int n = kevent((int)ev_fd, NULL, 0, evs, (int)cap, pts);
+    if (n < 0) {
+        return (errno == EINTR) ? -2 : -1;
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t mask = 0u;
+        if (evs[i].filter == EVFILT_READ) {
+            mask |= JAM_EV_READ;
+        } else if (evs[i].filter == EVFILT_WRITE) {
+            mask |= JAM_EV_WRITE;
+        }
+        if ((evs[i].flags & EV_EOF) != 0) {
+            mask |= JAM_EV_HUP;
+        }
+        if ((evs[i].flags & EV_ERROR) != 0) {
+            mask |= JAM_EV_ERR;
+        }
+        out_tokens[i] = (uint64_t)(uintptr_t)evs[i].udata;
+        out_events[i] = mask;
+    }
+    return (int32_t)n;
+#elif defined(__linux__)
+    struct epoll_event evs[64];
+    int n = epoll_wait((int)ev_fd, evs, (int)cap, timeout_ms);
+    if (n < 0) {
+        return (errno == EINTR) ? -2 : -1;
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t evf = evs[i].events;
+        uint32_t mask = 0u;
+        if ((evf & EPOLLIN) != 0u) {
+            mask |= JAM_EV_READ;
+        }
+        if ((evf & EPOLLOUT) != 0u) {
+            mask |= JAM_EV_WRITE;
+        }
+        if ((evf & (EPOLLHUP | EPOLLRDHUP)) != 0u) {
+            mask |= JAM_EV_HUP;
+        }
+        if ((evf & EPOLLERR) != 0u) {
+            mask |= JAM_EV_ERR;
+        }
+        out_tokens[i] = evs[i].data.u64;
+        out_events[i] = mask;
+    }
+    return (int32_t)n;
+#else
+    (void)timeout_ms;
+    return -1;
+#endif
+}
+
+int32_t jam_os_tcp_listen_host(const uint8_t *host, size_t host_len, uint16_t port, int32_t reuseport) {
+    if (!host || host_len == 0 || host_len >= 128u || memchr(host, '\0', host_len) != NULL) {
+        return -1;
+    }
+    char hbuf[128];
+    memcpy(hbuf, host, host_len);
+    hbuf[host_len] = '\0';
+
+    /* Only strip brackets when the inner string parses strictly as an IPv6 literal. */
+    const char *addr_str = hbuf;
+    struct in_addr v4;
+    struct in6_addr v6;
+    int is_v6 = 0;
+    if (host_len >= 2u && hbuf[0] == '[' && hbuf[host_len - 1u] == ']') {
+        hbuf[host_len - 1u] = '\0';
+        if (inet_pton(AF_INET6, hbuf + 1, &v6) != 1) {
+            return -1;
+        }
+        addr_str = hbuf + 1;
+        is_v6 = 1;
+    } else {
+        if (strcmp(addr_str, "localhost") == 0) {
+            addr_str = "127.0.0.1";
+        } else if (strcmp(addr_str, "*") == 0) {
+            addr_str = "0.0.0.0";
+        }
+        if (inet_pton(AF_INET, addr_str, &v4) == 1) {
+            is_v6 = 0;
+        } else if (inet_pton(AF_INET6, addr_str, &v6) == 1) {
+            is_v6 = 1;
+        } else {
+            return -1;
+        }
+    }
+
+    (void)signal(SIGPIPE, SIG_IGN);
+
+    int srv = socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         return -2;
     }
     set_fd_cloexec(srv);
     int yes = 1;
     (void)setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(srv);
-        return -3;
+#if defined(SO_REUSEPORT)
+    if (reuseport != 0) {
+        (void)setsockopt(srv, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
     }
-    if (listen(srv, 128) != 0) {
+#else
+    (void)reuseport;
+#endif
+    (void)setsockopt(srv, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+
+    if (is_v6) {
+        int v6only = (strcmp(addr_str, "::") == 0) ? 0 : 1;
+        (void)setsockopt(srv, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_addr = v6;
+        addr6.sin6_port = htons(port);
+        if (bind(srv, (struct sockaddr *)&addr6, sizeof(addr6)) != 0) {
+            close(srv);
+            return -3;
+        }
+    } else {
+        struct sockaddr_in addr4;
+        memset(&addr4, 0, sizeof(addr4));
+        addr4.sin_family = AF_INET;
+        addr4.sin_addr = v4;
+        addr4.sin_port = htons(port);
+        if (bind(srv, (struct sockaddr *)&addr4, sizeof(addr4)) != 0) {
+            close(srv);
+            return -3;
+        }
+    }
+    if (listen(srv, 512) != 0) {
         close(srv);
         return -4;
     }
     set_fd_nonblocking(srv);
     return (int32_t)srv;
+}
+
+int32_t jam_os_tcp_listen(uint16_t port) {
+    return jam_os_tcp_listen_host((const uint8_t *)"127.0.0.1", 9u, port, 1);
+}
+
+int32_t jam_os_tcp_local_port(int32_t listen_fd) {
+    if (listen_fd < 0) {
+        return -1;
+    }
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getsockname((int)listen_fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return -1;
+    }
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
+        return (int32_t)ntohs(s4->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&ss;
+        return (int32_t)ntohs(s6->sin6_port);
+    }
+    return -1;
 }
 
 int32_t jam_os_tcp_accept(int32_t listen_fd) {
@@ -123,6 +399,9 @@ int32_t jam_os_tcp_accept(int32_t listen_fd) {
     set_fd_cloexec(cfd);
     int yes = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+#if defined(SO_NOSIGPIPE)
+    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
     set_fd_nonblocking(cfd);
     return (int32_t)cfd;
 }

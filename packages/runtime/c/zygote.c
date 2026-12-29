@@ -46,7 +46,8 @@
 #define JAM_HAS_ASAN 1
 #endif
 
-#define JAM_IPC_MAX_BODY_BYTES         (4u * 1024u * 1024u)
+#define JAM_IPC_DEFAULT_MAX_BODY_BYTES (4u * 1024u * 1024u)
+#define JAM_IPC_HARD_MAX_BODY_BYTES    (64u * 1024u * 1024u)
 #define JAM_IPC_MAX_CONCURRENT_STREAMS 64u
 #define JAM_ZYGOTE_INHERITED_FD 3
 #define JAM_ARENA_POOL_MAX 4u
@@ -354,16 +355,30 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     return 0;
 }
 
+static uint64_t jam_rd_u64(const uint8_t *p) {
+    return (uint64_t)p[0]
+        | ((uint64_t)p[1] << 8)
+        | ((uint64_t)p[2] << 16)
+        | ((uint64_t)p[3] << 24)
+        | ((uint64_t)p[4] << 32)
+        | ((uint64_t)p[5] << 40)
+        | ((uint64_t)p[6] << 48)
+        | ((uint64_t)p[7] << 56);
+}
+
 int32_t jam_zygote_recv_spawn_req(
     int32_t ctrl_fd,
     int32_t *out_ipc_fd, size_t out_ipc_cap,
-    int32_t *out_artifact_fd, size_t out_artifact_cap
+    int32_t *out_artifact_fd, size_t out_artifact_cap,
+    uint64_t *out_mem_limit_bytes, size_t out_mem_cap
 ) {
-    if (!out_ipc_fd || out_ipc_cap < 1u || !out_artifact_fd || out_artifact_cap < 1u) {
+    if (!out_ipc_fd || out_ipc_cap < 1u || !out_artifact_fd || out_artifact_cap < 1u ||
+        !out_mem_limit_bytes || out_mem_cap < 1u) {
         return -1;
     }
     *out_ipc_fd = -1;
     *out_artifact_fd = -1;
+    *out_mem_limit_bytes = 0u;
     struct pollfd pfd;
     pfd.fd = ctrl_fd;
     pfd.events = POLLIN;
@@ -379,14 +394,16 @@ int32_t jam_zygote_recv_spawn_req(
         }
         return -3;
     }
-    uint8_t dummy = 0;
+    uint8_t meta[8];
+    memset(meta, 0, sizeof(meta));
     int worker_ipc_fd = -1;
     int artifact_fd = -1;
-    if (jam_os_recv_fds(ctrl_fd, &worker_ipc_fd, &artifact_fd, &dummy, 1u) != 0) {
+    if (jam_os_recv_fds(ctrl_fd, &worker_ipc_fd, &artifact_fd, meta, sizeof(meta)) != 0) {
         return -4;
     }
     *out_ipc_fd = (int32_t)worker_ipc_fd;
     *out_artifact_fd = (int32_t)artifact_fd;
+    *out_mem_limit_bytes = jam_rd_u64(meta);
     return 0;
 }
 
@@ -501,6 +518,7 @@ struct JamWorkerRt {
     JamArena *arena_pool[JAM_ARENA_POOL_MAX];
     size_t arena_pool_len;
     size_t arena_max_bytes;
+    uint32_t max_response_bytes;
     JamWorkerSlotC slots[JAM_IPC_MAX_CONCURRENT_STREAMS];
 };
 
@@ -704,7 +722,8 @@ static JAM_NO_SANITIZE_FUNCTION void call_jam_worker_resume(
 JamWorkerRt *jam_worker_rt_open(
     int32_t ipc_fd,
     int32_t artifact_fd,
-    int32_t zygote_has_ns
+    int32_t zygote_has_ns,
+    uint64_t os_mem_limit_bytes
 ) {
     /* Fail closed: never open a filesystem path inside the worker process. */
     if (artifact_fd < 0) {
@@ -863,7 +882,10 @@ JamWorkerRt *jam_worker_rt_open(
     /* Phase 1 isolation BEFORE mapping executable memory (namespaces, caps drop, NO_NEW_PRIVS). */
     JamSandboxConfig sb_cfg;
     memset(&sb_cfg, 0, sizeof(sb_cfg));
-    sb_cfg.max_memory_bytes = 64u * 1024u * 1024u;
+    uint64_t eff_os_mem = (os_mem_limit_bytes >= 64u * 1024u * 1024u)
+        ? os_mem_limit_bytes
+        : (64u * 1024u * 1024u);
+    sb_cfg.max_memory_bytes = eff_os_mem;
     sb_cfg.max_open_files = 64u;
     sb_cfg.enable_seccomp = 1;
     sb_cfg.enable_mdwe = 1;
@@ -1019,6 +1041,7 @@ JamWorkerRt *jam_worker_rt_open(
     rt->desc = &rt->owned_desc;
     rt->api = jam_host_api_default();
     rt->arena_max_bytes = 8u * 1024u * 1024u;
+    rt->max_response_bytes = JAM_IPC_DEFAULT_MAX_BODY_BYTES;
 
     JamArena *initial_arena = jam_arena_create(4096u, rt->arena_max_bytes);
     if (!initial_arena) {
@@ -1093,7 +1116,7 @@ int32_t jam_worker_rt_has_qjs(const JamWorkerRt *rt) {
     return (rt && rt->qjs_ctx) ? 1 : 0;
 }
 
-void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb) {
+void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb, uint32_t max_response_bytes) {
     if (!rt) return;
     if (qjs_kb > 0 && rt->qjs_rt) {
         jam_qjs_set_memory_limit(rt->qjs_rt, (uint64_t)qjs_kb * 1024ull);
@@ -1108,6 +1131,11 @@ void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_k
                 jam_arena_set_max_bytes(rt->slots[i].arena, rt->arena_max_bytes);
             }
         }
+    }
+    if (max_response_bytes > 0) {
+        rt->max_response_bytes = (max_response_bytes > JAM_IPC_HARD_MAX_BODY_BYTES)
+            ? JAM_IPC_HARD_MAX_BODY_BYTES
+            : max_response_bytes;
     }
 }
 
@@ -1285,7 +1313,8 @@ int32_t jam_worker_slot_prepare_response(
     uint64_t eff_body_len = (sc->ctx.res_body_ptr != NULL && sc->ctx.res_body_len > 0)
         ? sc->ctx.res_body_len
         : 0ull;
-    if (eff_body_len > JAM_IPC_MAX_BODY_BYTES) {
+    uint64_t max_resp = rt->max_response_bytes > 0 ? (uint64_t)rt->max_response_bytes : (uint64_t)JAM_IPC_DEFAULT_MAX_BODY_BYTES;
+    if (eff_body_len > max_resp) {
         static const char kBodyTooBig[] = "JamMemoryLimitError: response body exceeds IPC limit";
         sc->ctx.res_status = 507;
         sc->ctx.res_body_ptr = (const uint8_t *)kBodyTooBig;

@@ -1,20 +1,148 @@
 namespace jam_runtime
 
-// Memory-safe, fully non-blocking `poll(2)` multiplexed HTTP/1.1 keep-alive host proxy
-// in native Blood. Multiplexes listener, all TCP clients, AND `worker.ipc_fd` in a single
-// event loop so slow streams NEVER head-of-line block concurrent fast clients.
+// Memory-safe, pull-based `kqueue`/`epoll` multiplexed HTTP/1.1 keep-alive host engine
+// in native Blood. Multiplexes the TCP listener, all inbound client sockets, and all
+// active worker `ipc_fd`s on a single OS event descriptor with:
+//   - Generational `ConnToken` slots (eliminates ABA / FD-reuse races inside event batches)
+//   - Shared per-loop 64 KiB `rx_scratch` and 64 KiB `tx_cork` buffers (lazy spill only on EAGAIN/partial)
+//   - 1-second cached RFC 7231 `Date:` header (pure Blood civil-from-days formatter)
+//   - 1-second coarse idle sweep (client idle, request wall watchdog, worker idle reaping)
+//   - Multi-tenant `Host`/`path_prefix` routing & sticky per-tenant `WorkerPoolSm`
 
 priv const HTTP_MAX_CLIENTS: u64 = 64
 priv const HTTP_REQ_BUF_CAP: u64 = 65536
+priv const HTTP_SCRATCH_CAP: u64 = 65536
+priv const HTTP_CORK_CAP: u64 = 65536
 priv const HTTP_CLIENT_IDLE_TIMEOUT_NS: u64 = 15000000000u64
-priv const HTTP_STREAM_WATCHDOG_NS: u64 = 20000000000u64
+priv const HTTP_SWEEP_INTERVAL_NS: u64 = 1000000000u64
+priv const HTTP_EV_BATCH_CAP: u64 = 64
+priv const HTTP_MAX_IPC_RX_TURN_BYTES: u64 = 262144       // 256 KiB per worker per event turn
+priv const HTTP_MAX_IPC_RX_BYTES: u64 = 16777228          // IPC_HEADER_SIZE + IPC_MAX_PAYLOAD
+priv const HTTP_MAX_IPC_TX_BYTES: u64 = 8388608           // 8 MiB per worker outbound queue
+
+priv const JAM_EV_ADD: i32 = 1
+priv const JAM_EV_MOD: i32 = 2
+priv const JAM_EV_DEL: i32 = 3
+
+priv const JAM_EV_READ: u32 = 1u32
+priv const JAM_EV_WRITE: u32 = 2u32
+priv const JAM_EV_HUP: u32 = 4u32
+priv const JAM_EV_ERR: u32 = 8u32
+
+priv const TOKEN_KIND_LISTENER: u8 = 1u8
+priv const TOKEN_KIND_CLIENT: u8 = 2u8
+priv const TOKEN_KIND_WORKER: u8 = 3u8
+
 priv const HTTP_DEFAULT_CPU_MS: u32 = 5000
 priv const HTTP_DEFAULT_WALL_MS: u32 = 15000
-priv const OS_POLLIN: i16 = 1
-priv const OS_POLLOUT: i16 = 4
-priv const OS_POLLERR: i16 = 8
-priv const OS_POLLHUP: i16 = 16
-priv const OS_POLLNVAL: i16 = 32
+
+// ---- Generational ConnToken & Slot Table ----
+
+pub fn conn_token_pack(kind: u8, gen: u32, slot: u32) -> u64 {
+    (kind.to_u64() << 56) | ((gen & 0xFFFFFFu32).to_u64() << 32) | slot.to_u64()
+}
+
+pub fn conn_token_kind(tok: u64) -> u8 {
+    ((tok >> 56) & 0xFFu64).to_u8()
+}
+
+pub fn conn_token_gen(tok: u64) -> u32 {
+    ((tok >> 32) & 0xFFFFFFu64).to_u32()
+}
+
+pub fn conn_token_slot(tok: u64) -> u32 {
+    (tok & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn next_nonzero_gen24(g: u32) -> u32 {
+    let n = (g + 1u32) & 0xFFFFFFu32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+// ---- Pure-Blood RFC 7231 `Date:` Header Formatter (1-second cached) ----
+
+priv fn push_2d(mut out: Vec<u8>, v: i64) {
+    out.push((0x30 + ((v / 10) % 10)).to_u8())
+    out.push((0x30 + (v % 10)).to_u8())
+}
+
+priv fn push_4d(mut out: Vec<u8>, v: i64) {
+    out.push((0x30 + ((v / 1000) % 10)).to_u8())
+    out.push((0x30 + ((v / 100) % 10)).to_u8())
+    out.push((0x30 + ((v / 10) % 10)).to_u8())
+    out.push((0x30 + (v % 10)).to_u8())
+}
+
+priv fn push_ascii(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() { out.push(b[i]) }
+}
+
+/// Howard Hinnant's branchless `civil_from_days` algorithm formatted as RFC 7231 IMF-fixdate:
+/// e.g. `Date: Sun, 28 Dec 2026 16:05:12 GMT\r\n` (37 bytes).
+pub fn format_rfc7231_date_header(unix_sec: i64) -> Vec<u8> {
+    let sec = if unix_sec < 0 { 0i64 } else { unix_sec }
+    let days = sec / 86400
+    let sod = sec % 86400
+    let hour = sod / 3600
+    let min = (sod % 3600) / 60
+    let s = sod % 60
+
+    // 1970-01-01 was Thursday (index 4 where 0=Sun..6=Sat).
+    let dow = ((days + 4) % 7 + 7) % 7
+
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if m <= 2 { 1 } else { 0 })
+
+    let dow_s = if dow == 0 { "Sun" }
+        else if dow == 1 { "Mon" }
+        else if dow == 2 { "Tue" }
+        else if dow == 3 { "Wed" }
+        else if dow == 4 { "Thu" }
+        else if dow == 5 { "Fri" }
+        else { "Sat" }
+
+    let mon_s = if m == 1 { "Jan" }
+        else if m == 2 { "Feb" }
+        else if m == 3 { "Mar" }
+        else if m == 4 { "Apr" }
+        else if m == 5 { "May" }
+        else if m == 6 { "Jun" }
+        else if m == 7 { "Jul" }
+        else if m == 8 { "Aug" }
+        else if m == 9 { "Sep" }
+        else if m == 10 { "Oct" }
+        else if m == 11 { "Nov" }
+        else { "Dec" }
+
+    let out: Vec<u8> = Vec.with_capacity(40)
+    push_ascii(mut out, "Date: ")
+    push_ascii(mut out, dow_s)
+    push_ascii(mut out, ", ")
+    push_2d(mut out, d)
+    out.push(0x20)
+    push_ascii(mut out, mon_s)
+    out.push(0x20)
+    push_4d(mut out, year)
+    out.push(0x20)
+    push_2d(mut out, hour)
+    out.push(0x3A)
+    push_2d(mut out, min)
+    out.push(0x3A)
+    push_2d(mut out, s)
+    push_ascii(mut out, " GMT\r\n")
+    move out
+}
+
+// ---- HTTP/1.1 Connection State Machine (formally verified via `pkg/verify`) ----
 
 @derive(Copy, Eq, Hash, Show)
 priv enum HttpConnPhase {
@@ -96,7 +224,6 @@ priv fn http_conn_sm_on_headers_parsed(
     }
     c.keep_alive = keep_alive
     if c.buffered_bytes >= expected_total {
-        // Ready to dispatch immediately; caller calls on_request_dispatched.
         c.expected_total = expected_total
         return true
     }
@@ -125,21 +252,22 @@ priv fn http_conn_sm_on_response_queued(mut c: HttpConnSm) -> bool {
         return false
     }
     c.has_in_flight = false
-    c.requests_served += 1
+    c.expected_total = 0
     c.phase = .WritingResponse
     true
 }
 
 priv fn http_conn_sm_on_response_flushed(mut c: HttpConnSm) -> bool {
-    if c.phase != .WritingResponse || c.has_in_flight {
+    if c.phase != .WritingResponse {
         return false
     }
+    c.requests_served += 1
     if !c.keep_alive {
         c.phase = .Closing
         c.buffered_bytes = 0
         return true
     }
-    c.phase = if c.buffered_bytes == 0 { .Idle } else { .ReadingHeaders }
+    c.phase = if c.buffered_bytes > 0 { .ReadingHeaders } else { .Idle }
     true
 }
 
@@ -159,10 +287,13 @@ priv fn http_conn_sm_on_close(mut c: HttpConnSm) {
     c.keep_alive = false
 }
 
+// ---- Strict HTTP/1.1 Request Parser (extracts `host` header) ----
+
 priv struct ParsedHttpRequest {
     method: str
     target: str
-    body: str
+    host: str
+    body: Vec<u8>
     keep_alive: bool
     consumed: u64
 }
@@ -171,40 +302,6 @@ priv enum HttpParseStatus {
     NeedMore,
     BadRequest,
     Complete(ParsedHttpRequest),
-}
-
-priv struct HttpClientSlot {
-    fd: i32
-    sm: HttpConnSm
-    last_activity_ns: u64
-    rx_buf: Vec<u8>
-    tx_buf: Vec<u8>
-    tx_off: u64 = 0
-    in_flight_stream: u32 = 0
-    in_flight_method: str = ""
-    in_flight_ka: bool = true
-    stream_deadline_ns: u64 = 0
-    req_send_window: i64 = 0
-    req_body_pending: Vec<u8> = []
-    req_body_off: u64 = 0
-    req_body_done: bool = true
-    res_head_seen: bool = false
-    res_status: i32 = 200
-    res_ct: str = "text/plain; charset=utf-8"
-    res_body: Vec<u8> = []
-    close_after_tx: bool = false
-}
-
-priv struct HttpMuxServer {
-    srv_fd: i32
-    worker: WorkerHandle
-    clients: Vec<HttpClientSlot> = []
-    ipc_rx: IpcByteQueue
-    ipc_tx: IpcByteQueue
-    next_stream_id: u32 = 1
-    served: u32 = 0
-    max_requests: u32 = 0
-    worker_dead: bool = false
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -352,7 +449,6 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
             } else if sp2_opt.is_none() {
                 sp2_opt = .Some(i)
             } else {
-                // Reject extra spaces in request-line.
                 return .BadRequest
             }
         } else if buf[i] < 32 || buf[i] == 127 {
@@ -380,6 +476,7 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
     // Walk header lines strictly within [line_end + 1 .. hdr_end].
     let seen_content_len = false
     let host_count: u32 = 0
+    let host_val = ""
     let saw_conn_close = false
     let content_len: u64 = 0
     let keep_alive = is_http11
@@ -392,7 +489,6 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
                 break
             }
         }
-        // Require strict CRLF line termination inside headers.
         if nl < hdr_end && (nl == pos || buf[nl - 1] != 13) {
             return .BadRequest
         }
@@ -401,7 +497,6 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
         if ll == 0 {
             return .BadRequest
         }
-        // Validate header field-name (no obs-fold / no whitespace before ':') and reject CTLs.
         let colon_opt: Option<u64> = .None
         for i in pos..line_clean_end {
             let b = buf[i]
@@ -422,12 +517,15 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
         }
         let name_len = colon - pos
         if name_len == 17 && eq_ascii_ci(buf, pos, "transfer-encoding") {
-            // Reject Transfer-Encoding to eliminate TE.CL / CL.TE request smuggling.
             return .BadRequest
         } else if name_len == 4 && eq_ascii_ci(buf, pos, "host") {
             host_count += 1
+            if host_count > 1 {
+                return .BadRequest
+            }
+            let hval = slice_to_utf8(buf, colon + 1, line_clean_end) ?? { return .BadRequest }
+            host_val = hval.trim()
         } else if name_len == 14 && eq_ascii_ci(buf, pos, "content-length") {
-            // Reject duplicate Content-Length headers to eliminate CL.CL smuggling.
             if seen_content_len {
                 return .BadRequest
             }
@@ -446,7 +544,6 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
     if is_http11 && host_count != 1 {
         return .BadRequest
     }
-
     if content_len > HTTP_REQ_BUF_CAP || hdr_bytes > HTTP_REQ_BUF_CAP - content_len {
         return .BadRequest
     }
@@ -454,14 +551,17 @@ priv fn parse_http1_request(buf: [u8]) -> HttpParseStatus {
     if buf.len() < total {
         return .NeedMore
     }
-    let body = if content_len > 0 {
-        slice_to_utf8(buf, hdr_bytes, total) ?? { return .BadRequest }
+    let body: Vec<u8> = if content_len > 0 {
+        let bv: Vec<u8> = Vec.with_capacity(content_len)
+        for i in hdr_bytes..total { bv.push(buf[i]) }
+        move bv
     } else {
-        ""
+        Vec.new()
     }
     .Complete(ParsedHttpRequest {
         method: move method,
         target: move target,
+        host: move host_val,
         body: move body,
         keep_alive,
         consumed: total,
@@ -477,6 +577,7 @@ priv fn http_status_text(status: i32) -> str {
     if status == 408 { return "Request Timeout" }
     if status == 500 { return "Internal Server Error" }
     if status == 502 { return "Bad Gateway" }
+    if status == 503 { return "Service Unavailable" }
     if status == 504 { return "Gateway Timeout" }
     if status == 507 { return "Insufficient Storage" }
     "OK"
@@ -489,7 +590,6 @@ priv fn sanitize_content_type(raw: [u8]) -> str {
     let clean: Vec<u8> = Vec.with_capacity(raw.len())
     for i in 0..raw.len() {
         let b = raw[i]
-        // Disallow CR/LF/NUL/CTLs to prevent HTTP response splitting.
         if (b >= 32 && b <= 126) || b == 9 {
             clean.push(b)
         } else {
@@ -501,13 +601,16 @@ priv fn sanitize_content_type(raw: [u8]) -> str {
     if trimmed.is_empty() { "text/plain; charset=utf-8" } else { trimmed.clone() }
 }
 
-priv fn build_http1_response(
+priv fn write_http1_response_into(
+    mut dst: Vec<u8>,
     method: str,
     raw_status: i32,
     content_type: str,
     body: [u8],
+    date_hdr: [u8],
     keep_alive: bool,
-) -> Vec<u8> {
+) {
+    dst.clear()
     let status = if raw_status >= 100 && raw_status <= 599 { raw_status } else { 502 }
     let no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304
     let is_head = method == "HEAD"
@@ -516,18 +619,29 @@ priv fn build_http1_response(
     let conn = if keep_alive { "keep-alive" } else { "close" }
     let st_text = http_status_text(status)
     let body_len = if no_body_status { 0u64 } else { body.len() }
-    let hdr = if no_body_status {
-        "HTTP/1.1 $status $st_text\r\nConnection: $conn\r\n\r\n"
+
+    push_ascii(mut dst, "HTTP/1.1 $status $st_text\r\n")
+    for i in 0..date_hdr.len() { dst.push(date_hdr[i]) }
+    if no_body_status {
+        push_ascii(mut dst, "Connection: $conn\r\n\r\n")
     } else {
-        "HTTP/1.1 $status $st_text\r\nContent-Type: $ct\r\nContent-Length: $body_len\r\nConnection: $conn\r\n\r\n"
+        push_ascii(mut dst, "Content-Type: $ct\r\nContent-Length: $body_len\r\nConnection: $conn\r\n\r\n")
+        if !is_head {
+            for i in 0..body.len() { dst.push(body[i]) }
+        }
     }
-    let hb: [u8] = hdr
-    let write_body = !no_body_status && !is_head
-    let out: Vec<u8> = Vec.with_capacity(hb.len() + (if write_body { body_len } else { 0 }))
-    for i in 0..hb.len() { out.push(hb[i]) }
-    if write_body {
-        for i in 0..body.len() { out.push(body[i]) }
-    }
+}
+
+priv fn build_http1_response(
+    method: str,
+    raw_status: i32,
+    content_type: str,
+    body: [u8],
+    keep_alive: bool,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(128 + body.len())
+    let empty_date: Vec<u8> = Vec.new()
+    write_http1_response_into(mut out, method, raw_status, content_type, body, empty_date, keep_alive)
     move out
 }
 
@@ -547,96 +661,519 @@ priv fn shift_buffer_front(mut buf: Vec<u8>, consumed: u64) {
     buf = move next
 }
 
-priv fn http_mux_new(srv_fd: i32, worker: WorkerHandle, max_requests: u32) -> HttpMuxServer needs { JamRuntimeApi } {
-    JamRuntimeApi.fd_set_nonblocking(worker.ipc_fd)
-    HttpMuxServer {
-        srv_fd,
-        worker,
-        clients: Vec.with_capacity(HTTP_MAX_CLIENTS),
-        ipc_rx: iq_with_capacity(8192),
-        ipc_tx: iq_with_capacity(8192),
-        next_stream_id: 1,
-        served: 0,
-        max_requests,
-        worker_dead: false,
+// ---- Unified `kqueue`/`epoll` Multi-Tenant Host Engine ----
+
+priv struct HostClientSlot {
+    active: bool
+    gen: u32
+    fd: i32
+    ev_mask: u32
+    sm: HttpConnSm
+    last_activity_ns: u64
+    rx_spill: Vec<u8>
+    tx_spill: Vec<u8>
+    tx_off: u64
+    in_flight_worker: i32
+    in_flight_worker_gen: u32
+    in_flight_stream: u32
+    in_flight_method: str
+    in_flight_ka: bool
+    stream_deadline_ns: u64
+    req_send_window: i64
+    req_body_pending: Vec<u8>
+    req_body_off: u64
+    req_body_done: bool
+    res_head_seen: bool
+    res_status: i32
+    res_ct: str
+    res_body: Vec<u8>
+    close_after_tx: bool
+}
+
+priv fn client_slot_empty() -> HostClientSlot {
+    HostClientSlot {
+        active: false,
+        gen: 1u32,
+        fd: -1,
+        ev_mask: 0u32,
+        sm: http_conn_sm_new_idle(),
+        last_activity_ns: 0,
+        rx_spill: Vec.new(),
+        tx_spill: Vec.new(),
+        tx_off: 0,
+        in_flight_worker: -1,
+        in_flight_worker_gen: 0,
+        in_flight_stream: 0,
+        in_flight_method: "",
+        in_flight_ka: true,
+        stream_deadline_ns: 0,
+        req_send_window: 0,
+        req_body_pending: Vec.new(),
+        req_body_off: 0,
+        req_body_done: true,
+        res_head_seen: false,
+        res_status: 200,
+        res_ct: "text/plain; charset=utf-8",
+        res_body: Vec.new(),
+        close_after_tx: false,
     }
 }
 
-priv fn http_mux_add_client(mut mux: HttpMuxServer, cfd: i32, now_ns: u64) needs { JamRuntimeApi } {
+priv struct HostWorkerSlot {
+    active: bool
+    gen: u32
+    tenant_idx: u32
+    handle: WorkerHandle
+    ev_mask: u32
+    ipc_rx: IpcByteQueue
+    ipc_tx: IpcByteQueue
+    next_stream_id: u32
+    max_cpu_ms: u32
+    max_wall_ms: u32
+    max_response_bytes: u32
+}
+
+priv fn worker_slot_empty() -> HostWorkerSlot {
+    HostWorkerSlot {
+        active: false,
+        gen: 1u32,
+        tenant_idx: 0,
+        handle: WorkerHandle { ipc_fd: -1, pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES },
+        ev_mask: 0u32,
+        ipc_rx: iq_new(),
+        ipc_tx: iq_new(),
+        next_stream_id: 1u32,
+        max_cpu_ms: HTTP_DEFAULT_CPU_MS,
+        max_wall_ms: HTTP_DEFAULT_WALL_MS,
+        max_response_bytes: IPC_MAX_BODY_BYTES,
+    }
+}
+
+priv struct HostServer {
+    ev_fd: i32
+    srv_fd: i32
+    listener_ev_mask: u32
+    use_pool: bool
+    zygote: ZygoteHandle
+    cfg: JamConfig
+    router: HostRouter
+    artifacts: Vec<Vec<u8>>
+    pool: WorkerPoolSm
+    workers: Vec<HostWorkerSlot>
+    clients: Vec<HostClientSlot>
+    free_clients: Vec<u32>
+    active_client_count: u32
+    rx_scratch: Vec<u8>
+    tx_cork: Vec<u8>
+    cached_date_sec: i64
+    cached_date_hdr: Vec<u8>
+    last_sweep_ns: u64
+    served: u32
+    max_requests: u32
+    single_worker_dead: bool
+    fatal_err: bool
+}
+
+priv fn hs_refresh_date(mut hs: HostServer) needs { JamRuntimeApi } {
+    let sec = JamRuntimeApi.wall_time_sec()
+    if sec != hs.cached_date_sec || hs.cached_date_hdr.is_empty() {
+        hs.cached_date_sec = sec
+        hs.cached_date_hdr = format_rfc7231_date_header(sec)
+    }
+}
+
+priv fn hs_update_ev(ev_fd: i32, fd: i32, old_mask: u32, new_mask: u32, token: u64) -> u32 needs { JamRuntimeApi } {
+    if ev_fd < 0 || fd < 0 || old_mask == new_mask {
+        return old_mask
+    }
+    if new_mask == 0u32 {
+        if JamRuntimeApi.ev_ctl(ev_fd, JAM_EV_DEL, fd, 0u32, token) == 0 {
+            return 0u32
+        }
+        return old_mask
+    }
+    let op = if old_mask == 0u32 { JAM_EV_ADD } else { JAM_EV_MOD }
+    if JamRuntimeApi.ev_ctl(ev_fd, op, fd, new_mask, token) == 0 {
+        return new_mask
+    }
+    old_mask
+}
+
+priv fn hs_sync_listener_ev(mut hs: HostServer) needs { JamRuntimeApi } {
+    if hs.srv_fd < 0 { return }
+    let can_accept = hs.active_client_count < hs.cfg.max_connections
+        && (hs.max_requests == 0 || hs.served < hs.max_requests)
+    let want: u32 = if can_accept { JAM_EV_READ } else { 0u32 }
+    let tok = conn_token_pack(TOKEN_KIND_LISTENER, 1u32, 0u32)
+    hs.listener_ev_mask = hs_update_ev(hs.ev_fd, hs.srv_fd, hs.listener_ev_mask, want, tok)
+}
+
+priv fn hs_sync_client_ev(mut hs: HostServer, cidx: u64) needs { JamRuntimeApi } {
+    if !hs.clients[cidx].active || hs.clients[cidx].fd < 0 { return }
+    let want_read = hs.clients[cidx].in_flight_stream == 0
+        && !hs.clients[cidx].close_after_tx
+        && hs.clients[cidx].tx_spill.is_empty()
+        && hs.clients[cidx].rx_spill.len() < HTTP_REQ_BUF_CAP
+        && (hs.max_requests == 0 || hs.served < hs.max_requests)
+    let want_write = hs.clients[cidx].tx_off < hs.clients[cidx].tx_spill.len()
+    let want: u32 = (if want_read { JAM_EV_READ } else { 0u32 })
+        | (if want_write { JAM_EV_WRITE } else { 0u32 })
+    let tok = conn_token_pack(TOKEN_KIND_CLIENT, hs.clients[cidx].gen, cidx.to_u32())
+    let fd = hs.clients[cidx].fd
+    let old_m = hs.clients[cidx].ev_mask
+    hs.clients[cidx].ev_mask = hs_update_ev(hs.ev_fd, fd, old_m, want, tok)
+}
+
+priv fn hs_sync_worker_ev(mut hs: HostServer, widx: u64) needs { JamRuntimeApi } {
+    if !hs.workers[widx].active || hs.workers[widx].handle.ipc_fd < 0 { return }
+    let want_write = iq_len(hs.workers[widx].ipc_tx) > 0
+    let want: u32 = JAM_EV_READ | (if want_write { JAM_EV_WRITE } else { 0u32 })
+    let tok = conn_token_pack(TOKEN_KIND_WORKER, hs.workers[widx].gen, widx.to_u32())
+    let fd = hs.workers[widx].handle.ipc_fd
+    let old_m = hs.workers[widx].ev_mask
+    hs.workers[widx].ev_mask = hs_update_ev(hs.ev_fd, fd, old_m, want, tok)
+}
+
+priv fn hs_alloc_client(mut hs: HostServer, cfd: i32, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    if hs.active_client_count >= hs.cfg.max_connections {
+        JamRuntimeApi.fd_close(cfd)
+        return false
+    }
     JamRuntimeApi.fd_set_nonblocking(cfd)
-    mux.clients.push(HttpClientSlot {
+    let cidx: u64 = if !hs.free_clients.is_empty() {
+        let popped = try { hs.free_clients.pop()? } catch { std.NotFound {} => 0u32 }
+        popped.to_u64()
+    } else {
+        let idx = hs.clients.len()
+        hs.clients.push(client_slot_empty())
+        idx
+    }
+    let gen = hs.clients[cidx].gen
+    hs.clients[cidx] = HostClientSlot {
+        active: true,
+        gen,
         fd: cfd,
+        ev_mask: 0u32,
         sm: http_conn_sm_new_idle(),
         last_activity_ns: now_ns,
-        rx_buf: Vec.with_capacity(1024),
-        tx_buf: Vec.with_capacity(1024),
-    })
-}
-
-priv fn http_mux_queue_ipc_frame(
-    mut mux: HttpMuxServer,
-    stream_id: u32,
-    opcode: u16,
-    flags: u16,
-    payload: [u8],
-) {
-    let _ = iq_queue_frame(mut mux.ipc_tx, stream_id, opcode, flags, payload, 0)
-}
-
-priv fn http_mux_flush_ipc_tx(mut mux: HttpMuxServer) -> bool needs { JamRuntimeApi } {
-    if !iq_flush_nonblocking(mux.worker.ipc_fd, mut mux.ipc_tx) {
-        mux.worker_dead = true
+        rx_spill: Vec.new(),
+        tx_spill: Vec.new(),
+        tx_off: 0,
+        in_flight_worker: -1,
+        in_flight_worker_gen: 0,
+        in_flight_stream: 0,
+        in_flight_method: "",
+        in_flight_ka: true,
+        stream_deadline_ns: 0,
+        req_send_window: 0,
+        req_body_pending: Vec.new(),
+        req_body_off: 0,
+        req_body_done: true,
+        res_head_seen: false,
+        res_status: 200,
+        res_ct: "text/plain; charset=utf-8",
+        res_body: Vec.new(),
+        close_after_tx: false,
+    }
+    hs.active_client_count += 1
+    hs_sync_client_ev(mut hs, cidx)
+    if hs.clients[cidx].ev_mask == 0u32 {
+        hs_close_client(mut hs, cidx, now_ns)
         return false
     }
     true
 }
 
-priv fn http_mux_queue_client_error(mut client: HttpClientSlot, raw_http: str) {
-    http_conn_sm_on_bad_request(mut client.sm)
-    let eb: [u8] = raw_http
-    for i in 0..eb.len() {
-        client.tx_buf.push(eb[i])
+priv fn hs_release_client_worker_slot(mut hs: HostServer, cidx: u64, now_ns: u64) {
+    let wi = hs.clients[cidx].in_flight_worker
+    let wg = hs.clients[cidx].in_flight_worker_gen
+    hs.clients[cidx].in_flight_worker = -1
+    hs.clients[cidx].in_flight_worker_gen = 0
+    hs.clients[cidx].in_flight_stream = 0
+    hs.clients[cidx].stream_deadline_ns = 0
+    hs.clients[cidx].req_send_window = 0
+    hs.clients[cidx].req_body_pending = Vec.new()
+    hs.clients[cidx].req_body_off = 0
+    hs.clients[cidx].req_body_done = true
+    hs.clients[cidx].res_head_seen = false
+    hs.clients[cidx].res_body = Vec.new()
+
+    if wi >= 0 {
+        let widx = wi.to_u64()
+        if widx < hs.workers.len() && hs.workers[widx].active && hs.workers[widx].gen == wg {
+            if hs.use_pool {
+                pool_sm_release(mut hs.pool, widx.to_u32(), now_ns)
+            }
+        }
     }
-    client.in_flight_stream = 0
-    client.req_send_window = 0
-    client.req_body_pending.clear()
-    client.req_body_off = 0
-    client.req_body_done = true
-    client.close_after_tx = true
 }
 
-priv fn http_mux_flush_client_tx(mut client: HttpClientSlot, now_ns: u64) -> bool needs { JamRuntimeApi } {
-    while client.tx_off < client.tx_buf.len() {
-        let slice = client.tx_buf[client.tx_off..client.tx_buf.len()]
-        let n = JamRuntimeApi.fd_write_some(client.fd, slice)
+priv fn hs_send_worker_reset(mut hs: HostServer, widx: u64, sid: u32, code: u32) needs { JamRuntimeApi } {
+    if widx >= hs.workers.len() || !hs.workers[widx].active || sid == 0 { return }
+    let payload: Vec<u8> = Vec.with_capacity(4)
+    ipc_push_u32(mut payload, code)
+    if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_STREAM_RESET, 0, payload, HTTP_MAX_IPC_TX_BYTES) {
+        return
+    }
+    let _ = iq_flush_nonblocking(hs.workers[widx].handle.ipc_fd, mut hs.workers[widx].ipc_tx)
+    hs_sync_worker_ev(mut hs, widx)
+}
+
+priv fn hs_close_client(mut hs: HostServer, cidx: u64, now_ns: u64) needs { JamRuntimeApi } {
+    if cidx >= hs.clients.len() || !hs.clients[cidx].active { return }
+    let wi = hs.clients[cidx].in_flight_worker
+    let wg = hs.clients[cidx].in_flight_worker_gen
+    let sid = hs.clients[cidx].in_flight_stream
+    if wi >= 0 && sid != 0 {
+        let widx = wi.to_u64()
+        if widx < hs.workers.len() && hs.workers[widx].active && hs.workers[widx].gen == wg {
+            hs_send_worker_reset(mut hs, widx, sid, 10u32)
+        }
+    }
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
+
+    let fd = hs.clients[cidx].fd
+    if fd >= 0 {
+        if hs.clients[cidx].ev_mask != 0u32 {
+            let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, fd, 0u32, 0u64)
+        }
+        JamRuntimeApi.fd_close(fd)
+    }
+    http_conn_sm_on_close(mut hs.clients[cidx].sm)
+    let next_g = next_nonzero_gen24(hs.clients[cidx].gen)
+    hs.clients[cidx].active = false
+    hs.clients[cidx].gen = next_g
+    hs.clients[cidx].fd = -1
+    hs.clients[cidx].ev_mask = 0u32
+    hs.clients[cidx].rx_spill = Vec.new()
+    hs.clients[cidx].tx_spill = Vec.new()
+    hs.clients[cidx].tx_off = 0
+    hs.clients[cidx].close_after_tx = false
+    if hs.active_client_count > 0 {
+        hs.active_client_count -= 1
+    }
+    hs.free_clients.push(cidx.to_u32())
+}
+
+// Fast-path write through shared `tx_cork` buffer; only allocates `tx_spill` on partial write / EAGAIN.
+priv fn hs_send_wire_response(
+    mut hs: HostServer,
+    cidx: u64,
+    method: str,
+    status: i32,
+    content_type: str,
+    body: [u8],
+    keep_alive: bool,
+    force_close: bool,
+    now_ns: u64,
+) -> bool needs { JamRuntimeApi } {
+    hs_refresh_date(mut hs)
+    let wire_ok = hs.clients[cidx].tx_spill.is_empty() && body.len() + 1024 <= HTTP_CORK_CAP
+    if wire_ok {
+        write_http1_response_into(
+            mut hs.tx_cork, method, status, content_type, body, hs.cached_date_hdr, keep_alive && !force_close,
+        )
+        let total = hs.tx_cork.len()
+        let off: u64 = 0
+        while off < total {
+            let n = JamRuntimeApi.fd_write_some(hs.clients[cidx].fd, hs.tx_cork[off..total])
+            if n > 0 {
+                off += n.to_u64()
+                hs.clients[cidx].last_activity_ns = now_ns
+                continue
+            }
+            if n == -2 {
+                let rem = total - off
+                let spill: Vec<u8> = Vec.with_capacity(rem)
+                for i in off..total { spill.push(hs.tx_cork[i]) }
+                hs.clients[cidx].tx_spill = move spill
+                hs.clients[cidx].tx_off = 0
+                if force_close { hs.clients[cidx].close_after_tx = true }
+                hs_sync_client_ev(mut hs, cidx)
+                return true
+            }
+            return false
+        }
+        if force_close {
+            return false
+        }
+        let _ = http_conn_sm_on_response_flushed(mut hs.clients[cidx].sm)
+        if hs.clients[cidx].sm.phase == .Closing {
+            return false
+        }
+        hs_sync_client_ev(mut hs, cidx)
+        return true
+    }
+
+    let buf: Vec<u8> = Vec.with_capacity(256 + body.len())
+    write_http1_response_into(
+        mut buf, method, status, content_type, body, hs.cached_date_hdr, keep_alive && !force_close,
+    )
+    for i in 0..buf.len() { hs.clients[cidx].tx_spill.push(buf[i]) }
+    if force_close { hs.clients[cidx].close_after_tx = true }
+    hs_flush_client_tx(mut hs, cidx, now_ns)
+}
+
+priv fn hs_flush_client_tx(mut hs: HostServer, cidx: u64, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    while hs.clients[cidx].tx_off < hs.clients[cidx].tx_spill.len() {
+        let len = hs.clients[cidx].tx_spill.len()
+        let off = hs.clients[cidx].tx_off
+        let n = JamRuntimeApi.fd_write_some(hs.clients[cidx].fd, hs.clients[cidx].tx_spill[off..len])
         if n == -2 {
+            hs_sync_client_ev(mut hs, cidx)
             return true
         }
         if n <= 0 {
-            http_conn_sm_on_close(mut client.sm)
             return false
         }
-        client.tx_off += n.to_u64()
-        client.last_activity_ns = now_ns
+        hs.clients[cidx].tx_off += n.to_u64()
+        hs.clients[cidx].last_activity_ns = now_ns
     }
-    if client.tx_off >= client.tx_buf.len() && !client.tx_buf.is_empty() {
-        client.tx_buf.clear()
-        client.tx_off = 0
-        if client.close_after_tx {
-            http_conn_sm_on_close(mut client.sm)
+    if !hs.clients[cidx].tx_spill.is_empty() {
+        hs.clients[cidx].tx_spill = Vec.new()
+        hs.clients[cidx].tx_off = 0
+        if hs.clients[cidx].close_after_tx {
             return false
         }
-        let _ = http_conn_sm_on_response_flushed(mut client.sm)
-        if client.sm.phase == .Closing {
+        let _ = http_conn_sm_on_response_flushed(mut hs.clients[cidx].sm)
+        if hs.clients[cidx].sm.phase == .Closing {
             return false
         }
     }
+    hs_sync_client_ev(mut hs, cidx)
     true
 }
 
-priv fn http_mux_pump_req_body(mut mux: HttpMuxServer, cidx: u64) {
-    let init_win = if mux.worker.initial_window_bytes > 0 {
-        mux.worker.initial_window_bytes.to_u64()
+priv fn hs_send_error_close(mut hs: HostServer, cidx: u64, status: i32, msg: str, now_ns: u64) needs { JamRuntimeApi } {
+    http_conn_sm_on_bad_request(mut hs.clients[cidx].sm)
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
+    let mb: [u8] = msg
+    let stay = hs_send_wire_response(
+        mut hs, cidx, "GET", status, "text/plain; charset=utf-8", mb, false, true, now_ns,
+    )
+    if !stay {
+        hs_close_client(mut hs, cidx, now_ns)
+    }
+}
+
+priv fn hs_stop_worker_slot(mut hs: HostServer, widx: u64, kill_hard: bool, now_ns: u64) needs { JamRuntimeApi } {
+    if widx >= hs.workers.len() || !hs.workers[widx].active { return }
+    let wgen = hs.workers[widx].gen
+    let fd = hs.workers[widx].handle.ipc_fd
+    let pid = hs.workers[widx].handle.pid
+
+    // Fail ONLY clients bound to this worker instance with 502 Bad Gateway.
+    for ci in 0..hs.clients.len() {
+        if hs.clients[ci].active
+            && hs.clients[ci].in_flight_worker == widx.to_i32()
+            && hs.clients[ci].in_flight_worker_gen == wgen
+        {
+            hs_send_error_close(mut hs, ci, 502, "Bad Gateway", now_ns)
+        }
+    }
+
+    if fd >= 0 {
+        if hs.workers[widx].ev_mask != 0u32 {
+            let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, fd, 0u32, 0u64)
+        }
+        if kill_hard {
+            JamRuntimeApi.kill_pgrp_sigkill(pid)
+            JamRuntimeApi.fd_close(fd)
+        } else {
+            // Non-blocking graceful shutdown: queue OP_SHUTDOWN, single opportunistic flush, close fd.
+            // Workers are reaped by the zygote (SIGCHLD=SIG_IGN), so host never blocks on waitpid/poll.
+            let empty: Vec<u8> = []
+            if iq_queue_frame(mut hs.workers[widx].ipc_tx, 0u32, OP_SHUTDOWN, 0u16, empty, HTTP_MAX_IPC_TX_BYTES) {
+                let _ = iq_flush_nonblocking(fd, mut hs.workers[widx].ipc_tx)
+            }
+            JamRuntimeApi.fd_close(fd)
+        }
+    }
+    let next_g = next_nonzero_gen24(wgen)
+    hs.workers[widx].active = false
+    hs.workers[widx].gen = next_g
+    hs.workers[widx].ev_mask = 0u32
+    hs.workers[widx].handle = WorkerHandle { ipc_fd: -1, pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+    hs.workers[widx].ipc_rx = iq_new()
+    hs.workers[widx].ipc_tx = iq_new()
+    hs.workers[widx].next_stream_id = 1u32
+    if hs.use_pool {
+        pool_sm_remove(mut hs.pool, widx.to_u32())
+    } else {
+        hs.single_worker_dead = true
+    }
+}
+
+priv fn hs_acquire_worker(mut hs: HostServer, tenant_idx: u64, now_ns: u64) -> (Option<u64>, i32) needs { JamRuntimeApi } {
+    if !hs.use_pool {
+        if hs.single_worker_dead || hs.workers.is_empty() || !hs.workers[0].active {
+            return (.None, 502)
+        }
+        return (.Some(0), 200)
+    }
+
+    match pool_sm_plan_acquire(hs.pool, tenant_idx.to_u32()) {
+        .Reuse { slot } => {
+            let widx = slot.to_u64()
+            if !hs.workers[widx].active {
+                pool_sm_remove(mut hs.pool, slot)
+                return (.None, 502)
+            }
+            pool_sm_commit_reuse(mut hs.pool, slot, now_ns)
+            (.Some(widx), 200)
+        },
+        .Spawn { slot, evict_slot } => {
+            let widx = slot.to_u64()
+            if evict_slot >= 0 {
+                hs_stop_worker_slot(mut hs, evict_slot.to_u64(), false, now_ns)
+            }
+            if tenant_idx >= hs.cfg.workers.len() || tenant_idx >= hs.artifacts.len() {
+                return (.None, 500)
+            }
+            let wcfg = hs.cfg.workers[tenant_idx]
+            let mem = derive_memory_limits(wcfg.max_memory_bytes)
+            let wh = spawn_verified_worker_from_bytes(hs.zygote, hs.artifacts[tenant_idx], mem.os_mem_limit_bytes)
+            if wh.is_null() {
+                return (.None, 502)
+            }
+            if worker_set_limits_ex(wh, wcfg.max_cpu_ms, mem.qjs_mem_limit_kb, mem.arena_max_kb, wcfg.max_response_bytes) != 0 {
+                JamRuntimeApi.kill_pgrp_sigkill(wh.pid)
+                JamRuntimeApi.fd_close(wh.ipc_fd)
+                return (.None, 502)
+            }
+            JamRuntimeApi.fd_set_nonblocking(wh.ipc_fd)
+            let gen = hs.workers[widx].gen
+            hs.workers[widx] = HostWorkerSlot {
+                active: true,
+                gen,
+                tenant_idx: tenant_idx.to_u32(),
+                handle: wh,
+                ev_mask: 0u32,
+                ipc_rx: iq_with_capacity(8192),
+                ipc_tx: iq_with_capacity(8192),
+                next_stream_id: 1u32,
+                max_cpu_ms: wcfg.max_cpu_ms,
+                max_wall_ms: wcfg.max_wall_ms,
+                max_response_bytes: wcfg.max_response_bytes,
+            }
+            hs_sync_worker_ev(mut hs, widx)
+            if hs.workers[widx].ev_mask == 0u32 {
+                JamRuntimeApi.kill_pgrp_sigkill(wh.pid)
+                JamRuntimeApi.fd_close(wh.ipc_fd)
+                hs.workers[widx] = worker_slot_empty()
+                hs.workers[widx].gen = next_nonzero_gen24(gen)
+                return (.None, 502)
+            }
+            pool_sm_commit_spawn(mut hs.pool, slot, tenant_idx.to_u32(), now_ns)
+            (.Some(widx), 200)
+        },
+        .RejectBusy => (.None, 503),
+    }
+}
+
+priv fn hs_pump_req_body(mut hs: HostServer, cidx: u64, widx: u64) -> bool {
+    let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
+        hs.workers[widx].handle.initial_window_bytes.to_u64()
     } else {
         IPC_DEFAULT_WINDOW_BYTES.to_u64()
     }
@@ -644,62 +1181,104 @@ priv fn http_mux_pump_req_body(mut mux: HttpMuxServer, cidx: u64) {
     if chunk_cap == 0 { chunk_cap = 1 }
     if chunk_cap > 32768 { chunk_cap = 32768 }
 
-    while !mux.clients[cidx].req_body_done && mux.clients[cidx].in_flight_stream != 0 {
-        let sid = mux.clients[cidx].in_flight_stream
-        let total = mux.clients[cidx].req_body_pending.len()
-        let off = mux.clients[cidx].req_body_off
+    while !hs.clients[cidx].req_body_done && hs.clients[cidx].in_flight_stream != 0 {
+        let sid = hs.clients[cidx].in_flight_stream
+        let total = hs.clients[cidx].req_body_pending.len()
+        let off = hs.clients[cidx].req_body_off
         if off >= total {
             let empty: Vec<u8> = []
-            http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
-            mux.clients[cidx].req_body_pending.clear()
-            mux.clients[cidx].req_body_off = 0
-            mux.clients[cidx].req_body_done = true
-            return
+            if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_STREAM_END, 0, empty, HTTP_MAX_IPC_TX_BYTES) {
+                return false
+            }
+            hs.clients[cidx].req_body_pending = Vec.new()
+            hs.clients[cidx].req_body_off = 0
+            hs.clients[cidx].req_body_done = true
+            return true
         }
-        if mux.clients[cidx].req_send_window <= 0 {
-            return
+        if hs.clients[cidx].req_send_window <= 0 {
+            return true
         }
         let rem = total - off
-        let avail_win = mux.clients[cidx].req_send_window.to_u64()
+        let avail_win = hs.clients[cidx].req_send_window.to_u64()
         let take = rem
         if take > avail_win { take = avail_win }
         if take > chunk_cap { take = chunk_cap }
         let chunk: Vec<u8> = Vec.with_capacity(take)
         for i in 0..take {
-            chunk.push(mux.clients[cidx].req_body_pending[off + i])
+            chunk.push(hs.clients[cidx].req_body_pending[off + i])
         }
-        http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_BODY, 0, chunk)
-        mux.clients[cidx].req_body_off = off + take
-        mux.clients[cidx].req_send_window -= take.to_i64()
-        if mux.clients[cidx].req_body_off >= total {
+        if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_REQ_BODY, 0, chunk, HTTP_MAX_IPC_TX_BYTES) {
+            return false
+        }
+        hs.clients[cidx].req_body_off = off + take
+        hs.clients[cidx].req_send_window -= take.to_i64()
+        if hs.clients[cidx].req_body_off >= total {
             let empty: Vec<u8> = []
-            http_mux_queue_ipc_frame(mut mux, sid, OP_STREAM_END, 0, empty)
-            mux.clients[cidx].req_body_pending.clear()
-            mux.clients[cidx].req_body_off = 0
-            mux.clients[cidx].req_body_done = true
-            return
+            if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_STREAM_END, 0, empty, HTTP_MAX_IPC_TX_BYTES) {
+                return false
+            }
+            hs.clients[cidx].req_body_pending = Vec.new()
+            hs.clients[cidx].req_body_off = 0
+            hs.clients[cidx].req_body_done = true
+            return true
         }
     }
+    true
 }
 
-priv fn http_mux_dispatch_request(
-    mut mux: HttpMuxServer,
+priv fn hs_dispatch_request(
+    mut hs: HostServer,
     cidx: u64,
     req: ParsedHttpRequest,
     now_ns: u64,
-) {
+) needs { JamRuntimeApi } {
+    let target_url = req.target.clone()
+    let tenant_idx: u64 = 0
+    if hs.use_pool {
+        match router_match(hs.router, req.host, req.target) {
+            .Matched { worker_idx, rewritten_url } => {
+                tenant_idx = worker_idx
+                target_url = move rewritten_url
+            },
+            .NotFound => {
+                hs_send_error_close(mut hs, cidx, 404, "Not Found", now_ns)
+                return
+            },
+        }
+    }
+
     let mb: [u8] = req.method
-    let ub: [u8] = req.target
+    let ub: [u8] = target_url
     let bb: [u8] = req.body
     if mb.len() > 64 || ub.len() > 4096 || bb.len() > IPC_MAX_BODY_BYTES.to_u64() {
-        http_mux_queue_client_error(
-            mut mux.clients[cidx],
-            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request",
-        )
+        hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns)
         return
     }
-    let sid = mux.next_stream_id
-    mux.next_stream_id = if mux.next_stream_id == 0xFFFFFFFFu32 { 1 } else { mux.next_stream_id + 1 }
+
+    let (wopt, err_status) = hs_acquire_worker(mut hs, tenant_idx, now_ns)
+    let widx = wopt ?? {
+        let msg = if err_status == 503 { "Service Unavailable" } else { "Bad Gateway" }
+        let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
+        let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
+        let em: [u8] = msg
+        let stay = hs_send_wire_response(
+            mut hs, cidx, req.method, err_status, "text/plain; charset=utf-8", em, req.keep_alive, false, now_ns,
+        )
+        if !stay {
+            hs_close_client(mut hs, cidx, now_ns)
+            return
+        }
+        if hs.clients[cidx].active && !hs.clients[cidx].rx_spill.is_empty() && hs.clients[cidx].tx_spill.is_empty() {
+            let spill_copy = hs.clients[cidx].rx_spill.clone()
+            hs_try_handle_client_buf(mut hs, cidx, spill_copy, true, now_ns)
+        }
+        return
+    }
+
+    let sid = hs.workers[widx].next_stream_id
+    hs.workers[widx].next_stream_id = if sid == 0xFFFFFFFFu32 { 1u32 } else { sid + 1u32 }
+    let cpu_ms = hs.workers[widx].max_cpu_ms
+    let wall_ms = hs.workers[widx].max_wall_ms
 
     let head: Vec<u8> = Vec.with_capacity(4 + mb.len() + ub.len() + 8)
     ipc_push_u16(mut head, mb.len().to_u16())
@@ -709,411 +1288,612 @@ priv fn http_mux_dispatch_request(
     let flags: u16 = (if bb.is_empty() { REQ_FLAG_NO_BODY } else { 0u16 })
         | REQ_FLAG_HAS_TIMEOUT
         | REQ_FLAG_HAS_WALL_TIMEOUT
-    ipc_push_u32(mut head, HTTP_DEFAULT_CPU_MS)
-    ipc_push_u32(mut head, HTTP_DEFAULT_WALL_MS)
-    http_mux_queue_ipc_frame(mut mux, sid, OP_REQ_HEAD, flags, head)
+    ipc_push_u32(mut head, cpu_ms)
+    ipc_push_u32(mut head, wall_ms)
+    if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_REQ_HEAD, flags, head, HTTP_MAX_IPC_TX_BYTES) {
+        hs_stop_worker_slot(mut hs, widx, true, now_ns)
+        hs_send_error_close(mut hs, cidx, 503, "Service Unavailable", now_ns)
+        return
+    }
 
-    let _ = http_conn_sm_on_request_dispatched(mut mux.clients[cidx].sm)
-    mux.clients[cidx].in_flight_stream = sid
-    mux.clients[cidx].in_flight_method = req.method.clone()
-    mux.clients[cidx].in_flight_ka = req.keep_alive
-    mux.clients[cidx].stream_deadline_ns = now_ns + HTTP_STREAM_WATCHDOG_NS
-    mux.clients[cidx].res_head_seen = false
-    mux.clients[cidx].res_status = 200
-    mux.clients[cidx].res_ct = "text/plain; charset=utf-8"
-    mux.clients[cidx].res_body.clear()
-    mux.clients[cidx].req_body_pending.clear()
-    mux.clients[cidx].req_body_off = 0
+    let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
+    hs.clients[cidx].in_flight_worker = widx.to_i32()
+    hs.clients[cidx].in_flight_worker_gen = hs.workers[widx].gen
+    hs.clients[cidx].in_flight_stream = sid
+    hs.clients[cidx].in_flight_method = req.method.clone()
+    hs.clients[cidx].in_flight_ka = req.keep_alive
+    hs.clients[cidx].stream_deadline_ns = now_ns + wall_ms.to_u64() * 1000000 + 2000000000u64
+    hs.clients[cidx].res_head_seen = false
+    hs.clients[cidx].res_status = 200
+    hs.clients[cidx].res_ct = "text/plain; charset=utf-8"
+    hs.clients[cidx].res_body = Vec.new()
+    hs.clients[cidx].req_body_pending = Vec.new()
+    hs.clients[cidx].req_body_off = 0
 
     if !bb.is_empty() {
-        let init_win = if mux.worker.initial_window_bytes > 0 {
-            mux.worker.initial_window_bytes
+        let init_win = if hs.workers[widx].handle.initial_window_bytes > 0 {
+            hs.workers[widx].handle.initial_window_bytes
         } else {
             IPC_DEFAULT_WINDOW_BYTES
         }
-        mux.clients[cidx].req_send_window = init_win.to_i64()
+        hs.clients[cidx].req_send_window = init_win.to_i64()
         let pending: Vec<u8> = Vec.with_capacity(bb.len())
         for i in 0..bb.len() { pending.push(bb[i]) }
-        mux.clients[cidx].req_body_pending = move pending
-        mux.clients[cidx].req_body_done = false
-        http_mux_pump_req_body(mut mux, cidx)
+        hs.clients[cidx].req_body_pending = move pending
+        hs.clients[cidx].req_body_done = false
+        if !hs_pump_req_body(mut hs, cidx, widx) {
+            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+            return
+        }
     } else {
-        mux.clients[cidx].req_send_window = 0
-        mux.clients[cidx].req_body_done = true
+        hs.clients[cidx].req_send_window = 0
+        hs.clients[cidx].req_body_done = true
     }
 
-    shift_buffer_front(mut mux.clients[cidx].rx_buf, req.consumed)
+    if !iq_flush_nonblocking(hs.workers[widx].handle.ipc_fd, mut hs.workers[widx].ipc_tx) {
+        hs_stop_worker_slot(mut hs, widx, true, now_ns)
+        return
+    }
+    hs_sync_worker_ev(mut hs, widx)
+    hs_sync_client_ev(mut hs, cidx)
 }
 
-priv fn http_mux_try_parse_client(mut mux: HttpMuxServer, cidx: u64, now_ns: u64) {
-    if mux.clients[cidx].in_flight_stream != 0
-        || !mux.clients[cidx].tx_buf.is_empty()
-        || mux.clients[cidx].close_after_tx
-        || mux.clients[cidx].rx_buf.is_empty()
+priv fn hs_try_handle_client_buf(mut hs: HostServer, cidx: u64, buf: [u8], from_spill: bool, now_ns: u64) needs { JamRuntimeApi } {
+    if hs.clients[cidx].in_flight_stream != 0
+        || !hs.clients[cidx].tx_spill.is_empty()
+        || hs.clients[cidx].close_after_tx
     {
         return
     }
-    if mux.max_requests > 0 && mux.served >= mux.max_requests {
+    if hs.max_requests > 0 && hs.served >= hs.max_requests {
         return
     }
-    match parse_http1_request(mux.clients[cidx].rx_buf) {
-        .NeedMore => {},
+    match parse_http1_request(buf) {
+        .NeedMore => {
+            if !from_spill {
+                for i in 0..buf.len() {
+                    hs.clients[cidx].rx_spill.push(buf[i])
+                }
+            }
+        },
         .BadRequest => {
-            http_mux_queue_client_error(
-                mut mux.clients[cidx],
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request",
-            )
+            hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns)
         },
         .Complete(req) => {
-            if mux.clients[cidx].sm.phase == .ReadingHeaders {
-                if !http_conn_sm_on_headers_parsed(mut mux.clients[cidx].sm, req.consumed, req.keep_alive) {
-                    http_mux_queue_client_error(
-                        mut mux.clients[cidx],
-                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request",
-                    )
+            if hs.clients[cidx].sm.phase == .ReadingHeaders {
+                if !http_conn_sm_on_headers_parsed(mut hs.clients[cidx].sm, req.consumed, req.keep_alive) {
+                    hs_send_error_close(mut hs, cidx, 400, "Bad Request", now_ns)
                     return
                 }
             }
-            http_mux_dispatch_request(mut mux, cidx, req, now_ns)
+            let consumed = req.consumed
+            let rem_len = buf.len() - consumed
+            if from_spill {
+                shift_buffer_front(mut hs.clients[cidx].rx_spill, consumed)
+            } else if rem_len > 0 {
+                let rem: Vec<u8> = Vec.with_capacity(rem_len)
+                for i in consumed..buf.len() { rem.push(buf[i]) }
+                hs.clients[cidx].rx_spill = move rem
+            }
+            hs_dispatch_request(mut hs, cidx, req, now_ns)
         },
     }
 }
 
-priv fn http_mux_find_client_by_stream(mux: HttpMuxServer, sid: u32) -> Option<u64> {
+priv fn hs_find_client_by_stream(hs: HostServer, widx: u64, wgen: u32, sid: u32) -> Option<u64> {
     if sid == 0 { return .None }
-    for i in 0..mux.clients.len() {
-        if mux.clients[i].in_flight_stream == sid {
+    let wi = widx.to_i32()
+    for i in 0..hs.clients.len() {
+        if hs.clients[i].active
+            && hs.clients[i].in_flight_worker == wi
+            && hs.clients[i].in_flight_worker_gen == wgen
+            && hs.clients[i].in_flight_stream == sid
+        {
             return .Some(i)
         }
     }
     .None
 }
 
-priv fn http_mux_complete_stream(mut mux: HttpMuxServer, cidx: u64, now_ns: u64) needs { JamRuntimeApi } {
-    let wire = build_http1_response(
-        mux.clients[cidx].in_flight_method,
-        mux.clients[cidx].res_status,
-        mux.clients[cidx].res_ct,
-        mux.clients[cidx].res_body,
-        mux.clients[cidx].in_flight_ka,
-    )
-    for i in 0..wire.len() {
-        mux.clients[cidx].tx_buf.push(wire[i])
+priv fn hs_complete_stream(mut hs: HostServer, cidx: u64, now_ns: u64) needs { JamRuntimeApi } {
+    let method = hs.clients[cidx].in_flight_method.clone()
+    let status = hs.clients[cidx].res_status
+    let ct = hs.clients[cidx].res_ct.clone()
+    let body = hs.clients[cidx].res_body.clone()
+    let ka = hs.clients[cidx].in_flight_ka
+    hs.clients[cidx].res_body = Vec.new()
+
+    hs_release_client_worker_slot(mut hs, cidx, now_ns)
+    let _ = http_conn_sm_on_response_queued(mut hs.clients[cidx].sm)
+    hs.served += 1
+    let stay = hs_send_wire_response(mut hs, cidx, method, status, ct, body, ka, false, now_ns)
+    if !stay {
+        hs_close_client(mut hs, cidx, now_ns)
+        return
     }
-    mux.clients[cidx].in_flight_stream = 0
-    mux.clients[cidx].stream_deadline_ns = 0
-    mux.clients[cidx].req_send_window = 0
-    mux.clients[cidx].req_body_pending.clear()
-    mux.clients[cidx].req_body_off = 0
-    mux.clients[cidx].req_body_done = true
-    mux.clients[cidx].res_head_seen = false
-    mux.clients[cidx].res_body.clear()
-    mux.clients[cidx].last_activity_ns = now_ns
-    let _ = http_conn_sm_on_response_queued(mut mux.clients[cidx].sm)
-    mux.served += 1
-    // Opportunistic non-blocking flush to cut response latency without extra poll tick.
-    let _ = http_mux_flush_client_tx(mut mux.clients[cidx], now_ns)
+    if hs.clients[cidx].active && !hs.clients[cidx].rx_spill.is_empty() && hs.clients[cidx].tx_spill.is_empty() {
+        let spill_copy = hs.clients[cidx].rx_spill.clone()
+        hs_try_handle_client_buf(mut hs, cidx, spill_copy, true, now_ns)
+    }
 }
 
-priv fn http_mux_process_ipc_rx(mut mux: HttpMuxServer, now_ns: u64) -> bool needs { JamRuntimeApi } {
-    while iq_len(mux.ipc_rx) >= IPC_HEADER_SIZE {
-        let base = mux.ipc_rx.off
-        let sid = ipc_u32(mux.ipc_rx.data, base)
-        let opcode = ipc_u16(mux.ipc_rx.data, base + 4)
-        let flags = ipc_u16(mux.ipc_rx.data, base + 6)
-        let plen_u32 = ipc_u32(mux.ipc_rx.data, base + 8)
+priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> bool needs { JamRuntimeApi } {
+    let wgen = hs.workers[widx].gen
+    let max_resp = hs.workers[widx].max_response_bytes.to_u64()
+    while hs.workers[widx].active && iq_len(hs.workers[widx].ipc_rx) >= IPC_HEADER_SIZE {
+        let base = hs.workers[widx].ipc_rx.off
+        let sid = ipc_u32(hs.workers[widx].ipc_rx.data, base)
+        let opcode = ipc_u16(hs.workers[widx].ipc_rx.data, base + 4)
+        let flags = ipc_u16(hs.workers[widx].ipc_rx.data, base + 6)
+        let plen_u32 = ipc_u32(hs.workers[widx].ipc_rx.data, base + 8)
         if plen_u32 > IPC_MAX_PAYLOAD {
-            mux.worker_dead = true
+            hs_stop_worker_slot(mut hs, widx, true, now_ns)
             return false
         }
         let plen = plen_u32.to_u64()
-        if mux.ipc_rx.data.len() - base < IPC_HEADER_SIZE + plen {
+        if hs.workers[widx].ipc_rx.data.len() - base < IPC_HEADER_SIZE + plen {
             break
         }
         let pstart = base + IPC_HEADER_SIZE
         let pend = pstart + plen
-        mux.ipc_rx.off = pend
+        hs.workers[widx].ipc_rx.off = pend
 
         if opcode == OP_WINDOW_UPDATE {
-            if plen == 4 {
-                let credit = ipc_u32(mux.ipc_rx.data, pstart)
-                if credit > 0 {
-                    if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
-                        mux.clients[cidx].req_send_window += credit.to_i64()
-                        http_mux_pump_req_body(mut mux, cidx)
-                    }
+            if plen != 4 {
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                return false
+            }
+            let credit = ipc_u32(hs.workers[widx].ipc_rx.data, pstart)
+            if credit == 0 {
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                return false
+            }
+            if hs_find_client_by_stream(hs, widx, wgen, sid) is .Some(cidx) {
+                let max_win: i64 = 2147483647
+                if hs.clients[cidx].req_send_window > max_win - credit.to_i64() {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                }
+                hs.clients[cidx].req_send_window += credit.to_i64()
+                if !hs_pump_req_body(mut hs, cidx, widx) {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
                 }
             }
         } else if opcode == OP_RES_HEAD {
             if plen < 4 || plen > 1024 {
-                mux.worker_dead = true
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
                 return false
             }
-            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
-                let status = ipc_u16(mux.ipc_rx.data, pstart).to_i32()
-                let ct_len = ipc_u16(mux.ipc_rx.data, pstart + 2).to_u64()
+            if hs_find_client_by_stream(hs, widx, wgen, sid) is .Some(cidx) {
+                if hs.clients[cidx].res_head_seen {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                }
+                let status = ipc_u16(hs.workers[widx].ipc_rx.data, pstart).to_i32()
+                let ct_len = ipc_u16(hs.workers[widx].ipc_rx.data, pstart + 2).to_u64()
                 let ct_end = if 4 + ct_len <= plen { pstart + 4 + ct_len } else { pend }
                 let ct = if ct_end > pstart + 4 {
-                    sanitize_content_type(mux.ipc_rx.data[pstart + 4..ct_end])
+                    sanitize_content_type(hs.workers[widx].ipc_rx.data[pstart + 4..ct_end])
                 } else {
                     "text/plain; charset=utf-8"
                 }
-                mux.clients[cidx].res_head_seen = true
-                mux.clients[cidx].res_status = status
-                mux.clients[cidx].res_ct = move ct
-                mux.clients[cidx].res_body.clear()
+                hs.clients[cidx].res_head_seen = true
+                hs.clients[cidx].res_status = status
+                hs.clients[cidx].res_ct = move ct
+                hs.clients[cidx].res_body = Vec.new()
                 if (flags & RES_FLAG_END_STREAM) != 0 {
-                    http_mux_complete_stream(mut mux, cidx, now_ns)
+                    hs_complete_stream(mut hs, cidx, now_ns)
                 }
             }
         } else if opcode == OP_RES_BODY {
-            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
-                if !mux.clients[cidx].res_head_seen {
-                    mux.worker_dead = true
+            if hs_find_client_by_stream(hs, widx, wgen, sid) is .Some(cidx) {
+                if !hs.clients[cidx].res_head_seen {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
                     return false
                 }
-                if plen > IPC_MAX_BODY_BYTES.to_u64()
-                    || mux.clients[cidx].res_body.len() > IPC_MAX_BODY_BYTES.to_u64() - plen
-                {
-                    mux.worker_dead = true
+                let eff_max_resp = if hs.clients[cidx].res_status == 507 && max_resp < 256 {
+                    256u64
+                } else {
+                    max_resp
+                }
+                if plen > eff_max_resp || hs.clients[cidx].res_body.len() > eff_max_resp - plen {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
                     return false
                 }
                 for j in pstart..pend {
-                    mux.clients[cidx].res_body.push(mux.ipc_rx.data[j])
+                    hs.clients[cidx].res_body.push(hs.workers[widx].ipc_rx.data[j])
                 }
                 if (flags & RES_FLAG_END_STREAM) != 0 {
-                    http_mux_complete_stream(mut mux, cidx, now_ns)
+                    hs_complete_stream(mut hs, cidx, now_ns)
                 } else if plen > 0 {
                     let cbuf: Vec<u8> = Vec.with_capacity(4)
                     ipc_push_u32(mut cbuf, plen_u32)
-                    http_mux_queue_ipc_frame(mut mux, sid, OP_WINDOW_UPDATE, 0, cbuf)
+                    if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_WINDOW_UPDATE, 0, cbuf, HTTP_MAX_IPC_TX_BYTES) {
+                        hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                        return false
+                    }
                 }
             }
         } else if opcode == OP_STREAM_END {
-            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
-                if mux.clients[cidx].res_head_seen {
-                    http_mux_complete_stream(mut mux, cidx, now_ns)
+            if hs_find_client_by_stream(hs, widx, wgen, sid) is .Some(cidx) {
+                if hs.clients[cidx].res_head_seen {
+                    hs_complete_stream(mut hs, cidx, now_ns)
                 } else {
-                    http_mux_queue_client_error(
-                        mut mux.clients[cidx],
-                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway",
-                    )
+                    hs_send_error_close(mut hs, cidx, 502, "Bad Gateway", now_ns)
                 }
             }
         } else if opcode == OP_STREAM_RESET {
-            if http_mux_find_client_by_stream(mux, sid) is .Some(cidx) {
-                http_mux_queue_client_error(
-                    mut mux.clients[cidx],
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway",
-                )
+            if hs_find_client_by_stream(hs, widx, wgen, sid) is .Some(cidx) {
+                hs_send_error_close(mut hs, cidx, 502, "Bad Gateway", now_ns)
             }
         }
     }
-
-    iq_maybe_compact(mut mux.ipc_rx)
+    if hs.workers[widx].active {
+        iq_maybe_compact(mut hs.workers[widx].ipc_rx)
+        if iq_len(hs.workers[widx].ipc_tx) > 0 {
+            if !iq_flush_nonblocking(hs.workers[widx].handle.ipc_fd, mut hs.workers[widx].ipc_tx) {
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                return false
+            }
+        }
+        hs_sync_worker_ev(mut hs, widx)
+    }
     true
 }
 
-priv fn http_mux_has_pending_tx(mux: HttpMuxServer) -> bool {
-    for i in 0..mux.clients.len() {
-        if mux.clients[i].tx_off < mux.clients[i].tx_buf.len() {
+priv fn hs_coarse_sweep(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
+    for ci in 0..hs.clients.len() {
+        if !hs.clients[ci].active { continue }
+        if hs.clients[ci].in_flight_stream != 0
+            && hs.clients[ci].stream_deadline_ns > 0
+            && now_ns >= hs.clients[ci].stream_deadline_ns
+        {
+            let wi = hs.clients[ci].in_flight_worker
+            let wg = hs.clients[ci].in_flight_worker_gen
+            let sid = hs.clients[ci].in_flight_stream
+            hs_send_error_close(mut hs, ci, 408, "Request Timeout", now_ns)
+            if wi >= 0 {
+                let widx = wi.to_u64()
+                if widx < hs.workers.len() && hs.workers[widx].active && hs.workers[widx].gen == wg {
+                    hs_send_worker_reset(mut hs, widx, sid, 11u32)
+                    // Worker missed host watchdog (wall_ms + 2s grace): terminate it so it can't wedge siblings.
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                }
+            }
+            continue
+        }
+        // Reap idle keep-alive clients AND stalled slow-reader `tx_spill`/`close_after_tx` connections.
+        if hs.clients[ci].in_flight_stream == 0
+            && now_ns > hs.clients[ci].last_activity_ns
+            && (now_ns - hs.clients[ci].last_activity_ns) >= HTTP_CLIENT_IDLE_TIMEOUT_NS
+        {
+            hs_close_client(mut hs, ci, now_ns)
+        }
+    }
+    if hs.use_pool {
+        let idle = pool_sm_collect_idle(hs.pool, now_ns)
+        for i in 0..idle.len() {
+            hs_stop_worker_slot(mut hs, idle[i].to_u64(), false, now_ns)
+        }
+    }
+    hs.last_sweep_ns = now_ns
+}
+
+priv fn hs_has_pending_tx(hs: HostServer) -> bool {
+    for i in 0..hs.clients.len() {
+        if hs.clients[i].active && hs.clients[i].tx_off < hs.clients[i].tx_spill.len() {
             return true
         }
     }
     false
 }
 
-priv fn http_mux_step(mut mux: HttpMuxServer, poll_ms: i32) -> bool needs { JamRuntimeApi } {
-    if mux.worker_dead || mux.worker.ipc_fd < 0 {
+priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeout_ms: i32) -> bool needs { JamRuntimeApi } {
+    if hs.fatal_err || (!hs.use_pool && hs.single_worker_dead) {
         return false
     }
-    let has_srv = mux.srv_fd >= 0
-    let can_accept = has_srv && mux.clients.len() < HTTP_MAX_CLIENTS
-        && (mux.max_requests == 0 || mux.served < mux.max_requests)
-    let client_base: u64 = if has_srv { 2 } else { 1 }
-    let nfds = client_base + mux.clients.len()
-    let fds: Vec<i32> = Vec.with_capacity(nfds)
-    let events: Vec<i16> = Vec.with_capacity(nfds)
-    let revents: Vec<i16> = Vec.with_capacity(nfds)
+    hs_sync_listener_ev(mut hs)
 
-    // Slot 0: worker IPC socket (multiplexed non-blockingly with all clients!).
-    fds.push(mux.worker.ipc_fd)
-    let ipc_ev: i16 = OS_POLLIN | (if iq_len(mux.ipc_tx) > 0 { OS_POLLOUT } else { 0i16 })
-    events.push(ipc_ev)
-    revents.push(0)
-
-    // Slot 1 (optional): TCP listening socket.
-    if has_srv {
-        fds.push(mux.srv_fd)
-        events.push(if can_accept { OS_POLLIN } else { 0i16 })
-        revents.push(0)
-    }
-
-    // Remaining slots: active HTTP client connections.
-    for i in 0..mux.clients.len() {
-        fds.push(mux.clients[i].fd)
-        let cev: i16 = 0
-        let want_read = mux.clients[i].in_flight_stream == 0
-            && !mux.clients[i].close_after_tx
-            && mux.clients[i].tx_buf.is_empty()
-            && mux.clients[i].rx_buf.len() < HTTP_REQ_BUF_CAP
-            && (mux.max_requests == 0 || mux.served < mux.max_requests)
-        if want_read { cev = cev | OS_POLLIN }
-        if mux.clients[i].tx_off < mux.clients[i].tx_buf.len() { cev = cev | OS_POLLOUT }
-        events.push(cev)
-        revents.push(0)
-    }
-
-    let ready = JamRuntimeApi.poll(fds, events, mut revents, poll_ms)
+    let ready = JamRuntimeApi.ev_wait(hs.ev_fd, mut tokens, mut events, timeout_ms)
     if ready == -2 {
         return true
     }
     if ready < 0 {
+        hs.fatal_err = true
         return false
     }
     let now_ns = JamRuntimeApi.now_ns()
 
-    // 1. Service worker IPC socket first so ready responses immediately unblock clients.
-    let ipc_rev = revents[0]
-    if (ipc_rev & (OS_POLLERR | OS_POLLNVAL)) != 0 {
-        mux.worker_dead = true
-        return false
-    }
-    if (ipc_rev & OS_POLLOUT) != 0 {
-        if !http_mux_flush_ipc_tx(mut mux) {
-            return false
+    // First pass: service worker events so ready responses unblock clients immediately.
+    for i in 0..ready.to_u64() {
+        let tok = tokens[i]
+        let ev = events[i]
+        if conn_token_kind(tok) != TOKEN_KIND_WORKER { continue }
+        let widx = conn_token_slot(tok).to_u64()
+        let wgen = conn_token_gen(tok)
+        if widx >= hs.workers.len() || !hs.workers[widx].active || hs.workers[widx].gen != wgen {
+            continue
         }
-    }
-    if (ipc_rev & (OS_POLLIN | OS_POLLHUP)) != 0 {
-        let tmp: Vec<u8> = Vec.with_capacity(8192)
-        for _ in 0..8192 { tmp.push(0) }
-        while true {
-            let n = JamRuntimeApi.fd_read(mux.worker.ipc_fd, mut tmp)
-            if n == -2 {
-                break
-            }
-            if n <= 0 {
-                mux.worker_dead = true
-                return false
-            }
-            let got = n.to_u64()
-            for i in 0..got { mux.ipc_rx.data.push(tmp[i]) }
-            if got < 8192 { break }
+        if (ev & JAM_EV_ERR) != 0u32 {
+            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+            continue
         }
-        if !http_mux_process_ipc_rx(mut mux, now_ns) {
-            return false
-        }
-    }
-
-    // 2. Accept waiting TCP connections non-blockingly.
-    if can_accept && (revents[1] & OS_POLLIN) != 0 {
-        while mux.clients.len() < HTTP_MAX_CLIENTS {
-            let cfd = JamRuntimeApi.tcp_accept(mux.srv_fd)
-            if cfd < 0 {
-                break
+        if (ev & JAM_EV_WRITE) != 0u32 {
+            if !iq_flush_nonblocking(hs.workers[widx].handle.ipc_fd, mut hs.workers[widx].ipc_tx) {
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                continue
             }
-            http_mux_add_client(mut mux, cfd, now_ns)
+            hs_sync_worker_ev(mut hs, widx)
         }
-    }
-
-    // 3. Service client read/write/timeout events non-blockingly.
-    let poll_count = revents.len()
-    let idx: u64 = 0
-    while idx < mux.clients.len() {
-        let p_idx = client_base + idx
-        let rev: i16 = if p_idx < poll_count { revents[p_idx] } else { 0 }
-        let stay_open = true
-
-        if (rev & (OS_POLLERR | OS_POLLNVAL)) != 0 {
-            stay_open = false
-        } else {
-            if (rev & OS_POLLOUT) != 0 {
-                stay_open = http_mux_flush_client_tx(mut mux.clients[idx], now_ns)
-            }
-            if stay_open && (rev & (OS_POLLIN | OS_POLLHUP)) != 0 {
-                let avail = if mux.clients[idx].rx_buf.len() < HTTP_REQ_BUF_CAP {
-                    HTTP_REQ_BUF_CAP - mux.clients[idx].rx_buf.len()
-                } else {
-                    0
+        if hs.workers[widx].active && (ev & (JAM_EV_READ | JAM_EV_HUP)) != 0u32 {
+            let eof = false
+            let overflow = false
+            let read_turn: u64 = 0
+            while read_turn < HTTP_MAX_IPC_RX_TURN_BYTES {
+                let n = JamRuntimeApi.fd_read(hs.workers[widx].handle.ipc_fd, mut hs.rx_scratch)
+                if n == -2 { break }
+                if n <= 0 {
+                    eof = true
+                    break
                 }
-                if avail > 0 {
-                    let cap = if avail > 8192 { 8192 } else { avail }
-                    let rtmp: Vec<u8> = Vec.with_capacity(cap)
-                    for _ in 0..cap { rtmp.push(0) }
-                    let n = JamRuntimeApi.fd_read(mux.clients[idx].fd, mut rtmp)
-                    if n == -2 {
-                        // EAGAIN
-                    } else if n <= 0 {
-                        stay_open = false
+                let got = n.to_u64()
+                if iq_len(hs.workers[widx].ipc_rx) > HTTP_MAX_IPC_RX_BYTES
+                    || got > HTTP_MAX_IPC_RX_BYTES - iq_len(hs.workers[widx].ipc_rx)
+                {
+                    overflow = true
+                    break
+                }
+                for j in 0..got { hs.workers[widx].ipc_rx.data.push(hs.rx_scratch[j]) }
+                read_turn += got
+                if got < hs.rx_scratch.len() { break }
+            }
+            if overflow {
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                continue
+            }
+            let alive = hs_process_worker_ipc_rx(mut hs, widx, now_ns)
+            if alive && eof {
+                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+            }
+        }
+    }
+
+    // Second pass: listener accepts & client socket events.
+    for i in 0..ready.to_u64() {
+        let tok = tokens[i]
+        let ev = events[i]
+        let kind = conn_token_kind(tok)
+        if kind == TOKEN_KIND_LISTENER {
+            if (ev & JAM_EV_READ) != 0u32 {
+                while hs.active_client_count < hs.cfg.max_connections
+                    && (hs.max_requests == 0 || hs.served < hs.max_requests)
+                {
+                    let cfd = JamRuntimeApi.tcp_accept(hs.srv_fd)
+                    if cfd < 0 { break }
+                    let _ = hs_alloc_client(mut hs, cfd, now_ns)
+                }
+            }
+            continue
+        }
+        if kind != TOKEN_KIND_CLIENT { continue }
+        let cidx = conn_token_slot(tok).to_u64()
+        let cgen = conn_token_gen(tok)
+        if cidx >= hs.clients.len() || !hs.clients[cidx].active || hs.clients[cidx].gen != cgen {
+            continue
+        }
+        if (ev & JAM_EV_ERR) != 0u32 {
+            hs_close_client(mut hs, cidx, now_ns)
+            continue
+        }
+        let stay = true
+        if (ev & JAM_EV_WRITE) != 0u32 {
+            stay = hs_flush_client_tx(mut hs, cidx, now_ns)
+            if stay && hs.clients[cidx].active && !hs.clients[cidx].rx_spill.is_empty() && hs.clients[cidx].tx_spill.is_empty() {
+                let spill_copy = hs.clients[cidx].rx_spill.clone()
+                hs_try_handle_client_buf(mut hs, cidx, spill_copy, true, now_ns)
+            }
+        }
+        if stay && hs.clients[cidx].active && (ev & (JAM_EV_READ | JAM_EV_HUP)) != 0u32 {
+            if hs.clients[cidx].in_flight_stream != 0
+                || !hs.clients[cidx].tx_spill.is_empty()
+                || hs.clients[cidx].close_after_tx
+            {
+                // Do not abort an in-flight request solely on peer SHUT_WR (JAM_EV_HUP).
+                continue
+            }
+            let n = JamRuntimeApi.fd_read(hs.clients[cidx].fd, mut hs.rx_scratch)
+            if n == -2 {
+                // EAGAIN
+            } else if n <= 0 {
+                hs_close_client(mut hs, cidx, now_ns)
+            } else {
+                let got = n.to_u64()
+                if !http_conn_sm_on_bytes(mut hs.clients[cidx].sm, got) {
+                    hs_close_client(mut hs, cidx, now_ns)
+                } else {
+                    hs.clients[cidx].last_activity_ns = now_ns
+                    if hs.clients[cidx].rx_spill.is_empty() {
+                        let view = hs.rx_scratch[0..got]
+                        hs_try_handle_client_buf(mut hs, cidx, view, false, now_ns)
                     } else {
-                        let got = n.to_u64()
-                        if !http_conn_sm_on_bytes(mut mux.clients[idx].sm, got) {
-                            stay_open = false
-                        } else {
-                            mux.clients[idx].last_activity_ns = now_ns
-                            for j in 0..got { mux.clients[idx].rx_buf.push(rtmp[j]) }
+                        for j in 0..got {
+                            hs.clients[cidx].rx_spill.push(hs.rx_scratch[j])
                         }
+                        let spill_copy = hs.clients[cidx].rx_spill.clone()
+                        hs_try_handle_client_buf(mut hs, cidx, spill_copy, true, now_ns)
                     }
                 }
             }
-            if stay_open {
-                // Parse either freshly read bytes OR pipelined bytes uncovered after tx flush.
-                http_mux_try_parse_client(mut mux, idx, now_ns)
-                if !mux.clients[idx].tx_buf.is_empty() {
-                    stay_open = http_mux_flush_client_tx(mut mux.clients[idx], now_ns)
-                }
-            }
-            if stay_open && mux.clients[idx].in_flight_stream != 0
-                && mux.clients[idx].stream_deadline_ns > 0
-                && now_ns >= mux.clients[idx].stream_deadline_ns
-            {
-                http_mux_queue_client_error(
-                    mut mux.clients[idx],
-                    "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 15\r\nConnection: close\r\n\r\nGateway Timeout",
-                )
-                let _ = http_mux_flush_client_tx(mut mux.clients[idx], now_ns)
-                mux.worker_dead = true
-                stay_open = false
-            }
-            if stay_open && mux.clients[idx].in_flight_stream == 0
-                && mux.clients[idx].tx_buf.is_empty()
-                && now_ns > mux.clients[idx].last_activity_ns
-                && (now_ns - mux.clients[idx].last_activity_ns) >= HTTP_CLIENT_IDLE_TIMEOUT_NS
-            {
-                stay_open = false
-            }
-        }
-
-        if stay_open {
-            idx += 1
-        } else {
-            http_conn_sm_on_close(mut mux.clients[idx].sm)
-            JamRuntimeApi.fd_close(mux.clients[idx].fd)
-            let removed = try {
-                let _ = mux.clients.swap_remove(idx)?
-                true
-            } catch {
-                std.NotFound {} => false,
-            }
-            if removed && p_idx < poll_count {
-                let last_p = client_base + mux.clients.len()
-                if last_p < poll_count {
-                    revents[p_idx] = revents[last_p]
-                } else {
-                    revents[p_idx] = 0
-                }
-            }
+        } else if !stay && hs.clients[cidx].active {
+            hs_close_client(mut hs, cidx, now_ns)
         }
     }
 
-    // Opportunistically flush any newly enqueued IPC request/window-update frames immediately.
-    if iq_len(mux.ipc_tx) > 0 {
-        let _ = http_mux_flush_ipc_tx(mut mux)
+    if now_ns >= hs.last_sweep_ns && (now_ns - hs.last_sweep_ns) >= HTTP_SWEEP_INTERVAL_NS {
+        hs_coarse_sweep(mut hs, now_ns)
     }
-    !mux.worker_dead
+
+    !hs.fatal_err && (hs.use_pool || !hs.single_worker_dead)
 }
 
-/// Non-blocking `poll(2)` multiplexed HTTP/1.1 keep-alive host proxy written in Blood.
+priv fn hs_new_common(
+    srv_fd: i32,
+    use_pool: bool,
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    router: HostRouter,
+    artifacts: Vec<Vec<u8>>,
+    max_requests: u32,
+) -> Option<HostServer> needs { JamRuntimeApi } {
+    let ev_fd = JamRuntimeApi.ev_create()
+    if ev_fd < 0 {
+        return .None
+    }
+    let rx_scratch: Vec<u8> = Vec.with_capacity(HTTP_SCRATCH_CAP)
+    for _ in 0..HTTP_SCRATCH_CAP { rx_scratch.push(0) }
+    let tx_cork: Vec<u8> = Vec.with_capacity(HTTP_CORK_CAP)
+
+    let policies: Vec<PoolTenantPolicy> = Vec.with_capacity(cfg.workers.len())
+    for i in 0..cfg.workers.len() {
+        let wc = cfg.workers[i]
+        let idle_ns: u64 = if wc.idle_timeout_ms > 18446744073709u64 {
+            18446744073709000000u64
+        } else {
+            wc.idle_timeout_ms * 1000000u64
+        }
+        policies.push(PoolTenantPolicy {
+            max_workers_per_tenant: wc.max_workers_per_tenant,
+            max_concurrent_requests: wc.max_concurrent_requests,
+            idle_timeout_ns: idle_ns,
+        })
+    }
+    let pool = pool_sm_new(cfg.max_workers, policies)
+    let workers: Vec<HostWorkerSlot> = Vec.with_capacity(cfg.max_workers.to_u64())
+    for _ in 0..cfg.max_workers {
+        workers.push(worker_slot_empty())
+    }
+    let sec = JamRuntimeApi.wall_time_sec()
+    let now = JamRuntimeApi.now_ns()
+    .Some(HostServer {
+        ev_fd,
+        srv_fd,
+        listener_ev_mask: 0u32,
+        use_pool,
+        zygote,
+        cfg: cfg.clone(),
+        router: router.clone(),
+        artifacts: artifacts.clone(),
+        pool: move pool,
+        workers: move workers,
+        clients: Vec.new(),
+        free_clients: Vec.new(),
+        active_client_count: 0,
+        rx_scratch: move rx_scratch,
+        tx_cork: move tx_cork,
+        cached_date_sec: sec,
+        cached_date_hdr: format_rfc7231_date_header(sec),
+        last_sweep_ns: now,
+        served: 0,
+        max_requests,
+        single_worker_dead: false,
+        fatal_err: false,
+    })
+}
+
+priv fn hs_shutdown(mut hs: HostServer) needs { JamRuntimeApi } {
+    let now = JamRuntimeApi.now_ns()
+    for ci in 0..hs.clients.len() {
+        if hs.clients[ci].active {
+            hs_close_client(mut hs, ci, now)
+        }
+    }
+    for wi in 0..hs.workers.len() {
+        if hs.workers[wi].active {
+            hs_stop_worker_slot(mut hs, wi, false, now)
+        }
+    }
+    if hs.srv_fd >= 0 {
+        if hs.listener_ev_mask != 0u32 {
+            let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, hs.srv_fd, 0u32, 0u64)
+        }
+        JamRuntimeApi.fd_close(hs.srv_fd)
+        hs.srv_fd = -1
+    }
+    if hs.ev_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.ev_fd)
+        hs.ev_fd = -1
+    }
+}
+
+/// Serve a validated multi-tenant `JamConfig` on an already-bound listener FD.
+pub fn http_serve_config_on_listener(
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    srv_fd: i32,
+    max_requests: u32,
+) -> i32 needs { JamRuntimeApi } {
+    if zygote.is_null() || srv_fd < 0 || artifacts.len() != cfg.workers.len() {
+        return -1
+    }
+    let (ropt, _) = router_compile(cfg.workers)
+    let router = ropt ?? { return -1 }
+    let hs = hs_new_common(srv_fd, true, zygote, cfg, router, artifacts, max_requests) ?? {
+        JamRuntimeApi.fd_close(srv_fd)
+        return -1
+    }
+    let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    for _ in 0..HTTP_EV_BATCH_CAP {
+        tokens.push(0u64)
+        events.push(0u32)
+    }
+
+    while max_requests == 0 || hs.served < max_requests || hs_has_pending_tx(hs) {
+        if !hs_step(mut hs, mut tokens, mut events, 1000) {
+            break
+        }
+    }
+    let failed = hs.fatal_err
+    hs_shutdown(mut hs)
+    if failed { -1 } else { 0 }
+}
+
+/// Serve a validated multi-tenant `JamConfig` on a unified `kqueue`/`epoll` loop with sticky workers.
+/// If `out_port` is non-empty, writes the actual bound TCP port (supports ephemeral port `0`).
+pub fn http_serve_config_ex(
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    max_requests: u32,
+    mut out_port: [u16],
+    bind_port_override: i32,
+) -> i32 needs { JamRuntimeApi } {
+    if zygote.is_null() { return -1 }
+    if artifacts.len() != cfg.workers.len() { return -1 }
+    let bind_port: u16 = if bind_port_override >= 0 { bind_port_override.to_u16() } else { cfg.port }
+    let hb: [u8] = cfg.host
+    let srv = JamRuntimeApi.tcp_listen_host(hb, bind_port, 0)
+    if srv < 0 { return srv }
+    let actual_port = JamRuntimeApi.tcp_local_port(srv)
+    if out_port.len() > 0 && actual_port > 0 {
+        out_port[0] = actual_port.to_u16()
+    }
+    http_serve_config_on_listener(zygote, cfg, artifacts, srv, max_requests)
+}
+
+pub fn http_serve_config(
+    zygote: ZygoteHandle,
+    cfg: JamConfig,
+    artifacts: Vec<Vec<u8>>,
+    max_requests: u32,
+) -> i32 needs { JamRuntimeApi } {
+    let dummy: [u16; 0] = []
+    http_serve_config_ex(zygote, cfg, artifacts, max_requests, mut dummy, -1)
+}
+
+/// Backward-compatible single pre-warmed worker HTTP/1.1 proxy running on the `kqueue`/`epoll` engine.
 pub fn http_serve_worker(
     mut worker: WorkerHandle,
     port: u16,
@@ -1122,27 +1902,67 @@ pub fn http_serve_worker(
     if worker.is_null() {
         return -1
     }
-    let srv = JamRuntimeApi.tcp_listen(port)
+    let srv = JamRuntimeApi.tcp_listen_host("127.0.0.1", port, 0)
     if srv < 0 {
         return srv
     }
-    let mux = http_mux_new(srv, worker, max_requests)
+    let cfg = config_for_single_worker("")
+    cfg.port = port
+    cfg.max_workers = 1
+    cfg.max_workers_per_tenant = 1
+    cfg.max_concurrent_requests = 64
+    cfg.max_connections = HTTP_MAX_CLIENTS.to_u32()
+    let router = HostRouter { routes: Vec.new(), has_default: true, default_worker_idx: 0 }
+    let empty_arts: Vec<Vec<u8>> = Vec.new()
+    let no_z = ZygoteHandle { ctrl_fd: -1, pid: -1 }
+    let hs = hs_new_common(srv, false, no_z, cfg, router, empty_arts, max_requests) ?? {
+        JamRuntimeApi.fd_close(srv)
+        return -1
+    }
+    JamRuntimeApi.fd_set_nonblocking(worker.ipc_fd)
+    hs.workers[0] = HostWorkerSlot {
+        active: true,
+        gen: 1u32,
+        tenant_idx: 0u32,
+        handle: worker,
+        ev_mask: 0u32,
+        ipc_rx: iq_with_capacity(8192),
+        ipc_tx: iq_with_capacity(8192),
+        next_stream_id: 1u32,
+        max_cpu_ms: HTTP_DEFAULT_CPU_MS,
+        max_wall_ms: HTTP_DEFAULT_WALL_MS,
+        max_response_bytes: IPC_MAX_BODY_BYTES,
+    }
+    hs_sync_worker_ev(mut hs, 0)
+    if hs.workers[0].ev_mask == 0u32 {
+        hs.workers[0].active = false
+        hs.workers[0].handle = WorkerHandle { ipc_fd: -1, pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+        hs_shutdown(mut hs)
+        return -1
+    }
 
-    while (max_requests == 0 || mux.served < max_requests || http_mux_has_pending_tx(mux)) && !mux.worker_dead {
-        let poll_ms: i32 = if mux.clients.is_empty() { -1 } else { 250 }
-        if !http_mux_step(mut mux, poll_ms) {
+    let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+    for _ in 0..HTTP_EV_BATCH_CAP {
+        tokens.push(0u64)
+        events.push(0u32)
+    }
+    while (max_requests == 0 || hs.served < max_requests || hs_has_pending_tx(hs)) && !hs.single_worker_dead {
+        if !hs_step(mut hs, mut tokens, mut events, 1000) {
             break
         }
     }
-
-    if mux.worker_dead {
-        JamRuntimeApi.kill_pgrp_sigkill(worker.pid)
-        JamRuntimeApi.fd_close(worker.ipc_fd)
+    let dead = hs.single_worker_dead || hs.fatal_err
+    if dead {
+        hs_shutdown(mut hs)
         worker.ipc_fd = -1
+        return -1
     }
-    for i in 0..mux.clients.len() {
-        JamRuntimeApi.fd_close(mux.clients[i].fd)
+    if hs.workers[0].ev_mask != 0u32 {
+        let _ = JamRuntimeApi.ev_ctl(hs.ev_fd, JAM_EV_DEL, hs.workers[0].handle.ipc_fd, 0u32, 0u64)
     }
-    JamRuntimeApi.fd_close(srv)
-    if mux.worker_dead { -1 } else { 0 }
+    hs.workers[0].active = false
+    hs.workers[0].handle = WorkerHandle { ipc_fd: -1, pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+    hs_shutdown(mut hs)
+    0
 }

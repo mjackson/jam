@@ -10,9 +10,30 @@ extern "C" {
 
 /* Stateless POSIX/OS syscall wrappers for Blood host & runtime modules. */
 uint64_t jam_now_ns(void);
+int64_t jam_os_wall_time_sec(void);
 int32_t jam_os_fill_random(uint8_t *buf, size_t len);
 
+#define JAM_EV_ADD   1
+#define JAM_EV_MOD   2
+#define JAM_EV_DEL   3
+
+#define JAM_EV_READ  1u
+#define JAM_EV_WRITE 2u
+#define JAM_EV_HUP   4u
+#define JAM_EV_ERR   8u
+
+int32_t jam_os_ev_create(void);
+int32_t jam_os_ev_ctl(int32_t ev_fd, int32_t op, int32_t fd, uint32_t events, uint64_t token);
+int32_t jam_os_ev_wait(
+    int32_t ev_fd,
+    uint64_t *out_tokens, size_t out_tokens_cap,
+    uint32_t *out_events, size_t out_events_cap,
+    int32_t timeout_ms
+);
+
 int32_t jam_os_tcp_listen(uint16_t port);
+int32_t jam_os_tcp_listen_host(const uint8_t *host, size_t host_len, uint16_t port, int32_t reuseport);
+int32_t jam_os_tcp_local_port(int32_t listen_fd);
 int32_t jam_os_tcp_accept(int32_t listen_fd);
 int32_t jam_os_fd_read(int32_t fd, uint8_t *buf, size_t cap);
 int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len);

@@ -23,7 +23,7 @@ npm install -g jam
 
 Or download a standalone archive directly from [GitHub Releases](https://github.com/mjackson/jam/releases).
 
-> **Note:** Compiling `.ts`/`.js` workers (`jam serve worker.ts` or `jam build`) invokes your system `clang` to produce a flat `.jam` object image (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). Serving prebuilt `.jam` artifacts (`jam serve worker.jam`) requires no external toolchain.
+> **Note:** Compiling `.ts`/`.js` workers (`jam serve worker.ts`, `jam build`, or `jam.json` entries pointing to `.ts`/`.js`) invokes your system `clang` to produce a flat `.jam` object image (Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Debian/Ubuntu). Serving prebuilt `.jam` artifacts (`jam serve worker.jam` or `.jam`-only `jam.json`) requires no external toolchain.
 
 ## Quick Example
 
