@@ -1,6 +1,8 @@
 #ifndef JAM_ZYGOTE_H
 #define JAM_ZYGOTE_H
 
+#include "aot_abi.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -79,16 +81,12 @@ uint64_t jam_worker_slot_copy_body(
 void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
 
 int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt);
-uint64_t jam_worker_qjs_next_timer_ns(const JamWorkerRt *rt);
-int32_t jam_worker_qjs_has_due_timer(
-    const JamWorkerRt *rt,
-    uint64_t now_ns,
-    uint32_t *out_sid, size_t out_sid_cap
-);
-int32_t jam_worker_qjs_run_due_timer(
+uint64_t jam_worker_drain_sched_events(JamWorkerRt *rt, JamSchedEvent *out, size_t out_cap);
+uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap);
+int32_t jam_worker_qjs_invoke_timer(
     JamWorkerRt *rt,
     int32_t slot_idx,
-    uint64_t now_ns,
+    uint32_t timer_id,
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
     uint64_t wall_deadline_ns,
@@ -104,7 +102,29 @@ int32_t jam_worker_qjs_pump_jobs(
     uint32_t default_cpu_ms,
     uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 );
-int32_t jam_worker_qjs_poll_settled(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_id);
+int32_t jam_worker_qjs_finalize_fetch(
+    JamWorkerRt *rt,
+    uint32_t slot_idx,
+    uint32_t fetch_slot,
+    uint32_t gen,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+int32_t jam_worker_slot_resume_aot(
+    JamWorkerRt *rt,
+    uint32_t slot_idx,
+    uint64_t frame_ptr,
+    uint64_t resume_fn,
+    uint32_t tag,
+    uint64_t lo,
+    uint64_t hi,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
 
 #ifdef __cplusplus
 }

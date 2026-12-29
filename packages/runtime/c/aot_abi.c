@@ -475,6 +475,219 @@ static void host_crypto_random_uuid(
     *out_len = n;
 }
 
+#define JAM_SCHED_OUTBOX_MAX_CAP      16384u
+#define JAM_SCHED_OUTBOX_ARM_LIMIT    (JAM_SCHED_OUTBOX_MAX_CAP - 256u)
+#define JAM_SPECTRE_COARSEN_NS        100000ull
+#define JAM_MAX_TIMER_DELAY_MS        86400000ull
+
+struct JamSchedOutbox {
+    JamSchedEvent *items;
+    size_t head;
+    size_t len;
+    size_t cap;
+    uint32_t next_op_id;
+    uint64_t last_timer_clock_ns;
+};
+
+JamSchedOutbox *jam_sched_outbox_new(void) {
+    return (JamSchedOutbox *)calloc(1, sizeof(JamSchedOutbox));
+}
+
+void jam_sched_outbox_free(JamSchedOutbox *box) {
+    if (!box) {
+        return;
+    }
+    free(box->items);
+    free(box);
+}
+
+int32_t jam_sched_outbox_push(JamSchedOutbox *box, const JamSchedEvent *ev) {
+    if (!box || !ev) {
+        return -1;
+    }
+    int is_cancel = (ev->kind == JAM_SCHED_EV_CANCEL_QJS_TIMER || ev->kind == JAM_SCHED_EV_CANCEL_AOT_OP);
+    if (box->len == box->cap && box->head > 0) {
+        size_t live = box->len - box->head;
+        if (live > 0) {
+            memmove(box->items, box->items + box->head, live * sizeof(JamSchedEvent));
+        }
+        box->head = 0;
+        box->len = live;
+    }
+    size_t live_count = box->len - box->head;
+    if (!is_cancel && live_count >= JAM_SCHED_OUTBOX_ARM_LIMIT) {
+        return -2;
+    }
+    if (box->len == box->cap) {
+        if (box->cap >= JAM_SCHED_OUTBOX_MAX_CAP) {
+            return -2;
+        }
+        size_t next_cap = box->cap == 0 ? 32u : box->cap * 2u;
+        if (next_cap > JAM_SCHED_OUTBOX_MAX_CAP) {
+            next_cap = JAM_SCHED_OUTBOX_MAX_CAP;
+        }
+        JamSchedEvent *grown = (JamSchedEvent *)realloc(box->items, next_cap * sizeof(JamSchedEvent));
+        if (!grown) {
+            return -3;
+        }
+        box->items = grown;
+        box->cap = next_cap;
+    }
+    box->items[box->len++] = *ev;
+    return 0;
+}
+
+int32_t jam_sched_outbox_cancel_undrained_arm(
+    JamSchedOutbox *box,
+    uint32_t arm_kind,
+    uint32_t stream_id,
+    uint32_t op_id
+) {
+    if (!box || op_id == 0 || box->head >= box->len) {
+        return 0;
+    }
+    for (size_t i = box->len; i > box->head; i--) {
+        size_t idx = i - 1u;
+        JamSchedEvent *e = &box->items[idx];
+        if (e->kind == arm_kind && e->stream_id == stream_id && e->op_id == op_id) {
+            if (idx + 1u == box->len) {
+                box->len--;
+                if (box->head == box->len) {
+                    box->head = 0;
+                    box->len = 0;
+                }
+            } else {
+                e->kind = 0u;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t jam_sched_outbox_next_op_id(JamSchedOutbox *box) {
+    if (!box) {
+        return 0;
+    }
+    uint32_t id = ++box->next_op_id;
+    if (id == 0) {
+        id = ++box->next_op_id;
+    }
+    return id;
+}
+
+uint64_t jam_sched_outbox_next_timer_clock_ns(JamSchedOutbox *box) {
+    uint64_t t = jam_now_ns();
+    if (!box) {
+        return t;
+    }
+    if (t <= box->last_timer_clock_ns) {
+        if (box->last_timer_clock_ns < UINT64_MAX - 1ull) {
+            t = box->last_timer_clock_ns + 1ull;
+        } else {
+            t = UINT64_MAX - 1ull;
+        }
+    }
+    box->last_timer_clock_ns = t;
+    return t;
+}
+
+uint64_t jam_sched_outbox_drain(JamSchedOutbox *box, JamSchedEvent *out, size_t out_cap) {
+    if (!box || !out || out_cap == 0 || box->head >= box->len) {
+        return 0;
+    }
+    size_t avail = box->len - box->head;
+    size_t take = avail < out_cap ? avail : out_cap;
+    memcpy(out, box->items + box->head, take * sizeof(JamSchedEvent));
+    box->head += take;
+    if (box->head == box->len) {
+        box->head = 0;
+        box->len = 0;
+        if (box->cap > 1024u) {
+            free(box->items);
+            box->items = NULL;
+            box->cap = 0;
+        }
+    }
+    return (uint64_t)take;
+}
+
+void jam_sched_outbox_clear(JamSchedOutbox *box) {
+    if (!box) {
+        return;
+    }
+    box->head = 0;
+    box->len = 0;
+    if (box->cap > 1024u) {
+        free(box->items);
+        box->items = NULL;
+        box->cap = 0;
+    }
+}
+
+static uint64_t host_clock_monotonic_ns(void) {
+    return (jam_now_ns() / JAM_SPECTRE_COARSEN_NS) * JAM_SPECTRE_COARSEN_NS;
+}
+
+static int64_t host_clock_wall_ms(void) {
+    return jam_os_wall_time_ms();
+}
+
+static uint32_t host_suspend_timer(
+    JamRequestCtx *ctx,
+    uint64_t delay_ms,
+    void *frame,
+    JamAsyncResumeFn resume_fn,
+    uint32_t tag,
+    uint64_t lo,
+    uint64_t hi
+) {
+    if (!ctx || ctx->has_exception || ctx->is_timeout || !ctx->sched_outbox || !resume_fn) {
+        return 0;
+    }
+    if (delay_ms > JAM_MAX_TIMER_DELAY_MS) {
+        delay_ms = JAM_MAX_TIMER_DELAY_MS;
+    }
+    uint64_t now_ns = jam_sched_outbox_next_timer_clock_ns(ctx->sched_outbox);
+    uint64_t delta_ns = delay_ms * 1000000ull;
+    uint64_t wake_at_ns = (delta_ns > UINT64_MAX - 1ull - now_ns)
+        ? (UINT64_MAX - 1ull)
+        : (now_ns + delta_ns);
+    uint32_t op_id = jam_sched_outbox_next_op_id(ctx->sched_outbox);
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_ARM_AOT_TIMER;
+    ev.stream_id = ctx->stream_id;
+    ev.op_id = op_id;
+    ev.aux = tag;
+    ev.wake_at_ns = wake_at_ns;
+    ev.p1 = (uint64_t)(uintptr_t)frame;
+    ev.p2 = (uint64_t)(uintptr_t)resume_fn;
+    ev.lo = lo;
+    ev.hi = hi;
+    if (jam_sched_outbox_push(ctx->sched_outbox, &ev) != 0) {
+        return 0;
+    }
+    ctx->async_pending = 1;
+    return op_id;
+}
+
+static int32_t host_cancel_op(JamRequestCtx *ctx, uint32_t op_id) {
+    if (!ctx || !ctx->sched_outbox || op_id == 0) {
+        return -1;
+    }
+    if (jam_sched_outbox_cancel_undrained_arm(
+            ctx->sched_outbox, JAM_SCHED_EV_ARM_AOT_TIMER, ctx->stream_id, op_id)) {
+        return 0;
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_CANCEL_AOT_OP;
+    ev.stream_id = ctx->stream_id;
+    ev.op_id = op_id;
+    return jam_sched_outbox_push(ctx->sched_outbox, &ev) == 0 ? 0 : -1;
+}
+
 static const JamHostApi g_default_host_api = {
     .abi_version = JAM_AOT_ABI_VERSION,
     .reserved = 0,
@@ -499,6 +712,10 @@ static const JamHostApi g_default_host_api = {
     .fmod_f64 = host_fmod_f64,
     .fill_random = host_fill_random,
     .crypto_random_uuid = host_crypto_random_uuid,
+    .clock_monotonic_ns = host_clock_monotonic_ns,
+    .clock_wall_ms = host_clock_wall_ms,
+    .suspend_timer = host_suspend_timer,
+    .cancel_op = host_cancel_op,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -513,7 +730,11 @@ _Static_assert(offsetof(JamHostApi, throw_timeout) == 144u, "JamHostApi.throw_ti
 _Static_assert(offsetof(JamHostApi, fmod_f64) == 152u, "JamHostApi.fmod_f64 offset drift");
 _Static_assert(offsetof(JamHostApi, fill_random) == 160u, "JamHostApi.fill_random offset drift");
 _Static_assert(offsetof(JamHostApi, crypto_random_uuid) == 168u, "JamHostApi.crypto_random_uuid offset drift");
-_Static_assert(sizeof(JamHostApi) == 176u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, clock_monotonic_ns) == 176u, "JamHostApi.clock_monotonic_ns offset drift");
+_Static_assert(offsetof(JamHostApi, clock_wall_ms) == 184u, "JamHostApi.clock_wall_ms offset drift");
+_Static_assert(offsetof(JamHostApi, suspend_timer) == 192u, "JamHostApi.suspend_timer offset drift");
+_Static_assert(offsetof(JamHostApi, cancel_op) == 200u, "JamHostApi.cancel_op offset drift");
+_Static_assert(sizeof(JamHostApi) == 208u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
@@ -521,7 +742,18 @@ _Static_assert(offsetof(JamRequestCtx, pending_frame) == 104u, "JamRequestCtx.pe
 _Static_assert(offsetof(JamRequestCtx, pending_lo) == 120u, "JamRequestCtx.pending_lo offset drift");
 _Static_assert(offsetof(JamRequestCtx, pending_tag) == 136u, "JamRequestCtx.pending_tag offset drift");
 _Static_assert(offsetof(JamRequestCtx, interrupt_flag) == 448u, "JamRequestCtx.interrupt_flag offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 472u, "JamRequestCtx size drift");
+_Static_assert(offsetof(JamRequestCtx, sched_outbox) == 472u, "JamRequestCtx.sched_outbox offset drift");
+_Static_assert(sizeof(JamRequestCtx) == 480u, "JamRequestCtx size drift");
+_Static_assert(offsetof(JamSchedEvent, kind) == 0u, "JamSchedEvent.kind offset drift");
+_Static_assert(offsetof(JamSchedEvent, stream_id) == 4u, "JamSchedEvent.stream_id offset drift");
+_Static_assert(offsetof(JamSchedEvent, op_id) == 8u, "JamSchedEvent.op_id offset drift");
+_Static_assert(offsetof(JamSchedEvent, aux) == 12u, "JamSchedEvent.aux offset drift");
+_Static_assert(offsetof(JamSchedEvent, wake_at_ns) == 16u, "JamSchedEvent.wake_at_ns offset drift");
+_Static_assert(offsetof(JamSchedEvent, p1) == 24u, "JamSchedEvent.p1 offset drift");
+_Static_assert(offsetof(JamSchedEvent, p2) == 32u, "JamSchedEvent.p2 offset drift");
+_Static_assert(offsetof(JamSchedEvent, lo) == 40u, "JamSchedEvent.lo offset drift");
+_Static_assert(offsetof(JamSchedEvent, hi) == 48u, "JamSchedEvent.hi offset drift");
+_Static_assert(sizeof(JamSchedEvent) == 56u, "JamSchedEvent size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
 _Static_assert(sizeof(JamWorkerDescriptor) == 80u, "JamWorkerDescriptor size drift");
