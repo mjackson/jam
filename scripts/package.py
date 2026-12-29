@@ -8,23 +8,26 @@ never leak into releases.
 from __future__ import annotations
 
 import gzip
-import hashlib
-import http.client
 import os
 from pathlib import Path
-import platform
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.changes import get_current_version  # noqa: E402
+from lib.common import (  # noqa: E402
+    ManagedProcess,
+    free_port,
+    host_target,
+    http_request,
+    parse_toolchain_version,
+    resolve_darwin_openssl_prefix,
+    sha256_bytes,
+)
 
 SUPPORTED_TARGETS: frozenset[str] = frozenset(
     {"darwin-arm64", "linux-x64", "linux-arm64"}
@@ -42,36 +45,13 @@ REQUIRED_BLOOD_NOTICES: tuple[str, ...] = (
 
 
 def _detect_target() -> str:
-    if sys.platform == "darwin":
-        os_name = "darwin"
-    elif sys.platform.startswith("linux"):
-        os_name = "linux"
-    else:
-        os_name = sys.platform
-
-    machine = platform.machine().lower()
-    if machine in ("arm64", "aarch64"):
-        arch = "arm64"
-    elif machine in ("x86_64", "amd64"):
-        arch = "x64"
-    else:
-        arch = machine
-
-    target = f"{os_name}-{arch}"
+    target = host_target()
     if target not in SUPPORTED_TARGETS:
         supported = ", ".join(sorted(SUPPORTED_TARGETS))
         raise RuntimeError(
             f'Unsupported host target "{target}". Supported release targets: {supported}.'
         )
     return target
-
-
-def _parse_toolchain_version(workspace_path: Path) -> str:
-    text = workspace_path.read_text(encoding="utf-8")
-    match = re.search(r'toolchain:\s*"([^"]+)"', text)
-    if not match:
-        raise RuntimeError("Could not find toolchain version in workspace.blood")
-    return match.group(1)
 
 
 def _find_in_path(executable: str) -> str | None:
@@ -160,79 +140,10 @@ def _locate_clang_dir(excluded_dir: str) -> str:
     return raw_clang_dir
 
 
-def _get_ephemeral_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _http_get(
-    port: int, path: str, headers: dict[str, str] | None = None
-) -> tuple[int, dict[str, str], str]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
-    try:
-        conn.request("GET", path, headers=headers or {})
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, resp_headers, body
-    finally:
-        conn.close()
-
-
-def _drain_stream(stream, chunks: list[bytes]) -> None:
-    try:
-        while True:
-            data = stream.read(4096)
-            if not data:
-                break
-            chunks.append(data)
-    finally:
-        stream.close()
-
-
-def _stop_child(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-
-
-def _wait_for_http(
-    proc: subprocess.Popen[bytes],
-    stderr_chunks: list[bytes],
-    err_thread: threading.Thread,
-    port: int,
-    path: str,
-    *,
-    headers: dict[str, str] | None = None,
-    label: str,
-    timeout_sec: float = 8.0,
-) -> tuple[int, dict[str, str], str]:
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            err_thread.join(timeout=1.0)
-            err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-            raise RuntimeError(f"{label} exited early ({proc.returncode}): {err}")
-        try:
-            return _http_get(port, path, headers=headers)
-        except (OSError, http.client.HTTPException):
-            time.sleep(0.025)
-    err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-    raise RuntimeError(f"{label} on port {port} did not respond in time: {err}")
-
-
 def _ignore_build_artifacts(_directory: str, names: list[str]) -> set[str]:
-    ignored: set[str] = set()
-    for name in names:
-        if name in IGNORED_BASENAMES or name.endswith(IGNORED_SUFFIXES):
-            ignored.add(name)
-    return ignored
+    return {
+        name for name in names if name in IGNORED_BASENAMES or name.endswith(IGNORED_SUFFIXES)
+    }
 
 
 def _smoke_test(
@@ -333,41 +244,31 @@ def _smoke_test(
         raise AssertionError("Expected worker.jam output")
 
     # Single-worker serve smoke test with zero clang in PATH.
-    port = _get_ephemeral_port()
+    port = free_port()
     srv_env = dict(base_env, PATH=bin_dir)
     jam_in_path = shutil.which("jam", path=bin_dir)
     if not jam_in_path:
         raise RuntimeError(f"Could not find 'jam' in PATH={bin_dir!r}")
-    srv = subprocess.Popen(
+    with ManagedProcess(
         ["jam", "serve", "worker.jam", "--port", str(port)],
         executable=jam_in_path,
         cwd=cwd,
         env=srv_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    srv_err: list[bytes] = []
-    err_thread = threading.Thread(target=_drain_stream, args=(srv.stderr, srv_err), daemon=True)
-    err_thread.start()
-    try:
-        status, _headers, body = _wait_for_http(
-            srv, srv_err, err_thread, port, "/health", label="relocated jam serve"
+    ) as srv:
+        status, _headers, body = srv.wait_for_http(
+            port, "/health", label="relocated jam serve"
         )
         if status != 200 or body != "ok":
             raise AssertionError(f"Unexpected /health response: {status} {body!r}")
 
-        status, headers, body = _http_get(port, "/smoke")
+        status, headers, body = http_request(port, "/smoke", timeout=1.0)
         if status != 200 or "/smoke" not in body:
             raise AssertionError(f"Unexpected /smoke response: {status} {body!r}")
         if not headers.get("date"):
             raise AssertionError("Expected RFC 7231 Date header on response")
-    finally:
-        _stop_child(srv)
-        err_thread.join(timeout=2.0)
 
     # Multi-tenant jam.json smoke test with zero clang in PATH (precompiled .jam).
-    cfg_port = _get_ephemeral_port()
+    cfg_port = free_port()
     (cwd / "jam.json").write_text(
         "\n".join(
             [
@@ -387,23 +288,13 @@ def _smoke_test(
         ),
         encoding="utf-8",
     )
-    cfg_srv = subprocess.Popen(
+    with ManagedProcess(
         ["jam", "serve"],
         executable=jam_in_path,
         cwd=cwd,
         env=srv_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    cfg_err: list[bytes] = []
-    cfg_thread = threading.Thread(target=_drain_stream, args=(cfg_srv.stderr, cfg_err), daemon=True)
-    cfg_thread.start()
-    try:
-        status, headers, body = _wait_for_http(
-            cfg_srv,
-            cfg_err,
-            cfg_thread,
+    ) as cfg_srv:
+        status, headers, body = cfg_srv.wait_for_http(
             cfg_port,
             "/v1/health",
             headers={"Host": "api.local"},
@@ -414,14 +305,11 @@ def _smoke_test(
         if not headers.get("date"):
             raise AssertionError("Expected Date header from jam.json server")
 
-        miss_status, _miss_headers, _miss_body = _http_get(
-            cfg_port, "/", headers={"Host": "unknown.local"}
+        miss_status, _miss_headers, _miss_body = http_request(
+            cfg_port, "/", headers={"Host": "unknown.local"}, timeout=1.0
         )
         if miss_status != 404:
             raise AssertionError(f"Expected 404 for unknown.local, got {miss_status}")
-    finally:
-        _stop_child(cfg_srv)
-        cfg_thread.join(timeout=2.0)
 
     print(
         "Relocated jam binary passed version, help, PATH lookup, build, "
@@ -430,38 +318,11 @@ def _smoke_test(
 
 
 def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
-    openssl_prefix = ""
-    try:
-        proc = subprocess.run(
-            ["brew", "--prefix", "openssl@3"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            openssl_prefix = proc.stdout.strip()
-    except OSError:
-        pass
-
-    if not openssl_prefix or not (Path(openssl_prefix) / "lib" / "libcrypto.a").exists():
-        for cand in ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3"):
-            if (Path(cand) / "lib" / "libcrypto.a").exists():
-                openssl_prefix = cand
-                break
-
-    if not openssl_prefix or not (Path(openssl_prefix) / "lib" / "libcrypto.a").exists():
-        raise RuntimeError(
-            "Could not locate OpenSSL 3 static libcrypto.a on macOS. "
-            "Install via `brew install openssl@3`."
-        )
-
+    openssl_prefix = resolve_darwin_openssl_prefix(required_subdir="lib/libcrypto.a")
     static_lib_dir = temp / "openssl-static-lib"
     static_lib_dir.mkdir(parents=True, exist_ok=True)
-    (static_lib_dir / "libcrypto.a").symlink_to(
-        Path(openssl_prefix) / "lib" / "libcrypto.a"
-    )
-    inc_dir = str(Path(openssl_prefix) / "include")
-    q_inc = shlex.quote(inc_dir)
+    (static_lib_dir / "libcrypto.a").symlink_to(openssl_prefix / "lib" / "libcrypto.a")
+    q_inc = shlex.quote(str(openssl_prefix / "include"))
     q_lib = shlex.quote(str(static_lib_dir))
 
     cc_wrap = temp / "blood-cc-static.sh"
@@ -515,7 +376,7 @@ def main(argv: list[str]) -> int:
         raise RuntimeError(f"Invalid version: {version!r}")
 
     target = _detect_target()
-    toolchain_version = _parse_toolchain_version(Path("workspace.blood"))
+    toolchain_version = parse_toolchain_version(Path("workspace.blood"))
     tool = _locate_blood(toolchain_version)
     blood_home = _locate_blood_home(tool, toolchain_version)
     clang_dir = _locate_clang_dir(os.path.dirname(tool))
@@ -693,7 +554,7 @@ def main(argv: list[str]) -> int:
             stage_tmp.chmod(0o755)
             os.replace(stage_tmp, stage_path)
 
-        digest = hashlib.sha256(gz_bytes).hexdigest()
+        digest = sha256_bytes(gz_bytes)
         (temp / f"{archive}.sha256").write_text(
             f"{digest}  {archive}\n", encoding="utf-8"
         )

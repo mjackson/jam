@@ -4,29 +4,19 @@
 from __future__ import annotations
 
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 from driver import build_driver  # noqa: E402
+from lib.common import run_checked  # noqa: E402
 from upstream import build_reference, inputs, numeric_cases, scanner_cases  # noqa: E402
 
 
-def _run_checked(cmd: list[str], *, timeout: int = 10) -> str:
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace") or proc.stdout.decode(
-            "utf-8", errors="replace"
-        )
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {err}")
-    return proc.stdout.decode("utf-8", errors="replace")
+def _run_text(cmd: list[str], *, timeout: int = 10) -> str:
+    return run_checked(cmd, timeout=timeout).decode("utf-8", errors="replace")
 
 
 class TestScannerConformance(unittest.TestCase):
@@ -43,8 +33,8 @@ class TestScannerConformance(unittest.TestCase):
             file_path = Path(tmp_str) / "input.ts"
             for source in sources:
                 file_path.write_text(source, encoding="utf-8", newline="")
-                expected = _run_checked([self.reference, str(file_path)], timeout=10)
-                actual = _run_checked([self.driver, "--scan", str(file_path)], timeout=10)
+                expected = _run_text([self.reference, str(file_path)], timeout=10)
+                actual = _run_text([self.driver, "--scan", str(file_path)], timeout=10)
                 self.assertEqual(actual, expected)
 
     def test_upstream_scanner_and_numeric_fixtures(self) -> None:
@@ -53,7 +43,7 @@ class TestScannerConformance(unittest.TestCase):
                 self._compare([unit["source"] for unit in inputs(path)])
 
     def test_all_upstream_keywords_and_near_misses(self) -> None:
-        words = _run_checked([self.reference, "--keywords"], timeout=10).strip().split("\n")
+        words = _run_text([self.reference, "--keywords"], timeout=10).strip().split("\n")
         self.assertIn("source", words)
         tokens = " ".join(
             variant

@@ -3,17 +3,12 @@
 
 from __future__ import annotations
 
-import http.client
 import json
-import os
 from pathlib import Path
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 
@@ -21,6 +16,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 APPS_DIR = REPO_ROOT / "tests" / "apps"
 JAM_BIN = REPO_ROOT / "jam"
 BUNDLE_TEST_BIN = REPO_ROOT / ".cache" / "jam-bundle-test"
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from lib.common import ManagedProcess, free_port, http_request, run_checked  # noqa: E402
 
 NODE_EVAL_ESM_SCRIPT = r"""
 import fs from "node:fs";
@@ -62,56 +60,6 @@ def _json_equal(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
 
-def _get_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-        srv.bind(("127.0.0.1", 0))
-        return int(srv.getsockname()[1])
-
-
-def _drain_stream(stream, chunks: list[bytes], lock: threading.Lock) -> None:
-    try:
-        while True:
-            data = stream.read(4096)
-            if not data:
-                break
-            with lock:
-                chunks.append(data)
-    finally:
-        stream.close()
-
-
-def _stop_process_group(srv: subprocess.Popen[bytes]) -> None:
-    if srv.poll() is not None:
-        return
-    try:
-        os.killpg(srv.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        srv.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(srv.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        srv.wait()
-
-
-def _wait_for_server(port: int, srv: subprocess.Popen[bytes], timeout_sec: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        if srv.poll() is not None:
-            raise RuntimeError(
-                f"jam serve exited early ({srv.returncode}) before listening on port {port}"
-            )
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return
-        except OSError:
-            time.sleep(0.02)
-    raise RuntimeError(f"jam serve on port {port} did not become ready within {timeout_sec}s")
-
-
 def _check_response(
     label: str, actual_status: int, actual_body: str, test_case: dict[str, Any]
 ) -> None:
@@ -138,42 +86,15 @@ def _check_response(
 
 
 def _run_jam(jam_args: list[str]) -> str:
-    proc = subprocess.run(
-        [str(JAM_BIN), *jam_args],
-        cwd=REPO_ROOT,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
+    return run_checked([str(JAM_BIN), *jam_args], cwd=REPO_ROOT, timeout=60).decode(
+        "utf-8", errors="replace"
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"jam {' '.join(jam_args)} failed ({proc.returncode}): {proc.stderr or proc.stdout}"
-        )
-    return proc.stdout
 
 
 def _run_bundle_test(bundle_args: list[str]) -> str:
-    proc = subprocess.run(
-        [str(BUNDLE_TEST_BIN), *bundle_args],
-        cwd=REPO_ROOT,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
+    return run_checked([str(BUNDLE_TEST_BIN), *bundle_args], cwd=REPO_ROOT, timeout=60).decode(
+        "utf-8", errors="replace"
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"jam-bundle-test {' '.join(bundle_args)} failed ({proc.returncode}): "
-            f"{proc.stderr or proc.stdout}"
-        )
-    return proc.stdout
 
 
 def _run_bundle_test_expect_fail(
@@ -297,33 +218,13 @@ def _run_security_tests(tmp_dir: Path) -> None:
 def _run_node_esm(
     node_bin: str, out_mjs: Path, requests: list[dict[str, Any]], result_path: Path
 ) -> list[dict[str, Any]]:
-    proc = subprocess.run(
+    run_checked(
         [node_bin, "--input-type=module", "-e", NODE_EVAL_ESM_SCRIPT, "--", str(out_mjs), str(result_path)],
         cwd=REPO_ROOT,
-        input=json.dumps(requests),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        input_bytes=json.dumps(requests).encode("utf-8"),
         timeout=30,
-        check=False,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Node ESM execution failed ({proc.returncode}): {proc.stderr or proc.stdout}"
-        )
     return json.loads(result_path.read_text(encoding="utf-8"))
-
-
-def _http_request(port: int, method: str, path: str) -> tuple[int, str]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
-    try:
-        conn.request(method, path)
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        return resp.status, body
-    finally:
-        conn.close()
 
 
 def main(argv: list[str]) -> int:
@@ -415,46 +316,30 @@ def main(argv: list[str]) -> int:
                     if len(info.get("sha256", "")) != 64:
                         raise AssertionError(f"{app_name}: expected 64-char SHA-256 hex")
 
-                    port = _get_free_port()
-                    srv = subprocess.Popen(
+                    port = free_port()
+                    with ManagedProcess(
                         [str(JAM_BIN), "serve", str(out_jam), "--port", str(port)],
                         cwd=REPO_ROOT,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                        start_new_session=True,
-                    )
-                    err_chunks: list[bytes] = []
-                    err_lock = threading.Lock()
-                    err_thread = threading.Thread(
-                        target=_drain_stream, args=(srv.stderr, err_chunks, err_lock), daemon=True
-                    )
-                    err_thread.start()
-                    try:
-                        _wait_for_server(port, srv)
-                        for idx, tc in enumerate(spec["requests"]):
-                            status, body = _http_request(port, tc.get("method", "GET"), tc["path"])
-                            _check_response(
-                                f"{app_name} [Layer3 Jam HTTP {tc['path']}]",
-                                status,
-                                body,
-                                tc,
-                            )
-                            if body != node_results[idx]["body"]:
-                                raise AssertionError(
-                                    f"{app_name} [{tc['path']}]: Jam HTTP body diverged from Node ESM output"
+                    ) as srv:
+                        try:
+                            srv.wait_for_port(port)
+                            for idx, tc in enumerate(spec["requests"]):
+                                status, _hdrs, body = http_request(
+                                    port, tc["path"], method=tc.get("method", "GET"), timeout=10.0
                                 )
-                    except Exception as exc:
-                        _stop_process_group(srv)
-                        err_thread.join(timeout=1.0)
-                        with err_lock:
-                            srv_err = b"".join(err_chunks).decode("utf-8", errors="replace")
-                        raise RuntimeError(f"{exc}\njam serve stderr:\n{srv_err}") from exc
-                    finally:
-                        _stop_process_group(srv)
-                        err_thread.join(timeout=1.0)
-                        if srv.stderr is not None and not srv.stderr.closed and not err_thread.is_alive():
-                            srv.stderr.close()
+                                _check_response(
+                                    f"{app_name} [Layer3 Jam HTTP {tc['path']}]",
+                                    status,
+                                    body,
+                                    tc,
+                                )
+                                if body != node_results[idx]["body"]:
+                                    raise AssertionError(
+                                        f"{app_name} [{tc['path']}]: Jam HTTP body diverged from Node ESM output"
+                                    )
+                        except Exception as exc:
+                            srv.stop()
+                            raise RuntimeError(f"{exc}\njam serve stderr:\n{srv.stderr_text()}") from exc
 
                     layer3_label = f"Layer2+Layer3 ({info['total_size']}B)"
 

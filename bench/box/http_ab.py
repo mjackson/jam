@@ -8,8 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timezone
-import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -17,7 +15,6 @@ import platform
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -27,8 +24,10 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from http_cpus import placement, unique  # noqa: E402
 from http_report import reports, window_stats  # noqa: E402
+from lib.common import free_port, http_request, run_checked, sha256_bytes, sha256_file  # noqa: E402
 
 T = TypeVar("T")
 
@@ -128,24 +127,8 @@ def _unregister_abort(callback: Callable[[str], None], registered: bool) -> None
             _ORIG_HANDLERS.clear()
 
 
-def _sha(data: bytes | str) -> str:
-    raw = data.encode("utf-8") if isinstance(data, str) else data
-    return hashlib.sha256(raw).hexdigest()
-
-
-def _digest(file_path: Path | str) -> str:
-    return _sha(Path(file_path).read_bytes())
-
-
 def _exec(cmd: list[str], *, cwd: Path | str | None = None) -> str:
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    ).stdout.strip()
+    return run_checked(cmd, cwd=cwd, inherit_stderr=True).decode("utf-8").strip()
 
 
 def _read(file_path: Path | str) -> str:
@@ -310,12 +293,6 @@ def prepare_workloads(
             build_simple(compiler, entry_path, artifact)
             routes_by_bin[bin_name].extend(routes_for_workload(name, artifact))
     return pair_route_artifacts(routes_by_bin[a], routes_by_bin[b], a, b)
-
-
-def get_ephemeral_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-        srv.bind(("127.0.0.1", 0))
-        return int(srv.getsockname()[1])
 
 
 def _drain_stderr(stream, state: dict[str, Any], lock: threading.Lock) -> None:
@@ -629,19 +606,16 @@ def process_tree_rss_kb(root_pid: int) -> int:
 
 def _http_get_no_redirect(url: str, timeout_sec: float = 5.0) -> tuple[int, str]:
     parts = urlsplit(url)
-    host = parts.hostname or "127.0.0.1"
-    port = parts.port or 80
     path = parts.path or "/"
     if parts.query:
         path = f"{path}?{parts.query}"
-    conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)
-    try:
-        conn.request("GET", path)
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        return resp.status, body
-    finally:
-        conn.close()
+    status, _hdrs, body = http_request(
+        parts.port or 80,
+        path,
+        host=parts.hostname or "127.0.0.1",
+        timeout=timeout_sec,
+    )
+    return status, body
 
 
 def _cpu_model() -> str:
@@ -671,7 +645,7 @@ def _measure(
     opts = meta["options"]
     mask = ",".join(str(x) for x in meta["server"])
     connections = opts["connections"] if opts["connections"] is not None else route["connections"]
-    port = get_ephemeral_port()
+    port = free_port()
     start = time.perf_counter()
     artifact = route.get("artifactsByBinary", {}).get(binary["name"], route["artifact"])
     args = [
@@ -698,7 +672,7 @@ def _measure(
         if status != 200:
             raise AssertionError(f"expected HTTP 200 from {url}, got {status}")
         cold_ms = (time.perf_counter() - start) * 1000.0
-        response_hash = _sha(route["expect"](body))
+        response_hash = sha256_bytes(route["expect"](body))
         warmup = _load(url, connections, opts, True, abort_event)
         windows = [
             _load(url, connections, opts, False, abort_event)
@@ -746,7 +720,7 @@ def main(argv: list[str]) -> int:
         {
             "name": bin_name,
             "revision": _read(f"bins/{bin_name}.rev"),
-            "sha256": _digest(f"bins/{bin_name}"),
+            "sha256": sha256_file(f"bins/{bin_name}"),
             "toolchain": (
                 _read(f"bins/{bin_name}.toolchain")
                 if Path(f"bins/{bin_name}.toolchain").exists()
@@ -786,7 +760,7 @@ def main(argv: list[str]) -> int:
         "totalMemory": _total_memory_bytes(),
         "kernel": platform.release(),
         "build": "blood build --release --lto thin --opt 3 jam.main",
-        "loaderSha256": _digest(oha_bin),
+        "loaderSha256": sha256_file(oha_bin),
         "python": platform.python_version(),
         "oha": _exec(["oha", "--version"]),
         "routes": [
@@ -802,11 +776,11 @@ def main(argv: list[str]) -> int:
                 "artifacts": {
                     a: {
                         "path": os.path.relpath(r["artifactsByBinary"][a], cwd_resolved),
-                        "sha256": _digest(r["artifactsByBinary"][a]),
+                        "sha256": sha256_file(r["artifactsByBinary"][a]),
                     },
                     b: {
                         "path": os.path.relpath(r["artifactsByBinary"][b], cwd_resolved),
-                        "sha256": _digest(r["artifactsByBinary"][b]),
+                        "sha256": sha256_file(r["artifactsByBinary"][b]),
                     },
                 },
             }
@@ -865,7 +839,7 @@ def main(argv: list[str]) -> int:
     write_exclusive("README.md", readme)
     checksum_files = ("README.md", "metadata.json", "raw.jsonl", "summary.csv", "report.md")
     checksum_lines = [
-        f"{_digest(out / filename)}  {filename}\n" for filename in checksum_files
+        f"{sha256_file(out / filename)}  {filename}\n" for filename in checksum_files
     ]
     write_exclusive("checksums.txt", "".join(checksum_lines))
     print(rendered["md"])
