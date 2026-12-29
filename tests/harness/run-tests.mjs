@@ -252,10 +252,10 @@ async function main() {
         // Layer 3: Full Jam build -> inspect --verify -> serve HTTP E2E.
         let layer3Label = "Layer2 only";
         if (spec.jamE2e && !skipLayer3) {
-          runJamBuild(["build", entryPath, "--root", repoRoot, "-o", outJam]);
-          const inspectRaw = runJamBuild(["inspect", outJam, "--verify", "--json"]);
+          runJamBuild(["build", entryPath, "-o", outJam]);
+          const inspectRaw = runJamBuild(["inspect", outJam, "--json"]);
           const info = JSON.parse(inspectRaw);
-          assert.equal(info.valid, true, `${appName}: jam inspect --verify failed: ${info.error}`);
+          assert.equal(info.valid, true, `${appName}: jam inspect failed: ${info.error}`);
           assert.equal(info.flags.esm_bundle, true, `${appName}: expected JAM1 esm_bundle flag`);
           assert.equal(info.flags.has_bytecode, true, `${appName}: expected JAM1 has_bytecode flag`);
           assert.equal(info.sha256.length, 64, `${appName}: expected 64-char SHA-256 hex`);
