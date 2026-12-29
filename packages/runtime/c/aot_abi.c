@@ -255,6 +255,36 @@ static void host_str_concat(
     *out_len = total;
 }
 
+static int format_i64_ascii(char *dst, int64_t val) {
+    char rev[24];
+    int rlen = 0;
+    uint64_t u;
+    int neg = 0;
+    if (val < 0) {
+        neg = 1;
+        /* Avoid signed overflow for INT64_MIN. */
+        u = (uint64_t)(-(val + 1)) + 1u;
+    } else {
+        u = (uint64_t)val;
+    }
+    if (u == 0u) {
+        dst[0] = '0';
+        return 1;
+    }
+    while (u > 0u) {
+        rev[rlen++] = (char)('0' + (char)(u % 10u));
+        u /= 10u;
+    }
+    int pos = 0;
+    if (neg) {
+        dst[pos++] = '-';
+    }
+    while (rlen > 0) {
+        dst[pos++] = rev[--rlen];
+    }
+    return pos;
+}
+
 static void host_f64_to_str(
     JamArena *arena,
     double val,
@@ -274,7 +304,7 @@ static void host_f64_to_str(
             n = 8;
         }
     } else if (fabs(val) < 1e15 && val == (double)(int64_t)val) {
-        n = snprintf(tmp, sizeof(tmp), "%lld", (long long)(int64_t)val);
+        n = format_i64_ascii(tmp, (int64_t)val);
     } else {
         n = snprintf(tmp, sizeof(tmp), "%.15g", val);
     }
@@ -300,7 +330,7 @@ static void host_i64_to_str(
     const uint8_t **out_ptr, uint64_t *out_len
 ) {
     char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
+    int n = format_i64_ascii(tmp, val);
     if (n <= 0) {
         *out_ptr = (const uint8_t *)"0";
         *out_len = 1;
