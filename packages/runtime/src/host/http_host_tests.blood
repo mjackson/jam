@@ -401,10 +401,128 @@ test "conn_token packs kind, 24-bit generation, and slot and format_rfc7231_date
     assert(d2 == "Date: Mon, 28 Dec 2026 00:00:00 GMT\r\n")
 }
 
+priv fn hs_test_recv_req_head_sid(peer_fd: i32, deadline_ns: u64) -> Option<u32> needs { JamRuntimeApi } {
+    let (hrc, hdr) = ipc_recv_header_until(peer_fd, deadline_ns)
+    if hrc != 0 || hdr.opcode != OP_REQ_HEAD {
+        return .None
+    }
+    if hdr.length > 0 {
+        if ipc_discard_until(peer_fd, hdr.length.to_u64(), deadline_ns) != 0 {
+            return .None
+        }
+    }
+    .Some(hdr.stream_id)
+}
+
+priv fn hs_test_send_worker_reply(
+    peer_fd: i32,
+    sid: u32,
+    status: u16,
+    content_type: str,
+    body: str,
+    deadline_ns: u64,
+) -> bool needs { JamRuntimeApi } {
+    let ct_bytes: [u8] = content_type
+    let head: Vec<u8> = Vec.with_capacity(4 + ct_bytes.len())
+    ipc_push_u16(mut head, status)
+    ipc_push_u16(mut head, ct_bytes.len().to_u16())
+    for i in 0..ct_bytes.len() { head.push(ct_bytes[i]) }
+    if ipc_send_frame_until(peer_fd, sid, OP_RES_HEAD, 0u16, head, deadline_ns) != 0 {
+        return false
+    }
+    let body_bytes: [u8] = body
+    ipc_send_frame_until(peer_fd, sid, OP_RES_BODY, RES_FLAG_END_STREAM, body_bytes, deadline_ns) == 0
+}
+
 test "http host waiter queue serializes burst on single worker and forwards content-type" {
     provide { JamRuntimeApi, QjsRuntime } {
-        let out_path = get_unique_temp_path("test_http_waiter_q", "jam")
-        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((r) => setTimeout(r, 80));\n      return new Response('slow-done', { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });\n    }\n    return new Response('<h1>fast</h1>', { status: 201, headers: { 'content-type': 'text/html; charset=utf-8' } });\n  }\n};\n"
+        // 1. Deterministic waiter queueing via a controlled worker socketpair (no timers or sleeps).
+        let wpair: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut wpair) == 0
+        let fake_worker = WorkerHandle {
+            ipc_fd: wpair[0],
+            pid: -1,
+            initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
+        }
+        let pair_slow: [i32; 2] = [-1, -1]
+        let pair_fast: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut pair_slow) == 0
+        assert JamRuntimeApi.socketpair(mut pair_fast) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(pair_slow[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(pair_fast[1]) == 0
+
+        let hs = hs_test_single_worker(fake_worker, 2) ?? { assert false; return }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+        let now0 = JamRuntimeApi.now_ns()
+        let deadline = now0 + 10000000000u64
+        assert hs_alloc_client(mut hs, pair_slow[0], now0)
+        assert hs_alloc_client(mut hs, pair_fast[0], now0)
+
+        let req_slow: [u8] = "GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert ipc_write_all_until(pair_slow[1], req_slow, deadline) == 0
+        while hs.clients[0].in_flight_stream == 0 && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.clients[0].in_flight_stream != 0
+        let sid_slow = hs_test_recv_req_head_sid(wpair[1], deadline) ?? { assert false; return }
+        assert sid_slow == hs.clients[0].in_flight_stream
+
+        // With /slow held open on the single worker, /fast must queue deterministically.
+        let req_fast: [u8] = "GET /fast HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert ipc_write_all_until(pair_fast[1], req_fast, deadline) == 0
+        while hs.pool.total_waiters == 0 && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.pool.total_waiters == 1
+        assert wait_readable_timeout(pair_fast[1], 0) == 0
+
+        // Complete /slow; waiter /fast must dequeue onto the same worker.
+        assert hs_test_send_worker_reply(
+            wpair[1], sid_slow, 200u16, "text/plain; charset=utf-8", "slow-done", deadline,
+        )
+        let slow_bytes: Vec<u8> = []
+        let fast_bytes: Vec<u8> = []
+        while (hs.clients[1].in_flight_stream == 0 || !(std.text.from_utf8(slow_bytes) ?? "").contains("slow-done"))
+            && JamRuntimeApi.now_ns() < deadline
+        {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+            let _ = drain_fd_nonblock(pair_slow[1], mut slow_bytes)
+        }
+        assert hs.pool.total_waiters == 0
+        assert hs.clients[1].in_flight_stream != 0
+        let sid_fast = hs_test_recv_req_head_sid(wpair[1], deadline) ?? { assert false; return }
+        assert sid_fast == hs.clients[1].in_flight_stream
+
+        // Reply to /fast with 201 + text/html and confirm full header forwarding.
+        assert hs_test_send_worker_reply(
+            wpair[1], sid_fast, 201u16, "text/html; charset=utf-8", "<h1>fast</h1>", deadline,
+        )
+        while !(std.text.from_utf8(fast_bytes) ?? "").contains("<h1>fast</h1>") && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+            let _ = drain_fd_nonblock(pair_fast[1], mut fast_bytes)
+        }
+
+        let fast_resp = std.text.from_utf8(fast_bytes) ?? ""
+        let slow_resp = std.text.from_utf8(slow_bytes) ?? ""
+        assert fast_resp.starts_with("HTTP/1.1 201 Created\r\n")
+        assert fast_resp.contains("Date: ")
+        assert fast_resp.contains(" GMT\r\n")
+        assert fast_resp.contains("Content-Type: text/html; charset=utf-8\r\n")
+        assert fast_resp.ends_with("<h1>fast</h1>")
+        assert slow_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert slow_resp.contains("Content-Type: text/plain; charset=utf-8\r\n")
+        assert slow_resp.ends_with("slow-done")
+
+        hs_shutdown(mut hs)
+        JamRuntimeApi.fd_close(pair_slow[1])
+        JamRuntimeApi.fd_close(pair_fast[1])
+        JamRuntimeApi.fd_close(wpair[1])
+
+        // 2. Synchronous real-worker roundtrip verifying end-to-end 201 + content-type forwarding.
+        let out_path = get_unique_temp_path("test_http_waiter_ct", "jam")
+        let js_src = "export default {\n  fetch() {\n    return new Response('<h1>fast</h1>', { status: 201, headers: { 'content-type': 'text/html; charset=utf-8' } });\n  }\n};\n"
         let vfs = jam_compiler.vfs_new()
         jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
         let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
@@ -419,65 +537,13 @@ test "http host waiter queue serializes burst on single worker and forwards cont
         assert !zygote.is_null()
         let worker = spawn_verified_worker(zygote, pbytes)
         assert !worker.is_null()
+        let hs2 = hs_test_single_worker(worker, 1) ?? { assert false; return }
+        let real_resp = hs_test_roundtrip(mut hs2, mut tokens, mut events, "GET /fast HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n")
+        assert real_resp.starts_with("HTTP/1.1 201 Created\r\n")
+        assert real_resp.contains("Content-Type: text/html; charset=utf-8\r\n")
+        assert real_resp.ends_with("<h1>fast</h1>")
 
-        let pair_slow: [i32; 2] = [-1, -1]
-        let pair_fast: [i32; 2] = [-1, -1]
-        assert JamRuntimeApi.socketpair(mut pair_slow) == 0
-        assert JamRuntimeApi.socketpair(mut pair_fast) == 0
-        assert JamRuntimeApi.fd_set_nonblocking(pair_slow[1]) == 0
-        assert JamRuntimeApi.fd_set_nonblocking(pair_fast[1]) == 0
-
-        let hs = hs_test_single_worker(worker, 2) ?? { assert false; return }
-        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
-        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
-        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
-        let now0 = JamRuntimeApi.now_ns()
-        assert hs_alloc_client(mut hs, pair_slow[0], now0)
-        assert hs_alloc_client(mut hs, pair_fast[0], now0)
-
-        let req_slow: [u8] = "GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n"
-        assert ipc_write_all_until(pair_slow[1], req_slow, JamRuntimeApi.now_ns() + 2000000000u64) == 0
-        for _ in 0..20 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 20)
-            if hs.clients.len() >= 1 && hs.clients[0].in_flight_stream != 0 {
-                break
-            }
-        }
-        assert hs.clients[0].in_flight_stream != 0
-
-        let req_fast: [u8] = "GET /fast HTTP/1.1\r\nHost: edge.test\r\n\r\n"
-        assert ipc_write_all_until(pair_fast[1], req_fast, JamRuntimeApi.now_ns() + 2000000000u64) == 0
-
-        let fast_bytes: Vec<u8> = []
-        let slow_bytes: Vec<u8> = []
-        let saw_queued = false
-        for _ in 0..100 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 20)
-            if hs.pool.total_waiters > 0 { saw_queued = true }
-            let _ = drain_fd_nonblock(pair_fast[1], mut fast_bytes)
-            let _ = drain_fd_nonblock(pair_slow[1], mut slow_bytes)
-            let fast_str = std.text.from_utf8(fast_bytes) ?? ""
-            let slow_str = std.text.from_utf8(slow_bytes) ?? ""
-            if fast_str.contains("<h1>fast</h1>") && slow_str.contains("slow-done") {
-                break
-            }
-        }
-
-        let fast_resp = std.text.from_utf8(fast_bytes) ?? ""
-        let slow_resp = std.text.from_utf8(slow_bytes) ?? ""
-        assert saw_queued
-        assert fast_resp.starts_with("HTTP/1.1 201 Created\r\n")
-        assert fast_resp.contains("Date: ")
-        assert fast_resp.contains(" GMT\r\n")
-        assert fast_resp.contains("Content-Type: text/html; charset=utf-8\r\n")
-        assert fast_resp.ends_with("<h1>fast</h1>")
-        assert slow_resp.starts_with("HTTP/1.1 200 OK\r\n")
-        assert slow_resp.contains("Content-Type: text/plain; charset=utf-8\r\n")
-        assert slow_resp.ends_with("slow-done")
-
-        JamRuntimeApi.fd_close(pair_slow[1])
-        JamRuntimeApi.fd_close(pair_fast[1])
-        hs_shutdown(mut hs)
+        hs_shutdown(mut hs2)
         zygote_stop(mut zygote)
         worker_unlink(pbytes)
     }
@@ -522,12 +588,13 @@ test "multiplexed http host streams request body exceeding worker recv window vi
         let req_bytes: [u8] = req_raw
         let req_sent: u64 = 0
         let resp_bytes: Vec<u8> = []
-        for _ in 0..200 {
+        let deadline = JamRuntimeApi.now_ns() + 10000000000u64
+        while JamRuntimeApi.now_ns() < deadline {
             while req_sent < req_bytes.len() {
                 let n = JamRuntimeApi.fd_write_some(pair[1], req_bytes[req_sent..req_bytes.len()])
                 if n > 0 { req_sent += n.to_u64() } else { break }
             }
-            let _ = hs_step(mut hs, mut tokens, mut events, 20)
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
             let _ = drain_fd_nonblock(pair[1], mut resp_bytes)
             let s = std.text.from_utf8(resp_bytes) ?? ""
             if s.contains("len=20480:") {
@@ -559,8 +626,9 @@ priv fn hs_test_roundtrip(
     let rb: [u8] = raw_req
     assert ipc_write_all_until(p[1], rb, JamRuntimeApi.now_ns() + 2000000000u64) == 0
     let out: Vec<u8> = []
-    for _ in 0..120 {
-        let _ = hs_step(mut hs, mut tokens, mut events, 20)
+    let deadline = JamRuntimeApi.now_ns() + 10000000000u64
+    while JamRuntimeApi.now_ns() < deadline {
+        let _ = hs_step(mut hs, mut tokens, mut events, 50)
         // Every caller requests Connection: close. Waiting for EOF avoids
         // mistaking a partial response for success or running idle sweeps
         // while waiting for a particular body string after a complete reply.
@@ -582,7 +650,7 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
     provide { JamRuntimeApi, QjsRuntime } {
         let p_a = get_unique_temp_path("test_mt_a", "jam")
         let p_b = get_unique_temp_path("test_mt_b", "jam")
-        let js_a = "export default {\n  async fetch(req) {\n    if (req.url === '/big') return new Response('x'.repeat(2048));\n    if (req.url === '/spin') { const t = Date.now(); while (Date.now() - t < 5000) {} return new Response('done'); }\n    if (req.url === '/log') { console.log('host-log-check'); return new Response('logged-ok'); }\n    return new Response('tenant-a:' + req.url);\n  }\n};\n"
+        let js_a = "export default {\n  async fetch(req) {\n    if (req.url === '/big') return new Response('x'.repeat(2048));\n    if (req.url === '/spin') { while (true) {} }\n    if (req.url === '/log') { console.log('host-log-check'); return new Response('logged-ok'); }\n    return new Response('tenant-a:' + req.url);\n  }\n};\n"
         let js_b = "export default {\n  async fetch(req) {\n    return new Response('tenant-b:' + req.url);\n  }\n};\n"
 
         let vfs_a = jam_compiler.vfs_new()
@@ -609,11 +677,10 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
         let cfg_raw = "{
             \"max_workers\": 4,
             \"max_workers_per_tenant\": 2,
-            \"max_cpu\": \"80ms\",
             \"max_response\": \"512b\",
-            \"idle_timeout\": \"1s\",
+            \"idle_timeout\": \"60s\",
             \"workers\": {
-                \"alpha\": { \"main\": \"a.jam\", \"routes\": [{ \"host\": \"alpha.test\", \"path_prefix\": \"/api\", \"strip_prefix\": true }] },
+                \"alpha\": { \"main\": \"a.jam\", \"max_cpu\": \"150ms\", \"routes\": [{ \"host\": \"alpha.test\", \"path_prefix\": \"/api\", \"strip_prefix\": true }] },
                 \"beta\":  { \"main\": \"b.jam\", \"routes\": [{ \"host\": \"*.beta.test\", \"path_prefix\": \"/\" }] }
             }
         }"
@@ -693,8 +760,8 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
         assert hs.pool.tenant_live[0] == 1
         assert hs.workers[hs.pool.tenant_slot_xor[0].to_u64()].handle.pid != apid
 
-        // 8. Idle sweep reaps workers past idle_timeout (1s).
-        hs_coarse_sweep(mut hs, JamRuntimeApi.now_ns() + 2000000000u64)
+        // 8. Idle sweep reaps workers past idle_timeout (60s) using a synthetic future timestamp.
+        hs_coarse_sweep(mut hs, JamRuntimeApi.now_ns() + 65000000000u64)
         assert hs.pool.total_live == 0
 
         hs_shutdown(mut hs)
@@ -745,9 +812,9 @@ test "warm HTTP completes while the launcher or limits acknowledgement is stalle
         assert hs_alloc_client(mut hs, c2[0], now)
         assert JamRuntimeApi.fd_write_some(c1[1], cold) == cold.len().to_i32()
         assert JamRuntimeApi.fd_write_some(c2[1], cold) == cold.len().to_i32()
-        for _ in 0..10 {
-            assert hs_step(mut hs, mut tokens, mut events, 10)
-            if hs.pool.slots[1].busy && hs.pool.waiter_counts[1] == 1 { break }
+        let wait_dl = now + 10000000000u64
+        while !(hs.pool.slots[1].busy && hs.pool.waiter_counts[1] == 1) && JamRuntimeApi.now_ns() < wait_dl {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
         }
         assert hs.pool.slots[1].busy && hs.pool.waiter_counts[1] == 1
         assert hs.fork_token != 0 && hs.launch_queue.is_empty()
@@ -1248,7 +1315,7 @@ test "property: host upload conserves bytes and credit across uneven windows" {
 test "pooled multi-worker host serves fast client before slow client and claims unassigned spare" {
     provide { JamRuntimeApi, QjsRuntime } {
         let out_path = get_unique_temp_path("test_http_pool_spare", "jam")
-        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/slow') {\n      await new Promise((r) => setTimeout(r, 300));\n      return new Response('slow-done');\n    }\n    return new Response('fast-done');\n  }\n};\n"
+        let js_src = "export default {\n  fetch() {\n    return new Response('fast-done');\n  }\n};\n"
         let vfs = jam_compiler.vfs_new()
         jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
         let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
@@ -1277,77 +1344,104 @@ test "pooled multi-worker host serves fast client before slow client and claims 
         let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
         for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
 
-        // First request warms worker 0 and triggers pre-forking an unassigned spare.
-        let r0 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /fast HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n")
-        assert r0.contains("fast-done")
-        for _ in 0..40 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 10)
-            if hs.pool.spare == .Ready { break }
+        // Back worker 0 with a controlled socketpair so /slow can be held open with zero timers,
+        // while the real zygote pre-forks and serves /fast from a real unassigned spare.
+        let w0: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut w0) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(w0[0]) == 0
+        let now0 = JamRuntimeApi.now_ns()
+        let deadline = now0 + 10000000000u64
+        pool_sm_commit_spawn(mut hs.pool, 0, 0, now0)
+        pool_sm_release(mut hs.pool, 0, now0)
+        hs.workers[0].phase = .Ready
+        hs.workers[0].handle = WorkerHandle {
+            ipc_fd: w0[0],
+            pid: -1,
+            initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
+        }
+        hs_sync_worker_ev(mut hs, 0)
+
+        // Step 1: warm request triggers pre-forking a real unassigned spare from the zygote.
+        let p_warm: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut p_warm) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(p_warm[1]) == 0
+        assert hs_alloc_client(mut hs, p_warm[0], now0)
+        assert ipc_write_all_until(p_warm[1], "GET /warm HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n", deadline) == 0
+        while hs.clients[0].in_flight_stream == 0 && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.clients[0].in_flight_stream != 0
+        let warm_sid = hs_test_recv_req_head_sid(w0[1], deadline) ?? { assert false; return }
+        assert hs_test_send_worker_reply(w0[1], warm_sid, 200u16, "text/plain; charset=utf-8", "warm-ok", deadline)
+        let warm_bytes: Vec<u8> = []
+        while JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+            if drain_fd_nonblock(p_warm[1], mut warm_bytes) { break }
+        }
+        JamRuntimeApi.fd_close(p_warm[1])
+        assert (std.text.from_utf8(warm_bytes) ?? "").ends_with("warm-ok")
+
+        // Step 2: wait for the real spare worker to finish forking.
+        while hs.pool.spare != .Ready && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
         }
         assert hs.pool.spare == .Ready
 
-        // Concurrent /slow + /fast spawn a second worker using the pre-forked spare; /fast completes before /slow!
+        // Step 3: hold /slow open deterministically on worker 0.
         let p_slow: [i32; 2] = [-1, -1]
         let p_fast: [i32; 2] = [-1, -1]
         assert JamRuntimeApi.socketpair(mut p_slow) == 0
         assert JamRuntimeApi.socketpair(mut p_fast) == 0
         assert JamRuntimeApi.fd_set_nonblocking(p_slow[1]) == 0
         assert JamRuntimeApi.fd_set_nonblocking(p_fast[1]) == 0
-        let now0 = JamRuntimeApi.now_ns()
-        assert hs_alloc_client(mut hs, p_slow[0], now0)
-        assert hs_alloc_client(mut hs, p_fast[0], now0)
-        assert ipc_write_all_until(p_slow[1], "GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n", now0 + 2000000000u64) == 0
-        for _ in 0..10 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 10)
-            if hs.clients[0].in_flight_stream != 0 { break }
+        let now1 = JamRuntimeApi.now_ns()
+        assert hs_alloc_client(mut hs, p_slow[0], now1)
+        assert hs_alloc_client(mut hs, p_fast[0], now1)
+        assert ipc_write_all_until(p_slow[1], "GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n", deadline) == 0
+        while hs.clients[0].in_flight_stream == 0 && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
         }
-        assert ipc_write_all_until(p_fast[1], "GET /fast HTTP/1.1\r\nHost: edge.test\r\n\r\n", JamRuntimeApi.now_ns() + 2000000000u64) == 0
+        assert hs.clients[0].in_flight_stream != 0
+        let slow_sid = hs_test_recv_req_head_sid(w0[1], deadline) ?? { assert false; return }
 
+        // Step 4: send /fast; it must claim the real spare and complete while /slow is still held!
+        assert ipc_write_all_until(p_fast[1], "GET /fast HTTP/1.1\r\nHost: edge.test\r\n\r\n", deadline) == 0
         let fast_bytes: Vec<u8> = []
-        let slow_bytes: Vec<u8> = []
-        let fast_overtook = false
-        for _ in 0..100 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 10)
+        while !(std.text.from_utf8(fast_bytes) ?? "").contains("fast-done") && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
             let _ = drain_fd_nonblock(p_fast[1], mut fast_bytes)
-            let _ = drain_fd_nonblock(p_slow[1], mut slow_bytes)
-            let fs = std.text.from_utf8(fast_bytes) ?? ""
-            let ss = std.text.from_utf8(slow_bytes) ?? ""
-            if fs.contains("fast-done") && ss.is_empty() { fast_overtook = true }
-            if fs.contains("fast-done") && ss.contains("slow-done") { break }
         }
-        assert fast_overtook
-        assert (std.text.from_utf8(fast_bytes) ?? "").ends_with("fast-done")
-        assert (std.text.from_utf8(slow_bytes) ?? "").ends_with("slow-done")
         assert hs.pool.total_live == 2
+        assert (std.text.from_utf8(fast_bytes) ?? "").ends_with("fast-done")
+        assert wait_readable_timeout(p_slow[1], 0) == 0
 
+        // Step 5: release /slow and verify it completes cleanly.
+        assert hs_test_send_worker_reply(w0[1], slow_sid, 200u16, "text/plain; charset=utf-8", "slow-done", deadline)
+        let slow_bytes: Vec<u8> = []
+        while !(std.text.from_utf8(slow_bytes) ?? "").contains("slow-done") && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+            let _ = drain_fd_nonblock(p_slow[1], mut slow_bytes)
+        }
+        assert (std.text.from_utf8(slow_bytes) ?? "").ends_with("slow-done")
+
+        hs_shutdown(mut hs)
         JamRuntimeApi.fd_close(p_slow[1])
         JamRuntimeApi.fd_close(p_fast[1])
-        hs_shutdown(mut hs)
+        JamRuntimeApi.fd_close(w0[1])
         zygote_stop(mut zygote)
     }
 }
 
 test "waiter queue expires timed-out requests with 503 Service Unavailable" {
-    provide { JamRuntimeApi, QjsRuntime } {
-        let out_path = get_unique_temp_path("test_http_waiter_timeout", "jam")
-        let js_src = "export default {\n  async fetch(req) {\n    if (req.url === '/hold') {\n      await new Promise((r) => setTimeout(r, 250));\n      return new Response('held');\n    }\n    return new Response('ok');\n  }\n};\n"
-        let vfs = jam_compiler.vfs_new()
-        jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
-        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
-            jam_compiler.BundleError { .. } => { assert false; return },
+    provide { JamRuntimeApi } {
+        let wpair: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut wpair) == 0
+        let fake_worker = WorkerHandle {
+            ipc_fd: wpair[0],
+            pid: -1,
+            initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
         }
-        let ll_bytes: [u8] = ll
-        let pbytes: [u8] = out_path
-        let sz: [u64; 1] = [0]
-        assert compile_verified_worker_ll(ll_bytes, pbytes, mut sz) == 0
-
-        let zygote = zygote_start()
-        assert !zygote.is_null()
-        let worker = spawn_verified_worker(zygote, pbytes)
-        assert !worker.is_null()
-
-        let hs = hs_test_single_worker(worker, 0) ?? { assert false; return }
-        hs.cfg.workers[0].max_wall_ms = 40u32
+        let hs = hs_test_single_worker(fake_worker, 0) ?? { assert false; return }
         let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
         let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
         for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
@@ -1359,29 +1453,32 @@ test "waiter queue expires timed-out requests with 503 Service Unavailable" {
         assert JamRuntimeApi.fd_set_nonblocking(p0[1]) == 0
         assert JamRuntimeApi.fd_set_nonblocking(p1[1]) == 0
         let now0 = JamRuntimeApi.now_ns()
+        let deadline = now0 + 10000000000u64
         assert hs_alloc_client(mut hs, p0[0], now0)
         assert hs_alloc_client(mut hs, p1[0], now0)
-        assert ipc_write_all_until(p0[1], "GET /hold HTTP/1.1\r\nHost: edge.test\r\n\r\n", now0 + 2000000000u64) == 0
-        for _ in 0..15 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 10)
-            if hs.clients[0].in_flight_stream != 0 { break }
+        assert ipc_write_all_until(p0[1], "GET /hold HTTP/1.1\r\nHost: edge.test\r\n\r\n", deadline) == 0
+        while hs.clients[0].in_flight_stream == 0 && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
         }
-        assert ipc_write_all_until(p1[1], "GET /queued HTTP/1.1\r\nHost: edge.test\r\n\r\n", JamRuntimeApi.now_ns() + 2000000000u64) == 0
+        assert hs.clients[0].in_flight_stream != 0
+        assert ipc_write_all_until(p1[1], "GET /queued HTTP/1.1\r\nHost: edge.test\r\n\r\n", deadline) == 0
+        while hs.pool.total_waiters == 0 && JamRuntimeApi.now_ns() < deadline {
+            let _ = hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.pool.total_waiters == 1
 
+        // Advance synthetically to the waiter's exact deadline — zero real-time wait.
+        hs_drain_waiters(mut hs, hs.clients[1].wait_deadline_ns)
         let out1: Vec<u8> = []
-        for _ in 0..40 {
-            let _ = hs_step(mut hs, mut tokens, mut events, 15)
-            let _ = drain_fd_nonblock(p1[1], mut out1)
-            if (std.text.from_utf8(out1) ?? "").contains("Service Unavailable") { break }
-        }
+        let _ = wait_readable_timeout(p1[1], 1000)
+        let _ = drain_fd_nonblock(p1[1], mut out1)
         let r1 = std.text.from_utf8(out1) ?? ""
         assert r1.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
 
+        hs_shutdown(mut hs)
         JamRuntimeApi.fd_close(p0[1])
         JamRuntimeApi.fd_close(p1[1])
-        hs_shutdown(mut hs)
-        zygote_stop(mut zygote)
-        worker_unlink(pbytes)
+        JamRuntimeApi.fd_close(wpair[1])
     }
 }
 
