@@ -19,7 +19,7 @@ jam serve [<jam.json|worker.jam|worker.ts|worker.js>] [flags]
   - `--max-memory <size>` (default `16mb`; accepts `b`/`kb`/`mb`/`gb`)
   - `--max-cpu <dur>` (default `50ms`; accepts `us`/`ms`/`s`/`m`/`h`)
   - `--max-wall-time <dur>` (default `15s`)
-  - `--idle-timeout <dur>` (default `30s`; `0` disables shutting down idle workers)
+  - `--idle-timeout <dur>` (default `30s`; `0` disables age-based shutdown)
   - `--max-connections <1-65535>` (default `1024`)
 
 ## `jam.json` (JSONC) Configuration
@@ -72,7 +72,9 @@ Incoming requests are routed by normalized `Host` header (case-insensitive, port
 ## Sticky Worker Pooling & Runtime Limits
 
 - **Scale-to-zero & sticky reuse:** Workers start from a clean, pre-warmed template process on first request and stay strictly isolated per tenant. Requests reuse a warm worker up to `max_concurrent_requests` before scaling out to `max_workers_per_tenant`.
-- **Fair eviction at `max_workers`:** When `max_workers` is reached, least-recently-used idle workers from tenants with multiple workers are stopped first. A tenant with live workers never evicts another tenant's sole remaining warm worker; cold tenants may evict the oldest idle worker overall to avoid starvation.
+- **Fair eviction.** When the pool reaches its current capacity, least-recently-used idle workers from tenants with multiple workers are stopped first. A tenant with live workers never evicts another tenant's sole remaining warm worker; cold tenants may evict the oldest idle worker overall to avoid starvation.
+- **Linux memory pressure.** On Linux with cgroup v2, Jam can temporarily keep fewer than `max_workers` processes. When usage reaches 95% of a visible `memory.high` or `memory.max` limit, Jam trims idle workers, starting with duplicates. Active requests continue. A later request to an evicted tenant starts a new worker. Setting `idle_timeout` to zero disables age-based shutdown only.
+- **Recovery.** When all visible limits have more than 20% headroom, Jam gradually allows more workers to start on demand. The configured per-worker `max_memory` stays unchanged. Leave room for startup bursts, kernel memory and other services in the cgroup. Without readable cgroup limits, the pool uses the configured worker counts.
 - **Unified `kqueue`/`epoll` event loop:** Listener sockets, client sockets, and active worker IPC sockets share a single non-blocking event loop with shared 64 KiB read/write buffers (only allocating per-connection buffers on partial reads or writes), a 1-second cached RFC 7231 `Date:` header, and automatic once-per-second cleanup of idle connections, timed-out requests, and idle workers.
 - **Enforced limits:**
 
@@ -81,7 +83,7 @@ Incoming requests are routed by normalized `Host` header (case-insensitive, port
 | CPU or wall-clock timeout | `50ms` CPU / `15s` wall-clock | `408 Request Timeout` (`JamTimeoutError: request execution deadline exceeded`) |
 | Per-request memory limit exceeded | `min(max_memory / 2, 8mb)` | `507 Insufficient Storage` (`JamMemoryLimitError: per-request arena limit exceeded`) |
 | Response body exceeds `max_response` | `4mb` (max `64mb`) | `507 Insufficient Storage` (`JamMemoryLimitError: response body exceeds IPC limit`) |
-| All workers busy at capacity | `max_workers` / `max_workers_per_tenant` | `503 Service Unavailable` |
+| All eligible workers busy at capacity | Current pool capacity or `max_workers_per_tenant` | `503 Service Unavailable` |
 | Worker crash during request | — | `502 Bad Gateway` (next request spawns a fresh worker) |
 | Idle keep-alive client connection | `15s` | Connection closed |
 

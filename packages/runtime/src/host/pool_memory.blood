@@ -1,0 +1,109 @@
+namespace jam_runtime
+
+// The slot table stays fixed. The admission ceiling can move below the live
+// count while in-flight requests finish. No memory reads on request dispatch.
+priv const POOL_SAMPLE_MS: i32 = 50
+priv const POOL_TRIM_BATCH: u32 = 32
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolPressure { Tight, Hold, Room }
+
+priv fn pool_pressure(used: u64, limit: u64) -> PoolPressure {
+    // Subtraction avoids overflow near u64::MAX. Zero is a real limit.
+    if used >= limit - limit / 20 { return .Tight }
+    if used < limit - limit / 5 { return .Room }
+    .Hold
+}
+
+priv fn pool_next_ceiling(maximum: u32, ceiling: u32, live: u32, signal: PoolPressure) -> u32
+    requires maximum > 0 && ceiling > 0 && ceiling <= maximum && live <= maximum
+{
+    match signal {
+        .Tight => {
+            // Let the last batch drain before ratcheting down again. Use the
+            // observed population, not the configured maximum, for sparse pools.
+            if live > ceiling { return ceiling }
+            if live <= 1 { return 1 }
+            live - ((live - 1) / 8 + 1)
+        },
+        .Room => {
+            let step = (maximum - 1) / 16 + 1
+            if maximum - ceiling <= step { maximum } else { ceiling + step }
+        },
+        .Hold => ceiling,
+    }
+}
+
+// cgroup v2 exposes one unified entry even on hybrid v1/v2 hosts. The
+// conventional mount may itself be a delegated (container) cgroup.
+priv fn pool_cgroup_dirs(membership: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let lines = std.text.split(membership, "\n")
+    for line in lines {
+        if !line.starts_with("0::/") { continue }
+        let parts = std.text.split(line, "/")
+        let path = "/sys/fs/cgroup"
+        dirs.push(path.clone())
+        for i in 1..parts.len() {
+            let name = parts[i]
+            if name.is_empty() && parts.len() == 2 { break }
+            if name.is_empty() || name == "." || name == ".." || path.len() + name.len() > 490 {
+                return []
+            }
+            path = "$path/$name"
+            dirs.push(path.clone())
+        }
+        break
+    }
+    move dirs
+}
+
+priv fn pool_memory_paths() -> Vec<str> needs { JamRuntimeApi } {
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    buf.resize_u8(4096, 0)
+    let n = JamRuntimeApi.read_file("/proc/self/cgroup", mut buf)
+    if n <= 0 || n.to_u64() >= buf.len() { return [] }
+    let text = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? { return [] }
+    let dirs = pool_cgroup_dirs(text)
+    let paths: Vec<str> = []
+    for dir in dirs {
+        if pool_read_counter("$dir/memory.current").is_some() { paths.push(dir.clone()) }
+    }
+    move paths
+}
+
+priv fn pool_parse_counter(text: str) -> Option<u64> {
+    let value = text.trim()
+    if value == "max" { return .Some(18446744073709551615u64) }
+    let number = std.num.parse_u64(value) ?? { return .None }
+    .Some(number)
+}
+
+priv fn pool_read_counter(path: str) -> Option<u64> needs { JamRuntimeApi } {
+    let buf: [u8; 32] = [0; 32]
+    let n = JamRuntimeApi.read_file(path, mut buf)
+    if n <= 0 || n.to_u64() >= buf.len() { return .None }
+    let text = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? { return .None }
+    pool_parse_counter(text)
+}
+
+priv fn pool_sample_pressure(paths: [str]) -> PoolPressure needs { JamRuntimeApi } {
+    // Compare each ancestor's usage with its own limits. Parent usage may
+    // include siblings. Missing counters must not look like zero headroom.
+    let result = PoolPressure.Room
+    for dir in paths {
+        let high = pool_read_counter("$dir/memory.high")
+        let hard = pool_read_counter("$dir/memory.max")
+        let h = high ?? 18446744073709551615u64
+        let m = hard ?? 18446744073709551615u64
+        let limit = if h < m { h } else { m }
+        if limit == 18446744073709551615u64 { continue }
+        let used = pool_read_counter("$dir/memory.current") ?? { continue }
+        match pool_pressure(used, limit) {
+            .Tight => return .Tight,
+            .Hold => result = .Hold,
+            .Room => {},
+        }
+    }
+    result
+}
