@@ -186,3 +186,11 @@ Three slots fit all tenants. With two slots each pricing request forces a cold
 start. The client rejects incomplete or unexpected responses. Compare hot
 p50 and p99 (nanoseconds) and total elapsed time for the same work. A jump in
 hot p99 toward cold-start latency indicates that startup is stalling other tenants.
+
+The HTTP host stages one immutable artifact descriptor per configured tenant
+before accepting requests. Include those descriptors in the host's open-file
+budget alongside the listener, launcher, clients, and live worker IPC sockets.
+The launcher accepts one fork request at a time because PID replies are
+untagged. Worker initialization and the limits handshake can overlap other
+forks and HTTP traffic. Requests share the reserved slot up to its concurrency
+limit and stay queued until the limits acknowledgement arrives.

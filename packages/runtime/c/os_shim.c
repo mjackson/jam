@@ -91,18 +91,13 @@ static void set_fd_cloexec(int fd) {
     }
 }
 
-static void set_fd_nonblocking(int fd) {
-    if (fd < 0) {
-        return;
-    }
+static int set_fd_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-void jam_os_fd_set_nonblocking(int32_t fd) {
-    set_fd_nonblocking((int)fd);
+int32_t jam_os_fd_set_nonblocking(int32_t fd) {
+    return (int32_t)set_fd_nonblocking((int)fd);
 }
 
 int32_t jam_os_ev_create(void) {
@@ -544,6 +539,9 @@ int32_t jam_os_send_fd2(
         ssize_t n = sendmsg(sock_fd, &msg, 0);
         if (n < 0 && errno == EINTR) {
             continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return -2;
         }
         return (n == (ssize_t)data_len) ? 0 : -1;
     }

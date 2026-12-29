@@ -364,13 +364,14 @@ priv fn hs_test_single_worker(worker: WorkerHandle, max_requests: u32) -> Option
     let hs = hs_new_common(-1, false, no_z, cfg, router, empty_arts, max_requests) ?? {
         return .None
     }
-    JamRuntimeApi.fd_set_nonblocking(worker.ipc_fd)
+    assert JamRuntimeApi.fd_set_nonblocking(worker.ipc_fd) == 0
     hs.workers[0] = HostWorkerSlot {
-        active: true,
+        phase: .Ready,
         gen: 1u32,
         tenant_idx: 0u32,
         handle: worker,
         ev_mask: 0u32,
+        limits_tx: iq_new(),
         ipc_rx: iq_with_capacity(8192),
         ipc_tx: iq_with_capacity(8192),
         next_stream_id: 1u32,
@@ -421,8 +422,8 @@ test "multiplexed http host proxy serves fast client before slow async client co
         let pair_fast: [i32; 2] = [-1, -1]
         assert JamRuntimeApi.socketpair(mut pair_slow) == 0
         assert JamRuntimeApi.socketpair(mut pair_fast) == 0
-        JamRuntimeApi.fd_set_nonblocking(pair_slow[1])
-        JamRuntimeApi.fd_set_nonblocking(pair_fast[1])
+        assert JamRuntimeApi.fd_set_nonblocking(pair_slow[1]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(pair_fast[1]) == 0
 
         let hs = hs_test_single_worker(worker, 2) ?? { assert false; return }
         let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
@@ -504,7 +505,7 @@ test "multiplexed http host streams request body exceeding worker recv window vi
 
         let pair: [i32; 2] = [-1, -1]
         assert JamRuntimeApi.socketpair(mut pair) == 0
-        JamRuntimeApi.fd_set_nonblocking(pair[1])
+        assert JamRuntimeApi.fd_set_nonblocking(pair[1]) == 0
 
         let hs = hs_test_single_worker(worker, 1) ?? { assert false; return }
         let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
@@ -553,7 +554,7 @@ priv fn hs_test_roundtrip(
 ) -> str needs { JamRuntimeApi } {
     let p: [i32; 2] = [-1, -1]
     assert JamRuntimeApi.socketpair(mut p) == 0
-    JamRuntimeApi.fd_set_nonblocking(p[1])
+    assert JamRuntimeApi.fd_set_nonblocking(p[1]) == 0
     assert hs_alloc_client(mut hs, p[0], JamRuntimeApi.now_ns())
     let rb: [u8] = raw_req
     assert ipc_write_all_until(p[1], rb, JamRuntimeApi.now_ns() + 2000000000u64) == 0
@@ -681,5 +682,190 @@ test "multi-tenant host pool routes by Host and path_prefix, enforces limits, re
 
         hs_shutdown(mut hs)
         zygote_stop(mut zygote)
+    }
+}
+
+test "warm HTTP completes while the launcher or limits acknowledgement is stalled" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        // Hold the control socket ourselves. No sleep or race against a real fork.
+        let ctl: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut ctl) == 0
+        let fake = ZygoteHandle { ctrl_fd: ctl[0], pid: -1 }
+        let (config, _) = parse_jam_config(
+            "{\"max_workers\":2,\"workers\":{\"warm\":{\"main\":\"a.jam\",\"default\":true},\"cold\":{\"main\":\"b.jam\",\"routes\":[{\"host\":\"b.test\"}]}}}", ".",
+        )
+        let cfg = config ?? { assert false; return }
+        let (routes, _) = router_compile(cfg.workers)
+        let router = routes ?? { assert false; return }
+        let out = get_unique_temp_path("warm_during_spawn", "jam")
+        let src = "export default { async fetch(req: Request): Promise<Response> { return new Response(\"tenant-a:\" + req.url); } };"
+        let _ = try { compile_worker_source("/warm.ts", src, out)? } catch {
+            BuildError { .. } => { assert false; return },
+        }
+        let art = read_and_verify_artifact_bytes(out) ?? { assert false; return }
+        worker_unlink(out)
+        let real = zygote_start()
+        let warm = spawn_verified_worker_from_bytes(real, art, 67108864)
+        assert !warm.is_null()
+        assert JamRuntimeApi.fd_set_nonblocking(warm.ipc_fd) == 0
+        let arts: Vec<Vec<u8>> = [art.clone(), move art]
+        let hs = hs_new_common(-1, true, fake, cfg, router, arts, 0) ?? { assert false; return }
+        let now = JamRuntimeApi.now_ns()
+        pool_sm_commit_spawn(mut hs.pool, 0, 0, now)
+        pool_sm_release(mut hs.pool, 0, now)
+        hs.workers[0].phase = .Ready
+        hs.workers[0].handle = warm
+        hs_sync_worker_ev(mut hs, 0)
+        let tokens: [u64; 64] = [0; 64]
+        let events: [u32; 64] = [0; 64]
+        let hot = "GET /ok HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"
+        let cold = "GET /cold HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n"
+        let c1: [i32; 2] = [-1, -1]
+        let c2: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut c1) == 0
+        assert JamRuntimeApi.socketpair(mut c2) == 0
+        assert hs_alloc_client(mut hs, c1[0], now)
+        assert hs_alloc_client(mut hs, c2[0], now)
+        assert JamRuntimeApi.fd_write_some(c1[1], cold) == cold.len().to_i32()
+        assert JamRuntimeApi.fd_write_some(c2[1], cold) == cold.len().to_i32()
+        for _ in 0..10 {
+            assert hs_step(mut hs, mut tokens, mut events, 10)
+            if hs.pool.slots[1].in_flight == 2 { break }
+        }
+        assert hs.pool.slots[1].in_flight == 2
+        assert hs.fork_token != 0 && hs.launch_queue.is_empty()
+        let peer: [i32; 1] = [-1]
+        let image: [i32; 1] = [-1]
+        let limit: [u64; 1] = [0]
+        assert wait_readable_timeout(ctl[1], 100) == 1
+        assert JamRuntimeApi.zygote_recv_spawn_req(ctl[1], mut peer, mut image, mut limit) == 0
+        JamRuntimeApi.fd_close(image[0])
+        assert JamRuntimeApi.fd_write_some(ctl[1], [255,255]) == 2
+        assert hs_test_roundtrip(mut hs, mut tokens, mut events, hot).ends_with("tenant-a:/ok")
+        assert hs.pid_bytes.len() == 2 && hs.workers[1].phase == .Launching
+        assert wait_readable_timeout(peer[0], 0) == 0
+
+        // Complete the PID and withhold PONG. Only SET_LIMITS can cross.
+        assert JamRuntimeApi.fd_write_some(ctl[1], [255,127]) == 2
+        assert hs_test_roundtrip(mut hs, mut tokens, mut events, hot).ends_with("tenant-a:/ok")
+        assert hs.workers[1].phase == .SettingLimits
+        hs.workers[1].handle.pid = -1
+        let (rc, frame) = ipc_read_exact_until(peer[0], 32, JamRuntimeApi.now_ns() + 1000000000)
+        assert rc == 0 && ipc_u16(frame, 4) == OP_SET_LIMITS
+        assert wait_readable_timeout(peer[0], 0) == 0
+        hs_close_client(mut hs, 0, JamRuntimeApi.now_ns())
+        assert hs.pool.slots[1].in_flight == 1
+        hs_coarse_sweep(mut hs, hs.workers[1].startup_deadline_ns)
+        assert hs.pool.total_live == 1 && pool_sm_invariants_hold(hs.pool)
+        let (err, response) = ipc_read_exact_until(c2[1], 12, JamRuntimeApi.now_ns() + 1000000000)
+        assert err == 0 && (std.text.from_utf8(response) ?? "") == "HTTP/1.1 502"
+        JamRuntimeApi.fd_close(peer[0])
+        JamRuntimeApi.fd_close(c1[1])
+        JamRuntimeApi.fd_close(c2[1])
+        hs_shutdown(mut hs)
+        JamRuntimeApi.fd_close(ctl[0])
+        JamRuntimeApi.fd_close(ctl[1])
+        zygote_stop(mut real)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum StartupAction { Reserve, Pid, ForkFailed, Ack, InvalidAck, Stop }
+@derive(Copy, Eq, Hash, Show)
+priv enum StartupPred { Pending, Settled }
+@derive(Copy, Eq, Hash, Show)
+priv enum StartupLaw { Timeout }
+@derive(Copy)
+priv struct StartupModel {}
+
+impl verify.Named<StartupAction> for StartupModel {
+    fn action_name(_m: StartupModel, a: StartupAction) -> str {
+        match a {
+            .Reserve => "reserve", .Pid => "pid", .ForkFailed => "failed",
+            .Ack => "ack", .InvalidAck => "bad_ack", .Stop => "stop",
+        }
+    }
+}
+
+impl verify.Model<WorkerPhase, StartupAction> for StartupModel {
+    fn init(_m: StartupModel, mut states: Vec<WorkerPhase>) { states.push(.Vacant) }
+    fn actions(_m: StartupModel, s: WorkerPhase, mut out: Vec<StartupAction>) {
+        if s != .Vacant { out.push(.Stop) }
+        match s {
+            .Vacant => out.push(.Reserve),
+            .Launching => { out.push(.Pid); out.push(.ForkFailed) },
+            .SettingLimits => { out.push(.Ack); out.push(.InvalidAck) },
+            .Ready => {},
+        }
+    }
+    fn step(_m: StartupModel, _s: WorkerPhase, a: StartupAction) -> Option<WorkerPhase> {
+        match a {
+            .Reserve => .Some(.Launching),
+            .Pid => .Some(.SettingLimits),
+            .Ack => .Some(.Ready),
+            .Stop | .ForkFailed | .InvalidAck => .Some(.Vacant),
+        }
+    }
+    fn check(_m: StartupModel, _s: WorkerPhase, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Temporal<WorkerPhase, StartupAction, StartupPred, StartupLaw> for StartupModel {
+    fn holds(_m: StartupModel, p: StartupPred, s: WorkerPhase) -> bool {
+        let pending = s == .Launching || s == .SettingLimits
+        if p == .Pending { pending } else { !pending }
+    }
+    fn law(_m: StartupModel, a: StartupAction) -> Option<StartupLaw> {
+        if a == .Stop { .Some(.Timeout) } else { .None }
+    }
+    fn law_bit(_m: StartupModel, _law: StartupLaw) -> u8 { 0 }
+    fn properties(_m: StartupModel, mut props: Vec<verify.Property<StartupPred>>, mut fair: Vec<verify.Fairness<StartupLaw>>) {
+        props.push(.LeadsTo { trigger: .Pending, response: .Settled })
+        fair.push(.Weak { law: .Timeout })
+    }
+}
+
+@derive(Copy)
+priv struct StartupSut { phase: WorkerPhase, skip_limits: bool }
+
+impl verify.Sut<WorkerPhase, StartupAction> for StartupSut {
+    fn reset(mut sut: StartupSut) { sut.phase = .Vacant }
+    fn apply(mut sut: StartupSut, a: StartupAction) fails { verify.Refused } {
+        sut.phase = match a {
+            .Reserve => .Launching,
+            .Stop => .Vacant,
+            .Pid | .ForkFailed => {
+                if sut.phase != .Launching { fail verify.Refused {} }
+                if sut.skip_limits { .Ready } else { worker_after_pid(sut.phase, if a == .Pid { 42 } else { -1 }) }
+            },
+            .Ack | .InvalidAck => {
+                if sut.phase != .SettingLimits { fail verify.Refused {} }
+                worker_after_limits(sut.phase, 0, IpcHeader {
+                    stream_id: 0, opcode: if a == .Ack { OP_PONG } else { OP_RES_HEAD }, flags: 0, length: 0,
+                })
+            },
+        }
+    }
+    fn observe(sut: StartupSut) -> WorkerPhase { sut.phase }
+}
+
+test "worker startup requires a valid limits reply before releasing requests" {
+    let sp = verify.spec<StartupModel, WorkerPhase, StartupAction>(StartupModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "worker-startup", deadlock: true })
+    assert g.states_len() == 4
+    sp.liveness(g, verify.LivenessOptions { name: "startup-settles" })
+    let sut = StartupSut { phase: .Vacant, skip_limits: false }
+    sp.conform(g, mut sut, verify.ConformOptions { name: "worker-startup" })
+    let mutant = StartupSut { phase: .Vacant, skip_limits: true }
+    let bad = sp.try_conform(g, mut mutant, verify.ConformOptions { name: "skip-limits" })
+    verify.breaks("skip-limits", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+
+    verify.property(verify.TrialOptions { seed: 85, trials: 200, name: "invalid-ack" }) { mut t =>
+        let hdr = IpcHeader {
+            stream_id: t.uint_span(0, 1).to_u32(), opcode: OP_PONG,
+            flags: t.uint_span(0, 1).to_u16(), length: t.uint_span(0, 1).to_u32(),
+        }
+        let pending = t.uint_span(0, 1)
+        let ready = worker_after_limits(.SettingLimits, pending, hdr) == .Ready
+        ready == (hdr.stream_id == 0 && hdr.length == 0 && hdr.flags == 0 && pending == 0)
     }
 }
