@@ -1,0 +1,1 @@
+Added automatic worker pool sizing on Linux with cgroup v2. As memory usage approaches the group’s limit, `jam serve` retires idle workers to keep active requests moving. It gradually restores capacity as memory becomes available.

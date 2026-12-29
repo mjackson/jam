@@ -8,6 +8,8 @@ priv enum PoolAction {
     Release { slot: u32 },
     Crash { slot: u32 },
     SweepIdle,
+    Pressure,
+    Recover,
 }
 
 @derive(Copy)
@@ -54,6 +56,16 @@ priv fn pool_apply_action(sm: WorkerPoolSm, a: PoolAction, tick: u64, allow_bad_
             pool_sm_remove(mut next, slot)
             (move next, true)
         },
+        .Pressure | .Recover => {
+            let signal = if a == .Pressure { PoolPressure.Tight } else { PoolPressure.Room }
+            next.admission_ceiling = pool_next_ceiling(next.max_workers, next.admission_ceiling, next.total_live, signal)
+            if next.total_live > next.admission_ceiling {
+                if pool_idle_victim(next, true) is .Some(slot) {
+                    pool_sm_remove(mut next, slot)
+                }
+            }
+            (move next, true)
+        },
         .SweepIdle => {
             let idle = pool_sm_collect_idle(next, tick + 20)
             for i in 0..idle.len() {
@@ -70,6 +82,8 @@ impl verify.Named<PoolAction> for PoolModel {
             .Acquire { tenant } => "Acquire($tenant)",
             .Release { slot } => "Release($slot)",
             .Crash { slot } => "Crash($slot)",
+            .Pressure => "Pressure",
+            .Recover => "Recover",
             .SweepIdle => "SweepIdle",
         }
     }
@@ -87,12 +101,15 @@ impl verify.Model<WorkerPoolSm, PoolAction> for PoolModel {
         out.push(.Release { slot: 1 })
         out.push(.Crash { slot: 0 })
         out.push(.Crash { slot: 1 })
+        out.push(.Pressure)
+        out.push(.Recover)
         out.push(.SweepIdle)
     }
 
     fn step(m: PoolModel, s: WorkerPoolSm, a: PoolAction) -> Option<WorkerPoolSm> {
         let (next, ok) = pool_apply_action(s, a, 100, m.allow_bad_evict)
-        if ok && next != s {
+        // Sampling can legitimately leave the ceiling unchanged.
+        if ok {
             return .Some(move next)
         }
         .None
@@ -102,6 +119,26 @@ impl verify.Model<WorkerPoolSm, PoolAction> for PoolModel {
         if !pool_sm_invariants_hold(s) {
             broken.push(verify.FailureId.invariant("pool_sm_invariants", .Custom("worker pool violated safety invariant")))
         }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolPred { Constrained, FullCapacity }
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolLaw { Headroom }
+
+impl verify.Temporal<WorkerPoolSm, PoolAction, PoolPred, PoolLaw> for PoolModel {
+    fn holds(_m: PoolModel, p: PoolPred, sm: WorkerPoolSm) -> bool {
+        let full = sm.admission_ceiling == sm.max_workers
+        if p == .Constrained { !full } else { full }
+    }
+    fn law(_m: PoolModel, a: PoolAction) -> Option<PoolLaw> {
+        if a == .Recover { .Some(.Headroom) } else { .None }
+    }
+    fn law_bit(_m: PoolModel, _law: PoolLaw) -> u8 { 0 }
+    fn properties(_m: PoolModel, mut props: Vec<verify.Property<PoolPred>>, mut fair: Vec<verify.Fairness<PoolLaw>>) {
+        props.push(.LeadsTo { trigger: .Constrained, response: .FullCapacity })
+        fair.push(.Weak { law: .Headroom })
     }
 }
 
@@ -128,6 +165,7 @@ test "pool state machine satisfies invariants, conformance, and catches singleto
     let sp = verify.spec<PoolModel, WorkerPoolSm, PoolAction>(PoolModel { allow_bad_evict: false })
     let g = sp.explore(verify.ExploreOptions { name: "worker-pool-sm" })
     assert(g.states_len() > 5)
+    sp.liveness(g, verify.LivenessOptions { name: "pool-recovers-headroom" })
 
     let sut = PoolSut { sm: mk_pool_model_init(), allow_bad_evict: false }
     sp.conform(g, mut sut, verify.ConformOptions { name: "worker-pool-conform" })
@@ -206,12 +244,16 @@ test "pool property test maintains invariants under randomized bursts, idle swee
         let steps = t.uint_span(10, 40)
         for _ in 0..steps {
             now += t.uint_span(0, 20)
-            let op = t.uint_span(0, 4)
+            let op = t.uint_span(0, 6)
             if op == 0 || op == 1 {
                 let tid = t.uint_span(0, n_tenants.to_u64() - 1).to_u32()
                 match pool_sm_plan_acquire(sm, tid) {
                     .Reuse { slot } => pool_sm_commit_reuse(mut sm, slot, now),
-                    .Spawn { slot, .. } => pool_sm_commit_spawn(mut sm, slot, tid, now),
+                    .Spawn { slot, evict_slot } => {
+                        if evict_slot < 0 && sm.total_live >= sm.admission_ceiling { return false }
+                        if sm.slots[slot.to_u64()].in_flight > 0 { return false }
+                        pool_sm_commit_spawn(mut sm, slot, tid, now)
+                    },
                     .RejectBusy => {},
                 }
             } else if op == 2 {
@@ -220,6 +262,15 @@ test "pool property test maintains invariants under randomized bursts, idle swee
             } else if op == 3 {
                 let slot = t.uint_span(0, 5).to_u32()
                 pool_sm_remove(mut sm, slot)
+            } else if op >= 5 {
+                let signal = if op == 5 { PoolPressure.Tight } else { PoolPressure.Room }
+                sm.admission_ceiling = pool_next_ceiling(sm.max_workers, sm.admission_ceiling, sm.total_live, signal)
+                if sm.total_live > sm.admission_ceiling {
+                    if pool_idle_victim(sm, true) is .Some(slot) {
+                        if sm.slots[slot.to_u64()].in_flight > 0 { return false }
+                        pool_sm_remove(mut sm, slot)
+                    }
+                }
             } else {
                 let idle = pool_sm_collect_idle(sm, now)
                 for j in 0..idle.len() { pool_sm_remove(mut sm, idle[j]) }
@@ -230,4 +281,17 @@ test "pool property test maintains invariants under randomized bursts, idle swee
         }
         true
     }
+}
+
+test "reduced capacity permits warm reuse and fair swaps without filling spare physical slots" {
+    let sm = mk_pool_model_init()
+    sm.admission_ceiling = 1
+    pool_sm_commit_spawn(mut sm, 0, 0, 100)
+    assert pool_sm_plan_acquire(sm, 1) == .RejectBusy
+    assert pool_idle_victim(sm, true).is_none()
+    pool_sm_release(mut sm, 0, 101)
+    assert pool_sm_plan_acquire(sm, 0) == .Reuse { slot: 0 }
+    assert pool_sm_plan_acquire(sm, 1) == .Spawn { slot: 0, evict_slot: 0 }
+    sm.admission_ceiling = 2
+    assert pool_sm_plan_acquire(sm, 1) == .Spawn { slot: 1, evict_slot: -1 }
 }
