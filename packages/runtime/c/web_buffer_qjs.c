@@ -1578,6 +1578,7 @@ static JSValue buf_read_var(JSContext *ctx, JSValueConst this_val, int argc, JSV
     if (jam_web_extract_buf(ctx, this_val, 1, &p, &len) == -3) return throw_buf_invalid_arg_buf(ctx, "this", this_val);
     int64_t bl = 0;
     if (!check_int_range(ctx, argc >= 2 ? argv[1] : JS_UNDEFINED, "byteLength", 1, 6, &bl)) return JS_EXCEPTION;
+    if (bl < 1 || bl > 6) return JS_EXCEPTION;
     if (argc < 1 || !JS_IsNumber(argv[0])) {
         return jam_node_throw_invalid_arg_type(ctx, "offset", "of type number", argc >= 1 ? argv[0] : JS_UNDEFINED);
     }
