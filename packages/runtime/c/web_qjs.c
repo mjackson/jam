@@ -42,6 +42,21 @@ static const char *const kGlobalNames[GID_COUNT] = {
     "queueMicrotask",
     "reportError",
     "console",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBRequest",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "TextEncoderStream",
+    "TextDecoderStream",
 };
 
 #define FOR_EACH_WC_VAL(wc, FN, ...) \
@@ -116,6 +131,10 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->util_types_obj); \
         FN(__VA_ARGS__, (wc)->null_proto_ctor_map); \
         FN(__VA_ARGS__, (wc)->node_test_state); \
+        FN(__VA_ARGS__, (wc)->async_iter_proto); \
+        FN(__VA_ARGS__, (wc)->blqs_size_fn); \
+        FN(__VA_ARGS__, (wc)->cqs_size_fn); \
+        FN(__VA_ARGS__, (wc)->rs_values_fn); \
     } while (0)
 
 #define WC_MARK_ONE(rt, mf, v) JS_MarkValue((rt), (v), (mf))
@@ -283,6 +302,12 @@ int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls) {
         return -1;
     }
     if (jam_web_crypto_init_runtime(rt, out_cls) != 0) {
+        return -1;
+    }
+    if (jam_web_streams_init_runtime(rt, out_cls) != 0) {
+        return -1;
+    }
+    if (jam_web_encoding_streams_init_runtime(rt, out_cls) != 0) {
         return -1;
     }
     return 0;
@@ -1101,12 +1126,15 @@ static bool ascii_lower_eq(const char *a, size_t alen, const char *target_lower)
 }
 
 static JSValue resp_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
-    JSValue body = (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0]))
-        ? JS_ToString(ctx, argv[0]) : JS_NewString(ctx, "");
+    bool is_rs_body = argc >= 1 && jam_web_is_readable_stream(ctx, argv[0]) != 0;
+    JSValue body = is_rs_body
+        ? JS_DupValue(ctx, argv[0])
+        : ((argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0]))
+            ? JS_ToString(ctx, argv[0]) : JS_NewString(ctx, ""));
     if (JS_IsException(body)) return JS_EXCEPTION;
 
     double status = 200.0;
-    JSValue ct = JS_NewString(ctx, "application/json; charset=utf-8");
+    JSValue ct = JS_NewString(ctx, is_rs_body ? "application/octet-stream" : "application/json; charset=utf-8");
     if (JS_IsException(ct)) { JS_FreeValue(ctx, body); return JS_EXCEPTION; }
 
     if (argc >= 2) {
@@ -1256,9 +1284,24 @@ static JSValue build_global(JSContext *ctx, JamWebCtx *wc, int gid) {
     case GID_SET_INTERVAL:      return JS_NewCFunction(ctx, jam_web_fn_set_interval, "setInterval", 1);
     case GID_CLEAR_INTERVAL:    return JS_NewCFunction(ctx, jam_web_fn_clear_interval, "clearInterval", 0);
     case GID_QUEUE_MICROTASK:   return JS_NewCFunction(ctx, jam_web_fn_queue_microtask, "queueMicrotask", 1);
-    case GID_REPORT_ERROR:      return JS_NewCFunction(ctx, jam_web_fn_report_error, "reportError", 1);
-    case GID_CONSOLE:           return jam_web_build_console(ctx, wc);
-    default:                    return JS_ThrowInternalError(ctx, "invalid web global");
+    case GID_REPORT_ERROR:            return JS_NewCFunction(ctx, jam_web_fn_report_error, "reportError", 1);
+    case GID_CONSOLE:                 return jam_web_build_console(ctx, wc);
+    case GID_READABLE_STREAM:         return jam_web_build_readable_stream(ctx, wc);
+    case GID_RS_DEFAULT_READER:       return jam_web_build_rs_default_reader(ctx, wc);
+    case GID_RS_BYOB_READER:          return jam_web_build_rs_byob_reader(ctx, wc);
+    case GID_RS_DEFAULT_CONTROLLER:   return jam_web_build_rs_default_controller(ctx, wc);
+    case GID_RS_BYTE_CONTROLLER:      return jam_web_build_rs_byte_controller(ctx, wc);
+    case GID_RS_BYOB_REQUEST:         return jam_web_build_rs_byob_request(ctx, wc);
+    case GID_WRITABLE_STREAM:         return jam_web_build_writable_stream(ctx, wc);
+    case GID_WS_DEFAULT_WRITER:       return jam_web_build_ws_default_writer(ctx, wc);
+    case GID_WS_DEFAULT_CONTROLLER:   return jam_web_build_ws_default_controller(ctx, wc);
+    case GID_TRANSFORM_STREAM:        return jam_web_build_transform_stream(ctx, wc);
+    case GID_TS_DEFAULT_CONTROLLER:   return jam_web_build_ts_default_controller(ctx, wc);
+    case GID_BYTE_LENGTH_QS:          return jam_web_build_byte_length_qs(ctx, wc);
+    case GID_COUNT_QS:                return jam_web_build_count_qs(ctx, wc);
+    case GID_TEXT_ENCODER_STREAM:     return jam_web_build_text_encoder_stream(ctx, wc);
+    case GID_TEXT_DECODER_STREAM:     return jam_web_build_text_decoder_stream(ctx, wc);
+    default:                          return JS_ThrowInternalError(ctx, "invalid web global");
     }
 }
 
@@ -1393,6 +1436,10 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->util_types_obj = JS_UNDEFINED;
     wc->null_proto_ctor_map = JS_UNDEFINED;
     wc->node_test_state = JS_UNDEFINED;
+    wc->async_iter_proto = JS_UNDEFINED;
+    wc->blqs_size_fn = JS_UNDEFINED;
+    wc->cqs_size_fn = JS_UNDEFINED;
+    wc->rs_values_fn = JS_UNDEFINED;
     wc->ee_default_max_listeners = 10u;
     wc->inspect_active_depth = 0u;
     wc->inspect_max_bytes = 50u;
@@ -1747,6 +1794,13 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     };
     for (int i = 0; i < 8; i++) {
         wc->err_ctors[i] = JS_GetPropertyStr(ctx, g, kErrNames[i]);
+    }
+
+    {
+        const char *ag_src = "Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})()))";
+        JSValue aip = JS_Eval(ctx, ag_src, strlen(ag_src), "<init>", JS_EVAL_TYPE_GLOBAL);
+        if (!JS_IsException(aip)) wc->async_iter_proto = aip;
+        else { JS_FreeValue(ctx, JS_GetException(ctx)); wc->async_iter_proto = JS_UNDEFINED; }
     }
 
     /* Neutralize QuickJS-NG CallSite.prototype.getFunction() (matches V8 strict-mode policy). */

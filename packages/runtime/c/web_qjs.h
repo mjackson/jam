@@ -28,6 +28,24 @@ typedef struct JamWebClasses {
     JSClassID crypto;
     JSClassID subtle_crypto;
     JSClassID crypto_key;
+    JSClassID readable_stream;
+    JSClassID rs_default_reader;
+    JSClassID rs_byob_reader;
+    JSClassID rs_default_controller;
+    JSClassID rs_byte_controller;
+    JSClassID rs_byob_request;
+    JSClassID rs_async_iter;
+    JSClassID rs_tee_state;
+    JSClassID rs_pipe_state;
+    JSClassID writable_stream;
+    JSClassID ws_default_writer;
+    JSClassID ws_default_controller;
+    JSClassID transform_stream;
+    JSClassID ts_default_controller;
+    JSClassID byte_length_qs;
+    JSClassID count_qs;
+    JSClassID text_encoder_stream;
+    JSClassID text_decoder_stream;
 } JamWebClasses;
 
 int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls);
@@ -198,6 +216,21 @@ int32_t jam_web_util_strip_vt(
     const uint8_t *input, size_t input_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
+
+/* Direct Blood `@c_fn` entrypoints for WHATWG Streams & TextEncoderStream. */
+int32_t jam_web_text_encoder_stream_transform(
+    uint16_t *pending_high, size_t pending_high_cap,
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint32_t flush,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_stream_validate_hwm(double hwm);
+int32_t jam_web_stream_validate_chunk_size(double size);
+
+/* ReadableStream bridge exported to `qjs_adapter.c` & `web_qjs.c`. */
+int jam_web_is_readable_stream(JSContext *ctx, JSValueConst val);
+JSValue jam_web_rs_make_pull_fn(JSContext *ctx, JSValueConst rs_val);
+void jam_web_rs_bridge_release(JSContext *ctx, JSValueConst rs_val);
 
 #ifdef __cplusplus
 }

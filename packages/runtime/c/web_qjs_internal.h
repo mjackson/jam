@@ -81,6 +81,21 @@ enum {
     GID_QUEUE_MICROTASK,
     GID_REPORT_ERROR,
     GID_CONSOLE,
+    GID_READABLE_STREAM,
+    GID_RS_DEFAULT_READER,
+    GID_RS_BYOB_READER,
+    GID_RS_DEFAULT_CONTROLLER,
+    GID_RS_BYTE_CONTROLLER,
+    GID_RS_BYOB_REQUEST,
+    GID_WRITABLE_STREAM,
+    GID_WS_DEFAULT_WRITER,
+    GID_WS_DEFAULT_CONTROLLER,
+    GID_TRANSFORM_STREAM,
+    GID_TS_DEFAULT_CONTROLLER,
+    GID_BYTE_LENGTH_QS,
+    GID_COUNT_QS,
+    GID_TEXT_ENCODER_STREAM,
+    GID_TEXT_DECODER_STREAM,
     GID_COUNT
 };
 
@@ -196,6 +211,10 @@ typedef struct JamWebCtx {
     JSValue util_types_obj;
     JSValue null_proto_ctor_map;
     JSValue node_test_state;
+    JSValue async_iter_proto;
+    JSValue blqs_size_fn;
+    JSValue cqs_size_fn;
+    JSValue rs_values_fn;
     uint32_t ee_default_max_listeners;
     uint32_t inspect_active_depth;
     uint32_t inspect_max_bytes;
@@ -282,8 +301,35 @@ JSValue jam_web_fn_structured_clone(JSContext *ctx, JSValueConst this_val, int a
 /* Builders implemented in web_encoding_qjs.c. */
 JSValue jam_web_fn_btoa(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JSValue jam_web_fn_atob(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+int jam_web_encoding_streams_init_runtime(JSRuntime *rt, JamWebClasses *cls);
 JSValue jam_web_build_text_encoder(JSContext *ctx, JamWebCtx *wc);
 JSValue jam_web_build_text_decoder(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_text_encoder_stream(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_text_decoder_stream(JSContext *ctx, JamWebCtx *wc);
+
+/* Builders implemented in web_streams_qjs.c. */
+int jam_web_streams_init_runtime(JSRuntime *rt, JamWebClasses *cls);
+JSValue jam_web_build_readable_stream(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_rs_default_reader(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_rs_byob_reader(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_rs_default_controller(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_rs_byte_controller(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_rs_byob_request(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_writable_stream(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_ws_default_writer(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_ws_default_controller(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_transform_stream(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_ts_default_controller(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_byte_length_qs(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_build_count_qs(JSContext *ctx, JamWebCtx *wc);
+JSValue jam_web_ts_create_pair(
+    JSContext *ctx,
+    JSValueConst transform_fn,
+    JSValueConst flush_fn,
+    JSValueConst cancel_fn,
+    double writable_hwm,
+    double readable_hwm
+);
 
 /* Builders implemented in web_url_qjs.c. */
 JSValue jam_web_build_url_search_params(JSContext *ctx, JamWebCtx *wc);
@@ -337,6 +383,11 @@ bool jam_web_is_abort_signal(JSContext *ctx, JSValueConst v);
 bool jam_web_abort_signal_is_aborted(JSContext *ctx, JSValueConst v);
 bool jam_web_abort_signal_add_listener_step(JSContext *ctx, JSValueConst sig, JSValueConst target, uint64_t listener_id);
 void jam_web_abort_signal_timeout_fire(JSContext *ctx, JSValueConst sig_val);
+JSValue jam_web_abort_signal_new_internal(JSContext *ctx);
+void jam_web_abort_signal_abort_internal(JSContext *ctx, JSValueConst sig, JSValueConst reason);
+JSValue jam_web_abort_signal_reason(JSContext *ctx, JSValueConst sig);
+uint64_t jam_web_abort_signal_add_cb(JSContext *ctx, JSValueConst sig, JSValueConst fn);
+void jam_web_abort_signal_remove_cb(JSContext *ctx, JSValueConst sig, uint64_t id);
 
 /* Timers, microtasks, Performance, Date.now & Math.random implemented in web_timers_qjs.c. */
 int jam_web_perf_init_runtime(JSRuntime *rt, JamWebClasses *cls);

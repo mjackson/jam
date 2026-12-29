@@ -19,20 +19,20 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | **URL** | [`URL`](https://developer.mozilla.org/en-US/docs/Web/API/URL) | 🟡 Partial | WHATWG parser, setters, `URL.canParse()`, `URL.parse()`, `toJSON()`; full UTS #46 IDNA table not yet supported ([details](#url)). |
 | | [`URLSearchParams`](https://developer.mozilla.org/en-US/docs/Web/API/URLSearchParams) | ✅ Supported | Parsing, mutation, lookup, `size`, iteration, `sort()`, and serialization. |
 | **Encoding** | [`TextEncoder`](https://developer.mozilla.org/en-US/docs/Web/API/TextEncoder) | ✅ Supported | UTF-8 `encode()` and `encodeInto()`. |
-| | [`TextDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder) | 🟡 Partial | UTF-8, UTF-16LE/BE, Windows-1252, and replacement labels with `fatal`, `ignoreBOM`, and streaming `decode()` ([details](#textdecoder)). |
-| | [`TextEncoderStream`](https://developer.mozilla.org/en-US/docs/Web/API/TextEncoderStream) / [`TextDecoderStream`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream) | ❌ Not supported | Requires WHATWG Streams (planned). |
+| | [`TextDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder) | 🟡 Partial | UTF-8, UTF-16LE/BE, Windows-1252, and replacement labels with `fatal`, `ignoreBOM`, and streaming `decode()` ([details](#textdecoder--textdecoderstream)). |
+| | [`TextEncoderStream`](https://developer.mozilla.org/en-US/docs/Web/API/TextEncoderStream) / [`TextDecoderStream`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream) | 🟡 Partial | Streaming UTF-8 encoding and UTF-8 / UTF-16LE/BE / Windows-1252 / replacement decoding ([details](#textdecoder--textdecoderstream)). |
 | **Base64** | [`atob()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/atob) / [`btoa()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/btoa) | ✅ Supported | Base64 decoding and encoding. |
 | **Errors** | [`DOMException`](https://developer.mozilla.org/en-US/docs/Web/API/DOMException) / [`QuotaExceededError`](https://developer.mozilla.org/en-US/docs/Web/API/QuotaExceededError) | ✅ Supported | Standard error names, legacy numeric codes, and quota error subclass. |
 | **Timers & Scheduling** | [`setTimeout()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout) / [`clearTimeout()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearTimeout) | ✅ Supported | HTML timer semantics (string handlers, forwarded args, `this === globalThis`, nested >5 4 ms clamping), request-scoped and bounded by worker CPU/wall limits. |
 | | [`setInterval()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/setInterval) / [`clearInterval()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/clearInterval) | ✅ Supported | Rescheduling interval timers with HTML clamping and safe in-callback cancellation. |
 | | [`queueMicrotask()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/queueMicrotask) | ✅ Supported | Enqueues microtasks on the ECMAScript job queue and reports thrown exceptions via `error` events. |
-| **Fetch & HTTP** | [`Response`](https://developer.mozilla.org/en-US/docs/Web/API/Response) | 🟡 Partial | Minimal string-body, status, and `content-type` implementation ([details](#response)). |
+| **Fetch & HTTP** | [`Response`](https://developer.mozilla.org/en-US/docs/Web/API/Response) | 🟡 Partial | String or `ReadableStream` body, status, and `content-type` implementation ([details](#response)). |
 | | [`FormData`](https://developer.mozilla.org/en-US/docs/Web/API/FormData) | 🟡 Partial | Minimal string-entry key/value store and iteration ([details](#formdata)). |
 | | [`fetch()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch) | ❌ Not supported | Outbound `fetch()` planned. |
 | | [`Request`](https://developer.mozilla.org/en-US/docs/Web/API/Request) | ❌ Not supported | Handler `req` is currently a plain object (`method`, `url`, `body`); full `Request` class planned. |
 | | [`Headers`](https://developer.mozilla.org/en-US/docs/Web/API/Headers) | ❌ Not supported | Planned. |
 | | [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) / [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File) | ❌ Not supported | Planned. |
-| **Streams & Compression** | [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) / [`WritableStream`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream) / [`TransformStream`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) | ❌ Not supported | Planned. |
+| **Streams & Compression** | [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) / [`WritableStream`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream) / [`TransformStream`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) | 🟡 Partial | Default and BYOB readers, controllers, `tee()`, `pipeTo()`, `pipeThrough()`, `values()`/`[Symbol.asyncIterator]`, `ReadableStream.from()`, `ByteLengthQueuingStrategy`, and `CountQueuingStrategy` ([details](#streams)). |
 | | [`CompressionStream`](https://developer.mozilla.org/en-US/docs/Web/API/CompressionStream) / [`DecompressionStream`](https://developer.mozilla.org/en-US/docs/Web/API/DecompressionStream) | ❌ Not supported | Not currently implemented. |
 | **Events & Abort** | [`Event`](https://developer.mozilla.org/en-US/docs/Web/API/Event) / [`CustomEvent`](https://developer.mozilla.org/en-US/docs/Web/API/CustomEvent) / [`ErrorEvent`](https://developer.mozilla.org/en-US/docs/Web/API/ErrorEvent) / [`MessageEvent`](https://developer.mozilla.org/en-US/docs/Web/API/MessageEvent) / [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) | ✅ Supported | Supports `once`, `passive`, `signal`, `{ handleEvent }`, unforgeable `isTrusted`, `reportError()`, and `globalThis instanceof EventTarget`. |
 | | [`AbortController`](https://developer.mozilla.org/en-US/docs/Web/API/AbortController) / [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | ✅ Supported | Supports `abort()`, `reason`, `onabort`, `throwIfAborted()`, `AbortSignal.abort()`, `AbortSignal.timeout()`, and `AbortSignal.any()`. |
@@ -68,30 +68,41 @@ Reference: [`URL` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/URL)
   - Full UTS #46 IDNA internationalized domain name mapping table.
   - `URL.createObjectURL()` and `URL.revokeObjectURL()`.
 
-### TextDecoder
+### TextDecoder & TextDecoderStream
 
-Reference: [`TextDecoder` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder)
+Reference: [`TextDecoder` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder), [`TextDecoderStream` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream)
 
 - **Supported:**
   - `utf-8`, `utf-16le`, `utf-16be`, `windows-1252`, and `replacement` labels.
   - `fatal` and `ignoreBOM` options.
-  - Streaming [`decode(input, { stream: true })`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder/decode).
+  - Streaming [`decode(input, { stream: true })`](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder/decode) and `TextDecoderStream` transform pipelines.
 - **Not supported:**
   - Legacy single-byte encodings (`ISO-8859-*`, `IBM866`, `windows-1250`–`windows-1258` other than `windows-1252`).
   - Legacy multi-byte encodings (`GBK`, `gb18030`, `Big5`, `Shift_JIS`, `EUC-JP`, `EUC-KR`, `ISO-2022-JP`).
+
+### Streams
+
+Reference: [`ReadableStream` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream), [`WritableStream` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream), [`TransformStream` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream)
+
+- **Supported:**
+  - `ReadableStream`, `ReadableStreamDefaultReader`, `ReadableStreamBYOBReader`, `ReadableStreamDefaultController`, `ReadableByteStreamController`, `ReadableStreamBYOBRequest`, `WritableStream`, `WritableStreamDefaultWriter`, `WritableStreamDefaultController`, `TransformStream`, `TransformStreamDefaultController`, `ByteLengthQueuingStrategy`, and `CountQueuingStrategy`.
+  - `tee()`, `pipeTo()` (including `AbortSignal`), `pipeThrough()`, `values()`, `[Symbol.asyncIterator]`, `ReadableStream.from()`, and streaming `new Response(readableStream)`.
+- **Not supported:**
+  - Tentative `owning` stream types (`MessagePort`, `VideoFrame`), transferable streams (`structuredClone`/`postMessage`), and non-transferable buffer view edge cases (`SharedArrayBuffer`/`WebAssembly.Memory`).
+  - Remaining edge cases in advanced re-entrant/backpressure/cancellation WPT suites (tracked as `xfail`/`skip` in `tools/wpt/manifest.json`).
 
 ### Response
 
 Reference: [`Response` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Response)
 
 - **Supported:**
-  - `new Response(body, init)` with string `body`, integer `status` (`200`–`599`), and plain-object `headers` with `content-type`.
+  - `new Response(body, init)` with string or `ReadableStream` `body`, integer `status` (`200`–`599`), and plain-object `headers` with `content-type` (`ReadableStream` responses default to `application/octet-stream`).
   - Instance properties: `body`, `status`, and `contentType`.
 - **Not supported:**
   - Arbitrary response headers (`Headers`).
   - Metadata properties: `ok`, `statusText`, `url`, `redirected`, and `type`.
   - Static helpers: `Response.json()`, `Response.redirect()`, and `Response.error()`.
-  - `clone()` and body readers (`text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()`, `formData()`, streaming `ReadableStream` bodies).
+  - `clone()` and body readers (`text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()`, `formData()`).
 
 ### FormData
 

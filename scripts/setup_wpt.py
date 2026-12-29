@@ -26,6 +26,7 @@ SENTINEL_FILES: tuple[str, ...] = (
     "WebCryptoAPI/getRandomValues.any.js",
     "html/webappapis/structured-clone/structured-clone-battery-of-tests.js",
     "dom/abort/timeout.any.js",
+    "streams/readable-streams/general.any.js",
 )
 
 SPARSE_PATHS: tuple[str, ...] = (
@@ -41,6 +42,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "html/webappapis/structured-clone",
     "html/webappapis/timers",
     "interfaces",
+    "streams",
     "url",
     "WebCryptoAPI",
     "webidl",

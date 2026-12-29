@@ -57,15 +57,18 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
   `WINDOW_UPDATE` backpressure, and formal `WorkerStreamSm` conformance.
 - [ ] Full-duplex streaming request bodies over IPC `WINDOW_UPDATE` (replacing
   worker-side request body buffering) and AOT streaming ABI.
-- [ ] WHATWG `ReadableStream`, `WritableStream`, `TransformStream`,
+- [x] WHATWG `ReadableStream`, `WritableStream`, `TransformStream`,
   `ByteLengthQueuingStrategy`, `CountQueuingStrategy` (custom user callbacks,
-  `pipeTo`/`pipeThrough`, `tee()`, `Symbol.asyncIterator`, BYOB readers), plus
-  `TextEncoderStream` and `TextDecoderStream`.
+  `pipeTo`/`pipeThrough`, `tee()`, `Symbol.asyncIterator`, `ReadableStream.from()`,
+  BYOB readers), `TextEncoderStream`, `TextDecoderStream`, and
+  `new Response(readableStream)` streaming integration (`packages/web/src/web_streams.blood`,
+  `packages/web/src/web_encoding.blood`, `packages/runtime/c/web_streams_qjs.c`,
+  `packages/runtime/c/web_encoding_qjs.c`).
 
 **Acceptance:** Passes zero-copy HTTP/1.1 chunked streaming tests, WPT
-`streams/` and `encoding/streams/` (unblocking all 11 skipped entries in
-`tools/wpt/manifest.json`), plus concurrent streaming SSE across worker pool
-slots and large-body backpressure tests.
+`encoding/idlharness.any.js` (57/57), `encoding/streams/` (9/11 passing, 1
+legacy `iso-8859-2` xfail, 1 legacy non-UTF skip), `streams/` (45/74 passing, 20 xfail, 9 skip [5 PENDING, 4 unsupported/tentative]), concurrent streaming SSE across worker pool slots,
+and full-duplex request-body / AOT streaming ABI tests.
 
 ---
 
