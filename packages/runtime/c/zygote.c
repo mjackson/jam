@@ -54,6 +54,20 @@
 
 static int g_zygote_reexec_enabled = 0;
 static volatile uint8_t g_worker_interrupt_flag = 0;
+static volatile sig_atomic_t g_worker_in_exec = 0;
+static volatile sig_atomic_t g_vtimer_armed = 0;
+static volatile sig_atomic_t g_rtimer_armed = 0;
+static uint32_t g_vtimer_armed_ms = 0;
+static uint64_t g_vtimer_armed_mono_ns = 0;
+static uint64_t g_rtimer_expire_mono_ns = 0;
+
+typedef struct JamTimerState {
+    uint64_t mono_start_ns;
+    uint64_t cpu_start_ns;
+    int used_exact_cpu;
+    int lazy_vtimer;
+    int lazy_rtimer;
+} JamTimerState;
 
 void jam_zygote_enable_reexec(void) {
     g_zygote_reexec_enabled = 1;
@@ -79,8 +93,14 @@ static void trim_heap_before_fork(void) {
 }
 
 static void worker_sigvtalrm_handler(int sig) {
-    (void)sig;
-    g_worker_interrupt_flag = 1;
+    if (sig == SIGVTALRM) {
+        g_vtimer_armed = 0;
+    } else if (sig == SIGALRM) {
+        g_rtimer_armed = 0;
+    }
+    if (g_worker_in_exec != 0) {
+        g_worker_interrupt_flag = 1;
+    }
 }
 
 static uint64_t jam_cpu_now_ns(void) {
@@ -105,37 +125,83 @@ static int arm_stream_timers(
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
     uint64_t wall_deadline_ns,
-    uint64_t *out_cpu_start_ns
+    JamTimerState *out_state
 ) {
+    memset(out_state, 0, sizeof(*out_state));
     g_worker_interrupt_flag = 0;
-    *out_cpu_start_ns = jam_cpu_now_ns();
+    g_worker_in_exec = 1;
+    uint64_t mono_now = jam_now_ns();
+    out_state->mono_start_ns = mono_now;
+
+    int use_exact_cpu = (cpu_budget_ms > 0 && (cpu_budget_ms < 20u || cpu_used_ns > 0));
+    if (use_exact_cpu) {
+        out_state->used_exact_cpu = 1;
+        out_state->cpu_start_ns = jam_cpu_now_ns();
+    }
+
     if (wall_deadline_ns > 0) {
-        uint64_t now = jam_now_ns();
-        if (now >= wall_deadline_ns) {
+        if (mono_now >= wall_deadline_ns) {
+            g_worker_in_exec = 0;
             g_worker_interrupt_flag = 1;
             return -1;
         }
-        uint64_t rem_ns = wall_deadline_ns - now;
-        uint64_t rem_ms64 = (rem_ns + 999999ull) / 1000000ull;
-        if (rem_ms64 == 0) rem_ms64 = 1;
-        if (rem_ms64 > 600000ull) rem_ms64 = 600000ull;
-        arm_itimer_ms(0, (uint32_t)rem_ms64);
+        uint64_t wall_rem_ns = wall_deadline_ns - mono_now;
+        if (wall_rem_ns >= 500000000ull) {
+            if (g_rtimer_armed != 0
+                && mono_now < g_rtimer_expire_mono_ns
+                && g_rtimer_expire_mono_ns <= wall_deadline_ns
+                && (wall_deadline_ns - g_rtimer_expire_mono_ns) <= wall_rem_ns / 20ull) {
+                out_state->lazy_rtimer = 1;
+            } else {
+                uint64_t rem_ms64 = (wall_rem_ns + 999999ull) / 1000000ull;
+                if (rem_ms64 > 600000ull) rem_ms64 = 600000ull;
+                g_rtimer_expire_mono_ns = mono_now + rem_ms64 * 1000000ull;
+                g_rtimer_armed = 1;
+                arm_itimer_ms(0, (uint32_t)rem_ms64);
+                out_state->lazy_rtimer = 1;
+            }
+        } else {
+            uint64_t rem_ms64 = (wall_rem_ns + 999999ull) / 1000000ull;
+            if (rem_ms64 == 0) rem_ms64 = 1;
+            g_rtimer_armed = 0;
+            arm_itimer_ms(0, (uint32_t)rem_ms64);
+            out_state->lazy_rtimer = 0;
+        }
     }
     if (cpu_budget_ms == 0) {
         return 0;
     }
     uint64_t budget_ns = (uint64_t)cpu_budget_ms * 1000000ull;
     if (cpu_used_ns >= budget_ns) {
-        if (wall_deadline_ns > 0) {
+        g_worker_in_exec = 0;
+        if (wall_deadline_ns > 0 && !out_state->lazy_rtimer) {
+            g_rtimer_armed = 0;
             arm_itimer_ms(0, 0);
         }
         g_worker_interrupt_flag = 1;
         return -1;
     }
-    uint64_t rem_ns = budget_ns - cpu_used_ns;
-    uint32_t rem_ms = (uint32_t)((rem_ns + 999999ull) / 1000000ull);
-    if (rem_ms == 0) rem_ms = 1;
-    arm_itimer_ms(1, rem_ms);
+    if (cpu_budget_ms >= 20u && cpu_used_ns == 0) {
+        if (g_vtimer_armed != 0
+            && g_vtimer_armed_ms <= cpu_budget_ms
+            && mono_now >= g_vtimer_armed_mono_ns
+            && (mono_now - g_vtimer_armed_mono_ns) <= (uint64_t)cpu_budget_ms * 50000ull) {
+            out_state->lazy_vtimer = 1;
+        } else {
+            g_vtimer_armed_ms = cpu_budget_ms;
+            g_vtimer_armed_mono_ns = mono_now;
+            g_vtimer_armed = 1;
+            arm_itimer_ms(1, cpu_budget_ms);
+            out_state->lazy_vtimer = 1;
+        }
+    } else {
+        uint64_t rem_ns = budget_ns - cpu_used_ns;
+        uint32_t rem_ms = (uint32_t)((rem_ns + 999999ull) / 1000000ull);
+        if (rem_ms == 0) rem_ms = 1;
+        g_vtimer_armed = 0;
+        arm_itimer_ms(1, rem_ms);
+        out_state->lazy_vtimer = 0;
+    }
     return 0;
 }
 
@@ -143,23 +209,31 @@ static uint64_t disarm_stream_timers(
     uint32_t cpu_budget_ms,
     uint64_t cpu_used_ns,
     uint64_t wall_deadline_ns,
-    uint64_t cpu_start_ns
+    const JamTimerState *state
 ) {
-    if (cpu_budget_ms > 0) {
+    g_worker_in_exec = 0;
+    if (cpu_budget_ms > 0 && !state->lazy_vtimer) {
+        g_vtimer_armed = 0;
         arm_itimer_ms(1, 0);
     }
-    if (wall_deadline_ns > 0) {
+    if (wall_deadline_ns > 0 && !state->lazy_rtimer) {
+        g_rtimer_armed = 0;
         arm_itimer_ms(0, 0);
     }
-    uint64_t cpu_end_ns = jam_cpu_now_ns();
+    uint64_t mono_end_ns = jam_now_ns();
     uint64_t next_used = cpu_used_ns;
-    if (cpu_end_ns > cpu_start_ns) {
-        next_used += (cpu_end_ns - cpu_start_ns);
+    if (state->used_exact_cpu) {
+        uint64_t cpu_end_ns = jam_cpu_now_ns();
+        if (cpu_end_ns > state->cpu_start_ns) {
+            next_used += (cpu_end_ns - state->cpu_start_ns);
+        }
+    } else if (mono_end_ns > state->mono_start_ns) {
+        next_used += (mono_end_ns - state->mono_start_ns);
     }
     if (cpu_budget_ms > 0 && next_used >= (uint64_t)cpu_budget_ms * 1000000ull) {
         g_worker_interrupt_flag = 1;
     }
-    if (wall_deadline_ns > 0 && jam_now_ns() >= wall_deadline_ns) {
+    if (wall_deadline_ns > 0 && mono_end_ns >= wall_deadline_ns) {
         g_worker_interrupt_flag = 1;
     }
     return next_used;
@@ -528,7 +602,6 @@ static JamArena *rt_acquire_arena(JamWorkerRt *rt) {
     if (rt->arena_pool_len > 0) {
         JamArena *a = rt->arena_pool[--rt->arena_pool_len];
         jam_arena_set_max_bytes(a, rt->arena_max_bytes);
-        jam_arena_reset(a);
         return a;
     }
     return jam_arena_create(4096u, rt->arena_max_bytes);
@@ -1265,8 +1338,8 @@ int32_t jam_worker_slot_exec_sync(
         jam_qjs_set_active_req(rt->qjs_ctx, &sc->ctx);
     }
 
-    uint64_t cpu_start_ns = 0;
-    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &cpu_start_ns) != 0) {
+    JamTimerState tstate;
+    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
         *out_cpu_used_ns = cpu_used_ns;
         if (rt->qjs_ctx) jam_qjs_set_active_req(rt->qjs_ctx, NULL);
         rt->api->throw_timeout(&sc->ctx);
@@ -1276,7 +1349,7 @@ int32_t jam_worker_slot_exec_sync(
     (void)call_jam_worker_fetch(rt->desc->fetch_fn, &sc->ctx);
     drain_aot_sync_steps(rt, sc);
 
-    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
+    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
     if (rt->qjs_ctx) {
         jam_qjs_set_active_req(rt->qjs_ctx, NULL);
     }
@@ -1328,8 +1401,8 @@ int32_t jam_worker_slot_resume_aot(
         jam_qjs_set_active_req(rt->qjs_ctx, &sc->ctx);
     }
 
-    uint64_t cpu_start_ns = 0;
-    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &cpu_start_ns) != 0) {
+    JamTimerState tstate;
+    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
         *out_cpu_used_ns = cpu_used_ns;
         if (rt->qjs_ctx) jam_qjs_set_active_req(rt->qjs_ctx, NULL);
         rt->api->throw_timeout(&sc->ctx);
@@ -1343,7 +1416,7 @@ int32_t jam_worker_slot_resume_aot(
     call_jam_worker_resume(fn, (void *)(uintptr_t)frame_ptr, tag, lo, hi);
     drain_aot_sync_steps(rt, sc);
 
-    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
+    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
     if (rt->qjs_ctx) {
         jam_qjs_set_active_req(rt->qjs_ctx, NULL);
     }
@@ -1501,14 +1574,14 @@ static int32_t run_qjs_step(
     if (!rt || !rt->qjs_ctx || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
     if (slot_idx >= 0 && (uint32_t)slot_idx < JAM_IPC_MAX_CONCURRENT_STREAMS) {
         JamWorkerSlotC *sc = &rt->slots[slot_idx];
-        uint64_t cpu_start_ns = 0;
-        if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &cpu_start_ns) != 0) {
+        JamTimerState tstate;
+        if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
             *out_cpu_used_ns = cpu_used_ns;
             return 1;
         }
         if (is_timer) jam_qjs_invoke_timer(rt->qjs_ctx, timer_id, &sc->ctx);
         else jam_qjs_pump_pending_jobs(rt->qjs_ctx, &sc->ctx);
-        *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
+        *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
         if (g_worker_interrupt_flag != 0 || sc->ctx.is_timeout) return 1;
         return sc->ctx.has_exception ? 2 : 0;
     }
@@ -1518,9 +1591,12 @@ static int32_t run_qjs_step(
     orphan_ctx.interrupt_flag = &g_worker_interrupt_flag;
     orphan_ctx.sched_outbox = rt->sched_outbox;
     g_worker_interrupt_flag = 0;
+    g_vtimer_armed = 0;
+    g_worker_in_exec = 1;
     arm_itimer_ms(1, default_cpu_ms > 0 ? default_cpu_ms : (is_timer ? 250u : 100u));
     if (is_timer) jam_qjs_invoke_timer(rt->qjs_ctx, timer_id, &orphan_ctx);
     else jam_qjs_pump_pending_jobs(rt->qjs_ctx, &orphan_ctx);
+    g_worker_in_exec = 0;
     arm_itimer_ms(1, 0);
     int32_t rc = (g_worker_interrupt_flag != 0 || (!is_timer && jam_qjs_has_pending_jobs(rt->qjs_ctx))) ? 4 : 0;
     g_worker_interrupt_flag = 0;
@@ -1560,15 +1636,15 @@ int32_t jam_worker_qjs_finalize_fetch(
         return 0;
     }
     JamWorkerSlotC *sc = &rt->slots[slot_idx];
-    uint64_t cpu_start_ns = 0;
-    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &cpu_start_ns) != 0) {
+    JamTimerState tstate;
+    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
         *out_cpu_used_ns = cpu_used_ns;
         jam_qjs_cancel_stream(rt->qjs_ctx, sc->ctx.stream_id);
         rt->api->throw_timeout(&sc->ctx);
         return 2;
     }
     int32_t frc = jam_qjs_finalize_fetch(rt->qjs_ctx, fetch_slot, gen, &sc->ctx);
-    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, cpu_start_ns);
+    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
     if (g_worker_interrupt_flag != 0 || sc->ctx.is_timeout) {
         jam_qjs_cancel_stream(rt->qjs_ctx, sc->ctx.stream_id);
         rt->api->throw_timeout(&sc->ctx);
