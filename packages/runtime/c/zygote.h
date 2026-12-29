@@ -82,6 +82,11 @@ void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t slot_idx, uint32_t stream_
 
 int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt);
 uint64_t jam_worker_drain_sched_events(JamWorkerRt *rt, JamSchedEvent *out, size_t out_cap);
+uint64_t jam_worker_drain_logs(
+    JamWorkerRt *rt,
+    uint8_t *out_buf, size_t out_cap,
+    uint32_t *out_dropped, size_t out_dropped_cap
+);
 uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap);
 int32_t jam_worker_qjs_invoke_timer(
     JamWorkerRt *rt,

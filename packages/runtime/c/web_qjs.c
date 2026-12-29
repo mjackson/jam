@@ -26,6 +26,22 @@ static const char *const kGlobalNames[GID_COUNT] = {
     "SubtleCrypto",
     "CryptoKey",
     "structuredClone",
+    "Event",
+    "CustomEvent",
+    "ErrorEvent",
+    "MessageEvent",
+    "EventTarget",
+    "AbortController",
+    "AbortSignal",
+    "Performance",
+    "performance",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "queueMicrotask",
+    "reportError",
+    "console",
 };
 
 #define FOR_EACH_WC_VAL(wc, FN, ...) \
@@ -79,6 +95,8 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->err_ctors[5]); \
         FN(__VA_ARGS__, (wc)->err_ctors[6]); \
         FN(__VA_ARGS__, (wc)->err_ctors[7]); \
+        FN(__VA_ARGS__, (wc)->et_map); \
+        FN(__VA_ARGS__, (wc)->ev_is_trusted_get); \
     } while (0)
 
 #define WC_MARK_ONE(rt, mf, v) JS_MarkValue((rt), (v), (mf))
@@ -100,6 +118,10 @@ static void web_cache_fin(JSRuntime *rt, JSValue val) {
         JS_FreeValueRT(rt, wc->globals[i]);
     }
     FOR_EACH_WC_VAL(wc, WC_FREE_ONE, rt);
+    if (wc->console_state) {
+        jam_web_console_state_free(wc->console_state);
+        wc->console_state = NULL;
+    }
     if (wc->crypto_store) {
         jam_web_crypto_store_free(wc->crypto_store);
         wc->crypto_store = NULL;
@@ -227,6 +249,15 @@ int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls) {
         return -1;
     }
     if (jam_crypto_init() != 0) {
+        return -1;
+    }
+    if (jam_web_events_init_runtime(rt, out_cls) != 0) {
+        return -1;
+    }
+    if (jam_web_abort_init_runtime(rt, out_cls) != 0) {
+        return -1;
+    }
+    if (jam_web_perf_init_runtime(rt, out_cls) != 0) {
         return -1;
     }
     if (jam_web_crypto_init_runtime(rt, out_cls) != 0) {
@@ -1189,6 +1220,22 @@ static JSValue build_global(JSContext *ctx, JamWebCtx *wc, int gid) {
     case GID_SUBTLE_CRYPTO:     return jam_web_build_subtle_ctor(ctx);
     case GID_CRYPTO_KEY:        return jam_web_build_crypto_key_ctor(ctx);
     case GID_STRUCTURED_CLONE:  return JS_NewCFunction(ctx, jam_web_fn_structured_clone, "structuredClone", 1);
+    case GID_EVENT:             return jam_web_build_event(ctx, wc);
+    case GID_CUSTOM_EVENT:      return jam_web_build_custom_event(ctx, wc);
+    case GID_ERROR_EVENT:       return jam_web_build_error_event(ctx, wc);
+    case GID_MESSAGE_EVENT:     return jam_web_build_message_event(ctx, wc);
+    case GID_EVENT_TARGET:      return jam_web_build_event_target(ctx, wc);
+    case GID_ABORT_CONTROLLER:  return jam_web_build_abort_controller(ctx, wc);
+    case GID_ABORT_SIGNAL:      return jam_web_build_abort_signal(ctx, wc);
+    case GID_PERFORMANCE_CTOR:  return jam_web_build_performance_ctor(ctx, wc);
+    case GID_PERFORMANCE:       return jam_web_build_performance_instance(ctx, wc);
+    case GID_SET_TIMEOUT:       return JS_NewCFunction(ctx, jam_web_fn_set_timeout, "setTimeout", 1);
+    case GID_CLEAR_TIMEOUT:     return JS_NewCFunction(ctx, jam_web_fn_clear_timeout, "clearTimeout", 0);
+    case GID_SET_INTERVAL:      return JS_NewCFunction(ctx, jam_web_fn_set_interval, "setInterval", 1);
+    case GID_CLEAR_INTERVAL:    return JS_NewCFunction(ctx, jam_web_fn_clear_interval, "clearInterval", 0);
+    case GID_QUEUE_MICROTASK:   return JS_NewCFunction(ctx, jam_web_fn_queue_microtask, "queueMicrotask", 1);
+    case GID_REPORT_ERROR:      return JS_NewCFunction(ctx, jam_web_fn_report_error, "reportError", 1);
+    case GID_CONSOLE:           return jam_web_build_console(ctx, wc);
     default:                    return JS_ThrowInternalError(ctx, "invalid web global");
     }
 }
@@ -1243,6 +1290,20 @@ static JSValue crypto_global_get(JSContext *ctx, JSValueConst this_val, int argc
     return jam_web_get_cached_global(ctx, GID_CRYPTO);
 }
 
+static JSValue perf_global_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return jam_web_get_cached_global(ctx, GID_PERFORMANCE);
+}
+
+static JSValue perf_global_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    JSValue val = argc > 0 ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
+    JSAtom at = JS_NewAtom(ctx, "performance");
+    if (at == JS_ATOM_NULL) { JS_FreeValue(ctx, val); return JS_EXCEPTION; }
+    int rc = JS_DefinePropertyValue(ctx, this_val, at, val, JS_PROP_C_W_E);
+    JS_FreeAtom(ctx, at);
+    return rc < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
 static void init_web_ctx_undef(JamWebCtx *wc) {
     for (int i = 0; i < GID_COUNT; i++) {
         wc->globals[i] = JS_UNDEFINED;
@@ -1289,6 +1350,9 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->str_val = JS_UNDEFINED;
     wc->bi_val = JS_UNDEFINED;
     for (int i = 0; i < 8; i++) wc->err_ctors[i] = JS_UNDEFINED;
+    wc->et_map = JS_UNDEFINED;
+    wc->ev_is_trusted_get = JS_UNDEFINED;
+    wc->console_state = NULL;
     wc->crypto_store = NULL;
 }
 
@@ -1305,6 +1369,15 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
         js_free(ctx, wc);
         return -2;
     }
+    wc->console_state = jam_web_console_state_new();
+    if (!wc->console_state) {
+        jam_web_crypto_store_free(wc->crypto_store);
+        js_free(ctx, wc);
+        return -2;
+    }
+    const JamHostApi *hapi = jam_host_api_default();
+    wc->perf_origin_mono_ns = (hapi && hapi->clock_monotonic_ns) ? hapi->clock_monotonic_ns() : 0u;
+    wc->perf_time_origin_ms = (hapi && hapi->clock_wall_ms) ? (double)hapi->clock_wall_ms() : 0.0;
 
     JSValue cache_obj = JS_NewObjectProtoClass(ctx, JS_NULL, cls->cache);
     if (JS_IsException(cache_obj)) {
@@ -1332,10 +1405,12 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     wc->wm_get = JS_GetPropertyStr(ctx, wm_proto, "get");
     wc->wm_set = JS_GetPropertyStr(ctx, wm_proto, "set");
     wc->dom_exc_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
+    wc->et_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
     JS_FreeValue(ctx, wm_proto);
     JS_FreeValue(ctx, wm_ctor);
-    if (JS_IsException(wc->dom_exc_map)) {
-        wc->dom_exc_map = JS_UNDEFINED;
+    if (JS_IsException(wc->dom_exc_map) || JS_IsException(wc->et_map)) {
+        if (JS_IsException(wc->dom_exc_map)) wc->dom_exc_map = JS_UNDEFINED;
+        if (JS_IsException(wc->et_map)) wc->et_map = JS_UNDEFINED;
         JS_FreeValue(ctx, g);
         return -3;
     }
@@ -1523,6 +1598,17 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
                 return -3;
             }
             rc = JS_DefinePropertyGetSet(ctx, g, at, getter, JS_UNDEFINED, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE);
+        } else if (gid == GID_PERFORMANCE) {
+            JSValue getter = JS_NewCFunction2(ctx, perf_global_get, "get performance", 0, JS_CFUNC_generic, 0);
+            JSValue setter = JS_NewCFunction2(ctx, perf_global_set, "set performance", 1, JS_CFUNC_generic, 0);
+            if (JS_IsException(getter) || JS_IsException(setter)) {
+                JS_FreeValue(ctx, getter);
+                JS_FreeValue(ctx, setter);
+                JS_FreeAtom(ctx, at);
+                JS_FreeValue(ctx, g);
+                return -3;
+            }
+            rc = JS_DefinePropertyGetSet(ctx, g, at, getter, setter, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE);
         } else {
             JSValue val = jam_web_get_cached_global(ctx, gid);
             if (JS_IsException(val)) {
@@ -1531,9 +1617,11 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
                 if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
                 return -3;
             }
-            int fl = (gid == GID_ATOB || gid == GID_BTOA || gid == GID_STRUCTURED_CLONE)
-                ? JS_PROP_C_W_E
-                : (JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            bool is_enum = (gid == GID_ATOB || gid == GID_BTOA || gid == GID_STRUCTURED_CLONE ||
+                            gid == GID_SET_TIMEOUT || gid == GID_CLEAR_TIMEOUT ||
+                            gid == GID_SET_INTERVAL || gid == GID_CLEAR_INTERVAL ||
+                            gid == GID_QUEUE_MICROTASK || gid == GID_REPORT_ERROR);
+            int fl = is_enum ? JS_PROP_C_W_E : (JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
             rc = JS_DefinePropertyValue(ctx, g, at, val, fl);
         }
         JS_FreeAtom(ctx, at);
@@ -1543,6 +1631,21 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
             return -3;
         }
     }
+    /* Make globalThis inherit from EventTarget.prototype and accept listeners. */
+    {
+        JSValue et_proto = jam_web_get_cached_proto(ctx, GID_EVENT_TARGET);
+        if (!JS_IsException(et_proto)) {
+            (void)JS_SetPrototype(ctx, g, et_proto);
+            JS_FreeValue(ctx, et_proto);
+        } else if (JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        if (jam_web_et_register(ctx, g) != 0) {
+            JS_FreeValue(ctx, g);
+            return -3;
+        }
+    }
+    jam_web_install_clock_and_random(ctx, wc, g);
     JS_FreeValue(ctx, g);
     return 0;
 }

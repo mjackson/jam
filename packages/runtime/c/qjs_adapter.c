@@ -4,6 +4,7 @@
 #include "os_shim.h"
 #include "quickjs.h"
 #include "web_qjs.h"
+#include "web_qjs_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -28,6 +29,15 @@ typedef struct JamTrackedHandle {
 #define JAM_QJS_MAX_TIMERS          4096u
 #define JAM_QJS_MAX_TIMER_ARGS      64
 #define JAM_QJS_MAX_REQ_HANDLES     16384u
+#define JAM_QJS_MAX_QUEUED_LOGS     128u
+#define JAM_QJS_LOG_MAX_MSG         4096u
+
+typedef struct JamQjsLogEntry {
+    uint32_t stream_id;
+    uint8_t level;
+    uint16_t len;
+    uint8_t *msg;
+} JamQjsLogEntry;
 
 typedef struct JamPendingFetch {
     uint32_t stream_id;
@@ -43,10 +53,17 @@ typedef struct JamPendingFetch {
 typedef struct JamQjsTimerPayload {
     uint32_t id;
     uint32_t stream_id;
+    uint32_t delay_ms;
+    uint32_t nesting_level;
     JSValue fn;
     JSValue *args;
     int argc;
     uint8_t active;
+    uint8_t is_interval;
+    uint8_t is_code_str;
+    uint8_t is_abort_timeout;
+    uint8_t in_callback;
+    uint8_t cancelled;
 } JamQjsTimerPayload;
 
 struct JamQjsContext {
@@ -77,6 +94,13 @@ struct JamQjsContext {
     size_t timer_payload_cap;
     size_t timer_payload_active;
     uint32_t next_timer_id;
+    uint32_t timer_nesting_level;
+    /* Bounded pull-drained console log queue (flushed over IPC OP_LOG). */
+    JamQjsLogEntry *log_entries;
+    size_t log_head;
+    size_t log_len;
+    size_t log_cap;
+    uint32_t log_dropped;
     /* Tamper-proof hidden JS `+` helper (never stored on globalThis). */
     JSValue add_fn;
     /* Native ES module default/namespace entry (avoids polluting globalThis.__jam_entry). */
@@ -427,34 +451,56 @@ static JamQjsTimerPayload *alloc_timer_payload_slot(JamQjsContext *qctx) {
     return &qctx->timer_payloads[qctx->timer_payload_len++];
 }
 
-static JSValue qjs_set_timeout(JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
-    if (!qctx || argc < 1 || !JS_IsFunction(js_ctx, argv[0])) {
-        return JS_NewInt32(js_ctx, 0);
+uint32_t jam_qjs_active_stream_id(JSContext *js_ctx) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    return (qctx && qctx->active_req) ? qctx->active_req->stream_id : 0u;
+}
+
+JamSchedOutbox *jam_qjs_get_outbox(JSContext *js_ctx) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    return qctx ? qctx->outbox : NULL;
+}
+
+uint32_t jam_qjs_get_timer_nesting(JSContext *js_ctx) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    return qctx ? qctx->timer_nesting_level : 0u;
+}
+
+int32_t jam_qjs_arm_timer(
+    JSContext *js_ctx,
+    JSValueConst fn_or_code,
+    int is_code_str,
+    int is_interval,
+    int is_abort_timeout,
+    uint32_t delay_ms,
+    int targc,
+    JSValueConst *targv,
+    uint32_t *out_id
+) {
+    if (out_id) *out_id = 0u;
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !qctx->outbox) {
+        JS_ThrowInternalError(js_ctx, "scheduler outbox unavailable");
+        return -1;
     }
-    double delay_ms = 0.0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        if (JS_ToFloat64(js_ctx, &delay_ms, argv[1]) != 0) {
-            return JS_EXCEPTION;
-        }
-        if (!isfinite(delay_ms) || delay_ms < 0.0) {
-            delay_ms = 0.0;
-        }
+    if (targc < 0 || targc > JAM_QJS_MAX_TIMER_ARGS) {
+        JS_ThrowRangeError(js_ctx, "too many timer arguments");
+        return -1;
     }
-    if (delay_ms > 86400000.0) {
-        delay_ms = 86400000.0;
+    if (delay_ms > 86400000u && !is_abort_timeout) {
+        delay_ms = 86400000u;
     }
-    int targc = argc > 2 ? (argc - 2) : 0;
-    if (targc > JAM_QJS_MAX_TIMER_ARGS) {
-        return JS_ThrowRangeError(js_ctx, "too many timer arguments");
+    uint32_t nesting = qctx->timer_nesting_level;
+    if (nesting < 100u) nesting += 1u;
+    uint32_t eff_delay = delay_ms;
+    if (!is_abort_timeout && nesting > 5u && eff_delay < 4u) {
+        eff_delay = 4u;
     }
-    if (!qctx->outbox) {
-        return JS_ThrowInternalError(js_ctx, "scheduler outbox unavailable");
-    }
+
     JamQjsTimerPayload *slot = alloc_timer_payload_slot(qctx);
     if (!slot) {
-        return JS_ThrowInternalError(js_ctx, "too many active timers");
+        JS_ThrowInternalError(js_ctx, "too many active timers");
+        return -1;
     }
     uint32_t tid = ++qctx->next_timer_id;
     if (tid == 0) {
@@ -462,19 +508,20 @@ static JSValue qjs_set_timeout(JSContext *js_ctx, JSValueConst this_val, int arg
     }
     uint32_t stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
     uint64_t now_ns = jam_sched_outbox_next_timer_clock_ns(qctx->outbox);
-    uint64_t delta_ns = (uint64_t)(delay_ms * 1000000.0);
+    uint64_t delta_ns = (uint64_t)eff_delay * 1000000ull;
     uint64_t wake_at_ns = (delta_ns > UINT64_MAX - 1ull - now_ns)
         ? (UINT64_MAX - 1ull)
         : (now_ns + delta_ns);
 
     JSValue *args = NULL;
-    if (targc > 0) {
+    if (targc > 0 && targv) {
         args = (JSValue *)js_malloc(js_ctx, (size_t)targc * sizeof(JSValue));
         if (!args) {
-            return JS_ThrowOutOfMemory(js_ctx);
+            JS_ThrowOutOfMemory(js_ctx);
+            return -1;
         }
         for (int i = 0; i < targc; i++) {
-            args[i] = JS_DupValue(js_ctx, argv[2 + i]);
+            args[i] = JS_DupValue(js_ctx, targv[i]);
         }
     }
     JamSchedEvent ev;
@@ -490,54 +537,167 @@ static JSValue qjs_set_timeout(JSContext *js_ctx, JSValueConst this_val, int arg
             }
             js_free(js_ctx, args);
         }
-        return JS_ThrowInternalError(js_ctx, "scheduler event queue full");
+        JS_ThrowInternalError(js_ctx, "scheduler event queue full");
+        return -1;
     }
     slot->id = tid;
     slot->stream_id = stream_id;
-    slot->fn = JS_DupValue(js_ctx, argv[0]);
+    slot->delay_ms = delay_ms;
+    slot->nesting_level = nesting;
+    slot->fn = JS_DupValue(js_ctx, fn_or_code);
     slot->args = args;
     slot->argc = targc;
     slot->active = 1;
+    slot->is_interval = is_interval ? 1u : 0u;
+    slot->is_code_str = is_code_str ? 1u : 0u;
+    slot->is_abort_timeout = is_abort_timeout ? 1u : 0u;
+    slot->in_callback = 0u;
+    slot->cancelled = 0u;
     qctx->timer_payload_active++;
-    return JS_NewUint32(js_ctx, tid);
+    if (out_id) *out_id = tid;
+    return 0;
 }
 
-static JSValue qjs_clear_timeout(JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
-    if (!qctx || argc < 1) {
-        return JS_UNDEFINED;
-    }
-    uint32_t tid = 0;
-    if (JS_ToUint32(js_ctx, &tid, argv[0]) != 0) {
-        return JS_EXCEPTION;
-    }
-    if (tid == 0) {
-        return JS_UNDEFINED;
+void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid, int allow_abort_timeout) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || tid == 0) {
+        return;
     }
     uint32_t active_sid = qctx->active_req ? qctx->active_req->stream_id : 0u;
     for (size_t i = 0; i < qctx->timer_payload_len; i++) {
-        if (qctx->timer_payloads[i].active && qctx->timer_payloads[i].id == tid) {
-            /* Scope timer cancellation strictly to the owning stream. */
-            if (qctx->timer_payloads[i].stream_id == active_sid) {
-                free_timer_slot(qctx, &qctx->timer_payloads[i]);
-                maybe_shrink_timer_payloads(qctx);
-                if (qctx->outbox) {
-                    if (!jam_sched_outbox_cancel_undrained_arm(
-                            qctx->outbox, JAM_SCHED_EV_ARM_QJS_TIMER, active_sid, tid)) {
-                        JamSchedEvent ev;
-                        memset(&ev, 0, sizeof(ev));
-                        ev.kind = JAM_SCHED_EV_CANCEL_QJS_TIMER;
-                        ev.stream_id = active_sid;
-                        ev.op_id = tid;
-                        (void)jam_sched_outbox_push(qctx->outbox, &ev);
+        JamQjsTimerPayload *slot = &qctx->timer_payloads[i];
+        if (slot->active && slot->id == tid) {
+            if (slot->stream_id == active_sid && (allow_abort_timeout || !slot->is_abort_timeout)) {
+                if (slot->in_callback) {
+                    slot->cancelled = 1u;
+                } else {
+                    free_timer_slot(qctx, slot);
+                    maybe_shrink_timer_payloads(qctx);
+                    if (qctx->outbox) {
+                        if (!jam_sched_outbox_cancel_undrained_arm(
+                                qctx->outbox, JAM_SCHED_EV_ARM_QJS_TIMER, active_sid, tid)) {
+                            JamSchedEvent ev;
+                            memset(&ev, 0, sizeof(ev));
+                            ev.kind = JAM_SCHED_EV_CANCEL_QJS_TIMER;
+                            ev.stream_id = active_sid;
+                            ev.op_id = tid;
+                            (void)jam_sched_outbox_push(qctx->outbox, &ev);
+                        }
                     }
                 }
             }
             break;
         }
     }
-    return JS_UNDEFINED;
+}
+
+void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx) return;
+    if (qctx->log_len == qctx->log_cap && qctx->log_head > 0) {
+        size_t live = qctx->log_len - qctx->log_head;
+        if (live > 0) {
+            memmove(qctx->log_entries, qctx->log_entries + qctx->log_head, live * sizeof(JamQjsLogEntry));
+        }
+        qctx->log_head = 0;
+        qctx->log_len = live;
+    }
+    if (qctx->log_len - qctx->log_head >= JAM_QJS_MAX_QUEUED_LOGS) {
+        if (qctx->log_dropped < UINT32_MAX) qctx->log_dropped++;
+        return;
+    }
+    size_t use_len = msg_len;
+    bool truncated = false;
+    if (use_len > JAM_QJS_LOG_MAX_MSG) {
+        use_len = JAM_QJS_LOG_MAX_MSG - 3u;
+        while (use_len > 0 && msg && (msg[use_len] & 0xC0u) == 0x80u) {
+            use_len--;
+        }
+        truncated = true;
+    }
+    size_t alloc_len = truncated ? (use_len + 3u) : use_len;
+    uint8_t *copy = NULL;
+    if (alloc_len > 0) {
+        copy = (uint8_t *)malloc(alloc_len);
+        if (!copy) {
+            if (qctx->log_dropped < UINT32_MAX) qctx->log_dropped++;
+            return;
+        }
+        if (use_len > 0 && msg) memcpy(copy, msg, use_len);
+        if (truncated) {
+            copy[use_len] = '.';
+            copy[use_len + 1u] = '.';
+            copy[use_len + 2u] = '.';
+        }
+    }
+    if (qctx->log_len == qctx->log_cap) {
+        size_t ncap = qctx->log_cap == 0 ? 16u : qctx->log_cap * 2u;
+        if (ncap > JAM_QJS_MAX_QUEUED_LOGS) ncap = JAM_QJS_MAX_QUEUED_LOGS;
+        JamQjsLogEntry *grown = (JamQjsLogEntry *)realloc(qctx->log_entries, ncap * sizeof(JamQjsLogEntry));
+        if (!grown) {
+            free(copy);
+            if (qctx->log_dropped < UINT32_MAX) qctx->log_dropped++;
+            return;
+        }
+        qctx->log_entries = grown;
+        qctx->log_cap = ncap;
+    }
+    JamQjsLogEntry *e = &qctx->log_entries[qctx->log_len++];
+    e->stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
+    e->level = level <= 4u ? level : 0u;
+    e->len = (uint16_t)alloc_len;
+    e->msg = copy;
+}
+
+uint64_t jam_qjs_drain_logs(
+    JamQjsContext *ctx,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint32_t *out_dropped,
+    size_t out_dropped_cap
+) {
+    if (out_dropped && out_dropped_cap > 0) out_dropped[0] = 0u;
+    if (!ctx) return 0;
+    if (out_dropped && out_dropped_cap > 0) {
+        out_dropped[0] = ctx->log_dropped;
+        ctx->log_dropped = 0u;
+    }
+    if (!out_buf || out_cap < 8u || ctx->log_head >= ctx->log_len) {
+        return 0;
+    }
+    size_t pos = 0;
+    while (ctx->log_head < ctx->log_len) {
+        JamQjsLogEntry *e = &ctx->log_entries[ctx->log_head];
+        size_t rec_len = 8u + (size_t)e->len;
+        if (rec_len > out_cap - pos) {
+            break;
+        }
+        out_buf[pos + 0] = (uint8_t)(e->stream_id & 0xFFu);
+        out_buf[pos + 1] = (uint8_t)((e->stream_id >> 8) & 0xFFu);
+        out_buf[pos + 2] = (uint8_t)((e->stream_id >> 16) & 0xFFu);
+        out_buf[pos + 3] = (uint8_t)((e->stream_id >> 24) & 0xFFu);
+        out_buf[pos + 4] = e->level;
+        out_buf[pos + 5] = 0u;
+        out_buf[pos + 6] = (uint8_t)(e->len & 0xFFu);
+        out_buf[pos + 7] = (uint8_t)((e->len >> 8) & 0xFFu);
+        if (e->len > 0 && e->msg) {
+            memcpy(out_buf + pos + 8u, e->msg, e->len);
+        }
+        free(e->msg);
+        e->msg = NULL;
+        pos += rec_len;
+        ctx->log_head++;
+    }
+    if (ctx->log_head == ctx->log_len) {
+        ctx->log_head = 0;
+        ctx->log_len = 0;
+        if (ctx->log_cap > 64u) {
+            free(ctx->log_entries);
+            ctx->log_entries = NULL;
+            ctx->log_cap = 0;
+        }
+    }
+    return (uint64_t)pos;
 }
 
 static JSValue qjs_fetch_on_fulfill(
@@ -629,21 +789,6 @@ JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
-    static const struct { const char *name; JSCFunction *fn; int arity; } kTimers[2] = {
-        { "setTimeout", qjs_set_timeout, 2 }, { "clearTimeout", qjs_clear_timeout, 1 },
-    };
-    JSValue global = JS_GetGlobalObject(ctx);
-    for (int i = 0; i < 2; i++) {
-        JSValue fn = JS_NewCFunction(ctx, kTimers[i].fn, kTimers[i].name, kTimers[i].arity);
-        if (JS_IsException(fn) || JS_SetPropertyStr(ctx, global, kTimers[i].name, fn) < 0) {
-            if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-            JS_FreeValue(ctx, global);
-            jam_qjs_context_free(wrap);
-            return NULL;
-        }
-    }
-    JS_FreeValue(ctx, global);
-
     if (jam_qjs_install_web_globals(ctx) != 0) {
         jam_qjs_context_free(wrap);
         return NULL;
@@ -677,6 +822,15 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     ctx->timer_payload_len = 0;
     ctx->timer_payload_cap = 0;
     ctx->timer_payload_active = 0;
+    for (size_t i = ctx->log_head; i < ctx->log_len; i++) {
+        free(ctx->log_entries[i].msg);
+    }
+    free(ctx->log_entries);
+    ctx->log_entries = NULL;
+    ctx->log_head = 0;
+    ctx->log_len = 0;
+    ctx->log_cap = 0;
+    ctx->log_dropped = 0;
     jam_sched_outbox_free(ctx->owned_outbox);
     ctx->owned_outbox = NULL;
     ctx->outbox = NULL;
@@ -1708,6 +1862,25 @@ int32_t jam_qjs_pump_pending_jobs(JamQjsContext *ctx, JamRequestCtx *req) {
     return rc;
 }
 
+static void handle_timer_exception(JamQjsContext *ctx, JamRequestCtx *owner_req) {
+    JSValue exc = JS_GetException(ctx->ctx);
+    int is_timeout = (owner_req && (owner_req->is_timeout || (owner_req->interrupt_flag && *owner_req->interrupt_flag != 0))) ? 1 : 0;
+    int is_oom = (JS_IsUninitialized(exc) || (ctx->rt_wrap && ctx->rt_wrap->oom_hit)) ? 1 : 0;
+    if (!is_timeout && !is_oom) {
+        bool has_global_err = jam_web_has_error_listener(ctx->ctx);
+        if (!owner_req || has_global_err) {
+            (void)jam_web_report_error_val(ctx->ctx, exc);
+            JS_FreeValue(ctx->ctx, exc);
+            return;
+        }
+    }
+    if (owner_req) {
+        report_qjs_error_value(owner_req, ctx->ctx, exc, "Error", 1);
+    } else {
+        JS_FreeValue(ctx->ctx, exc);
+    }
+}
+
 int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCtx *owner_req) {
     if (!ctx || !ctx->ctx || timer_id == 0) {
         return 0;
@@ -1723,33 +1896,146 @@ int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCt
     if (found == ctx->timer_payload_len) {
         return 0;
     }
-    /* Detach payload by value BEFORE invoking JS so re-entrant setTimeout/realloc is safe. */
-    JamQjsTimerPayload t = ctx->timer_payloads[found];
-    memset(&ctx->timer_payloads[found], 0, sizeof(ctx->timer_payloads[found]));
-    if (ctx->timer_payload_active > 0) {
-        ctx->timer_payload_active--;
-    }
-    maybe_shrink_timer_payloads(ctx);
 
     JS_UpdateStackTop(ctx->rt);
     ctx->active_req = owner_req;
-    JSValue rv = JS_Call(ctx->ctx, t.fn, JS_UNDEFINED, t.argc, t.args);
-    if (JS_IsException(rv)) {
-        if (owner_req) {
-            capture_qjs_exception(owner_req, ctx->ctx);
+    uint32_t prev_nesting = ctx->timer_nesting_level;
+
+    if (ctx->timer_payloads[found].is_abort_timeout) {
+        JamQjsTimerPayload t = ctx->timer_payloads[found];
+        memset(&ctx->timer_payloads[found], 0, sizeof(ctx->timer_payloads[found]));
+        if (ctx->timer_payload_active > 0) ctx->timer_payload_active--;
+        maybe_shrink_timer_payloads(ctx);
+        ctx->timer_nesting_level = t.nesting_level;
+        jam_web_abort_signal_timeout_fire(ctx->ctx, t.fn);
+        JS_FreeValue(ctx->ctx, t.fn);
+        ctx->timer_nesting_level = prev_nesting;
+        (void)drain_qjs_jobs(ctx, owner_req);
+        ctx->active_req = NULL;
+        return 1;
+    }
+
+    if (!ctx->timer_payloads[found].is_interval) {
+        /* Detach payload by value BEFORE invoking JS so re-entrant setTimeout/realloc is safe. */
+        JamQjsTimerPayload t = ctx->timer_payloads[found];
+        memset(&ctx->timer_payloads[found], 0, sizeof(ctx->timer_payloads[found]));
+        if (ctx->timer_payload_active > 0) ctx->timer_payload_active--;
+        maybe_shrink_timer_payloads(ctx);
+
+        ctx->timer_nesting_level = t.nesting_level;
+        JSValue rv = JS_UNDEFINED;
+        if (t.is_code_str) {
+            size_t clen = 0;
+            const char *cs = JS_ToCStringLen(ctx->ctx, &clen, t.fn);
+            if (cs) {
+                rv = JS_Eval(ctx->ctx, cs, clen, "<timer>", JS_EVAL_TYPE_GLOBAL);
+                JS_FreeCString(ctx->ctx, cs);
+            } else {
+                rv = JS_EXCEPTION;
+            }
         } else {
-            JSValue exc = JS_GetException(ctx->ctx);
-            JS_FreeValue(ctx->ctx, exc);
+            JSValue global = JS_GetGlobalObject(ctx->ctx);
+            rv = JS_Call(ctx->ctx, t.fn, global, t.argc, t.args);
+            JS_FreeValue(ctx->ctx, global);
         }
+        if (JS_IsException(rv)) {
+            handle_timer_exception(ctx, owner_req);
+        } else {
+            JS_FreeValue(ctx->ctx, rv);
+        }
+        JS_FreeValue(ctx->ctx, t.fn);
+        if (t.args) {
+            for (int i = 0; i < t.argc; i++) JS_FreeValue(ctx->ctx, t.args[i]);
+            js_free(ctx->ctx, t.args);
+        }
+        ctx->timer_nesting_level = prev_nesting;
+        (void)drain_qjs_jobs(ctx, owner_req);
+        ctx->active_req = NULL;
+        return 1;
+    }
+
+    /* Interval timer: keep slot marked in_callback while running, dup fn/args across realloc. */
+    JamQjsTimerPayload *slot = &ctx->timer_payloads[found];
+    slot->in_callback = 1u;
+    slot->cancelled = 0u;
+    uint32_t nesting = slot->nesting_level;
+    uint8_t is_code_str = slot->is_code_str;
+    JSValue fn = JS_DupValue(ctx->ctx, slot->fn);
+    int argc = slot->argc;
+    JSValue *args = NULL;
+    if (argc > 0 && slot->args) {
+        args = (JSValue *)js_malloc(ctx->ctx, (size_t)argc * sizeof(JSValue));
+        if (args) {
+            for (int i = 0; i < argc; i++) args[i] = JS_DupValue(ctx->ctx, slot->args[i]);
+        } else {
+            argc = 0;
+        }
+    }
+
+    ctx->timer_nesting_level = nesting;
+    JSValue rv = JS_UNDEFINED;
+    if (is_code_str) {
+        size_t clen = 0;
+        const char *cs = JS_ToCStringLen(ctx->ctx, &clen, fn);
+        if (cs) {
+            rv = JS_Eval(ctx->ctx, cs, clen, "<interval>", JS_EVAL_TYPE_GLOBAL);
+            JS_FreeCString(ctx->ctx, cs);
+        } else {
+            rv = JS_EXCEPTION;
+        }
+    } else {
+        JSValue global = JS_GetGlobalObject(ctx->ctx);
+        rv = JS_Call(ctx->ctx, fn, global, argc, args);
+        JS_FreeValue(ctx->ctx, global);
+    }
+    if (JS_IsException(rv)) {
+        handle_timer_exception(ctx, owner_req);
     } else {
         JS_FreeValue(ctx->ctx, rv);
     }
-    JS_FreeValue(ctx->ctx, t.fn);
-    if (t.args) {
-        for (int i = 0; i < t.argc; i++) {
-            JS_FreeValue(ctx->ctx, t.args[i]);
+    JS_FreeValue(ctx->ctx, fn);
+    if (args) {
+        for (int i = 0; i < argc; i++) JS_FreeValue(ctx->ctx, args[i]);
+        js_free(ctx->ctx, args);
+    }
+    ctx->timer_nesting_level = prev_nesting;
+
+    /* Re-find slot (array may have reallocated during callback). */
+    size_t rf = ctx->timer_payload_len;
+    for (size_t i = 0; i < ctx->timer_payload_len; i++) {
+        if (ctx->timer_payloads[i].active && ctx->timer_payloads[i].id == timer_id) {
+            rf = i;
+            break;
         }
-        js_free(ctx->ctx, t.args);
+    }
+    if (rf < ctx->timer_payload_len) {
+        JamQjsTimerPayload *s2 = &ctx->timer_payloads[rf];
+        s2->in_callback = 0u;
+        int stop = s2->cancelled || !ctx->outbox ||
+                   (owner_req && (owner_req->is_timeout || owner_req->has_exception ||
+                                  (owner_req->interrupt_flag && *owner_req->interrupt_flag != 0)));
+        if (stop) {
+            free_timer_slot(ctx, s2);
+            maybe_shrink_timer_payloads(ctx);
+        } else {
+            if (s2->nesting_level < 100u) s2->nesting_level += 1u;
+            uint32_t eff_delay = (s2->nesting_level > 5u && s2->delay_ms < 4u) ? 4u : s2->delay_ms;
+            uint64_t now_ns = jam_sched_outbox_next_timer_clock_ns(ctx->outbox);
+            uint64_t delta_ns = (uint64_t)eff_delay * 1000000ull;
+            uint64_t wake_at_ns = (delta_ns > UINT64_MAX - 1ull - now_ns)
+                ? (UINT64_MAX - 1ull)
+                : (now_ns + delta_ns);
+            JamSchedEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = JAM_SCHED_EV_ARM_QJS_TIMER;
+            ev.stream_id = s2->stream_id;
+            ev.op_id = s2->id;
+            ev.wake_at_ns = wake_at_ns;
+            if (jam_sched_outbox_push(ctx->outbox, &ev) != 0) {
+                free_timer_slot(ctx, s2);
+                maybe_shrink_timer_payloads(ctx);
+            }
+        }
     }
     (void)drain_qjs_jobs(ctx, owner_req);
     ctx->active_req = NULL;
@@ -1779,7 +2065,11 @@ void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
     }
     for (size_t i = 0; i < ctx->timer_payload_len; i++) {
         if (ctx->timer_payloads[i].active && ctx->timer_payloads[i].stream_id == stream_id) {
-            free_timer_slot(ctx, &ctx->timer_payloads[i]);
+            if (ctx->timer_payloads[i].in_callback) {
+                ctx->timer_payloads[i].cancelled = 1u;
+            } else {
+                free_timer_slot(ctx, &ctx->timer_payloads[i]);
+            }
         }
     }
     maybe_shrink_timer_payloads(ctx);

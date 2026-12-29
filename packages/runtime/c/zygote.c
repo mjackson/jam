@@ -1562,6 +1562,18 @@ uint64_t jam_worker_drain_sched_events(JamWorkerRt *rt, JamSchedEvent *out, size
     return jam_sched_outbox_drain(rt->sched_outbox, out, out_cap);
 }
 
+uint64_t jam_worker_drain_logs(
+    JamWorkerRt *rt,
+    uint8_t *out_buf, size_t out_cap,
+    uint32_t *out_dropped, size_t out_dropped_cap
+) {
+    if (!rt || !rt->qjs_ctx) {
+        if (out_dropped && out_dropped_cap > 0) out_dropped[0] = 0u;
+        return 0;
+    }
+    return jam_qjs_drain_logs(rt->qjs_ctx, out_buf, out_cap, out_dropped, out_dropped_cap);
+}
+
 uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap) {
     if (!rt || !rt->qjs_ctx) {
         return 0;
