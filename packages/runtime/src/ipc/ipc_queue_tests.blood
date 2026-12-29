@@ -1,0 +1,205 @@
+namespace jam_runtime
+
+// The specification sees only the bytes still owed to the peer. Two complete
+// frames fit, including an exact fit, and a write can split any header.
+priv const FIFO_LIMIT: u64 = 26
+
+@derive(Eq, Hash, Show)
+priv struct WireFifo {
+    pending: Vec<u8>
+    sealed: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FifoAction { Body, End, WriteOne, WriteSeven, Block, Seal }
+
+@derive(Copy)
+priv struct FifoModel {}
+
+impl verify.Named<FifoAction> for FifoModel {
+    fn action_name(_m: FifoModel, a: FifoAction) -> str { "$a" }
+}
+
+impl verify.Model<WireFifo, FifoAction> for FifoModel {
+    fn init(_m: FifoModel, mut out: Vec<WireFifo>) {
+        out.push(WireFifo { pending: [], sealed: false })
+    }
+
+    fn actions(_m: FifoModel, s: WireFifo, mut out: Vec<FifoAction>) {
+        if !s.sealed {
+            out.push(.Body)
+            out.push(.End)
+            out.push(.Seal)
+        }
+        if !s.pending.is_empty() {
+            out.push(.WriteOne)
+            out.push(.WriteSeven)
+        }
+        out.push(.Block)
+    }
+
+    fn step(_m: FifoModel, s: WireFifo, a: FifoAction) -> Option<WireFifo> {
+        let next = s.clone()
+        match a {
+            .Body | .End => {
+                // Literal wire images keep the oracle independent of the IPC codec.
+                let frame: Vec<u8> = if a == .Body {
+                    [4, 3, 2, 1, 2, 0, 0, 0, 2, 0, 0, 0, 170, 85]
+                } else {
+                    [9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
+                }
+                if s.pending.len() + frame.len() <= FIFO_LIMIT {
+                    next.pending.append_move(move frame)
+                }
+            },
+            .WriteOne | .WriteSeven => {
+                let n: u64 = if a == .WriteOne { 1 } else { 7 }
+                next.pending.clear()
+                for i in n..s.pending.len() { next.pending.push(s.pending[i]) }
+            },
+            .Block => {},
+            .Seal => { next.sealed = true },
+        }
+        .Some(move next)
+    }
+
+    fn check(_m: FifoModel, s: WireFifo, mut broken: Vec<verify.FailureId>) {
+        if s.pending.len() > FIFO_LIMIT {
+            broken.push(verify.FailureId.invariant("fifo_limit", .Custom("over budget")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FifoPred { Sealed, Empty }
+@derive(Copy, Eq)
+priv enum FifoLaw { Writable }
+
+impl verify.Temporal<WireFifo, FifoAction, FifoPred, FifoLaw> for FifoModel {
+    fn holds(_m: FifoModel, p: FifoPred, s: WireFifo) -> bool {
+        if p == .Sealed { s.sealed } else { s.pending.is_empty() }
+    }
+    fn law(_m: FifoModel, a: FifoAction) -> Option<FifoLaw> {
+        if a == .WriteOne || a == .WriteSeven { .Some(.Writable) } else { .None }
+    }
+    fn properties(_m: FifoModel, mut props: Vec<verify.Property<FifoPred>>, mut fair: Vec<verify.Fairness<FifoLaw>>) {
+        props.push(.LeadsTo { trigger: .Sealed, response: .Empty })
+        fair.push(.Weak { law: .Writable })
+    }
+}
+
+// Preserve the consumed prefix in snapshots. Identical unread bytes can
+// have different offsets and hit different compaction paths on the next push.
+@derive(Eq)
+priv struct FifoSnapshot {
+    data: Vec<u8>
+    off: u64
+    sealed: bool
+}
+
+priv struct FifoSut {
+    q: IpcByteQueue
+    sealed: bool = false
+    accepted: bool = false
+    count_consumed: bool = false
+}
+
+impl verify.Snapshot<FifoSnapshot> for FifoSut {
+    fn save(sut: FifoSut) -> FifoSnapshot {
+        FifoSnapshot { data: sut.q.data.clone(), off: sut.q.off, sealed: sut.sealed }
+    }
+    fn restore(mut sut: FifoSut, move snap: FifoSnapshot) {
+        sut.q.data = snap.data.clone()
+        sut.q.off = snap.off
+        sut.sealed = snap.sealed
+    }
+}
+
+impl verify.Sut<WireFifo, FifoAction> for FifoSut {
+    fn reset(mut sut: FifoSut) {
+        sut.q = iq_new()
+        sut.sealed = false
+    }
+
+    fn apply(mut sut: FifoSut, a: FifoAction) fails { verify.Refused } {
+        sut.accepted = true
+        match a {
+            .Body | .End => {
+                let limit = if sut.count_consumed { FIFO_LIMIT - sut.q.off } else { FIFO_LIMIT }
+                sut.accepted = if a == .Body {
+                    iq_queue_frame(mut sut.q, 0x01020304, OP_REQ_BODY, 0, [170, 85], limit)
+                } else {
+                    iq_queue_frame(mut sut.q, 9, OP_STREAM_END, 0, [], limit)
+                }
+            },
+            .WriteOne | .WriteSeven => {
+                // Simulate a short fd_write_some followed by EAGAIN.
+                let n: u64 = if a == .WriteOne { 1 } else { 7 }
+                let rem = iq_len(sut.q)
+                sut.q.off += if n < rem { n } else { rem }
+                iq_maybe_compact(mut sut.q)
+            },
+            .Block => { iq_maybe_compact(mut sut.q) },
+            .Seal => { sut.sealed = true },
+        }
+    }
+
+    fn observe(sut: FifoSut) -> WireFifo {
+        let pending: Vec<u8> = []
+        for i in sut.q.off..sut.q.data.len() { pending.push(sut.q.data[i]) }
+        WireFifo { pending: move pending, sealed: sut.sealed }
+    }
+}
+
+test "verify IPC FIFO admission, compaction and eventual drain after the producer stops" {
+    let sp = verify.spec<FifoModel, WireFifo, FifoAction>(FifoModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "ipc-fifo", deadlock: true })
+    assert g.states_len() >= 150 && g.generated_edges() >= 650
+    sp.liveness(g, verify.LivenessOptions { name: "ipc-drain" })
+    let sut = FifoSut { q: iq_new() }
+    sp.refine_out(g, mut sut, verify.RefineOptions { name: "ipc-fifo-offsets" },
+        |s: WireFifo| -> WireFifo { s.clone() },
+        |s: WireFifo, a: FifoAction, code: FifoSut| -> bool {
+            let cost: u64 = if a == .Body { 14 } else if a == .End { 12 } else { 0 }
+            code.accepted == (s.pending.len() + cost <= FIFO_LIMIT)
+        },
+    )
+    sut.count_consumed = true
+    let bad = sp.try_conform(g, mut sut, verify.ConformOptions { name: "charge-written-prefix" })
+    verify.breaks("charge-written-prefix", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "property: IPC admission preserves the unread suffix at changing byte limits" {
+    verify.property(verify.TrialOptions { name: "ipc-budget", seed: 2481, trials: 200 }) { mut t =>
+        let q = iq_new()
+        let size = t.uint_span(0, 256)
+        for i in 0..size { q.data.push((i % 256).to_u8()) }
+        q.off = t.uint_span(0, size)
+        let start = q.off
+        let unread = size - start
+        let body: Vec<u8> = []
+        let n = t.uint_span(0, 128)
+        for _ in 0..n { body.push(t.uint_span(0, 255).to_u8()) }
+        let required = unread + 12 + n
+        let limit = match t.uint_span(0, 3) {
+            0 => 0u64,
+            1 => required,
+            2 => required - 1,
+            _ => t.uint_span(1, 512),
+        }
+        let ok = iq_queue_frame(mut q, 0x12345678, OP_RES_BODY, 0x4321, body, limit)
+        if ok != (limit == 0 || required <= limit) { return false }
+        if iq_len(q) != (if ok { required } else { unread }) { return false }
+        for i in 0..unread {
+            if q.data[q.off + i] != (start + i).to_u8() { return false }
+        }
+        if !ok { return true }
+        let pos = q.off + unread
+        if ipc_u32(q.data, pos) != 0x12345678 || ipc_u16(q.data, pos + 4) != OP_RES_BODY
+            || ipc_u16(q.data, pos + 6) != 0x4321 || ipc_u32(q.data, pos + 8).to_u64() != n { return false }
+        for i in 0..n {
+            if q.data[pos + 12 + i] != body[i] { return false }
+        }
+        true
+    }
+}
