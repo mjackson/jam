@@ -87,22 +87,106 @@ priv fn pool_read_counter(path: str) -> Option<u64> needs { JamRuntimeApi } {
     pool_parse_counter(text)
 }
 
-priv fn pool_sample_pressure(paths: [str]) -> PoolPressure needs { JamRuntimeApi } {
-    // Compare each ancestor's usage with its own limits. Parent usage may
-    // include siblings. Missing counters must not look like zero headroom.
+// Kernel counters are cumulative and scoped to a single cgroup. Never mix
+// parent and leaf deltas, and never count history before the first sample.
+@derive(Copy, Eq, Show)
+priv struct PoolCounters {
+    stalled_us: Option<u64> = .None
+    scanned: Option<u64> = .None
+    reclaimed: Option<u64> = .None
+    high: Option<u64> = .None
+}
+
+priv struct PoolLevel {
+    dir: str
+    last: PoolCounters
+}
+
+priv fn pool_delta(old: Option<u64>, value: Option<u64>) -> u64 {
+    let a = old ?? { return 0 }
+    let b = value ?? { return 0 }
+    if b >= a { b - a } else { 0 }
+}
+
+// Only a small subset of the fields are needed. Match whole field names,
+// including the distinction between pgscan and pgscan_direct.
+priv fn pool_field(text: str, key: str) -> Option<u64> {
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with(key) { continue }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() != 2 || fields[0] != key { continue }
+        let n = std.num.parse_u64(fields[1]) ?? { return .None }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn pool_psi_total(text: str) -> Option<u64> {
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with("some ") { continue }
+        for field in std.text.split_whitespace(line) {
+            if field.starts_with("total=") {
+                let value = std.text.strip_prefix(field, "total=") ?? { return .None }
+                let n = std.num.parse_u64(value) ?? { return .None }
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pool_read_text(path: str, size: u64) -> str needs { JamRuntimeApi } {
+    let buf: Vec<u8> = Vec.with_capacity(size)
+    buf.resize_u8(size, 0)
+    let n = JamRuntimeApi.read_file(path, mut buf)
+    if n <= 0 || n.to_u64() >= size { return "" }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}
+
+priv fn pool_counters(dir: str) -> PoolCounters needs { JamRuntimeApi } {
+    let stats = pool_read_text("$dir/memory.stat", 8192)
+    PoolCounters {
+        stalled_us: pool_psi_total(pool_read_text("$dir/memory.pressure", 512)),
+        scanned: pool_field(stats, "pgscan"),
+        reclaimed: pool_field(stats, "pgsteal"),
+        high: pool_field(pool_read_text("$dir/memory.events", 512), "high"),
+    }
+}
+
+priv fn pool_feedback(near_soft: bool, prev: PoolCounters, cur: PoolCounters) -> PoolPressure {
+    let stalled = pool_delta(prev.stalled_us, cur.stalled_us)
+    let scanned = pool_delta(prev.scanned, cur.scanned)
+    let freed = pool_delta(prev.reclaimed, cur.reclaimed)
+    let high = pool_delta(prev.high, cur.high)
+    let inefficient = scanned >= 32 && freed <= (scanned - 1) / 2
+    // A stall accompanied by unsuccessful reclaim can occur even without
+    // a finite memory.high. Ignore scan volume when pages are easily freed.
+    if inefficient && stalled >= 1000 { return .Tight }
+    if !near_soft { return .Room }
+    if stalled >= 1000 || (inefficient && high > 0) || high >= 128 { return .Tight }
+    if cur.stalled_us.is_none() && cur.high.is_none() && cur.scanned.is_none() {
+        return .Tight
+    }
+    .Hold
+}
+
+priv fn pool_sample_pressure(mut levels: Vec<PoolLevel>) -> PoolPressure needs { JamRuntimeApi } {
     let result = PoolPressure.Room
-    for dir in paths {
-        let high = pool_read_counter("$dir/memory.high")
-        let hard = pool_read_counter("$dir/memory.max")
-        let h = high ?? 18446744073709551615u64
-        let m = hard ?? 18446744073709551615u64
-        let limit = if h < m { h } else { m }
-        if limit == 18446744073709551615u64 { continue }
+    for i in 0..levels.len() {
+        let dir = levels[i].dir
         let used = pool_read_counter("$dir/memory.current") ?? { continue }
-        match pool_pressure(used, limit) {
-            .Tight => return .Tight,
-            .Hold => result = .Hold,
-            .Room => {},
+        let hard = pool_read_counter("$dir/memory.max") ?? 18446744073709551615u64
+        let soft = pool_read_counter("$dir/memory.high") ?? 18446744073709551615u64
+        let hard_state = pool_pressure(used, hard)
+        let soft_state = pool_pressure(used, soft)
+        let cur = pool_counters(dir)
+        let signal = pool_feedback(soft_state == .Tight, levels[i].last, cur)
+        levels[i].last = cur
+        // Preserve the hard-limit guard: waiting for a stall there risks OOM.
+        if hard_state == .Tight || signal == .Tight {
+            result = .Tight
+        } else if result == .Room && (hard_state == .Hold || soft_state != .Room) {
+            result = .Hold
         }
     }
     result

@@ -33,6 +33,7 @@ priv const TOKEN_KIND_LISTENER: u8 = 1u8
 priv const TOKEN_KIND_CLIENT: u8 = 2u8
 priv const TOKEN_KIND_WORKER: u8 = 3u8
 priv const TOKEN_KIND_LAUNCHER: u8 = 4u8
+priv const TOKEN_KIND_MEMORY: u8 = 5u8
 
 priv const HTTP_DEFAULT_CPU_MS: u32 = 5000
 priv const HTTP_DEFAULT_WALL_MS: u32 = 15000
@@ -952,8 +953,7 @@ priv struct HostServer {
     launch_failed: bool
     launch_writable: bool
     pool: WorkerPoolSm
-    memory_paths: Vec<str>
-    next_memory_ns: u64
+    memory: HostMemory
     workers: Vec<HostWorkerSlot>
     clients: Vec<HostClientSlot>
     free_clients: Vec<u32>
@@ -2137,6 +2137,52 @@ priv fn hs_has_pending_tx(hs: HostServer) -> bool {
     false
 }
 
+priv struct HostMemory {
+    levels: Vec<PoolLevel>
+    watch_fd: i32 = -1
+    interval_ms: i32 = 0
+    next_ns: u64 = 0
+}
+
+priv fn hs_memory_new(enabled: bool, ev_fd: i32) -> HostMemory needs { JamRuntimeApi } {
+    let mem = HostMemory { levels: Vec.new() }
+    if !enabled { return move mem }
+    let paths = pool_memory_paths()
+    let watching = true
+    for dir in paths {
+        mem.levels.push(PoolLevel { dir: dir.clone(), last: pool_counters(dir) })
+        if !watching { continue }
+        for name in ["memory.high", "memory.max", "memory.events"] {
+            let fd = JamRuntimeApi.watch_changes(mem.watch_fd, "$dir/$name")
+            if fd < 0 {
+                watching = false
+                break
+            }
+            mem.watch_fd = fd
+        }
+    }
+    if mem.levels.is_empty() { return move mem }
+    let token = conn_token_pack(TOKEN_KIND_MEMORY, 1, 0)
+    if !watching || JamRuntimeApi.ev_ctl(ev_fd, JAM_EV_ADD, mem.watch_fd, JAM_EV_READ, token) != 0 {
+        if mem.watch_fd >= 0 { JamRuntimeApi.fd_close(mem.watch_fd) }
+        mem.watch_fd = -1
+    }
+    // Check once on the first turn. With headroom, notifications and the
+    // existing housekeeping sweep suffice; there is no extra periodic wake.
+    mem.interval_ms = POOL_SAMPLE_MS
+    move mem
+}
+
+priv fn hs_sample_memory(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi } {
+    let signal = pool_sample_pressure(mut hs.memory.levels)
+    hs_apply_pressure(mut hs, signal, now_ns)
+    let delay = if hs.pool.total_live > hs.pool.admission_ceiling { 5 }
+        else if signal != .Room || hs.pool.admission_ceiling < hs.pool.max_workers || hs.memory.watch_fd < 0 { POOL_SAMPLE_MS }
+        else { 0 }
+    hs.memory.interval_ms = delay
+    hs.memory.next_ns = now_ns + delay.to_u64() * 1000000
+}
+
 priv fn hs_apply_pressure(mut hs: HostServer, signal: PoolPressure, now_ns: u64) needs { JamRuntimeApi } {
     hs.pool.admission_ceiling = pool_next_ceiling(
         hs.pool.max_workers, hs.pool.admission_ceiling, hs.pool.total_live, signal,
@@ -2159,8 +2205,8 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
     hs_sync_listener_ev(mut hs)
 
     // Wake during quiet periods too, before the next burst starts.
-    let interval = if hs.pool.total_live > hs.pool.admission_ceiling { 5 } else { POOL_SAMPLE_MS }
-    let wait_ms = if !hs.memory_paths.is_empty() && (timeout_ms < 0 || timeout_ms > interval) {
+    let interval = hs.memory.interval_ms
+    let wait_ms = if interval > 0 && (timeout_ms < 0 || timeout_ms > interval) {
         interval
     } else { timeout_ms }
     let ready = JamRuntimeApi.ev_wait(hs.ev_fd, mut tokens, mut events, wait_ms)
@@ -2173,18 +2219,27 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
     }
     let now_ns = JamRuntimeApi.now_ns()
 
-    if !hs.memory_paths.is_empty() && now_ns >= hs.next_memory_ns {
-        let signal = pool_sample_pressure(hs.memory_paths)
-        hs_apply_pressure(mut hs, signal, now_ns)
-        // Space out successive batches, including when every slot is busy.
-        let delay = if hs.pool.total_live > hs.pool.admission_ceiling { 5 } else { POOL_SAMPLE_MS }
-        hs.next_memory_ns = now_ns + delay.to_u64() * 1000000
+    if interval > 0 && now_ns >= hs.memory.next_ns {
+        hs_sample_memory(mut hs, now_ns)
     }
 
     // First pass: service worker events so ready responses unblock clients immediately.
     for i in 0..ready.to_u64() {
         let tok = tokens[i]
         let ev = events[i]
+        if conn_token_kind(tok) == TOKEN_KIND_MEMORY {
+            // Coalesce changes at all levels. No event payload is trusted or
+            // decoded. Re-read the counters after draining the notification.
+            let fd = hs.memory.watch_fd
+            if fd < 0 { continue }
+            let n = JamRuntimeApi.fd_read(fd, mut hs.rx_scratch)
+            if (ev & (JAM_EV_HUP | JAM_EV_ERR)) != 0 || (n <= 0 && n != -2) {
+                JamRuntimeApi.fd_close(fd)
+                hs.memory.watch_fd = -1
+            }
+            if hs.memory.interval_ms == 0 { hs_sample_memory(mut hs, now_ns) }
+            continue
+        }
         if conn_token_kind(tok) == TOKEN_KIND_LAUNCHER {
             if hs.launch_failed { continue }
             if (ev & (JAM_EV_ERR | JAM_EV_HUP)) != 0 {
@@ -2482,6 +2537,9 @@ priv fn hs_step(mut hs: HostServer, mut tokens: [u64], mut events: [u32], timeou
     hs_flush_dirty_workers(mut hs, now_ns)
 
     if now_ns >= hs.last_sweep_ns && (now_ns - hs.last_sweep_ns) >= HTTP_SWEEP_INTERVAL_NS {
+        if hs.memory.interval_ms == 0 && !hs.memory.levels.is_empty() {
+            hs_sample_memory(mut hs, now_ns)
+        }
         hs_coarse_sweep(mut hs, now_ns)
     }
 
@@ -2566,8 +2624,7 @@ priv fn hs_new_common(
         launch_failed: false,
         launch_writable: false,
         pool: move pool,
-        memory_paths: if use_pool { pool_memory_paths() } else { [] },
-        next_memory_ns: now,
+        memory: hs_memory_new(use_pool, ev_fd),
         workers: move workers,
         clients: Vec.new(),
         free_clients: Vec.new(),
@@ -2597,6 +2654,10 @@ priv fn hs_shutdown(mut hs: HostServer) needs { JamRuntimeApi } {
         if hs.workers[wi].phase != .Vacant {
             hs_stop_worker_slot(mut hs, wi, false, now)
         }
+    }
+    if hs.memory.watch_fd >= 0 {
+        JamRuntimeApi.fd_close(hs.memory.watch_fd)
+        hs.memory.watch_fd = -1
     }
     for i in 0..hs.artifact_fds.len() { JamRuntimeApi.fd_close(hs.artifact_fds[i]) }
     hs.artifact_fds.clear()
