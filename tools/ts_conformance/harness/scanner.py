@@ -8,8 +8,12 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+for _p in (
+    str(Path(__file__).resolve().parents[3] / "scripts"),
+    str(Path(__file__).resolve().parent),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from driver import build_driver  # noqa: E402
 from lib.common import run_checked  # noqa: E402
 from upstream import build_reference, inputs, numeric_cases, scanner_cases  # noqa: E402

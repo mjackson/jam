@@ -15,8 +15,12 @@ import sys
 import tempfile
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+for _p in (
+    str(Path(__file__).resolve().parents[3] / "scripts"),
+    str(Path(__file__).resolve().parent),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from driver import TIMEOUT_SEC, build_driver, sources  # noqa: E402
 from lib.common import run_checked, write_atomic  # noqa: E402
 from upstream import REVISION, build_reference, build_tsc, git  # noqa: E402

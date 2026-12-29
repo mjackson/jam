@@ -17,7 +17,9 @@ APPS_DIR = REPO_ROOT / "tests" / "apps"
 JAM_BIN = REPO_ROOT / "jam"
 BUNDLE_TEST_BIN = REPO_ROOT / ".cache" / "jam-bundle-test"
 
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 from lib.common import ManagedProcess, free_port, http_request, run_checked  # noqa: E402
 
 NODE_EVAL_ESM_SCRIPT = r"""
@@ -223,6 +225,7 @@ def _run_node_esm(
         cwd=REPO_ROOT,
         input_bytes=json.dumps(requests).encode("utf-8"),
         timeout=30,
+        label="Node ESM execution",
     )
     return json.loads(result_path.read_text(encoding="utf-8"))
 

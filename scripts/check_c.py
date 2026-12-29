@@ -25,7 +25,9 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 
 ALLOWED_FILES: tuple[str, ...] = (
@@ -255,7 +257,7 @@ def scan_forbidden_patterns(
 def resolve_darwin_openssl_include() -> str:
     """Locate OpenSSL 3 include directory on macOS."""
     prefix = resolve_darwin_openssl_prefix(
-        required_subdir="include", fallback="/opt/homebrew/opt/openssl@3"
+        required_path="include", fallback="/opt/homebrew/opt/openssl@3"
     )
     return f"{prefix}/include"
 

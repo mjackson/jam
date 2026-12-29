@@ -23,8 +23,12 @@ import traceback
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+for _p in (
+    str(Path(__file__).resolve().parents[2] / "scripts"),
+    str(Path(__file__).resolve().parent),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from http_cpus import placement, unique  # noqa: E402
 from http_report import reports, window_stats  # noqa: E402
 from lib.common import free_port, http_request, run_checked, sha256_bytes, sha256_file  # noqa: E402

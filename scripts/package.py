@@ -318,7 +318,9 @@ def _smoke_test(
 
 
 def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
-    openssl_prefix = resolve_darwin_openssl_prefix(required_subdir="lib/libcrypto.a")
+    openssl_prefix = resolve_darwin_openssl_prefix(
+        required_path="lib/libcrypto.a", prefer_brew=True
+    )
     static_lib_dir = temp / "openssl-static-lib"
     static_lib_dir.mkdir(parents=True, exist_ok=True)
     (static_lib_dir / "libcrypto.a").symlink_to(openssl_prefix / "lib" / "libcrypto.a")

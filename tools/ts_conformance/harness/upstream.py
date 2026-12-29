@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[3] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 from lib.common import host_target, run_checked  # noqa: E402
 
 VERSION = "7.1.2"
@@ -123,7 +125,7 @@ def build_reference(name: str) -> str:
         adapters.append("traces.go")
 
     h = hashlib.sha256()
-    h.update(f"{host_target().replace('-', ':')}:{REVISION}:{cwd.resolve()}\n".encode("utf-8"))
+    h.update(f"{host_target().replace('-', ':', 1)}:{REVISION}:{cwd.resolve()}\n".encode("utf-8"))
     harness_dir = Path("tools/ts_conformance/harness")
     for source in adapters:
         h.update(f"{source}\0".encode("utf-8"))
@@ -152,7 +154,7 @@ def build_tsc() -> str:
 
     h = hashlib.sha256()
     h.update(
-        f"{host_target().replace('-', ':')}:{REVISION}:{cwd.resolve()}\ntsc-binary\n".encode(
+        f"{host_target().replace('-', ':', 1)}:{REVISION}:{cwd.resolve()}\ntsc-binary\n".encode(
             "utf-8"
         )
     )
