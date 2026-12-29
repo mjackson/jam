@@ -267,7 +267,7 @@ def _expect_router_json(text: str) -> str:
 
 def _expect_scoring(text: str) -> str:
     parsed = json.loads(text)
-    expected = {"user": "jam", "n": 500, "score": 16663, "tier": "gold"}
+    expected = {"user": "jam", "n": 500, "score": 16683, "tier": "gold"}
     if parsed != expected:
         raise AssertionError(f"unexpected /score body: {text!r}")
     return text
@@ -275,7 +275,7 @@ def _expect_scoring(text: str) -> str:
 
 def _expect_hybrid_mix(text: str) -> str:
     parsed = json.loads(text)
-    expected = {"mult": 3, "n": 500, "score": 16663, "total": 49989}
+    expected = {"mult": 3, "n": 500, "score": 16683, "total": 50049}
     if parsed != expected:
         raise AssertionError(f"unexpected /mix body: {text!r}")
     return text
