@@ -51,10 +51,11 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev mak
    blood pkg fetch
    ```
 
-4. Fetch the pinned Web Platform Tests (WPT) fixtures (also fetched automatically by `make test` and `make wpt`):
+4. Fetch the pinned Web Platform Tests (WPT) and upstream Node.js compatibility fixtures (also fetched automatically by `make test`, `make wpt`, and `make node-compat`):
 
    ```sh
    make wpt-fixtures
+   make node-tests-fixtures
    ```
 
 ## Building
@@ -62,12 +63,12 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev mak
 ```sh
 make build        # runs check-c, then builds ./jam
 make package      # builds a clean relocatable release archive + .sha256 in .cache/dist/ and runs a relocated smoke test
-make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-bench, and .cache/jam-ts-conformance
+make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-node-compat, .cache/jam-bench, and .cache/jam-ts-conformance
 ```
 
 ## Repository Layout
 
-The Blood workspace (`workspace.blood`) contains eight members:
+The Blood workspace (`workspace.blood`) contains nine members:
 
 | Path | Package | Purpose |
 | --- | --- | --- |
@@ -77,6 +78,7 @@ The Blood workspace (`workspace.blood`) contains eight members:
 | `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
 | `packages/cli` | `jam` | Public CLI entrypoint (`packages/cli/src/main.blood`). |
 | `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
+| `tools/node_compat` | `jam_node_compat` | Internal upstream Node.js compatibility runner (builds to `.cache/jam-node-compat`, pinned in `tools/node_compat/pin.json`, configured via `tools/node_compat/manifest.json`). |
 | `tools/bench` | `jam_bench` | Internal cold-start, worker density, and IPC throughput benchmark runner (builds to `.cache/jam-bench`). |
 | `tools/ts_conformance` | `jam_ts_conformance` | Internal upstream TypeScript conformance CLI and harness (`tools/ts_conformance/harness/`). |
 
@@ -109,6 +111,17 @@ make changes-preview    # preview the next version and CHANGELOG.md section
 make wpt                           # run WPT suites listed in tools/wpt/manifest.json
 make wpt WPT_ARGS="--filter url"   # pass arguments through to .cache/jam-wpt
 make wpt-report                    # print a Markdown coverage summary
+```
+
+### Upstream Node.js Compatibility
+
+`make node-tests-fixtures` fetches a minimal sparse checkout of upstream `nodejs/node` tests at the Active LTS release pinned in `tools/node_compat/pin.json` into `.cache/node-tests`.
+
+```sh
+make node-compat                                  # run suites in tools/node_compat/manifest.json + drift check
+make node-compat NODE_COMPAT_ARGS="--suite buffer" # run one suite
+make node-compat-report                           # print a Markdown coverage summary
+make node-compat-update                           # check for a newer Active LTS release and print a diff report
 ```
 
 ### Upstream TypeScript 7.1.2 Conformance

@@ -1,6 +1,6 @@
 # Appendix B: Node.js API Compatibility
 
-`jam` is a Web Standards–first, OS-sandboxed worker runtime. Direct host filesystem, raw network socket, and process-spawning APIs are intentionally disallowed by the sandbox. Supported Node.js built-in modules (`node:events`, `node:util`, and `node:buffer`) require the explicit `node:` prefix; bare specifiers continue resolving via `node_modules/`.
+`jam` is a Web Standards–first, OS-sandboxed worker runtime. Direct host filesystem, raw network socket, and process-spawning APIs are intentionally disallowed by the sandbox. Supported Node.js built-in modules (`node:events`, `node:util`, `node:buffer`, and `node:test`) are tested against <!-- node-compat-pin:start -->Node.js `v26.15.1` ("Lithium" Active LTS)<!-- node-compat-pin:end -->. Explicit `node:` specifiers always resolve to Jam's native built-ins; bare specifiers (`events`, `util`, `buffer`) automatically fall back to Jam's native built-ins when not installed in `node_modules/` (`node:test` always requires the explicit `node:` prefix).
 
 Every entry below links to its official Node.js documentation.
 
@@ -27,6 +27,7 @@ Every entry below links to its official Node.js documentation.
 | [`node:crypto`](https://nodejs.org/api/crypto.html) | ❌ Not supported | Planned; use Web Crypto ([`crypto` / `SubtleCrypto`](./appendix-a-web-apis.md)) in the meantime. |
 | [`node:events`](https://nodejs.org/api/events.html) | 🟡 Partial | `EventEmitter`, `once()`, `listenerCount()`, `getEventListeners()`, `setMaxListeners()`, `addAbortListener()`, `errorMonitor`, `captureRejectionSymbol`, and `defaultMaxListeners` ([details](#nodeevents)). |
 | [`node:util`](https://nodejs.org/api/util.html) | 🟡 Partial | `promisify`, `callbackify`, `TextEncoder`, `TextDecoder`, `inspect`, `format`, `formatWithOptions`, `inherits`, `deprecate`, `stripVTControlCharacters`, and `types` ([details](#nodeutil)). |
+| [`node:test`](https://nodejs.org/api/test.html) | 🟡 Partial | `test`, `describe`, `suite`, `it`, lifecycle hooks, `t.assert`, `t.plan`, `mock`, and `run()` ([details](#nodetest)). Requires explicit `node:test` specifier. |
 | [`node:sqlite`](https://nodejs.org/api/sqlite.html) | ❌ Not supported | Planned (sandboxed over per-worker VFS). |
 | [`node:url`](https://nodejs.org/api/url.html) | ❌ Not supported | Planned; use Web [`URL` and `URLSearchParams`](./appendix-a-web-apis.md) globals in the meantime. |
 | [`node:timers`](https://nodejs.org/api/timers.html) | ❌ Not supported | Planned (including `node:timers/promises`); use global [`setTimeout()` / `clearTimeout()` / `setInterval()` / `clearInterval()`](./appendix-a-web-apis.md) in the meantime. |
@@ -82,6 +83,18 @@ Reference: [Node.js Util API](https://nodejs.org/api/util.html)
   - `promisify` (with `promisify.custom`), `callbackify`, `TextEncoder`, `TextDecoder`, `inspect` (cycle-safe with `inspect.custom` and `inspect.defaultOptions`), `format`, `formatWithOptions`, `inherits`, `deprecate`, `stripVTControlCharacters`, and `types` predicates for core JS/Web types (`Date`, `RegExp`, `Map`, `Set`, `Promise`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `TypedArray` variants, errors, proxies, boxed primitives, and `CryptoKey`).
 - **Not supported:**
   - `parseArgs`, `styleText`, `debuglog`, `getSystemErrorName`, `isDeepStrictEqual`, `MIMEType`, `MIMEParams`, and `types.isExternal` / `types.isModuleNamespaceObject` / `types.isAsyncFunction` / `types.isGeneratorFunction` / `types.isGeneratorObject` / `types.isWeakMap` / `types.isWeakSet`.
+
+### `node:test`
+
+Reference: [Node.js Test Runner API](https://nodejs.org/api/test.html)
+
+- **Supported:**
+  - Default callable `test` export and named exports `test`, `describe`, `suite`, `it` (with `.skip`, `.todo`, `.only`), `before`, `after`, `beforeEach`, `afterEach`, `mock`, and `run()`.
+  - Sequential execution of sync, Promise-returning, and callback-style `(t, done)` tests with auto-scheduled microtask draining and `await run()` returning `{ passed, failed, skipped, todo, total, failures }`.
+  - `TestContext` (`t`): `name`, `fullName`, `signal` (`AbortSignal` aborted during teardown), `skip()`, `todo()`, `diagnostic()`, `plan()`, `before`/`after`/`beforeEach`/`afterEach`, nested `t.test()`, built-in `t.assert` (`ok`, `strictEqual`, `notStrictEqual`, `equal`, `notEqual`, `deepStrictEqual`, `notDeepStrictEqual`, `deepEqual`, `notDeepEqual`, `throws`, `doesNotThrow`, `rejects`, `doesNotReject`, `match`, `doesNotMatch`, `ifError`, `fail`), and auto-restored `t.mock`.
+  - `MockTracker` (`mock` and `t.mock`): `fn()`, `method()`, `reset()`, `restoreAll()`, `.mock.calls`, `.mock.callCount()`, `.mock.mockImplementation()`, `.mock.mockImplementationOnce()`, `.mock.resetCalls()`, and `.mock.restore()`.
+- **Not supported:**
+  - Concurrency / worker-thread isolation (`isolation`, `concurrency`), file discovery CLI (`node --test`), reporters (`node:test/reporters`), snapshot testing, and `mock.timers` / `mock.module` / `mock.getter` / `mock.setter`.
 
 ---
 
