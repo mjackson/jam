@@ -1770,6 +1770,13 @@ test "response writer keeps a pending socket through a sweep and revives reads a
             hs.clients[0].rx_spill.push(1)
             assert !hs_submit_write(mut hs, pipe, 0, 2)
             hs.clients[0].rx_spill.clear()
+            hs.clients[0].in_flight_ka = false
+            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            hs.clients[0].in_flight_ka = true
+            hs.tx_cork.resize_u8(HTTP_WRITER_BYTES + 1, 0)
+            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            hs.tx_cork.resize_u8(3, 0)
+            assert hs.pending_writes == 0 && hs.served == 0
             assert hs_submit_write(mut hs, pipe, 0, 2)
             assert !hs_submit_write(mut hs, pipe, 0, 2)
             assert hs_has_pending_tx(hs) && hs.clients[0].sm.phase == .WritingResponse
@@ -3388,4 +3395,105 @@ test "regressions: RFC 9112 header end-of-buffer CTL, HTTP/1.0 TE rejection, ear
         hs4.clients.clear()
         hs_shutdown(mut hs4)
     }
+}
+
+test "SHM replies detach once and survive worker reuse while the client write is pending" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        if JamRuntimeApi.supports_reuseport_lb() == 0 { return }
+        let (art, path) = hs_test_compile_artifact("shm_reply", "export default { fetch(req) { return new Response('reply:' + req.url); } };")
+        let cfg = config_for_single_worker("a.jam")
+        cfg.max_connections = 8
+        cfg.max_workers = 4
+        cfg.workers[0].max_workers_per_tenant = 4
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { assert false; return }
+        let z = zygote_start()
+        assert !z.is_null()
+        let hs = hs_new_common(-1, true, z, cfg, router, [move art], 0) ?? { assert false; return }
+        let tokens: [u64; 64] = [0; 64]
+        let events: [u32; 64] = [0; 64]
+        let peers: Vec<i32> = []
+        let deadline = JamRuntimeApi.now_ns() + 15000000000u64
+        assert hs.shm_done_efd >= 0
+        for ci in 0..5u64 {
+            let fds: [i32; 2] = [-1, -1]
+            assert JamRuntimeApi.socketpair(mut fds) == 0
+            assert hs_alloc_client(mut hs, fds[0], JamRuntimeApi.now_ns())
+            assert JamRuntimeApi.fd_set_nonblocking(fds[1]) == 0
+            peers.push(fds[1])
+        }
+        // Dispatch a whole wave before polling, forcing four distinct workers.
+        for ci in 0..4u64 {
+            let req: [u8] = "GET /warm HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+            assert http_conn_sm_on_bytes(mut hs.clients[ci].sm, req.len())
+            hs_try_handle_client_buf(mut hs, ci, req, false, JamRuntimeApi.now_ns())
+        }
+        while hs.served < 4 && JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.served == 4 && hs.pool.total_live == 4
+        for ci in 0..4u64 {
+            let buf = hs_test_read_all_nb(peers[ci])
+            assert (std.text.from_utf8(buf) ?? "").ends_with("reply:/warm")
+            let text = "GET /job-$ci HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+            let req: [u8] = text
+            assert http_conn_sm_on_bytes(mut hs.clients[ci].sm, req.len())
+            hs_try_handle_client_buf(mut hs, ci, req, false, JamRuntimeApi.now_ns())
+        }
+        assert hs.shm_busy_workers.len() == 4
+        let request: [u8] = "GET /next HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert http_conn_sm_on_bytes(mut hs.clients[4].sm, request.len())
+        hs_try_handle_client_buf(mut hs, 4, request, false, JamRuntimeApi.now_ns())
+        assert hs.pool.total_waiters == 1
+
+        // A single queue slot and no consumer force all other replies inline.
+        let writer = Option.Some(HttpWriter { tx: std.sync.Channel.new(1), rx: std.sync.Channel.new(1) })
+        while !hs.shm_busy_workers.is_empty() && JamRuntimeApi.now_ns() < deadline {
+            hs_set_all_shm_host_sleeping(hs, 1)
+            if hs_poll_shm_completions(mut hs, JamRuntimeApi.now_ns(), writer) == 0 {
+                assert wait_readable_timeout(hs.shm_done_efd, 5000) == 1
+                JamRuntimeApi.eventfd_drain(hs.shm_done_efd)
+            }
+        }
+        assert hs.shm_busy_workers.is_empty()
+        assert hs.pending_writes == 1 && hs.served == 8
+        for wi in 0..4u64 { assert !hs.pool.slots[wi].busy }
+        hs_drain_waiters(mut hs, JamRuntimeApi.now_ns())
+        assert hs.pool.total_waiters == 0 && hs.pool.total_live == 4
+        assert hs.shm_busy_workers.len() == 1 && hs.pending_writes == 1
+        hs.tx_cork.clear()
+        hs.rx_scratch[0] = 0
+        if writer is .Some(pipe) {
+            std.sync.Channel.close(pipe.tx)
+            hs_writer(pipe.tx, pipe.rx)
+            hs_collect_writes(mut hs, pipe, JamRuntimeApi.now_ns(), false)
+        }
+        hs_release_writer(move writer)
+        assert hs.pending_writes == 0 && hs.served == 8
+        for ci in 0..4u64 {
+            let bytes = hs_test_read_all_nb(peers[ci])
+            assert (std.text.from_utf8(bytes) ?? "").ends_with("reply:/job-$ci")
+            assert hs.clients[ci].sm.requests_served == 2
+        }
+        while hs.served < 9 && JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        let last = hs_test_read_all_nb(peers[4])
+        assert (std.text.from_utf8(last) ?? "").ends_with("reply:/next")
+        assert hs.served == 9 && pool_sm_invariants_hold(hs.pool)
+        hs_shutdown(mut hs)
+        for fd in peers { JamRuntimeApi.fd_close(fd) }
+        zygote_stop(mut z)
+        worker_unlink(path)
+    }
+}
+
+test "SHM handoffs stay local for small batches and share work when callers queue" {
+    assert !hs_can_overlap_shm(1, 0, 0)
+    assert !hs_can_overlap_shm(3, 1, 0)
+    assert hs_can_overlap_shm(4, 0, 2)
+    assert hs_can_overlap_shm(4, 1, 1)
+    assert !hs_can_overlap_shm(4, 1, 2)
+    assert hs_can_overlap_shm(8, 10, 3)
+    assert !hs_can_overlap_shm(8, 10, 4)
 }
