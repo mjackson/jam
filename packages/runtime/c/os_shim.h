@@ -71,6 +71,12 @@ int32_t jam_os_watch_changes(int32_t fd, const uint8_t *path, size_t path_len);
 int64_t jam_os_read_file(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap);
 int32_t jam_os_write_file(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len);
 void jam_os_unlink(const uint8_t *path, size_t path_len);
+uint64_t jam_os_raise_nofile(uint64_t target);
+int32_t jam_os_prewarm_fdtable(uint32_t target_fd);
+uint64_t jam_os_rlimit_nproc(void);
+uint64_t jam_os_host_memory_bytes(void);
+uint32_t jam_os_available_cpus(void);
+int32_t jam_os_is_linux(void);
 int32_t jam_os_compile_ll_rlimit(
     const uint8_t *ll_bytes, size_t ll_len,
     const uint8_t *out_path, size_t out_path_len

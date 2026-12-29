@@ -13,14 +13,13 @@ jam serve [<jam.json|worker.jam|worker.ts|worker.js>] [flags]
 - CLI flags override values from `jam.json`:
   - `--host <addr>` (default `127.0.0.1`)
   - `--port <1-65535>` (default `8787`)
-  - `--max-workers <1-1024>` (default `64`)
-  - `--max-workers-per-tenant <0-1024>` (default `8`; `0` = elastic up to `max_workers`)
-  - `--max-concurrent-requests <1-64>` (default `16`)
+  - `--max-workers <1-4096>` (default: auto-sized up to `4096` within host/cgroup limits)
+  - `--max-workers-per-tenant <0-4096>` (default `8` for multi-worker configs, `0` = elastic up to `max_workers` for single-worker deployments)
   - `--max-memory <size>` (default `16mb`; accepts `b`/`kb`/`mb`/`gb`)
   - `--max-cpu <dur>` (default `50ms`; accepts `us`/`ms`/`s`/`m`/`h`)
   - `--max-wall-time <dur>` (default `15s`)
   - `--idle-timeout <dur>` (default `30s`; `0` disables age-based shutdown)
-  - `--max-connections <1-65535>` (default `1024`)
+  - `--max-connections <1-65535>` (default: auto-sized up to `16384` within FD headroom)
 
 ## `jam.json` (JSONC) Configuration
 
@@ -37,7 +36,6 @@ jam serve [<jam.json|worker.jam|worker.ts|worker.js>] [flags]
   "max_response": "4mb",
   "max_workers": 64,
   "max_workers_per_tenant": 8,
-  "max_concurrent_requests": 16,
   "idle_timeout": "30s",
   "max_connections": 1024,
   "workers": {
@@ -71,8 +69,10 @@ Incoming requests are routed by normalized `Host` header (case-insensitive, port
 
 ## Sticky Worker Pooling & Runtime Limits
 
-- **Scale-to-zero & sticky reuse:** Workers start from a clean, pre-warmed template process on first request and stay strictly isolated per tenant. Requests reuse a warm worker up to `max_concurrent_requests` before scaling out to `max_workers_per_tenant`.
-- **Fair eviction.** At capacity, Jam retires the least recently used idle duplicate first. A tenant that already has a worker cannot displace another tenant’s last worker. A tenant with no live workers can take an idle slot even when every tenant has just one worker.
+- **Scale-to-zero, single-request isolation & sticky reuse:** Workers start from a clean, pre-warmed template process on first request and stay strictly isolated per tenant. Each warm worker executes at most one active inbound HTTP request at a time (sequential warm reuse across requests), while keeping framed IPC multiplexing for within-request async work. Faults (CPU/wall timeout, arena or QuickJS OOM, or leftover microtasks) recycle only the offending worker cleanly.
+- **Startup capacity auto-sizing & prewarm:** At startup, `jam serve` raises `RLIMIT_NOFILE`, probes host memory, CPU, `RLIMIT_NPROC`, and Linux cgroup v2/v1 (`memory.max`/`memory.high`, `pids.max`, `cpu.max`, `max_user_namespaces`) limits, deducts one FD per tenant for sealed `memfd`s on Linux, auto-sizes `max_workers` (up to `4096`) and `max_connections` (up to `16384`) when not explicitly configured, and pre-expands the Linux FD table once before serving.
+- **Bounded waiter queue & unassigned spare:** When all eligible workers are busy during a micro-burst, requests wait briefly in a bounded per-tenant FIFO checkout queue instead of returning an immediate `503`. While headroom exists after traffic warms the pool, Jam keeps an optional pre-forked unassigned spare process ready to skip `fork()` on the next cold start without evicting any tenant.
+- **Fair eviction.** At capacity, Jam retires the least recently used idle duplicate first in `O(1)` time. A tenant that already has a worker cannot displace another tenant's last worker. A tenant with no live workers can take an idle slot even when every tenant has just one worker.
 - **Cold starts at capacity.** When a cold tenant displaces a worker, the new worker is usually a preferred eviction candidate until it gets another request. A tenant that returns soon after a cold replacement gets normal priority. This helps a burst of one-off requests leave room for returning tenants. Every eighth cold replacement uses ordinary least-recently-used ordering so older workers still rotate out. Jam never evicts a busy worker to make room for a new request.
 - **Linux memory pressure.** On Linux with cgroup v2, Jam watches for time lost waiting on memory and for signs that the kernel is struggling to free pages. Near the soft limit (`memory.high`), Jam can keep idle workers warm through a brief rise in usage if the kernel reports little pressure. If you lower `memory.high` and current usage exceeds the new limit by more than 3.125%, Jam immediately starts retiring idle workers. Near the hard limit (`memory.max`), Jam still trims at 95% usage to reduce the risk of an out-of-memory kill.
 - **Eviction and recovery.** Jam retires idle duplicates first and lets active requests finish. A later request to an evicted tenant starts a new worker. Setting `idle_timeout` to zero disables age-based shutdown only. When memory pressure subsides and visible limits have more than 20% headroom, Jam gradually allows new workers to start up to `max_workers`. The per-worker `max_memory` stays unchanged.

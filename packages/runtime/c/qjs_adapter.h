@@ -42,8 +42,9 @@ int32_t jam_qjs_eval_utf8(
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
 const struct JamWebClasses *jam_qjs_web_classes(void *js_ctx);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
-void jam_qjs_release_stream_handles(JamQjsContext *ctx, uint32_t stream_id);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
+int32_t jam_qjs_oom_hit(const JamQjsContext *ctx);
+void jam_qjs_clear_oom_hit(JamQjsContext *ctx);
 
 /* Concurrent async Promise & timer callbacks driven by the Blood WorkerScheduler outbox */
 #define JAM_FETCH_PENDING 1
