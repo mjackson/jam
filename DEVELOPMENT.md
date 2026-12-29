@@ -170,3 +170,27 @@ See [AGENTS.md](AGENTS.md) for the full set of engineering rules. Highlights:
 - [Architecture Design](DESIGN.md) — Full system architecture, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC, and host networking engine.
 - [Roadmap](ROADMAP.md) — Planned milestones, shared invariants, and acceptance criteria.
 - [Engineering Guardrails](AGENTS.md) — Language boundary policy, mechanical gates, and workflow requirements.
+
+### Warm HTTP latency during worker acquisition
+
+Build with `make build bench-build`. Run `./jam serve bench/churn.json --max-workers 3`
+in one terminal and `./.cache/jam-bench churn 8787 375` in another. Restart the
+server with `--max-workers 2` and repeat the same client command. Use a fresh
+server per run and alternate revisions when comparing builds.
+
+Two keep-alive connections issue 12,000 timed requests to the AOT health
+handler and 375 alternating requests to two hybrid pricing tenants. Each round
+starts a pricing request, times 31 health requests, reads the pricing response,
+then times one more health request to keep that worker most recently used.
+Three slots fit all tenants. With two slots each pricing request forces a cold
+start. The client rejects incomplete or unexpected responses. Compare hot
+p50 and p99 (nanoseconds) and total elapsed time for the same work. A jump in
+hot p99 toward cold-start latency indicates that startup is stalling other tenants.
+
+The HTTP host stages one immutable artifact descriptor per configured tenant
+before accepting requests. Include those descriptors in the host's open-file
+budget alongside the listener, launcher, clients, and live worker IPC sockets.
+The launcher accepts one fork request at a time because PID replies are
+untagged. Worker initialization and the limits handshake can overlap other
+forks and HTTP traffic. Requests share the reserved slot up to its concurrency
+limit and stay queued until the limits acknowledgement arrives.
