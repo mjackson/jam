@@ -97,6 +97,20 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->err_ctors[7]); \
         FN(__VA_ARGS__, (wc)->et_map); \
         FN(__VA_ARGS__, (wc)->ev_is_trusted_get); \
+        FN(__VA_ARGS__, (wc)->ee_map); \
+        FN(__VA_ARGS__, (wc)->sym_error_monitor); \
+        FN(__VA_ARGS__, (wc)->sym_capture_rej); \
+        FN(__VA_ARGS__, (wc)->sym_promisify_custom); \
+        FN(__VA_ARGS__, (wc)->sym_inspect_custom); \
+        FN(__VA_ARGS__, (wc)->sym_dispose); \
+        FN(__VA_ARGS__, (wc)->sym_to_string); \
+        FN(__VA_ARGS__, (wc)->promise_ctor); \
+        FN(__VA_ARGS__, (wc)->promise_resolve); \
+        FN(__VA_ARGS__, (wc)->promise_then); \
+        FN(__VA_ARGS__, (wc)->proxy_ctor); \
+        FN(__VA_ARGS__, (wc)->reflect_apply); \
+        FN(__VA_ARGS__, (wc)->reflect_construct); \
+        FN(__VA_ARGS__, (wc)->util_inspect_default_opts); \
     } while (0)
 
 #define WC_MARK_ONE(rt, mf, v) JS_MarkValue((rt), (v), (mf))
@@ -258,6 +272,9 @@ int jam_web_init_runtime(JSRuntime *rt, JamWebClasses *out_cls) {
         return -1;
     }
     if (jam_web_perf_init_runtime(rt, out_cls) != 0) {
+        return -1;
+    }
+    if (jam_web_node_init_runtime(rt, out_cls) != 0) {
         return -1;
     }
     if (jam_web_crypto_init_runtime(rt, out_cls) != 0) {
@@ -1352,6 +1369,22 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     for (int i = 0; i < 8; i++) wc->err_ctors[i] = JS_UNDEFINED;
     wc->et_map = JS_UNDEFINED;
     wc->ev_is_trusted_get = JS_UNDEFINED;
+    wc->ee_map = JS_UNDEFINED;
+    wc->sym_error_monitor = JS_UNDEFINED;
+    wc->sym_capture_rej = JS_UNDEFINED;
+    wc->sym_promisify_custom = JS_UNDEFINED;
+    wc->sym_inspect_custom = JS_UNDEFINED;
+    wc->sym_dispose = JS_UNDEFINED;
+    wc->sym_to_string = JS_UNDEFINED;
+    wc->promise_ctor = JS_UNDEFINED;
+    wc->promise_resolve = JS_UNDEFINED;
+    wc->promise_then = JS_UNDEFINED;
+    wc->proxy_ctor = JS_UNDEFINED;
+    wc->reflect_apply = JS_UNDEFINED;
+    wc->reflect_construct = JS_UNDEFINED;
+    wc->util_inspect_default_opts = JS_UNDEFINED;
+    wc->ee_default_max_listeners = 10u;
+    wc->inspect_active_depth = 0u;
     wc->console_state = NULL;
     wc->crypto_store = NULL;
 }
@@ -1393,9 +1426,89 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
 
     /* Capture tamper-proof intrinsics BEFORE any user code runs. */
     JSValue sym = JS_GetPropertyStr(ctx, g, "Symbol");
+    if (JS_IsException(sym)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, g);
+        return -3;
+    }
     wc->sym_iter = JS_GetPropertyStr(ctx, sym, "iterator");
     wc->sym_tag = JS_GetPropertyStr(ctx, sym, "toStringTag");
+    wc->sym_dispose = JS_GetPropertyStr(ctx, sym, "dispose");
+    JSValue sym_proto = JS_GetPropertyStr(ctx, sym, "prototype");
+    if (!JS_IsException(sym_proto)) {
+        wc->sym_to_string = JS_GetPropertyStr(ctx, sym_proto, "toString");
+        JS_FreeValue(ctx, sym_proto);
+    } else {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        wc->sym_to_string = JS_UNDEFINED;
+    }
+    JSValue sym_for = JS_GetPropertyStr(ctx, sym, "for");
+    if (JS_IsFunction(ctx, sym_for)) {
+        JSValue k1 = JS_NewString(ctx, "nodejs.events.errorMonitor");
+        wc->sym_error_monitor = JS_IsException(k1) ? JS_EXCEPTION : JS_Call(ctx, sym_for, sym, 1, &k1);
+        JS_FreeValue(ctx, k1);
+        JSValue k2 = JS_NewString(ctx, "nodejs.rejection");
+        wc->sym_capture_rej = JS_IsException(k2) ? JS_EXCEPTION : JS_Call(ctx, sym_for, sym, 1, &k2);
+        JS_FreeValue(ctx, k2);
+        JSValue k3 = JS_NewString(ctx, "nodejs.util.promisify.custom");
+        wc->sym_promisify_custom = JS_IsException(k3) ? JS_EXCEPTION : JS_Call(ctx, sym_for, sym, 1, &k3);
+        JS_FreeValue(ctx, k3);
+        JSValue k4 = JS_NewString(ctx, "nodejs.util.inspect.custom");
+        wc->sym_inspect_custom = JS_IsException(k4) ? JS_EXCEPTION : JS_Call(ctx, sym_for, sym, 1, &k4);
+        JS_FreeValue(ctx, k4);
+    } else if (JS_IsException(sym_for)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    JS_FreeValue(ctx, sym_for);
     JS_FreeValue(ctx, sym);
+
+    wc->promise_ctor = JS_GetPropertyStr(ctx, g, "Promise");
+    if (!JS_IsException(wc->promise_ctor)) {
+        wc->promise_resolve = JS_GetPropertyStr(ctx, wc->promise_ctor, "resolve");
+        JSValue prom_proto = JS_GetPropertyStr(ctx, wc->promise_ctor, "prototype");
+        if (!JS_IsException(prom_proto)) {
+            wc->promise_then = JS_GetPropertyStr(ctx, prom_proto, "then");
+            JS_FreeValue(ctx, prom_proto);
+        } else {
+            wc->promise_then = JS_EXCEPTION;
+        }
+    }
+    wc->proxy_ctor = JS_GetPropertyStr(ctx, g, "Proxy");
+    JSValue reflect_obj = JS_GetPropertyStr(ctx, g, "Reflect");
+    if (!JS_IsException(reflect_obj)) {
+        wc->reflect_apply = JS_GetPropertyStr(ctx, reflect_obj, "apply");
+        wc->reflect_construct = JS_GetPropertyStr(ctx, reflect_obj, "construct");
+        JS_FreeValue(ctx, reflect_obj);
+    } else {
+        wc->reflect_apply = JS_EXCEPTION;
+        wc->reflect_construct = JS_EXCEPTION;
+    }
+
+    if (JS_IsException(wc->sym_iter) || JS_IsException(wc->sym_tag) ||
+        JS_IsException(wc->sym_dispose) || JS_IsException(wc->sym_to_string) ||
+        JS_IsException(wc->sym_error_monitor) || JS_IsException(wc->sym_capture_rej) ||
+        JS_IsException(wc->sym_promisify_custom) || JS_IsException(wc->sym_inspect_custom) ||
+        JS_IsException(wc->promise_ctor) || JS_IsException(wc->promise_resolve) ||
+        JS_IsException(wc->promise_then) || JS_IsException(wc->proxy_ctor) ||
+        JS_IsException(wc->reflect_apply) || JS_IsException(wc->reflect_construct)) {
+        if (JS_IsException(wc->sym_iter)) wc->sym_iter = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_tag)) wc->sym_tag = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_dispose)) wc->sym_dispose = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_to_string)) wc->sym_to_string = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_error_monitor)) wc->sym_error_monitor = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_capture_rej)) wc->sym_capture_rej = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_promisify_custom)) wc->sym_promisify_custom = JS_UNDEFINED;
+        if (JS_IsException(wc->sym_inspect_custom)) wc->sym_inspect_custom = JS_UNDEFINED;
+        if (JS_IsException(wc->promise_ctor)) wc->promise_ctor = JS_UNDEFINED;
+        if (JS_IsException(wc->promise_resolve)) wc->promise_resolve = JS_UNDEFINED;
+        if (JS_IsException(wc->promise_then)) wc->promise_then = JS_UNDEFINED;
+        if (JS_IsException(wc->proxy_ctor)) wc->proxy_ctor = JS_UNDEFINED;
+        if (JS_IsException(wc->reflect_apply)) wc->reflect_apply = JS_UNDEFINED;
+        if (JS_IsException(wc->reflect_construct)) wc->reflect_construct = JS_UNDEFINED;
+        if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, g);
+        return -3;
+    }
 
     wc->err_ctor = JS_GetPropertyStr(ctx, g, "Error");
     wc->err_proto = JS_GetPropertyStr(ctx, wc->err_ctor, "prototype");
@@ -1406,11 +1519,13 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     wc->wm_set = JS_GetPropertyStr(ctx, wm_proto, "set");
     wc->dom_exc_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
     wc->et_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
+    wc->ee_map = JS_CallConstructor(ctx, wm_ctor, 0, NULL);
     JS_FreeValue(ctx, wm_proto);
     JS_FreeValue(ctx, wm_ctor);
-    if (JS_IsException(wc->dom_exc_map) || JS_IsException(wc->et_map)) {
+    if (JS_IsException(wc->dom_exc_map) || JS_IsException(wc->et_map) || JS_IsException(wc->ee_map)) {
         if (JS_IsException(wc->dom_exc_map)) wc->dom_exc_map = JS_UNDEFINED;
         if (JS_IsException(wc->et_map)) wc->et_map = JS_UNDEFINED;
+        if (JS_IsException(wc->ee_map)) wc->ee_map = JS_UNDEFINED;
         JS_FreeValue(ctx, g);
         return -3;
     }

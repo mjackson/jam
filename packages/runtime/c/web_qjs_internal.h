@@ -176,6 +176,22 @@ typedef struct JamWebCtx {
     JSValue err_ctors[8];
     JSValue et_map;
     JSValue ev_is_trusted_get;
+    JSValue ee_map;
+    JSValue sym_error_monitor;
+    JSValue sym_capture_rej;
+    JSValue sym_promisify_custom;
+    JSValue sym_inspect_custom;
+    JSValue sym_dispose;
+    JSValue sym_to_string;
+    JSValue promise_ctor;
+    JSValue promise_resolve;
+    JSValue promise_then;
+    JSValue proxy_ctor;
+    JSValue reflect_apply;
+    JSValue reflect_construct;
+    JSValue util_inspect_default_opts;
+    uint32_t ee_default_max_listeners;
+    uint32_t inspect_active_depth;
     uint64_t perf_origin_mono_ns;
     double perf_time_origin_ms;
     uint64_t prng_s[4];
@@ -299,6 +315,7 @@ int jam_web_et_register(JSContext *ctx, JSValueConst obj);
 bool jam_web_et_remove_listener_by_id(JSContext *ctx, JSValueConst target, uint64_t listener_id);
 bool jam_web_et_set_onhandler(JSContext *ctx, JSValueConst target, const char *type, JSValueConst fn);
 JSValue jam_web_et_get_onhandler(JSContext *ctx, JSValueConst target, const char *type);
+JSValue jam_web_et_get_listeners(JSContext *ctx, JSValueConst target, JSValueConst type);
 int jam_web_dispatch_trusted_event(JSContext *ctx, JSValueConst target, const char *type);
 bool jam_web_has_error_listener(JSContext *ctx);
 bool jam_web_report_error_val(JSContext *ctx, JSValueConst err);
@@ -329,5 +346,12 @@ void jam_web_install_clock_and_random(JSContext *ctx, JamWebCtx *wc, JSValueCons
 void *jam_web_console_state_new(void);
 void jam_web_console_state_free(void *st);
 JSValue jam_web_build_console(JSContext *ctx, JamWebCtx *wc);
+
+/* Node built-in modules (`node:events`, `node:util`, `node:buffer`) implemented in web_node_qjs.c. */
+int jam_web_node_init_runtime(JSRuntime *rt, JamWebClasses *cls);
+char *jam_web_node_module_normalize(JSContext *ctx, const char *base_name, const char *name, void *opaque);
+int jam_web_node_check_import_attrs(JSContext *ctx, void *opaque, JSValueConst attributes);
+JSModuleDef *jam_web_node_module_loader(JSContext *ctx, const char *module_name, void *opaque);
+JSModuleDef *jam_web_node_module_loader2(JSContext *ctx, const char *module_name, void *opaque, JSValueConst attributes);
 
 #endif /* JAM_WEB_QJS_INTERNAL_H */

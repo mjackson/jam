@@ -24,6 +24,7 @@ typedef struct JamWebClasses {
     JSClassID abort_controller;
     JSClassID abort_signal;
     JSClassID performance;
+    JSClassID event_emitter;
     JSClassID crypto;
     JSClassID subtle_crypto;
     JSClassID crypto_key;
@@ -188,6 +189,12 @@ int32_t jam_web_crypto_okp_encode_pkcs8(
 /* Direct Blood `@c_fn("jam_web_clone_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
 uint32_t jam_web_clone_normalize_error_name(const uint8_t *name, size_t name_len);
 int32_t jam_web_clone_has_duplicate_ids(const uint64_t *ids, size_t ids_len);
+
+/* Direct Blood `@c_fn("jam_web_util_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
+int32_t jam_web_util_strip_vt(
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
 
 #ifdef __cplusplus
 }
