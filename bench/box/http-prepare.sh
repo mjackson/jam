@@ -17,4 +17,4 @@ fi
 if [ "${1:-}" = "--install-only" ]; then
   exit 0
 fi
-exec node src/bench/box/http-ab.mjs "$@"
+exec python3 src/bench/box/http_ab.py "$@"

@@ -67,7 +67,7 @@ check-c:
 	python3 scripts/check_c.py
 
 scripts-test:
-	python3 -m unittest scripts/test_changes.py scripts/test_check_c.py bench/box/test_benchbox.py
+	python3 -m unittest scripts/test_changes.py scripts/test_check_c.py bench/box/test_benchbox.py bench/box/test_http_ab.py
 
 build: check-c
 	$(BLOOD) build jam.main -o ./jam
@@ -80,8 +80,7 @@ bench: bench-build
 	./.cache/jam-bench $(BENCH_ARGS)
 
 bench-box-test:
-	python3 -m unittest bench/box/test_benchbox.py
-	node --test bench/box/http-ab.test.mjs
+	python3 -m unittest bench/box/test_benchbox.py bench/box/test_http_ab.py
 
 changes-validate:
 	python3 scripts/changes_validate.py
