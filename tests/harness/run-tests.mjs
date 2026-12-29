@@ -10,6 +10,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
 const appsDir = path.join(repoRoot, "tests/apps");
 const jamBin = path.join(repoRoot, "jam");
+const bundleTestBin = path.join(repoRoot, ".cache/jam-bundle-test");
 
 const args = process.argv.slice(2);
 const filterIdx = args.indexOf("--app");
@@ -74,11 +75,19 @@ function runJamBuild(jamArgs) {
   });
 }
 
-function runJamBuildExpectFail(label, jamArgs, expectedSubstr) {
+function runBundleTest(bundleArgs) {
+  return execFileSync(bundleTestBin, bundleArgs, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function runBundleTestExpectFail(label, bundleArgs, expectedSubstr) {
   let failed = false;
   let output = "";
   try {
-    execFileSync(jamBin, jamArgs, {
+    execFileSync(bundleTestBin, bundleArgs, {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -111,9 +120,9 @@ async function runSecurityTests(tmpDir) {
     path.join(symWs, "entry.js"),
     "import s from './leak.json'; export default { fetch() { return new Response(String(s.leak)); } };\n",
   );
-  runJamBuildExpectFail(
+  runBundleTestExpectFail(
     "symlink-escape",
-    ["build", path.join(symWs, "entry.js"), "--root", symWs, "--emit-esm", path.join(tmpDir, "sym.mjs")],
+    [path.join(symWs, "entry.js"), "--root", symWs, "--out", path.join(tmpDir, "sym.mjs")],
     "cannot resolve",
   );
 
@@ -132,9 +141,9 @@ async function runSecurityTests(tmpDir) {
     path.join(expWs, "entry.js"),
     "import { no } from 'locked-pkg/secret.js'; export default { fetch() { return new Response(String(no)); } };\n",
   );
-  runJamBuildExpectFail(
+  runBundleTestExpectFail(
     "exports-unexported-subpath",
-    ["build", path.join(expWs, "entry.js"), "--root", expWs, "--emit-esm", path.join(tmpDir, "exp.mjs")],
+    [path.join(expWs, "entry.js"), "--root", expWs, "--out", path.join(tmpDir, "exp.mjs")],
     "cannot resolve",
   );
 
@@ -149,9 +158,9 @@ async function runSecurityTests(tmpDir) {
     path.join(hookWs, "entry.js"),
     "export default { fetch() { return new Response('nope'); } };\n",
   );
-  runJamBuildExpectFail(
+  runBundleTestExpectFail(
     "postinstall-hook",
-    ["build", path.join(hookWs, "entry.js"), "--root", hookWs, "--emit-esm", path.join(tmpDir, "hook.mjs")],
+    [path.join(hookWs, "entry.js"), "--root", hookWs, "--out", path.join(tmpDir, "hook.mjs")],
     "postinstall",
   );
 
@@ -166,9 +175,9 @@ async function runSecurityTests(tmpDir) {
     path.join(gypWs, "entry.js"),
     "export default { fetch() { return new Response('nope'); } };\n",
   );
-  runJamBuildExpectFail(
+  runBundleTestExpectFail(
     "gypfile-true",
-    ["build", path.join(gypWs, "entry.js"), "--root", gypWs, "--emit-esm", path.join(tmpDir, "gyp.mjs")],
+    [path.join(gypWs, "entry.js"), "--root", gypWs, "--out", path.join(tmpDir, "gyp.mjs")],
     "gypfile",
   );
 
@@ -181,9 +190,9 @@ async function runSecurityTests(tmpDir) {
     path.join(jsonWs, "entry.js"),
     "import bad from './bad.json'; export default { fetch() { return new Response(String(bad)); } };\n",
   );
-  runJamBuildExpectFail(
+  runBundleTestExpectFail(
     "json-injection",
-    ["build", path.join(jsonWs, "entry.js"), "--root", jsonWs, "--emit-esm", path.join(tmpDir, "json.mjs")],
+    [path.join(jsonWs, "entry.js"), "--root", jsonWs, "--out", path.join(tmpDir, "json.mjs")],
     "invalid json",
   );
 
@@ -193,6 +202,9 @@ async function runSecurityTests(tmpDir) {
 async function main() {
   if (!fs.existsSync(jamBin)) {
     throw new Error(`jam binary not found at ${jamBin}; run 'make build' first`);
+  }
+  if (!fs.existsSync(bundleTestBin)) {
+    throw new Error(`jam-bundle-test binary not found at ${bundleTestBin}; run 'make bundle-test-build' first`);
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jam-test-apps-"));
@@ -215,9 +227,9 @@ async function main() {
       const outJam = path.join(tmpDir, `${appName}.jam`);
 
       try {
-        // Layer 2: Emit standalone ESM and execute directly in Node.
+        // Layer 2: Emit standalone ESM via internal tool and execute directly in Node.
         const t0 = Date.now();
-        runJamBuild(["build", entryPath, "--root", repoRoot, "--emit-esm", outMjs]);
+        runBundleTest([entryPath, "--root", repoRoot, "--out", outMjs]);
         const esmSrc = fs.readFileSync(outMjs, "utf8");
         assert.ok(
           !esmSrc.includes("globalThis.__jam_entry"),
