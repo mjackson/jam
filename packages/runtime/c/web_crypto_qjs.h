@@ -16,6 +16,9 @@ JSValue jam_web_build_crypto_ctor(JSContext *ctx);
 JSValue jam_web_build_subtle_ctor(JSContext *ctx);
 JSValue jam_web_build_crypto_key_ctor(JSContext *ctx);
 
+bool jam_web_crypto_is_key(JSContext *ctx, JSValueConst val);
+JSValue jam_web_crypto_clone_key(JSContext *ctx, JSValueConst val);
+
 #ifdef __cplusplus
 }
 #endif

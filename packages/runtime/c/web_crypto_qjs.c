@@ -2956,3 +2956,24 @@ JSValue jam_web_build_crypto_instance(JSContext *ctx) {
     JS_SetOpaque(crypto, co);
     return crypto;
 }
+
+bool jam_web_crypto_is_key(JSContext *ctx, JSValueConst val) {
+    const JamWebClasses *cls = jam_qjs_web_classes(ctx);
+    return cls && JS_GetOpaque(val, cls->crypto_key) != NULL;
+}
+
+JSValue jam_web_crypto_clone_key(JSContext *ctx, JSValueConst val) {
+    const JamWebClasses *cls = jam_qjs_web_classes(ctx);
+    if (!cls) return JS_ThrowInternalError(ctx, "crypto classes missing");
+    JSCryptoKeyObj *k = (JSCryptoKeyObj *)JS_GetOpaque(val, cls->crypto_key);
+    if (!k) return jam_web_throw_dom_exception(ctx, "CryptoKey is invalid", "DataCloneError");
+    const JamCryptoKeySlot *s = key_store_get(k->store, k->handle);
+    if (!s) return jam_web_throw_dom_exception(ctx, "CryptoKey is invalid", "DataCloneError");
+    return create_crypto_key(
+        ctx,
+        s->alg_id, s->hash_id, s->crv_id,
+        s->key_type, s->extractable, s->usages,
+        s->length_bits,
+        s->pub_exp, s->pub_exp_len,
+        s->material, s->material_len);
+}

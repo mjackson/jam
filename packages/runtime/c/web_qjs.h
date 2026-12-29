@@ -18,6 +18,7 @@ typedef struct JamWebClasses {
     JSClassID url_search_params;
     JSClassID form_data;
     JSClassID pair_iter;
+    JSClassID response;
     JSClassID crypto;
     JSClassID subtle_crypto;
     JSClassID crypto_key;
@@ -178,6 +179,10 @@ int32_t jam_web_crypto_okp_encode_pkcs8(
     const uint8_t *priv_key, size_t priv_key_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
+
+/* Direct Blood `@c_fn("jam_web_clone_*")` C-ABI entrypoints (`packages/web/src/web_cabi.blood`). */
+uint32_t jam_web_clone_normalize_error_name(const uint8_t *name, size_t name_len);
+int32_t jam_web_clone_has_duplicate_ids(const uint64_t *ids, size_t ids_len);
 
 #ifdef __cplusplus
 }

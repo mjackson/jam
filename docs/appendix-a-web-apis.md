@@ -37,7 +37,7 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | **Events & Abort** | [`Event`](https://developer.mozilla.org/en-US/docs/Web/API/Event) / [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) | ❌ Not supported | Planned. |
 | | [`AbortController`](https://developer.mozilla.org/en-US/docs/Web/API/AbortController) / [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | ❌ Not supported | Planned. |
 | **Utilities & Networking** | [`console`](https://developer.mozilla.org/en-US/docs/Web/API/console) | ❌ Not supported | Rate-limited IPC `console` planned. |
-| | [`structuredClone()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone) | ❌ Not supported | Planned. |
+| | [`structuredClone()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone) | ✅ Supported | Supports primitives, plain objects/arrays (including circular references and sparse arrays), `Date`, `RegExp`, `Map`, `Set`, `Error`/`AggregateError`, `DOMException`/`QuotaExceededError`, `CryptoKey` (including non-extractable), `ArrayBuffer` (including resizable and `transfer` lists), `TypedArray`, and `DataView`. |
 | | [`performance`](https://developer.mozilla.org/en-US/docs/Web/API/Performance) | ❌ Not supported | `performance.now()` planned. |
 | | [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) | ❌ Not supported | Planned. |
 | **JavaScript Built-Ins** | [`JSON`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON) & ECMAScript standard library | ✅ Supported | Provided by QuickJS-NG in hybrid and JavaScript workers (`Promise`, `Uint8Array`, `ArrayBuffer`, `DataView`, `Map`, `Set`, `RegExp`, etc.). |
@@ -55,7 +55,6 @@ Reference: [`SubtleCrypto` (MDN)](https://developer.mozilla.org/en-US/docs/Web/A
 - **Not supported:**
   - Ed448 and X448 curves.
   - WebCrypto Level 2 modern algorithms (`Argon2`, `ChaCha20-Poly1305`, `AES-OCB`, `SHA-3`, `cSHAKE`, `KMAC`, `ML-KEM`, `ML-DSA`).
-  - `structuredClone()` serialization of `CryptoKey`.
 
 ### URL
 
@@ -66,7 +65,6 @@ Reference: [`URL` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/URL)
 - **Not supported:**
   - Full UTS #46 IDNA internationalized domain name mapping table.
   - `URL.createObjectURL()` and `URL.revokeObjectURL()`.
-  - `structuredClone()` integration.
 
 ### TextDecoder
 
