@@ -9,7 +9,7 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_bench jam_bundle_test jam_ts_conformance
 
-.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
+.PHONY: test test-san test-apps bundle-test-build build bench-build bench bench-box-test check check-c wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	bash scripts/setup_wpt.sh
@@ -75,6 +75,10 @@ bench-build: check-c
 
 bench: bench-build
 	./.cache/jam-bench $(BENCH_ARGS)
+
+bench-box-test:
+	bash bench/box/benchbox.test.sh
+	node --test bench/box/http-ab.test.mjs
 
 changes-validate:
 	node scripts/changes-validate.mjs

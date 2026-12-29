@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# Adapted from jam-qjs/benchmarks/box/benchbox (originally jam-jsc/bench/box/benchbox).
+# Reuse the dedicated jam-bench project's session image, key and firewall.
+# Never bake, prune or reap another session.
+set -euo pipefail
+umask 077
+dir=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(git -C "$dir" rev-parse --show-toplevel)
+config=${JAM_BENCH_BOX_CONFIG_DIR:-$HOME/.config/jam-bench}
+key="$config/id_ed25519"
+cache="$root/.cache/bench"
+state="$cache/box.json"
+hosts="$cache/known_hosts"
+label=managed-by=jam-blood-benchbox
+type=${JAM_BENCH_BOX_TYPE:-ccx33}
+location=${JAM_BENCH_BOX_LOCATION:-hil}
+ttl=${JAM_BENCH_BOX_TTL_HOURS:-2}
+
+die() { echo "benchbox: $*" >&2; exit 1; }
+usage() {
+  echo 'benchbox list | create | status | sync [ref] | build <name> | prepare | bench <result> <build> [reqs] [concurrency] [density] | http-ab <base> <candidate> [flags...] | http-pull <result> | exec <command> [args...] | pull <filename> | destroy'
+}
+
+sha256_check() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+
+render() {
+  [[ $ttl =~ ^[1-8]$ ]] || die "TTL must be 1 to 8 whole hours"
+  local data script
+  script=$(base64 < "$dir/self-destruct.sh" | tr -d '\n')
+  data=$(cat "$dir/cloud-init-session.yaml")
+  data=${data//@@SELF_DESTRUCT_B64@@/$script}
+  printf '%s\n' "${data//@@DEADLINE_EPOCH@@/$(( $(date +%s) + ttl * 3600 ))}"
+}
+
+case ${1:-} in
+  ''|help|--help) usage; exit ;;
+  render) render; exit ;;
+esac
+if [ -z "${HCLOUD_TOKEN:-}" ]; then
+  [ -s "$config/hcloud-token" ] || die "missing jam-bench project token"
+  HCLOUD_TOKEN=$(tr -d '[:space:]' < "$config/hcloud-token")
+fi
+[ -n "$HCLOUD_TOKEN" ] || die "empty token"
+# Do not pass cloud credentials to local git/ssh or their remote children.
+export -n HCLOUD_TOKEN
+cloud() { HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud "$@"; }
+mkdir -p "$cache"
+
+list() {
+  cloud server list -l "$label" -o json |
+    jq -r '.[] | [.id,.name,.status,.server_type.name,.created,.labels["ttl-hours"]] | @tsv'
+}
+
+# Recheck ID, session-specific label and address before using persisted state.
+lookup() {
+  [ -s "$state" ] || die "no recorded session"
+  id=$(jq -er .id "$state")
+  name=$(jq -er .name "$state")
+  ip=$(jq -er .ip "$state")
+  [[ $id =~ ^[0-9]+$ && $name =~ ^jam-blood-[a-f0-9]+$ && $ip =~ ^[0-9.]+$ ]] || die "invalid state"
+  local current
+  current=$(cloud server list -o json)
+  if [ "${1:-}" = destroy ] && gone "$current"; then
+    echo "Session $name ($id) is already gone"
+    rm -f "$state" "$hosts"
+    exit 0
+  fi
+  jq -e --arg name "$name" --arg ip "$ip" --arg id "$id" \
+    'any(.[]; (.id|tostring)==$id and .name==$name and .public_net.ipv4.ip==$ip and .labels.session==$name and .labels["managed-by"]=="jam-blood-benchbox")' \
+    <<< "$current" >/dev/null || die "session identity mismatch or expired. Check benchbox list"
+}
+
+gone() {
+  jq -e --arg id "$id" 'type=="array" and all(.[]; (.id|tostring)!=$id)' <<<"$1" >/dev/null
+}
+
+ssh_args=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=8 -o UserKnownHostsFile="$hosts"
+  -o ForwardAgent=no)
+remote() {
+  ssh "${ssh_args[@]}" -o StrictHostKeyChecking=yes "root@$ip" "$@"
+}
+# Only the timer and provisioning steps run as root. The workload never needs
+# the cloud token, privileged home directory, or access to the local SSH agent.
+run() {
+  local args
+  [ $# -gt 0 ] || die "missing command"
+  printf -v args ' %q' "$@"
+  remote "cd /home/jamrun && exec runuser -u jamrun -- env -i HOME=/home/jamrun PATH=/home/jamrun/.blood/bin:/home/jamrun/bin:/usr/local/bin:/usr/bin:/bin $args"
+}
+
+cleanup_create() {
+  rm -f "$user_data"
+  local found
+  found=$(cloud server list -l "$label,session=$name" -o json |
+    jq -er --arg name "$name" '[.[] | select(.name==$name)] | if length==1 then .[0].id else empty end') ||
+    { echo "Check $name with benchbox list" >&2; return; }
+  cloud server delete "$found" >/dev/null || echo "Check $name ($found) with benchbox list" >&2
+}
+
+create() {
+  [ ! -e "$state" ] || die "session already recorded"
+  mkdir "$cache/creating" || die "creation already in progress"
+  trap 'rmdir "$cache/creating"' EXIT
+  [[ $type =~ ^ccx[0-9]+$ ]] || die "use a dedicated x86 ccx server"
+  local image fingerprint ssh_key deadline
+  id=""
+  image=$(cloud image list -t snapshot -o json -l 'managed-by=jam-benchbox,role=image,arch=x86' |
+    jq -er 'map(select(.status=="available")) | max_by(.created) | .id // empty')
+  [ -s "$key" ] && [ -s "$key.pub" ] || die "missing dedicated jam-bench SSH key"
+  fingerprint=$(ssh-keygen -E md5 -lf "$key.pub" | awk '{print $2}' | sed 's/^MD5://;s/://g' | cut -c1-12)
+  ssh_key="jam-benchbox-$fingerprint"
+  cloud ssh-key describe "$ssh_key" >/dev/null
+  cloud firewall describe jam-benchbox >/dev/null
+  name=jam-blood-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+  user_data=$(mktemp)
+  trap 'rm -f "$user_data"; rmdir "$cache/creating"' EXIT
+  render >"$user_data"
+  # The server name alone is reusable. On partial creation, delete only
+  # the server carrying the label generated for this exact request.
+  trap 'rmdir "$cache/creating"; cleanup_create' EXIT
+  trap 'exit 130' INT TERM HUP
+  echo "Creating $name ($type, $location, image $image, ${ttl}h expiry)" >&2
+  cloud server create --name "$name" --type "$type" --image "$image" --location "$location" \
+    --ssh-key "$ssh_key" --firewall jam-benchbox --label "$label" --label "session=$name" \
+    --label "ttl-hours=$ttl" --user-data-from-file "$user_data" >/dev/null
+  id=$(cloud server describe "$name" -o json | jq -er .id)
+  ip=$(cloud server describe "$id" -o json | jq -er .public_net.ipv4.ip)
+  : >"$hosts"
+  deadline=$((SECONDS+360))
+  until ssh "${ssh_args[@]}" -o StrictHostKeyChecking=accept-new "root@$ip" true 2>/dev/null; do
+    (( SECONDS < deadline )) || die "SSH did not become ready"
+    sleep 4
+  done
+  remote "timeout 240 cloud-init status --wait >/dev/null || true
+    test -s /var/lib/jam-bench/deadline && systemctl is-active --quiet jam-bench-self-destruct.timer &&
+    test \"\$(curl -fsS --max-time 10 http://169.254.169.254/hetzner/v1/metadata/instance-id)\" = '$id'"
+  printf '%s' "$HCLOUD_TOKEN" | remote 'umask 077 && cat > /root/.hcloud-token && chmod 600 /root/.hcloud-token'
+  remote 'set -e
+    useradd --create-home --shell /bin/bash jamrun
+    install -d -o jamrun -g jamrun /home/jamrun/{bins,results,bin,.blood,.blood/bin}
+    command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v nm >/dev/null && command -v python3 >/dev/null
+    test -f /usr/include/openssl/evp.h
+    test -s /root/.hcloud-token
+    ! runuser -u jamrun -- test -r /root/.hcloud-token'
+  jq -n --arg id "$id" --arg name "$name" --arg ip "$ip" --arg image "$image" \
+    --arg type "$type" --arg location "$location" --argjson ttl "$ttl" \
+    '{id:$id,name:$name,ip:$ip,image:$image,type:$type,location:$location,ttl_hours:$ttl}' >"$state.tmp"
+  mv "$state.tmp" "$state"
+  trap - EXIT INT TERM HUP
+  rmdir "$cache/creating"
+  rm -f "$user_data"
+  echo "Ready: $name ($id). Delete with bench/box/benchbox destroy" >&2
+}
+
+prepare_oha='
+  bash src/bench/box/http-prepare.sh --install-only
+  uname -smr
+  lscpu -p=cpu,core
+  clang --version | head -n 1
+  ld.lld --version | head -n 1
+  python3 --version
+  node -v
+  oha --version'
+
+pull_http() (
+  local result=$1 tmp file
+  mkdir -p "$cache/results"
+  [ ! -e "$cache/results/$result" ] || die "local result already exists: $result"
+  tmp=$(mktemp -d "$cache/results/.http.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  for file in README.md metadata.json raw.jsonl summary.csv report.md checksums.txt; do
+    # Retry a dropped read before the caller's EXIT trap deletes the box.
+    if ! run cat "results/$result/$file" >"$tmp/$file"; then
+      echo "Retrying $result/$file" >&2
+      run cat "results/$result/$file" >"$tmp/$file" || return 1
+    fi
+  done
+  (cd "$tmp"; sha256_check README.md metadata.json raw.jsonl summary.csv report.md | cmp - checksums.txt) || return 1
+  mv "$tmp" "$cache/results/$result"
+  echo "Saved $cache/results/$result"
+)
+
+case $1 in
+  list) list ;;
+  create) create ;;
+  status) lookup; jq 'del(.ip)' "$state"; remote 'systemctl is-active jam-bench-self-destruct.timer; cat /var/lib/jam-bench/deadline' ;;
+  destroy)
+    [ $# -eq 1 ] || die "destroy takes no arguments"
+    [ -e "$state" ] || { list; exit; }
+    lookup destroy
+    cloud server delete "$id"
+    for _ in {1..30}; do
+      servers=$(cloud server list -o json)
+      if gone "$servers"; then
+        echo "Confirmed deletion of $name ($id)"
+        rm -f "$state" "$hosts"
+        exit 0
+      fi
+      sleep 2
+    done
+    die "could not confirm deletion of $name ($id)" ;;
+  sync)
+    ref=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
+    lookup
+    paths=(workspace.blood Makefile packages scripts)
+    for opt in package.lock tools bench examples; do
+      if git -C "$root" cat-file -e "$ref:$opt" 2>/dev/null; then
+        paths+=("$opt")
+      fi
+    done
+    git -C "$root" archive "$ref" "${paths[@]}" |
+      run flock -n session.lock bash -ec 'rm -rf incoming; mkdir incoming; tar -x --touch -C incoming; rm -rf src; mv incoming src; echo "$1" > revision' bash "$ref"
+    echo "Synced $ref" ;;
+  build)
+    [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply a binary name"
+    lookup
+    run flock -n session.lock bash -s -- "$2" <"$dir/build.sh" ;;
+  prepare)
+    lookup
+    run flock -n session.lock bash -ec "$prepare_oha" ;;
+  bench)
+    result=${2:-}
+    build=${3:-}
+    [[ $result =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply a result name"
+    [[ $build =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply a build name"
+    [ ! -e "$cache/results/$result.txt" ] || die "local result already exists: $result.txt"
+    shift 3
+    lookup
+    run env JAM_SERVER_CPUS="${JAM_SERVER_CPUS:-}" \
+      flock -n session.lock bash -ec '
+        ulimit -Sn "$(ulimit -Hn)"
+        result=$1; build=$2; shift 2
+        test -x "bins/${build}-bench" || { echo "build ${build} with jam-bench first" >&2; exit 1; }
+        out="results/${result}.txt"
+        test ! -e "$out" || { echo "result already exists: $out" >&2; exit 1; }
+        {
+          echo "result=$result"
+          echo "build=$build"
+          echo "revision=$(cat "bins/${build}.rev")"
+          echo "kernel=$(uname -smr)"
+          echo "cpus=${JAM_SERVER_CPUS:-unpinned}"
+          echo "args=${*:-defaults}"
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "---"
+          if [ -n "${JAM_SERVER_CPUS:-}" ]; then
+            taskset -c "$JAM_SERVER_CPUS" "bins/${build}-bench" "$@"
+          else
+            "bins/${build}-bench" "$@"
+          fi
+        } > "$out"
+        cat "$out"
+      ' bash "$result" "$build" "$@"
+    mkdir -p "$cache/results"
+    run cat "results/$result.txt" > "$cache/results/$result.txt.part"
+    mv "$cache/results/$result.txt.part" "$cache/results/$result.txt"
+    echo "Saved $cache/results/$result.txt" ;;
+  http-ab)
+    [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ && ${3:-} =~ ^[a-zA-Z0-9_-]+$ && $2 != "$3" ]] ||
+      die "supply two distinct build names"
+    result=${JAM_HTTP_RESULT:-http-$(date -u +%Y%m%dT%H%M%SZ)}
+    [[ $result =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid HTTP result name"
+    [ ! -e "$cache/results/$result" ] || die "local result already exists: $result"
+    lookup
+    shift
+    echo "HTTP result: $result (recover with benchbox http-pull $result)" >&2
+    run env JAM_SERVER_CPUS="${JAM_SERVER_CPUS:-}" JAM_CLIENT_CPUS="${JAM_CLIENT_CPUS:-}" \
+      flock -n session.lock bash -ec '
+        ulimit -Sn "$(ulimit -Hn)"
+        test -x "bins/$2" && test -x "bins/$3" || { echo "build both binaries first" >&2; exit 1; }
+        test ! -e "results/$1" || { echo "result already exists" >&2; exit 1; }
+        exec bash src/bench/box/http-prepare.sh "$@"
+      ' bash "$result" "$@"
+    pull_http "$result" ;;
+  http-pull)
+    [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ ]] || die "supply an HTTP result name"
+    lookup
+    pull_http "$2" ;;
+  exec) shift; lookup; run "$@" ;;
+  pull)
+    [[ ${2:-} =~ ^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$ ]] || die "supply a results filename"
+    lookup
+    mkdir -p "$cache/results"
+    run cat "results/$2" > "$cache/results/$2.part"
+    mv "$cache/results/$2.part" "$cache/results/$2"
+    echo "Saved $cache/results/$2" ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -2,6 +2,8 @@
 
 This directory contains `jam`'s head-to-head benchmark suite, the latest summary results, and the raw JSON output ([`results.json`](./results.json)) from the last run.
 
+> **Official benchmarks:** All official benchmarks and paired A/B comparisons must run on a dedicated, isolated Linux server via `bench/box/benchbox` on the Hetzner `jam-bench` project (see [`.agents/skills/run-benchmark/SKILL.md`](../.agents/skills/run-benchmark/SKILL.md)). Local macOS/desktop runs (`make bench`, `python3 bench/compare.py`) are for quick directional checks only.
+
 ## Latest Results
 
 Measured on **Apple M5** running **macOS 26.7.3 (25G342)** (`arm64`, `Apple clang version 21.0.0`), recorded on `2026-12-29T01:30:33Z` at commit [`fa8d411`](../) (`jam 0.11.1`). Full machine-readable output is stored in [`results.json`](./results.json).
