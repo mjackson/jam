@@ -257,4 +257,142 @@ test "audit regressions: void await, non-string URLSearchParams, dynamic Respons
     assert tm_ll.contains("i32 25")
 }
 
+test "fixed-shape classes, Array<Class>, closures, HOFs, do..while, and join lower to pure AOT" {
+    let cls_src = r#"class Counter {
+  step: number = 1;
+  constructor(public value: number) {}
+  inc(): number {
+    this.value += this.step;
+    return this.value;
+  }
+  static make(v: number): Counter {
+    return new Counter(v);
+  }
+}
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const items: Counter[] = [Counter.make(1), new Counter(2)];
+    items.push(new Counter(3));
+    let bias = 10;
+    const addBias = (c: Counter): number => c.inc() + bias;
+    const mapped = items.filter((c: Counter) => c.value >= 2).map(addBias);
+    const total = mapped.reduce((a: number, b: number) => a + b, 0);
+    let i = 0;
+    do { i += 1; } while (i < 2);
+    return Response.json({ total, joined: mapped.join("-"), i, first: items[0] });
+  }
+};
+"#
+    let ir_mod = try { lower_worker_source("/cls_hof.ts", cls_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let ll = emit_llvm_ir(mut ir_mod)
+    assert ll.contains("i32 1,") // PURE_AOT flag
+    assert ll.contains("@fn___cls_Counter_new")
+    assert ll.contains("@fn___cls_Counter_m_inc")
+    assert ll.contains("@fn___cls_Counter_s_make")
+}
+
+test "try/catch/finally emits catch-proof timeout guards and rejects await inside try" {
+    let src = r#"export default {
+  async fetch(req: Request): Promise<Response> {
+    let log = "";
+    try {
+      const u = new URL("not-a-url");
+      log += u.pathname;
+    } catch (e) {
+      log += e.name + ":" + e.message;
+    } finally {
+      log += "|fin";
+    }
+    return Response.json({ log });
+  }
+};
+"#
+    let ir_mod = try { lower_worker_source("/try_catch.ts", src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let ll = emit_llvm_ir(mut ir_mod)
+    assert ll.contains("i32 1,") // PURE_AOT flag
+    assert ll.contains("che_ito") // catch-proof is_timeout check
+    assert ll.contains("cat_ito") // catch-proof is_timeout check in CatchHostException
+
+    let bad_await = "async function tick(): Promise<number> { return 1; } export default { async fetch(req: Request): Promise<Response> { try { const v = await tick(); return Response.json({ v }); } catch { return Response.json({ v: 0 }); } } };"
+    let rejected = try {
+        let _ = lower_worker_source("/try_await.ts", bad_await)?
+        false
+    } catch {
+        LowerError { .. } => true,
+        jam_ts.Unsupported { .. } => false,
+    }
+    assert rejected
+}
+
+test "audit regressions: zero-init structs, multiline catch, static/instance split, and fail-closed rejections" {
+    let pos_src = r#"class Dual {
+  items: number[];
+  constructor(public n: number) {}
+  static tag(): string { return "s"; }
+  tag(): string { return "m"; }
+}
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const d = new Dual(1);
+    return Response.json({ a: Dual.tag(), b: d.tag(), n: d.n });
+  }
+};
+"#
+    let ir_mod = try { lower_worker_source("/audit_pos.ts", pos_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let ll = emit_llvm_ir(mut ir_mod)
+    assert ll.contains("sa_zi") // StructAlloc zero-init loop
+    assert ll.contains("@fn___cls_Dual_s_tag")
+    assert ll.contains("@fn___cls_Dual_m_tag")
+
+    // Verify CatchHostException splits only on "\n    at " (cat_stk).
+    let exc_src = r#"function f(): number { throw new SyntaxError("a\nb"); }
+export default {
+  async fetch(req: Request): Promise<Response> {
+    let m = "";
+    try { f(); } catch (e) { m = e.name + ":" + e.message; }
+    return Response.json({ m });
+  }
+};
+"#
+    let exc_mod = try { lower_worker_source("/audit_exc.ts", exc_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let exc_ll = emit_llvm_ir(mut exc_mod)
+    assert exc_ll.contains("cat_stk")
+    assert exc_ll.contains("SyntaxError: ")
+    assert exc_ll.contains("ReferenceError: ")
+
+    // Out-of-scope block closure must fail closed.
+    let bad_scope = "export default { async fetch(req: Request): Promise<Response> { { const f = (x: number): number => x + 1; } return Response.json({ v: f(1) }); } };"
+    let rej_scope = try { let _ = lower_worker_source("/bad_scope.ts", bad_scope)?; false } catch { LowerError { .. } => true, jam_ts.Unsupported { .. } => false }
+    assert rej_scope
+
+    // FunctionExpression must not capture lexical `this`.
+    let bad_this = "class B { constructor(public v: number) {} run(): number { const f = function (): number { return this.v; }; return f(); } } export default { async fetch(req: Request): Promise<Response> { const b = new B(1); return Response.json({ v: b.run() }); } };"
+    let rej_this = try { let _ = lower_worker_source("/bad_this.ts", bad_this)?; false } catch { LowerError { .. } => true, jam_ts.Unsupported { .. } => false }
+    assert rej_this
+
+    // Primitive throw must fail closed.
+    let bad_prim = "export default { async fetch(req: Request): Promise<Response> { try { throw \"boom\"; } catch (e) { return Response.json({ m: e.message }); } return new Response(\"ok\"); } };"
+    let rej_prim = try { let _ = lower_worker_source("/bad_prim.ts", bad_prim)?; false } catch { LowerError { .. } => true, jam_ts.Unsupported { .. } => false }
+    assert rej_prim
+
+    // Return with value inside try/finally in class constructor must fail closed.
+    let bad_ctor = "class C { constructor() { try { return 123; } finally { const x = 1; } } } export default { async fetch(req: Request): Promise<Response> { const c = new C(); return Response.json({ ok: true }); } };"
+    let rej_ctor = try { let _ = lower_worker_source("/bad_ctor.ts", bad_ctor)?; false } catch { LowerError { .. } => true, jam_ts.Unsupported { .. } => false }
+    assert rej_ctor
+
+    // catch (e) colliding with a live local closure must fail closed.
+    let bad_catch = "export default { async fetch(req: Request): Promise<Response> { const e = (x: number): number => x; try { throw new Error(\"x\"); } catch (e) { return new Response(\"ok\"); } return new Response(\"ok\"); } };"
+    let rej_catch = try { let _ = lower_worker_source("/bad_catch.ts", bad_catch)?; false } catch { LowerError { .. } => true, jam_ts.Unsupported { .. } => false }
+    assert rej_catch
+}
+
+
 

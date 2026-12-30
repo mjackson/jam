@@ -51,7 +51,13 @@ priv const REQ_CTX_F_URL_PTR: u32 = 4
 priv const REQ_CTX_F_URL_LEN: u32 = 5
 priv const REQ_CTX_F_BODY_PTR: u32 = 6
 priv const REQ_CTX_F_BODY_LEN: u32 = 7
+priv const REQ_CTX_F_RES_STATUS: u32 = 8
+priv const REQ_CTX_F_RES_READY: u32 = 9
+priv const REQ_CTX_F_HAS_EXCEPTION: u32 = 25
+priv const REQ_CTX_F_EXC_MSG_PTR: u32 = 27
+priv const REQ_CTX_F_EXC_MSG_LEN: u32 = 28
 priv const REQ_CTX_F_INTERRUPT_FLAG: u32 = 29
+priv const REQ_CTX_F_IS_TIMEOUT: u32 = 30
 
 priv const ASYNC_TAG_VOID: u32 = 0
 priv const ASYNC_TAG_F64: u32 = 1
@@ -197,7 +203,7 @@ priv fn llvm_ty(ty: IrType) -> str {
         .F64 => "double",
         .Str => "{ ptr, i64 }",
         .JamVal => "i64",
-        .Ptr | .Request | .Response | .Struct { .. } | .ArrayF64 | .ArrayStr | .Uint8Array => "ptr",
+        .Ptr | .Request | .Response | .Struct { .. } | .ArrayF64 | .ArrayStr | .ArrayStruct { .. } | .Uint8Array => "ptr",
     }
 }
 
@@ -282,10 +288,11 @@ priv fn analyze_async_spills(f: IrFunction, split: AsyncResumeSplit) -> (Map<u64
                 | .CryptoRandomUuid { dst } | .CryptoGetRandomValues { dst, .. }
                 | .CallDirect { dst, .. }
                 | .QjsEvalVal { dst, .. } | .GuardF64Add { dst, .. } | .JamValToStr { dst, .. }
+                | .CheckHostException { dst } | .CatchHostException { dst }
                 | .SetResponse { dst, .. } => {
                     def_bb.insert(dst, b.id)
                 },
-                .AwaitCall { .. } | .AwaitTimer { .. } | .StoreLocal { .. } | .StructSet { .. } | .ArraySet { .. } | .BytesSet { .. } | .ThrowErr { .. } | .QjsFallbackFetch => {},
+                .AwaitCall { .. } | .AwaitTimer { .. } | .StoreLocal { .. } | .StructSet { .. } | .ArraySet { .. } | .BytesSet { .. } | .ThrowErr { .. } | .ThrowErrStr { .. } | .QjsFallbackFetch => {},
             }
         }
     }
@@ -371,6 +378,9 @@ priv fn analyze_async_spills(f: IrFunction, split: AsyncResumeSplit) -> (Map<u64
                 },
                 .AwaitTimer { delay_ms } => {
                     record_use(def_bb, b.id, delay_ms, mut escaped, mut seen)
+                },
+                .ThrowErrStr { msg } => {
+                    record_use(def_bb, b.id, msg, mut escaped, mut seen)
                 },
                 .GuardF64Add { lhs_val, rhs_f64, .. } => {
                     record_use(def_bb, b.id, lhs_val, mut escaped, mut seen)
@@ -1236,6 +1246,39 @@ priv fn emit_inst_llvm(
             out.push("  $alloc_p = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 $HOST_API_F_ARENA_ALLOC\n")
             out.push("  $alloc_fn = load ptr, ptr $alloc_p\n")
             out.push("  %v$dst = call ptr $alloc_fn(ptr $arena, i64 $byte_sz, i64 8)\n")
+            // Zero-initialize allocated struct memory (arena reuses chunks without clearing).
+            if byte_sz > 0 {
+                let b_ok = next_tmp(mut st, "sa_ok")
+                let b_loop = next_tmp(mut st, "sa_lp")
+                let b_done = next_tmp(mut st, "sa_dn")
+                let l_ok = b_ok[1..b_ok.len()]
+                let l_loop = b_loop[1..b_loop.len()]
+                let l_done = b_done[1..b_done.len()]
+                let nn = next_tmp(mut st, "sa_nn")
+                let use_words = (byte_sz % 8) == 0
+                let count = if use_words { byte_sz / 8 } else { byte_sz }
+                out.push("  $nn = icmp ne ptr %v$dst, null\n")
+                out.push("  br i1 $nn, label %$l_ok, label %$l_done\n")
+                out.push("$l_ok:\n")
+                out.push("  br label %$l_loop\n")
+                out.push("$l_loop:\n")
+                let zi = next_tmp(mut st, "sa_zi")
+                let znext = next_tmp(mut st, "sa_zn")
+                let zp = next_tmp(mut st, "sa_zp")
+                let zmore = next_tmp(mut st, "sa_zm")
+                out.push("  $zi = phi i64 [ 0, %$l_ok ], [ $znext, %$l_loop ]\n")
+                if use_words {
+                    out.push("  $zp = getelementptr inbounds i64, ptr %v$dst, i64 $zi\n")
+                    out.push("  store i64 0, ptr $zp\n")
+                } else {
+                    out.push("  $zp = getelementptr inbounds i8, ptr %v$dst, i64 $zi\n")
+                    out.push("  store i8 0, ptr $zp\n")
+                }
+                out.push("  $znext = add i64 $zi, 1\n")
+                out.push("  $zmore = icmp ult i64 $znext, $count\n")
+                out.push("  br i1 $zmore, label %$l_loop, label %$l_done\n")
+                out.push("$l_done:\n")
+            }
             maybe_spill_def(mut out, mut st, f, dst, .Struct { shape_id })
         },
         .StructGet { dst, obj, shape_id, field_idx, ty } => {
@@ -1319,7 +1362,13 @@ priv fn emit_inst_llvm(
             out.push("  br label %$mlbl\n")
             out.push("$mlbl:\n")
             out.push("  %v$dst = getelementptr i8, ptr $hdr, i64 0\n")
-            let aty = if elem_ty == .Str { IrType.ArrayStr } else { IrType.ArrayF64 }
+            let aty = if elem_ty == .Str {
+                IrType.ArrayStr
+            } else if elem_ty is .Struct { shape_id } {
+                IrType.ArrayStruct { shape_id }
+            } else {
+                IrType.ArrayF64
+            }
             maybe_spill_def(mut out, mut st, f, dst, aty)
         },
         .ArrayLen { dst, arr, .. } => {
@@ -1449,6 +1498,9 @@ priv fn emit_inst_llvm(
             let elem_ptr = if elem_ty == .Str {
                 out.push("  store { ptr, i64 } $vv, ptr %scratch_str\n")
                 "%scratch_str"
+            } else if elem_ty is .Struct { .. } {
+                out.push("  store ptr $vv, ptr %scratch_ptr\n")
+                "%scratch_ptr"
             } else {
                 out.push("  store double $vv, ptr %scratch_f64\n")
                 "%scratch_f64"
@@ -1459,15 +1511,17 @@ priv fn emit_inst_llvm(
             out.push("  %v$dst = sitofp i64 $nlen to double\n")
             maybe_spill_def(mut out, mut st, f, dst, .F64)
         },
-        .BytesNew { dst, len } => {
+        .BytesNew { dst, len, in_try } => {
             let lv = load_val(mut out, mut st, f, len)
             let bad_neg = next_tmp(mut st, "bn_bneg")
             let bad_hi = next_tmp(mut st, "bn_bhi")
             let bad_len = next_tmp(mut st, "bn_bad")
             let b_err = next_tmp(mut st, "bn_err")
             let b_ok = next_tmp(mut st, "bn_ok")
+            let b_fin = next_tmp(mut st, "bn_fin")
             let l_err = b_err[1..b_err.len()]
             let l_ok = b_ok[1..b_ok.len()]
+            let l_fin = b_fin[1..b_fin.len()]
             out.push("  $bad_neg = fcmp ole double $lv, -1.0\n")
             out.push("  $bad_hi = fcmp oge double $lv, 16777217.0\n")
             out.push("  $bad_len = or i1 $bad_neg, $bad_hi\n")
@@ -1479,12 +1533,16 @@ priv fn emit_inst_llvm(
             out.push("  $etp = getelementptr inbounds %JamHostApi, ptr $eapi, i32 0, i32 $HOST_API_F_THROW_ERROR\n")
             out.push("  $etf = load ptr, ptr $etp\n")
             out.push("  call void $etf(ptr %ctx, ptr @.str_range_err, i64 32)\n")
-            emit_shadow_pop(mut out, mut st, f.frame_id)
-            if st.is_async || f.ret_ty == .Void {
-                out.push("  ret void\n")
+            if in_try {
+                out.push("  br label %$l_fin\n")
             } else {
-                let rty = llvm_ty(f.ret_ty)
-                out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                emit_shadow_pop(mut out, mut st, f.frame_id)
+                if st.is_async || f.ret_ty == .Void {
+                    out.push("  ret void\n")
+                } else {
+                    let rty = llvm_ty(f.ret_ty)
+                    out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                }
             }
             out.push("$l_ok:\n")
             let n_raw = emit_safe_f64_to_i64(mut out, mut st, lv)
@@ -1558,7 +1616,15 @@ priv fn emit_inst_llvm(
             out.push("  store i64 $n_clamped, ptr $cp\n")
             out.push("  br label %$l_end\n")
             out.push("$l_end:\n")
-            out.push("  %v$dst = getelementptr i8, ptr $hdr, i64 0\n")
+            if in_try {
+                let hdr_ok_p = next_tmp(mut st, "bn_hp")
+                out.push("  $hdr_ok_p = getelementptr i8, ptr $hdr, i64 0\n")
+                out.push("  br label %$l_fin\n")
+                out.push("$l_fin:\n")
+                out.push("  %v$dst = phi ptr [ null, %$l_err ], [ $hdr_ok_p, %$l_end ]\n")
+            } else {
+                out.push("  %v$dst = getelementptr i8, ptr $hdr, i64 0\n")
+            }
             maybe_spill_def(mut out, mut st, f, dst, .Uint8Array)
         },
         .BytesFromStr { dst, src } => {
@@ -1813,7 +1879,7 @@ priv fn emit_inst_llvm(
             out.push("  %v$dst = insertvalue { ptr, i64 } $s0, i64 $rl, 1\n")
             maybe_spill_def(mut out, mut st, f, dst, .Str)
         },
-        .CryptoGetRandomValues { dst, arr } => {
+        .CryptoGetRandomValues { dst, arr, in_try } => {
             let av = load_val(mut out, mut st, f, arr)
             let (_, api) = load_ctx_arena_and_api(mut out, mut st)
             let is_null = next_tmp(mut st, "grv_n")
@@ -1849,12 +1915,16 @@ priv fn emit_inst_llvm(
             out.push("  $qtp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 $HOST_API_F_THROW_ERROR\n")
             out.push("  $qtf = load ptr, ptr $qtp\n")
             out.push("  call void $qtf(ptr %ctx, ptr @.str_quota_err, i64 68)\n")
-            emit_shadow_pop(mut out, mut st, f.frame_id)
-            if st.is_async || f.ret_ty == .Void {
-                out.push("  ret void\n")
+            if in_try {
+                out.push("  br label %$l_end\n")
             } else {
-                let rty = llvm_ty(f.ret_ty)
-                out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                emit_shadow_pop(mut out, mut st, f.frame_id)
+                if st.is_async || f.ret_ty == .Void {
+                    out.push("  ret void\n")
+                } else {
+                    let rty = llvm_ty(f.ret_ty)
+                    out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                }
             }
             out.push("$l_nz:\n")
             let lgt0 = next_tmp(mut st, "grv_g0")
@@ -1880,12 +1950,16 @@ priv fn emit_inst_llvm(
             out.push("  $etp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 $HOST_API_F_THROW_ERROR\n")
             out.push("  $etf = load ptr, ptr $etp\n")
             out.push("  call void $etf(ptr %ctx, ptr @.str_csprng_err, i64 21)\n")
-            emit_shadow_pop(mut out, mut st, f.frame_id)
-            if st.is_async || f.ret_ty == .Void {
-                out.push("  ret void\n")
+            if in_try {
+                out.push("  br label %$l_end\n")
             } else {
-                let rty = llvm_ty(f.ret_ty)
-                out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                emit_shadow_pop(mut out, mut st, f.frame_id)
+                if st.is_async || f.ret_ty == .Void {
+                    out.push("  ret void\n")
+                } else {
+                    let rty = llvm_ty(f.ret_ty)
+                    out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+                }
             }
             out.push("$l_end:\n")
             out.push("  %v$dst = getelementptr i8, ptr $av, i64 0\n")
@@ -2078,6 +2152,182 @@ priv fn emit_inst_llvm(
             out.push("  $fnp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 $HOST_API_F_THROW_ERROR\n")
             out.push("  $fnv = load ptr, ptr $fnp\n")
             out.push("  call void $fnv(ptr %ctx, ptr @.str.$msg_str_id, i64 $mlen)\n")
+        },
+        .ThrowErrStr { msg } => {
+            let mv = load_val(mut out, mut st, f, msg)
+            let mp = next_tmp(mut st, "thrs_mp")
+            let ml = next_tmp(mut st, "thrs_ml")
+            let (_, api) = load_ctx_arena_and_api(mut out, mut st)
+            let fnp = next_tmp(mut st, "thrs_p")
+            let fnv = next_tmp(mut st, "thrs_fn")
+            out.push("  $mp = extractvalue { ptr, i64 } $mv, 0\n")
+            out.push("  $ml = extractvalue { ptr, i64 } $mv, 1\n")
+            out.push("  $fnp = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 $HOST_API_F_THROW_ERROR\n")
+            out.push("  $fnv = load ptr, ptr $fnp\n")
+            out.push("  call void $fnv(ptr %ctx, ptr $mp, i64 $ml)\n")
+        },
+        .CheckHostException { dst } => {
+            let to_p = next_tmp(mut st, "che_top")
+            let to_v = next_tmp(mut st, "che_tov")
+            let is_to = next_tmp(mut st, "che_ito")
+            let b_to = next_tmp(mut st, "che_to")
+            let b_ok = next_tmp(mut st, "che_ok")
+            let l_to = b_to[1..b_to.len()]
+            let l_ok = b_ok[1..b_ok.len()]
+            out.push("  $to_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_IS_TIMEOUT\n")
+            out.push("  $to_v = load i32, ptr $to_p\n")
+            out.push("  $is_to = icmp ne i32 $to_v, 0\n")
+            out.push("  br i1 $is_to, label %$l_to, label %$l_ok\n")
+            out.push("$l_to:\n")
+            emit_shadow_pop(mut out, mut st, f.frame_id)
+            if st.is_async || f.ret_ty == .Void {
+                out.push("  ret void\n")
+            } else {
+                let rty = llvm_ty(f.ret_ty)
+                out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+            }
+            out.push("$l_ok:\n")
+            let he_p = next_tmp(mut st, "che_hep")
+            let he_v = next_tmp(mut st, "che_hev")
+            out.push("  $he_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_HAS_EXCEPTION\n")
+            out.push("  $he_v = load i32, ptr $he_p\n")
+            out.push("  %v$dst = icmp ne i32 $he_v, 0\n")
+            maybe_spill_def(mut out, mut st, f, dst, .I1)
+        },
+        .CatchHostException { dst } => {
+            let to_p = next_tmp(mut st, "cat_top")
+            let to_v = next_tmp(mut st, "cat_tov")
+            let is_to = next_tmp(mut st, "cat_ito")
+            let b_to = next_tmp(mut st, "cat_to")
+            let b_ok = next_tmp(mut st, "cat_ok")
+            let b_scan = next_tmp(mut st, "cat_sc")
+            let b_chk = next_tmp(mut st, "cat_ch")
+            let b_inc = next_tmp(mut st, "cat_in")
+            let b_empty = next_tmp(mut st, "cat_em")
+            let b_done = next_tmp(mut st, "cat_dn")
+            let l_to = b_to[1..b_to.len()]
+            let l_ok = b_ok[1..b_ok.len()]
+            let l_scan = b_scan[1..b_scan.len()]
+            let l_chk = b_chk[1..b_chk.len()]
+            let l_inc = b_inc[1..b_inc.len()]
+            let l_empty = b_empty[1..b_empty.len()]
+            let l_done = b_done[1..b_done.len()]
+            out.push("  $to_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_IS_TIMEOUT\n")
+            out.push("  $to_v = load i32, ptr $to_p\n")
+            out.push("  $is_to = icmp ne i32 $to_v, 0\n")
+            out.push("  br i1 $is_to, label %$l_to, label %$l_ok\n")
+            out.push("$l_to:\n")
+            emit_shadow_pop(mut out, mut st, f.frame_id)
+            if st.is_async || f.ret_ty == .Void {
+                out.push("  ret void\n")
+            } else {
+                let rty = llvm_ty(f.ret_ty)
+                out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
+            }
+            out.push("$l_ok:\n")
+            let mp_p = next_tmp(mut st, "cat_mpp")
+            let mp = next_tmp(mut st, "cat_mp")
+            let ml_p = next_tmp(mut st, "cat_mlp")
+            let ml = next_tmp(mut st, "cat_ml")
+            let he_p = next_tmp(mut st, "cat_hep")
+            let rr_p = next_tmp(mut st, "cat_rrp")
+            let rs_p = next_tmp(mut st, "cat_rsp")
+            out.push("  $mp_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_EXC_MSG_PTR\n")
+            out.push("  $mp = load ptr, ptr $mp_p\n")
+            out.push("  $ml_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_EXC_MSG_LEN\n")
+            out.push("  $ml = load i64, ptr $ml_p\n")
+            out.push("  $he_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_HAS_EXCEPTION\n")
+            out.push("  store i32 0, ptr $he_p\n")
+            out.push("  $rr_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_RES_READY\n")
+            out.push("  store i32 0, ptr $rr_p\n")
+            out.push("  $rs_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_RES_STATUS\n")
+            out.push("  store i32 0, ptr $rs_p\n")
+            out.push("  store ptr null, ptr $mp_p\n")
+            out.push("  store i64 0, ptr $ml_p\n")
+            let mp_null = next_tmp(mut st, "cat_mn")
+            let ml_le0 = next_tmp(mut st, "cat_mz")
+            let is_emp = next_tmp(mut st, "cat_ie")
+            out.push("  $mp_null = icmp eq ptr $mp, null\n")
+            out.push("  $ml_le0 = icmp eq i64 $ml, 0\n")
+            out.push("  $is_emp = or i1 $mp_null, $ml_le0\n")
+            out.push("  br i1 $is_emp, label %$l_empty, label %$l_scan\n")
+            out.push("$l_scan:\n")
+            let idx = next_tmp(mut st, "cat_i")
+            let cont_lt = next_tmp(mut st, "cat_lt")
+            let ni_name = next_tmp(mut st, "cat_ni")
+            out.push("  $idx = phi i64 [ 0, %$l_ok ], [ $ni_name, %$l_inc ]\n")
+            out.push("  $cont_lt = icmp ult i64 $idx, $ml\n")
+            out.push("  br i1 $cont_lt, label %$l_chk, label %$l_done\n")
+            out.push("$l_chk:\n")
+            let bp = next_tmp(mut st, "cat_bp")
+            let bv = next_tmp(mut st, "cat_bv")
+            let is_nl = next_tmp(mut st, "cat_nl")
+            let b_nl = next_tmp(mut st, "cat_nld")
+            let l_nl = b_nl[1..b_nl.len()]
+            out.push("  $bp = getelementptr inbounds i8, ptr $mp, i64 $idx\n")
+            out.push("  $bv = load i8, ptr $bp\n")
+            out.push("  $is_nl = icmp eq i8 $bv, 10\n")
+            out.push("  br i1 $is_nl, label %$l_nl, label %$l_inc\n")
+            // Strip shadow-stack frames only at "\n    at " so multiline error messages stay intact.
+            out.push("$l_nl:\n")
+            let rem = next_tmp(mut st, "cat_rem")
+            let has_8 = next_tmp(mut st, "cat_h8")
+            let b_stk = next_tmp(mut st, "cat_stk")
+            let l_stk = b_stk[1..b_stk.len()]
+            out.push("  $rem = sub i64 $ml, $idx\n")
+            out.push("  $has_8 = icmp uge i64 $rem, 8\n")
+            out.push("  br i1 $has_8, label %$l_stk, label %$l_inc\n")
+            out.push("$l_stk:\n")
+            let sp1 = next_tmp(mut st, "cat_sp1")
+            let sp2 = next_tmp(mut st, "cat_sp2")
+            let sp3 = next_tmp(mut st, "cat_sp3")
+            let sp4 = next_tmp(mut st, "cat_sp4")
+            let sp5 = next_tmp(mut st, "cat_sp5")
+            let sp6 = next_tmp(mut st, "cat_sp6")
+            let sp7 = next_tmp(mut st, "cat_sp7")
+            let sb1 = next_tmp(mut st, "cat_sb1")
+            let sb2 = next_tmp(mut st, "cat_sb2")
+            let sb3 = next_tmp(mut st, "cat_sb3")
+            let sb4 = next_tmp(mut st, "cat_sb4")
+            let sb5 = next_tmp(mut st, "cat_sb5")
+            let sb6 = next_tmp(mut st, "cat_sb6")
+            let sb7 = next_tmp(mut st, "cat_sb7")
+            let m1 = next_tmp(mut st, "cat_m1")
+            let m2 = next_tmp(mut st, "cat_m2")
+            let m3 = next_tmp(mut st, "cat_m3")
+            let m4 = next_tmp(mut st, "cat_m4")
+            let m5 = next_tmp(mut st, "cat_m5")
+            let m6 = next_tmp(mut st, "cat_m6")
+            let m7 = next_tmp(mut st, "cat_m7")
+            let a1 = next_tmp(mut st, "cat_a1")
+            let a2 = next_tmp(mut st, "cat_a2")
+            let a3 = next_tmp(mut st, "cat_a3")
+            let a4 = next_tmp(mut st, "cat_a4")
+            let a5 = next_tmp(mut st, "cat_a5")
+            let a6 = next_tmp(mut st, "cat_a6")
+            out.push("  $sp1 = getelementptr inbounds i8, ptr $bp, i64 1\n  $sb1 = load i8, ptr $sp1\n  $m1 = icmp eq i8 $sb1, 32\n")
+            out.push("  $sp2 = getelementptr inbounds i8, ptr $bp, i64 2\n  $sb2 = load i8, ptr $sp2\n  $m2 = icmp eq i8 $sb2, 32\n")
+            out.push("  $sp3 = getelementptr inbounds i8, ptr $bp, i64 3\n  $sb3 = load i8, ptr $sp3\n  $m3 = icmp eq i8 $sb3, 32\n")
+            out.push("  $sp4 = getelementptr inbounds i8, ptr $bp, i64 4\n  $sb4 = load i8, ptr $sp4\n  $m4 = icmp eq i8 $sb4, 32\n")
+            out.push("  $sp5 = getelementptr inbounds i8, ptr $bp, i64 5\n  $sb5 = load i8, ptr $sp5\n  $m5 = icmp eq i8 $sb5, 97\n")
+            out.push("  $sp6 = getelementptr inbounds i8, ptr $bp, i64 6\n  $sb6 = load i8, ptr $sp6\n  $m6 = icmp eq i8 $sb6, 116\n")
+            out.push("  $sp7 = getelementptr inbounds i8, ptr $bp, i64 7\n  $sb7 = load i8, ptr $sp7\n  $m7 = icmp eq i8 $sb7, 32\n")
+            out.push("  $a1 = and i1 $m1, $m2\n  $a2 = and i1 $a1, $m3\n  $a3 = and i1 $a2, $m4\n  $a4 = and i1 $a3, $m5\n  $a5 = and i1 $a4, $m6\n  $a6 = and i1 $a5, $m7\n")
+            out.push("  br i1 $a6, label %$l_done, label %$l_inc\n")
+            out.push("$l_inc:\n")
+            out.push("  $ni_name = add i64 $idx, 1\n")
+            out.push("  br label %$l_scan\n")
+            out.push("$l_empty:\n")
+            out.push("  br label %$l_done\n")
+            out.push("$l_done:\n")
+            let rp = next_tmp(mut st, "cat_rp")
+            let rl = next_tmp(mut st, "cat_rl")
+            let s0 = next_tmp(mut st, "cat_s0")
+            out.push("  $rp = phi ptr [ @.str_empty, %$l_empty ], [ $mp, %$l_scan ], [ $mp, %$l_stk ]\n")
+            out.push("  $rl = phi i64 [ 0, %$l_empty ], [ $idx, %$l_scan ], [ $idx, %$l_stk ]\n")
+            out.push("  $s0 = insertvalue { ptr, i64 } undef, ptr $rp, 0\n")
+            out.push("  %v$dst = insertvalue { ptr, i64 } $s0, i64 $rl, 1\n")
+            maybe_spill_def(mut out, mut st, f, dst, .Str)
         },
         .QjsFallbackFetch => {
             let (_, api) = load_ctx_arena_and_api(mut out, mut st)
@@ -2458,7 +2708,7 @@ priv fn emit_async_function(mut out: str, strings: [str], shapes: [IrShape], sym
                         out.push("  %v$adst = insertvalue { ptr, i64 } $s0, i64 %res_hi, 1\n")
                         maybe_spill_def(mut out, mut st, f, adst, .Str)
                     },
-                    .Struct { .. } | .ArrayF64 | .ArrayStr | .Uint8Array | .Ptr => {
+                    .Struct { .. } | .ArrayF64 | .ArrayStr | .ArrayStruct { .. } | .Uint8Array | .Ptr => {
                         out.push("  %v$adst = inttoptr i64 %res_lo to ptr\n")
                         maybe_spill_def(mut out, mut st, f, adst, sinfo.await_ty)
                     },
@@ -2529,7 +2779,7 @@ priv fn emit_async_function(mut out: str, strings: [str], shapes: [IrShape], sym
                             res_tag = ASYNC_TAG_STR
                             res_lo = move p2i
                             res_hi = move sl
-                        } else if ty is .Struct { .. } | .ArrayF64 | .ArrayStr | .Uint8Array | .Ptr {
+                        } else if ty is .Struct { .. } | .ArrayF64 | .ArrayStr | .ArrayStruct { .. } | .Uint8Array | .Ptr {
                             let pv = load_val(mut out, mut st, f, v)
                             let p2i = next_tmp(mut st, "p2i")
                             out.push("  $p2i = ptrtoint ptr $pv to i64\n")
