@@ -10,7 +10,7 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 
-.PHONY: test test-san verify verify-full test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report lint clean changes-validate changes-preview package
+.PHONY: test test-san test-pkg test-pkg-san verify verify-full test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -79,6 +79,17 @@ test: check wpt-fixtures
 test-san: check wpt-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --asan
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --ubsan
+
+test-pkg:
+	@test -n "$(PKG)" || { echo "Usage: make test-pkg PKG='jam_compiler ...' [TEST_ARGS='-k ...']" >&2; exit 1; }
+	$(BLOOD) check $(PKG)
+	$(BLOOD) lint $(PKG)
+	$(BLOOD) test $(PKG) $(TEST_ARGS)
+
+test-pkg-san:
+	@test -n "$(PKG)" || { echo "Usage: make test-pkg-san PKG='jam_runtime ...' [TEST_ARGS='-k ...']" >&2; exit 1; }
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(PKG) --asan $(TEST_ARGS)
+	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(PKG) --ubsan $(TEST_ARGS)
 
 verify:
 	python3 scripts/check_ratchets.py --monotonic-only --base "$(BASE_REF)"

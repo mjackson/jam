@@ -9,7 +9,7 @@ Local setup and common commands for working on `jam`. For user docs, see [README
   ```sh
   sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev make git python3
   ```
-- **Required for non-docs verification (`make verify-full`):** `pnpm` and Node.js (for `make test-apps`).
+- **Optional (for `make test-apps` E2E suite):** `pnpm` and Node.js.
 - **Optional:** Go (for `make ts-upstream`), Bun (for `python3 bench/compare.py`).
 
 ## Setup
@@ -43,16 +43,19 @@ make clean            # remove ./jam and .cache/jam-* binaries
 ### Verification Gates
 
 ```sh
-make verify-full       # required pre-push gate for all non-docs changes (verify + test-san + test-apps + package + check-size)
-make verify            # fast inner-loop check while iterating (changes-validate + test + check-ratchets + monotonic checks)
-make check             # check-c + check-builtins + blood check
-make check-c           # C allowlist, LOC ratchets, -Werror, nm -u, clang --analyze
-make lint              # check-c + blood lint
-make test              # check + blood lint + blood test --all-reaching
-make test-san          # blood test --asan and --ubsan (included in make verify-full; CI gates on ci.yml san_re)
-make check-ratchets    # verify WPT and AOT conformance ratchets against live runners
-make changes-validate  # validate .changes/ notes and version parity
-make changes-preview   # preview next version and CHANGELOG.md section
+make test-pkg PKG="jam_compiler"      # fast scoped default: check + lint + test for touched package(s)
+make test-pkg-san PKG="jam_runtime"   # targeted ASan and UBSan for touched package(s) (e.g., C/FFI edits)
+make check-c                          # C allowlist, LOC ratchets, -Werror, nm -u, clang --analyze
+make check-builtins                   # verify generated built-in bytecode matches source
+make check-ratchets                   # verify WPT and AOT conformance ratchets against live runners
+make changes-validate                 # validate .changes/ notes and version parity
+make changes-preview                  # preview next version and CHANGELOG.md section
+make check                            # full-workspace check-c + check-builtins + blood check
+make lint                             # full-workspace check-c + blood lint
+make test                             # full-workspace check + blood lint + blood test --all-reaching
+make test-san                         # full-workspace ASan + UBSan (CI runs on Linux x64/arm64; use test-pkg-san locally for C/FFI)
+make verify                           # full-workspace test + ratchet sweep (not a fast inner-loop check)
+make verify-full                      # optional full local CI mirror (slow: runs all CI jobs serially; CI runs them in parallel)
 ```
 
 ### Conformance & E2E Tests

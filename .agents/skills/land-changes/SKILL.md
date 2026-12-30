@@ -1,13 +1,13 @@
 ---
 name: land-changes
-description: Verify locally, run a multi-angle independent adversarial audit (at least two subagents), push directly to `main` (default), or open/merge a PR when requested or required, and clean up any temporary worktree. Use when finishing a feature, fix, WPT suite, AOT increment, or docs change that is ready to land.
+description: Verify touched code locally, run a proportional adversarial audit when warranted, push directly to `main` (default), or open/merge a PR when requested or required, and clean up any temporary worktree. Use when finishing a feature, fix, WPT suite, AOT increment, or docs change that is ready to land.
 ---
 
 # Land Changes
 
 ## Overview
 
-End-to-end procedure for verifying, adversarially reviewing, and landing a change cleanly on `main`. Pushing directly to `main` is the default workflow; local verification gates and independent adversarial review are the primary safety net, while CI verifies `main`, automated Release PRs, and external contributor PRs.
+End-to-end procedure for verifying touched code, running a proportional adversarial review when warranted, and landing a change cleanly on `main`. Pushing directly to `main` is the default workflow; scoped local verification catches regressions in the code you changed while CI runs the full cross-platform matrix, sanitizers, E2E apps, and packaging in parallel on `main`, automated Release PRs, and external contributor PRs.
 
 ## When to Use
 
@@ -19,25 +19,46 @@ End-to-end procedure for verifying, adversarially reviewing, and landing a chang
 1. **Choose checkout style:**
    - For straightforward single-stream changes, you may work directly on `main` in the primary repository checkout.
    - For parallel sessions, multi-agent work, or longer experiments, work in an isolated sibling worktree (`../jam-<topic>`) branched off `origin/main` so concurrent work does not collide, and run `python3 scripts/worktree_setup.py` immediately after creating it (links pinned `.cache/wpt` and installs pnpm workspace deps). See [parallel-swarm](../parallel-swarm/SKILL.md) for wave-batch landing, hotspot ownership, and cross-stage pipelining.
-2. **One focused change per increment (or cohesive wave batch):** Keep each commit scoped to a single feature, bug fix, WPT suite, or AOT compiler step. For multi-agent parallel waves, 2–4 cohesive same-wave commits may be integrated onto one wave integration branch (preserving clean per-task commits) to run a single `make verify-full` and combined adversarial audit instead of serializing full verification per commit.
+2. **One focused change per increment (or cohesive wave batch):** Keep each commit scoped to a single feature, bug fix, WPT suite, or AOT compiler step. For multi-agent parallel waves, 2–4 cohesive same-wave commits may be integrated onto one wave integration branch (preserving clean per-task commits) to run a single scoped wave verification (affected `make test-pkg`, area conformance suites, monotonic ratchet check) and combined adversarial audit instead of serializing verification per commit.
 3. **Apply companion skills when user-facing:**
    - Run `make-changes` (`.agents/skills/make-changes/SKILL.md`) to add/update `.changes/[major|minor|patch].<short-description>.md` for user-facing changes (skip for internal refactors, test-only, CI, or agent-skill changes).
    - Run `update-docs` (`.agents/skills/update-docs/SKILL.md`) to update affected docs, examples, and Appendices A/B in the same change.
 
-## Step 2 — Comprehensive Local Mechanical Gates (Required Before Pushing)
+## Step 2 — Scoped Local Verification (Required Before Pushing)
 
-Because the main workflow pushes directly to `main` without waiting on PR CI, local gates are the primary safety net. Run `git fetch origin --prune` first so monotonic ratchet checks compare against the latest `origin/main`, and run `make gen-builtins` if `packages/web/builtins/` sources or `manifest.json` changed:
+Run the minimum set of checks covering the code you actually changed. **Do NOT run `make verify-full` as a routine pre-push gate** — CI runs the full cross-platform matrix, full-workspace sanitizers (`make test-san`), E2E apps (`make test-apps`), and release packaging (`make package && make check-size`) in parallel on push to `main` and PRs.
 
-- **All non-docs changes (unconditional):** You **MUST** run `make verify-full` cleanly after your final edit before pushing. It runs the full suite sequentially (safe under `make -j`): `python3 tests/harness/run_tests.py --preflight`, `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, `make check-ratchets`, `make test-san`, `make test-apps`, `make package`, and `make check-size`. Do not substitute `make verify` or partial targets as the final pre-push gate (use `make verify` only for fast inner-loop checks while iterating).
-- **Strictly docs-only changes** (every modified, deleted, renamed — both old and new paths — and untracked new file matches the `ci.yml` docs-only allowlist and `README.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.md` remain present): run `make changes-validate` (if `.changes/` changed) and verify relative links and references.
+Run `git fetch origin --prune` when monotonic ratchet checks apply, and run `make gen-builtins` if `packages/web/builtins/` sources or `manifest.json` changed:
+
+- **Docs, skills, markdown, or `.changes/` only** (matching `ci.yml`'s `is_docs_only` allowlist and `README.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.md` remain present): run `make changes-validate` (if `.changes/` changed) and verify relative links and references. Do **not** run any builds, `blood`, `make test`, `make check-c`, or `make verify-full`.
+- **Scripts, harnesses, or CI/config only** (`scripts/`, `.github/`, `tests/harness/`, `bench/`): syntax-check/run the modified script(s) directly (e.g., `python3 -m py_compile <file>` plus the affected check such as `make check-c`, `make changes-validate`, or `python3 scripts/check_ratchets.py --monotonic-only --base origin/main`).
+- **Code changes — scoped minimum checks by touched area:**
+  - Always when relevant (<1s): `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (if `scripts/check_c.py` or `tools/{wpt,aot_conformance}/{ratchet,manifest}.json` changed) and `make changes-validate` (if `.changes/` or version files changed).
+  - `packages/ts/`: `make test-pkg PKG="jam_ts"` (+ `make ts-upstream` if parser/binder/emitter parity changed)
+  - `packages/web/src/`: `make test-pkg PKG="jam_web"` (+ `make wpt WPT_ARGS="--filter <area>"` if Web API behavior changed; + `make aot-conformance` if `web_aot_ops.blood` changed)
+  - `packages/web/builtins/`: `make gen-builtins && make check-builtins` + `make wpt WPT_ARGS="--filter <area>"` (or full `make wpt` for shared bootstrap/primordials)
+  - `packages/compiler/`: `make test-pkg PKG="jam_compiler"` + `make aot-conformance` (may filter with `AOT_CONFORMANCE_ARGS` while iterating; run full `make aot-conformance` before pushing lowering/codegen/ABI changes)
+  - `packages/runtime/src/`: `make test-pkg PKG="jam_runtime"` (+ `make test-apps` if bundler/CLI/HTTP E2E behavior changed)
+  - `packages/runtime/c/`: `make check-c` + `make test-pkg PKG="jam_runtime"` + `make test-pkg-san PKG="jam_runtime"` (targeted ASan/UBSan on C/FFI edits)
+  - `packages/cli/`: `make test-pkg PKG="jam"` + `make build` (+ `make test-apps` if CLI commands/flags/bundling changed)
+  - `tools/wpt/`: `make test-pkg PKG="jam_wpt"` (or filtered `make wpt`) + `make check-ratchets` if `ratchet.json` changed
+  - `tools/aot_conformance/`: `make test-pkg PKG="jam_aot_conformance"` + `make aot-conformance` (+ `make check-ratchets` if `ratchet.json` changed)
+  - Cross-package API/ABI changes: `blood check` across the workspace + `make test-pkg PKG="<changed and direct dependent pkgs>"` + affected conformance suite
+  - Packaging / binary-size risk (`scripts/package.py`, `scripts/binary_size_budgets.json`, or large codegen/web cuts): `make package && make check-size`
+
+After small fixes or rebases, re-run **only** the scoped check(s) covering the affected files.
 
 Never suppress warnings, add `xfail`/`skip` entries for regressions, downgrade AOT tiers, or loosen any ceiling/floor to make a gate pass.
 
-## Step 3 — Multi-Angle Independent Adversarial Audit (Required: ≥ 2 Subagents)
+## Step 3 — Proportional Independent Adversarial Audit
 
-Before pushing to `main` (or opening/merging a PR), launch **at least two independent, read-only `research` subagents in parallel** with fresh contexts (do not reuse the author context) to audit `git diff origin/main` **plus** `git status --short` (reading any untracked new files directly so nothing is missed before committing). Give each subagent an explicit **adversarial mandate**: actively try to break the code, find bugs, bypass invariants, and report concrete file paths, line numbers, reproduction scenarios, and recommended fixes.
+Right-size auditing to change risk — do not spin up multiple auditors for docs or trivial edits:
 
-Pick **two non-overlapping angles by default** (folding hygiene/ratchets into A/B); add the **third** auditor only for cross-cutting changes touching C/FFI, sandbox, and CI/ratchets simultaneously. Instruct every auditor to return a concise structured report (`<= 15 lines` when clean, citing concrete file:line evidence for defects):
+- **Docs-only, skill-only, `.changes/`-only, or trivial mechanical fixes** (typos, comments, formatting): **skip** subagent audit; self-review the diff and links directly.
+- **Small, focused single-package code changes** (pure Blood/TS, no C/FFI, sandbox, ABI, or ratchet/CI edits): launch **1 focused** independent, read-only `research` auditor.
+- **Non-trivial, cross-cutting, C/FFI, sandbox, ABI, ratchet/CI, or multi-task wave changes**: launch **2 independent**, read-only `research` auditors in parallel with fresh contexts (do not reuse the author context) to audit `git diff origin/main` **plus** `git status --short` (reading any untracked new files directly so nothing is missed before committing). Add a **3rd** auditor only for cross-cutting changes touching C/FFI, sandbox, and CI/ratchets simultaneously.
+
+Give each auditor an explicit **adversarial mandate**: actively try to break the code, find bugs, bypass invariants, and report concrete file paths, line numbers, reproduction scenarios, and recommended fixes. Instruct every auditor to return a concise structured report (`<= 15 lines` when clean, citing concrete file:line evidence for defects).
 
 ### Angle A — Systems, Memory Safety & C/FFI Boundary Auditor
 - QuickJS `JSValue` refcount leaks, missing `JS_FreeValue` on error/exception paths, dangling pointers, detached `ArrayBuffer`/`TypedArray` bugs, unchecked `JS_IsException`.
@@ -57,7 +78,7 @@ Pick **two non-overlapping angles by default** (folding hygiene/ratchets into A/
 ### Triage & Re-Verification
 - Inspect and verify every reported finding directly in the code.
 - Fix all real bugs, boundary violations, and ratchet loopholes (never dismiss real defects as "follow-ups" without user approval).
-- Re-run `make verify-full` after fixes on any non-docs change (or the docs-only checks for strictly docs-only changes).
+- Re-run only the scoped checks covering the fixed code (not `make verify-full`).
 - If fixes involved substantial logic or architectural changes, message the **existing** auditor via `send_message` for a focused re-check rather than spawning fresh 3rd/4th re-audit subagents. For tiny mechanical fixes, verify directly with the relevant test/gate.
 
 ## Step 4 — Human-Approval Boundary
@@ -72,8 +93,8 @@ Pause after local verification and adversarial review and ask the user to review
 
 ### Direct push allowed
 Routine changes strictly inside established boundaries (e.g., incremental Web API suites, AOT compiler improvements that only tighten ratchets, bug fixes, or docs updates) may be pushed directly to `main` once authorized by the user or `/goal` loop, **only after**:
-1. `make verify-full` passed cleanly after the final edit (or the docs-only checks for strictly docs-only changes).
-2. At least two independent adversarial subagents audited the diff and all real findings are fixed.
+1. Scoped local checks covering the changed files passed cleanly after the final edit (per Step 2).
+2. The proportional audit (Step 3) completed — skipped for docs-only/trivial changes, 1 auditor for small single-package fixes, 2+ for non-trivial/high-risk/wave changes — and all real findings are fixed.
 3. The branch is cleanly rebased onto `origin/main` with no conflicts.
 
 ## Step 5 — Sync & Push Directly to `main` (Default Path)
@@ -84,7 +105,7 @@ Write concise, descriptive commit messages with zero AI/agent attribution. Never
 ```sh
 git fetch origin --prune && git rebase origin/main
 # For non-interactive conflict continuation, use: GIT_EDITOR=true git rebase --continue
-# If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
+# If upstream moved onto overlapping code (or conflicts were resolved), re-run only the scoped checks covering affected files (and make gen-builtins if builtins changed)
 git push origin main
 ```
 
@@ -92,7 +113,7 @@ git push origin main
 ```sh
 git fetch origin --prune && git rebase origin/main
 # For non-interactive conflict continuation, use: GIT_EDITOR=true git rebase --continue
-# If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
+# If upstream moved onto overlapping code (or conflicts were resolved), re-run only the scoped checks covering affected files (and make gen-builtins if builtins changed)
 git push origin HEAD:main
 git -C <main-repo-dir> fetch origin --prune
 git -C <main-repo-dir> pull --ff-only origin main
@@ -113,13 +134,13 @@ Use a PR when contributing from a fork/external account (enforced by GitHub's `P
 ```sh
 git fetch origin --prune && git rebase origin/main
 # For non-interactive conflict continuation, use: GIT_EDITOR=true git rebase --continue
-# If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
+# If upstream moved onto overlapping code (or conflicts were resolved), re-run only the scoped checks covering affected files (and make gen-builtins if builtins changed)
 git push -u origin <topic>   # or --force-with-lease after rebasing
-gh pr create --base main --title "<concise title>" --body "<summary, ratchet/LOC deltas, adversarial audit summary, verification output>"
+gh pr create --base main --title "<concise title>" --body "<summary, ratchet/LOC deltas, audit summary, verification output>"
 gh pr checks <pr> --watch
 ```
 
-On CI failure, inspect logs with `gh run view <run-id> --log-failed`, fix the root cause (never skip tests or weaken ratchets), re-run `make verify-full` on any non-docs change (or the docs-only checks for strictly docs-only changes), and push. If the same CI failure repeats twice or appears flaky/environmental, stop and report to the user.
+On CI failure, inspect logs with `gh run view <run-id> --log-failed`, fix the root cause (never skip tests or weaken ratchets), re-run only the scoped checks covering the fixed files, and push. If the same CI failure repeats twice or appears flaky/environmental, stop and report to the user.
 
 Once authorized to merge and `CI Gate` is green:
 

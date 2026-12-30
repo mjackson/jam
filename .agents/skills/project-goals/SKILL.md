@@ -23,18 +23,18 @@ Objective targets, non-negotiable regression floors, and exact measurement comma
 
 ## Hard Regression Floors (Non-Negotiable Gates)
 
-A change does **not** ship if any applicable floor fails. Every non-docs change must pass `make verify-full` unconditionally before pushing to `main` or opening/merging a PR (`make verify` may be used for fast inner-loop checks while iterating):
+A change does **not** ship if any applicable floor fails. All applicable floors are enforced by **CI** (`.github/workflows/ci.yml`) on every push to `main` and PR. Locally before pushing, run only the scoped subset covering changed files per `AGENTS.md §2` (`make test-pkg PKG="..."`, area conformance suites, and targeted checks) rather than running `make verify-full` serially on every push:
 
 | Gate | Requirement | Command |
 | :--- | :--- | :--- |
 | **C boundary & LOC ratchets** | Exact `packages/runtime/c/` allowlist, total & per-file C LOC ceilings (`MAX_FIRST_PARTY_C_LOC`, `PER_FILE_MAX_LOC`), structural bans (`JS_Eval` outside `qjs_adapter.c`, no `JSClassDef`/opaque in C, no `malloc`/`calloc`/`realloc` in `web_ops.{c,h}`), 0 unsafe libc APIs (grep + `nm -u`), 0 suppression pragmas, 0 `-Werror` / `clang --analyze` findings | `make check-c` |
 | **Precompiled built-ins hygiene** | `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte with zero `eval()`, `new Function()`, or `node:*` imports | `make check-builtins` |
 | **Monotonic WPT, AOT & C ratchets** | Live outputs meet `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`, and ceilings/floors/manifest entries never regress vs. `origin/main` | `make check-ratchets` and `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` |
-| **Typecheck & lint** | 0 check errors, 0 `blood lint` findings across all workspace packages | `make check` and `make lint` |
-| **Tests & formal verification** | 100% passing unit tests, sibling `*_tests.blood` suites (`--all-reaching`), host fast-path regression assertions, Pure-AOT `.jam` size budgets, and `pkg/verify` state-machine specs | `make test` |
-| **Sanitizers** | Clean AddressSanitizer and UndefinedBehaviorSanitizer runs (always run locally via `make verify-full` for every non-docs change; CI gates its `sanitizers` job on the `san_re` path filter in `.github/workflows/ci.yml`) | `make test-san` |
-| **Real-world apps E2E** | Differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E + security) app suite passes (included in `make verify-full`) | `make test-apps` |
-| **Release package & binary size** | Relocatable release archive builds, passes relocated smoke test, and stays within `scripts/binary_size_budgets.json` (included in `make verify-full`) | `make package && make check-size` |
+| **Typecheck & lint** | 0 check errors, 0 `blood lint` findings (scoped locally; all workspace packages in CI) | `make test-pkg PKG="<pkg>"` (CI: `make check && make lint`) |
+| **Tests & formal verification** | 100% passing unit tests, sibling `*_tests.blood` suites, host fast-path regression assertions, Pure-AOT `.jam` size budgets, and `pkg/verify` state-machine specs | `make test-pkg PKG="<pkg>"` (CI: `make test`) |
+| **Sanitizers** | Clean AddressSanitizer and UndefinedBehaviorSanitizer runs (CI-enforced on Linux x64/arm64 via `san_re` in `.github/workflows/ci.yml`; run locally via `make test-pkg-san PKG="jam_runtime"` when touching C/FFI) | `make test-pkg-san PKG="<pkg>"` (CI: `make test-san`) |
+| **Real-world apps E2E** | Differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E + security) app suite passes (CI-enforced; run locally when touching bundler/CLI/HTTP E2E behavior) | `make test-apps` |
+| **Release package & binary size** | Relocatable release archive builds, passes relocated smoke test, and stays within `scripts/binary_size_budgets.json` (CI-enforced; run locally when touching packaging or large codegen/web cuts) | `make package && make check-size` |
 | **Release-note parity** | Valid `.changes/` entries and lockstep 7-file version parity (when making user-facing changes) | `make changes-validate` |
 | **Isolation & fault containment** | Zero direct worker net/FS syscalls (forbidden syscalls terminate with `SIGSYS` on Linux zero-FS lockdown); zero cross-request or cross-tenant fault blast radius on OOM, timeout, or crash | Adversarial sandbox & fault tests |
 | **Official perf evidence** | Local runs (`make bench`, `bench/compare.py`) are **directional only**; official benchmark claims require paired isolated Linux runs via [run-benchmark](../run-benchmark/SKILL.md) (`bench/box/benchbox`) | `bench/box/benchbox` (with explicit user authorization for cloud infrastructure) |
@@ -51,7 +51,7 @@ A change does **not** ship if any applicable floor fails. Every non-docs change 
   - Checker-free, source-coordinate-preserving ESNext TS/JSX emission + Source Map v3 encoding.
 - **Measure:**
   - `make ts-upstream` (runs `make ts-scanner`, `make ts-corpus`, `make ts-transpile`)
-  - `make test`
+  - `make test-pkg PKG="jam_ts"` (CI: `make test`)
 
 ### `packages/web` (`jam_web`) — Precompiled TS Web APIs & Pure-Blood Primitives
 
@@ -64,7 +64,7 @@ A change does **not** ship if any applicable floor fails. Every non-docs change 
   - `make wpt` (or `make wpt WPT_ARGS="--filter <area>"`)
   - `make wpt-report`
   - `make check-ratchets`
-  - `make test` and `make test-san`
+  - `make test-pkg PKG="jam_web"` (CI: `make test` and `make test-san`)
 
 ### `packages/compiler` (`jam_compiler`) — Bundler, SSA IR, LLVM Emitter & `JAM1` Linker/Verifier
 
@@ -77,7 +77,7 @@ A change does **not** ship if any applicable floor fails. Every non-docs change 
   - `make aot-conformance` and `make aot-conformance-report`
   - `./.cache/jam-aot-conformance --audit-apps` (bailout leaderboard for `examples/` and `tests/apps/`)
   - `jam build <entry> -o <out.jam>` (inspect printed `mode=`, module count, and byte size)
-  - `make check-ratchets`, `make test`, and `make test-san`
+  - `make check-ratchets` and `make test-pkg PKG="jam_compiler"` (CI: `make test` and `make test-san`)
 
 ### `packages/runtime` (`jam_runtime`) — Sandbox, IPC, Scheduler & Host Loop
 
@@ -87,7 +87,7 @@ A change does **not** ship if any applicable floor fails. Every non-docs change 
   - Zero FD leaks, zero zombie processes, and flat RSS under load and soak tests.
   - Strict protocol and security enforcement: RFC 9112 smuggling checks, SSRF/IP-pinning egress protection, VFS symlink/path-traversal confinement and storage quotas, and hard `seccomp-bpf`/`cgroups v2` caps on Linux.
 - **Measure:**
-  - `make check-c`, `make test`, `make test-san`
+  - `make check-c`, `make test-pkg PKG="jam_runtime"`, and `make test-pkg-san PKG="jam_runtime"` when touching C/FFI (CI: `make test` and `make test-san`)
   - Churn latency probe: `./jam serve bench/churn.json --max-workers 3` vs `--max-workers 2` with `./.cache/jam-bench churn 8787 375` (compare hot p50/p99 and total elapsed time)
   - Directional local perf: `make bench BENCH_ARGS="200 8 3"` or `python3 bench/compare.py`
   - Official Linux perf: `bench/box/benchbox bench` / `bench/box/benchbox http-ab` (via [run-benchmark](../run-benchmark/SKILL.md))

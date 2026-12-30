@@ -34,24 +34,39 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 
 ## 2. Mechanical Verification Gates
 
-Every non-docs change **MUST** pass `make verify-full` locally before pushing to `main` (or opening/merging a PR). Strictly docs-only changes (matching the `ci.yml` docs-only allowlist without deleting `README.md`, `LICENSE`, or `THIRD-PARTY-NOTICES.md`) only need `make changes-validate` (if `.changes/` changed) plus link/reference checks.
+**Scoped Local Verification:** Run the minimum set of checks covering the code you actually changed; leave the full cross-platform test matrix, full-workspace sanitizers (`make test-san`), release packaging/size (`make package && make check-size`), and unrelated suites to CI (`.github/workflows/ci.yml`), which runs them in parallel on every non-docs push to `main` and PR.
 
-- `make verify-full` — **required pre-push gate for all non-docs changes**; runs `make verify`, `make test-san`, `make test-apps`, `make package`, and `make check-size` sequentially.
-- `make verify` — fast inner-loop check while iterating (runs `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, and `make check-ratchets`); never a substitute for `make verify-full` before pushing.
+**Do NOT run `make verify-full` as a routine pre-push gate** — it runs every CI job serially on one machine and is slower than CI. Keep `make verify-full` strictly opt-in (e.g., if explicitly requested by the user or before cutting a major release).
+
+- **Docs, skills, markdown, or `.changes/` only** (matching `ci.yml`'s `is_docs_only` allowlist without deleting `README.md`, `LICENSE`, or `THIRD-PARTY-NOTICES.md`): run `make changes-validate` (if `.changes/` changed) and verify relative links/references. Do **not** run any builds, `blood`, `make test`, `make check-c`, or `make verify-full`.
+- **Scripts, harnesses, or CI/config only** (`scripts/`, `.github/`, `tests/harness/`, `bench/`): syntax-check/run the modified script(s) directly (e.g., `python3 -m py_compile <file>` plus the affected check such as `make check-c`, `make changes-validate`, or `python3 scripts/check_ratchets.py --monotonic-only --base origin/main`).
+- **Code changes — scoped minimum checks by touched area:**
+  - Always when relevant (<1s): `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (if `scripts/check_c.py` or `tools/{wpt,aot_conformance}/{ratchet,manifest}.json` changed) and `make changes-validate` (if `.changes/` or version files changed).
+  - `packages/ts/`: `make test-pkg PKG="jam_ts"` (+ `make ts-upstream` if parser/binder/emitter parity changed)
+  - `packages/web/src/`: `make test-pkg PKG="jam_web"` (+ `make wpt WPT_ARGS="--filter <area>"` if Web API behavior changed; + `make aot-conformance` if `web_aot_ops.blood` changed)
+  - `packages/web/builtins/`: `make gen-builtins && make check-builtins` + `make wpt WPT_ARGS="--filter <area>"` (or full `make wpt` for shared bootstrap/primordials)
+  - `packages/compiler/`: `make test-pkg PKG="jam_compiler"` + `make aot-conformance` (may filter with `AOT_CONFORMANCE_ARGS` while iterating; run full `make aot-conformance` before pushing lowering/codegen/ABI changes)
+  - `packages/runtime/src/`: `make test-pkg PKG="jam_runtime"` (+ `make test-apps` if bundler/CLI/HTTP E2E behavior changed)
+  - `packages/runtime/c/`: `make check-c` + `make test-pkg PKG="jam_runtime"` + `make test-pkg-san PKG="jam_runtime"` (targeted ASan/UBSan on C/FFI edits)
+  - `packages/cli/`: `make test-pkg PKG="jam"` + `make build` (+ `make test-apps` if CLI commands/flags/bundling changed)
+  - `tools/wpt/`: `make test-pkg PKG="jam_wpt"` (or filtered `make wpt`) + `make check-ratchets` if `ratchet.json` changed
+  - `tools/aot_conformance/`: `make test-pkg PKG="jam_aot_conformance"` + `make aot-conformance` (+ `make check-ratchets` if `ratchet.json` changed)
+  - Cross-package API/ABI changes: `blood check` across the workspace + `make test-pkg PKG="<changed and direct dependent pkgs>"` + affected conformance suite
+  - Packaging / binary-size risk (`scripts/package.py`, `scripts/binary_size_budgets.json`, or large codegen/web cuts): `make package && make check-size`
 
 Individual gates:
 
-1. `make check` — runs `make check-c`, `make check-builtins`, and `blood check`.
-2. `make check-c` (`scripts/check_c.py`) — enforces:
+1. `make test-pkg PKG="<pkg>"` — default scoped local gate: runs `blood check`, `blood lint`, and `blood test` for only the specified package(s) (pass `TEST_ARGS="-k ..."` to filter further).
+2. `make test-pkg-san PKG="<pkg>"` — targeted ASan and UBSan run for the specified package(s) (use for `packages/runtime/c/` or FFI edits).
+3. `make check-c` (`scripts/check_c.py`) — enforces:
    - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files (`ALLOWED_FILES`).
    - **Total AND per-file C LOC ratchets** (`MAX_FIRST_PARTY_C_LOC` and `PER_FILE_MAX_LOC`).
    - Structural bans (`JS_Eval` outside `qjs_adapter.c`, `JSClassDef`/opaque/`malloc` inside `web_ops.c`).
    - Zero forbidden unsafe C APIs and zero diagnostic-suppression pragmas.
    - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` and `clang --analyze`.
-3. `make check-builtins` — verifies `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte and enforces hygiene checks (no `eval()`, `new Function()`, or `node:*` imports).
-4. `make check-ratchets` (`scripts/check_ratchets.py`) — verifies `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live `.cache/jam-wpt --json` and `.cache/jam-aot-conformance --json` outputs (and monotonicity vs `--base origin/main` locally via `make verify` and in CI on both `main` pushes and PRs).
-5. `make test` — runs `check` + `blood lint` + `blood test`.
-6. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Always run locally via `make verify-full` for every non-docs change; CI gates its `sanitizers` job on the `san_re` path filter in `.github/workflows/ci.yml`.
+4. `make check-builtins` — verifies `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte and enforces hygiene checks (no `eval()`, `new Function()`, or `node:*` imports).
+5. `make check-ratchets` (`scripts/check_ratchets.py`) — verifies `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live `.cache/jam-wpt --json` and `.cache/jam-aot-conformance --json` outputs (and monotonicity vs `--base origin/main` in CI on both `main` pushes and PRs).
+6. Full-workspace / CI-mirror targets (not routine local pre-push gates): `make check`, `make test` (`check` + `blood lint` + `blood test --all-reaching`), `make test-san` (full-workspace ASan + UBSan; run by CI via `san_re` in `.github/workflows/ci.yml`), `make verify` (full-workspace tests + ratchets), and `make verify-full` (optional serial mirror of all CI jobs — slow).
 
 ## 3. Test Organization & Formal Verification
 
@@ -70,10 +85,10 @@ Individual gates:
 
 ## 5. Git & Push-to-main Workflow
 
-- **Default workflow — push directly to `main`:** For every non-docs change, run `make verify-full` cleanly after the final edit (and again after rebasing if `origin/main` moved) and complete the multi-angle adversarial audit ([`.agents/skills/land-changes/SKILL.md`](.agents/skills/land-changes/SKILL.md)) before pushing directly to `origin/main`. Strictly docs-only changes only need `make changes-validate` (if `.changes/` changed) and link/reference checks. Never force-push `main`.
+- **Default workflow — push directly to `main`:** Run the **scoped checks matching the changed files** (re-running only affected checks if rebasing onto `origin/main` touched overlapping code) and complete a **proportional audit** per [`.agents/skills/land-changes/SKILL.md`](.agents/skills/land-changes/SKILL.md) before pushing directly to `origin/main`. Do not run `make verify-full` routinely; CI runs the full cross-platform matrix, sanitizers, E2E apps, and packaging in parallel after push. Never force-push `main`.
 - **Working directly on `main` vs. sibling `git worktree`s:**
   - For straightforward single-stream changes, you may edit, verify, commit, and push directly on `main` in the primary repository checkout (rebasing onto `origin/main` first if needed).
-  - For parallel sessions, multi-agent work, or longer experiments, use an isolated sibling `git worktree` (`git worktree add --no-track -b <topic> ../jam-<topic> origin/main`), run `python3 scripts/worktree_setup.py` immediately after creating it, and follow [`.agents/skills/parallel-swarm/SKILL.md`](.agents/skills/parallel-swarm/SKILL.md) (wave-batch landing, 2-auditor right-sizing, early binary-size checks, and compact Blood emitter helpers). When ready to land directly onto `main`, rebase onto `origin/main` (`GIT_EDITOR=true git rebase --continue` for non-interactive conflict resolution), re-run `make verify-full` for non-docs changes (plus `make gen-builtins` if builtins changed) or the docs-only checks for strictly docs-only changes, push directly (`git push origin HEAD:main`), fast-forward the primary checkout (`git -C <main-repo-dir> pull --ff-only origin main`), and remove the finished worktree and branch.
+  - For parallel sessions, multi-agent work, or longer experiments, use an isolated sibling `git worktree` (`git worktree add --no-track -b <topic> ../jam-<topic> origin/main`), run `python3 scripts/worktree_setup.py` when WPT or `make test-apps` is needed (`--no-pnpm` for WPT-only), and follow [`.agents/skills/parallel-swarm/SKILL.md`](.agents/skills/parallel-swarm/SKILL.md) (wave-batch landing, proportional audits, targeted binary-size checks, and compact Blood emitter helpers). When ready to land directly onto `main`, rebase onto `origin/main` (`GIT_EDITOR=true git rebase --continue` for non-interactive conflict resolution), re-run only the scoped checks covering affected files if upstream touched overlapping code (plus `make gen-builtins` if builtins changed), push directly (`git push origin HEAD:main`), fast-forward the primary checkout (`git -C <main-repo-dir> pull --ff-only origin main`), and remove the finished worktree and branch.
 - **Post-push CI & Pull Requests:**
   - CI runs on every push to `main`, on the automated Release PR (`release-pr/main` → `main`), and on external/manual PRs. If a direct push breaks `main` CI, fixing or reverting it is top priority. Before merging a Release PR, confirm `main` CI and the Release PR's `CI Gate` are both green.
   - Pull requests remain used for external contributor changes (enforced by GitHub's `Protect main` ruleset), automated Release PRs, and when explicitly requested by the user.

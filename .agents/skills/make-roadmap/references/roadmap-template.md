@@ -30,7 +30,7 @@ Use this template when creating `<repo-root>/<TOPIC>_ROADMAP.md`. Replace all `<
   ```text
   - [~] **1.2 <Task title>** (@agent-id, branch: <topic>-1.2-<slug>, worktree: ../jam-<topic>-1.2-<slug>, claimed: YYYY-MM-DDTHH:MMZ)
   ```
-- `[x]` **Landed on `origin/main`** — Flip `[~]` → `[x]` *only after* rebase, `make verify-full`, adversarial audit, push to `origin/main`, primary-checkout fast-forward, and worktree cleanup:
+- `[x]` **Landed on `origin/main`** — Flip `[~]` → `[x]` *only after* rebase, scoped wave verification, proportional adversarial audit, push to `origin/main`, primary-checkout fast-forward, and worktree cleanup:
   ```text
   - [x] **1.2 <Task title>** (landed: <short-sha>)
   ```
@@ -47,15 +47,15 @@ cd ../jam-<topic>-<id>-<slug>
 python3 scripts/worktree_setup.py
 
 # 2. Inner-loop checks inside the task worktree (fast, scoped)
-make check-c
-make check-builtins
-blood test
-# (Plus task-specific Verify commands below)
+make test-pkg PKG="<changed-pkg>"
+# (Plus area-specific checks only when those areas change, e.g. make check-c / make check-builtins / make aot-conformance / filtered make wpt)
 
 # 3. Wave integration (batch 2–4 cohesive same-wave commits onto one wave branch):
 #    - Rebase non-interactively: GIT_EDITOR=true git rebase --continue
 #    - Bump ratchets ONCE on the wave integration branch (keep the stricter value)
-#    - Run ONE `make verify-full` and ONE combined 2-auditor adversarial review
+#    - Run ONE scoped wave verification (affected make test-pkg, area conformance suites,
+#      monotonic ratchet check, plus make test-pkg-san / make package && make check-size
+#      only if C/FFI or heavy codegen changed) and ONE combined 2-auditor adversarial review
 #      (Angle A: systems/memory/ABI/size; Angle B: correctness/spec/primordials/hygiene)
 #    - Push directly to main (never force-push):
 git push origin HEAD:main
@@ -67,7 +67,7 @@ git -C <repo-root> worktree remove ../jam-<topic>-<id>-<slug>
 git -C <repo-root> branch -D <topic>-<id>-<slug>
 ```
 
-- **Cross-stage pipelining:** Start greenfield next-stage tasks (disjoint new files) while the current wave runs `make verify-full`.
+- **Cross-stage pipelining:** Start greenfield next-stage tasks (disjoint new files) while the current wave runs wave verification / adversarial audit.
 - **Context hygiene:** Run `/compact` at stage boundaries after updating this board.
 - **Terse worker replies (`<= 15` lines):** Return only `status`, `commit SHA`, `diff stat`, `checks & bin/jam size`, and `blockers`.
 - Because `<TOPIC>_ROADMAP.md` is untracked, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name.
@@ -78,7 +78,7 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 
 | File / Area | Tasks | Serialization / Ownership Rule |
 | :--- | :--- | :--- |
-| `<e.g. packages/compiler/src/llvm/emit.blood>` | `<e.g. 1.1, 1.2>` | `<Distinct functions; rebase cleanly before wave verify-full>` |
+| `<e.g. packages/compiler/src/llvm/emit.blood>` | `<e.g. 1.1, 1.2>` | `<Distinct functions; rebase cleanly before wave verification>` |
 | `<e.g. packages/runtime/c/aot_abi.{h,c}>` | `<e.g. 2.1>` | `<Serialized; single ABI version bump only in Task X.Y>` |
 | `<e.g. tools/aot_conformance/ratchet.json>` | `<All conformance tasks>` | `<Bump floor ONCE on the wave integration branch>` |
 
@@ -92,7 +92,7 @@ Keep edits strictly inside each task's `Touch scope:`. If a change is needed in 
 - **Monotonic ratchets (`P12`):** Never raise `scripts/check_c.py` LOC ceilings, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add `xfail`/`skip` for regressions, and never suppress warnings.
 - **Binary-size vigilance:** Check `make package && make check-size` early on heavy compiler/web/runtime stages; treat `>= 95%` of `scripts/binary_size_budgets.json` (especially `linux-x64`) or `> +150 KB` wave growth as an early warning. Delete superseded code in the same wave.
 - **Deterministic tests & formal verification (`P8`, `P12`):** No sleeps or tight wall-clock latency assertions in unit/e2e tests; update `pkg/verify` specs for stateful lifecycle changes.
-- **Pre-push gate:** Every non-docs push to `origin/main` must pass `make verify-full` after its final rebase.
+- **Pre-push gate:** Run scoped checks covering the changed files per `AGENTS.md §2` after the final rebase; CI runs the full cross-platform matrix, sanitizers, E2E apps, and packaging in parallel on `origin/main`.
 - **Human-approval gates for this roadmap (`.agents/skills/land-changes/SKILL.md` Step 4):**
   - `<List specific tasks touching scripts/check_*.py, .github/, AGENTS.md, sandbox_*.c/seccomp_bpf.c, new C/H files or dependencies, ratchet resets, new workflow skills or repo-wide conventions, or paid bench/box/benchbox runs — or write "None anticipated; pause if scope expands into Step 4 territory.">`
 
@@ -143,9 +143,9 @@ Keep edits strictly inside each task's `Touch scope:`. If a change is needed in 
   - **Deliverables:**
     - Tighten applicable monotonic ratchets (never loosen).
     - Update affected docs and add `.changes/` entry if user-facing.
-    - Pass `make verify-full` cleanly after final rebase and confirm `origin/main` CI is green.
+    - Pass scoped verification covering changed files cleanly after final rebase and confirm `origin/main` CI is green.
     - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every task above is `[x]`.
-  - **Verify:** `make verify-full`
+  - **Verify:** `<scoped verification command(s) for final diff>` + confirm `origin/main` CI green
 
 ---
 

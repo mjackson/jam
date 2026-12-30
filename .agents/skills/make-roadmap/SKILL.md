@@ -71,8 +71,8 @@ Every task item must include all five fields:
 
 1. **Strict 3-tier boundary (`P1`):** Assign work explicitly to Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts` → `make gen-builtins`), or minimal C (`packages/runtime/c/`). Every task touching C must state its `AGENTS.md §4` justification (*why Blood or precompiled TS cannot do it*).
 2. **Consolidate breaking ABI/wire bumps:** Batch breaking `JAM_AOT_ABI_VERSION`, `JAM1`, or IPC framing changes into **one** sequential gate rather than bumping repeatedly across parallel branches.
-3. **Shared-file conflict map & wave-batch landing:** Call out hotspot files (e.g., `emit.blood`, `aot_abi.{h,c}`, `web_ops.c`, `qjs_adapter.c`, `manifest.json`, `ratchet.json`) in the **Shared-File Conflict Map** table. Per [parallel-swarm](../parallel-swarm/SKILL.md), integrate 2–4 cohesive same-wave tasks onto one wave integration branch for a single `make verify-full` and a single combined 2-auditor adversarial review; serialize ratchet floor bumps on the wave integration branch.
-4. **Cross-stage pipelining:** Explicitly note greenfield next-stage tasks (brand-new modules with zero file overlap) that can launch while the current wave runs `make verify-full`.
+3. **Shared-file conflict map & wave-batch landing:** Call out hotspot files (e.g., `emit.blood`, `aot_abi.{h,c}`, `web_ops.c`, `qjs_adapter.c`, `manifest.json`, `ratchet.json`) in the **Shared-File Conflict Map** table. Per [parallel-swarm](../parallel-swarm/SKILL.md), integrate 2–4 cohesive same-wave tasks onto one wave integration branch for a single scoped wave verification (`make test-pkg PKG="<changed pkgs>"`, area conformance checks, monotonic ratchet check, plus `make test-pkg-san` / `make package && make check-size` only when touching C/FFI or heavy codegen) and a single combined 2-auditor adversarial review; serialize ratchet floor bumps on the wave integration branch.
+4. **Cross-stage pipelining:** Explicitly note greenfield next-stage tasks (brand-new modules with zero file overlap) that can launch while the current wave runs wave verification / adversarial audit.
 5. **Binary-size & codegen hygiene:** Add early `make package && make check-size` checks on heavy compiler, web, or runtime stages. Require in-place cutovers (delete superseded code in the same wave rather than leaving duplicate implementations side by side).
 6. **Human-approval boundaries:** Flag any task that triggers [land-changes](../land-changes/SKILL.md) Step 4 or [run-benchmark](../run-benchmark/SKILL.md) paid infrastructure rules, marking that the orchestrator must stop and request user approval before pushing or provisioning:
    - Modifying `scripts/check_*.py`, `.github/`, or `AGENTS.md`
@@ -85,7 +85,7 @@ Every task item must include all five fields:
 8. **Mandatory final stage:** Every roadmap ends with a sequential final stage covering:
    - Locking monotonic ratchets (if applicable)
    - Running [update-docs](../update-docs/SKILL.md) and [make-changes](../make-changes/SKILL.md) for user-facing changes
-   - Passing `make verify-full` after the final rebase and confirming `origin/main` CI
+   - Passing scoped wave verification after the final rebase and confirming `origin/main` CI is green
    - Deleting the ephemeral `<TOPIC>_ROADMAP.md` file once every checkbox is `[x]`
 
 ---
@@ -115,5 +115,5 @@ Respond concisely with:
 3. A ready-to-paste launch prompt the user can pass to an orchestrator agent with `/goal`, instructing it to:
    - Read `<repo-root>/<TOPIC>_ROADMAP.md`, `.agents/skills/parallel-swarm/SKILL.md`, and `.agents/skills/land-changes/SKILL.md`.
    - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), keeping `<repo-root>/<TOPIC>_ROADMAP.md` updated as the single canonical board (checkboxes, claim tags, landed SHAs, and **Findings, Decisions & Follow-Ups**).
-   - Land cohesive waves onto `origin/main` after `make verify-full` and a 2-auditor adversarial pass, pausing at any flagged human-approval gate.
+   - Land cohesive waves onto `origin/main` after scoped wave verification and a 2-auditor adversarial pass (leaving full-workspace CI checks to `origin/main` CI), pausing at any flagged human-approval gate.
    - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every item is `[x]` and verified on `origin/main`.
