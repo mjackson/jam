@@ -138,4 +138,4 @@ check-size:
 	python3 scripts/check_binary_size.py
 
 clean:
-	rm -f ./jam .cache/jam-wpt .cache/jam-gen-builtins .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance .cache/jam-aot-conformance
+	rm -f ./jam .cache/jam-dev .cache/jam-dev.stamp .cache/jam-dev.lock .cache/jam-release .cache/jam-release.stamp .cache/jam-release.lock .cache/jam-builtins.stamp .cache/jam-wpt .cache/jam-gen-builtins .cache/jam-gen-builtins.stamp .cache/jam-gen-builtins.lock .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance .cache/jam-aot-conformance .cache/.jam-*.tmp

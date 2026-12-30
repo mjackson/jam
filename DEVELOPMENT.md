@@ -32,13 +32,16 @@ make wpt-fixtures
 ### Build & Built-ins
 
 ```sh
+./bin/jam ...         # run jam from source (auto-regenerates built-ins & rebuilds into .cache/jam-dev or .cache/jam-release; supports JAM_RELEASE=1 and JAM_REBUILD=1)
 make build            # run check-c, then build ./jam
 make gen-builtins     # compile packages/web/builtins/ into web_builtins_gen.blood
 make check-builtins   # verify generated built-in bytecode matches source
 make package          # build relocatable release archive in .cache/dist/ and smoke-test
 make check-size       # verify release binary/archive sizes against budgets
-make clean            # remove ./jam and .cache/jam-* binaries
+make clean            # remove ./jam and .cache/jam-* artifacts
 ```
+
+You can invoke `./bin/jam` from any directory (or add `bin/` to your `PATH`) to run examples, ad-hoc scripts, or external projects directly from source.
 
 ### Verification Gates
 

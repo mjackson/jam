@@ -11,7 +11,7 @@ Runnable worker apps demonstrating `jam`'s AOT and hybrid pipelines, built-in We
 
 ## Prerequisites
 
-Build `jam` from the repository root (`make build` produces `./jam`), or ensure `jam` is available on your `PATH`. Commands below assume `jam` is on your `PATH` (replace `jam` with `./jam` if running from the repository root).
+Run directly from source with `./bin/jam` (auto-rebuilds into `.cache/jam-dev` on demand; add `bin/` to your `PATH` to invoke it as `jam`), build `./jam` with `make build`, or ensure an installed `jam` is on your `PATH`. Commands below assume `jam` is on your `PATH` (replace `jam` with `./bin/jam` or `./jam` if running from the repository root).
 
 ## Running the Examples
 

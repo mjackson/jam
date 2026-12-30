@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Run jam directly from source, rebuilding built-ins and jam into .cache/ when inputs change."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CACHE_DIR = REPO_ROOT / ".cache"
+
+SOURCE_DIRS: tuple[Path, ...] = (
+    Path("packages/cli"),
+    Path("packages/runtime"),
+    Path("packages/compiler"),
+    Path("packages/web"),
+    Path("packages/ts"),
+)
+GEN_BUILTINS_SOURCE_DIRS: tuple[Path, ...] = (
+    Path("tools/gen_builtins"),
+    Path("packages/runtime"),
+    Path("packages/compiler"),
+    Path("packages/web"),
+    Path("packages/ts"),
+)
+SOURCE_FILES: tuple[Path, ...] = (
+    Path("workspace.blood"),
+    Path("package.lock"),
+)
+SKIP_DIRS: frozenset[str] = frozenset({"__pycache__", "node_modules"})
+
+BUILTINS_DIR = REPO_ROOT / "packages/web/builtins"
+BUILTINS_GEN = REPO_ROOT / "packages/web/src/web_builtins_gen.blood"
+BUILTINS_STAMP = CACHE_DIR / "jam-builtins.stamp"
+GEN_BUILTINS_BIN = CACHE_DIR / "jam-gen-builtins"
+GEN_BUILTINS_STAMP = CACHE_DIR / "jam-gen-builtins.stamp"
+GEN_BUILTINS_LOCK = CACHE_DIR / "jam-gen-builtins.lock"
+
+
+def env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def resolve_blood_binary() -> str:
+    override = os.environ.get("BLOOD", "").strip()
+    if override:
+        override_path = Path(override)
+        if override_path.is_absolute():
+            if is_executable_file(override_path):
+                return str(override_path)
+            print(f"bin/jam: BLOOD={override!r} is not an executable file", file=sys.stderr)
+            raise SystemExit(1)
+        if "/" in override:
+            cwd_rel = Path.cwd() / override_path
+            if is_executable_file(cwd_rel):
+                return str(cwd_rel.resolve())
+            repo_rel = REPO_ROOT / override_path
+            if is_executable_file(repo_rel):
+                return str(repo_rel.resolve())
+            print(f"bin/jam: BLOOD={override!r} is not an executable file", file=sys.stderr)
+            raise SystemExit(1)
+        found = shutil.which(override)
+        if found:
+            return str(Path(found).resolve())
+        print(f"bin/jam: BLOOD={override!r} not found on PATH", file=sys.stderr)
+        raise SystemExit(1)
+
+    cached = CACHE_DIR / "blood"
+    if is_executable_file(cached):
+        return str(cached.resolve())
+
+    found = shutil.which("blood")
+    if found:
+        return str(Path(found).resolve())
+
+    home_blood = Path.home() / ".blood" / "bin" / "blood"
+    if is_executable_file(home_blood):
+        return str(home_blood.resolve())
+
+    print(
+        "bin/jam: could not find the Blood compiler ('blood').\n"
+        "See DEVELOPMENT.md for installation instructions, or set BLOOD=/path/to/blood.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def make_build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if sys.platform == "darwin":
+        if not env.get("BLOOD_CC", "").strip():
+            env["BLOOD_CC"] = str(REPO_ROOT / "scripts" / "blood-cc-macos.sh")
+        if not env.get("BLOOD_LD", "").strip():
+            env["BLOOD_LD"] = str(REPO_ROOT / "scripts" / "blood-ld-macos.sh")
+    return env
+
+
+def _hash_stat(hasher: hashlib.sha256, label: str, path: Path) -> None:
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        hasher.update(f"{label}\0missing\n".encode("utf-8"))
+        return
+    hasher.update(
+        f"{label}\0{resolved}\0{st.st_ino}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8")
+    )
+
+
+def _resolve_tool_path(value: str, env: dict[str, str]) -> Path | None:
+    val = value.strip()
+    if not val:
+        return None
+    p = Path(val)
+    if p.is_absolute():
+        return p
+    if "/" in val:
+        return REPO_ROOT / p
+    found = shutil.which(val, path=env.get("PATH"))
+    return Path(found) if found else None
+
+
+def _hash_common_build_inputs(
+    hasher: hashlib.sha256, mode: str, blood_bin: str, build_env: dict[str, str]
+) -> None:
+    hasher.update(f"mode\0{mode}\n".encode("utf-8"))
+    _hash_stat(hasher, f"blood\0{blood_bin}", Path(blood_bin))
+
+    for var in ("BLOOD_CC", "BLOOD_LD"):
+        val = build_env.get(var, "")
+        tool_path = _resolve_tool_path(val, build_env)
+        if tool_path is not None and tool_path.exists():
+            _hash_stat(hasher, f"env:{var}\0{val}", tool_path)
+        else:
+            hasher.update(f"env:{var}\0{val}\n".encode("utf-8"))
+
+    for rel in SOURCE_FILES:
+        _hash_stat(hasher, rel.as_posix(), REPO_ROOT / rel)
+
+
+def _collect_tree_stats(
+    dirs: tuple[Path, ...],
+    *,
+    exclude_paths: frozenset[Path] = frozenset(),
+) -> list[tuple[str, int, int]]:
+    collected: list[tuple[str, int, int]] = []
+    for rel_dir in dirs:
+        base_dir = REPO_ROOT / rel_dir
+        if not base_dir.is_dir():
+            continue
+        for root, dirs_in_root, files in os.walk(base_dir):
+            root_path = Path(root)
+            kept_dirs: list[str] = []
+            for d in dirs_in_root:
+                if d.startswith(".") or d in SKIP_DIRS:
+                    continue
+                if (root_path / d).resolve() in exclude_paths:
+                    continue
+                kept_dirs.append(d)
+            dirs_in_root[:] = kept_dirs
+            for name in files:
+                if name.startswith("."):
+                    continue
+                full_path = root_path / name
+                if full_path.resolve() in exclude_paths:
+                    continue
+                try:
+                    st = full_path.stat()
+                except OSError:
+                    continue
+                rel_posix = full_path.relative_to(REPO_ROOT).as_posix()
+                collected.append((rel_posix, st.st_mtime_ns, st.st_size))
+    collected.sort()
+    return collected
+
+
+def compute_fingerprint(release: bool, blood_bin: str, build_env: dict[str, str]) -> str:
+    hasher = hashlib.sha256()
+    _hash_common_build_inputs(hasher, "release" if release else "dev", blood_bin, build_env)
+    excludes = frozenset({BUILTINS_DIR.resolve()})
+    for rel_posix, mtime_ns, size in _collect_tree_stats(SOURCE_DIRS, exclude_paths=excludes):
+        hasher.update(f"{rel_posix}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def compute_gen_builtins_fingerprint(blood_bin: str, build_env: dict[str, str]) -> str:
+    hasher = hashlib.sha256()
+    _hash_common_build_inputs(hasher, "gen-builtins", blood_bin, build_env)
+    excludes = frozenset({BUILTINS_DIR.resolve(), BUILTINS_GEN.resolve()})
+    for rel_posix, mtime_ns, size in _collect_tree_stats(
+        GEN_BUILTINS_SOURCE_DIRS, exclude_paths=excludes
+    ):
+        hasher.update(f"{rel_posix}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+@contextmanager
+def acquire_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive flock, retrying if the lockfile was unlinked mid-wait."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    while True:
+        fh = lock_path.open("a+b")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                path_st = os.stat(lock_path)
+            except FileNotFoundError:
+                fh.close()
+                continue
+            fd_st = os.fstat(fh.fileno())
+            if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+                fh.close()
+                continue
+        except BaseException:
+            fh.close()
+            raise
+        try:
+            yield
+        finally:
+            fh.close()
+        return
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def is_fresh(binary_path: Path, stamp_path: Path, fingerprint: str) -> bool:
+    if not is_executable_file(binary_path):
+        return False
+    try:
+        return stamp_path.read_text(encoding="utf-8").strip() == fingerprint
+    except OSError:
+        return False
+
+
+def _run_subprocess_checked(cmd: list[str], *, env: dict[str, str] | None = None) -> int:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=sys.stderr,
+        stderr=sys.stderr,
+    )
+    terminated_sig: list[int] = []
+
+    def _on_term(signum: int, _frame: object) -> None:
+        terminated_sig.append(signum)
+        if proc.poll() is None:
+            proc.terminate()
+
+    prev_term = signal.signal(signal.SIGTERM, _on_term)
+    prev_hup = signal.signal(signal.SIGHUP, _on_term)
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+        raise SystemExit(130)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGHUP, prev_hup)
+
+    if terminated_sig:
+        raise SystemExit(128 + terminated_sig[0])
+    return rc
+
+
+def build_blood_binary(
+    entry: str,
+    label: str,
+    binary_path: Path,
+    stamp_path: Path,
+    fingerprint: str,
+    release: bool,
+    blood_bin: str,
+    build_env: dict[str, str],
+) -> None:
+    print(f"bin/jam: building {label} from source...", file=sys.stderr)
+    tmp_bin = binary_path.parent / f".{binary_path.name}.{os.getpid()}.tmp"
+    cmd = [blood_bin, "build"]
+    if release:
+        cmd.append("--release")
+    cmd.extend([entry, "-o", str(tmp_bin)])
+
+    succeeded = False
+    try:
+        rc = _run_subprocess_checked(cmd, env=build_env)
+        if rc != 0:
+            raise SystemExit(rc)
+        os.replace(tmp_bin, binary_path)
+        write_text_atomic(stamp_path, f"{fingerprint}\n")
+        succeeded = True
+    finally:
+        if not succeeded and tmp_bin.exists():
+            try:
+                tmp_bin.unlink()
+            except OSError:
+                pass
+
+
+def scan_builtins() -> tuple[str, int]:
+    collected: list[tuple[str, int, int]] = []
+    max_mtime_ns = 0
+    for root, dirs, files in os.walk(BUILTINS_DIR):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+        root_path = Path(root)
+        for name in files:
+            if name.startswith("."):
+                continue
+            full_path = root_path / name
+            try:
+                st = full_path.stat()
+            except OSError:
+                continue
+            if st.st_mtime_ns > max_mtime_ns:
+                max_mtime_ns = st.st_mtime_ns
+            rel_posix = full_path.relative_to(REPO_ROOT).as_posix()
+            collected.append((rel_posix, st.st_mtime_ns, st.st_size))
+    collected.sort()
+    hasher = hashlib.sha256()
+    for rel_posix, mtime_ns, size in collected:
+        hasher.update(f"{rel_posix}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return hasher.hexdigest(), max_mtime_ns
+
+
+def get_file_sig(path: Path) -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return f"{st.st_mtime_ns} {st.st_size}"
+
+
+def read_builtins_stamp() -> tuple[str, str] | None:
+    try:
+        lines = BUILTINS_STAMP.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    if len(lines) != 2 or not lines[0] or not lines[1]:
+        return None
+    return lines[0], lines[1]
+
+
+def write_builtins_stamp(builtins_fp: str, gen_sig: str) -> None:
+    write_text_atomic(BUILTINS_STAMP, f"{builtins_fp}\n{gen_sig}\n")
+
+
+def builtins_need_regen() -> tuple[bool, str, str | None]:
+    builtins_fp, max_mtime_ns = scan_builtins()
+    try:
+        gen_st = BUILTINS_GEN.stat()
+    except OSError:
+        return True, builtins_fp, None
+    cur_gen_sig = f"{gen_st.st_mtime_ns} {gen_st.st_size}"
+    prev = read_builtins_stamp()
+    if prev is None:
+        return max_mtime_ns > gen_st.st_mtime_ns, builtins_fp, cur_gen_sig
+    prev_fp, prev_gen_sig = prev
+    if builtins_fp != prev_fp and cur_gen_sig == prev_gen_sig:
+        return True, builtins_fp, cur_gen_sig
+    if builtins_fp != prev_fp and max_mtime_ns > gen_st.st_mtime_ns:
+        return True, builtins_fp, cur_gen_sig
+    return False, builtins_fp, cur_gen_sig
+
+
+def ensure_builtins_up_to_date(
+    blood_bin: str, build_env: dict[str, str], *, force_rebuild: bool
+) -> None:
+    if not BUILTINS_DIR.is_dir():
+        return
+    needs_regen, builtins_fp, cur_gen_sig = builtins_need_regen()
+    if not force_rebuild and not needs_regen:
+        if cur_gen_sig is not None and read_builtins_stamp() == (builtins_fp, cur_gen_sig):
+            return
+
+    with acquire_lock(GEN_BUILTINS_LOCK):
+        needs_regen, builtins_fp, cur_gen_sig = builtins_need_regen()
+        if not force_rebuild and not needs_regen:
+            if cur_gen_sig is not None and read_builtins_stamp() != (builtins_fp, cur_gen_sig):
+                write_builtins_stamp(builtins_fp, cur_gen_sig)
+            return
+
+        gen_bin_fp = compute_gen_builtins_fingerprint(blood_bin, build_env)
+        if force_rebuild or not is_fresh(GEN_BUILTINS_BIN, GEN_BUILTINS_STAMP, gen_bin_fp):
+            build_blood_binary(
+                "jam_gen_builtins.main",
+                "jam-gen-builtins",
+                GEN_BUILTINS_BIN,
+                GEN_BUILTINS_STAMP,
+                gen_bin_fp,
+                False,
+                blood_bin,
+                build_env,
+            )
+
+        print(
+            "bin/jam: regenerating packages/web/src/web_builtins_gen.blood...",
+            file=sys.stderr,
+        )
+        rc = _run_subprocess_checked([str(GEN_BUILTINS_BIN)])
+        if rc != 0:
+            raise SystemExit(rc)
+
+        post_fp, _ = scan_builtins()
+        new_gen_sig = get_file_sig(BUILTINS_GEN)
+        if new_gen_sig is not None and post_fp == builtins_fp:
+            write_builtins_stamp(builtins_fp, new_gen_sig)
+
+
+def main() -> None:
+    release = env_truthy("JAM_RELEASE")
+    force_rebuild = env_truthy("JAM_REBUILD")
+    binary_name = "jam-release" if release else "jam-dev"
+    mode = "release" if release else "dev"
+    binary_path = CACHE_DIR / binary_name
+    stamp_path = CACHE_DIR / f"{binary_name}.stamp"
+    lock_path = CACHE_DIR / f"{binary_name}.lock"
+
+    blood_bin = resolve_blood_binary()
+    build_env = make_build_env()
+    ensure_builtins_up_to_date(blood_bin, build_env, force_rebuild=force_rebuild)
+    fingerprint = compute_fingerprint(release, blood_bin, build_env)
+
+    if force_rebuild or not is_fresh(binary_path, stamp_path, fingerprint):
+        with acquire_lock(lock_path):
+            if force_rebuild or not is_fresh(binary_path, stamp_path, fingerprint):
+                build_blood_binary(
+                    "jam.main",
+                    f"jam ({mode})",
+                    binary_path,
+                    stamp_path,
+                    fingerprint,
+                    release,
+                    blood_bin,
+                    build_env,
+                )
+
+    try:
+        os.execv(str(binary_path), [str(binary_path), *sys.argv[1:]])
+    except FileNotFoundError:
+        print(
+            f"bin/jam: cached binary {binary_path} disappeared; re-run to rebuild.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
