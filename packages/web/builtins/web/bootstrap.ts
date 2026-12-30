@@ -18,9 +18,7 @@
   const _uncurry: any = _fnBind.bind(_fnCall);
 
   const _hasOwn: any = _uncurry(Object.prototype.hasOwnProperty);
-  const _Error = Error;
   const _TypeError = TypeError;
-  const _DOMException = ops._.DOMException;
   const _String = String;
   const _Number = Number;
   const _Promise = Promise;
@@ -53,10 +51,6 @@
   const _dvBuffer: any = _uncurry(_dvBufferDesc && _dvBufferDesc.get);
   const _dvByteOffset: any = _uncurry(_dvByteOffsetDesc && _dvByteOffsetDesc.get);
   const _dvByteLength: any = _uncurry(_dvByteLengthDesc && _dvByteLengthDesc.get);
-
-  // Capture every private `ops` function locally; never expose `ops`.
-  const _opsRandomUuid = ops.randomUuid;
-  const _opsFillRandom = ops.fillRandom;
 
   function defineGlobal(name: string, value: any): void {
     _defineProperty(g, name, {
@@ -286,37 +280,4 @@
   ops._.registerNonSerializable(function (v: any): boolean {
     return _wsHas(_responseInstances, v);
   });
-
-  // ---- crypto (randomUUID + getRandomValues) ----
-  const cryptoObj = {
-    randomUUID(): string {
-      return _opsRandomUuid();
-    },
-    getRandomValues<T>(typedArray: T): T {
-      if (!_isView(typedArray)) {
-        throw new _DOMException(
-          "The provided value is not of type '(ArrayBufferView or null)'.",
-          "TypeMismatchError"
-        );
-      }
-      const rc = _opsFillRandom(typedArray);
-      if (rc === -3) {
-        throw new _DOMException(
-          "The provided ArrayBufferView is not an integer TypedArray.",
-          "TypeMismatchError"
-        );
-      }
-      if (rc === -2) {
-        throw new _DOMException(
-          "The ArrayBufferView's byte length exceeds 65536.",
-          "QuotaExceededError"
-        );
-      }
-      if (rc !== 0) {
-        throw new _Error("CSPRNG failure");
-      }
-      return typedArray;
-    },
-  };
-  defineGlobal("crypto", cryptoObj);
 });
