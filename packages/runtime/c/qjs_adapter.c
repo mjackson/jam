@@ -1148,7 +1148,7 @@ static int32_t compile_named_bytecode(
     }
 
     size_t bc_len = 0;
-    uint8_t *bc = JS_WriteObject(qctx->ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+    uint8_t *bc = JS_WriteObject(qctx->ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_STRIP_DEBUG);
     JS_FreeValue(qctx->ctx, obj);
     if (!bc) {
         if (JS_HasException(qctx->ctx)) {
