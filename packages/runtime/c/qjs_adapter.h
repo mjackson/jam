@@ -97,11 +97,14 @@ void jam_qjs_run_gc(JamQjsContext *ctx);
 int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry);
 
 int32_t jam_qjs_bridge_guard_f64(JamRequestCtx *req, uint64_t jam_val, double *out_f64);
+int32_t jam_qjs_bridge_guard_str(JamRequestCtx *req, uint64_t jam_val, const uint8_t **out_ptr, uint64_t *out_len);
+int32_t jam_qjs_bridge_guard_bool(JamRequestCtx *req, uint64_t jam_val, int32_t *out_bool);
 uint64_t jam_qjs_bridge_eval_val(JamRequestCtx *req, const uint8_t *code, uint64_t code_len);
 uint64_t jam_qjs_bridge_add_vals(JamRequestCtx *req, uint64_t lhs, uint64_t rhs);
 void jam_qjs_bridge_val_to_str(JamRequestCtx *req, uint64_t jam_val, const uint8_t **out_ptr, uint64_t *out_len);
 uint64_t jam_qjs_bridge_box_f64(JamRequestCtx *req, double val);
 uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t len);
+uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val);
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
 

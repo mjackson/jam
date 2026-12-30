@@ -6,10 +6,10 @@ export BLOOD_CC := $(CURDIR)/scripts/blood-cc-macos.sh
 export BLOOD_LD := $(CURDIR)/scripts/blood-ld-macos.sh
 endif
 
-PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_node_compat jam_bench jam_bundle_test jam_ts_conformance
-SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_node_compat jam_bench jam_bundle_test jam_ts_conformance
+PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_node_compat jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
+SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_node_compat jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 
-.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c check-size wpt-fixtures wpt-build wpt wpt-report node-tests-fixtures node-compat-build node-compat node-compat-report node-compat-update ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream lint clean changes-validate changes-preview package
+.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c check-size wpt-fixtures wpt-build wpt wpt-report node-tests-fixtures node-compat-build node-compat node-compat-report node-compat-update ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -58,6 +58,16 @@ ts-transpile:
 
 ts-upstream: ts-scanner ts-corpus ts-transpile
 
+aot-conformance-build: check-c
+	mkdir -p .cache
+	$(BLOOD) build jam_aot_conformance.main -o .cache/jam-aot-conformance
+
+aot-conformance: aot-conformance-build
+	./.cache/jam-aot-conformance $(AOT_CONFORMANCE_ARGS)
+
+aot-conformance-report: aot-conformance-build
+	./.cache/jam-aot-conformance --markdown
+
 check: check-c
 	$(BLOOD) check $(PKGS)
 
@@ -105,4 +115,4 @@ check-size:
 	python3 scripts/check_binary_size.py
 
 clean:
-	rm -f ./jam .cache/jam-wpt .cache/jam-node-compat .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance
+	rm -f ./jam .cache/jam-wpt .cache/jam-node-compat .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance .cache/jam-aot-conformance

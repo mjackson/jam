@@ -68,7 +68,7 @@ make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-node-compat, .cach
 
 ## Repository Layout
 
-The Blood workspace (`workspace.blood`) contains nine members:
+The Blood workspace (`workspace.blood`) contains eleven members:
 
 | Path | Package | Purpose |
 | --- | --- | --- |
@@ -80,7 +80,9 @@ The Blood workspace (`workspace.blood`) contains nine members:
 | `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
 | `tools/node_compat` | `jam_node_compat` | Internal upstream Node.js compatibility runner (builds to `.cache/jam-node-compat`, pinned in `tools/node_compat/pin.json`, configured via `tools/node_compat/manifest.json`). |
 | `tools/bench` | `jam_bench` | Internal cold-start, worker density, and IPC throughput benchmark runner (builds to `.cache/jam-bench`). |
+| `tools/bundle_test` | `jam_bundle_test` | Internal ESM/CJS/JSON bundler test helper (builds to `.cache/jam-bundle-test`). |
 | `tools/ts_conformance` | `jam_ts_conformance` | Internal upstream TypeScript conformance CLI and harness (`tools/ts_conformance/harness/`). |
+| `tools/aot_conformance` | `jam_aot_conformance` | Internal AOT differential conformance ratchet and bailout profiler (builds to `.cache/jam-aot-conformance`, configured via `tools/aot_conformance/manifest.json`). |
 
 ## Checks, Tests & Sanitizers
 
@@ -124,6 +126,16 @@ make node-compat                                  # run suites in tools/node_com
 make node-compat NODE_COMPAT_ARGS="--suite buffer" # run one suite
 make node-compat-report                           # print a Markdown coverage summary
 make node-compat-update                           # check for a newer Active LTS release and print a diff report
+```
+
+### AOT Differential Conformance
+
+`make aot-conformance` compiles every worker case in `tools/aot_conformance/manifest.json` both normally and as a pure QuickJS-NG oracle inside a reused worker launcher, verifying response parity and enforcing monotonic compilation tier locking (`aot` > `hybrid_thunk` > `hybrid`).
+
+```sh
+make aot-conformance                                 # run differential conformance ratchet
+make aot-conformance-report                          # print a Markdown coverage summary
+./.cache/jam-aot-conformance --audit-apps            # print bailout leaderboard for examples/ and tests/apps/
 ```
 
 ### Upstream TypeScript 7.1.2 Conformance
