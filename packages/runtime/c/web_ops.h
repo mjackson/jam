@@ -53,6 +53,22 @@ int32_t jam_web_text_encode_utf16(
     const uint8_t *utf16le, size_t utf16le_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_text_encode_into_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *dst, size_t dst_len,
+    uint32_t *out_counts, size_t out_counts_cap);
+int32_t jam_web_text_decoder_init(
+    const uint8_t *label, size_t label_len,
+    uint32_t fatal, uint32_t ignore_bom,
+    uint8_t *out_state, size_t out_state_cap,
+    uint8_t *out_name, size_t out_name_cap,
+    uint64_t *out_name_len, size_t out_name_len_cap);
+int32_t jam_web_text_decode(
+    uint8_t *state_buf, size_t state_buf_len,
+    const uint8_t *input, size_t input_len,
+    uint32_t stream,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
 int32_t jam_web_btoa_utf16(
     const uint8_t *utf16le, size_t utf16le_len,
     uint8_t *out, size_t out_cap,

@@ -21,7 +21,7 @@
   const _hasOwn: any = _uncurry(Object.prototype.hasOwnProperty);
   const _Error = Error;
   const _TypeError = TypeError;
-  const _RangeError = RangeError;
+  const _DOMException = ops._.DOMException;
   const _String = String;
   const _Number = Number;
   const _isArray = Array.isArray;
@@ -38,11 +38,9 @@
   const _wmGet: any = _uncurry(WeakMap.prototype.get);
   const _wmSet: any = _uncurry(WeakMap.prototype.set);
 
-  const _strCharCodeAt: any = _uncurry(String.prototype.charCodeAt);
   const _strFromCharCode = String.fromCharCode;
   const _strToLowerCase: any = _uncurry(String.prototype.toLowerCase);
   const _arrJoin: any = _uncurry(Array.prototype.join);
-  const _captureStackTrace = (Error as any).captureStackTrace;
 
   // Capture brand-checking TypedArray / ArrayBuffer / DataView getters.
   const _taProto = _getProtoOf(_Uint8Array.prototype);
@@ -71,13 +69,9 @@
   const _opsClearTimer = ops.clearTimer;
   const _opsQueueMicrotask = ops.queueMicrotask;
   const _opsPushLog = ops.pushLog;
-  const _opsDomExceptionCode = ops.domExceptionCode;
   const _opsUrlParse = ops.urlParse;
   const _opsUrlCanParse = ops.urlCanParse;
   const _opsUrlspParse = ops.urlspParse;
-  const _opsBtoaUtf16 = ops.btoaUtf16;
-  const _opsAtobUtf16 = ops.atobUtf16;
-  const _opsTextEncodeUtf16 = ops.textEncodeUtf16;
 
   const _bootMonoNs: number = _opsClockMonoNs();
   const _uspPairsMap = new _WeakMap();
@@ -129,34 +123,6 @@
     } catch (_e) {
       return false;
     }
-  }
-
-  function encodeUtf16Le(str: string): Uint8Array {
-    const n = str.length;
-    const out = new _Uint8Array(n * 2);
-    for (let i = 0; i < n; i++) {
-      const cu = _strCharCodeAt(str, i);
-      out[i * 2] = cu & 0xff;
-      out[i * 2 + 1] = (cu >> 8) & 0xff;
-    }
-    return out;
-  }
-
-  function bytesToAsciiString(bytes: Uint8Array): string {
-    const n = _taLength(bytes);
-    let out = "";
-    const chunk = 4096;
-    for (let i = 0; i < n; i += chunk) {
-      const end = i + chunk < n ? i + chunk : n;
-      const len = end - i;
-      const codes = arrNew();
-      codes.length = len;
-      for (let j = 0; j < len; j++) {
-        arrSet(codes, j, bytes[i + j]);
-      }
-      out += _reflectApply(_strFromCharCode, null, codes);
-    }
-    return out;
   }
 
   function decodeUtf8Bytes(bytes: Uint8Array): string {
@@ -266,126 +232,6 @@
     }
     return new _Uint8Array(0);
   }
-
-  // ---- DOMException ----
-  class DOMException extends _Error {
-    name: string;
-    code: number;
-    constructor(message: any = "", name: any = "Error") {
-      const msgStr = message === undefined ? "" : toWebIDLString(message);
-      const nameStr = name === undefined ? "Error" : toWebIDLString(name);
-      super(msgStr);
-      this.name = nameStr;
-      this.code = _opsDomExceptionCode(nameStr);
-      if (typeof _captureStackTrace === "function") {
-        _captureStackTrace(this, DOMException);
-      }
-    }
-  }
-  const _DOMException = DOMException;
-  const _domCodes: Record<string, number> = {
-    INDEX_SIZE_ERR: 1,
-    DOMSTRING_SIZE_ERR: 2,
-    HIERARCHY_REQUEST_ERR: 3,
-    WRONG_DOCUMENT_ERR: 4,
-    INVALID_CHARACTER_ERR: 5,
-    NO_DATA_ALLOWED_ERR: 6,
-    NO_MODIFICATION_ALLOWED_ERR: 7,
-    NOT_FOUND_ERR: 8,
-    NOT_SUPPORTED_ERR: 9,
-    INUSE_ATTRIBUTE_ERR: 10,
-    INVALID_STATE_ERR: 11,
-    SYNTAX_ERR: 12,
-    INVALID_MODIFICATION_ERR: 13,
-    NAMESPACE_ERR: 14,
-    INVALID_ACCESS_ERR: 15,
-    VALIDATION_ERR: 16,
-    TYPE_MISMATCH_ERR: 17,
-    SECURITY_ERR: 18,
-    NETWORK_ERR: 19,
-    ABORT_ERR: 20,
-    URL_MISMATCH_ERR: 21,
-    QUOTA_EXCEEDED_ERR: 22,
-    TIMEOUT_ERR: 23,
-    INVALID_NODE_TYPE_ERR: 24,
-    DATA_CLONE_ERR: 25,
-  };
-  const _domKeys = _keys(_domCodes);
-  for (let i = 0; i < _domKeys.length; i++) {
-    const k = _domKeys[i];
-    _defineProperty(DOMException, k, { value: _domCodes[k], enumerable: true });
-    _defineProperty(DOMException.prototype, k, { value: _domCodes[k], enumerable: true });
-  }
-  defineGlobal("DOMException", DOMException);
-
-  // ---- btoa / atob (WHATWG forgiving base64 backed by Blood `jam_web_*_utf16`) ----
-  function btoa(data: any): string {
-    if (arguments.length < 1) {
-      throw new _TypeError("Failed to execute 'btoa': 1 argument required, but only 0 present.");
-    }
-    const str = toWebIDLString(data);
-    const u16 = encodeUtf16Le(str);
-    const out = _opsBtoaUtf16(u16);
-    if (out === null) {
-      throw new _DOMException(
-        "The string to be encoded contains characters outside of the Latin1 range.",
-        "InvalidCharacterError"
-      );
-    }
-    return bytesToAsciiString(out);
-  }
-
-  function atob(data: any): string {
-    if (arguments.length < 1) {
-      throw new _TypeError("Failed to execute 'atob': 1 argument required, but only 0 present.");
-    }
-    const str = toWebIDLString(data);
-    const u16 = encodeUtf16Le(str);
-    const utf8 = _opsAtobUtf16(u16);
-    if (utf8 === null) {
-      throw new _DOMException(
-        "The string to be decoded is not correctly encoded.",
-        "InvalidCharacterError"
-      );
-    }
-    return decodeUtf8Bytes(utf8);
-  }
-  defineGlobal("btoa", btoa);
-  defineGlobal("atob", atob);
-
-  // ---- TextEncoder / minimal UTF-8 TextDecoder ----
-  class TextEncoder {
-    encoding: string;
-    constructor() {
-      this.encoding = "utf-8";
-    }
-    encode(input: any = ""): Uint8Array {
-      const s = input === undefined ? "" : toWebIDLString(input);
-      if (s.length === 0) return new _Uint8Array(0);
-      return _opsTextEncodeUtf16(encodeUtf16Le(s));
-    }
-  }
-  defineGlobal("TextEncoder", TextEncoder);
-
-  class TextDecoder {
-    encoding: string;
-    fatal: boolean;
-    ignoreBOM: boolean;
-    constructor(label: any = "utf-8", options: any = undefined) {
-      const l = label === undefined ? "utf-8" : _strToLowerCase(toWebIDLString(label));
-      if (l !== "utf-8" && l !== "utf8" && l !== "unicode-1-1-utf-8") {
-        throw new _RangeError("Unsupported encoding label: " + l);
-      }
-      this.encoding = "utf-8";
-      this.fatal = !!(options && options.fatal);
-      this.ignoreBOM = !!(options && options.ignoreBOM);
-    }
-    decode(input: any = undefined): string {
-      if (input === undefined) return "";
-      return decodeUtf8Bytes(toU8(input));
-    }
-  }
-  defineGlobal("TextDecoder", TextDecoder);
 
   // ---- URL / URLSearchParams (backed by Blood `jam_web_url*`) ----
   function decodePairs(packed: Uint8Array): [string, string][] {

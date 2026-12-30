@@ -13,6 +13,10 @@ static inline const uint8_t *ops_safe_cp(const uint8_t *p, size_t n) {
     return n > 0u ? p : (const uint8_t *)"";
 }
 
+static inline uint8_t *ops_safe_mp(uint8_t *p, size_t n, uint8_t *dummy) {
+    return n > 0u ? p : dummy;
+}
+
 static void drain_pending_exc(JSContext *ctx) {
     if (ctx && JS_HasException(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
@@ -36,11 +40,14 @@ static JSValue ops_extract_bytes(
         }
         size_t tlen = 0u;
         uint8_t *tptr = JS_GetArrayBuffer(ctx, &tlen, backing);
-        if (!tptr || boff > tlen || blen > tlen - boff) {
+        if (JS_HasException(ctx) || (!tptr && tlen > 0u) || boff > tlen || blen > tlen - boff) {
             JS_FreeValue(ctx, backing);
-            return JS_ThrowTypeError(ctx, "detached buffer view");
+            if (!JS_HasException(ctx)) {
+                return JS_ThrowTypeError(ctx, "detached buffer view");
+            }
+            return JS_EXCEPTION;
         }
-        *out_ptr = tptr + boff;
+        *out_ptr = (blen > 0u && tptr) ? (tptr + boff) : NULL;
         *out_len = blen;
         *out_keep = backing;
         return JS_UNDEFINED;
@@ -51,8 +58,13 @@ static JSValue ops_extract_bytes(
         }
         size_t raw_len = 0u;
         uint8_t *raw_ptr = JS_GetArrayBuffer(ctx, &raw_len, val);
-        if (!raw_ptr) return JS_ThrowTypeError(ctx, "detached ArrayBuffer");
-        *out_ptr = raw_ptr;
+        if (JS_HasException(ctx) || (!raw_ptr && raw_len > 0u)) {
+            if (!JS_HasException(ctx)) {
+                return JS_ThrowTypeError(ctx, "detached ArrayBuffer");
+            }
+            return JS_EXCEPTION;
+        }
+        *out_ptr = (raw_len > 0u && raw_ptr) ? raw_ptr : NULL;
         *out_len = raw_len;
         return JS_UNDEFINED;
     }
@@ -348,6 +360,151 @@ static JSValue op_text_encode_utf16(JSContext *ctx, JSValueConst this_val, int a
     return call_utf16_op(ctx, argv[0], jam_web_text_encode_utf16);
 }
 
+static JSValue op_text_encode_into_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_ThrowTypeError(ctx, "textEncodeIntoUtf16 requires (utf16le, dst)");
+    uint8_t *in_ptr = NULL;
+    size_t in_len = 0u;
+    JSValue in_keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[0], 0, &in_ptr, &in_len, &in_keep);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    uint8_t *dst_ptr = NULL;
+    size_t dst_len = 0u;
+    JSValue dst_keep = JS_UNDEFINED;
+    err = ops_extract_bytes(ctx, argv[1], 1, &dst_ptr, &dst_len, &dst_keep);
+    if (JS_IsException(err)) {
+        JS_FreeValue(ctx, in_keep);
+        return JS_EXCEPTION;
+    }
+    uint8_t dummy = 0u;
+    uint32_t counts[2] = {0u, 0u};
+    int32_t rc = jam_web_text_encode_into_utf16(
+        ops_safe_cp(in_ptr, in_len), in_len,
+        ops_safe_mp(dst_ptr, dst_len, &dummy), dst_len,
+        counts, 2u
+    );
+    JS_FreeValue(ctx, dst_keep);
+    JS_FreeValue(ctx, in_keep);
+    if (rc != 0) return JS_ThrowTypeError(ctx, "textEncodeIntoUtf16 failed");
+    JSValue out = JS_NewArray(ctx);
+    if (JS_IsException(out)) return JS_EXCEPTION;
+    if (JS_SetPropertyUint32(ctx, out, 0u, JS_NewUint32(ctx, counts[0])) < 0 ||
+        JS_SetPropertyUint32(ctx, out, 1u, JS_NewUint32(ctx, counts[1])) < 0) {
+        JS_FreeValue(ctx, out);
+        return JS_EXCEPTION;
+    }
+    return out;
+}
+
+static JSValue op_text_decoder_init(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 4) return JS_ThrowTypeError(ctx, "textDecoderInit requires (label, fatal, ignoreBOM, state)");
+    size_t lbl_len = 0u;
+    const char *lbl = JS_ToCStringLen(ctx, &lbl_len, argv[0]);
+    if (!lbl) return JS_EXCEPTION;
+    int fatal = JS_ToBool(ctx, argv[1]);
+    if (fatal < 0) {
+        JS_FreeCString(ctx, lbl);
+        return JS_EXCEPTION;
+    }
+    int ignore_bom = JS_ToBool(ctx, argv[2]);
+    if (ignore_bom < 0) {
+        JS_FreeCString(ctx, lbl);
+        return JS_EXCEPTION;
+    }
+    uint8_t *state_ptr = NULL;
+    size_t state_len = 0u;
+    JSValue state_keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[3], 1, &state_ptr, &state_len, &state_keep);
+    if (JS_IsException(err)) {
+        JS_FreeCString(ctx, lbl);
+        return JS_EXCEPTION;
+    }
+    if (state_len < 16u || !state_ptr) {
+        JS_FreeValue(ctx, state_keep);
+        JS_FreeCString(ctx, lbl);
+        return JS_ThrowTypeError(ctx, "textDecoderInit requires 16-byte state buffer");
+    }
+    uint8_t name_buf[64];
+    uint64_t name_len = 0u;
+    int32_t rc = jam_web_text_decoder_init(
+        ops_safe_cp((const uint8_t *)lbl, lbl_len), lbl_len,
+        fatal ? 1u : 0u, ignore_bom ? 1u : 0u,
+        state_ptr, state_len,
+        name_buf, sizeof(name_buf),
+        &name_len, 1u
+    );
+    JS_FreeValue(ctx, state_keep);
+    JS_FreeCString(ctx, lbl);
+    if (rc != 0 || name_len > sizeof(name_buf)) return JS_NULL;
+    return JS_NewStringLen(ctx, (const char *)name_buf, (size_t)name_len);
+}
+
+static JSValue op_text_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_ThrowTypeError(ctx, "textDecode requires (state, input, stream)");
+    uint8_t *state_ptr = NULL;
+    size_t state_len = 0u;
+    JSValue state_keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[0], 1, &state_ptr, &state_len, &state_keep);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    if (state_len < 16u || !state_ptr) {
+        JS_FreeValue(ctx, state_keep);
+        return JS_ThrowTypeError(ctx, "textDecode requires 16-byte state buffer");
+    }
+    uint8_t *in_ptr = NULL;
+    size_t in_len = 0u;
+    JSValue in_keep = JS_UNDEFINED;
+    err = ops_extract_bytes(ctx, argv[1], 0, &in_ptr, &in_len, &in_keep);
+    if (JS_IsException(err)) {
+        JS_FreeValue(ctx, state_keep);
+        return JS_EXCEPTION;
+    }
+    int stream = JS_ToBool(ctx, argv[2]);
+    if (stream < 0) {
+        JS_FreeValue(ctx, in_keep);
+        JS_FreeValue(ctx, state_keep);
+        return JS_EXCEPTION;
+    }
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_text_decode(
+        state_ptr, state_len,
+        ops_safe_cp(in_ptr, in_len), in_len,
+        stream ? 1u : 0u,
+        buf, cap, &olen, 1u
+    );
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        JS_FreeValue(ctx, in_keep);
+        JS_FreeValue(ctx, state_keep);
+        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
+    }
+    if (rc == -2 && olen > cap) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) {
+            JS_FreeValue(ctx, in_keep);
+            JS_FreeValue(ctx, state_keep);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        cap = (size_t)olen;
+        rc = jam_web_text_decode(
+            state_ptr, state_len,
+            ops_safe_cp(in_ptr, in_len), in_len,
+            stream ? 1u : 0u,
+            buf, cap, &olen, 1u
+        );
+    }
+    JS_FreeValue(ctx, in_keep);
+    JS_FreeValue(ctx, state_keep);
+    JSValue res = (rc == 0 && olen <= cap)
+        ? JS_NewStringLen(ctx, (const char *)ops_safe_cp(buf, (size_t)olen), (size_t)olen)
+        : JS_NULL;
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
@@ -364,6 +521,9 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("btoaUtf16", 1, op_btoa_utf16),
     JS_CFUNC_DEF("atobUtf16", 1, op_atob_utf16),
     JS_CFUNC_DEF("textEncodeUtf16", 1, op_text_encode_utf16),
+    JS_CFUNC_DEF("textEncodeIntoUtf16", 2, op_text_encode_into_utf16),
+    JS_CFUNC_DEF("textDecoderInit", 4, op_text_decoder_init),
+    JS_CFUNC_DEF("textDecode", 3, op_text_decode),
 };
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
