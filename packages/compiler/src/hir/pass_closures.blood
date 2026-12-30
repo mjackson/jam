@@ -1,0 +1,653 @@
+namespace jam_compiler
+
+// Defunctionalized first-class closures:
+//   - Representation: 2-field IrShape `{ lambda_id: i32, env: ptr }` (Tier-2 arena).
+//   - Read-only captures promoted by value into a compact env IrShape (null env when 0 captures).
+//   - Closed-world CFI-safe `if/else` dispatch on `lambda_id` (zero raw fn-ptrs, zero relocations).
+
+pub struct ClosureSig {
+    pub key: str
+    pub shape_id: u64
+    pub param_tys: Vec<IrType>
+    pub ret_ty: IrType
+}
+
+pub struct DefuncLamEntry {
+    pub id: i32
+    pub name: str
+}
+
+pub struct CachedLocalLam {
+    pub lam_id: i32
+    pub lam_name: str
+    pub sig_key: str
+    pub cls_sid: u64
+    pub env_sid: Option<u64>
+    pub cap_names: Vec<str>
+    pub cap_tys: Vec<IrType>
+}
+
+pub struct DefuncClosureState {
+    pub next_id: i32 = 1
+    pub sig_lambdas: Map<str, Vec<DefuncLamEntry>> = Map.new()
+    pub dispatch_sigs: Vec<str> = []
+    pub dispatch_sig_set: Set<str> = Set.new()
+    pub sig_infos: Map<str, ClosureSig> = Map.new()
+    pub pending_fns: Vec<IrFunction> = []
+    pub pending_catch: Vec<Map<u64, u64>> = []
+    pub cached_locals: Map<str, CachedLocalLam> = Map.new()
+}
+
+pub fn new_defunc_closure_state() -> DefuncClosureState {
+    DefuncClosureState {}
+}
+
+priv fn str_join2(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    move s
+}
+
+priv fn str_join3(a: str, b: str, c: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s.push(c)
+    move s
+}
+
+pub fn closure_type_code(ty: IrType) -> str {
+    match ty {
+        .Void => "V",
+        .I1 => "B",
+        .I32 => "I",
+        .F64 => "F",
+        .Str => "S",
+        .Ptr => "P",
+        .Request => "Q",
+        .Response => "R",
+        .JamVal => "J",
+        .JsonVal => "N",
+        .Uint8Array => "U8",
+        .Int32Array => "I32A",
+        .Float64Array => "F64A",
+        .DataView => "DV",
+        .ArrayF64 => "AF",
+        .ArrayStr => "AS",
+        .ArrayBool => "AB",
+        .ArrayStruct { shape_id } => str_join2("AT", std.text.show(shape_id)),
+        .Struct { shape_id } => str_join2("T", std.text.show(shape_id)),
+        .OptF64 => "OF",
+        .OptStr => "OS",
+        .OptBool => "OB",
+        .OptStruct { shape_id } => str_join2("OT", std.text.show(shape_id)),
+    }
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn closure_parse_type_code(code: str) -> Option<IrType> {
+    match code {
+        "V" => .Some(.Void),
+        "B" => .Some(.I1),
+        "I" => .Some(.I32),
+        "F" => .Some(.F64),
+        "S" => .Some(.Str),
+        "P" => .Some(.Ptr),
+        "Q" => .Some(.Request),
+        "R" => .Some(.Response),
+        "J" => .Some(.JamVal),
+        "N" => .Some(.JsonVal),
+        "U8" => .Some(.Uint8Array),
+        "I32A" => .Some(.Int32Array),
+        "F64A" => .Some(.Float64Array),
+        "DV" => .Some(.DataView),
+        "AF" => .Some(.ArrayF64),
+        "AS" => .Some(.ArrayStr),
+        "AB" => .Some(.ArrayBool),
+        "OF" => .Some(.OptF64),
+        "OS" => .Some(.OptStr),
+        "OB" => .Some(.OptBool),
+        _ => {
+            if code.starts_with("AT") {
+                if parse_u64_ascii(code[2..code.len()]) is .Some(sid) {
+                    return .Some(.ArrayStruct { shape_id: sid })
+                }
+            } else if code.starts_with("OT") {
+                if parse_u64_ascii(code[2..code.len()]) is .Some(sid) {
+                    return .Some(.OptStruct { shape_id: sid })
+                }
+            } else if code.starts_with("T") {
+                if parse_u64_ascii(code[1..code.len()]) is .Some(sid) {
+                    return .Some(.Struct { shape_id: sid })
+                }
+            }
+            .None
+        },
+    }
+}
+
+pub fn closure_sig_key(param_tys: Vec<IrType>, ret_ty: IrType) -> str {
+    let out = ""
+    for i in 0..param_tys.len() {
+        if i > 0 { out.push("_") }
+        out.push(closure_type_code(param_tys[i]))
+    }
+    out.push("__")
+    out.push(closure_type_code(ret_ty))
+    move out
+}
+
+pub fn decode_closure_sig_key(sig_key: str) -> Option<(Vec<IrType>, IrType)> {
+    let sep = sig_key.find("__") ?? { return .None }
+    let ppart = sig_key[0..sep]
+    let rpart = sig_key[(sep + 2)..sig_key.len()]
+    let rty = closure_parse_type_code(rpart) ?? { return .None }
+    let ptys: Vec<IrType> = []
+    if !ppart.is_empty() {
+        let start: u64 = 0
+        for i in 0..ppart.len() {
+            if ppart.byte(i) == 95u8 { // '_'
+                let pt = closure_parse_type_code(ppart[start..i]) ?? { return .None }
+                ptys.push(pt)
+                start = i + 1
+            }
+        }
+        let last_pt = closure_parse_type_code(ppart[start..ppart.len()]) ?? { return .None }
+        ptys.push(last_pt)
+    }
+    .Some((move ptys, rty))
+}
+
+pub fn closure_shape_name(sig_key: str) -> str {
+    str_join2("__jam_clos_", sig_key)
+}
+
+pub fn dispatch_fn_name(sig_key: str) -> str {
+    str_join2("__jam_disp_", sig_key)
+}
+
+pub fn is_closure_shape(m: IrModule, shape_id: u64) -> bool {
+    if shape_id >= m.shapes.len() { return false }
+    m.shapes[shape_id].name.starts_with("__jam_clos_")
+}
+
+pub fn decode_closure_shape(m: IrModule, shape_id: u64) -> Option<(str, Vec<IrType>, IrType)> {
+    if shape_id >= m.shapes.len() { return .None }
+    let nm = m.shapes[shape_id].name
+    if !nm.starts_with("__jam_clos_") { return .None }
+    let sig_key = nm[11..nm.len()]
+    if decode_closure_sig_key(sig_key) is .Some((ptys, rty)) {
+        return .Some((sig_key.clone(), move ptys, rty))
+    }
+    .None
+}
+
+pub fn intern_closure_shape_key(mut m: IrModule, sig_key: str) -> u64 {
+    let fields: Vec<(str, IrType)> = [
+        ("lambda_id", IrType.I32),
+        ("env", IrType.Ptr),
+    ]
+    intern_shape(mut m, closure_shape_name(sig_key), fields)
+}
+
+pub fn intern_closure_shape(mut m: IrModule, param_tys: Vec<IrType>, ret_ty: IrType) -> (str, u64) {
+    let key = closure_sig_key(param_tys, ret_ty)
+    let sid = intern_closure_shape_key(mut m, key)
+    (move key, sid)
+}
+
+pub fn intern_env_shape(mut m: IrModule, lam_name: str, cap_tys: Vec<IrType>) -> u64 {
+    let fields: Vec<(str, IrType)> = []
+    for i in 0..cap_tys.len() {
+        fields.push((str_join2("__cap_", std.text.show(i)), cap_tys[i]))
+    }
+    intern_shape(mut m, str_join2("__jam_env_", lam_name), fields)
+}
+
+pub fn register_defunc_lambda(
+    mut st: DefuncClosureState,
+    sig_key: str,
+    cls_sid: u64,
+    param_tys: Vec<IrType>,
+    ret_ty: IrType,
+    lam_name: str,
+) -> i32 {
+    let id = st.next_id
+    st.next_id += 1
+    if !st.sig_infos.contains(sig_key) {
+        st.sig_infos.insert(sig_key.clone(), ClosureSig {
+            key: sig_key.clone(),
+            shape_id: cls_sid,
+            param_tys: param_tys.clone(),
+            ret_ty,
+        })
+    }
+    let list = st.sig_lambdas.lookup(sig_key) ?? []
+    list.push(DefuncLamEntry { id, name: lam_name.clone() })
+    st.sig_lambdas.insert(sig_key.clone(), move list)
+    id
+}
+
+pub fn register_dispatch_sig(
+    mut st: DefuncClosureState,
+    sig_key: str,
+    cls_sid: u64,
+    param_tys: Vec<IrType>,
+    ret_ty: IrType,
+) {
+    if !st.sig_infos.contains(sig_key) {
+        st.sig_infos.insert(sig_key.clone(), ClosureSig {
+            key: sig_key.clone(),
+            shape_id: cls_sid,
+            param_tys: param_tys.clone(),
+            ret_ty,
+        })
+    }
+    if !st.dispatch_sig_set.contains(sig_key) {
+        st.dispatch_sig_set.insert(sig_key.clone())
+        st.dispatch_sigs.push(sig_key.clone())
+    }
+}
+
+pub fn emit_defunc_closure_alloc(
+    mut f: IrFunction,
+    bb: u64,
+    cls_sid: u64,
+    lam_id: i32,
+    env_sid_opt: Option<u64>,
+    cap_vals: Vec<u64>,
+    cap_tys: Vec<IrType>,
+) -> u64 {
+    let cls = new_val(mut f, .Struct { shape_id: cls_sid })
+    f.blocks[bb].insts.push(IrInst.StructAlloc { dst: cls, shape_id: cls_sid, tier: .RequestArena })
+    let lid_v = new_val(mut f, .I32)
+    f.blocks[bb].insts.push(IrInst.ConstI32 { dst: lid_v, val: lam_id })
+    f.blocks[bb].insts.push(IrInst.StructSet { obj: cls, shape_id: cls_sid, field_idx: 0, val: lid_v, ty: .I32 })
+    // When there are no captures, env stays null from StructAlloc zero-initialization.
+    if env_sid_opt is .Some(env_sid) && !cap_vals.is_empty() {
+        let env = new_val(mut f, .Struct { shape_id: env_sid })
+        f.blocks[bb].insts.push(IrInst.StructAlloc { dst: env, shape_id: env_sid, tier: .RequestArena })
+        for i in 0..cap_vals.len() {
+            f.blocks[bb].insts.push(IrInst.StructSet {
+                obj: env,
+                shape_id: env_sid,
+                field_idx: i,
+                val: cap_vals[i],
+                ty: cap_tys[i],
+            })
+        }
+        f.blocks[bb].insts.push(IrInst.StructSet { obj: cls, shape_id: cls_sid, field_idx: 1, val: env, ty: .Ptr })
+    }
+    cls
+}
+
+pub fn build_closure_dispatch_fn(
+    sig: ClosureSig,
+    entries: Vec<DefuncLamEntry>,
+    trap_msg_id: u64,
+) -> IrFunction {
+    let fname = dispatch_fn_name(sig.key)
+    let cls_ty = IrType.Struct { shape_id: sig.shape_id }
+    let f = IrFunction {
+        name: move fname,
+        param_count: 1 + sig.param_tys.len(),
+        ret_ty: sig.ret_ty,
+        is_async: false,
+        is_fetch_entry: false,
+    }
+    let _ = add_local(mut f, "__cls", cls_ty, .RequestArena, true)
+    for i in 0..sig.param_tys.len() {
+        let pty = sig.param_tys[i]
+        let _ = add_local(mut f, str_join2("__p", std.text.show(i)), pty, alloc_tier_for(pty), true)
+    }
+    let entry_bb = f.blocks.len()
+    f.blocks.push(IrBlock { id: entry_bb, label: "entry" })
+    let cls_v = new_val(mut f, cls_ty)
+    f.blocks[entry_bb].insts.push(IrInst.LoadLocal { dst: cls_v, slot: 0, ty: cls_ty })
+    let lid_v = new_val(mut f, .I32)
+    f.blocks[entry_bb].insts.push(IrInst.StructGet { dst: lid_v, obj: cls_v, shape_id: sig.shape_id, field_idx: 0, ty: .I32 })
+    let env_v = new_val(mut f, .Ptr)
+    f.blocks[entry_bb].insts.push(IrInst.StructGet { dst: env_v, obj: cls_v, shape_id: sig.shape_id, field_idx: 1, ty: .Ptr })
+
+    let call_args_base: Vec<u64> = [env_v]
+    for i in 0..sig.param_tys.len() {
+        let pty = sig.param_tys[i]
+        let pv = new_val(mut f, pty)
+        f.blocks[entry_bb].insts.push(IrInst.LoadLocal { dst: pv, slot: 1 + i, ty: pty })
+        call_args_base.push(pv)
+    }
+
+    let cur_bb = entry_bb
+    for e in entries {
+        let cv = new_val(mut f, .I32)
+        f.blocks[cur_bb].insts.push(IrInst.ConstI32 { dst: cv, val: e.id })
+        let eq = new_val(mut f, .I1)
+        f.blocks[cur_bb].insts.push(IrInst.CmpI32 { dst: eq, op: .Eq, lhs: lid_v, rhs: cv })
+        let hit_bb = f.blocks.len()
+        f.blocks.push(IrBlock { id: hit_bb, label: str_join2("cd_h_", std.text.show(hit_bb)) })
+        let nxt_bb = f.blocks.len()
+        f.blocks.push(IrBlock { id: nxt_bb, label: str_join2("cd_n_", std.text.show(nxt_bb)) })
+        f.blocks[cur_bb].term = .CondBr { cond: eq, then_bb: hit_bb, else_bb: nxt_bb }
+
+        let rv = new_val(mut f, sig.ret_ty)
+        f.blocks[hit_bb].insts.push(IrInst.CallDirect {
+            dst: rv,
+            callee: e.name.clone(),
+            args: call_args_base.clone(),
+            ret_ty: sig.ret_ty,
+        })
+        if sig.ret_ty == .Void {
+            f.blocks[hit_bb].term = .Ret { val: .None, ty: .Void }
+        } else {
+            f.blocks[hit_bb].term = .Ret { val: .Some(rv), ty: sig.ret_ty }
+        }
+        cur_bb = nxt_bb
+    }
+
+    // Closed-world CFI trap for any unrecognized lambda_id.
+    f.blocks[cur_bb].insts.push(IrInst.ThrowErr { msg_str_id: trap_msg_id })
+    if sig.ret_ty == .Void {
+        f.blocks[cur_bb].term = .Ret { val: .None, ty: .Void }
+    } else {
+        let zslot = add_local(mut f, "__cd_z", sig.ret_ty, alloc_tier_for(sig.ret_ty), false)
+        let zv = new_val(mut f, sig.ret_ty)
+        f.blocks[cur_bb].insts.push(IrInst.LoadLocal { dst: zv, slot: zslot, ty: sig.ret_ty })
+        f.blocks[cur_bb].term = .Ret { val: .Some(zv), ty: sig.ret_ty }
+    }
+    move f
+}
+
+priv fn hir_intern_string(mut hm: HirModule, s: str) -> u64 {
+    if hm.string_index.lookup(s) is .Some(id) { return id }
+    let id = hm.strings.len()
+    hm.strings.push(s.clone())
+    hm.string_index.insert(s.clone(), id)
+    id
+}
+
+priv fn hir_intern_shape(mut hm: HirModule, name: str, field_defs: Vec<(str, IrType)>) -> u64 {
+    for sh in hm.shapes {
+        if sh.name == name && sh.fields.len() == field_defs.len() {
+            let same = for i in 0..sh.fields.len() {
+                if sh.fields[i].name != field_defs[i].0 || sh.fields[i].ty != field_defs[i].1 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same { return sh.id }
+        }
+    }
+    let id = hm.shapes.len()
+    let fields: Vec<IrShapeField> = []
+    let off: u64 = 0
+    for (fname, fty) in field_defs {
+        let (fsz, falign) = ir_type_size_align(fty)
+        let rem = off % falign
+        if rem != 0 { off += falign - rem }
+        fields.push(IrShapeField { name: move fname, ty: fty, offset: off })
+        off += fsz
+    }
+    let tail_rem = off % 8
+    if tail_rem != 0 { off += 8 - tail_rem }
+    if off == 0 { off = 8 }
+    hm.shapes.push(IrShape { id, name: name.clone(), fields: move fields, byte_size: off })
+    id
+}
+
+priv fn hir_collect_val_types(hf: HirFunction) -> Map<u64, HirType> {
+    let vt: Map<u64, HirType> = Map.new()
+    for b in hf.blocks {
+        for p in b.params {
+            vt.insert(p.val, p.ty)
+        }
+        for inst in b.insts {
+            if hir_inst_def(inst) is .Some(d) {
+                vt.insert(d, hir_inst_type(inst))
+            }
+        }
+    }
+    move vt
+}
+
+priv fn hir_rewrite_closure_type(ty: HirType, lset_shapes: Map<u64, u64>) -> HirType {
+    match ty {
+        .Closure { lambda_set_id } => match lset_shapes.lookup(lambda_set_id) {
+            .Some(sid) => .Shape { shape_id: sid },
+            .None => ty,
+        },
+        _ => ty,
+    }
+}
+
+priv fn build_hir_dispatch_fn(
+    lsid: u64,
+    cls_sid: u64,
+    param_tys: Vec<HirType>,
+    ret_ty: HirType,
+    entries: Vec<DefuncLamEntry>,
+    trap_msg_id: u64,
+) -> HirFunction {
+    let locals: Vec<HirLocal> = [
+        HirLocal { name: "__cls", ty: .Shape { shape_id: cls_sid }, tier: .RequestArena, is_param: true, ir_ty: .Some(.Struct { shape_id: cls_sid }) },
+    ]
+    for i in 0..param_tys.len() {
+        let pty = param_tys[i]
+        let ir_p = hir_type_to_ir_type(pty)
+        locals.push(HirLocal {
+            name: str_join2("__p", std.text.show(i)),
+            ty: pty,
+            tier: alloc_tier_for(ir_p),
+            is_param: true,
+            ir_ty: .Some(ir_p),
+        })
+    }
+    let next_val: u64 = 1
+    let cls_v = next_val; next_val += 1
+    let lid_v = next_val; next_val += 1
+    let env_v = next_val; next_val += 1
+    let e_insts: Vec<HirInst> = [
+        .LoadLocal { dst: cls_v, slot: 0, ty: .Shape { shape_id: cls_sid } },
+        .PropGet { dst: lid_v, obj: cls_v, name_id: cls_sid, field_idx: .Some(0), ty: .I32 },
+        .PropGet { dst: env_v, obj: cls_v, name_id: cls_sid, field_idx: .Some(1), ty: .WebObj { kind: .Unknown } },
+    ]
+    let call_args: Vec<u64> = [env_v]
+    for i in 0..param_tys.len() {
+        let pv = next_val; next_val += 1
+        e_insts.push(.LoadLocal { dst: pv, slot: 1 + i, ty: param_tys[i] })
+        call_args.push(pv)
+    }
+    let blocks: Vec<HirBlock> = [HirBlock { id: 0, label: "entry", insts: move e_insts }]
+    let cur_bb: u64 = 0
+    for e in entries {
+        let cv = next_val; next_val += 1
+        let eq = next_val; next_val += 1
+        blocks[cur_bb].insts.push(.ConstI32 { dst: cv, val: e.id })
+        blocks[cur_bb].insts.push(.Cmp { dst: eq, op: .Eq, lhs: lid_v, rhs: cv })
+        let hit_bb = blocks.len()
+        let rv = next_val; next_val += 1
+        let hit_insts: Vec<HirInst> = [.Call { dst: rv, callee: e.name.clone(), args: call_args.clone(), ty: ret_ty }]
+        let hit_term: HirTerm = if ret_ty == .Undefined || ret_ty == .Never {
+            .Ret { val: .None }
+        } else {
+            .Ret { val: .Some(rv) }
+        }
+        blocks.push(HirBlock { id: hit_bb, label: "cd_h", insts: move hit_insts, term: hit_term })
+        let nxt_bb = blocks.len()
+        blocks.push(HirBlock { id: nxt_bb, label: "cd_n" })
+        blocks[cur_bb].term = .CondBr { cond: eq, then_bb: hit_bb, then_args: [], else_bb: nxt_bb, else_args: [] }
+        cur_bb = nxt_bb
+    }
+    let msg_v = next_val; next_val += 1
+    blocks[cur_bb].insts.push(.ConstStr { dst: msg_v, str_id: trap_msg_id })
+    blocks[cur_bb].insts.push(.Throw { val: msg_v })
+    if ret_ty == .Undefined || ret_ty == .Never {
+        blocks[cur_bb].term = .Ret { val: .None }
+    } else {
+        let zslot = locals.len()
+        let z_ir = hir_type_to_ir_type(ret_ty)
+        locals.push(HirLocal { name: "__cd_z", ty: ret_ty, tier: alloc_tier_for(z_ir), is_param: false, ir_ty: .Some(z_ir) })
+        let zv = next_val; next_val += 1
+        blocks[cur_bb].insts.push(.LoadLocal { dst: zv, slot: zslot, ty: ret_ty })
+        blocks[cur_bb].term = .Ret { val: .Some(zv) }
+    }
+    HirFunction {
+        name: str_join2("__jam_dispatch_s", std.text.show(lsid)),
+        param_count: 1 + param_tys.len(),
+        ret_ty,
+        ret_ir_ty: .Some(hir_type_to_ir_type(ret_ty)),
+        locals: move locals,
+        blocks: move blocks,
+        next_val,
+    }
+}
+
+/// Defunctionalize any `HirInst.Closure` nodes in `hm` into 2-field Tier-2 arena
+/// structs `{ lambda_id: i32, env: ptr }`, promoting read-only captures by value
+/// into compact env structs (null env for 0 captures) and emitting CFI-safe
+/// closed-world `if/else` dispatch functions per `lambda_set_id`.
+pub fn run_hir_closure_pass(mut hm: HirModule) {
+    let has_closure = for hf in hm.functions {
+        let found = for b in hf.blocks {
+            let bfound = for inst in b.insts {
+                if inst is .Closure { .. } { break true }
+            } else {
+                false
+            }
+            if bfound { break true }
+        } else {
+            false
+        }
+        if found { break true }
+    } else {
+        false
+    }
+    if !has_closure { return }
+
+    let existing_fns: Set<str> = Set.new()
+    let fn_param_tys: Map<str, Vec<HirType>> = Map.new()
+    let fn_ret_tys: Map<str, HirType> = Map.new()
+    for hf in hm.functions {
+        existing_fns.insert(hf.name.clone())
+        let ptys: Vec<HirType> = []
+        let pi: u64 = 1 // skip param 0 (env: ptr)
+        while pi < hf.param_count && pi < hf.locals.len() {
+            ptys.push(hf.locals[pi].ty)
+            pi += 1
+        }
+        fn_param_tys.insert(hf.name.clone(), move ptys)
+        fn_ret_tys.insert(hf.name.clone(), hf.ret_ty)
+    }
+
+    let lset_shapes: Map<u64, u64> = Map.new()
+    let lset_lambdas: Map<u64, Vec<DefuncLamEntry>> = Map.new()
+    let lset_fn_ids: Map<str, i32> = Map.new()
+    let lset_order: Vec<u64> = []
+    let next_id: i32 = 1
+
+    for fi in 0..hm.functions.len() {
+        let vtypes = hir_collect_val_types(hm.functions[fi])
+        let nval = hm.functions[fi].next_val
+        for bi in 0..hm.functions[fi].blocks.len() {
+            let orig_insts = std.mem.take(mut hm.functions[fi].blocks[bi].insts)
+            let out: Vec<HirInst> = []
+            for ii in 0..orig_insts.len() {
+                let inst = std.mem.replace(mut orig_insts[ii], .ConstNull { dst: 0 })
+                if inst is .Closure { dst, fn_name, captures, lambda_set_id } {
+                    let cls_sid = match lset_shapes.lookup(lambda_set_id) {
+                        .Some(sid) => sid,
+                        .None => {
+                            let sname = str_join2("__jam_clos_s", std.text.show(lambda_set_id))
+                            let sid = hir_intern_shape(mut hm, sname, [("lambda_id", .I32), ("env", .Ptr)])
+                            lset_shapes.insert(lambda_set_id, sid)
+                            lset_order.push(lambda_set_id)
+                            sid
+                        },
+                    }
+                    let id_key = str_join3(std.text.show(lambda_set_id), ":", fn_name)
+                    let lam_id = match lset_fn_ids.lookup(id_key) {
+                        .Some(id) => id,
+                        .None => {
+                            let id = next_id
+                            next_id += 1
+                            lset_fn_ids.insert(move id_key, id)
+                            let entries = lset_lambdas.lookup(lambda_set_id) ?? []
+                            entries.push(DefuncLamEntry { id, name: fn_name.clone() })
+                            lset_lambdas.insert(lambda_set_id, move entries)
+                            id
+                        },
+                    }
+                    let lid_v = nval; nval += 1
+                    out.push(.NewObject { dst, shape_id: cls_sid })
+                    out.push(.ConstI32 { dst: lid_v, val: lam_id })
+                    out.push(.PropSet { obj: dst, name_id: cls_sid, field_idx: .Some(0), val: lid_v, ty: .I32 })
+                    if !captures.is_empty() {
+                        let env_fields: Vec<(str, IrType)> = []
+                        for ci in 0..captures.len() {
+                            let cty = hir_type_to_ir_type(vtypes.lookup(captures[ci]) ?? .F64)
+                            env_fields.push((str_join2("__cap_", std.text.show(ci)), cty))
+                        }
+                        let env_sid = hir_intern_shape(mut hm, str_join2("__jam_env_", fn_name), env_fields)
+                        let env_v = nval; nval += 1
+                        out.push(.NewObject { dst: env_v, shape_id: env_sid })
+                        for ci in 0..captures.len() {
+                            let c_hty = vtypes.lookup(captures[ci]) ?? .F64
+                            out.push(.PropSet { obj: env_v, name_id: env_sid, field_idx: .Some(ci), val: captures[ci], ty: c_hty })
+                        }
+                        out.push(.PropSet { obj: dst, name_id: cls_sid, field_idx: .Some(1), val: env_v, ty: .WebObj { kind: .Unknown } })
+                    }
+                } else {
+                    out.push(move inst)
+                }
+            }
+            hm.functions[fi].blocks[bi].insts = move out
+        }
+        hm.functions[fi].next_val = nval
+    }
+
+    // Rewrite Closure types in rewritten lambda sets so HIR verification stays consistent.
+    for fi in 0..hm.functions.len() {
+        hm.functions[fi].ret_ty = hir_rewrite_closure_type(hm.functions[fi].ret_ty, lset_shapes)
+        if hm.functions[fi].ret_ir_ty is .None {
+            hm.functions[fi].ret_ir_ty = .Some(hir_type_to_ir_type(hm.functions[fi].ret_ty))
+        }
+        for li in 0..hm.functions[fi].locals.len() {
+            let new_ty = hir_rewrite_closure_type(hm.functions[fi].locals[li].ty, lset_shapes)
+            if new_ty != hm.functions[fi].locals[li].ty {
+                hm.functions[fi].locals[li].ty = new_ty
+                hm.functions[fi].locals[li].ir_ty = .Some(hir_type_to_ir_type(new_ty))
+            }
+        }
+        for bi in 0..hm.functions[fi].blocks.len() {
+            for pi in 0..hm.functions[fi].blocks[bi].params.len() {
+                hm.functions[fi].blocks[bi].params[pi].ty = hir_rewrite_closure_type(
+                    hm.functions[fi].blocks[bi].params[pi].ty,
+                    lset_shapes,
+                )
+            }
+        }
+    }
+
+    // Emit closed-world CFI-safe dispatch function for each lambda set if not already present.
+    let trap_id = hir_intern_string(mut hm, "invalid closure id")
+    for lsid in lset_order {
+        let dname = str_join2("__jam_dispatch_s", std.text.show(lsid))
+        if existing_fns.contains(dname) { continue }
+        let entries = lset_lambdas.lookup(lsid) ?? []
+        if entries.is_empty() { continue }
+        let cls_sid = lset_shapes.lookup(lsid) ?? 0
+        let first_fn = entries[0].name
+        let ptys = fn_param_tys.lookup(first_fn) ?? []
+        let rty = fn_ret_tys.lookup(first_fn) ?? .Undefined
+        hm.functions.push(build_hir_dispatch_fn(lsid, cls_sid, ptys, rty, entries, trap_id))
+    }
+}

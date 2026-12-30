@@ -50,15 +50,33 @@ priv fn lower_struct_literal(
             }
         } else if mk == .ShorthandPropertyAssignment && jam_ts.node_has_children(ctx.tree, member) {
             let key = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, member))
-            if is_virtual_binding(ctx, key) {
+            let field_exp: Option<IrType> = if exp_shape_id is .Some(esid) {
+                if find_shape_field(m, esid, key) is .Some((_, fty)) { .Some(fty) } else { .None }
+            } else {
+                .None
+            }
+            let v: u64 = if ctx.local_closures.lookup(key) is .Some(cl) {
+                let cl_copy = LocalClosure {
+                    params: cl.params.clone(),
+                    ret_ann: cl.ret_ann,
+                    body: cl.body,
+                    is_block: cl.is_block,
+                    captured_slots: cl.captured_slots.clone(),
+                    depth_guard: cl.depth_guard.clone(),
+                }
+                materialize_local_closure(mut ctx, mut m, mut f, cl_copy, field_exp, n_start)?
+            } else if is_virtual_binding(ctx, key) {
                 fail LowerError { message: "virtual handle, closure, or catch binding '$key' cannot be used as shorthand property in AOT mode", at: n_start }
+            } else {
+                let slot = find_local_lexical(ctx, f, key) ?? {
+                    fail LowerError { message: "unknown shorthand property '$key'", at: n_start }
+                }
+                let lty = f.locals[slot].ty
+                let lv = new_val(mut f, lty)
+                emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: lv, slot, ty: lty })
+                lv
             }
-            let slot = find_local_lexical(ctx, f, key) ?? {
-                fail LowerError { message: "unknown shorthand property '$key'", at: n_start }
-            }
-            let vty = f.locals[slot].ty
-            let v = new_val(mut f, vty)
-            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: v, slot, ty: vty })
+            let vty = val_type(f, v)
             let replaced = for pi in 0..prop_names.len() {
                 if prop_names[pi] == key {
                     prop_vals[pi] = v
@@ -415,8 +433,23 @@ priv fn lower_identifier_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunct
         }
         fail LowerError { message: "virtual handle or closure '$name' cannot be used as a value in AOT mode", at: n_start }
     }
-    if ctx.local_closures.contains(name) {
-        fail LowerError { message: "virtual handle or closure '$name' cannot be used as a value in AOT mode", at: n_start }
+    if ctx.local_closures.lookup(name) is .Some(cl) {
+        let cl_copy = LocalClosure {
+            params: cl.params.clone(),
+            ret_ann: cl.ret_ann,
+            body: cl.body,
+            is_block: cl.is_block,
+            captured_slots: cl.captured_slots.clone(),
+            depth_guard: cl.depth_guard.clone(),
+        }
+        return materialize_local_closure(mut ctx, mut m, mut f, cl_copy, expected_ty, n_start)?
+    }
+    if find_local_lexical(ctx, f, name) is .None && !ctx.var_meta.contains(name) {
+        if ctx.fn_ret_types.lookup(name) is .Some(rty) && !ctx.async_fns.contains(name) {
+            if ctx.fn_param_types.lookup(name) is .Some(ptys) {
+                return materialize_named_fn_closure(mut ctx, mut m, mut f, name, ptys.clone(), rty, expected_ty, n_start)?
+            }
+        }
     }
     if is_global_unshadowed(ctx, f, name) && name == "NaN" {
         let dst = new_val(mut f, .F64)
@@ -1009,4 +1042,528 @@ priv fn lower_property_access(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunct
     let dst = new_val(mut f, .JamVal)
     emit_inst(mut f, ctx.cur_bb, IrInst.QjsEvalVal { dst, expr_str_id: sid })
     dst
+}
+
+priv fn collect_bound_names_in_node(ctx: LowerCtx, node: jam_ts.NodeId, mut bound: Set<str>) {
+    let nk = jam_ts.node_kind(ctx.tree, node)
+    if nk == .VariableDeclaration && jam_ts.node_has_children(ctx.tree, node) {
+        let lhs = jam_ts.node_first_child(ctx.tree, node)
+        if jam_ts.node_kind(ctx.tree, lhs) == .Identifier {
+            bound.insert(jam_ts.node_spelling(ctx.text, ctx.tree, lhs))
+        } else {
+            for pc in jam_ts.node_children(ctx.tree, lhs) {
+                if jam_ts.node_kind(ctx.tree, pc) == .BindingElement && jam_ts.node_has_children(ctx.tree, pc) {
+                    let tgt = if jam_ts.node_op(ctx.tree, pc) == .Colon && jam_ts.node_child_count(ctx.tree, pc) >= 2 {
+                        jam_ts.node_child(ctx.tree, pc, 1)
+                    } else {
+                        jam_ts.node_first_child(ctx.tree, pc)
+                    }
+                    if jam_ts.node_kind(ctx.tree, tgt) == .Identifier {
+                        bound.insert(jam_ts.node_spelling(ctx.text, ctx.tree, tgt))
+                    }
+                }
+            }
+        }
+    } else if nk == .Parameter {
+        for pc in jam_ts.node_children(ctx.tree, node) {
+            if jam_ts.node_kind(ctx.tree, pc) == .Identifier {
+                bound.insert(jam_ts.node_spelling(ctx.text, ctx.tree, pc))
+                break
+            }
+        }
+    } else if nk == .CatchClause && jam_ts.node_has_children(ctx.tree, node) {
+        let c0 = jam_ts.node_first_child(ctx.tree, node)
+        if jam_ts.node_kind(ctx.tree, c0) == .VariableDeclaration && jam_ts.node_has_children(ctx.tree, c0) {
+            let lhs = jam_ts.node_first_child(ctx.tree, c0)
+            if jam_ts.node_kind(ctx.tree, lhs) == .Identifier {
+                bound.insert(jam_ts.node_spelling(ctx.text, ctx.tree, lhs))
+            }
+        }
+    }
+    for ch in jam_ts.node_children(ctx.tree, node) {
+        collect_bound_names_in_node(ctx, ch, mut bound)
+    }
+}
+
+priv fn scan_closure_free_vars(
+    ctx: LowerCtx,
+    f: IrFunction,
+    node: jam_ts.NodeId,
+    bound: Set<str>,
+    is_fn_expr: bool,
+    mut seen: Set<str>,
+    mut cap_names: Vec<str>,
+    mut cap_slots: Vec<u64>,
+    mut cap_tys: Vec<IrType>,
+    mut has_virtual: bool,
+) {
+    let nk = jam_ts.node_kind(ctx.tree, node)
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if nk == .Identifier {
+        let nm = jam_ts.node_spelling(ctx.text, ctx.tree, node)
+        if bound.contains(nm) || seen.contains(nm) { return }
+        if ctx.var_meta.contains(nm) || ctx.local_closures.contains(nm) {
+            seen.insert(nm)
+            has_virtual = true
+            return
+        }
+        if find_local_lexical(ctx, f, nm) is .Some(slot) {
+            seen.insert(nm.clone())
+            cap_names.push(move nm)
+            cap_slots.push(slot)
+            cap_tys.push(f.locals[slot].ty)
+        }
+        return
+    }
+    if nk == .ThisKeyword {
+        if is_fn_expr || bound.contains("this") || seen.contains("this") { return }
+        if find_local_lexical(ctx, f, "this") is .Some(slot) {
+            seen.insert("this")
+            cap_names.push("this")
+            cap_slots.push(slot)
+            cap_tys.push(f.locals[slot].ty)
+        }
+        return
+    }
+    if nk == .PropertyAccessExpression && count >= 1 {
+        scan_closure_free_vars(ctx, f, jam_ts.node_first_child(ctx.tree, node), bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+        return
+    }
+    if nk == .PropertyAssignment && count >= 2 {
+        scan_closure_free_vars(ctx, f, jam_ts.node_child(ctx.tree, node, 1), bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+        return
+    }
+    if nk == .ShorthandPropertyAssignment && count >= 1 {
+        scan_closure_free_vars(ctx, f, jam_ts.node_first_child(ctx.tree, node), bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+        return
+    }
+    if nk == .VariableDeclaration {
+        let has_init = jam_ts.node_op(ctx.tree, node) == .Equals
+        if has_init && count >= 2 {
+            scan_closure_free_vars(ctx, f, jam_ts.node_child(ctx.tree, node, count - 1), bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+        }
+        return
+    }
+    if nk is .ArrowFunction | .FunctionExpression {
+        let nested_bound = bound.clone()
+        collect_bound_names_in_node(ctx, node, mut nested_bound)
+        let nested_is_fn = nk == .FunctionExpression
+        if count > 0 {
+            let nbody = jam_ts.node_last_child(ctx.tree, node)
+            scan_closure_free_vars(ctx, f, nbody, nested_bound, is_fn_expr || nested_is_fn, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+        }
+        return
+    }
+    for ch in jam_ts.node_children(ctx.tree, node) {
+        scan_closure_free_vars(ctx, f, ch, bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+    }
+}
+
+priv fn lower_defunc_lambda_common(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    param_names: Vec<str>,
+    param_tys: Vec<IrType>,
+    ret_ty_opt: Option<IrType>,
+    body: jam_ts.NodeId,
+    is_block: bool,
+    is_fn_expr: bool,
+    capture_base_slots: Option<Map<str, u64>>,
+    cache_key_opt: Option<str>,
+    at: u64,
+) -> u64 fails { LowerError } {
+    if cache_key_opt is .Some(ckey) {
+        if ctx.defunc.cached_locals.lookup(ckey) is .Some(cached) {
+            let cvals: Vec<u64> = []
+            for ci in 0..cached.cap_names.len() {
+                let cn = cached.cap_names[ci]
+                let slot = if capture_base_slots is .Some(cbase) {
+                    cbase.lookup(cn) ?? find_local_lexical(ctx, f, cn) ?? {
+                        fail LowerError { message: "captured closure variable missing in scope", at }
+                    }
+                } else {
+                    find_local_lexical(ctx, f, cn) ?? {
+                        fail LowerError { message: "captured closure variable missing in scope", at }
+                    }
+                }
+                let lv = new_val(mut f, cached.cap_tys[ci])
+                emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: lv, slot, ty: cached.cap_tys[ci] })
+                cvals.push(lv)
+            }
+            return emit_defunc_closure_alloc(mut f, ctx.cur_bb, cached.cls_sid, cached.lam_id, cached.env_sid, cvals, cached.cap_tys.clone())
+        }
+    }
+
+    // Save caller capture stack when materializing a previously defined local_closure.
+    let bound: Set<str> = Set.new()
+    for pn in param_names { bound.insert(pn.clone()) }
+    collect_bound_names_in_node(ctx, body, mut bound)
+
+    let seen: Set<str> = Set.new()
+    let cap_names: Vec<str> = []
+    let cap_slots: Vec<u64> = []
+    let cap_tys: Vec<IrType> = []
+    let has_virtual = false
+    if capture_base_slots is .Some(cbase) {
+        let saved_caps = std.mem.take(mut ctx.capture_stack)
+        ctx.capture_stack = [CaptureOverride { local_base: f.locals.len(), captured_slots: cbase.clone() }]
+        scan_closure_free_vars(ctx, f, body, bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+        ctx.capture_stack = move saved_caps
+    } else {
+        scan_closure_free_vars(ctx, f, body, bound, is_fn_expr, mut seen, mut cap_names, mut cap_slots, mut cap_tys, mut has_virtual)
+    }
+    if has_virtual {
+        fail LowerError { message: "closure capturing virtual handle or local closure unsupported in AOT mode", at }
+    }
+    for cn in cap_names {
+        if node_mutates_ident(ctx, body, cn) {
+            fail LowerError { message: "mutated captured variable unsupported in defunctionalized closure", at }
+        }
+    }
+
+    let lam_num = ctx.defunc.next_id
+    let lam_name = str_join2("__jam_lam_", std.text.show(lam_num))
+    let env_sid_opt: Option<u64> = if cap_names.is_empty() {
+        .None
+    } else {
+        .Some(intern_env_shape(mut m, lam_name, cap_tys.clone()))
+    }
+
+    // Save full per-function lowering context while lowering the lambda body.
+    let saved_bb = ctx.cur_bb
+    let saved_closures = clone_local_closures(ctx.local_closures)
+    let saved_meta = clone_var_meta(ctx.var_meta)
+    let saved_caps = std.mem.take(mut ctx.capture_stack)
+    let saved_inline_ret = std.mem.take(mut ctx.inline_ret_stack)
+    let saved_inline_names = std.mem.take(mut ctx.active_inline_names)
+    let saved_try = std.mem.take(mut ctx.try_stack)
+    let saved_finally = std.mem.take(mut ctx.finally_stack)
+    let saved_catch = std.mem.take(mut ctx.catch_targets)
+    let saved_break = std.mem.take(mut ctx.break_targets)
+    let saved_cont = std.mem.take(mut ctx.continue_targets)
+    let saved_non_ct = std.mem.take(mut ctx.non_ct_header_slots)
+    let saved_nwr_v = std.mem.take(mut ctx.non_wire_res_vals)
+    let saved_nwr_s = std.mem.take(mut ctx.non_wire_res_slots)
+    let saved_ctor = ctx.in_class_ctor
+    ctx.local_closures = Map.new()
+    ctx.var_meta = Map.new()
+    ctx.in_class_ctor = .None
+
+    let init_ret = ret_ty_opt ?? .Void
+    let lam_f = IrFunction {
+        name: lam_name.clone(),
+        param_count: 1 + param_names.len(),
+        ret_ty: init_ret,
+        is_async: false,
+        is_fetch_entry: false,
+    }
+    let _ = add_local(mut lam_f, "__env", .Ptr, .Stack, true)
+    for i in 0..param_names.len() {
+        let pty = param_tys[i]
+        let _ = add_local(mut lam_f, param_names[i].clone(), pty, alloc_tier_for(pty), true)
+    }
+    let entry_bb = new_block(mut lam_f, "entry")
+    ctx.cur_bb = entry_bb
+    if env_sid_opt is .Some(env_sid) {
+        let env_v = new_val(mut lam_f, .Ptr)
+        emit_inst(mut lam_f, ctx.cur_bb, IrInst.LoadLocal { dst: env_v, slot: 0, ty: .Ptr })
+        for ci in 0..cap_names.len() {
+            let cty = cap_tys[ci]
+            let cv = new_val(mut lam_f, cty)
+            emit_inst(mut lam_f, ctx.cur_bb, IrInst.StructGet { dst: cv, obj: env_v, shape_id: env_sid, field_idx: ci, ty: cty })
+            let cslot = add_local(mut lam_f, cap_names[ci].clone(), cty, alloc_tier_for(cty))
+            emit_inst(mut lam_f, ctx.cur_bb, IrInst.StoreLocal { slot: cslot, src: cv, ty: cty })
+        }
+    }
+
+    let body_res: Result<(), LowerError> = try {
+        if !is_block {
+            let bv = lower_expr(mut ctx, mut m, mut lam_f, body, ret_ty_opt)?
+            let bty = val_type(lam_f, bv)
+            let actual_ret = if ret_ty_opt is .Some(ert) {
+                let cv = coerce_to_opt(mut ctx, mut lam_f, bv, ert) ?? coerce_gradual_val(mut ctx, mut lam_f, bv, ert) ?? bv
+                if ert != .Void && val_type(lam_f, cv) != ert {
+                    fail LowerError { message: "defunctionalized closure return type mismatch", at }
+                }
+                bv = cv
+                ert
+            } else {
+                lam_f.ret_ty = bty
+                bty
+            }
+            if actual_ret == .Void {
+                lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+            } else {
+                lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(bv), ty: actual_ret }
+            }
+        } else {
+            if ret_ty_opt is .None {
+                fail LowerError { message: "defunctionalized closure block body requires return type annotation", at }
+            }
+            lower_stmt(mut ctx, mut m, mut lam_f, body)?
+            if !is_terminated(lam_f, ctx.cur_bb) {
+                if lam_f.ret_ty == .Void {
+                    lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+                } else if lam_f.ret_ty == .F64 {
+                    let z = make_const_f64(mut ctx, mut lam_f, 0.0)
+                    lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+                } else if lam_f.ret_ty == .I1 {
+                    let z = new_val(mut lam_f, .I1)
+                    emit_inst(mut lam_f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+                    lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .I1 }
+                } else if lam_f.ret_ty == .Str {
+                    let z = make_const_str(mut ctx, mut m, mut lam_f, "")
+                    lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .Str }
+                } else {
+                    let zslot = add_local(mut lam_f, "__lam_z", lam_f.ret_ty, alloc_tier_for(lam_f.ret_ty))
+                    let zv = new_val(mut lam_f, lam_f.ret_ty)
+                    emit_inst(mut lam_f, ctx.cur_bb, IrInst.LoadLocal { dst: zv, slot: zslot, ty: lam_f.ret_ty })
+                    lam_f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(zv), ty: lam_f.ret_ty }
+                }
+            }
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+
+    let lam_catch = std.mem.take(mut ctx.catch_targets)
+    ctx.cur_bb = saved_bb
+    ctx.local_closures = move saved_closures
+    ctx.var_meta = move saved_meta
+    ctx.capture_stack = move saved_caps
+    ctx.inline_ret_stack = move saved_inline_ret
+    ctx.active_inline_names = move saved_inline_names
+    ctx.try_stack = move saved_try
+    ctx.finally_stack = move saved_finally
+    ctx.catch_targets = move saved_catch
+    ctx.break_targets = move saved_break
+    ctx.continue_targets = move saved_cont
+    ctx.non_ct_header_slots = move saved_non_ct
+    ctx.non_wire_res_vals = move saved_nwr_v
+    ctx.non_wire_res_slots = move saved_nwr_s
+    ctx.in_class_ctor = saved_ctor
+    body_res?
+
+    let final_ret = lam_f.ret_ty
+    let (sig_key, cls_sid) = intern_closure_shape(mut m, param_tys.clone(), final_ret)
+    let lam_id = register_defunc_lambda(mut ctx.defunc, sig_key, cls_sid, param_tys.clone(), final_ret, lam_name.clone())
+    ctx.defunc.pending_fns.push(move lam_f)
+    ctx.defunc.pending_catch.push(move lam_catch)
+
+    if cache_key_opt is .Some(ckey) {
+        ctx.defunc.cached_locals.insert(ckey.clone(), CachedLocalLam {
+            lam_id,
+            lam_name: move lam_name,
+            sig_key: move sig_key,
+            cls_sid,
+            env_sid: env_sid_opt,
+            cap_names: cap_names.clone(),
+            cap_tys: cap_tys.clone(),
+        })
+    }
+
+    let cvals: Vec<u64> = []
+    for ci in 0..cap_slots.len() {
+        let lv = new_val(mut f, cap_tys[ci])
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: lv, slot: cap_slots[ci], ty: cap_tys[ci] })
+        cvals.push(lv)
+    }
+    emit_defunc_closure_alloc(mut f, ctx.cur_bb, cls_sid, lam_id, env_sid_opt, cvals, cap_tys)
+}
+
+pub fn lower_closure_literal(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    node: jam_ts.NodeId,
+    expected_ty: Option<IrType>,
+) -> u64 fails { LowerError } {
+    let at = jam_ts.node_start(ctx.tree, node)
+    let is_fn_expr = jam_ts.node_kind(ctx.tree, node) == .FunctionExpression
+    let cl = parse_closure_node(ctx, mut m, f, node) ?? {
+        fail LowerError { message: "unsupported closure syntax in AOT mode", at }
+    }
+    let exp_sig: Option<(str, Vec<IrType>, IrType)> = match expected_ty {
+        .Some(.Struct { shape_id }) => decode_closure_shape(m, shape_id),
+        _ => .None,
+    }
+    let pnames: Vec<str> = []
+    let ptys: Vec<IrType> = []
+    for i in 0..cl.params.len() {
+        let (pn, pty_opt) = cl.params[i]
+        let pty = if pty_opt is .Some(t) {
+            t
+        } else if exp_sig is .Some((_, epts, _)) && i < epts.len() {
+            epts[i]
+        } else {
+            fail LowerError { message: "defunctionalized closure parameter requires type annotation or expected function type", at }
+        }
+        pnames.push(pn.clone())
+        ptys.push(pty)
+    }
+    if exp_sig is .Some((_, epts, _)) && ptys.len() != epts.len() {
+        fail LowerError { message: "closure parameter count mismatch against expected function type", at }
+    }
+    let ret_opt: Option<IrType> = if cl.ret_ann is .Some(rt) {
+        .Some(rt)
+    } else if exp_sig is .Some((_, _, ert)) {
+        .Some(ert)
+    } else {
+        .None
+    }
+    let cbody = cl.body
+    let cblock = cl.is_block
+    let no_caps: Option<Map<str, u64>> = .None
+    let no_key: Option<str> = .None
+    return lower_defunc_lambda_common(mut ctx, mut m, mut f, pnames, ptys, ret_opt, cbody, cblock, is_fn_expr, no_caps, no_key, at)?
+}
+
+pub fn materialize_local_closure(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    cl: LocalClosure,
+    expected_ty: Option<IrType>,
+    at: u64,
+) -> u64 fails { LowerError } {
+    let exp_sig: Option<(str, Vec<IrType>, IrType)> = match expected_ty {
+        .Some(.Struct { shape_id }) => decode_closure_shape(m, shape_id),
+        _ => .None,
+    }
+    let pnames: Vec<str> = []
+    let ptys: Vec<IrType> = []
+    for i in 0..cl.params.len() {
+        let (pn, pty_opt) = cl.params[i]
+        let pty = if pty_opt is .Some(t) {
+            t
+        } else if exp_sig is .Some((_, epts, _)) && i < epts.len() {
+            epts[i]
+        } else {
+            fail LowerError { message: "closure parameter requires type annotation when used as a value", at }
+        }
+        pnames.push(pn.clone())
+        ptys.push(pty)
+    }
+    let ret_opt: Option<IrType> = if cl.ret_ann is .Some(rt) {
+        .Some(rt)
+    } else if exp_sig is .Some((_, _, ert)) {
+        .Some(ert)
+    } else {
+        .None
+    }
+    let is_fn_expr = !cl.captured_slots.contains("this")
+    let ckey = cl.depth_guard.clone()
+    lower_defunc_lambda_common(mut ctx, mut m, mut f, pnames, ptys, ret_opt, cl.body, cl.is_block, is_fn_expr, .Some(cl.captured_slots.clone()), .Some(ckey), at)?
+}
+
+pub fn materialize_named_fn_closure(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    callee: str,
+    param_tys: Vec<IrType>,
+    ret_ty: IrType,
+    expected_ty: Option<IrType>,
+    at: u64,
+) -> u64 fails { LowerError } {
+    if expected_ty is .Some(.Struct { shape_id }) {
+        if decode_closure_shape(m, shape_id) is .Some((_, epts, ert)) {
+            if epts.len() != param_tys.len() || ert != ret_ty {
+                fail LowerError { message: "function value signature mismatch against expected function type", at }
+            }
+        }
+    }
+    let (sig_key, cls_sid) = intern_closure_shape(mut m, param_tys.clone(), ret_ty)
+    let ckey = str_join2("fn:", callee)
+    if ctx.defunc.cached_locals.lookup(ckey) is .Some(cached) {
+        return emit_defunc_closure_alloc(mut f, ctx.cur_bb, cached.cls_sid, cached.lam_id, .None, [], [])
+    }
+    let lam_name = str_join2("__jam_lam_", std.text.show(ctx.defunc.next_id))
+    let wf = IrFunction {
+        name: lam_name.clone(),
+        param_count: 1 + param_tys.len(),
+        ret_ty,
+        is_async: false,
+        is_fetch_entry: false,
+    }
+    let _ = add_local(mut wf, "__env", .Ptr, .Stack, true)
+    for i in 0..param_tys.len() {
+        let pty = param_tys[i]
+        let _ = add_local(mut wf, str_join2("__p", std.text.show(i)), pty, alloc_tier_for(pty), true)
+    }
+    let ebb = new_block(mut wf, "entry")
+    let cargs: Vec<u64> = []
+    for i in 0..param_tys.len() {
+        let pty = param_tys[i]
+        let pv = new_val(mut wf, pty)
+        emit_inst(mut wf, ebb, IrInst.LoadLocal { dst: pv, slot: 1 + i, ty: pty })
+        cargs.push(pv)
+    }
+    let rv = new_val(mut wf, ret_ty)
+    emit_inst(mut wf, ebb, IrInst.CallDirect { dst: rv, callee: callee.clone(), args: move cargs, ret_ty })
+    if ret_ty == .Void {
+        wf.blocks[ebb].term = IrTerm.Ret { val: .None, ty: .Void }
+    } else {
+        wf.blocks[ebb].term = IrTerm.Ret { val: .Some(rv), ty: ret_ty }
+    }
+    let lam_id = register_defunc_lambda(mut ctx.defunc, sig_key, cls_sid, param_tys, ret_ty, lam_name.clone())
+    ctx.defunc.pending_fns.push(move wf)
+    ctx.defunc.pending_catch.push(Map.new())
+    ctx.defunc.cached_locals.insert(move ckey, CachedLocalLam {
+        lam_id,
+        lam_name: move lam_name,
+        sig_key: move sig_key,
+        cls_sid,
+        env_sid: .None,
+        cap_names: [],
+        cap_tys: [],
+    })
+    emit_defunc_closure_alloc(mut f, ctx.cur_bb, cls_sid, lam_id, .None, [], [])
+}
+
+pub fn finalize_defunc_closures(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut cands: Vec<Option<IrFunction>>,
+    mut cand_catch: Vec<Map<u64, u64>>,
+    mut cand_names: Vec<str>,
+    mut callees_by_idx: Vec<Vec<str>>,
+    mut cand_idx: Map<str, u64>,
+) {
+    let pfns = std.mem.take(mut ctx.defunc.pending_fns)
+    let pcatch = std.mem.take(mut ctx.defunc.pending_catch)
+    for i in 0..pfns.len() {
+        let lf = std.mem.replace(mut pfns[i], IrFunction {
+            name: "",
+            param_count: 0,
+            ret_ty: .Void,
+            is_async: false,
+            is_fetch_entry: false,
+        })
+        let lname = lf.name.clone()
+        let lidx = cands.len()
+        cand_idx.insert(lname.clone(), lidx)
+        cand_names.push(move lname)
+        cand_catch.push(if i < pcatch.len() { pcatch[i].clone() } else { Map.new() })
+        callees_by_idx.push(collect_fn_callees(lf))
+        cands.push(.Some(move lf))
+    }
+    if !ctx.defunc.dispatch_sigs.is_empty() {
+        let trap_id = intern_string(mut m, "invalid closure id")
+        for skey in ctx.defunc.dispatch_sigs {
+            if ctx.defunc.sig_infos.lookup(skey) is .Some(sig) {
+                let entries = ctx.defunc.sig_lambdas.lookup(skey) ?? []
+                let df = build_closure_dispatch_fn(sig, entries, trap_id)
+                let dname = df.name.clone()
+                let didx = cands.len()
+                cand_idx.insert(dname.clone(), didx)
+                cand_names.push(move dname)
+                cand_catch.push(Map.new())
+                callees_by_idx.push(collect_fn_callees(df))
+                cands.push(.Some(move df))
+            }
+        }
+    }
 }
