@@ -259,6 +259,8 @@ priv fn llvm_zero(ty: IrType) -> str {
     }
 }
 
+priv const PURE_LOOP_POLL_STRIDE: u32 = 4096
+
 priv struct EmitFnState {
     is_async: bool
     frame_ty: str
@@ -267,6 +269,7 @@ priv struct EmitFnState {
     def_bb: Map<u64, u64>
     sym_map: Map<str, str>
     track_shadow: bool = true
+    intr_ptr: str = ""
     cur_bb: u64 = 0
     tmp_seq: u64 = 0
 }
@@ -600,7 +603,7 @@ priv fn compute_can_throw_map(m: IrModule) -> Map<str, bool> {
     move can_throw
 }
 
-priv fn find_loop_headers(f: IrFunction) -> Set<u64> {
+priv fn fallback_find_loop_headers(f: IrFunction) -> Set<u64> {
     let headers: Set<u64> = Set.new()
     for b in f.blocks {
         match b.term {
@@ -615,6 +618,179 @@ priv fn find_loop_headers(f: IrFunction) -> Set<u64> {
         }
     }
     headers
+}
+
+priv struct LoopCfgInfo {
+    n: u64
+    words: u64
+    bb_idx: Map<u64, u64>
+    preds: Vec<Vec<u64>>
+    reachable: Vec<bool>
+    dom: Vec<u64>
+    dom_backedges: Vec<Vec<u64>>
+    headers: Set<u64>
+    irred_headers: Set<u64>
+}
+
+priv fn dom_has(dom: Vec<u64>, words: u64, bi: u64, bit: u64) -> bool {
+    let w = bit / 64
+    let mask = 1u64 << (bit % 64)
+    (dom[bi * words + w] & mask) != 0
+}
+
+priv fn analyze_loop_cfg(f: IrFunction) -> Option<LoopCfgInfo> {
+    let n = f.blocks.len()
+    if n == 0 || n > 512 { return .None }
+    let words = (n + 63) / 64
+    let bb_idx: Map<u64, u64> = Map.new()
+    let preds: Vec<Vec<u64>> = []
+    let succs: Vec<Vec<u64>> = []
+    let dom_backedges: Vec<Vec<u64>> = []
+    for i in 0..n {
+        bb_idx.insert(f.blocks[i].id, i)
+        preds.push([])
+        succs.push([])
+        dom_backedges.push([])
+    }
+    for i in 0..n {
+        match f.blocks[i].term {
+            .Br { target } => {
+                if bb_idx.lookup(target) is .Some(ti) {
+                    succs[i].push(ti)
+                    preds[ti].push(i)
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) {
+                    succs[i].push(ti)
+                    preds[ti].push(i)
+                }
+                if else_bb != then_bb {
+                    if bb_idx.lookup(else_bb) is .Some(ei) {
+                        succs[i].push(ei)
+                        preds[ei].push(i)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // 3-color iterative DFS from entry block index 0 for reachability and DFS backedges.
+    // color: 0 = unvisited, 1 = on stack (gray), 2 = finished (black).
+    let color: Vec<u8> = []
+    let reachable: Vec<bool> = []
+    let next_succ: Vec<u64> = []
+    for _ in 0..n {
+        color.push(0)
+        reachable.push(false)
+        next_succ.push(0)
+    }
+    let dfs_backedges: Vec<(u64, u64)> = []
+    let stack: Vec<u64> = []
+    color[0] = 1
+    reachable[0] = true
+    stack.push(0)
+    while !stack.is_empty() {
+        let u = stack[stack.len() - 1]
+        let si = next_succ[u]
+        if si < succs[u].len() {
+            next_succ[u] = si + 1
+            let v = succs[u][si]
+            if color[v] == 0 {
+                color[v] = 1
+                reachable[v] = true
+                stack.push(v)
+            } else if color[v] == 1 {
+                dfs_backedges.push((u, v))
+            }
+        } else {
+            color[u] = 2
+            let _ = stack.pop() ?? 0
+        }
+    }
+
+    // Iterative dominators over reachable blocks (multi-word u64 bitset).
+    let full_mask: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let dom: Vec<u64> = []
+    for i in 0..n {
+        for w in 0..words {
+            if i == 0 {
+                dom.push(if w == 0 { 1u64 } else { 0u64 })
+            } else if reachable[i] {
+                dom.push(full_mask)
+            } else {
+                dom.push(0u64)
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1..n {
+            if !reachable[i] { continue }
+            let has_pred = false
+            let tmp: Vec<u64> = []
+            for _ in 0..words { tmp.push(full_mask) }
+            for p in preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                for w in 0..words {
+                    tmp[w] = tmp[w] & dom[p * words + w]
+                }
+            }
+            if !has_pred {
+                for w in 0..words { tmp[w] = 0u64 }
+            }
+            let sw = i / 64
+            tmp[sw] = tmp[sw] | (1u64 << (i % 64))
+            for w in 0..words {
+                let idx = i * words + w
+                if dom[idx] != tmp[w] {
+                    dom[idx] = tmp[w]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    let headers: Set<u64> = Set.new()
+    let irred_headers: Set<u64> = Set.new()
+    for u in 0..n {
+        if !reachable[u] { continue }
+        for v in succs[u] {
+            if dom_has(dom, words, u, v) {
+                headers.insert(f.blocks[v].id)
+                dom_backedges[v].push(u)
+            }
+        }
+    }
+    // Conservatively guard any irreducible cycle header as well (never strip-mined).
+    for (u, v) in dfs_backedges {
+        if !dom_has(dom, words, u, v) {
+            let vid = f.blocks[v].id
+            headers.insert(vid)
+            irred_headers.insert(vid)
+        }
+    }
+    .Some(LoopCfgInfo {
+        n,
+        words,
+        bb_idx: move bb_idx,
+        preds: move preds,
+        reachable: move reachable,
+        dom: move dom,
+        dom_backedges: move dom_backedges,
+        headers: move headers,
+        irred_headers: move irred_headers,
+    })
+}
+
+priv fn find_loop_headers(f: IrFunction) -> Set<u64> {
+    match analyze_loop_cfg(f) {
+        .Some(info) => info.headers,
+        .None => fallback_find_loop_headers(f),
+    }
 }
 
 priv fn is_non_leaf_fn(f: IrFunction, loop_headers: Set<u64>) -> bool {
@@ -632,9 +808,132 @@ priv fn is_non_leaf_fn(f: IrFunction, loop_headers: Set<u64>) -> bool {
     false
 }
 
-priv fn emit_interrupt_poll(mut out: str, mut st: EmitFnState, f: IrFunction, is_async_resume: bool) {
+priv fn is_pure_loop_inst(inst: IrInst) -> bool {
+    match inst {
+        .CallDirect { .. } | .AwaitCall { .. } | .AwaitTimer { .. }
+        | .QjsEvalVal { .. } | .QjsFallbackFetch | .WebAotOp { .. }
+        | .ThrowErr { .. } | .ThrowErrStr { .. }
+        | .GuardF64Add { .. } | .JamValToStr { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn find_pure_inner_loop_headers(f: IrFunction, loop_headers: Set<u64>) -> Set<u64> {
+    let pure: Set<u64> = Set.new()
+    if loop_headers.is_empty() { return pure }
+    let info = analyze_loop_cfg(f) ?? { return pure }
+    for hi in 0..info.n {
+        let h_id = f.blocks[hi].id
+        if !info.reachable[hi] || !info.headers.contains(h_id) { continue }
+        if info.irred_headers.contains(h_id) || info.dom_backedges[hi].is_empty() { continue }
+        let body: Set<u64> = Set.new()
+        let body_list: Vec<u64> = []
+        body.insert(hi)
+        body_list.push(hi)
+        let work: Vec<u64> = []
+        for s in info.dom_backedges[hi] { work.push(s) }
+        let ok = true
+        while !work.is_empty() {
+            let cur = work.pop() ?? { break }
+            if cur == hi || body.contains(cur) { continue }
+            if !info.reachable[cur] || !dom_has(info.dom, info.words, cur, hi) {
+                ok = false
+                break
+            }
+            if info.headers.contains(f.blocks[cur].id) {
+                ok = false
+                break
+            }
+            body.insert(cur)
+            body_list.push(cur)
+            for p in info.preds[cur] {
+                if p != hi && !body.contains(p) { work.push(p) }
+            }
+        }
+        if !ok { continue }
+        for bi in body_list {
+            let blk = f.blocks[bi]
+            // Reject if any block exits via a backedge to a different (outer) loop header.
+            match blk.term {
+                .Br { target } => {
+                    if info.bb_idx.lookup(target) is .Some(ti) {
+                        if ti != hi && dom_has(info.dom, info.words, bi, ti) {
+                            ok = false
+                            break
+                        }
+                    }
+                },
+                .CondBr { then_bb, else_bb, .. } => {
+                    if info.bb_idx.lookup(then_bb) is .Some(ti) {
+                        if ti != hi && dom_has(info.dom, info.words, bi, ti) {
+                            ok = false
+                            break
+                        }
+                    }
+                    if info.bb_idx.lookup(else_bb) is .Some(ei) {
+                        if ei != hi && dom_has(info.dom, info.words, bi, ei) {
+                            ok = false
+                            break
+                        }
+                    }
+                },
+                _ => {},
+            }
+            for inst in blk.insts {
+                if !is_pure_loop_inst(inst) {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if ok { pure.insert(h_id) }
+    }
+    pure
+}
+
+priv fn emit_cold_timeout_stub(mut out: str) {
+    // Plain calling convention with `cold noinline nounwind` avoids Apple Clang AArch64's
+    // "unsupported calling convention" error on `coldcc` and avoids unnecessary GPR spills
+    // from `preserve_mostcc` (callers immediately return after the stub).
+    out.push("define internal void @__jam_cold_timeout(ptr %ctx) cold noinline nounwind {\n")
+    out.push("entry:\n")
+    out.push("  %api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_API\n")
+    out.push("  %api = load ptr, ptr %api_p\n")
+    out.push("  %to_p = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 $HOST_API_F_THROW_TIMEOUT\n")
+    out.push("  %to_fn = load ptr, ptr %to_p\n")
+    out.push("  call void %to_fn(ptr %ctx)\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
+}
+
+priv fn emit_hoist_intr_ptr(mut out: str, mut st: EmitFnState) {
     let ip = next_tmp(mut st, "intr_p")
     let fptr = next_tmp(mut st, "intr_ptr")
+    out.push("  $ip = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_INTERRUPT_FLAG\n")
+    out.push("  $fptr = load ptr, ptr $ip\n")
+    st.intr_ptr = move fptr
+}
+
+priv fn emit_pure_loop_counters(mut out: str, f: IrFunction, pure_loop_headers: Set<u64>) {
+    for b in f.blocks {
+        if pure_loop_headers.contains(b.id) {
+            out.push("  %lp_cnt_${b.id} = alloca i32, align 4\n")
+            out.push("  store i32 $PURE_LOOP_POLL_STRIDE, ptr %lp_cnt_${b.id}, align 4\n")
+        }
+    }
+}
+
+priv fn emit_interrupt_poll(mut out: str, mut st: EmitFnState, f: IrFunction, is_async_resume: bool) {
+    let fptr = if !st.intr_ptr.is_empty() {
+        st.intr_ptr.clone()
+    } else {
+        let ip = next_tmp(mut st, "intr_p")
+        let p = next_tmp(mut st, "intr_ptr")
+        out.push("  $ip = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_INTERRUPT_FLAG\n")
+        out.push("  $p = load ptr, ptr $ip\n")
+        move p
+    }
     let fval = next_tmp(mut st, "intr_val")
     let hit = next_tmp(mut st, "intr_hit")
     let exp = next_tmp(mut st, "intr_exp")
@@ -642,19 +941,12 @@ priv fn emit_interrupt_poll(mut out: str, mut st: EmitFnState, f: IrFunction, is
     let ok_t = next_tmp(mut st, "intr_ok")
     let trip_lbl = trip_t[1..trip_t.len()]
     let ok_lbl = ok_t[1..ok_t.len()]
-    out.push("  $ip = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 $REQ_CTX_F_INTERRUPT_FLAG\n")
-    out.push("  $fptr = load ptr, ptr $ip\n")
     out.push("  $fval = load atomic i8, ptr $fptr monotonic, align 1\n")
     out.push("  $hit = icmp ne i8 $fval, 0\n")
     out.push("  $exp = call i1 @llvm.expect.i1(i1 $hit, i1 false)\n")
     out.push("  br i1 $exp, label %$trip_lbl, label %$ok_lbl\n")
     out.push("$trip_lbl:\n")
-    let (_, api) = load_ctx_arena_and_api(mut out, mut st)
-    let to_p = next_tmp(mut st, "to_p")
-    let to_fn = next_tmp(mut st, "to_fn")
-    out.push("  $to_p = getelementptr inbounds %JamHostApi, ptr $api, i32 0, i32 $HOST_API_F_THROW_TIMEOUT\n")
-    out.push("  $to_fn = load ptr, ptr $to_p\n")
-    out.push("  call void $to_fn(ptr %ctx)\n")
+    out.push("  call void @__jam_cold_timeout(ptr %ctx)\n")
     emit_shadow_pop(mut out, mut st, f.frame_id)
     if is_async_resume || f.ret_ty == .Void {
         out.push("  ret void\n")
@@ -662,6 +954,28 @@ priv fn emit_interrupt_poll(mut out: str, mut st: EmitFnState, f: IrFunction, is
         let rty = llvm_ty(f.ret_ty)
         out.push("  ret $rty ${llvm_zero(f.ret_ty)}\n")
     }
+    out.push("$ok_lbl:\n")
+}
+
+priv fn emit_stripmine_interrupt_poll(mut out: str, mut st: EmitFnState, f: IrFunction, bb_id: u64) {
+    let c = next_tmp(mut st, "lp_c")
+    let n = next_tmp(mut st, "lp_n")
+    let hit = next_tmp(mut st, "lp_hit")
+    let exp = next_tmp(mut st, "lp_exp")
+    let poll_t = next_tmp(mut st, "lp_poll")
+    let ok_t = next_tmp(mut st, "lp_ok")
+    let poll_lbl = poll_t[1..poll_t.len()]
+    let ok_lbl = ok_t[1..ok_t.len()]
+    out.push("  $c = load i32, ptr %lp_cnt_$bb_id, align 4\n")
+    out.push("  $n = sub i32 $c, 1\n")
+    out.push("  store i32 $n, ptr %lp_cnt_$bb_id, align 4\n")
+    out.push("  $hit = icmp eq i32 $n, 0\n")
+    out.push("  $exp = call i1 @llvm.expect.i1(i1 $hit, i1 false)\n")
+    out.push("  br i1 $exp, label %$poll_lbl, label %$ok_lbl\n")
+    out.push("$poll_lbl:\n")
+    out.push("  store i32 $PURE_LOOP_POLL_STRIDE, ptr %lp_cnt_$bb_id, align 4\n")
+    emit_interrupt_poll(mut out, mut st, f, false)
+    out.push("  br label %$ok_lbl\n")
     out.push("$ok_lbl:\n")
 }
 
