@@ -1391,10 +1391,20 @@ int32_t jam_os_is_linux(void) {
 #endif
 }
 
-int32_t jam_os_compile_ll_rlimit(
+int32_t jam_os_compile_ll_rlimit_opt(
     const uint8_t *ll_bytes, size_t ll_len,
-    const uint8_t *out_path, size_t out_path_len
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t opt_level
 ) {
+    char *opt_flag;
+    switch (opt_level) {
+        case 0u: opt_flag = "-O0"; break;
+        case 1u: opt_flag = "-O1"; break;
+        case 2u: opt_flag = "-O2"; break;
+        case 3u: opt_flag = "-O3"; break;
+        case 4u: opt_flag = "-Oz"; break;
+        default: opt_flag = "-O3"; break;
+    }
     if (!ll_bytes || !out_path || out_path_len == 0 || out_path_len >= 440u ||
         memchr(out_path, '\0', out_path_len) != NULL) {
         return -1;
@@ -1450,7 +1460,7 @@ int32_t jam_os_compile_ll_rlimit(
         lim.rlim_max = 0;
         (void)setrlimit(RLIMIT_CORE, &lim);
         char *argv[] = {
-            "clang", "-O3", "-c", "-fPIC", "-fno-builtin",
+            "clang", opt_flag, "-c", "-fPIC", "-fno-builtin",
             "-fno-jump-tables", "-fno-asynchronous-unwind-tables",
             "-fno-unwind-tables", "-Wno-override-module",
             "-o", out_cstr, "--", ll_cstr, NULL
@@ -1471,4 +1481,11 @@ int32_t jam_os_compile_ll_rlimit(
         return -6;
     }
     return 0;
+}
+
+int32_t jam_os_compile_ll_rlimit(
+    const uint8_t *ll_bytes, size_t ll_len,
+    const uint8_t *out_path, size_t out_path_len
+) {
+    return jam_os_compile_ll_rlimit_opt(ll_bytes, ll_len, out_path, out_path_len, 3u);
 }
