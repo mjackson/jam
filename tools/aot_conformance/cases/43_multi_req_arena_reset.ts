@@ -2,7 +2,7 @@ interface Rec {
   method: string;
   name: string;
   vals: number[];
-  body: string;
+  path: string;
 }
 export default {
   async fetch(req: Request): Promise<Response> {
@@ -11,7 +11,7 @@ export default {
     const n = Number(u.searchParams.get("n") ?? "1");
     const vals: number[] = [];
     for (let i = 0; i < n; i++) { vals.push(i + 1); }
-    const rec: Rec = { method: req.method, name, vals, body: req.body };
+    const rec: Rec = { method: req.method, name, vals, path: u.pathname };
     return new Response(JSON.stringify(rec));
   }
 };

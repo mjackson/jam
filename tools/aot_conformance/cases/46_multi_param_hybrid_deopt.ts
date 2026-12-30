@@ -7,7 +7,7 @@ function combine(n: number, s: string, b: boolean): string {
 }
 export default {
   async fetch(req: Request): Promise<Response> {
-    const d = JSON.parse(req.body || "{}");
+    const d = JSON.parse((await req.text()) || "{}");
     return new Response(combine(d.n, d.s, d.b));
   }
 };
