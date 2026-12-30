@@ -20,7 +20,9 @@ Inside `fetch(req)`, the incoming request object provides:
 
 - `req.method` — HTTP method string (for example `"GET"` or `"POST"`).
 - `req.url` — Request target path and query string (for example `"/greet?name=Ada"`).
-- `req.body` — Request body content as a string.
+- `req.body` — Request body as a streaming `ReadableStream<Uint8Array>`, or `null` when the request has no body.
+- `req.bodyUsed` — Boolean indicating whether the request body stream has been consumed or disturbed.
+- `req.text()`, `req.json()`, `req.bytes()`, `req.arrayBuffer()` — Async helpers that consume the request body stream once and return a `Promise`.
 
 To parse pathnames and query parameters cleanly, pass `req.url` to the built-in `URL` constructor with a base origin:
 
@@ -35,9 +37,10 @@ export default {
     }
 
     if (req.method === "POST" && url.pathname === "/echo") {
-      const bytes = new TextEncoder().encode(req.body);
+      const body = await req.text();
+      const bytes = new TextEncoder().encode(body);
       return new Response(
-        JSON.stringify({ bytes: bytes.byteLength, body: req.body }),
+        JSON.stringify({ bytes: bytes.byteLength, body }),
         {
           status: 200,
           headers: { "content-type": "application/json; charset=utf-8" },
@@ -86,7 +89,7 @@ export default {
 };
 ```
 
-`TextEncoderStream` handles UTF-16 surrogate pairs split across chunks, and `TextDecoderStream` handles multi-byte UTF-8/UTF-16 sequences split across chunks. Passing a locked `ReadableStream` to `new Response()` fails the request without poisoning the worker.
+`TextEncoderStream` handles UTF-16 surrogate pairs split across chunks, and `TextDecoderStream` handles multi-byte UTF-8/UTF-16 sequences split across chunks. Passing a locked `ReadableStream` to `new Response()` fails the request without poisoning the worker. Because incoming request bodies are also streaming `ReadableStream<Uint8Array>` values, you can echo uploads full-duplex with `return new Response(req.body);` without buffering the whole payload in memory.
 
 ## Typed `async`/`await` for Pure AOT
 
@@ -122,7 +125,7 @@ When a worker stays within typed AOT-supported TypeScript, `jam` compiles it dir
 - template literals and core string methods (`.length`, `.indexOf`, `.startsWith`, `.endsWith`, `.includes`, `.slice`, `.trim`, `.toLowerCase`, `.toUpperCase`, `.split`),
 - `JSON.stringify()` (escaping quotes/control characters, `NaN`/`Infinity` as `null`, nested objects and arrays),
 - `Math.round`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`, `Date.now()`, `performance.now()`, `crypto.randomUUID()`,
-- `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, `req.body`, and `new Response(body, { status, headers: { "content-type": ... } })`.
+- `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, and `new Response(body, { status, headers: { "content-type": ... } })`.
 
 When a worker uses dynamic JavaScript features, built-in Web APIs outside the AOT subset (such as `TextEncoder`), or multiple modules, `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target. In `hybrid` mode, typed pure helper functions (`number`, `string`, `boolean`) are also compiled to guarded native thunks that QuickJS-NG calls directly when runtime argument types match.
 

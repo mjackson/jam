@@ -136,6 +136,7 @@ static const char *const kGlobalNames[GID_COUNT] = {
         FN(__VA_ARGS__, (wc)->node_test_state); \
         FN(__VA_ARGS__, (wc)->async_iter_proto); \
         FN(__VA_ARGS__, (wc)->rs_async_iter_proto); \
+        FN(__VA_ARGS__, (wc)->req_proto); \
         FN(__VA_ARGS__, (wc)->blqs_size_fn); \
         FN(__VA_ARGS__, (wc)->cqs_size_fn); \
         FN(__VA_ARGS__, (wc)->rs_values_fn); \
@@ -1452,6 +1453,7 @@ static void init_web_ctx_undef(JamWebCtx *wc) {
     wc->node_test_state = JS_UNDEFINED;
     wc->async_iter_proto = JS_UNDEFINED;
     wc->rs_async_iter_proto = JS_UNDEFINED;
+    wc->req_proto = JS_UNDEFINED;
     wc->blqs_size_fn = JS_UNDEFINED;
     wc->cqs_size_fn = JS_UNDEFINED;
     wc->rs_values_fn = JS_UNDEFINED;

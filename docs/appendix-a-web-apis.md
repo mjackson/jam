@@ -29,7 +29,7 @@ Every API below links to its MDN Web Docs reference. For Node.js globals and `no
 | **Fetch & HTTP** | [`Response`](https://developer.mozilla.org/en-US/docs/Web/API/Response) | 🟡 Partial | String or `ReadableStream` body, status, and `content-type` implementation ([details](#response)). |
 | | [`FormData`](https://developer.mozilla.org/en-US/docs/Web/API/FormData) | 🟡 Partial | Minimal string-entry key/value store and iteration ([details](#formdata)). |
 | | [`fetch()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch) | ❌ Not supported | Outbound `fetch()` planned. |
-| | [`Request`](https://developer.mozilla.org/en-US/docs/Web/API/Request) | ❌ Not supported | Handler `req` is currently a plain object (`method`, `url`, `body`); full `Request` class planned. |
+| | [`Request`](https://developer.mozilla.org/en-US/docs/Web/API/Request) | 🟡 Partial | Handler `req` exposes `method`, `url`, streaming `body`, `bodyUsed`, and body reader methods ([details](#request)). |
 | | [`Headers`](https://developer.mozilla.org/en-US/docs/Web/API/Headers) | ❌ Not supported | Planned. |
 | | [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) / [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File) | ❌ Not supported | Planned. |
 | **Streams & Compression** | [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) / [`WritableStream`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream) / [`TransformStream`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) | 🟡 Partial | Default and BYOB readers, controllers, `tee()`, `pipeTo()`, `pipeThrough()`, `values()`/`[Symbol.asyncIterator]`, `ReadableStream.from()`, `ByteLengthQueuingStrategy`, and `CountQueuingStrategy` ([details](#streams)). |
@@ -90,6 +90,16 @@ Reference: [`ReadableStream` (MDN)](https://developer.mozilla.org/en-US/docs/Web
 - **Not supported:**
   - Tentative `owning` stream types (`MessagePort`, `VideoFrame`), transferable streams (`structuredClone`/`postMessage`), and non-transferable buffer view edge cases (`SharedArrayBuffer`/`WebAssembly.Memory`).
   - Remaining edge cases in advanced re-entrant/backpressure/cancellation WPT suites (tracked as `xfail`/`skip` in `tools/wpt/manifest.json`).
+
+### Request
+
+Reference: [`Request` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Request)
+
+- **Supported:**
+  - Handler `req` properties: `method`, `url`, `body` (`ReadableStream<Uint8Array>` or `null` when empty), and `bodyUsed`.
+  - Body consumption methods: `bytes()`, `arrayBuffer()`, `text()`, and `json()` (single-use; subsequent reads reject with `TypeError`).
+- **Not supported:**
+  - `new Request()` constructor, `headers` (`Headers`), `clone()`, `blob()`, `formData()`, and request metadata properties (`cache`, `credentials`, `integrity`, `mode`, `redirect`, `referrer`, `signal`).
 
 ### Response
 

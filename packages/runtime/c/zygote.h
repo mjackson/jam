@@ -48,7 +48,40 @@ int32_t jam_worker_slot_init(
     JamWorkerRt *rt,
     uint32_t stream_id,
     const uint8_t *method, size_t method_len,
-    const uint8_t *url, size_t url_len
+    const uint8_t *url, size_t url_len,
+    int32_t has_req_body
+);
+int32_t jam_worker_slot_deliver_req_chunk(
+    JamWorkerRt *rt,
+    const uint8_t *data, size_t data_len,
+    int32_t is_eof,
+    uint32_t err_code,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+int32_t jam_worker_slot_resume_aot_req_read(
+    JamWorkerRt *rt,
+    uint64_t frame_ptr,
+    uint64_t resume_fn,
+    uint64_t dst_ptr,
+    uint64_t dst_cap,
+    const uint8_t *data, size_t data_len,
+    int32_t is_eof,
+    uint32_t err_code,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+int64_t jam_worker_slot_copy_aot_write(
+    const JamWorkerRt *rt,
+    uint64_t src_ptr,
+    uint64_t src_len,
+    uint64_t offset,
+    uint8_t *out_buf, size_t out_cap
 );
 int32_t jam_worker_slot_exec_sync(
     JamWorkerRt *rt,

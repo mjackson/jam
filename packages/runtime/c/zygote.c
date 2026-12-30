@@ -1219,7 +1219,8 @@ int32_t jam_worker_slot_init(
     JamWorkerRt *rt,
     uint32_t stream_id,
     const uint8_t *method, size_t method_len,
-    const uint8_t *url, size_t url_len
+    const uint8_t *url, size_t url_len,
+    int32_t has_req_body
 ) {
     if (!rt || !rt->arena || stream_id == 0u) {
         return -1;
@@ -1256,6 +1257,7 @@ int32_t jam_worker_slot_init(
     rt->ctx.interrupt_flag = &g_worker_interrupt_flag;
     rt->ctx.stream_id = stream_id;
     rt->ctx.sched_outbox = rt->sched_outbox;
+    rt->ctx.has_req_body = has_req_body ? 1 : 0;
     rt->req_active = 1;
     return 0;
 }
@@ -1296,8 +1298,13 @@ int32_t jam_worker_slot_exec_sync(
     if (!rt || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) {
         return -1;
     }
-    rt->ctx.body_ptr = (body && body_len > 0) ? body : (const uint8_t *)"";
-    rt->ctx.body_len = (body && body_len > 0) ? body_len : 0u;
+    if (rt->ctx.has_req_body != 0) {
+        rt->ctx.body_ptr = (const uint8_t *)"";
+        rt->ctx.body_len = 0u;
+    } else {
+        rt->ctx.body_ptr = (body && body_len > 0) ? body : (const uint8_t *)"";
+        rt->ctx.body_len = (body && body_len > 0) ? body_len : 0u;
+    }
     if (rt->qjs_ctx) {
         jam_qjs_set_active_req(rt->qjs_ctx, &rt->ctx);
     }
@@ -1322,9 +1329,26 @@ int32_t jam_worker_slot_exec_sync(
         rt->api->throw_timeout(&rt->ctx);
         return 2;
     }
-    if (rt->ctx.async_pending && !rt->ctx.res_ready && !rt->ctx.has_exception) {
+    if (rt->ctx.async_pending && (!rt->ctx.res_ready || rt->ctx.res_is_streaming != 0) && !rt->ctx.has_exception) {
         return 1;
     }
+    return 0;
+}
+
+static int validate_aot_resume_fn(const JamWorkerRt *rt, uint64_t resume_fn) {
+    if (!rt->image_base || resume_fn == 0) {
+        return -2;
+    }
+    uintptr_t base = (uintptr_t)rt->image_base;
+    uintptr_t target = (uintptr_t)resume_fn;
+    if (target < base || target - base >= rt->image_code_size) {
+        return -2;
+    }
+#if defined(__aarch64__)
+    if ((target & 3u) != 0u) {
+        return -2;
+    }
+#endif
     return 0;
 }
 
@@ -1343,20 +1367,11 @@ int32_t jam_worker_slot_resume_aot(
     if (!rt || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) {
         return -1;
     }
-    if (!rt->image_base || resume_fn == 0) {
+    if (validate_aot_resume_fn(rt, resume_fn) != 0) {
         return -2;
     }
-    uintptr_t base = (uintptr_t)rt->image_base;
     uintptr_t target = (uintptr_t)resume_fn;
-    if (target < base || target - base >= rt->image_code_size) {
-        return -2;
-    }
-#if defined(__aarch64__)
-    if ((target & 3u) != 0u) {
-        return -2;
-    }
-#endif
-    if (!rt->arena || rt->ctx.has_exception || rt->ctx.is_timeout || rt->ctx.res_ready) {
+    if (!rt->arena || rt->ctx.has_exception || rt->ctx.is_timeout || (rt->ctx.res_ready && rt->ctx.res_is_streaming == 0)) {
         return -3;
     }
     if (rt->qjs_ctx) {
@@ -1387,13 +1402,111 @@ int32_t jam_worker_slot_resume_aot(
         rt->api->throw_timeout(&rt->ctx);
         return 2;
     }
-    if (rt->ctx.res_ready || rt->ctx.has_exception) {
+    if (rt->ctx.has_exception || (rt->ctx.res_ready && rt->ctx.res_is_streaming == 0)) {
         return 3;
     }
     if (rt->ctx.async_pending) {
         return 1;
     }
     return 0;
+}
+
+int32_t jam_worker_slot_deliver_req_chunk(
+    JamWorkerRt *rt,
+    const uint8_t *data, size_t data_len,
+    int32_t is_eof,
+    uint32_t err_code,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+) {
+    if (!rt || !rt->req_active || !rt->qjs_ctx || !out_cpu_used_ns || out_cpu_cap < 1u) {
+        return -1;
+    }
+    uint32_t eff_cpu = cpu_budget_ms > 0u ? cpu_budget_ms : default_cpu_ms;
+    JamTimerState tstate;
+    if (arm_stream_timers(eff_cpu, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
+        *out_cpu_used_ns = cpu_used_ns;
+        g_worker_interrupt_flag = 0;
+        return 1;
+    }
+    int32_t rc = jam_qjs_deliver_req_chunk(rt->qjs_ctx, &rt->ctx, data, data_len, is_eof, err_code);
+    *out_cpu_used_ns = disarm_stream_timers(eff_cpu, cpu_used_ns, wall_deadline_ns, &tstate);
+    if (rc == 1 || g_worker_interrupt_flag != 0 || rt->ctx.is_timeout) {
+        g_worker_interrupt_flag = 0;
+        return 1;
+    }
+    return rc;
+}
+
+int32_t jam_worker_slot_resume_aot_req_read(
+    JamWorkerRt *rt,
+    uint64_t frame_ptr,
+    uint64_t resume_fn,
+    uint64_t dst_ptr,
+    uint64_t dst_cap,
+    const uint8_t *data, size_t data_len,
+    int32_t is_eof,
+    uint32_t err_code,
+    uint32_t cpu_budget_ms,
+    uint64_t cpu_used_ns,
+    uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+) {
+    if (!rt || !rt->req_active || !rt->arena || !out_cpu_used_ns || out_cpu_cap < 1u) {
+        return -1;
+    }
+    if (validate_aot_resume_fn(rt, resume_fn) != 0) {
+        return -2;
+    }
+    if (rt->ctx.has_exception || rt->ctx.is_timeout || (rt->ctx.res_ready && rt->ctx.res_is_streaming == 0)) {
+        return -3;
+    }
+    if (dst_cap > (uint64_t)SIZE_MAX) {
+        return -2;
+    }
+    if (dst_cap > 0u && (dst_ptr == 0u || !jam_arena_contains(rt->arena, (const void *)(uintptr_t)dst_ptr, (size_t)dst_cap))) {
+        return -2;
+    }
+    size_t take = 0u;
+    if (err_code == 0u && data && data_len > 0u && dst_cap > 0u) {
+        take = data_len < (size_t)dst_cap ? data_len : (size_t)dst_cap;
+        memcpy((uint8_t *)(uintptr_t)dst_ptr, data, take);
+        rt->ctx.req_body_off += (uint64_t)take;
+    }
+    uint32_t tag = (err_code != 0u) ? (JAM_ASYNC_TAG_I32 | JAM_ASYNC_TAG_REJECTED) : JAM_ASYNC_TAG_I32;
+    uint64_t lo = (err_code != 0u) ? (uint64_t)err_code : (uint64_t)take;
+    uint64_t hi = (uint64_t)(is_eof != 0 ? 1u : 0u);
+    return jam_worker_slot_resume_aot(
+        rt, frame_ptr, resume_fn, tag, lo, hi,
+        cpu_budget_ms, cpu_used_ns, wall_deadline_ns,
+        out_cpu_used_ns, out_cpu_cap
+    );
+}
+
+int64_t jam_worker_slot_copy_aot_write(
+    const JamWorkerRt *rt,
+    uint64_t src_ptr,
+    uint64_t src_len,
+    uint64_t offset,
+    uint8_t *out_buf, size_t out_cap
+) {
+    if (!rt || !rt->req_active || !rt->arena || !out_buf) {
+        return -1;
+    }
+    if (src_len == 0u || offset >= src_len || out_cap == 0u) {
+        return 0;
+    }
+    if (src_ptr == 0u || src_len > (uint64_t)SIZE_MAX
+        || !jam_arena_contains(rt->arena, (const void *)(uintptr_t)src_ptr, (size_t)src_len)) {
+        return -2;
+    }
+    uint64_t rem = src_len - offset;
+    size_t take = rem < (uint64_t)out_cap ? (size_t)rem : out_cap;
+    memcpy(out_buf, (const uint8_t *)(uintptr_t)src_ptr + offset, take);
+    return (int64_t)take;
 }
 
 void jam_worker_slot_force_timeout(JamWorkerRt *rt, uint32_t stream_id) {
@@ -1448,7 +1561,8 @@ int32_t jam_worker_slot_prepare_response(
         }
     }
     int is_stream = (!poisoned && !rt->ctx.is_timeout && !rt->ctx.has_exception
-        && rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0);
+        && (rt->ctx.res_is_streaming != 0
+            || (rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0)));
     uint64_t eff_body_len = 0ull;
     if (is_stream) {
         *out_poisoned = 0;
@@ -1612,7 +1726,7 @@ int32_t jam_worker_shm_exec_fast(
     const uint8_t *method = s->req_buf;
     const uint8_t *target = s->req_buf + method_len;
     const uint8_t *req_body = s->req_buf + method_len + target_len;
-    if (jam_worker_slot_init(rt, stream_id, method, (size_t)method_len, target, (size_t)target_len) != 0) {
+    if (jam_worker_slot_init(rt, stream_id, method, (size_t)method_len, target, (size_t)target_len, 0) != 0) {
         __atomic_store_n(&s->state, JAM_SHM_STATE_CLOSED, __ATOMIC_RELEASE);
         shm_wake_host(s, done_efd);
         return -1;
@@ -1628,7 +1742,8 @@ int32_t jam_worker_shm_exec_fast(
         && (rt->ctx.res_body_len <= (size_t)rt->max_response_bytes)
         && ((size_t)rt->ctx.res_ct_len + rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP));
     int is_streaming = (!rt->ctx.is_timeout && !rt->ctx.has_exception
-        && rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0);
+        && (rt->ctx.res_is_streaming != 0
+            || (rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0)));
     if (exec_rc != 1 && !has_sched && !has_logs && !too_large && !is_streaming) {
         uint16_t status = 200u;
         uint8_t ct_tmp[512];

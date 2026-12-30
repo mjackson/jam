@@ -16,7 +16,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
    QuickJS-NG C bindings (`JSCFunctionListEntry` tables in `.rodata` under
    `packages/runtime/c/`)—no fine-grained FFI wrapper layers or duplicate binary
    wire bridges.
-2. **Opaque handles:** When Milestones 2–5 introduce native per-request and
+2. **Opaque handles:** When Milestones 1–4 introduce native per-request and
    per-worker resources (streams,
    `Headers`/`Request`/`Response`, outbound `fetch`, VFS file handles,
    `node:sqlite` databases/statements, `node:crypto`/`node:fs`/`node:zlib`
@@ -40,39 +40,7 @@ Blood-first AOT LLVM compilation with a QuickJS-NG fallback. See
 
 ---
 
-## Milestone 1 — WHATWG Streams, Encoding Streams & Zero-Copy Streaming HTTP/1.1
-
-- [x] **Host-side zero-copy span HTTP/1.1 & streaming chunked substrate (`packages/runtime/src/host/`):**
-  - Implement [DESIGN.md §9.6 Phase 2](DESIGN.md#96-phased-implementation-plan):
-    zero-copy byte spans (`HttpHeadSpans` / `HttpRequestSpans`) with Blood SIMD
-    (`u8x16`) header scanning, incremental `Transfer-Encoding: chunked` request
-    decoding, host-side chunked response streaming coupled to IPC
-    `WINDOW_UPDATE` backpressure, and formally verified `HttpConnSm`,
-    `HttpChunkDecoder`, and host streaming response fault/credit models.
-- [x] Standalone native Blood zero-copy byte-stream ring buffer & backpressure
-  queue (`packages/web/src/web_stream_buf.blood`, backed by `WebHandleTable` and
-  formally verified against the real ring store via `pkg/verify`).
-- [x] Worker-side `ByteStreamStore` integration for streaming responses in
-  `worker_loop.blood` with QuickJS `__jamStreamPull` bridge, credit-window
-  `WINDOW_UPDATE` backpressure, and formal `WorkerStreamSm` conformance.
-- [ ] Full-duplex streaming request bodies over IPC `WINDOW_UPDATE` (replacing
-  worker-side request body buffering) and AOT streaming ABI.
-- [x] WHATWG `ReadableStream`, `WritableStream`, `TransformStream`,
-  `ByteLengthQueuingStrategy`, `CountQueuingStrategy` (custom user callbacks,
-  `pipeTo`/`pipeThrough`, `tee()`, `Symbol.asyncIterator`, `ReadableStream.from()`,
-  BYOB readers), `TextEncoderStream`, `TextDecoderStream`, and
-  `new Response(readableStream)` streaming integration (`packages/web/src/web_streams.blood`,
-  `packages/web/src/web_encoding.blood`, `packages/runtime/c/web_streams_qjs.c`,
-  `packages/runtime/c/web_encoding_qjs.c`).
-
-**Acceptance:** Passes zero-copy HTTP/1.1 chunked streaming tests, WPT
-`encoding/idlharness.any.js` (57/57), `encoding/streams/` (9/11 passing, 1
-legacy `iso-8859-2` xfail, 1 legacy non-UTF skip), `streams/` (45/74 passing, 25 xfail, 4 skip [unsupported/tentative], 0 pending), concurrent streaming SSE across worker pool slots,
-and full-duplex request-body / AOT streaming ABI tests.
-
----
-
-## Milestone 2 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
+## Milestone 1 — Fetch (`Headers`, `Request`, `Response`, `Blob`/`FormData`, `fetch()`), `env` & Lifecycle
 
 - [ ] Spec-compliant native Blood `Headers`, `Request`, `Response`,
   `Blob`/`File`, and full `FormData` (replacing the minimal `FormData` and
@@ -102,7 +70,7 @@ streaming `fetch()` enforces backpressure and survives beyond CPU-time budgets,
 
 ---
 
-## Milestone 3 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
+## Milestone 2 — Worker VFS, `node:sqlite`, WebSockets & Edge Hardening
 
 - [ ] **Per-worker Virtual File System (VFS) & `node:sqlite` (`packages/runtime/src/host/`, `packages/runtime/src/ipc/`, `packages/runtime/c/`):**
   - Implement a per-worker Virtual File System (VFS) with an in-worker in-memory
@@ -154,13 +122,13 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 
 ---
 
-## Milestone 4 — Core Node.js Compatibility (`node:async_hooks`, `node:crypto`, `node:stream`, VFS `node:fs`, `node:zlib` & Core Built-ins)
+## Milestone 3 — Core Node.js Compatibility (`node:async_hooks`, `node:crypto`, `node:stream`, VFS `node:fs`, `node:zlib` & Core Built-ins)
 
 - [ ] **`node:async_hooks` (`packages/runtime/src/ipc/worker_scheduler.blood`, `packages/web/`, `packages/runtime/c/`):**
   - Implement `AsyncLocalStorage` and `AsyncResource` with per-worker async
     context propagation wired into `WorkerScheduler`, Promises/microtasks,
     timers, WHATWG Streams, and IPC `fetch()`/VFS continuations—establishing
-    the context-slot ABI before Milestone 7's AOT `async`/`await` lowering.
+    the context-slot ABI before Milestone 6's AOT `async`/`await` lowering.
 - [ ] **`node:crypto` (`packages/web/`, `packages/runtime/c/crypto_shim.{h,c}`):**
   - Reuse the existing OpenSSL 3 `libcrypto` linkage (zero new C library
     dependencies) and `WebHandleTable` handles to expose `createHash`,
@@ -172,7 +140,7 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
 - [ ] **`node:stream` & `node:string_decoder` (`packages/web/`, `packages/runtime/c/`):**
   - Implement `node:stream` (`Readable`, `Writable`, `Duplex`, `Transform`,
     `PassThrough`, `pipeline`, `finished`, `addAbortSignal`),
-    `node:stream/promises`, and `node:stream/web` (re-exporting Milestone 1's
+    `node:stream/promises`, and `node:stream/web` (re-exporting the shipped
     native Blood WHATWG Streams with `toWeb()`/`fromWeb()` interop), plus
     `node:string_decoder` (`StringDecoder`) backed by `TextDecoder`.
 - [ ] **VFS-scoped `node:fs` & `node:fs/promises` (`packages/runtime/src/ipc/`, `packages/web/`):**
@@ -181,18 +149,18 @@ crash-recovery test holds `< 5 ms` cold revival; fuzzers run clean under
     `readdir`/`readdirSync`, `mkdir`/`mkdirSync`, `rm`/`unlink`/`rename`,
     `existsSync`, `open`/`FileHandle` via `WebHandleTable`, and
     `createReadStream`/`createWriteStream`) routed exclusively through
-    Milestone 3's per-worker VFS (`:memory:` and `fs_mounts` over `VFS_*` IPC)
+    Milestone 2's per-worker VFS (`:memory:` and `fs_mounts` over `VFS_*` IPC)
     with zero direct worker OS syscalls.
 - [ ] **`node:zlib` (`packages/web/`, `packages/runtime/c/compress_shim.{h,c}`, `packages/runtime/package.blood`, `scripts/check_c.py`):**
   - Add the thin stateless allowlisted `packages/runtime/c/compress_shim.{h,c}`
     wrapping streaming `zlib`/`libbrotli`/`libzstd` compression and
     decompression with bounded buffers and `WebHandleTable` handles (later reused
-    by Milestone 8 for host HTTP response compression), exposing sync, callback,
+    by Milestone 7 for host HTTP response compression), exposing sync, callback,
     and stream APIs (`gzip`/`gunzip`, `deflate`/`inflate`,
     `deflateRaw`/`inflateRaw`, `brotliCompress`/`brotliDecompress`,
     `zstdCompress`/`zstdDecompress`).
 - [ ] **Core utility built-ins & `Buffer` completion (`packages/web/`, `packages/runtime/c/`):**
-  - Ship `node:path` (`posix`/`win32`), `node:process` (expanding Milestone 2's
+  - Ship `node:path` (`posix`/`win32`), `node:process` (expanding Milestone 1's
     `process.env` with `process.nextTick`, `process.hrtime.bigint()`,
     `process.uptime()`, `process.versions`, `process.platform`/`arch`,
     `process.cwd()` rooted at VFS `/`, and `process.stdout`/`stderr` bridged to
@@ -219,7 +187,7 @@ suites run clean under `--asan`/`--ubsan`.
 
 ---
 
-## Milestone 5 — Internationalization (`Intl` / ECMA-402) & `Temporal`
+## Milestone 4 — Internationalization (`Intl` / ECMA-402) & `Temporal`
 
 - [ ] **Shared read-only CLDR & IANA `tzdata` layer (`packages/web/`, `packages/runtime/c/`):**
   - Pre-load immutable CLDR locale data and IANA time zone (`tzdata`) +
@@ -260,7 +228,7 @@ negligible per-worker private RSS across forks.
 
 ---
 
-## Milestone 6 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
+## Milestone 5 — Live Linux Kernel Isolation, Build Sandbox & Production Soak
 
 - [ ] **Complete Linux zero-FS lockdown & live kernel adversarial tests
   (`packages/runtime/c/sandbox_linux.c`):**
@@ -293,7 +261,7 @@ exceeds 3,000 workers/GiB; 24-hour soak holds flat RSS with zero leaks.
 
 ---
 
-## Milestone 7 — AOT LLVM Compiler Depth & Typed Specialization
+## Milestone 6 — AOT LLVM Compiler Depth & Typed Specialization
 
 - [ ] **Per-function hybrid AOT (`packages/compiler/`):**
   - Demote individual unsupported functions to QuickJS-NG instead of bailing out
@@ -307,7 +275,7 @@ exceeds 3,000 workers/GiB; 24-hour soak holds flat RSS with zero leaks.
   - Lower fixed-layout classes/objects, `Array<T>`/`Uint8Array`,
     `for`/`for..of`, template strings, captured closures, `try/catch/finally`,
     `switch`, and `async`/`await` over host IPC `fetch()` / VFS / async runtime
-    promises while preserving Milestone 4's `AsyncLocalStorage` context across
+    promises while preserving Milestone 3's `AsyncLocalStorage` context across
     AOT `async`/`await` suspensions.
 - [ ] **Direct native Web API fast paths in LLVM IR:**
   - Emit direct `@c_fn` / `JamHostApi` calls into `packages/web` (`URL`,
@@ -321,10 +289,10 @@ over hybrid QuickJS-NG execution on typed hot paths.
 
 ---
 
-## Milestone 8 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
+## Milestone 7 — Native Edge Host: Automatic TLS, Static Assets, Compression & Declarative Rules
 
 - [ ] **Caddy-style inbound TLS termination & automatic HTTPS (`packages/runtime/src/host/`, `packages/runtime/c/tls_shim.{h,c}`, `packages/runtime/c/crypto_shim.{h,c}`, `packages/runtime/src/config/`):**
-  - Reuse Milestone 2's stateless non-blocking `tls_shim.{h,c}` (`libssl`) on the
+  - Reuse Milestone 1's stateless non-blocking `tls_shim.{h,c}` (`libssl`) on the
     unified `kqueue`/`epoll` loop for inbound HTTPS/WSS termination (TLS 1.2
     minimum, TLS 1.3 preferred, SNI dispatch, ALPN `http/1.1` and
     `acme-tls/1`).
@@ -365,7 +333,7 @@ over hybrid QuickJS-NG execution on typed hot paths.
   - Pure-Blood RFC 9110 `Accept-Encoding` negotiation (`zstd > br > gzip`,
     q-values, `Vary: Accept-Encoding`) and zero-CPU serving of pre-compressed
     `.zst`/`.br`/`.gz` static files (disk and embedded `.jam` assets).
-  - Reuse Milestone 4's stateless allowlisted
+  - Reuse Milestone 3's stateless allowlisted
     `packages/runtime/c/compress_shim.{h,c}` (`libzstd`/`libbrotli`/`zlib`) on
     the host loop with bounded output buffers composed with `shared_cork` and
     chunked HTTP/1.1 streaming, automatically skipping tiny bodies (below

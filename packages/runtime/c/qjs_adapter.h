@@ -74,6 +74,14 @@ int32_t jam_qjs_step_res_stream(
     uint32_t *out_flags
 );
 void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id);
+int32_t jam_qjs_deliver_req_chunk(
+    JamQjsContext *ctx,
+    JamRequestCtx *req,
+    const uint8_t *data,
+    size_t len,
+    int32_t is_eof,
+    uint32_t err_code
+);
 
 int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename);
 int32_t jam_qjs_compile_bytecode(

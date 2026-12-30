@@ -216,6 +216,7 @@ typedef struct JamWebCtx {
     JSValue node_test_state;
     JSValue async_iter_proto;
     JSValue rs_async_iter_proto;
+    JSValue req_proto;
     JSValue blqs_size_fn;
     JSValue cqs_size_fn;
     JSValue rs_values_fn;

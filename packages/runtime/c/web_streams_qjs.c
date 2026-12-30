@@ -5338,6 +5338,374 @@ void jam_web_rs_bridge_release(JSContext *ctx, JSValueConst rs_val) {
     JS_FreeValue(ctx, reader);
 }
 
+/* Host-backed ReadableStream & minimal request body helpers (`qjs_adapter.c`). */
+
+JSValue jam_web_rs_create_host_source(
+    JSContext *ctx, JSValueConst pull_fn, JSValueConst cancel_fn, double hwm
+) {
+    JSValue rs_proto = jam_web_get_cached_proto(ctx, GID_READABLE_STREAM);
+    if (JS_IsException(rs_proto)) return JS_EXCEPTION;
+    JSValue rs = rs_create_internal(
+        ctx, rs_proto, JS_UNDEFINED, JS_UNDEFINED, pull_fn, cancel_fn,
+        hwm, JS_UNDEFINED, false, false, 0u
+    );
+    JS_FreeValue(ctx, rs_proto);
+    return rs;
+}
+
+JSValue jam_web_rs_create_from_bytes(
+    JSContext *ctx, const uint8_t *data, size_t len
+) {
+    JSValue rs = jam_web_rs_create_host_source(ctx, JS_UNDEFINED, JS_UNDEFINED, 1.0);
+    if (JS_IsException(rs)) return JS_EXCEPTION;
+    JsReadableStream *r = unwrap_rs(ctx, rs);
+    if (r) {
+        if (len > 0u && data != NULL) {
+            if (jam_web_rs_ctrl_enqueue_bytes(ctx, r->controller, data, len) != 0) {
+                JS_FreeValue(ctx, rs);
+                return JS_EXCEPTION;
+            }
+        }
+        rs_def_ctrl_close_internal(ctx, r->controller);
+    }
+    return rs;
+}
+
+int jam_web_rs_is_disturbed(JSContext *ctx, JSValueConst rs_val) {
+    JsReadableStream *rs = unwrap_rs(ctx, rs_val);
+    if (!rs) return 0;
+    return ((rs->sm_bits >> 4) & 1u) != 0u ? 1 : 0;
+}
+
+JSValue jam_web_rs_get_controller(JSContext *ctx, JSValueConst rs_val) {
+    JsReadableStream *rs = unwrap_rs(ctx, rs_val);
+    if (!rs) return JS_UNDEFINED;
+    return JS_DupValue(ctx, rs->controller);
+}
+
+int jam_web_rs_ctrl_enqueue_bytes(
+    JSContext *ctx, JSValueConst ctrl_obj, const uint8_t *data, size_t len
+) {
+    if (len == 0u) return 0;
+    if (!data) return -1;
+    JSValue u8 = JS_NewUint8ArrayCopy(ctx, data, len);
+    if (JS_IsException(u8)) return -1;
+    bool ok = rs_def_ctrl_enqueue_internal(ctx, ctrl_obj, u8);
+    JS_FreeValue(ctx, u8);
+    return ok ? 0 : -1;
+}
+
+void jam_web_rs_ctrl_close(JSContext *ctx, JSValueConst ctrl_obj) {
+    rs_def_ctrl_close_internal(ctx, ctrl_obj);
+}
+
+void jam_web_rs_ctrl_error(JSContext *ctx, JSValueConst ctrl_obj, const char *msg) {
+    JSValue err = make_type_error(ctx, msg ? msg : "Request body stream error");
+    if (JS_IsException(err)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        err = JS_UNDEFINED;
+    }
+    rs_def_ctrl_error_internal(ctx, ctrl_obj, err);
+    JS_FreeValue(ctx, err);
+}
+
+/* Request prototype (`bodyUsed`, `bytes()`, `arrayBuffer()`, `text()`, `json()`). */
+enum {
+    REQ_BODY_BYTES = 0,
+    REQ_BODY_ARRAY_BUFFER = 1,
+    REQ_BODY_TEXT = 2,
+    REQ_BODY_JSON = 3,
+};
+
+static JSValue req_finalize_bytes(JSContext *ctx, const uint8_t *buf, size_t len, int kind) {
+    if (kind == REQ_BODY_BYTES) {
+        return JS_NewUint8ArrayCopy(ctx, buf ? buf : (const uint8_t *)"", len);
+    }
+    if (kind == REQ_BODY_ARRAY_BUFFER) {
+        return JS_NewArrayBufferCopy(ctx, buf ? buf : (const uint8_t *)"", len);
+    }
+    if (kind == REQ_BODY_TEXT) {
+        return JS_NewStringLen(ctx, buf ? (const char *)buf : "", len);
+    }
+    /* REQ_BODY_JSON: JS_ParseJSON requires NUL-terminated buffer. */
+    if (len == SIZE_MAX) return JS_ThrowRangeError(ctx, "Request body exceeds maximum size");
+    char *z = (char *)js_malloc(ctx, len + 1u);
+    if (!z) return JS_ThrowOutOfMemory(ctx);
+    if (len > 0u && buf != NULL) memcpy(z, buf, len);
+    z[len] = '\0';
+    JSValue v = JS_ParseJSON(ctx, z, len, "<request>");
+    js_free(ctx, z);
+    return v;
+}
+
+static JSValue req_concat_chunks(JSContext *ctx, JSValueConst chunks_arr, int kind) {
+    int64_t count = 0;
+    if (JS_GetLength(ctx, chunks_arr, &count) < 0) return JS_EXCEPTION;
+    if (count > (int64_t)UINT32_MAX) return JS_ThrowRangeError(ctx, "Request body chunk limit exceeded");
+    uint8_t *buf = NULL;
+    size_t len = 0u, cap = 0u;
+    for (int64_t i = 0; i < count; i++) {
+        JSValue item = JS_GetPropertyUint32(ctx, chunks_arr, (uint32_t)i);
+        if (JS_IsException(item)) { js_free(ctx, buf); return JS_EXCEPTION; }
+        const uint8_t *src = NULL;
+        size_t slen = 0u;
+        const char *cstr = NULL;
+        if (JS_IsString(item)) {
+            cstr = JS_ToCStringLen(ctx, &slen, item);
+            if (!cstr) { JS_FreeValue(ctx, item); js_free(ctx, buf); return JS_EXCEPTION; }
+            src = (const uint8_t *)cstr;
+        } else {
+            uint8_t *bp = NULL;
+            if (jam_web_extract_buf(ctx, item, 0, &bp, &slen) != 0) {
+                JS_FreeValue(ctx, item);
+                js_free(ctx, buf);
+                if (!JS_HasException(ctx)) {
+                    return JS_ThrowTypeError(ctx, "Request body chunk must be a BufferSource or string");
+                }
+                return JS_EXCEPTION;
+            }
+            src = bp;
+        }
+        if (slen > 0u) {
+            if (slen > SIZE_MAX - len) {
+                if (cstr) JS_FreeCString(ctx, cstr);
+                JS_FreeValue(ctx, item);
+                js_free(ctx, buf);
+                return JS_ThrowRangeError(ctx, "Request body exceeds maximum size");
+            }
+            size_t need = len + slen;
+            if (need > cap) {
+                size_t ncap = cap == 0u ? (need > 256u ? need : 256u) : cap;
+                while (ncap < need) {
+                    ncap = ncap > SIZE_MAX / 2u ? need : ncap * 2u;
+                }
+                uint8_t *nb = (uint8_t *)js_realloc(ctx, buf, ncap);
+                if (!nb) {
+                    if (cstr) JS_FreeCString(ctx, cstr);
+                    JS_FreeValue(ctx, item);
+                    js_free(ctx, buf);
+                    return JS_ThrowOutOfMemory(ctx);
+                }
+                buf = nb;
+                cap = ncap;
+            }
+            memcpy(buf + len, src, slen);
+            len = need;
+        }
+        if (cstr) JS_FreeCString(ctx, cstr);
+        JS_FreeValue(ctx, item);
+    }
+    JSValue out = req_finalize_bytes(ctx, buf, len, kind);
+    js_free(ctx, buf);
+    return out;
+}
+
+static JSValue req_read_step(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+);
+
+static JSValue req_read_err(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+) {
+    (void)this_val; (void)magic;
+    rs_def_reader_release_internal(ctx, func_data[0]);
+    JSValueConst err = argc >= 1 ? argv[0] : JS_UNDEFINED;
+    prom_call_settle(ctx, func_data[3], err);
+    return JS_UNDEFINED;
+}
+
+static JSValue req_read_step(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValue *func_data
+) {
+    (void)this_val; (void)magic;
+    JSValueConst reader = func_data[0];
+    JSValueConst chunks = func_data[1];
+    JSValueConst res_fn = func_data[2];
+    JSValueConst rej_fn = func_data[3];
+    JSValueConst kind_v = func_data[4];
+    int32_t kind = REQ_BODY_TEXT;
+    (void)JS_ToInt32(ctx, &kind, kind_v);
+
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        bool done = false;
+        if (!get_prop_bool(ctx, argv[0], "done", &done)) {
+            JSValue exc = JS_GetException(ctx);
+            rs_def_reader_release_internal(ctx, reader);
+            prom_call_settle(ctx, rej_fn, exc);
+            JS_FreeValue(ctx, exc);
+            return JS_UNDEFINED;
+        }
+        if (done) {
+            rs_def_reader_release_internal(ctx, reader);
+            JSValue val = req_concat_chunks(ctx, chunks, kind);
+            if (JS_IsException(val)) {
+                JSValue exc = JS_GetException(ctx);
+                prom_call_settle(ctx, rej_fn, exc);
+                JS_FreeValue(ctx, exc);
+            } else {
+                prom_call_settle(ctx, res_fn, val);
+                JS_FreeValue(ctx, val);
+            }
+            return JS_UNDEFINED;
+        }
+        JSValue chunk = JS_GetPropertyStr(ctx, argv[0], "value");
+        if (JS_IsException(chunk)) {
+            JSValue exc = JS_GetException(ctx);
+            rs_def_reader_release_internal(ctx, reader);
+            prom_call_settle(ctx, rej_fn, exc);
+            JS_FreeValue(ctx, exc);
+            return JS_UNDEFINED;
+        }
+        if (!JS_IsUndefined(chunk) && !JS_IsNull(chunk)) {
+            int64_t idx = 0;
+            if (JS_GetLength(ctx, chunks, &idx) < 0 || idx > (int64_t)UINT32_MAX) {
+                JSValue exc = JS_HasException(ctx) ? JS_GetException(ctx) : make_type_error(ctx, "Request body chunk limit exceeded");
+                JS_FreeValue(ctx, chunk);
+                rs_def_reader_release_internal(ctx, reader);
+                prom_call_settle(ctx, rej_fn, exc);
+                JS_FreeValue(ctx, exc);
+                return JS_UNDEFINED;
+            }
+            /* JS_DefinePropertyValueUint32 takes ownership of `chunk` on both success and failure. */
+            if (JS_DefinePropertyValueUint32(ctx, chunks, (uint32_t)idx, chunk, JS_PROP_C_W_E) < 0) {
+                JSValue exc = JS_GetException(ctx);
+                rs_def_reader_release_internal(ctx, reader);
+                prom_call_settle(ctx, rej_fn, exc);
+                JS_FreeValue(ctx, exc);
+                return JS_UNDEFINED;
+            }
+        } else {
+            JS_FreeValue(ctx, chunk);
+        }
+    }
+
+    JSValue p = rs_def_reader_read(ctx, reader);
+    if (JS_IsException(p)) {
+        JSValue exc = JS_GetException(ctx);
+        rs_def_reader_release_internal(ctx, reader);
+        prom_call_settle(ctx, rej_fn, exc);
+        JS_FreeValue(ctx, exc);
+        return JS_UNDEFINED;
+    }
+    JSValue data[5] = { reader, chunks, res_fn, rej_fn, kind_v };
+    JSValue ch = chain_promise_then(ctx, p, req_read_step, 1, req_read_err, 1, 5, data);
+    JS_FreeValue(ctx, p);
+    if (JS_IsException(ch)) {
+        JSValue exc = JS_GetException(ctx);
+        rs_def_reader_release_internal(ctx, reader);
+        prom_call_settle(ctx, rej_fn, exc);
+        JS_FreeValue(ctx, exc);
+    } else {
+        stream_promise_mark_handled(ctx, ch);
+        JS_FreeValue(ctx, ch);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue req_consume_body(JSContext *ctx, JSValueConst this_val, int kind) {
+    JSValue body = JS_GetPropertyStr(ctx, this_val, "body");
+    if (JS_IsException(body)) {
+        JSValue exc = JS_GetException(ctx);
+        JSValue rej = stream_promise_rejected(ctx, exc);
+        JS_FreeValue(ctx, exc);
+        return rej;
+    }
+    if (JS_IsNull(body) || JS_IsUndefined(body)) {
+        JS_FreeValue(ctx, body);
+        JSValue empty = req_finalize_bytes(ctx, NULL, 0u, kind);
+        if (JS_IsException(empty)) {
+            JSValue exc = JS_GetException(ctx);
+            JSValue rej = stream_promise_rejected(ctx, exc);
+            JS_FreeValue(ctx, exc);
+            return rej;
+        }
+        JSValue p = stream_promise_resolved(ctx, empty);
+        JS_FreeValue(ctx, empty);
+        return p;
+    }
+    if (!unwrap_rs(ctx, body)) {
+        JS_FreeValue(ctx, body);
+        return reject_type_err(ctx, "Request body is not a ReadableStream");
+    }
+    if (jam_web_rs_is_disturbed(ctx, body)) {
+        JS_FreeValue(ctx, body);
+        return reject_type_err(ctx, "Body is unusable: Body has already been read");
+    }
+    JSValue reader = rs_def_reader_new(ctx, body);
+    JS_FreeValue(ctx, body);
+    if (JS_IsException(reader)) {
+        JSValue exc = JS_GetException(ctx);
+        JSValue rej = stream_promise_rejected(ctx, exc);
+        JS_FreeValue(ctx, exc);
+        return rej;
+    }
+    JSValue chunks = JS_NewArray(ctx);
+    PromCap cap;
+    if (JS_IsException(chunks) || !prom_cap_new(ctx, &cap)) {
+        JS_FreeValue(ctx, chunks);
+        rs_def_reader_release_internal(ctx, reader);
+        JS_FreeValue(ctx, reader);
+        return JS_EXCEPTION;
+    }
+    JSValue kind_v = JS_NewInt32(ctx, kind);
+    JSValue data[5] = { reader, chunks, cap.resolve, cap.reject, kind_v };
+    (void)req_read_step(ctx, JS_UNDEFINED, 0, NULL, 0, data);
+    JSValue ret = JS_DupValue(ctx, cap.promise);
+    JS_FreeValue(ctx, kind_v);
+    JS_FreeValue(ctx, chunks);
+    JS_FreeValue(ctx, reader);
+    prom_cap_free(ctx, &cap);
+    return ret;
+}
+
+static JSValue req_get_body_used(JSContext *ctx, JSValueConst this_val) {
+    JSValue body = JS_GetPropertyStr(ctx, this_val, "body");
+    if (JS_IsException(body)) return JS_EXCEPTION;
+    int used = jam_web_rs_is_disturbed(ctx, body);
+    JS_FreeValue(ctx, body);
+    return JS_NewBool(ctx, used);
+}
+static JSValue req_bytes_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)argc; (void)argv;
+    return req_consume_body(ctx, this_val, REQ_BODY_BYTES);
+}
+static JSValue req_array_buffer_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)argc; (void)argv;
+    return req_consume_body(ctx, this_val, REQ_BODY_ARRAY_BUFFER);
+}
+static JSValue req_text_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)argc; (void)argv;
+    return req_consume_body(ctx, this_val, REQ_BODY_TEXT);
+}
+static JSValue req_json_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)argc; (void)argv;
+    return req_consume_body(ctx, this_val, REQ_BODY_JSON);
+}
+
+JSValue jam_web_get_req_proto(JSContext *ctx) {
+    JamWebCtx *wc = jam_web_get_ctx(ctx);
+    if (!wc) return JS_ThrowInternalError(ctx, "web context missing");
+    if (JS_IsObject(wc->req_proto)) return JS_DupValue(ctx, wc->req_proto);
+    static const JSCFunctionListEntry kProto[] = {
+        JS_CGETSET_DEF2("bodyUsed", req_get_body_used, NULL, JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE),
+        JS_CFUNC_DEF2("bytes", 0, req_bytes_fn, JS_PROP_C_W_E),
+        JS_CFUNC_DEF2("arrayBuffer", 0, req_array_buffer_fn, JS_PROP_C_W_E),
+        JS_CFUNC_DEF2("text", 0, req_text_fn, JS_PROP_C_W_E),
+        JS_CFUNC_DEF2("json", 0, req_json_fn, JS_PROP_C_W_E),
+    };
+    JSValue proto = JS_NewObject(ctx);
+    if (JS_IsException(proto)) return JS_EXCEPTION;
+    if (JS_SetPropertyFunctionList(ctx, proto, kProto, sizeof(kProto) / sizeof(kProto[0])) < 0) {
+        JS_FreeValue(ctx, proto);
+        return JS_EXCEPTION;
+    }
+    wc->req_proto = JS_DupValue(ctx, proto);
+    return proto;
+}
+
 /* ============================================================================
  * 6. Constructor Builders
  * ============================================================================ */

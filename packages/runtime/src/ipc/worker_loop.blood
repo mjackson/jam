@@ -27,7 +27,6 @@ priv const JAM_STREAM_FLAG_POISONED: u32 = 16u32
 @derive(Copy, Eq, Hash, Show)
 priv enum WorkerStreamPhase {
     Unused,
-    RecvBody,
     Ready,
     Suspended,
     SendingBody,
@@ -64,6 +63,7 @@ priv enum BodySendOutcome {
 @derive(Copy, Eq, Hash, Show)
 priv struct WorkerStreamSm {
     pub phase: WorkerStreamPhase
+    pub req_body_open: bool
     pub stream_id: u32
     pub req_body_len: u64
     pub recv_window: i64
@@ -77,6 +77,7 @@ priv struct WorkerStreamSm {
 priv fn worker_sm_new_unused() -> WorkerStreamSm {
     WorkerStreamSm {
         phase: .Unused,
+        req_body_open: false,
         stream_id: 0,
         req_body_len: 0,
         recv_window: 0,
@@ -90,7 +91,7 @@ priv fn worker_sm_new_unused() -> WorkerStreamSm {
 
 priv fn worker_sm_invariants_hold(s: WorkerStreamSm) -> bool {
     if s.phase == .Unused {
-        return s.stream_id == 0 && s.res_send_off == 0
+        return s.stream_id == 0 && s.res_send_off == 0 && !s.req_body_open
     }
     if s.stream_id == 0 { return false }
     if s.recv_window < 0 || s.recv_consumed < 0 { return false }
@@ -108,7 +109,8 @@ priv fn worker_sm_open(
     no_body: bool,
     default_window: u32,
 ) requires s.phase == .Unused && stream_id > 0 && default_window > 0 && default_window <= IPC_MAX_BODY_BYTES {
-    s.phase = if no_body { .Ready } else { .RecvBody }
+    s.phase = .Ready
+    s.req_body_open = !no_body
     s.stream_id = stream_id
     s.req_body_len = 0
     s.recv_window = default_window.to_i64()
@@ -123,7 +125,7 @@ priv fn worker_sm_on_req_body(
     chunk_len: u64,
     default_window: u32,
 ) -> BodyRecvOutcome requires default_window > 0 {
-    if s.phase != .RecvBody {
+    if s.phase == .Unused || !s.req_body_open {
         return .Ignored
     }
     if chunk_len == 0 {
@@ -136,20 +138,32 @@ priv fn worker_sm_on_req_body(
     }
     s.req_body_len += chunk_len
     s.recv_window -= chunk_len.to_i64()
-    s.recv_consumed += chunk_len.to_i64()
+    // Credit is returned only when the consumer drains bytes via `worker_sm_on_req_consumed`.
+    .Accepted { window_credit: 0 }
+}
+
+priv fn worker_sm_on_req_consumed(
+    mut s: WorkerStreamSm,
+    bytes: u64,
+    default_window: u32,
+) -> u32 requires default_window > 0 {
+    if s.phase == .Unused || bytes == 0 {
+        return 0
+    }
+    s.recv_consumed += bytes.to_i64()
     let half_win = if (default_window / 2) > 0 { (default_window / 2).to_i64() } else { 1i64 }
     if s.recv_consumed >= half_win {
         let credit = s.recv_consumed.to_u32()
         s.recv_window += credit.to_i64()
         s.recv_consumed = 0
-        return .Accepted { window_credit: credit }
+        return credit
     }
-    .Accepted { window_credit: 0 }
+    0
 }
 
 priv fn worker_sm_on_stream_end(mut s: WorkerStreamSm) -> bool {
-    if s.phase == .RecvBody {
-        s.phase = .Ready
+    if s.phase != .Unused && s.req_body_open {
+        s.req_body_open = false
         return true
     }
     false
@@ -283,6 +297,7 @@ priv fn worker_sm_next_body_chunk(
 
 priv fn worker_sm_reset(mut s: WorkerStreamSm) {
     s.phase = .Unused
+    s.req_body_open = false
     s.stream_id = 0
     s.req_body_len = 0
     s.recv_window = 0
@@ -294,9 +309,34 @@ priv fn worker_sm_reset(mut s: WorkerStreamSm) {
 
 // ---- Worker Stream Runtime Slot (uses shared `IpcByteQueue` from `ipc_queue.blood`) ----
 
+@derive(Copy)
+priv struct AotReqReadWaiter {
+    frame_ptr: u64
+    resume_fn: u64
+    dst_ptr: u64
+    dst_cap: u64
+}
+
+@derive(Copy)
+priv struct AotResWriteWaiter {
+    frame_ptr: u64
+    resume_fn: u64
+    src_ptr: u64
+    src_len: u64
+    src_off: u64
+}
+
+priv const WORKER_MAX_AOT_WRITES: u64 = 256u64
+
 priv struct WorkerSlot {
     sm: WorkerStreamSm
-    req_body: Vec<u8>
+    req_stream_handle: u32 = 0
+    req_pull_pending: bool = false
+    req_body_cancelled: bool = false
+    aot_req_read: Option<AotReqReadWaiter> = .None
+    aot_res_writes: Vec<AotResWriteWaiter>
+    aot_res_write_head: u64 = 0
+    aot_res_close_pending: bool = false
     res_stream_handle: u32 = 0
     res_pull_pending: bool = false
     cpu_budget_ms: u32
@@ -308,7 +348,13 @@ priv struct WorkerSlot {
 priv fn worker_slot_new() -> WorkerSlot {
     WorkerSlot {
         sm: worker_sm_new_unused(),
-        req_body: Vec.new(),
+        req_stream_handle: 0u32,
+        req_pull_pending: false,
+        req_body_cancelled: false,
+        aot_req_read: .None,
+        aot_res_writes: Vec.new(),
+        aot_res_write_head: 0u64,
+        aot_res_close_pending: false,
         res_stream_handle: 0u32,
         res_pull_pending: false,
         cpu_budget_ms: 0,
@@ -317,8 +363,6 @@ priv fn worker_slot_new() -> WorkerSlot {
         wall_deadline_ns: 0,
     }
 }
-
-priv const WORKER_MAX_TOTAL_REQ_BODY_BYTES: u64 = 16777216
 
 priv struct WorkerLoopState {
     ipc_fd: i32
@@ -331,6 +375,7 @@ priv struct WorkerLoopState {
     ipc_tx_overflow: bool
     is_first_req: bool
     limits_acked: bool = false
+    last_finished_sid: u32 = 0
     sched: WorkerScheduler
     streams: jam_web.ByteStreamStore
     console_rl: jam_web.ConsoleRateLimiter
@@ -423,6 +468,327 @@ priv fn wl_drain_console_logs(mut wl: WorkerLoopState) needs { JamRuntimeApi } {
     }
 }
 
+priv fn wl_consume_req_bytes(mut wl: WorkerLoopState, sid: u32, bytes: u64) {
+    let rh = wl.slot.req_stream_handle
+    if rh == 0u32 || bytes == 0u64 {
+        return
+    }
+    let _ = jam_web.bs_consume(mut wl.streams, sid, rh, bytes)
+    let credit = worker_sm_on_req_consumed(mut wl.slot.sm, bytes, wl.default_window_bytes)
+    if credit > 0u32 && wl.slot.sm.req_body_open {
+        let cbuf: Vec<u8> = Vec.with_capacity(4)
+        ipc_push_u32(mut cbuf, credit)
+        let _ = wl_queue_frame(mut wl, sid, OP_WINDOW_UPDATE, 0, cbuf)
+    }
+}
+
+priv fn wl_compact_aot_writes(mut wl: WorkerLoopState) {
+    if wl.slot.aot_res_write_head >= wl.slot.aot_res_writes.len() {
+        wl.slot.aot_res_writes.clear()
+        wl.slot.aot_res_write_head = 0u64
+    }
+}
+
+priv fn wl_copy_aot_write_into_ring(
+    mut wl: WorkerLoopState,
+    mut body_scratch: Vec<u8>,
+) -> bool needs { JamRuntimeApi } {
+    if wl.slot.sm.phase != .StreamingBody || wl.slot.res_stream_handle == 0u32 {
+        return true
+    }
+    let sid = wl.slot.sm.stream_id
+    let rh = wl.slot.res_stream_handle
+    while wl.slot.aot_res_write_head < wl.slot.aot_res_writes.len() {
+        let head = wl.slot.aot_res_write_head
+        let w = wl.slot.aot_res_writes[head]
+        while w.src_off < w.src_len {
+            let space = jam_web.bs_desired_size(wl.streams, sid, rh)
+            if space <= 0i64 {
+                break
+            }
+            let rem = w.src_len - w.src_off
+            let want = if rem < space.to_u64() { rem } else { space.to_u64() }
+            if body_scratch.len() < want {
+                let grow = if want > jam_web.BS_DEFAULT_CAPACITY { jam_web.BS_DEFAULT_CAPACITY } else { want }
+                if body_scratch.len() < grow {
+                    body_scratch = Vec.with_capacity(grow)
+                    for _ in 0..grow { body_scratch.push(0u8) }
+                }
+            }
+            let take = if want < body_scratch.len() { want } else { body_scratch.len() }
+            let slice_mut = body_scratch.slice_mut(0, take)
+            let copied = JamRuntimeApi.worker_slot_copy_aot_write(
+                wl.rt, w.src_ptr, w.src_len, w.src_off, mut slice_mut,
+            )
+            if copied < 0i64 {
+                wl.slot.aot_res_writes.clear()
+                wl.slot.aot_res_write_head = 0u64
+                wl_abort_streaming_body(mut wl, sid, 12u32, false)
+                return false
+            }
+            if copied == 0i64 {
+                break
+            }
+            let wrote = jam_web.bs_write(mut wl.streams, sid, rh, body_scratch[0..copied.to_u64()])
+            if wrote == 0u64 {
+                break
+            }
+            w.src_off += wrote
+        }
+        wl.slot.aot_res_writes[head] = w
+        if w.src_off < w.src_len || w.resume_fn != 0u64 {
+            return true
+        }
+        wl.slot.aot_res_write_head += 1u64
+    }
+    wl_compact_aot_writes(mut wl)
+    if wl.slot.aot_res_write_head >= wl.slot.aot_res_writes.len() && wl.slot.aot_res_close_pending {
+        wl.slot.aot_res_close_pending = false
+        let _ = jam_web.bs_close_write(mut wl.streams, sid, rh)
+    }
+    true
+}
+
+priv fn wl_pump_aot_write(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    let steps: u32 = 0u32
+    while steps < 64u32 && wl.slot.sm.phase == .StreamingBody && wl.slot.res_stream_handle != 0u32 {
+        let sid = wl.slot.sm.stream_id
+        let rh = wl.slot.res_stream_handle
+        if !wl_copy_aot_write_into_ring(mut wl, mut body_scratch) {
+            return
+        }
+        if wl.slot.aot_res_write_head >= wl.slot.aot_res_writes.len() {
+            return
+        }
+        let head = wl.slot.aot_res_write_head
+        let w = wl.slot.aot_res_writes[head]
+        if w.src_off < w.src_len {
+            return
+        }
+        wl.slot.aot_res_write_head += 1u64
+        wl_compact_aot_writes(mut wl)
+        if wl.slot.aot_res_write_head >= wl.slot.aot_res_writes.len() && wl.slot.aot_res_close_pending {
+            wl.slot.aot_res_close_pending = false
+            let _ = jam_web.bs_close_write(mut wl.streams, sid, rh)
+        }
+        if w.resume_fn == 0u64 {
+            continue
+        }
+        let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+        let rrc = JamRuntimeApi.worker_slot_resume_aot(
+            wl.rt, w.frame_ptr, w.resume_fn, 0u32, w.src_len, 0u64,
+            wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+            mut out_cpu,
+        )
+        wl.slot.cpu_used_ns = out_cpu[0]
+        wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+        if rrc == 2 {
+            JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+            wl_abort_streaming_body(mut wl, sid, 11u32, true)
+            return
+        }
+        if rrc == 3 || rrc < 0 {
+            if wl.slot.sm.phase == .StreamingBody {
+                wl_abort_streaming_body(mut wl, sid, 12u32, false)
+            }
+            return
+        }
+        steps += 1u32
+    }
+}
+
+priv fn wl_handle_aot_read_rc(
+    mut wl: WorkerLoopState,
+    sid: u32,
+    rrc: i32,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if rrc == 2 {
+        JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+        if wl.slot.sm.phase == .StreamingBody {
+            wl_abort_streaming_body(mut wl, sid, 11u32, true)
+        } else {
+            wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+        }
+    } else if rrc < 0 || (wl.slot.sm.phase == .StreamingBody && rrc == 3) {
+        if wl.slot.sm.phase == .StreamingBody {
+            wl_abort_streaming_body(mut wl, sid, 12u32, false)
+        } else {
+            JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+            wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+        }
+    } else if wl.slot.sm.phase != .StreamingBody && wl.slot.sm.phase != .Unused
+        && (rrc == 3 || (rrc == 0 && !ws_stream_has_pending_ops(wl.sched, sid) && wl.slot.aot_req_read.is_none()))
+    {
+        wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+    }
+}
+
+priv fn wl_deliver_req_input(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.slot.sm.phase == .Unused || wl.slot.sm.phase == .SendingBody {
+        return
+    }
+    let sid = wl.slot.sm.stream_id
+    let rh = wl.slot.req_stream_handle
+    if rh == 0u32 {
+        return
+    }
+    if wl.slot.aot_req_read is .Some(waiter) {
+        let ph = jam_web.bs_phase(wl.streams, sid, rh)
+        let avail = jam_web.bs_readable_len(wl.streams, sid, rh)
+        let is_eof = ph == .Closing || ph == .Closed
+        let err_code: u32 = match ph {
+            .Errored { code } => if code != 0u32 { code } else { 12u32 },
+            .Cancelled => 12u32,
+            _ => 0u32,
+        }
+        if err_code != 0u32 {
+            wl.slot.aot_req_read = .None
+            let empty_in: [u8; 0] = []
+            let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+            let rrc = JamRuntimeApi.worker_slot_resume_aot_req_read(
+                wl.rt, waiter.frame_ptr, waiter.resume_fn, waiter.dst_ptr, waiter.dst_cap,
+                empty_in, 0, err_code,
+                wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+                mut out_cpu,
+            )
+            wl.slot.cpu_used_ns = out_cpu[0]
+            wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+            wl_handle_aot_read_rc(mut wl, sid, rrc, mut ct_scratch, mut body_scratch)
+        } else if avail > 0u64 || is_eof {
+            wl.slot.aot_req_read = .None
+            let (rslot, start, end) = jam_web.bs_peek_read_range(wl.streams, sid, rh)
+            let contig = if end > start { end - start } else { 0u64 }
+            let take = if contig < waiter.dst_cap { contig } else { waiter.dst_cap }
+            let eof_now = is_eof && take == avail
+            let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+            let rrc = if take > 0u64 {
+                JamRuntimeApi.worker_slot_resume_aot_req_read(
+                    wl.rt, waiter.frame_ptr, waiter.resume_fn, waiter.dst_ptr, waiter.dst_cap,
+                    wl.streams.rings[rslot].buf[start..start + take],
+                    if eof_now { 1 } else { 0 }, 0u32,
+                    wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+                    mut out_cpu,
+                )
+            } else {
+                let empty_in: [u8; 0] = []
+                JamRuntimeApi.worker_slot_resume_aot_req_read(
+                    wl.rt, waiter.frame_ptr, waiter.resume_fn, waiter.dst_ptr, waiter.dst_cap,
+                    empty_in, if eof_now { 1 } else { 0 }, 0u32,
+                    wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+                    mut out_cpu,
+                )
+            }
+            wl.slot.cpu_used_ns = out_cpu[0]
+            if take > 0u64 {
+                wl_consume_req_bytes(mut wl, sid, take)
+            }
+            wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+            wl_handle_aot_read_rc(mut wl, sid, rrc, mut ct_scratch, mut body_scratch)
+        }
+        return
+    }
+    if !wl.has_qjs || wl.slot.req_body_cancelled {
+        return
+    }
+    let steps: u32 = 0
+    while wl.slot.req_pull_pending && steps < 64u32 && wl_is_active_stream(wl, sid) && wl.slot.sm.phase != .SendingBody {
+        let ph = jam_web.bs_phase(wl.streams, sid, rh)
+        let avail = jam_web.bs_readable_len(wl.streams, sid, rh)
+        let is_eof = ph == .Closing || ph == .Closed
+        let err_code: u32 = match ph {
+            .Errored { code } => if code != 0u32 { code } else { 12u32 },
+            .Cancelled => 12u32,
+            _ => 0u32,
+        }
+        if err_code != 0u32 {
+            wl.slot.req_pull_pending = false
+            let empty_in: [u8; 0] = []
+            let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+            let drc = JamRuntimeApi.worker_slot_deliver_req_chunk(
+                wl.rt, empty_in, 0, err_code,
+                wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+                wl.default_cpu_timeout_ms, mut out_cpu,
+            )
+            wl.slot.cpu_used_ns = out_cpu[0]
+            wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+            if drc == 1 {
+                JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+                if wl.slot.sm.phase == .StreamingBody {
+                    wl_abort_streaming_body(mut wl, sid, 11u32, true)
+                } else {
+                    wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+                }
+            } else if drc < 0 {
+                if wl.slot.sm.phase == .StreamingBody {
+                    wl_abort_streaming_body(mut wl, sid, 12u32, false)
+                } else {
+                    wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+                }
+            }
+            return
+        }
+        if avail == 0u64 && !is_eof {
+            return
+        }
+        let (rslot, start, end) = jam_web.bs_peek_read_range(wl.streams, sid, rh)
+        let take = if end > start { end - start } else { 0u64 }
+        let eof_now = is_eof && take == avail
+        wl.slot.req_pull_pending = false
+        let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+        let drc = if take > 0u64 {
+            JamRuntimeApi.worker_slot_deliver_req_chunk(
+                wl.rt, wl.streams.rings[rslot].buf[start..start + take],
+                if eof_now { 1 } else { 0 }, 0u32,
+                wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+                wl.default_cpu_timeout_ms, mut out_cpu,
+            )
+        } else {
+            let empty_in: [u8; 0] = []
+            JamRuntimeApi.worker_slot_deliver_req_chunk(
+                wl.rt, empty_in, if eof_now { 1 } else { 0 }, 0u32,
+                wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+                wl.default_cpu_timeout_ms, mut out_cpu,
+            )
+        }
+        wl.slot.cpu_used_ns = out_cpu[0]
+        if take > 0u64 {
+            wl_consume_req_bytes(mut wl, sid, take)
+        }
+        wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+        if drc == 1 {
+            JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+            if wl.slot.sm.phase == .StreamingBody {
+                wl_abort_streaming_body(mut wl, sid, 11u32, true)
+            } else {
+                wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+            }
+            return
+        }
+        if drc < 0 {
+            if wl.slot.sm.phase == .StreamingBody {
+                wl_abort_streaming_body(mut wl, sid, 12u32, false)
+            } else {
+                wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+            }
+            return
+        }
+        if wl.slot.sm.phase == .StreamingBody {
+            wl_pump_streaming_body(mut wl, false, mut ct_scratch, mut body_scratch)
+        }
+        steps += 1u32
+    }
+}
+
 priv fn wl_drain_sched_events(
     mut wl: WorkerLoopState,
     mut ct_scratch: Vec<u8>,
@@ -439,6 +805,102 @@ priv fn wl_drain_sched_events(
         }
         for i in 0..n {
             let ev = batch[i]
+            if ev.kind == SCHED_EV_REQ_BODY_PULL {
+                if wl_is_active_stream(wl, ev.stream_id) && wl.slot.sm.phase != .SendingBody && !wl.slot.req_body_cancelled {
+                    wl.slot.req_pull_pending = true
+                }
+                continue
+            }
+            if ev.kind == SCHED_EV_REQ_BODY_CANCEL {
+                if wl_is_active_stream(wl, ev.stream_id) {
+                    wl.slot.req_pull_pending = false
+                    wl.slot.req_body_cancelled = true
+                    if wl.slot.req_stream_handle != 0u32 {
+                        let _ = jam_web.bs_cancel(mut wl.streams, ev.stream_id, wl.slot.req_stream_handle)
+                    }
+                }
+                continue
+            }
+            if ev.kind == SCHED_EV_AOT_REQ_READ {
+                if wl_is_active_stream(wl, ev.stream_id) && wl.slot.sm.phase != .SendingBody {
+                    wl.slot.aot_req_read = .Some(AotReqReadWaiter {
+                        frame_ptr: ev.p1,
+                        resume_fn: ev.p2,
+                        dst_ptr: ev.lo,
+                        dst_cap: ev.hi,
+                    })
+                }
+                continue
+            }
+            if ev.kind == SCHED_EV_AOT_RES_OPEN {
+                if wl_is_active_stream(wl, ev.stream_id) && (wl.slot.sm.phase == .Ready || wl.slot.sm.phase == .Suspended) {
+                    let sid = wl.slot.sm.stream_id
+                    let rh = jam_web.bs_open(mut wl.streams, sid, jam_web.BS_DEFAULT_CAPACITY, jam_web.BS_DEFAULT_CAPACITY) ?? {
+                        wl_abort_streaming_body(mut wl, sid, 9u32, false)
+                        continue
+                    }
+                    if !worker_sm_begin_streaming_response(mut wl.slot.sm) {
+                        wl_abort_streaming_body(mut wl, sid, 9u32, false)
+                        continue
+                    }
+                    wl.slot.res_stream_handle = rh
+                    wl.slot.res_pull_pending = false
+                    wl.slot.aot_res_close_pending = false
+                    let ct_copied = if ev.hi > 0u64 {
+                        let want = if ev.hi > 500u64 { 500u64 } else { ev.hi }
+                        let ct_mut = ct_scratch.slice_mut(0, want)
+                        JamRuntimeApi.worker_slot_copy_aot_write(wl.rt, ev.lo, ev.hi, 0u64, mut ct_mut)
+                    } else {
+                        0i64
+                    }
+                    if ct_copied < 0i64 {
+                        wl_abort_streaming_body(mut wl, sid, 12u32, false)
+                        continue
+                    }
+                    let ct_len: u64 = ct_copied.to_u64()
+                    let head_buf: Vec<u8> = Vec.with_capacity(4 + ct_len)
+                    ipc_push_u16(mut head_buf, ev.aux.to_u16())
+                    ipc_push_u16(mut head_buf, ct_len.to_u16())
+                    head_buf.push_bytes(ct_scratch[0..ct_len])
+                    if !wl_queue_frame(mut wl, sid, OP_RES_HEAD, RES_FLAG_STREAMING, head_buf) {
+                        wl_finish_slot(mut wl, sid)
+                    }
+                }
+                continue
+            }
+            if ev.kind == SCHED_EV_AOT_RES_WRITE {
+                if wl_is_active_stream(wl, ev.stream_id) && wl.slot.sm.phase == .StreamingBody {
+                    if wl.slot.aot_res_writes.len() - wl.slot.aot_res_write_head >= WORKER_MAX_AOT_WRITES {
+                        wl_abort_streaming_body(mut wl, ev.stream_id, 12u32, false)
+                        continue
+                    }
+                    wl.slot.aot_res_writes.push(AotResWriteWaiter {
+                        frame_ptr: ev.p1,
+                        resume_fn: ev.p2,
+                        src_ptr: ev.lo,
+                        src_len: ev.hi,
+                        src_off: 0u64,
+                    })
+                    let _ = wl_copy_aot_write_into_ring(mut wl, mut body_scratch)
+                }
+                continue
+            }
+            if ev.kind == SCHED_EV_AOT_RES_CLOSE {
+                if wl_is_active_stream(wl, ev.stream_id) && wl.slot.sm.phase == .StreamingBody && wl.slot.res_stream_handle != 0u32 {
+                    if wl.slot.aot_res_write_head < wl.slot.aot_res_writes.len() {
+                        wl.slot.aot_res_close_pending = true
+                    } else {
+                        let _ = jam_web.bs_close_write(mut wl.streams, ev.stream_id, wl.slot.res_stream_handle)
+                    }
+                }
+                continue
+            }
+            if ev.kind == SCHED_EV_AOT_RES_ERROR {
+                if wl_is_active_stream(wl, ev.stream_id) && wl.slot.sm.phase == .StreamingBody {
+                    wl_abort_streaming_body(mut wl, ev.stream_id, if ev.aux != 0u32 { ev.aux } else { 12u32 }, false)
+                }
+                continue
+            }
             let sidx_opt: Option<u32> = if ev.kind == SCHED_EV_ARM_AOT_TIMER || ev.kind == SCHED_EV_ARM_QJS_TIMER {
                 if ev.stream_id != 0 && wl_is_active_stream(wl, ev.stream_id) && wl.slot.sm.phase != .SendingBody {
                     .Some(0u32)
@@ -486,13 +948,22 @@ priv fn wl_finish_slot(mut wl: WorkerLoopState, saved_sid: u32) needs { JamRunti
     let _ = jam_web.bs_release_stream(mut wl.streams, sid)
     JamRuntimeApi.worker_slot_finish(wl.rt, sid)
     worker_sm_reset(mut wl.slot.sm)
-    wl.slot.req_body = Vec.new()
+    wl.slot.req_stream_handle = 0u32
+    wl.slot.req_pull_pending = false
+    wl.slot.req_body_cancelled = false
+    wl.slot.aot_req_read = .None
+    wl.slot.aot_res_writes.clear()
+    wl.slot.aot_res_write_head = 0u64
+    wl.slot.aot_res_close_pending = false
     wl.slot.res_stream_handle = 0u32
     wl.slot.res_pull_pending = false
     wl.slot.cpu_budget_ms = 0
     wl.slot.cpu_used_ns = 0
     wl.slot.wall_budget_ms = 0
     wl.slot.wall_deadline_ns = 0
+    if sid != 0u32 {
+        wl.last_finished_sid = sid
+    }
     if wl.is_first_req {
         wl.is_first_req = false
         JamRuntimeApi.worker_rt_trim_after_first_req(wl.rt)
@@ -819,10 +1290,11 @@ priv fn wl_start_stream_exec(
     mut body_scratch: Vec<u8>,
 ) needs { JamRuntimeApi } {
     let sid = wl.slot.sm.stream_id
+    let empty_body: [u8; 0] = []
     let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
     let rc = JamRuntimeApi.worker_slot_exec_sync(
         wl.rt,
-        wl.slot.req_body,
+        empty_body,
         wl.slot.cpu_budget_ms,
         wl.slot.cpu_used_ns,
         wl.slot.wall_deadline_ns,
@@ -830,8 +1302,17 @@ priv fn wl_start_stream_exec(
     )
     wl.slot.cpu_used_ns = out_cpu[0]
     wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-    if rc == 1 && ws_stream_has_pending_ops(wl.sched, sid) {
+    if wl.slot.sm.phase == .Unused || wl.slot.sm.stream_id != sid {
+        return
+    }
+    if wl.slot.sm.phase == .StreamingBody {
+        wl_pump_aot_write(mut wl, mut ct_scratch, mut body_scratch)
+        wl_pump_streaming_body(mut wl, true, mut ct_scratch, mut body_scratch)
+        return
+    }
+    if rc == 1 && (ws_stream_has_pending_ops(wl.sched, sid) || wl.slot.req_pull_pending || wl.slot.aot_req_read.is_some()) {
         worker_sm_mark_suspended(mut wl.slot.sm)
+        wl_deliver_req_input(mut wl, mut ct_scratch, mut body_scratch)
         return
     }
     wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
@@ -950,13 +1431,34 @@ priv fn wl_handle_frame(
         if (hdr.flags & REQ_FLAG_HAS_WALL_TIMEOUT) != 0 {
             wall_timeout_ms = ipc_u32(payload, off)
         }
-        if JamRuntimeApi.worker_slot_init(wl.rt, hdr.stream_id, payload[4..4 + mlen], payload[4 + mlen..4 + mlen + ulen]) != 0 {
+        let no_body = (hdr.flags & REQ_FLAG_NO_BODY) != 0
+        let has_req_body_i32: i32 = if no_body { 0 } else { 1 }
+        if JamRuntimeApi.worker_slot_init(wl.rt, hdr.stream_id, payload[4..4 + mlen], payload[4 + mlen..4 + mlen + ulen], has_req_body_i32) != 0 {
             wl_send_reset(mut wl, hdr.stream_id, 5)
             return false
         }
-        let no_body = (hdr.flags & REQ_FLAG_NO_BODY) != 0
+        let req_rh: u32 = 0u32
+        if !no_body {
+            let rcap = if wl.default_window_bytes.to_u64() > jam_web.BS_MAX_CAPACITY {
+                jam_web.BS_MAX_CAPACITY
+            } else {
+                wl.default_window_bytes.to_u64()
+            }
+            let cap_eff = if rcap < jam_web.BS_MIN_CAPACITY { jam_web.BS_MIN_CAPACITY } else { rcap }
+            req_rh = jam_web.bs_open(mut wl.streams, hdr.stream_id, cap_eff, cap_eff) ?? {
+                JamRuntimeApi.worker_slot_finish(wl.rt, hdr.stream_id)
+                wl_send_reset(mut wl, hdr.stream_id, 5)
+                return false
+            }
+        }
         worker_sm_open(mut wl.slot.sm, hdr.stream_id, no_body, wl.default_window_bytes)
-        wl.slot.req_body = Vec.new()
+        wl.slot.req_stream_handle = req_rh
+        wl.slot.req_pull_pending = false
+        wl.slot.req_body_cancelled = false
+        wl.slot.aot_req_read = .None
+        wl.slot.aot_res_writes.clear()
+        wl.slot.aot_res_write_head = 0u64
+        wl.slot.aot_res_close_pending = false
         wl.slot.cpu_budget_ms = cpu_timeout_ms
         wl.slot.cpu_used_ns = 0
         wl.slot.wall_budget_ms = wall_timeout_ms
@@ -978,23 +1480,18 @@ priv fn wl_handle_frame(
     }
     if hdr.opcode == OP_REQ_BODY {
         if !wl_is_active_stream(wl, hdr.stream_id) {
-            if hdr.stream_id != 0 { wl_send_reset(mut wl, hdr.stream_id, 11) }
+            if hdr.stream_id != 0 && hdr.stream_id != wl.last_finished_sid {
+                wl_send_reset(mut wl, hdr.stream_id, 11)
+            }
             return false
         }
-        if wl.slot.sm.phase != .RecvBody {
+        if !wl.slot.sm.req_body_open {
             let sid = wl.slot.sm.stream_id
             wl_finish_slot(mut wl, sid)
             wl_send_reset(mut wl, sid, 11)
             return false
         }
         let sid = wl.slot.sm.stream_id
-        if payload.len() > WORKER_MAX_TOTAL_REQ_BODY_BYTES
-            || wl.slot.req_body.len() > WORKER_MAX_TOTAL_REQ_BODY_BYTES - payload.len()
-        {
-            wl_finish_slot(mut wl, sid)
-            wl_send_reset(mut wl, sid, 6)
-            return false
-        }
         let outcome = worker_sm_on_req_body(mut wl.slot.sm, payload.len(), wl.default_window_bytes)
         match outcome {
             .Ignored => {},
@@ -1003,8 +1500,14 @@ priv fn wl_handle_frame(
                 wl_send_reset(mut wl, sid, code)
             },
             .Accepted { window_credit } => {
-                for j in 0..payload.len() {
-                    wl.slot.req_body.push(payload[j])
+                if !wl.slot.req_body_cancelled && payload.len() > 0 {
+                    let rh = wl.slot.req_stream_handle
+                    let wrote = jam_web.bs_write(mut wl.streams, sid, rh, payload)
+                    if wrote != payload.len() {
+                        wl_finish_slot(mut wl, sid)
+                        wl_send_reset(mut wl, sid, 6)
+                        return false
+                    }
                 }
                 if window_credit > 0 {
                     let cbuf: Vec<u8> = Vec.with_capacity(4)
@@ -1017,7 +1520,10 @@ priv fn wl_handle_frame(
     }
     if hdr.opcode == OP_STREAM_END {
         if wl_is_active_stream(wl, hdr.stream_id) {
-            let _ = worker_sm_on_stream_end(mut wl.slot.sm)
+            let sid = wl.slot.sm.stream_id
+            if worker_sm_on_stream_end(mut wl.slot.sm) && wl.slot.req_stream_handle != 0u32 {
+                let _ = jam_web.bs_close_write(mut wl.streams, sid, wl.slot.req_stream_handle)
+            }
         }
         return false
     }
@@ -1032,6 +1538,15 @@ priv fn wl_compute_poll_timeout_ms(wl: WorkerLoopState) -> i32 needs { JamRuntim
     if wl.slot.sm.phase == .Ready && tx_ok {
         return 0
     }
+    if wl.slot.sm.phase != .Unused && wl.slot.sm.phase != .SendingBody && wl.slot.req_stream_handle != 0u32
+        && (wl.slot.req_pull_pending || wl.slot.aot_req_read.is_some())
+    {
+        let rph = jam_web.bs_phase(wl.streams, wl.slot.sm.stream_id, wl.slot.req_stream_handle)
+        let ravail = jam_web.bs_readable_len(wl.streams, wl.slot.sm.stream_id, wl.slot.req_stream_handle)
+        if ravail > 0u64 || rph != .Open {
+            return 0
+        }
+    }
     if wl.slot.sm.phase == .SendingBody && wl.slot.sm.send_window > 0 && tx_ok {
         return 0
     }
@@ -1039,6 +1554,12 @@ priv fn wl_compute_poll_timeout_ms(wl: WorkerLoopState) -> i32 needs { JamRuntim
         let rh = wl.slot.res_stream_handle
         if rh == 0u32 {
             return 0
+        }
+        if wl.slot.aot_res_write_head < wl.slot.aot_res_writes.len() {
+            let w = wl.slot.aot_res_writes[wl.slot.aot_res_write_head]
+            if w.src_off >= w.src_len || jam_web.bs_desired_size(wl.streams, wl.slot.sm.stream_id, rh) > 0i64 {
+                return 0
+            }
         }
         let ph = jam_web.bs_phase(wl.streams, wl.slot.sm.stream_id, rh)
         if ph != .Open {
@@ -1113,6 +1634,7 @@ priv fn worker_process_loop(
         ipc_tx_overflow: false,
         is_first_req: true,
         limits_acked: false,
+        last_finished_sid: 0u32,
         sched: ws_new(WS_DEFAULT_MAX_HANDLES),
         streams: jam_web.bs_store_new(8),
         console_rl: jam_web.web_console_rl_new(),
@@ -1184,7 +1706,13 @@ priv fn worker_process_loop(
                 let cpu_ms = (fb_meta[1] & 0xFFFFFFFFu64).to_u32()
                 let wall_ms = (fb_meta[1] >> 32).to_u32()
                 worker_sm_open(mut wl.slot.sm, sid, true, wl.default_window_bytes)
-                wl.slot.req_body = Vec.new()
+                wl.slot.req_stream_handle = 0u32
+                wl.slot.req_pull_pending = false
+                wl.slot.req_body_cancelled = false
+                wl.slot.aot_req_read = .None
+                wl.slot.aot_res_writes.clear()
+                wl.slot.aot_res_write_head = 0u64
+                wl.slot.aot_res_close_pending = false
                 wl.slot.cpu_budget_ms = cpu_ms
                 wl.slot.wall_budget_ms = wall_ms
                 wl.slot.wall_deadline_ns = fb_meta[2]
@@ -1196,7 +1724,10 @@ priv fn worker_process_loop(
                 }
                 ws_set_stream_wall_deadline(mut wl.sched, 0, wopt)
                 wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-                if fb_meta[4] == 1u64 && ws_stream_has_pending_ops(wl.sched, sid) {
+                if wl.slot.sm.phase == .StreamingBody {
+                    wl_pump_aot_write(mut wl, mut ct_scratch, mut body_scratch)
+                    wl_pump_streaming_body(mut wl, true, mut ct_scratch, mut body_scratch)
+                } else if fb_meta[4] == 1u64 && ws_stream_has_pending_ops(wl.sched, sid) {
                     worker_sm_mark_suspended(mut wl.slot.sm)
                 } else {
                     wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
@@ -1366,7 +1897,7 @@ priv fn worker_process_loop(
                 match due {
                     .StreamWallDeadline { .. } => {
                         let ph = wl.slot.sm.phase
-                        if (ph == .Suspended || ph == .RecvBody || ph == .StreamingBody) && wl.slot.wall_deadline_ns > 0 {
+                        if (ph == .Suspended || ph == .StreamingBody) && wl.slot.wall_deadline_ns > 0 {
                             let sid = wl.slot.sm.stream_id
                             if ph == .StreamingBody {
                                 JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
@@ -1428,7 +1959,7 @@ priv fn worker_process_loop(
                         }
                     },
                     .AotTimer { stream_id, frame_ptr, resume_fn, tag, lo, hi, .. } => {
-                        if wl.slot.sm.phase == .Suspended && wl.slot.sm.stream_id == stream_id {
+                        if (wl.slot.sm.phase == .Suspended || wl.slot.sm.phase == .StreamingBody) && wl.slot.sm.stream_id == stream_id {
                             let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
                             let rrc = JamRuntimeApi.worker_slot_resume_aot(
                                 wl.rt, frame_ptr, resume_fn, tag, lo, hi,
@@ -1439,10 +1970,21 @@ priv fn worker_process_loop(
                             )
                             wl.slot.cpu_used_ns = out_cpu[0]
                             wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-                            if rrc == 2 || rrc == 3 || (rrc == 0 && !ws_stream_has_pending_ops(wl.sched, stream_id)) {
-                                wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
-                            } else if rrc < 0 {
+                            if rrc == 2 {
                                 JamRuntimeApi.worker_slot_force_timeout(wl.rt, stream_id)
+                                if wl.slot.sm.phase == .StreamingBody {
+                                    wl_abort_streaming_body(mut wl, stream_id, 11u32, true)
+                                } else {
+                                    wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+                                }
+                            } else if rrc == 3 || rrc < 0 {
+                                if wl.slot.sm.phase == .StreamingBody {
+                                    wl_abort_streaming_body(mut wl, stream_id, 12u32, false)
+                                } else {
+                                    if rrc < 0 { JamRuntimeApi.worker_slot_force_timeout(wl.rt, stream_id) }
+                                    wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+                                }
+                            } else if wl.slot.sm.phase != .StreamingBody && rrc == 0 && !ws_stream_has_pending_ops(wl.sched, stream_id) && wl.slot.aot_req_read.is_none() {
                                 wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
                             }
                         }
@@ -1519,11 +2061,17 @@ priv fn worker_process_loop(
             }
         }
 
+        // Step C: Deliver any buffered request body chunks to pending JS/AOT consumers.
+        if wl.slot.sm.phase != .Unused && wl.slot.sm.phase != .SendingBody {
+            wl_deliver_req_input(mut wl, mut ct_scratch, mut body_scratch)
+        }
+
         // Step D: Pump credit-unblocked response body stream and flush tx queue.
         if iq_len(wl.tx) < WORKER_TX_HIGH_WATER {
             if wl.slot.sm.phase == .SendingBody && wl.slot.sm.send_window > 0 {
                 wl_pump_response_body(mut wl, mut body_scratch)
             } else if wl.slot.sm.phase == .StreamingBody {
+                wl_pump_aot_write(mut wl, mut ct_scratch, mut body_scratch)
                 wl_pump_streaming_body(mut wl, true, mut ct_scratch, mut body_scratch)
             }
         }

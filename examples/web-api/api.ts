@@ -15,9 +15,10 @@ export default {
     }
 
     if (req.method === "POST" && url.pathname === "/echo") {
-      const bytes = new TextEncoder().encode(req.body);
+      const body = await req.text();
+      const bytes = new TextEncoder().encode(body);
       return new Response(
-        JSON.stringify({ bytes: bytes.byteLength, body: req.body }),
+        JSON.stringify({ bytes: bytes.byteLength, body }),
         { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
       );
     }

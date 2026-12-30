@@ -31,6 +31,15 @@ typedef struct JamSchedOutbox JamSchedOutbox;
 #define JAM_SCHED_EV_CANCEL_AOT_OP        6u
 #define JAM_SCHED_EV_REG_ABORT_SIGNAL     7u
 #define JAM_SCHED_EV_RELEASE_ABORT_SIGNAL 8u
+#define JAM_SCHED_EV_REQ_BODY_PULL        9u
+#define JAM_SCHED_EV_REQ_BODY_CANCEL      10u
+#define JAM_SCHED_EV_AOT_REQ_READ         11u
+#define JAM_SCHED_EV_AOT_RES_OPEN         12u
+#define JAM_SCHED_EV_AOT_RES_WRITE        13u
+#define JAM_SCHED_EV_AOT_RES_CLOSE        14u
+#define JAM_SCHED_EV_AOT_RES_ERROR        15u
+
+#define JAM_AOT_STREAM_PENDING 2
 
 typedef struct JamSchedEvent {
     uint32_t kind;
@@ -268,6 +277,33 @@ struct JamHostApi {
         int32_t *out_bool
     );
     uint64_t (*qjs_box_bool)(JamRequestCtx *ctx, int32_t val);  /* field 42 */
+    /* Full-duplex streaming request/response ABI (AOT LLVM workers, fields 43-47) */
+    int32_t (*req_body_read)(                                   /* field 43 */
+        JamRequestCtx *ctx,
+        uint8_t *dst_ptr,
+        uint64_t dst_cap,
+        uint64_t *out_len,
+        void *frame,
+        JamAsyncResumeFn resume_fn
+    );
+    int32_t (*res_stream_open)(                                 /* field 44 */
+        JamRequestCtx *ctx,
+        int32_t status,
+        const uint8_t *ct_ptr,
+        uint64_t ct_len
+    );
+    int32_t (*res_stream_write)(                                /* field 45 */
+        JamRequestCtx *ctx,
+        const uint8_t *data_ptr,
+        uint64_t data_len,
+        void *frame,
+        JamAsyncResumeFn resume_fn
+    );
+    int32_t (*res_stream_close)(JamRequestCtx *ctx);            /* field 46 */
+    int32_t (*res_stream_error)(                                /* field 47 */
+        JamRequestCtx *ctx,
+        uint32_t err_code
+    );
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -311,6 +347,10 @@ struct JamRequestCtx {
     int32_t async_pending;                 /* field 33 (offset 468) */
     /* Per-worker scheduler event outbox drained by Blood WorkerScheduler */
     JamSchedOutbox *sched_outbox;          /* field 34 (offset 472) */
+    /* Full-duplex request/response streaming state */
+    uint64_t req_body_off;                 /* field 35 (offset 480) */
+    int32_t has_req_body;                  /* field 36 (offset 488) */
+    int32_t res_is_streaming;              /* field 37 (offset 492) */
 };
 
 typedef struct JamWorkerDescriptor {
@@ -335,6 +375,7 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align);
 void jam_arena_reset(JamArena *arena);
 size_t jam_arena_used(const JamArena *arena);
 int32_t jam_arena_oom(const JamArena *arena);
+int32_t jam_arena_contains(const JamArena *arena, const void *ptr, size_t len);
 void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes);
 void jam_arena_destroy(JamArena *arena);
 

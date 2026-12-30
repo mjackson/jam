@@ -234,6 +234,17 @@ int32_t jam_web_pipe_sm_step(uint64_t *bits, size_t bits_cap, uint32_t op, uint3
 int jam_web_is_readable_stream(JSContext *ctx, JSValueConst val);
 JSValue jam_web_rs_make_pull_fn(JSContext *ctx, JSValueConst rs_val);
 void jam_web_rs_bridge_release(JSContext *ctx, JSValueConst rs_val);
+JSValue jam_web_rs_create_host_source(
+    JSContext *ctx, JSValueConst pull_fn, JSValueConst cancel_fn, double hwm);
+JSValue jam_web_rs_create_from_bytes(
+    JSContext *ctx, const uint8_t *data, size_t len);
+int jam_web_rs_is_disturbed(JSContext *ctx, JSValueConst rs_val);
+JSValue jam_web_rs_get_controller(JSContext *ctx, JSValueConst rs_val);
+int jam_web_rs_ctrl_enqueue_bytes(
+    JSContext *ctx, JSValueConst ctrl_obj, const uint8_t *data, size_t len);
+void jam_web_rs_ctrl_close(JSContext *ctx, JSValueConst ctrl_obj);
+void jam_web_rs_ctrl_error(JSContext *ctx, JSValueConst ctrl_obj, const char *msg);
+JSValue jam_web_get_req_proto(JSContext *ctx);
 
 #ifdef __cplusplus
 }

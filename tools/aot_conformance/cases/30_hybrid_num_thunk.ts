@@ -7,7 +7,7 @@ function compute(n: number): number {
 }
 export default {
   async fetch(req: Request): Promise<Response> {
-    const body = JSON.parse(req.body || "{}");
+    const body = JSON.parse((await req.text()) || "{}");
     return new Response(compute(body.n) + "," + compute("bad"));
   }
 };

@@ -7,7 +7,7 @@ function invert(b: boolean): boolean {
 }
 export default {
   async fetch(req: Request): Promise<Response> {
-    const body = JSON.parse(req.body || "{}");
+    const body = JSON.parse((await req.text()) || "{}");
     return new Response(String(invert(body.b)));
   }
 };

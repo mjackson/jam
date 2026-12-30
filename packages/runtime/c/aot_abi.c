@@ -191,6 +191,25 @@ int32_t jam_arena_oom(const JamArena *arena) {
     return arena ? arena->oom_hit : 0;
 }
 
+int32_t jam_arena_contains(const JamArena *arena, const void *ptr, size_t len) {
+    if (!arena || !ptr || len == 0) {
+        return 0;
+    }
+    uintptr_t start = (uintptr_t)ptr;
+    if (start > UINTPTR_MAX - (uintptr_t)len) {
+        return 0;
+    }
+    uintptr_t end = start + (uintptr_t)len;
+    for (const JamArenaChunk *c = arena->head; c != NULL; c = c->next) {
+        uintptr_t cstart = (uintptr_t)c->data;
+        uintptr_t cend = cstart + (uintptr_t)c->used;
+        if (start >= cstart && end <= cend) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void jam_arena_set_max_bytes(JamArena *arena, size_t max_bytes) {
     if (!arena) {
         return;
@@ -1472,6 +1491,167 @@ static void host_str_split_arena(
     }
 }
 
+static int32_t host_req_body_read(
+    JamRequestCtx *ctx,
+    uint8_t *dst_ptr,
+    uint64_t dst_cap,
+    uint64_t *out_len,
+    void *frame,
+    JamAsyncResumeFn resume_fn
+) {
+    if (!ctx || !out_len || ctx->has_exception || ctx->is_timeout) {
+        return -1;
+    }
+    *out_len = 0u;
+    if (!ctx->has_req_body) {
+        if (!ctx->body_ptr || ctx->req_body_off >= ctx->body_len) {
+            return 1;
+        }
+        if (dst_cap == 0u || !dst_ptr) {
+            return 0;
+        }
+        uint64_t rem = ctx->body_len - ctx->req_body_off;
+        uint64_t take = rem < dst_cap ? rem : dst_cap;
+        memcpy(dst_ptr, ctx->body_ptr + ctx->req_body_off, (size_t)take);
+        ctx->req_body_off += take;
+        *out_len = take;
+        return 0;
+    }
+    if (!ctx->sched_outbox || !resume_fn || dst_cap == 0u || dst_cap > (uint64_t)SIZE_MAX) {
+        return -1;
+    }
+    if (!jam_arena_contains(ctx->arena, dst_ptr, (size_t)dst_cap)) {
+        return -1;
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_AOT_REQ_READ;
+    ev.stream_id = ctx->stream_id;
+    ev.p1 = (uint64_t)(uintptr_t)frame;
+    ev.p2 = (uint64_t)(uintptr_t)resume_fn;
+    ev.lo = (uint64_t)(uintptr_t)dst_ptr;
+    ev.hi = dst_cap;
+    if (jam_sched_outbox_push(ctx->sched_outbox, &ev) != 0) {
+        return -1;
+    }
+    ctx->async_pending = 1;
+    return JAM_AOT_STREAM_PENDING;
+}
+
+static int32_t host_res_stream_open(
+    JamRequestCtx *ctx,
+    int32_t status,
+    const uint8_t *ct_ptr,
+    uint64_t ct_len
+) {
+    if (!ctx || !ctx->sched_outbox || !ctx->arena || ctx->res_ready
+        || ctx->res_is_streaming || ctx->has_exception || ctx->is_timeout) {
+        return -1;
+    }
+    static const uint8_t kDefaultCt[] = "application/octet-stream";
+    const uint8_t *src_ct = (ct_ptr && ct_len > 0u) ? ct_ptr : kDefaultCt;
+    uint64_t eff_len = (ct_ptr && ct_len > 0u) ? ct_len : (sizeof(kDefaultCt) - 1u);
+    if (eff_len > 500u) {
+        eff_len = 500u;
+    }
+    uint8_t *copy_ct = (uint8_t *)jam_arena_alloc(ctx->arena, (size_t)eff_len, 1);
+    if (!copy_ct) {
+        return -1;
+    }
+    memcpy(copy_ct, src_ct, (size_t)eff_len);
+    int32_t eff_status = (status >= 100 && status <= 599) ? status : 200;
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_AOT_RES_OPEN;
+    ev.stream_id = ctx->stream_id;
+    ev.aux = (uint32_t)eff_status;
+    ev.lo = (uint64_t)(uintptr_t)copy_ct;
+    ev.hi = eff_len;
+    if (jam_sched_outbox_push(ctx->sched_outbox, &ev) != 0) {
+        return -1;
+    }
+    ctx->res_status = eff_status;
+    ctx->res_ct_ptr = copy_ct;
+    ctx->res_ct_len = eff_len;
+    ctx->res_body_ptr = (const uint8_t *)"";
+    ctx->res_body_len = 0u;
+    ctx->res_is_streaming = 1;
+    ctx->res_ready = 1;
+    return 0;
+}
+
+static int32_t host_res_stream_write(
+    JamRequestCtx *ctx,
+    const uint8_t *data_ptr,
+    uint64_t data_len,
+    void *frame,
+    JamAsyncResumeFn resume_fn
+) {
+    if (!ctx || ctx->res_is_streaming != 1 || ctx->has_exception || ctx->is_timeout
+        || !ctx->sched_outbox || !ctx->arena) {
+        return -1;
+    }
+    if (data_len > (uint64_t)SIZE_MAX || (data_len > 0u && !data_ptr)) {
+        return -1;
+    }
+    const uint8_t *eff_ptr = data_ptr;
+    if (data_len > 0u && (resume_fn == NULL || !jam_arena_contains(ctx->arena, data_ptr, (size_t)data_len))) {
+        uint8_t *copy = (uint8_t *)jam_arena_alloc(ctx->arena, (size_t)data_len, 1);
+        if (!copy) {
+            return -1;
+        }
+        memcpy(copy, data_ptr, (size_t)data_len);
+        eff_ptr = copy;
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_AOT_RES_WRITE;
+    ev.stream_id = ctx->stream_id;
+    ev.p1 = (uint64_t)(uintptr_t)frame;
+    ev.p2 = (uint64_t)(uintptr_t)resume_fn;
+    ev.lo = data_len > 0u ? (uint64_t)(uintptr_t)eff_ptr : 0u;
+    ev.hi = data_len;
+    if (jam_sched_outbox_push(ctx->sched_outbox, &ev) != 0) {
+        return -1;
+    }
+    if (resume_fn != NULL) {
+        ctx->async_pending = 1;
+        return JAM_AOT_STREAM_PENDING;
+    }
+    return 0;
+}
+
+static int32_t host_res_stream_close(JamRequestCtx *ctx) {
+    if (!ctx || ctx->res_is_streaming != 1 || ctx->has_exception || ctx->is_timeout || !ctx->sched_outbox) {
+        return -1;
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_AOT_RES_CLOSE;
+    ev.stream_id = ctx->stream_id;
+    if (jam_sched_outbox_push(ctx->sched_outbox, &ev) != 0) {
+        return -1;
+    }
+    ctx->res_is_streaming = 2;
+    return 0;
+}
+
+static int32_t host_res_stream_error(JamRequestCtx *ctx, uint32_t err_code) {
+    if (!ctx || ctx->res_is_streaming != 1 || !ctx->sched_outbox) {
+        return -1;
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = JAM_SCHED_EV_AOT_RES_ERROR;
+    ev.stream_id = ctx->stream_id;
+    ev.aux = err_code;
+    if (jam_sched_outbox_push(ctx->sched_outbox, &ev) != 0) {
+        return -1;
+    }
+    ctx->res_is_streaming = 2;
+    return 0;
+}
+
 static const JamHostApi g_default_host_api = {
     .abi_version = JAM_AOT_ABI_VERSION,
     .reserved = 0,
@@ -1516,6 +1696,11 @@ static const JamHostApi g_default_host_api = {
     .qjs_guard_str = jam_qjs_bridge_guard_str,
     .qjs_guard_bool = jam_qjs_bridge_guard_bool,
     .qjs_box_bool = jam_qjs_bridge_box_bool,
+    .req_body_read = host_req_body_read,
+    .res_stream_open = host_res_stream_open,
+    .res_stream_write = host_res_stream_write,
+    .res_stream_close = host_res_stream_close,
+    .res_stream_error = host_res_stream_error,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -1550,7 +1735,12 @@ _Static_assert(offsetof(JamHostApi, arena_array_push) == 304u, "JamHostApi.arena
 _Static_assert(offsetof(JamHostApi, qjs_guard_str) == 312u, "JamHostApi.qjs_guard_str offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_guard_bool) == 320u, "JamHostApi.qjs_guard_bool offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_box_bool) == 328u, "JamHostApi.qjs_box_bool offset drift");
-_Static_assert(sizeof(JamHostApi) == 336u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, req_body_read) == 336u, "JamHostApi.req_body_read offset drift");
+_Static_assert(offsetof(JamHostApi, res_stream_open) == 344u, "JamHostApi.res_stream_open offset drift");
+_Static_assert(offsetof(JamHostApi, res_stream_write) == 352u, "JamHostApi.res_stream_write offset drift");
+_Static_assert(offsetof(JamHostApi, res_stream_close) == 360u, "JamHostApi.res_stream_close offset drift");
+_Static_assert(offsetof(JamHostApi, res_stream_error) == 368u, "JamHostApi.res_stream_error offset drift");
+_Static_assert(sizeof(JamHostApi) == 376u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
@@ -1559,7 +1749,10 @@ _Static_assert(offsetof(JamRequestCtx, pending_lo) == 120u, "JamRequestCtx.pendi
 _Static_assert(offsetof(JamRequestCtx, pending_tag) == 136u, "JamRequestCtx.pending_tag offset drift");
 _Static_assert(offsetof(JamRequestCtx, interrupt_flag) == 448u, "JamRequestCtx.interrupt_flag offset drift");
 _Static_assert(offsetof(JamRequestCtx, sched_outbox) == 472u, "JamRequestCtx.sched_outbox offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 480u, "JamRequestCtx size drift");
+_Static_assert(offsetof(JamRequestCtx, req_body_off) == 480u, "JamRequestCtx.req_body_off offset drift");
+_Static_assert(offsetof(JamRequestCtx, has_req_body) == 488u, "JamRequestCtx.has_req_body offset drift");
+_Static_assert(offsetof(JamRequestCtx, res_is_streaming) == 492u, "JamRequestCtx.res_is_streaming offset drift");
+_Static_assert(sizeof(JamRequestCtx) == 496u, "JamRequestCtx size drift");
 _Static_assert(offsetof(JamSchedEvent, kind) == 0u, "JamSchedEvent.kind offset drift");
 _Static_assert(offsetof(JamSchedEvent, stream_id) == 4u, "JamSchedEvent.stream_id offset drift");
 _Static_assert(offsetof(JamSchedEvent, op_id) == 8u, "JamSchedEvent.op_id offset drift");
