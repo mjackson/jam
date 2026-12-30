@@ -46,7 +46,7 @@ from proc_mem import process_tree_memory_kb  # noqa: E402
 _VALID_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _POS_INT_RE = re.compile(r"[1-9][0-9]*")
 _MEM_RE = re.compile(r"[1-9][0-9]*(kb|mb|gb)")
-_DENSITY_WORKLOADS: tuple[str, ...] = ("js_light", "js_heavy")
+_DENSITY_WORKLOADS: tuple[str, ...] = ("hello", "js_light", "js_heavy")
 _OPTION_KEYS: frozenset[str] = frozenset(
     {"workloads", "counts", "rounds", "tight-memory", "tight-requests", "tight-concurrency"}
 )
@@ -95,7 +95,7 @@ def parse_options(flags: dict[str, str]) -> dict[str, Any]:
     workloads = (
         unique(flags["workloads"].split(","))
         if "workloads" in flags
-        else list(_DENSITY_WORKLOADS)
+        else ["js_light", "js_heavy"]
     )
     for w in workloads:
         if w not in _DENSITY_WORKLOADS:

@@ -446,12 +446,15 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     int32_t has_ns = 0;
     (void)jam_sandbox_apply_zygote(&has_ns);
     *out_has_ns = has_ns;
+    (void)setenv("TZ", "UTC", 1);
+    tzset();
     trim_heap_before_fork();
     return 0;
 }
 
 int32_t jam_zygote_prewarm_qjs(void) {
     if (g_zygote_qjs_ctx) return 0;
+    if (jam_crypto_init() != 0) return -1;
     release_zygote_qjs();
     JamQjsRuntime *zrt = jam_qjs_runtime_new(16u * 1024u * 1024u);
     JamQjsContext *zctx = zrt ? jam_qjs_context_new(zrt) : NULL;
@@ -1005,12 +1008,8 @@ JamWorkerRt *jam_worker_rt_open(
         return NULL;
     }
 
-    /* Pre-initialize OpenSSL 3 default provider & DRBG and pin worker timezone to UTC
-     * in this forked worker BEFORE seccomp-bpf sealing so WebCrypto and Date/localtime_r
-     * work without relaxing the zero-FS seccomp allowlist (glibc skips /etc/localtime when
-     * TZ is explicitly set to "UTC"). */
-    (void)setenv("TZ", "UTC", 1);
-    tzset();
+    /* Pre-initialize OpenSSL 3 default provider & DRBG in this forked worker BEFORE
+     * seccomp-bpf sealing if not already initialized pre-fork in jam_zygote_prewarm_qjs. */
     int pre_pure_aot = (flags & JAM_WORKER_FLAG_PURE_AOT) != 0u
         && fallback_len == 0u
         && thunk_count == 0u;
@@ -1239,6 +1238,10 @@ int32_t jam_worker_rt_has_qjs(const JamWorkerRt *rt) {
     return (rt && rt->qjs_ctx) ? 1 : 0;
 }
 
+int32_t jam_worker_has_pending_logs(const JamWorkerRt *rt) {
+    return (rt && rt->qjs_ctx) ? jam_qjs_has_pending_logs(rt->qjs_ctx) : 0;
+}
+
 void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb, uint32_t max_response_bytes) {
     if (!rt) return;
     if (qjs_kb > 0 && rt->qjs_rt) {
@@ -1258,9 +1261,7 @@ void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_k
 }
 
 void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt) {
-    if (rt && rt->qjs_ctx) {
-        jam_qjs_run_gc(rt->qjs_ctx);
-    }
+    (void)rt;
     trim_heap_pages();
 }
 

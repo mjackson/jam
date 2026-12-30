@@ -356,6 +356,10 @@ class DensityReportTests(unittest.TestCase):
             self.assertIn(headers, ({"Host": "t0.test"}, {"Host": "t1.test"}))
         cfg = density_ab._build_tenant_config("a.jam", 2)
         self.assertEqual(cfg["max_workers"], 2)
+        opts = density_ab.parse_options({"workloads": "hello,js_light,js_heavy"})
+        self.assertEqual(opts["workloads"], ["hello", "js_light", "js_heavy"])
+        default_opts = density_ab.parse_options({})
+        self.assertEqual(default_opts["workloads"], ["js_light", "js_heavy"])
 
 
 if __name__ == "__main__":

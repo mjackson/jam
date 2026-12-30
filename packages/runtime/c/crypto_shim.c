@@ -14,7 +14,6 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static inline uint32_t read_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -27,11 +26,10 @@ static inline void write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static pid_t g_crypto_init_pid = 0;
+static int g_crypto_initialized = 0;
 
 int jam_crypto_init(void) {
-    pid_t pid = getpid();
-    if (g_crypto_init_pid == pid) {
+    if (g_crypto_initialized) {
         return 0;
     }
     /* Never read /etc/ssl/openssl.cnf inside sandboxed workers (seccomp zero-FS). */
@@ -49,7 +47,7 @@ int jam_crypto_init(void) {
     uint8_t seed_probe = 0;
     if (RAND_bytes(&seed_probe, 1) != 1) return -1;
     OPENSSL_cleanse(&seed_probe, 1);
-    g_crypto_init_pid = pid;
+    g_crypto_initialized = 1;
     return 0;
 }
 
