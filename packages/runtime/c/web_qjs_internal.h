@@ -420,7 +420,18 @@ void *jam_web_console_state_new(void);
 void jam_web_console_state_free(void *st);
 JSValue jam_web_build_console(JSContext *ctx, JamWebCtx *wc);
 
-/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`, `node:process`, `node:timers`) implemented in node_qjs.c / node_*_qjs.c. */
+/* Precompiled JS/TS built-in module registry exported by packages/web/src/web_builtins_gen.blood. */
+extern int32_t jam_web_builtin_has(const uint8_t *name, size_t name_len);
+extern int32_t jam_web_builtin_bytecode(
+    const uint8_t *name,
+    size_t name_len,
+    uint8_t *out,
+    size_t out_cap,
+    uint64_t *out_len,
+    size_t out_len_cap
+);
+
+/* Node built-in modules (`node:events`, `node:util`, `node:buffer`, `node:test`, `node:process`, `node:timers`, `node:assert`, plus precompiled JS/TS built-ins) implemented in node_qjs.c / node_*_qjs.c / packages/web/builtins/. */
 JSValue jam_web_build_process(JSContext *ctx, JamWebCtx *wc);
 JSValue jam_node_fn_set_immediate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JSValue jam_node_fn_clear_immediate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);

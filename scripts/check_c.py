@@ -30,6 +30,11 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 
+# Policy: New `node_*_qjs.c` and `web_*_qjs.c` built-in implementation files are frozen.
+# Implement new JS-facing Web and Node built-ins in TypeScript/JavaScript under
+# `packages/web/builtins/` (precompiled via `make gen-builtins`), delegating untrusted
+# byte parsing and hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
+# See AGENTS.md §1.
 ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/aot_abi.c",
     "packages/runtime/c/aot_abi.h",
@@ -70,6 +75,12 @@ ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/zygote.h",
 )
 ALLOWED_SET: frozenset[str] = frozenset(ALLOWED_FILES)
+
+# C LOC ratchets: these ceilings may only stay flat or decrease as legacy C built-ins
+# migrate to `packages/web/builtins/` + Blood `@c_fn` primitives.
+MAX_FIRST_PARTY_C_LOC: int = 40480
+MAX_BUILTIN_QJS_C_LOC: int = 29293
+BUILTIN_QJS_C_RE = re.compile(r"^packages/runtime/c/(node|web)_.*qjs(_internal)?\.(c|h)$")
 
 C_EXTENSIONS: frozenset[str] = frozenset(
     {".c", ".h", ".cc", ".cpp", ".cxx", ".S", ".s", ".inc", ".inl"}
@@ -399,9 +410,30 @@ def main() -> int:
             )
         return 1
 
-    # 2. Report first-party C line count (informational).
+    # 2. Enforce first-party C & built-in QJS C LOC ratchets.
     total_loc = count_loc(repo_root, actual_files)
-    print(f"check-c: first-party runtime C LOC = {total_loc}")
+    builtin_files = [rel for rel in actual_files if BUILTIN_QJS_C_RE.match(rel)]
+    builtin_loc = count_loc(repo_root, builtin_files)
+    print(
+        f"check-c: first-party runtime C LOC = {total_loc} / {MAX_FIRST_PARTY_C_LOC} max "
+        f"(built-in QJS C LOC = {builtin_loc} / {MAX_BUILTIN_QJS_C_LOC} max, {len(builtin_files)} files)"
+    )
+    if total_loc > MAX_FIRST_PARTY_C_LOC:
+        print(
+            f"FAIL: first-party runtime C LOC ({total_loc}) exceeds ratchet ceiling "
+            f"({MAX_FIRST_PARTY_C_LOC}). Put new JS-facing built-ins in packages/web/builtins/ "
+            "and hot/untrusted byte logic in Blood (see AGENTS.md §1).",
+            file=sys.stderr,
+        )
+        return 1
+    if builtin_loc > MAX_BUILTIN_QJS_C_LOC:
+        print(
+            f"FAIL: built-in QJS C LOC ({builtin_loc}) exceeds ratchet ceiling "
+            f"({MAX_BUILTIN_QJS_C_LOC}). Put new JS-facing built-ins in packages/web/builtins/ "
+            "and hot/untrusted byte logic in Blood (see AGENTS.md §1).",
+            file=sys.stderr,
+        )
+        return 1
 
     # 3. Forbid unsafe libc functions & analyzer/diagnostic-suppression pragmas.
     api_matches, pragma_matches = scan_forbidden_patterns(repo_root, actual_files)
