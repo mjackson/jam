@@ -278,6 +278,56 @@ static JSValue op_url_can_parse(JSContext *ctx, JSValueConst this_val, int argc,
     return JS_NewBool(ctx, ok != 0);
 }
 
+static JSValue op_url_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_NULL;
+    uint32_t field_id = 0u;
+    if (JS_ToUint32(ctx, &field_id, argv[0]) < 0) return JS_EXCEPTION;
+    size_t href_len = 0u, val_len = 0u;
+    const char *href_cs = JS_ToCStringLen(ctx, &href_len, argv[1]);
+    if (!href_cs) return JS_EXCEPTION;
+    const char *val_cs = JS_ToCStringLen(ctx, &val_len, argv[2]);
+    if (!val_cs) {
+        JS_FreeCString(ctx, href_cs);
+        return JS_EXCEPTION;
+    }
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_url_set(
+        field_id,
+        ops_safe_cp((const uint8_t *)href_cs, href_len), href_len,
+        ops_safe_cp((const uint8_t *)val_cs, val_len), val_len,
+        buf, cap, &olen, 1u
+    );
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        JS_FreeCString(ctx, val_cs);
+        JS_FreeCString(ctx, href_cs);
+        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
+    }
+    if (rc == -2 && olen > cap) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) {
+            JS_FreeCString(ctx, val_cs);
+            JS_FreeCString(ctx, href_cs);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        cap = (size_t)olen;
+        rc = jam_web_url_set(
+            field_id,
+            ops_safe_cp((const uint8_t *)href_cs, href_len), href_len,
+            ops_safe_cp((const uint8_t *)val_cs, val_len), val_len,
+            buf, cap, &olen, 1u
+        );
+    }
+    JS_FreeCString(ctx, val_cs);
+    JS_FreeCString(ctx, href_cs);
+    JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NULL;
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
 static JSValue op_urlsp_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1) return ops_return_u8(ctx, NULL, 0u);
@@ -505,6 +555,46 @@ static JSValue op_text_decode(JSContext *ctx, JSValueConst this_val, int argc, J
     return res;
 }
 
+static JSValue op_urlsp_serialize(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NewStringLen(ctx, "", 0u);
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[0], 0, &ptr, &len, &keep);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_urlsp_serialize(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        JS_FreeValue(ctx, keep);
+        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
+    }
+    if (rc == -2 && olen > cap) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) {
+            JS_FreeValue(ctx, keep);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        cap = (size_t)olen;
+        rc = jam_web_urlsp_serialize(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
+    }
+    JS_FreeValue(ctx, keep);
+    JSValue res = (rc == 0 && olen <= cap)
+        ? JS_NewStringLen(ctx, (const char *)ops_safe_cp(buf, (size_t)olen), (size_t)olen)
+        : JS_NULL;
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
+static JSValue op_urlsp_sort(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return ops_return_u8(ctx, NULL, 0u);
+    return call_utf16_op(ctx, argv[0], jam_web_urlsp_sort);
+}
+
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
@@ -517,7 +607,10 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("domExceptionCode", 1, op_dom_exception_code),
     JS_CFUNC_DEF("urlParse", 3, op_url_parse),
     JS_CFUNC_DEF("urlCanParse", 3, op_url_can_parse),
+    JS_CFUNC_DEF("urlSet", 3, op_url_set),
     JS_CFUNC_DEF("urlspParse", 1, op_urlsp_parse),
+    JS_CFUNC_DEF("urlspSerialize", 1, op_urlsp_serialize),
+    JS_CFUNC_DEF("urlspSort", 1, op_urlsp_sort),
     JS_CFUNC_DEF("btoaUtf16", 1, op_btoa_utf16),
     JS_CFUNC_DEF("atobUtf16", 1, op_atob_utf16),
     JS_CFUNC_DEF("textEncodeUtf16", 1, op_text_encode_utf16),

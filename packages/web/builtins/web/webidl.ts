@@ -251,6 +251,62 @@
     return _String(v);
   }
 
+  function toUSVString(v: any): string {
+    const s = toWebIDLString(v);
+    const n = s.length;
+    let firstSurrogate = -1;
+    for (let i = 0; i < n; i++) {
+      const cu = _strCharCodeAt(s, i);
+      if (cu >= 0xd800 && cu <= 0xdfff) {
+        if (cu <= 0xdbff && i + 1 < n) {
+          const next = _strCharCodeAt(s, i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            i++;
+            continue;
+          }
+        }
+        firstSurrogate = i;
+        break;
+      }
+    }
+    if (firstSurrogate < 0) return s;
+    let out = _strSlice(s, 0, firstSurrogate);
+    for (let i = firstSurrogate; i < n; i++) {
+      const cu = _strCharCodeAt(s, i);
+      if (cu >= 0xd800 && cu <= 0xdbff) {
+        if (i + 1 < n) {
+          const next = _strCharCodeAt(s, i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            out += _strFromCharCode(cu, next);
+            i++;
+            continue;
+          }
+        }
+        out += "\uFFFD";
+      } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+        out += "\uFFFD";
+      } else {
+        out += _strFromCharCode(cu);
+      }
+    }
+    return out;
+  }
+
+  const _IteratorPrototype = _getProtoOf(_getProtoOf((new _Array(0))[_symIterator]()));
+  const _reflectOwnKeys = Reflect.ownKeys;
+
+  function createWebIteratorPrototype(tagName: string, nextFn: any): any {
+    const iterProto = _objectCreate(_IteratorPrototype);
+    defineWebMethod(iterProto, "next", nextFn, 0);
+    _defineProperty(iterProto, _symToStringTag, {
+      value: tagName,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    return iterProto;
+  }
+
   function toWebIDLDictionary(v: any, fnName: string): any {
     if (v === undefined || v === null) {
       return _objectCreate(null);
@@ -662,6 +718,7 @@
   W.objectIs = _objectIs;
   W.reflectApply = _reflectApply;
   W.reflectConstruct = _reflectConstruct;
+  W.reflectOwnKeys = _reflectOwnKeys;
   W.fnBind = _fnBind;
   W.fnCall = _fnCall;
   W.uncurry = _uncurry;
@@ -756,6 +813,8 @@
   W.defineWebMethod = defineWebMethod;
   W.defineWebConstant = defineWebConstant;
   W.toWebIDLString = toWebIDLString;
+  W.toUSVString = toUSVString;
+  W.createWebIteratorPrototype = createWebIteratorPrototype;
   W.toWebIDLDictionary = toWebIDLDictionary;
   W.isArrayBuffer = isArrayBuffer;
   W.isSharedArrayBuffer = isSharedArrayBuffer;

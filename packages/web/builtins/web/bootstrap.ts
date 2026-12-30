@@ -24,19 +24,14 @@
   const _DOMException = ops._.DOMException;
   const _String = String;
   const _Number = Number;
-  const _isArray = Array.isArray;
   const _Promise = Promise;
   const _promiseResolve: any = _uncurry(Promise.resolve);
   const _promiseThen: any = _uncurry(Promise.prototype.then);
-  const _encodeURIComponent = encodeURIComponent;
   const _Uint8Array = Uint8Array;
   const _ArrayBuffer = ArrayBuffer;
   const _isView = ArrayBuffer.isView;
   const _parseJSON = JSON.parse;
   const _stringifyJSON = JSON.stringify;
-  const _WeakMap = WeakMap;
-  const _wmGet: any = _uncurry(WeakMap.prototype.get);
-  const _wmSet: any = _uncurry(WeakMap.prototype.set);
 
   const _strFromCharCode = String.fromCharCode;
   const _strToLowerCase: any = _uncurry(String.prototype.toLowerCase);
@@ -69,12 +64,8 @@
   const _opsClearTimer = ops.clearTimer;
   const _opsQueueMicrotask = ops.queueMicrotask;
   const _opsPushLog = ops.pushLog;
-  const _opsUrlParse = ops.urlParse;
-  const _opsUrlCanParse = ops.urlCanParse;
-  const _opsUrlspParse = ops.urlspParse;
 
   const _bootMonoNs: number = _opsClockMonoNs();
-  const _uspPairsMap = new _WeakMap();
 
   function defineGlobal(name: string, value: any): void {
     _defineProperty(g, name, {
@@ -205,21 +196,6 @@
     return out;
   }
 
-  function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): string {
-    const buf = _taBuffer(bytes);
-    const baseOff = _taByteOffset(bytes);
-    return decodeUtf8Bytes(new _Uint8Array(buf, baseOff + start, end - start));
-  }
-
-  function readU32Le(bytes: Uint8Array, off: number): number {
-    return (
-      bytes[off] |
-      (bytes[off + 1] << 8) |
-      (bytes[off + 2] << 16) |
-      (bytes[off + 3] << 24)
-    ) >>> 0;
-  }
-
   function toU8(input: any): Uint8Array {
     if (isUint8ArrayBrand(input)) {
       return new _Uint8Array(_taBuffer(input), _taByteOffset(input), _taByteLength(input));
@@ -232,185 +208,6 @@
     }
     return new _Uint8Array(0);
   }
-
-  // ---- URL / URLSearchParams (backed by Blood `jam_web_url*`) ----
-  function decodePairs(packed: Uint8Array): [string, string][] {
-    const pairs: [string, string][] = [];
-    const plen = _taLength(packed);
-    if (plen < 4) return pairs;
-    const count = readU32Le(packed, 0);
-    let off = 4;
-    let outIdx = 0;
-    for (let i = 0; i < count; i++) {
-      if (off + 4 > plen) break;
-      const klen = readU32Le(packed, off);
-      off += 4;
-      if (off + klen > plen) break;
-      const k = decodeUtf8Slice(packed, off, off + klen);
-      off += klen;
-      if (off + 4 > plen) break;
-      const vlen = readU32Le(packed, off);
-      off += 4;
-      if (off + vlen > plen) break;
-      const v = decodeUtf8Slice(packed, off, off + vlen);
-      off += vlen;
-      arrSet(pairs, outIdx++, [k, v]);
-    }
-    return pairs;
-  }
-
-  class URLSearchParams {
-    constructor(init: any = "") {
-      const pairs: [string, string][] = [];
-      if (init !== undefined && init !== null && init !== "") {
-        if (typeof init === "string") {
-          const decoded = decodePairs(_opsUrlspParse(init));
-          _wmSet(_uspPairsMap, this, decoded);
-          return;
-        }
-        const existing = _wmGet(_uspPairsMap, init);
-        if (existing !== undefined) {
-          for (let i = 0; i < existing.length; i++) {
-            arrSet(pairs, i, [existing[i][0], existing[i][1]]);
-          }
-        } else if (_isArray(init)) {
-          for (let i = 0; i < init.length; i++) {
-            arrSet(pairs, i, [toWebIDLString(init[i][0]), toWebIDLString(init[i][1])]);
-          }
-        } else if (typeof init === "object") {
-          const ks = _keys(init);
-          for (let i = 0; i < ks.length; i++) {
-            const k = ks[i];
-            arrSet(pairs, i, [k, toWebIDLString(init[k])]);
-          }
-        }
-      }
-      _wmSet(_uspPairsMap, this, pairs);
-    }
-    get(name: any): string | null {
-      const pairs = _wmGet(_uspPairsMap, this);
-      if (pairs === undefined) throw new _TypeError("Illegal invocation");
-      const k = toWebIDLString(name);
-      for (let i = 0; i < pairs.length; i++) {
-        if (pairs[i][0] === k) return pairs[i][1];
-      }
-      return null;
-    }
-    getAll(name: any): string[] {
-      const pairs = _wmGet(_uspPairsMap, this);
-      if (pairs === undefined) throw new _TypeError("Illegal invocation");
-      const k = toWebIDLString(name);
-      const res: string[] = [];
-      let n = 0;
-      for (let i = 0; i < pairs.length; i++) {
-        if (pairs[i][0] === k) arrSet(res, n++, pairs[i][1]);
-      }
-      return res;
-    }
-    has(name: any): boolean {
-      const pairs = _wmGet(_uspPairsMap, this);
-      if (pairs === undefined) throw new _TypeError("Illegal invocation");
-      const k = toWebIDLString(name);
-      for (let i = 0; i < pairs.length; i++) {
-        if (pairs[i][0] === k) return true;
-      }
-      return false;
-    }
-    append(name: any, value: any): void {
-      const pairs = _wmGet(_uspPairsMap, this);
-      if (pairs === undefined) throw new _TypeError("Illegal invocation");
-      arrSet(pairs, pairs.length, [toWebIDLString(name), toWebIDLString(value)]);
-    }
-    toString(): string {
-      const pairs = _wmGet(_uspPairsMap, this);
-      if (pairs === undefined) throw new _TypeError("Illegal invocation");
-      const parts: string[] = [];
-      for (let i = 0; i < pairs.length; i++) {
-        arrSet(
-          parts,
-          i,
-          _encodeURIComponent(pairs[i][0]) + "=" + _encodeURIComponent(pairs[i][1])
-        );
-      }
-      return _arrJoin(parts, "&");
-    }
-  }
-  defineGlobal("URLSearchParams", URLSearchParams);
-
-  function decodeUrlParts(packed: Uint8Array): string[] {
-    const out: string[] = [];
-    const plen = _taLength(packed);
-    let off = 0;
-    for (let i = 0; i < 11; i++) {
-      if (off + 4 > plen) {
-        arrSet(out, i, "");
-        continue;
-      }
-      const flen = readU32Le(packed, off);
-      off += 4;
-      if (off + flen > plen) {
-        arrSet(out, i, "");
-        break;
-      }
-      arrSet(out, i, decodeUtf8Slice(packed, off, off + flen));
-      off += flen;
-    }
-    return out;
-  }
-
-  class URL {
-    href: string;
-    origin: string;
-    protocol: string;
-    username: string;
-    password: string;
-    host: string;
-    hostname: string;
-    port: string;
-    pathname: string;
-    search: string;
-    hash: string;
-    searchParams: URLSearchParams;
-    constructor(input: any, base: any = undefined) {
-      const hasBase = base !== undefined;
-      const packed = _opsUrlParse(
-        toWebIDLString(input),
-        hasBase,
-        hasBase ? toWebIDLString(base) : ""
-      );
-      if (packed === null) {
-        throw new _TypeError("Invalid URL");
-      }
-      const p = decodeUrlParts(packed);
-      this.href = p[0];
-      this.origin = p[1];
-      this.protocol = p[2];
-      this.username = p[3];
-      this.password = p[4];
-      this.host = p[5];
-      this.hostname = p[6];
-      this.port = p[7];
-      this.pathname = p[8];
-      this.search = p[9];
-      this.hash = p[10];
-      this.searchParams = new URLSearchParams(this.search);
-    }
-    toString(): string {
-      return this.href;
-    }
-    toJSON(): string {
-      return this.href;
-    }
-    static canParse(input: any, base: any = undefined): boolean {
-      const hasBase = base !== undefined;
-      return !!_opsUrlCanParse(
-        toWebIDLString(input),
-        hasBase,
-        hasBase ? toWebIDLString(base) : ""
-      );
-    }
-  }
-  defineGlobal("URL", URL);
 
   // ---- Response (null-proto headers; preserves binary & __jamStreamPull bodies) ----
   class Response {

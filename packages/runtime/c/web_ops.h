@@ -45,8 +45,22 @@ int32_t jam_web_url_can_parse(
     const uint8_t *input, size_t input_len,
     uint32_t has_base,
     const uint8_t *base, size_t base_len);
+int32_t jam_web_url_set(
+    uint32_t field_id,
+    const uint8_t *href, size_t href_len,
+    const uint8_t *val, size_t val_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
 int32_t jam_web_urlsp_parse(
     const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_urlsp_serialize(
+    const uint8_t *packed, size_t packed_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_urlsp_sort(
+    const uint8_t *packed, size_t packed_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
 int32_t jam_web_text_encode_utf16(
