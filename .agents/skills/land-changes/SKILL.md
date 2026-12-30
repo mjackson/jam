@@ -18,8 +18,8 @@ End-to-end procedure for verifying, adversarially reviewing, and landing a chang
 
 1. **Choose checkout style:**
    - For straightforward single-stream changes, you may work directly on `main` in the primary repository checkout.
-   - For parallel sessions, multi-agent work, or longer experiments, work in an isolated sibling worktree (`../jam-<topic>`) branched off `origin/main` so concurrent work does not collide.
-2. **One focused change per increment:** Keep each commit/push (or PR) scoped to a single feature, bug fix, WPT suite, or AOT compiler step. Split unrelated changes into separate commits or pushes.
+   - For parallel sessions, multi-agent work, or longer experiments, work in an isolated sibling worktree (`../jam-<topic>`) branched off `origin/main` so concurrent work does not collide, and run `python3 scripts/worktree_setup.py` immediately after creating it (links pinned `.cache/wpt` and installs pnpm workspace deps). See [parallel-swarm](../parallel-swarm/SKILL.md) for wave-batch landing, hotspot ownership, and cross-stage pipelining.
+2. **One focused change per increment (or cohesive wave batch):** Keep each commit scoped to a single feature, bug fix, WPT suite, or AOT compiler step. For multi-agent parallel waves, 2–4 cohesive same-wave commits may be integrated onto one wave integration branch (preserving clean per-task commits) to run a single `make verify-full` and combined adversarial audit instead of serializing full verification per commit.
 3. **Apply companion skills when user-facing:**
    - Run `make-changes` (`.agents/skills/make-changes/SKILL.md`) to add/update `.changes/[major|minor|patch].<short-description>.md` for user-facing changes (skip for internal refactors, test-only, CI, or agent-skill changes).
    - Run `update-docs` (`.agents/skills/update-docs/SKILL.md`) to update affected docs, examples, and Appendices A/B in the same change.
@@ -28,7 +28,7 @@ End-to-end procedure for verifying, adversarially reviewing, and landing a chang
 
 Because the main workflow pushes directly to `main` without waiting on PR CI, local gates are the primary safety net. Run `git fetch origin --prune` first so monotonic ratchet checks compare against the latest `origin/main`, and run `make gen-builtins` if `packages/web/builtins/` sources or `manifest.json` changed:
 
-- **All non-docs changes (unconditional):** You **MUST** run `make verify-full` cleanly after your final edit before pushing. It runs the full suite sequentially (safe under `make -j`): `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, `make check-ratchets`, `make test-san`, `make test-apps`, `make package`, and `make check-size`. Do not substitute `make verify` or partial targets as the final pre-push gate (use `make verify` only for fast inner-loop checks while iterating).
+- **All non-docs changes (unconditional):** You **MUST** run `make verify-full` cleanly after your final edit before pushing. It runs the full suite sequentially (safe under `make -j`): `python3 tests/harness/run_tests.py --preflight`, `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, `make check-ratchets`, `make test-san`, `make test-apps`, `make package`, and `make check-size`. Do not substitute `make verify` or partial targets as the final pre-push gate (use `make verify` only for fast inner-loop checks while iterating).
 - **Strictly docs-only changes** (every modified, deleted, renamed — both old and new paths — and untracked new file matches the `ci.yml` docs-only allowlist and `README.md`, `ROADMAP.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.md` remain present): run `make changes-validate` (if `.changes/` changed) and verify relative links and references.
 
 Never suppress warnings, add `xfail`/`skip` entries for regressions, downgrade AOT tiers, or loosen any ceiling/floor to make a gate pass.
@@ -37,7 +37,7 @@ Never suppress warnings, add `xfail`/`skip` entries for regressions, downgrade A
 
 Before pushing to `main` (or opening/merging a PR), launch **at least two independent, read-only `research` subagents in parallel** with fresh contexts (do not reuse the author context) to audit `git diff origin/main` **plus** `git status --short` (reading any untracked new files directly so nothing is missed before committing). Give each subagent an explicit **adversarial mandate**: actively try to break the code, find bugs, bypass invariants, and report concrete file paths, line numbers, reproduction scenarios, and recommended fixes.
 
-Pick **at least two non-overlapping angles** matching the diff (use **all three** for cross-cutting changes touching C/FFI, Blood/built-ins, and CI/ratchets):
+Pick **two non-overlapping angles by default** (folding hygiene/ratchets into A/B); add the **third** auditor only for cross-cutting changes touching C/FFI, sandbox, and CI/ratchets simultaneously. Instruct every auditor to return a concise structured report (`<= 15 lines` when clean, citing concrete file:line evidence for defects):
 
 ### Angle A — Systems, Memory Safety & C/FFI Boundary Auditor
 - QuickJS `JSValue` refcount leaks, missing `JS_FreeValue` on error/exception paths, dangling pointers, detached `ArrayBuffer`/`TypedArray` bugs, unchecked `JS_IsException`.
@@ -58,7 +58,7 @@ Pick **at least two non-overlapping angles** matching the diff (use **all three*
 - Inspect and verify every reported finding directly in the code.
 - Fix all real bugs, boundary violations, and ratchet loopholes (never dismiss real defects as "follow-ups" without user approval).
 - Re-run `make verify-full` after fixes on any non-docs change (or the docs-only checks for strictly docs-only changes).
-- If fixes involved substantial logic or architectural changes, run a quick second audit pass over the updated diff.
+- If fixes involved substantial logic or architectural changes, message the **existing** auditor via `send_message` for a focused re-check rather than spawning fresh 3rd/4th re-audit subagents. For tiny mechanical fixes, verify directly with the relevant test/gate.
 
 ## Step 4 — Human-Approval Boundary
 
@@ -83,6 +83,7 @@ Write concise, descriptive commit messages with zero AI/agent attribution. Never
 ### When working directly on `main`
 ```sh
 git fetch origin --prune && git rebase origin/main
+# For non-interactive conflict continuation, use: GIT_EDITOR=true git rebase --continue
 # If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
 git push origin main
 ```
@@ -90,6 +91,7 @@ git push origin main
 ### When working in a sibling worktree (`../jam-<topic>`)
 ```sh
 git fetch origin --prune && git rebase origin/main
+# For non-interactive conflict continuation, use: GIT_EDITOR=true git rebase --continue
 # If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
 git push origin HEAD:main
 git -C <main-repo-dir> fetch origin --prune
@@ -110,6 +112,7 @@ Use a PR when contributing from a fork/external account (enforced by GitHub's `P
 
 ```sh
 git fetch origin --prune && git rebase origin/main
+# For non-interactive conflict continuation, use: GIT_EDITOR=true git rebase --continue
 # If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
 git push -u origin <topic>   # or --force-with-lease after rebasing
 gh pr create --base main --title "<concise title>" --body "<summary, ratchet/LOC deltas, adversarial audit summary, verification output>"

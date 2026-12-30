@@ -87,6 +87,7 @@ verify:
 	$(MAKE) check-ratchets
 
 verify-full:
+	python3 tests/harness/run_tests.py --preflight
 	$(MAKE) verify
 	$(MAKE) test-san
 	$(MAKE) test-apps

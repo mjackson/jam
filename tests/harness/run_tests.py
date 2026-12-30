@@ -231,6 +231,24 @@ def _run_node_esm(
     return json.loads(result_path.read_text(encoding="utf-8"))
 
 
+def _check_app_deps_preflight(app_filter: str | None = None) -> None:
+    if not APPS_DIR.is_dir():
+        raise RuntimeError(f"tests/apps directory not found at {APPS_DIR}")
+    from worktree_setup import find_missing_app_deps  # noqa: E402
+
+    missing, corrupt = find_missing_app_deps(REPO_ROOT, app_filter=app_filter)
+    if corrupt:
+        raise RuntimeError(
+            f"Invalid tests/apps package.json: {', '.join(corrupt)}"
+        )
+    if missing:
+        raise RuntimeError(
+            "Missing tests/apps npm dependencies "
+            f"({', '.join(missing)}). Run 'python3 scripts/worktree_setup.py' "
+            "(or 'pnpm install --frozen-lockfile --ignore-scripts') first."
+        )
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Run differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E) app tests.",
@@ -240,11 +258,20 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--esm-only", action="store_true", help="Skip Layer 3 Jam HTTP E2E and security tests."
     )
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Check that tests/apps npm dependencies are installed and exit.",
+    )
     args = parser.parse_args(argv)
     if args.app is not None and not args.app:
         raise RuntimeError("Missing value for --app")
     app_filter: str | None = args.app
     skip_layer3: bool = args.esm_only
+
+    _check_app_deps_preflight(app_filter)
+    if args.preflight:
+        return 0
 
     if not JAM_BIN.exists():
         raise RuntimeError(f"jam binary not found at {JAM_BIN}; run 'make build' first")

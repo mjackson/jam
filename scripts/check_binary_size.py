@@ -285,6 +285,27 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 0 if args.warn_only else 1
+
+    near_limit: list[str] = []
+    if bin_bytes * 100 >= budget["max_bin_bytes"] * 95:
+        rem = budget["max_bin_bytes"] - bin_bytes
+        near_limit.append(
+            f"{member_name} is at {bin_bytes / budget['max_bin_bytes'] * 100.0:.1f}% "
+            f"of max_bin_bytes ({rem:,} B remaining)"
+        )
+    if archive_bytes * 100 >= budget["max_archive_bytes"] * 95:
+        rem = budget["max_archive_bytes"] - archive_bytes
+        near_limit.append(
+            f"{archive_path.name} is at {archive_bytes / budget['max_archive_bytes'] * 100.0:.1f}% "
+            f"of max_archive_bytes ({rem:,} B remaining)"
+        )
+    if near_limit:
+        print(
+            f"NOTE: binary-size[{target}] nearing cap: {'; '.join(near_limit)}. "
+            "Other release targets (e.g., linux-x64/linux-arm64) may have tighter headroom; "
+            "watch compiler/web emitter growth early.",
+            file=sys.stderr,
+        )
     return 0
 
 
