@@ -17,12 +17,8 @@
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
 
-  function _isBlob(v: any): boolean {
-    return W.isBlob ? W.isBlob(v) : false;
-  }
-  function _isFile(v: any): boolean {
-    return W.isFile ? W.isFile(v) : false;
-  }
+  const _isBlob = W.isBlob;
+  const _isFile = W.isFile;
   const _dateNow = W.dateNow;
 
   const _defineWebInterface = W.defineWebInterface;

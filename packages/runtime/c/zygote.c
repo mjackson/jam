@@ -457,7 +457,7 @@ int32_t jam_zygote_prewarm_qjs(void) {
     if (jam_crypto_init() != 0) return -1;
     release_zygote_qjs();
     JamQjsRuntime *zrt = jam_qjs_runtime_new(16u * 1024u * 1024u);
-    JamQjsContext *zctx = zrt ? jam_qjs_context_new_prewarm(zrt) : NULL;
+    JamQjsContext *zctx = zrt ? jam_qjs_context_new(zrt) : NULL;
     if (zctx) {
         jam_qjs_run_gc(zctx);
         jam_qjs_immortalize_prefork(zrt);

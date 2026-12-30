@@ -20,7 +20,6 @@ void jam_qjs_snapshot_baseline(JamQjsRuntime *rt);
 void jam_qjs_immortalize_prefork(JamQjsRuntime *rt);
 void jam_qjs_runtime_free(JamQjsRuntime *rt);
 JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt);
-JamQjsContext *jam_qjs_context_new_prewarm(JamQjsRuntime *rt);
 JamQjsContext *jam_qjs_context_new_bare(JamQjsRuntime *rt);
 void jam_qjs_context_free(JamQjsContext *ctx);
 

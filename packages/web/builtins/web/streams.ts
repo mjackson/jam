@@ -1607,7 +1607,6 @@
             let chunk2 = chunk;
             if (!canceled1 && !canceled2 && cloneForBranch2) {
               try {
-                W.ensureLoaded("web/clone");
                 chunk2 = W.structuredClone(chunk);
               } catch (e) {
                 defCtrlError(branch1Ctrl, e);

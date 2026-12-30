@@ -9,9 +9,9 @@
 extern "C" {
 #endif
 
-/* Install minimal precompiled Web globals (`packages/web/builtins/web/bootstrap.ts`)
+/* Install precompiled Web globals (`packages/web/builtins/manifest.json`)
  * wired to a private non-global `ops` object backed by pure-Blood `@c_fn` entrypoints. */
-int jam_qjs_install_web_globals(JSContext *ctx, int prewarm_all);
+int jam_qjs_install_web_globals(JSContext *ctx);
 
 /* Reset post-fork per-worker PRNG seed and performance clock origin. */
 void jam_web_ops_post_fork_reset(void);
@@ -32,8 +32,6 @@ void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size
 
 /* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
 uint32_t jam_web_global_count(void);
-int32_t jam_web_global_is_lazy(uint32_t idx);
-int32_t jam_web_global_find(const uint8_t *name, size_t name_len);
 int32_t jam_web_global_bytecode(
     uint32_t idx,
     uint8_t *out, size_t out_cap,

@@ -27,7 +27,6 @@
   const _dvByteLength = W.dvByteLength;
   const _taSet: any = W.taSet;
   const _taSubarray: any = W.taSubarray;
-  W.ensureLoaded("web/streams");
   const _TransformStream = W.TransformStream;
   const _opsCompressDispatch = ops.compressDispatch;
 

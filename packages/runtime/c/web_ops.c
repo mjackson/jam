@@ -744,31 +744,6 @@ static int eval_global_bytecode(JSContext *ctx, uint32_t idx, JSValueConst ops) 
     return 0;
 }
 
-static JSValue op_load_global(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    if (!JS_IsObject(this_val)) {
-        return JS_ThrowTypeError(ctx, "invalid ops receiver");
-    }
-    if (argc < 1 || !JS_IsString(argv[0])) {
-        return JS_ThrowTypeError(ctx, "loadGlobal requires string module name");
-    }
-    size_t len = 0u;
-    const char *cs = JS_ToCStringLen(ctx, &len, argv[0]);
-    if (!cs) {
-        return JS_EXCEPTION;
-    }
-    int32_t idx = jam_web_global_find(ops_safe_cp((const uint8_t *)cs, len), len);
-    JS_FreeCString(ctx, cs);
-    if (idx < 0 || jam_web_global_is_lazy((uint32_t)idx) == 0) {
-        return JS_ThrowTypeError(ctx, "unknown lazy builtin");
-    }
-    if (eval_global_bytecode(ctx, (uint32_t)idx, this_val) != 0) {
-        return JS_HasException(ctx)
-            ? JS_EXCEPTION
-            : JS_ThrowInternalError(ctx, "failed to load lazy builtin");
-    }
-    return JS_UNDEFINED;
-}
-
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
@@ -796,10 +771,9 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("textDecode", 3, op_text_decode),
     JS_CFUNC_DEF("cryptoDispatch", 2, op_crypto_dispatch),
     JS_CFUNC_DEF("compressDispatch", 2, op_compress_dispatch),
-    JS_CFUNC_DEF("loadGlobal", 1, op_load_global),
 };
 
-int jam_qjs_install_web_globals(JSContext *ctx, int prewarm_all) {
+int jam_qjs_install_web_globals(JSContext *ctx) {
     JSValue ops = JS_NewObjectProto(ctx, JS_NULL);
     if (JS_IsException(ops)) {
         drain_pending_exc(ctx);
@@ -834,59 +808,11 @@ int jam_qjs_install_web_globals(JSContext *ctx, int prewarm_all) {
 
     uint32_t count = jam_web_global_count();
     for (uint32_t i = 0u; i < count; i++) {
-        if (jam_web_global_is_lazy(i) != 0) {
-            continue;
-        }
         if (eval_global_bytecode(ctx, i, ops) != 0) {
             drain_pending_exc(ctx);
             JS_FreeValue(ctx, ops);
             return -1;
         }
-    }
-    if (prewarm_all != 0) {
-        JS_RunGC(JS_GetRuntime(ctx));
-        JSValue w_obj = JS_GetPropertyStr(ctx, ops, "_");
-        JSValue ensure_fn = JS_IsObject(w_obj) ? JS_GetPropertyStr(ctx, w_obj, "ensureLoaded") : JS_UNDEFINED;
-        if (!JS_IsFunction(ctx, ensure_fn)) {
-            drain_pending_exc(ctx);
-            JS_FreeValue(ctx, ensure_fn);
-            JS_FreeValue(ctx, w_obj);
-            JS_FreeValue(ctx, ops);
-            return -1;
-        }
-        static const char *const kPrewarmMods[] = {
-            "web/streams",
-            "web/encoding_streams",
-            "web/compression",
-            "web/crypto",
-            "web/fileapi",
-            "web/formdata",
-            "web/clone",
-            "web/urlpattern",
-        };
-        for (size_t k = 0u; k < sizeof(kPrewarmMods) / sizeof(kPrewarmMods[0]); k++) {
-            JSValue name_val = JS_NewString(ctx, kPrewarmMods[k]);
-            if (JS_IsException(name_val)) {
-                drain_pending_exc(ctx);
-                JS_FreeValue(ctx, ensure_fn);
-                JS_FreeValue(ctx, w_obj);
-                JS_FreeValue(ctx, ops);
-                return -1;
-            }
-            JSValueConst call_arg = name_val;
-            JSValue r = JS_Call(ctx, ensure_fn, JS_UNDEFINED, 1, &call_arg);
-            JS_FreeValue(ctx, name_val);
-            if (JS_IsException(r)) {
-                drain_pending_exc(ctx);
-                JS_FreeValue(ctx, ensure_fn);
-                JS_FreeValue(ctx, w_obj);
-                JS_FreeValue(ctx, ops);
-                return -1;
-            }
-            JS_FreeValue(ctx, r);
-        }
-        JS_FreeValue(ctx, ensure_fn);
-        JS_FreeValue(ctx, w_obj);
     }
     JS_FreeValue(ctx, ops);
     return 0;

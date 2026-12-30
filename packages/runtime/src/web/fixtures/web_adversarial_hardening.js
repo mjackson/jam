@@ -28,6 +28,11 @@
   Array.prototype.sort = () => { throw new Error("sort"); };
   Object.defineProperty = () => { throw new Error("defProp"); };
   Object.prototype["content-type"] = "text/evil";
+  Object.prototype.get = () => { throw new Error("protoGet"); };
+  Object.prototype.set = () => { throw new Error("protoSet"); };
+  Object.prototype.value = "polluted";
+  Object.prototype.writable = false;
+  Object.prototype.enumerable = true;
   RegExp.prototype.exec = () => { throw new Error("exec"); };
   String.prototype.slice = () => "evil";
   String.prototype.charCodeAt = () => 65;
@@ -51,7 +56,7 @@
   ac.abort("stop");
   if (!ac.signal.aborted || ac.signal.reason !== "stop") return "TAMPER_ABORT";
   const b = new Blob(["abc"], { type: "text/plain" });
-  if (b.size !== 3 || b.type !== "text/plain") return "TAMPER_BLOB";
+  if (b.size !== 3 || b.type !== "text/plain" || b.slice(1).size !== 2) return "TAMPER_BLOB";
   const f = new File(["xyz"], "f.txt", { type: "text/plain" });
   if (f.name !== "f.txt" || f.size !== 3) return "TAMPER_FILE";
   const fd = new FormData();
@@ -65,9 +70,16 @@
   if (res.status !== 200 || res.headers.get("content-type") !== "application/json") return "TAMPER_RES";
   const cloned = structuredClone({ a: [1, 2], d: new Date(123) });
   if (cloned.a[1] !== 2 || cloned.d.getTime() !== 123) return "TAMPER_CLONE";
-  if (typeof crypto.randomUUID() !== "string") return "TAMPER_CRYPTO";
+  if (structuredClone(new DOMException("x", "AbortError")).name !== "AbortError") return "TAMPER_CLONE_DOM";
+  if (typeof crypto.randomUUID() !== "string" || crypto.getRandomValues(new Uint8Array(8)).byteLength !== 8) return "TAMPER_CRYPTO";
+  const savedArrIter = Array.prototype[Symbol.iterator];
+  Array.prototype[Symbol.iterator] = () => { throw new Error("arrIter"); };
+  if (!(new TextEncoderStream().readable instanceof ReadableStream)) return "TAMPER_TES";
+  const teed = new ReadableStream().tee();
+  if (!(teed[0] instanceof ReadableStream) || !(teed[1] instanceof ReadableStream)) return "TAMPER_TEE";
   if (!(new CompressionStream("gzip").readable instanceof ReadableStream)) return "TAMPER_CS";
   if (!(new DecompressionStream("deflate").writable instanceof WritableStream)) return "TAMPER_DS";
+  Array.prototype[Symbol.iterator] = savedArrIter;
   if (leakedThis !== null) return "LEAKED_APPLY";
 
   // 5. 1,000-iteration create/use/teardown handle-leak stress loop.

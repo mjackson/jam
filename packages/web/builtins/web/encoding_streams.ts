@@ -17,7 +17,6 @@
   const _strSlice = W.strSlice;
   const _defineProperty = W.defineProperty;
 
-  W.ensureLoaded("web/streams");
   const _TransformStream = W.TransformStream;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;

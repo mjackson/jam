@@ -335,7 +335,6 @@
     return createBlobRaw(sliced, relType);
   }, 0);
   function createBlobStream(bytes: Uint8Array): any {
-    W.ensureLoaded("web/streams");
     let sent = false;
     return new W.ReadableStream({
       type: "bytes",
@@ -361,7 +360,6 @@
   _defineWebMethod(Blob.prototype, "textStream", function (this: any): any {
     const st = _wmGet(_blobState, this);
     if (!st) throw new _TypeError("Illegal invocation");
-    W.ensureLoaded("web/encoding_streams");
     return createBlobStream(st.bytes).pipeThrough(new W.TextDecoderStream("utf-8"));
   }, 0);
   _defineWebMethod(Blob.prototype, "text", function (this: any): any {

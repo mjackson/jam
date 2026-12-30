@@ -11,8 +11,6 @@
   const _defineProperties = Object.defineProperties;
   const _objectCreate = Object.create;
   const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
-  const _getOwnPropDescs = Object.getOwnPropertyDescriptors;
-  const _reflectGetOwnPropDesc = Reflect.getOwnPropertyDescriptor;
   const _getProtoOf = Object.getPrototypeOf;
   const _setProtoOf = Object.setPrototypeOf;
   const _keys = Object.keys;
@@ -235,7 +233,6 @@
   const _dvByteLength: any = _uncurry(_dvByteLengthDesc && _dvByteLengthDesc.get);
 
   const _opsDomExceptionCode = ops.domExceptionCode;
-  const _opsLoadGlobal = ops.loadGlobal;
   const _emptyU8 = new _Uint8Array(0);
 
   function safeDefineProperty(obj: any, prop: any, desc: any): any {
@@ -267,44 +264,12 @@
     _arrElemDesc.value = undefined;
   }
 
-  const _loadedMods: any = _objectCreate(null);
-  const _loadingMods: any = _objectCreate(null);
-  const _failedMods: any = _objectCreate(null);
-  const _hasFailedMod: any = _objectCreate(null);
-  const _lazyGetters: any = _objectCreate(null);
-  const _lazyGlobalNames: string[] = [];
-  const _lazyGetterMeta = new _WeakMap();
-
-  function ensureLoaded(modName: string): void {
-    if (_loadedMods[modName] || _loadingMods[modName]) return;
-    if (_hasFailedMod[modName]) throw _failedMods[modName];
-    _loadingMods[modName] = true;
-    try {
-      _safeCall(_opsLoadGlobal, ops, modName);
-      _loadedMods[modName] = true;
-    } catch (err) {
-      _hasFailedMod[modName] = true;
-      _failedMods[modName] = err;
-      throw err;
-    } finally {
-      _loadingMods[modName] = false;
-    }
-  }
-
   function defineGlobal(name: string, value: any): void {
-    let enumerable = false;
-    let configurable = true;
-    if (_lazyGetters[name] !== undefined) {
-      const cur = _getOwnPropDesc(g, name);
-      if (!cur || !_hasOwn(cur, "get") || cur.get !== _lazyGetters[name]) return;
-      enumerable = !!cur.enumerable;
-      configurable = !!cur.configurable;
-    }
     safeDefineProperty(g, name, {
       value,
       writable: true,
-      enumerable,
-      configurable,
+      enumerable: false,
+      configurable: true,
     });
   }
 
@@ -319,58 +284,6 @@
       value: length,
       writable: false,
       enumerable: false,
-      configurable: true,
-    });
-  }
-
-  function defineLazyGlobal(propName: string, modName: string): void {
-    const getter = {
-      [propName](this: any): any {
-        ensureLoaded(modName);
-        const d = _getOwnPropDesc(g, propName);
-        return d && _hasOwn(d, "value") ? d.value : undefined;
-      },
-    }[propName];
-    const setter = {
-      [propName](this: any, v: any): void {
-        const target = this === undefined || this === null ? g : this;
-        safeDefineProperty(target, propName, {
-          value: v,
-          writable: true,
-          enumerable: target !== g,
-          configurable: true,
-        });
-      },
-    }[propName];
-    setFnMeta(getter, "get " + propName, 0);
-    setFnMeta(setter, "set " + propName, 1);
-    _lazyGetters[propName] = getter;
-    _arrPush(_lazyGlobalNames, propName);
-    _wmSet(_lazyGetterMeta, getter, { modName, propName });
-    safeDefineProperty(g, propName, {
-      get: getter,
-      set: setter,
-      enumerable: false,
-      configurable: true,
-    });
-  }
-
-  function defineLazyCrypto(modName: string): void {
-    const lazyCryptoGet = {
-      get crypto(this: any): any {
-        ensureLoaded(modName);
-        const fn = W._getCrypto;
-        return fn ? _safeCall(fn, this) : undefined;
-      },
-    };
-    const getter = _getOwnPropDesc(lazyCryptoGet, "crypto").get;
-    setFnMeta(getter, "get crypto", 0);
-    _lazyGetters.crypto = getter;
-    W._lazyCryptoGet = getter;
-    safeDefineProperty(g, "crypto", {
-      get: getter,
-      set: undefined,
-      enumerable: true,
       configurable: true,
     });
   }
@@ -971,8 +884,6 @@
   W.defineProperties = _defineProperties;
   W.objectCreate = _objectCreate;
   W.getOwnPropDesc = _getOwnPropDesc;
-  W.getOwnPropDescs = _getOwnPropDescs;
-  W.reflectGetOwnPropDesc = _reflectGetOwnPropDesc;
   W.getProtoOf = _getProtoOf;
   W.setProtoOf = _setProtoOf;
   W.keys = _keys;
@@ -1121,10 +1032,7 @@
 
   W.arrNew = arrNew;
   W.arrSet = arrSet;
-  W.ensureLoaded = ensureLoaded;
   W.defineGlobal = defineGlobal;
-  W.defineLazyGlobal = defineLazyGlobal;
-  W.defineLazyCrypto = defineLazyCrypto;
   W.setFnMeta = setFnMeta;
   W.defineWebInterface = defineWebInterface;
   W.defineWebGetter = defineWebGetter;
@@ -1148,76 +1056,6 @@
   W.decodeUtf8Bytes = decodeUtf8Bytes;
   W.decodeUtf8Slice = decodeUtf8Slice;
   W.readU32Le = readU32Le;
-
-  // Wrap descriptor inspection methods so lazy globals present WebIDL data descriptors.
-  const _wrappedGetOwnPropDesc = {
-    getOwnPropertyDescriptor(target: any, prop: any): any {
-      const desc = _getOwnPropDesc(target, prop);
-      if (target === g && desc !== undefined && _hasOwn(desc, "get") && desc.get !== undefined) {
-        const meta = _wmGet(_lazyGetterMeta, desc.get);
-        if (meta !== undefined) {
-          ensureLoaded(meta.modName);
-          return _getOwnPropDesc(g, meta.propName);
-        }
-      }
-      return desc;
-    },
-  }.getOwnPropertyDescriptor;
-  setFnMeta(_wrappedGetOwnPropDesc, "getOwnPropertyDescriptor", 2);
-  safeDefineProperty(_Object, "getOwnPropertyDescriptor", {
-    value: _wrappedGetOwnPropDesc,
-    writable: true,
-    enumerable: false,
-    configurable: true,
-  });
-
-  const _wrappedReflectGetOwnPropDesc = {
-    getOwnPropertyDescriptor(target: any, prop: any): any {
-      const desc = _reflectGetOwnPropDesc(target, prop);
-      if (target === g && desc !== undefined && _hasOwn(desc, "get") && desc.get !== undefined) {
-        const meta = _wmGet(_lazyGetterMeta, desc.get);
-        if (meta !== undefined) {
-          ensureLoaded(meta.modName);
-          return _reflectGetOwnPropDesc(g, meta.propName);
-        }
-      }
-      return desc;
-    },
-  }.getOwnPropertyDescriptor;
-  setFnMeta(_wrappedReflectGetOwnPropDesc, "getOwnPropertyDescriptor", 2);
-  safeDefineProperty(Reflect, "getOwnPropertyDescriptor", {
-    value: _wrappedReflectGetOwnPropDesc,
-    writable: true,
-    enumerable: false,
-    configurable: true,
-  });
-
-  if (typeof _getOwnPropDescs === "function") {
-    const _wrappedGetOwnPropDescs = {
-      getOwnPropertyDescriptors(target: any): any {
-        if (target === g) {
-          for (let i = 0; i < _lazyGlobalNames.length; i++) {
-            const name = _lazyGlobalNames[i];
-            const d = _getOwnPropDesc(g, name);
-            if (d !== undefined && _hasOwn(d, "get") && d.get !== undefined) {
-              const meta = _wmGet(_lazyGetterMeta, d.get);
-              if (meta !== undefined) {
-                ensureLoaded(meta.modName);
-              }
-            }
-          }
-        }
-        return _getOwnPropDescs(target);
-      },
-    }.getOwnPropertyDescriptors;
-    setFnMeta(_wrappedGetOwnPropDescs, "getOwnPropertyDescriptors", 1);
-    safeDefineProperty(_Object, "getOwnPropertyDescriptors", {
-      value: _wrappedGetOwnPropDescs,
-      writable: true,
-      enumerable: false,
-      configurable: true,
-    });
-  }
 
   _defineProperty(ops, "_", {
     value: W,

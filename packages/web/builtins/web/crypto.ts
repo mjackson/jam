@@ -2062,7 +2062,12 @@
     return _globalCrypto;
   };
   _setFnMeta(_getCrypto, "get crypto", 0);
-  W._getCrypto = _getCrypto;
+  _defineProperty(_g, "crypto", {
+    get: _getCrypto,
+    set: undefined,
+    enumerable: true,
+    configurable: true,
+  });
 
   void _Object;
   void _keys;

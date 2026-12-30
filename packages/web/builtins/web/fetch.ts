@@ -59,21 +59,11 @@
 
   const _URL = W.URL;
   const _URLSearchParams = W.URLSearchParams;
-  function _isBlob(v: any): boolean {
-    return W.isBlob ? W.isBlob(v) : false;
-  }
-  function _isFile(v: any): boolean {
-    return W.isFile ? W.isFile(v) : false;
-  }
-  function _isFormData(v: any): boolean {
-    return W.isFormData ? W.isFormData(v) : false;
-  }
-  function _isReadableStream(v: any): boolean {
-    return W.isReadableStream ? W.isReadableStream(v) : false;
-  }
-  function _isReadableStreamDisturbed(v: any): boolean {
-    return W.isReadableStreamDisturbed ? W.isReadableStreamDisturbed(v) : false;
-  }
+  const _isBlob = W.isBlob;
+  const _isFile = W.isFile;
+  const _isFormData = W.isFormData;
+  const _isReadableStream = W.isReadableStream;
+  const _isReadableStreamDisturbed = W.isReadableStreamDisturbed;
   const _AbortController = W.AbortController;
   const _isAbortSignal = W.isAbortSignal;
 
@@ -751,7 +741,6 @@
     const crlf2 = utf8Encode("\r\n\r\n");
     const pos = findBytes(bytes, delim, 0);
     if (pos < 0) throw new _TypeError("Invalid multipart/form-data body.");
-    W.ensureLoaded("web/formdata");
     const fd = new W.FormData();
     let cursor = pos + delim.byteLength;
     while (true) {
@@ -792,7 +781,6 @@
       }
       if (name === null) throw new _TypeError("Missing name in multipart/form-data part.");
       if (filename !== null) {
-        W.ensureLoaded("web/fileapi");
         W.formDataAppend(fd, name, W.createFileRaw(partBytes, partType, filename, _dateNow()));
       } else {
         W.formDataAppend(fd, name, utf8Decode(partBytes));
@@ -808,7 +796,6 @@
 
   // ---- Shared Body extraction & consumption ----
   function streamFromBytes(bytes: Uint8Array, rawHint?: any): any {
-    W.ensureLoaded("web/streams");
     let sent = false;
     const rs = new W.ReadableStream({
       type: "bytes",
@@ -833,7 +820,6 @@
   }
 
   function streamFromLazyString(s: string): any {
-    W.ensureLoaded("web/streams");
     let sent = false;
     const rs = new W.ReadableStream({
       type: "bytes",
@@ -956,7 +942,6 @@
       return pResolve(new _Uint8Array(0));
     }
     bodyObj.disturbed = true;
-    W.ensureLoaded("web/streams");
     const reader = new W.ReadableStreamDefaultReader(bodyObj.stream);
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -1015,7 +1000,6 @@
       }
       return null;
     }
-    W.ensureLoaded("web/streams");
     const branches = W.teeReadableStream(bodyObj.stream, true);
     bodyObj.stream = branches[0];
     W.attachResponseStreamPull(branches[0]);
@@ -1057,7 +1041,6 @@
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => {
-        W.ensureLoaded("web/fileapi");
         const mime = asciiLower(getMimeType(st.headersState));
         return W.createBlobRaw(b, mime);
       });
@@ -1085,7 +1068,6 @@
           return parseMultipartFormData(b, boundary);
         }
         if (essence === "application/x-www-form-urlencoded") {
-          W.ensureLoaded("web/formdata");
           const sp = new _URLSearchParams(utf8Decode(b, true));
           const fd = new W.FormData();
           _uspForEachPair(sp, (k: string, v: string) => W.formDataAppend(fd, k, v));
@@ -1263,7 +1245,6 @@
       const liveBody = inputReq.bodyObj;
       const liveStream = ensureBodyStream(liveBody);
       // Transfer body to a fresh ReadableStream proxy (Fetch §5.4 step 42) and mark input disturbed.
-      W.ensureLoaded("web/streams");
       const srcReader = new W.ReadableStreamDefaultReader(liveStream);
       const proxied = new W.ReadableStream({
         pull(controller: any): any {
