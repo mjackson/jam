@@ -34,7 +34,7 @@
   const _setProtoOf = W.setProtoOf;
   const _keys = W.keys;
   const _hasOwn = W.hasOwn;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _parseJSON = W.parseJSON;
   const _stringifyJSON = W.stringifyJSON;
   const _strCharCodeAt = W.strCharCodeAt;
@@ -520,10 +520,10 @@
     if (typeof iterMethod !== "function") {
       throw new _TypeError("keyUsages must be iterable.");
     }
-    const iter = _fnCall.call(iterMethod, usages);
+    const iter = _safeCall(iterMethod, usages);
     let mask = 0;
     while (true) {
-      const step = _fnCall.call(iter.next, iter);
+      const step = _safeCall(iter.next, iter);
       if (step.done) break;
       mask |= parseUsageName(_toWebIDLString(step.value));
     }

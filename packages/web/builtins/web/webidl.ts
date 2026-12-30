@@ -645,7 +645,7 @@
     const origStackSet = stackDesc.set;
     const wrappedStackSet = function (this: any, value: any): void {
       if (this === _ErrorProto) return;
-      _fnCall.call(origStackSet, this, value);
+      _uncurry(_fnCall)(origStackSet, this, value);
     };
     setFnMeta(wrappedStackSet, "set stack", 1);
     _defineProperty(_ErrorProto, "stack", {
@@ -868,6 +868,7 @@
   W.reflectOwnKeys = _reflectOwnKeys;
   W.fnBind = _fnBind;
   W.fnCall = _fnCall;
+  W.call = _uncurry(_fnCall);
   W.uncurry = _uncurry;
   W.hasOwn = _hasOwn;
 

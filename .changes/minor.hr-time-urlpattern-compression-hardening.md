@@ -1,0 +1,1 @@
+Added `Performance` extending `EventTarget`, the WHATWG `URLPattern` API, and streaming `CompressionStream` and `DecompressionStream` (`gzip`, `deflate`, and `deflate-raw`) backed by a pure-Blood stateless RFC 1950/1951/1952 codec, along with expanded WPT coverage, adversarial primordial-tampering and handle-leak fixtures, and refreshed Web/Node API compatibility docs.

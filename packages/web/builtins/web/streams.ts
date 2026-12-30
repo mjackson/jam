@@ -30,7 +30,7 @@
   const _objectCreate = W.objectCreate;
   const _getProtoOf = W.getProtoOf;
   const _setProtoOf = W.setProtoOf;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _reflectApply = W.reflectApply;
   const _symToStringTag = W.symToStringTag;
   const _symIterator = W.symIterator;
@@ -223,7 +223,7 @@
   function makeSizeAlgorithmFromSizeFunction(size: any): (chunk: any) => number {
     if (size === undefined) return () => 1;
     if (typeof size !== "function") throw new _TypeError("size must be a function.");
-    return (chunk: any) => toUnrestrictedDouble(_fnCall.call(size, undefined, chunk));
+    return (chunk: any) => toUnrestrictedDouble(_safeCall(size, undefined, chunk));
   }
 
   function extractQueuingStrategy(strategy: any, defaultHwm: number): { highWaterMark: number; size: (chunk: any) => number } {
@@ -1978,11 +1978,11 @@
       const asyncMethod = asyncIterable[_symAsyncIterator];
       if (asyncMethod !== undefined && asyncMethod !== null) {
         if (typeof asyncMethod !== "function") throw new _TypeError("Symbol.asyncIterator is not callable.");
-        iter = _fnCall.call(asyncMethod, asyncIterable);
+        iter = _safeCall(asyncMethod, asyncIterable);
       } else {
         const syncMethod = asyncIterable[_symIterator];
         if (typeof syncMethod !== "function") throw new _TypeError("Value is not iterable.");
-        iter = _fnCall.call(syncMethod, asyncIterable);
+        iter = _safeCall(syncMethod, asyncIterable);
       }
       if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
         throw new _TypeError("Iterator must be an object.");
@@ -1997,7 +1997,7 @@
       () => {
         let result: any;
         try {
-          result = _fnCall.call(nextMethod, iter);
+          result = _safeCall(nextMethod, iter);
         } catch (e) {
           return promiseRejectedWith(e);
         }

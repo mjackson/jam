@@ -595,9 +595,13 @@ static JSValue op_urlsp_sort(JSContext *ctx, JSValueConst this_val, int argc, JS
     return call_utf16_op(ctx, argv[0], jam_web_urlsp_sort);
 }
 
-static JSValue op_crypto_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    if (argc < 2) return JS_ThrowTypeError(ctx, "cryptoDispatch requires (op, req)");
+typedef int32_t (*web_dispatch_fn)(
+    uint32_t op, const uint8_t *req, size_t req_len,
+    uint8_t *out, size_t out_cap, uint64_t *out_len, size_t out_len_cap
+);
+
+static JSValue call_dispatch_op(JSContext *ctx, int argc, JSValueConst *argv, web_dispatch_fn fn) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "dispatch requires (op, req)");
     uint32_t op = 0u;
     if (JS_ToUint32(ctx, &op, argv[0]) < 0) return JS_EXCEPTION;
     uint8_t *ptr = NULL;
@@ -609,7 +613,7 @@ static JSValue op_crypto_dispatch(JSContext *ctx, JSValueConst this_val, int arg
     uint8_t *buf = stack;
     size_t cap = sizeof(stack);
     uint64_t olen = 0u;
-    int32_t rc = jam_rt_crypto_dispatch(op, ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
+    int32_t rc = fn(op, ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
     if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
         JS_FreeValue(ctx, keep);
         return JS_NewInt32(ctx, -7);
@@ -621,12 +625,22 @@ static JSValue op_crypto_dispatch(JSContext *ctx, JSValueConst this_val, int arg
             return JS_ThrowOutOfMemory(ctx);
         }
         cap = (size_t)olen;
-        rc = jam_rt_crypto_dispatch(op, ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
+        rc = fn(op, ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
     }
     JS_FreeValue(ctx, keep);
     JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NewInt32(ctx, rc);
     if (buf != stack) js_free(ctx, buf);
     return res;
+}
+
+static JSValue op_crypto_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return call_dispatch_op(ctx, argc, argv, jam_rt_crypto_dispatch);
+}
+
+static JSValue op_compress_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return call_dispatch_op(ctx, argc, argv, jam_web_compress_dispatch);
 }
 
 static const JSCFunctionListEntry kOpsFuncs[] = {
@@ -652,6 +666,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("textDecoderInit", 4, op_text_decoder_init),
     JS_CFUNC_DEF("textDecode", 3, op_text_decode),
     JS_CFUNC_DEF("cryptoDispatch", 2, op_crypto_dispatch),
+    JS_CFUNC_DEF("compressDispatch", 2, op_compress_dispatch),
 };
 
 int jam_qjs_install_web_globals(JSContext *ctx) {

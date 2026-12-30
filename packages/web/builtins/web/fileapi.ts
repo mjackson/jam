@@ -20,7 +20,7 @@
   const _DateNow = W.Date.now;
   const _defineProperty = W.defineProperty;
   const _objectCreate = W.objectCreate;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _symIterator = W.symIterator;
   const _strCharCodeAt = W.strCharCodeAt;
   const _strFromCharCode = W.strFromCharCode;
@@ -153,7 +153,7 @@
     if (typeof iterMethod !== "function") {
       throw new _TypeError("The object must have a callable @@iterator property.");
     }
-    const iter = _fnCall.call(iterMethod, partsArg);
+    const iter = _safeCall(iterMethod, partsArg);
     if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
       throw new _TypeError("Iterator must be an object.");
     }
@@ -163,7 +163,7 @@
     }
     let count = 0;
     while (true) {
-      const step = _fnCall.call(nextMethod, iter);
+      const step = _safeCall(nextMethod, iter);
       if (step === null || (typeof step !== "object" && typeof step !== "function")) {
         throw new _TypeError("Iterator result must be an object.");
       }
