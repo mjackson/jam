@@ -3,8 +3,7 @@
 #include "cutils.h"
 #include "os_shim.h"
 #include "quickjs.h"
-#include "web_qjs.h"
-#include "web_qjs_internal.h"
+#include "web_ops.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -17,7 +16,6 @@ struct JamQjsRuntime {
     size_t mem_used_bytes;
     int32_t oom_hit;
     int32_t req_oom_hit;
-    JamWebClasses web_cls;
 };
 
 #define JAM_QJS_MAX_TIMERS          4096u
@@ -179,11 +177,6 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
     }
 }
 
-const JamWebClasses *jam_qjs_web_classes(void *js_ctx) {
-    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque((JSContext *)js_ctx) : NULL;
-    return (qctx && qctx->rt_wrap) ? &qctx->rt_wrap->web_cls : NULL;
-}
-
 void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     if (!ctx || !ctx->ctx) {
         return;
@@ -335,12 +328,6 @@ JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes) {
     JS_SetMemoryLimit(rt, 0);
     JS_SetGCThreshold(rt, 256u * 1024u);
     JS_SetMaxStackSize(rt, 4 * 1024 * 1024);
-    if (jam_web_init_runtime(rt, &wrap->web_cls) != 0) {
-        JS_FreeRuntime(rt);
-        free(wrap);
-        return NULL;
-    }
-    JS_SetModuleLoaderFunc2(rt, jam_web_node_module_normalize, jam_web_node_module_loader2, jam_web_node_check_import_attrs, NULL);
     wrap->rt = rt;
     return wrap;
 }
@@ -1089,7 +1076,6 @@ int32_t jam_qjs_compile_module_bytecode(
         return -2;
     }
     JS_SetMaxStackSize(rt, 2u * 1024u * 1024u);
-    JS_SetModuleLoaderFunc2(rt, jam_web_node_module_normalize, jam_web_node_module_loader2, jam_web_node_check_import_attrs, NULL);
     JSContext *ctx = JS_NewContext(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);
@@ -1135,17 +1121,6 @@ int32_t jam_qjs_compile_module_bytecode(
     return rc;
 }
 
-static char *permissive_builtin_normalize(
-    JSContext *ctx,
-    const char *base_name,
-    const char *name,
-    void *opaque
-) {
-    (void)base_name;
-    (void)opaque;
-    return name ? js_strdup(ctx, name) : NULL;
-}
-
 int32_t jam_qjs_compile_named_module_bytecode(
     JamQjsContext *qctx,
     const uint8_t *filename,
@@ -1171,15 +1146,60 @@ int32_t jam_qjs_compile_named_module_bytecode(
     memcpy(src, code, code_len);
     src[code_len] = '\0';
 
-    /* Allow newly compiled sibling built-ins already registered in ctx->loaded_modules
-       to resolve before web_builtins_gen.blood is regenerated; unknown specifiers
-       still fail in jam_web_node_module_loader2. */
-    JS_SetModuleLoaderFunc2(qctx->rt, permissive_builtin_normalize, jam_web_node_module_loader2, jam_web_node_check_import_attrs, NULL);
     JSValue obj = JS_Eval(qctx->ctx, src, code_len, fname, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-    JS_SetModuleLoaderFunc2(qctx->rt, jam_web_node_module_normalize, jam_web_node_module_loader2, jam_web_node_check_import_attrs, NULL);
     free(src);
     if (JS_IsException(obj)) {
         log_qjs_exc(qctx->ctx, "jam_qjs_compile_named_module_bytecode error");
+        return -3;
+    }
+
+    size_t bc_len = 0;
+    uint8_t *bc = JS_WriteObject(qctx->ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+    JS_FreeValue(qctx->ctx, obj);
+    if (!bc) {
+        return -4;
+    }
+
+    *out_len = bc_len;
+    int32_t rc = 0;
+    if (out_buf && bc_len <= out_cap) {
+        memcpy(out_buf, bc, bc_len);
+    } else {
+        rc = -7;
+    }
+    js_free(qctx->ctx, bc);
+    return rc;
+}
+
+int32_t jam_qjs_compile_script_bytecode(
+    JamQjsContext *qctx,
+    const uint8_t *filename,
+    size_t filename_len,
+    const uint8_t *code,
+    size_t code_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (!qctx || !qctx->ctx || !filename || filename_len == 0u || filename_len >= 256u ||
+        !code || !out_len || code_len > 64u * 1024u * 1024u) {
+        return -1;
+    }
+    JS_UpdateStackTop(qctx->rt);
+    char fname[256];
+    memcpy(fname, filename, filename_len);
+    fname[filename_len] = '\0';
+    char *src = (char *)malloc(code_len + 1u);
+    if (!src) {
+        return -2;
+    }
+    memcpy(src, code, code_len);
+    src[code_len] = '\0';
+
+    JSValue obj = JS_Eval(qctx->ctx, src, code_len, fname, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(src);
+    if (JS_IsException(obj)) {
+        log_qjs_exc(qctx->ctx, "jam_qjs_compile_script_bytecode error");
         return -3;
     }
 
@@ -1626,9 +1646,6 @@ static void res_stream_reset(JamQjsContext *qctx) {
     if (!qctx) return;
     JamQjsResStream *rs = &qctx->res_stream;
     if (qctx->ctx) {
-        if (rs->active && !JS_IsUndefined(rs->body_obj)) {
-            jam_web_rs_bridge_release(qctx->ctx, rs->body_obj);
-        }
         JS_FreeValue(qctx->ctx, rs->pull_fn);
         JS_FreeValue(qctx->ctx, rs->body_obj);
         JS_FreeValue(qctx->ctx, rs->enqueue_fn);
@@ -1742,14 +1759,7 @@ static JSValue res_stream_enqueue_cb(
         }
         JS_FreeValue(js_ctx, backing);
     } else if (JS_IsDataView(argv[0])) {
-        uint8_t *dv_ptr = NULL;
-        size_t dv_len = 0u;
-        if (jam_web_extract_buf(js_ctx, argv[0], 0, &dv_ptr, &dv_len) != 0) {
-            return JS_EXCEPTION;
-        }
-        if (dv_len > 0u) {
-            rc = res_stream_append_bytes(rs, dv_ptr, dv_len);
-        }
+        return JS_ThrowTypeError(js_ctx, "stream enqueue DataView not supported yet; pass Uint8Array");
     } else if (JS_IsArrayBuffer(argv[0])) {
         size_t raw_len = 0u;
         uint8_t *raw_ptr = JS_GetArrayBuffer(js_ctx, &raw_len, argv[0]);
@@ -2040,23 +2050,12 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
         return -6;
     }
     if (JS_IsObject(body_prop)) {
-        JSValue pull_prop = JS_UNDEFINED;
-        if (jam_web_is_readable_stream(js_ctx, body_prop) != 0) {
-            pull_prop = jam_web_rs_make_pull_fn(js_ctx, body_prop);
-            if (JS_IsException(pull_prop)) {
-                JS_FreeValue(js_ctx, body_prop);
-                JS_FreeValue(js_ctx, res);
-                capture_qjs_exception(req, js_ctx);
-                return -6;
-            }
-        } else {
-            pull_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamStreamPull");
-            if (JS_IsException(pull_prop)) {
-                JS_FreeValue(js_ctx, body_prop);
-                JS_FreeValue(js_ctx, res);
-                capture_qjs_exception(req, js_ctx);
-                return -6;
-            }
+        JSValue pull_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamStreamPull");
+        if (JS_IsException(pull_prop)) {
+            JS_FreeValue(js_ctx, body_prop);
+            JS_FreeValue(js_ctx, res);
+            capture_qjs_exception(req, js_ctx);
+            return -6;
         }
         if (JS_IsFunction(js_ctx, pull_prop)) {
             if (req->qjs_ctx) {
@@ -2400,16 +2399,6 @@ int32_t jam_qjs_pump_pending_jobs(JamQjsContext *ctx, JamRequestCtx *req) {
 
 static void handle_timer_exception(JamQjsContext *ctx, JamRequestCtx *owner_req) {
     JSValue exc = JS_GetException(ctx->ctx);
-    int is_timeout = (owner_req && (owner_req->is_timeout || (owner_req->interrupt_flag && *owner_req->interrupt_flag != 0))) ? 1 : 0;
-    int is_oom = (JS_IsUninitialized(exc) || (ctx->rt_wrap && ctx->rt_wrap->oom_hit)) ? 1 : 0;
-    if (!is_timeout && !is_oom) {
-        bool has_global_err = jam_web_has_error_listener(ctx->ctx);
-        if (!owner_req || has_global_err) {
-            (void)jam_web_report_error_val(ctx->ctx, exc);
-            JS_FreeValue(ctx->ctx, exc);
-            return;
-        }
-    }
     if (owner_req) {
         report_qjs_error_value(owner_req, ctx->ctx, exc, "Error", 1);
     } else {
@@ -2442,11 +2431,7 @@ int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCt
         memset(&ctx->timer_payloads[found], 0, sizeof(ctx->timer_payloads[found]));
         if (ctx->timer_payload_active > 0) ctx->timer_payload_active--;
         maybe_shrink_timer_payloads(ctx);
-        ctx->timer_nesting_level = t.nesting_level;
-        jam_web_abort_signal_timeout_fire(ctx->ctx, t.fn);
         JS_FreeValue(ctx->ctx, t.fn);
-        ctx->timer_nesting_level = prev_nesting;
-        (void)drain_qjs_jobs(ctx, owner_req);
         ctx->active_req = NULL;
         return 1;
     }

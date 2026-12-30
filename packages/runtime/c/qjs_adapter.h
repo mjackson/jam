@@ -12,7 +12,6 @@ extern "C" {
 
 typedef struct JamQjsRuntime JamQjsRuntime;
 typedef struct JamQjsContext JamQjsContext;
-struct JamWebClasses;
 
 /* Lifecycle */
 JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes);
@@ -40,7 +39,6 @@ int32_t jam_qjs_eval_utf8(
 
 /* Request-scoped deterministic JSValue handle tracking & AOT bridge */
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
-const struct JamWebClasses *jam_qjs_web_classes(void *js_ctx);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
 int32_t jam_qjs_oom_hit(const JamQjsContext *ctx);
@@ -92,6 +90,16 @@ int32_t jam_qjs_compile_module_bytecode(
     size_t *out_len
 );
 int32_t jam_qjs_compile_named_module_bytecode(
+    JamQjsContext *ctx,
+    const uint8_t *filename,
+    size_t filename_len,
+    const uint8_t *code,
+    size_t code_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+int32_t jam_qjs_compile_script_bytecode(
     JamQjsContext *ctx,
     const uint8_t *filename,
     size_t filename_len,

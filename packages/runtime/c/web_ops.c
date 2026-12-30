@@ -1,0 +1,399 @@
+#include "web_ops.h"
+#include "os_shim.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+/* Internal helpers provided by `qjs_adapter.c`. */
+int32_t jam_qjs_arm_timer(
+    JSContext *js_ctx,
+    JSValueConst fn_or_code,
+    int is_code_str,
+    int is_interval,
+    int is_abort_timeout,
+    uint32_t delay_ms,
+    int targc,
+    JSValueConst *targv,
+    uint32_t *out_id
+);
+void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid, int allow_abort_timeout);
+void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len);
+
+#define WEB_OPS_STACK_CAP 4096u
+#define WEB_OPS_MAX_BYTES (16u * 1024u * 1024u)
+#define WEB_OPS_COARSEN_NS 100000ull
+
+static inline const uint8_t *ops_safe_cp(const uint8_t *p, size_t n) {
+    return n > 0u ? p : (const uint8_t *)"";
+}
+
+static JSValue ops_extract_bytes(JSContext *ctx, JSValueConst val, uint8_t **out_ptr, size_t *out_len, JSValue *out_keep) {
+    *out_ptr = NULL;
+    *out_len = 0u;
+    *out_keep = JS_UNDEFINED;
+    if (JS_GetTypedArrayType(val) >= 0) {
+        size_t boff = 0u, blen = 0u, bpe = 0u;
+        JSValue backing = JS_GetTypedArrayBuffer(ctx, val, &boff, &blen, &bpe);
+        if (JS_IsException(backing)) return JS_EXCEPTION;
+        size_t tlen = 0u;
+        uint8_t *tptr = JS_GetArrayBuffer(ctx, &tlen, backing);
+        if (!tptr || boff > tlen || blen > tlen - boff) {
+            JS_FreeValue(ctx, backing);
+            return JS_ThrowTypeError(ctx, "detached buffer view");
+        }
+        *out_ptr = tptr + boff;
+        *out_len = blen;
+        *out_keep = backing;
+        return JS_UNDEFINED;
+    }
+    if (JS_IsArrayBuffer(val)) {
+        size_t raw_len = 0u;
+        uint8_t *raw_ptr = JS_GetArrayBuffer(ctx, &raw_len, val);
+        if (!raw_ptr) return JS_ThrowTypeError(ctx, "detached ArrayBuffer");
+        *out_ptr = raw_ptr;
+        *out_len = raw_len;
+        return JS_UNDEFINED;
+    }
+    return JS_ThrowTypeError(ctx, "expected Uint8Array or ArrayBuffer");
+}
+
+static JSValue ops_return_u8(JSContext *ctx, const uint8_t *src, size_t len) {
+    return JS_NewUint8ArrayCopy(ctx, ops_safe_cp(src, len), len);
+}
+
+static JSValue op_clock_wall_ms(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewFloat64(ctx, (double)jam_os_wall_time_ms());
+}
+
+static JSValue op_clock_mono_ns(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    uint64_t ns = (jam_now_ns() / WEB_OPS_COARSEN_NS) * WEB_OPS_COARSEN_NS;
+    return JS_NewFloat64(ctx, (double)ns);
+}
+
+static JSValue op_random_uuid(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    uint8_t r16[16];
+    if (jam_os_fill_random(r16, sizeof(r16)) != 0) {
+        return JS_ThrowInternalError(ctx, "CSPRNG failure");
+    }
+    uint8_t out[36];
+    uint64_t olen = 0u;
+    if (jam_web_crypto_random_uuid(r16, sizeof(r16), out, sizeof(out), &olen, 1u) != 0 || olen != 36u) {
+        return JS_ThrowInternalError(ctx, "UUID generation failure");
+    }
+    return JS_NewStringLen(ctx, (const char *)out, 36u);
+}
+
+static JSValue op_fill_random(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "fillRandom requires buffer");
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[0], &ptr, &len, &keep);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    if (len > 65536u) {
+        JS_FreeValue(ctx, keep);
+        return JS_NewInt32(ctx, -2);
+    }
+    int32_t rc = (len > 0u) ? jam_os_fill_random(ptr, len) : 0;
+    JS_FreeValue(ctx, keep);
+    return JS_NewInt32(ctx, rc);
+}
+
+static JSValue op_set_timer(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_ThrowTypeError(ctx, "setTimer requires (cb, delayMs, isInterval, ...args)");
+    double d = 0.0;
+    if (JS_ToFloat64(ctx, &d, argv[1]) < 0) return JS_EXCEPTION;
+    uint32_t delay_ms = 0u;
+    if (isfinite(d) && d > 0.0) {
+        delay_ms = (d > 86400000.0) ? 86400000u : (uint32_t)d;
+    }
+    int is_interval = JS_ToBool(ctx, argv[2]);
+    if (is_interval < 0) return JS_EXCEPTION;
+    int is_code = !JS_IsFunction(ctx, argv[0]);
+    JSValue fn_or_code = JS_DupValue(ctx, argv[0]);
+    if (is_code) {
+        JSValue s = JS_ToString(ctx, argv[0]);
+        JS_FreeValue(ctx, fn_or_code);
+        if (JS_IsException(s)) return JS_EXCEPTION;
+        fn_or_code = s;
+    }
+    uint32_t tid = 0u;
+    int32_t rc = jam_qjs_arm_timer(
+        ctx, fn_or_code, is_code, is_interval, 0, delay_ms,
+        argc > 3 ? argc - 3 : 0, argc > 3 ? &argv[3] : NULL, &tid
+    );
+    JS_FreeValue(ctx, fn_or_code);
+    if (rc != 0) return JS_EXCEPTION;
+    return JS_NewUint32(ctx, tid);
+}
+
+static JSValue op_clear_timer(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_UNDEFINED;
+    uint32_t tid = 0u;
+    if (JS_ToUint32(ctx, &tid, argv[0]) < 0) return JS_EXCEPTION;
+    if (tid > 0u) jam_qjs_clear_timer(ctx, tid, 0);
+    return JS_UNDEFINED;
+}
+
+static JSValue microtask_job(JSContext *ctx, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_UNDEFINED;
+    return JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+}
+
+static JSValue op_queue_microtask(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+        return JS_ThrowTypeError(ctx, "queueMicrotask requires a function");
+    }
+    JSValueConst fn = argv[0];
+    if (JS_EnqueueJob(ctx, microtask_job, 1, &fn) < 0) {
+        return JS_EXCEPTION;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue op_push_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_UNDEFINED;
+    int32_t lvl = 0;
+    if (JS_ToInt32(ctx, &lvl, argv[0]) < 0) return JS_EXCEPTION;
+    size_t len = 0u;
+    const char *cs = JS_ToCStringLen(ctx, &len, argv[1]);
+    if (!cs) return JS_EXCEPTION;
+    jam_qjs_push_log(ctx, (uint8_t)(lvl & 0xFF), (const uint8_t *)cs, len);
+    JS_FreeCString(ctx, cs);
+    return JS_UNDEFINED;
+}
+
+static JSValue op_dom_exception_code(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NewUint32(ctx, 0u);
+    size_t len = 0u;
+    const char *cs = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!cs) return JS_EXCEPTION;
+    uint32_t code = jam_web_dom_exception_code((const uint8_t *)cs, len);
+    JS_FreeCString(ctx, cs);
+    return JS_NewUint32(ctx, code);
+}
+
+static JSValue op_url_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    size_t in_len = 0u, base_len = 0u;
+    const char *in_cs = JS_ToCStringLen(ctx, &in_len, argv[0]);
+    if (!in_cs) return JS_EXCEPTION;
+    uint32_t has_base = (argc >= 3 && JS_ToBool(ctx, argv[1]) > 0) ? 1u : 0u;
+    const char *base_cs = NULL;
+    if (has_base) {
+        base_cs = JS_ToCStringLen(ctx, &base_len, argv[2]);
+        if (!base_cs) {
+            JS_FreeCString(ctx, in_cs);
+            return JS_EXCEPTION;
+        }
+    }
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_url_parse(
+        (const uint8_t *)in_cs, in_len, has_base,
+        base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len,
+        buf, cap, &olen, 1u
+    );
+    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) {
+            if (base_cs) JS_FreeCString(ctx, base_cs);
+            JS_FreeCString(ctx, in_cs);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        cap = (size_t)olen;
+        rc = jam_web_url_parse(
+            (const uint8_t *)in_cs, in_len, has_base,
+            base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len,
+            buf, cap, &olen, 1u
+        );
+    }
+    if (base_cs) JS_FreeCString(ctx, base_cs);
+    JS_FreeCString(ctx, in_cs);
+    JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NULL;
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
+static JSValue op_url_can_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_FALSE;
+    size_t in_len = 0u, base_len = 0u;
+    const char *in_cs = JS_ToCStringLen(ctx, &in_len, argv[0]);
+    if (!in_cs) return JS_EXCEPTION;
+    uint32_t has_base = (argc >= 3 && JS_ToBool(ctx, argv[1]) > 0) ? 1u : 0u;
+    const char *base_cs = NULL;
+    if (has_base) {
+        base_cs = JS_ToCStringLen(ctx, &base_len, argv[2]);
+        if (!base_cs) {
+            JS_FreeCString(ctx, in_cs);
+            return JS_EXCEPTION;
+        }
+    }
+    int32_t ok = jam_web_url_can_parse(
+        (const uint8_t *)in_cs, in_len, has_base,
+        base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len
+    );
+    if (base_cs) JS_FreeCString(ctx, base_cs);
+    JS_FreeCString(ctx, in_cs);
+    return JS_NewBool(ctx, ok != 0);
+}
+
+static JSValue op_urlsp_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return ops_return_u8(ctx, NULL, 0u);
+    size_t in_len = 0u;
+    const char *in_cs = JS_ToCStringLen(ctx, &in_len, argv[0]);
+    if (!in_cs) return JS_EXCEPTION;
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_urlsp_parse((const uint8_t *)in_cs, in_len, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) {
+            JS_FreeCString(ctx, in_cs);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        cap = (size_t)olen;
+        rc = jam_web_urlsp_parse((const uint8_t *)in_cs, in_len, buf, cap, &olen, 1u);
+    }
+    JS_FreeCString(ctx, in_cs);
+    JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : ops_return_u8(ctx, NULL, 0u);
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
+typedef int32_t (*Utf16TransformFn)(
+    const uint8_t *, size_t, uint8_t *, size_t, uint64_t *, size_t
+);
+
+static JSValue call_utf16_op(JSContext *ctx, JSValueConst arg, Utf16TransformFn fn) {
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, arg, &ptr, &len, &keep);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = fn(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) {
+            JS_FreeValue(ctx, keep);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        cap = (size_t)olen;
+        rc = fn(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
+    }
+    JS_FreeValue(ctx, keep);
+    JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NULL;
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
+static JSValue op_btoa_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    return call_utf16_op(ctx, argv[0], jam_web_btoa_utf16);
+}
+
+static JSValue op_atob_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NULL;
+    return call_utf16_op(ctx, argv[0], jam_web_atob_utf16);
+}
+
+static JSValue op_text_encode_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return ops_return_u8(ctx, NULL, 0u);
+    return call_utf16_op(ctx, argv[0], jam_web_text_encode_utf16);
+}
+
+static const JSCFunctionListEntry kOpsFuncs[] = {
+    JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
+    JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
+    JS_CFUNC_DEF("randomUuid", 0, op_random_uuid),
+    JS_CFUNC_DEF("fillRandom", 1, op_fill_random),
+    JS_CFUNC_DEF("setTimer", 3, op_set_timer),
+    JS_CFUNC_DEF("clearTimer", 1, op_clear_timer),
+    JS_CFUNC_DEF("queueMicrotask", 1, op_queue_microtask),
+    JS_CFUNC_DEF("pushLog", 2, op_push_log),
+    JS_CFUNC_DEF("domExceptionCode", 1, op_dom_exception_code),
+    JS_CFUNC_DEF("urlParse", 3, op_url_parse),
+    JS_CFUNC_DEF("urlCanParse", 3, op_url_can_parse),
+    JS_CFUNC_DEF("urlspParse", 1, op_urlsp_parse),
+    JS_CFUNC_DEF("btoaUtf16", 1, op_btoa_utf16),
+    JS_CFUNC_DEF("atobUtf16", 1, op_atob_utf16),
+    JS_CFUNC_DEF("textEncodeUtf16", 1, op_text_encode_utf16),
+};
+
+int jam_qjs_install_web_globals(JSContext *ctx) {
+    JSValue ops = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(ops)) return -1;
+    if (JS_SetPropertyFunctionList(ctx, ops, kOpsFuncs, (int)(sizeof(kOpsFuncs) / sizeof(kOpsFuncs[0]))) < 0) {
+        JS_FreeValue(ctx, ops);
+        return -1;
+    }
+
+    uint32_t count = jam_web_global_count();
+    for (uint32_t i = 0u; i < count; i++) {
+        uint8_t stack[WEB_OPS_STACK_CAP * 4u];
+        uint8_t *bc = stack;
+        size_t cap = sizeof(stack);
+        uint64_t olen = 0u;
+        int32_t rc = jam_web_global_bytecode(i, bc, cap, &olen, 1u);
+        if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+            bc = (uint8_t *)js_malloc(ctx, (size_t)olen);
+            if (!bc) {
+                JS_FreeValue(ctx, ops);
+                return -1;
+            }
+            cap = (size_t)olen;
+            rc = jam_web_global_bytecode(i, bc, cap, &olen, 1u);
+        }
+        if (rc != 0 || olen == 0u || olen > cap) {
+            if (bc != stack) js_free(ctx, bc);
+            JS_FreeValue(ctx, ops);
+            return -1;
+        }
+        JSValue obj = JS_ReadObject(ctx, bc, (size_t)olen, JS_READ_OBJ_BYTECODE);
+        if (bc != stack) js_free(ctx, bc);
+        if (JS_IsException(obj)) {
+            JS_FreeValue(ctx, ops);
+            return -1;
+        }
+        JSValue factory = JS_EvalFunction(ctx, obj);
+        if (JS_IsException(factory) || !JS_IsFunction(ctx, factory)) {
+            JS_FreeValue(ctx, factory);
+            JS_FreeValue(ctx, ops);
+            return -1;
+        }
+        JSValueConst arg = ops;
+        JSValue res = JS_Call(ctx, factory, JS_UNDEFINED, 1, &arg);
+        JS_FreeValue(ctx, factory);
+        if (JS_IsException(res)) {
+            JS_FreeValue(ctx, ops);
+            return -1;
+        }
+        JS_FreeValue(ctx, res);
+    }
+    JS_FreeValue(ctx, ops);
+    return 0;
+}

@@ -1,0 +1,109 @@
+#ifndef JAM_WEB_OPS_H
+#define JAM_WEB_OPS_H
+
+#include "quickjs.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Install minimal precompiled Web globals (`packages/web/builtins/web/bootstrap.ts`)
+ * wired to a private non-global `ops` object backed by pure-Blood `@c_fn` entrypoints. */
+int jam_qjs_install_web_globals(JSContext *ctx);
+
+/* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
+uint32_t jam_web_global_count(void);
+int32_t jam_web_global_bytecode(
+    uint32_t idx,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_builtin_has(const uint8_t *name, size_t name_len);
+int32_t jam_web_builtin_bytecode(
+    const uint8_t *name, size_t name_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+
+/* Core Blood Web `@c_fn("jam_web_*")` entrypoints (`packages/web/src/web_cabi.blood`). */
+int32_t jam_web_url_parse(
+    const uint8_t *input, size_t input_len,
+    uint32_t has_base,
+    const uint8_t *base, size_t base_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_url_can_parse(
+    const uint8_t *input, size_t input_len,
+    uint32_t has_base,
+    const uint8_t *base, size_t base_len);
+int32_t jam_web_urlsp_parse(
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_text_encode_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_btoa_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_atob_utf16(
+    const uint8_t *utf16le, size_t utf16le_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+uint32_t jam_web_dom_exception_code(const uint8_t *name, size_t name_len);
+int32_t jam_web_crypto_random_uuid(
+    const uint8_t *rand16, size_t rand16_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+
+/* Blood AOT helper `@c_fn("jam_web_aot_*")` entrypoints (`packages/web/src/web_aot_ops.blood`). */
+double jam_web_aot_str_to_f64(const uint8_t *input, size_t input_len);
+int32_t jam_web_aot_json_escape(
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int64_t jam_web_aot_str_index_of(
+    const uint8_t *hay, size_t hay_len,
+    const uint8_t *needle, size_t needle_len);
+int32_t jam_web_aot_str_match(
+    uint32_t op,
+    const uint8_t *hay, size_t hay_len,
+    const uint8_t *needle, size_t needle_len);
+int32_t jam_web_aot_str_slice_bounds(
+    uint64_t len,
+    int64_t start,
+    int64_t end,
+    int32_t has_end,
+    uint64_t *out_bounds, size_t out_bounds_cap);
+int32_t jam_web_aot_str_transform(
+    uint32_t op,
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_aot_url_extract_path_search(
+    const uint8_t *input, size_t input_len,
+    uint32_t has_base,
+    const uint8_t *base, size_t base_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_aot_urlsp_get(
+    const uint8_t *search, size_t search_len,
+    const uint8_t *key, size_t key_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_aot_btoa_utf8(
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_aot_atob_utf8(
+    const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* JAM_WEB_OPS_H */
