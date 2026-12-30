@@ -716,15 +716,11 @@ extern int32_t jam_web_aot_op(
 );
 
 static int32_t run_blood_web_op(
-    JamArena *arena, JamRequestCtx *err_ctx,
-    uint32_t op, double arg_num,
-    const uint8_t *a_ptr, uint64_t a_len,
-    const uint8_t *b_ptr, uint64_t b_len,
-    const uint8_t *c_ptr, uint64_t c_len,
-    const uint8_t **out_ptr, uint64_t *out_len
+    JamArena *arena, JamRequestCtx *err_ctx, uint32_t op, double arg_num,
+    const uint8_t *a_ptr, uint64_t a_len, const uint8_t *b_ptr, uint64_t b_len,
+    const uint8_t *c_ptr, uint64_t c_len, const uint8_t **out_ptr, uint64_t *out_len
 ) {
-    static const uint8_t kEmpty[1] = {0};
-    static const uint8_t kErr[] = "RangeError: web_aot_op failed";
+    static const uint8_t kEmpty[1] = {0}, kErr[] = "RangeError: web_aot_op failed";
     const uint64_t kMax = 16u * 1024u * 1024u;
     if (out_ptr) *out_ptr = (const uint8_t *)"";
     if (out_len) *out_len = 0u;
@@ -735,22 +731,21 @@ static int32_t run_blood_web_op(
         return -1;
     }
     const uint8_t *ap = a_ptr ? a_ptr : kEmpty, *bp = b_ptr ? b_ptr : kEmpty, *cp = c_ptr ? c_ptr : kEmpty;
-    uint8_t empty_out[1] = {0};
+    uint8_t sbuf[512];
     JamArenaChunk *cur = arena->current;
     size_t cap = cur->used < cur->capacity ? (cur->capacity - cur->used) : 0u;
-    uint8_t *buf = cap > 0u ? (cur->data + cur->used) : empty_out;
-    int committed = 0;
+    uint8_t *buf = cap > 0u ? (cur->data + cur->used) : sbuf;
+    int state = 0; /* 0 = arena tail peek, 1 = arena alloc, 2 = stack sbuf */
     uint64_t out_n = 0u;
     int32_t rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
     if (rc == -2 && out_n > cap && out_n <= kMax) {
-        buf = (uint8_t *)jam_arena_alloc(arena, (size_t)out_n, 1u);
-        if (!buf) {
-            if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
-            return -1;
+        if (out_n <= sizeof(sbuf)) { buf = sbuf; state = 2; }
+        else {
+            buf = (uint8_t *)jam_arena_alloc(arena, (size_t)out_n, 1u);
+            if (!buf) { if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u); return -1; }
+            state = 1;
         }
-        committed = 1;
-        cap = (size_t)out_n;
-        out_n = 0u;
+        cap = (size_t)out_n; out_n = 0u;
         rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
     }
     if (rc >= 0 && out_n > cap) {
@@ -758,12 +753,15 @@ static int32_t run_blood_web_op(
         return -1;
     }
     if (rc >= 0 && out_n > 0u && out_ptr && out_len) {
-        if (!committed && cur) {
-            cur->used += (size_t)out_n;
-            arena->total_used += (size_t)out_n;
+        if (state == 2) {
+            uint8_t *dst = (uint8_t *)jam_arena_alloc(arena, (size_t)out_n, 1u);
+            if (!dst) { if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u); return -1; }
+            memcpy(dst, buf, (size_t)out_n);
+            buf = dst;
+        } else if (state == 0) {
+            cur->used += (size_t)out_n; arena->total_used += (size_t)out_n;
         }
-        *out_ptr = buf;
-        *out_len = out_n;
+        *out_ptr = buf; *out_len = out_n;
     } else if (rc < 0 && err_ctx) {
         if (rc != -2 && out_n > 0u && out_n <= cap) host_throw_error(err_ctx, buf, out_n);
         else host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
