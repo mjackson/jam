@@ -20,7 +20,7 @@
   const _defineProperty = W.defineProperty;
   const _setProtoOf = W.setProtoOf;
   const _reflectConstruct = W.reflectConstruct;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _symIterator = W.Symbol.iterator;
   const _arrPush = W.arrPush;
 
@@ -329,7 +329,7 @@
         );
       }
       if (st.dispatchFlag) return;
-      _fnCall.call(Event.prototype.initEvent, this, type, bubbles, cancelable);
+      _safeCall(Event.prototype.initEvent, this, type, bubbles, cancelable);
       _wmSet(_customEventDetail, this, detail === undefined ? null : detail);
     },
     1
@@ -392,11 +392,11 @@
   function invokeListener(entry: any, targetObj: any, event: any): void {
     const cb = entry.callback;
     if (typeof cb === "function") {
-      _fnCall.call(cb, targetObj, event);
+      _safeCall(cb, targetObj, event);
     } else if (cb !== null && typeof cb === "object") {
       const handleEvent = cb.handleEvent;
       if (typeof handleEvent === "function") {
-        _fnCall.call(handleEvent, cb, event);
+        _safeCall(handleEvent, cb, event);
       }
     }
   }
@@ -735,16 +735,16 @@
           const wrapper = function (ev: any): void {
             const fn = st.onabort;
             if (typeof fn === "function") {
-              _fnCall.call(fn, self, ev);
+              _safeCall(fn, self, ev);
             }
           };
           st.onabortWrapper = wrapper;
-          _fnCall.call(EventTarget.prototype.addEventListener, this, "abort", wrapper);
+          _safeCall(EventTarget.prototype.addEventListener, this, "abort", wrapper);
         }
       } else {
         st.onabort = null;
         if (st.onabortWrapper !== null) {
-          _fnCall.call(
+          _safeCall(
             EventTarget.prototype.removeEventListener,
             this,
             "abort",
@@ -837,10 +837,10 @@
           "Failed to execute 'any' on 'AbortSignal': The object must have a callable @@iterator property."
         );
       }
-      const iter = _fnCall.call(iterMethod, signals);
+      const iter = _safeCall(iterMethod, signals);
       const list: any[] = [];
       while (true) {
-        const step = _fnCall.call(iter.next, iter);
+        const step = _safeCall(iter.next, iter);
         if (step.done) break;
         const s = step.value;
         if (_wmGet(_signalState, s) === undefined) {

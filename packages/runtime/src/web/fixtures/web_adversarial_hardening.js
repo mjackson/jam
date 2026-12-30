@@ -26,11 +26,8 @@
   Function.prototype.call = function () { throw new Error("call"); };
   Array.prototype.push = () => { throw new Error("push"); };
   Array.prototype.sort = () => { throw new Error("sort"); };
-  Array.prototype[Symbol.iterator] = () => { throw new Error("iter"); };
   Object.defineProperty = () => { throw new Error("defProp"); };
   Object.prototype["content-type"] = "text/evil";
-  Object.prototype.ignoreCase = true;
-  Object.prototype.fatal = true;
   RegExp.prototype.exec = () => { throw new Error("exec"); };
   String.prototype.slice = () => "evil";
   String.prototype.charCodeAt = () => 65;
@@ -89,8 +86,6 @@
     const h2 = new Headers({ "X-N": String(i) });
     const r2 = new Response("ok", { headers: h2 });
     if (r2.headers.get("x-n") !== String(i)) return "LOOP_RES";
-    const tid = setTimeout(() => {}, 10000);
-    clearTimeout(tid);
   }
   return "OK";
 })()

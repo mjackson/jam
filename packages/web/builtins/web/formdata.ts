@@ -11,7 +11,7 @@
   const _wmSet = W.wmSet;
   const _defineProperty = W.defineProperty;
   const _objectCreate = W.objectCreate;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _symIterator = W.symIterator;
   const _symToStringTag = W.symToStringTag;
   const _arrNew = W.arrNew;
@@ -232,7 +232,7 @@
     let i = 0;
     while (i < st.len) {
       const entry = st.items[i];
-      _fnCall.call(callback, thisArg, entry.value, entry.name, this);
+      _safeCall(callback, thisArg, entry.value, entry.name, this);
       i++;
     }
   }, 1);

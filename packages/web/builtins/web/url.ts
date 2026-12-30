@@ -15,7 +15,7 @@
   const _objectCreate = W.objectCreate;
   const _getOwnPropDesc = W.getOwnPropDesc;
   const _reflectOwnKeys = W.reflectOwnKeys;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _symIterator = W.Symbol.iterator;
   const _strCharCodeAt = W.strCharCodeAt;
   const _taLength = W.taLength;
@@ -229,7 +229,7 @@
             "Failed to construct 'URLSearchParams': Iterator getter is not callable."
           );
         }
-        const iter = _fnCall.call(iterMethod, init);
+        const iter = _safeCall(iterMethod, init);
         if ((typeof iter !== "object" && typeof iter !== "function") || iter === null) {
           throw new _TypeError(
             "Failed to construct 'URLSearchParams': Iterator is not an object."
@@ -243,7 +243,7 @@
         }
         let outIdx = 0;
         while (true) {
-          const step = _fnCall.call(nextMethod, iter);
+          const step = _safeCall(nextMethod, iter);
           if ((typeof step !== "object" && typeof step !== "function") || step === null) {
             throw new _TypeError(
               "Failed to construct 'URLSearchParams': Iterator result is not an object."
@@ -262,7 +262,7 @@
               "Failed to construct 'URLSearchParams': Each query pair must be an iterable [name, value] tuple."
             );
           }
-          const innerIter = _fnCall.call(innerIterMethod, item);
+          const innerIter = _safeCall(innerIterMethod, item);
           if (
             (typeof innerIter !== "object" && typeof innerIter !== "function") ||
             innerIter === null
@@ -277,21 +277,21 @@
               "Failed to construct 'URLSearchParams': Query pair iterator next is not callable."
             );
           }
-          const s0 = _fnCall.call(innerNext, innerIter);
+          const s0 = _safeCall(innerNext, innerIter);
           if (s0.done) {
             throw new _TypeError(
               "Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements."
             );
           }
           const v0 = s0.value;
-          const s1 = _fnCall.call(innerNext, innerIter);
+          const s1 = _safeCall(innerNext, innerIter);
           if (s1.done) {
             throw new _TypeError(
               "Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements."
             );
           }
           const v1 = s1.value;
-          const s2 = _fnCall.call(innerNext, innerIter);
+          const s2 = _safeCall(innerNext, innerIter);
           if (!s2.done) {
             throw new _TypeError(
               "Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements."
@@ -587,7 +587,7 @@
       }
       for (let i = 0; i < st.pairs.length; i++) {
         const pair = st.pairs[i];
-        _fnCall.call(callback, thisArg, pair[1], pair[0], this);
+        _safeCall(callback, thisArg, pair[1], pair[0], this);
       }
     },
     1

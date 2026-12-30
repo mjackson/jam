@@ -15,7 +15,7 @@
   const _defineProperty = W.defineProperty;
   const _reflectApply = W.reflectApply;
   const _reflectConstruct = W.reflectConstruct;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
   const _setFnMeta = W.setFnMeta;
@@ -101,7 +101,7 @@
     }
     _opsQueueMicrotask(function (): void {
       try {
-        _fnCall.call(callback, undefined);
+        _safeCall(callback, undefined);
       } catch (err) {
         _reportException(err);
       }

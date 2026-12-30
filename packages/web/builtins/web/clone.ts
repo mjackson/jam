@@ -46,7 +46,7 @@
   const _getOwnPropDesc = W.getOwnPropDesc;
   const _keys = W.keys;
   const _hasOwn = W.hasOwn;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _symIterator = W.symIterator;
   const _arrPush = W.arrPush;
 
@@ -545,7 +545,7 @@
         "Failed to execute 'structuredClone': The object must have a callable @@iterator property."
       );
     }
-    const iter = _fnCall.call(iterMethod, transfer);
+    const iter = _safeCall(iterMethod, transfer);
     if ((typeof iter !== "object" && typeof iter !== "function") || iter === null) {
       throw new _TypeError("Failed to execute 'structuredClone': Iterator is not an object.");
     }
@@ -556,7 +556,7 @@
       );
     }
     while (true) {
-      const step = _fnCall.call(nextMethod, iter);
+      const step = _safeCall(nextMethod, iter);
       if ((typeof step !== "object" && typeof step !== "function") || step === null) {
         throw new _TypeError(
           "Failed to execute 'structuredClone': Iterator result is not an object."

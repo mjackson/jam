@@ -24,7 +24,7 @@
   const _getProtoOf = W.getProtoOf;
   const _keys = W.keys;
   const _hasOwn = W.hasOwn;
-  const _fnCall = W.fnCall;
+  const _safeCall = W.call;
   const _symIterator = W.symIterator;
   const _symToStringTag = W.symToStringTag;
   const _strCharCodeAt = W.strCharCodeAt;
@@ -490,7 +490,7 @@
       if (typeof iterMethod !== "function") {
         throw new _TypeError("HeadersInit @@iterator is not callable.");
       }
-      const iter = _fnCall.call(iterMethod, init);
+      const iter = _safeCall(iterMethod, init);
       if (iter === null || (typeof iter !== "object" && typeof iter !== "function")) {
         throw new _TypeError("Iterator must be an object.");
       }
@@ -499,7 +499,7 @@
         throw new _TypeError("Iterator next is not callable.");
       }
       while (true) {
-        const step = _fnCall.call(nextMethod, iter);
+        const step = _safeCall(nextMethod, iter);
         if (step === null || (typeof step !== "object" && typeof step !== "function")) {
           throw new _TypeError("Iterator result must be an object.");
         }
@@ -512,13 +512,13 @@
         if (typeof pIterFn !== "function") {
           throw new _TypeError("Header pair is not iterable.");
         }
-        const pIter = _fnCall.call(pIterFn, pair);
+        const pIter = _safeCall(pIterFn, pair);
         const pNext = pIter.next;
-        const s1 = _fnCall.call(pNext, pIter);
+        const s1 = _safeCall(pNext, pIter);
         if (s1.done) throw new _TypeError("Header pair must have exactly 2 items.");
-        const s2 = _fnCall.call(pNext, pIter);
+        const s2 = _safeCall(pNext, pIter);
         if (s2.done) throw new _TypeError("Header pair must have exactly 2 items.");
-        const s3 = _fnCall.call(pNext, pIter);
+        const s3 = _safeCall(pNext, pIter);
         if (!s3.done) throw new _TypeError("Header pair must have exactly 2 items.");
         hdrAppendInternal(st, toByteString(s1.value, "Header name"), toByteString(s2.value, "Header value"));
       }
@@ -655,7 +655,7 @@
       const pairs = hdrSortedPairs(st);
       if (i >= pairs.len) break;
       const p = pairs.items[i++];
-      _fnCall.call(callback, thisArg, p.value, p.name, this);
+      _safeCall(callback, thisArg, p.value, p.name, this);
     }
   }, 1);
   _defineProperty(Headers.prototype, _symIterator, {

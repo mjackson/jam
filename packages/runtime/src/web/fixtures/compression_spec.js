@@ -110,14 +110,14 @@
   }
 
   // 3. Round-trip compress -> decompress (empty chunk, multiple chunks, large repetitive input).
-  const big = te.encode("Jam Web Compression Stream Test! ".repeat(2000));
+  const big = te.encode("Jam Web Compression Stream Test! ".repeat(500));
   for (const fmt of ["deflate", "deflate-raw", "gzip"]) {
     const cs = new CompressionStream(fmt);
     const w = cs.writable.getWriter();
     w.write(new Uint8Array(0));
-    w.write(big.subarray(0, 10000));
+    w.write(big.subarray(0, 5000));
     w.write(new Uint8Array(0));
-    w.write(big.subarray(10000));
+    w.write(big.subarray(5000));
     w.close();
     const comp = await drain(cs.readable);
     if (comp.byteLength >= big.byteLength) return "NO_RATIO_" + fmt;
@@ -155,13 +155,29 @@
   } catch (e) { badZlibThrew = e instanceof TypeError; }
   if (!badZlibThrew) return "BAD_ZLIB_ADLER";
 
-  // 5. Bad non-BufferSource chunk must reject with TypeError.
+  // 5. Bad non-BufferSource chunk must reject both write and read with TypeError.
   for (const fmt of ["deflate", "deflate-raw", "gzip"]) {
     const cs = new CompressionStream(fmt);
-    const w = cs.writable.getWriter();
-    let badChunkThrew = false;
-    try { await w.write("not-bytes"); } catch (e) { badChunkThrew = e instanceof TypeError; }
-    if (!badChunkThrew) return "BAD_CHUNK_" + fmt;
+    const cr = cs.readable.getReader();
+    const cw = cs.writable.getWriter();
+    const cwp = cw.write("not-bytes");
+    const crp = cr.read();
+    let cWriteThrew = false;
+    let cReadThrew = false;
+    try { await cwp; } catch (e) { cWriteThrew = e instanceof TypeError; }
+    try { await crp; } catch (e) { cReadThrew = e instanceof TypeError; }
+    if (!cWriteThrew || !cReadThrew) return "BAD_CHUNK_CS_" + fmt;
+
+    const ds = new DecompressionStream(fmt);
+    const dr = ds.readable.getReader();
+    const dw = ds.writable.getWriter();
+    const dwp = dw.write("not-bytes");
+    const drp = dr.read();
+    let dWriteThrew = false;
+    let dReadThrew = false;
+    try { await dwp; } catch (e) { dWriteThrew = e instanceof TypeError; }
+    try { await drp; } catch (e) { dReadThrew = e instanceof TypeError; }
+    if (!dWriteThrew || !dReadThrew) return "BAD_CHUNK_DS_" + fmt;
   }
 
   return "OK";

@@ -52,6 +52,7 @@
 
   const _reIDStart = new _RegExp("^[\\p{ID_Start}_$]$", "u");
   const _reIDCont = new _RegExp("^[\\p{ID_Continue}_$\\u200C\\u200D]$", "u");
+  const _reDigits = new _RegExp("^\\d+$");
   const _strCodePointAt: any = W.uncurry(String.prototype.codePointAt);
   function readCodePoint(str: string, i: number): { ch: string; len: number } {
     const cp = _strCodePointAt(str, i);
@@ -206,7 +207,7 @@
           const ch = v[i];
           if (ch === ".") out += ch;
           else if (ch === "/") out += ch;
-          else out += encodeSimple("/" + ch, "pathname", true).slice(1);
+          else out += _strSlice(encodeSimple("/" + ch, "pathname", true), 1);
         }
         return out;
       } catch {
@@ -521,7 +522,7 @@
         // zero-or-more
         reStr += "(?:" + pre + "(" + rx + "(?:" + suf + pre + rx + ")*)" + suf + ")?";
       }
-      const isCustomName = !/^\d+$/.test(p.name);
+      const isCustomName = _reExec(_reDigits, p.name) === null;
       const isDefaultPrefix = p.prefix === prefixDefault && p.suffix === "";
       const prevPart = i > 0 ? parts[i - 1] : null;
       const nextPart = i + 1 < parts.length ? parts[i + 1] : null;
@@ -532,7 +533,7 @@
         (((nextPart.type === "regexp" || nextPart.type === "full-wildcard") &&
             nextPart.prefix === "" &&
             nextPart.suffix === "" &&
-            /^\d+$/.test(nextPart.name)) ||
+            _reExec(_reDigits, nextPart.name) !== null) ||
           (nextPart.type === "fixed-text" &&
             nextPart.value.length > 0 &&
             isNameCharCh(readCodePoint(nextPart.value, 0).ch)));
