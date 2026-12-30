@@ -2007,23 +2007,33 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
     }
     JS_FreeValue(js_ctx, st_prop);
 
-    JSValue ct_prop = JS_GetPropertyStr(js_ctx, res, "contentType");
+    JSValue ct_prop = JS_GetPropertyStr(js_ctx, res, "headers");
+    const uint8_t *ct_ptr = (const uint8_t *)"text/plain;charset=UTF-8";
+    size_t ct_len = 24;
     if (JS_IsException(ct_prop)) {
         JS_FreeValue(js_ctx, res);
         capture_qjs_exception(req, js_ctx);
         return -6;
     }
-    const uint8_t *ct_ptr = (const uint8_t *)"application/json; charset=utf-8";
-    size_t ct_len = 31;
-    if (JS_IsString(ct_prop)) {
-        size_t clen = 0;
-        const char *cstr = JS_ToCStringLen(js_ctx, &clen, ct_prop);
-        if (!cstr && JS_HasException(js_ctx)) {
-            JS_FreeValue(js_ctx, ct_prop);
-            JS_FreeValue(js_ctx, res);
-            capture_qjs_exception(req, js_ctx);
-            return -6;
+    JSValue ct_val = JS_UNDEFINED;
+    if (JS_IsObject(ct_prop)) {
+        JSValue get_fn = JS_GetPropertyStr(js_ctx, ct_prop, "get");
+        if (JS_IsFunction(js_ctx, get_fn)) {
+            JSValue key = JS_NewString(js_ctx, "content-type");
+            ct_val = JS_Call(js_ctx, get_fn, ct_prop, 1, &key);
+            JS_FreeValue(js_ctx, key);
         }
+        JS_FreeValue(js_ctx, get_fn);
+    }
+    JS_FreeValue(js_ctx, ct_prop);
+    if (JS_IsException(ct_val)) {
+        JS_FreeValue(js_ctx, res);
+        capture_qjs_exception(req, js_ctx);
+        return -6;
+    }
+    if (JS_IsString(ct_val)) {
+        size_t clen = 0;
+        const char *cstr = JS_ToCStringLen(js_ctx, &clen, ct_val);
         if (cstr && clen > 0 && req->arena) {
             uint8_t *ccopy = (uint8_t *)jam_arena_alloc(req->arena, clen, 1);
             if (ccopy) {
@@ -2032,17 +2042,21 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
                 ct_len = clen;
             }
         }
-        if (cstr) {
-            JS_FreeCString(js_ctx, cstr);
-        }
+        if (cstr) JS_FreeCString(js_ctx, cstr);
     }
-    JS_FreeValue(js_ctx, ct_prop);
+    JS_FreeValue(js_ctx, ct_val);
 
-    JSValue body_prop = JS_GetPropertyStr(js_ctx, res, "body");
-    if (JS_IsException(body_prop)) {
-        JS_FreeValue(js_ctx, res);
-        capture_qjs_exception(req, js_ctx);
-        return -6;
+    JSValue body_prop = JS_GetPropertyStr(js_ctx, res, "__jamRawBody");
+    if (JS_IsException(body_prop)) { JS_FreeValue(js_ctx, JS_GetException(js_ctx)); body_prop = JS_UNDEFINED; }
+    if (JS_IsUndefined(body_prop)) {
+        body_prop = JS_GetPropertyStr(js_ctx, res, "body");
+        if (JS_IsException(body_prop)) { JS_FreeValue(js_ctx, res); capture_qjs_exception(req, js_ctx); return -6; }
+        if (JS_IsObject(body_prop)) {
+            JSValue raw_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamRawBody");
+            if (!JS_IsException(raw_prop) && !JS_IsUndefined(raw_prop)) { JS_FreeValue(js_ctx, body_prop); body_prop = raw_prop; }
+            else if (JS_IsException(raw_prop)) JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+            else JS_FreeValue(js_ctx, raw_prop);
+        }
     }
     if (JS_IsObject(body_prop)) {
         JSValue pull_prop = JS_GetPropertyStr(js_ctx, body_prop, "__jamStreamPull");
@@ -2096,7 +2110,8 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
         }
         JS_FreeValue(js_ctx, pull_prop);
     }
-    JSValue body_src = JS_IsUndefined(body_prop) ? res : body_prop;
+    JSValue body_src = JS_IsUndefined(body_prop) ? res : (JS_IsNull(body_prop) ? JS_NewString(js_ctx, "") : body_prop);
+    int free_body_src = JS_IsNull(body_prop);
     uint8_t *copy = NULL;
     size_t blen = 0;
     int handled_binary = 0;
@@ -2163,6 +2178,7 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
             JS_FreeCString(js_ctx, bstr);
         }
     }
+    if (free_body_src) JS_FreeValue(js_ctx, body_src);
     JS_FreeValue(js_ctx, body_prop);
     JS_FreeValue(js_ctx, res);
 
@@ -2269,6 +2285,18 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
         capture_qjs_exception(req, js_ctx);
         return -4;
     }
+    JSValue g_obj = JS_GetGlobalObject(js_ctx);
+    JSValue hdr_ctor = JS_GetPropertyStr(js_ctx, g_obj, "Headers");
+    JS_FreeValue(js_ctx, g_obj);
+    if (JS_IsConstructor(js_ctx, hdr_ctor)) {
+        JSValue hdr_inst = JS_CallConstructor(js_ctx, hdr_ctor, 0, NULL);
+        if (!JS_IsException(hdr_inst)) {
+            (void)JS_SetPropertyStr(js_ctx, req_obj, "headers", hdr_inst);
+        } else {
+            JS_FreeValue(js_ctx, JS_GetException(js_ctx));
+        }
+    }
+    JS_FreeValue(js_ctx, hdr_ctor);
 
     JSValue res = JS_Call(js_ctx, fetch_fn, entry, 1, &req_obj);
     JS_FreeValue(js_ctx, req_obj);
