@@ -60388,12 +60388,12 @@ static void js_array_buffer_update_typed_arrays(JSArrayBuffer *abuf)
         if (ta->track_rab) {
             if (len >= (int64_t)ta->offset + size_elem) {
                 p->u.array.count = (len - ta->offset) >> size_log2;
-                p->u.array.u.ptr = &data[ta->offset];
+                p->u.array.u.ptr = data ? &data[ta->offset] : NULL;
             }
         } else {
             if (len >= (int64_t)ta->offset + ta->length) {
                 p->u.array.count = ta->length >> size_log2;
-                p->u.array.u.ptr = &data[ta->offset];
+                p->u.array.u.ptr = data ? &data[ta->offset] : NULL;
             }
         }
     }
