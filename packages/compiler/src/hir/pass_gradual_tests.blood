@@ -1,0 +1,163 @@
+namespace jam_compiler
+
+priv fn make_gradual_test_mod(move f: HirFunction) -> HirModule {
+    HirModule {
+        file_name: "/gradual_test.ts",
+        type_table: new_hir_type_table(),
+        shapes: [],
+        strings: ["hello"],
+        functions: [move f],
+        fetch_entry_name: "",
+    }
+}
+
+test "pass_gradual: inserts BoxAny and UnboxAny for Any interacting with typed ops" {
+    let f = HirFunction {
+        name: "mixed",
+        param_count: 1,
+        ret_ty: .F64,
+        locals: [
+            HirLocal { name: "x", ty: .Any, tier: .Stack, is_param: true },
+            HirLocal { name: "out", ty: .F64, tier: .Stack },
+            HirLocal { name: "slot_any", ty: .Any, tier: .Stack },
+        ],
+        blocks: [
+            HirBlock {
+                id: 0,
+                insts: [
+                    .LoadLocal { dst: 1, slot: 0, ty: .Any },
+                    .ConstF64 { dst: 2, val: 2.0 },
+                    .BinOp { dst: 3, op: .Sub, lhs: 1, rhs: 2, ty: .F64 },
+                    .StoreLocal { slot: 1, src: 3, ty: .F64 },
+                    .StoreLocal { slot: 2, src: 3, ty: .Any },
+                    .LoadLocal { dst: 4, slot: 2, ty: .Any },
+                    .Cmp { dst: 5, op: .Lt, lhs: 4, rhs: 2 },
+                    .ConstStr { dst: 6, str_id: 0 },
+                    .StrOp { dst: 7, op: .Concat, args: [4, 6], ty: .Str },
+                ],
+                term: .Ret { val: .Some(1) },
+            },
+        ],
+        next_val: 8,
+    }
+    let hm = make_gradual_test_mod(move f)
+    run_hir_gradual_pass(mut hm)
+    assert(verify_hir_module(hm).is_empty())
+
+    let box_count: u64 = 0
+    let unbox_count: u64 = 0
+    for inst in hm.functions[0].blocks[0].insts {
+        if inst is .BoxAny { .. } { box_count += 1 }
+        if inst is .UnboxAny { .. } { unbox_count += 1 }
+    }
+    // BinOp unboxes x->F64, StoreLocal(slot_any) boxes 3->Any, Cmp unboxes 4->F64,
+    // StrOp unboxes 4->Str, Ret unboxes 1->F64.
+    assert(box_count == 1)
+    assert(unbox_count == 4)
+
+    let lm = lower_hir_to_lir(move hm)
+    let saw_box = false
+    let saw_guard = false
+    for inst in lm.functions[0].blocks[0].insts {
+        if inst is .QjsBoxVal { .. } { saw_box = true }
+        if inst is .QjsGuardUnbox { .. } { saw_guard = true }
+    }
+    assert(saw_box)
+    assert(saw_guard)
+    let ll = emit_llvm_ir(mut lm)
+    assert(ll.contains("@llvm.expect.i1"))
+    assert(ll.contains("@.str_err_type_guard"))
+    assert(ll.contains("@__jam_tag_str"))
+}
+
+test "pass_gradual: eliminates UnboxAny(BoxAny(x)) round-trips and widens I32->F64" {
+    let f = HirFunction {
+        name: "roundtrip",
+        param_count: 0,
+        ret_ty: .F64,
+        blocks: [
+            HirBlock {
+                id: 0,
+                insts: [
+                    .ConstF64 { dst: 1, val: 7.0 },
+                    .BoxAny { dst: 2, src: 1, src_ty: .F64 },
+                    .UnboxAny { dst: 3, src: 2, target_ty: .F64 },
+                    .ConstI32 { dst: 4, val: 3 },
+                    .BoxAny { dst: 5, src: 4, src_ty: .I32 },
+                    .UnboxAny { dst: 6, src: 5, target_ty: .F64 },
+                    .ConstStr { dst: 7, str_id: 0 },
+                    .BoxAny { dst: 8, src: 7, src_ty: .Str },
+                    .Narrow { dst: 9, src: 8, target_ty: .Str },
+                    .BinOp { dst: 10, op: .Add, lhs: 3, rhs: 6, ty: .F64 },
+                ],
+                term: .Ret { val: .Some(10) },
+            },
+        ],
+        next_val: 11,
+    }
+    let hm = make_gradual_test_mod(move f)
+    run_hir_gradual_pass(mut hm)
+    assert(verify_hir_module(hm).is_empty())
+
+    let saw_box = false
+    let saw_unbox = false
+    let saw_narrow = false
+    let saw_i32_to_f64 = false
+    for inst in hm.functions[0].blocks[0].insts {
+        if inst is .BoxAny { .. } { saw_box = true }
+        if inst is .UnboxAny { .. } { saw_unbox = true }
+        if inst is .Narrow { .. } { saw_narrow = true }
+        if inst is .LirOp { inst: .I32ToF64 { .. }, .. } { saw_i32_to_f64 = true }
+    }
+    // Every round-trip BoxAny/UnboxAny/Narrow is eliminated, I32->F64 lowered directly.
+    assert(!saw_box)
+    assert(!saw_unbox)
+    assert(!saw_narrow)
+    assert(saw_i32_to_f64)
+
+    let lm = lower_hir_to_lir(move hm)
+    let ll = emit_llvm_ir(mut lm)
+    assert(!ll.contains("%gu_ok"))
+    assert(ll.contains("sitofp i32"))
+}
+
+test "pass_gradual: lowers gradual Any + QjsAddVals + QjsGuardUnbox end-to-end" {
+    let src = r#"function dynAdd(a: any, b: any): any {
+  return a + b;
+}
+function dynSub(a: any, b: number): number {
+  return a - b;
+}
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    const r = dynAdd(eval("20"), eval("22"));
+    const n: number = dynSub(r, 2);
+    return new Response(String(n));
+  }
+};
+"#
+    let hm = try { lower_worker_source_to_hir("/gradual_e2e.ts", src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => {
+            assert(false)
+            return
+        },
+    }
+    run_hir_gradual_pass(mut hm)
+    assert(verify_hir_module(hm).is_empty())
+    let lm = lower_hir_to_lir(move hm)
+    let saw_add_vals = false
+    let saw_guard = false
+    for lf in lm.functions {
+        for lb in lf.blocks {
+            for li in lb.insts {
+                if li is .QjsAddVals { .. } { saw_add_vals = true }
+                if li is .QjsGuardUnbox { .. } { saw_guard = true }
+            }
+        }
+    }
+    assert(saw_add_vals)
+    assert(saw_guard)
+    let ll = emit_llvm_ir(mut lm)
+    assert(ll.contains("@llvm.expect.i1"))
+    assert(ll.contains("@.str_err_type_guard"))
+}

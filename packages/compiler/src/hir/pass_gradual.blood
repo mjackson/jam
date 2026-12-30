@@ -1,0 +1,365 @@
+namespace jam_compiler
+
+// Gradual typing pass on HIR:
+// 1. Inserts `BoxAny` / `UnboxAny` coercions where `.Any` interacts with typed SSA ops.
+// 2. Eliminates redundant `UnboxAny(BoxAny(x))` and `Narrow(BoxAny(x))` round-trips
+//    when `src_ty == target_ty` (and widens `I32 -> F64` via `I32ToF64`).
+// 3. Remaps substituted SSA values and drops dead `BoxAny` instructions.
+
+priv fn is_boxable_scalar(t: HirType) -> bool {
+    match t {
+        .F64 | .I32 | .Str | .Bool => true,
+        _ => false,
+    }
+}
+
+priv fn resolve_remap(remap: Map<u64, u64>, v: u64) -> u64 {
+    let cur = v
+    let steps: u32 = 0
+    while steps < 32 {
+        match remap.lookup(cur) {
+            .Some(next) => {
+                if next == cur { break }
+                cur = next
+                steps += 1
+            },
+            .None => { break },
+        }
+    }
+    cur
+}
+
+priv fn remap_lir_op(move inst: IrInst, remap: Map<u64, u64>) -> IrInst {
+    match inst {
+        .StoreLocal { slot, src, ty } => .StoreLocal { slot, src: resolve_remap(remap, src), ty },
+        .OptMake { dst, ty, tag, val } => .OptMake { dst, ty, tag, val: match val { .Some(v) => .Some(resolve_remap(remap, v)), .None => .None } },
+        .OptCheck { dst, src, ty, kind } => .OptCheck { dst, src: resolve_remap(remap, src), ty, kind },
+        .OptUnwrap { dst, src, ty } => .OptUnwrap { dst, src: resolve_remap(remap, src), ty },
+        .I32ToF64 { dst, src } => .I32ToF64 { dst, src: resolve_remap(remap, src) },
+        .I32NeZero { dst, src } => .I32NeZero { dst, src: resolve_remap(remap, src) },
+        .BytesNew { dst, len, in_try } => .BytesNew { dst, len: resolve_remap(remap, len), in_try },
+        .BytesFromStr { dst, src } => .BytesFromStr { dst, src: resolve_remap(remap, src) },
+        .BytesToStr { dst, src } => .BytesToStr { dst, src: resolve_remap(remap, src) },
+        .BytesLen { dst, arr } => .BytesLen { dst, arr: resolve_remap(remap, arr) },
+        .BytesGet { dst, arr, idx } => .BytesGet { dst, arr: resolve_remap(remap, arr), idx: resolve_remap(remap, idx) },
+        .BytesSet { arr, idx, val } => .BytesSet { arr: resolve_remap(remap, arr), idx: resolve_remap(remap, idx), val: resolve_remap(remap, val) },
+        .TaNew { dst, kind, len, in_try } => .TaNew { dst, kind, len: resolve_remap(remap, len), in_try },
+        .TaGet { dst, arr, kind, idx } => .TaGet { dst, arr: resolve_remap(remap, arr), kind, idx: resolve_remap(remap, idx) },
+        .TaSet { arr, kind, idx, val } => .TaSet { arr: resolve_remap(remap, arr), kind, idx: resolve_remap(remap, idx), val: resolve_remap(remap, val) },
+        .DvNew { dst, src } => .DvNew { dst, src: resolve_remap(remap, src) },
+        .DvGet { dst, dv, op, offset, le } => .DvGet { dst, dv: resolve_remap(remap, dv), op, offset: resolve_remap(remap, offset), le: resolve_remap(remap, le) },
+        .DvSet { dv, op, offset, val, le } => .DvSet { dv: resolve_remap(remap, dv), op, offset: resolve_remap(remap, offset), val: resolve_remap(remap, val), le: resolve_remap(remap, le) },
+        .JsonBufAppendRaw { buf, src } => .JsonBufAppendRaw { buf: resolve_remap(remap, buf), src: resolve_remap(remap, src) },
+        .JsonBufAppendEscapedStr { buf, src } => .JsonBufAppendEscapedStr { buf: resolve_remap(remap, buf), src: resolve_remap(remap, src) },
+        .JsonBufAppendF64 { buf, src } => .JsonBufAppendF64 { buf: resolve_remap(remap, buf), src: resolve_remap(remap, src) },
+        .JsonBufFinish { dst, buf } => .JsonBufFinish { dst, buf: resolve_remap(remap, buf) },
+        .CryptoGetRandomValues { dst, arr, in_try, is_i32 } => .CryptoGetRandomValues { dst, arr: resolve_remap(remap, arr), in_try, is_i32 },
+        .GuardF64Add { dst, lhs_val, rhs_f64, f64_is_lhs } => .GuardF64Add { dst, lhs_val: resolve_remap(remap, lhs_val), rhs_f64: resolve_remap(remap, rhs_f64), f64_is_lhs },
+        .QjsBoxVal { dst, src, src_ty } => .QjsBoxVal { dst, src: resolve_remap(remap, src), src_ty },
+        .QjsGuardUnbox { dst, src, target_ty } => .QjsGuardUnbox { dst, src: resolve_remap(remap, src), target_ty },
+        .QjsAddVals { dst, lhs, rhs } => .QjsAddVals { dst, lhs: resolve_remap(remap, lhs), rhs: resolve_remap(remap, rhs) },
+        .JamValToStr { dst, src } => .JamValToStr { dst, src: resolve_remap(remap, src) },
+        other => other,
+    }
+}
+
+priv fn remap_vec(vals: Vec<u64>, remap: Map<u64, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in vals { out.push(resolve_remap(remap, v)) }
+    move out
+}
+
+priv fn remap_hir_inst(move inst: HirInst, remap: Map<u64, u64>) -> HirInst {
+    match inst {
+        .StoreLocal { slot, src, ty } => .StoreLocal { slot, src: resolve_remap(remap, src), ty },
+        .BinOp { dst, op, lhs, rhs, ty } => .BinOp { dst, op, lhs: resolve_remap(remap, lhs), rhs: resolve_remap(remap, rhs), ty },
+        .BitOp { dst, op, lhs, rhs, ty } => .BitOp { dst, op, lhs: resolve_remap(remap, lhs), rhs: resolve_remap(remap, rhs), ty },
+        .UnaryOp { dst, op, src, ty } => .UnaryOp { dst, op, src: resolve_remap(remap, src), ty },
+        .Cmp { dst, op, lhs, rhs } => .Cmp { dst, op, lhs: resolve_remap(remap, lhs), rhs: resolve_remap(remap, rhs) },
+        .StrOp { dst, op, args, ty } => .StrOp { dst, op, args: remap_vec(args, remap), ty },
+        .MathOp { dst, op, args, ty } => .MathOp { dst, op, args: remap_vec(args, remap), ty },
+        .PropGet { dst, obj, name_id, field_idx, ty } => .PropGet { dst, obj: resolve_remap(remap, obj), name_id, field_idx, ty },
+        .PropSet { obj, name_id, field_idx, val, ty } => .PropSet { obj: resolve_remap(remap, obj), name_id, field_idx, val: resolve_remap(remap, val), ty },
+        .IndexGet { dst, arr, idx, ty } => .IndexGet { dst, arr: resolve_remap(remap, arr), idx: resolve_remap(remap, idx), ty },
+        .IndexSet { arr, idx, val, ty } => .IndexSet { arr: resolve_remap(remap, arr), idx: resolve_remap(remap, idx), val: resolve_remap(remap, val), ty },
+        .ArrayPush { dst, arr, val, elem } => .ArrayPush { dst, arr: resolve_remap(remap, arr), val: resolve_remap(remap, val), elem },
+        .ArrayLen { dst, arr } => .ArrayLen { dst, arr: resolve_remap(remap, arr) },
+        .Call { dst, callee, args, ty } => .Call { dst, callee, args: remap_vec(args, remap), ty },
+        .CallMethod { dst, recv, name_id, args, ty } => .CallMethod { dst, recv: resolve_remap(remap, recv), name_id, args: remap_vec(args, remap), ty },
+        .Closure { dst, fn_name, captures, lambda_set_id } => .Closure { dst, fn_name, captures: remap_vec(captures, remap), lambda_set_id },
+        .Await { dst, src, ty } => .Await { dst, src: resolve_remap(remap, src), ty },
+        .AwaitTimer { delay_ms } => .AwaitTimer { delay_ms: resolve_remap(remap, delay_ms) },
+        .TypeGuard { dst, src, target_ty } => .TypeGuard { dst, src: resolve_remap(remap, src), target_ty },
+        .Narrow { dst, src, target_ty } => .Narrow { dst, src: resolve_remap(remap, src), target_ty },
+        .BoxAny { dst, src, src_ty } => .BoxAny { dst, src: resolve_remap(remap, src), src_ty },
+        .UnboxAny { dst, src, target_ty } => .UnboxAny { dst, src: resolve_remap(remap, src), target_ty },
+        .Throw { val } => .Throw { val: resolve_remap(remap, val) },
+        .WebOp { dst, op_id, args, ty } => .WebOp { dst, op_id, args: remap_vec(args, remap), ty },
+        .WebOp2 { dst1, dst2, op_id, args, ty1, ty2 } => .WebOp2 { dst1, dst2, op_id, args: remap_vec(args, remap), ty1, ty2 },
+        .SetResponse { dst, status, body, ct } => .SetResponse { dst, status: resolve_remap(remap, status), body: resolve_remap(remap, body), ct: resolve_remap(remap, ct) },
+        .QjsFallback { dst, reason_id, args, ty } => .QjsFallback { dst, reason_id, args: remap_vec(args, remap), ty },
+        .LirOp { inst: inner, ty } => .LirOp { inst: remap_lir_op(move inner, remap), ty },
+        other => other,
+    }
+}
+
+priv fn remap_hir_term(move term: HirTerm, remap: Map<u64, u64>) -> HirTerm {
+    match term {
+        .Unreachable => .Unreachable,
+        .Br { target, args } => .Br { target, args: remap_vec(args, remap) },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => .CondBr {
+            cond: resolve_remap(remap, cond),
+            then_bb,
+            then_args: remap_vec(then_args, remap),
+            else_bb,
+            else_args: remap_vec(else_args, remap),
+        },
+        .Ret { val } => .Ret { val: match val { .Some(v) => .Some(resolve_remap(remap, v)), .None => .None } },
+        .RetErr { msg } => .RetErr { msg: resolve_remap(remap, msg) },
+    }
+}
+
+priv fn ensure_unboxed(
+    mut f: HirFunction,
+    mut val_types: Map<u64, HirType>,
+    box_origin: Map<u64, (u64, HirType)>,
+    mut out: Vec<HirInst>,
+    v: u64,
+    target_ty: HirType,
+) -> u64 {
+    if !is_boxable_scalar(target_ty) { return v }
+    let vty = val_types.lookup(v) ?? .Any
+    if vty != .Any { return v }
+    if box_origin.lookup(v) is .Some((orig, orig_ty)) {
+        if orig_ty == target_ty { return orig }
+        if orig_ty == .I32 && target_ty == .F64 {
+            let w = f.next_val
+            f.next_val += 1
+            val_types.insert(w, .F64)
+            out.push(.LirOp { inst: .I32ToF64 { dst: w, src: orig }, ty: .F64 })
+            return w
+        }
+    }
+    let u = f.next_val
+    f.next_val += 1
+    val_types.insert(u, target_ty)
+    out.push(.UnboxAny { dst: u, src: v, target_ty })
+    u
+}
+
+priv fn ensure_boxed(
+    mut f: HirFunction,
+    mut val_types: Map<u64, HirType>,
+    mut box_origin: Map<u64, (u64, HirType)>,
+    mut out: Vec<HirInst>,
+    v: u64,
+) -> u64 {
+    let vty = val_types.lookup(v) ?? .Any
+    if !is_boxable_scalar(vty) { return v }
+    let b = f.next_val
+    f.next_val += 1
+    val_types.insert(b, .Any)
+    box_origin.insert(b, (v, vty))
+    out.push(.BoxAny { dst: b, src: v, src_ty: vty })
+    b
+}
+
+priv fn str_op_arg_target(op: HirStrOp, idx: u64) -> Option<HirType> {
+    match op {
+        .Concat | .Eq | .IndexOf | .StartsWith | .EndsWith | .Includes | .Split
+        | .Len | .Trim | .TrimStart | .TrimEnd | .ToLower | .ToUpper
+        | .ToF64 | .JsonEscape | .Btoa | .Atob => .Some(.Str),
+        .Slice | .Repeat => if idx == 0 { .Some(.Str) } else { .Some(.F64) },
+        .FromF64 | .F64ToJson => .Some(.F64),
+        .FromBool => .Some(.Bool),
+    }
+}
+
+priv fn run_gradual_on_fn(mut f: HirFunction) {
+    let val_types: Map<u64, HirType> = Map.new()
+    let box_origin: Map<u64, (u64, HirType)> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            val_types.insert(p.val, p.ty)
+        }
+        for inst in b.insts {
+            let defs_buf: Vec<(u64, HirType)> = []
+            hir_inst_defs(inst, mut defs_buf)
+            for (d, dty) in defs_buf {
+                val_types.insert(d, dty)
+            }
+            if inst is .BoxAny { dst, src, src_ty } {
+                box_origin.insert(dst, (src, src_ty))
+            }
+        }
+    }
+
+    let remap: Map<u64, u64> = Map.new()
+    for bi in 0..f.blocks.len() {
+        let old_insts = std.mem.take(mut f.blocks[bi].insts)
+        let new_insts: Vec<HirInst> = []
+        for ii in 0..old_insts.len() {
+            let raw_inst = std.mem.replace(mut old_insts[ii], .ConstUndef { dst: 0 })
+            let inst = remap_hir_inst(move raw_inst, remap)
+            match inst {
+                .BoxAny { dst, src, src_ty } => {
+                    if (val_types.lookup(src) ?? src_ty) == .Any {
+                        remap.insert(dst, src)
+                    } else {
+                        box_origin.insert(dst, (src, src_ty))
+                        new_insts.push(.BoxAny { dst, src, src_ty })
+                    }
+                },
+                .UnboxAny { dst, src, target_ty } => {
+                    if box_origin.lookup(src) is .Some((orig, orig_ty)) {
+                        if orig_ty == target_ty {
+                            remap.insert(dst, orig)
+                            continue
+                        }
+                        if orig_ty == .I32 && target_ty == .F64 {
+                            new_insts.push(.LirOp { inst: .I32ToF64 { dst, src: orig }, ty: .F64 })
+                            continue
+                        }
+                    }
+                    if val_types.lookup(src) is .Some(sty) && sty == target_ty {
+                        remap.insert(dst, src)
+                        continue
+                    }
+                    new_insts.push(.UnboxAny { dst, src, target_ty })
+                },
+                .Narrow { dst, src, target_ty } => {
+                    if box_origin.lookup(src) is .Some((orig, orig_ty)) && orig_ty == target_ty {
+                        remap.insert(dst, orig)
+                        continue
+                    }
+                    if val_types.lookup(src) is .Some(sty) && sty == target_ty {
+                        remap.insert(dst, src)
+                        continue
+                    }
+                    new_insts.push(.Narrow { dst, src, target_ty })
+                },
+                .BinOp { dst, op, lhs, rhs, ty } => {
+                    let nl = if ty == .F64 || ty == .I32 {
+                        ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, lhs, ty)
+                    } else { lhs }
+                    let nr = if ty == .F64 || ty == .I32 {
+                        ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, rhs, ty)
+                    } else { rhs }
+                    new_insts.push(.BinOp { dst, op, lhs: nl, rhs: nr, ty })
+                },
+                .BitOp { dst, op, lhs, rhs, ty } => {
+                    let nl = if ty == .F64 || ty == .I32 {
+                        ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, lhs, ty)
+                    } else { lhs }
+                    let nr = if ty == .F64 || ty == .I32 {
+                        ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, rhs, ty)
+                    } else { rhs }
+                    new_insts.push(.BitOp { dst, op, lhs: nl, rhs: nr, ty })
+                },
+                .UnaryOp { dst, op, src, ty } => {
+                    let tgt: Option<HirType> = match op {
+                        .Neg | .Pos => .Some(.F64),
+                        .BitNot => .Some(if ty == .I32 { .I32 } else { .F64 }),
+                        .Not => .Some(.Bool),
+                        _ => .None,
+                    }
+                    let ns = if tgt is .Some(tt) {
+                        ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, src, tt)
+                    } else { src }
+                    new_insts.push(.UnaryOp { dst, op, src: ns, ty })
+                },
+                .Cmp { dst, op, lhs, rhs } => {
+                    let lty = val_types.lookup(lhs) ?? .Any
+                    let rty = val_types.lookup(rhs) ?? .Any
+                    let nl = lhs
+                    let nr = rhs
+                    if lty == .Any && is_boxable_scalar(rty) {
+                        nl = ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, lhs, rty)
+                    } else if rty == .Any && is_boxable_scalar(lty) {
+                        nr = ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, rhs, lty)
+                    } else if lty == .Any && rty == .Any && (op is .Lt | .Le | .Gt | .Ge) {
+                        nl = ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, lhs, .F64)
+                        nr = ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, rhs, .F64)
+                    }
+                    new_insts.push(.Cmp { dst, op, lhs: nl, rhs: nr })
+                },
+                .StrOp { dst, op, args, ty } => {
+                    let nargs: Vec<u64> = []
+                    for ai in 0..args.len() {
+                        let av = args[ai]
+                        if str_op_arg_target(op, ai) is .Some(tt) {
+                            nargs.push(ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, av, tt))
+                        } else {
+                            nargs.push(av)
+                        }
+                    }
+                    new_insts.push(.StrOp { dst, op, args: move nargs, ty })
+                },
+                .MathOp { dst, op, args, ty } => {
+                    let nargs: Vec<u64> = []
+                    for av in args {
+                        nargs.push(ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, av, .F64))
+                    }
+                    new_insts.push(.MathOp { dst, op, args: move nargs, ty })
+                },
+                .StoreLocal { slot, src, ty } => {
+                    let slot_ty = if slot < f.locals.len() { f.locals[slot].ty } else { ty }
+                    if slot_ty == .Any {
+                        let ns = ensure_boxed(mut f, mut val_types, mut box_origin, mut new_insts, src)
+                        new_insts.push(.StoreLocal { slot, src: ns, ty: slot_ty })
+                    } else if is_boxable_scalar(slot_ty) {
+                        let ns = ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, src, slot_ty)
+                        new_insts.push(.StoreLocal { slot, src: ns, ty: slot_ty })
+                    } else {
+                        new_insts.push(.StoreLocal { slot, src, ty })
+                    }
+                },
+                other => new_insts.push(move other),
+            }
+        }
+        let term = remap_hir_term(std.mem.replace(mut f.blocks[bi].term, .Unreachable), remap)
+        if !f.is_fetch_entry && term is .Ret { val: .Some(rv) } {
+            if f.ret_ty == .Any {
+                let nb = ensure_boxed(mut f, mut val_types, mut box_origin, mut new_insts, rv)
+                term = .Ret { val: .Some(nb) }
+            } else if is_boxable_scalar(f.ret_ty) {
+                let nu = ensure_unboxed(mut f, mut val_types, box_origin, mut new_insts, rv, f.ret_ty)
+                term = .Ret { val: .Some(nu) }
+            }
+        }
+        f.blocks[bi].insts = move new_insts
+        f.blocks[bi].term = move term
+    }
+
+    // Apply any remaps recorded out of block order and drop now-dead BoxAny ops.
+    if !remap.is_empty() {
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                let old = std.mem.replace(mut f.blocks[bi].insts[ii], .ConstUndef { dst: 0 })
+                f.blocks[bi].insts[ii] = remap_hir_inst(move old, remap)
+            }
+            let old_t = std.mem.replace(mut f.blocks[bi].term, .Unreachable)
+            f.blocks[bi].term = remap_hir_term(move old_t, remap)
+        }
+    }
+    let use_counts = count_ssa_uses(f)
+    for bi in 0..f.blocks.len() {
+        let kept: Vec<HirInst> = []
+        let old_insts = std.mem.take(mut f.blocks[bi].insts)
+        for ii in 0..old_insts.len() {
+            if old_insts[ii] is .BoxAny { dst, .. } && (use_counts.lookup(dst) ?? 0) == 0 {
+                continue
+            }
+            let inst = std.mem.replace(mut old_insts[ii], .ConstUndef { dst: 0 })
+            kept.push(move inst)
+        }
+        f.blocks[bi].insts = move kept
+    }
+}
+
+/// Run the gradual typing coercion insertion and round-trip elimination pass across `hm`.
+pub fn run_hir_gradual_pass(mut hm: HirModule) {
+    for i in 0..hm.functions.len() {
+        run_gradual_on_fn(mut hm.functions[i])
+    }
+}
