@@ -29,6 +29,9 @@ SENTINEL_FILES: tuple[str, ...] = (
     "streams/readable-streams/general.any.js",
     "FileAPI/blob/Blob-constructor.any.js",
     "xhr/formdata/constructor.any.js",
+    "fetch/api/headers/headers-basic.any.js",
+    "fetch/api/request/request-headers.any.js",
+    "fetch/api/response/response-init-001.any.js",
 )
 
 SPARSE_PATHS: tuple[str, ...] = (
@@ -38,6 +41,10 @@ SPARSE_PATHS: tuple[str, ...] = (
     "dom/abort",
     "dom/events",
     "encoding",
+    "fetch/api/headers",
+    "fetch/api/request",
+    "fetch/api/response",
+    "fetch/api/resources",
     "fetch/data-urls/resources",
     "FileAPI",
     "html/webappapis/atob",

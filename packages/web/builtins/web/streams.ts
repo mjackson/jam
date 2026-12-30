@@ -3131,6 +3131,16 @@
   W.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
   W.CountQueuingStrategy = CountQueuingStrategy;
   W.isReadableStream = (v: any): boolean => _wmGet(_rsState, v) !== undefined;
+  W.isReadableStreamDisturbed = (v: any): boolean => {
+    const s = _wmGet(_rsState, v);
+    return s ? !!s.disturbed : false;
+  };
+  W.teeReadableStream = (v: any, cloneForBranch2: boolean): any[] => {
+    const s = _wmGet(_rsState, v);
+    if (!s) throw new _TypeError("Expected a ReadableStream.");
+    if (_wmGet(_rsByteCtrlState, s.controller.obj)) return rsByteTee(s);
+    return rsDefaultTee(s, cloneForBranch2);
+  };
   W.isWritableStream = (v: any): boolean => _wmGet(_wsState, v) !== undefined;
   W.isTransformStream = (v: any): boolean => _wmGet(_tsState, v) !== undefined;
   W.attachResponseStreamPull = attachResponseStreamPull;
