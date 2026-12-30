@@ -42,6 +42,7 @@ JamWorkerRt *jam_worker_rt_open(
 );
 void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd);
 int32_t jam_worker_rt_has_qjs(const JamWorkerRt *rt);
+int32_t jam_worker_has_pending_logs(const JamWorkerRt *rt);
 void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb, uint32_t max_response_bytes);
 void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt);
 

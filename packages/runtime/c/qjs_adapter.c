@@ -323,6 +323,13 @@ void jam_qjs_set_memory_limit(JamQjsRuntime *rt, uint64_t memory_limit_bytes) {
 void jam_qjs_snapshot_baseline(JamQjsRuntime *rt) {
     if (rt) {
         rt->mem_baseline_bytes = rt->mem_used_bytes;
+        if (rt->rt) {
+            JSMemoryUsage mu;
+            JS_ComputeMemoryUsage(rt->rt, &mu);
+            size_t live = (mu.malloc_size > 0) ? (size_t)mu.malloc_size : 0u;
+            size_t pad = 256u * 1024u;
+            JS_SetGCThreshold(rt->rt, (live <= SIZE_MAX - pad) ? (live + pad) : SIZE_MAX);
+        }
     }
 }
 
