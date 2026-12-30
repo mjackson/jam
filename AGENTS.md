@@ -18,7 +18,7 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 3. **Single source of truth in Blood:** Untrusted byte parsing, codecs, crypto/header validation, ring buffers, opaque handle tables (`WebHandleTable`), and AOT-accelerated string/JSON/number helpers live **once** in `packages/web/src/*.blood` as `@c_fn`s. QuickJS built-ins call them via `web_ops.c`; AOT LLVM code calls the **exact same `@c_fn`** via `JamHostApi`.
 4. **Strict diet for `aot_abi.c`:** `aot_abi.c` is strictly `JamArena`, `JamSchedOutbox`, `JamHostApi` vtable wiring, QuickJS deopt/boxing guards, and `_Static_assert` ABI layout locks. Zero byte parsing, string manipulation, UTF-8 decoding, or JSON escaping in C.
 5. **Hard scope lock:** Do not add `node:*` built-in modules or unrequested host-networking rewrites while Web API and AOT ratchets are being climbed.
-6. **Never weaken a ratchet:** Never raise `scripts/check_c.py` LOC ceilings, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add new WPT `xfail`/`skip` entries for regressing suites, never downgrade an AOT case's tier, and never suppress compiler/analyzer/sanitizer warnings. `scripts/check_ratchets.py --base origin/main` enforces monotonicity in CI.
+6. **Never weaken a ratchet:** Never raise `scripts/check_c.py` LOC ceilings, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add new WPT `xfail`/`skip` entries for regressing suites, never downgrade an AOT case's tier, and never suppress compiler/analyzer/sanitizer warnings. `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (included in `make verify`) enforces monotonicity locally before pushing and in CI on both `main` pushes and PRs.
 
 - **Strictly forbidden in `packages/runtime/c/` (`.c` and `.h`):**
   - `JS_Eval()` anywhere outside `packages/runtime/c/qjs_adapter.c`.
@@ -34,7 +34,12 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 
 ## 2. Mechanical Verification Gates
 
-All changes **MUST** pass every gate before landing:
+All changes **MUST** pass every applicable gate locally before pushing to `main` (or opening/merging a PR). Use `make verify` as the baseline pre-push gate, and `make verify-full` to run every check end-to-end:
+
+- `make verify` — runs `make changes-validate`, `make test`, `make check-ratchets`, and `python3 scripts/check_ratchets.py --monotonic-only --base origin/main`.
+- `make verify-full` — runs `make verify`, `make test-san`, `make test-apps`, `make package`, and `make check-size`.
+
+Individual gates:
 
 1. `make check` — runs `make check-c`, `make check-builtins`, and `blood check`.
 2. `make check-c` (`scripts/check_c.py`) — enforces:
@@ -44,9 +49,9 @@ All changes **MUST** pass every gate before landing:
    - Zero forbidden unsafe C APIs and zero diagnostic-suppression pragmas.
    - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` and `clang --analyze`.
 3. `make check-builtins` — verifies `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte and enforces hygiene checks (no `eval()`, `new Function()`, or `node:*` imports).
-4. `make check-ratchets` (`scripts/check_ratchets.py`) — verifies `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live `.cache/jam-wpt --json` and `.cache/jam-aot-conformance --json` outputs (and monotonicity vs `--base origin/main` in CI).
+4. `make check-ratchets` (`scripts/check_ratchets.py`) — verifies `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live `.cache/jam-wpt --json` and `.cache/jam-aot-conformance --json` outputs (and monotonicity vs `--base origin/main` locally via `make verify` and in CI on both `main` pushes and PRs).
 5. `make test` — runs `check` + `blood lint` + `blood test`.
-6. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
+6. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before pushing to `main` (or merging a PR) for any change matching the CI sanitizer scope (`packages/`, `workspace.blood`, `Makefile`, `package.lock`, `tools/`, `scripts/{check_c,check_ratchets,setup_wpt,lib/{common,__init__}}.py`, or `.github/{actions/setup-blood,workflows/ci.yml}`).
 
 ## 3. Test Organization & Formal Verification
 
@@ -63,14 +68,15 @@ All changes **MUST** pass every gate before landing:
 - Track **remaining (unshipped) work only** in `ROADMAP.md`, numbered sequentially from `Milestone 1`.
 - **Before writing code touching `packages/runtime/c/`:** Answer explicitly: *"Why can't this live in Blood (`packages/web/` or `packages/runtime/`) or TypeScript (`packages/web/builtins/web/`)?"*
 
-## 5. Git & Worktree Workflow
+## 5. Git & Push-to-main Workflow
 
-- Keep `main` checked out, clean, and fast-forwarded in sync with `origin/main` in the primary repository directory. Never edit, stage, or commit directly on `main`.
-- Develop every feature, fix, or docs change in an independent `git worktree`:
-  ```sh
-  git worktree add --no-track -b <topic> ../jam-<topic> origin/main
-  ```
-- Open a PR targeting `main`, pass `CI Gate`, merge, fast-forward `main`, and remove the finished worktree and branch.
+- **Default workflow — push directly to `main`:** Run all applicable local verification gates (`make verify`, plus `make test-san`, `make test-apps`, and `make package && make check-size` as applicable) and complete the multi-angle adversarial audit ([`.agents/skills/land-changes/SKILL.md`](.agents/skills/land-changes/SKILL.md)) before pushing directly to `origin/main`. Never force-push `main`.
+- **Working directly on `main` vs. sibling `git worktree`s:**
+  - For straightforward single-stream changes, you may edit, verify, commit, and push directly on `main` in the primary repository checkout (rebasing onto `origin/main` first if needed).
+  - For parallel sessions, multi-agent work, or longer experiments, use an isolated sibling `git worktree` (`git worktree add --no-track -b <topic> ../jam-<topic> origin/main`) so concurrent work does not collide. When ready to land directly onto `main`, rebase onto `origin/main`, re-verify locally, push directly (`git push origin HEAD:main`), fast-forward the primary checkout (`git -C <main-repo-dir> pull --ff-only origin main`), and remove the finished worktree and branch.
+- **Post-push CI & Pull Requests:**
+  - CI runs on every push to `main`, on the automated Release PR (`release-pr/main` → `main`), and on external/manual PRs. If a direct push breaks `main` CI, fixing or reverting it is top priority. Before merging a Release PR, confirm `main` CI and the Release PR's `CI Gate` are both green.
+  - Pull requests remain used for external contributor changes (enforced by GitHub's `Protect main` ruleset), automated Release PRs, and when explicitly requested by the user.
 
 ## 6. Release Notes (`.changes/`)
 
@@ -84,4 +90,4 @@ All changes **MUST** pass every gate before landing:
 
 ## 8. Documentation Updates (`docs/`)
 
-- Update affected docs in the same PR as user-facing feature changes following [`.agents/skills/update-docs/SKILL.md`](.agents/skills/update-docs/SKILL.md).
+- Update affected docs in the same change (commit/push or PR) as user-facing feature changes following [`.agents/skills/update-docs/SKILL.md`](.agents/skills/update-docs/SKILL.md).

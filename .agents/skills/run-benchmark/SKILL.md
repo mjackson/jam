@@ -7,7 +7,7 @@ description: Run official Jam benchmarks and paired HTTP A/B comparisons on a te
 
 All **official** benchmarks must run on a dedicated, isolated Linux server provisioned through the Hetzner `jam-bench` project using `bench/box/benchbox`. Light or quick local benchmarks (`make bench BENCH_ARGS="200 8 3"`, `python3 bench/compare.py`) may be used during development for quick directional numbers, but they are too noisy to report as official results.
 
-Run `bench/box/benchbox` from the repository root inside a feature worktree. Provisioning a funded server requires user authorization for temporary cloud infrastructure. Do not create snapshots or modify shared `jam-bench` project resources (snapshots, firewall, SSH keys), and do not touch sessions belonging to other repositories (`jam-jsc`, `jam-qjs`).
+Run `bench/box/benchbox` from the repository root (or inside an isolated feature worktree). Provisioning a funded server requires user authorization for temporary cloud infrastructure. Do not create snapshots or modify shared `jam-bench` project resources (snapshots, firewall, SSH keys), and do not touch sessions belonging to other repositories (`jam-jsc`, `jam-qjs`).
 
 To explain a performance gap after measuring it, use [profile-performance](../profile-performance/SKILL.md).
 
@@ -86,7 +86,7 @@ How `http-ab` works:
 - Defaults are `--workloads hello,compute --pairs 6 --samples 5 --warmup-ms 1000 --duration-ms 1000` (and `--workers 1,<server-cpu-count>`). Use `--connections` to override the default `32`. Use `--requests N` instead of `--warmup-ms`/`--duration-ms` for fixed-work windows. One pair with short windows is a smoke test only.
 - Runs alternating paired blocks (`A,B` then `B,A`) with a fresh `jam serve` process on an ephemeral `127.0.0.1` port per arm. Measures time to first HTTP 200 response (`coldMs`), validates startup response bodies and SHA-256 `responseHash`, requires 100% HTTP 200 and zero `oha` errors in warmup and measured windows, and sums Linux `VmRSS` across the full process tree via `/proc/<pid>/status`.
 - `JAM_HTTP_RESULT` sets a unique study directory name (defaults to UTC timestamp). Dropped SSH reads are retried once before cleanup; recover manually with `"$box" http-pull <name>` before destroying the box.
-- Keep `README.md`, `metadata.json`, `raw.jsonl`, `summary.csv`, `report.md`, and `checksums.txt` together. Archive results and deletion confirmation outside the worktree before removing the worktree, excluding credentials and private data.
+- Keep `README.md`, `metadata.json`, `raw.jsonl`, `summary.csv`, `report.md`, and `checksums.txt` together. Archive results and deletion confirmation outside the worktree before removing any temporary worktree, excluding credentials and private data.
 
 ## Reporting and follow-up
 
@@ -99,4 +99,4 @@ Report the host (`ccx33`, kernel, CPU topology/pinning), exact revisions, Blood/
 | High spread between pairs | Inspect `lscpu -p=cpu,core,socket` and verify `JAM_SERVER_CPUS` and `JAM_CLIENT_CPUS` are on disjoint physical cores. |
 | Unexpected speedup | Verify response bodies, `responseHash`, completed request counts, and compiled `.jam` artifact sizes/hashes. |
 | Toolchain or flag change | Check `bins/<name>.toolchain` (`blood --version`, `clang --version`, `ld.lld --version`, `readelf -p .comment`). |
-| Rebase after measurement | Rerun affected workloads and report the exact tested revisions separately from the PR head. |
+| Rebase after measurement | Rerun affected workloads and report the exact tested revisions separately from the pushed/PR head. |

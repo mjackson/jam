@@ -1,17 +1,17 @@
 ---
 name: update-docs
-description: Audit and update Jam documentation (`docs/`, `README.md`, `examples/`, and contributor/architecture docs) in the same PR whenever adding, modifying, or removing features, CLI commands or flags, configuration, Web/Node.js APIs, security behavior, or build/runtime semantics.
+description: Audit and update Jam documentation (`docs/`, `README.md`, `examples/`, and contributor/architecture docs) in the same change (commit/push or PR) whenever adding, modifying, or removing features, CLI commands or flags, configuration, Web/Node.js APIs, security behavior, or build/runtime semantics.
 ---
 
 # Update Docs
 
 ## Overview
 
-Keep Jam's documentation accurate in the **same PR** as the code change. Whenever you add a new feature or modify or remove an existing user-facing feature, do a quick scan across the docs and update every affected page before opening the PR.
+Keep Jam's documentation accurate in the **same change** (commit/push or PR) as the code change. Whenever you add a new feature or modify or remove an existing user-facing feature, do a quick scan across the docs and update every affected page before landing.
 
 ## When to Update
 
-- **User-facing feature additions, changes, or removals:** Always scan `docs/`, `README.md`, and `examples/` for affected pages and update them in the same PR.
+- **User-facing feature additions, changes, or removals:** Always scan `docs/`, `README.md`, and `examples/` for affected pages and update them in the same change.
 - **CLI, config, API, security, or runtime limit changes:** Update the matching chapters and reference tables so flags, defaults, error codes, and compatibility status stay exact.
 - **Purely internal refactors, test-only changes, or CI tweaks:** Usually need no `docs/` updates. Still check `DEVELOPMENT.md` or `DESIGN.md` if build commands, workspace packages, verification gates, or core architecture changed.
 - **Completed milestones:** Prune shipped milestones from `ROADMAP.md` and renumber the remaining milestones sequentially from `Milestone 1`.
@@ -43,7 +43,7 @@ Keep Jam's documentation accurate in the **same PR** as the code change. Wheneve
 | `ROADMAP.md` | Unshipped milestones only. Prune completed milestones and renumber sequentially from `Milestone 1`. |
 | `bench/README.md` | Official benchmark summary and reproduction steps. Update only with verified isolated Linux `benchbox` results. |
 
-## Quick-Scan Checklist (Same PR)
+## Quick-Scan Checklist (Same Change)
 
 1. **Map your change to affected pages:**
 

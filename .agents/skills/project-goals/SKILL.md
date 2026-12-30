@@ -23,7 +23,7 @@ Objective targets, non-negotiable regression floors, and exact measurement comma
 
 ## Hard Regression Floors (Non-Negotiable Gates)
 
-A change does **not** ship if any applicable floor fails:
+A change does **not** ship if any applicable floor fails (run `make verify` as the pre-push baseline or `make verify-full` for every check end-to-end):
 
 | Gate | Requirement | Command |
 | :--- | :--- | :--- |
@@ -32,7 +32,7 @@ A change does **not** ship if any applicable floor fails:
 | **Monotonic WPT, AOT & C ratchets** | Live outputs meet `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`, and ceilings/floors/manifest entries never regress vs. `origin/main` | `make check-ratchets` and `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` |
 | **Typecheck & lint** | 0 check errors, 0 `blood lint` findings across all workspace packages | `make check` and `make lint` |
 | **Tests & formal verification** | 100% passing unit tests, sibling `*_tests.blood` suites (`--all-reaching`), host fast-path regression assertions, Pure-AOT `.jam` size budgets, and `pkg/verify` state-machine specs | `make test` |
-| **Sanitizers** | Clean AddressSanitizer and UndefinedBehaviorSanitizer runs (mandatory for any change touching `packages/runtime/c/`, FFI, or LLVM codegen) | `make test-san` |
+| **Sanitizers** | Clean AddressSanitizer and UndefinedBehaviorSanitizer runs (mandatory for any change in the CI sanitizer scope: `packages/`, `workspace.blood`, `Makefile`, `package.lock`, `tools/`, `scripts/{check_c,check_ratchets,setup_wpt,lib/{common,__init__}}.py`, or `.github/{actions/setup-blood,workflows/ci.yml}`) | `make test-san` |
 | **Release binary & archive size** | Packaged `bin/jam` and `.tar.gz` stay within `scripts/binary_size_budgets.json` | `make check-size` (after `make package`) |
 | **Release-note parity** | Valid `.changes/` entries and lockstep 7-file version parity (when making user-facing changes) | `make changes-validate` |
 | **Isolation & fault containment** | Zero direct worker net/FS syscalls (forbidden syscalls terminate with `SIGSYS` on Linux zero-FS lockdown); zero cross-request or cross-tenant fault blast radius on OOM, timeout, or crash | Adversarial sandbox & fault tests |
@@ -107,4 +107,4 @@ A change does **not** ship if any applicable floor fails:
 ## Using & Updating in Autonomous Goal Loops
 
 - **During autonomous goal runs:** Treat this skill as **read-only**. Do not loosen targets, floors, or measurement commands mid-run to declare victory.
-- **Updating out-of-band:** If a run discovers a missing subsystem metric or stale verification command, note it in the PR summary so it can be updated in a dedicated follow-up PR.
+- **Updating out-of-band:** If a run discovers a missing subsystem metric or stale verification command, note it in the commit/handoff summary so it can be updated in a dedicated follow-up change.

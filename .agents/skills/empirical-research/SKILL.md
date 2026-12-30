@@ -78,4 +78,4 @@ Use this concise structure:
 
 ## Using in Autonomous Goal Loops
 
-- **During autonomous goal runs:** Never self-edit `design-principles`, `project-goals`, or this skill mid-run. Note any missing rule, metric gap, or missed check in the Decision Brief or PR summary so skills are updated out-of-band in dedicated follow-up PRs.
+- **During autonomous goal runs:** Never self-edit `design-principles`, `project-goals`, or this skill mid-run. Note any missing rule, metric gap, or missed check in the Decision Brief or commit/handoff summary so skills are updated out-of-band in dedicated follow-up changes.

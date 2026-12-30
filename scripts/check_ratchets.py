@@ -5,7 +5,7 @@ Enforces two invariants:
   1. Runtime verification:
      - `tools/wpt/ratchet.json` floors against `.cache/jam-wpt --json`
      - `tools/aot_conformance/ratchet.json` floors against `.cache/jam-aot-conformance --json`
-  2. Monotonicity vs `--base <git-ref>` (used in CI on PRs):
+  2. Monotonicity vs `--base <git-ref>` (used locally via `make verify` and in CI on `main` pushes and PRs):
      - Hard-fails if `<git-ref>` cannot be resolved locally (prevents shallow-clone no-ops).
      - `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC` and every `PER_FILE_MAX_LOC`
        ceiling may only stay flat or decrease; allowed files may not drop their cap.

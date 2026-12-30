@@ -42,6 +42,8 @@ make clean            # remove ./jam and .cache/jam-* binaries
 ### Verification Gates
 
 ```sh
+make verify            # pre-push baseline: changes-validate + test + check-ratchets + monotonic checks
+make verify-full       # full pre-push suite: verify + test-san + test-apps + package + check-size
 make check             # check-c + check-builtins + blood check
 make check-c           # C allowlist, LOC ratchets, -Werror, nm -u, clang --analyze
 make lint              # check-c + blood lint
@@ -84,6 +86,6 @@ See [`workspace.blood`](workspace.blood) for the exact member list:
 ## Further Reading
 
 - [README.md](README.md) · [User Guide](docs/README.md) · [Test Suite](tests/README.md) · [Benchmarks](bench/README.md)
-- [AGENTS.md](AGENTS.md) — Guardrails, 3-tier boundary, and git worktree workflow
+- [AGENTS.md](AGENTS.md) — Guardrails, 3-tier boundary, and git/push-to-main workflow
 - [ROADMAP.md](ROADMAP.md) — Unshipped milestones
 - [Design Principles](.agents/skills/design-principles/SKILL.md) & [Project Goals](.agents/skills/project-goals/SKILL.md) — Durable principles, targets, and subsystem verification commands

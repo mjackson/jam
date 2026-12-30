@@ -1,4 +1,5 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
+BASE_REF ?= origin/main
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
 ifeq ($(shell uname -s),Darwin)
@@ -9,7 +10,7 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 
-.PHONY: test test-san test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report lint clean changes-validate changes-preview package
+.PHONY: test test-san verify verify-full test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -78,6 +79,19 @@ test: check wpt-fixtures
 test-san: check wpt-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --asan
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --ubsan
+
+verify:
+	python3 scripts/check_ratchets.py --monotonic-only --base "$(BASE_REF)"
+	$(MAKE) changes-validate
+	$(MAKE) test
+	$(MAKE) check-ratchets
+
+verify-full:
+	$(MAKE) verify
+	$(MAKE) test-san
+	$(MAKE) test-apps
+	$(MAKE) package
+	$(MAKE) check-size
 
 bundle-test-build: check-c
 	mkdir -p .cache

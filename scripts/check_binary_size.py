@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         for msg in violations:
             print(f"{prefix}: {msg}", file=sys.stderr)
         print(
-            f"{prefix}: Update {budgets_path} in the same PR only if this growth is intentional.",
+            f"{prefix}: Update {budgets_path} in the same change (commit/push or PR) only if this growth is intentional.",
             file=sys.stderr,
         )
         return 0 if args.warn_only else 1

@@ -21,7 +21,7 @@ Agree on the metric and workload before interpreting profiles. Use `make bench B
 - Check both AOT-generated worker code (`jam` IR/LLVM output) and first-party runtime C shims (`packages/runtime/c/`) as well as QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). Verify that hot paths stay within the Blood-first language boundary and `scripts/check_c.py` rules.
 - For multi-part optimizations, run a 3-way paired ablation (`before` vs. `part A` vs. `part A+B`) on the same isolated Hetzner box so a regression in one part is not masked by another.
 - Re-run uninstrumented `benchbox bench` and `benchbox http-ab` after each change and check throughput, p99, first-response cold start, and RSS independently. Treat small or unstable deltas as inconclusive.
-- Record raw commands, tested revisions, host topology/pinning, useful dead ends, tradeoffs, and cleanup verification in the PR description.
+- Record raw commands, tested revisions, host topology/pinning, useful dead ends, tradeoffs, and cleanup verification in the commit message, PR description, or handoff summary.
 
 ## Warm HTTP latency during worker acquisition
 
