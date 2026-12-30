@@ -114,7 +114,17 @@ export default {
 };
 ```
 
-When a worker uses dynamic JavaScript features, built-in Web APIs like `URL` or `TextEncoder`, or multiple modules, `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target.
+When a worker stays within typed AOT-supported TypeScript, `jam` compiles it directly to `mode=aot`. In addition to typed arithmetic, `if`/`else`, `while`, and `async`/`await`, pure AOT now supports:
+
+- `interface` named shapes and inline object literals (including field mutation and passing/returning structs across sync and async functions),
+- typed `number[]` and `string[]` arrays (`.length`, indexing, `.push`, `for..of`),
+- `for` (including omitted clauses), `for..of`, `switch` (numeric and string with fallthrough), `break`/`continue`, `++`/`--`, compound assignments, `?:`, short-circuit `&&`/`||`, and bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`),
+- template literals and core string methods (`.length`, `.indexOf`, `.startsWith`, `.endsWith`, `.includes`, `.slice`, `.trim`, `.toLowerCase`, `.toUpperCase`, `.split`),
+- `JSON.stringify()` (escaping quotes/control characters, `NaN`/`Infinity` as `null`, nested objects and arrays),
+- `Math.round`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`, `Date.now()`, `performance.now()`, `crypto.randomUUID()`,
+- `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, `req.body`, and `new Response(body, { status, headers: { "content-type": ... } })`.
+
+When a worker uses dynamic JavaScript features, built-in Web APIs outside the AOT subset (such as `TextEncoder`), or multiple modules, `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target. In `hybrid` mode, typed pure helper functions (`number`, `string`, `boolean`) are also compiled to guarded native thunks that QuickJS-NG calls directly when runtime argument types match.
 
 ## Multi-File Projects
 
