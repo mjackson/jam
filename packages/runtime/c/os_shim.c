@@ -1482,10 +1482,3 @@ int32_t jam_os_compile_ll_rlimit_opt(
     }
     return 0;
 }
-
-int32_t jam_os_compile_ll_rlimit(
-    const uint8_t *ll_bytes, size_t ll_len,
-    const uint8_t *out_path, size_t out_path_len
-) {
-    return jam_os_compile_ll_rlimit_opt(ll_bytes, ll_len, out_path, out_path_len, 3u);
-}

@@ -91,10 +91,6 @@ uint64_t jam_os_rlimit_nproc(void);
 uint64_t jam_os_host_memory_bytes(void);
 uint32_t jam_os_available_cpus(void);
 int32_t jam_os_is_linux(void);
-int32_t jam_os_compile_ll_rlimit(
-    const uint8_t *ll_bytes, size_t ll_len,
-    const uint8_t *out_path, size_t out_path_len
-);
 int32_t jam_os_compile_ll_rlimit_opt(
     const uint8_t *ll_bytes, size_t ll_len,
     const uint8_t *out_path, size_t out_path_len,
