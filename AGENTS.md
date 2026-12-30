@@ -2,22 +2,26 @@
 
 This repository is a **Blood-first** runtime. Memory safety is a first-class invariant, not an afterthought.
 
-## 1. Language Boundary Policy (Blood Default, Strict C Allowlist)
+## 1. Language Boundary Policy (3-Tier Architecture: Blood, Precompiled JS/TS, Minimal C)
 
-- **Default language is Blood (`packages/*/src/` across five layered packages: `packages/ts` (`jam_ts`), `packages/web` (`jam_web`), `packages/compiler` (`jam_compiler`), `packages/runtime` (`jam_runtime`), `packages/cli` (`jam`)).** Every parser, binary verifier, protocol codec, multiplexer, scheduler, HTTP server/router, pool manager, Web Standard implementation, build guard, and test harness **MUST** be written in Blood.
-- **C (`packages/runtime/c/`) is restricted to cohesive, verified shims** for low-level OS, C-ABI, and C-library interfaces Blood cannot express directly:
-  1. OS/POSIX/Linux/macOS syscall, sandbox, and `mmap`/`mprotect` loader glue (`fork`, `socketpair`/`SCM_RIGHTS`, `poll`/`kqueue`/`epoll`, `sigaction`/`setitimer`, `setrlimit`, Linux `unshare`/`prctl`/`capset`/`seccomp-bpf`/`memfd_create`).
-  2. C-library adapters whose APIs rely on C macros, inline functions, unions, or opaque C handles (QuickJS-NG, BoringSSL/OpenSSL for WebCrypto and non-blocking TLS).
-  3. AOT `.jam` (`JAM1`) C-ABI glue (`aot_abi`).
+Choose the right layer before writing code:
+
+| Layer | Where | Use it for |
+| --- | --- | --- |
+| **Blood** | `packages/*/src/` (`jam_ts`, `jam_web`, `jam_compiler`, `jam_runtime`, `jam`) | Default for host/runtime/compiler/frontend code, **all untrusted byte parsing**, hot byte/buffer loops, crypto, encoding/decoding, URL/HTTP/protocol codecs, state machines, build guards, test harnesses, and OS resource ownership. |
+| **Precompiled JS/TS** | `packages/web/builtins/` → `packages/web/src/web_builtins_gen.blood` (`make gen-builtins`) | Default for **JS-facing Web and Node built-in modules** (such as `node:path` and future `node:*` built-ins) that primarily manipulate JS objects, prototypes, callbacks, errors, and Promises—delegating untrusted parsing and hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`. |
+| **C** | `packages/runtime/c/` | Strictly minimal, verified shims only: OS/syscall/sandbox/AOT glue, C-library adapters (QuickJS-NG, OpenSSL/BoringSSL), and tiny QuickJS internal/FFI bridges JS cannot express directly. |
+
 - **Optimize for clean FFI boundaries, not artificial C line-count minimization:** Prefer a cohesive, `-Werror`/`clang --analyze`/sanitizer-verified C shim with a narrow FFI boundary over fine-grained raw-pointer FFI ping-pong from Blood—while keeping untrusted parsing, protocol state machines, and resource ownership policy in Blood.
 - **Strictly forbidden in `packages/runtime/c/*.c`:**
+  - Implementing new Web or Node built-in modules (`node_*_qjs.c` / `web_*_qjs.c`) in C. Write new built-ins in `packages/web/builtins/` (precompiled to QuickJS-NG bytecode via `make gen-builtins`), backed by Blood `@c_fn` primitives in `packages/web/src/` whenever parsing untrusted bytes or running hot byte loops.
   - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O object linking, JAM1 verification, JSON, URLs, IPC payload codecs).
   - Complex multi-stream state machines, schedulers, or routing tables.
   - Embedding large JavaScript source files as C string literals.
   - Unsafe libc functions (`strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `sscanf`).
-  - Adding new `.c`/`.h` files without updating the explicit allowlist in `scripts/check_c.py` and justifying why Blood cannot do it directly.
+  - Adding new `.c`/`.h` files without updating the explicit allowlist in `scripts/check_c.py` and justifying why Blood or precompiled JS/TS cannot do it directly.
 - **Repository scripting & internal tools policy:**
-  - **Internal developer tools (`tools/*`)** are written in Blood as workspace packages (`tools/wpt`, `tools/bench`, `tools/bundle_test`, `tools/ts_conformance`).
+  - **Internal developer tools (`tools/*`)** are written in Blood as workspace packages (`tools/wpt`, `tools/node_compat`, `tools/gen_builtins`, `tools/bench`, `tools/bundle_test`, `tools/ts_conformance`, `tools/aot_conformance`).
   - **Repository scripts, CI/release automation, and test/benchmark harnesses** (`scripts/`, `bench/`, `tests/harness/`, `tools/ts_conformance/harness/`) use **stdlib-only Python 3** (Node is invoked only where JS execution parity is explicitly tested; `npm/bin/*.mjs` are the published npm package wrappers).
   - **Shell scripts (`.sh`)** are restricted to minimal OS/bootstrap shims (`scripts/blood-cc-macos.sh`, `scripts/blood-ld-macos.sh`, and remote Ubuntu cloud-init/bootstrap payloads under `bench/box/`: `self-destruct.sh`, `build.sh`, `http-prepare.sh`).
 
@@ -27,12 +31,14 @@ All changes **MUST** pass every gate before landing:
 
 1. `make check` — runs `make check-c` (`scripts/check_c.py`) and `blood check` (note `blood lint` runs under `make lint` and `make test`).
 2. `make check-c` (`scripts/check_c.py`) — enforces:
-   - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files.
+   - Exact allowlist of `packages/runtime/c/*.c` and `packages/runtime/c/*.h` files (new `node_*_qjs.c` / `web_*_qjs.c` built-in files are frozen).
+   - **C LOC ratchets** (`MAX_FIRST_PARTY_C_LOC` and `MAX_BUILTIN_QJS_C_LOC`): total first-party C LOC and built-in QJS C LOC may only stay flat or decrease.
    - Zero forbidden unsafe C APIs.
    - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror` on all first-party `packages/runtime/c/*.c` files (with `-isystem packages/runtime/vendor/quickjs-ng`).
    - Zero warnings from Clang Static Analyzer (`clang --analyze`) on all first-party `packages/runtime/c/*.c` files.
-3. `make test` — runs `check` + `blood test`.
-4. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
+3. `make check-builtins` — verifies `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte and stays in sync with `packages/compiler/src/bundler/resolve.blood` (also checked automatically by `tools/gen_builtins` tests in `make test`).
+4. `make test` — runs `check` + `blood lint` + `blood test` (including `jam_gen_builtins` freshness and module-load tests).
+5. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
 
 ## 3. Test Organization & Formal Verification
 
@@ -70,7 +76,7 @@ All changes **MUST** pass every gate before landing:
   ```
   Do all editing, building, testing, committing, and pushing from inside `../jam-<topic>` (never modify or delete sibling worktrees belonging to other tasks).
 - **Clean landing via pull request:** `main` is protected by a GitHub ruleset requiring pull requests and the `CI Gate` check (with deletions and force pushes blocked; `v*` release tags are likewise protected from deletion and force-updates). Once local verification gates pass, push the worktree branch (`git push -u origin <topic>`), open a PR targeting `main`, wait for `CI Gate` to pass, merge the PR (squash, rebase, or merge), immediately fast-forward `main` in the main repository directory (`git fetch origin --prune && git pull --ff-only origin main`), and clean up the finished worktree and local branch (`git worktree remove ../jam-<topic>` and `git branch -D <topic>`).
-- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.py`, `tools/bench` → `.cache/jam-bench`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
+- **Internal developer tools:** Keep internal dev/test CLIs in separate workspace packages under `tools/` (such as `tools/wpt` → `.cache/jam-wpt` using `tools/wpt/manifest.json` and setup via `scripts/setup_wpt.py`, `tools/node_compat` → `.cache/jam-node-compat`, `tools/gen_builtins` → `.cache/jam-gen-builtins`, `tools/bench` → `.cache/jam-bench`, `tools/ts_conformance` → `.cache/jam-ts-conformance` running from `tools/ts_conformance/harness/`, and `tools/aot_conformance` → `.cache/jam-aot-conformance`) rather than exposing them on the public `jam` CLI (`packages/cli/src/main.blood`).
 
 ## 6. Release Notes (`.changes/`)
 

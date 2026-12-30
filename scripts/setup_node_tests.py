@@ -25,6 +25,7 @@ DEFAULT_PREFIXES: tuple[str, ...] = (
     "test/parallel/test-buffer-",
     "test/parallel/test-event-emitter-",
     "test/parallel/test-events-",
+    "test/parallel/test-path",
     "test/parallel/test-process-",
     "test/parallel/test-timers-",
     "test/parallel/test-util-",

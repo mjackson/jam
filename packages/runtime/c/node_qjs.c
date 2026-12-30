@@ -21,7 +21,8 @@ static bool is_supported_builtin_name(const char *name) {
            strcmp(name, "node:timers") == 0 ||
            strcmp(name, "node:timers/promises") == 0 ||
            strcmp(name, "node:assert") == 0 ||
-           strcmp(name, "node:assert/strict") == 0;
+           strcmp(name, "node:assert/strict") == 0 ||
+           jam_web_builtin_has((const uint8_t *)name, strlen(name)) != 0;
 }
 
 char *jam_web_node_module_normalize(JSContext *ctx, const char *base_name, const char *name, void *opaque) {
@@ -211,9 +212,59 @@ static JSModuleDef *create_builtin_module(
     return m;
 }
 
+static JSModuleDef *load_precompiled_builtin_module(JSContext *ctx, const char *module_name) {
+    size_t name_len = strlen(module_name);
+    uint8_t stack_buf[16384];
+    uint8_t *heap_buf = NULL;
+    uint8_t *bc_ptr = stack_buf;
+    uint64_t need = 0u;
+    int32_t rc = jam_web_builtin_bytecode(
+        (const uint8_t *)module_name,
+        name_len,
+        stack_buf,
+        sizeof(stack_buf),
+        &need,
+        1u
+    );
+    if (rc == -2 && need > 0u) {
+        heap_buf = (uint8_t *)js_malloc(ctx, (size_t)need);
+        if (!heap_buf) return NULL;
+        bc_ptr = heap_buf;
+        rc = jam_web_builtin_bytecode(
+            (const uint8_t *)module_name,
+            name_len,
+            heap_buf,
+            (size_t)need,
+            &need,
+            1u
+        );
+    }
+    if (rc != 0 || need == 0u) {
+        if (heap_buf) js_free(ctx, heap_buf);
+        JS_ThrowReferenceError(ctx, "Cannot find module '%s'", module_name);
+        return NULL;
+    }
+    JSValue mv = JS_ReadObject(ctx, bc_ptr, (size_t)need, JS_READ_OBJ_BYTECODE);
+    if (heap_buf) js_free(ctx, heap_buf);
+    if (JS_IsException(mv)) {
+        return NULL;
+    }
+    if (JS_VALUE_GET_TAG(mv) != JS_TAG_MODULE) {
+        JS_FreeValue(ctx, mv);
+        JS_ThrowInternalError(ctx, "Precompiled built-in '%s' is not an ES module", module_name);
+        return NULL;
+    }
+    JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(mv);
+    JS_FreeValue(ctx, mv);
+    return m;
+}
+
 JSModuleDef *jam_web_node_module_loader(JSContext *ctx, const char *module_name, void *opaque) {
     (void)opaque;
     if (!module_name) return NULL;
+    if (jam_web_builtin_has((const uint8_t *)module_name, strlen(module_name)) != 0) {
+        return load_precompiled_builtin_module(ctx, module_name);
+    }
     if (strcmp(module_name, "node:events") == 0) {
         static const char *const kExp[] = {
             "default", "EventEmitter", "once", "listenerCount", "getEventListeners",

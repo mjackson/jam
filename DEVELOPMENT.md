@@ -62,23 +62,26 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev mak
 
 ```sh
 make build        # runs check-c, then builds ./jam
+make gen-builtins # compiles packages/web/builtins/ JS/TS modules into packages/web/src/web_builtins_gen.blood
+make check-builtins # verifies generated built-in bytecode matches source and resolve.blood exports
 make package      # builds a clean relocatable release archive + .sha256 in .cache/dist/ and runs a relocated smoke test
-make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-node-compat, .cache/jam-bench, and .cache/jam-ts-conformance
+make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-node-compat, .cache/jam-gen-builtins, .cache/jam-bench, and .cache/jam-ts-conformance
 ```
 
 ## Repository Layout
 
-The Blood workspace (`workspace.blood`) contains eleven members:
+The Blood workspace (`workspace.blood`) contains twelve members:
 
 | Path | Package | Purpose |
 | --- | --- | --- |
-| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, `Buffer`, WebCrypto `crypto`/`SubtleCrypto`/`CryptoKey`) and typed `@c_fn` C-ABI entrypoints. |
+| `packages/web` | `jam_web` | Pure Blood WinterCG Web Standards implementations (`URL`, `URLSearchParams`, encoding, `Buffer`, WebCrypto `crypto`/`SubtleCrypto`/`CryptoKey`), typed `@c_fn` C-ABI entrypoints, and precompiled JS/TS built-in modules (`packages/web/builtins/` → `packages/web/src/web_builtins_gen.blood`). |
 | `packages/ts` | `jam_ts` | Native Blood TypeScript/JavaScript lexer, parser, and binder. |
 | `packages/compiler` | `jam_compiler` | Bundler, IR lowering, LLVM IR emitter, pure-Blood flat `.o` → `.jam` linker (`jam_linker.blood`), and `JAM1` artifact verifier. |
 | `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
 | `packages/cli` | `jam` | Public CLI entrypoint (`packages/cli/src/main.blood`). |
 | `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
 | `tools/node_compat` | `jam_node_compat` | Internal upstream Node.js compatibility runner (builds to `.cache/jam-node-compat`, pinned in `tools/node_compat/pin.json`, configured via `tools/node_compat/manifest.json`). |
+| `tools/gen_builtins` | `jam_gen_builtins` | Internal build-time JS/TS built-in bytecode generator (builds to `.cache/jam-gen-builtins`, reads `packages/web/builtins/manifest.json`, outputs `packages/web/src/web_builtins_gen.blood`). |
 | `tools/bench` | `jam_bench` | Internal cold-start, worker density, and IPC throughput benchmark runner (builds to `.cache/jam-bench`). |
 | `tools/bundle_test` | `jam_bundle_test` | Internal ESM/CJS/JSON bundler test helper (builds to `.cache/jam-bundle-test`). |
 | `tools/ts_conformance` | `jam_ts_conformance` | Internal upstream TypeScript conformance CLI and harness (`tools/ts_conformance/harness/`). |
@@ -98,7 +101,7 @@ make changes-validate   # validate pending release notes in .changes/ and 7-file
 make changes-preview    # preview the next version and CHANGELOG.md section
 ```
 
-- `scripts/check_c.py` enforces the exact allowlist of first-party files in `packages/runtime/c/`, rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
+- `scripts/check_c.py` enforces the exact allowlist of first-party files in `packages/runtime/c/`, enforces C LOC ratchets (`MAX_FIRST_PARTY_C_LOC` and `MAX_BUILTIN_QJS_C_LOC`), rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
 - `make test` includes deterministic host fast-path regression assertions (zero `ev_ctl`, zero spawns, zero `tx_spill`, SHM fast-path & fallback recovery, date header caching) and Pure-AOT `.jam` artifact size budgets for `bench/hello.ts` and `bench/compute.ts`.
 - `make check-size` runs `scripts/check_binary_size.py` locally; CI invokes `python3 scripts/check_binary_size.py --summary "$GITHUB_STEP_SUMMARY"` after `make package` on `linux-x64`, `linux-arm64`, and `darwin-arm64` to reject unintended binary or archive bloat against `scripts/binary_size_budgets.json`.
 - `make test-san` is required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.

@@ -91,6 +91,16 @@ int32_t jam_qjs_compile_module_bytecode(
     size_t out_cap,
     size_t *out_len
 );
+int32_t jam_qjs_compile_named_module_bytecode(
+    JamQjsContext *ctx,
+    const uint8_t *filename,
+    size_t filename_len,
+    const uint8_t *code,
+    size_t code_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
 int32_t jam_qjs_load_module_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len);
 int32_t jam_qjs_load_module_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename);
 void jam_qjs_run_gc(JamQjsContext *ctx);
