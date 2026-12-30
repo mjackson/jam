@@ -34,6 +34,7 @@
   const _promiseThen = W.promiseThen;
   const _ArrayBuffer = W.ArrayBuffer;
   const _Uint8Array = W.Uint8Array;
+  const _taSet: any = W.taSet;
   const _DataView = W.DataView;
   const _TypeError = W.TypeError;
   const _DOMException = W.DOMException;
@@ -209,7 +210,7 @@
       dst = new _ArrayBuffer(byteLen);
     }
     if (byteLen > 0) {
-      new _Uint8Array(dst).set(new _Uint8Array(src));
+      _taSet(new _Uint8Array(dst), new _Uint8Array(src));
     }
     return dst;
   }
@@ -720,6 +721,7 @@
     return result;
   }
 
+  W.structuredClone = structuredClone;
   W.setFnMeta(structuredClone, "structuredClone", 1);
   W.defineGlobal("structuredClone", structuredClone);
 });

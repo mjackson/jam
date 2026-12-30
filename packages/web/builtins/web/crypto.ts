@@ -22,8 +22,11 @@
   const _promiseReject = W.promiseReject;
   const _promiseThen = W.promiseThen;
   const _Uint8Array = W.Uint8Array;
-  const _taSubarray: any = W.uncurry(_Uint8Array.prototype.subarray);
-  const _taSet: any = W.uncurry(_Uint8Array.prototype.set);
+  const _taSubarray: any = W.taSubarray;
+  const _taSet: any = W.taSet;
+  const _isFinite = W.isFinite;
+  const _mathTrunc = W.mathTrunc;
+  const _mathCeil = W.mathCeil;
   const _ArrayBuffer = W.ArrayBuffer;
   const _WeakMap = W.WeakMap;
   const _wmGet = W.wmGet;
@@ -336,7 +339,7 @@
       }
       const len = _abByteLength(v);
       const out = new _Uint8Array(len);
-      if (len > 0) out.set(new _Uint8Array(v));
+      if (len > 0) _taSet(out, new _Uint8Array(v));
       return out;
     }
     if (_isTypedArray(v)) {
@@ -350,7 +353,7 @@
       const off = _taByteOffset(v);
       const len = _taByteLength(v);
       const out = new _Uint8Array(len);
-      if (len > 0) out.set(new _Uint8Array(buf, off, len));
+      if (len > 0) _taSet(out, new _Uint8Array(buf, off, len));
       return out;
     }
     if (_isDataView(v)) {
@@ -364,7 +367,7 @@
       const off = _dvByteOffset(v);
       const len = _dvByteLength(v);
       const out = new _Uint8Array(len);
-      if (len > 0) out.set(new _Uint8Array(buf, off, len));
+      if (len > 0) _taSet(out, new _Uint8Array(buf, off, len));
       return out;
     }
     throw new _TypeError(label + " must be a BufferSource.");
@@ -384,7 +387,7 @@
     const off = _taByteOffset(v);
     const len = _taByteLength(v);
     const out = new _Uint8Array(len);
-    if (len > 0) out.set(new _Uint8Array(buf, off, len));
+    if (len > 0) _taSet(out, new _Uint8Array(buf, off, len));
     return out;
   }
 
@@ -395,18 +398,18 @@
     let n = _Number(v);
     const max = bits === 8 ? 255 : 4294967295;
     if (enforceRange) {
-      if (!Number.isFinite(n)) {
+      if (!_isFinite(n)) {
         throw new _TypeError("Value is outside the unsigned integer range.");
       }
-      n = Math.trunc(n);
+      n = _mathTrunc(n);
       if (n < 0 || n > max) {
         throw new _TypeError("Value is outside the unsigned integer range.");
       }
       return n;
     }
-    if (!Number.isFinite(n) || n === 0) return 0;
+    if (!_isFinite(n) || n === 0) return 0;
     const mod = max + 1;
-    n = Math.trunc(n) % mod;
+    n = _mathTrunc(n) % mod;
     return n < 0 ? n + mod : n;
   }
 
@@ -753,7 +756,7 @@
       writeU32Le(out, off + 4, bytes.length);
       off += 8;
       if (bytes.length > 0) {
-        out.set(bytes, off);
+        _taSet(out, bytes, off);
         off += bytes.length;
       }
     }
@@ -779,7 +782,7 @@
       writeU32Le(buf, off + 4, fields[i][1].length);
       off += 8;
       if (fields[i][1].length > 0) {
-        buf.set(fields[i][1], off);
+        _taSet(buf, fields[i][1], off);
         off += fields[i][1].length;
       }
     }
@@ -883,22 +886,6 @@
   });
   _defineWebGetter(CryptoKey.prototype, "usages", function (this: any): string[] {
     return requireCryptoKey(this, "this").usagesObj;
-  });
-
-  // Register CryptoKey structured-clone handler (works even when extractable === false).
-  W.registerCloneHandler(function (v: any, memory: any): any {
-    const st = _wmGet(_cryptoKeyState, v);
-    if (st === undefined) return undefined;
-    const cloned = createCryptoKey(
-      st.type,
-      st.extractable,
-      st.algSpec,
-      st.usagesMask,
-      copyBytes(st.material),
-      st.extra
-    );
-    _mapSet(memory, v, cloned);
-    return cloned;
   });
 
   // ---- Derive length validation helpers ----
@@ -1214,7 +1201,7 @@
         "ECDH deriveBits failed"
       );
       if (!hasLen) return full;
-      const outBytes = Math.ceil(reqBits / 8);
+      const outBytes = _mathCeil(reqBits / 8);
       const sliced = copySlice(full, 0, outBytes);
       const remBits = reqBits & 7;
       if (remBits !== 0 && sliced.length > 0) {
@@ -1236,7 +1223,7 @@
       }
       const full = dispatch(OP_X25519_DERIVE, packReq([], [kst.material, pubSt.material]), "X25519 deriveBits failed");
       if (!hasLen) return full;
-      const outBytes = Math.ceil(reqBits / 8);
+      const outBytes = _mathCeil(reqBits / 8);
       const sliced = copySlice(full, 0, outBytes);
       const remBits = reqBits & 7;
       if (remBits !== 0 && sliced.length > 0) {
@@ -1288,7 +1275,7 @@
       const lenBits = a.obj.length !== undefined ? toWebIDLUint(a.obj.length, 32, true) : h.blockBits;
       if (lenBits === 0) throw domErr("OperationError", "HMAC key length must be > 0.");
       validateUsages("HMAC", "secret", mask, false);
-      const byteLen = Math.ceil(lenBits / 8);
+      const byteLen = _mathCeil(lenBits / 8);
       const raw = dispatch(OP_RAND_BYTES, packReq([byteLen], []), "CSPRNG failure");
       return createCryptoKey("secret", ext, { name: "HMAC", hashId: h.id, length: lenBits }, mask, raw);
     }
@@ -2051,6 +2038,21 @@
     0
   );
 
+  // Register handlers after all global WebIDL definitions succeed.
+  W.registerCloneHandler(function (v: any, memory: any): any {
+    const st = _wmGet(_cryptoKeyState, v);
+    if (st === undefined) return undefined;
+    const cloned = createCryptoKey(
+      st.type,
+      st.extractable,
+      st.algSpec,
+      st.usagesMask,
+      copyBytes(st.material),
+      st.extra
+    );
+    _mapSet(memory, v, cloned);
+    return cloned;
+  });
   W.registerNonSerializable(function (v: any): boolean {
     return _wmGet(_cryptoState, v) !== undefined || _wmGet(_subtleState, v) !== undefined;
   });
@@ -2060,12 +2062,7 @@
     return _globalCrypto;
   };
   _setFnMeta(_getCrypto, "get crypto", 0);
-  _defineProperty(_g, "crypto", {
-    get: _getCrypto,
-    set: undefined,
-    enumerable: true,
-    configurable: true,
-  });
+  W._getCrypto = _getCrypto;
 
   void _Object;
   void _keys;

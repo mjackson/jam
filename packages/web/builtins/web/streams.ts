@@ -14,8 +14,8 @@
   const _RangeError = W.RangeError;
   const _Number = W.Number;
   const _String = W.String;
-  const _isNaN = _Number.isNaN;
-  const _isFinite = _Number.isFinite;
+  const _isNaN = W.isNaN;
+  const _isFinite = W.isFinite;
   const _Promise = W.Promise;
   const _promiseResolveStatic = W.promiseResolve;
   const _promiseRejectStatic = W.promiseReject;
@@ -35,9 +35,9 @@
   const _symToStringTag = W.symToStringTag;
   const _symIterator = W.symIterator;
   const _symAsyncIterator = W.symAsyncIterator;
-  const _mathMin = Math.min;
-  const _mathMax = Math.max;
-  const _mathFloor = Math.floor;
+  const _mathMin = W.mathMin;
+  const _mathMax = W.mathMax;
+  const _mathFloor = W.mathFloor;
 
   const _isArrayBuffer = W.isArrayBuffer;
   const _isSharedArrayBuffer = W.isSharedArrayBuffer;
@@ -55,8 +55,8 @@
   const _dvByteOffset = W.dvByteOffset;
   const _dvByteLength = W.dvByteLength;
   const _TypedArrayCtors = W.TypedArrayCtors;
-  const _taSet: any = W.uncurry(_Uint8Array.prototype.set);
-  const _taSubarray: any = W.uncurry(_Uint8Array.prototype.subarray);
+  const _taSet: any = W.taSet;
+  const _taSubarray: any = W.taSubarray;
 
   const _AbortController = W.AbortController;
   const _isAbortSignal = W.isAbortSignal;
@@ -1607,7 +1607,8 @@
             let chunk2 = chunk;
             if (!canceled1 && !canceled2 && cloneForBranch2) {
               try {
-                chunk2 = W.g.structuredClone(chunk);
+                W.ensureLoaded("web/clone");
+                chunk2 = W.structuredClone(chunk);
               } catch (e) {
                 defCtrlError(branch1Ctrl, e);
                 defCtrlError(branch2Ctrl, e);

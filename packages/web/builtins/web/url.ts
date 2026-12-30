@@ -8,6 +8,8 @@
   const _ObjectProto = W.ObjectProto;
   const _TypeError = W.TypeError;
   const _Uint8Array = W.Uint8Array;
+  const _taSet: any = W.taSet;
+  const _taSubarray: any = W.taSubarray;
   const _WeakMap = W.WeakMap;
   const _wmGet = W.wmGet;
   const _wmSet = W.wmSet;
@@ -91,7 +93,7 @@
         tmp[o++] = 0x80 | (cu & 0x3f);
       }
     }
-    return tmp.subarray(0, o);
+    return _taSubarray(tmp, 0, o);
   }
 
   function decodeUrlParts(packed: Uint8Array): string[] {
@@ -160,11 +162,11 @@
       const vb = encVals[i];
       writeU32Le(out, off, kb.length);
       off += 4;
-      out.set(kb, off);
+      _taSet(out, kb, off);
       off += kb.length;
       writeU32Le(out, off, vb.length);
       off += 4;
-      out.set(vb, off);
+      _taSet(out, vb, off);
       off += vb.length;
     }
     return out;
@@ -748,6 +750,15 @@
     0
   );
 
+  W.URL = URL;
+  W.URLSearchParams = URLSearchParams;
+  W.uspForEachPair = function (sp: any, fn: any): void {
+    const st = _wmGet(_uspState, sp);
+    if (!st) return;
+    for (let i = 0; i < st.pairs.length; i++) {
+      _safeCall(fn, undefined, st.pairs[i][0], st.pairs[i][1]);
+    }
+  };
   W.registerNonSerializable(function (v: any): boolean {
     return _wmGet(_urlState, v) !== undefined || _wmGet(_uspState, v) !== undefined;
   });

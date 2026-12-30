@@ -8,8 +8,8 @@
   const _ObjectProto = W.ObjectProto;
   const _TypeError = W.TypeError;
   const _Number = W.Number;
-  const _isNaN = _Number.isNaN;
-  const _isFinite = _Number.isFinite;
+  const _isNaN = W.isNaN;
+  const _isFinite = W.isFinite;
   const _Promise = W.Promise;
   const _ArrayBuffer = W.ArrayBuffer;
   const _Uint8Array = W.Uint8Array;
@@ -17,16 +17,16 @@
   const _wmGet = W.wmGet;
   const _wmSet = W.wmSet;
   const _mapSet = W.mapSet;
-  const _DateNow = W.Date.now;
+  const _DateNow = W.dateNow;
   const _defineProperty = W.defineProperty;
   const _objectCreate = W.objectCreate;
   const _safeCall = W.call;
   const _symIterator = W.symIterator;
   const _strCharCodeAt = W.strCharCodeAt;
   const _strFromCharCode = W.strFromCharCode;
-  const _mathFloor = Math.floor;
-  const _mathMin = Math.min;
-  const _mathMax = Math.max;
+  const _mathFloor = W.mathFloor;
+  const _mathMin = W.mathMin;
+  const _mathMax = W.mathMax;
 
   const _isArrayBuffer = W.isArrayBuffer;
   const _isSharedArrayBuffer = W.isSharedArrayBuffer;
@@ -39,11 +39,9 @@
   const _dvBuffer = W.dvBuffer;
   const _dvByteOffset = W.dvByteOffset;
   const _dvByteLength = W.dvByteLength;
-  const _taSet: any = W.uncurry(_Uint8Array.prototype.set);
-  const _taSubarray: any = W.uncurry(_Uint8Array.prototype.subarray);
+  const _taSet: any = W.taSet;
+  const _taSubarray: any = W.taSubarray;
 
-  const _ReadableStream = W.ReadableStream;
-  const _TextDecoderStream = W.TextDecoderStream;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
@@ -337,8 +335,9 @@
     return createBlobRaw(sliced, relType);
   }, 0);
   function createBlobStream(bytes: Uint8Array): any {
+    W.ensureLoaded("web/streams");
     let sent = false;
-    return new _ReadableStream({
+    return new W.ReadableStream({
       type: "bytes",
       pull(controller: any): void {
         if (sent) return;
@@ -362,7 +361,8 @@
   _defineWebMethod(Blob.prototype, "textStream", function (this: any): any {
     const st = _wmGet(_blobState, this);
     if (!st) throw new _TypeError("Illegal invocation");
-    return createBlobStream(st.bytes).pipeThrough(new _TextDecoderStream("utf-8"));
+    W.ensureLoaded("web/encoding_streams");
+    return createBlobStream(st.bytes).pipeThrough(new W.TextDecoderStream("utf-8"));
   }, 0);
   _defineWebMethod(Blob.prototype, "text", function (this: any): any {
     const st = _wmGet(_blobState, this);
