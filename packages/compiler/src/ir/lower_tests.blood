@@ -756,6 +756,138 @@ test "corpus workers lower pure AOT" {
     }
 }
 
+test "zero-await async stack fast path and across-await spill coalescing" {
+    // 1. Zero-await async fetch: no frame struct, no switch dispatch, no resume fn, no arena frame alloc.
+    let hello_src = "export default { async fetch(req: Request): Promise<Response> { return new Response(\"ok:\" + req.url); } };"
+    let hello_mod = try { lower_worker_source("/hello_fast.ts", hello_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let hello_ll = emit_llvm_ir(mut hello_mod)
+    assert !hello_ll.contains("%Frame.fetch")
+    assert !hello_ll.contains("@fn_fetch_resume")
+    assert !hello_ll.contains("switch i32 %state")
+    assert hello_ll.contains("define internal void @fn_fetch_start(")
+    assert hello_ll.contains("entry_allocas:")
+    assert hello_ll.contains("%local_0 = alloca")
+
+    // 2. Zero-await async helper with try/catch returning Promise<number>: emits ret void on early exits.
+    let helper_src = r#"async function parseOrZero(s: string): Promise<number> {
+  try {
+    const b = new Uint8Array(4);
+    if (s.length > 0 && b.length > 0) {
+      throw new Error("bad");
+    }
+    return 42;
+  } catch (e) {
+    return 0;
+  }
+}
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    const v = await parseOrZero("x");
+    return Response.json({ v });
+  }
+};
+"#
+    let helper_mod = try { lower_worker_source("/helper_fast.ts", helper_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let helper_ll = emit_llvm_ir(mut helper_mod)
+    assert !helper_ll.contains("%Frame.parseOrZero")
+    assert !helper_ll.contains("@fn_parseOrZero_resume")
+    assert helper_ll.contains("define internal void @fn_parseOrZero_start(")
+    assert helper_ll.contains("icmp ne ptr %on_done_fn, null")
+    assert helper_ll.contains("%Frame.fetch")
+    assert helper_ll.contains("@fn_fetch_resume")
+
+    // 3. Intra-state dominance: value defined in bb_0 and used in bb_1/bb_2 without crossing await is NOT spilled.
+    let dom_fn = IrFunction {
+        name: "dom_ok",
+        param_count: 0,
+        ret_ty: .F64,
+        is_async: true,
+        is_fetch_entry: false,
+    }
+    let b0 = new_block(mut dom_fn, "entry")
+    let b1 = new_block(mut dom_fn, "then")
+    let b2 = new_block(mut dom_fn, "else")
+    let b3 = new_block(mut dom_fn, "merge")
+    let v_x = new_val(mut dom_fn, .F64)
+    let v_c = new_val(mut dom_fn, .I1)
+    let v_t = new_val(mut dom_fn, .F64)
+    let v_e = new_val(mut dom_fn, .F64)
+    let v_a = new_val(mut dom_fn, .F64)
+    dom_fn.blocks[b0].insts.push(IrInst.ConstF64 { dst: v_x, val: 1.0 })
+    dom_fn.blocks[b0].insts.push(IrInst.ConstBool { dst: v_c, val: true })
+    dom_fn.blocks[b0].term = IrTerm.CondBr { cond: v_c, then_bb: b1, else_bb: b2 }
+    dom_fn.blocks[b1].insts.push(IrInst.BinF64 { dst: v_t, op: .Add, lhs: v_x, rhs: v_x })
+    dom_fn.blocks[b1].term = IrTerm.Br { target: b3 }
+    dom_fn.blocks[b2].insts.push(IrInst.NegF64 { dst: v_e, src: v_x })
+    dom_fn.blocks[b2].term = IrTerm.Br { target: b3 }
+    dom_fn.blocks[b3].insts.push(IrInst.AwaitCall { dst: v_a, callee: "tick", args: [], ret_ty: .F64 })
+    dom_fn.blocks[b3].term = IrTerm.Ret { val: .Some(v_a), ty: .F64 }
+    let dom_split = prepare_async_states(mut dom_fn)
+    let dom_plan = analyze_async_spills(dom_fn, dom_split)
+    assert dom_plan.raw_cross_bb_count >= 1
+    assert dom_plan.escaped_count == 0
+    assert dom_plan.spill_slot_tys.is_empty()
+
+    // 4. Non-overlapping spilled values of same storage type coalesce into 1 frame slot;
+    //    different storage types stay separate and pack largest-alignment-first (double before i1).
+    let coal_fn = IrFunction {
+        name: "coalesce",
+        param_count: 0,
+        ret_ty: .F64,
+        is_async: true,
+        is_fetch_entry: false,
+    }
+    let cb0 = new_block(mut coal_fn, "entry")
+    let c_v1 = new_val(mut coal_fn, .F64)
+    let c_a1 = new_val(mut coal_fn, .F64)
+    let c_v2 = new_val(mut coal_fn, .F64)
+    let c_a2 = new_val(mut coal_fn, .F64)
+    let c_s1 = new_val(mut coal_fn, .F64)
+    let c_b1 = new_val(mut coal_fn, .I1)
+    let c_a3 = new_val(mut coal_fn, .F64)
+    let c_r = new_val(mut coal_fn, .F64)
+    coal_fn.blocks[cb0].insts.push(IrInst.ConstF64 { dst: c_v1, val: 1.0 })
+    coal_fn.blocks[cb0].insts.push(IrInst.ConstBool { dst: c_b1, val: true })
+    coal_fn.blocks[cb0].insts.push(IrInst.AwaitCall { dst: c_a1, callee: "t", args: [], ret_ty: .F64 })
+    coal_fn.blocks[cb0].insts.push(IrInst.ConstF64 { dst: c_v2, val: 2.0 })
+    coal_fn.blocks[cb0].insts.push(IrInst.BinF64 { dst: c_s1, op: .Add, lhs: c_v1, rhs: c_v2 })
+    // c_v2 is defined BEFORE c_s1 loads c_v1 from the frame, so c_v1 and c_v2 MUST interfere.
+    coal_fn.blocks[cb0].insts.push(IrInst.AwaitCall { dst: c_a2, callee: "t", args: [], ret_ty: .F64 })
+    coal_fn.blocks[cb0].insts.push(IrInst.ConstF64 { dst: c_r, val: 3.0 })
+    coal_fn.blocks[cb0].insts.push(IrInst.AwaitCall { dst: c_a3, callee: "t", args: [], ret_ty: .F64 })
+    // Use c_v2 after await 2/3 and c_r after await 3 (c_r does NOT overlap c_v1).
+    let cb_end = new_block(mut coal_fn, "end")
+    let cb_ret = new_block(mut coal_fn, "ret")
+    let c_use2 = new_val(mut coal_fn, .F64)
+    let c_use3 = new_val(mut coal_fn, .F64)
+    coal_fn.blocks[cb0].term = IrTerm.Br { target: cb_end }
+    coal_fn.blocks[cb_end].insts.push(IrInst.BinF64 { dst: c_use2, op: .Add, lhs: c_v2, rhs: c_r })
+    coal_fn.blocks[cb_end].insts.push(IrInst.BinF64 { dst: c_use3, op: .Add, lhs: c_use2, rhs: c_v2 })
+    coal_fn.blocks[cb_end].term = IrTerm.CondBr { cond: c_b1, then_bb: cb_ret, else_bb: cb_ret }
+    coal_fn.blocks[cb_ret].term = IrTerm.Ret { val: .Some(c_use3), ty: .F64 }
+    let coal_split = prepare_async_states(mut coal_fn)
+    let coal_plan = analyze_async_spills(coal_fn, coal_split)
+    let s_v1 = coal_plan.spill_slots.lookup(c_v1) ?? 999
+    let s_v2 = coal_plan.spill_slots.lookup(c_v2) ?? 999
+    let s_r = coal_plan.spill_slots.lookup(c_r) ?? 999
+    let s_b1 = coal_plan.spill_slots.lookup(c_b1) ?? 999
+    assert s_v1 != 999 && s_v2 != 999 && s_r != 999 && s_b1 != 999
+    // c_v2 is defined BEFORE c_s1 loads c_v1 from the frame -> MUST NOT alias!
+    assert s_v1 != s_v2
+    // c_r is defined AFTER c_v1's last use -> MUST coalesce with c_v1's slot!
+    assert s_r == s_v1
+    // c_b1 (i1) has different storage type and smaller alignment -> placed after double slots!
+    assert s_b1 != s_v1 && s_b1 != s_v2
+    assert coal_plan.spill_slot_tys.len() == 3
+    assert coal_plan.spill_slot_tys[0] == .F64
+    assert coal_plan.spill_slot_tys[1] == .F64
+    assert coal_plan.spill_slot_tys[2] == .I1
+}
+
 
 
 

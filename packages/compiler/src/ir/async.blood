@@ -86,3 +86,746 @@ pub fn prepare_async_states(mut f: IrFunction) -> AsyncResumeSplit {
 
     AsyncResumeSplit { fn_name: f.name.clone(), states: move states }
 }
+
+/// Result of across-await liveness analysis and conflict-graph slot coalescing
+/// for an async function's `%Frame.<name>` layout.
+pub struct AsyncSpillPlan {
+    pub def_bb: Map<u64, u64>
+    pub spill_slots: Map<u64, u64>
+    pub spill_slot_tys: Vec<IrType>
+    pub escaped_count: u64
+    pub raw_cross_bb_count: u64
+}
+
+priv fn ir_storage_class_size_align(ty: IrType) -> (u32, u64, u64) {
+    match ty {
+        .Void => (0, 1, 1),
+        .I1 => (1, 1, 1),
+        .I32 => (2, 4, 4),
+        .F64 => (3, 8, 8),
+        .Str | .JsonVal => (4, 16, 8),
+        .OptF64 => (5, 16, 8),
+        .OptStr => (6, 24, 8),
+        .OptBool => (7, 2, 1),
+        .OptStruct { .. } => (8, 16, 8),
+        .JamVal => (9, 8, 8),
+        .Ptr | .Request | .Response | .Struct { .. }
+            | .ArrayF64 | .ArrayStr | .ArrayBool | .ArrayStruct { .. }
+            | .Uint8Array | .Int32Array | .Float64Array | .DataView => (10, 8, 8),
+    }
+}
+
+priv fn block_ends_with_await(b: IrBlock) -> bool {
+    if b.insts.is_empty() { return false }
+    match b.insts[b.insts.len() - 1] {
+        .AwaitCall { .. } | .AwaitTimer { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn push_inst_defs(inst: IrInst, mut out: Vec<u64>) {
+    match inst {
+        .UrlParse { dst_path, dst_search, .. } => {
+            out.push(dst_path)
+            out.push(dst_search)
+        },
+        .UrlSearchGet { dst_ok, dst_val, .. } => {
+            out.push(dst_ok)
+            out.push(dst_val)
+        },
+        .WebAotOp { dst_rc, dst_str, .. } => {
+            out.push(dst_rc)
+            out.push(dst_str)
+        },
+        .ConstF64 { dst, .. } | .ConstI32 { dst, .. } | .ConstBool { dst, .. } | .ConstStr { dst, .. }
+        | .LoadLocal { dst, .. } | .BinF64 { dst, .. } | .BitF64 { dst, .. }
+        | .MathOpF64 { dst, .. } | .MathMinMaxF64 { dst, .. } | .NumPredF64 { dst, .. }
+        | .MathExtF64 { dst, .. } | .MathImulF64 { dst, .. } | .CmpF64 { dst, .. }
+        | .EqI1 { dst, .. } | .ObjectIsF64 { dst, .. } | .StrRepeat { dst, .. }
+        | .NegF64 { dst, .. } | .NotI1 { dst, .. } | .StrConcat { dst, .. }
+        | .F64ToStr { dst, .. } | .BoolToStr { dst, .. } | .F64ToJsonStr { dst, .. }
+        | .JsonEscapeStr { dst, .. } | .StrEq { dst, .. } | .ReqUrl { dst }
+        | .ReqMethod { dst } | .ReqBody { dst } | .BtoaStr { dst, .. }
+        | .AtobStr { dst, .. } | .StrToF64 { dst, .. } | .ClockWallMs { dst }
+        | .ClockMonoMs { dst } | .StrLen { dst, .. } | .StrIndexOf { dst, .. }
+        | .StrMatch { dst, .. } | .StrSlice { dst, .. } | .StrTransform { dst, .. }
+        | .I32ToF64 { dst, .. } | .I32NeZero { dst, .. }
+        | .StrSplit { dst, .. } | .StructAlloc { dst, .. } | .StructGet { dst, .. }
+        | .ArrayNew { dst, .. } | .ArrayLen { dst, .. } | .ArrayGet { dst, .. }
+        | .ArrayPush { dst, .. } | .BytesNew { dst, .. } | .BytesFromStr { dst, .. }
+        | .BytesToStr { dst, .. } | .BytesLen { dst, .. } | .BytesGet { dst, .. }
+        | .CryptoRandomUuid { dst } | .CryptoGetRandomValues { dst, .. }
+        | .OptMake { dst, .. } | .OptCheck { dst, .. } | .OptUnwrap { dst, .. }
+        | .TaNew { dst, .. } | .TaGet { dst, .. } | .DvNew { dst, .. } | .DvGet { dst, .. }
+        | .CallDirect { dst, .. }
+        | .QjsEvalVal { dst, .. } | .GuardF64Add { dst, .. } | .JamValToStr { dst, .. }
+        | .CheckHostException { dst } | .CatchHostException { dst }
+        | .SetResponse { dst, .. } => {
+            out.push(dst)
+        },
+        .AwaitCall { .. } | .AwaitTimer { .. } | .StoreLocal { .. }
+        | .StructSet { .. } | .ArraySet { .. } | .BytesSet { .. }
+        | .TaSet { .. } | .DvSet { .. } | .ThrowErr { .. } | .ThrowErrStr { .. }
+        | .QjsFallbackFetch => {},
+    }
+}
+
+priv fn push_inst_uses(inst: IrInst, mut out: Vec<u64>) {
+    match inst {
+        .StoreLocal { src, .. } | .NegF64 { src, .. } | .NotI1 { src, .. }
+        | .MathOpF64 { src, .. } | .NumPredF64 { src, .. } | .MathExtF64 { src, .. }
+        | .F64ToStr { src, .. } | .BoolToStr { src, .. } | .F64ToJsonStr { src, .. }
+        | .JsonEscapeStr { src, .. } | .BtoaStr { src, .. } | .AtobStr { src, .. }
+        | .StrToF64 { src, .. } | .StrLen { src, .. } | .StrTransform { src, .. }
+        | .JamValToStr { src, .. } | .I32ToF64 { src, .. } | .I32NeZero { src, .. }
+        | .OptCheck { src, .. } | .OptUnwrap { src, .. } | .DvNew { src, .. } => {
+            out.push(src)
+        },
+        .BinF64 { lhs, rhs, .. } | .BitF64 { lhs, rhs, .. } | .MathMinMaxF64 { lhs, rhs, .. }
+        | .MathImulF64 { lhs, rhs, .. } | .CmpF64 { lhs, rhs, .. } | .EqI1 { lhs, rhs, .. }
+        | .ObjectIsF64 { lhs, rhs, .. } | .StrConcat { lhs, rhs, .. } | .StrEq { lhs, rhs, .. } => {
+            out.push(lhs)
+            out.push(rhs)
+        },
+        .UrlParse { input, base, .. } => {
+            out.push(input)
+            if base is .Some(bv) { out.push(bv) }
+        },
+        .UrlSearchGet { search, key, .. } => {
+            out.push(search)
+            out.push(key)
+        },
+        .WebAotOp { arg_num, a, b: bopt, c: copt, .. } => {
+            out.push(arg_num)
+            out.push(a)
+            if bopt is .Some(bv) { out.push(bv) }
+            if copt is .Some(cv) { out.push(cv) }
+        },
+        .OptMake { val, .. } => {
+            if val is .Some(vv) { out.push(vv) }
+        },
+        .TaNew { len, .. } => { out.push(len) },
+        .TaGet { arr, idx, .. } => {
+            out.push(arr)
+            out.push(idx)
+        },
+        .TaSet { arr, idx, val, .. } => {
+            out.push(arr)
+            out.push(idx)
+            out.push(val)
+        },
+        .DvGet { dv, offset, le, .. } => {
+            out.push(dv)
+            out.push(offset)
+            out.push(le)
+        },
+        .DvSet { dv, offset, val, le, .. } => {
+            out.push(dv)
+            out.push(offset)
+            out.push(val)
+            out.push(le)
+        },
+        .StrIndexOf { hay, needle, .. } | .StrMatch { hay, needle, .. } => {
+            out.push(hay)
+            out.push(needle)
+        },
+        .StrSlice { src, start, end, .. } => {
+            out.push(src)
+            out.push(start)
+            if end is .Some(ev) { out.push(ev) }
+        },
+        .StrSplit { src, sep, .. } => {
+            out.push(src)
+            out.push(sep)
+        },
+        .StrRepeat { src, count, .. } => {
+            out.push(src)
+            out.push(count)
+        },
+        .StructGet { obj, .. } => { out.push(obj) },
+        .StructSet { obj, val, .. } => {
+            out.push(obj)
+            out.push(val)
+        },
+        .ArrayLen { arr, .. } => { out.push(arr) },
+        .ArrayGet { arr, idx, .. } => {
+            out.push(arr)
+            out.push(idx)
+        },
+        .ArraySet { arr, idx, val, .. } => {
+            out.push(arr)
+            out.push(idx)
+            out.push(val)
+        },
+        .ArrayPush { arr, val, .. } => {
+            out.push(arr)
+            out.push(val)
+        },
+        .BytesNew { len, .. } => { out.push(len) },
+        .BytesFromStr { src, .. } | .BytesToStr { src, .. } => { out.push(src) },
+        .BytesLen { arr, .. } | .CryptoGetRandomValues { arr, .. } => { out.push(arr) },
+        .BytesGet { arr, idx, .. } => {
+            out.push(arr)
+            out.push(idx)
+        },
+        .BytesSet { arr, idx, val } => {
+            out.push(arr)
+            out.push(idx)
+            out.push(val)
+        },
+        .AwaitTimer { delay_ms } => { out.push(delay_ms) },
+        .ThrowErrStr { msg } => { out.push(msg) },
+        .GuardF64Add { lhs_val, rhs_f64, .. } => {
+            out.push(lhs_val)
+            out.push(rhs_f64)
+        },
+        .CallDirect { args, .. } | .AwaitCall { args, .. } => {
+            for a in args { out.push(a) }
+        },
+        .SetResponse { status, body, ct, .. } => {
+            out.push(status)
+            out.push(body)
+            out.push(ct)
+        },
+        .ConstF64 { .. } | .ConstI32 { .. } | .ConstBool { .. } | .ConstStr { .. }
+        | .LoadLocal { .. } | .ReqUrl { .. } | .ReqMethod { .. } | .ReqBody { .. }
+        | .ClockWallMs { .. } | .ClockMonoMs { .. } | .StructAlloc { .. }
+        | .ArrayNew { .. } | .CryptoRandomUuid { .. } | .QjsEvalVal { .. }
+        | .ThrowErr { .. } | .CheckHostException { .. } | .CatchHostException { .. }
+        | .QjsFallbackFetch => {},
+    }
+}
+
+priv fn push_term_uses(term: IrTerm, mut out: Vec<u64>) {
+    match term {
+        .CondBr { cond, .. } => { out.push(cond) },
+        .Ret { val, ty } => {
+            if ty != .Response {
+                if val is .Some(v) { out.push(v) }
+            }
+        },
+        .RetErr { msg } => { out.push(msg) },
+        .Br { .. } | .Unreachable => {},
+    }
+}
+
+priv fn bit_mask(bit: u64) -> u64 {
+    let one: u64 = 1
+    one << (bit & 63)
+}
+
+priv fn row_bit_get(words: Vec<u64>, base: u64, bit: u64) -> bool {
+    (words[base + (bit >> 6)] & bit_mask(bit)) != 0
+}
+
+priv fn row_bit_set(mut words: Vec<u64>, base: u64, bit: u64) {
+    let idx = base + (bit >> 6)
+    words[idx] = words[idx] | bit_mask(bit)
+}
+
+priv fn row_bit_clear(mut words: Vec<u64>, base: u64, bit: u64) {
+    let idx = base + (bit >> 6)
+    let w = words[idx]
+    let m = bit_mask(bit)
+    words[idx] = w & (w ^ m)
+}
+
+priv fn popcount_u64(x: u64) -> u64 {
+    let v = x
+    let c: u64 = 0
+    while v != 0 {
+        v = v & (v - 1)
+        c += 1
+    }
+    c
+}
+
+/// Analyze which SSA values in a split async function MUST be spilled into
+/// `%Frame.<name>`, and coalesce non-interfering spilled values of identical
+/// LLVM storage type into shared frame slots ordered largest-alignment-first.
+///
+/// Spill criterion (exact single-resume CFG dominance):
+///   A value `v` defined in `bb_d` and used in `bb_u != bb_d` is spilled iff
+///   `bb_u` is unreachable from `%dispatch` or `bb_d` does NOT dominate `bb_u`
+///   in the intra-resume CFG (where `AwaitCall`/`AwaitTimer` blocks terminate
+///   instead of falling through, and `%dispatch` branches to every state entry).
+///
+/// Coalescing criterion (exact backward liveness over the full coroutine CFG):
+///   Because `maybe_spill_def` stores at `def_bb` and `load_val` loads at every
+///   `use_bb != def_bb`, two spilled values interfere iff one is frame-live
+///   across the definition of the other (including across suspension points and
+///   intra-state uses occurring after a later spilled def in the same block).
+pub fn analyze_async_spills(f: IrFunction, split: AsyncResumeSplit) -> AsyncSpillPlan {
+    let def_bb: Map<u64, u64> = Map.new()
+    let bb_await_dst: Map<u64, u64> = Map.new()
+    for s in split.states {
+        if s.await_dst is .Some(dst) {
+            def_bb.insert(dst, s.entry_bb)
+            if s.state_id != 0 {
+                bb_await_dst.insert(s.entry_bb, dst)
+            }
+        }
+    }
+    let defs_tmp: Vec<u64> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            defs_tmp.clear()
+            push_inst_defs(inst, mut defs_tmp)
+            for d in defs_tmp {
+                def_bb.insert(d, b.id)
+            }
+        }
+    }
+
+    let nblocks = f.blocks.len()
+    let dispatch_id = nblocks
+    let num_nodes = nblocks + 1
+    let dwords = (num_nodes + 63) / 64
+
+    // Build intra-resume CFG (for dominance) and full coroutine CFG (for liveness).
+    let succ_resume: Vec<Vec<u64>> = []
+    let pred_resume: Vec<Vec<u64>> = []
+    let succ_full: Vec<Vec<u64>> = []
+    for _ in 0..num_nodes {
+        succ_resume.push([])
+        pred_resume.push([])
+        succ_full.push([])
+    }
+    for s in split.states {
+        if s.entry_bb < nblocks {
+            succ_resume[dispatch_id].push(s.entry_bb)
+            pred_resume[s.entry_bb].push(dispatch_id)
+        }
+    }
+    for b in f.blocks {
+        let ends_await = block_ends_with_await(b)
+        match b.term {
+            .Br { target } => {
+                if target < nblocks {
+                    succ_full[b.id].push(target)
+                    if !ends_await {
+                        succ_resume[b.id].push(target)
+                        pred_resume[target].push(b.id)
+                    }
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if then_bb < nblocks {
+                    succ_full[b.id].push(then_bb)
+                    if !ends_await {
+                        succ_resume[b.id].push(then_bb)
+                        pred_resume[then_bb].push(b.id)
+                    }
+                }
+                if else_bb < nblocks {
+                    succ_full[b.id].push(else_bb)
+                    if !ends_await {
+                        succ_resume[b.id].push(else_bb)
+                        pred_resume[else_bb].push(b.id)
+                    }
+                }
+            },
+            .Ret { .. } | .RetErr { .. } | .Unreachable => {},
+        }
+    }
+
+    // Reachability from %dispatch in the intra-resume CFG.
+    let reachable: Vec<bool> = []
+    for _ in 0..num_nodes { reachable.push(false) }
+    reachable[dispatch_id] = true
+    let work: Vec<u64> = [dispatch_id]
+    while !work.is_empty() {
+        let cur = try { work.pop()? } catch { std.NotFound { .. } => { break } }
+        for nx in succ_resume[cur] {
+            if !reachable[nx] {
+                reachable[nx] = true
+                work.push(nx)
+            }
+        }
+    }
+
+    // Iterative dominator computation over reachable nodes in G_resume.
+    let all_mask: Vec<u64> = []
+    for _ in 0..dwords { all_mask.push(0) }
+    for n in 0..num_nodes {
+        if reachable[n] {
+            row_bit_set(mut all_mask, 0, n)
+        }
+    }
+    let dom: Vec<u64> = []
+    for _ in 0..(num_nodes * dwords) { dom.push(0) }
+    row_bit_set(mut dom, dispatch_id * dwords, dispatch_id)
+    for u in 0..nblocks {
+        let base = u * dwords
+        if reachable[u] {
+            for w in 0..dwords { dom[base + w] = all_mask[w] }
+        } else {
+            row_bit_set(mut dom, base, u)
+        }
+    }
+
+    let inter: Vec<u64> = []
+    for _ in 0..dwords { inter.push(0) }
+    let changed = true
+    while changed {
+        changed = false
+        for u in 0..nblocks {
+            if !reachable[u] { continue }
+            let first = true
+            for p in pred_resume[u] {
+                if !reachable[p] { continue }
+                let pb = p * dwords
+                if first {
+                    for w in 0..dwords { inter[w] = dom[pb + w] }
+                    first = false
+                } else {
+                    for w in 0..dwords { inter[w] = inter[w] & dom[pb + w] }
+                }
+            }
+            if first { continue }
+            row_bit_set(mut inter, 0, u)
+            let ub = u * dwords
+            let diff = false
+            for w in 0..dwords {
+                if dom[ub + w] != inter[w] {
+                    dom[ub + w] = inter[w]
+                    diff = true
+                }
+            }
+            if diff { changed = true }
+        }
+    }
+
+    // Identify SSA values that must be spilled (used in a block not dominated by def_bb).
+    let escaped: Vec<u64> = []
+    let seen_esc: Set<u64> = Set.new()
+    let seen_raw: Set<u64> = Set.new()
+    let uses_tmp: Vec<u64> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            uses_tmp.clear()
+            push_inst_uses(inst, mut uses_tmp)
+            for u in uses_tmp {
+                if u == 0 { continue }
+                if def_bb.lookup(u) is .Some(dbb) {
+                    if dbb != b.id {
+                        seen_raw.insert(u)
+                        let is_dom = dbb < nblocks && reachable[b.id] && row_bit_get(dom, b.id * dwords, dbb)
+                        if !is_dom && !seen_esc.contains(u) {
+                            seen_esc.insert(u)
+                            escaped.push(u)
+                        }
+                    }
+                }
+            }
+        }
+        uses_tmp.clear()
+        push_term_uses(b.term, mut uses_tmp)
+        for u in uses_tmp {
+            if u == 0 { continue }
+            if def_bb.lookup(u) is .Some(dbb) {
+                if dbb != b.id {
+                    seen_raw.insert(u)
+                    let is_dom = dbb < nblocks && reachable[b.id] && row_bit_get(dom, b.id * dwords, dbb)
+                    if !is_dom && !seen_esc.contains(u) {
+                        seen_esc.insert(u)
+                        escaped.push(u)
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_cross_bb_count = seen_raw.len()
+    let spill_slots: Map<u64, u64> = Map.new()
+    let spill_slot_tys: Vec<IrType> = []
+    let m = escaped.len()
+    if m == 0 {
+        return AsyncSpillPlan {
+            def_bb: move def_bb,
+            spill_slots: move spill_slots,
+            spill_slot_tys: move spill_slot_tys,
+            escaped_count: 0,
+            raw_cross_bb_count,
+        }
+    }
+
+    // Backward liveness over G_full for all spilled values.
+    let esc_idx: Map<u64, u64> = Map.new()
+    for i in 0..m {
+        esc_idx.insert(escaped[i], i)
+    }
+    let ewords = (m + 63) / 64
+    let use_in: Vec<u64> = []
+    let def_in: Vec<u64> = []
+    let live_in: Vec<u64> = []
+    let live_out: Vec<u64> = []
+    for _ in 0..(nblocks * ewords) {
+        use_in.push(0)
+        def_in.push(0)
+        live_in.push(0)
+        live_out.push(0)
+    }
+
+    for b in f.blocks {
+        let base = b.id * ewords
+        if bb_await_dst.lookup(b.id) is .Some(adst) {
+            if esc_idx.lookup(adst) is .Some(di) {
+                row_bit_set(mut def_in, base, di)
+            }
+        }
+        for inst in b.insts {
+            defs_tmp.clear()
+            push_inst_defs(inst, mut defs_tmp)
+            for d in defs_tmp {
+                if esc_idx.lookup(d) is .Some(di) {
+                    row_bit_set(mut def_in, base, di)
+                }
+            }
+            uses_tmp.clear()
+            push_inst_uses(inst, mut uses_tmp)
+            for u in uses_tmp {
+                if esc_idx.lookup(u) is .Some(ui) {
+                    if (def_bb.lookup(u) ?? b.id) != b.id {
+                        row_bit_set(mut use_in, base, ui)
+                    }
+                }
+            }
+        }
+        uses_tmp.clear()
+        push_term_uses(b.term, mut uses_tmp)
+        for u in uses_tmp {
+            if esc_idx.lookup(u) is .Some(ui) {
+                if (def_bb.lookup(u) ?? b.id) != b.id {
+                    row_bit_set(mut use_in, base, ui)
+                }
+            }
+        }
+    }
+
+    let lv_changed = true
+    while lv_changed {
+        lv_changed = false
+        let bi = nblocks
+        while bi > 0 {
+            bi -= 1
+            let base = bi * ewords
+            for w in 0..ewords {
+                let out_w: u64 = 0
+                for s in succ_full[bi] {
+                    out_w = out_w | live_in[s * ewords + w]
+                }
+                live_out[base + w] = out_w
+                let dw = def_in[base + w]
+                let new_in = use_in[base + w] | (out_w & (out_w ^ dw))
+                if new_in != live_in[base + w] {
+                    live_in[base + w] = new_in
+                    lv_changed = true
+                }
+            }
+        }
+    }
+
+    // Build symmetric conflict matrix by walking each block backwards.
+    let conflict: Vec<u64> = []
+    for _ in 0..(m * ewords) { conflict.push(0) }
+    let live: Vec<u64> = []
+    for _ in 0..ewords { live.push(0) }
+    let sdefs: Vec<u64> = []
+
+    for b in f.blocks {
+        let base = b.id * ewords
+        for w in 0..ewords { live[w] = live_out[base + w] }
+
+        // Term uses.
+        uses_tmp.clear()
+        push_term_uses(b.term, mut uses_tmp)
+        for u in uses_tmp {
+            if esc_idx.lookup(u) is .Some(ui) {
+                if (def_bb.lookup(u) ?? b.id) != b.id {
+                    row_bit_set(mut live, 0, ui)
+                }
+            }
+        }
+
+        // Instructions in reverse order.
+        let ii = b.insts.len()
+        while ii > 0 {
+            ii -= 1
+            let inst = b.insts[ii]
+            defs_tmp.clear()
+            push_inst_defs(inst, mut defs_tmp)
+            sdefs.clear()
+            for d in defs_tmp {
+                if esc_idx.lookup(d) is .Some(di) {
+                    sdefs.push(di)
+                }
+            }
+            if !sdefs.is_empty() {
+                for di in sdefs {
+                    let db = di * ewords
+                    for w in 0..ewords {
+                        let lw = live[w]
+                        conflict[db + w] = conflict[db + w] | lw
+                    }
+                    for x in 0..m {
+                        if x != di && row_bit_get(live, 0, x) {
+                            row_bit_set(mut conflict, x * ewords, di)
+                        }
+                    }
+                    for dj in sdefs {
+                        if dj != di {
+                            row_bit_set(mut conflict, db, dj)
+                        }
+                    }
+                }
+                for di in sdefs {
+                    row_bit_clear(mut live, 0, di)
+                }
+            }
+            uses_tmp.clear()
+            push_inst_uses(inst, mut uses_tmp)
+            for u in uses_tmp {
+                if esc_idx.lookup(u) is .Some(ui) {
+                    if (def_bb.lookup(u) ?? b.id) != b.id {
+                        row_bit_set(mut live, 0, ui)
+                    }
+                }
+            }
+        }
+
+        // Entry await_dst definition.
+        if bb_await_dst.lookup(b.id) is .Some(adst) {
+            if esc_idx.lookup(adst) is .Some(di) {
+                let db = di * ewords
+                for w in 0..ewords {
+                    conflict[db + w] = conflict[db + w] | live[w]
+                }
+                for x in 0..m {
+                    if x != di && row_bit_get(live, 0, x) {
+                        row_bit_set(mut conflict, x * ewords, di)
+                    }
+                }
+                row_bit_clear(mut live, 0, di)
+            }
+        }
+    }
+    for i in 0..m {
+        row_bit_clear(mut conflict, i * ewords, i)
+    }
+
+    // Compute degrees and order spilled values by descending degree (tie-break: index).
+    let deg: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..m {
+        let d: u64 = 0
+        let ib = i * ewords
+        for w in 0..ewords { d += popcount_u64(conflict[ib + w]) }
+        deg.push(d)
+        order.push(i)
+    }
+    // Insertion sort on order (m is typically small; deterministic and O(m^2) worst case).
+    for i in 1..m {
+        let key = order[i]
+        let kd = deg[key]
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            if deg[prev] < kd {
+                order[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+    }
+
+    // Greedy first-fit coloring restricted to matching LLVM storage type class.
+    let val_cls: Vec<u32> = []
+    let val_sz: Vec<u64> = []
+    let val_al: Vec<u64> = []
+    let val_ty: Vec<IrType> = []
+    for i in 0..m {
+        let ty = val_type(f, escaped[i])
+        let (cls, sz, al) = ir_storage_class_size_align(ty)
+        val_cls.push(cls)
+        val_sz.push(sz)
+        val_al.push(al)
+        val_ty.push(ty)
+    }
+
+    let slot_cls: Vec<u32> = []
+    let slot_sz: Vec<u64> = []
+    let slot_al: Vec<u64> = []
+    let slot_rep_ty: Vec<IrType> = []
+    let slot_members: Vec<Vec<u64>> = []
+
+    for vi in order {
+        let vc = val_cls[vi]
+        let placed = false
+        for si in 0..slot_cls.len() {
+            if slot_cls[si] != vc { continue }
+            let clash = false
+            for mem in slot_members[si] {
+                if row_bit_get(conflict, vi * ewords, mem) {
+                    clash = true
+                    break
+                }
+            }
+            if !clash {
+                slot_members[si].push(vi)
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            slot_cls.push(vc)
+            slot_sz.push(val_sz[vi])
+            slot_al.push(val_al[vi])
+            slot_rep_ty.push(val_ty[vi])
+            slot_members.push([vi])
+        }
+    }
+
+    // Order coalesced frame slots largest-alignment-first, then largest-size-first.
+    let nslots = slot_cls.len()
+    let slot_order: Vec<u64> = []
+    for si in 0..nslots { slot_order.push(si) }
+    for i in 1..nslots {
+        let key = slot_order[i]
+        let ka = slot_al[key]
+        let ks = slot_sz[key]
+        let j = i
+        while j > 0 {
+            let prev = slot_order[j - 1]
+            let pa = slot_al[prev]
+            let ps = slot_sz[prev]
+            if pa < ka || (pa == ka && ps < ks) {
+                slot_order[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        slot_order[j] = key
+    }
+
+    let field_base = 4 + f.locals.len()
+    for pos in 0..nslots {
+        let si = slot_order[pos]
+        let field_idx = field_base + pos
+        spill_slot_tys.push(slot_rep_ty[si])
+        for vi in slot_members[si] {
+            spill_slots.insert(escaped[vi], field_idx)
+        }
+    }
+
+    AsyncSpillPlan {
+        def_bb: move def_bb,
+        spill_slots: move spill_slots,
+        spill_slot_tys: move spill_slot_tys,
+        escaped_count: m,
+        raw_cross_bb_count,
+    }
+}
