@@ -5,6 +5,7 @@
 #include "os_shim.h"
 #include "qjs_adapter.h"
 #include "sandbox.h"
+#include "web_ops.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -51,6 +52,8 @@
 #define JAM_ZYGOTE_INHERITED_FD 3
 
 static int g_zygote_reexec_enabled = 0;
+static JamQjsRuntime *g_zygote_qjs_rt = NULL;
+static JamQjsContext *g_zygote_qjs_ctx = NULL;
 static volatile uint8_t g_worker_interrupt_flag = 0;
 static volatile sig_atomic_t g_worker_in_exec = 0;
 static volatile sig_atomic_t g_vtimer_armed = 0;
@@ -413,6 +416,17 @@ int32_t jam_zygote_start_or_child(
     return 0;
 }
 
+static void release_zygote_qjs(void) {
+    if (g_zygote_qjs_ctx) {
+        jam_qjs_context_free(g_zygote_qjs_ctx);
+        g_zygote_qjs_ctx = NULL;
+    }
+    if (g_zygote_qjs_rt) {
+        jam_qjs_runtime_free(g_zygote_qjs_rt);
+        g_zygote_qjs_rt = NULL;
+    }
+}
+
 int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     if (!out_has_ns || out_cap < 1u) {
         return -1;
@@ -432,6 +446,17 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     int32_t has_ns = 0;
     (void)jam_sandbox_apply_zygote(&has_ns);
     *out_has_ns = has_ns;
+    release_zygote_qjs();
+    JamQjsRuntime *zrt = jam_qjs_runtime_new(16u * 1024u * 1024u);
+    JamQjsContext *zctx = zrt ? jam_qjs_context_new(zrt) : NULL;
+    if (zctx) {
+        jam_qjs_run_gc(zctx);
+        jam_qjs_snapshot_baseline(zrt);
+        g_zygote_qjs_rt = zrt;
+        g_zygote_qjs_ctx = zctx;
+    } else if (zrt) {
+        jam_qjs_runtime_free(zrt);
+    }
     trim_heap_before_fork();
     return 0;
 }
@@ -1124,12 +1149,24 @@ JamWorkerRt *jam_worker_rt_open(
         && rt->desc->fallback_js_len == 0
         && rt->desc->qjs_thunk_count == 0;
     if (!pure_aot) {
-        rt->qjs_rt = jam_qjs_runtime_new(16u * 1024u * 1024u);
-        rt->qjs_ctx = rt->qjs_rt ? jam_qjs_context_new(rt->qjs_rt) : NULL;
+        if (g_zygote_qjs_rt && g_zygote_qjs_ctx) {
+            rt->qjs_rt = g_zygote_qjs_rt;
+            rt->qjs_ctx = g_zygote_qjs_ctx;
+            g_zygote_qjs_rt = NULL;
+            g_zygote_qjs_ctx = NULL;
+        } else {
+            rt->qjs_rt = jam_qjs_runtime_new(16u * 1024u * 1024u);
+            rt->qjs_ctx = rt->qjs_rt ? jam_qjs_context_new(rt->qjs_rt) : NULL;
+            if (rt->qjs_ctx) {
+                jam_qjs_run_gc(rt->qjs_ctx);
+                jam_qjs_snapshot_baseline(rt->qjs_rt);
+            }
+        }
         if (!rt->qjs_ctx) {
             jam_worker_rt_close(rt, -1);
             return NULL;
         }
+        jam_web_ops_post_fork_reset();
         jam_qjs_set_sched_outbox(rt->qjs_ctx, rt->sched_outbox);
         if (rt->desc->qjs_thunks && rt->desc->qjs_thunk_count > 0) {
             for (uint32_t i = 0; i < rt->desc->qjs_thunk_count; i++) {
@@ -1181,6 +1218,9 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
         }
         free(rt);
     }
+#if defined(JAM_HAS_ASAN)
+    release_zygote_qjs();
+#endif
     if (ipc_fd >= 0) {
         close(ipc_fd);
     }

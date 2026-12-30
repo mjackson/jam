@@ -29,12 +29,17 @@
 
   const _opsClockWallMs = ops.clockWallMs;
   const _opsClockMonoNs = ops.clockMonoNs;
+  const _opsClockEpoch = ops.clockEpoch;
+  const _opsClockOriginWallMs = ops.clockOriginWallMs;
+  const _opsClockOriginMonoNs = ops.clockOriginMonoNs;
   const _opsSetTimer = ops.setTimer;
   const _opsClearTimer = ops.clearTimer;
   const _opsQueueMicrotask = ops.queueMicrotask;
 
-  const _bootMonoNs = _opsClockMonoNs();
-  const _timeOrigin = _opsClockWallMs();
+  let _clockEpoch = _opsClockEpoch();
+  let _originSynced = false;
+  let _bootMonoNs = _opsClockMonoNs();
+  let _timeOrigin = _opsClockWallMs();
 
   function toWebIDLLong(v: any): number {
     if (typeof v === "bigint") {
@@ -127,12 +132,26 @@
   _defineWebInterface(Performance, "Performance", _EventTarget ? _EventTarget.prototype : _ObjectProto);
   if (_EventTarget) _setProtoOf(Performance, _EventTarget);
   _defineProperty(Performance, "length", { value: 0, writable: false, enumerable: false, configurable: true });
+  function syncClockOrigin(): void {
+    if (_originSynced) return;
+    const ep = _opsClockEpoch();
+    if (ep !== _clockEpoch) {
+      _originSynced = true;
+      _clockEpoch = ep;
+      _bootMonoNs = _opsClockOriginMonoNs();
+      _timeOrigin = _opsClockOriginWallMs();
+      _lastNow = 0.1;
+    }
+  }
+
   _defineWebGetter(Performance.prototype, "timeOrigin", function (this: any): number {
     if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
+    syncClockOrigin();
     return _timeOrigin;
   });
   _defineWebMethod(Performance.prototype, "now", function (this: any): number {
     if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
+    syncClockOrigin();
     const delta = _opsClockMonoNs() - _bootMonoNs;
     const ms = delta > 0 ? delta / 1000000 : 0.1;
     if (ms >= _lastNow) _lastNow = ms;
@@ -140,6 +159,7 @@
   }, 0);
   _defineWebMethod(Performance.prototype, "toJSON", function (this: any): any {
     if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
+    syncClockOrigin();
     return { timeOrigin: _timeOrigin };
   }, 0);
 

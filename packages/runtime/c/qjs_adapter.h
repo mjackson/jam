@@ -16,6 +16,7 @@ typedef struct JamQjsContext JamQjsContext;
 /* Lifecycle */
 JamQjsRuntime *jam_qjs_runtime_new(uint64_t memory_limit_bytes);
 void jam_qjs_set_memory_limit(JamQjsRuntime *rt, uint64_t memory_limit_bytes);
+void jam_qjs_snapshot_baseline(JamQjsRuntime *rt);
 void jam_qjs_runtime_free(JamQjsRuntime *rt);
 JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt);
 JamQjsContext *jam_qjs_context_new_bare(JamQjsRuntime *rt);
