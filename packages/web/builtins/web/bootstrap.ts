@@ -13,7 +13,6 @@
   const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
   const _getProtoOf = Object.getPrototypeOf;
   const _keys = Object.keys;
-  const _reflectApply = Reflect.apply;
   const _fnBind = Function.prototype.bind;
   const _fnCall = Function.prototype.call;
   const _uncurry: any = _fnBind.bind(_fnCall);
@@ -35,7 +34,6 @@
 
   const _strFromCharCode = String.fromCharCode;
   const _strToLowerCase: any = _uncurry(String.prototype.toLowerCase);
-  const _arrJoin: any = _uncurry(Array.prototype.join);
 
   // Capture brand-checking TypedArray / ArrayBuffer / DataView getters.
   const _taProto = _getProtoOf(_Uint8Array.prototype);
@@ -57,34 +55,14 @@
   const _dvByteLength: any = _uncurry(_dvByteLengthDesc && _dvByteLengthDesc.get);
 
   // Capture every private `ops` function locally; never expose `ops`.
-  const _opsClockMonoNs = ops.clockMonoNs;
   const _opsRandomUuid = ops.randomUuid;
   const _opsFillRandom = ops.fillRandom;
-  const _opsSetTimer = ops.setTimer;
-  const _opsClearTimer = ops.clearTimer;
-  const _opsQueueMicrotask = ops.queueMicrotask;
-  const _opsPushLog = ops.pushLog;
-
-  const _bootMonoNs: number = _opsClockMonoNs();
 
   function defineGlobal(name: string, value: any): void {
     _defineProperty(g, name, {
       value,
       writable: true,
       enumerable: false,
-      configurable: true,
-    });
-  }
-
-  function arrNew(): any[] {
-    return _objectCreate(null);
-  }
-
-  function arrSet(arr: any, idx: number, val: any): void {
-    _defineProperty(arr, idx, {
-      value: val,
-      writable: true,
-      enumerable: true,
       configurable: true,
     });
   }
@@ -334,113 +312,4 @@
     },
   };
   defineGlobal("crypto", cryptoObj);
-
-  // ---- performance.now() ----
-  const perfObj = {
-    now(): number {
-      const delta = _opsClockMonoNs() - _bootMonoNs;
-      return delta > 0 ? delta / 1000000 : 0;
-    },
-  };
-  defineGlobal("performance", perfObj);
-
-  // ---- HTML timers & queueMicrotask (Reflect.apply + null-proto args) ----
-  function invokeSetTimer(argsObj: IArguments, isInterval: boolean): number {
-    const argc = argsObj.length;
-    const args = arrNew();
-    const total = argc > 2 ? argc + 1 : 3;
-    args.length = total;
-    arrSet(args, 0, argsObj[0]);
-    arrSet(args, 1, argc > 1 ? argsObj[1] : 0);
-    arrSet(args, 2, isInterval);
-    for (let i = 2; i < argc; i++) {
-      arrSet(args, i + 1, argsObj[i]);
-    }
-    return _reflectApply(_opsSetTimer, null, args);
-  }
-
-  function setTimeout(cb: any, delay: any = 0): number {
-    void cb;
-    void delay;
-    if (arguments.length < 1) {
-      throw new _TypeError("setTimeout requires at least 1 argument");
-    }
-    return invokeSetTimer(arguments, false);
-  }
-
-  function setInterval(cb: any, delay: any = 0): number {
-    void cb;
-    void delay;
-    if (arguments.length < 1) {
-      throw new _TypeError("setInterval requires at least 1 argument");
-    }
-    return invokeSetTimer(arguments, true);
-  }
-
-  function clearTimeout(id: any = 0): void {
-    if (typeof id === "bigint") {
-      throw new _TypeError("Cannot convert a BigInt value to a number");
-    }
-    const num = _Number(id);
-    if (num > 0) _opsClearTimer(num >>> 0);
-  }
-
-  function clearInterval(id: any = 0): void {
-    if (typeof id === "bigint") {
-      throw new _TypeError("Cannot convert a BigInt value to a number");
-    }
-    const num = _Number(id);
-    if (num > 0) _opsClearTimer(num >>> 0);
-  }
-
-  function queueMicrotask(cb: any): void {
-    if (typeof cb !== "function") {
-      throw new _TypeError("queueMicrotask requires a function");
-    }
-    _opsQueueMicrotask(cb);
-  }
-  defineGlobal("setTimeout", setTimeout);
-  defineGlobal("setInterval", setInterval);
-  defineGlobal("clearTimeout", clearTimeout);
-  defineGlobal("clearInterval", clearInterval);
-  defineGlobal("queueMicrotask", queueMicrotask);
-
-  // ---- console (routed to host OP_LOG) ----
-  function formatLogArgs(args: IArguments): string {
-    const n = args.length;
-    const parts: string[] = [];
-    for (let i = 0; i < n; i++) {
-      const v = args[i];
-      if (typeof v === "string") {
-        arrSet(parts, i, v);
-      } else if (v === null) {
-        arrSet(parts, i, "null");
-      } else if (v === undefined) {
-        arrSet(parts, i, "undefined");
-      } else if (typeof v === "object") {
-        try {
-          const j = _stringifyJSON(v);
-          arrSet(parts, i, j === undefined ? "undefined" : j);
-        } catch (_e) {
-          try {
-            arrSet(parts, i, _String(v));
-          } catch (_e2) {
-            arrSet(parts, i, "[Object: null prototype]");
-          }
-        }
-      } else {
-        arrSet(parts, i, _String(v));
-      }
-    }
-    return _arrJoin(parts, " ");
-  }
-
-  const consoleObj = {
-    log(): void { _opsPushLog(0, formatLogArgs(arguments)); },
-    info(): void { _opsPushLog(1, formatLogArgs(arguments)); },
-    warn(): void { _opsPushLog(2, formatLogArgs(arguments)); },
-    error(): void { _opsPushLog(3, formatLogArgs(arguments)); },
-    debug(): void { _opsPushLog(4, formatLogArgs(arguments)); },
-  };
-  defineGlobal("console", consoleObj);
 });
