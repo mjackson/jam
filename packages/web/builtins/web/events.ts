@@ -1052,4 +1052,12 @@
   };
   W.removeAbortStep = detachAbortStep;
   W.signalAbort = signalAbort;
+
+  W.registerNonSerializable(function (v: any): boolean {
+    return (
+      _wmGet(_eventState, v) !== undefined ||
+      _wmGet(_etState, v) !== undefined ||
+      _wmGet(_acState, v) !== undefined
+    );
+  });
 });
