@@ -32,11 +32,15 @@ SENTINEL_FILES: tuple[str, ...] = (
     "fetch/api/headers/headers-basic.any.js",
     "fetch/api/request/request-headers.any.js",
     "fetch/api/response/response-init-001.any.js",
+    "hr-time/monotonic-clock.any.js",
+    "urlpattern/urlpattern.any.js",
+    "compression/compression-stream.any.js",
 )
 
 SPARSE_PATHS: tuple[str, ...] = (
     "resources",
     "common",
+    "compression",
     "console",
     "dom/abort",
     "dom/events",
@@ -47,6 +51,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "fetch/api/resources",
     "fetch/data-urls/resources",
     "FileAPI",
+    "hr-time",
     "html/webappapis/atob",
     "html/webappapis/microtask-queuing",
     "html/webappapis/structured-clone",
@@ -54,6 +59,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "interfaces",
     "streams",
     "url",
+    "urlpattern",
     "WebCryptoAPI",
     "webidl",
     "xhr",

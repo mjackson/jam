@@ -4,17 +4,28 @@
 (function (ops: any): void {
   "use strict";
   const W = ops._;
+  const _ObjectProto = W.ObjectProto;
   const _TypeError = W.TypeError;
   const _Number = W.Number;
   const _isFinite = _Number.isFinite;
+  const _WeakMap = W.WeakMap;
+  const _wmGet = W.wmGet;
+  const _wmSet = W.wmSet;
+  const _setProtoOf = W.setProtoOf;
+  const _defineProperty = W.defineProperty;
   const _reflectApply = W.reflectApply;
+  const _reflectConstruct = W.reflectConstruct;
   const _fnCall = W.fnCall;
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
   const _setFnMeta = W.setFnMeta;
   const _defineGlobal = W.defineGlobal;
+  const _defineWebInterface = W.defineWebInterface;
+  const _defineWebGetter = W.defineWebGetter;
+  const _defineWebMethod = W.defineWebMethod;
   const _toWebIDLString = W.toWebIDLString;
   const _reportException = W.reportException;
+  const _EventTarget = W.EventTarget;
 
   const _opsClockWallMs = ops.clockWallMs;
   const _opsClockMonoNs = ops.clockMonoNs;
@@ -104,13 +115,38 @@
   _defineGlobal("clearInterval", clearInterval);
   _defineGlobal("queueMicrotask", queueMicrotask);
 
-  // ---- performance ----
-  const perfObj = {
-    timeOrigin: _timeOrigin,
-    now(): number {
-      const delta = _opsClockMonoNs() - _bootMonoNs;
-      return delta > 0 ? delta / 1000000 : 0;
-    },
-  };
+  // ---- Performance (W3C High Resolution Time) ----
+  const _perfState = new _WeakMap();
+  const _perfTok = W.objectCreate(null);
+  let _lastNow = 0.1;
+
+  function Performance(this: any): void {
+    if (arguments.length === 1 && arguments[0] === _perfTok) return;
+    throw new _TypeError("Illegal constructor");
+  }
+  _defineWebInterface(Performance, "Performance", _EventTarget ? _EventTarget.prototype : _ObjectProto);
+  if (_EventTarget) _setProtoOf(Performance, _EventTarget);
+  _defineProperty(Performance, "length", { value: 0, writable: false, enumerable: false, configurable: true });
+  _defineWebGetter(Performance.prototype, "timeOrigin", function (this: any): number {
+    if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
+    return _timeOrigin;
+  });
+  _defineWebMethod(Performance.prototype, "now", function (this: any): number {
+    if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
+    const delta = _opsClockMonoNs() - _bootMonoNs;
+    const ms = delta > 0 ? delta / 1000000 : 0.1;
+    if (ms >= _lastNow) _lastNow = ms;
+    return _lastNow;
+  }, 0);
+  _defineWebMethod(Performance.prototype, "toJSON", function (this: any): any {
+    if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
+    return { timeOrigin: _timeOrigin };
+  }, 0);
+
+  const perfObj = _EventTarget
+    ? _reflectConstruct(_EventTarget, [], Performance)
+    : new Performance(_perfTok);
+  _wmSet(_perfState, perfObj, true);
+  _defineGlobal("Performance", Performance);
   _defineGlobal("performance", perfObj);
 });
