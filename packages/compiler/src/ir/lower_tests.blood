@@ -15,7 +15,7 @@ test "ir lowering and async state splitting" {
 }
 
 test "lower_worker_source defaults unannotated and unknown types to JamVal" {
-    let src = "function passthrough(x: unknown): unknown {\n  return x;\n}\nfunction inspect(): string {\n  const stay = \"local\";\n  return stay;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response(inspect());\n  }\n};\n"
+    let src = "function passthrough(x: unknown): unknown {\n  return x;\n}\nfunction inspect(): string {\n  const stay = \"local\";\n  return stay;\n}\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    const _p = passthrough(eval(\"1\"));\n    return new Response(inspect());\n  }\n};\n"
     let ir_mod = try { lower_worker_source("/unknown_types.ts", src)? } catch {
         jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
     }
@@ -393,6 +393,119 @@ export default {
     let rej_catch = try { let _ = lower_worker_source("/bad_catch.ts", bad_catch)?; false } catch { LowerError { .. } => true, jam_ts.Unsupported { .. } => false }
     assert rej_catch
 }
+
+test "per-function hybrid AOT prunes dynamic callees, skips throw-risk thunks, and mangles multi-module helpers" {
+    // 1. Dead dynamic helper & unsupported class do not abort pure AOT compilation.
+    let dead_src = r#"function deadDyn(s: string): number { return eval(s) + 1; }
+class DeadCls { go(): any { return eval("1"); } }
+function liveAdd(a: number, b: number): number { return a + b; }
+export default {
+  async fetch(req: Request): Promise<Response> {
+    return Response.json({ v: liveAdd(20, 22) });
+  }
+};
+"#
+    let dead_mod = try { lower_worker_source("/dead_iso.ts", dead_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let dead_ll = emit_llvm_ir(mut dead_mod)
+    assert dead_ll.contains("i32 1,") // PURE_AOT
+    assert dead_ll.contains("@fn_liveAdd")
+    assert !dead_ll.contains("@fn_deadDyn")
+
+    // 2. Hybrid bundle: class + internal helper chain compiles under thunk;
+    //    helper calling dynamic fn is pruned; throwing helper skips thunk;
+    //    multi-module internal helpers are mangled to prevent collisions.
+    let mod_a = r#"class Accum {
+  constructor(public v: number) {}
+  add(x: number): number { this.v += x; return this.v; }
+}
+function helperSub(x: number): number { return x * 2; }
+function goodCalc(a: number, b: number, c: number, d: number, e: number): number {
+  const acc = new Accum(a + b + c + d + e);
+  return acc.add(helperSub(3));
+}
+function callsDyn(x: number): number { return dynOnly(x) + 1; }
+function dynOnly(x: number): number { return eval(String(x)); }
+function riskyThrow(s: string): string {
+  return atob(s) + "!";
+}
+function riskyEval(x: number): number {
+  let acc = x;
+  for (let i = 0; i < 2; i++) { acc += i; }
+  return acc + eval("1");
+}
+function outerWithNested(x: number): number {
+  function goodCalc(a: number): number { return a + 99; }
+  return goodCalc(x);
+}
+class BadExtends extends Error {
+  msg: string = "bad";
+}
+export default {
+  async fetch(req: Request): Promise<Response> {
+    return new Response(String(goodCalc(1, 2, 3, 4, 5)) + ":" + String(eval(req.url)));
+  }
+};
+"#
+    let mod_b = r#"function helperSub(x: number): number { return x * 10; }
+function otherCalc(a: number, b: number, c: number, d: number, e: number): number {
+  let acc = a + b + c + d + e;
+  for (let i = 0; i < 3; i++) { acc += helperSub(i); }
+  return acc;
+}
+"#
+    let vfs = jam_compiler.vfs_new()
+    jam_compiler.vfs_add(mut vfs, "/a.ts", mod_a)
+    jam_compiler.vfs_add(mut vfs, "/b.ts", mod_b)
+    let graph = try { bundle_worker_graph(vfs, "/a.ts", BundleOptions {})? } catch {
+        BundleError { .. } => { assert false; return },
+    }
+    let bm1 = BundledModule { id: 1, path: "/b.ts", kind: .Ts, source: mod_b.clone(), folded_source: mod_b.clone() }
+    let graph_multi = BundleGraph {
+        entry_path: graph.entry_path.clone(),
+        fallback_js: graph.fallback_js.clone(),
+        is_esm_bundle: graph.is_esm_bundle,
+        modules: [
+            BundledModule { id: 0, path: "/a.ts", kind: .Ts, source: mod_a.clone(), folded_source: mod_a.clone() },
+            move bm1,
+        ],
+    }
+    let hyb_mod = lower_hybrid_bundle(graph_multi)
+    let hyb_ll = emit_llvm_ir(mut hyb_mod)
+    assert hyb_ll.contains("@jam_qjs_goodCalc")
+    assert hyb_ll.contains("@jam_qjs_otherCalc")
+    assert hyb_ll.contains("@fn___hm0_helperSub")
+    assert hyb_ll.contains("@fn___hm1_helperSub")
+    assert hyb_ll.contains("@fn___hm0___cls_Accum_new")
+    assert !hyb_ll.contains("@jam_qjs_callsDyn")
+    assert !hyb_ll.contains("@jam_qjs_dynOnly")
+    assert !hyb_ll.contains("@jam_qjs_riskyThrow")
+    assert !hyb_ll.contains("@jam_qjs_riskyEval")
+    // Nested `function goodCalc` inside `outerWithNested` must NOT get a globalThis guard.
+    assert !hyb_mod.fallback_js.contains("function goodCalc(a) {if (typeof a")
+    // Rejected class `BadExtends` must not remain as a placeholder shape in `named_shapes`.
+    let bad_cls_src = "class BadExtends extends Error { x: number = 1; } export default { async fetch(req: Request): Promise<Response> { const b = new BadExtends(); return Response.json({ x: b.x }); } };"
+    let bad_cls_msg = try { let _ = lower_worker_source("/bad_cls.ts", bad_cls_src)?; "" } catch {
+        LowerError { message, .. } => message,
+        jam_ts.Unsupported { .. } => "unsupported_syntax",
+    }
+    assert bad_cls_msg.contains("BadExtends")
+    let bad_ann_src = "class BadExtends extends Error { x: number = 1; } export default { async fetch(req: Request): Promise<Response> { const b: BadExtends = { x: 1 }; return Response.json({ b }); } };"
+    let bad_ann_mod = try { lower_worker_source("/bad_ann.ts", bad_ann_src)? } catch {
+        jam_ts.Unsupported { .. } | LowerError { .. } => { assert false; return },
+    }
+    let bad_ann_ll = emit_llvm_ir(mut bad_ann_mod)
+    assert !bad_ann_ll.contains("BadExtends")
+
+    // 3. analyze_aot_source matches thunk pruning & throw-risk filtering.
+    let rep = analyze_aot_source("/a.ts", mod_a)
+    assert rep.mode == "hybrid"
+    assert rep.thunk_fns == 1
+    let dead_rep = analyze_aot_source("/dead_iso.ts", dead_src)
+    assert dead_rep.mode == "aot"
+}
+
 
 
 
