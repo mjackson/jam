@@ -471,3 +471,206 @@ test "hir_verify: rejects every malformed class" {
     }
     assert(verify_hir_module(make_hir_mod(move f_ops)).is_empty())
 }
+
+test "hir_cutover: AST -> HIR -> verify -> LIR parity across worker shapes" {
+    let workers: [(str, str)] = [
+        (
+            "/scalar.ts",
+            "function add(a: number, b: number): number { return Math.floor(a + b); }\nexport default { async fetch(_req: Request): Promise<Response> { let s: number = 0; for (let i: number = 0; i < 4; i++) { s = add(s, i); } return new Response(String(s)); } };",
+        ),
+        (
+            "/struct_arr.ts",
+            "interface Pt { x: number; y: number; }\nexport default { async fetch(_req: Request): Promise<Response> { const p: Pt = { x: 1, y: 2 }; const a: number[] = [p.x, p.y]; a.push(3); return new Response(String(a[0] + a[2] + a.length)); } };",
+        ),
+        (
+            "/try_catch.ts",
+            "export default { async fetch(_req: Request): Promise<Response> { let out: string = \"ok\"; try { const u = new Uint8Array(4); const s = \"a\".repeat(2); out = s + String(u.length); } catch (e) { out = e.message; } return new Response(out); } };",
+        ),
+        (
+            "/async_await.ts",
+            "async function step(x: number): Promise<number> { return x + 1; }\nexport default { async fetch(_req: Request): Promise<Response> { const v = await step(41); return new Response(String(v)); } };",
+        ),
+        (
+            "/json_buf.ts",
+            "export default { async fetch(_req: Request): Promise<Response> { const name: string = \"jam\"; const n: number = 7; return Response.json({ name, n }); } };",
+        ),
+        (
+            "/url.ts",
+            "export default { async fetch(req: Request): Promise<Response> { const u = new URL(req.url); const q = u.searchParams.get(\"k\") ?? \"none\"; return new Response(u.pathname + \":\" + q); } };",
+        ),
+    ]
+    let saw_catch_target = false
+    let saw_await_call = false
+    let saw_webop2 = false
+    let saw_json_buf = false
+    for (path, src) in workers {
+        let hm = try { lower_worker_source_to_hir(path, src)? } catch {
+            jam_ts.Unsupported { .. } | LowerError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        let errs = verify_hir_module(hm)
+        assert(errs.is_empty())
+        for hf in hm.functions {
+            for hb in hf.blocks {
+                if hb.catch_target is .Some(_) { saw_catch_target = true }
+                for hi in hb.insts {
+                    if hi is .WebOp2 { .. } { saw_webop2 = true }
+                    if hi is .LirOp { inst: .JsonBufNew { .. }, .. } { saw_json_buf = true }
+                }
+            }
+        }
+        let lm = lower_hir_to_lir(move hm)
+        assert(!lm.functions.is_empty())
+        for lf in lm.functions {
+            for lb in lf.blocks {
+                for li in lb.insts {
+                    if li is .AwaitCall { .. } { saw_await_call = true }
+                }
+            }
+        }
+    }
+    assert(saw_catch_target)
+    assert(saw_await_call)
+    assert(saw_webop2)
+    assert(saw_json_buf)
+}
+
+test "hir_cutover: block-param parallel swap uses temp slots" {
+    let f = HirFunction {
+        name: "swap",
+        param_count: 0,
+        ret_ty: .F64,
+        blocks: [
+            HirBlock {
+                id: 0,
+                insts: [
+                    .ConstF64 { dst: 1, val: 10.0 },
+                    .ConstF64 { dst: 2, val: 20.0 },
+                    .ConstBool { dst: 3, val: true },
+                ],
+                term: .Br { target: 1, args: [1, 2] },
+            },
+            HirBlock {
+                id: 1,
+                params: [
+                    HirBlockParam { val: 4, ty: .F64 },
+                    HirBlockParam { val: 5, ty: .F64 },
+                ],
+                insts: [],
+                term: .CondBr { cond: 3, then_bb: 2, then_args: [5, 4], else_bb: 3, else_args: [] },
+            },
+            HirBlock {
+                id: 2,
+                params: [
+                    HirBlockParam { val: 6, ty: .F64 },
+                    HirBlockParam { val: 7, ty: .F64 },
+                ],
+                insts: [],
+                term: .Ret { val: .Some(6) },
+            },
+            HirBlock {
+                id: 3,
+                insts: [],
+                term: .Ret { val: .Some(4) },
+            },
+        ],
+        next_val: 8,
+    }
+    let hm = make_hir_mod(move f)
+    assert(verify_hir_module(hm).is_empty())
+    let lm = lower_hir_to_lir(move hm)
+    let lf = lm.functions[0]
+    let saw_temp_copy = false
+    for b in lf.blocks {
+        let stores: u64 = 0
+        let loads: u64 = 0
+        for inst in b.insts {
+            if inst is .StoreLocal { .. } { stores += 1 }
+            if inst is .LoadLocal { .. } { loads += 1 }
+        }
+        // 2-param edge writes 2 temp slots, then loads 2 temp slots and stores 2 param slots.
+        if stores >= 4 && loads >= 2 { saw_temp_copy = true }
+    }
+    assert(saw_temp_copy)
+}
+
+test "hir_cutover: catch_target sets in_try uniformly and LirOp dominance is checked" {
+    let f = HirFunction {
+        name: "try_ops",
+        param_count: 0,
+        ret_ty: .Undefined,
+        blocks: [
+            HirBlock {
+                id: 0,
+                insts: [
+                    .ConstStr { dst: 1, str_id: 0 },
+                    .ConstF64 { dst: 2, val: 2.0 },
+                    .StrOp { dst: 3, op: .Repeat, args: [1, 2], ty: .Str },
+                    .LirOp { inst: .BytesNew { dst: 4, len: 2, in_try: false }, ty: .WebObj { kind: .Uint8Array } },
+                    .LirOp { inst: .CryptoGetRandomValues { dst: 5, arr: 4, in_try: false, is_i32: false }, ty: .WebObj { kind: .Uint8Array } },
+                    .LirOp { inst: .TaNew { dst: 6, kind: 0u8, len: 2, in_try: false }, ty: .WebObj { kind: .Int32Array } },
+                ],
+                term: .Br { target: 1, args: [] },
+                catch_target: .Some(2),
+            },
+            HirBlock {
+                id: 1,
+                insts: [
+                    .StrOp { dst: 7, op: .Repeat, args: [1, 2], ty: .Str },
+                    .LirOp { inst: .BytesNew { dst: 8, len: 2, in_try: true }, ty: .WebObj { kind: .Uint8Array } },
+                    .LirOp { inst: .CryptoGetRandomValues { dst: 9, arr: 8, in_try: true, is_i32: false }, ty: .WebObj { kind: .Uint8Array } },
+                    .LirOp { inst: .TaNew { dst: 10, kind: 0u8, len: 2, in_try: true }, ty: .WebObj { kind: .Int32Array } },
+                ],
+                term: .Ret { val: .None },
+            },
+            HirBlock {
+                id: 2,
+                insts: [.CatchErr { dst: 11, ty: .Str }],
+                term: .Ret { val: .None },
+            },
+        ],
+        next_val: 12,
+    }
+    let hm = make_hir_mod(move f)
+    assert(verify_hir_module(hm).is_empty())
+    let lm = lower_hir_to_lir(move hm)
+    let lf = lm.functions[0]
+    let b0 = lf.blocks[0]
+    for inst in b0.insts {
+        match inst {
+            .StrRepeat { in_try, .. }
+            | .BytesNew { in_try, .. }
+            | .CryptoGetRandomValues { in_try, .. }
+            | .TaNew { in_try, .. } => assert(in_try),
+            _ => {},
+        }
+    }
+    let b1 = lf.blocks[1]
+    for inst in b1.insts {
+        match inst {
+            .StrRepeat { in_try, .. }
+            | .BytesNew { in_try, .. }
+            | .CryptoGetRandomValues { in_try, .. }
+            | .TaNew { in_try, .. } => assert(!in_try),
+            _ => {},
+        }
+    }
+
+    // Bad LirOp use-before-def must be rejected by verify_hir_module.
+    let f_bad = HirFunction {
+        name: "bad_lir",
+        param_count: 0,
+        ret_ty: .Undefined,
+        blocks: [
+            HirBlock {
+                id: 0,
+                insts: [.LirOp { inst: .BytesLen { dst: 1, arr: 99 }, ty: .F64 }],
+                term: .Ret { val: .None },
+            },
+        ],
+        next_val: 2,
+    }
+    assert(has_err_kind(verify_hir_module(make_hir_mod(move f_bad)), 7))
+}
