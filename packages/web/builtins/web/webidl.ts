@@ -34,6 +34,12 @@
   const _RangeError = RangeError;
   const _SyntaxError = SyntaxError;
   const _URIError = URIError;
+  const _EvalError = EvalError;
+  const _ReferenceError = ReferenceError;
+  const _AggregateError: any =
+    typeof AggregateError === "function" ? AggregateError : undefined;
+  const _isErrorNative: any =
+    typeof (Error as any).isError === "function" ? (Error as any).isError : undefined;
   const _String = String;
   const _Number = Number;
   const _Boolean = Boolean;
@@ -107,12 +113,81 @@
   const _taByteLength: any = _uncurry(_taByteLengthDesc && _taByteLengthDesc.get);
   const _taToStringTag: any = _uncurry(_taTagDesc && _taTagDesc.get);
 
+  const _objToString: any = _uncurry(Object.prototype.toString);
+  const _boolValueOf: any = _uncurry(Boolean.prototype.valueOf);
+  const _numValueOf: any = _uncurry(Number.prototype.valueOf);
+  const _strValueOf: any = _uncurry(String.prototype.valueOf);
+  const _bigIntValueOf: any =
+    typeof BigInt === "function" ? _uncurry(BigInt.prototype.valueOf) : undefined;
+  const _dateGetTime: any = _uncurry(Date.prototype.getTime);
+  const _reSourceDesc = _getOwnPropDesc(RegExp.prototype, "source");
+  const _reFlagsDesc = _getOwnPropDesc(RegExp.prototype, "flags");
+  const _reSource: any = _uncurry(_reSourceDesc && _reSourceDesc.get);
+  const _reFlags: any = _uncurry(_reFlagsDesc && _reFlagsDesc.get);
+  const _mapSizeDesc = _getOwnPropDesc(Map.prototype, "size");
+  const _mapSize: any = _uncurry(_mapSizeDesc && _mapSizeDesc.get);
+  const _mapForEach: any = _uncurry(Map.prototype.forEach);
+  const _mapClear: any = _uncurry(Map.prototype.clear);
+  const _setSizeDesc = _getOwnPropDesc(Set.prototype, "size");
+  const _setSize: any = _uncurry(_setSizeDesc && _setSizeDesc.get);
+  const _setForEach: any = _uncurry(Set.prototype.forEach);
+  const _setClear: any = _uncurry(Set.prototype.clear);
+  const _wmSizeCheck: any = _uncurry(WeakMap.prototype.has);
+  const _wsSizeCheck: any = _uncurry(WeakSet.prototype.has);
+
+  const _TypedArrayCtors: any = _objectCreate(null);
+  _TypedArrayCtors.Int8Array = Int8Array;
+  _TypedArrayCtors.Uint8Array = Uint8Array;
+  _TypedArrayCtors.Uint8ClampedArray = Uint8ClampedArray;
+  _TypedArrayCtors.Int16Array = Int16Array;
+  _TypedArrayCtors.Uint16Array = Uint16Array;
+  _TypedArrayCtors.Int32Array = Int32Array;
+  _TypedArrayCtors.Uint32Array = Uint32Array;
+  if (typeof (g as any).Float16Array === "function") {
+    _TypedArrayCtors.Float16Array = (g as any).Float16Array;
+  }
+  _TypedArrayCtors.Float32Array = Float32Array;
+  _TypedArrayCtors.Float64Array = Float64Array;
+  if (typeof BigInt64Array === "function") {
+    _TypedArrayCtors.BigInt64Array = BigInt64Array;
+  }
+  if (typeof BigUint64Array === "function") {
+    _TypedArrayCtors.BigUint64Array = BigUint64Array;
+  }
+
+  const _ErrorCtors: any = _objectCreate(null);
+  _ErrorCtors.EvalError = _EvalError;
+  _ErrorCtors.RangeError = _RangeError;
+  _ErrorCtors.ReferenceError = _ReferenceError;
+  _ErrorCtors.SyntaxError = _SyntaxError;
+  _ErrorCtors.TypeError = _TypeError;
+  _ErrorCtors.URIError = _URIError;
+  if (_AggregateError) {
+    _ErrorCtors.AggregateError = _AggregateError;
+  }
+  _ErrorCtors.Error = _Error;
+
   const _abByteLengthDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "byteLength");
   const _abByteLength: any = _uncurry(_abByteLengthDesc && _abByteLengthDesc.get);
   const _abDetachedDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "detached");
   const _abDetached: any =
     _abDetachedDesc && typeof _abDetachedDesc.get === "function"
       ? _uncurry(_abDetachedDesc.get)
+      : undefined;
+  const _abMaxByteLengthDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "maxByteLength");
+  const _abMaxByteLength: any =
+    _abMaxByteLengthDesc && typeof _abMaxByteLengthDesc.get === "function"
+      ? _uncurry(_abMaxByteLengthDesc.get)
+      : undefined;
+  const _abResizableDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "resizable");
+  const _abResizable: any =
+    _abResizableDesc && typeof _abResizableDesc.get === "function"
+      ? _uncurry(_abResizableDesc.get)
+      : undefined;
+  const _abTransferDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "transfer");
+  const _abTransfer: any =
+    _abTransferDesc && typeof _abTransferDesc.value === "function"
+      ? _uncurry(_abTransferDesc.value)
       : undefined;
 
   const _sabByteLengthDesc = _SharedArrayBuffer
@@ -121,6 +196,20 @@
   const _sabByteLength: any =
     _sabByteLengthDesc && typeof _sabByteLengthDesc.get === "function"
       ? _uncurry(_sabByteLengthDesc.get)
+      : undefined;
+  const _sabMaxByteLengthDesc = _SharedArrayBuffer
+    ? _getOwnPropDesc(_SharedArrayBuffer.prototype, "maxByteLength")
+    : undefined;
+  const _sabMaxByteLength: any =
+    _sabMaxByteLengthDesc && typeof _sabMaxByteLengthDesc.get === "function"
+      ? _uncurry(_sabMaxByteLengthDesc.get)
+      : undefined;
+  const _sabGrowableDesc = _SharedArrayBuffer
+    ? _getOwnPropDesc(_SharedArrayBuffer.prototype, "growable")
+    : undefined;
+  const _sabGrowable: any =
+    _sabGrowableDesc && typeof _sabGrowableDesc.get === "function"
+      ? _uncurry(_sabGrowableDesc.get)
       : undefined;
 
   const _dvBufferDesc = _getOwnPropDesc(_DataView.prototype, "buffer");
@@ -703,6 +792,64 @@
   });
 
   // Publish shared primordials & WebIDL helpers on private `ops._` (never globalThis).
+  function isError(v: any): boolean {
+    if (typeof v !== "object" || v === null) return false;
+    if (_isErrorNative) return !!_isErrorNative(v);
+    return _objToString(v) === "[object Error]" || v instanceof _Error;
+  }
+
+  function isDOMException(v: any): boolean {
+    return _wmGet(_domExState, v) !== undefined;
+  }
+
+  function cloneDOMException(v: any): any {
+    const st = _wmGet(_domExState, v);
+    const out = new DOMException(st.message, st.name);
+    const stackD = _getOwnPropDesc(v, "stack");
+    if (stackD && typeof stackD.value === "string") {
+      _defineProperty(out, "stack", {
+        value: stackD.value,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+
+  function isQuotaExceededError(v: any): boolean {
+    return _wmGet(_quotaErrState, v) !== undefined;
+  }
+
+  function cloneQuotaExceededError(v: any): any {
+    const st = _wmGet(_domExState, v);
+    const qst = _wmGet(_quotaErrState, v);
+    const opts: any = _objectCreate(null);
+    if (qst.quota !== null) opts.quota = qst.quota;
+    if (qst.requested !== null) opts.requested = qst.requested;
+    const out = new QuotaExceededError(st.message, opts);
+    const stackD = _getOwnPropDesc(v, "stack");
+    if (stackD && typeof stackD.value === "string") {
+      _defineProperty(out, "stack", {
+        value: stackD.value,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+
+  const _nonSerializableChecks: any[] = [];
+  function registerNonSerializable(checkFn: any): void {
+    _arrPush(_nonSerializableChecks, checkFn);
+  }
+
+  const _cloneHandlers: any[] = [];
+  function registerCloneHandler(handler: any): void {
+    _arrPush(_cloneHandlers, handler);
+  }
+
   const W: any = _objectCreate(null);
   W.g = g;
   W.defineProperty = _defineProperty;
@@ -733,7 +880,38 @@
   W.RangeError = _RangeError;
   W.SyntaxError = _SyntaxError;
   W.URIError = _URIError;
+  W.EvalError = _EvalError;
+  W.ReferenceError = _ReferenceError;
+  W.AggregateError = _AggregateError;
+  W.ErrorCtors = _ErrorCtors;
+  W.TypedArrayCtors = _TypedArrayCtors;
   W.DOMException = DOMException;
+  W.QuotaExceededError = QuotaExceededError;
+  W.isError = isError;
+  W.isDOMException = isDOMException;
+  W.cloneDOMException = cloneDOMException;
+  W.isQuotaExceededError = isQuotaExceededError;
+  W.cloneQuotaExceededError = cloneQuotaExceededError;
+  W.nonSerializableChecks = _nonSerializableChecks;
+  W.registerNonSerializable = registerNonSerializable;
+  W.cloneHandlers = _cloneHandlers;
+  W.registerCloneHandler = registerCloneHandler;
+  W.objToString = _objToString;
+  W.boolValueOf = _boolValueOf;
+  W.numValueOf = _numValueOf;
+  W.strValueOf = _strValueOf;
+  W.bigIntValueOf = _bigIntValueOf;
+  W.dateGetTime = _dateGetTime;
+  W.reSource = _reSource;
+  W.reFlags = _reFlags;
+  W.mapSize = _mapSize;
+  W.mapForEach = _mapForEach;
+  W.mapClear = _mapClear;
+  W.setSize = _setSize;
+  W.setForEach = _setForEach;
+  W.setClear = _setClear;
+  W.wmSizeCheck = _wmSizeCheck;
+  W.wsSizeCheck = _wsSizeCheck;
   W.String = _String;
   W.Number = _Number;
   W.Boolean = _Boolean;
@@ -798,6 +976,13 @@
   W.taByteLength = _taByteLength;
   W.taToStringTag = _taToStringTag;
   W.abByteLength = _abByteLength;
+  W.abMaxByteLength = _abMaxByteLength;
+  W.abResizable = _abResizable;
+  W.abTransfer = _abTransfer;
+  W.isDetachedArrayBuffer = isDetachedArrayBuffer;
+  W.sabByteLength = _sabByteLength;
+  W.sabMaxByteLength = _sabMaxByteLength;
+  W.sabGrowable = _sabGrowable;
   W.dvBuffer = _dvBuffer;
   W.dvByteOffset = _dvByteOffset;
   W.dvByteLength = _dvByteLength;

@@ -747,4 +747,8 @@
     },
     0
   );
+
+  W.registerNonSerializable(function (v: any): boolean {
+    return _wmGet(_urlState, v) !== undefined || _wmGet(_uspState, v) !== undefined;
+  });
 });

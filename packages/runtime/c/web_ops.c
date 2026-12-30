@@ -34,7 +34,7 @@ static JSValue ops_extract_bytes(
         size_t boff = 0u, blen = 0u, bpe = 0u;
         JSValue backing = JS_GetTypedArrayBuffer(ctx, val, &boff, &blen, &bpe);
         if (JS_IsException(backing)) return JS_EXCEPTION;
-        if (writable && JS_IsImmutableArrayBuffer(backing)) {
+        if (writable && JS_IsImmutableArrayBuffer(backing) > 0) {
             JS_FreeValue(ctx, backing);
             return JS_ThrowTypeError(ctx, "immutable ArrayBuffer");
         }
@@ -53,7 +53,7 @@ static JSValue ops_extract_bytes(
         return JS_UNDEFINED;
     }
     if (JS_IsArrayBuffer(val)) {
-        if (writable && JS_IsImmutableArrayBuffer(val)) {
+        if (writable && JS_IsImmutableArrayBuffer(val) > 0) {
             return JS_ThrowTypeError(ctx, "immutable ArrayBuffer");
         }
         size_t raw_len = 0u;

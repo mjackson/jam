@@ -188,6 +188,9 @@
   }
 
   // ---- Response (null-proto headers; preserves binary & __jamStreamPull bodies) ----
+  const _responseInstances = new ops._.WeakSet();
+  const _wsAdd = ops._.wsAdd;
+  const _wsHas = ops._.wsHas;
   class Response {
     status: number;
     statusText: string;
@@ -196,6 +199,7 @@
     headers: Record<string, string>;
     body: any;
     constructor(body: any = null, init: any = undefined) {
+      _wsAdd(_responseInstances, this);
       const status =
         init && typeof init === "object" && init.status !== undefined ? _Number(init.status) : 200;
       this.status = status;
@@ -279,6 +283,9 @@
     }
   }
   defineGlobal("Response", Response);
+  ops._.registerNonSerializable(function (v: any): boolean {
+    return _wsHas(_responseInstances, v);
+  });
 
   // ---- crypto (randomUUID + getRandomValues) ----
   const cryptoObj = {
