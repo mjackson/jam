@@ -51,11 +51,10 @@ sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev mak
    blood pkg fetch
    ```
 
-4. Fetch the pinned Web Platform Tests (WPT) and upstream Node.js compatibility fixtures (also fetched automatically by `make test`, `make wpt`, and `make node-compat`):
+4. Fetch the pinned Web Platform Tests (WPT) fixtures (also fetched automatically by `make test` and `make wpt`):
 
    ```sh
    make wpt-fixtures
-   make node-tests-fixtures
    ```
 
 ## Building
@@ -65,7 +64,7 @@ make build        # runs check-c, then builds ./jam
 make gen-builtins # compiles packages/web/builtins/ JS/TS modules into packages/web/src/web_builtins_gen.blood
 make check-builtins # verifies generated built-in bytecode matches source and resolve.blood exports
 make package      # builds a clean relocatable release archive + .sha256 in .cache/dist/ and runs a relocated smoke test
-make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-node-compat, .cache/jam-gen-builtins, .cache/jam-bench, and .cache/jam-ts-conformance
+make clean        # removes ./jam, .cache/jam-wpt, .cache/jam-gen-builtins, .cache/jam-bench, .cache/jam-bundle-test, .cache/jam-ts-conformance, and .cache/jam-aot-conformance
 ```
 
 ## Repository Layout
@@ -80,7 +79,7 @@ The Blood workspace (`workspace.blood`) contains twelve members:
 | `packages/runtime` | `jam_runtime` | Host HTTP/1.1 proxy, IPC multiplexer, worker event loop, unified build pipeline, native Web API bindings, allowlisted C shims (`packages/runtime/c/`), and vendored QuickJS-NG (`packages/runtime/vendor/quickjs-ng/`). |
 | `packages/cli` | `jam` | Public CLI entrypoint (`packages/cli/src/main.blood`). |
 | `tools/wpt` | `jam_wpt` | Internal WPT runner (builds to `.cache/jam-wpt`, configured via `tools/wpt/manifest.json`). |
-| `tools/node_compat` | `jam_node_compat` | Internal upstream Node.js compatibility runner (builds to `.cache/jam-node-compat`, pinned in `tools/node_compat/pin.json`, configured via `tools/node_compat/manifest.json`). |
+| `tools/aot_conformance` | `jam_aot_conformance` | Internal AOT differential conformance runner (builds to `.cache/jam-aot-conformance`, configured via `tools/aot_conformance/manifest.json` and `ratchet.json`). |
 | `tools/gen_builtins` | `jam_gen_builtins` | Internal build-time JS/TS built-in bytecode generator (builds to `.cache/jam-gen-builtins`, reads `packages/web/builtins/manifest.json`, outputs `packages/web/src/web_builtins_gen.blood`). |
 | `tools/bench` | `jam_bench` | Internal cold-start, worker density, and IPC throughput benchmark runner (builds to `.cache/jam-bench`). |
 | `tools/bundle_test` | `jam_bundle_test` | Internal ESM/CJS/JSON bundler test helper (builds to `.cache/jam-bundle-test`). |
@@ -101,7 +100,8 @@ make changes-validate   # validate pending release notes in .changes/ and 7-file
 make changes-preview    # preview the next version and CHANGELOG.md section
 ```
 
-- `scripts/check_c.py` enforces the exact allowlist of first-party files in `packages/runtime/c/`, enforces C LOC ratchets (`MAX_FIRST_PARTY_C_LOC` and `MAX_BUILTIN_QJS_C_LOC`), rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
+- `scripts/check_c.py` enforces the exact allowlist of first-party files in `packages/runtime/c/`, enforces total and per-file C LOC ratchets (`MAX_FIRST_PARTY_C_LOC` and `PER_FILE_MAX_LOC`), enforces structural bans (no `JS_Eval` outside `qjs_adapter.c`, no custom QuickJS class definitions/opaque pointers in first-party C/H, no raw libc `malloc`/`calloc`/`realloc` in `web_ops.{c,h}`), rejects forbidden unsafe libc calls (source grep and compiled object `nm -u` audit), forbids diagnostic/analyzer suppression pragmas, compiles with `-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, and runs `clang --analyze` with zero findings.
+- `scripts/check_ratchets.py` verifies `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live runner output and checks monotonic ratchets against `--base`.
 - `make test` includes deterministic host fast-path regression assertions (zero `ev_ctl`, zero spawns, zero `tx_spill`, SHM fast-path & fallback recovery, date header caching) and Pure-AOT `.jam` artifact size budgets for `bench/hello.ts` and `bench/compute.ts`.
 - `make check-size` runs `scripts/check_binary_size.py` locally; CI invokes `python3 scripts/check_binary_size.py --summary "$GITHUB_STEP_SUMMARY"` after `make package` on `linux-x64`, `linux-arm64`, and `darwin-arm64` to reject unintended binary or archive bloat against `scripts/binary_size_budgets.json`.
 - `make test-san` is required before merging any change touching `packages/runtime/c/`, FFI, or LLVM codegen.
@@ -120,16 +120,9 @@ make wpt-report                    # print a Markdown coverage summary
 
 ### Upstream Node.js Compatibility
 
-`make node-tests-fixtures` fetches a minimal sparse checkout of upstream `nodejs/node` tests at the Active LTS release pinned in `tools/node_compat/pin.json` into `.cache/node-tests`.
+## Monotonic Ratchets
 
-`make node-compat` enforces a strict monotone compatibility ratchet using per-suite `max_xfail` and `max_skip` budgets in `tools/node_compat/manifest.json` (failing if actual counts exceed or sit below the declared budget). All six supported suites (`assert`, `buffer`, `events`, `process`, `timers`, `util`) currently hold `max_xfail: 0`.
-
-```sh
-make node-compat                                  # run suites in tools/node_compat/manifest.json + drift & ratchet check
-make node-compat NODE_COMPAT_ARGS="--suite buffer" # run one suite
-make node-compat-report                           # print a Markdown coverage summary
-make node-compat-update                           # check for a newer Active LTS release and print a diff report
-```
+Run `make check-ratchets` locally to verify `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live runner outputs. In CI, `python3 scripts/check_ratchets.py --monotonic-only --base <sha>` verifies that C ceilings only decrease and WPT/AOT floors and manifest entries never regress.
 
 ### AOT Differential Conformance
 

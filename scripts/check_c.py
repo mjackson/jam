@@ -30,25 +30,16 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 
-# Policy: New `node_*_qjs.c` and `web_*_qjs.c` built-in implementation files are frozen.
-# Implement new JS-facing Web and Node built-ins in TypeScript/JavaScript under
-# `packages/web/builtins/` (precompiled via `make gen-builtins`), delegating untrusted
-# byte parsing and hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
+# Policy: Keep first-party C minimal (OS/sandbox glue, C-library adapters, QuickJS
+# driver, AOT arena/vtable, and the flat Web op-bridge). Implement JS-facing built-ins
+# in TypeScript under `packages/web/builtins/`, delegating untrusted byte parsing and
+# hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
 # See AGENTS.md §1.
 ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/aot_abi.c",
     "packages/runtime/c/aot_abi.h",
     "packages/runtime/c/crypto_shim.c",
     "packages/runtime/c/crypto_shim.h",
-    "packages/runtime/c/node_assert_qjs.c",
-    "packages/runtime/c/node_buffer_qjs.c",
-    "packages/runtime/c/node_events_qjs.c",
-    "packages/runtime/c/node_process_qjs.c",
-    "packages/runtime/c/node_qjs.c",
-    "packages/runtime/c/node_qjs_internal.h",
-    "packages/runtime/c/node_test_qjs.c",
-    "packages/runtime/c/node_timers_qjs.c",
-    "packages/runtime/c/node_util_qjs.c",
     "packages/runtime/c/os_shim.c",
     "packages/runtime/c/os_shim.h",
     "packages/runtime/c/qjs_adapter.c",
@@ -57,30 +48,39 @@ ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/sandbox_linux.c",
     "packages/runtime/c/sandbox_macos.c",
     "packages/runtime/c/seccomp_bpf.c",
-    "packages/runtime/c/web_abort_qjs.c",
-    "packages/runtime/c/web_buffer_qjs.c",
-    "packages/runtime/c/web_clone_qjs.c",
-    "packages/runtime/c/web_console_qjs.c",
-    "packages/runtime/c/web_crypto_qjs.c",
-    "packages/runtime/c/web_crypto_qjs.h",
-    "packages/runtime/c/web_encoding_qjs.c",
-    "packages/runtime/c/web_events_qjs.c",
-    "packages/runtime/c/web_qjs.c",
-    "packages/runtime/c/web_qjs.h",
-    "packages/runtime/c/web_qjs_internal.h",
-    "packages/runtime/c/web_streams_qjs.c",
-    "packages/runtime/c/web_timers_qjs.c",
-    "packages/runtime/c/web_url_qjs.c",
+    "packages/runtime/c/web_ops.c",
+    "packages/runtime/c/web_ops.h",
     "packages/runtime/c/zygote.c",
     "packages/runtime/c/zygote.h",
 )
 ALLOWED_SET: frozenset[str] = frozenset(ALLOWED_FILES)
 
-# C LOC ratchets: these ceilings may only stay flat or decrease as legacy C built-ins
-# migrate to `packages/web/builtins/` + Blood `@c_fn` primitives.
-MAX_FIRST_PARTY_C_LOC: int = 40480
-MAX_BUILTIN_QJS_C_LOC: int = 29293
-BUILTIN_QJS_C_RE = re.compile(r"^packages/runtime/c/(node|web)_.*qjs(_internal)?\.(c|h)$")
+# C LOC ratchets: these ceilings may only stay flat or decrease.
+# Checked monotonically against the base branch by `scripts/check_ratchets.py --base`.
+MAX_FIRST_PARTY_C_LOC: int = 12000
+PER_FILE_MAX_LOC: dict[str, int] = {
+    "packages/runtime/c/aot_abi.c": 1300,
+    "packages/runtime/c/aot_abi.h": 400,
+    "packages/runtime/c/crypto_shim.c": 1550,
+    "packages/runtime/c/crypto_shim.h": 250,
+    "packages/runtime/c/os_shim.c": 1550,
+    "packages/runtime/c/os_shim.h": 200,
+    "packages/runtime/c/qjs_adapter.c": 2850,
+    "packages/runtime/c/qjs_adapter.h": 200,
+    "packages/runtime/c/sandbox.h": 150,
+    "packages/runtime/c/sandbox_linux.c": 360,
+    "packages/runtime/c/sandbox_macos.c": 210,
+    "packages/runtime/c/seccomp_bpf.c": 360,
+    "packages/runtime/c/web_ops.c": 1000,
+    "packages/runtime/c/web_ops.h": 250,
+    "packages/runtime/c/zygote.c": 1850,
+    "packages/runtime/c/zygote.h": 180,
+}
+JS_CLASS_FORBIDDEN_RE = re.compile(
+    r"\b(JSClassDef|JS_NewClass|JS_NewClassID|JS_SetOpaque)\b"
+)
+RAW_MALLOC_FORBIDDEN_RE = re.compile(r"\b(malloc|calloc|realloc)\b")
+JS_EVAL_RE = re.compile(r"\bJS_Eval\s*\(")
 
 C_EXTENSIONS: frozenset[str] = frozenset(
     {".c", ".h", ".cc", ".cpp", ".cxx", ".S", ".s", ".inc", ".inl"}
@@ -397,7 +397,18 @@ def main() -> int:
             )
         return 1
 
-    # 1c. Cross-check packages/runtime/package.blood `c_sources`.
+    # 1c. Ensure every allowlisted file has a per-file LOC ceiling (and no stale keys).
+    if set(PER_FILE_MAX_LOC.keys()) != ALLOWED_SET:
+        missing = sorted(ALLOWED_SET - set(PER_FILE_MAX_LOC.keys()))
+        extra = sorted(set(PER_FILE_MAX_LOC.keys()) - ALLOWED_SET)
+        print(
+            f"FAIL: PER_FILE_MAX_LOC mismatch against ALLOWED_FILES "
+            f"(missing={missing}, extra={extra})",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 1d. Cross-check packages/runtime/package.blood `c_sources`.
     bad_c_sources = check_package_blood_c_sources(
         repo_root / "packages" / "runtime" / "package.blood"
     )
@@ -410,30 +421,61 @@ def main() -> int:
             )
         return 1
 
-    # 2. Enforce first-party C & built-in QJS C LOC ratchets.
+    # 2. Enforce total & per-file first-party C LOC ratchets.
     total_loc = count_loc(repo_root, actual_files)
-    builtin_files = [rel for rel in actual_files if BUILTIN_QJS_C_RE.match(rel)]
-    builtin_loc = count_loc(repo_root, builtin_files)
     print(
         f"check-c: first-party runtime C LOC = {total_loc} / {MAX_FIRST_PARTY_C_LOC} max "
-        f"(built-in QJS C LOC = {builtin_loc} / {MAX_BUILTIN_QJS_C_LOC} max, {len(builtin_files)} files)"
+        f"({len(actual_files)} files)"
     )
     if total_loc > MAX_FIRST_PARTY_C_LOC:
         print(
             f"FAIL: first-party runtime C LOC ({total_loc}) exceeds ratchet ceiling "
-            f"({MAX_FIRST_PARTY_C_LOC}). Put new JS-facing built-ins in packages/web/builtins/ "
-            "and hot/untrusted byte logic in Blood (see AGENTS.md §1).",
+            f"({MAX_FIRST_PARTY_C_LOC}). Put Web APIs in packages/web/builtins/web/*.ts "
+            "and untrusted/hot byte logic in Blood (see AGENTS.md §1).",
             file=sys.stderr,
         )
         return 1
-    if builtin_loc > MAX_BUILTIN_QJS_C_LOC:
-        print(
-            f"FAIL: built-in QJS C LOC ({builtin_loc}) exceeds ratchet ceiling "
-            f"({MAX_BUILTIN_QJS_C_LOC}). Put new JS-facing built-ins in packages/web/builtins/ "
-            "and hot/untrusted byte logic in Blood (see AGENTS.md §1).",
-            file=sys.stderr,
-        )
-        return 1
+    for rel in actual_files:
+        file_loc = count_loc(repo_root, [rel])
+        cap = PER_FILE_MAX_LOC.get(rel)
+        if cap is not None and file_loc > cap:
+            print(
+                f"FAIL: '{rel}' LOC ({file_loc}) exceeds per-file ceiling ({cap}).",
+                file=sys.stderr,
+            )
+            return 1
+
+    # 2b. Structural boundary bans (comment-stripped across both .c and .h files):
+    # - JS_Eval is forbidden outside qjs_adapter.c
+    # - JSClassDef / JS_NewClass / JS_NewClassID / JS_SetOpaque forbidden in all first-party C/H
+    # - raw libc malloc/calloc/realloc forbidden in web_ops.{c,h}
+    for rel in actual_files:
+        raw_text = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
+        code_text = _strip_comments_outside_strings(raw_text)
+        for lineno, line in enumerate(code_text.splitlines(), start=1):
+            if rel != "packages/runtime/c/qjs_adapter.c" and JS_EVAL_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: JS_Eval() is forbidden outside packages/runtime/c/qjs_adapter.c",
+                    file=sys.stderr,
+                )
+                return 1
+            if JS_CLASS_FORBIDDEN_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: custom QuickJS class definitions/opaque pointers are forbidden in first-party C/H "
+                    "(classes live in packages/web/builtins/)",
+                    file=sys.stderr,
+                )
+                return 1
+            if rel in ("packages/runtime/c/web_ops.c", "packages/runtime/c/web_ops.h") and RAW_MALLOC_FORBIDDEN_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: raw libc malloc/calloc/realloc is forbidden in web_ops.{c,h} "
+                    "(use stack buffers or js_malloc/js_free)",
+                    file=sys.stderr,
+                )
+                return 1
 
     # 3. Forbid unsafe libc functions & analyzer/diagnostic-suppression pragmas.
     api_matches, pragma_matches = scan_forbidden_patterns(repo_root, actual_files)

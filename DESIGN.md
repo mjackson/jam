@@ -84,7 +84,7 @@ flowchart TD
 - **`packages/web` (`jam_web`)** — Pure-Blood WHATWG/WinterCG Web standard APIs (`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, WebCrypto `crypto`/`SubtleCrypto`/`CryptoKey`, `WebHandleTable`, and Node `Buffer`), exporting typed `@c_fn` C-ABI entrypoints shared by QuickJS-NG and pure-AOT LLVM workers, plus precompiled JS/TS built-in modules (`packages/web/builtins/` → `packages/web/src/web_builtins_gen.blood`).
 - **`packages/compiler` (`jam_compiler`)** — The bundler, SSA IR compiler, LLVM IR generator, pure-Blood `JAM1` linker, and static artifact verifier (with typed SSA analysis planned in Milestone 7).
 - **`packages/runtime` (`jam_runtime`)** — High-performance runtime and sandbox: event loop, pre-warmed worker launcher process (copy-on-write fork server), Linux namespace/capabilities/seccomp/macOS-fallback sandboxing, streaming backpressured host-worker IPC multiplexer, and HTTP/1.1 non-blocking host proxy.
-- **`tools/wpt` (`jam_wpt`), `tools/node_compat` (`jam_node_compat`), `tools/gen_builtins` (`jam_gen_builtins`), `tools/bench` (`jam_bench`), `tools/ts_conformance` (`jam_ts_conformance`) & `tools/aot_conformance` (`jam_aot_conformance`)** — Internal test, build-time generator, benchmark, and conformance drivers.
+- **`tools/wpt` (`jam_wpt`), `tools/gen_builtins` (`jam_gen_builtins`), `tools/bench` (`jam_bench`), `tools/ts_conformance` (`jam_ts_conformance`) & `tools/aot_conformance` (`jam_aot_conformance`)** — Internal test, build-time generator, benchmark, and conformance drivers.
 
 ### Directory Layout (`~/Projects/jam`)
 ```text
@@ -108,7 +108,7 @@ jam/
 │   │       └── emit/             # Checker-free TS/JSX ESNext transpiler & Source Map v3 encode
 │   ├── web/                      # Standalone native Web Standards & precompiled built-ins (`jam_web`)
 │   │   ├── builtins/             # JS/TS built-in sources (`node/path.ts`, `manifest.json`)
-│   │   └── src/                  # web_url.blood, web_encoding.blood, web_buffer.blood, web_crypto.blood, web_handles.blood, web_cabi.blood, web_builtins_gen.blood
+│   │   └── src/                  # web_url.blood, web_encoding.blood, web_crypto.blood, web_clone.blood, web_console.blood, web_stream_buf.blood, web_handles.blood, web_aot_ops.blood, web_cabi.blood, web_builtins_gen.blood
 │   ├── compiler/                 # Pure-Blood compiler (`jam_compiler`, zero FFI/QuickJS)
 │   │   └── src/
 │   │       ├── bundler/          # Disk/VFS module resolution, CJS/ESM/JSON linking, AST defines/DCE
@@ -130,8 +130,7 @@ jam/
 │   │   │   ├── crypto_shim.h/.c  # OpenSSL 3 `libcrypto` WebCrypto adapter
 │   │   │   ├── os_shim.h / .c    # Stateless POSIX socket/poll/rlimit/SCM_RIGHTS syscall wrappers
 │   │   │   ├── qjs_adapter.h/.c  # Thin, swappable adapter over QuickJS-NG
-│   │   │   ├── web_crypto_qjs.h/.c # Thin declarative QuickJS-NG WebCrypto bindings
-│   │   │   ├── web_qjs.h / .c    # Thin declarative QuickJS-NG C bindings calling Blood `@c_fn` entrypoints
+│   │   │   ├── web_ops.h / .c    # Minimal flat op-bridge wiring private `ops` to precompiled Web globals
 │   │   │   ├── zygote.h / .c     # Minimal fork/reexec & worker slot C-ABI runtime primitives
 │   │   │   ├── sandbox.h         # Sandbox C-ABI declarations
 │   │   │   ├── sandbox_linux.c   # Linux namespaces, capabilities, cgroups v2, sealed memfd
@@ -142,7 +141,7 @@ jam/
 │   └── cli/                      # Public `jam` CLI binary (`jam.main`)
 ├── tools/
 │   ├── wpt/                      # Internal WPT test runner package (`jam_wpt` -> `.cache/jam-wpt`, tools/wpt/manifest.json)
-│   ├── node_compat/              # Internal upstream Node.js compatibility runner (`jam_node_compat` -> `.cache/jam-node-compat`)
+│   ├── gen_builtins/             # Precompiled TS -> QuickJS bytecode generator (`jam_gen_builtins` -> `.cache/jam-gen-builtins`)
 │   ├── gen_builtins/             # Build-time JS/TS built-in bytecode generator (`jam_gen_builtins` -> `.cache/jam-gen-builtins`)
 │   ├── bench/                    # Internal benchmark runner package (`jam_bench` -> `.cache/jam-bench`)
 │   └── ts_conformance/           # Internal TS 7.1.2 conformance driver (`jam_ts_conformance`, tools/ts_conformance/harness/)
@@ -277,7 +276,7 @@ Earlier Web and Node built-ins grew to ~29k LOC of manual C (`node_*_qjs.c`, `we
 
 1. **Blood (`packages/web/src/`)** — For untrusted byte parsing, hot byte/buffer loops, crypto, encoding/decoding, URL/HTTP codecs, and protocol state machines, exposed via narrow `@c_fn` C-ABI entrypoints. Because QuickJS-NG is an interpreter with no JIT, tight byte loops belong in native Blood LLVM code.
 2. **Precompiled JS/TS bytecode (`packages/web/builtins/` → `packages/web/src/web_builtins_gen.blood`)** — The default for JS-facing Web and Node built-in APIs (`node:path` and all new `node:*` built-ins). Sources are transpiled by `jam_ts.transpile` and compiled to stripped QuickJS-NG ES module bytecode at build time by `tools/gen_builtins` (`make gen-builtins` / `make check-builtins`) so there is zero runtime parsing, zero manual ref-counting or GC-marking bugs, and 3–5× less code than equivalent C bindings.
-3. **Minimal C glue (`packages/runtime/c/`)** — Strictly restricted to OS/sandbox/AOT shims, C-library adapters (QuickJS-NG, OpenSSL), and tiny QuickJS-only hooks JS cannot express directly (e.g., `JS_IsProxy`, timer/microtask plumbing, and loading precompiled built-in bytecode via `JS_ReadObject`). New `node_*_qjs.c` / `web_*_qjs.c` built-in files are frozen, and `scripts/check_c.py` enforces strict ratchets (`MAX_FIRST_PARTY_C_LOC` and `MAX_BUILTIN_QJS_C_LOC`) that may only decrease as legacy C built-ins migrate.
+3. **Minimal C glue (`packages/runtime/c/`)** — Strictly restricted to OS/sandbox/AOT shims, C-library adapters (QuickJS-NG, OpenSSL), and the minimal flat op-bridge (`web_ops.c`). `scripts/check_c.py` enforces the explicit allowlist, total and per-file LOC ratchets (`MAX_FIRST_PARTY_C_LOC` and `PER_FILE_MAX_LOC`), and structural bans across `.c` and `.h` files.
 
 ---
 
