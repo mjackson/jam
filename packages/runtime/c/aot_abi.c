@@ -706,13 +706,6 @@ static int32_t host_cancel_op(JamRequestCtx *ctx, uint32_t op_id) {
     return jam_sched_outbox_push(ctx->sched_outbox, &ev) == 0 ? 0 : -1;
 }
 
-static uint8_t *abi_copy_to_arena(JamArena *arena, const uint8_t *src, size_t len) {
-    if (!arena || len == 0u || !src) return NULL;
-    uint8_t *dst = (uint8_t *)jam_arena_alloc(arena, len, 1u);
-    if (dst) memcpy(dst, src, len);
-    return dst;
-}
-
 extern int32_t jam_web_aot_op(
     uint32_t op, double arg_num,
     const uint8_t *a_ptr, size_t a_len,
@@ -735,49 +728,46 @@ static int32_t run_blood_web_op(
     const uint64_t kMax = 16u * 1024u * 1024u;
     if (out_ptr) *out_ptr = (const uint8_t *)"";
     if (out_len) *out_len = 0u;
-    if (!arena || (err_ctx && (err_ctx->has_exception || err_ctx->is_timeout))) return -1;
-    uint64_t al = a_ptr ? a_len : 0u;
-    uint64_t bl = b_ptr ? b_len : 0u;
-    uint64_t cl = c_ptr ? c_len : 0u;
+    if (!arena || !arena->current || (err_ctx && (err_ctx->has_exception || err_ctx->is_timeout))) return -1;
+    uint64_t al = a_ptr ? a_len : 0u, bl = b_ptr ? b_len : 0u, cl = c_ptr ? c_len : 0u;
     if (al > kMax || bl > kMax || cl > kMax) {
         if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
         return -1;
     }
-    const uint8_t *ap = a_ptr ? a_ptr : kEmpty;
-    const uint8_t *bp = b_ptr ? b_ptr : kEmpty;
-    const uint8_t *cp = c_ptr ? c_ptr : kEmpty;
-    uint8_t stack_buf[1024];
-    uint8_t *buf = stack_buf;
-    size_t cap = sizeof(stack_buf);
+    const uint8_t *ap = a_ptr ? a_ptr : kEmpty, *bp = b_ptr ? b_ptr : kEmpty, *cp = c_ptr ? c_ptr : kEmpty;
+    uint8_t empty_out[1] = {0};
+    JamArenaChunk *cur = arena->current;
+    size_t cap = cur->used < cur->capacity ? (cur->capacity - cur->used) : 0u;
+    uint8_t *buf = cap > 0u ? (cur->data + cur->used) : empty_out;
+    int committed = 0;
     uint64_t out_n = 0u;
     int32_t rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
     if (rc == -2 && out_n > cap && out_n <= kMax) {
-        buf = (uint8_t *)malloc((size_t)out_n);
+        buf = (uint8_t *)jam_arena_alloc(arena, (size_t)out_n, 1u);
         if (!buf) {
             if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
             return -1;
         }
+        committed = 1;
         cap = (size_t)out_n;
         out_n = 0u;
         rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
     }
     if (rc >= 0 && out_n > cap) {
         if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
-        rc = -1;
-    } else if (rc >= 0 && out_n > 0u && out_ptr && out_len) {
-        uint8_t *copy = abi_copy_to_arena(arena, buf, (size_t)out_n);
-        if (!copy) {
-            if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
-            rc = -1;
-        } else {
-            *out_ptr = copy;
-            *out_len = out_n;
+        return -1;
+    }
+    if (rc >= 0 && out_n > 0u && out_ptr && out_len) {
+        if (!committed && cur) {
+            cur->used += (size_t)out_n;
+            arena->total_used += (size_t)out_n;
         }
+        *out_ptr = buf;
+        *out_len = out_n;
     } else if (rc < 0 && err_ctx) {
         if (rc != -2 && out_n > 0u && out_n <= cap) host_throw_error(err_ctx, buf, out_n);
         else host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
     }
-    if (buf != stack_buf) free(buf);
     return rc;
 }
 
@@ -1116,6 +1106,8 @@ _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr o
 _Static_assert(offsetof(JamRequestCtx, pending_frame) == 104u, "JamRequestCtx.pending_frame offset drift");
 _Static_assert(offsetof(JamRequestCtx, pending_lo) == 120u, "JamRequestCtx.pending_lo offset drift");
 _Static_assert(offsetof(JamRequestCtx, pending_tag) == 136u, "JamRequestCtx.pending_tag offset drift");
+_Static_assert(offsetof(JamRequestCtx, shadow_depth) == 164u, "JamRequestCtx.shadow_depth offset drift");
+_Static_assert(offsetof(JamRequestCtx, shadow_stack) == 168u, "JamRequestCtx.shadow_stack offset drift");
 _Static_assert(offsetof(JamRequestCtx, interrupt_flag) == 448u, "JamRequestCtx.interrupt_flag offset drift");
 _Static_assert(offsetof(JamRequestCtx, sched_outbox) == 472u, "JamRequestCtx.sched_outbox offset drift");
 _Static_assert(sizeof(JamRequestCtx) == 480u, "JamRequestCtx size drift");
