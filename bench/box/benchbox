@@ -31,6 +31,7 @@ USAGE = (
     "benchbox list | create | status | sync [ref] | build <name> | prepare | "
     "bench <result> <build> [reqs] [concurrency] [density] | "
     "http-ab <base> <candidate> [flags...] | http-pull <result> | "
+    "density-ab <build1> <build2> [...] [flags...] | density-pull <result> | "
     "exec <command> [args...] | pull <filename> | destroy"
 )
 
@@ -49,6 +50,7 @@ HTTP_FILES = (
     "summary.csv",
     "report.md",
 )
+DENSITY_FILES = HTTP_FILES
 
 PREPARE_OHA_SCRIPT = """
   bash src/bench/box/http-prepare.sh --install-only
@@ -94,6 +96,19 @@ HTTP_AB_REMOTE_SCRIPT = """
         test -x "bins/$2" && test -x "bins/$3" || { echo "build both binaries first" >&2; exit 1; }
         test ! -e "results/$1" || { echo "result already exists" >&2; exit 1; }
         exec bash src/bench/box/http-prepare.sh "$@"
+      """
+
+DENSITY_AB_REMOTE_SCRIPT = """
+        ulimit -Sn "$(ulimit -Hn)"
+        result=$1; shift
+        test ! -e "results/$result" || { echo "result already exists" >&2; exit 1; }
+        for arg in "$@"; do
+          case "$arg" in
+            --*) break ;;
+            *) test -x "bins/$arg" || { echo "build $arg first" >&2; exit 1; } ;;
+          esac
+        done
+        exec python3 src/bench/box/density_ab.py "$result" "$@"
       """
 
 
@@ -424,6 +439,7 @@ class Benchbox:
             self.cloud("ssh-key", "describe", ssh_key, stdout=subprocess.DEVNULL, check=True)
             self.cloud("firewall", "describe", "jam-benchbox", stdout=subprocess.DEVNULL, check=True)
 
+            proc_mem_bytes = (self.dir / "proc_mem.py").read_bytes()
             rendered = self.render()
             fd, tmp_name = tempfile.mkstemp()
             user_data_path = Path(tmp_name)
@@ -512,8 +528,31 @@ class Benchbox:
             self.remote(
                 ip,
                 "set -e\n"
+                "tmp=$(mktemp /usr/local/bin/.jam-proc-mem.XXXXXX)\n"
+                "trap 'rm -f \"$tmp\"' EXIT\n"
+                "cat > \"$tmp\"\n"
+                "chown root:root \"$tmp\"\n"
+                "chmod 755 \"$tmp\"\n"
+                "mv -f \"$tmp\" /usr/local/bin/jam-proc-mem\n"
+                "trap - EXIT",
+                input_bytes=proc_mem_bytes,
+            )
+            self.remote(
+                ip,
+                "set -e\n"
                 "useradd --create-home --shell /bin/bash jamrun\n"
                 "install -d -o jamrun -g jamrun /home/jamrun/{bins,results,bin,.blood,.blood/bin}\n"
+                "command -v /usr/bin/sudo >/dev/null && command -v visudo >/dev/null\n"
+                "tmp_sudo=$(mktemp /tmp/jam-proc-mem-sudoers.XXXXXX)\n"
+                "trap 'rm -f \"$tmp_sudo\"' EXIT\n"
+                "printf '%s\\n' \\\n"
+                "  'Defaults!/usr/local/bin/jam-proc-mem env_reset, secure_path=\"/usr/bin:/bin\"' \\\n"
+                "  'jamrun ALL=(root) NOPASSWD: /usr/local/bin/jam-proc-mem' > \"$tmp_sudo\"\n"
+                "chown root:root \"$tmp_sudo\" && chmod 440 \"$tmp_sudo\"\n"
+                "visudo -cf \"$tmp_sudo\" >/dev/null\n"
+                "mv -f \"$tmp_sudo\" /etc/sudoers.d/jam-proc-mem\n"
+                "trap - EXIT\n"
+                "runuser -u jamrun -- sh -c '/usr/bin/sudo -n /usr/local/bin/jam-proc-mem \"$$\" >/dev/null'\n"
                 "command -v clang >/dev/null && command -v ld.lld >/dev/null && "
                 "command -v nm >/dev/null && command -v python3 >/dev/null\n"
                 "test -f /usr/include/openssl/evp.h\n"
@@ -705,15 +744,15 @@ class Benchbox:
             raise
         print(f"Saved {dest}")
 
-    def pull_http(self, ip: str, result: str) -> None:
+    def pull_result_dir(self, ip: str, result: str, files: tuple[str, ...]) -> None:
         results_dir = self.cache / "results"
         results_dir.mkdir(parents=True, exist_ok=True)
         dest = results_dir / result
         if dest.exists():
             die(f"local result already exists: {result}")
-        tmp_dir = Path(tempfile.mkdtemp(prefix=".http.", dir=results_dir))
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".study.", dir=results_dir))
         try:
-            for filename in (*HTTP_FILES, "checksums.txt"):
+            for filename in (*files, "checksums.txt"):
                 target = tmp_dir / filename
                 with target.open("wb") as out_fh:
                     proc = self.run_as_jamrun(
@@ -734,7 +773,7 @@ class Benchbox:
 
             expected = "".join(
                 f"{hashlib.sha256((tmp_dir / name).read_bytes()).hexdigest()}  {name}\n"
-                for name in HTTP_FILES
+                for name in files
             ).encode("utf-8")
             actual = (tmp_dir / "checksums.txt").read_bytes()
             if expected != actual:
@@ -745,6 +784,9 @@ class Benchbox:
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def pull_http(self, ip: str, result: str) -> None:
+        self.pull_result_dir(ip, result, HTTP_FILES)
 
     def cmd_http_ab(self, args: list[str]) -> None:
         base = args[0] if len(args) >= 1 else ""
@@ -788,6 +830,50 @@ class Benchbox:
             die("supply an HTTP result name")
         session = self.lookup()
         self.pull_http(session["ip"], result)
+
+    def cmd_density_ab(self, args: list[str]) -> None:
+        builds: list[str] = []
+        for arg in args:
+            if arg.startswith("--"):
+                break
+            if not NAME_RE.fullmatch(arg):
+                die(f"invalid build name: {arg}")
+            builds.append(arg)
+        if len(builds) < 2 or len(set(builds)) != len(builds):
+            die("supply at least two distinct build names")
+        default_result = datetime.now(timezone.utc).strftime("density-%Y%m%dT%H%M%SZ")
+        result = os.environ.get("JAM_DENSITY_RESULT") or default_result
+        if not NAME_RE.fullmatch(result):
+            die("invalid density result name")
+        if (self.cache / "results" / result).exists():
+            die(f"local result already exists: {result}")
+        session = self.lookup()
+        print(
+            f"Density result: {result} (recover with benchbox density-pull {result})",
+            file=sys.stderr,
+        )
+        self.run_as_jamrun(
+            session["ip"],
+            "env",
+            f"JAM_SERVER_CPUS={os.environ.get('JAM_SERVER_CPUS', '')}",
+            f"JAM_CLIENT_CPUS={os.environ.get('JAM_CLIENT_CPUS', '')}",
+            "flock",
+            "-n",
+            "session.lock",
+            "bash",
+            "-ec",
+            DENSITY_AB_REMOTE_SCRIPT,
+            "bash",
+            result,
+            *args,
+        )
+        self.pull_result_dir(session["ip"], result, DENSITY_FILES)
+
+    def cmd_density_pull(self, result: str) -> None:
+        if not NAME_RE.fullmatch(result):
+            die("supply a density result name")
+        session = self.lookup()
+        self.pull_result_dir(session["ip"], result, DENSITY_FILES)
 
     def cmd_exec(self, args: list[str]) -> None:
         session = self.lookup()
@@ -849,6 +935,10 @@ def main(argv: list[str]) -> int:
             box.cmd_http_ab(argv[1:])
         elif cmd == "http-pull":
             box.cmd_http_pull(argv[1] if len(argv) >= 2 else "")
+        elif cmd == "density-ab":
+            box.cmd_density_ab(argv[1:])
+        elif cmd == "density-pull":
+            box.cmd_density_pull(argv[1] if len(argv) >= 2 else "")
         elif cmd == "exec":
             box.cmd_exec(argv[1:])
         elif cmd == "pull":

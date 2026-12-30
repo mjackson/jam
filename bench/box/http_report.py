@@ -15,6 +15,7 @@ if _HERE not in sys.path:
 from http_cpus import placement, unique  # noqa: E402
 
 METRICS: tuple[str, ...] = ("rps", "p50Ms", "p99Ms", "coldMs", "rssMiB")
+OPTIONAL_MEM_METRICS: tuple[str, ...] = ("pssMiB", "privateDirtyMiB", "sharedCleanMiB")
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -132,6 +133,13 @@ def _arm(row: dict[str, Any], opts: dict[str, Any]) -> dict[str, float]:
     result: dict[str, float] = {"rssMiB": rss, "coldMs": cold}
     for key in METRICS[:3]:
         result[key] = median([w[key] for w in windows])
+    for key in OPTIONAL_MEM_METRICS:
+        val = row.get(key)
+        if val is None:
+            continue
+        if not _is_finite_number(val) or (val <= 0 if key == "pssMiB" else val < 0):
+            raise ValueError(f"invalid optional memory metric {key}")
+        result[key] = float(val)
     return result
 
 
@@ -231,6 +239,17 @@ def summarize(
                         if pairs > 1
                         else None
                     )
+            for key in OPTIONAL_MEM_METRICS:
+                if all(key in v for v in a) and all(key in v for v in b):
+                    base_med = median([v[key] for v in a])
+                    cand_med = median([v[key] for v in b])
+                    out[f"{key}Base"] = base_med
+                    out[f"{key}Candidate"] = cand_med
+                    if all(v[key] > 0 for v in a):
+                        delta = [(b[i][key] / v[key] - 1) * 100 for i, v in enumerate(a)]
+                        out[f"{key}Pct"] = median(delta)
+                    else:
+                        out[f"{key}Pct"] = None
             summary.append(out)
     return summary
 
@@ -239,10 +258,10 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
     summary = summarize(meta, rows)
     if not summary:
         raise ValueError("empty study summary")
-    columns = list(summary[0].keys())
+    columns = list(dict.fromkeys(k for row in summary for k in row.keys()))
     csv_lines = [",".join(columns)]
     for row in summary:
-        csv_lines.append(",".join(_fmt_csv_value(row[k]) for k in columns))
+        csv_lines.append(",".join(_fmt_csv_value(row.get(k)) for k in columns))
     csv_text = "\n".join(csv_lines) + "\n"
 
     def pct(n: float | None) -> str:
@@ -283,6 +302,18 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
                 "",
             ]
         )
+    has_smaps = all(
+        all(f"{k}Base" in r and f"{k}Candidate" in r for k in OPTIONAL_MEM_METRICS)
+        for r in summary
+    )
+    header_cols = (
+        "| Route | Workers | req/s | Wins | Range | Base first / candidate first "
+        "| p50 ms | p99 ms | First response ms | End RSS MiB |"
+    )
+    sep_cols = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    if has_smaps:
+        header_cols += " End PSS MiB | Private Dirty MiB | Shared Clean MiB |"
+        sep_cols += "---:|---:|---:|"
     md_lines.extend(
         [
             (
@@ -292,8 +323,8 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
                 f"{startup_desc} RSS is measured after load."
             ),
             "",
-            "| Route | Workers | req/s | Wins | Range | Base first / candidate first | p50 ms | p99 ms | First response ms | End RSS MiB |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            header_cols,
+            sep_cols,
         ]
     )
     for r in summary:
@@ -309,6 +340,9 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
             cell(r, "coldMs"),
             cell(r, "rssMiB"),
         ]
+        if has_smaps:
+            for k in OPTIONAL_MEM_METRICS:
+                row_cells.append(cell(r, k))
         md_lines.append("| " + " | ".join(row_cells) + " |")
 
     total_reqs = sum(r["requests"] for r in summary)
