@@ -96,6 +96,11 @@ int32_t jam_web_crypto_random_uuid(
     const uint8_t *rand16, size_t rand16_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
+int32_t jam_rt_crypto_dispatch(
+    uint32_t op,
+    const uint8_t *req, size_t req_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
 
 /* Blood AOT helper `@c_fn("jam_web_aot_*")` entrypoints (`packages/web/src/web_aot_ops.blood`). */
 double jam_web_aot_str_to_f64(const uint8_t *input, size_t input_len);
