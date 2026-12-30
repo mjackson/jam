@@ -1444,7 +1444,7 @@ priv struct HostFastPathStats {
 
 priv struct HostServer {
     pending_writes: u64 = 0
-    shm_inline_left: u64 = 0
+    writer_primed: bool = false
     stats: HostFastPathStats = HostFastPathStats {}
     ev_fd: i32
     srv_fd: i32
@@ -3968,9 +3968,13 @@ priv fn hs_queue_completed_response(mut hs: HostServer, ci: u64, now_ns: u64) {
     hs.served += 1
 }
 
-priv fn hs_submit_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, now_ns: u64) -> bool {
+priv fn hs_submit_write(mut hs: HostServer, pipe: HttpWriter, ci: u64, now_ns: u64, events: i32) -> bool {
     let ka = hs.clients[ci].in_flight_ka
-    if !hs_writer_eligible(hs, ci, ka) || !hs_handoff_write(mut hs, pipe, ci) { return false }
+    // A small socket batch can also overlap an eligible SHM reply.
+    let previous = hs.writer_primed
+    hs.writer_primed = hs_writer_eligible(hs, ci, ka)
+    if !hs.writer_primed || (events < 4 && !previous) { return false }
+    if !hs_handoff_write(mut hs, pipe, ci) { return false }
     hs_queue_completed_response(mut hs, ci, now_ns)
     true
 }
@@ -4032,12 +4036,11 @@ priv fn hs_reclaim_writes(mut hs: HostServer, writer: Option<HttpWriter>, now_ns
     }
 }
 
-// One eventfd may cover many workers, including requests that have only
-// switched to socket IPC. Require another small reply in this scan. After
-// a fallback, leave the helper to socket replies for one queue's worth of
-// SHM completions. This expires with work, without a clock or another scan.
-priv fn hs_can_overlap_shm(ready: u64, busy: u64, waiters: u32, pending: u64) -> bool {
-    ready >= 2 && busy >= 4 && (waiters == 0 || pending < busy / 2)
+// Count actual replies across scans. One eventfd can cover many slots,
+// and two replies can arrive on opposite sides of a nonblocking poll.
+// Reset on a fallback, an ineligible completion or an idle SHM path.
+priv fn hs_can_overlap_shm(previous_eligible: bool, busy: u64, waiters: u32, pending: u64) -> bool {
+    previous_eligible && busy >= 4 && (waiters == 0 || pending < busy / 2)
 }
 
 priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<HttpWriter>) -> u32 needs { JamRuntimeApi } {
@@ -4048,7 +4051,6 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
     let write_i: u64 = 0
     let read_i: u64 = 0
     let n = hs.shm_busy_workers.len()
-    let ready: u64 = 0
     let meta: [u32; 4] = [0u32; 4]
     while read_i < n {
         let widx = hs.shm_busy_workers[read_i].to_u64()
@@ -4069,11 +4071,11 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
             continue
         }
         hs.workers[widx].shm_active = false
+        let previous = hs.writer_primed
+        hs.writer_primed = false
         if rc == 2 {
             // Worker switched to AF_UNIX for this request (async, logs, or >44 KiB response).
             hs.stats.shm_worker_fallbacks += 1u64
-            hs.shm_inline_left = HTTP_WRITER_CAP
-            ready = 0
             done += 1u32
             continue
         }
@@ -4083,8 +4085,6 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
             continue
         }
         hs.stats.shm_completions += 1u64
-        let reserve_writer = hs.shm_inline_left > 0
-        if reserve_writer { hs.shm_inline_left -= 1 }
         done += 1u32
         let status = meta[0].to_i32()
         let ct_len = meta[1].to_u64()
@@ -4110,11 +4110,9 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
                 )
                 let handed_off = false
                 if writer is .Some(pipe) {
-                    if !reserve_writer && hs_writer_eligible(hs, cidx, ka) {
-                        ready += 1
-                        if hs_can_overlap_shm(ready, n, hs.pool.total_waiters, hs.pending_writes) {
-                            handed_off = hs_handoff_write(mut hs, pipe, cidx)
-                        }
+                    hs.writer_primed = hs_writer_eligible(hs, cidx, ka)
+                    if hs.writer_primed && hs_can_overlap_shm(previous, n, hs.pool.total_waiters, hs.pending_writes) {
+                        handed_off = hs_handoff_write(mut hs, pipe, cidx)
                     }
                 }
                 if !handed_off { stay = hs_send_corked(mut hs, cidx, false, now_ns) }
@@ -4216,6 +4214,9 @@ priv fn hs_step_tx(
     } else { timeout_ms }
     if hs.pool.total_waiters > 0u32 && (wait_ms < 0 || wait_ms > 25) {
         wait_ms = 25
+    }
+    if hs.pending_writes == 0 && hs.shm_busy_workers.is_empty() {
+        hs.writer_primed = false
     }
     let pending_at_entry = hs.pending_writes
     // Never sleep in epoll with a write completion outstanding. If no
@@ -4452,7 +4453,7 @@ priv fn hs_step_tx(
                                             ka,
                                         )
                                         if writer is .Some(pipe) {
-                                            if ready >= 4 && hs_submit_write(mut hs, pipe, cidx, now_ns) {
+                                            if hs_submit_write(mut hs, pipe, cidx, now_ns, ready) {
                                                 off += btotal
                                                 continue
                                             }
