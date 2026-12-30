@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ for _p in (
 from http_cpus import placement, unique  # noqa: E402
 from http_report import reports, window_stats  # noqa: E402
 from lib.common import free_port, http_request, run_checked, sha256_bytes, sha256_file  # noqa: E402
+from proc_mem import process_tree_memory_kb  # noqa: E402
 
 T = TypeVar("T")
 
@@ -43,12 +45,15 @@ WORKLOADS: tuple[str, ...] = (
     "scoring",
     "hybrid_mix",
     "hybrid_str",
+    "js_light",
+    "js_heavy",
 )
+_JS_HEAVY_MSG = "jam-bench"
+_JS_HEAVY_SHA256 = hashlib.sha256(_JS_HEAVY_MSG.encode("utf-8")).hexdigest()
 _VALID_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _POS_INT_RE = re.compile(r"[1-9][0-9]*")
 _DIGITS_RE = re.compile(r"[0-9]+")
 _LISTENING_RE = re.compile(r"^jam listening on (http://127\.0\.0\.1:[1-9][0-9]*)\b")
-_VMRSS_RE = re.compile(r"^VmRSS:\s+([0-9]+) kB", re.MULTILINE)
 _OPTION_KEYS: frozenset[str] = frozenset(
     {
         "workloads",
@@ -289,6 +294,27 @@ def _expect_hybrid_str(text: str) -> str:
     return text
 
 
+def _expect_js_light(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {"service": "js-light", "path": "/light", "name": "jam"}
+    if parsed != expected:
+        raise AssertionError(f"unexpected /light body: {text!r}")
+    return text
+
+
+def _expect_js_heavy(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {
+        "service": "js-heavy",
+        "len": len(_JS_HEAVY_MSG.encode("utf-8")),
+        "sha256": _JS_HEAVY_SHA256,
+        "roundtrip": _JS_HEAVY_MSG,
+    }
+    if parsed != expected:
+        raise AssertionError(f"unexpected /heavy body: {text!r}")
+    return text
+
+
 def routes_for_workload(name: str, artifact: str) -> list[dict[str, Any]]:
     if name == "hello":
         return [_workload_route("hello", "/hello", artifact, _expect_hello)]
@@ -307,6 +333,10 @@ def routes_for_workload(name: str, artifact: str) -> list[dict[str, Any]]:
         return [_workload_route("hybrid_mix", "/mix?n=500", artifact, _expect_hybrid_mix)]
     if name == "hybrid_str":
         return [_workload_route("hybrid_str", "/norm?tag=%20Edge%20", artifact, _expect_hybrid_str)]
+    if name == "js_light":
+        return [_workload_route("js_light", "/light?name=jam", artifact, _expect_js_light)]
+    if name == "js_heavy":
+        return [_workload_route("js_heavy", f"/heavy?msg={_JS_HEAVY_MSG}", artifact, _expect_js_heavy)]
     raise ValueError(f"unknown workload: {name}")
 
 
@@ -630,46 +660,13 @@ def with_server(
 
 def process_tree_rss_kb(root_pid: int) -> int:
     """Sum Linux VmRSS across the host server and all live child worker processes."""
-    children: dict[int, list[int]] = {}
-    proc_dir = Path("/proc")
-    for entry in proc_dir.iterdir():
-        name = entry.name
-        if not _DIGITS_RE.fullmatch(name):
-            continue
-        try:
-            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-            rparen = stat_text.rfind(")")
-            if rparen == -1:
-                continue
-            ppid = int(stat_text[rparen + 2 :].split(" ")[1])
-            children.setdefault(ppid, []).append(int(name))
-        except (OSError, ValueError, IndexError):
-            continue
+    from proc_mem import read_process_tree_direct
 
-    seen: set[int] = set()
-    stack = [root_pid]
-    total_kb = 0
-    found_root = False
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        try:
-            status_text = (proc_dir / str(cur) / "status").read_text(
-                encoding="utf-8", errors="replace"
-            )
-            match = _VMRSS_RE.search(status_text)
-            if match:
-                if cur == root_pid:
-                    found_root = True
-                total_kb += int(match.group(1))
-        except OSError:
-            pass
-        kids = children.get(cur)
-        if kids:
-            stack.extend(kids)
-    return total_kb if found_root else 0
+    return int(read_process_tree_direct(root_pid)["rssKb"])
+
+
+def count_label(workers: int) -> str:
+    return f"{workers}w"
 
 
 def _http_get_no_redirect(url: str, timeout_sec: float = 5.0) -> tuple[int, str]:
@@ -746,10 +743,11 @@ def _measure(
             _load(url, connections, opts, False, abort_event)
             for _ in range(opts["samples"])
         ]
-        total_rss_kb = process_tree_rss_kb(pid)
-        if total_rss_kb <= 0:
+        mem = process_tree_memory_kb(pid)
+        total_rss_kb = mem["rssKb"]
+        if not mem["foundRoot"] or total_rss_kb <= 0:
             raise AssertionError("server exited or RSS unavailable")
-        return {
+        row: dict[str, Any] = {
             "name": binary["name"],
             "route": route["id"],
             "workers": workers,
@@ -759,9 +757,22 @@ def _measure(
             "coldMs": cold_ms,
             "responseHash": response_hash,
             "rssMiB": total_rss_kb / 1024.0,
+            "processCount": mem["processCount"],
             "warmup": warmup,
             "windows": windows,
         }
+        if mem["pssKb"] is not None:
+            row["pssMiB"] = mem["pssKb"] / 1024.0
+            row["privateDirtyMiB"] = mem["privateDirtyKb"] / 1024.0
+            row["sharedCleanMiB"] = mem["sharedCleanKb"] / 1024.0
+        elif mem["smapsPermissionDenied"] or mem.get("helperError") or mem.get("smapsMissing"):
+            print(
+                f"warning: smaps_rollup unavailable for {binary['name']} "
+                f"{route['id']} {count_label(workers)} ({mem['smapsReadable']}/{mem['smapsTotal']} readable, "
+                f"helper={mem.get('helperError')!r})",
+                file=sys.stderr,
+            )
+        return row
 
     return with_server("taskset", args, _run)
 
