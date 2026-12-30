@@ -194,7 +194,7 @@ struct JamHostApi {
         uint64_t hi
     );
     int32_t (*cancel_op)(JamRequestCtx *ctx, uint32_t op_id);   /* field 26 */
-    /* URL, Base64, Number, JSON, Math, String, Arena Array & Multi-type QJS bridge (fields 27-42) */
+    /* URL, Base64, Number, JSON, Math, String, Arena Array & Multi-type QJS bridge (fields 27-43) */
     int32_t (*url_parse_path_and_query)(                        /* field 27 */
         JamRequestCtx *ctx,
         const uint8_t *input_ptr, uint64_t input_len,
@@ -268,6 +268,15 @@ struct JamHostApi {
         int32_t *out_bool
     );
     uint64_t (*qjs_box_bool)(JamRequestCtx *ctx, int32_t val);  /* field 42 */
+    int32_t (*web_aot_op)(                                      /* field 43 */
+        JamRequestCtx *ctx,
+        uint32_t op,
+        double arg_num,
+        const uint8_t *a_ptr, uint64_t a_len,
+        const uint8_t *b_ptr, uint64_t b_len,
+        const uint8_t *c_ptr, uint64_t c_len,
+        const uint8_t **out_ptr, uint64_t *out_len
+    );
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */

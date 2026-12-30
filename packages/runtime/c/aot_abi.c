@@ -373,15 +373,9 @@ static int32_t host_str_eq(
     const uint8_t *a_ptr, uint64_t a_len,
     const uint8_t *b_ptr, uint64_t b_len
 ) {
-    if (a_len != b_len) {
-        return 0;
-    }
-    if (a_len == 0) {
-        return 1;
-    }
-    if (!a_ptr || !b_ptr) {
-        return 0;
-    }
+    if (a_len != b_len) return 0;
+    if (a_len == 0) return 1;
+    if (!a_ptr || !b_ptr) return 0;
     return memcmp(a_ptr, b_ptr, (size_t)a_len) == 0 ? 1 : 0;
 }
 
@@ -393,9 +387,7 @@ static void host_schedule_resume(
     uint64_t lo,
     uint64_t hi
 ) {
-    if (!ctx || ctx->has_exception || ctx->is_timeout) {
-        return;
-    }
+    if (!ctx || ctx->has_exception || ctx->is_timeout) return;
     ctx->pending_frame = frame;
     ctx->pending_fn = resume_fn;
     ctx->pending_tag = tag;
@@ -405,29 +397,21 @@ static void host_schedule_resume(
 }
 
 static void host_shadow_push(JamRequestCtx *ctx, uint32_t frame_id) {
-    if (!ctx || ctx->shadow_depth >= JAM_SHADOW_STACK_MAX) {
-        return;
-    }
+    if (!ctx || ctx->shadow_depth >= JAM_SHADOW_STACK_MAX) return;
     ctx->shadow_stack[ctx->shadow_depth++] = frame_id;
 }
 
 static void host_shadow_pop(JamRequestCtx *ctx) {
-    if (!ctx || ctx->shadow_depth == 0) {
-        return;
-    }
+    if (!ctx || ctx->shadow_depth == 0) return;
     ctx->shadow_depth--;
 }
 
 static void host_throw_error(JamRequestCtx *ctx, const uint8_t *msg_ptr, uint64_t msg_len) {
-    if (!ctx || ctx->has_exception || ctx->is_timeout) {
-        return;
-    }
+    if (!ctx || ctx->has_exception || ctx->is_timeout) return;
     char tmp[512];
     uint64_t eff_len = msg_ptr ? msg_len : 0u;
     size_t n = eff_len < sizeof(tmp) - 1 ? (size_t)eff_len : sizeof(tmp) - 1;
-    if (n > 0) {
-        memcpy(tmp, msg_ptr, n);
-    }
+    if (n > 0) memcpy(tmp, msg_ptr, n);
     tmp[n] = '\0';
     jam_qjs_format_merged_stack(ctx, tmp, NULL);
 }
@@ -722,18 +706,79 @@ static int32_t host_cancel_op(JamRequestCtx *ctx, uint32_t op_id) {
     return jam_sched_outbox_push(ctx->sched_outbox, &ev) == 0 ? 0 : -1;
 }
 
-static uint32_t abi_rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0]
-        | ((uint32_t)p[1] << 8)
-        | ((uint32_t)p[2] << 16)
-        | ((uint32_t)p[3] << 24);
-}
-
 static uint8_t *abi_copy_to_arena(JamArena *arena, const uint8_t *src, size_t len) {
     if (!arena || len == 0u || !src) return NULL;
     uint8_t *dst = (uint8_t *)jam_arena_alloc(arena, len, 1u);
     if (dst) memcpy(dst, src, len);
     return dst;
+}
+
+extern int32_t jam_web_aot_op(
+    uint32_t op, double arg_num,
+    const uint8_t *a_ptr, size_t a_len,
+    const uint8_t *b_ptr, size_t b_len,
+    const uint8_t *c_ptr, size_t c_len,
+    uint8_t *out_ptr, size_t out_cap,
+    uint64_t *out_len_ptr, size_t out_len_cap
+);
+
+static int32_t run_blood_web_op(
+    JamArena *arena, JamRequestCtx *err_ctx,
+    uint32_t op, double arg_num,
+    const uint8_t *a_ptr, uint64_t a_len,
+    const uint8_t *b_ptr, uint64_t b_len,
+    const uint8_t *c_ptr, uint64_t c_len,
+    const uint8_t **out_ptr, uint64_t *out_len
+) {
+    static const uint8_t kEmpty[1] = {0};
+    static const uint8_t kErr[] = "RangeError: web_aot_op failed";
+    const uint64_t kMax = 16u * 1024u * 1024u;
+    if (out_ptr) *out_ptr = (const uint8_t *)"";
+    if (out_len) *out_len = 0u;
+    if (!arena || (err_ctx && (err_ctx->has_exception || err_ctx->is_timeout))) return -1;
+    uint64_t al = a_ptr ? a_len : 0u;
+    uint64_t bl = b_ptr ? b_len : 0u;
+    uint64_t cl = c_ptr ? c_len : 0u;
+    if (al > kMax || bl > kMax || cl > kMax) {
+        if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
+        return -1;
+    }
+    const uint8_t *ap = a_ptr ? a_ptr : kEmpty;
+    const uint8_t *bp = b_ptr ? b_ptr : kEmpty;
+    const uint8_t *cp = c_ptr ? c_ptr : kEmpty;
+    uint8_t stack_buf[1024];
+    uint8_t *buf = stack_buf;
+    size_t cap = sizeof(stack_buf);
+    uint64_t out_n = 0u;
+    int32_t rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
+    if (rc == -2 && out_n > cap && out_n <= kMax) {
+        buf = (uint8_t *)malloc((size_t)out_n);
+        if (!buf) {
+            if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
+            return -1;
+        }
+        cap = (size_t)out_n;
+        out_n = 0u;
+        rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
+    }
+    if (rc >= 0 && out_n > cap) {
+        if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
+        rc = -1;
+    } else if (rc >= 0 && out_n > 0u && out_ptr && out_len) {
+        uint8_t *copy = abi_copy_to_arena(arena, buf, (size_t)out_n);
+        if (!copy) {
+            if (err_ctx) host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
+            rc = -1;
+        } else {
+            *out_ptr = copy;
+            *out_len = out_n;
+        }
+    } else if (rc < 0 && err_ctx) {
+        if (rc != -2 && out_n > 0u && out_n <= cap) host_throw_error(err_ctx, buf, out_n);
+        else host_throw_error(err_ctx, kErr, sizeof(kErr) - 1u);
+    }
+    if (buf != stack_buf) free(buf);
+    return rc;
 }
 
 static int32_t host_url_parse_path_and_query(
@@ -745,82 +790,20 @@ static int32_t host_url_parse_path_and_query(
 ) {
     if (!out_path_ptr || !out_path_len || !out_search_ptr || !out_search_len) return -1;
     *out_path_ptr = (const uint8_t *)"";
-    *out_path_len = 0;
+    *out_path_len = 0u;
     *out_search_ptr = (const uint8_t *)"";
-    *out_search_len = 0;
+    *out_search_len = 0u;
     if (!ctx || !ctx->arena || ctx->has_exception || ctx->is_timeout) return -1;
-    if (!input_ptr) input_len = 0;
-    if (!base_ptr) base_len = 0;
-    if (input_len > (uint64_t)SIZE_MAX || base_len > (uint64_t)SIZE_MAX) {
-        static const char kErr[] = "TypeError: Invalid URL";
-        host_throw_error(ctx, (const uint8_t *)kErr, sizeof(kErr) - 1u);
-        return -1;
-    }
-
-    uint32_t has_base = (base_ptr != NULL && base_len > 0) ? 1u : 0u;
-    uint8_t stack_buf[1024];
-    uint8_t *buf = stack_buf;
-    size_t cap = sizeof(stack_buf);
-    uint64_t needed = 0;
-    int32_t rc = jam_web_aot_url_extract_path_search(
-        input_ptr ? input_ptr : (const uint8_t *)"", (size_t)input_len,
-        has_base, base_ptr ? base_ptr : (const uint8_t *)"", (size_t)base_len,
-        buf, cap, &needed, 1u
-    );
-    if (rc == -2 && needed > cap && needed <= 16u * 1024u * 1024u) {
-        buf = (uint8_t *)malloc((size_t)needed);
-        if (!buf) return -1;
-        cap = (size_t)needed;
-        rc = jam_web_aot_url_extract_path_search(
-            input_ptr ? input_ptr : (const uint8_t *)"", (size_t)input_len,
-            has_base, base_ptr ? base_ptr : (const uint8_t *)"", (size_t)base_len,
-            buf, cap, &needed, 1u
-        );
-    }
-    if (rc != 0 || needed > cap || needed < 8u) {
-        if (buf != stack_buf) free(buf);
-        static const char kErr[] = "TypeError: Invalid URL";
-        host_throw_error(ctx, (const uint8_t *)kErr, sizeof(kErr) - 1u);
-        return -1;
-    }
-
-    uint32_t plen = abi_rd_u32_le(buf);
-    size_t off = 4u;
-    if ((size_t)plen > (size_t)needed - off || (size_t)needed - off - (size_t)plen < 4u) {
-        if (buf != stack_buf) free(buf);
-        static const char kErr[] = "TypeError: Invalid URL";
-        host_throw_error(ctx, (const uint8_t *)kErr, sizeof(kErr) - 1u);
-        return -1;
-    }
-    const uint8_t *psrc = buf + off;
-    off += (size_t)plen;
-    uint32_t slen = abi_rd_u32_le(buf + off);
-    off += 4u;
-    if ((size_t)slen > (size_t)needed - off) {
-        if (buf != stack_buf) free(buf);
-        static const char kErr[] = "TypeError: Invalid URL";
-        host_throw_error(ctx, (const uint8_t *)kErr, sizeof(kErr) - 1u);
-        return -1;
-    }
-    const uint8_t *ssrc = buf + off;
-    if (plen > 0u) {
-        uint8_t *pc = abi_copy_to_arena(ctx->arena, psrc, (size_t)plen);
-        if (!pc) { if (buf != stack_buf) free(buf); return -1; }
-        *out_path_ptr = pc;
-        *out_path_len = (uint64_t)plen;
-    }
-    if (slen > 0u) {
-        uint8_t *sc = abi_copy_to_arena(ctx->arena, ssrc, (size_t)slen);
-        if (!sc) {
-            *out_path_ptr = (const uint8_t *)"";
-            *out_path_len = 0;
-            if (buf != stack_buf) free(buf);
-            return -1;
-        }
-        *out_search_ptr = sc;
-        *out_search_len = (uint64_t)slen;
-    }
-    if (buf != stack_buf) free(buf);
+    double has_base = (base_ptr != NULL && base_len > 0u) ? 1.0 : 0.0;
+    const uint8_t *packed = NULL;
+    uint64_t total = 0u;
+    int32_t plen = run_blood_web_op(ctx->arena, ctx, 30u, has_base, input_ptr, input_len, base_ptr, base_len, NULL, 0u, &packed, &total);
+    if (plen < 0 || (uint64_t)plen > total) return -1;
+    uint64_t slen = total - (uint64_t)plen;
+    *out_path_ptr = (plen > 0 && packed) ? packed : (const uint8_t *)"";
+    *out_path_len = (uint64_t)plen;
+    *out_search_ptr = (slen > 0u && packed) ? (packed + (size_t)plen) : (const uint8_t *)"";
+    *out_search_len = slen;
     return 0;
 }
 
@@ -830,90 +813,13 @@ static int32_t host_urlsp_get(
     const uint8_t *key_ptr, uint64_t key_len,
     const uint8_t **out_ptr, uint64_t *out_len
 ) {
-    if (!out_ptr || !out_len) return 0;
-    *out_ptr = (const uint8_t *)"";
-    *out_len = 0;
-    if (!ctx || !ctx->arena || ctx->has_exception || ctx->is_timeout || !search_ptr || search_len == 0) return 0;
-    if (!key_ptr) key_len = 0;
-    if (search_len > (uint64_t)SIZE_MAX || key_len > (uint64_t)SIZE_MAX) return 0;
-
-    uint8_t stack_buf[1024];
-    uint8_t *buf = stack_buf;
-    size_t cap = sizeof(stack_buf);
-    uint64_t needed = 0;
-    int32_t rc = jam_web_aot_urlsp_get(
-        search_ptr, (size_t)search_len,
-        key_ptr ? key_ptr : (const uint8_t *)"", (size_t)key_len,
-        buf, cap, &needed, 1u
-    );
-    if (rc == -2 && needed > cap && needed <= 16u * 1024u * 1024u) {
-        buf = (uint8_t *)malloc((size_t)needed);
-        if (!buf) return 0;
-        cap = (size_t)needed;
-        rc = jam_web_aot_urlsp_get(
-            search_ptr, (size_t)search_len,
-            key_ptr ? key_ptr : (const uint8_t *)"", (size_t)key_len,
-            buf, cap, &needed, 1u
-        );
+    if (!ctx || !ctx->arena || ctx->has_exception || ctx->is_timeout || !search_ptr || search_len == 0u) {
+        if (out_ptr) *out_ptr = (const uint8_t *)"";
+        if (out_len) *out_len = 0u;
+        return 0;
     }
-    if (rc == 1 && needed <= cap) {
-        if (needed > 0u) {
-            uint8_t *vc = abi_copy_to_arena(ctx->arena, buf, (size_t)needed);
-            if (!vc) {
-                if (buf != stack_buf) free(buf);
-                return 0;
-            }
-            *out_ptr = vc;
-            *out_len = needed;
-        }
-        if (buf != stack_buf) free(buf);
-        return 1;
-    }
-    if (buf != stack_buf) free(buf);
-    return 0;
-}
-
-typedef int32_t (*BloodBufOpFn)(const uint8_t *, size_t, uint8_t *, size_t, uint64_t *, size_t);
-
-static void call_blood_arena_op(
-    JamArena *arena,
-    JamRequestCtx *err_ctx,
-    const char *err_msg,
-    BloodBufOpFn fn,
-    const uint8_t *in_ptr, uint64_t in_len,
-    const uint8_t **out_ptr, uint64_t *out_len,
-    const uint8_t *empty_val, uint64_t empty_len
-) {
-    if (!out_ptr || !out_len) return;
-    *out_ptr = empty_val;
-    *out_len = empty_len;
-    if (!arena || (err_ctx && (err_ctx->has_exception || err_ctx->is_timeout))) return;
-    if (!in_ptr) in_len = 0u;
-    if (in_len > 8u * 1024u * 1024u) {
-        if (err_ctx && err_msg) host_throw_error(err_ctx, (const uint8_t *)err_msg, strlen(err_msg));
-        return;
-    }
-    uint8_t stack_buf[1024];
-    uint8_t *buf = stack_buf;
-    size_t cap = sizeof(stack_buf);
-    uint64_t out_n = 0;
-    int32_t rc = fn(in_ptr ? in_ptr : (const uint8_t *)"", (size_t)in_len, buf, cap, &out_n, 1u);
-    if (rc == -2 && out_n > cap && out_n <= 16u * 1024u * 1024u) {
-        buf = (uint8_t *)malloc((size_t)out_n);
-        if (!buf) return;
-        cap = (size_t)out_n;
-        rc = fn(in_ptr ? in_ptr : (const uint8_t *)"", (size_t)in_len, buf, cap, &out_n, 1u);
-    }
-    if (rc != 0 || out_n > cap) {
-        if (buf != stack_buf) free(buf);
-        if (err_ctx && err_msg) host_throw_error(err_ctx, (const uint8_t *)err_msg, strlen(err_msg));
-        return;
-    }
-    if (out_n > 0u) {
-        uint8_t *copy = abi_copy_to_arena(arena, buf, (size_t)out_n);
-        if (copy) { *out_ptr = copy; *out_len = out_n; }
-    }
-    if (buf != stack_buf) free(buf);
+    int32_t rc = run_blood_web_op(ctx->arena, NULL, 31u, 0.0, search_ptr, search_len, key_ptr, key_len, NULL, 0u, out_ptr, out_len);
+    return rc == 1 ? 1 : 0;
 }
 
 static void host_btoa_str(
@@ -926,11 +832,7 @@ static void host_btoa_str(
         if (out_len) *out_len = 0u;
         return;
     }
-    call_blood_arena_op(
-        ctx ? ctx->arena : NULL, ctx,
-        "InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.",
-        jam_web_aot_btoa_utf8, in_ptr, in_len, out_ptr, out_len, (const uint8_t *)"", 0u
-    );
+    (void)run_blood_web_op(ctx ? ctx->arena : NULL, ctx, 32u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len);
 }
 
 static void host_atob_str(
@@ -943,11 +845,7 @@ static void host_atob_str(
         if (out_len) *out_len = 0u;
         return;
     }
-    call_blood_arena_op(
-        ctx ? ctx->arena : NULL, ctx,
-        "InvalidCharacterError: The string to be decoded is not correctly encoded.",
-        jam_web_aot_atob_utf8, in_ptr, in_len, out_ptr, out_len, (const uint8_t *)"", 0u
-    );
+    (void)run_blood_web_op(ctx ? ctx->arena : NULL, ctx, 33u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len);
 }
 
 static double host_str_to_f64(const uint8_t *ptr, uint64_t len) {
@@ -960,15 +858,17 @@ static void host_json_escape_str(
     const uint8_t *in_ptr, uint64_t in_len,
     const uint8_t **out_ptr, uint64_t *out_len
 ) {
-    if (!in_ptr || in_len == 0u) {
+    int32_t rc = (in_ptr && in_len > 0u)
+        ? run_blood_web_op(arena, NULL, 34u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len)
+        : -1;
+    if (rc != 0) {
         if (out_ptr) *out_ptr = (const uint8_t *)"\"\"";
         if (out_len) *out_len = 2u;
-        return;
     }
-    call_blood_arena_op(
-        arena, NULL, NULL,
-        jam_web_aot_json_escape, in_ptr, in_len, out_ptr, out_len, (const uint8_t *)"\"\"", 2u
-    );
+}
+
+static int is_ascii_ws(uint8_t b) {
+    return b == 32u || b == 9u || b == 10u || b == 13u || b == 11u || b == 12u;
 }
 
 static double host_math_op_f64(uint32_t op, double x) {
@@ -1028,43 +928,20 @@ static void host_str_transform(
 ) {
     if (!out_ptr || !out_len) return;
     *out_ptr = (const uint8_t *)"";
-    *out_len = 0;
-    if (!in_ptr || in_len == 0u || in_len > (uint64_t)SIZE_MAX) return;
+    *out_len = 0u;
+    if (!in_ptr || in_len == 0u) return;
     if (op == 0u) {
-        /* Zero-copy ASCII trim matching prior host semantics (no arena allocation needed). */
         uint64_t s = 0u;
         uint64_t e = in_len;
-        while (s < e && (in_ptr[s] == ' ' || in_ptr[s] == '\t' || in_ptr[s] == '\n' ||
-                         in_ptr[s] == '\r' || in_ptr[s] == '\v' || in_ptr[s] == '\f')) {
-            s++;
-        }
-        while (e > s && (in_ptr[e - 1u] == ' ' || in_ptr[e - 1u] == '\t' || in_ptr[e - 1u] == '\n' ||
-                         in_ptr[e - 1u] == '\r' || in_ptr[e - 1u] == '\v' || in_ptr[e - 1u] == '\f')) {
-            e--;
-        }
-        if (e > s) {
-            *out_ptr = in_ptr + (size_t)s;
+        while (s < e && in_ptr[s] < 0x80u && is_ascii_ws(in_ptr[s])) s++;
+        while (e > s && in_ptr[e - 1u] < 0x80u && is_ascii_ws(in_ptr[e - 1u])) e--;
+        if (s == e || (in_ptr[s] < 0x80u && in_ptr[e - 1u] < 0x80u)) {
+            *out_ptr = (e > s) ? (in_ptr + (size_t)s) : (const uint8_t *)"";
             *out_len = e - s;
+            return;
         }
-        return;
     }
-    if (!arena || in_len > 16u * 1024u * 1024u) return;
-    uint8_t stack_buf[1024];
-    uint8_t *buf = stack_buf;
-    size_t cap = sizeof(stack_buf);
-    uint64_t out_n = 0;
-    int32_t rc = jam_web_aot_str_transform(op, in_ptr, (size_t)in_len, buf, cap, &out_n, 1u);
-    if (rc == -2 && out_n > cap && out_n <= 16u * 1024u * 1024u) {
-        buf = (uint8_t *)malloc((size_t)out_n);
-        if (!buf) return;
-        cap = (size_t)out_n;
-        rc = jam_web_aot_str_transform(op, in_ptr, (size_t)in_len, buf, cap, &out_n, 1u);
-    }
-    if (rc == 0 && out_n > 0u && out_n <= cap) {
-        uint8_t *copy = abi_copy_to_arena(arena, buf, (size_t)out_n);
-        if (copy) { *out_ptr = copy; *out_len = out_n; }
-    }
-    if (buf != stack_buf) free(buf);
+    (void)run_blood_web_op(arena, NULL, 35u, (double)op, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len);
 }
 
 static int64_t host_arena_array_push(
@@ -1074,37 +951,21 @@ static int64_t host_arena_array_push(
     uint64_t elem_size,
     uint64_t elem_align
 ) {
-    if (!arena || !arr || elem_size == 0u || elem_size > (uint64_t)SIZE_MAX) {
-        return -1;
-    }
-    if (arr->len < 0 || arr->cap < 0) {
-        return -1;
-    }
+    if (!arena || !arr || elem_size == 0u || elem_size > (uint64_t)SIZE_MAX) return -1;
+    if (arr->len < 0 || arr->cap < 0) return -1;
     size_t esz = (size_t)elem_size;
     size_t ealign = elem_align == 0u ? 8u : (size_t)elem_align;
     if (arr->len >= arr->cap) {
-        if (arr->cap > INT64_MAX / 2) {
-            return -1;
-        }
+        if (arr->cap > INT64_MAX / 2) return -1;
         int64_t next_cap = arr->cap == 0 ? 8 : arr->cap * 2;
-        if ((uint64_t)next_cap > (uint64_t)(SIZE_MAX / esz)) {
-            return -1;
-        }
-        size_t alloc_bytes = (size_t)next_cap * esz;
-        void *fresh = jam_arena_alloc(arena, alloc_bytes, ealign);
-        if (!fresh) {
-            return -1;
-        }
-        if (arr->data && arr->len > 0) {
-            memcpy(fresh, arr->data, (size_t)arr->len * esz);
-        }
+        if ((uint64_t)next_cap > (uint64_t)(SIZE_MAX / esz)) return -1;
+        void *fresh = jam_arena_alloc(arena, (size_t)next_cap * esz, ealign);
+        if (!fresh) return -1;
+        if (arr->data && arr->len > 0) memcpy(fresh, arr->data, (size_t)arr->len * esz);
         arr->data = fresh;
         arr->cap = next_cap;
     }
-    if (elem) {
-        uint8_t *dst = (uint8_t *)arr->data + (size_t)arr->len * esz;
-        memcpy(dst, elem, esz);
-    }
+    if (elem) memcpy((uint8_t *)arr->data + (size_t)arr->len * esz, elem, esz);
     arr->len += 1;
     return arr->len;
 }
@@ -1115,26 +976,19 @@ static void host_str_split_arena(
     const uint8_t *sep_ptr, uint64_t sep_len,
     JamAotArray *out
 ) {
-    if (!out) {
-        return;
-    }
+    if (!out) return;
     out->data = NULL;
     out->len = 0;
     out->cap = 0;
-    if (!arena) {
-        return;
-    }
+    if (!arena) return;
     const uint8_t *src = in_ptr ? in_ptr : (const uint8_t *)"";
     uint64_t slen = in_ptr ? in_len : 0u;
     const uint8_t *sep = sep_ptr ? sep_ptr : (const uint8_t *)"";
     uint64_t splen = sep_ptr ? sep_len : 0u;
-
     if (splen == 0u) {
         for (uint64_t i = 0; i < slen; i++) {
             JamAotStr part = { src + (size_t)i, 1u };
-            if (host_arena_array_push(arena, out, &part, sizeof(part), _Alignof(JamAotStr)) < 0) {
-                return;
-            }
+            if (host_arena_array_push(arena, out, &part, sizeof(part), _Alignof(JamAotStr)) < 0) return;
         }
         return;
     }
@@ -1143,23 +997,36 @@ static void host_str_split_arena(
         (void)host_arena_array_push(arena, out, &part, sizeof(part), _Alignof(JamAotStr));
         return;
     }
-
     uint64_t pos = 0;
     while (pos <= slen) {
         int64_t rel = host_str_index_of(src + (size_t)pos, slen - pos, sep, splen);
         if (rel < 0) {
             uint64_t rem = slen - pos;
-            JamAotStr part = { rem > 0 ? (src + (size_t)pos) : (const uint8_t *)"" , rem };
+            JamAotStr part = { rem > 0 ? (src + (size_t)pos) : (const uint8_t *)"", rem };
             (void)host_arena_array_push(arena, out, &part, sizeof(part), _Alignof(JamAotStr));
             break;
         }
         uint64_t seg_len = (uint64_t)rel;
         JamAotStr part = { seg_len > 0 ? (src + (size_t)pos) : (const uint8_t *)"", seg_len };
-        if (host_arena_array_push(arena, out, &part, sizeof(part), _Alignof(JamAotStr)) < 0) {
-            return;
-        }
+        if (host_arena_array_push(arena, out, &part, sizeof(part), _Alignof(JamAotStr)) < 0) return;
         pos += seg_len + splen;
     }
+}
+
+static int32_t host_web_aot_op(
+    JamRequestCtx *ctx,
+    uint32_t op,
+    double arg_num,
+    const uint8_t *a_ptr, uint64_t a_len,
+    const uint8_t *b_ptr, uint64_t b_len,
+    const uint8_t *c_ptr, uint64_t c_len,
+    const uint8_t **out_ptr, uint64_t *out_len
+) {
+    return run_blood_web_op(
+        ctx ? ctx->arena : NULL, ctx, op, arg_num,
+        a_ptr, a_len, b_ptr, b_len, c_ptr, c_len,
+        out_ptr, out_len
+    );
 }
 
 static const JamHostApi g_default_host_api = {
@@ -1206,6 +1073,7 @@ static const JamHostApi g_default_host_api = {
     .qjs_guard_str = jam_qjs_bridge_guard_str,
     .qjs_guard_bool = jam_qjs_bridge_guard_bool,
     .qjs_box_bool = jam_qjs_bridge_box_bool,
+    .web_aot_op = host_web_aot_op,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -1240,7 +1108,8 @@ _Static_assert(offsetof(JamHostApi, arena_array_push) == 304u, "JamHostApi.arena
 _Static_assert(offsetof(JamHostApi, qjs_guard_str) == 312u, "JamHostApi.qjs_guard_str offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_guard_bool) == 320u, "JamHostApi.qjs_guard_bool offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_box_bool) == 328u, "JamHostApi.qjs_box_bool offset drift");
-_Static_assert(sizeof(JamHostApi) == 336u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, web_aot_op) == 336u, "JamHostApi.web_aot_op offset drift");
+_Static_assert(sizeof(JamHostApi) == 344u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
