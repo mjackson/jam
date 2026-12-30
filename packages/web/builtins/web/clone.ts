@@ -242,8 +242,21 @@
       return out;
     }
 
+    const proto = W.getProtoOf(v);
+    let nameVal: string | undefined;
     const nameDesc = _getOwnPropDesc(v, "name");
-    const nameVal = nameDesc && typeof nameDesc.value === "string" ? nameDesc.value : undefined;
+    if (nameDesc && typeof nameDesc.value === "string") {
+      nameVal = nameDesc.value;
+    } else if (proto) {
+      const pNames = _keys(_ErrorCtors);
+      for (let i = 0; i < pNames.length; i++) {
+        const pn = pNames[i];
+        if (_ErrorCtors[pn] && _ErrorCtors[pn].prototype === proto) {
+          nameVal = pn;
+          break;
+        }
+      }
+    }
     const ctor = nameVal && _hasOwn(_ErrorCtors, nameVal) ? _ErrorCtors[nameVal] : _Error;
     const msgDesc = _getOwnPropDesc(v, "message");
     const hasMsg = !!(msgDesc && msgDesc.value !== undefined);

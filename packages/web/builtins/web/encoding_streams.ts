@@ -184,6 +184,8 @@
     return st.writable;
   });
 
+  W.TextEncoderStream = TextEncoderStream;
+  W.TextDecoderStream = TextDecoderStream;
   W.registerNonSerializable(function (v: any): boolean {
     return _wmGet(_tesState, v) !== undefined || _wmGet(_tdsState, v) !== undefined;
   });

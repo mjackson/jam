@@ -27,6 +27,8 @@ SENTINEL_FILES: tuple[str, ...] = (
     "html/webappapis/structured-clone/structured-clone-battery-of-tests.js",
     "dom/abort/timeout.any.js",
     "streams/readable-streams/general.any.js",
+    "FileAPI/blob/Blob-constructor.any.js",
+    "xhr/formdata/constructor.any.js",
 )
 
 SPARSE_PATHS: tuple[str, ...] = (
@@ -37,6 +39,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "dom/events",
     "encoding",
     "fetch/data-urls/resources",
+    "FileAPI",
     "html/webappapis/atob",
     "html/webappapis/microtask-queuing",
     "html/webappapis/structured-clone",
@@ -46,6 +49,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "url",
     "WebCryptoAPI",
     "webidl",
+    "xhr",
 )
 
 
