@@ -34,10 +34,10 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 
 ## 2. Mechanical Verification Gates
 
-All changes **MUST** pass every applicable gate locally before pushing to `main` (or opening/merging a PR). Use `make verify` as the baseline pre-push gate, and `make verify-full` to run every check end-to-end:
+Every non-docs change **MUST** pass `make verify-full` locally before pushing to `main` (or opening/merging a PR). Strictly docs-only changes (matching the `ci.yml` docs-only allowlist without deleting `README.md`, `ROADMAP.md`, `LICENSE`, or `THIRD-PARTY-NOTICES.md`) only need `make changes-validate` (if `.changes/` changed) plus link/reference checks.
 
-- `make verify` — runs `make changes-validate`, `make test`, `make check-ratchets`, and `python3 scripts/check_ratchets.py --monotonic-only --base origin/main`.
-- `make verify-full` — runs `make verify`, `make test-san`, `make test-apps`, `make package`, and `make check-size`.
+- `make verify-full` — **required pre-push gate for all non-docs changes**; runs `make verify`, `make test-san`, `make test-apps`, `make package`, and `make check-size` sequentially.
+- `make verify` — fast inner-loop check while iterating (runs `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, and `make check-ratchets`); never a substitute for `make verify-full` before pushing.
 
 Individual gates:
 
@@ -51,7 +51,7 @@ Individual gates:
 3. `make check-builtins` — verifies `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte and enforces hygiene checks (no `eval()`, `new Function()`, or `node:*` imports).
 4. `make check-ratchets` (`scripts/check_ratchets.py`) — verifies `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json` against live `.cache/jam-wpt --json` and `.cache/jam-aot-conformance --json` outputs (and monotonicity vs `--base origin/main` locally via `make verify` and in CI on both `main` pushes and PRs).
 5. `make test` — runs `check` + `blood lint` + `blood test`.
-6. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Required before pushing to `main` (or merging a PR) for any change matching the CI sanitizer scope (`packages/`, `workspace.blood`, `Makefile`, `package.lock`, `tools/`, `scripts/{check_c,check_ratchets,setup_wpt,lib/{common,__init__}}.py`, or `.github/{actions/setup-blood,workflows/ci.yml}`).
+6. `make test-san` — runs `blood test --asan` and `blood test --ubsan`. Always run locally via `make verify-full` for every non-docs change; CI gates its `sanitizers` job on the `san_re` path filter in `.github/workflows/ci.yml`.
 
 ## 3. Test Organization & Formal Verification
 
@@ -70,10 +70,10 @@ Individual gates:
 
 ## 5. Git & Push-to-main Workflow
 
-- **Default workflow — push directly to `main`:** Run all applicable local verification gates (`make verify`, plus `make test-san`, `make test-apps`, and `make package && make check-size` as applicable) and complete the multi-angle adversarial audit ([`.agents/skills/land-changes/SKILL.md`](.agents/skills/land-changes/SKILL.md)) before pushing directly to `origin/main`. Never force-push `main`.
+- **Default workflow — push directly to `main`:** For every non-docs change, run `make verify-full` cleanly after the final edit (and again after rebasing if `origin/main` moved) and complete the multi-angle adversarial audit ([`.agents/skills/land-changes/SKILL.md`](.agents/skills/land-changes/SKILL.md)) before pushing directly to `origin/main`. Strictly docs-only changes only need `make changes-validate` (if `.changes/` changed) and link/reference checks. Never force-push `main`.
 - **Working directly on `main` vs. sibling `git worktree`s:**
   - For straightforward single-stream changes, you may edit, verify, commit, and push directly on `main` in the primary repository checkout (rebasing onto `origin/main` first if needed).
-  - For parallel sessions, multi-agent work, or longer experiments, use an isolated sibling `git worktree` (`git worktree add --no-track -b <topic> ../jam-<topic> origin/main`) so concurrent work does not collide. When ready to land directly onto `main`, rebase onto `origin/main`, re-verify locally, push directly (`git push origin HEAD:main`), fast-forward the primary checkout (`git -C <main-repo-dir> pull --ff-only origin main`), and remove the finished worktree and branch.
+  - For parallel sessions, multi-agent work, or longer experiments, use an isolated sibling `git worktree` (`git worktree add --no-track -b <topic> ../jam-<topic> origin/main`) so concurrent work does not collide. When ready to land directly onto `main`, rebase onto `origin/main`, re-run `make verify-full` for non-docs changes (plus `make gen-builtins` if builtins changed) or the docs-only checks for strictly docs-only changes, push directly (`git push origin HEAD:main`), fast-forward the primary checkout (`git -C <main-repo-dir> pull --ff-only origin main`), and remove the finished worktree and branch.
 - **Post-push CI & Pull Requests:**
   - CI runs on every push to `main`, on the automated Release PR (`release-pr/main` → `main`), and on external/manual PRs. If a direct push breaks `main` CI, fixing or reverting it is top priority. Before merging a Release PR, confirm `main` CI and the Release PR's `CI Gate` are both green.
   - Pull requests remain used for external contributor changes (enforced by GitHub's `Protect main` ruleset), automated Release PRs, and when explicitly requested by the user.

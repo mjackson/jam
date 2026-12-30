@@ -23,7 +23,7 @@ Objective targets, non-negotiable regression floors, and exact measurement comma
 
 ## Hard Regression Floors (Non-Negotiable Gates)
 
-A change does **not** ship if any applicable floor fails (run `make verify` as the pre-push baseline or `make verify-full` for every check end-to-end):
+A change does **not** ship if any applicable floor fails. Every non-docs change must pass `make verify-full` unconditionally before pushing to `main` or opening/merging a PR (`make verify` may be used for fast inner-loop checks while iterating):
 
 | Gate | Requirement | Command |
 | :--- | :--- | :--- |
@@ -32,8 +32,9 @@ A change does **not** ship if any applicable floor fails (run `make verify` as t
 | **Monotonic WPT, AOT & C ratchets** | Live outputs meet `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`, and ceilings/floors/manifest entries never regress vs. `origin/main` | `make check-ratchets` and `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` |
 | **Typecheck & lint** | 0 check errors, 0 `blood lint` findings across all workspace packages | `make check` and `make lint` |
 | **Tests & formal verification** | 100% passing unit tests, sibling `*_tests.blood` suites (`--all-reaching`), host fast-path regression assertions, Pure-AOT `.jam` size budgets, and `pkg/verify` state-machine specs | `make test` |
-| **Sanitizers** | Clean AddressSanitizer and UndefinedBehaviorSanitizer runs (mandatory for any change in the CI sanitizer scope: `packages/`, `workspace.blood`, `Makefile`, `package.lock`, `tools/`, `scripts/{check_c,check_ratchets,setup_wpt,lib/{common,__init__}}.py`, or `.github/{actions/setup-blood,workflows/ci.yml}`) | `make test-san` |
-| **Release binary & archive size** | Packaged `bin/jam` and `.tar.gz` stay within `scripts/binary_size_budgets.json` | `make check-size` (after `make package`) |
+| **Sanitizers** | Clean AddressSanitizer and UndefinedBehaviorSanitizer runs (always run locally via `make verify-full` for every non-docs change; CI gates its `sanitizers` job on the `san_re` path filter in `.github/workflows/ci.yml`) | `make test-san` |
+| **Real-world apps E2E** | Differential Layer 2 (Node ESM) + Layer 3 (Jam HTTP E2E + security) app suite passes (included in `make verify-full`) | `make test-apps` |
+| **Release package & binary size** | Relocatable release archive builds, passes relocated smoke test, and stays within `scripts/binary_size_budgets.json` (included in `make verify-full`) | `make package && make check-size` |
 | **Release-note parity** | Valid `.changes/` entries and lockstep 7-file version parity (when making user-facing changes) | `make changes-validate` |
 | **Isolation & fault containment** | Zero direct worker net/FS syscalls (forbidden syscalls terminate with `SIGSYS` on Linux zero-FS lockdown); zero cross-request or cross-tenant fault blast radius on OOM, timeout, or crash | Adversarial sandbox & fault tests |
 | **Official perf evidence** | Local runs (`make bench`, `bench/compare.py`) are **directional only**; official benchmark claims require paired isolated Linux runs via [run-benchmark](../run-benchmark/SKILL.md) (`bench/box/benchbox`) | `bench/box/benchbox` (with explicit user authorization for cloud infrastructure) |

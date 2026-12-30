@@ -26,15 +26,10 @@ End-to-end procedure for verifying, adversarially reviewing, and landing a chang
 
 ## Step 2 — Comprehensive Local Mechanical Gates (Required Before Pushing)
 
-Because the main workflow pushes directly to `main` without waiting on PR CI, local gates are the primary safety net. Run `git fetch origin --prune` first so monotonic ratchet checks compare against the latest `origin/main`, then run every applicable gate locally before pushing:
+Because the main workflow pushes directly to `main` without waiting on PR CI, local gates are the primary safety net. Run `git fetch origin --prune` first so monotonic ratchet checks compare against the latest `origin/main`, and run `make gen-builtins` if `packages/web/builtins/` sources or `manifest.json` changed:
 
-- `make gen-builtins` — when `packages/web/builtins/` sources or `manifest.json` changed
-- `make verify` — always required for non-docs changes (runs `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, and `make check-ratchets`)
-- `make test-san` — required when touching any path in the CI sanitizer scope (`packages/`, `workspace.blood`, `Makefile`, `package.lock`, `tools/`, `scripts/{check_c,check_ratchets,setup_wpt,lib/{common,__init__}}.py`, or `.github/{actions/setup-blood,workflows/ci.yml}`) (`--asan` and `--ubsan`)
-- `make test-apps` — required for non-docs changes touching bundling, module resolution, CLI, runtime globals, or Web APIs (CI runs `test-apps` on every non-docs push/PR)
-- `make package && make check-size` — CI runs packaging and binary-size checks on every non-docs push/PR; run locally whenever binary/archive size could grow or packaging/runtime/tooling changed
-- `make verify-full` — runs `verify`, `test-san`, `test-apps`, `package`, and `check-size` sequentially in one command (safe under `make -j`)
-- **Docs-only changes:** run `make changes-validate` (if `.changes/` changed) and verify relative links and references
+- **All non-docs changes (unconditional):** You **MUST** run `make verify-full` cleanly after your final edit before pushing. It runs the full suite sequentially (safe under `make -j`): `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, `make check-ratchets`, `make test-san`, `make test-apps`, `make package`, and `make check-size`. Do not substitute `make verify` or partial targets as the final pre-push gate (use `make verify` only for fast inner-loop checks while iterating).
+- **Strictly docs-only changes** (every modified, deleted, renamed — both old and new paths — and untracked new file matches the `ci.yml` docs-only allowlist and `README.md`, `ROADMAP.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.md` remain present): run `make changes-validate` (if `.changes/` changed) and verify relative links and references.
 
 Never suppress warnings, add `xfail`/`skip` entries for regressions, downgrade AOT tiers, or loosen any ceiling/floor to make a gate pass.
 
@@ -62,7 +57,7 @@ Pick **at least two non-overlapping angles** matching the diff (use **all three*
 ### Triage & Re-Verification
 - Inspect and verify every reported finding directly in the code.
 - Fix all real bugs, boundary violations, and ratchet loopholes (never dismiss real defects as "follow-ups" without user approval).
-- Re-run affected Step 2 gates after fixes.
+- Re-run `make verify-full` after fixes on any non-docs change (or the docs-only checks for strictly docs-only changes).
 - If fixes involved substantial logic or architectural changes, run a quick second audit pass over the updated diff.
 
 ## Step 4 — Human-Approval Boundary
@@ -77,7 +72,7 @@ Pause after local verification and adversarial review and ask the user to review
 
 ### Direct push allowed
 Routine changes strictly inside established boundaries (e.g., incremental Web API suites, AOT compiler improvements that only tighten ratchets, bug fixes, or docs updates) may be pushed directly to `main` once authorized by the user or `/goal` loop, **only after**:
-1. All applicable Step 2 local gates passed.
+1. `make verify-full` passed cleanly after the final edit (or the docs-only checks for strictly docs-only changes).
 2. At least two independent adversarial subagents audited the diff and all real findings are fixed.
 3. The branch is cleanly rebased onto `origin/main` with no conflicts.
 
@@ -88,14 +83,14 @@ Write concise, descriptive commit messages with zero AI/agent attribution. Never
 ### When working directly on `main`
 ```sh
 git fetch origin --prune && git rebase origin/main
-# If upstream moved, re-run affected Step 2 checks (and make gen-builtins if builtins changed)
+# If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
 git push origin main
 ```
 
 ### When working in a sibling worktree (`../jam-<topic>`)
 ```sh
 git fetch origin --prune && git rebase origin/main
-# If upstream moved, re-run affected Step 2 checks (and make gen-builtins if builtins changed)
+# If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
 git push origin HEAD:main
 git -C <main-repo-dir> fetch origin --prune
 git -C <main-repo-dir> pull --ff-only origin main
@@ -115,12 +110,13 @@ Use a PR when contributing from a fork/external account (enforced by GitHub's `P
 
 ```sh
 git fetch origin --prune && git rebase origin/main
+# If upstream moved (or conflicts were resolved) and this is a non-docs change, re-run make gen-builtins (if builtins changed) and make verify-full
 git push -u origin <topic>   # or --force-with-lease after rebasing
 gh pr create --base main --title "<concise title>" --body "<summary, ratchet/LOC deltas, adversarial audit summary, verification output>"
 gh pr checks <pr> --watch
 ```
 
-On CI failure, inspect logs with `gh run view <run-id> --log-failed`, fix the root cause (never skip tests or weaken ratchets), re-verify locally, and push. If the same CI failure repeats twice or appears flaky/environmental, stop and report to the user.
+On CI failure, inspect logs with `gh run view <run-id> --log-failed`, fix the root cause (never skip tests or weaken ratchets), re-run `make verify-full` on any non-docs change (or the docs-only checks for strictly docs-only changes), and push. If the same CI failure repeats twice or appears flaky/environmental, stop and report to the user.
 
 Once authorized to merge and `CI Gate` is green:
 

@@ -9,7 +9,8 @@ Local setup and common commands for working on `jam`. For user docs, see [README
   ```sh
   sudo apt-get update && sudo apt-get install -y clang lld binutils libssl-dev make git python3
   ```
-- **Optional:** `pnpm` (for `make test-apps`), Node.js & Go (for `make ts-upstream`), Bun (for `python3 bench/compare.py`).
+- **Required for non-docs verification (`make verify-full`):** `pnpm` and Node.js (for `make test-apps`).
+- **Optional:** Go (for `make ts-upstream`), Bun (for `python3 bench/compare.py`).
 
 ## Setup
 
@@ -42,13 +43,13 @@ make clean            # remove ./jam and .cache/jam-* binaries
 ### Verification Gates
 
 ```sh
-make verify            # pre-push baseline: changes-validate + test + check-ratchets + monotonic checks
-make verify-full       # full pre-push suite: verify + test-san + test-apps + package + check-size
+make verify-full       # required pre-push gate for all non-docs changes (verify + test-san + test-apps + package + check-size)
+make verify            # fast inner-loop check while iterating (changes-validate + test + check-ratchets + monotonic checks)
 make check             # check-c + check-builtins + blood check
 make check-c           # C allowlist, LOC ratchets, -Werror, nm -u, clang --analyze
 make lint              # check-c + blood lint
 make test              # check + blood lint + blood test --all-reaching
-make test-san          # blood test --asan and --ubsan (required for C/FFI/LLVM changes)
+make test-san          # blood test --asan and --ubsan (included in make verify-full; CI gates on ci.yml san_re)
 make check-ratchets    # verify WPT and AOT conformance ratchets against live runners
 make changes-validate  # validate .changes/ notes and version parity
 make changes-preview   # preview next version and CHANGELOG.md section
