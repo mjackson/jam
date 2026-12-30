@@ -922,12 +922,127 @@
     0
   );
 
-  // Publish helpers on private `ops._` for Streams / Fetch in later PRs.
+  // ---- ErrorEvent & reportError ----
+  const _errorEventState = new _WeakMap();
+  const _trustedErrorEventToken = Object.create(null);
+
+  function ErrorEvent(this: any): any {
+    if (!new.target) {
+      throw new _TypeError("Failed to construct 'ErrorEvent': Please use the 'new' operator.");
+    }
+    if (arguments.length >= 2 && arguments[0] === _trustedErrorEventToken) {
+      const info = arguments[1];
+      const self = _reflectConstruct(Event, [_trustedEventToken, "error"], new.target);
+      const evSt = _wmGet(_eventState, self);
+      if (evSt) evSt.cancelable = true;
+      _wmSet(_errorEventState, self, {
+        message: info.message,
+        filename: info.filename,
+        lineno: info.lineno,
+        colno: info.colno,
+        error: info.error,
+      });
+      return self;
+    }
+    if (arguments.length < 1) {
+      throw new _TypeError(
+        "Failed to construct 'ErrorEvent': 1 argument required, but only 0 present."
+      );
+    }
+    const initArgs = arguments.length >= 2 ? [arguments[0], arguments[1]] : [arguments[0]];
+    const self = _reflectConstruct(Event, initArgs, new.target);
+    const init =
+      arguments.length >= 2 ? _toWebIDLDictionary(arguments[1], "ErrorEvent") : null;
+    const message =
+      init && init.message !== undefined ? _toWebIDLString(init.message) : "";
+    const filename =
+      init && init.filename !== undefined ? _toWebIDLString(init.filename) : "";
+    const lineno =
+      init && init.lineno !== undefined ? (_Number(init.lineno) >>> 0) : 0;
+    const colno =
+      init && init.colno !== undefined ? (_Number(init.colno) >>> 0) : 0;
+    const error = init && init.error !== undefined ? init.error : null;
+    _wmSet(_errorEventState, self, { message, filename, lineno, colno, error });
+    return self;
+  }
+  _setProtoOf(ErrorEvent, Event);
+  _defineWebInterface(ErrorEvent, "ErrorEvent", Event.prototype);
+  _defineProperty(ErrorEvent, "length", {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  _defineWebGetter(ErrorEvent.prototype, "message", function (this: any): string {
+    const st = _wmGet(_errorEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.message;
+  });
+  _defineWebGetter(ErrorEvent.prototype, "filename", function (this: any): string {
+    const st = _wmGet(_errorEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.filename;
+  });
+  _defineWebGetter(ErrorEvent.prototype, "lineno", function (this: any): number {
+    const st = _wmGet(_errorEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.lineno;
+  });
+  _defineWebGetter(ErrorEvent.prototype, "colno", function (this: any): number {
+    const st = _wmGet(_errorEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.colno;
+  });
+  _defineWebGetter(ErrorEvent.prototype, "error", function (this: any): any {
+    const st = _wmGet(_errorEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.error;
+  });
+
+  function reportException(err: any): void {
+    let msg = "";
+    try {
+      if (err !== null && typeof err === "object" && "message" in err) {
+        msg = W.String(err.message);
+      } else {
+        msg = W.String(err);
+      }
+    } catch (_e) {
+      msg = "";
+    }
+    const ev = new ErrorEvent(_trustedErrorEventToken, {
+      message: msg,
+      filename: "",
+      lineno: 0,
+      colno: 0,
+      error: err,
+    });
+    const etSt = _wmGet(_etState, _g);
+    if (etSt) {
+      dispatchEventInternal(_g, etSt, ev);
+    }
+  }
+
+  function reportError(e: any): void {
+    if (arguments.length < 1) {
+      throw new _TypeError(
+        "Failed to execute 'reportError': 1 argument required, but only 0 present."
+      );
+    }
+    reportException(e);
+  }
+  _setFnMeta(reportError, "reportError", 1);
+  W.defineGlobal("reportError", reportError);
+
+  // Publish helpers on private `ops._` for Streams / Fetch / timers in later PRs.
   W.Event = Event;
   W.CustomEvent = CustomEvent;
+  W.ErrorEvent = ErrorEvent;
   W.EventTarget = EventTarget;
   W.AbortController = AbortController;
   W.AbortSignal = AbortSignal;
+  W.reportException = reportException;
   W.isAbortSignal = function (v: any): boolean {
     return _wmGet(_signalState, v) !== undefined;
   };
