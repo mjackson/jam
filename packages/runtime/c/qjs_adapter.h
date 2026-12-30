@@ -126,6 +126,7 @@ void jam_qjs_bridge_val_to_str(JamRequestCtx *req, uint64_t jam_val, const uint8
 uint64_t jam_qjs_bridge_box_f64(JamRequestCtx *req, double val);
 uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t len);
 uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val);
+uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv);
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
 

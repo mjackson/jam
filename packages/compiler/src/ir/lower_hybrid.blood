@@ -43,13 +43,7 @@ priv fn fn_has_uncaught_host_throw_risk(f: IrFunction) -> bool {
     for b in f.blocks {
         for inst in b.insts {
             match inst {
-                .ThrowErr { .. } | .ThrowErrStr { .. } | .UrlParse { .. }
-                | .BtoaStr { .. } | .AtobStr { .. } | .BytesNew { .. }
-                | .CryptoGetRandomValues { .. } | .StrRepeat { .. } | .WebAotOp { .. }
-                | .JsonBufAppendF64 { .. } | .QjsEvalVal { .. }
-                | .TaNew { .. } | .DvGet { .. } | .DvSet { .. }
-                | .GuardF64Add { .. } | .QjsBoxVal { .. } | .QjsGuardUnbox { .. } | .QjsEqScalar { .. } | .QjsAddVals { .. }
-                | .JamValToStr { .. } | .QjsFallbackFetch => {
+                .QjsEvalVal { .. } | .CallQjsExport { .. } | .QjsFallbackFetch => {
                     return true
                 },
                 _ => {},
@@ -133,7 +127,8 @@ priv fn reachable_has_throw_risk(
 }
 
 priv struct GuardEdit {
-    pos: u64
+    start: u64
+    end: u64
     orig_name: str
     text: str
 }
@@ -145,20 +140,9 @@ priv struct HybridThunkInfo {
     param_types: Vec<IrType>
 }
 
-priv fn build_guard_snippet(orig_name: str, param_names: [str], param_types: [IrType]) -> str {
-    let cond = ""
-    let call_args = ""
-    for i in 0..param_names.len() {
-        let p = param_names[i]
-        let tname = js_typeof_name(param_types[i])
-        if i > 0 { cond.push(" && "); call_args.push(", ") }
-        cond.push("typeof $p === \"$tname\"")
-        call_args.push(p)
-    }
-    if cond.is_empty() {
-        return ""
-    }
-    "if ($cond && typeof globalThis.$orig_name === \"function\") return globalThis.$orig_name($call_args);"
+priv struct HybridBindStmt {
+    orig_name: str
+    stmt: str
 }
 
 priv fn collect_hybrid_fn_decls(
@@ -166,55 +150,100 @@ priv fn collect_hybrid_fn_decls(
     tree: jam_ts.SyntaxTree,
     root: jam_ts.NodeId,
     filtered: Map<str, HybridThunkInfo>,
+    thunk_idx_map: Map<str, u64>,
     mut name_counts: Map<str, u64>,
     mut edits: Vec<GuardEdit>,
-) {
+    mut bindings: Vec<HybridBindStmt>,
+) -> u64 {
     // Only inspect top-level declarations directly under `root` (and direct export wrappers)
     // so nested functions with the same name are never rewritten.
+    let insert_pos: u64 = 0u64
+    let in_prologue = true
     for child in jam_ts.node_children(tree, root) {
         let ck = jam_ts.node_kind(tree, child)
+        if in_prologue {
+            if ck == .ImportDeclaration {
+                insert_pos = jam_ts.node_end(tree, child)
+                if insert_pos < text.len() && text.byte(insert_pos) == 59 { insert_pos += 1u64 }
+                continue
+            } else if ck == .ExpressionStatement && jam_ts.node_has_children(tree, child) {
+                let expr = jam_ts.node_first_child(tree, child)
+                if jam_ts.node_kind(tree, expr) == .StringLiteral {
+                    insert_pos = jam_ts.node_end(tree, child)
+                    if insert_pos < text.len() && text.byte(insert_pos) == 59 { insert_pos += 1u64 }
+                    continue
+                }
+            }
+            in_prologue = false
+        }
+        let export_kind: u8 = 0u8 // 0=plain, 1=export, 2=export default
         let fn_node_opt: Option<jam_ts.NodeId> = if ck == .FunctionDeclaration {
             .Some(child)
-        } else if ck is .ExportDeclaration | .ExportAssignment && jam_ts.node_has_children(tree, child) {
+        } else if ck == .ExportDeclaration && jam_ts.node_has_children(tree, child) {
             let inner = jam_ts.node_first_child(tree, child)
-            if jam_ts.node_kind(tree, inner) == .FunctionDeclaration { .Some(inner) } else { .None }
+            if jam_ts.node_kind(tree, inner) == .FunctionDeclaration {
+                export_kind = 1u8
+                .Some(inner)
+            } else { .None }
+        } else if ck == .ExportAssignment && jam_ts.node_has_children(tree, child) {
+            let inner = jam_ts.node_first_child(tree, child)
+            if jam_ts.node_kind(tree, inner) == .FunctionDeclaration {
+                export_kind = 2u8
+                .Some(inner)
+            } else { .None }
         } else {
             .None
         }
         if fn_node_opt is .Some(fn_node) {
             if first_of_kind_idx(tree, fn_node, .Identifier) is .Some(id_idx) {
-                let name = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, fn_node, id_idx))
-                if filtered.lookup(name) is .Some(info) {
-                    let prev = name_counts.lookup(info.orig_name) ?? 0u64
-                    name_counts.insert(info.orig_name.clone(), prev + 1u64)
-                    if first_of_kind_idx(tree, fn_node, .Block) is .Some(bidx) {
-                        let body = jam_ts.node_child(tree, fn_node, bidx)
-                        let brace_pos = jam_ts.node_start(tree, body)
-                        if brace_pos < text.len() && text.byte(brace_pos) == 123 { // '{'
-                            let snippet = build_guard_snippet(info.orig_name, info.param_names, info.param_types)
-                            if !snippet.is_empty() {
-                                edits.push(GuardEdit { pos: brace_pos + 1u64, orig_name: info.orig_name.clone(), text: move snippet })
+                let id_node = jam_ts.node_child(tree, fn_node, id_idx)
+                let decl_name = jam_ts.node_spelling(text, tree, id_node)
+                if filtered.lookup(decl_name) is .Some(info) {
+                    if thunk_idx_map.lookup(info.orig_name) is .Some(tidx) {
+                        let prev = name_counts.lookup(info.orig_name) ?? 0u64
+                        name_counts.insert(info.orig_name.clone(), prev + 1u64)
+                        let orig_fn_name = "__jam_orig_$decl_name"
+                        if export_kind != 0u8 {
+                            let es = jam_ts.node_start(tree, child)
+                            let fs = jam_ts.node_start(tree, fn_node)
+                            if es < fs {
+                                edits.push(GuardEdit { start: es, end: fs, orig_name: info.orig_name.clone(), text: "" })
                             }
                         }
+                        let ids = jam_ts.node_start(tree, id_node)
+                        let ide = jam_ts.node_end(tree, id_node)
+                        edits.push(GuardEdit { start: ids, end: ide, orig_name: info.orig_name.clone(), text: orig_fn_name.clone() })
+                        let bind_stmt = if export_kind == 1u8 {
+                            "export const $decl_name = __jam_bind_aot_thunk($tidx, $orig_fn_name);"
+                        } else if export_kind == 2u8 {
+                            "const $decl_name = __jam_bind_aot_thunk($tidx, $orig_fn_name); export default $decl_name;"
+                        } else {
+                            "const $decl_name = __jam_bind_aot_thunk($tidx, $orig_fn_name);"
+                        }
+                        bindings.push(HybridBindStmt { orig_name: info.orig_name.clone(), stmt: move bind_stmt })
                     }
                 }
             }
         }
     }
+    insert_pos
 }
 
 priv fn apply_guard_edits(src: str, mut edits: Vec<GuardEdit>) -> str {
     // Simple descending insertion sort (typically < 16 edits).
     for i in 1..edits.len() {
         let j = i
-        while j > 0 && edits[j].pos > edits[j - 1].pos {
-            let tmp_pos = edits[j].pos
+        while j > 0 && edits[j].start > edits[j - 1].start {
+            let tmp_s = edits[j].start
+            let tmp_e = edits[j].end
             let tmp_on = edits[j].orig_name.clone()
             let tmp_txt = edits[j].text.clone()
-            edits[j].pos = edits[j - 1].pos
+            edits[j].start = edits[j - 1].start
+            edits[j].end = edits[j - 1].end
             edits[j].orig_name = edits[j - 1].orig_name.clone()
             edits[j].text = edits[j - 1].text.clone()
-            edits[j - 1].pos = tmp_pos
+            edits[j - 1].start = tmp_s
+            edits[j - 1].end = tmp_e
             edits[j - 1].orig_name = move tmp_on
             edits[j - 1].text = move tmp_txt
             j -= 1
@@ -222,8 +251,8 @@ priv fn apply_guard_edits(src: str, mut edits: Vec<GuardEdit>) -> str {
     }
     let out = src.clone()
     for ed in edits {
-        if ed.pos <= out.len() {
-            out = "${out[0..ed.pos]}${ed.text}${out[ed.pos..out.len()]}"
+        if ed.start <= ed.end && ed.end <= out.len() {
+            out = "${out[0..ed.start]}${ed.text}${out[ed.end..out.len()]}"
         }
     }
     out
@@ -233,6 +262,7 @@ priv fn inject_hybrid_aot_guards(
     fallback_js: str,
     thunk_entries: Map<str, HybridThunkInfo>,
     unique_names: Set<str>,
+    thunk_idx_map: Map<str, u64>,
 ) -> str {
     if fallback_js.is_empty() || unique_names.is_empty() {
         return fallback_js.clone()
@@ -264,15 +294,24 @@ priv fn inject_hybrid_aot_guards(
     }
     let name_counts: Map<str, u64> = Map.new()
     let edits: Vec<GuardEdit> = []
-    collect_hybrid_fn_decls(fallback_js, parsed.tree, parsed.root, filtered, mut name_counts, mut edits)
-    if edits.is_empty() { return fallback_js.clone() }
+    let bindings: Vec<HybridBindStmt> = []
+    let insert_pos = collect_hybrid_fn_decls(fallback_js, parsed.tree, parsed.root, filtered, thunk_idx_map, mut name_counts, mut edits, mut bindings)
+    if edits.is_empty() || bindings.is_empty() { return fallback_js.clone() }
     let safe_edits: Vec<GuardEdit> = []
     for ed in edits {
         if (name_counts.lookup(ed.orig_name) ?? 0u64) == 1u64 {
-            safe_edits.push(GuardEdit { pos: ed.pos, orig_name: ed.orig_name.clone(), text: ed.text.clone() })
+            safe_edits.push(GuardEdit { start: ed.start, end: ed.end, orig_name: ed.orig_name.clone(), text: ed.text.clone() })
         }
     }
-    if safe_edits.is_empty() { return fallback_js.clone() }
+    let header = ""
+    for b in bindings {
+        if (name_counts.lookup(b.orig_name) ?? 0u64) == 1u64 {
+            header.push(b.stmt)
+            header.push("\n")
+        }
+    }
+    if safe_edits.is_empty() || header.is_empty() { return fallback_js.clone() }
+    safe_edits.push(GuardEdit { start: insert_pos, end: insert_pos, orig_name: "", text: "\n$header" })
     apply_guard_edits(fallback_js, mut safe_edits)
 }
 
@@ -513,7 +552,15 @@ pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
     let _ = thunk_owner
 
     if !unique_thunks.is_empty() && !m.fallback_js.is_empty() {
-        m.fallback_js = inject_hybrid_aot_guards(m.fallback_js, thunk_entries, unique_thunks)
+        let thunk_idx_map: Map<str, u64> = Map.new()
+        let tidx: u64 = 0
+        for fi in 0..m.functions.len() {
+            if m.functions[fi].emit_qjs_thunk {
+                thunk_idx_map.insert(m.functions[fi].name.clone(), tidx)
+                tidx += 1
+            }
+        }
+        m.fallback_js = inject_hybrid_aot_guards(m.fallback_js, thunk_entries, unique_thunks, thunk_idx_map)
     }
 
     let fid = m.frames.len().to_u32()
@@ -876,6 +923,7 @@ pub fn analyze_aot_source(path: str, source: str) -> AotAnalysisReport {
 
     if whole_ok && !m.fetch_entry_name.is_empty() {
         report.mode = "aot"
+        report.thunk_fns = 0
     } else if report.fetch_reason.is_empty() {
         if !whole_err.is_empty() {
             let (el, ec) = offset_to_line_col(source, whole_at)

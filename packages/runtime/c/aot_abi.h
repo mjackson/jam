@@ -8,7 +8,8 @@
 extern "C" {
 #endif
 
-#define JAM_AOT_ABI_VERSION 2u
+#define JAM_AOT_ABI_VERSION 3u
+#define JAM_DEOPT_SENTINEL UINT64_MAX
 #define JAM_SHADOW_STACK_MAX 64u
 
 /* JamWorkerDescriptor.flags bits */
@@ -194,7 +195,7 @@ struct JamHostApi {
         uint64_t hi
     );
     int32_t (*cancel_op)(JamRequestCtx *ctx, uint32_t op_id);   /* field 26 */
-    /* URL, Base64, Number, JSON, Math, String, Arena Array & Multi-type QJS bridge (fields 27-43) */
+    /* URL, Base64, Number, JSON, Math, String, Arena Array & Multi-type QJS bridge (fields 27-44) */
     int32_t (*url_parse_path_and_query)(                        /* field 27 */
         JamRequestCtx *ctx,
         const uint8_t *input_ptr, uint64_t input_len,
@@ -277,6 +278,7 @@ struct JamHostApi {
         const uint8_t *c_ptr, uint64_t c_len,
         const uint8_t **out_ptr, uint64_t *out_len
     );
+    uint64_t (*qjs_call_export)(JamRequestCtx *ctx, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv); /* field 44 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */

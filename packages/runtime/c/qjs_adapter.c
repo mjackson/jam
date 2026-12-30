@@ -88,10 +88,12 @@ struct JamQjsContext {
     size_t req_handle_count;
     size_t req_handle_cap;
     size_t req_handle_active;
-    /* Registered AOT dual-entrypoint thunks indexed by JS_NewCFunctionMagic magic. */
+    /* Registered AOT dual-entrypoint thunks indexed by JS_NewCFunctionData magic. */
     JamQjsThunkFn *thunks;
+    uint8_t *thunk_arities;
     size_t thunk_count;
     size_t thunk_cap;
+    uint8_t thunk_binder_installed;
     /* Push-based scheduler event outbox (borrowed from JamWorkerRt, or owned_outbox standalone). */
     JamSchedOutbox *owned_outbox;
     JamSchedOutbox *outbox;
@@ -811,8 +813,11 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     ctx->req_handle_cap = 0;
     free(ctx->thunks);
     ctx->thunks = NULL;
+    free(ctx->thunk_arities);
+    ctx->thunk_arities = NULL;
     ctx->thunk_count = 0;
     ctx->thunk_cap = 0;
+    ctx->thunk_binder_installed = 0;
     if (ctx->rt) {
         JS_SetInterruptHandler(ctx->rt, NULL, NULL);
     }
@@ -824,49 +829,36 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     free(ctx);
 }
 
+static void log_qjs_exc(JSContext *js_ctx, const char *prefix);
+static void delete_thunk_binder(JamQjsContext *ctx) {
+    if (!ctx || !ctx->ctx || !ctx->thunk_binder_installed) return;
+    ctx->thunk_binder_installed = 0;
+    JSValue g = JS_GetGlobalObject(ctx->ctx);
+    JSAtom a = JS_NewAtom(ctx->ctx, "__jam_bind_aot_thunk");
+    (void)JS_DeleteProperty(ctx->ctx, g, a, 0);
+    JS_FreeAtom(ctx->ctx, a);
+    JS_FreeValue(ctx->ctx, g);
+}
+
 int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename) {
-    if (!ctx || !ctx->ctx || !code || code_len > 64u * 1024u * 1024u) {
-        return -1;
-    }
+    if (!ctx || !ctx->ctx || !code || code_len > 64u * 1024u * 1024u) { delete_thunk_binder(ctx); return -1; }
     JS_UpdateStackTop(ctx->rt);
     char *buf = (char *)malloc(code_len + 1);
-    if (!buf) {
-        return -2;
-    }
+    if (!buf) { delete_thunk_binder(ctx); return -2; }
     memcpy(buf, code, code_len);
     buf[code_len] = '\0';
     JSValue val = JS_Eval(ctx->ctx, buf, code_len, filename ? filename : "<bundle>", JS_EVAL_TYPE_GLOBAL);
     free(buf);
-    if (JS_IsException(val)) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        const char *msg = JS_ToCString(ctx->ctx, exc);
-        if (msg) {
-            fprintf(stderr, "jam_qjs_load_script error: %s\n", msg);
-            JS_FreeCString(ctx->ctx, msg);
-        } else if (JS_HasException(ctx->ctx)) {
-            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
-        }
-        JS_FreeValue(ctx->ctx, exc);
-        return -3;
-    }
+    delete_thunk_binder(ctx);
+    if (JS_IsException(val)) { log_qjs_exc(ctx->ctx, "jam_qjs_load_script error"); return -3; }
     JS_FreeValue(ctx->ctx, val);
     return 0;
 }
 
-int32_t jam_qjs_compile_bytecode(
-    const uint8_t *code,
-    size_t code_len,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len
-) {
-    if (!code || !out_len || code_len > 64u * 1024u * 1024u) {
-        return -1;
-    }
+int32_t jam_qjs_compile_bytecode(const uint8_t *code, size_t code_len, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    if (!code || !out_len || code_len > 64u * 1024u * 1024u) return -1;
     JSRuntime *rt = JS_NewRuntime();
-    if (!rt) {
-        return -2;
-    }
+    if (!rt) return -2;
     JS_SetMaxStackSize(rt, 1024 * 1024);
     JSContext *ctx = JS_NewContextRaw(rt);
     if (!ctx || JS_AddIntrinsicBaseObjects(ctx) < 0 || JS_AddIntrinsicEval(ctx) < 0 || JS_AddIntrinsicBigInt(ctx) < 0) {
@@ -876,45 +868,23 @@ int32_t jam_qjs_compile_bytecode(
     }
     JS_AddIntrinsicRegExpCompiler(ctx);
     char *src = (char *)malloc(code_len + 1);
-    if (!src) {
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return -4;
-    }
+    if (!src) { JS_FreeContext(ctx); JS_FreeRuntime(rt); return -4; }
     memcpy(src, code, code_len);
     src[code_len] = '\0';
-
     JSValue obj = JS_Eval(ctx, src, code_len, "<jam:bundle>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
     free(src);
     if (JS_IsException(obj)) {
-        JSValue exc = JS_GetException(ctx);
-        const char *msg = JS_ToCString(ctx, exc);
-        if (msg) {
-            fprintf(stderr, "jam_qjs_compile_bytecode error: %s\n", msg);
-            JS_FreeCString(ctx, msg);
-        }
-        JS_FreeValue(ctx, exc);
+        log_qjs_exc(ctx, "jam_qjs_compile_bytecode error");
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
         return -5;
     }
-
     size_t bc_len = 0;
     uint8_t *bc = JS_WriteObject(ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
     JS_FreeValue(ctx, obj);
-    if (!bc) {
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return -6;
-    }
-
+    if (!bc) { JS_FreeContext(ctx); JS_FreeRuntime(rt); return -6; }
     *out_len = bc_len;
-    int32_t rc = 0;
-    if (out_buf && bc_len <= out_cap) {
-        memcpy(out_buf, bc, bc_len);
-    } else {
-        rc = -7;
-    }
+    int32_t rc = (out_buf && bc_len <= out_cap) ? (memcpy(out_buf, bc, bc_len), 0) : -7;
     js_free(ctx, bc);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
@@ -922,36 +892,13 @@ int32_t jam_qjs_compile_bytecode(
 }
 
 int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len) {
-    if (!ctx || !ctx->ctx || !bc || bc_len == 0) {
-        return -1;
-    }
+    if (!ctx || !ctx->ctx || !bc || bc_len == 0) { delete_thunk_binder(ctx); return -1; }
     JS_UpdateStackTop(ctx->rt);
     JSValue obj = JS_ReadObject(ctx->ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
-    if (JS_IsException(obj)) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        const char *msg = JS_ToCString(ctx->ctx, exc);
-        if (msg) {
-            fprintf(stderr, "jam_qjs_load_bytecode read error: %s\n", msg);
-            JS_FreeCString(ctx->ctx, msg);
-        } else if (JS_HasException(ctx->ctx)) {
-            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
-        }
-        JS_FreeValue(ctx->ctx, exc);
-        return -2;
-    }
+    if (JS_IsException(obj)) { delete_thunk_binder(ctx); log_qjs_exc(ctx->ctx, "jam_qjs_load_bytecode read error"); return -2; }
     JSValue val = JS_EvalFunction(ctx->ctx, obj);
-    if (JS_IsException(val)) {
-        JSValue exc = JS_GetException(ctx->ctx);
-        const char *msg = JS_ToCString(ctx->ctx, exc);
-        if (msg) {
-            fprintf(stderr, "jam_qjs_load_bytecode eval error: %s\n", msg);
-            JS_FreeCString(ctx->ctx, msg);
-        } else if (JS_HasException(ctx->ctx)) {
-            JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
-        }
-        JS_FreeValue(ctx->ctx, exc);
-        return -3;
-    }
+    delete_thunk_binder(ctx);
+    if (JS_IsException(val)) { log_qjs_exc(ctx->ctx, "jam_qjs_load_bytecode eval error"); return -3; }
     JS_FreeValue(ctx->ctx, val);
     return 0;
 }
@@ -1202,49 +1149,31 @@ int32_t jam_qjs_compile_script_bytecode(
 }
 
 int32_t jam_qjs_load_module_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len) {
-    if (!ctx || !ctx->ctx || !bc || bc_len == 0u) {
-        return -1;
-    }
+    if (!ctx || !ctx->ctx || !bc || bc_len == 0u) { delete_thunk_binder(ctx); return -1; }
     JS_UpdateStackTop(ctx->rt);
     JSValue obj = JS_ReadObject(ctx->ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
-    if (JS_IsException(obj)) {
-        log_qjs_exc(ctx->ctx, "jam_qjs_load_module_bytecode read error");
-        return -2;
-    }
-    return eval_and_bind_module(ctx, obj, "jam_qjs_load_module_bytecode");
+    if (JS_IsException(obj)) { delete_thunk_binder(ctx); log_qjs_exc(ctx->ctx, "jam_qjs_load_module_bytecode read error"); return -2; }
+    int32_t rc = eval_and_bind_module(ctx, obj, "jam_qjs_load_module_bytecode");
+    delete_thunk_binder(ctx);
+    return rc;
 }
 
 int32_t jam_qjs_load_module_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename) {
-    if (!ctx || !ctx->ctx || !code || code_len > 64u * 1024u * 1024u) {
-        return -1;
-    }
+    if (!ctx || !ctx->ctx || !code || code_len > 64u * 1024u * 1024u) { delete_thunk_binder(ctx); return -1; }
     JS_UpdateStackTop(ctx->rt);
     char *buf = (char *)malloc(code_len + 1u);
-    if (!buf) {
-        return -2;
-    }
+    if (!buf) { delete_thunk_binder(ctx); return -2; }
     memcpy(buf, code, code_len);
     buf[code_len] = '\0';
-    JSValue obj = JS_Eval(
-        ctx->ctx,
-        buf,
-        code_len,
-        filename ? filename : "<jam:bundle>",
-        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
-    );
+    JSValue obj = JS_Eval(ctx->ctx, buf, code_len, filename ? filename : "<jam:bundle>", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     free(buf);
-    if (JS_IsException(obj)) {
-        log_qjs_exc(ctx->ctx, "jam_qjs_load_module_script compile error");
-        return -3;
-    }
-    return eval_and_bind_module(ctx, obj, "jam_qjs_load_module_script");
+    if (JS_IsException(obj)) { delete_thunk_binder(ctx); log_qjs_exc(ctx->ctx, "jam_qjs_load_module_script compile error"); return -3; }
+    int32_t rc = eval_and_bind_module(ctx, obj, "jam_qjs_load_module_script");
+    delete_thunk_binder(ctx);
+    return rc;
 }
 
-void jam_qjs_run_gc(JamQjsContext *ctx) {
-    if (ctx && ctx->rt) {
-        JS_RunGC(ctx->rt);
-    }
-}
+void jam_qjs_run_gc(JamQjsContext *ctx) { if (ctx && ctx->rt) JS_RunGC(ctx->rt); }
 
 static JAM_NO_SANITIZE_FUNCTION uint64_t call_jam_worker_thunk(
     JamQjsThunkFn fn, JamRequestCtx *ctx, uint32_t argc, const uint64_t *argv
@@ -1253,73 +1182,73 @@ static JAM_NO_SANITIZE_FUNCTION uint64_t call_jam_worker_thunk(
 }
 
 static JSValue qjs_aot_thunk_trampoline(
-    JSContext *js_ctx,
-    JSValueConst this_val,
-    int argc,
-    JSValueConst *argv,
-    int magic
+    JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValueConst *func_data
 ) {
-    (void)this_val;
     JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
-    if (!qctx || !qctx->active_req || magic < 0 || (size_t)magic >= qctx->thunk_count) {
-        return JS_UNDEFINED;
-    }
-    JamQjsThunkFn thunk_fn = qctx->thunks[magic];
-    if (!thunk_fn) {
-        return JS_UNDEFINED;
+    if (!qctx || !qctx->active_req || magic < 0 || (size_t)magic >= qctx->thunk_count || !qctx->thunks[magic]) {
+        return (func_data && JS_IsFunction(js_ctx, func_data[0]))
+            ? JS_Call(js_ctx, func_data[0], this_val, argc, argv) : JS_UNDEFINED;
     }
     uint64_t handles[16];
     uint32_t n = argc > 16 ? 16u : (uint32_t)(argc > 0 ? argc : 0);
-    for (uint32_t i = 0; i < n; i++) {
-        handles[i] = track_jsval(qctx, JS_DupValue(js_ctx, argv[i]));
-    }
-    uint64_t ret_h = call_jam_worker_thunk(thunk_fn, qctx->active_req, n, handles);
+    for (uint32_t i = 0; i < n; i++) handles[i] = track_jsval(qctx, JS_DupValue(js_ctx, argv[i]));
+    int32_t prev_ready = qctx->active_req->res_ready;
+    uint64_t ret_h = call_jam_worker_thunk(qctx->thunks[magic], qctx->active_req, n, handles);
     if (qctx->active_req->has_exception) {
         const char *msg = qctx->active_req->exc_msg_ptr ? (const char *)qctx->active_req->exc_msg_ptr : "AOT exception";
         uint64_t raw_len = qctx->active_req->exc_msg_ptr ? qctx->active_req->exc_msg_len : (uint64_t)strlen(msg);
         int mlen = raw_len > (uint64_t)INT_MAX ? INT_MAX : (int)raw_len;
-        return JS_ThrowInternalError(js_ctx, "%.*s", mlen, msg);
+        int32_t is_to = qctx->active_req->is_timeout;
+        qctx->active_req->has_exception = 0;
+        qctx->active_req->exc_msg_ptr = NULL;
+        qctx->active_req->exc_msg_len = 0;
+        if (!prev_ready && !is_to) { qctx->active_req->res_ready = 0; qctx->active_req->res_status = 200; qctx->active_req->res_body_ptr = NULL; qctx->active_req->res_body_len = 0; }
+        return is_to ? JS_ThrowInternalError(js_ctx, "%.*s", mlen, msg) : JS_ThrowPlainError(js_ctx, "%.*s", mlen, msg);
+    }
+    if (ret_h == JAM_DEOPT_SENTINEL) {
+        return (func_data && JS_IsFunction(js_ctx, func_data[0]))
+            ? JS_Call(js_ctx, func_data[0], this_val, argc, argv) : JS_UNDEFINED;
     }
     return JS_DupValue(js_ctx, lookup_jsval(qctx, ret_h));
 }
 
+static JSValue qjs_bind_aot_thunk(JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
+    int32_t idx = -1;
+    if (!qctx || argc < 2 || JS_ToInt32(js_ctx, &idx, argv[0]) != 0 || idx < 0 ||
+        (size_t)idx >= qctx->thunk_count || !JS_IsFunction(js_ctx, argv[1])) {
+        return JS_ThrowTypeError(js_ctx, "invalid AOT thunk bind");
+    }
+    JSValueConst orig = argv[1];
+    return JS_NewCFunctionData(js_ctx, qjs_aot_thunk_trampoline, (int)qctx->thunk_arities[idx], idx, 1, &orig);
+}
+
 int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry) {
-    if (!ctx || !ctx->ctx || !entry || !entry->name || !entry->thunk_fn) {
-        return -1;
-    }
-    if (ctx->thunk_count >= 32767u || entry->arity > 16u) {
-        return -5;
-    }
+    if (!ctx || !ctx->ctx || !entry || !entry->name || !entry->thunk_fn) return -1;
+    if (ctx->thunk_count >= 32767u || entry->arity > 16u) return -5;
     if (ctx->thunk_count == ctx->thunk_cap) {
         size_t next_cap = ctx->thunk_cap == 0 ? 8 : ctx->thunk_cap * 2;
         JamQjsThunkFn *grown = (JamQjsThunkFn *)realloc(ctx->thunks, next_cap * sizeof(*grown));
-        if (!grown) {
-            return -2;
-        }
+        if (!grown) return -2;
         ctx->thunks = grown;
+        uint8_t *ar = (uint8_t *)realloc(ctx->thunk_arities, next_cap * sizeof(*ar));
+        if (!ar) return -2;
+        ctx->thunk_arities = ar;
         ctx->thunk_cap = next_cap;
     }
-    int magic = (int)ctx->thunk_count;
-    ctx->thunks[ctx->thunk_count++] = entry->thunk_fn;
-
-    JSValue fn = JS_NewCFunctionMagic(
-        ctx->ctx,
-        qjs_aot_thunk_trampoline,
-        entry->name,
-        (int)entry->arity,
-        JS_CFUNC_generic_magic,
-        magic
-    );
-    if (JS_IsException(fn)) {
-        JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
-        return -3;
-    }
-    JSValue global = JS_GetGlobalObject(ctx->ctx);
-    int set_rc = JS_SetPropertyStr(ctx->ctx, global, entry->name, fn);
-    JS_FreeValue(ctx->ctx, global);
-    if (set_rc < 0) {
-        JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx));
-        return -4;
+    size_t idx = ctx->thunk_count++;
+    ctx->thunks[idx] = entry->thunk_fn;
+    ctx->thunk_arities[idx] = (uint8_t)entry->arity;
+    if (!ctx->thunk_binder_installed) {
+        JSValue b = JS_NewCFunction(ctx->ctx, qjs_bind_aot_thunk, "__jam_bind_aot_thunk", 2);
+        if (JS_IsException(b)) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -3; }
+        JSValue g = JS_GetGlobalObject(ctx->ctx);
+        int rc = JS_SetPropertyStr(ctx->ctx, g, "__jam_bind_aot_thunk", b);
+        JS_FreeValue(ctx->ctx, g);
+        if (rc < 0) { JS_FreeValue(ctx->ctx, JS_GetException(ctx->ctx)); return -4; }
+        ctx->thunk_binder_installed = 1;
     }
     return 0;
 }
@@ -1614,13 +1543,61 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 }
 
 uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val) {
-    if (!req || !req->qjs_ctx) {
-        return 0;
-    }
-    return track_jsval(req->qjs_ctx, JS_NewBool(req->qjs_ctx->ctx, val ? 1 : 0));
+    return (!req || !req->qjs_ctx) ? 0 : track_jsval(req->qjs_ctx, JS_NewBool(req->qjs_ctx->ctx, val ? 1 : 0));
 }
 
 static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req);
+uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv) {
+    if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx || !name_ptr || name_len == 0u || name_len >= 256u || argc > 16u || (argc > 0u && !argv)) return 0;
+    JamQjsContext *qctx = req->qjs_ctx;
+    JSContext *js_ctx = qctx->ctx;
+    char cname[256];
+    memcpy(cname, name_ptr, (size_t)name_len);
+    cname[name_len] = '\0';
+    JSValue global = JS_GetGlobalObject(js_ctx), this_obj = global, fn = JS_UNDEFINED;
+    if (JS_IsObject(qctx->entry_obj)) {
+        fn = JS_GetPropertyStr(js_ctx, qctx->entry_obj, cname);
+        if (JS_IsException(fn)) { capture_qjs_exception(req, js_ctx); JS_FreeValue(js_ctx, global); return 0; }
+        if (!JS_IsUndefined(fn)) this_obj = qctx->entry_obj;
+    }
+    if (JS_IsUndefined(fn)) {
+        fn = JS_GetPropertyStr(js_ctx, global, cname);
+        if (JS_IsException(fn)) { capture_qjs_exception(req, js_ctx); JS_FreeValue(js_ctx, global); return 0; }
+    }
+    if (!JS_IsFunction(js_ctx, fn)) {
+        JS_FreeValue(js_ctx, fn);
+        JS_FreeValue(js_ctx, global);
+        (void)JS_ThrowTypeError(js_ctx, "QJS export '%s' is not a function", cname);
+        capture_qjs_exception(req, js_ctx);
+        return 0;
+    }
+    JSValue jargs[16];
+    for (uint32_t i = 0; i < argc; i++) jargs[i] = lookup_jsval(qctx, argv[i]);
+    JSValue res = JS_Call(js_ctx, fn, this_obj, (int)argc, jargs);
+    JS_FreeValue(js_ctx, fn);
+    JS_FreeValue(js_ctx, global);
+    if (JS_IsException(res)) { capture_qjs_exception(req, js_ctx); return 0; }
+    JSPromiseStateEnum pst = JS_PromiseState(js_ctx, res);
+    if (pst == JS_PROMISE_PENDING) {
+        if (drain_qjs_jobs(qctx, req) < 0) { JS_FreeValue(js_ctx, res); return 0; }
+        pst = JS_PromiseState(js_ctx, res);
+    }
+    if (pst == JS_PROMISE_FULFILLED) {
+        JSValue inner = JS_PromiseResult(js_ctx, res);
+        JS_FreeValue(js_ctx, res);
+        res = inner;
+    } else if (pst == JS_PROMISE_REJECTED) {
+        JSValue reason = JS_PromiseResult(js_ctx, res);
+        JS_FreeValue(js_ctx, res);
+        report_qjs_error_value(req, js_ctx, reason, "JS Exception", 1);
+        return 0;
+    } else if (pst == JS_PROMISE_PENDING) {
+        JS_FreeValue(js_ctx, res);
+        jam_qjs_format_merged_stack(req, "unresolved Promise in QJS export call", NULL);
+        return 0;
+    }
+    return track_jsval(qctx, res);
+}
 
 static void res_stream_reset(JamQjsContext *qctx) {
     if (!qctx) return;

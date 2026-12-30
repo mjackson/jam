@@ -1062,6 +1062,7 @@ static const JamHostApi g_default_host_api = {
     .qjs_guard_bool = jam_qjs_bridge_guard_bool,
     .qjs_box_bool = jam_qjs_bridge_box_bool,
     .web_aot_op = host_web_aot_op,
+    .qjs_call_export = jam_qjs_bridge_call_export,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -1097,7 +1098,8 @@ _Static_assert(offsetof(JamHostApi, qjs_guard_str) == 312u, "JamHostApi.qjs_guar
 _Static_assert(offsetof(JamHostApi, qjs_guard_bool) == 320u, "JamHostApi.qjs_guard_bool offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_box_bool) == 328u, "JamHostApi.qjs_box_bool offset drift");
 _Static_assert(offsetof(JamHostApi, web_aot_op) == 336u, "JamHostApi.web_aot_op offset drift");
-_Static_assert(sizeof(JamHostApi) == 344u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, qjs_call_export) == 344u, "JamHostApi.qjs_call_export offset drift");
+_Static_assert(sizeof(JamHostApi) == 352u, "JamHostApi size drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
