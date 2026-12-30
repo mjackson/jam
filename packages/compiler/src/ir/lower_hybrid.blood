@@ -1,0 +1,926 @@
+namespace jam_compiler
+
+pub fn is_profitable_qjs_thunk(f: IrFunction) -> bool {
+    let inst_count: u64 = 0
+    for b in f.blocks {
+        inst_count += b.insts.len()
+        match b.term {
+            .Br { target } => {
+                if target <= b.id { return true }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if then_bb <= b.id || else_bb <= b.id { return true }
+            },
+            _ => {},
+        }
+        for inst in b.insts {
+            if inst is .CallDirect { .. } { return true }
+        }
+    }
+    inst_count >= 8
+}
+
+pub fn collect_fn_callees(f: IrFunction) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .CallDirect { callee, .. } | .AwaitCall { callee, .. } => {
+                    if !seen.contains(callee) {
+                        seen.insert(callee.clone())
+                        out.push(callee.clone())
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    move out
+}
+
+priv fn fn_has_uncaught_host_throw_risk(f: IrFunction) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ThrowErr { .. } | .ThrowErrStr { .. } | .UrlParse { .. }
+                | .BtoaStr { .. } | .AtobStr { .. } | .BytesNew { .. }
+                | .CryptoGetRandomValues { .. } | .StrRepeat { .. } | .WebAotOp { .. } | .QjsEvalVal { .. }
+                | .TaNew { .. } | .DvGet { .. } | .DvSet { .. }
+                | .GuardF64Add { .. } | .JamValToStr { .. } | .QjsFallbackFetch => {
+                    return true
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn rewrite_fn_callees(mut f: IrFunction, rename_map: Map<str, str>) {
+    if rename_map.is_empty() { return }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let needs_rewrite = match f.blocks[bi].insts[ii] {
+                .CallDirect { callee, .. } | .AwaitCall { callee, .. } => rename_map.contains(callee),
+                _ => false,
+            }
+            if needs_rewrite {
+                let old = std.mem.replace(mut f.blocks[bi].insts[ii], IrInst.QjsFallbackFetch)
+                let next_inst = match old {
+                    .CallDirect { dst, callee, args, ret_ty } => {
+                        let rn = if rename_map.lookup(callee) is .Some(m) { m.clone() } else { callee }
+                        IrInst.CallDirect { dst, callee: rn, args, ret_ty }
+                    },
+                    .AwaitCall { dst, callee, args, ret_ty } => {
+                        let rn = if rename_map.lookup(callee) is .Some(m) { m.clone() } else { callee }
+                        IrInst.AwaitCall { dst, callee: rn, args, ret_ty }
+                    },
+                    other => other,
+                }
+                f.blocks[bi].insts[ii] = move next_inst
+            }
+        }
+    }
+}
+
+priv fn prune_dead_callees(
+    callees_by_idx: Vec<Vec<str>>,
+    cand_idx: Map<str, u64>,
+    mut alive: Vec<bool>,
+) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..alive.len() {
+            if !alive[i] { continue }
+            for c in callees_by_idx[i] {
+                let ok = if cand_idx.lookup(c) is .Some(ci) { alive[ci] } else { false }
+                if !ok {
+                    alive[i] = false
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn reachable_has_throw_risk(
+    start_idx: u64,
+    callees_by_idx: Vec<Vec<str>>,
+    cand_idx: Map<str, u64>,
+    throw_risk: Vec<bool>,
+    alive: Vec<bool>,
+) -> bool {
+    let visited: Set<u64> = Set.new()
+    let stack: Vec<u64> = [start_idx]
+    while !stack.is_empty() {
+        let cur_opt: Option<u64> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+        let cur = cur_opt ?? { break }
+        if visited.contains(cur) { continue }
+        visited.insert(cur)
+        if !alive[cur] || throw_risk[cur] { return true }
+        for c in callees_by_idx[cur] {
+            if cand_idx.lookup(c) is .Some(ci) {
+                if !visited.contains(ci) { stack.push(ci) }
+            }
+        }
+    }
+    false
+}
+
+priv struct GuardEdit {
+    pos: u64
+    orig_name: str
+    text: str
+}
+
+priv struct HybridThunkInfo {
+    orig_name: str
+    mod_id: u64
+    param_names: Vec<str>
+    param_types: Vec<IrType>
+}
+
+priv fn build_guard_snippet(orig_name: str, param_names: [str], param_types: [IrType]) -> str {
+    let cond = ""
+    let call_args = ""
+    for i in 0..param_names.len() {
+        let p = param_names[i]
+        let tname = js_typeof_name(param_types[i])
+        if i > 0 { cond.push(" && "); call_args.push(", ") }
+        cond.push("typeof $p === \"$tname\"")
+        call_args.push(p)
+    }
+    if cond.is_empty() {
+        return ""
+    }
+    "if ($cond && typeof globalThis.$orig_name === \"function\") return globalThis.$orig_name($call_args);"
+}
+
+priv fn collect_hybrid_fn_decls(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    root: jam_ts.NodeId,
+    filtered: Map<str, HybridThunkInfo>,
+    mut name_counts: Map<str, u64>,
+    mut edits: Vec<GuardEdit>,
+) {
+    // Only inspect top-level declarations directly under `root` (and direct export wrappers)
+    // so nested functions with the same name are never rewritten.
+    for child in jam_ts.node_children(tree, root) {
+        let ck = jam_ts.node_kind(tree, child)
+        let fn_node_opt: Option<jam_ts.NodeId> = if ck == .FunctionDeclaration {
+            .Some(child)
+        } else if ck is .ExportDeclaration | .ExportAssignment && jam_ts.node_has_children(tree, child) {
+            let inner = jam_ts.node_first_child(tree, child)
+            if jam_ts.node_kind(tree, inner) == .FunctionDeclaration { .Some(inner) } else { .None }
+        } else {
+            .None
+        }
+        if fn_node_opt is .Some(fn_node) {
+            if first_of_kind_idx(tree, fn_node, .Identifier) is .Some(id_idx) {
+                let name = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, fn_node, id_idx))
+                if filtered.lookup(name) is .Some(info) {
+                    let prev = name_counts.lookup(info.orig_name) ?? 0u64
+                    name_counts.insert(info.orig_name.clone(), prev + 1u64)
+                    if first_of_kind_idx(tree, fn_node, .Block) is .Some(bidx) {
+                        let body = jam_ts.node_child(tree, fn_node, bidx)
+                        let brace_pos = jam_ts.node_start(tree, body)
+                        if brace_pos < text.len() && text.byte(brace_pos) == 123 { // '{'
+                            let snippet = build_guard_snippet(info.orig_name, info.param_names, info.param_types)
+                            if !snippet.is_empty() {
+                                edits.push(GuardEdit { pos: brace_pos + 1u64, orig_name: info.orig_name.clone(), text: move snippet })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_guard_edits(src: str, mut edits: Vec<GuardEdit>) -> str {
+    // Simple descending insertion sort (typically < 16 edits).
+    for i in 1..edits.len() {
+        let j = i
+        while j > 0 && edits[j].pos > edits[j - 1].pos {
+            let tmp_pos = edits[j].pos
+            let tmp_on = edits[j].orig_name.clone()
+            let tmp_txt = edits[j].text.clone()
+            edits[j].pos = edits[j - 1].pos
+            edits[j].orig_name = edits[j - 1].orig_name.clone()
+            edits[j].text = edits[j - 1].text.clone()
+            edits[j - 1].pos = tmp_pos
+            edits[j - 1].orig_name = move tmp_on
+            edits[j - 1].text = move tmp_txt
+            j -= 1
+        }
+    }
+    let out = src.clone()
+    for ed in edits {
+        if ed.pos <= out.len() {
+            out = "${out[0..ed.pos]}${ed.text}${out[ed.pos..out.len()]}"
+        }
+    }
+    out
+}
+
+priv fn inject_hybrid_aot_guards(
+    fallback_js: str,
+    thunk_entries: Map<str, HybridThunkInfo>,
+    unique_names: Set<str>,
+) -> str {
+    if fallback_js.is_empty() || unique_names.is_empty() {
+        return fallback_js.clone()
+    }
+    let parsed_opt: Option<jam_ts.Parsed> = try {
+        .Some(jam_ts.parse(fallback_js, jam_ts.ParseOptions { javascript: true, jsx: false })?)
+    } catch {
+        jam_ts.Unsupported { .. } => .None,
+    }
+    let parsed = parsed_opt ?? { return fallback_js.clone() }
+    let filtered: Map<str, HybridThunkInfo> = Map.new()
+    for name in thunk_entries.keys() {
+        if unique_names.contains(name) {
+            if thunk_entries.lookup(name) is .Some(info) {
+                filtered.insert(name.clone(), HybridThunkInfo {
+                    orig_name: info.orig_name.clone(),
+                    mod_id: info.mod_id,
+                    param_names: info.param_names.clone(),
+                    param_types: info.param_types.clone(),
+                })
+                filtered.insert("__jam_m${info.mod_id}_${info.orig_name}", HybridThunkInfo {
+                    orig_name: info.orig_name.clone(),
+                    mod_id: info.mod_id,
+                    param_names: info.param_names.clone(),
+                    param_types: info.param_types.clone(),
+                })
+            }
+        }
+    }
+    let name_counts: Map<str, u64> = Map.new()
+    let edits: Vec<GuardEdit> = []
+    collect_hybrid_fn_decls(fallback_js, parsed.tree, parsed.root, filtered, mut name_counts, mut edits)
+    if edits.is_empty() { return fallback_js.clone() }
+    let safe_edits: Vec<GuardEdit> = []
+    for ed in edits {
+        if (name_counts.lookup(ed.orig_name) ?? 0u64) == 1u64 {
+            safe_edits.push(GuardEdit { pos: ed.pos, orig_name: ed.orig_name.clone(), text: ed.text.clone() })
+        }
+    }
+    if safe_edits.is_empty() { return fallback_js.clone() }
+    apply_guard_edits(fallback_js, mut safe_edits)
+}
+
+/// Build an `IrModule` that embeds a whole-program QuickJS-NG fallback bundle
+/// (with circular ESM/CJS/JSON support) AND compiles AOT-eligible typed
+/// helper functions (`number`, `string`, `boolean`) with dual-entrypoint
+/// `jam_qjs_*` thunks registered on `globalThis`.
+pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
+    let m = IrModule {
+        file_name: graph.entry_path.clone(),
+        fallback_js: graph.fallback_js.clone(),
+        fallback_is_esm: graph.is_esm_bundle,
+        fetch_entry_name: "fetch",
+    }
+
+    let thunk_entries: Map<str, HybridThunkInfo> = Map.new()
+    let unique_thunks: Set<str> = Set.new()
+    let dup_thunks: Set<str> = Set.new()
+    let mod_cands: Vec<Vec<Option<IrFunction>>> = []
+    let mod_names: Vec<Vec<str>> = []
+    let mod_is_decl: Vec<Vec<bool>> = []
+    let mod_is_thunk: Vec<Vec<bool>> = []
+    let mod_callees: Vec<Vec<Vec<str>>> = []
+    let mod_cand_idx: Vec<Map<str, u64>> = []
+    let mod_alive: Vec<Vec<bool>> = []
+    let mod_ids: Vec<u64> = []
+    let thunk_owner: Map<str, (u64, u64)> = Map.new()
+
+    for bm in graph.modules {
+        if bm.kind != .Ts { continue }
+        let opts = jam_ts.ParseOptions {
+            javascript: false,
+            jsx: jam_ts.is_jsx_path(bm.path),
+        }
+        let parsed_opt: Option<jam_ts.Parsed> = try { .Some(jam_ts.parse(bm.folded_source, opts)?) } catch {
+            jam_ts.Unsupported { .. } => .None,
+        }
+        if parsed_opt is .Some(parsed) {
+            let named_shapes = register_interfaces(bm.folded_source, parsed.tree, parsed.root, mut m)
+            let async_fns: Set<str> = Set.new()
+            let fn_ret_types: Map<str, IrType> = Map.new()
+            let fn_param_types: Map<str, Vec<IrType>> = Map.new()
+            let (class_infos, shape_to_class): (Map<str, ClassInfo>, Map<u64, str>) = try {
+                register_classes(
+                    bm.folded_source, parsed.tree, parsed.root, mut m, mut named_shapes, mut async_fns, mut fn_ret_types, mut fn_param_types, false,
+                )?
+            } catch {
+                LowerError { .. } => (Map.new(), Map.new()),
+            }
+            collect_fn_sigs_into(bm.folded_source, parsed.tree, parsed.root, named_shapes, mut m, mut async_fns, mut fn_ret_types, mut fn_param_types)
+            let ctx = LowerCtx {
+                text: bm.folded_source.clone(),
+                tree: parsed.tree,
+                async_fns: move async_fns,
+                fn_ret_types: move fn_ret_types,
+                fn_param_types: move fn_param_types,
+                named_shapes: move named_shapes,
+                class_infos: move class_infos,
+                shape_to_class: move shape_to_class,
+            }
+            let cands: Vec<Option<IrFunction>> = []
+            let cnames: Vec<str> = []
+            let is_decl: Vec<bool> = []
+            let is_thk: Vec<bool> = []
+            let callees: Vec<Vec<str>> = []
+            let throw_risk: Vec<bool> = []
+            let alive: Vec<bool> = []
+            let cidx: Map<str, u64> = Map.new()
+
+            for n in jam_ts.node_children(ctx.tree, parsed.root) {
+                let nk = jam_ts.node_kind(ctx.tree, n)
+                if nk == .ClassDeclaration {
+                    if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                        let cname = jam_ts.node_spelling(bm.folded_source, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                        if ctx.class_infos.lookup(cname) is .Some(cinfo) {
+                            let info_copy = copy_class_info_shallow(cinfo)
+                            let ctor_name = info_copy.ctor_mangled.clone()
+                            let cf_opt: Option<IrFunction> = try { .Some(lower_class_ctor(mut ctx, mut m, info_copy)?) } catch {
+                                LowerError { .. } => .None,
+                            }
+                            if cf_opt is .Some(cf) {
+                                let idx = cands.len()
+                                cidx.insert(ctor_name.clone(), idx)
+                                cnames.push(move ctor_name)
+                                is_decl.push(false)
+                                is_thk.push(false)
+                                callees.push(collect_fn_callees(cf))
+                                throw_risk.push(fn_has_uncaught_host_throw_risk(cf))
+                                alive.push(true)
+                                cands.push(.Some(move cf))
+                            }
+                            for mk in cinfo.methods.keys() {
+                                if cinfo.methods.lookup(mk) is .Some(msig) {
+                                    if msig.is_async { continue }
+                                    let ms_copy = copy_class_method_sig(msig)
+                                    let m_name = ms_copy.mangled.clone()
+                                    let mf_opt: Option<IrFunction> = try { .Some(lower_class_method(mut ctx, mut m, cinfo.shape_id, ms_copy)?) } catch {
+                                        LowerError { .. } => .None,
+                                    }
+                                    if mf_opt is .Some(mf) {
+                                        let idx = cands.len()
+                                        cidx.insert(m_name.clone(), idx)
+                                        cnames.push(move m_name)
+                                        is_decl.push(false)
+                                        is_thk.push(false)
+                                        callees.push(collect_fn_callees(mf))
+                                        throw_risk.push(fn_has_uncaught_host_throw_risk(mf))
+                                        alive.push(true)
+                                        cands.push(.Some(move mf))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if nk == .FunctionDeclaration && !has_kind(ctx.tree, n, .AsyncKeyword) {
+                    if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                        let name = jam_ts.node_spelling(bm.folded_source, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                        let ok_fn: Option<IrFunction> = try { .Some(lower_function(mut ctx, mut m, name, n, false)?) } catch {
+                            LowerError { .. } => .None,
+                        }
+                        if ok_fn is .Some(f) {
+                            let idx = cands.len()
+                            cidx.insert(name.clone(), idx)
+                            cnames.push(move name)
+                            is_decl.push(true)
+                            is_thk.push(f.emit_qjs_thunk)
+                            callees.push(collect_fn_callees(f))
+                            throw_risk.push(fn_has_uncaught_host_throw_risk(f))
+                            alive.push(true)
+                            cands.push(.Some(move f))
+                        }
+                    }
+                }
+            }
+
+            // Fixed-point pruning: drop any function whose callee failed to lower.
+            prune_dead_callees(callees, cidx, mut alive)
+
+            let mi = mod_cands.len()
+            for i in 0..cands.len() {
+                if !alive[i] || !is_decl[i] || !is_thk[i] {
+                    is_thk[i] = false
+                    continue
+                }
+                if reachable_has_throw_risk(i, callees, cidx, throw_risk, alive) {
+                    is_thk[i] = false
+                    continue
+                }
+                let tname = cnames[i]
+                if tname.starts_with("__hm") || unique_thunks.contains(tname) || dup_thunks.contains(tname) {
+                    if !tname.starts_with("__hm") {
+                        unique_thunks.remove(tname)
+                        let _ = thunk_owner.remove(tname)
+                        dup_thunks.insert(tname.clone())
+                    }
+                    is_thk[i] = false
+                } else {
+                    if cands[i] is .Some(fref) {
+                        let pnames: Vec<str> = []
+                        let ptypes: Vec<IrType> = []
+                        for pi in 0..fref.param_count {
+                            pnames.push(fref.locals[pi].name.clone())
+                            ptypes.push(fref.locals[pi].ty)
+                        }
+                        thunk_entries.insert(tname.clone(), HybridThunkInfo {
+                            orig_name: tname.clone(),
+                            mod_id: bm.id,
+                            param_names: move pnames,
+                            param_types: move ptypes,
+                        })
+                        unique_thunks.insert(tname.clone())
+                        thunk_owner.insert(tname.clone(), (mi, i))
+                    }
+                }
+            }
+
+            mod_cands.push(move cands)
+            mod_names.push(move cnames)
+            mod_is_decl.push(move is_decl)
+            mod_is_thunk.push(move is_thk)
+            mod_callees.push(move callees)
+            mod_cand_idx.push(move cidx)
+            mod_alive.push(move alive)
+            mod_ids.push(bm.id)
+        }
+    }
+
+    // Emit only surviving unique thunks and their transitive helper/class closure,
+    // mangling non-thunk internal symbols per module so names never collide.
+    for mi in 0..mod_cands.len() {
+        let emit_mask: Vec<bool> = []
+        let work: Vec<u64> = []
+        for i in 0..mod_cands[mi].len() {
+            emit_mask.push(false)
+            if mod_alive[mi][i] && mod_is_thunk[mi][i] && unique_thunks.contains(mod_names[mi][i]) {
+                work.push(i)
+            }
+        }
+        while !work.is_empty() {
+            let cur_opt: Option<u64> = try { .Some(work.pop()?) } catch { std.NotFound { .. } => .None }
+            let cur = cur_opt ?? { break }
+            if emit_mask[cur] || !mod_alive[mi][cur] { continue }
+            emit_mask[cur] = true
+            for c in mod_callees[mi][cur] {
+                if mod_cand_idx[mi].lookup(c) is .Some(ci) {
+                    if !emit_mask[ci] { work.push(ci) }
+                }
+            }
+        }
+        let rename_map: Map<str, str> = Map.new()
+        let mid = mod_ids[mi]
+        for i in 0..mod_cands[mi].len() {
+            if !emit_mask[i] { continue }
+            let is_exported_thunk = mod_is_thunk[mi][i] && unique_thunks.contains(mod_names[mi][i])
+            if !is_exported_thunk {
+                let orig = mod_names[mi][i]
+                rename_map.insert(orig.clone(), "__hm${mid}_$orig")
+            }
+        }
+        for i in 0..mod_cands[mi].len() {
+            if !emit_mask[i] { continue }
+            if std.mem.take(mut mod_cands[mi][i]) is .Some(fn_val) {
+                let is_exported_thunk = mod_is_thunk[mi][i] && unique_thunks.contains(mod_names[mi][i])
+                if !is_exported_thunk {
+                    fn_val.emit_qjs_thunk = false
+                    if rename_map.lookup(mod_names[mi][i]) is .Some(mangled) {
+                        fn_val.name = mangled.clone()
+                    }
+                } else {
+                    fn_val.emit_qjs_thunk = true
+                }
+                rewrite_fn_callees(mut fn_val, rename_map)
+                m.functions.push(move fn_val)
+            }
+        }
+    }
+    let _ = mod_is_decl
+    let _ = thunk_owner
+
+    if !unique_thunks.is_empty() && !m.fallback_js.is_empty() {
+        m.fallback_js = inject_hybrid_aot_guards(m.fallback_js, thunk_entries, unique_thunks)
+    }
+
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line: 1, col: 1, fn_name: "fetch" })
+    let fetch_fn = IrFunction {
+        name: "fetch",
+        param_count: 1,
+        ret_ty: .Response,
+        is_async: true,
+        is_fetch_entry: true,
+        frame_id: .Some(fid),
+    }
+    let _ = add_local(mut fetch_fn, "req", .Request, .Stack, true)
+    let entry = new_block(mut fetch_fn, "entry")
+    emit_inst(mut fetch_fn, entry, IrInst.QjsFallbackFetch)
+    fetch_fn.blocks[entry].term = IrTerm.Ret { val: .None, ty: .Response }
+    m.functions.push(move fetch_fn)
+    m
+}
+
+// ---- Bailout profiler API ----
+
+pub fn analyze_aot_source(path: str, source: str) -> AotAnalysisReport {
+    let report = AotAnalysisReport {
+        path: path.clone(),
+        mode: "hybrid",
+        fetch_reason: "",
+        fetch_line: 1,
+        fetch_col: 1,
+        compiled_fns: 0,
+        total_fns: 0,
+        thunk_fns: 0,
+    }
+    let opts = jam_ts.ParseOptions {
+        javascript: jam_ts.javascript_source(path),
+        jsx: jam_ts.is_jsx_path(path),
+    }
+    let parsed_res: Option<jam_ts.Parsed> = try {
+        .Some(jam_ts.parse(source, opts)?)
+    } catch {
+        jam_ts.Unsupported { .. } => {
+            report.fetch_reason = "parse_unsupported"
+            .None
+        },
+    }
+    let parsed = parsed_res ?? { return report }
+
+    let m = IrModule { file_name: path.clone() }
+    let named_shapes = register_interfaces(source, parsed.tree, parsed.root, mut m)
+    let async_fns: Set<str> = Set.new()
+    let fn_ret_types: Map<str, IrType> = Map.new()
+    let fn_param_types: Map<str, Vec<IrType>> = Map.new()
+    let whole_ok = true
+    let whole_err = ""
+    let whole_at: u64 = 0
+    let (class_infos, shape_to_class): (Map<str, ClassInfo>, Map<u64, str>) = try {
+        register_classes(
+            source, parsed.tree, parsed.root, mut m, mut named_shapes, mut async_fns, mut fn_ret_types, mut fn_param_types, false,
+        )?
+    } catch {
+        LowerError { message, at } => {
+            whole_ok = false
+            whole_err = message
+            whole_at = at
+            (Map.new(), Map.new())
+        },
+    }
+    collect_fn_sigs_into(source, parsed.tree, parsed.root, named_shapes, mut m, mut async_fns, mut fn_ret_types, mut fn_param_types)
+    let ctx = LowerCtx {
+        text: source.clone(),
+        tree: parsed.tree,
+        async_fns: move async_fns,
+        fn_ret_types: move fn_ret_types,
+        fn_param_types: move fn_param_types,
+        named_shapes: move named_shapes,
+        class_infos: move class_infos,
+        shape_to_class: move shape_to_class,
+    }
+
+    let a_names: Vec<str> = []
+    let a_callees: Vec<Vec<str>> = []
+    let a_risk: Vec<bool> = []
+    let a_alive: Vec<bool> = []
+    let a_is_decl: Vec<bool> = []
+    let a_is_thunk: Vec<bool> = []
+    let a_is_fetch: Vec<bool> = []
+    let a_cidx: Map<str, u64> = Map.new()
+    let a_errs: Map<str, (str, u64)> = Map.new()
+    let a_fetch_idx: Option<u64> = .None
+
+    for n in jam_ts.node_children(ctx.tree, parsed.root) {
+        let nk = jam_ts.node_kind(ctx.tree, n)
+        if nk == .InterfaceDeclaration || nk == .TypeAliasDeclaration { continue }
+        if nk == .ClassDeclaration {
+            if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                let cname = jam_ts.node_spelling(source, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                if ctx.class_infos.lookup(cname) is .Some(cinfo) {
+                    let (line, col) = offset_to_line_col(source, jam_ts.node_start(ctx.tree, n))
+                    report.total_fns += 1
+                    let info_copy = copy_class_info_shallow(cinfo)
+                    let ctor_name = info_copy.ctor_mangled.clone()
+                    let ctor_res: Option<IrFunction> = try {
+                        .Some(lower_class_ctor(mut ctx, mut m, info_copy)?)
+                    } catch {
+                        LowerError { message, at } => {
+                            a_errs.insert(ctor_name.clone(), (message.clone(), at))
+                            report.functions.push(AotFunctionReport {
+                                name: "${cname}.constructor",
+                                is_fetch: false,
+                                compiled: false,
+                                is_thunk: false,
+                                reason: message,
+                                line,
+                                col,
+                            })
+                            .None
+                        },
+                    }
+                    let idx = a_names.len()
+                    a_cidx.insert(ctor_name.clone(), idx)
+                    a_names.push(move ctor_name)
+                    a_is_decl.push(false)
+                    a_is_thunk.push(false)
+                    a_is_fetch.push(false)
+                    if ctor_res is .Some(cf) {
+                        report.compiled_fns += 1
+                        a_callees.push(collect_fn_callees(cf))
+                        a_risk.push(fn_has_uncaught_host_throw_risk(cf))
+                        a_alive.push(true)
+                        report.functions.push(AotFunctionReport {
+                            name: "${cname}.constructor",
+                            is_fetch: false,
+                            compiled: true,
+                            is_thunk: false,
+                            reason: "",
+                            line,
+                            col,
+                        })
+                    } else {
+                        a_callees.push([])
+                        a_risk.push(false)
+                        a_alive.push(false)
+                    }
+                    for mk in cinfo.methods.keys() {
+                        if cinfo.methods.lookup(mk) is .Some(msig) {
+                            report.total_fns += 1
+                            let ms_copy = copy_class_method_sig(msig)
+                            let m_name = ms_copy.mangled.clone()
+                            let mres: Option<IrFunction> = try {
+                                .Some(lower_class_method(mut ctx, mut m, cinfo.shape_id, ms_copy)?)
+                            } catch {
+                                LowerError { message, at } => {
+                                    a_errs.insert(m_name.clone(), (message.clone(), at))
+                                    report.functions.push(AotFunctionReport {
+                                        name: "${cname}.$mk",
+                                        is_fetch: false,
+                                        compiled: false,
+                                        is_thunk: false,
+                                        reason: message,
+                                        line,
+                                        col,
+                                    })
+                                    .None
+                                },
+                            }
+                            let midx = a_names.len()
+                            a_cidx.insert(m_name.clone(), midx)
+                            a_names.push(move m_name)
+                            a_is_decl.push(false)
+                            a_is_thunk.push(false)
+                            a_is_fetch.push(false)
+                            if mres is .Some(mf) {
+                                report.compiled_fns += 1
+                                a_callees.push(collect_fn_callees(mf))
+                                a_risk.push(fn_has_uncaught_host_throw_risk(mf))
+                                a_alive.push(!msig.is_async)
+                                report.functions.push(AotFunctionReport {
+                                    name: "${cname}.$mk",
+                                    is_fetch: false,
+                                    compiled: true,
+                                    is_thunk: false,
+                                    reason: "",
+                                    line,
+                                    col,
+                                })
+                            } else {
+                                a_callees.push([])
+                                a_risk.push(false)
+                                a_alive.push(false)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if nk == .FunctionDeclaration {
+            if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                let name = jam_ts.node_spelling(source, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                let (line, col) = offset_to_line_col(source, jam_ts.node_start(ctx.tree, n))
+                report.total_fns += 1
+                let fn_res: Option<IrFunction> = try {
+                    .Some(lower_function(mut ctx, mut m, name, n, false)?)
+                } catch {
+                    LowerError { message, at } => {
+                        a_errs.insert(name.clone(), (message.clone(), at))
+                        report.functions.push(AotFunctionReport {
+                            name: name.clone(),
+                            is_fetch: false,
+                            compiled: false,
+                            is_thunk: false,
+                            reason: message,
+                            line,
+                            col,
+                        })
+                        .None
+                    },
+                }
+                let idx = a_names.len()
+                a_cidx.insert(name.clone(), idx)
+                a_names.push(move name)
+                a_is_decl.push(true)
+                a_is_fetch.push(false)
+                if fn_res is .Some(f) {
+                    report.compiled_fns += 1
+                    a_callees.push(collect_fn_callees(f))
+                    a_risk.push(fn_has_uncaught_host_throw_risk(f))
+                    a_alive.push(!f.is_async)
+                    a_is_thunk.push(f.emit_qjs_thunk && !f.is_async)
+                    report.functions.push(AotFunctionReport {
+                        name: a_names[idx].clone(),
+                        is_fetch: false,
+                        compiled: true,
+                        is_thunk: f.emit_qjs_thunk,
+                        reason: "",
+                        line,
+                        col,
+                    })
+                } else {
+                    a_callees.push([])
+                    a_risk.push(false)
+                    a_alive.push(false)
+                    a_is_thunk.push(false)
+                }
+            }
+        } else if nk == .ExportAssignment && jam_ts.node_has_children(ctx.tree, n) {
+            let obj = jam_ts.node_last_child(ctx.tree, n)
+            if jam_ts.node_kind(ctx.tree, obj) == .ObjectLiteralExpression {
+                for member in jam_ts.node_children(ctx.tree, obj) {
+                    if jam_ts.node_kind(ctx.tree, member) == .MethodDeclaration {
+                        if first_of_kind_idx(ctx.tree, member, .Identifier) is .Some(mid_idx) {
+                            let mname = jam_ts.node_spelling(source, ctx.tree, jam_ts.node_child(ctx.tree, member, mid_idx))
+                            if mname == "fetch" {
+                                let (line, col) = offset_to_line_col(source, jam_ts.node_start(ctx.tree, member))
+                                report.total_fns += 1
+                                let fn_res: Option<IrFunction> = try {
+                                    .Some(lower_function(mut ctx, mut m, "fetch", member, true)?)
+                                } catch {
+                                    LowerError { message, at } => {
+                                        whole_ok = false
+                                        whole_err = message.clone()
+                                        whole_at = at
+                                        let (el, ec) = offset_to_line_col(source, at)
+                                        report.fetch_reason = message.clone()
+                                        report.fetch_line = el
+                                        report.fetch_col = ec
+                                        report.functions.push(AotFunctionReport {
+                                            name: "fetch",
+                                            is_fetch: true,
+                                            compiled: false,
+                                            is_thunk: false,
+                                            reason: message,
+                                            line,
+                                            col,
+                                        })
+                                        .None
+                                    },
+                                }
+                                if fn_res is .Some(f) {
+                                    report.compiled_fns += 1
+                                    m.fetch_entry_name = "fetch"
+                                    let fidx = a_names.len()
+                                    a_fetch_idx = .Some(fidx)
+                                    a_cidx.insert("fetch", fidx)
+                                    a_names.push("fetch")
+                                    a_callees.push(collect_fn_callees(f))
+                                    a_risk.push(fn_has_uncaught_host_throw_risk(f))
+                                    a_alive.push(true)
+                                    a_is_decl.push(false)
+                                    a_is_thunk.push(false)
+                                    a_is_fetch.push(true)
+                                    report.functions.push(AotFunctionReport {
+                                        name: "fetch",
+                                        is_fetch: true,
+                                        compiled: true,
+                                        is_thunk: false,
+                                        reason: "",
+                                        line,
+                                        col,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Mirror lower_worker_source reachability check so `mode == "aot"` matches compilation.
+    if a_fetch_idx is .Some(root_idx) && whole_ok {
+        let visited: Set<u64> = Set.new()
+        let work: Vec<u64> = [root_idx]
+        while !work.is_empty() {
+            let cur_opt: Option<u64> = try { .Some(work.pop()?) } catch { std.NotFound { .. } => .None }
+            let cur = cur_opt ?? { break }
+            if visited.contains(cur) { continue }
+            visited.insert(cur)
+            for cname in a_callees[cur] {
+                if a_cidx.lookup(cname) is .Some(ci) {
+                    if a_errs.lookup(cname) is .Some((emsg, eat)) {
+                        whole_ok = false
+                        whole_err = emsg
+                        whole_at = eat
+                        break
+                    }
+                    if !visited.contains(ci) { work.push(ci) }
+                } else {
+                    whole_ok = false
+                    if a_errs.lookup(cname) is .Some((emsg, eat)) {
+                        whole_err = emsg
+                        whole_at = eat
+                    } else {
+                        whole_err = "unknown callee '$cname' in AOT mode"
+                    }
+                    break
+                }
+            }
+            if !whole_ok { break }
+        }
+    }
+
+    // Mirror lower_hybrid_bundle pruning & throw-risk filtering for thunk_fns parity.
+    prune_dead_callees(a_callees, a_cidx, mut a_alive)
+    let surviving_thunks: u64 = 0
+    for i in 0..a_names.len() {
+        let is_valid = a_alive[i] && a_is_decl[i] && a_is_thunk[i]
+            && !a_names[i].starts_with("__hm")
+            && !reachable_has_throw_risk(i, a_callees, a_cidx, a_risk, a_alive)
+        if is_valid {
+            surviving_thunks += 1
+        }
+        // Keep report.functions[i].is_thunk accurate for the matching function entry.
+        for fi in 0..report.functions.len() {
+            if !report.functions[fi].is_fetch && report.functions[fi].name == a_names[i] {
+                report.functions[fi].is_thunk = is_valid
+            }
+        }
+    }
+    report.thunk_fns = surviving_thunks
+    let _ = a_is_fetch
+
+    if whole_ok && !m.fetch_entry_name.is_empty() {
+        report.mode = "aot"
+    } else if report.fetch_reason.is_empty() {
+        if !whole_err.is_empty() {
+            let (el, ec) = offset_to_line_col(source, whole_at)
+            report.fetch_reason = whole_err
+            report.fetch_line = el
+            report.fetch_col = ec
+        } else {
+            report.fetch_reason = "missing export default { async fetch(req) { ... } }"
+        }
+    }
+    report
+}
+
+pub fn analyze_aot_bundle(graph: BundleGraph) -> AotAnalysisReport {
+    let agg = AotAnalysisReport {
+        path: graph.entry_path.clone(),
+        mode: "hybrid",
+        fetch_reason: "",
+        fetch_line: 1,
+        fetch_col: 1,
+        compiled_fns: 0,
+        total_fns: 0,
+        thunk_fns: 0,
+    }
+    for bm in graph.modules {
+        if bm.kind != .Ts { continue }
+        let sub = analyze_aot_source(bm.path, bm.folded_source)
+        agg.total_fns += sub.total_fns
+        agg.compiled_fns += sub.compiled_fns
+        agg.thunk_fns += sub.thunk_fns
+        if bm.path == graph.entry_path {
+            agg.mode = sub.mode
+            agg.fetch_reason = sub.fetch_reason
+            agg.fetch_line = sub.fetch_line
+            agg.fetch_col = sub.fetch_col
+        }
+        for fr in sub.functions {
+            agg.functions.push(AotFunctionReport {
+                name: fr.name.clone(),
+                is_fetch: fr.is_fetch,
+                compiled: fr.compiled,
+                is_thunk: fr.is_thunk,
+                reason: fr.reason.clone(),
+                line: fr.line,
+                col: fr.col,
+            })
+        }
+    }
+    agg
+}

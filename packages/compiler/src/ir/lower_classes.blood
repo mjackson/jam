@@ -1,0 +1,721 @@
+namespace jam_compiler
+
+priv fn has_param_prop_modifier(tree: jam_ts.SyntaxTree, param: jam_ts.NodeId) -> bool {
+    for ch in jam_ts.node_children(tree, param) {
+        if jam_ts.node_kind(tree, ch) is .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_static_modifier(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    has_kind(tree, node, .StaticKeyword)
+}
+
+priv fn is_member_async(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    has_kind(tree, node, .AsyncKeyword)
+}
+
+priv fn infer_literal_init_type(tree: jam_ts.SyntaxTree, init_node: jam_ts.NodeId) -> Option<IrType> {
+    match jam_ts.node_kind(tree, init_node) {
+        .NumericLiteral => .Some(.F64),
+        .TrueKeyword | .FalseKeyword => .Some(.I1),
+        .StringLiteral | .NoSubstitutionTemplateLiteral => .Some(.Str),
+        .PrefixUnaryExpression => {
+            let op = jam_ts.node_op(tree, init_node)
+            if op == .Not { return .Some(.I1) }
+            if (op == .Minus || op == .Plus)
+                && jam_ts.node_has_children(tree, init_node)
+                && jam_ts.node_kind(tree, jam_ts.node_first_child(tree, init_node)) == .NumericLiteral
+            {
+                return .Some(.F64)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn param_name_and_type(text: str, tree: jam_ts.SyntaxTree, named_shapes: Map<str, u64>, mut m: IrModule, param: jam_ts.NodeId) -> Option<(str, IrType, bool)> {
+    let pname = ""
+    let pty = IrType.JamVal
+    let has_ann = false
+    let is_opt = has_kind(tree, param, .QuestionToken)
+    for ch in jam_ts.node_children(tree, param) {
+        let ck = jam_ts.node_kind(tree, ch)
+        if ck == .DotDotDotToken { return .None }
+        if ck == .Identifier && pname.is_empty() {
+            pname = jam_ts.node_spelling(text, tree, ch)
+        } else if is_type_arg_kind(ck) {
+            pty = resolve_type_node(text, tree, named_shapes, mut m, ch)
+            if is_opt && !is_opt_type(pty) {
+                pty = opt_type_for_inner(pty) ?? pty
+            }
+            has_ann = true
+        }
+    }
+    if pname.is_empty() { return .None }
+    .Some((move pname, pty, has_ann))
+}
+
+pub fn register_classes(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    root: jam_ts.NodeId,
+    mut m: IrModule,
+    mut named_shapes: Map<str, u64>,
+    mut async_fns: Set<str>,
+    mut fn_ret_types: Map<str, IrType>,
+    mut fn_param_types: Map<str, Vec<IrType>>,
+    strict: bool,
+) -> (Map<str, ClassInfo>, Map<u64, str>) fails { LowerError } {
+    let class_infos: Map<str, ClassInfo> = Map.new()
+    let shape_to_class: Map<u64, str> = Map.new()
+    let placeholders: Vec<str> = []
+    // Pass 1: pre-register placeholder shape IDs for all top-level classes.
+    for n in jam_ts.node_children(tree, root) {
+        if jam_ts.node_kind(tree, n) == .ClassDeclaration {
+            if first_of_kind_idx(tree, n, .Identifier) is .Some(id_idx) {
+                let cname = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, id_idx))
+                if named_shapes.lookup(cname) is .None {
+                    let sid = intern_shape(mut m, cname, [])
+                    named_shapes.insert(cname.clone(), sid)
+                    placeholders.push(move cname)
+                }
+            }
+        }
+    }
+    // Pass 2: validate members, populate shapes & collect method signatures.
+    for n in jam_ts.node_children(tree, root) {
+        if jam_ts.node_kind(tree, n) != .ClassDeclaration { continue }
+        let c_at = jam_ts.node_start(tree, n)
+        let id_idx_opt = first_of_kind_idx(tree, n, .Identifier)
+        if id_idx_opt is .None {
+            if strict { fail LowerError { message: "anonymous class declarations unsupported in AOT mode", at: c_at } }
+            continue
+        }
+        let cname = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, n, id_idx_opt ?? 0))
+        let sid = named_shapes.lookup(cname) ?? { continue }
+        let bad_reason = ""
+        for ch in jam_ts.node_children(tree, n) {
+            let ck = jam_ts.node_kind(tree, ch)
+            if ck == .HeritageClause {
+                let htxt = text[jam_ts.node_start(tree, ch)..jam_ts.node_end(tree, ch)].trim()
+                if htxt.starts_with("extends") {
+                    bad_reason = "class inheritance (`extends`) unsupported in AOT mode"
+                    break
+                }
+            } else if ck is .ClassStaticBlockDeclaration | .GetAccessor | .SetAccessor | .IndexSignature {
+                bad_reason = "unsupported class member ${std.text.show(ck)} in AOT mode"
+                break
+            }
+        }
+        if !bad_reason.is_empty() {
+            if strict { fail LowerError { message: bad_reason, at: c_at } }
+            continue
+        }
+
+        let fields: Vec<(str, IrType)> = []
+        let field_idx_by_name: Map<str, u64> = Map.new()
+        let prop_field_defs: Vec<(str, IrType, Option<jam_ts.NodeId>)> = []
+        let field_inits: Vec<ClassFieldInit> = []
+        let ctor_param_types: Vec<IrType> = []
+        let ctor_param_names: Vec<str> = []
+        let param_prop_defs: Vec<(u64, str, IrType)> = []
+        let param_prop_fields: Vec<(u64, u64, IrType)> = []
+        let methods: Map<str, ClassMethodSig> = Map.new()
+        let ctor_node: Option<jam_ts.NodeId> = .None
+
+        for member in jam_ts.node_children(tree, n) {
+            let mk = jam_ts.node_kind(tree, member)
+            let m_at = jam_ts.node_start(tree, member)
+            if mk == .PropertyDeclaration {
+                if has_static_modifier(tree, member) {
+                    bad_reason = "static class fields unsupported in AOT mode"
+                    break
+                }
+                let fname = ""
+                let fty_opt: Option<IrType> = .None
+                let name_seen = false
+                let is_optional = has_kind(tree, member, .QuestionToken)
+                for pc in jam_ts.node_children(tree, member) {
+                    let pck = jam_ts.node_kind(tree, pc)
+                    if pck == .PrivateIdentifier || pck == .ComputedPropertyName {
+                        bad_reason = "private/computed class fields unsupported in AOT mode"
+                        break
+                    }
+                    if !name_seen && pck == .Identifier {
+                        fname = jam_ts.node_spelling(text, tree, pc)
+                        name_seen = true
+                    } else if name_seen && fty_opt is .None && is_type_arg_kind(pck) {
+                        fty_opt = .Some(resolve_type_node(text, tree, named_shapes, mut m, pc))
+                    }
+                }
+                if !bad_reason.is_empty() { break }
+                let has_init = jam_ts.node_op(tree, member) == .Equals
+                let init_node: Option<jam_ts.NodeId> = if has_init && jam_ts.node_has_children(tree, member) {
+                    .Some(jam_ts.node_last_child(tree, member))
+                } else {
+                    .None
+                }
+                if fty_opt is .None {
+                    if init_node is .Some(inod) {
+                        fty_opt = infer_literal_init_type(tree, inod)
+                    }
+                }
+                if fname.is_empty() || fty_opt is .None {
+                    bad_reason = "class field '$fname' requires explicit type annotation in AOT mode"
+                    break
+                }
+                let fty = fty_opt ?? .JamVal
+                if is_optional && !is_opt_type(fty) {
+                    fty = opt_type_for_inner(fty) ?? {
+                        bad_reason = "optional class field '$fname' has unsupported type in AOT mode"
+                        break
+                    }
+                }
+                if fty == .JamVal {
+                    bad_reason = "class field '$fname' has unsupported type in AOT mode"
+                    break
+                }
+                prop_field_defs.push((move fname, fty, init_node))
+            } else if mk == .Constructor {
+                if ctor_node is .Some(_) {
+                    bad_reason = "duplicate constructor in class '$cname'"
+                    break
+                }
+                ctor_node = .Some(member)
+                let pidx: u64 = 0
+                for cc in jam_ts.node_children(tree, member) {
+                    if jam_ts.node_kind(tree, cc) == .Parameter {
+                        if jam_ts.node_op(tree, cc) == .Equals {
+                            bad_reason = "default constructor parameter unsupported in AOT mode"
+                            break
+                        }
+                        let (pname, pty, has_ann) = param_name_and_type(text, tree, named_shapes, mut m, cc) ?? {
+                            bad_reason = "unsupported constructor parameter in class '$cname'"
+                            break
+                        }
+                        if !has_ann || pty == .JamVal {
+                            bad_reason = "constructor parameter '$pname' requires explicit typed annotation in AOT mode"
+                            break
+                        }
+                        if has_param_prop_modifier(tree, cc) {
+                            param_prop_defs.push((pidx, pname.clone(), pty))
+                        }
+                        ctor_param_names.push(move pname)
+                        ctor_param_types.push(pty)
+                        pidx += 1
+                    }
+                }
+                if !bad_reason.is_empty() { break }
+            } else if mk == .MethodDeclaration {
+                let is_st = has_static_modifier(tree, member)
+                let is_as = is_member_async(tree, member)
+                let mname = ""
+                for mc in jam_ts.node_children(tree, member) {
+                    let mck = jam_ts.node_kind(tree, mc)
+                    if mck == .PrivateIdentifier || mck == .ComputedPropertyName {
+                        bad_reason = "private/computed class methods unsupported in AOT mode"
+                        break
+                    }
+                    if mck == .Identifier {
+                        mname = jam_ts.node_spelling(text, tree, mc)
+                        break
+                    }
+                }
+                if !bad_reason.is_empty() { break }
+                if mname.is_empty() { continue }
+                let mangled = if is_st { "__cls_${cname}_s_${mname}" } else { "__cls_${cname}_m_${mname}" }
+                let rty = declared_ret_type(text, tree, named_shapes, mut m, member)
+                let ptypes: Vec<IrType> = []
+                if !is_st {
+                    ptypes.push(IrType.Struct { shape_id: sid })
+                }
+                for mc in jam_ts.node_children(tree, member) {
+                    if jam_ts.node_kind(tree, mc) == .Parameter {
+                        if jam_ts.node_op(tree, mc) == .Equals {
+                            bad_reason = "default method parameter unsupported in class '$cname.$mname'"
+                            break
+                        }
+                        let (_, pty, _) = param_name_and_type(text, tree, named_shapes, mut m, mc) ?? {
+                            bad_reason = "unsupported method parameter in class '$cname.$mname'"
+                            break
+                        }
+                        ptypes.push(pty)
+                    }
+                }
+                if !bad_reason.is_empty() { break }
+                if is_as { async_fns.insert(mangled.clone()) }
+                fn_ret_types.insert(mangled.clone(), rty)
+                fn_param_types.insert(mangled.clone(), ptypes.clone())
+                let mkey = if is_st { "s:$mname" } else { "m:$mname" }
+                methods.insert(move mkey, ClassMethodSig {
+                    mangled,
+                    is_async: is_as,
+                    is_static: is_st,
+                    ret_ty: rty,
+                    param_types: move ptypes,
+                    method_node: member,
+                })
+            }
+            let _ = m_at
+        }
+        if !bad_reason.is_empty() {
+            if strict { fail LowerError { message: bad_reason, at: c_at } }
+            continue
+        }
+
+        // Order parameter properties before declared fields to match constructor assignment
+        // order (and QuickJS-NG property insertion order for JSON.stringify parity).
+        for (pidx, pname, pty) in param_prop_defs {
+            if field_idx_by_name.contains(pname) {
+                bad_reason = "duplicate class field '$pname' in class '$cname'"
+                break
+            }
+            let fidx = fields.len()
+            fields.push((pname.clone(), pty))
+            field_idx_by_name.insert(pname.clone(), fidx)
+            param_prop_fields.push((pidx, fidx, pty))
+        }
+        if bad_reason.is_empty() {
+            for (fname, fty, init_node) in prop_field_defs {
+                if field_idx_by_name.contains(fname) {
+                    bad_reason = "duplicate class field '$fname' in class '$cname'"
+                    break
+                }
+                let fidx = fields.len()
+                fields.push((fname.clone(), fty))
+                field_idx_by_name.insert(fname.clone(), fidx)
+                field_inits.push(ClassFieldInit { field_idx: fidx, ty: fty, init_node })
+            }
+        }
+        if !bad_reason.is_empty() {
+            if strict { fail LowerError { message: bad_reason, at: c_at } }
+            continue
+        }
+
+        // Rebuild shape layout in place.
+        let rebuilt: Vec<IrShapeField> = []
+        let off: u64 = 0
+        for (fname, fty) in fields {
+            let (fsz, falign) = ir_type_size_align(fty)
+            let rem = off % falign
+            if rem != 0 { off += falign - rem }
+            rebuilt.push(IrShapeField { name: move fname, ty: fty, offset: off })
+            off += fsz
+        }
+        let tail_rem = off % 8
+        if tail_rem != 0 { off += 8 - tail_rem }
+        if off == 0 { off = 8 }
+        m.shapes[sid].fields = move rebuilt
+        m.shapes[sid].byte_size = off
+
+        let ctor_mangled = "__cls_${cname}_new"
+        fn_ret_types.insert(ctor_mangled.clone(), IrType.Struct { shape_id: sid })
+        fn_param_types.insert(ctor_mangled.clone(), ctor_param_types.clone())
+        shape_to_class.insert(sid, cname.clone())
+        class_infos.insert(move cname, ClassInfo {
+            name: m.shapes[sid].name.clone(),
+            shape_id: sid,
+            ctor_mangled,
+            ctor_param_types: move ctor_param_types,
+            ctor_param_names: move ctor_param_names,
+            param_prop_fields: move param_prop_fields,
+            field_inits: move field_inits,
+            methods: move methods,
+            ctor_node,
+            decl_at: c_at,
+        })
+    }
+    // Remove placeholder shape entries for classes rejected when strict == false.
+    for pname in placeholders {
+        if !class_infos.contains(pname) {
+            let _ = named_shapes.remove(pname)
+        }
+    }
+    (move class_infos, move shape_to_class)
+}
+
+pub fn reset_fn_lower_state(mut ctx: LowerCtx) {
+    ctx.urlsp_vars = Map.new()
+    ctx.text_encoder_vars = Set.new()
+    ctx.regex_vars = Map.new()
+    ctx.local_closures = Map.new()
+    ctx.capture_stack = []
+    ctx.inline_ret_stack = []
+    ctx.active_inline_names = Set.new()
+    ctx.try_stack = []
+    ctx.finally_stack = []
+    ctx.catch_err_vars = Map.new()
+    ctx.in_class_ctor = .None
+    ctx.break_targets = []
+    ctx.continue_targets = []
+}
+
+pub fn lower_class_ctor(mut ctx: LowerCtx, mut m: IrModule, info: ClassInfo) -> IrFunction fails { LowerError } {
+    reset_fn_lower_state(mut ctx)
+    let sid = info.shape_id
+    let ret_ty = IrType.Struct { shape_id: sid }
+    let (line, col) = offset_to_line_col(ctx.text, info.decl_at)
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line, col, fn_name: info.ctor_mangled.clone() })
+    let f = IrFunction {
+        name: info.ctor_mangled.clone(),
+        param_count: info.ctor_param_types.len(),
+        ret_ty,
+        is_async: false,
+        is_fetch_entry: false,
+        frame_id: .Some(fid),
+    }
+    for i in 0..info.ctor_param_types.len() {
+        let pty = info.ctor_param_types[i]
+        let _ = add_local(mut f, info.ctor_param_names[i].clone(), pty, alloc_tier_for(pty), true)
+    }
+    let entry = new_block(mut f, "entry")
+    ctx.cur_bb = entry
+    let self_v = new_val(mut f, ret_ty)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StructAlloc { dst: self_v, shape_id: sid })
+    let this_slot = add_local(mut f, "this", ret_ty, .RequestArena)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: this_slot, src: self_v, ty: ret_ty })
+
+    // Zero-init fields so unset fields are always deterministic.
+    for fi in 0..m.shapes[sid].fields.len() {
+        let fty = m.shapes[sid].fields[fi].ty
+        let zv: Option<u64> = match fty {
+            .F64 => {
+                let z = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+                .Some(z)
+            },
+            .I1 => {
+                let z = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+                .Some(z)
+            },
+            .Str => .Some(make_const_str(mut ctx, mut m, mut f, "")),
+            .OptF64 | .OptStr | .OptBool | .OptStruct { .. } => .Some(opt_make(mut ctx, mut f, fty, 1u8, .None)),
+            _ => .None,
+        }
+        if zv is .Some(zval) {
+            emit_inst(mut f, ctx.cur_bb, IrInst.StructSet { obj: self_v, shape_id: sid, field_idx: fi, val: zval, ty: fty })
+        }
+    }
+    // Parameter property assignments run before field initializers & constructor body.
+    for (pidx, fidx, fty) in info.param_prop_fields {
+        let pv = new_val(mut f, fty)
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: pv, slot: pidx, ty: fty })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StructSet { obj: self_v, shape_id: sid, field_idx: fidx, val: pv, ty: fty })
+    }
+    // Instance field initializers in declaration order.
+    for fi_def in info.field_inits {
+        if fi_def.init_node is .Some(inod) {
+            let iv_raw = lower_expr(mut ctx, mut m, mut f, inod, .Some(fi_def.ty))?
+            let iv = coerce_to_opt(mut ctx, mut f, iv_raw, fi_def.ty) ?? iv_raw
+            if val_type(f, iv) != fi_def.ty {
+                fail LowerError { message: "class '${info.name}' field initializer type mismatch", at: jam_ts.node_start(ctx.tree, inod) }
+            }
+            let obj_v = new_val(mut f, ret_ty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: obj_v, slot: this_slot, ty: ret_ty })
+            emit_inst(mut f, ctx.cur_bb, IrInst.StructSet { obj: obj_v, shape_id: sid, field_idx: fi_def.field_idx, val: iv, ty: fi_def.ty })
+        }
+    }
+    ctx.in_class_ctor = .Some(this_slot)
+    if info.ctor_node is .Some(cnode) {
+        if first_of_kind_idx(ctx.tree, cnode, .Block) is .Some(bidx) {
+            lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, cnode, bidx))?
+        }
+    }
+    ctx.in_class_ctor = .None
+    if !is_terminated(f, ctx.cur_bb) {
+        let out_v = new_val(mut f, ret_ty)
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: out_v, slot: this_slot, ty: ret_ty })
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(out_v), ty: ret_ty }
+    }
+    f
+}
+
+pub fn lower_class_method(mut ctx: LowerCtx, mut m: IrModule, cls_sid: u64, sig: ClassMethodSig) -> IrFunction fails { LowerError } {
+    reset_fn_lower_state(mut ctx)
+    let (line, col) = offset_to_line_col(ctx.text, jam_ts.node_start(ctx.tree, sig.method_node))
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line, col, fn_name: sig.mangled.clone() })
+    let f = IrFunction {
+        name: sig.mangled.clone(),
+        param_count: 0,
+        ret_ty: sig.ret_ty,
+        is_async: sig.is_async,
+        is_fetch_entry: false,
+        frame_id: .Some(fid),
+    }
+    if !sig.is_static {
+        let _ = add_local(mut f, "this", IrType.Struct { shape_id: cls_sid }, .RequestArena, true)
+        f.param_count += 1
+    }
+    for ch in jam_ts.node_children(ctx.tree, sig.method_node) {
+        if jam_ts.node_kind(ctx.tree, ch) == .Parameter && jam_ts.node_has_children(ctx.tree, ch) {
+            let pname = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, ch))
+            let pty = param_ir_type(ctx, mut m, ch)
+            let _ = add_local(mut f, move pname, pty, alloc_tier_for(pty), true)
+            f.param_count += 1
+        }
+    }
+    let entry = new_block(mut f, "entry")
+    ctx.cur_bb = entry
+    let body_idx = first_of_kind_idx(ctx.tree, sig.method_node, .Block) ?? {
+        fail LowerError { message: "class method '${sig.mangled}' missing body block", at: jam_ts.node_start(ctx.tree, sig.method_node) }
+    }
+    lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, sig.method_node, body_idx))?
+    if !is_terminated(f, ctx.cur_bb) {
+        if sig.ret_ty == .F64 {
+            let z = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+        } else if sig.ret_ty == .I1 {
+            let z = new_val(mut f, .I1)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .I1 }
+        } else if sig.ret_ty == .Str {
+            let z = make_const_str(mut ctx, mut m, mut f, "")
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .Str }
+        } else if is_opt_type(sig.ret_ty) {
+            let uv = opt_make(mut ctx, mut f, sig.ret_ty, 1u8, .None)
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(uv), ty: sig.ret_ty }
+        } else {
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+        }
+    }
+    f
+}
+
+pub fn parse_closure_node(ctx: LowerCtx, mut m: IrModule, f: IrFunction, node: jam_ts.NodeId) -> Option<LocalClosure> {
+    let nk = jam_ts.node_kind(ctx.tree, node)
+    if nk != .ArrowFunction && nk != .FunctionExpression { return .None }
+    if has_kind(ctx.tree, node, .AsyncKeyword) { return .None }
+    if !jam_ts.node_has_children(ctx.tree, node) { return .None }
+    let params: Vec<(str, Option<IrType>)> = []
+    let ret_ann: Option<IrType> = .None
+    let seen_arrow_or_body = false
+    let ncount = jam_ts.node_child_count(ctx.tree, node)
+    let body = jam_ts.node_last_child(ctx.tree, node)
+    let is_block = jam_ts.node_kind(ctx.tree, body) == .Block
+    for i in 0..(ncount - 1) {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .Parameter {
+            if jam_ts.node_op(ctx.tree, ch) == .Equals { return .None }
+            let pname = ""
+            let pty_opt: Option<IrType> = .None
+            for pc in jam_ts.node_children(ctx.tree, ch) {
+                let pck = jam_ts.node_kind(ctx.tree, pc)
+                if pck == .DotDotDotToken { return .None }
+                if pck is .ObjectBindingPattern | .ArrayBindingPattern { return .None }
+                if pck == .Identifier && pname.is_empty() {
+                    pname = jam_ts.node_spelling(ctx.text, ctx.tree, pc)
+                } else if is_type_arg_kind(pck) {
+                    let rt = resolve_type_node(ctx.text, ctx.tree, ctx.named_shapes, mut m, pc)
+                    if rt == .JamVal { return .None }
+                    pty_opt = .Some(rt)
+                }
+            }
+            if pname.is_empty() { return .None }
+            params.push((move pname, pty_opt))
+        } else if ck == .EqualsGreaterThanToken {
+            seen_arrow_or_body = true
+        } else if !seen_arrow_or_body && is_type_arg_kind(ck) {
+            let rt = resolve_type_node(ctx.text, ctx.tree, ctx.named_shapes, mut m, ch)
+            if rt != .JamVal { ret_ann = .Some(rt) }
+        }
+    }
+    let captured = snapshot_visible_locals(ctx, f)
+    if nk == .FunctionExpression {
+        // Non-arrow function expressions do not inherit lexical `this`.
+        let _ = captured.remove("this")
+    }
+    let guard = "cl_${jam_ts.node_start(ctx.tree, node)}_${jam_ts.node_end(ctx.tree, node)}"
+    .Some(LocalClosure {
+        params: move params,
+        ret_ann,
+        body,
+        is_block,
+        captured_slots: move captured,
+        depth_guard: move guard,
+    })
+}
+
+pub fn lower_inline_closure_call(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    cl: LocalClosure,
+    arg_vals: Vec<u64>,
+    at: u64,
+) -> u64 fails { LowerError } {
+    if ctx.active_inline_names.contains(cl.depth_guard) || ctx.inline_ret_stack.len() >= 8 {
+        fail LowerError { message: "recursive or overly nested closure call unsupported in AOT mode", at }
+    }
+    if arg_vals.len() < cl.params.len() {
+        fail LowerError { message: "closure called with too few arguments in AOT mode", at }
+    }
+    let prev_local_len = f.locals.len()
+    let saved_break = std.mem.take(mut ctx.break_targets)
+    let saved_cont = std.mem.take(mut ctx.continue_targets)
+    let saved_closures = clone_local_closures(ctx.local_closures)
+    let saved_urlsp = clone_str_u64_map(ctx.urlsp_vars)
+    let saved_te = clone_str_set(ctx.text_encoder_vars)
+    let saved_rx = clone_regex_map(ctx.regex_vars)
+    let saved_catch = clone_catch_err_map(ctx.catch_err_vars)
+    ctx.active_inline_names.insert(cl.depth_guard.clone())
+    ctx.capture_stack.push(CaptureOverride {
+        local_base: prev_local_len,
+        captured_slots: cl.captured_slots.clone(),
+    })
+
+    for i in 0..cl.params.len() {
+        let (pname, pty_opt) = cl.params[i]
+        let av = arg_vals[i]
+        let aty = val_type(f, av)
+        if aty == .Void {
+            fail LowerError { message: "void value cannot be passed to closure parameter '$pname'", at }
+        }
+        if pty_opt is .Some(exp_ty) && exp_ty != aty {
+            fail LowerError { message: "closure parameter '$pname' type mismatch", at }
+        }
+        ctx.regex_vars.remove(pname)
+        let slot = add_local(mut f, pname.clone(), aty, alloc_tier_for(aty))
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: av, ty: aty })
+    }
+
+    let result_val: u64 = 0
+    if !cl.is_block {
+        result_val = lower_expr(mut ctx, mut m, mut f, cl.body, cl.ret_ann)?
+    } else {
+        let ret_bb = new_block(mut f, "cl_ret")
+        ctx.inline_ret_stack.push(InlineRetFrame {
+            ret_bb,
+            ret_slot: .None,
+            ret_ty: cl.ret_ann,
+            had_return: false,
+            finally_depth: ctx.finally_stack.len(),
+        })
+        lower_stmt(mut ctx, mut m, mut f, cl.body)?
+        let frame_opt: Option<InlineRetFrame> = try { .Some(ctx.inline_ret_stack.pop()?) } catch { std.NotFound { .. } => .None }
+        let frame = frame_opt ?? { fail LowerError { message: "internal closure frame underflow", at } }
+        if !is_terminated(f, ctx.cur_bb) {
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ret_bb }
+        }
+        ctx.cur_bb = ret_bb
+        if frame.ret_slot is .Some(rslot) {
+            let rty = frame.ret_ty ?? f.locals[rslot].ty
+            let rv = new_val(mut f, rty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: rv, slot: rslot, ty: rty })
+            result_val = rv
+        } else {
+            result_val = new_val(mut f, .Void)
+        }
+    }
+
+    // Hide closure locals so they never leak into caller scope (slots stay alive for LLVM).
+    for i in prev_local_len..f.locals.len() {
+        f.locals[i].name = ""
+    }
+    let _ = try { ctx.capture_stack.pop()? } catch { std.NotFound { .. } => CaptureOverride { local_base: 0, captured_slots: Map.new() } }
+    ctx.active_inline_names.remove(cl.depth_guard)
+    ctx.break_targets = move saved_break
+    ctx.continue_targets = move saved_cont
+    ctx.local_closures = move saved_closures
+    ctx.urlsp_vars = move saved_urlsp
+    ctx.text_encoder_vars = move saved_te
+    ctx.regex_vars = move saved_rx
+    ctx.catch_err_vars = move saved_catch
+    result_val
+}
+
+pub fn resolve_callback_arg(ctx: LowerCtx, mut m: IrModule, f: IrFunction, arg_node: jam_ts.NodeId) -> (Option<LocalClosure>, Option<str>) {
+    if parse_closure_node(ctx, mut m, f, arg_node) is .Some(cl) {
+        return (.Some(move cl), .None)
+    }
+    if jam_ts.node_kind(ctx.tree, arg_node) == .Identifier {
+        let nm = jam_ts.node_spelling(ctx.text, ctx.tree, arg_node)
+        if ctx.local_closures.lookup(nm) is .Some(cl) {
+            return (.Some(LocalClosure {
+                params: cl.params.clone(),
+                ret_ann: cl.ret_ann,
+                body: cl.body,
+                is_block: cl.is_block,
+                captured_slots: cl.captured_slots.clone(),
+                depth_guard: cl.depth_guard.clone(),
+            }), .None)
+        }
+        if ctx.fn_ret_types.lookup(nm) is .Some(_) && !ctx.async_fns.contains(nm) {
+            return (.None, .Some(move nm))
+        }
+    }
+    (.None, .None)
+}
+
+pub fn invoke_hof_callback(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    cl_opt: Option<LocalClosure>,
+    fn_opt: Option<str>,
+    full_args: Vec<u64>,
+    at: u64,
+) -> u64 fails { LowerError } {
+    if cl_opt is .Some(cl) {
+        let pass_n = if cl.params.len() <= full_args.len() { cl.params.len() } else { full_args.len() }
+        let trimmed: Vec<u64> = []
+        for i in 0..pass_n { trimmed.push(full_args[i]) }
+        return lower_inline_closure_call(mut ctx, mut m, mut f, cl, trimmed, at)?
+    }
+    if fn_opt is .Some(cname) {
+        let rty = ctx.fn_ret_types.lookup(cname) ?? {
+            fail LowerError { message: "unknown callback '$cname'", at }
+        }
+        let ptypes = ctx.fn_param_types.lookup(cname) ?? []
+        if ptypes.len() > full_args.len() {
+            fail LowerError { message: "callback '$cname' expects too many arguments", at }
+        }
+        let trimmed: Vec<u64> = []
+        for i in 0..ptypes.len() {
+            if val_type(f, full_args[i]) != ptypes[i] {
+                fail LowerError { message: "callback '$cname' parameter type mismatch", at }
+            }
+            trimmed.push(full_args[i])
+        }
+        let dst = new_val(mut f, rty)
+        emit_inst(mut f, ctx.cur_bb, IrInst.CallDirect { dst, callee: cname.clone(), args: move trimmed, ret_ty: rty })
+        emit_try_host_exc_check(mut ctx, mut m, mut f)
+        return dst
+    }
+    fail LowerError { message: "invalid array callback in AOT mode", at }
+}
+
+pub fn copy_class_info_shallow(cinfo: ClassInfo) -> ClassInfo {
+    ClassInfo {
+        name: cinfo.name.clone(),
+        shape_id: cinfo.shape_id,
+        ctor_mangled: cinfo.ctor_mangled.clone(),
+        ctor_param_types: cinfo.ctor_param_types.clone(),
+        ctor_param_names: cinfo.ctor_param_names.clone(),
+        param_prop_fields: cinfo.param_prop_fields.clone(),
+        field_inits: cinfo.field_inits.clone(),
+        methods: Map.new(),
+        ctor_node: cinfo.ctor_node,
+        decl_at: cinfo.decl_at,
+    }
+}
+
+pub fn copy_class_method_sig(msig: ClassMethodSig) -> ClassMethodSig {
+    ClassMethodSig {
+        mangled: msig.mangled.clone(),
+        is_async: msig.is_async,
+        is_static: msig.is_static,
+        ret_ty: msig.ret_ty,
+        param_types: msig.param_types.clone(),
+        method_node: msig.method_node,
+    }
+}
+
