@@ -1,0 +1,780 @@
+// Core WebIDL runtime, captured primordials, and complete DOMException.
+// Loaded first from packages/web/builtins/manifest.json before user code runs.
+// Exposes shared helpers on the private `ops._` null-prototype object only
+// (never attached to globalThis).
+
+(function (ops: any): void {
+  "use strict";
+  const g = globalThis;
+
+  const _defineProperty = Object.defineProperty;
+  const _defineProperties = Object.defineProperties;
+  const _objectCreate = Object.create;
+  const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const _getProtoOf = Object.getPrototypeOf;
+  const _setProtoOf = Object.setPrototypeOf;
+  const _keys = Object.keys;
+  const _getOwnPropNames = Object.getOwnPropertyNames;
+  const _getOwnPropSymbols = Object.getOwnPropertySymbols;
+  const _freeze = Object.freeze;
+  const _objectIs = Object.is;
+  const _reflectApply = Reflect.apply;
+  const _reflectConstruct = Reflect.construct;
+  const _fnBind = Function.prototype.bind;
+  const _fnCall = Function.prototype.call;
+  const _uncurry: any = _fnBind.bind(_fnCall);
+
+  const _Object = Object;
+  const _ObjectProto = Object.prototype;
+  const _FunctionProto = Function.prototype;
+  const _hasOwn: any = _uncurry(Object.prototype.hasOwnProperty);
+  const _Error = Error;
+  const _ErrorProto = Error.prototype;
+  const _TypeError = TypeError;
+  const _RangeError = RangeError;
+  const _SyntaxError = SyntaxError;
+  const _URIError = URIError;
+  const _String = String;
+  const _Number = Number;
+  const _Boolean = Boolean;
+  const _BigInt = typeof BigInt === "function" ? BigInt : undefined;
+  const _Symbol = Symbol;
+  const _symToStringTag = Symbol.toStringTag;
+  const _symIterator = Symbol.iterator;
+  const _symAsyncIterator = Symbol.asyncIterator;
+  const _Array = Array;
+  const _isArray = Array.isArray;
+  const _Promise = Promise;
+  const _promiseResolve: any = _uncurry(Promise.resolve);
+  const _promiseReject: any = _uncurry(Promise.reject);
+  const _promiseThen: any = _uncurry(Promise.prototype.then);
+  const _Map = Map;
+  const _mapGet: any = _uncurry(Map.prototype.get);
+  const _mapSet: any = _uncurry(Map.prototype.set);
+  const _mapHas: any = _uncurry(Map.prototype.has);
+  const _mapDelete: any = _uncurry(Map.prototype.delete);
+  const _Set = Set;
+  const _setAdd: any = _uncurry(Set.prototype.add);
+  const _setHas: any = _uncurry(Set.prototype.has);
+  const _setDelete: any = _uncurry(Set.prototype.delete);
+  const _WeakMap = WeakMap;
+  const _wmGet: any = _uncurry(WeakMap.prototype.get);
+  const _wmSet: any = _uncurry(WeakMap.prototype.set);
+  const _wmHas: any = _uncurry(WeakMap.prototype.has);
+  const _wmDelete: any = _uncurry(WeakMap.prototype.delete);
+  const _WeakSet = WeakSet;
+  const _wsAdd: any = _uncurry(WeakSet.prototype.add);
+  const _wsHas: any = _uncurry(WeakSet.prototype.has);
+  const _wsDelete: any = _uncurry(WeakSet.prototype.delete);
+  const _Uint8Array = Uint8Array;
+  const _ArrayBuffer = ArrayBuffer;
+  const _SharedArrayBuffer: any =
+    typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined;
+  const _DataView = DataView;
+  const _isView = ArrayBuffer.isView;
+  const _RegExp = RegExp;
+  const _Date = Date;
+  const _parseJSON = JSON.parse;
+  const _stringifyJSON = JSON.stringify;
+  const _encodeURIComponent = encodeURIComponent;
+  const _decodeURIComponent = decodeURIComponent;
+
+  const _strCharCodeAt: any = _uncurry(String.prototype.charCodeAt);
+  const _strToLowerCase: any = _uncurry(String.prototype.toLowerCase);
+  const _strToUpperCase: any = _uncurry(String.prototype.toUpperCase);
+  const _strSlice: any = _uncurry(String.prototype.slice);
+  const _strIndexOf: any = _uncurry(String.prototype.indexOf);
+  const _strStartsWith: any = _uncurry(String.prototype.startsWith);
+  const _strEndsWith: any = _uncurry(String.prototype.endsWith);
+  const _strTrim: any = _uncurry(String.prototype.trim);
+  const _strFromCharCode = String.fromCharCode;
+
+  const _arrJoin: any = _uncurry(Array.prototype.join);
+  const _arrPush: any = _uncurry(Array.prototype.push);
+  const _arrSlice: any = _uncurry(Array.prototype.slice);
+  const _arrIndexOf: any = _uncurry(Array.prototype.indexOf);
+
+  // Brand-checking TypedArray / ArrayBuffer / SharedArrayBuffer / DataView getters.
+  const _taProto = _getProtoOf(_Uint8Array.prototype);
+  const _taLengthDesc = _getOwnPropDesc(_taProto, "length");
+  const _taBufferDesc = _getOwnPropDesc(_taProto, "buffer");
+  const _taByteOffsetDesc = _getOwnPropDesc(_taProto, "byteOffset");
+  const _taByteLengthDesc = _getOwnPropDesc(_taProto, "byteLength");
+  const _taTagDesc = _getOwnPropDesc(_taProto, _symToStringTag);
+  const _taLength: any = _uncurry(_taLengthDesc && _taLengthDesc.get);
+  const _taBuffer: any = _uncurry(_taBufferDesc && _taBufferDesc.get);
+  const _taByteOffset: any = _uncurry(_taByteOffsetDesc && _taByteOffsetDesc.get);
+  const _taByteLength: any = _uncurry(_taByteLengthDesc && _taByteLengthDesc.get);
+  const _taToStringTag: any = _uncurry(_taTagDesc && _taTagDesc.get);
+
+  const _abByteLengthDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "byteLength");
+  const _abByteLength: any = _uncurry(_abByteLengthDesc && _abByteLengthDesc.get);
+  const _abDetachedDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "detached");
+  const _abDetached: any =
+    _abDetachedDesc && typeof _abDetachedDesc.get === "function"
+      ? _uncurry(_abDetachedDesc.get)
+      : undefined;
+
+  const _sabByteLengthDesc = _SharedArrayBuffer
+    ? _getOwnPropDesc(_SharedArrayBuffer.prototype, "byteLength")
+    : undefined;
+  const _sabByteLength: any =
+    _sabByteLengthDesc && typeof _sabByteLengthDesc.get === "function"
+      ? _uncurry(_sabByteLengthDesc.get)
+      : undefined;
+
+  const _dvBufferDesc = _getOwnPropDesc(_DataView.prototype, "buffer");
+  const _dvByteOffsetDesc = _getOwnPropDesc(_DataView.prototype, "byteOffset");
+  const _dvByteLengthDesc = _getOwnPropDesc(_DataView.prototype, "byteLength");
+  const _dvBuffer: any = _uncurry(_dvBufferDesc && _dvBufferDesc.get);
+  const _dvByteOffset: any = _uncurry(_dvByteOffsetDesc && _dvByteOffsetDesc.get);
+  const _dvByteLength: any = _uncurry(_dvByteLengthDesc && _dvByteLengthDesc.get);
+
+  const _opsDomExceptionCode = ops.domExceptionCode;
+  const _emptyU8 = new _Uint8Array(0);
+
+  function arrNew(): any[] {
+    return _objectCreate(null);
+  }
+
+  function arrSet(arr: any, idx: number, val: any): void {
+    _defineProperty(arr, idx, {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineGlobal(name: string, value: any): void {
+    _defineProperty(g, name, {
+      value,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
+  function setFnMeta(fn: any, name: string, length: number): void {
+    _defineProperty(fn, "name", {
+      value: name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    _defineProperty(fn, "length", {
+      value: length,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
+  function defineWebInterface(ctor: any, name: string, parentProto: any): void {
+    const proto = ctor.prototype;
+    if (parentProto !== undefined && parentProto !== null) {
+      _setProtoOf(proto, parentProto);
+    }
+    _defineProperty(ctor, "prototype", {
+      value: proto,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    _defineProperty(proto, "constructor", {
+      value: ctor,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    _defineProperty(proto, _symToStringTag, {
+      value: name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    _defineProperty(ctor, "name", {
+      value: name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    defineGlobal(name, ctor);
+  }
+
+  function defineWebGetter(proto: any, prop: string, getter: any): void {
+    setFnMeta(getter, "get " + prop, 0);
+    _defineProperty(proto, prop, {
+      get: getter,
+      set: undefined,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineWebAccessor(proto: any, prop: string, getter: any, setter: any): void {
+    setFnMeta(getter, "get " + prop, 0);
+    setFnMeta(setter, "set " + prop, 1);
+    _defineProperty(proto, prop, {
+      get: getter,
+      set: setter,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineWebMethod(proto: any, prop: string, fn: any, length: number): void {
+    setFnMeta(fn, prop, length);
+    _defineProperty(proto, prop, {
+      value: fn,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineWebConstant(ctor: any, proto: any, name: string, value: any): void {
+    const desc = {
+      value,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    };
+    _defineProperty(ctor, name, desc);
+    _defineProperty(proto, name, desc);
+  }
+
+  function toWebIDLString(v: any): string {
+    if (typeof v === "symbol") {
+      throw new _TypeError("Cannot convert a Symbol value to a string");
+    }
+    return _String(v);
+  }
+
+  function toWebIDLDictionary(v: any, fnName: string): any {
+    if (v === undefined || v === null) {
+      return _objectCreate(null);
+    }
+    if (typeof v !== "object" && typeof v !== "function") {
+      throw new _TypeError(
+        "Failed to execute '" + fnName + "': The provided value is not of type 'object'."
+      );
+    }
+    return v;
+  }
+
+  function isArrayBuffer(v: any): boolean {
+    if (typeof v !== "object" || v === null) return false;
+    try {
+      _abByteLength(v);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function isSharedArrayBuffer(v: any): boolean {
+    if (!_sabByteLength || typeof v !== "object" || v === null) return false;
+    try {
+      _sabByteLength(v);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function typedArrayTag(v: any): string | undefined {
+    if (typeof v !== "object" || v === null) return undefined;
+    try {
+      return _taToStringTag(v);
+    } catch (_e) {
+      return undefined;
+    }
+  }
+
+  function isTypedArray(v: any): boolean {
+    return typedArrayTag(v) !== undefined;
+  }
+
+  function isUint8Array(v: any): boolean {
+    return typedArrayTag(v) === "Uint8Array";
+  }
+
+  function isDataView(v: any): boolean {
+    if (typeof v !== "object" || v === null) return false;
+    try {
+      _dvByteLength(v);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function isAllowSharedBufferSource(v: any): boolean {
+    return isArrayBuffer(v) || isSharedArrayBuffer(v) || isTypedArray(v) || isDataView(v);
+  }
+
+  function isDetachedArrayBuffer(ab: any): boolean {
+    if (!_abDetached) return false;
+    try {
+      return !!_abDetached(ab);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function snapshotAllowSharedBufferSource(v: any): Uint8Array {
+    if (isTypedArray(v)) {
+      try {
+        const buf = _taBuffer(v);
+        if (isArrayBuffer(buf) && isDetachedArrayBuffer(buf)) return _emptyU8;
+        const off = _taByteOffset(v);
+        const len = _taByteLength(v);
+        if (len === 0) return _emptyU8;
+        return new _Uint8Array(buf, off, len);
+      } catch (_e) {
+        return _emptyU8;
+      }
+    }
+    if (isDataView(v)) {
+      try {
+        const buf = _dvBuffer(v);
+        if (isArrayBuffer(buf) && isDetachedArrayBuffer(buf)) return _emptyU8;
+        const off = _dvByteOffset(v);
+        const len = _dvByteLength(v);
+        if (len === 0) return _emptyU8;
+        return new _Uint8Array(buf, off, len);
+      } catch (_e) {
+        return _emptyU8;
+      }
+    }
+    if (isArrayBuffer(v)) {
+      try {
+        if (isDetachedArrayBuffer(v)) return _emptyU8;
+        const len = _abByteLength(v);
+        if (len === 0) return _emptyU8;
+        return new _Uint8Array(v);
+      } catch (_e) {
+        return _emptyU8;
+      }
+    }
+    if (isSharedArrayBuffer(v)) {
+      try {
+        const len = _sabByteLength(v);
+        if (len === 0) return _emptyU8;
+        return new _Uint8Array(v);
+      } catch (_e) {
+        return _emptyU8;
+      }
+    }
+    return _emptyU8;
+  }
+
+  function encodeUtf16Le(str: string): Uint8Array {
+    const n = str.length;
+    const out = new _Uint8Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      const cu = _strCharCodeAt(str, i);
+      out[i * 2] = cu & 0xff;
+      out[i * 2 + 1] = (cu >> 8) & 0xff;
+    }
+    return out;
+  }
+
+  function bytesToAsciiString(bytes: Uint8Array): string {
+    const n = _taLength(bytes);
+    let out = "";
+    const chunk = 4096;
+    for (let i = 0; i < n; i += chunk) {
+      const end = i + chunk < n ? i + chunk : n;
+      const len = end - i;
+      const codes = arrNew();
+      codes.length = len;
+      for (let j = 0; j < len; j++) {
+        arrSet(codes, j, bytes[i + j]);
+      }
+      out += _reflectApply(_strFromCharCode, null, codes);
+    }
+    return out;
+  }
+
+  function decodeUtf8Bytes(bytes: Uint8Array): string {
+    const n = _taLength(bytes);
+    let out = "";
+    let i = 0;
+    while (i < n) {
+      const b0 = bytes[i++];
+      if (b0 < 0x80) {
+        out += _strFromCharCode(b0);
+      } else if ((b0 & 0xe0) === 0xc0) {
+        if (i < n && (bytes[i] & 0xc0) === 0x80) {
+          const b1 = bytes[i++];
+          const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+          if (cp >= 0x80) {
+            out += _strFromCharCode(cp);
+          } else {
+            out += "\uFFFD";
+          }
+        } else {
+          out += "\uFFFD";
+        }
+      } else if ((b0 & 0xf0) === 0xe0) {
+        if (i < n && (bytes[i] & 0xc0) === 0x80) {
+          const b1 = bytes[i];
+          const minB1 = b0 === 0xe0 ? 0xa0 : 0x80;
+          const maxB1 = b0 === 0xed ? 0x9f : 0xbf;
+          if (b1 >= minB1 && b1 <= maxB1) {
+            if (i + 1 < n && (bytes[i + 1] & 0xc0) === 0x80) {
+              const b2 = bytes[i + 1];
+              i += 2;
+              const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+              out += _strFromCharCode(cp);
+            } else {
+              i += 1;
+              out += "\uFFFD";
+            }
+          } else {
+            out += "\uFFFD";
+          }
+        } else {
+          out += "\uFFFD";
+        }
+      } else if ((b0 & 0xf8) === 0xf0) {
+        if (i < n && (bytes[i] & 0xc0) === 0x80) {
+          const b1 = bytes[i];
+          const minB1 = b0 === 0xf0 ? 0x90 : 0x80;
+          const maxB1 = b0 === 0xf4 ? 0x8f : 0xbf;
+          if (b1 >= minB1 && b1 <= maxB1) {
+            if (i + 1 < n && (bytes[i + 1] & 0xc0) === 0x80) {
+              if (i + 2 < n && (bytes[i + 2] & 0xc0) === 0x80) {
+                const b2 = bytes[i + 1];
+                const b3 = bytes[i + 2];
+                i += 3;
+                const cp =
+                  ((b0 & 0x07) << 18) |
+                  ((b1 & 0x3f) << 12) |
+                  ((b2 & 0x3f) << 6) |
+                  (b3 & 0x3f);
+                const adj = cp - 0x10000;
+                out += _strFromCharCode(0xd800 | (adj >> 10), 0xdc00 | (adj & 0x3ff));
+              } else {
+                i += 2;
+                out += "\uFFFD";
+              }
+            } else {
+              i += 1;
+              out += "\uFFFD";
+            }
+          } else {
+            out += "\uFFFD";
+          }
+        } else {
+          out += "\uFFFD";
+        }
+      } else {
+        out += "\uFFFD";
+      }
+    }
+    return out;
+  }
+
+  function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): string {
+    const buf = _taBuffer(bytes);
+    const baseOff = _taByteOffset(bytes);
+    return decodeUtf8Bytes(new _Uint8Array(buf, baseOff + start, end - start));
+  }
+
+  function readU32Le(bytes: Uint8Array, off: number): number {
+    return (
+      bytes[off] |
+      (bytes[off + 1] << 8) |
+      (bytes[off + 2] << 16) |
+      (bytes[off + 3] << 24)
+    ) >>> 0;
+  }
+
+  // ---- Fix Error.prototype.stack setter (SetterThatIgnoresPrototypeProperties) ----
+  const stackDesc = _getOwnPropDesc(_ErrorProto, "stack");
+  if (stackDesc && typeof stackDesc.set === "function" && stackDesc.configurable) {
+    const origStackGet = stackDesc.get;
+    const origStackSet = stackDesc.set;
+    const wrappedStackSet = function (this: any, value: any): void {
+      if (this === _ErrorProto) return;
+      _fnCall.call(origStackSet, this, value);
+    };
+    setFnMeta(wrappedStackSet, "set stack", 1);
+    _defineProperty(_ErrorProto, "stack", {
+      get: origStackGet,
+      set: wrappedStackSet,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
+  // ---- Complete WebIDL DOMException ----
+  const _domExState = new _WeakMap();
+
+  function DOMException(this: any): any {
+    if (!new.target) {
+      throw new _TypeError("Failed to construct 'DOMException': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    }
+    const msgStr =
+      arguments.length > 0 && arguments[0] !== undefined ? toWebIDLString(arguments[0]) : "";
+    const nameStr =
+      arguments.length > 1 && arguments[1] !== undefined ? toWebIDLString(arguments[1]) : "Error";
+    const self = _reflectConstruct(_Error, [], new.target);
+    _wmSet(_domExState, self, {
+      name: nameStr,
+      message: msgStr,
+      code: _opsDomExceptionCode(nameStr),
+    });
+    return self;
+  }
+  _setProtoOf(DOMException, _FunctionProto);
+  defineWebInterface(DOMException, "DOMException", _ErrorProto);
+  _defineProperty(DOMException, "length", {
+    value: 0,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  defineWebGetter(DOMException.prototype, "name", function (this: any): string {
+    const st = _wmGet(_domExState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.name;
+  });
+  defineWebGetter(DOMException.prototype, "message", function (this: any): string {
+    const st = _wmGet(_domExState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.message;
+  });
+  defineWebGetter(DOMException.prototype, "code", function (this: any): number {
+    const st = _wmGet(_domExState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.code;
+  });
+
+  const _domConstants: any[] = [
+    ["INDEX_SIZE_ERR", 1],
+    ["DOMSTRING_SIZE_ERR", 2],
+    ["HIERARCHY_REQUEST_ERR", 3],
+    ["WRONG_DOCUMENT_ERR", 4],
+    ["INVALID_CHARACTER_ERR", 5],
+    ["NO_DATA_ALLOWED_ERR", 6],
+    ["NO_MODIFICATION_ALLOWED_ERR", 7],
+    ["NOT_FOUND_ERR", 8],
+    ["NOT_SUPPORTED_ERR", 9],
+    ["INUSE_ATTRIBUTE_ERR", 10],
+    ["INVALID_STATE_ERR", 11],
+    ["SYNTAX_ERR", 12],
+    ["INVALID_MODIFICATION_ERR", 13],
+    ["NAMESPACE_ERR", 14],
+    ["INVALID_ACCESS_ERR", 15],
+    ["VALIDATION_ERR", 16],
+    ["TYPE_MISMATCH_ERR", 17],
+    ["SECURITY_ERR", 18],
+    ["NETWORK_ERR", 19],
+    ["ABORT_ERR", 20],
+    ["URL_MISMATCH_ERR", 21],
+    ["QUOTA_EXCEEDED_ERR", 22],
+    ["TIMEOUT_ERR", 23],
+    ["INVALID_NODE_TYPE_ERR", 24],
+    ["DATA_CLONE_ERR", 25],
+  ];
+  for (let i = 0; i < _domConstants.length; i++) {
+    defineWebConstant(DOMException, DOMException.prototype, _domConstants[i][0], _domConstants[i][1]);
+  }
+
+  // ---- Complete WebIDL QuotaExceededError ----
+  const _isFinite = _Number.isFinite;
+  const _quotaErrState = new _WeakMap();
+
+  function toWebIDLDouble(v: any): number {
+    if (typeof v === "bigint") {
+      throw new _TypeError("Cannot convert a BigInt value to a number");
+    }
+    const n = _Number(v);
+    if (!_isFinite(n)) {
+      throw new _TypeError("Value is not a finite floating-point number");
+    }
+    return n;
+  }
+
+  function QuotaExceededError(this: any): any {
+    if (!new.target) {
+      throw new _TypeError("Failed to construct 'QuotaExceededError': Please use the 'new' operator.");
+    }
+    const msgStr =
+      arguments.length > 0 && arguments[0] !== undefined ? toWebIDLString(arguments[0]) : "";
+    const opts =
+      arguments.length > 1
+        ? toWebIDLDictionary(arguments[1], "QuotaExceededError")
+        : _objectCreate(null);
+    const quota = opts.quota === undefined ? null : toWebIDLDouble(opts.quota);
+    const requested = opts.requested === undefined ? null : toWebIDLDouble(opts.requested);
+    if (quota !== null && quota < 0) {
+      throw new _RangeError("QuotaExceededError quota must be non-negative");
+    }
+    if (requested !== null && requested < 0) {
+      throw new _RangeError("QuotaExceededError requested must be non-negative");
+    }
+    if (quota !== null && requested !== null && requested < quota) {
+      throw new _RangeError("QuotaExceededError requested must not be less than quota");
+    }
+    const self = _reflectConstruct(DOMException, [msgStr, "QuotaExceededError"], new.target);
+    _wmSet(_quotaErrState, self, { quota, requested });
+    return self;
+  }
+  _setProtoOf(QuotaExceededError, DOMException);
+  defineWebInterface(QuotaExceededError, "QuotaExceededError", DOMException.prototype);
+  _defineProperty(QuotaExceededError, "length", {
+    value: 0,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  defineWebGetter(QuotaExceededError.prototype, "quota", function (this: any): number | null {
+    const st = _wmGet(_quotaErrState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.quota;
+  });
+  defineWebGetter(QuotaExceededError.prototype, "requested", function (this: any): number | null {
+    const st = _wmGet(_quotaErrState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.requested;
+  });
+
+  // Publish shared primordials & WebIDL helpers on private `ops._` (never globalThis).
+  const W: any = _objectCreate(null);
+  W.g = g;
+  W.defineProperty = _defineProperty;
+  W.defineProperties = _defineProperties;
+  W.objectCreate = _objectCreate;
+  W.getOwnPropDesc = _getOwnPropDesc;
+  W.getProtoOf = _getProtoOf;
+  W.setProtoOf = _setProtoOf;
+  W.keys = _keys;
+  W.getOwnPropNames = _getOwnPropNames;
+  W.getOwnPropSymbols = _getOwnPropSymbols;
+  W.freeze = _freeze;
+  W.objectIs = _objectIs;
+  W.reflectApply = _reflectApply;
+  W.reflectConstruct = _reflectConstruct;
+  W.fnBind = _fnBind;
+  W.fnCall = _fnCall;
+  W.uncurry = _uncurry;
+  W.hasOwn = _hasOwn;
+
+  W.Object = _Object;
+  W.ObjectProto = _ObjectProto;
+  W.FunctionProto = _FunctionProto;
+  W.Error = _Error;
+  W.ErrorProto = _ErrorProto;
+  W.TypeError = _TypeError;
+  W.RangeError = _RangeError;
+  W.SyntaxError = _SyntaxError;
+  W.URIError = _URIError;
+  W.DOMException = DOMException;
+  W.String = _String;
+  W.Number = _Number;
+  W.Boolean = _Boolean;
+  W.BigInt = _BigInt;
+  W.Symbol = _Symbol;
+  W.symToStringTag = _symToStringTag;
+  W.symIterator = _symIterator;
+  W.symAsyncIterator = _symAsyncIterator;
+  W.Array = _Array;
+  W.isArray = _isArray;
+  W.Promise = _Promise;
+  W.promiseResolve = _promiseResolve;
+  W.promiseReject = _promiseReject;
+  W.promiseThen = _promiseThen;
+  W.Map = _Map;
+  W.mapGet = _mapGet;
+  W.mapSet = _mapSet;
+  W.mapHas = _mapHas;
+  W.mapDelete = _mapDelete;
+  W.Set = _Set;
+  W.setAdd = _setAdd;
+  W.setHas = _setHas;
+  W.setDelete = _setDelete;
+  W.WeakMap = _WeakMap;
+  W.wmGet = _wmGet;
+  W.wmSet = _wmSet;
+  W.wmHas = _wmHas;
+  W.wmDelete = _wmDelete;
+  W.WeakSet = _WeakSet;
+  W.wsAdd = _wsAdd;
+  W.wsHas = _wsHas;
+  W.wsDelete = _wsDelete;
+  W.Uint8Array = _Uint8Array;
+  W.ArrayBuffer = _ArrayBuffer;
+  W.SharedArrayBuffer = _SharedArrayBuffer;
+  W.DataView = _DataView;
+  W.isView = _isView;
+  W.RegExp = _RegExp;
+  W.Date = _Date;
+  W.parseJSON = _parseJSON;
+  W.stringifyJSON = _stringifyJSON;
+  W.encodeURIComponent = _encodeURIComponent;
+  W.decodeURIComponent = _decodeURIComponent;
+
+  W.strCharCodeAt = _strCharCodeAt;
+  W.strToLowerCase = _strToLowerCase;
+  W.strToUpperCase = _strToUpperCase;
+  W.strSlice = _strSlice;
+  W.strIndexOf = _strIndexOf;
+  W.strStartsWith = _strStartsWith;
+  W.strEndsWith = _strEndsWith;
+  W.strTrim = _strTrim;
+  W.strFromCharCode = _strFromCharCode;
+  W.arrJoin = _arrJoin;
+  W.arrPush = _arrPush;
+  W.arrSlice = _arrSlice;
+  W.arrIndexOf = _arrIndexOf;
+
+  W.taLength = _taLength;
+  W.taBuffer = _taBuffer;
+  W.taByteOffset = _taByteOffset;
+  W.taByteLength = _taByteLength;
+  W.taToStringTag = _taToStringTag;
+  W.abByteLength = _abByteLength;
+  W.dvBuffer = _dvBuffer;
+  W.dvByteOffset = _dvByteOffset;
+  W.dvByteLength = _dvByteLength;
+  W.emptyU8 = _emptyU8;
+
+  W.arrNew = arrNew;
+  W.arrSet = arrSet;
+  W.defineGlobal = defineGlobal;
+  W.setFnMeta = setFnMeta;
+  W.defineWebInterface = defineWebInterface;
+  W.defineWebGetter = defineWebGetter;
+  W.defineWebAccessor = defineWebAccessor;
+  W.defineWebMethod = defineWebMethod;
+  W.defineWebConstant = defineWebConstant;
+  W.toWebIDLString = toWebIDLString;
+  W.toWebIDLDictionary = toWebIDLDictionary;
+  W.isArrayBuffer = isArrayBuffer;
+  W.isSharedArrayBuffer = isSharedArrayBuffer;
+  W.typedArrayTag = typedArrayTag;
+  W.isTypedArray = isTypedArray;
+  W.isUint8Array = isUint8Array;
+  W.isDataView = isDataView;
+  W.isAllowSharedBufferSource = isAllowSharedBufferSource;
+  W.snapshotAllowSharedBufferSource = snapshotAllowSharedBufferSource;
+  W.encodeUtf16Le = encodeUtf16Le;
+  W.bytesToAsciiString = bytesToAsciiString;
+  W.decodeUtf8Bytes = decodeUtf8Bytes;
+  W.decodeUtf8Slice = decodeUtf8Slice;
+  W.readU32Le = readU32Le;
+
+  _defineProperty(ops, "_", {
+    value: W,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+});
