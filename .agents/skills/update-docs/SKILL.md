@@ -14,7 +14,6 @@ Keep Jam's documentation accurate in the **same change** (commit/push or PR) as 
 - **User-facing feature additions, changes, or removals:** Always scan `docs/`, `README.md`, and `examples/` for affected pages and update them in the same change.
 - **CLI, config, API, security, or runtime limit changes:** Update the matching chapters and reference tables so flags, defaults, error codes, and compatibility status stay exact.
 - **Purely internal refactors, test-only changes, or CI tweaks:** Usually need no `docs/` updates. Still check `DEVELOPMENT.md` or `DESIGN.md` if build commands, workspace packages, verification gates, or core architecture changed.
-- **Completed milestones:** Prune shipped milestones from `ROADMAP.md` and renumber the remaining milestones sequentially from `Milestone 1`.
 
 ## Documentation Structure
 
@@ -40,7 +39,6 @@ Keep Jam's documentation accurate in the **same change** (commit/push or PR) as 
 | `examples/` & `examples/README.md` | Runnable worker apps (`hello`, `aot-compute`, `web-api`, `multi-file`). Update or add an example when a major user-facing capability warrants a runnable demo. |
 | `DEVELOPMENT.md` | Contributor setup, workspace packages, `Makefile` targets, conformance suites, and local dev workflow. |
 | `DESIGN.md` | Internal architecture (TypeScript frontend, LLVM IR lowering, `JAM1` binary format, isolation, IPC protocol, host networking). |
-| `ROADMAP.md` | Unshipped milestones only. Prune completed milestones and renumber sequentially from `Milestone 1`. |
 | `bench/README.md` | Official benchmark summary and reproduction steps. Update only with verified isolated Linux `benchbox` results. |
 
 ## Quick-Scan Checklist (Same Change)
@@ -56,7 +54,6 @@ Keep Jam's documentation accurate in the **same change** (commit/push or PR) as 
 | Node.js globals or `node:*` modules | `docs/appendix-b-node-apis.md`, `docs/02-writing-workers.md` (if worker usage changed) |
 | Security, sandboxing, `JAM1`, or supply-chain checks | `docs/04-security-and-isolation.md`, `docs/05-building-and-packaging.md`, `DESIGN.md` |
 | Build commands, workspace packages, or dev tools | `DEVELOPMENT.md`, `DESIGN.md` |
-| Completed roadmap milestone | `ROADMAP.md` (plus cross-references in `DESIGN.md` and `tools/wpt/manifest.json`) |
 
 2. **Search for stale references** across `docs/`, `README.md`, and `examples/` so defaults, limits, names, and cross-references stay consistent everywhere:
 

@@ -485,7 +485,6 @@ def main(argv: list[str]) -> int:
             "share/doc/jam/THIRD-PARTY-NOTICES.md",
             Path("THIRD-PARTY-NOTICES.md").read_bytes(),
         )
-        put("share/doc/jam/ROADMAP.md", Path("ROADMAP.md").read_bytes())
         put("share/doc/jam/blood/LICENSE", (blood_home / "LICENSE").read_bytes())
         put(
             "share/doc/jam/blood/THIRD-PARTY-NOTICES.md",

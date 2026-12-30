@@ -1,0 +1,119 @@
+---
+name: make-roadmap
+description: >-
+  Generate an ephemeral, uniquely named multi-agent roadmap document at the
+  repository root from a prompt or feature idea, encoding task ordering,
+  parallelism, dependencies, verification gates, and a shared findings log for
+  long-running autonomous execution. Use when planning a multi-step or
+  multi-hour engineering effort that an orchestrator agent will execute and
+  land.
+---
+
+# Make Roadmap
+
+Turn a prompt or engineering idea into a self-contained, **ephemeral** Markdown roadmap at the repository root (`<TOPIC>_ROADMAP.md`) that coordinates parallel sibling `git worktree`s, encodes strict task ordering and hotspot ownership, captures findings as work progresses, and is deleted once every task lands on `origin/main`.
+
+Use [references/roadmap-template.md](./references/roadmap-template.md) as the structural template for every generated roadmap.
+
+## Overview
+
+- **Canonical, untracked file:** `<repo-root>/<TOPIC>_ROADMAP.md` (UPPER_SNAKE_CASE).
+- **Dual purpose:**
+  1. **Execution DAG:** Ordered stages, parallel groups, sequential gates, exact `Touch scope:`, concrete deliverables, and scoped `Verify:` commands.
+  2. **Shared synchronization board & findings log:** Live checkbox state (`[ ]`, `[~]`, `[x]`, `[!]`), claim metadata, discovered bugs, architectural decisions, and measurements shared across agents.
+- **Ephemeral lifecycle:** Never `git add` or commit `<TOPIC>_ROADMAP.md`. Delete it in the final stage once every task is `[x]` on `origin/main`.
+
+---
+
+## Step 1 — Intake, Research & Grounding (Read-Only First)
+
+Restate the user's goal and inspect live repository state before drafting tasks:
+
+1. Read `AGENTS.md` and any design notes or research docs referenced by the user.
+2. Inspect the relevant live source trees under `packages/`, `tools/`, `tests/`, `bench/`, and `scripts/` — never invent paths or assume behavior from memory.
+3. Check the active guardrail and ratchet manifests:
+   - `scripts/check_c.py` (`ALLOWED_FILES`, `MAX_FIRST_PARTY_C_LOC`, `PER_FILE_MAX_LOC`)
+   - `scripts/binary_size_budgets.json`
+   - `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`
+   - `Makefile` targets for exact `Verify:` commands
+4. Consult [design-principles](../design-principles/SKILL.md) (`P1`–`P12` and the strict tie-breaker hierarchy: Security & Memory Safety > Density & Cold Start > Compatibility & DX > Peak Throughput) and [project-goals](../project-goals/SKILL.md) (North-Star targets, hard regression floors, subsystem measurement commands).
+5. For non-trivial architectural tradeoffs, new C shims/dependencies, or performance hypotheses, apply [empirical-research](../empirical-research/SKILL.md) first (read live code and run cheap read-only probes rather than guessing).
+6. Check `git status --short` and `ls` at the repository root to note any existing untracked roadmaps or active sibling worktrees (`git worktree list`).
+
+Ask targeted clarifying questions **only** if genuine scope or product ambiguity blocks decomposition (for example, whether a breaking ABI bump or funded Hetzner `benchbox` run is in scope). Otherwise proceed directly and record minor assumptions under **Findings, Decisions & Follow-Ups**.
+
+---
+
+## Step 2 — Choose a Unique Ephemeral Filename
+
+- Name the file `<TOPIC>_ROADMAP.md` in UPPER_SNAKE_CASE at the repository root (e.g., `OUTBOUND_FETCH_ROADMAP.md`, `LINUX_ISOLATION_ROADMAP.md`).
+- Verify uniqueness against the repo root directory listing. If a roadmap for the same topic already exists, ask whether to update it or disambiguate with a qualifier or date (e.g., `OUTBOUND_FETCH_V2_ROADMAP.md`).
+- Keep the file **untracked**: never `git add`, never commit, and do not add wildcard rules to `.gitignore` unless explicitly requested.
+
+---
+
+## Step 3 — Decompose into Stages, Parallel Groups & Sequential Gates
+
+Organize work into numbered **Stages** (`Stage 1`, `Stage 2`, ..., final validation and cleanup stage) using hierarchical task IDs (`1.1`, `1.2`, `2.1`, ...).
+
+Inside every stage, explicitly distinguish:
+- **Parallel Group `<stage>A` / `<stage>B`** — tasks with disjoint `Touch scope:` that can run concurrently in isolated sibling `git worktree`s.
+- **Sequential Gate / Chain `<stage>A`** — tasks that share hotspot files, introduce breaking ABI/wire changes, or strictly depend on prior tasks.
+
+Every task item must include all five fields:
+- **Checkbox & title:** `- [ ] **<id> <Imperative Title>**`
+- **`Depends on:`** exact task IDs or `None`
+- **`Touch scope:`** real repo paths verified to exist, marking brand-new files `*(new)*`, with explicit coordination notes for any shared file
+- **`Deliverables:`** concrete symbols, data structures, invariants, `pkg/verify` specs, edge cases, and tests (avoid vague bullets like "improve X")
+- **`Verify:`** fast, scoped inner-loop commands matching `Makefile` / [project-goals](../project-goals/SKILL.md)
+
+### Mandatory Jam Decomposition Rules
+
+1. **Strict 3-tier boundary (`P1`):** Assign work explicitly to Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts` → `make gen-builtins`), or minimal C (`packages/runtime/c/`). Every task touching C must state its `AGENTS.md §4` justification (*why Blood or precompiled TS cannot do it*).
+2. **Consolidate breaking ABI/wire bumps:** Batch breaking `JAM_AOT_ABI_VERSION`, `JAM1`, or IPC framing changes into **one** sequential gate rather than bumping repeatedly across parallel branches.
+3. **Shared-file conflict map & wave-batch landing:** Call out hotspot files (e.g., `emit.blood`, `aot_abi.{h,c}`, `web_ops.c`, `qjs_adapter.c`, `manifest.json`, `ratchet.json`) in the **Shared-File Conflict Map** table. Per [parallel-swarm](../parallel-swarm/SKILL.md), integrate 2–4 cohesive same-wave tasks onto one wave integration branch for a single `make verify-full` and a single combined 2-auditor adversarial review; serialize ratchet floor bumps on the wave integration branch.
+4. **Cross-stage pipelining:** Explicitly note greenfield next-stage tasks (brand-new modules with zero file overlap) that can launch while the current wave runs `make verify-full`.
+5. **Binary-size & codegen hygiene:** Add early `make package && make check-size` checks on heavy compiler, web, or runtime stages. Require in-place cutovers (delete superseded code in the same wave rather than leaving duplicate implementations side by side).
+6. **Human-approval boundaries:** Flag any task that triggers [land-changes](../land-changes/SKILL.md) Step 4 or [run-benchmark](../run-benchmark/SKILL.md) paid infrastructure rules, marking that the orchestrator must stop and request user approval before pushing or provisioning:
+   - Modifying `scripts/check_*.py`, `.github/`, or `AGENTS.md`
+   - Modifying sandbox or seccomp code (`sandbox_*.c`, `seccomp_bpf.c`)
+   - Adding a new `.c`/`.h` file or new external dependency
+   - Loosening any ratchet ceiling/floor for a reset or intentional trade-off
+   - Introducing a new workflow skill or repository-wide convention (unless the user explicitly instructed to push/merge it)
+   - Provisioning a funded Hetzner Cloud `benchbox` server (never expose `HCLOUD_TOKEN`)
+7. **Deterministic tests & formal verification:** Require `pkg/verify` specs for stateful lifecycle changes (`P8`) and deterministic tests (no sleeps or tight wall-clock latency assertions in unit/e2e tests).
+8. **Mandatory final stage:** Every roadmap ends with a sequential final stage covering:
+   - Locking monotonic ratchets (if applicable)
+   - Running [update-docs](../update-docs/SKILL.md) and [make-changes](../make-changes/SKILL.md) for user-facing changes
+   - Passing `make verify-full` after the final rebase and confirming `origin/main` CI
+   - Deleting the ephemeral `<TOPIC>_ROADMAP.md` file once every checkbox is `[x]`
+
+---
+
+## Step 4 — Populate the Template & Self-Check
+
+Write the completed roadmap to `<repo-root>/<TOPIC>_ROADMAP.md` using [references/roadmap-template.md](./references/roadmap-template.md):
+
+1. Fill in the ephemeral warning banner with the exact canonical absolute path.
+2. Pre-seed **Findings, Decisions & Follow-Ups** with key discoveries, constraints, or assumptions observed during Step 1.
+3. Add a Mermaid `flowchart TD` **Dependency Graph** using `subgraph` blocks per stage and quoted node labels (e.g., `T11["1.1 Short Label"]`).
+
+Before finishing, run this self-check:
+- Every `Depends on:` edge matches the Mermaid diagram and the dependency graph is acyclic.
+- Every path in `Touch scope:` exists in the repository or is explicitly labeled `*(new)*`.
+- No two tasks inside the same Parallel Group silently collide on an uncoordinated hotspot file.
+- Every `Verify:` command matches a real `Makefile` target, `blood test`, or built tool under `.cache/`.
+- `git status --short` shows `?? <TOPIC>_ROADMAP.md` (untracked) and zero unintended edits to tracked files.
+
+---
+
+## Step 5 — Deliver Summary & Orchestrator Launch Prompt
+
+Respond concisely with:
+1. A clickable `file://` link to `<repo-root>/<TOPIC>_ROADMAP.md`.
+2. A short overview: number of stages/tasks, parallel capacity vs. critical path, and any flagged human-approval gates.
+3. A ready-to-paste launch prompt the user can pass to an orchestrator agent with `/goal`, instructing it to:
+   - Read `<repo-root>/<TOPIC>_ROADMAP.md`, `.agents/skills/parallel-swarm/SKILL.md`, and `.agents/skills/land-changes/SKILL.md`.
+   - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), keeping `<repo-root>/<TOPIC>_ROADMAP.md` updated as the single canonical board (checkboxes, claim tags, landed SHAs, and **Findings, Decisions & Follow-Ups**).
+   - Land cohesive waves onto `origin/main` after `make verify-full` and a 2-auditor adversarial pass, pausing at any flagged human-approval gate.
+   - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every item is `[x]` and verified on `origin/main`.

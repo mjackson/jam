@@ -26,7 +26,7 @@ Never argue from memory or intuition when the codebase, a primary spec, or a che
 - Read the actual repository files involved — never assume behavior from docs alone:
   - Relevant Blood, precompiled TS, and C modules under `packages/*/src/`, `packages/web/builtins/web/`, and `packages/runtime/c/`.
   - Boundary & ratchet manifests: `scripts/check_c.py`, `scripts/binary_size_budgets.json`, `packages/runtime/package.blood`, `packages/web/builtins/manifest.json`, `tools/wpt/ratchet.json`, and `tools/aot_conformance/ratchet.json`.
-  - Guardrails & active plan: `AGENTS.md` and `ROADMAP.md`.
+  - Guardrails: `AGENTS.md`.
 - For external specs, libraries, or runtimes (WHATWG/WPT, RFCs, QuickJS-NG, OpenSSL, Bun, `workerd`), check primary specs, vendored headers, or live tool output rather than secondhand summaries.
 
 ### 3. Audit Against Design Principles

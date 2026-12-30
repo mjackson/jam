@@ -88,5 +88,4 @@ See [`workspace.blood`](workspace.blood) for the exact member list:
 
 - [README.md](README.md) · [User Guide](docs/README.md) · [Test Suite](tests/README.md) · [Benchmarks](bench/README.md)
 - [AGENTS.md](AGENTS.md) — Guardrails, 3-tier boundary, and git/push-to-main workflow
-- [ROADMAP.md](ROADMAP.md) — Unshipped milestones
 - [Design Principles](.agents/skills/design-principles/SKILL.md) & [Project Goals](.agents/skills/project-goals/SKILL.md) — Durable principles, targets, and subsystem verification commands

@@ -34,7 +34,7 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 
 ## 2. Mechanical Verification Gates
 
-Every non-docs change **MUST** pass `make verify-full` locally before pushing to `main` (or opening/merging a PR). Strictly docs-only changes (matching the `ci.yml` docs-only allowlist without deleting `README.md`, `ROADMAP.md`, `LICENSE`, or `THIRD-PARTY-NOTICES.md`) only need `make changes-validate` (if `.changes/` changed) plus link/reference checks.
+Every non-docs change **MUST** pass `make verify-full` locally before pushing to `main` (or opening/merging a PR). Strictly docs-only changes (matching the `ci.yml` docs-only allowlist without deleting `README.md`, `LICENSE`, or `THIRD-PARTY-NOTICES.md`) only need `make changes-validate` (if `.changes/` changed) plus link/reference checks.
 
 - `make verify-full` — **required pre-push gate for all non-docs changes**; runs `make verify`, `make test-san`, `make test-apps`, `make package`, and `make check-size` sequentially.
 - `make verify` — fast inner-loop check while iterating (runs `check_ratchets.py --monotonic-only --base origin/main`, `make changes-validate`, `make test`, and `make check-ratchets`); never a substitute for `make verify-full` before pushing.
@@ -65,7 +65,7 @@ Individual gates:
 
 ## 4. Roadmap & Feature Workflow
 
-- Track **remaining (unshipped) work only** in `ROADMAP.md`, numbered sequentially from `Milestone 1`.
+- For multi-step or multi-agent efforts, generate an ephemeral, untracked `<TOPIC>_ROADMAP.md` at the repository root via [`.agents/skills/make-roadmap/SKILL.md`](.agents/skills/make-roadmap/SKILL.md) and delete it once every item lands on `origin/main` (never commit roadmap files).
 - **Before writing code touching `packages/runtime/c/`:** Answer explicitly: *"Why can't this live in Blood (`packages/web/` or `packages/runtime/`) or TypeScript (`packages/web/builtins/web/`)?"*
 
 ## 5. Git & Push-to-main Workflow
