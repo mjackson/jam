@@ -130,10 +130,12 @@ make node-compat-update                           # check for a newer Active LTS
 
 ### AOT Differential Conformance
 
-`make aot-conformance` compiles every worker case in `tools/aot_conformance/manifest.json` both normally and as a pure QuickJS-NG oracle inside a reused worker launcher, verifying response parity and enforcing monotonic compilation tier locking (`aot` > `hybrid_thunk` > `hybrid`).
+`make aot-conformance` compiles every worker case in `tools/aot_conformance/manifest.json` both normally and as a pure QuickJS-NG oracle inside a reused worker launcher, verifying exact `status`, `content-type`, and `body` parity (including sequential multi-request arena resets), enforcing manifest drift checks, locking tracked `bench/` and `examples/` compilation tiers, and enforcing strict monotone tier budgets (`aot` > `hybrid_thunk` > `hybrid`).
 
 ```sh
-make aot-conformance                                 # run differential conformance ratchet
+make aot-conformance                                 # run differential conformance ratchet + drift + budgets + tracked targets
+make aot-conformance AOT_CONFORMANCE_ARGS="--allow-upgrades"  # permit unrecorded tier upgrades while updating manifest.json
+make aot-conformance AOT_CONFORMANCE_ARGS="--no-drift"        # skip case directory drift check
 make aot-conformance-report                          # print a Markdown coverage summary
 ./.cache/jam-aot-conformance --audit-apps            # print bailout leaderboard for examples/ and tests/apps/
 ```

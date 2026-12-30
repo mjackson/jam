@@ -1044,7 +1044,7 @@ static void host_atob_str(
         return;
     }
 
-    size_t raw_cap = (u16_len / 2u) + 16u;
+    size_t raw_cap = u16_len + 16u;
     uint8_t stack_raw[512];
     uint8_t *raw = (raw_cap <= sizeof(stack_raw)) ? stack_raw : (uint8_t *)malloc(raw_cap);
     if (!raw) {
@@ -1070,25 +1070,13 @@ static void host_atob_str(
         host_throw_error(ctx, (const uint8_t *)kErr, sizeof(kErr) - 1u);
         return;
     }
+    /* jam_web_atob_utf16 already encodes decoded Latin-1 bytes as UTF-8. */
     if (out_n > 0) {
-        size_t utf8_len = 0;
-        for (size_t i = 0; i < (size_t)out_n; i++) {
-            utf8_len += (raw[i] < 0x80u) ? 1u : 2u;
-        }
-        uint8_t *copy = (uint8_t *)jam_arena_alloc(ctx->arena, utf8_len, 1u);
+        uint8_t *copy = (uint8_t *)jam_arena_alloc(ctx->arena, (size_t)out_n, 1u);
         if (copy) {
-            size_t pos = 0;
-            for (size_t i = 0; i < (size_t)out_n; i++) {
-                uint8_t b = raw[i];
-                if (b < 0x80u) {
-                    copy[pos++] = b;
-                } else {
-                    copy[pos++] = (uint8_t)(0xC0u | (b >> 6));
-                    copy[pos++] = (uint8_t)(0x80u | (b & 0x3Fu));
-                }
-            }
+            memcpy(copy, raw, (size_t)out_n);
             *out_ptr = copy;
-            *out_len = (uint64_t)pos;
+            *out_len = out_n;
         }
     }
     if (raw != stack_raw) free(raw);
@@ -1126,8 +1114,30 @@ static double host_str_to_f64(const uint8_t *ptr, uint64_t len) {
     if (!((first >= '0' && first <= '9') || first == '.' || first == '+' || first == '-')) {
         return NAN;
     }
-    if (tlen >= 2u && ptr[s] == '0' && (ptr[s + 1u] == 'x' || ptr[s + 1u] == 'X')) {
-        return NAN;
+    if (tlen >= 2u && ptr[s] == '0') {
+        uint8_t pfx = ptr[s + 1u];
+        uint32_t base = 0u;
+        if (pfx == 'x' || pfx == 'X') base = 16u;
+        else if (pfx == 'b' || pfx == 'B') base = 2u;
+        else if (pfx == 'o' || pfx == 'O') base = 8u;
+        if (base != 0u) {
+            if (tlen == 2u) {
+                return NAN;
+            }
+            double acc = 0.0;
+            for (uint64_t k = 2u; k < tlen; k++) {
+                uint8_t c = ptr[s + k];
+                uint32_t d = 99u;
+                if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+                if (d >= base) {
+                    return NAN;
+                }
+                acc = acc * (double)base + (double)d;
+            }
+            return acc;
+        }
     }
     char tmp[128];
     memcpy(tmp, ptr + s, (size_t)tlen);
