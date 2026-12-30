@@ -1,0 +1,951 @@
+namespace jam_compiler
+
+const HIR_INFER_MAX_ITERS: u64 = 32
+const HIR_PROFIT_MIN_OPS: u64 = 4
+const HIR_PROFIT_MAX_ANY_PCT: u64 = 65
+
+priv fn pi_add_unique(mut xs: Vec<u64>, v: u64) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn pi_is_assignable(tbl: HirTypeTable, actual: HirType, expected: HirType) -> bool {
+    actual == .Any || hir_is_subtype(tbl, actual, expected)
+}
+
+priv fn pi_refine(tbl: HirTypeTable, cur: HirType, cand: HirType) -> HirType {
+    if cand == .Never || cand == .Any || cand == cur { return cur }
+    if cur == .Any { return cand }
+    if hir_is_subtype(tbl, cand, cur) { return cand }
+    cur
+}
+
+priv fn pi_flatten(tbl: HirTypeTable, t: HirType, mut out: Vec<HirType>, depth: u32) {
+    if depth > 16 {
+        out.push(.Any)
+        return
+    }
+    match t {
+        .Never => {},
+        .Union { union_id } => {
+            if union_id < tbl.unions.len() {
+                for m in tbl.unions[union_id].members {
+                    pi_flatten(tbl, m, mut out, depth + 1)
+                }
+            }
+        },
+        _ => out.push(t),
+    }
+}
+
+priv fn pi_subtract(mut tbl: HirTypeTable, t: HirType, removed: HirType) -> HirType {
+    if t == .Never || removed == .Never { return t }
+    if t == .Any || removed == .Any { return t }
+    if hir_is_subtype(tbl, t, removed) { return .Never }
+    if t is .Union { .. } {
+        let flat: Vec<HirType> = []
+        pi_flatten(tbl, t, mut flat, 0)
+        let kept: Vec<HirType> = []
+        for m in flat {
+            if !hir_is_subtype(tbl, m, removed) {
+                kept.push(m)
+            }
+        }
+        return intern_union(mut tbl, kept)
+    }
+    t
+}
+
+priv fn pi_filter_typeof(mut tbl: HirTypeTable, t: HirType, want_fn: bool, want_obj: bool, keep: bool) -> HirType {
+    if t == .Never { return .Never }
+    if t == .Any { return .Any }
+    let flat: Vec<HirType> = []
+    pi_flatten(tbl, t, mut flat, 0)
+    let kept: Vec<HirType> = []
+    for m in flat {
+        let matches = if want_fn {
+            m is .Closure { .. }
+        } else if want_obj {
+            (m is .Shape { .. }) || (m is .Array { .. }) || (m is .WebObj { .. }) || m == .Null
+        } else {
+            false
+        }
+        if matches == keep {
+            kept.push(m)
+        }
+    }
+    if kept.is_empty() { return .Never }
+    intern_union(mut tbl, kept)
+}
+
+priv fn pi_narrow_typeof(mut tbl: HirTypeTable, src_ty: HirType, tag: str, eq_truth: bool) -> Option<HirType> {
+    if tag == "number" {
+        return .Some(if eq_truth { hir_meet(mut tbl, src_ty, .F64) } else { pi_subtract(mut tbl, src_ty, .F64) })
+    }
+    if tag == "string" {
+        return .Some(if eq_truth { hir_meet(mut tbl, src_ty, .Str) } else { pi_subtract(mut tbl, src_ty, .Str) })
+    }
+    if tag == "boolean" {
+        return .Some(if eq_truth { hir_meet(mut tbl, src_ty, .Bool) } else { pi_subtract(mut tbl, src_ty, .Bool) })
+    }
+    if tag == "undefined" {
+        return .Some(if eq_truth { hir_meet(mut tbl, src_ty, .Undefined) } else { pi_subtract(mut tbl, src_ty, .Undefined) })
+    }
+    if tag == "function" {
+        return .Some(pi_filter_typeof(mut tbl, src_ty, true, false, eq_truth))
+    }
+    if tag == "object" {
+        return .Some(pi_filter_typeof(mut tbl, src_ty, false, true, eq_truth))
+    }
+    .None
+}
+
+priv fn pi_array_elem_to_hir(elem: HirArrayElem) -> HirType {
+    match elem {
+        .F64 => .F64,
+        .Str => .Str,
+        .Bool => .Bool,
+        .I32 => .I32,
+        .Struct { shape_id } => .Shape { shape_id },
+        .Any => .Any,
+    }
+}
+
+priv fn pi_lookup_val(env: Map<u64, HirType>, global: Map<u64, HirType>, v: u64) -> HirType {
+    if env.lookup(v) is .Some(t) { return t }
+    global.lookup(v) ?? .Any
+}
+
+priv fn pi_is_numeric(t: HirType) -> bool {
+    t == .I32 || t == .F64 || t == .Bool
+}
+
+priv fn pi_is_opt_ir_ty(ir_ty: Option<IrType>) -> bool {
+    match ir_ty {
+        .Some(.OptF64) | .Some(.OptStr) | .Some(.OptBool) | .Some(.OptStruct { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn pi_infer_inst_type(
+    mut tbl: HirTypeTable,
+    shapes: [IrShape],
+    slot_inferred: Vec<HirType>,
+    slot_eligible: Vec<bool>,
+    env: Map<u64, HirType>,
+    global: Map<u64, HirType>,
+    inst: HirInst,
+) -> Option<HirType> {
+    match inst {
+        .ConstF64 { .. } => .Some(.F64),
+        .ConstI32 { .. } => .Some(.I32),
+        .ConstBool { .. } => .Some(.Bool),
+        .ConstStr { .. } => .Some(.Str),
+        .ConstNull { .. } => .Some(.Null),
+        .ConstUndef { .. } => .Some(.Undefined),
+        .LoadLocal { slot, .. } => {
+            if slot < slot_inferred.len() && slot_eligible[slot] {
+                let st = slot_inferred[slot]
+                if st != .Never && st != .Any { return .Some(st) }
+            }
+            .None
+        },
+        .BinOp { op, lhs, rhs, .. } => match op {
+            .Lt | .Le | .Gt | .Ge | .Eq | .Ne => .Some(.Bool),
+            .Sub | .Mul | .Div | .Mod => .Some(.F64),
+            .Add => {
+                let lt = pi_lookup_val(env, global, lhs)
+                let rt = pi_lookup_val(env, global, rhs)
+                if lt == .Str || rt == .Str {
+                    .Some(.Str)
+                } else if pi_is_numeric(lt) && pi_is_numeric(rt) {
+                    .Some(.F64)
+                } else {
+                    .None
+                }
+            },
+        },
+        .BitOp { .. } => .Some(.I32),
+        .UnaryOp { op, .. } => match op {
+            .Neg | .Pos => .Some(.F64),
+            .Not => .Some(.Bool),
+            .BitNot => .Some(.I32),
+            .TypeOf => .Some(.Str),
+            .Void => .Some(.Undefined),
+        },
+        .Cmp { .. } | .TypeGuard { .. } => .Some(.Bool),
+        .StrOp { op, .. } => match op {
+            .Len | .IndexOf | .ToF64 => .Some(.F64),
+            .StartsWith | .EndsWith | .Includes | .Eq => .Some(.Bool),
+            .Split => .Some(.Array { elem: .Str }),
+            .Concat | .Slice | .Trim | .TrimStart | .TrimEnd | .ToLower | .ToUpper
+            | .Repeat | .FromF64 | .FromBool | .JsonEscape | .F64ToJson | .Btoa | .Atob => .Some(.Str),
+        },
+        .MathOp { op, .. } => match op {
+            .IsNaN | .IsFinite | .IsInteger | .IsSafeInteger | .ObjectIs => .Some(.Bool),
+            .Clz32 | .Imul => .Some(.I32),
+            .Round | .Floor | .Ceil | .Trunc | .Abs | .Sign | .Min | .Max => .Some(.F64),
+        },
+        .PropGet { obj, name_id, field_idx, .. } => {
+            if field_idx is .Some(fi) {
+                let oty = pi_lookup_val(env, global, obj)
+                let sid = match oty {
+                    .Shape { shape_id } => shape_id,
+                    _ => name_id,
+                }
+                if sid < shapes.len() && fi < shapes[sid].fields.len() {
+                    return .Some(ir_type_to_hir_type(shapes[sid].fields[fi].ty))
+                }
+            }
+            .None
+        },
+        .IndexGet { arr, .. } => {
+            let aty = pi_lookup_val(env, global, arr)
+            match aty {
+                .Array { elem } => .Some(pi_array_elem_to_hir(elem)),
+                .WebObj { kind: .Uint8Array } | .WebObj { kind: .Int32Array } => .Some(.I32),
+                .WebObj { kind: .Float64Array } => .Some(.F64),
+                _ => .None,
+            }
+        },
+        .Narrow { src, target_ty, .. } => {
+            let st = pi_lookup_val(env, global, src)
+            if st != .Never && st != .Any {
+                let m = hir_meet(mut tbl, target_ty, st)
+                if m != .Never { return .Some(m) }
+            }
+            .None
+        },
+        .Await { src, .. } => {
+            let st = pi_lookup_val(env, global, src)
+            if st != .Never && st != .Any { .Some(st) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn pi_set_inst_type(move inst: HirInst, new_ty: HirType) -> HirInst {
+    match inst {
+        .LoadLocal { dst, slot, .. } => .LoadLocal { dst, slot, ty: new_ty },
+        .BinOp { dst, op, lhs, rhs, .. } => .BinOp { dst, op, lhs, rhs, ty: new_ty },
+        .BitOp { dst, op, lhs, rhs, .. } => .BitOp { dst, op, lhs, rhs, ty: new_ty },
+        .UnaryOp { dst, op, src, .. } => .UnaryOp { dst, op, src, ty: new_ty },
+        .StrOp { dst, op, args, .. } => .StrOp { dst, op, args: move args, ty: new_ty },
+        .MathOp { dst, op, args, .. } => .MathOp { dst, op, args: move args, ty: new_ty },
+        .PropGet { dst, obj, name_id, field_idx, .. } => .PropGet { dst, obj, name_id, field_idx, ty: new_ty },
+        .IndexGet { dst, arr, idx, .. } => .IndexGet { dst, arr, idx, ty: new_ty },
+        .Narrow { dst, src, .. } => .Narrow { dst, src, target_ty: new_ty },
+        .Await { dst, src, .. } => .Await { dst, src, ty: new_ty },
+        other => other,
+    }
+}
+
+struct NarrowFacts {
+    type_guards: Map<u64, (u64, HirType)>
+    opt_checks: Map<u64, (u64, IrType, u8)>
+    typeof_ops: Map<u64, u64>
+    const_strs: Map<u64, str>
+    const_nulls: Set<u64>
+    const_undefs: Set<u64>
+    not_ops: Map<u64, u64>
+    cmp_checks: Map<u64, (BinOp, u64, u64)>
+    str_eq_checks: Map<u64, (u64, u64)>
+    has_direct_pred: Set<u64>
+}
+
+priv fn pi_collect_facts(f: HirFunction, strings: [str]) -> NarrowFacts {
+    let nf = NarrowFacts {
+        type_guards: Map.new(),
+        opt_checks: Map.new(),
+        typeof_ops: Map.new(),
+        const_strs: Map.new(),
+        const_nulls: Set.new(),
+        const_undefs: Set.new(),
+        not_ops: Map.new(),
+        cmp_checks: Map.new(),
+        str_eq_checks: Map.new(),
+        has_direct_pred: Set.new(),
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .TypeGuard { dst, src, target_ty } => {
+                    nf.type_guards.insert(dst, (src, target_ty))
+                    nf.has_direct_pred.insert(dst)
+                },
+                .LirOp { inst: .OptCheck { dst, src, ty, kind }, .. } => {
+                    nf.opt_checks.insert(dst, (src, ty, kind))
+                    nf.has_direct_pred.insert(dst)
+                },
+                .UnaryOp { dst, op: .TypeOf, src, .. } => nf.typeof_ops.insert(dst, src),
+                .UnaryOp { dst, op: .Not, src, .. } => {
+                    nf.not_ops.insert(dst, src)
+                    nf.has_direct_pred.insert(dst)
+                },
+                .ConstStr { dst, str_id } => {
+                    if str_id < strings.len() {
+                        nf.const_strs.insert(dst, strings[str_id].clone())
+                    }
+                },
+                .ConstNull { dst } => nf.const_nulls.insert(dst),
+                .ConstUndef { dst } => nf.const_undefs.insert(dst),
+                .Cmp { dst, op, lhs, rhs } => {
+                    nf.cmp_checks.insert(dst, (op, lhs, rhs))
+                    nf.has_direct_pred.insert(dst)
+                },
+                .StrOp { dst, op: .Eq, args, .. } => {
+                    if args.len() >= 2 {
+                        nf.str_eq_checks.insert(dst, (args[0], args[1]))
+                        nf.has_direct_pred.insert(dst)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    move nf
+}
+
+priv fn pi_extract_eq_narrow(
+    mut tbl: HirTypeTable,
+    nf: NarrowFacts,
+    env: Map<u64, HirType>,
+    val_types: Map<u64, HirType>,
+    lhs: u64,
+    rhs: u64,
+    eq_truth: bool,
+    depth: u32,
+    mut out: Vec<(u64, HirType)>,
+) {
+    if depth > 8 { return }
+    let to_src: Option<(u64, str)> = if nf.typeof_ops.lookup(lhs) is .Some(s) && nf.const_strs.lookup(rhs) is .Some(tag) {
+        .Some((s, tag))
+    } else if nf.typeof_ops.lookup(rhs) is .Some(s) && nf.const_strs.lookup(lhs) is .Some(tag) {
+        .Some((s, tag))
+    } else {
+        .None
+    }
+    if to_src is .Some((src, tag)) {
+        let sty = pi_lookup_val(env, val_types, src)
+        if pi_narrow_typeof(mut tbl, sty, tag, eq_truth) is .Some(nty) {
+            out.push((src, nty))
+        }
+        return
+    }
+    let null_src: Option<u64> = if nf.const_nulls.contains(lhs) {
+        .Some(rhs)
+    } else if nf.const_nulls.contains(rhs) {
+        .Some(lhs)
+    } else {
+        .None
+    }
+    if null_src is .Some(src) {
+        let sty = pi_lookup_val(env, val_types, src)
+        let nty = if eq_truth {
+            let nullish = intern_union(mut tbl, [.Null, .Undefined])
+            hir_meet(mut tbl, sty, nullish)
+        } else {
+            pi_subtract(mut tbl, sty, .Null)
+        }
+        out.push((src, nty))
+        return
+    }
+    let undef_src: Option<u64> = if nf.const_undefs.contains(lhs) {
+        .Some(rhs)
+    } else if nf.const_undefs.contains(rhs) {
+        .Some(lhs)
+    } else {
+        .None
+    }
+    if undef_src is .Some(src) {
+        let sty = pi_lookup_val(env, val_types, src)
+        let nty = if eq_truth {
+            let nullish = intern_union(mut tbl, [.Null, .Undefined])
+            hir_meet(mut tbl, sty, nullish)
+        } else {
+            pi_subtract(mut tbl, sty, .Undefined)
+        }
+        out.push((src, nty))
+    }
+}
+
+priv fn pi_extract_cond_narrow(
+    mut tbl: HirTypeTable,
+    nf: NarrowFacts,
+    env: Map<u64, HirType>,
+    val_types: Map<u64, HirType>,
+    cond: u64,
+    truth: bool,
+    depth: u32,
+    mut out: Vec<(u64, HirType)>,
+) {
+    if depth > 8 { return }
+    if nf.not_ops.lookup(cond) is .Some(inner) {
+        pi_extract_cond_narrow(mut tbl, nf, env, val_types, inner, !truth, depth + 1, mut out)
+        return
+    }
+    if nf.type_guards.lookup(cond) is .Some((src, target_ty)) {
+        let sty = pi_lookup_val(env, val_types, src)
+        let nty = if truth { hir_meet(mut tbl, sty, target_ty) } else { pi_subtract(mut tbl, sty, target_ty) }
+        out.push((src, nty))
+        return
+    }
+    if nf.opt_checks.lookup(cond) is .Some((src, oty, kind)) {
+        let sty = pi_lookup_val(env, val_types, src)
+        let inner_ty: Option<HirType> = match opt_inner_type(oty) {
+            .Some(it) => .Some(ir_type_to_hir_type(it)),
+            .None => .None,
+        }
+        let nty: HirType = match (kind, truth) {
+            (0u8, true) => hir_meet(mut tbl, sty, .Null),
+            (0u8, false) => pi_subtract(mut tbl, sty, .Null),
+            (1u8, true) => hir_meet(mut tbl, sty, .Undefined),
+            (1u8, false) => pi_subtract(mut tbl, sty, .Undefined),
+            (2u8, true) | (3u8, false) => {
+                let nullish = intern_union(mut tbl, [.Null, .Undefined])
+                let nn = pi_subtract(mut tbl, sty, nullish)
+                if inner_ty is .Some(it) { pi_refine(tbl, nn, it) } else { nn }
+            },
+            (2u8, false) | (3u8, true) => {
+                let nullish = intern_union(mut tbl, [.Null, .Undefined])
+                hir_meet(mut tbl, sty, nullish)
+            },
+            _ => sty,
+        }
+        out.push((src, nty))
+        return
+    }
+    if nf.cmp_checks.lookup(cond) is .Some((op, lhs, rhs)) {
+        if op == .Eq {
+            pi_extract_eq_narrow(mut tbl, nf, env, val_types, lhs, rhs, truth, depth + 1, mut out)
+        } else if op == .Ne {
+            pi_extract_eq_narrow(mut tbl, nf, env, val_types, lhs, rhs, !truth, depth + 1, mut out)
+        }
+        return
+    }
+    if nf.str_eq_checks.lookup(cond) is .Some((lhs, rhs)) {
+        pi_extract_eq_narrow(mut tbl, nf, env, val_types, lhs, rhs, truth, depth + 1, mut out)
+        return
+    }
+    // Truthiness check: on the true branch, `cond` cannot be null or undefined.
+    if truth && !nf.has_direct_pred.contains(cond) {
+        let cty = pi_lookup_val(env, val_types, cond)
+        if cty is .Union { .. } {
+            let nullish = intern_union(mut tbl, [.Null, .Undefined])
+            let nn = pi_subtract(mut tbl, cty, nullish)
+            if nn != cty && nn != .Never {
+                out.push((cond, nn))
+            }
+        }
+    }
+}
+
+priv fn pi_rw(v: u64, rw: Map<u64, u64>) -> u64 {
+    rw.lookup(v) ?? v
+}
+
+priv fn pi_rw_vec(xs: Vec<u64>, rw: Map<u64, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs { out.push(pi_rw(x, rw)) }
+    move out
+}
+
+priv fn pi_rewrite_inst(move inst: HirInst, rw: Map<u64, u64>) -> HirInst {
+    match inst {
+        .StoreLocal { slot, src, ty } => .StoreLocal { slot, src: pi_rw(src, rw), ty },
+        .BinOp { dst, op, lhs, rhs, ty } => .BinOp { dst, op, lhs: pi_rw(lhs, rw), rhs: pi_rw(rhs, rw), ty },
+        .BitOp { dst, op, lhs, rhs, ty } => .BitOp { dst, op, lhs: pi_rw(lhs, rw), rhs: pi_rw(rhs, rw), ty },
+        .UnaryOp { dst, op, src, ty } => .UnaryOp { dst, op, src: pi_rw(src, rw), ty },
+        .Cmp { dst, op, lhs, rhs } => .Cmp { dst, op, lhs: pi_rw(lhs, rw), rhs: pi_rw(rhs, rw) },
+        .StrOp { dst, op, args, ty } => .StrOp { dst, op, args: pi_rw_vec(args, rw), ty },
+        .MathOp { dst, op, args, ty } => .MathOp { dst, op, args: pi_rw_vec(args, rw), ty },
+        .PropGet { dst, obj, name_id, field_idx, ty } => .PropGet { dst, obj: pi_rw(obj, rw), name_id, field_idx, ty },
+        .PropSet { obj, name_id, field_idx, val, ty } => .PropSet { obj: pi_rw(obj, rw), name_id, field_idx, val: pi_rw(val, rw), ty },
+        .IndexGet { dst, arr, idx, ty } => .IndexGet { dst, arr: pi_rw(arr, rw), idx: pi_rw(idx, rw), ty },
+        .IndexSet { arr, idx, val, ty } => .IndexSet { arr: pi_rw(arr, rw), idx: pi_rw(idx, rw), val: pi_rw(val, rw), ty },
+        .ArrayPush { dst, arr, val, elem } => .ArrayPush { dst, arr: pi_rw(arr, rw), val: pi_rw(val, rw), elem },
+        .ArrayLen { dst, arr } => .ArrayLen { dst, arr: pi_rw(arr, rw) },
+        .Call { dst, callee, args, ty } => .Call { dst, callee: move callee, args: pi_rw_vec(args, rw), ty },
+        .CallMethod { dst, recv, name_id, args, ty } => .CallMethod { dst, recv: pi_rw(recv, rw), name_id, args: pi_rw_vec(args, rw), ty },
+        .Closure { dst, fn_name, captures, lambda_set_id } => .Closure { dst, fn_name: move fn_name, captures: pi_rw_vec(captures, rw), lambda_set_id },
+        .Await { dst, src, ty } => .Await { dst, src: pi_rw(src, rw), ty },
+        .AwaitTimer { delay_ms } => .AwaitTimer { delay_ms: pi_rw(delay_ms, rw) },
+        .TypeGuard { dst, src, target_ty } => .TypeGuard { dst, src: pi_rw(src, rw), target_ty },
+        .Narrow { dst, src, target_ty } => .Narrow { dst, src: pi_rw(src, rw), target_ty },
+        .BoxAny { dst, src, src_ty } => .BoxAny { dst, src: pi_rw(src, rw), src_ty },
+        .UnboxAny { dst, src, target_ty } => .UnboxAny { dst, src: pi_rw(src, rw), target_ty },
+        .Throw { val } => .Throw { val: pi_rw(val, rw) },
+        .WebOp { dst, op_id, args, ty } => .WebOp { dst, op_id, args: pi_rw_vec(args, rw), ty },
+        .WebOp2 { dst1, dst2, op_id, args, ty1, ty2 } => .WebOp2 { dst1, dst2, op_id, args: pi_rw_vec(args, rw), ty1, ty2 },
+        .SetResponse { dst, status, body, ct } => .SetResponse { dst, status: pi_rw(status, rw), body: pi_rw(body, rw), ct: pi_rw(ct, rw) },
+        .QjsFallback { dst, reason_id, args, ty } => .QjsFallback { dst, reason_id, args: pi_rw_vec(args, rw), ty },
+        other => other,
+    }
+}
+
+priv fn pi_rewrite_term(term: HirTerm, rw: Map<u64, u64>) -> HirTerm {
+    match term {
+        .Unreachable => .Unreachable,
+        .Br { target, args } => .Br { target, args: pi_rw_vec(args, rw) },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => .CondBr {
+            cond: pi_rw(cond, rw),
+            then_bb,
+            then_args: pi_rw_vec(then_args, rw),
+            else_bb,
+            else_args: pi_rw_vec(else_args, rw),
+        },
+        .Ret { val } => .Ret { val: match val { .Some(v) => .Some(pi_rw(v, rw)), .None => .None } },
+        .RetErr { msg } => .RetErr { msg: pi_rw(msg, rw) },
+    }
+}
+
+priv fn pi_block_uses_val(b: HirBlock, target: u64) -> bool {
+    for inst in b.insts {
+        if inst is .LirOp { .. } { continue }
+        let uses: Vec<u64> = []
+        hir_inst_uses(inst, mut uses)
+        for u in uses {
+            if u == target { return true }
+        }
+    }
+    let tuses: Vec<u64> = []
+    hir_term_uses(b.term, mut tuses)
+    for u in tuses {
+        if u == target { return true }
+    }
+    false
+}
+
+priv fn pi_block_has_narrow_for(b: HirBlock, src: u64) -> bool {
+    for inst in b.insts {
+        if inst is .Narrow { src: ns, .. } && ns == src {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pi_infer_function(mut tbl: HirTypeTable, shapes: [IrShape], strings: [str], mut f: HirFunction) {
+    let n = f.blocks.len()
+    if n == 0 { return }
+
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..n { bb_idx.insert(f.blocks[i].id, i) }
+
+    let norm_preds: Vec<Vec<u64>> = []
+    let exc_preds: Vec<Vec<u64>> = []
+    let succs: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        norm_preds.push([])
+        exc_preds.push([])
+        succs.push([])
+    }
+    for i in 0..n {
+        let b = f.blocks[i]
+        if b.catch_target is .Some(ct) {
+            if bb_idx.lookup(ct) is .Some(ti) {
+                pi_add_unique(mut succs[i], ti)
+                pi_add_unique(mut exc_preds[ti], i)
+            }
+        }
+        match b.term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) {
+                    pi_add_unique(mut succs[i], ti)
+                    pi_add_unique(mut norm_preds[ti], i)
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) {
+                    pi_add_unique(mut succs[i], ti)
+                    pi_add_unique(mut norm_preds[ti], i)
+                }
+                if bb_idx.lookup(else_bb) is .Some(ei) {
+                    pi_add_unique(mut succs[i], ei)
+                    pi_add_unique(mut norm_preds[ei], i)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Reachability and iterative reverse post-order from entry block 0.
+    let reachable: Vec<bool> = []
+    let visited: Vec<bool> = []
+    for _ in 0..n {
+        reachable.push(false)
+        visited.push(false)
+    }
+    let post: Vec<u64> = []
+    let stack_node: Vec<u64> = [0]
+    let stack_next: Vec<u64> = [0]
+    visited[0] = true
+    reachable[0] = true
+    while !stack_node.is_empty() {
+        let top = stack_node.len() - 1
+        let u = stack_node[top]
+        let ni = stack_next[top]
+        if ni < succs[u].len() {
+            stack_next[top] = ni + 1
+            let v = succs[u][ni]
+            if !visited[v] {
+                visited[v] = true
+                reachable[v] = true
+                stack_node.push(v)
+                stack_next.push(0)
+            }
+        } else {
+            let _ = stack_node.pop() ?? 0
+            let _ = stack_next.pop() ?? 0
+            post.push(u)
+        }
+    }
+    let rpo: Vec<u64> = []
+    let ri = post.len()
+    while ri > 0 {
+        ri -= 1
+        rpo.push(post[ri])
+    }
+
+    // Seed original and current SSA value types.
+    // Reachable block params with normal predecessors start optimistically at .Never
+    // so unvisited backedges do not prematurely poison loop headers to .Any.
+    let val_orig: Map<u64, HirType> = Map.new()
+    let val_cur: Map<u64, HirType> = Map.new()
+    for bi in 0..n {
+        let b = f.blocks[bi]
+        let has_preds = reachable[bi] && !norm_preds[bi].is_empty()
+        for p in b.params {
+            val_orig.insert(p.val, p.ty)
+            val_cur.insert(p.val, if has_preds { .Never } else { p.ty })
+        }
+        for inst in b.insts {
+            let defs: Vec<(u64, HirType)> = []
+            hir_inst_defs(inst, mut defs)
+            for (d, dty) in defs {
+                val_orig.insert(d, dty)
+                val_cur.insert(d, dty)
+            }
+        }
+    }
+
+    let nf = pi_collect_facts(f, strings)
+
+    // Optimistic state for local slots and block parameters.
+    let slot_inferred: Vec<HirType> = []
+    let slot_eligible: Vec<bool> = []
+    let slot_has_store: Vec<bool> = []
+    for loc in f.locals {
+        let elig = !pi_is_opt_ir_ty(loc.ir_ty)
+        slot_eligible.push(elig)
+        slot_has_store.push(false)
+        slot_inferred.push(if loc.is_param { loc.ty } else { .Never })
+    }
+    let param_inferred: Vec<Vec<HirType>> = []
+    for b in f.blocks {
+        let ps: Vec<HirType> = []
+        for _ in b.params { ps.push(.Never) }
+        param_inferred.push(move ps)
+    }
+
+    // Per-block narrowing environments propagated along single-predecessor CondBr edges.
+    let block_envs: Vec<Map<u64, HirType>> = []
+    let block_env_keys: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        block_envs.push(Map.new())
+        block_env_keys.push([])
+    }
+
+    // Bounded fixed-point iteration in RPO order.
+    for _iter in 0..HIR_INFER_MAX_ITERS {
+        let changed = false
+        for bi in rpo {
+            let env = block_envs[bi]
+            let b = f.blocks[bi]
+            for pi in 0..b.params.len() {
+                let pt = param_inferred[bi][pi]
+                if pt != .Never {
+                    let orig = b.params[pi].ty
+                    let next_t = pi_refine(tbl, orig, pt)
+                    if (val_cur.lookup(b.params[pi].val) ?? orig) != next_t {
+                        val_cur.insert(b.params[pi].val, next_t)
+                        changed = true
+                    }
+                }
+            }
+            for inst in b.insts {
+                if inst is .StoreLocal { slot, src, .. } {
+                    if slot < slot_inferred.len() {
+                        let st = pi_lookup_val(env, val_cur, src)
+                        let joined = hir_join(mut tbl, slot_inferred[slot], st)
+                        if !slot_has_store[slot] || joined != slot_inferred[slot] {
+                            slot_has_store[slot] = true
+                            slot_inferred[slot] = joined
+                            changed = true
+                        }
+                    }
+                }
+                if hir_inst_def(inst) is .Some(d) {
+                    if pi_infer_inst_type(mut tbl, shapes, slot_inferred, slot_eligible, env, val_cur, inst) is .Some(inf) {
+                        let orig = val_orig.lookup(d) ?? .Any
+                        let next_t = pi_refine(tbl, orig, inf)
+                        if (val_cur.lookup(d) ?? orig) != next_t {
+                            val_cur.insert(d, next_t)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            let pending_narrows: Vec<(u64, u64, HirType)> = []
+            match b.term {
+                .Br { target, args } => {
+                    if bb_idx.lookup(target) is .Some(ti) {
+                        for k in 0..args.len() {
+                            if k < param_inferred[ti].len() {
+                                let aty = pi_lookup_val(env, val_cur, args[k])
+                                if aty != .Never {
+                                    let joined = hir_join(mut tbl, param_inferred[ti][k], aty)
+                                    if joined != param_inferred[ti][k] {
+                                        param_inferred[ti][k] = joined
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                    if bb_idx.lookup(then_bb) is .Some(ti) {
+                        let then_facts: Vec<(u64, HirType)> = []
+                        if then_bb != else_bb && norm_preds[ti].len() == 1 && exc_preds[ti].is_empty() {
+                            pi_extract_cond_narrow(mut tbl, nf, env, val_cur, cond, true, 0, mut then_facts)
+                            for (nv, nty) in then_facts {
+                                let cur_nv = block_envs[ti].lookup(nv) ?? pi_lookup_val(env, val_cur, nv)
+                                let ref_nv = pi_refine(tbl, cur_nv, nty)
+                                pending_narrows.push((ti, nv, ref_nv))
+                            }
+                        }
+                        for k in 0..then_args.len() {
+                            if k < param_inferred[ti].len() {
+                                let aty = pi_lookup_val(env, val_cur, then_args[k])
+                                if aty != .Never {
+                                    let joined = hir_join(mut tbl, param_inferred[ti][k], aty)
+                                    if joined != param_inferred[ti][k] {
+                                        param_inferred[ti][k] = joined
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if bb_idx.lookup(else_bb) is .Some(ei) {
+                        let else_facts: Vec<(u64, HirType)> = []
+                        if then_bb != else_bb && norm_preds[ei].len() == 1 && exc_preds[ei].is_empty() {
+                            pi_extract_cond_narrow(mut tbl, nf, env, val_cur, cond, false, 0, mut else_facts)
+                            for (nv, nty) in else_facts {
+                                let cur_nv = block_envs[ei].lookup(nv) ?? pi_lookup_val(env, val_cur, nv)
+                                let ref_nv = pi_refine(tbl, cur_nv, nty)
+                                pending_narrows.push((ei, nv, ref_nv))
+                            }
+                        }
+                        for k in 0..else_args.len() {
+                            if k < param_inferred[ei].len() {
+                                let aty = pi_lookup_val(env, val_cur, else_args[k])
+                                if aty != .Never {
+                                    let joined = hir_join(mut tbl, param_inferred[ei][k], aty)
+                                    if joined != param_inferred[ei][k] {
+                                        param_inferred[ei][k] = joined
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            for (tbi, nv, ref_nv) in pending_narrows {
+                if block_envs[tbi].lookup(nv) != .Some(ref_nv) {
+                    if !block_envs[tbi].contains(nv) {
+                        block_env_keys[tbi].push(nv)
+                    }
+                    block_envs[tbi].insert(nv, ref_nv)
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    // Commit refined local types (strictly never weakening, skipping Opt* locals).
+    for s in 0..f.locals.len() {
+        if slot_eligible[s] && slot_has_store[s] {
+            let st = slot_inferred[s]
+            let orig = f.locals[s].ty
+            if st != .Never && st != .Any && hir_is_subtype(tbl, st, orig) {
+                f.locals[s].ty = st
+            }
+        }
+    }
+
+    // Revert uncommitted optimistic .Never params before checking incoming edges.
+    for bi in 0..n {
+        for pi in 0..f.blocks[bi].params.len() {
+            let p = f.blocks[bi].params[pi]
+            if (val_cur.lookup(p.val) ?? p.ty) == .Never {
+                val_cur.insert(p.val, p.ty)
+            }
+        }
+    }
+
+    // Commit refined block parameter types only when every incoming edge remains assignable.
+    for bi in 0..n {
+        if !reachable[bi] || norm_preds[bi].is_empty() { continue }
+        for pi in 0..f.blocks[bi].params.len() {
+            let cand = param_inferred[bi][pi]
+            let orig = f.blocks[bi].params[pi].ty
+            if cand == .Never || cand == .Any || !hir_is_subtype(tbl, cand, orig) { continue }
+            let ok = true
+            let bid = f.blocks[bi].id
+            for pbi in norm_preds[bi] {
+                match f.blocks[pbi].term {
+                    .Br { target, args } => {
+                        if target == bid && pi < args.len() {
+                            let aty = val_cur.lookup(args[pi]) ?? .Any
+                            if !pi_is_assignable(tbl, aty, cand) { ok = false }
+                        }
+                    },
+                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == bid && pi < then_args.len() {
+                            let aty = val_cur.lookup(then_args[pi]) ?? .Any
+                            if !pi_is_assignable(tbl, aty, cand) { ok = false }
+                        }
+                        if else_bb == bid && pi < else_args.len() {
+                            let aty = val_cur.lookup(else_args[pi]) ?? .Any
+                            if !pi_is_assignable(tbl, aty, cand) { ok = false }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if ok {
+                f.blocks[bi].params[pi].ty = cand
+                val_cur.insert(f.blocks[bi].params[pi].val, cand)
+            }
+        }
+    }
+
+    // Guard values directly returned from Ret against turning an .Any value into an incompatible type.
+    let unsafe_ret_vals: Set<u64> = Set.new()
+    for b in f.blocks {
+        if b.term is .Ret { val: .Some(rv) } {
+            let cur_t = val_cur.lookup(rv) ?? .Any
+            if !pi_is_assignable(tbl, cur_t, f.ret_ty) {
+                unsafe_ret_vals.insert(rv)
+            }
+        }
+    }
+
+    // Commit refined instruction types.
+    for bi in 0..n {
+        let len = f.blocks[bi].insts.len()
+        for ii in 0..len {
+            let inst = f.blocks[bi].insts[ii]
+            if hir_inst_def(inst) is .Some(d) {
+                if unsafe_ret_vals.contains(d) { continue }
+                let orig = val_orig.lookup(d) ?? .Any
+                let cand = val_cur.lookup(d) ?? orig
+                if cand != orig && cand != .Never && hir_is_subtype(tbl, cand, orig) {
+                    let old_inst = std.mem.replace(mut f.blocks[bi].insts[ii], .ConstNull { dst: 0 })
+                    f.blocks[bi].insts[ii] = pi_set_inst_type(move old_inst, cand)
+                }
+            }
+        }
+    }
+
+    // Materialize single-predecessor CondBr narrowings as explicit Narrow instructions when beneficial.
+    for bi in 0..n {
+        if norm_preds[bi].len() != 1 || !exc_preds[bi].is_empty() { continue }
+        let env = block_envs[bi]
+        let to_insert: Vec<(u64, HirType)> = []
+        for src in block_env_keys[bi] {
+            let nty = env.lookup(src) ?? .Any
+            let cur_src = val_cur.lookup(src) ?? .Any
+            if nty == .Never || nty == .Any || nty == cur_src || !hir_is_subtype(tbl, nty, cur_src) {
+                continue
+            }
+            if !pi_block_has_narrow_for(f.blocks[bi], src) && pi_block_uses_val(f.blocks[bi], src) {
+                to_insert.push((src, nty))
+            }
+        }
+        if !to_insert.is_empty() {
+            let prefix: Vec<HirInst> = []
+            let rw_map: Map<u64, u64> = Map.new()
+            for (src, nty) in to_insert {
+                let nv = f.next_val
+                f.next_val += 1
+                prefix.push(.Narrow { dst: nv, src, target_ty: nty })
+                rw_map.insert(src, nv)
+            }
+            let old_insts = std.mem.replace(mut f.blocks[bi].insts, [])
+            let oi: u64 = 0
+            while oi < old_insts.len() {
+                let cur = std.mem.replace(mut old_insts[oi], .ConstNull { dst: 0 })
+                prefix.push(pi_rewrite_inst(move cur, rw_map))
+                oi += 1
+            }
+            f.blocks[bi].insts = move prefix
+            f.blocks[bi].term = pi_rewrite_term(f.blocks[bi].term, rw_map)
+        }
+    }
+}
+
+/// Run bounded flow-sensitive HIR type inference and narrowing over every function in `hm`.
+pub fn run_hir_infer_pass(mut hm: HirModule) {
+    for fi in 0..hm.functions.len() {
+        pi_infer_function(mut hm.type_table, hm.shapes, hm.strings, mut hm.functions[fi])
+    }
+}
+
+priv fn pi_is_any_op(inst: HirInst) -> bool {
+    match inst {
+        .QjsEval { .. } | .QjsFallback { .. } | .BoxAny { .. } => true,
+        .LirOp { inst: inner, ty } => match inner {
+            .QjsEvalVal { .. } | .GuardF64Add { .. } | .JamValToStr { .. } | .QjsFallbackFetch => true,
+            _ => ty == .Any,
+        },
+        .WebOp2 { ty1, ty2, .. } => ty1 == .Any || ty2 == .Any,
+        .StoreLocal { ty, .. } | .PropSet { ty, .. } | .IndexSet { ty, .. } => ty == .Any,
+        _ => {
+            if hir_inst_def(inst) is .Some(_) {
+                hir_inst_type(inst) == .Any
+            } else {
+                false
+            }
+        },
+    }
+}
+
+/// Count `(any_ops, total_ops)` across all blocks of `f`.
+pub fn hir_fn_any_ratio(f: HirFunction) -> (u64, u64) {
+    let any_ops: u64 = 0
+    let total_ops: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            total_ops += 1
+            if pi_is_any_op(inst) {
+                any_ops += 1
+            }
+        }
+    }
+    (any_ops, total_ops)
+}
+
+/// Return `true` for tiny functions (`total_ops < 4`) or when at most 65% of ops remain `Any`/dynamic.
+pub fn hir_fn_is_profitable(f: HirFunction) -> bool {
+    let (any_ops, total_ops) = hir_fn_any_ratio(f)
+    if total_ops < HIR_PROFIT_MIN_OPS { return true }
+    any_ops * 100 <= total_ops * HIR_PROFIT_MAX_ANY_PCT
+}
