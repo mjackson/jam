@@ -1,0 +1,1723 @@
+namespace jam_compiler
+
+priv fn node_references_ident(ctx: LowerCtx, node: jam_ts.NodeId, name: str) -> bool {
+    let nk = jam_ts.node_kind(ctx.tree, node)
+    if nk == .Identifier {
+        return jam_ts.node_spelling(ctx.text, ctx.tree, node) == name
+    }
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if nk == .PropertyAccessExpression && count >= 1 {
+        // Only check the receiver, not the property name (`obj.x` does not read local `x`).
+        return node_references_ident(ctx, jam_ts.node_first_child(ctx.tree, node), name)
+    }
+    for ch in jam_ts.node_children(ctx.tree, node) {
+        if node_references_ident(ctx, ch, name) { return true }
+    }
+    false
+}
+
+pub fn lower_object_binding(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    pat: jam_ts.NodeId,
+    src_slot: u64,
+    shape_id: u64,
+    at: u64,
+) fails { LowerError } {
+    if is_collection_shape(m, shape_id) {
+        fail LowerError { message: "object destructuring on Map/Set unsupported in AOT mode", at }
+    }
+    if ctx.url_shape_id is .Some(usid) {
+        if shape_id == usid {
+            fail LowerError { message: "object destructuring on URL unsupported in AOT mode", at }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for elem in jam_ts.node_children(ctx.tree, pat) {
+        if jam_ts.node_kind(ctx.tree, elem) != .BindingElement { continue }
+        let ecount = jam_ts.node_child_count(ctx.tree, elem)
+        if ecount == 0 { continue }
+        let first = jam_ts.node_first_child(ctx.tree, elem)
+        if jam_ts.node_kind(ctx.tree, first) == .DotDotDotToken {
+            fail LowerError { message: "object rest destructuring unsupported in AOT mode", at }
+        }
+        let is_renamed = jam_ts.node_op(ctx.tree, elem) == .Colon
+        let has_default = (is_renamed && ecount == 3) || (!is_renamed && ecount == 2)
+        if (is_renamed && ecount != 2 && ecount != 3) || (!is_renamed && ecount != 1 && ecount != 2) {
+            fail LowerError { message: "nested destructuring pattern unsupported in AOT mode", at }
+        }
+        let prop_node = first
+        let target_node = if is_renamed { jam_ts.node_child(ctx.tree, elem, 1) } else { first }
+        if jam_ts.node_kind(ctx.tree, target_node) != .Identifier {
+            fail LowerError { message: "nested destructuring pattern unsupported in AOT mode", at }
+        }
+        let pkind = jam_ts.node_kind(ctx.tree, prop_node)
+        if pkind != .Identifier && pkind != .StringLiteral {
+            fail LowerError { message: "computed destructuring key unsupported in AOT mode", at }
+        }
+        let prop_name = jam_ts.node_spelling(ctx.text, ctx.tree, prop_node)
+        let var_name = jam_ts.node_spelling(ctx.text, ctx.tree, target_node)
+        if seen.contains(var_name) {
+            fail LowerError { message: "duplicate destructuring binding '$var_name' unsupported in AOT mode", at }
+        }
+        seen.insert(var_name.clone())
+        if is_virtual_binding(ctx, var_name) {
+            fail LowerError { message: "redeclaration of virtual handle or closure '$var_name' unsupported in AOT mode", at }
+        }
+        if find_shape_field(m, shape_id, prop_name) is .Some((fidx, fty)) {
+            let obj_v = new_val(mut f, .Struct { shape_id })
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: obj_v, slot: src_slot, ty: .Struct { shape_id } })
+            let fv = new_val(mut f, fty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.StructGet { dst: fv, obj: obj_v, shape_id, field_idx: fidx, ty: fty })
+            let vslot = add_local(mut f, move var_name, fty, alloc_tier_for(fty))
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: vslot, src: fv, ty: fty })
+        } else if has_default {
+            let def_node = jam_ts.node_child(ctx.tree, elem, ecount - 1)
+            if node_references_ident(ctx, def_node, var_name) {
+                fail LowerError { message: "destructuring default self-reference (TDZ) for '$var_name' unsupported in AOT mode", at }
+            }
+            let dv = lower_expr(mut ctx, mut m, mut f, def_node)?
+            let dty = val_type(f, dv)
+            if dty == .Void {
+                fail LowerError { message: "destructuring default expression cannot be void in AOT mode", at }
+            }
+            let vslot = add_local(mut f, move var_name, dty, alloc_tier_for(dty))
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: vslot, src: dv, ty: dty })
+        } else {
+            fail LowerError { message: "destructured property '$prop_name' missing on shape in AOT mode", at }
+        }
+    }
+}
+
+priv fn static_known_array_len(ctx: LowerCtx, node: jam_ts.NodeId) -> Option<u64> {
+    let k = jam_ts.node_kind(ctx.tree, node)
+    if k == .ArrayLiteralExpression {
+        let count: u64 = 0
+        for ch in jam_ts.node_children(ctx.tree, node) {
+            if jam_ts.node_kind(ctx.tree, ch) == .SpreadElement {
+                return .None
+            }
+            count += 1
+        }
+        return .Some(count)
+    }
+    if k == .NewExpression && jam_ts.node_child_count(ctx.tree, node) == 2 {
+        let ctor = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, node))
+        if ctor == "Uint8Array" {
+            return static_known_array_len(ctx, jam_ts.node_child(ctx.tree, node, 1))
+        }
+    }
+    .None
+}
+
+pub fn lower_array_binding(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    pat: jam_ts.NodeId,
+    src_slot: u64,
+    aty: IrType,
+    known_len: Option<u64>,
+    at: u64,
+) fails { LowerError } {
+    let is_u8 = aty == .Uint8Array
+    let elem_ty = if is_u8 { IrType.F64 } else { array_elem_type(aty) ?? { fail LowerError { message: "array destructuring requires typed array in AOT mode", at } } }
+    let pcount = jam_ts.node_child_count(ctx.tree, pat)
+    let req_len: u64 = 0
+    let scan_idx: u64 = 0
+    for pi in 0..pcount {
+        let elem = jam_ts.node_child(ctx.tree, pat, pi)
+        if jam_ts.node_kind(ctx.tree, elem) != .BindingElement { continue }
+        let ecount = jam_ts.node_child_count(ctx.tree, elem)
+        if ecount == 0 {
+            scan_idx += 1
+            continue
+        }
+        let first = jam_ts.node_first_child(ctx.tree, elem)
+        if jam_ts.node_kind(ctx.tree, first) == .DotDotDotToken {
+            break
+        }
+        scan_idx += 1
+        // Only positional bindings WITHOUT a default require guaranteed length.
+        if ecount == 1 {
+            req_len = scan_idx
+        }
+    }
+    if req_len > 0 {
+        match known_len {
+            .Some(n) => {
+                if n < req_len {
+                    fail LowerError { message: "array destructuring length ($n) shorter than required bindings ($req_len) in AOT mode", at }
+                }
+            },
+            .None => {
+                fail LowerError { message: "array destructuring without defaults requires statically known literal length in AOT mode", at }
+            },
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let idx: u64 = 0
+    for pi in 0..pcount {
+        let elem = jam_ts.node_child(ctx.tree, pat, pi)
+        if jam_ts.node_kind(ctx.tree, elem) != .BindingElement { continue }
+        let ecount = jam_ts.node_child_count(ctx.tree, elem)
+        if ecount == 0 {
+            idx += 1
+            continue
+        }
+        let first = jam_ts.node_first_child(ctx.tree, elem)
+        if jam_ts.node_kind(ctx.tree, first) == .DotDotDotToken {
+            if pi + 1 != pcount || ecount != 2 {
+                fail LowerError { message: "array rest binding must be final identifier without default in AOT mode", at }
+            }
+            let target_node = jam_ts.node_child(ctx.tree, elem, 1)
+            if jam_ts.node_kind(ctx.tree, target_node) != .Identifier {
+                fail LowerError { message: "nested rest destructuring unsupported in AOT mode", at }
+            }
+            let var_name = jam_ts.node_spelling(ctx.text, ctx.tree, target_node)
+            if seen.contains(var_name) {
+                fail LowerError { message: "duplicate destructuring binding '$var_name' unsupported in AOT mode", at }
+            }
+            seen.insert(var_name.clone())
+            if is_virtual_binding(ctx, var_name) {
+                fail LowerError { message: "redeclaration of virtual handle or closure '$var_name' unsupported in AOT mode", at }
+            }
+            let rest_aty = if is_u8 { IrType.ArrayF64 } else { aty }
+            let rest_arr = new_val(mut f, rest_aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ArrayNew { dst: rest_arr, elem_ty, init_cap: 8 })
+            let rest_slot = add_local(mut f, move var_name, rest_aty, .RequestArena)
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rest_slot, src: rest_arr, ty: rest_aty })
+            let src_len_a = new_val(mut f, aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: src_len_a, slot: src_slot, ty: aty })
+            let len_v = new_val(mut f, .F64)
+            if is_u8 {
+                emit_inst(mut f, ctx.cur_bb, IrInst.BytesLen { dst: len_v, arr: src_len_a })
+            } else {
+                emit_inst(mut f, ctx.cur_bb, IrInst.ArrayLen { dst: len_v, arr: src_len_a, elem_ty })
+            }
+            let len_slot = add_local(mut f, fresh_temp_name(mut ctx, "dr_len"), .F64, .Stack)
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: len_slot, src: len_v, ty: .F64 })
+            let i_slot = add_local(mut f, fresh_temp_name(mut ctx, "dr_i"), .F64, .Stack)
+            let start_v = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: start_v, val: idx.to_f64() })
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: i_slot, src: start_v, ty: .F64 })
+            let cond_bb = new_block(mut f, "dr_cond")
+            let body_bb = new_block(mut f, "dr_body")
+            let end_bb = new_block(mut f, "dr_end")
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            ctx.cur_bb = cond_bb
+            let ci = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ci, slot: i_slot, ty: .F64 })
+            let clen = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: clen, slot: len_slot, ty: .F64 })
+            let more = new_val(mut f, .I1)
+            emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: more, op: .Lt, lhs: ci, rhs: clen })
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: more, then_bb: body_bb, else_bb: end_bb }
+            ctx.cur_bb = body_bb
+            let sa = new_val(mut f, aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: sa, slot: src_slot, ty: aty })
+            let bi = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: bi, slot: i_slot, ty: .F64 })
+            let ev = new_val(mut f, elem_ty)
+            if is_u8 {
+                emit_inst(mut f, ctx.cur_bb, IrInst.BytesGet { dst: ev, arr: sa, idx: bi })
+            } else {
+                emit_inst(mut f, ctx.cur_bb, IrInst.ArrayGet { dst: ev, arr: sa, idx: bi, elem_ty })
+            }
+            let ra = new_val(mut f, rest_aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ra, slot: rest_slot, ty: rest_aty })
+            let _pd = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ArrayPush { dst: _pd, arr: ra, val: ev, elem_ty })
+            let one = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: one, val: 1.0 })
+            let ni = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst: ni, op: .Add, lhs: bi, rhs: one })
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: i_slot, src: ni, ty: .F64 })
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            ctx.cur_bb = end_bb
+            return
+        }
+        if (ecount != 1 && ecount != 2) || jam_ts.node_kind(ctx.tree, first) != .Identifier {
+            fail LowerError { message: "nested array destructuring pattern unsupported in AOT mode", at }
+        }
+        let var_name = jam_ts.node_spelling(ctx.text, ctx.tree, first)
+        if seen.contains(var_name) {
+            fail LowerError { message: "duplicate destructuring binding '$var_name' unsupported in AOT mode", at }
+        }
+        seen.insert(var_name.clone())
+        if is_virtual_binding(ctx, var_name) {
+            fail LowerError { message: "redeclaration of virtual handle or closure '$var_name' unsupported in AOT mode", at }
+        }
+        if ecount == 2 {
+            // Positional binding with lazy default expression. Reject self-reference (TDZ)
+            // and use a temp slot so distinct outer bindings stay safe.
+            let def_node = jam_ts.node_child(ctx.tree, elem, 1)
+            if node_references_ident(ctx, def_node, var_name) {
+                fail LowerError { message: "destructuring default self-reference (TDZ) for '$var_name' unsupported in AOT mode", at }
+            }
+            let dst_slot = add_local(mut f, fresh_temp_name(mut ctx, "ddef"), elem_ty, alloc_tier_for(elem_ty))
+            let sa_len = new_val(mut f, aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: sa_len, slot: src_slot, ty: aty })
+            let len_v = new_val(mut f, .F64)
+            if is_u8 {
+                emit_inst(mut f, ctx.cur_bb, IrInst.BytesLen { dst: len_v, arr: sa_len })
+            } else {
+                emit_inst(mut f, ctx.cur_bb, IrInst.ArrayLen { dst: len_v, arr: sa_len, elem_ty })
+            }
+            let iv = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: iv, val: idx.to_f64() })
+            let in_bounds = new_val(mut f, .I1)
+            emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: in_bounds, op: .Lt, lhs: iv, rhs: len_v })
+            let in_bb = new_block(mut f, "ad_in")
+            let def_bb = new_block(mut f, "ad_def")
+            let end_bb = new_block(mut f, "ad_end")
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: in_bounds, then_bb: in_bb, else_bb: def_bb }
+            ctx.cur_bb = in_bb
+            let sa = new_val(mut f, aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: sa, slot: src_slot, ty: aty })
+            let ev = new_val(mut f, elem_ty)
+            if is_u8 {
+                emit_inst(mut f, ctx.cur_bb, IrInst.BytesGet { dst: ev, arr: sa, idx: iv })
+            } else {
+                emit_inst(mut f, ctx.cur_bb, IrInst.ArrayGet { dst: ev, arr: sa, idx: iv, elem_ty })
+            }
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: dst_slot, src: ev, ty: elem_ty })
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: end_bb }
+            ctx.cur_bb = def_bb
+            let dv = lower_expr(mut ctx, mut m, mut f, def_node, .Some(elem_ty))?
+            if val_type(f, dv) != elem_ty {
+                fail LowerError { message: "array destructuring default type mismatch in AOT mode", at }
+            }
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: dst_slot, src: dv, ty: elem_ty })
+            if !is_terminated(f, ctx.cur_bb) { f.blocks[ctx.cur_bb].term = IrTerm.Br { target: end_bb } }
+            ctx.cur_bb = end_bb
+            let res_v = new_val(mut f, elem_ty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: res_v, slot: dst_slot, ty: elem_ty })
+            let vslot = add_local(mut f, move var_name, elem_ty, alloc_tier_for(elem_ty))
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: vslot, src: res_v, ty: elem_ty })
+        } else {
+            let sa = new_val(mut f, aty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: sa, slot: src_slot, ty: aty })
+            let iv = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: iv, val: idx.to_f64() })
+            let ev = new_val(mut f, elem_ty)
+            if is_u8 {
+                emit_inst(mut f, ctx.cur_bb, IrInst.BytesGet { dst: ev, arr: sa, idx: iv })
+            } else {
+                emit_inst(mut f, ctx.cur_bb, IrInst.ArrayGet { dst: ev, arr: sa, idx: iv, elem_ty })
+            }
+            let vslot = add_local(mut f, move var_name, elem_ty, alloc_tier_for(elem_ty))
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: vslot, src: ev, ty: elem_ty })
+        }
+        idx += 1
+    }
+}
+
+priv fn lower_var_decl_list(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, list_node: jam_ts.NodeId) fails { LowerError } {
+    for decl in jam_ts.node_children(ctx.tree, list_node) {
+        let dcount = jam_ts.node_child_count(ctx.tree, decl)
+        if jam_ts.node_kind(ctx.tree, decl) == .VariableDeclaration && dcount > 0 {
+            let lhs_node = jam_ts.node_first_child(ctx.tree, decl)
+            let lhs_kind = jam_ts.node_kind(ctx.tree, lhs_node)
+            let decl_at = jam_ts.node_start(ctx.tree, decl)
+            if lhs_kind is .ObjectBindingPattern | .ArrayBindingPattern {
+                let has_init = jam_ts.node_op(ctx.tree, decl) == .Equals
+                if !has_init || dcount < 2 {
+                    fail LowerError { message: "destructuring declaration requires initializer in AOT mode", at: decl_at }
+                }
+                let ann_ty: Option<IrType> = if dcount >= 3 {
+                    .Some(resolve_type_node(ctx.text, ctx.tree, ctx.named_shapes, mut m, jam_ts.node_child(ctx.tree, decl, 1)))
+                } else {
+                    .None
+                }
+                let init_node = jam_ts.node_child(ctx.tree, decl, dcount - 1)
+                let init_v = lower_expr(mut ctx, mut m, mut f, init_node, ann_ty)?
+                let ity = val_type(f, init_v)
+                let src_slot = add_local(mut f, fresh_temp_name(mut ctx, "dsrc"), ity, alloc_tier_for(ity))
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: src_slot, src: init_v, ty: ity })
+                if lhs_kind == .ObjectBindingPattern {
+                    let sid = match ity {
+                        .Struct { shape_id } => shape_id,
+                        _ => fail LowerError { message: "object destructuring requires known-shape struct in AOT mode", at: decl_at },
+                    }
+                    lower_object_binding(mut ctx, mut m, mut f, lhs_node, src_slot, sid, decl_at)?
+                } else {
+                    let known_len = static_known_array_len(ctx, init_node)
+                    lower_array_binding(mut ctx, mut m, mut f, lhs_node, src_slot, ity, known_len, decl_at)?
+                }
+                continue
+            }
+            let name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs_node)
+            if is_virtual_binding(ctx, name) {
+                fail LowerError { message: "redeclaration of virtual handle or closure '$name' unsupported in AOT mode", at: decl_at }
+            }
+            let has_init = jam_ts.node_op(ctx.tree, decl) == .Equals
+            let ann_ty: Option<IrType> = if (has_init && dcount >= 3) || (!has_init && dcount >= 2) {
+                .Some(resolve_type_node(ctx.text, ctx.tree, ctx.named_shapes, mut m, jam_ts.node_child(ctx.tree, decl, 1)))
+            } else {
+                .None
+            }
+            // Special cases: `const sp = url.searchParams`, `const sp = new URLSearchParams(...)`,
+            // and `const enc = new TextEncoder()`.
+            if has_init && dcount >= 2 {
+                let init_node = jam_ts.node_child(ctx.tree, decl, dcount - 1)
+                if jam_ts.node_kind(ctx.tree, init_node) == .PropertyAccessExpression && jam_ts.node_child_count(ctx.tree, init_node) >= 2 {
+                    let pname = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_child(ctx.tree, init_node, 1))
+                    if pname == "searchParams" {
+                        let url_obj = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, init_node, 0))?
+                        if is_url_type(ctx, f, url_obj) is .Some(usid) {
+                            let sv = new_val(mut f, .Str)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.StructGet { dst: sv, obj: url_obj, shape_id: usid, field_idx: 1, ty: .Str })
+                            let sslot = add_local(mut f, move name, .Str, .RequestArena)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: sslot, src: sv, ty: .Str })
+                            ctx.urlsp_vars.insert(f.locals[sslot].name.clone(), sslot)
+                            continue
+                        }
+                    }
+                }
+                if jam_ts.node_kind(ctx.tree, init_node) == .RegularExpressionLiteral {
+                    if parse_and_validate_regex_literal(jam_ts.node_spelling(ctx.text, ctx.tree, init_node)) is .Some((pat, flags)) {
+                        let z = new_val(mut f, .I1)
+                        emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+                        let rslot = add_local(mut f, move name, .I1, .Stack)
+                        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: z, ty: .I1 })
+                        ctx.regex_vars.insert(f.locals[rslot].name.clone(), (pat, flags))
+                        continue
+                    }
+                    fail LowerError { message: "unsupported RegExp literal '$name' in AOT mode", at: decl_at }
+                }
+                if jam_ts.node_kind(ctx.tree, init_node) is .ArrowFunction | .FunctionExpression {
+                    let cl = parse_closure_node(ctx, mut m, f, init_node) ?? {
+                        fail LowerError { message: "unsupported closure '$name' syntax in AOT mode", at: decl_at }
+                    }
+                    ctx.local_closures.insert(move name, move cl)
+                    continue
+                }
+                if jam_ts.node_kind(ctx.tree, init_node) == .NewExpression && jam_ts.node_has_children(ctx.tree, init_node) {
+                    let ctor_node = jam_ts.node_first_child(ctx.tree, init_node)
+                    if jam_ts.node_kind(ctx.tree, ctor_node) == .Identifier {
+                        let ctor = jam_ts.node_spelling(ctx.text, ctx.tree, ctor_node)
+                        let icount = jam_ts.node_child_count(ctx.tree, init_node)
+                        if ctor == "TextEncoder" && icount == 1 && is_global_unshadowed(ctx, f, "TextEncoder") {
+                            let z = new_val(mut f, .I1)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+                            let tslot = add_local(mut f, move name, .I1, .Stack)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: tslot, src: z, ty: .I1 })
+                            ctx.text_encoder_vars.insert(f.locals[tslot].name.clone())
+                            continue
+                        }
+                        if ctor == "URLSearchParams" && (icount == 1 || icount == 2) && is_global_unshadowed(ctx, f, "URLSearchParams") {
+                            let sv = if icount == 1 {
+                                make_const_str(mut ctx, mut m, mut f, "")
+                            } else {
+                                let iraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, init_node, 1), .Some(.Str))?
+                                if val_type(f, iraw) != .Str {
+                                    fail LowerError {
+                                        message: "new URLSearchParams(init) requires string init in AOT mode",
+                                        at: jam_ts.node_start(ctx.tree, init_node),
+                                    }
+                                }
+                                iraw
+                            }
+                            let sslot = add_local(mut f, move name, .Str, .RequestArena)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: sslot, src: sv, ty: .Str })
+                            ctx.urlsp_vars.insert(f.locals[sslot].name.clone(), sslot)
+                            continue
+                        }
+                    }
+                }
+            }
+            let init_val = if has_init && dcount >= 2 {
+                let raw_iv = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, decl, dcount - 1), ann_ty)?
+                if ann_ty is .Some(at) { coerce_to_opt(mut ctx, mut f, raw_iv, at) ?? raw_iv } else { raw_iv }
+            } else if ann_ty is .Some(at) && is_opt_type(at) {
+                opt_make(mut ctx, mut f, at, 1u8, .None)
+            } else {
+                let z = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+                z
+            }
+            let ty = if ann_ty is .Some(at) && at != .JamVal {
+                if val_type(f, init_val) != at {
+                    fail LowerError { message: "variable '$name' initializer type mismatch", at: decl_at }
+                }
+                at
+            } else {
+                val_type(f, init_val)
+            }
+            if ty == .Void {
+                fail LowerError { message: "cannot bind void expression to variable '$name' in AOT mode", at: decl_at }
+            }
+            let tier = alloc_tier_for(ty)
+            let slot = add_local(mut f, move name, ty, tier)
+            emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: init_val, ty })
+        }
+    }
+}
+
+priv fn lower_for_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    let count = jam_ts.node_child_count(ctx.tree, n)
+    if count == 0 { fail LowerError { message: "malformed for statement", at: n_start } }
+    let body = jam_ts.node_child(ctx.tree, n, count - 1)
+    let body_start = jam_ts.node_start(ctx.tree, body)
+
+    // Locate the two `;` tokens inside the `for (...)` header to disambiguate omitted clauses.
+    let semi1: u64 = 0
+    let semi2: u64 = 0
+    let found: u64 = 0
+    let paren_depth: i64 = 0
+    let i = n_start
+    while i < body_start {
+        let b = ctx.text.byte(i)
+        if b == 40 { paren_depth += 1 } // '('
+        else if b == 41 { paren_depth -= 1 } // ')'
+        else if b == 59 && paren_depth == 1 { // ';'
+            if found == 0 { semi1 = i; found = 1 }
+            else if found == 1 { semi2 = i; found = 2; break }
+        }
+        i += 1
+    }
+    if found < 2 { fail LowerError { message: "malformed for loop header", at: n_start } }
+
+    let init_node: Option<jam_ts.NodeId> = .None
+    let cond_node: Option<jam_ts.NodeId> = .None
+    let upd_node: Option<jam_ts.NodeId> = .None
+    for ci in 0..(count - 1) {
+        let c = jam_ts.node_child(ctx.tree, n, ci)
+        let cs = jam_ts.node_start(ctx.tree, c)
+        if cs < semi1 { init_node = .Some(c) }
+        else if cs < semi2 { cond_node = .Some(c) }
+        else { upd_node = .Some(c) }
+    }
+
+    if init_node is .Some(inod) {
+        if jam_ts.node_kind(ctx.tree, inod) == .VariableDeclarationList {
+            lower_var_decl_list(mut ctx, mut m, mut f, inod)?
+        } else {
+            let _ = lower_expr(mut ctx, mut m, mut f, inod)?
+        }
+    }
+
+    let cond_bb = new_block(mut f, "for_cond")
+    let body_bb = new_block(mut f, "for_body")
+    let upd_bb = new_block(mut f, "for_upd")
+    let end_bb = new_block(mut f, "for_end")
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+
+    ctx.cur_bb = cond_bb
+    if cond_node is .Some(cn) {
+        let cond = lower_expr(mut ctx, mut m, mut f, cn)?
+        if val_type(f, cond) != .I1 {
+            fail LowerError { message: "for condition must be boolean in AOT mode", at: n_start }
+        }
+        f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond, then_bb: body_bb, else_bb: end_bb }
+    } else {
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: body_bb }
+    }
+
+    ctx.break_targets.push(end_bb)
+    ctx.continue_targets.push(upd_bb)
+    ctx.cur_bb = body_bb
+    lower_stmt(mut ctx, mut m, mut f, body)?
+    if !is_terminated(f, ctx.cur_bb) {
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: upd_bb }
+    }
+    let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+    let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+
+    ctx.cur_bb = upd_bb
+    if upd_node is .Some(un) {
+        let _ = lower_expr(mut ctx, mut m, mut f, un)?
+    }
+    if !is_terminated(f, ctx.cur_bb) {
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+    }
+    ctx.cur_bb = end_bb
+}
+
+priv fn lower_for_of_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    if jam_ts.node_child_count(ctx.tree, n) < 3 {
+        fail LowerError { message: "malformed for..of statement", at: n_start }
+    }
+    let lhs = jam_ts.node_child(ctx.tree, n, 0)
+    let iter_expr = jam_ts.node_child(ctx.tree, n, 1)
+    let body = jam_ts.node_child(ctx.tree, n, 2)
+
+    let elem_name = ""
+    let binding_pat_opt: Option<jam_ts.NodeId> = .None
+    if jam_ts.node_kind(ctx.tree, lhs) == .VariableDeclarationList && jam_ts.node_has_children(ctx.tree, lhs) {
+        let decl = jam_ts.node_first_child(ctx.tree, lhs)
+        if jam_ts.node_has_children(ctx.tree, decl) {
+            let bnode = jam_ts.node_first_child(ctx.tree, decl)
+            let bkind = jam_ts.node_kind(ctx.tree, bnode)
+            if bkind is .ObjectBindingPattern | .ArrayBindingPattern {
+                binding_pat_opt = .Some(bnode)
+            } else {
+                elem_name = jam_ts.node_spelling(ctx.text, ctx.tree, bnode)
+            }
+        }
+    } else if jam_ts.node_kind(ctx.tree, lhs) == .Identifier {
+        elem_name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs)
+    }
+    if elem_name.is_empty() && binding_pat_opt is .None {
+        fail LowerError { message: "for..of requires identifier or destructuring binding in AOT mode", at: n_start }
+    }
+    if !elem_name.is_empty() && is_virtual_binding(ctx, elem_name) {
+        fail LowerError { message: "for..of binding '$elem_name' shadows virtual handle or closure in AOT mode", at: n_start }
+    }
+
+    let iter_kind: u32 = 0 // 0=array, 1=map_entries, 2=map_keys, 3=map_values, 4=set_values
+    let iter_node = iter_expr
+    if jam_ts.node_kind(ctx.tree, iter_expr) == .CallExpression && jam_ts.node_child_count(ctx.tree, iter_expr) == 1 {
+        let cal = jam_ts.node_first_child(ctx.tree, iter_expr)
+        if jam_ts.node_kind(ctx.tree, cal) == .PropertyAccessExpression && jam_ts.node_child_count(ctx.tree, cal) >= 2 {
+            let mname = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_child(ctx.tree, cal, 1))
+            let rnode = jam_ts.node_child(ctx.tree, cal, 0)
+            if peek_expr_ir_type(ctx, m, f, rnode) is .Some(.Struct { shape_id }) {
+                if m.map_shapes.contains(shape_id) {
+                    if mname == "entries" { iter_kind = 1; iter_node = rnode }
+                    else if mname == "keys" { iter_kind = 2; iter_node = rnode }
+                    else if mname == "values" { iter_kind = 3; iter_node = rnode }
+                } else if m.set_shapes.contains(shape_id) && (mname == "values" || mname == "keys") {
+                    iter_kind = 4; iter_node = rnode
+                }
+            }
+        }
+    }
+
+    let arr_v = lower_expr(mut ctx, mut m, mut f, iter_node)?
+    let aty = val_type(f, arr_v)
+    if iter_kind == 0 {
+        if aty is .Struct { shape_id } {
+            if m.map_shapes.contains(shape_id) { iter_kind = 1 }
+            else if m.set_shapes.contains(shape_id) { iter_kind = 4 }
+        }
+    }
+    if iter_kind != 0 {
+        lower_for_of_collection(mut ctx, mut m, mut f, arr_v, aty, iter_kind, elem_name, binding_pat_opt, body, n_start)?
+        return
+    }
+    if aty == .Str {
+        if binding_pat_opt is .Some(_) {
+            fail LowerError { message: "for..of destructuring over string unsupported in AOT mode", at: n_start }
+        }
+        let str_slot = add_local(mut f, fresh_temp_name(mut ctx, "forofs_s"), .Str, .RequestArena)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: str_slot, src: arr_v, ty: .Str })
+        let pos_slot = add_local(mut f, fresh_temp_name(mut ctx, "forofs_p"), .F64, .Stack)
+        let z0 = make_const_f64(mut ctx, mut f, 0.0)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: pos_slot, src: z0, ty: .F64 })
+        let next_slot = add_local(mut f, fresh_temp_name(mut ctx, "forofs_n"), .F64, .Stack)
+        let forofs_elem_base = f.locals.len()
+        let elem_slot = add_local(mut f, move elem_name, .Str, .RequestArena)
+        let cond_bb = new_block(mut f, "forofs_cond")
+        let body_bb = new_block(mut f, "forofs_body")
+        let upd_bb = new_block(mut f, "forofs_upd")
+        let end_bb = new_block(mut f, "forofs_end")
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+        ctx.cur_bb = cond_bb
+        let cs = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: cs, slot: str_slot, ty: .Str })
+        let cp = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: cp, slot: pos_slot, ty: .F64 })
+        let (rc, ch_v) = emit_web_op(mut ctx, mut f, 7u32, cp, cs, .None, .None)
+        let has_cp = new_val(mut f, .I1)
+        emit_inst(mut f, ctx.cur_bb, IrInst.I32NeZero { dst: has_cp, src: rc })
+        let next_f = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.I32ToF64 { dst: next_f, src: rc })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: next_slot, src: next_f, ty: .F64 })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: elem_slot, src: ch_v, ty: .Str })
+        f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: has_cp, then_bb: body_bb, else_bb: end_bb }
+        ctx.break_targets.push(end_bb)
+        ctx.continue_targets.push(upd_bb)
+        ctx.cur_bb = body_bb
+        lower_stmt(mut ctx, mut m, mut f, body)?
+        if !is_terminated(f, ctx.cur_bb) {
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: upd_bb }
+        }
+        f.locals[forofs_elem_base].name = ""
+        let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+        let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+        ctx.cur_bb = upd_bb
+        let np = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: np, slot: next_slot, ty: .F64 })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: pos_slot, src: np, ty: .F64 })
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+        ctx.cur_bb = end_bb
+        return
+    }
+    let is_u8 = aty == .Uint8Array
+    let ta_kind = typed_array_kind(aty)
+    let ety = if is_u8 || ta_kind.is_some() {
+        IrType.F64
+    } else {
+        array_elem_type(aty) ?? {
+            fail LowerError { message: "for..of requires typed array or string in AOT mode", at: n_start }
+        }
+    }
+
+    let arr_slot = add_local(mut f, fresh_temp_name(mut ctx, "forof_arr"), aty, .RequestArena)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: arr_slot, src: arr_v, ty: aty })
+    let idx_slot = add_local(mut f, fresh_temp_name(mut ctx, "forof_idx"), .F64, .Stack)
+    let zero = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: zero, val: 0.0 })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: idx_slot, src: zero, ty: .F64 })
+    let forof_elem_base = f.locals.len()
+    let elem_slot = if binding_pat_opt is .Some(_) {
+        add_local(mut f, fresh_temp_name(mut ctx, "forof_el"), ety, alloc_tier_for(ety))
+    } else {
+        add_local(mut f, move elem_name, ety, alloc_tier_for(ety))
+    }
+
+    let cond_bb = new_block(mut f, "forof_cond")
+    let body_bb = new_block(mut f, "forof_body")
+    let upd_bb = new_block(mut f, "forof_upd")
+    let end_bb = new_block(mut f, "forof_end")
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+
+    ctx.cur_bb = cond_bb
+    let ci = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ci, slot: idx_slot, ty: .F64 })
+    let ca = new_val(mut f, aty)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ca, slot: arr_slot, ty: aty })
+    let clen = new_val(mut f, .F64)
+    if is_u8 || ta_kind.is_some() {
+        emit_inst(mut f, ctx.cur_bb, IrInst.BytesLen { dst: clen, arr: ca })
+    } else {
+        emit_inst(mut f, ctx.cur_bb, IrInst.ArrayLen { dst: clen, arr: ca, elem_ty: ety })
+    }
+    let has_more = new_val(mut f, .I1)
+    emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: has_more, op: .Lt, lhs: ci, rhs: clen })
+    f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: has_more, then_bb: body_bb, else_bb: end_bb }
+
+    ctx.cur_bb = body_bb
+    let ba = new_val(mut f, aty)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ba, slot: arr_slot, ty: aty })
+    let bi = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: bi, slot: idx_slot, ty: .F64 })
+    let elem = new_val(mut f, ety)
+    if is_u8 {
+        emit_inst(mut f, ctx.cur_bb, IrInst.BytesGet { dst: elem, arr: ba, idx: bi })
+    } else if ta_kind is .Some(kind) {
+        emit_inst(mut f, ctx.cur_bb, IrInst.TaGet { dst: elem, arr: ba, kind, idx: bi })
+    } else {
+        emit_inst(mut f, ctx.cur_bb, IrInst.ArrayGet { dst: elem, arr: ba, idx: bi, elem_ty: ety })
+    }
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: elem_slot, src: elem, ty: ety })
+
+    let prev_local_len = f.locals.len()
+    if binding_pat_opt is .Some(bpat) {
+        let bk = jam_ts.node_kind(ctx.tree, bpat)
+        if bk == .ObjectBindingPattern {
+            let sid = match ety {
+                .Struct { shape_id } => shape_id,
+                _ => fail LowerError { message: "for..of object destructuring requires struct elements in AOT mode", at: n_start },
+            }
+            lower_object_binding(mut ctx, mut m, mut f, bpat, elem_slot, sid, n_start)?
+        } else {
+            lower_array_binding(mut ctx, mut m, mut f, bpat, elem_slot, ety, .None, n_start)?
+        }
+    }
+
+    ctx.break_targets.push(end_bb)
+    ctx.continue_targets.push(upd_bb)
+    lower_stmt(mut ctx, mut m, mut f, body)?
+    if !is_terminated(f, ctx.cur_bb) {
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: upd_bb }
+    }
+    for i in prev_local_len..f.locals.len() {
+        f.locals[i].name = ""
+    }
+    f.locals[forof_elem_base].name = ""
+    let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+    let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+
+    ctx.cur_bb = upd_bb
+    let ui = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ui, slot: idx_slot, ty: .F64 })
+    let one = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: one, val: 1.0 })
+    let ni = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst: ni, op: .Add, lhs: ui, rhs: one })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: idx_slot, src: ni, ty: .F64 })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+
+    ctx.cur_bb = end_bb
+}
+
+priv fn lower_for_in_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    if jam_ts.node_child_count(ctx.tree, n) < 3 {
+        fail LowerError { message: "malformed for..in statement", at: n_start }
+    }
+    let lhs = jam_ts.node_child(ctx.tree, n, 0)
+    let obj_expr = jam_ts.node_child(ctx.tree, n, 1)
+    let body = jam_ts.node_child(ctx.tree, n, 2)
+    let key_name = ""
+    if jam_ts.node_kind(ctx.tree, lhs) == .VariableDeclarationList && jam_ts.node_has_children(ctx.tree, lhs) {
+        let decl = jam_ts.node_first_child(ctx.tree, lhs)
+        if jam_ts.node_has_children(ctx.tree, decl) && jam_ts.node_kind(ctx.tree, jam_ts.node_first_child(ctx.tree, decl)) == .Identifier {
+            key_name = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, decl))
+        }
+    } else if jam_ts.node_kind(ctx.tree, lhs) == .Identifier {
+        key_name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs)
+    }
+    if key_name.is_empty() {
+        fail LowerError { message: "for..in requires simple identifier binding in AOT mode", at: n_start }
+    }
+    if is_virtual_binding(ctx, key_name) {
+        fail LowerError { message: "for..in shadows virtual binding '$key_name' in AOT mode", at: n_start }
+    }
+    let obj_v = lower_expr(mut ctx, mut m, mut f, obj_expr)?
+    let sid = match val_type(f, obj_v) {
+        .Struct { shape_id } => shape_id,
+        _ => fail LowerError { message: "for..in requires known-shape struct in AOT mode", at: n_start },
+    }
+    if is_collection_shape(m, sid) || m.shapes[sid].name.starts_with("__jam_") || m.optional_fields.contains(sid) {
+        fail LowerError { message: "for..in unsupported on internal, collection, or optional-field object in AOT mode", at: n_start }
+    }
+    let nfields = m.shapes[sid].fields.len()
+    let keys_arr = new_val(mut f, .ArrayStr)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ArrayNew { dst: keys_arr, elem_ty: .Str, init_cap: if nfields > 8 { nfields } else { 8 } })
+    let idx_keys: Vec<(u64, str)> = []
+    let str_keys: Vec<str> = []
+    for fi in 0..nfields {
+        let fname = m.shapes[sid].fields[fi].name.clone()
+        if canonical_array_index(fname) is .Some(iv) { idx_keys.push((iv, move fname)) }
+        else { str_keys.push(move fname) }
+    }
+    for i in 1..idx_keys.len() {
+        let j = i
+        while j > 0 && idx_keys[j].0 < idx_keys[j - 1].0 {
+            let tk = idx_keys[j].0
+            let ts = idx_keys[j].1.clone()
+            idx_keys[j] = (idx_keys[j - 1].0, idx_keys[j - 1].1.clone())
+            idx_keys[j - 1] = (tk, move ts)
+            j -= 1
+        }
+    }
+    for (_, kname) in idx_keys {
+        let kv = make_const_str(mut ctx, mut m, mut f, kname)
+        let pd = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ArrayPush { dst: pd, arr: keys_arr, val: kv, elem_ty: .Str })
+    }
+    for kname in str_keys {
+        let kv = make_const_str(mut ctx, mut m, mut f, kname)
+        let pd = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ArrayPush { dst: pd, arr: keys_arr, val: kv, elem_ty: .Str })
+    }
+    let arr_slot = add_local(mut f, fresh_temp_name(mut ctx, "fin_k"), .ArrayStr, .RequestArena)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: arr_slot, src: keys_arr, ty: .ArrayStr })
+    let idx_slot = add_local(mut f, fresh_temp_name(mut ctx, "fin_i"), .F64, .Stack)
+    let z0 = make_const_f64(mut ctx, mut f, 0.0)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: idx_slot, src: z0, ty: .F64 })
+    let key_base = f.locals.len()
+    let key_slot = add_local(mut f, move key_name, .Str, .RequestArena)
+    let cond_bb = new_block(mut f, "fin_cond")
+    let body_bb = new_block(mut f, "fin_body")
+    let upd_bb = new_block(mut f, "fin_upd")
+    let end_bb = new_block(mut f, "fin_end")
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+    ctx.cur_bb = cond_bb
+    let ci = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ci, slot: idx_slot, ty: .F64 })
+    let ka = new_val(mut f, .ArrayStr)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ka, slot: arr_slot, ty: .ArrayStr })
+    let kl = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ArrayLen { dst: kl, arr: ka, elem_ty: .Str })
+    let more = new_val(mut f, .I1)
+    emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: more, op: .Lt, lhs: ci, rhs: kl })
+    f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: more, then_bb: body_bb, else_bb: end_bb }
+    ctx.cur_bb = body_bb
+    let kv = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ArrayGet { dst: kv, arr: ka, idx: ci, elem_ty: .Str })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: key_slot, src: kv, ty: .Str })
+    ctx.break_targets.push(end_bb)
+    ctx.continue_targets.push(upd_bb)
+    lower_stmt(mut ctx, mut m, mut f, body)?
+    if !is_terminated(f, ctx.cur_bb) {
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: upd_bb }
+    }
+    f.locals[key_base].name = ""
+    let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+    let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+    ctx.cur_bb = upd_bb
+    let ui = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ui, slot: idx_slot, ty: .F64 })
+    let one = make_const_f64(mut ctx, mut f, 1.0)
+    let ni = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst: ni, op: .Add, lhs: ui, rhs: one })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: idx_slot, src: ni, ty: .F64 })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+    ctx.cur_bb = end_bb
+}
+
+priv fn lower_switch_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    if jam_ts.node_child_count(ctx.tree, n) < 2 {
+        fail LowerError { message: "malformed switch statement", at: n_start }
+    }
+    let disc = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 0))?
+    let dty = val_type(f, disc)
+    if dty != .F64 && dty != .Str && dty != .I1 {
+        fail LowerError { message: "switch discriminant must be number, string, or boolean in AOT mode", at: n_start }
+    }
+    let disc_slot = add_local(mut f, fresh_temp_name(mut ctx, "sw"), dty, if dty == .Str { AllocTier.RequestArena } else { AllocTier.Stack })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: disc_slot, src: disc, ty: dty })
+
+    let case_block = jam_ts.node_child(ctx.tree, n, 1)
+    let clause_count = jam_ts.node_child_count(ctx.tree, case_block)
+    let clause_bbs: Vec<u64> = []
+    let default_idx: Option<u64> = .None
+    for i in 0..clause_count {
+        let cl = jam_ts.node_child(ctx.tree, case_block, i)
+        if jam_ts.node_kind(ctx.tree, cl) == .DefaultClause {
+            if default_idx is .Some(_) {
+                fail LowerError { message: "duplicate default clause in switch statement", at: jam_ts.node_start(ctx.tree, cl) }
+            }
+            default_idx = .Some(i)
+        }
+        clause_bbs.push(new_block(mut f, "sw_case"))
+    }
+    let end_bb = new_block(mut f, "sw_end")
+
+    // Emit test chain in exact source order (JS semantics).
+    for i in 0..clause_count {
+        let cl = jam_ts.node_child(ctx.tree, case_block, i)
+        if jam_ts.node_kind(ctx.tree, cl) == .CaseClause && jam_ts.node_has_children(ctx.tree, cl) {
+            let cv = lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, cl), .Some(dty))?
+            if val_type(f, cv) != dty {
+                fail LowerError { message: "switch case type mismatch", at: jam_ts.node_start(ctx.tree, cl) }
+            }
+            let dv = new_val(mut f, dty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: dv, slot: disc_slot, ty: dty })
+            let eq = new_val(mut f, .I1)
+            if dty == .Str {
+                emit_inst(mut f, ctx.cur_bb, IrInst.StrEq { dst: eq, lhs: dv, rhs: cv })
+            } else if dty == .I1 {
+                emit_inst(mut f, ctx.cur_bb, IrInst.EqI1 { dst: eq, lhs: dv, rhs: cv })
+            } else {
+                emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: eq, op: .Eq, lhs: dv, rhs: cv })
+            }
+            let next_test_bb = new_block(mut f, "sw_next")
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: eq, then_bb: clause_bbs[i], else_bb: next_test_bb }
+            ctx.cur_bb = next_test_bb
+        }
+    }
+    let fallback_bb = if default_idx is .Some(di) { clause_bbs[di] } else { end_bb }
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: fallback_bb }
+
+    // Emit clause bodies with fallthrough to next clause; switch shares one lexical scope.
+    let sw_local_len = f.locals.len()
+    let saved_closures = clone_local_closures(ctx.local_closures)
+    let saved_urlsp = clone_str_u64_map(ctx.urlsp_vars)
+    let saved_te = clone_str_set(ctx.text_encoder_vars)
+    let saved_rx = clone_regex_map(ctx.regex_vars)
+    ctx.break_targets.push(end_bb)
+    for i in 0..clause_count {
+        let cl = jam_ts.node_child(ctx.tree, case_block, i)
+        ctx.cur_bb = clause_bbs[i]
+        let stmt_start: u64 = if jam_ts.node_kind(ctx.tree, cl) == .CaseClause { 1 } else { 0 }
+        let c_children = jam_ts.node_child_count(ctx.tree, cl)
+        for si in stmt_start..c_children {
+            lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, cl, si))?
+            if is_terminated(f, ctx.cur_bb) { break }
+        }
+        if !is_terminated(f, ctx.cur_bb) {
+            let fall_bb = if i + 1 < clause_count { clause_bbs[i + 1] } else { end_bb }
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: fall_bb }
+        }
+    }
+    let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+    for i in sw_local_len..f.locals.len() {
+        f.locals[i].name = ""
+    }
+    ctx.local_closures = move saved_closures
+    ctx.urlsp_vars = move saved_urlsp
+    ctx.text_encoder_vars = move saved_te
+    ctx.regex_vars = move saved_rx
+    ctx.cur_bb = end_bb
+}
+
+pub fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    if is_terminated(f, ctx.cur_bb) { return }
+    let nk = jam_ts.node_kind(ctx.tree, n)
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    let count = jam_ts.node_child_count(ctx.tree, n)
+    match nk {
+        .Block => {
+            let prev_local_len = f.locals.len()
+            let saved_closures = clone_local_closures(ctx.local_closures)
+            let saved_urlsp = clone_str_u64_map(ctx.urlsp_vars)
+            let saved_te = clone_str_set(ctx.text_encoder_vars)
+            let saved_rx = clone_regex_map(ctx.regex_vars)
+            for child in jam_ts.node_children(ctx.tree, n) {
+                lower_stmt(mut ctx, mut m, mut f, child)?
+                if is_terminated(f, ctx.cur_bb) { break }
+            }
+            for i in prev_local_len..f.locals.len() {
+                f.locals[i].name = ""
+            }
+            ctx.local_closures = move saved_closures
+            ctx.urlsp_vars = move saved_urlsp
+            ctx.text_encoder_vars = move saved_te
+            ctx.regex_vars = move saved_rx
+        },
+        .VariableStatement => {
+            for child in jam_ts.node_children(ctx.tree, n) {
+                if jam_ts.node_kind(ctx.tree, child) == .VariableDeclarationList {
+                    lower_var_decl_list(mut ctx, mut m, mut f, child)?
+                }
+            }
+        },
+        .ExpressionStatement => {
+            if count > 0 {
+                let _ = lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, n))?
+            }
+        },
+        .ReturnStatement => {
+            if count == 0 {
+                emit_ret_completion(mut ctx, mut m, mut f, .None, n_start)?
+            } else {
+                let exp: Option<IrType> = if !ctx.inline_ret_stack.is_empty() {
+                    ctx.inline_ret_stack[ctx.inline_ret_stack.len() - 1].ret_ty
+                } else if !f.is_fetch_entry && f.ret_ty != .Void && f.ret_ty != .JamVal {
+                    .Some(f.ret_ty)
+                } else {
+                    .None
+                }
+                let v = lower_expr(mut ctx, mut m, mut f, jam_ts.node_first_child(ctx.tree, n), exp)?
+                emit_ret_completion(mut ctx, mut m, mut f, .Some(v), n_start)?
+            }
+        },
+        .IfStatement => {
+            if count < 2 { fail LowerError { message: "malformed if", at: n_start } }
+            let cond_node = jam_ts.node_child(ctx.tree, n, 0)
+            let then_node = jam_ts.node_child(ctx.tree, n, 1)
+            let cond_raw = lower_expr(mut ctx, mut m, mut f, cond_node)?
+            let cond = emit_val_truthy(mut ctx, mut f, cond_raw) ?? {
+                fail LowerError { message: "if condition must be boolean or nullable in AOT mode", at: n_start }
+            }
+            let then_bb = new_block(mut f, "if_then")
+            let has_else = count >= 3
+            let else_bb = if has_else { new_block(mut f, "if_else") } else { 0 }
+            let merge_bb = new_block(mut f, "if_end")
+            let false_target = if has_else { else_bb } else { merge_bb }
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond, then_bb, else_bb: false_target }
+            ctx.cur_bb = then_bb
+            let narrow_name = extract_non_nullish_narrow_ident(ctx, f, cond_node)
+            let narrow_slot: Option<u64> = .None
+            if narrow_name is .Some(nname) && !node_mutates_ident(ctx, then_node, nname) {
+                if find_local_lexical(ctx, f, nname) is .Some(oslot) {
+                    let oty = f.locals[oslot].ty
+                    if opt_inner_type(oty) is .Some(inner) {
+                        let ov = new_val(mut f, oty)
+                        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ov, slot: oslot, ty: oty })
+                        let uv = opt_unwrap(mut ctx, mut f, ov, oty, inner)
+                        let nslot = add_local(mut f, nname.clone(), inner, alloc_tier_for(inner))
+                        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: nslot, src: uv, ty: inner })
+                        narrow_slot = .Some(nslot)
+                    }
+                }
+            }
+            lower_stmt(mut ctx, mut m, mut f, then_node)?
+            if narrow_slot is .Some(ns) {
+                f.locals[ns].name = ""
+            }
+            if !is_terminated(f, ctx.cur_bb) {
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: merge_bb }
+            }
+            if has_else {
+                ctx.cur_bb = else_bb
+                lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2))?
+                if !is_terminated(f, ctx.cur_bb) {
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: merge_bb }
+                }
+            }
+            ctx.cur_bb = merge_bb
+        },
+        .WhileStatement => {
+            if count < 2 { fail LowerError { message: "malformed while", at: n_start } }
+            let cond_bb = new_block(mut f, "while_cond")
+            let body_bb = new_block(mut f, "while_body")
+            let end_bb = new_block(mut f, "while_end")
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            ctx.cur_bb = cond_bb
+            let cond = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 0))?
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond, then_bb: body_bb, else_bb: end_bb }
+            ctx.break_targets.push(end_bb)
+            ctx.continue_targets.push(cond_bb)
+            ctx.cur_bb = body_bb
+            lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1))?
+            if !is_terminated(f, ctx.cur_bb) {
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            }
+            let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+            let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+            ctx.cur_bb = end_bb
+        },
+        .DoStatement => {
+            if count < 2 { fail LowerError { message: "malformed do..while", at: n_start } }
+            let body_bb = new_block(mut f, "do_body")
+            let cond_bb = new_block(mut f, "do_cond")
+            let end_bb = new_block(mut f, "do_end")
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: body_bb }
+            ctx.break_targets.push(end_bb)
+            ctx.continue_targets.push(cond_bb)
+            ctx.cur_bb = body_bb
+            lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 0))?
+            if !is_terminated(f, ctx.cur_bb) {
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: cond_bb }
+            }
+            let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+            let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
+            ctx.cur_bb = cond_bb
+            let cond = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1))?
+            if val_type(f, cond) != .I1 {
+                fail LowerError { message: "do..while condition must be boolean in AOT mode", at: n_start }
+            }
+            f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond, then_bb: body_bb, else_bb: end_bb }
+            ctx.cur_bb = end_bb
+        },
+        .TryStatement => { lower_try_stmt(mut ctx, mut m, mut f, n)? },
+        .ForStatement => { lower_for_stmt(mut ctx, mut m, mut f, n)? },
+        .ForOfStatement => { lower_for_of_stmt(mut ctx, mut m, mut f, n)? },
+        .ForInStatement => { lower_for_in_stmt(mut ctx, mut m, mut f, n)? },
+        .SwitchStatement => { lower_switch_stmt(mut ctx, mut m, mut f, n)? },
+        .BreakStatement => {
+            if ctx.break_targets.is_empty() {
+                fail LowerError { message: "break outside loop or switch", at: n_start }
+            }
+            if !ctx.finally_stack.is_empty() && ctx.break_targets.len() <= ctx.finally_stack[ctx.finally_stack.len() - 1].break_depth {
+                let ff = ctx.finally_stack[ctx.finally_stack.len() - 1]
+                let k2 = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k2, val: 2.0 })
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: ff.kind_slot, src: k2, ty: .F64 })
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ff.finally_bb }
+            } else {
+                let tgt = ctx.break_targets[ctx.break_targets.len() - 1]
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: tgt }
+            }
+        },
+        .ContinueStatement => {
+            if ctx.continue_targets.is_empty() {
+                fail LowerError { message: "continue outside loop", at: n_start }
+            }
+            if !ctx.finally_stack.is_empty() && ctx.continue_targets.len() <= ctx.finally_stack[ctx.finally_stack.len() - 1].continue_depth {
+                let ff = ctx.finally_stack[ctx.finally_stack.len() - 1]
+                let k3 = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k3, val: 3.0 })
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: ff.kind_slot, src: k3, ty: .F64 })
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ff.finally_bb }
+            } else {
+                let tgt = ctx.continue_targets[ctx.continue_targets.len() - 1]
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: tgt }
+            }
+        },
+        .ThrowStatement => { lower_throw_stmt(mut ctx, mut m, mut f, n)? },
+        .EmptyStatement => {},
+        _ => fail LowerError { message: "unsupported statement ${std.text.show(nk)}", at: n_start },
+    }
+}
+
+pub fn format_err_str(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, name_v: u64, msg_v: u64) -> u64 {
+    let empty_s = make_const_str(mut ctx, mut m, mut f, "")
+    let is_empty = new_val(mut f, .I1)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StrEq { dst: is_empty, lhs: name_v, rhs: empty_s })
+    let slot = add_local(mut f, fresh_temp_name(mut ctx, "efmt"), .Str, .RequestArena)
+    let b_emp = new_block(mut f, "efmt_emp")
+    let b_pre = new_block(mut f, "efmt_pre")
+    let b_end = new_block(mut f, "efmt_end")
+    f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: is_empty, then_bb: b_emp, else_bb: b_pre }
+    ctx.cur_bb = b_emp
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: msg_v, ty: .Str })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: b_end }
+    ctx.cur_bb = b_pre
+    let colon = make_const_str(mut ctx, mut m, mut f, ": ")
+    let p1 = concat_strs(mut ctx, mut f, name_v, colon)
+    let p2 = concat_strs(mut ctx, mut f, p1, msg_v)
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: p2, ty: .Str })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: b_end }
+    ctx.cur_bb = b_end
+    let out = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: out, slot, ty: .Str })
+    out
+}
+
+priv fn emit_throw_to_target(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, name_v: u64, msg_v: u64) {
+    if !ctx.finally_stack.is_empty()
+        && (ctx.try_stack.is_empty() || ctx.finally_stack[ctx.finally_stack.len() - 1].try_depth >= ctx.try_stack.len())
+    {
+        let ff = ctx.finally_stack[ctx.finally_stack.len() - 1]
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: ff.err_name_slot, src: name_v, ty: .Str })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: ff.err_msg_slot, src: msg_v, ty: .Str })
+        let k4 = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k4, val: 4.0 })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: ff.kind_slot, src: k4, ty: .F64 })
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ff.finally_bb }
+        return
+    }
+    if !ctx.try_stack.is_empty() {
+        let tf = ctx.try_stack[ctx.try_stack.len() - 1]
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: tf.err_name_slot, src: name_v, ty: .Str })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: tf.err_msg_slot, src: msg_v, ty: .Str })
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: tf.catch_bb }
+        return
+    }
+    let full = format_err_str(mut ctx, mut m, mut f, name_v, msg_v)
+    if f.is_async && !f.is_fetch_entry {
+        f.blocks[ctx.cur_bb].term = IrTerm.RetErr { msg: full }
+        return
+    }
+    emit_inst(mut f, ctx.cur_bb, IrInst.ThrowErrStr { msg: full })
+    if f.is_async {
+        f.blocks[ctx.cur_bb].term = IrTerm.Unreachable
+    } else if f.ret_ty == .F64 {
+        let z = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+    } else if f.ret_ty == .I1 {
+        let z = new_val(mut f, .I1)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .I1 }
+    } else if f.ret_ty == .Str {
+        let z = make_const_str(mut ctx, mut m, mut f, "")
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .Str }
+    } else {
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+    }
+}
+
+priv fn emit_split_host_err(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, raw_v: u64, name_slot: u64, msg_slot: u64) {
+    let prefixes: Vec<(str, str)> = [
+        ("TypeError: ", "TypeError"),
+        ("RangeError: ", "RangeError"),
+        ("SyntaxError: ", "SyntaxError"),
+        ("ReferenceError: ", "ReferenceError"),
+        ("InvalidCharacterError: ", "InvalidCharacterError"),
+        ("QuotaExceededError: ", "QuotaExceededError"),
+        ("Error: ", "Error"),
+    ]
+    let done_bb = new_block(mut f, "esplit_done")
+    for (pfx, ename) in prefixes {
+        let pfx_v = make_const_str(mut ctx, mut m, mut f, pfx)
+        let matched = new_val(mut f, .I1)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StrMatch { dst: matched, op_id: 0u32, hay: raw_v, needle: pfx_v })
+        let hit_bb = new_block(mut f, "esplit_hit")
+        let next_bb = new_block(mut f, "esplit_next")
+        f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: matched, then_bb: hit_bb, else_bb: next_bb }
+        ctx.cur_bb = hit_bb
+        let nm_v = make_const_str(mut ctx, mut m, mut f, ename)
+        let st_v = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: st_v, val: pfx.len().to_f64() })
+        let ms_v = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StrSlice { dst: ms_v, src: raw_v, start: st_v, end: .None })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: name_slot, src: nm_v, ty: .Str })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: msg_slot, src: ms_v, ty: .Str })
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: done_bb }
+        ctx.cur_bb = next_bb
+    }
+    let def_nm = make_const_str(mut ctx, mut m, mut f, "Error")
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: name_slot, src: def_nm, ty: .Str })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: msg_slot, src: raw_v, ty: .Str })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: done_bb }
+    ctx.cur_bb = done_bb
+}
+
+pub fn emit_try_host_exc_check(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction) {
+    let has_exc = new_val(mut f, .I1)
+    emit_inst(mut f, ctx.cur_bb, IrInst.CheckHostException { dst: has_exc })
+    let unwind_bb = new_block(mut f, "exc_unwind")
+    let cont_bb = new_block(mut f, "exc_cont")
+    f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: has_exc, then_bb: unwind_bb, else_bb: cont_bb }
+    ctx.cur_bb = unwind_bb
+    if ctx.try_stack.is_empty() && ctx.finally_stack.is_empty() {
+        // Propagate pending host exception immediately so subsequent pure-AOT statements do not run.
+        if f.is_async && !f.is_fetch_entry {
+            let raw_v = new_val(mut f, .Str)
+            emit_inst(mut f, ctx.cur_bb, IrInst.CatchHostException { dst: raw_v })
+            f.blocks[ctx.cur_bb].term = IrTerm.RetErr { msg: raw_v }
+        } else if f.is_async {
+            f.blocks[ctx.cur_bb].term = IrTerm.Unreachable
+        } else if f.ret_ty == .F64 {
+            let z = new_val(mut f, .F64)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+        } else if f.ret_ty == .I1 {
+            let z = new_val(mut f, .I1)
+            emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .I1 }
+        } else if f.ret_ty == .Str {
+            let z = make_const_str(mut ctx, mut m, mut f, "")
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(z), ty: .Str }
+        } else if ctx.in_class_ctor is .Some(this_slot) {
+            let ty = f.locals[this_slot].ty
+            let out_v = new_val(mut f, ty)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: out_v, slot: this_slot, ty })
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(out_v), ty }
+        } else {
+            f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+        }
+        ctx.cur_bb = cont_bb
+        return
+    }
+    let raw_v = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.CatchHostException { dst: raw_v })
+    let ns = add_local(mut f, fresh_temp_name(mut ctx, "he_nm"), .Str, .RequestArena)
+    let ms = add_local(mut f, fresh_temp_name(mut ctx, "he_ms"), .Str, .RequestArena)
+    emit_split_host_err(mut ctx, mut m, mut f, raw_v, ns, ms)
+    let nm_v = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: nm_v, slot: ns, ty: .Str })
+    let ms_v = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ms_v, slot: ms, ty: .Str })
+    emit_throw_to_target(mut ctx, mut m, mut f, nm_v, ms_v)
+    ctx.cur_bb = cont_bb
+}
+
+priv fn lower_throw_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    let count = jam_ts.node_child_count(ctx.tree, n)
+    if count == 0 {
+        fail LowerError { message: "empty throw statement unsupported in AOT mode", at: n_start }
+    }
+    let name_v = make_const_str(mut ctx, mut m, mut f, "Error")
+    let msg_v = make_const_str(mut ctx, mut m, mut f, "")
+    let expr = jam_ts.node_first_child(ctx.tree, n)
+    let ek = jam_ts.node_kind(ctx.tree, expr)
+    if ek == .Identifier {
+        let id_name = jam_ts.node_spelling(ctx.text, ctx.tree, expr)
+        if ctx.catch_err_vars.lookup(id_name) is .Some((ns, ms)) {
+            name_v = new_val(mut f, .Str)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: name_v, slot: ns, ty: .Str })
+            msg_v = new_val(mut f, .Str)
+            emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: msg_v, slot: ms, ty: .Str })
+        } else {
+            fail LowerError { message: "throwing non-Error value '$id_name' unsupported in AOT mode", at: n_start }
+        }
+    } else if ek == .NewExpression && jam_ts.node_has_children(ctx.tree, expr)
+        && jam_ts.node_kind(ctx.tree, jam_ts.node_first_child(ctx.tree, expr)) == .Identifier
+    {
+        let ctor = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, expr))
+        if ctor is "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" {
+            name_v = make_const_str(mut ctx, mut m, mut f, ctor)
+            if jam_ts.node_child_count(ctx.tree, expr) >= 2 {
+                let av = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, expr, 1))?
+                msg_v = to_str_val(mut ctx, mut m, mut f, av, n_start)?
+            }
+        } else {
+            fail LowerError { message: "unsupported thrown constructor `new $ctor(...)` in AOT mode", at: n_start }
+        }
+    } else {
+        fail LowerError { message: "throwing non-Error expression unsupported in AOT mode", at: n_start }
+    }
+    emit_throw_to_target(mut ctx, mut m, mut f, name_v, msg_v)
+}
+
+priv fn emit_ret_completion(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, val_opt: Option<u64>, at: u64) fails { LowerError } {
+    if !ctx.finally_stack.is_empty()
+        && (ctx.inline_ret_stack.is_empty()
+            || ctx.finally_stack.len() > ctx.inline_ret_stack[ctx.inline_ret_stack.len() - 1].finally_depth)
+    {
+        let ff_idx = ctx.finally_stack.len() - 1
+        if val_opt is .Some(v) {
+            if ctx.in_class_ctor is .Some(_) && ctx.inline_ret_stack.is_empty() {
+                fail LowerError { message: "return with value unsupported in class constructor in AOT mode", at }
+            }
+            let vty = val_type(f, v)
+            if ctx.finally_stack[ff_idx].ret_slot is .Some(rslot) {
+                let rty = f.locals[rslot].ty
+                let cv = coerce_to_opt(mut ctx, mut f, v, rty) ?? v
+                if val_type(f, cv) != rty {
+                    fail LowerError { message: "return type mismatch inside try/finally", at }
+                }
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: cv, ty: rty })
+            } else if !ctx.inline_ret_stack.is_empty() {
+                if vty == .Void { fail LowerError { message: "cannot return void value from closure", at } }
+                let cl_idx = ctx.inline_ret_stack.len() - 1
+                let fdepth = ctx.inline_ret_stack[cl_idx].finally_depth
+                if ctx.inline_ret_stack[cl_idx].ret_slot is .Some(rslot) {
+                    let exp_ty = ctx.inline_ret_stack[cl_idx].ret_ty ?? f.locals[rslot].ty
+                    if vty != exp_ty { fail LowerError { message: "closure return type mismatch", at } }
+                    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: v, ty: vty })
+                    for fi in fdepth..ctx.finally_stack.len() {
+                        if ctx.finally_stack[fi].ret_slot is .None {
+                            ctx.finally_stack[fi].ret_slot = .Some(rslot)
+                        }
+                    }
+                } else {
+                    if ctx.inline_ret_stack[cl_idx].ret_ty is .Some(ann_ty) && ann_ty != vty {
+                        fail LowerError { message: "closure return type mismatch", at }
+                    }
+                    let rslot = add_local(mut f, fresh_temp_name(mut ctx, "cl_rv"), vty, alloc_tier_for(vty))
+                    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: v, ty: vty })
+                    ctx.inline_ret_stack[cl_idx].ret_slot = .Some(rslot)
+                    ctx.inline_ret_stack[cl_idx].ret_ty = .Some(vty)
+                    for fi in fdepth..ctx.finally_stack.len() {
+                        if ctx.finally_stack[fi].ret_slot is .None {
+                            ctx.finally_stack[fi].ret_slot = .Some(rslot)
+                        }
+                    }
+                }
+            }
+        }
+        let ff = ctx.finally_stack[ff_idx]
+        let k1 = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k1, val: 1.0 })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: ff.kind_slot, src: k1, ty: .F64 })
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ff.finally_bb }
+        return
+    }
+    if !ctx.inline_ret_stack.is_empty() {
+        let top_idx = ctx.inline_ret_stack.len() - 1
+        let ret_bb = ctx.inline_ret_stack[top_idx].ret_bb
+        if val_opt is .Some(v) {
+            let vty = val_type(f, v)
+            if vty == .Void { fail LowerError { message: "cannot return void value from closure", at } }
+            if ctx.inline_ret_stack[top_idx].ret_slot is .Some(rslot) {
+                let exp_ty = ctx.inline_ret_stack[top_idx].ret_ty ?? f.locals[rslot].ty
+                if vty != exp_ty { fail LowerError { message: "closure return type mismatch", at } }
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: v, ty: vty })
+            } else {
+                if ctx.inline_ret_stack[top_idx].ret_ty is .Some(ann_ty) && ann_ty != vty {
+                    fail LowerError { message: "closure return type mismatch", at }
+                }
+                let rslot = add_local(mut f, fresh_temp_name(mut ctx, "cl_rv"), vty, alloc_tier_for(vty))
+                emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: v, ty: vty })
+                ctx.inline_ret_stack[top_idx].ret_slot = .Some(rslot)
+                ctx.inline_ret_stack[top_idx].ret_ty = .Some(vty)
+            }
+        }
+        ctx.inline_ret_stack[top_idx].had_return = true
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ret_bb }
+        return
+    }
+    if val_opt is .Some(v_raw) {
+        let v = v_raw
+        if !ctx.finally_stack.is_empty() && ctx.finally_stack[ctx.finally_stack.len() - 1].ret_slot is .Some(rs) {
+            v = coerce_to_opt(mut ctx, mut f, v, f.locals[rs].ty) ?? v
+        } else if !f.is_fetch_entry && ctx.inline_ret_stack.is_empty() && f.ret_ty != .Void && f.ret_ty != .JamVal {
+            v = coerce_to_opt(mut ctx, mut f, v, f.ret_ty) ?? v
+        }
+        let ty = val_type(f, v)
+        if ctx.in_class_ctor is .Some(_) {
+            fail LowerError { message: "return with value unsupported in class constructor in AOT mode", at }
+        }
+        if !f.is_fetch_entry && f.ret_ty != .Void && ty != f.ret_ty {
+            fail LowerError {
+                message: "return type mismatch in '${f.name}': expected ${std.text.show(f.ret_ty)}, got ${std.text.show(ty)}",
+                at,
+            }
+        }
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(v), ty }
+    } else if ctx.in_class_ctor is .Some(this_slot) {
+        let ty = f.locals[this_slot].ty
+        let out_v = new_val(mut f, ty)
+        emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: out_v, slot: this_slot, ty })
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(out_v), ty }
+    } else if !f.is_fetch_entry && ctx.inline_ret_stack.is_empty() && is_opt_type(f.ret_ty) {
+        let uv = opt_make(mut ctx, mut f, f.ret_ty, 1u8, .None)
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .Some(uv), ty: f.ret_ty }
+    } else {
+        f.blocks[ctx.cur_bb].term = IrTerm.Ret { val: .None, ty: .Void }
+    }
+}
+
+priv fn node_mutates_ident(ctx: LowerCtx, node: jam_ts.NodeId, name: str) -> bool {
+    let nk = jam_ts.node_kind(ctx.tree, node)
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if nk == .BinaryExpression && count >= 3 {
+        let ok = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 1))
+        if ok is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken | .SlashEqualsToken | .PercentEqualsToken | .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken | .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken | .GreaterThanGreaterThanGreaterThanEqualsToken {
+            let lhs = jam_ts.node_child(ctx.tree, node, 0)
+            if jam_ts.node_kind(ctx.tree, lhs) == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, lhs) == name {
+                return true
+            }
+        }
+    }
+    if (nk is .PrefixUnaryExpression | .PostfixUnaryExpression) && count >= 1 {
+        let op = jam_ts.node_op(ctx.tree, node)
+        if op is .Increment | .Decrement {
+            let tgt = jam_ts.node_first_child(ctx.tree, node)
+            if jam_ts.node_kind(ctx.tree, tgt) == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, tgt) == name {
+                return true
+            }
+        }
+    }
+    for ch in jam_ts.node_children(ctx.tree, node) {
+        if node_mutates_ident(ctx, ch, name) { return true }
+    }
+    false
+}
+
+priv fn extract_non_nullish_narrow_ident(ctx: LowerCtx, f: IrFunction, cond: jam_ts.NodeId) -> Option<str> {
+    let c = cond
+    while jam_ts.node_kind(ctx.tree, c) == .ParenthesizedExpression && jam_ts.node_has_children(ctx.tree, c) {
+        c = jam_ts.node_first_child(ctx.tree, c)
+    }
+    let ck = jam_ts.node_kind(ctx.tree, c)
+    if ck == .Identifier {
+        let nm = jam_ts.node_spelling(ctx.text, ctx.tree, c)
+        if find_local_lexical(ctx, f, nm) is .Some(sl) && is_opt_type(f.locals[sl].ty) {
+            return .Some(move nm)
+        }
+        return .None
+    }
+    if ck == .BinaryExpression && jam_ts.node_child_count(ctx.tree, c) >= 3 {
+        let lhs = jam_ts.node_child(ctx.tree, c, 0)
+        let ok = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, c, 1))
+        let rhs = jam_ts.node_child(ctx.tree, c, 2)
+        if ok == .ExclamationEqualsToken {
+            let undef_unsh = is_global_unshadowed(ctx, f, "undefined")
+            let ln = jam_ts.node_kind(ctx.tree, lhs) == .NullKeyword || (undef_unsh && jam_ts.node_kind(ctx.tree, lhs) == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, lhs) == "undefined")
+            let rn = jam_ts.node_kind(ctx.tree, rhs) == .NullKeyword || (undef_unsh && jam_ts.node_kind(ctx.tree, rhs) == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, rhs) == "undefined")
+            if rn && jam_ts.node_kind(ctx.tree, lhs) == .Identifier {
+                let nm = jam_ts.node_spelling(ctx.text, ctx.tree, lhs)
+                if find_local_lexical(ctx, f, nm) is .Some(sl) && is_opt_type(f.locals[sl].ty) {
+                    return .Some(move nm)
+                }
+            } else if ln && jam_ts.node_kind(ctx.tree, rhs) == .Identifier {
+                let nm = jam_ts.node_spelling(ctx.text, ctx.tree, rhs)
+                if find_local_lexical(ctx, f, nm) is .Some(sl) && is_opt_type(f.locals[sl].ty) {
+                    return .Some(move nm)
+                }
+            }
+        }
+        if ok == .AmpersandAmpersandToken {
+            if extract_strict_not_kind(ctx, f, lhs, 0) is .Some(n1)
+                && extract_strict_not_kind(ctx, f, rhs, 1) is .Some(n2)
+                && n1 == n2
+            {
+                return .Some(move n1)
+            }
+            if extract_strict_not_kind(ctx, f, lhs, 1) is .Some(n1)
+                && extract_strict_not_kind(ctx, f, rhs, 0) is .Some(n2)
+                && n1 == n2
+            {
+                return .Some(move n1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_strict_not_kind(ctx: LowerCtx, f: IrFunction, node: jam_ts.NodeId, want_kind: u8) -> Option<str> {
+    let c = node
+    while jam_ts.node_kind(ctx.tree, c) == .ParenthesizedExpression && jam_ts.node_has_children(ctx.tree, c) {
+        c = jam_ts.node_first_child(ctx.tree, c)
+    }
+    if jam_ts.node_kind(ctx.tree, c) != .BinaryExpression || jam_ts.node_child_count(ctx.tree, c) < 3 {
+        return .None
+    }
+    if jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, c, 1)) != .ExclamationEqualsEqualsToken {
+        return .None
+    }
+    let lhs = jam_ts.node_child(ctx.tree, c, 0)
+    let rhs = jam_ts.node_child(ctx.tree, c, 2)
+    let undef_unsh = is_global_unshadowed(ctx, f, "undefined")
+    let lhs_match = if want_kind == 0u8 {
+        jam_ts.node_kind(ctx.tree, lhs) == .NullKeyword
+    } else {
+        undef_unsh && jam_ts.node_kind(ctx.tree, lhs) == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, lhs) == "undefined"
+    }
+    let rhs_match = if want_kind == 0u8 {
+        jam_ts.node_kind(ctx.tree, rhs) == .NullKeyword
+    } else {
+        undef_unsh && jam_ts.node_kind(ctx.tree, rhs) == .Identifier && jam_ts.node_spelling(ctx.text, ctx.tree, rhs) == "undefined"
+    }
+    if rhs_match && jam_ts.node_kind(ctx.tree, lhs) == .Identifier {
+        let nm = jam_ts.node_spelling(ctx.text, ctx.tree, lhs)
+        if find_local_lexical(ctx, f, nm) is .Some(sl) && is_opt_type(f.locals[sl].ty) {
+            return .Some(move nm)
+        }
+    } else if lhs_match && jam_ts.node_kind(ctx.tree, rhs) == .Identifier {
+        let nm = jam_ts.node_spelling(ctx.text, ctx.tree, rhs)
+        if find_local_lexical(ctx, f, nm) is .Some(sl) && is_opt_type(f.locals[sl].ty) {
+            return .Some(move nm)
+        }
+    }
+    .None
+}
+
+priv fn lower_try_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_ts.NodeId) fails { LowerError } {
+    let n_start = jam_ts.node_start(ctx.tree, n)
+    let count = jam_ts.node_child_count(ctx.tree, n)
+    if count < 2 { fail LowerError { message: "malformed try statement", at: n_start } }
+    let try_block = jam_ts.node_child(ctx.tree, n, 0)
+    let catch_opt: Option<jam_ts.NodeId> = .None
+    let finally_opt: Option<jam_ts.NodeId> = .None
+    for i in 1..count {
+        let ch = jam_ts.node_child(ctx.tree, n, i)
+        if jam_ts.node_kind(ctx.tree, ch) == .CatchClause {
+            catch_opt = .Some(ch)
+        } else if jam_ts.node_kind(ctx.tree, ch) == .Block {
+            finally_opt = .Some(ch)
+        }
+    }
+    let has_catch = catch_opt.is_some()
+    let has_finally = finally_opt.is_some()
+
+    let after_bb = new_block(mut f, "try_end")
+    let fin_bb = if has_finally { new_block(mut f, "try_fin") } else { after_bb }
+    let catch_bb = if has_catch { new_block(mut f, "try_catch") } else { fin_bb }
+
+    let kind_slot: u64 = 0
+    let ret_slot_opt: Option<u64> = .None
+    let fin_err_name: u64 = 0
+    let fin_err_msg: u64 = 0
+    if has_finally {
+        kind_slot = add_local(mut f, fresh_temp_name(mut ctx, "fink"), .F64, .Stack)
+        let k0 = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k0, val: 0.0 })
+        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: kind_slot, src: k0, ty: .F64 })
+        fin_err_name = add_local(mut f, fresh_temp_name(mut ctx, "fien"), .Str, .RequestArena)
+        fin_err_msg = add_local(mut f, fresh_temp_name(mut ctx, "fiem"), .Str, .RequestArena)
+        if !ctx.inline_ret_stack.is_empty() {
+            ret_slot_opt = ctx.inline_ret_stack[ctx.inline_ret_stack.len() - 1].ret_slot
+        } else if !f.is_fetch_entry && f.ret_ty != .Void && f.ret_ty != .JamVal {
+            ret_slot_opt = .Some(add_local(mut f, fresh_temp_name(mut ctx, "finr"), f.ret_ty, alloc_tier_for(f.ret_ty)))
+        }
+        let bt = if !ctx.break_targets.is_empty() { ctx.break_targets[ctx.break_targets.len() - 1] } else { 0 }
+        let ct = if !ctx.continue_targets.is_empty() { ctx.continue_targets[ctx.continue_targets.len() - 1] } else { 0 }
+        ctx.finally_stack.push(FinallyFrame {
+            finally_bb: fin_bb,
+            kind_slot,
+            ret_slot: ret_slot_opt,
+            err_name_slot: fin_err_name,
+            err_msg_slot: fin_err_msg,
+            try_depth: ctx.try_stack.len(),
+            break_depth: ctx.break_targets.len(),
+            continue_depth: ctx.continue_targets.len(),
+            break_target: bt,
+            continue_target: ct,
+            has_break: !ctx.break_targets.is_empty(),
+            has_continue: !ctx.continue_targets.is_empty(),
+        })
+    }
+
+    let try_err_name = if has_catch { add_local(mut f, fresh_temp_name(mut ctx, "tren"), .Str, .RequestArena) } else { fin_err_name }
+    let try_err_msg = if has_catch { add_local(mut f, fresh_temp_name(mut ctx, "trem"), .Str, .RequestArena) } else { fin_err_msg }
+    if has_catch {
+        ctx.try_stack.push(TryFrame { catch_bb, err_name_slot: try_err_name, err_msg_slot: try_err_msg })
+    }
+    lower_stmt(mut ctx, mut m, mut f, try_block)?
+    if !is_terminated(f, ctx.cur_bb) {
+        f.blocks[ctx.cur_bb].term = IrTerm.Br { target: fin_bb }
+    }
+    if has_catch {
+        let _ = try { ctx.try_stack.pop()? } catch { std.NotFound { .. } => TryFrame { catch_bb: 0, err_name_slot: 0, err_msg_slot: 0 } }
+    }
+
+    if catch_opt is .Some(cnode) {
+        ctx.cur_bb = catch_bb
+        let bound_name = ""
+        let ccount = jam_ts.node_child_count(ctx.tree, cnode)
+        if ccount >= 2 {
+            let vdecl = jam_ts.node_child(ctx.tree, cnode, 0)
+            if jam_ts.node_kind(ctx.tree, vdecl) == .VariableDeclaration && jam_ts.node_has_children(ctx.tree, vdecl) {
+                let bnode = jam_ts.node_first_child(ctx.tree, vdecl)
+                if jam_ts.node_kind(ctx.tree, bnode) == .Identifier {
+                    bound_name = jam_ts.node_spelling(ctx.text, ctx.tree, bnode)
+                    if is_virtual_binding(ctx, bound_name) {
+                        fail LowerError { message: "redeclaration of '$bound_name' in catch unsupported in AOT mode", at: jam_ts.node_start(ctx.tree, cnode) }
+                    }
+                    ctx.catch_err_vars.insert(bound_name.clone(), (try_err_name, try_err_msg))
+                }
+            }
+        }
+        let cbody = jam_ts.node_last_child(ctx.tree, cnode)
+        lower_stmt(mut ctx, mut m, mut f, cbody)?
+        if !bound_name.is_empty() {
+            let _ = ctx.catch_err_vars.remove(bound_name)
+        }
+        if !is_terminated(f, ctx.cur_bb) {
+            f.blocks[ctx.cur_bb].term = IrTerm.Br { target: fin_bb }
+        }
+    }
+
+    if finally_opt is .Some(fnode) {
+        let ff_opt: Option<FinallyFrame> = try { .Some(ctx.finally_stack.pop()?) } catch { std.NotFound { .. } => .None }
+        ctx.cur_bb = fin_bb
+        lower_stmt(mut ctx, mut m, mut f, fnode)?
+        if !is_terminated(f, ctx.cur_bb) {
+            if ff_opt is .Some(ff) {
+                let kv = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: kv, slot: ff.kind_slot, ty: .F64 })
+                // kind == 1: return
+                let k1 = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k1, val: 1.0 })
+                let is_ret = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: is_ret, op: .Eq, lhs: kv, rhs: k1 })
+                let b_ret = new_block(mut f, "fin_ret")
+                let b_n1 = new_block(mut f, "fin_n1")
+                f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: is_ret, then_bb: b_ret, else_bb: b_n1 }
+                ctx.cur_bb = b_ret
+                if ff.ret_slot is .Some(rs) {
+                    let rty = f.locals[rs].ty
+                    let rv = new_val(mut f, rty)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: rv, slot: rs, ty: rty })
+                    emit_ret_completion(mut ctx, mut m, mut f, .Some(rv), n_start)?
+                } else {
+                    emit_ret_completion(mut ctx, mut m, mut f, .None, n_start)?
+                }
+                // kind == 2: break
+                ctx.cur_bb = b_n1
+                let k2 = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k2, val: 2.0 })
+                let is_brk = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: is_brk, op: .Eq, lhs: kv, rhs: k2 })
+                let b_brk = new_block(mut f, "fin_brk")
+                let b_n2 = new_block(mut f, "fin_n2")
+                f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: is_brk, then_bb: b_brk, else_bb: b_n2 }
+                ctx.cur_bb = b_brk
+                if !ctx.finally_stack.is_empty() && ctx.finally_stack[ctx.finally_stack.len() - 1].break_depth >= ff.break_depth {
+                    let off = ctx.finally_stack[ctx.finally_stack.len() - 1]
+                    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: off.kind_slot, src: k2, ty: .F64 })
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: off.finally_bb }
+                } else if ff.has_break {
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ff.break_target }
+                } else {
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: after_bb }
+                }
+                // kind == 3: continue
+                ctx.cur_bb = b_n2
+                let k3 = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k3, val: 3.0 })
+                let is_cnt = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: is_cnt, op: .Eq, lhs: kv, rhs: k3 })
+                let b_cnt = new_block(mut f, "fin_cnt")
+                let b_n3 = new_block(mut f, "fin_n3")
+                f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: is_cnt, then_bb: b_cnt, else_bb: b_n3 }
+                ctx.cur_bb = b_cnt
+                if !ctx.finally_stack.is_empty() && ctx.finally_stack[ctx.finally_stack.len() - 1].continue_depth >= ff.continue_depth {
+                    let off = ctx.finally_stack[ctx.finally_stack.len() - 1]
+                    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: off.kind_slot, src: k3, ty: .F64 })
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: off.finally_bb }
+                } else if ff.has_continue {
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: ff.continue_target }
+                } else {
+                    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: after_bb }
+                }
+                // kind == 4: rethrow
+                ctx.cur_bb = b_n3
+                let k4 = new_val(mut f, .F64)
+                emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: k4, val: 4.0 })
+                let is_thr = new_val(mut f, .I1)
+                emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: is_thr, op: .Eq, lhs: kv, rhs: k4 })
+                let b_thr = new_block(mut f, "fin_thr")
+                f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: is_thr, then_bb: b_thr, else_bb: after_bb }
+                ctx.cur_bb = b_thr
+                let ev_n = new_val(mut f, .Str)
+                emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ev_n, slot: ff.err_name_slot, ty: .Str })
+                let ev_m = new_val(mut f, .Str)
+                emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: ev_m, slot: ff.err_msg_slot, ty: .Str })
+                emit_throw_to_target(mut ctx, mut m, mut f, ev_n, ev_m)
+            } else {
+                f.blocks[ctx.cur_bb].term = IrTerm.Br { target: after_bb }
+            }
+        }
+    }
+    ctx.cur_bb = after_bb
+}
+
