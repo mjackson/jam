@@ -1,5 +1,9 @@
 function invert(b: boolean): boolean {
-  return !b;
+  let cur = b;
+  for (let i = 0; i < 3; i++) {
+    cur = !cur;
+  }
+  return cur;
 }
 export default {
   async fetch(req: Request): Promise<Response> {
