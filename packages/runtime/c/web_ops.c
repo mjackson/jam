@@ -5,21 +5,6 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Internal helpers provided by `qjs_adapter.c`. */
-int32_t jam_qjs_arm_timer(
-    JSContext *js_ctx,
-    JSValueConst fn_or_code,
-    int is_code_str,
-    int is_interval,
-    int is_abort_timeout,
-    uint32_t delay_ms,
-    int targc,
-    JSValueConst *targv,
-    uint32_t *out_id
-);
-void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid, int allow_abort_timeout);
-void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len);
-
 #define WEB_OPS_STACK_CAP 4096u
 #define WEB_OPS_MAX_BYTES (16u * 1024u * 1024u)
 #define WEB_OPS_COARSEN_NS 100000ull
@@ -28,7 +13,16 @@ static inline const uint8_t *ops_safe_cp(const uint8_t *p, size_t n) {
     return n > 0u ? p : (const uint8_t *)"";
 }
 
-static JSValue ops_extract_bytes(JSContext *ctx, JSValueConst val, uint8_t **out_ptr, size_t *out_len, JSValue *out_keep) {
+static void drain_pending_exc(JSContext *ctx) {
+    if (ctx && JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+}
+
+static JSValue ops_extract_bytes(
+    JSContext *ctx, JSValueConst val, int writable,
+    uint8_t **out_ptr, size_t *out_len, JSValue *out_keep
+) {
     *out_ptr = NULL;
     *out_len = 0u;
     *out_keep = JS_UNDEFINED;
@@ -36,6 +30,10 @@ static JSValue ops_extract_bytes(JSContext *ctx, JSValueConst val, uint8_t **out
         size_t boff = 0u, blen = 0u, bpe = 0u;
         JSValue backing = JS_GetTypedArrayBuffer(ctx, val, &boff, &blen, &bpe);
         if (JS_IsException(backing)) return JS_EXCEPTION;
+        if (writable && JS_IsImmutableArrayBuffer(backing)) {
+            JS_FreeValue(ctx, backing);
+            return JS_ThrowTypeError(ctx, "immutable ArrayBuffer");
+        }
         size_t tlen = 0u;
         uint8_t *tptr = JS_GetArrayBuffer(ctx, &tlen, backing);
         if (!tptr || boff > tlen || blen > tlen - boff) {
@@ -48,6 +46,9 @@ static JSValue ops_extract_bytes(JSContext *ctx, JSValueConst val, uint8_t **out
         return JS_UNDEFINED;
     }
     if (JS_IsArrayBuffer(val)) {
+        if (writable && JS_IsImmutableArrayBuffer(val)) {
+            return JS_ThrowTypeError(ctx, "immutable ArrayBuffer");
+        }
         size_t raw_len = 0u;
         uint8_t *raw_ptr = JS_GetArrayBuffer(ctx, &raw_len, val);
         if (!raw_ptr) return JS_ThrowTypeError(ctx, "detached ArrayBuffer");
@@ -87,13 +88,21 @@ static JSValue op_random_uuid(JSContext *ctx, JSValueConst this_val, int argc, J
     return JS_NewStringLen(ctx, (const char *)out, 36u);
 }
 
+static int is_integer_typed_array(JSValueConst val) {
+    int kind = (int)JS_GetTypedArrayType(val);
+    return kind >= (int)JS_TYPED_ARRAY_UINT8C && kind <= (int)JS_TYPED_ARRAY_BIG_UINT64;
+}
+
 static JSValue op_fill_random(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1) return JS_ThrowTypeError(ctx, "fillRandom requires buffer");
+    if (!is_integer_typed_array(argv[0])) {
+        return JS_NewInt32(ctx, -3);
+    }
     uint8_t *ptr = NULL;
     size_t len = 0u;
     JSValue keep = JS_UNDEFINED;
-    JSValue err = ops_extract_bytes(ctx, argv[0], &ptr, &len, &keep);
+    JSValue err = ops_extract_bytes(ctx, argv[0], 1, &ptr, &len, &keep);
     if (JS_IsException(err)) return JS_EXCEPTION;
     if (len > 65536u) {
         JS_FreeValue(ctx, keep);
@@ -125,7 +134,7 @@ static JSValue op_set_timer(JSContext *ctx, JSValueConst this_val, int argc, JSV
     }
     uint32_t tid = 0u;
     int32_t rc = jam_qjs_arm_timer(
-        ctx, fn_or_code, is_code, is_interval, 0, delay_ms,
+        ctx, fn_or_code, is_code, is_interval, delay_ms,
         argc > 3 ? argc - 3 : 0, argc > 3 ? &argv[3] : NULL, &tid
     );
     JS_FreeValue(ctx, fn_or_code);
@@ -138,7 +147,7 @@ static JSValue op_clear_timer(JSContext *ctx, JSValueConst this_val, int argc, J
     if (argc < 1) return JS_UNDEFINED;
     uint32_t tid = 0u;
     if (JS_ToUint32(ctx, &tid, argv[0]) < 0) return JS_EXCEPTION;
-    if (tid > 0u) jam_qjs_clear_timer(ctx, tid, 0);
+    if (tid > 0u) jam_qjs_clear_timer(ctx, tid);
     return JS_UNDEFINED;
 }
 
@@ -207,7 +216,12 @@ static JSValue op_url_parse(JSContext *ctx, JSValueConst this_val, int argc, JSV
         base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len,
         buf, cap, &olen, 1u
     );
-    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        if (base_cs) JS_FreeCString(ctx, base_cs);
+        JS_FreeCString(ctx, in_cs);
+        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
+    }
+    if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
         if (!buf) {
             if (base_cs) JS_FreeCString(ctx, base_cs);
@@ -263,7 +277,11 @@ static JSValue op_urlsp_parse(JSContext *ctx, JSValueConst this_val, int argc, J
     size_t cap = sizeof(stack);
     uint64_t olen = 0u;
     int32_t rc = jam_web_urlsp_parse((const uint8_t *)in_cs, in_len, buf, cap, &olen, 1u);
-    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        JS_FreeCString(ctx, in_cs);
+        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
+    }
+    if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
         if (!buf) {
             JS_FreeCString(ctx, in_cs);
@@ -286,14 +304,18 @@ static JSValue call_utf16_op(JSContext *ctx, JSValueConst arg, Utf16TransformFn 
     uint8_t *ptr = NULL;
     size_t len = 0u;
     JSValue keep = JS_UNDEFINED;
-    JSValue err = ops_extract_bytes(ctx, arg, &ptr, &len, &keep);
+    JSValue err = ops_extract_bytes(ctx, arg, 0, &ptr, &len, &keep);
     if (JS_IsException(err)) return JS_EXCEPTION;
     uint8_t stack[WEB_OPS_STACK_CAP];
     uint8_t *buf = stack;
     size_t cap = sizeof(stack);
     uint64_t olen = 0u;
     int32_t rc = fn(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
-    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        JS_FreeValue(ctx, keep);
+        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
+    }
+    if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
         if (!buf) {
             JS_FreeValue(ctx, keep);
@@ -346,8 +368,12 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
     JSValue ops = JS_NewObjectProto(ctx, JS_NULL);
-    if (JS_IsException(ops)) return -1;
+    if (JS_IsException(ops)) {
+        drain_pending_exc(ctx);
+        return -1;
+    }
     if (JS_SetPropertyFunctionList(ctx, ops, kOpsFuncs, (int)(sizeof(kOpsFuncs) / sizeof(kOpsFuncs[0]))) < 0) {
+        drain_pending_exc(ctx);
         JS_FreeValue(ctx, ops);
         return -1;
     }
@@ -362,6 +388,7 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
         if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
             bc = (uint8_t *)js_malloc(ctx, (size_t)olen);
             if (!bc) {
+                drain_pending_exc(ctx);
                 JS_FreeValue(ctx, ops);
                 return -1;
             }
@@ -370,17 +397,20 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
         }
         if (rc != 0 || olen == 0u || olen > cap) {
             if (bc != stack) js_free(ctx, bc);
+            drain_pending_exc(ctx);
             JS_FreeValue(ctx, ops);
             return -1;
         }
         JSValue obj = JS_ReadObject(ctx, bc, (size_t)olen, JS_READ_OBJ_BYTECODE);
         if (bc != stack) js_free(ctx, bc);
         if (JS_IsException(obj)) {
+            drain_pending_exc(ctx);
             JS_FreeValue(ctx, ops);
             return -1;
         }
         JSValue factory = JS_EvalFunction(ctx, obj);
         if (JS_IsException(factory) || !JS_IsFunction(ctx, factory)) {
+            drain_pending_exc(ctx);
             JS_FreeValue(ctx, factory);
             JS_FreeValue(ctx, ops);
             return -1;
@@ -389,6 +419,7 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
         JSValue res = JS_Call(ctx, factory, JS_UNDEFINED, 1, &arg);
         JS_FreeValue(ctx, factory);
         if (JS_IsException(res)) {
+            drain_pending_exc(ctx);
             JS_FreeValue(ctx, ops);
             return -1;
         }

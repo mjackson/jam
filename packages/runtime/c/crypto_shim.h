@@ -211,7 +211,7 @@ int32_t jam_crypto_x25519_derive(
     const uint8_t pub[32],
     uint8_t out_secret[32]);
 
-/* Secret buffer wipe wrapper for web_crypto_qjs.c. */
+/* Secret buffer wipe wrapper for WebCrypto key material cleanup. */
 void jam_crypto_cleanse(void *ptr, size_t len);
 
 /* Fast OpenSSL 3 PBKDF2-HMAC (for high-iteration WPT/production workloads). */

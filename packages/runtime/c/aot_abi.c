@@ -811,7 +811,12 @@ static int32_t host_url_parse_path_and_query(
     }
     if (slen > 0u) {
         uint8_t *sc = abi_copy_to_arena(ctx->arena, ssrc, (size_t)slen);
-        if (!sc) { if (buf != stack_buf) free(buf); return -1; }
+        if (!sc) {
+            *out_path_ptr = (const uint8_t *)"";
+            *out_path_len = 0;
+            if (buf != stack_buf) free(buf);
+            return -1;
+        }
         *out_search_ptr = sc;
         *out_search_len = (uint64_t)slen;
     }
@@ -854,7 +859,12 @@ static int32_t host_urlsp_get(
     if (rc == 1 && needed <= cap) {
         if (needed > 0u) {
             uint8_t *vc = abi_copy_to_arena(ctx->arena, buf, (size_t)needed);
-            if (vc) { *out_ptr = vc; *out_len = needed; }
+            if (!vc) {
+                if (buf != stack_buf) free(buf);
+                return 0;
+            }
+            *out_ptr = vc;
+            *out_len = needed;
         }
         if (buf != stack_buf) free(buf);
         return 1;
@@ -1019,7 +1029,26 @@ static void host_str_transform(
     if (!out_ptr || !out_len) return;
     *out_ptr = (const uint8_t *)"";
     *out_len = 0;
-    if (!arena || !in_ptr || in_len == 0u || in_len > 8u * 1024u * 1024u) return;
+    if (!in_ptr || in_len == 0u || in_len > (uint64_t)SIZE_MAX) return;
+    if (op == 0u) {
+        /* Zero-copy ASCII trim matching prior host semantics (no arena allocation needed). */
+        uint64_t s = 0u;
+        uint64_t e = in_len;
+        while (s < e && (in_ptr[s] == ' ' || in_ptr[s] == '\t' || in_ptr[s] == '\n' ||
+                         in_ptr[s] == '\r' || in_ptr[s] == '\v' || in_ptr[s] == '\f')) {
+            s++;
+        }
+        while (e > s && (in_ptr[e - 1u] == ' ' || in_ptr[e - 1u] == '\t' || in_ptr[e - 1u] == '\n' ||
+                         in_ptr[e - 1u] == '\r' || in_ptr[e - 1u] == '\v' || in_ptr[e - 1u] == '\f')) {
+            e--;
+        }
+        if (e > s) {
+            *out_ptr = in_ptr + (size_t)s;
+            *out_len = e - s;
+        }
+        return;
+    }
+    if (!arena || in_len > 16u * 1024u * 1024u) return;
     uint8_t stack_buf[1024];
     uint8_t *buf = stack_buf;
     size_t cap = sizeof(stack_buf);

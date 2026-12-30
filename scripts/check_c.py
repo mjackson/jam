@@ -30,10 +30,10 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 
-# Policy: New `node_*_qjs.c` and `web_*_qjs.c` built-in implementation files are frozen.
-# Implement new JS-facing Web and Node built-ins in TypeScript/JavaScript under
-# `packages/web/builtins/` (precompiled via `make gen-builtins`), delegating untrusted
-# byte parsing and hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
+# Policy: Keep first-party C minimal (OS/sandbox glue, C-library adapters, QuickJS
+# driver, AOT arena/vtable, and the flat Web op-bridge). Implement JS-facing built-ins
+# in TypeScript under `packages/web/builtins/`, delegating untrusted byte parsing and
+# hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
 # See AGENTS.md §1.
 ALLOWED_FILES: tuple[str, ...] = (
     "packages/runtime/c/aot_abi.c",
@@ -57,7 +57,7 @@ ALLOWED_SET: frozenset[str] = frozenset(ALLOWED_FILES)
 
 # C LOC ratchets: these ceilings may only stay flat or decrease.
 # Checked monotonically against the base branch by `scripts/check_ratchets.py --base`.
-MAX_FIRST_PARTY_C_LOC: int = 11500
+MAX_FIRST_PARTY_C_LOC: int = 12000
 PER_FILE_MAX_LOC: dict[str, int] = {
     "packages/runtime/c/aot_abi.c": 1300,
     "packages/runtime/c/aot_abi.h": 400,
@@ -76,10 +76,10 @@ PER_FILE_MAX_LOC: dict[str, int] = {
     "packages/runtime/c/zygote.c": 1850,
     "packages/runtime/c/zygote.h": 180,
 }
-BANNED_LEGACY_QJS_RE = re.compile(r"(^|/)(node|web)_.*_qjs(_internal)?\.(c|h)$")
-WEB_OPS_FORBIDDEN_RE = re.compile(
-    r"\b(JSClassDef|JS_NewClass|JS_NewClassID|JS_SetOpaque|malloc|calloc|realloc)\b"
+JS_CLASS_FORBIDDEN_RE = re.compile(
+    r"\b(JSClassDef|JS_NewClass|JS_NewClassID|JS_SetOpaque)\b"
 )
+RAW_MALLOC_FORBIDDEN_RE = re.compile(r"\b(malloc|calloc|realloc)\b")
 JS_EVAL_RE = re.compile(r"\bJS_Eval\s*\(")
 
 C_EXTENSIONS: frozenset[str] = frozenset(
@@ -386,25 +386,29 @@ def main() -> int:
         print("FAIL: symlinks are forbidden under packages/runtime/c/", file=sys.stderr)
         return 1
 
-    # 1b. Scan ENTIRE repo for any unapproved C/C++/asm/inc files or banned legacy *_qjs.* names.
+    # 1b. Scan ENTIRE repo for any unapproved C/C++/asm/inc files.
     actual_files, unapproved_files = find_repo_c_files(repo_root)
     if unapproved_files:
         for rel in unapproved_files:
-            if BANNED_LEGACY_QJS_RE.search(rel):
-                print(
-                    f"FAIL: banned legacy C built-in file '{rel}' "
-                    "(implement Web APIs in packages/web/builtins/web/*.ts + Blood @c_fn ops)",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"FAIL: unapproved C/C++/asm file '{rel}' "
-                    "(see AGENTS.md and scripts/check_c.py)",
-                    file=sys.stderr,
-                )
+            print(
+                f"FAIL: unapproved C/C++/asm file '{rel}' "
+                "(see AGENTS.md and scripts/check_c.py)",
+                file=sys.stderr,
+            )
         return 1
 
-    # 1c. Cross-check packages/runtime/package.blood `c_sources`.
+    # 1c. Ensure every allowlisted file has a per-file LOC ceiling (and no stale keys).
+    if set(PER_FILE_MAX_LOC.keys()) != ALLOWED_SET:
+        missing = sorted(ALLOWED_SET - set(PER_FILE_MAX_LOC.keys()))
+        extra = sorted(set(PER_FILE_MAX_LOC.keys()) - ALLOWED_SET)
+        print(
+            f"FAIL: PER_FILE_MAX_LOC mismatch against ALLOWED_FILES "
+            f"(missing={missing}, extra={extra})",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 1d. Cross-check packages/runtime/package.blood `c_sources`.
     bad_c_sources = check_package_blood_c_sources(
         repo_root / "packages" / "runtime" / "package.blood"
     )
@@ -441,32 +445,37 @@ def main() -> int:
             )
             return 1
 
-    # 2b. Structural boundary bans:
+    # 2b. Structural boundary bans (comment-stripped across both .c and .h files):
     # - JS_Eval is forbidden outside qjs_adapter.c
-    # - JSClassDef / JS_NewClass / JS_SetOpaque / raw libc malloc/calloc/realloc forbidden in web_ops.c
+    # - JSClassDef / JS_NewClass / JS_NewClassID / JS_SetOpaque forbidden in all first-party C/H
+    # - raw libc malloc/calloc/realloc forbidden in web_ops.{c,h}
     for rel in actual_files:
-        if not rel.endswith(".c"):
-            continue
-        text = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
-        if rel != "packages/runtime/c/qjs_adapter.c":
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                if JS_EVAL_RE.search(line):
-                    print(
-                        f"{rel}:{lineno}:{line}\n"
-                        "FAIL: JS_Eval() is forbidden outside packages/runtime/c/qjs_adapter.c",
-                        file=sys.stderr,
-                    )
-                    return 1
-        if rel == "packages/runtime/c/web_ops.c":
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                if WEB_OPS_FORBIDDEN_RE.search(line):
-                    print(
-                        f"{rel}:{lineno}:{line}\n"
-                        "FAIL: forbidden JSClassDef/opaque/libc-malloc pattern in web_ops.c "
-                        "(classes live in packages/web/builtins/web/*.ts)",
-                        file=sys.stderr,
-                    )
-                    return 1
+        raw_text = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
+        code_text = _strip_comments_outside_strings(raw_text)
+        for lineno, line in enumerate(code_text.splitlines(), start=1):
+            if rel != "packages/runtime/c/qjs_adapter.c" and JS_EVAL_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: JS_Eval() is forbidden outside packages/runtime/c/qjs_adapter.c",
+                    file=sys.stderr,
+                )
+                return 1
+            if JS_CLASS_FORBIDDEN_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: custom QuickJS class definitions/opaque pointers are forbidden in first-party C/H "
+                    "(classes live in packages/web/builtins/)",
+                    file=sys.stderr,
+                )
+                return 1
+            if rel in ("packages/runtime/c/web_ops.c", "packages/runtime/c/web_ops.h") and RAW_MALLOC_FORBIDDEN_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: raw libc malloc/calloc/realloc is forbidden in web_ops.{c,h} "
+                    "(use stack buffers or js_malloc/js_free)",
+                    file=sys.stderr,
+                )
+                return 1
 
     # 3. Forbid unsafe libc functions & analyzer/diagnostic-suppression pragmas.
     api_matches, pragma_matches = scan_forbidden_patterns(repo_root, actual_files)

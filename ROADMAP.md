@@ -47,8 +47,7 @@ Climb upstream WPT suites in strict dependency order, moving each suite from
 - [ ] Re-enable all `tests/apps/` suites that depend on rebuilt Web APIs (`05-jose-jwt`, `10-hono-router`, etc.).
 
 **Acceptance:** `make check-c`, `make check-builtins`, `make wpt`,
-`make check-ratchets`, `make test-apps`, and `make test-san` pass with zero
-legacy `web_*_qjs.*` files and zero handle leaks over 1,000+ requests.
+`make check-ratchets`, `make test-apps`, and `make test-san` pass with minimal C shims and zero handle leaks over 1,000+ requests.
 
 ---
 

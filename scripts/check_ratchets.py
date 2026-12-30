@@ -6,12 +6,16 @@ Enforces two invariants:
      - `tools/wpt/ratchet.json` floors against `.cache/jam-wpt --json`
      - `tools/aot_conformance/ratchet.json` floors against `.cache/jam-aot-conformance --json`
   2. Monotonicity vs `--base <git-ref>` (used in CI on PRs):
+     - Hard-fails if `<git-ref>` cannot be resolved locally (prevents shallow-clone no-ops).
      - `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC` and every `PER_FILE_MAX_LOC`
-       ceiling may only stay flat or decrease.
+       ceiling may only stay flat or decrease; allowed files may not drop their cap.
      - `tools/wpt/ratchet.json` pass floors may only stay flat or increase, and
-       `max_xfail_files` ceilings may only stay flat or decrease.
+       `max_xfail_files` ceilings may only stay flat or decrease; once present in base,
+       `tools/wpt/manifest.json` may not downgrade existing entries or add expected failures.
      - `tools/aot_conformance/ratchet.json` `min_*` floors may only stay flat or
-       increase, and `max_*` ceilings may only stay flat or decrease.
+       increase, and `max_*` ceilings may only stay flat or decrease; once present in base,
+       `tools/aot_conformance/manifest.json` may not remove or downgrade existing
+       `cases` or `tracked_targets`.
 """
 
 from __future__ import annotations
@@ -24,74 +28,136 @@ import subprocess
 import sys
 from typing import Any
 
+WPT_STATUS_RANK = {"skip": 0, "xfail": 1, "pass": 2}
+AOT_TIER_RANK = {"hybrid": 0, "hybrid_thunk": 1, "aot": 2}
+
 
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _git_show(ref: str, rel_path: str) -> str | None:
+def _verify_base_commit(base_ref: str) -> str:
     proc = subprocess.run(
-        ["git", "show", f"{ref}:{rel_path}"],
+        ["git", "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(
+            f"base ref '{base_ref}' could not be resolved locally (ensure fetch-depth: 0 in CI)"
+        )
+    return proc.stdout.strip()
+
+
+def _git_path_exists(commit_sha: str, rel_path: str) -> bool:
+    proc = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", commit_sha, "--", rel_path],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
-        return None
+        raise RuntimeError(f"git ls-tree failed for {commit_sha}:{rel_path}: {proc.stderr.strip()}")
+    return rel_path in {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _git_show_required(commit_sha: str, rel_path: str) -> str:
+    proc = subprocess.run(
+        ["git", "show", f"{commit_sha}:{rel_path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git show failed for {commit_sha}:{rel_path}: {proc.stderr.strip()}")
     return proc.stdout
 
 
-def _extract_check_c_ceilings(src: str) -> tuple[int | None, dict[str, int]]:
+def _extract_check_c_config(src: str) -> tuple[int | None, dict[str, int], set[str]]:
     tree = ast.parse(src)
     total_cap: int | None = None
     per_file: dict[str, int] = {}
+    allowed: set[str] = set()
     for node in tree.body:
+        name: str | None = None
+        val: ast.AST | None = None
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             name = node.target.id
-            if name == "MAX_FIRST_PARTY_C_LOC" and node.value is not None:
-                total_cap = int(ast.literal_eval(node.value))
-            elif name == "PER_FILE_MAX_LOC" and node.value is not None:
-                per_file = {
-                    str(k): int(v) for k, v in ast.literal_eval(node.value).items()
-                }
+            val = node.value
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             name = node.targets[0].id
-            if name == "MAX_FIRST_PARTY_C_LOC":
-                total_cap = int(ast.literal_eval(node.value))
-            elif name == "PER_FILE_MAX_LOC":
-                per_file = {
-                    str(k): int(v) for k, v in ast.literal_eval(node.value).items()
-                }
-    return total_cap, per_file
+            val = node.value
+        if name is None or val is None:
+            continue
+        if name == "MAX_FIRST_PARTY_C_LOC":
+            total_cap = int(ast.literal_eval(val))
+        elif name == "PER_FILE_MAX_LOC":
+            per_file = {str(k): int(v) for k, v in ast.literal_eval(val).items()}
+        elif name == "ALLOWED_FILES":
+            allowed = {str(x) for x in ast.literal_eval(val)}
+    return total_cap, per_file, allowed
+
+
+def _wpt_entry_map(manifest: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for suite in manifest.get("suites", []):
+        for entry in suite.get("entries", []):
+            key = (str(entry.get("path", "")), str(entry.get("variant", "")))
+            out[key] = entry
+    return out
 
 
 def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
     errors: list[str] = []
+    try:
+        base_sha = _verify_base_commit(base_ref)
+    except RuntimeError as exc:
+        return [str(exc)]
 
-    # 1. C LOC ceilings in scripts/check_c.py
-    base_c_src = _git_show(base_ref, "scripts/check_c.py")
-    if base_c_src is not None:
-        base_total, base_per_file = _extract_check_c_ceilings(base_c_src)
-        cur_src = (repo_root / "scripts" / "check_c.py").read_text(encoding="utf-8")
-        cur_total, cur_per_file = _extract_check_c_ceilings(cur_src)
-        if base_total is not None and cur_total is not None and cur_total > base_total:
+    # 1. C LOC ceilings in scripts/check_c.py (must always exist in base_ref).
+    if not _git_path_exists(base_sha, "scripts/check_c.py"):
+        errors.append(f"scripts/check_c.py missing from base commit '{base_sha}'")
+    else:
+        base_total, base_per_file, _ = _extract_check_c_config(
+            _git_show_required(base_sha, "scripts/check_c.py")
+        )
+        cur_total, cur_per_file, cur_allowed = _extract_check_c_config(
+            (repo_root / "scripts" / "check_c.py").read_text(encoding="utf-8")
+        )
+        if cur_total is None:
+            errors.append("scripts/check_c.py missing top-level MAX_FIRST_PARTY_C_LOC")
+        elif base_total is not None and cur_total > base_total:
             errors.append(
                 f"check_c.py MAX_FIRST_PARTY_C_LOC increased: {base_total} -> {cur_total}"
             )
-        for rel, bcap in base_per_file.items():
-            if rel in cur_per_file and cur_per_file[rel] > bcap:
-                errors.append(
-                    f"check_c.py PER_FILE_MAX_LOC['{rel}'] increased: {bcap} -> {cur_per_file[rel]}"
-                )
+        if not cur_per_file:
+            errors.append("scripts/check_c.py missing top-level PER_FILE_MAX_LOC")
+        else:
+            for rel in sorted(cur_allowed):
+                if rel not in cur_per_file:
+                    errors.append(
+                        f"check_c.py PER_FILE_MAX_LOC missing ceiling for allowed file '{rel}'"
+                    )
+            for rel, bcap in base_per_file.items():
+                if rel in cur_per_file and cur_per_file[rel] > bcap:
+                    errors.append(
+                        f"check_c.py PER_FILE_MAX_LOC['{rel}'] increased: {bcap} -> {cur_per_file[rel]}"
+                    )
+                elif rel not in cur_per_file and rel in cur_allowed:
+                    errors.append(
+                        f"check_c.py PER_FILE_MAX_LOC dropped ceiling for '{rel}'"
+                    )
 
-    # 2. WPT ratchet floors
-    base_wpt_raw = _git_show(base_ref, "tools/wpt/ratchet.json")
-    if base_wpt_raw is not None:
-        base_wpt = json.loads(base_wpt_raw)
+    # 2. WPT ratchet floors + manifest entry monotonicity
+    if _git_path_exists(base_sha, "tools/wpt/ratchet.json"):
+        base_wpt = json.loads(_git_show_required(base_sha, "tools/wpt/ratchet.json"))
         cur_wpt = _load_json(repo_root / "tools" / "wpt" / "ratchet.json")
         for key in ("min_total_pass_files", "min_total_pass_subtests"):
             if cur_wpt[key] < base_wpt[key]:
-                errors.append(f"tools/wpt/ratchet.json {key} lowered: {base_wpt[key]} -> {cur_wpt[key]}")
+                errors.append(
+                    f"tools/wpt/ratchet.json {key} lowered: {base_wpt[key]} -> {cur_wpt[key]}"
+                )
         for sname, bsuite in base_wpt.get("suites", {}).items():
             csuite = cur_wpt.get("suites", {}).get(sname)
             if csuite is None:
@@ -108,10 +174,34 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
                     f"{bsuite['max_xfail_files']} -> {csuite['max_xfail_files']}"
                 )
 
-    # 3. AOT ratchet floors
-    base_aot_raw = _git_show(base_ref, "tools/aot_conformance/ratchet.json")
-    if base_aot_raw is not None:
-        base_aot = json.loads(base_aot_raw)
+        if _git_path_exists(base_sha, "tools/wpt/manifest.json"):
+            base_map = _wpt_entry_map(
+                json.loads(_git_show_required(base_sha, "tools/wpt/manifest.json"))
+            )
+            cur_map = _wpt_entry_map(_load_json(repo_root / "tools" / "wpt" / "manifest.json"))
+            for key, bentry in base_map.items():
+                label = f"{key[0]}{key[1]}"
+                centry = cur_map.get(key)
+                if centry is None:
+                    errors.append(f"tools/wpt/manifest.json removed tracked entry '{label}'")
+                    continue
+                bst = str(bentry.get("status", "skip"))
+                cst = str(centry.get("status", "skip"))
+                if WPT_STATUS_RANK.get(cst, -1) < WPT_STATUS_RANK.get(bst, 0):
+                    errors.append(
+                        f"tools/wpt/manifest.json downgraded '{label}': {bst} -> {cst}"
+                    )
+                base_xf = set(bentry.get("expected_failures", []))
+                cur_xf = set(centry.get("expected_failures", []))
+                added_xf = sorted(cur_xf - base_xf)
+                if added_xf:
+                    errors.append(
+                        f"tools/wpt/manifest.json added expected_failures for '{label}': {added_xf}"
+                    )
+
+    # 3. AOT ratchet floors + manifest case/target monotonicity
+    if _git_path_exists(base_sha, "tools/aot_conformance/ratchet.json"):
+        base_aot = json.loads(_git_show_required(base_sha, "tools/aot_conformance/ratchet.json"))
         cur_aot = _load_json(repo_root / "tools" / "aot_conformance" / "ratchet.json")
         for key in ("min_total_cases", "min_aot_cases"):
             if cur_aot[key] < base_aot[key]:
@@ -123,6 +213,23 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
                 errors.append(
                     f"tools/aot_conformance/ratchet.json {key} increased: {base_aot[key]} -> {cur_aot[key]}"
                 )
+
+        if _git_path_exists(base_sha, "tools/aot_conformance/manifest.json"):
+            base_m = json.loads(_git_show_required(base_sha, "tools/aot_conformance/manifest.json"))
+            cur_m = _load_json(repo_root / "tools" / "aot_conformance" / "manifest.json")
+            for section in ("cases", "tracked_targets"):
+                b_items = {str(x["path"]): str(x["tier"]) for x in base_m.get(section, [])}
+                c_items = {str(x["path"]): str(x["tier"]) for x in cur_m.get(section, [])}
+                for path, btier in b_items.items():
+                    if path not in c_items:
+                        errors.append(
+                            f"tools/aot_conformance/manifest.json removed {section} entry '{path}'"
+                        )
+                    elif AOT_TIER_RANK.get(c_items[path], -1) < AOT_TIER_RANK.get(btier, 0):
+                        errors.append(
+                            f"tools/aot_conformance/manifest.json downgraded {section} '{path}': "
+                            f"{btier} -> {c_items[path]}"
+                        )
 
     return errors
 
@@ -200,12 +307,21 @@ def check_aot_ratchet(repo_root: Path) -> list[str]:
         )
     passed = int(report.get("passed", 0))
     failed = int(report.get("failed", 0))
+    target_failed = int(report.get("target_failed", 0))
+    drift_error = str(report.get("drift_error", ""))
+    budget_error = str(report.get("budget_error", ""))
     aot = int(report.get("aot", 0))
     thunk = int(report.get("hybrid_thunk", 0))
     hybrid = int(report.get("hybrid", 0))
 
     if failed != 0:
         errors.append(f"AOT differential conformance has {failed} failing case(s)")
+    if target_failed != 0:
+        errors.append(f"AOT tracked targets have {target_failed} failure(s)")
+    if drift_error:
+        errors.append(f"AOT manifest drift error: {drift_error}")
+    if budget_error:
+        errors.append(f"AOT budget error: {budget_error}")
     if passed < int(ratchet["min_total_cases"]):
         errors.append(
             f"AOT passed cases ({passed}) < min_total_cases ({ratchet['min_total_cases']})"

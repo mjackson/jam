@@ -13,15 +13,24 @@ extern "C" {
  * wired to a private non-global `ops` object backed by pure-Blood `@c_fn` entrypoints. */
 int jam_qjs_install_web_globals(JSContext *ctx);
 
+/* Internal helpers implemented in `qjs_adapter.c` and called by `web_ops.c`. */
+int32_t jam_qjs_arm_timer(
+    JSContext *js_ctx,
+    JSValueConst fn_or_code,
+    int is_code_str,
+    int is_interval,
+    uint32_t delay_ms,
+    int targc,
+    JSValueConst *targv,
+    uint32_t *out_id
+);
+void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid);
+void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len);
+
 /* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
 uint32_t jam_web_global_count(void);
 int32_t jam_web_global_bytecode(
     uint32_t idx,
-    uint8_t *out, size_t out_cap,
-    uint64_t *out_len, size_t out_len_cap);
-int32_t jam_web_builtin_has(const uint8_t *name, size_t name_len);
-int32_t jam_web_builtin_bytecode(
-    const uint8_t *name, size_t name_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
 
