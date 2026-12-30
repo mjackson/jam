@@ -1,1 +1,1 @@
-Improved Linux throughput for concurrent small HTTP replies by letting the host writer send responses completed over shared memory. Each worker continues to handle one request at a time.
+Improved Linux throughput for concurrent small HTTP replies by letting the host writer send responses completed over shared memory. Jam now keeps isolated replies on the host thread and gives socket writes priority when synchronous and asynchronous requests mix. Each worker continues to handle one request at a time.
