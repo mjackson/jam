@@ -1411,6 +1411,50 @@ int32_t jam_qjs_bridge_guard_f64(JamRequestCtx *req, uint64_t jam_val, double *o
     return 0;
 }
 
+int32_t jam_qjs_bridge_guard_str(JamRequestCtx *req, uint64_t jam_val, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (!req || !req->qjs_ctx || !req->arena || !out_ptr || !out_len) {
+        return 0;
+    }
+    JSValue v = lookup_jsval(req->qjs_ctx, jam_val);
+    if (!JS_IsString(v)) {
+        return 0;
+    }
+    JSContext *js_ctx = req->qjs_ctx->ctx;
+    size_t len = 0;
+    const char *s = JS_ToCStringLen(js_ctx, &len, v);
+    if (!s) {
+        return 0;
+    }
+    if (len == 0) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        JS_FreeCString(js_ctx, s);
+        return 1;
+    }
+    uint8_t *copy = (uint8_t *)jam_arena_alloc(req->arena, len, 1);
+    if (!copy) {
+        JS_FreeCString(js_ctx, s);
+        return 0;
+    }
+    memcpy(copy, s, len);
+    *out_ptr = copy;
+    *out_len = (uint64_t)len;
+    JS_FreeCString(js_ctx, s);
+    return 1;
+}
+
+int32_t jam_qjs_bridge_guard_bool(JamRequestCtx *req, uint64_t jam_val, int32_t *out_bool) {
+    if (!req || !req->qjs_ctx || !out_bool) {
+        return 0;
+    }
+    JSValue v = lookup_jsval(req->qjs_ctx, jam_val);
+    if (!JS_IsBool(v)) {
+        return 0;
+    }
+    *out_bool = JS_ToBool(req->qjs_ctx->ctx, v) ? 1 : 0;
+    return 1;
+}
+
 uint64_t jam_qjs_bridge_eval_val(JamRequestCtx *req, const uint8_t *code, uint64_t code_len) {
     if (!req || !req->qjs_ctx || !code || code_len > 64u * 1024u * 1024u) {
         return 0;
@@ -1501,6 +1545,13 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
         return 0;
     }
     return track_jsval(req->qjs_ctx, v);
+}
+
+uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val) {
+    if (!req || !req->qjs_ctx) {
+        return 0;
+    }
+    return track_jsval(req->qjs_ctx, JS_NewBool(req->qjs_ctx->ctx, val ? 1 : 0));
 }
 
 static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req);

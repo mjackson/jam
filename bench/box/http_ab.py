@@ -35,7 +35,15 @@ from lib.common import free_port, http_request, run_checked, sha256_bytes, sha25
 
 T = TypeVar("T")
 
-WORKLOADS: tuple[str, ...] = ("hello", "compute")
+WORKLOADS: tuple[str, ...] = (
+    "hello",
+    "compute",
+    "webapi",
+    "router_json",
+    "scoring",
+    "hybrid_mix",
+    "hybrid_str",
+)
 _VALID_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _POS_INT_RE = re.compile(r"[1-9][0-9]*")
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -235,6 +243,52 @@ def _expect_health(text: str) -> str:
     return text
 
 
+def _expect_webapi(text: str) -> str:
+    parsed = json.loads(text)
+    if parsed != {"greeting": "Hello, jam!", "encoded": "amFt"}:
+        raise AssertionError(f"unexpected /api/greet body: {text!r}")
+    return text
+
+
+def _expect_router_json(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {
+        "version": "v1",
+        "role": "admin",
+        "tier": "privileged",
+        "count": 3,
+        "segs": ["v1", "users", "42"],
+        "total": 9,
+    }
+    if parsed != expected:
+        raise AssertionError(f"unexpected /v1/users/42 body: {text!r}")
+    return text
+
+
+def _expect_scoring(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {"user": "jam", "n": 500, "score": 16683, "tier": "gold"}
+    if parsed != expected:
+        raise AssertionError(f"unexpected /score body: {text!r}")
+    return text
+
+
+def _expect_hybrid_mix(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {"mult": 3, "n": 500, "score": 16683, "total": 50049}
+    if parsed != expected:
+        raise AssertionError(f"unexpected /mix body: {text!r}")
+    return text
+
+
+def _expect_hybrid_str(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {"enabled": True, "prefix": "jam", "tag": "edge", "allowed": True}
+    if parsed != expected:
+        raise AssertionError(f"unexpected /norm body: {text!r}")
+    return text
+
+
 def routes_for_workload(name: str, artifact: str) -> list[dict[str, Any]]:
     if name == "hello":
         return [_workload_route("hello", "/hello", artifact, _expect_hello)]
@@ -243,6 +297,16 @@ def routes_for_workload(name: str, artifact: str) -> list[dict[str, Any]]:
             _workload_route("compute", "/compute", artifact, _expect_compute),
             _workload_route("compute:health", "/health", artifact, _expect_health),
         ]
+    if name == "webapi":
+        return [_workload_route("webapi", "/api/greet?name=jam", artifact, _expect_webapi)]
+    if name == "router_json":
+        return [_workload_route("router_json", "/v1/users/42?role=admin", artifact, _expect_router_json)]
+    if name == "scoring":
+        return [_workload_route("scoring", "/score?name=jam&n=500", artifact, _expect_scoring)]
+    if name == "hybrid_mix":
+        return [_workload_route("hybrid_mix", "/mix?n=500", artifact, _expect_hybrid_mix)]
+    if name == "hybrid_str":
+        return [_workload_route("hybrid_str", "/norm?tag=%20Edge%20", artifact, _expect_hybrid_str)]
     raise ValueError(f"unknown workload: {name}")
 
 
