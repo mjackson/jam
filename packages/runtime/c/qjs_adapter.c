@@ -14,6 +14,7 @@ struct JamQjsRuntime {
     JSRuntime *rt;
     size_t mem_limit_bytes;
     size_t mem_used_bytes;
+    size_t mem_baseline_bytes;
     int32_t oom_hit;
     int32_t req_oom_hit;
 };
@@ -208,56 +209,47 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx) {
     }
 }
 
+static int jam_qjs_over_limit(JamQjsRuntime *w, size_t add) {
+    if (!w || w->mem_limit_bytes == 0) {
+        return 0;
+    }
+    if (w->mem_used_bytes < w->mem_baseline_bytes) {
+        w->mem_baseline_bytes = w->mem_used_bytes;
+    }
+    size_t eff = w->mem_used_bytes - w->mem_baseline_bytes;
+    if (add > w->mem_limit_bytes || eff > w->mem_limit_bytes - add) {
+        w->oom_hit = 1;
+        return 1;
+    }
+    return 0;
+}
+
 static void *jam_qjs_mf_malloc(void *opaque, size_t size) {
     JamQjsRuntime *w = (JamQjsRuntime *)opaque;
-    if (size == 0) {
-        return NULL;
-    }
-    if (w && w->mem_limit_bytes > 0 &&
-        (size > w->mem_limit_bytes || w->mem_used_bytes > w->mem_limit_bytes - size)) {
-        w->oom_hit = 1;
-        return NULL;
-    }
+    if (size == 0 || jam_qjs_over_limit(w, size)) return NULL;
     void *p = malloc(size);
     if (!p) {
-        if (w) {
-            w->oom_hit = 1;
-        }
+        if (w) w->oom_hit = 1;
         return NULL;
     }
-    if (w) {
-        w->mem_used_bytes += js__malloc_usable_size(p);
-    }
+    if (w) w->mem_used_bytes += js__malloc_usable_size(p);
     return p;
 }
 
 static void *jam_qjs_mf_calloc(void *opaque, size_t count, size_t size) {
     JamQjsRuntime *w = (JamQjsRuntime *)opaque;
-    if (count == 0 || size == 0) {
-        return NULL;
-    }
+    if (count == 0 || size == 0) return NULL;
     if (count > SIZE_MAX / size) {
-        if (w) {
-            w->oom_hit = 1;
-        }
+        if (w) w->oom_hit = 1;
         return NULL;
     }
-    size_t total = count * size;
-    if (w && w->mem_limit_bytes > 0 &&
-        (total > w->mem_limit_bytes || w->mem_used_bytes > w->mem_limit_bytes - total)) {
-        w->oom_hit = 1;
-        return NULL;
-    }
+    if (jam_qjs_over_limit(w, count * size)) return NULL;
     void *p = calloc(count, size);
     if (!p) {
-        if (w) {
-            w->oom_hit = 1;
-        }
+        if (w) w->oom_hit = 1;
         return NULL;
     }
-    if (w) {
-        w->mem_used_bytes += js__malloc_usable_size(p);
-    }
+    if (w) w->mem_used_bytes += js__malloc_usable_size(p);
     return p;
 }
 
@@ -274,27 +266,17 @@ static void jam_qjs_mf_free(void *opaque, void *ptr) {
 }
 
 static void *jam_qjs_mf_realloc(void *opaque, void *ptr, size_t size) {
-    if (!ptr) {
-        return jam_qjs_mf_malloc(opaque, size);
-    }
+    if (!ptr) return jam_qjs_mf_malloc(opaque, size);
     if (size == 0) {
         jam_qjs_mf_free(opaque, ptr);
         return NULL;
     }
     JamQjsRuntime *w = (JamQjsRuntime *)opaque;
     size_t old_sz = js__malloc_usable_size(ptr);
-    if (w && w->mem_limit_bytes > 0 && size > old_sz) {
-        size_t delta = size - old_sz;
-        if (delta > w->mem_limit_bytes || w->mem_used_bytes > w->mem_limit_bytes - delta) {
-            w->oom_hit = 1;
-            return NULL;
-        }
-    }
+    if (size > old_sz && jam_qjs_over_limit(w, size - old_sz)) return NULL;
     void *np = realloc(ptr, size);
     if (!np) {
-        if (w) {
-            w->oom_hit = 1;
-        }
+        if (w) w->oom_hit = 1;
         return NULL;
     }
     if (w) {
@@ -335,6 +317,12 @@ void jam_qjs_set_memory_limit(JamQjsRuntime *rt, uint64_t memory_limit_bytes) {
     if (rt && rt->rt && memory_limit_bytes > 0) {
         rt->mem_limit_bytes = (size_t)memory_limit_bytes;
         rt->oom_hit = 0;
+    }
+}
+
+void jam_qjs_snapshot_baseline(JamQjsRuntime *rt) {
+    if (rt) {
+        rt->mem_baseline_bytes = rt->mem_used_bytes;
     }
 }
 

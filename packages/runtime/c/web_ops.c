@@ -9,6 +9,61 @@
 #define WEB_OPS_MAX_BYTES (16u * 1024u * 1024u)
 #define WEB_OPS_COARSEN_NS 100000ull
 
+static uint64_t g_math_rng_state = 0u;
+static uint64_t g_clock_epoch = 0u;
+static int64_t g_post_fork_wall_ms = 0;
+static uint64_t g_post_fork_mono_ns = 0u;
+
+static void seed_math_rng(void) {
+    uint64_t s = 0u;
+    if (jam_os_fill_random((uint8_t *)&s, sizeof(s)) != 0 || s == 0u) {
+        s = jam_now_ns() ^ (uint64_t)(uintptr_t)&g_math_rng_state ^ 0x9e3779b97f4a7c15ull;
+        if (s == 0u) {
+            s = 1u;
+        }
+    }
+    g_math_rng_state = s;
+}
+
+void jam_web_ops_post_fork_reset(void) {
+    seed_math_rng();
+    g_post_fork_wall_ms = jam_os_wall_time_ms();
+    g_post_fork_mono_ns = (jam_now_ns() / WEB_OPS_COARSEN_NS) * WEB_OPS_COARSEN_NS;
+    g_clock_epoch += 1u;
+}
+
+static JSValue op_math_random(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    if (g_math_rng_state == 0u) {
+        seed_math_rng();
+    }
+    uint64_t x = g_math_rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_math_rng_state = x;
+    uint64_t v = x * 0x2545F4914F6CDD1Dull;
+    uint64_t bits = (0x3ffull << 52) | (v >> 12);
+    double d = 0.0;
+    memcpy(&d, &bits, sizeof(d));
+    return JS_NewFloat64(ctx, d - 1.0);
+}
+
+static JSValue op_clock_epoch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewFloat64(ctx, (double)g_clock_epoch);
+}
+
+static JSValue op_clock_origin_wall_ms(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewFloat64(ctx, (double)g_post_fork_wall_ms);
+}
+
+static JSValue op_clock_origin_mono_ns(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return JS_NewFloat64(ctx, (double)g_post_fork_mono_ns);
+}
+
 static inline const uint8_t *ops_safe_cp(const uint8_t *p, size_t n) {
     return n > 0u ? p : (const uint8_t *)"";
 }
@@ -717,6 +772,9 @@ static JSValue op_load_global(JSContext *ctx, JSValueConst this_val, int argc, J
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
+    JS_CFUNC_DEF("clockEpoch", 0, op_clock_epoch),
+    JS_CFUNC_DEF("clockOriginWallMs", 0, op_clock_origin_wall_ms),
+    JS_CFUNC_DEF("clockOriginMonoNs", 0, op_clock_origin_mono_ns),
     JS_CFUNC_DEF("randomUuid", 0, op_random_uuid),
     JS_CFUNC_DEF("fillRandom", 1, op_fill_random),
     JS_CFUNC_DEF("setTimer", 3, op_set_timer),
@@ -752,6 +810,27 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
         JS_FreeValue(ctx, ops);
         return -1;
     }
+
+    JSValue g_obj = JS_GetGlobalObject(ctx);
+    JSValue math_obj = JS_GetPropertyStr(ctx, g_obj, "Math");
+    JS_FreeValue(ctx, g_obj);
+    if (!JS_IsObject(math_obj)) {
+        drain_pending_exc(ctx);
+        JS_FreeValue(ctx, math_obj);
+        JS_FreeValue(ctx, ops);
+        return -1;
+    }
+    JSValue rfn = JS_NewCFunction(ctx, op_math_random, "random", 0);
+    if (JS_IsException(rfn) ||
+        JS_DefinePropertyValueStr(
+            ctx, math_obj, "random", rfn, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE
+        ) < 0) {
+        drain_pending_exc(ctx);
+        JS_FreeValue(ctx, math_obj);
+        JS_FreeValue(ctx, ops);
+        return -1;
+    }
+    JS_FreeValue(ctx, math_obj);
 
     uint32_t count = jam_web_global_count();
     for (uint32_t i = 0u; i < count; i++) {

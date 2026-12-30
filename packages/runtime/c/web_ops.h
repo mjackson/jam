@@ -13,6 +13,9 @@ extern "C" {
  * wired to a private non-global `ops` object backed by pure-Blood `@c_fn` entrypoints. */
 int jam_qjs_install_web_globals(JSContext *ctx);
 
+/* Reset post-fork per-worker PRNG seed and performance clock origin. */
+void jam_web_ops_post_fork_reset(void);
+
 /* Internal helpers implemented in `qjs_adapter.c` and called by `web_ops.c`. */
 int32_t jam_qjs_arm_timer(
     JSContext *js_ctx,
