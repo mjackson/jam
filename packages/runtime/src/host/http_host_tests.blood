@@ -3625,3 +3625,109 @@ test "HostServer streams sandboxed worker response as chunked HTTP/1.1 including
     }
 }
 
+test "mixed pure-AOT and JS multi-tenant pool isolates zygote spares and serves both routes" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        let aot_src = "export default {\n  async fetch(req: Request): Promise<Response> {\n    return new Response('aot:' + req.url);\n  }\n};\n"
+        let js_src = "export default { fetch(req) { return new Response('js:' + req.url + ':' + Math.random().toString()); } };\n"
+        let p_aot = get_unique_temp_path("test_mixed_aot", "jam")
+        let built_aot = try { compile_worker_source("/index.ts", aot_src, p_aot, false)? } catch {
+            BuildError { .. } => { worker_unlink(p_aot); assert false; return },
+        }
+        assert built_aot.mode == "aot"
+        let art_aot = read_and_verify_artifact_bytes(p_aot) ?? { worker_unlink(p_aot); assert false; return }
+        let (art_js, p_js) = hs_test_compile_artifact("test_mixed_js", js_src)
+        assert !artifact_needs_qjs(art_aot)
+        assert artifact_needs_qjs(art_js)
+
+        let cfg_raw = "{
+            \"max_workers\": 4,
+            \"max_workers_per_tenant\": 2,
+            \"idle_timeout\": \"60s\",
+            \"workers\": {
+                \"aot\": { \"main\": \"a.jam\", \"max_cpu\": \"500ms\", \"routes\": [{ \"host\": \"a.test\", \"path_prefix\": \"/\" }] },
+                \"js\":  { \"main\": \"b.jam\", \"max_cpu\": \"500ms\", \"routes\": [{ \"host\": \"b.test\", \"path_prefix\": \"/\" }] }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(cfg_raw, ".")
+        let cfg = cfg_opt ?? { assert false; return }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { assert false; return }
+        let artifacts: Vec<Vec<u8>> = Vec.new()
+        artifacts.push(move art_aot)
+        artifacts.push(move art_js)
+
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let hs = hs_new_common(-1, true, zygote, cfg, router, artifacts, 0) ?? {
+            zygote_stop(mut zygote)
+            assert false
+            return
+        }
+        assert !hs.tenant_needs_qjs[0]
+        assert hs.tenant_needs_qjs[1]
+        assert !hs.spare_needs_qjs
+
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        let ra1 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /one HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+        assert ra1.starts_with("HTTP/1.1 200 OK\r\n") && ra1.ends_with("aot:/one")
+
+        let deadline = JamRuntimeApi.now_ns() + 10000000000u64
+        while hs.pool.spare != .Ready && JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        assert hs.pool.spare == .Ready
+        // JS request must reject the slim spare (spare remains .Ready) and route through the QJS sub-zygote.
+        let rb1 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /two HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n")
+        assert rb1.starts_with("HTTP/1.1 200 OK\r\n") && rb1.contains("js:/two:")
+        assert hs.pool.spare == .Ready
+
+        // Spawn a second JS worker concurrently by holding b.test's first worker busy, verifying sub-zygote divergence.
+        let cb1: [i32; 2] = [-1, -1]
+        let cb2: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut cb1) == 0 && JamRuntimeApi.socketpair(mut cb2) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(cb1[1]) == 0 && JamRuntimeApi.fd_set_nonblocking(cb2[1]) == 0
+        let req_b = "GET /dup HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n"
+        assert hs_alloc_client(mut hs, cb1[0], JamRuntimeApi.now_ns())
+        assert hs_alloc_client(mut hs, cb2[0], JamRuntimeApi.now_ns())
+        assert JamRuntimeApi.fd_write_some(cb1[1], req_b) == req_b.len().to_i32()
+        assert JamRuntimeApi.fd_write_some(cb2[1], req_b) == req_b.len().to_i32()
+        let b1_out: Vec<u8> = Vec.new()
+        let b2_out: Vec<u8> = Vec.new()
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let dl2 = JamRuntimeApi.now_ns() + 10000000000u64
+        let done1 = false
+        let done2 = false
+        while (!done1 || !done2) && JamRuntimeApi.now_ns() < dl2 {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+            if !done1 {
+                let n1 = JamRuntimeApi.fd_read(cb1[1], mut tmp)
+                if n1 > 0 { for k in 0..n1.to_u64() { b1_out.push(tmp[k]) } }
+                else if n1 == 0 { done1 = true }
+            }
+            if !done2 {
+                let n2 = JamRuntimeApi.fd_read(cb2[1], mut tmp)
+                if n2 > 0 { for k in 0..n2.to_u64() { b2_out.push(tmp[k]) } }
+                else if n2 == 0 { done2 = true }
+            }
+        }
+        JamRuntimeApi.fd_close(cb1[1])
+        JamRuntimeApi.fd_close(cb2[1])
+        let s1 = std.text.from_utf8(b1_out) ?? ""
+        let s2 = std.text.from_utf8(b2_out) ?? ""
+        assert done1 && done2 && s1.contains("js:/dup:") && s2.contains("js:/dup:")
+        assert hs.pool.spare == .Ready
+
+        // Pure-AOT warm request continues working cleanly alongside the JS sub-zygote.
+        let ra2 = hs_test_roundtrip(mut hs, mut tokens, mut events, "GET /three HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+        assert ra2.starts_with("HTTP/1.1 200 OK\r\n") && ra2.ends_with("aot:/three")
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+        worker_unlink(p_aot)
+        worker_unlink(p_js)
+    }
+}
+

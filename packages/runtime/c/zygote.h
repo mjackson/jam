@@ -23,6 +23,7 @@ int32_t jam_zygote_start_or_child(
     int32_t *out_pid, size_t out_pid_cap
 );
 int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap);
+int32_t jam_zygote_prewarm_qjs(void);
 int32_t jam_zygote_recv_spawn_req(
     int32_t ctrl_fd,
     int32_t *out_ipc_fd, size_t out_ipc_cap,

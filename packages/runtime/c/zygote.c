@@ -446,6 +446,12 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     int32_t has_ns = 0;
     (void)jam_sandbox_apply_zygote(&has_ns);
     *out_has_ns = has_ns;
+    trim_heap_before_fork();
+    return 0;
+}
+
+int32_t jam_zygote_prewarm_qjs(void) {
+    if (g_zygote_qjs_ctx) return 0;
     release_zygote_qjs();
     JamQjsRuntime *zrt = jam_qjs_runtime_new(16u * 1024u * 1024u);
     JamQjsContext *zctx = zrt ? jam_qjs_context_new(zrt) : NULL;
@@ -458,7 +464,7 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
         jam_qjs_runtime_free(zrt);
     }
     trim_heap_before_fork();
-    return 0;
+    return g_zygote_qjs_ctx ? 0 : -1;
 }
 
 static uint64_t jam_rd_u64(const uint8_t *p) {
@@ -535,6 +541,9 @@ int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t a
     close(worker_ipc_fd);
     if (artifact_fd >= 0) {
         close(artifact_fd);
+    }
+    if (ctrl_fd < 0) {
+        return child > 0 ? (int32_t)child : -1;
     }
     int32_t pid_reply = (int32_t)child;
     if (jam_os_write_all_blocking(ctrl_fd, &pid_reply, sizeof(pid_reply)) != 0) {

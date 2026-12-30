@@ -109,6 +109,7 @@ int32_t jam_os_compile_ll_rlimit(
 #define JAM_SHM_STATE_WORKER_FALLBACK 5u
 
 #define JAM_SPAWN_FLAG_HAS_SHM 0x8000000000000000ull
+/* Bits 62 (JAM_SPAWN_FLAG_NEED_QJS) and 61 (JAM_SPAWN_FLAG_PREWARM_INPLACE) are reserved in Blood (`worker_loop.blood`). */
 
 typedef struct JamShmSlot {
     /* Cache line 0: synchronization flags */
