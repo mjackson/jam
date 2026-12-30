@@ -256,13 +256,15 @@
     return _objectCreate(null);
   }
 
+  const _arrElemDesc: any = _objectCreate(null);
+  _arrElemDesc.writable = true;
+  _arrElemDesc.enumerable = true;
+  _arrElemDesc.configurable = true;
+
   function arrSet(arr: any, idx: number, val: any): void {
-    safeDefineProperty(arr, idx, {
-      value: val,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    _arrElemDesc.value = val;
+    _defineProperty(arr, idx, _arrElemDesc);
+    _arrElemDesc.value = undefined;
   }
 
   const _loadedMods: any = _objectCreate(null);
