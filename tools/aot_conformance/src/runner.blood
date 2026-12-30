@@ -563,12 +563,64 @@ pub fn check_tracked_targets(targets: [TrackedTarget], allow_upgrades: bool) -> 
     move out
 }
 
+pub const DEFAULT_CASE_TIMEOUT_MS: u32 = 10000
+priv const MAX_CASE_TIMEOUT_MS: u64 = 3600000
+
+pub fn parse_timeout_ms_arg(s: str) -> Option<u32> {
+    let bs: [u8] = s
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in bs {
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > MAX_CASE_TIMEOUT_MS { return .None }
+    }
+    if acc == 0 { return .None }
+    .Some(acc.to_u32())
+}
+
+priv fn remaining_case_ms(deadline_ns: u64) -> u32 needs { jam_runtime.JamRuntimeApi } {
+    let now = jam_runtime.JamRuntimeApi.now_ns()
+    if now >= deadline_ns { return 0u32 }
+    let rem_ns = deadline_ns - now
+    let rem_ms = (rem_ns + 999999u64) / 1000000u64
+    if rem_ms == 0 { return 0u32 }
+    if rem_ms > MAX_CASE_TIMEOUT_MS { return MAX_CASE_TIMEOUT_MS.to_u32() }
+    rem_ms.to_u32()
+}
+
+priv fn kill_and_close_worker(mut w: jam_runtime.WorkerHandle, pid: i32) needs { jam_runtime.JamRuntimeApi } {
+    // Only send SIGKILL when the worker handle is still open; host_request_split_full
+    // already killed and closed w.ipc_fd on ERR_WATCHDOG_KILLED / ERR_IPC_DESYNC.
+    if !w.is_null() && pid > 1 {
+        jam_runtime.JamRuntimeApi.kill_pgrp_sigkill(pid)
+    }
+    jam_runtime.worker_close(mut w)
+}
+
 pub fn run_conformance_case_source(
     zygote: jam_runtime.ZygoteHandle,
     cd: CaseDef,
     source: str,
     allow_upgrades: bool,
 ) -> CaseResult needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, std.sys.Fs } {
+    run_conformance_case_source_with_timeout(zygote, cd, source, allow_upgrades, DEFAULT_CASE_TIMEOUT_MS)
+}
+
+pub fn run_conformance_case_source_with_timeout(
+    zygote: jam_runtime.ZygoteHandle,
+    cd: CaseDef,
+    source: str,
+    allow_upgrades: bool,
+    timeout_ms: u32,
+) -> CaseResult needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, std.sys.Fs } {
+    let eff_timeout_ms: u32 = if timeout_ms == 0 {
+        DEFAULT_CASE_TIMEOUT_MS
+    } else if timeout_ms.to_u64() > MAX_CASE_TIMEOUT_MS {
+        MAX_CASE_TIMEOUT_MS.to_u32()
+    } else {
+        timeout_ms
+    }
     let analysis = jam_compiler.analyze_aot_source(cd.path, source)
     let cand_path = jam_runtime.get_unique_temp_path("aot_conf_cand", "jam")
     let orac_path = jam_runtime.get_unique_temp_path("aot_conf_orac", "jam")
@@ -578,6 +630,8 @@ pub fn run_conformance_case_source(
         .Some(jam_runtime.compile_worker_source(cd.path, source, cand_path, false)?)
     } catch {
         jam_runtime.BuildError { message } => {
+            let cp_err: [u8] = cand_path
+            let _ = jam_runtime.JamRuntimeApi.unlink(cp_err)
             return CaseResult {
                 path: cd.path.clone(),
                 category: cd.category.clone(),
@@ -593,6 +647,8 @@ pub fn run_conformance_case_source(
         },
     }
     let cand_build = cand_res ?? {
+        let cp_err: [u8] = cand_path
+        let _ = jam_runtime.JamRuntimeApi.unlink(cp_err)
         return CaseResult {
             path: cd.path.clone(),
             category: cd.category.clone(),
@@ -619,7 +675,9 @@ pub fn run_conformance_case_source(
     } catch {
         jam_runtime.BuildError { message } => {
             let cp: [u8] = cand_path
+            let op_err: [u8] = orac_path
             let _ = jam_runtime.JamRuntimeApi.unlink(cp)
+            let _ = jam_runtime.JamRuntimeApi.unlink(op_err)
             return CaseResult {
                 path: cd.path.clone(),
                 category: cd.category.clone(),
@@ -636,7 +694,9 @@ pub fn run_conformance_case_source(
     }
     if orac_res.is_none() {
         let cp: [u8] = cand_path
+        let op_err: [u8] = orac_path
         let _ = jam_runtime.JamRuntimeApi.unlink(cp)
+        let _ = jam_runtime.JamRuntimeApi.unlink(op_err)
         return CaseResult {
             path: cd.path.clone(),
             category: cd.category.clone(),
@@ -653,6 +713,25 @@ pub fn run_conformance_case_source(
 
     let cp: [u8] = cand_path
     let op: [u8] = orac_path
+    if rcount == 0 {
+        let _ = jam_runtime.JamRuntimeApi.unlink(cp)
+        let _ = jam_runtime.JamRuntimeApi.unlink(op)
+        return CaseResult {
+            path: cd.path.clone(),
+            category: cd.category.clone(),
+            expected_tier: cd.tier.clone(),
+            actual_tier: move actual_tier,
+            oracle_status: 0,
+            actual_status: 0,
+            req_count: 0,
+            passed: false,
+            upgraded: false,
+            reason: "case '${cd.path}' has no requests",
+        }
+    }
+    let case_deadline_ns = jam_runtime.JamRuntimeApi.now_ns() + eff_timeout_ms.to_u64() * 1000000u64
+
+    // Phase 1: run candidate requests first so a hung/looping candidate never spawns an oracle worker.
     let w_cand = jam_runtime.spawn_verified_worker(zygote, cp)
     if w_cand.is_null() {
         let _ = jam_runtime.JamRuntimeApi.unlink(cp)
@@ -670,9 +749,56 @@ pub fn run_conformance_case_source(
             reason: "candidate worker spawn failed",
         }
     }
+    let cand_pid = jam_runtime.worker_pid(w_cand)
+    let cand_resps: Vec<jam_runtime.FullDeadlineResult> = []
+    let last_cand_status: i32 = 0
+    let last_orac_status: i32 = 0
+    let mismatch_reason = ""
+    let cand_kill = for ri in 0..rcount {
+        let req = cd.requests[ri]
+        let sid = (ri + 1).to_u32()
+        let rem_ms = remaining_case_ms(case_deadline_ns)
+        if rem_ms == 0 {
+            mismatch_reason = "timeout after ${eff_timeout_ms}ms in case '${cd.path}' (req#${sid}, candidate)"
+            break true
+        }
+        let r_cand = jam_runtime.dispatch_worker_request_full_with_watchdog(mut w_cand, sid, req.method, req.url, req.body, rem_ms)
+        if r_cand.rc == jam_runtime.ERR_WATCHDOG_KILLED {
+            mismatch_reason = "timeout after ${eff_timeout_ms}ms in case '${cd.path}' (req#${sid}, candidate)"
+            break true
+        }
+        if r_cand.rc != 0 {
+            mismatch_reason = "req#${sid}: candidate request failed (rc=${r_cand.rc})"
+            break true
+        }
+        last_cand_status = r_cand.status
+        cand_resps.push(move r_cand)
+    } else {
+        false
+    }
+
+    if cand_kill {
+        kill_and_close_worker(mut w_cand, cand_pid)
+        let _ = jam_runtime.JamRuntimeApi.unlink(cp)
+        let _ = jam_runtime.JamRuntimeApi.unlink(op)
+        return CaseResult {
+            path: cd.path.clone(),
+            category: cd.category.clone(),
+            expected_tier: cd.tier.clone(),
+            actual_tier: move actual_tier,
+            oracle_status: last_orac_status,
+            actual_status: last_cand_status,
+            req_count: rcount,
+            passed: false,
+            upgraded: false,
+            reason: move mismatch_reason,
+        }
+    }
+    jam_runtime.worker_close(mut w_cand)
+
+    // Phase 2: spawn and run oracle requests sharing the remaining per-case deadline.
     let w_orac = jam_runtime.spawn_verified_worker(zygote, op)
     if w_orac.is_null() {
-        jam_runtime.worker_close(mut w_cand)
         let _ = jam_runtime.JamRuntimeApi.unlink(cp)
         let _ = jam_runtime.JamRuntimeApi.unlink(op)
         return CaseResult {
@@ -681,32 +807,38 @@ pub fn run_conformance_case_source(
             expected_tier: cd.tier.clone(),
             actual_tier: move actual_tier,
             oracle_status: 0,
-            actual_status: 0,
+            actual_status: last_cand_status,
             req_count: rcount,
             passed: false,
             upgraded: false,
             reason: "oracle worker spawn failed",
         }
     }
+    let orac_pid = jam_runtime.worker_pid(w_orac)
+    let orac_kill = false
 
-    let last_orac_status: i32 = 0
-    let last_cand_status: i32 = 0
-    let mismatch_reason = ""
     for ri in 0..rcount {
         let req = cd.requests[ri]
         let sid = (ri + 1).to_u32()
-        let r_cand_opt = jam_runtime.dispatch_worker_request_full(mut w_cand, sid, req.method, req.url, req.body)
-        let r_orac_opt = jam_runtime.dispatch_worker_request_full(mut w_orac, sid, req.method, req.url, req.body)
-        let r_cand = r_cand_opt ?? {
-            mismatch_reason = "req#${sid}: candidate request failed"
+        let rem_ms = remaining_case_ms(case_deadline_ns)
+        if rem_ms == 0 {
+            mismatch_reason = "timeout after ${eff_timeout_ms}ms in case '${cd.path}' (req#${sid}, oracle)"
+            orac_kill = true
             break
         }
-        let r_orac = r_orac_opt ?? {
-            last_cand_status = r_cand.status
-            mismatch_reason = "req#${sid}: oracle request failed"
+        let r_orac = jam_runtime.dispatch_worker_request_full_with_watchdog(mut w_orac, sid, req.method, req.url, req.body, rem_ms)
+        if r_orac.rc == jam_runtime.ERR_WATCHDOG_KILLED {
+            mismatch_reason = "timeout after ${eff_timeout_ms}ms in case '${cd.path}' (req#${sid}, oracle)"
+            orac_kill = true
+            break
+        }
+        if r_orac.rc != 0 {
+            mismatch_reason = "req#${sid}: oracle request failed (rc=${r_orac.rc})"
+            orac_kill = true
             break
         }
         last_orac_status = r_orac.status
+        let r_cand = cand_resps[ri]
         last_cand_status = r_cand.status
 
         if r_cand.status != r_orac.status {
@@ -730,8 +862,11 @@ pub fn run_conformance_case_source(
         }
     }
 
-    jam_runtime.worker_close(mut w_cand)
-    jam_runtime.worker_close(mut w_orac)
+    if orac_kill {
+        kill_and_close_worker(mut w_orac, orac_pid)
+    } else {
+        jam_runtime.worker_close(mut w_orac)
+    }
     let _ = jam_runtime.JamRuntimeApi.unlink(cp)
     let _ = jam_runtime.JamRuntimeApi.unlink(op)
 
