@@ -136,6 +136,7 @@ uint64_t jam_qjs_memory_used(JamQjsRuntime *rt);
 /* Stateless test-only wrappers so handle stress tests & WPT fixture I/O live in Blood. */
 JamRequestCtx *jam_qjs_test_req_new(JamArena *arena, JamQjsContext *ctx);
 void jam_qjs_test_req_free(JamRequestCtx *req);
+void jam_qjs_test_req_set_timeout(JamRequestCtx *req, int32_t v);
 int32_t jam_qjs_test_req_val_to_str(
     JamRequestCtx *req,
     uint64_t val,

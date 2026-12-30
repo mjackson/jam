@@ -1186,25 +1186,39 @@ static JSValue qjs_aot_thunk_trampoline(
     int magic, JSValueConst *func_data
 ) {
     JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
-    if (!qctx || !qctx->active_req || magic < 0 || (size_t)magic >= qctx->thunk_count || !qctx->thunks[magic]) {
+    if (!qctx || !qctx->active_req || magic < 0 || (size_t)magic >= qctx->thunk_count || !qctx->thunks[magic] || argc > 16) {
         return (func_data && JS_IsFunction(js_ctx, func_data[0]))
             ? JS_Call(js_ctx, func_data[0], this_val, argc, argv) : JS_UNDEFINED;
     }
     uint64_t handles[16];
-    uint32_t n = argc > 16 ? 16u : (uint32_t)(argc > 0 ? argc : 0);
-    for (uint32_t i = 0; i < n; i++) handles[i] = track_jsval(qctx, JS_DupValue(js_ctx, argv[i]));
+    uint32_t n = (uint32_t)(argc > 0 ? argc : 0);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t h = track_jsval(qctx, JS_DupValue(js_ctx, argv[i]));
+        if (h == 0) return JS_EXCEPTION;
+        handles[i] = h;
+    }
     int32_t prev_ready = qctx->active_req->res_ready;
     uint64_t ret_h = call_jam_worker_thunk(qctx->thunks[magic], qctx->active_req, n, handles);
-    if (qctx->active_req->has_exception) {
+    int32_t is_to = qctx->active_req->is_timeout || (qctx->active_req->interrupt_flag && *qctx->active_req->interrupt_flag != 0);
+    if (qctx->active_req->has_exception || is_to) {
+        if (is_to) {
+            if (qctx->active_req->api && qctx->active_req->api->throw_timeout) qctx->active_req->api->throw_timeout(qctx->active_req);
+            else qctx->active_req->is_timeout = 1;
+            const char *tmsg = qctx->active_req->exc_msg_ptr ? (const char *)qctx->active_req->exc_msg_ptr : "interrupted";
+            uint64_t tlen_u = qctx->active_req->exc_msg_ptr ? qctx->active_req->exc_msg_len : (uint64_t)strlen(tmsg);
+            int tlen = tlen_u > (uint64_t)INT_MAX ? INT_MAX : (int)tlen_u;
+            JSValue exc = JS_NewInternalError(js_ctx, "%.*s", tlen, tmsg);
+            JS_SetUncatchableError(js_ctx, exc);
+            return JS_Throw(js_ctx, exc);
+        }
         const char *msg = qctx->active_req->exc_msg_ptr ? (const char *)qctx->active_req->exc_msg_ptr : "AOT exception";
         uint64_t raw_len = qctx->active_req->exc_msg_ptr ? qctx->active_req->exc_msg_len : (uint64_t)strlen(msg);
         int mlen = raw_len > (uint64_t)INT_MAX ? INT_MAX : (int)raw_len;
-        int32_t is_to = qctx->active_req->is_timeout;
         qctx->active_req->has_exception = 0;
         qctx->active_req->exc_msg_ptr = NULL;
         qctx->active_req->exc_msg_len = 0;
-        if (!prev_ready && !is_to) { qctx->active_req->res_ready = 0; qctx->active_req->res_status = 200; qctx->active_req->res_body_ptr = NULL; qctx->active_req->res_body_len = 0; }
-        return is_to ? JS_ThrowInternalError(js_ctx, "%.*s", mlen, msg) : JS_ThrowPlainError(js_ctx, "%.*s", mlen, msg);
+        if (!prev_ready) { qctx->active_req->res_ready = 0; qctx->active_req->res_status = 200; qctx->active_req->res_body_ptr = NULL; qctx->active_req->res_body_len = 0; }
+        return JS_ThrowPlainError(js_ctx, "%.*s", mlen, msg);
     }
     if (ret_h == JAM_DEOPT_SENTINEL) {
         return (func_data && JS_IsFunction(js_ctx, func_data[0]))
@@ -1232,9 +1246,9 @@ int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry
         size_t next_cap = ctx->thunk_cap == 0 ? 8 : ctx->thunk_cap * 2;
         JamQjsThunkFn *grown = (JamQjsThunkFn *)realloc(ctx->thunks, next_cap * sizeof(*grown));
         if (!grown) return -2;
-        ctx->thunks = grown;
+        ctx->thunks = grown; /* retain ownership: realloc may have freed old ptr */
         uint8_t *ar = (uint8_t *)realloc(ctx->thunk_arities, next_cap * sizeof(*ar));
-        if (!ar) return -2;
+        if (!ar) return -2; /* keep thunk_cap at old count so next call retries */
         ctx->thunk_arities = ar;
         ctx->thunk_cap = next_cap;
     }
@@ -1548,7 +1562,11 @@ uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val) {
 
 static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req);
 uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv) {
-    if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx || !name_ptr || name_len == 0u || name_len >= 256u || argc > 16u || (argc > 0u && !argv)) return 0;
+    if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return 0;
+    if (!name_ptr || name_len == 0u || name_len >= 256u || argc > 16u || (argc > 0u && !argv) || memchr(name_ptr, 0, (size_t)name_len) != NULL) {
+        jam_qjs_format_merged_stack(req, "invalid QJS export call argument", NULL);
+        return 0;
+    }
     JamQjsContext *qctx = req->qjs_ctx;
     JSContext *js_ctx = qctx->ctx;
     char cname[256];
@@ -1579,7 +1597,15 @@ uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr,
     if (JS_IsException(res)) { capture_qjs_exception(req, js_ctx); return 0; }
     JSPromiseStateEnum pst = JS_PromiseState(js_ctx, res);
     if (pst == JS_PROMISE_PENDING) {
-        if (drain_qjs_jobs(qctx, req) < 0) { JS_FreeValue(js_ctx, res); return 0; }
+        int drc = drain_qjs_jobs(qctx, req);
+        if (drc < 0) {
+            JS_FreeValue(js_ctx, res);
+            if (drc == -1) {
+                if (req->api && req->api->throw_timeout) req->api->throw_timeout(req);
+                else { req->is_timeout = 1; jam_qjs_format_merged_stack(req, "Error: script execution timed out", NULL); }
+            }
+            return 0;
+        }
         pst = JS_PromiseState(js_ctx, res);
     }
     if (pst == JS_PROMISE_FULFILLED) {
@@ -2752,6 +2778,8 @@ void jam_qjs_test_req_free(JamRequestCtx *req) {
     }
     free(req);
 }
+
+void jam_qjs_test_req_set_timeout(JamRequestCtx *req, int32_t v) { if (req) req->is_timeout = v; }
 
 int32_t jam_qjs_test_req_val_to_str(
     JamRequestCtx *req,
