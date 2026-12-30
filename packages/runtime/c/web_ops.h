@@ -29,6 +29,8 @@ void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size
 
 /* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
 uint32_t jam_web_global_count(void);
+int32_t jam_web_global_is_lazy(uint32_t idx);
+int32_t jam_web_global_find(const uint8_t *name, size_t name_len);
 int32_t jam_web_global_bytecode(
     uint32_t idx,
     uint8_t *out, size_t out_cap,

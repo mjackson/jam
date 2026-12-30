@@ -11,6 +11,8 @@
   const _defineProperties = Object.defineProperties;
   const _objectCreate = Object.create;
   const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const _getOwnPropDescs = Object.getOwnPropertyDescriptors;
+  const _reflectGetOwnPropDesc = Reflect.getOwnPropertyDescriptor;
   const _getProtoOf = Object.getPrototypeOf;
   const _setProtoOf = Object.setPrototypeOf;
   const _keys = Object.keys;
@@ -23,6 +25,7 @@
   const _fnBind = Function.prototype.bind;
   const _fnCall = Function.prototype.call;
   const _uncurry: any = _fnBind.bind(_fnCall);
+  const _safeCall: any = _uncurry(_fnCall);
 
   const _Object = Object;
   const _ObjectProto = Object.prototype;
@@ -42,7 +45,14 @@
     typeof (Error as any).isError === "function" ? (Error as any).isError : undefined;
   const _String = String;
   const _Number = Number;
+  const _isNaN = _Number.isNaN;
+  const _isFinite = _Number.isFinite;
   const _Boolean = Boolean;
+  const _mathFloor = Math.floor;
+  const _mathCeil = Math.ceil;
+  const _mathTrunc = Math.trunc;
+  const _mathMin = Math.min;
+  const _mathMax = Math.max;
   const _BigInt = typeof BigInt === "function" ? BigInt : undefined;
   const _Symbol = Symbol;
   const _symToStringTag = Symbol.toStringTag;
@@ -80,6 +90,7 @@
   const _isView = ArrayBuffer.isView;
   const _RegExp = RegExp;
   const _Date = Date;
+  const _dateNow = _Date.now;
   const _parseJSON = JSON.parse;
   const _stringifyJSON = JSON.stringify;
   const _encodeURIComponent = encodeURIComponent;
@@ -93,12 +104,16 @@
   const _strStartsWith: any = _uncurry(String.prototype.startsWith);
   const _strEndsWith: any = _uncurry(String.prototype.endsWith);
   const _strTrim: any = _uncurry(String.prototype.trim);
+  const _strCodePointAt: any = _uncurry(String.prototype.codePointAt);
   const _strFromCharCode = String.fromCharCode;
 
   const _arrJoin: any = _uncurry(Array.prototype.join);
   const _arrPush: any = _uncurry(Array.prototype.push);
   const _arrSlice: any = _uncurry(Array.prototype.slice);
   const _arrIndexOf: any = _uncurry(Array.prototype.indexOf);
+  const _taSet: any = _uncurry(_Uint8Array.prototype.set);
+  const _taSubarray: any = _uncurry(_Uint8Array.prototype.subarray);
+  const _reExec: any = _uncurry(_RegExp.prototype.exec);
 
   // Brand-checking TypedArray / ArrayBuffer / SharedArrayBuffer / DataView getters.
   const _taProto = _getProtoOf(_Uint8Array.prototype);
@@ -220,14 +235,29 @@
   const _dvByteLength: any = _uncurry(_dvByteLengthDesc && _dvByteLengthDesc.get);
 
   const _opsDomExceptionCode = ops.domExceptionCode;
+  const _opsLoadGlobal = ops.loadGlobal;
   const _emptyU8 = new _Uint8Array(0);
+
+  function safeDefineProperty(obj: any, prop: any, desc: any): any {
+    if (desc !== null && typeof desc === "object" && _getProtoOf(desc) !== null) {
+      const clean: any = _objectCreate(null);
+      if (_hasOwn(desc, "enumerable")) clean.enumerable = desc.enumerable;
+      if (_hasOwn(desc, "configurable")) clean.configurable = desc.configurable;
+      if (_hasOwn(desc, "value")) clean.value = desc.value;
+      if (_hasOwn(desc, "writable")) clean.writable = desc.writable;
+      if (_hasOwn(desc, "get")) clean.get = desc.get;
+      if (_hasOwn(desc, "set")) clean.set = desc.set;
+      return _defineProperty(obj, prop, clean);
+    }
+    return _defineProperty(obj, prop, desc);
+  }
 
   function arrNew(): any[] {
     return _objectCreate(null);
   }
 
   function arrSet(arr: any, idx: number, val: any): void {
-    _defineProperty(arr, idx, {
+    safeDefineProperty(arr, idx, {
       value: val,
       writable: true,
       enumerable: true,
@@ -235,26 +265,110 @@
     });
   }
 
+  const _loadedMods: any = _objectCreate(null);
+  const _loadingMods: any = _objectCreate(null);
+  const _failedMods: any = _objectCreate(null);
+  const _hasFailedMod: any = _objectCreate(null);
+  const _lazyGetters: any = _objectCreate(null);
+  const _lazyGlobalNames: string[] = [];
+  const _lazyGetterMeta = new _WeakMap();
+
+  function ensureLoaded(modName: string): void {
+    if (_loadedMods[modName] || _loadingMods[modName]) return;
+    if (_hasFailedMod[modName]) throw _failedMods[modName];
+    _loadingMods[modName] = true;
+    try {
+      _safeCall(_opsLoadGlobal, ops, modName);
+      _loadedMods[modName] = true;
+    } catch (err) {
+      _hasFailedMod[modName] = true;
+      _failedMods[modName] = err;
+      throw err;
+    } finally {
+      _loadingMods[modName] = false;
+    }
+  }
+
   function defineGlobal(name: string, value: any): void {
-    _defineProperty(g, name, {
+    let enumerable = false;
+    let configurable = true;
+    if (_lazyGetters[name] !== undefined) {
+      const cur = _getOwnPropDesc(g, name);
+      if (!cur || !_hasOwn(cur, "get") || cur.get !== _lazyGetters[name]) return;
+      enumerable = !!cur.enumerable;
+      configurable = !!cur.configurable;
+    }
+    safeDefineProperty(g, name, {
       value,
       writable: true,
-      enumerable: false,
-      configurable: true,
+      enumerable,
+      configurable,
     });
   }
 
   function setFnMeta(fn: any, name: string, length: number): void {
-    _defineProperty(fn, "name", {
+    safeDefineProperty(fn, "name", {
       value: name,
       writable: false,
       enumerable: false,
       configurable: true,
     });
-    _defineProperty(fn, "length", {
+    safeDefineProperty(fn, "length", {
       value: length,
       writable: false,
       enumerable: false,
+      configurable: true,
+    });
+  }
+
+  function defineLazyGlobal(propName: string, modName: string): void {
+    const getter = {
+      [propName](this: any): any {
+        ensureLoaded(modName);
+        const d = _getOwnPropDesc(g, propName);
+        return d && _hasOwn(d, "value") ? d.value : undefined;
+      },
+    }[propName];
+    const setter = {
+      [propName](this: any, v: any): void {
+        const target = this === undefined || this === null ? g : this;
+        safeDefineProperty(target, propName, {
+          value: v,
+          writable: true,
+          enumerable: target !== g,
+          configurable: true,
+        });
+      },
+    }[propName];
+    setFnMeta(getter, "get " + propName, 0);
+    setFnMeta(setter, "set " + propName, 1);
+    _lazyGetters[propName] = getter;
+    _arrPush(_lazyGlobalNames, propName);
+    _wmSet(_lazyGetterMeta, getter, { modName, propName });
+    safeDefineProperty(g, propName, {
+      get: getter,
+      set: setter,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
+  function defineLazyCrypto(modName: string): void {
+    const lazyCryptoGet = {
+      get crypto(this: any): any {
+        ensureLoaded(modName);
+        const fn = W._getCrypto;
+        return fn ? _safeCall(fn, this) : undefined;
+      },
+    };
+    const getter = _getOwnPropDesc(lazyCryptoGet, "crypto").get;
+    setFnMeta(getter, "get crypto", 0);
+    _lazyGetters.crypto = getter;
+    W._lazyCryptoGet = getter;
+    safeDefineProperty(g, "crypto", {
+      get: getter,
+      set: undefined,
+      enumerable: true,
       configurable: true,
     });
   }
@@ -264,25 +378,25 @@
     if (parentProto !== undefined && parentProto !== null) {
       _setProtoOf(proto, parentProto);
     }
-    _defineProperty(ctor, "prototype", {
+    safeDefineProperty(ctor, "prototype", {
       value: proto,
       writable: false,
       enumerable: false,
       configurable: false,
     });
-    _defineProperty(proto, "constructor", {
+    safeDefineProperty(proto, "constructor", {
       value: ctor,
       writable: true,
       enumerable: false,
       configurable: true,
     });
-    _defineProperty(proto, _symToStringTag, {
+    safeDefineProperty(proto, _symToStringTag, {
       value: name,
       writable: false,
       enumerable: false,
       configurable: true,
     });
-    _defineProperty(ctor, "name", {
+    safeDefineProperty(ctor, "name", {
       value: name,
       writable: false,
       enumerable: false,
@@ -293,7 +407,7 @@
 
   function defineWebGetter(proto: any, prop: string, getter: any): void {
     setFnMeta(getter, "get " + prop, 0);
-    _defineProperty(proto, prop, {
+    safeDefineProperty(proto, prop, {
       get: getter,
       set: undefined,
       enumerable: true,
@@ -304,7 +418,7 @@
   function defineWebAccessor(proto: any, prop: string, getter: any, setter: any): void {
     setFnMeta(getter, "get " + prop, 0);
     setFnMeta(setter, "set " + prop, 1);
-    _defineProperty(proto, prop, {
+    safeDefineProperty(proto, prop, {
       get: getter,
       set: setter,
       enumerable: true,
@@ -314,7 +428,7 @@
 
   function defineWebMethod(proto: any, prop: string, fn: any, length: number): void {
     setFnMeta(fn, prop, length);
-    _defineProperty(proto, prop, {
+    safeDefineProperty(proto, prop, {
       value: fn,
       writable: true,
       enumerable: true,
@@ -329,8 +443,8 @@
       enumerable: true,
       configurable: false,
     };
-    _defineProperty(ctor, name, desc);
-    _defineProperty(proto, name, desc);
+    safeDefineProperty(ctor, name, desc);
+    safeDefineProperty(proto, name, desc);
   }
 
   function toWebIDLString(v: any): string {
@@ -387,7 +501,7 @@
   function createWebIteratorPrototype(tagName: string, nextFn: any): any {
     const iterProto = _objectCreate(_IteratorPrototype);
     defineWebMethod(iterProto, "next", nextFn, 0);
-    _defineProperty(iterProto, _symToStringTag, {
+    safeDefineProperty(iterProto, _symToStringTag, {
       value: tagName,
       writable: false,
       enumerable: false,
@@ -732,7 +846,6 @@
   }
 
   // ---- Complete WebIDL QuotaExceededError ----
-  const _isFinite = _Number.isFinite;
   const _quotaErrState = new _WeakMap();
 
   function toWebIDLDouble(v: any): number {
@@ -806,8 +919,8 @@
     const st = _wmGet(_domExState, v);
     const out = new DOMException(st.message, st.name);
     const stackD = _getOwnPropDesc(v, "stack");
-    if (stackD && typeof stackD.value === "string") {
-      _defineProperty(out, "stack", {
+    if (stackD && _hasOwn(stackD, "value") && typeof stackD.value === "string") {
+      safeDefineProperty(out, "stack", {
         value: stackD.value,
         writable: true,
         enumerable: false,
@@ -829,8 +942,8 @@
     if (qst.requested !== null) opts.requested = qst.requested;
     const out = new QuotaExceededError(st.message, opts);
     const stackD = _getOwnPropDesc(v, "stack");
-    if (stackD && typeof stackD.value === "string") {
-      _defineProperty(out, "stack", {
+    if (stackD && _hasOwn(stackD, "value") && typeof stackD.value === "string") {
+      safeDefineProperty(out, "stack", {
         value: stackD.value,
         writable: true,
         enumerable: false,
@@ -852,10 +965,12 @@
 
   const W: any = _objectCreate(null);
   W.g = g;
-  W.defineProperty = _defineProperty;
+  W.defineProperty = safeDefineProperty;
   W.defineProperties = _defineProperties;
   W.objectCreate = _objectCreate;
   W.getOwnPropDesc = _getOwnPropDesc;
+  W.getOwnPropDescs = _getOwnPropDescs;
+  W.reflectGetOwnPropDesc = _reflectGetOwnPropDesc;
   W.getProtoOf = _getProtoOf;
   W.setProtoOf = _setProtoOf;
   W.keys = _keys;
@@ -868,9 +983,10 @@
   W.reflectOwnKeys = _reflectOwnKeys;
   W.fnBind = _fnBind;
   W.fnCall = _fnCall;
-  W.call = _uncurry(_fnCall);
+  W.call = _safeCall;
   W.uncurry = _uncurry;
   W.hasOwn = _hasOwn;
+  W.IteratorPrototype = _IteratorPrototype;
 
   W.Object = _Object;
   W.ObjectProto = _ObjectProto;
@@ -915,7 +1031,14 @@
   W.wsSizeCheck = _wsSizeCheck;
   W.String = _String;
   W.Number = _Number;
+  W.isNaN = _isNaN;
+  W.isFinite = _isFinite;
   W.Boolean = _Boolean;
+  W.mathFloor = _mathFloor;
+  W.mathCeil = _mathCeil;
+  W.mathTrunc = _mathTrunc;
+  W.mathMin = _mathMin;
+  W.mathMax = _mathMax;
   W.BigInt = _BigInt;
   W.Symbol = _Symbol;
   W.symToStringTag = _symToStringTag;
@@ -951,7 +1074,9 @@
   W.DataView = _DataView;
   W.isView = _isView;
   W.RegExp = _RegExp;
+  W.reExec = _reExec;
   W.Date = _Date;
+  W.dateNow = _dateNow;
   W.parseJSON = _parseJSON;
   W.stringifyJSON = _stringifyJSON;
   W.encodeURIComponent = _encodeURIComponent;
@@ -965,11 +1090,14 @@
   W.strStartsWith = _strStartsWith;
   W.strEndsWith = _strEndsWith;
   W.strTrim = _strTrim;
+  W.strCodePointAt = _strCodePointAt;
   W.strFromCharCode = _strFromCharCode;
   W.arrJoin = _arrJoin;
   W.arrPush = _arrPush;
   W.arrSlice = _arrSlice;
   W.arrIndexOf = _arrIndexOf;
+  W.taSet = _taSet;
+  W.taSubarray = _taSubarray;
 
   W.taLength = _taLength;
   W.taBuffer = _taBuffer;
@@ -991,7 +1119,10 @@
 
   W.arrNew = arrNew;
   W.arrSet = arrSet;
+  W.ensureLoaded = ensureLoaded;
   W.defineGlobal = defineGlobal;
+  W.defineLazyGlobal = defineLazyGlobal;
+  W.defineLazyCrypto = defineLazyCrypto;
   W.setFnMeta = setFnMeta;
   W.defineWebInterface = defineWebInterface;
   W.defineWebGetter = defineWebGetter;
@@ -1015,6 +1146,76 @@
   W.decodeUtf8Bytes = decodeUtf8Bytes;
   W.decodeUtf8Slice = decodeUtf8Slice;
   W.readU32Le = readU32Le;
+
+  // Wrap descriptor inspection methods so lazy globals present WebIDL data descriptors.
+  const _wrappedGetOwnPropDesc = {
+    getOwnPropertyDescriptor(target: any, prop: any): any {
+      const desc = _getOwnPropDesc(target, prop);
+      if (target === g && desc !== undefined && _hasOwn(desc, "get") && desc.get !== undefined) {
+        const meta = _wmGet(_lazyGetterMeta, desc.get);
+        if (meta !== undefined) {
+          ensureLoaded(meta.modName);
+          return _getOwnPropDesc(g, meta.propName);
+        }
+      }
+      return desc;
+    },
+  }.getOwnPropertyDescriptor;
+  setFnMeta(_wrappedGetOwnPropDesc, "getOwnPropertyDescriptor", 2);
+  safeDefineProperty(_Object, "getOwnPropertyDescriptor", {
+    value: _wrappedGetOwnPropDesc,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  const _wrappedReflectGetOwnPropDesc = {
+    getOwnPropertyDescriptor(target: any, prop: any): any {
+      const desc = _reflectGetOwnPropDesc(target, prop);
+      if (target === g && desc !== undefined && _hasOwn(desc, "get") && desc.get !== undefined) {
+        const meta = _wmGet(_lazyGetterMeta, desc.get);
+        if (meta !== undefined) {
+          ensureLoaded(meta.modName);
+          return _reflectGetOwnPropDesc(g, meta.propName);
+        }
+      }
+      return desc;
+    },
+  }.getOwnPropertyDescriptor;
+  setFnMeta(_wrappedReflectGetOwnPropDesc, "getOwnPropertyDescriptor", 2);
+  safeDefineProperty(Reflect, "getOwnPropertyDescriptor", {
+    value: _wrappedReflectGetOwnPropDesc,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  if (typeof _getOwnPropDescs === "function") {
+    const _wrappedGetOwnPropDescs = {
+      getOwnPropertyDescriptors(target: any): any {
+        if (target === g) {
+          for (let i = 0; i < _lazyGlobalNames.length; i++) {
+            const name = _lazyGlobalNames[i];
+            const d = _getOwnPropDesc(g, name);
+            if (d !== undefined && _hasOwn(d, "get") && d.get !== undefined) {
+              const meta = _wmGet(_lazyGetterMeta, d.get);
+              if (meta !== undefined) {
+                ensureLoaded(meta.modName);
+              }
+            }
+          }
+        }
+        return _getOwnPropDescs(target);
+      },
+    }.getOwnPropertyDescriptors;
+    setFnMeta(_wrappedGetOwnPropDescs, "getOwnPropertyDescriptors", 1);
+    safeDefineProperty(_Object, "getOwnPropertyDescriptors", {
+      value: _wrappedGetOwnPropDescs,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
 
   _defineProperty(ops, "_", {
     value: W,

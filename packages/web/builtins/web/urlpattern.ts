@@ -20,9 +20,11 @@
   const _strSlice = W.strSlice;
   const _strIndexOf = W.strIndexOf;
   const _encodeURIComponent = W.encodeURIComponent;
-  const _reExec: any = W.uncurry(_RegExp.prototype.exec);
+  const _Number = W.Number;
+  const _String = W.String;
+  const _reExec: any = W.reExec;
   const _objectCreate = W.objectCreate;
-  const _URL = W.g.URL;
+  const _URL = W.URL;
 
   const _state = new _WeakMap();
 
@@ -53,7 +55,7 @@
   const _reIDStart = new _RegExp("^[\\p{ID_Start}_$]$", "u");
   const _reIDCont = new _RegExp("^[\\p{ID_Continue}_$\\u200C\\u200D]$", "u");
   const _reDigits = new _RegExp("^\\d+$");
-  const _strCodePointAt: any = W.uncurry(String.prototype.codePointAt);
+  const _strCodePointAt: any = W.strCodePointAt;
   function readCodePoint(str: string, i: number): { ch: string; len: number } {
     const cp = _strCodePointAt(str, i);
     if (cp > 0xffff) return { ch: _strSlice(str, i, i + 2), len: 2 };
@@ -142,7 +144,7 @@
         const c = _strCharCodeAt(trimmed, i);
         if (c < 0x30 || c > 0x39) { digits = false; break; }
       }
-      if (digits && Number(trimmed) > 65535) throw new _TypeError("Invalid port: " + trimmed);
+      if (digits && _Number(trimmed) > 65535) throw new _TypeError("Invalid port: " + trimmed);
       return trimmed;
     }
     if (kind === "pathname") {
@@ -373,7 +375,7 @@
             const c = _strCharCodeAt(encoded, k);
             if (c < 0x30 || c > 0x39) { digits = false; break; }
           }
-          if (digits && encoded.length > 0 && Number(encoded) > 65535) {
+          if (digits && encoded.length > 0 && _Number(encoded) > 65535) {
             throw new _TypeError("Invalid port: " + encoded);
           }
         }
@@ -418,7 +420,7 @@
         };
         return;
       }
-      if (name === "") name = String(anonName++);
+      if (name === "") name = _String(anonName++);
       if (seenNames[name]) throw new _TypeError("Duplicate group name: " + name);
       seenNames[name] = true;
       maybeFlushFixed();
@@ -986,7 +988,7 @@
             else break;
           }
           if (leadDigits === "") return null;
-          if (Number(leadDigits) > 65535) return null;
+          if (_Number(leadDigits) > 65535) return null;
           const pProto = vals.protocol !== "" ? vals.protocol : "https";
           const pu = new _URL(pProto + "://example.com:" + leadDigits);
           vals.port = pu.port;

@@ -17,11 +17,13 @@
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
 
-  const _isBlob = W.isBlob;
-  const _isFile = W.isFile;
-  const _blobBytes = W.blobBytes;
-  const _blobType = W.blobType;
-  const _createFileRaw = W.createFileRaw;
+  function _isBlob(v: any): boolean {
+    return W.isBlob ? W.isBlob(v) : false;
+  }
+  function _isFile(v: any): boolean {
+    return W.isFile ? W.isFile(v) : false;
+  }
+  const _dateNow = W.dateNow;
 
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebMethod = W.defineWebMethod;
@@ -34,10 +36,10 @@
     if (_isBlob(value)) {
       if (filename !== undefined) {
         const fname = _toWebIDLString(filename);
-        const lm = _isFile(value) ? W.fileLastModified(value) : W.Date.now();
+        const lm = _isFile(value) ? W.fileLastModified(value) : _dateNow();
         return {
           name,
-          value: _createFileRaw(_blobBytes(value), _blobType(value), fname, lm),
+          value: W.createFileRaw(W.blobBytes(value), W.blobType(value), fname, lm),
         };
       }
       if (_isFile(value)) {
@@ -45,7 +47,7 @@
       }
       return {
         name,
-        value: _createFileRaw(_blobBytes(value), _blobType(value), "blob", W.Date.now()),
+        value: W.createFileRaw(W.blobBytes(value), W.blobType(value), "blob", _dateNow()),
       };
     }
     return { name, value: _toWebIDLString(value) };
@@ -57,7 +59,7 @@
     return [entry.name, entry.value];
   }
 
-  const _IteratorProto = W.getProtoOf(W.getProtoOf([][Symbol.iterator]()));
+  const _IteratorProto = W.IteratorPrototype;
   const _fdIterProto = _objectCreate(_IteratorProto);
   _defineWebMethod(_fdIterProto, "next", function (this: any): any {
     const st = _wmGet(_fdIterState, this);
@@ -248,6 +250,11 @@
   });
 
   W.FormData = FormData;
+  W.formDataAppend = function (fd: any, name: string, value: any): void {
+    const st = _wmGet(_fdState, fd);
+    if (!st) return;
+    _arrSet(st.items, st.len++, makeEntry(name, value));
+  };
   W.isFormData = (v: any): boolean => _wmGet(_fdState, v) !== undefined;
   W.formDataEntries = (v: any): any[] => {
     const st = _wmGet(_fdState, v);

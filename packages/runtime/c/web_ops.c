@@ -643,6 +643,77 @@ static JSValue op_compress_dispatch(JSContext *ctx, JSValueConst this_val, int a
     return call_dispatch_op(ctx, argc, argv, jam_web_compress_dispatch);
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static JSValue read_global_bytecode(JSContext *ctx, uint32_t idx) {
+    uint8_t stack[WEB_OPS_STACK_CAP * 4u];
+    uint8_t *bc = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_global_bytecode(idx, bc, cap, &olen, 1u);
+    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
+        bc = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!bc) {
+            return JS_EXCEPTION;
+        }
+        cap = (size_t)olen;
+        rc = jam_web_global_bytecode(idx, bc, cap, &olen, 1u);
+    }
+    if (rc != 0 || olen == 0u || olen > cap) {
+        if (bc != stack) js_free(ctx, bc);
+        return JS_UNDEFINED;
+    }
+    JSValue obj = JS_ReadObject(ctx, bc, (size_t)olen, JS_READ_OBJ_BYTECODE);
+    if (bc != stack) js_free(ctx, bc);
+    return obj;
+}
+
+static int eval_global_bytecode(JSContext *ctx, uint32_t idx, JSValueConst ops) {
+    JSValue obj = read_global_bytecode(ctx, idx);
+    if (JS_IsException(obj) || JS_IsUndefined(obj)) {
+        return -1;
+    }
+    JSValue factory = JS_EvalFunction(ctx, obj);
+    if (JS_IsException(factory) || !JS_IsFunction(ctx, factory)) {
+        JS_FreeValue(ctx, factory);
+        return -1;
+    }
+    JSValueConst arg = ops;
+    JSValue res = JS_Call(ctx, factory, JS_UNDEFINED, 1, &arg);
+    JS_FreeValue(ctx, factory);
+    if (JS_IsException(res)) {
+        return -1;
+    }
+    JS_FreeValue(ctx, res);
+    return 0;
+}
+
+static JSValue op_load_global(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (!JS_IsObject(this_val)) {
+        return JS_ThrowTypeError(ctx, "invalid ops receiver");
+    }
+    if (argc < 1 || !JS_IsString(argv[0])) {
+        return JS_ThrowTypeError(ctx, "loadGlobal requires string module name");
+    }
+    size_t len = 0u;
+    const char *cs = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!cs) {
+        return JS_EXCEPTION;
+    }
+    int32_t idx = jam_web_global_find(ops_safe_cp((const uint8_t *)cs, len), len);
+    JS_FreeCString(ctx, cs);
+    if (idx < 0 || jam_web_global_is_lazy((uint32_t)idx) == 0) {
+        return JS_ThrowTypeError(ctx, "unknown lazy builtin");
+    }
+    if (eval_global_bytecode(ctx, (uint32_t)idx, this_val) != 0) {
+        return JS_HasException(ctx)
+            ? JS_EXCEPTION
+            : JS_ThrowInternalError(ctx, "failed to load lazy builtin");
+    }
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
@@ -667,6 +738,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("textDecode", 3, op_text_decode),
     JS_CFUNC_DEF("cryptoDispatch", 2, op_crypto_dispatch),
     JS_CFUNC_DEF("compressDispatch", 2, op_compress_dispatch),
+    JS_CFUNC_DEF("loadGlobal", 1, op_load_global),
 };
 
 int jam_qjs_install_web_globals(JSContext *ctx) {
@@ -683,50 +755,14 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
 
     uint32_t count = jam_web_global_count();
     for (uint32_t i = 0u; i < count; i++) {
-        uint8_t stack[WEB_OPS_STACK_CAP * 4u];
-        uint8_t *bc = stack;
-        size_t cap = sizeof(stack);
-        uint64_t olen = 0u;
-        int32_t rc = jam_web_global_bytecode(i, bc, cap, &olen, 1u);
-        if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
-            bc = (uint8_t *)js_malloc(ctx, (size_t)olen);
-            if (!bc) {
-                drain_pending_exc(ctx);
-                JS_FreeValue(ctx, ops);
-                return -1;
-            }
-            cap = (size_t)olen;
-            rc = jam_web_global_bytecode(i, bc, cap, &olen, 1u);
+        if (jam_web_global_is_lazy(i) != 0) {
+            continue;
         }
-        if (rc != 0 || olen == 0u || olen > cap) {
-            if (bc != stack) js_free(ctx, bc);
+        if (eval_global_bytecode(ctx, i, ops) != 0) {
             drain_pending_exc(ctx);
             JS_FreeValue(ctx, ops);
             return -1;
         }
-        JSValue obj = JS_ReadObject(ctx, bc, (size_t)olen, JS_READ_OBJ_BYTECODE);
-        if (bc != stack) js_free(ctx, bc);
-        if (JS_IsException(obj)) {
-            drain_pending_exc(ctx);
-            JS_FreeValue(ctx, ops);
-            return -1;
-        }
-        JSValue factory = JS_EvalFunction(ctx, obj);
-        if (JS_IsException(factory) || !JS_IsFunction(ctx, factory)) {
-            drain_pending_exc(ctx);
-            JS_FreeValue(ctx, factory);
-            JS_FreeValue(ctx, ops);
-            return -1;
-        }
-        JSValueConst arg = ops;
-        JSValue res = JS_Call(ctx, factory, JS_UNDEFINED, 1, &arg);
-        JS_FreeValue(ctx, factory);
-        if (JS_IsException(res)) {
-            drain_pending_exc(ctx);
-            JS_FreeValue(ctx, ops);
-            return -1;
-        }
-        JS_FreeValue(ctx, res);
     }
     JS_FreeValue(ctx, ops);
     return 0;

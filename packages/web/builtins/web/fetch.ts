@@ -49,28 +49,31 @@
   const _dvBuffer = W.dvBuffer;
   const _dvByteOffset = W.dvByteOffset;
   const _dvByteLength = W.dvByteLength;
-  const _taSet: any = W.uncurry(_Uint8Array.prototype.set);
-  const _taSubarray: any = W.uncurry(_Uint8Array.prototype.subarray);
+  const _taSet: any = W.taSet;
+  const _taSubarray: any = W.taSubarray;
+  const _reflectOwnKeys = W.reflectOwnKeys;
+  const _getOwnPropDesc = W.getOwnPropDesc;
+  const _dateNow = W.dateNow;
+  const _reExec = W.reExec;
+  const _uspForEachPair = W.uspForEachPair;
 
-  const _URL = W.g.URL;
-  const _URLSearchParams = W.g.URLSearchParams;
-  const _Blob = W.Blob;
-  const _isBlob = W.isBlob;
-  const _isFile = W.isFile;
-  const _blobBytes = W.blobBytes;
-  const _blobType = W.blobType;
-  const _createBlobRaw = W.createBlobRaw;
-  const _createFileRaw = W.createFileRaw;
-  const _fileName = W.fileName;
-  const _isFormData = W.isFormData;
-  const _formDataEntries = W.formDataEntries;
-  const _FormData = W.FormData;
-  const _ReadableStream = W.ReadableStream;
-  const _ReadableStreamDefaultReader = W.ReadableStreamDefaultReader;
-  const _isReadableStream = W.isReadableStream;
-  const _isReadableStreamDisturbed = W.isReadableStreamDisturbed;
-  const _teeReadableStream = W.teeReadableStream;
-  const _attachResponseStreamPull = W.attachResponseStreamPull;
+  const _URL = W.URL;
+  const _URLSearchParams = W.URLSearchParams;
+  function _isBlob(v: any): boolean {
+    return W.isBlob ? W.isBlob(v) : false;
+  }
+  function _isFile(v: any): boolean {
+    return W.isFile ? W.isFile(v) : false;
+  }
+  function _isFormData(v: any): boolean {
+    return W.isFormData ? W.isFormData(v) : false;
+  }
+  function _isReadableStream(v: any): boolean {
+    return W.isReadableStream ? W.isReadableStream(v) : false;
+  }
+  function _isReadableStreamDisturbed(v: any): boolean {
+    return W.isReadableStreamDisturbed ? W.isReadableStreamDisturbed(v) : false;
+  }
   const _AbortController = W.AbortController;
   const _isAbortSignal = W.isAbortSignal;
 
@@ -532,10 +535,10 @@
       return;
     }
     // WebIDL record<ByteString, ByteString>: ownKeys -> getOwnPropertyDescriptor -> if enumerable, Get -> convert!
-    const ks = Reflect.ownKeys(init);
+    const ks = _reflectOwnKeys(init);
     for (let i = 0; i < ks.length; i++) {
       const k = ks[i];
-      const desc = Object.getOwnPropertyDescriptor(init, k);
+      const desc = _getOwnPropDesc(init, k);
       if (desc && desc.enumerable) {
         const keyStr = toByteString(k, "Header name");
         const valStr = toByteString(init[k], "Header value");
@@ -560,7 +563,7 @@
     }
   }
 
-  const _IteratorProto = _getProtoOf(_getProtoOf([][Symbol.iterator]()));
+  const _IteratorProto = W.IteratorPrototype;
   const _hdrIterProto = _objectCreate(_IteratorProto);
   _defineWebMethod(_hdrIterProto, "next", function (this: any): any {
     const st = _wmGet(_hdrIterState, this);
@@ -683,7 +686,7 @@
     return out;
   }
   function serializeFormData(fd: any, boundary: string): Uint8Array {
-    const entries = _formDataEntries(fd);
+    const entries = W.formDataEntries(fd);
     if (entries.length === 0) return new _Uint8Array(0);
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -694,8 +697,8 @@
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       if (_isBlob(e.value)) {
-        const fname = _isFile(e.value) ? _fileName(e.value) : "blob";
-        const ct = _blobType(e.value) || "application/octet-stream";
+        const fname = _isFile(e.value) ? W.fileName(e.value) : "blob";
+        const ct = W.blobType(e.value) || "application/octet-stream";
         pushBytes(
           utf8Encode(
             "--" + boundary + '\r\nContent-Disposition: form-data; name="' +
@@ -703,7 +706,7 @@
               '"\r\nContent-Type: ' + ct + "\r\n\r\n"
           )
         );
-        pushBytes(_blobBytes(e.value));
+        pushBytes(W.blobBytes(e.value));
         pushBytes(utf8Encode("\r\n"));
       } else {
         pushBytes(
@@ -748,7 +751,8 @@
     const crlf2 = utf8Encode("\r\n\r\n");
     const pos = findBytes(bytes, delim, 0);
     if (pos < 0) throw new _TypeError("Invalid multipart/form-data body.");
-    const fd = new _FormData();
+    W.ensureLoaded("web/formdata");
+    const fd = new W.FormData();
     let cursor = pos + delim.byteLength;
     while (true) {
       if (cursor + 2 <= bytes.byteLength && bytes[cursor] === 0x2d && bytes[cursor + 1] === 0x2d) {
@@ -768,17 +772,19 @@
       let name: string | null = null;
       let filename: string | null = null;
       let partType = "";
-      const lines = hdrStr.split("\r\n");
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
+      let posLine = 0;
+      while (posLine <= hdrStr.length) {
+        const nl = _strIndexOf(hdrStr, "\r\n", posLine);
+        const line = nl < 0 ? _strSlice(hdrStr, posLine) : _strSlice(hdrStr, posLine, nl);
+        posLine = nl < 0 ? hdrStr.length + 1 : nl + 2;
         const col = _strIndexOf(line, ":");
         if (col < 0) continue;
         const hn = asciiLower(normalizeHeaderValue(_strSlice(line, 0, col)));
         const hv = normalizeHeaderValue(_strSlice(line, col + 1));
         if (hn === "content-disposition") {
-          const nm = /name="([^"]*)"/i.exec(hv);
+          const nm = _reExec(/name="([^"]*)"/i, hv);
           if (nm) name = nm[1];
-          const fm = /filename="([^"]*)"/i.exec(hv);
+          const fm = _reExec(/filename="([^"]*)"/i, hv);
           if (fm) filename = fm[1];
         } else if (hn === "content-type") {
           partType = hv;
@@ -786,23 +792,25 @@
       }
       if (name === null) throw new _TypeError("Missing name in multipart/form-data part.");
       if (filename !== null) {
-        fd.append(name, _createFileRaw(partBytes, partType, filename, W.Date.now()));
+        W.ensureLoaded("web/fileapi");
+        W.formDataAppend(fd, name, W.createFileRaw(partBytes, partType, filename, _dateNow()));
       } else {
-        fd.append(name, utf8Decode(partBytes));
+        W.formDataAppend(fd, name, utf8Decode(partBytes));
       }
       cursor = bodyEnd + nextDelim.byteLength;
     }
   }
   function extractBoundary(ct: string): string | null {
-    const m = /;\s*boundary=(?:"([^"]*)"|([^;\s]+))/i.exec(ct);
+    const m = _reExec(/;\s*boundary=(?:"([^"]*)"|([^;\s]+))/i, ct);
     if (!m) return null;
     return m[1] !== undefined ? m[1] : m[2];
   }
 
   // ---- Shared Body extraction & consumption ----
   function streamFromBytes(bytes: Uint8Array, rawHint?: any): any {
+    W.ensureLoaded("web/streams");
     let sent = false;
-    const rs = new _ReadableStream({
+    const rs = new W.ReadableStream({
       type: "bytes",
       pull(controller: any): void {
         if (sent) return;
@@ -812,7 +820,7 @@
         if (controller.byobRequest) controller.byobRequest.respond(0);
       },
     });
-    _attachResponseStreamPull(rs);
+    W.attachResponseStreamPull(rs);
     if (rawHint !== undefined) {
       _defineProperty(rs, "__jamRawBody", {
         value: rawHint,
@@ -825,8 +833,9 @@
   }
 
   function streamFromLazyString(s: string): any {
+    W.ensureLoaded("web/streams");
     let sent = false;
-    const rs = new _ReadableStream({
+    const rs = new W.ReadableStream({
       type: "bytes",
       pull(controller: any): void {
         if (sent) return;
@@ -837,7 +846,7 @@
         if (controller.byobRequest) controller.byobRequest.respond(0);
       },
     });
-    _attachResponseStreamPull(rs);
+    W.attachResponseStreamPull(rs);
     _defineProperty(rs, "__jamRawBody", {
       value: s,
       writable: false,
@@ -861,12 +870,12 @@
 
   function extractBody(object: any): { stream: any; source: any; contentType: string | null; lazyKind?: string; lazyVal?: any; rawHint?: any } {
     if (_isReadableStream(object)) {
-      _attachResponseStreamPull(object);
+      W.attachResponseStreamPull(object);
       return { stream: object, source: null, contentType: null };
     }
     if (_isBlob(object)) {
-      const b = _blobBytes(object);
-      const t = _blobType(object);
+      const b = W.blobBytes(object);
+      const t = W.blobType(object);
       return { stream: null, source: object, contentType: t || null, lazyKind: "bytes", lazyVal: b, rawHint: b };
     }
     if (_isArrayBuffer(object)) {
@@ -947,7 +956,8 @@
       return pResolve(new _Uint8Array(0));
     }
     bodyObj.disturbed = true;
-    const reader = new _ReadableStreamDefaultReader(bodyObj.stream);
+    W.ensureLoaded("web/streams");
+    const reader = new W.ReadableStreamDefaultReader(bodyObj.stream);
     const chunks: Uint8Array[] = [];
     let total = 0;
     function pump(): any {
@@ -1005,10 +1015,11 @@
       }
       return null;
     }
-    const branches = _teeReadableStream(bodyObj.stream, true);
+    W.ensureLoaded("web/streams");
+    const branches = W.teeReadableStream(bodyObj.stream, true);
     bodyObj.stream = branches[0];
-    _attachResponseStreamPull(branches[0]);
-    _attachResponseStreamPull(branches[1]);
+    W.attachResponseStreamPull(branches[0]);
+    W.attachResponseStreamPull(branches[1]);
     if (bodyObj.rawHint !== undefined) {
       _defineProperty(branches[0], "__jamRawBody", { value: bodyObj.rawHint, writable: false, enumerable: false, configurable: true });
       _defineProperty(branches[1], "__jamRawBody", { value: bodyObj.rawHint, writable: false, enumerable: false, configurable: true });
@@ -1046,8 +1057,9 @@
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => {
+        W.ensureLoaded("web/fileapi");
         const mime = asciiLower(getMimeType(st.headersState));
-        return _createBlobRaw(b, mime);
+        return W.createBlobRaw(b, mime);
       });
     }, 0);
     _defineWebMethod(proto, "text", function (this: any): any {
@@ -1073,9 +1085,10 @@
           return parseMultipartFormData(b, boundary);
         }
         if (essence === "application/x-www-form-urlencoded") {
+          W.ensureLoaded("web/formdata");
           const sp = new _URLSearchParams(utf8Decode(b, true));
-          const fd = new _FormData();
-          sp.forEach((v: string, k: string) => fd.append(k, v));
+          const fd = new W.FormData();
+          _uspForEachPair(sp, (k: string, v: string) => W.formDataAppend(fd, k, v));
           return fd;
         }
         throw new _TypeError("Unsupported Content-Type for formData(): " + ct);
@@ -1250,8 +1263,9 @@
       const liveBody = inputReq.bodyObj;
       const liveStream = ensureBodyStream(liveBody);
       // Transfer body to a fresh ReadableStream proxy (Fetch §5.4 step 42) and mark input disturbed.
-      const srcReader = new _ReadableStreamDefaultReader(liveStream);
-      const proxied = new _ReadableStream({
+      W.ensureLoaded("web/streams");
+      const srcReader = new W.ReadableStreamDefaultReader(liveStream);
+      const proxied = new W.ReadableStream({
         pull(controller: any): any {
           return _promiseThen(srcReader.read(), (res: any) => {
             if (res.done) controller.close();
@@ -1262,7 +1276,7 @@
           return srcReader.cancel(reason);
         },
       });
-      _attachResponseStreamPull(proxied);
+      W.attachResponseStreamPull(proxied);
       inputReq.bodyObj = { stream: liveStream, source: liveBody.source, disturbed: true };
       bodyObj = { stream: proxied, source: liveBody.source, disturbed: false };
     }

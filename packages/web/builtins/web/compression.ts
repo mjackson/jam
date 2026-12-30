@@ -25,9 +25,10 @@
   const _dvBuffer = W.dvBuffer;
   const _dvByteOffset = W.dvByteOffset;
   const _dvByteLength = W.dvByteLength;
-  const _taSet: any = W.uncurry(_Uint8Array.prototype.set);
-  const _taSubarray: any = W.uncurry(_Uint8Array.prototype.subarray);
-  const _TransformStream = W.g.TransformStream;
+  const _taSet: any = W.taSet;
+  const _taSubarray: any = W.taSubarray;
+  W.ensureLoaded("web/streams");
+  const _TransformStream = W.TransformStream;
   const _opsCompressDispatch = ops.compressDispatch;
 
   function parseFormat(v: any): number {
