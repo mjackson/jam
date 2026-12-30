@@ -65,7 +65,7 @@ priv fn check_inst_invariants(inst: IrInst, m: IrModule, f: IrFunction, mut defs
             check_def(dst_rc, nv, mut defs) && check_def(dst_str, nv, mut defs)
         },
         .StrRepeat { dst, src, count, .. } => check_use(src, nv) && check_use(count, nv) && check_def(dst, nv, mut defs),
-        .StructAlloc { dst, shape_id } => shape_id < nsh && check_def(dst, nv, mut defs),
+        .StructAlloc { dst, shape_id, .. } => shape_id < nsh && check_def(dst, nv, mut defs),
         .StructGet { dst, obj, shape_id, field_idx, .. } => {
             shape_id < nsh && field_idx < m.shapes[shape_id].fields.len()
                 && check_use(obj, nv) && check_def(dst, nv, mut defs)
@@ -110,10 +110,20 @@ priv fn check_ir_module_invariants(m: IrModule) -> bool {
     for f in m.functions {
         if f.blocks.is_empty() { return false }
         let nblocks = f.blocks.len()
+        let has_await = fn_has_await(f)
+        let loop_blocks = find_loop_body_blocks(f)
         let defs: Set<u64> = Set.new()
         for b in f.blocks {
             for inst in b.insts {
                 if !check_inst_invariants(inst, m, f, mut defs) { return false }
+                if inst is .StructAlloc { shape_id, tier, .. } {
+                    if tier == .Stack {
+                        if has_await || loop_blocks.contains(b.id) { return false }
+                        if shape_id >= m.shapes.len() { return false }
+                        let bsz = m.shapes[shape_id].byte_size
+                        if bsz == 0 || bsz > 256 { return false }
+                    }
+                }
             }
             match b.term {
                 .Br { target } => {
@@ -183,8 +193,254 @@ test "verify: lowered workers preserve IR CFG/SSA/bounds invariants and forbid l
         }
         let m = m_opt ?? { return false }
         if !check_ir_module_invariants(m) { return false }
+        if !no_raw_ptr_reaches_qjs(m) { return false }
         let ll = emit_llvm_ir(mut m)
         if ll.contains("@llvm.memset") || ll.contains("@llvm.memcpy") { return false }
         true
     }
+}
+
+priv fn count_struct_alloc_tiers(m: IrModule) -> (u64, u64) {
+    let stack_n: u64 = 0
+    let arena_n: u64 = 0
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .StructAlloc { tier, .. } {
+                    if tier == .Stack { stack_n += 1 } else { arena_n += 1 }
+                }
+            }
+        }
+    }
+    (stack_n, arena_n)
+}
+
+priv fn no_raw_ptr_reaches_qjs(m: IrModule) -> bool {
+    for f in m.functions {
+        let raw_ptrs: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .StructAlloc { dst, .. } | .ArrayNew { dst, .. } => { raw_ptrs.insert(dst) },
+                    _ => {},
+                }
+            }
+        }
+        // Propagate raw_ptrs through StoreLocal/LoadLocal.
+        let bad_slots: Set<u64> = Set.new()
+        let changed = true
+        while changed {
+            changed = false
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .StoreLocal { slot, src, .. } => {
+                            if raw_ptrs.contains(src) && !bad_slots.contains(slot) {
+                                bad_slots.insert(slot)
+                                changed = true
+                            }
+                        },
+                        .LoadLocal { dst, slot, .. } => {
+                            if bad_slots.contains(slot) && !raw_ptrs.contains(dst) {
+                                raw_ptrs.insert(dst)
+                                changed = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .GuardF64Add { lhs_val, rhs_f64, .. } => {
+                        if raw_ptrs.contains(lhs_val) || raw_ptrs.contains(rhs_f64) { return false }
+                    },
+                    .JamValToStr { src, .. } => {
+                        if raw_ptrs.contains(src) { return false }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    true
+}
+
+test "escape: promotes non-escaping local struct and URL to Stack, keeps escaping/loop/await/oversized in RequestArena" {
+    // Non-escaping local struct in sync helper + non-escaping URL in non-awaiting async fetch.
+    let local_src = r#"
+interface Pt { x: number; y: number; }
+function sumPt(a: number, b: number): number {
+  const p: Pt = { x: a, y: b };
+  return p.x + p.y;
+}
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const u = new URL(req.url, "http://localhost");
+    const v = sumPt(1, 2);
+    return Response.json({ p: u.pathname, v });
+  }
+};
+"#
+    let local_m = lower_worker_source("/esc_local.ts", local_src)?
+    assert(check_ir_module_invariants(local_m))
+    assert(no_raw_ptr_reaches_qjs(local_m))
+    let (stk_n, arn_n) = count_struct_alloc_tiers(local_m)
+    // p (sumPt) + u (new URL) + Response.json object literal = 3 promoted Stack structs.
+    assert(stk_n == 3)
+    assert(arn_n == 0)
+    let local_ll = emit_llvm_ir(mut local_m)
+    assert(local_ll.contains("%stack_obj_"))
+    assert(local_ll.contains("@.str_oom_err"))
+    assert(!local_ll.contains("@llvm.memset"))
+    // Check nonnull elimination: no null-check branch labels (`fg_n_`/`fs_n_`) for guaranteed-nonnull struct accesses.
+    assert(!local_ll.contains("fg_n_"))
+    assert(!local_ll.contains("fs_n_"))
+
+    // Returned struct escapes.
+    let ret_src = r#"
+interface Pt { x: number; y: number; }
+function makePt(a: number): Pt {
+  const p: Pt = { x: a, y: a };
+  return p;
+}
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    const p = makePt(3);
+    return Response.json({ x: p.x });
+  }
+};
+"#
+    let ret_m = lower_worker_source("/esc_ret.ts", ret_src)?
+    assert(check_ir_module_invariants(ret_m))
+    assert(no_raw_ptr_reaches_qjs(ret_m))
+    let (ret_stk, ret_arn) = count_struct_alloc_tiers(ret_m)
+    // Returned `p` in `makePt` stays in RequestArena; `Response.json({ x: p.x })` temp promotes to Stack.
+    assert(ret_stk == 1)
+    assert(ret_arn == 1)
+
+    // Struct passed to CallDirect escapes.
+    let call_src = r#"
+interface Pt { x: number; y: number; }
+function readX(p: Pt): number { return p.x; }
+function caller(a: number): number {
+  const p: Pt = { x: a, y: 1 };
+  return readX(p);
+}
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    return Response.json({ v: caller(4) });
+  }
+};
+"#
+    let call_m = lower_worker_source("/esc_call.ts", call_src)?
+    assert(check_ir_module_invariants(call_m))
+    let (call_stk, call_arn) = count_struct_alloc_tiers(call_m)
+    // `p` in `caller` stays in RequestArena; `Response.json({ v: ... })` temp promotes to Stack.
+    assert(call_stk == 1)
+    assert(call_arn == 1)
+
+    // Struct stored into another struct escapes.
+    let nest_src = r#"
+interface Inner { x: number; }
+interface Outer { inner: Inner; }
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    const inner: Inner = { x: 7 };
+    const outer: Outer = { inner };
+    return Response.json({ v: outer.inner.x });
+  }
+};
+"#
+    let nest_m = lower_worker_source("/esc_nest.ts", nest_src)?
+    assert(check_ir_module_invariants(nest_m))
+    let (nest_stk, nest_arn) = count_struct_alloc_tiers(nest_m)
+    // `inner` escapes into `outer` (RequestArena); `outer` + `Response.json` temp promote to Stack.
+    assert(nest_stk == 2)
+    assert(nest_arn == 1)
+
+    // Struct allocated inside a loop body stays in RequestArena.
+    let loop_src = r#"
+interface Pt { x: number; }
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    let s = 0;
+    for (let i = 0; i < 4; i++) {
+      const p: Pt = { x: i };
+      s += p.x;
+    }
+    return Response.json({ s });
+  }
+};
+"#
+    let loop_m = lower_worker_source("/esc_loop.ts", loop_src)?
+    assert(check_ir_module_invariants(loop_m))
+    let (loop_stk, loop_arn) = count_struct_alloc_tiers(loop_m)
+    // Loop-body `p` stays in RequestArena; `Response.json` temp promotes to Stack.
+    assert(loop_stk == 1)
+    assert(loop_arn == 1)
+
+    // Struct allocated inside an async function with `await` stays in RequestArena.
+    let await_src = r#"
+interface Pt { x: number; }
+async function tick(): Promise<number> { return 1; }
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    const p: Pt = { x: 5 };
+    const d = await tick();
+    return Response.json({ v: p.x + d });
+  }
+};
+"#
+    let await_m = lower_worker_source("/esc_await.ts", await_src)?
+    assert(check_ir_module_invariants(await_m))
+    let (await_stk, await_arn) = count_struct_alloc_tiers(await_m)
+    assert(await_stk == 0)
+    assert(await_arn == 2)
+
+    // Struct with byte_size > 256 stays in RequestArena (17 * 16 = 272 bytes).
+    let big_src = r#"
+interface Big {
+  s0: string; s1: string; s2: string; s3: string; s4: string; s5: string;
+  s6: string; s7: string; s8: string; s9: string; s10: string; s11: string;
+  s12: string; s13: string; s14: string; s15: string; s16: string;
+}
+export default {
+  async fetch(_req: Request): Promise<Response> {
+    const b: Big = {
+      s0: "a", s1: "b", s2: "c", s3: "d", s4: "e", s5: "f",
+      s6: "g", s7: "h", s8: "i", s9: "j", s10: "k", s11: "l",
+      s12: "m", s13: "n", s14: "o", s15: "p", s16: "q",
+    };
+    return Response.json({ s: b.s0 });
+  }
+};
+"#
+    let big_m = lower_worker_source("/esc_big.ts", big_src)?
+    assert(check_ir_module_invariants(big_m))
+    let (big_stk, big_arn) = count_struct_alloc_tiers(big_m)
+    // Oversized `b` stays in RequestArena; `Response.json` temp promotes to Stack.
+    assert(big_stk == 1)
+    assert(big_arn == 1)
+}
+
+test "verify: no Stack or RequestArena raw pointer ever reaches Qjs* ops across lowered modules" {
+    let f = IrFunction { name: "qjs_check", param_count: 0, ret_ty: .F64, is_async: false, is_fetch_entry: false }
+    let b0 = new_block(mut f, "entry")
+    let dst_s = new_val(mut f, .Struct { shape_id: 0 })
+    emit_inst(mut f, b0, IrInst.StructAlloc { dst: dst_s, shape_id: 0 })
+    let dst_j = new_val(mut f, .Str)
+    emit_inst(mut f, b0, IrInst.JamValToStr { dst: dst_j, src: dst_s })
+    let z = new_val(mut f, .F64)
+    emit_inst(mut f, b0, IrInst.ConstF64 { dst: z, val: 0.0 })
+    f.blocks[b0].term = IrTerm.Ret { val: .Some(z), ty: .F64 }
+    let shapes: Vec<IrShape> = [IrShape { id: 0, name: "S", fields: [], byte_size: 16 }]
+    run_escape_analysis(mut f, shapes)
+    // Because dst_s reaches JamValToStr, it MUST remain RequestArena (never promoted to Stack).
+    assert(f.blocks[b0].insts[0] is .StructAlloc { tier: .RequestArena, .. })
+
+    let mod_bad = IrModule { shapes: move shapes, functions: [move f] }
+    assert(!no_raw_ptr_reaches_qjs(mod_bad))
 }
