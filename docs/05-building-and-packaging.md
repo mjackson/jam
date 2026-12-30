@@ -69,8 +69,6 @@ Unlike a standalone executable or container image, a `.jam` file is a tiny, self
 - **Hardened layout:** Zero writable globals, zero relocations, and zero undefined external symbols.
 - **Integrity-verified:** Carries a `JAM1` header and SHA-256 digest checked automatically at both build time and load time.
 
-See [DESIGN.md](../DESIGN.md) for the full `JAM1` binary layout and linker specification.
-
 ## Automatic Supply-Chain Guardrails
 
 Whenever Jam compiles source files (via `jam build` or direct `jam serve`), it applies two build-time security checks automatically:

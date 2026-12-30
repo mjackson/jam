@@ -28,7 +28,6 @@ Zero-JIT, isolated JavaScript workers in under 1ms. `jam` compiles TypeScript an
 
 - [Examples](../examples/) — Runnable worker apps (`hello`, `aot-compute`, `web-api`, `multi-file`).
 - [Benchmarks](../bench/README.md) — Latest benchmark summary, raw results, and reproduction instructions.
-- [Architecture Design (DESIGN.md)](../DESIGN.md) — System internals, TypeScript frontend, LLVM IR lowering, memory model, isolation, IPC protocol, and host networking engine.
 - [Development Guide](../DEVELOPMENT.md) — Building `jam` from source, running tests, conformance suites, and benchmarks.
 
 ---
