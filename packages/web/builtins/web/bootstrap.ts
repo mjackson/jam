@@ -226,6 +226,9 @@
         this.body = "";
       } else if (isUint8ArrayBrand(body) || isArrayBufferBrand(body) || _isView(body)) {
         this.body = toU8(body);
+      } else if (ops._.isReadableStream && ops._.isReadableStream(body)) {
+        ops._.attachResponseStreamPull(body);
+        this.body = body;
       } else if (
         typeof body === "object" &&
         _hasOwn(body, "__jamStreamPull") &&
