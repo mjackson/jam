@@ -713,7 +713,7 @@ static JSValue qjs_fetch_on_reject(
     return JS_UNDEFINED;
 }
 
-static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_globals) {
+static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int web_mode) {
     if (!rt || !rt->rt) {
         return NULL;
     }
@@ -747,7 +747,7 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
 
-    if (install_web_globals && jam_qjs_install_web_globals(ctx) != 0) {
+    if (web_mode != 0 && jam_qjs_install_web_globals(ctx, web_mode == 2) != 0) {
         jam_qjs_context_free(wrap);
         return NULL;
     }
@@ -756,6 +756,14 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
 
 JamQjsContext *jam_qjs_context_new(JamQjsRuntime *rt) {
     return qjs_context_new_impl(rt, 1);
+}
+
+JamQjsContext *jam_qjs_context_new_prewarm(JamQjsRuntime *rt) {
+    return qjs_context_new_impl(rt, 2);
+}
+
+void jam_qjs_immortalize_prefork(JamQjsRuntime *rt) {
+    if (rt && rt->rt) JS_ImmortalizePrefork(rt->rt);
 }
 
 JamQjsContext *jam_qjs_context_new_bare(JamQjsRuntime *rt) {

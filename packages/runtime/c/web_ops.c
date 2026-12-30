@@ -799,7 +799,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("loadGlobal", 1, op_load_global),
 };
 
-int jam_qjs_install_web_globals(JSContext *ctx) {
+int jam_qjs_install_web_globals(JSContext *ctx, int prewarm_all) {
     JSValue ops = JS_NewObjectProto(ctx, JS_NULL);
     if (JS_IsException(ops)) {
         drain_pending_exc(ctx);
@@ -842,6 +842,51 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
             JS_FreeValue(ctx, ops);
             return -1;
         }
+    }
+    if (prewarm_all != 0) {
+        JS_RunGC(JS_GetRuntime(ctx));
+        JSValue w_obj = JS_GetPropertyStr(ctx, ops, "_");
+        JSValue ensure_fn = JS_IsObject(w_obj) ? JS_GetPropertyStr(ctx, w_obj, "ensureLoaded") : JS_UNDEFINED;
+        if (!JS_IsFunction(ctx, ensure_fn)) {
+            drain_pending_exc(ctx);
+            JS_FreeValue(ctx, ensure_fn);
+            JS_FreeValue(ctx, w_obj);
+            JS_FreeValue(ctx, ops);
+            return -1;
+        }
+        static const char *const kPrewarmMods[] = {
+            "web/streams",
+            "web/encoding_streams",
+            "web/compression",
+            "web/crypto",
+            "web/fileapi",
+            "web/formdata",
+            "web/clone",
+            "web/urlpattern",
+        };
+        for (size_t k = 0u; k < sizeof(kPrewarmMods) / sizeof(kPrewarmMods[0]); k++) {
+            JSValue name_val = JS_NewString(ctx, kPrewarmMods[k]);
+            if (JS_IsException(name_val)) {
+                drain_pending_exc(ctx);
+                JS_FreeValue(ctx, ensure_fn);
+                JS_FreeValue(ctx, w_obj);
+                JS_FreeValue(ctx, ops);
+                return -1;
+            }
+            JSValueConst call_arg = name_val;
+            JSValue r = JS_Call(ctx, ensure_fn, JS_UNDEFINED, 1, &call_arg);
+            JS_FreeValue(ctx, name_val);
+            if (JS_IsException(r)) {
+                drain_pending_exc(ctx);
+                JS_FreeValue(ctx, ensure_fn);
+                JS_FreeValue(ctx, w_obj);
+                JS_FreeValue(ctx, ops);
+                return -1;
+            }
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, ensure_fn);
+        JS_FreeValue(ctx, w_obj);
     }
     JS_FreeValue(ctx, ops);
     return 0;

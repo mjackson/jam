@@ -11,7 +11,7 @@ extern "C" {
 
 /* Install minimal precompiled Web globals (`packages/web/builtins/web/bootstrap.ts`)
  * wired to a private non-global `ops` object backed by pure-Blood `@c_fn` entrypoints. */
-int jam_qjs_install_web_globals(JSContext *ctx);
+int jam_qjs_install_web_globals(JSContext *ctx, int prewarm_all);
 
 /* Reset post-fork per-worker PRNG seed and performance clock origin. */
 void jam_web_ops_post_fork_reset(void);

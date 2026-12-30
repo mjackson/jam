@@ -339,6 +339,11 @@ typedef struct JSClass {
     const JSClassExoticMethods *exotic;
 } JSClass;
 
+typedef struct JSImmortalNonGC {
+    void *ptr;
+    uint8_t is_str;
+} JSImmortalNonGC;
+
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
@@ -368,6 +373,12 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
     struct list_head gc_zero_ref_count_list;
     struct list_head tmp_obj_list; /* used during GC */
+    struct list_head immortal_gc_obj_list;
+    JSImmortalNonGC *immortal_non_gc;
+    size_t immortal_non_gc_count;
+    size_t immortal_non_gc_cap;
+    size_t immortal_malloc_size;
+    bool has_immortal;
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -510,14 +521,21 @@ static inline JSMallocBlockHeader *js_rc(const void *p) {
 #define JS_GC_TYPE(p)   (js_rc(p)->gc_obj_type)
 #define JS_GC_MARK(p)   (js_rc(p)->mark)
 
-// With QJS_ENABLE_REF_COUNT_SATURATION, counts that reach INT_MAX stay there.
-#ifdef QJS_ENABLE_REF_COUNT_SATURATION
-#define JS_REF_COUNT_INC(p) (JS_REF_COUNT(p) += (JS_REF_COUNT(p) != INT_MAX))
-#define JS_REF_COUNT_DEC(p) (JS_REF_COUNT(p) -= (JS_REF_COUNT(p) != INT_MAX))
-#else
-#define JS_REF_COUNT_INC(p) (++JS_REF_COUNT(p))
-#define JS_REF_COUNT_DEC(p) (--JS_REF_COUNT(p))
-#endif
+// Immortal (INT_MAX) objects never write to ref_count, avoiding CoW faults across fork().
+static inline int js_ref_count_inc(void *p) {
+    int *rc = &JS_REF_COUNT(p);
+    if (likely(*rc != INT_MAX))
+        return ++(*rc);
+    return INT_MAX;
+}
+static inline int js_ref_count_dec(void *p) {
+    int *rc = &JS_REF_COUNT(p);
+    if (likely(*rc != INT_MAX))
+        return --(*rc);
+    return INT_MAX;
+}
+#define JS_REF_COUNT_INC(p) js_ref_count_inc(p)
+#define JS_REF_COUNT_DEC(p) js_ref_count_dec(p)
 
 /* bigint */
 typedef int32_t js_slimb_t;
@@ -1748,8 +1766,15 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
         }
 #endif
         JS_RunGC(rt);
-        rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
-            (rt->malloc_state.malloc_size >> 1);
+        {
+            size_t live_mortal = (rt->malloc_state.malloc_size > rt->immortal_malloc_size)
+                ? (rt->malloc_state.malloc_size - rt->immortal_malloc_size) : 0;
+            size_t pad = live_mortal >> 1;
+            if (pad < 256u * 1024u)
+                pad = 256u * 1024u;
+            rt->malloc_gc_threshold = (rt->malloc_state.malloc_size <= SIZE_MAX - pad)
+                ? (rt->malloc_state.malloc_size + pad) : SIZE_MAX;
+        }
     }
 }
 
@@ -2416,6 +2441,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
     init_list_head(&rt->gc_zero_ref_count_list);
+    init_list_head(&rt->immortal_gc_obj_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -2827,6 +2853,10 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
+static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s);
+
+static void gc_free_immortal(JSRuntime *rt);
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
     struct list_head *el, *el1;
@@ -2845,6 +2875,9 @@ void JS_FreeRuntime(JSRuntime *rt)
     init_list_head(&rt->job_list);
 
     JS_RunGC(rt);
+    if (rt->has_immortal) {
+        gc_free_immortal(rt);
+    }
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     /* leaking objects */
@@ -3858,7 +3891,8 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
     }
 
     if (str) {
-        if (str->atom_type == 0 && str->kind == JS_STRING_KIND_NORMAL) {
+        if (str->atom_type == 0 && str->kind == JS_STRING_KIND_NORMAL &&
+            JS_REF_COUNT(str) != INT_MAX) {
             p = str;
             p->atom_type = atom_type;
         } else {
@@ -5738,7 +5772,7 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
     if (string_buffer_concat_value(b, rope))
         goto fail;
     ret = string_buffer_end(b);
-    if (JS_REF_COUNT(r) > 1) {
+    if (JS_REF_COUNT(r) > 1 && JS_REF_COUNT(r) != INT_MAX) {
         /* update the rope so that it won't need to be linearized again */
         JS_FreeValue(ctx, r->left);
         JS_FreeValue(ctx, r->right);
@@ -7851,6 +7885,307 @@ void JS_RunGC(JSRuntime *rt)
 
     /* free the GC objects in a cycle */
     gc_free_cycles(rt);
+}
+
+static int immortal_record_non_gc(JSRuntime *rt, void *ptr, uint8_t is_str)
+{
+    if (rt->immortal_non_gc_count == rt->immortal_non_gc_cap) {
+        size_t ncap = rt->immortal_non_gc_cap == 0 ? 64 : rt->immortal_non_gc_cap * 2;
+        if (ncap <= rt->immortal_non_gc_cap || ncap > SIZE_MAX / sizeof(*rt->immortal_non_gc))
+            return -1;
+        JSImmortalNonGC *narr = js_realloc_rt(rt, rt->immortal_non_gc, ncap * sizeof(*narr));
+        if (!narr)
+            return -1;
+        rt->immortal_non_gc = narr;
+        rt->immortal_non_gc_cap = ncap;
+    }
+    rt->immortal_non_gc[rt->immortal_non_gc_count].ptr = ptr;
+    rt->immortal_non_gc[rt->immortal_non_gc_count].is_str = is_str;
+    rt->immortal_non_gc_count++;
+    return 0;
+}
+
+static int immortalize_string_ptr(JSRuntime *rt, JSString *s)
+{
+    if (!s || s->atom_type != 0 || JS_REF_COUNT(s) == INT_MAX)
+        return 0;
+    if (s->kind == JS_STRING_KIND_SLICE) {
+        JSStringSlice *slice = (void *)&s[1];
+        if (immortalize_string_ptr(rt, slice->parent) != 0)
+            return -1;
+    }
+    if (immortal_record_non_gc(rt, s, 1) != 0)
+        return -1;
+    JS_REF_COUNT(s) = INT_MAX;
+    return 0;
+}
+
+static int immortalize_val(JSRuntime *rt, JSValue val)
+{
+    if (!JS_VALUE_HAS_REF_COUNT(val))
+        return 0;
+    uint32_t tag = JS_VALUE_GET_TAG(val);
+    if (tag == JS_TAG_STRING) {
+        return immortalize_string_ptr(rt, JS_VALUE_GET_STRING(val));
+    } else if (tag == JS_TAG_BIG_INT) {
+        void *p = JS_VALUE_GET_PTR(val);
+        if (JS_REF_COUNT(p) != INT_MAX) {
+            if (immortal_record_non_gc(rt, p, 0) != 0)
+                return -1;
+            JS_REF_COUNT(p) = INT_MAX;
+        }
+    } else if (tag == JS_TAG_STRING_ROPE) {
+        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
+        if (JS_REF_COUNT(r) != INT_MAX) {
+            if (immortalize_val(rt, r->left) != 0 ||
+                immortalize_val(rt, r->right) != 0 ||
+                immortal_record_non_gc(rt, r, 0) != 0)
+                return -1;
+            JS_REF_COUNT(r) = INT_MAX;
+        }
+    }
+    return 0;
+}
+
+static void immortalize_gc_children(JSRuntime *rt, JSGCObjectHeader *gp)
+{
+    switch (JS_GC_TYPE(gp)) {
+    case JS_GC_OBJ_TYPE_JS_OBJECT: {
+        JSObject *p = (JSObject *)gp;
+        JSShape *sh = p->shape;
+        JSShapeProperty *prs = get_shape_prop(sh);
+        uint32_t i;
+        for (i = 0; i < sh->prop_count; i++) {
+            if (prs->atom != JS_ATOM_NULL && !(prs->flags & JS_PROP_TMASK))
+                immortalize_val(rt, p->prop[i].u.value);
+            prs++;
+        }
+        switch (p->class_id) {
+        case JS_CLASS_ARRAY:
+        case JS_CLASS_ARGUMENTS:
+            if (p->fast_array) {
+                for (i = 0; i < p->u.array.count; i++)
+                    immortalize_val(rt, p->u.array.u.values[i]);
+            }
+            break;
+        case JS_CLASS_STRING:
+        case JS_CLASS_NUMBER:
+        case JS_CLASS_BOOLEAN:
+        case JS_CLASS_BIG_INT:
+        case JS_CLASS_SYMBOL:
+        case JS_CLASS_DATE:
+        case JS_CLASS_ERROR:
+            immortalize_val(rt, p->u.object_data);
+            break;
+        case JS_CLASS_BOUND_FUNCTION:
+            if (p->u.bound_function) {
+                JSBoundFunction *bf = p->u.bound_function;
+                int j;
+                immortalize_val(rt, bf->func_obj);
+                immortalize_val(rt, bf->this_val);
+                for (j = 0; j < bf->argc; j++)
+                    immortalize_val(rt, bf->argv[j]);
+            }
+            break;
+        case JS_CLASS_C_FUNCTION_DATA:
+            if (p->u.c_function_data_record) {
+                JSCFunctionDataRecord *dr = p->u.c_function_data_record;
+                int j;
+                for (j = 0; j < dr->data_len; j++)
+                    immortalize_val(rt, dr->data[j]);
+            }
+            break;
+        case JS_CLASS_REGEXP:
+            immortalize_string_ptr(rt, p->u.regexp.bytecode);
+            immortalize_string_ptr(rt, p->u.regexp.pattern);
+            break;
+        case JS_CLASS_MAP:
+        case JS_CLASS_SET:
+        case JS_CLASS_WEAKMAP:
+        case JS_CLASS_WEAKSET:
+            if (p->u.map_state) {
+                struct list_head *mel;
+                list_for_each(mel, &p->u.map_state->records) {
+                    JSMapRecord *mr = list_entry(mel, JSMapRecord, link);
+                    if (!mr->empty) {
+                        immortalize_val(rt, mr->key);
+                        immortalize_val(rt, mr->value);
+                    }
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        break;
+    }
+    case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE: {
+        JSFunctionBytecode *b = (JSFunctionBytecode *)gp;
+        int j;
+        for (j = 0; j < b->cpool_count; j++)
+            immortalize_val(rt, b->cpool[j]);
+        break;
+    }
+    case JS_GC_OBJ_TYPE_VAR_REF: {
+        JSVarRef *vr = (JSVarRef *)gp;
+        if (vr->is_detached)
+            immortalize_val(rt, *vr->pvalue);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void JS_ImmortalizePrefork(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+    JSGCObjectHeader *p;
+    int i;
+
+    if (!rt || rt->has_immortal)
+        return;
+    JS_RunGC(rt);
+    for (i = 0; i < rt->atom_size; i++) {
+        JSAtomStruct *a = rt->atom_array[i];
+        if (!atom_is_free(a))
+            JS_REF_COUNT(a) = INT_MAX;
+    }
+    list_for_each(el, &rt->gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        immortalize_gc_children(rt, p);
+    }
+    list_for_each_safe(el, el1, &rt->gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        JS_REF_COUNT(p) = INT_MAX;
+        JS_GC_MARK(p) = 0;
+        list_del(&p->link);
+        list_add_tail(&p->link, &rt->immortal_gc_obj_list);
+    }
+    rt->has_immortal = true;
+    rt->immortal_malloc_size = rt->malloc_state.malloc_size;
+}
+
+static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s);
+
+static void gc_free_immortal(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+    JSGCObjectHeader *p;
+    size_t k;
+    int i;
+
+    /* Phase A: drain mortal objects while immortal shells remain INT_MAX. */
+    list_for_each_safe(el, el1, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        if (JS_REF_COUNT(ctx) != INT_MAX)
+            continue;
+        js_free_modules(ctx, JS_FREE_MODULE_ALL);
+        JS_FreeValue(ctx, ctx->global_obj);
+        JS_FreeValue(ctx, ctx->global_var_obj);
+        JS_FreeValue(ctx, ctx->throw_type_error);
+        JS_FreeValue(ctx, ctx->eval_obj);
+        JS_FreeValue(ctx, ctx->array_proto_values);
+        for (i = 0; i < JS_NATIVE_ERROR_COUNT; i++)
+            JS_FreeValue(ctx, ctx->native_error_proto[i]);
+        JS_FreeValue(ctx, ctx->error_ctor);
+        JS_FreeValue(ctx, ctx->error_back_trace);
+        JS_FreeValue(ctx, ctx->error_prepare_stack);
+        JS_FreeValue(ctx, ctx->error_stack_trace_limit);
+        for (i = 0; i < rt->class_count; i++)
+            JS_FreeValue(ctx, ctx->class_proto[i]);
+        js_free_rt(rt, ctx->class_proto);
+        JS_FreeValue(ctx, ctx->iterator_ctor);
+        JS_FreeValue(ctx, ctx->iterator_ctor_getset);
+        JS_FreeValue(ctx, ctx->async_iterator_proto);
+        JS_FreeValue(ctx, ctx->promise_ctor);
+        JS_FreeValue(ctx, ctx->array_ctor);
+        JS_FreeValue(ctx, ctx->regexp_ctor);
+        JS_FreeValue(ctx, ctx->function_ctor);
+        JS_FreeValue(ctx, ctx->function_proto);
+        js_free_shape_null(rt, ctx->array_shape);
+        js_free_shape_null(rt, ctx->arguments_shape);
+        js_free_shape_null(rt, ctx->mapped_arguments_shape);
+        js_free_shape_null(rt, ctx->regexp_shape);
+        js_free_shape_null(rt, ctx->regexp_result_shape);
+        list_del(&ctx->link);
+    }
+
+    rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;
+    list_for_each_safe(el, el1, &rt->immortal_gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ||
+            JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            free_gc_object(rt, p);
+        } else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
+            JSAsyncFunctionData *s = (JSAsyncFunctionData *)p;
+            js_async_function_terminate(rt, s);
+            JS_FreeValueRT(rt, s->resolving_funcs[0]);
+            JS_FreeValueRT(rt, s->resolving_funcs[1]);
+            s->resolving_funcs[0] = JS_UNDEFINED;
+            s->resolving_funcs[1] = JS_UNDEFINED;
+        }
+    }
+    /* Drain detached JSVarRefs after coroutines close their open var_refs. */
+    list_for_each_safe(el, el1, &rt->immortal_gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF) {
+            JSVarRef *vr = (JSVarRef *)p;
+            if (vr->is_detached) {
+                JS_FreeValueRT(rt, *vr->pvalue);
+                *vr->pvalue = JS_UNDEFINED;
+            }
+        }
+    }
+    rt->gc_phase = JS_GC_PHASE_NONE;
+    JS_RunGC(rt);
+
+    /* Phase B: release immortal shells and recorded non-GC values. */
+    list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        js_free_rt(rt, p);
+    }
+    init_list_head(&rt->gc_zero_ref_count_list);
+
+    list_for_each_safe(el, el1, &rt->immortal_gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        switch (JS_GC_TYPE(p)) {
+        case JS_GC_OBJ_TYPE_SHAPE: {
+            JSShape *sh = (JSShape *)p;
+            if (sh->is_hashed)
+                js_shape_hash_unlink(rt, sh);
+            remove_gc_object(&sh->header);
+            js_free_rt(rt, get_alloc_from_shape(sh));
+            break;
+        }
+        case JS_GC_OBJ_TYPE_VAR_REF:
+        case JS_GC_OBJ_TYPE_JS_CONTEXT:
+        case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+        default:
+            remove_gc_object(p);
+            js_free_rt(rt, p);
+            break;
+        }
+    }
+    JS_RunGC(rt);
+
+    for (k = 0; k < rt->immortal_non_gc_count; k++) {
+        void *ptr = rt->immortal_non_gc[k].ptr;
+        if (rt->immortal_non_gc[k].is_str) {
+            JSString *s = ptr;
+#ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+            list_del(&s->link);
+#endif
+            if (s->kind == JS_STRING_KIND_INDIRECT)
+                js_free_rt(rt, strv(s));
+        }
+        js_free_rt(rt, ptr);
+    }
+    js_free_rt(rt, rt->immortal_non_gc);
+    rt->immortal_non_gc = NULL;
+    rt->immortal_non_gc_count = 0;
+    rt->immortal_non_gc_cap = 0;
+    rt->has_immortal = false;
 }
 
 /* Return false if not an object or if the object has already been
@@ -10613,6 +10948,11 @@ static JSProperty *add_property(JSContext *ctx,
             js_free_shape(ctx->rt, p->shape);
             p->shape = new_sh;
         }
+    } else if (JS_REF_COUNT(sh) == INT_MAX) {
+        new_sh = js_clone_shape(ctx, sh);
+        if (!new_sh)
+            return NULL;
+        p->shape = new_sh;
     }
     assert(JS_REF_COUNT(p->shape) == 1);
     if (add_shape_property(ctx, &p->shape, p, prop, prop_flags))
@@ -11619,6 +11959,15 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             js_shape_hash_unlink(ctx->rt, sh);
             sh->is_hashed = false;
         }
+    } else if (JS_REF_COUNT(sh) == INT_MAX) {
+        if (pprs)
+            idx = *pprs - get_shape_prop(sh);
+        sh = js_clone_shape(ctx, sh);
+        if (!sh)
+            return -1;
+        p->shape = sh;
+        if (pprs)
+            *pprs = &get_shape_prop(sh)[idx];
     }
     return 0;
 }
