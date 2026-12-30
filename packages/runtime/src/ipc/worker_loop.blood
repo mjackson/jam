@@ -9,6 +9,9 @@ priv const WORKER_MAX_TX_BYTES: u64 = 8388608 // 8 MiB
 priv const WORKER_TX_HIGH_WATER: u64 = 4194304 // 4 MiB
 priv const WORKER_MAX_RX_READ_TURN: u64 = 262144 // 256 KiB
 pub const JAM_SPAWN_FLAG_HAS_SHM: u64 = 0x8000000000000000u64
+pub const JAM_SPAWN_FLAG_NEED_QJS: u64 = 0x4000000000000000u64
+pub const JAM_SPAWN_FLAG_PREWARM_INPLACE: u64 = 0x2000000000000000u64
+pub const JAM_SPAWN_MEM_MASK: u64 = 0x1FFFFFFFFFFFFFFFu64
 priv const WORKER_MAX_BODY_CHUNK: u64 = 65536 // 64 KiB
 priv const WORKER_MAX_WINDOW: i64 = 2147483647 // 0x7FFFFFFF
 
@@ -1076,7 +1079,7 @@ priv fn worker_process_loop(
     raw_os_mem_limit_bytes: u64,
 ) needs { JamRuntimeApi } {
     let has_shm = (raw_os_mem_limit_bytes & JAM_SPAWN_FLAG_HAS_SHM) != 0u64
-    let os_mem_limit_bytes = raw_os_mem_limit_bytes & 0x7FFFFFFFFFFFFFFFu64
+    let os_mem_limit_bytes = raw_os_mem_limit_bytes & JAM_SPAWN_MEM_MASK
     let shm_ptr: Option<std.ffi.MutPtr<u8>> = .None
     let done_efd: i32 = -1
     if has_shm {
@@ -1547,12 +1550,15 @@ priv fn worker_process_loop(
 
 // ---- Zygote Fork-Server Loop (Blood) ----
 
-priv fn zygote_process_loop(ctrl_fd: i32) needs { JamRuntimeApi } {
-    let has_ns: [i32; 1] = [0]
-    let _ = JamRuntimeApi.zygote_harden_self(mut has_ns)
+priv fn zygote_process_loop_inner(ctrl_fd: i32, has_ns: i32, self_has_qjs_init: bool) needs { JamRuntimeApi } {
+    let self_has_qjs = self_has_qjs_init
     let ipc_fd_out: [i32; 1] = [-1]
     let artifact_fd_out: [i32; 1] = [-1]
     let mem_limit_out: [u64; 1] = [0u64]
+    let qjs_sub_fd: i32 = -1
+    let qjs_sub_pid: i32 = -1
+    let one_ack: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    let neg_ack: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
 
     while true {
         let rc = JamRuntimeApi.zygote_recv_spawn_req(
@@ -1564,6 +1570,79 @@ priv fn zygote_process_loop(ctrl_fd: i32) needs { JamRuntimeApi } {
         let worker_ipc_fd = ipc_fd_out[0]
         let artifact_fd = artifact_fd_out[0]
         let os_mem_limit = mem_limit_out[0]
+        if (os_mem_limit & JAM_SPAWN_FLAG_PREWARM_INPLACE) != 0u64 {
+            if worker_ipc_fd >= 0 { JamRuntimeApi.fd_close(worker_ipc_fd) }
+            if artifact_fd >= 0 { JamRuntimeApi.fd_close(artifact_fd) }
+            let pw_ok = true
+            if !self_has_qjs && qjs_sub_fd < 0 {
+                if JamRuntimeApi.zygote_prewarm_qjs() == 0 {
+                    self_has_qjs = true
+                } else {
+                    pw_ok = false
+                }
+            }
+            if ipc_write_all_until(ctrl_fd, if pw_ok { one_ack } else { neg_ack }, 0) != 0 {
+                break
+            }
+            continue
+        }
+        if (os_mem_limit & JAM_SPAWN_FLAG_NEED_QJS) != 0u64 && !self_has_qjs {
+            if qjs_sub_fd < 0 {
+                let sub_fds: [i32; 2] = [-1, -1]
+                if JamRuntimeApi.socketpair(mut sub_fds) == 0 {
+                    let sub_role = JamRuntimeApi.zygote_fork_worker(-1, sub_fds[1], -1)
+                    if sub_role == 0 {
+                        if JamRuntimeApi.zygote_prewarm_qjs() != 0 {
+                            JamRuntimeApi.fd_close(sub_fds[1])
+                            JamRuntimeApi.zygote_exit(1)
+                        }
+                        zygote_process_loop_inner(sub_fds[1], has_ns, true)
+                        JamRuntimeApi.zygote_exit(0)
+                    } else if sub_role > 0 {
+                        qjs_sub_fd = sub_fds[0]
+                        qjs_sub_pid = sub_role
+                    } else {
+                        JamRuntimeApi.fd_close(sub_fds[0])
+                    }
+                }
+            }
+            if qjs_sub_fd < 0 {
+                if worker_ipc_fd >= 0 { JamRuntimeApi.fd_close(worker_ipc_fd) }
+                if artifact_fd >= 0 { JamRuntimeApi.fd_close(artifact_fd) }
+                if ipc_write_all_until(ctrl_fd, neg_ack, 0) != 0 {
+                    break
+                }
+                continue
+            }
+            let meta: Vec<u8> = Vec.with_capacity(8)
+            push_u64_le(mut meta, os_mem_limit)
+            let src = JamRuntimeApi.send_fd2(qjs_sub_fd, worker_ipc_fd, artifact_fd, meta)
+            let dl = JamRuntimeApi.now_ns() + 10000000000u64
+            let (rrc, pid_bytes): (i32, Vec<u8>) = if src == 0 {
+                ipc_read_exact_until(qjs_sub_fd, 4, dl)
+            } else {
+                (-1i32, Vec.new())
+            }
+            // Retain FDs until the QJS sub-zygote replies with the child PID (avoids XNU unp_gc race).
+            JamRuntimeApi.fd_close(worker_ipc_fd)
+            if artifact_fd >= 0 { JamRuntimeApi.fd_close(artifact_fd) }
+            if src == 0 && rrc == 0 {
+                if ipc_write_all_until(ctrl_fd, pid_bytes, 0) != 0 {
+                    break
+                }
+                continue
+            }
+            JamRuntimeApi.fd_close(qjs_sub_fd)
+            qjs_sub_fd = -1
+            if qjs_sub_pid > 1 {
+                JamRuntimeApi.kill_pgrp_sigkill(qjs_sub_pid)
+                qjs_sub_pid = -1
+            }
+            if ipc_write_all_until(ctrl_fd, neg_ack, 0) != 0 {
+                break
+            }
+            continue
+        }
         let role = JamRuntimeApi.zygote_fork_worker(ctrl_fd, worker_ipc_fd, artifact_fd)
         if role == 0 {
             if artifact_fd < 0 {
@@ -1580,18 +1659,26 @@ priv fn zygote_process_loop(ctrl_fd: i32) needs { JamRuntimeApi } {
                     if real_art[0] >= 0 { JamRuntimeApi.fd_close(real_art[0]) }
                     JamRuntimeApi.zygote_exit(0)
                 }
-                worker_process_loop(real_ipc[0], real_art[0], has_ns[0], real_mem[0])
+                worker_process_loop(real_ipc[0], real_art[0], has_ns, real_mem[0])
                 JamRuntimeApi.zygote_exit(0)
             }
-            worker_process_loop(worker_ipc_fd, artifact_fd, has_ns[0], os_mem_limit)
+            worker_process_loop(worker_ipc_fd, artifact_fd, has_ns, os_mem_limit)
             JamRuntimeApi.zygote_exit(0)
         }
         if role < 0 {
             break
         }
     }
+    if qjs_sub_fd >= 0 { JamRuntimeApi.fd_close(qjs_sub_fd) }
+    if qjs_sub_pid > 1 { JamRuntimeApi.kill_pgrp_sigkill(qjs_sub_pid) }
     JamRuntimeApi.fd_close(ctrl_fd)
     JamRuntimeApi.zygote_exit(0)
+}
+
+priv fn zygote_process_loop(ctrl_fd: i32) needs { JamRuntimeApi } {
+    let has_ns: [i32; 1] = [0]
+    let _ = JamRuntimeApi.zygote_harden_self(mut has_ns)
+    zygote_process_loop_inner(ctrl_fd, has_ns[0], false)
 }
 
 pub fn zygote_run_reexec_blood() -> u8 needs { JamRuntimeApi } {
