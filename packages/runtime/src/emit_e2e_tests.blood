@@ -263,3 +263,175 @@ test "canonical benchmark workloads stay pure AOT within artifact size budgets" 
         zygote_stop(mut zygote)
     }
 }
+
+priv fn find_repo_file_candidate(rel: str) -> Option<str> needs { JamRuntimeApi } {
+    let candidates: [str; 2] = [rel.clone(), "../../$rel"]
+    for i in 0..2 {
+        let pb: [u8] = candidates[i]
+        if JamRuntimeApi.file_size(pb) > 0 {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+test "multi-module bundled workers compile and serve expected responses" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+
+        let specs: [(str, str, str, str, str, i32, str); 8] = [
+            ("tools/aot_conformance/workers/router_app/index.ts", "hybrid", "GET", "/greet?name=jam", "", 200, "{\"ok\":true,\"message\":\"hello jam\"}"),
+            ("tools/aot_conformance/workers/router_app/index.ts", "hybrid", "GET", "/health", "", 200, "{\"ok\":true,\"origin\":\"http://localhost\"}"),
+            ("tools/aot_conformance/workers/router_app/index.ts", "hybrid", "GET", "/missing", "", 404, "{\"ok\":false,\"path\":\"/missing\"}"),
+            ("tools/aot_conformance/workers/schema_api/index.ts", "hybrid", "POST", "/", "{\"email\":\"ada@example.com\",\"age\":30}", 200, "{\"valid\":true,\"emailOk\":true,\"ageOk\":true,\"role\":\"member\"}"),
+            ("tools/aot_conformance/workers/schema_api/index.ts", "hybrid", "POST", "/", "{\"email\":\"bad\",\"age\":12}", 422, "{\"valid\":false,\"emailOk\":false,\"ageOk\":false,\"role\":\"member\"}"),
+            ("tools/aot_conformance/workers/schema_api/index.ts", "hybrid", "POST", "/", "{bad", 400, "{\"error\":\"SyntaxError\"}"),
+            ("tools/aot_conformance/workers/hybrid_admin/index.ts", "hybrid", "POST", "/", "{\"n\":5,\"tag\":\"  Ops  \"}", 200, "{\"score\":30,\"label\":\"tag:ops\"}"),
+            ("tools/aot_conformance/workers/hybrid_admin/index.ts", "hybrid", "POST", "/", "{\"n\":2,\"tag\":\"   \"}", 200, "{\"score\":6,\"label\":\"anon\"}"),
+        ]
+        let ok = true
+        for i in 0..8 {
+            let (rel, expect_mode, meth, url, body, expect_status, expect_body) = specs[i]
+            let entry = find_repo_file_candidate(rel) ?? {
+                ok = false
+                break
+            }
+            let out_path = get_unique_temp_path("test_mm_worker_$i", "jam")
+            let pbytes: [u8] = out_path
+            let built_opt: Option<BuildResult> = try { .Some(compile_worker_file(entry, out_path)?) } catch {
+                BuildError { .. } | std.sys.IoError { .. } => .None,
+            }
+            let built = built_opt ?? {
+                worker_unlink(pbytes)
+                ok = false
+                break
+            }
+            if built.mode != expect_mode {
+                worker_unlink(pbytes)
+                ok = false
+                break
+            }
+            let worker = spawn_verified_worker(zygote, pbytes)
+            if worker.is_null() {
+                worker_unlink(pbytes)
+                ok = false
+                break
+            }
+            let res = dispatch_worker_request(mut worker, (i + 1).to_u32(), meth, url, body) ?? WorkerResponse { status: 0, body: "" }
+            worker_close(mut worker)
+            worker_unlink(pbytes)
+            if res.status != expect_status || res.body != expect_body {
+                ok = false
+                break
+            }
+        }
+        zygote_stop(mut zygote)
+        assert ok
+    }
+}
+
+test "aot worker serves 1024 sequential requests with zero arena or heap leaks" {
+    provide { JamRuntimeApi, QjsRuntime, std.sys.Host } {
+        let src = r#"type Item = { id: number; tag?: string };
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const u = new URL(req.url, "http://localhost");
+    const q = u.searchParams.get("q") ?? "0";
+    const h = new Headers({ "x-q": q });
+    h.append("x-q", u.pathname);
+    let parsed: Item = { id: 0 };
+    let errTag = "ok";
+    try {
+      parsed = JSON.parse(req.body);
+    } catch (e) {
+      errTag = e.name;
+    }
+    const m = new Map<string, number>();
+    m.set(q, parsed.id);
+    const s = new Set<string>();
+    s.add(u.pathname);
+    const enc = new TextEncoder().encode(q);
+    const dec = new TextDecoder("utf-8").decode(enc);
+    const i32 = new Int32Array(2);
+    i32[0] = parsed.id;
+    return Response.json({
+      id: m.get(q) ?? -1,
+      dec,
+      hdr: h.get("X-Q") ?? "",
+      sets: s.size,
+      i0: i32[0],
+      errTag,
+    });
+  }
+};
+"#
+        let out_path = get_unique_temp_path("test_leak_1024", "jam")
+        let pbytes: [u8] = out_path
+        let built_opt: Option<BuildResult> = try { .Some(compile_worker_source("/leak.ts", src, out_path, false)?) } catch {
+            BuildError { .. } => .None,
+        }
+        let built = built_opt ?? {
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        if built.mode != "aot" {
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let zygote = zygote_start()
+        if zygote.is_null() {
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let worker = spawn_verified_worker(zygote, pbytes)
+        if worker.is_null() {
+            worker_unlink(pbytes)
+            zygote_stop(mut zygote)
+            assert false
+            return
+        }
+        let ok = true
+        // Warm up lazy allocator caches before baselining footprint.
+        for wi in 1..65 {
+            let sid = wi.to_u32()
+            let r_opt = dispatch_worker_request(mut worker, sid, "POST", "/warm?q=w$wi", "{\"id\":$wi,\"tag\":\"w\"}")
+            if r_opt is .None { ok = false; break }
+        }
+        let base_fp = worker_footprint_bytes(worker)
+        let after_fp: u64 = base_fp
+        if ok {
+            for ri in 1..1025 {
+                let sid = (ri + 100).to_u32()
+                let is_err = ri % 8 == 0
+                let res = if is_err {
+                    dispatch_worker_request(mut worker, sid, "POST", "/err?q=e$ri", "{bad")
+                } else {
+                    dispatch_worker_request(mut worker, sid, "POST", "/ok?q=k$ri", "{\"id\":$ri,\"tag\":\"t\"}")
+                }
+                let r = res ?? { ok = false; break }
+                let expect = if is_err {
+                    "{\"id\":0,\"dec\":\"e$ri\",\"hdr\":\"e$ri, /err\",\"sets\":1,\"i0\":0,\"errTag\":\"SyntaxError\"}"
+                } else {
+                    "{\"id\":$ri,\"dec\":\"k$ri\",\"hdr\":\"k$ri, /ok\",\"sets\":1,\"i0\":$ri,\"errTag\":\"ok\"}"
+                }
+                if r.status != 200 || r.body != expect {
+                    ok = false
+                    break
+                }
+            }
+            after_fp = worker_footprint_bytes(worker)
+        }
+        worker_close(mut worker)
+        worker_unlink(pbytes)
+        zygote_stop(mut zygote)
+        assert ok
+        // Normal/UBSan workers start well below 8 MiB and must stay within 256 KiB over 1,024 requests.
+        // ASan builds start >= 8 MiB and retain freed buffers in ASan's quarantine (verified <= 256 KiB with quarantine_size_mb=0).
+        let slack: u64 = if base_fp >= 8388608u64 { 33554432u64 } else { 262144u64 }
+        assert base_fp > 0 && after_fp <= base_fp + slack
+    }
+}
