@@ -22,6 +22,8 @@
   const _promiseReject = W.promiseReject;
   const _promiseThen = W.promiseThen;
   const _Uint8Array = W.Uint8Array;
+  const _taSubarray: any = W.uncurry(_Uint8Array.prototype.subarray);
+  const _taSet: any = W.uncurry(_Uint8Array.prototype.set);
   const _ArrayBuffer = W.ArrayBuffer;
   const _WeakMap = W.WeakMap;
   const _wmGet = W.wmGet;
@@ -236,7 +238,7 @@
       writeU32Le(out, off, b.length);
       off += 4;
       if (b.length > 0) {
-        out.set(b, off);
+        _taSet(out, b, off);
         off += b.length;
       }
     }
@@ -253,23 +255,21 @@
   function copyBytes(src: Uint8Array): Uint8Array {
     const n = _taLength(src);
     const out = new _Uint8Array(n);
-    if (n > 0) out.set(src);
+    if (n > 0) _taSet(out, src);
     return out;
   }
 
   function copySlice(src: Uint8Array, start: number, end: number): Uint8Array {
     const len = end - start;
     const out = new _Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      out[i] = src[start + i];
-    }
+    if (len > 0) _taSet(out, _taSubarray(src, start, end));
     return out;
   }
 
   function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
     const out = new _ArrayBuffer(_taLength(bytes));
     if (bytes.length > 0) {
-      new _Uint8Array(out).set(bytes);
+      _taSet(new _Uint8Array(out), bytes);
     }
     return out;
   }
