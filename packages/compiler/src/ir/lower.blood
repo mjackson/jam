@@ -91,6 +91,7 @@ priv struct LowerCtx {
     url_shape_id: Option<u64> = .None
     urlsp_vars: Map<str, u64> = Map.new() // var name -> local slot holding search Str
     text_encoder_vars: Set<str> = Set.new()
+    regex_vars: Map<str, (str, u32)> = Map.new() // var name -> (pattern, flags)
     local_closures: Map<str, LocalClosure> = Map.new()
     capture_stack: Vec<CaptureOverride> = []
     inline_ret_stack: Vec<InlineRetFrame> = []
@@ -168,6 +169,459 @@ priv fn clone_catch_err_map(src: Map<str, (u64, u64)>) -> Map<str, (u64, u64)> {
         }
     }
     move out
+}
+
+priv fn clone_regex_map(src: Map<str, (str, u32)>) -> Map<str, (str, u32)> {
+    let out: Map<str, (str, u32)> = Map.new()
+    for k in src.keys() {
+        if src.lookup(k) is .Some((p, fl)) {
+            out.insert(k.clone(), (p.clone(), fl))
+        }
+    }
+    move out
+}
+
+priv fn is_virtual_binding(ctx: LowerCtx, name: str) -> bool {
+    ctx.text_encoder_vars.contains(name)
+        || ctx.urlsp_vars.contains(name)
+        || ctx.regex_vars.contains(name)
+        || ctx.local_closures.contains(name)
+        || ctx.catch_err_vars.contains(name)
+}
+
+priv fn parse_and_validate_regex_literal(raw: str) -> Option<(str, u32)> {
+    let b: [u8] = raw
+    if b.len() < 2 || b[0] != 47u8 { return .None }
+    let close: u64 = 0
+    let found_close = false
+    let i = b.len()
+    while i > 1 {
+        i -= 1
+        if b[i] == 47u8 {
+            close = i
+            found_close = true
+            break
+        }
+    }
+    if !found_close || close == 1 { return .None }
+    let flags: u32 = 0u32
+    for fi in (close + 1)..b.len() {
+        let fb = b[fi]
+        let bit: u32 = if fb == 105u8 { 1u32 }      // 'i'
+            else if fb == 109u8 { 2u32 }            // 'm'
+            else if fb == 115u8 { 4u32 }            // 's'
+            else if fb == 103u8 { 8u32 }            // 'g'
+            else { return .None }
+        if (flags & bit) != 0u32 { return .None }
+        flags |= bit
+    }
+    let pat_bytes: Vec<u8> = []
+    let p: u64 = 1
+    let in_class = false
+    let class_has_lo = false
+    let class_lo: u8 = 0u8
+    let class_saw_dash = false
+    let paren_depth: u64 = 0
+    let cap_count: u64 = 0
+    let can_quant = false
+    while p < close {
+        let c = b[p]
+        if c >= 128u8 { return .None }
+        if c == 92u8 { // '\\'
+            if p + 1 >= close { return .None }
+            let nx = b[p + 1]
+            if nx >= 128u8 { return .None }
+            if nx == 112u8 || nx == 80u8 || nx == 117u8 || nx == 120u8 || nx == 99u8 || nx == 48u8 {
+                return .None
+            }
+            if nx >= 49u8 && nx <= 57u8 { return .None } // backrefs \1..\9
+            let is_sh = nx == 100u8 || nx == 68u8 || nx == 119u8 || nx == 87u8 || nx == 115u8 || nx == 83u8
+            if in_class {
+                if class_saw_dash {
+                    if is_sh { return .None }
+                    let hi_b: u8 = if nx == 110u8 { 10u8 } else if nx == 114u8 { 13u8 }
+                        else if nx == 116u8 { 9u8 } else if nx == 102u8 { 12u8 }
+                        else if nx == 118u8 { 11u8 } else if nx == 98u8 { 8u8 } else { nx }
+                    if class_lo > hi_b { return .None }
+                    class_has_lo = false
+                    class_saw_dash = false
+                } else if is_sh {
+                    class_has_lo = false
+                } else {
+                    class_lo = if nx == 110u8 { 10u8 } else if nx == 114u8 { 13u8 }
+                        else if nx == 116u8 { 9u8 } else if nx == 102u8 { 12u8 }
+                        else if nx == 118u8 { 11u8 } else if nx == 98u8 { 8u8 } else { nx }
+                    class_has_lo = true
+                }
+            }
+            pat_bytes.push(c)
+            pat_bytes.push(nx)
+            p += 2
+            can_quant = !(nx == 98u8 || nx == 66u8) // \b and \B cannot be quantified
+            continue
+        }
+        if in_class {
+            pat_bytes.push(c)
+            if c == 93u8 {
+                in_class = false; class_has_lo = false; class_saw_dash = false; can_quant = true
+            } else if class_saw_dash {
+                if class_lo > c { return .None }
+                class_has_lo = false
+                class_saw_dash = false
+            } else if c == 45u8 && class_has_lo && p + 1 < close && b[p + 1] != 93u8 {
+                class_saw_dash = true
+            } else {
+                class_lo = c
+                class_has_lo = true
+            }
+            p += 1
+            continue
+        }
+        if c == 91u8 { // '['
+            in_class = true
+            class_has_lo = false
+            class_saw_dash = false
+            can_quant = false
+            pat_bytes.push(c)
+            p += 1
+            continue
+        }
+        if c == 93u8 || c == 125u8 { return .None } // unescaped ']' or '}'
+        if c == 40u8 { // '('
+            paren_depth += 1
+            if paren_depth > 32 { return .None }
+            if p + 1 < close && b[p + 1] == 63u8 {
+                if p + 2 < close && b[p + 2] == 58u8 { // '(?:'
+                    pat_bytes.push(40u8); pat_bytes.push(63u8); pat_bytes.push(58u8)
+                    p += 3
+                    can_quant = false
+                    continue
+                }
+                return .None // lookaround or named group
+            }
+            cap_count += 1
+            if cap_count > 9 { return .None }
+            pat_bytes.push(c)
+            p += 1
+            can_quant = false
+            continue
+        }
+        if c == 41u8 { // ')'
+            if paren_depth == 0 { return .None }
+            paren_depth -= 1
+            pat_bytes.push(c)
+            p += 1
+            can_quant = true
+            continue
+        }
+        if c == 42u8 || c == 43u8 || c == 63u8 { // '*', '+', '?'
+            if !can_quant { return .None }
+            pat_bytes.push(c)
+            p += 1
+            if p < close && b[p] == 63u8 { pat_bytes.push(63u8); p += 1 }
+            can_quant = false
+            continue
+        }
+        if c == 123u8 { // '{n,m}'
+            if !can_quant { return .None }
+            let q = p + 1
+            let n1: u64 = 0
+            let d1: u64 = 0
+            while q < close && b[q] >= 48u8 && b[q] <= 57u8 {
+                let dig = (b[q] - 48u8).to_u64()
+                if n1 > 10000u64 || (n1 == 10000u64 && dig > 0u64) { return .None }
+                n1 = n1 * 10 + dig
+                d1 += 1; q += 1
+            }
+            if d1 == 0 || q >= close { return .None }
+            if b[q] == 44u8 {
+                q += 1
+                if q < close && b[q] == 125u8 {
+                    for k in p..(q + 1) { pat_bytes.push(b[k]) }
+                    p = q + 1
+                    if p < close && b[p] == 63u8 { pat_bytes.push(63u8); p += 1 }
+                    can_quant = false
+                    continue
+                }
+                let n2: u64 = 0
+                let d2: u64 = 0
+                while q < close && b[q] >= 48u8 && b[q] <= 57u8 {
+                    let dig = (b[q] - 48u8).to_u64()
+                    if n2 > 10000u64 || (n2 == 10000u64 && dig > 0u64) { return .None }
+                    n2 = n2 * 10 + dig
+                    d2 += 1; q += 1
+                }
+                if d2 == 0 || q >= close || b[q] != 125u8 || n2 < n1 { return .None }
+                for k in p..(q + 1) { pat_bytes.push(b[k]) }
+                p = q + 1
+                if p < close && b[p] == 63u8 { pat_bytes.push(63u8); p += 1 }
+                can_quant = false
+                continue
+            }
+            if b[q] == 125u8 {
+                for k in p..(q + 1) { pat_bytes.push(b[k]) }
+                p = q + 1
+                if p < close && b[p] == 63u8 { pat_bytes.push(63u8); p += 1 }
+                can_quant = false
+                continue
+            }
+            return .None
+        }
+        if c == 124u8 || c == 94u8 || c == 36u8 { // '|', '^', '$'
+            pat_bytes.push(c)
+            p += 1
+            can_quant = false
+            continue
+        }
+        pat_bytes.push(c)
+        p += 1
+        can_quant = true
+    }
+    if in_class || paren_depth != 0 { return .None }
+    let pat_str = std.text.from_utf8(pat_bytes) ?? { return .None }
+    .Some((pat_str, flags))
+}
+
+priv fn resolve_regex_arg(ctx: LowerCtx, node: jam_ts.NodeId) -> Option<(str, u32)> {
+    let cur = node
+    while jam_ts.node_kind(ctx.tree, cur) == .ParenthesizedExpression && jam_ts.node_has_children(ctx.tree, cur) {
+        cur = jam_ts.node_first_child(ctx.tree, cur)
+    }
+    let nk = jam_ts.node_kind(ctx.tree, cur)
+    if nk == .RegularExpressionLiteral {
+        return parse_and_validate_regex_literal(jam_ts.node_spelling(ctx.text, ctx.tree, cur))
+    }
+    if nk == .Identifier {
+        let nm = jam_ts.node_spelling(ctx.text, ctx.tree, cur)
+        if ctx.regex_vars.lookup(nm) is .Some((p, fl)) {
+            return .Some((p.clone(), fl))
+        }
+    }
+    .None
+}
+
+priv fn emit_web_op(
+    mut ctx: LowerCtx,
+    mut f: IrFunction,
+    op_id: u32,
+    arg_num: u64,
+    a: u64,
+    b: Option<u64>,
+    c: Option<u64>,
+) -> (u64, u64) {
+    let dst_rc = new_val(mut f, .I32)
+    let dst_str = new_val(mut f, .Str)
+    emit_inst(mut f, ctx.cur_bb, IrInst.WebAotOp { dst_rc, dst_str, op_id, arg_num, a, b, c })
+    (dst_rc, dst_str)
+}
+
+priv fn emit_rc_index_to_f64(mut ctx: LowerCtx, mut f: IrFunction, rc_v: u64, zero_is_nan: bool) -> u64 {
+    let nz = new_val(mut f, .I1)
+    emit_inst(mut f, ctx.cur_bb, IrInst.I32NeZero { dst: nz, src: rc_v })
+    let slot = add_local(mut f, fresh_temp_name(mut ctx, "rix"), .F64, .Stack)
+    let ok_bb = new_block(mut f, "rix_ok")
+    let miss_bb = new_block(mut f, "rix_ms")
+    let end_bb = new_block(mut f, "rix_e")
+    f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: nz, then_bb: ok_bb, else_bb: miss_bb }
+    ctx.cur_bb = ok_bb
+    let rf = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.I32ToF64 { dst: rf, src: rc_v })
+    let one = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: one, val: 1.0 })
+    let adj = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst: adj, op: .Sub, lhs: rf, rhs: one })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: adj, ty: .F64 })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: end_bb }
+    ctx.cur_bb = miss_bb
+    let mv = new_val(mut f, .F64)
+    if zero_is_nan {
+        let z = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: z, val: 0.0 })
+        emit_inst(mut f, ctx.cur_bb, IrInst.BinF64 { dst: mv, op: .Div, lhs: z, rhs: z })
+    } else {
+        emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: mv, val: -1.0 })
+    }
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: mv, ty: .F64 })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: end_bb }
+    ctx.cur_bb = end_bb
+    let out = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: out, slot, ty: .F64 })
+    out
+}
+
+priv fn emit_clamp_0_to_len(mut ctx: LowerCtx, mut f: IrFunction, v: u64, max_len: u64) -> u64 {
+    let z = make_const_f64(mut ctx, mut f, 0.0)
+    let is_gt = new_val(mut f, .I1)
+    emit_inst(mut f, ctx.cur_bb, IrInst.CmpF64 { dst: is_gt, op: .Gt, lhs: v, rhs: z })
+    let slot = add_local(mut f, fresh_temp_name(mut ctx, "cnn"), .F64, .Stack)
+    let pos_bb = new_block(mut f, "cnn_p")
+    let zero_bb = new_block(mut f, "cnn_z")
+    let end_bb = new_block(mut f, "cnn_e")
+    f.blocks[ctx.cur_bb].term = IrTerm.CondBr { cond: is_gt, then_bb: pos_bb, else_bb: zero_bb }
+    ctx.cur_bb = pos_bb
+    let cl = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.MathMinMaxF64 { dst: cl, is_max: false, lhs: v, rhs: max_len })
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: cl, ty: .F64 })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: end_bb }
+    ctx.cur_bb = zero_bb
+    emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: z, ty: .F64 })
+    f.blocks[ctx.cur_bb].term = IrTerm.Br { target: end_bb }
+    ctx.cur_bb = end_bb
+    let out = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.LoadLocal { dst: out, slot, ty: .F64 })
+    out
+}
+
+priv fn make_const_f64(mut ctx: LowerCtx, mut f: IrFunction, val: f64) -> u64 {
+    let dst = new_val(mut f, .F64)
+    emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst, val })
+    dst
+}
+
+priv fn lower_string_method_ext(
+    mut ctx: LowerCtx,
+    mut m: IrModule,
+    mut f: IrFunction,
+    recv_v: u64,
+    method: str,
+    n: jam_ts.NodeId,
+    count: u64,
+    n_start: u64,
+) -> Option<u64> fails { LowerError } {
+    if (method == "trimStart" || method == "trimLeft" || method == "trimEnd" || method == "trimRight") && count == 1 {
+        let op_id: u32 = if method == "trimStart" || method == "trimLeft" { 3u32 } else { 4u32 }
+        let dst = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StrTransform { dst, op_id, src: recv_v })
+        return .Some(dst)
+    }
+    if method == "substring" && (count == 2 || count == 3) {
+        let sraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.F64))?
+        if val_type(f, sraw) != .F64 {
+            fail LowerError { message: "String.substring requires numeric start in AOT mode", at: n_start }
+        }
+        let sl = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StrLen { dst: sl, src: recv_v })
+        let sc = emit_clamp_0_to_len(mut ctx, mut f, sraw, sl)
+        let ec = if count == 3 {
+            let eraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2), .Some(.F64))?
+            if val_type(f, eraw) != .F64 {
+                fail LowerError { message: "String.substring requires numeric end in AOT mode", at: n_start }
+            }
+            emit_clamp_0_to_len(mut ctx, mut f, eraw, sl)
+        } else {
+            sl
+        }
+        let lo = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.MathMinMaxF64 { dst: lo, is_max: false, lhs: sc, rhs: ec })
+        let hi = new_val(mut f, .F64)
+        emit_inst(mut f, ctx.cur_bb, IrInst.MathMinMaxF64 { dst: hi, is_max: true, lhs: sc, rhs: ec })
+        let dst = new_val(mut f, .Str)
+        emit_inst(mut f, ctx.cur_bb, IrInst.StrSlice { dst, src: recv_v, start: lo, end: .Some(hi) })
+        return .Some(dst)
+    }
+    if (method == "charCodeAt" || method == "charAt") && (count == 1 || count == 2) {
+        let idx_v = if count == 2 {
+            let ir = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.F64))?
+            if val_type(f, ir) != .F64 {
+                fail LowerError { message: "String.$method requires numeric index in AOT mode", at: n_start }
+            }
+            ir
+        } else {
+            make_const_f64(mut ctx, mut f, 0.0)
+        }
+        let op_id: u32 = if method == "charCodeAt" { 5u32 } else { 8u32 }
+        let (rc, s) = emit_web_op(mut ctx, mut f, op_id, idx_v, recv_v, .None, .None)
+        emit_try_host_exc_check(mut ctx, mut m, mut f)
+        if method == "charAt" { return .Some(s) }
+        return .Some(emit_rc_index_to_f64(mut ctx, mut f, rc, true))
+    }
+    if method == "lastIndexOf" && (count == 2 || count == 3) {
+        let nraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.Str))?
+        let needle = to_str_val(mut ctx, mut m, mut f, nraw, n_start)?
+        let pos_v = if count == 3 {
+            let pr = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2), .Some(.F64))?
+            if val_type(f, pr) != .F64 {
+                fail LowerError { message: "String.lastIndexOf position must be numeric in AOT mode", at: n_start }
+            }
+            pr
+        } else {
+            make_const_f64(mut ctx, mut f, 1.0 / 0.0)
+        }
+        let (rc, _) = emit_web_op(mut ctx, mut f, 6u32, pos_v, recv_v, .Some(needle), .None)
+        emit_try_host_exc_check(mut ctx, mut m, mut f)
+        return .Some(emit_rc_index_to_f64(mut ctx, mut f, rc, false))
+    }
+    if (method == "padStart" || method == "padEnd") && (count == 2 || count == 3) {
+        let len_v = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.F64))?
+        if val_type(f, len_v) != .F64 {
+            fail LowerError { message: "String.$method targetLength must be numeric in AOT mode", at: n_start }
+        }
+        let fill_v = if count == 3 {
+            let fr = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2), .Some(.Str))?
+            to_str_val(mut ctx, mut m, mut f, fr, n_start)?
+        } else {
+            make_const_str(mut ctx, mut m, mut f, " ")
+        }
+        let op_id: u32 = if method == "padStart" { 3u32 } else { 4u32 }
+        let (_, dst) = emit_web_op(mut ctx, mut f, op_id, len_v, recv_v, .Some(fill_v), .None)
+        emit_try_host_exc_check(mut ctx, mut m, mut f)
+        return .Some(dst)
+    }
+    if (method == "replace" || method == "replaceAll") && count == 3 {
+        let arg1 = jam_ts.node_child(ctx.tree, n, 1)
+        if resolve_regex_arg(ctx, arg1) is .Some((pat, flags)) {
+            if method == "replaceAll" && (flags & 8u32) == 0u32 {
+                fail LowerError { message: "String.replaceAll with non-global RegExp throws TypeError", at: n_start }
+            }
+            let rraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2), .Some(.Str))?
+            let repl_v = to_str_val(mut ctx, mut m, mut f, rraw, n_start)?
+            let pat_v = make_const_str(mut ctx, mut m, mut f, pat)
+            let fl_v = make_const_f64(mut ctx, mut f, flags.to_f64())
+            let (_, dst) = emit_web_op(mut ctx, mut f, 22u32, fl_v, recv_v, .Some(pat_v), .Some(repl_v))
+            emit_try_host_exc_check(mut ctx, mut m, mut f)
+            return .Some(dst)
+        }
+        let sraw = lower_expr(mut ctx, mut m, mut f, arg1, .Some(.Str))?
+        let search_v = to_str_val(mut ctx, mut m, mut f, sraw, n_start)?
+        let rraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2), .Some(.Str))?
+        let repl_v = to_str_val(mut ctx, mut m, mut f, rraw, n_start)?
+        let z = make_const_f64(mut ctx, mut f, 0.0)
+        let op_id: u32 = if method == "replace" { 1u32 } else { 2u32 }
+        let (_, dst) = emit_web_op(mut ctx, mut f, op_id, z, recv_v, .Some(search_v), .Some(repl_v))
+        emit_try_host_exc_check(mut ctx, mut m, mut f)
+        return .Some(dst)
+    }
+    if method == "search" && count == 2 {
+        if resolve_regex_arg(ctx, jam_ts.node_child(ctx.tree, n, 1)) is .Some((pat, flags)) {
+            let pat_v = make_const_str(mut ctx, mut m, mut f, pat)
+            let fl_v = make_const_f64(mut ctx, mut f, flags.to_f64())
+            let (rc, _) = emit_web_op(mut ctx, mut f, 21u32, fl_v, recv_v, .Some(pat_v), .None)
+            emit_try_host_exc_check(mut ctx, mut m, mut f)
+            return .Some(emit_rc_index_to_f64(mut ctx, mut f, rc, false))
+        }
+        fail LowerError { message: "String.search requires supported RegExp literal in AOT mode", at: n_start }
+    }
+    if (method == "startsWith" || method == "endsWith" || method == "includes" || method == "indexOf") && count == 3 {
+        let nraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.Str))?
+        let needle = to_str_val(mut ctx, mut m, mut f, nraw, n_start)?
+        let pos_v = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2), .Some(.F64))?
+        if val_type(f, pos_v) != .F64 {
+            fail LowerError { message: "String.$method position must be numeric in AOT mode", at: n_start }
+        }
+        let op_id: u32 = if method == "startsWith" { 9u32 }
+            else if method == "endsWith" { 10u32 }
+            else if method == "includes" { 11u32 }
+            else { 12u32 }
+        let (rc, _) = emit_web_op(mut ctx, mut f, op_id, pos_v, recv_v, .Some(needle), .None)
+        emit_try_host_exc_check(mut ctx, mut m, mut f)
+        if op_id == 12u32 {
+            return .Some(emit_rc_index_to_f64(mut ctx, mut f, rc, false))
+        }
+        let dst = new_val(mut f, .I1)
+        emit_inst(mut f, ctx.cur_bb, IrInst.I32NeZero { dst, src: rc })
+        return .Some(dst)
+    }
+    .None
 }
 
 priv fn find_local_lexical(ctx: LowerCtx, f: IrFunction, name: str) -> Option<u64> {
@@ -1020,6 +1474,9 @@ priv fn lower_struct_literal(
             }
         } else if mk == .ShorthandPropertyAssignment && jam_ts.node_has_children(ctx.tree, member) {
             let key = jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_first_child(ctx.tree, member))
+            if is_virtual_binding(ctx, key) {
+                fail LowerError { message: "virtual handle, closure, or catch binding '$key' cannot be used as shorthand property in AOT mode", at: n_start }
+            }
             let slot = find_local_lexical(ctx, f, key) ?? {
                 fail LowerError { message: "unknown shorthand property '$key'", at: n_start }
             }
@@ -1164,6 +1621,9 @@ priv fn lower_expr(
         .StringLiteral | .NoSubstitutionTemplateLiteral => {
             let decoded = jam_ts.node_spelling(ctx.text, ctx.tree, n)
             make_const_str(mut ctx, mut m, mut f, decoded)
+        },
+        .RegularExpressionLiteral => {
+            fail LowerError { message: "RegExp literal cannot be used as a standalone value in AOT mode", at: n_start }
         },
         .TemplateExpression => {
             if count == 0 { return make_const_str(mut ctx, mut m, mut f, "") }
@@ -1320,7 +1780,7 @@ priv fn lower_expr(
         },
         .Identifier => {
             let name = jam_ts.node_spelling(ctx.text, ctx.tree, n)
-            if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.local_closures.contains(name) {
+            if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.regex_vars.contains(name) || ctx.local_closures.contains(name) {
                 fail LowerError { message: "virtual handle or closure '$name' cannot be used as a value in AOT mode", at: n_start }
             }
             if ctx.catch_err_vars.lookup(name) is .Some((ns, ms)) {
@@ -1423,6 +1883,9 @@ priv fn lower_expr(
                 }
                 if ctx.urlsp_vars.contains(rname) {
                     fail LowerError { message: "unsupported URLSearchParams property '.$prop' in AOT mode", at: n_start }
+                }
+                if ctx.regex_vars.contains(rname) {
+                    fail LowerError { message: "unsupported RegExp property '.$prop' in AOT mode", at: n_start }
                 }
                 if ctx.catch_err_vars.lookup(rname) is .Some((ns, ms)) {
                     if prop == "message" {
@@ -1591,7 +2054,7 @@ priv fn lower_expr(
                 let tk = jam_ts.node_kind(ctx.tree, target)
                 if tk == .Identifier {
                     let name = jam_ts.node_spelling(ctx.text, ctx.tree, target)
-                    if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.local_closures.contains(name) || ctx.catch_err_vars.contains(name) {
+                    if is_virtual_binding(ctx, name) {
                         fail LowerError { message: "cannot mutate virtual handle, closure, or catch binding '$name' in AOT mode", at: n_start }
                     }
                     let slot = find_local_lexical(ctx, f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n_start } }
@@ -1640,7 +2103,7 @@ priv fn lower_expr(
                 let delta_val: f64 = if op == .Increment { 1.0 } else { -1.0 }
                 if jam_ts.node_kind(ctx.tree, operand_node) == .Identifier {
                     let name = jam_ts.node_spelling(ctx.text, ctx.tree, operand_node)
-                    if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.local_closures.contains(name) || ctx.catch_err_vars.contains(name) {
+                    if is_virtual_binding(ctx, name) {
                         fail LowerError { message: "cannot mutate virtual handle, closure, or catch binding '$name' in AOT mode", at: n_start }
                     }
                     let slot = find_local_lexical(ctx, f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n_start } }
@@ -1863,7 +2326,7 @@ priv fn lower_expr(
                 let lk = jam_ts.node_kind(ctx.tree, lhs_node)
                 if lk == .Identifier {
                     let name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs_node)
-                    if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.local_closures.contains(name) || ctx.catch_err_vars.contains(name) {
+                    if is_virtual_binding(ctx, name) {
                         fail LowerError { message: "cannot reassign virtual handle or closure '$name' in AOT mode", at: n_start }
                     }
                     let slot = find_local_lexical(ctx, f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n_start } }
@@ -1960,7 +2423,7 @@ priv fn lower_expr(
                     fail LowerError { message: "compound assignment requires identifier target in AOT mode", at: n_start }
                 }
                 let name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs_node)
-                if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.local_closures.contains(name) || ctx.catch_err_vars.contains(name) {
+                if is_virtual_binding(ctx, name) {
                     fail LowerError { message: "cannot mutate virtual handle or closure '$name' in AOT mode", at: n_start }
                 }
                 let slot = find_local_lexical(ctx, f, name) ?? { fail LowerError { message: "unknown variable '$name'", at: n_start } }
@@ -2531,6 +2994,30 @@ priv fn lower_expr(
                         return dst_ok
                     }
                 }
+                // `regex.test(str)` (non-global RegExp literal or const regex var)
+                if method == "test" && count == 2 {
+                    if resolve_regex_arg(ctx, recv_node) is .Some((pat, flags)) {
+                        if (flags & 8u32) != 0u32 {
+                            fail LowerError { message: "stateful global RegExp.test unsupported in AOT mode", at: n_start }
+                        }
+                        let sraw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.Str))?
+                        let sv = to_str_val(mut ctx, mut m, mut f, sraw, n_start)?
+                        let pat_v = make_const_str(mut ctx, mut m, mut f, pat)
+                        let fl_v = make_const_f64(mut ctx, mut f, flags.to_f64())
+                        let (rc, _) = emit_web_op(mut ctx, mut f, 20u32, fl_v, sv, .Some(pat_v), .None)
+                        emit_try_host_exc_check(mut ctx, mut m, mut f)
+                        let dst = new_val(mut f, .I1)
+                        emit_inst(mut f, ctx.cur_bb, IrInst.I32NeZero { dst, src: rc })
+                        return dst
+                    }
+                    let rx_chk = recv_node
+                    while jam_ts.node_kind(ctx.tree, rx_chk) == .ParenthesizedExpression && jam_ts.node_has_children(ctx.tree, rx_chk) {
+                        rx_chk = jam_ts.node_first_child(ctx.tree, rx_chk)
+                    }
+                    if jam_ts.node_kind(ctx.tree, rx_chk) == .RegularExpressionLiteral {
+                        fail LowerError { message: "unsupported RegExp literal in .test()", at: n_start }
+                    }
+                }
                 // Try lowering receiver as AOT Str / Array / Struct-method / This!
                 let recv_is_aot = expr_refs_aot_local(ctx, f, recv_node)
                     || (jam_ts.node_kind(ctx.tree, recv_node) is .ThisKeyword | .StringLiteral | .TemplateExpression | .NoSubstitutionTemplateLiteral | .ArrayLiteralExpression | .CallExpression | .PropertyAccessExpression | .ElementAccessExpression)
@@ -2610,6 +3097,9 @@ priv fn lower_expr(
                             })
                             emit_try_host_exc_check(mut ctx, mut m, mut f)
                             return dst
+                        }
+                        if lower_string_method_ext(mut ctx, mut m, mut f, recv_v, method, n, count, n_start)? is .Some(ext_v) {
+                            return ext_v
                         }
                     }
                     if array_elem_type(rty) is .Some(ety) && method == "push" && count == 2 {
@@ -3085,7 +3575,7 @@ priv fn lower_object_binding(
             fail LowerError { message: "duplicate destructuring binding '$var_name' unsupported in AOT mode", at }
         }
         seen.insert(var_name.clone())
-        if ctx.text_encoder_vars.contains(var_name) || ctx.urlsp_vars.contains(var_name) || ctx.local_closures.contains(var_name) || ctx.catch_err_vars.contains(var_name) {
+        if is_virtual_binding(ctx, var_name) {
             fail LowerError { message: "redeclaration of virtual handle or closure '$var_name' unsupported in AOT mode", at }
         }
         if find_shape_field(m, shape_id, prop_name) is .Some((fidx, fty)) {
@@ -3203,7 +3693,7 @@ priv fn lower_array_binding(
                 fail LowerError { message: "duplicate destructuring binding '$var_name' unsupported in AOT mode", at }
             }
             seen.insert(var_name.clone())
-            if ctx.text_encoder_vars.contains(var_name) || ctx.urlsp_vars.contains(var_name) || ctx.local_closures.contains(var_name) || ctx.catch_err_vars.contains(var_name) {
+            if is_virtual_binding(ctx, var_name) {
                 fail LowerError { message: "redeclaration of virtual handle or closure '$var_name' unsupported in AOT mode", at }
             }
             let rest_aty = if is_u8 { IrType.ArrayF64 } else { aty }
@@ -3269,7 +3759,7 @@ priv fn lower_array_binding(
             fail LowerError { message: "duplicate destructuring binding '$var_name' unsupported in AOT mode", at }
         }
         seen.insert(var_name.clone())
-        if ctx.text_encoder_vars.contains(var_name) || ctx.urlsp_vars.contains(var_name) || ctx.local_closures.contains(var_name) || ctx.catch_err_vars.contains(var_name) {
+        if is_virtual_binding(ctx, var_name) {
             fail LowerError { message: "redeclaration of virtual handle or closure '$var_name' unsupported in AOT mode", at }
         }
         if ecount == 2 {
@@ -3372,7 +3862,7 @@ priv fn lower_var_decl_list(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunctio
                 continue
             }
             let name = jam_ts.node_spelling(ctx.text, ctx.tree, lhs_node)
-            if ctx.text_encoder_vars.contains(name) || ctx.urlsp_vars.contains(name) || ctx.local_closures.contains(name) || ctx.catch_err_vars.contains(name) {
+            if is_virtual_binding(ctx, name) {
                 fail LowerError { message: "redeclaration of virtual handle or closure '$name' unsupported in AOT mode", at: decl_at }
             }
             let has_init = jam_ts.node_op(ctx.tree, decl) == .Equals
@@ -3398,6 +3888,17 @@ priv fn lower_var_decl_list(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunctio
                             continue
                         }
                     }
+                }
+                if jam_ts.node_kind(ctx.tree, init_node) == .RegularExpressionLiteral {
+                    if parse_and_validate_regex_literal(jam_ts.node_spelling(ctx.text, ctx.tree, init_node)) is .Some((pat, flags)) {
+                        let z = new_val(mut f, .I1)
+                        emit_inst(mut f, ctx.cur_bb, IrInst.ConstBool { dst: z, val: false })
+                        let rslot = add_local(mut f, move name, .I1, .Stack)
+                        emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: rslot, src: z, ty: .I1 })
+                        ctx.regex_vars.insert(f.locals[rslot].name.clone(), (pat, flags))
+                        continue
+                    }
+                    fail LowerError { message: "unsupported RegExp literal '$name' in AOT mode", at: decl_at }
                 }
                 if jam_ts.node_kind(ctx.tree, init_node) is .ArrowFunction | .FunctionExpression {
                     let cl = parse_closure_node(ctx, mut m, f, init_node) ?? {
@@ -3574,6 +4075,9 @@ priv fn lower_for_of_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
     if elem_name.is_empty() && binding_pat_opt is .None {
         fail LowerError { message: "for..of requires identifier or destructuring binding in AOT mode", at: n_start }
     }
+    if !elem_name.is_empty() && is_virtual_binding(ctx, elem_name) {
+        fail LowerError { message: "for..of binding '$elem_name' shadows virtual handle or closure in AOT mode", at: n_start }
+    }
 
     let iter_kind: u32 = 0 // 0=array, 1=map_entries, 2=map_keys, 3=map_values, 4=set_values
     let iter_node = iter_expr
@@ -3621,6 +4125,7 @@ priv fn lower_for_of_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
     let zero = new_val(mut f, .F64)
     emit_inst(mut f, ctx.cur_bb, IrInst.ConstF64 { dst: zero, val: 0.0 })
     emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: idx_slot, src: zero, ty: .F64 })
+    let forof_elem_base = f.locals.len()
     let elem_slot = if binding_pat_opt is .Some(_) {
         add_local(mut f, fresh_temp_name(mut ctx, "forof_el"), ety, alloc_tier_for(ety))
     } else {
@@ -3684,6 +4189,7 @@ priv fn lower_for_of_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
     for i in prev_local_len..f.locals.len() {
         f.locals[i].name = ""
     }
+    f.locals[forof_elem_base].name = ""
     let _ = try { ctx.break_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
     let _ = try { ctx.continue_targets.pop()? } catch { std.NotFound { .. } => 0u64 }
 
@@ -3781,6 +4287,7 @@ priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam
             let saved_closures = clone_local_closures(ctx.local_closures)
             let saved_urlsp = clone_str_u64_map(ctx.urlsp_vars)
             let saved_te = clone_str_set(ctx.text_encoder_vars)
+            let saved_rx = clone_regex_map(ctx.regex_vars)
             for child in jam_ts.node_children(ctx.tree, n) {
                 lower_stmt(mut ctx, mut m, mut f, child)?
                 if is_terminated(f, ctx.cur_bb) { break }
@@ -3791,6 +4298,7 @@ priv fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam
             ctx.local_closures = move saved_closures
             ctx.urlsp_vars = move saved_urlsp
             ctx.text_encoder_vars = move saved_te
+            ctx.regex_vars = move saved_rx
         },
         .VariableStatement => {
             for child in jam_ts.node_children(ctx.tree, n) {
@@ -4369,6 +4877,7 @@ priv fn register_classes(
 priv fn reset_fn_lower_state(mut ctx: LowerCtx) {
     ctx.urlsp_vars = Map.new()
     ctx.text_encoder_vars = Set.new()
+    ctx.regex_vars = Map.new()
     ctx.local_closures = Map.new()
     ctx.capture_stack = []
     ctx.inline_ret_stack = []
@@ -4586,6 +5095,7 @@ priv fn lower_inline_closure_call(
     let saved_closures = clone_local_closures(ctx.local_closures)
     let saved_urlsp = clone_str_u64_map(ctx.urlsp_vars)
     let saved_te = clone_str_set(ctx.text_encoder_vars)
+    let saved_rx = clone_regex_map(ctx.regex_vars)
     let saved_catch = clone_catch_err_map(ctx.catch_err_vars)
     ctx.active_inline_names.insert(cl.depth_guard.clone())
     ctx.capture_stack.push(CaptureOverride {
@@ -4603,6 +5113,7 @@ priv fn lower_inline_closure_call(
         if pty_opt is .Some(exp_ty) && exp_ty != aty {
             fail LowerError { message: "closure parameter '$pname' type mismatch", at }
         }
+        ctx.regex_vars.remove(pname)
         let slot = add_local(mut f, pname.clone(), aty, alloc_tier_for(aty))
         emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot, src: av, ty: aty })
     }
@@ -4647,6 +5158,7 @@ priv fn lower_inline_closure_call(
     ctx.local_closures = move saved_closures
     ctx.urlsp_vars = move saved_urlsp
     ctx.text_encoder_vars = move saved_te
+    ctx.regex_vars = move saved_rx
     ctx.catch_err_vars = move saved_catch
     result_val
 }
@@ -6054,7 +6566,7 @@ priv fn lower_for_of_collection(
                 fail LowerError { message: "duplicate destructuring binding '$bname' unsupported in AOT mode", at }
             }
             seen.insert(bname.clone())
-            if ctx.text_encoder_vars.contains(bname) || ctx.urlsp_vars.contains(bname) || ctx.local_closures.contains(bname) || ctx.catch_err_vars.contains(bname) {
+            if is_virtual_binding(ctx, bname) {
                 fail LowerError { message: "redeclaration of virtual handle or closure '$bname' unsupported in AOT mode", at }
             }
             if pi == 0 {
@@ -6091,6 +6603,9 @@ priv fn lower_for_of_collection(
                 lower_array_binding(mut ctx, mut m, mut f, bpat, eslot, ety, .None, at)?
             }
         } else {
+            if is_virtual_binding(ctx, elem_name) {
+                fail LowerError { message: "for..of binding '$elem_name' shadows virtual handle or closure in AOT mode", at }
+            }
             let eslot = add_local(mut f, elem_name.clone(), ety, alloc_tier_for(ety))
             emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: eslot, src: ev, ty: ety })
         }
@@ -7572,7 +8087,7 @@ priv fn lower_try_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n:
                 let bnode = jam_ts.node_first_child(ctx.tree, vdecl)
                 if jam_ts.node_kind(ctx.tree, bnode) == .Identifier {
                     bound_name = jam_ts.node_spelling(ctx.text, ctx.tree, bnode)
-                    if ctx.catch_err_vars.contains(bound_name) || ctx.text_encoder_vars.contains(bound_name) || ctx.urlsp_vars.contains(bound_name) || ctx.local_closures.contains(bound_name) {
+                    if is_virtual_binding(ctx, bound_name) {
                         fail LowerError { message: "redeclaration of '$bound_name' in catch unsupported in AOT mode", at: jam_ts.node_start(ctx.tree, cnode) }
                     }
                     ctx.catch_err_vars.insert(bound_name.clone(), (try_err_name, try_err_msg))
@@ -7699,7 +8214,7 @@ priv fn fn_has_uncaught_host_throw_risk(f: IrFunction) -> bool {
             match inst {
                 .ThrowErr { .. } | .ThrowErrStr { .. } | .UrlParse { .. }
                 | .BtoaStr { .. } | .AtobStr { .. } | .BytesNew { .. }
-                | .CryptoGetRandomValues { .. } | .StrRepeat { .. } | .QjsEvalVal { .. }
+                | .CryptoGetRandomValues { .. } | .StrRepeat { .. } | .WebAotOp { .. } | .QjsEvalVal { .. }
                 | .GuardF64Add { .. } | .JamValToStr { .. } | .QjsFallbackFetch => {
                     return true
                 },

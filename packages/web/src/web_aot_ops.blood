@@ -275,6 +275,65 @@ pub fn jam_web_aot_str_slice_bounds(
     WEB_RC_OK
 }
 
+priv fn aot_is_ws_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32
+        || cp == 0x00A0u32 || cp == 0x1680u32 || cp == 0xFEFFu32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn aot_decode_utf8_at(src: [u8], pos: u64) -> (u32, u64) {
+    let n = src.len()
+    let b0 = src[pos]
+    if b0 < 0x80u8 { return (b0.to_u32(), 1) }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1 < n {
+        let b1 = src[pos + 1]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 { return (cp, 2) }
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2 < n {
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12) | ((b1 & 0x3Fu8).to_u32() << 6) | (b2 & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 { return (cp, 3) }
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3 < n {
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        let b3 = src[pos + 3]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18) | ((b1 & 0x3Fu8).to_u32() << 12)
+                | ((b2 & 0x3Fu8).to_u32() << 6) | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 { return (cp, 4) }
+        }
+    }
+    (0xFFFDu32, 1)
+}
+
+priv fn aot_push_u16_as_wtf8(mut out: Vec<u8>, u: u16) {
+    let cp = u.to_u32()
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn aot_push_slice_checked(mut out: Vec<u8>, src: [u8], s: u64, e: u64) -> bool {
+    if e <= s { return true }
+    let add = e - s
+    if out.len() > 16777216u64 || add > 16777216u64 - out.len() { return false }
+    for k in s..e { out.push(src[k]) }
+    true
+}
+
 @c_fn("jam_web_aot_str_transform")
 pub fn jam_web_aot_str_transform(
     op: u32,
@@ -283,11 +342,25 @@ pub fn jam_web_aot_str_transform(
     mut out_len: [u64],
 ) -> i32 {
     let n = input.len()
-    if op == 0u32 { // trim
+    if op == 0u32 || op == 3u32 || op == 4u32 { // trim / trimStart / trimEnd (ECMA-262 whitespace)
         let s: u64 = 0
         let e = n
-        while s < e && aot_is_ascii_ws(input[s]) { s += 1 }
-        while e > s && aot_is_ascii_ws(input[e - 1]) { e -= 1 }
+        if op == 0u32 || op == 3u32 {
+            while s < e {
+                let (cp, step) = aot_decode_utf8_at(input, s)
+                if !aot_is_ws_cp(cp) { break }
+                s += step
+            }
+        }
+        if op == 0u32 || op == 4u32 {
+            while e > s {
+                let p = e - 1
+                while p > s && (input[p] & 0xC0u8) == 0x80u8 { p -= 1 }
+                let (cp, step) = aot_decode_utf8_at(input, p)
+                if p + step != e || !aot_is_ws_cp(cp) { break }
+                e = p
+            }
+        }
         let tlen = e - s
         if out_len.len() > 0 { out_len[0] = tlen }
         if tlen > out.len() { return WEB_RC_BUF_TOO_SMALL }
@@ -417,4 +490,461 @@ pub fn jam_web_aot_atob_utf8(
     if utf8.len() > out.len() { return WEB_RC_BUF_TOO_SMALL }
     for i in 0..utf8.len() { out[i] = utf8[i] }
     WEB_RC_OK
+}
+
+// ---- Generic Blood-backed AOT op dispatcher (`JamHostApi.web_aot_op`) ----
+
+priv fn aot_write_bytes(data: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    if out_len.len() > 0 { out_len[0] = data.len() }
+    if data.len() > out.len() { return WEB_RC_BUF_TOO_SMALL }
+    for i in 0..data.len() { out[i] = data[i] }
+    WEB_RC_OK
+}
+
+priv fn aot_write_err(msg: str, mut out: [u8], mut out_len: [u64], rc: i32) -> i32 {
+    let mb: [u8] = msg
+    if out_len.len() > 0 { out_len[0] = mb.len() }
+    if mb.len() > out.len() { return WEB_RC_BUF_TOO_SMALL }
+    for i in 0..mb.len() { out[i] = mb[i] }
+    rc
+}
+
+priv fn aot_utf8_char_len(b0: u8) -> u64 {
+    if b0 < 0x80u8 { 1 }
+    else if (b0 & 0xE0u8) == 0xC0u8 { 2 }
+    else if (b0 & 0xF0u8) == 0xE0u8 { 3 }
+    else if (b0 & 0xF8u8) == 0xF0u8 { 4 }
+    else { 1 }
+}
+
+priv fn aot_utf8_to_u16_units(src: [u8]) -> (Vec<u16>, Vec<u64>, Vec<u64>) {
+    // Returns (code_units, byte_start_per_unit, byte_end_per_unit).
+    let units: Vec<u16> = []
+    let bs: Vec<u64> = []
+    let be: Vec<u64> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let (cp, clen) = aot_decode_utf8_at(src, i)
+        if cp < 0x10000u32 {
+            units.push(cp.to_u16()); bs.push(i); be.push(i + clen)
+        } else {
+            let sub = cp - 0x10000u32
+            let hi = (0xD800u32 + (sub >> 10)).to_u16()
+            let lo = (0xDC00u32 + (sub & 0x3FFu32)).to_u16()
+            units.push(hi); bs.push(i); be.push(i + clen)
+            units.push(lo); bs.push(i); be.push(i + clen)
+        }
+        i += clen
+    }
+    (move units, move bs, move be)
+}
+
+priv fn aot_u16_unit_at(src: [u8], target: u64) -> (bool, u16, u64, u64, bool) {
+    // Returns (found, code_unit, byte_start, byte_end, is_half_pair).
+    let u: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        let (cp, clen) = aot_decode_utf8_at(src, i)
+        if cp < 0x10000u32 {
+            if u == target { return (true, cp.to_u16(), i, i + clen, false) }
+            u += 1
+        } else {
+            let sub = cp - 0x10000u32
+            if u == target { return (true, (0xD800u32 + (sub >> 10)).to_u16(), i, i + clen, true) }
+            if u + 1 == target { return (true, (0xDC00u32 + (sub & 0x3FFu32)).to_u16(), i, i + clen, true) }
+            u += 2
+        }
+        i += clen
+    }
+    (false, 0u16, 0, 0, false)
+}
+
+priv fn aot_append_str_repl(mut out: Vec<u8>, src: [u8], ms: u64, me: u64, repl: [u8]) -> bool {
+    let i: u64 = 0
+    while i < repl.len() {
+        let b = repl[i]
+        if b == 36u8 && i + 1 < repl.len() {
+            let nb = repl[i + 1]
+            if nb == 36u8 {
+                if out.len() >= 16777216u64 { return false }
+                out.push(36u8); i += 2; continue
+            }
+            if nb == 38u8 {
+                if !aot_push_slice_checked(mut out, src, ms, me) { return false }
+                i += 2; continue
+            }
+            if nb == 96u8 {
+                if !aot_push_slice_checked(mut out, src, 0, ms) { return false }
+                i += 2; continue
+            }
+            if nb == 39u8 {
+                if !aot_push_slice_checked(mut out, src, me, src.len()) { return false }
+                i += 2; continue
+            }
+        }
+        if out.len() >= 16777216u64 { return false }
+        out.push(b)
+        i += 1
+    }
+    out.len() <= 16777216u64
+}
+
+priv fn aot_u16_len(src: [u8]) -> u64 {
+    let u: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        let (cp, cl) = aot_decode_utf8_at(src, i)
+        u += if cp >= 0x10000u32 { 2 } else { 1 }
+        i += cl
+    }
+    u
+}
+
+priv fn aot_index_of_from(hay: [u8], needle: [u8], from_byte: u64) -> i64 {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0 {
+        return if from_byte > hlen { hlen.to_i64() } else { from_byte.to_i64() }
+    }
+    if from_byte > hlen || nlen > hlen - from_byte { return -1 }
+    let limit = hlen - nlen
+    let i = from_byte
+    while i <= limit {
+        if hay[i] == needle[0] {
+            let ok = true
+            let j: u64 = 1
+            while j < nlen {
+                if hay[i + j] != needle[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return i.to_i64() }
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn aot_to_int_clamp(x: f64, max_v: u64) -> u64 {
+    if x != x || x <= 0.0 { return 0 }
+    if x >= max_v.to_f64() { return max_v }
+    x.to_i64().to_u64()
+}
+
+priv fn aot_utf16_to_byte_floor(src: [u8], target_u16: u64) -> (u64, bool) {
+    // Returns (byte_offset, landed_mid_surrogate_pair).
+    let u: u64 = 0
+    let i: u64 = 0
+    while i < src.len() && u < target_u16 {
+        let (cp, cl) = aot_decode_utf8_at(src, i)
+        if cp >= 0x10000u32 {
+            if u + 1 == target_u16 { return (i + cl, true) }
+            u += 2
+        } else {
+            u += 1
+        }
+        i += cl
+    }
+    (i, false)
+}
+
+priv fn aot_op_replace(src: [u8], search: [u8], repl: [u8], all: bool, mut out: [u8], mut out_len: [u64]) -> i32 {
+    let res: Vec<u8> = Vec.with_capacity(src.len())
+    if !all {
+        let idx = aot_index_of_from(src, search, 0)
+        if idx < 0 { return aot_write_bytes(src, mut out, mut out_len) }
+        let ms = idx.to_u64()
+        let me = ms + search.len()
+        if !aot_push_slice_checked(mut res, src, 0, ms)
+            || !aot_append_str_repl(mut res, src, ms, me, repl)
+            || !aot_push_slice_checked(mut res, src, me, src.len())
+        {
+            return aot_write_err("RangeError: string length overflow", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+        }
+        return aot_write_bytes(res, mut out, mut out_len)
+    }
+    if search.len() == 0 {
+        let i: u64 = 0
+        while i < src.len() {
+            let (_, cl) = aot_decode_utf8_at(src, i)
+            let end_i = if i + cl <= src.len() { i + cl } else { src.len() }
+            if !aot_append_str_repl(mut res, src, i, i, repl)
+                || !aot_push_slice_checked(mut res, src, i, end_i)
+            {
+                return aot_write_err("RangeError: string length overflow", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+            }
+            i = end_i
+        }
+        if !aot_append_str_repl(mut res, src, src.len(), src.len(), repl) {
+            return aot_write_err("RangeError: string length overflow", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+        }
+        return aot_write_bytes(res, mut out, mut out_len)
+    }
+    let pos: u64 = 0
+    while pos <= src.len() {
+        let rel = aot_index_of_from(src, search, pos)
+        if rel < 0 { break }
+        let ms = rel.to_u64()
+        let me = ms + search.len()
+        if !aot_push_slice_checked(mut res, src, pos, ms)
+            || !aot_append_str_repl(mut res, src, ms, me, repl)
+        {
+            return aot_write_err("RangeError: string length overflow", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+        }
+        pos = me
+    }
+    if !aot_push_slice_checked(mut res, src, pos, src.len()) {
+        return aot_write_err("RangeError: string length overflow", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+    }
+    aot_write_bytes(res, mut out, mut out_len)
+}
+
+priv fn aot_op_pad(src: [u8], target_f: f64, filler: [u8], pad_start: bool, mut out: [u8], mut out_len: [u64]) -> i32 {
+    if target_f != target_f || target_f <= 0.0 || filler.len() == 0 {
+        return aot_write_bytes(src, mut out, mut out_len)
+    }
+    let src_u16 = aot_u16_len(src)
+    if target_f <= src_u16.to_f64() {
+        return aot_write_bytes(src, mut out, mut out_len)
+    }
+    if target_f >= 16777216.0 {
+        return aot_write_err("RangeError: invalid string length", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+    }
+    let need_u16 = target_f.to_i64().to_u64() - src_u16
+    let (fu, fbs, fbe) = aot_utf8_to_u16_units(filler)
+    if fu.len() == 0 { return aot_write_bytes(src, mut out, mut out_len) }
+    let pad_bytes: Vec<u8> = []
+    let added: u64 = 0
+    while added < need_u16 {
+        let fi: u64 = 0
+        while fi < fu.len() && added < need_u16 {
+            let b0 = fbs[fi]
+            let b1 = fbe[fi]
+            if b1 - b0 == 4 && fi + 1 < fu.len() && added + 1 < need_u16 {
+                if !aot_push_slice_checked(mut pad_bytes, filler, b0, b1) {
+                    return aot_write_err("RangeError: invalid string length", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+                }
+                added += 2; fi += 2
+            } else if b1 - b0 == 4 {
+                if pad_bytes.len() > 16777213u64 {
+                    return aot_write_err("RangeError: invalid string length", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+                }
+                aot_push_u16_as_wtf8(mut pad_bytes, fu[fi])
+                added += 1; fi += 1
+            } else {
+                if !aot_push_slice_checked(mut pad_bytes, filler, b0, b1) {
+                    return aot_write_err("RangeError: invalid string length", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+                }
+                added += 1; fi += 1
+            }
+        }
+    }
+    if pad_bytes.len() > 16777216u64 || src.len() > 16777216u64 - pad_bytes.len() {
+        return aot_write_err("RangeError: invalid string length", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+    }
+    let res: Vec<u8> = Vec.with_capacity(pad_bytes.len() + src.len())
+    if pad_start {
+        for b in pad_bytes { res.push(b) }
+        for i in 0..src.len() { res.push(src[i]) }
+    } else {
+        for i in 0..src.len() { res.push(src[i]) }
+        for b in pad_bytes { res.push(b) }
+    }
+    aot_write_bytes(res, mut out, mut out_len)
+}
+
+@c_fn("jam_web_aot_op")
+pub fn jam_web_aot_op(
+    op: u32,
+    arg_num: f64,
+    a: [u8],
+    b: [u8],
+    c: [u8],
+    mut out: [u8],
+    mut out_len: [u64],
+) -> i32 {
+    if out_len.len() > 0 { out_len[0] = 0 }
+    if op == 1u32 { return aot_op_replace(a, b, c, false, mut out, mut out_len) }
+    if op == 2u32 { return aot_op_replace(a, b, c, true, mut out, mut out_len) }
+    if op == 3u32 { return aot_op_pad(a, arg_num, b, true, mut out, mut out_len) }
+    if op == 4u32 { return aot_op_pad(a, arg_num, b, false, mut out, mut out_len) }
+    if op == 5u32 { // charCodeAt -> 0 if OOB, else (code_unit + 1)
+        let idx_f = if arg_num != arg_num { 0.0 } else { arg_num }
+        if idx_f <= -1.0 || idx_f >= (a.len() * 2 + 1).to_f64() { return 0 }
+        let idx = if idx_f < 0.0 { 0u64 } else { idx_f.to_i64().to_u64() }
+        let (found, cu, _, _, _) = aot_u16_unit_at(a, idx)
+        return if found { cu.to_i32() + 1 } else { 0 }
+    }
+    if op == 6u32 { // lastIndexOf -> 0 if -1, else (utf16_idx + 1)
+        let hlen = aot_u16_len(a)
+        let max_u16 = if arg_num != arg_num || arg_num >= hlen.to_f64() {
+            hlen
+        } else if arg_num <= 0.0 {
+            0
+        } else {
+            arg_num.to_i64().to_u64()
+        }
+        if b.len() == 0 { return max_u16.to_i32() + 1 }
+        let nlen = b.len()
+        if nlen > a.len() { return 0 }
+        let best: i32 = 0
+        let pos: u64 = 0
+        let u_idx: u64 = 0
+        while pos <= a.len() && u_idx <= max_u16 {
+            if pos + nlen <= a.len() {
+                let ok = for j in 0..nlen {
+                    if a[pos + j] != b[j] { break false }
+                } else {
+                    true
+                }
+                if ok { best = u_idx.to_i32() + 1 }
+            }
+            if pos >= a.len() { break }
+            let (cp, cl) = aot_decode_utf8_at(a, pos)
+            u_idx += if cp >= 0x10000u32 { 2 } else { 1 }
+            pos += cl
+        }
+        return best
+    }
+    if op == 8u32 { // charAt
+        let idx_f = if arg_num != arg_num { 0.0 } else { arg_num }
+        if idx_f <= -1.0 || idx_f >= (a.len() * 2 + 1).to_f64() { return WEB_RC_OK }
+        let idx = if idx_f < 0.0 { 0u64 } else { idx_f.to_i64().to_u64() }
+        let (found, cu, s, e, half) = aot_u16_unit_at(a, idx)
+        if !found { return WEB_RC_OK }
+        let ch: Vec<u8> = []
+        if half {
+            aot_push_u16_as_wtf8(mut ch, cu)
+        } else {
+            for k in s..e { ch.push(a[k]) }
+        }
+        return aot_write_bytes(ch, mut out, mut out_len)
+    }
+    if op == 9u32 { // startsWith(b, pos)
+        let hlen = aot_u16_len(a)
+        let pos_u16 = aot_to_int_clamp(arg_num, hlen)
+        if b.len() == 0 { return 1 }
+        let (pos_b, mid) = aot_utf16_to_byte_floor(a, pos_u16)
+        if mid || pos_b + b.len() > a.len() { return 0 }
+        for j in 0..b.len() { if a[pos_b + j] != b[j] { return 0 } }
+        return 1
+    }
+    if op == 10u32 { // endsWith(b, endPos)
+        let hlen = aot_u16_len(a)
+        let end_u16 = aot_to_int_clamp(arg_num, hlen)
+        if b.len() == 0 { return 1 }
+        let (end_b, mid) = aot_utf16_to_byte_floor(a, end_u16)
+        if mid || b.len() > end_b { return 0 }
+        let off = end_b - b.len()
+        for j in 0..b.len() { if a[off + j] != b[j] { return 0 } }
+        return 1
+    }
+    if op == 11u32 || op == 12u32 { // includes / indexOf with pos
+        let hlen = aot_u16_len(a)
+        let pos_u16 = aot_to_int_clamp(arg_num, hlen)
+        if b.len() == 0 {
+            return if op == 11u32 { 1 } else { pos_u16.to_i32() + 1 }
+        }
+        let (pos_b, _) = aot_utf16_to_byte_floor(a, pos_u16)
+        let found = aot_index_of_from(a, b, pos_b)
+        if op == 11u32 { return if found >= 0 { 1 } else { 0 } }
+        if found < 0 { return 0 }
+        let u_idx: u64 = 0
+        let k: u64 = 0
+        let fb = found.to_u64()
+        while k < fb {
+            let (cp, cl) = aot_decode_utf8_at(a, k)
+            u_idx += if cp >= 0x10000u32 { 2 } else { 1 }
+            k += cl
+        }
+        return u_idx.to_i32() + 1
+    }
+    if op == 20u32 || op == 21u32 { // regex test / search
+        let flags = arg_num.to_i64().to_u32()
+        let (idx, err) = rx_search_bytes(a, b, flags)
+        if err { return aot_write_err("RangeError: regex execution limit exceeded", mut out, mut out_len, WEB_RC_RANGE_ERROR) }
+        if idx == -2 { return aot_write_err("RangeError: unsupported regular expression", mut out, mut out_len, WEB_RC_RANGE_ERROR) }
+        if op == 20u32 { return if idx >= 0 { 1 } else { 0 } }
+        if idx < 0 { return 0 }
+        let u_idx: u64 = 0
+        let k: u64 = 0
+        let fb = idx.to_u64()
+        while k < fb {
+            let (cp, cl) = aot_decode_utf8_at(a, k)
+            u_idx += if cp >= 0x10000u32 { 2 } else { 1 }
+            k += cl
+        }
+        return u_idx.to_i32() + 1
+    }
+    if op == 22u32 { // regex replace
+        let flags = arg_num.to_i64().to_u32()
+        let (res_opt, err) = rx_replace_bytes(a, b, c, flags)
+        if err { return aot_write_err("RangeError: regex replace limit exceeded", mut out, mut out_len, WEB_RC_RANGE_ERROR) }
+        if res_opt is .Some(res) {
+            return aot_write_bytes(res, mut out, mut out_len)
+        }
+        return aot_write_err("RangeError: unsupported regular expression", mut out, mut out_len, WEB_RC_RANGE_ERROR)
+    }
+    if op == 30u32 { // URL extract raw pathname||search; returns pathname byte len (>= 0)
+        let owned_in: Vec<u8> = Vec.with_capacity(a.len())
+        for i in 0..a.len() { owned_in.push(a[i]) }
+        let in_str = std.text.from_utf8(owned_in) ?? {
+            return aot_write_err("TypeError: Invalid URL", mut out, mut out_len, WEB_RC_TYPE_ERROR)
+        }
+        let base_opt: Option<str> = if arg_num != 0.0 {
+            let owned_b: Vec<u8> = Vec.with_capacity(b.len())
+            for i in 0..b.len() { owned_b.push(b[i]) }
+            .Some(std.text.from_utf8(owned_b) ?? {
+                return aot_write_err("TypeError: Invalid URL", mut out, mut out_len, WEB_RC_TYPE_ERROR)
+            })
+        } else {
+            .None
+        }
+        let parts = web_url_parse(in_str, base_opt) ?? {
+            return aot_write_err("TypeError: Invalid URL", mut out, mut out_len, WEB_RC_TYPE_ERROR)
+        }
+        let pb: [u8] = parts.pathname
+        let sb: [u8] = parts.search
+        if pb.len() > 16777216u64 || sb.len() > 16777216u64 - pb.len() {
+            return aot_write_err("TypeError: Invalid URL", mut out, mut out_len, WEB_RC_TYPE_ERROR)
+        }
+        let total = pb.len() + sb.len()
+        if out_len.len() > 0 { out_len[0] = total }
+        if total > out.len() { return WEB_RC_BUF_TOO_SMALL }
+        for i in 0..pb.len() { out[i] = pb[i] }
+        for i in 0..sb.len() { out[pb.len() + i] = sb[i] }
+        return pb.len().to_i32()
+    }
+    if op == 31u32 { // URLSearchParams.get(search, key) -> 1 found, 0 missing, -2 resize
+        return jam_web_aot_urlsp_get(a, b, mut out, mut out_len)
+    }
+    if op == 32u32 { // btoa(input)
+        let rc = jam_web_aot_btoa_utf8(a, mut out, mut out_len)
+        if rc == WEB_RC_BUF_TOO_SMALL || rc == WEB_RC_OK { return rc }
+        return aot_write_err(
+            "InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.",
+            mut out, mut out_len, WEB_RC_INVALID_CHAR,
+        )
+    }
+    if op == 33u32 { // atob(input)
+        let rc = jam_web_aot_atob_utf8(a, mut out, mut out_len)
+        if rc == WEB_RC_BUF_TOO_SMALL || rc == WEB_RC_OK { return rc }
+        return aot_write_err(
+            "InvalidCharacterError: The string to be decoded is not correctly encoded.",
+            mut out, mut out_len, WEB_RC_INVALID_CHAR,
+        )
+    }
+    if op == 34u32 { // json_escape(input)
+        return jam_web_aot_json_escape(a, mut out, mut out_len)
+    }
+    if op == 35u32 { // str_transform(sub_op, input)
+        if arg_num != arg_num || arg_num < 0.0 || arg_num > 4.0 {
+            return aot_write_err("TypeError: invalid str_transform op", mut out, mut out_len, WEB_RC_TYPE_ERROR)
+        }
+        let sub_op = arg_num.to_i64()
+        if sub_op.to_f64() != arg_num {
+            return aot_write_err("TypeError: invalid str_transform op", mut out, mut out_len, WEB_RC_TYPE_ERROR)
+        }
+        return jam_web_aot_str_transform(sub_op.to_u32(), a, mut out, mut out_len)
+    }
+    aot_write_err("TypeError: unknown web_aot_op", mut out, mut out_len, WEB_RC_TYPE_ERROR)
 }

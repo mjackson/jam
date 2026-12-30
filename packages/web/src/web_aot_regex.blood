@@ -1,0 +1,852 @@
+namespace jam_web
+
+// Pure-Blood backtracking NFA engine for the validated AOT RegExp subset.
+// Supports ASCII literals, `.`, `^`, `$`, `\b`, `\B`, `\d/\D/\w/\W/\s/\S`,
+// escapes, character classes `[...]`/`[^...]`, quantifiers `* + ? {n,m}` (greedy
+// and lazy), alternation `|`, capturing groups `(...)` (up to 9), non-capturing
+// `(?:...)`, and flags `i` (1), `m` (2), `s` (4), `g` (8).
+
+pub const RX_FLAG_I: u32 = 1u32
+pub const RX_FLAG_M: u32 = 2u32
+pub const RX_FLAG_S: u32 = 4u32
+pub const RX_FLAG_G: u32 = 8u32
+
+priv const RX_UNSET: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const RX_MAX_STEPS: u64 = 200000u64
+
+// Node tags
+priv const RX_LIT: u8 = 1u8
+priv const RX_DOT: u8 = 2u8
+priv const RX_CLASS: u8 = 3u8
+priv const RX_SHORT: u8 = 4u8   // value = 'd','D','w','W','s','S'
+priv const RX_BOL: u8 = 5u8     // ^
+priv const RX_EOL: u8 = 6u8     // $
+priv const RX_WB: u8 = 7u8      // \b (val=0) or \B (val=1)
+priv const RX_SEQ: u8 = 8u8     // children[a..b]
+priv const RX_ALT: u8 = 9u8     // children[a..b]
+priv const RX_QUANT: u8 = 10u8  // child=a, min=b, max=c (RX_UNSET=inf), val=lazy(1/0)
+priv const RX_GROUP: u8 = 11u8  // child=a, val=group_idx (0=non-cap, 1..9=cap)
+
+@derive(Copy)
+priv struct RxClassRange {
+    lo: u8
+    hi: u8
+    short: u8 // 0=range lo..hi, else 'd','D','w','W','s','S'
+}
+
+@derive(Copy)
+priv struct RxNode {
+    tag: u8
+    val: u8
+    a: u64
+    b: u64
+    c: u64
+}
+
+priv struct RxProg {
+    nodes: Vec<RxNode>
+    children: Vec<u64>
+    ranges: Vec<RxClassRange>
+    root: u64
+    num_caps: u64
+    flags: u32
+}
+
+priv struct RxParser {
+    pat: Vec<u8>
+    pos: u64
+    nodes: Vec<RxNode>
+    children: Vec<u64>
+    ranges: Vec<RxClassRange>
+    num_caps: u64
+    flags: u32
+    ok: bool
+}
+
+priv struct RxState {
+    flags: u32
+    caps_s: Vec<u64>
+    caps_e: Vec<u64>
+    steps: u64
+    budget_hit: bool
+}
+
+priv fn rx_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn rx_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn rx_is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn rx_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn rx_is_lineterm(b: u8) -> bool {
+    b == 10u8 || b == 13u8
+}
+
+priv fn rx_is_lineterm_at(text: [u8], pos: u64) -> bool {
+    if pos >= text.len() { return false }
+    let b = text[pos]
+    if b == 10u8 || b == 13u8 { return true }
+    b == 0xE2u8 && pos + 2 < text.len() && text[pos + 1] == 0x80u8
+        && (text[pos + 2] == 0xA8u8 || text[pos + 2] == 0xA9u8)
+}
+
+priv fn rx_is_lineterm_prev(text: [u8], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let b = text[pos - 1]
+    if b == 10u8 || b == 13u8 { return true }
+    pos >= 3 && text[pos - 3] == 0xE2u8 && text[pos - 2] == 0x80u8
+        && (b == 0xA8u8 || b == 0xA9u8)
+}
+
+priv fn rx_is_unicode_ws_at(text: [u8], pos: u64) -> bool {
+    let n = text.len()
+    if pos >= n { return false }
+    let b0 = text[pos]
+    if b0 < 0x80u8 { return rx_is_space(b0) }
+    if b0 == 0xC2u8 && pos + 1 < n && text[pos + 1] == 0xA0u8 { return true }
+    if pos + 2 >= n { return false }
+    let b1 = text[pos + 1]
+    let b2 = text[pos + 2]
+    if b0 == 0xE1u8 && b1 == 0x9Au8 && b2 == 0x80u8 { return true } // U+1680
+    if b0 == 0xE2u8 && b1 == 0x80u8 {
+        return (b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8
+    }
+    if b0 == 0xE2u8 && b1 == 0x81u8 && b2 == 0x9Fu8 { return true } // U+205F
+    if b0 == 0xE3u8 && b1 == 0x80u8 && b2 == 0x80u8 { return true } // U+3000
+    b0 == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8 // U+FEFF
+}
+
+priv fn rx_is_shorthand_neg(code: u8) -> bool {
+    code == 68u8 || code == 87u8 || code == 83u8
+}
+
+priv fn rx_match_short(code: u8, b: u8) -> bool {
+    if code == 100u8 { return rx_is_digit(b) }
+    if code == 68u8 { return !rx_is_digit(b) }
+    if code == 119u8 { return rx_is_word(b) }
+    if code == 87u8 { return !rx_is_word(b) }
+    if code == 115u8 { return rx_is_space(b) }
+    if code == 83u8 { return !rx_is_space(b) }
+    false
+}
+
+priv fn rx_match_lit(pat_b: u8, txt_b: u8, ci: bool) -> bool {
+    if ci { rx_lower(pat_b) == rx_lower(txt_b) } else { pat_b == txt_b }
+}
+
+priv fn rx_push_node(mut p: RxParser, tag: u8, val: u8, a: u64, b: u64, c: u64) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(RxNode { tag, val, a, b, c })
+    id
+}
+
+priv fn rx_unescape_single(esc: u8, in_class: bool = false) -> Option<u8> {
+    if esc == 110u8 { return .Some(10u8) } // \n
+    if esc == 114u8 { return .Some(13u8) } // \r
+    if esc == 116u8 { return .Some(9u8) }  // \t
+    if esc == 102u8 { return .Some(12u8) } // \f
+    if esc == 118u8 { return .Some(11u8) } // \v
+    if in_class && esc == 98u8 { return .Some(8u8) } // [\b] = backspace
+    if esc == 48u8 { return .None }        // \0 disallowed
+    if esc == 117u8 || esc == 120u8 || esc == 99u8 || esc == 112u8 || esc == 80u8 { return .None }
+    if esc >= 49u8 && esc <= 57u8 { return .None } // backrefs disallowed
+    .Some(esc)
+}
+
+priv fn rx_is_short_code(esc: u8) -> bool {
+    esc == 100u8 || esc == 68u8 || esc == 119u8 || esc == 87u8 || esc == 115u8 || esc == 83u8
+}
+
+priv fn rx_parse_class(mut p: RxParser) -> u64 {
+    p.pos += 1 // skip '['
+    let neg: u8 = 0u8
+    if p.pos < p.pat.len() && p.pat[p.pos] == 94u8 {
+        neg = 1u8
+        p.pos += 1
+    }
+    let start_r = p.ranges.len()
+    while p.pos < p.pat.len() && p.pat[p.pos] != 93u8 {
+        let ch = p.pat[p.pos]
+        if ch == 92u8 {
+            p.pos += 1
+            if p.pos >= p.pat.len() { p.ok = false; return 0 }
+            let esc = p.pat[p.pos]
+            p.pos += 1
+            if rx_is_short_code(esc) {
+                p.ranges.push(RxClassRange { lo: 0u8, hi: 0u8, short: esc })
+                continue
+            }
+            let lit = rx_unescape_single(esc, true) ?? { p.ok = false; return 0 }
+            if p.pos + 1 < p.pat.len() && p.pat[p.pos] == 45u8 && p.pat[p.pos + 1] != 93u8 {
+                p.pos += 1 // skip '-'
+                let hi = p.pat[p.pos]
+                if hi == 92u8 {
+                    p.pos += 1
+                    if p.pos >= p.pat.len() { p.ok = false; return 0 }
+                    let hesc = p.pat[p.pos]
+                    if rx_is_short_code(hesc) { p.ok = false; return 0 }
+                    hi = rx_unescape_single(hesc, true) ?? { p.ok = false; return 0 }
+                }
+                p.pos += 1
+                if lit > hi { p.ok = false; return 0 }
+                p.ranges.push(RxClassRange { lo: lit, hi, short: 0u8 })
+            } else {
+                p.ranges.push(RxClassRange { lo: lit, hi: lit, short: 0u8 })
+            }
+        } else {
+            p.pos += 1
+            if p.pos + 1 < p.pat.len() && p.pat[p.pos] == 45u8 && p.pat[p.pos + 1] != 93u8 {
+                p.pos += 1 // skip '-'
+                let hi = p.pat[p.pos]
+                if hi == 92u8 {
+                    p.pos += 1
+                    if p.pos >= p.pat.len() { p.ok = false; return 0 }
+                    let hesc = p.pat[p.pos]
+                    if rx_is_short_code(hesc) { p.ok = false; return 0 }
+                    hi = rx_unescape_single(hesc, true) ?? { p.ok = false; return 0 }
+                }
+                p.pos += 1
+                if ch > hi { p.ok = false; return 0 }
+                p.ranges.push(RxClassRange { lo: ch, hi, short: 0u8 })
+            } else {
+                p.ranges.push(RxClassRange { lo: ch, hi: ch, short: 0u8 })
+            }
+        }
+    }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != 93u8 {
+        p.ok = false
+        return 0
+    }
+    p.pos += 1 // skip ']'
+    let end_r = p.ranges.len()
+    rx_push_node(mut p, RX_CLASS, neg, start_r, end_r, 0)
+}
+
+priv fn rx_parse_u64(mut p: RxParser) -> Option<u64> {
+    let start = p.pos
+    let val: u64 = 0
+    while p.pos < p.pat.len() && rx_is_digit(p.pat[p.pos]) {
+        let d = (p.pat[p.pos] - 48u8).to_u64()
+        if val > 10000u64 || (val == 10000u64 && d > 0u64) { return .None }
+        val = val * 10 + d
+        p.pos += 1
+    }
+    if p.pos == start { .None } else { .Some(val) }
+}
+
+priv fn rx_parse_atom(mut p: RxParser, depth: u32) -> u64 {
+    if !p.ok || p.pos >= p.pat.len() || depth > 32u32 {
+        p.ok = false
+        return 0
+    }
+    let ch = p.pat[p.pos]
+    if ch == 46u8 { p.pos += 1; return rx_push_node(mut p, RX_DOT, 0u8, 0, 0, 0) }
+    if ch == 94u8 { p.pos += 1; return rx_push_node(mut p, RX_BOL, 0u8, 0, 0, 0) }
+    if ch == 36u8 { p.pos += 1; return rx_push_node(mut p, RX_EOL, 0u8, 0, 0, 0) }
+    if ch == 91u8 { return rx_parse_class(mut p) }
+    if ch == 40u8 {
+        p.pos += 1
+        let gidx: u8 = 0u8
+        if p.pos + 1 < p.pat.len() && p.pat[p.pos] == 63u8 && p.pat[p.pos + 1] == 58u8 {
+            p.pos += 2 // non-capturing (?:
+        } else if p.pos < p.pat.len() && p.pat[p.pos] == 63u8 {
+            p.ok = false
+            return 0
+        } else {
+            if p.num_caps >= 9 { p.ok = false; return 0 }
+            p.num_caps += 1
+            gidx = p.num_caps.to_u8()
+        }
+        let inner = rx_parse_alt(mut p, depth + 1u32)
+        if !p.ok || p.pos >= p.pat.len() || p.pat[p.pos] != 41u8 {
+            p.ok = false
+            return 0
+        }
+        p.pos += 1
+        return rx_push_node(mut p, RX_GROUP, gidx, inner, 0, 0)
+    }
+    if ch == 92u8 {
+        p.pos += 1
+        if p.pos >= p.pat.len() { p.ok = false; return 0 }
+        let esc = p.pat[p.pos]
+        p.pos += 1
+        if esc == 98u8 { return rx_push_node(mut p, RX_WB, 0u8, 0, 0, 0) }
+        if esc == 66u8 { return rx_push_node(mut p, RX_WB, 1u8, 0, 0, 0) }
+        if esc == 100u8 || esc == 68u8 || esc == 119u8 || esc == 87u8 || esc == 115u8 || esc == 83u8 {
+            return rx_push_node(mut p, RX_SHORT, esc, 0, 0, 0)
+        }
+        let lit = rx_unescape_single(esc) ?? { p.ok = false; return 0 }
+        return rx_push_node(mut p, RX_LIT, lit, 0, 0, 0)
+    }
+    if ch == 42u8 || ch == 43u8 || ch == 63u8 || ch == 123u8 || ch == 41u8 || ch == 124u8 || ch == 93u8 {
+        p.ok = false
+        return 0
+    }
+    p.pos += 1
+    rx_push_node(mut p, RX_LIT, ch, 0, 0, 0)
+}
+
+priv fn rx_parse_quant(mut p: RxParser, depth: u32) -> u64 {
+    let atom = rx_parse_atom(mut p, depth)
+    if !p.ok || p.pos >= p.pat.len() { return atom }
+    let tag = p.nodes[atom].tag
+    if tag == RX_BOL || tag == RX_EOL || tag == RX_WB { return atom }
+    let ch = p.pat[p.pos]
+    let min_c: u64 = 0
+    let max_c: u64 = 0
+    let has_q = false
+    if ch == 42u8 {
+        p.pos += 1; min_c = 0; max_c = RX_UNSET; has_q = true
+    } else if ch == 43u8 {
+        p.pos += 1; min_c = 1; max_c = RX_UNSET; has_q = true
+    } else if ch == 63u8 {
+        p.pos += 1; min_c = 0; max_c = 1; has_q = true
+    } else if ch == 123u8 {
+        let save = p.pos
+        p.pos += 1
+        if rx_parse_u64(mut p) is .Some(n1) {
+            min_c = n1
+            max_c = n1
+            if p.pos < p.pat.len() && p.pat[p.pos] == 44u8 {
+                p.pos += 1
+                if p.pos < p.pat.len() && p.pat[p.pos] == 125u8 {
+                    max_c = RX_UNSET
+                    p.pos += 1
+                    has_q = true
+                } else if rx_parse_u64(mut p) is .Some(n2) {
+                    if p.pos < p.pat.len() && p.pat[p.pos] == 125u8 && n2 >= n1 {
+                        max_c = n2
+                        p.pos += 1
+                        has_q = true
+                    } else {
+                        p.pos = save
+                    }
+                } else {
+                    p.pos = save
+                }
+            } else if p.pos < p.pat.len() && p.pat[p.pos] == 125u8 {
+                p.pos += 1
+                has_q = true
+            } else {
+                p.pos = save
+            }
+        } else {
+            p.pos = save
+        }
+    }
+    if !has_q { return atom }
+    let lazy: u8 = 0u8
+    if p.pos < p.pat.len() && p.pat[p.pos] == 63u8 {
+        lazy = 1u8
+        p.pos += 1
+    }
+    rx_push_node(mut p, RX_QUANT, lazy, atom, min_c, max_c)
+}
+
+priv fn rx_parse_seq(mut p: RxParser, depth: u32) -> u64 {
+    let items: Vec<u64> = []
+    while p.ok && p.pos < p.pat.len() {
+        let ch = p.pat[p.pos]
+        if ch == 124u8 || ch == 41u8 { break }
+        items.push(rx_parse_quant(mut p, depth))
+    }
+    if items.len() == 1 { return items[0] }
+    let s = p.children.len()
+    for it in items { p.children.push(it) }
+    let e = p.children.len()
+    rx_push_node(mut p, RX_SEQ, 0u8, s, e, 0)
+}
+
+priv fn rx_parse_alt(mut p: RxParser, depth: u32) -> u64 {
+    let branches: Vec<u64> = []
+    branches.push(rx_parse_seq(mut p, depth))
+    while p.ok && p.pos < p.pat.len() && p.pat[p.pos] == 124u8 {
+        p.pos += 1
+        branches.push(rx_parse_seq(mut p, depth))
+    }
+    if branches.len() == 1 { return branches[0] }
+    let s = p.children.len()
+    for br in branches { p.children.push(br) }
+    let e = p.children.len()
+    rx_push_node(mut p, RX_ALT, 0u8, s, e, 0)
+}
+
+priv fn rx_compile(pat: [u8], flags: u32) -> Option<RxProg> {
+    let owned: Vec<u8> = Vec.with_capacity(pat.len())
+    for i in 0..pat.len() {
+        if pat[i] >= 128u8 { return .None }
+        owned.push(pat[i])
+    }
+    let p = RxParser {
+        pat: move owned,
+        pos: 0,
+        nodes: [],
+        children: [],
+        ranges: [],
+        num_caps: 0,
+        flags,
+        ok: true,
+    }
+    let root = rx_parse_alt(mut p, 0u32)
+    if !p.ok || p.pos != p.pat.len() { return .None }
+    .Some(RxProg {
+        nodes: move p.nodes,
+        children: move p.children,
+        ranges: move p.ranges,
+        root,
+        num_caps: p.num_caps,
+        flags,
+    })
+}
+
+priv fn rx_class_matches(prog: RxProg, node: RxNode, b: u8, ci: bool) -> bool {
+    let hit = for i in node.a..node.b {
+        let r = prog.ranges[i]
+        if r.short != 0u8 {
+            if rx_match_short(r.short, b) { break true }
+        } else if ci {
+            let bl = rx_lower(b)
+            let lo = r.lo
+            let hi = r.hi
+            let matched = false
+            let c = lo
+            while true {
+                if rx_lower(c) == bl { matched = true; break }
+                if c == hi { break }
+                c += 1u8
+            }
+            if matched { break true }
+        } else if b >= r.lo && b <= r.hi {
+            break true
+        }
+    } else {
+        false
+    }
+    if node.val != 0u8 { !hit } else { hit }
+}
+
+priv fn rx_utf8_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1 }
+    else if (b & 0xE0u8) == 0xC0u8 { 2 }
+    else if (b & 0xF0u8) == 0xE0u8 { 3 }
+    else if (b & 0xF8u8) == 0xF0u8 { 4 }
+    else { 1 }
+}
+
+// Match a single-codepoint atom (`LIT`, `DOT`, `CLASS`, `SHORT`) at `pos`.
+// Returns byte step (1..4) on match, or 0 on mismatch.
+priv fn rx_match_atom(prog: RxProg, node: RxNode, text: [u8], pos: u64) -> u64 {
+    let n = text.len()
+    if pos >= n { return 0 }
+    let b = text[pos]
+    let step = rx_utf8_len(b)
+    if pos + step > n { return 0 }
+    let ci = (prog.flags & RX_FLAG_I) != 0u32
+    let da = (prog.flags & RX_FLAG_S) != 0u32
+    match node.tag {
+        1u8 => if rx_match_lit(node.val, b, ci) { 1 } else { 0 },
+        2u8 => {
+            if da || !rx_is_lineterm_at(text, pos) { step } else { 0 }
+        },
+        3u8 => {
+            if b >= 0x80u8 {
+                let is_ws = rx_is_unicode_ws_at(text, pos)
+                let hit = for ri in node.a..node.b {
+                    let rs = prog.ranges[ri].short
+                    if rs == 68u8 || rs == 87u8 || (rs == 83u8 && !is_ws) || (rs == 115u8 && is_ws) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let ok = if node.val != 0u8 { !hit } else { hit }
+                if ok { step } else { 0 }
+            } else if rx_class_matches(prog, node, b, ci) {
+                1
+            } else {
+                0
+            }
+        },
+        4u8 => {
+            if b >= 0x80u8 {
+                let is_ws = rx_is_unicode_ws_at(text, pos)
+                let ok = if node.val == 115u8 { is_ws }
+                    else if node.val == 83u8 { !is_ws }
+                    else { rx_is_shorthand_neg(node.val) }
+                if ok { step } else { 0 }
+            } else if rx_match_short(node.val, b) {
+                1
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn rx_clear_node_caps(prog: RxProg, nid: u64, mut st: RxState) {
+    let node = prog.nodes[nid]
+    match node.tag {
+        8u8 | 9u8 => {
+            for i in node.a..node.b {
+                rx_clear_node_caps(prog, prog.children[i], mut st)
+            }
+        },
+        10u8 => rx_clear_node_caps(prog, node.a, mut st),
+        11u8 => {
+            let gidx = node.val.to_u64()
+            if gidx > 0 && gidx < 10 {
+                st.caps_s[gidx] = RX_UNSET
+                st.caps_e[gidx] = RX_UNSET
+            }
+            rx_clear_node_caps(prog, node.a, mut st)
+        },
+        _ => {},
+    }
+}
+
+priv fn rx_match_node(prog: RxProg, mut st: RxState, text: [u8], nid: u64, pos: u64, cont: [u64]) -> Option<u64> {
+    st.steps += 1
+    if st.steps > RX_MAX_STEPS {
+        st.budget_hit = true
+        return .None
+    }
+    let node = prog.nodes[nid]
+    let ml = (prog.flags & RX_FLAG_M) != 0u32
+    let n = text.len()
+    match node.tag {
+        1u8 | 2u8 | 3u8 | 4u8 => { // LIT, DOT, CLASS, SHORT
+            let step = rx_match_atom(prog, node, text, pos)
+            if step == 0 { return .None }
+            rx_match_cont(prog, mut st, text, pos + step, cont)
+        },
+        5u8 => { // BOL
+            let ok = pos == 0 || (ml && rx_is_lineterm_prev(text, pos))
+            if !ok { return .None }
+            rx_match_cont(prog, mut st, text, pos, cont)
+        },
+        6u8 => { // EOL
+            let ok = pos == n || (ml && rx_is_lineterm_at(text, pos))
+            if !ok { return .None }
+            rx_match_cont(prog, mut st, text, pos, cont)
+        },
+        7u8 => { // WB / nWB
+            let lw = pos > 0 && rx_is_word(text[pos - 1])
+            let rw = pos < n && rx_is_word(text[pos])
+            let is_b = lw != rw
+            let ok = if node.val == 0u8 { is_b } else { !is_b }
+            if !ok { return .None }
+            rx_match_cont(prog, mut st, text, pos, cont)
+        },
+        8u8 => { // SEQ
+            let sub: Vec<u64> = []
+            for i in node.a..node.b { sub.push(prog.children[i]) }
+            for k in 0..cont.len() { sub.push(cont[k]) }
+            rx_match_cont(prog, mut st, text, pos, sub)
+        },
+        9u8 => { // ALT
+            for i in node.a..node.b {
+                let saved_s = st.caps_s.clone()
+                let saved_e = st.caps_e.clone()
+                if rx_match_node(prog, mut st, text, prog.children[i], pos, cont) is .Some(end_p) {
+                    return .Some(end_p)
+                }
+                if st.budget_hit { return .None }
+                st.caps_s = move saved_s
+                st.caps_e = move saved_e
+            }
+            .None
+        },
+        11u8 => { // GROUP
+            let gidx = node.val.to_u64()
+            if gidx == 0 {
+                return rx_match_node(prog, mut st, text, node.a, pos, cont)
+            }
+            // Encode cap-end marker as `0x8000000000000000 | gidx`.
+            let saved_s = st.caps_s[gidx]
+            let saved_e = st.caps_e[gidx]
+            st.caps_s[gidx] = pos
+            let next_cont: Vec<u64> = [0x8000000000000000u64 | gidx]
+            for k in 0..cont.len() { next_cont.push(cont[k]) }
+            if rx_match_node(prog, mut st, text, node.a, pos, next_cont) is .Some(end_p) {
+                return .Some(end_p)
+            }
+            st.caps_s[gidx] = saved_s
+            st.caps_e[gidx] = saved_e
+            .None
+        },
+        10u8 => { // QUANT
+            rx_match_quant(prog, mut st, text, nid, pos, 0, cont)
+        },
+        _ => .None,
+    }
+}
+
+// Continuation frame tags:
+//   `0x8000000000000000 | gidx` => capture group `gidx` end marker (1 word)
+//   `0x4000000000000000`        => compound quantifier step marker (4 words:
+//                                  tag, qnode_id, next_count, start_pos)
+priv fn rx_match_quant(prog: RxProg, mut st: RxState, text: [u8], qnode_id: u64, pos: u64, count: u64, cont: [u64]) -> Option<u64> {
+    if st.budget_hit { return .None }
+    let node = prog.nodes[qnode_id]
+    let lazy = node.val != 0u8
+    let min_c = node.b
+    let max_c = node.c
+    let child_id = node.a
+    let cn = prog.nodes[child_id]
+    // Iterative fast path for single-codepoint atoms: zero recursion, zero per-char capture cloning.
+    if cn.tag == 1u8 || cn.tag == 2u8 || cn.tag == 3u8 || cn.tag == 4u8 {
+        let ends: Vec<u64> = [pos]
+        let cur_p = pos
+        let cur_c = count
+        while max_c == RX_UNSET || cur_c < max_c {
+            st.steps += 1
+            if st.steps > RX_MAX_STEPS { st.budget_hit = true; return .None }
+            let step = rx_match_atom(prog, cn, text, cur_p)
+            if step == 0 { break }
+            cur_p += step
+            cur_c += 1
+            ends.push(cur_p)
+        }
+        let min_idx = if count >= min_c { 0 } else { min_c - count }
+        if min_idx >= ends.len() { return .None }
+        if lazy {
+            let idx = min_idx
+            while idx < ends.len() {
+                st.steps += 1
+                if st.steps > RX_MAX_STEPS { st.budget_hit = true; return .None }
+                let saved_s = st.caps_s.clone()
+                let saved_e = st.caps_e.clone()
+                if rx_match_cont(prog, mut st, text, ends[idx], cont) is .Some(ep) { return .Some(ep) }
+                if st.budget_hit { return .None }
+                st.caps_s = move saved_s
+                st.caps_e = move saved_e
+                idx += 1
+            }
+        } else {
+            let idx = ends.len()
+            while idx > min_idx {
+                idx -= 1
+                st.steps += 1
+                if st.steps > RX_MAX_STEPS { st.budget_hit = true; return .None }
+                let saved_s = st.caps_s.clone()
+                let saved_e = st.caps_e.clone()
+                if rx_match_cont(prog, mut st, text, ends[idx], cont) is .Some(ep) { return .Some(ep) }
+                if st.budget_hit { return .None }
+                st.caps_s = move saved_s
+                st.caps_e = move saved_e
+            }
+        }
+        return .None
+    }
+    if count >= min_c && lazy {
+        let saved_s = st.caps_s.clone()
+        let saved_e = st.caps_e.clone()
+        if rx_match_cont(prog, mut st, text, pos, cont) is .Some(end_p) {
+            return .Some(end_p)
+        }
+        if st.budget_hit { return .None }
+        st.caps_s = move saved_s
+        st.caps_e = move saved_e
+    }
+    if max_c == RX_UNSET || count < max_c {
+        let saved_s = st.caps_s.clone()
+        let saved_e = st.caps_e.clone()
+        // ECMA-262 RepeatMatcher clears captures inside the repeated subexpression each iteration.
+        rx_clear_node_caps(prog, child_id, mut st)
+        let inner_cont: Vec<u64> = [0x4000000000000000u64, qnode_id, count + 1, pos]
+        for k in 0..cont.len() { inner_cont.push(cont[k]) }
+        if rx_match_node(prog, mut st, text, child_id, pos, inner_cont) is .Some(end_p) {
+            return .Some(end_p)
+        }
+        if st.budget_hit { return .None }
+        st.caps_s = move saved_s
+        st.caps_e = move saved_e
+    }
+    if count >= min_c && !lazy {
+        return rx_match_cont(prog, mut st, text, pos, cont)
+    }
+    .None
+}
+
+priv fn rx_match_cont(prog: RxProg, mut st: RxState, text: [u8], pos: u64, cont: [u64]) -> Option<u64> {
+    if cont.len() == 0 { return .Some(pos) }
+    let head = cont[0]
+    if head == 0x4000000000000000u64 {
+        if cont.len() < 4 { return .None }
+        let qnode_id = cont[1]
+        let next_count = cont[2]
+        let start_pos = cont[3]
+        let qnode = prog.nodes[qnode_id]
+        if next_count > qnode.b && pos == start_pos {
+            return .None
+        }
+        let rest: Vec<u64> = []
+        for k in 4..cont.len() { rest.push(cont[k]) }
+        return rx_match_quant(prog, mut st, text, qnode_id, pos, next_count, rest)
+    }
+    let rest: Vec<u64> = []
+    for k in 1..cont.len() { rest.push(cont[k]) }
+    if (head & 0x8000000000000000u64) != 0u64 {
+        let gidx = head & 0x7FFFFFFFFFFFFFFFu64
+        let prev_e = st.caps_e[gidx]
+        st.caps_e[gidx] = pos
+        if rx_match_cont(prog, mut st, text, pos, rest) is .Some(end_p) {
+            return .Some(end_p)
+        }
+        st.caps_e[gidx] = prev_e
+        return .None
+    }
+    rx_match_node(prog, mut st, text, head, pos, rest)
+}
+
+priv fn rx_exec_at(prog: RxProg, text: [u8], from: u64) -> (Option<(u64, u64, Vec<u64>, Vec<u64>)>, bool) {
+    let n = text.len()
+    let pos = from
+    while pos <= n {
+        let caps_s: Vec<u64> = []
+        let caps_e: Vec<u64> = []
+        for _ in 0..10 {
+            caps_s.push(RX_UNSET)
+            caps_e.push(RX_UNSET)
+        }
+        let st = RxState {
+            flags: prog.flags,
+            caps_s,
+            caps_e,
+            steps: 0,
+            budget_hit: false,
+        }
+        if rx_match_node(prog, mut st, text, prog.root, pos, []) is .Some(end_p) {
+            return (.Some((pos, end_p, move st.caps_s, move st.caps_e)), false)
+        }
+        if st.budget_hit { return (.None, true) }
+        if pos >= n { break }
+        let step = rx_utf8_len(text[pos])
+        pos = if pos + step <= n { pos + step } else { n }
+    }
+    (.None, false)
+}
+
+pub fn rx_search_bytes(text: [u8], pat: [u8], flags: u32) -> (i64, bool) {
+    let prog = rx_compile(pat, flags) ?? { return (-2, false) }
+    let (res, hit) = rx_exec_at(prog, text, 0)
+    if hit { return (-2, true) }
+    match res {
+        .Some((s, _, _, _)) => (s.to_i64(), false),
+        .None => (-1, false),
+    }
+}
+
+priv fn rx_push_slice(mut out: Vec<u8>, src: [u8], s: u64, e: u64) -> bool {
+    if e <= s { return true }
+    let add = e - s
+    if out.len() > 16777216u64 || add > 16777216u64 - out.len() { return false }
+    for k in s..e { out.push(src[k]) }
+    true
+}
+
+priv fn rx_append_repl(
+    mut out: Vec<u8>,
+    text: [u8],
+    ms: u64,
+    me: u64,
+    caps_s: [u64],
+    caps_e: [u64],
+    num_caps: u64,
+    repl: [u8],
+) -> bool {
+    let i: u64 = 0
+    while i < repl.len() {
+        let b = repl[i]
+        if b == 36u8 && i + 1 < repl.len() {
+            let nb = repl[i + 1]
+            if nb == 36u8 {
+                if out.len() >= 16777216u64 { return false }
+                out.push(36u8); i += 2; continue
+            }
+            if nb == 38u8 {
+                if !rx_push_slice(mut out, text, ms, me) { return false }
+                i += 2; continue
+            }
+            if nb == 96u8 {
+                if !rx_push_slice(mut out, text, 0, ms) { return false }
+                i += 2; continue
+            }
+            if nb == 39u8 {
+                if !rx_push_slice(mut out, text, me, text.len()) { return false }
+                i += 2; continue
+            }
+            if nb == 48u8 && i + 2 < repl.len() && repl[i + 2] >= 49u8 && repl[i + 2] <= 57u8 { // $01..$09
+                let g = (repl[i + 2] - 48u8).to_u64()
+                if g <= num_caps {
+                    let gs = caps_s[g]
+                    let ge = caps_e[g]
+                    if gs != RX_UNSET && ge != RX_UNSET && ge >= gs {
+                        if !rx_push_slice(mut out, text, gs, ge) { return false }
+                    }
+                    i += 3; continue
+                }
+            }
+            if nb >= 49u8 && nb <= 57u8 { // $1..$9
+                let g = (nb - 48u8).to_u64()
+                if g <= num_caps {
+                    let gs = caps_s[g]
+                    let ge = caps_e[g]
+                    if gs != RX_UNSET && ge != RX_UNSET && ge >= gs {
+                        if !rx_push_slice(mut out, text, gs, ge) { return false }
+                    }
+                    i += 2; continue
+                }
+            }
+        }
+        if out.len() >= 16777216u64 { return false }
+        out.push(b)
+        i += 1
+    }
+    out.len() <= 16777216u64
+}
+
+pub fn rx_replace_bytes(text: [u8], pat: [u8], repl: [u8], flags: u32) -> (Option<Vec<u8>>, bool) {
+    let prog = rx_compile(pat, flags) ?? { return (.None, false) }
+    let is_g = (flags & RX_FLAG_G) != 0u32
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let cursor: u64 = 0
+    let search_from: u64 = 0
+    while search_from <= text.len() {
+        let (res, hit) = rx_exec_at(prog, text, search_from)
+        if hit { return (.None, true) }
+        if res is .Some((ms, me, caps_s, caps_e)) {
+            if !rx_push_slice(mut out, text, cursor, ms)
+                || !rx_append_repl(mut out, text, ms, me, caps_s, caps_e, prog.num_caps, repl)
+            {
+                return (.None, true)
+            }
+            cursor = me
+            if !is_g { break }
+            if me == ms {
+                if me >= text.len() { break }
+                let step = rx_utf8_len(text[me])
+                search_from = if me + step <= text.len() { me + step } else { text.len() }
+            } else {
+                search_from = me
+            }
+        } else {
+            break
+        }
+    }
+    if !rx_push_slice(mut out, text, cursor, text.len()) { return (.None, true) }
+    (.Some(move out), false)
+}
