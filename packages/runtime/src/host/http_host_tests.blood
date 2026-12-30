@@ -1768,17 +1768,20 @@ test "response writer keeps a pending socket through a sweep and revives reads a
         let writer = Option.Some(HttpWriter { tx: std.sync.Channel.new(1), rx: std.sync.Channel.new(1) })
         if writer is .Some(pipe) {
             hs.clients[0].rx_spill.push(1)
-            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            assert !hs_submit_write(mut hs, pipe, 0, 2, 4)
             hs.clients[0].rx_spill.clear()
             hs.clients[0].in_flight_ka = false
-            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            assert !hs_submit_write(mut hs, pipe, 0, 2, 4)
             hs.clients[0].in_flight_ka = true
             hs.tx_cork.resize_u8(HTTP_WRITER_BYTES + 1, 0)
-            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            assert !hs_submit_write(mut hs, pipe, 0, 2, 4)
             hs.tx_cork.resize_u8(3, 0)
             assert hs.pending_writes == 0 && hs.served == 0
-            assert hs_submit_write(mut hs, pipe, 0, 2)
-            assert !hs_submit_write(mut hs, pipe, 0, 2)
+            assert !hs.writer_primed
+            assert !hs_submit_write(mut hs, pipe, 0, 2, 1)
+            assert hs.writer_primed && hs.pending_writes == 0 && hs.served == 0
+            assert hs_submit_write(mut hs, pipe, 0, 2, 1)
+            assert !hs_submit_write(mut hs, pipe, 0, 2, 4)
             assert hs_has_pending_tx(hs) && hs.clients[0].sm.phase == .WritingResponse
             hs_coarse_sweep(mut hs, 2 + HTTP_CLIENT_IDLE_TIMEOUT_NS)
             assert hs.clients[0].active && hs.clients[0].write_pending
@@ -3400,7 +3403,7 @@ test "regressions: RFC 9112 header end-of-buffer CTL, HTTP/1.0 TE rejection, ear
 test "SHM replies detach once and survive worker reuse while the client write is pending" {
     provide { JamRuntimeApi, QjsRuntime } {
         if JamRuntimeApi.supports_reuseport_lb() == 0 { return }
-        let (art, path) = hs_test_compile_artifact("shm_reply", "export default { fetch(req) { return new Response('reply:' + req.url); } };")
+        let (art, path) = hs_test_compile_artifact("shm_reply", "export default { fetch(req) { if (req.url === '/log') console.log('fallback'); return new Response('reply:' + req.url); } };")
         let cfg = config_for_single_worker("a.jam")
         cfg.max_connections = 8
         cfg.max_workers = 4
@@ -3448,13 +3451,18 @@ test "SHM replies detach once and survive worker reuse while the client write is
 
         // A single queue slot and no consumer force all other replies inline.
         let writer = Option.Some(HttpWriter { tx: std.sync.Channel.new(1), rx: std.sync.Channel.new(1) })
-        while !hs.shm_busy_workers.is_empty() && JamRuntimeApi.now_ns() < deadline {
-            hs_set_all_shm_host_sleeping(hs, 1)
-            if hs_poll_shm_completions(mut hs, JamRuntimeApi.now_ns(), writer) == 0 {
-                assert wait_readable_timeout(hs.shm_done_efd, 5000) == 1
-                JamRuntimeApi.eventfd_drain(hs.shm_done_efd)
+        // Wait for the whole wave without consuming any slots, so the
+        // handoff decision is independent of the order workers finish in.
+        for i in 0..4u64 {
+            let wi = hs.shm_busy_workers[i].to_u64()
+            let ptr = hs.workers[wi].shm_ptr ?? { assert false; return }
+            while JamRuntimeApi.shm_host_spin_one(ptr, 1024u32) == 0 {
+                assert JamRuntimeApi.now_ns() < deadline
             }
         }
+        assert hs_poll_shm_completions(mut hs, JamRuntimeApi.now_ns(), writer) == 4u32
+        assert !hs.clients[0].write_pending && hs.clients[1].write_pending
+        assert hs.writer_primed
         assert hs.shm_busy_workers.is_empty()
         assert hs.pending_writes == 1 && hs.served == 8
         for wi in 0..4u64 { assert !hs.pool.slots[wi].busy }
@@ -3481,6 +3489,29 @@ test "SHM replies detach once and survive worker reuse while the client write is
         let last = hs_test_read_all_nb(peers[4])
         assert (std.text.from_utf8(last) ?? "").ends_with("reply:/next")
         assert hs.served == 9 && pool_sm_invariants_hold(hs.pool)
+
+        // Consume a genuine fallback while primed for a handoff. A worker
+        // switching to socket IPC has not supplied an HTTP reply.
+        let log_req: [u8] = "GET /log HTTP/1.1\r\nHost: edge.test\r\n\r\n"
+        assert http_conn_sm_on_bytes(mut hs.clients[0].sm, log_req.len())
+        hs_try_handle_client_buf(mut hs, 0, log_req, false, JamRuntimeApi.now_ns())
+        assert hs.shm_busy_workers.len() == 1
+        hs.writer_primed = true
+        let fallbacks = hs.stats.shm_worker_fallbacks
+        let no_writer: Option<HttpWriter> = .None
+        while hs.stats.shm_worker_fallbacks == fallbacks {
+            assert JamRuntimeApi.now_ns() < deadline
+            let _ = hs_poll_shm_completions(mut hs, JamRuntimeApi.now_ns(), no_writer)
+        }
+        hs_release_writer(move no_writer)
+        assert hs.writer_primed && hs.served == 9
+        while hs.served < 10 && JamRuntimeApi.now_ns() < deadline {
+            assert hs_step(mut hs, mut tokens, mut events, 50)
+        }
+        let logged = hs_test_read_all_nb(peers[0])
+        assert (std.text.from_utf8(logged) ?? "").ends_with("reply:/log")
+        assert hs.served == 10 && pool_sm_invariants_hold(hs.pool)
+        assert !hs.writer_primed
         hs_shutdown(mut hs)
         for fd in peers { JamRuntimeApi.fd_close(fd) }
         zygote_stop(mut z)
@@ -3489,13 +3520,16 @@ test "SHM replies detach once and survive worker reuse while the client write is
 }
 
 test "SHM handoffs stay local for small batches and share work when callers queue" {
-    assert !hs_can_overlap_shm(1, 0, 0)
-    assert !hs_can_overlap_shm(3, 1, 0)
-    assert hs_can_overlap_shm(4, 0, 2)
-    assert hs_can_overlap_shm(4, 1, 1)
-    assert !hs_can_overlap_shm(4, 1, 2)
-    assert hs_can_overlap_shm(8, 10, 3)
-    assert !hs_can_overlap_shm(8, 10, 4)
+    assert !hs_can_overlap_shm(false, 100, 0, 0)
+    assert hs_can_overlap_shm(true, 100, 0, 0)
+    assert !hs_can_overlap_shm(true, 1, 1, 0)
+    assert hs_can_overlap_shm(true, 2, 1, 0)
+    assert !hs_can_overlap_shm(true, 2, 1, 1)
+    assert hs_can_overlap_shm(true, 4, 0, 0)
+    assert hs_can_overlap_shm(true, 4, 1, 1)
+    assert !hs_can_overlap_shm(true, 4, 1, 2)
+    assert hs_can_overlap_shm(true, 8, 10, 3)
+    assert !hs_can_overlap_shm(true, 8, 10, 4)
 }
 
 test "HostServer streams sandboxed worker response as chunked HTTP/1.1 including SHM fallback and mid-stream reset" {
