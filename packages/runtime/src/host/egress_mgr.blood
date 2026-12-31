@@ -1,0 +1,2373 @@
+namespace jam_runtime
+
+// Pure-Blood non-blocking outbound HTTP/HTTPS egress manager (`HostEgressMgr`).
+// Composes:
+//   - `egress_policy.blood` (SSRF IP classification, DNS pinning, allow/deny, HTTPS header injection)
+//   - `egress_sm.blood`     (lifecycle state machine, generational TOKEN_KIND_EGRESS = 8u8, credits)
+//   - `http_client_codec.blood` (RFC 9112 request serialization & streaming response/chunked decoder)
+//   - `host_ipc.blood`      (structured IpcFetch* frames & flags)
+//   - `JamRuntimeApi` / `TlsShim` (OS non-blocking TCP, kqueue/epoll ev_ctl, OpenSSL 3 TLS 1.2+)
+//
+// Zero coupling to `http_host.blood`: emits structured `EgressOutEvent` values so the host event
+// loop acts as a thin wiring layer. Shared per-loop scratch buffers avoid per-event allocations.
+
+pub const EGRESS_EV_ADD: i32 = 1
+pub const EGRESS_EV_MOD: i32 = 2
+pub const EGRESS_EV_DEL: i32 = 3
+
+pub const EGRESS_EV_READ: u32 = 1u32
+pub const EGRESS_EV_WRITE: u32 = 2u32
+pub const EGRESS_EV_HUP: u32 = 4u32
+pub const EGRESS_EV_ERR: u32 = 8u32
+
+pub const EGRESS_SCRATCH_CAP: u64 = 65536
+pub const EGRESS_DNS_SCRATCH_CAP: u64 = 640
+pub const EGRESS_INITIAL_REQ_CREDIT: u32 = 65536u32
+pub const EGRESS_INITIAL_RES_CREDIT: u32 = 65536u32
+pub const EGRESS_MAX_CA_FILE_BYTES: u64 = 1048576
+pub const EGRESS_MAX_CA_TOTAL_BYTES: u64 = 4194304
+pub const EGRESS_MAX_TX_SPILL_BYTES: u64 = 4194304
+pub const EGRESS_MAX_EARLY_REQ_BYTES: u64 = 1048576
+pub const EGRESS_MAX_REDIRECT_REPLAY_BYTES: u64 = 1048576
+pub const EGRESS_MAX_REASON_BYTES: u64 = 16384
+
+// Manager-level error codes emitted in `EgressOutEvent::Abort`.
+// Codes 1..=8 mirror `EGRESS_ERR_*` in `egress_sm.blood`.
+pub const EGRESS_MGR_ERR_TIMEOUT: u32 = 9u32
+pub const EGRESS_MGR_ERR_POLICY: u32 = 10u32
+pub const EGRESS_MGR_ERR_RESPONSE_TOO_LARGE: u32 = 11u32
+pub const EGRESS_MGR_ERR_REDIRECT_LOOP: u32 = 12u32
+pub const EGRESS_MGR_ERR_CONCURRENCY: u32 = 13u32
+pub const EGRESS_MGR_ERR_BAD_URL: u32 = 14u32
+pub const EGRESS_MGR_ERR_TLS_VERIFY: u32 = 15u32
+
+priv const EM_TLS_OK: i32 = 0
+priv const EM_TLS_WANT_READ: i32 = 1
+priv const EM_TLS_WANT_WRITE: i32 = 2
+priv const EM_TLS_EOF: i32 = 3
+priv const EM_TLS_ERR_VERIFY: i32 = -2
+
+pub enum EgressOutEvent {
+    ResHead {
+        worker_slot: u32,
+        stream_id: u32,
+        head: IpcFetchResHead,
+    },
+    ResBody {
+        worker_slot: u32,
+        stream_id: u32,
+        body: IpcFetchResBody,
+    },
+    ReqWindow {
+        worker_slot: u32,
+        stream_id: u32,
+        window: IpcFetchWindow,
+    },
+    Abort {
+        worker_slot: u32,
+        stream_id: u32,
+        subfetch_id: u32,
+        error_code: u32,
+        reason: str,
+    },
+    WantEvCtl {
+        op: i32,
+        fd: i32,
+        events: u32,
+        token: u64,
+    },
+}
+
+pub struct ParsedEgressUrl {
+    pub scheme: str
+    pub host: str
+    pub host_header: str
+    pub origin: str
+    pub port: u16
+    pub target: str
+    pub canonical_url: str
+    pub is_ip_literal: bool
+    pub literal_ip: Option<ParsedIp>
+}
+
+pub struct EgressTenant {
+    pub tenant_id: str
+    pub policy: OutboundPolicy
+    pub tls_ctx: Option<std.ffi.MutPtr<u8>>
+    pub active_count: u32
+}
+
+pub struct EgressConn {
+    pub sm: EgressConnSm
+    pub worker_slot: u32
+    pub stream_id: u32
+    pub subfetch_id: u32
+    pub tenant_idx: u64
+    pub fd: i32
+    pub tls_conn: Option<std.ffi.MutPtr<u8>>
+    pub ev_registered: bool
+    pub ev_events: u32
+    pub deadline_ns: u64
+    pub redirect_mode: u8
+    pub redirected: bool
+    pub method: str
+    pub url: ParsedEgressUrl
+    pub visited_urls: Vec<str>
+    pub base_headers: Vec<EgressHeader>
+    pub last_injected_names: Vec<str>
+    pub req_duplex_half: bool
+    pub req_head_queued: bool
+    pub req_use_chunked: bool
+    pub req_eof_seen: bool
+    pub req_eof_queued: bool
+    pub req_replay_overflow: bool
+    pub req_body_replay: Vec<u8>
+    pub req_early_chunks: Vec<Vec<u8>>
+    pub req_early_bytes: u64
+    pub req_credit_owed: u32
+    pub tx_buf: Vec<u8>
+    pub tx_off: u64
+    pub head_parser: HttpClientHeadParser
+    pub body_decoder: HttpClientBodyDecoder
+    pub res_head_emitted: bool
+    pub res_body_bytes: u64
+    pub res_decoded_buf: Vec<u8>
+    pub res_decoded_off: u64
+    pub res_eof_pending: bool
+    pub res_socket_eof: bool
+    pub tls_hs_want_write: bool
+    pub tls_want_read_for_write: bool
+    pub tls_want_write_for_read: bool
+    pub pinned_ip: ParsedIp
+}
+
+pub struct HostEgressMgr {
+    pub tenants: Vec<EgressTenant>
+    pub conns: Vec<EgressConn>
+    pub rx_scratch: Vec<u8>
+    pub tx_scratch: Vec<u8>
+    pub dns_scratch: Vec<u8>
+    pub default_max_response_bytes: u64
+}
+
+// ---------------------------------------------------------------------------
+// Low-level ASCII & byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn em_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn em_is_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn em_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if em_lower_byte(ab[i]) != em_lower_byte(bb[i]) { return false }
+    }
+    true
+}
+
+priv fn em_bytes_to_str(b: [u8]) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn em_str_to_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    move out
+}
+
+priv fn em_slice_lower_str(b: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(em_lower_byte(b[i])) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn em_slice_str(b: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(b[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn em_push_u16_dec(mut out: Vec<u8>, v: u16) {
+    if v == 0u16 {
+        out.push(0x30u8)
+        return
+    }
+    let digits: Vec<u8> = Vec.with_capacity(5)
+    let x = v
+    while x > 0u16 {
+        digits.push((0x30u16 + (x % 10u16)).to_u8())
+        x /= 10u16
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+}
+
+priv fn em_default_port(scheme: str) -> u16 {
+    if scheme == "https" { 443u16 } else { 80u16 }
+}
+
+priv fn em_parse_port_strict(b: [u8]) -> Option<u16> {
+    if b.len() == 0 || b.len() > 5 || b[0] == 0x30u8 { return .None }
+    let val: u32 = 0u32
+    for i in 0..b.len() {
+        let c = b[i]
+        if !em_is_digit(c) { return .None }
+        val = val * 10u32 + (c - 0x30u8).to_u32()
+    }
+    if val < 1u32 || val > 65535u32 { return .None }
+    .Some(val.to_u16())
+}
+
+priv fn em_vec_contains_ci(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if em_eq_ci(xs[i], target) { return true }
+    }
+    false
+}
+
+priv fn em_vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn em_is_valid_host_chars(b: [u8]) -> bool {
+    if b.len() == 0 || b.len() > 253 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == 0x25u8 || c == 0x2Fu8 || c == 0x5Cu8 || c == 0x40u8 || c == 0x3Fu8 || c == 0x23u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn em_is_dns_name(b: [u8]) -> bool {
+    if b.len() == 0 || b.len() > 253 { return false }
+    if b[0] == 0x2Eu8 || b[0] == 0x2Du8 || b[b.len() - 1] == 0x2Du8 { return false }
+    let label_len: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 0x61u8 && c <= 0x7Au8) || (c >= 0x41u8 && c <= 0x5Au8) || em_is_digit(c) || c == 0x2Du8 || c == 0x2Eu8
+        if !ok { return false }
+        if c == 0x2Eu8 {
+            if label_len == 0 || label_len > 63 { return false }
+            if i > 0 && b[i - 1] == 0x2Du8 { return false }
+            label_len = 0
+        } else {
+            if label_len == 0 && c == 0x2Du8 { return false }
+            label_len += 1
+            if label_len > 63 { return false }
+        }
+    }
+    label_len > 0 && label_len <= 63
+}
+
+priv fn em_is_obfuscated_v4(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let last_start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 0x2Eu8 { last_start = i + 1 }
+    }
+    let last = b[last_start..b.len()]
+    if last.len() == 0 { return false }
+    if last.len() >= 2 && last[0] == 0x30u8 && (last[1] == 0x78u8 || last[1] == 0x58u8) {
+        return true
+    }
+    for i in 0..last.len() {
+        if !em_is_digit(last[i]) { return false }
+    }
+    true
+}
+
+priv fn em_is_valid_target_bytes(b: [u8]) -> bool {
+    if b.len() == 0 || b[0] != 0x2Fu8 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7Fu8 || c == 0x23u8 || c == 0x5Cu8 { return false }
+    }
+    true
+}
+
+priv fn em_empty_url() -> ParsedEgressUrl {
+    ParsedEgressUrl {
+        scheme: "",
+        host: "",
+        host_header: "",
+        origin: "",
+        port: 0u16,
+        target: "/",
+        canonical_url: "",
+        is_ip_literal: false,
+        literal_ip: .None,
+    }
+}
+
+priv fn em_empty_policy() -> OutboundPolicy {
+    outbound_policy_default()
+}
+
+priv fn em_zero_ipv4() -> ParsedIp {
+    .V4(Ipv4Addr { bits: 0u32 })
+}
+
+// ---------------------------------------------------------------------------
+// Policy builder (for Task 4.2 wiring)
+// ---------------------------------------------------------------------------
+
+pub fn egress_mgr_build_policy_from_config(cfg: OutboundConfig) -> OutboundPolicy {
+    let allow: Vec<str> = Vec.with_capacity(cfg.allow.len())
+    for i in 0..cfg.allow.len() { allow.push(cfg.allow[i].clone()) }
+    let deny: Vec<str> = Vec.with_capacity(cfg.deny.len())
+    for i in 0..cfg.deny.len() { deny.push(cfg.deny[i].clone()) }
+    let header_rules: Vec<HeaderInjectionRule> = Vec.with_capacity(cfg.inject_headers.len())
+    for i in 0..cfg.inject_headers.len() {
+        let r = cfg.inject_headers[i]
+        header_rules.push(HeaderInjectionRule {
+            host_pattern: r.host.clone(),
+            name: r.name.clone(),
+            value: r.value.clone(),
+        })
+    }
+    let max_redirects = if cfg.max_redirects > EGRESS_MAX_REDIRECTS_CAP {
+        EGRESS_MAX_REDIRECTS_CAP
+    } else {
+        cfg.max_redirects
+    }
+    OutboundPolicy {
+        allow: move allow,
+        deny: move deny,
+        allow_private_ips: cfg.allow_private_ips,
+        max_redirects,
+        max_concurrent: cfg.max_concurrent,
+        max_response_bytes: EGRESS_DEFAULT_MAX_RESPONSE_BYTES,
+        timeout_ms: cfg.timeout_ms,
+        header_rules: move header_rules,
+    }
+}
+
+priv fn em_clone_policy(p: OutboundPolicy) -> OutboundPolicy {
+    let allow: Vec<str> = Vec.with_capacity(p.allow.len())
+    for i in 0..p.allow.len() { allow.push(p.allow[i].clone()) }
+    let deny: Vec<str> = Vec.with_capacity(p.deny.len())
+    for i in 0..p.deny.len() { deny.push(p.deny[i].clone()) }
+    let header_rules: Vec<HeaderInjectionRule> = Vec.with_capacity(p.header_rules.len())
+    for i in 0..p.header_rules.len() {
+        let r = p.header_rules[i]
+        header_rules.push(HeaderInjectionRule {
+            host_pattern: r.host_pattern.clone(),
+            name: r.name.clone(),
+            value: r.value.clone(),
+        })
+    }
+    OutboundPolicy {
+        allow: move allow,
+        deny: move deny,
+        allow_private_ips: p.allow_private_ips,
+        max_redirects: p.max_redirects,
+        max_concurrent: p.max_concurrent,
+        max_response_bytes: p.max_response_bytes,
+        timeout_ms: p.timeout_ms,
+        header_rules: move header_rules,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict URL Parser & RFC 3986 Redirect Resolver
+// ---------------------------------------------------------------------------
+
+priv fn em_build_url_from_parts(
+    scheme: str,
+    host_raw: str,
+    port_opt: Option<u16>,
+    target: str,
+) -> Option<ParsedEgressUrl> {
+    let hb: [u8] = host_raw
+    if !em_is_valid_host_chars(hb) { return .None }
+    let tb: [u8] = target
+    if !em_is_valid_target_bytes(tb) { return .None }
+
+    let norm_host = ""
+    let auth_host = ""
+    let is_ip_literal = false
+    let literal_ip: Option<ParsedIp> = .None
+
+    if hb[0] == 0x5Bu8 {
+        if hb[hb.len() - 1] != 0x5Du8 { return .None }
+        let inner = em_slice_str(hb, 1, hb.len() - 1)
+        let .Some(v6) = egress_parse_ipv6(inner) else { return .None }
+        let fmt = egress_format_ipv6(v6)
+        norm_host = fmt.clone()
+        auth_host = "[${fmt}]"
+        is_ip_literal = true
+        literal_ip = .Some(.V6(v6))
+    } else {
+        if hb[hb.len() - 1] == 0x5Du8 { return .None }
+        match egress_parse_ipv4(host_raw) {
+            .Some(v4) => {
+                let fmt = egress_format_ipv4(v4)
+                norm_host = fmt.clone()
+                auth_host = fmt
+                is_ip_literal = true
+                literal_ip = .Some(.V4(v4))
+            },
+            .None => {
+                // Reject bare IPv6 without brackets in URL authority.
+                for i in 0..hb.len() {
+                    if hb[i] == 0x3Au8 { return .None }
+                }
+                if em_is_obfuscated_v4(hb) { return .None }
+                // Preserve exact trailing dot distinction for origin checks; validate DNS labels.
+                let end = hb.len()
+                if end > 1 && hb[end - 1] == 0x2Eu8 { end -= 1 }
+                if !em_is_dns_name(hb[0..end]) { return .None }
+                norm_host = em_slice_lower_str(hb, 0, hb.len())
+                auth_host = norm_host.clone()
+            },
+        }
+    }
+
+    let def_port = em_default_port(scheme)
+    let port = match port_opt {
+        .Some(p) => p,
+        .None => def_port,
+    }
+    let host_header = if port == def_port {
+        auth_host.clone()
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(auth_host.len() + 6)
+        out.push_str(auth_host)
+        out.push(0x3Au8)
+        em_push_u16_dec(mut out, port)
+        std.text.from_utf8(out) ?? ""
+    }
+    let origin = "${scheme}://${host_header}"
+    let canonical_url = "${origin}${target}"
+    .Some(ParsedEgressUrl {
+        scheme: scheme.clone(),
+        host: norm_host,
+        host_header,
+        origin,
+        port,
+        target: target.clone(),
+        canonical_url,
+        is_ip_literal,
+        literal_ip,
+    })
+}
+
+pub fn egress_parse_url(raw: str) -> Option<ParsedEgressUrl> {
+    let b: [u8] = raw
+    if b.len() == 0 || b.len() > IPC_FETCH_MAX_URL_BYTES.to_u64() {
+        return .None
+    }
+    // Reject CTLs, whitespace, DEL, fragment ('#'), and backslash ('\').
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7Fu8 || c == 0x23u8 || c == 0x5Cu8 {
+            return .None
+        }
+    }
+    // Locate "://"
+    let sep: i64 = -1i64
+    if b.len() >= 3 {
+        for i in 0..(b.len() - 2) {
+            if b[i] == 0x3Au8 {
+                if b[i + 1] == 0x2Fu8 && b[i + 2] == 0x2Fu8 {
+                    sep = i.to_i64()
+                }
+                break
+            }
+        }
+    }
+    if sep <= 0i64 { return .None }
+    let s_end = sep.to_u64()
+    let scheme_raw = em_slice_lower_str(b, 0, s_end)
+    let scheme = if scheme_raw == "http" { "http" }
+        else if scheme_raw == "https" { "https" }
+        else { return .None }
+
+    let auth_start = s_end + 3
+    let auth_end = b.len()
+    for i in auth_start..b.len() {
+        let c = b[i]
+        if c == 0x2Fu8 || c == 0x3Fu8 {
+            auth_end = i
+            break
+        }
+        if c == 0x40u8 { return .None } // userinfo forbidden
+    }
+    let auth = b[auth_start..auth_end]
+    if auth.len() == 0 { return .None }
+
+    let host_lo: u64 = 0
+    let host_hi: u64 = auth.len()
+    let port_opt: Option<u16> = .None
+    if auth[0] == 0x5Bu8 {
+        let close: i64 = -1i64
+        for i in 1..auth.len() {
+            if auth[i] == 0x5Du8 { close = i.to_i64(); break }
+        }
+        if close <= 1i64 { return .None }
+        let ci = close.to_u64()
+        host_lo = 0
+        host_hi = ci + 1
+        if ci + 1 < auth.len() {
+            if auth[ci + 1] != 0x3Au8 { return .None }
+            let .Some(p) = em_parse_port_strict(auth[(ci + 2)..auth.len()]) else { return .None }
+            port_opt = .Some(p)
+        }
+    } else {
+        let colon: i64 = -1i64
+        for i in 0..auth.len() {
+            if auth[i] == 0x3Au8 {
+                if colon >= 0i64 { return .None }
+                colon = i.to_i64()
+            }
+        }
+        if colon >= 0i64 {
+            let ci = colon.to_u64()
+            if ci == 0 { return .None }
+            host_hi = ci
+            let .Some(p) = em_parse_port_strict(auth[(ci + 1)..auth.len()]) else { return .None }
+            port_opt = .Some(p)
+        }
+    }
+
+    let host_raw = em_slice_str(auth, host_lo, host_hi)
+    let target = if auth_end >= b.len() {
+        "/"
+    } else if b[auth_end] == 0x3Fu8 {
+        let q = em_slice_str(b, auth_end, b.len())
+        "/${q}"
+    } else {
+        em_slice_str(b, auth_end, b.len())
+    }
+    em_build_url_from_parts(scheme, host_raw, port_opt, target)
+}
+
+priv fn em_remove_dot_segments(path: str) -> str {
+    let b: [u8] = path
+    let segs: Vec<str> = Vec.new()
+    let has_trailing_slash = b.len() > 0 && b[b.len() - 1] == 0x2Fu8
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && b[i] == 0x2Fu8 { i += 1 }
+        if i >= b.len() { break }
+        let start = i
+        while i < b.len() && b[i] != 0x2Fu8 { i += 1 }
+        let seg = em_slice_str(b, start, i)
+        if seg == "." {
+            has_trailing_slash = (i >= b.len()) || (b[i] == 0x2Fu8)
+        } else if seg == ".." {
+            if segs.len() > 0 {
+                let keep_n = segs.len() - 1
+                let trimmed: Vec<str> = Vec.with_capacity(keep_n)
+                for k in 0..keep_n { trimmed.push(segs[k].clone()) }
+                segs = move trimmed
+            }
+            has_trailing_slash = (i >= b.len()) || (b[i] == 0x2Fu8)
+        } else {
+            segs.push(seg)
+            has_trailing_slash = false
+        }
+    }
+    if segs.len() == 0 {
+        return "/"
+    }
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 1)
+    for k in 0..segs.len() {
+        out.push(0x2Fu8)
+        out.push_str(segs[k])
+    }
+    if has_trailing_slash { out.push(0x2Fu8) }
+    std.text.from_utf8(out) ?? "/"
+}
+
+priv fn em_split_path_query(target: str) -> (str, str) {
+    let b: [u8] = target
+    for i in 0..b.len() {
+        if b[i] == 0x3Fu8 {
+            return (em_slice_str(b, 0, i), em_slice_str(b, i, b.len()))
+        }
+    }
+    (target.clone(), "")
+}
+
+priv fn em_dirname_path(path: str) -> str {
+    let b: [u8] = path
+    let last: i64 = -1i64
+    for i in 0..b.len() {
+        if b[i] == 0x2Fu8 { last = i.to_i64() }
+    }
+    if last <= 0i64 { return "/" }
+    em_slice_str(b, 0, last.to_u64() + 1)
+}
+
+pub fn egress_resolve_redirect_url(base: ParsedEgressUrl, location: str) -> Option<ParsedEgressUrl> {
+    let b: [u8] = location
+    if b.len() == 0 || b.len() > IPC_FETCH_MAX_URL_BYTES.to_u64() {
+        return .None
+    }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7Fu8 || c == 0x23u8 || c == 0x5Cu8 {
+            return .None
+        }
+    }
+    // Check if location has an explicit scheme ("scheme:...").
+    let colon_pos: i64 = -1i64
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 0x2Fu8 || c == 0x3Fu8 { break }
+        if c == 0x3Au8 { colon_pos = i.to_i64(); break }
+    }
+    if colon_pos > 0i64 {
+        return egress_parse_url(location)
+    }
+    if colon_pos == 0i64 {
+        return .None
+    }
+    // Scheme-relative URL: "//host[:port]/path?query"
+    if b.len() >= 2 && b[0] == 0x2Fu8 && b[1] == 0x2Fu8 {
+        return egress_parse_url("${base.scheme}:${location}")
+    }
+    // Root-relative URL: "/path?query"
+    if b[0] == 0x2Fu8 {
+        let (p, q) = em_split_path_query(location)
+        let norm_target = "${em_remove_dot_segments(p)}${q}"
+        return em_build_url_from_parts(base.scheme, em_url_host_for_build(base), .Some(base.port), norm_target)
+    }
+    // Query-relative URL: "?query"
+    let (base_path, _) = em_split_path_query(base.target)
+    if b[0] == 0x3Fu8 {
+        let norm_target = "${base_path}${location}"
+        return em_build_url_from_parts(base.scheme, em_url_host_for_build(base), .Some(base.port), norm_target)
+    }
+    // Relative path: resolve against base directory.
+    let dir = em_dirname_path(base_path)
+    let (rel_p, rel_q) = em_split_path_query(location)
+    let norm_target = "${em_remove_dot_segments("${dir}${rel_p}")}${rel_q}"
+    em_build_url_from_parts(base.scheme, em_url_host_for_build(base), .Some(base.port), norm_target)
+}
+
+// Helper for extracting bracketed IPv6 or bare host from ParsedEgressUrl.
+priv fn em_url_host_for_build(u: ParsedEgressUrl) -> str {
+    match u.literal_ip {
+        .Some(.V6(_)) => "[${u.host}]",
+        _ => u.host.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw IP conversion helpers (for resolve_host_ips & tcp_connect_ip_nb)
+// ---------------------------------------------------------------------------
+
+pub fn egress_ip_to_raw_bytes(ip: ParsedIp) -> (i32, Vec<u8>) {
+    match ip {
+        .V4(v4) => {
+            let out: Vec<u8> = Vec.with_capacity(4)
+            out.push(((v4.bits >> 24u32) & 0xFFu32).to_u8())
+            out.push(((v4.bits >> 16u32) & 0xFFu32).to_u8())
+            out.push(((v4.bits >> 8u32) & 0xFFu32).to_u8())
+            out.push((v4.bits & 0xFFu32).to_u8())
+            (0, move out)
+        },
+        .V6(v6) => {
+            let out: Vec<u8> = Vec.with_capacity(16)
+            for s in 0..8 {
+                let shift = 56u64 - (s * 8u64)
+                out.push(((v6.hi >> shift) & 0xFFu64).to_u8())
+            }
+            for s in 0..8 {
+                let shift = 56u64 - (s * 8u64)
+                out.push(((v6.lo >> shift) & 0xFFu64).to_u8())
+            }
+            (1, move out)
+        },
+    }
+}
+
+priv fn em_ipv4_from_raw(buf: [u8], off: u64) -> Ipv4Addr {
+    let bits = (buf[off].to_u32() << 24u32)
+        | (buf[off + 1].to_u32() << 16u32)
+        | (buf[off + 2].to_u32() << 8u32)
+        | buf[off + 3].to_u32()
+    Ipv4Addr { bits }
+}
+
+priv fn em_ipv6_from_raw(buf: [u8], off: u64) -> Ipv6Addr {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0..8 {
+        hi = (hi << 8u64) | buf[off + i].to_u64()
+    }
+    for i in 0..8 {
+        lo = (lo << 8u64) | buf[off + 8 + i].to_u64()
+    }
+    Ipv6Addr { hi, lo }
+}
+
+priv fn em_decode_resolved_ips(buf: [u8], total_len: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let off: u64 = 0
+    while off < total_len {
+        let fam = buf[off]
+        if fam == 4u8 {
+            if off + 5 > total_len { return .None }
+            let ip = ParsedIp.V4(em_ipv4_from_raw(buf, off + 1))
+            out.push(egress_format_ip(ip))
+            off += 5
+        } else if fam == 6u8 {
+            if off + 17 > total_len { return .None }
+            let ip = ParsedIp.V6(em_ipv6_from_raw(buf, off + 1))
+            out.push(egress_format_ip(ip))
+            off += 17
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Manager construction, tenant registration, CA loading, and teardown
+// ---------------------------------------------------------------------------
+
+pub fn egress_mgr_new() -> HostEgressMgr {
+    let rx: Vec<u8> = Vec.with_capacity(EGRESS_SCRATCH_CAP)
+    for _ in 0..EGRESS_SCRATCH_CAP { rx.push(0u8) }
+    let tx: Vec<u8> = Vec.with_capacity(EGRESS_SCRATCH_CAP)
+    for _ in 0..EGRESS_SCRATCH_CAP { tx.push(0u8) }
+    let dns: Vec<u8> = Vec.with_capacity(EGRESS_DNS_SCRATCH_CAP)
+    for _ in 0..EGRESS_DNS_SCRATCH_CAP { dns.push(0u8) }
+    HostEgressMgr {
+        tenants: Vec.new(),
+        conns: Vec.new(),
+        rx_scratch: move rx,
+        tx_scratch: move tx,
+        dns_scratch: move dns,
+        default_max_response_bytes: EGRESS_DEFAULT_MAX_RESPONSE_BYTES,
+    }
+}
+
+priv fn em_find_tenant(mgr: HostEgressMgr, tenant_id: str) -> Option<u64> {
+    for i in 0..mgr.tenants.len() {
+        if mgr.tenants[i].tenant_id == tenant_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn egress_mgr_register_tenant_ca_pem(
+    mut mgr: HostEgressMgr,
+    tenant_id: str,
+    policy: OutboundPolicy,
+    ca_pem: [u8],
+    load_default_paths: i32,
+) -> i32 needs { TlsShim } {
+    if ca_pem.len() > EGRESS_MAX_CA_TOTAL_BYTES {
+        return -1
+    }
+    let ctx_opt = TlsShim.ctx_new(ca_pem, load_default_paths)
+    let .Some(ctx) = ctx_opt else {
+        return -1
+    }
+    match em_find_tenant(mgr, tenant_id) {
+        .Some(idx) => {
+            match mgr.tenants[idx].tls_ctx {
+                .Some(old) => TlsShim.ctx_free(old),
+                .None => {},
+            }
+            mgr.tenants[idx].policy = em_clone_policy(policy)
+            mgr.tenants[idx].tls_ctx = .Some(ctx)
+        },
+        .None => {
+            mgr.tenants.push(EgressTenant {
+                tenant_id: tenant_id.clone(),
+                policy: em_clone_policy(policy),
+                tls_ctx: .Some(ctx),
+                active_count: 0u32,
+            })
+        },
+    }
+    0
+}
+
+pub fn egress_mgr_register_tenant_ca_files(
+    mut mgr: HostEgressMgr,
+    tenant_id: str,
+    policy: OutboundPolicy,
+    ca_paths: [str],
+    load_default_paths: i32,
+) -> i32 needs { JamRuntimeApi, TlsShim } {
+    let combined: Vec<u8> = Vec.new()
+    for i in 0..ca_paths.len() {
+        let p = ca_paths[i]
+        let pb: [u8] = p
+        let sz = JamRuntimeApi.file_size(pb)
+        if sz <= 0 || sz.to_u64() > EGRESS_MAX_CA_FILE_BYTES {
+            return -1
+        }
+        let u_sz = sz.to_u64()
+        let sep_extra: u64 = if combined.len() > 0 { 1 } else { 0 }
+        if combined.len() + sep_extra + u_sz > EGRESS_MAX_CA_TOTAL_BYTES {
+            return -1
+        }
+        let fbuf: Vec<u8> = Vec.with_capacity(u_sz)
+        for _ in 0..u_sz { fbuf.push(0u8) }
+        let n = JamRuntimeApi.read_file(pb, mut fbuf)
+        if n <= 0 || n.to_u64() != u_sz {
+            return -1
+        }
+        if sep_extra > 0 {
+            combined.push(0x0Au8)
+        }
+        for k in 0..u_sz {
+            combined.push(fbuf[k])
+        }
+    }
+    egress_mgr_register_tenant_ca_pem(mut mgr, tenant_id, policy, combined, load_default_paths)
+}
+
+pub fn egress_mgr_register_tenant(
+    mut mgr: HostEgressMgr,
+    tenant_id: str,
+    cfg: OutboundConfig,
+    ca_paths: [str],
+) -> i32 needs { JamRuntimeApi, TlsShim } {
+    let policy = egress_mgr_build_policy_from_config(cfg)
+    egress_mgr_register_tenant_ca_files(mut mgr, tenant_id, policy, ca_paths, 1)
+}
+
+priv fn em_emit_ev_ctl(
+    mut out: Vec<EgressOutEvent>,
+    ev_fd: i32,
+    op: i32,
+    fd: i32,
+    events: u32,
+    token: u64,
+) needs { JamRuntimeApi } {
+    if ev_fd >= 0 {
+        let _ = JamRuntimeApi.ev_ctl(ev_fd, op, fd, events, token)
+    } else {
+        out.push(.WantEvCtl { op, fd, events, token })
+    }
+}
+
+priv fn em_conn_release_io(
+    mut conn: EgressConn,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    if conn.fd >= 0 && conn.ev_registered {
+        em_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_DEL, conn.fd, 0u32, 0u64)
+        conn.ev_registered = false
+        conn.ev_events = 0u32
+    }
+    match conn.tls_conn {
+        .Some(tc) => {
+            TlsShim.conn_free(tc)
+            conn.tls_conn = .None
+        },
+        .None => {},
+    }
+    if conn.fd >= 0 {
+        JamRuntimeApi.fd_close(conn.fd)
+        conn.fd = -1
+    }
+    conn.tls_hs_want_write = false
+    conn.tls_want_read_for_write = false
+    conn.tls_want_write_for_read = false
+}
+
+pub fn egress_mgr_free(mut mgr: HostEgressMgr) needs { JamRuntimeApi, TlsShim } {
+    let dummy: Vec<EgressOutEvent> = Vec.new()
+    for conn in mut mgr.conns {
+        em_conn_release_io(mut conn, -1, mut dummy)
+        let _ = egress_sm_abort(mut conn.sm, EGRESS_REASON_CANCELLED)
+    }
+    mgr.conns.clear()
+    for tenant in mut mgr.tenants {
+        match tenant.tls_ctx {
+            .Some(ctx) => {
+                TlsShim.ctx_free(ctx)
+                tenant.tls_ctx = .None
+            },
+            .None => {},
+        }
+        tenant.active_count = 0u32
+    }
+    mgr.tenants.clear()
+}
+
+pub fn egress_mgr_active_count(mgr: HostEgressMgr) -> u32 {
+    let count: u32 = 0u32
+    for i in 0..mgr.conns.len() {
+        if egress_sm_is_active(mgr.conns[i].sm) {
+            count += 1u32
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Internal connection helpers
+// ---------------------------------------------------------------------------
+
+priv fn em_desired_events(conn: EgressConn) -> u32 {
+    match conn.sm.phase {
+        .Connecting => EGRESS_EV_WRITE,
+        .TlsHandshake => if conn.tls_hs_want_write { EGRESS_EV_WRITE } else { EGRESS_EV_READ },
+        .SendingHead => {
+            if conn.tls_want_read_for_write { EGRESS_EV_READ }
+            else if conn.tx_off < conn.tx_buf.len() { EGRESS_EV_WRITE }
+            else { 0u32 }
+        },
+        .SendingBody => {
+            if conn.tx_off < conn.tx_buf.len() {
+                if conn.tls_want_read_for_write { EGRESS_EV_READ } else { EGRESS_EV_WRITE }
+            } else {
+                0u32
+            }
+        },
+        .ReadingHead => {
+            if conn.tls_want_write_for_read { EGRESS_EV_WRITE } else { EGRESS_EV_READ }
+        },
+        .ReadingBody => {
+            if conn.res_decoded_off < conn.res_decoded_buf.len() || conn.sm.res_recv_credit == 0u32 {
+                0u32
+            } else if conn.tls_want_write_for_read {
+                EGRESS_EV_WRITE
+            } else {
+                EGRESS_EV_READ
+            }
+        },
+        _ => 0u32,
+    }
+}
+
+priv fn em_sync_ev_ctl(
+    mut conn: EgressConn,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) needs { JamRuntimeApi } {
+    if conn.fd < 0 || !egress_sm_is_active(conn.sm) {
+        if conn.fd >= 0 && conn.ev_registered {
+            em_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_DEL, conn.fd, 0u32, 0u64)
+            conn.ev_registered = false
+            conn.ev_events = 0u32
+        }
+        return
+    }
+    let want = em_desired_events(conn)
+    if want == 0u32 {
+        if conn.ev_registered {
+            em_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_DEL, conn.fd, 0u32, 0u64)
+            conn.ev_registered = false
+            conn.ev_events = 0u32
+        }
+        return
+    }
+    let tok = egress_sm_token(conn.sm)
+    if !conn.ev_registered {
+        em_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_ADD, conn.fd, want, tok)
+        conn.ev_registered = true
+        conn.ev_events = want
+    } else if conn.ev_events != want {
+        em_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_MOD, conn.fd, want, tok)
+        conn.ev_events = want
+    }
+}
+
+priv fn em_dec_tenant_active(mut mgr: HostEgressMgr, tenant_idx: u64) {
+    if tenant_idx < mgr.tenants.len() && mgr.tenants[tenant_idx].active_count > 0u32 {
+        mgr.tenants[tenant_idx].active_count -= 1u32
+    }
+}
+
+priv fn em_fail_conn(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    sm_err: u32,
+    out_err: u32,
+    reason: str,
+    mut out: Vec<EgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    let was_active = egress_sm_is_active(mgr.conns[slot].sm)
+    em_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    let _ = egress_sm_fail(mut mgr.conns[slot].sm, sm_err)
+    let tidx = mgr.conns[slot].tenant_idx
+    if was_active { em_dec_tenant_active(mut mgr, tidx) }
+    out.push(.Abort {
+        worker_slot: mgr.conns[slot].worker_slot,
+        stream_id: mgr.conns[slot].stream_id,
+        subfetch_id: mgr.conns[slot].subfetch_id,
+        error_code: out_err,
+        reason: reason.clone(),
+    })
+}
+
+priv fn em_abort_conn_internal(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    reason_code: u32,
+    emit_abort: bool,
+    reason: str,
+    mut out: Vec<EgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    if !egress_sm_is_active(mgr.conns[slot].sm) { return }
+    em_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    let _ = egress_sm_abort(mut mgr.conns[slot].sm, reason_code)
+    let tidx = mgr.conns[slot].tenant_idx
+    em_dec_tenant_active(mut mgr, tidx)
+    if emit_abort {
+        out.push(.Abort {
+            worker_slot: mgr.conns[slot].worker_slot,
+            stream_id: mgr.conns[slot].stream_id,
+            subfetch_id: mgr.conns[slot].subfetch_id,
+            error_code: if reason_code == EGRESS_REASON_TIMEOUT { EGRESS_MGR_ERR_TIMEOUT } else { reason_code },
+            reason: reason.clone(),
+        })
+    }
+}
+
+priv fn em_finish_conn_ok(mut mgr: HostEgressMgr, slot: u64, ev_fd: i32, mut out: Vec<EgressOutEvent>) needs { JamRuntimeApi, TlsShim } {
+    em_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    let tidx = mgr.conns[slot].tenant_idx
+    em_dec_tenant_active(mut mgr, tidx)
+}
+
+priv fn em_alloc_slot(mut mgr: HostEgressMgr, max_redirects: u8) -> u64 {
+    for i in 0..mgr.conns.len() {
+        let ph = mgr.conns[i].sm.phase
+        if ph == .Idle {
+            mgr.conns[i].sm.max_redirects = max_redirects
+            return i
+        }
+        if egress_sm_is_terminal(ph) {
+            let _ = egress_sm_recycle(mut mgr.conns[i].sm)
+            mgr.conns[i].sm.max_redirects = max_redirects
+            return i
+        }
+    }
+    let idx = mgr.conns.len()
+    mgr.conns.push(EgressConn {
+        sm: egress_sm_new(idx.to_u32(), 1u32, max_redirects),
+        worker_slot: 0u32,
+        stream_id: 0u32,
+        subfetch_id: 0u32,
+        tenant_idx: 0,
+        fd: -1,
+        tls_conn: .None,
+        ev_registered: false,
+        ev_events: 0u32,
+        deadline_ns: 0u64,
+        redirect_mode: FETCH_REDIRECT_FOLLOW,
+        redirected: false,
+        method: "GET",
+        url: em_empty_url(),
+        visited_urls: Vec.new(),
+        base_headers: Vec.new(),
+        last_injected_names: Vec.new(),
+        req_duplex_half: false,
+        req_head_queued: false,
+        req_use_chunked: false,
+        req_eof_seen: false,
+        req_eof_queued: false,
+        req_replay_overflow: false,
+        req_body_replay: Vec.new(),
+        req_early_chunks: Vec.new(),
+        req_early_bytes: 0u64,
+        req_credit_owed: 0u32,
+        tx_buf: Vec.new(),
+        tx_off: 0u64,
+        head_parser: http_client_head_parser_new(false),
+        body_decoder: .NoBody,
+        res_head_emitted: false,
+        res_body_bytes: 0u64,
+        res_decoded_buf: Vec.new(),
+        res_decoded_off: 0u64,
+        res_eof_pending: false,
+        res_socket_eof: false,
+        tls_hs_want_write: false,
+        tls_want_read_for_write: false,
+        tls_want_write_for_read: false,
+        pinned_ip: em_zero_ipv4(),
+    })
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Header assembly (per-hop, HTTPS-only injection, cross-origin stripping)
+// ---------------------------------------------------------------------------
+
+priv fn em_is_body_metadata_header(name: str) -> bool {
+    em_eq_ci(name, "content-type")
+        || em_eq_ci(name, "content-length")
+        || em_eq_ci(name, "content-encoding")
+        || em_eq_ci(name, "content-language")
+        || em_eq_ci(name, "content-location")
+}
+
+priv fn em_build_request_headers(
+    policy: OutboundPolicy,
+    url: ParsedEgressUrl,
+    base_headers: [EgressHeader],
+    mut last_injected_names: Vec<str>,
+) -> Vec<HttpClientHeader> {
+    let injected = egress_inject_headers_for_url(policy, url.scheme, url.host, url.port)
+    let inj_names: Vec<str> = Vec.with_capacity(injected.len())
+    for i in 0..injected.len() {
+        inj_names.push(injected[i].name.clone())
+    }
+    let out: Vec<HttpClientHeader> = Vec.with_capacity(base_headers.len() + injected.len())
+    // Caller headers first, skipping any name that will be replaced by a host-injected rule.
+    for i in 0..base_headers.len() {
+        let h = base_headers[i]
+        if em_vec_contains_ci(inj_names, h.name) {
+            continue
+        }
+        out.push(HttpClientHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    for i in 0..injected.len() {
+        let ih = injected[i]
+        out.push(HttpClientHeader { name: ih.name.clone(), value: ih.value.clone() })
+    }
+    last_injected_names.clear()
+    for i in 0..inj_names.len() {
+        last_injected_names.push(inj_names[i].clone())
+    }
+    move out
+}
+
+priv fn em_strip_headers_cross_origin(
+    mut base_headers: Vec<EgressHeader>,
+    prev_injected: [str],
+) {
+    let kept: Vec<EgressHeader> = Vec.with_capacity(base_headers.len())
+    for i in 0..base_headers.len() {
+        let h = base_headers[i]
+        if egress_is_sensitive_header_name(h.name) || em_vec_contains_ci(prev_injected, h.name) {
+            continue
+        }
+        kept.push(EgressHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    base_headers.clear()
+    for i in 0..kept.len() {
+        base_headers.push(EgressHeader { name: kept[i].name.clone(), value: kept[i].value.clone() })
+    }
+}
+
+priv fn em_strip_body_headers(mut base_headers: Vec<EgressHeader>) {
+    let kept: Vec<EgressHeader> = Vec.with_capacity(base_headers.len())
+    for i in 0..base_headers.len() {
+        let h = base_headers[i]
+        if em_is_body_metadata_header(h.name) { continue }
+        kept.push(EgressHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    base_headers.clear()
+    for i in 0..kept.len() {
+        base_headers.push(EgressHeader { name: kept[i].name.clone(), value: kept[i].value.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNS pinning, non-blocking connect, and TLS setup
+// ---------------------------------------------------------------------------
+
+priv fn em_connect_current_hop(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    let tidx = mgr.conns[slot].tenant_idx
+    let policy = em_clone_policy(mgr.tenants[tidx].policy)
+    let url_scheme = mgr.conns[slot].url.scheme.clone()
+    let url_host = mgr.conns[slot].url.host.clone()
+    let url_port = mgr.conns[slot].url.port
+    let is_ip_lit = mgr.conns[slot].url.is_ip_literal
+    let lit_ip = mgr.conns[slot].url.literal_ip
+
+    // 1. Policy check before any DNS or connect.
+    match egress_evaluate_target(policy, url_scheme, url_host, url_port) {
+        .Allow => {},
+        .Deny(_reason) => {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_DNS, EGRESS_MGR_ERR_POLICY, "egress target denied by policy", mut out)
+            return false
+        },
+    }
+
+    // 2. Resolve DNS (or skip getaddrinfo completely for IP literals).
+    let candidate_ips: Vec<str> = Vec.new()
+    if is_ip_lit {
+        match lit_ip {
+            .Some(ip) => candidate_ips.push(egress_format_ip(ip)),
+            .None => {
+                em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_DNS, EGRESS_MGR_ERR_BAD_URL, "invalid IP literal", mut out)
+                return false
+            },
+        }
+    } else {
+        let dns_len: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+        let host_bytes = em_str_to_bytes(url_host)
+        let rc = JamRuntimeApi.resolve_host_ips(host_bytes, mut mgr.dns_scratch, mut dns_len)
+        if rc <= 0 {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_DNS, EGRESS_ERR_DNS, "DNS resolution failed", mut out)
+            return false
+        }
+        let .Some(ips) = em_decode_resolved_ips(mgr.dns_scratch, dns_len[0].to_u64()) else {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_DNS, EGRESS_ERR_DNS, "malformed DNS response", mut out)
+            return false
+        }
+        candidate_ips = move ips
+    }
+
+    // 3. Fail-closed SSRF validation & pinning across ALL returned IPs.
+    let pinned_ip = match egress_validate_and_pin_dns(policy, url_scheme, url_host, url_port, candidate_ips) {
+        .Pinned { canonical_ip: _, ip } => ip,
+        .Deny(_reason) => {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_DNS, EGRESS_MGR_ERR_POLICY, "resolved IP blocked by SSRF policy", mut out)
+            return false
+        },
+    }
+    mgr.conns[slot].pinned_ip = pinned_ip
+
+    // 4. Non-blocking TCP connect directly to the pinned raw IP bytes (zero DNS rebinding TOCTOU).
+    let (is_v6, raw_ip) = egress_ip_to_raw_bytes(pinned_ip)
+    let connected_out: [i32; 1] = [0]
+    let fd = JamRuntimeApi.tcp_connect_ip_nb(is_v6, raw_ip, url_port, mut connected_out)
+    if fd < 0 {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_CONNECT, EGRESS_ERR_CONNECT, "TCP connect failed", mut out)
+        return false
+    }
+    mgr.conns[slot].fd = fd
+    let _ = egress_sm_resolved(mut mgr.conns[slot].sm)
+
+    // If connect completed synchronously, advance straight to TLS or SendingHead.
+    if connected_out[0] != 0 {
+        return em_on_tcp_connected(mut mgr, slot, ev_fd, mut out)
+    }
+    em_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out)
+    true
+}
+
+priv fn em_queue_request_head(mut mgr: HostEgressMgr, slot: u64) -> bool {
+    let tidx = mgr.conns[slot].tenant_idx
+    let policy = em_clone_policy(mgr.tenants[tidx].policy)
+    let url = mgr.conns[slot].url
+    let headers = em_build_request_headers(
+        policy,
+        url,
+        mgr.conns[slot].base_headers,
+        mut mgr.conns[slot].last_injected_names,
+    )
+    let framing: HttpClientBodyFraming = if !mgr.conns[slot].sm.has_req_body {
+        mgr.conns[slot].req_use_chunked = false
+        .None
+    } else if mgr.conns[slot].redirected && mgr.conns[slot].req_eof_seen && !mgr.conns[slot].req_replay_overflow {
+        mgr.conns[slot].req_use_chunked = false
+        .ContentLength(mgr.conns[slot].req_body_replay.len())
+    } else {
+        mgr.conns[slot].req_use_chunked = true
+        .Chunked
+    }
+    let res = http_client_serialize_request_head(
+        mgr.conns[slot].method,
+        mgr.conns[slot].url.target,
+        mgr.conns[slot].url.host_header,
+        headers,
+        framing,
+        .Close,
+    )
+    match res {
+        .Ok(bytes) => {
+            mgr.conns[slot].tx_buf = move bytes
+            mgr.conns[slot].tx_off = 0u64
+            // If replaying a buffered body on 307/308 redirect, append it immediately.
+            if mgr.conns[slot].redirected && mgr.conns[slot].sm.has_req_body && !mgr.conns[slot].req_use_chunked {
+                for i in 0..mgr.conns[slot].req_body_replay.len() {
+                    mgr.conns[slot].tx_buf.push(mgr.conns[slot].req_body_replay[i])
+                }
+                mgr.conns[slot].req_eof_queued = true
+            }
+            mgr.conns[slot].req_head_queued = true
+            true
+        },
+        .Error(_) => false,
+    }
+}
+
+priv fn em_on_tcp_connected(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    if !em_queue_request_head(mut mgr, slot) {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "invalid outbound request head or headers", mut out)
+        return false
+    }
+    let _ = egress_sm_connected(mut mgr.conns[slot].sm)
+    if mgr.conns[slot].sm.is_tls {
+        let tidx = mgr.conns[slot].tenant_idx
+        let ctx_opt = mgr.tenants[tidx].tls_ctx
+        let .Some(ctx) = ctx_opt else {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_ERR_TLS, "TLS context not configured", mut out)
+            return false
+        }
+        let is_lit_i32: i32 = if mgr.conns[slot].url.is_ip_literal { 1 } else { 0 }
+        let host_bytes = em_str_to_bytes(mgr.conns[slot].url.host)
+        let tc_opt = TlsShim.conn_new(ctx, mgr.conns[slot].fd, host_bytes, is_lit_i32)
+        let .Some(tc) = tc_opt else {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_ERR_TLS, "TLS connection init failed", mut out)
+            return false
+        }
+        mgr.conns[slot].tls_conn = .Some(tc)
+        return em_drive_tls_handshake(mut mgr, slot, ev_fd, mut out)
+    }
+    em_drive_tx(mut mgr, slot, ev_fd, mut out)
+}
+
+priv fn em_drive_tls_handshake(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    let .Some(tc) = mgr.conns[slot].tls_conn else {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_ERR_TLS, "missing TLS conn", mut out)
+        return false
+    }
+    let rc = TlsShim.handshake(tc)
+    if rc == EM_TLS_WANT_READ {
+        mgr.conns[slot].tls_hs_want_write = false
+        em_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out)
+        return true
+    }
+    if rc == EM_TLS_WANT_WRITE {
+        mgr.conns[slot].tls_hs_want_write = true
+        em_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out)
+        return true
+    }
+    if rc == EM_TLS_ERR_VERIFY {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_MGR_ERR_TLS_VERIFY, "TLS certificate verification failed", mut out)
+        return false
+    }
+    if rc != EM_TLS_OK {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_ERR_TLS, "TLS handshake failed", mut out)
+        return false
+    }
+    let _ = egress_sm_tls_established(mut mgr.conns[slot].sm)
+    em_drive_tx(mut mgr, slot, ev_fd, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level read/write dispatch (plain TCP or TLS)
+// ---------------------------------------------------------------------------
+
+priv fn em_write_some(conn: EgressConn, data: [u8]) -> (i32, u64) needs { JamRuntimeApi, TlsShim } {
+    match conn.tls_conn {
+        .Some(tc) => {
+            let out_n: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+            let rc = TlsShim.write(tc, data, mut out_n)
+            if rc == EM_TLS_OK { return (0, out_n[0].to_u64()) }
+            if rc == EM_TLS_WANT_READ { return (EM_TLS_WANT_READ, 0u64) }
+            if rc == EM_TLS_WANT_WRITE { return (EM_TLS_WANT_WRITE, 0u64) }
+            if rc == EM_TLS_ERR_VERIFY { return (EM_TLS_ERR_VERIFY, 0u64) }
+            (-1, 0u64)
+        },
+        .None => {
+            let n = JamRuntimeApi.fd_write_some(conn.fd, data)
+            if n == -2 { return (EM_TLS_WANT_WRITE, 0u64) }
+            if n < 0 { return (-1, 0u64) }
+            (0, n.to_u64())
+        },
+    }
+}
+
+priv fn em_read_some(conn: EgressConn, mut buf: [u8]) -> (i32, u64) needs { JamRuntimeApi, TlsShim } {
+    match conn.tls_conn {
+        .Some(tc) => {
+            let out_n: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+            let rc = TlsShim.read(tc, mut buf, mut out_n)
+            if rc == EM_TLS_OK {
+                let got = out_n[0].to_u64()
+                return (if got == 0 { EM_TLS_EOF } else { 0 }, got)
+            }
+            if rc == EM_TLS_WANT_READ { return (EM_TLS_WANT_READ, 0u64) }
+            if rc == EM_TLS_WANT_WRITE { return (EM_TLS_WANT_WRITE, 0u64) }
+            if rc == EM_TLS_EOF { return (EM_TLS_EOF, 0u64) }
+            if rc == EM_TLS_ERR_VERIFY { return (EM_TLS_ERR_VERIFY, 0u64) }
+            (-1, 0u64)
+        },
+        .None => {
+            let n = JamRuntimeApi.fd_read(conn.fd, mut buf)
+            if n == -2 { return (EM_TLS_WANT_READ, 0u64) }
+            if n == 0 { return (EM_TLS_EOF, 0u64) }
+            if n < 0 { return (-1, 0u64) }
+            (0, n.to_u64())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TX driver & early body flushing
+// ---------------------------------------------------------------------------
+
+priv fn em_append_chunked_body_to_tx(mut mgr: HostEgressMgr, slot: u64, data: [u8], eof: bool) {
+    if data.len() > 0 {
+        if mgr.conns[slot].req_use_chunked {
+            http_client_encode_chunk_into(data, mut mgr.conns[slot].tx_buf)
+        } else {
+            for i in 0..data.len() { mgr.conns[slot].tx_buf.push(data[i]) }
+        }
+        mgr.conns[slot].req_credit_owed += data.len().to_u32()
+    }
+    if eof && !mgr.conns[slot].req_eof_queued {
+        if mgr.conns[slot].req_use_chunked {
+            let fin = http_client_encode_final_chunk()
+            for i in 0..fin.len() { mgr.conns[slot].tx_buf.push(fin[i]) }
+        }
+        mgr.conns[slot].req_eof_queued = true
+    }
+}
+
+priv fn em_flush_early_req_chunks(mut mgr: HostEgressMgr, slot: u64) {
+    if mgr.conns[slot].sm.phase != .SendingBody { return }
+    let n = mgr.conns[slot].req_early_chunks.len()
+    if n > 0 {
+        for i in 0..n {
+            let clen_u64 = mgr.conns[slot].req_early_chunks[i].len()
+            let chunk: Vec<u8> = Vec.with_capacity(clen_u64)
+            for k in 0..clen_u64 {
+                chunk.push(mgr.conns[slot].req_early_chunks[i][k])
+            }
+            let is_last = (i + 1 == n)
+            let send_eof = is_last && mgr.conns[slot].req_eof_seen
+            let clen = chunk.len().to_u32()
+            let _ = egress_sm_send_body_chunk(mut mgr.conns[slot].sm, clen, send_eof)
+            em_append_chunked_body_to_tx(mut mgr, slot, chunk, send_eof)
+        }
+        mgr.conns[slot].req_early_chunks.clear()
+        mgr.conns[slot].req_early_bytes = 0u64
+    } else if mgr.conns[slot].req_eof_seen && !mgr.conns[slot].req_eof_queued {
+        let _ = egress_sm_finish_req_body(mut mgr.conns[slot].sm)
+        em_append_chunked_body_to_tx(mut mgr, slot, [], true)
+    }
+}
+
+priv fn em_compact_tx(mut conn: EgressConn) {
+    if conn.tx_off >= conn.tx_buf.len() {
+        conn.tx_buf.clear()
+        conn.tx_off = 0u64
+    }
+}
+
+priv fn em_drive_tx(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    mgr.conns[slot].tls_want_read_for_write = false
+    while mgr.conns[slot].tx_off < mgr.conns[slot].tx_buf.len() {
+        let off = mgr.conns[slot].tx_off
+        let end = mgr.conns[slot].tx_buf.len()
+        let slice = mgr.conns[slot].tx_buf[off..end]
+        let (rc, wrote) = em_write_some(mgr.conns[slot], slice)
+        if rc == EM_TLS_WANT_WRITE {
+            break
+        }
+        if rc == EM_TLS_WANT_READ {
+            mgr.conns[slot].tls_want_read_for_write = true
+            break
+        }
+        if rc == EM_TLS_ERR_VERIFY {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_MGR_ERR_TLS_VERIFY, "TLS certificate verification failed", mut out)
+            return false
+        }
+        if rc < 0 {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_SEND, EGRESS_ERR_SEND, "outbound write failed", mut out)
+            return false
+        }
+        if wrote == 0u64 { break }
+        mgr.conns[slot].tx_off += wrote
+    }
+
+    if mgr.conns[slot].tx_off >= mgr.conns[slot].tx_buf.len() {
+        em_compact_tx(mut mgr.conns[slot])
+        // Refund worker request body credit once queued body bytes actually hit the socket.
+        let refund = mgr.conns[slot].req_credit_owed
+        if refund > 0u32 {
+            mgr.conns[slot].req_credit_owed = 0u32
+            if mgr.conns[slot].sm.phase == .SendingBody {
+                let _ = egress_sm_grant_req_credit(mut mgr.conns[slot].sm, refund)
+            }
+            out.push(.ReqWindow {
+                worker_slot: mgr.conns[slot].worker_slot,
+                stream_id: mgr.conns[slot].stream_id,
+                window: IpcFetchWindow {
+                    subfetch_id: mgr.conns[slot].subfetch_id,
+                    dir: FETCH_WINDOW_DIR_REQ,
+                    delta: refund,
+                },
+            })
+        }
+        if mgr.conns[slot].sm.phase == .SendingHead {
+            if mgr.conns[slot].req_eof_queued {
+                mgr.conns[slot].sm.req_body_eof = true
+            }
+            let _ = egress_sm_head_sent(mut mgr.conns[slot].sm)
+            if mgr.conns[slot].sm.phase == .SendingBody {
+                em_flush_early_req_chunks(mut mgr, slot)
+                if mgr.conns[slot].tx_off < mgr.conns[slot].tx_buf.len() {
+                    return em_drive_tx(mut mgr, slot, ev_fd, mut out)
+                }
+            }
+        }
+    }
+
+    em_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Response head, redirects, and credit-bounded streaming body decoder
+// ---------------------------------------------------------------------------
+
+priv fn em_find_header_ci(headers: [HttpClientHeader], name: str) -> (Option<str>, bool) {
+    let found: Option<str> = .None
+    let dup = false
+    for i in 0..headers.len() {
+        if em_eq_ci(headers[i].name, name) {
+            if found.is_some() {
+                dup = true
+            } else {
+                found = .Some(headers[i].value.clone())
+            }
+        }
+    }
+    (found, dup)
+}
+
+priv fn em_is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn em_new_head_parser(is_head: bool, max_body: u64) -> HttpClientHeadParser {
+    http_client_head_parser_with_limits(
+        is_head,
+        HTTP_CLIENT_MAX_HEAD_BYTES,
+        HTTP_CLIENT_MAX_HEADERS,
+        HTTP_CLIENT_MAX_INTERIM,
+        max_body,
+    )
+}
+
+priv fn em_handle_redirect(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    status: u16,
+    headers: [HttpClientHeader],
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    if mgr.conns[slot].redirect_mode == FETCH_REDIRECT_ERROR {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "redirect rejected (mode=error)", mut out)
+        return false
+    }
+    let (loc_opt, dup_loc) = em_find_header_ci(headers, "location")
+    if dup_loc {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "duplicate Location headers on redirect", mut out)
+        return false
+    }
+    let .Some(loc) = loc_opt else {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "missing Location header on redirect", mut out)
+        return false
+    }
+    if !egress_sm_can_redirect(mgr.conns[slot].sm) {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TOO_MANY_REDIRECTS, EGRESS_ERR_TOO_MANY_REDIRECTS, "maximum redirect hops exceeded", mut out)
+        return false
+    }
+    let .Some(next_url) = egress_resolve_redirect_url(mgr.conns[slot].url, loc) else {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_MGR_ERR_BAD_URL, "invalid redirect Location URL", mut out)
+        return false
+    }
+    if em_vec_contains_str(mgr.conns[slot].visited_urls, next_url.canonical_url) {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_MGR_ERR_REDIRECT_LOOP, "redirect loop detected", mut out)
+        return false
+    }
+
+    // RFC 9110 / WHATWG Fetch method & body transitions.
+    let drop_body = false
+    let next_method = mgr.conns[slot].method.clone()
+    if status == 303u16 && next_method != "GET" && next_method != "HEAD" {
+        next_method = "GET"
+        drop_body = true
+    } else if (status == 301u16 || status == 302u16) && next_method == "POST" {
+        next_method = "GET"
+        drop_body = true
+    }
+    let next_has_body = if drop_body { false } else { mgr.conns[slot].sm.has_req_body }
+    if next_has_body && (!mgr.conns[slot].req_eof_seen || mgr.conns[slot].req_replay_overflow) {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "request body cannot be replayed on redirect", mut out)
+        return false
+    }
+
+    // Cross-origin stripping of sensitive and previously injected headers.
+    let cross_origin = egress_should_strip_sensitive_headers(mgr.conns[slot].url.origin, next_url.origin)
+    if cross_origin {
+        let prev_inj = mgr.conns[slot].last_injected_names
+        em_strip_headers_cross_origin(mut mgr.conns[slot].base_headers, prev_inj)
+        mgr.conns[slot].last_injected_names.clear()
+    }
+    if drop_body {
+        em_strip_body_headers(mut mgr.conns[slot].base_headers)
+        mgr.conns[slot].req_body_replay.clear()
+        mgr.conns[slot].req_replay_overflow = false
+    }
+
+    // Release previous socket & TLS state cleanly before next hop.
+    em_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+
+    let next_is_tls = next_url.scheme == "https"
+    let spec = EgressReqSpec {
+        is_tls: next_is_tls,
+        has_req_body: next_has_body,
+        initial_req_credit: if next_has_body { EGRESS_INITIAL_REQ_CREDIT } else { 0u32 },
+        initial_res_credit: EGRESS_INITIAL_RES_CREDIT,
+    }
+    if !egress_sm_redirect(mut mgr.conns[slot].sm, spec) {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TOO_MANY_REDIRECTS, EGRESS_ERR_TOO_MANY_REDIRECTS, "redirect transition rejected", mut out)
+        return false
+    }
+
+    mgr.conns[slot].visited_urls.push(next_url.canonical_url.clone())
+    mgr.conns[slot].url = move next_url
+    mgr.conns[slot].method = next_method
+    mgr.conns[slot].redirected = true
+    mgr.conns[slot].req_head_queued = false
+    mgr.conns[slot].req_use_chunked = false
+    mgr.conns[slot].req_eof_queued = false
+    mgr.conns[slot].req_early_chunks.clear()
+    mgr.conns[slot].req_early_bytes = 0u64
+    mgr.conns[slot].req_credit_owed = 0u32
+    mgr.conns[slot].tx_buf.clear()
+    mgr.conns[slot].tx_off = 0u64
+    let tidx = mgr.conns[slot].tenant_idx
+    let max_body = mgr.tenants[tidx].policy.max_response_bytes
+    mgr.conns[slot].head_parser = em_new_head_parser(mgr.conns[slot].method == "HEAD", max_body)
+    mgr.conns[slot].body_decoder = .NoBody
+    mgr.conns[slot].res_head_emitted = false
+    mgr.conns[slot].res_body_bytes = 0u64
+    mgr.conns[slot].res_decoded_buf.clear()
+    mgr.conns[slot].res_decoded_off = 0u64
+    mgr.conns[slot].res_eof_pending = false
+    mgr.conns[slot].res_socket_eof = false
+
+    em_connect_current_hop(mut mgr, slot, ev_fd, mut out)
+}
+
+priv fn em_emit_res_head(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    head: HttpClientResponseHead,
+    has_res_body: bool,
+    mut out: Vec<EgressOutEvent>,
+) {
+    let ipc_headers: Vec<IpcFetchHeader> = Vec.with_capacity(head.headers.len())
+    for i in 0..head.headers.len() {
+        let h = head.headers[i]
+        ipc_headers.push(IpcFetchHeader {
+            name: em_str_to_bytes(h.name),
+            value: em_str_to_bytes(h.value),
+        })
+    }
+    let flags: u16 = 0u16
+    if !has_res_body { flags = flags | FETCH_RES_FLAG_NO_BODY }
+    if mgr.conns[slot].redirected { flags = flags | FETCH_RES_FLAG_REDIRECTED }
+    let reason_bytes = em_str_to_bytes(head.reason)
+    if reason_bytes.len() > EGRESS_MAX_REASON_BYTES {
+        let trimmed: Vec<u8> = Vec.with_capacity(EGRESS_MAX_REASON_BYTES)
+        for i in 0..EGRESS_MAX_REASON_BYTES { trimmed.push(reason_bytes[i]) }
+        reason_bytes = move trimmed
+    }
+    mgr.conns[slot].res_head_emitted = true
+    out.push(.ResHead {
+        worker_slot: mgr.conns[slot].worker_slot,
+        stream_id: mgr.conns[slot].stream_id,
+        head: IpcFetchResHead {
+            subfetch_id: mgr.conns[slot].subfetch_id,
+            flags,
+            status: head.status,
+            error_code: 0u32,
+            reason: move reason_bytes,
+            headers: move ipc_headers,
+        },
+    })
+}
+
+priv fn em_drain_decoded_res(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    if mgr.conns[slot].sm.phase != .ReadingBody {
+        return true
+    }
+    let avail = mgr.conns[slot].res_decoded_buf.len() - mgr.conns[slot].res_decoded_off
+    if avail > 0 && mgr.conns[slot].sm.res_recv_credit > 0u32 {
+        let credit = mgr.conns[slot].sm.res_recv_credit.to_u64()
+        let take = if avail < credit { avail } else { credit }
+        let start = mgr.conns[slot].res_decoded_off
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        for i in 0..take {
+            chunk.push(mgr.conns[slot].res_decoded_buf[start + i])
+        }
+        mgr.conns[slot].res_decoded_off += take
+        let all_drained = mgr.conns[slot].res_decoded_off >= mgr.conns[slot].res_decoded_buf.len()
+        if all_drained {
+            mgr.conns[slot].res_decoded_buf.clear()
+            mgr.conns[slot].res_decoded_off = 0u64
+        }
+        let send_eof = all_drained && mgr.conns[slot].res_eof_pending
+        mgr.conns[slot].res_body_bytes += take
+        let _ = egress_sm_recv_body_chunk(mut mgr.conns[slot].sm, take.to_u32(), send_eof)
+        let flags: u16 = if send_eof { FETCH_BODY_FLAG_END_STREAM } else { 0u16 }
+        out.push(.ResBody {
+            worker_slot: mgr.conns[slot].worker_slot,
+            stream_id: mgr.conns[slot].stream_id,
+            body: IpcFetchResBody {
+                subfetch_id: mgr.conns[slot].subfetch_id,
+                flags,
+                error_code: 0u32,
+                data: move chunk,
+            },
+        })
+        if send_eof {
+            em_finish_conn_ok(mut mgr, slot, ev_fd, mut out)
+            return false
+        }
+    } else if avail == 0 && mgr.conns[slot].res_eof_pending {
+        let _ = egress_sm_finish_res_body(mut mgr.conns[slot].sm)
+        out.push(.ResBody {
+            worker_slot: mgr.conns[slot].worker_slot,
+            stream_id: mgr.conns[slot].stream_id,
+            body: IpcFetchResBody {
+                subfetch_id: mgr.conns[slot].subfetch_id,
+                flags: FETCH_BODY_FLAG_END_STREAM,
+                error_code: 0u32,
+                data: Vec.new(),
+            },
+        })
+        em_finish_conn_ok(mut mgr, slot, ev_fd, mut out)
+        return false
+    }
+    true
+}
+
+priv fn em_feed_body_bytes(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    raw: [u8],
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    if raw.len() == 0 {
+        return em_drain_decoded_res(mut mgr, slot, ev_fd, mut out)
+    }
+    let tidx = mgr.conns[slot].tenant_idx
+    let max_body = mgr.tenants[tidx].policy.max_response_bytes
+    let dec = mgr.conns[slot].body_decoder
+    let res = http_client_body_decoder_feed_bounded(mut dec, raw, mut mgr.conns[slot].res_decoded_buf, max_body)
+    mgr.conns[slot].body_decoder = dec
+    match res {
+        .Ok { consumed: _, done } => {
+            if done {
+                mgr.conns[slot].res_eof_pending = true
+            }
+            em_drain_decoded_res(mut mgr, slot, ev_fd, mut out)
+        },
+        .Error(err) => {
+            if err == .BodyTooLarge {
+                em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_RECV, EGRESS_MGR_ERR_RESPONSE_TOO_LARGE, "response body exceeds max_response_bytes", mut out)
+            } else {
+                em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "malformed HTTP response body", mut out)
+            }
+            false
+        },
+    }
+}
+
+priv fn em_drive_rx(
+    mut mgr: HostEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<EgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    mgr.conns[slot].tls_want_write_for_read = false
+
+    // Drain staged decoded bytes first when in ReadingBody.
+    if mgr.conns[slot].sm.phase == .ReadingBody {
+        if !em_drain_decoded_res(mut mgr, slot, ev_fd, mut out) {
+            return false
+        }
+        if mgr.conns[slot].res_decoded_off < mgr.conns[slot].res_decoded_buf.len()
+            || mgr.conns[slot].sm.res_recv_credit == 0u32 {
+            em_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out)
+            return true
+        }
+    }
+
+    let reads: i32 = 0
+    while reads < 4 && egress_sm_is_active(mgr.conns[slot].sm) {
+        reads += 1
+        let max_read = EGRESS_SCRATCH_CAP
+        if mgr.conns[slot].sm.phase == .ReadingBody {
+            let credit = mgr.conns[slot].sm.res_recv_credit.to_u64()
+            if credit == 0 {
+                break
+            }
+            if credit < max_read { max_read = credit }
+        }
+        let rbuf = mgr.rx_scratch.slice_mut(0, max_read)
+        let (rc, got) = em_read_some(mgr.conns[slot], mut rbuf)
+        if rc == EM_TLS_WANT_READ {
+            break
+        }
+        if rc == EM_TLS_WANT_WRITE {
+            mgr.conns[slot].tls_want_write_for_read = true
+            break
+        }
+        if rc == EM_TLS_ERR_VERIFY {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_TLS, EGRESS_MGR_ERR_TLS_VERIFY, "TLS certificate verification failed", mut out)
+            return false
+        }
+        if rc == EM_TLS_EOF {
+            mgr.conns[slot].res_socket_eof = true
+            if mgr.conns[slot].sm.phase == .ReadingHead {
+                em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_RECV, EGRESS_ERR_RECV, "unexpected EOF before response headers", mut out)
+                return false
+            }
+            if mgr.conns[slot].sm.phase == .ReadingBody {
+                match http_client_body_decoder_finish(mgr.conns[slot].body_decoder) {
+                    .None => {
+                        mgr.conns[slot].res_eof_pending = true
+                        return em_drain_decoded_res(mut mgr, slot, ev_fd, mut out)
+                    },
+                    .Some(_) => {
+                        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_RECV, EGRESS_ERR_RECV, "truncated HTTP response body", mut out)
+                        return false
+                    },
+                }
+            }
+            break
+        }
+        if rc < 0 {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_RECV, EGRESS_ERR_RECV, "outbound read failed", mut out)
+            return false
+        }
+        if got == 0 {
+            break
+        }
+
+        if mgr.conns[slot].sm.phase == .ReadingHead {
+            // Copy received bytes into a temporary slice to avoid aliasing `mgr.rx_scratch`.
+            let chunk: Vec<u8> = Vec.with_capacity(got)
+            for i in 0..got { chunk.push(mgr.rx_scratch[i]) }
+            let poll = http_client_head_parser_feed(mut mgr.conns[slot].head_parser, chunk)
+            match poll {
+                .NeedMore => {},
+                .Error(err) => {
+                    if err == .BodyTooLarge {
+                        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_RECV, EGRESS_MGR_ERR_RESPONSE_TOO_LARGE, "response body exceeds max_response_bytes", mut out)
+                    } else {
+                        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_PROTOCOL, EGRESS_ERR_PROTOCOL, "malformed HTTP response head", mut out)
+                    }
+                    return false
+                },
+                .Complete { head, consumed } => {
+                    if em_is_redirect_status(head.status) && mgr.conns[slot].redirect_mode != FETCH_REDIRECT_MANUAL {
+                        return em_handle_redirect(mut mgr, slot, ev_fd, head.status, head.headers, mut out)
+                    }
+                    let has_body = !http_client_body_decoder_is_done(head.body_decoder)
+                    mgr.conns[slot].body_decoder = head.body_decoder
+                    em_emit_res_head(mut mgr, slot, head, has_body, mut out)
+                    let _ = egress_sm_head_received(mut mgr.conns[slot].sm, has_body)
+                    if !has_body {
+                        em_finish_conn_ok(mut mgr, slot, ev_fd, mut out)
+                        return false
+                    }
+                    if consumed < got {
+                        let tail = chunk[consumed..got]
+                        if !em_feed_body_bytes(mut mgr, slot, ev_fd, tail, mut out) {
+                            return false
+                        }
+                    }
+                    if mgr.conns[slot].res_decoded_off < mgr.conns[slot].res_decoded_buf.len()
+                        || mgr.conns[slot].sm.res_recv_credit == 0u32 {
+                        break
+                    }
+                },
+            }
+        } else if mgr.conns[slot].sm.phase == .ReadingBody {
+            let chunk: Vec<u8> = Vec.with_capacity(got)
+            for i in 0..got { chunk.push(mgr.rx_scratch[i]) }
+            if !em_feed_body_bytes(mut mgr, slot, ev_fd, chunk, mut out) {
+                return false
+            }
+            if mgr.conns[slot].res_decoded_off < mgr.conns[slot].res_decoded_buf.len()
+                || mgr.conns[slot].sm.res_recv_credit == 0u32 {
+                break
+            }
+        }
+    }
+
+    if egress_sm_is_active(mgr.conns[slot].sm) {
+        em_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn egress_mgr_start(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    tenant_id: str,
+    worker_slot: u32,
+    stream_id: u32,
+    req: IpcFetchStart,
+    now_ns: u64,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    let .Some(tidx) = em_find_tenant(mgr, tenant_id) else {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_MGR_ERR_POLICY,
+            reason: "unknown tenant egress policy",
+        })
+        return move out
+    }
+    if req.subfetch_id == 0u32 {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_ERR_PROTOCOL,
+            reason: "invalid subfetch_id",
+        })
+        return move out
+    }
+    let method_opt = em_bytes_to_str(req.method)
+    let .Some(method) = method_opt else {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_ERR_PROTOCOL,
+            reason: "invalid UTF-8 method",
+        })
+        return move out
+    }
+    if !http_client_is_valid_method(method) {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_ERR_PROTOCOL,
+            reason: "invalid HTTP method",
+        })
+        return move out
+    }
+    let url_str_opt = em_bytes_to_str(req.url)
+    let .Some(url_str) = url_str_opt else {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_MGR_ERR_BAD_URL,
+            reason: "invalid UTF-8 URL",
+        })
+        return move out
+    }
+    let .Some(parsed_url) = egress_parse_url(url_str) else {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_MGR_ERR_BAD_URL,
+            reason: "invalid or unsupported URL",
+        })
+        return move out
+    }
+    if req.redirect_mode != FETCH_REDIRECT_FOLLOW
+        && req.redirect_mode != FETCH_REDIRECT_MANUAL
+        && req.redirect_mode != FETCH_REDIRECT_ERROR {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_ERR_PROTOCOL,
+            reason: "invalid redirect mode",
+        })
+        return move out
+    }
+
+    // Validate headers strictly upfront before occupying a slot.
+    let base_headers: Vec<EgressHeader> = Vec.with_capacity(req.headers.len())
+    for i in 0..req.headers.len() {
+        let h = req.headers[i]
+        let .Some(hn) = em_bytes_to_str(h.name) else {
+            out.push(.Abort {
+                worker_slot,
+                stream_id,
+                subfetch_id: req.subfetch_id,
+                error_code: EGRESS_ERR_PROTOCOL,
+                reason: "invalid header name encoding",
+            })
+            return move out
+        }
+        let .Some(hv) = em_bytes_to_str(h.value) else {
+            out.push(.Abort {
+                worker_slot,
+                stream_id,
+                subfetch_id: req.subfetch_id,
+                error_code: EGRESS_ERR_PROTOCOL,
+                reason: "invalid header value encoding",
+            })
+            return move out
+        }
+        if !egress_is_valid_header_name(hn) || !egress_is_valid_header_value(hv) {
+            out.push(.Abort {
+                worker_slot,
+                stream_id,
+                subfetch_id: req.subfetch_id,
+                error_code: EGRESS_ERR_PROTOCOL,
+                reason: "forbidden header name or value",
+            })
+            return move out
+        }
+        base_headers.push(EgressHeader { name: hn, value: hv })
+    }
+
+    // Enforce per-tenant max_concurrent cap.
+    let max_conc = mgr.tenants[tidx].policy.max_concurrent
+    if max_conc > 0u32 && mgr.tenants[tidx].active_count >= max_conc {
+        out.push(.Abort {
+            worker_slot,
+            stream_id,
+            subfetch_id: req.subfetch_id,
+            error_code: EGRESS_MGR_ERR_CONCURRENCY,
+            reason: "max concurrent outbound requests exceeded",
+        })
+        return move out
+    }
+
+    let max_redirs_u32 = egress_effective_max_redirects(mgr.tenants[tidx].policy)
+    let max_redirs = max_redirs_u32.to_u8()
+    let has_req_body = (req.flags & FETCH_START_FLAG_NO_BODY) == 0u16
+    let is_tls = parsed_url.scheme == "https"
+    let timeout_ms = if (req.flags & FETCH_START_FLAG_HAS_TIMEOUT) != 0u16 && req.timeout_ms > 0u32 {
+        let p_to = mgr.tenants[tidx].policy.timeout_ms
+        if p_to > 0u32 && req.timeout_ms > p_to { p_to } else { req.timeout_ms }
+    } else {
+        mgr.tenants[tidx].policy.timeout_ms
+    }
+    let deadline_ns: u64 = if timeout_ms > 0u32 {
+        now_ns + (timeout_ms.to_u64() * 1000000u64)
+    } else {
+        0u64
+    }
+
+    let slot = em_alloc_slot(mut mgr, max_redirs)
+    let spec = EgressReqSpec {
+        is_tls,
+        has_req_body,
+        initial_req_credit: if has_req_body { EGRESS_INITIAL_REQ_CREDIT } else { 0u32 },
+        initial_res_credit: EGRESS_INITIAL_RES_CREDIT,
+    }
+    let _ = egress_sm_start(mut mgr.conns[slot].sm, spec)
+    mgr.tenants[tidx].active_count += 1u32
+
+    mgr.conns[slot].worker_slot = worker_slot
+    mgr.conns[slot].stream_id = stream_id
+    mgr.conns[slot].subfetch_id = req.subfetch_id
+    mgr.conns[slot].tenant_idx = tidx
+    mgr.conns[slot].fd = -1
+    mgr.conns[slot].tls_conn = .None
+    mgr.conns[slot].ev_registered = false
+    mgr.conns[slot].ev_events = 0u32
+    mgr.conns[slot].deadline_ns = deadline_ns
+    mgr.conns[slot].redirect_mode = req.redirect_mode
+    mgr.conns[slot].redirected = false
+    mgr.conns[slot].method = method
+    mgr.conns[slot].visited_urls.clear()
+    mgr.conns[slot].visited_urls.push(parsed_url.canonical_url.clone())
+    mgr.conns[slot].url = move parsed_url
+    mgr.conns[slot].base_headers = move base_headers
+    mgr.conns[slot].last_injected_names.clear()
+    mgr.conns[slot].req_duplex_half = (req.flags & FETCH_START_FLAG_DUPLEX_HALF) != 0u16
+    mgr.conns[slot].req_head_queued = false
+    mgr.conns[slot].req_use_chunked = false
+    mgr.conns[slot].req_eof_seen = !has_req_body
+    mgr.conns[slot].req_eof_queued = false
+    mgr.conns[slot].req_replay_overflow = false
+    mgr.conns[slot].req_body_replay.clear()
+    mgr.conns[slot].req_early_chunks.clear()
+    mgr.conns[slot].req_early_bytes = 0u64
+    mgr.conns[slot].req_credit_owed = 0u32
+    mgr.conns[slot].tx_buf.clear()
+    mgr.conns[slot].tx_off = 0u64
+    let tidx = mgr.conns[slot].tenant_idx
+    let max_body = mgr.tenants[tidx].policy.max_response_bytes
+    mgr.conns[slot].head_parser = em_new_head_parser(mgr.conns[slot].method == "HEAD", max_body)
+    mgr.conns[slot].body_decoder = .NoBody
+    mgr.conns[slot].res_head_emitted = false
+    mgr.conns[slot].res_body_bytes = 0u64
+    mgr.conns[slot].res_decoded_buf.clear()
+    mgr.conns[slot].res_decoded_off = 0u64
+    mgr.conns[slot].res_eof_pending = false
+    mgr.conns[slot].res_socket_eof = false
+    mgr.conns[slot].tls_hs_want_write = false
+    mgr.conns[slot].tls_want_read_for_write = false
+    mgr.conns[slot].tls_want_write_for_read = false
+
+    let _ = em_connect_current_hop(mut mgr, slot, ev_fd, mut out)
+    move out
+}
+
+pub fn egress_mgr_on_ev(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    token: u64,
+    events: u32,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    if !egress_token_is_egress(token) {
+        return move out
+    }
+    let slot = egress_token_slot(token).to_u64()
+    if slot >= mgr.conns.len() {
+        return move out
+    }
+    if !egress_sm_matches_live_token(mgr.conns[slot].sm, token) {
+        return move out
+    }
+
+    if (events & EGRESS_EV_ERR) != 0u32 && mgr.conns[slot].sm.phase != .Connecting {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_RECV, EGRESS_ERR_RECV, "socket error", mut out)
+        return move out
+    }
+
+    let ph = mgr.conns[slot].sm.phase
+    if ph == .Connecting {
+        let so_err = JamRuntimeApi.fd_so_error(mgr.conns[slot].fd)
+        if so_err != 0 {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_CONNECT, EGRESS_ERR_CONNECT, "TCP connect failed", mut out)
+            return move out
+        }
+        let _ = em_on_tcp_connected(mut mgr, slot, ev_fd, mut out)
+        return move out
+    }
+    if ph == .TlsHandshake {
+        let _ = em_drive_tls_handshake(mut mgr, slot, ev_fd, mut out)
+        return move out
+    }
+    if ph == .SendingHead || ph == .SendingBody {
+        if (events & (EGRESS_EV_WRITE | EGRESS_EV_READ)) != 0u32 {
+            let _ = em_drive_tx(mut mgr, slot, ev_fd, mut out)
+        }
+        if (events & EGRESS_EV_HUP) != 0u32 && egress_sm_is_active(mgr.conns[slot].sm) {
+            em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_SEND, EGRESS_ERR_SEND, "peer closed during send", mut out)
+        }
+        return move out
+    }
+    if ph == .ReadingHead || ph == .ReadingBody {
+        if (events & (EGRESS_EV_READ | EGRESS_EV_WRITE | EGRESS_EV_HUP)) != 0u32 {
+            let _ = em_drive_rx(mut mgr, slot, ev_fd, mut out)
+        }
+        return move out
+    }
+    move out
+}
+
+priv fn em_find_active_subfetch(
+    mgr: HostEgressMgr,
+    worker_slot: u32,
+    stream_id: u32,
+    subfetch_id: u32,
+) -> Option<u64> {
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if egress_sm_is_active(c.sm)
+            && c.worker_slot == worker_slot
+            && c.stream_id == stream_id
+            && c.subfetch_id == subfetch_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn egress_mgr_push_req_body(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    body: IpcFetchReqBody,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    let .Some(slot) = em_find_active_subfetch(mgr, worker_slot, stream_id, body.subfetch_id) else {
+        return move out
+    }
+    if (body.flags & FETCH_BODY_FLAG_ERROR) != 0u16 {
+        em_abort_conn_internal(mut mgr, slot, ev_fd, EGRESS_REASON_ABORTED, false, "worker body error", mut out)
+        return move out
+    }
+    let eof = (body.flags & FETCH_BODY_FLAG_END_STREAM) != 0u16
+    if !mgr.conns[slot].sm.has_req_body {
+        return move out
+    }
+
+    // Track replay buffer for 307/308 redirects (bounded at EGRESS_MAX_REDIRECT_REPLAY_BYTES).
+    if mgr.conns[slot].redirect_mode == FETCH_REDIRECT_FOLLOW && !mgr.conns[slot].req_replay_overflow {
+        if mgr.conns[slot].req_body_replay.len() + body.data.len() <= EGRESS_MAX_REDIRECT_REPLAY_BYTES {
+            for i in 0..body.data.len() {
+                mgr.conns[slot].req_body_replay.push(body.data[i])
+            }
+        } else {
+            mgr.conns[slot].req_replay_overflow = true
+            mgr.conns[slot].req_body_replay.clear()
+        }
+    }
+    if eof { mgr.conns[slot].req_eof_seen = true }
+
+    let ph = mgr.conns[slot].sm.phase
+    if ph == .Resolving || ph == .Connecting || ph == .TlsHandshake || ph == .SendingHead {
+        if body.data.len() > 0 {
+            if mgr.conns[slot].req_early_bytes + body.data.len() > EGRESS_MAX_EARLY_REQ_BYTES
+                || mgr.conns[slot].req_early_bytes + body.data.len() > mgr.conns[slot].sm.req_send_credit.to_u64() {
+                em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_SEND, EGRESS_ERR_SEND, "request body credit exceeded", mut out)
+                return move out
+            }
+            let copy: Vec<u8> = Vec.with_capacity(body.data.len())
+            for i in 0..body.data.len() { copy.push(body.data[i]) }
+            mgr.conns[slot].req_early_bytes += body.data.len()
+            mgr.conns[slot].req_early_chunks.push(move copy)
+        }
+        return move out
+    }
+    if ph != .SendingBody {
+        return move out
+    }
+    let dlen = body.data.len().to_u32()
+    if !egress_sm_send_body_chunk(mut mgr.conns[slot].sm, dlen, eof) {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_SEND, EGRESS_ERR_SEND, "request body credit exceeded", mut out)
+        return move out
+    }
+    if mgr.conns[slot].tx_buf.len() + body.data.len() + 32 > EGRESS_MAX_TX_SPILL_BYTES {
+        em_fail_conn(mut mgr, slot, ev_fd, EGRESS_ERR_SEND, EGRESS_ERR_SEND, "outbound tx buffer limit exceeded", mut out)
+        return move out
+    }
+    em_append_chunked_body_to_tx(mut mgr, slot, body.data, eof)
+    let _ = em_drive_tx(mut mgr, slot, ev_fd, mut out)
+    move out
+}
+
+pub fn egress_mgr_add_res_credit(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    subfetch_id: u32,
+    delta: u32,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    if delta == 0u32 { return move out }
+    let .Some(slot) = em_find_active_subfetch(mgr, worker_slot, stream_id, subfetch_id) else {
+        return move out
+    }
+    if !egress_sm_grant_res_credit(mut mgr.conns[slot].sm, delta) {
+        return move out
+    }
+    if mgr.conns[slot].sm.phase == .ReadingBody {
+        let _ = em_drive_rx(mut mgr, slot, ev_fd, mut out)
+    }
+    move out
+}
+
+pub fn egress_mgr_abort(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    subfetch_id: u32,
+    reason_code: u32,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    let .Some(slot) = em_find_active_subfetch(mgr, worker_slot, stream_id, subfetch_id) else {
+        return move out
+    }
+    em_abort_conn_internal(mut mgr, slot, ev_fd, reason_code, true, "request aborted", mut out)
+    move out
+}
+
+pub fn egress_mgr_abort_stream(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if egress_sm_is_active(c.sm) && c.worker_slot == worker_slot && c.stream_id == stream_id {
+            em_abort_conn_internal(mut mgr, i, ev_fd, EGRESS_REASON_CANCELLED, false, "parent stream disconnected", mut out)
+        }
+    }
+    move out
+}
+
+pub fn egress_mgr_sweep_timeouts(
+    mut mgr: HostEgressMgr,
+    ev_fd: i32,
+    now_ns: u64,
+) -> Vec<EgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<EgressOutEvent> = Vec.new()
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if egress_sm_is_active(c.sm) && c.deadline_ns > 0u64 && now_ns >= c.deadline_ns {
+            em_abort_conn_internal(mut mgr, i, ev_fd, EGRESS_REASON_TIMEOUT, true, "outbound request timed out", mut out)
+        }
+    }
+    move out
+}
