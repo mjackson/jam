@@ -114,17 +114,19 @@ export default {
 };
 ```
 
-When a worker stays within typed AOT-supported TypeScript, `jam` compiles it directly to `mode=aot`. In addition to typed arithmetic, `if`/`else`, `while`, and `async`/`await`, pure AOT now supports:
+When a worker stays within typed AOT-supported TypeScript, `jam` compiles it directly to `mode=aot` (including static multi-file `.ts`/`.tsx` ES module graphs). In addition to typed arithmetic, `if`/`else`, `while`, and `async`/`await`, pure AOT now supports:
 
-- `interface` named shapes and inline object literals (including field mutation and passing/returning structs across sync and async functions),
+- `interface` named shapes, inline object literals, closed-world discriminated unions (with narrowing across `if (x.ok)`, `typeof`, and `switch (x.kind)`), and gradual `any` unboxing on guarded fast paths,
+- sealed single-inheritance classes (`extends`, `super(...)`, `super.method()`, `instanceof`, `get`/`set` accessors, default parameter values, and class-id `switch` dispatch),
+- lexical inline closures for immediate array higher-order methods and defunctionalized first-class closures with read-only value captures (for middleware and route handler tables),
 - typed `number[]` and `string[]` arrays (`.length`, indexing, `.push`, `for..of`),
-- `for` (including omitted clauses), `for..of`, `switch` (numeric and string with fallthrough), `break`/`continue`, `++`/`--`, compound assignments, `?:`, short-circuit `&&`/`||`, and bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`),
-- template literals and core string methods (`.length`, `.indexOf`, `.startsWith`, `.endsWith`, `.includes`, `.slice`, `.trim`, `.toLowerCase`, `.toUpperCase`, `.split`),
-- `JSON.stringify()` (escaping quotes/control characters, `NaN`/`Infinity` as `null`, nested objects and arrays),
+- `for` (including omitted clauses), `for..of`, `switch` (numeric and string with fallthrough), `break`/`continue`, `++`/`--`, compound assignments, `?:`, short-circuit `&&`/`||`, and native 32-bit bitwise/loop arithmetic (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`),
+- fused multi-part template literals and core string methods with exact UTF-16 code-unit semantics for non-ASCII and surrogate pairs (`.length`, `.indexOf`, `.startsWith`, `.endsWith`, `.includes`, `.slice`, `.trim`, `.toLowerCase`, `.toUpperCase`, `.split`),
+- single-buffer `O(n)` `JSON.stringify()` (escaping quotes/control characters with 64-bit SWAR fast scanning, `NaN`/`Infinity` as `null`, nested objects and arrays),
 - `Math.round`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`, `Date.now()`, `performance.now()`, `crypto.randomUUID()`,
 - `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, `req.body`, and `new Response(body, { status, headers: { "content-type": ... } })`.
 
-When a worker uses dynamic JavaScript features, built-in Web APIs outside the AOT subset (such as `TextEncoder`), or multiple modules, `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target. In `hybrid` mode, typed pure helper functions (`number`, `string`, `boolean`) are also compiled to guarded native thunks that QuickJS-NG calls directly when runtime argument types match.
+When a worker uses dynamic JavaScript features or built-in Web APIs outside the AOT subset (such as `TextEncoder`), `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target. In `hybrid` mode, eligible typed helper functions (`number`, `string`, `boolean`) are compiled to private guarded native thunks that QuickJS-NG invokes directly when runtime argument types match and seamlessly falls back to the original JavaScript body on type mismatch.
 
 ## Multi-File Projects
 

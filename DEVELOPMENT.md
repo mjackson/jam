@@ -70,6 +70,7 @@ make wpt-report                         # Markdown WPT coverage summary
 make aot-conformance                    # differential AOT conformance + tier ratchet
 make aot-conformance-report             # Markdown AOT coverage summary
 ./.cache/jam-aot-conformance --audit-apps  # bailout leaderboard for examples/ & tests/apps/
+./.cache/jam-aot-conformance --fuzz-trials 500 --seed 1  # 3-way differential fuzzer (QuickJS vs -O1 vs -O3)
 make ts-upstream                        # TS 7.1.2 suites (ts-scanner, ts-corpus, ts-transpile)
 make test-apps                          # end-to-end tests (requires pnpm install --frozen-lockfile --ignore-scripts)
 ```

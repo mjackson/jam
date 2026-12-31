@@ -49,17 +49,17 @@ built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
 
 ### `mode=aot` (Pure Native)
 
-Used when the worker is a single `.ts` or `.tsx` file that compiles cleanly to native machine code (including typed interfaces/objects, `number[]`/`string[]` arrays, `for`/`for..of`/`switch`, template literals, core string methods, `new URL`/`searchParams`, `btoa`/`atob`, `Math.*`, `Date.now()`, `performance.now()`, and `JSON.stringify()`). The resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
+Used when the worker (a single file or a static multi-file `.ts`/`.tsx` ES module graph) compiles cleanly to native machine code (including typed interfaces/objects, discriminated unions, sealed single-inheritance classes with getters/setters and default parameters, first-class closures, `number[]`/`string[]` arrays, `for`/`for..of`/`switch`, fused template literals, UTF-16 string methods, `new URL`/`searchParams`, `btoa`/`atob`, `Math.*`, `Date.now()`, `performance.now()`, and single-buffer `JSON.stringify()`). Synchronous `async` handlers skip heap/arena frame allocation completely, non-escaping structs lower to the stack, and the resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
 
 ### `mode=hybrid` (Bundled + QuickJS-NG Bytecode)
 
 Used transparently whenever a worker:
 
-- Imports multiple modules (`.ts`, `.js`, ESM, CommonJS, or `.json`),
+- Imports dynamic CommonJS/JSON modules outside the static pure-AOT graph,
 - Starts from a `.js` entry file, or
 - Uses dynamic JavaScript features or Web APIs outside the pure-AOT subset executed via QuickJS-NG.
 
-In hybrid mode, `jam` bundles the module graph, precompiles the JavaScript bundle into QuickJS-NG bytecode at build time (avoiding source parsing on cold start), emits guarded native thunks for eligible typed helper functions (`number`, `string`, `boolean`), and packages everything inside a verified `.jam` image.
+In hybrid mode, `jam` bundles the module graph, caches compiled `node_modules/` artifacts by content hash under `.cache/jam-nm-cache/` so editing user code skips recompiling unchanged dependencies, precompiles the JavaScript bundle into QuickJS-NG bytecode at build time, binds private guarded native thunks for eligible typed helper functions (`number`, `string`, `boolean`) with automatic fallback to the original JavaScript body on type mismatch, and packages everything inside a verified `.jam` image.
 
 ## What Is Inside a `.jam` (`JAM1`) Artifact?
 

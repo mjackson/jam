@@ -1,0 +1,8 @@
+Jam's AOT compiler now lowers workers through a typed SSA HIR pipeline with optimization passes, expanding pure native `mode=aot` support to static multi-file `.ts`/`.tsx` ES module graphs, closed-world discriminated unions with control-flow narrowing, sealed single-inheritance classes (`extends`, `super`, `instanceof`, `get`/`set` accessors, default parameters, and class-id `switch` dispatch), defunctionalized first-class closures with read-only captures, gradual `any` unboxing, native 32-bit loop and bitwise arithmetic, fused multi-part template literals, and exact UTF-16 code-unit string parity for non-ASCII and surrogate pairs.
+
+```ts
+type Result = { ok: true; value: number } | { ok: false; error: string };
+const format = (r: Result): string => (r.ok ? `ok:${r.value}` : `err:${r.error}`);
+```
+
+Runtime and build efficiency also improve across `JSON.stringify()` (now single-buffer `O(n)` with 64-bit SWAR escaping and direct arena writes), zero-await `async` handlers (stack fast path with no arena frame allocation), leaf shadow-stack elision, hoisted loop preemption with counted-loop strip-mining, stack allocation for non-escaping structs, hot/cold `.text` page packing, and content-addressed `.cache/jam-nm-cache/` caching for unchanged `node_modules/` dependencies. Hybrid mode upgrades to ABI v3 with CFI-safe continuation IDs, private lexical thunk closures that fall back cleanly to JavaScript on type mismatch without touching `globalThis`, and properly uncatchable timeout propagation. Differential conformance expands to 133 cases (128 pure AOT) alongside a deterministic 3-way differential fuzzer (`QuickJS` vs. `-O1` vs. `-O3`).
