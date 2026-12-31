@@ -1,0 +1,625 @@
+namespace jam_compiler
+
+// Clean opaque-pointer LLVM IR backend for canonical block-parameter SSA IR.
+// Produces true LLVM `phi` nodes from `SsaBlockParam`, ABI v5 struct defs and
+// `@jam_worker_descriptor`, cold preemption abort stub, and flat-linker-safe
+// attributes (`nounwind "no-builtins" "no-jump-tables"="true"`).
+// Depends ONLY on `ssa/`, `llvm/abi_schema.blood`, and `security/jam_linker.blood` constants.
+
+priv struct SsaPhiEdge {
+    target_bb: u64
+    param_idx: u64
+    pred_lbl: str
+    val_str: str
+}
+
+priv fn ssa_record_edge_args(
+    mut phi_edges: Vec<SsaPhiEdge>,
+    target_bb: u64,
+    pred_lbl: str,
+    coerced_args: [str],
+) {
+    for i in 0..coerced_args.len() {
+        phi_edges.push(SsaPhiEdge {
+            target_bb,
+            param_idx: i,
+            pred_lbl: pred_lbl.clone(),
+            val_str: coerced_args[i].clone(),
+        })
+    }
+}
+
+priv fn ssa_build_fn_sym_map(m: SsaModule) -> (Map<u64, str>, Map<u64, str>, Map<u64, Vec<str>>) {
+    let syms: Map<u64, str> = Map.new()
+    let rets: Map<u64, str> = Map.new()
+    let ptys: Map<u64, Vec<str>> = Map.new()
+    let used: Set<str> = Set.new()
+    let rep = SSA_VAL_REP_DEFAULT
+    for i in 0..m.functions.len() {
+        let f = m.functions[i]
+        let base = ssa_ir_sanitize_sym(f.name)
+        let cand = base.clone()
+        if used.contains(cand) {
+            cand.push("_")
+            ssa_ir_push_u64(mut cand, f.id)
+        }
+        used.insert(cand.clone())
+        syms.insert(f.id, move cand)
+        rets.insert(f.id, ssa_llvm_ty(f.ret_ty, f.ret_prov, f.ret_rc, rep))
+        let ps: Vec<str> = []
+        for pi in 0..f.param_count {
+            if pi < f.locals.len() {
+                let loc = f.locals[pi]
+                ps.push(ssa_llvm_ty(loc.ty, loc.prov, loc.rc, rep))
+            } else {
+                ps.push(ssa_valrep_llvm_ty(rep))
+            }
+        }
+        ptys.insert(f.id, move ps)
+    }
+    (move syms, move rets, move ptys)
+}
+
+priv fn ssa_precompute_block_val_tys(f: SsaFunc, rep: ValRepKind, mut val_tys: Map<u64, str>, mut val_tvs: Map<u64, SsaTypedVal>) {
+    for b in f.blocks {
+        for p in b.params {
+            let pty = ssa_llvm_ty(p.ty, p.prov, p.rc, rep)
+            val_tys.insert(p.val, move pty)
+            val_tvs.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(dst) {
+                let tv = ssa_inst_typed_val(inst)
+                let lty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep)
+                val_tys.insert(dst, move lty)
+                val_tvs.insert(dst, tv)
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            let lty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep)
+            val_tys.insert(dst, move lty)
+            val_tvs.insert(dst, tv)
+        }
+    }
+}
+
+priv fn ssa_block_params_by_id(f: SsaFunc, bb_id: u64) -> Vec<SsaBlockParam> {
+    for b in f.blocks {
+        if b.id == bb_id { return b.params.clone() }
+    }
+    []
+}
+
+/// Format an edge argument value matching the target block parameter's exact LLVM type.
+/// Because LLVM `phi` nodes must precede instructions in the target block, coercions are
+/// emitted into the predecessor block (or into a trampoline block when a predecessor has
+/// multiple edges to the same target with different args).
+priv fn ssa_emit_edge_args(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    f: SsaFunc,
+    target_bb: u64,
+    args: [u64],
+) -> Vec<str> {
+    let params = ssa_block_params_by_id(f, target_bb)
+    let res: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        let an = ssa_ir_val_name(a)
+        let aty = ssa_val_ty(st, a)
+        if i < params.len() {
+            let pty = ssa_llvm_ty(params[i].ty, params[i].prov, params[i].rc, st.rep)
+            let coerced = ssa_emit_coerce(mut out, mut st, an, aty, pty)
+            res.push(move coerced)
+        } else {
+            res.push(move an)
+        }
+    }
+    res
+}
+
+priv fn ssa_block_body_uses_intr(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .CheckInterrupt { return true }
+        }
+    }
+    false
+}
+
+priv fn ssa_emit_timeout_abort_stub(mut out: str) {
+    out.push("define internal void @__jam_timeout_abort(ptr %ctx) #1 {\nentry:\n")
+    out.push("  %api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 ")
+    ssa_ir_push_u32(mut out, REQ_CTX_F_API)
+    out.push("\n  %api = load ptr, ptr %api_p\n")
+    out.push("  %to_p = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 ")
+    ssa_ir_push_u32(mut out, HOST_API_F_THROW_TIMEOUT)
+    out.push("\n  %to_fn = load ptr, ptr %to_p\n")
+    out.push("  call void %to_fn(ptr %ctx)\n  ret void\n}\n\n")
+}
+
+priv fn ssa_emit_func(
+    mut out: str,
+    m: SsaModule,
+    f: SsaFunc,
+    fn_syms: Map<u64, str>,
+    fn_ret_tys: Map<u64, str>,
+    fn_param_tys: Map<u64, Vec<str>>,
+    rep: ValRepKind,
+) {
+    let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
+    let rty = ssa_llvm_ty(f.ret_ty, f.ret_prov, f.ret_rc, rep)
+
+    if f.is_async || f.is_generator {
+        ssa_emit_coro_frame_def(mut out, fsym, f, rep)
+        out.push("\n")
+        ssa_emit_coro_resume_fn(mut out, fsym, f)
+    }
+
+    let params = "ptr %ctx"
+    for i in 0..f.param_count {
+        params.push(", ")
+        let pty = if i < f.locals.len() {
+            ssa_llvm_ty(f.locals[i].ty, f.locals[i].prov, f.locals[i].rc, rep)
+        } else {
+            ssa_valrep_llvm_ty(rep)
+        }
+        params.push(pty)
+        params.push(" %arg_")
+        ssa_ir_push_u64(mut params, i)
+    }
+
+    out.push("define internal fastcc ")
+    out.push(rty)
+    out.push(" @fn_")
+    out.push(fsym)
+    out.push("_fast(")
+    out.push(params)
+    out.push(") #0 {\nentry_allocas:\n")
+
+    let st = SsaEmitFnState {
+        fn_sym: fsym.clone(),
+        rep,
+        ret_llvm_ty: rty.clone(),
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        frame_ty: if f.is_async || f.is_generator { ssa_coro_frame_ty_name(fsym) } else { "" },
+        fn_syms: fn_syms.clone(),
+        fn_ret_tys: fn_ret_tys.clone(),
+        fn_param_tys: fn_param_tys.clone(),
+        strings: m.strings.clone(),
+        shapes: m.shapes.clone(),
+    }
+    ssa_precompute_block_val_tys(f, rep, mut st.val_llvm_ty, mut st.val_tv)
+
+    for i in 0..f.locals.len() {
+        let loc = f.locals[i]
+        let lty = ssa_llvm_ty(loc.ty, loc.prov, loc.rc, rep)
+        let nm = "loc_"
+        ssa_ir_push_u64(mut nm, i)
+        ssa_ir_alloca(mut out, nm, lty, 8u32)
+        if i < f.param_count {
+            let arg = "%arg_"
+            ssa_ir_push_u64(mut arg, i)
+            ssa_ir_ln6(mut out, "store ", lty, " ", arg, ", ptr ", ssa_ir_local_name(i))
+        } else {
+            ssa_ir_ln6(mut out, "store ", lty, " ", ssa_llvm_zero(lty), ", ptr ", ssa_ir_local_name(i))
+        }
+    }
+
+    if ssa_block_body_uses_intr(f) {
+        st.intr_ptr = ssa_load_ctx_field(mut out, mut st, REQ_CTX_F_INTERRUPT_FLAG, "ptr")
+    }
+
+    if f.blocks.is_empty() {
+        ssa_ir_ret(mut out, rty, ssa_llvm_zero(rty))
+        out.push("}\n\n")
+        return
+    }
+
+    let entry_lbl = ssa_ir_bb_name(f.blocks[0].id)
+    ssa_ir_br(mut out, entry_lbl)
+
+    // Pre-emit every block body into its own buffer so we know exact coerced incoming
+    // values (and exact split predecessor labels!) BEFORE writing true LLVM `phi` headers.
+    let phi_edges: Vec<SsaPhiEdge> = []
+    let body_bufs: Vec<str> = []
+    let tramp_buf = ""
+    let tramp_seq: u64 = 0
+
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        st.cur_lbl = ssa_ir_bb_name(b.id)
+        let body = ""
+        for inst in b.insts {
+            ssa_emit_inst(mut body, mut st, f, inst)
+        }
+        match b.term {
+            .Unreachable => {
+                body.push("  unreachable\n")
+            },
+            .Br { target, args } => {
+                let cargs = ssa_emit_edge_args(mut body, mut st, f, target, args)
+                ssa_record_edge_args(mut phi_edges, target, st.cur_lbl, cargs)
+                ssa_ir_br(mut body, ssa_ir_bb_name(target))
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                let c_ty = ssa_val_ty(st, cond)
+                let c_val = ssa_emit_coerce(mut body, mut st, ssa_ir_val_name(cond), c_ty, "i1")
+                if then_bb == else_bb && !then_args.is_empty() {
+                    let t_cargs = ssa_emit_edge_args(mut body, mut st, f, then_bb, then_args)
+                    let e_cargs = ssa_emit_edge_args(mut body, mut st, f, else_bb, else_args)
+                    let t_lbl = "tramp_"
+                    ssa_ir_push_u64(mut t_lbl, tramp_seq)
+                    tramp_seq += 1
+                    let e_lbl = "tramp_"
+                    ssa_ir_push_u64(mut e_lbl, tramp_seq)
+                    tramp_seq += 1
+                    ssa_ir_cond_br(mut body, c_val, t_lbl, e_lbl)
+                    ssa_ir_label(mut tramp_buf, t_lbl)
+                    ssa_ir_br(mut tramp_buf, ssa_ir_bb_name(then_bb))
+                    ssa_record_edge_args(mut phi_edges, then_bb, t_lbl, t_cargs)
+                    ssa_ir_label(mut tramp_buf, e_lbl)
+                    ssa_ir_br(mut tramp_buf, ssa_ir_bb_name(else_bb))
+                    ssa_record_edge_args(mut phi_edges, else_bb, e_lbl, e_cargs)
+                } else {
+                    let t_cargs = ssa_emit_edge_args(mut body, mut st, f, then_bb, then_args)
+                    let e_cargs = ssa_emit_edge_args(mut body, mut st, f, else_bb, else_args)
+                    ssa_record_edge_args(mut phi_edges, then_bb, st.cur_lbl, t_cargs)
+                    ssa_record_edge_args(mut phi_edges, else_bb, st.cur_lbl, e_cargs)
+                    ssa_ir_cond_br(mut body, c_val, ssa_ir_bb_name(then_bb), ssa_ir_bb_name(else_bb))
+                }
+            },
+            .Switch { val, cases, default_bb, default_args } => {
+                let v_ty = ssa_val_ty(st, val)
+                let v_i32 = ssa_emit_coerce(mut body, mut st, ssa_ir_val_name(val), v_ty, "i32")
+                let def_lbl = "sw_def_"
+                ssa_ir_push_u64(mut def_lbl, tramp_seq)
+                tramp_seq += 1
+                let def_cargs = ssa_emit_edge_args(mut body, mut st, f, default_bb, default_args)
+                ssa_ir_label(mut tramp_buf, def_lbl)
+                ssa_ir_br(mut tramp_buf, ssa_ir_bb_name(default_bb))
+                ssa_record_edge_args(mut phi_edges, default_bb, def_lbl, def_cargs)
+
+                let case_lbls: Vec<str> = []
+                let case_vals: Vec<str> = []
+                for ci in 0..cases.len() {
+                    let sc = cases[ci]
+                    let c_lbl = "sw_case_"
+                    ssa_ir_push_u64(mut c_lbl, tramp_seq)
+                    tramp_seq += 1
+                    let c_cargs = ssa_emit_edge_args(mut body, mut st, f, sc.target, sc.args)
+                    ssa_ir_label(mut tramp_buf, c_lbl)
+                    ssa_ir_br(mut tramp_buf, ssa_ir_bb_name(sc.target))
+                    ssa_record_edge_args(mut phi_edges, sc.target, c_lbl, c_cargs)
+                    case_lbls.push(move c_lbl)
+                    case_vals.push(ssa_ir_i32_str(ci.to_i32()))
+                }
+                body.push("  switch i32 ")
+                body.push(v_i32)
+                body.push(", label %")
+                body.push(def_lbl)
+                body.push(" [\n")
+                for ci in 0..cases.len() {
+                    body.push("    i32 ")
+                    body.push(case_vals[ci])
+                    body.push(", label %")
+                    body.push(case_lbls[ci])
+                    body.push("\n")
+                }
+                body.push("  ]\n")
+            },
+            .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+                let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, rep)
+                ssa_record_val(mut st, dst, tv, dst_ty)
+                let callee_sym = fn_syms.lookup(fn_id) ?? "unknown"
+                let callee_ret = fn_ret_tys.lookup(fn_id) ?? dst_ty.clone()
+                let param_tys = fn_param_tys.lookup(fn_id) ?? []
+                let arg_list = "ptr %ctx"
+                for i in 0..args.len() {
+                    let a = args[i]
+                    let aty = ssa_val_ty(st, a)
+                    let pty = if i < param_tys.len() { param_tys[i].clone() } else { aty.clone() }
+                    let av = ssa_emit_coerce(mut body, mut st, ssa_ir_val_name(a), aty, pty)
+                    arg_list.push(", ")
+                    arg_list.push(pty)
+                    arg_list.push(" ")
+                    arg_list.push(av)
+                }
+                if callee_ret == "void" {
+                    body.push("  call fastcc void @fn_")
+                    body.push(callee_sym)
+                    body.push("_fast(")
+                    body.push(arg_list)
+                    body.push(")\n")
+                    ssa_emit_assign_from(mut body, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+                } else if callee_ret == dst_ty {
+                    ssa_ir_assign_v(mut body, dst, "call fastcc ")
+                    body.push(callee_ret)
+                    body.push(" @fn_")
+                    body.push(callee_sym)
+                    body.push("_fast(")
+                    body.push(arg_list)
+                    body.push(")\n")
+                } else {
+                    let raw = ssa_next_tmp(mut st, "inv_r")
+                    ssa_ir_assign_t(mut body, raw, "call fastcc ")
+                    body.push(callee_ret)
+                    body.push(" @fn_")
+                    body.push(callee_sym)
+                    body.push("_fast(")
+                    body.push(arg_list)
+                    body.push(")\n")
+                    let c = ssa_emit_coerce(mut body, mut st, raw, callee_ret, dst_ty)
+                    ssa_emit_assign_from(mut body, mut st, dst, dst_ty, c)
+                }
+                let has_exc = ssa_load_ctx_field(mut body, mut st, REQ_CTX_F_HAS_EXCEPTION, "i32")
+                let exc_hit = ssa_icmp(mut body, mut st, "inv_exc", "ne", "i32", has_exc, "0")
+                let exc_exp = ssa_expect_i1(mut body, mut st, "inv_exp", exc_hit, false)
+                let n_cargs = ssa_emit_edge_args(mut body, mut st, f, normal_bb, normal_args)
+                let u_cargs = ssa_emit_edge_args(mut body, mut st, f, unwind_bb, unwind_args)
+                ssa_record_edge_args(mut phi_edges, normal_bb, st.cur_lbl, n_cargs)
+                ssa_record_edge_args(mut phi_edges, unwind_bb, st.cur_lbl, u_cargs)
+                ssa_ir_cond_br(mut body, exc_exp, ssa_ir_bb_name(unwind_bb), ssa_ir_bb_name(normal_bb))
+            },
+            .Ret { val } => {
+                if val is .Some(v) {
+                    let vt = ssa_val_ty(st, v)
+                    let cv = ssa_emit_coerce(mut body, mut st, ssa_ir_val_name(v), vt, rty)
+                    ssa_ir_ret(mut body, rty, cv)
+                } else {
+                    ssa_ir_ret(mut body, rty, ssa_llvm_zero(rty))
+                }
+            },
+            .Throw { val } => {
+                let bval = ssa_emit_box_expr(mut body, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val))
+                let sp = ssa_next_tmp(mut st, "th_sp")
+                ssa_ir_ln3(mut body, sp, " = alloca ptr, align 8", "")
+                let sl = ssa_next_tmp(mut st, "th_sl")
+                ssa_ir_ln3(mut body, sl, " = alloca i64, align 8", "")
+                let to_s = ssa_load_api_fn(mut body, mut st, HOST_API_F_QJS_VAL_TO_STR)
+                body.push("  call void ")
+                body.push(to_s)
+                body.push("(ptr %ctx, i64 ")
+                body.push(bval)
+                body.push(", ptr ")
+                body.push(sp)
+                body.push(", ptr ")
+                body.push(sl)
+                body.push(")\n")
+                let pv = ssa_next_tmp(mut st, "th_pv")
+                ssa_ir_ln3(mut body, pv, " = load ptr, ptr ", sp)
+                let lv = ssa_next_tmp(mut st, "th_lv")
+                ssa_ir_ln3(mut body, lv, " = load i64, ptr ", sl)
+                let th_fn = ssa_load_api_fn(mut body, mut st, HOST_API_F_THROW_ERROR)
+                body.push("  call void ")
+                body.push(th_fn)
+                body.push("(ptr %ctx, ptr ")
+                body.push(pv)
+                body.push(", i64 ")
+                body.push(lv)
+                body.push(")\n")
+                ssa_ir_ret(mut body, rty, ssa_llvm_zero(rty))
+            },
+        }
+        body_bufs.push(move body)
+    }
+
+    // Emit blocks with true LLVM `phi` nodes at the top of each block with params.
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        ssa_ir_label(mut out, ssa_ir_bb_name(b.id))
+        if !b.params.is_empty() {
+            for pi in 0..b.params.len() {
+                let bp = b.params[pi]
+                let pty = ssa_llvm_ty(bp.ty, bp.prov, bp.rc, rep)
+                let count: u64 = 0
+                for ei in 0..phi_edges.len() {
+                    let e = phi_edges[ei]
+                    if e.target_bb == b.id && e.param_idx == pi {
+                        count += 1
+                    }
+                }
+                if count == 0 {
+                    ssa_emit_assign_from(mut out, mut st, bp.val, pty, ssa_llvm_zero(pty))
+                } else {
+                    ssa_ir_assign_v(mut out, bp.val, "phi ")
+                    out.push(pty)
+                    out.push(" ")
+                    let emitted: u64 = 0
+                    for ei in 0..phi_edges.len() {
+                        let e = phi_edges[ei]
+                        if e.target_bb == b.id && e.param_idx == pi {
+                            if emitted > 0 { out.push(", ") }
+                            out.push("[ ")
+                            out.push(e.val_str)
+                            out.push(", %")
+                            out.push(e.pred_lbl)
+                            out.push(" ]")
+                            emitted += 1
+                        }
+                    }
+                    out.push("\n")
+                }
+            }
+        }
+        out.push(body_bufs[bi])
+    }
+    if !tramp_buf.is_empty() {
+        out.push(tramp_buf)
+    }
+    out.push("}\n\n")
+}
+
+priv fn ssa_emit_qjs_thunk(
+    mut out: str,
+    f: SsaFunc,
+    fsym: str,
+    rep: ValRepKind,
+) {
+    let rty = ssa_llvm_ty(f.ret_ty, f.ret_prov, f.ret_rc, rep)
+    let st = SsaEmitFnState {
+        fn_sym: fsym.clone(),
+        rep,
+        ret_llvm_ty: ssa_valrep_llvm_ty(rep),
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+    }
+    out.push("define internal i64 @jam_qjs_")
+    out.push(fsym)
+    out.push("(ptr %ctx, i32 %argc, ptr %argv) #0 {\nentry:\n")
+    let call_args = "ptr %ctx"
+    for i in 0..f.param_count {
+        let pty = if i < f.locals.len() {
+            ssa_llvm_ty(f.locals[i].ty, f.locals[i].prov, f.locals[i].rc, rep)
+        } else {
+            ssa_valrep_llvm_ty(rep)
+        }
+        let ap = ssa_next_tmp(mut st, "ta_p")
+        ssa_ir_assign_t(mut out, ap, "getelementptr inbounds i64, ptr %argv, i32 ")
+        ssa_ir_push_u64(mut out, i)
+        out.push("\n")
+        let av = ssa_next_tmp(mut st, "ta_v")
+        ssa_ir_ln3(mut out, av, " = load i64, ptr ", ap)
+        let unboxed = ssa_emit_unbox_expr(mut out, mut st, av, pty)
+        call_args.push(", ")
+        call_args.push(pty)
+        call_args.push(" ")
+        call_args.push(unboxed)
+    }
+    if rty == "void" {
+        out.push("  call fastcc void @fn_")
+        out.push(fsym)
+        out.push("_fast(")
+        out.push(call_args)
+        out.push(")\n  ret i64 ")
+        out.push(ssa_valrep_undef(rep))
+        out.push("\n}\n\n")
+    } else {
+        let raw = ssa_next_tmp(mut st, "tr")
+        ssa_ir_assign_t(mut out, raw, "call fastcc ")
+        out.push(rty)
+        out.push(" @fn_")
+        out.push(fsym)
+        out.push("_fast(")
+        out.push(call_args)
+        out.push(")\n")
+        let boxed = ssa_emit_box_expr(mut out, mut st, raw, rty)
+        ssa_ir_ret(mut out, "i64", boxed)
+        out.push("}\n\n")
+    }
+}
+
+/// Emit complete, self-contained opaque-pointer LLVM IR (`.ll`) from canonical SSA IR.
+pub fn emit_ssa_llvm_ir(m: SsaModule) -> str {
+    let rep = SSA_VAL_REP_DEFAULT
+    let out = ""
+    out.push("; ModuleID = 'jam_worker_ssa'\n")
+    out.push("; Direct LLVM IR emitted by Jam SSA backend (ABI v5)\n\n")
+    out.push("declare i1 @llvm.expect.i1(i1, i1)\n\n")
+
+    // Core ABI v5 struct definitions from the single-source schema (`llvm/abi_schema.blood`).
+    emit_abi_struct_defs(mut out)
+
+    // Module-level constant strings.
+    ssa_ir_emit_cstr(mut out, ".entry_name", "fetch")
+    ssa_ir_emit_cstr(mut out, ".file_name", m.file_name)
+    for i in 0..m.strings.len() {
+        ssa_ir_emit_str_sym(mut out, ".str", i, m.strings[i])
+    }
+    out.push("\n")
+
+    // Static ABI v5 metadata tables.
+    ssa_emit_shape_table(mut out, m)
+    ssa_emit_frames_table(mut out, m)
+
+    // Worker init and cold preemption abort stub.
+    out.push("define internal void @jam_worker_init(ptr %api) #1 {\nentry:\n  ret void\n}\n\n")
+    ssa_emit_timeout_abort_stub(mut out)
+
+    // Emit fast functions and optional boxed QuickJS thunks for exported functions.
+    let (fn_syms, fn_ret_tys, fn_param_tys) = ssa_build_fn_sym_map(m)
+    let thunks: Vec<(str, str, u64)> = []
+    for i in 0..m.functions.len() {
+        let f = m.functions[i]
+        ssa_emit_func(mut out, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep)
+        if f.is_exported {
+            let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
+            ssa_emit_qjs_thunk(mut out, f, fsym, rep)
+            thunks.push((f.name.clone(), move fsym, f.param_count))
+        }
+    }
+
+    let thunk_count = thunks.len()
+    for i in 0..thunk_count {
+        ssa_ir_emit_str_sym(mut out, ".thunk_name", i, thunks[i].0)
+    }
+    if thunk_count > 0 {
+        out.push("@jam_qjs_thunks_table = internal constant [")
+        ssa_ir_push_u64(mut out, thunk_count)
+        out.push(" x %JamQjsThunkEntry] [\n")
+        for i in 0..thunk_count {
+            out.push("  %JamQjsThunkEntry { ptr @.thunk_name.")
+            ssa_ir_push_u64(mut out, i)
+            out.push(", i32 ")
+            ssa_ir_push_u64(mut out, thunks[i].2)
+            out.push(", i32 0, ptr @jam_qjs_")
+            out.push(thunks[i].1)
+            out.push(if i + 1 < thunk_count { " },\n" } else { " }\n" })
+        }
+        out.push("]\n\n")
+    }
+
+    // Worker fetch entrypoint.
+    out.push("define dso_local i32 @jam_worker_fetch(ptr %ctx) #0 {\nentry:\n")
+    if m.entry_fn_id is .Some(eid) {
+        let esym = fn_syms.lookup(eid) ?? "fetch"
+        let eret = fn_ret_tys.lookup(eid) ?? "i64"
+        let eptys = fn_param_tys.lookup(eid) ?? []
+        let eargs = "ptr %ctx"
+        for i in 0..eptys.len() {
+            eargs.push(", ")
+            eargs.push(eptys[i])
+            eargs.push(" ")
+            eargs.push(ssa_llvm_zero(eptys[i]))
+        }
+        if eret == "void" {
+            out.push("  call fastcc void @fn_")
+        } else {
+            out.push("  %r = call fastcc ")
+            out.push(eret)
+            out.push(" @fn_")
+        }
+        out.push(esym)
+        out.push("_fast(")
+        out.push(eargs)
+        out.push(")\n")
+    }
+    out.push("  ret i32 0\n}\n\n")
+
+    // Optional module initializer entrypoint.
+    let has_module_init = m.module_init_fn_id is .Some(_)
+    if m.module_init_fn_id is .Some(mid) {
+        let msym = fn_syms.lookup(mid) ?? "init"
+        let mret = fn_ret_tys.lookup(mid) ?? "i32"
+        out.push("define dso_local i32 @jam_module_init(ptr %ctx) #0 {\nentry:\n")
+        if mret == "void" {
+            out.push("  call fastcc void @fn_")
+            out.push(msym)
+            out.push("_fast(ptr %ctx)\n  ret i32 0\n}\n\n")
+        } else {
+            out.push("  %r = call fastcc ")
+            out.push(mret)
+            out.push(" @fn_")
+            out.push(msym)
+            out.push("_fast(ptr %ctx)\n  ret i32 0\n}\n\n")
+        }
+    }
+
+    // ABI v5 worker descriptor (16 fields, 104 bytes).
+    ssa_emit_worker_descriptor(mut out, m, thunk_count, has_module_init)
+
+    out.push("attributes #0 = { nounwind \"no-builtins\" \"no-jump-tables\"=\"true\" }\n")
+    out.push("attributes #1 = { cold noinline nounwind \"no-builtins\" \"no-jump-tables\"=\"true\" }\n")
+    out
+}

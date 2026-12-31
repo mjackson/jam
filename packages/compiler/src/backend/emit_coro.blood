@@ -1,0 +1,322 @@
+namespace jam_compiler
+
+// Coroutine frame & resume state-machine helpers, `.jam_frames` table,
+// static `JamAotShapeDesc` table, and ABI v5 `@jam_worker_descriptor` emission.
+// Depends ONLY on `ssa/`, `llvm/abi_schema.blood`, and `security/jam_linker.blood` constants.
+
+priv const SSA_ASYNC_TAG_JAMVAL: u32 = 5u32
+
+priv fn ssa_coro_frame_ty_name(sym: str) -> str {
+    let s = "%__jam_coro_frame_"
+    s.push(sym)
+    s
+}
+
+/// Emit the coroutine frame struct definition for an `async` or generator function.
+/// Field 0: `ptr` (`%ctx`), Field 1: `i32` (`state`), Field 2: `i32` (`reserved`),
+/// followed by one field per local slot.
+pub fn ssa_emit_coro_frame_def(mut out: str, sym: str, f: SsaFunc, rep: ValRepKind) {
+    out.push(ssa_coro_frame_ty_name(sym))
+    out.push(" = type { ptr, i32, i32")
+    for loc in f.locals {
+        out.push(", ")
+        out.push(ssa_llvm_ty(loc.ty, loc.prov, loc.rc, rep))
+    }
+    out.push(" }\n")
+}
+
+/// Emit allocation and initialization of a coroutine frame (`MakeAsyncFrame`).
+pub fn ssa_emit_coro_make_frame(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    dst: u64,
+    fn_id: u64,
+    captures: [u64],
+    tier: SsaAllocTier,
+) {
+    let tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let dyn_ty = ssa_valrep_llvm_ty(st.rep)
+    ssa_record_val(mut st, dst, tv, dyn_ty)
+    let target_sym = st.fn_syms.lookup(fn_id) ?? st.fn_sym
+    let fty = ssa_coro_frame_ty_name(target_sym)
+    let byte_sz = 16u64 + captures.len() * 8u64
+    let frame_p = if tier == .Stack {
+        let sp = ssa_next_tmp(mut st, "cf_s")
+        ssa_ir_assign_t(mut out, sp, "alloca ")
+        out.push(fty)
+        out.push(", align 8\n")
+        sp
+    } else {
+        ssa_emit_alloc_bytes(mut out, mut st, byte_sz, 8u64)
+    }
+    let ctx_p = ssa_gep_field(mut out, mut st, "cf_ctx", fty, frame_p, 0u32)
+    ssa_ir_ln3(mut out, "store ptr %ctx, ptr ", ctx_p, "")
+    let st_p = ssa_gep_field(mut out, mut st, "cf_st", fty, frame_p, 1u32)
+    ssa_ir_ln3(mut out, "store i32 0, ptr ", st_p, "")
+    for i in 0..captures.len() {
+        let cap = captures[i]
+        let boxed = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(cap), ssa_val_ty(st, cap))
+        let off = 16u64 + i * 8u64
+        let cp = ssa_next_tmp(mut st, "cf_cap")
+        ssa_ir_assign_t(mut out, cp, "getelementptr inbounds i8, ptr ")
+        out.push(frame_p)
+        out.push(", i64 ")
+        ssa_ir_push_u64(mut out, off)
+        out.push("\n")
+        ssa_ir_ln4(mut out, "store i64 ", boxed, ", ptr ", cp)
+    }
+    ssa_ir_assign_v(mut out, dst, "ptrtoint ptr ")
+    out.push(frame_p)
+    out.push(" to i64\n")
+}
+
+/// Emit an `Await` suspend/resume transition targeting the function's resume state machine.
+pub fn ssa_emit_coro_await(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    dst: u64,
+    src: u64,
+    tv: SsaTypedVal,
+) {
+    let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
+    ssa_record_val(mut st, dst, tv, dst_ty)
+    let state_id = st.await_seq + 1u32
+    st.await_seq = state_id
+    let boxed = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(src), ssa_val_ty(st, src))
+    let fty = if st.frame_ty.is_empty() { ssa_coro_frame_ty_name(st.fn_sym) } else { st.frame_ty.clone() }
+    let frame_p = if st.is_async || st.is_generator {
+        let fp = ssa_next_tmp(mut st, "aw_fp")
+        ssa_ir_assign_t(mut out, fp, "alloca ")
+        out.push(fty)
+        out.push(", align 8\n")
+        let cp = ssa_gep_field(mut out, mut st, "aw_ctx", fty, fp, 0u32)
+        ssa_ir_ln3(mut out, "store ptr %ctx, ptr ", cp, "")
+        let sp = ssa_gep_field(mut out, mut st, "aw_st", fty, fp, 1u32)
+        ssa_ir_ln4(mut out, "store i32 ", ssa_ir_u32_str(state_id), ", ptr ", sp)
+        fp
+    } else {
+        "null"
+    }
+    let sched_fn = ssa_load_api_fn(mut out, mut st, HOST_API_F_SCHEDULE_RESUME)
+    out.push("  call void ")
+    out.push(sched_fn)
+    out.push("(ptr %ctx, ptr ")
+    out.push(frame_p)
+    out.push(", ptr @fn_")
+    out.push(st.fn_sym)
+    out.push("_resume, i32 ")
+    ssa_ir_push_u32(mut out, SSA_ASYNC_TAG_JAMVAL)
+    out.push(", i64 ")
+    out.push(boxed)
+    out.push(", i64 0)\n")
+    let c = ssa_emit_coerce(mut out, mut st, boxed, "i64", dst_ty)
+    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+}
+
+/// Emit a generator `Yield` or `YieldStar` suspend point.
+pub fn ssa_emit_coro_yield(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    dst: u64,
+    val: u64,
+    tv: SsaTypedVal,
+    is_star: bool,
+) {
+    let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
+    ssa_record_val(mut st, dst, tv, dst_ty)
+    let state_id = st.await_seq + 1u32
+    st.await_seq = state_id
+    let boxed = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val))
+    let fty = if st.frame_ty.is_empty() { ssa_coro_frame_ty_name(st.fn_sym) } else { st.frame_ty.clone() }
+    let fp = ssa_next_tmp(mut st, "yld_fp")
+    ssa_ir_assign_t(mut out, fp, "alloca ")
+    out.push(fty)
+    out.push(", align 8\n")
+    let sp = ssa_gep_field(mut out, mut st, "yld_st", fty, fp, 1u32)
+    ssa_ir_ln4(mut out, "store i32 ", ssa_ir_u32_str(state_id), ", ptr ", sp)
+    let sched_fn = ssa_load_api_fn(mut out, mut st, HOST_API_F_SCHEDULE_RESUME)
+    out.push("  call void ")
+    out.push(sched_fn)
+    out.push("(ptr %ctx, ptr ")
+    out.push(fp)
+    out.push(", ptr @fn_")
+    out.push(st.fn_sym)
+    out.push("_resume, i32 ")
+    ssa_ir_push_u32(mut out, SSA_ASYNC_TAG_JAMVAL)
+    out.push(", i64 ")
+    out.push(boxed)
+    out.push(", i64 ")
+    out.push(if is_star { "1" } else { "0" })
+    out.push(")\n")
+    let c = ssa_emit_coerce(mut out, mut st, boxed, "i64", dst_ty)
+    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+}
+
+/// Emit `@fn_<sym>_resume(ptr %frame, i32 %tag, i64 %lo, i64 %hi)` state dispatch stub.
+pub fn ssa_emit_coro_resume_fn(mut out: str, sym: str, f: SsaFunc) {
+    let fty = ssa_coro_frame_ty_name(sym)
+    out.push("define internal void @fn_")
+    out.push(sym)
+    out.push("_resume(ptr %frame, i32 %tag, i64 %lo, i64 %hi) #0 {\nentry:\n")
+    out.push("  %ctx_p = getelementptr inbounds ")
+    out.push(fty)
+    out.push(", ptr %frame, i32 0, i32 0\n  %ctx = load ptr, ptr %ctx_p\n")
+    out.push("  %st_p = getelementptr inbounds ")
+    out.push(fty)
+    out.push(", ptr %frame, i32 0, i32 1\n  %state = load i32, ptr %st_p\n")
+    out.push("  %done = icmp eq i32 %state, 0\n  br i1 %done, label %ret_bb, label %resume_bb\n")
+    out.push("resume_bb:\n  store i32 0, ptr %st_p\n")
+    if f.is_async || f.is_generator {
+        out.push("  %api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 ")
+        ssa_ir_push_u32(mut out, REQ_CTX_F_API)
+        out.push("\n  %api = load ptr, ptr %api_p\n")
+        out.push("  %sres_p = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 ")
+        ssa_ir_push_u32(mut out, HOST_API_F_SCHEDULE_RESUME)
+        out.push("\n  %sres_fn = load ptr, ptr %sres_p\n")
+        out.push("  call void %sres_fn(ptr %ctx, ptr null, ptr null, i32 %tag, i64 %lo, i64 %hi)\n")
+    }
+    out.push("  br label %ret_bb\nret_bb:\n  ret void\n}\n\n")
+}
+
+/// Emit `.jam_frames` read-only stack-frame metadata table.
+pub fn ssa_emit_frames_table(mut out: str, m: SsaModule) {
+    let n = m.frames.len()
+    if n == 0 { return }
+    for i in 0..n {
+        ssa_ir_emit_str_sym(mut out, ".frame_fn", i, m.frames[i].fn_name)
+    }
+    out.push("@jam_frames_table = internal constant [")
+    ssa_ir_push_u64(mut out, n)
+    out.push(" x %JamFrameEntry] [\n")
+    for i in 0..n {
+        let fr = m.frames[i]
+        out.push("  %JamFrameEntry { i32 ")
+        ssa_ir_push_u32(mut out, fr.file_id)
+        out.push(", i32 ")
+        ssa_ir_push_u32(mut out, fr.line)
+        out.push(", i32 ")
+        ssa_ir_push_u32(mut out, fr.col)
+        out.push(", ptr @.frame_fn.")
+        ssa_ir_push_u64(mut out, i)
+        out.push(if i + 1 < n { ", ptr @.file_name },\n" } else { ", ptr @.file_name }\n" })
+    }
+    out.push("]\n\n")
+}
+
+/// Emit static `JamAotShapeDesc` table for ABI v5 runtime inspection.
+pub fn ssa_emit_shape_table(mut out: str, m: SsaModule) {
+    let ns = m.shapes.len()
+    if ns == 0 { return }
+    for si in 0..ns {
+        let sh = m.shapes[si]
+        let nf = sh.fields.len()
+        if nf > 0 {
+            out.push("@.shape_")
+            ssa_ir_push_u64(mut out, si)
+            out.push("_names = internal constant [")
+            ssa_ir_push_u64(mut out, nf)
+            out.push(" x ptr] [")
+            for fi in 0..nf {
+                if fi > 0 { out.push(", ") }
+                let nid = sh.fields[fi].name_id
+                if nid < m.strings.len() {
+                    out.push("ptr @.str.")
+                    ssa_ir_push_u64(mut out, nid)
+                } else {
+                    out.push("ptr null")
+                }
+            }
+            out.push("]\n")
+
+            out.push("@.shape_")
+            ssa_ir_push_u64(mut out, si)
+            out.push("_kinds = internal constant [")
+            ssa_ir_push_u64(mut out, nf)
+            out.push(" x i8] [")
+            for fi in 0..nf {
+                if fi > 0 { out.push(", ") }
+                out.push("i8 ")
+                ssa_ir_push_u32(mut out, sh.fields[fi].kind_tag.to_u32())
+            }
+            out.push("]\n")
+
+            out.push("@.shape_")
+            ssa_ir_push_u64(mut out, si)
+            out.push("_offsets = internal constant [")
+            ssa_ir_push_u64(mut out, nf)
+            out.push(" x i32] [")
+            for fi in 0..nf {
+                if fi > 0 { out.push(", ") }
+                out.push("i32 ")
+                ssa_ir_push_u32(mut out, sh.fields[fi].offset)
+            }
+            out.push("]\n")
+        }
+    }
+    out.push("@jam_shapes_table = internal constant [")
+    ssa_ir_push_u64(mut out, ns)
+    out.push(" x %JamAotShapeDesc] [\n")
+    for si in 0..ns {
+        let sh = m.shapes[si]
+        let nf = sh.fields.len()
+        out.push("  %JamAotShapeDesc { i32 ")
+        ssa_ir_push_u32(mut out, sh.id.to_u32())
+        out.push(", i32 ")
+        ssa_ir_push_u64(mut out, nf)
+        out.push(", i32 ")
+        ssa_ir_push_u32(mut out, sh.byte_size)
+        out.push(", i32 ")
+        out.push(if sh.is_sealed { "1" } else { "0" })
+        if nf > 0 {
+            out.push(", ptr @.shape_")
+            ssa_ir_push_u64(mut out, si)
+            out.push("_names, ptr @.shape_")
+            ssa_ir_push_u64(mut out, si)
+            out.push("_kinds, ptr @.shape_")
+            ssa_ir_push_u64(mut out, si)
+            out.push("_offsets")
+        } else {
+            out.push(", ptr null, ptr null, ptr null")
+        }
+        out.push(if si + 1 < ns { " },\n" } else { " }\n" })
+    }
+    out.push("]\n\n")
+}
+
+/// Emit ABI v5 `@jam_worker_descriptor` (16 fields, 104 bytes on LP64).
+pub fn ssa_emit_worker_descriptor(
+    mut out: str,
+    m: SsaModule,
+    thunk_count: u64,
+    has_module_init: bool,
+) {
+    let frame_count = m.frames.len()
+    let shape_count = m.shapes.len()
+    let frames_ptr = if frame_count > 0 { "@jam_frames_table" } else { "null" }
+    let thunks_ptr = if thunk_count > 0 { "@jam_qjs_thunks_table" } else { "null" }
+    let shapes_ptr = if shape_count > 0 { "@jam_shapes_table" } else { "null" }
+    let mod_init_ptr = if has_module_init { "@jam_module_init" } else { "null" }
+
+    out.push("@jam_worker_descriptor = dso_local constant %JamWorkerDescriptor {\n")
+    out.push("  i32 ")
+    ssa_ir_push_u32(mut out, JAM_AOT_ABI_VERSION)
+    out.push(",\n  i32 ")
+    ssa_ir_push_u32(mut out, JAM_WORKER_FLAG_AOT_TOTAL)
+    out.push(",\n  ptr @.entry_name,\n  ptr ")
+    out.push(frames_ptr)
+    out.push(",\n  i32 ")
+    ssa_ir_push_u64(mut out, frame_count)
+    out.push(",\n  ptr @jam_worker_init,\n  ptr @jam_worker_fetch,\n  ptr null,\n  i64 0,\n  ptr ")
+    out.push(thunks_ptr)
+    out.push(",\n  i32 ")
+    ssa_ir_push_u64(mut out, thunk_count)
+    out.push(",\n  i32 ")
+    ssa_ir_push_u32(mut out, m.ic_site_count)
+    out.push(",\n  ptr ")
+    out.push(shapes_ptr)
+    out.push(",\n  i32 ")
+    ssa_ir_push_u64(mut out, shape_count)
+    out.push(",\n  i32 0,\n  ptr ")
+    out.push(mod_init_ptr)
+    out.push("\n}\n\n")
+}
