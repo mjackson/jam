@@ -882,7 +882,7 @@ JamWorkerRt *jam_worker_rt_open(
 #endif
     size_t code_padded = jam_align_up_sz((size_t)code_size, 4096u);
     if (fmt_ver != 1u || arch != host_arch || abi_ver != JAM_AOT_ABI_VERSION ||
-        (flags & ~7u) != 0u || (uint64_t)total_file_size != file_len ||
+        (flags & ~15u) != 0u || (uint64_t)total_file_size != file_len ||
         code_file_off < JAM_IMAGE_HEADER_SIZE || (code_file_off & 4095u) != 0u ||
         code_size == 0u || code_padded == 0u ||
         (uint64_t)code_file_off + (uint64_t)code_padded != (uint64_t)rodata_file_off ||
