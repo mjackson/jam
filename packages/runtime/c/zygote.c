@@ -906,8 +906,8 @@ JamWorkerRt *jam_worker_rt_open(
         return NULL;
     }
     uint32_t ic_site_count = jam_rd_u32(hdr + 108), shape_ro_off = jam_rd_u32(hdr + 112), shape_count = jam_rd_u32(hdr + 116), mod_init_off = jam_rd_u32(hdr + 120);
-    if (ic_site_count > 65536u || shape_count > 65536u || (mod_init_off != 0u && mod_init_off != JAM_IMAGE_NONE_U32 && (mod_init_off >= code_size || (arch == 1u && (mod_init_off & 3u) != 0u)))) { close(artifact_fd); return NULL; }
-    if ((shape_count > 0u && (shape_ro_off == JAM_IMAGE_NONE_U32 || shape_ro_off >= rodata_size)) || (shape_count == 0u && shape_ro_off != 0u && shape_ro_off != JAM_IMAGE_NONE_U32)) { close(artifact_fd); return NULL; }
+    if (ic_site_count > 65536u || shape_count > 65536u || (mod_init_off != JAM_IMAGE_NONE_U32 && (mod_init_off >= code_size || (arch == 1u && (mod_init_off & 3u) != 0u)))) { close(artifact_fd); return NULL; }
+    if ((shape_count > 0u && (shape_ro_off == JAM_IMAGE_NONE_U32 || shape_ro_off > rodata_size || (uint64_t)shape_count * 40u > rodata_size - shape_ro_off)) || (shape_count == 0u && shape_ro_off != 0u && shape_ro_off != JAM_IMAGE_NONE_U32)) { close(artifact_fd); return NULL; }
     for (size_t i = 124u; i < 128u; i++) { if (hdr[i] != 0u) { close(artifact_fd); return NULL; } }
     if (sig_flags == 0u) {
         for (size_t i = 128u; i < 192u; i++) {
@@ -1136,7 +1136,8 @@ JamWorkerRt *jam_worker_rt_open(
     rt->owned_desc.shape_count = shape_count;
     rt->owned_desc.reserved_v5 = 0u;
     rt->owned_desc.module_init_fn = NULL;
-    if (mod_init_off != 0u && mod_init_off != JAM_IMAGE_NONE_U32) { void *mp = image_base + mod_init_off; memcpy(&rt->owned_desc.module_init_fn, &mp, sizeof(JamModuleInitFn)); }
+    if (shape_count > 0u) { jam_worker_rt_close(rt, -1); return NULL; }
+    if (mod_init_off != JAM_IMAGE_NONE_U32) { void *mp = image_base + mod_init_off; memcpy(&rt->owned_desc.module_init_fn, &mp, sizeof(JamModuleInitFn)); }
     if (ic_site_count > 0u) { rt->ic_table = (JamIcSlot *)calloc(ic_site_count, sizeof(JamIcSlot)); if (!rt->ic_table) { jam_worker_rt_close(rt, -1); return NULL; } }
 
     rt->desc = &rt->owned_desc;

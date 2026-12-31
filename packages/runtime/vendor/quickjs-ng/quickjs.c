@@ -66178,7 +66178,11 @@ JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const c
 }
 int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val) {
     (void)slot;
-    return name ? JS_SetPropertyStr(ctx, obj, name, JS_DupValue(ctx, val)) : -1;
+    if (!name) {
+        JS_ThrowTypeError(ctx, "AOT property name is null");
+        return -1;
+    }
+    return JS_SetPropertyStr(ctx, obj, name, JS_DupValue(ctx, val));
 }
 JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv) {
     JSValue fn = JS_AotIcGet(ctx, slot, recv, name);
@@ -66192,7 +66196,11 @@ JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc) {
     return JS_NewObject(ctx);
 }
 JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic) {
-    return fn ? JS_NewCClosure(ctx, fn, "", NULL, arity, magic, env) : JS_UNDEFINED;
+    if (!fn) return JS_UNDEFINED;
+    if (arity < 0 || arity > 65535 || magic < 0 || magic > 65535) {
+        return JS_ThrowRangeError(ctx, "AOT closure arity/magic out of range");
+    }
+    return JS_NewCClosure(ctx, fn, "", NULL, arity, magic, env);
 }
 JSValue JS_AotBinOp(JSContext *ctx, uint32_t op, JSValueConst lhs, JSValueConst rhs) {
     (void)op; (void)lhs; (void)rhs;

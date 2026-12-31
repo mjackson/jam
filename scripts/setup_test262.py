@@ -14,7 +14,8 @@ import stat
 import subprocess
 import sys
 
-TEST262_DIR = Path(".cache/test262")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEST262_DIR = REPO_ROOT / ".cache" / "test262"
 TEST262_REV = "3bdf15a6e251c469fea90cc613486b84272785a7"
 TEST262_URL = "https://github.com/tc39/test262.git"
 
@@ -88,7 +89,10 @@ def main() -> int:
         return 0
 
     if TEST262_DIR.exists():
-        shutil.rmtree(TEST262_DIR, onerror=_clear_readonly)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(TEST262_DIR, onexc=_clear_readonly)
+        else:
+            shutil.rmtree(TEST262_DIR, onerror=_clear_readonly)
     TEST262_DIR.parent.mkdir(parents=True, exist_ok=True)
 
     _git("init", str(TEST262_DIR))
