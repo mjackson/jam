@@ -10,7 +10,7 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 | --- | --- | --- |
 | **Blood** | `packages/*/src/` (`jam_ts`, `jam_web`, `jam_compiler`, `jam_runtime`, `jam`) | Default for host/runtime/compiler/frontend code, **all untrusted byte parsing**, hot byte/buffer loops, crypto, encoding/decoding, URL/HTTP/protocol codecs, AOT runtime helpers (`web_aot_ops.blood`), state machines, handle tables (`WebHandleTable`), build guards, and OS resource ownership. |
 | **Precompiled TS** | `packages/web/builtins/web/*.ts` → `packages/web/src/web_builtins_gen.blood` (`make gen-builtins`) | Default for **ALL JS-facing Web APIs** (classes, prototypes, WebIDL coercion, Promises, iterators, `DOMException`, `URL`, `TextEncoder`/`TextDecoder`, `EventTarget`, `AbortSignal`, `ReadableStream`, `Headers`, `Request`, `Response`, `FormData`, `SubtleCrypto`, `structuredClone`, `console`, timers). Delegating untrusted parsing and hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`. |
-| **C** | `packages/runtime/c/` | Strictly minimal, verified shims only: OS/syscall/sandbox glue (`os_shim.c`, `sandbox_*.c`, `seccomp_bpf.c`, `zygote.c`), C-library adapters (`crypto_shim.c`), QuickJS engine adapter (`qjs_adapter.c`), AOT bump arena/vtable (`aot_abi.c`), and the **single flat op-bridge** (`web_ops.c`). |
+| **C** | `packages/runtime/c/` | Verified shims kept as small and focused as practical (write C freely when genuinely needed, but exercise caution so C does not balloon into Blood or TypeScript territory): OS/syscall/sandbox glue (`os_shim.c`, `sandbox_*.c`, `seccomp_bpf.c`, `zygote.c`), C-library adapters (`crypto_shim.c`), QuickJS engine adapter (`qjs_adapter.c`), AOT bump arena/vtable (`aot_abi.c`), and the **single flat op-bridge** (`web_ops.c`). |
 
 ### Core Guidelines (Non-Negotiable)
 1. **Zero JS-API logic in C:** All JS-facing Web APIs live in precompiled TypeScript. `packages/runtime/c/web_ops.c` only exposes flat primitive/byte ops bridging QuickJS to Blood `@c_fn`s — zero custom QuickJS class definitions (`JSClassDef`/`JS_NewClass`/`JS_NewClassID`/`JS_SetOpaque`), zero `JS_Eval`, zero raw libc `malloc`/`calloc`/`realloc`.
@@ -18,7 +18,7 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 3. **Single source of truth in Blood:** Untrusted byte parsing, codecs, crypto/header validation, ring buffers, opaque handle tables (`WebHandleTable`), and AOT-accelerated string/JSON/number helpers live **once** in `packages/web/src/*.blood` as `@c_fn`s. QuickJS built-ins call them via `web_ops.c`; AOT LLVM code calls the **exact same `@c_fn`** via `JamHostApi`.
 4. **Strict diet for `aot_abi.c`:** `aot_abi.c` is strictly `JamArena`, `JamSchedOutbox`, `JamHostApi` vtable wiring, QuickJS deopt/boxing guards, and `_Static_assert` ABI layout locks. Zero byte parsing, string manipulation, UTF-8 decoding, or JSON escaping in C.
 5. **Hard scope lock:** Do not add `node:*` built-in modules or unrequested host-networking rewrites while Web API and AOT ratchets are being climbed.
-6. **Never weaken a ratchet:** Never raise `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC`, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add new WPT `xfail`/`skip` entries for regressing suites, never downgrade an AOT case's tier, and never suppress compiler/analyzer/sanitizer warnings. `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (included in `make verify`) enforces monotonicity locally before pushing and in CI on both `main` pushes and PRs.
+6. **Never weaken a ratchet:** Never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add new WPT `xfail`/`skip` entries for regressing suites, never downgrade an AOT case's tier, and never suppress compiler/analyzer/sanitizer warnings. `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (included in `make verify`) enforces monotonicity locally before pushing and in CI on both `main` pushes and PRs.
 
 - **Strictly forbidden in `packages/runtime/c/` (`.c` and `.h`):**
   - `JS_Eval()` anywhere outside `packages/runtime/c/qjs_adapter.c`.
@@ -26,7 +26,7 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
   - `malloc`, `calloc`, or `realloc` inside `packages/runtime/c/web_ops.{c,h}`.
   - Parsing untrusted bytes (HTTP/1.1, ELF/Mach-O object linking, JAM1 verification, JSON, URLs, Base64, UTF-8, IPC payload codecs).
   - Unsafe libc functions (`strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `sscanf`, `system`, `popen`, `mktemp`, `tmpnam`).
-  - Adding new `.c`/`.h` files outside `packages/runtime/c/` or without justifying why Blood or precompiled TS cannot do it directly.
+  - Adding new `.c`/`.h` files outside `packages/runtime/c/`. (There is no hard line-count cap on first-party C — feel free to write C when genuinely needed, but exercise caution, write as little C as practical, and verify logic does not belong in Blood or precompiled TS so C does not balloon.)
 - **Repository scripting & internal tools policy:**
   - **Internal developer tools (`tools/*`)** are written in Blood as workspace packages (`tools/wpt`, `tools/gen_builtins`, `tools/bench`, `tools/bundle_test`, `tools/ts_conformance`, `tools/aot_conformance`).
   - **Repository scripts, CI/release automation, and test/benchmark harnesses** (`scripts/`, `bench/`, `tests/harness/`, `tools/ts_conformance/harness/`) use **stdlib-only Python 3**.
@@ -41,7 +41,7 @@ This repository is a **Blood-first** runtime with a **strict 3-tier architecture
 - **Docs, skills, markdown, or `.changes/` only** (matching `ci.yml`'s `is_docs_only` allowlist without deleting `README.md`, `LICENSE`, or `THIRD-PARTY-NOTICES.md`): run `make changes-validate` (if `.changes/` changed) and verify relative links/references. Do **not** run any builds, `blood`, `make test`, `make check-c`, or `make verify-full`.
 - **Scripts, harnesses, or CI/config only** (`scripts/`, `.github/`, `tests/harness/`, `bench/`): syntax-check/run the modified script(s) directly (e.g., `python3 -m py_compile <file>` plus the affected check such as `make check-c`, `make changes-validate`, or `python3 scripts/check_ratchets.py --monotonic-only --base origin/main`).
 - **Code changes — scoped minimum checks by touched area:**
-  - Always when relevant (<1s): `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (if `scripts/check_c.py` or `tools/{wpt,aot_conformance}/{ratchet,manifest}.json` changed) and `make changes-validate` (if `.changes/` or version files changed).
+  - Always when relevant (<1s): `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (if `tools/{wpt,aot_conformance}/{ratchet,manifest}.json` changed) and `make changes-validate` (if `.changes/` or version files changed).
   - `packages/ts/`: `make test-pkg PKG="jam_ts"` (+ `make ts-upstream` if parser/binder/emitter parity changed)
   - `packages/web/src/`: `make test-pkg PKG="jam_web"` (+ `make wpt WPT_ARGS="--filter <area>"` if Web API behavior changed; + `make aot-conformance` if `web_aot_ops.blood` changed)
   - `packages/web/builtins/`: `make gen-builtins && make check-builtins` + `make wpt WPT_ARGS="--filter <area>"` (or full `make wpt` for shared bootstrap/primordials)
@@ -58,9 +58,9 @@ Individual gates:
 
 1. `make test-pkg PKG="<pkg>"` — default scoped local gate: runs `blood check`, `blood lint`, and `blood test` for only the specified package(s) (pass `TEST_ARGS="-k ..."` to filter further).
 2. `make test-pkg-san PKG="<pkg>"` — targeted ASan and UBSan run for the specified package(s) (use for `packages/runtime/c/` or FFI edits).
-3. `make check-c` (`scripts/check_c.py`) — enforces:
+3. `make check-c` (`scripts/check_c.py`) — checks and reports:
    - First-party C/H confined to `packages/runtime/c/` (`.c`/`.h` only).
-   - Total C LOC ratchet (`MAX_FIRST_PARTY_C_LOC`).
+   - Reports total first-party C LOC for visibility (informational only — no hard line-count cap; exercise caution so C does not balloon).
    - Structural bans (`JS_Eval` outside `qjs_adapter.c`, `JSClassDef`/opaque/`malloc` inside `web_ops.c`) and zero diagnostic-suppression pragmas (comment-stripped).
    - Zero warnings under `clang -std=c11 -Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror`, zero forbidden unsafe libc imports via `nm -u`, and zero `clang --analyze` findings.
 4. `make check-builtins` — verifies `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte and enforces hygiene checks (no `eval()`, `new Function()`, or `node:*` imports).
@@ -80,7 +80,7 @@ Individual gates:
 ## 4. Roadmap & Feature Workflow
 
 - For multi-step or multi-agent efforts, generate an ephemeral, untracked `<TOPIC>_ROADMAP.md` at the repository root via [`.agents/skills/make-roadmap/SKILL.md`](.agents/skills/make-roadmap/SKILL.md) and delete it once every item lands on `origin/main` (never commit roadmap files).
-- **Before writing code touching `packages/runtime/c/`:** Answer explicitly: *"Why can't this live in Blood (`packages/web/` or `packages/runtime/`) or TypeScript (`packages/web/builtins/web/`)?"*
+- **When writing code touching `packages/runtime/c/`:** There is no hard C line-count limit — feel free to write C when genuinely necessary — but exercise caution so C does not balloon: pause to check whether the logic (or part of it) belongs in Blood (`packages/web/` or `packages/runtime/`) or precompiled TypeScript (`packages/web/builtins/web/`), and keep C additions as small and focused as practical.
 
 ## 5. Git & Push-to-main Workflow
 

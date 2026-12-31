@@ -48,7 +48,7 @@ You can invoke `./bin/jam` from any directory (or add `bin/` to your `PATH`) to 
 ```sh
 make test-pkg PKG="jam_compiler"      # fast scoped default: check + lint + test for touched package(s)
 make test-pkg-san PKG="jam_runtime"   # targeted ASan and UBSan for touched package(s) (e.g., C/FFI edits)
-make check-c                          # C boundary, total LOC cap, -Werror, nm -u, clang --analyze
+make check-c                          # C boundary, informational LOC count, -Werror, nm -u, clang --analyze
 make check-builtins                   # verify generated built-in bytecode matches source
 make check-ratchets                   # verify WPT and AOT conformance ratchets against live runners
 make changes-validate                 # validate .changes/ notes and version parity

@@ -47,7 +47,7 @@ Running full-workspace suites serially for every single task slows parallel work
   - **Docs-only, skill-only, `.changes/`-only, or trivial mechanical fixes:** skip subagent audit; self-review the diff and links directly.
   - **Small, focused single-package code changes** (pure Blood/TS, no C/FFI, sandbox, ABI, or ratchet/CI edits): **1 focused** read-only `research` auditor.
   - **Wave batches or non-trivial/high-risk changes** (cross-cutting, C/FFI, sandbox, ABI, ratchet/CI): **2 independent** read-only `research` auditors:
-    - **Auditor A (Systems / Memory Safety / ABI / Binary Size):** refcounts, overflows, bounds, `_Static_assert` ABI locks, C LOC ceilings, cross-platform binary size.
+    - **Auditor A (Systems / Memory Safety / ABI / Binary Size):** refcounts, overflows, bounds, `_Static_assert` ABI locks, C boundary hygiene (exercising caution so C does not balloon into Blood/TS territory), cross-platform binary size.
     - **Auditor B (Correctness / Spec / Primordials / Ratchet & Repo Hygiene):** edge cases (`NaN`, `-0`, lone surrogates, OOM), primordial tampering & isolation, ratchet monotonicity, stale refs, docs/`.changes/`.
   - Reserve a **3rd auditor** only for cross-cutting changes touching C/FFI + sandbox + CI/ratchets simultaneously.
 - **Reuse auditors for minor follow-ups:** After fixing small findings, verify mechanically or message the **existing** auditor via `send_message`. Do **not** spawn fresh 3rd/4th re-audit subagents for trivial edits.

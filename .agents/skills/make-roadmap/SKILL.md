@@ -32,8 +32,8 @@ Restate the user's goal and inspect live repository state before drafting tasks:
 
 1. Read `AGENTS.md` and any design notes or research docs referenced by the user.
 2. Inspect the relevant live source trees under `packages/`, `tools/`, `tests/`, `bench/`, and `scripts/` — never invent paths or assume behavior from memory.
-3. Check the active guardrail and ratchet manifests:
-   - `scripts/check_c.py` (`MAX_FIRST_PARTY_C_LOC`)
+3. Check the active guardrail, budget, and ratchet manifests:
+   - `scripts/check_c.py` (C safety/boundary checks and informational C LOC count — no hard line-count cap, but watch C growth as an early warning against layer creep)
    - `scripts/binary_size_budgets.json`
    - `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`
    - `Makefile` targets for exact `Verify:` commands
@@ -73,7 +73,7 @@ Treat the roadmap as a **working document, not a prescriptive script**: tasks, `
 
 ### Mandatory Jam Decomposition Rules
 
-1. **Strict 3-tier boundary (`P1`):** Assign work explicitly to Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts` → `make gen-builtins`), or minimal C (`packages/runtime/c/`). Every task touching C must state its `AGENTS.md §4` justification (*why Blood or precompiled TS cannot do it*).
+1. **3-tier layer separation & C-growth vigilance (`P1`):** Assign work explicitly to Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts` → `make gen-builtins`), or C (`packages/runtime/c/`). There is no hard C line-count limit — agents are free to write C when a task genuinely needs it (OS/syscall/sandbox glue, C-library adapters, QuickJS/AOT ABI shims, or flat op-bridge entries) — but exercise caution, write as little C as practical, keep JS-facing API logic and untrusted byte parsing out of C, and briefly note why C is the right layer. Treat noticeable C growth as an **early warning** (like binary-size growth) to check whether parts of the work belong in Blood or TypeScript so C does not balloon.
 2. **Consolidate breaking ABI/wire bumps:** Batch breaking `JAM_AOT_ABI_VERSION`, `JAM1`, or IPC framing changes into **one** sequential gate rather than bumping repeatedly across parallel branches.
 3. **Shared-file conflict map & wave-batch landing:** Call out hotspot files (e.g., `emit.blood`, `aot_abi.{h,c}`, `web_ops.c`, `qjs_adapter.c`, `manifest.json`, `ratchet.json`) in the **Shared-File Conflict Map** table. Per [parallel-swarm](../parallel-swarm/SKILL.md), integrate 2–4 cohesive same-wave tasks onto one wave integration branch for a single scoped wave verification (`make test-pkg PKG="<changed pkgs>"`, area conformance checks, monotonic ratchet check, plus `make test-pkg-san` / `make package && make check-size` only when touching C/FFI or heavy codegen) and a single combined 2-auditor adversarial review; serialize ratchet floor bumps on the wave integration branch.
 4. **Cross-stage pipelining:** Explicitly note greenfield next-stage tasks (brand-new modules with zero file overlap) that can launch while the current wave runs wave verification / adversarial audit.

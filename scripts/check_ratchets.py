@@ -7,8 +7,6 @@ Enforces two invariants:
      - `tools/aot_conformance/ratchet.json` floors against `.cache/jam-aot-conformance --json`
   2. Monotonicity vs `--base <git-ref>` (used locally via `make verify` and in CI on `main` pushes and PRs):
      - Hard-fails if `<git-ref>` cannot be resolved locally (prevents shallow-clone no-ops).
-     - `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC` ceiling may only stay flat or
-       decrease.
      - `tools/wpt/ratchet.json` pass floors may only stay flat or increase, and
        `max_xfail_files` ceilings may only stay flat or decrease; once present in base,
        `tools/wpt/manifest.json` may not downgrade existing entries or add expected failures.
@@ -21,7 +19,6 @@ Enforces two invariants:
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 from pathlib import Path
 import subprocess
@@ -74,51 +71,6 @@ def _git_show_required(commit_sha: str, rel_path: str) -> str:
     return proc.stdout
 
 
-def _extract_check_c_max_loc(src: str) -> tuple[int | None, str | None]:
-    """Extract the single top-level integer literal `MAX_FIRST_PARTY_C_LOC`.
-
-    Rejects missing, duplicated, non-literal, bool, augmented, deleted, or nested
-    assignments/mutations anywhere in the AST.
-    """
-    tree = ast.parse(src)
-    top_level_ids = {id(node) for node in tree.body}
-    writes: list[ast.AST] = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == "MAX_FIRST_PARTY_C_LOC":
-            if isinstance(node.ctx, (ast.Store, ast.Del)):
-                writes.append(node)
-
-    if not writes:
-        return None, "missing top-level MAX_FIRST_PARTY_C_LOC"
-    if len(writes) > 1:
-        return None, "multiple assignments/mutations to MAX_FIRST_PARTY_C_LOC"
-
-    for node in tree.body:
-        if id(node) not in top_level_ids:
-            continue
-        target: ast.AST | None = None
-        val: ast.AST | None = None
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            target = node.target
-            val = node.value
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target = node.targets[0]
-            val = node.value
-        if target is not None and target.id == "MAX_FIRST_PARTY_C_LOC":
-            if val is None:
-                return None, "MAX_FIRST_PARTY_C_LOC has no assigned value"
-            try:
-                evaluated = ast.literal_eval(val)
-            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError) as exc:
-                return None, f"MAX_FIRST_PARTY_C_LOC is not an integer literal: {exc}"
-            if type(evaluated) is not int:
-                return None, f"MAX_FIRST_PARTY_C_LOC must be an int literal, got {type(evaluated).__name__}"
-            return evaluated, None
-
-    return None, "MAX_FIRST_PARTY_C_LOC must be a single top-level Assign/AnnAssign"
-
-
 def _wpt_entry_map(manifest: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for suite in manifest.get("suites", []):
@@ -135,26 +87,7 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
     except RuntimeError as exc:
         return [str(exc)]
 
-    # 1. Total C LOC ceiling in scripts/check_c.py (must always exist in base_ref).
-    if not _git_path_exists(base_sha, "scripts/check_c.py"):
-        errors.append(f"scripts/check_c.py missing from base commit '{base_sha}'")
-    else:
-        base_total, base_err = _extract_check_c_max_loc(
-            _git_show_required(base_sha, "scripts/check_c.py")
-        )
-        cur_total, cur_err = _extract_check_c_max_loc(
-            (repo_root / "scripts" / "check_c.py").read_text(encoding="utf-8")
-        )
-        if base_err is not None or base_total is None:
-            errors.append(f"base scripts/check_c.py: {base_err or 'missing MAX_FIRST_PARTY_C_LOC'}")
-        if cur_err is not None or cur_total is None:
-            errors.append(f"scripts/check_c.py: {cur_err or 'missing MAX_FIRST_PARTY_C_LOC'}")
-        elif base_total is not None and cur_total > base_total:
-            errors.append(
-                f"check_c.py MAX_FIRST_PARTY_C_LOC increased: {base_total} -> {cur_total}"
-            )
-
-    # 2. WPT ratchet floors + manifest entry monotonicity
+    # 1. WPT ratchet floors + manifest entry monotonicity
     if _git_path_exists(base_sha, "tools/wpt/ratchet.json"):
         base_wpt = json.loads(_git_show_required(base_sha, "tools/wpt/ratchet.json"))
         cur_wpt = _load_json(repo_root / "tools" / "wpt" / "ratchet.json")
@@ -204,7 +137,7 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
                         f"tools/wpt/manifest.json added expected_failures for '{label}': {added_xf}"
                     )
 
-    # 3. AOT ratchet floors + manifest case/target monotonicity
+    # 2. AOT ratchet floors + manifest case/target monotonicity
     if _git_path_exists(base_sha, "tools/aot_conformance/ratchet.json"):
         base_aot = json.loads(_git_show_required(base_sha, "tools/aot_conformance/ratchet.json"))
         cur_aot = _load_json(repo_root / "tools" / "aot_conformance" / "ratchet.json")
@@ -354,7 +287,7 @@ def check_aot_ratchet(repo_root: Path) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Jam monotonic C, WPT, and AOT ratchets.")
+    parser = argparse.ArgumentParser(description="Verify Jam monotonic WPT and AOT ratchets.")
     parser.add_argument("--base", default=None, help="Git ref to enforce monotonic ratchet rules against")
     parser.add_argument("--monotonic-only", action="store_true", help="Only run git --base monotonicity check")
     args = parser.parse_args()

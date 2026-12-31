@@ -90,8 +90,8 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 
 ## Jam Guardrails
 
-- **3-tier boundary (`AGENTS.md`, `P1`):** Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts`), minimal C (`packages/runtime/c/`). Zero JS-API logic or untrusted byte parsing in C; justify any C edit per `AGENTS.md §4`.
-- **Monotonic ratchets (`P12`):** Never raise `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC`, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add `xfail`/`skip` for regressions, and never suppress warnings.
+- **3-tier layer separation & C-growth vigilance (`AGENTS.md`, `P1`):** Assign work to Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts`), or C (`packages/runtime/c/`). There is no hard C line-count limit — agents are free to write C when genuinely necessary (OS/syscall/sandbox glue, C-library/engine adapters, AOT ABI shims, or flat op-bridge entries) — but exercise caution, keep C as small as practical, keep JS-API logic and untrusted byte parsing out of C, and note briefly why C is the right layer. Treat substantial C growth as an **early warning** (like binary-size growth) to double-check Blood/TS separation so C does not balloon.
+- **Monotonic ratchets (`P12`):** Never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add `xfail`/`skip` for regressions, and never suppress warnings.
 - **Binary-size vigilance:** Check `make package && make check-size` early on heavy compiler/web/runtime stages (remember linking a library only shows true size impact once reachable from `packages/cli/src/main.blood`); treat `>= 95%` of `scripts/binary_size_budgets.json` (especially `linux-x64` / `linux-arm64`) or `> +150 KB` wave growth as an early warning. Delete superseded code in the same wave.
 - **Deterministic tests, `blood test -k` & Linux-vs-macOS parity (`P8`, `P12`):** No sleeps or tight wall-clock latency assertions in unit/e2e tests; update `pkg/verify` specs for stateful lifecycle changes. Note `blood test -k <substr>` filters **test titles** (not filenames) — name tests with the module prefix and confirm `executed > 0`. Guard against Linux-only CI asymmetries: free every `HostServer`/`HostEgressMgr`/`SSL_CTX` test helper on all paths (LeakSanitizer), never call `worker_rt_open`/seccomp-installing entrypoints in-process (use `zygote_start()`/`spawn_verified_worker()`), and isolate or drain loopback listeners between mixed aborted-HTTP and HTTPS subtests.
 - **Pre-push gate:** Run scoped checks covering the changed files per `AGENTS.md §2` after the final rebase; CI runs the full cross-platform matrix, sanitizers, E2E apps, and packaging in parallel on `origin/main`.
@@ -129,7 +129,7 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
   - **Depends on:** `1.1`, `1.2`
   - **Touch scope:** `<path/to/file>`
   - **Deliverables:**
-    - <Concrete deliverable; include AGENTS.md §4 justification if touching packages/runtime/c/.>
+    - <Concrete deliverable; if adding substantial C under packages/runtime/c/, briefly note why C is the right layer and double-check Blood/TS separation.>
   - **Verify:** `<fast scoped command(s)>`
 
 ---

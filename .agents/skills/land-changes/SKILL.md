@@ -33,13 +33,13 @@ Run `git fetch origin --prune` when monotonic ratchet checks apply, and run `mak
 - **Docs, skills, markdown, or `.changes/` only** (matching `ci.yml`'s `is_docs_only` allowlist and `README.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.md` remain present): run `make changes-validate` (if `.changes/` changed) and verify relative links and references. Do **not** run any builds, `blood`, `make test`, `make check-c`, or `make verify-full`.
 - **Scripts, harnesses, or CI/config only** (`scripts/`, `.github/`, `tests/harness/`, `bench/`): syntax-check/run the modified script(s) directly (e.g., `python3 -m py_compile <file>` plus the affected check such as `make check-c`, `make changes-validate`, or `python3 scripts/check_ratchets.py --monotonic-only --base origin/main`).
 - **Code changes — scoped minimum checks by touched area:**
-  - Always when relevant (<1s): `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (if `scripts/check_c.py` or `tools/{wpt,aot_conformance}/{ratchet,manifest}.json` changed) and `make changes-validate` (if `.changes/` or version files changed).
+  - Always when relevant (<1s): `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` (if `tools/{wpt,aot_conformance}/{ratchet,manifest}.json` changed) and `make changes-validate` (if `.changes/` or version files changed).
   - `packages/ts/`: `make test-pkg PKG="jam_ts"` (+ `make ts-upstream` if parser/binder/emitter parity changed)
   - `packages/web/src/`: `make test-pkg PKG="jam_web"` (+ `make wpt WPT_ARGS="--filter <area>"` if Web API behavior changed; + `make aot-conformance` if `web_aot_ops.blood` changed)
   - `packages/web/builtins/`: `make gen-builtins && make check-builtins` + `make wpt WPT_ARGS="--filter <area>"` (or full `make wpt` for shared bootstrap/primordials)
   - `packages/compiler/`: `make test-pkg PKG="jam_compiler"` + `make aot-conformance` (may filter with `AOT_CONFORMANCE_ARGS` while iterating; run full `make aot-conformance` before pushing lowering/codegen/ABI changes)
   - `packages/runtime/src/`: `make test-pkg PKG="jam_runtime"` (+ `make test-apps` if bundler/CLI/HTTP E2E behavior changed)
-  - `packages/runtime/c/`: `make check-c` + `make test-pkg PKG="jam_runtime"` + `make test-pkg-san PKG="jam_runtime"` (targeted ASan/UBSan on C/FFI edits)
+  - `packages/runtime/c/`: `make check-c` + `make test-pkg PKG="jam_runtime"` + `make test-pkg-san PKG="jam_runtime"` (targeted ASan/UBSan on C/FFI edits; no hard C LOC cap, but exercise caution so C does not balloon into Blood/TS territory)
   - `packages/cli/`: `make test-pkg PKG="jam"` + `make build` (+ `make test-apps` if CLI commands/flags/bundling changed)
   - `tools/wpt/`: `make test-pkg PKG="jam_wpt"` (or filtered `make wpt`) + `make check-ratchets` if `ratchet.json` changed
   - `tools/aot_conformance/`: `make test-pkg PKG="jam_aot_conformance"` + `make aot-conformance` (+ `make check-ratchets` if `ratchet.json` changed)
@@ -63,7 +63,7 @@ Give each auditor an explicit **adversarial mandate**: actively try to break the
 ### Angle A — Systems, Memory Safety & C/FFI Boundary Auditor
 - QuickJS `JSValue` refcount leaks, missing `JS_FreeValue` on error/exception paths, dangling pointers, detached `ArrayBuffer`/`TypedArray` bugs, unchecked `JS_IsException`.
 - Integer overflows, signed/unsigned truncation, buffer over-reads/over-writes, empty-slice NULL pointer UB, missing bounds checks.
-- ABI layout mismatches against `_Static_assert` locks and unnecessary logic creeping into C instead of Blood or precompiled TS.
+- ABI layout mismatches against `_Static_assert` locks and unnecessary logic ballooning in C instead of Blood or precompiled TS (C is allowed when genuinely needed, but additions should stay small and focused).
 
 ### Angle B — Correctness, Edge Cases & Primordial/Isolation Auditor
 - Edge-case bugs in Blood codecs/AOT helpers (`NaN`, `-0`, `Infinity`, `INT64_MIN`, huge sizes, lone surrogates, invalid UTF-8/Base64/URLs, malformed input panics).
@@ -71,7 +71,7 @@ Give each auditor an explicit **adversarial mandate**: actively try to break the
 - Exact spec parity against MDN/WPT/QuickJS oracle behavior.
 
 ### Angle C — Ratchet Integrity, CI & Repo Hygiene Auditor
-- Attempts to bypass or weaken ratchets, `scripts/check_c.py` caps, `scripts/check_ratchets.py --monotonic-only --base`, shallow-checkout `git show` blind spots, or CI job gating.
+- Attempts to bypass or weaken ratchets, `scripts/check_c.py` safety/boundary checks, `scripts/check_ratchets.py --monotonic-only --base`, shallow-checkout `git show` blind spots, or CI job gating.
 - Silent test weakening (new `xfail`/`skip` entries, dropped subtests, downgraded AOT tiers, removed assertions, deleted regression tests).
 - Stale references to renamed/removed files, unintended deletions, scope creep, and `.changes/` or docs drift.
 

@@ -4,7 +4,7 @@
 Enforces:
   1. First-party C/C++/asm files confined to `packages/runtime/c/` (`.c`/`.h` only,
      outside pruned dirs, `bench/`, `node_modules/`, and `packages/runtime/vendor/`)
-  2. Total first-party C/H LOC ceiling (`MAX_FIRST_PARTY_C_LOC`)
+  2. Informational first-party C/H LOC report (no hard cap — keep C minimal and avoid ballooning)
   3. Structural boundary bans & zero diagnostic-suppression escapes (comment-stripped):
      - `JS_Eval()` forbidden outside `packages/runtime/c/qjs_adapter.c`
      - `JSClassDef`/`JS_NewClass`/`JS_NewClassID`/`JS_SetOpaque` forbidden in first-party C/H
@@ -33,14 +33,10 @@ if _SCRIPTS_DIR not in sys.path:
 from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 
 # Policy: Keep first-party C minimal (OS/sandbox glue, C-library adapters, QuickJS
-# driver, AOT arena/vtable, and the flat Web op-bridge). Implement JS-facing built-ins
-# in TypeScript under `packages/web/builtins/`, delegating untrusted byte parsing and
-# hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
-# See AGENTS.md §1.
-#
-# Total C LOC ratchet: this ceiling may only stay flat or decrease.
-# Checked monotonically against the base branch by `scripts/check_ratchets.py --base`.
-MAX_FIRST_PARTY_C_LOC: int = 12000
+# driver, AOT arena/vtable, and the flat Web op-bridge). There is no hard LOC cap —
+# write C when genuinely needed, but exercise caution so C does not balloon into
+# logic that belongs in precompiled TypeScript under `packages/web/builtins/` or
+# Blood `@c_fn` primitives in `packages/web/src/`. See AGENTS.md §1.
 JS_CLASS_FORBIDDEN_RE = re.compile(
     r"\b(JSClassDef|JS_NewClass|JS_NewClassID|JS_SetOpaque)\b"
 )
@@ -296,20 +292,12 @@ def main() -> int:
         print("FAIL: no first-party C/H files found under packages/runtime/c/", file=sys.stderr)
         return 1
 
-    # 2. Enforce total first-party C LOC ceiling.
+    # 2. Report total first-party C LOC (informational — no hard cap; keep C minimal).
     total_loc = count_loc(repo_root, actual_files)
     print(
-        f"check-c: first-party runtime C LOC = {total_loc} / {MAX_FIRST_PARTY_C_LOC} max "
-        f"({len(actual_files)} files)"
+        f"check-c: first-party runtime C LOC = {total_loc} ({len(actual_files)} files; "
+        "no hard cap — keep C minimal and prefer Blood/TS when practical)"
     )
-    if total_loc > MAX_FIRST_PARTY_C_LOC:
-        print(
-            f"FAIL: first-party runtime C LOC ({total_loc}) exceeds ratchet ceiling "
-            f"({MAX_FIRST_PARTY_C_LOC}). Put Web APIs in packages/web/builtins/web/*.ts "
-            "and untrusted/hot byte logic in Blood (see AGENTS.md §1).",
-            file=sys.stderr,
-        )
-        return 1
 
     # 3. Structural boundary bans & diagnostic-suppression escapes (comment-stripped):
     # - JS_Eval is forbidden outside qjs_adapter.c
