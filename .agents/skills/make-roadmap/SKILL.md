@@ -38,7 +38,8 @@ Restate the user's goal and inspect live repository state before drafting tasks:
    - `Makefile` targets for exact `Verify:` commands
 4. Consult [design-principles](../design-principles/SKILL.md) (`P1`–`P12` and the strict tie-breaker hierarchy: Security & Memory Safety > Density & Cold Start > Compatibility & DX > Peak Throughput) and [project-goals](../project-goals/SKILL.md) (North-Star targets, hard regression floors, subsystem measurement commands).
 5. For non-trivial architectural tradeoffs, new C shims/dependencies, or performance hypotheses, apply [empirical-research](../empirical-research/SKILL.md) first (read live code and run cheap read-only probes rather than guessing).
-6. Check `git status --short` and `ls` at the repository root to note any existing untracked roadmaps or active sibling worktrees (`git worktree list`).
+6. For vertical slices spanning IPC, host proxy, and JS/TS layers, verify end-to-end **wire contracts & harness entrypoints** up front (for example, how `tools/wpt` or test harnesses attach stream IDs, whether IPC response frames carry every field conformance suites assert such as final redirect URLs, and ensuring producer stages include a minimal multi-record round-trip test).
+7. Check `git status --short` and `ls` at the repository root to note any existing untracked roadmaps or active sibling worktrees (`git worktree list`).
 
 Ask targeted clarifying questions **only** if genuine scope or product ambiguity blocks decomposition (for example, whether a breaking ABI bump or funded Hetzner `benchbox` run is in scope). Otherwise proceed directly and record minor assumptions under **Findings, Decisions & Follow-Ups**.
 
@@ -65,7 +66,7 @@ Every task item must include all five fields:
 - **`Depends on:`** exact task IDs or `None`
 - **`Touch scope:`** real repo paths verified to exist, marking brand-new files `*(new)*`, with explicit coordination notes for any shared file
 - **`Deliverables:`** concrete symbols, data structures, invariants, `pkg/verify` specs, edge cases, and tests (avoid vague bullets like "improve X")
-- **`Verify:`** fast, scoped inner-loop commands matching `Makefile` / [project-goals](../project-goals/SKILL.md)
+- **`Verify:`** fast, scoped inner-loop commands matching `Makefile` / [project-goals](../project-goals/SKILL.md) *(note: `blood test -k <substr>` filters **test titles**, not filenames — name tests with the module prefix and verify `executed > 0` to prevent silent false-green checks)*
 
 ### Mandatory Jam Decomposition Rules
 
@@ -73,7 +74,7 @@ Every task item must include all five fields:
 2. **Consolidate breaking ABI/wire bumps:** Batch breaking `JAM_AOT_ABI_VERSION`, `JAM1`, or IPC framing changes into **one** sequential gate rather than bumping repeatedly across parallel branches.
 3. **Shared-file conflict map & wave-batch landing:** Call out hotspot files (e.g., `emit.blood`, `aot_abi.{h,c}`, `web_ops.c`, `qjs_adapter.c`, `manifest.json`, `ratchet.json`) in the **Shared-File Conflict Map** table. Per [parallel-swarm](../parallel-swarm/SKILL.md), integrate 2–4 cohesive same-wave tasks onto one wave integration branch for a single scoped wave verification (`make test-pkg PKG="<changed pkgs>"`, area conformance checks, monotonic ratchet check, plus `make test-pkg-san` / `make package && make check-size` only when touching C/FFI or heavy codegen) and a single combined 2-auditor adversarial review; serialize ratchet floor bumps on the wave integration branch.
 4. **Cross-stage pipelining:** Explicitly note greenfield next-stage tasks (brand-new modules with zero file overlap) that can launch while the current wave runs wave verification / adversarial audit.
-5. **Binary-size & codegen hygiene:** Add early `make package && make check-size` checks on heavy compiler, web, or runtime stages. Require in-place cutovers (delete superseded code in the same wave rather than leaving duplicate implementations side by side).
+5. **Binary-size & codegen hygiene:** Add early `make package && make check-size` checks on heavy compiler, web, or runtime stages, keeping **deferred reachability** in mind: linking a new library or module only reflects its true binary-size impact on the first stage that makes it reachable from `packages/cli/src/main.blood` (pre-authorize any expected `scripts/binary_size_budgets.json` update at the dependency approval gate, apply it once at the reachability stage, and refine after Linux CI numbers arrive). Require in-place cutovers (delete superseded code in the same wave rather than leaving duplicate implementations side by side).
 6. **Human-approval boundaries:** Flag any task that triggers [land-changes](../land-changes/SKILL.md) Step 4 or [run-benchmark](../run-benchmark/SKILL.md) paid infrastructure rules, marking that the orchestrator must stop and request user approval before pushing or provisioning:
    - Modifying `scripts/check_*.py`, `.github/`, or `AGENTS.md`
    - Modifying sandbox or seccomp code (`sandbox_*.c`, `seccomp_bpf.c`)
@@ -81,12 +82,15 @@ Every task item must include all five fields:
    - Loosening any ratchet ceiling/floor for a reset or intentional trade-off
    - Introducing a new workflow skill or repository-wide convention (unless the user explicitly instructed to push/merge it)
    - Provisioning a funded Hetzner Cloud `benchbox` server (never expose `HCLOUD_TOKEN`)
-7. **Deterministic tests & formal verification:** Require `pkg/verify` specs for stateful lifecycle changes (`P8`) and deterministic tests (no sleeps or tight wall-clock latency assertions in unit/e2e tests).
+7. **Deterministic tests, formal verification & Linux-vs-macOS CI parity:** Require `pkg/verify` specs for stateful lifecycle changes (`P8`) and deterministic tests (no sleeps or tight wall-clock latency assertions in unit/e2e tests). For runtime tests, host FDs, or C handles, guard against Linux-only CI asymmetries that local macOS runs miss:
+   - **LeakSanitizer (Linux ASan):** Every test helper constructing `HostServer`, `HostEgressMgr`, `SSL_CTX`, or similar C/FD handles must pair with explicit shutdown/free on *all* paths (including initial dummy structs created before a `reset` helper).
+   - **Linux `seccomp-bpf`:** Never call `worker_rt_open` or other seccomp-installing entrypoints in-process inside tests — spawn isolated workers via `zygote_start()` / `spawn_verified_worker()`.
+   - **Loopback `epoll` accept queues:** Never reuse one listening socket across mixed aborted-HTTP and HTTPS subtests without draining pending connections or isolating onto dedicated listeners.
 8. **Mandatory final stage:** Every roadmap ends with a sequential final stage covering:
    - Locking monotonic ratchets (if applicable)
    - Running [update-docs](../update-docs/SKILL.md) and [make-changes](../make-changes/SKILL.md) for user-facing changes
-   - Passing scoped wave verification after the final rebase and confirming `origin/main` CI is green
-   - Deleting the ephemeral `<TOPIC>_ROADMAP.md` file once every checkbox is `[x]`
+   - Passing scoped wave verification after the final rebase and confirming every job/test touched by the roadmap passes on `origin/main` CI
+   - Deleting the ephemeral `<TOPIC>_ROADMAP.md` file once every checkbox is `[x]` and `origin/main` CI is green (if `CI Gate` is red solely due to a verified pre-existing/unrelated failure on `main`, report the exact failing job(s) and ask the user before deleting `<TOPIC>_ROADMAP.md`)
 
 ---
 

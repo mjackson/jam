@@ -70,7 +70,7 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 - **Cross-stage pipelining:** Start greenfield next-stage tasks (disjoint new files) while the current wave runs wave verification / adversarial audit.
 - **Context hygiene:** Run `/compact` at stage boundaries after updating this board.
 - **Terse worker replies (`<= 15` lines):** Return only `status`, `commit SHA`, `diff stat`, `checks & bin/jam size`, and `blockers`.
-- Because `<TOPIC>_ROADMAP.md` is untracked, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name.
+- Because `<TOPIC>_ROADMAP.md` is untracked, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name. Never run `git checkout --` or `git reset` in a shared primary checkout with concurrent sessions, and never touch unrelated untracked roadmaps or dirty files.
 
 ---
 
@@ -90,8 +90,8 @@ Keep edits strictly inside each task's `Touch scope:`. If a change is needed in 
 
 - **3-tier boundary (`AGENTS.md`, `P1`):** Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts`), minimal C (`packages/runtime/c/`). Zero JS-API logic or untrusted byte parsing in C; justify any C edit per `AGENTS.md §4`.
 - **Monotonic ratchets (`P12`):** Never raise `scripts/check_c.py` LOC ceilings, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add `xfail`/`skip` for regressions, and never suppress warnings.
-- **Binary-size vigilance:** Check `make package && make check-size` early on heavy compiler/web/runtime stages; treat `>= 95%` of `scripts/binary_size_budgets.json` (especially `linux-x64`) or `> +150 KB` wave growth as an early warning. Delete superseded code in the same wave.
-- **Deterministic tests & formal verification (`P8`, `P12`):** No sleeps or tight wall-clock latency assertions in unit/e2e tests; update `pkg/verify` specs for stateful lifecycle changes.
+- **Binary-size vigilance:** Check `make package && make check-size` early on heavy compiler/web/runtime stages (remember linking a library only shows true size impact once reachable from `packages/cli/src/main.blood`); treat `>= 95%` of `scripts/binary_size_budgets.json` (especially `linux-x64` / `linux-arm64`) or `> +150 KB` wave growth as an early warning. Delete superseded code in the same wave.
+- **Deterministic tests, `blood test -k` & Linux-vs-macOS parity (`P8`, `P12`):** No sleeps or tight wall-clock latency assertions in unit/e2e tests; update `pkg/verify` specs for stateful lifecycle changes. Note `blood test -k <substr>` filters **test titles** (not filenames) — name tests with the module prefix and confirm `executed > 0`. Guard against Linux-only CI asymmetries: free every `HostServer`/`HostEgressMgr`/`SSL_CTX` test helper on all paths (LeakSanitizer), never call `worker_rt_open`/seccomp-installing entrypoints in-process (use `zygote_start()`/`spawn_verified_worker()`), and isolate or drain loopback listeners between mixed aborted-HTTP and HTTPS subtests.
 - **Pre-push gate:** Run scoped checks covering the changed files per `AGENTS.md §2` after the final rebase; CI runs the full cross-platform matrix, sanitizers, E2E apps, and packaging in parallel on `origin/main`.
 - **Human-approval gates for this roadmap (`.agents/skills/land-changes/SKILL.md` Step 4):**
   - `<List specific tasks touching scripts/check_*.py, .github/, AGENTS.md, sandbox_*.c/seccomp_bpf.c, new C/H files or dependencies, ratchet resets, new workflow skills or repo-wide conventions, or paid bench/box/benchbox runs — or write "None anticipated; pause if scope expands into Step 4 territory.">`
@@ -143,8 +143,8 @@ Keep edits strictly inside each task's `Touch scope:`. If a change is needed in 
   - **Deliverables:**
     - Tighten applicable monotonic ratchets (never loosen).
     - Update affected docs and add `.changes/` entry if user-facing.
-    - Pass scoped verification covering changed files cleanly after final rebase and confirm `origin/main` CI is green.
-    - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every task above is `[x]`.
+    - Pass scoped verification covering changed files cleanly after final rebase and confirm every job/test touched by this roadmap passes on `origin/main` CI.
+    - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every task above is `[x]` and `origin/main` CI is green (if `CI Gate` is red solely due to a verified pre-existing/unrelated failure on `main`, report the exact failing job(s) and ask the user before deleting).
   - **Verify:** `<scoped verification command(s) for final diff>` + confirm `origin/main` CI green
 
 ---
