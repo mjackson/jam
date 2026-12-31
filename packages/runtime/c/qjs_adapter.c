@@ -24,8 +24,16 @@ struct JamQjsRuntime {
 #define JAM_QJS_MAX_REQ_HANDLES     16384u
 #define JAM_QJS_MAX_QUEUED_LOGS     128u
 #define JAM_QJS_LOG_MAX_MSG         4096u
+#define JAM_QJS_MAX_FETCH_CMDS      128u
+#define JAM_QJS_MAX_FETCH_PAYLOAD   (4u * 1024u * 1024u)
 #define JAM_QJS_RES_STREAM_MAX_BUF  1048576u
 #define JAM_QJS_MAX_CODE_LEN        (64u * 1024u * 1024u)
+
+typedef struct JamQjsFetchCmd {
+    uint32_t stream_id, subfetch_id, aux, len;
+    uint16_t kind;
+    uint8_t *data;
+} JamQjsFetchCmd;
 
 typedef struct JamQjsResStream {
     uint8_t active, closed, errored, pulling;
@@ -83,6 +91,12 @@ struct JamQjsContext {
     JamQjsLogEntry *log_entries;
     size_t log_head, log_len, log_cap;
     uint32_t log_dropped;
+    /* Bounded pull-drained outbound fetch command queue & waitUntil tracker. */
+    JamQjsFetchCmd *fetch_cmds;
+    size_t fetch_cmd_head, fetch_cmd_len, fetch_cmd_cap;
+    uint32_t next_subfetch_id;
+    JSValue fetch_deliver_fn;
+    uint32_t wait_until_stream_id, wait_until_pending;
     /* Tamper-proof hidden JS helpers & module entry (never stored on globalThis). */
     JSValue add_fn, entry_obj, dispatch_fn, extract_fn;
     /* Active streaming response source (`__jamStreamPull`). */
@@ -550,6 +564,161 @@ uint64_t jam_qjs_drain_logs(
     return (uint64_t)pos;
 }
 
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void free_fetch_cmd_entry(JamQjsFetchCmd *e) {
+    free(e->data);
+    e->data = NULL;
+    e->len = 0u;
+}
+
+static int is_valid_fetch_cmd_kind(uint16_t kind) {
+    return kind == (uint16_t)JAM_SCHED_EV_FETCH_START
+        || kind == (uint16_t)JAM_SCHED_EV_FETCH_REQ_BODY
+        || kind == (uint16_t)JAM_SCHED_EV_FETCH_WINDOW
+        || kind == (uint16_t)JAM_SCHED_EV_FETCH_ABORT;
+}
+
+uint32_t jam_qjs_push_fetch_cmd(
+    JSContext *js_ctx, uint16_t kind, uint32_t subfetch_id, uint32_t aux,
+    const uint8_t *data, size_t data_len
+) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !qctx->outbox || !is_valid_fetch_cmd_kind(kind)) return 0u;
+    if (data_len > JAM_QJS_MAX_FETCH_PAYLOAD || (!data && data_len > 0u)) return 0u;
+    uint32_t stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
+    if (stream_id == 0u) return 0u;
+    if (qctx->fetch_cmd_len == qctx->fetch_cmd_cap && qctx->fetch_cmd_head > 0u) {
+        size_t live = qctx->fetch_cmd_len - qctx->fetch_cmd_head;
+        if (live > 0u) memmove(qctx->fetch_cmds, qctx->fetch_cmds + qctx->fetch_cmd_head, live * sizeof(JamQjsFetchCmd));
+        qctx->fetch_cmd_head = 0u;
+        qctx->fetch_cmd_len = live;
+    }
+    if (qctx->fetch_cmd_len - qctx->fetch_cmd_head >= JAM_QJS_MAX_FETCH_CMDS) return 0u;
+    uint32_t assigned_id = subfetch_id;
+    if (kind == (uint16_t)JAM_SCHED_EV_FETCH_START && assigned_id == 0u) {
+        assigned_id = ++qctx->next_subfetch_id;
+        if (assigned_id == 0u) assigned_id = ++qctx->next_subfetch_id;
+    } else if (assigned_id == 0u) {
+        return 0u;
+    }
+    if (qctx->fetch_cmd_len == qctx->fetch_cmd_cap) {
+        size_t ncap = qctx->fetch_cmd_cap == 0u ? 16u : qctx->fetch_cmd_cap * 2u;
+        if (ncap > JAM_QJS_MAX_FETCH_CMDS) ncap = JAM_QJS_MAX_FETCH_CMDS;
+        JamQjsFetchCmd *grown = (JamQjsFetchCmd *)realloc(qctx->fetch_cmds, ncap * sizeof(JamQjsFetchCmd));
+        if (!grown) return 0u;
+        qctx->fetch_cmds = grown;
+        qctx->fetch_cmd_cap = ncap;
+    }
+    uint8_t *copy = NULL;
+    if (data_len > 0u) {
+        copy = (uint8_t *)malloc(data_len);
+        if (!copy) return 0u;
+        memcpy(copy, data, data_len);
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = (uint32_t)kind;
+    ev.stream_id = stream_id;
+    ev.op_id = assigned_id;
+    ev.aux = aux;
+    if (jam_sched_outbox_push(qctx->outbox, &ev) != 0) {
+        free(copy);
+        return 0u;
+    }
+    qctx->fetch_cmds[qctx->fetch_cmd_len++] = (JamQjsFetchCmd){
+        .stream_id = stream_id,
+        .subfetch_id = assigned_id,
+        .aux = aux,
+        .len = (uint32_t)data_len,
+        .kind = kind,
+        .data = copy,
+    };
+    return assigned_id;
+}
+
+int32_t jam_qjs_has_pending_fetch_cmds(const JamQjsContext *ctx) {
+    return (ctx && ctx->fetch_cmd_head < ctx->fetch_cmd_len) ? 1 : 0;
+}
+
+uint64_t jam_qjs_drain_fetch_cmds(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap) {
+    if (!ctx || !out_buf || out_cap < 18u || ctx->fetch_cmd_head >= ctx->fetch_cmd_len) return 0u;
+    size_t pos = 0u;
+    while (ctx->fetch_cmd_head < ctx->fetch_cmd_len) {
+        JamQjsFetchCmd *e = &ctx->fetch_cmds[ctx->fetch_cmd_head];
+        size_t rem = out_cap - pos;
+        if (rem < 18u || (size_t)e->len > rem - 18u) break;
+        write_u32_le(out_buf + pos + 0u, e->stream_id);
+        write_u32_le(out_buf + pos + 4u, e->subfetch_id);
+        out_buf[pos + 8u] = (uint8_t)(e->kind & 0xFFu);
+        out_buf[pos + 9u] = (uint8_t)((e->kind >> 8) & 0xFFu);
+        write_u32_le(out_buf + pos + 10u, e->aux);
+        write_u32_le(out_buf + pos + 14u, e->len);
+        if (e->len > 0u && e->data) memcpy(out_buf + pos + 18u, e->data, (size_t)e->len);
+        free_fetch_cmd_entry(e);
+        pos += 18u + (size_t)e->len;
+        ctx->fetch_cmd_head++;
+    }
+    if (ctx->fetch_cmd_head == ctx->fetch_cmd_len) {
+        ctx->fetch_cmd_head = 0u;
+        ctx->fetch_cmd_len = 0u;
+        if (ctx->fetch_cmd_cap > 64u) {
+            free(ctx->fetch_cmds);
+            ctx->fetch_cmds = NULL;
+            ctx->fetch_cmd_cap = 0u;
+        }
+    }
+    return (uint64_t)pos;
+}
+
+int32_t jam_qjs_set_fetch_deliver(JSContext *js_ctx, JSValueConst fn) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !JS_IsUndefined(qctx->fetch_deliver_fn) || !JS_IsFunction(js_ctx, fn)) return -1;
+    qctx->fetch_deliver_fn = JS_DupValue(js_ctx, fn);
+    return 0;
+}
+
+int32_t jam_qjs_push_wait_until(JSContext *js_ctx, int is_reg, uint32_t token) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !qctx->outbox) return -1;
+    uint32_t stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
+    if (stream_id == 0u) return -1;
+    if (is_reg) {
+        if (qctx->wait_until_pending == UINT32_MAX) return -1;
+        if (qctx->wait_until_stream_id != 0u && qctx->wait_until_stream_id != stream_id) return -1;
+    } else {
+        if (qctx->wait_until_pending == 0u || qctx->wait_until_stream_id != stream_id) return -1;
+    }
+    JamSchedEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = is_reg ? JAM_SCHED_EV_WAIT_UNTIL_REG : JAM_SCHED_EV_WAIT_UNTIL_SETTLE;
+    ev.stream_id = stream_id;
+    ev.op_id = token;
+    if (is_reg) {
+        uint64_t now_ns = jam_sched_outbox_next_timer_clock_ns(qctx->outbox);
+        const uint64_t default_ttl_ns = 30000000000ull;
+        ev.wake_at_ns = (default_ttl_ns > UINT64_MAX - 1ull - now_ns) ? (UINT64_MAX - 1ull) : (now_ns + default_ttl_ns);
+    }
+    if (jam_sched_outbox_push(qctx->outbox, &ev) != 0) return -1;
+    if (is_reg) {
+        qctx->wait_until_stream_id = stream_id;
+        qctx->wait_until_pending++;
+    } else {
+        qctx->wait_until_pending--;
+        if (qctx->wait_until_pending == 0u) qctx->wait_until_stream_id = 0u;
+    }
+    return 0;
+}
+
+int32_t jam_qjs_has_wait_until(const JamQjsContext *ctx, uint32_t stream_id) {
+    return (ctx && stream_id != 0u && ctx->wait_until_stream_id == stream_id && ctx->wait_until_pending > 0u) ? 1 : 0;
+}
+
 static JSValue qjs_fetch_settle_cb(
     JSContext *js_ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data
 ) {
@@ -586,6 +755,7 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     wrap->entry_obj = JS_UNDEFINED;
     wrap->dispatch_fn = JS_UNDEFINED;
     wrap->extract_fn = JS_UNDEFINED;
+    wrap->fetch_deliver_fn = JS_UNDEFINED;
     wrap->res_stream.pull_fn = JS_UNDEFINED;
     wrap->res_stream.body_obj = JS_UNDEFINED;
     wrap->res_stream.enqueue_fn = JS_UNDEFINED;
@@ -613,7 +783,8 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
         JS_FreeValue(ctx->ctx, ctx->entry_obj);
         JS_FreeValue(ctx->ctx, ctx->dispatch_fn);
         JS_FreeValue(ctx->ctx, ctx->extract_fn);
-        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = JS_UNDEFINED;
+        JS_FreeValue(ctx->ctx, ctx->fetch_deliver_fn);
+        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = JS_UNDEFINED;
         for (size_t i = 0; i < ctx->timer_payload_len; i++) free_timer_slot(ctx, &ctx->timer_payloads[i]);
         if (ctx->pending_fetch.in_use) {
             if (ctx->pending_fetch.settled) JS_FreeValue(ctx->ctx, ctx->pending_fetch.result);
@@ -629,6 +800,11 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     ctx->log_entries = NULL;
     ctx->log_head = ctx->log_len = ctx->log_cap = 0;
     ctx->log_dropped = 0;
+    for (size_t i = ctx->fetch_cmd_head; i < ctx->fetch_cmd_len; i++) free_fetch_cmd_entry(&ctx->fetch_cmds[i]);
+    free(ctx->fetch_cmds);
+    ctx->fetch_cmds = NULL;
+    ctx->fetch_cmd_head = ctx->fetch_cmd_len = ctx->fetch_cmd_cap = 0;
+    ctx->wait_until_stream_id = ctx->wait_until_pending = 0u;
     jam_sched_outbox_free(ctx->owned_outbox);
     ctx->owned_outbox = ctx->outbox = NULL;
     jam_qjs_release_request_handles(ctx);
@@ -1819,6 +1995,43 @@ int32_t jam_qjs_finalize_fetch(JamQjsContext *ctx, uint32_t fetch_slot, uint32_t
     return 1;
 }
 
+int32_t jam_qjs_deliver_fetch_event(
+    JamQjsContext *ctx, JamRequestCtx *req,
+    uint32_t kind, uint32_t subfetch_id, uint32_t flags, uint32_t code,
+    const uint8_t *data, size_t len
+) {
+    if (!ctx || !ctx->ctx || !JS_IsFunction(ctx->ctx, ctx->fetch_deliver_fn)) return 0;
+    if (len > JAM_QJS_MAX_FETCH_PAYLOAD || (!data && len > 0u)) return -1;
+    JS_UpdateStackTop(ctx->rt);
+    JSContext *js_ctx = ctx->ctx;
+    ctx->active_req = req;
+    JSValue args[5];
+    args[0] = JS_NewUint32(js_ctx, kind);
+    args[1] = JS_NewUint32(js_ctx, subfetch_id);
+    args[2] = JS_NewUint32(js_ctx, flags);
+    args[3] = JS_NewUint32(js_ctx, code);
+    args[4] = (len > 0u) ? JS_NewUint8ArrayCopy(js_ctx, data, len) : JS_NULL;
+    if (JS_IsException(args[4])) {
+        for (int i = 0; i < 4; i++) JS_FreeValue(js_ctx, args[i]);
+        if (req) capture_qjs_exception(req, js_ctx);
+        else clear_exc(js_ctx);
+        ctx->active_req = NULL;
+        return -2;
+    }
+    JSValue rv = JS_Call(js_ctx, ctx->fetch_deliver_fn, JS_UNDEFINED, 5, args);
+    for (int i = 0; i < 5; i++) JS_FreeValue(js_ctx, args[i]);
+    if (JS_IsException(rv)) {
+        if (req) report_qjs_error_value(req, js_ctx, JS_GetException(js_ctx), "Error", 1);
+        else clear_exc(js_ctx);
+        ctx->active_req = NULL;
+        return -3;
+    }
+    JS_FreeValue(js_ctx, rv);
+    int jrc = drain_qjs_jobs(ctx, req);
+    ctx->active_req = NULL;
+    return (jrc != 0) ? -4 : 1;
+}
+
 void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
     if (!ctx || !ctx->ctx) return;
     for (size_t i = 0; i < ctx->timer_payload_len; i++) {
@@ -1828,6 +2041,27 @@ void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
         else free_timer_slot(ctx, t);
     }
     maybe_shrink_timer_payloads(ctx);
+    if (ctx->fetch_cmd_head < ctx->fetch_cmd_len) {
+        size_t w = 0u;
+        for (size_t r = ctx->fetch_cmd_head; r < ctx->fetch_cmd_len; r++) {
+            if (ctx->fetch_cmds[r].stream_id == stream_id) {
+                free_fetch_cmd_entry(&ctx->fetch_cmds[r]);
+            } else {
+                ctx->fetch_cmds[w++] = ctx->fetch_cmds[r];
+            }
+        }
+        ctx->fetch_cmd_head = 0u;
+        ctx->fetch_cmd_len = w;
+        if (w == 0u && ctx->fetch_cmd_cap > 64u) {
+            free(ctx->fetch_cmds);
+            ctx->fetch_cmds = NULL;
+            ctx->fetch_cmd_cap = 0u;
+        }
+    }
+    if (ctx->wait_until_stream_id == stream_id) {
+        ctx->wait_until_stream_id = 0u;
+        ctx->wait_until_pending = 0u;
+    }
     if (ctx->pending_fetch.in_use && ctx->pending_fetch.stream_id == stream_id) {
         ctx->settled_fetch_ready = 0u;
         ctx->settled_fetch_gen = 0u;

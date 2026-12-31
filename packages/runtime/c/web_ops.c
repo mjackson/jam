@@ -1,4 +1,5 @@
 #include "web_ops.h"
+#include "aot_abi.h"
 #include "os_shim.h"
 
 #include <math.h>
@@ -754,8 +755,85 @@ static JSValue op_set_inbound_dispatch(JSContext *ctx, JSValueConst this_val, in
     return JS_UNDEFINED;
 }
 
+static JSValue op_set_fetch_deliver(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, jam_qjs_set_fetch_deliver(ctx, argv[0]) == 0 ? 1 : 0);
+}
+
+/* payload follows OP_FETCH_START wire format from host_ipc.blood (bytes [0..4] patched with assigned subfetch_id). */
+static JSValue op_fetch_start(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NewUint32(ctx, 0u);
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    if (JS_IsException(ops_extract_bytes(ctx, argv[0], 0, &ptr, &len, &keep))) return JS_EXCEPTION;
+    uint32_t timeout_ms = 0u;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) && JS_ToUint32(ctx, &timeout_ms, argv[1]) < 0) {
+        JS_FreeValue(ctx, keep);
+        return JS_EXCEPTION;
+    }
+    uint32_t id = jam_qjs_push_fetch_cmd(ctx, (uint16_t)JAM_SCHED_EV_FETCH_START, 0u, timeout_ms, ops_safe_cp(ptr, len), len);
+    JS_FreeValue(ctx, keep);
+    return JS_NewUint32(ctx, id);
+}
+
+static JSValue op_fetch_req_body(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_NewInt32(ctx, 0);
+    uint32_t sf_id = 0u, flags = 0u;
+    if (JS_ToUint32(ctx, &sf_id, argv[0]) < 0 || JS_ToUint32(ctx, &flags, argv[1]) < 0) return JS_EXCEPTION;
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    if (argc >= 3 && !JS_IsNull(argv[2]) && !JS_IsUndefined(argv[2])) {
+        if (JS_IsException(ops_extract_bytes(ctx, argv[2], 0, &ptr, &len, &keep))) return JS_EXCEPTION;
+    }
+    uint32_t ok = jam_qjs_push_fetch_cmd(ctx, (uint16_t)JAM_SCHED_EV_FETCH_REQ_BODY, sf_id, flags, ptr, len);
+    JS_FreeValue(ctx, keep);
+    return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
+}
+
+static JSValue op_fetch_pull_credit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_NewInt32(ctx, 0);
+    uint32_t sf_id = 0u, delta = 0u;
+    if (JS_ToUint32(ctx, &sf_id, argv[0]) < 0 || JS_ToUint32(ctx, &delta, argv[1]) < 0) return JS_EXCEPTION;
+    if (sf_id == 0u || delta == 0u) return JS_NewInt32(ctx, 0);
+    uint32_t ok = jam_qjs_push_fetch_cmd(ctx, (uint16_t)JAM_SCHED_EV_FETCH_WINDOW, sf_id, delta, NULL, 0u);
+    return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
+}
+
+static JSValue op_fetch_abort(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NewInt32(ctx, 0);
+    uint32_t sf_id = 0u, reason = 0u;
+    if (JS_ToUint32(ctx, &sf_id, argv[0]) < 0) return JS_EXCEPTION;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) && JS_ToUint32(ctx, &reason, argv[1]) < 0) return JS_EXCEPTION;
+    if (sf_id == 0u) return JS_NewInt32(ctx, 0);
+    uint32_t ok = jam_qjs_push_fetch_cmd(ctx, (uint16_t)JAM_SCHED_EV_FETCH_ABORT, sf_id, reason, NULL, 0u);
+    return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
+}
+
+static JSValue op_wait_until_track(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_NewInt32(ctx, 0);
+    int is_reg = JS_ToBool(ctx, argv[0]);
+    if (is_reg < 0) return JS_EXCEPTION;
+    uint32_t token = 0u;
+    if (JS_ToUint32(ctx, &token, argv[1]) < 0) return JS_EXCEPTION;
+    return JS_NewInt32(ctx, jam_qjs_push_wait_until(ctx, is_reg > 0, token) == 0 ? 1 : 0);
+}
+
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("setInboundDispatch", 2, op_set_inbound_dispatch),
+    JS_CFUNC_DEF("setFetchDeliver", 1, op_set_fetch_deliver),
+    JS_CFUNC_DEF("fetchStart", 2, op_fetch_start),
+    JS_CFUNC_DEF("fetchReqBody", 3, op_fetch_req_body),
+    JS_CFUNC_DEF("fetchPullCredit", 2, op_fetch_pull_credit),
+    JS_CFUNC_DEF("fetchAbort", 2, op_fetch_abort),
+    JS_CFUNC_DEF("waitUntilTrack", 2, op_wait_until_track),
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
     JS_CFUNC_DEF("clockEpoch", 0, op_clock_epoch),

@@ -104,6 +104,14 @@ uint64_t jam_worker_drain_logs(
     uint8_t *out_buf, size_t out_cap,
     uint32_t *out_dropped, size_t out_dropped_cap
 );
+uint64_t jam_worker_drain_fetch_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap);
+int32_t jam_worker_deliver_fetch_event(
+    JamWorkerRt *rt,
+    uint32_t kind, uint32_t subfetch_id, uint32_t flags, uint32_t code,
+    const uint8_t *data, size_t len,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
 uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap);
 int32_t jam_worker_qjs_invoke_timer(
     JamWorkerRt *rt,

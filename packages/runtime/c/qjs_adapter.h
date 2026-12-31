@@ -54,10 +54,22 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx);
 #define JAM_STREAM_FLAG_PULL_PENDING  4u
 #define JAM_STREAM_FLAG_MORE_BUFFERED 8u
 #define JAM_STREAM_FLAG_POISONED      16u
+#define JAM_QJS_FETCH_EV_RES_HEAD 1u
+#define JAM_QJS_FETCH_EV_RES_BODY 2u
+#define JAM_QJS_FETCH_EV_WINDOW   3u
+#define JAM_QJS_FETCH_EV_ABORT    4u
 void jam_qjs_set_sched_outbox(JamQjsContext *ctx, JamSchedOutbox *outbox);
 uint64_t jam_qjs_drain_sched_events(JamQjsContext *ctx, JamSchedEvent *out, size_t out_cap);
 uint64_t jam_qjs_drain_logs(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap, uint32_t *out_dropped, size_t out_dropped_cap);
 int32_t jam_qjs_has_pending_logs(const JamQjsContext *ctx);
+uint64_t jam_qjs_drain_fetch_cmds(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap);
+int32_t jam_qjs_has_pending_fetch_cmds(const JamQjsContext *ctx);
+int32_t jam_qjs_has_wait_until(const JamQjsContext *ctx, uint32_t stream_id);
+int32_t jam_qjs_deliver_fetch_event(
+    JamQjsContext *ctx, JamRequestCtx *req,
+    uint32_t kind, uint32_t subfetch_id, uint32_t flags, uint32_t code,
+    const uint8_t *data, size_t len
+);
 uint64_t jam_qjs_take_settled_fetches(JamQjsContext *ctx, uint32_t *out_gens, size_t out_gens_cap);
 int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCtx *owner_req);
 int32_t jam_qjs_has_pending_jobs(const JamQjsContext *ctx);

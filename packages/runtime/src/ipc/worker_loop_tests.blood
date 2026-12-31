@@ -304,6 +304,7 @@ impl verify.Model<WorkerStreamSm, StreamModelAction> for WorkerStreamModel {
                 out.push(.HostWindowZero)
                 out.push(.HostReset)
             },
+            .DrainingWaitUntil => {},
         }
     }
 
@@ -1569,5 +1570,333 @@ test "streaming response IPC frames verify RES_FLAG_STREAMING, this binding, OP_
         worker_close(mut worker)
         zygote_stop(mut zygote)
         worker_unlink(out_bytes)
+    }
+}
+
+priv fn make_mock_wl(ipc_fd: i32) -> WorkerLoopState {
+    WorkerLoopState {
+        ipc_fd,
+        rt: std.ffi.MutPtr.null(),
+        has_qjs: false,
+        default_cpu_timeout_ms: 500,
+        default_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
+        max_response_bytes: IPC_MAX_BODY_BYTES,
+        poisoned_microtasks: false,
+        ipc_tx_overflow: false,
+        is_first_req: false,
+        limits_acked: true,
+        sched: ws_new(WS_DEFAULT_MAX_HANDLES),
+        streams: jam_web.bs_store_new(4),
+        console_rl: jam_web.web_console_rl_new(),
+        log_scratch: Vec.new(),
+        fetch_scratch: Vec.new(),
+        slot: worker_slot_new(),
+        rx: iq_with_capacity(512),
+        tx: iq_with_capacity(512),
+    }
+}
+
+priv fn mock_host_handle(host_fd: i32) -> WorkerHandle {
+    WorkerHandle {
+        ipc_fd: host_fd,
+        pid: 0,
+        initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES,
+    }
+}
+
+priv fn encode_test_fetch_start_payload(method: [u8], url: [u8], no_body: bool) -> Vec<u8> {
+    let flags: u16 = if no_body { FETCH_START_FLAG_NO_BODY } else { 0u16 }
+    let hdrs: Vec<IpcFetchHeader> = [IpcFetchHeader { name: [120u8, 45u8, 116u8], value: [49u8] }]
+    match ipc_encode_fetch_start(IpcFetchStart {
+        subfetch_id: 1u32,
+        flags,
+        redirect_mode: FETCH_REDIRECT_FOLLOW,
+        method: method.to_vec(),
+        url: url.to_vec(),
+        headers: move hdrs,
+        timeout_ms: 0u32,
+    }) {
+        .Ok(b) => {
+            // Zero out bytes [0..4] to match web_ops.fetchStart (Blood patches subfetch_id).
+            b[0] = 0u8
+            b[1] = 0u8
+            b[2] = 0u8
+            b[3] = 0u8
+            move b
+        },
+        .Error(_) => { assert(false); [] },
+    }
+}
+
+test "worker_loop subfetch IPC roundtrip" {
+    provide { JamRuntimeApi } {
+    let fds: [i32; 2] = [-1, -1]
+    assert(JamRuntimeApi.socketpair(mut fds) == 0)
+    assert(JamRuntimeApi.fd_set_nonblocking(fds[0]) == 0)
+    let wl = make_mock_wl(fds[0])
+    let host = mock_host_handle(fds[1])
+    let ct: Vec<u8> = []
+    let body: Vec<u8> = []
+    let now_arr: [u64; 1] = [0u64]
+    let aborts: Vec<PendingJsAbort> = []
+
+    worker_sm_open(mut wl.slot.sm, 1u32, true, IPC_DEFAULT_WINDOW_BYTES)
+    worker_sm_mark_suspended(mut wl.slot.sm)
+
+    // 1. Outbound FETCH_START -> patched subfetch_id=1 emitted as OP_FETCH_START.
+    let m_post: [u8] = "POST"
+    let u_api: [u8] = "https://example.com/api"
+    let start_raw = encode_test_fetch_start_payload(m_post, u_api, false)
+    wl_process_fetch_cmd_record(mut wl, 1u32, 1u32, SCHED_EV_FETCH_START.to_u16(), 0u32, start_raw, mut aborts)
+    assert(aborts.is_empty())
+    assert(ws_subfetch_count(wl.sched) == 1)
+
+    // 2. Outbound FETCH_REQ_BODY chunk + END_STREAM.
+    let req_chunk: [u8] = "hello"
+    wl_process_fetch_cmd_record(mut wl, 1u32, 1u32, SCHED_EV_FETCH_REQ_BODY.to_u16(), FETCH_BODY_FLAG_END_STREAM.to_u32(), req_chunk, mut aborts)
+    assert(aborts.is_empty())
+    assert(iq_flush_nonblocking(fds[0], mut wl.tx))
+
+    let f1 = recv_frame_helper(host, 500)
+    assert(f1.rc == 1 && f1.stream_id == 1u32 && f1.opcode == OP_FETCH_START)
+    match ipc_decode_fetch_start(f1.payload) {
+        .Ok(ms) => {
+            assert(ms.subfetch_id == 1u32)
+            assert(ms.method.len() == 4 && ms.url.len() == 23 && ms.headers.len() == 1)
+        },
+        .Error(_) => assert(false),
+    }
+    let f2 = recv_frame_helper(host, 500)
+    assert(f2.rc == 1 && f2.stream_id == 1u32 && f2.opcode == OP_FETCH_REQ_BODY)
+    match ipc_decode_fetch_req_body(f2.payload) {
+        .Ok(mb) => {
+            assert(mb.subfetch_id == 1u32 && (mb.flags & FETCH_BODY_FLAG_END_STREAM) != 0u16)
+            assert(mb.data.len() == 5)
+        },
+        .Error(_) => assert(false),
+    }
+
+    // 3. Inbound OP_FETCH_RES_HEAD + OP_FETCH_RES_BODY(END_STREAM) closes slot cleanly.
+    let rhead_bytes: Vec<u8> = match ipc_encode_fetch_res_head(IpcFetchResHead {
+        subfetch_id: 1u32,
+        flags: 0u16,
+        status: 200u16,
+        error_code: 0u32,
+        reason: [79u8, 75u8],
+        headers: [],
+    }) {
+        .Ok(b) => move b,
+        .Error(_) => { assert(false); [] },
+    }
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 1u32, opcode: OP_FETCH_RES_HEAD, flags: 0u16, length: rhead_bytes.len().to_u32() }, rhead_bytes, mut ct, mut body, mut now_arr))
+    assert(ws_subfetch_count(wl.sched) == 1)
+
+    let rbody_bytes: Vec<u8> = match ipc_encode_fetch_res_body(IpcFetchResBody {
+        subfetch_id: 1u32,
+        flags: FETCH_BODY_FLAG_END_STREAM,
+        error_code: 0u32,
+        data: [111u8, 107u8],
+    }) {
+        .Ok(b) => move b,
+        .Error(_) => { assert(false); [] },
+    }
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 1u32, opcode: OP_FETCH_RES_BODY, flags: 0u16, length: rbody_bytes.len().to_u32() }, rbody_bytes, mut ct, mut body, mut now_arr))
+    assert(ws_subfetch_count(wl.sched) == 0)
+
+    // 4. Stale OP_FETCH_RES_BODY after close is ignored cleanly.
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 1u32, opcode: OP_FETCH_RES_BODY, flags: 0u16, length: rbody_bytes.len().to_u32() }, rbody_bytes, mut ct, mut body, mut now_arr))
+    assert(ws_subfetch_count(wl.sched) == 0)
+
+    JamRuntimeApi.fd_close(fds[0])
+    JamRuntimeApi.fd_close(fds[1])
+    }
+}
+
+test "worker_loop subfetch credit windows" {
+    provide { JamRuntimeApi } {
+    let fds: [i32; 2] = [-1, -1]
+    assert(JamRuntimeApi.socketpair(mut fds) == 0)
+    assert(JamRuntimeApi.fd_set_nonblocking(fds[0]) == 0)
+    let wl = make_mock_wl(fds[0])
+    let host = mock_host_handle(fds[1])
+    let ct: Vec<u8> = []
+    let body: Vec<u8> = []
+    let now_arr: [u64; 1] = [0u64]
+    let aborts: Vec<PendingJsAbort> = []
+
+    worker_sm_open(mut wl.slot.sm, 2u32, true, IPC_DEFAULT_WINDOW_BYTES)
+    worker_sm_mark_suspended(mut wl.slot.sm)
+
+    // Small explicit credit windows (req=4, res=4) to exercise both directions deterministically.
+    let sref = ws_subfetch_open(mut wl.sched, 2u32, 5u32, 4u32, 4u32) ?? { assert(false); return }
+    let empty: [u8; 0] = []
+
+    // Outbound FETCH_WINDOW adds res credit and emits OP_FETCH_WINDOW(RES, +6).
+    wl_process_fetch_cmd_record(mut wl, 2u32, 5u32, SCHED_EV_FETCH_WINDOW.to_u16(), 6u32, empty, mut aborts)
+    assert(aborts.is_empty())
+    match ws_subfetch_get(wl.sched, 2u32, 5u32, sref.gen) {
+        .Some(st) => assert(st.res_recv_credit == 10u32 && st.req_send_credit == 4u32),
+        .None => assert(false),
+    }
+
+    // Inbound OP_FETCH_WINDOW(REQ, +4) increases req credit to 8.
+    let win_in: Vec<u8> = match ipc_encode_fetch_window(IpcFetchWindow { subfetch_id: 5u32, dir: FETCH_WINDOW_DIR_REQ, delta: 4u32 }) {
+        .Ok(b) => move b,
+        .Error(_) => { assert(false); [] },
+    }
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 2u32, opcode: OP_FETCH_WINDOW, flags: 0u16, length: win_in.len().to_u32() }, win_in, mut ct, mut body, mut now_arr))
+    match ws_subfetch_get(wl.sched, 2u32, 5u32, sref.gen) {
+        .Some(st) => assert(st.req_send_credit == 8u32),
+        .None => assert(false),
+    }
+
+    // Inbound OP_FETCH_RES_BODY of 12 bytes exceeds res credit (10) -> abort with code 8.
+    let over_data: Vec<u8> = Vec.with_capacity(12)
+    for _ in 0..12 { over_data.push(65u8) }
+    let over_body: Vec<u8> = match ipc_encode_fetch_res_body(IpcFetchResBody { subfetch_id: 5u32, flags: 0u16, error_code: 0u32, data: move over_data }) {
+        .Ok(b) => move b,
+        .Error(_) => { assert(false); [] },
+    }
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 2u32, opcode: OP_FETCH_RES_BODY, flags: 0u16, length: over_body.len().to_u32() }, over_body, mut ct, mut body, mut now_arr))
+    assert(ws_subfetch_count(wl.sched) == 0)
+    assert(iq_flush_nonblocking(fds[0], mut wl.tx))
+
+    let fw = recv_frame_helper(host, 500)
+    assert(fw.rc == 1 && fw.opcode == OP_FETCH_WINDOW && fw.stream_id == 2u32)
+    match ipc_decode_fetch_window(fw.payload) {
+        .Ok(mw) => assert(mw.subfetch_id == 5u32 && mw.dir == FETCH_WINDOW_DIR_RES && mw.delta == 6u32),
+        .Error(_) => assert(false),
+    }
+    let fa = recv_frame_helper(host, 500)
+    assert(fa.rc == 1 && fa.opcode == OP_FETCH_ABORT && fa.stream_id == 2u32)
+    match ipc_decode_fetch_abort(fa.payload) {
+        .Ok(ma) => assert(ma.subfetch_id == 5u32 && ma.reason_code == 8u32),
+        .Error(_) => assert(false),
+    }
+
+    // Outbound FETCH_REQ_BODY exceeding req credit (3) -> abort with code 6.
+    let _ = ws_subfetch_open(mut wl.sched, 2u32, 6u32, 3u32, 4u32) ?? { assert(false); return }
+    let too_big: [u8] = "abcd"
+    wl_process_fetch_cmd_record(mut wl, 2u32, 6u32, SCHED_EV_FETCH_REQ_BODY.to_u16(), 0u32, too_big, mut aborts)
+    assert(ws_subfetch_count(wl.sched) == 0 && aborts.len() == 1 && aborts[0].subfetch_id == 6u32 && aborts[0].code == 6u32)
+    assert(iq_flush_nonblocking(fds[0], mut wl.tx))
+    let fa2 = recv_frame_helper(host, 500)
+    assert(fa2.rc == 1 && fa2.opcode == OP_FETCH_ABORT && fa2.stream_id == 2u32)
+    match ipc_decode_fetch_abort(fa2.payload) {
+        .Ok(ma) => assert(ma.subfetch_id == 6u32 && ma.reason_code == 6u32),
+        .Error(_) => assert(false),
+    }
+
+    JamRuntimeApi.fd_close(fds[0])
+    JamRuntimeApi.fd_close(fds[1])
+    }
+}
+
+test "worker_loop stream reset aborts subfetches" {
+    provide { JamRuntimeApi } {
+    let fds: [i32; 2] = [-1, -1]
+    assert(JamRuntimeApi.socketpair(mut fds) == 0)
+    assert(JamRuntimeApi.fd_set_nonblocking(fds[0]) == 0)
+    let wl = make_mock_wl(fds[0])
+    let host = mock_host_handle(fds[1])
+    let ct: Vec<u8> = []
+    let body: Vec<u8> = []
+    let now_arr: [u64; 1] = [0u64]
+
+    worker_sm_open(mut wl.slot.sm, 7u32, true, IPC_DEFAULT_WINDOW_BYTES)
+    worker_sm_mark_suspended(mut wl.slot.sm)
+    assert(ws_subfetch_open(mut wl.sched, 7u32, 10u32, 65536u32, 65536u32).is_some())
+    assert(ws_subfetch_open(mut wl.sched, 7u32, 11u32, 65536u32, 65536u32).is_some())
+    assert(ws_subfetch_count(wl.sched) == 2)
+
+    let empty: [u8; 0] = []
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 7u32, opcode: OP_STREAM_RESET, flags: 0u16, length: 0u32 }, empty, mut ct, mut body, mut now_arr))
+    assert(ws_subfetch_count(wl.sched) == 0)
+    assert(wl.slot.sm.phase == .Unused)
+    assert(iq_flush_nonblocking(fds[0], mut wl.tx))
+
+    let saw10 = false
+    let saw11 = false
+    for _ in 0..2 {
+        let fa = recv_frame_helper(host, 500)
+        assert(fa.rc == 1 && fa.stream_id == 7u32 && fa.opcode == OP_FETCH_ABORT)
+        match ipc_decode_fetch_abort(fa.payload) {
+            .Ok(ma) => {
+                assert(ma.reason_code == 10u32)
+                if ma.subfetch_id == 10u32 { saw10 = true }
+                if ma.subfetch_id == 11u32 { saw11 = true }
+            },
+            .Error(_) => assert(false),
+        }
+    }
+    assert(saw10 && saw11)
+
+    JamRuntimeApi.fd_close(fds[0])
+    JamRuntimeApi.fd_close(fds[1])
+    }
+}
+
+test "worker_loop waitUntil drain and deadline" {
+    provide { JamRuntimeApi } {
+    let fds: [i32; 2] = [-1, -1]
+    assert(JamRuntimeApi.socketpair(mut fds) == 0)
+    assert(JamRuntimeApi.fd_set_nonblocking(fds[0]) == 0)
+    let wl = make_mock_wl(fds[0])
+    let host = mock_host_handle(fds[1])
+    let ct: Vec<u8> = []
+    let body: Vec<u8> = []
+    let now_arr: [u64; 1] = [0u64]
+
+    // 1. Post-response drain keeps slot alive until waitUntil & sub-fetch settle.
+    worker_sm_open(mut wl.slot.sm, 9u32, true, IPC_DEFAULT_WINDOW_BYTES)
+    let future_dl = JamRuntimeApi.now_ns() + 10000000000u64
+    assert(ws_wait_until_register(mut wl.sched, 9u32, future_dl))
+    let sf = ws_subfetch_open(mut wl.sched, 9u32, 21u32, 65536u32, 65536u32) ?? { assert(false); return }
+    wl_complete_response_sent(mut wl, 9u32)
+    assert(wl.slot.sm.phase == .DrainingWaitUntil)
+    assert(ws_wait_until_pending(wl.sched, 9u32) == 1u32)
+    let poll_ms = wl_compute_poll_timeout_ms(wl)
+    assert(poll_ms >= 0 && poll_ms <= 60000)
+
+    // Concurrent OP_REQ_HEAD rejected while DrainingWaitUntil is active.
+    let req2: Vec<u8> = Vec.with_capacity(8)
+    ipc_push_u16(mut req2, 3u16)
+    ipc_push_u16(mut req2, 1u16)
+    req2.push(71u8); req2.push(69u8); req2.push(84u8); req2.push(47u8)
+    assert(!wl_handle_frame(mut wl, IpcHeader { stream_id: 10u32, opcode: OP_REQ_HEAD, flags: REQ_FLAG_NO_BODY, length: req2.len().to_u32() }, req2, mut ct, mut body, mut now_arr))
+    assert(iq_flush_nonblocking(fds[0], mut wl.tx))
+    let rej = recv_frame_helper(host, 500)
+    assert(rej.rc == 1 && rej.stream_id == 10u32 && rej.opcode == OP_STREAM_RESET)
+    assert(ipc_u32(rej.payload, 0) == 4u32)
+
+    // Settle sub-fetch + waitUntil -> arena reset allowed, slot returns to Unused.
+    assert(ws_subfetch_close(mut wl.sched, 9u32, 21u32, sf.gen))
+    assert(ws_wait_until_settle(mut wl.sched, 9u32))
+    assert(ws_stream_can_reset_arena(wl.sched, 9u32, true, JamRuntimeApi.now_ns()))
+    wl_finish_slot(mut wl, 9u32)
+    assert(wl.slot.sm.phase == .Unused)
+
+    // 2. Deadline expiry emits OP_FETCH_ABORT (reason 11) and tears down slot.
+    worker_sm_open(mut wl.slot.sm, 11u32, true, IPC_DEFAULT_WINDOW_BYTES)
+    assert(ws_wait_until_register(mut wl.sched, 11u32, 1u64))
+    assert(ws_subfetch_open(mut wl.sched, 11u32, 22u32, 65536u32, 65536u32).is_some())
+    worker_sm_enter_wait_until(mut wl.slot.sm, 11u32)
+    let exp = ws_expire_wait_until(mut wl.sched, 0, 11u32, 100u64)
+    assert(exp.len() == 1 && exp[0].subfetch_id == 22u32)
+    for a in exp {
+        wl_emit_fetch_abort(mut wl, 11u32, a.subfetch_id, 11u32)
+    }
+    wl_finish_slot(mut wl, 11u32)
+    assert(wl.slot.sm.phase == .Unused && ws_subfetch_count(wl.sched) == 0 && ws_wait_until_pending(wl.sched, 11u32) == 0)
+    assert(iq_flush_nonblocking(fds[0], mut wl.tx))
+    let exp_f = recv_frame_helper(host, 500)
+    assert(exp_f.rc == 1 && exp_f.stream_id == 11u32 && exp_f.opcode == OP_FETCH_ABORT)
+    match ipc_decode_fetch_abort(exp_f.payload) {
+        .Ok(ma) => assert(ma.subfetch_id == 22u32 && ma.reason_code == 11u32),
+        .Error(_) => assert(false),
+    }
+
+    JamRuntimeApi.fd_close(fds[0])
+    JamRuntimeApi.fd_close(fds[1])
     }
 }

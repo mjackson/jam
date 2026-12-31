@@ -29,6 +29,16 @@ int32_t jam_qjs_arm_timer(
 );
 void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid);
 void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len);
+uint32_t jam_qjs_push_fetch_cmd(
+    JSContext *js_ctx,
+    uint16_t kind,
+    uint32_t subfetch_id,
+    uint32_t aux,
+    const uint8_t *data,
+    size_t data_len
+);
+int32_t jam_qjs_set_fetch_deliver(JSContext *js_ctx, JSValueConst fn);
+int32_t jam_qjs_push_wait_until(JSContext *js_ctx, int is_reg, uint32_t token);
 
 /* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
 uint32_t jam_web_global_count(void);

@@ -1458,24 +1458,14 @@ void jam_worker_slot_force_timeout(JamWorkerRt *rt, uint32_t stream_id) {
 }
 
 int32_t jam_worker_slot_prepare_response(
-    JamWorkerRt *rt,
-    uint32_t stream_id,
-    uint16_t *out_status, size_t out_status_cap,
-    uint8_t *out_ct, size_t out_ct_cap,
-    uint16_t *out_ct_len, size_t out_ct_len_cap,
-    uint64_t *out_body_len, size_t out_body_len_cap,
-    int32_t *out_poisoned, size_t out_poisoned_cap,
-    int32_t *out_is_streaming, size_t out_is_streaming_cap
+    JamWorkerRt *rt, uint32_t stream_id,
+    uint16_t *out_status, size_t out_status_cap, uint8_t *out_ct, size_t out_ct_cap,
+    uint16_t *out_ct_len, size_t out_ct_len_cap, uint64_t *out_body_len, size_t out_body_len_cap,
+    int32_t *out_poisoned, size_t out_poisoned_cap, int32_t *out_is_streaming, size_t out_is_streaming_cap
 ) {
-    if (!rt || !rt->req_active
-        || !out_status || out_status_cap < 1u
-        || !out_ct || out_ct_cap < 500u
-        || !out_ct_len || out_ct_len_cap < 1u
-        || !out_body_len || out_body_len_cap < 1u
-        || !out_poisoned || out_poisoned_cap < 1u
-        || !out_is_streaming || out_is_streaming_cap < 1u) {
-        return -1;
-    }
+    if (!rt || !rt->req_active || !out_status || out_status_cap < 1u || !out_ct || out_ct_cap < 500u
+        || !out_ct_len || out_ct_len_cap < 1u || !out_body_len || out_body_len_cap < 1u
+        || !out_poisoned || out_poisoned_cap < 1u || !out_is_streaming || out_is_streaming_cap < 1u) return -1;
     *out_is_streaming = 0;
     int32_t poisoned = 0;
     if (rt->qjs_ctx && jam_qjs_oom_hit(rt->qjs_ctx)) {
@@ -1506,12 +1496,10 @@ int32_t jam_worker_slot_prepare_response(
         *out_is_streaming = 1;
         g_worker_interrupt_flag = 0;
     } else {
-        if (rt->qjs_ctx) {
-            jam_qjs_cancel_stream(rt->qjs_ctx, stream_id);
-            if (jam_qjs_has_pending_jobs(rt->qjs_ctx)) {
-                poisoned = 1;
-            }
-        }
+    if (rt->qjs_ctx && (poisoned || rt->ctx.has_exception || !jam_qjs_has_wait_until(rt->qjs_ctx, stream_id))) {
+        jam_qjs_cancel_stream(rt->qjs_ctx, stream_id);
+        if (jam_qjs_has_pending_jobs(rt->qjs_ctx)) poisoned = 1;
+    }
         *out_poisoned = poisoned;
         g_worker_interrupt_flag = 0;
 
@@ -1634,15 +1622,10 @@ static void shm_wake_host(JamShmSlot *s, int32_t done_efd) {
 }
 
 int32_t jam_worker_shm_exec_fast(
-    JamWorkerRt *rt,
-    void *shm_ptr,
-    int32_t done_efd,
-    uint32_t default_cpu_ms,
+    JamWorkerRt *rt, void *shm_ptr, int32_t done_efd, uint32_t default_cpu_ms,
     uint64_t *out_fallback_meta, size_t out_meta_cap
 ) {
-    if (!rt || !shm_ptr || !out_fallback_meta || out_meta_cap < 5u) {
-        return -1;
-    }
+    if (!rt || !shm_ptr || !out_fallback_meta || out_meta_cap < 5u) return -1;
     JamShmSlot *s = (JamShmSlot *)shm_ptr;
     uint32_t stream_id = s->stream_id;
     uint32_t cpu_budget_ms = s->cpu_budget_ms;
@@ -1669,39 +1652,28 @@ int32_t jam_worker_shm_exec_fast(
         return -1;
     }
     uint64_t cpu_used_ns = 0ull;
-    int32_t exec_rc = jam_worker_slot_exec_sync(
-        rt, req_body, (size_t)body_len, eff_cpu, 0ull, wall_deadline_ns, &cpu_used_ns, 1u
-    );
+    int32_t exec_rc = jam_worker_slot_exec_sync(rt, req_body, (size_t)body_len, eff_cpu, 0ull, wall_deadline_ns, &cpu_used_ns, 1u);
     int has_sched = (rt->sched_outbox && jam_sched_outbox_len(rt->sched_outbox) > 0u);
     int has_logs = (rt->qjs_ctx && jam_qjs_has_pending_logs(rt->qjs_ctx) != 0);
-    int too_large = (!rt->ctx.is_timeout && !rt->ctx.has_exception
-        && rt->ctx.res_ready
+    int has_wu = (rt->qjs_ctx && jam_qjs_has_wait_until(rt->qjs_ctx, stream_id) != 0);
+    int too_large = (!rt->ctx.is_timeout && !rt->ctx.has_exception && rt->ctx.res_ready
         && (rt->ctx.res_body_len <= (size_t)rt->max_response_bytes)
         && ((size_t)rt->ctx.res_ct_len + rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP));
     int is_streaming = (!rt->ctx.is_timeout && !rt->ctx.has_exception
         && rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0);
-    if (exec_rc != 1 && !has_sched && !has_logs && !too_large && !is_streaming) {
-        uint16_t status = 200u;
+    if (exec_rc != 1 && !has_sched && !has_logs && !has_wu && !too_large && !is_streaming) {
+        uint16_t status = 200u, ct_len = 0u;
         uint8_t ct_tmp[512];
-        uint16_t ct_len = 0u;
         uint64_t res_body_len = 0ull;
-        int32_t poisoned = 0;
-        int32_t is_stream_out = 0;
+        int32_t poisoned = 0, is_stream_out = 0;
         int32_t prc = jam_worker_slot_prepare_response(
             rt, stream_id, &status, 1u, ct_tmp, sizeof(ct_tmp), &ct_len, 1u,
-            &res_body_len, 1u, &poisoned, 1u, &is_stream_out, 1u
-        );
+            &res_body_len, 1u, &poisoned, 1u, &is_stream_out, 1u);
         if (prc == 0 && (size_t)ct_len + res_body_len <= (size_t)JAM_SHM_RES_CAP) {
-            if (ct_len > 0u) {
-                memcpy(s->res_buf, ct_tmp, (size_t)ct_len);
-            }
+            if (ct_len > 0u) memcpy(s->res_buf, ct_tmp, (size_t)ct_len);
             if (res_body_len > 0ull) {
-                uint64_t copied = jam_worker_slot_copy_body(
-                    rt, 0ull, s->res_buf + ct_len, (size_t)res_body_len
-                );
-                if (copied != res_body_len) {
-                    res_body_len = copied;
-                }
+                uint64_t copied = jam_worker_slot_copy_body(rt, 0ull, s->res_buf + ct_len, (size_t)res_body_len);
+                if (copied != res_body_len) res_body_len = copied;
             }
             __atomic_store_n(&s->res_stream_id, stream_id, __ATOMIC_RELAXED);
             __atomic_store_n(&s->res_status, status, __ATOMIC_RELAXED);
@@ -1730,16 +1702,10 @@ int32_t jam_worker_qjs_has_pending_jobs(const JamWorkerRt *rt) {
 }
 
 uint64_t jam_worker_drain_sched_events(JamWorkerRt *rt, JamSchedEvent *out, size_t out_cap) {
-    if (!rt || !rt->sched_outbox) {
-        return 0;
-    }
-    return jam_sched_outbox_drain(rt->sched_outbox, out, out_cap);
+    return (!rt || !rt->sched_outbox) ? 0 : jam_sched_outbox_drain(rt->sched_outbox, out, out_cap);
 }
-
 uint64_t jam_worker_drain_logs(
-    JamWorkerRt *rt,
-    uint8_t *out_buf, size_t out_cap,
-    uint32_t *out_dropped, size_t out_dropped_cap
+    JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap, uint32_t *out_dropped, size_t out_dropped_cap
 ) {
     if (!rt || !rt->qjs_ctx) {
         if (out_dropped && out_dropped_cap > 0) out_dropped[0] = 0u;
@@ -1747,24 +1713,14 @@ uint64_t jam_worker_drain_logs(
     }
     return jam_qjs_drain_logs(rt->qjs_ctx, out_buf, out_cap, out_dropped, out_dropped_cap);
 }
-
 uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap) {
-    if (!rt || !rt->qjs_ctx) {
-        return 0;
-    }
-    return jam_qjs_take_settled_fetches(rt->qjs_ctx, out_gens, out_gens_cap);
+    return (!rt || !rt->qjs_ctx) ? 0 : jam_qjs_take_settled_fetches(rt->qjs_ctx, out_gens, out_gens_cap);
 }
 
 static int32_t run_qjs_step(
-    JamWorkerRt *rt,
-    int32_t is_req,
-    int is_timer,
-    uint32_t timer_id,
-    uint32_t cpu_budget_ms,
-    uint64_t cpu_used_ns,
-    uint64_t wall_deadline_ns,
-    uint32_t default_cpu_ms,
-    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+    JamWorkerRt *rt, int32_t is_req, int is_timer, uint32_t timer_id,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint32_t default_cpu_ms, uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 ) {
     if (!rt || !rt->qjs_ctx || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
     if (is_req && rt->req_active) {
@@ -1817,17 +1773,11 @@ int32_t jam_worker_qjs_pump_jobs(
 }
 
 int32_t jam_worker_qjs_finalize_fetch(
-    JamWorkerRt *rt,
-    uint32_t fetch_slot,
-    uint32_t gen,
-    uint32_t cpu_budget_ms,
-    uint64_t cpu_used_ns,
-    uint64_t wall_deadline_ns,
+    JamWorkerRt *rt, uint32_t fetch_slot, uint32_t gen,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
     uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 ) {
-    if (!rt || !rt->qjs_ctx || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) {
-        return 0;
-    }
+    if (!rt || !rt->qjs_ctx || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
     JamTimerState tstate;
     if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
         *out_cpu_used_ns = cpu_used_ns;
@@ -1843,4 +1793,32 @@ int32_t jam_worker_qjs_finalize_fetch(
         return 2;
     }
     return frc;
+}
+
+uint64_t jam_worker_drain_fetch_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap) {
+    return (rt && rt->qjs_ctx) ? jam_qjs_drain_fetch_cmds(rt->qjs_ctx, out_buf, out_cap) : 0;
+}
+
+int32_t jam_worker_deliver_fetch_event(
+    JamWorkerRt *rt, uint32_t kind, uint32_t subfetch_id, uint32_t flags, uint32_t code,
+    const uint8_t *data, size_t len,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+) {
+    if (!rt || !rt->qjs_ctx || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
+    JamTimerState tstate;
+    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
+        *out_cpu_used_ns = cpu_used_ns;
+        jam_qjs_cancel_stream(rt->qjs_ctx, rt->ctx.stream_id);
+        rt->api->throw_timeout(&rt->ctx);
+        return 2;
+    }
+    int32_t drc = jam_qjs_deliver_fetch_event(rt->qjs_ctx, &rt->ctx, kind, subfetch_id, flags, code, data, len);
+    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
+    if (g_worker_interrupt_flag != 0 || rt->ctx.is_timeout) {
+        jam_qjs_cancel_stream(rt->qjs_ctx, rt->ctx.stream_id);
+        rt->api->throw_timeout(&rt->ctx);
+        return 2;
+    }
+    return drc;
 }
