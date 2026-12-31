@@ -656,18 +656,39 @@ static JSValue call_dispatch_op(JSContext *ctx, int argc, JSValueConst *argv, we
     uint8_t stack[WEB_OPS_STACK_CAP];
     uint8_t *buf = stack;
     size_t cap = sizeof(stack);
+    /* Pre-size RSA keygen (op 30) output buffer from mod_bits so large keys (>= 6144-bit)
+     * fit on the first call and never trigger a non-idempotent second key generation. */
+    if (fn == jam_rt_crypto_dispatch && op == 30u && len >= 4u) {
+        uint32_t mod_bits = ((uint32_t)ptr[0]) | ((uint32_t)ptr[1] << 8)
+                          | ((uint32_t)ptr[2] << 16) | ((uint32_t)ptr[3] << 24);
+        if (mod_bits >= 256u && mod_bits <= 16384u) {
+            size_t want = ((size_t)(mod_bits + 7u) / 8u) * 7u + 1024u;
+            if (want > cap && want <= WEB_OPS_MAX_BYTES) {
+                buf = (uint8_t *)js_malloc(ctx, want);
+                if (!buf) {
+                    JS_FreeValue(ctx, keep);
+                    return JS_ThrowOutOfMemory(ctx);
+                }
+                cap = want;
+            }
+        }
+    }
     uint64_t olen = 0u;
     int32_t rc = fn(op, ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
     if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        if (buf != stack) js_free(ctx, buf);
         JS_FreeValue(ctx, keep);
         return JS_NewInt32(ctx, -7);
     }
     if (rc == -2 && olen > cap) {
-        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
-        if (!buf) {
+        uint8_t *bigger = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!bigger) {
+            if (buf != stack) js_free(ctx, buf);
             JS_FreeValue(ctx, keep);
             return JS_ThrowOutOfMemory(ctx);
         }
+        if (buf != stack) js_free(ctx, buf);
+        buf = bigger;
         cap = (size_t)olen;
         rc = fn(op, ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
     }

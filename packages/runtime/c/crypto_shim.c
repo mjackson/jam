@@ -546,7 +546,7 @@ static bool append_bn_tlv(uint8_t *out, size_t cap, size_t *pos, uint32_t tag, c
     return true;
 }
 
-static bool read_bn_field_ex(const uint8_t *fields, size_t fields_len, uint32_t fcount, uint32_t want_tag, bool minimal, BIGNUM **out_bn) {
+static bool read_bn_field_ex(const uint8_t *fields, size_t fields_len, uint32_t fcount, uint32_t want_tag, bool minimal, size_t max_len, BIGNUM **out_bn) {
     *out_bn = NULL;
     size_t pos = 0;
     for (uint32_t i = 0; i < fcount; i++) {
@@ -556,6 +556,7 @@ static bool read_bn_field_ex(const uint8_t *fields, size_t fields_len, uint32_t 
         if (flen > fields_len - pos) return false;
         if (tag == want_tag) {
             if (flen == 0 || flen > (size_t)INT_MAX) return false;
+            if (max_len > 0u && flen > max_len) return false;
             if (minimal && flen > 1u && fields[pos] == 0x00u) return false;
             BIGNUM *bn = BN_bin2bn(fields + pos, (int)flen, NULL);
             if (!bn) return false;
@@ -568,7 +569,7 @@ static bool read_bn_field_ex(const uint8_t *fields, size_t fields_len, uint32_t 
 }
 
 static bool read_bn_field(const uint8_t *fields, size_t fields_len, uint32_t fcount, uint32_t want_tag, BIGNUM **out_bn) {
-    return read_bn_field_ex(fields, fields_len, fcount, want_tag, false, out_bn);
+    return read_bn_field_ex(fields, fields_len, fcount, want_tag, false, 0u, out_bn);
 }
 
 /* ---- RSA primitives ---- */
@@ -603,10 +604,17 @@ int32_t jam_crypto_rsa_generate(
     if (mod_bits < 256u || mod_bits > 16384u || !pub_exp || pub_exp_len == 0 || pub_exp_len > (size_t)INT_MAX) {
         return JAM_CRYPTO_ERR_OPERATION;
     }
+    while (pub_exp_len > 1u && pub_exp[0] == 0u) {
+        pub_exp++;
+        pub_exp_len--;
+    }
+    if (pub_exp_len > 256u) {
+        return JAM_CRYPTO_ERR_OPERATION;
+    }
     BIGNUM *ebn = BN_bin2bn(pub_exp, (int)pub_exp_len, NULL);
     if (!ebn) return JAM_CRYPTO_ERR_OPERATION;
     /* WebCrypto requires odd public exponent >= 3 (typically 3 or 65537). */
-    if (!BN_is_odd(ebn) || BN_cmp(ebn, BN_value_one()) <= 0) {
+    if (!BN_is_odd(ebn) || BN_cmp(ebn, BN_value_one()) <= 0 || BN_num_bits(ebn) >= (int)mod_bits) {
         BN_free(ebn);
         return JAM_CRYPTO_ERR_OPERATION;
     }
@@ -912,6 +920,76 @@ done:
     return rc;
 }
 
+/* Deterministic BoringSSL-style algebraic validation for RSA JWK keys.
+ * Avoids OpenSSL 3's EVP_PKEY_pairwise_check on RSA private keys, which runs
+ * 64-round randomized Miller-Rabin primality tests on p and q on every import. */
+static bool rsa_check_public_components(const BIGNUM *n, const BIGNUM *e) {
+    int nbits = BN_num_bits(n);
+    if (nbits < 256 || nbits > 16384 || !BN_is_odd(n)) return false;
+    if (!BN_is_odd(e) || BN_cmp(e, BN_value_one()) <= 0 || BN_cmp(e, n) >= 0) return false;
+    return true;
+}
+
+static bool rsa_check_private_components(
+    const BIGNUM *n, const BIGNUM *e, const BIGNUM *d,
+    const BIGNUM *p, const BIGNUM *q,
+    const BIGNUM *dp, const BIGNUM *dq, const BIGNUM *qi)
+{
+    if (!rsa_check_public_components(n, e)) return false;
+    if (!BN_is_odd(p) || !BN_is_odd(q) ||
+        BN_cmp(p, BN_value_one()) <= 0 || BN_cmp(q, BN_value_one()) <= 0 ||
+        BN_cmp(p, q) == 0 ||
+        BN_cmp(p, n) >= 0 || BN_cmp(q, n) >= 0) {
+        return false;
+    }
+    int nbits = BN_num_bits(n);
+    int pbits = BN_num_bits(p);
+    int qbits = BN_num_bits(q);
+    if (pbits + qbits < nbits || pbits + qbits > nbits + 1) return false;
+    if (BN_cmp(d, BN_value_one()) <= 0 || BN_cmp(d, n) >= 0) return false;
+    if (BN_is_zero(dp) || BN_cmp(dp, p) >= 0) return false;
+    if (BN_is_zero(dq) || BN_cmp(dq, q) >= 0) return false;
+    if (BN_is_zero(qi) || BN_cmp(qi, p) >= 0) return false;
+
+    /* Use regular BN_CTX_new (never BN_CTX_secure_new / mlock) for Linux seccomp safety,
+     * and wipe every intermediate BIGNUM via BN_clear_free on exit. */
+    BN_CTX *bn_ctx = BN_CTX_new();
+    BIGNUM *tmp = BN_new();
+    BIGNUM *p1 = BN_new();
+    BIGNUM *q1 = BN_new();
+    bool ok = false;
+    if (!bn_ctx || !tmp || !p1 || !q1) goto done;
+
+    /* n == p * q */
+    if (BN_mul(tmp, p, q, bn_ctx) != 1 || BN_cmp(tmp, n) != 0) goto done;
+
+    /* p1 = p - 1, q1 = q - 1 */
+    if (BN_sub(p1, p, BN_value_one()) != 1 ||
+        BN_sub(q1, q, BN_value_one()) != 1) {
+        goto done;
+    }
+
+    /* dp == d mod (p - 1) and e * dp == 1 mod (p - 1) */
+    if (BN_mod(tmp, d, p1, bn_ctx) != 1 || BN_cmp(tmp, dp) != 0) goto done;
+    if (BN_mod_mul(tmp, e, dp, p1, bn_ctx) != 1 || !BN_is_one(tmp)) goto done;
+
+    /* dq == d mod (q - 1) and e * dq == 1 mod (q - 1) */
+    if (BN_mod(tmp, d, q1, bn_ctx) != 1 || BN_cmp(tmp, dq) != 0) goto done;
+    if (BN_mod_mul(tmp, e, dq, q1, bn_ctx) != 1 || !BN_is_one(tmp)) goto done;
+
+    /* q * qi == 1 mod p (also proves gcd(p, q) == 1) */
+    if (BN_mod_mul(tmp, q, qi, p, bn_ctx) != 1 || !BN_is_one(tmp)) goto done;
+
+    ok = true;
+
+done:
+    BN_clear_free(q1);
+    BN_clear_free(p1);
+    BN_clear_free(tmp);
+    BN_CTX_free(bn_ctx);
+    return ok;
+}
+
 int32_t jam_crypto_rsa_import_jwk_fields(
     const uint8_t *fields, size_t fields_len, uint32_t field_count, int is_priv,
     uint8_t *out_der, size_t out_cap, size_t *out_der_len,
@@ -924,24 +1002,33 @@ int32_t jam_crypto_rsa_import_jwk_fields(
     EVP_PKEY *pkey = NULL;
     int32_t rc = JAM_CRYPTO_ERR_DATA;
 
-    if (!read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_N, true, &n) ||
-        !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_E, true, &e)) {
+    /* Cap minimal-encoded RSA JWK BIGNUM fields at 2048 B (16384 bits) upfront. */
+    if (!read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_N, true, 2048u, &n) ||
+        !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_E, true, 2048u, &e)) {
         goto done;
     }
+    if (is_priv) {
+        if (!read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_D, true, 2048u, &d) ||
+            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_P, true, 2048u, &p) ||
+            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_Q, true, 2048u, &q) ||
+            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_DP, true, 2048u, &dp) ||
+            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_DQ, true, 2048u, &dq) ||
+            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_QI, true, 2048u, &qi)) {
+            goto done;
+        }
+        if (!rsa_check_private_components(n, e, d, p, q, dp, dq, qi)) {
+            goto done;
+        }
+    } else if (!rsa_check_public_components(n, e)) {
+        goto done;
+    }
+
     bld = OSSL_PARAM_BLD_new();
     if (!bld || !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n) ||
         !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e)) {
         goto done;
     }
     if (is_priv) {
-        if (!read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_D, true, &d) ||
-            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_P, true, &p) ||
-            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_Q, true, &q) ||
-            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_DP, true, &dp) ||
-            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_DQ, true, &dq) ||
-            !read_bn_field_ex(fields, fields_len, field_count, JAM_CRYPTO_JWK_F_QI, true, &qi)) {
-            goto done;
-        }
         if (!OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_D, d) ||
             !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR1, p) ||
             !OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR2, q) ||
@@ -957,14 +1044,10 @@ int32_t jam_crypto_rsa_import_jwk_fields(
         EVP_PKEY_fromdata(ctx, &pkey, is_priv ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, params) != 1 || !pkey) {
         goto done;
     }
-    if (is_priv) {
-        if (!pkey_check_private_pair(pkey)) goto done;
-        rc = extract_rsa_meta(pkey, out_mod_bits, out_e, e_cap, out_e_len);
-        if (rc == JAM_CRYPTO_OK) rc = export_pkcs8_der(pkey, out_der, out_cap, out_der_len);
-    } else {
-        if (BN_num_bits(n) < 256 || !BN_is_odd(n) || !BN_is_odd(e) || BN_cmp(e, BN_value_one()) <= 0) goto done;
-        rc = extract_rsa_meta(pkey, out_mod_bits, out_e, e_cap, out_e_len);
-        if (rc == JAM_CRYPTO_OK) rc = export_spki_der(pkey, out_der, out_cap, out_der_len);
+    rc = extract_rsa_meta(pkey, out_mod_bits, out_e, e_cap, out_e_len);
+    if (rc == JAM_CRYPTO_OK) {
+        rc = is_priv ? export_pkcs8_der(pkey, out_der, out_cap, out_der_len)
+                     : export_spki_der(pkey, out_der, out_cap, out_der_len);
     }
 
 done:
