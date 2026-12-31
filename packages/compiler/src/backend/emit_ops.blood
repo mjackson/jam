@@ -349,6 +349,11 @@ pub struct SsaEmitFnState {
     pub arena_ptr: str = ""
     pub ic_table_ptr: str = ""
     pub ic_site_count_val: str = ""
+    pub proto_epoch_ptr: str = ""
+    pub aot_tramp_ptr: str = ""
+    pub stack_limit_val: str = ""
+    pub borrowed_ic_gets: Set<u64> = Set.new()
+    pub flat_closures: Set<u64> = Set.new()
     pub nothrow_fns: Set<u64> = Set.new()
     pub val_llvm_ty: Map<u64, str> = Map.new()
     pub val_tv: Map<u64, SsaTypedVal> = Map.new()
@@ -2134,7 +2139,445 @@ priv fn ssa_emit_unop(
     ssa_emit_exc_check(mut out, mut st)
 }
 
-// ---- Inline Cache (JamIcSlot) + JamHostApi slow-path emitters ----
+// ---- Inline Cache (JamIcSlot 4-way PIC) + ABI v6 RC/array/dispatch helpers ----
+
+priv fn ssa_emit_nanbox_is_rc(mut out: str, mut st: SsaEmitFnState, val_i64: str) -> str {
+    let hi = ssa_next_tmp(mut st, "rc_hi")
+    ssa_ir_ln4(mut out, hi, " = lshr i64 ", val_i64, ", 48")
+    let sub = ssa_next_tmp(mut st, "rc_sb")
+    ssa_ir_ln4(mut out, sub, " = sub i64 ", hi, ", 65521")
+    ssa_icmp(mut out, mut st, "rc_is", "ule", "i64", sub, "6")
+}
+
+priv fn ssa_emit_nanbox_unmask_obj(mut out: str, mut st: SsaEmitFnState, val_i64: str) -> str {
+    let mp = ssa_next_tmp(mut st, "nb_mp")
+    ssa_ir_ln4(mut out, mp, " = and i64 ", val_i64, ", 281474976710655")
+    let p = ssa_next_tmp(mut st, "nb_p")
+    ssa_ir_ln4(mut out, p, " = inttoptr i64 ", mp, " to ptr")
+    p
+}
+
+priv fn ssa_emit_load_obj_flags_cid(mut out: str, mut st: SsaEmitFnState, pobj: str) -> (str, str) {
+    let fbp = ssa_next_tmp(mut st, "ob_fp")
+    ssa_ir_ln4(mut out, fbp, " = getelementptr inbounds i8, ptr ", pobj, ", i64 16")
+    let fb = ssa_next_tmp(mut st, "ob_fb")
+    ssa_ir_ln3(mut out, fb, " = load i8, ptr ", fbp)
+    let cbp = ssa_next_tmp(mut st, "ob_cp")
+    ssa_ir_ln4(mut out, cbp, " = getelementptr inbounds i8, ptr ", pobj, ", i64 18")
+    let cid = ssa_next_tmp(mut st, "ob_ci")
+    ssa_ir_ln3(mut out, cid, " = load i16, ptr ", cbp)
+    (fb, cid)
+}
+
+priv fn ssa_emit_load_ptr_at(mut out: str, mut st: SsaEmitFnState, base: str, off: str) -> str {
+    let p = ssa_next_tmp(mut st, "lp_a")
+    ssa_ir_ln5(mut out, p, " = getelementptr inbounds i8, ptr ", base, ", i64 ", off)
+    let v = ssa_next_tmp(mut st, "lp_v")
+    ssa_ir_ln3(mut out, v, " = load ptr, ptr ", p)
+    v
+}
+
+priv fn ssa_emit_load_i32_at(mut out: str, mut st: SsaEmitFnState, base: str, off: str) -> str {
+    let p = ssa_next_tmp(mut st, "li_a")
+    ssa_ir_ln5(mut out, p, " = getelementptr inbounds i8, ptr ", base, ", i64 ", off)
+    let v = ssa_next_tmp(mut st, "li_v")
+    ssa_ir_ln3(mut out, v, " = load i32, ptr ", p)
+    v
+}
+
+priv fn ssa_emit_shape_prop_flags(mut out: str, mut st: SsaEmitFnState, shape_p: str, prop_idx_i32: str) -> str {
+    // JSShape LP64: prop_hash_mask at +24, hash_table[] at +56, JSShapeProperty stride 8 (flags in bits 26..31).
+    let mask32 = ssa_emit_load_i32_at(mut out, mut st, shape_p, "24")
+    let mask64 = ssa_next_tmp(mut st, "sf_m6")
+    ssa_ir_ln4(mut out, mask64, " = zext i32 ", mask32, " to i64")
+    let hcnt = ssa_next_tmp(mut st, "sf_hc")
+    ssa_ir_ln4(mut out, hcnt, " = add i64 ", mask64, ", 1")
+    let hbytes = ssa_next_tmp(mut st, "sf_hb")
+    ssa_ir_ln4(mut out, hbytes, " = shl i64 ", hcnt, ", 2")
+    let pbase_off = ssa_next_tmp(mut st, "sf_po")
+    ssa_ir_ln4(mut out, pbase_off, " = add i64 ", hbytes, ", 56")
+    let idx64 = ssa_next_tmp(mut st, "sf_i6")
+    ssa_ir_ln4(mut out, idx64, " = zext i32 ", prop_idx_i32, " to i64")
+    let el_off = ssa_next_tmp(mut st, "sf_eo")
+    ssa_ir_ln4(mut out, el_off, " = shl i64 ", idx64, ", 3")
+    let tot_off = ssa_next_tmp(mut st, "sf_to")
+    ssa_ir_ln5(mut out, tot_off, " = add i64 ", pbase_off, ", ", el_off)
+    let w0 = ssa_emit_load_i32_at(mut out, mut st, shape_p, tot_off)
+    let fl = ssa_next_tmp(mut st, "sf_fl")
+    ssa_ir_ln4(mut out, fl, " = lshr i32 ", w0, ", 26")
+    fl
+}
+
+/// Inline RC increment at ABI-v6 locked offset `user_data - 4` with `INT_MAX` immortal guard.
+priv fn ssa_emit_inline_rc_inc(mut out: str, mut st: SsaEmitFnState, val_i64: str) {
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let chk_lbl = "rci_c_"; ssa_ir_push_u64(mut chk_lbl, seq)
+    let do_lbl = "rci_d_"; ssa_ir_push_u64(mut do_lbl, seq)
+    let end_lbl = "rci_e_"; ssa_ir_push_u64(mut end_lbl, seq)
+    let is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, val_i64)
+    ssa_ir_cond_br(mut out, is_rc, chk_lbl, end_lbl)
+    ssa_ir_label(mut out, chk_lbl)
+    let ptr_v = ssa_emit_nanbox_unmask_obj(mut out, mut st, val_i64)
+    let rcp = ssa_next_tmp(mut st, "rci_p")
+    ssa_ir_ln4(mut out, rcp, " = getelementptr i8, ptr ", ptr_v, ", i64 -4")
+    let rc = ssa_next_tmp(mut st, "rci_v")
+    ssa_ir_ln3(mut out, rc, " = load i32, ptr ", rcp)
+    let ne_max = ssa_icmp(mut out, mut st, "rci_nm", "ne", "i32", rc, "2147483647")
+    ssa_ir_cond_br(mut out, ne_max, do_lbl, end_lbl)
+    ssa_ir_label(mut out, do_lbl)
+    let nrc = ssa_next_tmp(mut st, "rci_n")
+    ssa_ir_ln4(mut out, nrc, " = add i32 ", rc, ", 1")
+    ssa_ir_ln4(mut out, "store i32 ", nrc, ", ptr ", rcp)
+    ssa_ir_br(mut out, end_lbl)
+    ssa_ir_label(mut out, end_lbl)
+    st.cur_lbl = move end_lbl
+}
+
+/// Inline RC-safe property/array slot overwrite: checks `old_rc` (slow-pathing to `slow_lbl`
+/// if `old_rc == 1` and not `INT_MAX` — NEVER calling `HOST_API_F_AOT_JSVAL_FREE`!),
+/// decrements `old_rc` (with `INT_MAX` guard), increments `new_v` (with `INT_MAX` guard),
+/// and stores `new_v` into `val_p`.
+priv fn ssa_emit_slot_store_rc(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    val_p: str,
+    old_v: str,
+    new_v: str,
+    slow_lbl: str,
+) {
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let ochk_lbl = "rcs_c_"; ssa_ir_push_u64(mut ochk_lbl, seq)
+    let odck_lbl = "rcs_k_"; ssa_ir_push_u64(mut odck_lbl, seq)
+    let odec_lbl = "rcs_d_"; ssa_ir_push_u64(mut odec_lbl, seq)
+    let st_lbl = "rcs_s_"; ssa_ir_push_u64(mut st_lbl, seq)
+    let old_is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, old_v)
+    ssa_ir_cond_br(mut out, old_is_rc, ochk_lbl, st_lbl)
+    ssa_ir_label(mut out, ochk_lbl)
+    let op = ssa_emit_nanbox_unmask_obj(mut out, mut st, old_v)
+    let orcp = ssa_next_tmp(mut st, "rcs_p")
+    ssa_ir_ln4(mut out, orcp, " = getelementptr i8, ptr ", op, ", i64 -4")
+    let orc = ssa_next_tmp(mut st, "rcs_v")
+    ssa_ir_ln3(mut out, orc, " = load i32, ptr ", orcp)
+    let ne_max = ssa_icmp(mut out, mut st, "rcs_nm", "ne", "i32", orc, "2147483647")
+    ssa_ir_cond_br(mut out, ne_max, odck_lbl, st_lbl)
+    ssa_ir_label(mut out, odck_lbl)
+    let gt1 = ssa_icmp(mut out, mut st, "rcs_g1", "sgt", "i32", orc, "1")
+    ssa_ir_cond_br(mut out, gt1, odec_lbl, slow_lbl)
+    ssa_ir_label(mut out, odec_lbl)
+    let drc = ssa_next_tmp(mut st, "rcs_n")
+    ssa_ir_ln4(mut out, drc, " = add i32 ", orc, ", -1")
+    ssa_ir_ln4(mut out, "store i32 ", drc, ", ptr ", orcp)
+    ssa_ir_br(mut out, st_lbl)
+    ssa_ir_label(mut out, st_lbl)
+    st.cur_lbl = st_lbl
+    ssa_emit_inline_rc_inc(mut out, mut st, new_v)
+    ssa_ir_ln4(mut out, "store i64 ", new_v, ", ptr ", val_p)
+}
+
+/// Emit 4-way inline PIC probe (entries 0..3 of `JamIcSlot`) for `IcGet` / `IcCallMethod`,
+/// supporting own property loads (`kind == 1u`) and 1-hop prototype-holder loads (`kind == 3u`)
+/// guarded by hoisted `JamRequestCtx.proto_epoch_ptr` (field 44, offset 544).
+/// Returns `(val_lbl, raw_v, miss_lbl)` with current block positioned at `val_lbl` (terminated only by caller).
+priv fn ssa_emit_pic_lookup_raw(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    site_id: u32,
+    obj_i64: str,
+    miss_lbl: str,
+) -> (str, str) {
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let chk_lbl = "pic_c_"; ssa_ir_push_u64(mut chk_lbl, seq)
+    let hit_lbl = "pic_h_"; ssa_ir_push_u64(mut hit_lbl, seq)
+    let own_lbl = "pic_o_"; ssa_ir_push_u64(mut own_lbl, seq)
+    let own_ld = "pic_ol_"; ssa_ir_push_u64(mut own_ld, seq)
+    let pchk_lbl = "pic_p_"; ssa_ir_push_u64(mut pchk_lbl, seq)
+    let pep_lbl = "pic_pe_"; ssa_ir_push_u64(mut pep_lbl, seq)
+    let phd_lbl = "pic_ph_"; ssa_ir_push_u64(mut phd_lbl, seq)
+    let pld_lbl = "pic_pl_"; ssa_ir_push_u64(mut pld_lbl, seq)
+    let val_lbl = "pic_v_"; ssa_ir_push_u64(mut val_lbl, seq)
+
+    let ic_tab = if !st.ic_table_ptr.is_empty() { st.ic_table_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_TABLE, "ptr", 8u32) }
+    let ic_cnt = if !st.ic_site_count_val.is_empty() { st.ic_site_count_val.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_SITE_COUNT, "i32", 4u32) }
+    let ep_ptr = if !st.proto_epoch_ptr.is_empty() { st.proto_epoch_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_PROTO_EPOCH_PTR, "ptr", 8u32) }
+
+    let tab_ok = ssa_icmp(mut out, mut st, "pic_t", "ne", "ptr", ic_tab, "null")
+    let id_ok = ssa_icmp(mut out, mut st, "pic_i", "ult", "i32", ssa_ir_u64_str(site_id.to_u64()), ic_cnt)
+    let ohi = ssa_next_tmp(mut st, "pic_oh")
+    ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
+    let is_obj = ssa_icmp(mut out, mut st, "pic_io", "eq", "i64", ohi, "65527")
+    let ok0 = ssa_next_tmp(mut st, "pic_a0")
+    ssa_ir_ln5(mut out, ok0, " = and i1 ", tab_ok, ", ", id_ok)
+    let ok1 = ssa_next_tmp(mut st, "pic_a1")
+    ssa_ir_ln5(mut out, ok1, " = and i1 ", ok0, ", ", is_obj)
+    ssa_ir_cond_br(mut out, ok1, chk_lbl, miss_lbl)
+
+    ssa_ir_label(mut out, chk_lbl)
+    let pobj = ssa_emit_nanbox_unmask_obj(mut out, mut st, obj_i64)
+    let (fb, _) = ssa_emit_load_obj_flags_cid(mut out, mut st, pobj)
+    let exb = ssa_next_tmp(mut st, "pic_eb")
+    ssa_ir_ln4(mut out, exb, " = and i8 ", fb, ", 8")
+    let not_ex = ssa_icmp(mut out, mut st, "pic_nx", "eq", "i8", exb, "0")
+    let ps = ssa_emit_load_ptr_at(mut out, mut st, pobj, "24")
+    let sh_nn = ssa_icmp(mut out, mut st, "pic_sn", "ne", "ptr", ps, "null")
+    let obj_ok = ssa_next_tmp(mut st, "pic_oo")
+    ssa_ir_ln5(mut out, obj_ok, " = and i1 ", not_ex, ", ", sh_nn)
+    let slot_p = ssa_next_tmp(mut st, "pic_sl")
+    ssa_ir_assign_t(mut out, slot_p, "getelementptr inbounds %JamIcSlot, ptr ")
+    out.push(ic_tab); out.push(", i64 "); ssa_ir_push_u32(mut out, site_id); out.push("\n")
+    let pr0_lbl = "pic_w0_"; ssa_ir_push_u64(mut pr0_lbl, seq)
+    ssa_ir_cond_br(mut out, obj_ok, pr0_lbl, miss_lbl)
+
+    // Probe entries 0..3 of JamIcSlot (16 bytes each: shape, prop_idx, kind, proto_epoch).
+    let way_lbls: Vec<str> = []
+    let way_pidxs: Vec<str> = []
+    let way_kinds: Vec<str> = []
+    let way_eps: Vec<str> = []
+    for w in 0u32..4u32 {
+        let wlbl = "pic_w"
+        ssa_ir_push_u32(mut wlbl, w)
+        wlbl.push("_")
+        ssa_ir_push_u64(mut wlbl, seq)
+        let nl = "pic_w"
+        ssa_ir_push_u32(mut nl, w + 1u32)
+        nl.push("_")
+        ssa_ir_push_u64(mut nl, seq)
+        ssa_ir_label(mut out, wlbl)
+        let fbase = w * 4u32
+        let ssp = ssa_gep_field(mut out, mut st, "pic_sp", "%JamIcSlot", slot_p, fbase)
+        let ss = ssa_next_tmp(mut st, "pic_ss")
+        ssa_ir_ln3(mut out, ss, " = load ptr, ptr ", ssp)
+        let sh_eq = ssa_icmp(mut out, mut st, "pic_se", "eq", "ptr", ps, ss)
+        let m_lbl = "pic_m"
+        ssa_ir_push_u32(mut m_lbl, w)
+        m_lbl.push("_")
+        ssa_ir_push_u64(mut m_lbl, seq)
+        if w < 3u32 {
+            ssa_ir_cond_br(mut out, sh_eq, m_lbl, nl)
+        } else {
+            ssa_ir_cond_br(mut out, sh_eq, m_lbl, miss_lbl)
+        }
+        ssa_ir_label(mut out, m_lbl)
+        let pip = ssa_gep_field(mut out, mut st, "pic_pip", "%JamIcSlot", slot_p, fbase + 1u32)
+        let pi_v = ssa_next_tmp(mut st, "pic_pi")
+        ssa_ir_ln3(mut out, pi_v, " = load i32, ptr ", pip)
+        let kip = ssa_gep_field(mut out, mut st, "pic_kp", "%JamIcSlot", slot_p, fbase + 2u32)
+        let k_v = ssa_next_tmp(mut st, "pic_k")
+        ssa_ir_ln3(mut out, k_v, " = load i16, ptr ", kip)
+        let eip = ssa_gep_field(mut out, mut st, "pic_ep", "%JamIcSlot", slot_p, fbase + 3u32)
+        let e_v = ssa_next_tmp(mut st, "pic_e")
+        ssa_ir_ln3(mut out, e_v, " = load i16, ptr ", eip)
+        ssa_ir_br(mut out, hit_lbl)
+        way_lbls.push(move m_lbl)
+        way_pidxs.push(move pi_v)
+        way_kinds.push(move k_v)
+        way_eps.push(move e_v)
+    }
+
+    ssa_ir_label(mut out, hit_lbl)
+    let m_pidx = ssa_next_tmp(mut st, "pic_mp")
+    ssa_ir_assign_t(mut out, m_pidx, "phi i32 ")
+    for w in 0..4 {
+        if w > 0 { out.push(", ") }
+        out.push("[ "); out.push(way_pidxs[w]); out.push(", %"); out.push(way_lbls[w]); out.push(" ]")
+    }
+    out.push("\n")
+    let m_kind = ssa_next_tmp(mut st, "pic_mk")
+    ssa_ir_assign_t(mut out, m_kind, "phi i16 ")
+    for w in 0..4 {
+        if w > 0 { out.push(", ") }
+        out.push("[ "); out.push(way_kinds[w]); out.push(", %"); out.push(way_lbls[w]); out.push(" ]")
+    }
+    out.push("\n")
+    let m_ep = ssa_next_tmp(mut st, "pic_me")
+    ssa_ir_assign_t(mut out, m_ep, "phi i16 ")
+    for w in 0..4 {
+        if w > 0 { out.push(", ") }
+        out.push("[ "); out.push(way_eps[w]); out.push(", %"); out.push(way_lbls[w]); out.push(" ]")
+    }
+    out.push("\n")
+    let is_own = ssa_icmp(mut out, mut st, "pic_k1", "eq", "i16", m_kind, "1")
+    ssa_ir_cond_br(mut out, is_own, own_lbl, pchk_lbl)
+
+    // kind == 1u: own property slot
+    ssa_ir_label(mut out, own_lbl)
+    let prp = ssa_emit_load_ptr_at(mut out, mut st, pobj, "32")
+    let prp_nn = ssa_icmp(mut out, mut st, "pic_pn", "ne", "ptr", prp, "null")
+    ssa_ir_cond_br(mut out, prp_nn, own_ld, miss_lbl)
+    ssa_ir_label(mut out, own_ld)
+    let pi64_o = ssa_next_tmp(mut st, "pic_io6")
+    ssa_ir_ln4(mut out, pi64_o, " = zext i32 ", m_pidx, " to i64")
+    let bo_o = ssa_next_tmp(mut st, "pic_boo")
+    ssa_ir_ln4(mut out, bo_o, " = shl i64 ", pi64_o, ", 4")
+    let vp_o = ssa_next_tmp(mut st, "pic_vpo")
+    ssa_ir_ln5(mut out, vp_o, " = getelementptr inbounds i8, ptr ", prp, ", i64 ", bo_o)
+    let rv_o = ssa_next_tmp(mut st, "pic_rvo")
+    ssa_ir_ln3(mut out, rv_o, " = load i64, ptr ", vp_o)
+    ssa_ir_br(mut out, val_lbl)
+
+    // kind == 3u: 1-hop prototype-holder load guarded by hoisted *proto_epoch_ptr
+    ssa_ir_label(mut out, pchk_lbl)
+    let is_p1 = ssa_icmp(mut out, mut st, "pic_k3", "eq", "i16", m_kind, "3")
+    let ep_nn = ssa_icmp(mut out, mut st, "pic_en", "ne", "ptr", ep_ptr, "null")
+    let ep_nz = ssa_icmp(mut out, mut st, "pic_ez", "ne", "i16", m_ep, "0")
+    let pk0 = ssa_next_tmp(mut st, "pic_pa0")
+    ssa_ir_ln5(mut out, pk0, " = and i1 ", is_p1, ", ", ep_nn)
+    let pk1 = ssa_next_tmp(mut st, "pic_pa1")
+    ssa_ir_ln5(mut out, pk1, " = and i1 ", pk0, ", ", ep_nz)
+    ssa_ir_cond_br(mut out, pk1, pep_lbl, miss_lbl)
+    ssa_ir_label(mut out, pep_lbl)
+    let cur_ep = ssa_next_tmp(mut st, "pic_ce")
+    ssa_ir_ln3(mut out, cur_ep, " = load i16, ptr ", ep_ptr)
+    let ep_eq = ssa_icmp(mut out, mut st, "pic_ee", "eq", "i16", cur_ep, m_ep)
+    ssa_ir_cond_br(mut out, ep_eq, phd_lbl, miss_lbl)
+    ssa_ir_label(mut out, phd_lbl)
+    let holder = ssa_emit_load_ptr_at(mut out, mut st, ps, "48")
+    let h_nn = ssa_icmp(mut out, mut st, "pic_hn", "ne", "ptr", holder, "null")
+    let h_lbl2 = "pic_h2_"; ssa_ir_push_u64(mut h_lbl2, seq)
+    ssa_ir_cond_br(mut out, h_nn, h_lbl2, miss_lbl)
+    ssa_ir_label(mut out, h_lbl2)
+    let (hfb, _) = ssa_emit_load_obj_flags_cid(mut out, mut st, holder)
+    let h_ex = ssa_next_tmp(mut st, "pic_he")
+    ssa_ir_ln4(mut out, h_ex, " = and i8 ", hfb, ", 8")
+    let h_ne = ssa_icmp(mut out, mut st, "pic_hne", "eq", "i8", h_ex, "0")
+    let h_prp = ssa_emit_load_ptr_at(mut out, mut st, holder, "32")
+    let h_sh = ssa_emit_load_ptr_at(mut out, mut st, holder, "24")
+    let h_pn = ssa_icmp(mut out, mut st, "pic_hpn", "ne", "ptr", h_prp, "null")
+    let h_sn = ssa_icmp(mut out, mut st, "pic_hsn", "ne", "ptr", h_sh, "null")
+    let ha0 = ssa_next_tmp(mut st, "pic_ha0")
+    ssa_ir_ln5(mut out, ha0, " = and i1 ", h_ne, ", ", h_pn)
+    let ha1 = ssa_next_tmp(mut st, "pic_ha1")
+    ssa_ir_ln5(mut out, ha1, " = and i1 ", ha0, ", ", h_sn)
+    ssa_ir_cond_br(mut out, ha1, pld_lbl, miss_lbl)
+    ssa_ir_label(mut out, pld_lbl)
+    let h_pcnt = ssa_emit_load_i32_at(mut out, mut st, h_sh, "32")
+    let h_inb = ssa_icmp(mut out, mut st, "pic_hib", "ult", "i32", m_pidx, h_pcnt)
+    let pld2_lbl = "pic_p2_"; ssa_ir_push_u64(mut pld2_lbl, seq)
+    ssa_ir_cond_br(mut out, h_inb, pld2_lbl, miss_lbl)
+    ssa_ir_label(mut out, pld2_lbl)
+    let pi64_p = ssa_next_tmp(mut st, "pic_ip6")
+    ssa_ir_ln4(mut out, pi64_p, " = zext i32 ", m_pidx, " to i64")
+    let bo_p = ssa_next_tmp(mut st, "pic_bop")
+    ssa_ir_ln4(mut out, bo_p, " = shl i64 ", pi64_p, ", 4")
+    let vp_p = ssa_next_tmp(mut st, "pic_vpp")
+    ssa_ir_ln5(mut out, vp_p, " = getelementptr inbounds i8, ptr ", h_prp, ", i64 ", bo_p)
+    let rv_p = ssa_next_tmp(mut st, "pic_rvp")
+    ssa_ir_ln3(mut out, rv_p, " = load i64, ptr ", vp_p)
+    ssa_ir_br(mut out, val_lbl)
+
+    ssa_ir_label(mut out, val_lbl)
+    let raw_v = ssa_next_tmp(mut st, "pic_rv")
+    ssa_ir_assign_t(mut out, raw_v, "phi i64 [ ")
+    out.push(rv_o); out.push(", %"); out.push(own_ld)
+    out.push(" ], [ "); out.push(rv_p); out.push(", %"); out.push(pld2_lbl); out.push(" ]\n")
+    st.cur_lbl = val_lbl.clone()
+    (val_lbl, raw_v)
+}
+
+/// Emit inline AOT-to-AOT direct dispatch check on `callee_i64` matching
+/// `JS_CLASS_C_CLOSURE (16)` and hoisted `JamRequestCtx.aot_trampoline_ptr` (offset 536),
+/// verifying descending `llvm.frameaddress.p0(0) > stack_limit` (offset 552) and
+/// hoisted `interrupt_flag == 0`. Returns `(hit_lbl, ret_v)`.
+priv fn ssa_emit_try_direct_aot_call(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    callee_i64: str,
+    this_i64: str,
+    argc: u64,
+    argv_p: str,
+    dup_callee_if_non_immortal: bool,
+    miss_lbl: str,
+) -> (str, str) {
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let c_lbl = "adc_c_"; ssa_ir_push_u64(mut c_lbl, seq)
+    let r_lbl = "adc_r_"; ssa_ir_push_u64(mut r_lbl, seq)
+    let e_lbl = "adc_e_"; ssa_ir_push_u64(mut e_lbl, seq)
+    let s_lbl = "adc_s_"; ssa_ir_push_u64(mut s_lbl, seq)
+    let call_lbl = "adc_go_"; ssa_ir_push_u64(mut call_lbl, seq)
+
+    let tramp = if !st.aot_tramp_ptr.is_empty() { st.aot_tramp_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_AOT_TRAMPOLINE_PTR, "ptr", 8u32) }
+    let slim = if !st.stack_limit_val.is_empty() { st.stack_limit_val.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_STACK_LIMIT, "i64", 8u32) }
+    let intr = if !st.intr_ptr.is_empty() { st.intr_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_INTERRUPT_FLAG, "ptr", 8u32) }
+
+    let ohi = ssa_next_tmp(mut st, "adc_oh")
+    ssa_ir_ln4(mut out, ohi, " = lshr i64 ", callee_i64, ", 48")
+    let is_obj = ssa_icmp(mut out, mut st, "adc_io", "eq", "i64", ohi, "65527")
+    let tr_nn = ssa_icmp(mut out, mut st, "adc_tn", "ne", "ptr", tramp, "null")
+    let in_nn = ssa_icmp(mut out, mut st, "adc_in", "ne", "ptr", intr, "null")
+    let g0 = ssa_next_tmp(mut st, "adc_g0")
+    ssa_ir_ln5(mut out, g0, " = and i1 ", is_obj, ", ", tr_nn)
+    let g1 = ssa_next_tmp(mut st, "adc_g1")
+    ssa_ir_ln5(mut out, g1, " = and i1 ", g0, ", ", in_nn)
+    ssa_ir_cond_br(mut out, g1, c_lbl, miss_lbl)
+
+    ssa_ir_label(mut out, c_lbl)
+    let pobj = ssa_emit_nanbox_unmask_obj(mut out, mut st, callee_i64)
+    let (_, cid) = ssa_emit_load_obj_flags_cid(mut out, mut st, pobj)
+    let is_cc = ssa_icmp(mut out, mut st, "adc_cc", "eq", "i16", cid, "16")
+    let rec = ssa_emit_load_ptr_at(mut out, mut st, pobj, "48")
+    let rec_nn = ssa_icmp(mut out, mut st, "adc_rn", "ne", "ptr", rec, "null")
+    let r_ok = ssa_next_tmp(mut st, "adc_ro")
+    ssa_ir_ln5(mut out, r_ok, " = and i1 ", is_cc, ", ", rec_nn)
+    ssa_ir_cond_br(mut out, r_ok, r_lbl, miss_lbl)
+
+    ssa_ir_label(mut out, r_lbl)
+    let cfunc = ssa_emit_load_ptr_at(mut out, mut st, rec, "0")
+    let fn_eq = ssa_icmp(mut out, mut st, "adc_fe", "eq", "ptr", cfunc, tramp)
+    let env = ssa_emit_load_ptr_at(mut out, mut st, rec, "16")
+    let env_nn = ssa_icmp(mut out, mut st, "adc_en", "ne", "ptr", env, "null")
+    let e_ok = ssa_next_tmp(mut st, "adc_eo")
+    ssa_ir_ln5(mut out, e_ok, " = and i1 ", fn_eq, ", ", env_nn)
+    ssa_ir_cond_br(mut out, e_ok, e_lbl, miss_lbl)
+
+    ssa_ir_label(mut out, e_lbl)
+    let aot_fn = ssa_emit_load_ptr_at(mut out, mut st, env, "8")
+    let af_nn = ssa_icmp(mut out, mut st, "adc_an", "ne", "ptr", aot_fn, "null")
+    let cap_c = ssa_emit_load_i32_at(mut out, mut st, env, "16")
+    let caps = ssa_next_tmp(mut st, "adc_cp")
+    ssa_ir_ln4(mut out, caps, " = getelementptr inbounds i8, ptr ", env, ", i64 24")
+    ssa_ir_cond_br(mut out, af_nn, s_lbl, miss_lbl)
+
+    ssa_ir_label(mut out, s_lbl)
+    let fp = ssa_next_tmp(mut st, "adc_fp")
+    ssa_ir_ln3(mut out, fp, " = call ptr @llvm.frameaddress.p0(i32 0)", "")
+    let fp_i = ssa_next_tmp(mut st, "adc_fi")
+    ssa_ir_ln4(mut out, fp_i, " = ptrtoint ptr ", fp, " to i64")
+    let sl_ok = ssa_icmp(mut out, mut st, "adc_sl", "ugt", "i64", fp_i, slim)
+    let iv = ssa_next_tmp(mut st, "adc_iv")
+    ssa_ir_ln4(mut out, iv, " = load atomic i8, ptr ", intr, " monotonic, align 1")
+    let i_ok = ssa_icmp(mut out, mut st, "adc_i0", "eq", "i8", iv, "0")
+    let sf_ok = ssa_next_tmp(mut st, "adc_sf")
+    ssa_ir_ln5(mut out, sf_ok, " = and i1 ", sl_ok, ", ", i_ok)
+    ssa_ir_cond_br(mut out, sf_ok, call_lbl, miss_lbl)
+
+    ssa_ir_label(mut out, call_lbl)
+    st.cur_lbl = call_lbl.clone()
+    if dup_callee_if_non_immortal {
+        let d_chk = "adc_dc_"; ssa_ir_push_u64(mut d_chk, seq)
+        let d_go = "adc_dg_"; ssa_ir_push_u64(mut d_go, seq)
+        let rcp = ssa_next_tmp(mut st, "adc_rp")
+        ssa_ir_ln4(mut out, rcp, " = getelementptr i8, ptr ", pobj, ", i64 -4")
+        let rc = ssa_next_tmp(mut st, "adc_rv")
+        ssa_ir_ln3(mut out, rc, " = load i32, ptr ", rcp)
+        let is_imm = ssa_icmp(mut out, mut st, "adc_im", "eq", "i32", rc, "2147483647")
+        ssa_ir_cond_br(mut out, is_imm, d_go, d_chk)
+        ssa_ir_label(mut out, d_chk)
+        let dfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
+        let _d = ssa_next_tmp(mut st, "adc_dv")
+        ssa_ir_assign_t(mut out, _d, "call i64 ")
+        out.push(dfn); out.push("(ptr %ctx, i64 "); out.push(callee_i64); out.push(")\n")
+        ssa_ir_br(mut out, d_go)
+        ssa_ir_label(mut out, d_go)
+        st.cur_lbl = move d_go
+    }
+    let ret_v = ssa_next_tmp(mut st, "adc_rt")
+    ssa_ir_assign_t(mut out, ret_v, "call i64 ")
+    out.push(aot_fn); out.push("(ptr %ctx, i64 "); out.push(this_i64)
+    out.push(", i32 "); ssa_ir_push_u64(mut out, argc)
+    out.push(", ptr "); out.push(argv_p)
+    out.push(", i32 "); out.push(cap_c)
+    out.push(", ptr "); out.push(caps); out.push(")\n")
+    (st.cur_lbl.clone(), ret_v)
+}
 
 priv fn ssa_emit_ic_get(
     mut out: str,
@@ -2152,84 +2595,26 @@ priv fn ssa_emit_ic_get(
     let dyn_ty = ssa_valrep_llvm_ty(st.rep)
     if st.rep == .NanBox64 && site_id != 0xFFFFFFFFu32 {
         let seq = st.tmp_seq; st.tmp_seq += 1
-        let chk_lbl = "icg_c_"; ssa_ir_push_u64(mut chk_lbl, seq)
-        let hit_lbl = "icg_h_"; ssa_ir_push_u64(mut hit_lbl, seq)
         let dup_lbl = "icg_d_"; ssa_ir_push_u64(mut dup_lbl, seq)
         let miss_lbl = "icg_m_"; ssa_ir_push_u64(mut miss_lbl, seq)
         let join_lbl = "icg_j_"; ssa_ir_push_u64(mut join_lbl, seq)
-        let ic_tab = if !st.ic_table_ptr.is_empty() { st.ic_table_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_TABLE, "ptr", 8u32) }
-        let ic_cnt = if !st.ic_site_count_val.is_empty() { st.ic_site_count_val.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_SITE_COUNT, "i32", 4u32) }
-        let tab_ok = ssa_icmp(mut out, mut st, "icg_t", "ne", "ptr", ic_tab, "null")
-        let id_ok = ssa_icmp(mut out, mut st, "icg_i", "ult", "i32", ssa_ir_u64_str(site_id.to_u64()), ic_cnt)
-        let ohi = ssa_next_tmp(mut st, "icg_oh")
-        ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
-        let is_obj = ssa_icmp(mut out, mut st, "icg_io", "eq", "i64", ohi, "65527")
-        let ok0 = ssa_next_tmp(mut st, "icg_a0")
-        ssa_ir_ln5(mut out, ok0, " = and i1 ", tab_ok, ", ", id_ok)
-        let ok1 = ssa_next_tmp(mut st, "icg_a1")
-        ssa_ir_ln5(mut out, ok1, " = and i1 ", ok0, ", ", is_obj)
-        ssa_ir_cond_br(mut out, ok1, chk_lbl, miss_lbl)
-        ssa_ir_label(mut out, chk_lbl)
-        let masked = ssa_next_tmp(mut st, "icg_mp")
-        ssa_ir_ln4(mut out, masked, " = and i64 ", obj_i64, ", 281474976710655")
-        let pobj = ssa_next_tmp(mut st, "icg_p")
-        ssa_ir_ln4(mut out, pobj, " = inttoptr i64 ", masked, " to ptr")
-        let fbp = ssa_next_tmp(mut st, "icg_fbp")
-        ssa_ir_ln4(mut out, fbp, " = getelementptr inbounds i8, ptr ", pobj, ", i64 16")
-        let fb = ssa_next_tmp(mut st, "icg_fb")
-        ssa_ir_ln3(mut out, fb, " = load i8, ptr ", fbp)
-        let exb = ssa_next_tmp(mut st, "icg_eb")
-        ssa_ir_ln4(mut out, exb, " = and i8 ", fb, ", 8")
-        let not_ex = ssa_icmp(mut out, mut st, "icg_nx", "eq", "i8", exb, "0")
-        let slot_p = ssa_next_tmp(mut st, "icg_sl")
-        ssa_ir_assign_t(mut out, slot_p, "getelementptr inbounds %JamIcSlot, ptr ")
-        out.push(ic_tab); out.push(", i64 "); ssa_ir_push_u32(mut out, site_id); out.push("\n")
-        let skp = ssa_gep_field(mut out, mut st, "icg_skp", "%JamIcSlot", slot_p, 2u32)
-        let sk = ssa_next_tmp(mut st, "icg_sk")
-        ssa_ir_ln3(mut out, sk, " = load i16, ptr ", skp)
-        let sk_ok = ssa_icmp(mut out, mut st, "icg_sko", "eq", "i16", sk, "1")
-        let ssp = ssa_gep_field(mut out, mut st, "icg_ssp", "%JamIcSlot", slot_p, 0u32)
-        let ss = ssa_next_tmp(mut st, "icg_ss")
-        ssa_ir_ln3(mut out, ss, " = load ptr, ptr ", ssp)
-        let psp = ssa_next_tmp(mut st, "icg_psp")
-        ssa_ir_ln4(mut out, psp, " = getelementptr inbounds i8, ptr ", pobj, ", i64 24")
-        let ps = ssa_next_tmp(mut st, "icg_ps")
-        ssa_ir_ln3(mut out, ps, " = load ptr, ptr ", psp)
-        let sh_eq = ssa_icmp(mut out, mut st, "icg_se", "eq", "ptr", ps, ss)
-        let h0 = ssa_next_tmp(mut st, "icg_h0")
-        ssa_ir_ln5(mut out, h0, " = and i1 ", not_ex, ", ", sk_ok)
-        let h1 = ssa_next_tmp(mut st, "icg_h1")
-        ssa_ir_ln5(mut out, h1, " = and i1 ", h0, ", ", sh_eq)
-        let hit_e = ssa_expect_i1(mut out, mut st, "icg_he", h1, true)
-        ssa_ir_cond_br(mut out, hit_e, hit_lbl, miss_lbl)
-        ssa_ir_label(mut out, hit_lbl)
-        let prp_p = ssa_next_tmp(mut st, "icg_prp")
-        ssa_ir_ln4(mut out, prp_p, " = getelementptr inbounds i8, ptr ", pobj, ", i64 32")
-        let prp = ssa_next_tmp(mut st, "icg_pr")
-        ssa_ir_ln3(mut out, prp, " = load ptr, ptr ", prp_p)
-        let idp = ssa_gep_field(mut out, mut st, "icg_idp", "%JamIcSlot", slot_p, 1u32)
-        let pidx32 = ssa_next_tmp(mut st, "icg_pi32")
-        ssa_ir_ln3(mut out, pidx32, " = load i32, ptr ", idp)
-        let pidx64 = ssa_next_tmp(mut st, "icg_pi64")
-        ssa_ir_ln4(mut out, pidx64, " = zext i32 ", pidx32, " to i64")
-        let byte_off = ssa_next_tmp(mut st, "icg_bo")
-        ssa_ir_ln4(mut out, byte_off, " = shl i64 ", pidx64, ", 4")
-        let val_p = ssa_next_tmp(mut st, "icg_vp")
-        ssa_ir_ln5(mut out, val_p, " = getelementptr inbounds i8, ptr ", prp, ", i64 ", byte_off)
-        let raw_v = ssa_next_tmp(mut st, "icg_rv")
-        ssa_ir_ln3(mut out, raw_v, " = load i64, ptr ", val_p)
-        let vhi = ssa_next_tmp(mut st, "icg_vh")
-        ssa_ir_ln4(mut out, vhi, " = lshr i64 ", raw_v, ", 48")
-        let vsub = ssa_next_tmp(mut st, "icg_vs")
-        ssa_ir_ln4(mut out, vsub, " = sub i64 ", vhi, ", 65521")
-        let is_rc = ssa_icmp(mut out, mut st, "icg_rc", "ule", "i64", vsub, "6")
-        ssa_ir_cond_br(mut out, is_rc, dup_lbl, join_lbl)
-        ssa_ir_label(mut out, dup_lbl)
-        let dfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
-        let dup_v = ssa_next_tmp(mut st, "icg_dv")
-        ssa_ir_assign_t(mut out, dup_v, "call i64 ")
-        out.push(dfn); out.push("(ptr %ctx, i64 "); out.push(raw_v); out.push(")\n")
-        ssa_ir_br(mut out, join_lbl)
+        let (val_lbl, raw_v) = ssa_emit_pic_lookup_raw(mut out, mut st, site_id, obj_i64, miss_lbl)
+        let is_borrowed = st.borrowed_ic_gets.contains(dst)
+            || tv.rc == .Borrowed
+            || dst_ty == "i1" || dst_ty == "i32" || dst_ty == "double"
+        let dup_v = ""
+        if is_borrowed {
+            ssa_ir_br(mut out, join_lbl)
+        } else {
+            let is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, raw_v)
+            ssa_ir_cond_br(mut out, is_rc, dup_lbl, join_lbl)
+            ssa_ir_label(mut out, dup_lbl)
+            let dfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
+            dup_v = ssa_next_tmp(mut st, "icg_dv")
+            ssa_ir_assign_t(mut out, dup_v, "call i64 ")
+            out.push(dfn); out.push("(ptr %ctx, i64 "); out.push(raw_v); out.push(")\n")
+            ssa_ir_br(mut out, join_lbl)
+        }
         ssa_ir_label(mut out, miss_lbl)
         st.cur_lbl = miss_lbl.clone()
         let miss_v = ssa_next_tmp(mut st, "icg_mv")
@@ -2244,8 +2629,10 @@ priv fn ssa_emit_ic_get(
         st.cur_lbl = move join_lbl
         let merged = ssa_next_tmp(mut st, "icg_mg")
         ssa_ir_assign_t(mut out, merged, "phi i64 [ ")
-        out.push(raw_v); out.push(", %"); out.push(hit_lbl)
-        out.push(" ], [ "); out.push(dup_v); out.push(", %"); out.push(dup_lbl)
+        out.push(raw_v); out.push(", %"); out.push(val_lbl)
+        if !is_borrowed {
+            out.push(" ], [ "); out.push(dup_v); out.push(", %"); out.push(dup_lbl)
+        }
         out.push(" ], [ "); out.push(miss_v); out.push(", %"); out.push(miss_end); out.push(" ]\n")
         if dst_ty == dyn_ty {
             ssa_emit_assign_from(mut out, mut st, dst, dst_ty, merged)
@@ -2302,7 +2689,8 @@ priv fn ssa_emit_ic_set(
         let seq = st.tmp_seq; st.tmp_seq += 1
         let chk_lbl = "ics_c_"; ssa_ir_push_u64(mut chk_lbl, seq)
         let hit_lbl = "ics_h_"; ssa_ir_push_u64(mut hit_lbl, seq)
-        let st_lbl = "ics_w_"; ssa_ir_push_u64(mut st_lbl, seq)
+        let fl_lbl = "ics_f_"; ssa_ir_push_u64(mut fl_lbl, seq)
+        let wr_lbl = "ics_w_"; ssa_ir_push_u64(mut wr_lbl, seq)
         let miss_lbl = "ics_m_"; ssa_ir_push_u64(mut miss_lbl, seq)
         let done_lbl = "ics_j_"; ssa_ir_push_u64(mut done_lbl, seq)
         let ic_tab = if !st.ic_table_ptr.is_empty() { st.ic_table_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_TABLE, "ptr", 8u32) }
@@ -2312,60 +2700,96 @@ priv fn ssa_emit_ic_set(
         let ohi = ssa_next_tmp(mut st, "ics_oh")
         ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
         let is_obj = ssa_icmp(mut out, mut st, "ics_io", "eq", "i64", ohi, "65527")
-        let vhi = ssa_next_tmp(mut st, "ics_vh")
-        ssa_ir_ln4(mut out, vhi, " = lshr i64 ", val_i64, ", 48")
-        let vsub = ssa_next_tmp(mut st, "ics_vs")
-        ssa_ir_ln4(mut out, vsub, " = sub i64 ", vhi, ", 65521")
-        let val_norc = ssa_icmp(mut out, mut st, "ics_vn", "ugt", "i64", vsub, "6")
         let ok0 = ssa_next_tmp(mut st, "ics_a0")
         ssa_ir_ln5(mut out, ok0, " = and i1 ", tab_ok, ", ", id_ok)
         let ok1 = ssa_next_tmp(mut st, "ics_a1")
-        ssa_ir_ln5(mut out, ok1, " = and i1 ", is_obj, ", ", val_norc)
-        let ok2 = ssa_next_tmp(mut st, "ics_a2")
-        ssa_ir_ln5(mut out, ok2, " = and i1 ", ok0, ", ", ok1)
-        ssa_ir_cond_br(mut out, ok2, chk_lbl, miss_lbl)
+        ssa_ir_ln5(mut out, ok1, " = and i1 ", ok0, ", ", is_obj)
+        ssa_ir_cond_br(mut out, ok1, chk_lbl, miss_lbl)
+
         ssa_ir_label(mut out, chk_lbl)
-        let masked = ssa_next_tmp(mut st, "ics_mp")
-        ssa_ir_ln4(mut out, masked, " = and i64 ", obj_i64, ", 281474976710655")
-        let pobj = ssa_next_tmp(mut st, "ics_p")
-        ssa_ir_ln4(mut out, pobj, " = inttoptr i64 ", masked, " to ptr")
-        let fbp = ssa_next_tmp(mut st, "ics_fbp")
-        ssa_ir_ln4(mut out, fbp, " = getelementptr inbounds i8, ptr ", pobj, ", i64 16")
-        let fb = ssa_next_tmp(mut st, "ics_fb")
-        ssa_ir_ln3(mut out, fb, " = load i8, ptr ", fbp)
+        let pobj = ssa_emit_nanbox_unmask_obj(mut out, mut st, obj_i64)
+        let (fb, _) = ssa_emit_load_obj_flags_cid(mut out, mut st, pobj)
+        // Require !is_exotic (bit 3) && !is_prototype (bit 0) && shape != null && prop != null
         let exb = ssa_next_tmp(mut st, "ics_eb")
         ssa_ir_ln4(mut out, exb, " = and i8 ", fb, ", 9")
         let ok_fl = ssa_icmp(mut out, mut st, "ics_of", "eq", "i8", exb, "0")
+        let ps = ssa_emit_load_ptr_at(mut out, mut st, pobj, "24")
+        let prp = ssa_emit_load_ptr_at(mut out, mut st, pobj, "32")
+        let sh_nn = ssa_icmp(mut out, mut st, "ics_sn", "ne", "ptr", ps, "null")
+        let prp_nn = ssa_icmp(mut out, mut st, "ics_pn", "ne", "ptr", prp, "null")
+        let p0 = ssa_next_tmp(mut st, "ics_p0")
+        ssa_ir_ln5(mut out, p0, " = and i1 ", ok_fl, ", ", sh_nn)
+        let p1 = ssa_next_tmp(mut st, "ics_p1")
+        ssa_ir_ln5(mut out, p1, " = and i1 ", p0, ", ", prp_nn)
         let slot_p = ssa_next_tmp(mut st, "ics_sl")
         ssa_ir_assign_t(mut out, slot_p, "getelementptr inbounds %JamIcSlot, ptr ")
         out.push(ic_tab); out.push(", i64 "); ssa_ir_push_u32(mut out, site_id); out.push("\n")
-        let skp = ssa_gep_field(mut out, mut st, "ics_skp", "%JamIcSlot", slot_p, 2u32)
-        let sk = ssa_next_tmp(mut st, "ics_sk")
-        ssa_ir_ln3(mut out, sk, " = load i16, ptr ", skp)
-        let sk_ok = ssa_icmp(mut out, mut st, "ics_sko", "eq", "i16", sk, "2")
-        let ssp = ssa_gep_field(mut out, mut st, "ics_ssp", "%JamIcSlot", slot_p, 0u32)
-        let ss = ssa_next_tmp(mut st, "ics_ss")
-        ssa_ir_ln3(mut out, ss, " = load ptr, ptr ", ssp)
-        let psp = ssa_next_tmp(mut st, "ics_psp")
-        ssa_ir_ln4(mut out, psp, " = getelementptr inbounds i8, ptr ", pobj, ", i64 24")
-        let ps = ssa_next_tmp(mut st, "ics_ps")
-        ssa_ir_ln3(mut out, ps, " = load ptr, ptr ", psp)
-        let sh_eq = ssa_icmp(mut out, mut st, "ics_se", "eq", "ptr", ps, ss)
-        let h0 = ssa_next_tmp(mut st, "ics_h0")
-        ssa_ir_ln5(mut out, h0, " = and i1 ", ok_fl, ", ", sk_ok)
-        let h1 = ssa_next_tmp(mut st, "ics_h1")
-        ssa_ir_ln5(mut out, h1, " = and i1 ", h0, ", ", sh_eq)
-        let hit_e = ssa_expect_i1(mut out, mut st, "ics_he", h1, true)
-        ssa_ir_cond_br(mut out, hit_e, hit_lbl, miss_lbl)
+        let w0_lbl = "ics_w0_"; ssa_ir_push_u64(mut w0_lbl, seq)
+        ssa_ir_cond_br(mut out, p1, w0_lbl, miss_lbl)
+
+        // 4-way PIC probe matching shape && kind == 2u (own writable data property)
+        let w_lbls: Vec<str> = []
+        let w_pidxs: Vec<str> = []
+        for w in 0u32..4u32 {
+            let wlbl = "ics_w"
+            ssa_ir_push_u32(mut wlbl, w)
+            wlbl.push("_")
+            ssa_ir_push_u64(mut wlbl, seq)
+            let nl = "ics_w"
+            ssa_ir_push_u32(mut nl, w + 1u32)
+            nl.push("_")
+            ssa_ir_push_u64(mut nl, seq)
+            ssa_ir_label(mut out, wlbl)
+            let fbase = w * 4u32
+            let ssp = ssa_gep_field(mut out, mut st, "ics_sp", "%JamIcSlot", slot_p, fbase)
+            let ss = ssa_next_tmp(mut st, "ics_ss")
+            ssa_ir_ln3(mut out, ss, " = load ptr, ptr ", ssp)
+            let sh_eq = ssa_icmp(mut out, mut st, "ics_se", "eq", "ptr", ps, ss)
+            let kip = ssa_gep_field(mut out, mut st, "ics_kp", "%JamIcSlot", slot_p, fbase + 2u32)
+            let kv = ssa_next_tmp(mut st, "ics_k")
+            ssa_ir_ln3(mut out, kv, " = load i16, ptr ", kip)
+            let k_ok = ssa_icmp(mut out, mut st, "ics_ko", "eq", "i16", kv, "2")
+            let h = ssa_next_tmp(mut st, "ics_hm")
+            ssa_ir_ln5(mut out, h, " = and i1 ", sh_eq, ", ", k_ok)
+            let mlbl = "ics_m"
+            ssa_ir_push_u32(mut mlbl, w)
+            mlbl.push("_")
+            ssa_ir_push_u64(mut mlbl, seq)
+            if w < 3u32 {
+                ssa_ir_cond_br(mut out, h, mlbl, nl)
+            } else {
+                ssa_ir_cond_br(mut out, h, mlbl, miss_lbl)
+            }
+            ssa_ir_label(mut out, mlbl)
+            let pip = ssa_gep_field(mut out, mut st, "ics_pip", "%JamIcSlot", slot_p, fbase + 1u32)
+            let pi_v = ssa_next_tmp(mut st, "ics_pi")
+            ssa_ir_ln3(mut out, pi_v, " = load i32, ptr ", pip)
+            ssa_ir_br(mut out, hit_lbl)
+            w_lbls.push(move mlbl)
+            w_pidxs.push(move pi_v)
+        }
+
         ssa_ir_label(mut out, hit_lbl)
-        let prp_p = ssa_next_tmp(mut st, "ics_prp")
-        ssa_ir_ln4(mut out, prp_p, " = getelementptr inbounds i8, ptr ", pobj, ", i64 32")
-        let prp = ssa_next_tmp(mut st, "ics_pr")
-        ssa_ir_ln3(mut out, prp, " = load ptr, ptr ", prp_p)
-        let idp = ssa_gep_field(mut out, mut st, "ics_idp", "%JamIcSlot", slot_p, 1u32)
-        let pidx32 = ssa_next_tmp(mut st, "ics_pi32")
-        ssa_ir_ln3(mut out, pidx32, " = load i32, ptr ", idp)
-        let pidx64 = ssa_next_tmp(mut st, "ics_pi64")
+        let pidx32 = ssa_next_tmp(mut st, "ics_idx")
+        ssa_ir_assign_t(mut out, pidx32, "phi i32 ")
+        for w in 0..4 {
+            if w > 0 { out.push(", ") }
+            out.push("[ "); out.push(w_pidxs[w]); out.push(", %"); out.push(w_lbls[w]); out.push(" ]")
+        }
+        out.push("\n")
+        // Verify prop_idx < sh->prop_count and (flags & (TMASK|LENGTH|WRITABLE)) == WRITABLE (58 -> 2).
+        let pcnt = ssa_emit_load_i32_at(mut out, mut st, ps, "32")
+        let inb = ssa_icmp(mut out, mut st, "ics_ib", "ult", "i32", pidx32, pcnt)
+        ssa_ir_cond_br(mut out, inb, fl_lbl, miss_lbl)
+        ssa_ir_label(mut out, fl_lbl)
+        let pf = ssa_emit_shape_prop_flags(mut out, mut st, ps, pidx32)
+        let pf_m = ssa_next_tmp(mut st, "ics_pm")
+        ssa_ir_ln4(mut out, pf_m, " = and i32 ", pf, ", 58")
+        let pf_ok = ssa_icmp(mut out, mut st, "ics_pw", "eq", "i32", pf_m, "2")
+        ssa_ir_cond_br(mut out, pf_ok, wr_lbl, miss_lbl)
+
+        ssa_ir_label(mut out, wr_lbl)
+        let pidx64 = ssa_next_tmp(mut st, "ics_i6")
         ssa_ir_ln4(mut out, pidx64, " = zext i32 ", pidx32, " to i64")
         let byte_off = ssa_next_tmp(mut st, "ics_bo")
         ssa_ir_ln4(mut out, byte_off, " = shl i64 ", pidx64, ", 4")
@@ -2373,15 +2797,9 @@ priv fn ssa_emit_ic_set(
         ssa_ir_ln5(mut out, val_p, " = getelementptr inbounds i8, ptr ", prp, ", i64 ", byte_off)
         let old_v = ssa_next_tmp(mut st, "ics_ov")
         ssa_ir_ln3(mut out, old_v, " = load i64, ptr ", val_p)
-        let old_hi = ssa_next_tmp(mut st, "ics_oh2")
-        ssa_ir_ln4(mut out, old_hi, " = lshr i64 ", old_v, ", 48")
-        let old_sub = ssa_next_tmp(mut st, "ics_os2")
-        ssa_ir_ln4(mut out, old_sub, " = sub i64 ", old_hi, ", 65521")
-        let old_norc = ssa_icmp(mut out, mut st, "ics_on", "ugt", "i64", old_sub, "6")
-        ssa_ir_cond_br(mut out, old_norc, st_lbl, miss_lbl)
-        ssa_ir_label(mut out, st_lbl)
-        ssa_ir_ln4(mut out, "store i64 ", val_i64, ", ptr ", val_p)
+        ssa_emit_slot_store_rc(mut out, mut st, val_p, old_v, val_i64, miss_lbl)
         ssa_ir_br(mut out, done_lbl)
+
         ssa_ir_label(mut out, miss_lbl)
         st.cur_lbl = miss_lbl.clone()
         let rc = ssa_next_tmp(mut st, "ic_set_rc")
@@ -2429,8 +2847,40 @@ priv fn ssa_emit_ic_call_method(
     let recv_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(recv), ssa_val_ty(st, recv))
     let (name_p, name_l) = ssa_emit_str_const_parts(mut out, mut st, name_id)
     let argv_p = ssa_emit_argv_array(mut out, mut st, args)
-    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
     let dyn_ty = ssa_valrep_llvm_ty(st.rep)
+    if st.rep == .NanBox64 && site_id != 0xFFFFFFFFu32 {
+        let seq = st.tmp_seq; st.tmp_seq += 1
+        let miss_lbl = "icm_m_"; ssa_ir_push_u64(mut miss_lbl, seq)
+        let join_lbl = "icm_j_"; ssa_ir_push_u64(mut join_lbl, seq)
+        let (_, fn_v) = ssa_emit_pic_lookup_raw(mut out, mut st, site_id, recv_i64, miss_lbl)
+        let (hit_end, hit_v) = ssa_emit_try_direct_aot_call(mut out, mut st, fn_v, recv_i64, args.len(), argv_p, true, miss_lbl)
+        ssa_ir_br(mut out, join_lbl)
+        ssa_ir_label(mut out, miss_lbl)
+        st.cur_lbl = miss_lbl.clone()
+        let hfn_m = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+        let miss_v = ssa_next_tmp(mut st, "icm_mv")
+        ssa_ir_assign_t(mut out, miss_v, "call i64 ")
+        out.push(hfn_m); out.push("(ptr %ctx, i32 "); ssa_ir_push_u32(mut out, site_id)
+        out.push(", i64 "); out.push(recv_i64); out.push(", ptr "); out.push(name_p); out.push(", i64 "); out.push(name_l)
+        out.push(", i32 "); ssa_ir_push_u64(mut out, args.len()); out.push(", ptr "); out.push(argv_p); out.push(")\n")
+        let miss_end = st.cur_lbl.clone()
+        ssa_ir_br(mut out, join_lbl)
+        ssa_ir_label(mut out, join_lbl)
+        st.cur_lbl = move join_lbl
+        let merged = ssa_next_tmp(mut st, "icm_mg")
+        ssa_ir_assign_t(mut out, merged, "phi i64 [ ")
+        out.push(hit_v); out.push(", %"); out.push(hit_end)
+        out.push(" ], [ "); out.push(miss_v); out.push(", %"); out.push(miss_end); out.push(" ]\n")
+        if dst_ty == dyn_ty {
+            ssa_emit_assign_from(mut out, mut st, dst, dst_ty, merged)
+        } else {
+            let ub = ssa_emit_unbox_expr(mut out, mut st, merged, dst_ty)
+            ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ub)
+        }
+        ssa_emit_exc_check(mut out, mut st)
+        return
+    }
+    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
     if dst_ty == dyn_ty {
         ssa_ir_assign_v(mut out, dst, "call i64 ")
         out.push(hfn)
@@ -3416,17 +3866,164 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             ssa_record_val(mut st, dst, tv, dst_ty)
             let obj_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(obj), ssa_val_ty(st, obj))
             let key_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(key), ssa_val_ty(st, key))
-            let raw = ssa_emit_rt_op(mut out, mut st, 6u32, obj_i64, key_i64, "0", "null")
-            let c = ssa_emit_coerce(mut out, mut st, raw, "i64", dst_ty)
-            ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
-            ssa_emit_exc_check(mut out, mut st)
+            if st.rep == .NanBox64 {
+                let seq = st.tmp_seq; st.tmp_seq += 1
+                let c_lbl = "ige_c_"; ssa_ir_push_u64(mut c_lbl, seq)
+                let h_lbl = "ige_h_"; ssa_ir_push_u64(mut h_lbl, seq)
+                let l_lbl = "ige_l_"; ssa_ir_push_u64(mut l_lbl, seq)
+                let d_lbl = "ige_d_"; ssa_ir_push_u64(mut d_lbl, seq)
+                let m_lbl = "ige_m_"; ssa_ir_push_u64(mut m_lbl, seq)
+                let j_lbl = "ige_j_"; ssa_ir_push_u64(mut j_lbl, seq)
+                let ohi = ssa_next_tmp(mut st, "ige_oh")
+                ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
+                let khi = ssa_next_tmp(mut st, "ige_kh")
+                ssa_ir_ln4(mut out, khi, " = lshr i64 ", key_i64, ", 48")
+                let is_obj = ssa_icmp(mut out, mut st, "ige_io", "eq", "i64", ohi, "65527")
+                let is_int = ssa_icmp(mut out, mut st, "ige_ii", "eq", "i64", khi, "65528")
+                let ok0 = ssa_next_tmp(mut st, "ige_a0")
+                ssa_ir_ln5(mut out, ok0, " = and i1 ", is_obj, ", ", is_int)
+                ssa_ir_cond_br(mut out, ok0, c_lbl, m_lbl)
+                ssa_ir_label(mut out, c_lbl)
+                let pobj = ssa_emit_nanbox_unmask_obj(mut out, mut st, obj_i64)
+                let (fb, cid) = ssa_emit_load_obj_flags_cid(mut out, mut st, pobj)
+                // Strictly require class_id == JS_CLASS_ARRAY (2) && fast_array == 1 (never TypedArray/arguments!).
+                let is_arr = ssa_icmp(mut out, mut st, "ige_ca", "eq", "i16", cid, "2")
+                let fab = ssa_next_tmp(mut st, "ige_fa")
+                ssa_ir_ln4(mut out, fab, " = and i8 ", fb, ", 16")
+                let is_fa = ssa_icmp(mut out, mut st, "ige_fb", "ne", "i8", fab, "0")
+                let ok1 = ssa_next_tmp(mut st, "ige_a1")
+                ssa_ir_ln5(mut out, ok1, " = and i1 ", is_arr, ", ", is_fa)
+                ssa_ir_cond_br(mut out, ok1, h_lbl, m_lbl)
+                ssa_ir_label(mut out, h_lbl)
+                let vals = ssa_emit_load_ptr_at(mut out, mut st, pobj, "56")
+                let cnt = ssa_emit_load_i32_at(mut out, mut st, pobj, "64")
+                let idx = ssa_next_tmp(mut st, "ige_ix")
+                ssa_ir_ln4(mut out, idx, " = trunc i64 ", key_i64, " to i32")
+                let v_nn = ssa_icmp(mut out, mut st, "ige_vn", "ne", "ptr", vals, "null")
+                let in_b = ssa_icmp(mut out, mut st, "ige_ib", "ult", "i32", idx, cnt)
+                let ok2 = ssa_next_tmp(mut st, "ige_a2")
+                ssa_ir_ln5(mut out, ok2, " = and i1 ", v_nn, ", ", in_b)
+                ssa_ir_cond_br(mut out, ok2, l_lbl, m_lbl)
+                ssa_ir_label(mut out, l_lbl)
+                let idx64 = ssa_next_tmp(mut st, "ige_i6")
+                ssa_ir_ln4(mut out, idx64, " = zext i32 ", idx, " to i64")
+                let ep = ssa_next_tmp(mut st, "ige_ep")
+                ssa_ir_ln5(mut out, ep, " = getelementptr inbounds i64, ptr ", vals, ", i64 ", idx64)
+                let rv = ssa_next_tmp(mut st, "ige_rv")
+                ssa_ir_ln3(mut out, rv, " = load i64, ptr ", ep)
+                let rhi = ssa_next_tmp(mut st, "ige_rh")
+                ssa_ir_ln4(mut out, rhi, " = lshr i64 ", rv, ", 48")
+                let not_hole = ssa_icmp(mut out, mut st, "ige_nh", "ne", "i64", rhi, "65532")
+                let ok_lbl = "ige_o_"; ssa_ir_push_u64(mut ok_lbl, seq)
+                ssa_ir_cond_br(mut out, not_hole, ok_lbl, m_lbl)
+                ssa_ir_label(mut out, ok_lbl)
+                let skip_dup = tv.rc == .Borrowed || dst_ty == "i1" || dst_ty == "i32" || dst_ty == "double"
+                let dv = ""
+                if skip_dup {
+                    ssa_ir_br(mut out, j_lbl)
+                } else {
+                    let is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, rv)
+                    ssa_ir_cond_br(mut out, is_rc, d_lbl, j_lbl)
+                    ssa_ir_label(mut out, d_lbl)
+                    let dfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
+                    dv = ssa_next_tmp(mut st, "ige_dv")
+                    ssa_ir_assign_t(mut out, dv, "call i64 ")
+                    out.push(dfn); out.push("(ptr %ctx, i64 "); out.push(rv); out.push(")\n")
+                    ssa_ir_br(mut out, j_lbl)
+                }
+                ssa_ir_label(mut out, m_lbl)
+                st.cur_lbl = m_lbl.clone()
+                let mv = ssa_emit_rt_op(mut out, mut st, 6u32, obj_i64, key_i64, "0", "null")
+                ssa_emit_exc_check(mut out, mut st)
+                let mend = st.cur_lbl.clone()
+                ssa_ir_br(mut out, j_lbl)
+                ssa_ir_label(mut out, j_lbl)
+                st.cur_lbl = move j_lbl
+                let mg = ssa_next_tmp(mut st, "ige_mg")
+                ssa_ir_assign_t(mut out, mg, "phi i64 [ ")
+                out.push(rv); out.push(", %"); out.push(ok_lbl)
+                if !skip_dup {
+                    out.push(" ], [ "); out.push(dv); out.push(", %"); out.push(d_lbl)
+                }
+                out.push(" ], [ "); out.push(mv); out.push(", %"); out.push(mend); out.push(" ]\n")
+                let c = ssa_emit_coerce(mut out, mut st, mg, "i64", dst_ty)
+                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+            } else {
+                let raw = ssa_emit_rt_op(mut out, mut st, 6u32, obj_i64, key_i64, "0", "null")
+                let c = ssa_emit_coerce(mut out, mut st, raw, "i64", dst_ty)
+                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+                ssa_emit_exc_check(mut out, mut st)
+            }
         },
         .IcSetElem { site_id: _, obj, key, val } => {
             let obj_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(obj), ssa_val_ty(st, obj))
             let key_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(key), ssa_val_ty(st, key))
-            let argv_p = ssa_emit_argv_array(mut out, mut st, [val])
-            let _ = ssa_emit_rt_op(mut out, mut st, 7u32, obj_i64, key_i64, "1", argv_p)
-            ssa_emit_exc_check(mut out, mut st)
+            if st.rep == .NanBox64 {
+                let val_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val))
+                let seq = st.tmp_seq; st.tmp_seq += 1
+                let c_lbl = "ise_c_"; ssa_ir_push_u64(mut c_lbl, seq)
+                let h_lbl = "ise_h_"; ssa_ir_push_u64(mut h_lbl, seq)
+                let w_lbl = "ise_w_"; ssa_ir_push_u64(mut w_lbl, seq)
+                let m_lbl = "ise_m_"; ssa_ir_push_u64(mut m_lbl, seq)
+                let j_lbl = "ise_j_"; ssa_ir_push_u64(mut j_lbl, seq)
+                let ohi = ssa_next_tmp(mut st, "ise_oh")
+                ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
+                let khi = ssa_next_tmp(mut st, "ise_kh")
+                ssa_ir_ln4(mut out, khi, " = lshr i64 ", key_i64, ", 48")
+                let is_obj = ssa_icmp(mut out, mut st, "ise_io", "eq", "i64", ohi, "65527")
+                let is_int = ssa_icmp(mut out, mut st, "ise_ii", "eq", "i64", khi, "65528")
+                let ok0 = ssa_next_tmp(mut st, "ise_a0")
+                ssa_ir_ln5(mut out, ok0, " = and i1 ", is_obj, ", ", is_int)
+                ssa_ir_cond_br(mut out, ok0, c_lbl, m_lbl)
+                ssa_ir_label(mut out, c_lbl)
+                let pobj = ssa_emit_nanbox_unmask_obj(mut out, mut st, obj_i64)
+                let (fb, cid) = ssa_emit_load_obj_flags_cid(mut out, mut st, pobj)
+                // Strictly require class_id == JS_CLASS_ARRAY (2) && fast_array == 1 && extensible == 1.
+                let is_arr = ssa_icmp(mut out, mut st, "ise_ca", "eq", "i16", cid, "2")
+                let fab = ssa_next_tmp(mut st, "ise_fa")
+                ssa_ir_ln4(mut out, fab, " = and i8 ", fb, ", 18")
+                let is_fe = ssa_icmp(mut out, mut st, "ise_fb", "eq", "i8", fab, "18")
+                let ok1 = ssa_next_tmp(mut st, "ise_a1")
+                ssa_ir_ln5(mut out, ok1, " = and i1 ", is_arr, ", ", is_fe)
+                ssa_ir_cond_br(mut out, ok1, h_lbl, m_lbl)
+                ssa_ir_label(mut out, h_lbl)
+                let vals = ssa_emit_load_ptr_at(mut out, mut st, pobj, "56")
+                let cnt = ssa_emit_load_i32_at(mut out, mut st, pobj, "64")
+                let idx = ssa_next_tmp(mut st, "ise_ix")
+                ssa_ir_ln4(mut out, idx, " = trunc i64 ", key_i64, " to i32")
+                let v_nn = ssa_icmp(mut out, mut st, "ise_vn", "ne", "ptr", vals, "null")
+                let in_b = ssa_icmp(mut out, mut st, "ise_ib", "ult", "i32", idx, cnt)
+                let ok2 = ssa_next_tmp(mut st, "ise_a2")
+                ssa_ir_ln5(mut out, ok2, " = and i1 ", v_nn, ", ", in_b)
+                ssa_ir_cond_br(mut out, ok2, w_lbl, m_lbl)
+                ssa_ir_label(mut out, w_lbl)
+                let idx64 = ssa_next_tmp(mut st, "ise_i6")
+                ssa_ir_ln4(mut out, idx64, " = zext i32 ", idx, " to i64")
+                let ep = ssa_next_tmp(mut st, "ise_ep")
+                ssa_ir_ln5(mut out, ep, " = getelementptr inbounds i64, ptr ", vals, ", i64 ", idx64)
+                let old_v = ssa_next_tmp(mut st, "ise_ov")
+                ssa_ir_ln3(mut out, old_v, " = load i64, ptr ", ep)
+                let old_hi = ssa_next_tmp(mut st, "ise_rh")
+                ssa_ir_ln4(mut out, old_hi, " = lshr i64 ", old_v, ", 48")
+                let not_hole = ssa_icmp(mut out, mut st, "ise_nh", "ne", "i64", old_hi, "65532")
+                let st_lbl = "ise_s_"; ssa_ir_push_u64(mut st_lbl, seq)
+                ssa_ir_cond_br(mut out, not_hole, st_lbl, m_lbl)
+                ssa_ir_label(mut out, st_lbl)
+                ssa_emit_slot_store_rc(mut out, mut st, ep, old_v, val_i64, m_lbl)
+                ssa_ir_br(mut out, j_lbl)
+                ssa_ir_label(mut out, m_lbl)
+                st.cur_lbl = m_lbl.clone()
+                let argv_p = ssa_emit_argv_array(mut out, mut st, [val])
+                let _ = ssa_emit_rt_op(mut out, mut st, 7u32, obj_i64, key_i64, "1", argv_p)
+                ssa_emit_exc_check(mut out, mut st)
+                ssa_ir_br(mut out, j_lbl)
+                ssa_ir_label(mut out, j_lbl)
+                st.cur_lbl = move j_lbl
+            } else {
+                let argv_p = ssa_emit_argv_array(mut out, mut st, [val])
+                let _ = ssa_emit_rt_op(mut out, mut st, 7u32, obj_i64, key_i64, "1", argv_p)
+                ssa_emit_exc_check(mut out, mut st)
+            }
         },
         .IcCallMethod { dst, site_id, recv, name_id, args, tv } => {
             ssa_emit_ic_call_method(mut out, mut st, dst, site_id, recv, name_id, args, tv)
@@ -3737,9 +4334,100 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             let aty = ssa_val_ty(st, arr)
             if aty == "i64" {
                 ssa_record_val(mut st, dst, tv, dyn_ty)
+                let arr_i64 = ssa_ir_val_name(arr)
                 let bv = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val))
-                let r = ssa_emit_rt_op(mut out, mut st, 4u32, ssa_ir_val_name(arr), bv, "0", "null")
-                ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, r)
+                if st.rep == .NanBox64 {
+                    let seq = st.tmp_seq; st.tmp_seq += 1
+                    let c_lbl = "apf_c_"; ssa_ir_push_u64(mut c_lbl, seq)
+                    let s_lbl = "apf_s_"; ssa_ir_push_u64(mut s_lbl, seq)
+                    let p_lbl = "apf_p_"; ssa_ir_push_u64(mut p_lbl, seq)
+                    let w_lbl = "apf_w_"; ssa_ir_push_u64(mut w_lbl, seq)
+                    let m_lbl = "apf_m_"; ssa_ir_push_u64(mut m_lbl, seq)
+                    let j_lbl = "apf_j_"; ssa_ir_push_u64(mut j_lbl, seq)
+                    let ohi = ssa_next_tmp(mut st, "apf_oh")
+                    ssa_ir_ln4(mut out, ohi, " = lshr i64 ", arr_i64, ", 48")
+                    let is_obj = ssa_icmp(mut out, mut st, "apf_io", "eq", "i64", ohi, "65527")
+                    ssa_ir_cond_br(mut out, is_obj, c_lbl, m_lbl)
+                    ssa_ir_label(mut out, c_lbl)
+                    let pobj = ssa_emit_nanbox_unmask_obj(mut out, mut st, arr_i64)
+                    let (fb, cid) = ssa_emit_load_obj_flags_cid(mut out, mut st, pobj)
+                    // Require class_id == JS_CLASS_ARRAY (2) && fast_array == 1 && extensible == 1
+                    let is_arr = ssa_icmp(mut out, mut st, "apf_ca", "eq", "i16", cid, "2")
+                    let fab = ssa_next_tmp(mut st, "apf_fa")
+                    ssa_ir_ln4(mut out, fab, " = and i8 ", fb, ", 18")
+                    let is_fe = ssa_icmp(mut out, mut st, "apf_fe", "eq", "i8", fab, "18")
+                    let sh = ssa_emit_load_ptr_at(mut out, mut st, pobj, "24")
+                    let prp = ssa_emit_load_ptr_at(mut out, mut st, pobj, "32")
+                    let sh_nn = ssa_icmp(mut out, mut st, "apf_sn", "ne", "ptr", sh, "null")
+                    let prp_nn = ssa_icmp(mut out, mut st, "apf_pn", "ne", "ptr", prp, "null")
+                    let g0 = ssa_next_tmp(mut st, "apf_g0")
+                    ssa_ir_ln5(mut out, g0, " = and i1 ", is_arr, ", ", is_fe)
+                    let g1 = ssa_next_tmp(mut st, "apf_g1")
+                    ssa_ir_ln5(mut out, g1, " = and i1 ", sh_nn, ", ", prp_nn)
+                    let g2 = ssa_next_tmp(mut st, "apf_g2")
+                    ssa_ir_ln5(mut out, g2, " = and i1 ", g0, ", ", g1)
+                    ssa_ir_cond_br(mut out, g2, s_lbl, m_lbl)
+                    ssa_ir_label(mut out, s_lbl)
+                    let arr_sz = ssa_emit_load_i32_at(mut out, mut st, pobj, "48")
+                    let vals = ssa_emit_load_ptr_at(mut out, mut st, pobj, "56")
+                    let cnt = ssa_emit_load_i32_at(mut out, mut st, pobj, "64")
+                    let v_nn = ssa_icmp(mut out, mut st, "apf_vn", "ne", "ptr", vals, "null")
+                    let lt_sz = ssa_icmp(mut out, mut st, "apf_ls", "ult", "i32", cnt, arr_sz)
+                    let lt_mx = ssa_icmp(mut out, mut st, "apf_lm", "ult", "i32", cnt, "2147483647")
+                    let s0 = ssa_next_tmp(mut st, "apf_s0")
+                    ssa_ir_ln5(mut out, s0, " = and i1 ", v_nn, ", ", lt_sz)
+                    let s1 = ssa_next_tmp(mut st, "apf_s1")
+                    ssa_ir_ln5(mut out, s1, " = and i1 ", s0, ", ", lt_mx)
+                    ssa_ir_cond_br(mut out, s1, p_lbl, m_lbl)
+                    ssa_ir_label(mut out, p_lbl)
+                    // Verify prop[0].u.value == JS_MKVAL(JS_TAG_INT, count) and writable length flag.
+                    let cnt64 = ssa_next_tmp(mut st, "apf_c6")
+                    ssa_ir_ln4(mut out, cnt64, " = zext i32 ", cnt, " to i64")
+                    let exp_len = ssa_next_tmp(mut st, "apf_el")
+                    ssa_ir_ln4(mut out, exp_len, " = or i64 ", cnt64, ", -2251799813685248")
+                    let p0_len = ssa_next_tmp(mut st, "apf_p0")
+                    ssa_ir_ln3(mut out, p0_len, " = load i64, ptr ", prp)
+                    let len_eq = ssa_icmp(mut out, mut st, "apf_lq", "eq", "i64", p0_len, exp_len)
+                    let lfl = ssa_emit_shape_prop_flags(mut out, mut st, sh, "0")
+                    let lfl_w = ssa_next_tmp(mut st, "apf_lw")
+                    ssa_ir_ln4(mut out, lfl_w, " = and i32 ", lfl, ", 2")
+                    let wr_ok = ssa_icmp(mut out, mut st, "apf_wo", "ne", "i32", lfl_w, "0")
+                    let p_ok = ssa_next_tmp(mut st, "apf_po")
+                    ssa_ir_ln5(mut out, p_ok, " = and i1 ", len_eq, ", ", wr_ok)
+                    ssa_ir_cond_br(mut out, p_ok, w_lbl, m_lbl)
+                    ssa_ir_label(mut out, w_lbl)
+                    st.cur_lbl = w_lbl.clone()
+                    ssa_emit_inline_rc_inc(mut out, mut st, bv)
+                    let ep = ssa_next_tmp(mut st, "apf_ep")
+                    ssa_ir_ln5(mut out, ep, " = getelementptr inbounds i64, ptr ", vals, ", i64 ", cnt64)
+                    ssa_ir_ln4(mut out, "store i64 ", bv, ", ptr ", ep)
+                    let ncnt = ssa_next_tmp(mut st, "apf_nc")
+                    ssa_ir_ln4(mut out, ncnt, " = add i32 ", cnt, ", 1")
+                    let cnt_p = ssa_next_tmp(mut st, "apf_cp")
+                    ssa_ir_ln4(mut out, cnt_p, " = getelementptr inbounds i8, ptr ", pobj, ", i64 64")
+                    ssa_ir_ln4(mut out, "store i32 ", ncnt, ", ptr ", cnt_p)
+                    let ncnt64 = ssa_next_tmp(mut st, "apf_n6")
+                    ssa_ir_ln4(mut out, ncnt64, " = zext i32 ", ncnt, " to i64")
+                    let new_len_box = ssa_next_tmp(mut st, "apf_nl")
+                    ssa_ir_ln4(mut out, new_len_box, " = or i64 ", ncnt64, ", -2251799813685248")
+                    ssa_ir_ln4(mut out, "store i64 ", new_len_box, ", ptr ", prp)
+                    let w_end = st.cur_lbl.clone()
+                    ssa_ir_br(mut out, j_lbl)
+                    ssa_ir_label(mut out, m_lbl)
+                    st.cur_lbl = m_lbl.clone()
+                    let mv = ssa_emit_rt_op(mut out, mut st, 4u32, arr_i64, bv, "0", "null")
+                    ssa_emit_exc_check(mut out, mut st)
+                    let m_end = st.cur_lbl.clone()
+                    ssa_ir_br(mut out, j_lbl)
+                    ssa_ir_label(mut out, j_lbl)
+                    st.cur_lbl = move j_lbl
+                    ssa_ir_assign_v(mut out, dst, "phi i64 [ ")
+                    out.push(new_len_box); out.push(", %"); out.push(w_end)
+                    out.push(" ], [ "); out.push(mv); out.push(", %"); out.push(m_end); out.push(" ]\n")
+                } else {
+                    let r = ssa_emit_rt_op(mut out, mut st, 4u32, arr_i64, bv, "0", "null")
+                    ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, r)
+                }
             } else {
                 ssa_record_val(mut st, dst, tv, "double")
                 let arr_p = ssa_emit_coerce(mut out, mut st, ssa_ir_val_name(arr), aty, "ptr")
@@ -3794,19 +4482,46 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         },
 
         // Functions, closures, calls & classes
-        .MakeClosure { dst, fn_id, captures, lambda_set_id: _, tier: _ } => {
+        .MakeClosure { dst, fn_id, captures, lambda_set_id: _, tier } => {
             let tv = ssa_inst_typed_val(inst)
-            ssa_record_val(mut st, dst, tv, dyn_ty)
             let fn_sym = st.fn_syms.lookup(fn_id) ?? "unknown"
-            let fn_i64 = ssa_next_tmp(mut st, "cls_fp")
-            ssa_ir_assign_t(mut out, fn_i64, "ptrtoint ptr @aot_entry_")
-            out.push(fn_sym)
-            out.push(" to i64\n")
-            let cap_p = ssa_emit_argv_array(mut out, mut st, captures)
-            let arity = st.fn_js_arities.lookup(fn_id) ?? 0u64
-            let c_arity = if arity > 0xFFFFu64 { 0xFFFFu64 } else { arity }
-            let raw = ssa_emit_rt_op(mut out, mut st, 29u32, fn_i64, ssa_ir_u64_str(65536u64 + c_arity), ssa_ir_u64_str(captures.len()), cap_p)
-            ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, raw)
+            if (tier == .Stack || tier == .RequestArena) && st.flat_closures.contains(dst) {
+                ssa_record_val(mut st, dst, tv, "ptr")
+                let ncaps = captures.len()
+                let total_bytes = 16u64 + ncaps * 8u64
+                let env_p = if tier == .Stack {
+                    let sp = ssa_next_tmp(mut st, "fcl_s")
+                    ssa_ir_assign_t(mut out, sp, "alloca [")
+                    ssa_ir_push_u64(mut out, total_bytes)
+                    out.push(" x i8], align 8\n")
+                    sp
+                } else {
+                    ssa_emit_alloc_bytes(mut out, mut st, total_bytes, 8u64)
+                }
+                ssa_ir_ln4(mut out, "store ptr @aot_entry_", fn_sym, ", ptr ", env_p)
+                let ccp = ssa_next_tmp(mut st, "fcl_cp")
+                ssa_ir_ln4(mut out, ccp, " = getelementptr inbounds i8, ptr ", env_p, ", i64 8")
+                ssa_ir_ln4(mut out, "store i32 ", ssa_ir_u64_str(ncaps), ", ptr ", ccp)
+                for ci in 0..ncaps {
+                    let cv = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(captures[ci]), ssa_val_ty(st, captures[ci]))
+                    let slot = ssa_next_tmp(mut st, "fcl_c")
+                    ssa_ir_assign_t(mut out, slot, "getelementptr inbounds i8, ptr ")
+                    out.push(env_p); out.push(", i64 "); ssa_ir_push_u64(mut out, 16u64 + ci * 8u64); out.push("\n")
+                    ssa_ir_ln4(mut out, "store i64 ", cv, ", ptr ", slot)
+                }
+                ssa_emit_assign_from(mut out, mut st, dst, "ptr", env_p)
+            } else {
+                ssa_record_val(mut st, dst, tv, dyn_ty)
+                let fn_i64 = ssa_next_tmp(mut st, "cls_fp")
+                ssa_ir_assign_t(mut out, fn_i64, "ptrtoint ptr @aot_entry_")
+                out.push(fn_sym)
+                out.push(" to i64\n")
+                let cap_p = ssa_emit_argv_array(mut out, mut st, captures)
+                let arity = st.fn_js_arities.lookup(fn_id) ?? 0u64
+                let c_arity = if arity > 0xFFFFu64 { 0xFFFFu64 } else { arity }
+                let raw = ssa_emit_rt_op(mut out, mut st, 29u32, fn_i64, ssa_ir_u64_str(65536u64 + c_arity), ssa_ir_u64_str(captures.len()), cap_p)
+                ssa_emit_assign_from(mut out, mut st, dst, dyn_ty, raw)
+            }
         },
         .CallDirect { dst, fn_id, args, tv } => {
             let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
@@ -3859,39 +4574,114 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         .CallIndirect { dst, callee, this_val, args, tv } => {
             let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
             ssa_record_val(mut st, dst, tv, dst_ty)
-            let callee_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(callee), ssa_val_ty(st, callee))
             let this_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(this_val), ssa_val_ty(st, this_val))
             let argv_p = ssa_emit_argv_array(mut out, mut st, args)
-            let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JS_CALL)
-            if dst_ty == dyn_ty {
-                ssa_ir_assign_v(mut out, dst, "call i64 ")
-                out.push(hfn)
-                out.push("(ptr %ctx, i64 ")
-                out.push(callee_i64)
-                out.push(", i64 ")
-                out.push(this_i64)
-                out.push(", i32 ")
-                ssa_ir_push_u64(mut out, args.len())
-                out.push(", ptr ")
-                out.push(argv_p)
-                out.push(")\n")
-            } else {
-                let raw = ssa_next_tmp(mut st, "ci_r")
+            if st.flat_closures.contains(callee) && ssa_val_ty(st, callee) == "ptr" {
+                let seq = st.tmp_seq; st.tmp_seq += 1
+                let trip_lbl = "fcl_t_"; ssa_ir_push_u64(mut trip_lbl, seq)
+                let go_lbl = "fcl_g_"; ssa_ir_push_u64(mut go_lbl, seq)
+                let slim = if !st.stack_limit_val.is_empty() { st.stack_limit_val.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_STACK_LIMIT, "i64", 8u32) }
+                let intr = if !st.intr_ptr.is_empty() { st.intr_ptr.clone() } else { ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_INTERRUPT_FLAG, "ptr", 8u32) }
+                let fp = ssa_next_tmp(mut st, "fcl_fp")
+                ssa_ir_ln3(mut out, fp, " = call ptr @llvm.frameaddress.p0(i32 0)", "")
+                let fp_i = ssa_next_tmp(mut st, "fcl_fi")
+                ssa_ir_ln4(mut out, fp_i, " = ptrtoint ptr ", fp, " to i64")
+                let sl_ok = ssa_icmp(mut out, mut st, "fcl_sl", "ugt", "i64", fp_i, slim)
+                let iv = ssa_next_tmp(mut st, "fcl_iv")
+                ssa_ir_ln4(mut out, iv, " = load atomic i8, ptr ", intr, " monotonic, align 1")
+                let i_ok = ssa_icmp(mut out, mut st, "fcl_i0", "eq", "i8", iv, "0")
+                let ok = ssa_next_tmp(mut st, "fcl_ok")
+                ssa_ir_ln5(mut out, ok, " = and i1 ", sl_ok, ", ", i_ok)
+                ssa_ir_cond_br(mut out, ok, go_lbl, trip_lbl)
+                ssa_ir_label(mut out, trip_lbl)
+                out.push("  call void @__jam_timeout_abort(ptr %ctx)\n")
+                ssa_ir_ret(mut out, st.ret_llvm_ty, ssa_llvm_zero(st.ret_llvm_ty))
+                ssa_ir_label(mut out, go_lbl)
+                st.cur_lbl = move go_lbl
+                let env_p = ssa_ir_val_name(callee)
+                let fn_p = ssa_emit_load_ptr_at(mut out, mut st, env_p, "0")
+                let cap_c = ssa_emit_load_i32_at(mut out, mut st, env_p, "8")
+                let caps = ssa_next_tmp(mut st, "fcl_cp")
+                ssa_ir_ln4(mut out, caps, " = getelementptr inbounds i8, ptr ", env_p, ", i64 16")
+                let raw = ssa_next_tmp(mut st, "fcl_r")
                 ssa_ir_assign_t(mut out, raw, "call i64 ")
-                out.push(hfn)
-                out.push("(ptr %ctx, i64 ")
-                out.push(callee_i64)
-                out.push(", i64 ")
-                out.push(this_i64)
-                out.push(", i32 ")
-                ssa_ir_push_u64(mut out, args.len())
-                out.push(", ptr ")
-                out.push(argv_p)
-                out.push(")\n")
-                let ub = ssa_emit_unbox_expr(mut out, mut st, raw, dst_ty)
-                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ub)
+                out.push(fn_p); out.push("(ptr %ctx, i64 "); out.push(this_i64)
+                out.push(", i32 "); ssa_ir_push_u64(mut out, args.len())
+                out.push(", ptr "); out.push(argv_p)
+                out.push(", i32 "); out.push(cap_c)
+                out.push(", ptr "); out.push(caps); out.push(")\n")
+                if dst_ty == dyn_ty {
+                    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, raw)
+                } else {
+                    let ub = ssa_emit_unbox_expr(mut out, mut st, raw, dst_ty)
+                    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ub)
+                }
+                ssa_emit_exc_check(mut out, mut st)
+            } else {
+                let callee_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(callee), ssa_val_ty(st, callee))
+                if st.rep == .NanBox64 {
+                    let seq = st.tmp_seq; st.tmp_seq += 1
+                    let miss_lbl = "ci_m_"; ssa_ir_push_u64(mut miss_lbl, seq)
+                    let join_lbl = "ci_j_"; ssa_ir_push_u64(mut join_lbl, seq)
+                    let (hit_end, hit_v) = ssa_emit_try_direct_aot_call(mut out, mut st, callee_i64, this_i64, args.len(), argv_p, false, miss_lbl)
+                    ssa_ir_br(mut out, join_lbl)
+                    ssa_ir_label(mut out, miss_lbl)
+                    st.cur_lbl = miss_lbl.clone()
+                    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JS_CALL)
+                    let miss_v = ssa_next_tmp(mut st, "ci_mv")
+                    ssa_ir_assign_t(mut out, miss_v, "call i64 ")
+                    out.push(hfn); out.push("(ptr %ctx, i64 "); out.push(callee_i64)
+                    out.push(", i64 "); out.push(this_i64)
+                    out.push(", i32 "); ssa_ir_push_u64(mut out, args.len())
+                    out.push(", ptr "); out.push(argv_p); out.push(")\n")
+                    let miss_end = st.cur_lbl.clone()
+                    ssa_ir_br(mut out, join_lbl)
+                    ssa_ir_label(mut out, join_lbl)
+                    st.cur_lbl = move join_lbl
+                    let merged = ssa_next_tmp(mut st, "ci_mg")
+                    ssa_ir_assign_t(mut out, merged, "phi i64 [ ")
+                    out.push(hit_v); out.push(", %"); out.push(hit_end)
+                    out.push(" ], [ "); out.push(miss_v); out.push(", %"); out.push(miss_end); out.push(" ]\n")
+                    if dst_ty == dyn_ty {
+                        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, merged)
+                    } else {
+                        let ub = ssa_emit_unbox_expr(mut out, mut st, merged, dst_ty)
+                        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ub)
+                    }
+                    ssa_emit_exc_check(mut out, mut st)
+                } else {
+                    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JS_CALL)
+                    if dst_ty == dyn_ty {
+                        ssa_ir_assign_v(mut out, dst, "call i64 ")
+                        out.push(hfn)
+                        out.push("(ptr %ctx, i64 ")
+                        out.push(callee_i64)
+                        out.push(", i64 ")
+                        out.push(this_i64)
+                        out.push(", i32 ")
+                        ssa_ir_push_u64(mut out, args.len())
+                        out.push(", ptr ")
+                        out.push(argv_p)
+                        out.push(")\n")
+                    } else {
+                        let raw = ssa_next_tmp(mut st, "ci_r")
+                        ssa_ir_assign_t(mut out, raw, "call i64 ")
+                        out.push(hfn)
+                        out.push("(ptr %ctx, i64 ")
+                        out.push(callee_i64)
+                        out.push(", i64 ")
+                        out.push(this_i64)
+                        out.push(", i32 ")
+                        ssa_ir_push_u64(mut out, args.len())
+                        out.push(", ptr ")
+                        out.push(argv_p)
+                        out.push(")\n")
+                        let ub = ssa_emit_unbox_expr(mut out, mut st, raw, dst_ty)
+                        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ub)
+                    }
+                    ssa_emit_exc_check(mut out, mut st)
+                }
             }
-            ssa_emit_exc_check(mut out, mut st)
         },
         .Construct { dst, ctor, args, tv } => {
             let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
@@ -4245,34 +5035,113 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
                 ssa_emit_exc_check(mut out, mut st)
             } else if intrinsic_id == SSA_INTR_STR_CAT {
-                // Safe left-to-right ECMA-262 string concat fallback until Task 2.5 optimizes it.
-                let acc: str = if args.is_empty() {
-                    let (ep, el) = ssa_emit_extra_str_parts(st, "")
-                    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
-                    let r = ssa_next_tmp(mut st, "scat_e")
-                    ssa_ir_assign_t(mut out, r, "call i64 ")
-                    out.push(bfn); out.push("(ptr %ctx, ptr "); out.push(ep); out.push(", i64 "); out.push(el); out.push(")\n")
-                    r
+                // Fast arena-backed path when all args are unboxed `{ ptr, i64 }`, `i32`, or `double`.
+                let all_unboxed = for ai in 0u64..args.len() {
+                    let at = ssa_val_ty(st, args[ai])
+                    if at != "{ ptr, i64 }" && at != "i32" && at != "double" {
+                        break false
+                    }
                 } else {
-                    let (ep, el) = ssa_emit_extra_str_parts(st, "")
-                    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
-                    let r = ssa_next_tmp(mut st, "scat_0")
-                    ssa_ir_assign_t(mut out, r, "call i64 ")
-                    out.push(bfn); out.push("(ptr %ctx, ptr "); out.push(ep); out.push(", i64 "); out.push(el); out.push(")\n")
+                    true
+                }
+                if all_unboxed {
+                    let res_s: str = if args.is_empty() {
+                        let (ep, el) = ssa_emit_extra_str_parts(st, "")
+                        let s0 = ssa_next_tmp(mut st, "scat_0")
+                        ssa_ir_ln4(mut out, s0, " = insertvalue { ptr, i64 } undef, ptr ", ep, ", 0")
+                        let s1 = ssa_next_tmp(mut st, "scat_1")
+                        ssa_ir_assign_t(mut out, s1, "insertvalue { ptr, i64 } ")
+                        out.push(s0); out.push(", i64 "); out.push(el); out.push(", 1\n")
+                        s1
+                    } else {
+                        let arena = ssa_load_arena(mut out, mut st)
+                        let acc_p = ""
+                        let acc_l = ""
+                        for ai in 0u64..args.len() {
+                            let av = args[ai]
+                            let at = ssa_val_ty(st, av)
+                            let (pp, ll) = if at == "{ ptr, i64 }" {
+                                ssa_emit_extract_str_parts(mut out, mut st, av)
+                            } else if at == "i32" {
+                                let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+                                let v64 = ssa_next_tmp(mut st, "scat_i")
+                                ssa_ir_ln4(mut out, v64, " = sext i32 ", ssa_ir_val_name(av), " to i64")
+                                let ifn = ssa_load_api_fn(mut out, mut st, HOST_API_F_I64_TO_STR)
+                                out.push("  call void "); out.push(ifn); out.push("(ptr "); out.push(arena)
+                                out.push(", i64 "); out.push(v64); out.push(", ptr "); out.push(opp); out.push(", ptr "); out.push(olp); out.push(")\n")
+                                let lp = ssa_next_tmp(mut st, "scat_p")
+                                ssa_ir_ln3(mut out, lp, " = load ptr, ptr ", opp)
+                                let lln = ssa_next_tmp(mut st, "scat_l")
+                                ssa_ir_ln3(mut out, lln, " = load i64, ptr ", olp)
+                                (lp, lln)
+                            } else {
+                                let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+                                let ffn = ssa_load_api_fn(mut out, mut st, HOST_API_F_F64_TO_STR)
+                                out.push("  call void "); out.push(ffn); out.push("(ptr "); out.push(arena)
+                                out.push(", double "); out.push(ssa_ir_val_name(av)); out.push(", ptr "); out.push(opp); out.push(", ptr "); out.push(olp); out.push(")\n")
+                                let lp = ssa_next_tmp(mut st, "scat_fp")
+                                ssa_ir_ln3(mut out, lp, " = load ptr, ptr ", opp)
+                                let lln = ssa_next_tmp(mut st, "scat_fl")
+                                ssa_ir_ln3(mut out, lln, " = load i64, ptr ", olp)
+                                (lp, lln)
+                            }
+                            if ai == 0u64 {
+                                acc_p = move pp
+                                acc_l = move ll
+                            } else {
+                                let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+                                let cfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_STR_CONCAT)
+                                out.push("  call void "); out.push(cfn); out.push("(ptr "); out.push(arena)
+                                out.push(", ptr "); out.push(acc_p); out.push(", i64 "); out.push(acc_l)
+                                out.push(", ptr "); out.push(pp); out.push(", i64 "); out.push(ll)
+                                out.push(", ptr "); out.push(opp); out.push(", ptr "); out.push(olp); out.push(")\n")
+                                let np = ssa_next_tmp(mut st, "scat_cp")
+                                ssa_ir_ln3(mut out, np, " = load ptr, ptr ", opp)
+                                let nl = ssa_next_tmp(mut st, "scat_cl")
+                                ssa_ir_ln3(mut out, nl, " = load i64, ptr ", olp)
+                                acc_p = move np
+                                acc_l = move nl
+                            }
+                        }
+                        let s0 = ssa_next_tmp(mut st, "scat_s0")
+                        ssa_ir_ln4(mut out, s0, " = insertvalue { ptr, i64 } undef, ptr ", acc_p, ", 0")
+                        let s1 = ssa_next_tmp(mut st, "scat_s1")
+                        ssa_ir_assign_t(mut out, s1, "insertvalue { ptr, i64 } ")
+                        out.push(s0); out.push(", i64 "); out.push(acc_l); out.push(", 1\n")
+                        s1
+                    }
+                    let c = ssa_emit_coerce(mut out, mut st, res_s, "{ ptr, i64 }", dst_ty)
+                    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+                } else {
                     let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JS_BINOP)
-                    let cur = r
-                    for ai in 0u64..args.len() {
+                    let start_idx: u64 = 0u64
+                    let acc: str = ""
+                    if args.len() >= 2u64 {
+                        let a0_is_str = ssa_val_ty(st, args[0]) == "{ ptr, i64 }"
+                            || (st.val_tv.lookup(args[0]) is .Some(t0) && t0.prov == .Proven && t0.ty == .Str)
+                        if a0_is_str {
+                            acc = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(args[0]), ssa_val_ty(st, args[0]))
+                            start_idx = 1u64
+                        }
+                    }
+                    if start_idx == 0u64 {
+                        let (ep, el) = ssa_emit_extra_str_parts(st, "")
+                        let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
+                        acc = ssa_next_tmp(mut st, "scat_0")
+                        ssa_ir_assign_t(mut out, acc, "call i64 ")
+                        out.push(bfn); out.push("(ptr %ctx, ptr "); out.push(ep); out.push(", i64 "); out.push(el); out.push(")\n")
+                    }
+                    for ai in start_idx..args.len() {
                         let a_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(args[ai]), ssa_val_ty(st, args[ai]))
                         let nxt = ssa_next_tmp(mut st, "scat_s")
                         ssa_ir_assign_t(mut out, nxt, "call i64 ")
-                        out.push(hfn); out.push("(ptr %ctx, i32 0, i64 "); out.push(cur); out.push(", i64 "); out.push(a_i64); out.push(")\n")
+                        out.push(hfn); out.push("(ptr %ctx, i32 0, i64 "); out.push(acc); out.push(", i64 "); out.push(a_i64); out.push(")\n")
                         ssa_emit_exc_check(mut out, mut st)
-                        cur = nxt
+                        acc = nxt
                     }
-                    cur
+                    let c = ssa_emit_coerce(mut out, mut st, acc, "i64", dst_ty)
+                    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
                 }
-                let c = ssa_emit_coerce(mut out, mut st, acc, "i64", dst_ty)
-                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
             } else if intrinsic_id >= 0x10000u32 && intrinsic_id <= 0x10020u32 {
                 let rt_op = intrinsic_id - 0x10000u32
                 let a0_def = if rt_op == 18u32 || rt_op == 19u32 || rt_op == 29u32 { "0" } else { ssa_valrep_undef(st.rep) }

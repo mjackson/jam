@@ -72,7 +72,13 @@ priv fn ssa_build_fn_sym_map(m: SsaModule) -> (Map<u64, str>, Map<u64, str>, Map
     (move syms, move rets, move ptys)
 }
 
-priv fn ssa_precompute_block_val_tys(f: SsaFunc, rep: ValRepKind, mut val_tys: Map<u64, str>, mut val_tvs: Map<u64, SsaTypedVal>) {
+priv fn ssa_precompute_block_val_tys(
+    f: SsaFunc,
+    rep: ValRepKind,
+    flat_closures: Set<u64>,
+    mut val_tys: Map<u64, str>,
+    mut val_tvs: Map<u64, SsaTypedVal>,
+) {
     let dyn_ty = ssa_valrep_llvm_ty(rep)
     for b in f.blocks {
         for p in b.params {
@@ -84,7 +90,10 @@ priv fn ssa_precompute_block_val_tys(f: SsaFunc, rep: ValRepKind, mut val_tys: M
             if ssa_inst_def(inst) is .Some(dst) {
                 let tv = ssa_inst_typed_val(inst)
                 let lty = match inst {
-                    .ArrayNew { tier: .QuickJsHeap, .. } | .MakeClosure { .. } => dyn_ty.clone(),
+                    .ArrayNew { tier: .QuickJsHeap, .. } => dyn_ty.clone(),
+                    .MakeClosure { .. } => {
+                        if flat_closures.contains(dst) { "ptr" } else { dyn_ty.clone() }
+                    },
                     .ArrayPush { arr, .. } => {
                         if val_tys.lookup(arr) is .Some("i64") { dyn_ty.clone() } else { "double" }
                     },
@@ -100,6 +109,151 @@ priv fn ssa_precompute_block_val_tys(f: SsaFunc, rep: ValRepKind, mut val_tys: M
             val_tvs.insert(dst, tv)
         }
     }
+}
+
+/// Compute `MakeClosure` defs with `tier == .Stack || .RequestArena` whose ONLY uses
+/// in `f` are `CallIndirect.callee` (safe to keep as flat stack/arena `ptr`, zero QJS alloc).
+priv fn ssa_compute_flat_closures(f: SsaFunc) -> Set<u64> {
+    let cands: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .MakeClosure { dst, tier, .. } {
+                if tier == .Stack || tier == .RequestArena {
+                    cands.insert(dst)
+                }
+            }
+        }
+    }
+    if cands.is_empty() { return cands }
+    let rejected: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .CallIndirect { callee, this_val, args, .. } => {
+                    if cands.contains(this_val) { rejected.insert(this_val) }
+                    for a in args { if cands.contains(a) { rejected.insert(a) } }
+                    let _ = callee
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if cands.contains(u) { rejected.insert(u) }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if cands.contains(u) { rejected.insert(u) }
+        }
+    }
+    let out: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .MakeClosure { dst, .. } {
+                if cands.contains(dst) && !rejected.contains(dst) {
+                    out.insert(dst)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compute `IcGet` defs proven non-escaping across their immediate same-block uses
+/// (no intervening call, store, mutation, or suspend point). Safe for borrowed reads
+/// on inline PIC hits (zero `HOST_API_F_AOT_JSVAL_DUP` / `req_handles[]` overhead).
+priv fn ssa_compute_borrowed_ic_gets(f: SsaFunc) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    // Count total uses across the whole function first.
+    let use_cnt: Map<u64, u64> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses { use_cnt.insert(u, (use_cnt.lookup(u) ?? 0u64) + 1u64) }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses { use_cnt.insert(u, (use_cnt.lookup(u) ?? 0u64) + 1u64) }
+    }
+    for b in f.blocks {
+        let n = b.insts.len()
+        for i in 0..n {
+            if b.insts[i] is .IcGet { dst, .. } {
+                let total = use_cnt.lookup(dst) ?? 0u64
+                if total == 0u64 { continue }
+                let seen: u64 = 0u64
+                let ok = true
+                let j = i + 1u64
+                while j < n && seen < total && ok {
+                    let nxt = b.insts[j]
+                    match nxt {
+                        .TypeGuard { src, .. }
+                        | .UnboxJsVal { src, .. }
+                        | .FieldGet { obj: src, .. }
+                        | .ArrayLen { arr: src, .. } => {
+                            if src == dst { seen += 1u64 }
+                        },
+                        .UnaryOp { op, src, .. } => {
+                            if src == dst {
+                                if op is .Not | .Neg | .Pos | .BitNot | .TypeOf {
+                                    seen += 1u64
+                                } else {
+                                    ok = false
+                                }
+                            }
+                        },
+                        .BinOp { op, lhs, rhs, .. } => {
+                            if lhs == dst || rhs == dst {
+                                if op is .In | .InstanceOf {
+                                    ok = false
+                                } else {
+                                    if lhs == dst { seen += 1u64 }
+                                    if rhs == dst { seen += 1u64 }
+                                }
+                            }
+                        },
+                        .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+                        | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+                        | .LoadLocal { .. } | .Narrow { .. } => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(nxt, mut uses)
+                            for u in uses { if u == dst { ok = false } }
+                        },
+                        .IcGet { obj, .. } => {
+                            if obj == dst { seen += 1u64 }
+                            // Any subsequent IcGet without mutation doesn't invalidate `dst`,
+                            // though an accessor could mutate — stop conservatively if dst still pending.
+                            if seen < total { ok = false }
+                        },
+                        _ => {
+                            // Mutating op, call, store, suspend, etc. — cannot guarantee borrowed lifetime past here.
+                            ok = false
+                        },
+                    }
+                    j += 1u64
+                }
+                // Also allow a single non-escaping `CondBr.cond` terminator right after pure checks.
+                if ok && seen < total {
+                    if b.term is .CondBr { cond, then_args, else_args, .. } && cond == dst {
+                        let in_args = false
+                        for a in then_args { if a == dst { in_args = true } }
+                        for a in else_args { if a == dst { in_args = true } }
+                        if !in_args && seen + 1u64 == total {
+                            seen += 1u64
+                        }
+                    }
+                }
+                if ok && seen == total {
+                    out.insert(dst)
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn ssa_block_params_by_id(f: SsaFunc, bb_id: u64) -> Vec<SsaBlockParam> {
@@ -147,11 +301,13 @@ priv fn ssa_func_has_super_call(f: SsaFunc) -> bool {
     false
 }
 
-priv fn ssa_scan_ctx_uses(f: SsaFunc) -> (bool, bool, bool, bool) {
+priv fn ssa_scan_ctx_uses(f: SsaFunc) -> (bool, bool, bool, bool, bool, bool) {
     let uses_intr = false
     let uses_api = false
     let uses_arena = false
     let uses_ic = false
+    let uses_proto_ep = false
+    let uses_dispatch = false
     for b in f.blocks {
         for inst in b.insts {
             match inst {
@@ -160,16 +316,44 @@ priv fn ssa_scan_ctx_uses(f: SsaFunc) -> (bool, bool, bool, bool) {
                 | .ConstF64 { .. } | .ConstStr { .. } | .LoadLocal { .. } | .StoreLocal { .. }
                 | .FieldGet { .. } | .FieldSet { .. } | .ArrayLen { .. } | .Narrow { .. }
                 | .CallDirect { .. } => {},
-                .IcGet { site_id, .. } | .IcSet { site_id, .. } => {
+                .IcGet { site_id, .. } => {
+                    uses_api = true
+                    if site_id != 0xFFFFFFFFu32 {
+                        uses_ic = true
+                        uses_proto_ep = true
+                    }
+                },
+                .IcSet { site_id, .. } => {
                     uses_api = true
                     if site_id != 0xFFFFFFFFu32 {
                         uses_ic = true
                     }
                 },
-                .CellNew { tier, .. } | .NewAotObject { tier, .. } => {
+                .IcCallMethod { site_id, .. } => {
+                    uses_api = true
+                    uses_intr = true
+                    uses_dispatch = true
+                    if site_id != 0xFFFFFFFFu32 {
+                        uses_ic = true
+                        uses_proto_ep = true
+                    }
+                },
+                .CallIndirect { .. } => {
+                    uses_api = true
+                    uses_intr = true
+                    uses_dispatch = true
+                },
+                .Await { .. } => {
+                    uses_api = true
+                    uses_arena = true
+                    uses_proto_ep = true
+                },
+                .CellNew { tier, .. } | .NewAotObject { tier, .. } | .MakeClosure { tier, .. } => {
                     if tier != .Stack {
                         uses_api = true
                         uses_arena = true
+                    } else {
+                        uses_api = true
                     }
                 },
                 .ArrayNew { init_cap, tier, .. } => {
@@ -198,7 +382,7 @@ priv fn ssa_scan_ctx_uses(f: SsaFunc) -> (bool, bool, bool, bool) {
             .Unreachable | .Br { .. } | .CondBr { .. } | .Switch { .. } | .Invoke { .. } | .Ret { .. } => {},
         }
     }
-    (uses_intr, uses_api, uses_arena, uses_ic)
+    (uses_intr, uses_api, uses_arena, uses_ic, uses_proto_ep, uses_dispatch)
 }
 
 priv fn ssa_func_has_direct_call(f: SsaFunc) -> bool {
@@ -259,11 +443,18 @@ priv fn ssa_emit_func(
     let (f, entry_param_slots): (SsaFunc, Vec<u64>) = if is_any_step { ssa_async_desugar_spills(orig_f) } else { (orig_f.clone(), []) }
     let rty = if is_step { "void" } else if is_gen_step { "i64" } else { ssa_llvm_ty(f.ret_ty, f.ret_prov, f.ret_rc, rep) }
 
+    if is_step {
+        ssa_emit_async_frame_def(mut out, fsym, f.locals.len())
+        out.push("\n")
+    }
     if f.is_generator && !is_gen_step {
         ssa_emit_coro_frame_def(mut out, fsym, f, rep)
         out.push("\n")
         ssa_emit_coro_resume_fn(mut out, fsym, f)
     }
+
+    let flat_closures = ssa_compute_flat_closures(f)
+    let borrowed_ic_gets = ssa_compute_borrowed_ic_gets(f)
 
     let st = SsaEmitFnState {
         fn_sym: fsym.clone(),
@@ -274,6 +465,8 @@ priv fn ssa_emit_func(
         is_step_fn: is_step,
         is_gen_step,
         frame_ty: if f.is_generator && !is_gen_step { ssa_coro_frame_ty_name(fsym) } else { "" },
+        borrowed_ic_gets,
+        flat_closures: flat_closures.clone(),
         fn_syms: fn_syms.clone(),
         fn_ret_tys: fn_ret_tys.clone(),
         fn_param_tys: fn_param_tys.clone(),
@@ -292,14 +485,14 @@ priv fn ssa_emit_func(
         }
         st.fn_js_arities.insert(mf.id, ar)
     }
-    ssa_precompute_block_val_tys(f, rep, mut st.val_llvm_ty, mut st.val_tv)
+    ssa_precompute_block_val_tys(f, rep, flat_closures, mut st.val_llvm_ty, mut st.val_tv)
 
     if is_any_step {
         out.push("define internal fastcc ")
         out.push(if is_gen_step { "i64" } else { "void" })
         out.push(" @fn_")
         out.push(fsym)
-        out.push("_step(ptr %ctx, i64 %frame, i64 %resumed, i32 %is_throw) #0 {\nentry_allocas:\n")
+        out.push(if is_step { "_step(ptr %ctx, ptr %frame, i64 %resumed, i32 %is_throw) #0 {\nentry_allocas:\n" } else { "_step(ptr %ctx, i64 %frame, i64 %resumed, i32 %is_throw) #0 {\nentry_allocas:\n" })
     } else {
         let params = "ptr %ctx"
         for i in 0..f.param_count {
@@ -346,7 +539,7 @@ priv fn ssa_emit_func(
         st.nothrow_fns = ssa_compute_nothrow_fns(m)
     }
 
-    let (uses_intr, uses_api, uses_arena, uses_ic) = ssa_scan_ctx_uses(f)
+    let (uses_intr, uses_api, uses_arena, uses_ic, uses_proto_ep, uses_dispatch) = ssa_scan_ctx_uses(f)
     if uses_intr {
         st.intr_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_INTERRUPT_FLAG, "ptr", 8u32)
     }
@@ -359,6 +552,13 @@ priv fn ssa_emit_func(
     if uses_ic && rep == .NanBox64 {
         st.ic_table_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_TABLE, "ptr", 8u32)
         st.ic_site_count_val = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_SITE_COUNT, "i32", 4u32)
+    }
+    if uses_proto_ep && rep == .NanBox64 {
+        st.proto_epoch_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_PROTO_EPOCH_PTR, "ptr", 8u32)
+    }
+    if uses_dispatch && rep == .NanBox64 {
+        st.aot_tramp_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_AOT_TRAMPOLINE_PTR, "ptr", 8u32)
+        st.stack_limit_val = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_STACK_LIMIT, "i64", 8u32)
     }
 
     if f.blocks.is_empty() {
@@ -373,8 +573,12 @@ priv fn ssa_emit_func(
     let await_count: u32 = 0u32
     if is_any_step {
         ssa_emit_load_locals_from_frame(mut out, mut st, f, entry_param_slots, orig_f.param_count)
-        let st_h = ssa_emit_frame_get(mut out, mut st, "%frame", 0u64)
-        let st_i32 = ssa_emit_unbox_expr(mut out, mut st, st_h, "i32")
+        let st_i32 = if is_step {
+            ssa_emit_async_get_state(mut out, mut st)
+        } else {
+            let st_h = ssa_emit_frame_get(mut out, mut st, "%frame", 0u64)
+            ssa_emit_unbox_expr(mut out, mut st, st_h, "i32")
+        }
         if is_gen_step {
             let is_fin = ssa_icmp(mut out, mut st, "gn_fin", "eq", "i32", st_i32, "-1")
             ssa_ir_cond_br(mut out, is_fin, "gn_done_bb", "gn_disp_bb")
@@ -891,6 +1095,7 @@ priv fn ssa_collect_emit_metadata(m: SsaModule) -> (Vec<str>, Map<str, u64>, Opt
             for inst in b.insts {
                 match inst {
                     .CheckInterrupt => { needs_timeout_abort = true },
+                    .CallIndirect { .. } => { needs_timeout_abort = true },
                     .IterInit { .. } | .IterNext { .. } | .Yield { .. } | .YieldStar { .. } | .Await { .. } => {
                         needs_gen_stubs = true
                     },
@@ -1007,6 +1212,7 @@ pub fn emit_ssa_llvm_ir_with_opts(m: SsaModule, emit_shape_table: bool) -> str {
     out.push("; ModuleID = 'jam_worker_ssa'\n")
     out.push("; Direct LLVM IR emitted by Jam SSA backend (ABI v5)\n\n")
     out.push("declare i1 @llvm.expect.i1(i1, i1)\n")
+    out.push("declare ptr @llvm.frameaddress.p0(i32 immarg)\n")
     out.push("declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\n")
     out.push("declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)\n")
     out.push("declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\n")
