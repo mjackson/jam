@@ -66200,20 +66200,20 @@ uint16_t JS_AotProtoEpoch(JSContext *ctx) {
     return (ctx && ctx->rt) ? ctx->rt->aot_proto_epoch : 0u;
 }
 JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name) {
-    if (!ctx || !ctx->rt) return JS_UNDEFINED;
+    if (!ctx || !ctx->rt || !name) return JS_UNDEFINED;
+    JSAtom atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
     if (JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (likely(js_aot_ic_hit(ctx, slot, p))) {
             JSShapeProperty *prs = &get_shape_prop(p->shape)[slot->prop_idx];
-            if (likely(prs->atom != JS_ATOM_NULL &&
+            if (likely(prs->atom == atom &&
                        (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)) == JS_PROP_NORMAL)) {
+                JS_FreeAtom(ctx, atom);
                 return JS_DupValue(ctx, p->prop[slot->prop_idx].u.value);
             }
         }
     }
-    if (!name) return JS_UNDEFINED;
-    JSAtom atom = JS_NewAtom(ctx, name);
-    if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
     JSValue res = JS_GetProperty(ctx, obj, atom);
     if (!JS_IsException(res) && slot && JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
@@ -66240,23 +66240,24 @@ int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char 
         return -1;
     }
     if (!ctx || !ctx->rt) return -1;
+    JSAtom atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL) return -1;
     if (JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (likely(js_aot_ic_hit(ctx, slot, p))) {
             JSShapeProperty *prs = &get_shape_prop(p->shape)[slot->prop_idx];
-            if (likely(prs->atom != JS_ATOM_NULL &&
+            if (likely(prs->atom == atom &&
                        (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE)) {
                 if (unlikely(p->is_prototype))
                     js_aot_bump_proto_epoch(ctx->rt);
                 JSValue old = p->prop[slot->prop_idx].u.value;
                 p->prop[slot->prop_idx].u.value = JS_DupValue(ctx, val);
                 JS_FreeValue(ctx, old);
+                JS_FreeAtom(ctx, atom);
                 return 1;
             }
         }
     }
-    JSAtom atom = JS_NewAtom(ctx, name);
-    if (atom == JS_ATOM_NULL) return -1;
     int ret = JS_SetProperty(ctx, obj, atom, JS_DupValue(ctx, val));
     if (ret > 0 && slot && JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
