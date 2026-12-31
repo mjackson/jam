@@ -1637,3 +1637,179 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
         mod_cell_mutability: move mod_cell_mut,
     }
 }
+
+// ---- Whole-Program `AlwaysLocked` Builtin Analysis (fail-closed) ----
+
+pub struct AlwaysLockedBuiltins {
+    pub locked: Set<str> = Set.new()
+    pub invalidated_all: bool = false
+    pub invalidation_reason: str = ""
+}
+
+priv fn ipa_al_invalidate_all(mut al: AlwaysLockedBuiltins, reason: str) {
+    if !al.invalidated_all {
+        al.invalidated_all = true
+        al.invalidation_reason = reason.clone()
+        al.locked = Set.new()
+    }
+}
+
+priv fn ipa_al_is_tracked_root(name: str) -> bool {
+    name == "Math"
+        || name == "Array"
+        || name == "String"
+        || name == "Object"
+        || name == "JSON"
+        || name == "URL"
+        || name == "Headers"
+        || name == "Response"
+        || name == "TextEncoder"
+}
+
+priv fn ipa_al_invalidate_name(mut al: AlwaysLockedBuiltins, name: str, reason: str) {
+    if al.invalidated_all { return }
+    if name == "globalThis" || name == "Reflect" || name == "prototype" || name == "__proto__" || name == "constructor" {
+        ipa_al_invalidate_all(mut al, reason)
+        return
+    }
+    let _ = al.locked.remove(name)
+    if name == "Array" { let _ = al.locked.remove("Array.prototype") }
+    if name == "String" { let _ = al.locked.remove("String.prototype") }
+}
+
+priv fn ipa_al_is_proto_mutator(name: str) -> bool {
+    name == "defineProperty" || name == "defineProperties" || name == "setPrototypeOf" || name == "eval"
+}
+
+/// Prove which builtin globals/prototypes are never written across `m`.
+/// Cleanly fails closed on ANY direct write, `eval`, `Reflect.*`,
+/// `Object.defineProperty`, `Object.defineProperties`, `Object.setPrototypeOf`,
+/// or computed `IcSetElem`.
+pub fn ipa_analyze_always_locked(m: SsaModule) -> AlwaysLockedBuiltins {
+    let al = AlwaysLockedBuiltins {}
+    let roots: Vec<str> = [
+        "Math", "Array", "Array.prototype", "String", "String.prototype",
+        "Object", "JSON", "URL", "Headers", "Response", "TextEncoder",
+    ]
+    for r in roots { al.locked.insert(r.clone()) }
+
+    let cat = build_intrinsic_catalog()
+    let nstrs = m.strings.len()
+    for f in m.functions {
+        if al.invalidated_all { break }
+        let const_strs: Map<u64, str> = Map.new()
+        let val_root: Map<u64, str> = Map.new()
+        for bb in f.blocks {
+            if al.invalidated_all { break }
+            for inst in bb.insts {
+                if al.invalidated_all { break }
+                match inst {
+                    .EvalDynamic { .. } => {
+                        ipa_al_invalidate_all(mut al, "eval")
+                    },
+                    .IcSetElem { .. } => {
+                        // Computed element writes can target prototypes/globals dynamically.
+                        ipa_al_invalidate_all(mut al, "computed IcSetElem")
+                    },
+                    .ConstStr { dst, str_id } => {
+                        if str_id < nstrs { const_strs.insert(dst, m.strings[str_id].clone()) }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if intrinsic_id == 0x10000u32 && !args.is_empty() {
+                            if const_strs.lookup(args[0]) is .Some(gn) {
+                                if gn == "Reflect" {
+                                    ipa_al_invalidate_all(mut al, "Reflect")
+                                } else if gn == "globalThis" || ipa_al_is_tracked_root(gn) {
+                                    val_root.insert(dst, gn.clone())
+                                }
+                            }
+                        } else if intrinsic_id == 0x10001u32 && !args.is_empty() {
+                            match const_strs.lookup(args[0]) {
+                                .Some(gn) => ipa_al_invalidate_name(mut al, gn, "global write"),
+                                .None => ipa_al_invalidate_all(mut al, "dynamic global write"),
+                            }
+                        } else if intrinsic_id.to_u64() < cat.entries.len() {
+                            let desc = cat.entries[intrinsic_id.to_u64()]
+                            if desc.receiver == "Reflect" || (desc.receiver == "Object" && ipa_al_is_proto_mutator(desc.method)) {
+                                ipa_al_invalidate_all(mut al, desc.qualified_name)
+                            }
+                        }
+                    },
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if name_id < nstrs {
+                            let prop = m.strings[name_id]
+                            if prop == "Reflect" {
+                                ipa_al_invalidate_all(mut al, "Reflect")
+                            } else if ipa_al_is_proto_mutator(prop) {
+                                ipa_al_invalidate_all(mut al, prop)
+                            } else if val_root.lookup(obj) is .Some(rn) {
+                                if prop == "prototype" && (rn == "Array" || rn == "String") {
+                                    let pkey = rn.clone()
+                                    pkey.push(".prototype")
+                                    val_root.insert(dst, move pkey)
+                                } else if rn == "globalThis" && ipa_al_is_tracked_root(prop) {
+                                    val_root.insert(dst, prop.clone())
+                                }
+                            }
+                        }
+                    },
+                    .IcGetElem { obj, .. } => {
+                        if val_root.lookup(obj) is .Some(rn) {
+                            if rn == "Object" || rn == "Reflect" || rn == "globalThis" {
+                                ipa_al_invalidate_all(mut al, "computed builtin lookup")
+                            }
+                        }
+                    },
+                    .IcSet { obj, name_id, .. } => {
+                        if name_id >= nstrs {
+                            ipa_al_invalidate_all(mut al, "unknown IcSet")
+                        } else {
+                            let prop = m.strings[name_id]
+                            if prop == "__proto__" || prop == "prototype" || prop == "constructor" {
+                                ipa_al_invalidate_all(mut al, prop)
+                            } else if val_root.lookup(obj) is .Some(rn) {
+                                if rn == "globalThis" {
+                                    ipa_al_invalidate_name(mut al, prop, "globalThis write")
+                                } else {
+                                    ipa_al_invalidate_name(mut al, rn, "builtin write")
+                                }
+                            } else if ipa_al_is_tracked_root(prop) {
+                                ipa_al_invalidate_name(mut al, prop, "builtin prop write")
+                            }
+                        }
+                    },
+                    .IcCallMethod { recv, name_id, .. } => {
+                        if name_id < nstrs {
+                            let prop = m.strings[name_id]
+                            if ipa_al_is_proto_mutator(prop) {
+                                ipa_al_invalidate_all(mut al, prop)
+                            }
+                        }
+                        if val_root.lookup(recv) is .Some(rn) && rn == "Reflect" {
+                            ipa_al_invalidate_all(mut al, "Reflect method")
+                        }
+                    },
+                    .DeleteProp { obj, key, .. } => {
+                        if val_root.lookup(obj) is .Some(rn) {
+                            ipa_al_invalidate_name(mut al, rn, "builtin delete")
+                        } else if const_strs.lookup(key) is .Some(kn) {
+                            if kn == "__proto__" || kn == "prototype" {
+                                ipa_al_invalidate_all(mut al, "prototype delete")
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    al
+}
+
+pub fn ipa_is_builtin_always_locked(al: AlwaysLockedBuiltins, name: str) -> bool {
+    if al.invalidated_all { return false }
+    if al.locked.contains(name) { return true }
+    if name.starts_with("Array.prototype.") { return al.locked.contains("Array.prototype") }
+    if name.starts_with("String.prototype.") { return al.locked.contains("String.prototype") }
+    false
+}

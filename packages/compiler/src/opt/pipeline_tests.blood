@@ -100,9 +100,10 @@ test "opt_pipeline_disable_pass_toggles_individual_and_all" {
 
 test "opt_pipeline_records_first_verify_pass_and_error_text" {
     let names = opt_pipeline_pass_names()
-    assert(names.len() == 7u64)
+    assert(names.len() == 8u64)
     assert(names[0] == "inline")
-    assert(names[6] == "rc_elide")
+    assert(names[5] == "tail_call")
+    assert(names[7] == "rc_elide")
 
     // Construct an intentionally broken module (use of undefined value v99) and confirm
     // verify_each_pass surfaces both the failing stage name and formatted error.
@@ -117,4 +118,250 @@ test "opt_pipeline_records_first_verify_pass_and_error_text" {
     assert(st.passes_run.is_empty())
     assert(st.first_verify_pass == "lower")
     assert(st.first_verify_error.contains("UseBeforeDef"))
+}
+
+test "opt_entry_guard_hoisting_and_real_shape_guard_soundness" {
+    // 1. Multi-use Hinted F64 param hoists one entry guard into fast/slow split.
+    let m = SsaModule { file_name: "/eh_test.ts" }
+    let f = SsaFunc {
+        id: 0u64,
+        name: "poly",
+        param_count: 1u64,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+        is_exported: true,
+    }
+    let e = ssa_add_block(mut f, "entry")
+    let px = ssa_alloc_val(mut f)
+    let c2 = ssa_alloc_val(mut f)
+    let t1 = ssa_alloc_val(mut f)
+    let t2 = ssa_alloc_val(mut f)
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    f.blocks[e].params.push(SsaBlockParam { val: px, ty: .F64, prov: .Hinted, rc: .Owned })
+    f.blocks[e].insts.push(.ConstF64 { dst: c2, val: 2.0 })
+    f.blocks[e].insts.push(.BinOp { dst: t1, op: .Add, lhs: px, rhs: c2, tv: dyn_tv })
+    f.blocks[e].insts.push(.BinOp { dst: t2, op: .Mul, lhs: t1, rhs: px, tv: dyn_tv })
+    f.blocks[e].term = .Ret { val: .Some(t2) }
+    m.functions.push(move f)
+    m.entry_fn_id = .Some(0u64)
+    assert(verify_ssa_module(m).is_empty())
+    let (out, ust) = opt_unbox_module(m, ipa_build_summaries(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(ust.entry_guards_hoisted == 1u64)
+    assert(ust.slow_version_exits == 1u64)
+    let saw_fast = false
+    let saw_slow = false
+    for b in out.functions[0].blocks {
+        if b.label == "eh_fast" { saw_fast = true }
+        if b.label == "eh_slow" { saw_slow = true }
+    }
+    assert(saw_fast && saw_slow)
+
+    // 2. Real shape-guard check: ABI v6 does not expose JS_AotGetCachedShape to LLVM,
+    // so IsShape MUST NOT be hoisted as JS_IsObject and non-matching objects take slow path.
+    assert(!opt_has_real_shape_guard())
+    let ms = SsaModule { file_name: "/shape_guard.ts" }
+    let x_nid = ssa_intern_string(mut ms, "x")
+    ms.shapes.push(SsaShapeDesc {
+        id: 0u64,
+        name: "Pt",
+        fields: [SsaShapeFieldDesc { name_id: x_nid, kind_tag: 2u8, offset: 0u32, size: 8u32 }],
+        byte_size: 8u32,
+        is_sealed: true,
+    })
+    let fs = SsaFunc {
+        id: 0u64,
+        name: "readPt",
+        param_count: 1u64,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+        is_exported: true,
+    }
+    let se = ssa_add_block(mut fs, "entry")
+    let sp = ssa_alloc_val(mut fs)
+    let sg = ssa_alloc_val(mut fs)
+    let sb_fast = ssa_add_block(mut fs, "fast")
+    let sb_slow = ssa_add_block(mut fs, "slow")
+    fs.blocks[se].params.push(SsaBlockParam { val: sp, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    fs.blocks[se].insts.push(.TypeGuard { dst: sg, src: sp, kind: .IsShape { shape_id: 0u64 } })
+    fs.blocks[se].term = .CondBr { cond: sg, then_bb: sb_fast, then_args: [], else_bb: sb_slow, else_args: [] }
+    let st = ssa_alloc_val(mut fs)
+    let sf = ssa_alloc_val(mut fs)
+    fs.blocks[sb_fast].insts.push(.ConstBool { dst: st, val: true })
+    fs.blocks[sb_fast].term = .Ret { val: .Some(st) }
+    fs.blocks[sb_slow].insts.push(.ConstBool { dst: sf, val: false })
+    fs.blocks[sb_slow].term = .Ret { val: .Some(sf) }
+    ms.functions.push(move fs)
+    ms.entry_fn_id = .Some(0u64)
+    assert(verify_ssa_module(ms).is_empty())
+    let ir = emit_ssa_llvm_ir(ms)
+    assert(!ir.contains("i32 22, i64"))
+    assert(ir.contains("i1 false"))
+}
+
+test "sema_inferred_use_said_types_and_cross_module_canonicalization" {
+    let vfs = vfs_new()
+    vfs_add(mut vfs, "/a.ts", "export interface PtA { x: number; y: number }\nexport function mkA(p: PtA) { return p.x + p.y }\n")
+    vfs_add(mut vfs, "/b.ts", "export interface PtB { y: number; x: number }\nexport function mkB(p: PtB) { return p.x }\n")
+    vfs_add(mut vfs, "/main.js", "import { mkA } from './a.ts'; import { mkB } from './b.ts';\nexport function handle(c) { c.status = 200; return c.json('ok'); }\nexport function run() { return handle({ req: 'GET', status: 404 }) + mkA({ x: 1, y: 2 }) + mkB({ x: 3, y: 4 }); }\n")
+    let g_res: Option<ModGraph> = try {
+        .Some(build_mod_graph(vfs, "/main.js")?)
+    } catch {
+        ModGraphError { .. } => .None,
+    }
+    assert(g_res is .Some(_))
+    let g = g_res ?? return
+    let bt = build_binding_table(g)
+    let res = sema_check_graph_with_vfs(g, bt, vfs)
+    // Identical PtA / PtB structural layouts canonicalize to a shared shape_id.
+    assert(!res.said_types.canonical_remap.is_empty())
+    assert(res.said_types.methods_by_name.contains("json"))
+    let found_handle = false
+    for k in res.said_types.param_shapes.keys() {
+        if k.ends_with(":handle:c") {
+            if res.said_types.param_shapes.lookup(k) is .Some(sh) {
+                assert(sh.fields.contains("status"))
+                assert(sh.fields.contains("json"))
+                assert(sh.fields.contains("req"))
+                assert(sh.methods_by_name.contains("json"))
+                found_handle = true
+            }
+        }
+    }
+    assert(found_handle)
+}
+
+priv fn opt_al_test_base(name: str) -> SsaModule {
+    let m = SsaModule { file_name: "/al.ts" }
+    let f = SsaFunc { id: 0u64, name: name.clone(), param_count: 1u64, ret_ty: .Dynamic, ret_prov: .Dynamic, ret_rc: .Owned, is_exported: true }
+    let e = ssa_add_block(mut f, "entry")
+    let p = ssa_alloc_val(mut f)
+    f.blocks[e].params.push(SsaBlockParam { val: p, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    f.blocks[e].term = .Ret { val: .Some(p) }
+    m.functions.push(move f)
+    m.entry_fn_id = .Some(0u64)
+    m
+}
+
+test "ipa_always_locked_builtins_and_invalidations" {
+    // 1. Clean module keeps all tracked builtins locked.
+    let clean = opt_al_test_base("clean")
+    let al_ok = ipa_analyze_always_locked(clean)
+    assert(!al_ok.invalidated_all)
+    assert(ipa_is_builtin_always_locked(al_ok, "Math"))
+    assert(ipa_is_builtin_always_locked(al_ok, "Array.prototype.map"))
+    assert(ipa_is_builtin_always_locked(al_ok, "String.prototype.slice"))
+    assert(ipa_is_builtin_always_locked(al_ok, "Headers"))
+    assert(ipa_is_builtin_always_locked(al_ok, "TextEncoder"))
+
+    // 2. Reflect.* invalidates all.
+    let m_ref = opt_al_test_base("refl")
+    let rn = ssa_intern_string(mut m_ref, "Reflect")
+    let rv = ssa_alloc_val(mut m_ref.functions[0])
+    m_ref.functions[0].blocks[0].insts.push(.IcGet { dst: rv, site_id: 0u32, obj: 1u64, name_id: rn, tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    m_ref.ic_site_count = 1u32
+    let al_ref = ipa_analyze_always_locked(m_ref)
+    assert(al_ref.invalidated_all && !ipa_is_builtin_always_locked(al_ref, "Math"))
+
+    // 3. Object.defineProperty invalidates all.
+    let m_dp = opt_al_test_base("dp")
+    let dn = ssa_intern_string(mut m_dp, "defineProperty")
+    let dv = ssa_alloc_val(mut m_dp.functions[0])
+    m_dp.functions[0].blocks[0].insts.push(.IcCallMethod { dst: dv, site_id: 0u32, recv: 1u64, name_id: dn, args: [], tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    m_dp.ic_site_count = 1u32
+    assert(ipa_analyze_always_locked(m_dp).invalidated_all)
+
+    // 4. Object.setPrototypeOf invalidates all.
+    let m_sp = opt_al_test_base("sp")
+    let sn = ssa_intern_string(mut m_sp, "setPrototypeOf")
+    let sv = ssa_alloc_val(mut m_sp.functions[0])
+    m_sp.functions[0].blocks[0].insts.push(.IcCallMethod { dst: sv, site_id: 0u32, recv: 1u64, name_id: sn, args: [], tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    m_sp.ic_site_count = 1u32
+    assert(ipa_analyze_always_locked(m_sp).invalidated_all)
+
+    // 5. Computed IcSetElem invalidates all.
+    let m_se = opt_al_test_base("se")
+    m_se.functions[0].blocks[0].insts.push(.IcSetElem { site_id: 0u32, obj: 1u64, key: 1u64, val: 1u64 })
+    m_se.ic_site_count = 1u32
+    assert(ipa_analyze_always_locked(m_se).invalidated_all)
+
+    // 6. Direct global write to Math invalidates Math only.
+    let m_dw = opt_al_test_base("dw")
+    let mn = ssa_intern_string(mut m_dw, "Math")
+    let ms = ssa_alloc_val(mut m_dw.functions[0])
+    let md = ssa_alloc_val(mut m_dw.functions[0])
+    m_dw.functions[0].blocks[0].insts.push(.ConstStr { dst: ms, str_id: mn })
+    m_dw.functions[0].blocks[0].insts.push(.IntrinsicCall { dst: md, intrinsic_id: 0x10001u32, args: [ms, 1u64], tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    let al_dw = ipa_analyze_always_locked(m_dw)
+    assert(!al_dw.invalidated_all)
+    assert(!ipa_is_builtin_always_locked(al_dw, "Math"))
+    assert(ipa_is_builtin_always_locked(al_dw, "JSON"))
+}
+
+test "opt_tail_call_rewrites_self_recursion_with_check_interrupt" {
+    let m = SsaModule { file_name: "/tco.ts" }
+    let f = SsaFunc {
+        id: 0u64,
+        name: "countDown",
+        param_count: 1u64,
+        ret_ty: .F64,
+        ret_prov: .Proven,
+        ret_rc: .Unboxed,
+        is_exported: true,
+    }
+    let e = ssa_add_block(mut f, "entry")
+    let pn = ssa_alloc_val(mut f)
+    let c0 = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    let cond = ssa_alloc_val(mut f)
+    let next_n = ssa_alloc_val(mut f)
+    let rec_r = ssa_alloc_val(mut f)
+    let b_done = ssa_add_block(mut f, "done")
+    let b_rec = ssa_add_block(mut f, "rec")
+
+    let f64_tv = SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+    f.blocks[e].params.push(SsaBlockParam { val: pn, ty: .F64, prov: .Proven, rc: .Unboxed })
+    f.blocks[e].insts.push(.ConstF64 { dst: c0, val: 0.0 })
+    f.blocks[e].insts.push(.BinOp { dst: cond, op: .Le, lhs: pn, rhs: c0, tv: bool_tv })
+    f.blocks[e].term = .CondBr { cond, then_bb: b_done, then_args: [], else_bb: b_rec, else_args: [] }
+    f.blocks[b_done].term = .Ret { val: .Some(pn) }
+    f.blocks[b_rec].insts.push(.ConstF64 { dst: c1, val: 1.0 })
+    f.blocks[b_rec].insts.push(.BinOp { dst: next_n, op: .Sub, lhs: pn, rhs: c1, tv: f64_tv })
+    f.blocks[b_rec].insts.push(.CallDirect { dst: rec_r, fn_id: 0u64, args: [next_n], tv: f64_tv })
+    f.blocks[b_rec].term = .Ret { val: .Some(rec_r) }
+    m.functions.push(move f)
+    m.entry_fn_id = .Some(0u64)
+
+    assert(verify_ssa_module(m).is_empty())
+    let (out, tst) = opt_tail_call_module(m)
+    assert(verify_ssa_module(out).is_empty())
+    assert(tst.fns_transformed == 1u64)
+    assert(tst.backedges_created == 1u64)
+    assert(tst.interrupts_emitted == 1u64)
+
+    // Mandatory P2 invariant: synthesized tco_hdr carries CheckInterrupt and rec jumps back to it.
+    let saw_hdr_ci = false
+    let saw_backedge = false
+    let saw_call = false
+    let hdr_id: u64 = 999u64
+    for b in out.functions[0].blocks {
+        if b.label == "tco_hdr" {
+            hdr_id = b.id
+            for inst in b.insts {
+                if inst is .CheckInterrupt { saw_hdr_ci = true }
+            }
+        }
+        for inst in b.insts {
+            if inst is .CallDirect { .. } { saw_call = true }
+        }
+    }
+    for b in out.functions[0].blocks {
+        if b.label == "rec" && b.term is .Br { target, .. } && target == hdr_id {
+            saw_backedge = true
+        }
+    }
+    assert(saw_hdr_ci && saw_backedge && !saw_call)
 }

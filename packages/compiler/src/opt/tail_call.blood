@@ -1,0 +1,196 @@
+namespace jam_compiler
+
+// Self-Tail-Call -> Loop Optimization Pass.
+// Rewrites direct self-tail-calls in eligible non-async, non-generator functions
+// into jumps back to a synthesized loop header carrying mandatory `CheckInterrupt`
+// preemption polling on every synthesized back-edge (Invariant P2).
+
+@derive(Copy)
+pub struct OptTailCallStats {
+    pub fns_transformed: u64 = 0u64
+    pub backedges_created: u64 = 0u64
+    pub interrupts_emitted: u64 = 0u64
+}
+
+pub fn opt_tail_call_empty_stats() -> OptTailCallStats {
+    OptTailCallStats {}
+}
+
+priv fn opt_tco_block0_has_pred(f: SsaFunc) -> bool {
+    if f.blocks.is_empty() { return true }
+    let e0 = f.blocks[0].id
+    for b in f.blocks {
+        match b.term {
+            .Br { target, .. } => { if target == e0 { return true } },
+            .CondBr { then_bb, else_bb, .. } => { if then_bb == e0 || else_bb == e0 { return true } },
+            .Switch { cases, default_bb, .. } => {
+                if default_bb == e0 { return true }
+                for c in cases { if c.target == e0 { return true } }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => { if normal_bb == e0 || unwind_bb == e0 { return true } },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+    false
+}
+
+priv fn opt_tco_collect_val_tvs(f: SsaFunc) -> Map<u64, SsaTypedVal> {
+    let m: Map<u64, SsaTypedVal> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            m.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                m.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+    }
+    m
+}
+
+priv fn opt_tco_args_match_params(
+    tbl: SsaTypeTable,
+    params: Vec<SsaBlockParam>,
+    args: Vec<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    if args.len() != params.len() { return false }
+    for k in 0..params.len() {
+        let p = params[k]
+        let atv = val_tv.lookup(args[k]) ?? return false
+        if !ssa_prov_at_least(atv.prov, p.prov) { return false }
+        if !ssa_is_subtype(tbl, atv.ty, p.ty) { return false }
+        if p.rc == .Owned && atv.rc == .Borrowed { return false }
+        if p.rc == .Unboxed && atv.rc != .Unboxed { return false }
+    }
+    true
+}
+
+priv fn opt_tco_is_tail_site(
+    tbl: SsaTypeTable,
+    f: SsaFunc,
+    bi: u64,
+    val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    let b = f.blocks[bi]
+    if b.unwind_target is .Some(_) { return false }
+    let ret_v = match b.term {
+        .Ret { val: .Some(v) } => v,
+        _ => return false,
+    }
+    if b.insts.is_empty() { return false }
+    let last = b.insts[b.insts.len() - 1u64]
+    match last {
+        .CallDirect { dst, fn_id, args, .. } => {
+            dst == ret_v
+                && fn_id == f.id
+                && opt_tco_args_match_params(tbl, f.blocks[0].params, args, val_tv)
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_tco_func(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: OptTailCallStats) -> bool {
+    if f.is_async || f.is_generator || f.has_this || f.has_new_target || f.capture_count > 0u64 {
+        return false
+    }
+    if f.blocks.is_empty() || f.blocks[0].unwind_target is .Some(_) { return false }
+    if f.blocks[0].params.len() != f.param_count { return false }
+    if opt_tco_block0_has_pred(f) { return false }
+
+    let val_tv = opt_tco_collect_val_tvs(f)
+    let has_site = false
+    for bi in 0..f.blocks.len() {
+        if opt_tco_is_tail_site(tbl, f, bi, val_tv) {
+            has_site = true
+            break
+        }
+    }
+    if !has_site { return false }
+
+    // Split entry block into a zero-inst trampoline jumping to `loop_hdr`.
+    // Fresh loop-header params carry updated arguments on every back-edge, and
+    // a mandatory `CheckInterrupt` executes on every iteration (Invariant P2).
+    let orig_params = f.blocks[0].params.clone()
+    let orig_insts = f.blocks[0].insts.clone()
+    let orig_term = f.blocks[0].term.clone()
+
+    let loop_hdr_id = ssa_add_block(mut f, "tco_hdr")
+    let val_map: Map<u64, u64> = Map.new()
+    let entry_args: Vec<u64> = []
+    for p in orig_params {
+        let lp = ssa_alloc_val(mut f)
+        f.blocks[loop_hdr_id].params.push(SsaBlockParam {
+            val: lp,
+            ty: p.ty,
+            prov: p.prov,
+            rc: p.rc,
+        })
+        val_map.insert(p.val, lp)
+        entry_args.push(p.val)
+    }
+
+    let empty_narrow: Map<u64, u64> = Map.new()
+    let empty_bb: Map<u64, u64> = Map.new()
+
+    // Ensure `CheckInterrupt` runs at the top of the synthesized loop header.
+    let hdr_has_ci = !orig_insts.is_empty() && (orig_insts[0] is .CheckInterrupt)
+    if !hdr_has_ci {
+        f.blocks[loop_hdr_id].insts.push(.CheckInterrupt)
+        stats.interrupts_emitted += 1u64
+    }
+    for inst in orig_insts {
+        let nd = ssa_inst_def(inst) ?? 0u64
+        f.blocks[loop_hdr_id].insts.push(opt_lv_remap_inst(inst, val_map, empty_narrow, nd))
+    }
+    f.blocks[loop_hdr_id].term = opt_lv_remap_term(orig_term, val_map, empty_narrow, empty_bb)
+
+    // Remap param references in blocks[1..loop_hdr_id) to loop-header params.
+    for bi in 1..loop_hdr_id {
+        let old_insts = f.blocks[bi].insts.clone()
+        let new_insts: Vec<SsaInst> = []
+        for inst in old_insts {
+            let nd = ssa_inst_def(inst) ?? 0u64
+            new_insts.push(opt_lv_remap_inst(inst, val_map, empty_narrow, nd))
+        }
+        f.blocks[bi].insts = move new_insts
+        f.blocks[bi].term = opt_lv_remap_term(f.blocks[bi].term.clone(), val_map, empty_narrow, empty_bb)
+    }
+
+    // Rewrite entry block 0 into a pure trampoline to `loop_hdr`.
+    f.blocks[0].insts = []
+    f.blocks[0].term = .Br { target: loop_hdr_id, args: move entry_args }
+
+    // Rewrite every qualifying self-tail-call into a back-edge jump to `loop_hdr`.
+    let post_tv = opt_tco_collect_val_tvs(f)
+    let rewrote: u64 = 0u64
+    for bi in 1..f.blocks.len() {
+        if !opt_tco_is_tail_site(tbl, f, bi, post_tv) { continue }
+        let last_idx = f.blocks[bi].insts.len() - 1u64
+        if f.blocks[bi].insts[last_idx] is .CallDirect { args, .. } {
+            let back_args = args.clone()
+            let _ = f.blocks[bi].insts.pop() ?? continue
+            f.blocks[bi].term = .Br { target: loop_hdr_id, args: move back_args }
+            rewrote += 1u64
+        }
+    }
+    if rewrote > 0u64 {
+        stats.fns_transformed += 1u64
+        stats.backedges_created += rewrote
+        return true
+    }
+    false
+}
+
+/// Transform direct self-tail-calls across `m` into loops with mandatory
+/// `CheckInterrupt` polling on every synthesized back-edge (P2).
+pub fn opt_tail_call_module(m: SsaModule) -> (SsaModule, OptTailCallStats) {
+    let out = m.clone()
+    let stats = opt_tail_call_empty_stats()
+    let tbl = out.type_table.clone()
+    for f in mut out.functions {
+        let _ = opt_tco_func(tbl, mut f, mut stats)
+    }
+    (move out, stats)
+}
