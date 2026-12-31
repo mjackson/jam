@@ -4,7 +4,6 @@
 #include "web_ops.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -220,131 +219,36 @@ static void *host_arena_alloc(JamArena *arena, uint64_t size, uint64_t align) {
     return jam_arena_alloc(arena, (size_t)size, (size_t)align);
 }
 
-static void host_str_concat(
-    JamArena *arena,
-    const uint8_t *a_ptr, uint64_t a_len,
-    const uint8_t *b_ptr, uint64_t b_len,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    if (!a_ptr) a_len = 0;
-    if (!b_ptr) b_len = 0;
-    if (a_len > (uint64_t)SIZE_MAX || b_len > (uint64_t)SIZE_MAX - a_len) {
-        *out_ptr = (const uint8_t *)"";
-        *out_len = 0;
-        return;
+extern int32_t jam_web_aot_str_concat(const uint8_t *a_ptr, size_t a_len, const uint8_t *b_ptr, size_t b_len, uint32_t in_place, uint8_t *out_ptr, size_t out_cap, uint64_t *out_len_ptr, size_t out_len_cap);
+extern int32_t jam_web_aot_i64_to_str(int64_t val, uint8_t *out_ptr, size_t out_cap, uint64_t *out_len_ptr, size_t out_len_cap);
+static int32_t run_blood_web_op(JamArena *arena, JamRequestCtx *err_ctx, uint32_t op, double arg_num, const uint8_t *a_ptr, uint64_t a_len, const uint8_t *b_ptr, uint64_t b_len, const uint8_t *c_ptr, uint64_t c_len, const uint8_t **out_ptr, uint64_t *out_len);
+
+static void host_str_concat(JamArena *arena, const uint8_t *a_ptr, uint64_t a_len, const uint8_t *b_ptr, uint64_t b_len, const uint8_t **out_ptr, uint64_t *out_len) {
+    static const uint8_t kE[1] = {0};
+    uint64_t al = a_ptr ? a_len : 0u, bl = b_ptr ? b_len : 0u, on = 0u;
+    *out_ptr = (const uint8_t *)""; *out_len = 0u;
+    if (!arena || !arena->current || al > (uint64_t)SIZE_MAX || bl > (uint64_t)SIZE_MAX - al || al + bl == 0u) return;
+    JamArenaChunk *c = arena->current;
+    if (al > 0u && c->used >= al && a_ptr == c->data + (c->used - al) && bl <= c->capacity - c->used) {
+        if (bl > 0u && jam_web_aot_str_concat(kE, 0u, b_ptr, (size_t)bl, 1u, c->data + c->used, (size_t)bl, &on, 1u) != 0) return;
+        c->used += (size_t)bl; arena->total_used += (size_t)bl;
+        *out_ptr = a_ptr; *out_len = al + bl; return;
     }
-    uint64_t total = a_len + b_len;
-    if (total == 0) {
-        *out_ptr = (const uint8_t *)"";
-        *out_len = 0;
-        return;
-    }
-    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)total, 1);
-    if (!buf) {
-        *out_ptr = (const uint8_t *)"";
-        *out_len = 0;
-        return;
-    }
-    if (a_len > 0) {
-        memcpy(buf, a_ptr, (size_t)a_len);
-    }
-    if (b_len > 0) {
-        memcpy(buf + a_len, b_ptr, (size_t)b_len);
-    }
-    *out_ptr = buf;
-    *out_len = total;
+    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)(al + bl), 1u);
+    if (!buf || jam_web_aot_str_concat(al ? a_ptr : kE, (size_t)al, bl ? b_ptr : kE, (size_t)bl, 0u, buf, (size_t)(al + bl), &on, 1u) != 0) return;
+    *out_ptr = buf; *out_len = on;
 }
 
-static int format_i64_ascii(char *dst, int64_t val) {
-    char rev[24];
-    int rlen = 0;
-    uint64_t u;
-    int neg = 0;
-    if (val < 0) {
-        neg = 1;
-        /* Avoid signed overflow for INT64_MIN. */
-        u = (uint64_t)(-(val + 1)) + 1u;
-    } else {
-        u = (uint64_t)val;
-    }
-    if (u == 0u) {
-        dst[0] = '0';
-        return 1;
-    }
-    while (u > 0u) {
-        rev[rlen++] = (char)('0' + (char)(u % 10u));
-        u /= 10u;
-    }
-    int pos = 0;
-    if (neg) {
-        dst[pos++] = '-';
-    }
-    while (rlen > 0) {
-        dst[pos++] = rev[--rlen];
-    }
-    return pos;
+static void host_f64_to_str(JamArena *arena, double val, const uint8_t **out_ptr, uint64_t *out_len) {
+    (void)run_blood_web_op(arena, NULL, 48u, val, NULL, 0u, NULL, 0u, NULL, 0u, out_ptr, out_len);
 }
 
-static void host_f64_to_str(
-    JamArena *arena,
-    double val,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    char tmp[64];
-    int n = 0;
-    if (isnan(val)) {
-        memcpy(tmp, "NaN", 3);
-        n = 3;
-    } else if (isinf(val)) {
-        if (val < 0) {
-            memcpy(tmp, "-Infinity", 9);
-            n = 9;
-        } else {
-            memcpy(tmp, "Infinity", 8);
-            n = 8;
-        }
-    } else if (fabs(val) < 1e15 && val == (double)(int64_t)val) {
-        n = format_i64_ascii(tmp, (int64_t)val);
-    } else {
-        n = snprintf(tmp, sizeof(tmp), "%.15g", val);
-    }
-    if (n <= 0) {
-        *out_ptr = (const uint8_t *)"0";
-        *out_len = 1;
-        return;
-    }
-    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)n, 1);
-    if (!buf) {
-        *out_ptr = (const uint8_t *)"";
-        *out_len = 0;
-        return;
-    }
-    memcpy(buf, tmp, (size_t)n);
-    *out_ptr = buf;
-    *out_len = (uint64_t)n;
-}
-
-static void host_i64_to_str(
-    JamArena *arena,
-    int64_t val,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    char tmp[32];
-    int n = format_i64_ascii(tmp, val);
-    if (n <= 0) {
-        *out_ptr = (const uint8_t *)"0";
-        *out_len = 1;
-        return;
-    }
-    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)n, 1);
-    if (!buf) {
-        *out_ptr = (const uint8_t *)"";
-        *out_len = 0;
-        return;
-    }
-    memcpy(buf, tmp, (size_t)n);
-    *out_ptr = buf;
-    *out_len = (uint64_t)n;
+static void host_i64_to_str(JamArena *arena, int64_t val, const uint8_t **out_ptr, uint64_t *out_len) {
+    uint8_t tmp[32]; uint64_t n = 0u;
+    if (jam_web_aot_i64_to_str(val, tmp, sizeof(tmp), &n, 1u) != 0 || n == 0u || n > sizeof(tmp)) { *out_ptr = (const uint8_t *)"0"; *out_len = 1u; return; }
+    uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)n, 1u);
+    if (!buf) { *out_ptr = (const uint8_t *)""; *out_len = 0u; return; }
+    memcpy(buf, tmp, (size_t)n); *out_ptr = buf; *out_len = n;
 }
 
 static void host_response_set(
@@ -906,49 +810,23 @@ static int32_t host_urlsp_get(
     return rc == 1 ? 1 : 0;
 }
 
-static void host_btoa_str(
-    JamRequestCtx *ctx,
-    const uint8_t *in_ptr, uint64_t in_len,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    if (!in_ptr || in_len == 0u) {
-        if (out_ptr) *out_ptr = (const uint8_t *)"";
-        if (out_len) *out_len = 0u;
-        return;
-    }
+static void host_btoa_str(JamRequestCtx *ctx, const uint8_t *in_ptr, uint64_t in_len, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (!in_ptr || in_len == 0u) { if (out_ptr) *out_ptr = (const uint8_t *)""; if (out_len) *out_len = 0u; return; }
     (void)run_blood_web_op(ctx ? ctx->arena : NULL, ctx, 32u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len);
 }
 
-static void host_atob_str(
-    JamRequestCtx *ctx,
-    const uint8_t *in_ptr, uint64_t in_len,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    if (!in_ptr || in_len == 0u) {
-        if (out_ptr) *out_ptr = (const uint8_t *)"";
-        if (out_len) *out_len = 0u;
-        return;
-    }
+static void host_atob_str(JamRequestCtx *ctx, const uint8_t *in_ptr, uint64_t in_len, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (!in_ptr || in_len == 0u) { if (out_ptr) *out_ptr = (const uint8_t *)""; if (out_len) *out_len = 0u; return; }
     (void)run_blood_web_op(ctx ? ctx->arena : NULL, ctx, 33u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len);
 }
 
 static double host_str_to_f64(const uint8_t *ptr, uint64_t len) {
-    if (!ptr || len == 0u || len > (uint64_t)SIZE_MAX) return 0.0;
-    return jam_web_aot_str_to_f64(ptr, (size_t)len);
+    return (!ptr || len == 0u || len > (uint64_t)SIZE_MAX) ? 0.0 : jam_web_aot_str_to_f64(ptr, (size_t)len);
 }
 
-static void host_json_escape_str(
-    JamArena *arena,
-    const uint8_t *in_ptr, uint64_t in_len,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    int32_t rc = (in_ptr && in_len > 0u)
-        ? run_blood_web_op(arena, NULL, 34u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len)
-        : -1;
-    if (rc != 0) {
-        if (out_ptr) *out_ptr = (const uint8_t *)"\"\"";
-        if (out_len) *out_len = 2u;
-    }
+static void host_json_escape_str(JamArena *arena, const uint8_t *in_ptr, uint64_t in_len, const uint8_t **out_ptr, uint64_t *out_len) {
+    int32_t rc = (in_ptr && in_len > 0u) ? run_blood_web_op(arena, NULL, 34u, 0.0, in_ptr, in_len, NULL, 0u, NULL, 0u, out_ptr, out_len) : -1;
+    if (rc != 0) { if (out_ptr) *out_ptr = (const uint8_t *)"\"\""; if (out_len) *out_len = 2u; }
 }
 
 static int is_ascii_ws(uint8_t b) {
@@ -1097,20 +975,8 @@ static void host_str_split_arena(
     }
 }
 
-static int32_t host_web_aot_op(
-    JamRequestCtx *ctx,
-    uint32_t op,
-    double arg_num,
-    const uint8_t *a_ptr, uint64_t a_len,
-    const uint8_t *b_ptr, uint64_t b_len,
-    const uint8_t *c_ptr, uint64_t c_len,
-    const uint8_t **out_ptr, uint64_t *out_len
-) {
-    return run_blood_web_op(
-        ctx ? ctx->arena : NULL, ctx, op, arg_num,
-        a_ptr, a_len, b_ptr, b_len, c_ptr, c_len,
-        out_ptr, out_len
-    );
+static int32_t host_web_aot_op(JamRequestCtx *ctx, uint32_t op, double arg_num, const uint8_t *a_ptr, uint64_t a_len, const uint8_t *b_ptr, uint64_t b_len, const uint8_t *c_ptr, uint64_t c_len, const uint8_t **out_ptr, uint64_t *out_len) {
+    return run_blood_web_op(ctx ? ctx->arena : NULL, ctx, op, arg_num, a_ptr, a_len, b_ptr, b_len, c_ptr, c_len, out_ptr, out_len);
 }
 
 static const JamHostApi g_default_host_api = {

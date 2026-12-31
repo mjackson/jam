@@ -168,7 +168,7 @@ void jam_qjs_bridge_aot_jsval_free(JamRequestCtx *req, uint64_t val);
 uint64_t jam_qjs_bridge_aot_js_binop(JamRequestCtx *req, uint32_t op, uint64_t lhs, uint64_t rhs);
 uint64_t jam_qjs_bridge_aot_js_unop(JamRequestCtx *req, uint32_t op, uint64_t src);
 uint64_t jam_qjs_bridge_aot_js_call(JamRequestCtx *req, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv);
-int32_t jam_qjs_test_req_exc_utf8(const JamRequestCtx *req, uint8_t *out_buf, size_t out_cap, size_t *out_len);
+int32_t jam_qjs_test_req_exc_utf8(JamRequestCtx *req, uint8_t *out_buf, size_t out_cap, size_t *out_len);
 int32_t jam_qjs_set_global_bytes(JamQjsContext *ctx, const uint8_t *name, size_t name_len, const uint8_t *data, size_t data_len);
 
 #ifdef __cplusplus
