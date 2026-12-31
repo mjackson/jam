@@ -315,16 +315,464 @@ priv fn inject_hybrid_aot_guards(
     apply_guard_edits(fallback_js, mut safe_edits)
 }
 
+// ---- Focused AOT fetch() -> CallQjsExport bridge for plain helpers ----
+
+priv fn is_qjs_export_param_ty(ty: IrType) -> bool {
+    match ty {
+        .F64 | .I32 | .Str | .I1 | .JamVal => true,
+        _ => false,
+    }
+}
+
+priv fn is_qjs_export_ret_ty(ty: IrType) -> bool {
+    match ty {
+        .F64 | .I32 | .Str | .I1 | .Void | .JamVal => true,
+        _ => false,
+    }
+}
+
+priv fn fn_decl_has_simple_params(tree: jam_ts.SyntaxTree, fn_node: jam_ts.NodeId) -> bool {
+    for ch in jam_ts.node_children(tree, fn_node) {
+        if jam_ts.node_kind(tree, ch) != .Parameter { continue }
+        for pc in jam_ts.node_children(tree, ch) {
+            let pk = jam_ts.node_kind(tree, pc)
+            if pk == .DotDotDotToken || pk == .QuestionToken || pk == .EqualsToken {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn fn_node_uses_host_async(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
+    if jam_ts.node_kind(tree, n) == .CallExpression && jam_ts.node_has_children(tree, n) {
+        let callee = jam_ts.node_first_child(tree, n)
+        if jam_ts.node_kind(tree, callee) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, callee)
+            if nm == "fetch" || nm == "setTimeout" || nm == "setInterval" {
+                return true
+            }
+        }
+    }
+    for ch in jam_ts.node_children(tree, n) {
+        if fn_node_uses_host_async(text, tree, ch) { return true }
+    }
+    false
+}
+
+priv fn find_unique_top_level_js_fns(fallback_js: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if fallback_js.is_empty() { return out }
+    let parsed_opt: Option<jam_ts.Parsed> = try {
+        .Some(jam_ts.parse(fallback_js, jam_ts.ParseOptions { javascript: true, jsx: false })?)
+    } catch {
+        jam_ts.Unsupported { .. } => .None,
+    }
+    let parsed = parsed_opt ?? { return out }
+    let counts: Map<str, u64> = Map.new()
+    for child in jam_ts.node_children(parsed.tree, parsed.root) {
+        let ck = jam_ts.node_kind(parsed.tree, child)
+        let fn_opt: Option<jam_ts.NodeId> = if ck == .FunctionDeclaration {
+            .Some(child)
+        } else if (ck == .ExportDeclaration || ck == .ExportAssignment) && jam_ts.node_has_children(parsed.tree, child) {
+            let inner = jam_ts.node_first_child(parsed.tree, child)
+            if jam_ts.node_kind(parsed.tree, inner) == .FunctionDeclaration { .Some(inner) } else { .None }
+        } else {
+            .None
+        }
+        if fn_opt is .Some(fn_node) {
+            if first_of_kind_idx(parsed.tree, fn_node, .Identifier) is .Some(id_idx) {
+                let nm = jam_ts.node_spelling(fallback_js, parsed.tree, jam_ts.node_child(parsed.tree, fn_node, id_idx))
+                if !nm.is_empty() {
+                    counts.insert(nm.clone(), (counts.lookup(nm) ?? 0u64) + 1u64)
+                }
+            }
+        }
+    }
+    for nm in counts.keys() {
+        if (counts.lookup(nm) ?? 0u64) == 1u64 {
+            out.insert(nm.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_qjs_decl_name(unique_js_fns: Set<str>, bm_id: u64, orig_name: str) -> Option<str> {
+    let mangled = "__jam_m${bm_id}_$orig_name"
+    if unique_js_fns.contains(mangled) { return .Some(mangled) }
+    if bm_id == 0u64 && unique_js_fns.contains(orig_name) { return .Some(orig_name.clone()) }
+    .None
+}
+
+priv fn build_qjs_export_wrapper(
+    mut m: IrModule,
+    fn_name: str,
+    export_key: str,
+    ptys: [IrType],
+    ret_ty: IrType,
+) -> IrFunction {
+    let export_sid = intern_string(mut m, export_key)
+    let fid = m.frames.len().to_u32()
+    m.frames.push(FrameMeta { frame_id: fid, file_id: 0, line: 1, col: 1, fn_name: fn_name.clone() })
+    let wf = IrFunction {
+        name: fn_name.clone(),
+        param_count: ptys.len(),
+        ret_ty,
+        is_async: false,
+        is_fetch_entry: false,
+        emit_qjs_thunk: false,
+        frame_id: .Some(fid),
+    }
+    let bb0 = new_block(mut wf, "entry")
+    let bargs: Vec<u64> = []
+    for pi in 0..ptys.len() {
+        let pty = ptys[pi]
+        let tier = if pty == .Str { AllocTier.RequestArena } else { AllocTier.Stack }
+        let pslot = add_local(mut wf, "p$pi", pty, tier, true)
+        let pv = new_val(mut wf, pty)
+        emit_inst(mut wf, bb0, IrInst.LoadLocal { dst: pv, slot: pslot, ty: pty })
+        if pty == .JamVal {
+            bargs.push(pv)
+        } else {
+            let bv = new_val(mut wf, .JamVal)
+            emit_inst(mut wf, bb0, IrInst.QjsBoxVal { dst: bv, src: pv, src_ty: pty })
+            bargs.push(bv)
+        }
+    }
+    let rv = new_val(mut wf, .JamVal)
+    emit_inst(mut wf, bb0, IrInst.CallQjsExport { dst: rv, name_str_id: export_sid, args: move bargs })
+    if ret_ty == .Void {
+        wf.blocks[bb0].term = IrTerm.Ret { val: .None, ty: .Void }
+    } else if ret_ty == .JamVal {
+        wf.blocks[bb0].term = IrTerm.Ret { val: .Some(rv), ty: .JamVal }
+    } else {
+        let uv = new_val(mut wf, ret_ty)
+        emit_inst(mut wf, bb0, IrInst.QjsGuardUnbox { dst: uv, src: rv, target_ty: ret_ty })
+        wf.blocks[bb0].term = IrTerm.Ret { val: .Some(uv), ty: ret_ty }
+    }
+    move wf
+}
+
+priv fn rewrite_await_to_direct(mut f: IrFunction, bridged_async: Set<str>) {
+    if bridged_async.is_empty() { return }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let hit = match f.blocks[bi].insts[ii] {
+                .AwaitCall { callee, .. } => bridged_async.contains(callee),
+                _ => false,
+            }
+            if hit {
+                let old = std.mem.replace(mut f.blocks[bi].insts[ii], IrInst.QjsFallbackFetch)
+                let next_inst = match old {
+                    .AwaitCall { dst, callee, args, ret_ty } => IrInst.CallDirect { dst, callee, args, ret_ty },
+                    other => other,
+                }
+                f.blocks[bi].insts[ii] = move next_inst
+            }
+        }
+    }
+}
+
+priv fn count_bridged_calls_in_fn(f: IrFunction, bridged_names: Set<str>) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .CallDirect { callee, .. } | .AwaitCall { callee, .. } => {
+                    if bridged_names.contains(callee) { n += 1 }
+                },
+                _ => {},
+            }
+        }
+    }
+    n
+}
+
+priv fn try_lower_hybrid_fetch_with_qjs_exports(
+    graph: BundleGraph,
+) -> Option<(IrModule, Vec<(str, str)>, Vec<str>)> {
+    if graph.fallback_js.is_empty() { return .None }
+    let merge_opt: Option<HybridBundleMerge> = try { .Some(bundle_to_hybrid_ts(graph)?) } catch {
+        LowerError { .. } => .None,
+    }
+    let merge = merge_opt ?? { return .None }
+    let opts = jam_ts.ParseOptions {
+        javascript: false,
+        jsx: jam_ts.is_jsx_path(graph.entry_path),
+    }
+    let parsed_opt: Option<jam_ts.Parsed> = try { .Some(jam_ts.parse(merge.merged_ts, opts)?) } catch {
+        jam_ts.Unsupported { .. } => .None,
+    }
+    let parsed = parsed_opt ?? { return .None }
+    let unique_js_fns = find_unique_top_level_js_fns(graph.fallback_js)
+    if unique_js_fns.is_empty() { return .None }
+
+    let hm_ir = IrModule {
+        file_name: graph.entry_path.clone(),
+        fallback_js: "",
+        fallback_is_esm: graph.is_esm_bundle,
+        fetch_entry_name: "",
+    }
+    let named_shapes = register_interfaces(merge.merged_ts, parsed.tree, parsed.root, mut hm_ir)
+    let async_fns: Set<str> = Set.new()
+    let fn_ret_types: Map<str, IrType> = Map.new()
+    let fn_param_types: Map<str, Vec<IrType>> = Map.new()
+    let reg_ok: Option<(Map<str, ClassInfo>, Map<u64, str>)> = try {
+        .Some(register_classes(
+            merge.merged_ts, parsed.tree, parsed.root, mut hm_ir, mut named_shapes, mut async_fns, mut fn_ret_types, mut fn_param_types, false,
+        )?)
+    } catch {
+        LowerError { .. } => .None,
+    }
+    let (class_infos, shape_to_class) = reg_ok ?? { return .None }
+    collect_fn_sigs_into(merge.merged_ts, parsed.tree, parsed.root, named_shapes, mut hm_ir, mut async_fns, mut fn_ret_types, mut fn_param_types)
+    let ctx = LowerCtx {
+        text: merge.merged_ts.clone(),
+        tree: parsed.tree,
+        async_fns: move async_fns,
+        fn_ret_types: move fn_ret_types,
+        fn_param_types: move fn_param_types,
+        named_shapes: move named_shapes,
+        class_infos: move class_infos,
+        shape_to_class: move shape_to_class,
+        url_shape_id: {
+            for sh in hm_ir.shapes {
+                if sh.name == "__jam_URL" { break .Some(sh.id) }
+            } else { .None }
+        },
+        headers_shape_id: {
+            for sh in hm_ir.shapes {
+                if sh.name == "__jam_Headers" { break .Some(sh.id) }
+            } else { .None }
+        },
+    }
+    sync_union_str_f64_sid(mut ctx, hm_ir)
+    sync_class_hierarchy_ctx(mut ctx)
+
+    let cands: Vec<Option<IrFunction>> = []
+    let cand_catch: Vec<Map<u64, u64>> = []
+    let cand_names: Vec<str> = []
+    let callees_by_idx: Vec<Vec<str>> = []
+    let cand_idx: Map<str, u64> = Map.new()
+    let top_fn_nodes: Map<str, jam_ts.NodeId> = Map.new()
+    let fetch_idx: Option<u64> = .None
+
+    for n in jam_ts.node_children(ctx.tree, parsed.root) {
+        let nk = jam_ts.node_kind(ctx.tree, n)
+        if nk == .FunctionDeclaration {
+            if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                let fname = jam_ts.node_spelling(merge.merged_ts, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                top_fn_nodes.insert(move fname, n)
+            }
+        }
+    }
+
+    for n in jam_ts.node_children(ctx.tree, parsed.root) {
+        let nk = jam_ts.node_kind(ctx.tree, n)
+        if nk == .InterfaceDeclaration || nk == .TypeAliasDeclaration { continue }
+        if nk == .ClassDeclaration {
+            if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                let cname = jam_ts.node_spelling(merge.merged_ts, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                if ctx.class_infos.lookup(cname) is .Some(cinfo) {
+                    let info_copy = copy_class_info_shallow(cinfo)
+                    let ctor_name = info_copy.ctor_mangled.clone()
+                    let cf_opt: Option<IrFunction> = try { .Some(lower_class_ctor(mut ctx, mut hm_ir, info_copy)?) } catch {
+                        LowerError { .. } => .None,
+                    }
+                    let idx = cands.len()
+                    cand_idx.insert(ctor_name.clone(), idx)
+                    cand_names.push(move ctor_name)
+                    cand_catch.push(std.mem.take(mut ctx.catch_targets))
+                    if cf_opt is .Some(cf) {
+                        callees_by_idx.push(collect_fn_callees(cf))
+                        cands.push(.Some(move cf))
+                    } else {
+                        callees_by_idx.push([])
+                        cands.push(.None)
+                    }
+                    for mk in cinfo.methods.keys() {
+                        if cinfo.methods.lookup(mk) is .Some(msig) {
+                            let ms_copy = copy_class_method_sig(msig)
+                            let m_name = ms_copy.mangled.clone()
+                            let mf_opt: Option<IrFunction> = try { .Some(lower_class_method(mut ctx, mut hm_ir, cinfo.shape_id, ms_copy)?) } catch {
+                                LowerError { .. } => .None,
+                            }
+                            let midx = cands.len()
+                            cand_idx.insert(m_name.clone(), midx)
+                            cand_names.push(move m_name)
+                            cand_catch.push(std.mem.take(mut ctx.catch_targets))
+                            if mf_opt is .Some(mf) {
+                                callees_by_idx.push(collect_fn_callees(mf))
+                                cands.push(.Some(move mf))
+                            } else {
+                                callees_by_idx.push([])
+                                cands.push(.None)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if nk == .FunctionDeclaration {
+            if first_of_kind_idx(ctx.tree, n, .Identifier) is .Some(id_idx) {
+                let name = jam_ts.node_spelling(merge.merged_ts, ctx.tree, jam_ts.node_child(ctx.tree, n, id_idx))
+                let f_opt: Option<IrFunction> = try { .Some(lower_function(mut ctx, mut hm_ir, name, n, false)?) } catch {
+                    LowerError { .. } => .None,
+                }
+                let fidx = cands.len()
+                cand_idx.insert(name.clone(), fidx)
+                cand_names.push(move name)
+                cand_catch.push(std.mem.take(mut ctx.catch_targets))
+                if f_opt is .Some(f) {
+                    callees_by_idx.push(collect_fn_callees(f))
+                    cands.push(.Some(move f))
+                } else {
+                    callees_by_idx.push([])
+                    cands.push(.None)
+                }
+            }
+        } else if nk == .ExportAssignment && jam_ts.node_has_children(ctx.tree, n) {
+            let obj = jam_ts.node_last_child(ctx.tree, n)
+            if jam_ts.node_kind(ctx.tree, obj) == .ObjectLiteralExpression {
+                for member in jam_ts.node_children(ctx.tree, obj) {
+                    if jam_ts.node_kind(ctx.tree, member) == .MethodDeclaration {
+                        if first_of_kind_idx(ctx.tree, member, .Identifier) is .Some(mid_idx) {
+                            let mname = jam_ts.node_spelling(merge.merged_ts, ctx.tree, jam_ts.node_child(ctx.tree, member, mid_idx))
+                            if mname == "fetch" {
+                                let f_opt: Option<IrFunction> = try { .Some(lower_function(mut ctx, mut hm_ir, "fetch", member, true)?) } catch {
+                                    LowerError { .. } => .None,
+                                }
+                                let f = f_opt ?? { return .None }
+                                let fidx = cands.len()
+                                fetch_idx = .Some(fidx)
+                                cand_idx.insert("fetch", fidx)
+                                cand_names.push("fetch")
+                                cand_catch.push(std.mem.take(mut ctx.catch_targets))
+                                callees_by_idx.push(collect_fn_callees(f))
+                                cands.push(.Some(move f))
+                                hm_ir.fetch_entry_name = "fetch"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let root_idx = fetch_idx ?? { return .None }
+    finalize_defunc_closures(mut ctx, mut hm_ir, mut cands, mut cand_catch, mut cand_names, mut callees_by_idx, mut cand_idx)
+
+    // Walk reachability from `fetch`, bridging failed plain helpers via CallQjsExport.
+    let reachable: Set<u64> = Set.new()
+    let bridged_set: Set<str> = Set.new()
+    let bridged_async: Set<str> = Set.new()
+    let bridged_wrappers: Vec<Option<IrFunction>> = []
+    let qjs_bindings: Vec<(str, str)> = []
+    let bridged_orig_names: Vec<str> = []
+    let work: Vec<u64> = [root_idx]
+
+    while !work.is_empty() {
+        let cur_opt: Option<u64> = try { .Some(work.pop()?) } catch { std.NotFound { .. } => .None }
+        let cur = cur_opt ?? { break }
+        if reachable.contains(cur) { continue }
+        reachable.insert(cur)
+        for cname in callees_by_idx[cur] {
+            if bridged_set.contains(cname) { continue }
+            let ci_opt = cand_idx.lookup(cname)
+            let is_lowered = if ci_opt is .Some(ci) { cands[ci].is_some() } else { false }
+            if is_lowered {
+                if ci_opt is .Some(ci) && !reachable.contains(ci) { work.push(ci) }
+                continue
+            }
+            if cname.starts_with("__cls_") { return .None }
+            let (bm_id, orig_name) = merge.fn_origins.lookup(cname) ?? { return .None }
+            let fn_node = top_fn_nodes.lookup(cname) ?? { return .None }
+            if !fn_decl_has_simple_params(ctx.tree, fn_node) { return .None }
+            let ptys = ctx.fn_param_types.lookup(cname) ?? { return .None }
+            let ret_ty = ctx.fn_ret_types.lookup(cname) ?? { return .None }
+            if ptys.len() > 16 { return .None }
+            for pty in ptys {
+                if !is_qjs_export_param_ty(pty) { return .None }
+            }
+            if !is_qjs_export_ret_ty(ret_ty) { return .None }
+            let is_async = ctx.async_fns.contains(cname)
+            if is_async && fn_node_uses_host_async(merge.merged_ts, ctx.tree, fn_node) { return .None }
+            let qjs_decl = resolve_qjs_decl_name(unique_js_fns, bm_id, orig_name) ?? { return .None }
+            let export_key = "__jam_ce_${qjs_bindings.len()}"
+            let wf = build_qjs_export_wrapper(mut hm_ir, cname, export_key, ptys, ret_ty)
+            bridged_set.insert(cname.clone())
+            if is_async { bridged_async.insert(cname.clone()) }
+            bridged_wrappers.push(.Some(move wf))
+            qjs_bindings.push((move export_key, move qjs_decl))
+            bridged_orig_names.push(move orig_name)
+        }
+    }
+
+    if bridged_wrappers.is_empty() { return .None }
+
+    let out_catch: Vec<Map<u64, u64>> = []
+    let fetch_bridged_calls: u64 = 0
+    for i in 0..cands.len() {
+        if reachable.contains(i) {
+            if std.mem.take(mut cands[i]) is .Some(fn_val) {
+                if fn_val.is_fetch_entry {
+                    fetch_bridged_calls = count_bridged_calls_in_fn(fn_val, bridged_set)
+                }
+                rewrite_await_to_direct(mut fn_val, bridged_async)
+                hm_ir.functions.push(move fn_val)
+                out_catch.push(std.mem.take(mut cand_catch[i]))
+            }
+        }
+    }
+    for wi in 0..bridged_wrappers.len() {
+        if std.mem.take(mut bridged_wrappers[wi]) is .Some(wf) {
+            hm_ir.functions.push(move wf)
+            out_catch.push(Map.new())
+        }
+    }
+
+    // Run HIR optimization passes and keep pass_infer's profitability heuristic active on `fetch`.
+    let hir_mod = lift_ir_to_hir(move hm_ir, out_catch)
+    run_hir_passes(mut hir_mod)
+    let fetch_profitable = false
+    for hf in hir_mod.functions {
+        if hf.is_fetch_entry {
+            let (any_ops, total_ops) = hir_fn_any_ratio(hf)
+            let eff_any = any_ops + fetch_bridged_calls
+            fetch_profitable = hir_fn_is_profitable(hf)
+                && (total_ops < HIR_PROFIT_MIN_OPS || eff_any * 100 <= total_ops * HIR_PROFIT_MAX_ANY_PCT)
+            break
+        }
+    }
+    if !fetch_profitable { return .None }
+
+    let out_mod = lower_hir_to_lir(move hir_mod)
+    .Some((move out_mod, move qjs_bindings, move bridged_orig_names))
+}
+
 /// Build an `IrModule` that embeds a whole-program QuickJS-NG fallback bundle
 /// (with circular ESM/CJS/JSON support) AND compiles AOT-eligible typed
 /// helper functions (`number`, `string`, `boolean`) with dual-entrypoint
 /// `jam_qjs_*` thunks registered on `globalThis`.
 pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
-    let m = IrModule {
-        file_name: graph.entry_path.clone(),
-        fallback_js: graph.fallback_js.clone(),
-        fallback_is_esm: graph.is_esm_bundle,
-        fetch_entry_name: "fetch",
+    let bridged_fetch_opt = try_lower_hybrid_fetch_with_qjs_exports(graph)
+    let has_bridged_fetch = bridged_fetch_opt.is_some()
+    let qjs_bindings: Vec<(str, str)> = []
+    let existing_fn_names: Set<str> = Set.new()
+    let m = if bridged_fetch_opt is .Some((fetch_mod, bindings, _)) {
+        for fn_ref in fetch_mod.functions {
+            existing_fn_names.insert(fn_ref.name.clone())
+        }
+        qjs_bindings = move bindings
+        fetch_mod.fallback_js = graph.fallback_js.clone()
+        fetch_mod.fallback_is_esm = graph.is_esm_bundle
+        move fetch_mod
+    } else {
+        IrModule {
+            file_name: graph.entry_path.clone(),
+            fallback_js: graph.fallback_js.clone(),
+            fallback_is_esm: graph.is_esm_bundle,
+            fetch_entry_name: "fetch",
+        }
     }
 
     let thunk_entries: Map<str, HybridThunkInfo> = Map.new()
@@ -558,6 +1006,7 @@ pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
                 } else {
                     fn_val.emit_qjs_thunk = true
                 }
+                if existing_fn_names.contains(fn_val.name) { continue }
                 rewrite_fn_callees(mut fn_val, rename_map)
                 m.functions.push(move fn_val)
             }
@@ -576,6 +1025,13 @@ pub fn lower_hybrid_bundle(graph: BundleGraph) -> IrModule {
             }
         }
         m.fallback_js = inject_hybrid_aot_guards(m.fallback_js, thunk_entries, unique_thunks, thunk_idx_map)
+    }
+
+    if has_bridged_fetch {
+        for (exp_key, qjs_decl) in qjs_bindings {
+            m.fallback_js.push("\nObject.defineProperty(globalThis, \"$exp_key\", { value: $qjs_decl, writable: false, configurable: false, enumerable: false });\n")
+        }
+        return m
     }
 
     let fid = m.frames.len().to_u32()
