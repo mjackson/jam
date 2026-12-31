@@ -187,6 +187,11 @@
     _abDetachedDesc && typeof _abDetachedDesc.get === "function"
       ? _uncurry(_abDetachedDesc.get)
       : undefined;
+  const _abImmutableDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "immutable");
+  const _abImmutable: any =
+    _abImmutableDesc && typeof _abImmutableDesc.get === "function"
+      ? _uncurry(_abImmutableDesc.get)
+      : undefined;
   const _abMaxByteLengthDesc = _getOwnPropDesc(_ArrayBuffer.prototype, "maxByteLength");
   const _abMaxByteLength: any =
     _abMaxByteLengthDesc && typeof _abMaxByteLengthDesc.get === "function"
@@ -323,9 +328,9 @@
         const self = checkGlobalThis(this, name);
         return _safeCall(getter, self);
       },
-      s(this: any, value: any): void {
+      s(this: any): void {
         const self = checkGlobalThis(this, name);
-        _safeCall(setter, self, value);
+        _reflectApply(setter, self, arguments);
       },
     };
     const wrappedGet = holder.g;
@@ -721,6 +726,20 @@
     } catch (_e) {
       return false;
     }
+  }
+
+  function isImmutableArrayBuffer(ab: any): boolean {
+    if (!_abImmutable) return false;
+    try {
+      return !!_abImmutable(ab);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  const _opsIsPromise = ops.isPromise;
+  function isPromise(v: any): boolean {
+    return typeof _opsIsPromise === "function" ? !!_opsIsPromise(v) : false;
   }
 
   function snapshotAllowSharedBufferSource(v: any): Uint8Array {
@@ -1187,6 +1206,8 @@
   W.abResizable = _abResizable;
   W.abTransfer = _abTransfer;
   W.isDetachedArrayBuffer = isDetachedArrayBuffer;
+  W.isImmutableArrayBuffer = isImmutableArrayBuffer;
+  W.isPromise = isPromise;
   W.sabByteLength = _sabByteLength;
   W.sabMaxByteLength = _sabMaxByteLength;
   W.sabGrowable = _sabGrowable;

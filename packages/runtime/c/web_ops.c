@@ -808,6 +808,11 @@ static JSValue op_fetch_abort(JSContext *ctx, JSValueConst this_val, int argc, J
     return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
 }
 
+static JSValue op_is_promise(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return JS_NewBool(ctx, argc >= 1 && JS_IsPromise(argv[0]));
+}
+
 static JSValue op_wait_until_track(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 2) return JS_NewInt32(ctx, 0);
@@ -841,6 +846,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("setPromiseRejectionHook", 1, op_set_promise_rejection_hook),
     JS_CFUNC_DEF("setMicrotaskCheckpointHook", 1, op_set_microtask_checkpoint_hook),
     JS_CFUNC_DEF("setErrorReportHook", 1, op_set_error_report_hook),
+    JS_CFUNC_DEF("isPromise", 1, op_is_promise),
     JS_CFUNC_DEF("pushLog", 2, op_push_log),
     JS_CFUNC_DEF("domExceptionCode", 1, op_dom_exception_code),
     JS_CFUNC_DEF("urlParse", 3, op_url_parse),

@@ -64,6 +64,8 @@
   const _isArrayBuffer = W.isArrayBuffer;
   const _isSharedArrayBuffer = W.isSharedArrayBuffer;
   const _isDetachedArrayBuffer = W.isDetachedArrayBuffer;
+  const _isImmutableArrayBuffer = W.isImmutableArrayBuffer;
+  const _isPromiseOp = W.isPromise;
   const _taBuffer = W.taBuffer;
   const _taByteOffset = W.taByteOffset;
   const _taByteLength = W.taByteLength;
@@ -197,6 +199,7 @@
   }
 
   function isPromise(v: any): boolean {
+    if (typeof _isPromiseOp === "function") return _isPromiseOp(v);
     try {
       _promiseThen(v, undefined, undefined);
       return true;
@@ -252,23 +255,57 @@
     }
     if (!_abResizable(buf)) return false;
     const oldLen = _abByteLength(buf);
-    if (byteOff + byteLen !== oldLen) return false;
+    if (oldLen - (byteOff + byteLen) >= bpe) return false;
     const maxLen = _abMaxByteLength(buf);
-    if (oldLen + bpe > maxLen) return false;
     let tracking = false;
+    if (oldLen + bpe <= maxLen) {
+      try {
+        _abResize(buf, oldLen + bpe);
+        const nextLen = isDV ? _dvByteLength(view) : _taByteLength(view);
+        tracking = nextLen > byteLen;
+      } catch (_e) {
+        tracking = false;
+      } finally {
+        try {
+          if (_abByteLength(buf) !== oldLen) {
+            _abResize(buf, oldLen);
+          }
+        } catch (_e2) {
+          // Restore failed only if buffer was detached.
+        }
+      }
+      return tracking;
+    }
+    if (byteLen < bpe) return false;
+    const shrinkTo = byteOff + byteLen - bpe;
+    const savedLen = oldLen - shrinkTo;
+    const saved = new _Uint8Array(savedLen);
+    _taSet(saved, new _Uint8Array(buf, shrinkTo, savedLen));
     try {
-      _abResize(buf, oldLen + bpe);
-      const nextLen = isDV ? _dvByteLength(view) : _taByteLength(view);
-      tracking = nextLen === byteLen + bpe;
+      _abResize(buf, shrinkTo);
+      if (isDV) {
+        // Fixed-length DataView throws TypeError when OOB; length-tracking shrinks cleanly.
+        tracking = _dvByteLength(view) === byteLen - bpe;
+      } else if (byteLen > bpe) {
+        // Fixed-length TypedArray reports byteLength 0 when OOB; length-tracking reports byteLen - bpe > 0.
+        tracking = _taByteLength(view) === byteLen - bpe;
+      } else {
+        // byteLen === bpe -> shrunk to byteOff: fixed-length TypedArray is OOB so keys() throws TypeError.
+        if (_taKeys) {
+          _taKeys(view);
+          tracking = true;
+        }
+      }
     } catch (_e) {
       tracking = false;
     } finally {
       try {
         if (_abByteLength(buf) !== oldLen) {
           _abResize(buf, oldLen);
+          _taSet(new _Uint8Array(buf, shrinkTo, savedLen), saved);
         }
       } catch (_e2) {
-        // Restore failed only if buffer was somehow detached; nothing else to do.
+        // Restore failed only if buffer was detached.
       }
     }
     return tracking;
@@ -629,15 +666,16 @@
       );
     }
     if (typeof W.toWebIDLSequence === "function") {
-      const raw = W.toWebIDLSequence(transfer);
-      for (let i = 0; i < raw.length; i++) {
-        const item = raw[i];
+      const raw = W.toWebIDLSequence(transfer, fnName, function (item: any): any {
         if ((typeof item !== "object" && typeof item !== "function") || item === null) {
           throw new _TypeError(
             "Failed to execute '" + fnName + "': Transfer list entries must be objects."
           );
         }
-        list[list.length++] = item;
+        return item;
+      });
+      for (let i = 0; i < raw.length; i++) {
+        list[list.length++] = raw[i];
       }
       return list;
     }
@@ -804,6 +842,9 @@
         if (_isDetachedArrayBuffer(item)) {
           throw dataCloneError("Cannot transfer a detached ArrayBuffer.");
         }
+        if (typeof _isImmutableArrayBuffer === "function" && _isImmutableArrayBuffer(item)) {
+          throw dataCloneError("Cannot transfer an immutable ArrayBuffer.");
+        }
       } else if (typeof handler.isDetached === "function" && handler.isDetached(item)) {
         throw dataCloneError("Cannot transfer a detached or locked object.");
       }
@@ -852,6 +893,12 @@
       if (entry.isAB) {
         if (_isDetachedArrayBuffer(entry.item)) {
           throw dataCloneError("Cannot transfer a detached ArrayBuffer.");
+        }
+        if (
+          typeof _isImmutableArrayBuffer === "function" &&
+          _isImmutableArrayBuffer(entry.item)
+        ) {
+          throw dataCloneError("Cannot transfer an immutable ArrayBuffer.");
         }
       } else if (
         typeof entry.handler.isDetached === "function" &&
