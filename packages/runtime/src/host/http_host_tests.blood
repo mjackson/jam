@@ -1302,7 +1302,7 @@ impl verify.Sut<UploadState, UploadAction> for UploadSut {
 
     fn apply(mut sut: UploadSut, a: UploadAction) fails { verify.Refused } {
         if a == .Release {
-            hs_release_client_worker_slot(mut sut.hs, 0, 0)
+            let _ = hs_release_client_worker_slot_detach(mut sut.hs, 0, 0, false)
             return
         }
         if a != .Pump {
@@ -3813,6 +3813,13 @@ priv fn hh_eg_try_recv_frame(fd: i32, mut rx: Vec<u8>) -> Option<(u32, u16, u16,
     .Some((sid, op, flags, move payload))
 }
 
+priv fn hh_eg_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    move out
+}
+
 priv fn hh_eg_make_start(sf_id: u32, method: str, url: str, has_body: bool) -> Vec<u8> {
     let mb: [u8] = method
     let mv: Vec<u8> = Vec.with_capacity(mb.len())
@@ -4007,7 +4014,13 @@ test "http_host routes verified loopback HTTPS fetch via JamConfig ca_certs" {
         cfg.workers[0].outbound.allow.push("127.0.0.1:${port}")
         cfg.workers[0].outbound.allow_private_ips = true
         cfg.workers[0].ca_certs.push(ca_path.clone())
-        let (hs, client_fd, worker_fd) = hh_eg_make_host(cfg, false) ?? { assert false; return }
+        let (hs, client_fd, worker_fd) = hh_eg_make_host(cfg, false) ?? {
+            JamRuntimeApi.unlink(ca_pb)
+            TlsShim.ctx_free(sctx)
+            JamRuntimeApi.fd_close(lfd)
+            assert false
+            return
+        }
         JamRuntimeApi.unlink(ca_pb)
 
         let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
@@ -4189,30 +4202,96 @@ test "http_host waitUntil keeps worker checked out, releases keep-alive client, 
     provide { JamRuntimeApi, TlsShim } {
         let (lfd, port) = hh_eg_listen_ephemeral()
         let cfg = config_for_single_worker("")
+        cfg.max_workers = 2u32
+        cfg.max_workers_per_tenant = 2u32
+        cfg.workers[0].max_workers_per_tenant = 2u32
         cfg.workers[0].outbound.allow.push("127.0.0.1:${port}")
         cfg.workers[0].outbound.allow_private_ips = true
         let (hs, client_fd, worker_fd) = hh_eg_make_host(cfg, true) ?? { assert false; return }
+        // Attach a second ready worker slot (worker 1) for same tenant to verify keep-alive dispatch without cross-talk.
+        let wp1: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut wp1) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp1[0]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp1[1]) == 0
+        let worker1_fd = wp1[1]
+        let now0 = JamRuntimeApi.now_ns()
+        hs.workers[1] = HostWorkerSlot {
+            phase: .Ready,
+            gen: 1u32,
+            tenant_idx: 0u32,
+            handle: WorkerHandle { ipc_fd: wp1[0], pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES },
+            ev_mask: 0u32,
+            limits_tx: iq_new(),
+            ipc_rx: iq_with_capacity(8192),
+            ipc_tx: iq_with_capacity(8192),
+            next_stream_id: 1u32,
+            active_client: -1,
+            active_client_gen: 0,
+            active_stream: 0,
+            wait_until_active: false,
+            wait_until_stream_id: 0u32,
+            wait_until_deadline_ns: 0u64,
+            spare_handoff_fd: -1,
+            shm_ptr: .None,
+            shm_active: false,
+            ipc_peer_fd: -1,
+            max_cpu_ms: HTTP_DEFAULT_CPU_MS,
+            max_wall_ms: HTTP_DEFAULT_WALL_MS,
+            max_response_bytes: IPC_MAX_BODY_BYTES,
+        }
+        hs_sync_worker_ev(mut hs, 1)
+        let _ = pool_sm_plan_acquire(hs.pool, 0u32)
+        pool_sm_commit_spawn(mut hs.pool, 1u32, 0u32, now0, false)
+        pool_sm_release(mut hs.pool, 1u32, now0)
+
         let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
         let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
         for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
 
         let req = "GET /wu HTTP/1.1\r\nHost: w.test\r\n\r\n"
         assert JamRuntimeApi.fd_write_some(client_fd, req) == req.len().to_i32()
-        let sid = hh_eg_recv_req_head(worker_fd, mut hs, mut tokens, mut events)
+        // Wait for whichever worker slot got the first request (pool LIFO picks slot 1 or 0).
+        let w0_sid: u32 = 0u32
+        let w1_sid: u32 = 0u32
+        let active_widx: u64 = 0u64
+        let active_wfd = worker_fd
+        let other_widx: u64 = 1u64
+        let other_wfd = worker1_fd
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let b0: Vec<u8> = Vec.new()
+        let b1: Vec<u8> = Vec.new()
+        let steps: i32 = 0
+        while w0_sid == 0u32 && w1_sid == 0u32 && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+            let n0 = JamRuntimeApi.fd_read(worker_fd, mut tmp)
+            if n0 > 0 { for i in 0..n0.to_u64() { b0.push(tmp[i]) } }
+            if b0.len() >= IPC_HEADER_SIZE { w0_sid = ipc_u32(b0, 0) }
+            let n1 = JamRuntimeApi.fd_read(worker1_fd, mut tmp)
+            if n1 > 0 { for i in 0..n1.to_u64() { b1.push(tmp[i]) } }
+            if b1.len() >= IPC_HEADER_SIZE { w1_sid = ipc_u32(b1, 0) }
+        }
+        assert w0_sid != 0u32 || w1_sid != 0u32
+        let sid = if w0_sid != 0u32 { w0_sid } else { w1_sid }
+        if w1_sid != 0u32 {
+            active_widx = 1u64
+            active_wfd = worker1_fd
+            other_widx = 0u64
+            other_wfd = worker_fd
+        }
 
         // Worker sends response terminated with RES_FLAG_END_STREAM | RES_FLAG_WAIT_UNTIL.
         let rhead: Vec<u8> = Vec.new()
         ipc_push_u16(mut rhead, 200u16)
         ipc_push_u16(mut rhead, 10u16)
         rhead.push_str("text/plain")
-        hh_eg_send_frame(worker_fd, sid, OP_RES_HEAD, 0u16, rhead)
+        hh_eg_send_frame(active_wfd, sid, OP_RES_HEAD, 0u16, rhead)
         let rbody: [u8] = "fast-ok"
-        hh_eg_send_frame(worker_fd, sid, OP_RES_BODY, RES_FLAG_END_STREAM | RES_FLAG_WAIT_UNTIL, rbody)
+        hh_eg_send_frame(active_wfd, sid, OP_RES_BODY, RES_FLAG_END_STREAM | RES_FLAG_WAIT_UNTIL, rbody)
 
-        // Keep-alive client receives HTTP 200 immediately while worker remains checked out.
+        // Keep-alive client receives HTTP 200 immediately while active worker remains checked out.
         let cli_buf: Vec<u8> = Vec.new()
-        let tmp: [u8; 4096] = [0u8; 4096]
-        let steps: i32 = 0
+        steps = 0
         while !hh_eg_buf_contains(cli_buf, "fast-ok") && steps < 200 {
             steps += 1
             assert hs_step(mut hs, mut tokens, mut events, 5)
@@ -4220,17 +4299,48 @@ test "http_host waitUntil keeps worker checked out, releases keep-alive client, 
             if n > 0 { for i in 0..n.to_u64() { cli_buf.push(tmp[i]) } }
         }
         assert hh_eg_buf_contains(cli_buf, "HTTP/1.1 200 OK") && hh_eg_buf_contains(cli_buf, "fast-ok")
-        assert hs.workers[0].active_client == -1
-        assert hs.workers[0].wait_until_active && hs.workers[0].wait_until_stream_id == sid
-        assert hs.pool.slots[0].busy
+        assert hs.workers[active_widx].active_client == -1
+        assert hs.workers[active_widx].wait_until_active && hs.workers[active_widx].wait_until_stream_id == sid
+        assert hs.pool.slots[active_widx].busy
+
+        // Second request on the SAME keep-alive socket completes on the OTHER worker while waitUntil stays active.
+        let req2 = "GET /second HTTP/1.1\r\nHost: w.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(client_fd, req2) == req2.len().to_i32()
+        let sid2 = hh_eg_recv_req_head(other_wfd, mut hs, mut tokens, mut events)
+        let rhead2: Vec<u8> = Vec.new()
+        ipc_push_u16(mut rhead2, 200u16)
+        ipc_push_u16(mut rhead2, 10u16)
+        rhead2.push_str("text/plain")
+        hh_eg_send_frame(other_wfd, sid2, OP_RES_HEAD, 0u16, rhead2)
+        let rbody2: [u8] = "second!"
+        hh_eg_send_frame(other_wfd, sid2, OP_RES_BODY, RES_FLAG_END_STREAM, rbody2)
+        let cli_buf2: Vec<u8> = Vec.new()
+        steps = 0
+        while !hh_eg_buf_contains(cli_buf2, "second!") && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+            let n = JamRuntimeApi.fd_read(client_fd, mut tmp)
+            if n > 0 { for i in 0..n.to_u64() { cli_buf2.push(tmp[i]) } }
+        }
+        assert hh_eg_buf_contains(cli_buf2, "second!")
+        assert hs.workers[active_widx].wait_until_active && hs.workers[active_widx].wait_until_stream_id == sid
+        assert !hs.workers[other_widx].wait_until_active && !hs.pool.slots[other_widx].busy
 
         // Client closing now MUST NOT cancel the detached waitUntil drain.
         JamRuntimeApi.fd_close(client_fd)
         assert hs_step(mut hs, mut tokens, mut events, 5)
-        assert hs.workers[0].wait_until_active
+        assert hs.workers[active_widx].wait_until_active
 
-        // Post-response OP_FETCH_START for (widx=0, sid) still routes cleanly.
-        hh_eg_send_frame(worker_fd, sid, OP_FETCH_START, 0u16, hh_eg_make_start(9u32, "GET", "http://127.0.0.1:${port}/bg", false))
+        // OP_STREAM_END WITHOUT RES_FLAG_WAIT_UNTIL must be ignored during wait_until_active.
+        let empty: [u8; 0] = []
+        hh_eg_send_frame(active_wfd, sid, OP_STREAM_END, 0u16, empty)
+        for _ in 0..5 {
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert hs.workers[active_widx].wait_until_active && hs.pool.slots[active_widx].busy
+
+        // Post-response OP_FETCH_START for (active_widx, sid) still routes cleanly.
+        hh_eg_send_frame(active_wfd, sid, OP_FETCH_START, 0u16, hh_eg_make_start(9u32, "GET", "http://127.0.0.1:${port}/bg", false))
         let afd: [i32; 1] = [-1]
         let rdone: [bool; 1] = [false]
         let roff: [u64; 1] = [0u64]
@@ -4244,7 +4354,7 @@ test "http_host waitUntil keeps worker checked out, releases keep-alive client, 
             let _ = hh_eg_srv_step_plain(lfd, mut afd, mut srv_req, mut rdone, reply, mut roff, true)
             assert hs_step(mut hs, mut tokens, mut events, 5)
             while true {
-                let fo = hh_eg_try_recv_frame(worker_fd, mut w_rx)
+                let fo = hh_eg_try_recv_frame(active_wfd, mut w_rx)
                 let .Some((_, fop, _, fpayload)) = fo else { break }
                 if fop == OP_FETCH_RES_BODY {
                     match ipc_decode_fetch_res_body(fpayload) {
@@ -4258,29 +4368,237 @@ test "http_host waitUntil keeps worker checked out, releases keep-alive client, 
                 }
             }
         }
-        assert got_bg_eof && hs.workers[0].wait_until_active
+        assert got_bg_eof && hs.workers[active_widx].wait_until_active
 
         // Worker signals waitUntil completion via OP_STREAM_END | RES_FLAG_WAIT_UNTIL -> worker released to Idle.
-        let empty: [u8; 0] = []
-        hh_eg_send_frame(worker_fd, sid, OP_STREAM_END, RES_FLAG_WAIT_UNTIL, empty)
+        hh_eg_send_frame(active_wfd, sid, OP_STREAM_END, RES_FLAG_WAIT_UNTIL, empty)
         steps = 0
-        while hs.workers[0].wait_until_active && steps < 200 {
+        while hs.workers[active_widx].wait_until_active && steps < 200 {
             steps += 1
             assert hs_step(mut hs, mut tokens, mut events, 5)
         }
-        assert !hs.workers[0].wait_until_active && hs.workers[0].wait_until_stream_id == 0u32
-        assert !hs.pool.slots[0].busy && egress_mgr_active_count(hs.egress) == 0u32
+        assert !hs.workers[active_widx].wait_until_active && hs.workers[active_widx].wait_until_stream_id == 0u32
+        assert !hs.pool.slots[active_widx].busy && egress_mgr_active_count(hs.egress) == 0u32
 
-        // Synthetic deadline sweep expires overdue wait_until and recycles worker cleanly.
-        hs.workers[0].wait_until_active = true
-        hs.workers[0].wait_until_stream_id = 77u32
-        hs.workers[0].wait_until_deadline_ns = 100u64
+        // Synthetic deadline sweep expires overdue wait_until, recycles worker, and wakes waiters.
+        let wp_c: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut wp_c) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp_c[1]) == 0
+        assert hs_alloc_client(mut hs, wp_c[0], JamRuntimeApi.now_ns())
+        let wait_ci = (hs.clients.len() - 1)
+        hs.workers[active_widx].wait_until_active = true
+        hs.workers[active_widx].wait_until_stream_id = 77u32
+        hs.workers[active_widx].wait_until_deadline_ns = 100u64
+        hs.pool.slots[active_widx].busy = true
+        hs.pool.slots[other_widx].busy = true
+        let wm: [u8] = "GET"
+        let wt: [u8] = "/woke"
+        let wb: [u8] = ""
+        assert hs_enqueue_waiter(mut hs, wait_ci, 0u64, wm, wt, wb, false, false, 150u64)
+        hs.pool.slots[other_widx].busy = false
         hs_coarse_sweep(mut hs, 200u64)
-        assert hs.workers[0].phase == .Vacant && !hs.workers[0].wait_until_active
+        assert hs.workers[active_widx].phase == .Vacant && !hs.workers[active_widx].wait_until_active
+        assert hs.pool.total_waiters == 0u32
 
         if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]) }
+        JamRuntimeApi.fd_close(wp_c[1])
         JamRuntimeApi.fd_close(lfd)
         JamRuntimeApi.fd_close(worker_fd)
+        JamRuntimeApi.fd_close(worker1_fd)
+        hs_shutdown(mut hs)
+    }
+}
+
+test "http_host aborts leftover egress on normal completion, malformed upload, worker stop, and guards worker_gen" {
+    provide { JamRuntimeApi, TlsShim } {
+        let (lfd, port) = hh_eg_listen_ephemeral()
+        let cfg = config_for_single_worker("")
+        cfg.workers[0].outbound.allow.push("127.0.0.1:${port}")
+        cfg.workers[0].outbound.allow_private_ips = true
+        let (hs, cli_fd, wrk_fd) = hh_eg_make_host(cfg, false) ?? { assert false; return }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        // 1. Non-waitUntil response completion aborts leftover egress conn immediately.
+        let req1 = "GET /nwu HTTP/1.1\r\nHost: w.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cli_fd, req1) == req1.len().to_i32()
+        let sid1 = hh_eg_recv_req_head(wrk_fd, mut hs, mut tokens, mut events)
+        hh_eg_send_frame(wrk_fd, sid1, OP_FETCH_START, 0u16, hh_eg_make_start(1u32, "GET", "http://127.0.0.1:${port}/hang1", false))
+        let afd: [i32; 1] = [-1]
+        let rdone: [bool; 1] = [false]
+        let roff: [u64; 1] = [0u64]
+        let srv_req: Vec<u8> = Vec.new()
+        let empty_reply: [u8] = ""
+        let steps: i32 = 0
+        while egress_mgr_active_count(hs.egress) == 0u32 && steps < 200 {
+            steps += 1
+            let _ = hh_eg_srv_step_plain(lfd, mut afd, mut srv_req, mut rdone, empty_reply, mut roff, false)
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert egress_mgr_active_count(hs.egress) == 1u32
+        let rh: Vec<u8> = Vec.new()
+        ipc_push_u16(mut rh, 200u16); ipc_push_u16(mut rh, 10u16); rh.push_str("text/plain")
+        hh_eg_send_frame(wrk_fd, sid1, OP_RES_HEAD, RES_FLAG_END_STREAM, rh)
+        steps = 0
+        while egress_mgr_active_count(hs.egress) > 0u32 && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert egress_mgr_active_count(hs.egress) == 0u32
+        if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]); afd[0] = -1 }
+
+        // 2. Malformed chunked upload aborts leftover egress conn.
+        let req2 = "POST /bad-chunk HTTP/1.1\r\nHost: w.test\r\nTransfer-Encoding: chunked\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cli_fd, req2) == req2.len().to_i32()
+        let sid2 = hh_eg_recv_req_head(wrk_fd, mut hs, mut tokens, mut events)
+        hh_eg_send_frame(wrk_fd, sid2, OP_FETCH_START, 0u16, hh_eg_make_start(2u32, "GET", "http://127.0.0.1:${port}/hang2", false))
+        rdone[0] = false; srv_req.clear()
+        steps = 0
+        while egress_mgr_active_count(hs.egress) == 0u32 && steps < 200 {
+            steps += 1
+            let _ = hh_eg_srv_step_plain(lfd, mut afd, mut srv_req, mut rdone, empty_reply, mut roff, false)
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert egress_mgr_active_count(hs.egress) == 1u32
+        let bad_chunk: [u8] = "ZZZZ\r\n"
+        assert JamRuntimeApi.fd_write_some(cli_fd, bad_chunk) == bad_chunk.len().to_i32()
+        steps = 0
+        while egress_mgr_active_count(hs.egress) > 0u32 && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert egress_mgr_active_count(hs.egress) == 0u32
+        let drain_rx: Vec<u8> = Vec.new()
+        let saw_rst2 = false
+        for _ in 0..10 {
+            let fo = hh_eg_try_recv_frame(wrk_fd, mut drain_rx)
+            if fo is .Some((fsid, fop, _, _)) {
+                if fsid == sid2 && fop == OP_STREAM_RESET { saw_rst2 = true }
+            }
+        }
+        assert saw_rst2
+        if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]); afd[0] = -1 }
+        JamRuntimeApi.fd_close(cli_fd)
+
+        // 3. Stale worker_gen egress event is dropped and never queued to recycled worker.
+        let cp3: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut cp3) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(cp3[1]) == 0
+        assert hs_alloc_client(mut hs, cp3[0], JamRuntimeApi.now_ns())
+        let req3 = "GET /gen HTTP/1.1\r\nHost: w.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cp3[1], req3) == req3.len().to_i32()
+        let sid3 = hh_eg_recv_req_head(wrk_fd, mut hs, mut tokens, mut events)
+        let stale_evs: Vec<EgressOutEvent> = Vec.new()
+        stale_evs.push(.Abort {
+            worker_slot: 0u32,
+            worker_gen: hs.workers[0].gen + 1u32,
+            stream_id: sid3,
+            subfetch_id: 99u32,
+            error_code: EGRESS_REASON_CANCELLED,
+            reason: "stale",
+        })
+        hs_dispatch_egress_events(mut hs, stale_evs, JamRuntimeApi.now_ns())
+        let w_rx: Vec<u8> = Vec.new()
+        assert hh_eg_try_recv_frame(wrk_fd, mut w_rx).is_none()
+
+        // 4. hs_stop_worker_slot aborts ALL egress conns for worker slot (even non-current stream_id).
+        let _ = egress_mgr_start(
+            mut hs.egress, hs.ev_fd, hs_tenant_key(0u64), 0u32, 999u32,
+            IpcFetchStart {
+                subfetch_id: 3u32, flags: FETCH_START_FLAG_NO_BODY, redirect_mode: FETCH_REDIRECT_FOLLOW,
+                method: hh_eg_bytes("GET"), url: hh_eg_bytes("http://127.0.0.1:${port}/orphan"),
+                headers: Vec.new(), timeout_ms: 0u32,
+            },
+            JamRuntimeApi.now_ns(), hs.workers[0].gen,
+        )
+        assert egress_mgr_active_count(hs.egress) == 1u32
+        hs_stop_worker_slot(mut hs, 0u64, true, JamRuntimeApi.now_ns())
+        assert egress_mgr_active_count(hs.egress) == 0u32
+
+        JamRuntimeApi.fd_close(cp3[1])
+        JamRuntimeApi.fd_close(lfd)
+        JamRuntimeApi.fd_close(wrk_fd)
+        hs_shutdown(mut hs)
+    }
+}
+
+test "http_host isolates per-tenant outbound policy and CA stores and partitions shard outbound concurrency" {
+    provide { JamRuntimeApi, TlsShim } {
+        let (lfd, port) = hh_eg_listen_ephemeral()
+        let ca_path = "/tmp/jam_hh_tenant_ca_${JamRuntimeApi.now_ns()}.pem"
+        let ca_pb: [u8] = ca_path
+        let ca_data: [u8] = HH_TEST_CA_PEM
+        assert JamRuntimeApi.write_file(ca_pb, ca_data) == 0
+
+        let raw = "{
+            \"max_workers\": 4,
+            \"workers\": {
+                \"alpha\": {
+                    \"main\": \"a.jam\",
+                    \"outbound\": { \"allow\": [\"127.0.0.1:${port}\"], \"allow_private_ips\": true, \"max_concurrent\": 5 },
+                    \"ca_certs\": [\"${ca_path}\"],
+                    \"routes\": [{ \"host\": \"a.test\", \"path_prefix\": \"/\" }]
+                },
+                \"beta\": {
+                    \"main\": \"b.jam\",
+                    \"routes\": [{ \"host\": \"b.test\", \"path_prefix\": \"/\" }]
+                }
+            }
+        }"
+        let (cfg_opt, cerr) = parse_jam_config(raw, ".")
+        JamRuntimeApi.unlink(ca_pb)
+        let cfg = cfg_opt ?? { assert false; return }
+        let _ = cerr
+
+        // Verify partition_config_for_shard splits outbound.max_concurrent fairly and preserves default-deny.
+        let p0 = partition_config_for_shard(cfg, 0u32, 2u32)
+        let p1 = partition_config_for_shard(cfg, 1u32, 2u32)
+        assert p0.workers[0].outbound.max_concurrent == 3u32
+        assert p1.workers[0].outbound.max_concurrent == 2u32
+        assert p0.workers[1].outbound.allow.is_empty() && !p0.workers[1].outbound.allow_private_ips
+        assert p1.workers[1].outbound.allow.is_empty() && !p1.workers[1].outbound.allow_private_ips
+
+        // Re-write CA temporarily for live HostServer tenant registration.
+        assert JamRuntimeApi.write_file(ca_pb, ca_data) == 0
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { JamRuntimeApi.unlink(ca_pb); JamRuntimeApi.fd_close(lfd); assert false; return }
+        let no_z = ZygoteHandle { ctrl_fd: -1, pid: -1 }
+        let hs = hs_new_common(-1, false, no_z, cfg, router, Vec.new(), 0u32) ?? {
+            JamRuntimeApi.unlink(ca_pb); JamRuntimeApi.fd_close(lfd); assert false; return
+        }
+        JamRuntimeApi.unlink(ca_pb)
+
+        // Tenant alpha (t0) allows loopback; tenant beta (t1) default-denies.
+        let evs_b = egress_mgr_start(
+            mut hs.egress, hs.ev_fd, hs_tenant_key(1u64), 0u32, 1u32,
+            IpcFetchStart {
+                subfetch_id: 1u32, flags: FETCH_START_FLAG_NO_BODY, redirect_mode: FETCH_REDIRECT_FOLLOW,
+                method: hh_eg_bytes("GET"), url: hh_eg_bytes("http://127.0.0.1:${port}/x"),
+                headers: Vec.new(), timeout_ms: 0u32,
+            },
+            JamRuntimeApi.now_ns(), 1u32,
+        )
+        assert evs_b.len() == 1
+        match evs_b[0] {
+            .Abort { error_code, .. } => assert error_code == EGRESS_MGR_ERR_POLICY,
+            _ => assert false,
+        }
+        let evs_a = egress_mgr_start(
+            mut hs.egress, hs.ev_fd, hs_tenant_key(0u64), 0u32, 2u32,
+            IpcFetchStart {
+                subfetch_id: 1u32, flags: FETCH_START_FLAG_NO_BODY, redirect_mode: FETCH_REDIRECT_FOLLOW,
+                method: hh_eg_bytes("GET"), url: hh_eg_bytes("http://127.0.0.1:${port}/ok"),
+                headers: Vec.new(), timeout_ms: 0u32,
+            },
+            JamRuntimeApi.now_ns(), 1u32,
+        )
+        let _ = evs_a
+        assert egress_mgr_active_count(hs.egress) == 1u32
+        let _ = egress_mgr_abort_worker(mut hs.egress, hs.ev_fd, 0u32, EGRESS_REASON_CANCELLED)
+        assert egress_mgr_active_count(hs.egress) == 0u32
+
+        JamRuntimeApi.fd_close(lfd)
         hs_shutdown(mut hs)
     }
 }
