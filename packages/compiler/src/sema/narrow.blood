@@ -1,0 +1,989 @@
+namespace jam_compiler
+
+// Flow-sensitive narrowing environment and `jam_ts` AST type-guard extraction.
+//
+// Soundness invariant (Jam P6 — Zero UB):
+// - Full runtime tag guards (`typeof x === "number"`, `Array.isArray(x)`,
+//   `x instanceof C`, `x === null`, `x === undefined`) yield `.Proven` for the
+//   checked branch even when `x` started `.Dynamic` or `.Hinted`.
+// - Eliminative guards (`x !== null`, `typeof x !== "string"`, truthiness,
+//   discriminant exclusion) preserve the binding's existing provenance so a
+//   `.Hinted` parameter is never silently promoted to `.Proven`.
+// - Reassignment and closure mutation invalidate narrowed bindings cleanly.
+
+@derive(Copy, Eq)
+pub struct NarrowBinding {
+    pub ty: SsaType
+    pub prov: TypeProvenance
+    pub sem_ty: Option<SemTypeId> = .None
+    pub shape_id: Option<u64> = .None
+}
+
+pub enum NarrowGuard {
+    TypeOf { name: str, tag: str, negated: bool },
+    Nullish { name: str, is_null: bool, is_undef: bool, negated: bool },
+    InstanceOf { name: str, class_name: str, negated: bool },
+    IsArray { name: str, negated: bool },
+    Truthy { name: str, negated: bool },
+    Discriminant { name: str, field: str, tag_text: str, negated: bool },
+}
+
+pub struct NarrowFacts {
+    pub when_true: Vec<NarrowGuard> = []
+    pub when_false: Vec<NarrowGuard> = []
+}
+
+pub struct NarrowScope {
+    pub entries: Map<str, NarrowBinding> = Map.new()
+    pub invalidations: Set<str> = Set.new()
+}
+
+pub struct NarrowEnv {
+    pub scopes: Vec<NarrowScope> = []
+    pub const_vars: Set<str> = Set.new()
+    pub mutated_by_closure: Map<str, bool> = Map.new()
+    pub diverged: bool = false
+}
+
+pub fn narrow_new() -> NarrowEnv {
+    let env = NarrowEnv {}
+    env.scopes.push(NarrowScope {})
+    move env
+}
+
+pub fn narrow_push_scope(mut env: NarrowEnv) {
+    env.scopes.push(NarrowScope {})
+}
+
+pub fn narrow_pop_scope(mut env: NarrowEnv) {
+    if env.scopes.len() > 1u64 {
+        env.scopes.truncate(env.scopes.len() - 1u64)
+    }
+}
+
+pub fn narrow_clone(env: NarrowEnv) -> NarrowEnv {
+    let scopes: Vec<NarrowScope> = []
+    for sc in env.scopes {
+        scopes.push(NarrowScope {
+            entries: sc.entries.clone(),
+            invalidations: sc.invalidations.clone(),
+        })
+    }
+    NarrowEnv {
+        scopes: move scopes,
+        const_vars: env.const_vars.clone(),
+        mutated_by_closure: env.mutated_by_closure.clone(),
+        diverged: env.diverged,
+    }
+}
+
+pub fn narrow_declare_const(mut env: NarrowEnv, name: str) {
+    let _ = env.const_vars.insert(name.clone())
+}
+
+pub fn narrow_declare_mutable(mut env: NarrowEnv, name: str) {
+    let _ = env.const_vars.remove(name)
+}
+
+pub fn narrow_mark_closure_mut(mut env: NarrowEnv, name: str) {
+    env.mutated_by_closure.insert(name.clone(), true)
+}
+
+pub fn narrow_set(mut env: NarrowEnv, name: str, binding: NarrowBinding) {
+    if env.scopes.is_empty() {
+        env.scopes.push(NarrowScope {})
+    }
+    let top = env.scopes.len() - 1u64
+    env.scopes[top].invalidations.remove(name)
+    env.scopes[top].entries.insert(name.clone(), binding)
+}
+
+pub fn narrow_lookup(env: NarrowEnv, name: str) -> Option<NarrowBinding> {
+    let i = env.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sc = env.scopes[i]
+        if sc.invalidations.contains(name) {
+            return .None
+        }
+        if sc.entries.lookup(name) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+/// Remove narrowed facts for `name` across all active scopes (e.g. after reassignment).
+pub fn narrow_invalidate(mut env: NarrowEnv, name: str) {
+    let i: u64 = 0u64
+    while i < env.scopes.len() {
+        env.scopes[i].entries.remove(name)
+        env.scopes[i].invalidations.insert(name.clone())
+        i += 1u64
+    }
+}
+
+priv fn narrow_collect_all_names(env: NarrowEnv) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for sc in env.scopes {
+        for k in sc.entries.keys() {
+            if !seen.contains(k) {
+                seen.insert(k.clone())
+                names.push(k.clone())
+            }
+        }
+    }
+    move names
+}
+
+/// Invalidate every narrowed binding that is mutable (not declared `const`) or
+/// mutated by a nested closure.
+pub fn narrow_invalidate_mutable(mut env: NarrowEnv) {
+    let names = narrow_collect_all_names(env)
+    for name in names {
+        if !env.const_vars.contains(name) || env.mutated_by_closure.contains(name) {
+            narrow_invalidate(mut env, name)
+        }
+    }
+}
+
+/// Invalidate only bindings recorded as mutated inside nested closures.
+/// Safe to invoke at arbitrary call sites where non-captured locals cannot change.
+pub fn narrow_invalidate_closure_mutated(mut env: NarrowEnv) {
+    let to_clear: Vec<str> = []
+    for name in env.mutated_by_closure.keys() {
+        to_clear.push(name.clone())
+    }
+    for name in to_clear {
+        narrow_invalidate(mut env, name)
+    }
+}
+
+priv fn narrow_join_sem_opt(
+    mut tbl: SemTypeTable,
+    a: Option<SemTypeId>,
+    b: Option<SemTypeId>,
+) -> Option<SemTypeId> {
+    match (a, b) {
+        (.Some(sa), .Some(sb)) => {
+            if sa.raw == sb.raw {
+                .Some(sa)
+            } else {
+                .Some(sem_intern_union(mut tbl, [sa, sb]))
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn narrow_join_bindings(
+    mut ssa_tbl: SsaTypeTable,
+    mut sem_tbl: SemTypeTable,
+    a: NarrowBinding,
+    b: NarrowBinding,
+) -> NarrowBinding {
+    let ty = ssa_join_type(mut ssa_tbl, a.ty, b.ty)
+    let prov = ssa_join_prov(a.prov, b.prov)
+    let sem_ty = narrow_join_sem_opt(mut sem_tbl, a.sem_ty, b.sem_ty)
+    let shape_id: Option<u64> = match (a.shape_id, b.shape_id) {
+        (.Some(sa), .Some(sb)) if sa == sb => .Some(sa),
+        _ => .None,
+    }
+    NarrowBinding { ty, prov, sem_ty, shape_id }
+}
+
+/// Join two branch environments relative to `base`.
+/// If one branch diverged (`return`/`throw`/`break`/`continue`), returns the live branch.
+/// If both diverged, returns a diverged copy of `base`.
+/// Conflicting or non-proven facts degrade cleanly via `ssa_join_type` / `ssa_join_prov`.
+pub fn narrow_join(
+    mut ssa_tbl: SsaTypeTable,
+    mut sem_tbl: SemTypeTable,
+    base: NarrowEnv,
+    a: NarrowEnv,
+    b: NarrowEnv,
+) -> NarrowEnv {
+    if a.diverged && !b.diverged {
+        return narrow_clone(b)
+    }
+    if b.diverged && !a.diverged {
+        return narrow_clone(a)
+    }
+    let out = narrow_clone(base)
+    if a.diverged && b.diverged {
+        out.diverged = true
+        return move out
+    }
+    out.diverged = false
+
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for nm in narrow_collect_all_names(base) {
+        if !seen.contains(nm) { seen.insert(nm.clone()); names.push(nm.clone()) }
+    }
+    for nm in narrow_collect_all_names(a) {
+        if !seen.contains(nm) { seen.insert(nm.clone()); names.push(nm.clone()) }
+    }
+    for nm in narrow_collect_all_names(b) {
+        if !seen.contains(nm) { seen.insert(nm.clone()); names.push(nm.clone()) }
+    }
+
+    for nm in names {
+        let ba = narrow_lookup(a, nm)
+        let bb = narrow_lookup(b, nm)
+        match (ba, bb) {
+            (.Some(va), .Some(vb)) => {
+                let joined = narrow_join_bindings(mut ssa_tbl, mut sem_tbl, va, vb)
+                if joined.ty == .Dynamic && joined.prov == .Dynamic && joined.shape_id.is_none() && joined.sem_ty.is_none() {
+                    narrow_invalidate(mut out, nm)
+                } else {
+                    narrow_set(mut out, nm, joined)
+                }
+            },
+            _ => {
+                // Only one branch retained a narrowing; degrade cleanly to un-narrowed.
+                narrow_invalidate(mut out, nm)
+            },
+        }
+    }
+    move out
+}
+
+// ---- Negation & guard algebra ----
+
+pub fn narrow_negate_guard(g: NarrowGuard) -> NarrowGuard {
+    match g {
+        .TypeOf { name, tag, negated } => .TypeOf { name: name.clone(), tag: tag.clone(), negated: !negated },
+        .Nullish { name, is_null, is_undef, negated } => .Nullish { name: name.clone(), is_null, is_undef, negated: !negated },
+        .InstanceOf { name, class_name, negated } => .InstanceOf { name: name.clone(), class_name: class_name.clone(), negated: !negated },
+        .IsArray { name, negated } => .IsArray { name: name.clone(), negated: !negated },
+        .Truthy { name, negated } => .Truthy { name: name.clone(), negated: !negated },
+        .Discriminant { name, field, tag_text, negated } => .Discriminant { name: name.clone(), field: field.clone(), tag_text: tag_text.clone(), negated: !negated },
+    }
+}
+
+priv fn narrow_facts_single(g: NarrowGuard) -> NarrowFacts {
+    let neg = narrow_negate_guard(g)
+    NarrowFacts { when_true: [g.clone()], when_false: [move neg] }
+}
+
+priv fn narrow_append_guards(mut dst: Vec<NarrowGuard>, src: [NarrowGuard]) {
+    for g in src {
+        dst.push(g.clone())
+    }
+}
+
+// ---- Semantic union filtering & discriminant narrowing ----
+
+priv fn narrow_typeof_matches_sem(tbl: SemTypeTable, member: SemTypeId, tag: str) -> bool {
+    match sem_type_get(tbl, member) {
+        .Prim { kind } => match tag {
+            "number" => kind is .Number | .I32 | .F64,
+            "string" => kind == .String,
+            "boolean" => kind == .Bool,
+            "undefined" => kind is .Undefined | .Void,
+            "bigint" => kind == .BigInt,
+            "symbol" => kind == .Symbol,
+            "object" => kind is .Null | .Any | .Unknown,
+            "function" => kind is .Any | .Unknown,
+            _ => true,
+        },
+        .LitNum { .. } => tag == "number",
+        .LitStr { .. } => tag == "string",
+        .LitBool { .. } => tag == "boolean",
+        .LitBigInt { .. } => tag == "bigint",
+        .Object { .. } | .Interface { .. } | .Class { .. } | .Array { .. } | .Tuple { .. } => tag == "object",
+        .Func { .. } => tag == "function",
+        _ => true,
+    }
+}
+
+priv fn narrow_sem_to_ssa(
+    mut ssa_tbl: SsaTypeTable,
+    sem_tbl: SemTypeTable,
+    planner: ShapePlanner,
+    sem_ty: SemTypeId,
+) -> (SsaType, Option<u64>) {
+    if planner.type_to_shape.lookup(sem_ty.raw) is .Some(sid) {
+        return (.Shape { shape_id: sid }, .Some(sid))
+    }
+    if planner.union_type_to_id.lookup(sem_ty.raw) is .Some(uid) {
+        return (.Union { union_id: uid }, .None)
+    }
+    let ssa_ty = sem_to_ssa_type(sem_tbl, sem_ty, mut ssa_tbl, planner.type_to_shape)
+    let sid_opt: Option<u64> = match ssa_ty {
+        .Shape { shape_id } => .Some(shape_id),
+        _ => .None,
+    }
+    (ssa_ty, sid_opt)
+}
+
+priv fn narrow_unfold_sem_union(tbl: SemTypeTable, id: SemTypeId) -> Option<Vec<SemTypeId>> {
+    let cur = id
+    for _ in 0..8 {
+        match sem_type_get(tbl, cur) {
+            .Union { members } => return .Some(members.clone()),
+            .Alias { def } if def.type_params.is_empty() => { cur = def.target },
+            .TypeRef { name, args } if args.is_empty() => {
+                if tbl.type_id_by_name.lookup(name) is .Some(nid) {
+                    if nid.raw == cur.raw { return .None }
+                    cur = nid
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn narrow_find_union_plan(
+    sem_tbl: SemTypeTable,
+    planner: ShapePlanner,
+    sem_ty: SemTypeId,
+) -> Option<DiscriminatedUnionPlan> {
+    let cur = sem_ty
+    for _ in 0..8 {
+        if planner.union_type_to_id.lookup(cur.raw) is .Some(uid) {
+            if uid < planner.union_plans.len() {
+                return .Some(planner.union_plans[uid].clone())
+            }
+        }
+        match sem_type_get(sem_tbl, cur) {
+            .Alias { def } if def.type_params.is_empty() => { cur = def.target },
+            .TypeRef { name, args } if args.is_empty() => {
+                if sem_tbl.type_id_by_name.lookup(name) is .Some(nid) {
+                    if nid.raw == cur.raw { return .None }
+                    cur = nid
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn narrow_filter_union_typeof(
+    mut sem_tbl: SemTypeTable,
+    sem_ty: SemTypeId,
+    tag: str,
+    keep_matching: bool,
+) -> Option<SemTypeId> {
+    let members = narrow_unfold_sem_union(sem_tbl, sem_ty) ?? { return .None }
+    let kept: Vec<SemTypeId> = []
+    for m in members {
+        let matches = narrow_typeof_matches_sem(sem_tbl, m, tag)
+        if (keep_matching && matches) || (!keep_matching && !matches) {
+            kept.push(m)
+        }
+    }
+    if kept.is_empty() { return .Some(SEM_TY_NEVER) }
+    .Some(sem_intern_union(mut sem_tbl, kept))
+}
+
+priv fn narrow_filter_union_nullish(
+    mut sem_tbl: SemTypeTable,
+    sem_ty: SemTypeId,
+    is_null: bool,
+    is_undef: bool,
+    exclude: bool,
+) -> Option<SemTypeId> {
+    let members = narrow_unfold_sem_union(sem_tbl, sem_ty) ?? { return .None }
+    let kept: Vec<SemTypeId> = []
+    for m in members {
+        let m_is_null = m.raw == SEM_TY_NULL.raw
+        let m_is_undef = m.raw == SEM_TY_UNDEFINED.raw || m.raw == SEM_TY_VOID.raw
+        let hit = (is_null && m_is_null) || (is_undef && m_is_undef)
+        if (exclude && !hit) || (!exclude && hit) {
+            kept.push(m)
+        }
+    }
+    if kept.is_empty() { return .Some(SEM_TY_NEVER) }
+    .Some(sem_intern_union(mut sem_tbl, kept))
+}
+
+priv fn narrow_typeof_proven_binding(tag: str) -> Option<NarrowBinding> {
+    match tag {
+        "number" => .Some(NarrowBinding { ty: .F64, prov: .Proven, sem_ty: .Some(SEM_TY_NUMBER), shape_id: .None }),
+        "string" => .Some(NarrowBinding { ty: .Str, prov: .Proven, sem_ty: .Some(SEM_TY_STRING), shape_id: .None }),
+        "boolean" => .Some(NarrowBinding { ty: .Bool, prov: .Proven, sem_ty: .Some(SEM_TY_BOOL), shape_id: .None }),
+        "undefined" => .Some(NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED), shape_id: .None }),
+        "bigint" => .Some(NarrowBinding { ty: .Dynamic, prov: .Dynamic, sem_ty: .Some(SEM_TY_BIGINT), shape_id: .None }),
+        "symbol" => .Some(NarrowBinding { ty: .Dynamic, prov: .Dynamic, sem_ty: .Some(SEM_TY_SYMBOL), shape_id: .None }),
+        _ => .None,
+    }
+}
+
+priv fn narrow_remove_ssa_member(mut ssa_tbl: SsaTypeTable, ty: SsaType, drop_null: bool, drop_undef: bool) -> SsaType {
+    match ty {
+        .Union { union_id } if union_id < ssa_tbl.unions.len() => {
+            let kept: Vec<SsaType> = []
+            for m in ssa_tbl.unions[union_id].members {
+                let drop = (drop_null && m == .Null) || (drop_undef && m == .Undefined)
+                if !drop { kept.push(m) }
+            }
+            if kept.is_empty() { .Never } else { ssa_intern_union(mut ssa_tbl, kept) }
+        },
+        .Null => if drop_null { .Never } else { .Null },
+        .Undefined => if drop_undef { .Never } else { .Undefined },
+        _ => ty,
+    }
+}
+
+/// Apply a single `NarrowGuard` to `env` using semantic/shape metadata from
+/// `sem_tbl` and `planner`.
+pub fn narrow_apply_guard(
+    mut env: NarrowEnv,
+    mut ssa_tbl: SsaTypeTable,
+    mut sem_tbl: SemTypeTable,
+    planner: ShapePlanner,
+    g: NarrowGuard,
+) {
+    match g {
+        .TypeOf { name, tag, negated } => {
+            if !negated {
+                if narrow_typeof_proven_binding(tag) is .Some(pb) {
+                    narrow_set(mut env, name, pb)
+                    return
+                }
+                // `typeof x === "object"` includes `null` in JS, so keep existing
+                // non-null proof only if filtered union excludes `null`.
+                if narrow_lookup(env, name) is .Some(cur) {
+                    if cur.sem_ty is .Some(st) {
+                        if narrow_filter_union_typeof(mut sem_tbl, st, tag, true) is .Some(flt) {
+                            let (nt, ns) = narrow_sem_to_ssa(mut ssa_tbl, sem_tbl, planner, flt)
+                            narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: .Some(flt), shape_id: ns })
+                        }
+                    }
+                }
+            } else if narrow_lookup(env, name) is .Some(cur) {
+                if cur.sem_ty is .Some(st) {
+                    if narrow_filter_union_typeof(mut sem_tbl, st, tag, false) is .Some(flt) {
+                        let (nt, ns) = narrow_sem_to_ssa(mut ssa_tbl, sem_tbl, planner, flt)
+                        narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: .Some(flt), shape_id: ns })
+                    }
+                }
+            }
+        },
+        .Nullish { name, is_null, is_undef, negated } => {
+            if !negated {
+                if is_null && !is_undef {
+                    narrow_set(mut env, name, NarrowBinding { ty: .Null, prov: .Proven, sem_ty: .Some(SEM_TY_NULL), shape_id: .None })
+                } else if is_undef && !is_null {
+                    narrow_set(mut env, name, NarrowBinding { ty: .Undefined, prov: .Proven, sem_ty: .Some(SEM_TY_UNDEFINED), shape_id: .None })
+                } else {
+                    let nu = sem_intern_union(mut sem_tbl, [SEM_TY_NULL, SEM_TY_UNDEFINED])
+                    let su = ssa_intern_union(mut ssa_tbl, [.Null, .Undefined])
+                    narrow_set(mut env, name, NarrowBinding { ty: su, prov: .Proven, sem_ty: .Some(nu), shape_id: .None })
+                }
+            } else if narrow_lookup(env, name) is .Some(cur) {
+                if cur.sem_ty is .Some(st) {
+                    if narrow_filter_union_nullish(mut sem_tbl, st, is_null, is_undef, true) is .Some(flt) {
+                        let (nt, ns) = narrow_sem_to_ssa(mut ssa_tbl, sem_tbl, planner, flt)
+                        narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: .Some(flt), shape_id: ns })
+                        return
+                    }
+                }
+                let nt = narrow_remove_ssa_member(mut ssa_tbl, cur.ty, is_null, is_undef)
+                narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: cur.sem_ty, shape_id: cur.shape_id })
+            }
+        },
+        .InstanceOf { name, class_name, negated } => {
+            if !negated {
+                if planner.class_to_shape.lookup(class_name) is .Some(sid) {
+                    let c_sem = sem_lookup_named(sem_tbl, class_name)
+                    narrow_set(mut env, name, NarrowBinding {
+                        ty: .Shape { shape_id: sid },
+                        prov: .Proven,
+                        sem_ty: c_sem,
+                        shape_id: .Some(sid),
+                    })
+                } else if class_name == "Array" {
+                    narrow_set(mut env, name, NarrowBinding {
+                        ty: .Array { elem: .Dynamic },
+                        prov: .Proven,
+                        sem_ty: .None,
+                        shape_id: .None,
+                    })
+                } else if class_name == "URL" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .Url }, prov: .Proven })
+                } else if class_name == "URLSearchParams" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .UrlSearchParams }, prov: .Proven })
+                } else if class_name == "Headers" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .Headers }, prov: .Proven })
+                } else if class_name == "Request" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .Request }, prov: .Proven })
+                } else if class_name == "Response" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .Response }, prov: .Proven })
+                } else if class_name == "Uint8Array" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .Uint8Array }, prov: .Proven })
+                } else if class_name == "Error" {
+                    narrow_set(mut env, name, NarrowBinding { ty: .WebObj { kind: .Error }, prov: .Proven })
+                }
+            }
+        },
+        .IsArray { name, negated } => {
+            if !negated {
+                let elem_ssa: SsaArrayElem = .Dynamic
+                let cur_sem: Option<SemTypeId> = .None
+                if narrow_lookup(env, name) is .Some(cur) {
+                    if cur.ty is .Array { elem } {
+                        elem_ssa = elem
+                        cur_sem = cur.sem_ty
+                    }
+                }
+                narrow_set(mut env, name, NarrowBinding {
+                    ty: .Array { elem: elem_ssa },
+                    prov: .Proven,
+                    sem_ty: cur_sem,
+                    shape_id: .None,
+                })
+            }
+        },
+        .Truthy { name, negated } => {
+            if !negated {
+                if narrow_lookup(env, name) is .Some(cur) {
+                    if cur.sem_ty is .Some(st) {
+                        if narrow_filter_union_nullish(mut sem_tbl, st, true, true, true) is .Some(flt) {
+                            let (nt, ns) = narrow_sem_to_ssa(mut ssa_tbl, sem_tbl, planner, flt)
+                            narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: .Some(flt), shape_id: ns })
+                            return
+                        }
+                    }
+                    let nt = narrow_remove_ssa_member(mut ssa_tbl, cur.ty, true, true)
+                    narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: cur.sem_ty, shape_id: cur.shape_id })
+                }
+            } else if narrow_lookup(env, name) is .Some(cur) {
+                if cur.sem_ty is .Some(st) {
+                    if narrow_filter_union_nullish(mut sem_tbl, st, true, true, false) is .Some(flt) {
+                        if flt.raw != SEM_TY_NEVER.raw && cur.ty == .Null {
+                            narrow_set(mut env, name, NarrowBinding { ty: .Null, prov: cur.prov, sem_ty: .Some(flt), shape_id: .None })
+                        }
+                    }
+                }
+            }
+        },
+        .Discriminant { name, field, tag_text, negated } => {
+            if narrow_lookup(env, name) is .Some(cur) {
+                if cur.sem_ty is .Some(st) {
+                    if narrow_find_union_plan(sem_tbl, planner, st) is .Some(plan) {
+                        if plan.tag_field == field {
+                            if !negated {
+                                for v in plan.variants {
+                                    if v.tag_text == tag_text {
+                                        narrow_set(mut env, name, NarrowBinding {
+                                            ty: .Shape { shape_id: v.shape_id },
+                                            prov: cur.prov,
+                                            sem_ty: .Some(v.variant_type),
+                                            shape_id: .Some(v.shape_id),
+                                        })
+                                        return
+                                    }
+                                }
+                            } else {
+                                let rem_types: Vec<SemTypeId> = []
+                                let rem_shapes: Vec<u64> = []
+                                for v in plan.variants {
+                                    if v.tag_text != tag_text {
+                                        rem_types.push(v.variant_type)
+                                        rem_shapes.push(v.shape_id)
+                                    }
+                                }
+                                if rem_types.len() == 1u64 {
+                                    narrow_set(mut env, name, NarrowBinding {
+                                        ty: .Shape { shape_id: rem_shapes[0u64] },
+                                        prov: cur.prov,
+                                        sem_ty: .Some(rem_types[0u64]),
+                                        shape_id: .Some(rem_shapes[0u64]),
+                                    })
+                                    return
+                                }
+                                if !rem_types.is_empty() {
+                                    let nu = sem_intern_union(mut sem_tbl, rem_types)
+                                    let (nt, ns) = narrow_sem_to_ssa(mut ssa_tbl, sem_tbl, planner, nu)
+                                    narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: .Some(nu), shape_id: ns })
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    // Fallback: filter union members whose literal discriminant field matches directly.
+                    if narrow_unfold_sem_union(sem_tbl, st) is .Some(members) {
+                        let kept: Vec<SemTypeId> = []
+                        for m in members {
+                            let tag_hit: Option<bool> = .None
+                            if sem_extract_object_view(sem_tbl, m) is .Some(ov) {
+                                for p in ov.props {
+                                    if p.name == field && !p.optional {
+                                        if narrow_sem_lit_tag(sem_tbl, p.ty) is .Some(mt) {
+                                            tag_hit = .Some(mt == tag_text)
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                            let keep = match tag_hit {
+                                .Some(hit) => if negated { !hit } else { hit },
+                                .None => true,
+                            }
+                            if keep { kept.push(m) }
+                        }
+                        if !kept.is_empty() && kept.len() < members.len() {
+                            let flt = sem_intern_union(mut sem_tbl, kept)
+                            let (nt, ns) = narrow_sem_to_ssa(mut ssa_tbl, sem_tbl, planner, flt)
+                            narrow_set(mut env, name, NarrowBinding { ty: nt, prov: cur.prov, sem_ty: .Some(flt), shape_id: ns })
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn narrow_sem_lit_tag(tbl: SemTypeTable, ty: SemTypeId) -> Option<str> {
+    let cur = ty
+    for _ in 0..8 {
+        match sem_type_get(tbl, cur) {
+            .Alias { def } if def.type_params.is_empty() => { cur = def.target },
+            .LitStr { val } => return .Some("s:$val"),
+            .LitNum { text, .. } => return .Some("n:$text"),
+            .LitBool { val } => return .Some(if val { "b:true" } else { "b:false" }),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+pub fn narrow_apply_guards(
+    mut env: NarrowEnv,
+    mut ssa_tbl: SsaTypeTable,
+    mut sem_tbl: SemTypeTable,
+    planner: ShapePlanner,
+    guards: [NarrowGuard],
+) {
+    for g in guards {
+        narrow_apply_guard(mut env, mut ssa_tbl, mut sem_tbl, planner, g)
+    }
+}
+
+// ---- `jam_ts` AST guard extraction ----
+
+priv fn narrow_unwrap_parens(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> jam_ts.NodeId {
+    let cur = node
+    for _ in 0..16 {
+        if jam_ts.node_kind(tree, cur) == .ParenthesizedExpression && jam_ts.node_has_children(tree, cur) {
+            cur = jam_ts.node_first_child(tree, cur)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn narrow_typeof_operand(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> Option<str> {
+    let n = narrow_unwrap_parens(tree, node)
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .TypeOfExpression && jam_ts.node_has_children(tree, n) {
+        let inner = narrow_unwrap_parens(tree, jam_ts.node_first_child(tree, n))
+        if jam_ts.node_kind(tree, inner) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, inner)
+            if !nm.is_empty() { return .Some(move nm) }
+        }
+    }
+    if nk == .PrefixUnaryExpression && jam_ts.node_op(tree, n) == .TypeOf && jam_ts.node_has_children(tree, n) {
+        let inner = narrow_unwrap_parens(tree, jam_ts.node_first_child(tree, n))
+        if jam_ts.node_kind(tree, inner) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, inner)
+            if !nm.is_empty() { return .Some(move nm) }
+        }
+    }
+    .None
+}
+
+priv fn narrow_is_typeof_tag(tag: str) -> bool {
+    tag is "number" | "string" | "boolean" | "undefined" | "object" | "function" | "bigint" | "symbol"
+}
+
+priv fn narrow_string_lit(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> Option<str> {
+    let n = narrow_unwrap_parens(tree, node)
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .StringLiteral || nk == .NoSubstitutionTemplateLiteral {
+        return .Some(jam_ts.node_spelling(text, tree, n))
+    }
+    .None
+}
+
+priv fn narrow_ast_lit_tag(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> Option<str> {
+    let n = narrow_unwrap_parens(tree, node)
+    let nk = jam_ts.node_kind(tree, n)
+    match nk {
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            let s = jam_ts.node_spelling(text, tree, n)
+            .Some("s:$s")
+        },
+        .NumericLiteral => {
+            let s = jam_ts.node_spelling(text, tree, n)
+            .Some("n:$s")
+        },
+        .TrueKeyword => .Some("b:true"),
+        .FalseKeyword => .Some("b:false"),
+        .PrefixUnaryExpression if jam_ts.node_op(tree, n) == .Minus && jam_ts.node_has_children(tree, n) => {
+            let inner = narrow_unwrap_parens(tree, jam_ts.node_first_child(tree, n))
+            if jam_ts.node_kind(tree, inner) == .NumericLiteral {
+                let s = jam_ts.node_spelling(text, tree, inner)
+                .Some("n:-$s")
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn narrow_member_ident_prop(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> Option<(str, str)> {
+    let n = narrow_unwrap_parens(tree, node)
+    if jam_ts.node_kind(tree, n) == .PropertyAccessExpression && jam_ts.node_child_count(tree, n) >= 2u64 {
+        let obj = narrow_unwrap_parens(tree, jam_ts.node_child(tree, n, 0u64))
+        let prop = jam_ts.node_child(tree, n, jam_ts.node_child_count(tree, n) - 1u64)
+        if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_kind(tree, prop) == .Identifier {
+            let oname = jam_ts.node_spelling(text, tree, obj)
+            let pname = jam_ts.node_spelling(text, tree, prop)
+            if !oname.is_empty() && !pname.is_empty() {
+                return .Some((move oname, move pname))
+            }
+        }
+    }
+    .None
+}
+
+priv fn narrow_is_null_node(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    jam_ts.node_kind(tree, narrow_unwrap_parens(tree, node)) == .NullKeyword
+}
+
+priv fn narrow_is_undef_node(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    let n = narrow_unwrap_parens(tree, node)
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .UndefinedKeyword { return true }
+    if nk == .Identifier && jam_ts.node_spelling(text, tree, n) == "undefined" { return true }
+    false
+}
+
+priv fn narrow_ident_name(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> Option<str> {
+    let n = narrow_unwrap_parens(tree, node)
+    if jam_ts.node_kind(tree, n) == .Identifier {
+        let nm = jam_ts.node_spelling(text, tree, n)
+        if !nm.is_empty() && nm != "undefined" {
+            return .Some(move nm)
+        }
+    }
+    .None
+}
+
+/// Extract a `(obj_name, field_name)` pair from a `switch (x.tag)` expression.
+pub fn extract_switch_discriminant(text: str, tree: jam_ts.SyntaxTree, expr: jam_ts.NodeId) -> Option<(str, str)> {
+    narrow_member_ident_prop(text, tree, expr)
+}
+
+/// Build the `NarrowGuard` for a `case <lit>:` clause of `switch (obj.field)`.
+pub fn switch_case_guard(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    obj_name: str,
+    field_name: str,
+    case_expr: jam_ts.NodeId,
+) -> Option<NarrowGuard> {
+    let tag_text = narrow_ast_lit_tag(text, tree, case_expr) ?? { return .None }
+    .Some(NarrowGuard.Discriminant {
+        name: obj_name.clone(),
+        field: field_name.clone(),
+        tag_text: move tag_text,
+        negated: false,
+    })
+}
+
+priv fn extract_eq_guard(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    lhs: jam_ts.NodeId,
+    rhs: jam_ts.NodeId,
+    is_negated: bool,
+    is_strict: bool,
+) -> Option<NarrowGuard> {
+    // typeof x === "number" (and flipped operand order)
+    if narrow_typeof_operand(text, tree, lhs) is .Some(name) {
+        if narrow_string_lit(text, tree, rhs) is .Some(tag) {
+            if narrow_is_typeof_tag(tag) {
+                return .Some(NarrowGuard.TypeOf { name, tag, negated: is_negated })
+            }
+        }
+    }
+    if narrow_typeof_operand(text, tree, rhs) is .Some(name) {
+        if narrow_string_lit(text, tree, lhs) is .Some(tag) {
+            if narrow_is_typeof_tag(tag) {
+                return .Some(NarrowGuard.TypeOf { name, tag, negated: is_negated })
+            }
+        }
+    }
+
+    // x === null / x !== null / x == null / x != null (and flipped)
+    if narrow_ident_name(text, tree, lhs) is .Some(name) {
+        if narrow_is_null_node(tree, rhs) {
+            return .Some(NarrowGuard.Nullish {
+                name,
+                is_null: true,
+                is_undef: !is_strict,
+                negated: is_negated,
+            })
+        }
+        if narrow_is_undef_node(text, tree, rhs) {
+            return .Some(NarrowGuard.Nullish {
+                name,
+                is_null: !is_strict,
+                is_undef: true,
+                negated: is_negated,
+            })
+        }
+    }
+    if narrow_ident_name(text, tree, rhs) is .Some(name) {
+        if narrow_is_null_node(tree, lhs) {
+            return .Some(NarrowGuard.Nullish {
+                name,
+                is_null: true,
+                is_undef: !is_strict,
+                negated: is_negated,
+            })
+        }
+        if narrow_is_undef_node(text, tree, lhs) {
+            return .Some(NarrowGuard.Nullish {
+                name,
+                is_null: !is_strict,
+                is_undef: true,
+                negated: is_negated,
+            })
+        }
+    }
+
+    // Discriminated union checks: x.tag === "foo" (strict only to avoid coercion bugs)
+    if is_strict {
+        if narrow_member_ident_prop(text, tree, lhs) is .Some((oname, pname)) {
+            if narrow_ast_lit_tag(text, tree, rhs) is .Some(tag_text) {
+                return .Some(NarrowGuard.Discriminant {
+                    name: oname,
+                    field: pname,
+                    tag_text,
+                    negated: is_negated,
+                })
+            }
+        }
+        if narrow_member_ident_prop(text, tree, rhs) is .Some((oname, pname)) {
+            if narrow_ast_lit_tag(text, tree, lhs) is .Some(tag_text) {
+                return .Some(NarrowGuard.Discriminant {
+                    name: oname,
+                    field: pname,
+                    tag_text,
+                    negated: is_negated,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Extract sound flow-sensitive narrowing facts for both branches of a
+/// condition AST expression (`when_true` and `when_false`).
+pub fn extract_narrow_facts(text: str, tree: jam_ts.SyntaxTree, expr: jam_ts.NodeId) -> NarrowFacts {
+    let n = narrow_unwrap_parens(tree, expr)
+    let nk = jam_ts.node_kind(tree, n)
+
+    // `!e`: swap true/false facts.
+    if nk == .PrefixUnaryExpression && jam_ts.node_op(tree, n) == .Not && jam_ts.node_has_children(tree, n) {
+        let inner = extract_narrow_facts(text, tree, jam_ts.node_first_child(tree, n))
+        return NarrowFacts {
+            when_true: move inner.when_false,
+            when_false: move inner.when_true,
+        }
+    }
+
+    // `Array.isArray(x)`
+    if nk == .CallExpression && jam_ts.node_child_count(tree, n) >= 2u64 {
+        let callee = jam_ts.node_child(tree, n, 0u64)
+        let arg0 = jam_ts.node_child(tree, n, 1u64)
+        if narrow_member_ident_prop(text, tree, callee) is .Some((obj, prop)) {
+            if obj == "Array" && prop == "isArray" {
+                if narrow_ident_name(text, tree, arg0) is .Some(name) {
+                    return narrow_facts_single(NarrowGuard.IsArray { name, negated: false })
+                }
+            }
+        }
+    }
+
+    // Binary checks: `===`, `!==`, `==`, `!=`, `instanceof`, `&&`, `||`.
+    if nk == .BinaryExpression && jam_ts.node_child_count(tree, n) >= 3u64 {
+        let lhs = jam_ts.node_child(tree, n, 0u64)
+        let op_k = jam_ts.node_kind(tree, jam_ts.node_child(tree, n, 1u64))
+        let rhs = jam_ts.node_child(tree, n, 2u64)
+        match op_k {
+            .AmpersandAmpersandToken => {
+                let lf = extract_narrow_facts(text, tree, lhs)
+                let rf = extract_narrow_facts(text, tree, rhs)
+                let wt: Vec<NarrowGuard> = []
+                narrow_append_guards(mut wt, lf.when_true)
+                narrow_append_guards(mut wt, rf.when_true)
+                // Only safe to propagate `when_false` unconditionally if a single operand failed.
+                return NarrowFacts { when_true: move wt, when_false: [] }
+            },
+            .BarBarToken => {
+                let lf = extract_narrow_facts(text, tree, lhs)
+                let rf = extract_narrow_facts(text, tree, rhs)
+                let wf: Vec<NarrowGuard> = []
+                narrow_append_guards(mut wf, lf.when_false)
+                narrow_append_guards(mut wf, rf.when_false)
+                return NarrowFacts { when_true: [], when_false: move wf }
+            },
+            .EqualsEqualsEqualsToken => {
+                if extract_eq_guard(text, tree, lhs, rhs, false, true) is .Some(g) {
+                    return narrow_facts_single(g)
+                }
+                return NarrowFacts {}
+            },
+            .ExclamationEqualsEqualsToken => {
+                if extract_eq_guard(text, tree, lhs, rhs, true, true) is .Some(g) {
+                    return narrow_facts_single(g)
+                }
+                return NarrowFacts {}
+            },
+            .EqualsEqualsToken => {
+                if extract_eq_guard(text, tree, lhs, rhs, false, false) is .Some(g) {
+                    return narrow_facts_single(g)
+                }
+                return NarrowFacts {}
+            },
+            .ExclamationEqualsToken => {
+                if extract_eq_guard(text, tree, lhs, rhs, true, false) is .Some(g) {
+                    return narrow_facts_single(g)
+                }
+                return NarrowFacts {}
+            },
+            .InstanceOfKeyword => {
+                if narrow_ident_name(text, tree, lhs) is .Some(name) {
+                    if narrow_ident_name(text, tree, rhs) is .Some(cls) {
+                        return narrow_facts_single(NarrowGuard.InstanceOf { name, class_name: cls, negated: false })
+                    }
+                }
+                return NarrowFacts {}
+            },
+            _ => return NarrowFacts {},
+        }
+    }
+
+    // Truthiness check: `if (x)`.
+    if narrow_ident_name(text, tree, n) is .Some(name) {
+        return narrow_facts_single(NarrowGuard.Truthy { name, negated: false })
+    }
+
+    NarrowFacts {}
+}
