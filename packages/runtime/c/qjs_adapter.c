@@ -660,8 +660,8 @@ uint64_t jam_qjs_drain_fetch_cmds(JamQjsContext *ctx, uint8_t *out_buf, size_t o
         write_u32_le(out_buf + pos + 10u, e->aux);
         write_u32_le(out_buf + pos + 14u, e->len);
         if (e->len > 0u && e->data) memcpy(out_buf + pos + 18u, e->data, (size_t)e->len);
-        free_fetch_cmd_entry(e);
         pos += 18u + (size_t)e->len;
+        free_fetch_cmd_entry(e);
         ctx->fetch_cmd_head++;
     }
     if (ctx->fetch_cmd_head == ctx->fetch_cmd_len) {
