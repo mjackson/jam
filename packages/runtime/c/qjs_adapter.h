@@ -59,6 +59,7 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx);
 #define JAM_QJS_FETCH_EV_WINDOW   3u
 #define JAM_QJS_FETCH_EV_ABORT    4u
 void jam_qjs_set_sched_outbox(JamQjsContext *ctx, JamSchedOutbox *outbox);
+void jam_qjs_set_default_stream_id(JamQjsContext *ctx, uint32_t stream_id);
 uint64_t jam_qjs_drain_sched_events(JamQjsContext *ctx, JamSchedEvent *out, size_t out_cap);
 uint64_t jam_qjs_drain_logs(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap, uint32_t *out_dropped, size_t out_dropped_cap);
 int32_t jam_qjs_has_pending_logs(const JamQjsContext *ctx);

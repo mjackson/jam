@@ -94,7 +94,7 @@ struct JamQjsContext {
     /* Bounded pull-drained outbound fetch command queue & waitUntil tracker. */
     JamQjsFetchCmd *fetch_cmds;
     size_t fetch_cmd_head, fetch_cmd_len, fetch_cmd_cap;
-    uint32_t next_subfetch_id;
+    uint32_t next_subfetch_id, default_stream_id;
     JSValue fetch_deliver_fn;
     uint32_t wait_until_stream_id, wait_until_pending;
     /* Tamper-proof hidden JS helpers & module entry (never stored on globalThis). */
@@ -591,7 +591,9 @@ uint32_t jam_qjs_push_fetch_cmd(
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
     if (!qctx || !qctx->outbox || !is_valid_fetch_cmd_kind(kind)) return 0u;
     if (data_len > JAM_QJS_MAX_FETCH_PAYLOAD || (!data && data_len > 0u)) return 0u;
-    uint32_t stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
+    uint32_t stream_id = (qctx->active_req && qctx->active_req->stream_id != 0u)
+        ? qctx->active_req->stream_id
+        : qctx->default_stream_id;
     if (stream_id == 0u) return 0u;
     if (qctx->fetch_cmd_len == qctx->fetch_cmd_cap && qctx->fetch_cmd_head > 0u) {
         size_t live = qctx->fetch_cmd_len - qctx->fetch_cmd_head;
@@ -640,6 +642,10 @@ uint32_t jam_qjs_push_fetch_cmd(
         .data = copy,
     };
     return assigned_id;
+}
+
+void jam_qjs_set_default_stream_id(JamQjsContext *ctx, uint32_t stream_id) {
+    if (ctx) ctx->default_stream_id = stream_id;
 }
 
 int32_t jam_qjs_has_pending_fetch_cmds(const JamQjsContext *ctx) {

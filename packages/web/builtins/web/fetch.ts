@@ -895,7 +895,7 @@
     return bodyObj.stream;
   }
 
-  function extractBody(object: any): { stream: any; source: any; contentType: string | null; lazyKind?: string; lazyVal?: any; rawHint?: any } {
+  function extractBody(object: any): { stream: any; source: any; contentType: string | null; lazyKind?: string; lazyVal?: any; rawHint?: any; emptyFormData?: boolean } {
     if (_isReadableStream(object)) {
       W.attachResponseStreamPull(object);
       return { stream: object, source: null, contentType: null };
@@ -937,6 +937,7 @@
         lazyKind: "bytes",
         lazyVal: b,
         rawHint: b,
+        emptyFormData: b.byteLength === 0,
       };
     }
     if (object instanceof _URLSearchParams) {
@@ -962,6 +963,7 @@
       rawHint: extracted.rawHint,
       lazyKind: extracted.lazyKind,
       lazyVal: extracted.lazyVal,
+      emptyFormData: extracted.emptyFormData === true,
     };
   }
 
@@ -1034,7 +1036,7 @@
     if (bodyObj.stream === null) {
       if (bodyObj.lazyKind === "bytes") {
         const c = cloneU8(bodyObj.lazyVal);
-        return { stream: null, source: bodyObj.source, disturbed: false, rawHint: c, lazyKind: "bytes", lazyVal: c };
+        return { stream: null, source: bodyObj.source, disturbed: false, rawHint: c, lazyKind: "bytes", lazyVal: c, emptyFormData: bodyObj.emptyFormData === true };
       }
       if (bodyObj.lazyKind === "string") {
         return { stream: null, source: bodyObj.source, disturbed: false, rawHint: bodyObj.lazyVal, lazyKind: "string", lazyVal: bodyObj.lazyVal };
@@ -1100,12 +1102,14 @@
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
       const ct = getMimeType(st.headersState);
+      const isEmptyFd = st.bodyObj !== null && st.bodyObj.emptyFormData === true;
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => {
         const semi = _strIndexOf(ct, ";");
         const essence = normalizeHeaderValue(asciiLower(semi >= 0 ? _strSlice(ct, 0, semi) : ct));
         if (essence === "multipart/form-data") {
           const boundary = extractBoundary(ct);
           if (!boundary) throw new _TypeError("Missing multipart/form-data boundary.");
+          if (isEmptyFd && b.byteLength === 0) return new W.FormData();
           return parseMultipartFormData(b, boundary);
         }
         if (essence === "application/x-www-form-urlencoded") {
@@ -1653,6 +1657,7 @@
   const FETCH_RES_FLAG_NO_BODY = 1;
   const FETCH_RES_FLAG_REDIRECTED = 2;
   const FETCH_RES_FLAG_ERROR = 4;
+  const FETCH_RES_FLAG_HAS_FINAL_URL = 8;
   const FETCH_WINDOW_DIR_REQ = 0;
   const QJS_FETCH_EV_RES_HEAD = 1;
   const QJS_FETCH_EV_RES_BODY = 2;
@@ -1823,7 +1828,7 @@
   ): any {
     const r = new Response(_tok);
     const st = _objectCreate(null);
-    st.type = "default";
+    st.type = "basic";
     st.url = url;
     st.redirected = redirected;
     st.status = status;
@@ -1834,7 +1839,7 @@
     _wmSet(_resState, r, st);
     return r;
   }
-  function handleDataUrl(href: string): any {
+  function handleDataUrl(href: string, method: string): any {
     const hashIdx = _strIndexOf(href, "#");
     const noHash = hashIdx >= 0 ? _strSlice(href, 0, hashIdx) : href;
     const commaIdx = _strIndexOf(noHash, ",");
@@ -1871,6 +1876,9 @@
     item.name = "content-type";
     item.value = mimeRaw;
     _arrSet(hs.items, hs.len++, item);
+    if (method === "HEAD") {
+      return pResolve(makeImmutableResponse(noHash, false, 200, "OK", headers, null));
+    }
     const bodyObj = _objectCreate(null);
     bodyObj.stream = null;
     bodyObj.source = bodyBytes;
@@ -1957,7 +1965,7 @@
     const subfetchId = _readU32Le(data, 0);
     if (subfetchId === 0) return null;
     const flags = readU16Le(data, 4);
-    if ((flags & 0xfff8) !== 0) return null;
+    if ((flags & 0xfff0) !== 0) return null;
     const status = readU16Le(data, 6);
     const isErr = (flags & FETCH_RES_FLAG_ERROR) !== 0;
     if (isErr ? status > 599 : status < 100 || status > 599) return null;
@@ -1995,6 +2003,17 @@
       pair.value = hVal;
       _arrSet(headers, i, pair);
     }
+    let finalUrl: string | null = null;
+    if ((flags & FETCH_RES_FLAG_HAS_FINAL_URL) !== 0) {
+      if (n - pos < 2) return null;
+      const urlLen = readU16Le(data, pos);
+      pos += 2;
+      if (urlLen === 0 || urlLen > FETCH_MAX_URL_BYTES || n - pos < urlLen) return null;
+      const urlBytes = _taSubarray(data, pos, pos + urlLen);
+      if (!isValidUrlBytes(urlBytes)) return null;
+      finalUrl = utf8Decode(urlBytes, true);
+      pos += urlLen;
+    }
     if (pos !== n) return null;
     const out = _objectCreate(null);
     out.subfetchId = subfetchId;
@@ -2004,6 +2023,7 @@
     out.reason = reason;
     out.headers = headers;
     out.headerCount = headerCount;
+    out.finalUrl = finalUrl;
     return out;
   }
 
@@ -2220,6 +2240,9 @@
         detachEntryAbort(entry);
         cancelReqReader(entry, undefined);
         wakeReqPump(entry);
+        if (typeof _opsFetchAbort === "function") {
+          _opsFetchAbort(entry.id, FETCH_ABORT_REASON_CANCEL);
+        }
         const r = new Response(_tok);
         const emptyHdrs = createHeaders("immutable");
         const rst = _objectCreate(null);
@@ -2242,12 +2265,13 @@
         _arrSet(hs.items, hs.len++, head.headers[i]);
       }
       const redirected = (head.flags & FETCH_RES_FLAG_REDIRECTED) !== 0;
+      const resUrl = head.finalUrl !== null ? head.finalUrl : entry.url;
       const statusText = isValidStatusText(head.reason) ? head.reason : "";
       const noBody = (head.flags & FETCH_RES_FLAG_NO_BODY) !== 0 || isNullBodyStatus(status) || entry.method === "HEAD";
       if (noBody) {
         entry.resDone = true;
         entry.settled = true;
-        entry.resolve(makeImmutableResponse(entry.url, redirected, status, statusText, headers, null));
+        entry.resolve(makeImmutableResponse(resUrl, redirected, status, statusText, headers, null));
         maybeCleanupEntry(entry);
         return;
       }
@@ -2295,7 +2319,7 @@
       bodyObj.disturbed = false;
       bodyObj.rawHint = undefined;
       entry.settled = true;
-      entry.resolve(makeImmutableResponse(entry.url, redirected, status, statusText, headers, bodyObj));
+      entry.resolve(makeImmutableResponse(resUrl, redirected, status, statusText, headers, bodyObj));
       return;
     }
     if (kind === QJS_FETCH_EV_RES_BODY) {
@@ -2382,7 +2406,7 @@
       return pReject(e);
     }
     if (protocol === "data:") {
-      return handleDataUrl(reqSt.url);
+      return handleDataUrl(reqSt.url, reqSt.method);
     }
     if (protocol !== "http:" && protocol !== "https:") {
       return pReject(new _TypeError("Fetch API cannot load unsupported scheme: " + protocol));

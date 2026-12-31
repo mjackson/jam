@@ -1,0 +1,991 @@
+namespace jam_wpt
+
+// Deterministic pure-Blood loopback HTTP/1.1 fixture server for WPT `fetch/api/{abort,basic,redirect}`.
+// Bound to `127.0.0.1:0` (ephemeral port), non-blocking, driven by the shared `ev_fd` poll loop.
+// Zero sleeps and zero external processes.
+
+priv const WFS_TOK_KIND_LISTEN: u8 = 1u8
+priv const WFS_TOK_KIND_CONN: u8 = 2u8
+priv const WFS_MAX_REQ_HEAD: u64 = 65536u64
+priv const WFS_MAX_REQ_BODY: u64 = 4194304u64
+priv const WFS_READ_BUF: u64 = 16384u64
+
+pub struct WfsHeader {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+}
+
+pub struct WfsConn {
+    pub active: bool
+    pub gen: u32
+    pub fd: i32
+    pub rx_buf: Vec<u8>
+    pub tx_chunks: Vec<Vec<u8>>
+    pub tx_chunk_idx: u64
+    pub tx_chunk_off: u64
+    pub response_queued: bool
+    pub hold_open: bool
+    pub hold_key: str
+    pub close_after_tx: bool
+}
+
+pub struct WptFetchServer {
+    pub listen_fd: i32
+    pub port: u16
+    pub ev_fd: i32
+    pub conns: Vec<WfsConn>
+    pub stash: Map<str, str>
+    pub redirect_counts: Map<str, i64>
+    pub next_gen: u32
+}
+
+priv fn wfs_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    move out
+}
+
+priv fn wfs_push_str(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() { out.push(b[i]) }
+}
+
+priv fn wfs_push_bytes(mut out: Vec<u8>, b: [u8]) {
+    for i in 0..b.len() { out.push(b[i]) }
+}
+
+priv fn wfs_str_lossy(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn wfs_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn wfs_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(wfs_ascii_lower_byte(b[i])) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn wfs_eq_ci_bytes(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len() != bs.len() { return false }
+    for i in 0..a.len() {
+        if wfs_ascii_lower_byte(a[i]) != wfs_ascii_lower_byte(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wfs_trim_bytes(b: [u8]) -> Vec<u8> {
+    let s: u64 = 0
+    let e = b.len()
+    while s < e && (b[s] == 32u8 || b[s] == 9u8 || b[s] == 13u8 || b[s] == 10u8) { s += 1 }
+    while e > s && (b[e - 1] == 32u8 || b[e - 1] == 9u8 || b[e - 1] == 13u8 || b[e - 1] == 10u8) { e -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    for i in s..e { out.push(b[i]) }
+    move out
+}
+
+priv fn wfs_hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i32() }
+    -1
+}
+
+priv fn wfs_percent_decode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 37u8 && i + 2 < raw.len() {
+            let hi = wfs_hex_val(raw[i + 1])
+            let lo = wfs_hex_val(raw[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        } else if c == 43u8 { // '+' in query strings
+            out.push(32u8)
+            i += 1
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    move out
+}
+
+priv fn wfs_percent_encode_query(raw: [u8]) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        let unreserved = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push(c)
+        } else {
+            out.push(37u8)
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15u8).to_u64()])
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn wfs_hex_decode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2)
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let hi = wfs_hex_val(raw[i])
+        let lo = wfs_hex_val(raw[i + 1])
+        if hi >= 0 && lo >= 0 {
+            out.push(((hi << 4) | lo).to_u8())
+        }
+        i += 2
+    }
+    move out
+}
+
+priv fn wfs_hex_u64(v: u64) -> str {
+    if v == 0 { return "0" }
+    let hex: [u8] = "0123456789abcdef"
+    let rev: Vec<u8> = Vec.with_capacity(16)
+    let n = v
+    while n > 0 {
+        rev.push(hex[n & 15u64])
+        n = n >> 4
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    std.text.from_utf8(out) ?? "0"
+}
+
+priv fn wfs_parse_hex_u64(b: [u8]) -> Option<u64> {
+    let t = wfs_trim_bytes(b)
+    if t.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        if t[i] == 59u8 { break } // chunk extension
+        let d = wfs_hex_val(t[i])
+        if d < 0 { return .None }
+        acc = (acc << 4) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn wfs_make_chunk(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 16)
+    wfs_push_str(mut out, wfs_hex_u64(data.len()))
+    wfs_push_str(mut out, "\r\n")
+    wfs_push_bytes(mut out, data)
+    wfs_push_str(mut out, "\r\n")
+    move out
+}
+
+priv fn wfs_find_crlfcrlf(buf: [u8]) -> i64 {
+    if buf.len() < 4 { return -1i64 }
+    let limit = buf.len() - 4
+    for i in 0..=limit {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return (i + 4).to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn wfs_next_gen(mut srv: WptFetchServer) -> u32 {
+    let g = (srv.next_gen + 1u32) & 0xFFFFFFu32
+    if g == 0u32 { g = 1u32 }
+    srv.next_gen = g
+    g
+}
+
+priv fn wfs_tok_listen() -> u64 {
+    jam_runtime.conn_token_pack(WFS_TOK_KIND_LISTEN, 1u32, 0u32)
+}
+
+priv fn wfs_tok_conn(gen: u32, slot: u32) -> u64 {
+    jam_runtime.conn_token_pack(WFS_TOK_KIND_CONN, gen, slot)
+}
+
+pub fn wfs_is_server_token(tok: u64) -> bool {
+    let k = jam_runtime.conn_token_kind(tok)
+    k == WFS_TOK_KIND_LISTEN || k == WFS_TOK_KIND_CONN
+}
+
+pub fn wpt_fetch_server_new(ev_fd: i32) -> Option<WptFetchServer> needs { jam_runtime.JamRuntimeApi } {
+    let host: [u8] = "127.0.0.1"
+    let lfd = jam_runtime.JamRuntimeApi.tcp_listen_host(host, 0u16, 0)
+    if lfd < 0 { return .None }
+    let port_i32 = jam_runtime.JamRuntimeApi.tcp_local_port(lfd)
+    if port_i32 <= 0 || port_i32 > 65535 {
+        jam_runtime.JamRuntimeApi.fd_close(lfd)
+        return .None
+    }
+    let _ = jam_runtime.JamRuntimeApi.fd_set_nonblocking(lfd)
+    if jam_runtime.JamRuntimeApi.ev_ctl(ev_fd, jam_runtime.EGRESS_EV_ADD, lfd, jam_runtime.EGRESS_EV_READ, wfs_tok_listen()) < 0 {
+        jam_runtime.JamRuntimeApi.fd_close(lfd)
+        return .None
+    }
+    .Some(WptFetchServer {
+        listen_fd: lfd,
+        port: port_i32.to_u16(),
+        ev_fd,
+        conns: Vec.new(),
+        stash: Map.new(),
+        redirect_counts: Map.new(),
+        next_gen: 1u32,
+    })
+}
+
+pub fn wpt_fetch_server_free(mut srv: WptFetchServer) needs { jam_runtime.JamRuntimeApi } {
+    for i in 0..srv.conns.len() {
+        if srv.conns[i].active && srv.conns[i].fd >= 0 {
+            let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_DEL, srv.conns[i].fd, 0u32, 0u64)
+            jam_runtime.JamRuntimeApi.fd_close(srv.conns[i].fd)
+            srv.conns[i].active = false
+            srv.conns[i].fd = -1
+        }
+    }
+    if srv.listen_fd >= 0 {
+        let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_DEL, srv.listen_fd, 0u32, 0u64)
+        jam_runtime.JamRuntimeApi.fd_close(srv.listen_fd)
+        srv.listen_fd = -1
+    }
+}
+
+priv fn wfs_close_conn(mut srv: WptFetchServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let fd = srv.conns[slot].fd
+    if fd >= 0 {
+        let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_DEL, fd, 0u32, 0u64)
+        jam_runtime.JamRuntimeApi.fd_close(fd)
+    }
+    srv.conns[slot].active = false
+    srv.conns[slot].fd = -1
+    srv.conns[slot].rx_buf.clear()
+    srv.conns[slot].tx_chunks.clear()
+    srv.conns[slot].tx_chunk_idx = 0u64
+    srv.conns[slot].tx_chunk_off = 0u64
+    srv.conns[slot].response_queued = false
+    srv.conns[slot].hold_open = false
+    srv.conns[slot].hold_key = ""
+}
+
+priv fn wfs_update_interest(mut srv: WptFetchServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let ev = jam_runtime.EGRESS_EV_READ
+    if srv.conns[slot].tx_chunk_idx < srv.conns[slot].tx_chunks.len() {
+        ev = ev | jam_runtime.EGRESS_EV_WRITE
+    }
+    let tok = wfs_tok_conn(srv.conns[slot].gen, slot.to_u32())
+    let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_MOD, srv.conns[slot].fd, ev, tok)
+}
+
+priv fn wfs_accept_all(mut srv: WptFetchServer) needs { jam_runtime.JamRuntimeApi } {
+    for _ in 0..64 {
+        let cfd = jam_runtime.JamRuntimeApi.tcp_accept(srv.listen_fd)
+        if cfd < 0 { break }
+        let _ = jam_runtime.JamRuntimeApi.fd_set_nonblocking(cfd)
+        let gen = wfs_next_gen(mut srv)
+        let slot: u64 = srv.conns.len()
+        for i in 0..srv.conns.len() {
+            if !srv.conns[i].active {
+                slot = i
+                break
+            }
+        }
+        let conn = WfsConn {
+            active: true,
+            gen,
+            fd: cfd,
+            rx_buf: Vec.new(),
+            tx_chunks: Vec.new(),
+            tx_chunk_idx: 0u64,
+            tx_chunk_off: 0u64,
+            response_queued: false,
+            hold_open: false,
+            hold_key: "",
+            close_after_tx: true,
+        }
+        if slot == srv.conns.len() {
+            srv.conns.push(move conn)
+        } else {
+            srv.conns[slot] = move conn
+        }
+        let tok = wfs_tok_conn(gen, slot.to_u32())
+        if jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_ADD, cfd, jam_runtime.EGRESS_EV_READ, tok) < 0 {
+            wfs_close_conn(mut srv, slot)
+        }
+    }
+}
+
+priv fn wfs_split_query(target: str) -> (str, str) {
+    let b: [u8] = target
+    for i in 0..b.len() {
+        if b[i] == 63u8 { // '?'
+            let pv: Vec<u8> = Vec.with_capacity(i)
+            for j in 0..i { pv.push(b[j]) }
+            let qv: Vec<u8> = Vec.with_capacity(b.len() - i - 1)
+            for j in (i + 1)..b.len() { qv.push(b[j]) }
+            return (std.text.from_utf8(pv) ?? "/", std.text.from_utf8(qv) ?? "")
+        }
+    }
+    (target.clone(), "")
+}
+
+priv fn wfs_query_all_raw(query: str, key: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let qb: [u8] = query
+    let kb: [u8] = key
+    let start: u64 = 0
+    while start <= qb.len() {
+        let end = start
+        while end < qb.len() && qb[end] != 38u8 { end += 1 } // '&'
+        if end > start {
+            let eq = end
+            for j in start..end {
+                if qb[j] == 61u8 { eq = j; break } // '='
+            }
+            let name_len = eq - start
+            if name_len == kb.len() {
+                let match_ok = true
+                for j in 0..name_len {
+                    if qb[start + j] != kb[j] { match_ok = false; break }
+                }
+                if match_ok {
+                    if eq < end {
+                        let raw_val: Vec<u8> = Vec.with_capacity(end - eq - 1)
+                        for j in (eq + 1)..end { raw_val.push(qb[j]) }
+                        out.push(wfs_percent_decode(raw_val))
+                    } else {
+                        out.push(Vec.new())
+                    }
+                }
+            }
+        }
+        if end == qb.len() { break }
+        start = end + 1
+    }
+    move out
+}
+
+priv fn wfs_query_has(query: str, key: str) -> bool {
+    let vals = wfs_query_all_raw(query, key)
+    !vals.is_empty()
+}
+
+priv fn wfs_query_first_raw(query: str, key: str) -> Option<Vec<u8>> {
+    let vals = wfs_query_all_raw(query, key)
+    if vals.is_empty() { .None } else { .Some(vals[0].clone()) }
+}
+
+priv fn wfs_query_first_str(query: str, key: str) -> Option<str> {
+    let raw = wfs_query_first_raw(query, key) ?? { return .None }
+    .Some(wfs_str_lossy(raw))
+}
+
+priv fn wfs_hdr_get_ci(headers: [WfsHeader], name: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new()
+    let found = false
+    for i in 0..headers.len() {
+        if wfs_eq_ci_bytes(headers[i].name, name) {
+            if found {
+                out.push(44u8)
+                out.push(32u8)
+            }
+            wfs_push_bytes(mut out, headers[i].value)
+            found = true
+        }
+    }
+    if found { .Some(move out) } else { .None }
+}
+
+priv fn wfs_decode_chunked(buf: [u8]) -> (bool, Vec<u8>) {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 0
+    while true {
+        let crlf: i64 = -1i64
+        if pos + 1 < buf.len() {
+            for i in pos..(buf.len() - 1) {
+                if buf[i] == 13u8 && buf[i + 1] == 10u8 {
+                    crlf = i.to_i64()
+                    break
+                }
+            }
+        }
+        if crlf < 0 { return (false, move out) }
+        let sz_end = crlf.to_u64()
+        let sz_slice: Vec<u8> = Vec.with_capacity(sz_end - pos)
+        for i in pos..sz_end { sz_slice.push(buf[i]) }
+        let sz = wfs_parse_hex_u64(sz_slice) ?? { return (false, move out) }
+        pos = sz_end + 2u64
+        if sz == 0u64 {
+            if buf.len() - pos < 2u64 { return (false, move out) }
+            return (true, move out)
+        }
+        if buf.len() - pos < sz + 2u64 { return (false, move out) }
+        for i in 0..sz { out.push(buf[pos + i]) }
+        pos += sz + 2u64
+    }
+    (false, move out)
+}
+
+priv fn wfs_status_reason(code: i64) -> str {
+    if code == 200 { return "OK" }
+    if code == 204 { return "No Content" }
+    if code == 205 { return "Reset Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 303 { return "See Other" }
+    if code == 304 { return "Not Modified" }
+    if code == 307 { return "Temporary Redirect" }
+    if code == 308 { return "Permanent Redirect" }
+    if code == 400 { return "Bad Request" }
+    if code == 404 { return "Not Found" }
+    "OK"
+}
+
+priv fn wfs_queue_simple(
+    mut srv: WptFetchServer,
+    slot: u64,
+    is_head: bool,
+    status: i64,
+    extra_headers: [(str, Vec<u8>)],
+    body: [u8],
+) {
+    let head: Vec<u8> = Vec.new()
+    wfs_push_str(mut head, "HTTP/1.1 $status ${wfs_status_reason(status)}\r\n")
+    let has_cl = false
+    for i in 0..extra_headers.len() {
+        let (hn, hv) = extra_headers[i]
+        if wfs_ascii_lower(hn) == "content-length" { has_cl = true }
+        wfs_push_str(mut head, hn)
+        wfs_push_str(mut head, ": ")
+        wfs_push_bytes(mut head, hv)
+        wfs_push_str(mut head, "\r\n")
+    }
+    let no_body_status = status == 204 || status == 205 || status == 304
+    if !has_cl && !no_body_status {
+        wfs_push_str(mut head, "Content-Length: ${body.len()}\r\n")
+    }
+    wfs_push_str(mut head, "Connection: close\r\n\r\n")
+    if !is_head && !no_body_status && body.len() > 0 {
+        wfs_push_bytes(mut head, body)
+    }
+    srv.conns[slot].tx_chunks.push(move head)
+    srv.conns[slot].response_queued = true
+    srv.conns[slot].close_after_tx = true
+}
+
+priv fn wfs_static_content_type(path: str) -> str {
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".js") { return "application/javascript" }
+    if path.ends_with(".html") { return "text/html" }
+    if path.ends_with(".txt") { return "text/plain" }
+    "application/octet-stream"
+}
+
+priv fn wfs_is_safe_rel(path: str) -> bool {
+    let b: [u8] = path
+    for i in 0..b.len() {
+        if b[i] == 0u8 || b[i] == 92u8 { return false }
+    }
+    !path.contains("..")
+}
+
+priv fn wfs_parse_query_items_raw(query: str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.new()
+    let qb: [u8] = query
+    let start: u64 = 0
+    while start <= qb.len() {
+        let end = start
+        while end < qb.len() && qb[end] != 38u8 { end += 1 }
+        if end > start {
+            let eq = end
+            for j in start..end {
+                if qb[j] == 61u8 { eq = j; break }
+            }
+            let rk: Vec<u8> = Vec.with_capacity(eq - start)
+            for j in start..eq { rk.push(qb[j]) }
+            let rv: Vec<u8> = Vec.new()
+            if eq < end {
+                for j in (eq + 1)..end { rv.push(qb[j]) }
+            }
+            out.push((wfs_percent_decode(rk), wfs_percent_decode(rv)))
+        }
+        if end == qb.len() { break }
+        start = end + 1
+    }
+    move out
+}
+
+priv fn wfs_url_is_rel_or_http(url: [u8]) -> bool {
+    let has_colon = false
+    for i in 0..url.len() {
+        let c = url[i]
+        if c == 58u8 { has_colon = true; break } // ':'
+        if c == 47u8 || c == 63u8 || c == 35u8 { return true }
+    }
+    if !has_colon { return true }
+    let s = wfs_ascii_lower(wfs_str_lossy(url))
+    s.starts_with("http:") || s.starts_with("https:")
+}
+
+priv fn wfs_handle_request(
+    mut srv: WptFetchServer,
+    slot: u64,
+    method: str,
+    target: str,
+    headers: [WfsHeader],
+    body: [u8],
+) needs { std.sys.Fs } {
+    let is_head = method == "HEAD"
+    let (path, query) = wfs_split_query(target)
+
+    if path == "/" {
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes("ok"))
+        return
+    }
+    if path == "/ada" {
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes("ada"))
+        return
+    }
+
+    if path == "/fetch/api/resources/status.py" {
+        let code = std.num.parse_i64(wfs_query_first_str(query, "code") ?? "200") ?? 200
+        let ctype = wfs_query_first_raw(query, "type") ?? wfs_bytes("text/plain")
+        let content = wfs_query_first_raw(query, "content") ?? Vec.new()
+        let hdrs: Vec<(str, Vec<u8>)> = [("Content-Type", move ctype)]
+        wfs_queue_simple(mut srv, slot, is_head, code, hdrs, content)
+        return
+    }
+
+    if path == "/fetch/api/resources/echo-content.py" {
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], body)
+        return
+    }
+
+    if path == "/fetch/api/resources/method.py" {
+        let ct = wfs_hdr_get_ci(headers, "content-type") ?? wfs_bytes("NO")
+        let cl = wfs_hdr_get_ci(headers, "content-length") ?? wfs_bytes("NO")
+        let ce = wfs_hdr_get_ci(headers, "content-encoding") ?? wfs_bytes("NO")
+        let clg = wfs_hdr_get_ci(headers, "content-language") ?? wfs_bytes("NO")
+        let cloc = wfs_hdr_get_ci(headers, "content-location") ?? wfs_bytes("NO")
+        let hdrs: Vec<(str, Vec<u8>)> = [
+            ("Content-Type", wfs_bytes("text/plain")),
+            ("x-request-method", wfs_bytes(method)),
+            ("x-request-content-type", move ct),
+            ("x-request-content-length", move cl),
+            ("x-request-content-encoding", move ce),
+            ("x-request-content-language", move clg),
+            ("x-request-content-location", move cloc),
+        ]
+        wfs_queue_simple(mut srv, slot, is_head, 200, hdrs, body)
+        return
+    }
+
+    if path == "/fetch/api/resources/inspect-headers.py" {
+        let hdrs: Vec<(str, Vec<u8>)> = Vec.new()
+        if wfs_query_first_str(query, "headers") is .Some(raw_list) {
+            let parts = wpt_split_bytes(raw_list, 124u8) // '|'
+            for i in 0..parts.len() {
+                let hname = parts[i]
+                if wfs_hdr_get_ci(headers, hname) is .Some(val) {
+                    hdrs.push(("x-request-$hname", move val))
+                }
+            }
+        }
+        hdrs.push(("Content-Type", wfs_bytes("text/plain")))
+        wfs_queue_simple(mut srv, slot, is_head, 200, hdrs, [])
+        return
+    }
+
+    if path == "/xhr/resources/echo-headers.py" {
+        let out: Vec<u8> = Vec.new()
+        for i in 0..headers.len() {
+            wfs_push_bytes(mut out, headers[i].name)
+            wfs_push_str(mut out, ": ")
+            wfs_push_bytes(mut out, headers[i].value)
+            wfs_push_str(mut out, "\r\n")
+        }
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], out)
+        return
+    }
+
+    if path == "/xhr/resources/parse-headers.py" {
+        let hdrs: Vec<(str, Vec<u8>)> = [("Content-Type", wfs_bytes("text/plain"))]
+        if wfs_query_first_raw(query, "my-custom-header") is .Some(v) {
+            hdrs.push(("my-custom-header", move v))
+        }
+        wfs_queue_simple(mut srv, slot, is_head, 200, hdrs, [])
+        return
+    }
+
+    if path == "/fetch/api/resources/redirect-empty-location.py" {
+        let code = std.num.parse_i64(wfs_query_first_str(query, "status") ?? "302") ?? 302
+        wfs_queue_simple(mut srv, slot, is_head, code, [("Location", Vec.new())], [])
+        return
+    }
+
+    if path == "/fetch/api/resources/clean-stash.py" {
+        if wfs_query_first_str(query, "token") is .Some(tok) {
+            let _ = srv.redirect_counts.remove(tok)
+            let _ = srv.stash.remove(tok)
+        }
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes("ok"))
+        return
+    }
+
+    if path == "/fetch/api/resources/stash-put.py" {
+        if wfs_query_first_str(query, "key") is .Some(k) {
+            let v = wfs_query_first_str(query, "value") ?? ""
+            let _ = srv.stash.insert(move k, move v)
+        }
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes("ok"))
+        return
+    }
+
+    if path == "/fetch/api/resources/stash-take.py" {
+        let val = ""
+        if wfs_query_first_str(query, "key") is .Some(k) {
+            val = srv.stash.remove(k) ?? ""
+        }
+        wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes(val))
+        return
+    }
+
+    if path == "/fetch/api/resources/redirect.py" {
+        let status = std.num.parse_i64(wfs_query_first_str(query, "redirect_status") ?? "302") ?? 302
+        let count: i64 = 0
+        let tok_opt = wfs_query_first_str(query, "token")
+        if tok_opt is .Some(tok) {
+            count = (srv.redirect_counts.get(tok) ?? 0i64) + 1i64
+            let _ = srv.redirect_counts.insert(tok.clone(), count)
+            if wfs_query_first_str(query, "max_count") is .Some(mc_s) {
+                let max_count = std.num.parse_i64(mc_s) ?? 20i64
+                if count > max_count {
+                    let body_s = "${count - 1i64}"
+                    wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes(body_s))
+                    return
+                }
+            }
+        } else {
+            count = 1i64
+        }
+        let hdrs: Vec<(str, Vec<u8>)> = [
+            ("Content-Type", wfs_bytes("text/plain")),
+            ("Cache-Control", wfs_bytes("no-cache")),
+        ]
+        if wfs_query_first_raw(query, "location") is .Some(loc_raw) {
+            let loc = loc_raw.clone()
+            if !wfs_query_has(query, "simple") && wfs_url_is_rel_or_http(loc_raw) {
+                let has_q = false
+                for i in 0..loc_raw.len() { if loc_raw[i] == 63u8 { has_q = true; break } }
+                loc.push(if has_q { 38u8 } else { 63u8 })
+                let items = wfs_parse_query_items_raw(query)
+                for i in 0..items.len() {
+                    if i > 0 { loc.push(38u8) }
+                    let (ik, iv) = items[i]
+                    wfs_push_str(mut loc, wfs_percent_encode_query(ik))
+                    loc.push(61u8)
+                    wfs_push_str(mut loc, wfs_percent_encode_query(iv))
+                }
+                wfs_push_str(mut loc, "&count=$count")
+            }
+            hdrs.push(("Location", move loc))
+        }
+        wfs_queue_simple(mut srv, slot, is_head, status, hdrs, [])
+        return
+    }
+
+    if path == "/xhr/resources/content-in-chunks.py" {
+        let ctype = wfs_query_first_raw(query, "type") ?? wfs_bytes("text/plain")
+        let head: Vec<u8> = Vec.new()
+        wfs_push_str(mut head, "HTTP/1.1 200 OK\r\nContent-Type: ")
+        wfs_push_bytes(mut head, ctype)
+        wfs_push_str(mut head, "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        srv.conns[slot].tx_chunks.push(move head)
+        let chunks = wfs_query_all_raw(query, "chunk")
+        for i in 0..chunks.len() {
+            let raw = wfs_hex_decode(chunks[i])
+            if !raw.is_empty() {
+                srv.conns[slot].tx_chunks.push(wfs_make_chunk(raw))
+            }
+        }
+        srv.conns[slot].tx_chunks.push(wfs_bytes("0\r\n\r\n"))
+        srv.conns[slot].response_queued = true
+        srv.conns[slot].close_after_tx = true
+        return
+    }
+
+    if path == "/fetch/api/resources/bad-chunk-encoding.py" {
+        let count = std.num.parse_i64(wfs_query_first_str(query, "count") ?? "1") ?? 1
+        let head = wfs_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        srv.conns[slot].tx_chunks.push(move head)
+        for _ in 0..count {
+            srv.conns[slot].tx_chunks.push(wfs_make_chunk(wfs_bytes("TEST_CHUNK")))
+        }
+        srv.conns[slot].tx_chunks.push(wfs_bytes("garbage"))
+        srv.conns[slot].response_queued = true
+        srv.conns[slot].close_after_tx = true
+        return
+    }
+
+    if path == "/fetch/api/resources/trickle.py" {
+        let count = std.num.parse_i64(wfs_query_first_str(query, "count") ?? "5") ?? 5
+        if count > 10 { count = 10 }
+        let notype = wfs_query_has(query, "notype")
+        let head: Vec<u8> = Vec.new()
+        wfs_push_str(mut head, "HTTP/1.1 200 OK\r\n")
+        if !notype {
+            wfs_push_str(mut head, "Content-Type: text/plain\r\n")
+        }
+        wfs_push_str(mut head, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        srv.conns[slot].tx_chunks.push(move head)
+        for _ in 0..count {
+            srv.conns[slot].tx_chunks.push(wfs_make_chunk(wfs_bytes("TEST_CHUNK")))
+        }
+        srv.conns[slot].tx_chunks.push(wfs_bytes("0\r\n\r\n"))
+        srv.conns[slot].response_queued = true
+        srv.conns[slot].close_after_tx = true
+        return
+    }
+
+    if path == "/fetch/api/resources/infinite-slow-response.py" {
+        let key = wfs_query_first_str(query, "key") ?? ""
+        let head = wfs_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+        srv.conns[slot].tx_chunks.push(move head)
+        srv.conns[slot].tx_chunks.push(wfs_make_chunk(wfs_bytes("open")))
+        srv.conns[slot].response_queued = true
+        srv.conns[slot].hold_open = true
+        srv.conns[slot].hold_key = move key
+        srv.conns[slot].close_after_tx = false
+        return
+    }
+
+    // Static files & `.asis` raw HTTP fixtures under `.cache/wpt/fetch/api/resources/` or `.cache/wpt/xhr/resources/`.
+    if wfs_is_safe_rel(path) && (path.starts_with("/fetch/api/resources/") || path.starts_with("/xhr/resources/")) {
+        let fs_path = ".cache/wpt$path"
+        if wpt_read_bytes(fs_path) is .Some(data) {
+            if path.ends_with(".asis") {
+                // Convert LF-only `.asis` files to CRLF wire format and terminate headers cleanly.
+                let wire: Vec<u8> = Vec.with_capacity(data.len() + 16)
+                for i in 0..data.len() {
+                    if data[i] == 10u8 && (i == 0 || data[i - 1] != 13u8) {
+                        wire.push(13u8)
+                    }
+                    wire.push(data[i])
+                }
+                if wire.len() >= 2 && !(wire[wire.len() - 2] == 13u8 && wire[wire.len() - 1] == 10u8) {
+                    wfs_push_str(mut wire, "\r\n")
+                }
+                wfs_push_str(mut wire, "Connection: close\r\n\r\n")
+                srv.conns[slot].tx_chunks.push(move wire)
+                srv.conns[slot].response_queued = true
+                srv.conns[slot].close_after_tx = true
+                return
+            }
+            wfs_queue_simple(mut srv, slot, is_head, 200, [("Content-Type", wfs_bytes(wfs_static_content_type(path)))], data)
+            return
+        }
+    }
+
+    wfs_queue_simple(mut srv, slot, is_head, 404, [("Content-Type", wfs_bytes("text/plain"))], wfs_bytes("not found"))
+}
+
+priv fn wfs_try_parse_and_dispatch(mut srv: WptFetchServer, slot: u64) needs { jam_runtime.JamRuntimeApi, std.sys.Fs } {
+    if srv.conns[slot].response_queued { return }
+    let head_end_i = wfs_find_crlfcrlf(srv.conns[slot].rx_buf)
+    if head_end_i < 0 {
+        if srv.conns[slot].rx_buf.len() > WFS_MAX_REQ_HEAD {
+            wfs_close_conn(mut srv, slot)
+        }
+        return
+    }
+    let head_end = head_end_i.to_u64()
+    let head_bytes = srv.conns[slot].rx_buf[0..(head_end - 4u64)]
+
+    // Parse request line + headers (preserving original header name casing!).
+    let method = ""
+    let target = ""
+    let headers: Vec<WfsHeader> = Vec.new()
+    let line_idx: u64 = 0
+    let pos: u64 = 0
+    while pos < head_bytes.len() {
+        let end = pos
+        while end < head_bytes.len() && !(head_bytes[end] == 13u8 && end + 1 < head_bytes.len() && head_bytes[end + 1] == 10u8) {
+            end += 1
+        }
+        let line = head_bytes[pos..end]
+        if line_idx == 0 {
+            let sp1: u64 = line.len()
+            let sp2: u64 = line.len()
+            for i in 0..line.len() {
+                if line[i] == 32u8 {
+                    if sp1 == line.len() { sp1 = i } else { sp2 = i; break }
+                }
+            }
+            if sp1 == line.len() || sp2 == line.len() {
+                wfs_close_conn(mut srv, slot)
+                return
+            }
+            method = wfs_str_lossy(line[0..sp1])
+            target = wfs_str_lossy(line[(sp1 + 1)..sp2])
+        } else {
+            let colon: i64 = -1i64
+            for i in 0..line.len() {
+                if line[i] == 58u8 { colon = i.to_i64(); break }
+            }
+            if colon > 0 {
+                let cpos = colon.to_u64()
+                let hn = wfs_trim_bytes(line[0..cpos])
+                let hv = wfs_trim_bytes(line[(cpos + 1)..line.len()])
+                headers.push(WfsHeader { name: move hn, value: move hv })
+            }
+        }
+        line_idx += 1
+        pos = if end + 2 <= head_bytes.len() { end + 2 } else { head_bytes.len() }
+    }
+
+    let body_buf = srv.conns[slot].rx_buf[head_end..srv.conns[slot].rx_buf.len()]
+    let is_chunked = false
+    if wfs_hdr_get_ci(headers, "transfer-encoding") is .Some(te) {
+        if wfs_ascii_lower(wfs_str_lossy(te)).contains("chunked") {
+            is_chunked = true
+        }
+    }
+    let body: Vec<u8> = Vec.new()
+    if is_chunked {
+        let (done, dec) = wfs_decode_chunked(body_buf)
+        if !done { return }
+        body = move dec
+    } else if wfs_hdr_get_ci(headers, "content-length") is .Some(cl_b) {
+        let cl = std.num.parse_u64(wfs_str_lossy(wfs_trim_bytes(cl_b))) ?? 0u64
+        if cl > WFS_MAX_REQ_BODY {
+            wfs_close_conn(mut srv, slot)
+            return
+        }
+        if body_buf.len() < cl { return }
+        for i in 0..cl { body.push(body_buf[i]) }
+    }
+
+    wfs_handle_request(mut srv, slot, method, target, headers, body)
+    wfs_update_interest(mut srv, slot)
+}
+
+priv fn wfs_drive_write(mut srv: WptFetchServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let idx = srv.conns[slot].tx_chunk_idx
+    if idx >= srv.conns[slot].tx_chunks.len() {
+        if srv.conns[slot].hold_open && !srv.conns[slot].hold_key.is_empty() {
+            let hv = srv.stash.get(srv.conns[slot].hold_key) ?? ""
+            if hv == "close" {
+                wfs_close_conn(mut srv, slot)
+            }
+        } else if srv.conns[slot].response_queued && srv.conns[slot].close_after_tx {
+            wfs_close_conn(mut srv, slot)
+        }
+        return
+    }
+    let off = srv.conns[slot].tx_chunk_off
+    let chunk = srv.conns[slot].tx_chunks[idx]
+    let rem = chunk[off..chunk.len()]
+    let n = jam_runtime.JamRuntimeApi.fd_write_some(srv.conns[slot].fd, rem)
+    if n > 0 {
+        let new_off = off + n.to_u64()
+        if new_off >= chunk.len() {
+            srv.conns[slot].tx_chunk_idx = idx + 1u64
+            srv.conns[slot].tx_chunk_off = 0u64
+        } else {
+            srv.conns[slot].tx_chunk_off = new_off
+        }
+        if srv.conns[slot].tx_chunk_idx >= srv.conns[slot].tx_chunks.len() {
+            if srv.conns[slot].response_queued && srv.conns[slot].close_after_tx {
+                wfs_close_conn(mut srv, slot)
+                return
+            }
+        }
+        // Keep WRITE armed for next chunk so trickle/bad-chunk-encoding emit progressively.
+        wfs_update_interest(mut srv, slot)
+    } else if n == -2 {
+        wfs_update_interest(mut srv, slot)
+    } else {
+        wfs_close_conn(mut srv, slot)
+    }
+}
+
+priv fn wfs_drive_read(mut srv: WptFetchServer, slot: u64) needs { jam_runtime.JamRuntimeApi, std.sys.Fs } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    for _ in 0..8 {
+        if !srv.conns[slot].active { return }
+        let n = jam_runtime.JamRuntimeApi.fd_read(srv.conns[slot].fd, mut tmp)
+        if n > 0 {
+            let un = n.to_u64()
+            if srv.conns[slot].rx_buf.len() + un > WFS_MAX_REQ_HEAD + WFS_MAX_REQ_BODY {
+                wfs_close_conn(mut srv, slot)
+                return
+            }
+            for i in 0..un { srv.conns[slot].rx_buf.push(tmp[i]) }
+        } else if n == 0 {
+            if !srv.conns[slot].response_queued {
+                wfs_close_conn(mut srv, slot)
+            }
+            return
+        } else if n == -2 {
+            break
+        } else {
+            wfs_close_conn(mut srv, slot)
+            return
+        }
+    }
+    wfs_try_parse_and_dispatch(mut srv, slot)
+}
+
+pub fn wpt_fetch_server_on_ev(
+    mut srv: WptFetchServer,
+    token: u64,
+    events: u32,
+) needs { jam_runtime.JamRuntimeApi, std.sys.Fs } {
+    let kind = jam_runtime.conn_token_kind(token)
+    if kind == WFS_TOK_KIND_LISTEN {
+        wfs_accept_all(mut srv)
+        return
+    }
+    if kind != WFS_TOK_KIND_CONN { return }
+    let slot = jam_runtime.conn_token_slot(token).to_u64()
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    if srv.conns[slot].gen != jam_runtime.conn_token_gen(token) { return }
+    if (events & jam_runtime.EGRESS_EV_ERR) != 0u32 {
+        wfs_close_conn(mut srv, slot)
+        return
+    }
+    if (events & jam_runtime.EGRESS_EV_READ) != 0u32 {
+        wfs_drive_read(mut srv, slot)
+    }
+    if !srv.conns[slot].active { return }
+    if (events & jam_runtime.EGRESS_EV_WRITE) != 0u32 {
+        wfs_drive_write(mut srv, slot)
+    }
+    if !srv.conns[slot].active { return }
+    if (events & jam_runtime.EGRESS_EV_HUP) != 0u32 && !srv.conns[slot].response_queued {
+        wfs_close_conn(mut srv, slot)
+    }
+}
