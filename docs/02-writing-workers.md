@@ -118,6 +118,16 @@ export default {
 };
 ```
 
+## Worker Globals, Error Handling, and Timing
+
+Workers run inside a standard `DedicatedWorkerGlobalScope` (inheriting from `WorkerGlobalScope` and `EventTarget`), exposing `self`, `isSecureContext` (`true`), `origin` (`"null"`), and a minimal WinterTC `navigator` (`navigator.userAgent === "Jam"`).
+
+- **Global errors and unhandled rejections:** Listen for `error`, `unhandledrejection`, and `rejectionhandled` via `self.addEventListener(...)` or the global `self.onerror` / `self.onunhandledrejection` / `self.onrejectionhandled` handlers, or emit an `ErrorEvent` explicitly with `reportError(err)`.
+- **Channel messaging and transferables:** Use `MessageChannel` / `MessagePort` for decoupled async messaging within a worker, and transfer `ArrayBuffer`, `MessagePort`, `ReadableStream`, `WritableStream`, or `TransformStream` instances via `structuredClone(value, { transfer })` or `port.postMessage(value, transfer)`.
+- **Performance timing:** Record custom spans with `performance.mark()` and `performance.measure()`, query entries via `performance.getEntries()` / `getEntriesByType()` / `getEntriesByName()`, or subscribe asynchronously with `PerformanceObserver`.
+
+See [Appendix A: Web API Compatibility](./appendix-a-web-apis.md) for the complete compatibility matrix.
+
 ## Typed `async`/`await` for Pure AOT
 
 Single-file TypeScript workers that use straightforward typed logic compile straight to native machine code via LLVM (`mode=aot`), with zero QuickJS runtime overhead. Here is [`examples/aot-compute/worker.ts`](../examples/aot-compute/worker.ts):
