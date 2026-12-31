@@ -1637,10 +1637,15 @@
           out.body = "";
         } else if (bo.rawHint !== undefined) {
           out.body = bo.rawHint;
-        } else if (bo.stream && typeof bo.stream === "object" && _hasOwn(bo.stream, "__jamStreamPull") && typeof bo.stream.__jamStreamPull === "function") {
-          out.isStream = true;
-          out.streamObj = bo.stream;
-          out.pullFn = bo.stream.__jamStreamPull;
+        } else if (bo.stream && typeof bo.stream === "object" && _hasOwn(bo.stream, "__jamStreamPull")) {
+          const pullFn = bo.stream.__jamStreamPull;
+          if (typeof pullFn === "function") {
+            out.isStream = true;
+            out.streamObj = bo.stream;
+            out.pullFn = pullFn;
+          } else {
+            out.body = "";
+          }
         } else {
           out.body = "";
         }
@@ -1651,10 +1656,16 @@
         if (typeof stVal === "number" && stVal > 0) status = stVal | 0;
         const hdrs = res.headers;
         if (hdrs !== null && (typeof hdrs === "object" || typeof hdrs === "function")) {
-          const getFn = hdrs.get;
-          if (typeof getFn === "function") {
-            const hv = _safeCall(getFn, hdrs, "content-type");
-            if (typeof hv === "string" && hv.length > 0) ct = hv;
+          const hSt = _wmGet(_hdrState, hdrs);
+          if (hSt !== undefined) {
+            const hct = hdrGetInternal(hSt, "content-type");
+            if (hct !== null && hct.length > 0) ct = hct;
+          } else {
+            const getFn = hdrs.get;
+            if (typeof getFn === "function") {
+              const hv = _safeCall(getFn, hdrs, "content-type");
+              if (typeof hv === "string" && hv.length > 0) ct = hv;
+            }
           }
         }
         let bodyVal: any = _hasOwn(res, "__jamRawBody") ? res.__jamRawBody : undefined;
@@ -1667,10 +1678,15 @@
         }
         out.status = status;
         out.ct = ct;
-        if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function") && _hasOwn(bodyVal, "__jamStreamPull") && typeof bodyVal.__jamStreamPull === "function") {
-          out.isStream = true;
-          out.streamObj = bodyVal;
-          out.pullFn = bodyVal.__jamStreamPull;
+        if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function") && _hasOwn(bodyVal, "__jamStreamPull")) {
+          const pullFn = bodyVal.__jamStreamPull;
+          if (typeof pullFn === "function") {
+            out.isStream = true;
+            out.streamObj = bodyVal;
+            out.pullFn = pullFn;
+          } else {
+            out.body = bodyVal;
+          }
         } else {
           out.body = bodyVal === undefined ? res : (bodyVal === null ? "" : bodyVal);
         }

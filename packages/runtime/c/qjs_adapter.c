@@ -233,11 +233,13 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx) {
 
 void jam_qjs_set_inbound_dispatch(JSContext *js_ctx, JSValueConst dispatch_fn, JSValueConst extract_fn) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
-    if (!qctx) return;
+    if (!qctx || !JS_IsUndefined(qctx->dispatch_fn)) return;
+    JSValue nd = JS_DupValue(js_ctx, dispatch_fn);
+    JSValue ne = JS_DupValue(js_ctx, extract_fn);
     JS_FreeValue(js_ctx, qctx->dispatch_fn);
     JS_FreeValue(js_ctx, qctx->extract_fn);
-    qctx->dispatch_fn = JS_DupValue(js_ctx, dispatch_fn);
-    qctx->extract_fn = JS_DupValue(js_ctx, extract_fn);
+    qctx->dispatch_fn = nd;
+    qctx->extract_fn = ne;
 }
 
 static int jam_qjs_over_limit(JamQjsRuntime *w, size_t add) {
@@ -1462,25 +1464,30 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
         if (JS_IsException(desc)) { capture_qjs_exception(req, js_ctx); return -6; }
         has_desc = 1;
         JSValue st_v = JS_GetPropertyStr(js_ctx, desc, "status");
+        if (JS_IsException(st_v)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
         if (JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v);
         JS_FreeValue(js_ctx, st_v);
         JSValue ct_v = JS_GetPropertyStr(js_ctx, desc, "ct");
+        if (JS_IsException(ct_v)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
         if (JS_IsString(ct_v)) {
             size_t clen = 0;
             const char *cs = JS_ToCStringLen(js_ctx, &clen, ct_v);
+            if (!cs) clear_exc(js_ctx);
             uint8_t *cc = (cs && clen > 0) ? arena_dup_bytes(req->arena, (const uint8_t *)cs, clen) : NULL;
             if (cc) { ct_ptr = cc; ct_len = clen; }
             if (cs) JS_FreeCString(js_ctx, cs);
         }
         JS_FreeValue(js_ctx, ct_v);
         JSValue is_s = JS_GetPropertyStr(js_ctx, desc, "isStream");
+        if (JS_IsException(is_s)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
         int is_stream = JS_ToBool(js_ctx, is_s) > 0;
         JS_FreeValue(js_ctx, is_s);
         if (is_stream) {
             JSValue sobj = JS_GetPropertyStr(js_ctx, desc, "streamObj");
             JSValue pfn = JS_GetPropertyStr(js_ctx, desc, "pullFn");
             JS_FreeValue(js_ctx, desc);
-            if (!JS_IsFunction(js_ctx, pfn) || !JS_IsObject(sobj)) {
+            if (JS_IsException(sobj) || JS_IsException(pfn) || !JS_IsFunction(js_ctx, pfn) || !JS_IsObject(sobj)) {
+                clear_exc(js_ctx);
                 JS_FreeValue(js_ctx, sobj); JS_FreeValue(js_ctx, pfn);
                 req->has_exception = 1; req->res_status = 500;
                 return -6;
@@ -1488,10 +1495,12 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
             return install_res_stream(req, js_ctx, sobj, pfn, status, ct_ptr, ct_len);
         }
         body_src = JS_GetPropertyStr(js_ctx, desc, "body");
+        if (JS_IsException(body_src)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
     } else {
         /* Minimal fallback for bare contexts without precompiled Web globals. */
         if (JS_IsObject(res)) {
             JSValue st_v = JS_GetPropertyStr(js_ctx, res, "status");
+            if (JS_IsException(st_v)) { JS_FreeValue(js_ctx, res); capture_qjs_exception(req, js_ctx); return -6; }
             if (JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v);
             JS_FreeValue(js_ctx, st_v);
             JSValue b = JS_GetPropertyStr(js_ctx, res, "body");
@@ -1592,8 +1601,14 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     } else {
         /* Minimal fallback for bare contexts without precompiled Web globals. */
         JSValue req_obj = JS_NewObject(js_ctx);
-        if (JS_IsException(req_obj) || JS_SetPropertyStr(js_ctx, req_obj, "method", v_meth) < 0 ||
-            JS_SetPropertyStr(js_ctx, req_obj, "url", v_url) < 0 || JS_SetPropertyStr(js_ctx, req_obj, "body", v_body) < 0) {
+        int ok = !JS_IsException(req_obj);
+        if (ok) ok = JS_SetPropertyStr(js_ctx, req_obj, "method", v_meth) >= 0;
+        else JS_FreeValue(js_ctx, v_meth);
+        if (ok) ok = JS_SetPropertyStr(js_ctx, req_obj, "url", v_url) >= 0;
+        else JS_FreeValue(js_ctx, v_url);
+        if (ok) ok = JS_SetPropertyStr(js_ctx, req_obj, "body", v_body) >= 0;
+        else JS_FreeValue(js_ctx, v_body);
+        if (!ok) {
             JS_FreeValue(js_ctx, req_obj);
             JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry);
             capture_qjs_exception(req, js_ctx);
