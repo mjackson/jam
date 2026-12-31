@@ -1,0 +1,364 @@
+namespace jam_runtime
+
+// Content-addressed cache for pre-transpiled `node_modules/` artifacts.
+// Binary format (little-endian, 56-byte header):
+//   0..4   magic "JNMC"
+//   4..6   format_version (u16 = 1)
+//   6..8   arch (u16: 0 = x86_64, 1 = aarch64)
+//   8..12  abi_version (u32 = jam_compiler.JAM_ABI_VERSION)
+//   12..13 opt_level (u8)
+//   13..16 reserved (zero)
+//   16..24 payload_len (u64)
+//   24..56 payload_sha256 ([u8; 32])
+
+pub const NM_CACHE_DIR_DEFAULT: str = ".cache/jam-nm-cache"
+pub const NM_CACHE_FORMAT_VERSION: u16 = 1u16
+pub const NM_CACHE_HEADER_SIZE: u64 = 56u64
+pub const NM_CACHE_MAX_PAYLOAD_BYTES: u64 = 16777216u64
+
+@derive(Copy)
+pub struct NmCacheKey {
+    pub content_hash: [u8; 32]
+    pub abi_version: u32
+    pub arch: u16
+    pub opt_level: u8
+}
+
+@derive(Copy)
+pub struct NmCacheStats {
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub writes: u64 = 0
+    pub corrupt_recoveries: u64 = 0
+}
+
+pub enum NmCacheRead {
+    Miss,
+    Corrupt,
+    Hit(Vec<u8>),
+}
+
+priv fn nm_put_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn nm_put_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn nm_put_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn nm_get_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8u16)
+}
+
+priv fn nm_get_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+priv fn nm_get_u64_le(buf: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = v | (buf[off + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn nm_hex_nibble(n: u8) -> str {
+    match n & 0x0Fu8 {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+priv fn nm_digest_to_hex(digest: [u8; 32]) -> str {
+    let out = ""
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push(nm_hex_nibble(b >> 4u8))
+        out.push(nm_hex_nibble(b))
+    }
+    out
+}
+
+pub fn nm_cache_host_arch() -> u16 {
+    match std.os.host_cpu() {
+        .X86_64 => jam_compiler.JAM_ARCH_X86_64,
+        .Aarch64 => jam_compiler.JAM_ARCH_AARCH64,
+    }
+}
+
+pub fn nm_content_hash(data: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    h.finish()
+}
+
+pub fn nm_cache_key_for_module(
+    kind_tag: u8,
+    source: str,
+    abi_version: u32,
+    arch: u16,
+    opt_level: u8,
+) -> NmCacheKey {
+    let h = std.crypto.Sha256.new()
+    let tag: [u8; 1] = [kind_tag]
+    h.update(tag)
+    let src_bytes: [u8] = source
+    h.update(src_bytes)
+    NmCacheKey {
+        content_hash: h.finish(),
+        abi_version,
+        arch,
+        opt_level,
+    }
+}
+
+pub fn nm_cache_key_hex(key: NmCacheKey) -> str {
+    let h = std.crypto.Sha256.new()
+    let domain: [u8] = "jam-nm-cache-v1\0"
+    h.update(domain)
+    h.update(key.content_hash)
+    let meta: [u8; 7] = [
+        (key.abi_version & 0xFFu32).to_u8(),
+        ((key.abi_version >> 8u32) & 0xFFu32).to_u8(),
+        ((key.abi_version >> 16u32) & 0xFFu32).to_u8(),
+        ((key.abi_version >> 24u32) & 0xFFu32).to_u8(),
+        (key.arch & 0xFFu16).to_u8(),
+        ((key.arch >> 8u16) & 0xFFu16).to_u8(),
+        key.opt_level,
+    ]
+    h.update(meta)
+    nm_digest_to_hex(h.finish())
+}
+
+pub fn is_safe_nm_cache_key_hex(key_hex: str) -> bool {
+    if key_hex.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = key_hex.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn nm_cache_entry_path(cache_dir: str, key_hex: str) -> Option<str> {
+    if cache_dir.is_empty() || cache_dir.contains("\0") || !is_safe_nm_cache_key_hex(key_hex) {
+        return .None
+    }
+    let dir = cache_dir.clone()
+    while dir.len() > 1u64 && dir.ends_with("/") {
+        dir = dir[0..dir.len() - 1u64].clone()
+    }
+    let out = dir
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(key_hex)
+    out.push(".jnm")
+    if out.len() >= 512u64 {
+        return .None
+    }
+    .Some(move out)
+}
+
+pub fn nm_cache_encode_entry(key: NmCacheKey, payload: [u8]) -> Option<Vec<u8>> {
+    if payload.len() > NM_CACHE_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let digest = nm_content_hash(payload)
+    let buf: Vec<u8> = Vec.with_capacity(NM_CACHE_HEADER_SIZE + payload.len())
+    buf.push(0x4Au8) // 'J'
+    buf.push(0x4Eu8) // 'N'
+    buf.push(0x4Du8) // 'M'
+    buf.push(0x43u8) // 'C'
+    nm_put_u16_le(mut buf, NM_CACHE_FORMAT_VERSION)
+    nm_put_u16_le(mut buf, key.arch)
+    nm_put_u32_le(mut buf, key.abi_version)
+    buf.push(key.opt_level)
+    buf.push(0u8)
+    buf.push(0u8)
+    buf.push(0u8)
+    nm_put_u64_le(mut buf, payload.len())
+    for i in 0..32u64 {
+        buf.push(digest[i])
+    }
+    for i in 0..payload.len() {
+        buf.push(payload[i])
+    }
+    .Some(move buf)
+}
+
+pub fn nm_cache_decode_entry(key: NmCacheKey, raw: [u8]) -> NmCacheRead {
+    if raw.len() < NM_CACHE_HEADER_SIZE {
+        return .Corrupt
+    }
+    if raw[0] != 0x4Au8 || raw[1] != 0x4Eu8 || raw[2] != 0x4Du8 || raw[3] != 0x43u8 {
+        return .Corrupt
+    }
+    if nm_get_u16_le(raw, 4) != NM_CACHE_FORMAT_VERSION {
+        return .Corrupt
+    }
+    if nm_get_u16_le(raw, 6) != key.arch {
+        return .Corrupt
+    }
+    if nm_get_u32_le(raw, 8) != key.abi_version {
+        return .Corrupt
+    }
+    if raw[12] != key.opt_level || raw[13] != 0u8 || raw[14] != 0u8 || raw[15] != 0u8 {
+        return .Corrupt
+    }
+    let payload_len = nm_get_u64_le(raw, 16)
+    if payload_len > NM_CACHE_MAX_PAYLOAD_BYTES {
+        return .Corrupt
+    }
+    if raw.len() - NM_CACHE_HEADER_SIZE != payload_len {
+        return .Corrupt
+    }
+    let payload = raw[NM_CACHE_HEADER_SIZE..raw.len()]
+    let got_hash = nm_content_hash(payload)
+    for i in 0..32u64 {
+        if raw[24 + i] != got_hash[i] {
+            return .Corrupt
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..payload_len {
+        out.push(payload[i])
+    }
+    .Hit(move out)
+}
+
+pub fn nm_cache_read(cache_dir: str, key: NmCacheKey) -> NmCacheRead needs { std.sys.Fs } {
+    let key_hex = nm_cache_key_hex(key)
+    let path = nm_cache_entry_path(cache_dir, key_hex) ?? { return .Miss }
+    let dir_stat = try { std.sys.Fs.lstat(cache_dir)? } catch {
+        std.sys.IoError { .. } => { return .Miss },
+    }
+    if dir_stat.kind != .Dir {
+        return .Corrupt
+    }
+    let file_stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => { return .Miss },
+    }
+    if file_stat.kind != .File {
+        return .Corrupt
+    }
+    if file_stat.len < NM_CACHE_HEADER_SIZE || file_stat.len > NM_CACHE_HEADER_SIZE + NM_CACHE_MAX_PAYLOAD_BYTES {
+        return .Corrupt
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { return .Miss },
+    }
+    nm_cache_decode_entry(key, raw)
+}
+
+pub fn nm_cache_write(
+    cache_dir: str,
+    key: NmCacheKey,
+    payload: [u8],
+) -> bool needs { JamRuntimeApi, std.sys.Fs } {
+    let key_hex = nm_cache_key_hex(key)
+    let path = nm_cache_entry_path(cache_dir, key_hex) ?? { return false }
+    let encoded = nm_cache_encode_entry(key, payload) ?? { return false }
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk_ok { return false }
+    let dir_stat = try { std.sys.Fs.lstat(cache_dir)? } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    if dir_stat.kind != .Dir {
+        return false
+    }
+    let existing_ok = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == .File
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if !existing_ok {
+        return false
+    }
+    let path_bytes: [u8] = path
+    JamRuntimeApi.write_file(path_bytes, encoded) == 0
+}
+
+priv fn nm_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn nm_is_manifest_path(path: str) -> bool {
+    path == "package.json" || path.ends_with("/package.json")
+        || path == "tsconfig.json" || path.ends_with("/tsconfig.json")
+}
+
+pub fn nm_cache_prepare_vfs(
+    vfs: jam_compiler.ModuleVfs,
+    cache_dir: str,
+    defines: [(str, str)],
+    opt_level: u8,
+    mut stats: NmCacheStats,
+) -> Map<str, str> needs { JamRuntimeApi, std.sys.Fs } {
+    let pretranspiled: Map<str, str> = Map.new()
+    if !defines.is_empty() {
+        return pretranspiled
+    }
+    let arch = nm_cache_host_arch()
+    let abi = jam_compiler.JAM_ABI_VERSION
+    for path in vfs.files.keys() {
+        if !jam_compiler.is_node_modules_path(path) || nm_is_manifest_path(path) {
+            continue
+        }
+        let src = vfs.files.lookup(path) ?? { continue }
+        let kind_tag = jam_compiler.module_cache_kind_tag(vfs, path, src)
+        let key = nm_cache_key_for_module(kind_tag, src, abi, arch, opt_level)
+        match nm_cache_read(cache_dir, key) {
+            .Hit(bytes) => {
+                let decoded: Option<str> = try { .Some(std.text.from_utf8(bytes)?) } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if decoded is .Some(js) {
+                    stats.hits += 1u64
+                    pretranspiled.insert(path.clone(), move js)
+                    continue
+                }
+                stats.corrupt_recoveries += 1u64
+            },
+            .Corrupt => {
+                stats.corrupt_recoveries += 1u64
+            },
+            .Miss => {
+                stats.misses += 1u64
+            },
+        }
+        if jam_compiler.transpile_module_for_cache(vfs, path, src) is .Some(js) {
+            let js_bytes = nm_str_to_bytes(js)
+            if nm_cache_write(cache_dir, key, js_bytes) {
+                stats.writes += 1u64
+            }
+            pretranspiled.insert(path.clone(), move js)
+        }
+    }
+    pretranspiled
+}
