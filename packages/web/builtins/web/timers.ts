@@ -20,6 +20,7 @@
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
   const _defineGlobalMethod = W.defineGlobalMethod;
+  const _defineWorkerGlobalMethod = W.defineWorkerGlobalMethod;
   const _defineReplaceableGlobal = W.defineReplaceableGlobal;
   const _defineWorkerGlobalReplaceable = W.defineWorkerGlobalReplaceable;
   const _defineWebInterface = W.defineWebInterface;
@@ -111,11 +112,12 @@
     });
   }
 
-  _defineGlobalMethod("setTimeout", setTimeout, 1);
-  _defineGlobalMethod("setInterval", setInterval, 1);
-  _defineGlobalMethod("clearTimeout", clearTimeout, 0);
-  _defineGlobalMethod("clearInterval", clearInterval, 0);
-  _defineGlobalMethod("queueMicrotask", queueMicrotask, 1);
+  const _defGlobalMethod = _defineWorkerGlobalMethod || _defineGlobalMethod;
+  _defGlobalMethod("setTimeout", setTimeout, 1);
+  _defGlobalMethod("setInterval", setInterval, 1);
+  _defGlobalMethod("clearTimeout", clearTimeout, 0);
+  _defGlobalMethod("clearInterval", clearInterval, 0);
+  _defGlobalMethod("queueMicrotask", queueMicrotask, 1);
 
   // ---- Performance (W3C High Resolution Time) ----
   const _perfState = new _WeakMap();

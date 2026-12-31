@@ -69,6 +69,8 @@
     return out;
   }
 
+  W.btoa = btoa;
+  W.atob = atob;
   _defineGlobalMethod("btoa", btoa, 1);
   _defineGlobalMethod("atob", atob, 1);
 

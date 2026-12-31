@@ -15,12 +15,13 @@
   const _objectCreate = W.objectCreate;
   const _defineProperty = W.defineProperty;
   const _setProtoOf = W.setProtoOf;
+  const _reflectApply = W.reflectApply;
   const _safeCall = W.call;
   const _checkGlobalThis = W.checkGlobalThis;
-  const _defineGlobalMethod = W.defineGlobalMethod;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebAccessor = W.defineWebAccessor;
+  const _defineWebMethod = W.defineWebMethod;
   const _registerNonSerializable = W.registerNonSerializable;
   const _EventTarget = W.EventTarget;
 
@@ -62,6 +63,7 @@
   }
 
   function defineWorkerGlobalGetter(name: string, getter: any): void {
+    delete _g[name];
     const holder = {
       g(this: any): any {
         const self = _checkGlobalThis(this, name);
@@ -72,6 +74,7 @@
   }
 
   function defineWorkerGlobalReplaceable(name: string, getter: any): void {
+    delete _g[name];
     const holder = {
       g(this: any): any {
         const self = _checkGlobalThis(this, name);
@@ -79,6 +82,13 @@
       },
       s(this: any, value: any): void {
         const self = _checkGlobalThis(this, name);
+        if (arguments.length < 1) {
+          throw new _TypeError(
+            "Failed to set the '" +
+              name +
+              "' property on 'WorkerGlobalScope': 1 argument required, but only 0 present."
+          );
+        }
         const desc: any = _objectCreate(null);
         desc.value = value;
         desc.writable = true;
@@ -88,6 +98,18 @@
       },
     };
     _defineWebAccessor(WorkerGlobalScope.prototype, name, holder.g, holder.s);
+  }
+
+  function defineWorkerGlobalMethod(name: string, fn: any, length?: number): void {
+    delete _g[name];
+    const holder = {
+      m(this: any): any {
+        const self = _checkGlobalThis(this, name);
+        return _reflectApply(fn, self, arguments);
+      },
+    };
+    const len = arguments.length >= 3 && length !== undefined ? length : fn.length;
+    _defineWebMethod(WorkerGlobalScope.prototype, name, holder.m, len);
   }
 
   // ---- Minimal Navigator (WinterTC ECMA-429: userAgent only) ----
@@ -139,17 +161,48 @@
     return _navigatorSingleton;
   });
 
-  // DedicatedWorkerGlobalScope [Global] operation required by WPT testharness.js
-  // DedicatedWorkerTestEnvironment (no-op when running without a parent worker host).
-  function postMessage(message: any): void {
-    void message;
-    if (arguments.length < 1) {
-      throw new _TypeError(
-        "Failed to execute 'postMessage': 1 argument required, but only 0 present."
-      );
+  // Relocate WindowOrWorkerGlobalScope members registered by earlier modules onto WorkerGlobalScope.prototype.
+  if (typeof W.btoa === "function") {
+    delete _g.btoa;
+    defineWorkerGlobalMethod("btoa", W.btoa, 1);
+  }
+  if (typeof W.atob === "function") {
+    delete _g.atob;
+    defineWorkerGlobalMethod("atob", W.atob, 1);
+  }
+  if (typeof W.reportError === "function") {
+    delete _g.reportError;
+    defineWorkerGlobalMethod("reportError", W.reportError, 1);
+  }
+  if (typeof W.defineEventHandler === "function") {
+    const _defEH = W.defineEventHandler;
+    delete _g.onerror;
+    delete _g.onunhandledrejection;
+    delete _g.onrejectionhandled;
+    if (_defEH.length >= 4) {
+      _defEH(WorkerGlobalScope.prototype, "onerror", "error", {
+        isGlobal: true,
+        isOnError: true,
+      });
+      _defEH(WorkerGlobalScope.prototype, "onunhandledrejection", "unhandledrejection", {
+        isGlobal: true,
+      });
+      _defEH(WorkerGlobalScope.prototype, "onrejectionhandled", "rejectionhandled", {
+        isGlobal: true,
+      });
+    } else {
+      _defEH(WorkerGlobalScope.prototype, "error", {
+        isGlobal: true,
+        isOnError: true,
+      });
+      _defEH(WorkerGlobalScope.prototype, "unhandledrejection", {
+        isGlobal: true,
+      });
+      _defEH(WorkerGlobalScope.prototype, "rejectionhandled", {
+        isGlobal: true,
+      });
     }
   }
-  _defineGlobalMethod("postMessage", postMessage, 1);
 
   // Publish on private `ops._` for downstream builtins.
   W.WorkerGlobalScope = WorkerGlobalScope;
@@ -157,4 +210,5 @@
   W.Navigator = Navigator;
   W.defineWorkerGlobalGetter = defineWorkerGlobalGetter;
   W.defineWorkerGlobalReplaceable = defineWorkerGlobalReplaceable;
+  W.defineWorkerGlobalMethod = defineWorkerGlobalMethod;
 });
