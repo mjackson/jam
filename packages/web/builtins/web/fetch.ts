@@ -126,11 +126,15 @@
   function utf8Encode(s: string): Uint8Array {
     return _opsTextEncodeUtf16(_encodeUtf16Le(s));
   }
-  function utf8Decode(bytes: Uint8Array, ignoreBom: boolean = false): string {
+  function utf8Decode(bytes: Uint8Array, ignoreBom: boolean = false, fatal: boolean = false): string {
     const stateBuf = new _Uint8Array(16);
-    _opsTextDecoderInit("utf-8", false, ignoreBom, stateBuf);
+    _opsTextDecoderInit("utf-8", fatal, ignoreBom, stateBuf);
     const out = _opsTextDecode(stateBuf, bytes, false);
-    return out === null ? "" : out;
+    if (out === null) {
+      if (fatal) throw new _TypeError("Invalid UTF-8.");
+      return "";
+    }
+    return out;
   }
   function cloneU8(src: Uint8Array): Uint8Array {
     const len = _taByteLength(src);
@@ -937,7 +941,7 @@
         lazyKind: "bytes",
         lazyVal: b,
         rawHint: b,
-        emptyFormData: b.byteLength === 0,
+        emptyFormData: _taByteLength(b) === 0,
       };
     }
     if (object instanceof _URLSearchParams) {
@@ -1109,7 +1113,7 @@
         if (essence === "multipart/form-data") {
           const boundary = extractBoundary(ct);
           if (!boundary) throw new _TypeError("Missing multipart/form-data boundary.");
-          if (isEmptyFd && b.byteLength === 0) return new W.FormData();
+          if (isEmptyFd && _taByteLength(b) === 0) return new W.FormData();
           return parseMultipartFormData(b, boundary);
         }
         if (essence === "application/x-www-form-urlencoded") {
@@ -2005,13 +2009,23 @@
     }
     let finalUrl: string | null = null;
     if ((flags & FETCH_RES_FLAG_HAS_FINAL_URL) !== 0) {
+      if (isErr || (flags & FETCH_RES_FLAG_REDIRECTED) === 0) return null;
       if (n - pos < 2) return null;
       const urlLen = readU16Le(data, pos);
       pos += 2;
       if (urlLen === 0 || urlLen > FETCH_MAX_URL_BYTES || n - pos < urlLen) return null;
       const urlBytes = _taSubarray(data, pos, pos + urlLen);
       if (!isValidUrlBytes(urlBytes)) return null;
-      finalUrl = utf8Decode(urlBytes, true);
+      let decodedUrl: string;
+      try {
+        decodedUrl = utf8Decode(urlBytes, true, true);
+        const parsed = new _URL(decodedUrl);
+        const proto = _urlProtocolGet ? _urlProtocolGet(parsed) : parsed.protocol;
+        if (proto !== "http:" && proto !== "https:") return null;
+      } catch (_e) {
+        return null;
+      }
+      finalUrl = decodedUrl;
       pos += urlLen;
     }
     if (pos !== n) return null;
