@@ -512,55 +512,148 @@ priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
     val_cl
 }
 
+priv fn opt_inline_find_unique_captures(
+    f: SsaFunc,
+    target_fn_id: u64,
+    call_bi: u64,
+    call_ii: u64,
+) -> Option<Vec<u64>> {
+    let found: Option<Vec<u64>> = .None
+    let def_pos: Map<u64, (u64, u64)> = Map.new()
+    for bi in 0..f.blocks.len() {
+        for bp in f.blocks[bi].params {
+            def_pos.insert(bp.val, (bi, 0u64))
+        }
+        for ii in 0..f.blocks[bi].insts.len() {
+            if ssa_inst_def(f.blocks[bi].insts[ii]) is .Some(dv) {
+                def_pos.insert(dv, (bi, ii + 1u64))
+            }
+            if f.blocks[bi].insts[ii] is .MakeClosure { fn_id, captures, .. } && fn_id == target_fn_id {
+                if found.is_some() {
+                    return .None
+                }
+                found = .Some(captures.clone())
+            }
+        }
+    }
+    let caps = found ?? { return .None }
+    if caps.len() > 4u64 {
+        return .None
+    }
+    // Require every capture SSA value to strictly dominate the call site
+    // (defined in entry block 0 or earlier in the same block).
+    for cv in caps {
+        let (dbi, dii) = def_pos.lookup(cv) ?? { return .None }
+        let dom_ok = (dbi == 0u64 && (call_bi != 0u64 || dii <= call_ii))
+            || (dbi == call_bi && dii <= call_ii)
+        if !dom_ok {
+            return .None
+        }
+    }
+    .Some(caps)
+}
+
 priv fn opt_inline_can_devirt(
     m: SsaModule,
+    caller_fn: SsaFunc,
+    call_bi: u64,
+    call_ii: u64,
     fn_to_idx: Map<u64, u64>,
-    fn_has_caps: Set<u64>,
     caller_tv: Map<u64, SsaTypedVal>,
     target_fn_id: u64,
+    this_val: u64,
     args: Vec<u64>,
     call_tv: SsaTypedVal,
-) -> bool {
+) -> Option<(Vec<u64>, u64)> {
     if target_fn_id >= m.functions.len() {
-        return false
+        return .None
     }
-    let tfi = fn_to_idx.lookup(target_fn_id) ?? { return false }
+    let tfi = fn_to_idx.lookup(target_fn_id) ?? { return .None }
     let target = m.functions[tfi]
     if target.id != target_fn_id {
-        return false
+        return .None
     }
     if opt_inline_has_special_entry_abi(target) {
-        return false
+        return .None
     }
     if target.is_async || target.is_generator {
-        return false
+        return .None
     }
-    if target.has_this || target.has_new_target {
-        return false
+    if target.has_new_target {
+        return .None
     }
-    if target.capture_count > 0u64 || fn_has_caps.contains(target_fn_id) {
-        return false
+    if target.capture_count > 4u64 {
+        return .None
     }
-    if args.len() != target.param_count || target.blocks[0].params.len() != target.param_count {
-        return false
+    let js_n = if target.js_param_count > 0u64 {
+        target.js_param_count
+    } else {
+        let overhead = (if target.has_this { 1u64 } else { 0u64 }) + target.capture_count
+        if target.param_count >= overhead { target.param_count - overhead } else { return .None }
     }
-    if target.js_param_count > 0u64 && target.js_param_count != target.param_count {
-        return false
+    let expected_total = (if target.has_this { 1u64 } else { 0u64 })
+        + js_n
+        + target.capture_count
+    if expected_total != target.param_count || target.blocks[0].params.len() != target.param_count {
+        return .None
     }
-    // Verify argument and return type/provenance/RC compatibility before replacing CallIndirect.
-    for i in 0..args.len() {
-        let act = caller_tv.lookup(args[i]) ?? { return false }
-        let p = target.blocks[0].params[i]
+    let caps: Vec<u64> = if target.capture_count > 0u64 {
+        let c = opt_inline_find_unique_captures(caller_fn, target_fn_id, call_bi, call_ii) ?? { return .None }
+        if c.len() != target.capture_count {
+            return .None
+        }
+        c
+    } else {
+        []
+    }
+    let out_args: Vec<u64> = []
+    let p_idx: u64 = 0u64
+    if target.has_this {
+        let act = caller_tv.lookup(this_val) ?? { return .None }
+        let p = target.blocks[0].params[p_idx]
         let exp = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
         if !opt_inline_tv_compat(m.type_table, act, exp) {
-            return false
+            return .None
         }
+        out_args.push(this_val)
+        p_idx += 1u64
+    }
+    let pad_count: u64 = 0u64
+    let undef_tv = SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
+    for i in 0..js_n {
+        let p = target.blocks[0].params[p_idx]
+        let exp = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        if i < args.len() {
+            let act = caller_tv.lookup(args[i]) ?? { return .None }
+            if !opt_inline_tv_compat(m.type_table, act, exp) {
+                return .None
+            }
+            out_args.push(args[i])
+        } else {
+            if !opt_inline_tv_compat(m.type_table, undef_tv, exp) {
+                return .None
+            }
+            // Placeholder replaced by fresh ConstUndef SSA value during rewrite.
+            out_args.push(0xFFFFFFFFFFFFFFFFu64)
+            pad_count += 1u64
+        }
+        p_idx += 1u64
+    }
+    for cv in caps {
+        let act = caller_tv.lookup(cv) ?? { return .None }
+        let p = target.blocks[0].params[p_idx]
+        let exp = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        if !opt_inline_tv_compat(m.type_table, act, exp) {
+            return .None
+        }
+        out_args.push(cv)
+        p_idx += 1u64
     }
     let ret_tv = SsaTypedVal { ty: target.ret_ty, prov: target.ret_prov, rc: target.ret_rc }
     if !opt_inline_tv_compat(m.type_table, ret_tv, call_tv) {
-        return false
+        return .None
     }
-    true
+    .Some((move out_args, pad_count))
 }
 
 priv fn opt_inline_devirtualize_module(
@@ -569,7 +662,6 @@ priv fn opt_inline_devirtualize_module(
     mut stats: OptInlineStats,
 ) {
     let fn_to_idx = opt_inline_build_fn_map(m)
-    let fn_has_caps = opt_inline_collect_captured_fns(m)
 
     for fi in 0..m.functions.len() {
         let f_id = m.functions[fi].id
@@ -577,46 +669,99 @@ priv fn opt_inline_devirtualize_module(
         let caller_tv = opt_inline_val_tv_map(m.functions[fi])
         for bi in 0..m.functions[fi].blocks.len() {
             let bb_id = m.functions[fi].blocks[bi].id
-            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
-                let inst = m.functions[fi].blocks[bi].insts[ii]
-                if inst is .CallIndirect { dst, callee, this_val: _, args, tv } {
-                    let skey = ipa_site_key(f_id, bb_id, ii)
-                    let sum_tgt = ipa_call_targets(sum_db, skey)
-                    let chosen: Option<u64> = match sum_tgt {
-                        .Known { fn_ids } => {
-                            if fn_ids.len() == 1u64 {
-                                .Some(fn_ids[0])
-                            } else {
-                                // Multi-target or empty summary: never override with local guess.
-                                .None
-                            }
-                        },
-                        .Empty | .Unknown => {
-                            match local_cl.lookup(callee) ?? .Unknown {
-                                .Known { fn_ids } => {
-                                    if fn_ids.len() == 1u64 {
-                                        .Some(fn_ids[0])
-                                    } else {
-                                        .None
-                                    }
-                                },
-                                .Empty | .Unknown => .None,
-                            }
-                        },
-                    }
-                    if chosen is .Some(tid) {
-                        if opt_inline_can_devirt(m, fn_to_idx, fn_has_caps, caller_tv, tid, args, tv) {
-                            let new_args = args.clone()
-                            m.functions[fi].blocks[bi].insts[ii] = .CallDirect {
-                                dst,
-                                fn_id: tid,
-                                args: move new_args,
-                                tv,
-                            }
-                            stats.devirtualized_calls += 1u64
+            let orig_insts = m.functions[fi].blocks[bi].insts.clone()
+            let new_insts: Vec<SsaInst> = []
+            let block_changed = false
+            for ii in 0..orig_insts.len() {
+                let inst = orig_insts[ii].clone()
+                let rewritten = false
+                match inst {
+                    .CallIndirect { dst, callee, this_val, args, tv } => {
+                        let skey = ipa_site_key(f_id, bb_id, ii)
+                        let sum_tgt = ipa_call_targets(sum_db, skey)
+                        let chosen: Option<u64> = match sum_tgt {
+                            .Known { fn_ids } => {
+                                if fn_ids.len() == 1u64 {
+                                    .Some(fn_ids[0])
+                                } else {
+                                    .None
+                                }
+                            },
+                            .Empty | .Unknown => {
+                                match local_cl.lookup(callee) ?? .Unknown {
+                                    .Known { fn_ids } => {
+                                        if fn_ids.len() == 1u64 {
+                                            .Some(fn_ids[0])
+                                        } else {
+                                            .None
+                                        }
+                                    },
+                                    .Empty | .Unknown => .None,
+                                }
+                            },
                         }
-                    }
+                        if chosen is .Some(tid) {
+                            if opt_inline_can_devirt(m, m.functions[fi], bi, ii, fn_to_idx, caller_tv, tid, this_val, args, tv) is .Some((raw_args, _pad_cnt)) {
+                                let final_args: Vec<u64> = []
+                                for a in raw_args {
+                                    if a == 0xFFFFFFFFFFFFFFFFu64 {
+                                        let uv = ssa_alloc_val(mut m.functions[fi])
+                                        new_insts.push(.ConstUndef { dst: uv })
+                                        caller_tv.insert(uv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+                                        final_args.push(uv)
+                                    } else {
+                                        final_args.push(a)
+                                    }
+                                }
+                                new_insts.push(.CallDirect {
+                                    dst,
+                                    fn_id: tid,
+                                    args: move final_args,
+                                    tv,
+                                })
+                                stats.devirtualized_calls += 1u64
+                                rewritten = true
+                                block_changed = true
+                            }
+                        }
+                    },
+                    .IcCallMethod { dst, site_id: _, recv, name_id: _, args, tv } => {
+                        let skey = ipa_site_key(f_id, bb_id, ii)
+                        let sum_tgt = ipa_call_targets(sum_db, skey)
+                        if sum_tgt is .Known { fn_ids } && fn_ids.len() == 1u64 {
+                            let tid = fn_ids[0]
+                            if opt_inline_can_devirt(m, m.functions[fi], bi, ii, fn_to_idx, caller_tv, tid, recv, args, tv) is .Some((raw_args, _pad_cnt)) {
+                                let final_args: Vec<u64> = []
+                                for a in raw_args {
+                                    if a == 0xFFFFFFFFFFFFFFFFu64 {
+                                        let uv = ssa_alloc_val(mut m.functions[fi])
+                                        new_insts.push(.ConstUndef { dst: uv })
+                                        caller_tv.insert(uv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+                                        final_args.push(uv)
+                                    } else {
+                                        final_args.push(a)
+                                    }
+                                }
+                                new_insts.push(.CallDirect {
+                                    dst,
+                                    fn_id: tid,
+                                    args: move final_args,
+                                    tv,
+                                })
+                                stats.devirtualized_calls += 1u64
+                                rewritten = true
+                                block_changed = true
+                            }
+                        }
+                    },
+                    _ => {},
                 }
+                if !rewritten {
+                    new_insts.push(inst)
+                }
+            }
+            if block_changed {
+                m.functions[fi].blocks[bi].insts = move new_insts
             }
         }
     }

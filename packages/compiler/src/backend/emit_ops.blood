@@ -522,14 +522,21 @@ pub fn ssa_llvm_ty(ty: SsaType, prov: TypeProvenance, rc: RcOwnership, rep: ValR
     if prov != .Proven {
         return ssa_valrep_llvm_ty(rep)
     }
+    // Keep QuickJS-heap Owned values boxed as `i64`; reserve `{ ptr, i64 }` / `ptr`
+    // strictly for unboxed scalars/rodata strings and arena/stack-tiered values.
+    if rc == .Owned {
+        return ssa_valrep_llvm_ty(rep)
+    }
     match ty {
         .Bool => if rc == .Unboxed { "i1" } else { ssa_valrep_llvm_ty(rep) },
         .I32 => if rc == .Unboxed { "i32" } else { ssa_valrep_llvm_ty(rep) },
         .F64 => if rc == .Unboxed { "double" } else { ssa_valrep_llvm_ty(rep) },
         .Never | .Undefined => if rc == .Unboxed { "i8" } else { ssa_valrep_llvm_ty(rep) },
         .Null => ssa_valrep_llvm_ty(rep),
-        .Str => "{ ptr, i64 }",
-        .Shape { .. } | .Array { .. } | .Closure { .. } | .WebObj { .. } => "ptr",
+        .Str => if rc == .Unboxed { "{ ptr, i64 }" } else { ssa_valrep_llvm_ty(rep) },
+        .Shape { .. } | .Array { .. } | .Closure { .. } | .WebObj { .. } => {
+            if rc == .Unboxed { "ptr" } else { ssa_valrep_llvm_ty(rep) }
+        },
         .Union { .. } | .Dynamic => ssa_valrep_llvm_ty(rep),
     }
 }
@@ -3173,6 +3180,27 @@ priv fn ssa_emit_catalog_intrinsic(
         out.push(argv_p)
         out.push(")\n")
         r
+    } else if !desc.receiver.is_empty() {
+        let recv_i64 = ssa_emit_global_get_name(mut out, mut st, desc.receiver)
+        let argv_p = ssa_emit_argv_array(mut out, mut st, args)
+        let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+        let r = ssa_next_tmp(mut st, "igf_r")
+        ssa_ir_assign_t(mut out, r, "call i64 ")
+        out.push(hfn)
+        out.push("(ptr %ctx, i32 ")
+        out.push(ssa_emit_alloc_ic_site(mut st))
+        out.push(", i64 ")
+        out.push(recv_i64)
+        out.push(", ptr ")
+        out.push(mp)
+        out.push(", i64 ")
+        out.push(ml)
+        out.push(", i32 ")
+        ssa_ir_push_u64(mut out, args.len())
+        out.push(", ptr ")
+        out.push(argv_p)
+        out.push(")\n")
+        r
     } else {
         let fn_i64 = ssa_emit_global_get_name(mut out, mut st, desc.method)
         let argv_p = ssa_emit_argv_array(mut out, mut st, args)
@@ -3349,30 +3377,29 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         },
         .NewAotObject { dst, shape_id, tier } => {
             let tv = ssa_inst_typed_val(inst)
-            ssa_record_val(mut st, dst, tv, "ptr")
             let sz: u64 = if shape_id < st.shapes.len() && st.shapes[shape_id].byte_size > 0u32 {
                 st.shapes[shape_id].byte_size.to_u64()
             } else {
                 8u64
             }
             if tier == .QuickJsHeap {
+                ssa_record_val(mut st, dst, tv, dyn_ty)
                 let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_OBJ_NEW)
-                let h = ssa_next_tmp(mut st, "aobj_h")
-                ssa_ir_assign_t(mut out, h, "call i64 ")
+                ssa_ir_assign_v(mut out, dst, "call i64 ")
                 out.push(hfn)
                 out.push("(ptr %ctx, i32 ")
                 ssa_ir_push_u32(mut out, shape_id.to_u32())
                 out.push(")\n")
-                ssa_ir_assign_v(mut out, dst, "inttoptr i64 ")
-                out.push(h)
-                out.push(" to ptr\n")
+                ssa_emit_exc_check(mut out, mut st)
             } else if tier == .Stack {
+                ssa_record_val(mut st, dst, tv, "ptr")
                 let buf = ssa_next_tmp(mut st, "aobj_s")
                 ssa_ir_assign_t(mut out, buf, "alloca [")
                 ssa_ir_push_u64(mut out, sz)
                 out.push(" x i8], align 8\n")
                 ssa_emit_assign_from(mut out, mut st, dst, "ptr", buf)
             } else {
+                ssa_record_val(mut st, dst, tv, "ptr")
                 let buf = ssa_emit_alloc_bytes(mut out, mut st, sz, 8u64)
                 ssa_emit_assign_from(mut out, mut st, dst, "ptr", buf)
             }
@@ -3406,24 +3433,163 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         .FieldGet { dst, obj, shape_id, field_idx, tv } => {
             let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
             ssa_record_val(mut st, dst, tv, dst_ty)
-            let (fp, fty) = ssa_emit_shape_field_ptr(mut out, mut st, obj, shape_id, field_idx)
-            if fty == dst_ty {
-                ssa_ir_assign_v(mut out, dst, "load ")
-                out.push(fty)
-                out.push(", ptr ")
-                out.push(fp)
-                out.push("\n")
-            } else {
-                let raw = ssa_next_tmp(mut st, "fg_r")
-                ssa_ir_ln5(mut out, raw, " = load ", fty, ", ptr ", fp)
-                let c = ssa_emit_coerce(mut out, mut st, raw, fty, dst_ty)
+            let obj_ty = ssa_val_ty(st, obj)
+            if obj_ty == "i64" && st.rep == .NanBox64 {
+                let obj_i64 = ssa_ir_val_name(obj)
+                let seq = st.tmp_seq; st.tmp_seq += 1
+                let qjs_lbl = "fg_q_"; ssa_ir_push_u64(mut qjs_lbl, seq)
+                let dup_lbl = "fg_d_"; ssa_ir_push_u64(mut dup_lbl, seq)
+                let flat_lbl = "fg_f_"; ssa_ir_push_u64(mut flat_lbl, seq)
+                let join_lbl = "fg_j_"; ssa_ir_push_u64(mut join_lbl, seq)
+                let ohi = ssa_next_tmp(mut st, "fg_oh")
+                ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
+                let is_qjs = ssa_icmp(mut out, mut st, "fg_iq", "eq", "i64", ohi, "65527")
+                ssa_ir_cond_br(mut out, is_qjs, qjs_lbl, flat_lbl)
+                ssa_ir_label(mut out, qjs_lbl)
+                let masked = ssa_next_tmp(mut st, "fg_mp")
+                ssa_ir_ln4(mut out, masked, " = and i64 ", obj_i64, ", 281474976710655")
+                let pobj = ssa_next_tmp(mut st, "fg_po")
+                ssa_ir_ln4(mut out, pobj, " = inttoptr i64 ", masked, " to ptr")
+                // Verified in quickjs.c: JSObject.prop offset 32, sizeof(JSProperty) == 16.
+                let prp_p = ssa_next_tmp(mut st, "fg_pp")
+                ssa_ir_ln4(mut out, prp_p, " = getelementptr inbounds i8, ptr ", pobj, ", i64 32")
+                let prp = ssa_next_tmp(mut st, "fg_pr")
+                ssa_ir_ln3(mut out, prp, " = load ptr, ptr ", prp_p)
+                let byte_off = (field_idx.to_u64()) * 16u64
+                let val_p = ssa_next_tmp(mut st, "fg_vp")
+                ssa_ir_assign_t(mut out, val_p, "getelementptr inbounds i8, ptr ")
+                out.push(prp); out.push(", i64 "); ssa_ir_push_u64(mut out, byte_off); out.push("\n")
+                let raw_v = ssa_next_tmp(mut st, "fg_rv")
+                ssa_ir_ln3(mut out, raw_v, " = load i64, ptr ", val_p)
+                let vhi = ssa_next_tmp(mut st, "fg_vh")
+                ssa_ir_ln4(mut out, vhi, " = lshr i64 ", raw_v, ", 48")
+                let vsub = ssa_next_tmp(mut st, "fg_vs")
+                ssa_ir_ln4(mut out, vsub, " = sub i64 ", vhi, ", 65521")
+                let is_rc = ssa_icmp(mut out, mut st, "fg_rc", "ule", "i64", vsub, "6")
+                ssa_ir_cond_br(mut out, is_rc, dup_lbl, join_lbl)
+                ssa_ir_label(mut out, dup_lbl)
+                let dfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
+                let dup_v = ssa_next_tmp(mut st, "fg_dv")
+                ssa_ir_assign_t(mut out, dup_v, "call i64 ")
+                out.push(dfn); out.push("(ptr %ctx, i64 "); out.push(raw_v); out.push(")\n")
+                ssa_ir_br(mut out, join_lbl)
+                ssa_ir_label(mut out, flat_lbl)
+                st.cur_lbl = flat_lbl.clone()
+                let (fp, fty) = ssa_emit_shape_field_ptr(mut out, mut st, obj, shape_id, field_idx)
+                let fraw = ssa_next_tmp(mut st, "fg_fr")
+                ssa_ir_ln5(mut out, fraw, " = load ", fty, ", ptr ", fp)
+                let f_i64 = ssa_emit_box_expr(mut out, mut st, fraw, fty)
+                let flat_end = st.cur_lbl.clone()
+                ssa_ir_br(mut out, join_lbl)
+                ssa_ir_label(mut out, join_lbl)
+                st.cur_lbl = move join_lbl
+                let merged = ssa_next_tmp(mut st, "fg_mg")
+                ssa_ir_assign_t(mut out, merged, "phi i64 [ ")
+                out.push(raw_v); out.push(", %"); out.push(qjs_lbl)
+                out.push(" ], [ "); out.push(dup_v); out.push(", %"); out.push(dup_lbl)
+                out.push(" ], [ "); out.push(f_i64); out.push(", %"); out.push(flat_end); out.push(" ]\n")
+                let c = ssa_emit_coerce(mut out, mut st, merged, "i64", dst_ty)
                 ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+            } else {
+                let (fp, fty) = ssa_emit_shape_field_ptr(mut out, mut st, obj, shape_id, field_idx)
+                if fty == dst_ty {
+                    ssa_ir_assign_v(mut out, dst, "load ")
+                    out.push(fty)
+                    out.push(", ptr ")
+                    out.push(fp)
+                    out.push("\n")
+                } else {
+                    let raw = ssa_next_tmp(mut st, "fg_r")
+                    ssa_ir_ln5(mut out, raw, " = load ", fty, ", ptr ", fp)
+                    let c = ssa_emit_coerce(mut out, mut st, raw, fty, dst_ty)
+                    ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
+                }
             }
         },
         .FieldSet { obj, shape_id, field_idx, val } => {
-            let (fp, fty) = ssa_emit_shape_field_ptr(mut out, mut st, obj, shape_id, field_idx)
-            let c = ssa_emit_coerce(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val), fty)
-            ssa_ir_ln6(mut out, "store ", fty, " ", c, ", ptr ", fp)
+            let obj_ty = ssa_val_ty(st, obj)
+            if obj_ty == "i64" && st.rep == .NanBox64 {
+                let obj_i64 = ssa_ir_val_name(obj)
+                let val_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val))
+                let seq = st.tmp_seq; st.tmp_seq += 1
+                let qjs_lbl = "fs_q_"; ssa_ir_push_u64(mut qjs_lbl, seq)
+                let st_lbl = "fs_w_"; ssa_ir_push_u64(mut st_lbl, seq)
+                let rc_lbl = "fs_r_"; ssa_ir_push_u64(mut rc_lbl, seq)
+                let flat_lbl = "fs_f_"; ssa_ir_push_u64(mut flat_lbl, seq)
+                let done_lbl = "fs_j_"; ssa_ir_push_u64(mut done_lbl, seq)
+                let ohi = ssa_next_tmp(mut st, "fs_oh")
+                ssa_ir_ln4(mut out, ohi, " = lshr i64 ", obj_i64, ", 48")
+                let is_qjs = ssa_icmp(mut out, mut st, "fs_iq", "eq", "i64", ohi, "65527")
+                ssa_ir_cond_br(mut out, is_qjs, qjs_lbl, flat_lbl)
+                ssa_ir_label(mut out, qjs_lbl)
+                let masked = ssa_next_tmp(mut st, "fs_mp")
+                ssa_ir_ln4(mut out, masked, " = and i64 ", obj_i64, ", 281474976710655")
+                let pobj = ssa_next_tmp(mut st, "fs_po")
+                ssa_ir_ln4(mut out, pobj, " = inttoptr i64 ", masked, " to ptr")
+                let prp_p = ssa_next_tmp(mut st, "fs_pp")
+                ssa_ir_ln4(mut out, prp_p, " = getelementptr inbounds i8, ptr ", pobj, ", i64 32")
+                let prp = ssa_next_tmp(mut st, "fs_pr")
+                ssa_ir_ln3(mut out, prp, " = load ptr, ptr ", prp_p)
+                let byte_off = (field_idx.to_u64()) * 16u64
+                let val_p = ssa_next_tmp(mut st, "fs_vp")
+                ssa_ir_assign_t(mut out, val_p, "getelementptr inbounds i8, ptr ")
+                out.push(prp); out.push(", i64 "); ssa_ir_push_u64(mut out, byte_off); out.push("\n")
+                let old_v = ssa_next_tmp(mut st, "fs_ov")
+                ssa_ir_ln3(mut out, old_v, " = load i64, ptr ", val_p)
+                let vhi = ssa_next_tmp(mut st, "fs_vh")
+                ssa_ir_ln4(mut out, vhi, " = lshr i64 ", val_i64, ", 48")
+                let vsub = ssa_next_tmp(mut st, "fs_vs")
+                ssa_ir_ln4(mut out, vsub, " = sub i64 ", vhi, ", 65521")
+                let val_norc = ssa_icmp(mut out, mut st, "fs_vn", "ugt", "i64", vsub, "6")
+                let old_hi = ssa_next_tmp(mut st, "fs_oh2")
+                ssa_ir_ln4(mut out, old_hi, " = lshr i64 ", old_v, ", 48")
+                let old_sub = ssa_next_tmp(mut st, "fs_os2")
+                ssa_ir_ln4(mut out, old_sub, " = sub i64 ", old_hi, ", 65521")
+                let old_norc = ssa_icmp(mut out, mut st, "fs_on", "ugt", "i64", old_sub, "6")
+                let both_norc = ssa_next_tmp(mut st, "fs_bn")
+                ssa_ir_ln5(mut out, both_norc, " = and i1 ", val_norc, ", ", old_norc)
+                ssa_ir_cond_br(mut out, both_norc, st_lbl, rc_lbl)
+                ssa_ir_label(mut out, st_lbl)
+                ssa_ir_ln4(mut out, "store i64 ", val_i64, ", ptr ", val_p)
+                ssa_ir_br(mut out, done_lbl)
+                ssa_ir_label(mut out, rc_lbl)
+                st.cur_lbl = rc_lbl.clone()
+                if shape_id < st.shapes.len() && field_idx.to_u64() < st.shapes[shape_id].fields.len()
+                    && st.shapes[shape_id].fields[field_idx.to_u64()].name_id < st.strings.len()
+                {
+                    let nid = st.shapes[shape_id].fields[field_idx.to_u64()].name_id
+                    let (name_p, name_l) = ssa_emit_str_const_parts(mut out, mut st, nid)
+                    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_SET)
+                    let rc = ssa_next_tmp(mut st, "fs_icr")
+                    ssa_ir_assign_t(mut out, rc, "call i32 ")
+                    out.push(hfn); out.push("(ptr %ctx, i32 4294967295, i64 "); out.push(obj_i64)
+                    out.push(", ptr "); out.push(name_p); out.push(", i64 "); out.push(name_l)
+                    out.push(", i64 "); out.push(val_i64); out.push(")\n")
+                    ssa_emit_exc_check(mut out, mut st)
+                } else {
+                    // Fallback when shape field metadata lacks a string table entry.
+                    let dup_fn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_DUP)
+                    let _dv = ssa_next_tmp(mut st, "fs_dv")
+                    ssa_ir_assign_t(mut out, _dv, "call i64 ")
+                    out.push(dup_fn); out.push("(ptr %ctx, i64 "); out.push(val_i64); out.push(")\n")
+                    ssa_ir_ln4(mut out, "store i64 ", val_i64, ", ptr ", val_p)
+                    let free_fn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JSVAL_FREE)
+                    out.push("  call void "); out.push(free_fn); out.push("(ptr %ctx, i64 "); out.push(old_v); out.push(")\n")
+                }
+                ssa_ir_br(mut out, done_lbl)
+                ssa_ir_label(mut out, flat_lbl)
+                st.cur_lbl = flat_lbl.clone()
+                let (fp, fty) = ssa_emit_shape_field_ptr(mut out, mut st, obj, shape_id, field_idx)
+                let c = ssa_emit_coerce(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val), fty)
+                ssa_ir_ln6(mut out, "store ", fty, " ", c, ", ptr ", fp)
+                ssa_ir_br(mut out, done_lbl)
+                ssa_ir_label(mut out, done_lbl)
+                st.cur_lbl = move done_lbl
+            } else {
+                let (fp, fty) = ssa_emit_shape_field_ptr(mut out, mut st, obj, shape_id, field_idx)
+                let c = ssa_emit_coerce(mut out, mut st, ssa_ir_val_name(val), ssa_val_ty(st, val), fty)
+                ssa_ir_ln6(mut out, "store ", fty, " ", c, ", ptr ", fp)
+            }
         },
         .DeleteProp { dst, obj, key } => {
             let tv = ssa_inst_typed_val(inst)
@@ -4172,6 +4338,35 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 let c = ssa_emit_coerce(mut out, mut st, raw, "i64", dst_ty)
                 ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
                 ssa_emit_exc_check(mut out, mut st)
+            } else if intrinsic_id == SSA_INTR_STR_CAT {
+                // Safe left-to-right ECMA-262 string concat fallback until Task 2.5 optimizes it.
+                let acc: str = if args.is_empty() {
+                    let (ep, el) = ssa_emit_extra_str_parts(st, "")
+                    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
+                    let r = ssa_next_tmp(mut st, "scat_e")
+                    ssa_ir_assign_t(mut out, r, "call i64 ")
+                    out.push(bfn); out.push("(ptr %ctx, ptr "); out.push(ep); out.push(", i64 "); out.push(el); out.push(")\n")
+                    r
+                } else {
+                    let (ep, el) = ssa_emit_extra_str_parts(st, "")
+                    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
+                    let r = ssa_next_tmp(mut st, "scat_0")
+                    ssa_ir_assign_t(mut out, r, "call i64 ")
+                    out.push(bfn); out.push("(ptr %ctx, ptr "); out.push(ep); out.push(", i64 "); out.push(el); out.push(")\n")
+                    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_JS_BINOP)
+                    let cur = r
+                    for ai in 0u64..args.len() {
+                        let a_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(args[ai]), ssa_val_ty(st, args[ai]))
+                        let nxt = ssa_next_tmp(mut st, "scat_s")
+                        ssa_ir_assign_t(mut out, nxt, "call i64 ")
+                        out.push(hfn); out.push("(ptr %ctx, i32 0, i64 "); out.push(cur); out.push(", i64 "); out.push(a_i64); out.push(")\n")
+                        ssa_emit_exc_check(mut out, mut st)
+                        cur = nxt
+                    }
+                    cur
+                }
+                let c = ssa_emit_coerce(mut out, mut st, acc, "i64", dst_ty)
+                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
             } else if intrinsic_id >= 0x10000u32 && intrinsic_id <= 0x10020u32 {
                 let rt_op = intrinsic_id - 0x10000u32
                 let a0_def = if rt_op == 18u32 || rt_op == 19u32 || rt_op == 29u32 { "0" } else { ssa_valrep_undef(st.rep) }
