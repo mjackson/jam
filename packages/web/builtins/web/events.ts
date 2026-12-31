@@ -32,7 +32,7 @@
   const _safeCall = W.call;
   const _symIterator = W.Symbol.iterator;
   const _arrPush = W.arrPush;
-
+  const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
   const _setFnMeta = W.setFnMeta;
   const _checkGlobalThis = W.checkGlobalThis;
@@ -318,7 +318,11 @@
     const self = _reflectConstruct(Event, initArgs, new.target);
     const init =
       arguments.length >= 2 ? _toWebIDLDictionary(arguments[1], "CustomEvent") : null;
-    const detail = init && init.detail !== undefined ? init.detail : null;
+    let detail: any = null;
+    if (init) {
+      const rawDetail = init.detail;
+      if (rawDetail !== undefined) detail = rawDetail;
+    }
     _wmSet(_customEventDetail, self, detail);
     return self;
   }
@@ -733,6 +737,11 @@
         return getEventHandlerValue(this, eventType);
       };
       const rawSet = function (this: any, val: any): void {
+        if (arguments.length < 1) {
+          throw new _TypeError(
+            "Failed to set the '" + propName + "' property: 1 argument required, but only 0 present."
+          );
+        }
         const etSt = _wmGet(_etState, this);
         if (etSt === undefined) throw new _TypeError("Illegal invocation");
         setEventHandlerValue(this, etSt, eventType, val, isOnError);
@@ -747,6 +756,13 @@
           },
           s(this: any, val: any): void {
             const self = _checkGlobalThis(this, propName);
+            if (arguments.length < 1) {
+              throw new _TypeError(
+                "Failed to set the '" +
+                  propName +
+                  "' property: 1 argument required, but only 0 present."
+              );
+            }
             _safeCall(rawSet, self, val);
           },
         };
@@ -772,6 +788,11 @@
         const etSt = _wmGet(_etState, this);
         if (etSt === undefined) {
           throw new _TypeError("Illegal invocation");
+        }
+        if (arguments.length < 1) {
+          throw new _TypeError(
+            "Failed to set the '" + propName + "' property: 1 argument required, but only 0 present."
+          );
         }
         setEventHandlerValue(this, etSt, eventType, val, isOnError);
       },
@@ -1089,16 +1110,24 @@
       arguments.length >= 2 ? [typeStr, init] : [typeStr],
       new.target
     );
-    // Read ErrorEventInit members in lexicographical order: colno, error, filename, lineno, message.
-    const colno =
-      init && init.colno !== undefined ? _toWebIDLUnsignedLong(init.colno) : 0;
-    const error = init && init.error !== undefined ? init.error : null;
-    const filename =
-      init && init.filename !== undefined ? _toUSVString(init.filename) : "";
-    const lineno =
-      init && init.lineno !== undefined ? _toWebIDLUnsignedLong(init.lineno) : 0;
-    const message =
-      init && init.message !== undefined ? _toWebIDLString(init.message) : "";
+    // Read ErrorEventInit members once in lexicographical order: colno, error, filename, lineno, message.
+    let colno = 0;
+    let error: any = null;
+    let filename = "";
+    let lineno = 0;
+    let message = "";
+    if (init) {
+      const rawColno = init.colno;
+      if (rawColno !== undefined) colno = _toWebIDLUnsignedLong(rawColno);
+      const rawError = init.error;
+      if (rawError !== undefined) error = rawError;
+      const rawFilename = init.filename;
+      if (rawFilename !== undefined) filename = _toUSVString(rawFilename);
+      const rawLineno = init.lineno;
+      if (rawLineno !== undefined) lineno = _toWebIDLUnsignedLong(rawLineno);
+      const rawMessage = init.message;
+      if (rawMessage !== undefined) message = _toWebIDLString(rawMessage);
+    }
     _wmSet(_errorEventState, self, { message, filename, lineno, colno, error });
     return self;
   }
@@ -1195,20 +1224,31 @@
       arguments.length >= 2 ? [typeStr, init] : [typeStr],
       new.target
     );
-    // Read MessageEventInit members in lexicographical order: data, lastEventId, origin, ports, source.
-    const data = init && init.data !== undefined ? init.data : null;
-    const lastEventId =
-      init && init.lastEventId !== undefined ? _toWebIDLString(init.lastEventId) : "";
-    const origin =
-      init && init.origin !== undefined ? _toUSVString(init.origin) : "";
-    const ports =
-      init && init.ports !== undefined
-        ? _freeze(_toWebIDLSequence(init.ports, "MessageEvent", validateMessagePort))
-        : _freeze(new _Array());
-    const source =
-      init && init.source !== undefined && init.source !== null
-        ? validateMessageEventSource(init.source, "MessageEvent")
-        : null;
+    // Read MessageEventInit members once in lexicographical order: data, lastEventId, origin, ports, source.
+    let data: any = null;
+    let lastEventId = "";
+    let origin = "";
+    let ports: any[];
+    let source: any = null;
+    if (init) {
+      const rawData = init.data;
+      if (rawData !== undefined) data = rawData;
+      const rawLastEventId = init.lastEventId;
+      if (rawLastEventId !== undefined) lastEventId = _toWebIDLString(rawLastEventId);
+      const rawOrigin = init.origin;
+      if (rawOrigin !== undefined) origin = _toUSVString(rawOrigin);
+      const rawPorts = init.ports;
+      ports =
+        rawPorts !== undefined
+          ? _freeze(_toWebIDLSequence(rawPorts, "MessageEvent", validateMessagePort))
+          : _freeze(new _Array());
+      const rawSource = init.source;
+      if (rawSource !== undefined && rawSource !== null) {
+        source = validateMessageEventSource(rawSource, "MessageEvent");
+      }
+    } else {
+      ports = _freeze(new _Array());
+    }
     _wmSet(_messageEventState, self, { data, origin, lastEventId, source, ports });
     return self;
   }
@@ -1341,11 +1381,18 @@
       arguments.length >= 2 ? [typeStr, init] : [typeStr],
       new.target
     );
-    // Read CloseEventInit members in lexicographical order: code, reason, wasClean.
-    const code = init && init.code !== undefined ? _toWebIDLUnsignedShort(init.code) : 0;
-    const reason = init && init.reason !== undefined ? _toUSVString(init.reason) : "";
-    const wasClean =
-      init && init.wasClean !== undefined ? _toWebIDLBoolean(init.wasClean) : false;
+    // Read CloseEventInit members once in lexicographical order: code, reason, wasClean.
+    let code = 0;
+    let reason = "";
+    let wasClean = false;
+    if (init) {
+      const rawCode = init.code;
+      if (rawCode !== undefined) code = _toWebIDLUnsignedShort(rawCode);
+      const rawReason = init.reason;
+      if (rawReason !== undefined) reason = _toUSVString(rawReason);
+      const rawWasClean = init.wasClean;
+      if (rawWasClean !== undefined) wasClean = _toWebIDLBoolean(rawWasClean);
+    }
     _wmSet(_closeEventState, self, { wasClean, code, reason });
     return self;
   }
@@ -1543,8 +1590,11 @@
   }
   _defineGlobalMethod("reportError", reportError, 1);
 
-  const _pendingRejections: any[] = [];
+  const MAX_PENDING_REJECTIONS = 512;
+  const _pendingRejections: any = _arrNew();
+  _pendingRejections.length = 0;
   const _notifiedUnhandled = new _WeakSet();
+  let _activeDrainBatch: any = null;
 
   function removePendingRejection(promise: any): boolean {
     const len = _pendingRejections.length;
@@ -1553,6 +1603,7 @@
         for (let j = i; j + 1 < len; j++) {
           _pendingRejections[j] = _pendingRejections[j + 1];
         }
+        _pendingRejections[len - 1] = undefined;
         _pendingRejections.length = len - 1;
         return true;
       }
@@ -1560,19 +1611,38 @@
     return false;
   }
 
+  function markActiveDrainHandled(promise: any): boolean {
+    let cur = _activeDrainBatch;
+    while (cur !== null) {
+      const len = cur.length;
+      for (let i = 0; i < len; i++) {
+        const item = cur[i];
+        if (item && !item.handled && item.promise === promise) {
+          item.handled = true;
+          return true;
+        }
+      }
+      cur = cur.prev;
+    }
+    return false;
+  }
+
   function handlePromiseRejectionHook(promise: any, reason: any, kind: number): void {
     if (kind === 0) {
       // Unhandled rejection observed during this checkpoint.
-      for (let i = 0; i < _pendingRejections.length; i++) {
+      const len = _pendingRejections.length;
+      for (let i = 0; i < len; i++) {
         if (_pendingRejections[i].promise === promise) return;
       }
-      _arrSet(_pendingRejections, _pendingRejections.length, { promise, reason });
+      if (len >= MAX_PENDING_REJECTIONS) return;
+      _pendingRejections[len] = { promise, reason, handled: false };
+      _pendingRejections.length = len + 1;
       return;
     }
     if (kind === 1) {
       // Rejection was handled.
-      if (removePendingRejection(promise)) {
-        // Handled before the microtask checkpoint notified listeners; suppress both events.
+      if (removePendingRejection(promise) || markActiveDrainHandled(promise)) {
+        // Handled before its unhandledrejection event was dispatched; suppress both events.
         return;
       }
       if (_wsHas(_notifiedUnhandled, promise)) {
@@ -1599,35 +1669,46 @@
     }
     if (kind === -1) {
       // Microtask checkpoint end: drain pending unhandled rejections.
-      if (_pendingRejections.length === 0) return;
-      const batch: any[] = [];
-      for (let i = 0; i < _pendingRejections.length; i++) {
-        _arrSet(batch, i, _pendingRejections[i]);
+      const len = _pendingRejections.length;
+      if (len === 0) return;
+      const batch: any = _arrNew();
+      batch.length = len;
+      batch.prev = _activeDrainBatch;
+      for (let i = 0; i < len; i++) {
+        batch[i] = _pendingRejections[i];
+        _pendingRejections[i] = undefined;
       }
       _pendingRejections.length = 0;
+      _activeDrainBatch = batch;
       const etSt = _wmGet(_etState, _g);
-      for (let i = 0; i < batch.length; i++) {
-        const item = batch[i];
-        _wsAdd(_notifiedUnhandled, item.promise);
-        const ev = new PromiseRejectionEvent(_trustedPromiseRejectionEventToken, {
-          type: "unhandledrejection",
-          promise: item.promise,
-          reason: item.reason,
-          cancelable: true,
-        });
-        if (etSt) {
-          dispatchEventInternal(_g, etSt, ev);
-        }
-        const evSt = _wmGet(_eventState, ev);
-        if (!evSt || !evSt.defaultPrevented) {
-          if (typeof _opsPushLog === "function") {
-            try {
-              _opsPushLog(3, "Unhandled promise rejection: " + safeDiagnosticString(item.reason));
-            } catch (_e) {
-              // Ignore logging failure.
+      try {
+        for (let i = 0; i < len; i++) {
+          const item = batch[i];
+          batch[i] = undefined;
+          if (!item || item.handled) continue;
+          _wsAdd(_notifiedUnhandled, item.promise);
+          const ev = new PromiseRejectionEvent(_trustedPromiseRejectionEventToken, {
+            type: "unhandledrejection",
+            promise: item.promise,
+            reason: item.reason,
+            cancelable: true,
+          });
+          if (etSt) {
+            dispatchEventInternal(_g, etSt, ev);
+          }
+          const evSt = _wmGet(_eventState, ev);
+          if (!evSt || !evSt.defaultPrevented) {
+            if (typeof _opsPushLog === "function") {
+              try {
+                _opsPushLog(3, "Unhandled promise rejection: " + safeDiagnosticString(item.reason));
+              } catch (_e) {
+                // Ignore logging failure.
+              }
             }
           }
         }
+      } finally {
+        _activeDrainBatch = batch.prev;
       }
     }
   }
@@ -1653,6 +1734,7 @@
   W.AbortSignal = AbortSignal;
   W.defineEventHandler = defineEventHandler;
   W.reportException = reportException;
+  W.reportError = reportError;
   W.createTrustedMessageEvent = createTrustedMessageEvent;
   W.isAbortSignal = isAbortSignal;
   W.addAbortStep = function (signal: any, step: any): void {
