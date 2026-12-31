@@ -1,0 +1,803 @@
+namespace jam_compiler
+
+// Multi-module AST dependency graph builder using `jam_ts.parse` and `jam_ts.bind_file`.
+// Zero source-text rewriting or regex parsing.
+
+pub struct ModGraphError {
+    pub message: str
+    pub path: str
+}
+
+pub enum ModGraphImport {
+    Named {
+        specifier: str
+        dep_id: u32
+        imported_name: str
+        local_name: str
+    },
+    Default {
+        specifier: str
+        dep_id: u32
+        local_name: str
+    },
+    Namespace {
+        specifier: str
+        dep_id: u32
+        local_name: str
+    },
+    SideEffect {
+        specifier: str
+        dep_id: u32
+    },
+}
+
+pub enum ModGraphExport {
+    Local {
+        export_name: str
+        local_name: str
+    },
+    DefaultExpr {
+        export_name: str
+        local_name: str
+        expr_node: u32
+    },
+    Reexport {
+        specifier: str
+        dep_id: u32
+        imported_name: str
+        export_name: str
+        is_namespace: bool
+    },
+    StarReexport {
+        specifier: str
+        dep_id: u32
+    },
+}
+
+pub struct ModDepEdge {
+    pub from_mod: u32
+    pub to_mod: u32
+    pub specifier: str
+    pub is_require: bool
+    pub is_dynamic: bool
+}
+
+pub struct ModNode {
+    pub id: u32
+    pub path: str
+    pub kind: ModuleKind
+    pub source: str
+    pub is_jsx: bool = false
+    pub is_cjs_interop: bool = false
+    pub has_cjs_module_exports: bool = false
+    pub cjs_exports: Vec<str> = []
+    pub json_keys: Vec<str> = []
+    pub is_stub: bool = false
+    pub is_builtin: bool = false
+    pub imports: Vec<ModGraphImport> = []
+    pub exports: Vec<ModGraphExport> = []
+    pub deps: Vec<ModDepEdge> = []
+    pub parsed: Option<jam_ts.Parsed> = .None
+    pub bindings: Option<jam_ts.Bindings> = .None
+}
+
+pub struct ModGraph {
+    pub entry_id: u32
+    pub entry_path: str
+    pub modules: Vec<ModNode> = []
+    pub path_to_id: Map<str, u32> = Map.new()
+    pub init_order: Vec<u32> = []
+    pub circular_edges: Vec<(u32, u32)> = []
+}
+
+/// Look up a module ID in `g` by normalized path (or stub/builtin path).
+pub fn mod_graph_find_id(g: ModGraph, path: str) -> Option<u32> {
+    let norm = mg_norm_path(path)
+    g.path_to_id.lookup(norm)
+}
+
+/// Return the `ModNode` for `mod_id`, if in bounds.
+pub fn mod_graph_node(g: ModGraph, mod_id: u32) -> Option<view ModNode> from { g } {
+    let idx = mod_id.to_u64()
+    if idx < g.modules.len() {
+        .Some(g.modules[idx])
+    } else {
+        .None
+    }
+}
+
+priv fn mg_norm_path(path: str) -> str {
+    if is_stub_path(path) || is_builtin_path(path) {
+        path.clone()
+    } else {
+        std.path.normalize(path)
+    }
+}
+
+priv fn mg_err(msg: str, path: str) -> ModGraphError {
+    ModGraphError { message: msg.clone(), path: path.clone() }
+}
+
+priv fn mg_has_child_kind(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, k: jam_ts.Syntax) -> bool {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == k { return true }
+    }
+    false
+}
+
+priv fn mg_first_child_kind(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, k: jam_ts.Syntax) -> Option<jam_ts.NodeId> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == k { return .Some(c) }
+    }
+    .None
+}
+
+priv fn mg_decl_name(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<str> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, c)
+            if !nm.is_empty() { return .Some(move nm) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn mg_is_type_only_import(tree: jam_ts.SyntaxTree, decl: jam_ts.NodeId) -> bool {
+    if mg_first_child_kind(tree, decl, .ImportClause) is .Some(clause) {
+        return jam_ts.node_op(tree, clause) == .Type
+    }
+    false
+}
+
+priv fn mg_is_type_only_export(tree: jam_ts.SyntaxTree, decl: jam_ts.NodeId) -> bool {
+    jam_ts.node_op(tree, decl) == .Type
+}
+
+priv fn mg_is_unbound_ident(bindings: jam_ts.Bindings, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
+    let start = jam_ts.node_start(tree, n)
+    if jam_ts.reference_at(bindings, start) is .Some(r) {
+        return r.symbol == 0u32
+    }
+    true
+}
+
+priv fn mg_is_cjs_global_ident(bindings: jam_ts.Bindings, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
+    let start = jam_ts.node_start(tree, n)
+    if jam_ts.reference_at(bindings, start) is .Some(r) {
+        if r.symbol == 0u32 { return true }
+        let idx = r.symbol.to_u64()
+        if idx < bindings.symbols.len() {
+            return (bindings.symbols[idx].flags.to_u64() & jam_ts.COMMON_JS) != 0u64
+        }
+        return false
+    }
+    true
+}
+
+priv fn mg_push_unique_str(mut out: Vec<str>, s: str) {
+    for existing in out {
+        if existing == s { return }
+    }
+    out.push(s.clone())
+}
+
+priv fn mg_collect_pattern_names(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    n: jam_ts.NodeId,
+    mut names: Vec<str>,
+) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .Identifier {
+        let nm = jam_ts.node_spelling(text, tree, n)
+        if !nm.is_empty() { names.push(move nm) }
+        return
+    }
+    if nk == .BindingElement {
+        let count = jam_ts.node_child_count(tree, n)
+        if count == 0 { return }
+        let idx: u64 = 0
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, n, idx)) == .DotDotDotToken {
+            idx += 1
+        }
+        if jam_ts.node_op(tree, n) == .Colon && idx + 1 < count {
+            idx += 1
+        }
+        if idx < count {
+            mg_collect_pattern_names(text, tree, jam_ts.node_child(tree, n, idx), mut names)
+        }
+        return
+    }
+    if nk == .ObjectBindingPattern || nk == .ArrayBindingPattern {
+        for c in jam_ts.node_children(tree, n) {
+            mg_collect_pattern_names(text, tree, c, mut names)
+        }
+    }
+}
+
+priv fn mg_collect_var_names(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    var_stmt: jam_ts.NodeId,
+    mut names: Vec<str>,
+) {
+    for c in jam_ts.node_children(tree, var_stmt) {
+        if jam_ts.node_kind(tree, c) == .VariableDeclarationList {
+            for decl in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                    mg_collect_pattern_names(text, tree, jam_ts.node_first_child(tree, decl), mut names)
+                }
+            }
+        }
+    }
+}
+
+priv fn mg_collect_object_keys(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    obj: jam_ts.NodeId,
+    mut out: Vec<str>,
+) {
+    if jam_ts.node_kind(tree, obj) != .ObjectLiteralExpression { return }
+    for prop in jam_ts.node_children(tree, obj) {
+        let pk = jam_ts.node_kind(tree, prop)
+        if (pk == .PropertyAssignment || pk == .ShorthandPropertyAssignment || pk == .MethodDeclaration)
+            && jam_ts.node_has_children(tree, prop)
+        {
+            let key_node = jam_ts.node_first_child(tree, prop)
+            let kk = jam_ts.node_kind(tree, key_node)
+            if kk == .Identifier || kk == .StringLiteral {
+                let key = jam_ts.node_spelling(text, tree, key_node)
+                if !key.is_empty() {
+                    mg_push_unique_str(mut out, key)
+                }
+            }
+        }
+    }
+}
+
+// Walk the full AST to collect `require('spec')`, dynamic `import('spec')`,
+// `module.exports = ...`, `module.exports.foo = ...`, and `exports.foo = ...`.
+priv fn mg_scan_calls_and_cjs(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    bindings: jam_ts.Bindings,
+    n: jam_ts.NodeId,
+    mut req_specs: Vec<str>,
+    mut dyn_specs: Vec<str>,
+    mut has_module_exports: bool,
+    mut cjs_exports: Vec<str>,
+) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .CallExpression && jam_ts.node_child_count(tree, n) >= 2 {
+        let arg0 = jam_ts.node_child(tree, n, 1)
+        if jam_ts.node_kind(tree, arg0) == .StringLiteral {
+            let callee = jam_ts.node_first_child(tree, n)
+            let ck = jam_ts.node_kind(tree, callee)
+            if ck == .Identifier {
+                let cname = jam_ts.node_spelling(text, tree, callee)
+                if cname == "require" && mg_is_unbound_ident(bindings, tree, callee) {
+                    let spec = jam_ts.node_spelling(text, tree, arg0)
+                    if !spec.is_empty() { req_specs.push(move spec) }
+                }
+            } else if ck == .ImportKeyword {
+                let spec = jam_ts.node_spelling(text, tree, arg0)
+                if !spec.is_empty() { dyn_specs.push(move spec) }
+            }
+        }
+    } else if nk == .BinaryExpression && jam_ts.node_child_count(tree, n) >= 3 {
+        let op = jam_ts.node_kind(tree, jam_ts.node_child(tree, n, 1))
+        if op == .EqualsToken {
+            let lhs = jam_ts.node_child(tree, n, 0)
+            let rhs = jam_ts.node_child(tree, n, 2)
+            if jam_ts.node_kind(tree, lhs) == .PropertyAccessExpression && jam_ts.node_child_count(tree, lhs) >= 2 {
+                let obj = jam_ts.node_child(tree, lhs, 0)
+                let prop = jam_ts.node_child(tree, lhs, 1)
+                let ok = jam_ts.node_kind(tree, obj)
+                if ok == .Identifier && jam_ts.node_kind(tree, prop) == .Identifier {
+                    let oname = jam_ts.node_spelling(text, tree, obj)
+                    let pname = jam_ts.node_spelling(text, tree, prop)
+                    if oname == "module" && pname == "exports" && mg_is_cjs_global_ident(bindings, tree, obj) {
+                        has_module_exports = true
+                        mg_collect_object_keys(text, tree, rhs, mut cjs_exports)
+                    } else if oname == "exports" && !pname.is_empty() && mg_is_cjs_global_ident(bindings, tree, obj) {
+                        mg_push_unique_str(mut cjs_exports, pname)
+                    }
+                } else if ok == .PropertyAccessExpression && jam_ts.node_child_count(tree, obj) >= 2
+                    && jam_ts.node_kind(tree, prop) == .Identifier
+                {
+                    let o0 = jam_ts.node_child(tree, obj, 0)
+                    let o1 = jam_ts.node_child(tree, obj, 1)
+                    if jam_ts.node_kind(tree, o0) == .Identifier
+                        && jam_ts.node_kind(tree, o1) == .Identifier
+                        && jam_ts.node_spelling(text, tree, o0) == "module"
+                        && jam_ts.node_spelling(text, tree, o1) == "exports"
+                        && mg_is_cjs_global_ident(bindings, tree, o0)
+                    {
+                        has_module_exports = true
+                        let pname = jam_ts.node_spelling(text, tree, prop)
+                        if !pname.is_empty() {
+                            mg_push_unique_str(mut cjs_exports, pname)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for c in jam_ts.node_children(tree, n) {
+        mg_scan_calls_and_cjs(text, tree, bindings, c, mut req_specs, mut dyn_specs, mut has_module_exports, mut cjs_exports)
+    }
+}
+
+priv fn mg_collect_json_keys(raw_src: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let doc = std.json.Doc.parse(raw_src)?
+    let _ = doc
+    let cur = std.json.Cursor.new(raw_src)
+    if cur.kind()? == .Object {
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !key.is_empty() {
+                mg_push_unique_str(mut out, key)
+            }
+        }
+    }
+    move out
+}
+
+priv fn mg_has_edge(deps: [ModDepEdge], to_mod: u32, is_require: bool, is_dynamic: bool) -> bool {
+    for d in deps {
+        if d.to_mod == to_mod && d.is_require == is_require && d.is_dynamic == is_dynamic {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mg_resolve_or_fail(vfs: ModuleVfs, from_path: str, spec: str, is_require: bool) -> str fails { ModGraphError } {
+    let resolved = resolve_specifier(vfs, from_path, spec, is_require) ?? {
+        if is_node_builtin_specifier(spec) {
+            fail mg_err("unsupported Node.js built-in module '$spec'", from_path)
+        }
+        fail mg_err("cannot resolve specifier '$spec' from '$from_path'", from_path)
+    }
+    mg_norm_path(resolved)
+}
+
+priv fn mg_ensure_module(
+    vfs: ModuleVfs,
+    raw_path: str,
+    mut g: ModGraph,
+) -> u32 fails { ModGraphError } {
+    let norm = mg_norm_path(raw_path)
+    if g.path_to_id.lookup(norm) is .Some(existing) {
+        return existing
+    }
+    let id = g.modules.len().to_u32()
+    let is_stub = is_stub_path(norm)
+    let is_builtin = is_builtin_path(norm)
+    let source = if is_builtin {
+        ""
+    } else {
+        vfs_read(vfs, norm) ?? {
+            fail mg_err("module not found: '$norm'", norm)
+        }
+    }
+    let kind = if is_builtin {
+        ModuleKind.Esm
+    } else {
+        detect_module_kind(vfs, norm, source)
+    }
+    let is_jsx = !is_stub && !is_builtin && kind != .Json && jam_ts.is_jsx_path(norm)
+    let node = ModNode {
+        id,
+        path: norm.clone(),
+        kind,
+        source,
+        is_jsx,
+        is_stub,
+        is_builtin,
+    }
+    g.path_to_id.insert(move norm, id)
+    g.modules.push(move node)
+    id
+}
+
+priv fn mg_import_decl_has_value(tree: jam_ts.SyntaxTree, decl: jam_ts.NodeId) -> bool {
+    if mg_is_type_only_import(tree, decl) { return false }
+    let clause = mg_first_child_kind(tree, decl, .ImportClause) ?? {
+        // Side-effect import: `import './polyfill'`
+        return true
+    }
+    for c in jam_ts.node_children(tree, clause) {
+        let ck = jam_ts.node_kind(tree, c)
+        if ck == .Identifier || ck == .NamespaceImport { return true }
+        if ck == .NamedImports {
+            for sp in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, sp) == .ImportSpecifier && jam_ts.node_op(tree, sp) != .Type {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn mg_export_decl_has_value_from(tree: jam_ts.SyntaxTree, decl: jam_ts.NodeId) -> bool {
+    if mg_is_type_only_export(tree, decl) { return false }
+    if mg_first_child_kind(tree, decl, .NamespaceExport).is_some() { return true }
+    if mg_first_child_kind(tree, decl, .NamedExports) is .Some(ne) {
+        for sp in jam_ts.node_children(tree, ne) {
+            if jam_ts.node_kind(tree, sp) == .ExportSpecifier && jam_ts.node_op(tree, sp) != .Type {
+                return true
+            }
+        }
+        return false
+    }
+    // `export * from './dep'`
+    true
+}
+
+priv fn mg_process_module(
+    vfs: ModuleVfs,
+    mod_id: u32,
+    mut g: ModGraph,
+    mut queue: Vec<u32>,
+) fails { ModGraphError } {
+    let idx = mod_id.to_u64()
+    let path = g.modules[idx].path.clone()
+    let kind = g.modules[idx].kind
+    let src = g.modules[idx].source.clone()
+    let is_stub = g.modules[idx].is_stub
+    let is_builtin = g.modules[idx].is_builtin
+
+    if is_builtin { return }
+    if is_stub {
+        g.modules[idx].is_cjs_interop = true
+        g.modules[idx].has_cjs_module_exports = true
+        return
+    }
+    if kind == .Json {
+        let keys = try { mg_collect_json_keys(src)? } catch {
+            std.json.Bad { .. } => {
+                fail mg_err("invalid JSON module '$path'", path)
+            },
+        }
+        g.modules[idx].json_keys = move keys
+        g.modules[idx].exports.push(ModGraphExport.DefaultExpr {
+            export_name: "default",
+            local_name: "",
+            expr_node: 0u32,
+        })
+        return
+    }
+
+    let popts = jam_ts.ParseOptions {
+        javascript: kind != .Ts,
+        jsx: jam_ts.is_jsx_path(path),
+    }
+    let parsed = try { jam_ts.parse(src, popts)? } catch {
+        jam_ts.Unsupported { .. } => {
+            fail mg_err("parse error in '$path'", path)
+        },
+    }
+    let bopts = jam_ts.BindOptions { javascript: kind != .Ts }
+    let bindings = jam_ts.bind_file(src, parsed, bopts)
+
+    let imports: Vec<ModGraphImport> = []
+    let exports: Vec<ModGraphExport> = []
+    let deps: Vec<ModDepEdge> = []
+    let req_specs: Vec<str> = []
+    let dyn_specs: Vec<str> = []
+    let has_module_exports = false
+    let cjs_exports: Vec<str> = []
+
+    // Top-level ESM import/export extraction directly from `jam_ts` AST.
+    for stmt in jam_ts.node_children(parsed.tree, parsed.root) {
+        let sk = jam_ts.node_kind(parsed.tree, stmt)
+        if sk == .ImportDeclaration {
+            if !mg_import_decl_has_value(parsed.tree, stmt) { continue }
+            let spec_node = mg_first_child_kind(parsed.tree, stmt, .StringLiteral) ?? { continue }
+            let spec = jam_ts.node_spelling(src, parsed.tree, spec_node)
+            if spec.is_empty() { continue }
+            let resolved = mg_resolve_or_fail(vfs, path, spec, false)?
+            let dep_id = mg_ensure_module(vfs, resolved, mut g)?
+            if !mg_has_edge(deps, dep_id, false, false) {
+                deps.push(ModDepEdge { from_mod: mod_id, to_mod: dep_id, specifier: spec.clone(), is_require: false, is_dynamic: false })
+                queue.push(dep_id)
+            }
+            if mg_first_child_kind(parsed.tree, stmt, .ImportClause) is .Some(clause) {
+                for c in jam_ts.node_children(parsed.tree, clause) {
+                    let ck = jam_ts.node_kind(parsed.tree, c)
+                    if ck == .Identifier {
+                        let local = jam_ts.node_spelling(src, parsed.tree, c)
+                        if !local.is_empty() {
+                            imports.push(ModGraphImport.Default { specifier: spec.clone(), dep_id, local_name: move local })
+                        }
+                    } else if ck == .NamespaceImport {
+                        if mg_first_child_kind(parsed.tree, c, .Identifier) is .Some(idn) {
+                            let local = jam_ts.node_spelling(src, parsed.tree, idn)
+                            if !local.is_empty() {
+                                imports.push(ModGraphImport.Namespace { specifier: spec.clone(), dep_id, local_name: move local })
+                            }
+                        }
+                    } else if ck == .NamedImports {
+                        for sp in jam_ts.node_children(parsed.tree, c) {
+                            if jam_ts.node_kind(parsed.tree, sp) == .ImportSpecifier && jam_ts.node_op(parsed.tree, sp) != .Type {
+                                let sc = jam_ts.node_child_count(parsed.tree, sp)
+                                if sc == 1 {
+                                    let nm = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, 0))
+                                    if !nm.is_empty() {
+                                        imports.push(ModGraphImport.Named { specifier: spec.clone(), dep_id, imported_name: nm.clone(), local_name: move nm })
+                                    }
+                                } else if sc >= 2 {
+                                    let orig = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, 0))
+                                    let local = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, sc - 1))
+                                    if !orig.is_empty() && !local.is_empty() {
+                                        imports.push(ModGraphImport.Named { specifier: spec.clone(), dep_id, imported_name: move orig, local_name: move local })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                imports.push(ModGraphImport.SideEffect { specifier: spec.clone(), dep_id })
+            }
+        } else if sk == .ExportDeclaration {
+            if mg_is_type_only_export(parsed.tree, stmt) { continue }
+            let spec_opt = mg_first_child_kind(parsed.tree, stmt, .StringLiteral)
+            let ns_opt = mg_first_child_kind(parsed.tree, stmt, .NamespaceExport)
+            let named_opt = mg_first_child_kind(parsed.tree, stmt, .NamedExports)
+            if spec_opt is .Some(spec_node) {
+                if !mg_export_decl_has_value_from(parsed.tree, stmt) { continue }
+                let spec = jam_ts.node_spelling(src, parsed.tree, spec_node)
+                if spec.is_empty() { continue }
+                let resolved = mg_resolve_or_fail(vfs, path, spec, false)?
+                let dep_id = mg_ensure_module(vfs, resolved, mut g)?
+                if !mg_has_edge(deps, dep_id, false, false) {
+                    deps.push(ModDepEdge { from_mod: mod_id, to_mod: dep_id, specifier: spec.clone(), is_require: false, is_dynamic: false })
+                    queue.push(dep_id)
+                }
+                if ns_opt is .Some(ns) {
+                    if jam_ts.node_has_children(parsed.tree, ns) {
+                        let exp_nm = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_first_child(parsed.tree, ns))
+                        if !exp_nm.is_empty() {
+                            exports.push(ModGraphExport.Reexport {
+                                specifier: spec.clone(),
+                                dep_id,
+                                imported_name: "*",
+                                export_name: move exp_nm,
+                                is_namespace: true,
+                            })
+                        }
+                    }
+                } else if named_opt is .Some(ne) {
+                    for sp in jam_ts.node_children(parsed.tree, ne) {
+                        if jam_ts.node_kind(parsed.tree, sp) == .ExportSpecifier && jam_ts.node_op(parsed.tree, sp) != .Type {
+                            let sc = jam_ts.node_child_count(parsed.tree, sp)
+                            if sc == 1 {
+                                let nm = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, 0))
+                                if !nm.is_empty() {
+                                    exports.push(ModGraphExport.Reexport {
+                                        specifier: spec.clone(),
+                                        dep_id,
+                                        imported_name: nm.clone(),
+                                        export_name: move nm,
+                                        is_namespace: false,
+                                    })
+                                }
+                            } else if sc >= 2 {
+                                let orig = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, 0))
+                                let exp_nm = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, sc - 1))
+                                if !orig.is_empty() && !exp_nm.is_empty() {
+                                    exports.push(ModGraphExport.Reexport {
+                                        specifier: spec.clone(),
+                                        dep_id,
+                                        imported_name: move orig,
+                                        export_name: move exp_nm,
+                                        is_namespace: false,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    exports.push(ModGraphExport.StarReexport { specifier: spec.clone(), dep_id })
+                }
+            } else if named_opt is .Some(ne) {
+                for sp in jam_ts.node_children(parsed.tree, ne) {
+                    if jam_ts.node_kind(parsed.tree, sp) == .ExportSpecifier && jam_ts.node_op(parsed.tree, sp) != .Type {
+                        let sc = jam_ts.node_child_count(parsed.tree, sp)
+                        if sc == 1 {
+                            let nm = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, 0))
+                            if !nm.is_empty() {
+                                exports.push(ModGraphExport.Local { export_name: nm.clone(), local_name: nm.clone() })
+                            }
+                        } else if sc >= 2 {
+                            let local = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, 0))
+                            let exp_nm = jam_ts.node_spelling(src, parsed.tree, jam_ts.node_child(parsed.tree, sp, sc - 1))
+                            if !local.is_empty() && !exp_nm.is_empty() {
+                                exports.push(ModGraphExport.Local { export_name: move exp_nm, local_name: move local })
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sk == .ExportAssignment {
+            let op = jam_ts.node_op(parsed.tree, stmt)
+            if op == .ExportEquals {
+                has_module_exports = true
+            }
+            if jam_ts.node_has_children(parsed.tree, stmt) {
+                let expr = jam_ts.node_last_child(parsed.tree, stmt)
+                let ek = jam_ts.node_kind(parsed.tree, expr)
+                let local_nm = if ek == .Identifier {
+                    jam_ts.node_spelling(src, parsed.tree, expr)
+                } else if ek == .FunctionDeclaration || ek == .ClassDeclaration {
+                    mg_decl_name(src, parsed.tree, expr) ?? ""
+                } else {
+                    ""
+                }
+                exports.push(ModGraphExport.DefaultExpr {
+                    export_name: "default",
+                    local_name: move local_nm,
+                    expr_node: expr.raw,
+                })
+            }
+        } else if sk == .FunctionDeclaration || sk == .ClassDeclaration {
+            if mg_has_child_kind(parsed.tree, stmt, .ExportKeyword) && !mg_has_child_kind(parsed.tree, stmt, .DeclareKeyword) {
+                let is_def = mg_has_child_kind(parsed.tree, stmt, .DefaultKeyword)
+                if mg_decl_name(src, parsed.tree, stmt) is .Some(dnm) {
+                    if is_def {
+                        exports.push(ModGraphExport.DefaultExpr {
+                            export_name: "default",
+                            local_name: move dnm,
+                            expr_node: stmt.raw,
+                        })
+                    } else {
+                        exports.push(ModGraphExport.Local { export_name: dnm.clone(), local_name: move dnm })
+                    }
+                } else if is_def {
+                    exports.push(ModGraphExport.DefaultExpr {
+                        export_name: "default",
+                        local_name: "",
+                        expr_node: stmt.raw,
+                    })
+                }
+            }
+        } else if sk == .VariableStatement {
+            if mg_has_child_kind(parsed.tree, stmt, .ExportKeyword) && !mg_has_child_kind(parsed.tree, stmt, .DeclareKeyword) {
+                let names: Vec<str> = []
+                mg_collect_var_names(src, parsed.tree, stmt, mut names)
+                for nm in names {
+                    exports.push(ModGraphExport.Local { export_name: nm.clone(), local_name: nm.clone() })
+                }
+            }
+        } else if sk == .EnumDeclaration || sk == .ModuleDeclaration {
+            if mg_has_child_kind(parsed.tree, stmt, .ExportKeyword) && !mg_has_child_kind(parsed.tree, stmt, .DeclareKeyword) {
+                if mg_decl_name(src, parsed.tree, stmt) is .Some(dnm) {
+                    exports.push(ModGraphExport.Local { export_name: dnm.clone(), local_name: move dnm })
+                }
+            }
+        }
+    }
+
+    // Scan AST for CJS `require(...)`, dynamic `import(...)`, and `module.exports`/`exports.*`.
+    mg_scan_calls_and_cjs(src, parsed.tree, bindings, parsed.root, mut req_specs, mut dyn_specs, mut has_module_exports, mut cjs_exports)
+
+    for spec in req_specs {
+        let resolved = mg_resolve_or_fail(vfs, path, spec, true)?
+        let dep_id = mg_ensure_module(vfs, resolved, mut g)?
+        if !mg_has_edge(deps, dep_id, true, false) {
+            deps.push(ModDepEdge { from_mod: mod_id, to_mod: dep_id, specifier: spec.clone(), is_require: true, is_dynamic: false })
+            queue.push(dep_id)
+        }
+    }
+    for spec in dyn_specs {
+        let resolved = mg_resolve_or_fail(vfs, path, spec, false)?
+        let dep_id = mg_ensure_module(vfs, resolved, mut g)?
+        if !mg_has_edge(deps, dep_id, false, true) {
+            deps.push(ModDepEdge { from_mod: mod_id, to_mod: dep_id, specifier: spec.clone(), is_require: false, is_dynamic: true })
+            queue.push(dep_id)
+        }
+    }
+
+    let is_cjs_interop = kind == .Cjs || has_module_exports || !cjs_exports.is_empty() || !req_specs.is_empty()
+    // Re-index in case `mg_ensure_module` appended new modules to `g.modules`.
+    g.modules[idx].is_cjs_interop = is_cjs_interop
+    g.modules[idx].has_cjs_module_exports = has_module_exports
+    g.modules[idx].cjs_exports = move cjs_exports
+    g.modules[idx].imports = move imports
+    g.modules[idx].exports = move exports
+    g.modules[idx].deps = move deps
+    g.modules[idx].parsed = .Some(move parsed)
+    g.modules[idx].bindings = .Some(move bindings)
+}
+
+// Post-order DFS for deterministic `init_order` (entry last, cycles recorded without infinite recursion).
+priv fn mg_topo_visit(
+    g: ModGraph,
+    mod_id: u32,
+    include_dynamic: bool,
+    mut visiting: Set<u32>,
+    mut visited: Set<u32>,
+    mut order: Vec<u32>,
+    mut cycles: Vec<(u32, u32)>,
+) {
+    if visited.contains(mod_id) { return }
+    visiting.insert(mod_id)
+    let deps = g.modules[mod_id.to_u64()].deps
+    for d in deps {
+        if d.is_dynamic && !include_dynamic { continue }
+        let target = d.to_mod
+        if visiting.contains(target) {
+            cycles.push((mod_id, target))
+        } else if !visited.contains(target) {
+            mg_topo_visit(g, target, include_dynamic, mut visiting, mut visited, mut order, mut cycles)
+        }
+    }
+    visiting.remove(mod_id)
+    visited.insert(mod_id)
+    order.push(mod_id)
+}
+
+priv fn mg_compute_init_order(mut g: ModGraph) {
+    let visiting: Set<u32> = Set.new()
+    let visited: Set<u32> = Set.new()
+    let static_order: Vec<u32> = []
+    let cycles: Vec<(u32, u32)> = []
+
+    mg_topo_visit(g, g.entry_id, false, mut visiting, mut visited, mut static_order, mut cycles)
+
+    // Any dynamic-only reachable modules are ordered before the entry module so entry remains last.
+    let dyn_order: Vec<u32> = []
+    for i in 0..g.modules.len() {
+        let mid = i.to_u32()
+        if !visited.contains(mid) {
+            mg_topo_visit(g, mid, true, mut visiting, mut visited, mut dyn_order, mut cycles)
+        }
+    }
+
+    let order: Vec<u32> = Vec.with_capacity(g.modules.len())
+    for mid in dyn_order { order.push(mid) }
+    for mid in static_order { order.push(mid) }
+    g.init_order = move order
+    g.circular_edges = move cycles
+}
+
+/// Build a true multi-module AST graph rooted at `entry_path` using `ModuleVfs` resolution
+/// and `jam_ts.parse` AST nodes.
+pub fn build_mod_graph(vfs: ModuleVfs, entry_path: str) -> ModGraph fails { ModGraphError } {
+    let norm_entry = mg_norm_path(entry_path)
+    if !vfs_exists(vfs, norm_entry) {
+        fail mg_err("entry module not found: '$norm_entry'", norm_entry)
+    }
+    let g = ModGraph {
+        entry_id: 0u32,
+        entry_path: norm_entry.clone(),
+    }
+    let entry_id = mg_ensure_module(vfs, norm_entry, mut g)?
+    g.entry_id = entry_id
+
+    let queue: Vec<u32> = [entry_id]
+    let queued: Set<u32> = Set.new()
+    queued.insert(entry_id)
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let cur = queue[q_idx]
+        q_idx += 1
+        let discovered: Vec<u32> = []
+        mg_process_module(vfs, cur, mut g, mut discovered)?
+        for dep_id in discovered {
+            if !queued.contains(dep_id) {
+                queued.insert(dep_id)
+                queue.push(dep_id)
+            }
+        }
+    }
+
+    mg_compute_init_order(mut g)
+    move g
+}
