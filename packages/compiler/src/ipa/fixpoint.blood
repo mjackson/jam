@@ -88,55 +88,143 @@ priv fn ipa_sum_loop_blocks(f: SsaFunc) -> Vec<bool> {
     in_loop
 }
 
+/// Return `true` when `f` is a lazy CommonJS module initializer (excluded from
+/// ESM `ConstInit` analysis because `require()` can run it out of order).
+priv fn ipa_sum_is_cjs_init_fn(f: SsaFunc) -> bool {
+    if f.name.starts_with("__jam_mod_cjs_") {
+        return true
+    }
+    f.blocks.len() >= 2u64 && f.blocks[1].label == "cjs.done"
+}
+
+/// Collect the root module initializer followed by all ESM/JSON module initializer
+/// functions invoked from its non-looping entry block in topological execution order.
+/// Lazy CJS module initializers are excluded so their cells stay `Mutable`.
+priv fn ipa_sum_collect_esm_init_fns(
+    m: SsaModule,
+    fn_to_idx: Map<u64, u64>,
+) -> (Vec<u64>, Set<u64>) {
+    let order: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    if m.module_init_fn_id is .Some(root_id) {
+        if fn_to_idx.lookup(root_id) is .Some(ri) {
+            order.push(root_id)
+            seen.insert(root_id)
+            let root_fn = m.functions[ri]
+            let root_loops = ipa_sum_loop_blocks(root_fn)
+            if !root_fn.blocks.is_empty() && !root_loops[0] {
+                for inst in root_fn.blocks[0].insts {
+                    if inst is .CallDirect { fn_id, args, .. } && args.is_empty() {
+                        if !seen.contains(fn_id) {
+                            if fn_to_idx.lookup(fn_id) is .Some(ti) {
+                                let tf = m.functions[ti]
+                                if !ipa_sum_is_cjs_init_fn(tf) && tf.name.starts_with("__jam_mod_") {
+                                    order.push(fn_id)
+                                    seen.insert(fn_id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (move order, move seen)
+}
+
+/// Record `ModuleGet` / `ModuleSet` cell accesses for a single function.
+priv fn ipa_sum_scan_mod_cells_in_fn(
+    f: SsaFunc,
+    is_init: bool,
+    mut seen_write_in_entry: Set<u32>,
+    mut cell_ids: Vec<u32>,
+    mut write_count: Map<u32, u32>,
+    mut non_init_write: Map<u32, bool>,
+    mut non_entry_write: Map<u32, bool>,
+    mut read_before_write: Map<u32, bool>,
+) {
+    let in_loop = if is_init { ipa_sum_loop_blocks(f) } else { [] }
+    for bi in 0..f.blocks.len() {
+        let bb = f.blocks[bi]
+        let bb_loops = is_init && bi < in_loop.len() && in_loop[bi]
+        let is_entry_bb = is_init && bi == 0u64 && !bb_loops
+        for inst in bb.insts {
+            match inst {
+                .ModuleGet { binding_id, .. } => {
+                    if binding_id <= 0xFFFFFFFFu64 {
+                        let cid = binding_id.to_u32()
+                        ipa_sum_insert_u32(mut cell_ids, cid)
+                        if is_init && !seen_write_in_entry.contains(cid) {
+                            read_before_write.insert(cid, true)
+                        }
+                    }
+                },
+                .ModuleSet { binding_id, .. } => {
+                    if binding_id <= 0xFFFFFFFFu64 {
+                        let cid = binding_id.to_u32()
+                        ipa_sum_insert_u32(mut cell_ids, cid)
+                        let prev = write_count.lookup(cid) ?? 0u32
+                        write_count.insert(cid, prev + 1u32)
+                        if !is_init {
+                            non_init_write.insert(cid, true)
+                        } else if !is_entry_bb {
+                            non_entry_write.insert(cid, true)
+                        } else {
+                            seen_write_in_entry.insert(cid)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
 /// Classify every observed ESM module cell as `ConstInit` or `Mutable`.
-priv fn ipa_sum_compute_mod_cell_mutability(m: SsaModule) -> (Map<u32, ModCellMutability>, Vec<u32>) {
+priv fn ipa_sum_compute_mod_cell_mutability(
+    m: SsaModule,
+    fn_to_idx: Map<u64, u64>,
+    esm_init_order: Vec<u64>,
+    esm_init_set: Set<u64>,
+) -> (Map<u32, ModCellMutability>, Vec<u32>) {
     let cell_ids: Vec<u32> = []
     let write_count: Map<u32, u32> = Map.new()
     let non_init_write: Map<u32, bool> = Map.new()
     let non_entry_write: Map<u32, bool> = Map.new()
     let read_before_write: Map<u32, bool> = Map.new()
+    let seen_write_in_entry: Set<u32> = Set.new()
 
+    // Walk all ESM module initializers in topological execution order, carrying
+    // `seen_write_in_entry` across them so cross-module reads after init stay `ConstInit`
+    // while reads before init (e.g. cycles) are conservatively marked `Mutable`.
+    for init_id in esm_init_order {
+        if fn_to_idx.lookup(init_id) is .Some(fi) {
+            ipa_sum_scan_mod_cells_in_fn(
+                m.functions[fi],
+                true,
+                mut seen_write_in_entry,
+                mut cell_ids,
+                mut write_count,
+                mut non_init_write,
+                mut non_entry_write,
+                mut read_before_write,
+            )
+        }
+    }
+
+    // Walk all non-ESM-init functions (including excluded lazy CJS initializers).
     for f in m.functions {
-        let is_init = match m.module_init_fn_id {
-            .Some(init_id) => f.id == init_id,
-            .None => false,
-        }
-        let in_loop = if is_init { ipa_sum_loop_blocks(f) } else { [] }
-        let seen_write_in_entry: Set<u32> = Set.new()
-        for bi in 0..f.blocks.len() {
-            let bb = f.blocks[bi]
-            let bb_loops = is_init && bi < in_loop.len() && in_loop[bi]
-            let is_entry_bb = is_init && bi == 0u64 && !bb_loops
-            for inst in bb.insts {
-                match inst {
-                    .ModuleGet { binding_id, .. } => {
-                        if binding_id <= 0xFFFFFFFFu64 {
-                            let cid = binding_id.to_u32()
-                            ipa_sum_insert_u32(mut cell_ids, cid)
-                            if is_init && !seen_write_in_entry.contains(cid) {
-                                read_before_write.insert(cid, true)
-                            }
-                        }
-                    },
-                    .ModuleSet { binding_id, .. } => {
-                        if binding_id <= 0xFFFFFFFFu64 {
-                            let cid = binding_id.to_u32()
-                            ipa_sum_insert_u32(mut cell_ids, cid)
-                            let prev = write_count.lookup(cid) ?? 0u32
-                            write_count.insert(cid, prev + 1u32)
-                            if !is_init {
-                                non_init_write.insert(cid, true)
-                            } else if !is_entry_bb {
-                                non_entry_write.insert(cid, true)
-                            } else {
-                                seen_write_in_entry.insert(cid)
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
+        if esm_init_set.contains(f.id) { continue }
+        ipa_sum_scan_mod_cells_in_fn(
+            f,
+            false,
+            mut seen_write_in_entry,
+            mut cell_ids,
+            mut write_count,
+            mut non_init_write,
+            mut non_entry_write,
+            mut read_before_write,
+        )
     }
 
     let mut_map: Map<u32, ModCellMutability> = Map.new()
@@ -1089,7 +1177,8 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
         fn_to_idx.insert(m.functions[i].id, i)
     }
 
-    let (mod_cell_mut, cell_ids) = ipa_sum_compute_mod_cell_mutability(m)
+    let (esm_init_order, esm_init_set) = ipa_sum_collect_esm_init_fns(m, fn_to_idx)
+    let (mod_cell_mut, cell_ids) = ipa_sum_compute_mod_cell_mutability(m, fn_to_idx, esm_init_order, esm_init_set)
     let (adj, self_rec, addr_taken) = ipa_sum_extract_call_graph(m, fn_to_idx)
     let (sccs, fn_to_scc) = ipa_sum_tarjan_sccs(m, adj)
 
@@ -1114,10 +1203,7 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
             .Some(eid) => f.id == eid,
             .None => false,
         }
-        let is_init = match m.module_init_fn_id {
-            .Some(mid) => f.id == mid,
-            .None => false,
-        }
+        let is_init = esm_init_set.contains(f.id)
         let escapes = addr_taken.lookup(f.id) ?? false
         let called_directly = has_direct_caller.lookup(f.id) ?? false
         let can_refine_params = !f.is_exported && !f.is_async && !f.is_generator && !is_entry && !is_init && !escapes && called_directly
