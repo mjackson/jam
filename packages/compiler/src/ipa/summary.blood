@@ -1,0 +1,809 @@
+namespace jam_compiler
+
+// Interprocedural Analysis (Stage 2) — Function summary types, lattice joins,
+// per-function extraction, and read-only query helpers.
+//
+// Effect flags reuse `EFFECT_*` constants from `sema/intrinsics.blood` and
+// extend the bitmask with interrupt and module-cell mutation flags.
+
+pub const EFFECT_HAS_INTERRUPT: u32 = 128u32
+pub const EFFECT_MUTATES_MOD_CELL: u32 = 256u32
+
+pub const IPA_SUM_CLOSURE_CAP: u64 = 8u64
+pub const IPA_SUM_MAX_ITERS: u32 = 64u32
+
+pub const IPA_SUM_UNKNOWN_CALL_EFFECTS: u32 =
+    EFFECT_MAY_THROW
+    | EFFECT_READS_HEAP
+    | EFFECT_WRITES_HEAP
+    | EFFECT_ALLOCATES
+    | EFFECT_NON_DET
+    | EFFECT_IO
+    | EFFECT_HAS_INTERRUPT
+    | EFFECT_MUTATES_MOD_CELL
+
+/// Lattice of possible target function IDs for a closure value (`IsClosureOf`).
+/// `Empty` is bottom, `Known` holds up to 8 sorted distinct `fn_id`s, `Unknown` is top.
+pub enum ClosureTargetSet {
+    Empty,
+    Known { fn_ids: Vec<u64> },
+    Unknown,
+}
+
+/// Mutability classification for an ESM module binding cell.
+/// `ConstInit` means written at most once outside loops inside module init
+/// (or never written across functions); otherwise `Mutable`.
+@derive(Copy, Eq)
+pub enum ModCellMutability {
+    ConstInit,
+    Mutable,
+}
+
+/// Interprocedural summary for a single SSA function.
+pub struct FnSummary {
+    pub fn_id: u64
+    pub param_types: Vec<SemaTypeInfo>
+    pub ret_type: SemaTypeInfo
+    pub effects: u32
+    pub may_throw: bool
+    pub has_interrupt: bool
+    pub reads_mod_cells: Vec<u32>
+    pub writes_mod_cells: Vec<u32>
+    pub returned_closures: ClosureTargetSet
+    pub direct_callees: Vec<u64>
+    pub has_indirect_call: bool
+    pub is_recursive: bool
+    pub scc_id: u32
+}
+
+/// Whole-module summary database produced by `ipa_build_summaries`.
+pub struct SummaryDb {
+    pub summaries: Map<u64, FnSummary> = Map.new()
+    pub sccs: Vec<Vec<u64>> = []
+    pub fn_to_scc: Map<u64, u32> = Map.new()
+    pub call_site_targets: Map<u64, ClosureTargetSet> = Map.new()
+    pub mod_cell_mutability: Map<u32, ModCellMutability> = Map.new()
+}
+
+/// Deterministic site key packing `(fn_id, bb_id, inst_idx)` into 64 bits
+/// (24 bits fn_id, 20 bits bb_id, 20 bits inst_idx).
+pub fn ipa_site_key(fn_id: u64, bb_id: u64, inst_idx: u64) -> u64 {
+    ((fn_id & 0xFFFFFFu64) << 40u64)
+        | ((bb_id & 0xFFFFFu64) << 20u64)
+        | (inst_idx & 0xFFFFFu64)
+}
+
+/// Dynamic fallback `SemaTypeInfo`.
+pub fn ipa_sum_dyn_type_info() -> SemaTypeInfo {
+    SemaTypeInfo { ty: .Dynamic, prov: .Dynamic }
+}
+
+/// Bottom `SemaTypeInfo` representing an unobserved path during fixpoint solving.
+pub fn ipa_sum_never_type_info() -> SemaTypeInfo {
+    SemaTypeInfo { ty: .Never, prov: .Proven }
+}
+
+/// Normalize a `SsaTypedVal` into `SemaTypeInfo` without fabricating provenance.
+/// Only `.Proven` with a non-`.Dynamic` type stays `.Proven`; everything else
+/// degrades to `(.Dynamic, .Dynamic)`.
+pub fn ipa_sum_type_info_from_tv(tv: SsaTypedVal) -> SemaTypeInfo {
+    if tv.prov == .Proven && tv.ty != .Dynamic {
+        return SemaTypeInfo { ty: tv.ty, prov: .Proven }
+    }
+    ipa_sum_dyn_type_info()
+}
+
+/// Exact structural equality for `SemaTypeInfo`.
+pub fn ipa_sum_type_info_eq(a: SemaTypeInfo, b: SemaTypeInfo) -> bool {
+    a.ty == b.ty && a.prov == b.prov
+}
+
+/// Sound lattice join for `SemaTypeInfo`.
+/// - `(.Never, .Proven)` acts as bottom identity.
+/// - Joining two identical `.Proven` (non-`.Dynamic`) types preserves `.Proven`.
+/// - Joining `.Proven` with `.Hinted` or `.Dynamic`, or two conflicting `.Proven`
+///   types, ALWAYS degrades to `(.Dynamic, .Dynamic)` — never fabricates `.Proven`.
+pub fn ipa_join_type_info(a: SemaTypeInfo, b: SemaTypeInfo) -> SemaTypeInfo {
+    if a.ty == .Never && a.prov == .Proven {
+        if b.prov == .Proven && b.ty != .Dynamic {
+            return b
+        }
+        return ipa_sum_dyn_type_info()
+    }
+    if b.ty == .Never && b.prov == .Proven {
+        if a.prov == .Proven && a.ty != .Dynamic {
+            return a
+        }
+        return ipa_sum_dyn_type_info()
+    }
+    if a.prov == .Proven && b.prov == .Proven && a.ty == b.ty && a.ty != .Dynamic {
+        return a
+    }
+    ipa_sum_dyn_type_info()
+}
+
+/// Clone a `ClosureTargetSet`.
+pub fn ipa_sum_closure_clone(s: ClosureTargetSet) -> ClosureTargetSet {
+    match s {
+        .Empty => .Empty,
+        .Known { fn_ids } => .Known { fn_ids: fn_ids.clone() },
+        .Unknown => .Unknown,
+    }
+}
+
+/// Singleton closure target set `{ fn_id }`.
+pub fn ipa_sum_closure_singleton(fn_id: u64) -> ClosureTargetSet {
+    .Known { fn_ids: [fn_id] }
+}
+
+/// Number of known distinct targets in `s` (`0` for `Empty`/`Unknown`).
+pub fn ipa_sum_closure_len(s: ClosureTargetSet) -> u64 {
+    match s {
+        .Known { fn_ids } => fn_ids.len(),
+        .Empty | .Unknown => 0u64,
+    }
+}
+
+/// Return `true` if `fn_id` is in `s` (for `Unknown`, returns `false`; callers
+/// must check the variant explicitly for conservatism).
+pub fn ipa_sum_closure_contains(s: ClosureTargetSet, fn_id: u64) -> bool {
+    match s {
+        .Known { fn_ids } => {
+            for id in fn_ids {
+                if id == fn_id { return true }
+            }
+            false
+        },
+        .Empty | .Unknown => false,
+    }
+}
+
+/// Exact structural equality for canonical (sorted, deduplicated) `ClosureTargetSet`s.
+pub fn ipa_sum_closure_eq(a: ClosureTargetSet, b: ClosureTargetSet) -> bool {
+    match (a, b) {
+        (.Empty, .Empty) => true,
+        (.Unknown, .Unknown) => true,
+        (.Known { fn_ids: xs }, .Known { fn_ids: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Insert `fn_id` into `s`, maintaining sorted distinct order.
+/// Widens to `.Unknown` once distinct targets exceed `IPA_SUM_CLOSURE_CAP` (8).
+pub fn ipa_sum_closure_insert(s: ClosureTargetSet, fn_id: u64) -> ClosureTargetSet {
+    match s {
+        .Empty => .Known { fn_ids: [fn_id] },
+        .Unknown => .Unknown,
+        .Known { fn_ids } => {
+            let out = fn_ids.clone()
+            for id in out {
+                if id == fn_id {
+                    return .Known { fn_ids: move out }
+                }
+            }
+            if out.len() >= IPA_SUM_CLOSURE_CAP {
+                return .Unknown
+            }
+            out.push(fn_id)
+            let i = out.len() - 1u64
+            while i > 0u64 && out[i] < out[i - 1u64] {
+                let tmp = out[i - 1u64]
+                out[i - 1u64] = out[i]
+                out[i] = tmp
+                i -= 1u64
+            }
+            .Known { fn_ids: move out }
+        },
+    }
+}
+
+/// Lattice join for `ClosureTargetSet`.
+/// `Empty` is bottom, `Unknown` is top, and unions exceeding 8 distinct targets widen to `Unknown`.
+pub fn ipa_sum_closure_join(a: ClosureTargetSet, b: ClosureTargetSet) -> ClosureTargetSet {
+    match (a, b) {
+        (.Unknown, _) | (_, .Unknown) => .Unknown,
+        (.Empty, x) | (x, .Empty) => ipa_sum_closure_clone(x),
+        (.Known { fn_ids: xs }, .Known { fn_ids: ys }) => {
+            let acc: ClosureTargetSet = .Known { fn_ids: xs.clone() }
+            for y in ys {
+                acc = ipa_sum_closure_insert(acc, y)
+                if acc is .Unknown {
+                    return .Unknown
+                }
+            }
+            acc
+        },
+    }
+}
+
+/// Insert `val` into a sorted unique `Vec<u32>`, returning `true` if inserted.
+pub fn ipa_sum_insert_u32(mut vec: Vec<u32>, val: u32) -> bool {
+    for x in vec {
+        if x == val { return false }
+    }
+    vec.push(val)
+    let i = vec.len() - 1u64
+    while i > 0u64 && vec[i] < vec[i - 1u64] {
+        let tmp = vec[i - 1u64]
+        vec[i - 1u64] = vec[i]
+        vec[i] = tmp
+        i -= 1u64
+    }
+    true
+}
+
+/// Insert `val` into a sorted unique `Vec<u64>`, returning `true` if inserted.
+pub fn ipa_sum_insert_u64(mut vec: Vec<u64>, val: u64) -> bool {
+    for x in vec {
+        if x == val { return false }
+    }
+    vec.push(val)
+    let i = vec.len() - 1u64
+    while i > 0u64 && vec[i] < vec[i - 1u64] {
+        let tmp = vec[i - 1u64]
+        vec[i - 1u64] = vec[i]
+        vec[i] = tmp
+        i -= 1u64
+    }
+    true
+}
+
+/// Compare two sorted unique `Vec<u32>`.
+pub fn ipa_sum_vec_u32_eq(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Compare two sorted unique `Vec<u64>`.
+pub fn ipa_sum_vec_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Return `true` if `ty` is a numeric scalar (`I32` or `F64`).
+pub fn ipa_sum_is_numeric_ty(ty: SsaType) -> bool {
+    ty == .I32 || ty == .F64
+}
+
+/// Return `true` if `ty` is a primitive value that never invokes `valueOf`/`toString`.
+pub fn ipa_sum_is_prim_ty(ty: SsaType) -> bool {
+    ty is .Null | .Undefined | .Bool | .I32 | .F64 | .Str
+}
+
+/// Effect flags and return type for runtime helper intrinsics (`>= 0x10000u32`).
+pub fn ipa_sum_rt_intrinsic_info(intrinsic_id: u32) -> (u32, SemaTypeInfo, bool) {
+    match intrinsic_id {
+        0x10000u32 => (EFFECT_READS_HEAP | EFFECT_MAY_THROW, ipa_sum_dyn_type_info(), false), // GLOBAL_GET
+        0x10001u32 => (EFFECT_WRITES_HEAP | EFFECT_MAY_THROW, ipa_sum_dyn_type_info(), false), // GLOBAL_SET
+        0x10002u32 | 0x10003u32 | 0x10015u32 | 0x10018u32 => {
+            (EFFECT_ALLOCATES, ipa_sum_dyn_type_info(), false)
+        },
+        0x1000Cu32 => (EFFECT_READS_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW, ipa_sum_dyn_type_info(), false), // FOR_IN_KEYS
+        0x1000Du32 | 0x1000Eu32 | 0x1000Fu32 | 0x10014u32 | 0x1001Eu32 => {
+            (EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW, ipa_sum_dyn_type_info(), false)
+        },
+        0x10010u32 => (EFFECT_MAY_THROW, ipa_sum_never_type_info(), false), // THROW
+        0x10019u32 => {
+            (EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW | EFFECT_MAY_SUSPEND, ipa_sum_dyn_type_info(), false)
+        },
+        0x1001Fu32 | 0x10020u32 | 0x10021u32 => {
+            (IPA_SUM_UNKNOWN_CALL_EFFECTS, ipa_sum_dyn_type_info(), true)
+        },
+        _ => (IPA_SUM_UNKNOWN_CALL_EFFECTS, ipa_sum_dyn_type_info(), false),
+    }
+}
+
+/// Effect flags and return type for any `IntrinsicCall`.
+pub fn ipa_sum_intrinsic_info(cat: IntrinsicCatalog, intrinsic_id: u32) -> (u32, SemaTypeInfo, bool) {
+    if intrinsic_id >= 0x10000u32 {
+        return ipa_sum_rt_intrinsic_info(intrinsic_id)
+    }
+    if intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+        let rt = ipa_sum_type_info_from_tv(SsaTypedVal { ty: desc.ret_ty, prov: desc.ret_prov, rc: .Owned })
+        return (desc.effects, rt, false)
+    }
+    (IPA_SUM_UNKNOWN_CALL_EFFECTS, ipa_sum_dyn_type_info(), false)
+}
+
+/// Helper computing `BinOp` result `SemaTypeInfo` and local effect bits.
+pub fn ipa_sum_binop_info(op: SsaBinOp, lhs: SemaTypeInfo, rhs: SemaTypeInfo, tv: SsaTypedVal) -> (SemaTypeInfo, u32) {
+    let lhs_bot = lhs.ty == .Never && lhs.prov == .Proven
+    let rhs_bot = rhs.ty == .Never && rhs.prov == .Proven
+    if lhs_bot || rhs_bot {
+        return (ipa_sum_never_type_info(), EFFECT_NONE)
+    }
+    let prim_pair = lhs.prov == .Proven && rhs.prov == .Proven && ipa_sum_is_prim_ty(lhs.ty) && ipa_sum_is_prim_ty(rhs.ty)
+    let num_pair = lhs.prov == .Proven && rhs.prov == .Proven && ipa_sum_is_numeric_ty(lhs.ty) && ipa_sum_is_numeric_ty(rhs.ty)
+    match op {
+        .StrictEq | .StrictNe => {
+            (SemaTypeInfo { ty: .Bool, prov: .Proven }, EFFECT_NONE)
+        },
+        .Lt | .Le | .Gt | .Ge | .Eq | .Ne => {
+            let eff = if prim_pair { EFFECT_NONE } else { EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW }
+            (SemaTypeInfo { ty: .Bool, prov: .Proven }, eff)
+        },
+        .In | .InstanceOf => {
+            (SemaTypeInfo { ty: .Bool, prov: .Proven }, EFFECT_READS_HEAP | EFFECT_MAY_THROW)
+        },
+        .Add => {
+            if lhs.prov == .Proven && rhs.prov == .Proven && lhs.ty == .Str && rhs.ty == .Str {
+                return (SemaTypeInfo { ty: .Str, prov: .Proven }, EFFECT_ALLOCATES)
+            }
+            if num_pair {
+                return (ipa_sum_type_info_from_tv(tv), EFFECT_NONE)
+            }
+            (ipa_sum_dyn_type_info(), EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW)
+        },
+        .Sub | .Mul | .Div | .Mod | .Pow | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+            if num_pair {
+                return (ipa_sum_type_info_from_tv(tv), EFFECT_NONE)
+            }
+            (ipa_sum_dyn_type_info(), EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW)
+        },
+    }
+}
+
+/// Helper computing `UnaryOp` result `SemaTypeInfo` and local effect bits.
+pub fn ipa_sum_unaryop_info(op: SsaUnaryOp, src: SemaTypeInfo, tv: SsaTypedVal) -> (SemaTypeInfo, u32) {
+    if src.ty == .Never && src.prov == .Proven {
+        return (ipa_sum_never_type_info(), EFFECT_NONE)
+    }
+    match op {
+        .Not => (SemaTypeInfo { ty: .Bool, prov: .Proven }, EFFECT_NONE),
+        .Void => (SemaTypeInfo { ty: .Undefined, prov: .Proven }, EFFECT_NONE),
+        .TypeOf => (SemaTypeInfo { ty: .Str, prov: .Proven }, EFFECT_NONE),
+        .Neg | .Pos | .BitNot => {
+            let safe_src = src.prov == .Proven && (ipa_sum_is_numeric_ty(src.ty) || src.ty == .Bool || src.ty == .Null || src.ty == .Undefined)
+            if safe_src {
+                (ipa_sum_type_info_from_tv(tv), EFFECT_NONE)
+            } else {
+                (ipa_sum_dyn_type_info(), EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW)
+            }
+        },
+    }
+}
+
+/// Construct an empty `FnSummary` for `f`.
+pub fn ipa_sum_fn_summary_empty(f: SsaFunc, default_param: SemaTypeInfo, default_ret: SemaTypeInfo) -> FnSummary {
+    let params: Vec<SemaTypeInfo> = []
+    for _ in 0..f.param_count {
+        params.push(default_param)
+    }
+    FnSummary {
+        fn_id: f.id,
+        param_types: move params,
+        ret_type: default_ret,
+        effects: EFFECT_NONE,
+        may_throw: false,
+        has_interrupt: false,
+        reads_mod_cells: [],
+        writes_mod_cells: [],
+        returned_closures: .Empty,
+        direct_callees: [],
+        has_indirect_call: false,
+        is_recursive: false,
+        scc_id: 0u32,
+    }
+}
+
+/// Sync boolean summary flags from `effects`.
+pub fn ipa_sum_sync_flags(mut s: FnSummary) {
+    s.may_throw = (s.effects & EFFECT_MAY_THROW) != 0u32
+    s.has_interrupt = (s.effects & EFFECT_HAS_INTERRUPT) != 0u32
+}
+
+/// Pure local per-function summary extraction without interprocedural propagation.
+/// Parameters, `CallDirect`/`Invoke` results, and `ModuleGet` values remain
+/// conservatively `Dynamic` / `Unknown` until `ipa_build_summaries` runs the fixpoint.
+pub fn ipa_extract_fn_summary(f: SsaFunc, cat: IntrinsicCatalog) -> FnSummary {
+    let dyn_ti = ipa_sum_dyn_type_info()
+    let s = ipa_sum_fn_summary_empty(f, dyn_ti, ipa_sum_never_type_info())
+
+    let val_types: Map<u64, SemaTypeInfo> = Map.new()
+    let local_types: Map<u64, SemaTypeInfo> = Map.new()
+    let val_closures: Map<u64, ClosureTargetSet> = Map.new()
+    let local_closures: Map<u64, ClosureTargetSet> = Map.new()
+
+    for slot in 0..f.param_count {
+        local_types.insert(slot, dyn_ti)
+        local_closures.insert(slot, .Unknown)
+    }
+
+    let eff: u32 = EFFECT_NONE
+    let has_ret = false
+    let ret_acc = ipa_sum_never_type_info()
+    let ret_cl: ClosureTargetSet = .Empty
+
+    // Bounded local propagation inside the function (single pass is sufficient
+    // for acyclic local defs; loop backedges fall back conservatively via block params).
+    for iter in 0..4 {
+        let _ = iter
+        let changed = false
+        for bb in f.blocks {
+            for bp in bb.params {
+                if val_types.lookup(bp.val) is .None {
+                    val_types.insert(bp.val, dyn_ti)
+                }
+                if val_closures.lookup(bp.val) is .None {
+                    val_closures.insert(bp.val, .Unknown)
+                }
+            }
+            for inst in bb.insts {
+                let def_ty: Option<SemaTypeInfo> = .None
+                let def_cl: Option<ClosureTargetSet> = .None
+                let dst_opt = ssa_inst_def(inst)
+                match inst {
+                    .ConstUndef { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Undefined, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstNull { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Null, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstBool { .. } | .TypeGuard { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Bool, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstI32 { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .I32, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstF64 { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .F64, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstStr { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Str, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .LoadLocal { slot, .. } => {
+                        let lt = local_types.lookup(slot) ?? ipa_sum_never_type_info()
+                        def_ty = .Some(lt)
+                        let lc = local_closures.lookup(slot) ?? .Empty
+                        def_cl = .Some(lc)
+                    },
+                    .StoreLocal { slot, src } => {
+                        let st = val_types.lookup(src) ?? dyn_ti
+                        let prev_t = local_types.lookup(slot) ?? ipa_sum_never_type_info()
+                        let next_t = ipa_join_type_info(prev_t, st)
+                        if !ipa_sum_type_info_eq(prev_t, next_t) {
+                            local_types.insert(slot, next_t)
+                            changed = true
+                        }
+                        let sc = val_closures.lookup(src) ?? .Unknown
+                        let prev_c = local_closures.lookup(slot) ?? .Empty
+                        let next_c = ipa_sum_closure_join(prev_c, sc)
+                        if !ipa_sum_closure_eq(prev_c, next_c) {
+                            local_closures.insert(slot, move next_c)
+                            changed = true
+                        }
+                    },
+                    .ModuleGet { binding_id, .. } => {
+                        eff = eff | EFFECT_READS_HEAP
+                        if binding_id <= 0xFFFFFFFFu64 {
+                            ipa_sum_insert_u32(mut s.reads_mod_cells, binding_id.to_u32())
+                        }
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .ModuleSet { binding_id, .. } => {
+                        eff = eff | EFFECT_WRITES_HEAP | EFFECT_MUTATES_MOD_CELL
+                        if binding_id <= 0xFFFFFFFFu64 {
+                            ipa_sum_insert_u32(mut s.writes_mod_cells, binding_id.to_u32())
+                        }
+                    },
+                    .CellNew { .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CellGet { .. } => {
+                        eff = eff | EFFECT_READS_HEAP
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CellSet { .. } => {
+                        eff = eff | EFFECT_WRITES_HEAP
+                    },
+                    .BinOp { op, lhs, rhs, tv, .. } => {
+                        let lt = val_types.lookup(lhs) ?? dyn_ti
+                        let rt = val_types.lookup(rhs) ?? dyn_ti
+                        let (bt, be) = ipa_sum_binop_info(op, lt, rt, tv)
+                        eff = eff | be
+                        def_ty = .Some(bt)
+                        def_cl = .Some(.Empty)
+                    },
+                    .UnaryOp { op, src, tv, .. } => {
+                        let st = val_types.lookup(src) ?? dyn_ti
+                        let (ut, ue) = ipa_sum_unaryop_info(op, st, tv)
+                        eff = eff | ue
+                        def_ty = .Some(ut)
+                        def_cl = .Some(.Empty)
+                    },
+                    .NewObject { .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Empty)
+                    },
+                    .NewAotObject { shape_id, .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(SemaTypeInfo { ty: .Shape { shape_id }, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .IcGet { .. } | .IcGetElem { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .IcSet { .. } | .IcSetElem { .. } | .DeleteProp { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(SemaTypeInfo { ty: .Bool, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .IcCallMethod { .. } => {
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                        s.has_indirect_call = true
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .FieldGet { obj, shape_id, tv, .. } => {
+                        let ot = val_types.lookup(obj) ?? dyn_ti
+                        let ok = ot.prov == .Proven && ot.ty == .Shape { shape_id }
+                        if ok {
+                            eff = eff | EFFECT_READS_HEAP
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                            def_ty = .Some(dyn_ti)
+                        }
+                        def_cl = .Some(.Unknown)
+                    },
+                    .FieldSet { obj, shape_id, .. } => {
+                        let ot = val_types.lookup(obj) ?? dyn_ti
+                        let ok = ot.prov == .Proven && ot.ty == .Shape { shape_id }
+                        eff = if ok {
+                            eff | EFFECT_WRITES_HEAP
+                        } else {
+                            eff | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                        }
+                    },
+                    .ArrayNew { elem, .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(SemaTypeInfo { ty: .Array { elem }, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ArrayGet { arr, idx, tv, .. } => {
+                        let at = val_types.lookup(arr) ?? dyn_ti
+                        let it = val_types.lookup(idx) ?? dyn_ti
+                        let ok = at.prov == .Proven && (at.ty is .Array { .. }) && it.prov == .Proven && ipa_sum_is_numeric_ty(it.ty)
+                        if ok {
+                            eff = eff | EFFECT_READS_HEAP
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                            def_ty = .Some(dyn_ti)
+                        }
+                        def_cl = .Some(.Unknown)
+                    },
+                    .ArraySet { .. } => {
+                        eff = eff | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                    },
+                    .ArrayPush { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(SemaTypeInfo { ty: .F64, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ArrayLen { arr, tv, .. } => {
+                        let at = val_types.lookup(arr) ?? dyn_ti
+                        let ok = at.prov == .Proven && (at.ty is .Array { .. })
+                        if ok {
+                            eff = eff | EFFECT_READS_HEAP
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                            def_ty = .Some(dyn_ti)
+                        }
+                        def_cl = .Some(.Empty)
+                    },
+                    .ArraySpread { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Empty)
+                    },
+                    .MakeClosure { fn_id, lambda_set_id, tier, .. } => {
+                        if tier != .Stack {
+                            eff = eff | EFFECT_ALLOCATES
+                        }
+                        def_ty = .Some(SemaTypeInfo { ty: .Closure { lambda_set_id }, prov: .Proven })
+                        def_cl = .Some(ipa_sum_closure_singleton(fn_id))
+                    },
+                    .MakeAsyncFrame { fn_id, tier, .. } => {
+                        if tier != .Stack {
+                            eff = eff | EFFECT_ALLOCATES
+                        }
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(ipa_sum_closure_singleton(fn_id))
+                    },
+                    .CallDirect { fn_id, .. } => {
+                        ipa_sum_insert_u64(mut s.direct_callees, fn_id)
+                        if fn_id == f.id {
+                            s.is_recursive = true
+                        }
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CallIndirect { .. } | .Construct { .. } | .SuperCall { .. } => {
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                        s.has_indirect_call = true
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .NewClass { .. } => {
+                        eff = eff | EFFECT_ALLOCATES | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .Await { .. } | .Yield { .. } | .YieldStar { .. } => {
+                        eff = eff | EFFECT_MAY_SUSPEND | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .Narrow { guard, tv, src, .. } => {
+                        if guard is .Some(_) {
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            let st = val_types.lookup(src) ?? dyn_ti
+                            def_ty = .Some(st)
+                        }
+                        def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                    },
+                    .UnboxJsVal { guard, tv, src, .. } => {
+                        if guard is .Some(_) {
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            eff = eff | EFFECT_MAY_THROW
+                            def_ty = .Some(dyn_ti)
+                        }
+                        def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                    },
+                    .BoxJsVal { src, .. } | .RcDup { src, .. } => {
+                        let st = val_types.lookup(src) ?? dyn_ti
+                        def_ty = .Some(st)
+                        def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                    },
+                    .RcFree { .. } => {},
+                    .CatchVal { .. } => {
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .IterInit { .. } | .IterNext { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } => {
+                        let (ie, it, is_ind) = ipa_sum_intrinsic_info(cat, intrinsic_id)
+                        eff = eff | ie
+                        if is_ind {
+                            s.has_indirect_call = true
+                        }
+                        def_ty = .Some(it)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .EvalDynamic { .. } => {
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS | EFFECT_MAY_SUSPEND
+                        s.has_indirect_call = true
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CheckInterrupt => {
+                        eff = eff | EFFECT_HAS_INTERRUPT
+                    },
+                }
+                if dst_opt is .Some(dst) {
+                    if def_ty is .Some(nt) {
+                        if val_types.lookup(dst) is .Some(pt) {
+                            if !ipa_sum_type_info_eq(pt, nt) {
+                                val_types.insert(dst, nt)
+                                changed = true
+                            }
+                        } else {
+                            val_types.insert(dst, nt)
+                            changed = true
+                        }
+                    }
+                    if def_cl is .Some(nc) {
+                        if val_closures.lookup(dst) is .Some(pc) {
+                            if !ipa_sum_closure_eq(pc, nc) {
+                                val_closures.insert(dst, move nc)
+                                changed = true
+                            }
+                        } else {
+                            val_closures.insert(dst, move nc)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            match bb.term {
+                .Invoke { dst, fn_id, .. } => {
+                    ipa_sum_insert_u64(mut s.direct_callees, fn_id)
+                    if fn_id == f.id {
+                        s.is_recursive = true
+                    }
+                    val_types.insert(dst, dyn_ti)
+                    val_closures.insert(dst, .Unknown)
+                },
+                .Throw { .. } => {
+                    eff = eff | EFFECT_MAY_THROW
+                },
+                .Ret { val } => {
+                    has_ret = true
+                    let rt = match val {
+                        .None => SemaTypeInfo { ty: .Undefined, prov: .Proven },
+                        .Some(v) => val_types.lookup(v) ?? dyn_ti,
+                    }
+                    ret_acc = ipa_join_type_info(ret_acc, rt)
+                    let rc: ClosureTargetSet = match val {
+                        .None => .Empty,
+                        .Some(v) => val_closures.lookup(v) ?? .Unknown,
+                    }
+                    ret_cl = ipa_sum_closure_join(ret_cl, rc)
+                },
+                .Unreachable | .Br { .. } | .CondBr { .. } | .Switch { .. } => {},
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+
+    if f.is_async || f.is_generator {
+        s.ret_type = dyn_ti
+    } else if has_ret {
+        s.ret_type = ret_acc
+    } else {
+        s.ret_type = ipa_sum_never_type_info()
+    }
+    s.returned_closures = move ret_cl
+    s.effects = eff
+    ipa_sum_sync_flags(mut s)
+    s
+}
+
+/// Read-only lookup for a function's interprocedural summary.
+pub fn ipa_fn_summary(db: SummaryDb, fn_id: u64) -> Option<FnSummary> {
+    db.summaries.lookup(fn_id)
+}
+
+/// Read-only lookup for resolved closure target sets at a call site key.
+pub fn ipa_call_targets(db: SummaryDb, site_key: u64) -> ClosureTargetSet {
+    db.call_site_targets.lookup(site_key) ?? .Unknown
+}
+
+/// Read-only lookup for a module binding cell's mutability (`Mutable` if unknown).
+pub fn ipa_mod_cell_mutability(db: SummaryDb, cell_id: u32) -> ModCellMutability {
+    db.mod_cell_mutability.lookup(cell_id) ?? .Mutable
+}
+
+/// Return `true` iff `fn_id` has a summary with zero effects, no throws,
+/// no interrupts, and no indirect calls.
+pub fn ipa_is_pure_fn(db: SummaryDb, fn_id: u64) -> bool {
+    if db.summaries.lookup(fn_id) is .Some(s) {
+        return s.effects == EFFECT_NONE && !s.may_throw && !s.has_interrupt && !s.has_indirect_call
+    }
+    false
+}

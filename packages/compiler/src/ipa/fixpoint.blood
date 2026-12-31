@@ -1,0 +1,1181 @@
+namespace jam_compiler
+
+// Interprocedural Analysis (Stage 2) — Call-graph extraction, iterative Tarjan
+// SCC decomposition (callees before callers), module-cell mutability analysis,
+// and monotonic SCC fixpoint solver.
+
+/// Compute which blocks in `f` lie on a CFG cycle (i.e. can reach themselves
+/// via one or more directed CFG edges).
+priv fn ipa_sum_loop_blocks(f: SsaFunc) -> Vec<bool> {
+    let n = f.blocks.len()
+    let in_loop: Vec<bool> = []
+    for _ in 0..n { in_loop.push(false) }
+    if n == 0u64 { return in_loop }
+
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        bb_idx.insert(f.blocks[i].id, i)
+    }
+
+    let succs: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let edges: Vec<u64> = []
+        match f.blocks[i].term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) {
+                    ipa_sum_insert_u64(mut edges, ti)
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) {
+                    ipa_sum_insert_u64(mut edges, ti)
+                }
+                if bb_idx.lookup(else_bb) is .Some(ei) {
+                    ipa_sum_insert_u64(mut edges, ei)
+                }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx.lookup(c.target) is .Some(ti) {
+                        ipa_sum_insert_u64(mut edges, ti)
+                    }
+                }
+                if bb_idx.lookup(default_bb) is .Some(di) {
+                    ipa_sum_insert_u64(mut edges, di)
+                }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ni) {
+                    ipa_sum_insert_u64(mut edges, ni)
+                }
+                if bb_idx.lookup(unwind_bb) is .Some(ui) {
+                    ipa_sum_insert_u64(mut edges, ui)
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+        succs.push(move edges)
+    }
+
+    for start in 0..n {
+        let seen: Vec<bool> = []
+        for _ in 0..n { seen.push(false) }
+        let work: Vec<u64> = []
+        for v in succs[start] {
+            if v == start {
+                in_loop[start] = true
+                break
+            }
+            if !seen[v] {
+                seen[v] = true
+                work.push(v)
+            }
+        }
+        while !in_loop[start] && !work.is_empty() {
+            let u = work.pop() ?? break
+            for v in succs[u] {
+                if v == start {
+                    in_loop[start] = true
+                    break
+                }
+                if !seen[v] {
+                    seen[v] = true
+                    work.push(v)
+                }
+            }
+        }
+    }
+    in_loop
+}
+
+/// Classify every observed ESM module cell as `ConstInit` or `Mutable`.
+priv fn ipa_sum_compute_mod_cell_mutability(m: SsaModule) -> (Map<u32, ModCellMutability>, Vec<u32>) {
+    let cell_ids: Vec<u32> = []
+    let write_count: Map<u32, u32> = Map.new()
+    let non_init_write: Map<u32, bool> = Map.new()
+    let loop_write: Map<u32, bool> = Map.new()
+
+    for f in m.functions {
+        let is_init = match m.module_init_fn_id {
+            .Some(init_id) => f.id == init_id,
+            .None => false,
+        }
+        let in_loop = if is_init { ipa_sum_loop_blocks(f) } else { [] }
+        for bi in 0..f.blocks.len() {
+            let bb = f.blocks[bi]
+            let bb_loops = is_init && bi < in_loop.len() && in_loop[bi]
+            for inst in bb.insts {
+                match inst {
+                    .ModuleGet { binding_id, .. } => {
+                        if binding_id <= 0xFFFFFFFFu64 {
+                            ipa_sum_insert_u32(mut cell_ids, binding_id.to_u32())
+                        }
+                    },
+                    .ModuleSet { binding_id, .. } => {
+                        if binding_id <= 0xFFFFFFFFu64 {
+                            let cid = binding_id.to_u32()
+                            ipa_sum_insert_u32(mut cell_ids, cid)
+                            let prev = write_count.lookup(cid) ?? 0u32
+                            write_count.insert(cid, prev + 1u32)
+                            if !is_init {
+                                non_init_write.insert(cid, true)
+                            }
+                            if bb_loops {
+                                loop_write.insert(cid, true)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    let mut_map: Map<u32, ModCellMutability> = Map.new()
+    for cid in cell_ids {
+        let wc = write_count.lookup(cid) ?? 0u32
+        let bad_fn = non_init_write.lookup(cid) ?? false
+        let bad_loop = loop_write.lookup(cid) ?? false
+        let is_const = wc == 0u32 || (wc == 1u32 && !bad_fn && !bad_loop)
+        if is_const {
+            mut_map.insert(cid, .ConstInit)
+        } else {
+            mut_map.insert(cid, .Mutable)
+        }
+    }
+    (mut_map, cell_ids)
+}
+
+/// Extract direct call edges (indices into `m.functions`), self-recursion flags,
+/// and address-taken function IDs (`MakeClosure` / `MakeAsyncFrame` / `NewClass`).
+priv fn ipa_sum_extract_call_graph(
+    m: SsaModule,
+    fn_to_idx: Map<u64, u64>,
+) -> (Vec<Vec<u64>>, Vec<bool>, Map<u64, bool>) {
+    let n = m.functions.len()
+    let adj: Vec<Vec<u64>> = []
+    let self_rec: Vec<bool> = []
+    let addr_taken: Map<u64, bool> = Map.new()
+    for _ in 0..n {
+        adj.push([])
+        self_rec.push(false)
+    }
+
+    for i in 0..n {
+        let f = m.functions[i]
+        for bb in f.blocks {
+            for inst in bb.insts {
+                match inst {
+                    .CallDirect { fn_id, .. } => {
+                        if fn_id == f.id {
+                            self_rec[i] = true
+                        }
+                        if fn_to_idx.lookup(fn_id) is .Some(ti) {
+                            ipa_sum_insert_u64(mut adj[i], ti)
+                        }
+                    },
+                    .MakeClosure { fn_id, .. } | .MakeAsyncFrame { fn_id, .. } => {
+                        addr_taken.insert(fn_id, true)
+                    },
+                    .NewClass { ctor_fn_id, .. } => {
+                        addr_taken.insert(ctor_fn_id, true)
+                    },
+                    _ => {},
+                }
+            }
+            if bb.term is .Invoke { fn_id, .. } {
+                if fn_id == f.id {
+                    self_rec[i] = true
+                }
+                if fn_to_idx.lookup(fn_id) is .Some(ti) {
+                    ipa_sum_insert_u64(mut adj[i], ti)
+                }
+            }
+        }
+    }
+    (adj, self_rec, addr_taken)
+}
+
+/// Iterative Tarjan SCC decomposition returning SCCs in bottom-up topological order
+/// (callees before callers), with deterministic ascending `fn_id` ordering inside each SCC.
+priv fn ipa_sum_tarjan_sccs(
+    m: SsaModule,
+    adj: Vec<Vec<u64>>,
+) -> (Vec<Vec<u64>>, Map<u64, u32>) {
+    let n = m.functions.len()
+    let index: Vec<i64> = []
+    let lowlink: Vec<i64> = []
+    let on_stack: Vec<bool> = []
+    for _ in 0..n {
+        index.push(-1)
+        lowlink.push(0)
+        on_stack.push(false)
+    }
+
+    let cur_index: i64 = 0
+    let tstack: Vec<u64> = []
+    let call_node: Vec<u64> = []
+    let call_edge: Vec<u64> = []
+    let sccs: Vec<Vec<u64>> = []
+    let fn_to_scc: Map<u64, u32> = Map.new()
+
+    for root in 0..n {
+        if index[root] != -1 { continue }
+        index[root] = cur_index
+        lowlink[root] = cur_index
+        cur_index += 1
+        tstack.push(root)
+        on_stack[root] = true
+        call_node.push(root)
+        call_edge.push(0u64)
+
+        while !call_node.is_empty() {
+            let top = call_node.len() - 1u64
+            let u = call_node[top]
+            let ei = call_edge[top]
+            if ei < adj[u].len() {
+                call_edge[top] = ei + 1u64
+                let v = adj[u][ei]
+                if index[v] == -1 {
+                    index[v] = cur_index
+                    lowlink[v] = cur_index
+                    cur_index += 1
+                    tstack.push(v)
+                    on_stack[v] = true
+                    call_node.push(v)
+                    call_edge.push(0u64)
+                } else if on_stack[v] {
+                    if index[v] < lowlink[u] {
+                        lowlink[u] = index[v]
+                    }
+                }
+            } else {
+                let _ = call_node.pop() ?? 0u64
+                let _ = call_edge.pop() ?? 0u64
+                if lowlink[u] == index[u] {
+                    let scc: Vec<u64> = []
+                    while !tstack.is_empty() {
+                        let w = tstack.pop() ?? break
+                        on_stack[w] = false
+                        ipa_sum_insert_u64(mut scc, m.functions[w].id)
+                        if w == u {
+                            break
+                        }
+                    }
+                    let scc_id = sccs.len().to_u32()
+                    for fid in scc {
+                        fn_to_scc.insert(fid, scc_id)
+                    }
+                    sccs.push(move scc)
+                }
+                if !call_node.is_empty() {
+                    let p = call_node[call_node.len() - 1u64]
+                    if lowlink[u] < lowlink[p] {
+                        lowlink[p] = lowlink[u]
+                    }
+                }
+            }
+        }
+    }
+    (sccs, fn_to_scc)
+}
+
+/// Join callee summary facts (`ret_type`, `effects`, `reads/writes_mod_cells`,
+/// `returned_closures`, `has_indirect_call`) into caller accumulators.
+priv fn ipa_sum_merge_callee_facts(
+    callee: FnSummary,
+    mut caller_s: FnSummary,
+    eff: u32,
+) -> (SemaTypeInfo, ClosureTargetSet, u32) {
+    let next_eff = eff | callee.effects
+    for c in callee.reads_mod_cells {
+        ipa_sum_insert_u32(mut caller_s.reads_mod_cells, c)
+    }
+    for c in callee.writes_mod_cells {
+        ipa_sum_insert_u32(mut caller_s.writes_mod_cells, c)
+    }
+    if callee.has_indirect_call {
+        caller_s.has_indirect_call = true
+    }
+    (callee.ret_type, ipa_sum_closure_clone(callee.returned_closures), next_eff)
+}
+
+/// Helper to join argument types and closure target sets into a callee summary's
+/// `param_types` and `param_closures`, returning `true` if anything grew.
+priv fn ipa_sum_propagate_call_args(
+    fn_id: u64,
+    args: Vec<u64>,
+    val_types: Map<u64, SemaTypeInfo>,
+    val_closures: Map<u64, ClosureTargetSet>,
+    internal_params: Map<u64, bool>,
+    mut summaries: Map<u64, FnSummary>,
+    mut param_closures: Map<u64, Vec<ClosureTargetSet>>,
+) -> bool {
+    if !(internal_params.lookup(fn_id) ?? false) {
+        return false
+    }
+    let cs = summaries.lookup(fn_id) ?? { return false }
+    let pcl = param_closures.lookup(fn_id) ?? []
+    let dyn_ti = ipa_sum_dyn_type_info()
+    let undef_ti = SemaTypeInfo { ty: .Undefined, prov: .Proven }
+    let grew = false
+    for k in 0..cs.param_types.len() {
+        let arg_t = if k < args.len() { val_types.lookup(args[k]) ?? dyn_ti } else { undef_ti }
+        let next_t = ipa_join_type_info(cs.param_types[k], arg_t)
+        if !ipa_sum_type_info_eq(cs.param_types[k], next_t) {
+            cs.param_types[k] = next_t
+            grew = true
+        }
+        if k < pcl.len() {
+            let arg_c: ClosureTargetSet = if k < args.len() { val_closures.lookup(args[k]) ?? .Unknown } else { .Empty }
+            let next_c = ipa_sum_closure_join(pcl[k], arg_c)
+            if !ipa_sum_closure_eq(pcl[k], next_c) {
+                pcl[k] = move next_c
+                grew = true
+            }
+        }
+    }
+    if grew {
+        summaries.insert(fn_id, move cs)
+        param_closures.insert(fn_id, move pcl)
+    }
+    grew
+}
+
+/// Evaluate one function body against the current interprocedural summary state,
+/// updating `summaries[f.id]`, `call_site_targets`, `mod_cell_types`, `mod_cell_closures`,
+/// and internal direct-callee parameter lattices. Returns `true` if any lattice value grew.
+priv fn ipa_sum_analyze_func(
+    f: SsaFunc,
+    cat: IntrinsicCatalog,
+    is_recursive: bool,
+    scc_id: u32,
+    internal_params: Map<u64, bool>,
+    mut summaries: Map<u64, FnSummary>,
+    mut param_closures: Map<u64, Vec<ClosureTargetSet>>,
+    mut call_site_targets: Map<u64, ClosureTargetSet>,
+    mod_cell_mut: Map<u32, ModCellMutability>,
+    mut mod_cell_types: Map<u32, SemaTypeInfo>,
+    mut mod_cell_closures: Map<u32, ClosureTargetSet>,
+) -> bool {
+    let dyn_ti = ipa_sum_dyn_type_info()
+    let prev = summaries.lookup(f.id) ?? ipa_sum_fn_summary_empty(f, dyn_ti, ipa_sum_never_type_info())
+    let s = FnSummary {
+        fn_id: f.id,
+        param_types: prev.param_types.clone(),
+        ret_type: prev.ret_type,
+        effects: prev.effects,
+        may_throw: prev.may_throw,
+        has_interrupt: prev.has_interrupt,
+        reads_mod_cells: prev.reads_mod_cells.clone(),
+        writes_mod_cells: prev.writes_mod_cells.clone(),
+        returned_closures: ipa_sum_closure_clone(prev.returned_closures),
+        direct_callees: prev.direct_callees.clone(),
+        has_indirect_call: prev.has_indirect_call,
+        is_recursive,
+        scc_id,
+    }
+    let pcl = param_closures.lookup(f.id) ?? []
+
+    let val_types: Map<u64, SemaTypeInfo> = Map.new()
+    let val_closures: Map<u64, ClosureTargetSet> = Map.new()
+    let local_types: Map<u64, SemaTypeInfo> = Map.new()
+    let local_closures: Map<u64, ClosureTargetSet> = Map.new()
+
+    for slot in 0..f.param_count {
+        let pt = if slot < s.param_types.len() { s.param_types[slot] } else { dyn_ti }
+        let pc: ClosureTargetSet = if slot < pcl.len() { ipa_sum_closure_clone(pcl[slot]) } else { .Unknown }
+        local_types.insert(slot, pt)
+        local_closures.insert(slot, move pc)
+    }
+
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..f.blocks.len() {
+        bb_idx.insert(f.blocks[i].id, i)
+    }
+
+    // Track block parameter joins separately so values flow cleanly across edges & loops.
+    let bp_types: Map<u64, SemaTypeInfo> = Map.new()
+    let bp_closures: Map<u64, ClosureTargetSet> = Map.new()
+
+    let eff: u32 = EFFECT_NONE
+    let has_ret = false
+    let ret_acc = ipa_sum_never_type_info()
+    let ret_cl: ClosureTargetSet = .Empty
+    let global_changed = false
+
+    for local_iter in 0..16 {
+        let _ = local_iter
+        let local_changed = false
+        // Recompute body-derived effects and returns cleanly each local pass so
+        // transient bottom (`.Never` / `.Empty`) inputs never poison the summary.
+        eff = EFFECT_NONE
+        has_ret = false
+        ret_acc = ipa_sum_never_type_info()
+        ret_cl = .Empty
+
+        for bi in 0..f.blocks.len() {
+            let bb = f.blocks[bi]
+            for bp in bb.params {
+                let bt = bp_types.lookup(bp.val) ?? ipa_sum_never_type_info()
+                let bc = bp_closures.lookup(bp.val) ?? .Empty
+                val_types.insert(bp.val, bt)
+                val_closures.insert(bp.val, move bc)
+            }
+
+            for ii in 0..bb.insts.len() {
+                let inst = bb.insts[ii]
+                let dst_opt = ssa_inst_def(inst)
+                let def_ty: Option<SemaTypeInfo> = .None
+                let def_cl: Option<ClosureTargetSet> = .None
+
+                match inst {
+                    .ConstUndef { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Undefined, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstNull { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Null, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstBool { .. } | .TypeGuard { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Bool, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstI32 { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .I32, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstF64 { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .F64, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ConstStr { .. } => {
+                        def_ty = .Some(SemaTypeInfo { ty: .Str, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .LoadLocal { slot, .. } => {
+                        let lt = local_types.lookup(slot) ?? ipa_sum_never_type_info()
+                        let lc = local_closures.lookup(slot) ?? .Empty
+                        def_ty = .Some(lt)
+                        def_cl = .Some(move lc)
+                    },
+                    .StoreLocal { slot, src } => {
+                        let st = val_types.lookup(src) ?? ipa_sum_never_type_info()
+                        let prev_t = local_types.lookup(slot) ?? ipa_sum_never_type_info()
+                        let next_t = ipa_join_type_info(prev_t, st)
+                        if !ipa_sum_type_info_eq(prev_t, next_t) {
+                            local_types.insert(slot, next_t)
+                            local_changed = true
+                        }
+                        let sc = val_closures.lookup(src) ?? .Empty
+                        let prev_c = local_closures.lookup(slot) ?? .Empty
+                        let next_c = ipa_sum_closure_join(prev_c, sc)
+                        if !ipa_sum_closure_eq(prev_c, next_c) {
+                            local_closures.insert(slot, move next_c)
+                            local_changed = true
+                        }
+                    },
+                    .ModuleGet { binding_id, .. } => {
+                        eff = eff | EFFECT_READS_HEAP
+                        if binding_id <= 0xFFFFFFFFu64 {
+                            let cid = binding_id.to_u32()
+                            ipa_sum_insert_u32(mut s.reads_mod_cells, cid)
+                            let mut_kind = mod_cell_mut.lookup(cid) ?? .Mutable
+                            if mut_kind == .ConstInit {
+                                def_ty = .Some(mod_cell_types.lookup(cid) ?? dyn_ti)
+                                def_cl = .Some(mod_cell_closures.lookup(cid) ?? .Unknown)
+                            } else {
+                                def_ty = .Some(dyn_ti)
+                                def_cl = .Some(.Unknown)
+                            }
+                        } else {
+                            def_ty = .Some(dyn_ti)
+                            def_cl = .Some(.Unknown)
+                        }
+                    },
+                    .ModuleSet { binding_id, val } => {
+                        eff = eff | EFFECT_WRITES_HEAP | EFFECT_MUTATES_MOD_CELL
+                        if binding_id <= 0xFFFFFFFFu64 {
+                            let cid = binding_id.to_u32()
+                            ipa_sum_insert_u32(mut s.writes_mod_cells, cid)
+                            let mut_kind = mod_cell_mut.lookup(cid) ?? .Mutable
+                            if mut_kind == .ConstInit {
+                                let vt = val_types.lookup(val) ?? ipa_sum_never_type_info()
+                                if !(vt.ty == .Never && vt.prov == .Proven) {
+                                    let prev_mt = mod_cell_types.lookup(cid) ?? ipa_sum_never_type_info()
+                                    let next_mt = ipa_join_type_info(prev_mt, vt)
+                                    if !ipa_sum_type_info_eq(prev_mt, next_mt) {
+                                        mod_cell_types.insert(cid, next_mt)
+                                        global_changed = true
+                                    }
+                                }
+                                let vc = val_closures.lookup(val) ?? .Empty
+                                let prev_mc = mod_cell_closures.lookup(cid) ?? .Empty
+                                let next_mc = ipa_sum_closure_join(prev_mc, vc)
+                                if !ipa_sum_closure_eq(prev_mc, next_mc) {
+                                    mod_cell_closures.insert(cid, move next_mc)
+                                    global_changed = true
+                                }
+                            }
+                        }
+                    },
+                    .CellNew { .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CellGet { .. } => {
+                        eff = eff | EFFECT_READS_HEAP
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CellSet { .. } => {
+                        eff = eff | EFFECT_WRITES_HEAP
+                    },
+                    .BinOp { op, lhs, rhs, tv, .. } => {
+                        let lt = val_types.lookup(lhs) ?? dyn_ti
+                        let rt = val_types.lookup(rhs) ?? dyn_ti
+                        let (bt, be) = ipa_sum_binop_info(op, lt, rt, tv)
+                        eff = eff | be
+                        def_ty = .Some(bt)
+                        def_cl = .Some(.Empty)
+                    },
+                    .UnaryOp { op, src, tv, .. } => {
+                        let st = val_types.lookup(src) ?? dyn_ti
+                        let (ut, ue) = ipa_sum_unaryop_info(op, st, tv)
+                        eff = eff | ue
+                        def_ty = .Some(ut)
+                        def_cl = .Some(.Empty)
+                    },
+                    .NewObject { .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Empty)
+                    },
+                    .NewAotObject { shape_id, .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(SemaTypeInfo { ty: .Shape { shape_id }, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .IcGet { .. } | .IcGetElem { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .IcSet { .. } | .IcSetElem { .. } | .DeleteProp { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(SemaTypeInfo { ty: .Bool, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .IcCallMethod { .. } => {
+                        let skey = ipa_site_key(f.id, bb.id, ii)
+                        call_site_targets.insert(skey, .Unknown)
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                        s.has_indirect_call = true
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .FieldGet { obj, shape_id, tv, .. } => {
+                        let ot = val_types.lookup(obj) ?? dyn_ti
+                        if ot.ty == .Never && ot.prov == .Proven {
+                            def_ty = .Some(ipa_sum_never_type_info())
+                            def_cl = .Some(.Empty)
+                        } else {
+                            let ok = ot.prov == .Proven && ot.ty == .Shape { shape_id }
+                            if ok {
+                                eff = eff | EFFECT_READS_HEAP
+                                def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                            } else {
+                                eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                                def_ty = .Some(dyn_ti)
+                            }
+                            def_cl = .Some(.Unknown)
+                        }
+                    },
+                    .FieldSet { obj, shape_id, .. } => {
+                        let ot = val_types.lookup(obj) ?? dyn_ti
+                        if !(ot.ty == .Never && ot.prov == .Proven) {
+                            let ok = ot.prov == .Proven && ot.ty == .Shape { shape_id }
+                            eff = if ok {
+                                eff | EFFECT_WRITES_HEAP
+                            } else {
+                                eff | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                            }
+                        }
+                    },
+                    .ArrayNew { elem, .. } => {
+                        eff = eff | EFFECT_ALLOCATES
+                        def_ty = .Some(SemaTypeInfo { ty: .Array { elem }, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ArrayGet { arr, idx, tv, .. } => {
+                        let at = val_types.lookup(arr) ?? dyn_ti
+                        let it = val_types.lookup(idx) ?? dyn_ti
+                        if (at.ty == .Never && at.prov == .Proven) || (it.ty == .Never && it.prov == .Proven) {
+                            def_ty = .Some(ipa_sum_never_type_info())
+                            def_cl = .Some(.Empty)
+                        } else {
+                            let ok = at.prov == .Proven && (at.ty is .Array { .. }) && it.prov == .Proven && ipa_sum_is_numeric_ty(it.ty)
+                            if ok {
+                                eff = eff | EFFECT_READS_HEAP
+                                def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                            } else {
+                                eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                                def_ty = .Some(dyn_ti)
+                            }
+                            def_cl = .Some(.Unknown)
+                        }
+                    },
+                    .ArraySet { .. } => {
+                        eff = eff | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                    },
+                    .ArrayPush { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(SemaTypeInfo { ty: .F64, prov: .Proven })
+                        def_cl = .Some(.Empty)
+                    },
+                    .ArrayLen { arr, tv, .. } => {
+                        let at = val_types.lookup(arr) ?? dyn_ti
+                        if at.ty == .Never && at.prov == .Proven {
+                            def_ty = .Some(ipa_sum_never_type_info())
+                            def_cl = .Some(.Empty)
+                        } else {
+                            let ok = at.prov == .Proven && (at.ty is .Array { .. })
+                            if ok {
+                                eff = eff | EFFECT_READS_HEAP
+                                def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                            } else {
+                                eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                                def_ty = .Some(dyn_ti)
+                            }
+                            def_cl = .Some(.Empty)
+                        }
+                    },
+                    .ArraySpread { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Empty)
+                    },
+                    .MakeClosure { fn_id, lambda_set_id, tier, .. } => {
+                        if tier != .Stack {
+                            eff = eff | EFFECT_ALLOCATES
+                        }
+                        def_ty = .Some(SemaTypeInfo { ty: .Closure { lambda_set_id }, prov: .Proven })
+                        def_cl = .Some(ipa_sum_closure_singleton(fn_id))
+                    },
+                    .MakeAsyncFrame { fn_id, tier, .. } => {
+                        if tier != .Stack {
+                            eff = eff | EFFECT_ALLOCATES
+                        }
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(ipa_sum_closure_singleton(fn_id))
+                    },
+                    .CallDirect { fn_id, args, .. } => {
+                        let skey = ipa_site_key(f.id, bb.id, ii)
+                        let prev_sk = call_site_targets.lookup(skey) ?? .Empty
+                        let next_sk = ipa_sum_closure_join(prev_sk, ipa_sum_closure_singleton(fn_id))
+                        if !ipa_sum_closure_eq(prev_sk, next_sk) {
+                            call_site_targets.insert(skey, move next_sk)
+                            global_changed = true
+                        }
+                        ipa_sum_insert_u64(mut s.direct_callees, fn_id)
+                        if summaries.lookup(fn_id) is .Some(cs) {
+                            let (rt, rc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                            eff = ne
+                            def_ty = .Some(rt)
+                            def_cl = .Some(move rc)
+                        } else {
+                            eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                            s.has_indirect_call = true
+                            def_ty = .Some(dyn_ti)
+                            def_cl = .Some(.Unknown)
+                        }
+                        if fn_id != f.id {
+                            if ipa_sum_propagate_call_args(fn_id, args, val_types, val_closures, internal_params, mut summaries, mut param_closures) {
+                                global_changed = true
+                            }
+                        } else {
+                            // Self-recursive arg propagation into local parameter slots.
+                            if internal_params.lookup(f.id) ?? false {
+                                let undef_ti = SemaTypeInfo { ty: .Undefined, prov: .Proven }
+                                for k in 0..s.param_types.len() {
+                                    let arg_t = if k < args.len() { val_types.lookup(args[k]) ?? dyn_ti } else { undef_ti }
+                                    let nt = ipa_join_type_info(s.param_types[k], arg_t)
+                                    if !ipa_sum_type_info_eq(s.param_types[k], nt) {
+                                        s.param_types[k] = nt
+                                        local_types.insert(k, nt)
+                                        local_changed = true
+                                    }
+                                    if k < pcl.len() {
+                                        let arg_c: ClosureTargetSet = if k < args.len() { val_closures.lookup(args[k]) ?? .Unknown } else { .Empty }
+                                        let nc = ipa_sum_closure_join(pcl[k], arg_c)
+                                        if !ipa_sum_closure_eq(pcl[k], nc) {
+                                            pcl[k] = ipa_sum_closure_clone(nc)
+                                            local_closures.insert(k, move nc)
+                                            local_changed = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .CallIndirect { callee, .. } => {
+                        let skey = ipa_site_key(f.id, bb.id, ii)
+                        let tgt = val_closures.lookup(callee) ?? .Unknown
+                        let prev_sk = call_site_targets.lookup(skey) ?? .Empty
+                        let next_sk = ipa_sum_closure_join(prev_sk, tgt)
+                        if !ipa_sum_closure_eq(prev_sk, next_sk) {
+                            call_site_targets.insert(skey, ipa_sum_closure_clone(next_sk))
+                            global_changed = true
+                        }
+                        s.has_indirect_call = true
+                        match tgt {
+                            .Known { fn_ids } => {
+                                if fn_ids.is_empty() {
+                                    eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                                    def_ty = .Some(dyn_ti)
+                                    def_cl = .Some(.Unknown)
+                                } else {
+                                    let all_known = true
+                                    let acc_t = ipa_sum_never_type_info()
+                                    let acc_c: ClosureTargetSet = .Empty
+                                    for tid in fn_ids {
+                                        if summaries.lookup(tid) is .Some(cs) {
+                                            let (rt, rc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                                            eff = ne
+                                            acc_t = ipa_join_type_info(acc_t, rt)
+                                            acc_c = ipa_sum_closure_join(acc_c, rc)
+                                        } else {
+                                            all_known = false
+                                        }
+                                    }
+                                    if all_known {
+                                        def_ty = .Some(acc_t)
+                                        def_cl = .Some(move acc_c)
+                                    } else {
+                                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                                        def_ty = .Some(dyn_ti)
+                                        def_cl = .Some(.Unknown)
+                                    }
+                                }
+                            },
+                            .Empty | .Unknown => {
+                                eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                                def_ty = .Some(dyn_ti)
+                                def_cl = .Some(.Unknown)
+                            },
+                        }
+                    },
+                    .Construct { .. } | .SuperCall { .. } => {
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                        s.has_indirect_call = true
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .NewClass { .. } => {
+                        eff = eff | EFFECT_ALLOCATES | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .Await { .. } | .Yield { .. } | .YieldStar { .. } => {
+                        eff = eff | EFFECT_MAY_SUSPEND | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .Narrow { guard, tv, src, .. } => {
+                        if guard is .Some(_) {
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            def_ty = .Some(val_types.lookup(src) ?? dyn_ti)
+                        }
+                        def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                    },
+                    .UnboxJsVal { guard, tv, src, .. } => {
+                        if guard is .Some(_) {
+                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                        } else {
+                            eff = eff | EFFECT_MAY_THROW
+                            def_ty = .Some(dyn_ti)
+                        }
+                        def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                    },
+                    .BoxJsVal { src, .. } | .RcDup { src, .. } => {
+                        def_ty = .Some(val_types.lookup(src) ?? dyn_ti)
+                        def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                    },
+                    .RcFree { .. } => {},
+                    .CatchVal { .. } => {
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .IterInit { .. } | .IterNext { .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } => {
+                        let (ie, it, is_ind) = ipa_sum_intrinsic_info(cat, intrinsic_id)
+                        eff = eff | ie
+                        if is_ind {
+                            s.has_indirect_call = true
+                        }
+                        def_ty = .Some(it)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .EvalDynamic { .. } => {
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS | EFFECT_MAY_SUSPEND
+                        s.has_indirect_call = true
+                        def_ty = .Some(dyn_ti)
+                        def_cl = .Some(.Unknown)
+                    },
+                    .CheckInterrupt => {
+                        eff = eff | EFFECT_HAS_INTERRUPT
+                    },
+                }
+
+                if dst_opt is .Some(dst) {
+                    if def_ty is .Some(nt) {
+                        if val_types.lookup(dst) is .Some(pt) {
+                            if !ipa_sum_type_info_eq(pt, nt) {
+                                val_types.insert(dst, nt)
+                                local_changed = true
+                            }
+                        } else {
+                            val_types.insert(dst, nt)
+                            local_changed = true
+                        }
+                    }
+                    if def_cl is .Some(nc) {
+                        if val_closures.lookup(dst) is .Some(pc) {
+                            if !ipa_sum_closure_eq(pc, nc) {
+                                val_closures.insert(dst, move nc)
+                                local_changed = true
+                            }
+                        } else {
+                            val_closures.insert(dst, move nc)
+                            local_changed = true
+                        }
+                    }
+                }
+            }
+
+            // Propagate edge arguments into target block params.
+            match bb.term {
+                .Br { target, args } => {
+                    if ipa_sum_join_edge_args(f, bb_idx, target, args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        local_changed = true
+                    }
+                },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if ipa_sum_join_edge_args(f, bb_idx, then_bb, then_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        local_changed = true
+                    }
+                    if ipa_sum_join_edge_args(f, bb_idx, else_bb, else_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        local_changed = true
+                    }
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for c in cases {
+                        if ipa_sum_join_edge_args(f, bb_idx, c.target, c.args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                            local_changed = true
+                        }
+                    }
+                    if ipa_sum_join_edge_args(f, bb_idx, default_bb, default_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        local_changed = true
+                    }
+                },
+                .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    let skey = ipa_site_key(f.id, bb.id, bb.insts.len())
+                    let prev_sk = call_site_targets.lookup(skey) ?? .Empty
+                    let next_sk = ipa_sum_closure_join(prev_sk, ipa_sum_closure_singleton(fn_id))
+                    if !ipa_sum_closure_eq(prev_sk, next_sk) {
+                        call_site_targets.insert(skey, move next_sk)
+                        global_changed = true
+                    }
+                    ipa_sum_insert_u64(mut s.direct_callees, fn_id)
+                    let rt = dyn_ti
+                    let rc: ClosureTargetSet = .Unknown
+                    if summaries.lookup(fn_id) is .Some(cs) {
+                        let (mrt, mrc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                        eff = ne
+                        rt = mrt
+                        rc = mrc
+                    } else {
+                        eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                        s.has_indirect_call = true
+                    }
+                    val_types.insert(dst, rt)
+                    val_closures.insert(dst, move rc)
+                    if fn_id != f.id {
+                        if ipa_sum_propagate_call_args(fn_id, args, val_types, val_closures, internal_params, mut summaries, mut param_closures) {
+                            global_changed = true
+                        }
+                    }
+                    if ipa_sum_join_edge_args(f, bb_idx, normal_bb, normal_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        local_changed = true
+                    }
+                    if ipa_sum_join_edge_args(f, bb_idx, unwind_bb, unwind_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        local_changed = true
+                    }
+                },
+                .Throw { .. } => {
+                    eff = eff | EFFECT_MAY_THROW
+                },
+                .Ret { val } => {
+                    has_ret = true
+                    let rt = match val {
+                        .None => SemaTypeInfo { ty: .Undefined, prov: .Proven },
+                        .Some(v) => val_types.lookup(v) ?? ipa_sum_never_type_info(),
+                    }
+                    ret_acc = ipa_join_type_info(ret_acc, rt)
+                    let rc: ClosureTargetSet = match val {
+                        .None => .Empty,
+                        .Some(v) => val_closures.lookup(v) ?? .Empty,
+                    }
+                    ret_cl = ipa_sum_closure_join(ret_cl, rc)
+                },
+                .Unreachable => {},
+            }
+        }
+
+        if !local_changed {
+            break
+        }
+    }
+
+    let next_ret = if f.is_async || f.is_generator {
+        dyn_ti
+    } else if has_ret {
+        ret_acc
+    } else {
+        ipa_sum_never_type_info()
+    }
+    s.ret_type = next_ret
+    s.returned_closures = move ret_cl
+    s.effects = eff
+    ipa_sum_sync_flags(mut s)
+
+    let sum_changed =
+        !ipa_sum_type_info_eq(prev.ret_type, s.ret_type)
+        || prev.effects != s.effects
+        || prev.has_indirect_call != s.has_indirect_call
+        || !ipa_sum_closure_eq(prev.returned_closures, s.returned_closures)
+        || !ipa_sum_vec_u32_eq(prev.reads_mod_cells, s.reads_mod_cells)
+        || !ipa_sum_vec_u32_eq(prev.writes_mod_cells, s.writes_mod_cells)
+        || !ipa_sum_vec_u64_eq(prev.direct_callees, s.direct_callees)
+
+    if !sum_changed {
+        for k in 0..s.param_types.len() {
+            if k < prev.param_types.len() && !ipa_sum_type_info_eq(prev.param_types[k], s.param_types[k]) {
+                sum_changed = true
+                break
+            }
+        }
+    }
+
+    summaries.insert(f.id, move s)
+    param_closures.insert(f.id, move pcl)
+    sum_changed || global_changed
+}
+
+/// Join outgoing edge argument types and closure target sets into `target`'s block params.
+priv fn ipa_sum_join_edge_args(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    val_types: Map<u64, SemaTypeInfo>,
+    val_closures: Map<u64, ClosureTargetSet>,
+    mut bp_types: Map<u64, SemaTypeInfo>,
+    mut bp_closures: Map<u64, ClosureTargetSet>,
+) -> bool {
+    let ti = bb_idx.lookup(target) ?? { return false }
+    let tbb = f.blocks[ti]
+    let limit = if args.len() < tbb.params.len() { args.len() } else { tbb.params.len() }
+    let changed = false
+    for k in 0..limit {
+        let pv = tbb.params[k].val
+        let av = args[k]
+        let at = val_types.lookup(av) ?? ipa_sum_never_type_info()
+        let prev_t = bp_types.lookup(pv) ?? ipa_sum_never_type_info()
+        let next_t = ipa_join_type_info(prev_t, at)
+        if !ipa_sum_type_info_eq(prev_t, next_t) {
+            bp_types.insert(pv, next_t)
+            changed = true
+        }
+        let ac = val_closures.lookup(av) ?? .Empty
+        let prev_c = bp_closures.lookup(pv) ?? .Empty
+        let next_c = ipa_sum_closure_join(prev_c, ac)
+        if !ipa_sum_closure_eq(prev_c, next_c) {
+            bp_closures.insert(pv, move next_c)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Build whole-module interprocedural function summaries using iterative Tarjan
+/// SCC decomposition (bottom-up topological order) and a bounded monotonic fixpoint solver.
+pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
+    let cat = build_intrinsic_catalog()
+    let n = m.functions.len()
+
+    let fn_to_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        fn_to_idx.insert(m.functions[i].id, i)
+    }
+
+    let (mod_cell_mut, cell_ids) = ipa_sum_compute_mod_cell_mutability(m)
+    let (adj, self_rec, addr_taken) = ipa_sum_extract_call_graph(m, fn_to_idx)
+    let (sccs, fn_to_scc) = ipa_sum_tarjan_sccs(m, adj)
+
+    // Determine which functions are strictly internal and have >= 1 direct caller
+    // (their parameter types/closures can be soundly refined from known call sites).
+    let has_direct_caller: Map<u64, bool> = Map.new()
+    for i in 0..n {
+        for ti in adj[i] {
+            has_direct_caller.insert(m.functions[ti].id, true)
+        }
+    }
+
+    let internal_params: Map<u64, bool> = Map.new()
+    let summaries: Map<u64, FnSummary> = Map.new()
+    let param_closures: Map<u64, Vec<ClosureTargetSet>> = Map.new()
+    let dyn_ti = ipa_sum_dyn_type_info()
+    let never_ti = ipa_sum_never_type_info()
+
+    for i in 0..n {
+        let f = m.functions[i]
+        let is_entry = match m.entry_fn_id {
+            .Some(eid) => f.id == eid,
+            .None => false,
+        }
+        let is_init = match m.module_init_fn_id {
+            .Some(mid) => f.id == mid,
+            .None => false,
+        }
+        let escapes = addr_taken.lookup(f.id) ?? false
+        let called_directly = has_direct_caller.lookup(f.id) ?? false
+        let can_refine_params = !f.is_exported && !is_entry && !is_init && !escapes && called_directly
+        internal_params.insert(f.id, can_refine_params)
+
+        let init_param = if can_refine_params { never_ti } else { dyn_ti }
+        let scc_id = fn_to_scc.lookup(f.id) ?? 0u32
+        let scc_rec = scc_id.to_u64() < sccs.len() && sccs[scc_id.to_u64()].len() > 1u64
+        let s = ipa_sum_fn_summary_empty(f, init_param, never_ti)
+        s.is_recursive = scc_rec || self_rec[i]
+        s.scc_id = scc_id
+        summaries.insert(f.id, move s)
+
+        let pcl: Vec<ClosureTargetSet> = []
+        let init_pcl: ClosureTargetSet = if can_refine_params { .Empty } else { .Unknown }
+        for _ in 0..f.param_count {
+            pcl.push(ipa_sum_closure_clone(init_pcl))
+        }
+        param_closures.insert(f.id, move pcl)
+    }
+
+    let mod_cell_types: Map<u32, SemaTypeInfo> = Map.new()
+    let mod_cell_closures: Map<u32, ClosureTargetSet> = Map.new()
+    for cid in cell_ids {
+        let mut_kind = mod_cell_mut.lookup(cid) ?? .Mutable
+        if mut_kind == .ConstInit {
+            mod_cell_types.insert(cid, never_ti)
+            mod_cell_closures.insert(cid, .Empty)
+        } else {
+            mod_cell_types.insert(cid, dyn_ti)
+            mod_cell_closures.insert(cid, .Unknown)
+        }
+    }
+
+    let call_site_targets: Map<u64, ClosureTargetSet> = Map.new()
+
+    let converged = for iter in 0..IPA_SUM_MAX_ITERS {
+        let _ = iter
+        let round_changed = false
+        for scc_idx in 0..sccs.len() {
+            let scc = sccs[scc_idx]
+            let scc_changed = true
+            let scc_iters: u32 = 0u32
+            while scc_changed && scc_iters < IPA_SUM_MAX_ITERS {
+                scc_changed = false
+                scc_iters += 1u32
+                for fid in scc {
+                    if fn_to_idx.lookup(fid) is .Some(fi) {
+                        let is_rec = scc.len() > 1u64 || self_rec[fi]
+                        let ch = ipa_sum_analyze_func(
+                            m.functions[fi],
+                            cat,
+                            is_rec,
+                            scc_idx.to_u32(),
+                            internal_params,
+                            mut summaries,
+                            mut param_closures,
+                            mut call_site_targets,
+                            mod_cell_mut,
+                            mut mod_cell_types,
+                            mut mod_cell_closures,
+                        )
+                        if ch {
+                            scc_changed = true
+                            round_changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !round_changed {
+            break true
+        }
+    } else {
+        false
+    }
+
+    // Sound finalization: if fixpoint hit the iteration cap, widen unresolved summaries.
+    if !converged {
+        for i in 0..n {
+            let fid = m.functions[i].id
+            if summaries.lookup(fid) is .Some(s) {
+                for pt in mut s.param_types {
+                    pt = dyn_ti
+                }
+                s.ret_type = dyn_ti
+                s.returned_closures = .Unknown
+                s.effects = s.effects | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                ipa_sum_sync_flags(mut s)
+                summaries.insert(fid, move s)
+            }
+        }
+    } else {
+        // Any parameter still at bottom (e.g. unreachable self-recursive cycle)
+        // widens soundly to `Dynamic` (along with its return/effects).
+        for i in 0..n {
+            let fid = m.functions[i].id
+            if summaries.lookup(fid) is .Some(s) {
+                let touched = false
+                for pt in mut s.param_types {
+                    if pt.ty == .Never && pt.prov == .Proven {
+                        pt = dyn_ti
+                        touched = true
+                    }
+                }
+                if touched {
+                    s.ret_type = dyn_ti
+                    s.returned_closures = .Unknown
+                    s.effects = s.effects | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                    ipa_sum_sync_flags(mut s)
+                    summaries.insert(fid, move s)
+                }
+            }
+        }
+    }
+
+    SummaryDb {
+        summaries: move summaries,
+        sccs: move sccs,
+        fn_to_scc: move fn_to_scc,
+        call_site_targets: move call_site_targets,
+        mod_cell_mutability: move mod_cell_mut,
+    }
+}
