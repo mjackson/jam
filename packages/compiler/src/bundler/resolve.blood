@@ -17,6 +17,11 @@ pub struct ModuleVfs {
     pub files: Map<str, str> = Map.new()
     pub spec_map: Map<str, str> = Map.new()
     pub spec_overrides: Map<str, str> = Map.new()
+    /// Mapping from canonical module path to discovered sibling `.d.ts`/`.d.mts`/`.d.cts` path
+    /// (mirroring Bun's `FileRole::TypesOnly` attachment without bundling declaration files).
+    pub dts_map: Map<str, str> = Map.new()
+    /// Declaration-only paths loaded purely for `.Hinted` semantic signatures.
+    pub types_only_files: Set<str> = Set.new()
     pub entry_canonical: str = ""
     pub workspace_root: str = ""
     pub max_modules_exceeded: bool = false
@@ -94,6 +99,136 @@ pub fn vfs_exists(vfs: ModuleVfs, path: str) -> bool {
 pub fn vfs_read(vfs: ModuleVfs, path: str) -> Option<str> {
     let norm = if is_stub_path(path) || is_builtin_path(path) { path.clone() } else { std.path.normalize(path) }
     vfs.files.lookup(norm)
+}
+
+/// Record a declaration-only file (`FileRole::TypesOnly`) in `vfs` without queuing it
+/// as a runtime module, and associate `module_path -> dts_path`.
+pub fn vfs_record_dts(mut vfs: ModuleVfs, module_path: str, dts_path: str) {
+    let norm_mod = if is_stub_path(module_path) || is_builtin_path(module_path) {
+        module_path.clone()
+    } else {
+        std.path.normalize(module_path)
+    }
+    let norm_dts = std.path.normalize(dts_path)
+    vfs.types_only_files.insert(norm_dts.clone())
+    vfs.dts_map.insert(move norm_mod, move norm_dts)
+}
+
+/// Return `true` iff `path` has a TypeScript declaration extension (`.d.ts`, `.d.mts`, `.d.cts`).
+pub fn is_dts_path(path: str) -> bool {
+    path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+/// Candidate sibling declaration file paths for a resolved JS/TS module path.
+priv fn build_sibling_dts_candidates(vfs: ModuleVfs, module_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_stub_path(module_path) || is_builtin_path(module_path) || module_path.ends_with(".json") {
+        return move out
+    }
+    let norm = std.path.normalize(module_path)
+    if is_dts_path(norm) {
+        out.push(norm)
+        return move out
+    }
+    if norm.ends_with(".js") {
+        let stem = norm[0..norm.len() - 3]
+        out.push("${stem}.d.ts")
+        out.push("${stem}.d.mts")
+        out.push("${stem}.d.cts")
+    } else if norm.ends_with(".jsx") {
+        let stem = norm[0..norm.len() - 4]
+        out.push("${stem}.d.ts")
+    } else if norm.ends_with(".mjs") {
+        let stem = norm[0..norm.len() - 4]
+        out.push("${stem}.d.mts")
+        out.push("${stem}.d.ts")
+    } else if norm.ends_with(".cjs") {
+        let stem = norm[0..norm.len() - 4]
+        out.push("${stem}.d.cts")
+        out.push("${stem}.d.ts")
+    }
+    // Also check package.json `types` / `typings` / `exports["."].types` when the file is
+    // inside a package directory (e.g. `node_modules/pkg/index.js` or `dist/index.js`).
+    if resolve_package_dts_path_for_file(vfs, norm) is .Some(pkg_dts) {
+        out.push(move pkg_dts)
+    }
+    move out
+}
+
+priv fn resolve_package_dts_path_for_file(vfs: ModuleVfs, file_path: str) -> Option<str> {
+    for dir in ancestor_dirs(file_path) {
+        if is_inside_node_modules_dir(dir) { break }
+        let pj_path = std.path.normalize(std.path.join(dir, "package.json"))
+        if vfs_read(vfs, pj_path) is .Some(pj) {
+            let fields = resolve_pkg_json_dts_fields(pj)
+            let cands: Vec<str> = []
+            if fields.aot_types is .Some(s) { cands.push(move s) }
+            if fields.exports_types is .Some(s) { cands.push(move s) }
+            if fields.types is .Some(s) { cands.push(move s) }
+            if fields.typings is .Some(s) { cands.push(move s) }
+            for rel in cands {
+                if safe_pkg_relative_target(dir, rel) is .Some(full) {
+                    return .Some(move full)
+                }
+            }
+            break
+        }
+    }
+    .None
+}
+
+priv fn try_load_sibling_dts_fs(
+    mut vfs: ModuleVfs,
+    roots: ResolveRoots,
+    module_path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(module_path)
+    if vfs.dts_map.lookup(norm) is .Some(existing) {
+        return .Some(move existing)
+    }
+    if is_stub_path(norm) || is_builtin_path(norm) || norm.ends_with(".json") {
+        return .None
+    }
+    // Ensure owning package.json is loaded so `types`/`typings`/`exports["."].types` is visible.
+    let _ = load_owning_package_json(mut vfs, roots, norm)
+    let cands = build_sibling_dts_candidates(vfs, norm)
+    for cand in cands {
+        if !in_either_root(roots, cand) { continue }
+        if vfs_exists(vfs, cand) {
+            vfs_record_dts(mut vfs, norm, cand)
+            return .Some(cand.clone())
+        }
+        if fs_read_utf8_if_exists(roots.canonical, cand) is .Some((real_dts, text)) {
+            if !vfs_exists(vfs, real_dts) {
+                vfs_add(mut vfs, real_dts, text)
+            }
+            vfs_record_dts(mut vfs, norm, real_dts)
+            return .Some(move real_dts)
+        }
+    }
+    .None
+}
+
+/// Resolve an adjacent or `package.json`-declared `.d.ts` file for `module_path` in `vfs`.
+pub fn vfs_resolve_sibling_dts(vfs: ModuleVfs, module_path: str) -> Option<str> {
+    if is_stub_path(module_path) || is_builtin_path(module_path) || module_path.ends_with(".json") {
+        return .None
+    }
+    let norm = std.path.normalize(module_path)
+    if vfs.dts_map.lookup(norm) is .Some(hit) {
+        if vfs_exists(vfs, hit) { return .Some(move hit) }
+    }
+    for cand in build_sibling_dts_candidates(vfs, norm) {
+        if vfs_exists(vfs, cand) { return .Some(cand.clone()) }
+        if !is_dts_path(cand) {
+            let exts = [".d.ts", ".d.mts", ".d.cts", "/index.d.ts"]
+            for ext in exts {
+                let p = std.path.normalize("${cand}$ext")
+                if vfs_exists(vfs, p) { return .Some(move p) }
+            }
+        }
+    }
+    .None
 }
 
 priv fn spec_cache_key(from_file: str, specifier: str, is_require: bool) -> str {
@@ -1038,9 +1173,10 @@ pub fn vfs_load_entry_graph_with_options(
         q_idx += 1
         if seen.contains(cur) { continue }
         seen.insert(cur.clone())
-        if is_stub_path(cur) || is_builtin_path(cur) { continue }
+        if is_stub_path(cur) || is_builtin_path(cur) || is_dts_path(cur) { continue }
         // Ensure owning package.json is loaded in VFS for accurate detect_module_kind.
         let _ = load_owning_package_json(mut vfs, roots, cur)
+        let _ = try_load_sibling_dts_fs(mut vfs, roots, cur)
         let src = vfs_read(vfs, cur) ?? { continue }
         let kind = detect_module_kind(vfs, cur, src)
         if kind == .Json { continue }
@@ -1057,7 +1193,8 @@ pub fn vfs_load_entry_graph_with_options(
             for (spec, is_req, _) in specs {
                 if load_fs_specifier(mut vfs, roots, cur, spec, is_req) is .Some(hit) {
                     vfs_record_resolution(mut vfs, cur, spec, is_req, hit)
-                    if !seen.contains(hit) {
+                    let _ = try_load_sibling_dts_fs(mut vfs, roots, hit)
+                    if !seen.contains(hit) && !is_dts_path(hit) {
                         queue.push(move hit)
                     }
                 }
@@ -1069,7 +1206,8 @@ pub fn vfs_load_entry_graph_with_options(
                     if !(spec.starts_with("./") || spec.starts_with("../")) { continue }
                     if load_fs_specifier(mut vfs, roots, cur, spec, false) is .Some(hit) {
                         vfs_record_resolution(mut vfs, cur, spec, false, hit)
-                        if !seen.contains(hit) {
+                        let _ = try_load_sibling_dts_fs(mut vfs, roots, hit)
+                        if !seen.contains(hit) && !is_dts_path(hit) {
                             queue.push(move hit)
                         }
                     }
