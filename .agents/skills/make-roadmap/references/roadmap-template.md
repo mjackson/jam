@@ -1,14 +1,14 @@
-# Ephemeral Multi-Agent Roadmap Template
+# Multi-Agent Working Roadmap Template
 
 Use this template when creating `<repo-root>/<TOPIC>_ROADMAP.md`. Replace all `<...>` placeholders with concrete, verified repo paths, task IDs, commands, and constraints. Remove these two instruction lines from the generated file.
 
 > Note: Links inside the generated `<TOPIC>_ROADMAP.md` are relative to the repository root (for example, `.agents/skills/parallel-swarm/SKILL.md`).
 
 ```markdown
-# <Topic Title> — Temporary Multi-Agent Roadmap
+# <Topic Title> — Working Multi-Agent Roadmap
 
-> **TEMPORARY COORDINATION FILE — DO NOT COMMIT.**
-> Never `git add` or commit `<repo-root>/<TOPIC>_ROADMAP.md` (avoid `git add -A` / `git add .` in the primary checkout). Delete this file once every task below is `[x]` on `origin/main`.
+> **UNTRACKED WORKING DOCUMENT — DO NOT COMMIT (AND DO NOT DELETE ON COMPLETION).**
+> Never `git add` or commit `<repo-root>/<TOPIC>_ROADMAP.md` (avoid `git add -A` / `git add .` in the primary checkout). This is a **living, writable working document** — not a rigid spec — where agents should post notes and feedback for other agents and evolve tasks, scope, or ordering as needed (while respecting `AGENTS.md` guardrails and human-approval gates). Leave this file in place when work finishes so the user can inspect what was done.
 > Related context / research: `<optional absolute path or doc link, or remove this line>`
 
 **Goal:** <1–2 sentences describing the concrete outcome and acceptance bar.>
@@ -18,11 +18,13 @@ Use this template when creating `<repo-root>/<TOPIC>_ROADMAP.md`. Replace all `<
 
 ## Multi-Agent Coordination Protocol (Read First)
 
-### 1. Single Canonical Board
-- There is **one** source of truth for task claims, status, and findings: **`<repo-root>/<TOPIC>_ROADMAP.md`**.
+### 1. Writable Living Document (Single Canonical Copy)
+- There is **one** source of truth for task claims, status, notes, and findings: **`<repo-root>/<TOPIC>_ROADMAP.md`**.
 - Always read and update **this exact path** — never edit a copy inside a sibling worktree.
 - If a subagent is sandboxed to its own worktree, the **orchestrator** updates this file on its behalf immediately on dispatch and on landing.
-- Re-read the relevant lines immediately before editing a checkbox or appending a finding so sibling updates are not clobbered.
+- Re-read the relevant lines immediately before editing a checkbox or appending a note/finding so sibling updates are not clobbered.
+- **Writable by agents:** Treat this document as a shared workspace, not a read-only spec. Actively write handoff notes, gotchas, review feedback, and plan adjustments into **Agent Notes, Feedback & Plan Evolution** so peer and downstream agents benefit.
+- **Evolve the plan as needed:** Tasks, `Touch scope:`, and deliverables are a concrete starting plan, not a prescriptive contract. When live code reveals a cleaner design, missing prerequisite, or obsolete task, update the roadmap in place (split, merge, add, reorder, or mark superseded tasks) and log a short note explaining why under **Agent Notes, Feedback & Plan Evolution**.
 
 ### 2. Checkbox & Claim Syntax
 - `[ ]` **Open** — Eligible to claim *only* when every task in `Depends on:` is `[x]`.
@@ -82,7 +84,7 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 | `<e.g. packages/runtime/c/aot_abi.{h,c}>` | `<e.g. 2.1>` | `<Serialized; single ABI version bump only in Task X.Y>` |
 | `<e.g. tools/aot_conformance/ratchet.json>` | `<All conformance tasks>` | `<Bump floor ONCE on the wave integration branch>` |
 
-Keep edits strictly inside each task's `Touch scope:`. If a change is needed in another claimed task's file, mark `[!]` or coordinate via the orchestrator first.
+`Touch scope:` is the initial ownership boundary to prevent silent merge conflicts. If implementation needs a different split or file, coordinate with any active owner (or mark `[!]`), update `Touch scope:` / the conflict map in place, and log the adjustment under **Agent Notes, Feedback & Plan Evolution**.
 
 ---
 
@@ -134,18 +136,32 @@ Keep edits strictly inside each task's `Touch scope:`. If a change is needed in 
 
 ---
 
-## Stage <N> — Final Validation, Ratchet Lock-In & Cleanup
+## Stage <N> — Final Validation, Ratchet Lock-In & Wrap-Up
 *Sequential closing gate after all implementation stages land.*
 
-- [ ] **<N>.1 Lock ratchets, update docs/changelog, verify & delete roadmap**
+- [ ] **<N>.1 Lock ratchets, update docs/changelog, verify & finalize roadmap**
   - **Depends on:** <All prior required task IDs>
   - **Touch scope:** `<ratchet.json if tightening>`, `docs/` *(via `.agents/skills/update-docs/SKILL.md`)*, `.changes/` *(via `.agents/skills/make-changes/SKILL.md` if user-facing)*
   - **Deliverables:**
     - Tighten applicable monotonic ratchets (never loosen).
     - Update affected docs and add `.changes/` entry if user-facing.
     - Pass scoped verification covering changed files cleanly after final rebase and confirm every job/test touched by this roadmap passes on `origin/main` CI.
-    - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every task above is `[x]` and `origin/main` CI is green (if `CI Gate` is red solely due to a verified pre-existing/unrelated failure on `main`, report the exact failing job(s) and ask the user before deleting).
+    - Finalize `<repo-root>/<TOPIC>_ROADMAP.md` in place (**do not delete it**): ensure all completed tasks are `[x]` with landed SHAs (and any deferred or superseded tasks are clearly labeled), record final verification/CI status and a brief wrap-up summary in **Agent Notes, Feedback & Plan Evolution**, and leave the file intact for user inspection.
   - **Verify:** `<scoped verification command(s) for final diff>` + confirm `origin/main` CI green
+
+---
+
+## Agent Notes, Feedback & Plan Evolution
+*A shared writable space for agents to leave notes for each other, review feedback, and evolve this roadmap as work progresses. Keep entries short, actionable, and tagged with agent/task ID.*
+
+### Cross-Agent Notes & Feedback
+- *(Post handoff notes, review feedback, interface caveats, or hints for peer and downstream agents, e.g. `- [2026-12-30 | @agent | 1.1] Note for 2.1: ...`.)*
+
+### Plan Adjustments & Scope Evolution
+- *(Log when tasks are added, split, merged, reordered, or superseded, with a brief reason why.)*
+
+### Wrap-Up Summary
+- *(Filled in during Stage <N>: final verification and `origin/main` CI status, highlights of what landed, and any remaining follow-ups for the user.)*
 
 ---
 
@@ -178,6 +194,6 @@ flowchart TD
 
     T11 --> T21
     T12 --> T21
-    T21 --> SN["Stage <N>: Ratchets + Verify + Cleanup"]
+    T21 --> SN["Stage <N>: Ratchets + Verify + Wrap-Up"]
 ```
 ```

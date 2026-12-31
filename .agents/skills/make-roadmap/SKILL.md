@@ -1,9 +1,10 @@
 ---
 name: make-roadmap
 description: >-
-  Generate an ephemeral, uniquely named multi-agent roadmap document at the
-  repository root from a prompt or feature idea, encoding task ordering,
-  parallelism, dependencies, verification gates, and a shared findings log for
+  Generate an untracked, uniquely named living multi-agent roadmap document at
+  the repository root from a prompt or feature idea, capturing initial task
+  ordering, parallelism, dependencies, verification gates, and a shared
+  writable space for agent notes, feedback, and plan evolution during
   long-running autonomous execution. Use when planning a multi-step or
   multi-hour engineering effort that an orchestrator agent will execute and
   land.
@@ -11,17 +12,17 @@ description: >-
 
 # Make Roadmap
 
-Turn a prompt or engineering idea into a self-contained, **ephemeral** Markdown roadmap at the repository root (`<TOPIC>_ROADMAP.md`) that coordinates parallel sibling `git worktree`s, encodes strict task ordering and hotspot ownership, captures findings as work progresses, and is deleted once every task lands on `origin/main`.
+Turn a prompt or engineering idea into an untracked **working** Markdown roadmap at the repository root (`<TOPIC>_ROADMAP.md`) that proposes initial task ordering and hotspot ownership for parallel sibling `git worktree`s, serves as a writable shared notebook where agents post notes, feedback, and plan adjustments as work progresses, and **stays in place** after completion so the user can inspect what was done.
 
 Use [references/roadmap-template.md](./references/roadmap-template.md) as the structural template for every generated roadmap.
 
 ## Overview
 
 - **Canonical, untracked file:** `<repo-root>/<TOPIC>_ROADMAP.md` (UPPER_SNAKE_CASE).
-- **Dual purpose:**
-  1. **Execution DAG:** Ordered stages, parallel groups, sequential gates, exact `Touch scope:`, concrete deliverables, and scoped `Verify:` commands.
-  2. **Shared synchronization board & findings log:** Live checkbox state (`[ ]`, `[~]`, `[x]`, `[!]`), claim metadata, discovered bugs, architectural decisions, and measurements shared across agents.
-- **Ephemeral lifecycle:** Never `git add` or commit `<TOPIC>_ROADMAP.md`. Delete it in the final stage once every task is `[x]` on `origin/main`.
+- **Living working document (not a rigid spec):**
+  1. **Evolvable starting plan:** Proposed stages, parallel groups, sequential gates, `Touch scope:`, concrete deliverables, and scoped `Verify:` commands that agents should refine, split, merge, reorder, or extend as live code and findings warrant (while upholding `AGENTS.md` guardrails and human-approval boundaries).
+  2. **Writable shared workspace & history:** Live checkbox state (`[ ]`, `[~]`, `[x]`, `[!]`), claim metadata, landed SHAs, agent-to-agent notes and feedback, plan-evolution log, discovered bugs, architectural decisions, and measurements shared across agents and preserved for the user.
+- **Untracked, retained for inspection:** Never `git add` or commit `<TOPIC>_ROADMAP.md`, and **do not delete it** when the swarm finishes. Finalize it in place with landed SHAs, notes, and verification status so the user can inspect the completed work and decide when to remove it.
 
 ---
 
@@ -45,7 +46,7 @@ Ask targeted clarifying questions **only** if genuine scope or product ambiguity
 
 ---
 
-## Step 2 — Choose a Unique Ephemeral Filename
+## Step 2 — Choose a Unique Untracked Filename
 
 - Name the file `<TOPIC>_ROADMAP.md` in UPPER_SNAKE_CASE at the repository root (e.g., `OUTBOUND_FETCH_ROADMAP.md`, `LINUX_ISOLATION_ROADMAP.md`).
 - Verify uniqueness against the repo root directory listing. If a roadmap for the same topic already exists, ask whether to update it or disambiguate with a qualifier or date (e.g., `OUTBOUND_FETCH_V2_ROADMAP.md`).
@@ -55,7 +56,7 @@ Ask targeted clarifying questions **only** if genuine scope or product ambiguity
 
 ## Step 3 — Decompose into Stages, Parallel Groups & Sequential Gates
 
-Organize work into numbered **Stages** (`Stage 1`, `Stage 2`, ..., final validation and cleanup stage) using hierarchical task IDs (`1.1`, `1.2`, `2.1`, ...).
+Organize work into numbered **Stages** (`Stage 1`, `Stage 2`, ..., final validation and wrap-up stage) using hierarchical task IDs (`1.1`, `1.2`, `2.1`, ...).
 
 Inside every stage, explicitly distinguish:
 - **Parallel Group `<stage>A` / `<stage>B`** — tasks with disjoint `Touch scope:` that can run concurrently in isolated sibling `git worktree`s.
@@ -67,6 +68,8 @@ Every task item must include all five fields:
 - **`Touch scope:`** real repo paths verified to exist, marking brand-new files `*(new)*`, with explicit coordination notes for any shared file
 - **`Deliverables:`** concrete symbols, data structures, invariants, `pkg/verify` specs, edge cases, and tests (avoid vague bullets like "improve X")
 - **`Verify:`** fast, scoped inner-loop commands matching `Makefile` / [project-goals](../project-goals/SKILL.md) *(note: `blood test -k <substr>` filters **test titles**, not filenames — name tests with the module prefix and verify `executed > 0` to prevent silent false-green checks)*
+
+Treat the roadmap as a **working document, not a prescriptive script**: tasks, `Touch scope:`, and deliverables provide a concrete starting plan to unblock parallel work, and agents should adapt them in place as discoveries arise (logging adjustments under **Agent Notes, Feedback & Plan Evolution**).
 
 ### Mandatory Jam Decomposition Rules
 
@@ -90,7 +93,7 @@ Every task item must include all five fields:
    - Locking monotonic ratchets (if applicable)
    - Running [update-docs](../update-docs/SKILL.md) and [make-changes](../make-changes/SKILL.md) for user-facing changes
    - Passing scoped wave verification after the final rebase and confirming every job/test touched by the roadmap passes on `origin/main` CI
-   - Deleting the ephemeral `<TOPIC>_ROADMAP.md` file once every checkbox is `[x]` and `origin/main` CI is green (if `CI Gate` is red solely due to a verified pre-existing/unrelated failure on `main`, report the exact failing job(s) and ask the user before deleting `<TOPIC>_ROADMAP.md`)
+   - Finalizing `<TOPIC>_ROADMAP.md` in place (**never deleting it**): ensure every completed task is `[x]` with its landed SHA (and any deferred or superseded tasks are clearly marked), record final verification/CI status and a brief wrap-up summary in **Agent Notes, Feedback & Plan Evolution**, and leave the file at the repo root for the user to inspect (noting any pre-existing/unrelated CI failure if `CI Gate` is red)
 
 ---
 
@@ -98,8 +101,8 @@ Every task item must include all five fields:
 
 Write the completed roadmap to `<repo-root>/<TOPIC>_ROADMAP.md` using [references/roadmap-template.md](./references/roadmap-template.md):
 
-1. Fill in the ephemeral warning banner with the exact canonical absolute path.
-2. Pre-seed **Findings, Decisions & Follow-Ups** with key discoveries, constraints, or assumptions observed during Step 1.
+1. Fill in the untracked working-document banner with the exact canonical absolute path.
+2. Pre-seed **Findings, Decisions & Follow-Ups** with key discoveries, constraints, or assumptions observed during Step 1, and leave **Agent Notes, Feedback & Plan Evolution** ready for agents to write into.
 3. Add a Mermaid `flowchart TD` **Dependency Graph** using `subgraph` blocks per stage and quoted node labels (e.g., `T11["1.1 Short Label"]`).
 
 Before finishing, run this self-check:
@@ -118,6 +121,6 @@ Respond concisely with:
 2. A short overview: number of stages/tasks, parallel capacity vs. critical path, and any flagged human-approval gates.
 3. A ready-to-paste launch prompt the user can pass to an orchestrator agent with `/goal`, instructing it to:
    - Read `<repo-root>/<TOPIC>_ROADMAP.md`, `.agents/skills/parallel-swarm/SKILL.md`, and `.agents/skills/land-changes/SKILL.md`.
-   - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), keeping `<repo-root>/<TOPIC>_ROADMAP.md` updated as the single canonical board (checkboxes, claim tags, landed SHAs, and **Findings, Decisions & Follow-Ups**).
+   - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), treating `<repo-root>/<TOPIC>_ROADMAP.md` as a writable living working document — updating checkboxes, claim tags, and landed SHAs, posting cross-agent notes, feedback, and plan adjustments in **Agent Notes, Feedback & Plan Evolution**, and evolving tasks when discoveries warrant (while respecting `AGENTS.md` guardrails).
    - Land cohesive waves onto `origin/main` after scoped wave verification and a 2-auditor adversarial pass (leaving full-workspace CI checks to `origin/main` CI), pausing at any flagged human-approval gate.
-   - Delete `<repo-root>/<TOPIC>_ROADMAP.md` once every item is `[x]` and verified on `origin/main`.
+   - Leave `<repo-root>/<TOPIC>_ROADMAP.md` in place when finished (**do not delete it**), finalized with `[x]` statuses, landed SHAs, CI status, and a wrap-up summary so the user can inspect what was done.
