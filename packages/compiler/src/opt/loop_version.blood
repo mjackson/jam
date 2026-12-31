@@ -1,0 +1,1548 @@
+namespace jam_compiler
+
+// Stage 3 Optimization Pass — Loop Versioning with Side-Effect-Free Iteration Restart.
+//
+// Detects single-header reducible natural loops containing speculative guards
+// (`TypeGuard` + `CondBr` or `Hinted` scalar/shape ops on guardable values).
+// When the prefix from loop header up to the guard is strictly side-effect-free
+// and the loop fits within clone budgets, clones the loop into:
+//   - a fast loop (entry-guarded with `.Proven` `Narrow`/`UnboxJsVal` values;
+//     loop-invariant guards hoisted into a pre-header), and
+//   - the original unmodified generic fallback loop.
+// Any guard failure at iteration entry branches cleanly to the fallback loop
+// header with the EXACT unmodified loop-header block parameters so iteration `k`
+// restarts identically from the start with zero prior side effects.
+//
+// Invariant P2: `CheckInterrupt` preemption polls are preserved in BOTH the
+// fast loop and the fallback loop — never deleted or hoisted out of a loop.
+
+pub const OPT_LV_MAX_CLONE_INSTS: u64 = 128u64
+pub const OPT_LV_MAX_LOOPS_PER_FN: u64 = 8u64
+pub const OPT_LV_MAX_GUARDS_PER_LOOP: u64 = 4u64
+
+const OPT_LV_DISALLOWED_CALL_EFFECTS: u32 =
+    EFFECT_WRITES_HEAP
+    | EFFECT_IO
+    | EFFECT_MAY_THROW
+    | EFFECT_MUTATES_MOD_CELL
+
+@derive(Copy)
+pub struct OptLvStats {
+    pub loops_detected: u64
+    pub loops_versioned: u64
+    pub hoisted_guards: u64
+    pub restart_edges: u64
+    pub skipped_side_effect: u64
+    pub skipped_budget: u64
+}
+
+@derive(Eq)
+struct OptLvGuardSpec {
+    src: u64
+    kind: SsaGuardKind
+    target_ty: SsaType
+    is_invariant: bool
+    header_param_idx: u64
+    orig_guard_dst: Option<u64>
+    orig_cond_bb: Option<u64>
+    orig_cond_then_bb: u64
+}
+
+struct OptLvLoopInfo {
+    header_idx: u64
+    header_id: u64
+    body_idxs: Vec<u64>
+    body_set: Set<u64>
+    inst_count: u64
+    has_unwind: bool
+}
+
+struct OptLvCfg {
+    bb_idx: Map<u64, u64>
+    norm_preds: Vec<Vec<u64>>
+    exc_preds: Vec<Vec<u64>>
+    norm_succs: Vec<Vec<u64>>
+    reachable: Vec<bool>
+    dom: Vec<u64>
+    words: u64
+}
+
+struct OptLvValInfo {
+    def_bb_idx: Map<u64, u64>
+    tv: Map<u64, SsaTypedVal>
+}
+
+priv fn opt_lv_dom_has(dom: Vec<u64>, words: u64, bi: u64, bit: u64) -> bool {
+    let w = bit / 64u64
+    let mask = 1u64 << (bit % 64u64)
+    (dom[bi * words + w] & mask) != 0u64
+}
+
+priv fn opt_lv_add_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn opt_lv_build_cfg(f: SsaFunc) -> OptLvCfg {
+    let n = f.blocks.len()
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        bb_idx.insert(f.blocks[i].id, i)
+    }
+
+    let norm_preds: Vec<Vec<u64>> = []
+    let exc_preds: Vec<Vec<u64>> = []
+    let norm_succs: Vec<Vec<u64>> = []
+    let all_succs: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        norm_preds.push([])
+        exc_preds.push([])
+        norm_succs.push([])
+        all_succs.push([])
+    }
+
+    for i in 0..n {
+        let b = f.blocks[i]
+        if b.unwind_target is .Some(ut) {
+            if bb_idx.lookup(ut) is .Some(ti) {
+                opt_lv_add_unique_u64(mut all_succs[i], ti)
+                opt_lv_add_unique_u64(mut exc_preds[ti], i)
+            }
+        }
+        match b.term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) {
+                    opt_lv_add_unique_u64(mut norm_succs[i], ti)
+                    opt_lv_add_unique_u64(mut all_succs[i], ti)
+                    opt_lv_add_unique_u64(mut norm_preds[ti], i)
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) {
+                    opt_lv_add_unique_u64(mut norm_succs[i], ti)
+                    opt_lv_add_unique_u64(mut all_succs[i], ti)
+                    opt_lv_add_unique_u64(mut norm_preds[ti], i)
+                }
+                if bb_idx.lookup(else_bb) is .Some(ei) {
+                    opt_lv_add_unique_u64(mut norm_succs[i], ei)
+                    opt_lv_add_unique_u64(mut all_succs[i], ei)
+                    opt_lv_add_unique_u64(mut norm_preds[ei], i)
+                }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx.lookup(c.target) is .Some(ti) {
+                        opt_lv_add_unique_u64(mut norm_succs[i], ti)
+                        opt_lv_add_unique_u64(mut all_succs[i], ti)
+                        opt_lv_add_unique_u64(mut norm_preds[ti], i)
+                    }
+                }
+                if bb_idx.lookup(default_bb) is .Some(di) {
+                    opt_lv_add_unique_u64(mut norm_succs[i], di)
+                    opt_lv_add_unique_u64(mut all_succs[i], di)
+                    opt_lv_add_unique_u64(mut norm_preds[di], i)
+                }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ni) {
+                    opt_lv_add_unique_u64(mut norm_succs[i], ni)
+                    opt_lv_add_unique_u64(mut all_succs[i], ni)
+                    opt_lv_add_unique_u64(mut norm_preds[ni], i)
+                }
+                if bb_idx.lookup(unwind_bb) is .Some(ui) {
+                    opt_lv_add_unique_u64(mut all_succs[i], ui)
+                    opt_lv_add_unique_u64(mut exc_preds[ui], i)
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    let reachable: Vec<bool> = []
+    for _ in 0..n { reachable.push(false) }
+    if n > 0u64 {
+        let work: Vec<u64> = [0u64]
+        reachable[0] = true
+        while !work.is_empty() {
+            let u = work.pop() ?? 0u64
+            for v in all_succs[u] {
+                if !reachable[v] {
+                    reachable[v] = true
+                    work.push(v)
+                }
+            }
+        }
+    }
+
+    let words = if n == 0u64 { 1u64 } else { (n + 63u64) / 64u64 }
+    let full_mask: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let dom: Vec<u64> = []
+    for i in 0..n {
+        for w in 0..words {
+            if i == 0u64 {
+                dom.push(if w == 0u64 { 1u64 } else { 0u64 })
+            } else if reachable[i] {
+                dom.push(full_mask)
+            } else {
+                dom.push(0u64)
+            }
+        }
+    }
+
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1..n {
+            if !reachable[i] { continue }
+            let has_pred = false
+            let tmp: Vec<u64> = []
+            for _ in 0..words { tmp.push(full_mask) }
+            for p in norm_preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                for w in 0..words {
+                    tmp[w] = tmp[w] & dom[p * words + w]
+                }
+            }
+            for p in exc_preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                let pw = p / 64u64
+                let pmask = 1u64 << (p % 64u64)
+                for w in 0..words {
+                    let bits = if w == pw {
+                        dom[p * words + w] & (full_mask ^ pmask)
+                    } else {
+                        dom[p * words + w]
+                    }
+                    tmp[w] = tmp[w] & bits
+                }
+            }
+            if !has_pred {
+                for w in 0..words { tmp[w] = 0u64 }
+            }
+            let sw = i / 64u64
+            tmp[sw] = tmp[sw] | (1u64 << (i % 64u64))
+            for w in 0..words {
+                let idx = i * words + w
+                if dom[idx] != tmp[w] {
+                    dom[idx] = tmp[w]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    OptLvCfg {
+        bb_idx: move bb_idx,
+        norm_preds: move norm_preds,
+        exc_preds: move exc_preds,
+        norm_succs: move norm_succs,
+        reachable: move reachable,
+        dom: move dom,
+        words,
+    }
+}
+
+priv fn opt_lv_collect_val_info(f: SsaFunc) -> OptLvValInfo {
+    let def_bb_idx: Map<u64, u64> = Map.new()
+    let tv: Map<u64, SsaTypedVal> = Map.new()
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        for p in b.params {
+            def_bb_idx.insert(p.val, i)
+            tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                def_bb_idx.insert(d, i)
+                tv.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+        if b.term is .Invoke { dst, tv: itv, .. } {
+            def_bb_idx.insert(dst, i)
+            tv.insert(dst, itv)
+        }
+    }
+    OptLvValInfo { def_bb_idx: move def_bb_idx, tv: move tv }
+}
+
+priv fn opt_lv_sync_next_val(mut f: SsaFunc) {
+    let max_val = 0u64
+    for b in f.blocks {
+        for p in b.params {
+            if p.val > max_val { max_val = p.val }
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d > max_val { max_val = d }
+            }
+        }
+        if b.term is .Invoke { dst, .. } {
+            if dst > max_val { max_val = dst }
+        }
+    }
+    if f.next_val <= max_val {
+        f.next_val = max_val + 1u64
+    }
+}
+
+priv fn opt_lv_find_loops(f: SsaFunc, cfg: OptLvCfg) -> Vec<OptLvLoopInfo> {
+    let n = f.blocks.len()
+    let headers: Vec<u64> = []
+    let latches_by_header: Map<u64, Vec<u64>> = Map.new()
+
+    for u in 0..n {
+        if !cfg.reachable[u] { continue }
+        for v in cfg.norm_succs[u] {
+            if !cfg.reachable[v] { continue }
+            if opt_lv_dom_has(cfg.dom, cfg.words, u, v) {
+                if latches_by_header.lookup(v) is .Some(ls) {
+                    let next_ls = ls.clone()
+                    opt_lv_add_unique_u64(mut next_ls, u)
+                    latches_by_header.insert(v, move next_ls)
+                } else {
+                    headers.push(v)
+                    latches_by_header.insert(v, [u])
+                }
+            }
+        }
+    }
+
+    let loops: Vec<OptLvLoopInfo> = []
+    for h_idx in headers {
+        // Cannot insert a pre-header before entry block 0.
+        if h_idx == 0u64 { continue }
+
+        let body_set: Set<u64> = Set.new()
+        let body_idxs: Vec<u64> = [h_idx]
+        body_set.insert(h_idx)
+
+        let latches = latches_by_header.lookup(h_idx) ?? []
+        let work: Vec<u64> = []
+        for l_idx in latches {
+            if !body_set.contains(l_idx) {
+                body_set.insert(l_idx)
+                body_idxs.push(l_idx)
+                work.push(l_idx)
+            }
+        }
+        while !work.is_empty() {
+            let cur = work.pop() ?? 0u64
+            for p in cfg.norm_preds[cur] {
+                if !cfg.reachable[p] { continue }
+                if !body_set.contains(p) {
+                    body_set.insert(p)
+                    body_idxs.push(p)
+                    work.push(p)
+                }
+            }
+        }
+
+        // Check single-entry reducibility and reject loops with no outside entry.
+        let irreducible = false
+        let has_outside_entry = for p in cfg.norm_preds[h_idx] {
+            if cfg.reachable[p] && !body_set.contains(p) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_outside_entry { continue }
+
+        let has_unwind = false
+        let inst_count = 0u64
+        for bi in body_idxs {
+            let b = f.blocks[bi]
+            inst_count += b.insts.len()
+            if b.unwind_target is .Some(_) {
+                has_unwind = true
+            }
+            if b.term is .Invoke { .. } {
+                has_unwind = true
+            }
+            for ep in cfg.exc_preds[bi] {
+                if cfg.reachable[ep] {
+                    has_unwind = true
+                }
+            }
+            if bi != h_idx {
+                for p in cfg.norm_preds[bi] {
+                    if cfg.reachable[p] && !body_set.contains(p) {
+                        irreducible = true
+                        break
+                    }
+                }
+            }
+            if irreducible { break }
+        }
+        if irreducible { continue }
+
+        // Keep body_idxs deterministically ordered with header first.
+        let ordered: Vec<u64> = [h_idx]
+        for bi in 0..n {
+            if bi != h_idx && body_set.contains(bi) {
+                ordered.push(bi)
+            }
+        }
+
+        loops.push(OptLvLoopInfo {
+            header_idx: h_idx,
+            header_id: f.blocks[h_idx].id,
+            body_idxs: move ordered,
+            body_set: move body_set,
+            inst_count,
+            has_unwind,
+        })
+    }
+
+    // Sort innermost loops first (ascending body size, tie-break by header index).
+    for i in 0..loops.len() {
+        let j = i
+        while j > 0u64 {
+            let prev = loops[j - 1u64]
+            let cur = loops[j]
+            let swap = if cur.body_idxs.len() != prev.body_idxs.len() {
+                cur.body_idxs.len() < prev.body_idxs.len()
+            } else {
+                cur.header_idx < prev.header_idx
+            }
+            if !swap { break }
+            loops.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    loops
+}
+
+priv fn opt_lv_guard_kind_for_type(ty: SsaType) -> Option<SsaGuardKind> {
+    match ty {
+        .Bool => .Some(.IsBool),
+        .I32 => .Some(.IsI32),
+        .F64 => .Some(.IsF64),
+        .Str => .Some(.IsStr),
+        .Null => .Some(.IsNull),
+        .Undefined => .Some(.IsUndefined),
+        .Shape { shape_id } => .Some(.IsShape { shape_id }),
+        .Array { .. } => .Some(.IsArray),
+        .Closure { .. } => .Some(.IsClosure),
+        _ => .None,
+    }
+}
+
+priv fn opt_lv_guard_target_type(kind: SsaGuardKind, hint_ty: Option<SsaType>) -> Option<SsaType> {
+    match kind {
+        .IsBool => .Some(.Bool),
+        .IsI32 => .Some(.I32),
+        .IsF64 => .Some(.F64),
+        .IsStr => .Some(.Str),
+        .IsNull => .Some(.Null),
+        .IsUndefined => .Some(.Undefined),
+        .IsShape { shape_id } => .Some(.Shape { shape_id }),
+        .IsArray => {
+            if hint_ty is .Some(.Array { elem }) {
+                .Some(.Array { elem })
+            } else {
+                .Some(.Array { elem: .Dynamic })
+            }
+        },
+        .IsClosure => {
+            if hint_ty is .Some(.Closure { lambda_set_id }) {
+                .Some(.Closure { lambda_set_id })
+            } else {
+                .Some(.Closure { lambda_set_id: 0u64 })
+            }
+        },
+        .IsShapeRange { .. } | .IsTruthy => .None,
+    }
+}
+
+priv fn opt_lv_inst_is_side_effect_free(
+    inst: SsaInst,
+    val_info: OptLvValInfo,
+    sum_db: SummaryDb,
+    cat: IntrinsicCatalog,
+) -> bool {
+    match inst {
+        .ConstUndef { .. }
+        | .ConstNull { .. }
+        | .ConstBool { .. }
+        | .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .ConstStr { .. }
+        | .LoadLocal { .. }
+        | .CellGet { .. }
+        | .ModuleGet { .. }
+        | .TypeGuard { .. }
+        | .Narrow { .. }
+        | .BoxJsVal { .. }
+        | .RcDup { .. }
+        | .CheckInterrupt => true,
+        .UnboxJsVal { guard, .. } => guard is .Some(_),
+        .BinOp { op, lhs, rhs, tv, .. } => {
+            let ltv = val_info.tv.lookup(lhs) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            let rtv = val_info.tv.lookup(rhs) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            let lti = ipa_sum_type_info_from_tv(ltv)
+            let rti = ipa_sum_type_info_from_tv(rtv)
+            let (_, eff) = ipa_sum_binop_info(op, lti, rti, tv)
+            (eff & OPT_LV_DISALLOWED_CALL_EFFECTS) == 0u32
+        },
+        .UnaryOp { op, src, tv, .. } => {
+            let stv = val_info.tv.lookup(src) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            let sti = ipa_sum_type_info_from_tv(stv)
+            let (_, eff) = ipa_sum_unaryop_info(op, sti, tv)
+            (eff & OPT_LV_DISALLOWED_CALL_EFFECTS) == 0u32
+        },
+        .FieldGet { obj, shape_id, .. } => {
+            if val_info.tv.lookup(obj) is .Some(otv) {
+                otv.prov == .Proven && otv.ty == .Shape { shape_id }
+            } else {
+                false
+            }
+        },
+        .ArrayGet { arr, idx, .. } => {
+            let atv_opt = val_info.tv.lookup(arr)
+            let itv_opt = val_info.tv.lookup(idx)
+            match (atv_opt, itv_opt) {
+                (.Some(atv), .Some(itv)) => {
+                    atv.prov == .Proven
+                        && (atv.ty is .Array { .. })
+                        && itv.prov == .Proven
+                        && ipa_sum_is_numeric_ty(itv.ty)
+                },
+                _ => false,
+            }
+        },
+        .ArrayLen { arr, .. } => {
+            if val_info.tv.lookup(arr) is .Some(atv) {
+                atv.prov == .Proven && (atv.ty is .Array { .. })
+            } else {
+                false
+            }
+        },
+        .CallDirect { fn_id, .. } => {
+            match sum_db.summaries.lookup(fn_id) {
+                .Some(s) => !s.may_throw && (s.effects & OPT_LV_DISALLOWED_CALL_EFFECTS) == 0u32,
+                .None => false,
+            }
+        },
+        .IntrinsicCall { intrinsic_id, .. } => {
+            let (eff, _, _) = ipa_sum_intrinsic_info(cat, intrinsic_id)
+            (eff & OPT_LV_DISALLOWED_CALL_EFFECTS) == 0u32
+        },
+        .StoreLocal { .. }
+        | .CellNew { .. }
+        | .CellSet { .. }
+        | .ModuleSet { .. }
+        | .NewObject { .. }
+        | .NewAotObject { .. }
+        | .IcGet { .. }
+        | .IcSet { .. }
+        | .IcGetElem { .. }
+        | .IcSetElem { .. }
+        | .IcCallMethod { .. }
+        | .FieldSet { .. }
+        | .DeleteProp { .. }
+        | .ArrayNew { .. }
+        | .ArraySet { .. }
+        | .ArrayPush { .. }
+        | .ArraySpread { .. }
+        | .MakeClosure { .. }
+        | .CallIndirect { .. }
+        | .Construct { .. }
+        | .NewClass { .. }
+        | .SuperCall { .. }
+        | .MakeAsyncFrame { .. }
+        | .Await { .. }
+        | .Yield { .. }
+        | .YieldStar { .. }
+        | .RcFree { .. }
+        | .CatchVal { .. }
+        | .IterInit { .. }
+        | .IterNext { .. }
+        | .EvalDynamic { .. } => false,
+    }
+}
+
+priv fn opt_lv_prefix_is_side_effect_free(
+    f: SsaFunc,
+    cfg: OptLvCfg,
+    lp: OptLvLoopInfo,
+    target_bb_idx: u64,
+    target_inst_idx: u64,
+    val_info: OptLvValInfo,
+    sum_db: SummaryDb,
+    cat: IntrinsicCatalog,
+) -> bool {
+    let target_b = f.blocks[target_bb_idx]
+    for k in 0..target_inst_idx {
+        if !opt_lv_inst_is_side_effect_free(target_b.insts[k], val_info, sum_db, cat) {
+            return false
+        }
+    }
+    if target_bb_idx == lp.header_idx {
+        return true
+    }
+
+    // Forward reachability from header inside loop (without leaving loop).
+    let fwd: Set<u64> = Set.new()
+    fwd.insert(lp.header_idx)
+    let fwork: Vec<u64> = [lp.header_idx]
+    while !fwork.is_empty() {
+        let u = fwork.pop() ?? 0u64
+        if u == target_bb_idx { continue }
+        for v in cfg.norm_succs[u] {
+            if v != lp.header_idx && lp.body_set.contains(v) && !fwd.contains(v) {
+                fwd.insert(v)
+                fwork.push(v)
+            }
+        }
+    }
+
+    // Backward reachability from target_bb_idx inside loop stopping at header.
+    let bwd: Set<u64> = Set.new()
+    bwd.insert(target_bb_idx)
+    let bwork: Vec<u64> = [target_bb_idx]
+    while !bwork.is_empty() {
+        let v = bwork.pop() ?? 0u64
+        if v == lp.header_idx { continue }
+        for p in cfg.norm_preds[v] {
+            if lp.body_set.contains(p) && !bwd.contains(p) {
+                bwd.insert(p)
+                bwork.push(p)
+            }
+        }
+    }
+
+    for bi in lp.body_idxs {
+        if bi == target_bb_idx { continue }
+        if !fwd.contains(bi) || !bwd.contains(bi) { continue }
+        let b = f.blocks[bi]
+        if b.term is .Throw { .. } {
+            return false
+        }
+        for inst in b.insts {
+            if !opt_lv_inst_is_side_effect_free(inst, val_info, sum_db, cat) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn opt_lv_header_param_index(h: SsaBlock, val: u64) -> Option<u64> {
+    for k in 0..h.params.len() {
+        if h.params[k].val == val {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn opt_lv_src_classification(
+    f: SsaFunc,
+    cfg: OptLvCfg,
+    lp: OptLvLoopInfo,
+    val_info: OptLvValInfo,
+    src: u64,
+    target_ty: SsaType,
+    tbl: SsaTypeTable,
+) -> Option<(bool, u64)> {
+    // Reject redundant guards when source is already proven subtype of target_ty.
+    let stv_opt = val_info.tv.lookup(src)
+    let stv = match stv_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if stv.prov == .Proven && ssa_is_subtype(tbl, stv.ty, target_ty) {
+        return .None
+    }
+    // Narrowed type must remain subtype-compatible with the source's declared type.
+    if !ssa_is_subtype(tbl, target_ty, stv.ty) {
+        return .None
+    }
+    let h = f.blocks[lp.header_idx]
+    if opt_lv_header_param_index(h, src) is .Some(pi) {
+        return .Some((false, pi))
+    }
+    if val_info.def_bb_idx.lookup(src) is .Some(def_bi) {
+        if !lp.body_set.contains(def_bi)
+            && cfg.reachable[def_bi]
+            && opt_lv_dom_has(cfg.dom, cfg.words, lp.header_idx, def_bi)
+        {
+            return .Some((true, 0u64))
+        }
+    }
+    .None
+}
+
+priv fn opt_lv_has_guard_spec(specs: Vec<OptLvGuardSpec>, src: u64, kind: SsaGuardKind) -> bool {
+    for s in specs {
+        if s.src == src && s.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_lv_is_arith_binop(op: SsaBinOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .Div | .Mod | .Pow
+        | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => true,
+        .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe
+        | .In | .InstanceOf => false,
+    }
+}
+
+priv fn opt_lv_is_numeric_unaryop(op: SsaUnaryOp) -> bool {
+    match op {
+        .Neg | .Pos | .BitNot => true,
+        .Not | .TypeOf | .Void => false,
+    }
+}
+
+priv fn opt_lv_find_condbr_for_guard(b: SsaBlock, guard_dst: u64) -> Option<u64> {
+    if b.term is .CondBr { cond, then_bb, .. } {
+        if cond == guard_dst {
+            return .Some(then_bb)
+        }
+    }
+    .None
+}
+
+priv fn opt_lv_collect_guards(
+    f: SsaFunc,
+    cfg: OptLvCfg,
+    lp: OptLvLoopInfo,
+    val_info: OptLvValInfo,
+    sum_db: SummaryDb,
+    cat: IntrinsicCatalog,
+    tbl: SsaTypeTable,
+) -> (Vec<OptLvGuardSpec>, bool) {
+    let specs: Vec<OptLvGuardSpec> = []
+    let saw_side_effect_guard = false
+
+    for bi in lp.body_idxs {
+        let b = f.blocks[bi]
+        for ii in 0..b.insts.len() {
+            if specs.len() >= OPT_LV_MAX_GUARDS_PER_LOOP {
+                break
+            }
+            let inst = b.insts[ii]
+            match inst {
+                .TypeGuard { dst, src, kind } => {
+                    let target_ty = match opt_lv_guard_target_type(kind, .None) {
+                        .Some(t) => t,
+                        .None => continue,
+                    }
+                    let cls = match opt_lv_src_classification(f, cfg, lp, val_info, src, target_ty, tbl) {
+                        .Some(c) => c,
+                        .None => continue,
+                    }
+                    if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                        saw_side_effect_guard = true
+                        continue
+                    }
+                    if !opt_lv_has_guard_spec(specs, src, kind) {
+                        let then_opt = opt_lv_find_condbr_for_guard(b, dst)
+                        let orig_cond_bb: Option<u64> = if then_opt is .Some(_) { .Some(b.id) } else { .None }
+                        let orig_cond_then_bb = then_opt ?? 0u64
+                        specs.push(OptLvGuardSpec {
+                            src,
+                            kind,
+                            target_ty,
+                            is_invariant: cls.0,
+                            header_param_idx: cls.1,
+                            orig_guard_dst: .Some(dst),
+                            orig_cond_bb,
+                            orig_cond_then_bb,
+                        })
+                    }
+                },
+                .Narrow { src, guard: .None, tv, .. }
+                | .UnboxJsVal { src, guard: .None, tv, .. } => {
+                    if tv.prov != .Hinted { continue }
+                    let kind = match opt_lv_guard_kind_for_type(tv.ty) {
+                        .Some(k) => k,
+                        .None => continue,
+                    }
+                    let cls = match opt_lv_src_classification(f, cfg, lp, val_info, src, tv.ty, tbl) {
+                        .Some(c) => c,
+                        .None => continue,
+                    }
+                    if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                        saw_side_effect_guard = true
+                        continue
+                    }
+                    if !opt_lv_has_guard_spec(specs, src, kind) {
+                        specs.push(OptLvGuardSpec {
+                            src,
+                            kind,
+                            target_ty: tv.ty,
+                            is_invariant: cls.0,
+                            header_param_idx: cls.1,
+                            orig_guard_dst: .None,
+                            orig_cond_bb: .None,
+                            orig_cond_then_bb: 0u64,
+                        })
+                    }
+                },
+                .BinOp { op, lhs, rhs, tv, .. } => {
+                    if tv.prov != .Hinted || !opt_lv_is_arith_binop(op) { continue }
+                    let kind = match opt_lv_guard_kind_for_type(tv.ty) {
+                        .Some(k) => k,
+                        .None => continue,
+                    }
+                    let cand_srcs: Vec<u64> = [lhs, rhs]
+                    for src in cand_srcs {
+                        if specs.len() >= OPT_LV_MAX_GUARDS_PER_LOOP { break }
+                        let cls = match opt_lv_src_classification(f, cfg, lp, val_info, src, tv.ty, tbl) {
+                            .Some(c) => c,
+                            .None => continue,
+                        }
+                        if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                            saw_side_effect_guard = true
+                            continue
+                        }
+                        if !opt_lv_has_guard_spec(specs, src, kind) {
+                            specs.push(OptLvGuardSpec {
+                                src,
+                                kind,
+                                target_ty: tv.ty,
+                                is_invariant: cls.0,
+                                header_param_idx: cls.1,
+                                orig_guard_dst: .None,
+                                orig_cond_bb: .None,
+                                orig_cond_then_bb: 0u64,
+                            })
+                        }
+                    }
+                },
+                .UnaryOp { op, src, tv, .. } => {
+                    if tv.prov != .Hinted || !opt_lv_is_numeric_unaryop(op) { continue }
+                    let kind = match opt_lv_guard_kind_for_type(tv.ty) {
+                        .Some(k) => k,
+                        .None => continue,
+                    }
+                    let cls = match opt_lv_src_classification(f, cfg, lp, val_info, src, tv.ty, tbl) {
+                        .Some(c) => c,
+                        .None => continue,
+                    }
+                    if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                        saw_side_effect_guard = true
+                        continue
+                    }
+                    if !opt_lv_has_guard_spec(specs, src, kind) {
+                        specs.push(OptLvGuardSpec {
+                            src,
+                            kind,
+                            target_ty: tv.ty,
+                            is_invariant: cls.0,
+                            header_param_idx: cls.1,
+                            orig_guard_dst: .None,
+                            orig_cond_bb: .None,
+                            orig_cond_then_bb: 0u64,
+                        })
+                    }
+                },
+                .FieldGet { obj, shape_id, .. } => {
+                    let stv = match val_info.tv.lookup(obj) {
+                        .Some(v) => v,
+                        .None => continue,
+                    }
+                    if stv.prov != .Hinted { continue }
+                    let kind: SsaGuardKind = .IsShape { shape_id }
+                    let target_ty: SsaType = .Shape { shape_id }
+                    let cls = match opt_lv_src_classification(f, cfg, lp, val_info, obj, target_ty, tbl) {
+                        .Some(c) => c,
+                        .None => continue,
+                    }
+                    if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                        saw_side_effect_guard = true
+                        continue
+                    }
+                    if !opt_lv_has_guard_spec(specs, obj, kind) {
+                        specs.push(OptLvGuardSpec {
+                            src: obj,
+                            kind,
+                            target_ty,
+                            is_invariant: cls.0,
+                            header_param_idx: cls.1,
+                            orig_guard_dst: .None,
+                            orig_cond_bb: .None,
+                            orig_cond_then_bb: 0u64,
+                        })
+                    }
+                },
+                .ArrayGet { arr, .. } | .ArrayLen { arr, .. } => {
+                    let atv = match val_info.tv.lookup(arr) {
+                        .Some(v) => v,
+                        .None => continue,
+                    }
+                    if atv.prov != .Hinted { continue }
+                    let target_ty: SsaType = if atv.ty is .Array { elem } {
+                        .Array { elem }
+                    } else {
+                        .Array { elem: .Dynamic }
+                    }
+                    let kind: SsaGuardKind = .IsArray
+                    let cls = match opt_lv_src_classification(f, cfg, lp, val_info, arr, target_ty, tbl) {
+                        .Some(c) => c,
+                        .None => continue,
+                    }
+                    if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                        saw_side_effect_guard = true
+                        continue
+                    }
+                    if !opt_lv_has_guard_spec(specs, arr, kind) {
+                        specs.push(OptLvGuardSpec {
+                            src: arr,
+                            kind,
+                            target_ty,
+                            is_invariant: cls.0,
+                            header_param_idx: cls.1,
+                            orig_guard_dst: .None,
+                            orig_cond_bb: .None,
+                            orig_cond_then_bb: 0u64,
+                        })
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    (move specs, saw_side_effect_guard)
+}
+
+priv fn opt_lv_map_val(val_map: Map<u64, u64>, narrow_map: Map<u64, u64>, v: u64, allow_narrow: bool) -> u64 {
+    if allow_narrow {
+        if narrow_map.lookup(v) is .Some(nv) {
+            return nv
+        }
+    }
+    val_map.lookup(v) ?? v
+}
+
+priv fn opt_lv_map_vec(args: Vec<u64>, val_map: Map<u64, u64>, narrow_map: Map<u64, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in args {
+        out.push(opt_lv_map_val(val_map, narrow_map, a, true))
+    }
+    out
+}
+
+priv fn opt_lv_map_bb(bb_map: Map<u64, u64>, target: u64) -> u64 {
+    bb_map.lookup(target) ?? target
+}
+
+priv fn opt_lv_remap_inst(
+    inst: SsaInst,
+    val_map: Map<u64, u64>,
+    narrow_map: Map<u64, u64>,
+    new_dst: u64,
+) -> SsaInst {
+    match inst {
+        .ConstUndef { .. } => .ConstUndef { dst: new_dst },
+        .ConstNull { .. } => .ConstNull { dst: new_dst },
+        .ConstBool { val, .. } => .ConstBool { dst: new_dst, val },
+        .ConstI32 { val, .. } => .ConstI32 { dst: new_dst, val },
+        .ConstF64 { val, .. } => .ConstF64 { dst: new_dst, val },
+        .ConstStr { str_id, .. } => .ConstStr { dst: new_dst, str_id },
+        .LoadLocal { slot, tv, .. } => .LoadLocal { dst: new_dst, slot, tv },
+        .StoreLocal { slot, src } => .StoreLocal { slot, src: opt_lv_map_val(val_map, narrow_map, src, true) },
+        .CellNew { init, tier, .. } => .CellNew { dst: new_dst, init: opt_lv_map_val(val_map, narrow_map, init, true), tier },
+        .CellGet { cell, tv, .. } => .CellGet { dst: new_dst, cell: opt_lv_map_val(val_map, narrow_map, cell, true), tv },
+        .CellSet { cell, val } => .CellSet { cell: opt_lv_map_val(val_map, narrow_map, cell, true), val: opt_lv_map_val(val_map, narrow_map, val, true) },
+        .ModuleGet { binding_id, tv, .. } => .ModuleGet { dst: new_dst, binding_id, tv },
+        .ModuleSet { binding_id, val } => .ModuleSet { binding_id, val: opt_lv_map_val(val_map, narrow_map, val, true) },
+        .BinOp { op, lhs, rhs, tv, .. } => .BinOp { dst: new_dst, op, lhs: opt_lv_map_val(val_map, narrow_map, lhs, true), rhs: opt_lv_map_val(val_map, narrow_map, rhs, true), tv },
+        .UnaryOp { op, src, tv, .. } => .UnaryOp { dst: new_dst, op, src: opt_lv_map_val(val_map, narrow_map, src, true), tv },
+        .NewObject { .. } => .NewObject { dst: new_dst },
+        .NewAotObject { shape_id, tier, .. } => .NewAotObject { dst: new_dst, shape_id, tier },
+        .IcGet { site_id, obj, name_id, tv, .. } => .IcGet { dst: new_dst, site_id, obj: opt_lv_map_val(val_map, narrow_map, obj, true), name_id, tv },
+        .IcSet { site_id, obj, name_id, val } => .IcSet { site_id, obj: opt_lv_map_val(val_map, narrow_map, obj, true), name_id, val: opt_lv_map_val(val_map, narrow_map, val, true) },
+        .IcGetElem { site_id, obj, key, tv, .. } => .IcGetElem { dst: new_dst, site_id, obj: opt_lv_map_val(val_map, narrow_map, obj, true), key: opt_lv_map_val(val_map, narrow_map, key, true), tv },
+        .IcSetElem { site_id, obj, key, val } => .IcSetElem { site_id, obj: opt_lv_map_val(val_map, narrow_map, obj, true), key: opt_lv_map_val(val_map, narrow_map, key, true), val: opt_lv_map_val(val_map, narrow_map, val, true) },
+        .IcCallMethod { site_id, recv, name_id, args, tv, .. } => {
+            .IcCallMethod { dst: new_dst, site_id, recv: opt_lv_map_val(val_map, narrow_map, recv, true), name_id, args: opt_lv_map_vec(args, val_map, narrow_map), tv }
+        },
+        .FieldGet { obj, shape_id, field_idx, tv, .. } => {
+            .FieldGet { dst: new_dst, obj: opt_lv_map_val(val_map, narrow_map, obj, true), shape_id, field_idx, tv }
+        },
+        .FieldSet { obj, shape_id, field_idx, val } => {
+            .FieldSet { obj: opt_lv_map_val(val_map, narrow_map, obj, true), shape_id, field_idx, val: opt_lv_map_val(val_map, narrow_map, val, true) }
+        },
+        .DeleteProp { obj, key, .. } => .DeleteProp { dst: new_dst, obj: opt_lv_map_val(val_map, narrow_map, obj, true), key: opt_lv_map_val(val_map, narrow_map, key, true) },
+        .ArrayNew { elem, init_cap, tier, .. } => .ArrayNew { dst: new_dst, elem, init_cap, tier },
+        .ArrayGet { arr, idx, tv, .. } => .ArrayGet { dst: new_dst, arr: opt_lv_map_val(val_map, narrow_map, arr, true), idx: opt_lv_map_val(val_map, narrow_map, idx, true), tv },
+        .ArraySet { arr, idx, val } => .ArraySet { arr: opt_lv_map_val(val_map, narrow_map, arr, true), idx: opt_lv_map_val(val_map, narrow_map, idx, true), val: opt_lv_map_val(val_map, narrow_map, val, true) },
+        .ArrayPush { arr, val, .. } => .ArrayPush { dst: new_dst, arr: opt_lv_map_val(val_map, narrow_map, arr, true), val: opt_lv_map_val(val_map, narrow_map, val, true) },
+        .ArrayLen { arr, tv, .. } => .ArrayLen { dst: new_dst, arr: opt_lv_map_val(val_map, narrow_map, arr, true), tv },
+        .ArraySpread { dst_arr, src_iter, .. } => {
+            .ArraySpread { dst: new_dst, dst_arr: opt_lv_map_val(val_map, narrow_map, dst_arr, true), src_iter: opt_lv_map_val(val_map, narrow_map, src_iter, true) }
+        },
+        .MakeClosure { fn_id, captures, lambda_set_id, tier, .. } => {
+            .MakeClosure { dst: new_dst, fn_id, captures: opt_lv_map_vec(captures, val_map, narrow_map), lambda_set_id, tier }
+        },
+        .CallDirect { fn_id, args, tv, .. } => .CallDirect { dst: new_dst, fn_id, args: opt_lv_map_vec(args, val_map, narrow_map), tv },
+        .CallIndirect { callee, this_val, args, tv, .. } => {
+            .CallIndirect { dst: new_dst, callee: opt_lv_map_val(val_map, narrow_map, callee, true), this_val: opt_lv_map_val(val_map, narrow_map, this_val, true), args: opt_lv_map_vec(args, val_map, narrow_map), tv }
+        },
+        .Construct { ctor, args, tv, .. } => {
+            .Construct { dst: new_dst, ctor: opt_lv_map_val(val_map, narrow_map, ctor, true), args: opt_lv_map_vec(args, val_map, narrow_map), tv }
+        },
+        .NewClass { ctor_fn_id, super_ctor, name_id, .. } => {
+            let sc: Option<u64> = if super_ctor is .Some(s) { .Some(opt_lv_map_val(val_map, narrow_map, s, true)) } else { .None }
+            .NewClass { dst: new_dst, ctor_fn_id, super_ctor: sc, name_id }
+        },
+        .SuperCall { super_ctor, args, tv, .. } => {
+            .SuperCall { dst: new_dst, super_ctor: opt_lv_map_val(val_map, narrow_map, super_ctor, true), args: opt_lv_map_vec(args, val_map, narrow_map), tv }
+        },
+        .MakeAsyncFrame { fn_id, captures, tier, .. } => {
+            .MakeAsyncFrame { dst: new_dst, fn_id, captures: opt_lv_map_vec(captures, val_map, narrow_map), tier }
+        },
+        .Await { src, tv, .. } => .Await { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, true), tv },
+        .Yield { val, tv, .. } => .Yield { dst: new_dst, val: opt_lv_map_val(val_map, narrow_map, val, true), tv },
+        .YieldStar { iter, tv, .. } => .YieldStar { dst: new_dst, iter: opt_lv_map_val(val_map, narrow_map, iter, true), tv },
+        .TypeGuard { src, kind, .. } => .TypeGuard { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, false), kind },
+        .Narrow { src, guard, tv, .. } => {
+            // Preserve exact `src` identity matching the dominating `TypeGuard`.
+            let mg: Option<u64> = if guard is .Some(g) { .Some(opt_lv_map_val(val_map, narrow_map, g, false)) } else { .None }
+            .Narrow { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, false), guard: mg, tv }
+        },
+        .BoxJsVal { src, .. } => .BoxJsVal { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, true) },
+        .UnboxJsVal { src, guard, tv, .. } => {
+            // Preserve exact `src` identity matching the dominating `TypeGuard`.
+            let mg: Option<u64> = if guard is .Some(g) { .Some(opt_lv_map_val(val_map, narrow_map, g, false)) } else { .None }
+            .UnboxJsVal { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, false), guard: mg, tv }
+        },
+        .RcDup { src, .. } => .RcDup { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, false) },
+        .RcFree { src } => .RcFree { src: opt_lv_map_val(val_map, narrow_map, src, false) },
+        .CatchVal { .. } => .CatchVal { dst: new_dst },
+        .IterInit { src, is_async, .. } => .IterInit { dst: new_dst, src: opt_lv_map_val(val_map, narrow_map, src, true), is_async },
+        .IterNext { iter, .. } => .IterNext { dst: new_dst, iter: opt_lv_map_val(val_map, narrow_map, iter, true) },
+        .IntrinsicCall { intrinsic_id, args, tv, .. } => {
+            .IntrinsicCall { dst: new_dst, intrinsic_id, args: opt_lv_map_vec(args, val_map, narrow_map), tv }
+        },
+        .EvalDynamic { code, .. } => .EvalDynamic { dst: new_dst, code: opt_lv_map_val(val_map, narrow_map, code, true) },
+        .CheckInterrupt => .CheckInterrupt,
+    }
+}
+
+priv fn opt_lv_remap_term(
+    term: SsaTerm,
+    val_map: Map<u64, u64>,
+    narrow_map: Map<u64, u64>,
+    bb_map: Map<u64, u64>,
+) -> SsaTerm {
+    match term {
+        .Unreachable => .Unreachable,
+        .Br { target, args } => .Br { target: opt_lv_map_bb(bb_map, target), args: opt_lv_map_vec(args, val_map, narrow_map) },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            .CondBr {
+                cond: opt_lv_map_val(val_map, narrow_map, cond, true),
+                then_bb: opt_lv_map_bb(bb_map, then_bb),
+                then_args: opt_lv_map_vec(then_args, val_map, narrow_map),
+                else_bb: opt_lv_map_bb(bb_map, else_bb),
+                else_args: opt_lv_map_vec(else_args, val_map, narrow_map),
+            }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let new_cases: Vec<SsaSwitchCase> = []
+            for c in cases {
+                new_cases.push(SsaSwitchCase {
+                    val: opt_lv_map_val(val_map, narrow_map, c.val, true),
+                    target: opt_lv_map_bb(bb_map, c.target),
+                    args: opt_lv_map_vec(c.args, val_map, narrow_map),
+                })
+            }
+            .Switch {
+                val: opt_lv_map_val(val_map, narrow_map, val, true),
+                cases: move new_cases,
+                default_bb: opt_lv_map_bb(bb_map, default_bb),
+                default_args: opt_lv_map_vec(default_args, val_map, narrow_map),
+            }
+        },
+        .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+            .Invoke {
+                dst,
+                fn_id,
+                args: opt_lv_map_vec(args, val_map, narrow_map),
+                normal_bb: opt_lv_map_bb(bb_map, normal_bb),
+                normal_args: opt_lv_map_vec(normal_args, val_map, narrow_map),
+                unwind_bb: opt_lv_map_bb(bb_map, unwind_bb),
+                unwind_args: opt_lv_map_vec(unwind_args, val_map, narrow_map),
+                tv,
+            }
+        },
+        .Ret { val } => {
+            let rv: Option<u64> = if val is .Some(v) { .Some(opt_lv_map_val(val_map, narrow_map, v, true)) } else { .None }
+            .Ret { val: rv }
+        },
+        .Throw { val } => .Throw { val: opt_lv_map_val(val_map, narrow_map, val, true) },
+    }
+}
+
+priv fn opt_lv_redirect_outside_edges(
+    mut f: SsaFunc,
+    orig_n: u64,
+    body_set: Set<u64>,
+    orig_header_id: u64,
+    preheader_id: u64,
+) {
+    for bi in 0..orig_n {
+        if body_set.contains(bi) { continue }
+        let replacement: Option<SsaTerm> = match f.blocks[bi].term {
+            .Br { target, args } => {
+                if target == orig_header_id {
+                    .Some(.Br { target: preheader_id, args: args.clone() })
+                } else {
+                    .None
+                }
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                let nt = if then_bb == orig_header_id { preheader_id } else { then_bb }
+                let ne = if else_bb == orig_header_id { preheader_id } else { else_bb }
+                if nt != then_bb || ne != else_bb {
+                    .Some(.CondBr {
+                        cond,
+                        then_bb: nt,
+                        then_args: then_args.clone(),
+                        else_bb: ne,
+                        else_args: else_args.clone(),
+                    })
+                } else {
+                    .None
+                }
+            },
+            .Switch { val, cases, default_bb, default_args } => {
+                let changed = false
+                let new_cases: Vec<SsaSwitchCase> = []
+                for c in cases {
+                    let nt = if c.target == orig_header_id {
+                        changed = true
+                        preheader_id
+                    } else {
+                        c.target
+                    }
+                    new_cases.push(SsaSwitchCase { val: c.val, target: nt, args: c.args.clone() })
+                }
+                let nd = if default_bb == orig_header_id {
+                    changed = true
+                    preheader_id
+                } else {
+                    default_bb
+                }
+                if changed {
+                    .Some(.Switch {
+                        val,
+                        cases: move new_cases,
+                        default_bb: nd,
+                        default_args: default_args.clone(),
+                    })
+                } else {
+                    .None
+                }
+            },
+            .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+                if normal_bb == orig_header_id {
+                    .Some(.Invoke {
+                        dst,
+                        fn_id,
+                        args: args.clone(),
+                        normal_bb: preheader_id,
+                        normal_args: normal_args.clone(),
+                        unwind_bb,
+                        unwind_args: unwind_args.clone(),
+                        tv,
+                    })
+                } else {
+                    .None
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => .None,
+        }
+        if replacement is .Some(nt) {
+            f.blocks[bi].term = move nt
+        }
+    }
+}
+
+priv fn opt_lv_make_narrow_inst(
+    dst: u64,
+    src: u64,
+    guard_val: u64,
+    orig_tv: SsaTypedVal,
+    target_ty: SsaType,
+) -> SsaInst {
+    let target_is_scalar = ssa_type_is_unboxed_scalar(target_ty)
+    if target_is_scalar && orig_tv.rc != .Unboxed {
+        .UnboxJsVal {
+            dst,
+            src,
+            guard: .Some(guard_val),
+            tv: SsaTypedVal { ty: target_ty, prov: .Proven, rc: .Unboxed },
+        }
+    } else {
+        let rc: RcOwnership = if target_is_scalar {
+            .Unboxed
+        } else if orig_tv.rc == .Borrowed {
+            .Borrowed
+        } else {
+            .Owned
+        }
+        .Narrow {
+            dst,
+            src,
+            guard: .Some(guard_val),
+            tv: SsaTypedVal { ty: target_ty, prov: .Proven, rc },
+        }
+    }
+}
+
+priv fn opt_lv_header_has_interrupt(h: SsaBlock) -> bool {
+    for inst in h.insts {
+        if inst is .CheckInterrupt {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_lv_version_loop(
+    mut f: SsaFunc,
+    lp: OptLvLoopInfo,
+    guards: Vec<OptLvGuardSpec>,
+    val_info: OptLvValInfo,
+    mut stats: OptLvStats,
+) {
+    let orig_n = f.blocks.len()
+    let orig_h = f.blocks[lp.header_idx]
+    let orig_h_id = orig_h.id
+    let orig_h_params = orig_h.params.clone()
+    let header_has_ci = opt_lv_header_has_interrupt(orig_h)
+
+    let inv_guards: Vec<OptLvGuardSpec> = []
+    let iter_guards: Vec<OptLvGuardSpec> = []
+    for g in guards {
+        if g.is_invariant {
+            inv_guards.push(g.clone())
+        } else {
+            iter_guards.push(g.clone())
+        }
+    }
+
+    // 1. Create pre-header receiving the exact header param signature from outside predecessors.
+    let preheader_id = ssa_add_block(mut f, "lv_preheader")
+    let pre_param_vals: Vec<u64> = []
+    for p in orig_h_params {
+        let pv = ssa_alloc_val(mut f)
+        f.blocks[preheader_id].params.push(SsaBlockParam {
+            val: pv,
+            ty: p.ty,
+            prov: p.prov,
+            rc: p.rc,
+        })
+        pre_param_vals.push(pv)
+    }
+    opt_lv_redirect_outside_edges(mut f, orig_n, lp.body_set, orig_h_id, preheader_id)
+
+    // 2. Create fast loop header receiving exact unmodified header params.
+    let fast_header_id = ssa_add_block(mut f, "lv_fast_hdr")
+    let fast_param_vals: Vec<u64> = []
+    for p in orig_h_params {
+        let fv = ssa_alloc_val(mut f)
+        f.blocks[fast_header_id].params.push(SsaBlockParam {
+            val: fv,
+            ty: p.ty,
+            prov: p.prov,
+            rc: p.rc,
+        })
+        fast_param_vals.push(fv)
+    }
+
+    // 3. Hoist loop-invariant guards into the pre-header (with restart edge to fallback header).
+    let pre_cur_bb = preheader_id
+    let val_map: Map<u64, u64> = Map.new()
+    for k in 0..orig_h_params.len() {
+        val_map.insert(orig_h_params[k].val, fast_param_vals[k])
+    }
+    let folded_guards: Set<u64> = Set.new()
+    let folded_cond_bbs: Map<u64, u64> = Map.new()
+    let narrowed_entries: Vec<(u64, u64, u64, SsaTypedVal, SsaType)> = []
+
+    for gi in 0..inv_guards.len() {
+        let gs = inv_guards[gi].clone()
+        let g_dst = ssa_alloc_val(mut f)
+        f.blocks[pre_cur_bb].insts.push(.TypeGuard { dst: g_dst, src: gs.src, kind: gs.kind })
+        if gs.orig_guard_dst is .Some(og) {
+            val_map.insert(og, g_dst)
+            folded_guards.insert(og)
+        }
+        if gs.orig_cond_bb is .Some(cbb) {
+            folded_cond_bbs.insert(cbb, gs.orig_cond_then_bb)
+        }
+        let orig_tv = val_info.tv.lookup(gs.src) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+        narrowed_entries.push((gs.src, gs.src, g_dst, orig_tv, gs.target_ty))
+
+        if gi + 1u64 < inv_guards.len() {
+            let next_pre = ssa_add_block(mut f, "lv_pre_guard")
+            f.blocks[pre_cur_bb].term = .CondBr {
+                cond: g_dst,
+                then_bb: next_pre,
+                then_args: [],
+                else_bb: orig_h_id,
+                else_args: pre_param_vals.clone(),
+            }
+            pre_cur_bb = next_pre
+        } else {
+            f.blocks[pre_cur_bb].term = .CondBr {
+                cond: g_dst,
+                then_bb: fast_header_id,
+                then_args: pre_param_vals.clone(),
+                else_bb: orig_h_id,
+                else_args: pre_param_vals.clone(),
+            }
+        }
+        stats.hoisted_guards += 1u64
+        stats.restart_edges += 1u64
+    }
+    if inv_guards.is_empty() {
+        f.blocks[preheader_id].term = .Br {
+            target: fast_header_id,
+            args: pre_param_vals.clone(),
+        }
+    }
+
+    // 4. Preserve CheckInterrupt at the top of the fast loop (P2 invariant).
+    if header_has_ci {
+        f.blocks[fast_header_id].insts.push(.CheckInterrupt)
+    }
+
+    // 5. Create cloned fast header continuation + fast body blocks (two-pass value allocation).
+    let fast_hdr_cont_id = ssa_add_block(mut f, "lv_fast_body_hdr")
+    let bb_map: Map<u64, u64> = Map.new()
+    bb_map.insert(orig_h_id, fast_header_id)
+
+    let clone_pairs: Vec<(u64, u64)> = [(lp.header_idx, fast_hdr_cont_id)]
+    for bi in lp.body_idxs {
+        if bi == lp.header_idx { continue }
+        let ob = f.blocks[bi].clone()
+        let nb_id = ssa_add_block(mut f, "lv_fast")
+        bb_map.insert(ob.id, nb_id)
+        for p in ob.params {
+            let np = ssa_alloc_val(mut f)
+            f.blocks[nb_id].params.push(SsaBlockParam {
+                val: np,
+                ty: p.ty,
+                prov: p.prov,
+                rc: p.rc,
+            })
+            val_map.insert(p.val, np)
+        }
+        clone_pairs.push((bi, nb_id))
+    }
+
+    // 6. Emit per-iteration header-param guards in fast_header with side-effect-free restart edges.
+    let fast_cur_bb = fast_header_id
+    for gi in 0..iter_guards.len() {
+        let gs = iter_guards[gi].clone()
+        let fg_src = fast_param_vals[gs.header_param_idx]
+        let g_dst = ssa_alloc_val(mut f)
+        f.blocks[fast_cur_bb].insts.push(.TypeGuard { dst: g_dst, src: fg_src, kind: gs.kind })
+        if gs.orig_guard_dst is .Some(og) {
+            val_map.insert(og, g_dst)
+            folded_guards.insert(og)
+        }
+        if gs.orig_cond_bb is .Some(cbb) {
+            folded_cond_bbs.insert(cbb, gs.orig_cond_then_bb)
+        }
+        let orig_tv = SsaTypedVal {
+            ty: orig_h_params[gs.header_param_idx].ty,
+            prov: orig_h_params[gs.header_param_idx].prov,
+            rc: orig_h_params[gs.header_param_idx].rc,
+        }
+        narrowed_entries.push((gs.src, fg_src, g_dst, orig_tv, gs.target_ty))
+
+        if gi + 1u64 < iter_guards.len() {
+            let next_fg = ssa_add_block(mut f, "lv_fast_guard")
+            f.blocks[fast_cur_bb].term = .CondBr {
+                cond: g_dst,
+                then_bb: next_fg,
+                then_args: [],
+                else_bb: orig_h_id,
+                else_args: fast_param_vals.clone(),
+            }
+            fast_cur_bb = next_fg
+        } else {
+            f.blocks[fast_cur_bb].term = .CondBr {
+                cond: g_dst,
+                then_bb: fast_hdr_cont_id,
+                then_args: [],
+                else_bb: orig_h_id,
+                else_args: fast_param_vals.clone(),
+            }
+        }
+        stats.hoisted_guards += 1u64
+        stats.restart_edges += 1u64
+    }
+    if iter_guards.is_empty() {
+        f.blocks[fast_header_id].term = .Br { target: fast_hdr_cont_id, args: [] }
+    }
+
+    // 7. Emit `.Proven` `Narrow`/`UnboxJsVal` values at fast_hdr_cont entry.
+    let narrow_map: Map<u64, u64> = Map.new()
+    for ne in narrowed_entries {
+        let orig_src = ne.0
+        let guard_src = ne.1
+        let g_dst = ne.2
+        let orig_tv = ne.3
+        let target_ty = ne.4
+        let nv = ssa_alloc_val(mut f)
+        f.blocks[fast_hdr_cont_id].insts.push(opt_lv_make_narrow_inst(nv, guard_src, g_dst, orig_tv, target_ty))
+        if narrow_map.lookup(orig_src) is .None {
+            narrow_map.insert(orig_src, nv)
+        }
+    }
+
+    // 8. Pass 1 of body clone: allocate fresh dst IDs for every kept instruction.
+    let dst_plan: Vec<Vec<u64>> = []
+    for pair in clone_pairs {
+        let orig_bi = pair.0
+        let ob = f.blocks[orig_bi].clone()
+        let is_hdr = orig_bi == lp.header_idx
+        let plan: Vec<u64> = []
+        for inst in ob.insts {
+            if is_hdr && (inst is .CheckInterrupt) {
+                plan.push(0u64)
+                continue
+            }
+            if inst is .TypeGuard { dst, .. } {
+                if folded_guards.contains(dst) {
+                    plan.push(0u64)
+                    continue
+                }
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                let nd = ssa_alloc_val(mut f)
+                val_map.insert(d, nd)
+                plan.push(nd)
+            } else {
+                plan.push(0u64)
+            }
+        }
+        dst_plan.push(move plan)
+    }
+
+    // 9. Pass 2 of body clone: emit remapped instructions and terminators.
+    for pi in 0..clone_pairs.len() {
+        let orig_bi = clone_pairs[pi].0
+        let new_bi = clone_pairs[pi].1
+        let ob = f.blocks[orig_bi].clone()
+        let is_hdr = orig_bi == lp.header_idx
+        let plan = dst_plan[pi]
+
+        for ii in 0..ob.insts.len() {
+            let inst = ob.insts[ii]
+            if is_hdr && (inst is .CheckInterrupt) {
+                continue
+            }
+            if inst is .TypeGuard { dst, .. } {
+                if folded_guards.contains(dst) {
+                    continue
+                }
+            }
+            let remapped = opt_lv_remap_inst(inst, val_map, narrow_map, plan[ii])
+            f.blocks[new_bi].insts.push(move remapped)
+        }
+
+        if folded_cond_bbs.lookup(ob.id) is .Some(then_target) {
+            if ob.term is .CondBr { then_bb, then_args, .. } {
+                if then_bb == then_target {
+                    f.blocks[new_bi].term = .Br {
+                        target: opt_lv_map_bb(bb_map, then_bb),
+                        args: opt_lv_map_vec(then_args, val_map, narrow_map),
+                    }
+                    continue
+                }
+            }
+        }
+        f.blocks[new_bi].term = opt_lv_remap_term(ob.term, val_map, narrow_map, bb_map)
+    }
+
+    stats.loops_versioned += 1u64
+}
+
+/// Version eligible single-header reducible loops across `m` into fast
+/// (guard-specialized) + generic fallback loops with side-effect-free
+/// iteration restart edges. Preserves `CheckInterrupt` in both loops.
+pub fn opt_lv_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptLvStats) {
+    let out = m.clone()
+    let stats = OptLvStats {
+        loops_detected: 0u64,
+        loops_versioned: 0u64,
+        hoisted_guards: 0u64,
+        restart_edges: 0u64,
+        skipped_side_effect: 0u64,
+        skipped_budget: 0u64,
+    }
+    let cat = build_intrinsic_catalog()
+    let tbl = out.type_table
+
+    for fi in 0..out.functions.len() {
+        let f = out.functions[fi].clone()
+        if f.blocks.len() < 2u64 { continue }
+
+        opt_lv_sync_next_val(mut f)
+        let cfg = opt_lv_build_cfg(f)
+        let val_info = opt_lv_collect_val_info(f)
+        let loops = opt_lv_find_loops(f, cfg)
+        let claimed: Set<u64> = Set.new()
+        let versioned_in_fn = 0u64
+
+        for lp in loops {
+            let overlaps = for bi in lp.body_idxs {
+                if claimed.contains(bi) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if overlaps { continue }
+
+            stats.loops_detected += 1u64
+            if lp.has_unwind {
+                stats.skipped_side_effect += 1u64
+                continue
+            }
+
+            let (guards, saw_side_effect_guard) = opt_lv_collect_guards(f, cfg, lp, val_info, sum_db, cat, tbl)
+            if guards.is_empty() {
+                if saw_side_effect_guard {
+                    stats.skipped_side_effect += 1u64
+                }
+                continue
+            }
+
+            if lp.inst_count > OPT_LV_MAX_CLONE_INSTS || versioned_in_fn >= OPT_LV_MAX_LOOPS_PER_FN {
+                stats.skipped_budget += 1u64
+                continue
+            }
+
+            for bi in lp.body_idxs {
+                claimed.insert(bi)
+            }
+            opt_lv_version_loop(mut f, lp, guards, val_info, mut stats)
+            versioned_in_fn += 1u64
+        }
+
+        if versioned_in_fn > 0u64 {
+            out.functions[fi] = move f
+        }
+    }
+
+    (move out, stats)
+}
