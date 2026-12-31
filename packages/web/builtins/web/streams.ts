@@ -67,6 +67,20 @@
   const _removeAbortStep = W.removeAbortStep;
   const _signalAbort = W.signalAbort;
 
+  const _DOMException = W.DOMException;
+  const _setHas = W.setHas;
+  const _registerTransferHandler = W.registerTransferHandler;
+  const _MessageChannel = W.MessageChannel;
+  const _MessagePort = W.MessagePort;
+  const _mcPort1 = _getOwnPropDesc(_MessageChannel.prototype, "port1").get;
+  const _mcPort2 = _getOwnPropDesc(_MessageChannel.prototype, "port2").get;
+  const _mpPostMessage = _MessagePort.prototype.postMessage;
+  const _mpStart = _MessagePort.prototype.start;
+  const _mpClose = _MessagePort.prototype.close;
+  const _mpSetOnMessage = _getOwnPropDesc(_MessagePort.prototype, "onmessage").set;
+  const _mpSetOnMessageError = _getOwnPropDesc(_MessagePort.prototype, "onmessageerror").set;
+  const _meDataGet = _getOwnPropDesc(W.MessageEvent.prototype, "data").get;
+
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
@@ -2735,30 +2749,38 @@
       }
     }
 
-    function pipeLoop(): void {
+    function pipeStep(): void {
       if (shuttingDown) return;
-      uponPromise(
-        wr.readyPromise,
-        () => {
+      defaultReaderRead(dr, {
+        chunkSteps(res: any): void {
           if (shuttingDown) return;
-          defaultReaderRead(dr, {
-            chunkSteps(res: any): void {
-              if (shuttingDown) return;
-              const wDef = newPromise();
-              currentWrite = wDef.promise;
-              setPromiseIsHandledToTrue(wDef.promise);
-              uponFulfillment(promiseResolvedWith(undefined), () => {
-                const wp = writer.write(res.value);
-                uponPromise(wp, (v: any) => wDef.resolve(v), (e: any) => wDef.reject(e));
-                pipeLoop();
-              });
-            },
-            closeSteps(): void {},
-            errorSteps(): void {},
+          const wDef = newPromise();
+          currentWrite = wDef.promise;
+          setPromiseIsHandledToTrue(wDef.promise);
+          uponFulfillment(promiseResolvedWith(undefined), () => {
+            const wp = writer.write(res.value);
+            uponPromise(wp, (v: any) => wDef.resolve(v), (e: any) => wDef.reject(e));
+            pipeLoop();
           });
         },
-        () => {}
-      );
+        closeSteps(): void {},
+        errorSteps(): void {},
+      });
+    }
+
+    function pipeLoop(): void {
+      if (shuttingDown) return;
+      if (dstSt.backpressure) {
+        uponPromise(
+          wr.readyPromise,
+          () => {
+            if (!shuttingDown) pipeStep();
+          },
+          () => {}
+        );
+      } else {
+        pipeStep();
+      }
     }
     pipeLoop();
     return d.promise;
@@ -2953,6 +2975,7 @@
 
   function TransformStream(this: any, transformer?: any, writableStrategy?: any, readableStrategy?: any): void {
     if (!new.target) throw new _TypeError("Please use the 'new' operator.");
+    if (arguments.length === 1 && arguments[0] === _tok) return;
     const tr = transformer === undefined ? _objectCreate(null) : checkDict(transformer, "transformer");
     if (tr.readableType !== undefined) throw new _RangeError("TransformStream readableType is not supported.");
     if (tr.writableType !== undefined) throw new _RangeError("TransformStream writableType is not supported.");
@@ -3134,6 +3157,265 @@
       _wmGet(_wsWriterState, v) !== undefined
     );
   });
+
+  // ---- Transferable Streams (WHATWG Streams §4.5, §5.5, §6.4, §8.4) ----
+  function packAndPostMessage(port: any, type: string, value: any): void {
+    const msg: any = _objectCreate(null);
+    msg.type = type;
+    msg.value = value;
+    _safeCall(_mpPostMessage, port, msg);
+  }
+
+  function packAndPostMessageHandlingError(port: any, type: string, value: any): void {
+    try {
+      packAndPostMessage(port, type, value);
+    } catch (e) {
+      try {
+        packAndPostMessage(port, "error", e);
+      } catch (_e2) {}
+      throw e;
+    }
+  }
+
+  function closePortAndClearHandlers(port: any): void {
+    _safeCall(_mpClose, port);
+    _safeCall(_mpSetOnMessage, port, null);
+    _safeCall(_mpSetOnMessageError, port, null);
+  }
+
+  function setUpCrossRealmTransformReadable(port: any): any {
+    let backpressureDeferred: any = undefined;
+
+    function resolveBackpressureIfPending(): void {
+      if (backpressureDeferred !== undefined) {
+        const bp = backpressureDeferred;
+        backpressureDeferred = undefined;
+        bp.resolve(undefined);
+      }
+    }
+
+    const startAlg = (): any => undefined;
+    const pullAlg = (): any => {
+      backpressureDeferred = newPromise();
+      packAndPostMessage(port, "pull", undefined);
+      return backpressureDeferred.promise;
+    };
+    const cancelAlg = (reason: any): any => {
+      resolveBackpressureIfPending();
+      try {
+        packAndPostMessageHandlingError(port, "error", reason);
+      } catch (e) {
+        closePortAndClearHandlers(port);
+        return promiseRejectedWith(e);
+      }
+      closePortAndClearHandlers(port);
+      return promiseResolvedWith(undefined);
+    };
+
+    const streamObj = createReadableStream(startAlg, pullAlg, cancelAlg, 0, () => 1);
+    const ctrl = _wmGet(_rsState, streamObj).controller;
+
+    _safeCall(_mpSetOnMessage, port, function (ev: any): void {
+      const data = _safeCall(_meDataGet, ev);
+      const type = data.type;
+      const value = data.value;
+      if (type === "chunk") {
+        resolveBackpressureIfPending();
+        defCtrlEnqueue(ctrl, value);
+      } else if (type === "close") {
+        resolveBackpressureIfPending();
+        defCtrlClose(ctrl);
+        closePortAndClearHandlers(port);
+      } else if (type === "error") {
+        resolveBackpressureIfPending();
+        defCtrlError(ctrl, value);
+        closePortAndClearHandlers(port);
+      }
+    });
+
+    _safeCall(_mpSetOnMessageError, port, function (): void {
+      const error = new _DOMException("Failed to deserialize message.", "DataCloneError");
+      try {
+        packAndPostMessage(port, "error", error);
+      } catch (_e) {}
+      resolveBackpressureIfPending();
+      defCtrlError(ctrl, error);
+      closePortAndClearHandlers(port);
+    });
+
+    _safeCall(_mpStart, port);
+    return streamObj;
+  }
+
+  function setUpCrossRealmTransformWritable(port: any): any {
+    let backpressureDeferred = newPromise();
+    let errored = false;
+    let errorValue: any = undefined;
+    let wsSt: any = undefined;
+    let wsCtrl: any = undefined;
+    let abortStep: any = null;
+
+    function cleanup(): void {
+      if (abortStep !== null && wsCtrl !== undefined) {
+        _removeAbortStep(wsCtrl.abortCtrl.signal, abortStep);
+        abortStep = null;
+      }
+      closePortAndClearHandlers(port);
+    }
+
+    const startAlg = (): any => undefined;
+    const writeAlg = (chunk: any): any =>
+      transformPromiseWith(backpressureDeferred.promise, () => {
+        if (errored) throw errorValue;
+        if (wsSt.state !== "writable") throw wsSt.storedError;
+        backpressureDeferred = newPromise();
+        try {
+          packAndPostMessageHandlingError(port, "chunk", chunk);
+        } catch (e) {
+          cleanup();
+          throw e;
+        }
+      });
+    const closeAlg = (): any => {
+      packAndPostMessage(port, "close", undefined);
+      cleanup();
+      return promiseResolvedWith(undefined);
+    };
+    const abortAlg = (reason: any): any => {
+      try {
+        packAndPostMessageHandlingError(port, "error", reason);
+      } catch (e) {
+        cleanup();
+        return promiseRejectedWith(e);
+      }
+      cleanup();
+      return promiseResolvedWith(undefined);
+    };
+
+    const streamObj = createWritableStream(startAlg, writeAlg, closeAlg, abortAlg, 1, () => 1);
+    wsSt = _wmGet(_wsState, streamObj);
+    wsCtrl = wsSt.controller;
+
+    abortStep = function (): void {
+      backpressureDeferred.resolve(undefined);
+    };
+    _addAbortStep(wsCtrl.abortCtrl.signal, abortStep);
+
+    _safeCall(_mpSetOnMessage, port, function (ev: any): void {
+      const data = _safeCall(_meDataGet, ev);
+      const type = data.type;
+      const value = data.value;
+      if (type === "pull") {
+        if (!errored) {
+          backpressureDeferred.resolve(undefined);
+        }
+      } else if (type === "error") {
+        errored = true;
+        errorValue = value;
+        wsCtrlError(wsCtrl, value);
+        backpressureDeferred.resolve(undefined);
+        cleanup();
+      }
+    });
+
+    _safeCall(_mpSetOnMessageError, port, function (): void {
+      const error = new _DOMException("Failed to deserialize message.", "DataCloneError");
+      try {
+        packAndPostMessage(port, "error", error);
+      } catch (_e) {}
+      errored = true;
+      errorValue = error;
+      wsCtrlError(wsCtrl, error);
+      backpressureDeferred.resolve(undefined);
+      cleanup();
+    });
+
+    _safeCall(_mpStart, port);
+    return streamObj;
+  }
+
+  function transferReadableStream(rs: any): any {
+    const ch = new _MessageChannel();
+    const port1 = _safeCall(_mcPort1, ch);
+    const port2 = _safeCall(_mcPort2, ch);
+    const writable = setUpCrossRealmTransformWritable(port1);
+    const readable = setUpCrossRealmTransformReadable(port2);
+    const p = rsPipeTo(rs, writable, false, false, false, undefined);
+    setPromiseIsHandledToTrue(p);
+    return readable;
+  }
+
+  function transferWritableStream(ws: any): any {
+    const ch = new _MessageChannel();
+    const port1 = _safeCall(_mcPort1, ch);
+    const port2 = _safeCall(_mcPort2, ch);
+    const readable = setUpCrossRealmTransformReadable(port1);
+    const writable = setUpCrossRealmTransformWritable(port2);
+    const p = rsPipeTo(readable, ws, false, false, false, undefined);
+    setPromiseIsHandledToTrue(p);
+    return writable;
+  }
+
+  function createTransferredTransformStream(readable: any, writable: any): any {
+    const obj = new TransformStream(_tok);
+    const tsSt: any = {
+      readable,
+      writable,
+      controller: undefined,
+      backpressure: undefined,
+      backpressureChangePromise: undefined,
+      backpressureChangeResolve: undefined,
+    };
+    _wmSet(_tsState, obj, tsSt);
+    return obj;
+  }
+
+  function transferTransformStream(ts: any): any {
+    const st = _wmGet(_tsState, ts);
+    const newReadable = transferReadableStream(st.readable);
+    const newWritable = transferWritableStream(st.writable);
+    return createTransferredTransformStream(newReadable, newWritable);
+  }
+
+  const _rsTransferHandler: any = _objectCreate(null);
+  _rsTransferHandler.test = (v: any): boolean => _wmGet(_rsState, v) !== undefined;
+  _rsTransferHandler.isDetached = (rs: any): boolean => {
+    const st = _wmGet(_rsState, rs);
+    return st === undefined || isReadableStreamLocked(st);
+  };
+  _rsTransferHandler.transfer = transferReadableStream;
+  _registerTransferHandler(_rsTransferHandler);
+
+  const _wsTransferHandler: any = _objectCreate(null);
+  _wsTransferHandler.test = (v: any): boolean => _wmGet(_wsState, v) !== undefined;
+  _wsTransferHandler.isDetached = (ws: any): boolean => {
+    const st = _wmGet(_wsState, ws);
+    return st === undefined || isWritableStreamLocked(st);
+  };
+  _wsTransferHandler.transfer = transferWritableStream;
+  _registerTransferHandler(_wsTransferHandler);
+
+  const _tsTransferHandler: any = _objectCreate(null);
+  _tsTransferHandler.test = (v: any): boolean => _wmGet(_tsState, v) !== undefined;
+  _tsTransferHandler.isDetached = (ts: any): boolean => {
+    const st = _wmGet(_tsState, ts);
+    if (st === undefined) return true;
+    const rSt = _wmGet(_rsState, st.readable);
+    const wSt = _wmGet(_wsState, st.writable);
+    return (
+      rSt === undefined ||
+      wSt === undefined ||
+      isReadableStreamLocked(rSt) ||
+      isWritableStreamLocked(wSt)
+    );
+  };
+  _tsTransferHandler.checkConflict = (ts: any, transferSet: any): boolean => {
+    const st = _wmGet(_tsState, ts);
+    if (st === undefined) return false;
+    return _setHas(transferSet, st.readable) || _setHas(transferSet, st.writable);
+  };
+  _tsTransferHandler.transfer = transferTransformStream;
+  _registerTransferHandler(_tsTransferHandler);
 
   // ---- Response(ReadableStream) bridge via `__jamStreamPull` -> Blood ByteStreamStore ----
   function attachResponseStreamPull(rs: any): void {
