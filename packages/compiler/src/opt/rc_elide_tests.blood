@@ -1,0 +1,1142 @@
+namespace jam_compiler
+
+// Tests and pkg/verify soundness specification for SSA borrow/owned RC elision (Task 3.4).
+
+priv fn opt_rc_test_shape_tv(shape_id: u64) -> SsaTypedVal {
+    SsaTypedVal { ty: .Shape { shape_id }, prov: .Proven, rc: .Owned }
+}
+
+priv fn opt_rc_test_dyn_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+}
+
+priv fn opt_rc_test_f64_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_rc_test_bool_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_rc_test_make_mod() -> SsaModule {
+    SsaModule {
+        file_name: "/rc_elide_test.ts",
+        shapes: [
+            SsaShapeDesc {
+                id: 0,
+                name: "Box",
+                fields: [
+                    SsaShapeFieldDesc { name_id: 0, kind_tag: 2u8, offset: 0u32, size: 8u32 },
+                    SsaShapeFieldDesc { name_id: 1, kind_tag: 4u8, offset: 8u32, size: 8u32 },
+                ],
+                byte_size: 16u32,
+                is_sealed: true,
+            },
+        ],
+        strings: ["hello"],
+        ic_site_count: 2u32,
+    }
+}
+
+priv fn opt_rc_test_make_fn(id: u64, name: str, ret_ty: SsaType, ret_prov: TypeProvenance, ret_rc: RcOwnership) -> SsaFunc {
+    SsaFunc {
+        id,
+        name: name.clone(),
+        param_count: 0,
+        ret_ty,
+        ret_prov,
+        ret_rc,
+    }
+}
+
+priv fn opt_rc_count_dups(f: SsaFunc) -> u64 {
+    let c: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .RcDup { .. } { c += 1 }
+        }
+    }
+    c
+}
+
+priv fn opt_rc_count_frees(f: SsaFunc) -> u64 {
+    let c: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .RcFree { .. } { c += 1 }
+        }
+    }
+    c
+}
+
+priv fn opt_rc_block_has_free(b: SsaBlock, val: u64) -> bool {
+    for inst in b.insts {
+        if inst is .RcFree { src } && src == val { return true }
+    }
+    false
+}
+
+priv fn opt_rc_val_rc_in(f: SsaFunc, val: u64) -> Option<RcOwnership> {
+    for b in f.blocks {
+        for p in b.params {
+            if p.val == val { return .Some(p.rc) }
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) && d == val {
+                return .Some(ssa_inst_typed_val(inst).rc)
+            }
+        }
+    }
+    .None
+}
+
+// ---- Concrete path-sensitive RC balance simulator (non-tautological oracle) ----
+
+@derive(Copy)
+priv struct OptRcSimRes {
+    has_leak: bool
+    has_uaf: bool
+}
+
+priv fn opt_rc_sim_is_alloc(inst: SsaInst) -> bool {
+    inst is .NewAotObject { .. }
+        | .NewObject { .. }
+        | .ArrayNew { .. }
+        | .MakeClosure { .. }
+        | .CellNew { .. }
+        | .MakeAsyncFrame { .. }
+        | .NewClass { .. }
+        | .ConstStr { .. }
+}
+
+priv fn opt_rc_sim_check_use(val_to_obj: Map<u64, u64>, obj_rc: Vec<i64>, v: u64) -> bool {
+    if val_to_obj.lookup(v) is .Some(oid) {
+        if obj_rc[oid] <= 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_rc_sim_mark_escape(val_to_obj: Map<u64, u64>, obj_rc: Vec<i64>, mut obj_escaped: Vec<bool>, v: u64) -> bool {
+    if val_to_obj.lookup(v) is .Some(oid) {
+        if obj_rc[oid] <= 0 {
+            return false
+        }
+        obj_escaped[oid] = true
+    }
+    true
+}
+
+priv fn opt_rc_sim_bind_args(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    mut val_to_obj: Map<u64, u64>,
+) {
+    if bb_idx.lookup(target) is .Some(ti) {
+        let params = f.blocks[ti].params
+        let k = if args.len() < params.len() { args.len() } else { params.len() }
+        for i in 0..k {
+            if val_to_obj.lookup(args[i]) is .Some(oid) {
+                val_to_obj.insert(params[i].val, oid)
+            }
+        }
+    }
+}
+
+priv fn opt_rc_sim_dfs(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    bi: u64,
+    val_to_obj_in: Map<u64, u64>,
+    obj_rc_in: Vec<i64>,
+    obj_escaped_in: Vec<bool>,
+    visits_in: Vec<u8>,
+    depth: u32,
+    mut res: OptRcSimRes,
+) {
+    if res.has_leak && res.has_uaf { return }
+    if depth > 40u32 { return }
+    if visits_in[bi] >= 2u8 { return }
+
+    let val_to_obj = val_to_obj_in.clone()
+    let obj_rc = obj_rc_in.clone()
+    let obj_escaped = obj_escaped_in.clone()
+    let visits = visits_in.clone()
+    visits[bi] = visits[bi] + 1u8
+
+    let b = f.blocks[bi]
+    for inst in b.insts {
+        // Explore block-level unwind edge before potentially-throwing inst.
+        if b.unwind_target is .Some(ut) && opt_rc_can_unwind_inst(inst, true) {
+            if bb_idx.lookup(ut) is .Some(uti) {
+                opt_rc_sim_dfs(f, bb_idx, uti, val_to_obj, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+        }
+
+        if opt_rc_sim_is_alloc(inst) {
+            if ssa_inst_def(inst) is .Some(d) {
+                // Check escaping operands before creating new alloc (e.g., MakeClosure captures, CellNew init).
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, u) {
+                        res.has_uaf = true
+                    }
+                }
+                let oid = obj_rc.len()
+                obj_rc.push(1)
+                obj_escaped.push(false)
+                val_to_obj.insert(d, oid)
+            }
+            continue
+        }
+
+        match inst {
+            .RcDup { dst, src } => {
+                if val_to_obj.lookup(src) is .Some(oid) {
+                    if obj_rc[oid] <= 0 {
+                        res.has_uaf = true
+                    } else {
+                        obj_rc[oid] = obj_rc[oid] + 1
+                        val_to_obj.insert(dst, oid)
+                    }
+                }
+            },
+            .RcFree { src } => {
+                if val_to_obj.lookup(src) is .Some(oid) {
+                    if obj_rc[oid] <= 0 {
+                        res.has_uaf = true
+                    } else {
+                        obj_rc[oid] = obj_rc[oid] - 1
+                    }
+                }
+            },
+            .Narrow { dst, src, guard, .. } | .UnboxJsVal { dst, src, guard, .. } => {
+                if guard is .Some(g) {
+                    if !opt_rc_sim_check_use(val_to_obj, obj_rc, g) { res.has_uaf = true }
+                }
+                if val_to_obj.lookup(src) is .Some(oid) {
+                    if obj_rc[oid] <= 0 { res.has_uaf = true }
+                    val_to_obj.insert(dst, oid)
+                }
+            },
+            .BoxJsVal { dst, src } => {
+                if val_to_obj.lookup(src) is .Some(oid) {
+                    if obj_rc[oid] <= 0 { res.has_uaf = true }
+                    val_to_obj.insert(dst, oid)
+                }
+            },
+            .StoreLocal { src, .. }
+            | .ModuleSet { val: src, .. }
+            | .Await { src, .. }
+            | .Yield { val: src, .. }
+            | .YieldStar { iter: src, .. }
+            | .EvalDynamic { code: src, .. } => {
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, src) { res.has_uaf = true }
+            },
+            .CellSet { cell, val }
+            | .FieldSet { obj: cell, val, .. }
+            | .IcSet { obj: cell, val, .. }
+            | .ArrayPush { arr: cell, val, .. } => {
+                if !opt_rc_sim_check_use(val_to_obj, obj_rc, cell) { res.has_uaf = true }
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, val) { res.has_uaf = true }
+            },
+            .IcSetElem { obj, key, val, .. } | .ArraySet { arr: obj, idx: key, val } => {
+                if !opt_rc_sim_check_use(val_to_obj, obj_rc, obj) { res.has_uaf = true }
+                if !opt_rc_sim_check_use(val_to_obj, obj_rc, key) { res.has_uaf = true }
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, val) { res.has_uaf = true }
+            },
+            .CallDirect { args, .. } | .IntrinsicCall { args, .. } => {
+                for a in args {
+                    if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, a) { res.has_uaf = true }
+                }
+            },
+            .CallIndirect { callee, this_val, args, .. } => {
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, callee) { res.has_uaf = true }
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, this_val) { res.has_uaf = true }
+                for a in args {
+                    if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, a) { res.has_uaf = true }
+                }
+            },
+            .IcCallMethod { recv, args, .. } => {
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, recv) { res.has_uaf = true }
+                for a in args {
+                    if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, a) { res.has_uaf = true }
+                }
+            },
+            .Construct { ctor, args, .. } | .SuperCall { super_ctor: ctor, args, .. } => {
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, ctor) { res.has_uaf = true }
+                for a in args {
+                    if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, a) { res.has_uaf = true }
+                }
+            },
+            _ => {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if !opt_rc_sim_check_use(val_to_obj, obj_rc, u) {
+                        res.has_uaf = true
+                    }
+                }
+            },
+        }
+    }
+
+    match b.term {
+        .Unreachable => {},
+        .Ret { val } => {
+            if val is .Some(v) {
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, v) { res.has_uaf = true }
+            }
+            for oid in 0..obj_rc.len() {
+                if !obj_escaped[oid] && obj_rc[oid] > 0 {
+                    res.has_leak = true
+                }
+            }
+        },
+        .Throw { val } => {
+            if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, val) { res.has_uaf = true }
+            for oid in 0..obj_rc.len() {
+                if !obj_escaped[oid] && obj_rc[oid] > 0 {
+                    res.has_leak = true
+                }
+            }
+        },
+        .Br { target, args } => {
+            for a in args {
+                if !opt_rc_sim_check_use(val_to_obj, obj_rc, a) { res.has_uaf = true }
+            }
+            if bb_idx.lookup(target) is .Some(ti) {
+                let next_map = val_to_obj.clone()
+                opt_rc_sim_bind_args(f, bb_idx, target, args, mut next_map)
+                opt_rc_sim_dfs(f, bb_idx, ti, next_map, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+        },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            if !opt_rc_sim_check_use(val_to_obj, obj_rc, cond) { res.has_uaf = true }
+            for a in then_args {
+                if !opt_rc_sim_check_use(val_to_obj, obj_rc, a) { res.has_uaf = true }
+            }
+            for a in else_args {
+                if !opt_rc_sim_check_use(val_to_obj, obj_rc, a) { res.has_uaf = true }
+            }
+            if bb_idx.lookup(then_bb) is .Some(ti) {
+                let tmap = val_to_obj.clone()
+                opt_rc_sim_bind_args(f, bb_idx, then_bb, then_args, mut tmap)
+                opt_rc_sim_dfs(f, bb_idx, ti, tmap, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+            if bb_idx.lookup(else_bb) is .Some(ei) {
+                let emap = val_to_obj.clone()
+                opt_rc_sim_bind_args(f, bb_idx, else_bb, else_args, mut emap)
+                opt_rc_sim_dfs(f, bb_idx, ei, emap, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            if !opt_rc_sim_check_use(val_to_obj, obj_rc, val) { res.has_uaf = true }
+            for c in cases {
+                if bb_idx.lookup(c.target) is .Some(ti) {
+                    let cmap = val_to_obj.clone()
+                    opt_rc_sim_bind_args(f, bb_idx, c.target, c.args, mut cmap)
+                    opt_rc_sim_dfs(f, bb_idx, ti, cmap, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+                }
+            }
+            if bb_idx.lookup(default_bb) is .Some(di) {
+                let dmap = val_to_obj.clone()
+                opt_rc_sim_bind_args(f, bb_idx, default_bb, default_args, mut dmap)
+                opt_rc_sim_dfs(f, bb_idx, di, dmap, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+        },
+        .Invoke { args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+            for a in args {
+                if !opt_rc_sim_mark_escape(val_to_obj, obj_rc, mut obj_escaped, a) { res.has_uaf = true }
+            }
+            if bb_idx.lookup(normal_bb) is .Some(ni) {
+                let nmap = val_to_obj.clone()
+                opt_rc_sim_bind_args(f, bb_idx, normal_bb, normal_args, mut nmap)
+                opt_rc_sim_dfs(f, bb_idx, ni, nmap, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+            if bb_idx.lookup(unwind_bb) is .Some(ui) {
+                let umap = val_to_obj.clone()
+                opt_rc_sim_bind_args(f, bb_idx, unwind_bb, unwind_args, mut umap)
+                opt_rc_sim_dfs(f, bb_idx, ui, umap, obj_rc, obj_escaped, visits, depth + 1u32, mut res)
+            }
+        },
+    }
+}
+
+priv fn opt_rc_sim_check_func(f: SsaFunc) -> OptRcSimRes {
+    let bb_idx: Map<u64, u64> = Map.new()
+    let visits: Vec<u8> = []
+    for i in 0..f.blocks.len() {
+        bb_idx.insert(f.blocks[i].id, i)
+        visits.push(0u8)
+    }
+    let res = OptRcSimRes { has_leak: false, has_uaf: false }
+    if !f.blocks.is_empty() {
+        opt_rc_sim_dfs(f, bb_idx, 0, Map.new(), [], [], visits, 0u32, mut res)
+    }
+    res
+}
+
+// ---- Test scenario builders shared by unit tests & pkg/verify spec ----
+
+priv fn opt_rc_build_straight_line_dup_mod() -> SsaModule {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "straight", .F64, .Proven, .Unboxed)
+    let entry = ssa_add_block(mut f, "entry")
+    let obj = ssa_alloc_val(mut f)
+    let dup = ssa_alloc_val(mut f)
+    let fld = ssa_alloc_val(mut f)
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+    f.blocks[entry].insts.push(.IcGet { dst: fld, site_id: 0u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.RcFree { src: dup })
+    f.blocks[entry].insts.push(.RcFree { src: obj })
+    f.blocks[entry].term = .Ret { val: .Some(fld) }
+    m.functions.push(move f)
+    m
+}
+
+priv fn opt_rc_build_diamond_dup_mod() -> SsaModule {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "diamond", .F64, .Proven, .Unboxed)
+    let entry = ssa_add_block(mut f, "entry")
+    let then_bb = ssa_add_block(mut f, "then")
+    let else_bb = ssa_add_block(mut f, "else")
+    let merge_bb = ssa_add_block(mut f, "merge")
+
+    let cond = ssa_alloc_val(mut f)
+    let obj = ssa_alloc_val(mut f)
+    let dup = ssa_alloc_val(mut f)
+    let v1 = ssa_alloc_val(mut f)
+    let v2 = ssa_alloc_val(mut f)
+    let out_v = ssa_alloc_val(mut f)
+
+    f.blocks[entry].insts.push(.ConstBool { dst: cond, val: true })
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+    f.blocks[entry].term = .CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] }
+
+    f.blocks[then_bb].insts.push(.IcGet { dst: v1, site_id: 0u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+    f.blocks[then_bb].insts.push(.RcFree { src: dup })
+    f.blocks[then_bb].term = .Br { target: merge_bb, args: [v1] }
+
+    f.blocks[else_bb].insts.push(.IcGet { dst: v2, site_id: 1u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+    f.blocks[else_bb].insts.push(.RcFree { src: dup })
+    f.blocks[else_bb].term = .Br { target: merge_bb, args: [v2] }
+
+    f.blocks[merge_bb].params.push(SsaBlockParam { val: out_v, ty: .F64, prov: .Proven, rc: .Unboxed })
+    f.blocks[merge_bb].insts.push(.RcFree { src: obj })
+    f.blocks[merge_bb].term = .Ret { val: .Some(out_v) }
+
+    m.functions.push(move f)
+    m
+}
+
+priv fn opt_rc_build_unwind_mod() -> SsaModule {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+
+    let callee = opt_rc_test_make_fn(1, "mayThrow", .Undefined, .Proven, .Unboxed)
+    let cb = ssa_add_block(mut callee, "entry")
+    callee.blocks[cb].term = .Ret { val: .None }
+
+    let f = opt_rc_test_make_fn(0, "withUnwind", .Undefined, .Proven, .Unboxed)
+    let entry = ssa_add_block(mut f, "entry")
+    let try_bb = ssa_add_block(mut f, "try")
+    let norm = ssa_add_block(mut f, "norm")
+    let unwind = ssa_add_block(mut f, "unwind")
+
+    let obj = ssa_alloc_val(mut f)
+    let dup = ssa_alloc_val(mut f)
+    let call_res = ssa_alloc_val(mut f)
+    let exc = ssa_alloc_val(mut f)
+
+    // Define obj and dup in entry so they strictly dominate both normal and unwind blocks.
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+    f.blocks[entry].term = .Br { target: try_bb, args: [] }
+
+    f.blocks[try_bb].term = .Invoke {
+        dst: call_res,
+        fn_id: 1,
+        args: [],
+        normal_bb: norm,
+        normal_args: [],
+        unwind_bb: unwind,
+        unwind_args: [],
+        tv: SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed },
+    }
+
+    f.blocks[norm].insts.push(.RcFree { src: dup })
+    f.blocks[norm].insts.push(.RcFree { src: obj })
+    f.blocks[norm].term = .Ret { val: .None }
+
+    f.blocks[unwind].insts.push(.CatchVal { dst: exc })
+    f.blocks[unwind].insts.push(.RcFree { src: dup })
+    f.blocks[unwind].insts.push(.RcFree { src: obj })
+    f.blocks[unwind].term = .Throw { val: exc }
+
+    m.functions.push(move f)
+    m.functions.push(move callee)
+    m
+}
+
+priv fn opt_rc_build_loop_mod() -> SsaModule {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "loopRc", .F64, .Proven, .Unboxed)
+    let entry = ssa_add_block(mut f, "entry")
+    let loop_bb = ssa_add_block(mut f, "loop")
+    let exit_bb = ssa_add_block(mut f, "exit")
+
+    let c0 = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    let lim = ssa_alloc_val(mut f)
+    let obj = ssa_alloc_val(mut f)
+    f.blocks[entry].insts.push(.ConstF64 { dst: c0, val: 0.0 })
+    f.blocks[entry].insts.push(.ConstF64 { dst: c1, val: 1.0 })
+    f.blocks[entry].insts.push(.ConstF64 { dst: lim, val: 4.0 })
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].term = .Br { target: loop_bb, args: [c0] }
+
+    let acc = ssa_alloc_val(mut f)
+    let dup = ssa_alloc_val(mut f)
+    let fld = ssa_alloc_val(mut f)
+    let next_acc = ssa_alloc_val(mut f)
+    let cond = ssa_alloc_val(mut f)
+    f.blocks[loop_bb].params.push(SsaBlockParam { val: acc, ty: .F64, prov: .Proven, rc: .Unboxed })
+    f.blocks[loop_bb].insts.push(.RcDup { dst: dup, src: obj })
+    f.blocks[loop_bb].insts.push(.IcGet { dst: fld, site_id: 0u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+    f.blocks[loop_bb].insts.push(.RcFree { src: dup })
+    f.blocks[loop_bb].insts.push(.BinOp { dst: next_acc, op: .Add, lhs: acc, rhs: c1, tv: opt_rc_test_f64_tv() })
+    f.blocks[loop_bb].insts.push(.BinOp { dst: cond, op: .Lt, lhs: next_acc, rhs: lim, tv: opt_rc_test_bool_tv() })
+    f.blocks[loop_bb].term = .CondBr { cond, then_bb: loop_bb, then_args: [next_acc], else_bb: exit_bb, else_args: [next_acc] }
+
+    let out_v = ssa_alloc_val(mut f)
+    f.blocks[exit_bb].params.push(SsaBlockParam { val: out_v, ty: .F64, prov: .Proven, rc: .Unboxed })
+    f.blocks[exit_bb].insts.push(.RcFree { src: obj })
+    f.blocks[exit_bb].term = .Ret { val: .Some(out_v) }
+
+    m.functions.push(move f)
+    m
+}
+
+priv fn opt_rc_build_escape_mod(kind: u8) -> SsaModule {
+    // kind: 0 = StoreLocal, 1 = MakeClosure capture, 2 = Ret, 3 = ModuleSet
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "escape", .Dynamic, .Dynamic, .Owned)
+    f.locals.push(SsaLocal { name: "saved", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+    let entry = ssa_add_block(mut f, "entry")
+    let obj = ssa_alloc_val(mut f)
+    let dup = ssa_alloc_val(mut f)
+    let clos = ssa_alloc_val(mut f)
+    let undef_v = ssa_alloc_val(mut f)
+
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+    if kind == 0u8 {
+        f.blocks[entry].insts.push(.StoreLocal { slot: 0, src: dup })
+        f.blocks[entry].insts.push(.RcFree { src: obj })
+        f.blocks[entry].insts.push(.ConstUndef { dst: undef_v })
+        f.blocks[entry].term = .Ret { val: .Some(undef_v) }
+    } else if kind == 1u8 {
+        f.blocks[entry].insts.push(.MakeClosure { dst: clos, fn_id: 99, captures: [dup], lambda_set_id: 0, tier: .QuickJsHeap })
+        f.blocks[entry].insts.push(.RcFree { src: obj })
+        f.blocks[entry].term = .Ret { val: .Some(clos) }
+    } else if kind == 2u8 {
+        f.blocks[entry].insts.push(.RcFree { src: obj })
+        f.blocks[entry].term = .Ret { val: .Some(dup) }
+    } else {
+        f.blocks[entry].insts.push(.ModuleSet { binding_id: 0, val: dup })
+        f.blocks[entry].insts.push(.RcFree { src: obj })
+        f.blocks[entry].insts.push(.ConstUndef { dst: undef_v })
+        f.blocks[entry].term = .Ret { val: .Some(undef_v) }
+    }
+    m.functions.push(move f)
+    m
+}
+
+// ---- pkg/verify exhaustive RC-balance state machine + mutation catches ----
+
+@derive(Copy, Eq, Hash, Show)
+priv struct OptRcSpecState {
+    // flags bitmask:
+    //   bit 0: StraightLine
+    //   bit 1: Diamond
+    //   bit 2: Unwind
+    //   bit 3: Loop
+    //   bit 4: EscapeStore
+    //   bit 5: EscapeCapture
+    //   bit 6: EscapeRet
+    flags: u8
+    violated: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OptRcSpecAction {
+    RunStraightLine,
+    RunDiamond,
+    RunUnwind,
+    RunLoop,
+    RunEscapeStore,
+    RunEscapeCapture,
+    RunEscapeRet,
+}
+
+priv fn opt_rc_spec_bit(a: OptRcSpecAction) -> u8 {
+    match a {
+        .RunStraightLine => 1u8,
+        .RunDiamond => 2u8,
+        .RunUnwind => 4u8,
+        .RunLoop => 8u8,
+        .RunEscapeStore => 16u8,
+        .RunEscapeCapture => 32u8,
+        .RunEscapeRet => 64u8,
+    }
+}
+
+priv fn opt_rc_spec_mod_for(a: OptRcSpecAction) -> SsaModule {
+    match a {
+        .RunStraightLine => opt_rc_build_straight_line_dup_mod(),
+        .RunDiamond => opt_rc_build_diamond_dup_mod(),
+        .RunUnwind => opt_rc_build_unwind_mod(),
+        .RunLoop => opt_rc_build_loop_mod(),
+        .RunEscapeStore => opt_rc_build_escape_mod(0u8),
+        .RunEscapeCapture => opt_rc_build_escape_mod(1u8),
+        .RunEscapeRet => opt_rc_build_escape_mod(2u8),
+    }
+}
+
+@derive(Copy)
+priv struct OptRcSpecModel {}
+
+impl verify.Named<OptRcSpecAction> for OptRcSpecModel {
+    fn action_name(_m: OptRcSpecModel, a: OptRcSpecAction) -> str { "$a" }
+}
+
+impl verify.Model<OptRcSpecState, OptRcSpecAction> for OptRcSpecModel {
+    fn init(_m: OptRcSpecModel, mut out: Vec<OptRcSpecState>) {
+        out.push(OptRcSpecState { flags: 0u8, violated: false })
+    }
+
+    fn actions(_m: OptRcSpecModel, s: OptRcSpecState, mut out: Vec<OptRcSpecAction>) {
+        let all: Vec<OptRcSpecAction> = [
+            .RunStraightLine,
+            .RunDiamond,
+            .RunUnwind,
+            .RunLoop,
+            .RunEscapeStore,
+            .RunEscapeCapture,
+            .RunEscapeRet,
+        ]
+        for a in all {
+            if (s.flags & opt_rc_spec_bit(a)) == 0u8 {
+                out.push(a)
+            }
+        }
+    }
+
+    fn step(_m: OptRcSpecModel, s: OptRcSpecState, a: OptRcSpecAction) -> Option<OptRcSpecState> {
+        .Some(OptRcSpecState { flags: s.flags | opt_rc_spec_bit(a), violated: false })
+    }
+
+    fn check(_m: OptRcSpecModel, s: OptRcSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.violated {
+            broken.push(verify.FailureId.invariant("rc_balance_violated", .Custom("leak or UAF detected")))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OptRcSpecSut {
+    flags: u8 = 0u8
+    violated: bool = false
+    // Mutation modes: 0 = real elider, 1 = drop escaping dup, 2 = drop unwind free.
+    mutation_mode: u8 = 0u8
+}
+
+impl verify.Snapshot<(u8, bool)> for OptRcSpecSut {
+    fn save(sut: OptRcSpecSut) -> (u8, bool) { (sut.flags, sut.violated) }
+    fn restore(mut sut: OptRcSpecSut, move snap: (u8, bool)) {
+        sut.flags = snap.0
+        sut.violated = snap.1
+    }
+}
+
+priv fn opt_rc_inject_drop_dup(m_in: SsaModule) -> SsaModule {
+    let m = m_in.clone()
+    // Buggy mutation: removes RcDup { dst, src } while keeping dst alive (rewriting dst -> src without dup!).
+    for fi in 0..m.functions.len() {
+        let rewrites: Map<u64, u64> = Map.new()
+        for bi in 0..m.functions[fi].blocks.len() {
+            let kept: Vec<SsaInst> = []
+            for inst in m.functions[fi].blocks[bi].insts {
+                if inst is .RcDup { dst, src } {
+                    rewrites.insert(dst, src)
+                } else {
+                    kept.push(inst.clone())
+                }
+            }
+            m.functions[fi].blocks[bi].insts = move kept
+        }
+        for bi in 0..m.functions[fi].blocks.len() {
+            let rewritten: Vec<SsaInst> = []
+            for inst in m.functions[fi].blocks[bi].insts {
+                rewritten.push(opt_rc_rewrite_inst(rewrites, inst))
+            }
+            m.functions[fi].blocks[bi].insts = move rewritten
+            m.functions[fi].blocks[bi].term = opt_rc_rewrite_term(rewrites, m.functions[fi].blocks[bi].term)
+        }
+    }
+    m
+}
+
+priv fn opt_rc_inject_drop_unwind_free(m_in: SsaModule) -> SsaModule {
+    let m = m_in.clone()
+    // Buggy mutation: drops RcFree inside the unwind landing-pad block (leaks on Invoke throw edge!).
+    for fi in 0..m.functions.len() {
+        let cfg = opt_rc_build_cfg(m.functions[fi])
+        for bi in 0..m.functions[fi].blocks.len() {
+            if cfg.in_unwind_region[bi] {
+                let kept: Vec<SsaInst> = []
+                for inst in m.functions[fi].blocks[bi].insts {
+                    if !(inst is .RcFree { .. }) {
+                        kept.push(inst.clone())
+                    }
+                }
+                m.functions[fi].blocks[bi].insts = move kept
+            }
+        }
+    }
+    m
+}
+
+impl verify.Sut<OptRcSpecState, OptRcSpecAction> for OptRcSpecSut {
+    fn reset(mut sut: OptRcSpecSut) {
+        sut.flags = 0u8
+        sut.violated = false
+    }
+
+    fn apply(mut sut: OptRcSpecSut, a: OptRcSpecAction) fails { verify.Refused } {
+        sut.flags = sut.flags | opt_rc_spec_bit(a)
+        let m_in = opt_rc_spec_mod_for(a)
+        let pre_errs = verify_ssa_module(m_in)
+        if !pre_errs.is_empty() {
+            sut.violated = true
+            return
+        }
+        let pre_sim = opt_rc_sim_check_func(m_in.functions[0])
+        if pre_sim.has_leak || pre_sim.has_uaf {
+            sut.violated = true
+            return
+        }
+        let esc_db = ipa_analyze_escape(m_in)
+        let (m_out, _stats) = opt_rc_elide_module(m_in, esc_db)
+        let checked = if sut.mutation_mode == 1u8 && (a is .RunEscapeStore | .RunEscapeCapture | .RunEscapeRet) {
+            opt_rc_inject_drop_dup(m_out)
+        } else if sut.mutation_mode == 2u8 && a is .RunUnwind {
+            opt_rc_inject_drop_unwind_free(m_out)
+        } else {
+            m_out
+        }
+        let post_errs = verify_ssa_module(checked)
+        let post_sim = opt_rc_sim_check_func(checked.functions[0])
+        if !post_errs.is_empty() || post_sim.has_leak || post_sim.has_uaf {
+            sut.violated = true
+        }
+    }
+
+    fn observe(sut: OptRcSpecSut) -> OptRcSpecState {
+        OptRcSpecState { flags: sut.flags, violated: sut.violated }
+    }
+}
+
+test "opt_rc_elide_verify_spec_and_mutation_catches" {
+    let sp = verify.spec<OptRcSpecModel, OptRcSpecState, OptRcSpecAction>(OptRcSpecModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "opt-rc-balance", deadlock: false })
+    assert(g.states_len() == 128)
+
+    let sut = OptRcSpecSut {}
+    sp.refine_out(g, mut sut, verify.RefineOptions { name: "opt-rc-soundness" },
+        |s: OptRcSpecState| -> OptRcSpecState { s },
+        |_s: OptRcSpecState, _a: OptRcSpecAction, code: OptRcSpecSut| -> bool { !code.violated },
+    )
+
+    // Mutation 1: dropping a needed escaping RcDup MUST be caught as ConformDrift.
+    sut.mutation_mode = 1u8
+    let bad_dup = sp.try_conform(g, mut sut, verify.ConformOptions { name: "drop-escaping-dup-bug" })
+    verify.breaks("drop-escaping-dup-bug", bad_dup, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+
+    // Mutation 2: dropping an unwind-edge RcFree MUST be caught as ConformDrift.
+    sut.mutation_mode = 2u8
+    let bad_unwind = sp.try_conform(g, mut sut, verify.ConformOptions { name: "drop-unwind-free-bug" })
+    verify.breaks("drop-unwind-free-bug", bad_unwind, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "opt_rc_elide_property_random_ssa_zero_leak_zero_uaf" {
+    verify.property(verify.TrialOptions { seed: 20261232, trials: 120, name: "opt-rc-fuzz" }) { mut t =>
+        let m = opt_rc_test_make_mod()
+        m.entry_fn_id = .Some(0)
+        let shape = t.pick(4) // 0=straight, 1=diamond, 2=loop, 3=invoke-unwind
+
+        let f = opt_rc_test_make_fn(0, "fuzz", .F64, .Proven, .Unboxed)
+        f.locals.push(SsaLocal { name: "s", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+        let entry = ssa_add_block(mut f, "entry")
+        let obj = ssa_alloc_val(mut f)
+        let c0 = ssa_alloc_val(mut f)
+        let c1 = ssa_alloc_val(mut f)
+        let cond = ssa_alloc_val(mut f)
+        f.blocks[entry].insts.push(.ConstF64 { dst: c0, val: 0.0 })
+        f.blocks[entry].insts.push(.ConstF64 { dst: c1, val: 1.0 })
+        f.blocks[entry].insts.push(.ConstBool { dst: cond, val: t.pick(2) == 0 })
+        f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+
+        if shape == 0 {
+            let n_dups = t.uint_span(1, 3)
+            let last_read = c0
+            for _ in 0..n_dups {
+                let d = ssa_alloc_val(mut f)
+                f.blocks[entry].insts.push(.RcDup { dst: d, src: obj })
+                let mode = t.pick(3)
+                if mode == 0 {
+                    let r = ssa_alloc_val(mut f)
+                    f.blocks[entry].insts.push(.IcGet { dst: r, site_id: 0u32, obj: d, name_id: 0, tv: opt_rc_test_f64_tv() })
+                    f.blocks[entry].insts.push(.RcFree { src: d })
+                    last_read = r
+                } else if mode == 1 {
+                    f.blocks[entry].insts.push(.StoreLocal { slot: 0, src: d })
+                } else {
+                    let r = ssa_alloc_val(mut f)
+                    f.blocks[entry].insts.push(.IcGet { dst: r, site_id: 1u32, obj: d, name_id: 0, tv: opt_rc_test_f64_tv() })
+                    f.blocks[entry].insts.push(.RcFree { src: d })
+                    last_read = r
+                }
+            }
+            f.blocks[entry].insts.push(.RcFree { src: obj })
+            f.blocks[entry].term = .Ret { val: .Some(last_read) }
+        } else if shape == 1 {
+            let then_bb = ssa_add_block(mut f, "then")
+            let else_bb = ssa_add_block(mut f, "else")
+            let merge_bb = ssa_add_block(mut f, "merge")
+            let dup = ssa_alloc_val(mut f)
+            let esc_branch = t.pick(2) == 0
+            f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+            f.blocks[entry].term = .CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] }
+
+            let v1 = ssa_alloc_val(mut f)
+            if esc_branch {
+                f.blocks[then_bb].insts.push(.StoreLocal { slot: 0, src: dup })
+                f.blocks[then_bb].term = .Br { target: merge_bb, args: [c0] }
+            } else {
+                f.blocks[then_bb].insts.push(.IcGet { dst: v1, site_id: 0u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+                f.blocks[then_bb].insts.push(.RcFree { src: dup })
+                f.blocks[then_bb].term = .Br { target: merge_bb, args: [v1] }
+            }
+            let v2 = ssa_alloc_val(mut f)
+            f.blocks[else_bb].insts.push(.IcGet { dst: v2, site_id: 1u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+            f.blocks[else_bb].insts.push(.RcFree { src: dup })
+            f.blocks[else_bb].term = .Br { target: merge_bb, args: [v2] }
+
+            let out_v = ssa_alloc_val(mut f)
+            f.blocks[merge_bb].params.push(SsaBlockParam { val: out_v, ty: .F64, prov: .Proven, rc: .Unboxed })
+            f.blocks[merge_bb].insts.push(.RcFree { src: obj })
+            f.blocks[merge_bb].term = .Ret { val: .Some(out_v) }
+        } else if shape == 2 {
+            let loop_bb = ssa_add_block(mut f, "loop")
+            let exit_bb = ssa_add_block(mut f, "exit")
+            f.blocks[entry].term = .Br { target: loop_bb, args: [c0] }
+            let acc = ssa_alloc_val(mut f)
+            let dup = ssa_alloc_val(mut f)
+            let fld = ssa_alloc_val(mut f)
+            let next_a = ssa_alloc_val(mut f)
+            let lcond = ssa_alloc_val(mut f)
+            f.blocks[loop_bb].params.push(SsaBlockParam { val: acc, ty: .F64, prov: .Proven, rc: .Unboxed })
+            f.blocks[loop_bb].insts.push(.RcDup { dst: dup, src: obj })
+            f.blocks[loop_bb].insts.push(.IcGet { dst: fld, site_id: 0u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+            f.blocks[loop_bb].insts.push(.RcFree { src: dup })
+            f.blocks[loop_bb].insts.push(.BinOp { dst: next_a, op: .Add, lhs: acc, rhs: c1, tv: opt_rc_test_f64_tv() })
+            f.blocks[loop_bb].insts.push(.BinOp { dst: lcond, op: .Lt, lhs: next_a, rhs: c1, tv: opt_rc_test_bool_tv() })
+            f.blocks[loop_bb].term = .CondBr { cond: lcond, then_bb: loop_bb, then_args: [next_a], else_bb: exit_bb, else_args: [next_a] }
+            let out_v = ssa_alloc_val(mut f)
+            f.blocks[exit_bb].params.push(SsaBlockParam { val: out_v, ty: .F64, prov: .Proven, rc: .Unboxed })
+            f.blocks[exit_bb].insts.push(.RcFree { src: obj })
+            f.blocks[exit_bb].term = .Ret { val: .Some(out_v) }
+        } else {
+            let callee = opt_rc_test_make_fn(1, "callee", .Undefined, .Proven, .Unboxed)
+            let cb = ssa_add_block(mut callee, "entry")
+            callee.blocks[cb].term = .Ret { val: .None }
+            let try_bb = ssa_add_block(mut f, "try")
+            let norm = ssa_add_block(mut f, "norm")
+            let unwind = ssa_add_block(mut f, "unwind")
+            let dup = ssa_alloc_val(mut f)
+            let cr = ssa_alloc_val(mut f)
+            let exc = ssa_alloc_val(mut f)
+            f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+            f.blocks[entry].term = .Br { target: try_bb, args: [] }
+            f.blocks[try_bb].term = .Invoke {
+                dst: cr,
+                fn_id: 1,
+                args: [],
+                normal_bb: norm,
+                normal_args: [],
+                unwind_bb: unwind,
+                unwind_args: [],
+                tv: SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed },
+            }
+            f.blocks[norm].insts.push(.RcFree { src: dup })
+            f.blocks[norm].insts.push(.RcFree { src: obj })
+            f.blocks[norm].term = .Ret { val: .Some(c0) }
+            f.blocks[unwind].insts.push(.CatchVal { dst: exc })
+            f.blocks[unwind].insts.push(.RcFree { src: dup })
+            f.blocks[unwind].insts.push(.RcFree { src: obj })
+            f.blocks[unwind].term = .Throw { val: exc }
+            m.functions.push(move f)
+            m.functions.push(move callee)
+            if !verify_ssa_module(m).is_empty() { return false }
+            let pre = opt_rc_sim_check_func(m.functions[0])
+            if pre.has_leak || pre.has_uaf { return false }
+            let (out, _st) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+            if !verify_ssa_module(out).is_empty() { return false }
+            let post = opt_rc_sim_check_func(out.functions[0])
+            return !post.has_leak && !post.has_uaf
+        }
+
+        m.functions.push(move f)
+        if !verify_ssa_module(m).is_empty() { return false }
+        let pre = opt_rc_sim_check_func(m.functions[0])
+        if pre.has_leak || pre.has_uaf { return false }
+        let (out, _st) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+        if !verify_ssa_module(out).is_empty() { return false }
+        let post = opt_rc_sim_check_func(out.functions[0])
+        !post.has_leak && !post.has_uaf
+    }
+}
+
+// ---- Unit tests ----
+
+test "opt_rc_elide_redundant_straight_line_dup_free" {
+    let m = opt_rc_build_straight_line_dup_mod()
+    assert(verify_ssa_module(m).is_empty())
+    assert(opt_rc_count_dups(m.functions[0]) == 1)
+    assert(opt_rc_count_frees(m.functions[0]) == 2)
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.dups_elided == 1)
+    assert(stats.frees_elided == 1)
+    assert(opt_rc_count_dups(out.functions[0]) == 0)
+    assert(opt_rc_count_frees(out.functions[0]) == 1)
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+}
+
+test "opt_rc_elide_diamond_cross_block_dup_free" {
+    let m = opt_rc_build_diamond_dup_mod()
+    assert(verify_ssa_module(m).is_empty())
+    assert(opt_rc_count_dups(m.functions[0]) == 1)
+    assert(opt_rc_count_frees(m.functions[0]) == 3)
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.dups_elided == 1)
+    assert(stats.frees_elided == 2)
+    assert(opt_rc_count_dups(out.functions[0]) == 0)
+    assert(opt_rc_count_frees(out.functions[0]) == 1)
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+}
+
+test "opt_rc_elide_preserves_unwind_edge_releases" {
+    let m = opt_rc_build_unwind_mod()
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.dups_elided == 0)
+    assert(stats.frees_elided == 0)
+    assert(stats.unwind_frees_preserved >= 2)
+    // Both obj and dup frees MUST remain in unwind landing pad (block 3).
+    assert(opt_rc_block_has_free(out.functions[0].blocks[3], 1))
+    assert(opt_rc_block_has_free(out.functions[0].blocks[3], 2))
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+}
+
+test "opt_rc_elide_preserves_escaping_store_capture_return_and_module" {
+    for kind in 0u8..4u8 {
+        let m = opt_rc_build_escape_mod(kind)
+        assert(verify_ssa_module(m).is_empty())
+        let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+        assert(verify_ssa_module(out).is_empty())
+        assert(stats.dups_elided == 0)
+        assert(stats.frees_elided == 0)
+        assert(stats.escaped_dups_preserved >= 1)
+        assert(opt_rc_count_dups(out.functions[0]) == 1)
+        let sim = opt_rc_sim_check_func(out.functions[0])
+        assert(!sim.has_leak && !sim.has_uaf)
+    }
+}
+
+test "opt_rc_elide_loop_carried_rc_safety" {
+    let m = opt_rc_build_loop_mod()
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    // Inside loop body, dup/free is balanced and non-escaping; obj MUST stay freed on exit!
+    assert(opt_rc_block_has_free(out.functions[0].blocks[2], 4))
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+    assert(stats.dups_elided <= 1)
+}
+
+test "opt_rc_elide_respects_empty_escape_db_conservatively" {
+    let m = opt_rc_build_straight_line_dup_mod()
+    assert(verify_ssa_module(m).is_empty())
+    let empty_db = EscapeDb {
+        fn_summaries: Map.new(),
+        allocs: Map.new(),
+        stack_count: 0,
+        arena_count: 0,
+        heap_count: 0,
+    }
+    let (out, stats) = opt_rc_elide_module(m, empty_db)
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.dups_elided == 0)
+    assert(stats.escaped_dups_preserved >= 1)
+}
+
+test "opt_rc_elide_preserves_dup_when_src_freed_early" {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "earlyFree", .F64, .Proven, .Unboxed)
+    let entry = ssa_add_block(mut f, "entry")
+    let obj = ssa_alloc_val(mut f)
+    let dup = ssa_alloc_val(mut f)
+    let fld = ssa_alloc_val(mut f)
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.RcDup { dst: dup, src: obj })
+    f.blocks[entry].insts.push(.RcFree { src: obj })
+    f.blocks[entry].insts.push(.IcGet { dst: fld, site_id: 0u32, obj: dup, name_id: 0, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.RcFree { src: dup })
+    f.blocks[entry].term = .Ret { val: .Some(fld) }
+    m.functions.push(move f)
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.dups_elided == 0)
+    assert(stats.frees_elided == 0)
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+}
+
+test "opt_rc_elide_converts_short_lived_owned_to_borrowed" {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "borrowOk", .F64, .Proven, .Unboxed)
+    f.locals.push(SsaLocal { name: "x", ty: .Shape { shape_id: 0 }, prov: .Proven, rc: .Owned, tier: .RequestArena })
+    let entry = ssa_add_block(mut f, "entry")
+    let obj = ssa_alloc_val(mut f)
+    let ld = ssa_alloc_val(mut f)
+    let fld = ssa_alloc_val(mut f)
+    let nar = ssa_alloc_val(mut f)
+    let fld2 = ssa_alloc_val(mut f)
+    let sum = ssa_alloc_val(mut f)
+
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.StoreLocal { slot: 0, src: obj })
+    f.blocks[entry].insts.push(.LoadLocal { dst: ld, slot: 0, tv: opt_rc_test_shape_tv(0) })
+    f.blocks[entry].insts.push(.FieldGet { dst: fld, obj: ld, shape_id: 0, field_idx: 0u32, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.Narrow { dst: nar, src: obj, guard: .None, tv: opt_rc_test_shape_tv(0) })
+    f.blocks[entry].insts.push(.FieldGet { dst: fld2, obj: nar, shape_id: 0, field_idx: 0u32, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.BinOp { dst: sum, op: .Add, lhs: fld, rhs: fld2, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.RcFree { src: obj })
+    f.blocks[entry].term = .Ret { val: .Some(sum) }
+    m.functions.push(move f)
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.borrowed_converted >= 2)
+    assert(opt_rc_val_rc_in(out.functions[0], ld) == .Some(.Borrowed))
+    assert(opt_rc_val_rc_in(out.functions[0], nar) == .Some(.Borrowed))
+    // Owning allocation itself stays Owned.
+    assert(opt_rc_val_rc_in(out.functions[0], obj) == .Some(.Owned))
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+}
+
+test "opt_rc_elide_chained_dup_and_freed_borrow_blocked" {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "chainedAndLoad", .F64, .Proven, .Unboxed)
+    f.locals.push(SsaLocal { name: "slot0", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+    let entry = ssa_add_block(mut f, "entry")
+    let obj = ssa_alloc_val(mut f)
+    let d1 = ssa_alloc_val(mut f)
+    let d2 = ssa_alloc_val(mut f)
+    let fld = ssa_alloc_val(mut f)
+    let ld_freed = ssa_alloc_val(mut f)
+    let c0 = ssa_alloc_val(mut f)
+
+    f.blocks[entry].insts.push(.ConstF64 { dst: c0, val: 0.0 })
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.RcDup { dst: d1, src: obj })
+    f.blocks[entry].insts.push(.RcDup { dst: d2, src: d1 })
+    f.blocks[entry].insts.push(.IcGet { dst: fld, site_id: 0u32, obj: d2, name_id: 0, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.RcFree { src: d2 })
+    f.blocks[entry].insts.push(.RcFree { src: d1 })
+    f.blocks[entry].insts.push(.RcFree { src: obj })
+    // LoadLocal that IS freed must NEVER be converted to Borrowed (ssa_verify RcFreeOnBorrowed).
+    f.blocks[entry].insts.push(.LoadLocal { dst: ld_freed, slot: 0, tv: opt_rc_test_dyn_tv() })
+    f.blocks[entry].insts.push(.RcFree { src: ld_freed })
+    f.blocks[entry].term = .Ret { val: .Some(c0) }
+    m.functions.push(move f)
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.dups_elided == 2)
+    assert(stats.frees_elided == 2)
+    assert(opt_rc_count_dups(out.functions[0]) == 0)
+    assert(opt_rc_val_rc_in(out.functions[0], ld_freed) == .Some(.Owned))
+    let sim = opt_rc_sim_check_func(out.functions[0])
+    assert(!sim.has_leak && !sim.has_uaf)
+}
+
+test "opt_rc_elide_does_not_borrow_across_slot_overwrite" {
+    let m = opt_rc_test_make_mod()
+    m.entry_fn_id = .Some(0)
+    let f = opt_rc_test_make_fn(0, "slotOverwrite", .F64, .Proven, .Unboxed)
+    f.locals.push(SsaLocal { name: "x", ty: .Shape { shape_id: 0 }, prov: .Proven, rc: .Owned, tier: .RequestArena })
+    let entry = ssa_add_block(mut f, "entry")
+    let obj1 = ssa_alloc_val(mut f)
+    let obj2 = ssa_alloc_val(mut f)
+    let ld = ssa_alloc_val(mut f)
+    let fld = ssa_alloc_val(mut f)
+
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj1, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.StoreLocal { slot: 0, src: obj1 })
+    f.blocks[entry].insts.push(.LoadLocal { dst: ld, slot: 0, tv: opt_rc_test_shape_tv(0) })
+    f.blocks[entry].insts.push(.NewAotObject { dst: obj2, shape_id: 0, tier: .RequestArena })
+    f.blocks[entry].insts.push(.StoreLocal { slot: 0, src: obj2 })
+    f.blocks[entry].insts.push(.FieldGet { dst: fld, obj: ld, shape_id: 0, field_idx: 0u32, tv: opt_rc_test_f64_tv() })
+    f.blocks[entry].insts.push(.RcFree { src: obj1 })
+    f.blocks[entry].insts.push(.RcFree { src: obj2 })
+    f.blocks[entry].term = .Ret { val: .Some(fld) }
+    m.functions.push(move f)
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, _stats) = opt_rc_elide_module(m, ipa_analyze_escape(m))
+    assert(verify_ssa_module(out).is_empty())
+    // ld MUST remain Owned because slot 0 is overwritten before FieldGet(ld).
+    assert(opt_rc_val_rc_in(out.functions[0], ld) == .Some(.Owned))
+}
