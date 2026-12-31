@@ -157,6 +157,7 @@ int32_t jam_qjs_test_req_val_to_str(
     size_t out_cap,
     size_t *out_len
 );
+void jam_qjs_clear_ic_table(JamQjsContext *ctx, JamIcSlot *table, uint32_t count);
 uint64_t jam_qjs_bridge_aot_ic_get(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len);
 int32_t jam_qjs_bridge_aot_ic_set(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len, uint64_t val);
 uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id, uint64_t recv, const uint8_t *name, uint64_t name_len, uint32_t argc, const uint64_t *argv);

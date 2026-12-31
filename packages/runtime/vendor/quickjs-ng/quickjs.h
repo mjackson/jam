@@ -1646,6 +1646,9 @@ typedef struct JSAotShapeDesc {
 } JSAotShapeDesc;
 
 JS_EXTERN uint16_t JS_AotProtoEpoch(JSContext *ctx);
+JS_EXTERN void JS_AotIcTableClear(JSContext *ctx, JSAotIcSlot *table, uint32_t count);
+JS_EXTERN JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len);
+JS_EXTERN int JS_AotIcSetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len, JSValueConst val);
 JS_EXTERN JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name);
 JS_EXTERN int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val);
 JS_EXTERN JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv);
@@ -1654,6 +1657,10 @@ JS_EXTERN JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, in
 JS_EXTERN JSValue JS_AotClosureNewWithCaps(
     JSContext *ctx, JSCClosure *trampoline, void *aot_fn,
     uint32_t cap_count, const JSValueConst *caps, int arity
+);
+JS_EXTERN int JS_AotClosureExtract(
+    JSContext *ctx, JSValueConst callee, JSCClosure *expected_tramp,
+    void **out_fn, uint32_t *out_capc, const JSValue **out_caps
 );
 JS_EXTERN void *JS_AotClosureFnPtr(void *opaque);
 JS_EXTERN uint32_t JS_AotClosureCapCount(void *opaque);

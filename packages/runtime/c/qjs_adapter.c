@@ -2164,7 +2164,9 @@ int32_t jam_qjs_set_global_bytes(JamQjsContext *ctx, const uint8_t *name, size_t
     return 0;
 }
 /* ABI v5 forwarders (QuickJS-NG JS_Aot* + tracked handles). */
-static const char *aot_cstr(const uint8_t *p, uint64_t n, char *stk, char **hp) { *hp = NULL; return (!p || n > 1048576u || (n && memchr(p, '\0', (size_t)n))) ? NULL : (n < 256u ? (n ? memcpy(stk, p, (size_t)n) : stk, stk[n] = '\0', stk) : (*hp = dup_cstr_buf(p, (size_t)n))); }
+typedef uint64_t (*JamAotEntryFn)(JamRequestCtx *req, uint64_t this_h, uint32_t argc, const uint64_t *argv_h, uint32_t capc, const uint64_t *caps_h);
+static JAM_NO_SANITIZE_FUNCTION uint64_t call_aot_entry(JamAotEntryFn fn, JamRequestCtx *r, uint64_t th, uint32_t ac, const uint64_t *av, uint32_t cc, const uint64_t *cv) { return fn(r, th, ac, av, cc, cv); }
+static JSValue aot_closure_trampoline(JSContext *c, JSValueConst tv, int ac, JSValueConst *av, int m, void *op);
 static void aot_capture_exc(JamRequestCtx *req) {
     if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return;
     JamQjsContext *q = req->qjs_ctx; JSValue e = JS_GetException(q->ctx);
@@ -2175,20 +2177,42 @@ static void aot_capture_exc(JamRequestCtx *req) {
 static uint64_t aot_ret(JamRequestCtx *req, JSValue v) { if (JS_IsException(v)) { aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; } return track_jsval(req->qjs_ctx, v); }
 static JSValue *aot_args(const JamQjsContext *q, uint32_t argc, const uint64_t *argv, JSValue *stk, JSValue **hp) { *hp = NULL; if (!argc || !argv || argc > 65535u) return NULL; JSValue *o = argc <= 8u ? stk : (*hp = (JSValue *)malloc((size_t)argc * sizeof(JSValue))); if (o) for (uint32_t i = 0; i < argc; i++) o[i] = lookup_jsval(q, argv[i]); return o; }
 static inline JSAotIcSlot *aot_slot(JamRequestCtx *req, uint32_t id) { return (req->ic_table && id < req->ic_site_count) ? (JSAotIcSlot *)&req->ic_table[id] : NULL; }
-uint64_t jam_qjs_bridge_aot_ic_get(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL; char stk[256], *hp = NULL; JSValue v = JS_AotIcGet(req->qjs_ctx->ctx, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, obj), aot_cstr(name, name_len, stk, &hp)); free(hp); return aot_ret(req, v); }
-int32_t jam_qjs_bridge_aot_ic_set(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len, uint64_t val) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return -1; char stk[256], *hp = NULL; int r = JS_AotIcSet(req->qjs_ctx->ctx, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, obj), aot_cstr(name, name_len, stk, &hp), lookup_jsval(req->qjs_ctx, val)); free(hp); if (r < 0) aot_capture_exc(req); return r; }
-uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id, uint64_t recv, const uint8_t *name, uint64_t name_len, uint32_t argc, const uint64_t *argv) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL; JSValue sa[8], *ah = NULL, *ja = aot_args(req->qjs_ctx, argc, argv, sa, &ah); if (argc && !ja) return JAM_DEOPT_SENTINEL; char stk[256], *hp = NULL; JSValue v = JS_AotIcCallMethod(req->qjs_ctx->ctx, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, recv), aot_cstr(name, name_len, stk, &hp), (int)argc, ja); free(hp); free(ah); return aot_ret(req, v); }
+void jam_qjs_clear_ic_table(JamQjsContext *ctx, JamIcSlot *table, uint32_t count) { if (ctx && ctx->ctx && table) JS_AotIcTableClear(ctx->ctx, (JSAotIcSlot *)table, count); }
+uint64_t jam_qjs_bridge_aot_ic_get(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) ? JAM_DEOPT_SENTINEL : aot_ret(req, JS_AotIcGetLen(req->qjs_ctx->ctx, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, obj), (const char *)name, (size_t)name_len)); }
+int32_t jam_qjs_bridge_aot_ic_set(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len, uint64_t val) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return -1; int r = JS_AotIcSetLen(req->qjs_ctx->ctx, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, obj), (const char *)name, (size_t)name_len, lookup_jsval(req->qjs_ctx, val)); if (r < 0) aot_capture_exc(req); return r; }
+static uint64_t aot_call_extracted(JamRequestCtx *req, JSContext *c, JSValueConst callee, uint64_t this_val, uint32_t argc, const uint64_t *argv, int *handled) {
+#if defined(JS_NAN_BOXING_64) && JS_NAN_BOXING_64
+    _Static_assert(sizeof(JSValue) == sizeof(uint64_t), "LP64 JS_NAN_BOXING_64 required");
+#endif
+    void *fp = NULL; uint32_t cc = 0; const JSValue *cv = NULL;
+    int ex = JS_AotClosureExtract(c, callee, aot_closure_trampoline, &fp, &cc, &cv);
+    *handled = (ex != 0);
+    if (ex < 0) { aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; }
+    if (ex > 0) { if (argc > 1024u) { JS_ThrowRangeError(c, "AOT argc > 1024"); aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; } JamAotEntryFn afn = NULL; memcpy(&afn, &fp, sizeof(afn)); if (req_is_timed_out(req)) { if (req->api && req->api->throw_timeout) req->api->throw_timeout(req); return (uint64_t)JS_UNDEFINED; } uint64_t rv = call_aot_entry(afn, req, this_val, argc, argv, cc, (const uint64_t *)cv); if (req_is_timed_out(req) && req->api && req->api->throw_timeout) { req->api->throw_timeout(req); return (uint64_t)JS_UNDEFINED; } return rv; }
+    return (uint64_t)JS_UNDEFINED;
+}
+uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id, uint64_t recv, const uint8_t *name, uint64_t name_len, uint32_t argc, const uint64_t *argv) {
+    if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL;
+    JSContext *c = req->qjs_ctx->ctx; JSValue fn = JS_AotIcGetLen(c, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, recv), (const char *)name, (size_t)name_len);
+    if (JS_IsException(fn)) { aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; }
+    int h = 0; uint64_t r = aot_call_extracted(req, c, fn, recv, argc, argv, &h); if (h) { JS_FreeValue(c, fn); return r; }
+    JSValue sa[8], *ah = NULL, *ja = aot_args(req->qjs_ctx, argc, argv, sa, &ah); if (argc && !ja) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
+    JSValue v = JS_AotCall(c, fn, lookup_jsval(req->qjs_ctx, recv), (int)argc, ja); JS_FreeValue(c, fn); free(ah); return aot_ret(req, v);
+}
 uint64_t jam_qjs_bridge_aot_obj_new(JamRequestCtx *req, uint32_t shape_id) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx || !req->shape_table || shape_id >= req->shape_count) ? JAM_DEOPT_SENTINEL : aot_ret(req, JS_AotObjectNew(req->qjs_ctx->ctx, (const JSAotShapeDesc *)&req->shape_table[shape_id])); }
 uint64_t jam_qjs_bridge_aot_closure_new(JamRequestCtx *req, void *fn, void *env, int32_t arity) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL; JSCClosure *cf = NULL; memcpy(&cf, &fn, sizeof(cf)); return aot_ret(req, JS_AotClosureNew(req->qjs_ctx->ctx, cf, env, arity, 0)); }
 uint64_t jam_qjs_bridge_aot_jsval_dup(JamRequestCtx *req, uint64_t val) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx || val == JAM_DEOPT_SENTINEL || !JS_VALUE_HAS_REF_COUNT((JSValue)val)) ? val : track_jsval(req->qjs_ctx, JS_DupValue(req->qjs_ctx->ctx, (JSValue)val)); }
-void jam_qjs_bridge_aot_jsval_free(JamRequestCtx *req, uint64_t val) { (void)req; (void)val; /* Under JS_NAN_BOXING_64 values are raw JSValues; req_handles releases request-owned refs in jam_qjs_release_request_handles. */ }
+void jam_qjs_bridge_aot_jsval_free(JamRequestCtx *req, uint64_t val) { (void)req; (void)val; }
 uint64_t jam_qjs_bridge_aot_js_binop(JamRequestCtx *req, uint32_t op, uint64_t lhs, uint64_t rhs) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) ? JAM_DEOPT_SENTINEL : aot_ret(req, JS_AotBinOp(req->qjs_ctx->ctx, op, lookup_jsval(req->qjs_ctx, lhs), lookup_jsval(req->qjs_ctx, rhs))); }
 uint64_t jam_qjs_bridge_aot_js_unop(JamRequestCtx *req, uint32_t op, uint64_t src) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) ? JAM_DEOPT_SENTINEL : aot_ret(req, JS_AotUnOp(req->qjs_ctx->ctx, op, lookup_jsval(req->qjs_ctx, src))); }
-uint64_t jam_qjs_bridge_aot_js_call(JamRequestCtx *req, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL; JSValue sa[8], *ah = NULL, *ja = aot_args(req->qjs_ctx, argc, argv, sa, &ah); if (argc && !ja) return JAM_DEOPT_SENTINEL; JSValue v = JS_AotCall(req->qjs_ctx->ctx, lookup_jsval(req->qjs_ctx, callee), lookup_jsval(req->qjs_ctx, this_val), (int)argc, ja); free(ah); return aot_ret(req, v); }
+uint64_t jam_qjs_bridge_aot_js_call(JamRequestCtx *req, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv) {
+    if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL;
+    JSContext *c = req->qjs_ctx->ctx; JSValue fn = JS_DupValue(c, lookup_jsval(req->qjs_ctx, callee)); int h = 0; uint64_t r = aot_call_extracted(req, c, fn, this_val, argc, argv, &h); if (h) { JS_FreeValue(c, fn); return r; }
+    JSValue sa[8], *ah = NULL, *ja = aot_args(req->qjs_ctx, argc, argv, sa, &ah); if (argc && !ja) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
+    JSValue v = JS_AotCall(c, fn, lookup_jsval(req->qjs_ctx, this_val), (int)argc, ja); JS_FreeValue(c, fn); free(ah); return aot_ret(req, v);
+}
 static JSValue test_aot_cc(JSContext *c, JSValueConst tv, int ac, JSValueConst *av, int m, void *e) { (void)tv; (void)m; int32_t x = 0, b = e ? *(const int32_t *)e : 0; if (ac > 0 && JS_ToInt32(c, &x, av[0]) < 0) return JS_EXCEPTION; return JS_NewInt32(c, b + x); }
 uint64_t jam_qjs_test_aot_closure_new(JamRequestCtx *req, int32_t arity, int32_t *env) { void *fp = NULL; JSCClosure *cf = test_aot_cc; memcpy(&fp, &cf, sizeof(fp)); return jam_qjs_bridge_aot_closure_new(req, fp, env, arity); }
-typedef uint64_t (*JamAotEntryFn)(JamRequestCtx *req, uint64_t this_h, uint32_t argc, const uint64_t *argv_h, uint32_t capc, const uint64_t *caps_h);
-static JAM_NO_SANITIZE_FUNCTION uint64_t call_aot_entry(JamAotEntryFn fn, JamRequestCtx *r, uint64_t th, uint32_t ac, const uint64_t *av, uint32_t cc, const uint64_t *cv) { return fn(r, th, ac, av, cc, cv); }
 static JSValue aot_closure_trampoline(JSContext *c, JSValueConst tv, int ac, JSValueConst *av, int m, void *op) {
     (void)m; JamQjsContext *q = (JamQjsContext *)JS_GetContextOpaque(c); void *fp = JS_AotClosureFnPtr(op);
     if (!q || !q->active_req || !fp || ac < 0 || ac > 1024) return JS_UNDEFINED;
@@ -2211,4 +2235,4 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
     JSValue v1 = (op == 22u) ? JS_NewInt32(c, (int32_t)a1) : lookup_jsval(q, a1);
     JSValue r = JS_AotRtOp(c, op, lookup_jsval(q, a0), v1, (int)argc, ja); free(ah); return aot_ret(req, r);
 }
-void jam_qjs_test_aot_cfg(JamRequestCtx *req, int32_t on, uint64_t *out4) { static const char *const kF[2] = {"a", "b"}; static const JamAotShapeDesc kS = {1, 2, 0, 0, kF, NULL, NULL}; if (!req) return; if (on == 1) { free(req->ic_table); req->ic_table = (JamIcSlot *)calloc(2, sizeof(JamIcSlot)); req->ic_site_count = req->ic_table ? 2u : 0u; req->shape_table = &kS; req->shape_count = 1u; } else if (on == 0) { free(req->ic_table); req->ic_table = NULL; req->ic_site_count = 0u; req->shape_table = NULL; req->shape_count = 0u; } if (out4 && req->ic_table) { out4[0] = (uint64_t)(uintptr_t)req->ic_table[0].shape; out4[1] = req->ic_table[0].prop_idx; out4[2] = req->ic_table[0].kind; out4[3] = req->ic_table[0].proto_epoch; } }
+void jam_qjs_test_aot_cfg(JamRequestCtx *req, int32_t on, uint64_t *out4) { static const char *const kF[2] = {"a", "b"}; static const JamAotShapeDesc kS = {1, 2, 0, 0, kF, NULL, NULL}; if (!req) return; if (on == 1) { if (req->ic_table) jam_qjs_clear_ic_table(req->qjs_ctx, req->ic_table, req->ic_site_count); free(req->ic_table); req->ic_table = (JamIcSlot *)calloc(2, sizeof(JamIcSlot)); req->ic_site_count = req->ic_table ? 2u : 0u; req->shape_table = &kS; req->shape_count = 1u; } else if (on == 0) { if (req->ic_table) jam_qjs_clear_ic_table(req->qjs_ctx, req->ic_table, req->ic_site_count); free(req->ic_table); req->ic_table = NULL; req->ic_site_count = 0u; req->shape_table = NULL; req->shape_count = 0u; } if (out4 && req->ic_table) { out4[0] = (uint64_t)(uintptr_t)req->ic_table[0].shape; out4[1] = req->ic_table[0].prop_idx; out4[2] = req->ic_table[0].kind; out4[3] = req->ic_table[0].proto_epoch; } }

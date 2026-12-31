@@ -625,6 +625,7 @@ struct JamWorkerRt {
     JamQjsThunkEntry *owned_thunks;
     JamIcSlot *ic_table;
     JamAotShapeDesc *owned_shapes;
+    const char **owned_shape_names;
     uint8_t *image_base;
     size_t image_code_size;
     size_t image_map_len;
@@ -1139,11 +1140,19 @@ JamWorkerRt *jam_worker_rt_open(
     rt->owned_desc.module_init_fn = NULL;
     if (shape_count > 0u) {
         if (!(rt->owned_shapes = (JamAotShapeDesc *)calloc(shape_count, sizeof(JamAotShapeDesc)))) { jam_worker_rt_close(rt, -1); return NULL; }
+        size_t total_fields = 0u, name_cur = 0u;
+        for (uint32_t i = 0; i < shape_count; i++) { uint32_t fc = jam_rd_u32(ro_base + shape_ro_off + (size_t)i * 40u + 4); if (fc > 4096u || total_fields > (size_t)65536u - fc) { jam_worker_rt_close(rt, -1); return NULL; } total_fields += fc; }
+        if (total_fields > 0u && !(rt->owned_shape_names = (const char **)calloc(total_fields, sizeof(const char *)))) { jam_worker_rt_close(rt, -1); return NULL; }
         for (uint32_t i = 0; i < shape_count; i++) {
             const uint8_t *sp = ro_base + shape_ro_off + (size_t)i * 40u;
-            uint32_t fc = jam_rd_u32(sp + 4);
-            if (fc > 4096u || jam_rd_u64(sp + 16) || jam_rd_u64(sp + 24) || jam_rd_u64(sp + 32)) { jam_worker_rt_close(rt, -1); return NULL; }
-            rt->owned_shapes[i] = (JamAotShapeDesc){ jam_rd_u32(sp), fc, jam_rd_u32(sp + 8), jam_rd_u32(sp + 12), NULL, NULL, NULL };
+            uint32_t fc = jam_rd_u32(sp + 4); uint64_t fn_off = jam_rd_u64(sp + 16), fk_off = jam_rd_u64(sp + 24), fo_off = jam_rd_u64(sp + 32);
+            const char *const *fnames = NULL; const uint8_t *fkinds = NULL; const uint32_t *foffs = NULL;
+            if (fc > 0u) {
+                if (fn_off > rodata_size || (uint64_t)fc * 8u > rodata_size - fn_off || (fn_off & 7u) != 0u || fk_off > rodata_size || (uint64_t)fc > rodata_size - fk_off || fo_off > rodata_size || (uint64_t)fc * 4u > rodata_size - fo_off || (fo_off & 3u) != 0u) { jam_worker_rt_close(rt, -1); return NULL; }
+                for (uint32_t j = 0; j < fc; j++) { uint64_t so = jam_rd_u64(ro_base + fn_off + (size_t)j * 8u); const char *s = (so <= 0xFFFFFFFFull) ? ro_cstr_checked(ro_base, ro_len, ro_last_nul, (uint32_t)so) : NULL; if (!s) { jam_worker_rt_close(rt, -1); return NULL; } rt->owned_shape_names[name_cur + j] = s; }
+                fnames = &rt->owned_shape_names[name_cur]; name_cur += fc; fkinds = ro_base + fk_off; foffs = (const uint32_t *)(const void *)(ro_base + fo_off);
+            } else if (fn_off || fk_off || fo_off) { jam_worker_rt_close(rt, -1); return NULL; }
+            rt->owned_shapes[i] = (JamAotShapeDesc){ jam_rd_u32(sp), fc, jam_rd_u32(sp + 8), jam_rd_u32(sp + 12), fnames, fkinds, foffs };
         }
         rt->owned_desc.shape_table = rt->owned_shapes;
     }
@@ -1240,6 +1249,7 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
             rt->arena = NULL;
         }
         if (rt->qjs_ctx) {
+            if (rt->ic_table && rt->desc) jam_qjs_clear_ic_table(rt->qjs_ctx, rt->ic_table, rt->desc->ic_site_count);
             jam_qjs_set_sched_outbox(rt->qjs_ctx, NULL);
             jam_qjs_context_free(rt->qjs_ctx);
         }
@@ -1249,6 +1259,7 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
         free(rt->owned_frames);
         free(rt->ic_table);
         free(rt->owned_shapes);
+        free(rt->owned_shape_names);
         if (rt->image_base && rt->image_map_len > 0u) {
             munmap(rt->image_base, rt->image_map_len);
         }
