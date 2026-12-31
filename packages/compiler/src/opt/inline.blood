@@ -849,8 +849,20 @@ priv fn opt_inline_check_callee(
     if callee.id == caller_id || recursive_fns.contains(callee.id) {
         return .SkipRecursive
     }
-    if callee.is_async || callee.is_generator {
+    if callee.is_generator {
         return .SkipEffects
+    }
+    let is_async_sync = callee.is_async
+    if is_async_sync {
+        // Mirror Bun 1.5 HAS_LIVE_AWAIT: only 0-await async functions can be inlined
+        // synchronously as Promise construction (ECMA-262 §27.7.5.3, catching sync throws).
+        if ssa_fn_has_live_await(callee) {
+            return .SkipEffects
+        }
+        // Call site must expect a boxed JS Promise (`Dynamic / Dynamic / Owned`).
+        if call_tv.ty != .Dynamic || call_tv.prov != .Dynamic || call_tv.rc != .Owned {
+            return .SkipEffects
+        }
     }
     if opt_inline_has_special_entry_abi(callee) {
         return .SkipEffects
@@ -869,8 +881,9 @@ priv fn opt_inline_check_callee(
     if callee.blocks.len() > OPT_INLINE_MAX_CALLEE_BLOCKS {
         return .SkipBudget
     }
-    let callee_insts = opt_inline_fn_inst_count(callee)
-    if callee_insts > OPT_INLINE_MAX_CALLEE_INSTS {
+    let overhead: u64 = if is_async_sync { 12u64 } else { 0u64 }
+    let callee_insts = opt_inline_fn_inst_count(callee) + overhead
+    if callee_insts > OPT_INLINE_MAX_CALLEE_INSTS + overhead {
         return .SkipBudget
     }
     if caller_growth + callee_insts > OPT_INLINE_MAX_CALLER_GROWTH {
@@ -895,10 +908,21 @@ priv fn opt_inline_check_callee(
     }
 
     // Scan callee for disallowed effects, unwind mismatches, self-calls, and return compatibility.
+    let (reach, _): (Vec<bool>, Map<u64, bool>) = if is_async_sync {
+        ssa_fn_reachable_blocks(callee)
+    } else {
+        let all_r: Vec<bool> = []
+        for _ in 0..callee.blocks.len() { all_r.push(true) }
+        let empty_cb: Map<u64, bool> = Map.new()
+        (move all_r, move empty_cb)
+    }
     let callee_tv = opt_inline_val_tv_map(callee)
     let ret_count: u64 = 0u64
-    for b in callee.blocks {
-        if b.unwind_target is .Some(_) {
+    let throw_count: u64 = 0u64
+    for cbi in 0..callee.blocks.len() {
+        if !reach[cbi] { continue }
+        let b = callee.blocks[cbi]
+        if !is_async_sync && b.unwind_target is .Some(_) {
             return .SkipEffects
         }
         for inst in b.insts {
@@ -909,9 +933,13 @@ priv fn opt_inline_check_callee(
                 | .Await { .. }
                 | .NewClass { .. }
                 | .SuperCall { .. }
-                | .MakeAsyncFrame { .. }
-                | .CatchVal { .. } => {
+                | .MakeAsyncFrame { .. } => {
                     return .SkipEffects
+                },
+                .CatchVal { .. } => {
+                    if !is_async_sync {
+                        return .SkipEffects
+                    }
                 },
                 .CallDirect { fn_id, .. } => {
                     if fn_id == callee.id || fn_id == caller_id {
@@ -922,30 +950,38 @@ priv fn opt_inline_check_callee(
             }
         }
         match b.term {
-            .Invoke { .. } | .Throw { .. } => {
+            .Invoke { .. } => {
                 return .SkipEffects
+            },
+            .Throw { .. } => {
+                if !is_async_sync {
+                    return .SkipEffects
+                }
+                throw_count += 1u64
             },
             .Ret { val } => {
                 ret_count += 1u64
-                match val {
-                    .None => {
-                        let utv = SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
-                        if !opt_inline_tv_compat(tbl, utv, call_tv) {
-                            return .SkipEffects
-                        }
-                    },
-                    .Some(rv) => {
-                        let rtv = callee_tv.lookup(rv) ?? { return .SkipEffects }
-                        if !opt_inline_tv_compat(tbl, rtv, call_tv) {
-                            return .SkipEffects
-                        }
-                    },
+                if !is_async_sync {
+                    match val {
+                        .None => {
+                            let utv = SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
+                            if !opt_inline_tv_compat(tbl, utv, call_tv) {
+                                return .SkipEffects
+                            }
+                        },
+                        .Some(rv) => {
+                            let rtv = callee_tv.lookup(rv) ?? { return .SkipEffects }
+                            if !opt_inline_tv_compat(tbl, rtv, call_tv) {
+                                return .SkipEffects
+                            }
+                        },
+                    }
                 }
             },
             .Unreachable | .Br { .. } | .CondBr { .. } | .Switch { .. } => {},
         }
     }
-    if ret_count == 0u64 {
+    if ret_count == 0u64 && (!is_async_sync || throw_count == 0u64) {
         return .SkipEffects
     }
     .Ok
@@ -1079,6 +1115,254 @@ priv fn opt_inline_splice_callee(
     (next_bb_id, added_insts)
 }
 
+/// Inline a 0-await `async` function synchronously using `MAKE_PROMISE` (`0x10018u32`)
+/// so normal returns call `resolve(val)` and uncaught throws route to `catch_bb` calling
+/// `reject(err)` (never escaping synchronously, preserving ECMA-262 §27.7.5.3).
+/// Internal `try`/`catch` handlers inside `callee` are preserved via `bb_map`, and
+/// dead/unreachable blocks (including dead `Await` blocks) are never cloned into `caller`.
+priv fn opt_inline_splice_async_sync_callee(
+    mut caller: SsaFunc,
+    bi: u64,
+    ii: u64,
+    dst: u64,
+    args: Vec<u64>,
+    call_tv: SsaTypedVal,
+    callee: SsaFunc,
+    mut next_bb_id: u64,
+    mut caller_tv: Map<u64, SsaTypedVal>,
+) -> (u64, u64) {
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let (reach, const_bools) = ssa_fn_reachable_blocks(callee)
+
+    // 1. Append cloned callee locals with isolated slot offset.
+    let slot_base = caller.locals.len()
+    for loc in callee.locals {
+        caller.locals.push(SsaLocal {
+            name: loc.name.clone(),
+            ty: loc.ty,
+            prov: loc.prov,
+            rc: loc.rc,
+            tier: loc.tier,
+            is_param: false,
+        })
+    }
+
+    // 2. Allocate fresh block IDs for reachable callee blocks + res/catch/cont blocks.
+    let bb_map: Map<u64, u64> = Map.new()
+    let need_res_bb = false
+    let need_catch_bb = false
+    for cbi in 0..callee.blocks.len() {
+        if !reach[cbi] { continue }
+        let cb = callee.blocks[cbi]
+        bb_map.insert(cb.id, next_bb_id)
+        next_bb_id += 1u64
+        if cb.term is .Ret { .. } {
+            need_res_bb = true
+        }
+        if cb.unwind_target is .None {
+            need_catch_bb = true
+        }
+    }
+    let inlined_entry = opt_inline_map_bb(bb_map, callee.blocks[0].id)
+    let res_id = next_bb_id
+    if need_res_bb { next_bb_id += 1u64 }
+    let catch_id = next_bb_id
+    if need_catch_bb { next_bb_id += 1u64 }
+    let cont_id = next_bb_id
+    next_bb_id += 1u64
+
+    // 3. Allocate fresh SSA value IDs for all values defined in reachable callee blocks.
+    let callee_tv = opt_inline_val_tv_map(callee)
+    let val_map: Map<u64, u64> = Map.new()
+    for cbi in 0..callee.blocks.len() {
+        if !reach[cbi] { continue }
+        let cb = callee.blocks[cbi]
+        for p in cb.params {
+            let nv = ssa_alloc_val(mut caller)
+            val_map.insert(p.val, nv)
+            caller_tv.insert(nv, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in cb.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                let nv = ssa_alloc_val(mut caller)
+                val_map.insert(d, nv)
+                caller_tv.insert(nv, ssa_inst_typed_val(inst))
+            }
+        }
+    }
+
+    // 4. Split caller block `bi` and emit `MAKE_PROMISE` -> `[promise, resolve, reject]`.
+    let orig_bb = opt_inline_clone_block(caller.blocks[bi])
+    let prefix_insts: Vec<SsaInst> = []
+    let empty_vm: Map<u64, u64> = Map.new()
+    for k in 0..ii {
+        prefix_insts.push(opt_inline_remap_inst(orig_bb.insts[k], empty_vm, 0u64))
+    }
+    let suffix_insts: Vec<SsaInst> = []
+    let k = ii + 1u64
+    while k < orig_bb.insts.len() {
+        suffix_insts.push(opt_inline_remap_inst(orig_bb.insts[k], empty_vm, 0u64))
+        k += 1u64
+    }
+
+    let triple_v = ssa_alloc_val(mut caller)
+    let idx0_v = ssa_alloc_val(mut caller)
+    let idx1_v = ssa_alloc_val(mut caller)
+    let idx2_v = ssa_alloc_val(mut caller)
+    let prom_v = ssa_alloc_val(mut caller)
+    let res_fn_v = ssa_alloc_val(mut caller)
+    let rej_fn_v = ssa_alloc_val(mut caller)
+    caller_tv.insert(triple_v, dyn_tv)
+    caller_tv.insert(idx0_v, SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed })
+    caller_tv.insert(idx1_v, SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed })
+    caller_tv.insert(idx2_v, SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed })
+    caller_tv.insert(prom_v, dyn_tv)
+    caller_tv.insert(res_fn_v, dyn_tv)
+    caller_tv.insert(rej_fn_v, dyn_tv)
+
+    prefix_insts.push(.IntrinsicCall { dst: triple_v, intrinsic_id: SSA_INTR_MAKE_PROMISE, args: [], tv: dyn_tv })
+    prefix_insts.push(.ConstI32 { dst: idx0_v, val: 0 })
+    prefix_insts.push(.ConstI32 { dst: idx1_v, val: 1 })
+    prefix_insts.push(.ConstI32 { dst: idx2_v, val: 2 })
+    prefix_insts.push(.IcGetElem { dst: prom_v, site_id: 0u32, obj: triple_v, key: idx0_v, tv: dyn_tv })
+    prefix_insts.push(.IcGetElem { dst: res_fn_v, site_id: 0u32, obj: triple_v, key: idx1_v, tv: dyn_tv })
+    prefix_insts.push(.IcGetElem { dst: rej_fn_v, site_id: 0u32, obj: triple_v, key: idx2_v, tv: dyn_tv })
+
+    let caller_unwind = orig_bb.unwind_target
+    caller.blocks[bi].insts = move prefix_insts
+    caller.blocks[bi].term = .Br { target: inlined_entry, args: args.clone() }
+
+    // 5. Append reachable callee blocks with `Ret` -> `res_bb`, internal unwind preserved,
+    //    and outer uncaught unwind routed to `catch_bb`.
+    let added_insts: u64 = 7u64
+    for cbi in 0..callee.blocks.len() {
+        if !reach[cbi] { continue }
+        let cb = callee.blocks[cbi]
+        let new_id = opt_inline_map_bb(bb_map, cb.id)
+        let new_params: Vec<SsaBlockParam> = []
+        for p in cb.params {
+            new_params.push(SsaBlockParam {
+                val: opt_inline_map_val(val_map, p.val),
+                ty: p.ty,
+                prov: p.prov,
+                rc: p.rc,
+            })
+        }
+        let new_insts: Vec<SsaInst> = []
+        for inst in cb.insts {
+            new_insts.push(opt_inline_remap_inst(inst, val_map, slot_base))
+            added_insts += 1u64
+        }
+        let new_unwind: Option<u64> = match cb.unwind_target {
+            .Some(u) => .Some(opt_inline_map_bb(bb_map, u)),
+            .None => .Some(catch_id),
+        }
+        let new_term: SsaTerm = match cb.term {
+            .Ret { val } => match val {
+                .Some(rv) => {
+                    let mapped_rv = opt_inline_map_val(val_map, rv)
+                    let rtv = callee_tv.lookup(rv) ?? dyn_tv
+                    if rtv.ty == .Dynamic && rtv.prov == .Dynamic && rtv.rc == .Owned {
+                        .Br { target: res_id, args: [mapped_rv] }
+                    } else {
+                        let bv = ssa_alloc_val(mut caller)
+                        new_insts.push(.BoxJsVal { dst: bv, src: mapped_rv })
+                        caller_tv.insert(bv, dyn_tv)
+                        added_insts += 1u64
+                        .Br { target: res_id, args: [bv] }
+                    }
+                },
+                .None => {
+                    let uv = ssa_alloc_val(mut caller)
+                    let bv = ssa_alloc_val(mut caller)
+                    new_insts.push(.ConstUndef { dst: uv })
+                    new_insts.push(.BoxJsVal { dst: bv, src: uv })
+                    caller_tv.insert(uv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+                    caller_tv.insert(bv, dyn_tv)
+                    added_insts += 2u64
+                    .Br { target: res_id, args: [bv] }
+                },
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                match const_bools.lookup(cond) {
+                    .Some(cv) => {
+                        if cv {
+                            .Br { target: opt_inline_map_bb(bb_map, then_bb), args: opt_inline_map_vec(val_map, then_args) }
+                        } else {
+                            .Br { target: opt_inline_map_bb(bb_map, else_bb), args: opt_inline_map_vec(val_map, else_args) }
+                        }
+                    },
+                    .None => opt_inline_remap_term(cb.term, val_map, bb_map),
+                }
+            },
+            _ => opt_inline_remap_term(cb.term, val_map, bb_map),
+        }
+        caller.blocks.push(SsaBlock {
+            id: new_id,
+            label: cb.label.clone(),
+            params: move new_params,
+            insts: move new_insts,
+            term: move new_term,
+            unwind_target: new_unwind,
+        })
+    }
+
+    // 6. Emit `res_bb` calling `resolve(ret_v)` and `catch_bb` calling `reject(err_v)`.
+    if need_res_bb {
+        let ret_pv = ssa_alloc_val(mut caller)
+        let undef_rv = ssa_alloc_val(mut caller)
+        let call_res_v = ssa_alloc_val(mut caller)
+        caller_tv.insert(ret_pv, dyn_tv)
+        caller_tv.insert(undef_rv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+        caller_tv.insert(call_res_v, dyn_tv)
+        caller.blocks.push(SsaBlock {
+            id: res_id,
+            label: "async_inline_resolve",
+            params: [SsaBlockParam { val: ret_pv, ty: .Dynamic, prov: .Dynamic, rc: .Owned }],
+            insts: [
+                .ConstUndef { dst: undef_rv },
+                .CallIndirect { dst: call_res_v, callee: res_fn_v, this_val: undef_rv, args: [ret_pv], tv: dyn_tv },
+            ],
+            term: .Br { target: cont_id, args: [prom_v] },
+            unwind_target: caller_unwind,
+        })
+        added_insts += 2u64
+    }
+    if need_catch_bb {
+        let err_v = ssa_alloc_val(mut caller)
+        let undef_cv = ssa_alloc_val(mut caller)
+        let call_rej_v = ssa_alloc_val(mut caller)
+        caller_tv.insert(err_v, dyn_tv)
+        caller_tv.insert(undef_cv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+        caller_tv.insert(call_rej_v, dyn_tv)
+        caller.blocks.push(SsaBlock {
+            id: catch_id,
+            label: "async_inline_reject",
+            params: [],
+            insts: [
+                .CatchVal { dst: err_v },
+                .ConstUndef { dst: undef_cv },
+                .CallIndirect { dst: call_rej_v, callee: rej_fn_v, this_val: undef_cv, args: [err_v], tv: dyn_tv },
+            ],
+            term: .Br { target: cont_id, args: [prom_v] },
+            unwind_target: caller_unwind,
+        })
+        added_insts += 3u64
+    }
+
+    // 7. Append continuation block receiving the Promise as `dst`.
+    caller.blocks.push(SsaBlock {
+        id: cont_id,
+        label: "inline_cont",
+        params: [SsaBlockParam { val: dst, ty: call_tv.ty, prov: call_tv.prov, rc: call_tv.rc }],
+        insts: move suffix_insts,
+        term: orig_bb.term,
+        unwind_target: caller_unwind,
+    })
+
+    (next_bb_id, added_insts)
+}
+
 priv fn opt_inline_fn_once(
     m: SsaModule,
     fn_to_idx: Map<u64, u64>,
@@ -1088,6 +1372,7 @@ priv fn opt_inline_fn_once(
     mut inlined_in_fn: u64,
     mut stats: OptInlineStats,
     mut counted_skips: Set<u64>,
+    mut used_async_ic_elem: bool,
 ) -> (SsaFunc, bool) {
     let caller = opt_inline_clone_func(m.functions[fi])
     opt_inline_ensure_fresh_next_val(mut caller)
@@ -1122,17 +1407,32 @@ priv fn opt_inline_fn_once(
                             match chk {
                                 .Ok => {
                                     let args_owned = args.clone()
-                                    let (nbb, added) = opt_inline_splice_callee(
-                                        mut caller,
-                                        bi,
-                                        ii,
-                                        dst,
-                                        args_owned,
-                                        tv,
-                                        callee,
-                                        mut next_bb_id,
-                                        mut caller_tv,
-                                    )
+                                    let (nbb, added) = if callee.is_async {
+                                        used_async_ic_elem = true
+                                        opt_inline_splice_async_sync_callee(
+                                            mut caller,
+                                            bi,
+                                            ii,
+                                            dst,
+                                            args_owned,
+                                            tv,
+                                            callee,
+                                            mut next_bb_id,
+                                            mut caller_tv,
+                                        )
+                                    } else {
+                                        opt_inline_splice_callee(
+                                            mut caller,
+                                            bi,
+                                            ii,
+                                            dst,
+                                            args_owned,
+                                            tv,
+                                            callee,
+                                            mut next_bb_id,
+                                            mut caller_tv,
+                                        )
+                                    }
                                     next_bb_id = nbb
                                     caller_growth += added
                                     caller_insts += added
@@ -1252,6 +1552,7 @@ pub fn opt_inline_module(
         fn_inlined.push(0u64)
     }
 
+    let used_async_ic_elem = false
     for depth in 0..OPT_INLINE_MAX_DEPTH {
         let _ = depth
         let round_changed = false
@@ -1267,6 +1568,7 @@ pub fn opt_inline_module(
                 mut ci,
                 mut stats,
                 mut counted_skips,
+                mut used_async_ic_elem,
             )
             fn_growth[fi] = cg
             fn_inlined[fi] = ci
@@ -1278,6 +1580,9 @@ pub fn opt_inline_module(
         if !round_changed {
             break
         }
+    }
+    if used_async_ic_elem && out.ic_site_count == 0u32 {
+        out.ic_site_count = 1u32
     }
 
     (out, stats)

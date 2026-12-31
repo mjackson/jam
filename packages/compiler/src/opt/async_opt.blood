@@ -37,9 +37,22 @@ pub struct OptAsyncStats {
 
 @derive(Copy)
 pub struct OptAsyncOpts {
-    /// Default false (ECMAScript §27.7.5.3 spec-exact): never elides an observable
-    /// microtask tick on `await <prim>` unless callers explicitly opt in.
+    /// Enables settled-await fast-path elision (enabled by default in `opt_run_pipeline`).
+    /// Direct callers of `opt_async_opt_module` default to `false` for strict per-tick testing.
     pub allow_sync_settled_await: bool = false
+    /// When true (enabled by default in `opt_run_pipeline`), require ECMA-262 §27.7.5.3
+    /// microtask-order eligibility: top-level `fetch` entry OR proven non-escaping /
+    /// synchronously-awaited Promise with no sibling-microtask interleaving.
+    pub require_non_escaping_context: bool = false
+}
+
+/// Returns true only when the host ABI exposes an `Object.prototype` epoch/lock
+/// guard protecting against `Object.prototype.then = ...` tampering.
+/// ABI v5 exposes `proto_epoch` only inside per-IC-slot `JamIcSlot` entries (not
+/// on `JamRequestCtx` or via `JS_AotRtOp`), so this returns `false` and plain
+/// objects / object-like values always take the spec-compliant slow `Await` path.
+pub fn aopt_has_obj_proto_epoch_guard() -> bool {
+    false
 }
 
 priv const AOPT_MAX_AWAIT_SPLITS: u64 = 256
@@ -1069,6 +1082,7 @@ priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: Op
     let box_src: Map<u64, u64> = Map.new()
     let narrow_src: Map<u64, u64> = Map.new()
     aopt_collect_val_info(f, mut val_tv, mut box_src, mut narrow_src)
+    let has_proto_guard = aopt_has_obj_proto_epoch_guard()
 
     // In generators, never bypass or fast-path `Await`.
     if is_gen {
@@ -1117,8 +1131,9 @@ priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: Op
                         },
                     }
 
-                    // Proven object-like values can carry a `.then` getter.
-                    if aopt_is_obj_like(stv.ty) {
+                    // Proven object-like values can carry an own or `Object.prototype.then`
+                    // getter. Fail closed when the ABI lacks a request-ctx proto-epoch guard.
+                    if aopt_is_obj_like(stv.ty) && !has_proto_guard {
                         handled_awaits.insert(dst)
                         stats.skipped_thenable_candidates += 1
                         ii += 1
@@ -1259,8 +1274,162 @@ priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: Op
     }
 }
 
-/// Run async coroutine frame unboxing, frame tier lowering, and (when opted in via
-/// `opts.allow_sync_settled_await`) settled-await fast-path elision across every function in `m`.
+/// Fold statically-known `ConstBool` `CondBr` edges and drop unreachable blocks
+/// when doing so eliminates dead `Await` instructions, allowing `emit.blood` to emit
+/// the zero-frame synchronous Promise wrapper (`ssa_emit_async_sync_wrapper`).
+priv fn aopt_prune_dead_awaits(mut f: SsaFunc) {
+    let n = f.blocks.len()
+    if n == 0u64 { return }
+    let (reach, const_bools) = ssa_fn_reachable_blocks(f)
+    let has_dead_await = false
+    for i in 0..n {
+        if reach[i] { continue }
+        for inst in f.blocks[i].insts {
+            if inst is .Await { .. } {
+                has_dead_await = true
+                break
+            }
+        }
+        if has_dead_await { break }
+    }
+    if !has_dead_await { return }
+
+    let kept: Vec<SsaBlock> = []
+    for i in 0..n {
+        if !reach[i] { continue }
+        let b = f.blocks[i].clone()
+        if b.term is .CondBr { cond, then_bb, then_args, else_bb, else_args } {
+            if const_bools.lookup(cond) is .Some(cv) {
+                if cv {
+                    b.term = .Br { target: then_bb, args: then_args.clone() }
+                } else {
+                    b.term = .Br { target: else_bb, args: else_args.clone() }
+                }
+            }
+        }
+        kept.push(move b)
+    }
+    f.blocks = move kept
+}
+
+/// Compute the set of function IDs eligible for synchronous settled-await elision
+/// under strict ECMA-262 §27.7.5.3 microtask-ordering rules:
+///   - Top-level `fetch` entry (`m.entry_fn_id == .Some(f.id)`): no JS caller can
+///     attach sibling microtasks to race its returned Promise.
+///   - Non-exported, non-escaping internal helper whose EVERY call site in `m` is a
+///     `CallDirect` whose returned Promise has a single use that is an immediately
+///     following `Await` in the same basic block inside an eligible caller.
+priv fn aopt_compute_sync_await_eligible_fns(m: SsaModule) -> Set<u64> {
+    let eligible: Set<u64> = Set.new()
+    if m.entry_fn_id is .Some(eid) {
+        eligible.insert(eid)
+    }
+
+    // Collect functions that escape as values or are module initializers.
+    let escaped_or_init: Set<u64> = Set.new()
+    if m.module_init_fn_id is .Some(mid) {
+        escaped_or_init.insert(mid)
+    }
+    for mid in m.module_init_fn_ids {
+        escaped_or_init.insert(mid)
+    }
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .MakeClosure { fn_id, .. }
+                    | .MakeAsyncFrame { fn_id, .. } => {
+                        escaped_or_init.insert(fn_id)
+                    },
+                    .NewClass { ctor_fn_id, .. } => {
+                        escaped_or_init.insert(ctor_fn_id)
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    // Per-function use counts for caller `CallDirect` results.
+    let fn_call_count: Map<u64, u64> = Map.new()
+    let fn_has_invoke: Set<u64> = Set.new()
+    // Record `(callee_fn_id -> list of (caller_fn_id, immediately_awaited))`
+    let call_callers: Map<u64, Vec<u64>> = Map.new()
+    let bad_call: Set<u64> = Set.new()
+
+    for f in m.functions {
+        let uses = aopt_count_uses(f)
+        for b in f.blocks {
+            if b.term is .Invoke { fn_id, .. } {
+                fn_has_invoke.insert(fn_id)
+                bad_call.insert(fn_id)
+            }
+            for ii in 0..b.insts.len() {
+                if b.insts[ii] is .CallDirect { dst, fn_id, .. } {
+                    fn_call_count.insert(fn_id, (fn_call_count.lookup(fn_id) ?? 0u64) + 1u64)
+                    let is_imm_await = (uses.lookup(dst) ?? 0u64) == 1u64
+                        && (ii + 1u64) < b.insts.len()
+                        && (match b.insts[ii + 1u64] {
+                            .Await { src, .. } => src == dst,
+                            _ => false,
+                        })
+                    if !is_imm_await {
+                        bad_call.insert(fn_id)
+                    } else {
+                        match call_callers.lookup(fn_id) {
+                            .Some(prev) => {
+                                let nxt = prev.clone()
+                                nxt.push(f.id)
+                                call_callers.insert(fn_id, move nxt)
+                            },
+                            .None => {
+                                call_callers.insert(fn_id, [f.id])
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Iterative fixpoint: a non-exported, non-escaping helper becomes eligible once
+    // all of its callers are eligible and every call site immediately awaits its Promise.
+    let changed = true
+    let iter: u64 = 0u64
+    while changed && iter < 64u64 {
+        changed = false
+        iter += 1u64
+        for f in m.functions {
+            if eligible.contains(f.id) { continue }
+            if f.is_exported || f.is_generator || f.blocks.is_empty() { continue }
+            if escaped_or_init.contains(f.id) || fn_has_invoke.contains(f.id) { continue }
+            if bad_call.contains(f.id) { continue }
+            if (fn_call_count.lookup(f.id) ?? 0u64) == 0u64 { continue }
+            let callers_ok = match call_callers.lookup(f.id) {
+                .Some(cs) => {
+                    let ok = true
+                    for cid in cs {
+                        if !eligible.contains(cid) {
+                            ok = false
+                            break
+                        }
+                    }
+                    ok
+                },
+                .None => false,
+            }
+            if callers_ok {
+                eligible.insert(f.id)
+                changed = true
+            }
+        }
+    }
+    eligible
+}
+
+/// Run async coroutine frame unboxing, dead-await pruning, frame tier lowering, and
+/// (when opted in via `opts.allow_sync_settled_await`) settled-await fast-path elision
+/// across every function in `m`.
 pub fn opt_async_opt_module_with_opts(
     m: SsaModule,
     esc_db: EscapeDb,
@@ -1268,11 +1437,19 @@ pub fn opt_async_opt_module_with_opts(
 ) -> (SsaModule, OptAsyncStats) {
     let out = m.clone()
     let stats = OptAsyncStats {}
+    let eligible_fns: Set<u64> = if opts.allow_sync_settled_await && opts.require_non_escaping_context {
+        aopt_compute_sync_await_eligible_fns(out)
+    } else {
+        Set.new()
+    }
     for fn_item in mut out.functions {
+        aopt_prune_dead_awaits(mut fn_item)
         aopt_tier_async_frames(mut fn_item, esc_db, mut stats)
         aopt_unbox_frame_locals(mut out.type_table, mut fn_item, esc_db, mut stats)
         if opts.allow_sync_settled_await {
-            aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)
+            if !opts.require_non_escaping_context || eligible_fns.contains(fn_item.id) {
+                aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)
+            }
         }
     }
     (move out, move stats)

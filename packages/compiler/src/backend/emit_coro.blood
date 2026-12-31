@@ -657,59 +657,304 @@ priv fn ssa_coro_rw_term(term: SsaTerm, m: Map<u64, u64>) -> SsaTerm {
     }
 }
 
-/// Spill any SSA value that crosses a basic-block boundary or an `Await` into a
-/// local slot so `@fn_<sym>_step`'s `switch %state` dispatch satisfies LLVM dominance.
-/// Also lowers block parameters into explicit spill-local loads/stores.
+priv fn ssa_coro_is_suspend(inst: SsaInst) -> bool {
+    inst is .Await { .. } | .Yield { .. } | .YieldStar { .. }
+}
+
+priv fn ssa_bv_zero(words: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for _ in 0..words { v.push(0u64) }
+    v
+}
+
+priv fn ssa_bv_set(mut v: Vec<u64>, idx: u64) -> bool {
+    let w = idx / 64u64
+    let b = 1u64 << (idx % 64u64)
+    if (v[w] & b) != 0u64 { return false }
+    v[w] = v[w] | b
+    true
+}
+
+priv fn ssa_bv_clear(mut v: Vec<u64>, idx: u64) {
+    let w = idx / 64u64
+    let b = 1u64 << (idx % 64u64)
+    v[w] = v[w] & (b ^ 0xFFFFFFFFFFFFFFFFu64)
+}
+
+priv fn ssa_bv_has(v: Vec<u64>, idx: u64) -> bool {
+    let w = idx / 64u64
+    let b = 1u64 << (idx % 64u64)
+    (v[w] & b) != 0u64
+}
+
+priv fn ssa_bv_or_into(mut dst: Vec<u64>, src: Vec<u64>) -> bool {
+    let changed = false
+    for w in 0..dst.len() {
+        let nv = dst[w] | src[w]
+        if nv != dst[w] {
+            dst[w] = nv
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn ssa_bv_or_diff_into(mut dst: Vec<u64>, src: Vec<u64>, kill: Vec<u64>) -> bool {
+    let changed = false
+    for w in 0..dst.len() {
+        let nv = dst[w] | (src[w] & (kill[w] ^ 0xFFFFFFFFFFFFFFFFu64))
+        if nv != dst[w] {
+            dst[w] = nv
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn ssa_coro_build_succs(f: SsaFunc) -> (Map<u64, u64>, Vec<Vec<u64>>) {
+    let n = f.blocks.len()
+    let bb_idx: Map<u64, u64> = Map.new()
+    for bi in 0..n {
+        bb_idx.insert(f.blocks[bi].id, bi)
+    }
+    let succs: Vec<Vec<u64>> = []
+    for _ in 0..n { succs.push([]) }
+    for bi in 0..n {
+        let b = f.blocks[bi]
+        if b.unwind_target is .Some(ut) {
+            if bb_idx.lookup(ut) is .Some(ti) { succs[bi].push(ti) }
+        }
+        match b.term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) { succs[bi].push(ti) }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) { succs[bi].push(ti) }
+                if bb_idx.lookup(else_bb) is .Some(ei) { succs[bi].push(ei) }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx.lookup(c.target) is .Some(ti) { succs[bi].push(ti) }
+                }
+                if bb_idx.lookup(default_bb) is .Some(di) { succs[bi].push(di) }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ni) { succs[bi].push(ni) }
+                if bb_idx.lookup(unwind_bb) is .Some(ui) { succs[bi].push(ui) }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+    (move bb_idx, move succs)
+}
+
+/// Spill only SSA values actually live across an `Await` / `Yield` / `YieldStar`
+/// suspension point (`live_out(await_inst)`) computed via iterative backward dataflow
+/// liveness fixpoint (handling loop back-edge cycles and `unwind_target` edges).
+/// Entry block 0 parameters are always mapped to frame `entry_param_slots`; non-entry
+/// block parameters stay as native SSA block params (LLVM `phi` nodes) unless live
+/// across a suspension point.
 pub fn ssa_async_desugar_spills(src_f: SsaFunc) -> (SsaFunc, Vec<u64>) {
     let f = src_f.clone()
+    let n = f.blocks.len()
     let def_bb: Map<u64, u64> = Map.new()
     let def_before_await: Map<u64, u64> = Map.new()
-    for bi in 0..f.blocks.len() {
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let val_to_idx: Map<u64, u64> = Map.new()
+    let idx_to_val: Vec<u64> = []
+    let cleared_entry_params: Set<u64> = Set.new()
+
+    for bi in 0..n {
         let b = f.blocks[bi]
         let seen_aw: u64 = 0u64
         for p in b.params {
+            if bi == 0u64 {
+                cleared_entry_params.insert(p.val)
+            }
             def_bb.insert(p.val, bi)
             def_before_await.insert(p.val, seen_aw)
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            if val_to_idx.lookup(p.val).is_none() {
+                val_to_idx.insert(p.val, idx_to_val.len())
+                idx_to_val.push(p.val)
+            }
         }
         for inst in b.insts {
             if ssa_inst_def(inst) is .Some(d) {
                 def_bb.insert(d, bi)
                 def_before_await.insert(d, seen_aw)
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+                if val_to_idx.lookup(d).is_none() {
+                    val_to_idx.insert(d, idx_to_val.len())
+                    idx_to_val.push(d)
+                }
             }
-            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } {
+            if ssa_coro_is_suspend(inst) {
                 seen_aw += 1u64
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            def_bb.insert(dst, bi)
+            def_before_await.insert(dst, seen_aw)
+            val_tv.insert(dst, tv)
+            if val_to_idx.lookup(dst).is_none() {
+                val_to_idx.insert(dst, idx_to_val.len())
+                idx_to_val.push(dst)
             }
         }
     }
 
+    let n_vals = idx_to_val.len()
+    let words = if n_vals == 0u64 { 1u64 } else { (n_vals + 63u64) / 64u64 }
+    let (_, succs) = ssa_coro_build_succs(f)
+
+    // Compute blocks reachable after any suspension point (implicit switch %state edges).
+    let post_susp_reach: Set<u64> = Set.new()
+    let ps_work: Vec<u64> = []
+    for bi in 0..n {
+        let has_s = for inst in f.blocks[bi].insts {
+            if ssa_coro_is_suspend(inst) { break true }
+        } else {
+            false
+        }
+        if has_s {
+            for s in succs[bi] {
+                if !post_susp_reach.contains(s) {
+                    post_susp_reach.insert(s)
+                    ps_work.push(s)
+                }
+            }
+        }
+    }
+    let pwi = 0u64
+    while pwi < ps_work.len() {
+        let u = ps_work[pwi]
+        pwi += 1u64
+        for s in succs[u] {
+            if !post_susp_reach.contains(s) {
+                post_susp_reach.insert(s)
+                ps_work.push(s)
+            }
+        }
+    }
+
+    // Build per-block `use` and `def` bit-vectors (processing block backward).
+    let use_bv: Vec<Vec<u64>> = []
+    let def_bv: Vec<Vec<u64>> = []
+    for bi in 0..n {
+        let b = f.blocks[bi]
+        let u_set = ssa_bv_zero(words)
+        let d_set = ssa_bv_zero(words)
+        let cur = ssa_bv_zero(words)
+
+        if b.term is .Invoke { dst, .. } {
+            if val_to_idx.lookup(dst) is .Some(di) {
+                let _ = ssa_bv_set(mut d_set, di)
+                ssa_bv_clear(mut cur, di)
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if val_to_idx.lookup(u) is .Some(ui) {
+                let _ = ssa_bv_set(mut cur, ui)
+            }
+        }
+        let ri = b.insts.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let inst = b.insts[ri]
+            if ssa_inst_def(inst) is .Some(d) {
+                if val_to_idx.lookup(d) is .Some(di) {
+                    let _ = ssa_bv_set(mut d_set, di)
+                    ssa_bv_clear(mut cur, di)
+                }
+            }
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                if val_to_idx.lookup(u) is .Some(ui) {
+                    let _ = ssa_bv_set(mut cur, ui)
+                }
+            }
+        }
+        for p in b.params {
+            if val_to_idx.lookup(p.val) is .Some(pi) {
+                let _ = ssa_bv_set(mut d_set, pi)
+                ssa_bv_clear(mut cur, pi)
+            }
+        }
+        let _ = ssa_bv_or_into(mut u_set, cur)
+        use_bv.push(move u_set)
+        def_bv.push(move d_set)
+    }
+
+    // Iterative backward dataflow liveness fixpoint (handles loop back-edge cycles).
+    let live_in: Vec<Vec<u64>> = []
+    let live_out: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        live_in.push(ssa_bv_zero(words))
+        live_out.push(ssa_bv_zero(words))
+    }
+    let max_iters = n * 4u64 + 64u64
+    if max_iters > 1024u64 { max_iters = 1024u64 }
+    let changed = n > 0u64 && n_vals > 0u64
+    let iter = 0u64
+    while changed && iter < max_iters {
+        changed = false
+        iter += 1u64
+        let rbi = n
+        while rbi > 0u64 {
+            rbi -= 1u64
+            for s in succs[rbi] {
+                if ssa_bv_or_into(mut live_out[rbi], live_in[s]) {
+                    changed = true
+                }
+            }
+            if ssa_bv_or_into(mut live_in[rbi], use_bv[rbi]) {
+                changed = true
+            }
+            if ssa_bv_or_diff_into(mut live_in[rbi], live_out[rbi], def_bv[rbi]) {
+                changed = true
+            }
+        }
+    }
+
+    // Extract `live_out(await_inst)` for every suspension point.
+    // Entry block 0 params are always spilled for `_fast` -> `_step` ABI passing.
+    let spill_bv = ssa_bv_zero(words)
     let need_spill: Set<u64> = Set.new()
     let need_spill_list: Vec<u64> = []
-    let cleared_params: Set<u64> = Set.new()
-    let val_tv: Map<u64, SsaTypedVal> = Map.new()
-    for b in f.blocks {
-        for p in b.params {
-            cleared_params.insert(p.val)
+    if n > 0u64 {
+        for p in f.blocks[0].params {
             if !need_spill.contains(p.val) {
                 need_spill.insert(p.val)
                 need_spill_list.push(p.val)
             }
-            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
-        }
-        for inst in b.insts {
-            if ssa_inst_def(inst) is .Some(d) {
-                val_tv.insert(d, ssa_inst_typed_val(inst))
-            }
         }
     }
 
-    // Any value used in another block or across an Await must be spilled to a local.
-    for bi in 0..f.blocks.len() {
-        let b = f.blocks[bi]
-        let seen_aw: u64 = 0u64
-        for inst in b.insts {
-            let uses: Vec<u64> = []
-            ssa_inst_uses(inst, mut uses)
-            for u in uses {
+    if changed {
+        // Fail closed on non-convergence: conservatively spill all cross-block/cross-await values.
+        for bi in 0..n {
+            let b = f.blocks[bi]
+            let seen_aw: u64 = 0u64
+            for inst in b.insts {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    let dbi = def_bb.lookup(u) ?? bi
+                    let daw = def_before_await.lookup(u) ?? 0u64
+                    if (dbi != bi || daw < seen_aw) && !need_spill.contains(u) {
+                        need_spill.insert(u)
+                        need_spill_list.push(u)
+                    }
+                }
+                if ssa_coro_is_suspend(inst) { seen_aw += 1u64 }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
                 let dbi = def_bb.lookup(u) ?? bi
                 let daw = def_before_await.lookup(u) ?? 0u64
                 if (dbi != bi || daw < seen_aw) && !need_spill.contains(u) {
@@ -717,27 +962,59 @@ pub fn ssa_async_desugar_spills(src_f: SsaFunc) -> (SsaFunc, Vec<u64>) {
                     need_spill_list.push(u)
                 }
             }
-            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } {
-                seen_aw += 1u64
+        }
+    } else {
+        for bi in 0..n {
+            let b = f.blocks[bi]
+            let cur = live_out[bi].clone()
+            if b.term is .Invoke { dst, .. } {
+                if val_to_idx.lookup(dst) is .Some(di) {
+                    ssa_bv_clear(mut cur, di)
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if val_to_idx.lookup(u) is .Some(ui) {
+                    let _ = ssa_bv_set(mut cur, ui)
+                }
+            }
+            let ri = b.insts.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                let inst = b.insts[ri]
+                if ssa_inst_def(inst) is .Some(d) {
+                    if val_to_idx.lookup(d) is .Some(di) {
+                        ssa_bv_clear(mut cur, di)
+                    }
+                }
+                if ssa_coro_is_suspend(inst) {
+                    let _ = ssa_bv_or_into(mut spill_bv, cur)
+                }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if val_to_idx.lookup(u) is .Some(ui) {
+                        let _ = ssa_bv_set(mut cur, ui)
+                    }
+                }
             }
         }
-        let tuses: Vec<u64> = []
-        ssa_term_uses(b.term, mut tuses)
-        for u in tuses {
-            let dbi = def_bb.lookup(u) ?? bi
-            let daw = def_before_await.lookup(u) ?? 0u64
-            if (dbi != bi || daw < seen_aw) && !need_spill.contains(u) {
-                need_spill.insert(u)
-                need_spill_list.push(u)
+        for vi in 0..n_vals {
+            if ssa_bv_has(spill_bv, vi) {
+                let v = idx_to_val[vi]
+                if !need_spill.contains(v) {
+                    need_spill.insert(v)
+                    need_spill_list.push(v)
+                }
             }
         }
     }
 
-    // Allocate a dedicated Dynamic local slot for each entry block parameter (never clobbering
-    // hoisted/body locals) and for every other spilled value.
+    // Allocate a dedicated Dynamic local slot for each entry block parameter and every spilled value.
     let spill_slot: Map<u64, u64> = Map.new()
     let entry_param_slots: Vec<u64> = []
-    if !f.blocks.is_empty() {
+    if n > 0u64 {
         for pi in 0..f.blocks[0].params.len() {
             let pv = f.blocks[0].params[pi].val
             let sl = f.locals.len()
@@ -754,34 +1031,37 @@ pub fn ssa_async_desugar_spills(src_f: SsaFunc) -> (SsaFunc, Vec<u64>) {
         }
     }
 
-    // Snapshot target block param spill slots before clearing params.
-    let bb_param_slots: Map<u64, Vec<u64>> = Map.new()
-    for b in f.blocks {
-        let pslots: Vec<u64> = []
-        for p in b.params {
-            pslots.push(spill_slot.lookup(p.val) ?? 0u64)
-        }
-        bb_param_slots.insert(b.id, move pslots)
-    }
-
-    // Rewrite each block: reload spilled uses before inst, store spilled defs after inst,
-    // and materialize block param loads at block entry + stores before branches.
-    for bi in 0..f.blocks.len() {
-        let old_params = f.blocks[bi].params.clone()
-        f.blocks[bi].params = []
-        let old_insts = f.blocks[bi].insts.clone()
+    // Rewrite each block:
+    //   - Clear block 0 params (passed via frame `entry_param_slots`).
+    //   - Keep non-entry block params as native SSA `phi` nodes; emit `StoreLocal`
+    //     at block entry ONLY for params that are actually live across a suspend point.
+    //   - Store spilled defs right after def; reload spilled uses only when needed.
+    for bi in 0..n {
         let new_insts: Vec<SsaInst> = []
+        if bi == 0u64 {
+            f.blocks[bi].params = []
+        } else {
+            for p in f.blocks[bi].params {
+                if need_spill.contains(p.val) {
+                    if spill_slot.lookup(p.val) is .Some(sl) {
+                        new_insts.push(.StoreLocal { slot: sl, src: p.val })
+                    }
+                }
+            }
+        }
+        let old_insts = f.blocks[bi].insts.clone()
         let seen_aw: u64 = 0u64
+        let is_post_susp_bb = post_susp_reach.contains(bi)
         for inst in old_insts {
             let uses: Vec<u64> = []
             ssa_inst_uses(inst, mut uses)
             let reload_map: Map<u64, u64> = Map.new()
             let cur_inst = inst.clone()
             for u in uses {
-                if reload_map.lookup(u).is_some() { continue }
+                if reload_map.lookup(u).is_some() || !need_spill.contains(u) { continue }
                 let dbi = def_bb.lookup(u) ?? bi
                 let daw = def_before_await.lookup(u) ?? 0u64
-                if cleared_params.contains(u) || dbi != bi || daw < seen_aw {
+                if cleared_entry_params.contains(u) || (dbi != bi && is_post_susp_bb) || (dbi == bi && daw < seen_aw) {
                     if spill_slot.lookup(u) is .Some(sl) {
                         let nv = f.next_val
                         f.next_val += 1u64
@@ -792,12 +1072,12 @@ pub fn ssa_async_desugar_spills(src_f: SsaFunc) -> (SsaFunc, Vec<u64>) {
                 }
             }
             if !reload_map.is_empty() {
-                cur_inst = ssa_coro_rw_inst(cur_inst.clone(), reload_map)
+                cur_inst = ssa_coro_rw_inst(cur_inst, reload_map)
             }
             let def_opt = ssa_inst_def(cur_inst)
-            let is_aw = cur_inst is .Await { .. } | .Yield { .. } | .YieldStar { .. }
+            let is_aw = ssa_coro_is_suspend(cur_inst)
             new_insts.push(move cur_inst)
-            if def_opt is .Some(d) {
+            if def_opt is .Some(d) && need_spill.contains(d) {
                 if spill_slot.lookup(d) is .Some(sl) {
                     new_insts.push(.StoreLocal { slot: sl, src: d })
                 }
@@ -811,10 +1091,10 @@ pub fn ssa_async_desugar_spills(src_f: SsaFunc) -> (SsaFunc, Vec<u64>) {
         ssa_term_uses(term, mut tuses)
         let treload: Map<u64, u64> = Map.new()
         for u in tuses {
-            if treload.lookup(u).is_some() { continue }
+            if treload.lookup(u).is_some() || !need_spill.contains(u) { continue }
             let dbi = def_bb.lookup(u) ?? bi
             let daw = def_before_await.lookup(u) ?? 0u64
-            if cleared_params.contains(u) || dbi != bi || daw < seen_aw {
+            if cleared_entry_params.contains(u) || (dbi != bi && is_post_susp_bb) || (dbi == bi && daw < seen_aw) {
                 if spill_slot.lookup(u) is .Some(sl) {
                     let nv = f.next_val
                     f.next_val += 1u64
@@ -827,93 +1107,6 @@ pub fn ssa_async_desugar_spills(src_f: SsaFunc) -> (SsaFunc, Vec<u64>) {
         if !treload.is_empty() {
             term = ssa_coro_rw_term(term, treload)
         }
-        let next_term: Option<SsaTerm> = .None
-        match term {
-            .Br { target, args } => {
-                if !args.is_empty() {
-                    if bb_param_slots.lookup(target) is .Some(pslots) {
-                        for ai in 0..args.len() {
-                            if ai < pslots.len() {
-                                new_insts.push(.StoreLocal { slot: pslots[ai], src: args[ai] })
-                            }
-                        }
-                    }
-                    next_term = .Some(.Br { target, args: [] })
-                }
-            },
-            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
-                if !then_args.is_empty() || !else_args.is_empty() {
-                    if bb_param_slots.lookup(then_bb) is .Some(pslots) {
-                        for ai in 0..then_args.len() {
-                            if ai < pslots.len() {
-                                new_insts.push(.StoreLocal { slot: pslots[ai], src: then_args[ai] })
-                            }
-                        }
-                    }
-                    if bb_param_slots.lookup(else_bb) is .Some(pslots) {
-                        for ai in 0..else_args.len() {
-                            if ai < pslots.len() {
-                                new_insts.push(.StoreLocal { slot: pslots[ai], src: else_args[ai] })
-                            }
-                        }
-                    }
-                    next_term = .Some(.CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] })
-                }
-            },
-            .Switch { val, cases, default_bb, default_args } => {
-                let any_args = !default_args.is_empty()
-                let new_cases: Vec<SsaSwitchCase> = []
-                for sc in cases {
-                    if !sc.args.is_empty() {
-                        any_args = true
-                        if bb_param_slots.lookup(sc.target) is .Some(pslots) {
-                            for ai in 0..sc.args.len() {
-                                if ai < pslots.len() {
-                                    new_insts.push(.StoreLocal { slot: pslots[ai], src: sc.args[ai] })
-                                }
-                            }
-                        }
-                    }
-                    new_cases.push(SsaSwitchCase { val: sc.val, target: sc.target, args: [] })
-                }
-                if !default_args.is_empty() {
-                    if bb_param_slots.lookup(default_bb) is .Some(pslots) {
-                        for ai in 0..default_args.len() {
-                            if ai < pslots.len() {
-                                new_insts.push(.StoreLocal { slot: pslots[ai], src: default_args[ai] })
-                            }
-                        }
-                    }
-                }
-                if any_args {
-                    next_term = .Some(.Switch { val, cases: move new_cases, default_bb, default_args: [] })
-                }
-            },
-            .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
-                if !normal_args.is_empty() || !unwind_args.is_empty() {
-                    if bb_param_slots.lookup(normal_bb) is .Some(pslots) {
-                        for ai in 0..normal_args.len() {
-                            if ai < pslots.len() {
-                                new_insts.push(.StoreLocal { slot: pslots[ai], src: normal_args[ai] })
-                            }
-                        }
-                    }
-                    if bb_param_slots.lookup(unwind_bb) is .Some(pslots) {
-                        for ai in 0..unwind_args.len() {
-                            if ai < pslots.len() {
-                                new_insts.push(.StoreLocal { slot: pslots[ai], src: unwind_args[ai] })
-                            }
-                        }
-                    }
-                    next_term = .Some(.Invoke { dst, fn_id, args: args.clone(), normal_bb, normal_args: [], unwind_bb, unwind_args: [], tv })
-                }
-            },
-            _ => {},
-        }
-        if next_term is .Some(nt) {
-            term = nt
-        }
-        let _ = old_params
         f.blocks[bi].insts = move new_insts
         f.blocks[bi].term = move term
     }
@@ -1030,7 +1223,7 @@ pub fn ssa_emit_async_sync_wrapper(mut out: str, fsym: str, f: SsaFunc, rep: Val
     out.push(params)
     out.push(") #0 {\nentry:\n")
     let st = SsaEmitFnState { fn_sym: fsym.clone(), rep, ret_llvm_ty: "i64", is_async: true, is_generator: f.is_generator }
-    let raw_ret = if body_rty == "void" {
+    let raw_rv = if body_rty == "void" {
         out.push("  call fastcc void @fn_")
         out.push(fsym)
         out.push("_body(")
@@ -1046,7 +1239,7 @@ pub fn ssa_emit_async_sync_wrapper(mut out: str, fsym: str, f: SsaFunc, rep: Val
         out.push("_body(")
         out.push(call_args)
         out.push(")\n")
-        ssa_emit_box_expr(mut out, mut st, rv, body_rty)
+        rv
     }
     let has_exc = ssa_load_ctx_field(mut out, mut st, REQ_CTX_F_HAS_EXCEPTION, "i32")
     let hit = ssa_icmp(mut out, mut st, "ab_eh", "ne", "i32", has_exc, "0")
@@ -1056,7 +1249,12 @@ pub fn ssa_emit_async_sync_wrapper(mut out: str, fsym: str, f: SsaFunc, rep: Val
     let rp = ssa_emit_rt_op(mut out, mut st, 33u32, exc, ssa_valrep_true(rep), "0", "null")
     ssa_ir_ret(mut out, "i64", rp)
     ssa_ir_label(mut out, "res_bb")
-    let sp = ssa_emit_rt_op(mut out, mut st, 33u32, raw_ret, ssa_valrep_false(rep), "0", "null")
+    let boxed_ret = if body_rty == "void" {
+        raw_rv
+    } else {
+        ssa_emit_box_expr(mut out, mut st, raw_rv, body_rty)
+    }
+    let sp = ssa_emit_rt_op(mut out, mut st, 33u32, boxed_ret, ssa_valrep_false(rep), "0", "null")
     ssa_ir_ret(mut out, "i64", sp)
     out.push("}\n\n")
 }
