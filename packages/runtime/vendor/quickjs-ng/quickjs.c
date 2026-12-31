@@ -24583,24 +24583,91 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
                           msg, position, line, (int)(p - line_start) + 1);
 }
 
+static inline uint64_t json_swar_has_zero(uint64_t v)
+{
+    return (v - 0x0101010101010101ULL) & ~v & 0x8080808080808080ULL;
+}
+
+static inline bool json_swar_needs_escape8(uint64_t w)
+{
+    uint64_t has_lt_20 = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
+    uint64_t has_quote = json_swar_has_zero(w ^ 0x2222222222222222ULL);
+    uint64_t has_bslash = json_swar_has_zero(w ^ 0x5c5c5c5c5c5c5c5cULL);
+    return (has_lt_20 | has_quote | has_bslash) != 0;
+}
+
+static inline bool json_swar_stop_parse_ascii(uint64_t w)
+{
+    return ((w & 0x8080808080808080ULL) != 0) || json_swar_needs_escape8(w);
+}
+
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
 {
-    const uint8_t *p, *p_next;
+    const uint8_t *p, *p_start, *p_next;
     int i;
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
 
-    if (string_buffer_init(s->ctx, b, 48))
-        goto fail;
+    p_start = p = *pp;
+    while (p + 8 <= s->buf_end) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        if (json_swar_stop_parse_ascii(w))
+            break;
+        p += 8;
+    }
+    while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
+        p++;
+    }
+    if (p >= s->buf_end) {
+        js_parse_error(s, "Unexpected end of JSON input");
+        return -1;
+    }
+    if (*p == '"') {
+        size_t len = (size_t)(p - p_start);
+        JSValue str;
+        if (len == 0) {
+            str = js_empty_string(s->ctx->rt);
+        } else if (unlikely(len > JS_STRING_LEN_MAX)) {
+            JS_ThrowRangeError(s->ctx, "invalid string length");
+            return -1;
+        } else {
+            str = js_new_string8_len(s->ctx, (const char *)p_start, (int)len);
+            if (JS_IsException(str))
+                return -1;
+        }
+        s->token.val = TOK_STRING;
+        s->token.u.str.sep = '"';
+        s->token.u.str.str = str;
+        *pp = p + 1;
+        return 0;
+    }
 
-    p = *pp;
+    {
+        size_t prefix_len = (size_t)(p - p_start);
+        int init_size;
+        if (unlikely(prefix_len > JS_STRING_LEN_MAX)) {
+            JS_ThrowRangeError(s->ctx, "invalid string length");
+            return -1;
+        }
+        init_size = (prefix_len > (size_t)(JS_STRING_LEN_MAX - 48))
+                        ? JS_STRING_LEN_MAX
+                        : (int)(prefix_len + 48);
+        if (string_buffer_init(s->ctx, b, init_size))
+            goto fail;
+        if (prefix_len > 0) {
+            if (string_buffer_write8(b, p_start, (int)prefix_len))
+                goto fail;
+        }
+    }
+
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
         }
 
         // Fast path: batch consecutive ASCII characters
-        const uint8_t *p_start = p;
+        p_start = p;
         while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
             p++;
         }
@@ -52590,8 +52657,169 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
     pr->value = JS_UNDEFINED; /* fail safe */
 }
 
-/* 'pr' can be NULL */
-static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
+#define JSON_SHAPE_CACHE_SIZE 64
+#define JSON_SHAPE_CACHE_MASK (JSON_SHAPE_CACHE_SIZE - 1)
+
+typedef struct JSONShapeCacheEntry {
+    JSShape *from_shape;
+    JSShape *to_shape;
+    JSAtom atom;
+    uint32_t key_len;
+    uint64_t key_hash;
+    const uint8_t *key_ptr;
+} JSONShapeCacheEntry;
+
+typedef struct JSONShapeCache {
+    JSONShapeCacheEntry entries[JSON_SHAPE_CACHE_SIZE];
+} JSONShapeCache;
+
+static inline uint32_t json_shape_cache_index(JSShape *from_sh, uint64_t key_hash)
+{
+    return (uint32_t)(((uintptr_t)from_sh >> 4) ^ (uintptr_t)key_hash ^
+                      (uintptr_t)(key_hash >> 32)) & JSON_SHAPE_CACHE_MASK;
+}
+
+static inline void json_shape_cache_entry_clear(JSContext *ctx,
+                                                JSONShapeCacheEntry *e)
+{
+    if (e->from_shape) {
+        js_free_shape(ctx->rt, e->from_shape);
+        e->from_shape = NULL;
+    }
+    if (e->to_shape) {
+        js_free_shape(ctx->rt, e->to_shape);
+        e->to_shape = NULL;
+    }
+    if (e->atom != JS_ATOM_NULL) {
+        JS_FreeAtom(ctx, e->atom);
+        e->atom = JS_ATOM_NULL;
+    }
+    e->key_ptr = NULL;
+    e->key_len = 0;
+    e->key_hash = 0;
+}
+
+static void json_shape_cache_free(JSContext *ctx, JSONShapeCache *cache)
+{
+    uint32_t i;
+    if (!cache)
+        return;
+    for (i = 0; i < JSON_SHAPE_CACHE_SIZE; i++) {
+        JSONShapeCacheEntry *e = &cache->entries[i];
+        if (e->from_shape || e->to_shape || e->atom != JS_ATOM_NULL)
+            json_shape_cache_entry_clear(ctx, e);
+    }
+}
+
+static inline JSONShapeCacheEntry *json_shape_cache_lookup(
+    JSONShapeCache *cache, JSShape *from_sh,
+    uint64_t key_hash, const uint8_t *key_ptr, uint32_t key_len)
+{
+    uint32_t idx = json_shape_cache_index(from_sh, key_hash);
+    JSONShapeCacheEntry *e = &cache->entries[idx];
+    if (e->from_shape == from_sh &&
+        e->key_hash == key_hash &&
+        e->key_len == key_len &&
+        (key_len == 0 || memcmp(e->key_ptr, key_ptr, key_len) == 0)) {
+        return e;
+    }
+    return NULL;
+}
+
+static inline void json_shape_cache_put(JSContext *ctx, JSONShapeCache *cache,
+                                        JSShape *from_sh_owned, JSShape *to_sh,
+                                        JSAtom atom, uint64_t key_hash,
+                                        const uint8_t *key_ptr, uint32_t key_len)
+{
+    uint32_t idx = json_shape_cache_index(from_sh_owned, key_hash);
+    JSONShapeCacheEntry *e = &cache->entries[idx];
+    json_shape_cache_entry_clear(ctx, e);
+    e->from_shape = from_sh_owned;
+    e->to_shape = js_dup_shape(to_sh);
+    e->atom = JS_DupAtom(ctx, atom);
+    e->key_hash = key_hash;
+    e->key_ptr = key_ptr;
+    e->key_len = key_len;
+}
+
+static inline const uint8_t *json_skip_ws_fast(JSParseState *s, const uint8_t *p)
+{
+    while (p < s->buf_end) {
+        uint8_t c = *p;
+        if (c == ' ' || c == '\t') {
+            p++;
+            s->mark = p;
+        } else if (c == '\n') {
+            s->line_num++;
+            s->eol = p++;
+            s->line_start = p;
+            s->mark = p;
+        } else if (c == '\r') {
+            if (p + 1 < s->buf_end && p[1] == '\n')
+                p++;
+            s->line_num++;
+            s->eol = p++;
+            s->line_start = p;
+            s->mark = p;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
+static inline bool json_fast_scan_key(JSParseState *s,
+                                      const uint8_t **pkey_ptr,
+                                      uint32_t *pkey_len,
+                                      uint64_t *pkey_hash)
+{
+    int saved_line = s->line_num;
+    const uint8_t *saved_eol = s->eol;
+    const uint8_t *saved_line_start = s->line_start;
+    const uint8_t *saved_mark = s->mark;
+    const uint8_t *p = json_skip_ws_fast(s, s->buf_ptr);
+    const uint8_t *kstart, *kp;
+    uint64_t h = 14695981039346656037ULL;
+    size_t klen;
+
+    if (p >= s->buf_end || *p != '"')
+        goto restore_false;
+    kstart = kp = p + 1;
+    while (kp < s->buf_end) {
+        uint8_t c = *kp;
+        if (c == '"')
+            break;
+        if (c < 0x20 || c >= 0x80 || c == '\\')
+            goto restore_false;
+        h ^= c;
+        h *= 1099511628211ULL;
+        kp++;
+    }
+    if (kp >= s->buf_end || *kp != '"')
+        goto restore_false;
+    klen = (size_t)(kp - kstart);
+    if (unlikely(klen > JS_STRING_LEN_MAX))
+        goto restore_false;
+    p = json_skip_ws_fast(s, kp + 1);
+    if (p >= s->buf_end || *p != ':')
+        goto restore_false;
+    s->buf_ptr = p + 1;
+    *pkey_ptr = kstart;
+    *pkey_len = (uint32_t)klen;
+    *pkey_hash = h;
+    return true;
+
+restore_false:
+    s->line_num = saved_line;
+    s->eol = saved_eol;
+    s->line_start = saved_line_start;
+    s->mark = saved_mark;
+    return false;
+}
+
+/* 'pr' can be NULL; 'cache' is non-NULL only when pr == NULL */
+static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr,
+                                JSONShapeCache *cache)
 {
     JSContext *ctx = s->ctx;
     JSValue val = JS_NULL;
@@ -52613,16 +52841,104 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
             JSONParseRecord *pr1;
             int pr_size;
 
-            if (json_next_token(s))
-                goto fail;
             val = JS_NewObject(ctx);
             if (JS_IsException(val))
+                goto fail;
+            if (cache) {
+                const uint8_t *key_ptr;
+                uint32_t key_len;
+                uint64_t key_hash;
+                if (json_fast_scan_key(s, &key_ptr, &key_len, &key_hash)) {
+                    for (;;) {
+                        JSObject *obj = JS_VALUE_GET_OBJ(val);
+                        JSONShapeCacheEntry *ce;
+                        if (json_next_token(s))
+                            goto fail;
+                        prop_val = json_parse_value(s, NULL, cache);
+                        if (JS_IsException(prop_val))
+                            goto fail;
+                        ce = (obj->class_id == JS_CLASS_OBJECT &&
+                              !obj->is_exotic && obj->extensible &&
+                              !obj->is_prototype)
+                                 ? json_shape_cache_lookup(cache, obj->shape,
+                                                           key_hash, key_ptr, key_len)
+                                 : NULL;
+                        if (ce) {
+                            JSShape *from_sh = obj->shape;
+                            JSShape *to_sh = ce->to_shape;
+                            if (to_sh->prop_size != from_sh->prop_size) {
+                                JSProperty *new_prop = js_realloc(
+                                    ctx, obj->prop,
+                                    sizeof(JSProperty) * to_sh->prop_size);
+                                if (unlikely(!new_prop)) {
+                                    JS_FreeValue(ctx, prop_val);
+                                    goto fail;
+                                }
+                                obj->prop = new_prop;
+                            }
+                            obj->shape = js_dup_shape(to_sh);
+                            js_free_shape(ctx->rt, from_sh);
+                            obj->prop[to_sh->prop_count - 1].u.value = prop_val;
+                        } else {
+                            JSShape *before_sh;
+                            int before_cnt;
+                            bool before_hashed;
+                            prop_name = JS_NewAtomLen(ctx, (const char *)key_ptr, key_len);
+                            if (prop_name == JS_ATOM_NULL) {
+                                JS_FreeValue(ctx, prop_val);
+                                goto fail;
+                            }
+                            before_sh = js_dup_shape(obj->shape);
+                            before_cnt = before_sh->prop_count;
+                            before_hashed = before_sh->is_hashed;
+                            ret = JS_DefinePropertyValue(ctx, val, prop_name,
+                                                         prop_val, JS_PROP_C_W_E);
+                            if (ret >= 0 && before_hashed &&
+                                obj->class_id == JS_CLASS_OBJECT &&
+                                !obj->is_exotic && obj->extensible &&
+                                !obj->is_prototype) {
+                                JSShape *after_sh = obj->shape;
+                                if (after_sh->is_hashed &&
+                                    after_sh->proto == before_sh->proto &&
+                                    after_sh->prop_count == before_cnt + 1 &&
+                                    after_sh->deleted_prop_count == before_sh->deleted_prop_count &&
+                                    (get_shape_prop(after_sh)[after_sh->prop_count - 1].flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+                                    json_shape_cache_put(ctx, cache, before_sh,
+                                                         after_sh, prop_name,
+                                                         key_hash, key_ptr, key_len);
+                                    before_sh = NULL;
+                                }
+                            }
+                            js_free_shape_null(ctx->rt, before_sh);
+                            JS_FreeAtom(ctx, prop_name);
+                            if (ret < 0)
+                                goto fail;
+                        }
+                        if (s->token.val == '}')
+                            break;
+                        if (s->token.val != ',') {
+                            json_parse_error(s, s->token.ptr, "Expected ',' or '}' after property value");
+                            goto fail;
+                        }
+                        if (!json_fast_scan_key(s, &key_ptr, &key_len, &key_hash)) {
+                            if (json_next_token(s))
+                                goto fail;
+                            goto obj_slow_loop;
+                        }
+                    }
+                    if (json_next_token(s))
+                        goto fail;
+                    break;
+                }
+            }
+            if (json_next_token(s))
                 goto fail;
             if (pr) {
                 json_parse_record_init_obj(ctx, pr, val);
                 pr_size = 0;
             }
             if (s->token.val != '}') {
+            obj_slow_loop:
                 for(;;) {
                     if (s->token.val == TOK_STRING) {
                         prop_name = JS_ValueToAtom(ctx, s->token.u.str.str);
@@ -52647,7 +52963,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                     } else {
                         pr1 = NULL;
                     }
-                    prop_val = json_parse_value(s, pr1);
+                    prop_val = json_parse_value(s, pr1, cache);
                     if (JS_IsException(prop_val)) {
                     fail1:
                         JS_FreeAtom(ctx, prop_name);
@@ -52700,10 +53016,17 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                     } else {
                         pr1 = NULL;
                     }
-                    el = json_parse_value(s, pr1);
+                    el = json_parse_value(s, pr1, cache);
                     if (JS_IsException(el))
                         goto fail;
-                    ret = JS_DefinePropertyValueUint32(ctx, val, idx, el, JS_PROP_C_W_E);
+                    if (!pr && idx < (uint32_t)INT32_MAX &&
+                        JS_VALUE_GET_OBJ(val)->fast_array &&
+                        JS_VALUE_GET_OBJ(val)->extensible) {
+                        ret = add_fast_array_element(ctx, JS_VALUE_GET_OBJ(val),
+                                                     el, JS_PROP_C_W_E);
+                    } else {
+                        ret = JS_DefinePropertyValueUint32(ctx, val, idx, el, JS_PROP_C_W_E);
+                    }
                     if (ret < 0)
                         goto fail;
                     if (s->token.val == ']')
@@ -52783,12 +53106,17 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
                                      const char *filename, JSONParseRecord *pr)
 {
     JSParseState s1, *s = &s1;
+    JSONShapeCache cache_s, *cache = NULL;
     JSValue val = JS_UNDEFINED;
 
+    if (!pr) {
+        memset(&cache_s, 0, sizeof(cache_s));
+        cache = &cache_s;
+    }
     js_parse_init(ctx, s, buf, buf_len, filename, 1);
     if (json_next_token(s))
         goto fail;
-    val = json_parse_value(s, pr);
+    val = json_parse_value(s, pr, cache);
     if (JS_IsException(val))
         goto fail;
     if (s->token.val != TOK_EOF) {
@@ -52797,8 +53125,10 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
             goto fail;
         }
     }
+    json_shape_cache_free(ctx, cache);
     return val;
  fail:
+    json_shape_cache_free(ctx, cache);
     JS_FreeValue(ctx, val);
     free_token(s, &s->token);
     return JS_EXCEPTION;
@@ -53024,14 +53354,496 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
+#define JSON_STACK_INLINE_CAP 64
+
 typedef struct JSONStringifyContext {
     JSValueConst replacer_func;
-    JSValue stack;
+    JSObject *visited_inline[JSON_STACK_INLINE_CAP];
+    JSObject **visited;
+    uint32_t visited_len;
+    uint32_t visited_cap;
     JSValue property_list;
     JSValue gap;
     JSValue empty;
     StringBuffer *b;
 } JSONStringifyContext;
+
+static inline bool json_stack_contains(const JSONStringifyContext *jsc,
+                                       JSObject *p)
+{
+    uint32_t i;
+    for (i = jsc->visited_len; i > 0; i--) {
+        if (jsc->visited[i - 1] == p)
+            return true;
+    }
+    return false;
+}
+
+static int json_stack_push(JSContext *ctx, JSONStringifyContext *jsc,
+                           JSObject *p)
+{
+    if (unlikely(jsc->visited_len == jsc->visited_cap)) {
+        uint32_t new_cap;
+        JSObject **new_buf;
+        if (unlikely(jsc->visited_cap > UINT32_MAX / 2)) {
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+        new_cap = jsc->visited_cap * 2;
+        if (jsc->visited == jsc->visited_inline) {
+            new_buf = js_malloc(ctx, sizeof(JSObject *) * new_cap);
+            if (!new_buf)
+                return -1;
+            memcpy(new_buf, jsc->visited_inline,
+                   sizeof(JSObject *) * jsc->visited_len);
+        } else {
+            new_buf = js_realloc(ctx, jsc->visited,
+                                 sizeof(JSObject *) * new_cap);
+            if (!new_buf)
+                return -1;
+        }
+        jsc->visited = new_buf;
+        jsc->visited_cap = new_cap;
+    }
+    jsc->visited[jsc->visited_len++] = p;
+    return 0;
+}
+
+static inline void json_stack_pop(JSONStringifyContext *jsc)
+{
+    jsc->visited_len--;
+}
+
+static inline void json_stack_free(JSContext *ctx, JSONStringifyContext *jsc)
+{
+    if (jsc->visited != jsc->visited_inline) {
+        js_free(ctx, jsc->visited);
+        jsc->visited = jsc->visited_inline;
+        jsc->visited_cap = JSON_STACK_INLINE_CAP;
+    }
+    jsc->visited_len = 0;
+}
+
+static int json_fast_quote_str_8(DynBuf *db, const uint8_t *str, uint32_t len)
+{
+    static const char hex[16] = "0123456789abcdef";
+    const uint8_t *p = str;
+    const uint8_t *end = str + len;
+    const uint8_t *run = p;
+
+    if (dbuf_claim(db, (size_t)len + 2))
+        return -1;
+    db->buf[db->size++] = '"';
+    for (;;) {
+        while (p + 8 <= end) {
+            uint64_t w;
+            memcpy(&w, p, 8);
+            if (json_swar_needs_escape8(w))
+                break;
+            p += 8;
+        }
+        while (p < end) {
+            uint8_t c = *p;
+            if (c == '"' || c == '\\' || c < 0x20)
+                break;
+            p++;
+        }
+        if (p == end && run == str) {
+            if (len > 0) {
+                memcpy(db->buf + db->size, str, len);
+                db->size += len;
+            }
+            db->buf[db->size++] = '"';
+            return 0;
+        }
+        if (p > run) {
+            if (dbuf_put(db, run, (size_t)(p - run)))
+                return -1;
+        }
+        if (p >= end)
+            break;
+        {
+            uint8_t c = *p++;
+            char esc[6];
+            switch (c) {
+            case '\t': esc[0] = '\\'; esc[1] = 't'; if (dbuf_put(db, esc, 2)) return -1; break;
+            case '\r': esc[0] = '\\'; esc[1] = 'r'; if (dbuf_put(db, esc, 2)) return -1; break;
+            case '\n': esc[0] = '\\'; esc[1] = 'n'; if (dbuf_put(db, esc, 2)) return -1; break;
+            case '\b': esc[0] = '\\'; esc[1] = 'b'; if (dbuf_put(db, esc, 2)) return -1; break;
+            case '\f': esc[0] = '\\'; esc[1] = 'f'; if (dbuf_put(db, esc, 2)) return -1; break;
+            case '"':  esc[0] = '\\'; esc[1] = '"'; if (dbuf_put(db, esc, 2)) return -1; break;
+            case '\\': esc[0] = '\\'; esc[1] = '\\'; if (dbuf_put(db, esc, 2)) return -1; break;
+            default:
+                esc[0] = '\\';
+                esc[1] = 'u';
+                esc[2] = '0';
+                esc[3] = '0';
+                esc[4] = hex[(c >> 4) & 0xf];
+                esc[5] = hex[c & 0xf];
+                if (dbuf_put(db, esc, 6))
+                    return -1;
+                break;
+            }
+        }
+        run = p;
+    }
+    return dbuf_putc(db, '"');
+}
+
+typedef struct JSONFastStringifyState {
+    JSContext *ctx;
+    JSONStringifyContext *jsc;
+    DynBuf db;
+    JSObject *obj_proto;
+    JSObject *arr_proto;
+    JSObject *func_proto;
+    bool obj_proto_ok;
+    bool arr_proto_ok;
+    bool func_proto_ok;
+} JSONFastStringifyState;
+
+static inline bool json_fast_is_skippable_func(JSONFastStringifyState *fs,
+                                               JSValueConst v, JSObject *p)
+{
+    JSProperty *dummy_pr;
+    if (!fs->func_proto_ok || p->is_exotic || p->is_HTMLDDA)
+        return false;
+    if (!JS_IsFunction(fs->ctx, v))
+        return false;
+    return p->shape->proto == fs->func_proto &&
+           !find_own_property(&dummy_pr, p, JS_ATOM_toJSON);
+}
+
+/* Returns: 0 = serialized, 1 = bail out to generic path (no side effects), -1 = exception */
+static int json_fast_stringify_val(JSONFastStringifyState *fs, JSValueConst val)
+{
+    JSContext *ctx = fs->ctx;
+    JSRuntime *rt = ctx->rt;
+    DynBuf *db = &fs->db;
+    uint32_t tag;
+
+    if (js_check_stack_overflow(rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+
+    tag = JS_VALUE_GET_TAG(val);
+    switch (tag) {
+    case JS_TAG_INT: {
+        char buf[16];
+        size_t len = i32toa(buf, JS_VALUE_GET_INT(val));
+        return dbuf_put(db, buf, len);
+    }
+    case JS_TAG_FLOAT64: {
+        double d = JS_VALUE_GET_FLOAT64(val);
+        char buf[128];
+        JSDTOATempMem dtoa_mem;
+        int len;
+        if (!isfinite(d))
+            return dbuf_put(db, "null", 4);
+        len = js_dtoa(buf, d, 10, 0, JS_DTOA_FORMAT_FREE, &dtoa_mem);
+        return dbuf_put(db, buf, (size_t)len);
+    }
+    case JS_TAG_STRING: {
+        JSString *sp = JS_VALUE_GET_STRING(val);
+        if (unlikely(sp->is_wide_char))
+            return 1;
+        return json_fast_quote_str_8(db, str8(sp), sp->len);
+    }
+    case JS_TAG_BOOL:
+        return JS_VALUE_GET_BOOL(val) ? dbuf_put(db, "true", 4)
+                                      : dbuf_put(db, "false", 5);
+    case JS_TAG_NULL:
+        return dbuf_put(db, "null", 4);
+    case JS_TAG_OBJECT: {
+        JSObject *p = JS_VALUE_GET_OBJ(val);
+        JSProperty *dummy_pr;
+        if (unlikely(p->is_HTMLDDA))
+            return 1;
+        if (p->class_id == JS_CLASS_OBJECT) {
+            JSShape *sh = p->shape;
+            JSShapeProperty *prs;
+            int i;
+            bool has_content = false;
+            if (unlikely(p->is_exotic))
+                return 1;
+            if (sh->proto != NULL) {
+                if (unlikely(!fs->obj_proto_ok || sh->proto != fs->obj_proto))
+                    return 1;
+            }
+            if (unlikely(find_own_property(&dummy_pr, p, JS_ATOM_toJSON) != NULL))
+                return 1;
+            if (unlikely(json_stack_contains(fs->jsc, p))) {
+                JS_ThrowTypeError(ctx, "circular reference");
+                return -1;
+            }
+            if (unlikely(json_stack_push(ctx, fs->jsc, p)))
+                return -1;
+            if (unlikely(dbuf_putc(db, '{'))) {
+                json_stack_pop(fs->jsc);
+                return -1;
+            }
+            prs = get_shape_prop(sh);
+            for (i = 0; i < sh->prop_count; i++) {
+                JSAtom atom = prs[i].atom;
+                JSValueConst pv;
+                uint32_t ptag;
+                JSAtomStruct *ap;
+                int rc;
+                if (atom == JS_ATOM_NULL)
+                    continue;
+                if (!(prs[i].flags & JS_PROP_ENUMERABLE))
+                    continue;
+                if (unlikely((prs[i].flags & JS_PROP_TMASK) != JS_PROP_NORMAL)) {
+                    json_stack_pop(fs->jsc);
+                    return 1;
+                }
+                if (unlikely(__JS_AtomIsTaggedInt(atom))) {
+                    json_stack_pop(fs->jsc);
+                    return 1;
+                }
+                ap = rt->atom_array[atom];
+                if (unlikely(ap->atom_type != JS_ATOM_TYPE_STRING))
+                    continue; /* symbol / private */
+                if (unlikely(ap->is_wide_char)) {
+                    json_stack_pop(fs->jsc);
+                    return 1;
+                }
+                if (ap->len >= 1 && ap->len <= 10 && is_num(str8(ap)[0])) {
+                    uint32_t idx_val;
+                    if (is_num_string(&idx_val, ap) && idx_val != (uint32_t)-1) {
+                        json_stack_pop(fs->jsc);
+                        return 1;
+                    }
+                }
+                pv = p->prop[i].u.value;
+                ptag = JS_VALUE_GET_TAG(pv);
+                if (ptag == JS_TAG_UNDEFINED || ptag == JS_TAG_SYMBOL)
+                    continue;
+                if (ptag == JS_TAG_OBJECT) {
+                    JSObject *po = JS_VALUE_GET_OBJ(pv);
+                    if (JS_IsFunction(ctx, pv)) {
+                        if (json_fast_is_skippable_func(fs, pv, po))
+                            continue;
+                        json_stack_pop(fs->jsc);
+                        return 1;
+                    }
+                }
+                if (has_content) {
+                    if (unlikely(dbuf_putc(db, ','))) {
+                        json_stack_pop(fs->jsc);
+                        return -1;
+                    }
+                }
+                if (unlikely(json_fast_quote_str_8(db, str8(ap), ap->len))) {
+                    json_stack_pop(fs->jsc);
+                    return -1;
+                }
+                if (unlikely(dbuf_putc(db, ':'))) {
+                    json_stack_pop(fs->jsc);
+                    return -1;
+                }
+                rc = json_fast_stringify_val(fs, pv);
+                if (unlikely(rc != 0)) {
+                    json_stack_pop(fs->jsc);
+                    return rc;
+                }
+                has_content = true;
+            }
+            json_stack_pop(fs->jsc);
+            return dbuf_putc(db, '}');
+        } else if (p->class_id == JS_CLASS_ARRAY) {
+            JSShape *sh = p->shape;
+            uint32_t i, count;
+            if (unlikely(!p->fast_array))
+                return 1;
+            if (sh->proto != NULL) {
+                if (unlikely(!fs->arr_proto_ok || sh->proto != fs->arr_proto))
+                    return 1;
+            }
+            if (unlikely(find_own_property(&dummy_pr, p, JS_ATOM_toJSON) != NULL))
+                return 1;
+            count = p->u.array.count;
+            if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
+                         (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != count))
+                return 1;
+            if (unlikely(json_stack_contains(fs->jsc, p))) {
+                JS_ThrowTypeError(ctx, "circular reference");
+                return -1;
+            }
+            if (unlikely(json_stack_push(ctx, fs->jsc, p)))
+                return -1;
+            if (unlikely(dbuf_putc(db, '['))) {
+                json_stack_pop(fs->jsc);
+                return -1;
+            }
+            for (i = 0; i < count; i++) {
+                JSValueConst ev = p->u.array.u.values[i];
+                uint32_t etag = JS_VALUE_GET_TAG(ev);
+                int rc;
+                if (i > 0) {
+                    if (unlikely(dbuf_putc(db, ','))) {
+                        json_stack_pop(fs->jsc);
+                        return -1;
+                    }
+                }
+                if (etag == JS_TAG_UNDEFINED || etag == JS_TAG_SYMBOL) {
+                    if (unlikely(dbuf_put(db, "null", 4))) {
+                        json_stack_pop(fs->jsc);
+                        return -1;
+                    }
+                    continue;
+                }
+                if (unlikely(etag == JS_TAG_UNINITIALIZED)) {
+                    json_stack_pop(fs->jsc);
+                    return 1; /* hole -> bail out */
+                }
+                if (etag == JS_TAG_OBJECT && JS_IsFunction(ctx, ev)) {
+                    if (json_fast_is_skippable_func(fs, ev, JS_VALUE_GET_OBJ(ev))) {
+                        if (unlikely(dbuf_put(db, "null", 4))) {
+                            json_stack_pop(fs->jsc);
+                            return -1;
+                        }
+                        continue;
+                    }
+                    json_stack_pop(fs->jsc);
+                    return 1;
+                }
+                rc = json_fast_stringify_val(fs, ev);
+                if (unlikely(rc != 0)) {
+                    json_stack_pop(fs->jsc);
+                    return rc;
+                }
+            }
+            json_stack_pop(fs->jsc);
+            return dbuf_putc(db, ']');
+        }
+        return 1;
+    }
+    default:
+        return 1;
+    }
+}
+
+/* Returns: 0 = produced *pres, 1 = bail out to generic path, -1 = exception */
+static int json_fast_stringify(JSContext *ctx, JSONStringifyContext *jsc,
+                               JSValueConst obj, JSValue *pres)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(obj);
+    JSONFastStringifyState fs;
+    JSProperty *dummy_pr;
+    int rc;
+
+    switch (tag) {
+    case JS_TAG_UNDEFINED:
+    case JS_TAG_SYMBOL:
+        *pres = JS_UNDEFINED;
+        return 0;
+    case JS_TAG_NULL:
+        *pres = js_new_string8_len(ctx, "null", 4);
+        return JS_IsException(*pres) ? -1 : 0;
+    case JS_TAG_BOOL:
+        *pres = JS_VALUE_GET_BOOL(obj)
+                    ? js_new_string8_len(ctx, "true", 4)
+                    : js_new_string8_len(ctx, "false", 5);
+        return JS_IsException(*pres) ? -1 : 0;
+    case JS_TAG_INT: {
+        char buf[16];
+        size_t len = i32toa(buf, JS_VALUE_GET_INT(obj));
+        *pres = js_new_string8_len(ctx, buf, (int)len);
+        return JS_IsException(*pres) ? -1 : 0;
+    }
+    case JS_TAG_FLOAT64: {
+        double d = JS_VALUE_GET_FLOAT64(obj);
+        if (!isfinite(d)) {
+            *pres = js_new_string8_len(ctx, "null", 4);
+        } else {
+            char buf[128];
+            JSDTOATempMem dtoa_mem;
+            int len = js_dtoa(buf, d, 10, 0, JS_DTOA_FORMAT_FREE, &dtoa_mem);
+            *pres = js_new_string8_len(ctx, buf, len);
+        }
+        return JS_IsException(*pres) ? -1 : 0;
+    }
+    case JS_TAG_STRING: {
+        JSString *sp = JS_VALUE_GET_STRING(obj);
+        if (sp->is_wide_char)
+            return 1;
+        js_dbuf_init(ctx, &fs.db);
+        if (json_fast_quote_str_8(&fs.db, str8(sp), sp->len)) {
+            if (fs.db.error)
+                JS_ThrowOutOfMemory(ctx);
+            dbuf_free(&fs.db);
+            return -1;
+        }
+        if (unlikely(fs.db.size > JS_STRING_LEN_MAX)) {
+            dbuf_free(&fs.db);
+            JS_ThrowRangeError(ctx, "invalid string length");
+            return -1;
+        }
+        *pres = js_new_string8_len(ctx, (const char *)fs.db.buf, (int)fs.db.size);
+        dbuf_free(&fs.db);
+        return JS_IsException(*pres) ? -1 : 0;
+    }
+    case JS_TAG_OBJECT:
+        break;
+    default:
+        return 1;
+    }
+
+    fs.ctx = ctx;
+    fs.jsc = jsc;
+    fs.obj_proto = JS_IsObject(ctx->class_proto[JS_CLASS_OBJECT])
+                       ? JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])
+                       : NULL;
+    fs.arr_proto = JS_IsObject(ctx->class_proto[JS_CLASS_ARRAY])
+                       ? JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])
+                       : NULL;
+    fs.func_proto = JS_IsObject(ctx->function_proto)
+                        ? JS_VALUE_GET_OBJ(ctx->function_proto)
+                        : NULL;
+    fs.obj_proto_ok = fs.obj_proto && !fs.obj_proto->is_exotic &&
+                      fs.obj_proto->shape->proto == NULL &&
+                      !find_own_property(&dummy_pr, fs.obj_proto, JS_ATOM_toJSON);
+    fs.arr_proto_ok = fs.obj_proto_ok && fs.arr_proto &&
+                      fs.arr_proto->class_id == JS_CLASS_ARRAY &&
+                      fs.arr_proto->fast_array &&
+                      fs.arr_proto->shape->proto == fs.obj_proto &&
+                      !find_own_property(&dummy_pr, fs.arr_proto, JS_ATOM_toJSON);
+    fs.func_proto_ok = fs.obj_proto_ok && fs.func_proto &&
+                       !fs.func_proto->is_exotic &&
+                       fs.func_proto->shape->proto == fs.obj_proto &&
+                       !find_own_property(&dummy_pr, fs.func_proto, JS_ATOM_toJSON);
+
+    if (JS_IsFunction(ctx, obj)) {
+        if (json_fast_is_skippable_func(&fs, obj, JS_VALUE_GET_OBJ(obj))) {
+            *pres = JS_UNDEFINED;
+            return 0;
+        }
+        return 1;
+    }
+
+    js_dbuf_init(ctx, &fs.db);
+    jsc->visited_len = 0;
+    rc = json_fast_stringify_val(&fs, obj);
+    if (rc != 0) {
+        if (rc < 0 && fs.db.error)
+            JS_ThrowOutOfMemory(ctx);
+        dbuf_free(&fs.db);
+        jsc->visited_len = 0;
+        return rc;
+    }
+    if (unlikely(fs.db.size > JS_STRING_LEN_MAX)) {
+        dbuf_free(&fs.db);
+        JS_ThrowRangeError(ctx, "invalid string length");
+        return -1;
+    }
+    *pres = fs.db.size == 0
+                ? js_empty_string(ctx->rt)
+                : js_new_string8_len(ctx, (const char *)fs.db.buf, (int)fs.db.size);
+    dbuf_free(&fs.db);
+    return JS_IsException(*pres) ? -1 : 0;
+}
 
 static JSValue JS_ToQuotedStringFree(JSContext *ctx, JSValue val) {
     JSValue r = JS_ToQuotedString(ctx, val);
@@ -53142,10 +53954,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             val = val1;
             goto concat_value;
         }
-        v = js_array_includes(ctx, jsc->stack, 1, vc(&val));
-        if (JS_IsException(v))
-            goto exception;
-        if (JS_ToBoolFree(ctx, v)) {
+        if (json_stack_contains(jsc, p)) {
             JS_ThrowTypeError(ctx, "circular reference");
             goto exception;
         }
@@ -53163,8 +53972,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             sep = js_dup(jsc->empty);
             sep1 = js_dup(jsc->empty);
         }
-        v = js_array_push(ctx, jsc->stack, 1, vc(&val), 0);
-        if (check_exception_free(ctx, v))
+        if (json_stack_push(ctx, jsc, p))
             goto exception;
         ret = js_is_array(ctx, val);
         if (ret < 0)
@@ -53247,8 +54055,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             }
             string_buffer_putc8(jsc->b, '}');
         }
-        if (check_exception_free(ctx, js_array_pop(ctx, jsc->stack, 0, NULL, 0)))
-            goto exception;
+        json_stack_pop(jsc);
         JS_FreeValue(ctx, val);
         JS_FreeValue(ctx, tab);
         JS_FreeValue(ctx, sep);
@@ -53302,20 +54109,36 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     JSValue val, v, space, ret, wrapper;
     int res;
     int64_t i, j, n;
+    bool no_replacer, no_space;
 
     jsc->replacer_func = JS_UNDEFINED;
-    jsc->stack = JS_UNDEFINED;
+    jsc->visited = jsc->visited_inline;
+    jsc->visited_len = 0;
+    jsc->visited_cap = JSON_STACK_INLINE_CAP;
     jsc->property_list = JS_UNDEFINED;
     jsc->gap = JS_UNDEFINED;
+    jsc->empty = JS_UNDEFINED;
     jsc->b = &b_s;
-    jsc->empty = js_empty_string(ctx->rt);
     ret = JS_UNDEFINED;
     wrapper = JS_UNDEFINED;
 
+    no_replacer = !JS_IsFunction(ctx, replacer) &&
+                  !(JS_VALUE_GET_TAG(replacer) == JS_TAG_OBJECT &&
+                    (JS_VALUE_GET_OBJ(replacer)->class_id == JS_CLASS_ARRAY ||
+                     JS_VALUE_GET_OBJ(replacer)->class_id == JS_CLASS_PROXY));
+    no_space = JS_IsUndefined(space0) || JS_IsNull(space0) || JS_IsBool(space0) ||
+               (JS_VALUE_GET_TAG(space0) == JS_TAG_INT && JS_VALUE_GET_INT(space0) <= 0) ||
+               (JS_VALUE_GET_TAG(space0) == JS_TAG_STRING && JS_VALUE_GET_STRING(space0)->len == 0);
+    if (no_replacer && no_space) {
+        int fast_rc = json_fast_stringify(ctx, jsc, obj, &ret);
+        if (fast_rc <= 0) {
+            json_stack_free(ctx, jsc);
+            return fast_rc == 0 ? ret : JS_EXCEPTION;
+        }
+    }
+
+    jsc->empty = js_empty_string(ctx->rt);
     string_buffer_init(ctx, jsc->b, 0);
-    jsc->stack = JS_NewArray(ctx);
-    if (JS_IsException(jsc->stack))
-        goto exception;
     if (JS_IsFunction(ctx, replacer)) {
         jsc->replacer_func = replacer;
     } else {
@@ -53360,7 +54183,8 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                     goto exception;
                 }
                 if (!JS_ToBoolFree(ctx, present)) {
-                    JS_SetPropertyInt64(ctx, jsc->property_list, j++, v);
+                    if (JS_DefinePropertyValueInt64(ctx, jsc->property_list, j++, v, JS_PROP_C_W_E) < 0)
+                        goto exception;
                 } else {
                     JS_FreeValue(ctx, v);
                 }
@@ -53428,7 +54252,7 @@ done:
     JS_FreeValue(ctx, jsc->empty);
     JS_FreeValue(ctx, jsc->gap);
     JS_FreeValue(ctx, jsc->property_list);
-    JS_FreeValue(ctx, jsc->stack);
+    json_stack_free(ctx, jsc);
     return ret;
 }
 
