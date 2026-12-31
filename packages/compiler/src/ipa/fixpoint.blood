@@ -93,7 +93,8 @@ priv fn ipa_sum_compute_mod_cell_mutability(m: SsaModule) -> (Map<u32, ModCellMu
     let cell_ids: Vec<u32> = []
     let write_count: Map<u32, u32> = Map.new()
     let non_init_write: Map<u32, bool> = Map.new()
-    let loop_write: Map<u32, bool> = Map.new()
+    let non_entry_write: Map<u32, bool> = Map.new()
+    let read_before_write: Map<u32, bool> = Map.new()
 
     for f in m.functions {
         let is_init = match m.module_init_fn_id {
@@ -101,14 +102,20 @@ priv fn ipa_sum_compute_mod_cell_mutability(m: SsaModule) -> (Map<u32, ModCellMu
             .None => false,
         }
         let in_loop = if is_init { ipa_sum_loop_blocks(f) } else { [] }
+        let seen_write_in_entry: Set<u32> = Set.new()
         for bi in 0..f.blocks.len() {
             let bb = f.blocks[bi]
             let bb_loops = is_init && bi < in_loop.len() && in_loop[bi]
+            let is_entry_bb = is_init && bi == 0u64 && !bb_loops
             for inst in bb.insts {
                 match inst {
                     .ModuleGet { binding_id, .. } => {
                         if binding_id <= 0xFFFFFFFFu64 {
-                            ipa_sum_insert_u32(mut cell_ids, binding_id.to_u32())
+                            let cid = binding_id.to_u32()
+                            ipa_sum_insert_u32(mut cell_ids, cid)
+                            if is_init && !seen_write_in_entry.contains(cid) {
+                                read_before_write.insert(cid, true)
+                            }
                         }
                     },
                     .ModuleSet { binding_id, .. } => {
@@ -119,9 +126,10 @@ priv fn ipa_sum_compute_mod_cell_mutability(m: SsaModule) -> (Map<u32, ModCellMu
                             write_count.insert(cid, prev + 1u32)
                             if !is_init {
                                 non_init_write.insert(cid, true)
-                            }
-                            if bb_loops {
-                                loop_write.insert(cid, true)
+                            } else if !is_entry_bb {
+                                non_entry_write.insert(cid, true)
+                            } else {
+                                seen_write_in_entry.insert(cid)
                             }
                         }
                     },
@@ -135,8 +143,9 @@ priv fn ipa_sum_compute_mod_cell_mutability(m: SsaModule) -> (Map<u32, ModCellMu
     for cid in cell_ids {
         let wc = write_count.lookup(cid) ?? 0u32
         let bad_fn = non_init_write.lookup(cid) ?? false
-        let bad_loop = loop_write.lookup(cid) ?? false
-        let is_const = wc == 0u32 || (wc == 1u32 && !bad_fn && !bad_loop)
+        let bad_bb = non_entry_write.lookup(cid) ?? false
+        let rbw = read_before_write.lookup(cid) ?? false
+        let is_const = wc == 1u32 && !bad_fn && !bad_bb && !rbw
         if is_const {
             mut_map.insert(cid, .ConstInit)
         } else {
@@ -397,12 +406,23 @@ priv fn ipa_sum_analyze_func(
     // Track block parameter joins separately so values flow cleanly across edges & loops.
     let bp_types: Map<u64, SemaTypeInfo> = Map.new()
     let bp_closures: Map<u64, ClosureTargetSet> = Map.new()
+    // Seed entry block parameters directly from summary param types / closure sets.
+    if !f.blocks.is_empty() {
+        for pk in 0..f.blocks[0].params.len() {
+            let pval = f.blocks[0].params[pk].val
+            let pt = if pk < s.param_types.len() { s.param_types[pk] } else { dyn_ti }
+            let pc: ClosureTargetSet = if pk < pcl.len() { ipa_sum_closure_clone(pcl[pk]) } else { .Unknown }
+            bp_types.insert(pval, pt)
+            bp_closures.insert(pval, move pc)
+        }
+    }
 
     let eff: u32 = EFFECT_NONE
     let has_ret = false
     let ret_acc = ipa_sum_never_type_info()
     let ret_cl: ClosureTargetSet = .Empty
     let global_changed = false
+    let local_converged = false
 
     for local_iter in 0..16 {
         let _ = local_iter
@@ -696,7 +716,7 @@ priv fn ipa_sum_analyze_func(
                                 global_changed = true
                             }
                         } else {
-                            // Self-recursive arg propagation into local parameter slots.
+                            // Self-recursive arg propagation into local parameter slots and entry block params.
                             if internal_params.lookup(f.id) ?? false {
                                 let undef_ti = SemaTypeInfo { ty: .Undefined, prov: .Proven }
                                 for k in 0..s.param_types.len() {
@@ -705,6 +725,9 @@ priv fn ipa_sum_analyze_func(
                                     if !ipa_sum_type_info_eq(s.param_types[k], nt) {
                                         s.param_types[k] = nt
                                         local_types.insert(k, nt)
+                                        if !f.blocks.is_empty() && k < f.blocks[0].params.len() {
+                                            bp_types.insert(f.blocks[0].params[k].val, nt)
+                                        }
                                         local_changed = true
                                     }
                                     if k < pcl.len() {
@@ -712,7 +735,10 @@ priv fn ipa_sum_analyze_func(
                                         let nc = ipa_sum_closure_join(pcl[k], arg_c)
                                         if !ipa_sum_closure_eq(pcl[k], nc) {
                                             pcl[k] = ipa_sum_closure_clone(nc)
-                                            local_closures.insert(k, move nc)
+                                            local_closures.insert(k, ipa_sum_closure_clone(nc))
+                                            if !f.blocks.is_empty() && k < f.blocks[0].params.len() {
+                                                bp_closures.insert(f.blocks[0].params[k].val, move nc)
+                                            }
                                             local_changed = true
                                         }
                                     }
@@ -911,6 +937,32 @@ priv fn ipa_sum_analyze_func(
                         if ipa_sum_propagate_call_args(fn_id, args, val_types, val_closures, internal_params, mut summaries, mut param_closures) {
                             global_changed = true
                         }
+                    } else if internal_params.lookup(f.id) ?? false {
+                        let undef_ti = SemaTypeInfo { ty: .Undefined, prov: .Proven }
+                        for k in 0..s.param_types.len() {
+                            let arg_t = if k < args.len() { val_types.lookup(args[k]) ?? dyn_ti } else { undef_ti }
+                            let nt = ipa_join_type_info(s.param_types[k], arg_t)
+                            if !ipa_sum_type_info_eq(s.param_types[k], nt) {
+                                s.param_types[k] = nt
+                                local_types.insert(k, nt)
+                                if !f.blocks.is_empty() && k < f.blocks[0].params.len() {
+                                    bp_types.insert(f.blocks[0].params[k].val, nt)
+                                }
+                                local_changed = true
+                            }
+                            if k < pcl.len() {
+                                let arg_c: ClosureTargetSet = if k < args.len() { val_closures.lookup(args[k]) ?? .Unknown } else { .Empty }
+                                let nc = ipa_sum_closure_join(pcl[k], arg_c)
+                                if !ipa_sum_closure_eq(pcl[k], nc) {
+                                    pcl[k] = ipa_sum_closure_clone(nc)
+                                    local_closures.insert(k, ipa_sum_closure_clone(nc))
+                                    if !f.blocks.is_empty() && k < f.blocks[0].params.len() {
+                                        bp_closures.insert(f.blocks[0].params[k].val, move nc)
+                                    }
+                                    local_changed = true
+                                }
+                            }
+                        }
                     }
                     if ipa_sum_join_edge_args(f, bb_idx, normal_bb, normal_args, val_types, val_closures, mut bp_types, mut bp_closures) {
                         local_changed = true
@@ -931,7 +983,7 @@ priv fn ipa_sum_analyze_func(
                     ret_acc = ipa_join_type_info(ret_acc, rt)
                     let rc: ClosureTargetSet = match val {
                         .None => .Empty,
-                        .Some(v) => val_closures.lookup(v) ?? .Empty,
+                        .Some(v) => val_closures.lookup(v) ?? .Unknown,
                     }
                     ret_cl = ipa_sum_closure_join(ret_cl, rc)
                 },
@@ -940,11 +992,12 @@ priv fn ipa_sum_analyze_func(
         }
 
         if !local_changed {
+            local_converged = true
             break
         }
     }
 
-    let next_ret = if f.is_async || f.is_generator {
+    let next_ret = if !local_converged || f.is_async || f.is_generator {
         dyn_ti
     } else if has_ret {
         ret_acc
@@ -952,8 +1005,18 @@ priv fn ipa_sum_analyze_func(
         ipa_sum_never_type_info()
     }
     s.ret_type = next_ret
-    s.returned_closures = move ret_cl
-    s.effects = eff
+    if !local_converged {
+        for pk in 0..s.param_types.len() {
+            s.param_types[pk] = dyn_ti
+            if pk < pcl.len() { pcl[pk] = .Unknown }
+        }
+        s.returned_closures = .Unknown
+        s.effects = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
+        s.has_indirect_call = true
+    } else {
+        s.returned_closures = move ret_cl
+        s.effects = eff
+    }
     ipa_sum_sync_flags(mut s)
 
     let sum_changed =
@@ -1057,7 +1120,7 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
         }
         let escapes = addr_taken.lookup(f.id) ?? false
         let called_directly = has_direct_caller.lookup(f.id) ?? false
-        let can_refine_params = !f.is_exported && !is_entry && !is_init && !escapes && called_directly
+        let can_refine_params = !f.is_exported && !f.is_async && !f.is_generator && !is_entry && !is_init && !escapes && called_directly
         internal_params.insert(f.id, can_refine_params)
 
         let init_param = if can_refine_params { never_ti } else { dyn_ti }
@@ -1134,6 +1197,7 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
 
     // Sound finalization: if fixpoint hit the iteration cap, widen unresolved summaries.
     if !converged {
+        call_site_targets = Map.new()
         for i in 0..n {
             let fid = m.functions[i].id
             if summaries.lookup(fid) is .Some(s) {
@@ -1143,6 +1207,7 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
                 s.ret_type = dyn_ti
                 s.returned_closures = .Unknown
                 s.effects = s.effects | IPA_SUM_UNKNOWN_CALL_EFFECTS
+                s.has_indirect_call = true
                 ipa_sum_sync_flags(mut s)
                 summaries.insert(fid, move s)
             }
