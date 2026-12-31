@@ -1665,6 +1665,7 @@ uint64_t jam_worker_arena_stage_bytes(JamWorkerRt *rt, const uint8_t *data, size
 void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id) {
     if (!rt) return;
     if (rt->qjs_ctx) {
+        jam_qjs_detach_awaits(rt->qjs_ctx);
         jam_qjs_cancel_stream(rt->qjs_ctx, stream_id);
         jam_qjs_set_active_req(rt->qjs_ctx, NULL);
         jam_qjs_clear_oom_hit(rt->qjs_ctx);

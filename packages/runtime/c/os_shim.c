@@ -1514,8 +1514,8 @@ int32_t jam_os_compile_ll_rlimit_opt(
     }
     if (pid == 0) {
         struct rlimit lim;
-        lim.rlim_cur = 30;
-        lim.rlim_max = 30;
+        lim.rlim_cur = 90;
+        lim.rlim_max = 90;
         (void)setrlimit(RLIMIT_CPU, &lim);
         lim.rlim_cur = 32u * 1024u * 1024u;
         lim.rlim_max = 32u * 1024u * 1024u;

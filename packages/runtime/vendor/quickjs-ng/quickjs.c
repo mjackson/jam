@@ -66637,7 +66637,7 @@ void JS_AotAwaitDetachAll(JSContext *ctx) {
 static void js_aot_await_finalize(void *opaque) {
     JSAotAwaitReaction *r = (JSAotAwaitReaction *)opaque;
     if (!r) return;
-    if (r->link.next && r->link.prev) { list_del(&r->link); init_list_head(&r->link); }
+    if (r->link.next != &r->link) { list_del(&r->link); init_list_head(&r->link); }
     js_free_rt(r->rt, r);
 }
 
@@ -66649,7 +66649,7 @@ static JSValue js_aot_await_c_closure(
     (void)magic;
     if (!r || r->fired || !r->tramp || !r->resume_fn) return JS_UNDEFINED;
     r->fired = 1u;
-    if (r->link.next && r->link.prev) { list_del(&r->link); init_list_head(&r->link); }
+    if (r->link.next != &r->link) { list_del(&r->link); init_list_head(&r->link); }
     int is_rej = (argc > 0 && JS_ToBool(ctx, argv[0]) > 0) ? 1 : 0;
     JSValueConst v = (argc > 1) ? argv[1] : JS_UNDEFINED;
     JSAotAwaitTrampFn tramp = r->tramp;
@@ -66659,6 +66659,7 @@ static JSValue js_aot_await_c_closure(
     r->resume_fn = NULL;
     r->frame = NULL;
     tramp(ctx, frame, rfn, is_rej, v);
+    if (JS_HasException(ctx)) return JS_EXCEPTION;
     return JS_UNDEFINED;
 }
 
@@ -66705,7 +66706,16 @@ JSValue JS_AotAwaitAttach(
         call_promise_rejection_tracker(ctx, p, true);
         int is_rej = (s->promise_state == JS_PROMISE_REJECTED) ? 1 : 0;
         JSValueConst args[5] = { react_fn, JS_UNDEFINED, JS_NULL, js_bool(is_rej), s->promise_result };
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        if (JS_EnqueueJob(ctx, promise_reaction_job, 5, args) < 0) {
+            if (r->link.next != &r->link) { list_del(&r->link); init_list_head(&r->link); }
+            r->fired = 1u;
+            r->tramp = NULL;
+            r->resume_fn = NULL;
+            r->frame = NULL;
+            JS_FreeValue(ctx, react_fn);
+            JS_FreeValue(ctx, p);
+            return JS_EXCEPTION;
+        }
     }
     s->is_handled = true;
     JS_FreeValue(ctx, react_fn);
@@ -66815,6 +66825,8 @@ int JS_AotFastArrayPush(JSContext *ctx, JSValueConst arr, JSValueConst val) {
     JSObject *p = JS_VALUE_GET_OBJ(arr);
     if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible &&
                p->shape && p->prop &&
+               p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
+               ctx->std_array_prototype &&
                JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
                p->u.array.count == (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) &&
                p->u.array.count < (uint32_t)INT32_MAX)) {
@@ -67200,6 +67212,8 @@ JSValue JS_AotRtOp(
             JSObject *p = JS_VALUE_GET_OBJ(a0);
             if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible &&
                        p->shape && p->prop &&
+                       p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
+                       ctx->std_array_prototype &&
                        JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
                        p->u.array.count == (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) &&
                        p->u.array.count < (uint32_t)INT32_MAX)) {

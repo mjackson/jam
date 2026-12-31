@@ -2174,7 +2174,13 @@ int32_t jam_qjs_set_global_bytes(JamQjsContext *ctx, const uint8_t *name, size_t
 typedef uint64_t (*JamAotEntryFn)(JamRequestCtx *req, uint64_t this_h, uint32_t argc, const uint64_t *argv_h, uint32_t capc, const uint64_t *caps_h);
 static JAM_NO_SANITIZE_FUNCTION uint64_t call_aot_entry(JamAotEntryFn fn, JamRequestCtx *r, uint64_t th, uint32_t ac, const uint64_t *av, uint32_t cc, const uint64_t *cv) { return fn(r, th, ac, av, cc, cv); }
 static JAM_NO_SANITIZE_FUNCTION void call_aot_resume(JamAsyncResumeFn fn, void *fr, uint32_t tag, uint64_t lo) { fn(fr, tag, lo, 0u); }
-static void aot_await_trampoline(JSContext *c, void *frame, void *rfn, int is_rej, JSValueConst val) { JamQjsContext *q = (JamQjsContext *)JS_GetContextOpaque(c); if (!q || !q->active_req || q->active_req->is_timeout || req_is_timed_out(q->active_req) || !rfn) return; JamAsyncResumeFn fn = NULL; memcpy(&fn, &rfn, sizeof(fn)); call_aot_resume(fn, frame, is_rej ? (JAM_ASYNC_TAG_JAMVAL | JAM_ASYNC_TAG_REJECTED) : JAM_ASYNC_TAG_JAMVAL, track_jsval(q, JS_DupValue(c, val))); }
+void jam_qjs_detach_awaits(JamQjsContext *ctx) { if (ctx && ctx->ctx) JS_AotAwaitDetachAll(ctx->ctx); }
+static void aot_await_trampoline(JSContext *c, void *frame, void *rfn, int is_rej, JSValueConst val) {
+    JamQjsContext *q = (JamQjsContext *)JS_GetContextOpaque(c);
+    if (!q || !q->active_req || q->active_req->is_timeout || q->active_req->has_exception || req_is_timed_out(q->active_req) || !rfn || !frame) return;
+    JamAsyncResumeFn fn = NULL; memcpy(&fn, &rfn, sizeof(fn));
+    call_aot_resume(fn, frame, is_rej ? (JAM_ASYNC_TAG_JAMVAL | JAM_ASYNC_TAG_REJECTED) : JAM_ASYNC_TAG_JAMVAL, track_jsval(q, JS_DupValue(c, val)));
+}
 static void aot_materialize_exc(JamRequestCtx *req) {
     if (!req || !req->has_exception || req->exc_msg_ptr || !req->arena || !req->qjs_ctx || !req->qjs_ctx->ctx) return;
     JSContext *c = req->qjs_ctx->ctx; JSValue e = req->qjs_ctx->pending_aot_exc;
