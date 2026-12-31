@@ -1087,9 +1087,9 @@ _Static_assert(offsetof(JamRequestCtx, req_headers_ptr) == 480u, "JamRequestCtx.
 _Static_assert(offsetof(JamRequestCtx, req_headers_len) == 488u, "JamRequestCtx.req_headers_len offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_ptr) == 496u, "JamRequestCtx.res_headers_ptr offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_len) == 504u, "JamRequestCtx.res_headers_len offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 536u, "JamRequestCtx size drift");
-_Static_assert(offsetof(JamRequestCtx, ic_table) == 512u && offsetof(JamRequestCtx, shape_table) == 520u && offsetof(JamRequestCtx, ic_site_count) == 528u && offsetof(JamRequestCtx, shape_count) == 532u, "JamRequestCtx v5 offset drift");
-_Static_assert(sizeof(JamIcSlot) == 16u && sizeof(JamAotShapeDesc) == 40u, "Jam AOT v5 aux size drift");
+_Static_assert(sizeof(JamRequestCtx) == 560u && offsetof(JamRequestCtx, aot_trampoline_ptr) == 536u && offsetof(JamRequestCtx, proto_epoch_ptr) == 544u && offsetof(JamRequestCtx, stack_limit) == 552u, "JamRequestCtx v6 drift");
+_Static_assert(offsetof(JamRequestCtx, ic_table) == 512u && offsetof(JamRequestCtx, shape_table) == 520u && offsetof(JamRequestCtx, ic_site_count) == 528u && offsetof(JamRequestCtx, shape_count) == 532u, "JamRequestCtx v6 offset drift");
+_Static_assert(sizeof(JamIcSlot) == 72u && offsetof(JamIcSlot, shape) == 0u && offsetof(JamIcSlot, prop_idx) == 8u && offsetof(JamIcSlot, kind) == 12u && offsetof(JamIcSlot, proto_epoch) == 14u && offsetof(JamIcSlot, atom) == 64u && offsetof(JamIcSlot, next_evict) == 68u && sizeof(JamAotShapeDesc) == 40u, "Jam AOT v6 aux size drift");
 _Static_assert(offsetof(JamAotFetchReq, url_len) == 32u, "JamAotFetchReq.url_len offset drift");
 _Static_assert(sizeof(JamAotFetchReq) == 64u, "JamAotFetchReq size drift");
 _Static_assert(offsetof(JamSchedEvent, kind) == 0u, "JamSchedEvent.kind offset drift");

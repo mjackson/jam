@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define JAM_AOT_ABI_VERSION 5u
+#define JAM_AOT_ABI_VERSION 6u
 #define JAM_DEOPT_SENTINEL UINT64_MAX
 #define JAM_SHADOW_STACK_MAX 64u
 #define JAM_WORKER_FLAG_PURE_AOT     (1u << 0)
@@ -74,7 +74,10 @@ typedef struct JamSchedEvent {
 #define JAM_NO_SANITIZE_FUNCTION
 #endif
 
-typedef struct JamIcSlot { void *shape; uint32_t prop_idx; uint16_t kind; uint16_t proto_epoch; } JamIcSlot;
+typedef struct JamIcSlot {
+    void *shape; uint32_t prop_idx; uint16_t kind; uint16_t proto_epoch;
+    void *shape1; uint32_t prop_idx1; uint16_t kind1; uint16_t proto_epoch1; void *shape2; uint32_t prop_idx2; uint16_t kind2; uint16_t proto_epoch2; void *shape3; uint32_t prop_idx3; uint16_t kind3; uint16_t proto_epoch3; uint32_t atom; uint32_t next_evict;
+} JamIcSlot;
 typedef struct JamAotShapeDesc { uint32_t shape_id, field_count, byte_size, flags; const char *const *field_names; const uint8_t *field_kinds; const uint32_t *field_offsets; } JamAotShapeDesc;
 typedef int32_t (*JamModuleInitFn)(JamRequestCtx *ctx);
 typedef void (*JamAsyncResumeFn)(void *frame, uint32_t tag, uint64_t lo, uint64_t hi);
@@ -353,6 +356,7 @@ struct JamRequestCtx {
     const uint8_t *res_headers_ptr; uint64_t res_headers_len; /* fields 37..38 (496, 504) */
     JamIcSlot *ic_table; const JamAotShapeDesc *shape_table; /* fields 39..40 (512, 520) */
     uint32_t ic_site_count; uint32_t shape_count; /* fields 41..42 (528, 532) */
+    const void *aot_trampoline_ptr; const uint16_t *proto_epoch_ptr; uintptr_t stack_limit; /* fields 43..45 (536, 544, 552) */
 };
 typedef struct JamWorkerDescriptor {
     uint32_t abi_version, flags; const char *entry_name; const JamFrameEntry *frames; uint32_t frame_count;

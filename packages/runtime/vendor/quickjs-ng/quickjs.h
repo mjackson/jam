@@ -1627,12 +1627,33 @@ JS_EXTERN const char* JS_GetVersion(void);
 /* Integration point for quickjs-libc.c, not for public use. */
 JS_EXTERN uintptr_t js_std_cmd(int cmd, ...);
 
-/* Jam AOT v5 engine contract (AOTObject / CompiledShape / non-patching ICs). */
+/* Jam AOT v6 engine contract (AOTObject / CompiledShape / 4-way PIC / fast-array / await). */
+typedef struct JSAotIcEntry {
+    void *shape;
+    uint32_t prop_idx;
+    uint16_t kind;
+    uint16_t proto_epoch;
+} JSAotIcEntry;
+
 typedef struct JSAotIcSlot {
     void *shape;
     uint32_t prop_idx;
     uint16_t kind;
     uint16_t proto_epoch;
+    void *shape1;
+    uint32_t prop_idx1;
+    uint16_t kind1;
+    uint16_t proto_epoch1;
+    void *shape2;
+    uint32_t prop_idx2;
+    uint16_t kind2;
+    uint16_t proto_epoch2;
+    void *shape3;
+    uint32_t prop_idx3;
+    uint16_t kind3;
+    uint16_t proto_epoch3;
+    uint32_t atom;
+    uint32_t next_evict;
 } JSAotIcSlot;
 
 typedef struct JSAotShapeDesc {
@@ -1645,7 +1666,16 @@ typedef struct JSAotShapeDesc {
     const uint32_t *field_offsets;
 } JSAotShapeDesc;
 
+typedef void (*JSAotAwaitTrampFn)(JSContext *ctx, void *frame, void *resume_fn, int is_reject, JSValueConst val);
+
 JS_EXTERN uint16_t JS_AotProtoEpoch(JSContext *ctx);
+JS_EXTERN const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx);
+JS_EXTERN uintptr_t JS_AotStackLimit(JSContext *ctx);
+JS_EXTERN int JS_AotFastArrayPush(JSContext *ctx, JSValueConst arr, JSValueConst val);
+JS_EXTERN JSValue JS_AotAwaitAttach(
+    JSContext *ctx, JSValueConst val, JSAotAwaitTrampFn tramp, void *resume_fn, void *frame
+);
+JS_EXTERN void JS_AotAwaitDetachAll(JSContext *ctx);
 JS_EXTERN void JS_AotIcTableClear(JSContext *ctx, JSAotIcSlot *table, uint32_t count);
 JS_EXTERN JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len);
 JS_EXTERN int JS_AotIcSetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len, JSValueConst val);
