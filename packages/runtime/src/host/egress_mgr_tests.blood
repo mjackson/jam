@@ -333,7 +333,8 @@ test "egress_mgr parses URLs, resolves redirects, converts IPs, and builds polic
     // Reject forbidden URL forms.
     assert egress_parse_url("file:///etc/passwd").is_none()
     assert egress_parse_url("http://user:pass@example.com/").is_none()
-    assert egress_parse_url("http://example.com/a#frag").is_none()
+    let .Some(u_frag) = egress_parse_url("http://example.com/a#frag") else { assert false; return }
+    assert u_frag.canonical_url == "http://example.com/a"
     assert egress_parse_url("http://example.com/\n").is_none()
     assert egress_parse_url("http://127.1/").is_none()
     assert egress_parse_url("http://example.com:0/").is_none()
@@ -349,7 +350,8 @@ test "egress_mgr parses URLs, resolves redirects, converts IPs, and builds polic
     let .Some(r4) = egress_resolve_redirect_url(u1, "//other.test:8443/next") else { assert false; return }
     assert r4.canonical_url == "https://other.test:8443/next"
     assert egress_resolve_redirect_url(u1, "javascript:alert(1)").is_none()
-    assert egress_resolve_redirect_url(u1, "https://a.test/#frag").is_none()
+    let .Some(r_frag) = egress_resolve_redirect_url(u1, "https://a.test/#frag") else { assert false; return }
+    assert r_frag.canonical_url == "https://a.test/"
 
     // Raw IP conversion matches network byte order.
     let .Some(ip4) = egress_parse_ip("127.0.0.1") else { assert false; return }
@@ -555,8 +557,9 @@ test "egress_mgr completes verified HTTPS loopback with ca_certs file, header in
         let (lfd, port) = et_listen_ephemeral()
         let .Some(sctx) = TlsShim.test_server_ctx_new(ET_SRV_PEM, ET_SRV_KEY) else { assert false; return }
 
-        // Write CA cert to a temp file and load via `egress_mgr_register_tenant_ca_files`.
-        let ca_path = "/tmp/jam_egress_mgr_test_ca.pem"
+        // Write CA cert to a unique temp file and load via `egress_mgr_register_tenant_ca_files`.
+        let nonce = JamRuntimeApi.now_ns()
+        let ca_path = "/tmp/jam_egress_mgr_test_ca_${nonce}.pem"
         let ca_pb: [u8] = ca_path
         let ca_data: [u8] = ET_CA_PEM
         assert JamRuntimeApi.write_file(ca_pb, ca_data) == 0
@@ -566,8 +569,9 @@ test "egress_mgr completes verified HTTPS loopback with ca_certs file, header in
         pol.allow.push("localhost:${port}")
         pol.header_rules.push(HeaderInjectionRule { host_pattern: "127.0.0.1:${port}", name: "X-Api-Key", value: "top-secret" })
         let ca_paths: [str; 1] = [ca_path.clone()]
-        assert egress_mgr_register_tenant_ca_files(mut mgr, "tls_ok", pol, ca_paths, 0) == 0
+        let reg_rc = egress_mgr_register_tenant_ca_files(mut mgr, "tls_ok", pol, ca_paths, 0)
         JamRuntimeApi.unlink(ca_pb)
+        assert reg_rc == 0
 
         // Untrusted tenant (empty CA store, no default paths).
         let pol_untrusted = et_policy_loopback(port, true)
@@ -942,6 +946,154 @@ test "egress_mgr enforces default-deny, private IP block, max_response_bytes, co
         egress_mgr_free(mut mgr)
         assert egress_mgr_active_count(mgr) == 0u32
 
+        JamRuntimeApi.fd_close(lfd)
+        JamRuntimeApi.fd_close(ev_fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Regression tests for audit findings
+// ---------------------------------------------------------------------------
+
+test "egress_mgr protects injected headers from worker Connection header, bumps gen on redirect, rejects duplicate subfetch_id, and handles pending TX EOF" {
+    provide { JamRuntimeApi, TlsShim } {
+        let ev_fd = JamRuntimeApi.ev_create()
+        assert ev_fd >= 0
+        let (lfd, port) = et_listen_ephemeral()
+        let .Some(sctx) = TlsShim.test_server_ctx_new(ET_SRV_PEM, ET_SRV_KEY) else { assert false; return }
+
+        let mgr = egress_mgr_new()
+        let pol = et_policy_loopback(port, true)
+        pol.max_concurrent = 4u32
+        pol.header_rules.push(HeaderInjectionRule { host_pattern: "127.0.0.1:${port}", name: "X-Api-Key", value: "host-secret" })
+        assert egress_mgr_register_tenant_ca_pem(mut mgr, "audit", pol, ET_CA_PEM, 0) == 0
+
+        // 1. Worker `Connection: X-Api-Key` cannot strip host-injected `X-Api-Key`.
+        let tricky_hdrs: Vec<IpcFetchHeader> = [
+            IpcFetchHeader { name: et_bytes("Connection"), value: et_bytes("X-Api-Key, X-Drop-Me") },
+            IpcFetchHeader { name: et_bytes("X-Drop-Me"), value: et_bytes("gone") },
+            IpcFetchHeader { name: et_bytes("X-Api-Key"), value: et_bytes("spoofed") },
+        ]
+        let col_inj = et_collected_new()
+        et_record_events(mut col_inj, egress_mgr_start(mut mgr, ev_fd, "audit", 0u32, 1u32, et_make_start(1u32, "GET", "https://127.0.0.1:${port}/inj", false, FETCH_REDIRECT_FOLLOW, move tricky_hdrs), JamRuntimeApi.now_ns()))
+        let afd: [i32; 1] = [-1]; let hs: [bool; 1] = [false]; let rd: [bool; 1] = [false]; let ro: [u64; 1] = [0u64]; let rb: Vec<u8> = Vec.new(); let t: Option<std.ffi.MutPtr<u8>> = .None
+        let reply_ok: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        let steps: i32 = 0
+        while (!col_inj.got_eof && !col_inj.got_abort) && steps < 600 {
+            steps += 1
+            et_srv_step(lfd, mut afd, .Some(sctx), mut t, mut hs, mut rb, mut rd, reply_ok, mut ro, false)
+            et_step_ev(mut mgr, ev_fd, mut col_inj, 5)
+        }
+        et_srv_close(mut afd, mut t)
+        assert !col_inj.got_abort && col_inj.status == 200u16
+        let inj_req = et_str(rb)
+        assert et_contains(inj_req, "X-Api-Key: host-secret\r\n")
+        assert !et_contains(inj_req, "spoofed")
+        assert !et_contains(inj_req, "X-Drop-Me")
+
+        // 2. Redirect bumps `sm.gen`: stale hop-1 token is rejected after redirect.
+        let col_gen = et_collected_new()
+        et_record_events(mut col_gen, egress_mgr_start(mut mgr, ev_fd, "audit", 0u32, 2u32, et_make_start(2u32, "GET", "https://127.0.0.1:${port}/g1", false, FETCH_REDIRECT_FOLLOW, move Vec.new()), JamRuntimeApi.now_ns()))
+        let hop1_slot: u64 = 0
+        let hop1_gen: u32 = 0u32
+        for i in 0..mgr.conns.len() {
+            if egress_sm_is_active(mgr.conns[i].sm) && mgr.conns[i].subfetch_id == 2u32 {
+                hop1_slot = i
+                hop1_gen = mgr.conns[i].sm.gen
+            }
+        }
+        assert hop1_gen != 0u32
+        let hop1_tok = egress_token_pack(hop1_gen, hop1_slot.to_u32())
+
+        let resp_302: [u8] = "HTTP/1.1 302 Found\r\nLocation: /g2\r\nContent-Length: 0\r\n\r\n"
+        afd[0] = -1; rd[0] = false; ro[0] = 0u64; rb.clear()
+        let saw_hop2 = false
+        steps = 0
+        while (!col_gen.got_eof && !col_gen.got_abort) && steps < 800 {
+            steps += 1
+            if !saw_hop2 {
+                et_srv_step(lfd, mut afd, .Some(sctx), mut t, mut hs, mut rb, mut rd, resp_302, mut ro, false)
+                if ro[0] >= resp_302.len() {
+                    saw_hop2 = true
+                    rd[0] = false; ro[0] = 0u64; rb.clear()
+                }
+            } else {
+                et_srv_step(lfd, mut afd, .Some(sctx), mut t, mut hs, mut rb, mut rd, reply_ok, mut ro, false)
+            }
+            et_step_ev(mut mgr, ev_fd, mut col_gen, 5)
+            if mgr.conns[hop1_slot].redirected && egress_sm_is_active(mgr.conns[hop1_slot].sm) {
+                assert mgr.conns[hop1_slot].sm.gen != hop1_gen
+                // Stale hop-1 token must produce 0 events and leave hop-2 alive.
+                let stale = egress_mgr_on_ev(mut mgr, ev_fd, hop1_tok, EGRESS_EV_ERR | EGRESS_EV_HUP)
+                assert stale.len() == 0
+                assert egress_sm_is_active(mgr.conns[hop1_slot].sm)
+            }
+        }
+        et_srv_close(mut afd, mut t)
+        assert !col_gen.got_abort && col_gen.status == 200u16
+        assert mgr.conns[hop1_slot].sm.gen != hop1_gen
+
+        // 3. Duplicate active (worker_slot, stream_id, subfetch_id) rejected with EGRESS_ERR_PROTOCOL.
+        // Also verifies saturating deadline_ns when now_ns is near u64::MAX.
+        let near_max = 18446744073709551610u64
+        let _ = egress_mgr_start(mut mgr, ev_fd, "audit", 5u32, 50u32, et_make_start(7u32, "POST", "http://127.0.0.1:${port}/dup", true, FETCH_REDIRECT_FOLLOW, move Vec.new()), near_max)
+        let col_dup = et_collected_new()
+        et_record_events(mut col_dup, egress_mgr_start(mut mgr, ev_fd, "audit", 5u32, 50u32, et_make_start(7u32, "GET", "http://127.0.0.1:${port}/dup", false, FETCH_REDIRECT_FOLLOW, move Vec.new()), near_max))
+        assert col_dup.got_abort && col_dup.abort_code == EGRESS_ERR_PROTOCOL
+        assert egress_mgr_active_count(mgr) == 1u32
+        let _ = egress_mgr_abort(mut mgr, ev_fd, 5u32, 50u32, 7u32, EGRESS_REASON_ABORTED)
+        assert egress_mgr_active_count(mgr) == 0u32
+
+        // 4. Zero-length non-EOF push_req_body in SendingBody does not abort, and pending TX EOF
+        // keeps phase in SendingBody until tx_off >= tx_buf.len().
+        let col_tx = et_collected_new()
+        let p_ev = egress_mgr_start(mut mgr, ev_fd, "audit", 6u32, 60u32, et_make_start(1u32, "POST", "https://127.0.0.1:${port}/tx", true, FETCH_REDIRECT_FOLLOW, move Vec.new()), JamRuntimeApi.now_ns())
+        et_record_events(mut col_tx, p_ev)
+        let tx_slot: u64 = 0
+        for i in 0..mgr.conns.len() {
+            if egress_sm_is_active(mgr.conns[i].sm) && mgr.conns[i].stream_id == 60u32 {
+                tx_slot = i
+            }
+        }
+        // Let head send complete so conn enters SendingBody.
+        afd[0] = -1; rd[0] = false; ro[0] = 0u64; rb.clear()
+        steps = 0
+        while mgr.conns[tx_slot].sm.phase != .SendingBody && !col_tx.got_abort && steps < 400 {
+            steps += 1
+            et_srv_step(lfd, mut afd, .Some(sctx), mut t, mut hs, mut rb, mut rd, reply_ok, mut ro, true)
+            et_step_ev(mut mgr, ev_fd, mut col_tx, 5)
+        }
+        assert mgr.conns[tx_slot].sm.phase == .SendingBody
+        // Empty non-EOF chunk must be a harmless no-op.
+        let z_ev = egress_mgr_push_req_body(mut mgr, ev_fd, 6u32, 60u32, IpcFetchReqBody { subfetch_id: 1u32, flags: 0u16, data: Vec.new() })
+        assert z_ev.len() == 0
+        assert mgr.conns[tx_slot].sm.phase == .SendingBody
+        // Send a large body chunk + EOF (so partial TX/compaction is exercised) and ensure full delivery.
+        let big_body: Vec<u8> = Vec.with_capacity(60000)
+        for i in 0..60000 { big_body.push((97u64 + (i % 26u64)).to_u8()) }
+        et_record_events(mut col_tx, egress_mgr_push_req_body(mut mgr, ev_fd, 6u32, 60u32, IpcFetchReqBody { subfetch_id: 1u32, flags: FETCH_BODY_FLAG_END_STREAM, data: move big_body }))
+        // If any wire bytes remain unsent, phase MUST still be SendingBody with req_eof_pending_tx == true.
+        if mgr.conns[tx_slot].tx_off < mgr.conns[tx_slot].tx_buf.len() {
+            assert mgr.conns[tx_slot].sm.phase == .SendingBody
+            assert mgr.conns[tx_slot].req_eof_pending_tx
+        }
+        steps = 0
+        while (!col_tx.got_eof && !col_tx.got_abort) && steps < 800 {
+            steps += 1
+            et_srv_step(lfd, mut afd, .Some(sctx), mut t, mut hs, mut rb, mut rd, reply_ok, mut ro, true)
+            et_step_ev(mut mgr, ev_fd, mut col_tx, 5)
+        }
+        et_srv_close(mut afd, mut t)
+        assert !col_tx.got_abort && col_tx.status == 200u16
+        assert et_contains(et_str(rb), "0\r\n\r\n")
+
+        // 5. Invalid ev_fd fails registration cleanly instead of leaking ev_registered == true.
+        let col_bad_ev = et_collected_new()
+        et_record_events(mut col_bad_ev, egress_mgr_start(mut mgr, 999999, "audit", 7u32, 70u32, et_make_start(1u32, "GET", "http://127.0.0.1:${port}/badev", false, FETCH_REDIRECT_FOLLOW, move Vec.new()), JamRuntimeApi.now_ns()))
+        assert egress_mgr_active_count(mgr) == 0u32 || col_bad_ev.got_abort
+
+        egress_mgr_free(mut mgr)
+        TlsShim.ctx_free(sctx)
         JamRuntimeApi.fd_close(lfd)
         JamRuntimeApi.fd_close(ev_fd)
     }
