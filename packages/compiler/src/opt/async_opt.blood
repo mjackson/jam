@@ -35,6 +35,13 @@ pub struct OptAsyncStats {
     pub skipped_thenable_candidates: u64 = 0
 }
 
+@derive(Copy)
+pub struct OptAsyncOpts {
+    /// Default false (ECMAScript §27.7.5.3 spec-exact): never elides an observable
+    /// microtask tick on `await <prim>` unless callers explicitly opt in.
+    pub allow_sync_settled_await: bool = false
+}
+
 priv const AOPT_MAX_AWAIT_SPLITS: u64 = 256
 
 priv fn aopt_is_suspend(inst: SsaInst) -> bool {
@@ -355,6 +362,14 @@ priv fn aopt_slots_live_across_suspend(f: SsaFunc) -> Set<u64> {
         }
     }
 
+    // Fail closed on non-convergence: conservatively report all local slots as live.
+    if changed {
+        for sl in 0..nloc {
+            live.insert(sl)
+        }
+        return live
+    }
+
     for i in 0..n {
         let seen_store = stored_in[i].clone()
         let crossed = post_susp_in[i].clone()
@@ -371,6 +386,126 @@ priv fn aopt_slots_live_across_suspend(f: SsaFunc) -> Set<u64> {
         }
     }
     live
+}
+
+/// Returns the set of local slots that are NOT definitely assigned along every
+/// path from entry block 0 to at least one reachable suspension point.
+/// `emit_coro.blood` reloads frame locals with `ssa_emit_unbox_expr` on every resume,
+/// so unboxing a slot that could still hold `JS_UNDEFINED` would read uninitialized stack memory.
+priv fn aopt_slots_uninit_at_suspend(f: SsaFunc) -> Set<u64> {
+    let n = f.blocks.len()
+    let nloc = f.locals.len()
+    let uninit: Set<u64> = Set.new()
+    if n == 0 || nloc == 0 { return uninit }
+
+    let (_, succs) = aopt_build_bb_maps(f)
+    let reach: Vec<bool> = []
+    for _ in 0..n { reach.push(false) }
+    let work: Vec<u64> = [0]
+    reach[0] = true
+    while !work.is_empty() {
+        let u = work.pop() ?? 0
+        for v in succs[u] {
+            if v < n && !reach[v] {
+                reach[v] = true
+                work.push(v)
+            }
+        }
+    }
+
+    let preds: Vec<Vec<u64>> = []
+    let stores_any: Vec<Set<u64>> = []
+    for _ in 0..n {
+        preds.push([])
+        stores_any.push(Set.new())
+    }
+    for i in 0..n {
+        if !reach[i] { continue }
+        for s in succs[i] {
+            if s < n && reach[s] {
+                aopt_add_unique_u64(mut preds[s], i)
+            }
+        }
+        for inst in f.blocks[i].insts {
+            if inst is .StoreLocal { slot, .. } && slot < nloc {
+                stores_any[i].insert(slot)
+            }
+        }
+    }
+
+    let must_in: Vec<Set<u64>> = []
+    for i in 0..n {
+        let s: Set<u64> = Set.new()
+        if i == 0 {
+            for sl in 0..nloc {
+                if f.locals[sl].is_param {
+                    s.insert(sl)
+                }
+            }
+        } else if reach[i] {
+            for sl in 0..nloc {
+                s.insert(sl)
+            }
+        }
+        must_in.push(move s)
+    }
+
+    let changed = true
+    let iter: u64 = 0
+    while changed && iter < 64 {
+        changed = false
+        iter += 1
+        for i in 1..n {
+            if !reach[i] || preds[i].is_empty() { continue }
+            let next: Set<u64> = Set.new()
+            let first = true
+            for p in preds[i] {
+                if first {
+                    for sl in 0..nloc {
+                        if must_in[p].contains(sl) || stores_any[p].contains(sl) {
+                            next.insert(sl)
+                        }
+                    }
+                    first = false
+                } else {
+                    for sl in 0..nloc {
+                        if next.contains(sl) && !(must_in[p].contains(sl) || stores_any[p].contains(sl)) {
+                            next.remove(sl)
+                        }
+                    }
+                }
+            }
+            for sl in 0..nloc {
+                if next.contains(sl) != must_in[i].contains(sl) {
+                    must_in[i] = move next
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+
+    if changed {
+        for sl in 0..nloc { uninit.insert(sl) }
+        return uninit
+    }
+
+    for i in 0..n {
+        if !reach[i] { continue }
+        let cur = must_in[i].clone()
+        for inst in f.blocks[i].insts {
+            if aopt_is_suspend(inst) {
+                for sl in 0..nloc {
+                    if !cur.contains(sl) {
+                        uninit.insert(sl)
+                    }
+                }
+            } else if inst is .StoreLocal { slot, .. } && slot < nloc {
+                cur.insert(slot)
+            }
+        }
+    }
+    uninit
 }
 
 priv fn aopt_has_any_suspend(f: SsaFunc) -> bool {
@@ -497,9 +632,10 @@ priv fn aopt_unbox_frame_locals(
     let narrow_src: Map<u64, u64> = Map.new()
     aopt_collect_val_info(f, mut val_tv, mut box_src, mut narrow_src)
 
-    // Collect per-slot store sources, load defs, RC users, and CondBr cond users.
+    // Collect per-slot store sources, load defs, RC users, UnboxJsVal users, and CondBr cond users.
     let rc_used: Set<u64> = Set.new()
     let cond_used: Set<u64> = Set.new()
+    let unbox_uses: Map<u64, Vec<SsaTypedVal>> = Map.new()
     let slot_stores: Vec<Vec<u64>> = []
     let slot_loads: Vec<Vec<(u64, SsaTypedVal)>> = []
     let load_to_slot: Map<u64, u64> = Map.new()
@@ -522,6 +658,18 @@ priv fn aopt_unbox_frame_locals(
                         load_to_slot.insert(dst, slot)
                     }
                 },
+                .UnboxJsVal { src, tv, .. } => {
+                    match unbox_uses.lookup(src) {
+                        .Some(prev) => {
+                            let next = prev.clone()
+                            next.push(tv)
+                            unbox_uses.insert(src, move next)
+                        },
+                        .None => {
+                            unbox_uses.insert(src, [tv])
+                        },
+                    }
+                },
                 .RcDup { src, .. } | .RcFree { src } => {
                     rc_used.insert(src)
                 },
@@ -533,7 +681,11 @@ priv fn aopt_unbox_frame_locals(
         }
     }
 
-    // Decide which live-across-suspend slots can be unboxed as scalars or typed as arena pointers.
+    let uninit_at_susp = aopt_slots_uninit_at_suspend(f)
+
+    // Decide which live-across-suspend slots can be unboxed as scalars.
+    // Object pointers live across suspend are NEVER promoted to .RequestArena here
+    // because QuickJS Array frames hold JamVal handles across async turns.
     let scalar_slot_ty: Map<u64, SsaType> = Map.new()
     let arena_slot_tv: Map<u64, SsaTypedVal> = Map.new()
 
@@ -547,17 +699,20 @@ priv fn aopt_unbox_frame_locals(
             }
             continue
         }
-        // If `is_param` is set on a Dynamic parameter, the entry ABI may have populated it directly.
-        if loc.is_param && (loc.ty == .Dynamic || loc.prov != .Proven) {
+        // Skip any `is_param` slot with explicit stores so its entry ABI type is never overwritten.
+        if loc.is_param {
+            stats.skipped_dynamic_slots += 1
+            continue
+        }
+        // Require definite assignment on all paths from entry to every reachable suspend point.
+        if uninit_at_susp.contains(sl) {
             stats.skipped_dynamic_slots += 1
             continue
         }
 
-        // First inspect all stores for unboxed scalar uniformity vs arena-ptr uniformity.
+        // Inspect all stores for unboxed scalar uniformity.
         let all_scalar = true
-        let all_arena = true
         let scalar_ty: Option<SsaType> = .None
-        let arena_tv: Option<SsaTypedVal> = .None
         let non_self_stores: u64 = 0
 
         for raw_src in slot_stores[sl] {
@@ -569,7 +724,6 @@ priv fn aopt_unbox_frame_locals(
             let stv_opt = val_tv.lookup(eff_src)
             if stv_opt is .None {
                 all_scalar = false
-                all_arena = false
                 break
             }
             let stv = match stv_opt {
@@ -577,48 +731,21 @@ priv fn aopt_unbox_frame_locals(
                 .None => break,
             }
 
-            // Scalar candidate check.
-            if all_scalar {
-                if stv.prov == .Proven && ssa_type_is_unboxed_scalar(stv.ty) && stv.ty != .Never && stv.rc == .Unboxed {
-                    scalar_ty = match scalar_ty {
-                        .None => .Some(stv.ty),
-                        .Some(prev) => {
-                            let j = ssa_join_type(mut tbl, prev, stv.ty)
-                            if ssa_type_is_unboxed_scalar(j) && j != .Never {
-                                .Some(j)
-                            } else {
-                                all_scalar = false
-                                .None
-                            }
-                        },
-                    }
-                } else {
-                    all_scalar = false
+            if stv.prov == .Proven && ssa_type_is_unboxed_scalar(stv.ty) && stv.ty != .Never && stv.rc == .Unboxed {
+                scalar_ty = match scalar_ty {
+                    .None => .Some(stv.ty),
+                    .Some(prev) => {
+                        let j = ssa_join_type(mut tbl, prev, stv.ty)
+                        if ssa_type_is_unboxed_scalar(j) && j != .Never {
+                            .Some(j)
+                        } else {
+                            all_scalar = false
+                            .None
+                        }
+                    },
                 }
-            }
-
-            // Tier-2 arena pointer candidate check (fail-closed on EscapeDb).
-            if all_arena {
-                let origin = aopt_trace_origin(box_src, narrow_src, raw_src)
-                let is_ptr = aopt_is_obj_like(stv.ty)
-                if is_ptr && stv.prov == .Proven && stv.rc == .Owned && aopt_is_verified_arena_ptr(esc_db, f.id, origin) {
-                    arena_tv = match arena_tv {
-                        .None => .Some(stv),
-                        .Some(prev) => {
-                            if prev.ty == stv.ty && prev.rc == stv.rc {
-                                .Some(prev)
-                            } else {
-                                all_arena = false
-                                .None
-                            }
-                        },
-                    }
-                } else {
-                    all_arena = false
-                }
-            }
-
-            if !all_scalar && !all_arena {
+            } else {
+                all_scalar = false
                 break
             }
         }
@@ -630,7 +757,8 @@ priv fn aopt_unbox_frame_locals(
 
         if all_scalar {
             if scalar_ty is .Some(sty) {
-                // Ensure every LoadLocal site remains verifier-valid under `sty / .Proven / .Unboxed`.
+                // Ensure every LoadLocal site remains verifier-valid AND LLVM-valid under `sty / .Proven / .Unboxed`.
+                // Any surviving UnboxJsVal (rc != .Unboxed or sty != utv.ty) would pass an unboxed scalar to QJS_GUARD_F64.
                 let loads_ok = for (ld_dst, old_tv) in slot_loads[sl] {
                     if rc_used.contains(ld_dst) {
                         break false
@@ -640,6 +768,18 @@ priv fn aopt_unbox_frame_locals(
                     }
                     if !ssa_is_subtype(tbl, sty, old_tv.ty) {
                         break false
+                    }
+                    if unbox_uses.lookup(ld_dst) is .Some(utvs) {
+                        let ub_ok = for utv in utvs {
+                            if utv.rc != .Unboxed || sty != utv.ty {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if !ub_ok {
+                            break false
+                        }
                     }
                 } else {
                     true
@@ -651,40 +791,6 @@ priv fn aopt_unbox_frame_locals(
                     f.locals[sl].prov = .Proven
                     f.locals[sl].rc = .Unboxed
                     if was_boxed {
-                        stats.frame_locals_unboxed += 1
-                    }
-                    continue
-                }
-            }
-        }
-
-        if all_arena {
-            if arena_tv is .Some(atv) {
-                let loads_ok = for (ld_dst, old_tv) in slot_loads[sl] {
-                    if cond_used.contains(ld_dst) {
-                        break false
-                    }
-                    if !ssa_is_subtype(tbl, atv.ty, old_tv.ty) {
-                        break false
-                    }
-                    if old_tv.rc == .Unboxed {
-                        break false
-                    }
-                    if old_tv.rc == .Borrowed && atv.rc != .Borrowed {
-                        // Never silently flip a Borrowed load expectation to Owned.
-                        break false
-                    }
-                } else {
-                    true
-                }
-                if loads_ok {
-                    arena_slot_tv.insert(sl, atv)
-                    let was_heap = loc.ty != atv.ty || loc.prov != .Proven || loc.tier != .RequestArena
-                    f.locals[sl].ty = atv.ty
-                    f.locals[sl].prov = .Proven
-                    f.locals[sl].rc = atv.rc
-                    f.locals[sl].tier = .RequestArena
-                    if was_heap {
                         stats.frame_locals_unboxed += 1
                     }
                     continue
@@ -838,10 +944,10 @@ priv fn aopt_inst_is_pure(inst: SsaInst, val_tv: Map<u64, SsaTypedVal>) -> bool 
         | .TypeGuard { .. }
         | .Narrow { .. }
         | .BoxJsVal { .. }
-        | .UnboxJsVal { .. }
         | .RcDup { .. }
-        | .RcFree { .. }
-        | .CheckInterrupt => true,
+        | .RcFree { .. } => true,
+        .UnboxJsVal { guard, .. } => guard is .Some(_),
+        .CheckInterrupt => false,
         .BinOp { op, lhs, rhs, .. } => {
             if !aopt_is_pure_binop(op) { return false }
             let l_ok = match val_tv.lookup(lhs) {
@@ -1057,7 +1163,8 @@ priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: Op
 
                     // Case 2: Dynamic / Hinted / Union-with-primitive -> guarded settled fast path.
                     if aopt_pick_dynamic_guard(tbl, stv.ty) is .Some((gkind, gty)) {
-                        let gtv = SsaTypedVal { ty: gty, prov: .Proven, rc: ssa_default_rc(gty, .Proven) }
+                        let g_rc: RcOwnership = if ssa_type_is_unboxed_scalar(gty) { .Unboxed } else { stv.rc }
+                        let gtv = SsaTypedVal { ty: gty, prov: .Proven, rc: g_rc }
                         let need_box = tv.ty == .Dynamic && tv.prov == .Dynamic && tv.rc == .Owned && ssa_type_is_unboxed_scalar(gty)
                         let edge_ok = need_box || (
                             ssa_is_subtype(tbl, gty, tv.ty)
@@ -1152,15 +1259,27 @@ priv fn aopt_opt_settled_awaits(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: Op
     }
 }
 
-/// Run async coroutine frame unboxing, frame tier lowering, and settled-await
-/// fast-path elision across every function in `m`.
-pub fn opt_async_opt_module(m: SsaModule, esc_db: EscapeDb) -> (SsaModule, OptAsyncStats) {
+/// Run async coroutine frame unboxing, frame tier lowering, and (when opted in via
+/// `opts.allow_sync_settled_await`) settled-await fast-path elision across every function in `m`.
+pub fn opt_async_opt_module_with_opts(
+    m: SsaModule,
+    esc_db: EscapeDb,
+    opts: OptAsyncOpts,
+) -> (SsaModule, OptAsyncStats) {
     let out = m.clone()
     let stats = OptAsyncStats {}
     for fn_item in mut out.functions {
         aopt_tier_async_frames(mut fn_item, esc_db, mut stats)
         aopt_unbox_frame_locals(mut out.type_table, mut fn_item, esc_db, mut stats)
-        aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)
+        if opts.allow_sync_settled_await {
+            aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)
+        }
     }
     (move out, move stats)
+}
+
+/// Default spec-exact entrypoint: preserves ECMAScript §27.7.5.3 microtask tick ordering
+/// (`allow_sync_settled_await = false`).
+pub fn opt_async_opt_module(m: SsaModule, esc_db: EscapeDb) -> (SsaModule, OptAsyncStats) {
+    opt_async_opt_module_with_opts(m, esc_db, OptAsyncOpts {})
 }

@@ -245,7 +245,8 @@ test "opt_async_opt_arena_ptr_and_make_async_frame_tiering" {
     m.functions.push(move f)
     assert(verify_ssa_module(m).is_empty())
 
-    // Case 1: Proven NoEscape + RequestArena in EscapeDb -> tiers frame & pointer local to RequestArena.
+    // Case 1: Proven NoEscape + RequestArena in EscapeDb -> tiers MakeAsyncFrame to RequestArena,
+    // while keeping object-pointer local live across Await on QuickJsHeap (never raw ptr in JS Array frame).
     let db_ok = aopt_test_esc_with_alloc(0, obj, .NoEscape, .RequestArena)
     db_ok.allocs.insert(ipa_esc_key(0, af), AllocEscapeInfo {
         fn_id: 0,
@@ -257,9 +258,10 @@ test "opt_async_opt_arena_ptr_and_make_async_frame_tiering" {
     let (out_ok, stats_ok) = opt_async_opt_module(m, db_ok)
     assert(verify_ssa_module(out_ok).is_empty())
     assert(stats_ok.frames_tiered_arena == 1)
-    assert(stats_ok.frame_locals_unboxed == 1)
-    assert(out_ok.functions[0].locals[0].tier == .RequestArena)
-    assert(out_ok.functions[0].locals[0].ty == .Shape { shape_id: 0 })
+    assert(stats_ok.frame_locals_unboxed == 0)
+    assert(stats_ok.skipped_dynamic_slots == 1)
+    assert(out_ok.functions[0].locals[0].tier == .QuickJsHeap)
+    assert(out_ok.functions[0].locals[0].ty == .Dynamic)
     let saw_arena_frame = false
     for inst in out_ok.functions[0].blocks[0].insts {
         if inst is .MakeAsyncFrame { tier, .. } {
@@ -368,7 +370,17 @@ test "opt_async_opt_settled_await_fast_path_and_thenable_guard" {
 
     assert(verify_ssa_module(m).is_empty())
 
-    let (out, stats) = opt_async_opt_module(m, aopt_test_empty_esc_db())
+    // Default spec-exact mode preserves all Await microtask ticks.
+    let (out_strict, stats_strict) = opt_async_opt_module(m, aopt_test_empty_esc_db())
+    assert(verify_ssa_module(out_strict).is_empty())
+    assert(stats_strict.settled_await_fast_paths == 0)
+    let (_, _, aw_s0, _, _) = aopt_test_count_insts(out_strict.functions[0])
+    let (_, _, aw_s1, gd_s1, _) = aopt_test_count_insts(out_strict.functions[1])
+    let (_, _, aw_s2, _, _) = aopt_test_count_insts(out_strict.functions[2])
+    assert(aw_s0 == 1 && aw_s1 == 1 && gd_s1 == 0 && aw_s2 == 1)
+
+    // Opt-in allow_sync_settled_await enables fast-path diamond while still rejecting thenables.
+    let (out, stats) = opt_async_opt_module_with_opts(m, aopt_test_empty_esc_db(), OptAsyncOpts { allow_sync_settled_await: true })
     assert(verify_ssa_module(out).is_empty())
     assert(stats.settled_await_fast_paths == 2)
     assert(stats.skipped_thenable_candidates == 1)
@@ -584,12 +596,67 @@ test "opt_async_opt_skips_stack_ptr_and_object_union_thenables" {
 
     // Even when EscapeDb says NoEscape, tier == Stack MUST NOT be placed in coroutine frame as RequestArena.
     let db_stack = aopt_test_esc_with_alloc(0, obj, .NoEscape, .Stack)
-    let (out, stats) = opt_async_opt_module(m, db_stack)
+    let (out, stats) = opt_async_opt_module_with_opts(m, db_stack, OptAsyncOpts { allow_sync_settled_await: true })
     assert(verify_ssa_module(out).is_empty())
     assert(stats.frame_locals_unboxed == 0)
     assert(stats.skipped_dynamic_slots == 1)
     assert(stats.settled_await_fast_paths == 0)
     assert(stats.skipped_thenable_candidates == 1)
     assert(out.functions[0].locals[0].tier == .QuickJsHeap)
+}
+
+test "opt_async_opt_skips_uninit_before_suspend_and_surviving_unbox" {
+    let m = aopt_test_base_mod()
+    let f = SsaFunc {
+        id: 0,
+        name: "cond_uninit_and_unbox",
+        param_count: 1,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+        is_async: true,
+    }
+    // Slot 0: only assigned on then-branch before await -> NOT definitely assigned -> skip!
+    // Slot 1: assigned I32 and F64 (widens to F64), loaded into UnboxJsVal(.I32) -> surviving unbox -> skip!
+    f.locals.push(SsaLocal { name: "maybe_x", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+    f.locals.push(SsaLocal { name: "widen_y", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+    let b0 = ssa_add_block(mut f, "entry")
+    let b_then = ssa_add_block(mut f, "then_bb")
+    let b_join = ssa_add_block(mut f, "join_bb")
+    let p_cond = ssa_alloc_val(mut f)
+    let c3 = ssa_alloc_val(mut f)
+    let ci = ssa_alloc_val(mut f)
+    let cf = ssa_alloc_val(mut f)
+    let aw = ssa_alloc_val(mut f)
+    let l0 = ssa_alloc_val(mut f)
+    let l1 = ssa_alloc_val(mut f)
+    let gd = ssa_alloc_val(mut f)
+    let ub = ssa_alloc_val(mut f)
+    let bx = ssa_alloc_val(mut f)
+    f.blocks[b0].params.push(SsaBlockParam { val: p_cond, ty: .Bool, prov: .Proven, rc: .Unboxed })
+    f.blocks[b0].insts.push(.ConstI32 { dst: ci, val: 1 })
+    f.blocks[b0].insts.push(.ConstF64 { dst: cf, val: 2.5 })
+    f.blocks[b0].insts.push(.StoreLocal { slot: 1, src: ci })
+    f.blocks[b0].insts.push(.StoreLocal { slot: 1, src: cf })
+    f.blocks[b0].term = .CondBr { cond: p_cond, then_bb: b_then, then_args: [], else_bb: b_join, else_args: [] }
+    f.blocks[b_then].insts.push(.ConstF64 { dst: c3, val: 3.5 })
+    f.blocks[b_then].insts.push(.StoreLocal { slot: 0, src: c3 })
+    f.blocks[b_then].term = .Br { target: b_join, args: [] }
+    f.blocks[b_join].insts.push(.Await { dst: aw, src: cf, tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    f.blocks[b_join].insts.push(.LoadLocal { dst: l0, slot: 0, tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    f.blocks[b_join].insts.push(.LoadLocal { dst: l1, slot: 1, tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned } })
+    f.blocks[b_join].insts.push(.TypeGuard { dst: gd, src: l1, kind: .IsI32 })
+    f.blocks[b_join].insts.push(.UnboxJsVal { dst: ub, src: l1, guard: .Some(gd), tv: SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed } })
+    f.blocks[b_join].insts.push(.BoxJsVal { dst: bx, src: ub })
+    f.blocks[b_join].term = .Ret { val: .Some(l0) }
+    m.functions.push(move f)
+    assert(verify_ssa_module(m).is_empty())
+
+    let (out, stats) = opt_async_opt_module(m, aopt_test_empty_esc_db())
+    assert(verify_ssa_module(out).is_empty())
+    assert(stats.frame_locals_unboxed == 0)
+    assert(stats.skipped_dynamic_slots == 2)
+    assert(out.functions[0].locals[0].ty == .Dynamic)
+    assert(out.functions[0].locals[1].ty == .Dynamic)
 }
 

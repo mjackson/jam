@@ -348,10 +348,31 @@ priv fn opt_inline_join_edge_closures(
 /// Conservative intra-procedural closure target analysis for `f`.
 /// Returns an empty map if the bounded fixpoint does not converge (callers treat
 /// missing entries as `.Unknown`).
+priv fn opt_inline_slot_is_param(f: SsaFunc, slot: u64) -> bool {
+    slot < f.param_count || (slot < f.locals.len() && f.locals[slot].is_param)
+}
+
+priv fn opt_inline_has_special_entry_abi(target: SsaFunc) -> bool {
+    if target.blocks.is_empty() {
+        return true
+    }
+    let lbl = target.blocks[0].label
+    lbl.starts_with("entry.rest_") || lbl.ends_with(".args") || lbl == "entry.derived_default_ctor"
+}
+
 priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
     let val_cl: Map<u64, ClosureTargetSet> = Map.new()
     let local_cl: Map<u64, ClosureTargetSet> = Map.new()
     let bp_cl: Map<u64, ClosureTargetSet> = Map.new()
+
+    // EvalDynamic can mutate arbitrary locals/bindings; bail out conservatively.
+    for bb in f.blocks {
+        for inst in bb.insts {
+            if inst is .EvalDynamic { .. } {
+                return Map.new()
+            }
+        }
+    }
 
     if !f.blocks.is_empty() {
         for p in f.blocks[0].params {
@@ -360,6 +381,11 @@ priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
     }
     for slot in 0..f.param_count {
         local_cl.insert(slot, .Unknown)
+    }
+    for slot in 0..f.locals.len() {
+        if f.locals[slot].is_param {
+            local_cl.insert(slot, .Unknown)
+        }
     }
 
     let bb_idx: Map<u64, u64> = Map.new()
@@ -391,7 +417,7 @@ priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
                         }
                     },
                     .LoadLocal { dst, slot, .. } => {
-                        let lc: ClosureTargetSet = if slot < f.param_count {
+                        let lc: ClosureTargetSet = if opt_inline_slot_is_param(f, slot) {
                             .Unknown
                         } else {
                             local_cl.lookup(slot) ?? .Empty
@@ -403,7 +429,7 @@ priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
                         }
                     },
                     .StoreLocal { slot, src } => {
-                        if slot >= f.param_count {
+                        if !opt_inline_slot_is_param(f, slot) {
                             let sc = val_cl.lookup(src) ?? .Unknown
                             let prev = local_cl.lookup(slot) ?? .Empty
                             let next = ipa_sum_closure_join(prev, sc)
@@ -424,28 +450,9 @@ priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
                             changed = true
                         }
                     },
-                    .ConstUndef { dst }
-                    | .ConstNull { dst }
-                    | .ConstBool { dst, .. }
-                    | .ConstI32 { dst, .. }
-                    | .ConstF64 { dst, .. }
-                    | .ConstStr { dst, .. }
-                    | .TypeGuard { dst, .. }
-                    | .NewObject { dst }
-                    | .NewAotObject { dst, .. }
-                    | .ArrayNew { dst, .. }
-                    | .ArrayPush { dst, .. }
-                    | .ArrayLen { dst, .. }
-                    | .ArraySpread { dst, .. }
-                    | .DeleteProp { dst, .. }
-                    | .BinOp { dst, .. }
-                    | .UnaryOp { dst, .. } => {
-                        if val_cl.lookup(dst) is .None {
-                            val_cl.insert(dst, .Empty)
-                            changed = true
-                        }
-                    },
                     _ => {
+                        // All non-closure definitions (including undefined/null/primitives/objects)
+                        // MUST map to Unknown so joining them with a closure never devirtualizes unconditionally.
                         if ssa_inst_def(inst) is .Some(dst) {
                             let prev = val_cl.lookup(dst) ?? .Empty
                             if !(prev is .Unknown) {
@@ -509,8 +516,10 @@ priv fn opt_inline_can_devirt(
     m: SsaModule,
     fn_to_idx: Map<u64, u64>,
     fn_has_caps: Set<u64>,
+    caller_tv: Map<u64, SsaTypedVal>,
     target_fn_id: u64,
-    arg_count: u64,
+    args: Vec<u64>,
+    call_tv: SsaTypedVal,
 ) -> bool {
     if target_fn_id >= m.functions.len() {
         return false
@@ -518,6 +527,9 @@ priv fn opt_inline_can_devirt(
     let tfi = fn_to_idx.lookup(target_fn_id) ?? { return false }
     let target = m.functions[tfi]
     if target.id != target_fn_id {
+        return false
+    }
+    if opt_inline_has_special_entry_abi(target) {
         return false
     }
     if target.is_async || target.is_generator {
@@ -529,10 +541,23 @@ priv fn opt_inline_can_devirt(
     if target.capture_count > 0u64 || fn_has_caps.contains(target_fn_id) {
         return false
     }
-    if arg_count != target.param_count {
+    if args.len() != target.param_count || target.blocks[0].params.len() != target.param_count {
         return false
     }
     if target.js_param_count > 0u64 && target.js_param_count != target.param_count {
+        return false
+    }
+    // Verify argument and return type/provenance/RC compatibility before replacing CallIndirect.
+    for i in 0..args.len() {
+        let act = caller_tv.lookup(args[i]) ?? { return false }
+        let p = target.blocks[0].params[i]
+        let exp = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        if !opt_inline_tv_compat(m.type_table, act, exp) {
+            return false
+        }
+    }
+    let ret_tv = SsaTypedVal { ty: target.ret_ty, prov: target.ret_prov, rc: target.ret_rc }
+    if !opt_inline_tv_compat(m.type_table, ret_tv, call_tv) {
         return false
     }
     true
@@ -549,6 +574,7 @@ priv fn opt_inline_devirtualize_module(
     for fi in 0..m.functions.len() {
         let f_id = m.functions[fi].id
         let local_cl = opt_inline_local_closures(m.functions[fi])
+        let caller_tv = opt_inline_val_tv_map(m.functions[fi])
         for bi in 0..m.functions[fi].blocks.len() {
             let bb_id = m.functions[fi].blocks[bi].id
             for ii in 0..m.functions[fi].blocks[bi].insts.len() {
@@ -579,7 +605,7 @@ priv fn opt_inline_devirtualize_module(
                         },
                     }
                     if chosen is .Some(tid) {
-                        if opt_inline_can_devirt(m, fn_to_idx, fn_has_caps, tid, args.len()) {
+                        if opt_inline_can_devirt(m, fn_to_idx, fn_has_caps, caller_tv, tid, args, tv) {
                             let new_args = args.clone()
                             m.functions[fi].blocks[bi].insts[ii] = .CallDirect {
                                 dst,
@@ -826,7 +852,7 @@ priv fn opt_inline_check_callee(
     if callee.is_async || callee.is_generator {
         return .SkipEffects
     }
-    if callee.blocks.is_empty() {
+    if opt_inline_has_special_entry_abi(callee) {
         return .SkipEffects
     }
     if callee.has_this || callee.has_new_target || callee.capture_count > 0u64 {
@@ -1058,6 +1084,8 @@ priv fn opt_inline_fn_once(
     fn_to_idx: Map<u64, u64>,
     fi: u64,
     recursive_fns: Set<u64>,
+    mut caller_growth: u64,
+    mut inlined_in_fn: u64,
     mut stats: OptInlineStats,
     mut counted_skips: Set<u64>,
 ) -> (SsaFunc, bool) {
@@ -1066,8 +1094,6 @@ priv fn opt_inline_fn_once(
     let caller_tv = opt_inline_val_tv_map(caller)
     let next_bb_id = opt_inline_next_free_bb_id(caller)
     let caller_insts = opt_inline_fn_inst_count(caller)
-    let caller_growth: u64 = 0u64
-    let inlined_in_fn: u64 = 0u64
     let changed = false
 
     let bi: u64 = 0u64
@@ -1219,19 +1245,31 @@ pub fn opt_inline_module(
     let recursive_fns = opt_inline_compute_recursive_set(out, sum_db)
     let fn_to_idx = opt_inline_build_fn_map(out)
     let counted_skips: Set<u64> = Set.new()
+    let fn_growth: Vec<u64> = []
+    let fn_inlined: Vec<u64> = []
+    for _ in 0..out.functions.len() {
+        fn_growth.push(0u64)
+        fn_inlined.push(0u64)
+    }
 
     for depth in 0..OPT_INLINE_MAX_DEPTH {
         let _ = depth
         let round_changed = false
         for fi in 0..out.functions.len() {
+            let cg = fn_growth[fi]
+            let ci = fn_inlined[fi]
             let (updated, changed) = opt_inline_fn_once(
                 out,
                 fn_to_idx,
                 fi,
                 recursive_fns,
+                mut cg,
+                mut ci,
                 mut stats,
                 mut counted_skips,
             )
+            fn_growth[fi] = cg
+            fn_inlined[fi] = ci
             if changed {
                 out.functions[fi] = move updated
                 round_changed = true
