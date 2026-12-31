@@ -1,0 +1,3 @@
+Enabled unprivileged Linux zero-filesystem lockdown (`CLONE_NEWNS` + `pivot_root` into an empty read-only `tmpfs`) once at worker-launcher startup so every forked worker inherits an empty read-only `/`, zero capabilities, `NO_NEW_PRIVS`, and non-dumpable locking without per-fork namespace creation overhead.
+
+When a host kernel or container policy blocks unprivileged user or mount namespaces, `jam` logs a single warning to `stderr` at startup and keeps capability drop, `NO_NEW_PRIVS`, `MDWE`, and `seccomp-bpf` enforced while reporting degraded namespace posture. Removed the unused per-worker cgroup attachment helper in favor of shared host cgroup v2 controls combined with per-worker memory, file, CPU, and syscall limits.
