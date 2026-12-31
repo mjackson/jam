@@ -1,0 +1,276 @@
+namespace jam_compiler
+
+// Bun-style `--explain-aot` diagnostics & telemetry computed from live `sema`, `ipa`,
+// and `SsaModule` analysis results.
+
+pub const EXPLAIN_MAX_SITES: u64 = 20u64
+
+pub struct AotExplainSite {
+    pub module_path: str
+    pub line: u32
+    pub col: u32
+    pub kind: str
+    pub reason: str
+}
+
+pub struct AotExplainMetrics {
+    pub total_exprs: u64 = 0u64
+    pub proven_exprs: u64 = 0u64
+    pub hinted_exprs: u64 = 0u64
+    pub dynamic_exprs: u64 = 0u64
+    pub total_prop_accesses: u64 = 0u64
+    pub static_prop_accesses: u64 = 0u64
+    pub total_calls: u64 = 0u64
+    pub devirt_calls: u64 = 0u64
+    pub total_ops: u64 = 0u64
+    pub unboxable_ops: u64 = 0u64
+    pub alloc_stack: u64 = 0u64
+    pub alloc_arena: u64 = 0u64
+    pub alloc_heap: u64 = 0u64
+    pub shapes_planned: u64 = 0u64
+    pub union_ranges_planned: u64 = 0u64
+    pub intrinsics_resolved: u64 = 0u64
+    pub scc_count: u64 = 0u64
+    pub total_unproven_sites: u64 = 0u64
+    pub unproven_sites: Vec<AotExplainSite> = []
+}
+
+/// Safe integer percentage `0..=100` (`den == 0` yields `100`, overflow-safe).
+pub fn explain_pct(num: u64, den: u64) -> u64 {
+    if den == 0u64 || num >= den { return 100u64 }
+    let q = num / (den / 100u64 + 1u64)
+    if den <= 184467440737095516u64 {
+        (num * 100u64) / den
+    } else if q > 100u64 {
+        100u64
+    } else {
+        q
+    }
+}
+
+priv fn exp_byte_offset_to_line_col(src: str, offset: u64) -> (u32, u32) {
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let lim = if offset < src.len() { offset } else { src.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        if src.byte(i) == 10u8 {
+            line += 1u32
+            col = 1u32
+        } else {
+            col += 1u32
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+priv fn exp_is_static_recv_type(ty: SsaType) -> bool {
+    match ty {
+        .Shape { .. } | .Array { .. } | .Str | .WebObj { .. } | .F64 | .I32 | .Bool => true,
+        _ => false,
+    }
+}
+
+priv fn exp_is_scalar_unboxable(tv: SsaTypedVal) -> bool {
+    (tv.prov == .Proven || tv.prov == .Hinted) && (tv.ty is .Bool | .I32 | .F64)
+}
+
+priv fn exp_walk_ast_props(
+    tree: jam_ts.SyntaxTree,
+    root: jam_ts.NodeId,
+    mod_id: u32,
+    db: SemaDb,
+    mut total_props: u64,
+    mut static_props: u64,
+) {
+    let stack: Vec<jam_ts.NodeId> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        let k = jam_ts.node_kind(tree, cur)
+        if k == .PropertyAccessExpression && jam_ts.node_has_children(tree, cur) {
+            total_props += 1u64
+            let recv = jam_ts.node_first_child(tree, cur)
+            let r_info = sema_expr_type(db, mod_id, recv.raw)
+            let r_shape = sema_shape_of(db, mod_id, recv.raw)
+            let self_intr = sema_intrinsic_of(db, mod_id, cur.raw)
+            if r_shape.is_some() || self_intr.is_some() || (r_info.prov == .Proven && exp_is_static_recv_type(r_info.ty)) {
+                static_props += 1u64
+            }
+        }
+        let cc = jam_ts.node_child_count(tree, cur)
+        for i in 0u64..cc {
+            stack.push(jam_ts.node_child(tree, cur, i))
+        }
+    }
+}
+
+priv fn exp_count_ssa_metrics(
+    m: SsaModule,
+    sum_db: SummaryDb,
+    mut total_calls: u64,
+    mut devirt_calls: u64,
+    mut total_ops: u64,
+    mut unboxable_ops: u64,
+) {
+    for f in m.functions {
+        for bi in 0u64..f.blocks.len() {
+            let bb = f.blocks[bi]
+            for ii in 0u64..bb.insts.len() {
+                let inst = bb.insts[ii]
+                match inst {
+                    .BinOp { tv, .. } | .UnaryOp { tv, .. } => {
+                        total_ops += 1u64
+                        if exp_is_scalar_unboxable(tv) {
+                            unboxable_ops += 1u64
+                        }
+                    },
+                    .CallDirect { .. } => {
+                        total_calls += 1u64
+                        devirt_calls += 1u64
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } => {
+                        // Catalog intrinsics (< 0x10000) are statically resolved runtime/Web API calls.
+                        if intrinsic_id < 0x10000u32 {
+                            total_calls += 1u64
+                            devirt_calls += 1u64
+                        }
+                    },
+                    .CallIndirect { .. } | .IcCallMethod { .. } => {
+                        total_calls += 1u64
+                        let skey = ipa_site_key(f.id, bb.id, ii)
+                        if ipa_call_targets(sum_db, skey) is .Known { fn_ids } && fn_ids.len() == 1u64 {
+                            devirt_calls += 1u64
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if bb.term is .Invoke { .. } {
+                total_calls += 1u64
+                devirt_calls += 1u64
+            }
+        }
+    }
+}
+
+/// Build Bun-style `--explain-aot` metrics from live `sema`, `ipa`, and `SsaModule` state.
+pub fn build_aot_explain_metrics(
+    g_opt: Option<ModGraph>,
+    single_path: str,
+    single_src: str,
+    sema_res: SemaCheckResult,
+    m: SsaModule,
+    sum_db: SummaryDb,
+    esc_db: EscapeDb,
+) -> AotExplainMetrics {
+    let total_props: u64 = 0u64
+    let static_props: u64 = 0u64
+
+    let mod_paths: Map<u32, str> = Map.new()
+    let mod_srcs: Map<u32, str> = Map.new()
+    let mod_trees: Map<u32, jam_ts.SyntaxTree> = Map.new()
+
+    if g_opt is .Some(g) {
+        for mn in g.modules {
+            mod_paths.insert(mn.id, mn.path.clone())
+            mod_srcs.insert(mn.id, mn.source.clone())
+            let tr_opt: Option<(jam_ts.SyntaxTree, jam_ts.NodeId)> = try {
+                let p = jam_ts.parse(mn.source, drv_parse_opts(mn.path))?
+                .Some((p.tree, p.root))
+            } catch {
+                jam_ts.Unsupported { .. } => .None,
+            }
+            if tr_opt is .Some((t, r)) {
+                exp_walk_ast_props(t, r, mn.id, sema_res.db, mut total_props, mut static_props)
+                mod_trees.insert(mn.id, t)
+            }
+        }
+    } else {
+        mod_paths.insert(0u32, single_path.clone())
+        mod_srcs.insert(0u32, single_src.clone())
+        let tr_opt: Option<(jam_ts.SyntaxTree, jam_ts.NodeId)> = try {
+            let p = jam_ts.parse(single_src, drv_parse_opts(single_path))?
+            .Some((p.tree, p.root))
+        } catch {
+            jam_ts.Unsupported { .. } => .None,
+        }
+        if tr_opt is .Some((t, r)) {
+            exp_walk_ast_props(t, r, 0u32, sema_res.db, mut total_props, mut static_props)
+            mod_trees.insert(0u32, t)
+        }
+    }
+
+    let total_calls: u64 = 0u64
+    let devirt_calls: u64 = 0u64
+    let total_ops: u64 = 0u64
+    let unboxable_ops: u64 = 0u64
+    exp_count_ssa_metrics(m, sum_db, mut total_calls, mut devirt_calls, mut total_ops, mut unboxable_ops)
+    if devirt_calls > total_calls { devirt_calls = total_calls }
+
+    let total_exprs = sema_res.stats.proven_exprs + sema_res.stats.hinted_exprs + sema_res.stats.dynamic_exprs
+    let total_unproven = sema_res.stats.site_notes.len()
+    let sites: Vec<AotExplainSite> = []
+    for i in 0u64..total_unproven {
+        if i >= EXPLAIN_MAX_SITES { break }
+        let note = sema_res.stats.site_notes[i]
+        let mpath = mod_paths.lookup(note.module_id) ?? single_path.clone()
+        let line: u32 = 1u32
+        let col: u32 = 1u32
+        if mod_trees.lookup(note.module_id) is .Some(t) {
+            if mod_srcs.lookup(note.module_id) is .Some(msrc) && note.node_id.to_u64() < t.nodes.len() {
+                let nstart = jam_ts.node_start(t, jam_ts.NodeId { raw: note.node_id })
+                let (ln, cl) = exp_byte_offset_to_line_col(msrc, nstart)
+                line = ln
+                col = cl
+            }
+        }
+        sites.push(AotExplainSite {
+            module_path: move mpath,
+            line,
+            col,
+            kind: note.kind.clone(),
+            reason: note.reason.clone(),
+        })
+    }
+
+    AotExplainMetrics {
+        total_exprs,
+        proven_exprs: sema_res.stats.proven_exprs,
+        hinted_exprs: sema_res.stats.hinted_exprs,
+        dynamic_exprs: sema_res.stats.dynamic_exprs,
+        total_prop_accesses: total_props,
+        static_prop_accesses: static_props,
+        total_calls,
+        devirt_calls,
+        total_ops,
+        unboxable_ops,
+        alloc_stack: esc_db.stack_count,
+        alloc_arena: esc_db.arena_count,
+        alloc_heap: esc_db.heap_count,
+        shapes_planned: sema_res.db.shapes.len(),
+        union_ranges_planned: sema_res.db.union_ranges.len(),
+        intrinsics_resolved: sema_res.db.intrinsics.len(),
+        scc_count: sum_db.sccs.len(),
+        total_unproven_sites: total_unproven,
+        unproven_sites: move sites,
+    }
+}
+
+/// Format Bun-style `sema:` / `ipa:` / `hint:` diagnostic lines for `--explain-aot`.
+pub fn format_aot_explain_details(m: AotExplainMetrics) -> str {
+    let sp_pct = explain_pct(m.static_prop_accesses, m.total_prop_accesses)
+    let uo_pct = explain_pct(m.unboxable_ops, m.total_ops)
+    let dv_pct = explain_pct(m.devirt_calls, m.total_calls)
+    let out = ""
+    out.push("sema: static_props=${m.static_prop_accesses}/${m.total_prop_accesses} ($sp_pct%) unboxable_ops=${m.unboxable_ops}/${m.total_ops} ($uo_pct%) devirt_calls=${m.devirt_calls}/${m.total_calls} ($dv_pct%)\n")
+    out.push("ipa: sccs=${m.scc_count} allocs(stack=${m.alloc_stack} arena=${m.alloc_arena} heap=${m.alloc_heap}) shapes=${m.shapes_planned} unions=${m.union_ranges_planned} intrinsics=${m.intrinsics_resolved}\n")
+    for s in m.unproven_sites {
+        out.push("hint: ${s.module_path}:${s.line}:${s.col}: ${s.reason}\n")
+    }
+    if m.total_unproven_sites > m.unproven_sites.len() {
+        let rem = m.total_unproven_sites - m.unproven_sites.len()
+        out.push("hint: ... and $rem more unproven sites\n")
+    }
+    out
+}
