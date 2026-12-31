@@ -435,3 +435,277 @@ export default {
         assert base_fp > 0 && after_fp <= base_fp + slack
     }
 }
+
+priv fn e2e_listen_loopback() -> (i32, u16) needs { JamRuntimeApi } {
+    let lfd = JamRuntimeApi.tcp_listen_host("127.0.0.1", 0u16, 0)
+    assert lfd >= 0
+    assert JamRuntimeApi.fd_set_nonblocking(lfd) == 0
+    let p = JamRuntimeApi.tcp_local_port(lfd)
+    assert p > 0
+    (lfd, p.to_u16())
+}
+
+priv fn e2e_buf_find(buf: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.is_empty() || buf.len() < nb.len() { return false }
+    let last = buf.len() - nb.len()
+    for i in 0..(last + 1) {
+        let hit = true
+        for j in 0..nb.len() {
+            if buf[i + j] != nb[j] { hit = false; break }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn e2e_step_echo_srv(
+    lfd: i32,
+    mut afd: [i32; 1],
+    mut rx: Vec<u8>,
+    mut tx: Vec<u8>,
+    mut tx_off: [u64; 1],
+    mut req_done: [bool; 1],
+    mut captured: Vec<u8>,
+    status_line: str,
+    extra_hdr: str,
+    reply_body: str,
+) needs { JamRuntimeApi } {
+    if afd[0] < 0 {
+        let cfd = JamRuntimeApi.tcp_accept(lfd)
+        if cfd >= 0 {
+            let _ = JamRuntimeApi.fd_set_nonblocking(cfd)
+            afd[0] = cfd
+            rx.clear()
+            tx.clear()
+            tx_off[0] = 0u64
+            req_done[0] = false
+        }
+    }
+    if afd[0] < 0 { return }
+    if !req_done[0] {
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let n = JamRuntimeApi.fd_read(afd[0], mut tmp)
+        if n > 0 {
+            for i in 0..n.to_u64() { rx.push(tmp[i]) }
+        }
+        if e2e_buf_find(rx, "\r\n\r\n") {
+            let sep_end: u64 = 0u64
+            for i in 0..(rx.len() - 3) {
+                if rx[i] == 13u8 && rx[i + 1] == 10u8 && rx[i + 2] == 13u8 && rx[i + 3] == 10u8 {
+                    sep_end = i + 4
+                    break
+                }
+            }
+            let want_body: u64 = 0u64
+            if e2e_buf_find(rx, "content-length: ") || e2e_buf_find(rx, "Content-Length: ") {
+                let key_pos: u64 = 0u64
+                for i in 0..sep_end {
+                    if i + 16 <= sep_end {
+                        let m = (rx[i] == 99u8 || rx[i] == 67u8)
+                            && rx[i + 1] == 111u8 && rx[i + 2] == 110u8 && rx[i + 3] == 116u8
+                            && rx[i + 4] == 101u8 && rx[i + 5] == 110u8 && rx[i + 6] == 116u8
+                            && rx[i + 7] == 45u8
+                            && (rx[i + 8] == 108u8 || rx[i + 8] == 76u8)
+                            && rx[i + 9] == 101u8 && rx[i + 10] == 110u8 && rx[i + 11] == 103u8
+                            && rx[i + 12] == 116u8 && rx[i + 13] == 104u8 && rx[i + 14] == 58u8
+                        if m { key_pos = i + 15; break }
+                    }
+                }
+                while key_pos < sep_end && (rx[key_pos] == 32u8 || rx[key_pos] == 9u8) { key_pos += 1 }
+                while key_pos < sep_end && rx[key_pos] >= 48u8 && rx[key_pos] <= 57u8 {
+                    want_body = want_body * 10u64 + (rx[key_pos] - 48u8).to_u64()
+                    key_pos += 1
+                }
+            }
+            if rx.len() >= sep_end + want_body {
+                captured.clear()
+                for i in 0..rx.len() { captured.push(rx[i]) }
+                tx.clear()
+                let hdr = "HTTP/1.1 ${status_line}\r\n${extra_hdr}Content-Length: ${reply_body.len()}\r\nConnection: close\r\n\r\n${reply_body}"
+                tx.push_str(hdr)
+                tx_off[0] = 0u64
+                req_done[0] = true
+            }
+        }
+    }
+    if req_done[0] && tx_off[0] < tx.len() {
+        let wn = JamRuntimeApi.fd_write_some(afd[0], tx[tx_off[0]..tx.len()])
+        if wn > 0 { tx_off[0] += wn.to_u64() }
+        if tx_off[0] >= tx.len() {
+            JamRuntimeApi.fd_close(afd[0])
+            afd[0] = -1
+        }
+    }
+}
+
+priv fn e2e_fetch_roundtrip(
+    mut hs: HostServer,
+    mut tokens: [u64],
+    mut events: [u32],
+    path: str,
+    lfd: i32,
+    status_line: str,
+    extra_hdr: str,
+    reply_body: str,
+) -> (str, Vec<u8>) needs { JamRuntimeApi, TlsShim } {
+    let p: [i32; 2] = [-1, -1]
+    assert JamRuntimeApi.socketpair(mut p) == 0
+    assert JamRuntimeApi.fd_set_nonblocking(p[1]) == 0
+    assert hs_alloc_client(mut hs, p[0], JamRuntimeApi.now_ns())
+    let raw_req = "GET ${path} HTTP/1.1\r\nHost: aot.test\r\nConnection: close\r\n\r\n"
+    let rb: [u8] = raw_req
+    assert ipc_write_all_until(p[1], rb, JamRuntimeApi.now_ns() + 2000000000u64) == 0
+
+    let afd: [i32; 1] = [-1]
+    let rx: Vec<u8> = Vec.new()
+    let tx: Vec<u8> = Vec.new()
+    let tx_off: [u64; 1] = [0u64]
+    let req_done: [bool; 1] = [false]
+    let captured: Vec<u8> = Vec.new()
+    let out: Vec<u8> = Vec.new()
+    let dl = JamRuntimeApi.now_ns() + 10000000000u64
+    while JamRuntimeApi.now_ns() < dl {
+        if lfd >= 0 {
+            e2e_step_echo_srv(lfd, mut afd, mut rx, mut tx, mut tx_off, mut req_done, mut captured, status_line, extra_hdr, reply_body)
+        }
+        let _ = hs_step(mut hs, mut tokens, mut events, 10)
+        if drain_fd_nonblock(p[1], mut out) { break }
+    }
+    if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]) }
+    JamRuntimeApi.fd_close(p[1])
+    (std.text.from_utf8(out) ?? "", move captured)
+}
+
+test "pure aot outbound await fetch end to end over loopback via zygote" {
+    provide { JamRuntimeApi, TlsShim, QjsRuntime, std.sys.Host } {
+        let (lfd_get, port_get) = e2e_listen_loopback()
+        let (lfd_post, port_post) = e2e_listen_loopback()
+        let (lfd_404, port_404) = e2e_listen_loopback()
+        let (lfd_deny, port_deny) = e2e_listen_loopback()
+        let out_path = get_unique_temp_path("test_aot_outbound_fetch", "jam")
+        let pbytes: [u8] = out_path
+
+        let src = "export default {\n  async fetch(req: Request): Promise<Response> {\n    if (req.url === \"/get\") {\n      const r = await fetch(\"http://127.0.0.1:${port_get}/data\");\n      const j = await r.json();\n      const hdr = r.headers.get(\"X-Up\") ?? \"miss\";\n      return Response.json({ status: r.status, ok: r.ok, hdr, msg: j.msg });\n    }\n    if (req.url === \"/post\") {\n      const h = new Headers();\n      h.set(\"x-from-hdr\", \"yes\");\n      const r = await fetch(\"http://127.0.0.1:${port_post}/submit\", {\n        method: \"POST\",\n        headers: h,\n        body: \"payload-123\",\n      });\n      const txt = await r.text();\n      return Response.json({ status: r.status, ok: r.ok, txt });\n    }\n    if (req.url === \"/notfound\") {\n      const r = await fetch(\"http://127.0.0.1:${port_404}/missing\");\n      const txt = await r.text();\n      return Response.json({ status: r.status, ok: r.ok, txt });\n    }\n    if (req.url === \"/deny\") {\n      try {\n        await fetch(\"http://127.0.0.1:${port_deny}/secret\");\n        return new Response(\"unexpected-allow\", { status: 500 });\n      } catch (e) {\n        return new Response(e.name + \":\" + e.message, { status: 403 });\n      }\n    }\n    if (req.url === \"/bigbody\") {\n      try {\n        const big = \"x\".repeat(65537);\n        await fetch(\"http://127.0.0.1:${port_post}/big\", { method: \"POST\", body: big });\n        return new Response(\"unexpected-allow\", { status: 500 });\n      } catch (e) {\n        return new Response(e.name + \":\" + e.message, { status: 413 });\n      }\n    }\n    return new Response(\"unknown\", { status: 404 });\n  }\n};\n"
+        let built_opt: Option<BuildResult> = try { .Some(compile_worker_source("/aot_fetch_e2e.ts", src, out_path, false)?) } catch {
+            BuildError { .. } => .None,
+        }
+        let built = built_opt ?? {
+            JamRuntimeApi.fd_close(lfd_get)
+            JamRuntimeApi.fd_close(lfd_post)
+            JamRuntimeApi.fd_close(lfd_404)
+            JamRuntimeApi.fd_close(lfd_deny)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        if built.mode != "aot" {
+            JamRuntimeApi.fd_close(lfd_get)
+            JamRuntimeApi.fd_close(lfd_post)
+            JamRuntimeApi.fd_close(lfd_404)
+            JamRuntimeApi.fd_close(lfd_deny)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let art = read_and_verify_artifact_bytes(pbytes) ?? {
+            JamRuntimeApi.fd_close(lfd_get)
+            JamRuntimeApi.fd_close(lfd_post)
+            JamRuntimeApi.fd_close(lfd_404)
+            JamRuntimeApi.fd_close(lfd_deny)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let cfg = config_for_single_worker("")
+        cfg.workers[0].outbound.allow.push("127.0.0.1:${port_get}")
+        cfg.workers[0].outbound.allow.push("127.0.0.1:${port_post}")
+        cfg.workers[0].outbound.allow.push("127.0.0.1:${port_404}")
+        cfg.workers[0].outbound.allow_private_ips = true
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? {
+            JamRuntimeApi.fd_close(lfd_get)
+            JamRuntimeApi.fd_close(lfd_post)
+            JamRuntimeApi.fd_close(lfd_404)
+            JamRuntimeApi.fd_close(lfd_deny)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let zygote = zygote_start()
+        if zygote.is_null() {
+            JamRuntimeApi.fd_close(lfd_get)
+            JamRuntimeApi.fd_close(lfd_post)
+            JamRuntimeApi.fd_close(lfd_404)
+            JamRuntimeApi.fd_close(lfd_deny)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let artifacts: Vec<Vec<u8>> = Vec.new()
+        artifacts.push(move art)
+        let hs = hs_new_common(-1, true, zygote, cfg, router, artifacts, 0u32) ?? {
+            zygote_stop(mut zygote)
+            JamRuntimeApi.fd_close(lfd_get)
+            JamRuntimeApi.fd_close(lfd_post)
+            JamRuntimeApi.fd_close(lfd_404)
+            JamRuntimeApi.fd_close(lfd_deny)
+            worker_unlink(pbytes)
+            assert false
+            return
+        }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        let (r_get, cap_get) = e2e_fetch_roundtrip(
+            mut hs, mut tokens, mut events, "/get", lfd_get,
+            "200 OK", "Content-Type: application/json\r\nx-up: hello-hdr\r\n", "{\"msg\":\"pong\"}",
+        )
+        let (r_post, cap_post) = e2e_fetch_roundtrip(
+            mut hs, mut tokens, mut events, "/post", lfd_post,
+            "201 Created", "Content-Type: text/plain\r\n", "stored",
+        )
+        let (r_404, _) = e2e_fetch_roundtrip(
+            mut hs, mut tokens, mut events, "/notfound", lfd_404,
+            "404 Not Found", "Content-Type: text/plain\r\n", "nope",
+        )
+        let (r_deny, _) = e2e_fetch_roundtrip(
+            mut hs, mut tokens, mut events, "/deny", lfd_deny,
+            "200 OK", "", "should-never-reach",
+        )
+        let (r_big, _) = e2e_fetch_roundtrip(
+            mut hs, mut tokens, mut events, "/bigbody", -1,
+            "200 OK", "", "unused",
+        )
+        let active_after = egress_mgr_active_count(hs.egress)
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut hs.zygote)
+        JamRuntimeApi.fd_close(lfd_get)
+        JamRuntimeApi.fd_close(lfd_post)
+        JamRuntimeApi.fd_close(lfd_404)
+        JamRuntimeApi.fd_close(lfd_deny)
+        worker_unlink(pbytes)
+
+        assert active_after == 0u32
+        assert r_get.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r_get.ends_with("{\"status\":200,\"ok\":true,\"hdr\":\"hello-hdr\",\"msg\":\"pong\"}")
+        assert e2e_buf_find(cap_get, "GET /data HTTP/1.1\r\n")
+
+        assert r_post.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r_post.ends_with("{\"status\":201,\"ok\":true,\"txt\":\"stored\"}")
+        assert e2e_buf_find(cap_post, "POST /submit HTTP/1.1\r\n")
+        assert e2e_buf_find(cap_post, "x-from-hdr: yes\r\n")
+        assert e2e_buf_find(cap_post, "payload-123")
+
+        assert r_404.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r_404.ends_with("{\"status\":404,\"ok\":false,\"txt\":\"nope\"}")
+
+        assert r_deny.starts_with("HTTP/1.1 403 ")
+        assert r_deny.contains("TypeError:")
+
+        assert r_big.starts_with("HTTP/1.1 413 ")
+        assert r_big.contains("TypeError:")
+    }
+}
