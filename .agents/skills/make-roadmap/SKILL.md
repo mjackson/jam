@@ -1,28 +1,27 @@
 ---
 name: make-roadmap
 description: >-
-  Generate an untracked, uniquely named living multi-agent roadmap document at
-  the repository root from a prompt or feature idea, capturing initial task
-  ordering, parallelism, dependencies, verification gates, and a shared
-  writable space for agent notes, feedback, and plan evolution during
-  long-running autonomous execution. Use when planning a multi-step or
-  multi-hour engineering effort that an orchestrator agent will execute and
-  land.
+  Generate a uniquely named, 3-digit sequentially numbered living multi-agent
+  roadmap document under `plans/` (`plans/NNN-<topic-slug>.md`) from a prompt
+  or feature idea, capturing initial task ordering, parallelism, dependencies,
+  verification gates, and a shared writable space for agent notes, feedback,
+  and plan evolution. Keep it untracked while active, then commit it to
+  `plans/` on completion as a permanent historical log for future agents.
 ---
 
 # Make Roadmap
 
-Turn a prompt or engineering idea into an untracked **working** Markdown roadmap at the repository root (`<TOPIC>_ROADMAP.md`) that proposes initial task ordering and hotspot ownership for parallel sibling `git worktree`s, serves as a writable shared notebook where agents post notes, feedback, and plan adjustments as work progresses, and **stays in place** after completion so the user can inspect what was done.
+Turn a prompt or engineering idea into a uniquely named, sequentially numbered **working** Markdown roadmap under `plans/` (`plans/NNN-<topic-slug>.md`) that proposes initial task ordering and hotspot ownership for parallel sibling `git worktree`s, serves as a writable shared notebook where agents post notes, feedback, and plan adjustments as work progresses, and is **committed into `plans/` upon completion** as a permanent historical log of what was built and learned.
 
 Use [references/roadmap-template.md](./references/roadmap-template.md) as the structural template for every generated roadmap.
 
 ## Overview
 
-- **Canonical, untracked file:** `<repo-root>/<TOPIC>_ROADMAP.md` (UPPER_SNAKE_CASE).
+- **Canonical, numbered file:** `<repo-root>/plans/NNN-<topic-slug>.md` — a 3-digit zero-padded sequence number plus a lowercase `kebab-case` topic slug (e.g., `plans/001-aot-performance.md`, `plans/002-outbound-fetch.md`), with `**Created:** YYYY-MM-DD` (and `**Completed:** YYYY-MM-DD` added at wrap-up) in the header so roadmaps sort chronologically by filename while recording exact dates.
 - **Living working document (not a rigid spec):**
   1. **Evolvable starting plan:** Proposed stages, parallel groups, sequential gates, `Touch scope:`, concrete deliverables, and scoped `Verify:` commands that agents should refine, split, merge, reorder, or extend as live code and findings warrant (while upholding `AGENTS.md` guardrails).
-  2. **Writable shared workspace & history:** Live checkbox state (`[ ]`, `[~]`, `[x]`, `[!]`), claim metadata, landed SHAs, agent-to-agent notes and feedback, plan-evolution log, discovered bugs, architectural decisions, and measurements shared across agents and preserved for the user.
-- **Untracked, retained for inspection:** Never `git add` or commit `<TOPIC>_ROADMAP.md`, and **do not delete it** when the swarm finishes. Finalize it in place with landed SHAs, notes, and verification status so the user can inspect the completed work and decide when to remove it.
+  2. **Writable shared workspace & historical log:** Live checkbox state (`[ ]`, `[~]`, `[x]`, `[!]`), claim metadata, landed SHAs, agent-to-agent notes and feedback, plan-evolution log, discovered bugs, architectural decisions, and measurements shared across agents and preserved in git history.
+- **Untracked while active, committed on completion:** Keep `plans/NNN-<topic-slug>.md` untracked in the primary checkout during active parallel wave execution (preventing merge conflicts across sibling worktrees and `git pull --ff-only origin main`). Once the final stage wraps up, finalize it in place and **commit it to `plans/` on `main`** so future agents can discover past work, findings, and open follow-ups.
 
 ---
 
@@ -31,26 +30,29 @@ Use [references/roadmap-template.md](./references/roadmap-template.md) as the st
 Restate the user's goal and inspect live repository state before drafting tasks:
 
 1. Read `AGENTS.md` and any design notes or research docs referenced by the user.
-2. Inspect the relevant live source trees under `packages/`, `tools/`, `tests/`, `bench/`, and `scripts/` — never invent paths or assume behavior from memory.
-3. Check the active guardrail, budget, and ratchet manifests:
+2. Skim existing roadmaps in `plans/` (especially recent **Wrap-Up Summary** and **Findings, Decisions & Follow-Ups** sections) so you build on prior work, avoid repeating resolved mistakes, and capture known pitfalls or open follow-ups.
+3. Inspect the relevant live source trees under `packages/`, `tools/`, `tests/`, `bench/`, and `scripts/` — never invent paths or assume behavior from memory.
+4. Check the active guardrail, budget, and ratchet manifests:
    - `scripts/check_c.py` (C safety/boundary checks and informational C LOC count — no hard line-count cap, but watch C growth as an early warning against layer creep)
    - `scripts/binary_size_budgets.json`
    - `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`
    - `Makefile` targets for exact `Verify:` commands
-4. Consult [design-principles](../design-principles/SKILL.md) (`P1`–`P12` and the strict tie-breaker hierarchy: Security & Memory Safety > Density & Cold Start > Compatibility & DX > Peak Throughput) and [project-goals](../project-goals/SKILL.md) (North-Star targets, hard regression floors, subsystem measurement commands).
-5. For non-trivial architectural tradeoffs, new C shims/dependencies, or performance hypotheses, apply [empirical-research](../empirical-research/SKILL.md) first (read live code and run cheap read-only probes rather than guessing).
-6. For vertical slices spanning IPC, host proxy, and JS/TS layers, verify end-to-end **wire contracts & harness entrypoints** up front (for example, how `tools/wpt` or test harnesses attach stream IDs, whether IPC response frames carry every field conformance suites assert such as final redirect URLs, and ensuring producer stages include a minimal multi-record round-trip test).
-7. Check `git status --short` and `ls` at the repository root to note any existing untracked roadmaps or active sibling worktrees (`git worktree list`).
+5. Consult [design-principles](../design-principles/SKILL.md) (`P1`–`P12` and the strict tie-breaker hierarchy: Security & Memory Safety > Density & Cold Start > Compatibility & DX > Peak Throughput) and [project-goals](../project-goals/SKILL.md) (North-Star targets, hard regression floors, subsystem measurement commands).
+6. For non-trivial architectural tradeoffs, new C shims/dependencies, or performance hypotheses, apply [empirical-research](../empirical-research/SKILL.md) first (read live code and run cheap read-only probes rather than guessing).
+7. For vertical slices spanning IPC, host proxy, and JS/TS layers, verify end-to-end **wire contracts & harness entrypoints** up front (for example, how `tools/wpt` or test harnesses attach stream IDs, whether IPC response frames carry every field conformance suites assert such as final redirect URLs, and ensuring producer stages include a minimal multi-record round-trip test).
+8. Check `git status --short`, `ls plans/` (to see existing tracked and untracked roadmaps and determine the next 3-digit sequence number), and `git worktree list`.
 
 Ask targeted clarifying questions **only** if genuine scope or product ambiguity blocks decomposition (for example, whether a breaking ABI bump or funded Hetzner `benchbox` run is in scope). Otherwise proceed directly and record minor assumptions under **Findings, Decisions & Follow-Ups**.
 
 ---
 
-## Step 2 — Choose a Unique Untracked Filename
+## Step 2 — Choose a Unique Numbered Filename in `plans/`
 
-- Name the file `<TOPIC>_ROADMAP.md` in UPPER_SNAKE_CASE at the repository root (e.g., `OUTBOUND_FETCH_ROADMAP.md`, `LINUX_ISOLATION_ROADMAP.md`).
-- Verify uniqueness against the repo root directory listing. If a roadmap for the same topic already exists, ask whether to update it or disambiguate with a qualifier or date (e.g., `OUTBOUND_FETCH_V2_ROADMAP.md`).
-- Keep the file **untracked**: never `git add`, never commit, and do not add wildcard rules to `.gitignore` unless explicitly requested.
+- Create `plans/` at the repository root if it does not already exist.
+- Inspect all existing files in `plans/` (both tracked and untracked), take `max(existing NNN) + 1` zero-padded to 3 digits (starting at `001`), and append a concise lowercase `kebab-case` topic slug: `plans/NNN-<topic-slug>.md` (e.g., `plans/001-aot-performance.md`, `plans/002-outbound-fetch.md`).
+- Include `**Created:** YYYY-MM-DD` in the header metadata right above `**Goal:**` (add `**Completed:** YYYY-MM-DD` during the final stage).
+- Verify uniqueness against `plans/` before creating the file. If a roadmap for the same topic already exists, ask whether to update/continue it or allocate the next sequence number with a clarifying qualifier (e.g., `003-outbound-fetch-streaming.md`).
+- Keep the file **untracked while active**: do not `git add` or commit mid-flight during parallel wave execution, and do not add wildcard rules to `.gitignore` unless explicitly requested. Commit and land it on `origin/main` in the final stage upon completion.
 
 ---
 
@@ -86,34 +88,35 @@ Treat the roadmap as a **working document, not a prescriptive script**: tasks, `
    - Locking monotonic ratchets (if applicable)
    - Running [update-docs](../update-docs/SKILL.md) and [make-changes](../make-changes/SKILL.md) for user-facing changes
    - Passing scoped wave verification after the final rebase and confirming every job/test touched by the roadmap passes on `origin/main` CI
-   - Finalizing `<TOPIC>_ROADMAP.md` in place (**never deleting it**): ensure every completed task is `[x]` with its landed SHA (and any deferred or superseded tasks are clearly marked), record final verification/CI status and a brief wrap-up summary in **Agent Notes, Feedback & Plan Evolution**, and leave the file at the repo root for the user to inspect (noting any pre-existing/unrelated CI failure if `CI Gate` is red)
+   - Finalizing `plans/NNN-<topic-slug>.md` in place (ensure every completed task is `[x]` with its landed SHA, clearly label any deferred or superseded tasks, update the top banner to `COMPLETED`, set `**Completed:** YYYY-MM-DD`, record final verification/CI status, wrap-up summary, and discovered follow-ups in **Agent Notes, Feedback & Plan Evolution** and **Findings, Decisions & Follow-Ups**), and then **committing and landing `plans/NNN-<topic-slug>.md` on `origin/main`** so it stays in `plans/` as a permanent historical log for future agents
 
 ---
 
 ## Step 4 — Populate the Template & Self-Check
 
-Write the completed roadmap to `<repo-root>/<TOPIC>_ROADMAP.md` using [references/roadmap-template.md](./references/roadmap-template.md):
+Write the completed roadmap to `<repo-root>/plans/NNN-<topic-slug>.md` using [references/roadmap-template.md](./references/roadmap-template.md):
 
-1. Fill in the untracked working-document banner with the exact canonical absolute path.
+1. Fill in the working-document banner with the exact canonical path (`plans/NNN-<topic-slug>.md`) and set `**Created:** YYYY-MM-DD`.
 2. Pre-seed **Findings, Decisions & Follow-Ups** with key discoveries, constraints, or assumptions observed during Step 1, and leave **Agent Notes, Feedback & Plan Evolution** ready for agents to write into.
 3. Add a Mermaid `flowchart TD` **Dependency Graph** using `subgraph` blocks per stage and quoted node labels (e.g., `T11["1.1 Short Label"]`).
 
 Before finishing, run this self-check:
+- `NNN` is strictly `max(existing NNN in plans/) + 1` (zero-padded to 3 digits, starting at `001`) and the filename is unique lowercase `kebab-case`.
 - Every `Depends on:` edge matches the Mermaid diagram and the dependency graph is acyclic.
 - Every path in `Touch scope:` exists in the repository or is explicitly labeled `*(new)*`.
 - No two tasks inside the same Parallel Group silently collide on an uncoordinated hotspot file.
 - Every `Verify:` command matches a real `Makefile` target, `blood test`, or built tool under `.cache/`.
-- `git status --short` shows `?? <TOPIC>_ROADMAP.md` (untracked) and zero unintended edits to tracked files.
+- `git status --short` shows `?? plans/NNN-<topic-slug>.md` (untracked while active) and zero unintended edits to tracked files.
 
 ---
 
 ## Step 5 — Deliver Summary & Orchestrator Launch Prompt
 
 Respond concisely with:
-1. A clickable `file://` link to `<repo-root>/<TOPIC>_ROADMAP.md`.
+1. A clickable `file://` link to `<repo-root>/plans/NNN-<topic-slug>.md`.
 2. A short overview: number of stages/tasks, parallel capacity, and critical path.
 3. A ready-to-paste launch prompt the user can pass to an orchestrator agent with `/goal`, instructing it to:
-   - Read `<repo-root>/<TOPIC>_ROADMAP.md`, `.agents/skills/parallel-swarm/SKILL.md`, and `.agents/skills/land-changes/SKILL.md`.
-   - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), treating `<repo-root>/<TOPIC>_ROADMAP.md` as a writable living working document — updating checkboxes, claim tags, and landed SHAs, posting cross-agent notes, feedback, and plan adjustments in **Agent Notes, Feedback & Plan Evolution**, and evolving tasks when discoveries warrant (while respecting `AGENTS.md` guardrails).
+   - Read `<repo-root>/plans/NNN-<topic-slug>.md`, `.agents/skills/parallel-swarm/SKILL.md`, and `.agents/skills/land-changes/SKILL.md`.
+   - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), treating `<repo-root>/plans/NNN-<topic-slug>.md` as a writable living working document — keeping it untracked while active, updating checkboxes, claim tags, and landed SHAs, posting cross-agent notes, feedback, and plan adjustments in **Agent Notes, Feedback & Plan Evolution**, and evolving tasks when discoveries warrant (while respecting `AGENTS.md` guardrails).
    - Land cohesive waves onto `origin/main` after scoped wave verification and a 2-auditor adversarial pass (leaving full-workspace CI checks to `origin/main` CI), posting concise, high-signal milestone updates in the main thread on landed waves, measurable wins, and notable audit catches rather than repetitive waiting or verification chatter.
-   - Leave `<repo-root>/<TOPIC>_ROADMAP.md` in place when finished (**do not delete it**), finalized with `[x]` statuses, landed SHAs, CI status, and a wrap-up summary so the user can inspect what was done.
+   - Finalize `<repo-root>/plans/NNN-<topic-slug>.md` on completion (updating the banner to `COMPLETED`, adding `**Completed:** YYYY-MM-DD`, `[x]` statuses, landed SHAs, CI status, wrap-up summary, and discovered findings/follow-ups), then **commit and land it in `plans/` on `origin/main`** as a permanent historical log for future agents.

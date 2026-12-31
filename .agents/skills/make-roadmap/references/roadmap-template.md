@@ -1,16 +1,17 @@
 # Multi-Agent Working Roadmap Template
 
-Use this template when creating `<repo-root>/<TOPIC>_ROADMAP.md`. Replace all `<...>` placeholders with concrete, verified repo paths, task IDs, commands, and constraints. Remove these two instruction lines from the generated file.
+Use this template when creating `<repo-root>/plans/NNN-<topic-slug>.md`. Replace all `<...>` placeholders with concrete, verified repo paths, task IDs, commands, and constraints. Remove these two instruction lines from the generated file.
 
-> Note: Links inside the generated `<TOPIC>_ROADMAP.md` are relative to the repository root (for example, `.agents/skills/parallel-swarm/SKILL.md`).
+> Note: Keep repository-root paths inside backticks (for example, `.agents/skills/parallel-swarm/SKILL.md`). If using Markdown links from inside `plans/`, prefix them with `../`.
 
 ```markdown
-# <Topic Title> — Working Multi-Agent Roadmap
+# <Topic Title> — Multi-Agent Roadmap
 
-> **UNTRACKED WORKING DOCUMENT — DO NOT COMMIT (AND DO NOT DELETE ON COMPLETION).**
-> Never `git add` or commit `<repo-root>/<TOPIC>_ROADMAP.md` (avoid `git add -A` / `git add .` in the primary checkout). This is a **living, writable working document** — not a rigid spec — where agents should post notes and feedback for other agents and evolve tasks, scope, or ordering as needed (while respecting `AGENTS.md` guardrails). Leave this file in place when work finishes so the user can inspect what was done.
-> Related context / research: `<optional absolute path or doc link, or remove this line>`
+> **IN-PROGRESS WORKING ROADMAP — KEEP UNTRACKED WHILE ACTIVE, THEN COMMIT TO `plans/` ON COMPLETION.**
+> Do not `git add` or commit `<repo-root>/plans/NNN-<topic-slug>.md` mid-flight during parallel waves (avoid `git add -A` / `git add .` in the primary checkout). This is a **living, writable working document** — not a rigid spec — where agents post notes, feedback, and plan adjustments as work progresses (while respecting `AGENTS.md` guardrails). Once all work lands in Stage <N>, update this banner to `COMPLETED`, record `**Completed:** YYYY-MM-DD`, finalize the wrap-up summary and findings, and commit this file to `main` as a permanent historical log for future agents.
+> Related context / research: `<optional path or doc link, or remove this line>`
 
+**Created:** <YYYY-MM-DD> <!-- Add `| **Completed:** <YYYY-MM-DD>` during Stage <N> wrap-up -->
 **Goal:** <1–2 sentences describing the concrete outcome and acceptance bar.>
 **Non-Goals / Deferred:** <Explicitly list out-of-scope items so agents do not drift.>
 
@@ -19,11 +20,11 @@ Use this template when creating `<repo-root>/<TOPIC>_ROADMAP.md`. Replace all `<
 ## Multi-Agent Coordination Protocol (Read First)
 
 ### 1. Writable Living Document (Single Canonical Copy)
-- There is **one** source of truth for task claims, status, notes, and findings: **`<repo-root>/<TOPIC>_ROADMAP.md`**.
+- While active, there is **one** source of truth for task claims, status, notes, and findings: **`<repo-root>/plans/NNN-<topic-slug>.md`**.
 - Always read and update **this exact path** — never edit a copy inside a sibling worktree.
 - If a subagent is sandboxed to its own worktree, the **orchestrator** updates this file on its behalf immediately on dispatch and on landing.
 - Re-read the relevant lines immediately before editing a checkbox or appending a note/finding so sibling updates are not clobbered.
-- **Writable by agents:** Treat this document as a shared workspace, not a read-only spec. Actively write handoff notes, gotchas, review feedback, and plan adjustments into **Agent Notes, Feedback & Plan Evolution** so peer and downstream agents benefit.
+- **Writable by agents:** Treat this document as a shared workspace, not a read-only spec. Actively write handoff notes, gotchas, review feedback, and plan adjustments into **Agent Notes, Feedback & Plan Evolution** so peer and downstream agents (and future readers once committed to `plans/`) benefit.
 - **Evolve the plan as needed:** Tasks, `Touch scope:`, and deliverables are a concrete starting plan, not a prescriptive contract. When live code reveals a cleaner design, missing prerequisite, or obsolete task, update the roadmap in place (split, merge, add, reorder, or mark superseded tasks) and log a short note explaining why under **Agent Notes, Feedback & Plan Evolution**.
 
 ### 2. Checkbox & Claim Syntax
@@ -77,7 +78,7 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 - **Cross-stage pipelining:** Start disjoint/greenfield next-stage tasks while the current wave is auditing/verifying.
 - **Context hygiene (`< 200K` tokens):** Run `/compact` at wave/stage boundaries after updating this board.
 - **Terse worker replies (`<= 15` lines):** Return only `status`, `commit SHA`, `diff stat`, `checks & bin/jam size`, and `blockers`.
-- Because `<TOPIC>_ROADMAP.md` is untracked, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name. Never run `git checkout --` or `git reset` in a shared primary checkout with concurrent sessions, and never touch unrelated untracked roadmaps or dirty files.
+- Because `plans/NNN-<topic-slug>.md` stays untracked until Stage `<N>`, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name. Never run `git checkout --` or `git reset` in a shared primary checkout with concurrent sessions, and never touch unrelated untracked roadmaps or dirty files.
 
 ---
 
@@ -142,14 +143,14 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 ## Stage <N> — Final Validation, Ratchet Lock-In & Wrap-Up
 *Sequential closing gate after all implementation stages land.*
 
-- [ ] **<N>.1 Lock ratchets, update docs/changelog, verify & finalize roadmap**
+- [ ] **<N>.1 Lock ratchets, update docs/changelog, verify & commit completed roadmap**
   - **Depends on:** <All prior required task IDs>
-  - **Touch scope:** `<ratchet.json if tightening>`, `docs/` *(via `.agents/skills/update-docs/SKILL.md`)*, `.changes/` *(via `.agents/skills/make-changes/SKILL.md` if user-facing)*
+  - **Touch scope:** `<ratchet.json if tightening>`, `docs/` *(via `.agents/skills/update-docs/SKILL.md`)*, `.changes/` *(via `.agents/skills/make-changes/SKILL.md` if user-facing)*, `plans/NNN-<topic-slug>.md` *(finalize and commit)*
   - **Deliverables:**
     - Tighten applicable monotonic ratchets (never loosen).
     - Update affected docs and add `.changes/` entry if user-facing.
     - Pass scoped verification covering changed files cleanly after final rebase and confirm every job/test touched by this roadmap passes on `origin/main` CI.
-    - Finalize `<repo-root>/<TOPIC>_ROADMAP.md` in place (**do not delete it**): ensure all completed tasks are `[x]` with landed SHAs (and any deferred or superseded tasks are clearly labeled), record final verification/CI status and a brief wrap-up summary in **Agent Notes, Feedback & Plan Evolution**, and leave the file intact for user inspection.
+    - Finalize `plans/NNN-<topic-slug>.md` in place: ensure all completed tasks are `[x]` with landed SHAs (and any deferred or superseded tasks are clearly labeled), update the banner to `COMPLETED`, set `**Completed:** <YYYY-MM-DD>`, record final verification/CI status, wrap-up summary, and discovered follow-ups in **Agent Notes, Feedback & Plan Evolution**, and **commit and land `plans/NNN-<topic-slug>.md` on `origin/main`** as a permanent historical log for future agents.
   - **Verify:** `<scoped verification command(s) for final diff>` + confirm `origin/main` CI green
 
 ---

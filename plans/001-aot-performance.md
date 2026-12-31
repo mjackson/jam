@@ -1,8 +1,9 @@
 # AOT & Runtime Performance — Multi-Agent Roadmap
 
-> **COMPLETED MULTI-AGENT ROADMAP** — Archived at `plans/aot-performance-roadmap.md`.
+> **COMPLETED MULTI-AGENT ROADMAP** — Archived at `plans/001-aot-performance.md`.
 > Executed across Stages 1–5 with all 16/16 tasks landed on `origin/main`. Historical coordination notes and task specifications are preserved below.
 
+**Created:** 2026-12-31 | **Completed:** 2026-12-31
 **Goal:** Close HTTP throughput and compiler/runtime specialization gaps across all 10 benchmark workloads (`hello`, `webapi`, `router_json`, `compute`, `scoring`, `hybrid_mix`, `zod`, `preact_ssr`, `hono`, `js_heavy`, both 1-worker and 6-worker) from baseline `289394a` (HEAD `2ee95eb`) while strictly preserving Jam's process-isolated security architecture (`P1`–`P12`), **100% total AOT compilation** (`138/138` AOT conformance, `0` bailouts, `0` narrow Jam-only fast lanes), `< 1 ms` steady-state cold start, `3.5–7.6 MiB` PSS worker density, `0` ASan/UBSan/LSan leaks, `10/10` real-world apps, `332/332` WPT pass files (`36,199+` subtests), `>= 98%` Test262, `<= 12,000` first-party C LOC, and `scripts/binary_size_budgets.json`.
 
 **Non-Goals / Deferred:**
@@ -16,7 +17,7 @@
 ## Multi-Agent Coordination Protocol (Read First)
 
 ### 1. Writable Living Document (Single Canonical Copy)
-- There is **one** source of truth for task claims, status, notes, and findings: **`plans/aot-performance-roadmap.md`**.
+- There is **one** source of truth for task claims, status, notes, and findings: **`plans/001-aot-performance.md`**.
 - Always read and update **this exact path** — never edit a copy inside a sibling worktree.
 - If a subagent is sandboxed to its own worktree, the **orchestrator** updates this file on its behalf immediately on dispatch and on landing.
 - Re-read the relevant lines immediately before editing a checkbox or appending a note/finding so sibling updates are not clobbered.
@@ -401,7 +402,7 @@ git -C /Users/michael/Projects/jam branch -D aot-perf-<id>-<slug>
 
 - [x] **5.1 Paired Isolated Linux `benchbox` Verification (`ccx33`) vs. `289394a`** (verified: `289394a` → `48f8d89` on Hetzner `ccx33`, `jam-blood-475f8f061c02` deleted, `checksums.txt` OK, `16,109,195` HTTP 200s)
   - **Depends on:** `3.4`, `4.1`, `4.2`
-  - **Touch scope:** `plans/aot-performance-roadmap.md` *(Measurements & Evidence table only)*
+  - **Touch scope:** `plans/001-aot-performance.md` *(Measurements & Evidence table only)*
   - **Deliverables:**
     - **Pre-authorized by `/goal`** per `.agents/skills/run-benchmark/SKILL.md`: provision a temporary Hetzner Cloud `ccx33` server via `bench/box/benchbox` with mandatory **`JAM_BENCH_BOX_TTL_HOURS=2`**, wrapped in an **unconditional `EXIT` destroy trap**, maintaining strict `HCLOUD_TOKEN` secrecy (never print, log, or commit). Stop early ONLY under Autonomous Early-Stop Rule (1) if `HCLOUD_TOKEN` is missing/invalid or the Hetzner Cloud API fails.
     - Run paired isolated Linux `bench/box/benchbox` HTTP A/B (`http-ab`), density (`density-ab`), and cold-start suites comparing final `main` against baseline `289394a` across all 10 workloads (`hello`, `webapi`, `router_json`, `compute`, `scoring`, `hybrid_mix`, `zod`, `preact_ssr`, `hono`, `js_heavy`, both 1w and 6w).
@@ -411,12 +412,12 @@ git -C /Users/michael/Projects/jam branch -D aot-perf-<id>-<slug>
 
 - [x] **5.2 Tighten Monotonic Ratchets, Update Docs & Release Notes, Verify CI & Finalize Roadmap** (landed: 746f70d; CI `53054092886`: 6/7 jobs green, `Sanitizers (linux-arm64)` passed ASan `571/571` + UBSan `571/571` before teardown cancel by unrelated push `7de97c8`)
   - **Depends on:** `5.1`
-  - **Touch scope:** `tools/aot_conformance/ratchet.json` *(tighten only)*, `tools/wpt/ratchet.json` *(tighten only if new WPT coverage added)*, `docs/` *(via `.agents/skills/update-docs/SKILL.md`)*, `.changes/` *(via `.agents/skills/make-changes/SKILL.md`)*, `plans/aot-performance-roadmap.md` *(finalize in place)*
+  - **Touch scope:** `tools/aot_conformance/ratchet.json` *(tighten only)*, `tools/wpt/ratchet.json` *(tighten only if new WPT coverage added)*, `docs/` *(via `.agents/skills/update-docs/SKILL.md`)*, `.changes/` *(via `.agents/skills/make-changes/SKILL.md`)*, `plans/001-aot-performance.md` *(finalize in place)*
   - **Deliverables:**
     - Add targeted AOT conformance cases for Stage 1–4 features (0-await async sync construction, `.d.ts`/ES5 shapes, 4-way PIC, fast arrays, arena collections, guard hoisting with real shape checks, tail calls) and tighten `tools/aot_conformance/ratchet.json` monotonically (maintaining `max_hybrid_thunk_cases: 0`, `max_hybrid_cases: 0`); never loosen any ratchet or ceiling.
     - Update affected documentation in `docs/` (AOT compiler pipeline, ABI v6 layout, SHM header transport, hot-path Blood Web builtin kernels, benchmark results) per `.agents/skills/update-docs/SKILL.md` and add `.changes/[minor|patch].<slug>.md` release note(s) per `.agents/skills/make-changes/SKILL.md`.
     - Pass scoped verification cleanly after final rebase and confirm `origin/main` CI (Linux x64/arm64 + macOS, ASan/UBSan/LSan, E2E apps, binary size budgets) is green.
-    - Finalize `plans/aot-performance-roadmap.md` **in place**: verify all completed tasks are `[x]` with landed SHAs and fill in **Wrap-Up Summary** with final CI & benchmark status.
+    - Finalize `plans/001-aot-performance.md` **in place**: verify all completed tasks are `[x]` with landed SHAs and fill in **Wrap-Up Summary** with final CI & benchmark status.
   - **Verify:** `python3 scripts/check_ratchets.py --monotonic-only --base origin/main && make check-c && make check-builtins && make check-ratchets && make changes-validate && make test-apps && make package && make check-size` + confirm `origin/main` CI green
 
 ---
