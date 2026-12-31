@@ -624,6 +624,7 @@ struct JamWorkerRt {
     JamFrameEntry *owned_frames;
     JamQjsThunkEntry *owned_thunks;
     JamIcSlot *ic_table;
+    JamAotShapeDesc *owned_shapes;
     uint8_t *image_base;
     size_t image_code_size;
     size_t image_map_len;
@@ -1136,7 +1137,16 @@ JamWorkerRt *jam_worker_rt_open(
     rt->owned_desc.shape_count = shape_count;
     rt->owned_desc.reserved_v5 = 0u;
     rt->owned_desc.module_init_fn = NULL;
-    if (shape_count > 0u) { jam_worker_rt_close(rt, -1); return NULL; }
+    if (shape_count > 0u) {
+        if (!(rt->owned_shapes = (JamAotShapeDesc *)calloc(shape_count, sizeof(JamAotShapeDesc)))) { jam_worker_rt_close(rt, -1); return NULL; }
+        for (uint32_t i = 0; i < shape_count; i++) {
+            const uint8_t *sp = ro_base + shape_ro_off + (size_t)i * 40u;
+            uint32_t fc = jam_rd_u32(sp + 4);
+            if (fc > 4096u || jam_rd_u64(sp + 16) || jam_rd_u64(sp + 24) || jam_rd_u64(sp + 32)) { jam_worker_rt_close(rt, -1); return NULL; }
+            rt->owned_shapes[i] = (JamAotShapeDesc){ jam_rd_u32(sp), fc, jam_rd_u32(sp + 8), jam_rd_u32(sp + 12), NULL, NULL, NULL };
+        }
+        rt->owned_desc.shape_table = rt->owned_shapes;
+    }
     if (mod_init_off != JAM_IMAGE_NONE_U32) { void *mp = image_base + mod_init_off; memcpy(&rt->owned_desc.module_init_fn, &mp, sizeof(JamModuleInitFn)); }
     if (ic_site_count > 0u) { rt->ic_table = (JamIcSlot *)calloc(ic_site_count, sizeof(JamIcSlot)); if (!rt->ic_table) { jam_worker_rt_close(rt, -1); return NULL; } }
 
@@ -1229,6 +1239,7 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
         free(rt->owned_thunks);
         free(rt->owned_frames);
         free(rt->ic_table);
+        free(rt->owned_shapes);
         if (rt->image_base && rt->image_map_len > 0u) {
             munmap(rt->image_base, rt->image_map_len);
         }

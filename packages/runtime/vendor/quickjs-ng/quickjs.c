@@ -455,7 +455,14 @@ struct JSRuntime {
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
+    uint16_t aot_proto_epoch;
 };
+
+static inline void js_aot_bump_proto_epoch(JSRuntime *rt)
+{
+    uint16_t next = (uint16_t)(rt->aot_proto_epoch + 1u);
+    rt->aot_proto_epoch = next ? next : 1u;
+}
 
 typedef struct JSStackFrame {
     struct JSStackFrame *prev_frame; /* NULL if first stack frame */
@@ -2443,6 +2450,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->gc_zero_ref_count_list);
     init_list_head(&rt->immortal_gc_obj_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
+    rt->aot_proto_epoch = 1u;
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     init_list_head(&rt->string_list);
@@ -6072,8 +6080,10 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh = get_shape_from_alloc(sh_alloc, hash_size);
     JS_REF_COUNT(sh) = 1;
     add_gc_object(rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
-    if (proto)
+    if (proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, proto));
+        proto->is_prototype = true;
+    }
     sh->proto = proto;
     // prop_hash_end() depends on prop_hash_mask
     sh->prop_hash_mask = hash_size - 1;
@@ -6355,6 +6365,7 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     sh->prop_count = j;
 
     p->shape = sh;
+    js_aot_bump_proto_epoch(ctx->rt);
     js_free(ctx, get_alloc_from_shape(old_sh));
 
     /* reduce the size of the object properties */
@@ -9511,6 +9522,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (sh->proto)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     sh->proto = proto;
+    js_aot_bump_proto_epoch(ctx->rt);
     if (proto)
         proto->is_prototype = true;
     if (p->is_prototype) {
@@ -10911,6 +10923,7 @@ static JSProperty *add_property(JSContext *ctx,
     JSShape *sh, *new_sh;
 
     if (unlikely(p->is_prototype)) {
+        js_aot_bump_proto_epoch(ctx->rt);
         /* track addition of small integer properties to
            Array.prototype and Object.prototype */
         if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
@@ -11059,6 +11072,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
                 sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
                 compact_properties(ctx, p);
             }
+            if (unlikely(p->is_prototype))
+                js_aot_bump_proto_epoch(ctx->rt);
             return true;
         }
         lpr = pr;
@@ -11353,6 +11368,8 @@ retry:
         if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
                                   JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
             /* fast case */
+            if (unlikely(p1->is_prototype))
+                js_aot_bump_proto_epoch(ctx->rt);
             set_value(ctx, &pr->u.value, val);
             return true;
         } else if (prs->flags & JS_PROP_LENGTH) {
@@ -12158,6 +12175,8 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                                                      prs->flags & ~JS_PROP_WRITABLE))
                             return -1;
                     }
+                    if (unlikely(p->is_prototype))
+                        js_aot_bump_proto_epoch(ctx->rt);
                     return res;
                 } else {
                     if (flags & JS_PROP_HAS_VALUE) {
@@ -12181,6 +12200,8 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
         if (js_update_property_flags(ctx, p, &prs,
                                      (prs->flags & ~mask) | (flags & mask)))
             return -1;
+        if (unlikely(p->is_prototype))
+            js_aot_bump_proto_epoch(ctx->rt);
         return true;
     }
 
@@ -66167,22 +66188,94 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef free
 #undef realloc
 
-/* Jam AOT v5 safe stubs (full implementations land in Stage 1 Task 1.1). */
+/* Jam AOT v5 engine contract (AOTObject / non-patching ICs / ECMA-262 ops). */
+static inline int js_aot_ic_hit(JSContext *ctx, const JSAotIcSlot *slot, JSObject *p) {
+    return slot && !p->is_exotic && p->prop &&
+        p->shape == (JSShape *)slot->shape &&
+        slot->kind == 1u &&
+        slot->proto_epoch == ctx->rt->aot_proto_epoch &&
+        slot->prop_idx < (uint32_t)p->shape->prop_count;
+}
 uint16_t JS_AotProtoEpoch(JSContext *ctx) {
-    (void)ctx;
-    return 0u;
+    return (ctx && ctx->rt) ? ctx->rt->aot_proto_epoch : 0u;
 }
 JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name) {
-    (void)slot;
-    return name ? JS_GetPropertyStr(ctx, obj, name) : JS_UNDEFINED;
+    if (!ctx || !ctx->rt) return JS_UNDEFINED;
+    if (JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (likely(js_aot_ic_hit(ctx, slot, p))) {
+            JSShapeProperty *prs = &get_shape_prop(p->shape)[slot->prop_idx];
+            if (likely(prs->atom != JS_ATOM_NULL &&
+                       (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)) == JS_PROP_NORMAL)) {
+                return JS_DupValue(ctx, p->prop[slot->prop_idx].u.value);
+            }
+        }
+    }
+    if (!name) return JS_UNDEFINED;
+    JSAtom atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+    JSValue res = JS_GetProperty(ctx, obj, atom);
+    if (!JS_IsException(res) && slot && JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (!p->is_exotic) {
+            JSProperty *pr = NULL;
+            JSShapeProperty *prs = find_own_property(&pr, p, atom);
+            if (prs && prs->atom != JS_ATOM_NULL &&
+                (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)) == JS_PROP_NORMAL) {
+                slot->shape = p->shape;
+                slot->prop_idx = (uint32_t)(prs - get_shape_prop(p->shape));
+                slot->kind = 1u;
+                slot->proto_epoch = ctx->rt->aot_proto_epoch;
+            } else if (slot->shape == p->shape) {
+                slot->kind = 0u;
+            }
+        }
+    }
+    JS_FreeAtom(ctx, atom);
+    return res;
 }
 int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val) {
-    (void)slot;
     if (!name) {
         JS_ThrowTypeError(ctx, "AOT property name is null");
         return -1;
     }
-    return JS_SetPropertyStr(ctx, obj, name, JS_DupValue(ctx, val));
+    if (!ctx || !ctx->rt) return -1;
+    if (JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (likely(js_aot_ic_hit(ctx, slot, p))) {
+            JSShapeProperty *prs = &get_shape_prop(p->shape)[slot->prop_idx];
+            if (likely(prs->atom != JS_ATOM_NULL &&
+                       (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE)) {
+                if (unlikely(p->is_prototype))
+                    js_aot_bump_proto_epoch(ctx->rt);
+                JSValue old = p->prop[slot->prop_idx].u.value;
+                p->prop[slot->prop_idx].u.value = JS_DupValue(ctx, val);
+                JS_FreeValue(ctx, old);
+                return 1;
+            }
+        }
+    }
+    JSAtom atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL) return -1;
+    int ret = JS_SetProperty(ctx, obj, atom, JS_DupValue(ctx, val));
+    if (ret > 0 && slot && JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (!p->is_exotic) {
+            JSProperty *pr = NULL;
+            JSShapeProperty *prs = find_own_property(&pr, p, atom);
+            if (prs && prs->atom != JS_ATOM_NULL &&
+                (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE) {
+                slot->shape = p->shape;
+                slot->prop_idx = (uint32_t)(prs - get_shape_prop(p->shape));
+                slot->kind = 1u;
+                slot->proto_epoch = ctx->rt->aot_proto_epoch;
+            } else if (slot->shape == p->shape) {
+                slot->kind = 0u;
+            }
+        }
+    }
+    JS_FreeAtom(ctx, atom);
+    return ret;
 }
 JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv) {
     JSValue fn = JS_AotIcGet(ctx, slot, recv, name);
@@ -66192,8 +66285,19 @@ JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv,
     return res;
 }
 JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc) {
-    (void)shape_desc;
-    return JS_NewObject(ctx);
+    JSValue obj = JS_NewObject(ctx);
+    if (JS_IsException(obj) || !shape_desc || shape_desc->field_count == 0u || !shape_desc->field_names) {
+        return obj;
+    }
+    for (uint32_t i = 0; i < shape_desc->field_count; i++) {
+        const char *fname = shape_desc->field_names[i];
+        if (!fname) continue;
+        if (JS_DefinePropertyValueStr(ctx, obj, fname, JS_UNDEFINED, JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+    }
+    return obj;
 }
 JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic) {
     if (!fn) return JS_UNDEFINED;
@@ -66203,12 +66307,64 @@ JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, i
     return JS_NewCClosure(ctx, fn, "", NULL, arity, magic, env);
 }
 JSValue JS_AotBinOp(JSContext *ctx, uint32_t op, JSValueConst lhs, JSValueConst rhs) {
-    (void)op; (void)lhs; (void)rhs;
-    return JS_ThrowInternalError(ctx, "AOT binop stub");
+    if (op == 18u) return js_bool(js_strict_eq(ctx, lhs, rhs));
+    if (op == 19u) return js_bool(!js_strict_eq(ctx, lhs, rhs));
+    if (op > 21u) return JS_ThrowInternalError(ctx, "invalid AOT binop %u", op);
+    JSValue ops[2] = { JS_DupValue(ctx, lhs), JS_DupValue(ctx, rhs) };
+    int rc;
+    switch (op) {
+    case 0u:  rc = js_add_slow(ctx, ops + 2); break;
+    case 1u:  rc = js_binary_arith_slow(ctx, ops + 2, OP_sub); break;
+    case 2u:  rc = js_binary_arith_slow(ctx, ops + 2, OP_mul); break;
+    case 3u:  rc = js_binary_arith_slow(ctx, ops + 2, OP_div); break;
+    case 4u:  rc = js_binary_arith_slow(ctx, ops + 2, OP_mod); break;
+    case 5u:  rc = js_binary_arith_slow(ctx, ops + 2, OP_pow); break;
+    case 6u:  rc = js_binary_logic_slow(ctx, ops + 2, OP_and); break;
+    case 7u:  rc = js_binary_logic_slow(ctx, ops + 2, OP_or); break;
+    case 8u:  rc = js_binary_logic_slow(ctx, ops + 2, OP_xor); break;
+    case 9u:  rc = js_binary_logic_slow(ctx, ops + 2, OP_shl); break;
+    case 10u: rc = js_binary_logic_slow(ctx, ops + 2, OP_sar); break;
+    case 11u: rc = js_shr_slow(ctx, ops + 2); break;
+    case 12u: rc = js_relational_slow(ctx, ops + 2, OP_lt); break;
+    case 13u: rc = js_relational_slow(ctx, ops + 2, OP_lte); break;
+    case 14u: rc = js_relational_slow(ctx, ops + 2, OP_gt); break;
+    case 15u: rc = js_relational_slow(ctx, ops + 2, OP_gte); break;
+    case 16u: rc = js_eq_slow(ctx, ops + 2, false); break;
+    case 17u: rc = js_eq_slow(ctx, ops + 2, true); break;
+    case 20u:
+        rc = js_operator_in(ctx, ops + 2);
+        if (rc) { JS_FreeValue(ctx, ops[0]); JS_FreeValue(ctx, ops[1]); }
+        break;
+    default: /* 21u */
+        rc = js_operator_instanceof(ctx, ops + 2);
+        if (rc) { JS_FreeValue(ctx, ops[0]); JS_FreeValue(ctx, ops[1]); }
+        break;
+    }
+    return rc ? JS_EXCEPTION : ops[0];
 }
 JSValue JS_AotUnOp(JSContext *ctx, uint32_t op, JSValueConst src) {
-    (void)op; (void)src;
-    return JS_ThrowInternalError(ctx, "AOT unop stub");
+    JSValue op1;
+    int b;
+    switch (op) {
+    case 0u:
+        op1 = JS_DupValue(ctx, src);
+        return js_unary_arith_slow(ctx, &op1 + 1, OP_neg) ? JS_EXCEPTION : op1;
+    case 1u:
+        op1 = JS_DupValue(ctx, src);
+        return js_unary_arith_slow(ctx, &op1 + 1, OP_plus) ? JS_EXCEPTION : op1;
+    case 2u:
+        b = JS_ToBool(ctx, src);
+        return b < 0 ? JS_EXCEPTION : js_bool(!b);
+    case 3u:
+        op1 = JS_DupValue(ctx, src);
+        return js_not_slow(ctx, &op1 + 1) ? JS_EXCEPTION : op1;
+    case 4u:
+        return JS_AtomToString(ctx, (JSAtom)js_operator_typeof(ctx, src));
+    case 5u:
+        return JS_UNDEFINED;
+    default:
+        return JS_ThrowInternalError(ctx, "invalid AOT unop %u", op);
+    }
 }
 JSValue JS_AotCall(JSContext *ctx, JSValueConst callee, JSValueConst this_val, int argc, JSValueConst *argv) {
     return JS_Call(ctx, callee, this_val, argc, argv);
