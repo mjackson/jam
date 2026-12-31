@@ -1,0 +1,418 @@
+namespace jam_runtime
+
+// Pure-Blood finite state machine for outbound HTTP/HTTPS egress connections.
+// Models lifecycle phases, generational kqueue/epoll ConnToken identity,
+// bidirectional request/response flow-control credit windows, bounded redirects,
+// error/abort reason tracking, and cancel-from-any-state teardown.
+//
+// Phase transitions:
+//   Idle         -> Resolving
+//   Resolving    -> Connecting
+//   Connecting   -> TlsHandshake  (when is_tls)
+//   Connecting   -> SendingHead   (when !is_tls)
+//   TlsHandshake -> SendingHead
+//   SendingHead  -> SendingBody   (when has_req_body && !req_body_eof)
+//   SendingHead  -> ReadingHead   (when !has_req_body || req_body_eof)
+//   SendingBody  -> ReadingHead   (on request body EOF, allowed at 0 send credit)
+//   ReadingHead  -> Resolving     (redirect when redirect_hops < max_redirects)
+//   ReadingHead  -> ReadingBody   (when response has body)
+//   ReadingHead  -> Done          (zero-body response: 204/304/HEAD)
+//   ReadingBody  -> Done          (on response body EOF, allowed at 0 recv credit)
+//   non-terminal -> Aborted       (egress_sm_abort from any non-terminal state)
+//   active       -> Failed        (egress_sm_fail from any active state)
+//
+// Terminal states (`Done | Aborted | Failed`) are strictly absorbing for a
+// single request lifecycle; reusing a slot requires explicit `egress_sm_recycle`
+// which bumps the non-zero 24-bit generation counter.
+
+pub const TOKEN_KIND_EGRESS: u8 = 8u8
+
+pub const EGRESS_REASON_NONE: u32 = 0u32
+pub const EGRESS_REASON_ABORTED: u32 = 1u32
+pub const EGRESS_REASON_TIMEOUT: u32 = 2u32
+pub const EGRESS_REASON_CANCELLED: u32 = 3u32
+
+pub const EGRESS_ERR_NONE: u32 = 0u32
+pub const EGRESS_ERR_DNS: u32 = 1u32
+pub const EGRESS_ERR_CONNECT: u32 = 2u32
+pub const EGRESS_ERR_TLS: u32 = 3u32
+pub const EGRESS_ERR_SEND: u32 = 4u32
+pub const EGRESS_ERR_RECV: u32 = 5u32
+pub const EGRESS_ERR_PROTOCOL: u32 = 6u32
+pub const EGRESS_ERR_TOO_MANY_REDIRECTS: u32 = 7u32
+pub const EGRESS_ERR_POOL_RESET: u32 = 8u32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EgressPhase {
+    Idle,
+    Resolving,
+    Connecting,
+    TlsHandshake,
+    SendingHead,
+    SendingBody,
+    ReadingHead,
+    ReadingBody,
+    Done,
+    Aborted,
+    Failed,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EgressReqSpec {
+    pub is_tls: bool
+    pub has_req_body: bool
+    pub initial_req_credit: u32
+    pub initial_res_credit: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EgressConnSm {
+    pub slot: u32
+    pub gen: u32
+    pub phase: EgressPhase
+    pub is_tls: bool
+    pub has_req_body: bool
+    pub has_res_body: bool
+    pub redirect_hops: u8
+    pub max_redirects: u8
+    pub req_send_credit: u32
+    pub res_recv_credit: u32
+    pub req_body_eof: bool
+    pub res_body_eof: bool
+    pub active: bool
+    pub dns_inflight: bool
+    pub conn_open: bool
+    pub tls_active: bool
+    pub abort_reason: u32
+    pub error_code: u32
+}
+
+// ---- Generational TOKEN_KIND_EGRESS helpers (matching http_host.blood layout) ----
+
+pub fn egress_next_nonzero_gen(g: u32) -> u32 {
+    let n = (g + 1u32) & 0xFFFFFFu32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+pub fn egress_token_pack(gen: u32, slot: u32) -> u64
+    requires (gen & 0xFFFFFFu32) != 0u32
+{
+    conn_token_pack(TOKEN_KIND_EGRESS, gen, slot)
+}
+
+pub fn egress_token_is_egress(tok: u64) -> bool {
+    conn_token_kind(tok) == TOKEN_KIND_EGRESS
+}
+
+pub fn egress_token_gen(tok: u64) -> u32 {
+    conn_token_gen(tok)
+}
+
+pub fn egress_token_slot(tok: u64) -> u32 {
+    conn_token_slot(tok)
+}
+
+pub fn egress_token_matches(sm: EgressConnSm, tok: u64) -> bool {
+    let g = sm.gen & 0xFFFFFFu32
+    if g == 0u32 { return false }
+    egress_token_is_egress(tok)
+        && conn_token_gen(tok) == g
+        && conn_token_slot(tok) == sm.slot
+}
+
+pub fn egress_sm_matches_live_token(sm: EgressConnSm, tok: u64) -> bool {
+    egress_sm_is_active(sm) && egress_token_matches(sm, tok)
+}
+
+// ---- Phase predicates & state helpers ----
+
+pub fn egress_sm_is_terminal(phase: EgressPhase) -> bool {
+    phase == .Done || phase == .Aborted || phase == .Failed
+}
+
+pub fn egress_sm_is_active(sm: EgressConnSm) -> bool {
+    sm.phase != .Idle && !egress_sm_is_terminal(sm.phase)
+}
+
+priv fn egress_sm_clear_active_and_credits(mut sm: EgressConnSm) {
+    sm.req_send_credit = 0u32
+    sm.res_recv_credit = 0u32
+    sm.active = false
+    sm.dns_inflight = false
+    sm.conn_open = false
+    sm.tls_active = false
+}
+
+priv fn egress_saturating_add_u32(a: u32, b: u32) -> u32 {
+    let max_u32 = 0xFFFFFFFFu32
+    if b > max_u32 - a { max_u32 } else { a + b }
+}
+
+pub fn egress_sm_new(slot: u32, gen: u32, max_redirects: u8) -> EgressConnSm
+    requires (gen & 0xFFFFFFu32) != 0u32
+{
+    EgressConnSm {
+        slot,
+        gen: gen & 0xFFFFFFu32,
+        phase: .Idle,
+        is_tls: false,
+        has_req_body: false,
+        has_res_body: false,
+        redirect_hops: 0u8,
+        max_redirects,
+        req_send_credit: 0u32,
+        res_recv_credit: 0u32,
+        req_body_eof: false,
+        res_body_eof: false,
+        active: false,
+        dns_inflight: false,
+        conn_open: false,
+        tls_active: false,
+        abort_reason: EGRESS_REASON_NONE,
+        error_code: EGRESS_ERR_NONE,
+    }
+}
+
+pub fn egress_sm_token(sm: EgressConnSm) -> u64
+    requires (sm.gen & 0xFFFFFFu32) != 0u32
+{
+    egress_token_pack(sm.gen, sm.slot)
+}
+
+pub fn egress_sm_invariants_hold(sm: EgressConnSm) -> bool {
+    if (sm.gen & 0xFFFFFFu32) == 0u32 { return false }
+    if sm.gen != (sm.gen & 0xFFFFFFu32) { return false }
+    if sm.redirect_hops > sm.max_redirects { return false }
+    match sm.phase {
+        .Idle => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && sm.req_send_credit == 0u32 && sm.res_recv_credit == 0u32
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .Resolving => {
+            sm.active && sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && (sm.has_req_body || sm.req_send_credit == 0u32)
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .Connecting => {
+            sm.active && !sm.dns_inflight && sm.conn_open && !sm.tls_active
+                && (sm.has_req_body || sm.req_send_credit == 0u32)
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .TlsHandshake => {
+            sm.active && !sm.dns_inflight && sm.conn_open && sm.tls_active && sm.is_tls
+                && (sm.has_req_body || sm.req_send_credit == 0u32)
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .SendingHead => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && (sm.has_req_body || sm.req_send_credit == 0u32)
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .SendingBody => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && sm.has_req_body && !sm.req_body_eof
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .ReadingHead => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && sm.req_send_credit == 0u32 && sm.req_body_eof
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .ReadingBody => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && sm.req_send_credit == 0u32 && sm.req_body_eof
+                && sm.has_res_body && !sm.res_body_eof
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .Done => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && sm.req_send_credit == 0u32 && sm.res_recv_credit == 0u32
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .Aborted => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && sm.req_send_credit == 0u32 && sm.res_recv_credit == 0u32
+                && sm.abort_reason != EGRESS_REASON_NONE && sm.error_code == EGRESS_ERR_NONE
+        },
+        .Failed => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && sm.req_send_credit == 0u32 && sm.res_recv_credit == 0u32
+                && sm.abort_reason == EGRESS_REASON_NONE && sm.error_code != EGRESS_ERR_NONE
+        },
+    }
+}
+
+// ---- Lifecycle Transitions ----
+
+pub fn egress_sm_start(mut sm: EgressConnSm, spec: EgressReqSpec) -> bool {
+    if sm.phase != .Idle { return false }
+    sm.phase = .Resolving
+    sm.is_tls = spec.is_tls
+    sm.has_req_body = spec.has_req_body
+    sm.has_res_body = false
+    sm.redirect_hops = 0u8
+    sm.req_send_credit = if spec.has_req_body { spec.initial_req_credit } else { 0u32 }
+    sm.res_recv_credit = spec.initial_res_credit
+    sm.req_body_eof = !spec.has_req_body
+    sm.res_body_eof = false
+    sm.active = true
+    sm.dns_inflight = true
+    sm.conn_open = false
+    sm.tls_active = false
+    sm.abort_reason = EGRESS_REASON_NONE
+    sm.error_code = EGRESS_ERR_NONE
+    true
+}
+
+pub fn egress_sm_resolved(mut sm: EgressConnSm) -> bool {
+    if sm.phase != .Resolving { return false }
+    sm.phase = .Connecting
+    sm.dns_inflight = false
+    sm.conn_open = true
+    true
+}
+
+pub fn egress_sm_connected(mut sm: EgressConnSm) -> bool {
+    if sm.phase != .Connecting { return false }
+    if sm.is_tls {
+        sm.phase = .TlsHandshake
+        sm.tls_active = true
+    } else {
+        sm.phase = .SendingHead
+        sm.tls_active = false
+    }
+    true
+}
+
+pub fn egress_sm_tls_established(mut sm: EgressConnSm) -> bool {
+    if sm.phase != .TlsHandshake || !sm.is_tls { return false }
+    sm.phase = .SendingHead
+    true
+}
+
+pub fn egress_sm_head_sent(mut sm: EgressConnSm) -> bool {
+    if sm.phase != .SendingHead { return false }
+    if sm.has_req_body && !sm.req_body_eof {
+        sm.phase = .SendingBody
+    } else {
+        sm.phase = .ReadingHead
+        sm.req_send_credit = 0u32
+        sm.req_body_eof = true
+    }
+    true
+}
+
+pub fn egress_sm_grant_req_credit(mut sm: EgressConnSm, delta: u32) -> bool
+    requires delta > 0u32
+{
+    let can_send_body = (sm.phase == .SendingHead && sm.has_req_body) || sm.phase == .SendingBody
+    if !can_send_body { return false }
+    sm.req_send_credit = egress_saturating_add_u32(sm.req_send_credit, delta)
+    true
+}
+
+pub fn egress_sm_send_body_chunk(mut sm: EgressConnSm, bytes: u32, eof: bool) -> bool {
+    if sm.phase != .SendingBody { return false }
+    if bytes == 0u32 && !eof { return false }
+    if bytes > sm.req_send_credit { return false }
+    sm.req_send_credit -= bytes
+    if eof {
+        sm.req_body_eof = true
+        sm.req_send_credit = 0u32
+        sm.phase = .ReadingHead
+    }
+    true
+}
+
+pub fn egress_sm_finish_req_body(mut sm: EgressConnSm) -> bool {
+    egress_sm_send_body_chunk(mut sm, 0u32, true)
+}
+
+pub fn egress_sm_can_redirect(sm: EgressConnSm) -> bool {
+    sm.phase == .ReadingHead && sm.redirect_hops < sm.max_redirects
+}
+
+pub fn egress_sm_redirect(mut sm: EgressConnSm, spec: EgressReqSpec) -> bool {
+    if !egress_sm_can_redirect(sm) { return false }
+    sm.redirect_hops += 1u8
+    sm.phase = .Resolving
+    sm.is_tls = spec.is_tls
+    sm.has_req_body = spec.has_req_body
+    sm.has_res_body = false
+    sm.req_send_credit = if spec.has_req_body { spec.initial_req_credit } else { 0u32 }
+    sm.res_recv_credit = spec.initial_res_credit
+    sm.req_body_eof = !spec.has_req_body
+    sm.res_body_eof = false
+    sm.dns_inflight = true
+    sm.conn_open = false
+    sm.tls_active = false
+    true
+}
+
+pub fn egress_sm_head_received(mut sm: EgressConnSm, has_res_body: bool) -> bool {
+    if sm.phase != .ReadingHead { return false }
+    sm.has_res_body = has_res_body
+    if has_res_body {
+        sm.res_body_eof = false
+        sm.phase = .ReadingBody
+    } else {
+        sm.res_body_eof = true
+        sm.phase = .Done
+        egress_sm_clear_active_and_credits(mut sm)
+    }
+    true
+}
+
+pub fn egress_sm_grant_res_credit(mut sm: EgressConnSm, delta: u32) -> bool
+    requires delta > 0u32
+{
+    if sm.phase != .ReadingHead && sm.phase != .ReadingBody { return false }
+    sm.res_recv_credit = egress_saturating_add_u32(sm.res_recv_credit, delta)
+    true
+}
+
+pub fn egress_sm_recv_body_chunk(mut sm: EgressConnSm, bytes: u32, eof: bool) -> bool {
+    if sm.phase != .ReadingBody { return false }
+    if bytes == 0u32 && !eof { return false }
+    if bytes > sm.res_recv_credit { return false }
+    sm.res_recv_credit -= bytes
+    if eof {
+        sm.res_body_eof = true
+        sm.phase = .Done
+        egress_sm_clear_active_and_credits(mut sm)
+    }
+    true
+}
+
+pub fn egress_sm_finish_res_body(mut sm: EgressConnSm) -> bool {
+    egress_sm_recv_body_chunk(mut sm, 0u32, true)
+}
+
+pub fn egress_sm_abort(mut sm: EgressConnSm, reason: u32) -> bool {
+    if egress_sm_is_terminal(sm.phase) { return false }
+    sm.phase = .Aborted
+    sm.abort_reason = if reason == EGRESS_REASON_NONE { EGRESS_REASON_ABORTED } else { reason }
+    sm.error_code = EGRESS_ERR_NONE
+    egress_sm_clear_active_and_credits(mut sm)
+    true
+}
+
+pub fn egress_sm_fail(mut sm: EgressConnSm, err_code: u32) -> bool {
+    if sm.phase == .Idle || egress_sm_is_terminal(sm.phase) { return false }
+    sm.phase = .Failed
+    sm.abort_reason = EGRESS_REASON_NONE
+    sm.error_code = if err_code == EGRESS_ERR_NONE { EGRESS_ERR_PROTOCOL } else { err_code }
+    egress_sm_clear_active_and_credits(mut sm)
+    true
+}
+
+// Explicit slot-reuse transition after a request has reached a terminal state.
+// Increments the non-zero 24-bit generation so stale tokens from prior requests
+// can never match the recycled slot.
+pub fn egress_sm_recycle(mut sm: EgressConnSm) -> bool {
+    if !egress_sm_is_terminal(sm.phase) { return false }
+    let next_gen = egress_next_nonzero_gen(sm.gen)
+    sm = egress_sm_new(sm.slot, next_gen, sm.max_redirects)
+    true
+}
