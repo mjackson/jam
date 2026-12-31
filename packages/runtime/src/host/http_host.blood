@@ -43,6 +43,7 @@ priv const TOKEN_KIND_SPARE: u8 = 6u8
 priv const TOKEN_KIND_SHM_DONE: u8 = 7u8
 
 priv const JAM_SHM_REQ_CAP: u64 = 16384u64
+priv const JAM_SHM_MAX_HDRS: u64 = 16384u64
 priv const JAM_SHM_STATE_HOST_WAKE: u32 = 3u32
 priv const JAM_SHM_STATE_CLOSED: u32 = 4u32
 
@@ -1637,6 +1638,7 @@ priv struct HostServer {
     clients: Vec<HostClientSlot>
     free_clients: Vec<u32>
     active_client_count: u32
+    avail_cpus: u32 = 1u32
     rx_scratch: Vec<u8>
     tx_cork: Vec<u8>
     dirty_worker_tx: std.BitSet
@@ -3335,22 +3337,19 @@ priv fn hs_bind_and_send_request_ex(
     let u_len = target.len()
     let h_len = req_hdrs.len()
     let body_len = body.len()
-    // SHM fast-path: zero AF_UNIX write/epoll wake when worker is warm, no custom req headers, and request fits in 16 KiB.
-    if h_len == 0
+    // SHM fast-path: zero AF_UNIX write/epoll wake when worker is warm and request + headers + body fit in 16 KiB.
+    if h_len <= JAM_SHM_MAX_HDRS
         && hs.workers[widx].phase == .Ready
         && !hs.workers[widx].shm_active
         && iq_len(hs.workers[widx].ipc_tx) == 0
-        && (m_len + u_len + body_len) <= JAM_SHM_REQ_CAP
+        && m_len <= JAM_SHM_REQ_CAP
+        && u_len <= JAM_SHM_REQ_CAP - m_len
+        && h_len <= JAM_SHM_REQ_CAP - m_len - u_len
+        && body_len <= JAM_SHM_REQ_CAP - m_len - u_len - h_len
     {
         if hs.workers[widx].shm_ptr is .Some(sptr) {
-            let spin_iters: u32 = if hs.pool.total_live <= 1u32 {
-                4000u32
-            } else if hs.pool.total_live == 2u32 {
-                400u32
-            } else {
-                0u32
-            }
-            if JamRuntimeApi.shm_submit_req(sptr, sid, cpu_ms, wall_ms, spin_iters, method, target, body) == 0 {
+            let spin_iters = shm_spin_budget(hs.pool.total_live, hs.avail_cpus)
+            if JamRuntimeApi.shm_submit_req(sptr, sid, cpu_ms, wall_ms, spin_iters, method, target, req_hdrs, body) == 0 {
                 let _ = http_conn_sm_on_request_dispatched(mut hs.clients[cidx].sm)
                 hs_bind_client_slot_common(mut hs, cidx, widx, sid, is_head, keep_alive, now_ns)
                 hs.clients[cidx].req_send_window = 0
@@ -4633,7 +4632,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
     let write_i: u64 = 0
     let read_i: u64 = 0
     let n = hs.shm_busy_workers.len()
-    let meta: [u32; 4] = [0u32; 4]
+    let meta: [u32; 5] = [0u32; 5]
     while read_i < n {
         let widx = hs.shm_busy_workers[read_i].to_u64()
         read_i += 1
@@ -4672,6 +4671,7 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
         let ct_len = meta[1].to_u64()
         let body_len = meta[2].to_u64()
         let poisoned = meta[3] != 0u32
+        let hdrs_len = meta[4].to_u64()
         let wgen = hs.workers[widx].gen
         if hs_find_client_by_stream(hs, widx, wgen, sid) is .Some(cidx) {
             if ct_len > 0 {
@@ -4680,15 +4680,24 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
                 hs.clients[cidx].res_ct_buf.clear()
                 push_ascii(mut hs.clients[cidx].res_ct_buf, "text/plain; charset=utf-8")
             }
+            hs.clients[cidx].res_extra_headers.clear()
+            if hdrs_len > 0 {
+                decode_res_headers_wire_into_http(
+                    mut hs.clients[cidx].res_extra_headers,
+                    hs.rx_scratch[ct_len..ct_len + hdrs_len],
+                )
+            }
+            let body_start = ct_len + hdrs_len
+            let body_end = body_start + body_len
             let is_head = hs.clients[cidx].in_flight_is_head
             let ka = hs.clients[cidx].in_flight_ka
             hs_queue_completed_response(mut hs, cidx, now_ns)
             let stay = true
             hs_refresh_date(mut hs, now_ns)
-            if hs.clients[cidx].tx_spill.is_empty() && body_len + 1024 <= HTTP_CORK_CAP {
-                write_http1_response_into_raw(
+            if hs.clients[cidx].tx_spill.is_empty() && body_len + hs.clients[cidx].res_extra_headers.len() + 1024 <= HTTP_CORK_CAP {
+                write_http1_response_into_raw_hdrs(
                     mut hs.tx_cork, is_head, status, hs.clients[cidx].res_ct_buf, false,
-                    hs.rx_scratch[ct_len..ct_len + body_len], hs.cached_date_hdr, ka,
+                    hs.clients[cidx].res_extra_headers, hs.rx_scratch[body_start..body_end], hs.cached_date_hdr, ka,
                 )
                 let handed_off = false
                 if writer is .Some(pipe) {
@@ -4699,10 +4708,10 @@ priv fn hs_poll_shm_completions(mut hs: HostServer, now_ns: u64, writer: Option<
                 }
                 if !handed_off { stay = hs_send_corked(mut hs, cidx, false, now_ns) }
             } else {
-                let buf: Vec<u8> = Vec.with_capacity(256 + body_len)
-                write_http1_response_into_raw(
+                let buf: Vec<u8> = Vec.with_capacity(256 + hs.clients[cidx].res_extra_headers.len() + body_len)
+                write_http1_response_into_raw_hdrs(
                     mut buf, is_head, status, hs.clients[cidx].res_ct_buf, false,
-                    hs.rx_scratch[ct_len..ct_len + body_len], hs.cached_date_hdr, ka,
+                    hs.clients[cidx].res_extra_headers, hs.rx_scratch[body_start..body_end], hs.cached_date_hdr, ka,
                 )
                 for i in 0..buf.len() { hs.clients[cidx].tx_spill.push(buf[i]) }
                 hs.stats.tx_spills += 1u64
@@ -5385,6 +5394,8 @@ priv fn hs_new_common(
     }
     let sec = JamRuntimeApi.wall_time_sec()
     let now = JamRuntimeApi.now_ns()
+    let raw_cpus = JamRuntimeApi.available_cpus()
+    let avail_cpus = if raw_cpus == 0u32 { 1u32 } else { raw_cpus }
     .Some(HostServer {
         ev_fd,
         srv_fd,
@@ -5415,6 +5426,7 @@ priv fn hs_new_common(
         clients: Vec.new(),
         free_clients: Vec.new(),
         active_client_count: 0,
+        avail_cpus,
         rx_scratch: move rx_scratch,
         tx_cork: move tx_cork,
         dirty_worker_tx: std.BitSet.with_capacity(cfg.max_workers.to_u64()),
@@ -5590,9 +5602,37 @@ pub fn plan_response_writer(cfg: JamConfig, avail_cpus: u64, supports_reuseport_
         && cfg.workers.len() > 1 && pool_near_capacity(cfg.workers.len(), cfg.max_workers)
 }
 
+/// Compute SHM worker spin budget scaled to CPU headroom so warm workers up to
+/// `avail_cpus` avoid mandatory futex sleep/wake round-trips without starving peers.
+pub fn shm_spin_budget(total_live: u32, avail_cpus: u32) -> u32 {
+    let cpus = if avail_cpus == 0u32 {
+        1u32
+    } else if avail_cpus > 1024u32 {
+        1024u32
+    } else {
+        avail_cpus
+    }
+    if total_live <= 1u32 {
+        return 4000u32
+    }
+    if total_live <= cpus {
+        let free = cpus - total_live
+        let scaled = 4000u32 / total_live
+        let boost = (free * 4000u32) / cpus
+        let chosen = if boost > scaled { boost } else { scaled }
+        return if chosen < 256u32 { 256u32 } else if chosen > 4000u32 { 4000u32 } else { chosen }
+    }
+    if total_live / 2u32 >= cpus {
+        return 0u32
+    }
+    (4000u32 / total_live) / 4u32
+}
+
 /// Pure planner selecting how many parallel `SO_REUSEPORT` HTTP reactor shards to run.
 /// Requires kernel load-balancing `SO_REUSEPORT` (Linux) and at least 2 workers per shard
 /// so each shard can absorb uneven connection hashing without spurious 503s.
+/// When `max_workers <= avail_cpus`, cap shards by spare CPU headroom so reactors do not
+/// oversubscribe pinned workers (e.g., `(avail_cpus=6, max_workers=6)` stays 1 shard).
 pub fn plan_reactor_shards(cfg: JamConfig, avail_cpus: u64, supports_reuseport_lb: bool) -> u32 {
     if !supports_reuseport_lb || avail_cpus <= 1 || cfg.max_workers <= 1 || cfg.workers.is_empty() {
         return 1u32
@@ -5605,7 +5645,14 @@ pub fn plan_reactor_shards(cfg: JamConfig, avail_cpus: u64, supports_reuseport_l
             min_tenant_cap = eff
         }
     }
-    let by_cpu = (avail_cpus / 2).to_u32()
+    let by_cpu = if cfg.max_workers.to_u64() <= avail_cpus {
+        let free = avail_cpus - cfg.max_workers.to_u64()
+        if free < 2u64 { return 1u32 }
+        let cap = (avail_cpus / 2).to_u32()
+        if free.to_u32() < cap { free.to_u32() } else { cap }
+    } else {
+        (avail_cpus / 2).to_u32()
+    }
     let worker_denom = cfg.workers.len().to_u32() * 2u32
     if worker_denom == 0 { return 1u32 }
     let by_workers = cfg.max_workers / worker_denom

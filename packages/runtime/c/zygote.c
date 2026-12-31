@@ -1695,8 +1695,10 @@ int32_t jam_worker_shm_exec_fast(
     uint16_t method_len = s->method_len;
     uint16_t target_len = s->target_len;
     uint32_t body_len = s->body_len;
+    uint32_t req_hdrs_len = s->req_hdrs_len;
     if (stream_id == 0u || method_len > 64u || target_len > 4096u ||
-        (size_t)method_len + (size_t)target_len + (size_t)body_len > (size_t)JAM_SHM_REQ_CAP) {
+        req_hdrs_len > (size_t)JAM_SHM_MAX_HDRS || body_len > (size_t)JAM_SHM_REQ_CAP ||
+        (size_t)method_len + (size_t)target_len + (size_t)req_hdrs_len + (size_t)body_len > (size_t)JAM_SHM_REQ_CAP) {
         __atomic_store_n(&s->state, JAM_SHM_STATE_CLOSED, __ATOMIC_RELEASE);
         shm_wake_host(s, done_efd);
         return -1;
@@ -1707,8 +1709,10 @@ int32_t jam_worker_shm_exec_fast(
         : 0ull;
     const uint8_t *method = s->req_buf;
     const uint8_t *target = s->req_buf + method_len;
-    const uint8_t *req_body = s->req_buf + method_len + target_len;
-    if (jam_worker_slot_init(rt, stream_id, method, (size_t)method_len, target, (size_t)target_len) != 0) {
+    const uint8_t *req_hdrs = target + target_len;
+    const uint8_t *req_body = req_hdrs + req_hdrs_len;
+    if (jam_worker_slot_init(rt, stream_id, method, (size_t)method_len, target, (size_t)target_len) != 0 ||
+        (req_hdrs_len > 0u && jam_worker_slot_set_req_headers(rt, req_hdrs, (size_t)req_hdrs_len) != 0)) {
         __atomic_store_n(&s->state, JAM_SHM_STATE_CLOSED, __ATOMIC_RELEASE);
         shm_wake_host(s, done_efd);
         return -1;
@@ -1718,12 +1722,14 @@ int32_t jam_worker_shm_exec_fast(
     int has_sched = (rt->sched_outbox && jam_sched_outbox_len(rt->sched_outbox) > 0u);
     int has_logs = (rt->qjs_ctx && jam_qjs_has_pending_logs(rt->qjs_ctx) != 0);
     int has_wu = (rt->qjs_ctx && jam_qjs_has_wait_until(rt->qjs_ctx, stream_id) != 0);
+    size_t hdrs_len = rt->ctx.res_headers_len;
     int too_large = (!rt->ctx.is_timeout && !rt->ctx.has_exception && rt->ctx.res_ready
         && (rt->ctx.res_body_len <= (size_t)rt->max_response_bytes)
-        && ((size_t)rt->ctx.res_ct_len + rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP));
+        && (hdrs_len > (size_t)JAM_SHM_MAX_HDRS || rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP
+            || (size_t)rt->ctx.res_ct_len + hdrs_len + rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP));
     int is_streaming = (!rt->ctx.is_timeout && !rt->ctx.has_exception
         && rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0);
-    if (exec_rc != 1 && !has_sched && !has_logs && !has_wu && !too_large && !is_streaming && rt->ctx.res_headers_len == 0u) {
+    if (exec_rc != 1 && !has_sched && !has_logs && !has_wu && !too_large && !is_streaming) {
         uint16_t status = 200u, ct_len = 0u;
         uint8_t ct_tmp[512];
         uint64_t res_body_len = 0ull;
@@ -1731,15 +1737,20 @@ int32_t jam_worker_shm_exec_fast(
         int32_t prc = jam_worker_slot_prepare_response(
             rt, stream_id, &status, 1u, ct_tmp, sizeof(ct_tmp), &ct_len, 1u,
             &res_body_len, 1u, &poisoned, 1u, &is_stream_out, 1u);
-        if (prc == 0 && (size_t)ct_len + res_body_len <= (size_t)JAM_SHM_RES_CAP) {
+        size_t res_hdrs_len = (rt->ctx.res_ready && !rt->ctx.is_timeout && !rt->ctx.has_exception && !poisoned && rt->ctx.res_headers_ptr)
+            ? (size_t)rt->ctx.res_headers_len : 0u;
+        if (prc == 0 && res_hdrs_len <= (size_t)JAM_SHM_MAX_HDRS && res_body_len <= (size_t)JAM_SHM_RES_CAP
+            && (size_t)ct_len + res_hdrs_len + res_body_len <= (size_t)JAM_SHM_RES_CAP) {
             if (ct_len > 0u) memcpy(s->res_buf, ct_tmp, (size_t)ct_len);
+            if (res_hdrs_len > 0u) memcpy(s->res_buf + ct_len, rt->ctx.res_headers_ptr, res_hdrs_len);
             if (res_body_len > 0ull) {
-                uint64_t copied = jam_worker_slot_copy_body(rt, 0ull, s->res_buf + ct_len, (size_t)res_body_len);
+                uint64_t copied = jam_worker_slot_copy_body(rt, 0ull, s->res_buf + ct_len + res_hdrs_len, (size_t)res_body_len);
                 if (copied != res_body_len) res_body_len = copied;
             }
             __atomic_store_n(&s->res_stream_id, stream_id, __ATOMIC_RELAXED);
             __atomic_store_n(&s->res_status, status, __ATOMIC_RELAXED);
             __atomic_store_n(&s->res_ct_len, ct_len, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->res_hdrs_len, (uint32_t)res_hdrs_len, __ATOMIC_RELAXED);
             __atomic_store_n(&s->res_body_len, (uint32_t)res_body_len, __ATOMIC_RELAXED);
             __atomic_store_n(&s->res_poisoned, (uint32_t)(poisoned != 0 ? 1u : 0u), __ATOMIC_RELAXED);
             jam_worker_slot_finish(rt, stream_id);

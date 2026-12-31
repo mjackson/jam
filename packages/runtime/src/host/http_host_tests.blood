@@ -1565,7 +1565,10 @@ test "plan_reactor_shards and partition_config_for_shard preserve worker and con
 
     assert plan_reactor_shards(single, 6, false) == 1u32
     assert plan_reactor_shards(single, 1, true) == 1u32
-    assert plan_reactor_shards(single, 6, true) == 3u32
+    // Pinned 6 workers on 6 CPUs stays single-reactor (avoids 3 reactors + 6 workers thrashing).
+    assert plan_reactor_shards(single, 6, true) == 1u32
+    // Extra CPU headroom enables sharding without oversubscribing pinned workers.
+    assert plan_reactor_shards(single, 8, true) == 2u32
     assert plan_reactor_shards(single, 16, true) == 3u32
 
     single.max_workers = 1
@@ -1576,6 +1579,16 @@ test "plan_reactor_shards and partition_config_for_shard preserve worker and con
     single.workers[0].max_workers_per_tenant = 8
     assert plan_reactor_shards(single, 6, true) == 3u32
 
+    // Multi-tenant high max_workers preserves multi-shard reactor scaling.
+    let multi_scale = config_for_single_worker("a.jam")
+    multi_scale.max_workers = 64
+    multi_scale.max_workers_per_tenant = 8
+    multi_scale.workers[0].max_workers_per_tenant = 8
+    multi_scale.max_connections = 100
+    let ms_b = multi_scale.workers[0].clone()
+    multi_scale.workers.push(move ms_b)
+    assert plan_reactor_shards(multi_scale, 6, true) == 3u32
+
     // Multi-tenant with singleton per-tenant cap must stay single-reactor.
     let multi = config_for_single_worker("a.jam")
     multi.max_workers = 64
@@ -1584,6 +1597,24 @@ test "plan_reactor_shards and partition_config_for_shard preserve worker and con
     let b = multi.workers[0].clone()
     multi.workers.push(move b)
     assert plan_reactor_shards(multi, 6, true) == 1u32
+
+    // Adaptive SHM spin budget eliminates the 10x cliff at total_live == 3 and decays under oversubscription.
+    assert shm_spin_budget(1u32, 6u32) == 4000u32
+    assert shm_spin_budget(2u32, 6u32) >= 2000u32
+    assert shm_spin_budget(3u32, 6u32) >= 1333u32
+    assert shm_spin_budget(4u32, 6u32) >= 1000u32
+    assert shm_spin_budget(5u32, 6u32) >= 666u32
+    assert shm_spin_budget(6u32, 6u32) >= 512u32
+    assert shm_spin_budget(6u32, 6u32) <= shm_spin_budget(5u32, 6u32)
+    assert shm_spin_budget(5u32, 6u32) <= shm_spin_budget(4u32, 6u32)
+    assert shm_spin_budget(4u32, 6u32) <= shm_spin_budget(3u32, 6u32)
+    assert shm_spin_budget(3u32, 6u32) <= shm_spin_budget(2u32, 6u32)
+    assert shm_spin_budget(2u32, 6u32) <= shm_spin_budget(1u32, 6u32)
+    assert shm_spin_budget(8u32, 6u32) < shm_spin_budget(6u32, 6u32)
+    assert shm_spin_budget(12u32, 6u32) == 0u32
+    assert shm_spin_budget(1u32, 0u32) == 4000u32
+    assert shm_spin_budget(2u32, 1u32) == 0u32
+    assert shm_spin_budget(2u32, 0xFFFFFFFFu32) >= 2000u32
 
     // Partitioning sums exactly to global max_workers, max_connections, and per-tenant caps.
     let pcfg = config_for_single_worker("a.jam")
@@ -3530,6 +3561,213 @@ test "SHM handoffs stay local for small batches and share work when callers queu
     assert !hs_can_overlap_shm(true, 4, 1, 2)
     assert hs_can_overlap_shm(true, 8, 10, 3)
     assert !hs_can_overlap_shm(true, 8, 10, 4)
+}
+
+extern service ShmTestBridge {
+    fn submit_req(
+        @ptr mut slot: [u8],
+        stream_id: u32,
+        cpu_budget_ms: u32,
+        wall_timeout_ms: u32,
+        spin_iters: u32,
+        method: [u8],
+        target: [u8],
+        req_hdrs: [u8],
+        body: [u8],
+    ) -> i32 = "jam_os_shm_submit_req";
+    fn try_take_res(
+        @ptr mut slot: [u8],
+        expected_stream_id: u32,
+        max_resp_bytes: u32,
+        mut out_meta: [u32],
+        mut out_buf: [u8],
+    ) -> i32 = "jam_os_shm_try_take_res";
+}
+
+priv fn shm_test_put_u16(mut buf: [u8], off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn shm_test_put_u32(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn shm_test_get_u16(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn shm_test_get_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn shm_test_push_hdr(mut wire: Vec<u8>, name: str, val: str) {
+    let nb: [u8] = name
+    let vb: [u8] = val
+    ipc_push_u16(mut wire, nb.len().to_u16())
+    ipc_push_u16(mut wire, vb.len().to_u16())
+    wire.push_bytes(nb)
+    wire.push_bytes(vb)
+}
+
+priv fn shm_test_zero_slot() -> Vec<u8> {
+    let slot: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 { slot.push(0u8) }
+    move slot
+}
+
+priv fn shm_test_stage_res(
+    mut slot: [u8],
+    sid: u32,
+    status: u16,
+    ct: [u8],
+    hdrs: [u8],
+    body: [u8],
+    hdrs_len_override: u32,
+    body_len_override: u32,
+    ct_len_override: u16,
+) {
+    shm_test_put_u32(mut slot, 128, sid)
+    shm_test_put_u16(mut slot, 132, status)
+    shm_test_put_u16(mut slot, 134, ct_len_override)
+    shm_test_put_u32(mut slot, 136, body_len_override)
+    shm_test_put_u32(mut slot, 140, 0u32)
+    shm_test_put_u32(mut slot, 144, hdrs_len_override)
+    let off: u64 = 16576
+    for i in 0..ct.len() {
+        if off + i < 61632 { slot[off + i] = ct[i] }
+    }
+    let hoff = off + ct.len()
+    for i in 0..hdrs.len() {
+        if hoff + i < 61632 { slot[hoff + i] = hdrs[i] }
+    }
+    let boff = hoff + hdrs.len()
+    for i in 0..body.len() {
+        if boff + i < 61632 { slot[boff + i] = body[i] }
+    }
+    shm_test_put_u32(mut slot, 0, 2u32)
+}
+
+test "SHM in-memory 64KiB slot round-trips request and response headers with HTTP/1.1 framing" {
+    provide { ShmTestBridge } {
+        let slot = shm_test_zero_slot()
+        let req_wire: Vec<u8> = Vec.new()
+        ipc_push_u16(mut req_wire, 2u16)
+        shm_test_push_hdr(mut req_wire, "authorization", "Bearer tok123")
+        shm_test_push_hdr(mut req_wire, "x-request-id", "req-42")
+        let method: [u8] = "POST"
+        let target: [u8] = "/api/items?a=1"
+        let req_body: [u8] = "{\"ok\":true}"
+        assert ShmTestBridge.submit_req(mut slot, 7u32, 500u32, 1000u32, 666u32, method, target, req_wire, req_body) == 0
+        assert shm_test_get_u32(slot, 0) == 1u32
+        assert shm_test_get_u32(slot, 64) == 7u32
+        assert shm_test_get_u16(slot, 76) == method.len().to_u16()
+        assert shm_test_get_u16(slot, 78) == target.len().to_u16()
+        assert shm_test_get_u32(slot, 80) == req_body.len().to_u32()
+        assert shm_test_get_u32(slot, 84) == req_wire.len().to_u32()
+        // Verify contiguous req_buf layout: [method][target][req_hdrs][body]
+        let roff: u64 = 192
+        assert slot[roff..roff + method.len()] == method
+        assert slot[roff + method.len()..roff + method.len() + target.len()] == target
+        let h_start = roff + method.len() + target.len()
+        assert slot[h_start..h_start + req_wire.len()] == req_wire
+        let b_start = h_start + req_wire.len()
+        assert slot[b_start..b_start + req_body.len()] == req_body
+
+        // Populate response with multiple custom headers and verify out_meta_cap >= 5 enforcement.
+        let ct: [u8] = "application/json"
+        let res_wire: Vec<u8> = Vec.new()
+        ipc_push_u16(mut res_wire, 3u16)
+        shm_test_push_hdr(mut res_wire, "x-powered-by", "hono")
+        shm_test_push_hdr(mut res_wire, "cache-control", "max-age=60")
+        shm_test_push_hdr(mut res_wire, "set-cookie", "sid=abc; HttpOnly")
+        let res_body: [u8] = "{\"created\":true}"
+        shm_test_stage_res(
+            mut slot, 7u32, 201u16, ct, res_wire, res_body,
+            res_wire.len().to_u32(), res_body.len().to_u32(), ct.len().to_u16(),
+        )
+
+        let out_buf: Vec<u8> = Vec.with_capacity(65536)
+        for _ in 0..65536 { out_buf.push(0u8) }
+        let meta4: [u32; 4] = [0u32; 4]
+        assert ShmTestBridge.try_take_res(mut slot, 7u32, 65536u32, mut meta4, mut out_buf) == -1
+        let meta5: [u32; 5] = [0u32; 5]
+        assert ShmTestBridge.try_take_res(mut slot, 7u32, 65536u32, mut meta5, mut out_buf) == 1
+        assert shm_test_get_u32(slot, 0) == 0u32
+        assert meta5[0] == 201u32
+        assert meta5[1] == ct.len().to_u32()
+        assert meta5[2] == res_body.len().to_u32()
+        assert meta5[3] == 0u32
+        assert meta5[4] == res_wire.len().to_u32()
+
+        let ct_len = meta5[1].to_u64()
+        let hdrs_len = meta5[4].to_u64()
+        let body_len = meta5[2].to_u64()
+        let decoded_hdrs: Vec<u8> = Vec.new()
+        decode_res_headers_wire_into_http(mut decoded_hdrs, out_buf[ct_len..ct_len + hdrs_len])
+        let http_out: Vec<u8> = Vec.new()
+        let date_hdr: [u8] = "Date: Thu, 31 Dec 2026 00:00:00 GMT\r\n"
+        write_http1_response_into_raw_hdrs(
+            mut http_out, false, meta5[0].to_i32(), out_buf[0..ct_len], false,
+            decoded_hdrs, out_buf[ct_len + hdrs_len..ct_len + hdrs_len + body_len], date_hdr, true,
+        )
+        let rendered = std.text.from_utf8(http_out) ?? ""
+        assert rendered.starts_with("HTTP/1.1 201 Created\r\n")
+        assert rendered.contains("x-powered-by: hono\r\n")
+        assert rendered.contains("cache-control: max-age=60\r\n")
+        assert rendered.contains("set-cookie: sid=abc; HttpOnly\r\n")
+        assert rendered.contains("Content-Type: application/json\r\n")
+        assert rendered.contains("Content-Length: 16\r\n")
+        assert rendered.ends_with("\r\n\r\n{\"created\":true}")
+    }
+}
+
+test "SHM in-memory 64KiB slot enforces 16KiB header cap, capacity overflow, and malformed worker lengths" {
+    provide { ShmTestBridge } {
+        let slot = shm_test_zero_slot()
+        let m: [u8] = "GET"
+        let t: [u8] = "/"
+        let empty: [u8; 0] = []
+        let big_hdrs: Vec<u8> = Vec.with_capacity(16385)
+        for _ in 0..16385 { big_hdrs.push(65u8) }
+        // Exceeds 16384-byte header cap.
+        assert ShmTestBridge.submit_req(mut slot, 1u32, 100u32, 100u32, 0u32, m, t, big_hdrs, empty) == -1
+        // Exactly 16384 header bytes + method/target exceeds JAM_SHM_REQ_CAP (16384).
+        assert ShmTestBridge.submit_req(mut slot, 1u32, 100u32, 100u32, 0u32, m, t, big_hdrs[0..16384], empty) == -1
+        // Boundary fit: 3 + 1 + 16380 + 0 == 16384 succeeds.
+        assert ShmTestBridge.submit_req(mut slot, 2u32, 100u32, 100u32, 0u32, m, t, big_hdrs[0..16380], empty) == 0
+        assert shm_test_get_u32(slot, 84) == 16380u32
+
+        let out_buf: Vec<u8> = Vec.with_capacity(65536)
+        for _ in 0..65536 { out_buf.push(0u8) }
+        let meta: [u32; 5] = [0u32; 5]
+
+        // Malformed worker response header lengths and overflow attempts.
+        shm_test_stage_res(mut slot, 2u32, 200u16, empty, empty, empty, 16385u32, 0u32, 0u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == -2
+        shm_test_stage_res(mut slot, 2u32, 200u16, empty, empty, empty, 16384u32, 29000u32, 0u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == -2
+        shm_test_stage_res(mut slot, 2u32, 200u16, empty, empty, empty, 0xFFFFFFFFu32, 1u32, 0u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == -2
+        shm_test_stage_res(mut slot, 2u32, 200u16, empty, empty, empty, 0u32, 0xFFFFFFFFu32, 0u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == -2
+        shm_test_stage_res(mut slot, 99u32, 200u16, empty, empty, empty, 0u32, 0u32, 0u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == -2
+        shm_test_stage_res(mut slot, 2u32, 200u16, empty, empty, empty, 0u32, 0u32, 1025u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == -2
+
+        // Exact boundary fit: 0 (ct) + 16384 (hdrs) + 28672 (body) == 45056 (JAM_SHM_RES_CAP) succeeds.
+        shm_test_stage_res(mut slot, 2u32, 200u16, empty, empty, empty, 16384u32, 28672u32, 0u16)
+        assert ShmTestBridge.try_take_res(mut slot, 2u32, 65536u32, mut meta, mut out_buf) == 1
+        assert meta[4] == 16384u32 && meta[2] == 28672u32
+        assert shm_test_get_u32(slot, 0) == 0u32
+    }
 }
 
 test "HostServer streams sandboxed worker response as chunked HTTP/1.1 including SHM fallback and mid-stream reset" {

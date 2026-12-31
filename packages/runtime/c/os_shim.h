@@ -104,6 +104,7 @@ int32_t jam_os_compile_ll_rlimit_opt(
 #define JAM_SHM_SIZE           65536u
 #define JAM_SHM_REQ_CAP        16384u
 #define JAM_SHM_RES_CAP        45056u
+#define JAM_SHM_MAX_HDRS       16384u
 
 #define JAM_SHM_STATE_IDLE     0u
 #define JAM_SHM_STATE_REQ_READY 1u
@@ -129,14 +130,16 @@ typedef struct JamShmSlot {
     uint16_t method_len;
     uint16_t target_len;
     uint32_t body_len;
-    uint32_t _pad1[11];
+    uint32_t req_hdrs_len;
+    uint32_t _pad1[10];
     /* Cache line 2: worker -> host response header (untrusted by host) */
     uint32_t res_stream_id;
     uint16_t res_status;
     uint16_t res_ct_len;
     uint32_t res_body_len;
     uint32_t res_poisoned;
-    uint32_t _pad2[12];
+    uint32_t res_hdrs_len;
+    uint32_t _pad2[11];
     /* Inline request and response payload buffers */
     uint8_t req_buf[JAM_SHM_REQ_CAP];
     uint8_t res_buf[JAM_SHM_RES_CAP];
@@ -158,6 +161,7 @@ int32_t jam_os_shm_submit_req(
     uint32_t spin_iters,
     const uint8_t *method, size_t method_len,
     const uint8_t *target, size_t target_len,
+    const uint8_t *req_hdrs, size_t req_hdrs_len,
     const uint8_t *body, size_t body_len
 );
 void jam_os_shm_set_host_sleeping(void *ptr, int32_t sleeping);

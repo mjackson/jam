@@ -509,15 +509,16 @@ int32_t jam_os_shm_submit_req(
     uint32_t spin_iters,
     const uint8_t *method, size_t method_len,
     const uint8_t *target, size_t target_len,
+    const uint8_t *req_hdrs, size_t req_hdrs_len,
     const uint8_t *body, size_t body_len
 ) {
     if (!ptr || stream_id == 0u || (!method && method_len > 0u) ||
-        (!target && target_len > 0u) || (!body && body_len > 0u)) {
+        (!target && target_len > 0u) || (!req_hdrs && req_hdrs_len > 0u) || (!body && body_len > 0u)) {
         return -1;
     }
     if (method_len > 64u || target_len > 4096u ||
-        body_len > (size_t)JAM_SHM_REQ_CAP ||
-        method_len + target_len + body_len > (size_t)JAM_SHM_REQ_CAP) {
+        req_hdrs_len > (size_t)JAM_SHM_MAX_HDRS || body_len > (size_t)JAM_SHM_REQ_CAP ||
+        method_len + target_len + req_hdrs_len + body_len > (size_t)JAM_SHM_REQ_CAP) {
         return -1;
     }
     JamShmSlot *s = (JamShmSlot *)ptr;
@@ -530,9 +531,11 @@ int32_t jam_os_shm_submit_req(
     s->method_len = (uint16_t)method_len;
     s->target_len = (uint16_t)target_len;
     s->body_len = (uint32_t)body_len;
+    s->req_hdrs_len = (uint32_t)req_hdrs_len;
     if (method_len > 0u) memcpy(s->req_buf, method, method_len);
     if (target_len > 0u) memcpy(s->req_buf + method_len, target, target_len);
-    if (body_len > 0u) memcpy(s->req_buf + method_len + target_len, body, body_len);
+    if (req_hdrs_len > 0u) memcpy(s->req_buf + method_len + target_len, req_hdrs, req_hdrs_len);
+    if (body_len > 0u) memcpy(s->req_buf + method_len + target_len + req_hdrs_len, body, body_len);
     __atomic_store_n(&s->spin_iters, spin_iters, __ATOMIC_RELAXED);
     __atomic_store_n(&s->host_sleeping, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&s->state, JAM_SHM_STATE_REQ_READY, __ATOMIC_RELEASE);
@@ -574,7 +577,7 @@ int32_t jam_os_shm_try_take_res(
     uint32_t *out_meta, size_t out_meta_cap,
     uint8_t *out_buf, size_t out_buf_cap
 ) {
-    if (!ptr || !out_meta || out_meta_cap < 4u || !out_buf) {
+    if (!ptr || !out_meta || out_meta_cap < 5u || !out_buf) {
         return -1;
     }
     JamShmSlot *s = (JamShmSlot *)ptr;
@@ -593,13 +596,14 @@ int32_t jam_os_shm_try_take_res(
     uint32_t rsid = __atomic_load_n(&s->res_stream_id, __ATOMIC_RELAXED);
     uint16_t status = __atomic_load_n(&s->res_status, __ATOMIC_RELAXED);
     uint16_t ct_len = __atomic_load_n(&s->res_ct_len, __ATOMIC_RELAXED);
+    uint32_t hdrs_len = __atomic_load_n(&s->res_hdrs_len, __ATOMIC_RELAXED);
     uint32_t body_len = __atomic_load_n(&s->res_body_len, __ATOMIC_RELAXED);
     uint32_t poisoned = __atomic_load_n(&s->res_poisoned, __ATOMIC_RELAXED);
     uint32_t eff_max_resp = (status == 507u && max_resp_bytes < 256u) ? 256u : max_resp_bytes;
-    if (rsid != expected_stream_id || ct_len > 1024u || body_len > eff_max_resp) {
+    if (rsid != expected_stream_id || ct_len > 1024u || hdrs_len > JAM_SHM_MAX_HDRS || body_len > eff_max_resp || body_len > JAM_SHM_RES_CAP) {
         return -2;
     }
-    size_t total = (size_t)ct_len + (size_t)body_len;
+    size_t total = (size_t)ct_len + (size_t)hdrs_len + (size_t)body_len;
     if (total > (size_t)JAM_SHM_RES_CAP || total > out_buf_cap) {
         return -2;
     }
@@ -611,6 +615,7 @@ int32_t jam_os_shm_try_take_res(
     out_meta[1] = (uint32_t)ct_len;
     out_meta[2] = body_len;
     out_meta[3] = poisoned;
+    out_meta[4] = hdrs_len;
     return 1;
 }
 
