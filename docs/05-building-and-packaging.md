@@ -20,7 +20,7 @@ jam build <worker.ts|worker.js> [-o <out.jam>] [--dev|--release|--opt <0|1|2|3|z
 - `--explain-aot` — Print the chosen compilation mode, optimization tier, pure-AOT vs. thunked function counts, static property access, unboxable operation, and devirtualized call percentages, allocation escape tiers, and per-site generic fallback diagnostics.
 
 > [!NOTE]
-> `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`. Prebuilt `.jam` artifacts from ABI v4 or earlier must be rebuilt for ABI v5.
+> `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`. Prebuilt `.jam` artifacts from ABI v5 or earlier must be rebuilt for ABI v6.
 
 ### Deploy & Run
 
@@ -37,7 +37,7 @@ jam serve worker.jam --port 8787
 On success, `jam build` prints a single summary line:
 
 ```text
-built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
+built pricing.jam (mode=aot, modules=3, 12345 bytes)
 ```
 
 | Field | Meaning |
@@ -51,8 +51,9 @@ built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
 
 Jam compiles every TypeScript, TSX, JavaScript, JSX, ESM, CommonJS, and JSON worker through a single whole-program AOT compiler pipeline (`graph -> sema -> ipa -> ssa -> opt -> LLVM -> JAM1`) with zero bailouts:
 
-- **Total native compilation:** Every function in the module graph lowers through Block-Parameter SSA IR and compiles to native machine code using canonical 48-bit pointer 64-bit NaN-boxing (`JSValue`), unified shapes, and non-patching inline caches (100% W^X-safe) backed by the embedded QuickJS-NG object/built-in runtime.
-- **Type-guided specialization:** Whole-program semantic analysis (`sema`) and interprocedural summaries (`ipa`) specialize proven scalars, static shape field loads, monomorphic/closure calls, typed collections, loop versions, and async coroutine frames. Run `jam build --explain-aot` to inspect per-site fallback hints and specialization percentages.
+- **Total native compilation (ABI v6):** Every function in the module graph lowers through Block-Parameter SSA IR and compiles to native machine code using canonical 48-bit pointer 64-bit NaN-boxing (`JSValue`), unified shapes, hoisted request-context pointers (`JamRequestCtx`, `560B`), and 4-way non-patching polymorphic inline caches (`JamIcSlot`, `72B`, 100% W^X-safe) backed by the embedded QuickJS-NG object/built-in runtime.
+- **Type-guided specialization:** Whole-program semantic analysis (`sema`, including ES5 constructor shapes) and interprocedural summaries (`ipa`) specialize proven scalars, static shape field loads, monomorphic/closure calls, entry guard hoisting, guarded fast arrays, non-escaping arena-backed `URL`/`Headers`/`Response`/`Map`/`Set` allocations, 0-await `async` synchronous Promise construction, self-tail-call recursion lowered to loops, loop versions, and async coroutine frames. Hot Web API loops live in shared Blood kernels (`packages/web/src/`) behind thin precompiled TypeScript facades. Run `jam build --explain-aot` to inspect per-site fallback hints and specialization percentages.
+- **Shared-memory header transport:** On Linux, synchronous HTTP requests and replies carry wire headers over the per-worker shared-memory fast path alongside the request and response payloads: request headers (`req_hdrs_len`) share the `16384`-byte `JAM_SHM_REQ_CAP` budget with the method, target, and body, while response headers (`res_hdrs_len`) can reach the full `16384`-byte `JAM_SHM_MAX_HDRS` limit inside the `45056`-byte `JAM_SHM_RES_CAP` budget, falling back automatically to Unix domain sockets for larger payloads, async handlers, or console logs.
 - **Fast incremental rebuilds:** Compiled objects are cached by content hash under `.cache/jam-aot-obj/`, and `node_modules/` packages remain cached under `.cache/jam-nm-cache/`.
 
 ## What Is Inside a `.jam` (`JAM1`) Artifact?

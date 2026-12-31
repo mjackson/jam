@@ -67,7 +67,7 @@ make verify-full                      # optional full local CI mirror (slow: run
 make wpt                                # run WPT suites in tools/wpt/manifest.json
 make wpt WPT_ARGS="--filter url"        # filter suites passed to .cache/jam-wpt
 make wpt-report                         # Markdown WPT coverage summary
-make aot-conformance                    # differential AOT conformance + tier ratchet (138 cases / 133 pure AOT, incl. multi-file edge_gateway)
+make aot-conformance                    # differential AOT conformance + tier ratchet (145 cases / 145 pure AOT, incl. multi-file edge_gateway)
 make aot-conformance-report             # Markdown AOT coverage summary
 ./.cache/jam-aot-conformance --audit-apps  # bundle-aware bailout leaderboard for examples/ & tests/apps/
 ./.cache/jam-aot-conformance --fuzz-trials 500 --seed 1 --fuzz-unicode  # 3-way differential fuzzer (QuickJS vs -O1 vs -O3, Unicode strings)

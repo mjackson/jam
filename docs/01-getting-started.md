@@ -80,8 +80,8 @@ The repository includes runnable examples under [examples/](../examples/):
 
 - [`hello/`](../examples/hello/) — Minimal single-file worker with a `/health` route (`mode=aot`).
 - [`aot-compute/`](../examples/aot-compute/) — Typed `async`/`await` computation compiled directly to native machine code (`mode=aot`).
-- [`web-api/`](../examples/web-api/) — Built-in Web Standards APIs (`URL`, `URLSearchParams`, `btoa`, `TextEncoder`, `JSON`) (`mode=hybrid`).
-- [`multi-file/`](../examples/multi-file/) — ESM TypeScript module and JSON bundling (`mode=hybrid`).
+- [`web-api/`](../examples/web-api/) — Built-in Web Standards APIs (`URL`, `URLSearchParams`, `btoa`, `TextEncoder`, `JSON`) (`mode=aot`).
+- [`multi-file/`](../examples/multi-file/) — ESM TypeScript module and JSON bundling (`mode=aot`).
 
 ---
 

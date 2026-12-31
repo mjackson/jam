@@ -21,6 +21,23 @@ Measured on **Apple M5** running **macOS 26.7.3 (25G342)** (`arm64`, `Apple clan
 
 > **Note on Bun flags:** Bun `1.4.4` does not expose `--aot` or `--no-compile-runtime` in `bun build --help`, so `compare.py` ran `bun build --compile` and recorded `aot_module_bytes: null` in `results.json`.
 
+### Linux HTTP A/B Summary (Hetzner `ccx33`)
+
+Exploratory paired run comparing `289394a` → `48f8d89` on dedicated **AMD EPYC-Milan** (8 vCPU, ~32 GiB RAM, kernel `6.8.0-137-generic`, 3 pairs × 3 windows, `checksums.txt` OK, `16,109,195` HTTP 200s, server destroyed). Repeat with six pairs and five windows before drawing conclusions. `%` deltas are medians of within-pair percentages (not ratios of displayed req/s medians). `http_ab.py` does not include `zod`, `preact_ssr`, or `hono`.
+
+| Workload | 1w req/s (`289394a` → `48f8d89`) | 6w req/s (`289394a` → `48f8d89`) | 6w stats (`p50` / `p99` / `PSS`) |
+| --- | ---: | ---: | --- |
+| `hello` | 78,856 → 85,847 (+6.6%) | 144,503 → 137,184 (-5.1%) | p50 0.11→0.10 ms, p99 2.50→3.01 ms, PSS 11.68→11.63 MiB |
+| `webapi` | 29,917 → 32,659 (+11.7%) | 51,027 → 67,522 (+32.1%) | p50 0.57→0.29 ms, p99 1.53→3.33 ms, PSS 13.96→14.40 MiB |
+| `router_json` | 27,998 → 29,846 (+9.3%) | 47,465 → 60,598 (+26.5%) | p50 0.63→0.33 ms, p99 1.47→3.39 ms, PSS 14.18→14.75 MiB |
+| `compute` | 25,428 → 60,510 (+134.2%) | 45,549 → 125,177 (+174.7%) | p50 0.68→0.17 ms, p99 1.40→1.92 ms (+23.2%), PSS 11.98→11.83 MiB |
+| `compute:health` | 76,277 → 82,302 (+7.1%) | 144,670 → 137,304 (-6.2%) | p99 2.26→3.09 ms (+30.4%) |
+| `scoring` | 15,446 → 27,953 (+83.2%) | 30,765 → 61,022 (+98.7%) | p50 1.03→0.32 ms, p99 1.78→3.49 ms (+99.3%) |
+| `hybrid_mix` | 15,743 → 30,151 (+87.3%) | 31,388 → 61,901 (+99.3%) | p50 0.99→0.30 ms, p99 1.58→3.51 ms (+102.1%) |
+| `js_heavy` | 2,762 → 2,736 (-0.9%) | 8,372 → 8,110 (-3.1%) | p99 6.08→6.90 ms (+11.9%), PSS 15.89→16.23 MiB |
+
+`First response ms` (which includes process launch) rose `+0.8%` to `+6.9%` across all 16 rows. Marginal density (`N=50`): `hello` PSS `357.7 → 359.1 KiB/w` (Dirty `345.9 → 345.8`), `js_light` PSS `469.1 → 475.6 KiB/w`, `js_heavy` PSS `711.2 → 809.7 KiB/w`. Under tight `max_memory` (`2mb`), `js_light` served `200/200` HTTP 200 responses (`11.58 → 11.77 MiB` PSS).
+
 ## Raw Results (`results.json`)
 
 The raw output from the latest run is checked in as [`results.json`](./results.json) (`schema_version: 1`) so scripts, dashboards, or regression checkers can process it directly without scraping Markdown tables.
