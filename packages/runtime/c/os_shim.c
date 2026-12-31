@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -670,25 +671,83 @@ int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
 #endif
 }
 
-int32_t jam_os_tcp_accept(int32_t listen_fd) {
-    if (listen_fd < 0) {
-        return -1;
-    }
-    int cfd = accept(listen_fd, NULL, NULL);
-    if (cfd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            return -2;
-        }
-        return -1;
-    }
-    set_fd_cloexec(cfd);
+static int setup_tcp_fd(int fd) {
+    set_fd_cloexec(fd);
     int yes = 1;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
 #if defined(SO_NOSIGPIPE)
-    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
-    set_fd_nonblocking(cfd);
+    return set_fd_nonblocking(fd);
+}
+
+int32_t jam_os_tcp_accept(int32_t listen_fd) {
+    if (listen_fd < 0) return -1;
+    int cfd = accept(listen_fd, NULL, NULL);
+    if (cfd < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? -2 : -1;
+    (void)setup_tcp_fd(cfd);
     return (int32_t)cfd;
+}
+
+int32_t jam_os_resolve_host_ips(const uint8_t *host, size_t host_len, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    if (!out_len) return -1;
+    *out_len = 0u;
+    if (!host || host_len == 0u || host_len > 253u || memchr(host, '\0', host_len) != NULL || (!out_buf && out_cap > 0u)) return -1;
+    char host_z[254];
+    memcpy(host_z, host, host_len);
+    host_z[host_len] = '\0';
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host_z, NULL, &hints, &res) != 0 || !res) return -1;
+    size_t pos = 0u; int32_t count = 0;
+    for (const struct addrinfo *p = res; p && count < 32; p = p->ai_next) {
+        uint8_t fam = 0u; size_t alen = 0u; const uint8_t *ab = NULL;
+        if (p->ai_family == AF_INET && p->ai_addr && p->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            fam = 4u; alen = 4u; ab = (const uint8_t *)&((const struct sockaddr_in *)p->ai_addr)->sin_addr;
+        } else if (p->ai_family == AF_INET6 && p->ai_addr && p->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            fam = 6u; alen = 16u; ab = (const uint8_t *)&((const struct sockaddr_in6 *)p->ai_addr)->sin6_addr;
+        } else continue;
+        int dup = 0;
+        for (size_t off = 0u; off < pos; off += (out_buf[off] == 4u) ? 5u : 17u) {
+            if (out_buf[off] == fam && memcmp(out_buf + off + 1u, ab, alen) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        if (pos + 1u + alen > out_cap) { freeaddrinfo(res); return -2; }
+        out_buf[pos] = fam; memcpy(out_buf + pos + 1u, ab, alen); pos += 1u + alen; count++;
+    }
+    freeaddrinfo(res); *out_len = pos; return count;
+}
+
+int32_t jam_os_tcp_connect_ip_nb(int32_t is_v6, const uint8_t *ip_bytes, size_t ip_len, uint16_t port, int32_t *out_connected) {
+    if (!out_connected) return -1;
+    *out_connected = 0;
+    if (!ip_bytes || port == 0u || ip_len != (is_v6 ? 16u : 4u)) return -1;
+    (void)signal(SIGPIPE, SIG_IGN);
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t slen = is_v6 ? (socklen_t)sizeof(struct sockaddr_in6) : (socklen_t)sizeof(struct sockaddr_in);
+    if (is_v6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6; s6->sin6_port = htons(port); memcpy(&s6->sin6_addr, ip_bytes, 16u);
+    } else {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET; s4->sin_port = htons(port); memcpy(&s4->sin_addr, ip_bytes, 4u);
+    }
+    int fd = socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (setup_tcp_fd(fd) != 0) { close(fd); return -1; }
+    if (connect(fd, (const struct sockaddr *)&ss, slen) == 0) { *out_connected = 1; return (int32_t)fd; }
+    if (errno == EINPROGRESS || errno == EINTR) return (int32_t)fd;
+    close(fd);
+    return -1;
+}
+
+int32_t jam_os_fd_so_error(int32_t fd) {
+    if (fd < 0) return -1;
+    int err = 0;
+    socklen_t len = (socklen_t)sizeof(err);
+    return (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err >= 0) ? (int32_t)err : -1;
 }
 
 int32_t jam_os_fd_read(int32_t fd, uint8_t *buf, size_t cap) {

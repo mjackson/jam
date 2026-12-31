@@ -36,6 +36,9 @@ int32_t jam_os_tcp_listen(uint16_t port);
 int32_t jam_os_tcp_listen_host(const uint8_t *host, size_t host_len, uint16_t port, int32_t reuseport);
 int32_t jam_os_tcp_local_port(int32_t listen_fd);
 int32_t jam_os_tcp_accept(int32_t listen_fd);
+int32_t jam_os_resolve_host_ips(const uint8_t *host, size_t host_len, uint8_t *out_buf, size_t out_cap, size_t *out_len);
+int32_t jam_os_tcp_connect_ip_nb(int32_t is_v6, const uint8_t *ip_bytes, size_t ip_len, uint16_t port, int32_t *out_connected);
+int32_t jam_os_fd_so_error(int32_t fd);
 int32_t jam_os_fd_read(int32_t fd, uint8_t *buf, size_t cap);
 int32_t jam_os_fd_write_some(int32_t fd, const uint8_t *buf, size_t len);
 int32_t jam_os_fd_writev3(
