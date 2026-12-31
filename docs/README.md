@@ -13,7 +13,7 @@ Zero-JIT, isolated JavaScript workers in under 1ms. `jam` compiles TypeScript an
 
 3. **[Serving Workers](./03-serving-workers.md)** — Running `.ts`, `.js`, and `.jam` workers with `jam serve`, multiplexed HTTP/1.1 execution, resource limits, and HTTP error codes.
 4. **[Security & Isolation](./04-security-and-isolation.md)** — Threat model, artifact verification, in-memory loading, and Linux vs. macOS sandboxing.
-5. **[Building & Packaging for Production (`.jam`)](./05-building-and-packaging.md)** — Pre-building verified `.jam` artifacts with `jam build` for zero-toolchain production deployments, `mode=aot` vs. `mode=hybrid`, the `JAM1` format, and supply-chain checks.
+5. **[Building & Packaging for Production (`.jam`)](./05-building-and-packaging.md)** — Pre-building verified `.jam` artifacts with `jam build` for zero-toolchain production deployments, total native `mode=aot` compilation, the `JAM1` format, and supply-chain checks.
 
 ### Reference
 

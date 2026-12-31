@@ -17,10 +17,10 @@ jam build <worker.ts|worker.js> [-o <out.jam>] [--dev|--release|--opt <0|1|2|3|z
 - `--release` — Optimize at `-O3` (default for `jam build`).
 - `--dev` — Optimize at `-O1` for faster local rebuilds (default for `jam serve <worker.ts|worker.js>`).
 - `--opt <0|1|2|3|z>` — Explicitly select LLVM optimization level (`0`, `1`, `2`, `3`, or `z`).
-- `--explain-aot` — Print the chosen compilation mode, optimization tier, pure-AOT vs. thunked function counts, and the primary bailout reason with `file:line:col` location when a worker falls back to `hybrid`.
+- `--explain-aot` — Print the chosen compilation mode, optimization tier, pure-AOT vs. thunked function counts, static property access, unboxable operation, and devirtualized call percentages, allocation escape tiers, and per-site generic fallback diagnostics.
 
 > [!NOTE]
-> `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`. Prebuilt `.jam` artifacts from ABI v3 must be rebuilt for ABI v4.
+> `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`. Prebuilt `.jam` artifacts from ABI v4 or earlier must be rebuilt for ABI v5.
 
 ### Deploy & Run
 
@@ -43,27 +43,17 @@ built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
 | Field | Meaning |
 | --- | --- |
 | `out_path` | Path to the written `.jam` artifact. |
-| `mode` | Compilation mode: `aot` (pure native LLVM machine code) or `hybrid` (AOT wrapper + precompiled QuickJS-NG bytecode). |
+| `mode` | Compilation mode: `aot` (native LLVM machine code via Jam's total SSA AOT compiler). |
 | `modules` | Number of modules bundled into the artifact (`1` for single-file workers). |
 | `bytes` | Final size of the verified `JAM1` binary image. |
 
-## Compilation Modes: `aot` vs. `hybrid`
+## How Compilation Works (`mode=aot`)
 
-`jam` chooses the fastest valid mode automatically when compiling your worker (whether invoked via `jam build` or `jam serve <worker.ts|worker.js>`):
+Jam compiles every TypeScript, TSX, JavaScript, JSX, ESM, CommonJS, and JSON worker through a single whole-program AOT compiler pipeline (`graph -> sema -> ipa -> ssa -> opt -> LLVM -> JAM1`) with zero bailouts:
 
-### `mode=aot` (Pure Native)
-
-Used when the worker (a single file or a static multi-file `.ts`/`.tsx` ES module graph, including static `.json` imports, `import * as ns`, and `export default <ident>` / `{ fetch: fn }`) compiles cleanly to native machine code (including typed interfaces/objects, discriminated unions, sealed single-inheritance classes with getters/setters and default parameters, first-class closures, `number[]`/`string[]` arrays, `for`/`for..of`/`switch`, fused template literals, UTF-16 string methods with full Unicode case folding, `req.headers.get`/`has`, `await req.text()`/`json()`/`arrayBuffer()`, `await crypto.subtle.digest()`, outbound `await fetch()`, multi-header `Response`, `new URL`/`searchParams`, `btoa`/`atob`, `Math.*`, `Date.now()`, `performance.now()`, and single-buffer `JSON.stringify()`). Synchronous `async` handlers skip heap/arena frame allocation completely, non-escaping structs lower to the stack, workers that do not inspect `req.headers` stay on the shared-memory request fast path even when clients send standard HTTP headers, the host defers loading the system CA bundle until the first HTTPS outbound request when no custom `ca_certs` are configured, and the resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
-
-### `mode=hybrid` (Bundled + QuickJS-NG Bytecode)
-
-Used transparently whenever a worker:
-
-- Imports dynamic CommonJS/JSON modules outside the static pure-AOT graph,
-- Starts from a `.js` entry file, or
-- Uses dynamic JavaScript features or Web APIs outside the pure-AOT subset executed via QuickJS-NG.
-
-In hybrid mode, `jam` bundles the module graph, caches compiled `node_modules/` artifacts by content hash under `.cache/jam-nm-cache/` so editing user code skips recompiling unchanged dependencies, precompiles the JavaScript bundle into QuickJS-NG bytecode at build time, binds private guarded native thunks for eligible typed helper functions (`number`, `string`, `boolean`) with automatic fallback to the original JavaScript body on type mismatch, and packages everything inside a verified `.jam` image.
+- **Total native compilation:** Every function in the module graph lowers through Block-Parameter SSA IR and compiles to native machine code using canonical 48-bit pointer 64-bit NaN-boxing (`JSValue`), unified shapes, and non-patching inline caches (100% W^X-safe) backed by the embedded QuickJS-NG object/built-in runtime.
+- **Type-guided specialization:** Whole-program semantic analysis (`sema`) and interprocedural summaries (`ipa`) specialize proven scalars, static shape field loads, monomorphic/closure calls, typed collections, loop versions, and async coroutine frames. Run `jam build --explain-aot` to inspect per-site fallback hints and specialization percentages.
+- **Fast incremental rebuilds:** Compiled objects are cached by content hash under `.cache/jam-aot-obj/`, and `node_modules/` packages remain cached under `.cache/jam-nm-cache/`.
 
 ## What Is Inside a `.jam` (`JAM1`) Artifact?
 
