@@ -1528,6 +1528,8 @@ int32_t jam_worker_slot_prepare_response(
             rt->ctx.res_body_len = sizeof(kArenaOom) - 1u;
             rt->ctx.res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
             rt->ctx.res_ct_len = 25u;
+            rt->ctx.res_headers_ptr = NULL;
+            rt->ctx.res_headers_len = 0u;
             rt->ctx.res_ready = 1;
         }
     }
@@ -1557,6 +1559,8 @@ int32_t jam_worker_slot_prepare_response(
             rt->ctx.res_body_len = sizeof(kBodyTooBig) - 1u;
             rt->ctx.res_ct_ptr = (const uint8_t *)"text/plain; charset=utf-8";
             rt->ctx.res_ct_len = 25u;
+            rt->ctx.res_headers_ptr = NULL;
+            rt->ctx.res_headers_len = 0u;
             eff_body_len = rt->ctx.res_body_len;
         }
         rt->ctx.res_body_len = eff_body_len;

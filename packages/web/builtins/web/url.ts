@@ -171,7 +171,6 @@
     }
     if (baseStr === _memoBaseStr) {
       if (_memoBasePacked !== null) {
-        if (urlStr.length === 0) return _memoBasePacked;
         return _opsUrlParse(urlStr, true, _memoBaseHref);
       }
       const bp = _opsUrlParse(baseStr, false, "");
@@ -181,7 +180,6 @@
       const s = offs[0];
       const e = offs[1];
       _memoBaseHref = s === e ? "" : _opsUtf8DecodeSlice(bp, s, e);
-      if (urlStr.length === 0) return bp;
       return _opsUrlParse(urlStr, true, _memoBaseHref);
     }
     const packed = _opsUrlParse(urlStr, true, baseStr);

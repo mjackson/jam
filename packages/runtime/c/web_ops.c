@@ -597,7 +597,9 @@ static JSValue op_urlsp_get(JSContext *ctx, JSValueConst this_val, int argc, JSV
         rc = jam_web_aot_urlsp_get(sp, slen, kp, klen, buf, cap, &olen, 1u);
     }
     JS_FreeCString(ctx, kcs); JS_FreeCString(ctx, scs);
-    JSValue res = (rc == 1 && olen <= cap) ? JS_NewStringLen(ctx, (const char *)ops_safe_cp(buf, (size_t)olen), (size_t)olen) : JS_NULL;
+    JSValue res = (rc == 1 && olen <= cap)
+        ? JS_NewStringLen(ctx, (const char *)ops_safe_cp(buf, (size_t)olen), (size_t)olen)
+        : (rc == 0 ? JS_NULL : JS_ThrowRangeError(ctx, "URLSearchParams.get failed"));
     if (buf != stack) js_free(ctx, buf);
     return res;
 }
