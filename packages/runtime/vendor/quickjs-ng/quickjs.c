@@ -1832,8 +1832,8 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
                 ? (rt->malloc_state.malloc_size - rt->immortal_malloc_size) : 0;
             size_t pad = live_mortal >> 1;
             size_t next_threshold;
-            if (pad < 2u * 1024u * 1024u)
-                pad = 2u * 1024u * 1024u;
+            if (pad < 256u * 1024u)
+                pad = 256u * 1024u;
             next_threshold = (rt->malloc_state.malloc_size <= SIZE_MAX - pad)
                 ? (rt->malloc_state.malloc_size + pad) : SIZE_MAX;
             if (rt->malloc_state.malloc_limit != 0 &&
@@ -2529,7 +2529,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
     js_arena_init(rt);
-    rt->malloc_gc_threshold = 2u * 1024u * 1024u;
+    rt->malloc_gc_threshold = 256u * 1024u;
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
