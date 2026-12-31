@@ -13,6 +13,11 @@
   const _String = W.String;
   const _Promise = W.Promise;
   const _promiseThen = W.promiseThen;
+  const _Map = W.Map;
+  const _mapGet = W.mapGet;
+  const _mapSet = W.mapSet;
+  const _mapDelete = W.mapDelete;
+  const _DOMException = W.DOMException;
   const _Array = W.Array;
   const _ArrayBuffer = W.ArrayBuffer;
   const _Uint8Array = W.Uint8Array;
@@ -25,6 +30,7 @@
   const _keys = W.keys;
   const _hasOwn = W.hasOwn;
   const _safeCall = W.call;
+  const _uncurry = W.uncurry;
   const _symIterator = W.symIterator;
   const _symToStringTag = W.symToStringTag;
   const _strCharCodeAt = W.strCharCodeAt;
@@ -64,9 +70,29 @@
   const _isFormData = W.isFormData;
   const _isReadableStream = W.isReadableStream;
   const _isReadableStreamDisturbed = W.isReadableStreamDisturbed;
+  const _rsReaderRead: any = _uncurry(W.ReadableStreamDefaultReader.prototype.read);
+  const _rsReaderCancel: any = _uncurry(W.ReadableStreamDefaultReader.prototype.cancel);
   const _AbortController = W.AbortController;
   const _isAbortSignal = W.isAbortSignal;
+  const _addAbortStep = W.addAbortStep;
+  const _removeAbortStep = W.removeAbortStep;
+  const _sigProto = W.AbortSignal.prototype;
+  const _sigAbortedDesc = _getOwnPropDesc(_sigProto, "aborted");
+  const _sigReasonDesc = _getOwnPropDesc(_sigProto, "reason");
+  const _sigAbortedGet: any = _sigAbortedDesc && _sigAbortedDesc.get ? _uncurry(_sigAbortedDesc.get) : undefined;
+  const _sigReasonGet: any = _sigReasonDesc && _sigReasonDesc.get ? _uncurry(_sigReasonDesc.get) : undefined;
+  const _urlProto = _URL.prototype;
+  const _urlHrefDesc = _getOwnPropDesc(_urlProto, "href");
+  const _urlProtocolDesc = _getOwnPropDesc(_urlProto, "protocol");
+  const _urlUsernameDesc = _getOwnPropDesc(_urlProto, "username");
+  const _urlPasswordDesc = _getOwnPropDesc(_urlProto, "password");
+  const _urlHrefGet: any = _urlHrefDesc && _urlHrefDesc.get ? _uncurry(_urlHrefDesc.get) : undefined;
+  const _urlProtocolGet: any = _urlProtocolDesc && _urlProtocolDesc.get ? _uncurry(_urlProtocolDesc.get) : undefined;
+  const _urlUsernameGet: any = _urlUsernameDesc && _urlUsernameDesc.get ? _uncurry(_urlUsernameDesc.get) : undefined;
+  const _urlPasswordGet: any = _urlPasswordDesc && _urlPasswordDesc.get ? _uncurry(_urlPasswordDesc.get) : undefined;
 
+  const _defineGlobal = W.defineGlobal;
+  const _setFnMeta = W.setFnMeta;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
@@ -76,6 +102,12 @@
   const _opsTextEncodeUtf16 = ops.textEncodeUtf16;
   const _opsTextDecoderInit = ops.textDecoderInit;
   const _opsTextDecode = ops.textDecode;
+  const _opsSetFetchDeliver = ops.setFetchDeliver;
+  const _opsFetchStart = ops.fetchStart;
+  const _opsFetchReqBody = ops.fetchReqBody;
+  const _opsFetchPullCredit = ops.fetchPullCredit;
+  const _opsFetchAbort = ops.fetchAbort;
+  const _opsWaitUntilTrack = ops.waitUntilTrack;
 
   function pResolve(v: any): any {
     return new _Promise((res: any) => res(v));
@@ -1080,7 +1112,8 @@
 
   function resolveUrl(raw: string): string {
     const base = W.g.location && typeof W.g.location.href === "string" ? W.g.location.href : "http://localhost/";
-    return new _URL(raw, base).href;
+    const parsed = new _URL(raw, base);
+    return _urlHrefGet ? _urlHrefGet(parsed) : parsed.href;
   }
 
   // ---- Request ----
@@ -1133,10 +1166,12 @@
     } else {
       const urlStr = _toWebIDLString(input);
       const parsed = new _URL(urlStr, W.g.location && typeof W.g.location.href === "string" ? W.g.location.href : "http://localhost/");
-      if (parsed.username !== "" || parsed.password !== "") {
+      const uname = _urlUsernameGet ? _urlUsernameGet(parsed) : parsed.username;
+      const pword = _urlPasswordGet ? _urlPasswordGet(parsed) : parsed.password;
+      if (uname !== "" || pword !== "") {
         throw new _TypeError("Request URL cannot contain credentials.");
       }
-      url = parsed.href;
+      url = _urlHrefGet ? _urlHrefGet(parsed) : parsed.href;
     }
 
     if (opts.window !== undefined && opts.window !== null) {
@@ -1598,6 +1633,742 @@
     return r;
   }, 1);
 
+  // ---- Outbound fetch() & OP_FETCH_* wire codec ----
+  const FETCH_START_FLAG_NO_BODY = 1;
+  const FETCH_START_FLAG_DUPLEX_HALF = 2;
+  const FETCH_REDIRECT_FOLLOW = 0;
+  const FETCH_REDIRECT_MANUAL = 1;
+  const FETCH_REDIRECT_ERROR = 2;
+  const FETCH_BODY_FLAG_END_STREAM = 1;
+  const FETCH_BODY_FLAG_ERROR = 2;
+  const FETCH_RES_FLAG_NO_BODY = 1;
+  const FETCH_RES_FLAG_REDIRECTED = 2;
+  const FETCH_RES_FLAG_ERROR = 4;
+  const FETCH_WINDOW_DIR_REQ = 0;
+  const QJS_FETCH_EV_RES_HEAD = 1;
+  const QJS_FETCH_EV_RES_BODY = 2;
+  const QJS_FETCH_EV_WINDOW = 3;
+  const QJS_FETCH_EV_ABORT = 4;
+  const FETCH_DEFAULT_WINDOW = 65536;
+  const FETCH_MAX_METHOD_BYTES = 64;
+  const FETCH_MAX_URL_BYTES = 16384;
+  const FETCH_MAX_HEADERS = 256;
+  const FETCH_MAX_HEADER_NAME_BYTES = 4096;
+  const FETCH_MAX_HEADER_VALUE_BYTES = 16384;
+  const FETCH_MAX_HEAD_BYTES = 65536;
+  const FETCH_MAX_BODY_CHUNK = 4194304;
+  const FETCH_MAX_WINDOW_DELTA = 67108864;
+  const FETCH_MAX_REASON_BYTES = 16384;
+  const FETCH_ABORT_REASON_USER = 1;
+  const FETCH_ABORT_REASON_CANCEL = 2;
+
+  function readU16Le(b: Uint8Array, off: number): number {
+    return (b[off] | (b[off + 1] << 8)) >>> 0;
+  }
+  function readU32Le(b: Uint8Array, off: number): number {
+    return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
+  }
+  function writeU16Le(b: Uint8Array, off: number, v: number): void {
+    b[off] = v & 0xff;
+    b[off + 1] = (v >>> 8) & 0xff;
+  }
+  function writeU32Le(b: Uint8Array, off: number, v: number): void {
+    b[off] = v & 0xff;
+    b[off + 1] = (v >>> 8) & 0xff;
+    b[off + 2] = (v >>> 16) & 0xff;
+    b[off + 3] = (v >>> 24) & 0xff;
+  }
+  function byteStringToU8(s: string): Uint8Array {
+    const n = s.length;
+    const out = new _Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = _strCharCodeAt(s, i) & 0xff;
+    return out;
+  }
+  function bytesToByteString(b: Uint8Array, off: number, len: number): string {
+    let out = "";
+    for (let i = 0; i < len; i++) out += _strFromCharCode(b[off + i]);
+    return out;
+  }
+  function isValidHeaderValBytes(b: Uint8Array, off: number, len: number): boolean {
+    for (let i = 0; i < len; i++) {
+      const c = b[off + i];
+      if (!(c === 0x09 || (c >= 0x20 && c !== 0x7f))) return false;
+    }
+    return true;
+  }
+  function isValidTokenBytes(b: Uint8Array, off: number, len: number): boolean {
+    if (len === 0) return false;
+    for (let i = 0; i < len; i++) {
+      if (!isTokenChar(b[off + i])) return false;
+    }
+    return true;
+  }
+  function isValidUrlBytes(b: Uint8Array): boolean {
+    if (b.byteLength === 0) return false;
+    for (let i = 0; i < b.byteLength; i++) {
+      const c = b[i];
+      if (c <= 0x20 || c === 0x7f) return false;
+    }
+    return true;
+  }
+  function isSignalAborted(sig: any): boolean {
+    return _sigAbortedGet ? !!_sigAbortedGet(sig) : !!sig.aborted;
+  }
+  function getSignalReason(sig: any): any {
+    const r = _sigReasonGet ? _sigReasonGet(sig) : sig.reason;
+    return r !== undefined ? r : new _DOMException("The operation was aborted.", "AbortError");
+  }
+  function lastIndexOfChar(s: string, code: number): number {
+    for (let i = s.length - 1; i >= 0; i--) {
+      if (_strCharCodeAt(s, i) === code) return i;
+    }
+    return -1;
+  }
+  function hexVal(c: number): number {
+    if (c >= 0x30 && c <= 0x39) return c - 0x30;
+    if (c >= 0x41 && c <= 0x46) return c - 0x37;
+    if (c >= 0x61 && c <= 0x66) return c - 0x57;
+    return -1;
+  }
+  function percentDecodeBytes(str: string): Uint8Array {
+    const utf8 = utf8Encode(str);
+    const n = utf8.byteLength;
+    const out = new _Uint8Array(n);
+    let k = 0;
+    for (let i = 0; i < n; i++) {
+      const b = utf8[i];
+      if (b === 0x25 && i + 2 < n) {
+        const hi = hexVal(utf8[i + 1]);
+        const lo = hexVal(utf8[i + 2]);
+        if (hi >= 0 && lo >= 0) {
+          out[k++] = (hi << 4) | lo;
+          i += 2;
+          continue;
+        }
+      }
+      out[k++] = b;
+    }
+    return k === n ? out : cloneU8(_taSubarray(out, 0, k));
+  }
+  function b64CharVal(c: number): number {
+    if (c >= 0x41 && c <= 0x5a) return c - 0x41;
+    if (c >= 0x61 && c <= 0x7a) return c - 0x47;
+    if (c >= 0x30 && c <= 0x39) return c + 4;
+    if (c === 0x2b) return 62;
+    if (c === 0x2f) return 63;
+    return -1;
+  }
+  function decodeForgivingBase64Bytes(input: Uint8Array): Uint8Array | null {
+    const n = input.byteLength;
+    const clean = new _Uint8Array(n);
+    let cleanLen = 0;
+    for (let i = 0; i < n; i++) {
+      const b = input[i];
+      if (b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d || b === 0x20) continue;
+      clean[cleanLen++] = b;
+    }
+    if (cleanLen === 0) return new _Uint8Array(0);
+    if (cleanLen % 4 === 0) {
+      if (clean[cleanLen - 1] === 0x3d) cleanLen--;
+      if (cleanLen > 0 && clean[cleanLen - 1] === 0x3d) cleanLen--;
+    }
+    if (cleanLen % 4 === 1) return null;
+    const outLen = ((cleanLen * 3) / 4) | 0;
+    const out = new _Uint8Array(outLen);
+    let o = 0;
+    let i = 0;
+    while (i + 4 <= cleanLen) {
+      const a = b64CharVal(clean[i]);
+      const b = b64CharVal(clean[i + 1]);
+      const c = b64CharVal(clean[i + 2]);
+      const d = b64CharVal(clean[i + 3]);
+      if (a < 0 || b < 0 || c < 0 || d < 0) return null;
+      const v = (a << 18) | (b << 12) | (c << 6) | d;
+      out[o++] = (v >>> 16) & 0xff;
+      out[o++] = (v >>> 8) & 0xff;
+      out[o++] = v & 0xff;
+      i += 4;
+    }
+    const rem = cleanLen - i;
+    if (rem === 2) {
+      const a = b64CharVal(clean[i]);
+      const b = b64CharVal(clean[i + 1]);
+      if (a < 0 || b < 0) return null;
+      out[o++] = (((a << 18) | (b << 12)) >>> 16) & 0xff;
+    } else if (rem === 3) {
+      const a = b64CharVal(clean[i]);
+      const b = b64CharVal(clean[i + 1]);
+      const c = b64CharVal(clean[i + 2]);
+      if (a < 0 || b < 0 || c < 0) return null;
+      const v = (a << 18) | (b << 12) | (c << 6);
+      out[o++] = (v >>> 16) & 0xff;
+      out[o++] = (v >>> 8) & 0xff;
+    }
+    return o === outLen ? out : cloneU8(_taSubarray(out, 0, o));
+  }
+  function makeImmutableResponse(
+    url: string,
+    redirected: boolean,
+    status: number,
+    statusText: string,
+    headers: any,
+    bodyObj: any
+  ): any {
+    const r = new Response(_tok);
+    const st = _objectCreate(null);
+    st.type = "default";
+    st.url = url;
+    st.redirected = redirected;
+    st.status = status;
+    st.statusText = statusText;
+    st.headers = headers;
+    st.headersState = _wmGet(_hdrState, headers);
+    st.bodyObj = bodyObj;
+    _wmSet(_resState, r, st);
+    return r;
+  }
+  function handleDataUrl(href: string): any {
+    const hashIdx = _strIndexOf(href, "#");
+    const noHash = hashIdx >= 0 ? _strSlice(href, 0, hashIdx) : href;
+    const commaIdx = _strIndexOf(noHash, ",");
+    if (commaIdx < 0) return pReject(new _TypeError("Invalid data: URL."));
+    let mimeRaw = normalizeHeaderValue(_strSlice(noHash, 5, commaIdx));
+    const dataPart = _strSlice(noHash, commaIdx + 1);
+    let isBase64 = false;
+    const semiIdx = lastIndexOfChar(mimeRaw, 0x3b);
+    if (semiIdx >= 0 && asciiLower(normalizeHeaderValue(_strSlice(mimeRaw, semiIdx + 1))) === "base64") {
+      isBase64 = true;
+      mimeRaw = normalizeHeaderValue(_strSlice(mimeRaw, 0, semiIdx));
+    }
+    if (mimeRaw.length === 0) {
+      mimeRaw = "text/plain;charset=US-ASCII";
+    } else if (_strCharCodeAt(mimeRaw, 0) === 0x3b) {
+      mimeRaw = "text/plain" + mimeRaw;
+    }
+    if (!isValidHeaderValue(mimeRaw)) {
+      mimeRaw = "text/plain;charset=US-ASCII";
+    }
+    const pctBytes = percentDecodeBytes(dataPart);
+    const bodyBytes = isBase64 ? decodeForgivingBase64Bytes(pctBytes) : pctBytes;
+    if (bodyBytes === null) return pReject(new _TypeError("Invalid base64 data in data: URL."));
+    const headers = createHeaders("immutable");
+    const hs = _wmGet(_hdrState, headers);
+    const item = _objectCreate(null);
+    item.name = "content-type";
+    item.value = mimeRaw;
+    _arrSet(hs.items, hs.len++, item);
+    const bodyObj = _objectCreate(null);
+    bodyObj.stream = null;
+    bodyObj.source = bodyBytes;
+    bodyObj.disturbed = false;
+    bodyObj.rawHint = bodyBytes;
+    bodyObj.lazyKind = "bytes";
+    bodyObj.lazyVal = bodyBytes;
+    return pResolve(makeImmutableResponse(href, false, 200, "OK", headers, bodyObj));
+  }
+  function encodeFetchStart(reqSt: any, flags: number): Uint8Array | null {
+    const methodBytes = byteStringToU8(reqSt.method);
+    const urlBytes = utf8Encode(reqSt.url);
+    if (methodBytes.byteLength === 0 || methodBytes.byteLength > FETCH_MAX_METHOD_BYTES) return null;
+    if (!isValidTokenBytes(methodBytes, 0, methodBytes.byteLength)) return null;
+    if (urlBytes.byteLength === 0 || urlBytes.byteLength > FETCH_MAX_URL_BYTES) return null;
+    if (!isValidUrlBytes(urlBytes)) return null;
+    const redirectMode =
+      reqSt.redirect === "manual"
+        ? FETCH_REDIRECT_MANUAL
+        : reqSt.redirect === "error"
+          ? FETCH_REDIRECT_ERROR
+          : FETCH_REDIRECT_FOLLOW;
+    const srcSt = reqSt.headersState;
+    const encHdrs = _arrNew();
+    let hdrCount = 0;
+    let hdrTotal = 0;
+    for (let i = 0; i < srcSt.len; i++) {
+      const it = srcSt.items[i];
+      if (isForbiddenRequestHeader(it.name, it.value)) continue;
+      if (hdrCount >= FETCH_MAX_HEADERS) return null;
+      const nb = byteStringToU8(it.name);
+      const vb = byteStringToU8(it.value);
+      if (nb.byteLength === 0 || nb.byteLength > FETCH_MAX_HEADER_NAME_BYTES) return null;
+      if (vb.byteLength > FETCH_MAX_HEADER_VALUE_BYTES) return null;
+      if (!isValidTokenBytes(nb, 0, nb.byteLength) || !isValidHeaderValBytes(vb, 0, vb.byteLength)) {
+        return null;
+      }
+      const entryLen = 4 + nb.byteLength + vb.byteLength;
+      if (hdrTotal + entryLen > FETCH_MAX_HEAD_BYTES) return null;
+      hdrTotal += entryLen;
+      const pair = _objectCreate(null);
+      pair.n = nb;
+      pair.v = vb;
+      _arrSet(encHdrs, hdrCount++, pair);
+    }
+    const total = 14 + methodBytes.byteLength + urlBytes.byteLength + hdrTotal;
+    const out = new _Uint8Array(total);
+    writeU32Le(out, 0, 0);
+    writeU16Le(out, 4, flags);
+    out[6] = redirectMode;
+    out[7] = 0;
+    writeU16Le(out, 8, methodBytes.byteLength);
+    writeU16Le(out, 10, urlBytes.byteLength);
+    writeU16Le(out, 12, hdrCount);
+    let pos = 14;
+    _taSet(_taSubarray(out, pos, pos + methodBytes.byteLength), methodBytes);
+    pos += methodBytes.byteLength;
+    _taSet(_taSubarray(out, pos, pos + urlBytes.byteLength), urlBytes);
+    pos += urlBytes.byteLength;
+    for (let i = 0; i < hdrCount; i++) {
+      const pair = encHdrs[i];
+      writeU16Le(out, pos, pair.n.byteLength);
+      writeU16Le(out, pos + 2, pair.v.byteLength);
+      pos += 4;
+      _taSet(_taSubarray(out, pos, pos + pair.n.byteLength), pair.n);
+      pos += pair.n.byteLength;
+      if (pair.v.byteLength > 0) {
+        _taSet(_taSubarray(out, pos, pos + pair.v.byteLength), pair.v);
+        pos += pair.v.byteLength;
+      }
+    }
+    return out;
+  }
+  function decodeFetchResHead(data: Uint8Array | null): any {
+    if (data === null || data.byteLength < 16) return null;
+    const n = data.byteLength;
+    const subfetchId = readU32Le(data, 0);
+    if (subfetchId === 0) return null;
+    const flags = readU16Le(data, 4);
+    if ((flags & 0xfff8) !== 0) return null;
+    const status = readU16Le(data, 6);
+    const isErr = (flags & FETCH_RES_FLAG_ERROR) !== 0;
+    if (isErr ? status > 599 : status < 100 || status > 599) return null;
+    const errorCode = readU32Le(data, 8);
+    const reasonLen = readU16Le(data, 12);
+    const headerCount = readU16Le(data, 14);
+    if (reasonLen > FETCH_MAX_REASON_BYTES || headerCount > FETCH_MAX_HEADERS) return null;
+    let pos = 16;
+    if (n - pos < reasonLen) return null;
+    if (!isValidHeaderValBytes(data, pos, reasonLen)) return null;
+    const reason = bytesToByteString(data, pos, reasonLen);
+    pos += reasonLen;
+    if (((n - pos) / 5) < headerCount) return null;
+    const headers = _arrNew();
+    let headBytes = 0;
+    for (let i = 0; i < headerCount; i++) {
+      if (n - pos < 4) return null;
+      const nameLen = readU16Le(data, pos);
+      const valLen = readU16Le(data, pos + 2);
+      pos += 4;
+      if (nameLen === 0 || nameLen > FETCH_MAX_HEADER_NAME_BYTES || valLen > FETCH_MAX_HEADER_VALUE_BYTES) {
+        return null;
+      }
+      const entryLen = 4 + nameLen + valLen;
+      if (headBytes + entryLen > FETCH_MAX_HEAD_BYTES || n - pos < nameLen + valLen) return null;
+      headBytes += entryLen;
+      if (!isValidTokenBytes(data, pos, nameLen)) return null;
+      const hName = asciiLower(bytesToByteString(data, pos, nameLen));
+      pos += nameLen;
+      if (!isValidHeaderValBytes(data, pos, valLen)) return null;
+      const hVal = normalizeHeaderValue(bytesToByteString(data, pos, valLen));
+      pos += valLen;
+      const pair = _objectCreate(null);
+      pair.name = hName;
+      pair.value = hVal;
+      _arrSet(headers, i, pair);
+    }
+    if (pos !== n) return null;
+    const out = _objectCreate(null);
+    out.subfetchId = subfetchId;
+    out.flags = flags;
+    out.status = status;
+    out.errorCode = errorCode;
+    out.reason = reason;
+    out.headers = headers;
+    out.headerCount = headerCount;
+    return out;
+  }
+
+  const _activeFetches = new _Map();
+
+  function detachEntryAbort(entry: any): void {
+    if (entry.signal !== null && entry.abortStep !== null) {
+      _removeAbortStep(entry.signal, entry.abortStep);
+      entry.abortStep = null;
+    }
+  }
+  function cancelReqReader(entry: any, reason: any): void {
+    const reader = entry.reqReader;
+    if (reader !== null) {
+      entry.reqReader = null;
+      try {
+        const p = _rsReaderCancel(reader, reason);
+        _promiseThen(p, () => {}, () => {});
+      } catch (_e) {}
+    }
+  }
+  function wakeReqPump(entry: any): void {
+    const wake = entry.reqWake;
+    if (wake !== null) {
+      entry.reqWake = null;
+      wake();
+    }
+  }
+  function maybeCleanupEntry(entry: any): void {
+    if (entry.aborted || (entry.reqDone && entry.resDone)) {
+      detachEntryAbort(entry);
+      _mapDelete(_activeFetches, entry.id);
+    }
+  }
+  function failEntry(entry: any, err: any, notifyHost: boolean, reasonCode: number): void {
+    if (entry.aborted) return;
+    entry.aborted = true;
+    entry.reqDone = true;
+    entry.resDone = true;
+    _mapDelete(_activeFetches, entry.id);
+    detachEntryAbort(entry);
+    cancelReqReader(entry, err);
+    wakeReqPump(entry);
+    if (notifyHost && typeof _opsFetchAbort === "function") {
+      _opsFetchAbort(entry.id, reasonCode);
+    }
+    if (!entry.settled) {
+      entry.settled = true;
+      entry.reject(err);
+    } else if (entry.resCtrl !== null) {
+      const ctrl = entry.resCtrl;
+      entry.resCtrl = null;
+      try { ctrl.error(err); } catch (_e) {}
+    }
+  }
+  function startRequestBodySend(entry: any, bodyObj: any): void {
+    if (bodyObj === null) {
+      entry.reqDone = true;
+      return;
+    }
+    if (bodyObj.stream === null) {
+      const bytes: Uint8Array =
+        bodyObj.lazyKind === "bytes"
+          ? bodyObj.lazyVal
+          : bodyObj.lazyKind === "string"
+            ? utf8Encode(bodyObj.lazyVal)
+            : new _Uint8Array(0);
+      bodyObj.disturbed = true;
+      const total = bytes.byteLength;
+      if (total === 0) {
+        if (typeof _opsFetchReqBody !== "function" || !_opsFetchReqBody(entry.id, FETCH_BODY_FLAG_END_STREAM, null)) {
+          failEntry(entry, new _TypeError("fetch failed"), true, FETCH_ABORT_REASON_USER);
+          return;
+        }
+        entry.reqDone = true;
+        maybeCleanupEntry(entry);
+        return;
+      }
+      let off = 0;
+      const flush = (): void => {
+        if (entry.aborted || entry.reqDone) return;
+        while (off < total && entry.reqCredit > 0) {
+          let take = total - off;
+          if (take > entry.reqCredit) take = entry.reqCredit;
+          if (take > FETCH_MAX_BODY_CHUNK) take = FETCH_MAX_BODY_CHUNK;
+          const isLast = off + take === total;
+          const slice = _taSubarray(bytes, off, off + take);
+          if (typeof _opsFetchReqBody !== "function" || !_opsFetchReqBody(entry.id, isLast ? FETCH_BODY_FLAG_END_STREAM : 0, slice)) {
+            failEntry(entry, new _TypeError("fetch failed"), true, FETCH_ABORT_REASON_USER);
+            return;
+          }
+          entry.reqCredit -= take;
+          off += take;
+          if (isLast) {
+            entry.reqDone = true;
+            maybeCleanupEntry(entry);
+            return;
+          }
+        }
+        if (off < total) entry.reqWake = flush;
+      };
+      flush();
+      return;
+    }
+    const stream = bodyObj.stream;
+    bodyObj.disturbed = true;
+    let reader: any;
+    try {
+      reader = new W.ReadableStreamDefaultReader(stream);
+    } catch (e) {
+      if (typeof _opsFetchReqBody === "function") _opsFetchReqBody(entry.id, FETCH_BODY_FLAG_ERROR, null);
+      failEntry(entry, e, true, FETCH_ABORT_REASON_USER);
+      return;
+    }
+    entry.reqReader = reader;
+    const pump = (): void => {
+      if (entry.aborted || entry.reqDone) return;
+      _promiseThen(
+        _rsReaderRead(reader),
+        (res: any): void => {
+          if (entry.aborted || entry.reqDone) return;
+          if (res.done) {
+            entry.reqReader = null;
+            entry.reqDone = true;
+            if (typeof _opsFetchReqBody !== "function" || !_opsFetchReqBody(entry.id, FETCH_BODY_FLAG_END_STREAM, null)) {
+              failEntry(entry, new _TypeError("fetch failed"), true, FETCH_ABORT_REASON_USER);
+              return;
+            }
+            maybeCleanupEntry(entry);
+            return;
+          }
+          const val = res.value;
+          let chunk: Uint8Array;
+          if (_isTypedArray(val)) {
+            chunk = cloneU8(new _Uint8Array(_taBuffer(val), _taByteOffset(val), _taByteLength(val)));
+          } else if (_isDataView(val)) {
+            chunk = cloneU8(new _Uint8Array(_dvBuffer(val), _dvByteOffset(val), _dvByteLength(val)));
+          } else {
+            entry.reqReader = null;
+            if (typeof _opsFetchReqBody === "function") _opsFetchReqBody(entry.id, FETCH_BODY_FLAG_ERROR, null);
+            failEntry(entry, new _TypeError("Request body stream chunk must be a Uint8Array."), true, FETCH_ABORT_REASON_USER);
+            return;
+          }
+          if (chunk.byteLength === 0) {
+            pump();
+            return;
+          }
+          let off = 0;
+          const drain = (): void => {
+            if (entry.aborted || entry.reqDone) return;
+            while (off < chunk.byteLength && entry.reqCredit > 0) {
+              let take = chunk.byteLength - off;
+              if (take > entry.reqCredit) take = entry.reqCredit;
+              if (take > FETCH_MAX_BODY_CHUNK) take = FETCH_MAX_BODY_CHUNK;
+              const slice = _taSubarray(chunk, off, off + take);
+              if (typeof _opsFetchReqBody !== "function" || !_opsFetchReqBody(entry.id, 0, slice)) {
+                entry.reqReader = null;
+                failEntry(entry, new _TypeError("fetch failed"), true, FETCH_ABORT_REASON_USER);
+                return;
+              }
+              entry.reqCredit -= take;
+              off += take;
+            }
+            if (off < chunk.byteLength) entry.reqWake = drain;
+            else pump();
+          };
+          drain();
+        },
+        (err: any): void => {
+          if (entry.aborted || entry.reqDone) return;
+          entry.reqReader = null;
+          if (typeof _opsFetchReqBody === "function") _opsFetchReqBody(entry.id, FETCH_BODY_FLAG_ERROR, null);
+          failEntry(entry, err !== undefined ? err : new _TypeError("Request body stream failed."), true, FETCH_ABORT_REASON_USER);
+        }
+      );
+    };
+    pump();
+  }
+  function onFetchEvent(kind: number, subfetchId: number, flags: number, code: number, data: Uint8Array | null): void {
+    const entry = _mapGet(_activeFetches, subfetchId);
+    if (entry === undefined) return;
+    if (kind === QJS_FETCH_EV_RES_HEAD) {
+      if (entry.resDone || entry.aborted) return;
+      const head = decodeFetchResHead(data);
+      if (head === null) {
+        failEntry(entry, new _TypeError("fetch failed"), true, FETCH_ABORT_REASON_CANCEL);
+        return;
+      }
+      if ((head.flags & FETCH_RES_FLAG_ERROR) !== 0) {
+        failEntry(entry, new _TypeError(head.reason.length > 0 ? head.reason : "fetch failed"), false, 0);
+        return;
+      }
+      const headers = createHeaders("immutable");
+      const hs = _wmGet(_hdrState, headers);
+      for (let i = 0; i < head.headerCount; i++) {
+        _arrSet(hs.items, hs.len++, head.headers[i]);
+      }
+      const redirected = (head.flags & FETCH_RES_FLAG_REDIRECTED) !== 0;
+      const status = head.status;
+      const statusText = isValidStatusText(head.reason) ? head.reason : "";
+      const noBody = (head.flags & FETCH_RES_FLAG_NO_BODY) !== 0 || isNullBodyStatus(status) || entry.method === "HEAD";
+      if (noBody) {
+        entry.resDone = true;
+        entry.settled = true;
+        entry.resolve(makeImmutableResponse(entry.url, redirected, status, statusText, headers, null));
+        maybeCleanupEntry(entry);
+        return;
+      }
+      const src = _objectCreate(null);
+      src.start = (controller: any): void => {
+        entry.resCtrl = controller;
+      };
+      src.pull = (_controller: any): void => {
+        if (entry.aborted || entry.resDone) return;
+        let pending = entry.unackedResBytes;
+        if (pending <= 0 || typeof _opsFetchPullCredit !== "function") return;
+        entry.unackedResBytes = 0;
+        while (pending > 0) {
+          const delta = pending > FETCH_MAX_WINDOW_DELTA ? FETCH_MAX_WINDOW_DELTA : pending;
+          _opsFetchPullCredit(entry.id, delta);
+          pending -= delta;
+        }
+      };
+      src.cancel = (reason: any): void => {
+        if (entry.aborted || entry.resDone) return;
+        entry.resDone = true;
+        entry.resCtrl = null;
+        entry.aborted = true;
+        entry.reqDone = true;
+        _mapDelete(_activeFetches, entry.id);
+        detachEntryAbort(entry);
+        cancelReqReader(entry, reason);
+        wakeReqPump(entry);
+        if (typeof _opsFetchAbort === "function") {
+          _opsFetchAbort(entry.id, FETCH_ABORT_REASON_CANCEL);
+        }
+      };
+      const rs = new W.ReadableStream(src);
+      W.attachResponseStreamPull(rs);
+      const bodyObj = _objectCreate(null);
+      bodyObj.stream = rs;
+      bodyObj.source = null;
+      bodyObj.disturbed = false;
+      bodyObj.rawHint = undefined;
+      entry.settled = true;
+      entry.resolve(makeImmutableResponse(entry.url, redirected, status, statusText, headers, bodyObj));
+      return;
+    }
+    if (kind === QJS_FETCH_EV_RES_BODY) {
+      if (entry.resDone || entry.aborted) return;
+      const isErr = (flags & FETCH_BODY_FLAG_ERROR) !== 0;
+      const isEnd = (flags & FETCH_BODY_FLAG_END_STREAM) !== 0;
+      if (data !== null && data.byteLength > 0 && entry.resCtrl !== null) {
+        const chunk = cloneU8(data);
+        entry.unackedResBytes += chunk.byteLength;
+        try { entry.resCtrl.enqueue(chunk); } catch (_e) {}
+      }
+      if (isErr) {
+        entry.resDone = true;
+        entry.aborted = true;
+        entry.reqDone = true;
+        _mapDelete(_activeFetches, entry.id);
+        detachEntryAbort(entry);
+        cancelReqReader(entry, undefined);
+        wakeReqPump(entry);
+        const ctrl = entry.resCtrl;
+        entry.resCtrl = null;
+        if (ctrl !== null) {
+          try { ctrl.error(new _TypeError("fetch response body error")); } catch (_e) {}
+        }
+      } else if (isEnd) {
+        entry.resDone = true;
+        const ctrl = entry.resCtrl;
+        entry.resCtrl = null;
+        if (ctrl !== null) {
+          try { ctrl.close(); } catch (_e) {}
+        }
+        maybeCleanupEntry(entry);
+      }
+      return;
+    }
+    if (kind === QJS_FETCH_EV_WINDOW) {
+      if (entry.aborted || entry.reqDone) return;
+      if (flags === FETCH_WINDOW_DIR_REQ && code > 0) {
+        entry.reqCredit += code;
+        wakeReqPump(entry);
+      }
+      return;
+    }
+    if (kind === QJS_FETCH_EV_ABORT) {
+      const err =
+        entry.signal !== null && isSignalAborted(entry.signal)
+          ? getSignalReason(entry.signal)
+          : code === FETCH_ABORT_REASON_USER
+            ? new _DOMException("The operation was aborted.", "AbortError")
+            : new _TypeError("fetch failed");
+      failEntry(entry, err, false, 0);
+    }
+  }
+  if (typeof _opsSetFetchDeliver === "function") {
+    _opsSetFetchDeliver(onFetchEvent);
+  }
+
+  function fetch(input: any, init?: any): any {
+    if (arguments.length < 1) {
+      return pReject(new _TypeError("Failed to execute 'fetch': 1 argument required, but only 0 present."));
+    }
+    let req: any;
+    try {
+      req = new Request(input, init);
+    } catch (e) {
+      return pReject(e);
+    }
+    const reqSt = _wmGet(_reqState, req);
+    if (reqSt === undefined) {
+      return pReject(new _TypeError("Invalid Request."));
+    }
+    if (reqSt.signal !== null && isSignalAborted(reqSt.signal)) {
+      return pReject(getSignalReason(reqSt.signal));
+    }
+    let protocol = "";
+    try {
+      const parsed = new _URL(reqSt.url);
+      protocol = _urlProtocolGet ? _urlProtocolGet(parsed) : parsed.protocol;
+    } catch (e) {
+      return pReject(e);
+    }
+    if (protocol === "data:") {
+      return handleDataUrl(reqSt.url);
+    }
+    if (protocol !== "http:" && protocol !== "https:") {
+      return pReject(new _TypeError("Fetch API cannot load unsupported scheme: " + protocol));
+    }
+    if (typeof _opsFetchStart !== "function") {
+      return pReject(new _TypeError("fetch is unavailable."));
+    }
+    let startFlags = 0;
+    if (reqSt.bodyObj === null) {
+      startFlags |= FETCH_START_FLAG_NO_BODY;
+    } else if (reqSt.bodyObj.stream !== null) {
+      startFlags |= FETCH_START_FLAG_DUPLEX_HALF;
+    }
+    const payload = encodeFetchStart(reqSt, startFlags);
+    if (payload === null) {
+      return pReject(new _TypeError("Invalid fetch request parameters."));
+    }
+    return new _Promise((resolve: any, reject: any): void => {
+      const id = _opsFetchStart(payload, 0);
+      if (!id) {
+        reject(new _TypeError("fetch failed"));
+        return;
+      }
+      const entry = _objectCreate(null);
+      entry.id = id;
+      entry.method = reqSt.method;
+      entry.url = reqSt.url;
+      entry.signal = reqSt.signal;
+      entry.abortStep = null;
+      entry.resolve = resolve;
+      entry.reject = reject;
+      entry.settled = false;
+      entry.aborted = false;
+      entry.reqDone = reqSt.bodyObj === null;
+      entry.resDone = false;
+      entry.reqCredit = FETCH_DEFAULT_WINDOW;
+      entry.reqWake = null;
+      entry.reqReader = null;
+      entry.resCtrl = null;
+      entry.unackedResBytes = 0;
+      _mapSet(_activeFetches, id, entry);
+      if (reqSt.signal !== null) {
+        const abortStep = (): void => {
+          entry.abortStep = null;
+          failEntry(entry, getSignalReason(reqSt.signal), true, FETCH_ABORT_REASON_USER);
+        };
+        entry.abortStep = abortStep;
+        _addAbortStep(reqSt.signal, abortStep);
+      }
+      if (reqSt.bodyObj !== null) {
+        startRequestBodySend(entry, reqSt.bodyObj);
+      }
+    });
+  }
+  _setFnMeta(fetch, "fetch", 1);
+  _defineGlobal("fetch", fetch);
+
   W.registerNonSerializable(function (v: any): boolean {
     return _wmGet(_hdrState, v) !== undefined || _wmGet(_reqState, v) !== undefined || _wmGet(_resState, v) !== undefined;
   });
@@ -1605,10 +2376,31 @@
   // Private inbound `(req, env, ctx)` dispatch & response extraction bridge (never exposed on globalThis).
   const _opsSetInboundDispatch = ops.setInboundDispatch;
   if (typeof _opsSetInboundDispatch === "function") {
+    let _nextWaitUntilToken = 0;
     const defData = (obj: any, key: string, val: any): void => {
       _defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
     };
-    const noopWaitUntil = (_p: any): void => {};
+    const waitUntil = function (p: any): void {
+      if (arguments.length < 1) {
+        throw new _TypeError("Failed to execute 'waitUntil': 1 argument required, but only 0 present.");
+      }
+      _nextWaitUntilToken = (_nextWaitUntilToken + 1) >>> 0;
+      if (_nextWaitUntilToken === 0) _nextWaitUntilToken = 1;
+      const token = _nextWaitUntilToken;
+      if (typeof _opsWaitUntilTrack === "function" && !_opsWaitUntilTrack(true, token)) {
+        return;
+      }
+      let settled = false;
+      const settle = (): void => {
+        if (settled) return;
+        settled = true;
+        if (typeof _opsWaitUntilTrack === "function") {
+          _opsWaitUntilTrack(false, token);
+        }
+      };
+      _promiseThen(pResolve(p), settle, settle);
+    };
+    _setFnMeta(waitUntil, "waitUntil", 1);
     const inboundDispatch = (entry: any, fetchFn: any, method: string, url: string, bodyStr: string): any => {
       const req = _objectCreate(_ObjectProto);
       defData(req, "url", url);
@@ -1617,7 +2409,7 @@
       defData(req, "headers", createHeaders("none"));
       const env = _objectCreate(null);
       const ctx = _objectCreate(_ObjectProto);
-      defData(ctx, "waitUntil", noopWaitUntil);
+      defData(ctx, "waitUntil", waitUntil);
       return _safeCall(fetchFn, entry, req, env, ctx);
     };
     const inboundExtract = (res: any): any => {
