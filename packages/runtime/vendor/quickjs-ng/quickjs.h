@@ -1592,9 +1592,20 @@ JS_EXTERN int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, c
 JS_EXTERN JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv);
 JS_EXTERN JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc);
 JS_EXTERN JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic);
+JS_EXTERN JSValue JS_AotClosureNewWithCaps(
+    JSContext *ctx, JSCClosure *trampoline, void *aot_fn,
+    uint32_t cap_count, const JSValueConst *caps, int arity
+);
+JS_EXTERN void *JS_AotClosureFnPtr(void *opaque);
+JS_EXTERN uint32_t JS_AotClosureCapCount(void *opaque);
+JS_EXTERN const JSValue *JS_AotClosureCaps(void *opaque);
 JS_EXTERN JSValue JS_AotBinOp(JSContext *ctx, uint32_t op, JSValueConst lhs, JSValueConst rhs);
 JS_EXTERN JSValue JS_AotUnOp(JSContext *ctx, uint32_t op, JSValueConst src);
 JS_EXTERN JSValue JS_AotCall(JSContext *ctx, JSValueConst callee, JSValueConst this_val, int argc, JSValueConst *argv);
+JS_EXTERN JSValue JS_AotRtOp(
+    JSContext *ctx, uint32_t op, JSValueConst a0, JSValueConst a1,
+    int argc, const JSValueConst *argv
+);
 
 #ifdef __cplusplus
 } /* extern "C" { */

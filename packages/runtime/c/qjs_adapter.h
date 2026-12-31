@@ -128,7 +128,6 @@ int32_t jam_qjs_compile_script_bytecode(
 int32_t jam_qjs_load_module_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_len);
 int32_t jam_qjs_load_module_script(JamQjsContext *ctx, const char *code, size_t code_len, const char *filename);
 void jam_qjs_run_gc(JamQjsContext *ctx);
-int32_t jam_qjs_register_thunk(JamQjsContext *ctx, const JamQjsThunkEntry *entry);
 
 int32_t jam_qjs_bridge_guard_f64(JamRequestCtx *req, uint64_t jam_val, double *out_f64);
 int32_t jam_qjs_bridge_guard_str(JamRequestCtx *req, uint64_t jam_val, const uint8_t **out_ptr, uint64_t *out_len);
@@ -141,6 +140,7 @@ uint64_t jam_qjs_bridge_box_str(JamRequestCtx *req, const uint8_t *ptr, uint64_t
 uint64_t jam_qjs_bridge_box_bool(JamRequestCtx *req, int32_t val);
 uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv);
 int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req);
+uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, uint64_t a1, uint32_t argc, const uint64_t *argv);
 void jam_qjs_format_merged_stack(JamRequestCtx *req, const char *js_exc_msg, const char *js_stack);
 
 /* Telemetry */

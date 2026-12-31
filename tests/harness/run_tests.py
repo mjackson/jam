@@ -333,10 +333,10 @@ def main(argv: list[str]) -> int:
                         raise AssertionError(
                             f"{app_name}: jam inspect failed: {info.get('error')}"
                         )
-                    if info.get("flags", {}).get("esm_bundle") is not True:
-                        raise AssertionError(f"{app_name}: expected JAM1 esm_bundle flag")
-                    if info.get("flags", {}).get("has_bytecode") is not True:
-                        raise AssertionError(f"{app_name}: expected JAM1 has_bytecode flag")
+                    if info.get("abi_version") != 5:
+                        raise AssertionError(f"{app_name}: expected JAM1 abi_version == 5")
+                    if (info.get("flags", {}).get("raw", 0) & 16) == 0:
+                        raise AssertionError(f"{app_name}: expected JAM1 AOT_TOTAL flag (16)")
                     if len(info.get("sha256", "")) != 64:
                         raise AssertionError(f"{app_name}: expected 64-char SHA-256 hex")
 

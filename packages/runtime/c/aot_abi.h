@@ -303,6 +303,7 @@ struct JamHostApi {
     uint64_t (*aot_js_binop)(JamRequestCtx *ctx, uint32_t op, uint64_t lhs, uint64_t rhs); /* 53 */
     uint64_t (*aot_js_unop)(JamRequestCtx *ctx, uint32_t op, uint64_t src); /* 54 */
     uint64_t (*aot_js_call)(JamRequestCtx *ctx, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv); /* 55 */
+    uint64_t (*aot_rt_op)(JamRequestCtx *ctx, uint32_t op, uint64_t a0, uint64_t a1, uint32_t argc, const uint64_t *argv); /* 56 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */

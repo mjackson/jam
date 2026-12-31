@@ -1193,14 +1193,6 @@ JamWorkerRt *jam_worker_rt_open(
         }
         jam_web_ops_post_fork_reset();
         jam_qjs_set_sched_outbox(rt->qjs_ctx, rt->sched_outbox);
-        if (rt->desc->qjs_thunks && rt->desc->qjs_thunk_count > 0) {
-            for (uint32_t i = 0; i < rt->desc->qjs_thunk_count; i++) {
-                if (jam_qjs_register_thunk(rt->qjs_ctx, &rt->desc->qjs_thunks[i]) != 0) {
-                    jam_worker_rt_close(rt, -1);
-                    return NULL;
-                }
-            }
-        }
         if (rt->desc->fallback_js && rt->desc->fallback_js_len > 0) {
             int is_bc = (rt->desc->flags & JAM_WORKER_FLAG_HAS_BYTECODE) != 0;
             int is_esm = (rt->desc->flags & JAM_WORKER_FLAG_ESM_BUNDLE) != 0;
@@ -1215,6 +1207,23 @@ JamWorkerRt *jam_worker_rt_open(
                     : jam_qjs_load_script(rt->qjs_ctx, rt->desc->fallback_js, (size_t)rt->desc->fallback_js_len, "<jam:bundle>");
             }
             if (lrc != 0) {
+                jam_worker_rt_close(rt, -1);
+                return NULL;
+            }
+        }
+        if (rt->desc->module_init_fn) {
+            jam_qjs_set_active_req(rt->qjs_ctx, &rt->ctx);
+            rt->ctx.qjs_ctx = rt->qjs_ctx; rt->ctx.api = rt->api; rt->ctx.arena = rt->arena;
+            rt->ctx.ic_table = rt->ic_table; rt->ctx.ic_site_count = rt->desc->ic_site_count;
+            rt->ctx.shape_table = rt->desc->shape_table; rt->ctx.shape_count = rt->desc->shape_count;
+            rt->ctx.interrupt_flag = &g_worker_interrupt_flag; rt->ctx.sched_outbox = rt->sched_outbox;
+            int32_t irc = rt->desc->module_init_fn(&rt->ctx);
+            if (irc == 0 && !rt->ctx.has_exception) {
+                (void)jam_qjs_pump_pending_jobs(rt->qjs_ctx, &rt->ctx);
+            }
+            jam_qjs_release_request_handles(rt->qjs_ctx);
+            jam_qjs_set_active_req(rt->qjs_ctx, NULL);
+            if (irc != 0 || rt->ctx.has_exception) {
                 jam_worker_rt_close(rt, -1);
                 return NULL;
             }

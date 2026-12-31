@@ -1165,6 +1165,7 @@ static const JamHostApi g_default_host_api = {
     .aot_closure_new = jam_qjs_bridge_aot_closure_new, .aot_jsval_dup = jam_qjs_bridge_aot_jsval_dup,
     .aot_jsval_free = jam_qjs_bridge_aot_jsval_free, .aot_js_binop = jam_qjs_bridge_aot_js_binop,
     .aot_js_unop = jam_qjs_bridge_aot_js_unop, .aot_js_call = jam_qjs_bridge_aot_js_call,
+    .aot_rt_op = jam_qjs_bridge_aot_rt_op,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -1172,7 +1173,7 @@ const JamHostApi *jam_host_api_default(void) {
 }
 
 /* Compile-time ABI layout lock matching `%JamHostApi`, `%JamRequestCtx`,
- * `%JamFrameEntry`, `%JamQjsThunkEntry`, and `%JamWorkerDescriptor` in `packages/compiler/src/llvm/emit.blood`. */
+ * `%JamFrameEntry`, `%JamQjsThunkEntry`, and `%JamWorkerDescriptor` in `packages/compiler/src/llvm/abi_schema.blood`. */
 _Static_assert(offsetof(JamHostApi, arena_alloc) == 8u, "JamHostApi.arena_alloc offset drift");
 _Static_assert(offsetof(JamHostApi, schedule_resume) == 56u, "JamHostApi.schedule_resume offset drift");
 _Static_assert(offsetof(JamHostApi, throw_timeout) == 144u, "JamHostApi.throw_timeout offset drift");
@@ -1202,9 +1203,10 @@ _Static_assert(offsetof(JamHostApi, qjs_box_bool) == 328u, "JamHostApi.qjs_box_b
 _Static_assert(offsetof(JamHostApi, web_aot_op) == 336u, "JamHostApi.web_aot_op offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_call_export) == 344u, "JamHostApi.qjs_call_export offset drift");
 _Static_assert(offsetof(JamHostApi, suspend_fetch) == 352u, "JamHostApi.suspend_fetch offset drift");
-_Static_assert(sizeof(JamHostApi) == 440u, "JamHostApi size drift");
+_Static_assert(sizeof(JamHostApi) == 448u, "JamHostApi size drift");
 _Static_assert(offsetof(JamHostApi, aot_ic_get) == 360u, "JamHostApi.aot_ic_get offset drift");
 _Static_assert(offsetof(JamHostApi, aot_js_call) == 432u, "JamHostApi.aot_js_call offset drift");
+_Static_assert(offsetof(JamHostApi, aot_rt_op) == 440u, "JamHostApi.aot_rt_op offset drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");

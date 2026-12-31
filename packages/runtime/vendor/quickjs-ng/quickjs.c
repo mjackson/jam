@@ -1619,6 +1619,11 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
                                        JSValueConst this_val,
                                        int argc, JSValueConst *argv, int flags);
 static void js_c_closure_finalizer(JSRuntime *rt, JSValueConst val);
+static void js_c_closure_mark(JSRuntime *rt, JSValueConst val,
+                              JS_MarkFunc *mark_func);
+static void js_aot_closure_env_mark(JSRuntime *rt, void *opaque, JS_MarkFunc *mark_func);
+static JSValue js_create_from_ctor(JSContext *ctx, JSValueConst ctor, int class_id);
+
 static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
                                  JSValueConst this_val,
                                  int argc, JSValueConst *argv, int flags);
@@ -2312,7 +2317,7 @@ static JSClassShortDef const js_std_class_def[] = {
     { JS_ATOM_Function, js_bytecode_function_finalizer, js_bytecode_function_mark }, /* JS_CLASS_BYTECODE_FUNCTION */
     { JS_ATOM_Function, js_bound_function_finalizer, js_bound_function_mark }, /* JS_CLASS_BOUND_FUNCTION */
     { JS_ATOM_Function, js_c_function_data_finalizer, js_c_function_data_mark }, /* JS_CLASS_C_FUNCTION_DATA */
-    { JS_ATOM_Function, js_c_closure_finalizer, NULL},                           /* JS_CLASS_C_CLOSURE */
+    { JS_ATOM_Function, js_c_closure_finalizer, js_c_closure_mark },             /* JS_CLASS_C_CLOSURE */
     { JS_ATOM_GeneratorFunction, js_bytecode_function_finalizer, js_bytecode_function_mark },  /* JS_CLASS_GENERATOR_FUNCTION */
     { JS_ATOM_ForInIterator, js_for_in_iterator_finalizer, js_for_in_iterator_mark },      /* JS_CLASS_FOR_IN_ITERATOR */
     { JS_ATOM_RegExp, js_regexp_finalizer, NULL },                              /* JS_CLASS_REGEXP */
@@ -7112,7 +7117,16 @@ typedef struct JSCClosureRecord {
     uint16_t magic;
     void *opaque;
     void (*opaque_finalize)(void *opaque);
+    void (*opaque_mark)(JSRuntime *rt, void *opaque, JS_MarkFunc *mark_func);
 } JSCClosureRecord;
+
+static void js_c_closure_mark(JSRuntime *rt, JSValueConst val,
+                              JS_MarkFunc *mark_func)
+{
+    JSCClosureRecord *s = JS_GetOpaque(val, JS_CLASS_C_CLOSURE);
+    if (s && s->opaque_mark)
+        s->opaque_mark(rt, s->opaque, mark_func);
+}
 
 static void js_c_closure_finalizer(JSRuntime *rt, JSValueConst val)
 {
@@ -7125,6 +7139,9 @@ static void js_c_closure_finalizer(JSRuntime *rt, JSValueConst val)
         js_free_rt(rt, s);
     }
 }
+
+static void js_aot_closure_env_mark(JSRuntime *rt, void *opaque, JS_MarkFunc *mark_func);
+static JSValue js_create_from_ctor(JSContext *ctx, JSValueConst ctor, int class_id);
 
 static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
                                  JSValueConst this_val,
@@ -7160,6 +7177,36 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
+    if (sf->is_constructor && s->opaque_mark == js_aot_closure_env_mark) {
+        if (s->magic == 0) {
+            JSValue inst = js_create_from_ctor(ctx, this_val, JS_CLASS_OBJECT);
+            if (JS_IsException(inst)) {
+                rt->current_stack_frame = sf->prev_frame;
+                return inst;
+            }
+            ret = s->func(ctx, inst, argc, arg_buf, s->magic, s->opaque);
+            rt->current_stack_frame = sf->prev_frame;
+            if (JS_IsException(ret)) { JS_FreeValue(ctx, inst); return ret; }
+            if (JS_IsObject(ret)) { JS_FreeValue(ctx, inst); return ret; }
+            JS_FreeValue(ctx, ret);
+            return inst;
+        }
+        ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
+        rt->current_stack_frame = sf->prev_frame;
+        if (JS_IsObject(ret) && JS_IsObject(this_val)) {
+            JSValue np = JS_GetProperty(ctx, this_val, JS_ATOM_prototype);
+            if (JS_IsObject(np)) {
+                (void)JS_SetPrototype(ctx, ret, np);
+                if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+            } else if (JS_IsException(np)) {
+                JS_FreeValue(ctx, np);
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                return ret;
+            }
+            JS_FreeValue(ctx, np);
+        }
+        return ret;
+    }
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
     rt->current_stack_frame = sf->prev_frame;
 
@@ -7188,6 +7235,7 @@ JSValue JS_NewCClosure(JSContext *ctx, JSCClosure *func, const char *name,
     s->magic = magic;
     s->opaque = opaque;
     s->opaque_finalize = opaque_finalize;
+    s->opaque_mark = NULL;
     JS_SetOpaqueInternal(func_obj, s);
     name_atom = JS_ATOM_empty_string;
     if (name && *name) {
@@ -66369,4 +66417,420 @@ JSValue JS_AotUnOp(JSContext *ctx, uint32_t op, JSValueConst src) {
 }
 JSValue JS_AotCall(JSContext *ctx, JSValueConst callee, JSValueConst this_val, int argc, JSValueConst *argv) {
     return JS_Call(ctx, callee, this_val, argc, argv);
+}
+
+typedef struct JSAotClosureEnv {
+    JSRuntime *rt;
+    void *aot_fn;
+    uint32_t cap_count;
+    JSValue caps[];
+} JSAotClosureEnv;
+
+static void js_aot_closure_env_finalize(void *opaque) {
+    JSAotClosureEnv *env = (JSAotClosureEnv *)opaque;
+    if (!env) return;
+    for (uint32_t i = 0; i < env->cap_count; i++)
+        JS_FreeValueRT(env->rt, env->caps[i]);
+    js_free_rt(env->rt, env);
+}
+static void js_aot_closure_env_mark(JSRuntime *rt, void *opaque, JS_MarkFunc *mark_func) {
+    JSAotClosureEnv *env = (JSAotClosureEnv *)opaque;
+    if (!env) return;
+    for (uint32_t i = 0; i < env->cap_count; i++)
+        JS_MarkValue(rt, env->caps[i], mark_func);
+}
+JSValue JS_AotClosureNewWithCaps(
+    JSContext *ctx, JSCClosure *trampoline, void *aot_fn,
+    uint32_t cap_count, const JSValueConst *caps, int arity
+) {
+    if (!ctx || !trampoline || !aot_fn) return JS_UNDEFINED;
+    if (cap_count > 4096u || arity < 0 || arity > 0x3FFFF)
+        return JS_ThrowRangeError(ctx, "AOT closure cap/arity out of range");
+    int is_ctor = (arity & 0x10000) != 0;
+    int is_derived = (arity & 0x20000) != 0;
+    int clean_arity = arity & 0xFFFF;
+    size_t sz = sizeof(JSAotClosureEnv) + (size_t)cap_count * sizeof(JSValue);
+    JSAotClosureEnv *env = js_malloc(ctx, sz);
+    if (!env) return JS_EXCEPTION;
+    env->rt = ctx->rt;
+    env->aot_fn = aot_fn;
+    env->cap_count = cap_count;
+    for (uint32_t i = 0; i < cap_count; i++)
+        env->caps[i] = caps ? JS_DupValue(ctx, caps[i]) : JS_UNDEFINED;
+    JSValue fn = JS_NewCClosure(ctx, trampoline, "", js_aot_closure_env_finalize, clean_arity, is_derived, env);
+    if (JS_IsException(fn)) {
+        js_aot_closure_env_finalize(env);
+        return fn;
+    }
+    if (is_ctor) {
+        JS_SetConstructorBit(ctx, fn, true);
+        JSValue proto = JS_NewObject(ctx);
+        if (JS_IsException(proto)) { JS_FreeValue(ctx, fn); return proto; }
+        if (JS_DefinePropertyValue(ctx, proto, JS_ATOM_constructor, JS_DupValue(ctx, fn), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+            JS_FreeValue(ctx, proto); JS_FreeValue(ctx, fn); return JS_EXCEPTION;
+        }
+        if (JS_DefinePropertyValue(ctx, fn, JS_ATOM_prototype, proto, JS_PROP_WRITABLE) < 0) {
+            JS_FreeValue(ctx, fn); return JS_EXCEPTION;
+        }
+    }
+    JSCClosureRecord *rec = JS_GetOpaque(fn, JS_CLASS_C_CLOSURE);
+    if (rec) rec->opaque_mark = js_aot_closure_env_mark;
+    return fn;
+}
+void *JS_AotClosureFnPtr(void *opaque) {
+    return opaque ? ((JSAotClosureEnv *)opaque)->aot_fn : NULL;
+}
+uint32_t JS_AotClosureCapCount(void *opaque) {
+    return opaque ? ((JSAotClosureEnv *)opaque)->cap_count : 0u;
+}
+const JSValue *JS_AotClosureCaps(void *opaque) {
+    return opaque ? ((JSAotClosureEnv *)opaque)->caps : NULL;
+}
+
+/* Multiplexed ABI v5 runtime ops executing directly on QuickJS-NG internals. */
+JSValue JS_AotRtOp(
+    JSContext *ctx, uint32_t op, JSValueConst a0, JSValueConst a1,
+    int argc, const JSValueConst *argv
+) {
+    if (!ctx || !ctx->rt) return JS_UNDEFINED;
+    switch (op) {
+    case 0u: { /* GLOBAL_GET(name_str) */
+        JSAtom atom = JS_ValueToAtom(ctx, a0);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue v = JS_GetProperty(ctx, g, atom);
+        JS_FreeValue(ctx, g);
+        JS_FreeAtom(ctx, atom);
+        return v;
+    }
+    case 1u: { /* GLOBAL_SET(name_str, val) */
+        JSAtom atom = JS_ValueToAtom(ctx, a0);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        JSValue g = JS_GetGlobalObject(ctx);
+        int r = JS_SetProperty(ctx, g, atom, JS_DupValue(ctx, a1));
+        JS_FreeValue(ctx, g);
+        JS_FreeAtom(ctx, atom);
+        return r < 0 ? JS_EXCEPTION : JS_DupValue(ctx, a1);
+    }
+    case 2u: /* NEW_OBJECT */
+        return JS_NewObject(ctx);
+    case 3u: /* NEW_ARRAY */
+        return JS_NewArray(ctx);
+    case 4u: { /* ARRAY_PUSH(arr, val) */
+        int64_t len = 0;
+        if (js_get_length64(ctx, &len, a0) < 0) return JS_EXCEPTION;
+        int r = JS_SetPropertyInt64(ctx, a0, len, JS_DupValue(ctx, a1));
+        if (r < 0) return JS_EXCEPTION;
+        return JS_NewInt64(ctx, len + 1);
+    }
+    case 5u: { /* ARRAY_SPREAD(dst_arr, src_iter) */
+        JSValue iter = JS_GetIterator(ctx, a1, false);
+        if (JS_IsException(iter)) return iter;
+        JSAtom next_atom = JS_ATOM_next;
+        JSValue next_fn = JS_GetProperty(ctx, iter, next_atom);
+        if (JS_IsException(next_fn)) { JS_FreeValue(ctx, iter); return next_fn; }
+        int64_t len = 0;
+        if (js_get_length64(ctx, &len, a0) < 0) {
+            JS_FreeValue(ctx, next_fn); JS_FreeValue(ctx, iter); return JS_EXCEPTION;
+        }
+        for (;;) {
+            JSValue step = JS_Call(ctx, next_fn, iter, 0, NULL);
+            if (JS_IsException(step)) {
+                JS_FreeValue(ctx, next_fn); JS_FreeValue(ctx, iter); return step;
+            }
+            JSValue done_v = JS_GetProperty(ctx, step, JS_ATOM_done);
+            int is_done = JS_ToBool(ctx, done_v);
+            JS_FreeValue(ctx, done_v);
+            if (is_done < 0) {
+                JS_FreeValue(ctx, step); JS_FreeValue(ctx, next_fn); JS_FreeValue(ctx, iter);
+                return JS_EXCEPTION;
+            }
+            if (is_done) { JS_FreeValue(ctx, step); break; }
+            JSValue val = JS_GetProperty(ctx, step, JS_ATOM_value);
+            JS_FreeValue(ctx, step);
+            if (JS_IsException(val) || JS_SetPropertyInt64(ctx, a0, len++, val) < 0) {
+                JS_FreeValue(ctx, next_fn); JS_FreeValue(ctx, iter); return JS_EXCEPTION;
+            }
+        }
+        JS_FreeValue(ctx, next_fn);
+        JS_FreeValue(ctx, iter);
+        return JS_NewInt64(ctx, len);
+    }
+    case 6u: { /* GET_ELEM(obj, key) */
+        JSAtom atom = JS_ValueToAtom(ctx, a1);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        JSValue v = JS_GetProperty(ctx, a0, atom);
+        JS_FreeAtom(ctx, atom);
+        return v;
+    }
+    case 7u: { /* SET_ELEM(obj, key, argv[0]) */
+        JSAtom atom = JS_ValueToAtom(ctx, a1);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        JSValue val = (argc > 0 && argv) ? argv[0] : JS_UNDEFINED;
+        int r = JS_SetProperty(ctx, a0, atom, JS_DupValue(ctx, val));
+        JS_FreeAtom(ctx, atom);
+        return r < 0 ? JS_EXCEPTION : JS_DupValue(ctx, val);
+    }
+    case 8u: { /* DELETE_PROP(obj, key) */
+        JSAtom atom = JS_ValueToAtom(ctx, a1);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        int r = JS_DeleteProperty(ctx, a0, atom, 0);
+        JS_FreeAtom(ctx, atom);
+        return r < 0 ? JS_EXCEPTION : JS_NewBool(ctx, r > 0);
+    }
+    case 9u: /* CONSTRUCT(ctor, new_target, argc, argv) */
+        return JS_IsObject(a1) ? JS_CallConstructor2(ctx, a0, a1, argc, (JSValueConst *)argv) : JS_CallConstructor(ctx, a0, argc, (JSValueConst *)argv);
+    case 10u: { /* ITER_INIT(src, is_async) */
+        int is_async = JS_ToBool(ctx, a1);
+        if (is_async < 0) return JS_EXCEPTION;
+        return JS_GetIterator(ctx, a0, is_async != 0);
+    }
+    case 11u: { /* ITER_NEXT(iter) */
+        JSValue next_fn = JS_GetProperty(ctx, a0, JS_ATOM_next);
+        if (JS_IsException(next_fn)) return next_fn;
+        JSValue res = JS_Call(ctx, next_fn, a0, 0, NULL);
+        JS_FreeValue(ctx, next_fn);
+        return res;
+    }
+    case 12u: { /* FOR_IN_KEYS(obj) -> array of enumerable own + inherited string keys */
+        JSValue arr = JS_NewArray(ctx);
+        if (JS_IsException(arr)) return arr;
+        if (JS_IsNull(a0) || JS_IsUndefined(a0)) return arr;
+        JSValue cur = JS_ToObject(ctx, a0);
+        if (JS_IsException(cur)) { JS_FreeValue(ctx, arr); return cur; }
+        JSValue seen = JS_NewObjectProto(ctx, JS_NULL);
+        if (JS_IsException(seen)) { JS_FreeValue(ctx, cur); JS_FreeValue(ctx, arr); return seen; }
+        int64_t out_i = 0;
+        for (int depth = 0; depth < 64 && JS_IsObject(cur); depth++) {
+            JSPropertyEnum *tab = NULL;
+            uint32_t len = 0;
+            if (JS_GetOwnPropertyNames(ctx, &tab, &len, cur, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+                JS_FreeValue(ctx, seen); JS_FreeValue(ctx, cur); JS_FreeValue(ctx, arr);
+                return JS_EXCEPTION;
+            }
+            for (uint32_t i = 0; i < len; i++) {
+                int has = JS_HasProperty(ctx, seen, tab[i].atom);
+                if (has < 0) {
+                    JS_FreePropertyEnum(ctx, tab, len);
+                    JS_FreeValue(ctx, seen); JS_FreeValue(ctx, cur); JS_FreeValue(ctx, arr);
+                    return JS_EXCEPTION;
+                }
+                if (has > 0) continue;
+                if (JS_SetProperty(ctx, seen, tab[i].atom, JS_TRUE) < 0) {
+                    JS_FreePropertyEnum(ctx, tab, len);
+                    JS_FreeValue(ctx, seen); JS_FreeValue(ctx, cur); JS_FreeValue(ctx, arr);
+                    return JS_EXCEPTION;
+                }
+                JSValue ks = JS_AtomToString(ctx, tab[i].atom);
+                if (JS_IsException(ks) || JS_SetPropertyInt64(ctx, arr, out_i++, ks) < 0) {
+                    JS_FreePropertyEnum(ctx, tab, len);
+                    JS_FreeValue(ctx, seen); JS_FreeValue(ctx, cur); JS_FreeValue(ctx, arr);
+                    return JS_EXCEPTION;
+                }
+            }
+            JS_FreePropertyEnum(ctx, tab, len);
+            JSValue next = JS_GetPrototype(ctx, cur);
+            JS_FreeValue(ctx, cur);
+            if (JS_IsException(next)) { JS_FreeValue(ctx, seen); JS_FreeValue(ctx, arr); return next; }
+            cur = next;
+        }
+        JS_FreeValue(ctx, cur);
+        JS_FreeValue(ctx, seen);
+        return arr;
+    }
+    case 13u: { /* NEW_CLASS(ctor, super_ctor) */
+        JS_SetConstructorBit(ctx, a0, true);
+        if (JS_IsObject(a1)) {
+            JSCClosureRecord *crec = JS_GetOpaque(a0, JS_CLASS_C_CLOSURE);
+            if (crec && crec->opaque_mark == js_aot_closure_env_mark) crec->magic = 1;
+        }
+        int has_own_proto = JS_GetOwnProperty(ctx, NULL, a0, JS_ATOM_prototype);
+        if (has_own_proto < 0) return JS_EXCEPTION;
+        JSValue proto = JS_UNDEFINED;
+        int reused_proto = 0;
+        if (has_own_proto > 0) {
+            proto = JS_GetProperty(ctx, a0, JS_ATOM_prototype);
+            if (JS_IsException(proto)) return proto;
+            if (JS_IsObject(proto)) {
+                reused_proto = 1;
+            } else {
+                JS_FreeValue(ctx, proto);
+                proto = JS_UNDEFINED;
+            }
+        }
+        if (!reused_proto) {
+            proto = JS_NewObject(ctx);
+            if (JS_IsException(proto)) return proto;
+        }
+        if (JS_IsObject(a1)) {
+            JSValue sp = JS_GetProperty(ctx, a1, JS_ATOM_prototype);
+            if (JS_IsException(sp)) { JS_FreeValue(ctx, proto); return sp; }
+            if (JS_IsObject(sp) && JS_SetPrototype(ctx, proto, sp) < 0) {
+                JS_FreeValue(ctx, sp); JS_FreeValue(ctx, proto); return JS_EXCEPTION;
+            }
+            JS_FreeValue(ctx, sp);
+            if (JS_SetPrototype(ctx, a0, a1) < 0) { JS_FreeValue(ctx, proto); return JS_EXCEPTION; }
+        }
+        if (!reused_proto) {
+            if (JS_DefinePropertyValue(ctx, proto, JS_ATOM_constructor, JS_DupValue(ctx, a0), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+                JS_FreeValue(ctx, proto);
+                return JS_EXCEPTION;
+            }
+            int drc = has_own_proto > 0
+                ? JS_SetProperty(ctx, a0, JS_ATOM_prototype, proto)
+                : JS_DefinePropertyValue(ctx, a0, JS_ATOM_prototype, proto, JS_PROP_WRITABLE);
+            if (drc < 0) return JS_EXCEPTION;
+        } else {
+            if (JS_DefinePropertyValue(ctx, proto, JS_ATOM_constructor, JS_DupValue(ctx, a0), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+                JS_FreeValue(ctx, proto);
+                return JS_EXCEPTION;
+            }
+            JS_FreeValue(ctx, proto);
+        }
+        return JS_DupValue(ctx, a0);
+    }
+    case 14u: { /* DEFINE_PROP(obj, key, argv[0]=val, argv[1]=flags) */
+        JSAtom atom = JS_ValueToAtom(ctx, a1);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        JSValue val = (argc > 0 && argv) ? argv[0] : JS_UNDEFINED;
+        int32_t fl = JS_PROP_C_W_E;
+        if (argc > 1 && argv && JS_ToInt32(ctx, &fl, argv[1]) < 0) {
+            JS_FreeAtom(ctx, atom); return JS_EXCEPTION;
+        }
+        int r = JS_DefinePropertyValue(ctx, a0, atom, JS_DupValue(ctx, val), fl);
+        JS_FreeAtom(ctx, atom);
+        return r < 0 ? JS_EXCEPTION : JS_DupValue(ctx, val);
+    }
+    case 15u: { /* DEFINE_ACCESSOR(obj, key, argv[0]=fn, argv[1]=is_setter) */
+        JSAtom atom = JS_ValueToAtom(ctx, a1);
+        if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
+        JSValue fn = (argc > 0 && argv) ? argv[0] : JS_UNDEFINED;
+        int is_set = (argc > 1 && argv) ? JS_ToBool(ctx, argv[1]) : 0;
+        if (is_set < 0) { JS_FreeAtom(ctx, atom); return JS_EXCEPTION; }
+        int fl = JS_PROP_CONFIGURABLE | JS_PROP_HAS_CONFIGURABLE | (is_set ? JS_PROP_HAS_SET : JS_PROP_HAS_GET);
+        JSValue g = is_set ? JS_UNDEFINED : fn;
+        JSValue s = is_set ? fn : JS_UNDEFINED;
+        int r = JS_DefinePropertyGetSet(ctx, a0, atom, JS_DupValue(ctx, g), JS_DupValue(ctx, s), fl);
+        JS_FreeAtom(ctx, atom);
+        return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+    }
+    case 21u: { /* NEW_REGEXP(pattern, flags) */
+        JSValue args[2] = { a0, a1 };
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue re_ctor = JS_GetPropertyStr(ctx, g, "RegExp");
+        JS_FreeValue(ctx, g);
+        if (JS_IsException(re_ctor)) return re_ctor;
+        JSValue re = JS_CallConstructor(ctx, re_ctor, JS_IsUndefined(a1) ? 1 : 2, args);
+        JS_FreeValue(ctx, re_ctor);
+        return re;
+    }
+    case 22u: { /* TYPE_GUARD(val, kind) */
+        int32_t kind = 0;
+        if (JS_ToInt32(ctx, &kind, a1) < 0) return JS_EXCEPTION;
+        int ok = 0;
+        switch (kind) {
+        case 0: ok = JS_IsBool(a0); break;
+        case 1: case 2: ok = JS_IsNumber(a0); break;
+        case 3: ok = JS_IsString(a0); break;
+        case 4: ok = JS_IsNull(a0); break;
+        case 5: ok = JS_IsUndefined(a0); break;
+        case 6: ok = JS_IsFunction(ctx, a0); break;
+        case 7: ok = JS_IsArray(a0) > 0; break;
+        case 8: ok = JS_IsObject(a0); break;
+        default: ok = !JS_IsNull(a0) && !JS_IsUndefined(a0); break;
+        }
+        return JS_NewBool(ctx, ok);
+    }
+    case 23u: { /* IS_TRUTHY(val) */
+        int b = JS_ToBool(ctx, a0);
+        return b < 0 ? JS_EXCEPTION : JS_NewBool(ctx, b != 0);
+    }
+    case 24u: { /* MAKE_PROMISE() -> [promise, resolve, reject] */
+        JSValue funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+        JSValue p = JS_NewPromiseCapability(ctx, funcs);
+        if (JS_IsException(p)) return p;
+        JSValue arr = JS_NewArray(ctx);
+        if (JS_IsException(arr)) {
+            JS_FreeValue(ctx, p); JS_FreeValue(ctx, funcs[0]); JS_FreeValue(ctx, funcs[1]);
+            return arr;
+        }
+        if (JS_SetPropertyUint32(ctx, arr, 0, p) < 0) {
+            JS_FreeValue(ctx, funcs[0]); JS_FreeValue(ctx, funcs[1]); JS_FreeValue(ctx, arr);
+            return JS_EXCEPTION;
+        }
+        if (JS_SetPropertyUint32(ctx, arr, 1, funcs[0]) < 0) {
+            JS_FreeValue(ctx, funcs[1]); JS_FreeValue(ctx, arr);
+            return JS_EXCEPTION;
+        }
+        if (JS_SetPropertyUint32(ctx, arr, 2, funcs[1]) < 0) {
+            JS_FreeValue(ctx, arr);
+            return JS_EXCEPTION;
+        }
+        return arr;
+    }
+    case 25u: { /* PROMISE_THEN(val, on_fulfill, argv[0]=on_reject) */
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue p_ctor = JS_GetPropertyStr(ctx, g, "Promise");
+        JS_FreeValue(ctx, g);
+        if (JS_IsException(p_ctor)) return p_ctor;
+        JSAtom res_atom = JS_NewAtom(ctx, "resolve");
+        JSValue p = JS_Invoke(ctx, p_ctor, res_atom, 1, (JSValueConst *)&a0);
+        JS_FreeAtom(ctx, res_atom);
+        JS_FreeValue(ctx, p_ctor);
+        if (JS_IsException(p)) return p;
+        JSValue then_fn = JS_GetProperty(ctx, p, JS_ATOM_then);
+        if (JS_IsException(then_fn)) { JS_FreeValue(ctx, p); return then_fn; }
+        JSValue targs[2] = { a1, (argc > 0 && argv) ? argv[0] : JS_UNDEFINED };
+        JSValue res = JS_Call(ctx, then_fn, p, (argc > 0) ? 2 : 1, targs);
+        JS_FreeValue(ctx, then_fn);
+        JS_FreeValue(ctx, p);
+        return res;
+    }
+    case 26u: { /* NEW_CELL(init) */
+        JSValue arr = JS_NewArray(ctx);
+        if (JS_IsException(arr)) return arr;
+        if (JS_SetPropertyUint32(ctx, arr, 0, JS_DupValue(ctx, a0)) < 0) {
+            JS_FreeValue(ctx, arr); return JS_EXCEPTION;
+        }
+        return arr;
+    }
+    case 27u: /* CELL_GET(cell) */
+        return JS_GetPropertyUint32(ctx, a0, 0);
+    case 28u: /* CELL_SET(cell, val) */
+        return JS_SetPropertyUint32(ctx, a0, 0, JS_DupValue(ctx, a1)) < 0 ? JS_EXCEPTION : JS_DupValue(ctx, a1);
+    case 30u: { /* OBJ_SPREAD(dst, src) via Object.assign */
+        if (JS_IsNull(a1) || JS_IsUndefined(a1)) return JS_DupValue(ctx, a0);
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue o_ctor = JS_GetPropertyStr(ctx, g, "Object");
+        JS_FreeValue(ctx, g);
+        if (JS_IsException(o_ctor)) return o_ctor;
+        JSValue assign_fn = JS_GetPropertyStr(ctx, o_ctor, "assign");
+        if (JS_IsException(assign_fn)) { JS_FreeValue(ctx, o_ctor); return assign_fn; }
+        JSValue args[2] = { a0, a1 };
+        JSValue r = JS_Call(ctx, assign_fn, o_ctor, 2, args);
+        JS_FreeValue(ctx, assign_fn);
+        JS_FreeValue(ctx, o_ctor);
+        return r;
+    }
+    case 31u: { /* CALL_SPREAD(callee, this_val, argv[0]=args_arr) */
+        uint32_t alen = 0;
+        JSValue *alist = (argc > 0 && argv) ? build_arg_list(ctx, &alen, argv[0]) : NULL;
+        if (argc > 0 && argv && !alist) return JS_EXCEPTION;
+        JSValue r = JS_Call(ctx, a0, a1, (int)alen, alist);
+        if (alist) free_arg_list(ctx, alist, alen);
+        return r;
+    }
+    case 32u: { /* CONSTRUCT_SPREAD(ctor, args_arr, [new_target]) */
+        uint32_t alen = 0;
+        JSValue *alist = build_arg_list(ctx, &alen, a1);
+        if (!alist) return JS_EXCEPTION;
+        JSValue r = (argc > 0 && argv && JS_IsObject(argv[0]))
+            ? JS_CallConstructor2(ctx, a0, argv[0], (int)alen, alist)
+            : JS_CallConstructor(ctx, a0, (int)alen, alist);
+        free_arg_list(ctx, alist, alen);
+        return r;
+    }
+    default:
+        return JS_ThrowInternalError(ctx, "invalid AOT rt_op %u", op);
+    }
 }
