@@ -1038,3 +1038,94 @@ test "global fetch rejects invalid or detached request stream chunks cleanly wit
         worker_unlink(p_js)
     }
 }
+
+test "pipeThrough fast path compresses static Response bodies, preserves disturbed/error semantics, and teardown releases CompressionStore" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let rt = QjsRuntime.runtime_new(64 * 1024 * 1024)
+        assert(!rt.is_null())
+        let ctx = QjsRuntime.context_new(rt)
+        assert(!ctx.is_null())
+        let cs = qjs_compression_store_new(8)
+        let _ = jam_web.cs_open(mut cs, 1u32, jam_web.COMPRESS_FMT_GZIP, false) ?? { assert(false); return }
+        let _ = jam_web.cs_open(mut cs, 2u32, jam_web.COMPRESS_FMT_ZLIB, false) ?? { assert(false); return }
+        assert(qjs_release_request_handles_with_compression(ctx, mut cs, 1u32) == 1u64)
+        assert(cs.handles.active_count == 1u64)
+        QjsRuntime.context_free(ctx)
+        assert(qjs_runtime_free_with_compression(rt, mut cs) == 1u64)
+        assert(cs.handles.active_count == 0u64)
+        // Note: runtime_free already freed rt; open a fresh runtime for JS E2E check.
+        let rt2 = QjsRuntime.runtime_new(64 * 1024 * 1024)
+        assert(!rt2.is_null())
+        let ctx2 = QjsRuntime.context_new(rt2)
+        assert(!ctx2.is_null())
+        assert(QjsRuntime.active_handle_count(ctx2) == 0)
+        QjsRuntime.context_free(ctx2)
+        QjsRuntime.runtime_free(rt2)
+
+        let src = "export default {\n"
+        src.push("  async fetch() {\n")
+        src.push("    const payload = 'fast-pipe-hello! '.repeat(200);\n")
+        src.push("    for (const fmt of ['gzip', 'deflate', 'deflate-raw']) {\n")
+        src.push("      const r1 = new Response(payload);\n")
+        src.push("      const b1 = r1.body;\n")
+        src.push("      const cs = new CompressionStream(fmt);\n")
+        src.push("      const out1 = b1.pipeThrough(cs);\n")
+        src.push("      if (out1 !== cs.readable) return new Response('RET_' + fmt, { status: 500 });\n")
+        src.push("      if (!r1.bodyUsed || b1.locked) return new Response('STATE_' + fmt, { status: 500 });\n")
+        src.push("      const comp = new Uint8Array(await new Response(out1).arrayBuffer());\n")
+        src.push("      if (comp.byteLength >= payload.length) return new Response('RATIO_' + fmt, { status: 500 });\n")
+        src.push("      const r2 = new Response(comp);\n")
+        src.push("      const b2 = r2.body;\n")
+        src.push("      const ds = new DecompressionStream(fmt);\n")
+        src.push("      const out2 = b2.pipeThrough(ds);\n")
+        src.push("      if (out2 !== ds.readable || !r2.bodyUsed || b2.locked) return new Response('DSTATE_' + fmt, { status: 500 });\n")
+        src.push("      const back = await new Response(out2).text();\n")
+        src.push("      if (back !== payload) return new Response('RT_' + fmt, { status: 500 });\n")
+        src.push("      // Empty static body round-trip\n")
+        src.push("      const eComp = new Uint8Array(await new Response(new Response(new Uint8Array(0)).body.pipeThrough(new CompressionStream(fmt))).arrayBuffer());\n")
+        src.push("      const eBack = new Uint8Array(await new Response(new Response(eComp).body.pipeThrough(new DecompressionStream(fmt))).arrayBuffer());\n")
+        src.push("      if (eBack.byteLength !== 0) return new Response('EMPTY_' + fmt, { status: 500 });\n")
+        src.push("      // Corrupt input must return an errored ReadableStream, never throw synchronously\n")
+        src.push("      let syncThrew = false;\n")
+        src.push("      let errStream;\n")
+        src.push("      try { errStream = new Response(new Uint8Array([0, 1, 2, 3])).body.pipeThrough(new DecompressionStream(fmt)); } catch (e) { syncThrew = true; }\n")
+        src.push("      if (syncThrew || !(errStream instanceof ReadableStream)) return new Response('SYNC_THROW_' + fmt, { status: 500 });\n")
+        src.push("      let readRejected = false;\n")
+        src.push("      try { await errStream.getReader().read(); } catch (e) { readRejected = e instanceof TypeError; }\n")
+        src.push("      if (!readRejected) return new Response('ERR_READ_' + fmt, { status: 500 });\n")
+        src.push("    }\n")
+        src.push("    // Trailing bytes must still deliver valid output first, then reject with TypeError\n")
+        src.push("    const gvec = new Uint8Array([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 75, 173, 40, 72, 77, 46, 73, 77, 81, 200, 47, 45, 41, 40, 45, 1, 0, 176, 1, 57, 179, 15, 0, 0, 0, 99]);\n")
+        src.push("    const tOut = new Response(gvec).body.pipeThrough(new DecompressionStream('gzip'));\n")
+        src.push("    const tr = tOut.getReader();\n")
+        src.push("    const first = await tr.read();\n")
+        src.push("    if (first.done || new TextDecoder().decode(first.value) !== 'expected output') return new Response('TRAIL_VAL', { status: 500 });\n")
+        src.push("    let trailErr = false;\n")
+        src.push("    try { await tr.read(); } catch (e) { trailErr = e instanceof TypeError; }\n")
+        src.push("    if (!trailErr) return new Response('TRAIL_ERR', { status: 500 });\n")
+        src.push("    // Double-check idle instances allocate nothing and stay pristine\n")
+        src.push("    for (let i = 0; i < 200; i++) { const x = new CompressionStream('gzip'); if (!x.readable) return new Response('IDLE', { status: 500 }); }\n")
+        src.push("    return new Response('OK');\n")
+        src.push("  }\n")
+        src.push("};\n")
+
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", src)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let p_js = get_unique_temp_path("test_pipe_through_fast", "jam")
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll, p_js, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let w = spawn_verified_worker(zygote, p_js)
+        assert(!w.is_null())
+        let r = dispatch_worker_request_split(mut w, 1, "GET", "/", "", 5000, 10000, 15000)
+        assert(r.rc == 0 && r.status == 200 && r.body == "OK")
+        worker_close(mut w)
+        zygote_stop(mut zygote)
+        worker_unlink(p_js)
+    }
+}

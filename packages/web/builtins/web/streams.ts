@@ -27,7 +27,10 @@
   const _wmGet = W.wmGet;
   const _wmSet = W.wmSet;
   const _defineProperty = W.defineProperty;
+  const _getOwnPropDesc = W.getOwnPropDesc;
+  const _hasOwn = W.hasOwn;
   const _objectCreate = W.objectCreate;
+  const _opsTextEncodeUtf16 = ops.textEncodeUtf16;
   const _getProtoOf = W.getProtoOf;
   const _setProtoOf = W.setProtoOf;
   const _safeCall = W.call;
@@ -2802,6 +2805,63 @@
     }
     if (isReadableStreamLocked(rsSt)) throw new _TypeError("Source stream is locked.");
     if (isWritableStreamLocked(_wmGet(_wsState, writable))) throw new _TypeError("Destination stream is locked.");
+    // Stateless one-shot fast path for pristine static-body byte streams piped through
+    // an unmodified CompressionStream/DecompressionStream (runs after all spec validation).
+    if (!signal && !preventClose && !preventAbort && !preventCancel && typeof W.tryFastCompressPipe === "function") {
+      const wsSt = _wmGet(_wsState, writable);
+      const rOutSt = _wmGet(_rsState, readable);
+      const bCtrl = _wmGet(_rsByteCtrlState, rsSt.controller.obj);
+      if (
+        bCtrl !== undefined &&
+        rsSt.state === "readable" &&
+        !rsSt.disturbed &&
+        bCtrl.queueTotalSize === 0 &&
+        !bCtrl.closeRequested &&
+        wsSt.state === "writable" &&
+        !wsCloseQueuedOrInFlight(wsSt) &&
+        wsSt.writer === undefined &&
+        rOutSt.state === "readable" &&
+        !rOutSt.disturbed &&
+        rOutSt.reader === undefined &&
+        !rOutSt.controller.closeRequested &&
+        _hasOwn(this, "__jamRawBody")
+      ) {
+        const rawDesc = _getOwnPropDesc(this, "__jamRawBody");
+        if (rawDesc && rawDesc.writable === false && rawDesc.enumerable === false && _hasOwn(rawDesc, "value")) {
+          const rawVal = rawDesc.value;
+          let rawBytes: Uint8Array | null = null;
+          if (typeof rawVal === "string") {
+            rawBytes = _opsTextEncodeUtf16(rawVal);
+          } else if (_isTypedArray(rawVal) && _typedArrayTag(rawVal) === "Uint8Array") {
+            const rb = _taBuffer(rawVal);
+            if (!_isSharedArrayBuffer(rb) && !(_isArrayBuffer(rb) && _isDetachedArrayBuffer(rb))) {
+              rawBytes = new _Uint8Array(rb, _taByteOffset(rawVal), _taByteLength(rawVal));
+            }
+          }
+          if (rawBytes !== null) {
+            const fastRes = W.tryFastCompressPipe(transform, readable, writable, rawBytes);
+            if (fastRes !== null) {
+              rsSt.disturbed = true;
+              byteCtrlClose(bCtrl);
+              if (fastRes.status === "ok") {
+                wsCtrlClearAlgorithms(wsSt.controller);
+                wsSt.controller.started = true;
+                wsSt.state = "closed";
+                if (fastRes.out !== null) {
+                  defCtrlEnqueue(rOutSt.controller, fastRes.out);
+                }
+                defCtrlClose(rOutSt.controller);
+              } else {
+                wsSt.controller.started = true;
+                wsCtrlError(wsSt.controller, fastRes.error);
+                defCtrlError(rOutSt.controller, fastRes.error);
+              }
+              return readable;
+            }
+          }
+        }
+      }
+    }
     const p = rsPipeTo(this, writable, preventClose, preventAbort, preventCancel, signal);
     setPromiseIsHandledToTrue(p);
     return readable;

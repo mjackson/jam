@@ -5,6 +5,7 @@
   "use strict";
   const W = ops._;
   const _ObjectProto = W.ObjectProto;
+  const _objectCreate = W.objectCreate;
   const _TypeError = W.TypeError;
   const _Uint8Array = W.Uint8Array;
   const _WeakMap = W.WeakMap;
@@ -101,26 +102,100 @@
 
   function initStream(self: any, map: any, fmt: number, isDecomp: boolean): void {
     const baseOp = fmt | (isDecomp ? 4 : 0);
-    let state: Uint8Array | null = _emptyU8;
+    // Strictly lazy: zero compression state or handle allocation in constructor.
+    const entry: any = {
+      ts: undefined,
+      baseOp,
+      state: null as Uint8Array | null,
+      started: false,
+      closed: false,
+    };
     const ts = new _TransformStream({
       transform(chunk: any, controller: any): void {
-        if (state === null) throw new _TypeError("Stream is closed.");
-        const bytes = extractChunk(chunk);
+        if (entry.closed) throw new _TypeError("Stream is closed.");
+        let bytes: Uint8Array;
         try {
-          state = runStep(baseOp, state, bytes, controller);
+          bytes = extractChunk(chunk);
         } catch (e) {
-          state = null;
+          entry.state = null;
+          entry.closed = true;
+          throw e;
+        }
+        if (!entry.started) {
+          entry.started = true;
+          entry.state = _emptyU8;
+        }
+        try {
+          entry.state = runStep(baseOp, entry.state, bytes, controller);
+        } catch (e) {
+          entry.state = null;
+          entry.closed = true;
           throw e;
         }
       },
       flush(controller: any): void {
-        if (state === null) return;
-        const st = state;
-        state = null;
+        if (entry.closed) return;
+        const st = entry.started && entry.state !== null ? entry.state : _emptyU8;
+        entry.state = null;
+        entry.started = true;
+        entry.closed = true;
         runStep(baseOp | 8, st, _emptyU8, controller);
       },
+      cancel(): void {
+        entry.state = null;
+        entry.closed = true;
+      },
     });
-    _wmSet(map, self, ts);
+    entry.ts = ts;
+    _wmSet(map, self, entry);
+  }
+
+  function tryFastCompressPipe(transform: any, readable: any, writable: any, rawBytes: Uint8Array): any {
+    const entry = _wmGet(_csState, transform) || _wmGet(_dsState, transform);
+    if (!entry || entry.started || entry.closed || entry.ts.readable !== readable || entry.ts.writable !== writable) {
+      return null;
+    }
+    const blen = rawBytes.byteLength;
+    const req = new _Uint8Array(4 + blen);
+    if (blen > 0) _taSet(_taSubarray(req, 4, 4 + blen), rawBytes);
+    const res = _opsCompressDispatch(entry.baseOp | 8, req);
+    if (typeof res === "number" || !res || res.byteLength < 5) {
+      entry.state = null;
+      entry.started = true;
+      entry.closed = true;
+      const errOut = _objectCreate(null);
+      errOut.status = "error";
+      errOut.error = new _TypeError("Compression stream error.");
+      return errOut;
+    }
+    const trailing = res[0];
+    const olen = (res[1] | (res[2] << 8) | (res[3] << 16) | (res[4] << 24)) >>> 0;
+    if (5 + olen > res.byteLength) {
+      entry.state = null;
+      entry.started = true;
+      entry.closed = true;
+      const errOut = _objectCreate(null);
+      errOut.status = "error";
+      errOut.error = new _TypeError("Malformed compression response.");
+      return errOut;
+    }
+    // Preserve exact enqueue-then-error semantics for trailing bytes via the standard pipe.
+    if (trailing !== 0) {
+      return null;
+    }
+    entry.state = null;
+    entry.started = true;
+    entry.closed = true;
+    const okOut = _objectCreate(null);
+    okOut.status = "ok";
+    if (olen > 0) {
+      const out = new _Uint8Array(olen);
+      _taSet(out, _taSubarray(res, 5, 5 + olen));
+      okOut.out = out;
+    } else {
+      okOut.out = null;
+    }
+    return okOut;
   }
 
   function CompressionStream(this: any, format: any): void {
@@ -132,14 +207,14 @@
   _defineWebInterface(CompressionStream, "CompressionStream", _ObjectProto);
   _defineProperty(CompressionStream, "length", { value: 1, writable: false, enumerable: false, configurable: true });
   _defineWebGetter(CompressionStream.prototype, "readable", function (this: any): any {
-    const ts = _wmGet(_csState, this);
-    if (!ts) throw new _TypeError("Illegal invocation");
-    return ts.readable;
+    const entry = _wmGet(_csState, this);
+    if (!entry) throw new _TypeError("Illegal invocation");
+    return entry.ts.readable;
   });
   _defineWebGetter(CompressionStream.prototype, "writable", function (this: any): any {
-    const ts = _wmGet(_csState, this);
-    if (!ts) throw new _TypeError("Illegal invocation");
-    return ts.writable;
+    const entry = _wmGet(_csState, this);
+    if (!entry) throw new _TypeError("Illegal invocation");
+    return entry.ts.writable;
   });
 
   function DecompressionStream(this: any, format: any): void {
@@ -151,16 +226,17 @@
   _defineWebInterface(DecompressionStream, "DecompressionStream", _ObjectProto);
   _defineProperty(DecompressionStream, "length", { value: 1, writable: false, enumerable: false, configurable: true });
   _defineWebGetter(DecompressionStream.prototype, "readable", function (this: any): any {
-    const ts = _wmGet(_dsState, this);
-    if (!ts) throw new _TypeError("Illegal invocation");
-    return ts.readable;
+    const entry = _wmGet(_dsState, this);
+    if (!entry) throw new _TypeError("Illegal invocation");
+    return entry.ts.readable;
   });
   _defineWebGetter(DecompressionStream.prototype, "writable", function (this: any): any {
-    const ts = _wmGet(_dsState, this);
-    if (!ts) throw new _TypeError("Illegal invocation");
-    return ts.writable;
+    const entry = _wmGet(_dsState, this);
+    if (!entry) throw new _TypeError("Illegal invocation");
+    return entry.ts.writable;
   });
 
+  W.tryFastCompressPipe = tryFastCompressPipe;
   W.defineGlobal("CompressionStream", CompressionStream);
   W.defineGlobal("DecompressionStream", DecompressionStream);
 });

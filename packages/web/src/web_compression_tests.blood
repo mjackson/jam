@@ -4,8 +4,8 @@ priv fn run_compress_roundtrip(fmt: u32, input: [u8]) -> Vec<u8> {
     let req1: Vec<u8> = Vec.with_capacity(4u64 + input.len())
     req1.push(0u8); req1.push(0u8); req1.push(0u8); req1.push(0u8)
     for i in 0..input.len() { req1.push(input[i]) }
-    let out_buf: Vec<u8> = Vec.with_capacity(input.len() + 128u64)
-    for _ in 0..(input.len() + 128u64) { out_buf.push(0u8) }
+    let out_buf: Vec<u8> = Vec.with_capacity(input.len() + 256u64)
+    for _ in 0..(input.len() + 256u64) { out_buf.push(0u8) }
     let olen: [u64; 1] = [0u64]
     let rc = web_compress_dispatch_impl(fmt | COMPRESS_OP_FINAL, req1.view_of(), mut out_buf, mut olen)
     assert(rc == 0)
@@ -33,12 +33,50 @@ priv fn run_decompress_oneshot(fmt: u32, comp: [u8]) -> (i32, u8, Vec<u8>) {
     (0, tr, move dec)
 }
 
-test "web_compression round-trips deflate-raw, deflate, and gzip including repetitive LZ77 and empty input" {
+priv fn ref_adler32(init: u32, data: [u8]) -> u32 {
+    let a = init & 0xFFFFu32
+    let b = (init >> 16) & 0xFFFFu32
+    for i in 0..data.len() {
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+    }
+    (b << 16) | a
+}
+
+test "web_compression CRC32 table and deferred-modulo Adler32 match reference vectors and overflow bounds" {
+    let v = std.bytes.of_str("123456789")
+    assert(web_crc32_update(0u32, v.view_of()) == 0xCBF43926u32)
+    let c_part = web_crc32_update(0u32, v.view_of()[0..4])
+    assert(web_crc32_update(c_part, v.view_of()[4..9]) == 0xCBF43926u32)
+    let empty: [u8] = []
+    assert(web_crc32_update(0u32, empty) == 0u32)
+
+    let w = std.bytes.of_str("Wikipedia")
+    assert(web_adler32_update(1u32, w.view_of()) == 0x11E60398u32)
+    let a_part = web_adler32_update(1u32, w.view_of()[0..5])
+    assert(web_adler32_update(a_part, w.view_of()[5..9]) == 0x11E60398u32)
+    assert(web_adler32_update(1u32, empty) == 1u32)
+
+    // Exercise multiple full NMAX = 5552 blocks of worst-case 0xFF bytes to verify zero u32 overflow.
+    let big_ff: Vec<u8> = Vec.with_capacity(12000)
+    for _ in 0..12000 { big_ff.push(0xFFu8) }
+    assert(web_adler32_update(1u32, big_ff.view_of()) == ref_adler32(1u32, big_ff.view_of()))
+}
+
+test "web_compression round-trips deflate-raw, deflate, and gzip including repetitive LZ77, tiny, large, and empty input" {
     let empty: [u8] = []
     for fmt in 0u32..3u32 {
         let comp = run_compress_roundtrip(fmt, empty)
         let (rc, tr, dec) = run_decompress_oneshot(fmt, comp.view_of())
         assert(rc == 0 && tr == 0u8 && dec.len() == 0u64)
+    }
+
+    let tiny = std.bytes.of_str("tiny-input!")
+    for fmt in 0u32..3u32 {
+        let comp = run_compress_roundtrip(fmt, tiny.view_of())
+        let (rc, tr, dec) = run_decompress_oneshot(fmt, comp.view_of())
+        assert(rc == 0 && tr == 0u8 && dec.len() == tiny.len())
+        for i in 0..tiny.len() { assert(dec[i] == tiny[i]) }
     }
 
     let text = std.bytes.of_str("hello world! hello world! hello world! hello world! compression test 1234567890 hello world!")
@@ -48,6 +86,17 @@ test "web_compression round-trips deflate-raw, deflate, and gzip including repet
         let (rc, tr, dec) = run_decompress_oneshot(fmt, comp.view_of())
         assert(rc == 0 && tr == 0u8 && dec.len() == text.len())
         for i in 0..text.len() { assert(dec[i] == text[i]) }
+    }
+
+    // Large > NMAX input exercising Adler32 chunking, CRC32 table, and LZ77 hash table.
+    let big: Vec<u8> = Vec.with_capacity(8000)
+    for i in 0..8000 { big.push(((i % 64) + 32).to_u8()) }
+    for fmt in 0u32..3u32 {
+        let comp = run_compress_roundtrip(fmt, big.view_of())
+        assert(comp.len() < big.len())
+        let (rc, tr, dec) = run_decompress_oneshot(fmt, comp.view_of())
+        assert(rc == 0 && tr == 0u8 && dec.len() == big.len())
+        for i in 0..big.len() { assert(dec[i] == big[i]) }
     }
 }
 
@@ -83,4 +132,290 @@ test "web_compression decodes WPT reference vectors, rejects corruption, and fla
     let (rp, tp, dp) = run_decompress_oneshot(COMPRESS_FMT_GZIP, gpad.view_of())
     assert(rp == 0 && tp == 1u8 && dp.len() == want.len())
     for i in 0..want.len() { assert(dp[i] == want[i]) }
+}
+
+test "CompressionStore reuses LZ hash tables, streams multi-chunk round-trips, and enforces deterministic teardown" {
+    let store = cs_store_new(4)
+    assert(store.handles.active_count == 0u64)
+    assert(cs_invariants_hold(store))
+
+    let part1 = std.bytes.of_str("repeat repeat repeat repeat repeat repeat repeat repeat ")
+    let part2 = std.bytes.of_str("second chunk second chunk second chunk second chunk!!")
+
+    for fmt in 0u32..3u32 {
+        let ch = cs_open(mut store, 1u32, fmt, false) ?? { assert(false); return }
+        let (rc1, tr1, o1) = cs_transform(mut store, 1u32, ch, part1.view_of())
+        assert(rc1 == 0 && tr1 == 0u8)
+        let ep1 = store.slots[web_handle_slot_index(ch)].lz_table.epoch
+        assert(ep1 >= 1u32)
+        let (rc2, tr2, o2) = cs_transform(mut store, 1u32, ch, part2.view_of())
+        assert(rc2 == 0 && tr2 == 0u8)
+        let ep2 = store.slots[web_handle_slot_index(ch)].lz_table.epoch
+        // Same slot LZ table reused via epoch increment (zero reallocation/zeroing).
+        assert(ep2 == ep1 + 1u32)
+        let (rcf, trf, of) = cs_flush(mut store, 1u32, ch)
+        assert(rcf == 0 && trf == 0u8)
+        assert(store.handles.active_count == 0u64)
+        // Double-flush must fail cleanly.
+        let (rcd, _, _) = cs_flush(mut store, 1u32, ch)
+        assert(rcd == WEB_RC_TYPE_ERROR)
+
+        let comp: Vec<u8> = Vec.with_capacity(o1.len() + o2.len() + of.len())
+        for i in 0..o1.len() { comp.push(o1[i]) }
+        for i in 0..o2.len() { comp.push(o2[i]) }
+        for i in 0..of.len() { comp.push(of[i]) }
+
+        let dh = cs_open(mut store, 2u32, fmt, true) ?? { assert(false); return }
+        // Feed byte-by-byte / small slices to verify cross-chunk inflate state.
+        let dec: Vec<u8> = Vec.new()
+        let p: u64 = 0u64
+        while p < comp.len() {
+            let end = if p + 7u64 < comp.len() { p + 7u64 } else { comp.len() }
+            let (drc, dtr, chunk_out) = cs_transform(mut store, 2u32, dh, comp.view_of()[p..end])
+            assert(drc == 0 && dtr == 0u8)
+            for i in 0..chunk_out.len() { dec.push(chunk_out[i]) }
+            p = end
+        }
+        let (drcf, dtrf, df) = cs_flush(mut store, 2u32, dh)
+        assert(drcf == 0 && dtrf == 0u8)
+        for i in 0..df.len() { dec.push(df[i]) }
+        assert(store.handles.active_count == 0u64)
+        assert(dec.len() == part1.len() + part2.len())
+        for i in 0..part1.len() { assert(dec[i] == part1[i]) }
+        for i in 0..part2.len() { assert(dec[part1.len() + i] == part2[i]) }
+        assert(cs_invariants_hold(store))
+    }
+
+    // Corrupt input releases handle deterministically and never leaks.
+    let bad_h = cs_open(mut store, 3u32, COMPRESS_FMT_GZIP, true) ?? { assert(false); return }
+    let bad_bytes: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let (brc, _, _) = cs_transform(mut store, 3u32, bad_h, bad_bytes)
+    assert(brc == WEB_RC_TYPE_ERROR)
+    assert(store.handles.active_count == 0u64)
+
+    // Abandoned handles are isolated per stream and freed by release_stream + teardown.
+    let s1 = cs_open(mut store, 10u32, COMPRESS_FMT_GZIP, false) ?? { assert(false); return }
+    let s2 = cs_open(mut store, 20u32, COMPRESS_FMT_ZLIB, false) ?? { assert(false); return }
+    assert(store.handles.active_count == 2u64)
+    assert(!cs_cancel(mut store, 10u32, s2)) // wrong stream rejected
+    assert(cs_release_stream(mut store, 10u32) == 1u64)
+    assert(store.handles.active_count == 1u64)
+    assert(!cs_cancel(mut store, 10u32, s1)) // stale handle rejected
+    assert(cs_teardown(mut store) == 1u64)
+    assert(store.handles.active_count == 0u64)
+    assert(cs_invariants_hold(store))
+}
+
+test "web_compress_store_dispatch enforces lazy handle protocol over wire buffer" {
+    let store = cs_store_new(4)
+    let text = std.bytes.of_str("lazy handle wire test repeat repeat repeat repeat!")
+    let req: Vec<u8> = Vec.with_capacity(4u64 + text.len())
+    req.push(0u8); req.push(0u8); req.push(0u8); req.push(0u8) // handle == 0 (lazy open)
+    for i in 0..text.len() { req.push(text[i]) }
+    let out: Vec<u8> = Vec.with_capacity(2048)
+    for _ in 0..2048 { out.push(0u8) }
+    let olen: [u64; 1] = [0u64]
+
+    let rc1 = web_compress_store_dispatch(mut store, 7u32, COMPRESS_FMT_GZIP, req.view_of(), mut out, mut olen)
+    assert(rc1 == 0 && out[0] == 0u8)
+    let hid = c_rd_u32_le(out.view_of(), 5u64)
+    assert(hid != 0u32 && store.handles.active_count == 1u64)
+    let len1 = c_rd_u32_le(out.view_of(), 1u64).to_u64()
+    let comp: Vec<u8> = Vec.new()
+    for i in 0..len1 { comp.push(out[9u64 + i]) }
+
+    // Flush via handle ID releases handle and zeroes returned handle ID.
+    let freq: [u8; 4] = [
+        (hid & 0xFFu32).to_u8(),
+        ((hid >> 8) & 0xFFu32).to_u8(),
+        ((hid >> 16) & 0xFFu32).to_u8(),
+        ((hid >> 24) & 0xFFu32).to_u8(),
+    ]
+    let rcf = web_compress_store_dispatch(mut store, 7u32, COMPRESS_FMT_GZIP | COMPRESS_OP_FINAL, freq, mut out, mut olen)
+    assert(rcf == 0 && c_rd_u32_le(out.view_of(), 5u64) == 0u32)
+    assert(store.handles.active_count == 0u64)
+    let lenf = c_rd_u32_le(out.view_of(), 1u64).to_u64()
+    for i in 0..lenf { comp.push(out[9u64 + i]) }
+
+    // Double-flush rejected.
+    let rcd = web_compress_store_dispatch(mut store, 7u32, COMPRESS_FMT_GZIP | COMPRESS_OP_FINAL, freq, mut out, mut olen)
+    assert(rcd == WEB_RC_TYPE_ERROR)
+
+    let (drc, dtr, dec) = run_decompress_oneshot(COMPRESS_FMT_GZIP, comp.view_of())
+    assert(drc == 0 && dtr == 0u8 && dec.len() == text.len())
+    for i in 0..text.len() { assert(dec[i] == text[i]) }
+}
+
+// Exhaustive pkg/verify spec proving CompressionStore lazy lifecycle, zero leaks,
+// no stale-generation reuse, and clean double-flush/cancel/error rejection.
+@derive(Copy, Eq, Hash, Show)
+priv struct CsModelState {
+    active: bool
+    gen: u32
+    last_rc: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CsAction {
+    Open,
+    Transform { token_gen: u32 },
+    Flush { token_gen: u32 },
+    Cancel { token_gen: u32 },
+    Corrupt { token_gen: u32 },
+    Teardown,
+}
+
+@derive(Copy)
+priv struct CsModel {}
+
+impl verify.Named<CsAction> for CsModel {
+    fn action_name(_m: CsModel, a: CsAction) -> str { "$a" }
+}
+
+impl verify.Model<CsModelState, CsAction> for CsModel {
+    fn init(_m: CsModel, mut out: Vec<CsModelState>) {
+        out.push(CsModelState { active: false, gen: 0u32, last_rc: 0 })
+    }
+
+    fn actions(_m: CsModel, s: CsModelState, mut out: Vec<CsAction>) {
+        if !s.active && s.gen < 3u32 {
+            out.push(.Open)
+        }
+        for tg in 1u32..3u32 {
+            out.push(.Transform { token_gen: tg })
+            out.push(.Flush { token_gen: tg })
+            out.push(.Cancel { token_gen: tg })
+            out.push(.Corrupt { token_gen: tg })
+        }
+        out.push(.Teardown)
+    }
+
+    fn step(_m: CsModel, s: CsModelState, a: CsAction) -> Option<CsModelState> {
+        match a {
+            .Open => {
+                if !s.active && s.gen < 3u32 {
+                    return .Some(CsModelState { active: true, gen: s.gen + 1u32, last_rc: 0 })
+                }
+                .Some(s)
+            },
+            .Transform { token_gen } => {
+                let ok = s.active && token_gen == s.gen
+                .Some(CsModelState { active: s.active, gen: s.gen, last_rc: if ok { 0 } else { WEB_RC_TYPE_ERROR } })
+            },
+            .Flush { token_gen } => {
+                if s.active && token_gen == s.gen {
+                    return .Some(CsModelState { active: false, gen: s.gen, last_rc: 0 })
+                }
+                .Some(CsModelState { active: s.active, gen: s.gen, last_rc: WEB_RC_TYPE_ERROR })
+            },
+            .Cancel { token_gen } => {
+                if s.active && token_gen == s.gen {
+                    return .Some(CsModelState { active: false, gen: s.gen, last_rc: 0 })
+                }
+                .Some(CsModelState { active: s.active, gen: s.gen, last_rc: WEB_RC_TYPE_ERROR })
+            },
+            .Corrupt { token_gen } => {
+                if s.active && token_gen == s.gen {
+                    return .Some(CsModelState { active: false, gen: s.gen, last_rc: WEB_RC_TYPE_ERROR })
+                }
+                .Some(CsModelState { active: s.active, gen: s.gen, last_rc: WEB_RC_TYPE_ERROR })
+            },
+            .Teardown => .Some(CsModelState { active: false, gen: s.gen, last_rc: 0 }),
+        }
+    }
+
+    fn check(_m: CsModel, s: CsModelState, mut broken: Vec<verify.FailureId>) {
+        if s.gen > 3u32 {
+            broken.push(verify.FailureId.invariant("cs_gen", .Custom("unexpected generation")))
+        }
+    }
+}
+
+priv struct CsSut {
+    store: CompressionStore
+    live_hid: u32
+    cur_gen: u32
+    last_rc: i32
+    skip_error_release: bool = false
+}
+
+impl verify.Sut<CsModelState, CsAction> for CsSut {
+    fn reset(mut sut: CsSut) {
+        sut.store = cs_store_new(1)
+        sut.live_hid = 0u32
+        sut.cur_gen = 0u32
+        sut.last_rc = 0
+    }
+
+    fn apply(mut sut: CsSut, a: CsAction) fails { verify.Refused } {
+        let good_gz: [u8; 3] = [0x1Fu8, 0x8Bu8, 0x08u8]
+        let bad_gz: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]
+        match a {
+            .Open => {
+                let h = cs_open(mut sut.store, 1u32, COMPRESS_FMT_GZIP, false) ?? 0u32
+                if h != 0u32 {
+                    sut.live_hid = h
+                    sut.cur_gen = sut.cur_gen + 1u32
+                }
+                sut.last_rc = 0
+            },
+            .Transform { token_gen } => {
+                let id = web_handle_encode(0u64, token_gen.to_u16())
+                let (rc, _, _) = cs_transform(mut sut.store, 1u32, id, good_gz)
+                sut.last_rc = rc
+            },
+            .Flush { token_gen } => {
+                let id = web_handle_encode(0u64, token_gen.to_u16())
+                let (rc, _, _) = cs_flush(mut sut.store, 1u32, id)
+                sut.last_rc = rc
+            },
+            .Cancel { token_gen } => {
+                let id = web_handle_encode(0u64, token_gen.to_u16())
+                let ok = cs_cancel(mut sut.store, 1u32, id)
+                sut.last_rc = if ok { 0 } else { WEB_RC_TYPE_ERROR }
+            },
+            .Corrupt { token_gen } => {
+                let id = web_handle_encode(0u64, token_gen.to_u16())
+                if sut.skip_error_release && sut.store.handles.active_count > 0u64 {
+                    sut.last_rc = WEB_RC_TYPE_ERROR
+                } else {
+                    let idx = web_handle_slot_idx(id)
+                    let valid = web_handles_get(sut.store.handles, 1u32, id, .Compression).is_some()
+                    if valid {
+                        // Flip slot to decompressor mode and drive real cs_transform corrupt-input release.
+                        sut.store.slots[idx].is_decomp = true
+                        sut.store.slots[idx].flags = 0u8
+                    }
+                    let (rc, _, _) = cs_transform(mut sut.store, 1u32, id, bad_gz)
+                    sut.last_rc = rc
+                }
+            },
+            .Teardown => {
+                let _ = cs_teardown(mut sut.store)
+                sut.last_rc = 0
+            },
+        }
+    }
+
+    fn observe(sut: CsSut) -> CsModelState {
+        if !cs_invariants_hold(sut.store) {
+            return CsModelState { active: true, gen: 99u32, last_rc: -99 }
+        }
+        CsModelState {
+            active: sut.store.handles.active_count > 0u64,
+            gen: sut.cur_gen,
+            last_rc: sut.last_rc,
+        }
+    }
+}
+
+test "verify CompressionStore lifecycle: zero leaks, stale-gen rejection, double-flush/cancel/error" {
+    let sp = verify.spec<CsModel, CsModelState, CsAction>(CsModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "compression-store-lifecycle", deadlock: true })
+    assert g.states_len() >= 10 && g.generated_edges() >= 50
+    let sut = CsSut { store: cs_store_new(1), live_hid: 0u32, cur_gen: 0u32, last_rc: 0 }
+    sp.conform(g, mut sut, verify.ConformOptions { name: "compression-store-lifecycle" })
+    sut.skip_error_release = true
+    let bad = sp.try_conform(g, mut sut, verify.ConformOptions { name: "skip-error-release" })
+    verify.breaks("skip-error-release", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
 }
