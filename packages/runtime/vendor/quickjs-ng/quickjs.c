@@ -67726,6 +67726,11 @@ const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx) {
     return (ctx && ctx->rt) ? &ctx->rt->aot_proto_epoch : NULL;
 }
 
+void JS_AotProtoEpochSeal(JSContext *ctx) {
+    if (ctx && ctx->rt && ctx->std_array_prototype)
+        ctx->rt->aot_proto_epoch = 1u;
+}
+
 uintptr_t JS_AotStackLimit(JSContext *ctx) {
     return (ctx && ctx->rt) ? ctx->rt->stack_limit : 0u;
 }
@@ -68396,7 +68401,7 @@ JSValue JS_AotRtOp(
         return JS_NewInt64(ctx, len + 1);
     }
     case 5u: { /* ARRAY_SPREAD(dst_arr, src_iter) */
-        if (likely(JS_IsObject(a0) && JS_IsObject(a1) && ctx->std_array_prototype)) {
+        if (likely(ctx->rt->aot_proto_epoch == 1u && JS_IsObject(a0) && JS_IsObject(a1) && ctx->std_array_prototype)) {
             JSObject *pd = JS_VALUE_GET_OBJ(a0);
             JSObject *ps = JS_VALUE_GET_OBJ(a1);
             JSObject *arr_proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
@@ -68429,10 +68434,12 @@ JSValue JS_AotRtOp(
                         uint32_t new_len = old_len + src_len;
                         if (new_len > pd->u.array.u1.size && expand_fast_array(ctx, pd, new_len) < 0)
                             return JS_EXCEPTION;
-                        JSValue *dst_v = pd->u.array.u.values + old_len;
-                        const JSValue *src_v = ps->u.array.u.values;
-                        for (uint32_t i = 0; i < src_len; i++)
-                            dst_v[i] = JS_DupValue(ctx, src_v[i]);
+                        if (src_len > 0) {
+                            JSValue *dst_v = pd->u.array.u.values + old_len;
+                            const JSValue *src_v = ps->u.array.u.values;
+                            for (uint32_t i = 0; i < src_len; i++)
+                                dst_v[i] = JS_DupValue(ctx, src_v[i]);
+                        }
                         pd->u.array.count = new_len;
                         pd->prop[0].u.value = js_int32((int32_t)new_len);
                         return js_int32((int32_t)new_len);
@@ -68723,7 +68730,7 @@ JSValue JS_AotRtOp(
                 return JS_EXCEPTION;
         }
         if (unlikely(!ctx->aot_cell_shape)) {
-            ctx->aot_cell_shape = js_new_shape_nohash(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, 0);
+            ctx->aot_cell_shape = js_new_shape2(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, 0);
             if (!ctx->aot_cell_shape)
                 return JS_EXCEPTION;
         }
@@ -68755,14 +68762,14 @@ JSValue JS_AotRtOp(
         if (JS_IsNull(a1) || JS_IsUndefined(a1)) return JS_DupValue(ctx, a0);
         if (JS_IsObject(a0)) {
             if (JS_IsObject(a1)) {
-                if (JS_CopyDataProperties(ctx, a0, a1, JS_UNDEFINED, true) < 0)
+                if (JS_CopyDataProperties(ctx, a0, a1, JS_UNDEFINED, false) < 0)
                     return JS_EXCEPTION;
                 return JS_DupValue(ctx, a0);
             }
             if (JS_IsString(a1)) {
                 JSValue src_obj = JS_ToObject(ctx, a1);
                 if (JS_IsException(src_obj)) return src_obj;
-                int cr = JS_CopyDataProperties(ctx, a0, src_obj, JS_UNDEFINED, true);
+                int cr = JS_CopyDataProperties(ctx, a0, src_obj, JS_UNDEFINED, false);
                 JS_FreeValue(ctx, src_obj);
                 if (cr < 0) return JS_EXCEPTION;
             }

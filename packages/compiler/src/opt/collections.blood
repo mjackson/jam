@@ -111,6 +111,9 @@ priv struct OptColFnInfo {
     constraints: OptColConstraints
     next_val: u64
     next_bb_id: u64
+    next_ic_site: u32 = 0u32
+    cur_bi: u64 = 0u64
+    cur_ii: u64 = 0u64
 }
 
 priv enum OptColRewrite {
@@ -1816,7 +1819,7 @@ priv fn opt_col_try_specialize_inst(
                 // Fuse `Object.assign({}, a, b)` when target is a fresh object and ALL sources
                 // are proven, unmutated `NewAotObject`s with plain shapes (zero getters/symbols).
                 if ns == "Object" && method == "assign" && args.len() >= 2u64 {
-                    if opt_col_try_fuse_object_assign(m, dst, tv, args, mut info, mut stats) is .Some(fused) {
+                    if opt_col_try_fuse_object_assign(m, f, dst, tv, args, mut info, mut stats) is .Some(fused) {
                         return fused
                     }
                 }
@@ -1879,13 +1882,8 @@ priv fn opt_col_try_specialize_inst(
             .None
         },
 
-        // Fuse `SSA_INTR_OBJ_SPREAD` (`{ ...a }`) when `src` is a proven unmutated `NewAotObject`.
+        // Specialize `IntrinsicCall` return type when proven.
         .IntrinsicCall { dst, intrinsic_id, args, tv } => {
-            if intrinsic_id == OPT_COL_INTR_OBJ_SPREAD && args.len() == 2u64 && m.ic_site_count > 0u32 {
-                if opt_col_try_fuse_obj_spread(m, dst, tv, args[0], args[1], mut info, mut stats) is .Some(fused) {
-                    return fused
-                }
-            }
             if intrinsic_id < OPT_COL_INTR_GLOBAL_GET && tv.ty == .Dynamic {
                 if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
                     let check_args: Vec<u64> = if desc.is_static {
@@ -1923,6 +1921,7 @@ priv fn opt_col_transform_func(
     catalog: IntrinsicCatalog,
     esc_db: EscapeDb,
     mg: OptColModGlobals,
+    mut next_ic_site: u32,
     mut stats: OptCollectionsStats,
 ) -> SsaFunc {
     // Deep copy blocks so the input module is never mutated.
@@ -1958,6 +1957,7 @@ priv fn opt_col_transform_func(
     }
 
     let info = opt_col_analyze_fn(m, f, catalog, mg)
+    info.next_ic_site = next_ic_site
 
     // Pass 1: Tier non-escaping `ArrayNew` to `.RequestArena` and infer homogeneous `elem`.
     opt_col_tier_and_refine_arrays(m, mut f, mut info, esc_db, mut stats)
@@ -1974,6 +1974,8 @@ priv fn opt_col_transform_func(
         let split_happened = false
         while ii < f.blocks[bi].insts.len() {
             let inst = f.blocks[bi].insts[ii]
+            info.cur_bi = bi
+            info.cur_ii = ii
             let rw = opt_col_try_specialize_inst(m, f, inst, catalog, mut info, mut stats)
             match rw {
                 .None => {
@@ -2089,6 +2091,7 @@ priv fn opt_col_transform_func(
     }
 
     f.next_val = info.next_val
+    next_ic_site = info.next_ic_site
     f
 }
 
@@ -2096,7 +2099,7 @@ priv fn opt_col_transform_func(
 /// specializing homogeneous `Array<T>` accesses (with `TypeGuard` + `Narrow` diamonds for
 /// `.Hinted` receivers), lowering `TypedArray`/`DataView`, `Map`/`Set`, `String`/`JSON`,
 /// and WinterCG Web API operations to single-source `IntrinsicCatalog` `IntrinsicCall`s,
-/// fusing `Object.assign({}, a, b)` / spread over proven plain shapes, inlining guarded
+/// fusing `Object.assign({}, a, b)` over proven plain shapes, inlining guarded
 /// `Array.{join,map,filter,reduce,forEach}`, and lowering strictly proven `NoEscape`
 /// `URL`/`Headers`/`Response`/`Map`/`Set` allocations to Tier-2 `JamArena`-backed structs.
 pub fn opt_collections_module(
@@ -2106,9 +2109,10 @@ pub fn opt_collections_module(
 ) -> (SsaModule, OptCollectionsStats) {
     let stats = OptCollectionsStats {}
     let mg = opt_col_scan_module_globals(m)
+    let next_ic_site = m.ic_site_count
     let out_fns: Vec<SsaFunc> = []
     for f in m.functions {
-        out_fns.push(opt_col_transform_func(m, f, catalog, esc_db, mg, mut stats))
+        out_fns.push(opt_col_transform_func(m, f, catalog, esc_db, mg, mut next_ic_site, mut stats))
     }
     let out = SsaModule {
         file_name: m.file_name.clone(),
@@ -2118,7 +2122,7 @@ pub fn opt_collections_module(
         string_index: m.string_index.clone(),
         functions: move out_fns,
         frames: m.frames.clone(),
-        ic_site_count: m.ic_site_count,
+        ic_site_count: next_ic_site,
         entry_fn_id: m.entry_fn_id,
         module_init_fn_id: m.module_init_fn_id,
     }
@@ -2158,44 +2162,43 @@ priv fn opt_col_can_field_get(m: SsaModule, info: OptColFnInfo, obj: u64) -> Opt
     .Some(sid)
 }
 
-priv fn opt_col_try_fuse_obj_spread(
-    m: SsaModule,
-    dst: u64,
-    tv: SsaTypedVal,
-    target: u64,
-    src: u64,
-    mut info: OptColFnInfo,
-    mut stats: OptCollectionsStats,
-) -> Option<OptColRewrite> {
-    let src_sid = opt_col_can_field_get(m, info, src) ?? { return .None }
-    // Ensure dst is compatible with Narrow(target) (when target is boxed JSValue / Dynamic).
-    let ttv = info.val_tv.lookup(target) ?? { return .None }
-    if ttv.ty != .Dynamic && !info.val_fresh_obj.contains(target) { return .None }
-    if info.constraints.rc_free_vals.contains(dst) || info.constraints.rc_dup_vals.contains(dst) {
-        return .None
+priv fn opt_col_fresh_local_unmutated(f: SsaFunc, bi: u64, ii: u64, target_val: u64, want_new_obj: bool) -> bool {
+    if bi >= f.blocks.len() { return false }
+    let insts = f.blocks[bi].insts
+    let k = ii
+    while k > 0u64 {
+        k -= 1u64
+        let prev = insts[k]
+        match prev {
+            .NewObject { dst } => {
+                if dst == target_val { return want_new_obj }
+            },
+            .NewAotObject { dst, .. } => {
+                if dst == target_val { return !want_new_obj }
+            },
+            .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+            | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+            | .LoadLocal { .. } | .FieldGet { .. }
+            | .Narrow { .. } | .RcDup { .. } | .BoxJsVal { .. } | .UnboxJsVal { .. }
+            | .BinOp { .. } | .UnaryOp { .. } | .ArrayNew { .. } | .ArrayLen { .. } => {
+                // Pure/read-only w.r.t. freshly created target_val as long as target_val isn't captured/aliased.
+                let uses: Vec<u64> = []
+                ssa_inst_uses(prev, mut uses)
+                for u in uses {
+                    if u == target_val { return false }
+                }
+            },
+            _ => {
+                return false
+            },
+        }
     }
-    let src_sh = m.shapes[src_sid]
-    if src_sh.fields.is_empty() {
-        stats.object_assign_fused += 1u64
-        return .Some(.Replace { inst: .Narrow { dst, src: target, guard: .None, tv } })
-    }
-    let fused: Vec<SsaInst> = []
-    for fi in 0u64..src_sh.fields.len() {
-        let fld = src_sh.fields[fi]
-        if fld.kind_tag == 5u8 { return .None }
-        let f_tv = opt_col_field_tag_tv(fld.kind_tag)
-        let fv = opt_col_alloc_val(mut info)
-        info.val_tv.insert(fv, f_tv)
-        fused.push(.FieldGet { dst: fv, obj: src, shape_id: src_sid, field_idx: fi.to_u32(), tv: f_tv })
-        fused.push(.IcSet { site_id: 0u32, obj: target, name_id: fld.name_id, val: fv })
-    }
-    fused.push(.Narrow { dst, src: target, guard: .None, tv })
-    stats.object_assign_fused += 1u64
-    .Some(.ReplaceMany { insts: move fused })
+    false
 }
 
 priv fn opt_col_try_fuse_object_assign(
     m: SsaModule,
+    f: SsaFunc,
     dst: u64,
     tv: SsaTypedVal,
     args: Vec<u64>,
@@ -2205,10 +2208,12 @@ priv fn opt_col_try_fuse_object_assign(
     if m.ic_site_count == 0u32 { return .None }
     let target = args[0]
     if !info.val_fresh_obj.contains(target) { return .None }
+    if !opt_col_fresh_local_unmutated(f, info.cur_bi, info.cur_ii, target, true) { return .None }
     if info.constraints.rc_free_vals.contains(dst) || info.constraints.rc_dup_vals.contains(dst) {
         return .None
     }
-    // Verify EVERY source is a proven, unmutated `NewAotObject` with plain non-objref fields.
+    // Verify EVERY source is a proven, unmutated, freshly created `NewAotObject` in the same
+    // block with zero intervening effectful ops and plain non-objref fields.
     // Deduplicate fields last-writer-wins by `name_id` (preserving insertion order).
     let seen_names: Vec<u64> = []
     let src_refs: Vec<(u64, u64, u32, u8)> = [] // (src_val, shape_id, field_idx, kind_tag)
@@ -2216,6 +2221,7 @@ priv fn opt_col_try_fuse_object_assign(
     for ai in 1u64..args.len() {
         let src = args[ai]
         let sid = opt_col_can_field_get(m, info, src) ?? { return .None }
+        if !opt_col_fresh_local_unmutated(f, info.cur_bi, info.cur_ii, src, false) { return .None }
         let sh = m.shapes[sid]
         for fi in 0u64..sh.fields.len() {
             let fld = sh.fields[fi]
@@ -2233,7 +2239,7 @@ priv fn opt_col_try_fuse_object_assign(
             }
         }
     }
-    // Direct field reads from proven plain shapes + direct property stores into target.
+    // Direct field reads from proven plain shapes + direct property stores with unique IC sites.
     let fused: Vec<SsaInst> = []
     for k in 0u64..seen_names.len() {
         let nid = seen_names[k]
@@ -2241,8 +2247,10 @@ priv fn opt_col_try_fuse_object_assign(
         let f_tv = opt_col_field_tag_tv(ktag)
         let fv = opt_col_alloc_val(mut info)
         info.val_tv.insert(fv, f_tv)
+        let ic_sid = info.next_ic_site
+        info.next_ic_site += 1u32
         fused.push(.FieldGet { dst: fv, obj: src_v, shape_id: sid, field_idx: fidx, tv: f_tv })
-        fused.push(.IcSet { site_id: 0u32, obj: target, name_id: nid, val: fv })
+        fused.push(.IcSet { site_id: ic_sid, obj: target, name_id: nid, val: fv })
     }
     fused.push(.Narrow { dst, src: target, guard: .None, tv })
     stats.object_assign_fused += 1u64
@@ -2262,6 +2270,30 @@ priv const ARENA_KEY_UNKNOWN: u8 = 0u8
 priv const ARENA_KEY_I32: u8 = 1u8
 priv const ARENA_KEY_STR: u8 = 2u8
 priv const ARENA_KEY_BAD: u8 = 3u8
+
+priv const ARENA_VAL_UNKNOWN: u8 = 0u8
+priv const ARENA_VAL_I32: u8 = 1u8
+priv const ARENA_VAL_F64: u8 = 2u8
+priv const ARENA_VAL_BOOL: u8 = 3u8
+priv const ARENA_VAL_STR: u8 = 4u8
+priv const ARENA_VAL_BAD: u8 = 5u8
+
+priv fn opt_col_val_kind_of_tv(tv: SsaTypedVal) -> u8 {
+    if tv.prov != .Proven { return ARENA_VAL_BAD }
+    match tv.ty {
+        .I32 => ARENA_VAL_I32,
+        .F64 => ARENA_VAL_F64,
+        .Bool => ARENA_VAL_BOOL,
+        .Str => ARENA_VAL_STR,
+        _ => ARENA_VAL_BAD,
+    }
+}
+
+priv fn opt_col_join_val_kind(cur: u8, next: u8) -> u8 {
+    if next == ARENA_VAL_BAD || cur == ARENA_VAL_BAD { return ARENA_VAL_BAD }
+    if cur == ARENA_VAL_UNKNOWN { return next }
+    if cur == next { cur } else { ARENA_VAL_BAD }
+}
 
 priv fn opt_col_web_ctor_kind(catalog: IntrinsicCatalog, intrinsic_id: u32) -> u8 {
     if intrinsic_id >= OPT_COL_INTR_GLOBAL_GET { return ARENA_WEB_NONE }
@@ -2444,6 +2476,7 @@ priv fn opt_col_lower_arena_web_collections(
     let cand_kind: Map<u64, u8> = Map.new()
     let cand_root: Map<u64, u64> = Map.new()
     let cand_keys: Map<u64, u8> = Map.new()
+    let cand_vals: Map<u64, u8> = Map.new()
     let roots: Vec<u64> = []
     let disqualified: Set<u64> = Set.new()
     let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
@@ -2486,6 +2519,7 @@ priv fn opt_col_lower_arena_web_collections(
                     cand_kind.insert(dst, wk)
                     cand_root.insert(dst, dst)
                     cand_keys.insert(dst, ARENA_KEY_UNKNOWN)
+                    cand_vals.insert(dst, ARENA_VAL_UNKNOWN)
                     roots.push(dst)
                 }
             }
@@ -2556,6 +2590,15 @@ priv fn opt_col_lower_arena_web_collections(
                     .None => { disqualified.insert(root); continue },
                 }
                 if desc.is_static { disqualified.insert(root); continue }
+                let expected_recv = match wk {
+                    ARENA_WEB_URL => "URL",
+                    ARENA_WEB_HEADERS => "Headers",
+                    ARENA_WEB_RESPONSE => "Response",
+                    ARENA_WEB_MAP => "Map",
+                    ARENA_WEB_SET => "Set",
+                    _ => "",
+                }
+                if desc.receiver != expected_recv { disqualified.insert(root); continue }
                 let ok_op = match wk {
                     ARENA_WEB_URL => args.len() == 1u64 && opt_col_url_field_id(desc.method) is .Some(_),
                     ARENA_WEB_HEADERS => {
@@ -2579,8 +2622,11 @@ priv fn opt_col_lower_arena_web_collections(
                             let kk = opt_col_key_kind_of_tv(val_tv.lookup(args[1]) ?? dyn_tv)
                             let nk = opt_col_join_key_kind(cand_keys.lookup(root) ?? ARENA_KEY_UNKNOWN, kk)
                             cand_keys.insert(root, nk)
-                            let vok = opt_col_val_ok_for_arena_map(val_tv.lookup(args[2]) ?? dyn_tv)
-                            nk != ARENA_KEY_BAD && vok
+                            let vtv = val_tv.lookup(args[2]) ?? dyn_tv
+                            let vk = opt_col_val_kind_of_tv(vtv)
+                            let nv = opt_col_join_val_kind(cand_vals.lookup(root) ?? ARENA_VAL_UNKNOWN, vk)
+                            cand_vals.insert(root, nv)
+                            nk != ARENA_KEY_BAD && nv != ARENA_VAL_BAD && opt_col_val_ok_for_arena_map(vtv)
                         } else { false }
                     },
                     ARENA_WEB_SET => {
@@ -2627,6 +2673,7 @@ priv fn opt_col_lower_arena_web_collections(
             let kk = cand_keys.lookup(r) ?? ARENA_KEY_UNKNOWN
             // Empty Map/Set with 0 keyed ops defaults to I32 key mode (no entries ever inserted).
             if (wk == ARENA_WEB_MAP || wk == ARENA_WEB_SET) && kk == ARENA_KEY_BAD { continue }
+            if wk == ARENA_WEB_MAP && (cand_vals.lookup(r) ?? ARENA_VAL_UNKNOWN) == ARENA_VAL_BAD { continue }
             survived.insert(r)
             stats.web_objs_tiered_arena += 1u64
         }

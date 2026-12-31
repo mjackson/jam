@@ -1670,6 +1670,7 @@ typedef void (*JSAotAwaitTrampFn)(JSContext *ctx, void *frame, void *resume_fn, 
 
 JS_EXTERN uint16_t JS_AotProtoEpoch(JSContext *ctx);
 JS_EXTERN const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx);
+JS_EXTERN void JS_AotProtoEpochSeal(JSContext *ctx);
 JS_EXTERN uintptr_t JS_AotStackLimit(JSContext *ctx);
 JS_EXTERN int JS_AotFastArrayPush(JSContext *ctx, JSValueConst arr, JSValueConst val);
 JS_EXTERN JSValue JS_AotAwaitAttach(

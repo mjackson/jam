@@ -912,6 +912,7 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
         jam_qjs_context_free(wrap);
         return NULL;
     }
+    JS_AotProtoEpochSeal(ctx);
     return wrap;
 }
 
