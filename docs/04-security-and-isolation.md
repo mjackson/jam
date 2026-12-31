@@ -9,7 +9,9 @@
 | Tampered or malformed `.jam` binary | Pure-Blood `JAM1` verifier + SHA-256 integrity check before load; zero `dlopen` or relocations | Worker spawn refused at startup |
 | Malicious `package.json` install/build scripts | Automatic `package.json` security check (blocks risky install/build scripts) when compiling sources (`jam serve` / `jam build`) | Build fails before emitting `.jam` |
 | Bundler path traversal via symlinks | Safe module resolution (blocks symlinks from escaping the project directory) when compiling sources (`jam serve` / `jam build`) | Build fails |
-| Direct host filesystem or network access | No OS/FS/net APIs exposed to workers; Linux `seccomp-bpf` allowlist and namespaces | Denied by runtime / kernel |
+| Direct host filesystem or network access | No OS/FS/net APIs exposed to workers; Linux `seccomp-bpf` allowlist and namespaces; outbound `fetch()` denied by default unless allowed by `outbound` policy | Denied by runtime / kernel |
+| SSRF / DNS rebinding via outbound `fetch()` | Pure-Blood IPv4/IPv6 classifier, pinned-IP TCP connects, and per-hop redirect re-validation in the host proxy (`allow_private_ips: false` by default) | Request rejected (`TypeError: fetch failed`) |
+| Credential leakage via outbound auth headers | `outbound.inject_headers` applies in the host process on HTTPS origins only; `Authorization`, `Proxy-Authorization`, `Cookie`, and injected headers are stripped on cross-origin redirects | Secrets never enter worker memory |
 | Process spawning (`fork`, `execve`, `clone`) | Blocked by worker isolation and Linux `seccomp-bpf` allowlist | Denied by kernel |
 | Infinite loop or stalled handler | CPU and wall-clock timeouts plus hard host watchdog | HTTP `408` (`JamTimeoutError`) |
 | Runaway per-request allocation | Bounded per-request memory arena (default `8 MB`) + QuickJS heap limits | HTTP `507` (`JamMemoryLimitError`) |
@@ -33,7 +35,7 @@ Every worker runs inside a dedicated OS process forked from a clean, pre-warmed 
 
 ## Memory-Safety Boundary
 
-`jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code under `packages/runtime/c/` is restricted to a small, explicitly allowlisted set of OS/sandbox, QuickJS-NG, and AOT ABI adapters enforced on every build by `scripts/check_c.py` (`clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
+`jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, outbound egress policy/codec, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code under `packages/runtime/c/` is restricted to a small, explicitly allowlisted set of OS/sandbox, OpenSSL 3 (`crypto`/`ssl`), QuickJS-NG, and AOT ABI adapters enforced on every build by `scripts/check_c.py` (`clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
 
 ---
 

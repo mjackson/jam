@@ -67,6 +67,35 @@ Incoming requests are routed by normalized `Host` header (case-insensitive, port
 3. If `strip_prefix: true` is set on the matched route, the prefix is stripped before forwarding (preserving the query string and guaranteeing a leading `/`).
 4. Unmatched requests fall back to the worker marked `"default": true`, or return `404 Not Found`.
 
+## Outbound Egress and Custom CA Certificates
+
+Outbound `fetch()` calls are **denied by default**. Configure `outbound` and `ca_certs` at the top level (inherited by workers) or per worker in `jam.json`:
+
+```jsonc
+{
+  "ca_certs": ["certs/internal-ca.pem"],
+  "outbound": {
+    "allow": ["api.example.com", "*.partner.example.com:443"],
+    "deny": ["internal.example.com"],
+    "allow_private_ips": false,
+    "max_redirects": 20,
+    "max_concurrent": 16,
+    "timeout": "15s",
+    "inject_headers": [
+      { "host": "api.example.com", "name": "Authorization", "value": "Bearer sk-example" }
+    ]
+  }
+}
+```
+
+- `allow` / `deny` — Hostname/port/wildcard rules (up to `256` entries each; deny rules always win; empty `allow` denies all outbound requests).
+- `allow_private_ips` — Defaults to `false`, blocking loopback, RFC 1918, CGNAT, link-local / cloud metadata (`169.254.0.0/16`), unspecified, multicast, IPv4-mapped/compatible, and NAT64 targets on every DNS lookup and redirect hop. Set to `true` only for trusted local testing.
+- `max_redirects` — Maximum redirects followed (default `20`, range `0`–`20`). Every redirect hop is re-validated against the outbound policy and SSRF classifier.
+- `max_concurrent` — Maximum concurrent outbound requests per tenant (default `16`, range `1`–`1024`). When running parallel `SO_REUSEPORT` reactors on Linux, this limit is partitioned across shards (minimum `1` per shard).
+- `timeout` — Per-subfetch deadline (default `15s`, range `1ms`–`10m`). Outbound response bodies are capped at `16mb`.
+- `inject_headers` — Host-injected HTTPS-only headers (up to `64` entries). Because injection happens in the host process, raw upstream credentials never enter worker memory, and sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, and injected headers) are stripped automatically on cross-origin redirects.
+- `ca_certs` — Optional array of PEM CA certificate bundle paths (up to `32` entries) loaded per tenant for outbound TLS verification (TLS 1.2+ with mandatory hostname verification).
+
 ## Sticky Worker Pooling & Runtime Limits
 
 - **Scale-to-zero, single-request isolation & sticky reuse:** Workers start from a clean, pre-warmed template process on first request and stay strictly isolated per tenant. Each warm worker executes at most one active inbound HTTP request at a time (sequential warm reuse across requests), while keeping framed IPC multiplexing for within-request async work. Faults (CPU/wall timeout, arena or QuickJS OOM, or leftover microtasks) recycle only the offending worker cleanly.

@@ -88,6 +88,34 @@ export default {
 
 `TextEncoderStream` handles UTF-16 surrogate pairs split across chunks, and `TextDecoderStream` handles multi-byte UTF-8/UTF-16 sequences split across chunks. Passing a locked `ReadableStream` to `new Response()` fails the request without poisoning the worker.
 
+## Outbound `fetch()` and `ctx.waitUntil()`
+
+Workers can call global `fetch(input, init)` to make outbound HTTP/1.1 and HTTPS requests proxied safely through the host process, including streaming request/response bodies (`duplex: "half"`), `data:` URLs, `AbortSignal`, and `redirect` modes (`"follow"`, `"manual"`, `"error"`). Outbound requests are **denied by default** until explicitly allowed in `jam.json` under `outbound` (see [Serving Workers](./03-serving-workers.md#outbound-egress-and-custom-ca-certificates)).
+
+The optional third parameter `ctx` provides `ctx.waitUntil(promise)` to run background work (such as logging or webhook delivery) after the HTTP response is sent to the client, bounded by `max_wall_time` (plus a 2 s host shutdown grace period):
+
+```ts
+export default {
+  async fetch(req: Request, _env: unknown, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
+    const upstream = await fetch("https://api.example.com/data", {
+      signal: AbortSignal.timeout(5000),
+    });
+
+    ctx.waitUntil(
+      fetch("https://audit.example.com/log", {
+        method: "POST",
+        body: JSON.stringify({ path: new URL(req.url, "http://localhost").pathname, status: upstream.status }),
+      }),
+    );
+
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: upstream.headers,
+    });
+  },
+};
+```
+
 ## Typed `async`/`await` for Pure AOT
 
 Single-file TypeScript workers that use straightforward typed logic compile straight to native machine code via LLVM (`mode=aot`), with zero QuickJS runtime overhead. Here is [`examples/aot-compute/worker.ts`](../examples/aot-compute/worker.ts):

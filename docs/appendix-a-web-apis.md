@@ -32,7 +32,7 @@ Every API below links to its MDN Web Docs reference. For Node.js compatibility s
 | | [`Response`](https://developer.mozilla.org/en-US/docs/Web/API/Response) | ✅ Supported | Full WHATWG `Response` with lazy body streams, `headers`, `ok`, `status`, `statusText`, `url`, `redirected`, `type`, `clone()`, `Response.json()`, `Response.redirect()`, `Response.error()`, and streaming `ReadableStream` bodies. |
 | | [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) / [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File) | ✅ Supported | `Blob`/`File` with `slice()`, `stream()` (byte stream + BYOB), `textStream()`, `text()`, `arrayBuffer()`, `bytes()`, `lastModified`, and `structuredClone()` support. |
 | | [`FormData`](https://developer.mozilla.org/en-US/docs/Web/API/FormData) | ✅ Supported | Full `FormData` supporting string and `Blob`/`File` entries, `multipart/form-data` (pure-Blood codec) and `application/x-www-form-urlencoded` serialization/parsing, and `Request`/`Response` `.formData()`. |
-| | [`fetch()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch) | ❌ Not supported | Outbound `fetch()` planned. |
+| | [`fetch()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch) | 🟡 Partial | Host-proxied outbound HTTP/1.1 & HTTPS with SSRF pinning, TLS 1.2+, streaming bodies, redirects, `data:` URLs, `AbortSignal`, and `ctx.waitUntil()` ([details](#fetch)). |
 | **Streams & Compression** | [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) / [`WritableStream`](https://developer.mozilla.org/en-US/docs/Web/API/WritableStream) / [`TransformStream`](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) | ✅ Supported | Default and BYOB readers, controllers, `tee()`, `pipeTo()` (with `AbortSignal`), `pipeThrough()`, `values()`/`[Symbol.asyncIterator]`, `ReadableStream.from()`, `autoAllocateChunkSize`, queuing strategies, and streaming `new Response(readableStream)`. |
 | | [`CompressionStream`](https://developer.mozilla.org/en-US/docs/Web/API/CompressionStream) / [`DecompressionStream`](https://developer.mozilla.org/en-US/docs/Web/API/DecompressionStream) | 🟡 Partial | Streaming `gzip` (RFC 1952), `deflate` (RFC 1950 zlib), and `deflate-raw` (RFC 1951) in pure Blood; `brotli` (RFC 7932) not yet implemented ([details](#compressionstream--decompressionstream)). |
 | **Events & Abort** | [`Event`](https://developer.mozilla.org/en-US/docs/Web/API/Event) / [`CustomEvent`](https://developer.mozilla.org/en-US/docs/Web/API/CustomEvent) / [`ErrorEvent`](https://developer.mozilla.org/en-US/docs/Web/API/ErrorEvent) / [`MessageEvent`](https://developer.mozilla.org/en-US/docs/Web/API/MessageEvent) / [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) | ✅ Supported | Supports `once`, `passive`, `signal`, `{ handleEvent }`, unforgeable `isTrusted`, `reportError()`, and `globalThis instanceof EventTarget`. |
@@ -46,6 +46,16 @@ Every API below links to its MDN Web Docs reference. For Node.js compatibility s
 | | [`Temporal`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal) | ❌ Not supported | Planned. |
 
 ## Partial Support Details
+
+### `fetch()`
+
+Reference: [`fetch()` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch)
+
+- **Supported:**
+  - Outbound HTTP/1.1 and HTTPS proxied through the host with TLS 1.2+, mandatory certificate/hostname verification, custom per-tenant `ca_certs`, DNS/IP SSRF pinning, default-deny `outbound` allow/deny policies, and HTTPS-only host-injected headers (`outbound.inject_headers`).
+  - Backpressure-driven streaming `Response.body` and `Request.body` (`duplex: "half"`), `data:` URLs, `redirect` modes (`"follow"`, `"manual"` returning `opaqueredirect`, `"error"`), `Response.url` / `Response.redirected` / `Response.type`, immediate and live `AbortSignal`, client-disconnect abort propagation, and `ctx.waitUntil(promise)` post-response drain.
+- **Not supported:**
+  - Outbound HTTP/2 or HTTP/3, cross-tenant connection pooling, browser CORS/CSP/SRI/referrer/cookie jar semantics, `blob:` URLs, and non-UTF-8/VT/FF control bytes in outbound HTTP headers (intentionally rejected for security).
 
 ### SubtleCrypto & CryptoKey
 
