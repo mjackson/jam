@@ -1,5 +1,6 @@
-// DOM Events (`Event`, `CustomEvent`, `EventTarget`) and Abort (`AbortController`, `AbortSignal`).
-// Pure precompiled TypeScript built on captured primordials (`ops._`) and flat timer/clock ops.
+// DOM Events (`Event`, `CustomEvent`, `ErrorEvent`, `MessageEvent`, `CloseEvent`,
+// `PromiseRejectionEvent`, `EventTarget`), global event handlers, and Abort (`AbortController`, `AbortSignal`).
+// Pure precompiled TypeScript built on captured primordials (`ops._`) and flat timer/clock/hook ops.
 
 (function (ops: any): void {
   "use strict";
@@ -8,15 +9,23 @@
   const _ObjectProto = W.ObjectProto;
   const _TypeError = W.TypeError;
   const _DOMException = W.DOMException;
+  const _String = W.String;
   const _Number = W.Number;
   const _isFinite = _Number.isFinite;
-  const _mathTrunc = Math.trunc;
+  const _mathTrunc = W.mathTrunc;
+  const _Array = W.Array;
   const _Set = W.Set;
   const _setAdd = W.setAdd;
   const _setHas = W.setHas;
   const _WeakMap = W.WeakMap;
   const _wmGet = W.wmGet;
   const _wmSet = W.wmSet;
+  const _WeakSet = W.WeakSet;
+  const _wsAdd = W.wsAdd;
+  const _wsHas = W.wsHas;
+  const _wsDelete = W.wsDelete;
+  const _objectCreate = W.objectCreate;
+  const _freeze = W.freeze;
   const _defineProperty = W.defineProperty;
   const _setProtoOf = W.setProtoOf;
   const _reflectConstruct = W.reflectConstruct;
@@ -26,16 +35,27 @@
 
   const _arrSet = W.arrSet;
   const _setFnMeta = W.setFnMeta;
+  const _checkGlobalThis = W.checkGlobalThis;
+  const _defineGlobalAccessor = W.defineGlobalAccessor;
+  const _defineGlobalMethod = W.defineGlobalMethod;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebAccessor = W.defineWebAccessor;
   const _defineWebMethod = W.defineWebMethod;
   const _defineWebConstant = W.defineWebConstant;
   const _toWebIDLString = W.toWebIDLString;
+  const _toUSVString = W.toUSVString;
+  const _toWebIDLBoolean = W.toWebIDLBoolean;
+  const _toWebIDLUnsignedShort = W.toWebIDLUnsignedShort;
+  const _toWebIDLUnsignedLong = W.toWebIDLUnsignedLong;
+  const _toWebIDLSequence = W.toWebIDLSequence;
   const _toWebIDLDictionary = W.toWebIDLDictionary;
+  const _isPromise = W.isPromise;
 
   const _opsClockMonoNs = ops.clockMonoNs;
   const _opsSetTimer = ops.setTimer;
+  const _opsQueueTask = ops.queueTask;
+  const _opsPushLog = ops.pushLog;
   const _bootMonoNs = _opsClockMonoNs();
 
   function nowTimeStamp(): number {
@@ -45,7 +65,7 @@
 
   // ---- Event & CustomEvent ----
   const _eventState = new _WeakMap();
-  const _trustedEventToken = Object.create(null);
+  const _trustedEventToken = _objectCreate(null);
 
   const _isTrustedGetter = function (this: any): boolean {
     const st = _wmGet(_eventState, this);
@@ -446,8 +466,9 @@
         evSt.inPassiveListener = entry.passive;
         try {
           invokeListener(entry, targetObj, event);
-        } catch (_err) {
-          // Per DOM dispatch, listener exceptions do not prevent subsequent listeners.
+        } catch (err) {
+          // Per DOM dispatch, report uncaught listener exceptions without stopping subsequent listeners.
+          reportException(err);
         } finally {
           evSt.inPassiveListener = prevPassive;
         }
@@ -613,6 +634,151 @@
   }
   _wmSet(_etState, _g, { listeners: [] });
 
+  // ---- Shared EventHandler IDL Attribute Helper (HTML §8.1.7.2) ----
+  const _eventHandlers = new _WeakMap();
+  const _errorEventState = new _WeakMap();
+
+  function getEventHandlerValue(target: any, eventType: string): any {
+    const map = _wmGet(_eventHandlers, target);
+    if (map === undefined) return null;
+    const slot = map[eventType];
+    return slot !== undefined ? slot.handler : null;
+  }
+
+  function setEventHandlerValue(
+    target: any,
+    etSt: any,
+    eventType: string,
+    val: any,
+    isOnError: boolean
+  ): void {
+    const fn = typeof val === "function" ? val : null;
+    if (fn !== null) {
+      let map = _wmGet(_eventHandlers, target);
+      if (map === undefined) {
+        map = _objectCreate(null);
+        _wmSet(_eventHandlers, target, map);
+      }
+      let slot = map[eventType];
+      if (slot === undefined) {
+        slot = { handler: fn, entry: null };
+        map[eventType] = slot;
+      } else {
+        slot.handler = fn;
+      }
+      if (slot.entry === null) {
+        const wrapper = function (this: any, ev: any): void {
+          const handler = slot.handler;
+          if (typeof handler !== "function") return;
+          const evSt = _wmGet(_eventState, ev);
+          let res: any;
+          if (isOnError) {
+            const errSt = _wmGet(_errorEventState, ev);
+            if (errSt !== undefined) {
+              res = _safeCall(
+                handler,
+                this,
+                errSt.message,
+                errSt.filename,
+                errSt.lineno,
+                errSt.colno,
+                errSt.error
+              );
+              if (res === true && evSt && evSt.cancelable && !evSt.inPassiveListener) {
+                evSt.defaultPrevented = true;
+              }
+              return;
+            }
+          }
+          res = _safeCall(handler, this, ev);
+          if (res === false && evSt && evSt.cancelable && !evSt.inPassiveListener) {
+            evSt.defaultPrevented = true;
+          }
+        };
+        const entry: any = {
+          type: eventType,
+          callback: wrapper,
+          capture: false,
+          passive: false,
+          once: false,
+          removed: false,
+          signal: undefined,
+          abortStep: null,
+        };
+        _arrSet(etSt.listeners, etSt.listeners.length, entry);
+        slot.entry = entry;
+      }
+    } else {
+      const map = _wmGet(_eventHandlers, target);
+      if (map === undefined) return;
+      const slot = map[eventType];
+      if (slot === undefined) return;
+      slot.handler = null;
+      if (slot.entry !== null) {
+        removeListenerEntry(etSt.listeners, slot.entry);
+        slot.entry = null;
+      }
+    }
+  }
+
+  function defineEventHandler(targetObjOrProto: any, eventType: string, opts?: any): void {
+    const propName = "on" + eventType;
+    const isGlobal = !!(opts && opts.isGlobal);
+    const isOnError = !!(opts && opts.isOnError);
+    const brandCheck =
+      opts && typeof opts.brandCheck === "function" ? opts.brandCheck : null;
+
+    if (isGlobal) {
+      const rawGet = function (this: any): any {
+        return getEventHandlerValue(this, eventType);
+      };
+      const rawSet = function (this: any, val: any): void {
+        const etSt = _wmGet(_etState, this);
+        if (etSt === undefined) throw new _TypeError("Illegal invocation");
+        setEventHandlerValue(this, etSt, eventType, val, isOnError);
+      };
+      if (targetObjOrProto === _g) {
+        _defineGlobalAccessor(propName, rawGet, rawSet);
+      } else {
+        const holder = {
+          g(this: any): any {
+            const self = _checkGlobalThis(this, propName);
+            return _safeCall(rawGet, self);
+          },
+          s(this: any, val: any): void {
+            const self = _checkGlobalThis(this, propName);
+            _safeCall(rawSet, self, val);
+          },
+        };
+        _defineWebAccessor(targetObjOrProto, propName, holder.g, holder.s);
+      }
+      return;
+    }
+
+    const holder = {
+      g(this: any): any {
+        if (brandCheck !== null && !brandCheck(this)) {
+          throw new _TypeError("Illegal invocation");
+        }
+        if (_wmGet(_etState, this) === undefined) {
+          throw new _TypeError("Illegal invocation");
+        }
+        return getEventHandlerValue(this, eventType);
+      },
+      s(this: any, val: any): void {
+        if (brandCheck !== null && !brandCheck(this)) {
+          throw new _TypeError("Illegal invocation");
+        }
+        const etSt = _wmGet(_etState, this);
+        if (etSt === undefined) {
+          throw new _TypeError("Illegal invocation");
+        }
+        setEventHandlerValue(this, etSt, eventType, val, isOnError);
+      },
+    };
+    _defineWebAccessor(targetObjOrProto, propName, holder.g, holder.s);
+  }
+
   // ---- AbortSignal & AbortController ----
   function AbortSignal(this: any): void {
     throw new _TypeError("Illegal constructor");
@@ -635,8 +801,6 @@
       sourceSignals: new _Set(),
       dependentSignals: [],
       abortSteps: [],
-      onabort: null,
-      onabortWrapper: null,
     });
     return sig;
   }
@@ -717,44 +881,13 @@
     return st.reason;
   });
 
-  _defineWebAccessor(
-    AbortSignal.prototype,
-    "onabort",
-    function (this: any): any {
-      const st = _wmGet(_signalState, this);
-      if (st === undefined) throw new _TypeError("Illegal invocation");
-      return st.onabort;
-    },
-    function (this: any, val: any): void {
-      const st = _wmGet(_signalState, this);
-      if (st === undefined) throw new _TypeError("Illegal invocation");
-      if (typeof val === "function") {
-        st.onabort = val;
-        if (st.onabortWrapper === null) {
-          const self = this;
-          const wrapper = function (ev: any): void {
-            const fn = st.onabort;
-            if (typeof fn === "function") {
-              _safeCall(fn, self, ev);
-            }
-          };
-          st.onabortWrapper = wrapper;
-          _safeCall(EventTarget.prototype.addEventListener, this, "abort", wrapper);
-        }
-      } else {
-        st.onabort = null;
-        if (st.onabortWrapper !== null) {
-          _safeCall(
-            EventTarget.prototype.removeEventListener,
-            this,
-            "abort",
-            st.onabortWrapper
-          );
-          st.onabortWrapper = null;
-        }
-      }
-    }
-  );
+  function isAbortSignal(v: any): boolean {
+    return _wmGet(_signalState, v) !== undefined;
+  }
+
+  defineEventHandler(AbortSignal.prototype, "abort", {
+    brandCheck: isAbortSignal,
+  });
 
   _defineWebMethod(
     AbortSignal.prototype,
@@ -923,8 +1056,7 @@
   );
 
   // ---- ErrorEvent & reportError ----
-  const _errorEventState = new _WeakMap();
-  const _trustedErrorEventToken = Object.create(null);
+  const _trustedErrorEventToken = _objectCreate(null);
 
   function ErrorEvent(this: any): any {
     if (!new.target) {
@@ -949,19 +1081,24 @@
         "Failed to construct 'ErrorEvent': 1 argument required, but only 0 present."
       );
     }
-    const initArgs = arguments.length >= 2 ? [arguments[0], arguments[1]] : [arguments[0]];
-    const self = _reflectConstruct(Event, initArgs, new.target);
+    const typeStr = _toWebIDLString(arguments[0]);
     const init =
       arguments.length >= 2 ? _toWebIDLDictionary(arguments[1], "ErrorEvent") : null;
+    const self = _reflectConstruct(
+      Event,
+      arguments.length >= 2 ? [typeStr, init] : [typeStr],
+      new.target
+    );
+    // Read ErrorEventInit members in lexicographical order: colno, error, filename, lineno, message.
+    const colno =
+      init && init.colno !== undefined ? _toWebIDLUnsignedLong(init.colno) : 0;
+    const error = init && init.error !== undefined ? init.error : null;
+    const filename =
+      init && init.filename !== undefined ? _toUSVString(init.filename) : "";
+    const lineno =
+      init && init.lineno !== undefined ? _toWebIDLUnsignedLong(init.lineno) : 0;
     const message =
       init && init.message !== undefined ? _toWebIDLString(init.message) : "";
-    const filename =
-      init && init.filename !== undefined ? _toWebIDLString(init.filename) : "";
-    const lineno =
-      init && init.lineno !== undefined ? (_Number(init.lineno) >>> 0) : 0;
-    const colno =
-      init && init.colno !== undefined ? (_Number(init.colno) >>> 0) : 0;
-    const error = init && init.error !== undefined ? init.error : null;
     _wmSet(_errorEventState, self, { message, filename, lineno, colno, error });
     return self;
   }
@@ -1000,28 +1137,400 @@
     return st.error;
   });
 
-  function reportException(err: any): void {
-    let msg = "";
-    try {
-      if (err !== null && typeof err === "object" && "message" in err) {
-        msg = W.String(err.message);
-      } else {
-        msg = W.String(err);
+  // ---- MessageEvent ----
+  const _messageEventState = new _WeakMap();
+  const _trustedMessageEventToken = _objectCreate(null);
+
+  if (typeof W.isMessagePort !== "function") {
+    W.isMessagePort = function (_v: any): boolean {
+      return false;
+    };
+  }
+
+  function validateMessagePort(v: any): any {
+    if (typeof W.isMessagePort === "function" && W.isMessagePort(v)) {
+      return v;
+    }
+    throw new _TypeError("Failed to convert value to 'MessagePort'.");
+  }
+
+  function validateMessageEventSource(v: any, fnName: string): any {
+    if (v === null || v === undefined) return null;
+    if (typeof W.isMessagePort === "function" && W.isMessagePort(v)) {
+      return v;
+    }
+    throw new _TypeError(
+      "Failed to execute '" +
+        fnName +
+        "': The provided value is not of type '(MessagePort or ServiceWorker or WindowProxy)'."
+    );
+  }
+
+  function MessageEvent(this: any): any {
+    if (!new.target) {
+      throw new _TypeError("Failed to construct 'MessageEvent': Please use the 'new' operator.");
+    }
+    if (arguments.length >= 2 && arguments[0] === _trustedMessageEventToken) {
+      const info = arguments[1];
+      const self = _reflectConstruct(Event, [_trustedEventToken, info.type], new.target);
+      _wmSet(_messageEventState, self, {
+        data: info.data,
+        origin: info.origin,
+        lastEventId: info.lastEventId,
+        source: info.source,
+        ports: info.ports,
+      });
+      return self;
+    }
+    if (arguments.length < 1) {
+      throw new _TypeError(
+        "Failed to construct 'MessageEvent': 1 argument required, but only 0 present."
+      );
+    }
+    const typeStr = _toWebIDLString(arguments[0]);
+    const init =
+      arguments.length >= 2 ? _toWebIDLDictionary(arguments[1], "MessageEvent") : null;
+    const self = _reflectConstruct(
+      Event,
+      arguments.length >= 2 ? [typeStr, init] : [typeStr],
+      new.target
+    );
+    // Read MessageEventInit members in lexicographical order: data, lastEventId, origin, ports, source.
+    const data = init && init.data !== undefined ? init.data : null;
+    const lastEventId =
+      init && init.lastEventId !== undefined ? _toWebIDLString(init.lastEventId) : "";
+    const origin =
+      init && init.origin !== undefined ? _toUSVString(init.origin) : "";
+    const ports =
+      init && init.ports !== undefined
+        ? _freeze(_toWebIDLSequence(init.ports, "MessageEvent", validateMessagePort))
+        : _freeze(new _Array());
+    const source =
+      init && init.source !== undefined && init.source !== null
+        ? validateMessageEventSource(init.source, "MessageEvent")
+        : null;
+    _wmSet(_messageEventState, self, { data, origin, lastEventId, source, ports });
+    return self;
+  }
+  _setProtoOf(MessageEvent, Event);
+  _defineWebInterface(MessageEvent, "MessageEvent", Event.prototype);
+  _defineProperty(MessageEvent, "length", {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  _defineWebGetter(MessageEvent.prototype, "data", function (this: any): any {
+    const st = _wmGet(_messageEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.data;
+  });
+  _defineWebGetter(MessageEvent.prototype, "origin", function (this: any): string {
+    const st = _wmGet(_messageEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.origin;
+  });
+  _defineWebGetter(MessageEvent.prototype, "lastEventId", function (this: any): string {
+    const st = _wmGet(_messageEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.lastEventId;
+  });
+  _defineWebGetter(MessageEvent.prototype, "source", function (this: any): any {
+    const st = _wmGet(_messageEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.source;
+  });
+  _defineWebGetter(MessageEvent.prototype, "ports", function (this: any): any[] {
+    const st = _wmGet(_messageEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.ports;
+  });
+
+  _defineWebMethod(
+    MessageEvent.prototype,
+    "initMessageEvent",
+    function (
+      this: any,
+      type: any,
+      bubbles: any,
+      cancelable: any,
+      data: any,
+      origin: any,
+      lastEventId: any,
+      source: any,
+      ports: any
+    ): void {
+      const st = _wmGet(_messageEventState, this);
+      const evSt = _wmGet(_eventState, this);
+      if (st === undefined || evSt === undefined) throw new _TypeError("Illegal invocation");
+      if (arguments.length < 1) {
+        throw new _TypeError(
+          "Failed to execute 'initMessageEvent' on 'MessageEvent': 1 argument required, but only 0 present."
+        );
       }
-    } catch (_e) {
-      msg = "";
-    }
-    const ev = new ErrorEvent(_trustedErrorEventToken, {
-      message: msg,
-      filename: "",
-      lineno: 0,
-      colno: 0,
-      error: err,
+      const typeStr = _toWebIDLString(type);
+      const bubblesVal = _toWebIDLBoolean(bubbles);
+      const cancelableVal = _toWebIDLBoolean(cancelable);
+      const dataVal = arguments.length >= 4 && data !== undefined ? data : null;
+      const originVal = arguments.length >= 5 && origin !== undefined ? _toUSVString(origin) : "";
+      const lastEventIdVal =
+        arguments.length >= 6 && lastEventId !== undefined ? _toWebIDLString(lastEventId) : "";
+      const sourceVal =
+        arguments.length >= 7 && source !== undefined && source !== null
+          ? validateMessageEventSource(source, "initMessageEvent")
+          : null;
+      const portsVal =
+        arguments.length >= 8 && ports !== undefined
+          ? _freeze(_toWebIDLSequence(ports, "initMessageEvent", validateMessagePort))
+          : _freeze(new _Array());
+      if (evSt.dispatchFlag) return;
+      evSt.type = typeStr;
+      evSt.bubbles = bubblesVal;
+      evSt.cancelable = cancelableVal;
+      evSt.stopPropagationFlag = false;
+      evSt.stopImmediatePropagationFlag = false;
+      evSt.defaultPrevented = false;
+      evSt.isTrusted = false;
+      evSt.target = null;
+      st.data = dataVal;
+      st.origin = originVal;
+      st.lastEventId = lastEventIdVal;
+      st.source = sourceVal;
+      st.ports = portsVal;
+    },
+    1
+  );
+
+  function createTrustedMessageEvent(
+    type: string,
+    data: any,
+    origin?: string,
+    lastEventId?: string,
+    source?: any,
+    frozenPorts?: any[]
+  ): any {
+    const ports = frozenPorts !== undefined ? _freeze(frozenPorts) : _freeze(new _Array());
+    return new MessageEvent(_trustedMessageEventToken, {
+      type,
+      data: data !== undefined ? data : null,
+      origin: origin !== undefined ? origin : "",
+      lastEventId: lastEventId !== undefined ? lastEventId : "",
+      source: source !== undefined ? source : null,
+      ports,
     });
-    const etSt = _wmGet(_etState, _g);
-    if (etSt) {
-      dispatchEventInternal(_g, etSt, ev);
+  }
+
+  // ---- CloseEvent ----
+  const _closeEventState = new _WeakMap();
+
+  function CloseEvent(this: any): any {
+    if (!new.target) {
+      throw new _TypeError("Failed to construct 'CloseEvent': Please use the 'new' operator.");
     }
+    if (arguments.length < 1) {
+      throw new _TypeError(
+        "Failed to construct 'CloseEvent': 1 argument required, but only 0 present."
+      );
+    }
+    const typeStr = _toWebIDLString(arguments[0]);
+    const init =
+      arguments.length >= 2 ? _toWebIDLDictionary(arguments[1], "CloseEvent") : null;
+    const self = _reflectConstruct(
+      Event,
+      arguments.length >= 2 ? [typeStr, init] : [typeStr],
+      new.target
+    );
+    // Read CloseEventInit members in lexicographical order: code, reason, wasClean.
+    const code = init && init.code !== undefined ? _toWebIDLUnsignedShort(init.code) : 0;
+    const reason = init && init.reason !== undefined ? _toUSVString(init.reason) : "";
+    const wasClean =
+      init && init.wasClean !== undefined ? _toWebIDLBoolean(init.wasClean) : false;
+    _wmSet(_closeEventState, self, { wasClean, code, reason });
+    return self;
+  }
+  _setProtoOf(CloseEvent, Event);
+  _defineWebInterface(CloseEvent, "CloseEvent", Event.prototype);
+  _defineProperty(CloseEvent, "length", {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  _defineWebGetter(CloseEvent.prototype, "wasClean", function (this: any): boolean {
+    const st = _wmGet(_closeEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.wasClean;
+  });
+  _defineWebGetter(CloseEvent.prototype, "code", function (this: any): number {
+    const st = _wmGet(_closeEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.code;
+  });
+  _defineWebGetter(CloseEvent.prototype, "reason", function (this: any): string {
+    const st = _wmGet(_closeEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.reason;
+  });
+
+  // ---- PromiseRejectionEvent ----
+  const _promiseRejectionEventState = new _WeakMap();
+  const _trustedPromiseRejectionEventToken = _objectCreate(null);
+
+  function PromiseRejectionEvent(this: any): any {
+    if (!new.target) {
+      throw new _TypeError(
+        "Failed to construct 'PromiseRejectionEvent': Please use the 'new' operator."
+      );
+    }
+    if (arguments.length >= 2 && arguments[0] === _trustedPromiseRejectionEventToken) {
+      const info = arguments[1];
+      const self = _reflectConstruct(Event, [_trustedEventToken, info.type], new.target);
+      const evSt = _wmGet(_eventState, self);
+      if (evSt) evSt.cancelable = !!info.cancelable;
+      _wmSet(_promiseRejectionEventState, self, {
+        promise: info.promise,
+        reason: info.reason,
+      });
+      return self;
+    }
+    if (arguments.length < 2) {
+      throw new _TypeError(
+        "Failed to construct 'PromiseRejectionEvent': 2 arguments required, but only " +
+          arguments.length +
+          " present."
+      );
+    }
+    const typeStr = _toWebIDLString(arguments[0]);
+    const rawInit = arguments[1];
+    if (rawInit === undefined || rawInit === null) {
+      throw new _TypeError(
+        "Failed to construct 'PromiseRejectionEvent': Failed to read the 'promise' property from 'PromiseRejectionEventInit': Required member is undefined."
+      );
+    }
+    if (typeof rawInit !== "object" && typeof rawInit !== "function") {
+      throw new _TypeError(
+        "Failed to construct 'PromiseRejectionEvent': The provided value is not of type 'PromiseRejectionEventInit'."
+      );
+    }
+    const self = _reflectConstruct(Event, [typeStr, rawInit], new.target);
+    // Read PromiseRejectionEventInit members in lexicographical order: promise, reason.
+    const promise = rawInit.promise;
+    if (!_isPromise(promise)) {
+      throw new _TypeError(
+        "Failed to construct 'PromiseRejectionEvent': Failed to read the 'promise' property from 'PromiseRejectionEventInit': Value is not a Promise."
+      );
+    }
+    const reason = rawInit.reason;
+    _wmSet(_promiseRejectionEventState, self, { promise, reason });
+    return self;
+  }
+  _setProtoOf(PromiseRejectionEvent, Event);
+  _defineWebInterface(PromiseRejectionEvent, "PromiseRejectionEvent", Event.prototype);
+  _defineProperty(PromiseRejectionEvent, "length", {
+    value: 2,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  _defineWebGetter(PromiseRejectionEvent.prototype, "promise", function (this: any): any {
+    const st = _wmGet(_promiseRejectionEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.promise;
+  });
+  _defineWebGetter(PromiseRejectionEvent.prototype, "reason", function (this: any): any {
+    const st = _wmGet(_promiseRejectionEventState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return st.reason;
+  });
+
+  // ---- Exception Reporting & Promise Rejection Lifecycle ----
+  function safeDiagnosticString(val: any): string {
+    try {
+      if (val !== null && typeof val === "object") {
+        if ("stack" in val && typeof val.stack === "string" && val.stack.length > 0) {
+          return val.stack;
+        }
+        if ("message" in val && val.message !== undefined) {
+          const name = "name" in val && val.name !== undefined ? _String(val.name) : "Error";
+          return name + ": " + _String(val.message);
+        }
+      }
+      return _String(val);
+    } catch (_e) {
+      return "[unprintable error]";
+    }
+  }
+
+  let _inReportException = false;
+
+  function reportException(err: any): boolean {
+    if (_inReportException) {
+      if (typeof _opsPushLog === "function") {
+        try {
+          _opsPushLog(3, "Uncaught exception: " + safeDiagnosticString(err));
+        } catch (_e) {
+          // Ignore logging failure during re-entrant exception reporting.
+        }
+      }
+      return false;
+    }
+    _inReportException = true;
+    try {
+      let msg = "";
+      let filename = "";
+      let lineno = 0;
+      let colno = 0;
+      try {
+        if (err !== null && typeof err === "object") {
+          if ("message" in err && err.message !== undefined) {
+            msg = _String(err.message);
+          } else {
+            msg = _String(err);
+          }
+          if ("fileName" in err && typeof err.fileName === "string") {
+            filename = err.fileName;
+          } else if ("filename" in err && typeof err.filename === "string") {
+            filename = err.filename;
+          }
+          if ("lineNumber" in err && typeof err.lineNumber === "number") {
+            lineno = err.lineNumber >>> 0;
+          } else if ("lineno" in err && typeof err.lineno === "number") {
+            lineno = err.lineno >>> 0;
+          }
+          if ("columnNumber" in err && typeof err.columnNumber === "number") {
+            colno = err.columnNumber >>> 0;
+          } else if ("colno" in err && typeof err.colno === "number") {
+            colno = err.colno >>> 0;
+          }
+        } else {
+          msg = _String(err);
+        }
+      } catch (_e) {
+        msg = "";
+      }
+      const ev = new ErrorEvent(_trustedErrorEventToken, {
+        message: msg,
+        filename,
+        lineno,
+        colno,
+        error: err,
+      });
+      const etSt = _wmGet(_etState, _g);
+      if (etSt) {
+        dispatchEventInternal(_g, etSt, ev);
+      }
+      const evSt = _wmGet(_eventState, ev);
+      return evSt ? evSt.defaultPrevented : false;
+    } finally {
+      _inReportException = false;
+    }
+  }
+
+  if (typeof ops.setErrorReportHook === "function") {
+    ops.setErrorReportHook(reportException);
   }
 
   function reportError(e: any): void {
@@ -1032,20 +1541,120 @@
     }
     reportException(e);
   }
-  _setFnMeta(reportError, "reportError", 1);
-  W.defineGlobal("reportError", reportError);
+  _defineGlobalMethod("reportError", reportError, 1);
 
-  // Publish helpers on private `ops._` for Streams / Fetch / timers in later PRs.
+  const _pendingRejections: any[] = [];
+  const _notifiedUnhandled = new _WeakSet();
+
+  function removePendingRejection(promise: any): boolean {
+    const len = _pendingRejections.length;
+    for (let i = 0; i < len; i++) {
+      if (_pendingRejections[i].promise === promise) {
+        for (let j = i; j + 1 < len; j++) {
+          _pendingRejections[j] = _pendingRejections[j + 1];
+        }
+        _pendingRejections.length = len - 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function handlePromiseRejectionHook(promise: any, reason: any, kind: number): void {
+    if (kind === 0) {
+      // Unhandled rejection observed during this checkpoint.
+      for (let i = 0; i < _pendingRejections.length; i++) {
+        if (_pendingRejections[i].promise === promise) return;
+      }
+      _arrSet(_pendingRejections, _pendingRejections.length, { promise, reason });
+      return;
+    }
+    if (kind === 1) {
+      // Rejection was handled.
+      if (removePendingRejection(promise)) {
+        // Handled before the microtask checkpoint notified listeners; suppress both events.
+        return;
+      }
+      if (_wsHas(_notifiedUnhandled, promise)) {
+        _wsDelete(_notifiedUnhandled, promise);
+        if (typeof _opsQueueTask === "function") {
+          try {
+            _opsQueueTask(function (): void {
+              const etSt = _wmGet(_etState, _g);
+              if (!etSt) return;
+              const ev = new PromiseRejectionEvent(_trustedPromiseRejectionEventToken, {
+                type: "rejectionhandled",
+                promise,
+                reason,
+                cancelable: false,
+              });
+              dispatchEventInternal(_g, etSt, ev);
+            });
+          } catch (_e) {
+            // Do not abort microtask checkpoint if scheduler task queue is unavailable.
+          }
+        }
+      }
+      return;
+    }
+    if (kind === -1) {
+      // Microtask checkpoint end: drain pending unhandled rejections.
+      if (_pendingRejections.length === 0) return;
+      const batch: any[] = [];
+      for (let i = 0; i < _pendingRejections.length; i++) {
+        _arrSet(batch, i, _pendingRejections[i]);
+      }
+      _pendingRejections.length = 0;
+      const etSt = _wmGet(_etState, _g);
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i];
+        _wsAdd(_notifiedUnhandled, item.promise);
+        const ev = new PromiseRejectionEvent(_trustedPromiseRejectionEventToken, {
+          type: "unhandledrejection",
+          promise: item.promise,
+          reason: item.reason,
+          cancelable: true,
+        });
+        if (etSt) {
+          dispatchEventInternal(_g, etSt, ev);
+        }
+        const evSt = _wmGet(_eventState, ev);
+        if (!evSt || !evSt.defaultPrevented) {
+          if (typeof _opsPushLog === "function") {
+            try {
+              _opsPushLog(3, "Unhandled promise rejection: " + safeDiagnosticString(item.reason));
+            } catch (_e) {
+              // Ignore logging failure.
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (typeof ops.setPromiseRejectionHook === "function") {
+    ops.setPromiseRejectionHook(handlePromiseRejectionHook);
+  }
+
+  // Install global event handlers on globalThis (HTML §8.1.7.2).
+  defineEventHandler(_g, "error", { isGlobal: true, isOnError: true });
+  defineEventHandler(_g, "unhandledrejection", { isGlobal: true });
+  defineEventHandler(_g, "rejectionhandled", { isGlobal: true });
+
+  // Publish helpers on private `ops._` for Streams / Fetch / timers / MessageChannel / PerformanceObserver.
   W.Event = Event;
   W.CustomEvent = CustomEvent;
   W.ErrorEvent = ErrorEvent;
+  W.MessageEvent = MessageEvent;
+  W.CloseEvent = CloseEvent;
+  W.PromiseRejectionEvent = PromiseRejectionEvent;
   W.EventTarget = EventTarget;
   W.AbortController = AbortController;
   W.AbortSignal = AbortSignal;
+  W.defineEventHandler = defineEventHandler;
   W.reportException = reportException;
-  W.isAbortSignal = function (v: any): boolean {
-    return _wmGet(_signalState, v) !== undefined;
-  };
+  W.createTrustedMessageEvent = createTrustedMessageEvent;
+  W.isAbortSignal = isAbortSignal;
   W.addAbortStep = function (signal: any, step: any): void {
     const sigSt = _wmGet(_signalState, signal);
     if (sigSt) _arrPush(sigSt.abortSteps, step);

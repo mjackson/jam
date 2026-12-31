@@ -105,15 +105,21 @@
   }
 
   function uponPromise(p: any, onFulfilled: any, onRejected: any): any {
-    return _promiseThen(p, onFulfilled, onRejected);
+    const out = _promiseThen(p, onFulfilled, onRejected);
+    setPromiseIsHandledToTrue(out);
+    return out;
   }
 
   function uponFulfillment(p: any, onFulfilled: any): any {
-    return _promiseThen(p, onFulfilled, undefined);
+    const out = _promiseThen(p, onFulfilled, noop);
+    setPromiseIsHandledToTrue(out);
+    return out;
   }
 
   function uponRejection(p: any, onRejected: any): any {
-    return _promiseThen(p, undefined, onRejected);
+    const out = _promiseThen(p, undefined, onRejected);
+    setPromiseIsHandledToTrue(out);
+    return out;
   }
 
   function transformPromiseWith(p: any, fulfillmentHandler?: any, rejectionHandler?: any): any {
