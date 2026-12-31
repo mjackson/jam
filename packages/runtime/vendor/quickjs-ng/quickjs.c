@@ -1280,6 +1280,10 @@ struct JSObject {
     } u;
     /* byte sizes: 40/48/72 */
 };
+#if INTPTR_MAX == INT64_MAX
+_Static_assert(sizeof(JSGCObjectHeader) == 16 && offsetof(JSObject, class_id) == 18,
+               "JSObject bitfield byte 17 (is_HTMLDDA) layout lock");
+#endif
 
 typedef struct JSCallSiteData {
     JSValue filename;
