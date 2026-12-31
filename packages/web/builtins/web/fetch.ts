@@ -1602,6 +1602,88 @@
     return _wmGet(_hdrState, v) !== undefined || _wmGet(_reqState, v) !== undefined || _wmGet(_resState, v) !== undefined;
   });
 
+  // Private inbound `(req, env, ctx)` dispatch & response extraction bridge (never exposed on globalThis).
+  const _opsSetInboundDispatch = ops.setInboundDispatch;
+  if (typeof _opsSetInboundDispatch === "function") {
+    const defData = (obj: any, key: string, val: any): void => {
+      _defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+    };
+    const noopWaitUntil = (_p: any): void => {};
+    const inboundDispatch = (entry: any, fetchFn: any, method: string, url: string, bodyStr: string): any => {
+      const req = _objectCreate(_ObjectProto);
+      defData(req, "url", url);
+      defData(req, "method", method);
+      defData(req, "body", bodyStr);
+      defData(req, "headers", createHeaders("none"));
+      const env = _objectCreate(null);
+      const ctx = _objectCreate(_ObjectProto);
+      defData(ctx, "waitUntil", noopWaitUntil);
+      return _safeCall(fetchFn, entry, req, env, ctx);
+    };
+    const inboundExtract = (res: any): any => {
+      const out = _objectCreate(null);
+      let status = 200;
+      let ct = "text/plain;charset=UTF-8";
+      const isObj = res !== null && (typeof res === "object" || typeof res === "function");
+      const rSt = isObj ? _wmGet(_resState, res) : undefined;
+      if (rSt !== undefined) {
+        status = rSt.status > 0 ? rSt.status : 200;
+        const hct = hdrGetInternal(rSt.headersState, "content-type");
+        if (hct !== null && hct.length > 0) ct = hct;
+        const bo = rSt.bodyObj;
+        out.status = status;
+        out.ct = ct;
+        if (!bo) {
+          out.body = "";
+        } else if (bo.rawHint !== undefined) {
+          out.body = bo.rawHint;
+        } else if (bo.stream && typeof bo.stream === "object" && _hasOwn(bo.stream, "__jamStreamPull") && typeof bo.stream.__jamStreamPull === "function") {
+          out.isStream = true;
+          out.streamObj = bo.stream;
+          out.pullFn = bo.stream.__jamStreamPull;
+        } else {
+          out.body = "";
+        }
+        return out;
+      }
+      if (isObj) {
+        const stVal = res.status;
+        if (typeof stVal === "number" && stVal > 0) status = stVal | 0;
+        const hdrs = res.headers;
+        if (hdrs !== null && (typeof hdrs === "object" || typeof hdrs === "function")) {
+          const getFn = hdrs.get;
+          if (typeof getFn === "function") {
+            const hv = _safeCall(getFn, hdrs, "content-type");
+            if (typeof hv === "string" && hv.length > 0) ct = hv;
+          }
+        }
+        let bodyVal: any = _hasOwn(res, "__jamRawBody") ? res.__jamRawBody : undefined;
+        if (bodyVal === undefined) {
+          bodyVal = res.body;
+          if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function") && _hasOwn(bodyVal, "__jamRawBody")) {
+            const raw2 = bodyVal.__jamRawBody;
+            if (raw2 !== undefined) bodyVal = raw2;
+          }
+        }
+        out.status = status;
+        out.ct = ct;
+        if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function") && _hasOwn(bodyVal, "__jamStreamPull") && typeof bodyVal.__jamStreamPull === "function") {
+          out.isStream = true;
+          out.streamObj = bodyVal;
+          out.pullFn = bodyVal.__jamStreamPull;
+        } else {
+          out.body = bodyVal === undefined ? res : (bodyVal === null ? "" : bodyVal);
+        }
+        return out;
+      }
+      out.status = 200;
+      out.ct = ct;
+      out.body = res;
+      return out;
+    };
+    _opsSetInboundDispatch(inboundDispatch, inboundExtract);
+  }
+
   // Expose on private `ops._` for host integration.
   W.Headers = Headers;
   W.Request = Request;

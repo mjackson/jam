@@ -9,6 +9,8 @@
 #define WEB_OPS_MAX_BYTES (16u * 1024u * 1024u)
 #define WEB_OPS_COARSEN_NS 100000ull
 
+extern void jam_qjs_set_inbound_dispatch(JSContext *js_ctx, JSValueConst dispatch_fn, JSValueConst extract_fn);
+
 static uint64_t g_math_rng_state = 0u;
 static uint64_t g_clock_epoch = 0u;
 static int64_t g_post_fork_wall_ms = 0;
@@ -744,7 +746,16 @@ static int eval_global_bytecode(JSContext *ctx, uint32_t idx, JSValueConst ops) 
     return 0;
 }
 
+static JSValue op_set_inbound_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
+        jam_qjs_set_inbound_dispatch(ctx, argv[0], (argc >= 2 && JS_IsFunction(ctx, argv[1])) ? argv[1] : JS_UNDEFINED);
+    }
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry kOpsFuncs[] = {
+    JS_CFUNC_DEF("setInboundDispatch", 2, op_set_inbound_dispatch),
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
     JS_CFUNC_DEF("clockEpoch", 0, op_clock_epoch),
