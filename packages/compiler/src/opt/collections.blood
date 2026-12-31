@@ -1,0 +1,1759 @@
+namespace jam_compiler
+
+// Stage 3.6: Typed Collections, Strings, JSON & WinterCG Web API Intrinsic Lowering Pass.
+// Pure, sound, verifier-enforced `SsaModule -> SsaModule` pass.
+//
+// Responsibilities:
+// 1. Homogeneous `Array<T>` & `TypedArray`/`DataView` specialization:
+//    - Lower non-escaping `ArrayNew` allocations from `.QuickJsHeap` to `.RequestArena`
+//      strictly when `esc_db` has a summary for the enclosing function (never fails open)
+//      and proves `.NoEscape` or `.ArgEscape` with non-`.Stack` tier.
+//    - Infer homogeneous `ArrayNew.elem` when a non-escaping `.Dynamic` array is only
+//      accessed by array ops and all writes share one `.Proven` element type.
+//    - Specialize `.Proven` `.Array` reads/writes/length/push (`IcGet("length") -> ArrayLen`,
+//      `IcGetElem -> ArrayGet`, `IcSetElem -> ArraySet`, `IcCallMethod("push") -> ArrayPush`),
+//      and emit real CFG `TypeGuard(.IsArray)` + `Narrow` diamonds for `.Hinted` `.Array` accesses.
+// 2. `Map<K,V>` / `Set<T>` / `String` / `JSON` / `TypedArray` / `DataView` / WinterCG Web API
+//    intrinsic lowering using `IntrinsicCatalog` from `sema/intrinsics.blood` (exact single-source
+//    `IntrinsicId`s, preserving `EFFECT_*` semantics and `block.unwind_target` on every block).
+//    Never fabricates `.Proven` provenance or rewrites unproven/dynamic receivers or mismatched arity.
+
+@derive(Copy)
+pub struct OptCollectionsStats {
+    pub arrays_tiered_arena: u64 = 0u64
+    pub array_ops_specialized: u64 = 0u64
+    pub typed_array_ops_specialized: u64 = 0u64
+    pub map_set_ops_specialized: u64 = 0u64
+    pub string_json_ops_specialized: u64 = 0u64
+    pub web_intrinsics_lowered: u64 = 0u64
+    pub guards_inserted: u64 = 0u64
+    pub skipped_unproven: u64 = 0u64
+}
+
+priv const OPT_COL_INTR_GLOBAL_GET: u32 = 0x10000u32
+priv const OPT_COL_INTR_GLOBAL_SET: u32 = 0x10001u32
+
+priv const OPT_COL_CAT_WEB: u8 = 0u8
+priv const OPT_COL_CAT_ARRAY: u8 = 1u8
+priv const OPT_COL_CAT_TYPED_ARRAY: u8 = 2u8
+priv const OPT_COL_CAT_MAP_SET: u8 = 3u8
+priv const OPT_COL_CAT_STR_JSON: u8 = 4u8
+
+priv const OPT_COL_SLOT_EMPTY: u8 = 0u8
+priv const OPT_COL_SLOT_SET: u8 = 1u8
+priv const OPT_COL_SLOT_POISON: u8 = 2u8
+
+@derive(Copy)
+priv struct OptColParamReq {
+    ty: SsaType
+    prov: TypeProvenance
+    rc: RcOwnership
+}
+
+priv struct OptColConstraints {
+    rc_free_vals: Set<u64> = Set.new()
+    rc_dup_vals: Set<u64> = Set.new()
+    cond_vals: Set<u64> = Set.new()
+    ret_used_vals: Set<u64> = Set.new()
+    field_set_kinds: Map<u64, Vec<u8>> = Map.new()
+    field_obj_shapes: Map<u64, Vec<u64>> = Map.new()
+    narrow_targets: Map<u64, Vec<SsaType>> = Map.new()
+    edge_reqs: Map<u64, Vec<OptColParamReq>> = Map.new()
+}
+
+priv struct OptColModGlobals {
+    has_eval: bool = false
+    has_dyn_global_set: bool = false
+    mutated_globals: Set<str> = Set.new()
+}
+
+priv struct OptColFnInfo {
+    val_tv: Map<u64, SsaTypedVal>
+    val_const_str: Map<u64, str>
+    val_global_ns: Map<u64, str>
+    val_builtin_class: Map<u64, str>
+    constraints: OptColConstraints
+    next_val: u64
+    next_bb_id: u64
+}
+
+priv enum OptColRewrite {
+    None,
+    Replace { inst: SsaInst },
+    GuardDiamond {
+        guard_src: u64,
+        guard_kind: SsaGuardKind,
+        narrow_ty: SsaType,
+        narrow_src_out: u64,
+        fast_inst: SsaInst,
+        slow_inst: SsaInst,
+        orig_dst: Option<u64>,
+        orig_tv: SsaTypedVal,
+    },
+}
+
+priv fn opt_col_elem_ssa_type(elem: SsaArrayElem) -> SsaType {
+    match elem {
+        .F64 => .F64,
+        .Str => .Str,
+        .Bool => .Bool,
+        .I32 => .I32,
+        .Struct { shape_id } => .Shape { shape_id },
+        .Dynamic => .Dynamic,
+    }
+}
+
+priv fn opt_col_elem_from_proven_ty(ty: SsaType) -> Option<SsaArrayElem> {
+    match ty {
+        .I32 => .Some(.I32),
+        .F64 => .Some(.F64),
+        .Bool => .Some(.Bool),
+        .Str => .Some(.Str),
+        .Shape { shape_id } => .Some(.Struct { shape_id }),
+        _ => .None,
+    }
+}
+
+priv fn opt_col_join_array_elem(a: SsaArrayElem, b: SsaArrayElem) -> SsaArrayElem {
+    if a == b { return a }
+    match (a, b) {
+        (.I32, .F64) | (.F64, .I32) => .F64,
+        _ => .Dynamic,
+    }
+}
+
+priv fn opt_col_val_matches_elem(tv: SsaTypedVal, elem: SsaArrayElem) -> bool {
+    match elem {
+        .Dynamic => true,
+        .I32 => tv.prov == .Proven && tv.ty == .I32,
+        .F64 => tv.prov == .Proven && (tv.ty == .F64 || tv.ty == .I32),
+        .Bool => tv.prov == .Proven && tv.ty == .Bool,
+        .Str => tv.prov == .Proven && tv.ty == .Str,
+        .Struct { shape_id } => tv.prov == .Proven && tv.ty == .Shape { shape_id },
+    }
+}
+
+priv fn opt_col_is_proven_numeric(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64)
+}
+
+priv fn opt_col_field_kind_matches(kind_tag: u8, ty: SsaType) -> bool {
+    match kind_tag {
+        0u8 => ty == .Bool,
+        1u8 => ty == .I32,
+        2u8 => ty == .F64,
+        3u8 => ty == .Str,
+        4u8 => true,
+        5u8 => ty is .Shape { .. } | .Null,
+        _ => false,
+    }
+}
+
+priv fn opt_col_web_kind_receiver(kind: SsaWebKind) -> Option<str> {
+    match kind {
+        .Url => .Some("URL"),
+        .UrlSearchParams => .Some("URLSearchParams"),
+        .Headers => .Some("Headers"),
+        .Request => .Some("Request"),
+        .Response => .Some("Response"),
+        .TextEncoder => .Some("TextEncoder"),
+        .TextDecoder => .Some("TextDecoder"),
+        .Uint8Array => .Some("Uint8Array"),
+        .Int32Array => .Some("Int32Array"),
+        .Float64Array => .Some("Float64Array"),
+        .DataView => .Some("DataView"),
+        .RegExp | .JsonVal | .Error | .Unknown => .None,
+    }
+}
+
+priv fn opt_col_is_builtin_class_name(name: str) -> bool {
+    name == "Map"
+        || name == "Set"
+        || name == "URL"
+        || name == "URLSearchParams"
+        || name == "Headers"
+        || name == "Request"
+        || name == "Response"
+        || name == "TextEncoder"
+        || name == "TextDecoder"
+        || name == "Uint8Array"
+        || name == "Int32Array"
+        || name == "Float64Array"
+        || name == "DataView"
+}
+
+priv fn opt_col_is_static_namespace(name: str) -> bool {
+    name == "JSON"
+        || name == "Math"
+        || name == "Number"
+        || name == "Object"
+        || name == "Array"
+        || name == "String"
+        || name == "URL"
+        || name == "Response"
+        || name == "crypto"
+        || name == "crypto.subtle"
+        || name == "performance"
+        || name == "Date"
+        || name == "console"
+        || name == "Promise"
+        || name == "Map"
+        || name == "Set"
+        || name == "URLSearchParams"
+        || name == "Headers"
+        || name == "Request"
+        || name == "TextEncoder"
+        || name == "TextDecoder"
+        || name == "Uint8Array"
+        || name == "Int32Array"
+        || name == "Float64Array"
+        || name == "DataView"
+        || name == "btoa"
+        || name == "atob"
+        || name == "structuredClone"
+        || name == "isNaN"
+        || name == "isFinite"
+        || name == "parseInt"
+        || name == "parseFloat"
+}
+
+priv fn opt_col_classify_receiver(recv: str) -> u8 {
+    if recv == "Array" {
+        return OPT_COL_CAT_ARRAY
+    }
+    if recv == "Uint8Array" || recv == "Int32Array" || recv == "Float64Array" || recv == "DataView" {
+        return OPT_COL_CAT_TYPED_ARRAY
+    }
+    if recv == "Map" || recv == "Set" {
+        return OPT_COL_CAT_MAP_SET
+    }
+    if recv == "String" || recv == "JSON" {
+        return OPT_COL_CAT_STR_JSON
+    }
+    OPT_COL_CAT_WEB
+}
+
+priv fn opt_col_bump_stat(mut stats: OptCollectionsStats, recv: str) {
+    let cat = opt_col_classify_receiver(recv)
+    match cat {
+        OPT_COL_CAT_ARRAY => stats.array_ops_specialized += 1u64,
+        OPT_COL_CAT_TYPED_ARRAY => stats.typed_array_ops_specialized += 1u64,
+        OPT_COL_CAT_MAP_SET => stats.map_set_ops_specialized += 1u64,
+        OPT_COL_CAT_STR_JSON => stats.string_json_ops_specialized += 1u64,
+        _ => stats.web_intrinsics_lowered += 1u64,
+    }
+}
+
+priv fn opt_col_arg_matches_param_kind(tv: SsaTypedVal, pk: IntrinsicParamKind) -> bool {
+    match pk {
+        .Any => true,
+        .Bool => tv.prov == .Proven && tv.ty == .Bool,
+        .I32 => tv.prov == .Proven && tv.ty == .I32,
+        .F64 => tv.prov == .Proven && (tv.ty == .F64 || tv.ty == .I32),
+        .Str => tv.prov == .Proven && tv.ty == .Str,
+        .Bytes => tv.prov == .Proven && (
+            tv.ty == .WebObj { kind: .Uint8Array }
+            || tv.ty == .WebObj { kind: .Int32Array }
+            || tv.ty == .WebObj { kind: .Float64Array }
+            || tv.ty == .WebObj { kind: .DataView }
+        ),
+        .Fn => tv.prov == .Proven && (tv.ty is .Closure { .. }),
+        .Obj => tv.prov == .Proven && (
+            tv.ty is .Shape { .. } | .Array { .. } | .WebObj { .. } | .Closure { .. }
+        ),
+        .Array => tv.prov == .Proven && (tv.ty is .Array { .. }),
+        .Url => tv.prov == .Proven && tv.ty == .WebObj { kind: .Url },
+        .Headers => tv.prov == .Proven && tv.ty == .WebObj { kind: .Headers },
+        .Response => tv.prov == .Proven && tv.ty == .WebObj { kind: .Response },
+        .Request => tv.prov == .Proven && tv.ty == .WebObj { kind: .Request },
+        .Promise => false,
+    }
+}
+
+priv fn opt_col_args_match_desc(desc: IntrinsicDesc, args: Vec<u64>, val_tv: Map<u64, SsaTypedVal>) -> bool {
+    let argc = args.len()
+    if argc > 0xFFFFFFFFu64 { return false }
+    if !intrinsic_arity_ok(desc, argc.to_u32()) { return false }
+    if argc == 0u64 { return true }
+    let pk_len = desc.param_kinds.len()
+    if pk_len == 0u64 { return false }
+    for i in 0u64..argc {
+        let pk_idx = if i < pk_len {
+            i
+        } else if desc.max_args == 255u8 {
+            pk_len - 1u64
+        } else {
+            return false
+        }
+        let atv = val_tv.lookup(args[i]) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+        if !opt_col_arg_matches_param_kind(atv, desc.param_kinds[pk_idx]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_col_desc_ret_tv(desc: IntrinsicDesc) -> SsaTypedVal {
+    // Never fabricate `.Proven` for `.Dynamic` returns (e.g. `JSON.parse`, `URL.parse`, `Headers.get`).
+    let prov: TypeProvenance = if desc.ret_ty == .Dynamic {
+        .Dynamic
+    } else {
+        desc.ret_prov
+    }
+    let rc = ssa_default_rc(desc.ret_ty, prov)
+    SsaTypedVal { ty: desc.ret_ty, prov, rc }
+}
+
+priv fn opt_col_tv_assignable(tbl: SsaTypeTable, actual: SsaTypedVal, target: SsaTypedVal) -> bool {
+    if !ssa_prov_at_least(actual.prov, target.prov) { return false }
+    if !ssa_is_subtype(tbl, actual.ty, target.ty) { return false }
+    if target.rc == .Owned && actual.rc == .Borrowed { return false }
+    if target.rc == .Unboxed && actual.rc != .Unboxed { return false }
+    true
+}
+
+priv fn opt_col_add_edge_req(mut c: OptColConstraints, v: u64, p: SsaBlockParam) {
+    let req = OptColParamReq { ty: p.ty, prov: p.prov, rc: p.rc }
+    match c.edge_reqs.lookup(v) {
+        .Some(existing) => {
+            let next = existing.clone()
+            next.push(req)
+            c.edge_reqs.insert(v, move next)
+        },
+        .None => {
+            c.edge_reqs.insert(v, [req])
+        },
+    }
+}
+
+priv fn opt_col_add_field_kind(mut c: OptColConstraints, v: u64, kind_tag: u8) {
+    match c.field_set_kinds.lookup(v) {
+        .Some(existing) => {
+            let next = existing.clone()
+            next.push(kind_tag)
+            c.field_set_kinds.insert(v, move next)
+        },
+        .None => {
+            c.field_set_kinds.insert(v, [kind_tag])
+        },
+    }
+}
+
+priv fn opt_col_add_field_shape(mut c: OptColConstraints, v: u64, shape_id: u64) {
+    match c.field_obj_shapes.lookup(v) {
+        .Some(existing) => {
+            let next = existing.clone()
+            next.push(shape_id)
+            c.field_obj_shapes.insert(v, move next)
+        },
+        .None => {
+            c.field_obj_shapes.insert(v, [shape_id])
+        },
+    }
+}
+
+priv fn opt_col_add_narrow_target(mut c: OptColConstraints, v: u64, ty: SsaType) {
+    match c.narrow_targets.lookup(v) {
+        .Some(existing) => {
+            let next = existing.clone()
+            next.push(ty)
+            c.narrow_targets.insert(v, move next)
+        },
+        .None => {
+            c.narrow_targets.insert(v, [ty])
+        },
+    }
+}
+
+priv fn opt_col_dst_compatible(
+    m: SsaModule,
+    f: SsaFunc,
+    dst: u64,
+    new_tv: SsaTypedVal,
+    c: OptColConstraints,
+) -> bool {
+    let tbl = m.type_table
+    if c.rc_free_vals.contains(dst) && (new_tv.rc == .Unboxed || new_tv.rc == .Borrowed) {
+        return false
+    }
+    if c.rc_dup_vals.contains(dst) && new_tv.rc == .Unboxed {
+        return false
+    }
+    if c.cond_vals.contains(dst) && new_tv.ty != .Bool && new_tv.ty != .Dynamic {
+        return false
+    }
+    if c.ret_used_vals.contains(dst) && !ssa_is_subtype(tbl, new_tv.ty, f.ret_ty) {
+        return false
+    }
+    if c.field_set_kinds.lookup(dst) is .Some(kinds) {
+        for kt in kinds {
+            if !opt_col_field_kind_matches(kt, new_tv.ty) {
+                return false
+            }
+        }
+    }
+    if c.field_obj_shapes.lookup(dst) is .Some(shapes) {
+        for sid in shapes {
+            let expected: SsaType = .Shape { shape_id: sid }
+            if new_tv.prov != .Proven || new_tv.ty != expected {
+                return false
+            }
+        }
+    }
+    if c.narrow_targets.lookup(dst) is .Some(targets) {
+        for tty in targets {
+            if new_tv.prov != .Proven || !ssa_is_subtype(tbl, new_tv.ty, tty) {
+                return false
+            }
+        }
+    }
+    if c.edge_reqs.lookup(dst) is .Some(reqs) {
+        for req in reqs {
+            if !ssa_prov_at_least(new_tv.prov, req.prov) { return false }
+            if !ssa_is_subtype(tbl, new_tv.ty, req.ty) { return false }
+            if req.rc == .Owned && new_tv.rc == .Borrowed { return false }
+            if req.rc == .Unboxed && new_tv.rc != .Unboxed { return false }
+        }
+    }
+    true
+}
+
+priv fn opt_col_choose_ret_tv(
+    m: SsaModule,
+    f: SsaFunc,
+    dst: u64,
+    orig_tv: SsaTypedVal,
+    desired_tv: SsaTypedVal,
+    c: OptColConstraints,
+) -> Option<SsaTypedVal> {
+    // Prefer exact catalog/specialized typed value when downstream uses allow it.
+    if opt_col_dst_compatible(m, f, dst, desired_tv, c) {
+        return .Some(desired_tv)
+    }
+    // If only RC ownership conflicts (e.g. caller passes dst to RcFree), keep orig_tv.rc.
+    let rc_kept = SsaTypedVal { ty: desired_tv.ty, prov: desired_tv.prov, rc: orig_tv.rc }
+    if opt_col_dst_compatible(m, f, dst, rc_kept, c) {
+        return .Some(rc_kept)
+    }
+    // Last sound fallback: retain the instruction's original typed metadata.
+    if opt_col_dst_compatible(m, f, dst, orig_tv, c) {
+        return .Some(orig_tv)
+    }
+    .None
+}
+
+priv fn opt_col_scan_module_globals(m: SsaModule) -> OptColModGlobals {
+    let mg = OptColModGlobals {}
+    for f in m.functions {
+        let local_strs: Map<u64, str> = Map.new()
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            local_strs.insert(dst, m.strings[str_id].clone())
+                        }
+                    },
+                    .EvalDynamic { .. } => {
+                        mg.has_eval = true
+                    },
+                    .IntrinsicCall { intrinsic_id, args, .. } => {
+                        if intrinsic_id == OPT_COL_INTR_GLOBAL_SET {
+                            if args.len() >= 1u64 {
+                                match local_strs.lookup(args[0]) {
+                                    .Some(nm) => mg.mutated_globals.insert(nm),
+                                    .None => { mg.has_dyn_global_set = true },
+                                }
+                            } else {
+                                mg.has_dyn_global_set = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    mg
+}
+
+priv fn opt_col_global_is_stable(mg: OptColModGlobals, name: str) -> bool {
+    !mg.has_eval && !mg.has_dyn_global_set && !mg.mutated_globals.contains(name)
+}
+
+priv fn opt_col_record_edge_constraints(
+    mut c: OptColConstraints,
+    bb_idx: Map<u64, u64>,
+    blocks: Vec<SsaBlock>,
+    target: u64,
+    args: Vec<u64>,
+) {
+    if bb_idx.lookup(target) is .Some(ti) {
+        let params = blocks[ti].params
+        let n = if args.len() < params.len() { args.len() } else { params.len() }
+        for k in 0u64..n {
+            opt_col_add_edge_req(mut c, args[k], params[k])
+        }
+    }
+}
+
+priv fn opt_col_analyze_fn(
+    m: SsaModule,
+    f: SsaFunc,
+    catalog: IntrinsicCatalog,
+    mg: OptColModGlobals,
+) -> OptColFnInfo {
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let val_const_str: Map<u64, str> = Map.new()
+    let val_global_ns: Map<u64, str> = Map.new()
+    let val_builtin_class: Map<u64, str> = Map.new()
+    let c = OptColConstraints {}
+
+    let max_val: u64 = 0u64
+    let max_bb_id: u64 = 0u64
+    let bb_idx: Map<u64, u64> = Map.new()
+
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        bb_idx.insert(blk.id, bi)
+        if blk.id >= max_bb_id { max_bb_id = blk.id + 1u64 }
+        for p in blk.params {
+            if p.val > max_val { max_val = p.val }
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in blk.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d > max_val { max_val = d }
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+            if inst is .ConstStr { dst, str_id } {
+                if str_id < m.strings.len() {
+                    val_const_str.insert(dst, m.strings[str_id].clone())
+                }
+            }
+        }
+        if blk.term is .Invoke { dst, tv, .. } {
+            if dst > max_val { max_val = dst }
+            val_tv.insert(dst, tv)
+        }
+    }
+
+    let next_val = if f.next_val > max_val { f.next_val } else { max_val + 1u64 }
+    let next_bb_id = if f.blocks.len() > max_bb_id { f.blocks.len() } else { max_bb_id }
+
+    // Collect downstream verifier constraints so rewrites never violate any verifier invariant.
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .RcFree { src } => c.rc_free_vals.insert(src),
+                .RcDup { src, .. } => c.rc_dup_vals.insert(src),
+                .FieldGet { obj, shape_id, .. } => opt_col_add_field_shape(mut c, obj, shape_id),
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    opt_col_add_field_shape(mut c, obj, shape_id)
+                    if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                        opt_col_add_field_kind(mut c, val, m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag)
+                    }
+                },
+                .Narrow { src, guard, tv, .. } | .UnboxJsVal { src, guard, tv, .. } => {
+                    if tv.prov == .Proven && guard is .None {
+                        opt_col_add_narrow_target(mut c, src, tv.ty)
+                    }
+                },
+                _ => {},
+            }
+        }
+        match blk.term {
+            .Br { target, args } => {
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, target, args)
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                c.cond_vals.insert(cond)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, then_bb, then_args)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, else_bb, else_args)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, sc.target, sc.args)
+                }
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, default_bb, default_args)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, normal_bb, normal_args)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, unwind_bb, unwind_args)
+            },
+            .Ret { val } => {
+                if val is .Some(v) { c.ret_used_vals.insert(v) }
+            },
+            .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    // Track single-origin local slots for global namespaces and constructed built-in classes.
+    let slot_ns_state: Map<u64, u8> = Map.new()
+    let slot_ns_name: Map<u64, str> = Map.new()
+    let slot_cls_state: Map<u64, u8> = Map.new()
+    let slot_cls_name: Map<u64, str> = Map.new()
+
+    // Parameter slots may hold arbitrary caller values.
+    for pi in 0u64..f.param_count {
+        slot_ns_state.insert(pi, OPT_COL_SLOT_POISON)
+        slot_cls_state.insert(pi, OPT_COL_SLOT_POISON)
+    }
+
+    // Forward dataflow propagation over 2 passes handles forward StoreLocal/LoadLocal & chained gets.
+    for _pass in 0u64..2u64 {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 {
+                            if val_const_str.lookup(args[0]) is .Some(nm) {
+                                if opt_col_global_is_stable(mg, nm) && opt_col_is_static_namespace(nm) {
+                                    val_global_ns.insert(dst, nm)
+                                }
+                            }
+                        } else if intrinsic_id < OPT_COL_INTR_GLOBAL_GET {
+                            if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                                if desc.method == "constructor" && opt_col_is_builtin_class_name(desc.receiver) {
+                                    val_builtin_class.insert(dst, desc.receiver.clone())
+                                }
+                            }
+                        }
+                    },
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if name_id < m.strings.len() {
+                            let prop = m.strings[name_id]
+                            if val_global_ns.lookup(obj) is .Some(ns) {
+                                if ns == "crypto" && prop == "subtle" && opt_col_global_is_stable(mg, "crypto") {
+                                    val_global_ns.insert(dst, "crypto.subtle")
+                                }
+                            }
+                        }
+                    },
+                    .Construct { dst, ctor, args, .. } => {
+                        if val_global_ns.lookup(ctor) is .Some(nm) {
+                            if opt_col_is_builtin_class_name(nm) && opt_col_global_is_stable(mg, nm) {
+                                if intrinsic_lookup(catalog, nm, "constructor") is .Some(cdesc) {
+                                    if cdesc.is_static && opt_col_args_match_desc(cdesc, args, val_tv) {
+                                        val_builtin_class.insert(dst, nm)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } => {
+                        if val_global_ns.lookup(src) is .Some(ns) {
+                            val_global_ns.insert(dst, ns)
+                        }
+                        if val_builtin_class.lookup(src) is .Some(cls) {
+                            val_builtin_class.insert(dst, cls)
+                        }
+                    },
+                    .StoreLocal { slot, src } => {
+                        let ns_st = slot_ns_state.lookup(slot) ?? OPT_COL_SLOT_EMPTY
+                        match val_global_ns.lookup(src) {
+                            .Some(ns) => {
+                                if ns_st == OPT_COL_SLOT_EMPTY {
+                                    slot_ns_state.insert(slot, OPT_COL_SLOT_SET)
+                                    slot_ns_name.insert(slot, ns)
+                                } else if ns_st == OPT_COL_SLOT_SET {
+                                    let prev = slot_ns_name.lookup(slot) ?? ""
+                                    if prev != ns {
+                                        slot_ns_state.insert(slot, OPT_COL_SLOT_POISON)
+                                    }
+                                }
+                            },
+                            .None => {
+                                slot_ns_state.insert(slot, OPT_COL_SLOT_POISON)
+                            },
+                        }
+                        let cl_st = slot_cls_state.lookup(slot) ?? OPT_COL_SLOT_EMPTY
+                        match val_builtin_class.lookup(src) {
+                            .Some(cls) => {
+                                if cl_st == OPT_COL_SLOT_EMPTY {
+                                    slot_cls_state.insert(slot, OPT_COL_SLOT_SET)
+                                    slot_cls_name.insert(slot, cls)
+                                } else if cl_st == OPT_COL_SLOT_SET {
+                                    let prev = slot_cls_name.lookup(slot) ?? ""
+                                    if prev != cls {
+                                        slot_cls_state.insert(slot, OPT_COL_SLOT_POISON)
+                                    }
+                                }
+                            },
+                            .None => {
+                                slot_cls_state.insert(slot, OPT_COL_SLOT_POISON)
+                            },
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if (slot_ns_state.lookup(slot) ?? OPT_COL_SLOT_EMPTY) == OPT_COL_SLOT_SET {
+                            if slot_ns_name.lookup(slot) is .Some(ns) {
+                                val_global_ns.insert(dst, ns)
+                            }
+                        }
+                        if (slot_cls_state.lookup(slot) ?? OPT_COL_SLOT_EMPTY) == OPT_COL_SLOT_SET {
+                            if slot_cls_name.lookup(slot) is .Some(cls) {
+                                val_builtin_class.insert(dst, cls)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    OptColFnInfo {
+        val_tv,
+        val_const_str,
+        val_global_ns,
+        val_builtin_class,
+        constraints: move c,
+        next_val,
+        next_bb_id,
+    }
+}
+
+priv fn opt_col_lookup_esc_alloc(esc_db: EscapeDb, fn_id: u64, val_id: u64) -> Option<AllocEscapeInfo> {
+    if esc_db.allocs.lookup(ipa_esc_key(fn_id, val_id)) is .Some(info) {
+        if info.fn_id == fn_id && info.val_id == val_id {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+// Step 1: Tier non-escaping `ArrayNew` from `.QuickJsHeap` -> `.RequestArena`
+// (strictly gated on `esc_db.fn_summaries.lookup(f.id)` — never fails open!)
+// and infer homogeneous `ArrayNew.elem` when proven safe.
+priv fn opt_col_tier_and_refine_arrays(
+    m: SsaModule,
+    mut f: SsaFunc,
+    mut info: OptColFnInfo,
+    esc_db: EscapeDb,
+    mut stats: OptCollectionsStats,
+) {
+    let has_fn_summary = esc_db.fn_summaries.lookup(f.id) is .Some(_)
+
+    // Collect candidate `.Dynamic` arrays for homogeneous element inference.
+    let cand_arrays: Set<u64> = Set.new()
+    let array_elem_acc: Map<u64, SsaArrayElem> = Map.new()
+    let array_has_write: Set<u64> = Set.new()
+    let array_disqualified: Set<u64> = Set.new()
+
+    if has_fn_summary {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst is .ArrayNew { dst, elem, .. } {
+                    if elem == .Dynamic {
+                        if opt_col_lookup_esc_alloc(esc_db, f.id, dst) is .Some(ainfo) {
+                            if ainfo.state == .NoEscape || ainfo.state == .ArgEscape {
+                                cand_arrays.insert(dst)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !cand_arrays.is_empty() {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .ArraySet { arr, idx, val } => {
+                        if cand_arrays.contains(arr) {
+                            if cand_arrays.contains(idx) || cand_arrays.contains(val) {
+                                array_disqualified.insert(arr)
+                            } else {
+                                let vtv = info.val_tv.lookup(val) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                                if vtv.prov == .Proven {
+                                    if opt_col_elem_from_proven_ty(vtv.ty) is .Some(ve) {
+                                        let next_e = match array_elem_acc.lookup(arr) {
+                                            .Some(prev) => opt_col_join_array_elem(prev, ve),
+                                            .None => ve,
+                                        }
+                                        array_elem_acc.insert(arr, next_e)
+                                        array_has_write.insert(arr)
+                                    } else {
+                                        array_disqualified.insert(arr)
+                                    }
+                                } else {
+                                    array_disqualified.insert(arr)
+                                }
+                            }
+                        }
+                        if cand_arrays.contains(idx) { array_disqualified.insert(idx) }
+                        if cand_arrays.contains(val) { array_disqualified.insert(val) }
+                    },
+                    .ArrayPush { arr, val, .. } => {
+                        if cand_arrays.contains(arr) {
+                            if cand_arrays.contains(val) {
+                                array_disqualified.insert(arr)
+                            } else {
+                                let vtv = info.val_tv.lookup(val) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                                if vtv.prov == .Proven {
+                                    if opt_col_elem_from_proven_ty(vtv.ty) is .Some(ve) {
+                                        let next_e = match array_elem_acc.lookup(arr) {
+                                            .Some(prev) => opt_col_join_array_elem(prev, ve),
+                                            .None => ve,
+                                        }
+                                        array_elem_acc.insert(arr, next_e)
+                                        array_has_write.insert(arr)
+                                    } else {
+                                        array_disqualified.insert(arr)
+                                    }
+                                } else {
+                                    array_disqualified.insert(arr)
+                                }
+                            }
+                        }
+                        if cand_arrays.contains(val) { array_disqualified.insert(val) }
+                    },
+                    .IcSetElem { obj, key, val, .. } => {
+                        if cand_arrays.contains(obj) {
+                            if cand_arrays.contains(key) || cand_arrays.contains(val) {
+                                array_disqualified.insert(obj)
+                            } else {
+                                let vtv = info.val_tv.lookup(val) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                                if vtv.prov == .Proven {
+                                    if opt_col_elem_from_proven_ty(vtv.ty) is .Some(ve) {
+                                        let next_e = match array_elem_acc.lookup(obj) {
+                                            .Some(prev) => opt_col_join_array_elem(prev, ve),
+                                            .None => ve,
+                                        }
+                                        array_elem_acc.insert(obj, next_e)
+                                        array_has_write.insert(obj)
+                                    } else {
+                                        array_disqualified.insert(obj)
+                                    }
+                                } else {
+                                    array_disqualified.insert(obj)
+                                }
+                            }
+                        }
+                        if cand_arrays.contains(key) { array_disqualified.insert(key) }
+                        if cand_arrays.contains(val) { array_disqualified.insert(val) }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        if cand_arrays.contains(recv) {
+                            let is_push = name_id < m.strings.len() && m.strings[name_id] == "push" && args.len() == 1u64
+                            if is_push {
+                                let v = args[0]
+                                if cand_arrays.contains(v) {
+                                    array_disqualified.insert(recv)
+                                } else {
+                                    let vtv = info.val_tv.lookup(v) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                                    if vtv.prov == .Proven {
+                                        if opt_col_elem_from_proven_ty(vtv.ty) is .Some(ve) {
+                                            let next_e = match array_elem_acc.lookup(recv) {
+                                                .Some(prev) => opt_col_join_array_elem(prev, ve),
+                                                .None => ve,
+                                            }
+                                            array_elem_acc.insert(recv, next_e)
+                                            array_has_write.insert(recv)
+                                        } else {
+                                            array_disqualified.insert(recv)
+                                        }
+                                    } else {
+                                        array_disqualified.insert(recv)
+                                    }
+                                }
+                            } else {
+                                array_disqualified.insert(recv)
+                            }
+                        }
+                        for a in args {
+                            if cand_arrays.contains(a) { array_disqualified.insert(a) }
+                        }
+                    },
+                    .ArrayGet { arr, idx, .. } => {
+                        let _ = arr
+                        if cand_arrays.contains(idx) { array_disqualified.insert(idx) }
+                    },
+                    .IcGetElem { obj, key, .. } => {
+                        let _ = obj
+                        if cand_arrays.contains(key) { array_disqualified.insert(key) }
+                    },
+                    .ArrayLen { .. } | .RcFree { .. } => {},
+                    .IcGet { obj, name_id, .. } => {
+                        if cand_arrays.contains(obj) {
+                            if !(name_id < m.strings.len() && m.strings[name_id] == "length") {
+                                array_disqualified.insert(obj)
+                            }
+                        }
+                    },
+                    _ => {
+                        let uses: Vec<u64> = []
+                        ssa_inst_uses(inst, mut uses)
+                        for u in uses {
+                            if cand_arrays.contains(u) {
+                                array_disqualified.insert(u)
+                            }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(blk.term, mut tuses)
+            for u in tuses {
+                if cand_arrays.contains(u) {
+                    array_disqualified.insert(u)
+                }
+            }
+        }
+    }
+
+    // Apply tiering and homogeneous element refinement on `ArrayNew`.
+    for bi in 0u64..f.blocks.len() {
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if inst is .ArrayNew { dst, elem, init_cap, tier } {
+                let new_tier = tier
+                let new_elem = elem
+
+                if tier == .QuickJsHeap {
+                    if !has_fn_summary {
+                        stats.skipped_unproven += 1u64
+                    } else {
+                        match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
+                            .Some(ainfo) => {
+                                if (ainfo.state == .NoEscape || ainfo.state == .ArgEscape) && ainfo.tier == .RequestArena {
+                                    new_tier = .RequestArena
+                                    stats.arrays_tiered_arena += 1u64
+                                } else {
+                                    stats.skipped_unproven += 1u64
+                                }
+                            },
+                            .None => {
+                                stats.skipped_unproven += 1u64
+                            },
+                        }
+                    }
+                }
+
+                if elem == .Dynamic && cand_arrays.contains(dst) && !array_disqualified.contains(dst) && array_has_write.contains(dst) {
+                    if array_elem_acc.lookup(dst) is .Some(inferred) {
+                        if inferred != .Dynamic {
+                            let new_tv = SsaTypedVal { ty: .Array { elem: inferred }, prov: .Proven, rc: .Owned }
+                            if opt_col_dst_compatible(m, f, dst, new_tv, info.constraints) {
+                                new_elem = inferred
+                                info.val_tv.insert(dst, new_tv)
+                                stats.array_ops_specialized += 1u64
+                            }
+                        }
+                    }
+                }
+
+                if new_tier != tier || new_elem != elem {
+                    f.blocks[bi].insts[ii] = .ArrayNew { dst, elem: new_elem, init_cap, tier: new_tier }
+                }
+            }
+        }
+    }
+}
+
+priv fn opt_col_alloc_val(mut info: OptColFnInfo) -> u64 {
+    let v = info.next_val
+    info.next_val += 1u64
+    v
+}
+
+priv fn opt_col_alloc_bb_id(mut info: OptColFnInfo) -> u64 {
+    let id = info.next_bb_id
+    info.next_bb_id += 1u64
+    id
+}
+
+priv fn opt_col_inst_with_dst(inst: SsaInst, new_dst: u64) -> SsaInst {
+    match inst {
+        .IcGet { site_id, obj, name_id, tv, .. } => .IcGet { dst: new_dst, site_id, obj, name_id, tv },
+        .IcGetElem { site_id, obj, key, tv, .. } => .IcGetElem { dst: new_dst, site_id, obj, key, tv },
+        .IcCallMethod { site_id, recv, name_id, args, tv, .. } => .IcCallMethod { dst: new_dst, site_id, recv, name_id, args: args.clone(), tv },
+        .ArrayGet { arr, idx, tv, .. } => .ArrayGet { dst: new_dst, arr, idx, tv },
+        .ArrayLen { arr, tv, .. } => .ArrayLen { dst: new_dst, arr, tv },
+        .ArrayPush { arr, val, .. } => .ArrayPush { dst: new_dst, arr, val },
+        .IntrinsicCall { intrinsic_id, args, tv, .. } => .IntrinsicCall { dst: new_dst, intrinsic_id, args: args.clone(), tv },
+        other => other.clone(),
+    }
+}
+
+priv fn opt_col_try_array_get_elem_tv(elem: SsaArrayElem, orig_tv: SsaTypedVal) -> SsaTypedVal {
+    if elem == .Dynamic {
+        return orig_tv
+    }
+    let ety = opt_col_elem_ssa_type(elem)
+    if orig_tv.ty == .Dynamic {
+        // Keep `.Hinted` when narrowing from Dynamic since JS out-of-bounds reads yield undefined.
+        let rc = ssa_default_rc(ety, .Hinted)
+        return SsaTypedVal { ty: ety, prov: .Hinted, rc }
+    }
+    orig_tv
+}
+
+priv fn opt_col_try_specialize_inst(
+    m: SsaModule,
+    f: SsaFunc,
+    inst: SsaInst,
+    catalog: IntrinsicCatalog,
+    mut info: OptColFnInfo,
+    mut stats: OptCollectionsStats,
+) -> OptColRewrite {
+    match inst {
+        // Guard `.Hinted` array ops with `TypeGuard(.IsArray)` + `Narrow(.Array { elem }, .Proven)`.
+        .ArrayGet { dst, arr, idx, tv } => {
+            if info.val_tv.lookup(arr) is .Some(atv) {
+                if atv.ty is .Array { elem } {
+                    if atv.prov == .Hinted {
+                        let narr = opt_col_alloc_val(mut info)
+                        let fast_dst = opt_col_alloc_val(mut info)
+                        let slow_dst = opt_col_alloc_val(mut info)
+                        let narrow_ty: SsaType = .Array { elem }
+                        stats.guards_inserted += 1u64
+                        stats.array_ops_specialized += 1u64
+                        return .GuardDiamond {
+                            guard_src: arr,
+                            guard_kind: .IsArray,
+                            narrow_ty,
+                            narrow_src_out: narr,
+                            fast_inst: .ArrayGet { dst: fast_dst, arr: narr, idx, tv },
+                            slow_inst: .ArrayGet { dst: slow_dst, arr, idx, tv },
+                            orig_dst: .Some(dst),
+                            orig_tv: tv,
+                        }
+                    } else if atv.prov == .Dynamic {
+                        stats.skipped_unproven += 1u64
+                    }
+                }
+            }
+            .None
+        },
+        .ArraySet { arr, idx, val } => {
+            if info.val_tv.lookup(arr) is .Some(atv) {
+                if atv.ty is .Array { elem } {
+                    if atv.prov == .Hinted {
+                        let narr = opt_col_alloc_val(mut info)
+                        let narrow_ty: SsaType = .Array { elem }
+                        stats.guards_inserted += 1u64
+                        stats.array_ops_specialized += 1u64
+                        return .GuardDiamond {
+                            guard_src: arr,
+                            guard_kind: .IsArray,
+                            narrow_ty,
+                            narrow_src_out: narr,
+                            fast_inst: .ArraySet { arr: narr, idx, val },
+                            slow_inst: .ArraySet { arr, idx, val },
+                            orig_dst: .None,
+                            orig_tv: SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed },
+                        }
+                    } else if atv.prov == .Dynamic {
+                        stats.skipped_unproven += 1u64
+                    }
+                }
+            }
+            .None
+        },
+        .ArrayLen { dst, arr, tv } => {
+            if info.val_tv.lookup(arr) is .Some(atv) {
+                if atv.ty is .Array { elem } {
+                    if atv.prov == .Hinted {
+                        let narr = opt_col_alloc_val(mut info)
+                        let fast_dst = opt_col_alloc_val(mut info)
+                        let slow_dst = opt_col_alloc_val(mut info)
+                        let narrow_ty: SsaType = .Array { elem }
+                        stats.guards_inserted += 1u64
+                        stats.array_ops_specialized += 1u64
+                        return .GuardDiamond {
+                            guard_src: arr,
+                            guard_kind: .IsArray,
+                            narrow_ty,
+                            narrow_src_out: narr,
+                            fast_inst: .ArrayLen { dst: fast_dst, arr: narr, tv },
+                            slow_inst: .ArrayLen { dst: slow_dst, arr, tv },
+                            orig_dst: .Some(dst),
+                            orig_tv: tv,
+                        }
+                    } else if atv.prov == .Dynamic {
+                        stats.skipped_unproven += 1u64
+                    }
+                }
+            }
+            .None
+        },
+        .ArrayPush { dst, arr, val } => {
+            if info.val_tv.lookup(arr) is .Some(atv) {
+                if atv.ty is .Array { elem } {
+                    if atv.prov == .Hinted {
+                        let narr = opt_col_alloc_val(mut info)
+                        let fast_dst = opt_col_alloc_val(mut info)
+                        let slow_dst = opt_col_alloc_val(mut info)
+                        let narrow_ty: SsaType = .Array { elem }
+                        let tv = SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }
+                        stats.guards_inserted += 1u64
+                        stats.array_ops_specialized += 1u64
+                        return .GuardDiamond {
+                            guard_src: arr,
+                            guard_kind: .IsArray,
+                            narrow_ty,
+                            narrow_src_out: narr,
+                            fast_inst: .ArrayPush { dst: fast_dst, arr: narr, val },
+                            slow_inst: .ArrayPush { dst: slow_dst, arr, val },
+                            orig_dst: .Some(dst),
+                            orig_tv: tv,
+                        }
+                    } else if atv.prov == .Dynamic {
+                        stats.skipped_unproven += 1u64
+                    }
+                }
+            }
+            .None
+        },
+
+        // Specialize element reads on `.Proven` / `.Hinted` `.Array { elem }` with `.Proven` numeric index.
+        .IcGetElem { dst, obj, key, tv, .. } => {
+            let otv = info.val_tv.lookup(obj) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            let ktv = info.val_tv.lookup(key) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            if otv.ty is .Array { elem } {
+                if !opt_col_is_proven_numeric(ktv) {
+                    stats.skipped_unproven += 1u64
+                    return .None
+                }
+                let desired = opt_col_try_array_get_elem_tv(elem, tv)
+                if otv.prov == .Proven {
+                    if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                        info.val_tv.insert(dst, chosen)
+                        stats.array_ops_specialized += 1u64
+                        return .Replace { inst: .ArrayGet { dst, arr: obj, idx: key, tv: chosen } }
+                    }
+                    stats.skipped_unproven += 1u64
+                    return .None
+                }
+                if otv.prov == .Hinted {
+                    let fast_tv = if opt_col_tv_assignable(m.type_table, desired, tv) { desired } else { tv }
+                    let narr = opt_col_alloc_val(mut info)
+                    let fast_dst = opt_col_alloc_val(mut info)
+                    let slow_dst = opt_col_alloc_val(mut info)
+                    stats.guards_inserted += 1u64
+                    stats.array_ops_specialized += 1u64
+                    return .GuardDiamond {
+                        guard_src: obj,
+                        guard_kind: .IsArray,
+                        narrow_ty: .Array { elem },
+                        narrow_src_out: narr,
+                        fast_inst: .ArrayGet { dst: fast_dst, arr: narr, idx: key, tv: fast_tv },
+                        slow_inst: opt_col_inst_with_dst(inst, slow_dst),
+                        orig_dst: .Some(dst),
+                        orig_tv: tv,
+                    }
+                }
+            }
+            stats.skipped_unproven += 1u64
+            .None
+        },
+
+        // Specialize element writes on `.Proven` / `.Hinted` `.Array { elem }` with `.Proven` numeric index.
+        .IcSetElem { obj, key, val, .. } => {
+            let otv = info.val_tv.lookup(obj) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            let ktv = info.val_tv.lookup(key) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            let vtv = info.val_tv.lookup(val) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            if otv.ty is .Array { elem } {
+                if !opt_col_is_proven_numeric(ktv) || !opt_col_val_matches_elem(vtv, elem) {
+                    stats.skipped_unproven += 1u64
+                    return .None
+                }
+                if otv.prov == .Proven {
+                    stats.array_ops_specialized += 1u64
+                    return .Replace { inst: .ArraySet { arr: obj, idx: key, val } }
+                }
+                if otv.prov == .Hinted {
+                    let narr = opt_col_alloc_val(mut info)
+                    stats.guards_inserted += 1u64
+                    stats.array_ops_specialized += 1u64
+                    return .GuardDiamond {
+                        guard_src: obj,
+                        guard_kind: .IsArray,
+                        narrow_ty: .Array { elem },
+                        narrow_src_out: narr,
+                        fast_inst: .ArraySet { arr: narr, idx: key, val },
+                        slow_inst: inst.clone(),
+                        orig_dst: .None,
+                        orig_tv: SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed },
+                    }
+                }
+            }
+            stats.skipped_unproven += 1u64
+            .None
+        },
+
+        // Specialize property getters (`Array.length`, `String.length`, `Map.size`, `Set.size`,
+        // `TypedArray`/`DataView` getters, and `WebObj` getters like `URL.pathname`).
+        .IcGet { dst, obj, name_id, tv, .. } => {
+            if name_id >= m.strings.len() {
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+            let prop = m.strings[name_id]
+            let otv = info.val_tv.lookup(obj) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+
+            // Array.length -> ArrayLen
+            if prop == "length" && otv.ty is .Array { elem } {
+                let desired = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+                if otv.prov == .Proven {
+                    if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                        info.val_tv.insert(dst, chosen)
+                        stats.array_ops_specialized += 1u64
+                        return .Replace { inst: .ArrayLen { dst, arr: obj, tv: chosen } }
+                    }
+                    stats.skipped_unproven += 1u64
+                    return .None
+                }
+                if otv.prov == .Hinted {
+                    let fast_tv = if opt_col_tv_assignable(m.type_table, desired, tv) { desired } else { tv }
+                    let narr = opt_col_alloc_val(mut info)
+                    let fast_dst = opt_col_alloc_val(mut info)
+                    let slow_dst = opt_col_alloc_val(mut info)
+                    stats.guards_inserted += 1u64
+                    stats.array_ops_specialized += 1u64
+                    return .GuardDiamond {
+                        guard_src: obj,
+                        guard_kind: .IsArray,
+                        narrow_ty: .Array { elem },
+                        narrow_src_out: narr,
+                        fast_inst: .ArrayLen { dst: fast_dst, arr: narr, tv: fast_tv },
+                        slow_inst: opt_col_inst_with_dst(inst, slow_dst),
+                        orig_dst: .Some(dst),
+                        orig_tv: tv,
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            // String getters (`String.length`, etc.)
+            if otv.ty == .Str {
+                if intrinsic_lookup(catalog, "String", prop) is .Some(desc) {
+                    if !desc.is_static && desc.is_getter && intrinsic_arity_ok(desc, 0u32) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if otv.prov == .Proven {
+                            if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                info.val_tv.insert(dst, chosen)
+                                opt_col_bump_stat(mut stats, "String")
+                                return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: [obj], tv: chosen } }
+                            }
+                            stats.skipped_unproven += 1u64
+                            return .None
+                        }
+                        if otv.prov == .Hinted {
+                            let fast_tv = if opt_col_tv_assignable(m.type_table, desired, tv) { desired } else { tv }
+                            let narr = opt_col_alloc_val(mut info)
+                            let fast_dst = opt_col_alloc_val(mut info)
+                            let slow_dst = opt_col_alloc_val(mut info)
+                            stats.guards_inserted += 1u64
+                            opt_col_bump_stat(mut stats, "String")
+                            return .GuardDiamond {
+                                guard_src: obj,
+                                guard_kind: .IsStr,
+                                narrow_ty: .Str,
+                                narrow_src_out: narr,
+                                fast_inst: .IntrinsicCall { dst: fast_dst, intrinsic_id: desc.id.id, args: [narr], tv: fast_tv },
+                                slow_inst: opt_col_inst_with_dst(inst, slow_dst),
+                                orig_dst: .Some(dst),
+                                orig_tv: tv,
+                            }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            // Proven `WebObj { kind }` instance getters (no `IsWebObj` guard exists, so never narrow `.Hinted`).
+            if otv.ty is .WebObj { kind } {
+                if opt_col_web_kind_receiver(kind) is .Some(recv_name) {
+                    if otv.prov == .Proven {
+                        if intrinsic_lookup(catalog, recv_name, prop) is .Some(desc) {
+                            if !desc.is_static && desc.is_getter && intrinsic_arity_ok(desc, 0u32) {
+                                let desired = opt_col_desc_ret_tv(desc)
+                                if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                    info.val_tv.insert(dst, chosen)
+                                    opt_col_bump_stat(mut stats, recv_name)
+                                    return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: [obj], tv: chosen } }
+                                }
+                            }
+                        }
+                    } else {
+                        stats.skipped_unproven += 1u64
+                    }
+                }
+                return .None
+            }
+
+            // Proven constructed built-in instances (`Map.size`, `Set.size`, etc.).
+            if info.val_builtin_class.lookup(obj) is .Some(cls_name) {
+                if intrinsic_lookup(catalog, cls_name, prop) is .Some(desc) {
+                    if !desc.is_static && desc.is_getter && intrinsic_arity_ok(desc, 0u32) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                            info.val_tv.insert(dst, chosen)
+                            opt_col_bump_stat(mut stats, cls_name)
+                            return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: [obj], tv: chosen } }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            .None
+        },
+
+        // Specialize method calls on `.Proven`/`.Hinted` `Array`/`Str`, `.Proven` `WebObj`,
+        // proven constructed `Map`/`Set`/Web instances, and stable global namespaces.
+        .IcCallMethod { dst, recv, name_id, args, tv, .. } => {
+            if name_id >= m.strings.len() {
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+            let method = m.strings[name_id]
+            let rtv = info.val_tv.lookup(recv) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+
+            // 1. Array instance methods (`push` -> `ArrayPush`, others -> catalog `IntrinsicCall`).
+            if rtv.ty is .Array { elem } {
+                if method == "push" && args.len() == 1u64 {
+                    let vtv = info.val_tv.lookup(args[0]) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                    if opt_col_val_matches_elem(vtv, elem) {
+                        let push_tv = SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }
+                        if rtv.prov == .Proven {
+                            if opt_col_dst_compatible(m, f, dst, push_tv, info.constraints) {
+                                info.val_tv.insert(dst, push_tv)
+                                stats.array_ops_specialized += 1u64
+                                return .Replace { inst: .ArrayPush { dst, arr: recv, val: args[0] } }
+                            }
+                            stats.skipped_unproven += 1u64
+                            return .None
+                        }
+                        if rtv.prov == .Hinted {
+                            if opt_col_tv_assignable(m.type_table, push_tv, tv) {
+                                let narr = opt_col_alloc_val(mut info)
+                                let fast_dst = opt_col_alloc_val(mut info)
+                                let slow_dst = opt_col_alloc_val(mut info)
+                                stats.guards_inserted += 1u64
+                                stats.array_ops_specialized += 1u64
+                                return .GuardDiamond {
+                                    guard_src: recv,
+                                    guard_kind: .IsArray,
+                                    narrow_ty: .Array { elem },
+                                    narrow_src_out: narr,
+                                    fast_inst: .ArrayPush { dst: fast_dst, arr: narr, val: args[0] },
+                                    slow_inst: opt_col_inst_with_dst(inst, slow_dst),
+                                    orig_dst: .Some(dst),
+                                    orig_tv: tv,
+                                }
+                            }
+                            stats.skipped_unproven += 1u64
+                            return .None
+                        }
+                    } else {
+                        stats.skipped_unproven += 1u64
+                        return .None
+                    }
+                }
+                if intrinsic_lookup(catalog, "Array", method) is .Some(desc) {
+                    if !desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if rtv.prov == .Proven {
+                            if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                let call_args: Vec<u64> = [recv]
+                                for a in args { call_args.push(a) }
+                                info.val_tv.insert(dst, chosen)
+                                opt_col_bump_stat(mut stats, "Array")
+                                return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: move call_args, tv: chosen } }
+                            }
+                        } else if rtv.prov == .Hinted {
+                            let fast_tv = if opt_col_tv_assignable(m.type_table, desired, tv) { desired } else { tv }
+                            let narr = opt_col_alloc_val(mut info)
+                            let fast_dst = opt_col_alloc_val(mut info)
+                            let slow_dst = opt_col_alloc_val(mut info)
+                            let call_args: Vec<u64> = [narr]
+                            for a in args { call_args.push(a) }
+                            stats.guards_inserted += 1u64
+                            opt_col_bump_stat(mut stats, "Array")
+                            return .GuardDiamond {
+                                guard_src: recv,
+                                guard_kind: .IsArray,
+                                narrow_ty: .Array { elem },
+                                narrow_src_out: narr,
+                                fast_inst: .IntrinsicCall { dst: fast_dst, intrinsic_id: desc.id.id, args: move call_args, tv: fast_tv },
+                                slow_inst: opt_col_inst_with_dst(inst, slow_dst),
+                                orig_dst: .Some(dst),
+                                orig_tv: tv,
+                            }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            // 2. String instance methods (`slice`, `indexOf`, `startsWith`, `toLowerCase`, `split`, ...).
+            if rtv.ty == .Str {
+                if intrinsic_lookup(catalog, "String", method) is .Some(desc) {
+                    if !desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if rtv.prov == .Proven {
+                            if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                let call_args: Vec<u64> = [recv]
+                                for a in args { call_args.push(a) }
+                                info.val_tv.insert(dst, chosen)
+                                opt_col_bump_stat(mut stats, "String")
+                                return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: move call_args, tv: chosen } }
+                            }
+                        } else if rtv.prov == .Hinted {
+                            let fast_tv = if opt_col_tv_assignable(m.type_table, desired, tv) { desired } else { tv }
+                            let narr = opt_col_alloc_val(mut info)
+                            let fast_dst = opt_col_alloc_val(mut info)
+                            let slow_dst = opt_col_alloc_val(mut info)
+                            let call_args: Vec<u64> = [narr]
+                            for a in args { call_args.push(a) }
+                            stats.guards_inserted += 1u64
+                            opt_col_bump_stat(mut stats, "String")
+                            return .GuardDiamond {
+                                guard_src: recv,
+                                guard_kind: .IsStr,
+                                narrow_ty: .Str,
+                                narrow_src_out: narr,
+                                fast_inst: .IntrinsicCall { dst: fast_dst, intrinsic_id: desc.id.id, args: move call_args, tv: fast_tv },
+                                slow_inst: opt_col_inst_with_dst(inst, slow_dst),
+                                orig_dst: .Some(dst),
+                                orig_tv: tv,
+                            }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            // 3. Proven `WebObj { kind }` instance methods (note `Response.prototype.json`!).
+            if rtv.ty is .WebObj { kind } {
+                if opt_col_web_kind_receiver(kind) is .Some(base_recv) {
+                    if rtv.prov == .Proven {
+                        let lookup_recv = if kind == .Response && method == "json" {
+                            "Response.prototype"
+                        } else {
+                            base_recv
+                        }
+                        if intrinsic_lookup(catalog, lookup_recv, method) is .Some(desc) {
+                            if !desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                                let desired = opt_col_desc_ret_tv(desc)
+                                if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                    let call_args: Vec<u64> = [recv]
+                                    for a in args { call_args.push(a) }
+                                    info.val_tv.insert(dst, chosen)
+                                    opt_col_bump_stat(mut stats, base_recv)
+                                    return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: move call_args, tv: chosen } }
+                                }
+                            }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            // 4. Proven constructed built-in instances (`Map`, `Set`, `URL`, `Headers`, `TypedArray`, `DataView`, ...).
+            if info.val_builtin_class.lookup(recv) is .Some(cls_name) {
+                let lookup_recv = if cls_name == "Response" && method == "json" {
+                    "Response.prototype"
+                } else {
+                    cls_name.clone()
+                }
+                if intrinsic_lookup(catalog, lookup_recv, method) is .Some(desc) {
+                    if !desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                            let call_args: Vec<u64> = [recv]
+                            for a in args { call_args.push(a) }
+                            info.val_tv.insert(dst, chosen)
+                            opt_col_bump_stat(mut stats, cls_name)
+                            return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: move call_args, tv: chosen } }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            // 5. Static global namespace calls (`JSON.parse`, `crypto.subtle.digest`, `Response.json`, `URL.parse`, ...).
+            if info.val_global_ns.lookup(recv) is .Some(ns) {
+                if intrinsic_lookup(catalog, ns, method) is .Some(desc) {
+                    if desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                            info.val_tv.insert(dst, chosen)
+                            opt_col_bump_stat(mut stats, ns)
+                            return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: args.clone(), tv: chosen } }
+                        }
+                    }
+                }
+                stats.skipped_unproven += 1u64
+                return .None
+            }
+
+            .None
+        },
+
+        // Specialize constructor calls on stable built-in globals (`new URL`, `new Headers`,
+        // `new TextEncoder`, `new TextDecoder`, `new Uint8Array`, `new Map`, `new Set`, `new DataView`).
+        .Construct { dst, ctor, args, tv } => {
+            if info.val_global_ns.lookup(ctor) is .Some(nm) {
+                if opt_col_is_builtin_class_name(nm) {
+                    if intrinsic_lookup(catalog, nm, "constructor") is .Some(desc) {
+                        if desc.is_static && opt_col_args_match_desc(desc, args, info.val_tv) {
+                            let desired = opt_col_desc_ret_tv(desc)
+                            if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                info.val_tv.insert(dst, chosen)
+                                info.val_builtin_class.insert(dst, nm.clone())
+                                opt_col_bump_stat(mut stats, nm)
+                                return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: args.clone(), tv: chosen } }
+                            }
+                        } else {
+                            stats.skipped_unproven += 1u64
+                        }
+                    }
+                }
+            }
+            .None
+        },
+
+        // Specialize global Web/JS calls (`btoa`, `atob`, `structuredClone`, `isNaN`, `isFinite`, `parseInt`, `parseFloat`).
+        .CallIndirect { dst, callee, args, tv, .. } => {
+            if info.val_global_ns.lookup(callee) is .Some(nm) {
+                if intrinsic_lookup(catalog, "", nm) is .Some(desc) {
+                    if desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                            info.val_tv.insert(dst, chosen)
+                            opt_col_bump_stat(mut stats, "")
+                            return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: args.clone(), tv: chosen } }
+                        }
+                    } else {
+                        stats.skipped_unproven += 1u64
+                    }
+                }
+            }
+            .None
+        },
+
+        // Refine already-lowered catalog `IntrinsicCall` return type/provenance when still `.Dynamic`.
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if intrinsic_id < OPT_COL_INTR_GLOBAL_GET && tv.ty == .Dynamic {
+                if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                    if desc.ret_ty != .Dynamic && opt_col_args_match_desc(desc, args, info.val_tv) {
+                        let desired = opt_col_desc_ret_tv(desc)
+                        if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                            if chosen.ty != tv.ty || chosen.prov != tv.prov || chosen.rc != tv.rc {
+                                info.val_tv.insert(dst, chosen)
+                                opt_col_bump_stat(mut stats, desc.receiver)
+                                return .Replace { inst: .IntrinsicCall { dst, intrinsic_id, args: args.clone(), tv: chosen } }
+                            }
+                        }
+                    }
+                }
+            }
+            .None
+        },
+
+        _ => .None,
+    }
+}
+
+priv fn opt_col_transform_func(
+    m: SsaModule,
+    f_in: SsaFunc,
+    catalog: IntrinsicCatalog,
+    esc_db: EscapeDb,
+    mg: OptColModGlobals,
+    mut stats: OptCollectionsStats,
+) -> SsaFunc {
+    // Deep copy blocks so the input module is never mutated.
+    let copied_blocks: Vec<SsaBlock> = []
+    for b in f_in.blocks {
+        copied_blocks.push(SsaBlock {
+            id: b.id,
+            label: b.label.clone(),
+            params: b.params.clone(),
+            insts: b.insts.clone(),
+            term: b.term.clone(),
+            unwind_target: b.unwind_target,
+        })
+    }
+    let f = SsaFunc {
+        id: f_in.id,
+        name: f_in.name.clone(),
+        param_count: f_in.param_count,
+        ret_ty: f_in.ret_ty,
+        ret_prov: f_in.ret_prov,
+        ret_rc: f_in.ret_rc,
+        is_async: f_in.is_async,
+        is_generator: f_in.is_generator,
+        is_exported: f_in.is_exported,
+        has_this: f_in.has_this,
+        has_new_target: f_in.has_new_target,
+        js_param_count: f_in.js_param_count,
+        capture_count: f_in.capture_count,
+        frame_id: f_in.frame_id,
+        locals: f_in.locals.clone(),
+        blocks: move copied_blocks,
+        next_val: f_in.next_val,
+    }
+
+    let info = opt_col_analyze_fn(m, f, catalog, mg)
+
+    // Pass 1: Tier non-escaping `ArrayNew` to `.RequestArena` and infer homogeneous `elem`.
+    opt_col_tier_and_refine_arrays(m, mut f, mut info, esc_db, mut stats)
+
+    // Pass 2: Specialize collection/string/JSON/Web API operations, emitting guard diamonds for Hinted receivers.
+    let skip_blocks: Set<u64> = Set.new()
+    let bi: u64 = 0u64
+    while bi < f.blocks.len() {
+        if skip_blocks.contains(bi) {
+            bi += 1u64
+            continue
+        }
+        let ii: u64 = 0u64
+        let split_happened = false
+        while ii < f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            let rw = opt_col_try_specialize_inst(m, f, inst, catalog, mut info, mut stats)
+            match rw {
+                .None => {
+                    ii += 1u64
+                },
+                .Replace { inst: new_inst } => {
+                    f.blocks[bi].insts[ii] = new_inst
+                    ii += 1u64
+                },
+                .GuardDiamond { guard_src, guard_kind, narrow_ty, narrow_src_out, fast_inst, slow_inst, orig_dst, orig_tv } => {
+                    let guard_val = opt_col_alloc_val(mut info)
+                    let fast_id = opt_col_alloc_bb_id(mut info)
+                    let slow_id = opt_col_alloc_bb_id(mut info)
+                    let cont_id = opt_col_alloc_bb_id(mut info)
+                    let unwind = f.blocks[bi].unwind_target
+
+                    let prefix: Vec<SsaInst> = []
+                    for pi in 0u64..ii {
+                        prefix.push(f.blocks[bi].insts[pi].clone())
+                    }
+                    prefix.push(.TypeGuard { dst: guard_val, src: guard_src, kind: guard_kind })
+
+                    let suffix: Vec<SsaInst> = []
+                    for si in (ii + 1u64)..f.blocks[bi].insts.len() {
+                        suffix.push(f.blocks[bi].insts[si].clone())
+                    }
+                    let orig_term = f.blocks[bi].term.clone()
+
+                    let fast_args: Vec<u64> = []
+                    let slow_args: Vec<u64> = []
+                    let cont_params: Vec<SsaBlockParam> = []
+                    if orig_dst is .Some(od) {
+                        cont_params.push(SsaBlockParam { val: od, ty: orig_tv.ty, prov: orig_tv.prov, rc: orig_tv.rc })
+                        if ssa_inst_def(fast_inst) is .Some(fd) {
+                            fast_args.push(fd)
+                        }
+                        if ssa_inst_def(slow_inst) is .Some(sd) {
+                            slow_args.push(sd)
+                        }
+                    }
+
+                    let fast_bb = SsaBlock {
+                        id: fast_id,
+                        label: "col.fast",
+                        params: [],
+                        insts: [
+                            .Narrow {
+                                dst: narrow_src_out,
+                                src: guard_src,
+                                guard: .Some(guard_val),
+                                tv: SsaTypedVal { ty: narrow_ty, prov: .Proven, rc: .Borrowed },
+                            },
+                            fast_inst,
+                        ],
+                        term: .Br { target: cont_id, args: move fast_args },
+                        unwind_target: unwind,
+                    }
+                    let slow_bb = SsaBlock {
+                        id: slow_id,
+                        label: "col.slow",
+                        params: [],
+                        insts: [slow_inst],
+                        term: .Br { target: cont_id, args: move slow_args },
+                        unwind_target: unwind,
+                    }
+                    let cont_bb = SsaBlock {
+                        id: cont_id,
+                        label: "col.cont",
+                        params: move cont_params,
+                        insts: move suffix,
+                        term: move orig_term,
+                        unwind_target: unwind,
+                    }
+
+                    f.blocks[bi].insts = move prefix
+                    f.blocks[bi].term = .CondBr {
+                        cond: guard_val,
+                        then_bb: fast_id,
+                        then_args: [],
+                        else_bb: slow_id,
+                        else_args: [],
+                    }
+
+                    let fast_idx = f.blocks.len()
+                    f.blocks.push(move fast_bb)
+                    let slow_idx = f.blocks.len()
+                    f.blocks.push(move slow_bb)
+                    f.blocks.push(move cont_bb)
+                    skip_blocks.insert(fast_idx)
+                    skip_blocks.insert(slow_idx)
+                    split_happened = true
+                    break
+                },
+            }
+        }
+        let _ = split_happened
+        bi += 1u64
+    }
+
+    f.next_val = info.next_val
+    f
+}
+
+/// Pure, sound, verifier-enforced pass lowering non-escaping `ArrayNew` to `.RequestArena`,
+/// specializing homogeneous `Array<T>` accesses (with `TypeGuard` + `Narrow` diamonds for
+/// `.Hinted` receivers), and lowering `TypedArray`/`DataView`, `Map`/`Set`, `String`/`JSON`,
+/// and WinterCG Web API operations to single-source `IntrinsicCatalog` `IntrinsicCall`s.
+pub fn opt_collections_module(
+    m: SsaModule,
+    catalog: IntrinsicCatalog,
+    esc_db: EscapeDb,
+) -> (SsaModule, OptCollectionsStats) {
+    let stats = OptCollectionsStats {}
+    let mg = opt_col_scan_module_globals(m)
+    let out_fns: Vec<SsaFunc> = []
+    for f in m.functions {
+        out_fns.push(opt_col_transform_func(m, f, catalog, esc_db, mg, mut stats))
+    }
+    let out = SsaModule {
+        file_name: m.file_name.clone(),
+        type_table: m.type_table.clone(),
+        shapes: m.shapes.clone(),
+        strings: m.strings.clone(),
+        string_index: m.string_index.clone(),
+        functions: move out_fns,
+        frames: m.frames.clone(),
+        ic_site_count: m.ic_site_count,
+        entry_fn_id: m.entry_fn_id,
+        module_init_fn_id: m.module_init_fn_id,
+    }
+    (move out, stats)
+}
