@@ -19,8 +19,7 @@
   const _taByteLength = W.taByteLength;
   const _emptyU8 = W.emptyU8;
 
-  const _defineGlobal = W.defineGlobal;
-  const _setFnMeta = W.setFnMeta;
+  const _defineGlobalMethod = W.defineGlobalMethod;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
@@ -53,7 +52,6 @@
     }
     return out;
   }
-  _setFnMeta(btoa, "btoa", 1);
 
   function atob(data: any): string {
     if (arguments.length < 1) {
@@ -70,10 +68,9 @@
     }
     return out;
   }
-  _setFnMeta(atob, "atob", 1);
 
-  _defineGlobal("btoa", btoa);
-  _defineGlobal("atob", atob);
+  _defineGlobalMethod("btoa", btoa, 1);
+  _defineGlobalMethod("atob", atob, 1);
 
   // ---- TextEncoder ----
   const _encoderBrand = new _WeakSet();

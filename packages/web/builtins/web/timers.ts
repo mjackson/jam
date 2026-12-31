@@ -4,6 +4,7 @@
 (function (ops: any): void {
   "use strict";
   const W = ops._;
+  const _g = W.g;
   const _ObjectProto = W.ObjectProto;
   const _TypeError = W.TypeError;
   const _Number = W.Number;
@@ -18,8 +19,9 @@
   const _safeCall = W.call;
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
-  const _setFnMeta = W.setFnMeta;
-  const _defineGlobal = W.defineGlobal;
+  const _defineGlobalMethod = W.defineGlobalMethod;
+  const _defineReplaceableGlobal = W.defineReplaceableGlobal;
+  const _defineWorkerGlobalReplaceable = W.defineWorkerGlobalReplaceable;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
@@ -80,25 +82,21 @@
     void cb;
     return armTimer(arguments, false);
   }
-  _setFnMeta(setTimeout, "setTimeout", 1);
 
   function setInterval(cb: any): number {
     void cb;
     return armTimer(arguments, true);
   }
-  _setFnMeta(setInterval, "setInterval", 1);
 
   function clearTimeout(): void {
     const num = arguments.length > 0 && arguments[0] !== undefined ? toWebIDLLong(arguments[0]) : 0;
     if (num > 0) _opsClearTimer(num >>> 0);
   }
-  _setFnMeta(clearTimeout, "clearTimeout", 0);
 
   function clearInterval(): void {
     const num = arguments.length > 0 && arguments[0] !== undefined ? toWebIDLLong(arguments[0]) : 0;
     if (num > 0) _opsClearTimer(num >>> 0);
   }
-  _setFnMeta(clearInterval, "clearInterval", 0);
 
   function queueMicrotask(callback: any): void {
     if (arguments.length < 1 || typeof callback !== "function") {
@@ -112,13 +110,12 @@
       }
     });
   }
-  _setFnMeta(queueMicrotask, "queueMicrotask", 1);
 
-  _defineGlobal("setTimeout", setTimeout);
-  _defineGlobal("setInterval", setInterval);
-  _defineGlobal("clearTimeout", clearTimeout);
-  _defineGlobal("clearInterval", clearInterval);
-  _defineGlobal("queueMicrotask", queueMicrotask);
+  _defineGlobalMethod("setTimeout", setTimeout, 1);
+  _defineGlobalMethod("setInterval", setInterval, 1);
+  _defineGlobalMethod("clearTimeout", clearTimeout, 0);
+  _defineGlobalMethod("clearInterval", clearInterval, 0);
+  _defineGlobalMethod("queueMicrotask", queueMicrotask, 1);
 
   // ---- Performance (W3C High Resolution Time) ----
   const _perfState = new _WeakMap();
@@ -167,6 +164,16 @@
     ? _reflectConstruct(_EventTarget, [], Performance)
     : new Performance(_perfTok);
   _wmSet(_perfState, perfObj, true);
-  _defineGlobal("Performance", Performance);
-  _defineGlobal("performance", perfObj);
+  // Remove QuickJS-NG's built-in own `globalThis.performance` object so the WebIDL
+  // [Replaceable] getter on WorkerGlobalScope.prototype is inherited cleanly.
+  delete _g.performance;
+  if (_defineWorkerGlobalReplaceable) {
+    _defineWorkerGlobalReplaceable("performance", function (): any {
+      return perfObj;
+    });
+  } else {
+    _defineReplaceableGlobal("performance", function (): any {
+      return perfObj;
+    });
+  }
 });

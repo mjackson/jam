@@ -64,11 +64,12 @@
   const _readU32Le = W.readU32Le;
   const _symIterator = W.symIterator;
 
+  const _defineGlobalGetter = W.defineGlobalGetter;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
   const _toWebIDLString = W.toWebIDLString;
-  const _setFnMeta = W.setFnMeta;
+  const _WorkerGlobalScope = W.WorkerGlobalScope;
 
   const _opsRandomUuid = ops.randomUuid;
   const _opsFillRandom = ops.fillRandom;
@@ -2058,21 +2059,19 @@
   });
 
   const _globalCrypto = new Crypto(_cryptoToken);
-  const _getCrypto = function (this: any): any {
+  _defineGlobalGetter("crypto", function (): any {
     return _globalCrypto;
-  };
-  _setFnMeta(_getCrypto, "get crypto", 0);
-  _defineProperty(_g, "crypto", {
-    get: _getCrypto,
-    set: undefined,
-    enumerable: true,
-    configurable: true,
   });
+  if (_WorkerGlobalScope) {
+    const _cryptoDesc = _getOwnPropDesc(_g, "crypto");
+    if (_cryptoDesc) {
+      _defineProperty(_WorkerGlobalScope.prototype, "crypto", _cryptoDesc);
+    }
+  }
 
   void _Object;
   void _keys;
   void _hasOwn;
-  void _getOwnPropDesc;
   void _setProtoOf;
   void _promiseThen;
   void _Array;
