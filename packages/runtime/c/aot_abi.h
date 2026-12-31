@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define JAM_AOT_ABI_VERSION 3u
+#define JAM_AOT_ABI_VERSION 4u
 #define JAM_DEOPT_SENTINEL UINT64_MAX
 #define JAM_SHADOW_STACK_MAX 64u
 
@@ -38,6 +38,7 @@ typedef struct JamSchedOutbox JamSchedOutbox;
 #define JAM_SCHED_EV_FETCH_ABORT         12u
 #define JAM_SCHED_EV_WAIT_UNTIL_REG      13u
 #define JAM_SCHED_EV_WAIT_UNTIL_SETTLE   14u
+#define JAM_SCHED_EV_AOT_FETCH           15u
 
 typedef struct JamSchedEvent {
     uint32_t kind;
@@ -104,6 +105,10 @@ typedef struct JamAotArray {
     int64_t len;
     int64_t cap;
 } JamAotArray;
+typedef struct JamAotFetchReq {
+    const uint8_t *url_ptr, *method_ptr, *headers_ptr, *body_ptr;
+    uint64_t url_len, method_len, headers_len, body_len;
+} JamAotFetchReq;
 
 /* Flat function-pointer vtable passed to AOT worker flat images via init_fn. */
 struct JamHostApi {
@@ -285,6 +290,10 @@ struct JamHostApi {
         const uint8_t **out_ptr, uint64_t *out_len
     );
     uint64_t (*qjs_call_export)(JamRequestCtx *ctx, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv); /* field 44 */
+    uint32_t (*suspend_fetch)(JamRequestCtx *ctx, const uint8_t *url_ptr, uint64_t url_len, /* field 45 */
+        const uint8_t *method_ptr, uint64_t method_len, const uint8_t *headers_ptr, uint64_t headers_len,
+        const uint8_t *body_ptr, uint64_t body_len, uint32_t timeout_ms,
+        void *frame, JamAsyncResumeFn resume_fn);
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -328,6 +337,11 @@ struct JamRequestCtx {
     int32_t async_pending;                 /* field 33 (offset 468) */
     /* Per-worker scheduler event outbox drained by Blood WorkerScheduler */
     JamSchedOutbox *sched_outbox;          /* field 34 (offset 472) */
+    /* Opaque wire headers: [u16 count]([u16 name_len][u16 val_len][name][val])* */
+    const uint8_t *req_headers_ptr;        /* field 35 (offset 480) */
+    uint64_t req_headers_len;              /* field 36 (offset 488) */
+    const uint8_t *res_headers_ptr;        /* field 37 (offset 496) */
+    uint64_t res_headers_len;              /* field 38 (offset 504) */
 };
 
 typedef struct JamWorkerDescriptor {

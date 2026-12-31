@@ -695,12 +695,202 @@ priv fn wl_drain_fetch_cmds(
     }
 }
 
+priv fn wl_encode_wire_headers(headers: [IpcFetchHeader]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2)
+    ipc_push_u16(mut out, headers.len().to_u16())
+    for i in 0..headers.len() {
+        ipc_push_u16(mut out, headers[i].name.len().to_u16())
+        ipc_push_u16(mut out, headers[i].value.len().to_u16())
+        for j in 0..headers[i].name.len() { out.push(headers[i].name[j]) }
+        for j in 0..headers[i].value.len() { out.push(headers[i].value[j]) }
+    }
+    move out
+}
+
+priv fn wl_pack_aot_fetch_res(res: AotFetchResume) -> Vec<u8> {
+    let hlen = res.res_headers_wire.len()
+    let blen = res.res_body.len()
+    let out: Vec<u8> = Vec.with_capacity(10 + hlen + blen)
+    ipc_push_u16(mut out, res.status)
+    ipc_push_u32(mut out, hlen.to_u32())
+    ipc_push_u32(mut out, blen.to_u32())
+    for i in 0..hlen { out.push(res.res_headers_wire[i]) }
+    for i in 0..blen { out.push(res.res_body[i]) }
+    move out
+}
+
+priv fn wl_resume_aot_fetch(
+    mut wl: WorkerLoopState,
+    sid: u32,
+    res: AotFetchResume,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.in_reset || wl.rt.is_null() || !wl_is_active_stream(wl, sid) || wl.slot.sm.phase != .Suspended {
+        return
+    }
+    let tag: u32 = JAM_ASYNC_TAG_REJECTED
+    let lo: u64 = res.error_code.to_u64()
+    let hi: u64 = 0u64
+    if !res.rejected {
+        let packed = wl_pack_aot_fetch_res(res)
+        let staged_ptr = JamRuntimeApi.worker_arena_stage_bytes(wl.rt, packed)
+        if staged_ptr != 0u64 {
+            tag = JAM_ASYNC_TAG_STR
+            lo = staged_ptr
+            hi = packed.len()
+        } else {
+            lo = 7u64
+        }
+    }
+    let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+    let rrc = JamRuntimeApi.worker_slot_resume_aot(
+        wl.rt, res.frame_ptr, res.resume_fn, tag, lo, hi,
+        wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns, mut out_cpu,
+    )
+    wl.slot.cpu_used_ns = out_cpu[0]
+    wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+    if rrc == 2 || rrc == 3 || (rrc == 0 && !ws_stream_has_pending_ops(wl.sched, sid)) {
+        wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+    } else if rrc < 0 {
+        JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+        wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+    }
+}
+
+priv fn wl_aot_fetch_reject_val(sid: u32, op_id: u32, frame_ptr: u64, resume_fn: u64, code: u32) -> AotFetchResume {
+    AotFetchResume {
+        stream_id: sid, op_id, subfetch_id: 0u32,
+        frame_ptr, resume_fn, rejected: true, error_code: code,
+        status: 0u16, res_headers_wire: Vec.new(), res_body: Vec.new(),
+    }
+}
+
+priv fn wl_start_aot_fetch(
+    mut wl: WorkerLoopState,
+    ev: RawSchedEvent,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.in_reset || !wl_is_active_stream(wl, ev.stream_id) || ev.p2 == 0u64 {
+        return
+    }
+    let sid = ev.stream_id
+    let lens: [u64; 4] = [0u64; 4]
+    let lrc = JamRuntimeApi.aot_fetch_req_lens(ev.p1, mut lens)
+    if lrc != 0 || lens[0] == 0u64 || lens[0] > IPC_FETCH_MAX_URL_BYTES.to_u64()
+        || lens[1] > IPC_FETCH_MAX_METHOD_BYTES.to_u64()
+        || lens[2] > IPC_FETCH_MAX_HEAD_BYTES.to_u64()
+        || lens[3] > WS_DEFAULT_SUBFETCH_WINDOW_BYTES.to_u64()
+    {
+        wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, if lens[3] > WS_DEFAULT_SUBFETCH_WINDOW_BYTES.to_u64() { 6u32 } else { 1u32 }), mut ct_scratch, mut body_scratch)
+        return
+    }
+    let url: Vec<u8> = Vec.with_capacity(lens[0])
+    for _ in 0..lens[0] { url.push(0u8) }
+    let method: Vec<u8> = Vec.with_capacity(if lens[1] > 0u64 { lens[1] } else { 3u64 })
+    for _ in 0..lens[1] { method.push(0u8) }
+    let hraw: Vec<u8> = Vec.with_capacity(lens[2])
+    for _ in 0..lens[2] { hraw.push(0u8) }
+    let body: Vec<u8> = Vec.with_capacity(lens[3])
+    for _ in 0..lens[3] { body.push(0u8) }
+    let _ = JamRuntimeApi.aot_fetch_req_copy(ev.p1, 0u32, mut url)
+    if lens[1] > 0u64 { let _ = JamRuntimeApi.aot_fetch_req_copy(ev.p1, 1u32, mut method) }
+    if lens[2] > 0u64 { let _ = JamRuntimeApi.aot_fetch_req_copy(ev.p1, 2u32, mut hraw) }
+    if lens[3] > 0u64 { let _ = JamRuntimeApi.aot_fetch_req_copy(ev.p1, 3u32, mut body) }
+    if method.is_empty() {
+        method.push(71u8); method.push(69u8); method.push(84u8) // "GET"
+    }
+    let hdrs: Vec<IpcFetchHeader> = Vec.new()
+    if !hraw.is_empty() {
+        if hraw.len() < 2u64 {
+            wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, 1u32), mut ct_scratch, mut body_scratch)
+            return
+        }
+        let hcount = ipc_u16(hraw, 0u64)
+        match ipc_decode_headers(hraw, 2u64, hcount) {
+            .Ok { headers: decoded, next_off } => {
+                if next_off != hraw.len() {
+                    wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, 1u32), mut ct_scratch, mut body_scratch)
+                    return
+                }
+                hdrs = move decoded
+            },
+            .Error(_) => {
+                wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, 1u32), mut ct_scratch, mut body_scratch)
+                return
+            },
+        }
+    }
+    let sf_id = ws_alloc_aot_subfetch_id(mut wl.sched) ?? {
+        wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, 2u32), mut ct_scratch, mut body_scratch)
+        return
+    }
+    let flags: u16 = (if body.is_empty() { FETCH_START_FLAG_NO_BODY } else { 0u16 })
+        | (if ev.aux > 0u32 { FETCH_START_FLAG_HAS_TIMEOUT } else { 0u16 })
+    let start_enc = match ipc_encode_fetch_start(IpcFetchStart {
+        subfetch_id: sf_id,
+        flags,
+        redirect_mode: FETCH_REDIRECT_FOLLOW,
+        method: move method,
+        url: move url,
+        headers: move hdrs,
+        timeout_ms: ev.aux,
+    }) {
+        .Ok(b) => move b,
+        .Error(_) => {
+            wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, 1u32), mut ct_scratch, mut body_scratch)
+            return
+        },
+    }
+    let sref = ws_aot_fetch_open(
+        mut wl.sched, sid, ev.op_id, sf_id, ev.lo, ev.p2,
+        WS_DEFAULT_SUBFETCH_WINDOW_BYTES, WS_DEFAULT_SUBFETCH_WINDOW_BYTES,
+    ) ?? {
+        wl_resume_aot_fetch(mut wl, sid, wl_aot_fetch_reject_val(sid, ev.op_id, ev.lo, ev.p2, 2u32), mut ct_scratch, mut body_scratch)
+        return
+    }
+    if !wl_queue_frame(mut wl, sid, OP_FETCH_START, 0u16, start_enc) {
+        let _ = ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 2u32)
+        return
+    }
+    if body.is_empty() {
+        let _ = ws_subfetch_mark_req_done(mut wl.sched, sid, sf_id, sref.gen)
+        return
+    }
+    if !ws_subfetch_consume_req_credit(mut wl.sched, sid, sf_id, sref.gen, body.len().to_u32()) {
+        if ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 6u32) is .Some(rej) {
+            wl_emit_fetch_abort(mut wl, sid, sf_id, 6u32)
+            wl_resume_aot_fetch(mut wl, sid, rej, mut ct_scratch, mut body_scratch)
+        }
+        return
+    }
+    match ipc_encode_fetch_req_body(IpcFetchReqBody {
+        subfetch_id: sf_id, flags: FETCH_BODY_FLAG_END_STREAM, data: move body,
+    }) {
+        .Ok(benc) => {
+            if wl_queue_frame(mut wl, sid, OP_FETCH_REQ_BODY, 0u16, benc) {
+                let _ = ws_subfetch_mark_req_done(mut wl.sched, sid, sf_id, sref.gen)
+            } else {
+                let _ = ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 2u32)
+            }
+        },
+        .Error(_) => {
+            if ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 1u32) is .Some(rej) {
+                wl_emit_fetch_abort(mut wl, sid, sf_id, 1u32)
+                wl_resume_aot_fetch(mut wl, sid, rej, mut ct_scratch, mut body_scratch)
+            }
+        },
+    }
+}
+
 priv fn wl_drain_sched_events(
     mut wl: WorkerLoopState,
     mut ct_scratch: Vec<u8>,
     mut body_scratch: Vec<u8>,
 ) needs { JamRuntimeApi } {
     let saw_fetch_ev = false
+    let aot_fetches: Vec<RawSchedEvent> = Vec.new()
     let batch: Vec<RawSchedEvent> = Vec.with_capacity(64)
     for _ in 0..64 { batch.push(raw_sched_event_zero()) }
     let drained_any = true
@@ -712,6 +902,10 @@ priv fn wl_drain_sched_events(
         }
         for i in 0..n {
             let ev = batch[i]
+            if ev.kind == SCHED_EV_AOT_FETCH {
+                aot_fetches.push(ev)
+                continue
+            }
             if ev.kind == SCHED_EV_FETCH_START || ev.kind == SCHED_EV_FETCH_REQ_BODY
                 || ev.kind == SCHED_EV_FETCH_WINDOW || ev.kind == SCHED_EV_FETCH_ABORT
             {
@@ -771,6 +965,9 @@ priv fn wl_drain_sched_events(
         }
     }
     wl_drain_fetch_cmds(mut wl, saw_fetch_ev, mut ct_scratch, mut body_scratch)
+    for aev in aot_fetches {
+        wl_start_aot_fetch(mut wl, aev, mut ct_scratch, mut body_scratch)
+    }
     wl_drain_console_logs(mut wl)
 }
 
@@ -1279,14 +1476,22 @@ priv fn wl_handle_frame(
             .Ok(m) => m,
             .Error(_) => { return false },
         }
+        let is_err = (msg.flags & FETCH_RES_FLAG_ERROR) != 0u16
+        let no_body = (msg.flags & FETCH_RES_FLAG_NO_BODY) != 0u16
+        if ws_is_aot_subfetch(wl.sched, msg.subfetch_id) {
+            let hwire = wl_encode_wire_headers(msg.headers)
+            if ws_aot_fetch_on_res_head(mut wl.sched, sid, msg.subfetch_id, msg.status, hwire, is_err, no_body, msg.error_code) is .Some(res) {
+                wl_resume_aot_fetch(mut wl, sid, res, mut ct_scratch, mut body_scratch)
+            }
+            return false
+        }
         let gen = wl_lookup_subfetch(wl.sched, sid, msg.subfetch_id) ?? { return false }
         if ws_subfetch_get(wl.sched, sid, msg.subfetch_id, gen) is .Some(st) {
             if st.res_done {
                 return false
             }
         }
-        let is_err = (msg.flags & FETCH_RES_FLAG_ERROR) != 0u16
-        if is_err || (msg.flags & FETCH_RES_FLAG_NO_BODY) != 0u16 {
+        if is_err || no_body {
             let _ = ws_subfetch_mark_res_done(mut wl.sched, sid, msg.subfetch_id, gen)
             let should_close = is_err
             if !should_close {
@@ -1312,7 +1517,27 @@ priv fn wl_handle_frame(
             .Ok(m) => m,
             .Error(_) => { return false },
         }
+        let is_err = (msg.flags & FETCH_BODY_FLAG_ERROR) != 0u16
+        let is_end = (msg.flags & FETCH_BODY_FLAG_END_STREAM) != 0u16
         let gen = wl_lookup_subfetch(wl.sched, sid, msg.subfetch_id) ?? { return false }
+        if ws_is_aot_subfetch(wl.sched, msg.subfetch_id) {
+            if msg.data.len() > 0 && !ws_subfetch_consume_res_credit(mut wl.sched, sid, msg.subfetch_id, gen, msg.data.len().to_u32()) {
+                wl_emit_fetch_abort(mut wl, sid, msg.subfetch_id, 8u32)
+                if ws_aot_fetch_on_abort(mut wl.sched, sid, msg.subfetch_id, 8u32) is .Some(rej) {
+                    wl_resume_aot_fetch(mut wl, sid, rej, mut ct_scratch, mut body_scratch)
+                }
+                return false
+            }
+            if ws_aot_fetch_on_res_body(mut wl.sched, sid, msg.subfetch_id, msg.data, is_err, is_end, msg.error_code) is .Some(res) {
+                wl_resume_aot_fetch(mut wl, sid, res, mut ct_scratch, mut body_scratch)
+            } else if msg.data.len() > 0 && ws_subfetch_add_res_credit(mut wl.sched, sid, msg.subfetch_id, gen, msg.data.len().to_u32()) {
+                match ipc_encode_fetch_window(IpcFetchWindow { subfetch_id: msg.subfetch_id, dir: FETCH_WINDOW_DIR_RES, delta: msg.data.len().to_u32() }) {
+                    .Ok(enc) => { let _ = wl_queue_frame(mut wl, sid, OP_FETCH_WINDOW, 0u16, enc) },
+                    .Error(_) => {},
+                }
+            }
+            return false
+        }
         if ws_subfetch_get(wl.sched, sid, msg.subfetch_id, gen) is .Some(st) {
             if st.res_done {
                 return false
@@ -1327,8 +1552,6 @@ priv fn wl_handle_frame(
             )
             return false
         }
-        let is_err = (msg.flags & FETCH_BODY_FLAG_ERROR) != 0u16
-        let is_end = (msg.flags & FETCH_BODY_FLAG_END_STREAM) != 0u16
         if is_err || is_end {
             let _ = ws_subfetch_mark_res_done(mut wl.sched, sid, msg.subfetch_id, gen)
             let should_close = is_err
@@ -1376,6 +1599,12 @@ priv fn wl_handle_frame(
         let msg = match ipc_decode_fetch_abort(payload) {
             .Ok(m) => m,
             .Error(_) => { return false },
+        }
+        if ws_is_aot_subfetch(wl.sched, msg.subfetch_id) {
+            if ws_aot_fetch_on_abort(mut wl.sched, sid, msg.subfetch_id, msg.reason_code) is .Some(rej) {
+                wl_resume_aot_fetch(mut wl, sid, rej, mut ct_scratch, mut body_scratch)
+            }
+            return false
         }
         let gen = wl_lookup_subfetch(wl.sched, sid, msg.subfetch_id) ?? { return false }
         let _ = ws_subfetch_abort(mut wl.sched, sid, msg.subfetch_id, gen)

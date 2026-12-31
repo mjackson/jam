@@ -1307,6 +1307,7 @@ int32_t jam_worker_slot_init(
     rt->ctx.interrupt_flag = &g_worker_interrupt_flag;
     rt->ctx.stream_id = stream_id;
     rt->ctx.sched_outbox = rt->sched_outbox;
+    rt->ctx.req_headers_ptr = (const uint8_t *)"";
     rt->req_active = 1;
     return 0;
 }
@@ -1596,6 +1597,24 @@ uint64_t jam_worker_slot_copy_body(
     memcpy(out_buf, ctx->res_body_ptr + offset, take);
     return (uint64_t)take;
 }
+int32_t jam_worker_slot_set_req_headers(JamWorkerRt *rt, const uint8_t *hdrs, size_t len) {
+    if (!rt || !rt->arena || !rt->req_active) return -1;
+    if (!hdrs || len == 0u) { rt->ctx.req_headers_ptr = (const uint8_t *)""; rt->ctx.req_headers_len = 0u; return 0; }
+    uint8_t *copy = (uint8_t *)jam_arena_alloc(rt->arena, len, 1u);
+    if (!copy) return -3;
+    memcpy(copy, hdrs, len); rt->ctx.req_headers_ptr = copy; rt->ctx.req_headers_len = len; return 0;
+}
+uint64_t jam_worker_slot_copy_res_headers(const JamWorkerRt *rt, uint64_t off, uint8_t *out, size_t cap) {
+    if (!rt || !rt->req_active || !out || cap == 0u || !rt->ctx.res_headers_ptr || off >= rt->ctx.res_headers_len) return 0u;
+    uint64_t rem = rt->ctx.res_headers_len - off; size_t take = rem < (uint64_t)cap ? (size_t)rem : cap;
+    memcpy(out, rt->ctx.res_headers_ptr + off, take); return (uint64_t)take;
+}
+uint64_t jam_worker_arena_stage_bytes(JamWorkerRt *rt, const uint8_t *data, size_t len) {
+    if (!rt || !rt->arena || !rt->req_active || !data || len == 0u) return 0u;
+    uint8_t *dst = (uint8_t *)jam_arena_alloc(rt->arena, len, 8u);
+    if (!dst) return 0u;
+    memcpy(dst, data, len); return (uint64_t)(uintptr_t)dst;
+}
 
 void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id) {
     if (!rt) return;
@@ -1661,7 +1680,7 @@ int32_t jam_worker_shm_exec_fast(
         && ((size_t)rt->ctx.res_ct_len + rt->ctx.res_body_len > (size_t)JAM_SHM_RES_CAP));
     int is_streaming = (!rt->ctx.is_timeout && !rt->ctx.has_exception
         && rt->qjs_ctx && jam_qjs_has_active_res_stream(rt->qjs_ctx, stream_id) != 0);
-    if (exec_rc != 1 && !has_sched && !has_logs && !has_wu && !too_large && !is_streaming) {
+    if (exec_rc != 1 && !has_sched && !has_logs && !has_wu && !too_large && !is_streaming && rt->ctx.res_headers_len == 0u) {
         uint16_t status = 200u, ct_len = 0u;
         uint8_t ct_tmp[512];
         uint64_t res_body_len = 0ull;

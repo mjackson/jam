@@ -14,6 +14,38 @@ pub const WS_DEFAULT_MAX_SUBFETCHES_WORKER: u64 = 128
 pub const WS_DEFAULT_MAX_SUBFETCHES_PER_STREAM: u64 = 32
 pub const WS_DEFAULT_SUBFETCH_WINDOW_BYTES: u32 = 65536
 pub const WS_MAX_SUBFETCH_WINDOW_BYTES: u32 = 67108864
+pub const SCHED_EV_AOT_FETCH: u32 = 15
+pub const JAM_ASYNC_TAG_STR: u32 = 4
+pub const JAM_ASYNC_TAG_REJECTED: u32 = 0x80000000u32
+pub const WS_AOT_FETCH_MAX_BODY_BYTES: u64 = 4194304
+pub const WS_AOT_FETCH_MAX_HEAD_BYTES: u64 = 65536
+pub const WS_AOT_SUBFETCH_ID_MIN: u32 = 0x80000001u32
+
+pub struct AotFetchEntry {
+    pub stream_id: u32
+    pub op_id: u32
+    pub subfetch_id: u32
+    pub gen: u32
+    pub frame_ptr: u64
+    pub resume_fn: u64
+    pub status: u16
+    pub res_head_seen: bool
+    pub res_headers_wire: Vec<u8>
+    pub res_body: Vec<u8>
+}
+
+pub struct AotFetchResume {
+    pub stream_id: u32
+    pub op_id: u32
+    pub subfetch_id: u32
+    pub frame_ptr: u64
+    pub resume_fn: u64
+    pub rejected: bool
+    pub error_code: u32
+    pub status: u16
+    pub res_headers_wire: Vec<u8>
+    pub res_body: Vec<u8>
+}
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Continuation {
@@ -109,6 +141,8 @@ pub struct WorkerScheduler {
     pub aot_op_handles: Map<u64, u32>
     pub qjs_fetch_handles: Map<u64, u32>
     pub subfetch_by_id: Map<u32, u32>
+    pub aot_fetches: Map<u32, AotFetchEntry>
+    pub next_aot_subfetch_id: u32
     pub abort_signal_handles: Map<u64, u32>
     pub wait_until_states: Map<u32, WaitUntilState>
     pub max_subfetches_worker: u64
@@ -151,6 +185,7 @@ priv fn ws_release_handle_full(mut ws: WorkerScheduler, stream_id: u32, handle_i
             },
             .SubFetch { subfetch_id, .. } => {
                 let _ = ws.subfetch_by_id.remove(subfetch_id)
+                let _ = ws.aot_fetches.remove(subfetch_id)
             },
             .AotTimer { stream_id: sid, op_id, .. } => {
                 let _ = ws.aot_op_handles.remove(ws_pair_key(sid, op_id))
@@ -177,6 +212,8 @@ pub fn ws_new(max_handles: u64) -> WorkerScheduler {
         aot_op_handles: Map.new(),
         qjs_fetch_handles: Map.new(),
         subfetch_by_id: Map.new(),
+        aot_fetches: Map.new(),
+        next_aot_subfetch_id: WS_AOT_SUBFETCH_ID_MIN,
         abort_signal_handles: Map.new(),
         wait_until_states: Map.new(),
         max_subfetches_worker: WS_DEFAULT_MAX_SUBFETCHES_WORKER,
@@ -457,6 +494,7 @@ pub fn ws_pop_due(mut ws: WorkerScheduler, now_ns: u64) -> Option<DueEvent> {
             },
             .SubFetch { subfetch_id, .. } => {
                 let _ = ws.subfetch_by_id.remove(subfetch_id)
+                let _ = ws.aot_fetches.remove(subfetch_id)
             },
             .AbortSignal { stream_id, signal_id } => {
                 let _ = ws.abort_signal_handles.remove(ws_pair_key(stream_id, signal_id))
@@ -819,6 +857,178 @@ pub fn ws_subfetch_close(
     ws_subfetch_abort(mut ws, stream_id, subfetch_id, gen)
 }
 
+pub fn ws_alloc_aot_subfetch_id(mut ws: WorkerScheduler) -> Option<u32> {
+    for _ in 0..1024u32 {
+        let cand = ws.next_aot_subfetch_id
+        ws.next_aot_subfetch_id = if cand >= 0xFFFFFFFEu32 || cand < WS_AOT_SUBFETCH_ID_MIN {
+            WS_AOT_SUBFETCH_ID_MIN
+        } else {
+            cand + 1u32
+        }
+        if !ws.subfetch_by_id.contains(cand) && !ws.aot_fetches.contains(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn ws_is_aot_subfetch(ws: WorkerScheduler, subfetch_id: u32) -> bool {
+    ws.aot_fetches.contains(subfetch_id)
+}
+
+pub fn ws_aot_fetch_open(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    op_id: u32,
+    subfetch_id: u32,
+    frame_ptr: u64,
+    resume_fn: u64,
+    initial_req_credit: u32,
+    initial_res_credit: u32,
+) -> Option<SubFetchRef> {
+    if stream_id == 0u32 || op_id == 0u32 || subfetch_id == 0u32 || resume_fn == 0u64 {
+        return .None
+    }
+    if ws.aot_fetches.contains(subfetch_id) {
+        return .None
+    }
+    let sref = ws_subfetch_open(mut ws, stream_id, subfetch_id, initial_req_credit, initial_res_credit) ?? {
+        return .None
+    }
+    ws.aot_fetches.insert(subfetch_id, AotFetchEntry {
+        stream_id,
+        op_id,
+        subfetch_id,
+        gen: sref.gen,
+        frame_ptr,
+        resume_fn,
+        status: 0u16,
+        res_head_seen: false,
+        res_headers_wire: Vec.new(),
+        res_body: Vec.new(),
+    })
+    .Some(sref)
+}
+
+priv fn ws_aot_fetch_reject_entry(mut ws: WorkerScheduler, entry: AotFetchEntry, error_code: u32) -> AotFetchResume {
+    let _ = ws_subfetch_abort(mut ws, entry.stream_id, entry.subfetch_id, entry.gen)
+    AotFetchResume {
+        stream_id: entry.stream_id,
+        op_id: entry.op_id,
+        subfetch_id: entry.subfetch_id,
+        frame_ptr: entry.frame_ptr,
+        resume_fn: entry.resume_fn,
+        rejected: true,
+        error_code,
+        status: 0u16,
+        res_headers_wire: Vec.new(),
+        res_body: Vec.new(),
+    }
+}
+
+pub fn ws_aot_fetch_on_res_head(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    subfetch_id: u32,
+    status: u16,
+    headers_wire: [u8],
+    is_err: bool,
+    no_body: bool,
+    error_code: u32,
+) -> Option<AotFetchResume> {
+    let entry = ws.aot_fetches.remove(subfetch_id) ?? { return .None }
+    if entry.stream_id != stream_id || entry.res_head_seen {
+        ws.aot_fetches.insert(subfetch_id, move entry)
+        return .None
+    }
+    if is_err {
+        return .Some(ws_aot_fetch_reject_entry(mut ws, entry, error_code))
+    }
+    if headers_wire.len() > WS_AOT_FETCH_MAX_HEAD_BYTES {
+        return .Some(ws_aot_fetch_reject_entry(mut ws, entry, 8u32))
+    }
+    let hcopy: Vec<u8> = Vec.with_capacity(headers_wire.len())
+    for i in 0..headers_wire.len() { hcopy.push(headers_wire[i]) }
+    if no_body {
+        let _ = ws_subfetch_mark_res_done(mut ws, stream_id, subfetch_id, entry.gen)
+        let _ = ws_subfetch_close(mut ws, stream_id, subfetch_id, entry.gen)
+        return .Some(AotFetchResume {
+            stream_id: entry.stream_id,
+            op_id: entry.op_id,
+            subfetch_id: entry.subfetch_id,
+            frame_ptr: entry.frame_ptr,
+            resume_fn: entry.resume_fn,
+            rejected: false,
+            error_code: 0u32,
+            status,
+            res_headers_wire: move hcopy,
+            res_body: Vec.new(),
+        })
+    }
+    entry.status = status
+    entry.res_head_seen = true
+    entry.res_headers_wire = move hcopy
+    ws.aot_fetches.insert(subfetch_id, move entry)
+    .None
+}
+
+pub fn ws_aot_fetch_on_res_body(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    subfetch_id: u32,
+    chunk: [u8],
+    is_err: bool,
+    is_end: bool,
+    error_code: u32,
+) -> Option<AotFetchResume> {
+    let entry = ws.aot_fetches.remove(subfetch_id) ?? { return .None }
+    if entry.stream_id != stream_id {
+        ws.aot_fetches.insert(subfetch_id, move entry)
+        return .None
+    }
+    if is_err {
+        return .Some(ws_aot_fetch_reject_entry(mut ws, entry, error_code))
+    }
+    if chunk.len() > WS_AOT_FETCH_MAX_BODY_BYTES
+        || entry.res_body.len() > WS_AOT_FETCH_MAX_BODY_BYTES - chunk.len()
+    {
+        return .Some(ws_aot_fetch_reject_entry(mut ws, entry, 8u32))
+    }
+    for i in 0..chunk.len() { entry.res_body.push(chunk[i]) }
+    if is_end {
+        let _ = ws_subfetch_mark_res_done(mut ws, stream_id, subfetch_id, entry.gen)
+        let _ = ws_subfetch_close(mut ws, stream_id, subfetch_id, entry.gen)
+        return .Some(AotFetchResume {
+            stream_id: entry.stream_id,
+            op_id: entry.op_id,
+            subfetch_id: entry.subfetch_id,
+            frame_ptr: entry.frame_ptr,
+            resume_fn: entry.resume_fn,
+            rejected: false,
+            error_code: 0u32,
+            status: entry.status,
+            res_headers_wire: move entry.res_headers_wire,
+            res_body: move entry.res_body,
+        })
+    }
+    ws.aot_fetches.insert(subfetch_id, move entry)
+    .None
+}
+
+pub fn ws_aot_fetch_on_abort(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    subfetch_id: u32,
+    reason_code: u32,
+) -> Option<AotFetchResume> {
+    let entry = ws.aot_fetches.remove(subfetch_id) ?? { return .None }
+    if entry.stream_id != stream_id {
+        ws.aot_fetches.insert(subfetch_id, move entry)
+        return .None
+    }
+    .Some(ws_aot_fetch_reject_entry(mut ws, entry, reason_code))
+}
+
 pub fn ws_wait_until_register(mut ws: WorkerScheduler, stream_id: u32, deadline_ns: u64) -> bool {
     if stream_id == 0 || deadline_ns == 0 {
         return false
@@ -1070,6 +1280,24 @@ pub fn ws_invariants_hold(ws: WorkerScheduler) -> bool {
         }
     }
     let per_stream_sf: Map<u32, u64> = Map.new()
+    for sf_id in ws.aot_fetches.keys() {
+        let hid = ws.subfetch_by_id.lookup(sf_id) ?? { return false }
+        let hs = jam_web.web_handle_slot_index(hid)
+        if hs >= ws.continuations.len() { return false }
+        if ws.aot_fetches.lookup(sf_id) is .Some(ae) {
+            if ae.stream_id == 0u32 || ae.subfetch_id != sf_id || ae.resume_fn == 0u64 { return false }
+            if ae.res_headers_wire.len() > WS_AOT_FETCH_MAX_HEAD_BYTES { return false }
+            if ae.res_body.len() > WS_AOT_FETCH_MAX_BODY_BYTES { return false }
+            match ws.continuations[hs] {
+                .SubFetch { stream_id: sf_sid, gen: sf_gen, .. } => {
+                    if sf_sid != ae.stream_id || sf_gen != ae.gen { return false }
+                },
+                _ => { return false },
+            }
+        } else {
+            return false
+        }
+    }
     for i in 0..ws.continuations.len() {
         match ws.continuations[i] {
             .None => {
