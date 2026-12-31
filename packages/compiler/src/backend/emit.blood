@@ -175,6 +175,9 @@ priv fn ssa_emit_func(
     fn_ret_tys: Map<u64, str>,
     fn_param_tys: Map<u64, Vec<str>>,
     rep: ValRepKind,
+    all_strings: Vec<str>,
+    extra_str_idx: Map<str, u64>,
+    intr_cat: Option<IntrinsicCatalog>,
 ) {
     let fsym = fn_syms.lookup(orig_f.id) ?? ssa_ir_sanitize_sym(orig_f.name)
     let has_await = ssa_func_has_await(orig_f)
@@ -203,8 +206,10 @@ priv fn ssa_emit_func(
         fn_syms: fn_syms.clone(),
         fn_ret_tys: fn_ret_tys.clone(),
         fn_param_tys: fn_param_tys.clone(),
-        strings: m.strings.clone(),
+        strings: all_strings.clone(),
         shapes: m.shapes.clone(),
+        extra_str_idx: extra_str_idx.clone(),
+        intr_catalog: intr_cat.clone(),
     }
     for mf in m.functions {
         let ar = if !mf.blocks.is_empty() && ssa_parse_rest_js_idx(mf.blocks[0].label) is .Some(ri) {
@@ -749,46 +754,173 @@ priv fn ssa_emit_qjs_thunk(
     }
 }
 
+priv fn ssa_collect_emit_metadata(m: SsaModule) -> (Vec<str>, Map<str, u64>, Option<IntrinsicCatalog>, bool, bool, Vec<str>, Set<u64>) {
+    let all_strings: Vec<str> = m.strings.clone()
+    let str_idx: Map<str, u64> = Map.new()
+    for i in 0..all_strings.len() {
+        str_idx.insert(all_strings[i].clone(), i)
+    }
+    let has_catalog_intr = false
+    let needs_gen_stubs = false
+    let needs_timeout_abort = false
+    let math_decls_seen: Set<str> = Set.new()
+    let math_decls: Vec<str> = []
+    let thunk_fns: Set<u64> = Set.new()
+
+    if m.entry_fn_id is .Some(eid) { thunk_fns.insert(eid) }
+    if m.module_init_fn_id is .Some(mid) { thunk_fns.insert(mid) }
+    for f in m.functions {
+        if f.is_exported { thunk_fns.insert(f.id) }
+        if f.is_generator || f.is_async { needs_gen_stubs = true }
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .CheckInterrupt => { needs_timeout_abort = true },
+                    .IterInit { .. } | .IterNext { .. } | .Yield { .. } | .YieldStar { .. } | .Await { .. } => {
+                        needs_gen_stubs = true
+                    },
+                    .MakeClosure { fn_id, .. } => {
+                        thunk_fns.insert(fn_id)
+                    },
+                    .MakeAsyncFrame { fn_id, .. } => {
+                        thunk_fns.insert(fn_id)
+                        needs_gen_stubs = true
+                    },
+                    .NewClass { ctor_fn_id, .. } => {
+                        thunk_fns.insert(ctor_fn_id)
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } => {
+                        if intrinsic_id < 0x10000u32 {
+                            has_catalog_intr = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    let intr_cat: Option<IntrinsicCatalog> = if has_catalog_intr {
+        let cat = build_intrinsic_catalog()
+        for f in m.functions {
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id < 0x10000u32 {
+                        if intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                            if desc.receiver == "Math" && desc.is_static {
+                                let md_opt: Option<str> = match desc.method {
+                                    "sqrt" => .Some("@llvm.sqrt.f64"),
+                                    "floor" => .Some("@llvm.floor.f64"),
+                                    "ceil" => .Some("@llvm.ceil.f64"),
+                                    "abs" => .Some("@llvm.fabs.f64"),
+                                    "trunc" => .Some("@llvm.trunc.f64"),
+                                    _ => .None,
+                                }
+                                if md_opt is .Some(md) && !math_decls_seen.contains(md) {
+                                    math_decls_seen.insert(md.clone())
+                                    math_decls.push(md)
+                                }
+                            }
+                            if !desc.method.is_empty() && str_idx.lookup(desc.method).is_none() {
+                                let idx = all_strings.len()
+                                str_idx.insert(desc.method.clone(), idx)
+                                all_strings.push(desc.method.clone())
+                            }
+                            if desc.receiver == "crypto.subtle" {
+                                if str_idx.lookup("crypto").is_none() {
+                                    let idx = all_strings.len()
+                                    str_idx.insert("crypto", idx)
+                                    all_strings.push("crypto")
+                                }
+                                if str_idx.lookup("subtle").is_none() {
+                                    let idx = all_strings.len()
+                                    str_idx.insert("subtle", idx)
+                                    all_strings.push("subtle")
+                                }
+                            } else if !desc.receiver.is_empty() && str_idx.lookup(desc.receiver).is_none() {
+                                let idx = all_strings.len()
+                                str_idx.insert(desc.receiver.clone(), idx)
+                                all_strings.push(desc.receiver.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Some(move cat)
+    } else {
+        .None
+    }
+
+    (move all_strings, move str_idx, move intr_cat, needs_gen_stubs, needs_timeout_abort, move math_decls, move thunk_fns)
+}
+
 /// Emit complete, self-contained opaque-pointer LLVM IR (`.ll`) from canonical SSA IR.
+/// Automatically prunes dead runtime stubs (`@aot_gen_self`, `.gen_k_*`, `@__jam_timeout_abort`,
+/// and boxed QuickJS thunks for internal-only helpers).
 pub fn emit_ssa_llvm_ir(m: SsaModule) -> str {
+    emit_ssa_llvm_ir_with_opts(m, true)
+}
+
+/// Emit ABI v5 LLVM IR with explicit control over `@jam_shapes_table` emission.
+/// Pass `emit_shape_table = false` for `JAM1` images (keeps `.rodata` relocation-free
+/// while preserving `m.shapes` for `FieldGet`/`FieldSet`/`NewAotObject` layout queries).
+pub fn emit_ssa_llvm_ir_with_opts(m: SsaModule, emit_shape_table: bool) -> str {
     let rep = SSA_VAL_REP_DEFAULT
+    let (all_strings, extra_str_idx, intr_cat, needs_gen_stubs, needs_timeout_abort, math_decls, thunk_fns) = ssa_collect_emit_metadata(m)
     let out = ""
     out.push("; ModuleID = 'jam_worker_ssa'\n")
     out.push("; Direct LLVM IR emitted by Jam SSA backend (ABI v5)\n\n")
-    out.push("declare i1 @llvm.expect.i1(i1, i1)\n\n")
-    out.push("define internal i64 @aot_gen_self(ptr %ctx, i64 %this_h, i32 %argc, ptr %argv, i32 %capc, ptr %caps) #0 {\nentry:\n  ret i64 %this_h\n}\n\n")
+    out.push("declare i1 @llvm.expect.i1(i1, i1)\n")
+    for md in math_decls {
+        out.push("declare double ")
+        out.push(md)
+        out.push("(double)\n")
+    }
+    out.push("\n")
+    if needs_gen_stubs {
+        out.push("define internal i64 @aot_gen_self(ptr %ctx, i64 %this_h, i32 %argc, ptr %argv, i32 %capc, ptr %caps) #0 {\nentry:\n  ret i64 %this_h\n}\n\n")
+    }
 
     // Core ABI v5 struct definitions from the single-source schema (`llvm/abi_schema.blood`).
     emit_abi_struct_defs(mut out)
 
-    // Module-level constant strings.
+    // Module-level constant strings (dead generator keys pruned when unused).
     ssa_ir_emit_cstr(mut out, ".entry_name", "fetch")
-    ssa_ir_emit_cstr(mut out, ".gen_k_val", "value")
-    ssa_ir_emit_cstr(mut out, ".gen_k_done", "done")
-    ssa_ir_emit_cstr(mut out, ".gen_k_next", "next")
-    ssa_ir_emit_cstr(mut out, ".gen_k_sym", "Symbol")
-    ssa_ir_emit_cstr(mut out, ".gen_k_iter", "iterator")
+    if needs_gen_stubs {
+        ssa_ir_emit_cstr(mut out, ".gen_k_val", "value")
+        ssa_ir_emit_cstr(mut out, ".gen_k_done", "done")
+        ssa_ir_emit_cstr(mut out, ".gen_k_next", "next")
+        ssa_ir_emit_cstr(mut out, ".gen_k_sym", "Symbol")
+        ssa_ir_emit_cstr(mut out, ".gen_k_iter", "iterator")
+    }
     ssa_ir_emit_cstr(mut out, ".file_name", m.file_name)
-    for i in 0..m.strings.len() {
-        ssa_ir_emit_str_sym(mut out, ".str", i, m.strings[i])
+    for i in 0..all_strings.len() {
+        ssa_ir_emit_str_sym(mut out, ".str", i, all_strings[i])
     }
     out.push("\n")
 
     // Static ABI v5 metadata tables.
-    ssa_emit_shape_table(mut out, m)
+    if emit_shape_table {
+        ssa_emit_shape_table(mut out, m)
+    }
     ssa_emit_frames_table(mut out, m)
 
-    // Worker init and cold preemption abort stub.
+    // Worker init and cold preemption abort stub (pruned when no CheckInterrupt exists).
     out.push("define internal void @jam_worker_init(ptr %api) #1 {\nentry:\n  ret void\n}\n\n")
-    ssa_emit_timeout_abort_stub(mut out)
+    if needs_timeout_abort {
+        ssa_emit_timeout_abort_stub(mut out)
+    }
 
-    // Emit fast functions and optional boxed QuickJS thunks for exported functions.
+    // Emit fast functions and boxed QuickJS thunks only for QuickJS-callable functions.
     let (fn_syms, fn_ret_tys, fn_param_tys) = ssa_build_fn_sym_map(m)
     for i in 0..m.functions.len() {
         let f = m.functions[i]
-        ssa_emit_func(mut out, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep)
-        let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
-        ssa_emit_qjs_thunk(mut out, f, fsym, rep)
+        ssa_emit_func(mut out, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep, all_strings, extra_str_idx, intr_cat)
+        if thunk_fns.contains(f.id) {
+            let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
+            ssa_emit_qjs_thunk(mut out, f, fsym, rep)
+        }
     }
 
     // Worker fetch entrypoint dispatches through `qctx->dispatch_fn` (set by `@jam_module_init`).
@@ -821,7 +953,7 @@ pub fn emit_ssa_llvm_ir(m: SsaModule) -> str {
     }
 
     // ABI v5 worker descriptor (16 fields, 104 bytes).
-    ssa_emit_worker_descriptor(mut out, m, 0u64, has_module_init)
+    ssa_emit_worker_descriptor(mut out, m, 0u64, has_module_init, emit_shape_table)
 
     out.push("attributes #0 = { nounwind \"no-builtins\" \"no-jump-tables\"=\"true\" }\n")
     out.push("attributes #1 = { cold noinline nounwind \"no-builtins\" \"no-jump-tables\"=\"true\" }\n")

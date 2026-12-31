@@ -1,0 +1,199 @@
+namespace jam_compiler
+
+// Topological SCC Pass Manager & Optimization Pipeline (Task 3.8).
+// Orchestrates all 7 pure `SsaModule -> SsaModule` specialization passes with
+// `--disable-pass=<name>` toggles, optional per-pass `verify_ssa_module()` gates,
+// and clean `--opt=none` (opt_level == 0) bypass for differential testing.
+
+pub struct OptPipelineConfig {
+    pub opt_level: u8 = 3u8
+    pub disabled_passes: Vec<str> = []
+    pub verify_each_pass: bool = false
+    pub allow_sync_settled_await: bool = false
+}
+
+pub struct OptPipelineStats {
+    pub passes_run: Vec<str>
+    pub verify_errors: u64
+    pub inline: OptInlineStats
+    pub shapes: OptShapesStats
+    pub collections: OptCollectionsStats
+    pub loop_version: OptLvStats
+    pub unbox: OptUnboxStats
+    pub async_opt: OptAsyncStats
+    pub rc_elide: OptRcStats
+}
+
+pub fn opt_pipeline_empty_stats() -> OptPipelineStats {
+    OptPipelineStats {
+        passes_run: [],
+        verify_errors: 0u64,
+        inline: OptInlineStats {},
+        shapes: opt_shapes_empty_stats(),
+        collections: OptCollectionsStats {},
+        loop_version: OptLvStats {
+            loops_detected: 0u64,
+            loops_versioned: 0u64,
+            hoisted_guards: 0u64,
+            restart_edges: 0u64,
+            skipped_side_effect: 0u64,
+            skipped_budget: 0u64,
+        },
+        unbox: OptUnboxStats {
+            unboxed_consts: 0u64,
+            unboxed_ops: 0u64,
+            unboxed_locals: 0u64,
+            inserted_guards: 0u64,
+            dual_entrypoints: 0u64,
+            fast_calls_rewritten: 0u64,
+        },
+        async_opt: OptAsyncStats {},
+        rc_elide: OptRcStats {
+            dups_elided: 0u64,
+            frees_elided: 0u64,
+            borrowed_converted: 0u64,
+            unwind_frees_preserved: 0u64,
+            escaped_dups_preserved: 0u64,
+        },
+    }
+}
+
+pub fn opt_pass_is_disabled(cfg: OptPipelineConfig, name: str) -> bool {
+    for p in cfg.disabled_passes {
+        if p == name || p == "all" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_pipeline_verify(m: SsaModule, cfg: OptPipelineConfig, pass_name: str, mut stats: OptPipelineStats) -> bool {
+    if !cfg.verify_each_pass {
+        return true
+    }
+    let errs = verify_ssa_module(m)
+    if !errs.is_empty() {
+        stats.verify_errors += errs.len()
+        let _ = pass_name
+        return false
+    }
+    true
+}
+
+/// Run the full SCC-aware specialization & optimization pipeline on `m`.
+/// When `cfg.opt_level == 0` or `"all"` is disabled, returns `m` untouched
+/// alongside fresh `SummaryDb` / `EscapeDb` for `--opt=none` differential parity.
+pub fn opt_run_pipeline(
+    m: SsaModule,
+    sema: SemaDb,
+    cfg: OptPipelineConfig,
+) -> (SsaModule, SummaryDb, EscapeDb, OptPipelineStats) {
+    let stats = opt_pipeline_empty_stats()
+    let cur = m.clone()
+    let sum_db = ipa_build_summaries(cur)
+    let esc_db = ipa_analyze_escape(cur)
+
+    if cfg.opt_level == 0u8 || opt_pass_is_disabled(cfg, "all") {
+        return (move cur, move sum_db, move esc_db, move stats)
+    }
+
+    // 1. Closure devirtualization, flat env lowering & small helper inlining.
+    if !opt_pass_is_disabled(cfg, "inline") {
+        let (next, ist) = opt_inline_module(cur, sum_db, esc_db)
+        if opt_pipeline_verify(next, cfg, "inline", mut stats) {
+            stats.inline = ist
+            stats.passes_run.push("inline")
+            cur = move next
+            sum_db = ipa_build_summaries(cur)
+            esc_db = ipa_analyze_escape(cur)
+        }
+    }
+
+    // 2. Static shape field loads & union shape-ID range checks (when shapes exist).
+    if !opt_pass_is_disabled(cfg, "shapes") && !cur.shapes.is_empty() {
+        let (next, sst) = opt_shapes_module(cur, sema)
+        if opt_pipeline_verify(next, cfg, "shapes", mut stats) {
+            stats.shapes = sst
+            stats.passes_run.push("shapes")
+            cur = move next
+            if sst.static_field_gets > 0u64 || sst.static_field_sets > 0u64 || sst.guarded_shape_checks > 0u64 || sst.union_range_checks > 0u64 {
+                sum_db = ipa_build_summaries(cur)
+                esc_db = ipa_analyze_escape(cur)
+            }
+        }
+    }
+
+    // 3. Typed collections, strings, JSON & WinterCG Web API intrinsic lowering.
+    if !opt_pass_is_disabled(cfg, "collections") {
+        let cat = build_intrinsic_catalog()
+        let (next, cst) = opt_collections_module(cur, cat, esc_db)
+        if opt_pipeline_verify(next, cfg, "collections", mut stats) {
+            stats.collections = cst
+            stats.passes_run.push("collections")
+            cur = move next
+            let changed = cst.array_ops_specialized > 0u64 ||
+                cst.arrays_tiered_arena > 0u64 ||
+                cst.guards_inserted > 0u64 ||
+                cst.string_json_ops_specialized > 0u64 ||
+                cst.map_set_ops_specialized > 0u64 ||
+                cst.typed_array_ops_specialized > 0u64 ||
+                cst.web_intrinsics_lowered > 0u64
+            if changed {
+                sum_db = ipa_build_summaries(cur)
+                esc_db = ipa_analyze_escape(cur)
+            }
+        }
+    }
+
+    // 4. Loop versioning with side-effect-free iteration restart (O2+).
+    if cfg.opt_level >= 2u8 && !opt_pass_is_disabled(cfg, "loop_version") {
+        let (next, lvst) = opt_lv_module(cur, sum_db)
+        if opt_pipeline_verify(next, cfg, "loop_version", mut stats) {
+            stats.loop_version = lvst
+            stats.passes_run.push("loop_version")
+            cur = move next
+            if lvst.loops_versioned > 0u64 {
+                sum_db = ipa_build_summaries(cur)
+            }
+        }
+    }
+
+    // 5. Primitive unboxing, cold guards & dual fastcc/boxed entrypoints.
+    if !opt_pass_is_disabled(cfg, "unbox") {
+        let (next, ust) = opt_unbox_module(cur, sum_db)
+        if opt_pipeline_verify(next, cfg, "unbox", mut stats) {
+            stats.unbox = ust
+            stats.passes_run.push("unbox")
+            cur = move next
+            if ust.inserted_guards > 0u64 || ust.dual_entrypoints > 0u64 {
+                esc_db = ipa_analyze_escape(cur)
+            }
+        }
+    }
+
+    // 6. Async coroutine frame unboxing (strict microtask ordering by default).
+    if !opt_pass_is_disabled(cfg, "async_opt") {
+        let aopts = OptAsyncOpts { allow_sync_settled_await: cfg.allow_sync_settled_await }
+        let (next, ast) = opt_async_opt_module_with_opts(cur, esc_db, aopts)
+        if opt_pipeline_verify(next, cfg, "async_opt", mut stats) {
+            stats.async_opt = ast
+            stats.passes_run.push("async_opt")
+            cur = move next
+            if ast.frame_locals_unboxed > 0u64 || ast.box_unbox_pairs_elided > 0u64 || ast.settled_await_fast_paths > 0u64 || ast.frames_tiered_arena > 0u64 {
+                esc_db = ipa_analyze_escape(cur)
+            }
+        }
+    }
+
+    // 7. SSA borrow/owned reference-count elision.
+    if !opt_pass_is_disabled(cfg, "rc_elide") {
+        let (next, rst) = opt_rc_elide_module(cur, esc_db)
+        if opt_pipeline_verify(next, cfg, "rc_elide", mut stats) {
+            stats.rc_elide = rst
+            stats.passes_run.push("rc_elide")
+            cur = move next
+        }
+    }
+
+    (move cur, move sum_db, move esc_db, move stats)
+}

@@ -1,0 +1,216 @@
+namespace jam_compiler
+
+// Per-SCC Parallel LLVM Emission Units & Content-Addressed `.o` Cache Keys (Task 3.8).
+// Partitions functions by `SummaryDb.sccs` in deterministic topological order so
+// independent SCCs can be emitted cleanly and merged deterministically into one
+// self-contained ABI v5 LLVM IR module, with SHA-256 content keys for `.cache/jam-aot-obj/`.
+
+pub struct SsaSccIrUnit {
+    pub scc_id: u32
+    pub fn_ids: Vec<u64>
+    pub ir_text: str
+}
+
+priv fn pe_hex_nibble(n: u8) -> str {
+    match n {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+/// Compute a deterministic SHA-256 hex cache key over `(ll_bytes, opt_level, ABI v5, codegen flags)`
+/// for content-addressed `.o` caching under `.cache/jam-aot-obj/`.
+pub fn compute_aot_obj_cache_key(ll_bytes: [u8], opt_level: u8) -> str {
+    let flags_tag: [u8] = "JAM1|abi=5|fPIC|fno-builtin|fno-jump-tables"
+    let buf: Vec<u8> = Vec.with_capacity(ll_bytes.len() + flags_tag.len() + 4u64)
+    for b in flags_tag {
+        buf.push(b)
+    }
+    buf.push(0u8)
+    buf.push(opt_level)
+    buf.push(0u8)
+    buf.push(5u8)
+    for b in ll_bytes {
+        buf.push(b)
+    }
+    let digest = jam_image_sha256(buf)
+    let out = ""
+    for i in 0..32 {
+        let b = digest[i]
+        out.push(pe_hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push(pe_hex_nibble(b & 0x0fu8))
+    }
+    out
+}
+
+priv fn emit_ssa_scc_units_with_meta(
+    m: SsaModule,
+    sum_db: SummaryDb,
+    all_strings: Vec<str>,
+    extra_str_idx: Map<str, u64>,
+    intr_cat: Option<IntrinsicCatalog>,
+    thunk_fns: Set<u64>,
+    fn_syms: Map<u64, str>,
+    fn_ret_tys: Map<u64, str>,
+    fn_param_tys: Map<u64, Vec<str>>,
+) -> Vec<SsaSccIrUnit> {
+    let rep = SSA_VAL_REP_DEFAULT
+    let fn_to_idx: Map<u64, u64> = Map.new()
+    for i in 0..m.functions.len() {
+        fn_to_idx.insert(m.functions[i].id, i)
+    }
+
+    let emitted: Set<u64> = Set.new()
+    let units: Vec<SsaSccIrUnit> = []
+
+    for si in 0..sum_db.sccs.len() {
+        let scc_ids = sum_db.sccs[si]
+        let unit_ir = ""
+        let kept_ids: Vec<u64> = []
+        for fid in scc_ids {
+            if emitted.contains(fid) { continue }
+            if fn_to_idx.lookup(fid) is .Some(fi) {
+                emitted.insert(fid)
+                kept_ids.push(fid)
+                let f = m.functions[fi]
+                ssa_emit_func(mut unit_ir, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep, all_strings, extra_str_idx, intr_cat)
+                if thunk_fns.contains(f.id) {
+                    let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
+                    ssa_emit_qjs_thunk(mut unit_ir, f, fsym, rep)
+                }
+            }
+        }
+        if !kept_ids.is_empty() {
+            units.push(SsaSccIrUnit {
+                scc_id: si.to_u32(),
+                fn_ids: move kept_ids,
+                ir_text: move unit_ir,
+            })
+        }
+    }
+
+    // Append any function absent from `sum_db.sccs` deterministically in module order.
+    let tail_ir = ""
+    let tail_ids: Vec<u64> = []
+    for i in 0..m.functions.len() {
+        let f = m.functions[i]
+        if !emitted.contains(f.id) {
+            emitted.insert(f.id)
+            tail_ids.push(f.id)
+            ssa_emit_func(mut tail_ir, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep, all_strings, extra_str_idx, intr_cat)
+            if thunk_fns.contains(f.id) {
+                let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
+                ssa_emit_qjs_thunk(mut tail_ir, f, fsym, rep)
+            }
+        }
+    }
+    if !tail_ids.is_empty() {
+        units.push(SsaSccIrUnit {
+            scc_id: units.len().to_u32(),
+            fn_ids: move tail_ids,
+            ir_text: move tail_ir,
+        })
+    }
+
+    units
+}
+
+/// Partition `m.functions` into deterministic per-SCC LLVM IR units following `sum_db.sccs`.
+pub fn emit_ssa_scc_units(m: SsaModule, sum_db: SummaryDb) -> Vec<SsaSccIrUnit> {
+    let (all_strings, extra_str_idx, intr_cat, _, _, _, thunk_fns) = ssa_collect_emit_metadata(m)
+    let (fn_syms, fn_ret_tys, fn_param_tys) = ssa_build_fn_sym_map(m)
+    emit_ssa_scc_units_with_meta(m, sum_db, all_strings, extra_str_idx, intr_cat, thunk_fns, fn_syms, fn_ret_tys, fn_param_tys)
+}
+
+/// Emit complete ABI v5 LLVM IR assembled deterministically from per-SCC units
+/// (with dead runtime stub pruning).
+pub fn emit_ssa_llvm_ir_parallel(m: SsaModule, sum_db: SummaryDb) -> str {
+    emit_ssa_llvm_ir_parallel_with_opts(m, sum_db, true)
+}
+
+/// Emit complete ABI v5 LLVM IR assembled deterministically from per-SCC units
+/// with explicit control over `@jam_shapes_table` emission.
+pub fn emit_ssa_llvm_ir_parallel_with_opts(m: SsaModule, sum_db: SummaryDb, emit_shape_table: bool) -> str {
+    let (all_strings, extra_str_idx, intr_cat, needs_gen_stubs, needs_timeout_abort, math_decls, thunk_fns) = ssa_collect_emit_metadata(m)
+    let (fn_syms, fn_ret_tys, fn_param_tys) = ssa_build_fn_sym_map(m)
+    let units = emit_ssa_scc_units_with_meta(m, sum_db, all_strings, extra_str_idx, intr_cat, thunk_fns, fn_syms, fn_ret_tys, fn_param_tys)
+
+    let out = ""
+    out.push("; ModuleID = 'jam_worker_ssa'\n")
+    out.push("; Direct LLVM IR emitted by Jam SSA backend (ABI v5, SCC-ordered)\n\n")
+    out.push("declare i1 @llvm.expect.i1(i1, i1)\n")
+    for md in math_decls {
+        out.push("declare double ")
+        out.push(md)
+        out.push("(double)\n")
+    }
+    out.push("\n")
+    if needs_gen_stubs {
+        out.push("define internal i64 @aot_gen_self(ptr %ctx, i64 %this_h, i32 %argc, ptr %argv, i32 %capc, ptr %caps) #0 {\nentry:\n  ret i64 %this_h\n}\n\n")
+    }
+
+    emit_abi_struct_defs(mut out)
+
+    ssa_ir_emit_cstr(mut out, ".entry_name", "fetch")
+    if needs_gen_stubs {
+        ssa_ir_emit_cstr(mut out, ".gen_k_val", "value")
+        ssa_ir_emit_cstr(mut out, ".gen_k_done", "done")
+        ssa_ir_emit_cstr(mut out, ".gen_k_next", "next")
+        ssa_ir_emit_cstr(mut out, ".gen_k_sym", "Symbol")
+        ssa_ir_emit_cstr(mut out, ".gen_k_iter", "iterator")
+    }
+    ssa_ir_emit_cstr(mut out, ".file_name", m.file_name)
+    for i in 0..all_strings.len() {
+        ssa_ir_emit_str_sym(mut out, ".str", i, all_strings[i])
+    }
+    out.push("\n")
+
+    if emit_shape_table {
+        ssa_emit_shape_table(mut out, m)
+    }
+    ssa_emit_frames_table(mut out, m)
+
+    out.push("define internal void @jam_worker_init(ptr %api) #1 {\nentry:\n  ret void\n}\n\n")
+    if needs_timeout_abort {
+        ssa_emit_timeout_abort_stub(mut out)
+    }
+
+    for u in units {
+        out.push(u.ir_text)
+    }
+
+    out.push("define dso_local i32 @jam_worker_fetch(ptr %ctx) #0 {\nentry:\n")
+    out.push("  %api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 ")
+    ssa_ir_push_u32(mut out, REQ_CTX_F_API)
+    out.push("\n  %api = load ptr, ptr %api_p\n")
+    out.push("  %fn_p = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 ")
+    ssa_ir_push_u32(mut out, HOST_API_F_QJS_DISPATCH_FETCH)
+    out.push("\n  %fn = load ptr, ptr %fn_p\n")
+    out.push("  %rc = call i32 %fn(ptr %ctx)\n  ret i32 %rc\n}\n\n")
+
+    let has_module_init = m.module_init_fn_id is .Some(_)
+    if m.module_init_fn_id is .Some(mid) {
+        let msym = fn_syms.lookup(mid) ?? "init"
+        let mret = fn_ret_tys.lookup(mid) ?? "i32"
+        out.push("define dso_local i32 @jam_module_init(ptr %ctx) #0 {\nentry:\n")
+        if mret == "void" {
+            out.push("  call fastcc void @fn_")
+            out.push(msym)
+            out.push("_fast(ptr %ctx)\n  ret i32 0\n}\n\n")
+        } else {
+            out.push("  %r = call fastcc ")
+            out.push(mret)
+            out.push(" @fn_")
+            out.push(msym)
+            out.push("_fast(ptr %ctx)\n  ret i32 0\n}\n\n")
+        }
+    }
+
+    ssa_emit_worker_descriptor(mut out, m, 0u64, has_module_init, emit_shape_table)
+
+    out.push("attributes #0 = { nounwind \"no-builtins\" \"no-jump-tables\"=\"true\" }\n")
+    out.push("attributes #1 = { cold noinline nounwind \"no-builtins\" \"no-jump-tables\"=\"true\" }\n")
+    out
+}

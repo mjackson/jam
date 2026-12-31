@@ -135,6 +135,30 @@ pub fn compile_verified_worker_ll(
     0
 }
 
+priv fn aot_try_read_cached_obj(cache_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(cache_path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .None }
+    let bytes = try { std.sys.Fs.read(cache_path)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.is_empty() || bytes.len() > 33554432u64 { return .None }
+    .Some(move bytes)
+}
+
+priv fn aot_try_write_cached_obj(cache_dir: str, cache_path: str, obj_bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(cache_dir)? {
+            std.sys.Fs.make_dir_all(cache_dir)?
+        }
+        std.sys.Fs.write_atomic(cache_path, obj_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 pub fn compile_ll_to_jam(
     ll_text: str,
     out_path: str,
@@ -143,15 +167,62 @@ pub fn compile_ll_to_jam(
     modules: u64,
     opt_level: u8 = JAM_OPT_O3,
 ) -> BuildResult needs { JamRuntimeApi, std.sys.Fs } fails { BuildError } {
-    if out_path.is_empty() || out_path.starts_with("-") || out_path.starts_with("@") || out_path.contains("\0") {
+    if out_path.is_empty() || out_path.len() >= 512u64 || out_path.starts_with("-") || out_path.starts_with("@") || out_path.contains("\0") {
         fail BuildError { message: "unsafe output path '$out_path'" }
     }
     let ll_bytes: [u8] = ll_text
     let out_path_bytes: [u8] = out_path
     let out_sz: [u64; 1] = [0]
-    let rc = compile_verified_worker_ll(ll_bytes, out_path_bytes, mut out_sz, opt_level)
+
+    // Content-addressed `.o` build cache under `.cache/jam-aot-obj/` (best-effort;
+    // always runs `link_object_to_jam_image` + `verify_worker_artifact_bytes`).
+    let cache_dir = ".cache/jam-aot-obj"
+    let cache_key = jam_compiler.compute_aot_obj_cache_key(ll_bytes, opt_level)
+    let cache_path = "${cache_dir}/${cache_key}_O${opt_level}.o"
+    let rc: i32 = -1
+    if aot_try_read_cached_obj(cache_path) is .Some(obj_buf) {
+        if jam_compiler.link_object_to_jam_image(obj_buf) is .Some(jam_bytes) {
+            if jam_compiler.verify_worker_artifact_bytes(jam_bytes, 16777216u64).is_none() {
+                if JamRuntimeApi.write_file(out_path_bytes, jam_bytes) != 0 {
+                    fail BuildError { message: "failed to build verified JAM1 worker image: rc = -9" }
+                }
+                out_sz[0] = jam_bytes.len()
+                rc = 0
+            }
+        }
+    }
     if rc != 0 {
-        fail BuildError { message: "failed to build verified JAM1 worker image: rc = $rc" }
+        let tmp_obj_path = get_unique_temp_path("worker_obj", "o")
+        let tmp_obj_bytes: [u8] = tmp_obj_path
+        let compile_rc = JamRuntimeApi.compile_ll_rlimit_opt(ll_bytes, tmp_obj_bytes, opt_level)
+        if compile_rc != 0 {
+            JamRuntimeApi.unlink(tmp_obj_bytes)
+            fail BuildError { message: "failed to build verified JAM1 worker image: rc = $compile_rc" }
+        }
+        let obj_sz_i64 = JamRuntimeApi.file_size(tmp_obj_bytes)
+        if obj_sz_i64 <= 0 || obj_sz_i64.to_u64() > 33554432u64 {
+            JamRuntimeApi.unlink(tmp_obj_bytes)
+            fail BuildError { message: "failed to build verified JAM1 worker image: rc = -7" }
+        }
+        let obj_sz = obj_sz_i64.to_u64()
+        let obj_buf: Vec<u8> = Vec.with_capacity(obj_sz)
+        for _ in 0..obj_sz { obj_buf.push(0u8) }
+        let got = JamRuntimeApi.read_file(tmp_obj_bytes, mut obj_buf)
+        JamRuntimeApi.unlink(tmp_obj_bytes)
+        if got != obj_sz_i64 {
+            fail BuildError { message: "failed to build verified JAM1 worker image: rc = -7" }
+        }
+        let jam_bytes = jam_compiler.link_object_to_jam_image(obj_buf) ?? {
+            fail BuildError { message: "failed to build verified JAM1 worker image: rc = -8" }
+        }
+        if jam_compiler.verify_worker_artifact_bytes(jam_bytes, 16777216u64).is_some() {
+            fail BuildError { message: "failed to build verified JAM1 worker image: rc = -8" }
+        }
+        if JamRuntimeApi.write_file(out_path_bytes, jam_bytes) != 0 {
+            fail BuildError { message: "failed to build verified JAM1 worker image: rc = -9" }
+        }
+        let _ = aot_try_write_cached_obj(cache_dir, cache_path, obj_buf)
+        out_sz[0] = jam_bytes.len()
     }
 
     let ll_path = "${out_path}.ll"
@@ -188,9 +259,14 @@ pub fn compile_worker_source(
     out_path: str,
     keep_ll: bool = false,
     opt_level: u8 = JAM_OPT_O3,
+    disabled_passes: Vec<str> = [],
 ) -> BuildResult needs { QjsRuntime, JamRuntimeApi, std.sys.Fs } fails { BuildError } {
+    let opt_cfg = jam_compiler.OptPipelineConfig {
+        opt_level,
+        disabled_passes: disabled_passes.clone(),
+    }
     let (ll_text, _) = try {
-        jam_compiler.compile_source_to_llvm_ir(virtual_path, source)?
+        jam_compiler.compile_source_to_llvm_ir_with_opts(virtual_path, source, opt_cfg)?
     } catch {
         jam_ts.Unsupported { .. } => {
             fail BuildError { message: "compile unsupported syntax" }
@@ -346,6 +422,7 @@ pub struct CompileOptions {
     pub defines: Vec<(str, str)> = []
     pub keep_ll: bool = false
     pub opt_level: u8 = JAM_OPT_O3
+    pub disabled_passes: Vec<str> = []
 }
 
 priv fn write_utf8_output(path: str, content: str) needs { std.sys.Fs } fails { BuildError } {
@@ -427,11 +504,15 @@ pub fn compile_worker_file_with_options(
         && (norm_entry.ends_with(".ts") || norm_entry.ends_with(".tsx"))
     {
         if vfs.files.lookup(graph_entry) is .Some(source) {
-            return compile_worker_source(graph_entry, source, opts.out_path, opts.keep_ll, opts.opt_level)?
+            return compile_worker_source(graph_entry, source, opts.out_path, opts.keep_ll, opts.opt_level, opts.disabled_passes)?
         }
     }
+    let opt_cfg = jam_compiler.OptPipelineConfig {
+        opt_level: opts.opt_level,
+        disabled_passes: opts.disabled_passes.clone(),
+    }
     let (ll_text, _, mod_count) = try {
-        jam_compiler.compile_vfs_to_llvm_ir(vfs, graph_entry)?
+        jam_compiler.compile_vfs_to_llvm_ir_with_opts(vfs, graph_entry, opt_cfg)?
     } catch {
         jam_ts.Unsupported { .. } => {
             fail BuildError { message: "compile unsupported syntax" }
@@ -492,36 +573,7 @@ pub fn analyze_worker_file(
             return rep
         }
     }
-    let b_opts = jam_compiler.BundleOptions { dce: true }
-    let graph_opt: Option<jam_compiler.BundleGraph> = try {
-        .Some(jam_compiler.bundle_worker_graph(vfs, graph_entry, b_opts)?)
-    } catch {
-        jam_compiler.BundleError { message, .. } => {
-            return jam_compiler.AotAnalysisReport {
-                path: entry_path.clone(),
-                mode: "hybrid",
-                fetch_reason: message,
-                fetch_line: 1,
-                fetch_col: 1,
-                compiled_fns: 0,
-                total_fns: 0,
-                thunk_fns: 0,
-            }
-        },
-    }
-    let graph = graph_opt ?? {
-        return jam_compiler.AotAnalysisReport {
-            path: entry_path.clone(),
-            mode: "hybrid",
-            fetch_reason: "bundle analysis unavailable",
-            fetch_line: 1,
-            fetch_col: 1,
-            compiled_fns: 0,
-            total_fns: 0,
-            thunk_fns: 0,
-        }
-    }
-    let rep = jam_compiler.analyze_aot_bundle(graph)
+    let rep = jam_compiler.analyze_aot_vfs(vfs, graph_entry)
     if rep.path == graph_entry {
         rep.path = entry_path.clone()
     }
