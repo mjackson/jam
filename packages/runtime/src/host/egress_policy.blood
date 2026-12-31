@@ -1,0 +1,1222 @@
+namespace jam_runtime
+
+// Pure-Blood SSRF IP classifier, DNS-pinning validator, outbound egress policy
+// evaluator, HTTPS-only header injection matcher, and cross-origin redirect
+// sensitive-header stripping helper. Zero external dependencies.
+
+pub const EGRESS_DEFAULT_MAX_REDIRECTS: u32 = 20u32
+pub const EGRESS_MAX_REDIRECTS_CAP: u32 = 20u32
+pub const EGRESS_DEFAULT_MAX_CONCURRENT: u32 = 32u32
+pub const EGRESS_DEFAULT_MAX_RESPONSE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const EGRESS_DEFAULT_TIMEOUT_MS: u32 = 30000u32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum IpBlockClass {
+    Public,
+    Unspecified,
+    Private,
+    CarrierGradeNat,
+    Loopback,
+    LinkLocal,
+    IetfProtocol,
+    Documentation,
+    Benchmark,
+    Multicast,
+    Reserved,
+    UniqueLocal,
+    SiteLocal,
+    Nat64Local,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Ipv4Addr {
+    pub bits: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Ipv6Addr {
+    pub hi: u64
+    pub lo: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ParsedIp {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EgressDenyReason {
+    InvalidScheme,
+    InvalidHost,
+    InvalidPort,
+    DeniedByRule,
+    DefaultDeny,
+    NotAllowed,
+    BlockedIp(IpBlockClass),
+    EmptyDnsAnswer,
+    InvalidDnsIp,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EgressDecision {
+    Allow,
+    Deny(EgressDenyReason),
+}
+
+@derive(Eq, Show)
+pub enum EgressPinResult {
+    Pinned { canonical_ip: str, ip: ParsedIp },
+    Deny(EgressDenyReason),
+}
+
+pub struct HeaderInjectionRule {
+    pub host_pattern: str
+    pub name: str
+    pub value: str
+}
+
+pub struct EgressHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct OutboundPolicy {
+    pub allow: Vec<str>
+    pub deny: Vec<str>
+    pub allow_private_ips: bool
+    pub max_redirects: u32
+    pub max_concurrent: u32
+    pub max_response_bytes: u64
+    pub timeout_ms: u32
+    pub header_rules: Vec<HeaderInjectionRule>
+}
+
+pub fn outbound_policy_default() -> OutboundPolicy {
+    let allow: Vec<str> = Vec.new()
+    let deny: Vec<str> = Vec.new()
+    let header_rules: Vec<HeaderInjectionRule> = Vec.new()
+    OutboundPolicy {
+        allow: move allow,
+        deny: move deny,
+        allow_private_ips: false,
+        max_redirects: EGRESS_DEFAULT_MAX_REDIRECTS,
+        max_concurrent: EGRESS_DEFAULT_MAX_CONCURRENT,
+        max_response_bytes: EGRESS_DEFAULT_MAX_RESPONSE_BYTES,
+        timeout_ms: EGRESS_DEFAULT_TIMEOUT_MS,
+        header_rules: move header_rules,
+    }
+}
+
+pub fn egress_effective_max_redirects(policy: OutboundPolicy) -> u32 {
+    if policy.max_redirects > EGRESS_MAX_REDIRECTS_CAP {
+        EGRESS_MAX_REDIRECTS_CAP
+    } else {
+        policy.max_redirects
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level ASCII / integer / string helpers (overflow- and shift-safe)
+// ---------------------------------------------------------------------------
+
+priv fn eg_is_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn eg_hex_val(b: u8) -> i32 {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8).to_i32() }
+    if b >= 0x41u8 && b <= 0x46u8 { return (b - 0x41u8).to_i32() + 10i32 }
+    if b >= 0x61u8 && b <= 0x66u8 { return (b - 0x61u8).to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn eg_lower_ascii(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn eg_into_str(v: Vec<u8>) -> str {
+    std.text.from_utf8(v) ?? ""
+}
+
+priv fn eg_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(eg_lower_ascii(b[i])) }
+    eg_into_str(out)
+}
+
+priv fn eg_slice_lower_str(b: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(eg_lower_ascii(b[i])) }
+    eg_into_str(out)
+}
+
+priv fn eg_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if eg_lower_ascii(a[i]) != eg_lower_ascii(b[i]) { return false }
+    }
+    true
+}
+
+priv fn eg_push_dec_u8(mut out: Vec<u8>, v: u8) {
+    if v >= 100u8 {
+        out.push(0x30u8 + (v / 100u8))
+        out.push(0x30u8 + ((v / 10u8) % 10u8))
+        out.push(0x30u8 + (v % 10u8))
+    } else if v >= 10u8 {
+        out.push(0x30u8 + (v / 10u8))
+        out.push(0x30u8 + (v % 10u8))
+    } else {
+        out.push(0x30u8 + v)
+    }
+}
+
+priv fn eg_push_hex_u16(mut out: Vec<u8>, v: u16) {
+    let hex: [u8] = "0123456789abcdef"
+    if v == 0u16 {
+        out.push(0x30u8)
+        return
+    }
+    let started = false
+    let shifts: [u16] = [12u16, 8u16, 4u16, 0u16]
+    for s in shifts {
+        let nib = ((v >> s) & 0x0Fu16).to_u64()
+        if nib != 0 || started {
+            started = true
+            out.push(hex[nib])
+        }
+    }
+}
+
+priv fn eg_mask_u32(prefix: u8) -> u32 {
+    if prefix == 0u8 { return 0u32 }
+    if prefix >= 32u8 { return 0xFFFFFFFFu32 }
+    let shift: u32 = 32u32 - prefix.to_u32()
+    0xFFFFFFFFu32 << shift
+}
+
+priv fn eg_mask_u64(prefix: u8) -> u64 {
+    if prefix == 0u8 { return 0u64 }
+    if prefix >= 64u8 { return 0xFFFFFFFFFFFFFFFFu64 }
+    let shift: u64 = 64u64 - prefix.to_u64()
+    0xFFFFFFFFFFFFFFFFu64 << shift
+}
+
+priv fn eg_ipv4_from_octets(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr {
+        bits: (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32(),
+    }
+}
+
+priv fn eg_ipv4_from_u16s(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr { bits: (hi.to_u32() << 16u32) | lo.to_u32() }
+}
+
+priv fn eg_ipv6_from_groups(
+    g0: u16, g1: u16, g2: u16, g3: u16,
+    g4: u16, g5: u16, g6: u16, g7: u16,
+) -> Ipv6Addr {
+    let hi = (g0.to_u64() << 48u64) | (g1.to_u64() << 32u64) | (g2.to_u64() << 16u64) | g3.to_u64()
+    let lo = (g4.to_u64() << 48u64) | (g5.to_u64() << 32u64) | (g6.to_u64() << 16u64) | g7.to_u64()
+    Ipv6Addr { hi, lo }
+}
+
+priv fn eg_ipv6_group(ip: Ipv6Addr, idx: u64) -> u16 {
+    if idx == 0 { return ((ip.hi >> 48u64) & 0xFFFFu64).to_u16() }
+    if idx == 1 { return ((ip.hi >> 32u64) & 0xFFFFu64).to_u16() }
+    if idx == 2 { return ((ip.hi >> 16u64) & 0xFFFFu64).to_u16() }
+    if idx == 3 { return (ip.hi & 0xFFFFu64).to_u16() }
+    if idx == 4 { return ((ip.lo >> 48u64) & 0xFFFFu64).to_u16() }
+    if idx == 5 { return ((ip.lo >> 32u64) & 0xFFFFu64).to_u16() }
+    if idx == 6 { return ((ip.lo >> 16u64) & 0xFFFFu64).to_u16() }
+    (ip.lo & 0xFFFFu64).to_u16()
+}
+
+// Strict non-negative decimal integer parser with no leading zeros (except "0").
+priv fn eg_parse_canonical_u8_max(b: [u8], max_val: u32) -> Option<u8> {
+    if b.len() == 0 || b.len() > 3 { return .None }
+    if b.len() > 1 && b[0] == 0x30u8 { return .None }
+    let val: u32 = 0u32
+    for i in 0..b.len() {
+        let c = b[i]
+        if !eg_is_digit(c) { return .None }
+        val = val * 10u32 + (c - 0x30u8).to_u32()
+    }
+    if val > max_val { return .None }
+    .Some(val.to_u8())
+}
+
+// Strict TCP port parser (1..65535, no leading zeros).
+priv fn eg_parse_port_bytes(b: [u8]) -> Option<u16> {
+    if b.len() == 0 || b.len() > 5 { return .None }
+    if b[0] == 0x30u8 { return .None }
+    let val: u32 = 0u32
+    for i in 0..b.len() {
+        let c = b[i]
+        if !eg_is_digit(c) { return .None }
+        val = val * 10u32 + (c - 0x30u8).to_u32()
+    }
+    if val < 1u32 || val > 65535u32 { return .None }
+    .Some(val.to_u16())
+}
+
+// ---------------------------------------------------------------------------
+// Strict canonical IPv4 and IPv6 parsers
+// ---------------------------------------------------------------------------
+
+priv fn eg_parse_ipv4_bytes(b: [u8]) -> Option<Ipv4Addr> {
+    if b.len() < 7 || b.len() > 15 { return .None }
+    let octets: Vec<u8> = Vec.with_capacity(4)
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        let at_end = i == b.len()
+        if at_end || b[i] == 0x2Eu8 { // '.'
+            if octets.len() >= 4 { return .None }
+            let seg = b[start..i]
+            match eg_parse_canonical_u8_max(seg, 255u32) {
+                .Some(v) => octets.push(v),
+                .None => return .None,
+            }
+            start = i + 1
+        }
+    }
+    if octets.len() != 4 { return .None }
+    .Some(eg_ipv4_from_octets(octets[0], octets[1], octets[2], octets[3]))
+}
+
+pub fn egress_parse_ipv4(raw: str) -> Option<Ipv4Addr> {
+    let b: [u8] = raw
+    eg_parse_ipv4_bytes(b)
+}
+
+priv fn eg_parse_hex_group(b: [u8]) -> Option<u16> {
+    if b.len() == 0 || b.len() > 4 { return .None }
+    let val: u32 = 0u32
+    for i in 0..b.len() {
+        let d = eg_hex_val(b[i])
+        if d < 0i32 { return .None }
+        val = (val << 4u32) | d.to_u32()
+    }
+    .Some(val.to_u16())
+}
+
+priv fn eg_parse_ipv6_side(b: [u8], allow_v4_tail: bool) -> Option<(Vec<u16>, bool)> {
+    let groups: Vec<u16> = Vec.new()
+    if b.len() == 0 { return .Some((move groups, false)) }
+    // Reject leading or trailing single colon in a side slice.
+    if b[0] == 0x3Au8 || b[b.len() - 1] == 0x3Au8 { return .None }
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        let at_end = i == b.len()
+        if at_end || b[i] == 0x3Au8 {
+            let seg = b[start..i]
+            if seg.len() == 0 { return .None }
+            let has_dot = for j in 0..seg.len() {
+                if seg[j] == 0x2Eu8 { break true }
+            } else { false }
+            if has_dot {
+                if !allow_v4_tail || !at_end { return .None }
+                match eg_parse_ipv4_bytes(seg) {
+                    .Some(v4) => {
+                        groups.push(((v4.bits >> 16u32) & 0xFFFFu32).to_u16())
+                        groups.push((v4.bits & 0xFFFFu32).to_u16())
+                        return .Some((move groups, true))
+                    },
+                    .None => return .None,
+                }
+            } else {
+                match eg_parse_hex_group(seg) {
+                    .Some(g) => groups.push(g),
+                    .None => return .None,
+                }
+            }
+            start = i + 1
+        }
+    }
+    .Some((move groups, false))
+}
+
+priv fn eg_parse_ipv6_bytes(b: [u8]) -> Option<Ipv6Addr> {
+    if b.len() < 2 || b.len() > 45 { return .None }
+    // Reject zone IDs ('%'), brackets, whitespace, or any disallowed byte.
+    for i in 0..b.len() {
+        let c = b[i]
+        if eg_hex_val(c) < 0i32 && c != 0x3Au8 && c != 0x2Eu8 {
+            return .None
+        }
+    }
+    // Reject triple colon ":::" and locate at most one "::".
+    let dcolon: i64 = -1i64
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] == 0x3Au8 && b[i + 1] == 0x3Au8 {
+            if i + 2 < b.len() && b[i + 2] == 0x3Au8 { return .None }
+            if dcolon >= 0i64 { return .None }
+            dcolon = i.to_i64()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let out: Vec<u16> = Vec.with_capacity(8)
+    if dcolon < 0i64 {
+        match eg_parse_ipv6_side(b, true) {
+            .Some((gs, _has_v4)) => {
+                if gs.len() != 8 { return .None }
+                for k in 0..8 { out.push(gs[k]) }
+            },
+            .None => return .None,
+        }
+    } else {
+        let split = dcolon.to_u64()
+        let left_slice = b[0..split]
+        let right_slice = b[(split + 2)..b.len()]
+        let left: Vec<u16> = match eg_parse_ipv6_side(left_slice, false) {
+            .Some((gs, _)) => move gs,
+            .None => return .None,
+        }
+        let right: Vec<u16> = match eg_parse_ipv6_side(right_slice, true) {
+            .Some((gs, _)) => move gs,
+            .None => return .None,
+        }
+        let explicit = left.len() + right.len()
+        // "::" must compress at least one 16-bit group (strict RFC 4291).
+        if explicit >= 8 { return .None }
+        let zeros = 8 - explicit
+        for k in 0..left.len() { out.push(left[k]) }
+        for _ in 0..zeros { out.push(0u16) }
+        for k in 0..right.len() { out.push(right[k]) }
+    }
+    if out.len() != 8 { return .None }
+    .Some(eg_ipv6_from_groups(out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]))
+}
+
+pub fn egress_parse_ipv6(raw: str) -> Option<Ipv6Addr> {
+    let b: [u8] = raw
+    eg_parse_ipv6_bytes(b)
+}
+
+pub fn egress_parse_ip(raw: str) -> Option<ParsedIp> {
+    let b: [u8] = raw
+    match eg_parse_ipv4_bytes(b) {
+        .Some(v4) => return .Some(.V4(v4)),
+        .None => {},
+    }
+    match eg_parse_ipv6_bytes(b) {
+        .Some(v6) => return .Some(.V6(v6)),
+        .None => .None,
+    }
+}
+
+pub fn egress_format_ipv4(ip: Ipv4Addr) -> str {
+    let out: Vec<u8> = Vec.with_capacity(15)
+    eg_push_dec_u8(mut out, ((ip.bits >> 24u32) & 0xFFu32).to_u8())
+    out.push(0x2Eu8)
+    eg_push_dec_u8(mut out, ((ip.bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(0x2Eu8)
+    eg_push_dec_u8(mut out, ((ip.bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(0x2Eu8)
+    eg_push_dec_u8(mut out, (ip.bits & 0xFFu32).to_u8())
+    eg_into_str(out)
+}
+
+pub fn egress_format_ipv6(ip: Ipv6Addr) -> str {
+    let g: Vec<u16> = Vec.with_capacity(8)
+    for idx in 0..8 { g.push(eg_ipv6_group(ip, idx)) }
+    // RFC 5952 §5: emit IPv4-mapped ::ffff:a.b.c.d cleanly.
+    if g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0xFFFFu16 {
+        let v4 = eg_ipv4_from_u16s(g[6], g[7])
+        let out: Vec<u8> = Vec.with_capacity(22)
+        let prefix: [u8] = "::ffff:"
+        for i in 0..prefix.len() { out.push(prefix[i]) }
+        let v4s: [u8] = egress_format_ipv4(v4)
+        for i in 0..v4s.len() { out.push(v4s[i]) }
+        return eg_into_str(out)
+    }
+    // Find longest run of >= 2 zero groups (first wins).
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0..8 {
+        if g[i] == 0u16 {
+            if cur_len == 0 { cur_start = i }
+            cur_len += 1
+            if cur_len >= 2 && cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(39)
+    let i: u64 = 0
+    while i < 8 {
+        if i == best_start && best_len >= 2 {
+            out.push(0x3Au8)
+            out.push(0x3Au8)
+            i += best_len
+            continue
+        }
+        if i > 0 && !(best_len >= 2 && i == best_start + best_len) {
+            out.push(0x3Au8)
+        }
+        eg_push_hex_u16(mut out, g[i])
+        i += 1
+    }
+    eg_into_str(out)
+}
+
+pub fn egress_format_ip(ip: ParsedIp) -> str {
+    match ip {
+        .V4(v4) => egress_format_ipv4(v4),
+        .V6(v6) => egress_format_ipv6(v6),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CIDR matching & SSRF classifier
+// ---------------------------------------------------------------------------
+
+pub fn egress_ipv4_in_cidr(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    let m = eg_mask_u32(prefix)
+    (ip.bits & m) == (net.bits & m)
+}
+
+pub fn egress_ipv6_in_cidr(ip: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
+    if prefix == 0u8 { return true }
+    if prefix <= 64u8 {
+        let m = eg_mask_u64(prefix)
+        return (ip.hi & m) == (net.hi & m)
+    }
+    if ip.hi != net.hi { return false }
+    let lo_prefix = if prefix >= 128u8 { 64u8 } else { prefix - 64u8 }
+    let m = eg_mask_u64(lo_prefix)
+    (ip.lo & m) == (net.lo & m)
+}
+
+priv fn eg_ipv6_embedded_v4_mapped(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if ip.hi == 0u64 && ((ip.lo >> 32u64) == 0x0000FFFFu64) {
+        return .Some(Ipv4Addr { bits: (ip.lo & 0xFFFFFFFFu64).to_u32() })
+    }
+    .None
+}
+
+pub fn egress_classify_ipv4(ip: Ipv4Addr) -> IpBlockClass {
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(0u8, 0u8, 0u8, 0u8), 8u8) { return .Unspecified }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(10u8, 0u8, 0u8, 0u8), 8u8) { return .Private }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(100u8, 64u8, 0u8, 0u8), 10u8) { return .CarrierGradeNat }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(127u8, 0u8, 0u8, 0u8), 8u8) { return .Loopback }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(169u8, 254u8, 0u8, 0u8), 16u8) { return .LinkLocal }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(172u8, 16u8, 0u8, 0u8), 12u8) { return .Private }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(192u8, 0u8, 0u8, 0u8), 24u8) { return .IetfProtocol }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(192u8, 0u8, 2u8, 0u8), 24u8) { return .Documentation }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(192u8, 168u8, 0u8, 0u8), 16u8) { return .Private }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(198u8, 18u8, 0u8, 0u8), 15u8) { return .Benchmark }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(198u8, 51u8, 100u8, 0u8), 24u8) { return .Documentation }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(203u8, 0u8, 113u8, 0u8), 24u8) { return .Documentation }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(224u8, 0u8, 0u8, 0u8), 4u8) { return .Multicast }
+    if egress_ipv4_in_cidr(ip, eg_ipv4_from_octets(240u8, 0u8, 0u8, 0u8), 4u8) { return .Reserved }
+    .Public
+}
+
+pub fn egress_classify_ipv6(ip: Ipv6Addr) -> IpBlockClass {
+    let g0 = eg_ipv6_group(ip, 0)
+    let g1 = eg_ipv6_group(ip, 1)
+    let g2 = eg_ipv6_group(ip, 2)
+    let g3 = eg_ipv6_group(ip, 3)
+    let g4 = eg_ipv6_group(ip, 4)
+    let g5 = eg_ipv6_group(ip, 5)
+    let g6 = eg_ipv6_group(ip, 6)
+    let g7 = eg_ipv6_group(ip, 7)
+
+    // Unspecified ::/128
+    if ip.hi == 0u64 && ip.lo == 0u64 { return .Unspecified }
+    // Loopback ::1/128
+    if ip.hi == 0u64 && ip.lo == 1u64 { return .Loopback }
+    // Unique local fc00::/7
+    if (g0 & 0xFE00u16) == 0xFC00u16 { return .UniqueLocal }
+    // Link-local fe80::/10
+    if (g0 & 0xFFC0u16) == 0xFE80u16 { return .LinkLocal }
+    // Deprecated site-local fec0::/10
+    if (g0 & 0xFFC0u16) == 0xFEC0u16 { return .SiteLocal }
+    // Multicast ff00::/8
+    if (g0 & 0xFF00u16) == 0xFF00u16 { return .Multicast }
+    // Documentation 2001:db8::/32
+    if g0 == 0x2001u16 && g1 == 0x0DB8u16 { return .Documentation }
+
+    // IPv4-mapped ::ffff:0:0/96
+    if g0 == 0u16 && g1 == 0u16 && g2 == 0u16 && g3 == 0u16 && g4 == 0u16 && g5 == 0xFFFFu16 {
+        return egress_classify_ipv4(eg_ipv4_from_u16s(g6, g7))
+    }
+    // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+    if g0 == 0u16 && g1 == 0u16 && g2 == 0u16 && g3 == 0u16 && g4 == 0xFFFFu16 && g5 == 0u16 {
+        return egress_classify_ipv4(eg_ipv4_from_u16s(g6, g7))
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+    if g0 == 0x0064u16 && g1 == 0xFF9Bu16 && g2 == 0u16 && g3 == 0u16 && g4 == 0u16 && g5 == 0u16 {
+        return egress_classify_ipv4(eg_ipv4_from_u16s(g6, g7))
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215).
+    // Check /96 tail first for a specific embedded class; fail closed otherwise
+    // because RFC 8215 is non-globally-reachable and allows variable RFC 6052 offsets.
+    if g0 == 0x0064u16 && g1 == 0xFF9Bu16 && g2 == 0x0001u16 {
+        let inner = egress_classify_ipv4(eg_ipv4_from_u16s(g6, g7))
+        if inner != .Public { return inner }
+        return .Nat64Local
+    }
+    // 6to4 2002::/16 (RFC 3056): embedded IPv4 in bits 16..47 (g1, g2)
+    if g0 == 0x2002u16 {
+        return egress_classify_ipv4(eg_ipv4_from_u16s(g1, g2))
+    }
+    // Teredo 2001:0000::/32 (RFC 4380): check both server IPv4 (g2, g3) and
+    // bitwise-inverted client IPv4 (~g6, ~g7).
+    if g0 == 0x2001u16 && g1 == 0x0000u16 {
+        let srv_cls = egress_classify_ipv4(eg_ipv4_from_u16s(g2, g3))
+        if srv_cls != .Public { return srv_cls }
+        let cli_hi = g6 ^ 0xFFFFu16
+        let cli_lo = g7 ^ 0xFFFFu16
+        return egress_classify_ipv4(eg_ipv4_from_u16s(cli_hi, cli_lo))
+    }
+    .Public
+}
+
+pub fn egress_classify_ip(ip: ParsedIp) -> IpBlockClass {
+    match ip {
+        .V4(v4) => egress_classify_ipv4(v4),
+        .V6(v6) => egress_classify_ipv6(v6),
+    }
+}
+
+pub fn egress_is_blocked_ip(raw: str) -> bool {
+    match egress_parse_ip(raw) {
+        .Some(ip) => egress_classify_ip(ip) != .Public,
+        .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scheme, host, port, and pattern normalization/matching
+// ---------------------------------------------------------------------------
+
+priv fn eg_normalize_scheme(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    if b.len() == 4 && eg_eq_ascii_ci(b, "http") { return .Some("http") }
+    if b.len() == 5 && eg_eq_ascii_ci(b, "https") { return .Some("https") }
+    .None
+}
+
+priv fn eg_default_port(scheme: str) -> u16 {
+    if scheme == "https" { 443u16 } else { 80u16 }
+}
+
+priv fn eg_is_domain_char(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7Au8) || (b >= 0x41u8 && b <= 0x5Au8) || eg_is_digit(b) || b == 0x2Du8 || b == 0x2Eu8
+}
+
+priv fn eg_validate_dns_name(b: [u8]) -> bool {
+    if b.len() == 0 || b.len() > 253 { return false }
+    if b[0] == 0x2Eu8 || b[0] == 0x2Du8 { return false }
+    let label_len: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if !eg_is_domain_char(c) { return false }
+        if c == 0x2Eu8 {
+            if label_len == 0 || label_len > 63 { return false }
+            if i > 0 && b[i - 1] == 0x2Du8 { return false }
+            label_len = 0
+        } else {
+            if label_len == 0 && c == 0x2Du8 { return false }
+            label_len += 1
+            if label_len > 63 { return false }
+        }
+    }
+    if label_len == 0 || label_len > 63 { return false }
+    if b[b.len() - 1] == 0x2Du8 { return false }
+    true
+}
+
+// Detects WHATWG-style non-canonical IPv4 numbers (e.g. "127.1", "2130706433",
+// "0x7f000001", "0177.0.0.1", "127.0.0.01") so they cannot slip past as DNS names.
+priv fn eg_looks_numeric_ipv4_label(seg: [u8]) -> bool {
+    if seg.len() == 0 { return false }
+    if seg.len() >= 2 && seg[0] == 0x30u8 && (seg[1] == 0x78u8 || seg[1] == 0x58u8) {
+        return true
+    }
+    for i in 0..seg.len() {
+        if !eg_is_digit(seg[i]) { return false }
+    }
+    true
+}
+
+priv fn eg_is_obfuscated_ipv4_host(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    // Find last label.
+    let last_start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 0x2Eu8 { last_start = i + 1 }
+    }
+    let last = b[last_start..b.len()]
+    eg_looks_numeric_ipv4_label(last)
+}
+
+@derive(Eq, Show)
+priv enum NormalizedHost {
+    Domain(str),
+    Ip(ParsedIp),
+}
+
+priv fn eg_normalize_host(raw: str) -> Option<NormalizedHost> {
+    let b: [u8] = raw
+    if b.len() == 0 { return .None }
+    // Reject any control char, whitespace, zone ID, path/userinfo/query/fragment delimiters.
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == 0x25u8 || c == 0x2Fu8 || c == 0x5Cu8 || c == 0x40u8 || c == 0x3Fu8 || c == 0x23u8 {
+            return .None
+        }
+    }
+    // Bracketed IPv6 literal: "[...]"
+    if b[0] == 0x5Bu8 {
+        if b[b.len() - 1] != 0x5Du8 { return .None }
+        let inner = b[1..(b.len() - 1)]
+        match eg_parse_ipv6_bytes(inner) {
+            .Some(v6) => return .Some(.Ip(.V6(v6))),
+            .None => return .None,
+        }
+    }
+    if b[b.len() - 1] == 0x5Du8 { return .None }
+    // Bare IPv6 literal (contains ':')
+    let has_colon = for i in 0..b.len() {
+        if b[i] == 0x3Au8 { break true }
+    } else { false }
+    if has_colon {
+        match eg_parse_ipv6_bytes(b) {
+            .Some(v6) => return .Some(.Ip(.V6(v6))),
+            .None => return .None,
+        }
+    }
+    // Bare canonical IPv4 literal
+    match eg_parse_ipv4_bytes(b) {
+        .Some(v4) => return .Some(.Ip(.V4(v4))),
+        .None => {},
+    }
+    // Strip at most one trailing FQDN dot.
+    let end = b.len()
+    if end > 1 && b[end - 1] == 0x2Eu8 { end -= 1 }
+    let dom = b[0..end]
+    // Reject non-canonical / obfuscated numeric IPv4 forms.
+    if eg_is_obfuscated_ipv4_host(dom) { return .None }
+    if !eg_validate_dns_name(dom) { return .None }
+    .Some(.Domain(eg_slice_lower_str(dom, 0, dom.len())))
+}
+
+priv enum ParsedPattern {
+    AnyHost { port: u16 }, // port == 0 means any port
+    ExactHost { host: str, port: u16 },
+    WildcardSuffix { suffix: str, port: u16 }, // suffix starts with '.', e.g. ".example.com"
+    ExactIp { ip: ParsedIp, port: u16 },
+    CidrV4 { net: Ipv4Addr, prefix: u8, port: u16 },
+    CidrV6 { net: Ipv6Addr, prefix: u8, port: u16 },
+}
+
+priv fn eg_split_host_port_pattern(b: [u8]) -> Option<(u64, u64, u16)> {
+    if b.len() == 0 { return .None }
+    if b[0] == 0x5Bu8 {
+        let close: i64 = -1i64
+        for i in 1..b.len() {
+            if b[i] == 0x5Du8 { close = i.to_i64(); break }
+        }
+        if close <= 1i64 { return .None }
+        let c = close.to_u64()
+        if c + 1 == b.len() {
+            return .Some((1, c, 0u16))
+        }
+        if b[c + 1] != 0x3Au8 { return .None }
+        match eg_parse_port_bytes(b[(c + 2)..b.len()]) {
+            .Some(p) => return .Some((1, c, p)),
+            .None => return .None,
+        }
+    }
+    // Count colons to distinguish bare IPv6 (2+ colons) from host:port (1 colon).
+    let colon_count: u64 = 0
+    let last_colon: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 0x3Au8 {
+            colon_count += 1
+            last_colon = i
+        }
+    }
+    if colon_count == 0 {
+        return .Some((0, b.len(), 0u16))
+    }
+    if colon_count == 1 {
+        match eg_parse_port_bytes(b[(last_colon + 1)..b.len()]) {
+            .Some(p) => return .Some((0, last_colon, p)),
+            .None => return .None,
+        }
+    }
+    // 2+ colons without brackets: bare IPv6 / IPv6 CIDR with no port.
+    .Some((0, b.len(), 0u16))
+}
+
+priv fn eg_parse_pattern(raw: str) -> Option<ParsedPattern> {
+    let b: [u8] = raw
+    if b.len() == 0 { return .None }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == 0x25u8 || c == 0x5Cu8 || c == 0x40u8 || c == 0x3Fu8 || c == 0x23u8 {
+            return .None
+        }
+    }
+    let (h_lo, h_hi, port) = match eg_split_host_port_pattern(b) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let h = b[h_lo..h_hi]
+    if h.len() == 0 { return .None }
+
+    // CIDR pattern?
+    let slash: i64 = -1i64
+    for i in 0..h.len() {
+        if h[i] == 0x2Fu8 {
+            if slash >= 0i64 { return .None }
+            slash = i.to_i64()
+        }
+    }
+    if slash >= 0i64 {
+        let s = slash.to_u64()
+        let ip_bytes = h[0..s]
+        let pfx_bytes = h[(s + 1)..h.len()]
+        match eg_parse_ipv4_bytes(ip_bytes) {
+            .Some(v4) => {
+                match eg_parse_canonical_u8_max(pfx_bytes, 32u32) {
+                    .Some(pfx) => return .Some(.CidrV4 { net: v4, prefix: pfx, port }),
+                    .None => return .None,
+                }
+            },
+            .None => {},
+        }
+        match eg_parse_ipv6_bytes(ip_bytes) {
+            .Some(v6) => {
+                match eg_parse_canonical_u8_max(pfx_bytes, 128u32) {
+                    .Some(pfx) => return .Some(.CidrV6 { net: v6, prefix: pfx, port }),
+                    .None => return .None,
+                }
+            },
+            .None => return .None,
+        }
+    }
+
+    // Wildcard-all "*"
+    if h.len() == 1 && h[0] == 0x2Au8 {
+        return .Some(.AnyHost { port })
+    }
+    // Subdomain wildcard "*.example.com"
+    if h.len() > 2 && h[0] == 0x2Au8 && h[1] == 0x2Eu8 {
+        let end = h.len()
+        if end > 3 && h[end - 1] == 0x2Eu8 { end -= 1 }
+        let base = h[2..end]
+        if !eg_validate_dns_name(base) { return .None }
+        if eg_is_obfuscated_ipv4_host(base) { return .None }
+        let suf: Vec<u8> = Vec.with_capacity(base.len() + 1)
+        suf.push(0x2Eu8)
+        for i in 0..base.len() { suf.push(eg_lower_ascii(base[i])) }
+        return .Some(.WildcardSuffix { suffix: eg_into_str(suf), port })
+    }
+    // Reject any other asterisk placement (e.g. "foo*.example.com", "*.").
+    for i in 0..h.len() {
+        if h[i] == 0x2Au8 { return .None }
+    }
+
+    // IP literal (if it was bracketed, require IPv6).
+    if h_lo == 1 {
+        match eg_parse_ipv6_bytes(h) {
+            .Some(v6) => return .Some(.ExactIp { ip: .V6(v6), port }),
+            .None => return .None,
+        }
+    }
+    match eg_parse_ipv4_bytes(h) {
+        .Some(v4) => return .Some(.ExactIp { ip: .V4(v4), port }),
+        .None => {},
+    }
+    match eg_parse_ipv6_bytes(h) {
+        .Some(v6) => return .Some(.ExactIp { ip: .V6(v6), port }),
+        .None => {},
+    }
+
+    // Exact DNS host.
+    let end = h.len()
+    if end > 1 && h[end - 1] == 0x2Eu8 { end -= 1 }
+    let dom = h[0..end]
+    if eg_is_obfuscated_ipv4_host(dom) { return .None }
+    if !eg_validate_dns_name(dom) { return .None }
+    .Some(.ExactHost { host: eg_slice_lower_str(dom, 0, dom.len()), port })
+}
+
+priv fn eg_port_matches(pat_port: u16, target_port: u16) -> bool {
+    pat_port == 0u16 || pat_port == target_port
+}
+
+priv fn eg_domain_matches_suffix(domain: str, suffix: str) -> bool {
+    let db: [u8] = domain
+    let sb: [u8] = suffix // starts with '.'
+    if db.len() <= sb.len() { return false }
+    let offset = db.len() - sb.len()
+    for i in 0..sb.len() {
+        if db[offset + i] != sb[i] { return false }
+    }
+    true
+}
+
+priv fn eg_pattern_matches_ip(pat: ParsedPattern, ip: ParsedIp, port: u16) -> bool {
+    match pat {
+        .AnyHost { port: p } => eg_port_matches(p, port),
+        .ExactHost { .. } => false,
+        .WildcardSuffix { .. } => false,
+        .ExactIp { ip: pip, port: p } => {
+            if !eg_port_matches(p, port) { return false }
+            if ip == pip { return true }
+            // Match IPv4-mapped IPv6 against exact IPv4 rule as well.
+            match ip {
+                .V6(v6) => match eg_ipv6_embedded_v4_mapped(v6) {
+                    .Some(m4) => ParsedIp.V4(m4) == pip,
+                    .None => false,
+                },
+                .V4(_) => false,
+            }
+        },
+        .CidrV4 { net, prefix, port: p } => {
+            if !eg_port_matches(p, port) { return false }
+            match ip {
+                .V4(v4) => egress_ipv4_in_cidr(v4, net, prefix),
+                .V6(v6) => match eg_ipv6_embedded_v4_mapped(v6) {
+                    .Some(m4) => egress_ipv4_in_cidr(m4, net, prefix),
+                    .None => false,
+                },
+            }
+        },
+        .CidrV6 { net, prefix, port: p } => {
+            if !eg_port_matches(p, port) { return false }
+            match ip {
+                .V6(v6) => egress_ipv6_in_cidr(v6, net, prefix),
+                .V4(_) => false,
+            }
+        },
+    }
+}
+
+priv fn eg_pattern_matches_norm_host(pat: ParsedPattern, host: NormalizedHost, port: u16) -> bool {
+    match host {
+        .Ip(ip) => eg_pattern_matches_ip(pat, ip, port),
+        .Domain(dom) => match pat {
+            .AnyHost { port: p } => eg_port_matches(p, port),
+            .ExactHost { host: ph, port: p } => eg_port_matches(p, port) && dom == ph,
+            .WildcardSuffix { suffix, port: p } => eg_port_matches(p, port) && eg_domain_matches_suffix(dom, suffix),
+            .ExactIp { .. } => false,
+            .CidrV4 { .. } => false,
+            .CidrV6 { .. } => false,
+        },
+    }
+}
+
+priv fn eg_any_rule_matches_host(rules: [str], host: NormalizedHost, port: u16) -> bool {
+    for i in 0..rules.len() {
+        match eg_parse_pattern(rules[i]) {
+            .Some(pat) => if eg_pattern_matches_norm_host(pat, host, port) { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn eg_any_rule_matches_ip(rules: [str], ip: ParsedIp, port: u16) -> bool {
+    for i in 0..rules.len() {
+        match eg_parse_pattern(rules[i]) {
+            .Some(pat) => if eg_pattern_matches_ip(pat, ip, port) { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+pub fn egress_validate_pattern(raw: str) -> bool {
+    eg_parse_pattern(raw).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Outbound policy evaluation & DNS-pinning validator
+// ---------------------------------------------------------------------------
+
+pub fn egress_evaluate_target(
+    policy: OutboundPolicy,
+    scheme: str,
+    host: str,
+    port: u16,
+) -> EgressDecision {
+    let norm_scheme = match eg_normalize_scheme(scheme) {
+        .Some(s) => s,
+        .None => return .Deny(.InvalidScheme),
+    }
+    let eff_port = if port == 0u16 { eg_default_port(norm_scheme) } else { port }
+    let norm_host = match eg_normalize_host(host) {
+        .Some(h) => h,
+        .None => return .Deny(.InvalidHost),
+    }
+    // Explicit deny overrides everything, including allow and allow_private_ips.
+    if eg_any_rule_matches_host(policy.deny, norm_host, eff_port) {
+        return .Deny(.DeniedByRule)
+    }
+    // Default-deny when allow list is unconfigured / empty.
+    if policy.allow.len() == 0 {
+        return .Deny(.DefaultDeny)
+    }
+    // SSRF check for IP literals unless explicitly opted out.
+    match norm_host {
+        .Ip(ip) => {
+            if !policy.allow_private_ips {
+                let cls = egress_classify_ip(ip)
+                if cls != .Public {
+                    return .Deny(.BlockedIp(cls))
+                }
+            }
+        },
+        .Domain(_) => {},
+    }
+    if !eg_any_rule_matches_host(policy.allow, norm_host, eff_port) {
+        return .Deny(.NotAllowed)
+    }
+    .Allow
+}
+
+pub fn egress_validate_and_pin_dns(
+    policy: OutboundPolicy,
+    scheme: str,
+    host: str,
+    port: u16,
+    resolved_ips: [str],
+) -> EgressPinResult {
+    let norm_scheme = match eg_normalize_scheme(scheme) {
+        .Some(s) => s,
+        .None => return .Deny(.InvalidScheme),
+    }
+    let eff_port = if port == 0u16 { eg_default_port(norm_scheme) } else { port }
+    let norm_host = match eg_normalize_host(host) {
+        .Some(h) => h,
+        .None => return .Deny(.InvalidHost),
+    }
+    if eg_any_rule_matches_host(policy.deny, norm_host, eff_port) {
+        return .Deny(.DeniedByRule)
+    }
+    if policy.allow.len() == 0 {
+        return .Deny(.DefaultDeny)
+    }
+    if resolved_ips.len() == 0 {
+        return .Deny(.EmptyDnsAnswer)
+    }
+
+    let host_allowed = eg_any_rule_matches_host(policy.allow, norm_host, eff_port)
+    let all_ips_allowed = true
+    let first_ip: Option<ParsedIp> = .None
+
+    // Fail-closed: validate EVERY candidate IP in the DNS answer.
+    for i in 0..resolved_ips.len() {
+        let ip = match egress_parse_ip(resolved_ips[i]) {
+            .Some(p) => p,
+            .None => return .Deny(.InvalidDnsIp),
+        }
+        if eg_any_rule_matches_ip(policy.deny, ip, eff_port) {
+            return .Deny(.DeniedByRule)
+        }
+        if !policy.allow_private_ips {
+            let cls = egress_classify_ip(ip)
+            if cls != .Public {
+                return .Deny(.BlockedIp(cls))
+            }
+        }
+        if !eg_any_rule_matches_ip(policy.allow, ip, eff_port) {
+            all_ips_allowed = false
+        }
+        if i == 0 {
+            first_ip = .Some(ip)
+        }
+    }
+
+    if !host_allowed && !all_ips_allowed {
+        return .Deny(.NotAllowed)
+    }
+
+    match first_ip {
+        .Some(ip) => .Pinned { canonical_ip: egress_format_ip(ip), ip },
+        .None => .Deny(.EmptyDnsAnswer),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header validation, HTTPS-only header injection, cross-origin stripping
+// ---------------------------------------------------------------------------
+
+priv fn eg_is_header_tchar(b: u8) -> bool {
+    if (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8) || eg_is_digit(b) {
+        return true
+    }
+    b == 0x21u8 || b == 0x23u8 || b == 0x24u8 || b == 0x25u8 || b == 0x26u8 ||
+    b == 0x27u8 || b == 0x2Au8 || b == 0x2Bu8 || b == 0x2Du8 || b == 0x2Eu8 ||
+    b == 0x5Eu8 || b == 0x5Fu8 || b == 0x60u8 || b == 0x7Cu8 || b == 0x7Eu8
+}
+
+pub fn egress_is_valid_header_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if !eg_is_header_tchar(b[i]) { return false }
+    }
+    true
+}
+
+pub fn egress_is_valid_header_value(value: str) -> bool {
+    let b: [u8] = value
+    for i in 0..b.len() {
+        let c = b[i]
+        // Reject NUL, CR, LF, all CTLs except HTAB (0x09), and DEL (0x7F).
+        if c == 0x00u8 || c == 0x0Du8 || c == 0x0Au8 || c == 0x7Fu8 {
+            return false
+        }
+        if c < 0x20u8 && c != 0x09u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn egress_inject_headers_for_url(
+    policy: OutboundPolicy,
+    scheme: str,
+    host: str,
+    port: u16,
+) -> Vec<EgressHeader> {
+    let out: Vec<EgressHeader> = Vec.new()
+    // Strictly HTTPS-only: never inject credentials/headers over plain HTTP or unknown schemes.
+    let norm_scheme = match eg_normalize_scheme(scheme) {
+        .Some(s) => s,
+        .None => return move out,
+    }
+    if norm_scheme != "https" {
+        return move out
+    }
+    let eff_port = if port == 0u16 { 443u16 } else { port }
+    let norm_host = match eg_normalize_host(host) {
+        .Some(h) => h,
+        .None => return move out,
+    }
+    for i in 0..policy.header_rules.len() {
+        let rule = policy.header_rules[i]
+        if !egress_is_valid_header_name(rule.name) || !egress_is_valid_header_value(rule.value) {
+            continue
+        }
+        match eg_parse_pattern(rule.host_pattern) {
+            .Some(pat) => {
+                if eg_pattern_matches_norm_host(pat, norm_host, eff_port) {
+                    out.push(EgressHeader {
+                        name: rule.name.clone(),
+                        value: rule.value.clone(),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    move out
+}
+
+pub fn egress_is_sensitive_header_name(name: str) -> bool {
+    let b: [u8] = name
+    eg_eq_ascii_ci(b, "authorization") ||
+    eg_eq_ascii_ci(b, "proxy-authorization") ||
+    eg_eq_ascii_ci(b, "cookie")
+}
+
+struct ParsedOrigin {
+    scheme: str
+    host_key: str
+    port: u16
+}
+
+priv fn eg_parse_origin(raw: str) -> Option<ParsedOrigin> {
+    let b: [u8] = raw
+    if b.len() == 0 { return .None }
+    // Locate "://"
+    let sep: i64 = -1i64
+    for i in 0..b.len() {
+        if b[i] == 0x3Au8 {
+            if i + 2 < b.len() && b[i + 1] == 0x2Fu8 && b[i + 2] == 0x2Fu8 {
+                sep = i.to_i64()
+            }
+            break
+        }
+    }
+    if sep <= 0i64 { return .None }
+    let s_end = sep.to_u64()
+    let scheme = match eg_normalize_scheme(eg_slice_lower_str(b, 0, s_end)) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let auth_start = s_end + 3
+    let auth_end = b.len()
+    for i in auth_start..b.len() {
+        let c = b[i]
+        if c == 0x2Fu8 || c == 0x3Fu8 || c == 0x23u8 {
+            auth_end = i
+            break
+        }
+        if c == 0x40u8 || c == 0x5Cu8 || c <= 0x20u8 || c >= 0x7Fu8 {
+            return .None
+        }
+    }
+    let auth = b[auth_start..auth_end]
+    if auth.len() == 0 { return .None }
+
+    let (h_lo, h_hi, explicit_port) = match eg_split_host_port_pattern(auth) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // In origins, bracketed IPv6 must pass bracketed slice to eg_normalize_host;
+    // bare hosts pass slice directly.
+    let norm_host = if h_lo == 1 {
+        let inner = auth[h_lo..h_hi]
+        match eg_parse_ipv6_bytes(inner) {
+            .Some(v6) => NormalizedHost.Ip(.V6(v6)),
+            .None => return .None,
+        }
+    } else {
+        let h_str = eg_slice_lower_str(auth, h_lo, h_hi)
+        match eg_normalize_host(h_str) {
+            .Some(h) => h,
+            .None => return .None,
+        }
+    }
+    let host_key = match norm_host {
+        .Domain(dom) => dom,
+        .Ip(ip) => egress_format_ip(ip),
+    }
+    let port = if explicit_port == 0u16 { eg_default_port(scheme) } else { explicit_port }
+    .Some(ParsedOrigin { scheme, host_key: move host_key, port })
+}
+
+// Fail-closed: returns true (strip sensitive headers) whenever the origins
+// differ in scheme, canonical host, or effective port, or either is unparseable.
+pub fn egress_should_strip_sensitive_headers(from_origin: str, to_origin: str) -> bool {
+    let a = match eg_parse_origin(from_origin) {
+        .Some(o) => o,
+        .None => return true,
+    }
+    let b = match eg_parse_origin(to_origin) {
+        .Some(o) => o,
+        .None => return true,
+    }
+    a.scheme != b.scheme || a.host_key != b.host_key || a.port != b.port
+}
