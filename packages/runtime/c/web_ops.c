@@ -369,86 +369,69 @@ typedef int32_t (*Utf16TransformFn)(
     const uint8_t *, size_t, uint8_t *, size_t, uint64_t *, size_t
 );
 
-static JSValue call_utf16_op(JSContext *ctx, JSValueConst arg, Utf16TransformFn fn) {
-    uint8_t *ptr = NULL;
-    size_t len = 0u;
-    JSValue keep = JS_UNDEFINED;
-    JSValue err = ops_extract_bytes(ctx, arg, 0, &ptr, &len, &keep);
-    if (JS_IsException(err)) return JS_EXCEPTION;
-    uint8_t stack[WEB_OPS_STACK_CAP];
-    uint8_t *buf = stack;
-    size_t cap = sizeof(stack);
-    uint64_t olen = 0u;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "web_ops.c requires little-endian UTF-16 host layout"
+#endif
+
+static int ops_get_utf16(JSContext *ctx, JSValueConst arg, const uint8_t **ptr, size_t *len, const uint16_t **u16, JSValue *keep) {
+    *u16 = NULL; *keep = JS_UNDEFINED; uint8_t *bp = NULL;
+    if (!JS_IsString(arg)) { if (JS_IsException(ops_extract_bytes(ctx, arg, 0, &bp, len, keep))) return 0; *ptr = bp; return 1; }
+    size_t n = 0u; const uint16_t *p = JS_ToCStringLenUTF16(ctx, &n, arg);
+    if (!p) return 0;
+    if (n > SIZE_MAX / 2u) { JS_FreeCStringUTF16(ctx, p); JS_ThrowRangeError(ctx, "string too large"); return 0; }
+    *u16 = p; *ptr = (const uint8_t *)p; *len = n * 2u; return 1;
+}
+
+static JSValue call_utf16_op(JSContext *ctx, JSValueConst arg, Utf16TransformFn fn, int as_str) {
+    const uint8_t *ptr = NULL; size_t len = 0u; JSValue keep = JS_UNDEFINED; const uint16_t *u16 = NULL;
+    if (!ops_get_utf16(ctx, arg, &ptr, &len, &u16, &keep)) return JS_EXCEPTION;
+    uint8_t stack[WEB_OPS_STACK_CAP], *buf = stack; size_t cap = sizeof(stack); uint64_t olen = 0u;
     int32_t rc = fn(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
-    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
-        JS_FreeValue(ctx, keep);
-        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
-    }
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) { if (u16) JS_FreeCStringUTF16(ctx, u16); else JS_FreeValue(ctx, keep); return JS_ThrowRangeError(ctx, "web op output exceeds maximum size"); }
     if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
-        if (!buf) {
-            JS_FreeValue(ctx, keep);
-            return JS_ThrowOutOfMemory(ctx);
-        }
+        if (!buf) { if (u16) JS_FreeCStringUTF16(ctx, u16); else JS_FreeValue(ctx, keep); return JS_ThrowOutOfMemory(ctx); }
         cap = (size_t)olen;
         rc = fn(ops_safe_cp(ptr, len), len, buf, cap, &olen, 1u);
     }
-    JS_FreeValue(ctx, keep);
-    JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NULL;
+    if (u16) JS_FreeCStringUTF16(ctx, u16); else JS_FreeValue(ctx, keep);
+    JSValue res = (rc == 0 && olen <= cap)
+        ? (as_str ? JS_NewStringLen(ctx, (const char *)ops_safe_cp(buf, (size_t)olen), (size_t)olen) : ops_return_u8(ctx, buf, (size_t)olen))
+        : JS_NULL;
     if (buf != stack) js_free(ctx, buf);
     return res;
 }
 
 static JSValue op_btoa_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    if (argc < 1) return JS_NULL;
-    return call_utf16_op(ctx, argv[0], jam_web_btoa_utf16);
+    (void)this_val; return argc < 1 ? JS_NULL : call_utf16_op(ctx, argv[0], jam_web_btoa_utf16, 1);
 }
-
 static JSValue op_atob_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    if (argc < 1) return JS_NULL;
-    return call_utf16_op(ctx, argv[0], jam_web_atob_utf16);
+    (void)this_val; return argc < 1 ? JS_NULL : call_utf16_op(ctx, argv[0], jam_web_atob_utf16, 1);
 }
-
 static JSValue op_text_encode_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    if (argc < 1) return ops_return_u8(ctx, NULL, 0u);
-    return call_utf16_op(ctx, argv[0], jam_web_text_encode_utf16);
+    (void)this_val; return argc < 1 ? ops_return_u8(ctx, NULL, 0u) : call_utf16_op(ctx, argv[0], jam_web_text_encode_utf16, 0);
 }
 
 static JSValue op_text_encode_into_utf16(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 2) return JS_ThrowTypeError(ctx, "textEncodeIntoUtf16 requires (utf16le, dst)");
-    uint8_t *in_ptr = NULL;
-    size_t in_len = 0u;
-    JSValue in_keep = JS_UNDEFINED;
-    JSValue err = ops_extract_bytes(ctx, argv[0], 0, &in_ptr, &in_len, &in_keep);
-    if (JS_IsException(err)) return JS_EXCEPTION;
-    uint8_t *dst_ptr = NULL;
-    size_t dst_len = 0u;
-    JSValue dst_keep = JS_UNDEFINED;
-    err = ops_extract_bytes(ctx, argv[1], 1, &dst_ptr, &dst_len, &dst_keep);
-    if (JS_IsException(err)) {
-        JS_FreeValue(ctx, in_keep);
+    const uint8_t *in_ptr = NULL; uint8_t *dst_ptr = NULL; size_t in_len = 0u, dst_len = 0u;
+    JSValue in_keep = JS_UNDEFINED, dst_keep = JS_UNDEFINED; const uint16_t *u16 = NULL;
+    if (!ops_get_utf16(ctx, argv[0], &in_ptr, &in_len, &u16, &in_keep)) return JS_EXCEPTION;
+    if (JS_IsException(ops_extract_bytes(ctx, argv[1], 1, &dst_ptr, &dst_len, &dst_keep))) {
+        if (u16) JS_FreeCStringUTF16(ctx, u16); else JS_FreeValue(ctx, in_keep);
         return JS_EXCEPTION;
     }
-    uint8_t dummy = 0u;
-    uint32_t counts[2] = {0u, 0u};
-    int32_t rc = jam_web_text_encode_into_utf16(
-        ops_safe_cp(in_ptr, in_len), in_len,
-        ops_safe_mp(dst_ptr, dst_len, &dummy), dst_len,
-        counts, 2u
-    );
+    uint8_t dummy = 0u; uint32_t counts[2] = {0u, 0u};
+    int32_t rc = jam_web_text_encode_into_utf16(ops_safe_cp(in_ptr, in_len), in_len, ops_safe_mp(dst_ptr, dst_len, &dummy), dst_len, counts, 2u);
     JS_FreeValue(ctx, dst_keep);
-    JS_FreeValue(ctx, in_keep);
+    if (u16) JS_FreeCStringUTF16(ctx, u16); else JS_FreeValue(ctx, in_keep);
     if (rc != 0) return JS_ThrowTypeError(ctx, "textEncodeIntoUtf16 failed");
     JSValue out = JS_NewArray(ctx);
     if (JS_IsException(out)) return JS_EXCEPTION;
-    if (JS_SetPropertyUint32(ctx, out, 0u, JS_NewUint32(ctx, counts[0])) < 0 ||
-        JS_SetPropertyUint32(ctx, out, 1u, JS_NewUint32(ctx, counts[1])) < 0) {
-        JS_FreeValue(ctx, out);
-        return JS_EXCEPTION;
+    if (JS_DefinePropertyValueUint32(ctx, out, 0u, JS_NewUint32(ctx, counts[0]), JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueUint32(ctx, out, 1u, JS_NewUint32(ctx, counts[1]), JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, out); return JS_EXCEPTION;
     }
     return out;
 }
@@ -596,10 +579,33 @@ static JSValue op_urlsp_serialize(JSContext *ctx, JSValueConst this_val, int arg
     return res;
 }
 
+static JSValue op_urlsp_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_NULL;
+    size_t slen = 0u, klen = 0u; const char *scs = JS_ToCStringLen(ctx, &slen, argv[0]);
+    if (!scs) return JS_EXCEPTION;
+    const char *kcs = JS_ToCStringLen(ctx, &klen, argv[1]);
+    if (!kcs) { JS_FreeCString(ctx, scs); return JS_EXCEPTION; }
+    uint8_t stack[WEB_OPS_STACK_CAP], *buf = stack; size_t cap = sizeof(stack); uint64_t olen = 0u;
+    const uint8_t *sp = ops_safe_cp((const uint8_t *)scs, slen), *kp = ops_safe_cp((const uint8_t *)kcs, klen);
+    int32_t rc = jam_web_aot_urlsp_get(sp, slen, kp, klen, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) { JS_FreeCString(ctx, kcs); JS_FreeCString(ctx, scs); return JS_ThrowRangeError(ctx, "web op output exceeds maximum size"); }
+    if (rc == -2 && olen > cap) {
+        buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!buf) { JS_FreeCString(ctx, kcs); JS_FreeCString(ctx, scs); return JS_ThrowOutOfMemory(ctx); }
+        cap = (size_t)olen;
+        rc = jam_web_aot_urlsp_get(sp, slen, kp, klen, buf, cap, &olen, 1u);
+    }
+    JS_FreeCString(ctx, kcs); JS_FreeCString(ctx, scs);
+    JSValue res = (rc == 1 && olen <= cap) ? JS_NewStringLen(ctx, (const char *)ops_safe_cp(buf, (size_t)olen), (size_t)olen) : JS_NULL;
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
 static JSValue op_urlsp_sort(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1) return ops_return_u8(ctx, NULL, 0u);
-    return call_utf16_op(ctx, argv[0], jam_web_urlsp_sort);
+    return call_utf16_op(ctx, argv[0], jam_web_urlsp_sort, 0);
 }
 
 typedef int32_t (*web_dispatch_fn)(
@@ -807,6 +813,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("urlCanParse", 3, op_url_can_parse),
     JS_CFUNC_DEF("urlSet", 3, op_url_set),
     JS_CFUNC_DEF("urlspParse", 1, op_urlsp_parse),
+    JS_CFUNC_DEF("urlspGet", 2, op_urlsp_get),
     JS_CFUNC_DEF("urlspSerialize", 1, op_urlsp_serialize),
     JS_CFUNC_DEF("urlspSort", 1, op_urlsp_sort),
     JS_CFUNC_DEF("btoaUtf16", 1, op_btoa_utf16),

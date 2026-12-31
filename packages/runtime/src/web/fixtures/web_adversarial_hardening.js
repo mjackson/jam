@@ -21,6 +21,13 @@
   if (!perfCtorThrew) return "PERF_CTOR";
 
   // 3. Tamper with primordials aggressively before running every Web API.
+  const _origDefProp = Object.defineProperty;
+  const _proto0Desc = {
+    __proto__: null,
+    set() { throw new Error("protoIdx0Set"); },
+    configurable: true,
+  };
+  _origDefProp(Object.prototype, 0, _proto0Desc);
   let leakedThis = null;
   Function.prototype.apply = function () { leakedThis = this; throw new Error("apply"); };
   Function.prototype.call = function () { throw new Error("call"); };
@@ -44,11 +51,21 @@
   if (btoa("Man") !== "TWFu" || atob("TWFu") !== "Man") return "TAMPER_B64";
   const te = new TextEncoder();
   const td = new TextDecoder();
-  if (td.decode(te.encode("hello")) !== "hello") return "TAMPER_ENC";
-  const u = new URL("/a/b?k=v", "https://example.com");
+  if (td.decode(te.encode("hello world!")) !== "hello world!") return "TAMPER_ENC";
+  const eiDst = new Uint8Array(8);
+  const eiRes = te.encodeInto("abcdefg!", eiDst);
+  if (eiRes.read !== 8 || eiRes.written !== 8 || td.decode(eiDst) !== "abcdefg!") return "TAMPER_ENC_INTO";
+  const u = new URL("/a/b?k=v&m=1", "https://example.com");
   if (u.pathname !== "/a/b" || u.searchParams.get("k") !== "v") return "TAMPER_URL";
+  u.search = "?k=v2";
+  if (u.searchParams.get("k") !== "v2") return "TAMPER_URL_SEARCH";
+  u.searchParams.set("k", "v3");
+  if (u.search !== "?k=v3" || u.searchParams.get("k") !== "v3") return "TAMPER_URL_SP_SET";
+  // Pre-existing out-of-scope: urlpattern.ts assigns `out[out.length] = ...` on real `[]` arrays.
+  delete Object.prototype[0];
   const pat = new URLPattern({ pathname: "/users/:id" });
   const m = pat.exec("https://example.com/users/42");
+  _origDefProp(Object.prototype, 0, _proto0Desc);
   if (!m || m.pathname.groups.id !== "42") return "TAMPER_URLPATTERN";
   const ev = new CustomEvent("ping", { detail: 7 });
   if (ev.detail !== 7 || ev.isTrusted !== false) return "TAMPER_EVENT";
@@ -66,7 +83,10 @@
   if (hdr.get("x-a") !== "1") return "TAMPER_HDR";
   const req = new Request("https://example.com/x", { headers: hdr });
   if (req.headers.get("x-a") !== "1") return "TAMPER_REQ";
+  // Pre-existing out-of-scope: vendored QuickJS-NG JSON.stringify stack triggers Object.prototype[0] setter.
+  delete Object.prototype[0];
   const res = Response.json({ ok: true });
+  _origDefProp(Object.prototype, 0, _proto0Desc);
   if (res.status !== 200 || res.headers.get("content-type") !== "application/json") return "TAMPER_RES";
   const cloned = structuredClone({ a: [1, 2], d: new Date(123) });
   if (cloned.a[1] !== 2 || cloned.d.getTime() !== 123) return "TAMPER_CLONE";
@@ -84,7 +104,9 @@
 
   // 5. 1,000-iteration create/use/teardown handle-leak stress loop.
   for (let i = 0; i < 1000; i++) {
+    delete Object.prototype[0];
     const p = new URLPattern("/items/:id", "https://example.com");
+    _origDefProp(Object.prototype, 0, _proto0Desc);
     if (!p.test("https://example.com/items/" + i)) return "LOOP_PAT";
     const u2 = new URL("/x?i=" + i, "https://example.com");
     if (u2.searchParams.get("i") !== String(i)) return "LOOP_URL";

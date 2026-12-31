@@ -23,6 +23,7 @@
   const _taLength = W.taLength;
   const _arrPush = W.arrPush;
 
+  const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
   const _defineWebInterface = W.defineWebInterface;
   const _defineWebGetter = W.defineWebGetter;
@@ -36,9 +37,11 @@
   const _opsUrlCanParse = ops.urlCanParse;
   const _opsUrlSet = ops.urlSet;
   const _opsUrlspParse = ops.urlspParse;
+  const _opsUrlspGet = ops.urlspGet;
   const _opsUrlspSerialize = ops.urlspSerialize;
   const _opsUrlspSort = ops.urlspSort;
   const _opsUtf8DecodeSlice = ops.utf8DecodeSlice;
+  const _opsClockEpoch = ops.clockEpoch;
 
   const FIELD_HREF = 0;
   const FIELD_PROTOCOL = 1;
@@ -96,25 +99,98 @@
     return _taSubarray(tmp, 0, o);
   }
 
-  function decodeUrlParts(packed: Uint8Array): string[] {
-    const out: string[] = [];
+  function scanUrlOffsets(packed: Uint8Array): any {
     const plen = _taLength(packed);
+    const offs = _arrNew();
     let off = 0;
     for (let i = 0; i < 11; i++) {
       if (off + 4 > plen) {
-        _arrSet(out, i, "");
+        offs[i * 2] = 0;
+        offs[i * 2 + 1] = 0;
         continue;
       }
       const flen = _readU32Le(packed, off);
       off += 4;
       if (off + flen > plen) {
-        _arrSet(out, i, "");
+        for (let j = i; j < 11; j++) {
+          offs[j * 2] = 0;
+          offs[j * 2 + 1] = 0;
+        }
         break;
       }
-      _arrSet(out, i, _opsUtf8DecodeSlice(packed, off, off + flen));
+      offs[i * 2] = off;
+      offs[i * 2 + 1] = off + flen;
       off += flen;
     }
-    return out;
+    return offs;
+  }
+
+  function getUrlPart(st: any, idx: number): string {
+    let parts = st.parts;
+    if (parts !== null) {
+      const cached = parts[idx];
+      if (cached !== undefined) return cached;
+    } else {
+      parts = _arrNew();
+      st.parts = parts;
+    }
+    let offs = st.offsets;
+    if (offs === null) {
+      offs = scanUrlOffsets(st.packed);
+      st.offsets = offs;
+    }
+    const start = offs[idx * 2];
+    const end = offs[idx * 2 + 1];
+    const s = start === end ? "" : _opsUtf8DecodeSlice(st.packed, start, end);
+    parts[idx] = s;
+    return s;
+  }
+
+  function setUrlPacked(st: any, packed: Uint8Array): void {
+    st.packed = packed;
+    st.offsets = null;
+    st.parts = null;
+  }
+
+  // Request-safe single-entry base URL parse memo (initialized null; reset on clockEpoch change).
+  let _memoEpoch = -1;
+  let _memoBaseStr: string | null = null;
+  let _memoBaseHref: string | null = null;
+  let _memoBasePacked: Uint8Array | null = null;
+
+  function parseUrlWithMemo(urlStr: string, hasBase: boolean, baseStr: string): Uint8Array | null {
+    if (!hasBase) {
+      return _opsUrlParse(urlStr, false, "");
+    }
+    const ep = _opsClockEpoch();
+    if (ep !== _memoEpoch) {
+      _memoEpoch = ep;
+      _memoBaseStr = null;
+      _memoBaseHref = null;
+      _memoBasePacked = null;
+    }
+    if (baseStr === _memoBaseStr) {
+      if (_memoBasePacked !== null) {
+        if (urlStr.length === 0) return _memoBasePacked;
+        return _opsUrlParse(urlStr, true, _memoBaseHref);
+      }
+      const bp = _opsUrlParse(baseStr, false, "");
+      if (bp === null) return null;
+      _memoBasePacked = bp;
+      const offs = scanUrlOffsets(bp);
+      const s = offs[0];
+      const e = offs[1];
+      _memoBaseHref = s === e ? "" : _opsUtf8DecodeSlice(bp, s, e);
+      if (urlStr.length === 0) return bp;
+      return _opsUrlParse(urlStr, true, _memoBaseHref);
+    }
+    const packed = _opsUrlParse(urlStr, true, baseStr);
+    if (packed !== null) {
+      _memoBaseStr = baseStr;
+      _memoBaseHref = null;
+      _memoBasePacked = null;
+    }
+    return packed;
   }
 
   function decodePairs(packed: Uint8Array): any[] {
@@ -185,12 +261,20 @@
   const _uspState = new _WeakMap();
   const _uspIterState = new _WeakMap();
 
+  function ensureUspPairs(st: any): any[] {
+    if (st.pairs === null) {
+      const q = st.rawQuery;
+      st.pairs = q !== null && q.length > 0 ? decodePairs(_opsUrlspParse(q)) : [];
+    }
+    return st.pairs;
+  }
+
   const _uspIterProto = _createWebIteratorPrototype(
     "URLSearchParams Iterator",
     function (this: any): { value: any; done: boolean } {
       const it = _wmGet(_uspIterState, this);
       if (it === undefined) throw new _TypeError("Illegal invocation");
-      const pairs = it.st.pairs;
+      const pairs = ensureUspPairs(it.st);
       if (it.index >= pairs.length) {
         return { value: undefined, done: true };
       }
@@ -202,6 +286,7 @@
   );
 
   function createUspIterator(st: any, kind: number): any {
+    ensureUspPairs(st);
     const iter = _objectCreate(_uspIterProto);
     _wmSet(_uspIterState, iter, { st, index: 0, kind });
     return iter;
@@ -210,11 +295,11 @@
   function updateCoupledUrl(st: any): void {
     const urlSt = st.urlState;
     if (urlSt === null) return;
-    const ser = _opsUrlspSerialize(packPairs(st.pairs));
+    const ser = _opsUrlspSerialize(packPairs(ensureUspPairs(st)));
     if (ser === null) return;
-    const packed = _opsUrlSet(FIELD_SEARCH, urlSt.parts[0], ser);
+    const packed = _opsUrlSet(FIELD_SEARCH, getUrlPart(urlSt, 0), ser);
     if (packed !== null) {
-      urlSt.parts = decodeUrlParts(packed);
+      setUrlPacked(urlSt, packed);
     }
   }
 
@@ -336,11 +421,23 @@
       throw new _TypeError("Failed to construct 'URLSearchParams': Please use the 'new' operator.");
     }
     if (arguments.length >= 3 && arguments[0] === _uspToken) {
-      _wmSet(_uspState, this, { pairs: arguments[1], urlState: arguments[2] });
+      _wmSet(_uspState, this, {
+        pairs: arguments[1],
+        rawQuery: arguments.length >= 4 ? arguments[3] : null,
+        urlState: arguments[2],
+      });
       return;
     }
     const init = arguments.length > 0 ? arguments[0] : "";
-    _wmSet(_uspState, this, { pairs: parseUspInit(init), urlState: null });
+    if (init === undefined || init === "") {
+      _wmSet(_uspState, this, { pairs: null, rawQuery: "", urlState: null });
+      return;
+    }
+    if ((typeof init !== "object" || init === null) && typeof init !== "function") {
+      _wmSet(_uspState, this, { pairs: null, rawQuery: _toUSVString(init), urlState: null });
+      return;
+    }
+    _wmSet(_uspState, this, { pairs: parseUspInit(init), rawQuery: null, urlState: null });
   }
   _defineWebInterface(URLSearchParams, "URLSearchParams", _ObjectProto);
   _defineProperty(URLSearchParams, "length", {
@@ -353,7 +450,7 @@
   _defineWebGetter(URLSearchParams.prototype, "size", function (this: any): number {
     const st = _wmGet(_uspState, this);
     if (st === undefined) throw new _TypeError("Illegal invocation");
-    return st.pairs.length;
+    return ensureUspPairs(st).length;
   });
 
   _defineWebMethod(
@@ -371,7 +468,9 @@
       }
       const k = _toUSVString(name);
       const v = _toUSVString(value);
-      _arrSet(st.pairs, st.pairs.length, [k, v]);
+      const pairs = ensureUspPairs(st);
+      st.rawQuery = null;
+      _arrSet(pairs, pairs.length, [k, v]);
       updateCoupledUrl(st);
     },
     2
@@ -391,7 +490,8 @@
       const k = _toUSVString(name);
       const hasVal = arguments.length >= 2 && value !== undefined;
       const v = hasVal ? _toUSVString(value) : "";
-      const pairs = st.pairs;
+      const pairs = ensureUspPairs(st);
+      st.rawQuery = null;
       let w = 0;
       for (let i = 0; i < pairs.length; i++) {
         const p = pairs[i];
@@ -418,6 +518,9 @@
         );
       }
       const k = _toUSVString(name);
+      if (st.rawQuery !== null) {
+        return st.rawQuery.length === 0 ? null : _opsUrlspGet(st.rawQuery, k);
+      }
       const pairs = st.pairs;
       for (let i = 0; i < pairs.length; i++) {
         if (pairs[i][0] === k) return pairs[i][1];
@@ -440,7 +543,7 @@
       }
       const k = _toUSVString(name);
       const res: string[] = [];
-      const pairs = st.pairs;
+      const pairs = ensureUspPairs(st);
       for (let i = 0; i < pairs.length; i++) {
         if (pairs[i][0] === k) _arrPush(res, pairs[i][1]);
       }
@@ -463,7 +566,7 @@
       const k = _toUSVString(name);
       const hasVal = arguments.length >= 2 && value !== undefined;
       const v = hasVal ? _toUSVString(value) : "";
-      const pairs = st.pairs;
+      const pairs = ensureUspPairs(st);
       for (let i = 0; i < pairs.length; i++) {
         if (pairs[i][0] === k && (!hasVal || pairs[i][1] === v)) return true;
       }
@@ -487,7 +590,8 @@
       }
       const k = _toUSVString(name);
       const v = _toUSVString(value);
-      const pairs = st.pairs;
+      const pairs = ensureUspPairs(st);
+      st.rawQuery = null;
       let found = false;
       let w = 0;
       for (let i = 0; i < pairs.length; i++) {
@@ -517,9 +621,11 @@
     function (this: any): void {
       const st = _wmGet(_uspState, this);
       if (st === undefined) throw new _TypeError("Illegal invocation");
-      const sorted = _opsUrlspSort(packPairs(st.pairs));
+      const pairs = ensureUspPairs(st);
+      st.rawQuery = null;
+      const sorted = _opsUrlspSort(packPairs(pairs));
       if (sorted !== null) {
-        replacePairsInPlace(st.pairs, decodePairs(sorted));
+        replacePairsInPlace(pairs, decodePairs(sorted));
       }
       updateCoupledUrl(st);
     },
@@ -532,7 +638,7 @@
     function (this: any): string {
       const st = _wmGet(_uspState, this);
       if (st === undefined) throw new _TypeError("Illegal invocation");
-      const ser = _opsUrlspSerialize(packPairs(st.pairs));
+      const ser = _opsUrlspSerialize(packPairs(ensureUspPairs(st)));
       return ser === null ? "" : ser;
     },
     0
@@ -587,8 +693,9 @@
           "Failed to execute 'forEach' on 'URLSearchParams': parameter 1 is not of type 'Function'."
         );
       }
-      for (let i = 0; i < st.pairs.length; i++) {
-        const pair = st.pairs[i];
+      const pairs = ensureUspPairs(st);
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
         _safeCall(callback, thisArg, pair[1], pair[0], this);
       }
     },
@@ -601,7 +708,9 @@
 
   function initUrlState(self: any, packed: Uint8Array): void {
     _wmSet(_urlState, self, {
-      parts: decodeUrlParts(packed),
+      packed,
+      offsets: null,
+      parts: null,
       searchParams: null,
       spState: null,
     });
@@ -623,7 +732,7 @@
     const urlStr = _toUSVString(arguments[0]);
     const hasBase = arguments.length >= 2 && arguments[1] !== undefined;
     const baseStr = hasBase ? _toUSVString(arguments[1]) : "";
-    const packed = _opsUrlParse(urlStr, hasBase, baseStr);
+    const packed = parseUrlWithMemo(urlStr, hasBase, baseStr);
     if (packed === null) {
       throw new _TypeError("Invalid URL");
     }
@@ -649,7 +758,7 @@
       const urlStr = _toUSVString(url);
       const hasBase = arguments.length >= 2 && base !== undefined;
       const baseStr = hasBase ? _toUSVString(base) : "";
-      const packed = _opsUrlParse(urlStr, hasBase, baseStr);
+      const packed = parseUrlWithMemo(urlStr, hasBase, baseStr);
       if (packed === null) return null;
       return new URL(_urlToken, packed);
     },
@@ -680,22 +789,26 @@
       function (this: any): string {
         const st = _wmGet(_urlState, this);
         if (st === undefined) throw new _TypeError("Illegal invocation");
-        return st.parts[partIdx];
+        return getUrlPart(st, partIdx);
       },
       function (this: any, val: any): void {
         const st = _wmGet(_urlState, this);
         if (st === undefined) throw new _TypeError("Illegal invocation");
         const v = _toUSVString(val);
-        const packed = _opsUrlSet(fieldId, st.parts[0], v);
+        const packed = _opsUrlSet(fieldId, getUrlPart(st, 0), v);
         if (packed === null) {
           if (fieldId === FIELD_HREF) {
             throw new _TypeError("Invalid URL");
           }
           return;
         }
-        st.parts = decodeUrlParts(packed);
+        setUrlPacked(st, packed);
         if (st.spState !== null && (fieldId === FIELD_HREF || fieldId === FIELD_SEARCH)) {
-          replacePairsInPlace(st.spState.pairs, decodePairs(_opsUrlspParse(st.parts[9])));
+          const q = getUrlPart(st, 9);
+          st.spState.rawQuery = q;
+          if (st.spState.pairs !== null) {
+            replacePairsInPlace(st.spState.pairs, q.length > 0 ? decodePairs(_opsUrlspParse(q)) : []);
+          }
         }
       }
     );
@@ -705,7 +818,7 @@
   _defineWebGetter(URL.prototype, "origin", function (this: any): string {
     const st = _wmGet(_urlState, this);
     if (st === undefined) throw new _TypeError("Illegal invocation");
-    return st.parts[1];
+    return getUrlPart(st, 1);
   });
   defineUrlField("protocol", 2, FIELD_PROTOCOL);
   defineUrlField("username", 3, FIELD_USERNAME);
@@ -719,9 +832,8 @@
     const st = _wmGet(_urlState, this);
     if (st === undefined) throw new _TypeError("Illegal invocation");
     if (st.searchParams === null) {
-      const q = st.parts[9];
-      const pairs = q.length > 0 ? decodePairs(_opsUrlspParse(q)) : [];
-      const sp = new URLSearchParams(_uspToken, pairs, st);
+      const q = getUrlPart(st, 9);
+      const sp = new URLSearchParams(_uspToken, null, st, q);
       st.searchParams = sp;
       st.spState = _wmGet(_uspState, sp);
     }
@@ -735,7 +847,7 @@
     function (this: any): string {
       const st = _wmGet(_urlState, this);
       if (st === undefined) throw new _TypeError("Illegal invocation");
-      return st.parts[0];
+      return getUrlPart(st, 0);
     },
     0
   );
@@ -746,7 +858,7 @@
     function (this: any): string {
       const st = _wmGet(_urlState, this);
       if (st === undefined) throw new _TypeError("Illegal invocation");
-      return st.parts[0];
+      return getUrlPart(st, 0);
     },
     0
   );
@@ -756,8 +868,9 @@
   W.uspForEachPair = function (sp: any, fn: any): void {
     const st = _wmGet(_uspState, sp);
     if (!st) return;
-    for (let i = 0; i < st.pairs.length; i++) {
-      _safeCall(fn, undefined, st.pairs[i][0], st.pairs[i][1]);
+    const pairs = ensureUspPairs(st);
+    for (let i = 0; i < pairs.length; i++) {
+      _safeCall(fn, undefined, pairs[i][0], pairs[i][1]);
     }
   };
   W.registerNonSerializable(function (v: any): boolean {

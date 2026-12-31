@@ -160,7 +160,7 @@
     return l.tail - l.head;
   }
   function listPush(l: any, v: any): void {
-    _arrSet(l.items, l.tail++, v);
+    l.items[l.tail++] = v;
   }
   function listShift(l: any): any {
     if (l.head >= l.tail) return undefined;
@@ -256,8 +256,8 @@
     return (...args: any[]) => {
       const full = _arrNew();
       let idx = 0;
-      for (let i = 0; i < args.length; i++) _arrSet(full, idx++, args[i]);
-      for (let i = 0; i < extraArgs.length; i++) _arrSet(full, idx++, extraArgs[i]);
+      for (let i = 0; i < args.length; i++) full[idx++] = args[i];
+      for (let i = 0; i < extraArgs.length; i++) full[idx++] = extraArgs[i];
       full.length = idx;
       return promiseCall(method, obj, full);
     };
@@ -3096,9 +3096,9 @@
               } else if (_isDataView(chunk)) {
                 enqueue(new _Uint8Array(_dvBuffer(chunk), _dvByteOffset(chunk), _dvByteLength(chunk)));
               } else if (typeof chunk === "string") {
-                enqueue(ops.textEncodeUtf16(W.encodeUtf16Le(chunk)));
+                enqueue(ops.textEncodeUtf16(chunk));
               } else {
-                enqueue(ops.textEncodeUtf16(W.encodeUtf16Le(_String(chunk))));
+                enqueue(ops.textEncodeUtf16(_String(chunk)));
               }
             } catch (e) {
               if (typeof error === "function") error(e);

@@ -259,6 +259,10 @@
   _arrElemDesc.configurable = true;
 
   function arrSet(arr: any, idx: number, val: any): void {
+    if (_getProtoOf(arr) === null) {
+      arr[idx] = val;
+      return;
+    }
     _arrElemDesc.value = val;
     _defineProperty(arr, idx, _arrElemDesc);
     _arrElemDesc.value = undefined;
@@ -565,91 +569,23 @@
       const codes = arrNew();
       codes.length = len;
       for (let j = 0; j < len; j++) {
-        arrSet(codes, j, bytes[i + j]);
+        codes[j] = bytes[i + j];
       }
       out += _reflectApply(_strFromCharCode, null, codes);
     }
     return out;
   }
 
+  const _opsTextDecode = ops.textDecode;
+  const _utf8DecodeState = new _Uint8Array(16);
+  _utf8DecodeState[1] = 2; // ignore_bom = true, fatal = false
+  _utf8DecodeState[4] = 0x80;
+  _utf8DecodeState[5] = 0xbf;
+
   function decodeUtf8Bytes(bytes: Uint8Array): string {
-    const n = _taLength(bytes);
-    let out = "";
-    let i = 0;
-    while (i < n) {
-      const b0 = bytes[i++];
-      if (b0 < 0x80) {
-        out += _strFromCharCode(b0);
-      } else if ((b0 & 0xe0) === 0xc0) {
-        if (i < n && (bytes[i] & 0xc0) === 0x80) {
-          const b1 = bytes[i++];
-          const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-          if (cp >= 0x80) {
-            out += _strFromCharCode(cp);
-          } else {
-            out += "\uFFFD";
-          }
-        } else {
-          out += "\uFFFD";
-        }
-      } else if ((b0 & 0xf0) === 0xe0) {
-        if (i < n && (bytes[i] & 0xc0) === 0x80) {
-          const b1 = bytes[i];
-          const minB1 = b0 === 0xe0 ? 0xa0 : 0x80;
-          const maxB1 = b0 === 0xed ? 0x9f : 0xbf;
-          if (b1 >= minB1 && b1 <= maxB1) {
-            if (i + 1 < n && (bytes[i + 1] & 0xc0) === 0x80) {
-              const b2 = bytes[i + 1];
-              i += 2;
-              const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-              out += _strFromCharCode(cp);
-            } else {
-              i += 1;
-              out += "\uFFFD";
-            }
-          } else {
-            out += "\uFFFD";
-          }
-        } else {
-          out += "\uFFFD";
-        }
-      } else if ((b0 & 0xf8) === 0xf0) {
-        if (i < n && (bytes[i] & 0xc0) === 0x80) {
-          const b1 = bytes[i];
-          const minB1 = b0 === 0xf0 ? 0x90 : 0x80;
-          const maxB1 = b0 === 0xf4 ? 0x8f : 0xbf;
-          if (b1 >= minB1 && b1 <= maxB1) {
-            if (i + 1 < n && (bytes[i + 1] & 0xc0) === 0x80) {
-              if (i + 2 < n && (bytes[i + 2] & 0xc0) === 0x80) {
-                const b2 = bytes[i + 1];
-                const b3 = bytes[i + 2];
-                i += 3;
-                const cp =
-                  ((b0 & 0x07) << 18) |
-                  ((b1 & 0x3f) << 12) |
-                  ((b2 & 0x3f) << 6) |
-                  (b3 & 0x3f);
-                const adj = cp - 0x10000;
-                out += _strFromCharCode(0xd800 | (adj >> 10), 0xdc00 | (adj & 0x3ff));
-              } else {
-                i += 2;
-                out += "\uFFFD";
-              }
-            } else {
-              i += 1;
-              out += "\uFFFD";
-            }
-          } else {
-            out += "\uFFFD";
-          }
-        } else {
-          out += "\uFFFD";
-        }
-      } else {
-        out += "\uFFFD";
-      }
-    }
-    return out;
+    if (_taLength(bytes) === 0) return "";
+    const out = _opsTextDecode(_utf8DecodeState, bytes, false);
+    return out === null ? "" : out;
   }
 
   function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): string {

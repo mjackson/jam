@@ -29,9 +29,6 @@
   const _isUint8Array = W.isUint8Array;
   const _isAllowSharedBufferSource = W.isAllowSharedBufferSource;
   const _snapshotAllowSharedBufferSource = W.snapshotAllowSharedBufferSource;
-  const _encodeUtf16Le = W.encodeUtf16Le;
-  const _bytesToAsciiString = W.bytesToAsciiString;
-  const _decodeUtf8Bytes = W.decodeUtf8Bytes;
 
   const _opsBtoaUtf16 = ops.btoaUtf16;
   const _opsAtobUtf16 = ops.atobUtf16;
@@ -46,15 +43,15 @@
       throw new _TypeError("Failed to execute 'btoa': 1 argument required, but only 0 present.");
     }
     const str = _toWebIDLString(data);
-    const u16 = _encodeUtf16Le(str);
-    const out = _opsBtoaUtf16(u16);
+    if (str.length === 0) return "";
+    const out = _opsBtoaUtf16(str);
     if (out === null) {
       throw new _DOMException(
         "The string to be encoded contains characters outside of the Latin1 range.",
         "InvalidCharacterError"
       );
     }
-    return _bytesToAsciiString(out);
+    return out;
   }
   _setFnMeta(btoa, "btoa", 1);
 
@@ -63,15 +60,15 @@
       throw new _TypeError("Failed to execute 'atob': 1 argument required, but only 0 present.");
     }
     const str = _toWebIDLString(data);
-    const u16 = _encodeUtf16Le(str);
-    const utf8 = _opsAtobUtf16(u16);
-    if (utf8 === null) {
+    if (str.length === 0) return "";
+    const out = _opsAtobUtf16(str);
+    if (out === null) {
       throw new _DOMException(
         "The string to be decoded is not correctly encoded.",
         "InvalidCharacterError"
       );
     }
-    return _decodeUtf8Bytes(utf8);
+    return out;
   }
   _setFnMeta(atob, "atob", 1);
 
@@ -106,7 +103,7 @@
       const s =
         arguments.length > 0 && arguments[0] !== undefined ? _toWebIDLString(arguments[0]) : "";
       if (s.length === 0) return new _Uint8Array(0);
-      return _opsTextEncodeUtf16(_encodeUtf16Le(s));
+      return _opsTextEncodeUtf16(s);
     },
     0
   );
@@ -140,7 +137,7 @@
       if (dstLen === 0 || srcStr.length === 0) {
         return { read: 0, written: 0 };
       }
-      const res = _opsTextEncodeIntoUtf16(_encodeUtf16Le(srcStr), destination);
+      const res = _opsTextEncodeIntoUtf16(srcStr, destination);
       return { read: res[0], written: res[1] };
     },
     2
