@@ -46,7 +46,7 @@ Run `git fetch origin --prune` when monotonic ratchet checks apply, and run `mak
   - Cross-package API/ABI changes: `blood check` across the workspace + `make test-pkg PKG="<changed and direct dependent pkgs>"` + affected conformance suite
   - Packaging / binary-size risk (`scripts/package.py`, `scripts/binary_size_budgets.json`, or large codegen/web cuts): `make package && make check-size`
 
-After small fixes or rebases, re-run **only** the scoped check(s) covering the affected files.
+After small fixes or rebases, re-run **only** the scoped check(s) covering the affected files. **Fail fast in two stages:** run `blood check <changed-pkgs>` + targeted `TEST_ARGS="-k <changed>"` (and `make check-c` for C) *first* before chaining heavy gates (`make test-pkg-san`, `make aot-conformance`, `make test-apps`, `make package && make check-size`) so typos and compile errors surface in seconds rather than minutes.
 
 Never suppress warnings, add `xfail`/`skip` entries for regressions, downgrade AOT tiers, or loosen any ceiling/floor to make a gate pass.
 
@@ -76,9 +76,9 @@ Give each auditor an explicit **adversarial mandate**: actively try to break the
 - Stale references to renamed/removed files, unintended deletions, scope creep, and `.changes/` or docs drift.
 
 ### Triage & Re-Verification
-- Inspect and verify every reported finding directly in the code.
+- Inspect and verify every reported finding directly in the code. In multi-agent wave workflows, route defect fixes back to the **original worker subagent** via `send_message` (which already holds warm context and build caches) rather than reading large files and hand-patching inside the coordinator thread.
 - Fix all real bugs, boundary violations, and ratchet loopholes (never dismiss real defects as "follow-ups" without user approval).
-- Re-run only the scoped checks covering the fixed code (not `make verify-full`).
+- Re-run only the scoped checks covering the fixed code (fail-fast `blood check` + targeted tests before heavy gates; never `make verify-full`).
 - If fixes involved substantial logic or architectural changes, message the **existing** auditor via `send_message` for a focused re-check rather than spawning fresh 3rd/4th re-audit subagents. For tiny mechanical fixes, verify directly with the relevant test/gate.
 
 ## Step 4 — Human-Approval Boundary

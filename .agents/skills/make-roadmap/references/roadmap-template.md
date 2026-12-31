@@ -52,13 +52,17 @@ python3 scripts/worktree_setup.py
 make test-pkg PKG="<changed-pkg>"
 # (Plus area-specific checks only when those areas change, e.g. make check-c / make check-builtins / make aot-conformance / filtered make wpt)
 
-# 3. Wave integration (batch 2–4 cohesive same-wave commits onto one wave branch):
+# 3. Wave integration (batch 2–4 cohesive same-wave commits onto a wave branch inside
+#    the heaviest worker's existing warm worktree so `.cache/` binaries stay warm):
 #    - Rebase non-interactively: GIT_EDITOR=true git rebase --continue
 #    - Bump ratchets ONCE on the wave integration branch (keep the stricter value)
-#    - Run ONE scoped wave verification (affected make test-pkg, area conformance suites,
-#      monotonic ratchet check, plus make test-pkg-san / make package && make check-size
-#      only if C/FFI or heavy codegen changed) and ONE combined 2-auditor adversarial review
-#      (Angle A: systems/memory/ABI/size; Angle B: correctness/spec/primordials/hygiene)
+#    - Run two-stage fail-fast verification:
+#      Stage 1: blood check <pkgs> + targeted TEST_ARGS="-k ..." (and make check-c / check-builtins)
+#      Stage 2: full affected make test-pkg, conformance suites, monotonic ratchet check,
+#               and (only when C/FFI or heavy codegen changed) make test-pkg-san / make package && make check-size
+#    - Run 2-auditor adversarial review (audit finished workers early while stragglers run;
+#      route defect fixes back to the owning worker via send_message rather than hand-patching
+#      inside the coordinator thread)
 #    - Push directly to main (never force-push):
 git push origin HEAD:main
 
@@ -69,8 +73,9 @@ git -C <repo-root> worktree remove ../jam-<topic>-<id>-<slug>
 git -C <repo-root> branch -D <topic>-<id>-<slug>
 ```
 
-- **Cross-stage pipelining:** Start greenfield next-stage tasks (disjoint new files) while the current wave runs wave verification / adversarial audit.
-- **Context hygiene:** Run `/compact` at stage boundaries after updating this board.
+- **Coordinator stays read-light:** Route audit fixes and test failures back to the owning worker via `send_message`, and spawn a dedicated 1-shot worker for red `origin/main` CI fixes rather than reading large source files or logs in the coordinator thread.
+- **Cross-stage pipelining:** Start disjoint/greenfield next-stage tasks while the current wave is auditing/verifying.
+- **Context hygiene (`< 200K` tokens):** Run `/compact` at wave/stage boundaries after updating this board.
 - **Terse worker replies (`<= 15` lines):** Return only `status`, `commit SHA`, `diff stat`, `checks & bin/jam size`, and `blockers`.
 - Because `<TOPIC>_ROADMAP.md` is untracked, `git -C <repo-root> pull --ff-only origin main` leaves it intact as long as nobody commits a file with the same name. Never run `git checkout --` or `git reset` in a shared primary checkout with concurrent sessions, and never touch unrelated untracked roadmaps or dirty files.
 
