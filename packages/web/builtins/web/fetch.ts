@@ -393,6 +393,7 @@
       return;
     }
     _arrSet(st.items, st.len++, { name: lower, value: val });
+    st._ver++;
   }
 
   function hdrSetInternal(st: any, rawName: string, rawValue: string): void {
@@ -416,22 +417,33 @@
     if (st.guard === "response" && isForbiddenResponseHeaderName(lower)) {
       return;
     }
-    const out = _arrNew();
+    const items = st.items;
+    const len = st.len;
     let k = 0;
     let replaced = false;
-    for (let i = 0; i < st.len; i++) {
-      if (st.items[i].name === lower) {
+    for (let i = 0; i < len; i++) {
+      const it = items[i];
+      if (it.name === lower) {
         if (!replaced) {
-          _arrSet(out, k++, { name: lower, value: val });
+          it.value = val;
+          if (k !== i) _arrSet(items, k, it);
+          k++;
           replaced = true;
         }
       } else {
-        _arrSet(out, k++, st.items[i]);
+        if (k !== i) _arrSet(items, k, it);
+        k++;
       }
     }
-    if (!replaced) _arrSet(out, k++, { name: lower, value: val });
-    st.items = out;
+    if (!replaced) {
+      _arrSet(items, k++, { name: lower, value: val });
+    } else {
+      for (let i = k; i < len; i++) {
+        _arrSet(items, i, undefined);
+      }
+    }
     st.len = k;
+    st._ver++;
   }
 
   function hdrDeleteInternal(st: any, rawName: string): void {
@@ -455,15 +467,23 @@
     if (st.guard === "response" && isForbiddenResponseHeaderName(lower)) {
       return;
     }
-    const out = _arrNew();
+    const items = st.items;
+    const len = st.len;
     let k = 0;
-    for (let i = 0; i < st.len; i++) {
-      if (st.items[i].name !== lower) {
-        _arrSet(out, k++, st.items[i]);
+    for (let i = 0; i < len; i++) {
+      const it = items[i];
+      if (it.name !== lower) {
+        if (k !== i) _arrSet(items, k, it);
+        k++;
       }
     }
-    st.items = out;
-    st.len = k;
+    if (k !== len) {
+      for (let i = k; i < len; i++) {
+        _arrSet(items, i, undefined);
+      }
+      st.len = k;
+      st._ver++;
+    }
   }
 
   function hdrGetInternal(st: any, rawName: string): string | null {
@@ -492,6 +512,9 @@
   }
 
   function hdrSortedPairs(st: any): { items: any; len: number } {
+    if (st._sortedVer === st._ver && st._sortedCache !== null) {
+      return st._sortedCache;
+    }
     const combined = _objectCreate(null);
     const names: string[] = [];
     const setCookies: string[] = [];
@@ -531,7 +554,10 @@
         _arrSet(out, k++, { name: n, value: combined[n] });
       }
     }
-    return { items: out, len: k };
+    const res = { items: out, len: k };
+    st._sortedCache = res;
+    st._sortedVer = st._ver;
+    return res;
   }
 
   function hdrFill(st: any, init: any): void {
@@ -539,7 +565,42 @@
     if (init === null || (typeof init !== "object" && typeof init !== "function")) {
       throw new _TypeError("HeadersInit must be a sequence or record.");
     }
+    const srcSt = _wmGet(_hdrState, init);
     const iterMethod = init[_symIterator];
+    if (srcSt !== undefined && iterMethod === _hdrProtoEntries && st.guard !== "request-no-cors") {
+      if (st.guard === "immutable") {
+        if (srcSt.len > 0) throw new _TypeError("Headers are immutable.");
+        return;
+      }
+      const srcLen = srcSt.len;
+      if (srcLen === 0) return;
+      if (srcLen === 1) {
+        const it = srcSt.items[0];
+        if (st.guard === "none") {
+          _arrSet(st.items, st.len++, { name: it.name, value: it.value });
+          st._ver++;
+        } else {
+          hdrAppendInternal(st, it.name, it.value);
+        }
+        return;
+      }
+      const pairs = hdrSortedPairs(srcSt);
+      const pItems = pairs.items;
+      const pLen = pairs.len;
+      if (st.guard === "none") {
+        for (let i = 0; i < pLen; i++) {
+          const p = pItems[i];
+          _arrSet(st.items, st.len++, { name: p.name, value: p.value });
+        }
+        if (pLen > 0) st._ver++;
+        return;
+      }
+      for (let i = 0; i < pLen; i++) {
+        const p = pItems[i];
+        hdrAppendInternal(st, p.name, p.value);
+      }
+      return;
+    }
     if (iterMethod !== undefined) {
       if (typeof iterMethod !== "function") {
         throw new _TypeError("HeadersInit @@iterator is not callable.");
@@ -578,8 +639,7 @@
       }
       return;
     }
-    const srcSt = _wmGet(_hdrState, init);
-    if (srcSt) {
+    if (srcSt !== undefined) {
       for (let i = 0; i < srcSt.len; i++) {
         hdrAppendInternal(st, srcSt.items[i].name, srcSt.items[i].value);
       }
@@ -600,7 +660,7 @@
 
   function createHeaders(guard: string, init?: any): any {
     const obj = new Headers(_tok);
-    const st = { items: _arrNew(), len: 0, guard };
+    const st = { items: _arrNew(), len: 0, guard, _ver: 0, _sortedVer: -1, _sortedCache: null };
     _wmSet(_hdrState, obj, st);
     if (init !== undefined) hdrFill(st, init);
     return obj;
@@ -609,6 +669,9 @@
   function hdrCopyRaw(dstSt: any, srcSt: any): void {
     dstSt.items = _arrNew();
     dstSt.len = srcSt.len;
+    dstSt._ver++;
+    dstSt._sortedVer = -1;
+    dstSt._sortedCache = null;
     for (let i = 0; i < srcSt.len; i++) {
       _arrSet(dstSt.items, i, { name: srcSt.items[i].name, value: srcSt.items[i].value });
     }
@@ -646,7 +709,7 @@
   function Headers(this: any, init?: any): void {
     if (!new.target) throw new _TypeError("Failed to construct 'Headers': Please use the 'new' operator.");
     if (arguments.length === 1 && arguments[0] === _tok) return;
-    const st = { items: _arrNew(), len: 0, guard: "none" };
+    const st = { items: _arrNew(), len: 0, guard: "none", _ver: 0, _sortedVer: -1, _sortedCache: null };
     _wmSet(_hdrState, this, st);
     if (init !== undefined) hdrFill(st, init);
   }
@@ -923,10 +986,13 @@
       return { stream: null, source: object, contentType: "text/plain;charset=UTF-8", lazyKind: "string", lazyVal: object, rawHint: object };
     }
     if (_isReadableStream(object)) {
-      if (_wmGet(_staticStreamRaw, object) === undefined) {
+      const sr = _wmGet(_staticStreamRaw, object);
+      if (sr === undefined) {
         W.attachResponseStreamPull(object);
+        return { stream: object, source: null, contentType: null };
       }
-      return { stream: object, source: null, contentType: null };
+      const rawHint = !_isReadableStreamDisturbed(object) && !_isReadableStreamLocked(object) ? sr : undefined;
+      return { stream: object, source: null, contentType: null, rawHint };
     }
     if (_isBlob(object)) {
       const b = W.blobBytes(object);
@@ -1076,6 +1142,8 @@
     W.attachResponseStreamPull(branches[0]);
     W.attachResponseStreamPull(branches[1]);
     if (bodyObj.rawHint !== undefined) {
+      _wmSet(_staticStreamRaw, branches[0], bodyObj.rawHint);
+      _wmSet(_staticStreamRaw, branches[1], bodyObj.rawHint);
       _defineProperty(branches[0], "__jamRawBody", { value: bodyObj.rawHint, writable: false, enumerable: false, configurable: true });
       _defineProperty(branches[1], "__jamRawBody", { value: bodyObj.rawHint, writable: false, enumerable: false, configurable: true });
     }
@@ -1298,6 +1366,9 @@
     if (opts.headers !== undefined) {
       headersSt.items = _arrNew();
       headersSt.len = 0;
+      headersSt._ver++;
+      headersSt._sortedVer = -1;
+      headersSt._sortedCache = null;
       hdrFill(headersSt, opts.headers);
     }
 
@@ -1659,7 +1730,12 @@
     get(this: any): any {
       const st = _wmGet(_resState, this);
       if (!st || !st.bodyObj) return undefined;
-      return st.bodyObj.rawHint;
+      const bo = st.bodyObj;
+      if (bo.rawHint === undefined) return undefined;
+      if (bo.stream === null || (!_isReadableStreamDisturbed(bo.stream) && !_isReadableStreamLocked(bo.stream))) {
+        return bo.rawHint;
+      }
+      return undefined;
     },
     enumerable: false,
     configurable: true,
@@ -1715,6 +1791,7 @@
     const headers = createHeaders("immutable");
     const hs = _wmGet(_hdrState, headers);
     _arrSet(hs.items, hs.len++, { name: "location", value: parsed });
+    hs._ver++;
     _wmSet(_resState, r, {
       type: "default",
       url: "",
@@ -2022,6 +2099,7 @@
     item.name = "content-type";
     item.value = mimeRaw;
     _arrSet(hs.items, hs.len++, item);
+    hs._ver++;
     if (method === "HEAD") {
       return pResolve(makeImmutableResponse(noHash, false, 200, "OK", headers, null));
     }
@@ -2421,6 +2499,7 @@
       for (let i = 0; i < head.headerCount; i++) {
         _arrSet(hs.items, hs.len++, head.headers[i]);
       }
+      if (head.headerCount > 0) hs._ver++;
       const redirected = (head.flags & FETCH_RES_FLAG_REDIRECTED) !== 0;
       const resUrl = head.finalUrl !== null ? head.finalUrl : entry.url;
       const statusText = isValidStatusText(head.reason) ? head.reason : "";
@@ -2666,24 +2745,45 @@
       }
     };
     _setFnMeta(waitUntil, "waitUntil", 1);
-    const encodeWireHeaders = (hSt: any): Uint8Array | undefined => {
+    const encodeWireHeadersAndCt = (hSt: any, out: any, requireNonEmptyCt: boolean): Uint8Array | undefined => {
       if (!hSt || hSt.len === 0) return undefined;
-      if (hSt.len === 1 && hSt.items[0].name === "content-type") return undefined;
+      const items = hSt.items;
+      const len = hSt.len;
+      if (len === 1 && items[0].name === "content-type") {
+        const cv = items[0].value;
+        if (!requireNonEmptyCt || cv.length > 0) out.ct = cv;
+        return undefined;
+      }
+      let ct: string | null = null;
       let allAscii = true;
       let asciiTotal = 2;
       let asciiCount = 0;
-      for (let i = 0; i < hSt.len; i++) {
-        const nm = hSt.items[i].name;
-        const vl = hSt.items[i].value;
-        const nl = nm.length;
-        const vlen = vl.length;
-        for (let j = 0; j < nl; j++) { if (_strCharCodeAt(nm, j) >= 0x80) { allAscii = false; break; } }
-        if (!allAscii) break;
-        for (let j = 0; j < vlen; j++) { if (_strCharCodeAt(vl, j) >= 0x80) { allAscii = false; break; } }
-        if (!allAscii) break;
-        if (nl > 0xffff || vlen > 0xffff || asciiTotal + 4 + nl + vlen > 16384 || asciiCount >= 256) break;
-        asciiTotal += 4 + nl + vlen;
-        asciiCount++;
+      let hitLimit = false;
+      for (let i = 0; i < len; i++) {
+        const it = items[i];
+        const nm = it.name;
+        const vl = it.value;
+        if (nm === "content-type") {
+          ct = ct === null ? vl : ct + ", " + vl;
+        }
+        if (allAscii && !hitLimit) {
+          const vlen = vl.length;
+          for (let j = 0; j < vlen; j++) {
+            if (_strCharCodeAt(vl, j) >= 0x80) { allAscii = false; break; }
+          }
+          if (allAscii) {
+            const nl = nm.length;
+            if (nl > 0xffff || vlen > 0xffff || asciiTotal + 4 + nl + vlen > 16384 || asciiCount >= 256) {
+              hitLimit = true;
+            } else {
+              asciiTotal += 4 + nl + vlen;
+              asciiCount++;
+            }
+          }
+        }
+      }
+      if (ct !== null && (!requireNonEmptyCt || ct.length > 0)) {
+        out.ct = ct;
       }
       if (allAscii) {
         if (asciiCount === 0) return undefined;
@@ -2692,8 +2792,9 @@
         buf[1] = (asciiCount >>> 8) & 0xff;
         let off = 2;
         for (let i = 0; i < asciiCount; i++) {
-          const nm = hSt.items[i].name;
-          const vl = hSt.items[i].value;
+          const it = items[i];
+          const nm = it.name;
+          const vl = it.value;
           const nl = nm.length;
           const vlen = vl.length;
           buf[off++] = nl & 0xff;
@@ -2708,13 +2809,14 @@
       let total = 2;
       const encs = _arrNew();
       let count = 0;
-      for (let i = 0; i < hSt.len; i++) {
-        const nb = utf8Encode(hSt.items[i].name);
-        const vb = utf8Encode(hSt.items[i].value);
-        const nl = _taByteLength(nb);
+      for (let i = 0; i < len; i++) {
+        const it = items[i];
+        const nm = it.name;
+        const vb = utf8Encode(it.value);
+        const nl = nm.length;
         const vl = _taByteLength(vb);
         if (nl > 0xffff || vl > 0xffff || total + 4 + nl + vl > 16384 || count >= 256) break;
-        _arrSet(encs, count, { nb, vb, nl, vl });
+        _arrSet(encs, count, { nm, vb, nl, vl });
         total += 4 + nl + vl;
         count++;
       }
@@ -2729,7 +2831,7 @@
         buf[off++] = (e.nl >>> 8) & 0xff;
         buf[off++] = e.vl & 0xff;
         buf[off++] = (e.vl >>> 8) & 0xff;
-        if (e.nl > 0) { _taSet(buf, e.nb, off); off += e.nl; }
+        for (let j = 0; j < e.nl; j++) buf[off++] = _strCharCodeAt(e.nm, j);
         if (e.vl > 0) { _taSet(buf, e.vb, off); off += e.vl; }
       }
       return buf;
@@ -2747,6 +2849,7 @@
       if (blen < 2) return;
       const count = bytes[0] | (bytes[1] << 8);
       let off = 2;
+      const prevLen = hSt.len;
       for (let i = 0; i < count; i++) {
         if (off + 4 > blen) break;
         const nlen = bytes[off] | (bytes[off + 1] << 8);
@@ -2761,6 +2864,7 @@
           _arrSet(hSt.items, hSt.len++, { name: asciiLower(name), value: normalizeHeaderValue(value) });
         }
       }
+      if (hSt.len > prevLen) hSt._ver++;
     };
     const _kBodyUsed = _Symbol("jam.bodyUsed");
     const _kHdrBuf = _Symbol("jam.hdrBuf");
@@ -2841,6 +2945,7 @@
       const out = _extractOut;
       let status = 200;
       let ct = "text/plain;charset=UTF-8";
+      out.ct = ct;
       out.headersWire = undefined;
       out.isStream = false;
       out.streamObj = undefined;
@@ -2849,28 +2954,30 @@
       const isObj = res !== null && (typeof res === "object" || typeof res === "function");
       const rSt = isObj ? _wmGet(_resState, res) : undefined;
       if (rSt !== undefined) {
-        status = rSt.status > 0 ? rSt.status : 200;
-        let hw: Uint8Array | undefined = undefined;
+        out.status = rSt.status > 0 ? rSt.status : 200;
         if (rSt.headersState === null) {
-          if (rSt.defaultCt !== null) ct = rSt.defaultCt;
+          if (rSt.defaultCt !== null) out.ct = rSt.defaultCt;
         } else {
-          const hct = hdrGetInternal(rSt.headersState, "content-type");
-          if (hct !== null) ct = hct;
-          hw = encodeWireHeaders(rSt.headersState);
+          const hw = encodeWireHeadersAndCt(rSt.headersState, out, false);
+          if (hw !== undefined) out.headersWire = hw;
         }
         const bo = rSt.bodyObj;
-        out.status = status;
-        out.ct = ct;
-        if (hw !== undefined) out.headersWire = hw;
         if (!bo) {
           out.body = "";
-        } else if (bo.rawHint !== undefined) {
-          out.body = bo.rawHint;
-        } else if (bo.stream && typeof bo.stream === "object") {
-          const sr = _wmGet(_staticStreamRaw, bo.stream);
-          if (sr !== undefined && !_isReadableStreamDisturbed(bo.stream) && !_isReadableStreamLocked(bo.stream)) {
-            out.body = sr;
-            return out;
+        } else if (bo.stream === null) {
+          out.body = bo.rawHint !== undefined ? bo.rawHint : "";
+        } else if (typeof bo.stream === "object") {
+          const isPristine = !_isReadableStreamDisturbed(bo.stream) && !_isReadableStreamLocked(bo.stream);
+          if (isPristine) {
+            if (bo.rawHint !== undefined) {
+              out.body = bo.rawHint;
+              return out;
+            }
+            const sr = _wmGet(_staticStreamRaw, bo.stream);
+            if (sr !== undefined) {
+              out.body = sr;
+              return out;
+            }
           }
           if (_hasOwn(bo.stream, "__jamStreamPull")) {
             const pullFn = bo.stream.__jamStreamPull;
@@ -2896,27 +3003,26 @@
         if (hdrs !== null && (typeof hdrs === "object" || typeof hdrs === "function")) {
           const hSt = _wmGet(_hdrState, hdrs);
           if (hSt !== undefined) {
-            const hct = hdrGetInternal(hSt, "content-type");
-            if (hct !== null && hct.length > 0) ct = hct;
-            const hw = encodeWireHeaders(hSt);
+            const hw = encodeWireHeadersAndCt(hSt, out, true);
             if (hw !== undefined) out.headersWire = hw;
           } else {
             const getFn = hdrs.get;
             if (typeof getFn === "function") {
               const hv = _safeCall(getFn, hdrs, "content-type");
-              if (typeof hv === "string" && hv.length > 0) ct = hv;
+              if (typeof hv === "string" && hv.length > 0) out.ct = hv;
             }
           }
         }
         let bodyVal: any = _hasOwn(res, "__jamRawBody") ? res.__jamRawBody : undefined;
+        let staticChecked = false;
         if (bodyVal === undefined) {
           bodyVal = res.body;
           if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function")) {
             const sr0 = _wmGet(_staticStreamRaw, bodyVal);
             if (sr0 !== undefined) {
+              staticChecked = true;
               if (!_isReadableStreamDisturbed(bodyVal) && !_isReadableStreamLocked(bodyVal)) {
                 out.status = status;
-                out.ct = ct;
                 out.body = sr0;
                 return out;
               }
@@ -2927,12 +3033,13 @@
           }
         }
         out.status = status;
-        out.ct = ct;
         if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function")) {
-          const sr = _wmGet(_staticStreamRaw, bodyVal);
-          if (sr !== undefined && !_isReadableStreamDisturbed(bodyVal) && !_isReadableStreamLocked(bodyVal)) {
-            out.body = sr;
-            return out;
+          if (!staticChecked) {
+            const sr = _wmGet(_staticStreamRaw, bodyVal);
+            if (sr !== undefined && !_isReadableStreamDisturbed(bodyVal) && !_isReadableStreamLocked(bodyVal)) {
+              out.body = sr;
+              return out;
+            }
           }
           if (_hasOwn(bodyVal, "__jamStreamPull")) {
             const pullFn = bodyVal.__jamStreamPull;
@@ -2952,7 +3059,6 @@
         return out;
       }
       out.status = 200;
-      out.ct = ct;
       out.body = res;
       return out;
     };
