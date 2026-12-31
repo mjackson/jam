@@ -1683,6 +1683,15 @@ JS_EXTERN JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst ob
 JS_EXTERN int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val);
 JS_EXTERN JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv);
 JS_EXTERN JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc);
+JS_EXTERN void *JS_AotGetCachedShape(JSContext *ctx, uint32_t shape_id);
+JS_EXTERN JSValue JS_AotNewInboundReq(
+    JSContext *ctx, JSValueConst proto,
+    JSAtom url_atom, JSValue url,
+    JSAtom method_atom, JSValue method,
+    JSAtom body_atom, JSValue body,
+    JSAtom hdr_atom, JSValue hdr_buf
+);
+JS_EXTERN size_t JS_CopyStringToUtf8Buf(JSValueConst val, uint8_t *dst, size_t dst_cap);
 JS_EXTERN JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic);
 JS_EXTERN JSValue JS_AotClosureNewWithCaps(
     JSContext *ctx, JSCClosure *trampoline, void *aot_fn,

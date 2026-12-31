@@ -193,6 +193,7 @@ enum {
     JS_CLASS_DOM_EXCEPTION,
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
+    JS_CLASS_AOT_CELL,
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
@@ -679,6 +680,13 @@ struct JSContext {
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
     void *user_opaque;
+
+    /* Per-context caches for AOT object/cell/request fast paths (freed in JS_FreeContext). */
+    JSShape **cached_shapes;
+    uint32_t cached_shapes_cap;
+    JSShape *aot_cell_shape;
+    JSShape *inbound_req_shape;
+    JSShape *inbound_req_hdr_shape;
 };
 
 typedef union JSFloat64Union {
@@ -1210,6 +1218,7 @@ struct JSObject {
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+    uint8_t inline_prop : 1; /* prop points to JS_INLINE_PROP_COUNT trailing slots */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -1283,8 +1292,17 @@ struct JSObject {
 };
 #if INTPTR_MAX == INT64_MAX
 _Static_assert(sizeof(JSGCObjectHeader) == 16 && offsetof(JSObject, class_id) == 18,
-               "JSObject bitfield byte 17 (is_HTMLDDA) layout lock");
+               "JSObject bitfield byte 17 (is_HTMLDDA/inline_prop) layout lock");
+_Static_assert(sizeof(JSObject) == 72 &&
+               offsetof(JSObject, shape) == 24 &&
+               offsetof(JSObject, prop) == 32 &&
+               offsetof(JSObject, u.array.u1.size) == 48 &&
+               offsetof(JSObject, u.array.u.values) == 56 &&
+               offsetof(JSObject, u.array.count) == 64 &&
+               sizeof(JSProperty) == 16,
+               "JSObject/JSProperty ABI layout lock");
 #endif
+#define JS_INLINE_PROP_COUNT 4
 
 typedef struct JSCallSiteData {
     JSValue filename;
@@ -3357,6 +3375,36 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     if (ctx->regexp_result_shape)
         mark_func(rt, &ctx->regexp_result_shape->header);
+
+    if (ctx->cached_shapes) {
+        for (uint32_t j = 0; j < ctx->cached_shapes_cap; j++) {
+            if (ctx->cached_shapes[j])
+                mark_func(rt, &ctx->cached_shapes[j]->header);
+        }
+    }
+    if (ctx->aot_cell_shape)
+        mark_func(rt, &ctx->aot_cell_shape->header);
+    if (ctx->inbound_req_shape)
+        mark_func(rt, &ctx->inbound_req_shape->header);
+    if (ctx->inbound_req_hdr_shape)
+        mark_func(rt, &ctx->inbound_req_hdr_shape->header);
+}
+
+static void js_free_context_aot_caches(JSRuntime *rt, JSContext *ctx)
+{
+    if (ctx->cached_shapes) {
+        for (uint32_t j = 0; j < ctx->cached_shapes_cap; j++)
+            js_free_shape_null(rt, ctx->cached_shapes[j]);
+        js_free_rt(rt, ctx->cached_shapes);
+        ctx->cached_shapes = NULL;
+        ctx->cached_shapes_cap = 0;
+    }
+    js_free_shape_null(rt, ctx->aot_cell_shape);
+    ctx->aot_cell_shape = NULL;
+    js_free_shape_null(rt, ctx->inbound_req_shape);
+    ctx->inbound_req_shape = NULL;
+    js_free_shape_null(rt, ctx->inbound_req_hdr_shape);
+    ctx->inbound_req_hdr_shape = NULL;
 }
 
 void JS_FreeContext(JSContext *ctx)
@@ -3431,6 +3479,7 @@ void JS_FreeContext(JSContext *ctx)
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+    js_free_context_aot_caches(ctx->rt, ctx);
 
     list_del(&ctx->link);
     remove_gc_object(&ctx->header);
@@ -6378,6 +6427,29 @@ static void js_free_shape_null(JSRuntime *rt, JSShape *sh)
         js_free_shape(rt, sh);
 }
 
+static int js_realloc_obj_prop(JSContext *ctx, JSObject *p,
+                               uint32_t copy_count, uint32_t new_size)
+{
+    JSProperty *new_prop;
+    if (p->inline_prop) {
+        if (new_size <= JS_INLINE_PROP_COUNT)
+            return 0;
+        new_prop = js_malloc(ctx, sizeof(new_prop[0]) * new_size);
+        if (unlikely(!new_prop))
+            return -1;
+        if (copy_count > 0)
+            memcpy(new_prop, p->prop, sizeof(new_prop[0]) * copy_count);
+        p->prop = new_prop;
+        p->inline_prop = 0;
+        return 0;
+    }
+    new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
+    if (unlikely(!new_prop))
+        return -1;
+    p->prop = new_prop;
+    return 0;
+}
+
 /* make space to hold at least 'count' properties */
 static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
                                        JSObject *p, uint32_t count)
@@ -6393,11 +6465,8 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     /* Reallocate prop array first to avoid crash or size inconsistency
        in case of memory allocation failure */
     if (p) {
-        JSProperty *new_prop;
-        new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
-        if (unlikely(!new_prop))
+        if (unlikely(js_realloc_obj_prop(ctx, p, sh->prop_count, new_size) < 0))
             return -1;
-        p->prop = new_prop;
     }
     new_hash_size = sh->prop_hash_mask + 1;
     while (new_hash_size < new_size)
@@ -6518,9 +6587,11 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     js_free(ctx, get_alloc_from_shape(old_sh));
 
     /* reduce the size of the object properties */
-    new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
-    if (new_prop)
-        p->prop = new_prop;
+    if (!p->inline_prop) {
+        new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
+        if (new_prop)
+            p->prop = new_prop;
+    }
     return 0;
 }
 
@@ -6674,9 +6745,17 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
 {
     JSObject *p;
     int i;
+    bool use_inline = (class_id == JS_CLASS_OBJECT &&
+                       sh->prop_size <= JS_INLINE_PROP_COUNT);
+    bool cell_no_prop = (class_id == JS_CLASS_AOT_CELL && sh->prop_size == 0);
+    size_t obj_alloc_size = use_inline
+        ? (sizeof(JSObject) + sizeof(JSProperty) * JS_INLINE_PROP_COUNT)
+        : sizeof(JSObject);
 
-    js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
-    p = js_malloc(ctx, sizeof(JSObject));
+    js_trigger_gc(ctx->rt, cell_no_prop ? obj_alloc_size :
+                  (use_inline ? obj_alloc_size :
+                   sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size));
+    p = js_malloc(ctx, obj_alloc_size);
     if (unlikely(!p))
         goto fail;
     p->class_id = class_id;
@@ -6688,23 +6767,30 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_uncatchable_error = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
+    p->inline_prop = use_inline ? 1 : 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
     p->shape = sh;
-    p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
-    if (unlikely(!p->prop)) {
-        js_free(ctx, p);
-    fail:
-        if (props) {
-            JSShapeProperty *prs = get_shape_prop(sh);
-            for(i = 0; i < sh->prop_count; i++) {
-                free_property(ctx->rt, &props[i], prs->flags);
-                prs++;
+    if (cell_no_prop) {
+        p->prop = NULL;
+    } else if (use_inline) {
+        p->prop = (JSProperty *)(p + 1);
+    } else {
+        p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
+        if (unlikely(!p->prop)) {
+            js_free(ctx, p);
+        fail:
+            if (props) {
+                JSShapeProperty *prs = get_shape_prop(sh);
+                for(i = 0; i < sh->prop_count; i++) {
+                    free_property(ctx->rt, &props[i], prs->flags);
+                    prs++;
+                }
             }
+            js_free_shape(ctx->rt, sh);
+            return JS_EXCEPTION;
         }
-        js_free_shape(ctx->rt, sh);
-        return JS_EXCEPTION;
     }
 
     switch(class_id) {
@@ -6766,6 +6852,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     case JS_CLASS_SYMBOL:
     case JS_CLASS_DATE:
     case JS_CLASS_BIG_INT:
+    case JS_CLASS_AOT_CELL:
         p->u.object_data = JS_UNDEFINED;
         goto set_exotic;
     case JS_CLASS_REGEXP:
@@ -7655,7 +7742,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
         free_property(rt, &p->prop[i], pr->flags);
         pr++;
     }
-    js_free_rt(rt, p->prop);
+    if (!p->inline_prop)
+        js_free_rt(rt, p->prop);
     /* as an optimization we destroy the shape immediately without
        putting it in gc_zero_ref_count_list */
     js_free_shape(rt, sh);
@@ -7663,6 +7751,7 @@ static void free_object(JSRuntime *rt, JSObject *p)
     /* fail safe */
     p->shape = NULL;
     p->prop = NULL;
+    p->inline_prop = 0;
 
     if (unlikely(p->first_weak_ref)) {
         reset_weak_ref(rt, &p->first_weak_ref);
@@ -8311,6 +8400,7 @@ static void gc_free_immortal(JSRuntime *rt)
         js_free_shape_null(rt, ctx->mapped_arguments_shape);
         js_free_shape_null(rt, ctx->regexp_shape);
         js_free_shape_null(rt, ctx->regexp_result_shape);
+        js_free_context_aot_caches(rt, ctx);
         list_del(&ctx->link);
     }
 
@@ -8553,8 +8643,9 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         sh = p->shape;
         s->obj_count++;
         if (p->prop) {
-            s->memory_used_count++;
-            s->prop_size += sh->prop_size * sizeof(*p->prop);
+            if (!p->inline_prop)
+                s->memory_used_count++;
+            s->prop_size += (p->inline_prop ? JS_INLINE_PROP_COUNT : sh->prop_size) * sizeof(*p->prop);
             s->prop_count += sh->prop_count;
             prs = get_shape_prop(sh);
             for(i = 0; i < sh->prop_count; i++) {
@@ -11132,12 +11223,9 @@ static JSProperty *add_property(JSContext *ctx,
             /* matching shape found: use it */
             /*  the property array may need to be resized */
             if (new_sh->prop_size != sh->prop_size) {
-                JSProperty *new_prop;
-                new_prop = js_realloc(ctx, p->prop, sizeof(p->prop[0]) *
-                                      new_sh->prop_size);
-                if (!new_prop)
+                if (js_realloc_obj_prop(ctx, p, sh->prop_count,
+                                        new_sh->prop_size) < 0)
                     return NULL;
-                p->prop = new_prop;
             }
             p->shape = js_dup_shape(new_sh);
             js_free_shape(ctx->rt, sh);
@@ -52867,14 +52955,12 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr,
                             JSShape *from_sh = obj->shape;
                             JSShape *to_sh = ce->to_shape;
                             if (to_sh->prop_size != from_sh->prop_size) {
-                                JSProperty *new_prop = js_realloc(
-                                    ctx, obj->prop,
-                                    sizeof(JSProperty) * to_sh->prop_size);
-                                if (unlikely(!new_prop)) {
+                                if (unlikely(js_realloc_obj_prop(
+                                        ctx, obj, from_sh->prop_count,
+                                        to_sh->prop_size) < 0)) {
                                     JS_FreeValue(ctx, prop_val);
                                     goto fail;
                                 }
-                                obj->prop = new_prop;
                             }
                             obj->shape = js_dup_shape(to_sh);
                             js_free_shape(ctx->rt, from_sh);
@@ -67824,20 +67910,277 @@ JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv,
     JS_FreeValue(ctx, fn);
     return res;
 }
+static JSClassShortDef const js_aot_cell_class_def[] = {
+    { JS_ATOM_Object, js_object_data_finalizer, js_object_data_mark }, /* JS_CLASS_AOT_CELL */
+};
+
+void *JS_AotGetCachedShape(JSContext *ctx, uint32_t shape_id) {
+    if (!ctx || shape_id >= ctx->cached_shapes_cap)
+        return NULL;
+    return ctx->cached_shapes[shape_id];
+}
+
 JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc) {
-    JSValue obj = JS_NewObject(ctx);
-    if (JS_IsException(obj) || !shape_desc || shape_desc->field_count == 0u || !shape_desc->field_names) {
-        return obj;
+    if (!ctx || !ctx->rt) return JS_UNDEFINED;
+    if (!shape_desc || shape_desc->field_count == 0u || !shape_desc->field_names)
+        return JS_NewObject(ctx);
+    uint32_t sid = shape_desc->shape_id;
+    uint32_t count = shape_desc->field_count;
+    JSObject *proto = object_or_null(ctx->class_proto[JS_CLASS_OBJECT]);
+    if (sid < ctx->cached_shapes_cap && ctx->cached_shapes[sid]) {
+        JSShape *sh = ctx->cached_shapes[sid];
+        if (sh->proto == proto && (uint32_t)sh->prop_count == count) {
+            JSShapeProperty *pr = get_shape_prop(sh);
+            bool match = true;
+            for (uint32_t i = 0; i < count; i++) {
+                const char *fn = shape_desc->field_names[i];
+                if (!fn || pr[i].flags != JS_PROP_C_W_E ||
+                    !js_aot_atom_eq_utf8(ctx->rt, pr[i].atom, fn, strlen(fn))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (likely(match)) {
+                JSValue obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh), JS_CLASS_OBJECT, NULL);
+                if (JS_IsException(obj)) return obj;
+                JSObject *p = JS_VALUE_GET_OBJ(obj);
+                for (uint32_t i = 0; i < count; i++)
+                    p->prop[i].u.value = JS_UNDEFINED;
+                return obj;
+            }
+        }
     }
-    for (uint32_t i = 0; i < shape_desc->field_count; i++) {
+    JSValue obj = JS_NewObject(ctx);
+    if (JS_IsException(obj)) return obj;
+    bool all_named = true;
+    for (uint32_t i = 0; i < count; i++) {
         const char *fname = shape_desc->field_names[i];
-        if (!fname) continue;
+        if (!fname) { all_named = false; continue; }
         if (JS_DefinePropertyValueStr(ctx, obj, fname, JS_UNDEFINED, JS_PROP_C_W_E) < 0) {
             JS_FreeValue(ctx, obj);
             return JS_EXCEPTION;
         }
     }
+    if (all_named && sid < 4096u) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (p->shape && p->shape->is_hashed && (uint32_t)p->shape->prop_count == count) {
+            if (sid >= ctx->cached_shapes_cap) {
+                uint32_t new_cap = ctx->cached_shapes_cap ? ctx->cached_shapes_cap : 16u;
+                while (new_cap <= sid) new_cap *= 2u;
+                JSShape **nt = js_realloc_rt(ctx->rt, ctx->cached_shapes, sizeof(nt[0]) * new_cap);
+                if (nt) {
+                    memset(nt + ctx->cached_shapes_cap, 0, sizeof(nt[0]) * (new_cap - ctx->cached_shapes_cap));
+                    ctx->cached_shapes = nt;
+                    ctx->cached_shapes_cap = new_cap;
+                }
+            }
+            if (sid < ctx->cached_shapes_cap) {
+                js_free_shape_null(ctx->rt, ctx->cached_shapes[sid]);
+                ctx->cached_shapes[sid] = js_dup_shape(p->shape);
+            }
+        }
+    }
     return obj;
+}
+
+static bool js_aot_inbound_shape_matches(
+    JSShape *sh, JSObject *proto,
+    JSAtom a0, JSAtom a1, JSAtom a2, JSAtom a3, bool has_hdr
+) {
+    int want = has_hdr ? 4 : 3;
+    if (!sh || sh->proto != proto || sh->prop_count != want)
+        return false;
+    JSShapeProperty *pr = get_shape_prop(sh);
+    if (pr[0].atom != a0 || pr[0].flags != JS_PROP_ENUMERABLE ||
+        pr[1].atom != a1 || pr[1].flags != JS_PROP_ENUMERABLE ||
+        pr[2].atom != a2 || pr[2].flags != JS_PROP_ENUMERABLE)
+        return false;
+    if (has_hdr && (pr[3].atom != a3 || pr[3].flags != (JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE)))
+        return false;
+    return true;
+}
+
+JSValue JS_AotNewInboundReq(
+    JSContext *ctx, JSValueConst proto,
+    JSAtom url_atom, JSValue url,
+    JSAtom method_atom, JSValue method,
+    JSAtom body_atom, JSValue body,
+    JSAtom hdr_atom, JSValue hdr_buf
+) {
+    if (!ctx || !ctx->rt || JS_IsException(url) || JS_IsException(method) ||
+        JS_IsException(body) || JS_IsException(hdr_buf)) {
+        if (ctx) {
+            JS_FreeValue(ctx, url);
+            JS_FreeValue(ctx, method);
+            JS_FreeValue(ctx, body);
+            JS_FreeValue(ctx, hdr_buf);
+        }
+        return JS_EXCEPTION;
+    }
+    bool has_hdr = (!JS_IsUndefined(hdr_buf) && hdr_atom != JS_ATOM_NULL);
+    JSObject *proto_obj = object_or_null(proto);
+    JSShape **slot = has_hdr ? &ctx->inbound_req_hdr_shape : &ctx->inbound_req_shape;
+    if (likely(*slot && js_aot_inbound_shape_matches(*slot, proto_obj, url_atom, method_atom, body_atom, hdr_atom, has_hdr))) {
+        JSProperty props[4];
+        props[0].u.value = url;
+        props[1].u.value = method;
+        props[2].u.value = body;
+        props[3].u.value = hdr_buf;
+        /* JS_NewObjectFromShape takes ownership of props[0..prop_count-1]. */
+        JSValue obj = JS_NewObjectFromShape(ctx, js_dup_shape(*slot), JS_CLASS_OBJECT, props);
+        if (!has_hdr)
+            JS_FreeValue(ctx, hdr_buf);
+        return obj;
+    }
+    JSValue r = JS_NewObjectProto(ctx, proto);
+    if (JS_IsException(r)) {
+        JS_FreeValue(ctx, url);
+        JS_FreeValue(ctx, method);
+        JS_FreeValue(ctx, body);
+        JS_FreeValue(ctx, hdr_buf);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValue(ctx, r, url_atom, url, JS_PROP_ENUMERABLE) < 0) {
+        JS_FreeValue(ctx, method);
+        JS_FreeValue(ctx, body);
+        JS_FreeValue(ctx, hdr_buf);
+        JS_FreeValue(ctx, r);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValue(ctx, r, method_atom, method, JS_PROP_ENUMERABLE) < 0) {
+        JS_FreeValue(ctx, body);
+        JS_FreeValue(ctx, hdr_buf);
+        JS_FreeValue(ctx, r);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValue(ctx, r, body_atom, body, JS_PROP_ENUMERABLE) < 0) {
+        JS_FreeValue(ctx, hdr_buf);
+        JS_FreeValue(ctx, r);
+        return JS_EXCEPTION;
+    }
+    if (has_hdr) {
+        if (JS_DefinePropertyValue(ctx, r, hdr_atom, hdr_buf, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+            JS_FreeValue(ctx, r);
+            return JS_EXCEPTION;
+        }
+    } else {
+        JS_FreeValue(ctx, hdr_buf);
+    }
+    JSShape *sh = JS_VALUE_GET_OBJ(r)->shape;
+    if (sh && sh->is_hashed &&
+        js_aot_inbound_shape_matches(sh, proto_obj, url_atom, method_atom, body_atom, hdr_atom, has_hdr)) {
+        js_free_shape_null(ctx->rt, *slot);
+        *slot = js_dup_shape(sh);
+    }
+    return r;
+}
+
+size_t JS_CopyStringToUtf8Buf(JSValueConst val, uint8_t *dst, size_t dst_cap) {
+    int tag = JS_VALUE_GET_TAG(val);
+    if (unlikely(tag != JS_TAG_STRING && tag != JS_TAG_STRING_ROPE))
+        return (size_t)-1;
+    JSStringRopeIter it;
+    JSString *leaf;
+    size_t pos = 0;
+    uint32_t pending_hi = 0;
+    string_rope_iter_init(&it, val);
+    while ((leaf = string_rope_iter_next(&it)) != NULL) {
+        uint32_t i = 0;
+        uint32_t len = leaf->len;
+        if (len == 0)
+            continue;
+        if (pending_hi != 0) {
+            if (leaf->is_wide_char) {
+                uint32_t c1 = str16(leaf)[0];
+                if (is_lo_surrogate(c1)) {
+                    uint8_t tmp[UTF8_CHAR_LEN_MAX];
+                    size_t n = utf8_encode(tmp, from_surrogate(pending_hi, c1));
+                    if (unlikely(!dst || n > dst_cap - pos))
+                        return (size_t)-1;
+                    memcpy(dst + pos, tmp, n);
+                    pos += n;
+                    pending_hi = 0;
+                    i = 1;
+                }
+            }
+            if (pending_hi != 0) {
+                if (unlikely(!dst || 3u > dst_cap - pos))
+                    return (size_t)-1;
+                dst[pos++] = 0xEFu;
+                dst[pos++] = 0xBFu;
+                dst[pos++] = 0xBDu;
+                pending_hi = 0;
+            }
+        }
+        if (!leaf->is_wide_char) {
+            const uint8_t *s = str8(leaf);
+            for (; i < len; i++) {
+                uint8_t c = s[i];
+                if (c < 0x80u) {
+                    if (unlikely(!dst || pos >= dst_cap))
+                        return (size_t)-1;
+                    dst[pos++] = c;
+                } else {
+                    if (unlikely(!dst || 2u > dst_cap - pos))
+                        return (size_t)-1;
+                    dst[pos++] = (uint8_t)((c >> 6) | 0xC0u);
+                    dst[pos++] = (uint8_t)((c & 0x3Fu) | 0x80u);
+                }
+            }
+        } else {
+            const uint16_t *s = str16(leaf);
+            for (; i < len; i++) {
+                uint32_t c = s[i];
+                if (c < 0x80u) {
+                    if (unlikely(!dst || pos >= dst_cap))
+                        return (size_t)-1;
+                    dst[pos++] = (uint8_t)c;
+                } else if (is_hi_surrogate(c)) {
+                    if (i + 1u < len) {
+                        uint32_t c1 = s[i + 1u];
+                        if (is_lo_surrogate(c1)) {
+                            uint8_t tmp[UTF8_CHAR_LEN_MAX];
+                            size_t n = utf8_encode(tmp, from_surrogate(c, c1));
+                            if (unlikely(!dst || n > dst_cap - pos))
+                                return (size_t)-1;
+                            memcpy(dst + pos, tmp, n);
+                            pos += n;
+                            i++;
+                        } else {
+                            if (unlikely(!dst || 3u > dst_cap - pos))
+                                return (size_t)-1;
+                            dst[pos++] = 0xEFu;
+                            dst[pos++] = 0xBFu;
+                            dst[pos++] = 0xBDu;
+                        }
+                    } else {
+                        pending_hi = c;
+                    }
+                } else if (is_lo_surrogate(c)) {
+                    if (unlikely(!dst || 3u > dst_cap - pos))
+                        return (size_t)-1;
+                    dst[pos++] = 0xEFu;
+                    dst[pos++] = 0xBFu;
+                    dst[pos++] = 0xBDu;
+                } else {
+                    uint8_t tmp[UTF8_CHAR_LEN_MAX];
+                    size_t n = utf8_encode(tmp, c);
+                    if (unlikely(!dst || n > dst_cap - pos))
+                        return (size_t)-1;
+                    memcpy(dst + pos, tmp, n);
+                    pos += n;
+                }
+            }
+        }
+    }
+    if (pending_hi != 0) {
+        if (unlikely(!dst || 3u > dst_cap - pos))
+            return (size_t)-1;
+        dst[pos++] = 0xEFu;
+        dst[pos++] = 0xBFu;
+        dst[pos++] = 0xBDu;
+    }
+    return pos;
 }
 JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic) {
     if (!fn) return JS_UNDEFINED;
@@ -68043,7 +68386,7 @@ JSValue JS_AotRtOp(
                        p->u.array.count < (uint32_t)INT32_MAX)) {
                 int pr = add_fast_array_element(ctx, p, JS_DupValue(ctx, a1), JS_PROP_THROW);
                 if (pr < 0) return JS_EXCEPTION;
-                return JS_NewInt64(ctx, (int64_t)p->u.array.count);
+                return js_int32((int32_t)p->u.array.count);
             }
         }
         int64_t len = 0;
@@ -68053,6 +68396,50 @@ JSValue JS_AotRtOp(
         return JS_NewInt64(ctx, len + 1);
     }
     case 5u: { /* ARRAY_SPREAD(dst_arr, src_iter) */
+        if (likely(JS_IsObject(a0) && JS_IsObject(a1) && ctx->std_array_prototype)) {
+            JSObject *pd = JS_VALUE_GET_OBJ(a0);
+            JSObject *ps = JS_VALUE_GET_OBJ(a1);
+            JSObject *arr_proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
+            if (likely(pd->class_id == JS_CLASS_ARRAY && pd->fast_array && pd->extensible &&
+                       ps->class_id == JS_CLASS_ARRAY && ps->fast_array &&
+                       pd->shape && pd->prop && ps->shape && ps->prop &&
+                       pd->shape->proto == arr_proto && ps->shape->proto == arr_proto &&
+                       JS_VALUE_GET_TAG(pd->prop[0].u.value) == JS_TAG_INT &&
+                       JS_VALUE_GET_TAG(ps->prop[0].u.value) == JS_TAG_INT &&
+                       pd->u.array.count == (uint32_t)JS_VALUE_GET_INT(pd->prop[0].u.value) &&
+                       ps->u.array.count == (uint32_t)JS_VALUE_GET_INT(ps->prop[0].u.value) &&
+                       (get_shape_prop(pd->shape)->flags & JS_PROP_WRITABLE) &&
+                       ps->u.array.count <= (uint32_t)INT32_MAX - pd->u.array.count)) {
+                JSProperty *own_it = NULL, *proto_it = NULL;
+                JSShapeProperty *proto_it_s = find_own_property(&proto_it, arr_proto, JS_ATOM_Symbol_iterator);
+                if (!find_own_property(&own_it, ps, JS_ATOM_Symbol_iterator) &&
+                    proto_it_s && !(proto_it_s->flags & JS_PROP_TMASK) && proto_it &&
+                    JS_VALUE_GET_TAG(proto_it->u.value) == JS_VALUE_GET_TAG(ctx->array_proto_values) &&
+                    JS_VALUE_GET_PTR(proto_it->u.value) == JS_VALUE_GET_PTR(ctx->array_proto_values)) {
+                    uint32_t old_len = pd->u.array.count;
+                    uint32_t src_len = ps->u.array.count;
+                    bool has_hole = false;
+                    for (uint32_t i = 0; i < src_len; i++) {
+                        if (unlikely(JS_IsUninitialized(ps->u.array.u.values[i]))) {
+                            has_hole = true;
+                            break;
+                        }
+                    }
+                    if (!has_hole) {
+                        uint32_t new_len = old_len + src_len;
+                        if (new_len > pd->u.array.u1.size && expand_fast_array(ctx, pd, new_len) < 0)
+                            return JS_EXCEPTION;
+                        JSValue *dst_v = pd->u.array.u.values + old_len;
+                        const JSValue *src_v = ps->u.array.u.values;
+                        for (uint32_t i = 0; i < src_len; i++)
+                            dst_v[i] = JS_DupValue(ctx, src_v[i]);
+                        pd->u.array.count = new_len;
+                        pd->prop[0].u.value = js_int32((int32_t)new_len);
+                        return js_int32((int32_t)new_len);
+                    }
+                }
+            }
+        }
         JSValue iter = JS_GetIterator(ctx, a1, false);
         if (JS_IsException(iter)) return iter;
         JSAtom next_atom = JS_ATOM_next;
@@ -68086,8 +68473,17 @@ JSValue JS_AotRtOp(
         return JS_NewInt64(ctx, len);
     }
     case 6u: { /* GET_ELEM(obj, key) */
-        if (likely(JS_VALUE_GET_TAG(a1) == JS_TAG_INT && JS_VALUE_GET_INT(a1) >= 0))
-            return JS_GetPropertyUint32(ctx, a0, (uint32_t)JS_VALUE_GET_INT(a1));
+        if (likely(JS_VALUE_GET_TAG(a1) == JS_TAG_INT && JS_VALUE_GET_INT(a1) >= 0)) {
+            uint32_t idx = (uint32_t)JS_VALUE_GET_INT(a1);
+            if (likely(JS_IsObject(a0))) {
+                JSObject *p = JS_VALUE_GET_OBJ(a0);
+                if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array &&
+                           idx < p->u.array.count &&
+                           !JS_IsUninitialized(p->u.array.u.values[idx])))
+                    return JS_DupValue(ctx, p->u.array.u.values[idx]);
+            }
+            return JS_GetPropertyUint32(ctx, a0, idx);
+        }
         JSAtom atom = JS_ValueToAtom(ctx, a1);
         if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
         JSValue v = JS_GetProperty(ctx, a0, atom);
@@ -68096,8 +68492,19 @@ JSValue JS_AotRtOp(
     }
     case 7u: { /* SET_ELEM(obj, key, argv[0]) */
         JSValue val = (argc > 0 && argv) ? argv[0] : JS_UNDEFINED;
-        if (likely(JS_VALUE_GET_TAG(a1) == JS_TAG_INT && JS_VALUE_GET_INT(a1) >= 0))
-            return JS_SetPropertyUint32(ctx, a0, (uint32_t)JS_VALUE_GET_INT(a1), JS_DupValue(ctx, val)) < 0 ? JS_EXCEPTION : JS_DupValue(ctx, val);
+        if (likely(JS_VALUE_GET_TAG(a1) == JS_TAG_INT && JS_VALUE_GET_INT(a1) >= 0)) {
+            uint32_t idx = (uint32_t)JS_VALUE_GET_INT(a1);
+            if (likely(JS_IsObject(a0))) {
+                JSObject *p = JS_VALUE_GET_OBJ(a0);
+                if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible &&
+                           idx < p->u.array.count &&
+                           !JS_IsUninitialized(p->u.array.u.values[idx]))) {
+                    set_value(ctx, &p->u.array.u.values[idx], JS_DupValue(ctx, val));
+                    return JS_DupValue(ctx, val);
+                }
+            }
+            return JS_SetPropertyUint32(ctx, a0, idx, JS_DupValue(ctx, val)) < 0 ? JS_EXCEPTION : JS_DupValue(ctx, val);
+        }
         JSAtom atom = JS_ValueToAtom(ctx, a1);
         if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
         int r = JS_SetProperty(ctx, a0, atom, JS_DupValue(ctx, val));
@@ -68310,19 +68717,57 @@ JSValue JS_AotRtOp(
         return res;
     }
     case 26u: { /* NEW_CELL(init) */
-        JSValue arr = JS_NewArray(ctx);
-        if (JS_IsException(arr)) return arr;
-        if (JS_SetPropertyUint32(ctx, arr, 0, JS_DupValue(ctx, a0)) < 0) {
-            JS_FreeValue(ctx, arr); return JS_EXCEPTION;
+        if (unlikely(!JS_IsRegisteredClass(ctx->rt, JS_CLASS_AOT_CELL))) {
+            if (init_class_range(ctx->rt, js_aot_cell_class_def,
+                                 JS_CLASS_AOT_CELL, 1) < 0)
+                return JS_EXCEPTION;
         }
-        return arr;
+        if (unlikely(!ctx->aot_cell_shape)) {
+            ctx->aot_cell_shape = js_new_shape_nohash(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, 0);
+            if (!ctx->aot_cell_shape)
+                return JS_EXCEPTION;
+        }
+        JSValue cell = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->aot_cell_shape),
+                                             JS_CLASS_AOT_CELL, NULL);
+        if (JS_IsException(cell)) return cell;
+        JS_VALUE_GET_OBJ(cell)->u.object_data = JS_DupValue(ctx, a0);
+        return cell;
     }
-    case 27u: /* CELL_GET(cell) */
+    case 27u: { /* CELL_GET(cell) */
+        if (likely(JS_IsObject(a0))) {
+            JSObject *p = JS_VALUE_GET_OBJ(a0);
+            if (likely(p->class_id == JS_CLASS_AOT_CELL))
+                return JS_DupValue(ctx, p->u.object_data);
+        }
         return JS_GetPropertyUint32(ctx, a0, 0);
-    case 28u: /* CELL_SET(cell, val) */
+    }
+    case 28u: { /* CELL_SET(cell, val) */
+        if (likely(JS_IsObject(a0))) {
+            JSObject *p = JS_VALUE_GET_OBJ(a0);
+            if (likely(p->class_id == JS_CLASS_AOT_CELL)) {
+                set_value(ctx, &p->u.object_data, JS_DupValue(ctx, a1));
+                return JS_DupValue(ctx, a1);
+            }
+        }
         return JS_SetPropertyUint32(ctx, a0, 0, JS_DupValue(ctx, a1)) < 0 ? JS_EXCEPTION : JS_DupValue(ctx, a1);
-    case 30u: { /* OBJ_SPREAD(dst, src) via Object.assign */
+    }
+    case 30u: { /* OBJ_SPREAD(dst, src) via JS_CopyDataProperties */
         if (JS_IsNull(a1) || JS_IsUndefined(a1)) return JS_DupValue(ctx, a0);
+        if (JS_IsObject(a0)) {
+            if (JS_IsObject(a1)) {
+                if (JS_CopyDataProperties(ctx, a0, a1, JS_UNDEFINED, true) < 0)
+                    return JS_EXCEPTION;
+                return JS_DupValue(ctx, a0);
+            }
+            if (JS_IsString(a1)) {
+                JSValue src_obj = JS_ToObject(ctx, a1);
+                if (JS_IsException(src_obj)) return src_obj;
+                int cr = JS_CopyDataProperties(ctx, a0, src_obj, JS_UNDEFINED, true);
+                JS_FreeValue(ctx, src_obj);
+                if (cr < 0) return JS_EXCEPTION;
+            }
+            return JS_DupValue(ctx, a0);
+        }
         JSValue g = JS_GetGlobalObject(ctx);
         JSValue o_ctor = JS_GetPropertyStr(ctx, g, "Object");
         JS_FreeValue(ctx, g);

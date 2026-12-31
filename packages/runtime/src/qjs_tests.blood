@@ -677,3 +677,167 @@ test "qjs_error_report_hook_and_prefork_immortalization" {
         QjsRuntime.runtime_free(rt)
     }
 }
+
+extern service QjsInlineTestBridge {
+    fn copy_utf8(req: std.ffi.MutPtr<u8>, val: u64, @ptr mut dst: [u8], cap: std.ffi.CSize, @ptr mut out_len: [std.ffi.CSize]) -> i32 = "jam_qjs_test_copy_utf8";
+    fn cached_shape(req: std.ffi.MutPtr<u8>, shape_id: u32) -> u64 = "jam_qjs_test_cached_shape";
+    fn inbound_req(req: std.ffi.MutPtr<u8>, with_hdr: i32) -> u64 = "jam_qjs_test_inbound_req";
+}
+
+test "inline 4-slot object growth, deletion, compaction, and cycle gc preserve semantics" {
+    provide { QjsRuntime } {
+        let script = r#"(() => {
+  // 0..4 inline props, growth past 4 (-> heap), deletion & compaction, and re-growth
+  const o = {};
+  o.a = 1;
+  o.b = 2;
+  o.c = 3;
+  o.d = 4;
+  if (o.a + o.b + o.c + o.d !== 10) return 1;
+  delete o.b;
+  if ("b" in o || o.a !== 1 || o.c !== 3 || o.d !== 4) return 2;
+  // Trigger compaction and growth past 4 inline slots
+  for (let i = 0; i < 20; i++) {
+    o["k" + i] = i * 10;
+    if (i % 2 === 0 && i > 0) delete o["k" + (i - 2)];
+  }
+  if (o.a !== 1 || o.c !== 3 || o.d !== 4 || o.k19 !== 190) return 3;
+
+  // Homogeneous small object JSON parsing (inline shape cache transition)
+  const arr = JSON.parse('[{"a":1,"b":2,"c":3,"d":4,"e":5},{"a":6,"b":7,"c":8,"d":9,"e":10}]');
+  if (arr[0].e !== 5 || arr[1].a !== 6 || arr[1].e !== 10) return 4;
+
+  // Delete from 3-prop inline object and re-add
+  const s = { x: 10, y: 20, z: 30 };
+  delete s.x;
+  delete s.y;
+  delete s.z;
+  s.p = 100;
+  s.q = 200;
+  if (s.p + s.q !== 300 || Object.keys(s).join(",") !== "p,q") return 5;
+
+  // Cyclic graphs of inline objects (<=4 props) and heap objects (>4 props)
+  for (let i = 0; i < 200; i++) {
+    const n1 = { id: i };
+    const n2 = { id: i + 1 };
+    n1.next = n2;
+    n2.next = n1;
+    const h = { p1: 1, p2: 2, p3: 3, p4: 4, p5: 5 };
+    h.self = h;
+    h.peer = n1;
+  }
+  return 0;
+})()"#
+        let val = qjs_smoke_eval(script) ?? -1
+        assert val == 0
+    }
+}
+
+test "aot cell gc marking, spread fast paths, zero-flatten rope utf8 copy, shape cache, and inbound req" {
+    provide { QjsRuntime, JamArenaApi, AotRtBridge, QjsInlineTestBridge } {
+        let rt = QjsRuntime.runtime_new(8 * 1024 * 1024)
+        assert !rt.is_null()
+        let qctx = QjsRuntime.context_new(rt)
+        assert !qctx.is_null()
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(4 * 1024 * 1024))
+        assert !arena.is_null()
+        let req = QjsRuntime.test_req_new(arena, qctx)
+        assert !req.is_null()
+
+        let empty: [u64; 1] = [0]
+        let out4: [u64; 4] = [0, 0, 0, 0]
+
+        // 1. JS_CLASS_AOT_CELL (ops 26/27/28) including cycle GC and overwrite finalization
+        let v10 = QjsRuntime.bridge_eval_val(req, "10")
+        let v99 = QjsRuntime.bridge_eval_val(req, "99")
+        let cell = AotRtBridge.rt_op(req, 26, v10, JS_UNDEF_VAL, 0, empty)
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 27, cell, JS_UNDEF_VAL, 0, empty)) == "10"
+        let _ = AotRtBridge.rt_op(req, 28, cell, v99, 0, empty)
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 27, cell, JS_UNDEF_VAL, 0, empty)) == "99"
+        // Create cycle through JS_CLASS_AOT_CELL so cycle GC + mark/finalizer are exercised
+        for _ in 0..32 {
+            let cyc_obj = AotRtBridge.rt_op(req, 2, JS_UNDEF_VAL, JS_UNDEF_VAL, 0, empty)
+            let cyc_cell = AotRtBridge.rt_op(req, 26, cyc_obj, JS_UNDEF_VAL, 0, empty)
+            let argv_c: [u64; 1] = [cyc_cell]
+            let _ = AotRtBridge.rt_op(req, 7, cyc_obj, QjsRuntime.bridge_eval_val(req, "'c'"), 1, argv_c)
+            let _ = AotRtBridge.rt_op(req, 28, cyc_cell, cyc_obj, 0, empty)
+        }
+
+        // 2. OBJ_SPREAD (30), ARRAY_SPREAD (5), ARRAY_PUSH (4), GET_ELEM (6), SET_ELEM (7)
+        let dst_arr = AotRtBridge.rt_op(req, 3, JS_UNDEF_VAL, JS_UNDEF_VAL, 0, empty)
+        let src_arr = QjsRuntime.bridge_eval_val(req, "[1, 2, 3]")
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 5, dst_arr, src_arr, 0, empty)) == "3"
+        let v4 = QjsRuntime.bridge_eval_val(req, "4")
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 4, dst_arr, v4, 0, empty)) == "4"
+        let idx1 = QjsRuntime.bridge_eval_val(req, "1")
+        let v20 = QjsRuntime.bridge_eval_val(req, "20")
+        let argv20: [u64; 1] = [v20]
+        let _ = AotRtBridge.rt_op(req, 7, dst_arr, idx1, 1, argv20)
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, dst_arr, idx1, 0, empty)) == "20"
+        // Self-spread fast path
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 5, dst_arr, dst_arr, 0, empty)) == "8"
+        // Object spread fast path (object + string + null)
+        let o_dst = AotRtBridge.rt_op(req, 2, JS_UNDEF_VAL, JS_UNDEF_VAL, 0, empty)
+        let o_src = QjsRuntime.bridge_eval_val(req, "({ a: 1, b: 2 })")
+        let _ = AotRtBridge.rt_op(req, 30, o_dst, o_src, 0, empty)
+        let _ = AotRtBridge.rt_op(req, 30, o_dst, QjsRuntime.bridge_eval_val(req, "'xy'"), 0, empty)
+        let _ = AotRtBridge.rt_op(req, 30, o_dst, QjsRuntime.bridge_eval_val(req, "null"), 0, empty)
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, o_dst, QjsRuntime.bridge_eval_val(req, "'b'"), 0, empty)) == "2"
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, o_dst, QjsRuntime.bridge_eval_val(req, "'1'"), 0, empty)) == "y"
+
+        // 3. JS_CopyStringToUtf8Buf on nested rope, cross-leaf surrogate pair, lone surrogates, and bounds check
+        let buf: Vec<u8> = Vec.with_capacity(256)
+        for _ in 0..256 { buf.push(0) }
+        let out_len: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+
+        // Nested rope mixing ASCII, Latin-1, and cross-leaf rocket surrogate pair (U+1F680 = F0 9F 9A 80)
+        let rope = QjsRuntime.bridge_eval_val(req, "('hel' + 'lo ') + ('caf\\u00e9 ' + ('\\uD83D' + '\\uDE80') + '!')")
+        assert QjsInlineTestBridge.copy_utf8(req, rope, mut buf, std.ffi.CSize.from_u64(256), mut out_len) == 0
+        let rlen = out_len[0].to_u64()
+        let rv: Vec<u8> = Vec.with_capacity(rlen)
+        for i in 0..rlen { rv.push(buf[i]) }
+        assert (std.text.from_utf8(rv) ?? "") == "hello café 🚀!"
+
+        // Lone high and low surrogates -> U+FFFD (EF BF BD) each
+        let lone = QjsRuntime.bridge_eval_val(req, "('\\uD800' + 'x') + '\\uDFFF'")
+        assert QjsInlineTestBridge.copy_utf8(req, lone, mut buf, std.ffi.CSize.from_u64(256), mut out_len) == 0
+        assert out_len[0].to_u64() == 7
+        assert buf[0] == 0xEF && buf[1] == 0xBF && buf[2] == 0xBD
+        assert buf[3] == 0x78
+        assert buf[4] == 0xEF && buf[5] == 0xBF && buf[6] == 0xBD
+
+        // Bounds check: buffer too small must return -1
+        assert QjsInlineTestBridge.copy_utf8(req, rope, mut buf, std.ffi.CSize.from_u64(4), mut out_len) == -1
+        // Non-string must return -1
+        assert QjsInlineTestBridge.copy_utf8(req, v10, mut buf, std.ffi.CSize.from_u64(256), mut out_len) == -1
+
+        // 4. JS_AotObjectNew shape cache + JS_AotGetCachedShape
+        AotRtBridge.test_cfg(req, 1, mut out4)
+        assert QjsInlineTestBridge.cached_shape(req, 1) == 0
+        let so1 = AotRtBridge.obj_new(req, 0)
+        assert so1 != JS_UNDEF_VAL
+        let sh1 = QjsInlineTestBridge.cached_shape(req, 1)
+        assert sh1 != 0
+        let so2 = AotRtBridge.obj_new(req, 0)
+        assert so2 != JS_UNDEF_VAL
+        assert QjsInlineTestBridge.cached_shape(req, 1) == sh1
+        assert QjsInlineTestBridge.cached_shape(req, 9999) == 0
+        AotRtBridge.test_cfg(req, 0, mut out4)
+
+        // 5. JS_AotNewInboundReq (3-prop and 4-prop cached shapes, miss + hit)
+        let r1 = QjsInlineTestBridge.inbound_req(req, 0)
+        let r2 = QjsInlineTestBridge.inbound_req(req, 0)
+        let r3 = QjsInlineTestBridge.inbound_req(req, 1)
+        let r4 = QjsInlineTestBridge.inbound_req(req, 1)
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, r1, QjsRuntime.bridge_eval_val(req, "'url'"), 0, empty)) == "http://x/"
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, r2, QjsRuntime.bridge_eval_val(req, "'method'"), 0, empty)) == "GET"
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, r3, QjsRuntime.bridge_eval_val(req, "'body'"), 0, empty)) == "ok"
+        assert aot_rt_val_str(req, AotRtBridge.rt_op(req, 6, r4, QjsRuntime.bridge_eval_val(req, "'method'"), 0, empty)) == "GET"
+
+        QjsRuntime.test_req_free(req)
+        QjsRuntime.release_request_handles(qctx)
+        JamArenaApi.destroy(arena)
+        QjsRuntime.context_free(qctx)
+        QjsRuntime.runtime_free(rt)
+    }
+}

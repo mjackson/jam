@@ -260,10 +260,6 @@ static JSValue norm_exc_undef(JSContext *ctx, JSValue v) {
     if (JS_IsException(v)) { clear_exc(ctx); return JS_UNDEFINED; }
     return v;
 }
-static int def_prop_take(JSContext *ctx, JSValueConst obj, JSAtom atom, JSValue val, int flags) {
-    if (JS_IsException(val)) return 0;
-    return JS_DefinePropertyValue(ctx, obj, atom, val, flags) >= 0;
-}
 int32_t jam_qjs_is_active_ctx(JSContext *js_ctx, JSValueConst v) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
     return (qctx && JS_IsObject(qctx->active_inbound_ctx) && JS_IsObject(v) && JS_VALUE_GET_PTR(qctx->active_inbound_ctx) == JS_VALUE_GET_PTR(v)) ? 1 : 0;
@@ -1941,13 +1937,10 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     }
     JSValue res = JS_UNDEFINED;
     if (JS_IsObject(qctx->inbound_req_proto) && JS_IsObject(qctx->inbound_ctx_proto)) {
-        JSValue r = JS_NewObjectProto(js_ctx, qctx->inbound_req_proto), env = JS_NewObjectProto(js_ctx, JS_NULL), ctx = JS_NewObjectProto(js_ctx, qctx->inbound_ctx_proto);
+        JSValue hdr = (req->req_headers_ptr && req->req_headers_len > 0u && qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF] != JS_ATOM_NULL) ? JS_NewArrayBufferCopy(js_ctx, req->req_headers_ptr, (size_t)req->req_headers_len) : JS_UNDEFINED;
+        JSValue r = JS_AotNewInboundReq(js_ctx, qctx->inbound_req_proto, qctx->inbound_atoms[QJS_ATOM_URL], v_url, qctx->inbound_atoms[QJS_ATOM_METHOD], v_meth, qctx->inbound_atoms[QJS_ATOM_BODY], v_body, qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF], hdr);
+        JSValue env = JS_NewObjectProto(js_ctx, JS_NULL), ctx = JS_NewObjectProto(js_ctx, qctx->inbound_ctx_proto);
         int ok = !JS_IsException(r) && !JS_IsException(env) && !JS_IsException(ctx);
-        ok = (ok && def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_URL], v_url, JS_PROP_ENUMERABLE)) ? 1 : (ok ? 0 : (JS_FreeValue(js_ctx, v_url), 0));
-        ok = (ok && def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_METHOD], v_meth, JS_PROP_ENUMERABLE)) ? 1 : (ok ? 0 : (JS_FreeValue(js_ctx, v_meth), 0));
-        ok = (ok && def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_BODY], v_body, JS_PROP_ENUMERABLE)) ? 1 : (ok ? 0 : (JS_FreeValue(js_ctx, v_body), 0));
-        if (ok && req->req_headers_ptr && req->req_headers_len > 0u && qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF] != JS_ATOM_NULL)
-            ok = def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF], JS_NewArrayBufferCopy(js_ctx, req->req_headers_ptr, (size_t)req->req_headers_len), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
         if (ok) { JS_FreeValue(js_ctx, qctx->active_inbound_ctx); qctx->active_inbound_ctx = JS_DupValue(js_ctx, ctx); JSValue dargs[3] = { r, env, ctx }; res = JS_Call(js_ctx, fetch_fn, entry, 3, dargs); }
         JS_FreeValue(js_ctx, r); JS_FreeValue(js_ctx, env); JS_FreeValue(js_ctx, ctx);
         if (!ok) { JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry); clear_fast_res(qctx); capture_qjs_exception(req, js_ctx); return -4; }
@@ -2600,3 +2593,6 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
     return out;
 }
 void jam_qjs_test_aot_cfg(JamRequestCtx *req, int32_t on, uint64_t *out4) { static const char *const kF[2] = {"a", "b"}; static const JamAotShapeDesc kS = {1, 2, 0, 0, kF, NULL, NULL}; if (!req) return; if (on == 1) { if (req->ic_table) jam_qjs_clear_ic_table(req->qjs_ctx, req->ic_table, req->ic_site_count); free(req->ic_table); req->ic_table = (JamIcSlot *)calloc(2, sizeof(JamIcSlot)); req->ic_site_count = req->ic_table ? 2u : 0u; req->shape_table = &kS; req->shape_count = 1u; } else if (on == 0) { if (req->ic_table) jam_qjs_clear_ic_table(req->qjs_ctx, req->ic_table, req->ic_site_count); free(req->ic_table); req->ic_table = NULL; req->ic_site_count = 0u; req->shape_table = NULL; req->shape_count = 0u; } if (out4 && req->ic_table) { out4[0] = (uint64_t)(uintptr_t)req->ic_table[0].shape; out4[1] = req->ic_table[0].prop_idx; out4[2] = req->ic_table[0].kind; out4[3] = req->ic_table[0].proto_epoch; } }
+int32_t jam_qjs_test_copy_utf8(JamRequestCtx *req, uint64_t val, uint8_t *dst, size_t cap, size_t *out_len) { if (!req || !req->qjs_ctx || !out_len) return -1; size_t n = JS_CopyStringToUtf8Buf(lookup_jsval(req->qjs_ctx, val), dst, cap); if (n == (size_t)-1) return -1; *out_len = n; return 0; }
+uint64_t jam_qjs_test_cached_shape(JamRequestCtx *req, uint32_t shape_id) { return (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) ? 0u : (uint64_t)(uintptr_t)JS_AotGetCachedShape(req->qjs_ctx->ctx, shape_id); }
+uint64_t jam_qjs_test_inbound_req(JamRequestCtx *req, int32_t with_hdr) { if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return (uint64_t)JS_UNDEFINED; JamQjsContext *q = req->qjs_ctx; JSContext *c = q->ctx; init_inbound_atoms(q); JSValue h = with_hdr ? JS_NewArrayBufferCopy(c, (const uint8_t *)"h", 1u) : JS_UNDEFINED; return aot_ret(req, JS_AotNewInboundReq(c, JS_NULL, q->inbound_atoms[QJS_ATOM_URL], JS_NewString(c, "http://x/"), q->inbound_atoms[QJS_ATOM_METHOD], JS_NewString(c, "GET"), q->inbound_atoms[QJS_ATOM_BODY], JS_NewString(c, "ok"), with_hdr ? q->inbound_atoms[QJS_ATOM_CT] : JS_ATOM_NULL, h)); }
