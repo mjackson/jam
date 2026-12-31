@@ -240,6 +240,52 @@ def get_release_by_tag(tag: str) -> dict[str, Any] | None:
     )
 
 
+def get_commit_ci_gate_status(
+    commit_sha: str, *, check_name: str = "CI Gate"
+) -> tuple[bool, str]:
+    """Check whether the latest GitHub Actions `check_name` check run on `commit_sha` succeeded."""
+    owner, repo = _get_owner_repo()
+    runs: list[dict[str, Any]] = []
+    max_pages = 20
+    for page in range(1, max_pages + 1):
+        params = urlencode({"check_name": check_name, "per_page": 100, "page": page})
+        data = _github_request(
+            "GET",
+            f"/repos/{owner}/{repo}/commits/{quote(commit_sha, safe='')}/check-runs?{params}",
+        )
+        page_runs = data.get("check_runs", []) if isinstance(data, dict) else []
+        if not isinstance(page_runs, list):
+            break
+        runs.extend(r for r in page_runs if isinstance(r, dict))
+        total_count = int(data.get("total_count") or 0) if isinstance(data, dict) else 0
+        if len(page_runs) < 100 or (total_count > 0 and len(runs) >= total_count):
+            break
+
+    gh_runs = [
+        r for r in runs if (r.get("app") or {}).get("slug") == "github-actions"
+    ]
+    if not gh_runs:
+        return False, f"no GitHub Actions '{check_name}' check run found for {commit_sha[:12]}"
+
+    latest = max(gh_runs, key=lambda r: int(r.get("id") or 0))
+    status = str(latest.get("status") or "unknown")
+    if status != "completed":
+        return (
+            False,
+            f"latest '{check_name}' for {commit_sha[:12]} has not completed "
+            f"(status={status}, check_run={latest.get('id')})",
+        )
+
+    conclusion = str(latest.get("conclusion") or "")
+    if conclusion == "success":
+        return True, f"'{check_name}' succeeded for {commit_sha[:12]} (check_run={latest.get('id')})"
+    return (
+        False,
+        f"latest '{check_name}' for {commit_sha[:12]} concluded '{conclusion}' "
+        f"(check_run={latest.get('id')})",
+    )
+
+
 def is_npm_version_published(package_name: str, version: str) -> bool:
     url = f"{NPM_REGISTRY_BASE}/{quote(package_name, safe='')}"
     data = _fetch_json(

@@ -39,7 +39,11 @@ from lib.changes import (  # noqa: E402
     get_remote_tag_target,
 )
 from lib.common import parse_toolchain_version  # noqa: E402
-from lib.github import get_release_by_tag, is_npm_version_published  # noqa: E402
+from lib.github import (  # noqa: E402
+    get_commit_ci_gate_status,
+    get_release_by_tag,
+    is_npm_version_published,
+)
 
 RELEASE_TARGETS: tuple[str, ...] = ("darwin-arm64", "linux-x64", "linux-arm64")
 _NPM_SEMVER_RE = re.compile(
@@ -142,11 +146,13 @@ def run_check() -> None:
             f"Could not find commit introducing version {version} in npm/package.json"
         )
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         rel_future = executor.submit(get_release_by_tag, tag)
         npm_future = executor.submit(is_npm_version_published, PACKAGE_NAME, version)
+        ci_future = executor.submit(get_commit_ci_gate_status, target_sha)
         existing_release = rel_future.result()
         npm_published = npm_future.result()
+        ci_ok, ci_detail = ci_future.result()
 
     should_release = existing_release is None
     should_publish_npm = not npm_published
@@ -154,8 +160,14 @@ def run_check() -> None:
     print(
         f"Release readiness for {PACKAGE_NAME}@{version} ({tag} @ {target_sha[:12]}): "
         f"github_release={'exists' if existing_release else 'missing'}, "
-        f"npm={'published' if npm_published else 'unpublished'}"
+        f"npm={'published' if npm_published else 'unpublished'}, "
+        f"ci={ci_detail}"
     )
+
+    if (should_release or should_publish_npm) and not ci_ok:
+        raise RuntimeError(
+            f"Refusing to publish {PACKAGE_NAME}@{version} ({target_sha[:12]}): {ci_detail}"
+        )
 
     _write_outputs(
         {

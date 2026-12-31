@@ -10,7 +10,7 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 
-.PHONY: test test-san test-pkg test-pkg-san verify verify-full test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
+.PHONY: test test-unit test-san test-asan test-ubsan test-pkg test-pkg-san verify verify-full test-apps test-release-e2e bundle-test-build build bench-build bench check check-c check-ratchets check-test262-ratchet check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -30,6 +30,9 @@ wpt-report: wpt-build wpt-fixtures
 
 check-ratchets: wpt-build wpt-fixtures aot-conformance-build
 	python3 scripts/check_ratchets.py
+
+check-test262-ratchet: aot-conformance-build test262-fixtures
+	python3 scripts/check_ratchets.py --test262-only
 
 ts-conformance-build:
 	mkdir -p .cache
@@ -91,9 +94,17 @@ test: check wpt-fixtures
 	$(BLOOD) lint $(PKGS)
 	$(BLOOD) test $(PKGS) --all-reaching
 
-test-san: check wpt-fixtures
+test-unit: check wpt-fixtures
+	$(BLOOD) lint $(PKGS)
+	$(BLOOD) test $(PKGS) --all-reaching --skip-tag wpt-suite
+
+test-asan: wpt-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --asan
+
+test-ubsan: wpt-fixtures
 	BLOOD_TEST_TIMEOUT_MS=180000 $(BLOOD) test $(SAN_PKGS) --all-reaching --ubsan
+
+test-san: check test-asan test-ubsan
 
 test-pkg:
 	@test -n "$(PKG)" || { echo "Usage: make test-pkg PKG='jam_compiler ...' [TEST_ARGS='-k ...']" >&2; exit 1; }
@@ -116,16 +127,21 @@ verify-full:
 	python3 tests/harness/run_tests.py --preflight
 	$(MAKE) verify
 	$(MAKE) test-san
+	$(MAKE) check-test262-ratchet
 	$(MAKE) test-apps
 	$(MAKE) package
 	$(MAKE) check-size
+	$(MAKE) test-release-e2e
 
 bundle-test-build:
 	mkdir -p .cache
 	$(BLOOD) build jam_bundle_test.main -o .cache/jam-bundle-test
 
 test-apps: build bundle-test-build
-	python3 tests/harness/run_tests.py
+	python3 tests/harness/run_tests.py $(TEST_APPS_ARGS)
+
+test-release-e2e:
+	python3 scripts/test_release_e2e.py $(RELEASE_E2E_ARGS)
 
 check-c:
 	python3 scripts/check_c.py

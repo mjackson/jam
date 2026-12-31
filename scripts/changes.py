@@ -20,16 +20,20 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from lib.changes import (  # noqa: E402
+    BASELINE_VERSIONS,
     PACKAGE_BLOOD_PATHS,
     PKG_VERSION_RE,
     SRC_VERSION_RE,
     VERSION_BLOOD_PATH,
+    _DEP_SPLIT_RE,
     delete_change_files,
     format_validation_errors,
     generate_changelog_section,
     generate_commit_message,
+    get_changelog_entry,
     get_current_version,
     parse_change_files,
+    parse_semver,
     update_changelog,
     update_package_blood_versions,
     update_package_json_version,
@@ -148,9 +152,16 @@ def cmd_verify_release_pr(base_sha: str) -> int:
             encoding="utf-8",
         )
 
-    # Verify npm/package.json only changed its version field.
+    # Verify npm/package.json only changed its version field and strictly bumped past base.
     base_pkg = json.loads(show_base("npm/package.json"))
     head_pkg = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))
+    base_version = str(base_pkg["version"])
+    if version in BASELINE_VERSIONS:
+        raise AssertionError(f"Release PR version {version!r} must not be a baseline version")
+    if parse_semver(version) <= parse_semver(base_version):
+        raise AssertionError(
+            f"Release PR version {version} must be strictly greater than base {base_version}"
+        )
     base_pkg["version"] = version
     if head_pkg != base_pkg:
         raise AssertionError("npm/package.json modified fields other than version")
@@ -159,7 +170,12 @@ def cmd_verify_release_pr(base_sha: str) -> int:
     for rel_path in PACKAGE_BLOOD_PATHS:
         base_text = show_base(rel_path)
         head_text = Path(rel_path).read_text(encoding="utf-8")
-        expected = PKG_VERSION_RE.sub(lambda m: f'{m.group(1)}"{version}"', base_text, count=1)
+        split_match = _DEP_SPLIT_RE.search(base_text)
+        if split_match is None:
+            header, rest = base_text, ""
+        else:
+            header, rest = base_text[: split_match.start()], base_text[split_match.start() :]
+        expected = PKG_VERSION_RE.sub(lambda m: f'{m.group(1)}"{version}"', header, count=1) + rest
         if head_text != expected:
             raise AssertionError(f"{rel_path} modified content other than version")
 
@@ -172,7 +188,21 @@ def cmd_verify_release_pr(base_sha: str) -> int:
     if head_ver != expected_ver:
         raise AssertionError(f"{VERSION_BLOOD_PATH} modified content other than version")
 
-    print("Verified release PR version-only diffs and parity:", version)
+    # Verify all pending `.changes/*.md` files were consumed and CHANGELOG.md has an entry.
+    changes_dir = Path(".changes")
+    if changes_dir.is_dir():
+        remaining = sorted(
+            p.name for p in changes_dir.iterdir() if p.name != "README.md" and p.name.endswith(".md")
+        )
+        if remaining:
+            raise AssertionError(
+                f"Release PR left unconsumed change files in .changes/: {', '.join(remaining)}"
+            )
+    changelog_entry = get_changelog_entry(version)
+    if not changelog_entry or not changelog_entry.get("body", "").strip():
+        raise AssertionError(f"CHANGELOG.md is missing a non-empty section for v{version}")
+
+    print("Verified release PR version-only diffs, changelog, and parity:", version)
     return 0
 
 

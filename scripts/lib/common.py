@@ -133,15 +133,17 @@ def http_request(
     *,
     method: str = "GET",
     headers: dict[str, str] | None = None,
+    body: bytes | str | None = None,
     timeout: float = 5.0,
     host: str = "127.0.0.1",
 ) -> tuple[int, dict[str, str], str]:
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        conn.request(method, path, headers=headers or {})
+        payload = body.encode("utf-8") if isinstance(body, str) else body
+        conn.request(method, path, body=payload, headers=headers or {})
         resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+        resp_body = resp.read().decode("utf-8", errors="replace")
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp_body
     finally:
         conn.close()
 

@@ -367,8 +367,63 @@ def _parse_pr_number(subject: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _load_changes_introduction_commits() -> dict[str, dict[str, str] | None]:
+    """Batch-resolve introduction commits for `.changes/*.md` in one `git log` pass.
+
+    Stores a `None` sentinel when the newest history event for a filename is a deletion
+    or rename so older deleted files with the same name never shadow it and the caller
+    falls back to per-file `git log --follow`.
+    """
+    output = _exec_git(
+        [
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--diff-filter=ADR",
+            "--name-status",
+            "--format=COMMIT:%H\t%s",
+            "--",
+            ".changes",
+        ],
+        Path.cwd(),
+    )
+    if not output:
+        return {}
+    by_name: dict[str, dict[str, str] | None] = {}
+    current: dict[str, str] | None = None
+    for line in output.splitlines():
+        if line.startswith("COMMIT:"):
+            payload = line[len("COMMIT:") :]
+            sha, _, subject = payload.partition("\t")
+            current = {"sha": sha, "subject": subject} if sha else None
+            continue
+        if not line or current is None:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0]
+        if status.startswith("R") and len(parts) >= 3:
+            target = parts[2]
+            if target.startswith(".changes/"):
+                name = target[len(".changes/") :]
+                if "/" not in name and name not in by_name:
+                    by_name[name] = None
+        elif status == "A" or status == "D":
+            target = parts[1]
+            if target.startswith(".changes/"):
+                name = target[len(".changes/") :]
+                if "/" not in name and name not in by_name:
+                    by_name[name] = current if status == "A" else None
+    return by_name
+
+
 def _get_attributed_changes(release: dict[str, Any]) -> list[dict[str, Any]]:
     changes_dir = Path(".changes")
+    needs_lookup = any(
+        "gitSha" not in c and "prNumber" not in c for c in release["changes"]
+    )
+    batch_commits = _load_changes_introduction_commits() if needs_lookup else {}
     out: list[dict[str, Any]] = []
     for change in release["changes"]:
         if "gitSha" in change or "prNumber" in change:
@@ -378,7 +433,9 @@ def _get_attributed_changes(release: dict[str, Any]) -> list[dict[str, Any]]:
         if not file_path.exists():
             out.append(change)
             continue
-        commit = _get_file_introduction_commit(file_path)
+        commit = batch_commits.get(change["file"])
+        if commit is None:
+            commit = _get_file_introduction_commit(file_path)
         if not commit:
             out.append(change)
             continue
@@ -454,7 +511,9 @@ def generate_pr_title(release: dict[str, Any]) -> str:
     return f"Release v{release['nextVersion']}"
 
 
-def generate_pr_body(release: dict[str, Any]) -> str:
+def generate_pr_body(
+    release: dict[str, Any], *, changelog_section: str | None = None
+) -> str:
     repo_url = _github_repo_url()
     count_parts = [
         f"{count} {bump}"
@@ -462,7 +521,11 @@ def generate_pr_body(release: dict[str, Any]) -> str:
         if (count := sum(1 for c in release["changes"] if c["bump"] == bump)) > 0
     ]
     counts = ", ".join(count_parts) or "n/a"
-    changelog = generate_changelog_section(release, heading_level=2).rstrip()
+    changelog = (
+        changelog_section
+        if changelog_section is not None
+        else generate_changelog_section(release, heading_level=2)
+    ).rstrip()
     return "\n".join(
         [
             (

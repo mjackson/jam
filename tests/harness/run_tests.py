@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 APPS_DIR = REPO_ROOT / "tests" / "apps"
-JAM_BIN = REPO_ROOT / "jam"
+DEFAULT_JAM_BIN = REPO_ROOT / "jam"
 BUNDLE_TEST_BIN = REPO_ROOT / ".cache" / "jam-bundle-test"
 
 _SCRIPTS_DIR = str(REPO_ROOT / "scripts")
@@ -88,8 +89,8 @@ def _check_response(
         )
 
 
-def _run_jam(jam_args: list[str]) -> str:
-    return run_checked([str(JAM_BIN), *jam_args], cwd=REPO_ROOT, timeout=60).decode(
+def _run_jam(jam_bin: Path, jam_args: list[str]) -> str:
+    return run_checked([str(jam_bin), *jam_args], cwd=REPO_ROOT, timeout=60).decode(
         "utf-8", errors="replace"
     )
 
@@ -256,6 +257,11 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--app", default=None, help="Filter tests to apps matching substring.")
     parser.add_argument(
+        "--jam-bin",
+        default=None,
+        help="Path to the jam binary to test (defaults to JAM_BIN env var or ./jam).",
+    )
+    parser.add_argument(
         "--esm-only", action="store_true", help="Skip Layer 3 Jam HTTP E2E and security tests."
     )
     parser.add_argument(
@@ -266,15 +272,21 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.app is not None and not args.app:
         raise RuntimeError("Missing value for --app")
+    if args.jam_bin is not None and not args.jam_bin:
+        raise RuntimeError("Missing value for --jam-bin")
     app_filter: str | None = args.app
     skip_layer3: bool = args.esm_only
+    raw_jam_bin = args.jam_bin or os.environ.get("JAM_BIN")
+    jam_bin = Path(raw_jam_bin).resolve() if raw_jam_bin else DEFAULT_JAM_BIN
 
     _check_app_deps_preflight(app_filter)
     if args.preflight:
         return 0
 
-    if not JAM_BIN.exists():
-        raise RuntimeError(f"jam binary not found at {JAM_BIN}; run 'make build' first")
+    if not skip_layer3 and not (jam_bin.is_file() and os.access(jam_bin, os.X_OK)):
+        raise RuntimeError(
+            f"jam binary not found or not executable at {jam_bin}; run 'make build' or pass --jam-bin"
+        )
     if not BUNDLE_TEST_BIN.exists():
         raise RuntimeError(
             f"jam-bundle-test binary not found at {BUNDLE_TEST_BIN}; run 'make bundle-test-build' first"
@@ -326,8 +338,8 @@ def main(argv: list[str]) -> int:
                 # Layer 3: Full Jam build -> inspect -> serve HTTP E2E.
                 layer3_label = "Layer2 only"
                 if spec.get("jamE2e") and not skip_layer3:
-                    _run_jam(["build", str(entry_path), "-o", str(out_jam)])
-                    inspect_raw = _run_jam(["inspect", str(out_jam), "--json"])
+                    _run_jam(jam_bin, ["build", str(entry_path), "-o", str(out_jam)])
+                    inspect_raw = _run_jam(jam_bin, ["inspect", str(out_jam), "--json"])
                     info = json.loads(inspect_raw)
                     if info.get("valid") is not True:
                         raise AssertionError(
@@ -342,7 +354,7 @@ def main(argv: list[str]) -> int:
 
                     port = free_port()
                     with ManagedProcess(
-                        [str(JAM_BIN), "serve", str(out_jam), "--port", str(port)],
+                        [str(jam_bin), "serve", str(out_jam), "--port", str(port)],
                         cwd=REPO_ROOT,
                     ) as srv:
                         try:
