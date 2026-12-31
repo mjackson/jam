@@ -3413,6 +3413,33 @@ int lre_exec(uint8_t **capture,
         }
     }
 
+    if (s->cbuf_type == 0 &&
+        !(re_flags & (LRE_FLAG_STICKY | LRE_FLAG_IGNORECASE))) {
+        const uint8_t *bc = bc_buf + RE_HEADER_LEN;
+        uint32_t bc_len = get_u32(bc_buf + RE_HEADER_BYTECODE_LEN);
+        /* Match the standard unanchored preamble emitted by lre_compile():
+           split_goto_first +6; any; goto -11; save_start 0 */
+        if (bc_len >= 16 &&
+            bc[0] == REOP_split_goto_first && get_u32(bc + 1) == 6 &&
+            bc[5] == REOP_any &&
+            bc[6] == REOP_goto && (int32_t)get_u32(bc + 7) == -11 &&
+            bc[11] == REOP_save_start && bc[12] == 0) {
+            uint32_t off = 13;
+            while (off + 2 <= bc_len && bc[off] == REOP_save_start)
+                off += 2;
+            if (off + 3 <= bc_len && bc[off] == REOP_char) {
+                uint16_t ch = get_u16(bc + off + 1);
+                if (ch <= 0xff) {
+                    if (cptr >= s->cbuf_end)
+                        return 0;
+                    cptr = memchr(cptr, (int)ch, (size_t)(s->cbuf_end - cptr));
+                    if (!cptr)
+                        return 0;
+                }
+            }
+        }
+    }
+
     ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
 
     if (s->stack_buf != s->static_stack_buf)

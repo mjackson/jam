@@ -312,11 +312,34 @@ typedef struct JSArena {
     _Alignas(JS_ARENA_ALIGN) uint8_t blocks[];
 } JSArena;
 
+#define JS_ARENA_MAX_WARM_PER_CLASS 2
+#define JS_ARENA_MAX_WARM_BYTES     (128u * 1024u)
+
 typedef struct JSArenaState {
     struct list_head arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
     struct list_head free_arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+    uint8_t warm_count[JS_ARENA_BLOCK_SIZE_COUNT];
+    uint32_t warm_bytes;
     _Alignas(JS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(JSMallocBlockHeader)];
 } JSArenaState;
+
+#define JS_REGEXP_CACHE_SETS 16
+#define JS_REGEXP_CACHE_WAYS 4
+#define JS_REGEXP_CACHE_SIZE (JS_REGEXP_CACHE_SETS * JS_REGEXP_CACHE_WAYS)
+#define JS_REGEXP_CACHE_MAX_PAT_LEN 256
+
+typedef struct JSRegExpCacheEntry {
+    uint32_t hash;
+    int re_flags;
+    JSString *pattern;
+    JSString *bc;
+    uint64_t lru;
+} JSRegExpCacheEntry;
+
+typedef struct JSRegExpCache {
+    uint64_t lru_clock;
+    JSRegExpCacheEntry entries[JS_REGEXP_CACHE_SIZE];
+} JSRegExpCache;
 
 typedef struct JSRuntimeFinalizerState {
     struct JSRuntimeFinalizerState *next;
@@ -455,6 +478,7 @@ struct JSRuntime {
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
+    JSRegExpCache *regexp_cache;
     uint16_t aot_proto_epoch;
 };
 
@@ -1784,10 +1808,20 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
             size_t live_mortal = (rt->malloc_state.malloc_size > rt->immortal_malloc_size)
                 ? (rt->malloc_state.malloc_size - rt->immortal_malloc_size) : 0;
             size_t pad = live_mortal >> 1;
-            if (pad < 256u * 1024u)
-                pad = 256u * 1024u;
-            rt->malloc_gc_threshold = (rt->malloc_state.malloc_size <= SIZE_MAX - pad)
+            size_t next_threshold;
+            if (pad < 2u * 1024u * 1024u)
+                pad = 2u * 1024u * 1024u;
+            next_threshold = (rt->malloc_state.malloc_size <= SIZE_MAX - pad)
                 ? (rt->malloc_state.malloc_size + pad) : SIZE_MAX;
+            if (rt->malloc_state.malloc_limit != 0 &&
+                next_threshold > rt->malloc_state.malloc_limit) {
+                size_t limit = rt->malloc_state.malloc_limit;
+                size_t head = limit >> 3;
+                next_threshold = (limit > head) ? (limit - head) : (limit >> 1);
+                if (next_threshold < rt->malloc_state.malloc_size)
+                    next_threshold = rt->malloc_state.malloc_size;
+            }
+            rt->malloc_gc_threshold = next_threshold;
         }
     }
 }
@@ -1828,9 +1862,11 @@ static void js_arena_init(JSRuntime *rt)
     JSArenaState *s = &rt->arena_state;
     int i;
     arena_zero_block(rt)->u.block_idx = JS_ARENA_FREE_NIL;
+    s->warm_bytes = 0;
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
         init_list_head(&s->arena_list[i]);
         init_list_head(&s->free_arena_list[i]);
+        s->warm_count[i] = 0;
     }
 }
 
@@ -1923,6 +1959,11 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
         b = arena_get_block(ar, block_idx, block_size);
         ar->first_free_block = b->u.free_next;
         b->u.block_idx = block_idx;
+        if (unlikely(ar->n_used_blocks == 0 && el != head)) {
+            size_t slab_bytes = sizeof(JSArena) + (size_t)ar->n_blocks * block_size;
+            rt->arena_state.warm_count[block_size_idx]--;
+            rt->arena_state.warm_bytes -= (uint32_t)slab_bytes;
+        }
         ar->n_used_blocks++;
         if (unlikely(ar->n_used_blocks == ar->n_blocks))
             list_del(&ar->free_link);
@@ -1960,6 +2001,19 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
                      &rt->arena_state.free_arena_list[block_size_idx]);
         ar->n_used_blocks--;
         if (unlikely(ar->n_used_blocks == 0)) {
+#if !JS_ARENA_LARGE_BLOCKS_ONLY
+            size_t slab_bytes = sizeof(JSArena) + (size_t)ar->n_blocks * block_size;
+            if (rt->arena_state.warm_count[block_size_idx] < JS_ARENA_MAX_WARM_PER_CLASS &&
+                rt->arena_state.warm_bytes + slab_bytes <= JS_ARENA_MAX_WARM_BYTES) {
+                rt->arena_state.warm_count[block_size_idx]++;
+                rt->arena_state.warm_bytes += (uint32_t)slab_bytes;
+                /* keep warm empty slabs at the tail so partially-used slabs pack first */
+                list_del(&ar->free_link);
+                list_add_tail(&ar->free_link,
+                              &rt->arena_state.free_arena_list[block_size_idx]);
+                return;
+            }
+#endif
             list_del(&ar->link);
             list_del(&ar->free_link);
             rt->mf.js_free(rt->malloc_state.opaque, ar);
@@ -2063,7 +2117,9 @@ static void js_arena_free_all(JSRuntime *rt)
         }
         init_list_head(&s->arena_list[i]);
         init_list_head(&s->free_arena_list[i]);
+        s->warm_count[i] = 0;
     }
+    s->warm_bytes = 0;
 }
 
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
@@ -2450,7 +2506,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
     js_arena_init(rt);
-    rt->malloc_gc_threshold = 256 * 1024;
+    rt->malloc_gc_threshold = 2u * 1024u * 1024u;
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
@@ -2668,6 +2724,12 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
 {
     rt->malloc_state.malloc_limit = limit;
+    if (limit != 0 && rt->malloc_gc_threshold > limit) {
+        size_t head = limit >> 3;
+        size_t capped = (limit > head) ? (limit - head) : (limit >> 1);
+        rt->malloc_gc_threshold = (capped > rt->malloc_state.malloc_size)
+            ? capped : rt->malloc_state.malloc_size;
+    }
 }
 
 void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags)
@@ -2880,6 +2942,17 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
+
+    if (rt->regexp_cache) {
+        for (i = 0; i < JS_REGEXP_CACHE_SIZE; i++) {
+            if (rt->regexp_cache->entries[i].bc) {
+                js_free_string(rt, rt->regexp_cache->entries[i].bc);
+                js_free_string(rt, rt->regexp_cache->entries[i].pattern);
+            }
+        }
+        js_free_rt(rt, rt->regexp_cache);
+        rt->regexp_cache = NULL;
+    }
 
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
@@ -3522,8 +3595,9 @@ static no_inline uint32_t js_string_hash_slow(JSRuntime *rt, JSString *p)
     if (p->atom_type == JS_ATOM_TYPE_STRING)
         return p->hash; // an atom whose hash is zero
     h = hash_string(rt, p, JS_ATOM_TYPE_STRING) & JS_ATOM_HASH_MASK;
-    // the string of a symbol has no room for the hash in its header
-    if (p->atom_type == 0)
+    // the string of a symbol has no room for the hash in its header;
+    // immortal (INT_MAX) strings must remain read-only (no SIGSEGV / CoW faults)
+    if (p->atom_type == 0 && JS_REF_COUNT(p) != INT_MAX)
         p->hash = h;
     return h;
 }
@@ -4632,6 +4706,55 @@ int JS_NewClass(JSRuntime *rt, JSClassID class_id, const JSClassDef *class_def)
     return ret;
 }
 
+typedef struct JSStaticAsciiString {
+    _Alignas(JS_ARENA_ALIGN) uint16_t block_idx;
+    uint8_t block_size_idx;
+    uint8_t gc_obj_type : 7;
+    uint8_t mark : 1;
+    int ref_count;
+    JSString str;
+    uint8_t buf[2];
+} JSStaticAsciiString;
+
+_Static_assert(offsetof(JSStaticAsciiString, str) ==
+               offsetof(JSMallocBlockHeader, user_data),
+               "JSStaticAsciiString header layout must match JSMallocBlockHeader");
+_Static_assert(offsetof(JSStaticAsciiString, ref_count) ==
+               offsetof(JSMallocBlockHeader, ref_count),
+               "JSStaticAsciiString ref_count offset must match JSMallocBlockHeader");
+_Static_assert(offsetof(JSStaticAsciiString, buf) ==
+               offsetof(JSStaticAsciiString, str) + sizeof(JSString),
+               "JSStaticAsciiString buf must immediately follow JSString");
+
+#define JS_ASCII_STR_ENTRY(c) { \
+    .block_idx = JS_ARENA_FREE_NIL, \
+    .block_size_idx = 0xff, \
+    .gc_obj_type = 0, \
+    .mark = 0, \
+    .ref_count = INT_MAX, \
+    .str = { .len = 1, .is_wide_char = 0, .hash = 0, .kind = JS_STRING_KIND_NORMAL, .atom_type = 0, .hash_next = 0, .first_weak_ref = NULL }, \
+    .buf = { (uint8_t)(c), 0 }, \
+}
+#define JS_ASCII_STR_8(b) \
+    JS_ASCII_STR_ENTRY((b) + 0), JS_ASCII_STR_ENTRY((b) + 1), \
+    JS_ASCII_STR_ENTRY((b) + 2), JS_ASCII_STR_ENTRY((b) + 3), \
+    JS_ASCII_STR_ENTRY((b) + 4), JS_ASCII_STR_ENTRY((b) + 5), \
+    JS_ASCII_STR_ENTRY((b) + 6), JS_ASCII_STR_ENTRY((b) + 7)
+#define JS_ASCII_STR_32(b) \
+    JS_ASCII_STR_8((b) + 0), JS_ASCII_STR_8((b) + 8), \
+    JS_ASCII_STR_8((b) + 16), JS_ASCII_STR_8((b) + 24)
+
+static const JSStaticAsciiString js_ascii_char_strings[128] = {
+    JS_ASCII_STR_32(0),
+    JS_ASCII_STR_32(32),
+    JS_ASCII_STR_32(64),
+    JS_ASCII_STR_32(96),
+};
+
+#undef JS_ASCII_STR_32
+#undef JS_ASCII_STR_8
+#undef JS_ASCII_STR_ENTRY
+
 static inline JSValue js_empty_string(JSRuntime *rt)
 {
     JSAtomStruct *p = rt->atom_array[JS_ATOM_empty_string];
@@ -4643,6 +4766,10 @@ static inline JSValue js_empty_string(JSRuntime *rt)
 static JSValue js_new_string8_len(JSContext *ctx, const char *buf, int len)
 {
     JSString *str;
+    if (len == 1 && (uint8_t)buf[0] < 128) {
+        return JS_MKPTR(JS_TAG_STRING,
+                        (JSString *)(uintptr_t)&js_ascii_char_strings[(uint8_t)buf[0]].str);
+    }
     str = js_alloc_string(ctx, len, 0);
     if (!str)
         return JS_EXCEPTION;
@@ -4670,6 +4797,10 @@ static JSValue js_new_string16_len(JSContext *ctx, const uint16_t *buf, int len)
 
 static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
 {
+    if (c < 128) {
+        return JS_MKPTR(JS_TAG_STRING,
+                        (JSString *)(uintptr_t)&js_ascii_char_strings[c].str);
+    }
     if (c < 0x100) {
         char ch8 = c;
         return js_new_string8_len(ctx, &ch8, 1);
@@ -4721,6 +4852,8 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
         }
         if (c > 0xFF)
             return js_new_string16_len(ctx, str16(p) + start, len);
+        if (len == 1 && c < 128)
+            return js_new_string_char(ctx, c);
 
         str = js_alloc_string(ctx, len, 0);
         if (!str)
@@ -50483,26 +50616,102 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
             return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
 
     // the v flag implies u; the pattern must be UTF-8, not CESU-8
-    str = JS_ToCStringLen2(ctx, &len, pattern,
-                           !(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)));
-    if (!str)
-        return JS_EXCEPTION;
-    re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
-                                  sizeof(error_msg), str, len, re_flags, ctx);
-    JS_FreeCString(ctx, str);
-    if (!re_bytecode_buf) {
-        JS_ThrowSyntaxError(ctx, "%s", error_msg);
-        return JS_EXCEPTION;
-    }
+    {
+        JSString *pat_str = NULL;
+        uint32_t pat_hash = 0;
+        size_t pat_bytes = 0;
+        bool cacheable = false;
 
-    ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
-                             sizeof(re_bytecode_buf));
-    if (JS_IsException(ret)) {
-        js_free(ctx, re_bytecode_buf);
-    } else {
-        JSString *p = JS_VALUE_GET_STRING(ret);
-        p->kind = JS_STRING_KIND_INDIRECT;
-        p->len = re_bytecode_len;
+        if (JS_VALUE_GET_TAG(pattern) == JS_TAG_STRING) {
+            JSString *ps = JS_VALUE_GET_STRING(pattern);
+            if (ps->kind == JS_STRING_KIND_NORMAL &&
+                ps->len <= JS_REGEXP_CACHE_MAX_PAT_LEN) {
+                const uint8_t *pb = str8(ps);
+                size_t nb = (size_t)ps->len << ps->is_wide_char;
+                uint32_t h = (uint32_t)re_flags ^
+                             ((uint32_t)ps->is_wide_char << 16) ^
+                             ((uint32_t)nb << 1) ^ ctx->rt->prop_hash_seed;
+                size_t k;
+                for (k = 0; k < nb; k++) {
+                    h ^= pb[k];
+                    h *= 16777619u;
+                }
+                pat_str = ps;
+                pat_hash = h;
+                pat_bytes = nb;
+                cacheable = true;
+
+                if (ctx->rt->regexp_cache) {
+                    size_t base = (size_t)(h & (JS_REGEXP_CACHE_SETS - 1)) * JS_REGEXP_CACHE_WAYS;
+                    size_t w;
+                    for (w = 0; w < JS_REGEXP_CACHE_WAYS; w++) {
+                        JSRegExpCacheEntry *e = &ctx->rt->regexp_cache->entries[base + w];
+                        if (e->bc && e->hash == h && e->re_flags == re_flags &&
+                            e->pattern->is_wide_char == ps->is_wide_char &&
+                            e->pattern->len == ps->len &&
+                            (nb == 0 || memcmp(str8(e->pattern), pb, nb) == 0)) {
+                            e->lru = ++ctx->rt->regexp_cache->lru_clock;
+                            return js_dup(JS_MKPTR(JS_TAG_STRING, e->bc));
+                        }
+                    }
+                }
+            }
+        }
+
+        str = JS_ToCStringLen2(ctx, &len, pattern,
+                               !(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)));
+        if (!str)
+            return JS_EXCEPTION;
+        re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
+                                      sizeof(error_msg), str, len, re_flags, ctx);
+        JS_FreeCString(ctx, str);
+        if (!re_bytecode_buf) {
+            JS_ThrowSyntaxError(ctx, "%s", error_msg);
+            return JS_EXCEPTION;
+        }
+
+        ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
+                                 sizeof(re_bytecode_buf));
+        if (JS_IsException(ret)) {
+            js_free(ctx, re_bytecode_buf);
+        } else {
+            JSString *p = JS_VALUE_GET_STRING(ret);
+            p->kind = JS_STRING_KIND_INDIRECT;
+            p->len = re_bytecode_len;
+            if (cacheable && !ctx->rt->in_free) {
+                JSRegExpCache *cache = ctx->rt->regexp_cache;
+                if (!cache) {
+                    cache = js_mallocz_rt(ctx->rt, sizeof(*cache));
+                    ctx->rt->regexp_cache = cache;
+                }
+                if (cache) {
+                    size_t base = (size_t)(pat_hash & (JS_REGEXP_CACHE_SETS - 1)) * JS_REGEXP_CACHE_WAYS;
+                    size_t w, victim = base;
+                    for (w = 0; w < JS_REGEXP_CACHE_WAYS; w++) {
+                        JSRegExpCacheEntry *e = &cache->entries[base + w];
+                        if (!e->bc) {
+                            victim = base + w;
+                            break;
+                        }
+                        if (e->lru < cache->entries[victim].lru)
+                            victim = base + w;
+                    }
+                    {
+                        JSRegExpCacheEntry *e = &cache->entries[victim];
+                        if (e->bc) {
+                            js_free_string(ctx->rt, e->bc);
+                            js_free_string(ctx->rt, e->pattern);
+                        }
+                        e->hash = pat_hash;
+                        e->re_flags = re_flags;
+                        e->pattern = JS_VALUE_GET_STRING(js_dup(JS_MKPTR(JS_TAG_STRING, pat_str)));
+                        e->bc = JS_VALUE_GET_STRING(js_dup(ret));
+                        e->lru = ++cache->lru_clock;
+                    }
+                }
+            }
+        }
+        (void)pat_bytes;
     }
     return ret;
 }
@@ -50958,6 +51167,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     JSValue t, ret, str_val, obj, val, groups;
     JSValue indices, indices_groups;
     uint8_t *re_bytecode;
+    uint8_t *capture_buf[32];
     uint8_t **capture, *str_buf;
     int64_t last_index;
     const char *group_name_ptr;
@@ -50993,9 +51203,13 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     // capture[] also holds the registers
     alloc_count = lre_get_alloc_count(re_bytecode);
     if (alloc_count > 0) {
-        capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
-        if (!capture)
-            goto fail;
+        if (alloc_count <= (int)countof(capture_buf)) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (!capture)
+                goto fail;
+        }
     }
     shift = str->is_wide_char;
     str_buf = str8(str);
@@ -51168,7 +51382,8 @@ fail:
     JS_FreeValue(ctx, str_val);
     JS_FreeValue(ctx, groups);
     JS_FreeValue(ctx, obj);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     return ret;
 }
 
@@ -51180,6 +51395,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     JSValue str_val, val;
     uint8_t *re_bytecode;
     int ret;
+    uint8_t *capture_buf[32];
     uint8_t **capture, *str_buf;
     int alloc_count, shift, re_flags;
     int next_src_pos, start, end;
@@ -51207,9 +51423,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     // capture[] also holds the registers
     alloc_count = lre_get_alloc_count(re_bytecode);
     if (alloc_count > 0) {
-        capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
-        if (!capture)
-            goto fail;
+        if (alloc_count <= (int)countof(capture_buf)) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (!capture)
+                goto fail;
+        }
     }
     shift = str->is_wide_char;
     str_buf = str8(str);
@@ -51271,11 +51491,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     if (string_buffer_concat(b, str, next_src_pos, str->len))
         goto fail;
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     return string_buffer_end(b);
 fail:
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     string_buffer_free(b);
     return JS_EXCEPTION;
 }
@@ -51301,15 +51523,119 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
     return js_regexp_exec(ctx, r, 1, &s);
 }
 
+static JSValue js_regexp_exec_bool(JSContext *ctx, JSValueConst this_val,
+                                   JSRegExp *re, JSValueConst arg)
+{
+    int rc, alloc_count, shift, re_flags;
+    JSString *str;
+    JSValue str_val, val, ret;
+    uint8_t *re_bytecode;
+    uint8_t *capture_buf[32];
+    uint8_t **capture, *str_buf;
+    int64_t last_index;
+
+    str_val = JS_ToString(ctx, arg);
+    if (JS_IsException(str_val))
+        return JS_EXCEPTION;
+
+    ret = JS_EXCEPTION;
+    capture = NULL;
+
+    val = JS_GetProperty(ctx, this_val, JS_ATOM_lastIndex);
+    if (JS_IsException(val) || JS_ToLengthFree(ctx, &last_index, val))
+        goto fail;
+
+    re_bytecode = str8(re->bytecode);
+    re_flags = lre_get_flags(re_bytecode);
+    if ((re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) == 0)
+        last_index = 0;
+
+    str = JS_VALUE_GET_STRING(str_val);
+    alloc_count = lre_get_alloc_count(re_bytecode);
+    if (alloc_count > 0) {
+        if (alloc_count <= (int)countof(capture_buf)) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (!capture)
+                goto fail;
+        }
+    }
+    shift = str->is_wide_char;
+    str_buf = str8(str);
+    if (last_index > str->len) {
+        rc = 2;
+    } else {
+        rc = lre_exec(capture, re_bytecode,
+                      str_buf, last_index, str->len,
+                      shift, ctx);
+    }
+    if (rc != 1) {
+        if (rc >= 0) {
+            if (rc == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
+                if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
+                                   js_int32(0)) < 0)
+                    goto fail;
+            }
+            ret = js_bool(false);
+        } else {
+            switch(rc) {
+            case LRE_RET_TIMEOUT:
+                JS_ThrowInterrupted(ctx);
+                break;
+            case LRE_RET_MEMORY_ERROR:
+                JS_ThrowOutOfMemory(ctx);
+                break;
+            case LRE_RET_BYTECODE_ERROR:
+                JS_ThrowInternalError(ctx, "corrupted bytecode in regexp execution");
+                break;
+            default:
+                abort();
+            }
+        }
+    } else {
+        if (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) {
+            if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
+                               js_int32((capture[1] - str_buf) >> shift)) < 0)
+                goto fail;
+        }
+        ret = js_bool(true);
+    }
+fail:
+    JS_FreeValue(ctx, str_val);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return ret;
+}
+
 static JSValue js_regexp_test(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
+    JSRegExp *re = js_get_regexp(ctx, this_val, false);
     JSValue val;
     bool ret;
 
-    val = JS_RegExpExec(ctx, this_val, argv[0]);
-    if (JS_IsException(val))
-        return JS_EXCEPTION;
+    if (re) {
+        JSValue method = JS_GetProperty(ctx, this_val, JS_ATOM_exec);
+        if (JS_IsException(method))
+            return method;
+        if (JS_IsCFunction(ctx, method, js_regexp_exec, 0) ||
+            !JS_IsFunction(ctx, method)) {
+            JS_FreeValue(ctx, method);
+            return js_regexp_exec_bool(ctx, this_val, re, argv[0]);
+        }
+        val = JS_CallFree(ctx, method, this_val, 1, &argv[0]);
+        if (JS_IsException(val))
+            return JS_EXCEPTION;
+        if (!JS_IsObject(val) && !JS_IsNull(val)) {
+            JS_FreeValue(ctx, val);
+            return JS_ThrowTypeError(ctx, "RegExp exec method must return an object or null");
+        }
+    } else {
+        val = JS_RegExpExec(ctx, this_val, argv[0]);
+        if (JS_IsException(val))
+            return JS_EXCEPTION;
+    }
     ret = !JS_IsNull(val);
     JS_FreeValue(ctx, val);
     return js_bool(ret);
