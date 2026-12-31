@@ -79,7 +79,7 @@ Individual gates:
 
 ## 4. Roadmap & Feature Workflow
 
-- For multi-step or multi-agent efforts, generate an ephemeral, untracked `<TOPIC>_ROADMAP.md` at the repository root via [`.agents/skills/make-roadmap/SKILL.md`](.agents/skills/make-roadmap/SKILL.md) and delete it once every item lands on `origin/main` (never commit roadmap files).
+- For multi-step or multi-agent efforts, generate a uniquely named, 3-digit sequentially numbered roadmap under `plans/` (`plans/NNN-<topic-slug>.md`) via [`.agents/skills/make-plans/SKILL.md`](.agents/skills/make-plans/SKILL.md). Keep it untracked while active, then finalize and commit it to `plans/` on `main` upon completion as a permanent historical log for future agents.
 - **When writing code touching `packages/runtime/c/`:** There is no hard C line-count limit — feel free to write C when genuinely necessary — but exercise caution so C does not balloon: pause to check whether the logic (or part of it) belongs in Blood (`packages/web/` or `packages/runtime/`) or precompiled TypeScript (`packages/web/builtins/web/`), and keep C additions as small and focused as practical.
 
 ## 5. Git & Push-to-main Workflow

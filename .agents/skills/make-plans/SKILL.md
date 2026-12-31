@@ -1,5 +1,5 @@
 ---
-name: make-roadmap
+name: make-plans
 description: >-
   Generate a uniquely named, 3-digit sequentially numbered living multi-agent
   roadmap document under `plans/` (`plans/NNN-<topic-slug>.md`) from a prompt
@@ -9,7 +9,7 @@ description: >-
   `plans/` on completion as a permanent historical log for future agents.
 ---
 
-# Make Roadmap
+# Make Plans
 
 Turn a prompt or engineering idea into a uniquely named, sequentially numbered **working** Markdown roadmap under `plans/` (`plans/NNN-<topic-slug>.md`) that proposes initial task ordering and hotspot ownership for parallel sibling `git worktree`s, serves as a writable shared notebook where agents post notes, feedback, and plan adjustments as work progresses, and is **committed into `plans/` upon completion** as a permanent historical log of what was built and learned.
 
