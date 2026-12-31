@@ -38,6 +38,12 @@ SENTINEL_FILES: tuple[str, ...] = (
     "hr-time/monotonic-clock.any.js",
     "urlpattern/urlpattern.any.js",
     "compression/compression-stream.any.js",
+    "webmessaging/MessageEvent.any.js",
+    "user-timing/mark.any.js",
+    "performance-timeline/po-observe.any.js",
+    "html/webappapis/scripting/reporterror.any.js",
+    "html/webappapis/scripting/events/event-handler-processing-algorithm-error/workerglobalscope-runtime-error.worker.js",
+    "html/webappapis/scripting/processing-model-2/unhandled-promise-rejections/support/promise-rejection-events.js",
 )
 
 SPARSE_PATHS: tuple[str, ...] = (
@@ -60,20 +66,24 @@ SPARSE_PATHS: tuple[str, ...] = (
     "hr-time",
     "html/webappapis/atob",
     "html/webappapis/microtask-queuing",
+    "html/webappapis/scripting",
     "html/webappapis/structured-clone",
     "html/webappapis/timers",
     "interfaces",
+    "performance-timeline",
     "streams",
     "url",
     "urlpattern",
+    "user-timing",
     "WebCryptoAPI",
     "webidl",
+    "webmessaging",
     "xhr",
 )
 
 
-def _is_at_pinned_rev(wpt_dir: Path, rev: str) -> bool:
-    if not all((wpt_dir / rel).is_file() for rel in SENTINEL_FILES):
+def _git_head_matches(wpt_dir: Path, rev: str) -> bool:
+    if not (wpt_dir / ".git").exists():
         return False
     proc = subprocess.run(
         ["git", "-C", str(wpt_dir), "rev-parse", "HEAD"],
@@ -82,6 +92,12 @@ def _is_at_pinned_rev(wpt_dir: Path, rev: str) -> bool:
         check=False,
     )
     return proc.returncode == 0 and proc.stdout.strip() == rev
+
+
+def _is_at_pinned_rev(wpt_dir: Path, rev: str) -> bool:
+    if not all((wpt_dir / rel).is_file() for rel in SENTINEL_FILES):
+        return False
+    return _git_head_matches(wpt_dir, rev)
 
 
 def _remove_path(path: Path) -> None:
@@ -116,6 +132,15 @@ def main() -> int:
     if _is_at_pinned_rev(WPT_DIR, WPT_REV):
         print(f"setup-wpt: already at pinned revision {WPT_REV}")
         return 0
+
+    if not WPT_DIR.is_symlink() and _git_head_matches(WPT_DIR, WPT_REV):
+        proc = subprocess.run(
+            ["git", "-C", str(WPT_DIR), "sparse-checkout", "set", "--cone", *SPARSE_PATHS],
+            check=False,
+        )
+        if proc.returncode == 0 and _is_at_pinned_rev(WPT_DIR, WPT_REV):
+            print(f"setup-wpt: updated sparse checkout at pinned revision {WPT_REV}")
+            return 0
 
     _remove_path(WPT_DIR)
     WPT_DIR.parent.mkdir(parents=True, exist_ok=True)

@@ -491,7 +491,7 @@
   _portTransferHandler.test = isMessagePort;
   _portTransferHandler.isDetached = function (port: any): boolean {
     const st = _wmGet(_portState, port);
-    return st === undefined || st.neutered;
+    return st === undefined || st.neutered || st.closed;
   };
   _portTransferHandler.transfer = function (port: any): any {
     const st = _wmGet(_portState, port);

@@ -243,6 +243,11 @@
     if (st === undefined) throw new _TypeError("Illegal invocation");
     return st.duration;
   });
+  _defineWebGetter(PerformanceEntry.prototype, "navigationId", function (this: any): number {
+    const st = _wmGet(_entryState, this);
+    if (st === undefined) throw new _TypeError("Illegal invocation");
+    return 0;
+  });
   _defineWebMethod(
     PerformanceEntry.prototype,
     "toJSON",
@@ -255,6 +260,7 @@
           entryType: st.entryType,
           startTime: st.startTime,
           duration: st.duration,
+          navigationId: 0,
           detail: st.detail,
         };
       }
@@ -263,6 +269,7 @@
         entryType: st.entryType,
         startTime: st.startTime,
         duration: st.duration,
+        navigationId: 0,
       };
     },
     0
@@ -752,6 +759,29 @@
   );
 
   // ---- Performance.prototype Extensions (Timeline L2 + User Timing L3) ----
+  const _windowOnlyTimingAttrs: any = _objectCreate(null);
+  _windowOnlyTimingAttrs.navigationStart = true;
+  _windowOnlyTimingAttrs.unloadEventStart = true;
+  _windowOnlyTimingAttrs.unloadEventEnd = true;
+  _windowOnlyTimingAttrs.redirectStart = true;
+  _windowOnlyTimingAttrs.redirectEnd = true;
+  _windowOnlyTimingAttrs.fetchStart = true;
+  _windowOnlyTimingAttrs.domainLookupStart = true;
+  _windowOnlyTimingAttrs.domainLookupEnd = true;
+  _windowOnlyTimingAttrs.connectStart = true;
+  _windowOnlyTimingAttrs.connectEnd = true;
+  _windowOnlyTimingAttrs.secureConnectionStart = true;
+  _windowOnlyTimingAttrs.requestStart = true;
+  _windowOnlyTimingAttrs.responseStart = true;
+  _windowOnlyTimingAttrs.responseEnd = true;
+  _windowOnlyTimingAttrs.domLoading = true;
+  _windowOnlyTimingAttrs.domInteractive = true;
+  _windowOnlyTimingAttrs.domContentLoadedEventStart = true;
+  _windowOnlyTimingAttrs.domContentLoadedEventEnd = true;
+  _windowOnlyTimingAttrs.domComplete = true;
+  _windowOnlyTimingAttrs.loadEventStart = true;
+  _windowOnlyTimingAttrs.loadEventEnd = true;
+
   function convertMarkToTimestamp(val: any): number {
     if (typeof val === "number") {
       const ts = toDOMHighResTimeStamp(val);
@@ -762,7 +792,15 @@
       }
       return ts;
     }
-    return ringFindLastMarkStartTime(_toWebIDLString(val));
+    const nameStr = _toWebIDLString(val);
+    if (_windowOnlyTimingAttrs[nameStr] === true) {
+      throw new _TypeError(
+        "Failed to execute 'measure' on 'Performance': Cannot convert PerformanceTiming attribute '" +
+          nameStr +
+          "' to a timestamp outside a Window global."
+      );
+    }
+    return ringFindLastMarkStartTime(nameStr);
   }
 
   _defineWebMethod(
