@@ -1,0 +1,623 @@
+namespace jam_compiler
+
+// Single declarative catalog mapping WinterCG Web APIs and JS built-ins to:
+// - receiver/method and qualified-name lookup keys
+// - argument arity and expected parameter kinds
+// - return SsaType + TypeProvenance (Proven only when exact spec guarantee holds)
+// - purity, side-effect flags, and allocation tier (for Stage 2 IPA and Stage 3 opt)
+// - target JamHostApi slot constant (from abi_schema.blood) or None if LLVM-inlineable
+//
+// Purity, may-throw, and side-effect metadata describe execution once arguments
+// already satisfy `param_kinds` (i.e. dynamic ToNumber/ToString coercion guards are
+// modeled by the caller/lowerer when argument provenance is not Proven).
+
+@derive(Copy, Eq)
+pub enum IntrinsicParamKind {
+    Bool,
+    I32,
+    F64,
+    Str,
+    Bytes,
+    Fn,
+    Obj,
+    Array,
+    Url,
+    Headers,
+    Response,
+    Request,
+    Promise,
+    Any,
+}
+
+@derive(Copy, Eq)
+pub enum IntrinsicPurity {
+    Pure,
+    ReadOnly,
+    MutatesArgs,
+    ReadsHost,
+    WritesHost,
+}
+
+pub const EFFECT_NONE: u32 = 0u32
+pub const EFFECT_MAY_THROW: u32 = 1u32
+pub const EFFECT_READS_HEAP: u32 = 2u32
+pub const EFFECT_WRITES_HEAP: u32 = 4u32
+pub const EFFECT_ALLOCATES: u32 = 8u32
+pub const EFFECT_NON_DET: u32 = 16u32
+pub const EFFECT_IO: u32 = 32u32
+pub const EFFECT_MAY_SUSPEND: u32 = 64u32
+
+pub struct IntrinsicDesc {
+    pub id: IntrinsicId
+    pub qualified_name: str
+    pub receiver: str
+    pub method: str
+    pub is_static: bool
+    pub is_getter: bool
+    pub min_args: u8
+    pub max_args: u8 // 255 = variadic
+    pub param_kinds: Vec<IntrinsicParamKind>
+    pub ret_ty: SsaType
+    pub ret_prov: TypeProvenance
+    pub purity: IntrinsicPurity
+    pub effects: u32
+    pub alloc_tier: SsaAllocTier
+    pub host_slot: Option<u32>
+    pub web_aot_op: Option<u32>
+    pub inlineable: bool
+}
+
+pub struct IntrinsicCatalog {
+    pub entries: Vec<IntrinsicDesc> = []
+    pub by_qualified: Map<str, u32> = Map.new()
+    pub by_recv_method: Map<str, u32> = Map.new()
+}
+
+pub fn intrinsic_receiver_key(receiver: str, method: str) -> str {
+    let key = receiver.clone()
+    key.push("::")
+    key.push(method)
+    key
+}
+
+priv fn intrinsic_qualified(receiver: str, method: str) -> str {
+    if receiver == "" {
+        return method.clone()
+    }
+    let q = receiver.clone()
+    q.push(".")
+    q.push(method)
+    q
+}
+
+priv fn push_intrinsic(
+    mut cat: IntrinsicCatalog,
+    receiver: str,
+    method: str,
+    is_static: bool,
+    is_getter: bool,
+    min_args: u8,
+    max_args: u8,
+    param_kinds: Vec<IntrinsicParamKind>,
+    ret_ty: SsaType,
+    ret_prov: TypeProvenance,
+    purity: IntrinsicPurity,
+    effects: u32,
+    alloc_tier: SsaAllocTier,
+    host_slot: Option<u32>,
+    web_aot_op: Option<u32>,
+    inlineable: bool,
+) {
+    let qname = intrinsic_qualified(receiver, method)
+    let rkey = intrinsic_receiver_key(receiver, method)
+    assert(cat.by_qualified.lookup(qname) is .None)
+    assert(cat.by_recv_method.lookup(rkey) is .None)
+    let idx = cat.entries.len().to_u32()
+    cat.by_qualified.insert(qname.clone(), idx)
+    cat.by_recv_method.insert(rkey, idx)
+    cat.entries.push(IntrinsicDesc {
+        id: IntrinsicId { id: idx },
+        qualified_name: move qname,
+        receiver: receiver.clone(),
+        method: method.clone(),
+        is_static,
+        is_getter,
+        min_args,
+        max_args,
+        param_kinds: param_kinds.clone(),
+        ret_ty,
+        ret_prov,
+        purity,
+        effects,
+        alloc_tier,
+        host_slot,
+        web_aot_op,
+        inlineable,
+    })
+}
+
+priv fn add_math_inline_f64(mut cat: IntrinsicCatalog, method: str, min_a: u8, max_a: u8, params: Vec<IntrinsicParamKind>) {
+    push_intrinsic(
+        mut cat, "Math", method, true, false, min_a, max_a, params,
+        .F64, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true,
+    )
+}
+
+priv fn add_math_inline_i32(mut cat: IntrinsicCatalog, method: str, min_a: u8, max_a: u8, params: Vec<IntrinsicParamKind>) {
+    push_intrinsic(
+        mut cat, "Math", method, true, false, min_a, max_a, params,
+        .I32, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true,
+    )
+}
+
+priv fn add_url_str_getter(mut cat: IntrinsicCatalog, prop: str) {
+    push_intrinsic(
+        mut cat, "URL", prop, false, true, 0u8, 0u8, [],
+        .Str, .Proven, .ReadOnly, EFFECT_READS_HEAP | EFFECT_ALLOCATES,
+        .RequestArena, .Some(HOST_API_F_WEB_AOT_OP), .Some(51u32), false,
+    )
+}
+
+priv fn add_console_void(mut cat: IntrinsicCatalog, method: str, min_a: u8, max_a: u8) {
+    push_intrinsic(
+        mut cat, "console", method, true, false, min_a, max_a, [.Any],
+        .Undefined, .Proven, .WritesHost, EFFECT_IO,
+        .Stack, .Some(HOST_API_F_AOT_JS_CALL), .None, false,
+    )
+}
+
+priv fn add_typed_array_family(mut cat: IntrinsicCatalog, recv: str, web_kind: SsaWebKind, elem_ty: SsaType) {
+    let wty: SsaType = .WebObj { kind: web_kind }
+    let ro = EFFECT_READS_HEAP
+    let rw = EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+    let alloc_t = EFFECT_READS_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+    let ctor_e = EFFECT_READS_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+    push_intrinsic(mut cat, recv, "constructor", true, false, 0u8, 3u8, [.Any, .F64, .F64], wty, .Proven, .ReadOnly, ctor_e, .QuickJsHeap, .Some(HOST_API_F_AOT_JS_CALL), .None, false)
+    push_intrinsic(mut cat, recv, "length", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, recv, "byteLength", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, recv, "byteOffset", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, recv, "subarray", false, false, 0u8, 2u8, [.I32, .I32], wty, .Proven, .ReadOnly, EFFECT_READS_HEAP | EFFECT_ALLOCATES, .QuickJsHeap, .Some(HOST_API_F_AOT_JS_CALL), .None, false)
+    push_intrinsic(mut cat, recv, "slice", false, false, 0u8, 2u8, [.I32, .I32], wty, .Proven, .ReadOnly, alloc_t, .QuickJsHeap, .Some(HOST_API_F_AOT_JS_CALL), .None, false)
+    push_intrinsic(mut cat, recv, "set", false, false, 1u8, 2u8, [.Obj, .I32], .Undefined, .Proven, .MutatesArgs, rw, .Stack, .Some(HOST_API_F_AOT_JS_CALL), .None, false)
+    push_intrinsic(mut cat, recv, "fill", false, false, 1u8, 3u8, [.F64, .I32, .I32], wty, .Proven, .MutatesArgs, rw, .Stack, .Some(HOST_API_F_AOT_JS_CALL), .None, false)
+    push_intrinsic(mut cat, recv, "at", false, false, 1u8, 1u8, [.I32], .Dynamic, .Dynamic, .ReadOnly, ro, .Stack, .Some(HOST_API_F_AOT_JS_CALL), .None, false)
+    let _ = elem_ty
+}
+
+priv fn add_dataview_getter(mut cat: IntrinsicCatalog, method: str, ret_ty: SsaType) {
+    push_intrinsic(
+        mut cat, "DataView", method, false, false, 1u8, 2u8, [.I32, .Bool],
+        ret_ty, .Proven, .ReadOnly, EFFECT_READS_HEAP | EFFECT_MAY_THROW,
+        .Stack, .Some(HOST_API_F_AOT_JS_CALL), .None, false,
+    )
+}
+
+priv fn add_dataview_setter(mut cat: IntrinsicCatalog, method: str, val_kind: IntrinsicParamKind) {
+    push_intrinsic(
+        mut cat, "DataView", method, false, false, 2u8, 3u8, [.I32, val_kind, .Bool],
+        .Undefined, .Proven, .MutatesArgs, EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW,
+        .Stack, .Some(HOST_API_F_AOT_JS_CALL), .None, false,
+    )
+}
+
+/// Build the complete single-source catalog of WinterCG Web API and JS built-in intrinsics.
+pub fn build_intrinsic_catalog() -> IntrinsicCatalog {
+    let cat = IntrinsicCatalog {}
+    let js_call: Option<u32> = .Some(HOST_API_F_AOT_JS_CALL)
+    let web_op: Option<u32> = .Some(HOST_API_F_WEB_AOT_OP)
+    let ro = EFFECT_READS_HEAP
+    let ro_throw = EFFECT_READS_HEAP | EFFECT_MAY_THROW
+    let ro_alloc = EFFECT_READS_HEAP | EFFECT_ALLOCATES
+    let ro_alloc_t = EFFECT_READS_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+    let mut_rw = EFFECT_READS_HEAP | EFFECT_WRITES_HEAP
+    let mut_rw_t = EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+    let mut_alloc = EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES
+    let mut_alloc_t = EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_ALLOCATES | EFFECT_MAY_THROW
+
+    // --- Global WinterCG Web APIs ---
+    push_intrinsic(mut cat, "", "btoa", true, false, 1u8, 1u8, [.Str], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, .Some(HOST_API_F_BTOA_STR), .Some(32u32), false)
+    push_intrinsic(mut cat, "", "atob", true, false, 1u8, 1u8, [.Str], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, .Some(HOST_API_F_ATOB_STR), .Some(33u32), false)
+    push_intrinsic(mut cat, "", "structuredClone", true, false, 1u8, 2u8, [.Any, .Obj], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "", "fetch", true, false, 1u8, 2u8, [.Any, .Obj], .Dynamic, .Dynamic, .WritesHost, EFFECT_IO | EFFECT_ALLOCATES | EFFECT_NON_DET | EFFECT_MAY_SUSPEND | EFFECT_MAY_THROW, .QuickJsHeap, .Some(HOST_API_F_SUSPEND_FETCH), .None, false)
+    push_intrinsic(mut cat, "", "setTimeout", true, false, 1u8, 255u8, [.Fn, .F64], .I32, .Proven, .WritesHost, EFFECT_IO | EFFECT_NON_DET | EFFECT_MAY_THROW, .Stack, .Some(HOST_API_F_SUSPEND_TIMER), .None, false)
+    push_intrinsic(mut cat, "", "clearTimeout", true, false, 0u8, 1u8, [.I32], .Undefined, .Proven, .WritesHost, EFFECT_IO, .Stack, .Some(HOST_API_F_CANCEL_OP), .None, false)
+    push_intrinsic(mut cat, "performance", "now", true, false, 0u8, 0u8, [], .F64, .Proven, .ReadsHost, EFFECT_NON_DET, .Stack, .Some(HOST_API_F_CLOCK_MONOTONIC_NS), .None, false)
+    push_intrinsic(mut cat, "Date", "now", true, false, 0u8, 0u8, [], .F64, .Proven, .ReadsHost, EFFECT_NON_DET, .Stack, .Some(HOST_API_F_CLOCK_WALL_MS), .None, false)
+
+    // --- URL ---
+    push_intrinsic(mut cat, "URL", "constructor", true, false, 1u8, 2u8, [.Str, .Str], .WebObj { kind: .Url }, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, .Some(HOST_API_F_URL_PARSE), .Some(30u32), false)
+    push_intrinsic(mut cat, "URL", "parse", true, false, 1u8, 2u8, [.Str, .Str], .Dynamic, .Dynamic, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_URL_PARSE), .Some(30u32), false)
+    push_intrinsic(mut cat, "URL", "canParse", true, false, 1u8, 2u8, [.Str, .Str], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_URL_PARSE), .Some(30u32), false)
+    add_url_str_getter(mut cat, "href")
+    add_url_str_getter(mut cat, "origin")
+    add_url_str_getter(mut cat, "protocol")
+    add_url_str_getter(mut cat, "username")
+    add_url_str_getter(mut cat, "password")
+    add_url_str_getter(mut cat, "host")
+    add_url_str_getter(mut cat, "hostname")
+    add_url_str_getter(mut cat, "port")
+    add_url_str_getter(mut cat, "pathname")
+    add_url_str_getter(mut cat, "search")
+    add_url_str_getter(mut cat, "hash")
+    push_intrinsic(mut cat, "URL", "searchParams", false, true, 0u8, 0u8, [], .WebObj { kind: .UrlSearchParams }, .Proven, .ReadOnly, ro_alloc, .RequestArena, web_op, .Some(51u32), false)
+    push_intrinsic(mut cat, "URL", "toString", false, false, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro_alloc, .RequestArena, web_op, .Some(51u32), false)
+    push_intrinsic(mut cat, "URL", "toJSON", false, false, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro_alloc, .RequestArena, web_op, .Some(51u32), false)
+
+    // --- URLSearchParams ---
+    push_intrinsic(mut cat, "URLSearchParams", "constructor", true, false, 0u8, 1u8, [.Any], .WebObj { kind: .UrlSearchParams }, .Proven, .ReadOnly, ro_alloc_t, .RequestArena, web_op, .Some(52u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "size", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, web_op, .Some(53u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "append", false, false, 2u8, 2u8, [.Str, .Str], .Undefined, .Proven, .MutatesArgs, mut_alloc, .RequestArena, web_op, .Some(54u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "delete", false, false, 1u8, 2u8, [.Str, .Str], .Undefined, .Proven, .MutatesArgs, mut_rw, .RequestArena, web_op, .Some(54u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "get", false, false, 1u8, 1u8, [.Str], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .RequestArena, .Some(HOST_API_F_URLSP_GET), .Some(31u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "getAll", false, false, 1u8, 1u8, [.Str], .Array { elem: .Str }, .Proven, .ReadOnly, ro_alloc, .RequestArena, web_op, .Some(56u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "has", false, false, 1u8, 2u8, [.Str, .Str], .Bool, .Proven, .ReadOnly, ro, .Stack, web_op, .Some(53u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "set", false, false, 2u8, 2u8, [.Str, .Str], .Undefined, .Proven, .MutatesArgs, mut_alloc, .RequestArena, web_op, .Some(54u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "sort", false, false, 0u8, 0u8, [], .Undefined, .Proven, .MutatesArgs, mut_rw, .Stack, web_op, .Some(57u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "toString", false, false, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro_alloc, .RequestArena, web_op, .Some(52u32), false)
+    push_intrinsic(mut cat, "URLSearchParams", "entries", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "URLSearchParams", "keys", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "URLSearchParams", "values", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "URLSearchParams", "forEach", false, false, 1u8, 2u8, [.Fn, .Any], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+
+    // --- Headers ---
+    push_intrinsic(mut cat, "Headers", "constructor", true, false, 0u8, 1u8, [.Any], .WebObj { kind: .Headers }, .Proven, .ReadOnly, ro_alloc_t, .RequestArena, web_op, .Some(50u32), false)
+    push_intrinsic(mut cat, "Headers", "append", false, false, 2u8, 2u8, [.Str, .Str], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .RequestArena, web_op, .Some(61u32), false)
+    push_intrinsic(mut cat, "Headers", "delete", false, false, 1u8, 1u8, [.Str], .Undefined, .Proven, .MutatesArgs, mut_rw_t, .Stack, web_op, .Some(50u32), false)
+    push_intrinsic(mut cat, "Headers", "get", false, false, 1u8, 1u8, [.Str], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .RequestArena, web_op, .Some(60u32), false)
+    push_intrinsic(mut cat, "Headers", "getSetCookie", false, false, 0u8, 0u8, [], .Array { elem: .Str }, .Proven, .ReadOnly, ro_alloc, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "Headers", "has", false, false, 1u8, 1u8, [.Str], .Bool, .Proven, .ReadOnly, ro_throw, .Stack, web_op, .Some(60u32), false)
+    push_intrinsic(mut cat, "Headers", "set", false, false, 2u8, 2u8, [.Str, .Str], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .RequestArena, web_op, .Some(50u32), false)
+    push_intrinsic(mut cat, "Headers", "entries", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Headers", "keys", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Headers", "values", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Headers", "forEach", false, false, 1u8, 2u8, [.Fn, .Any], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+
+    // --- Request ---
+    push_intrinsic(mut cat, "Request", "constructor", true, false, 1u8, 2u8, [.Any, .Obj], .WebObj { kind: .Request }, .Proven, .ReadOnly, ro_alloc_t, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "method", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .RequestArena, .None, .None, false)
+    push_intrinsic(mut cat, "Request", "url", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .RequestArena, .None, .None, false)
+    push_intrinsic(mut cat, "Request", "headers", false, true, 0u8, 0u8, [], .WebObj { kind: .Headers }, .Proven, .ReadOnly, ro, .RequestArena, .None, .None, false)
+    push_intrinsic(mut cat, "Request", "destination", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "referrer", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "referrerPolicy", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "mode", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "credentials", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "cache", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "redirect", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "integrity", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "keepalive", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "duplex", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "isReloadNavigation", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "isHistoryNavigation", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "signal", false, true, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "clone", false, false, 0u8, 0u8, [], .WebObj { kind: .Request }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "text", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "json", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Request", "arrayBuffer", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+
+    // --- Response ---
+    push_intrinsic(mut cat, "Response", "constructor", true, false, 0u8, 2u8, [.Any, .Obj], .WebObj { kind: .Response }, .Proven, .ReadOnly, ro_alloc_t, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "error", true, false, 0u8, 0u8, [], .WebObj { kind: .Response }, .Proven, .Pure, EFFECT_ALLOCATES, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "redirect", true, false, 1u8, 2u8, [.Str, .I32], .WebObj { kind: .Response }, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "json", true, false, 1u8, 2u8, [.Any, .Obj], .WebObj { kind: .Response }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "type", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "url", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "redirected", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "status", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, false)
+    push_intrinsic(mut cat, "Response", "ok", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, .None, .None, false)
+    push_intrinsic(mut cat, "Response", "statusText", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "headers", false, true, 0u8, 0u8, [], .WebObj { kind: .Headers }, .Proven, .ReadOnly, ro, .RequestArena, .None, .None, false)
+    push_intrinsic(mut cat, "Response", "clone", false, false, 0u8, 0u8, [], .WebObj { kind: .Response }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "text", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Response.prototype", "json", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Response", "arrayBuffer", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+
+    // --- TextEncoder / TextDecoder ---
+    push_intrinsic(mut cat, "TextEncoder", "constructor", true, false, 0u8, 0u8, [], .WebObj { kind: .TextEncoder }, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .None, .None, false)
+    push_intrinsic(mut cat, "TextEncoder", "encoding", false, true, 0u8, 0u8, [], .Str, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "TextEncoder", "encode", false, false, 0u8, 1u8, [.Str], .WebObj { kind: .Uint8Array }, .Proven, .Pure, EFFECT_ALLOCATES, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "TextEncoder", "encodeInto", false, false, 2u8, 2u8, [.Str, .Bytes], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc, .QuickJsHeap, js_call, .None, false)
+
+    push_intrinsic(mut cat, "TextDecoder", "constructor", true, false, 0u8, 2u8, [.Str, .Obj], .WebObj { kind: .TextDecoder }, .Proven, .ReadOnly, ro_alloc_t, .RequestArena, web_op, .Some(55u32), false)
+    push_intrinsic(mut cat, "TextDecoder", "encoding", false, true, 0u8, 0u8, [], .Str, .Proven, .ReadOnly, ro, .Stack, .None, .None, false)
+    push_intrinsic(mut cat, "TextDecoder", "fatal", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, .None, .None, false)
+    push_intrinsic(mut cat, "TextDecoder", "ignoreBOM", false, true, 0u8, 0u8, [], .Bool, .Proven, .ReadOnly, ro, .Stack, .None, .None, false)
+    push_intrinsic(mut cat, "TextDecoder", "decode", false, false, 0u8, 2u8, [.Bytes, .Obj], .Str, .Proven, .MutatesArgs, mut_alloc_t, .RequestArena, web_op, .Some(55u32), false)
+
+    // --- crypto & crypto.subtle ---
+    push_intrinsic(mut cat, "crypto", "randomUUID", true, false, 0u8, 0u8, [], .Str, .Proven, .ReadsHost, EFFECT_ALLOCATES | EFFECT_NON_DET, .RequestArena, .Some(HOST_API_F_CRYPTO_RANDOM_UUID), .None, false)
+    push_intrinsic(mut cat, "crypto", "getRandomValues", true, false, 1u8, 1u8, [.Bytes], .Dynamic, .Dynamic, .MutatesArgs, mut_rw_t | EFFECT_NON_DET, .Stack, .Some(HOST_API_F_FILL_RANDOM), .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "digest", true, false, 2u8, 2u8, [.Any, .Bytes], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, web_op, .Some(64u32), false)
+    push_intrinsic(mut cat, "crypto.subtle", "encrypt", true, false, 3u8, 3u8, [.Any, .Obj, .Bytes], .Dynamic, .Dynamic, .ReadsHost, ro_alloc_t | EFFECT_NON_DET | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "decrypt", true, false, 3u8, 3u8, [.Any, .Obj, .Bytes], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "sign", true, false, 3u8, 3u8, [.Any, .Obj, .Bytes], .Dynamic, .Dynamic, .ReadsHost, ro_alloc_t | EFFECT_NON_DET | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "verify", true, false, 4u8, 4u8, [.Any, .Obj, .Bytes, .Bytes], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "deriveBits", true, false, 3u8, 3u8, [.Any, .Obj, .I32], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "deriveKey", true, false, 5u8, 5u8, [.Any, .Obj, .Any, .Bool, .Array], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "generateKey", true, false, 3u8, 3u8, [.Any, .Bool, .Array], .Dynamic, .Dynamic, .ReadsHost, EFFECT_ALLOCATES | EFFECT_NON_DET | EFFECT_MAY_THROW | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "importKey", true, false, 5u8, 5u8, [.Str, .Any, .Any, .Bool, .Array], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "exportKey", true, false, 2u8, 2u8, [.Str, .Obj], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "wrapKey", true, false, 4u8, 4u8, [.Str, .Obj, .Obj, .Any], .Dynamic, .Dynamic, .ReadsHost, ro_alloc_t | EFFECT_NON_DET | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "crypto.subtle", "unwrapKey", true, false, 7u8, 7u8, [.Str, .Bytes, .Obj, .Any, .Any, .Bool, .Array], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t | EFFECT_MAY_SUSPEND, .QuickJsHeap, js_call, .None, false)
+
+    // --- console ---
+    add_console_void(mut cat, "log", 0u8, 255u8)
+    add_console_void(mut cat, "info", 0u8, 255u8)
+    add_console_void(mut cat, "warn", 0u8, 255u8)
+    add_console_void(mut cat, "error", 0u8, 255u8)
+    add_console_void(mut cat, "debug", 0u8, 255u8)
+    add_console_void(mut cat, "assert", 0u8, 255u8)
+    add_console_void(mut cat, "clear", 0u8, 0u8)
+    add_console_void(mut cat, "trace", 0u8, 255u8)
+    add_console_void(mut cat, "dir", 0u8, 2u8)
+    add_console_void(mut cat, "dirxml", 0u8, 255u8)
+    add_console_void(mut cat, "table", 0u8, 2u8)
+    add_console_void(mut cat, "count", 0u8, 1u8)
+    add_console_void(mut cat, "countReset", 0u8, 1u8)
+    add_console_void(mut cat, "group", 0u8, 255u8)
+    add_console_void(mut cat, "groupCollapsed", 0u8, 255u8)
+    add_console_void(mut cat, "groupEnd", 0u8, 0u8)
+    add_console_void(mut cat, "time", 0u8, 1u8)
+    add_console_void(mut cat, "timeLog", 0u8, 255u8)
+    add_console_void(mut cat, "timeEnd", 0u8, 1u8)
+
+    // --- Math (pure IEEE-754 / i32 ops are LLVM-inlineable with host_slot = None) ---
+    add_math_inline_f64(mut cat, "abs", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "floor", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "ceil", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "round", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "trunc", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "sqrt", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "min", 0u8, 255u8, [.F64, .F64])
+    add_math_inline_f64(mut cat, "max", 0u8, 255u8, [.F64, .F64])
+    add_math_inline_i32(mut cat, "imul", 2u8, 2u8, [.I32, .I32])
+    add_math_inline_f64(mut cat, "fround", 1u8, 1u8, [.F64])
+    add_math_inline_i32(mut cat, "clz32", 1u8, 1u8, [.I32])
+    add_math_inline_f64(mut cat, "pow", 2u8, 2u8, [.F64, .F64])
+    add_math_inline_f64(mut cat, "sin", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "cos", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "tan", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "exp", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "log", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "log2", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "log10", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "sign", 1u8, 1u8, [.F64])
+    add_math_inline_f64(mut cat, "hypot", 0u8, 255u8, [.F64, .F64])
+    push_intrinsic(mut cat, "Math", "random", true, false, 0u8, 0u8, [], .F64, .Proven, .ReadsHost, EFFECT_NON_DET, .Stack, .Some(HOST_API_F_FILL_RANDOM), .None, false)
+
+    // --- Number & global numeric helpers ---
+    push_intrinsic(mut cat, "Number", "isNaN", true, false, 1u8, 1u8, [.Any], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "Number", "isFinite", true, false, 1u8, 1u8, [.Any], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "Number", "isInteger", true, false, 1u8, 1u8, [.Any], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "Number", "isSafeInteger", true, false, 1u8, 1u8, [.Any], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "Number", "parseInt", true, false, 1u8, 2u8, [.Str, .I32], .F64, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_TO_F64), .None, false)
+    push_intrinsic(mut cat, "Number", "parseFloat", true, false, 1u8, 1u8, [.Str], .F64, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_TO_F64), .None, false)
+    push_intrinsic(mut cat, "Number", "toString", false, false, 0u8, 1u8, [.I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, .Some(HOST_API_F_F64_TO_STR), .Some(48u32), false)
+    push_intrinsic(mut cat, "Number", "toFixed", false, false, 0u8, 1u8, [.I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "", "isNaN", true, false, 1u8, 1u8, [.F64], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "", "isFinite", true, false, 1u8, 1u8, [.F64], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "", "parseInt", true, false, 1u8, 2u8, [.Str, .I32], .F64, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_TO_F64), .None, false)
+    push_intrinsic(mut cat, "", "parseFloat", true, false, 1u8, 1u8, [.Str], .F64, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_TO_F64), .None, false)
+
+    // --- String ---
+    push_intrinsic(mut cat, "String", "fromCharCode", true, false, 0u8, 255u8, [.I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "String", "fromCodePoint", true, false, 0u8, 255u8, [.I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "String", "length", false, true, 0u8, 0u8, [], .I32, .Proven, .Pure, EFFECT_NONE, .Stack, web_op, .Some(13u32), true)
+    push_intrinsic(mut cat, "String", "charAt", false, false, 0u8, 1u8, [.I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, web_op, .Some(8u32), false)
+    push_intrinsic(mut cat, "String", "charCodeAt", false, false, 0u8, 1u8, [.I32], .F64, .Proven, .Pure, EFFECT_NONE, .Stack, web_op, .Some(5u32), false)
+    push_intrinsic(mut cat, "String", "codePointAt", false, false, 0u8, 1u8, [.I32], .Dynamic, .Dynamic, .Pure, EFFECT_NONE, .Stack, web_op, .Some(7u32), false)
+    push_intrinsic(mut cat, "String", "concat", false, false, 0u8, 255u8, [.Str], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_CONCAT), .Some(16u32), false)
+    push_intrinsic(mut cat, "String", "indexOf", false, false, 1u8, 2u8, [.Str, .I32], .I32, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_INDEX_OF), .Some(12u32), false)
+    push_intrinsic(mut cat, "String", "lastIndexOf", false, false, 1u8, 2u8, [.Str, .I32], .I32, .Proven, .Pure, EFFECT_NONE, .Stack, web_op, .Some(6u32), false)
+    push_intrinsic(mut cat, "String", "includes", false, false, 1u8, 2u8, [.Str, .I32], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_MATCH), .Some(11u32), false)
+    push_intrinsic(mut cat, "String", "startsWith", false, false, 1u8, 2u8, [.Str, .I32], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_MATCH), .Some(9u32), false)
+    push_intrinsic(mut cat, "String", "endsWith", false, false, 1u8, 2u8, [.Str, .I32], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .Some(HOST_API_F_STR_MATCH), .Some(10u32), false)
+    push_intrinsic(mut cat, "String", "slice", false, false, 0u8, 2u8, [.I32, .I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_SLICE), .Some(14u32), false)
+    push_intrinsic(mut cat, "String", "substring", false, false, 0u8, 2u8, [.I32, .I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_SLICE), .Some(14u32), false)
+    push_intrinsic(mut cat, "String", "toLowerCase", false, false, 0u8, 0u8, [], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_TRANSFORM), .Some(35u32), false)
+    push_intrinsic(mut cat, "String", "toUpperCase", false, false, 0u8, 0u8, [], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_TRANSFORM), .Some(35u32), false)
+    push_intrinsic(mut cat, "String", "trim", false, false, 0u8, 0u8, [], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_TRANSFORM), .Some(35u32), false)
+    push_intrinsic(mut cat, "String", "trimStart", false, false, 0u8, 0u8, [], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_TRANSFORM), .Some(35u32), false)
+    push_intrinsic(mut cat, "String", "trimEnd", false, false, 0u8, 0u8, [], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_TRANSFORM), .Some(35u32), false)
+    push_intrinsic(mut cat, "String", "split", false, false, 0u8, 2u8, [.Str, .I32], .Array { elem: .Str }, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, .Some(HOST_API_F_STR_SPLIT_ARENA), .Some(15u32), false)
+    push_intrinsic(mut cat, "String", "replace", false, false, 2u8, 2u8, [.Any, .Any], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, web_op, .Some(1u32), false)
+    push_intrinsic(mut cat, "String", "replaceAll", false, false, 2u8, 2u8, [.Any, .Any], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, web_op, .Some(2u32), false)
+    push_intrinsic(mut cat, "String", "repeat", false, false, 1u8, 1u8, [.I32], .Str, .Proven, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .RequestArena, web_op, .Some(17u32), false)
+    push_intrinsic(mut cat, "String", "padStart", false, false, 1u8, 2u8, [.I32, .Str], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, web_op, .Some(3u32), false)
+    push_intrinsic(mut cat, "String", "padEnd", false, false, 1u8, 2u8, [.I32, .Str], .Str, .Proven, .Pure, EFFECT_ALLOCATES, .RequestArena, web_op, .Some(4u32), false)
+    push_intrinsic(mut cat, "String", "match", false, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .Pure, EFFECT_ALLOCATES | EFFECT_MAY_THROW, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "String", "search", false, false, 1u8, 1u8, [.Any], .I32, .Proven, .Pure, EFFECT_MAY_THROW, .Stack, web_op, .Some(21u32), false)
+
+    // --- Array ---
+    push_intrinsic(mut cat, "Array", "isArray", true, false, 1u8, 1u8, [.Any], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "from", true, false, 1u8, 3u8, [.Any, .Fn, .Any], .Array { elem: .Dynamic }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "of", true, false, 0u8, 255u8, [.Any], .Array { elem: .Dynamic }, .Proven, .Pure, EFFECT_ALLOCATES, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "length", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "Array", "push", false, false, 0u8, 255u8, [.Any], .I32, .Proven, .MutatesArgs, mut_alloc_t, .RequestArena, .Some(HOST_API_F_ARENA_ARRAY_PUSH), .None, false)
+    push_intrinsic(mut cat, "Array", "pop", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "shift", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "unshift", false, false, 0u8, 255u8, [.Any], .I32, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "slice", false, false, 0u8, 2u8, [.I32, .I32], .Array { elem: .Dynamic }, .Proven, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "splice", false, false, 0u8, 255u8, [.I32, .I32], .Array { elem: .Dynamic }, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "concat", false, false, 0u8, 255u8, [.Any], .Array { elem: .Dynamic }, .Proven, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "join", false, false, 0u8, 1u8, [.Str], .Str, .Proven, .ReadOnly, ro_alloc_t, .RequestArena, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "indexOf", false, false, 1u8, 2u8, [.Any, .I32], .I32, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "lastIndexOf", false, false, 1u8, 2u8, [.Any, .I32], .I32, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "includes", false, false, 1u8, 2u8, [.Any, .I32], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "reverse", false, false, 0u8, 0u8, [], .Array { elem: .Dynamic }, .Proven, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "sort", false, false, 0u8, 1u8, [.Fn], .Array { elem: .Dynamic }, .Proven, .MutatesArgs, mut_rw_t, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "map", false, false, 1u8, 2u8, [.Fn, .Any], .Array { elem: .Dynamic }, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "filter", false, false, 1u8, 2u8, [.Fn, .Any], .Array { elem: .Dynamic }, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "reduce", false, false, 1u8, 2u8, [.Fn, .Any], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "forEach", false, false, 1u8, 2u8, [.Fn, .Any], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "find", false, false, 1u8, 2u8, [.Fn, .Any], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "findIndex", false, false, 1u8, 2u8, [.Fn, .Any], .I32, .Proven, .MutatesArgs, mut_alloc_t, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "some", false, false, 1u8, 2u8, [.Fn, .Any], .Bool, .Proven, .MutatesArgs, mut_alloc_t, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "every", false, false, 1u8, 2u8, [.Fn, .Any], .Bool, .Proven, .MutatesArgs, mut_alloc_t, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "fill", false, false, 1u8, 3u8, [.Any, .I32, .I32], .Array { elem: .Dynamic }, .Proven, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Array", "flat", false, false, 0u8, 1u8, [.I32], .Array { elem: .Dynamic }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+
+    // --- Map ---
+    push_intrinsic(mut cat, "Map", "constructor", true, false, 0u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "size", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "get", false, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "set", false, false, 2u8, 2u8, [.Any, .Any], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "has", false, false, 1u8, 1u8, [.Any], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "delete", false, false, 1u8, 1u8, [.Any], .Bool, .Proven, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "clear", false, false, 0u8, 0u8, [], .Undefined, .Proven, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "keys", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "values", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "entries", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Map", "forEach", false, false, 1u8, 2u8, [.Fn, .Any], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+
+    // --- Set ---
+    push_intrinsic(mut cat, "Set", "constructor", true, false, 0u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "size", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "add", false, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "has", false, false, 1u8, 1u8, [.Any], .Bool, .Proven, .ReadOnly, ro, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "delete", false, false, 1u8, 1u8, [.Any], .Bool, .Proven, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "clear", false, false, 0u8, 0u8, [], .Undefined, .Proven, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "keys", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "values", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "entries", false, false, 0u8, 0u8, [], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Set", "forEach", false, false, 1u8, 2u8, [.Fn, .Any], .Undefined, .Proven, .MutatesArgs, mut_alloc_t, .QuickJsHeap, js_call, .None, false)
+
+    // --- TypedArrays ---
+    add_typed_array_family(mut cat, "Uint8Array", .Uint8Array, .I32)
+    add_typed_array_family(mut cat, "Int32Array", .Int32Array, .I32)
+    add_typed_array_family(mut cat, "Float64Array", .Float64Array, .F64)
+
+    // --- DataView ---
+    push_intrinsic(mut cat, "DataView", "constructor", true, false, 1u8, 3u8, [.Bytes, .I32, .I32], .WebObj { kind: .DataView }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "DataView", "byteLength", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "DataView", "byteOffset", false, true, 0u8, 0u8, [], .I32, .Proven, .ReadOnly, ro, .Stack, .None, .None, true)
+    add_dataview_getter(mut cat, "getInt8", .I32)
+    add_dataview_getter(mut cat, "getUint8", .I32)
+    add_dataview_getter(mut cat, "getInt16", .I32)
+    add_dataview_getter(mut cat, "getUint16", .I32)
+    add_dataview_getter(mut cat, "getInt32", .I32)
+    add_dataview_getter(mut cat, "getUint32", .F64)
+    add_dataview_getter(mut cat, "getFloat32", .F64)
+    add_dataview_getter(mut cat, "getFloat64", .F64)
+    add_dataview_setter(mut cat, "setInt8", .I32)
+    add_dataview_setter(mut cat, "setUint8", .I32)
+    add_dataview_setter(mut cat, "setInt16", .I32)
+    add_dataview_setter(mut cat, "setUint16", .I32)
+    add_dataview_setter(mut cat, "setInt32", .I32)
+    add_dataview_setter(mut cat, "setUint32", .F64)
+    add_dataview_setter(mut cat, "setFloat32", .F64)
+    add_dataview_setter(mut cat, "setFloat64", .F64)
+
+    // --- JSON ---
+    // JSON.parse returns arbitrary values (Hinted/Dynamic — callers must guard).
+    // JSON.stringify may return undefined for undefined/function/symbol inputs.
+    push_intrinsic(mut cat, "JSON", "parse", true, false, 1u8, 2u8, [.Str, .Fn], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, web_op, .Some(40u32), false)
+    push_intrinsic(mut cat, "JSON", "stringify", true, false, 1u8, 3u8, [.Any, .Any, .Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .RequestArena, .Some(HOST_API_F_JSON_ESCAPE_STR), .Some(49u32), false)
+
+    // --- Object ---
+    push_intrinsic(mut cat, "Object", "keys", true, false, 1u8, 1u8, [.Obj], .Array { elem: .Str }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "values", true, false, 1u8, 1u8, [.Obj], .Array { elem: .Dynamic }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "entries", true, false, 1u8, 1u8, [.Obj], .Array { elem: .Dynamic }, .Proven, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "assign", true, false, 1u8, 255u8, [.Obj, .Obj], .Dynamic, .Dynamic, .MutatesArgs, mut_rw_t, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "create", true, false, 1u8, 2u8, [.Any, .Obj], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, .Some(HOST_API_F_AOT_OBJ_NEW), .None, false)
+    push_intrinsic(mut cat, "Object", "freeze", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "seal", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .MutatesArgs, mut_rw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "is", true, false, 2u8, 2u8, [.Any, .Any], .Bool, .Proven, .Pure, EFFECT_NONE, .Stack, .None, .None, true)
+    push_intrinsic(mut cat, "Object", "hasOwn", true, false, 2u8, 2u8, [.Obj, .Any], .Bool, .Proven, .ReadOnly, ro_throw, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "fromEntries", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "defineProperty", true, false, 3u8, 3u8, [.Obj, .Any, .Obj], .Dynamic, .Dynamic, .MutatesArgs, mut_rw_t, .Stack, js_call, .None, false)
+    push_intrinsic(mut cat, "Object", "getPrototypeOf", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_throw, .Stack, js_call, .None, false)
+
+    // --- Promise ---
+    push_intrinsic(mut cat, "Promise", "resolve", true, false, 0u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "reject", true, false, 0u8, 1u8, [.Any], .Dynamic, .Dynamic, .Pure, EFFECT_ALLOCATES, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "all", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "allSettled", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "race", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "any", true, false, 1u8, 1u8, [.Any], .Dynamic, .Dynamic, .ReadOnly, ro_alloc_t, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "then", false, false, 0u8, 2u8, [.Fn, .Fn], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "catch", false, false, 0u8, 1u8, [.Fn], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc, .QuickJsHeap, js_call, .None, false)
+    push_intrinsic(mut cat, "Promise", "finally", false, false, 0u8, 1u8, [.Fn], .Dynamic, .Dynamic, .MutatesArgs, mut_alloc, .QuickJsHeap, js_call, .None, false)
+
+    cat
+}
+
+pub fn intrinsic_by_id(cat: IntrinsicCatalog, id: IntrinsicId) -> Option<IntrinsicDesc> {
+    let idx = id.id.to_u64()
+    if idx >= cat.entries.len() { return .None }
+    .Some(cat.entries[idx].clone())
+}
+
+pub fn intrinsic_lookup_qualified(cat: IntrinsicCatalog, qualified_name: str) -> Option<IntrinsicDesc> {
+    let idx = cat.by_qualified.lookup(qualified_name) ?? { return .None }
+    .Some(cat.entries[idx.to_u64()].clone())
+}
+
+pub fn intrinsic_lookup(cat: IntrinsicCatalog, receiver: str, method: str) -> Option<IntrinsicDesc> {
+    let key = intrinsic_receiver_key(receiver, method)
+    let idx = cat.by_recv_method.lookup(key) ?? { return .None }
+    .Some(cat.entries[idx.to_u64()].clone())
+}
+
+pub fn intrinsic_id_of(cat: IntrinsicCatalog, receiver: str, method: str) -> Option<IntrinsicId> {
+    let key = intrinsic_receiver_key(receiver, method)
+    let idx = cat.by_recv_method.lookup(key) ?? { return .None }
+    .Some(IntrinsicId { id: idx })
+}
+
+pub fn intrinsic_has_effect(desc: IntrinsicDesc, flag: u32) -> bool {
+    (desc.effects & flag) != 0u32
+}
+
+pub fn intrinsic_may_throw(desc: IntrinsicDesc) -> bool {
+    intrinsic_has_effect(desc, EFFECT_MAY_THROW)
+}
+
+pub fn intrinsic_is_pure(desc: IntrinsicDesc) -> bool {
+    desc.purity == .Pure
+}
+
+pub fn intrinsic_is_inlineable(desc: IntrinsicDesc) -> bool {
+    desc.inlineable && desc.host_slot is .None
+}
+
+pub fn intrinsic_arity_ok(desc: IntrinsicDesc, argc: u32) -> bool {
+    if argc < desc.min_args.to_u32() { return false }
+    if desc.max_args == 255u8 { return true }
+    argc <= desc.max_args.to_u32()
+}
+
+/// Register a known intrinsic ID for `(module_id, sym_id)` in `SemaDb`.
+pub fn sema_register_intrinsic(mut db: SemaDb, module_id: u32, sym_id: u32, id: IntrinsicId) {
+    assert(!db.is_dynamic_stub)
+    db.intrinsics.insert(sema_key(module_id, sym_id), id)
+}
+
+/// Look up `(receiver, method)` in `cat` and register its `IntrinsicId` in `SemaDb`.
+/// Returns `true` iff the intrinsic existed and was registered.
+pub fn sema_register_intrinsic_by_name(
+    mut db: SemaDb,
+    cat: IntrinsicCatalog,
+    module_id: u32,
+    sym_id: u32,
+    receiver: str,
+    method: str,
+) -> bool {
+    assert(!db.is_dynamic_stub)
+    if intrinsic_id_of(cat, receiver, method) is .Some(id) {
+        db.intrinsics.insert(sema_key(module_id, sym_id), id)
+        return true
+    }
+    false
+}
+
+/// Resolve the `IntrinsicDesc` registered for `(module_id, sym_id)` in `SemaDb`, if any.
+pub fn sema_lookup_intrinsic_desc(
+    db: SemaDb,
+    cat: IntrinsicCatalog,
+    module_id: u32,
+    sym_id: u32,
+) -> Option<IntrinsicDesc> {
+    let id = sema_intrinsic_of(db, module_id, sym_id) ?? { return .None }
+    intrinsic_by_id(cat, id)
+}
