@@ -143,6 +143,14 @@
     }
   }
 
+  function perfNow(): number {
+    syncClockOrigin();
+    const delta = _opsClockMonoNs() - _bootMonoNs;
+    const ms = delta > 0 ? delta / 1000000 : 0.1;
+    if (ms >= _lastNow) _lastNow = ms;
+    return _lastNow;
+  }
+
   _defineWebGetter(Performance.prototype, "timeOrigin", function (this: any): number {
     if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
     syncClockOrigin();
@@ -150,11 +158,7 @@
   });
   _defineWebMethod(Performance.prototype, "now", function (this: any): number {
     if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
-    syncClockOrigin();
-    const delta = _opsClockMonoNs() - _bootMonoNs;
-    const ms = delta > 0 ? delta / 1000000 : 0.1;
-    if (ms >= _lastNow) _lastNow = ms;
-    return _lastNow;
+    return perfNow();
   }, 0);
   _defineWebMethod(Performance.prototype, "toJSON", function (this: any): any {
     if (!_wmGet(_perfState, this)) throw new _TypeError("Illegal invocation");
@@ -178,4 +182,10 @@
       return perfObj;
     });
   }
+
+  // Publish Performance internals on private `ops._` for web/performance.ts.
+  W.Performance = Performance;
+  W.perfState = _perfState;
+  W.perfObj = perfObj;
+  W.perfNow = perfNow;
 });

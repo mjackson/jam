@@ -1353,7 +1353,7 @@
     const ports = frozenPorts !== undefined ? _freeze(frozenPorts) : _freeze(new _Array());
     return new MessageEvent(_trustedMessageEventToken, {
       type,
-      data: data !== undefined ? data : null,
+      data: arguments.length >= 2 ? data : null,
       origin: origin !== undefined ? origin : "",
       lastEventId: lastEventId !== undefined ? lastEventId : "",
       source: source !== undefined ? source : null,
