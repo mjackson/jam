@@ -1,0 +1,643 @@
+namespace jam_compiler
+
+// Task 3.2: Static Shape Field Loads, Packed Slots & Union Shape-ID Range Checks.
+// Rewrites IC property accesses (`IcGet` / `IcSet`) on known `Shape` and
+// contiguous `UnionRange` receivers into direct fixed-offset `FieldGet` /
+// `FieldSet` ops while preserving full JS semantics via cold IC fallbacks.
+
+@derive(Copy, Eq)
+pub struct OptShapesStats {
+    pub static_field_gets: u64
+    pub static_field_sets: u64
+    pub guarded_shape_checks: u64
+    pub union_range_checks: u64
+    pub ic_fallbacks_kept: u64
+}
+
+@derive(Copy, Eq)
+pub struct OptShapesUnionRangePlan {
+    pub union_id: u64
+    pub lo_shape_id: u64
+    pub hi_shape_id: u64
+    pub rep_shape_id: u64
+    pub field_idx: u32
+    pub kind_tag: u8
+    pub offset: u32
+    pub size: u32
+}
+
+@derive(Copy)
+priv struct OptShapesFieldEntry {
+    field_idx: u32
+    desc: SsaShapeFieldDesc
+}
+
+priv struct OptShapesTable {
+    by_shape: Vec<Map<str, OptShapesFieldEntry>>
+    num_shapes: u64
+}
+
+pub fn opt_shapes_empty_stats() -> OptShapesStats {
+    OptShapesStats {
+        static_field_gets: 0u64,
+        static_field_sets: 0u64,
+        guarded_shape_checks: 0u64,
+        union_range_checks: 0u64,
+        ic_fallbacks_kept: 0u64,
+    }
+}
+
+/// Overflow- and underflow-safe single-compare check for `lo <= shape_id <= hi`.
+pub fn opt_shapes_check_in_range(shape_id: u64, lo_shape_id: u64, hi_shape_id: u64) -> bool {
+    if lo_shape_id > hi_shape_id { return false }
+    shape_id >= lo_shape_id && (shape_id - lo_shape_id) <= (hi_shape_id - lo_shape_id)
+}
+
+/// Exact mirror of `ssa_field_kind_matches` in `ssa_verify.blood`.
+priv fn opt_shapes_field_kind_matches(kind_tag: u8, ty: SsaType) -> bool {
+    match kind_tag {
+        0u8 => ty == .Bool,
+        1u8 => ty == .I32,
+        2u8 => ty == .F64,
+        3u8 => ty == .Str,
+        4u8 => true,
+        5u8 => ty is .Shape { .. } | .Null,
+        _ => false,
+    }
+}
+
+priv fn opt_shapes_field_natural_type(kind_tag: u8) -> SsaType {
+    match kind_tag {
+        0u8 => .Bool,
+        1u8 => .I32,
+        2u8 => .F64,
+        3u8 => .Str,
+        4u8 => .Dynamic,
+        5u8 => .Dynamic,
+        _ => .Dynamic,
+    }
+}
+
+priv fn opt_shapes_build_table(m: SsaModule) -> OptShapesTable {
+    let by_shape: Vec<Map<str, OptShapesFieldEntry>> = []
+    let nstrs = m.strings.len()
+    for s in 0..m.shapes.len() {
+        let fmap: Map<str, OptShapesFieldEntry> = Map.new()
+        let fields = m.shapes[s].fields
+        for fi in 0..fields.len() {
+            let fd = fields[fi]
+            if fd.name_id < nstrs {
+                let fname = m.strings[fd.name_id]
+                if !fmap.contains(fname) {
+                    fmap.insert(fname.clone(), OptShapesFieldEntry {
+                        field_idx: fi.to_u32(),
+                        desc: fd,
+                    })
+                }
+            }
+        }
+        by_shape.push(move fmap)
+    }
+    OptShapesTable {
+        by_shape: move by_shape,
+        num_shapes: m.shapes.len(),
+    }
+}
+
+priv fn opt_shapes_lookup_field(tbl: OptShapesTable, shape_id: u64, fname: str) -> Option<OptShapesFieldEntry> {
+    if shape_id >= tbl.num_shapes { return .None }
+    tbl.by_shape[shape_id].lookup(fname)
+}
+
+priv fn opt_shapes_resolve_name(strings: Vec<str>, name_id: u64) -> Option<str> {
+    if name_id >= strings.len() { return .None }
+    .Some(strings[name_id].clone())
+}
+
+/// Validate that `union_id` has a contiguous `UnionRange` in `sema` strictly within
+/// `m.shapes` and that every shape in `[lo_shape_id, hi_shape_id]` shares `fname`
+/// at the exact same `(field_idx, kind_tag, offset, size)`.
+pub fn opt_shapes_plan_union_field(
+    m: SsaModule,
+    sema: SemaDb,
+    union_id: u64,
+    fname: str,
+) -> Option<OptShapesUnionRangePlan> {
+    let tbl = opt_shapes_build_table(m)
+    opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname)
+}
+
+priv fn opt_shapes_plan_union_field_tbl(
+    tbl: OptShapesTable,
+    sema: SemaDb,
+    union_id: u64,
+    fname: str,
+) -> Option<OptShapesUnionRangePlan> {
+    if sema.is_dynamic_stub { return .None }
+    let ur = sema_union_range(sema, union_id) ?? { return .None }
+    if !sema_union_range_valid(ur, tbl.num_shapes) { return .None }
+    let first = opt_shapes_lookup_field(tbl, ur.lo_shape_id, fname) ?? { return .None }
+    let sid = ur.lo_shape_id + 1u64
+    while sid <= ur.hi_shape_id {
+        let cur = opt_shapes_lookup_field(tbl, sid, fname) ?? { return .None }
+        if cur.field_idx != first.field_idx
+            || cur.desc.kind_tag != first.desc.kind_tag
+            || cur.desc.offset != first.desc.offset
+            || cur.desc.size != first.desc.size
+        {
+            return .None
+        }
+        sid += 1u64
+    }
+    .Some(OptShapesUnionRangePlan {
+        union_id,
+        lo_shape_id: ur.lo_shape_id,
+        hi_shape_id: ur.hi_shape_id,
+        rep_shape_id: ur.lo_shape_id,
+        field_idx: first.field_idx,
+        kind_tag: first.desc.kind_tag,
+        offset: first.desc.offset,
+        size: first.desc.size,
+    })
+}
+
+priv fn opt_shapes_alloc_val(mut next_val: u64) -> u64 {
+    let v = next_val
+    next_val += 1u64
+    v
+}
+
+/// Decide the `FieldGet` typed value and whether `BoxJsVal` is required to match `orig_tv`.
+/// Returns `(field_tv, needs_box)` or `.None` if this field access must remain an IC fallback.
+priv fn opt_shapes_get_plan(kind_tag: u8, orig_tv: SsaTypedVal, upgrade_prov: bool) -> Option<(SsaTypedVal, bool)> {
+    if opt_shapes_field_kind_matches(kind_tag, orig_tv.ty) {
+        let prov: TypeProvenance = if kind_tag != 4u8 && upgrade_prov { .Proven } else { orig_tv.prov }
+        return .Some((SsaTypedVal { ty: orig_tv.ty, prov, rc: orig_tv.rc }, false))
+    }
+    if orig_tv.ty == .Dynamic && orig_tv.prov == .Dynamic && orig_tv.rc == .Owned {
+        let fty = opt_shapes_field_natural_type(kind_tag)
+        if !opt_shapes_field_kind_matches(kind_tag, fty) {
+            return .None
+        }
+        let frc = ssa_default_rc(fty, .Proven)
+        return .Some((SsaTypedVal { ty: fty, prov: .Proven, rc: frc }, true))
+    }
+    .None
+}
+
+priv fn opt_shapes_emit_guarded_get(
+    mut cur_block: SsaBlock,
+    mut new_blocks: Vec<SsaBlock>,
+    mut next_bb_id: u64,
+    mut next_val: u64,
+    mut val_tv: Map<u64, SsaTypedVal>,
+    orig_unwind: Option<u64>,
+    base_label: str,
+    dst: u64,
+    site_id: u32,
+    obj: u64,
+    name_id: u64,
+    orig_tv: SsaTypedVal,
+    guard_kind: SsaGuardKind,
+    rep_shape_id: u64,
+    field_idx: u32,
+    field_tv: SsaTypedVal,
+    needs_box: bool,
+) {
+    let hot_id = next_bb_id
+    next_bb_id += 1u64
+    let cold_id = next_bb_id
+    next_bb_id += 1u64
+    let cont_id = next_bb_id
+    next_bb_id += 1u64
+
+    let g_val = opt_shapes_alloc_val(mut next_val)
+    let nar_val = opt_shapes_alloc_val(mut next_val)
+    let hot_raw = opt_shapes_alloc_val(mut next_val)
+    let hot_out = if needs_box { opt_shapes_alloc_val(mut next_val) } else { hot_raw }
+    let cold_val = opt_shapes_alloc_val(mut next_val)
+
+    let nar_tv = SsaTypedVal { ty: .Shape { shape_id: rep_shape_id }, prov: .Proven, rc: .Borrowed }
+    val_tv.insert(g_val, SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed })
+    val_tv.insert(nar_val, nar_tv)
+    val_tv.insert(hot_raw, field_tv)
+    if needs_box {
+        val_tv.insert(hot_out, SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    }
+    val_tv.insert(cold_val, orig_tv)
+
+    cur_block.insts.push(.TypeGuard { dst: g_val, src: obj, kind: guard_kind })
+    cur_block.term = .CondBr {
+        cond: g_val,
+        then_bb: hot_id,
+        then_args: [],
+        else_bb: cold_id,
+        else_args: [],
+    }
+    new_blocks.push(move cur_block)
+
+    let hot_insts: Vec<SsaInst> = [
+        .Narrow { dst: nar_val, src: obj, guard: .Some(g_val), tv: nar_tv },
+        .FieldGet { dst: hot_raw, obj: nar_val, shape_id: rep_shape_id, field_idx, tv: field_tv },
+    ]
+    if needs_box {
+        hot_insts.push(.BoxJsVal { dst: hot_out, src: hot_raw })
+    }
+    new_blocks.push(SsaBlock {
+        id: hot_id,
+        label: "${base_label}_shape_hot",
+        params: [],
+        insts: move hot_insts,
+        term: .Br { target: cont_id, args: [hot_out] },
+        unwind_target: orig_unwind,
+    })
+
+    new_blocks.push(SsaBlock {
+        id: cold_id,
+        label: "${base_label}_shape_cold",
+        params: [],
+        insts: [
+            .IcGet { dst: cold_val, site_id, obj, name_id, tv: orig_tv },
+        ],
+        term: .Br { target: cont_id, args: [cold_val] },
+        unwind_target: orig_unwind,
+    })
+
+    cur_block = SsaBlock {
+        id: cont_id,
+        label: "${base_label}_shape_cont",
+        params: [SsaBlockParam { val: dst, ty: orig_tv.ty, prov: orig_tv.prov, rc: orig_tv.rc }],
+        insts: [],
+        term: .Unreachable,
+        unwind_target: orig_unwind,
+    }
+}
+
+priv fn opt_shapes_emit_guarded_set(
+    mut cur_block: SsaBlock,
+    mut new_blocks: Vec<SsaBlock>,
+    mut next_bb_id: u64,
+    mut next_val: u64,
+    mut val_tv: Map<u64, SsaTypedVal>,
+    orig_unwind: Option<u64>,
+    base_label: str,
+    site_id: u32,
+    obj: u64,
+    name_id: u64,
+    val: u64,
+    guard_kind: SsaGuardKind,
+    rep_shape_id: u64,
+    field_idx: u32,
+) {
+    let hot_id = next_bb_id
+    next_bb_id += 1u64
+    let cold_id = next_bb_id
+    next_bb_id += 1u64
+    let cont_id = next_bb_id
+    next_bb_id += 1u64
+
+    let g_val = opt_shapes_alloc_val(mut next_val)
+    let nar_val = opt_shapes_alloc_val(mut next_val)
+    let nar_tv = SsaTypedVal { ty: .Shape { shape_id: rep_shape_id }, prov: .Proven, rc: .Borrowed }
+    val_tv.insert(g_val, SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed })
+    val_tv.insert(nar_val, nar_tv)
+
+    cur_block.insts.push(.TypeGuard { dst: g_val, src: obj, kind: guard_kind })
+    cur_block.term = .CondBr {
+        cond: g_val,
+        then_bb: hot_id,
+        then_args: [],
+        else_bb: cold_id,
+        else_args: [],
+    }
+    new_blocks.push(move cur_block)
+
+    new_blocks.push(SsaBlock {
+        id: hot_id,
+        label: "${base_label}_shape_hot",
+        params: [],
+        insts: [
+            .Narrow { dst: nar_val, src: obj, guard: .Some(g_val), tv: nar_tv },
+            .FieldSet { obj: nar_val, shape_id: rep_shape_id, field_idx, val },
+        ],
+        term: .Br { target: cont_id, args: [] },
+        unwind_target: orig_unwind,
+    })
+
+    new_blocks.push(SsaBlock {
+        id: cold_id,
+        label: "${base_label}_shape_cold",
+        params: [],
+        insts: [
+            .IcSet { site_id, obj, name_id, val },
+        ],
+        term: .Br { target: cont_id, args: [] },
+        unwind_target: orig_unwind,
+    })
+
+    cur_block = SsaBlock {
+        id: cont_id,
+        label: "${base_label}_shape_cont",
+        params: [],
+        insts: [],
+        term: .Unreachable,
+        unwind_target: orig_unwind,
+    }
+}
+
+priv fn opt_shapes_transform_func(
+    tbl: OptShapesTable,
+    strings: Vec<str>,
+    sema: SemaDb,
+    f: SsaFunc,
+    mut stats: OptShapesStats,
+) -> SsaFunc {
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let max_bb_id: u64 = 0u64
+    let max_val: u64 = 0u64
+    for b in f.blocks {
+        if b.id >= max_bb_id { max_bb_id = b.id + 1u64 }
+        for p in b.params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            if p.val >= max_val { max_val = p.val + 1u64 }
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+                if d >= max_val { max_val = d + 1u64 }
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+            if dst >= max_val { max_val = dst + 1u64 }
+        }
+    }
+
+    let next_bb_id = max_bb_id
+    let next_val = if f.next_val > max_val { f.next_val } else { max_val }
+    let new_blocks: Vec<SsaBlock> = []
+
+    for b in f.blocks {
+        let orig_unwind = b.unwind_target
+        let base_label = b.label.clone()
+        let cur_block = SsaBlock {
+            id: b.id,
+            label: b.label.clone(),
+            params: b.params.clone(),
+            insts: [],
+            term: .Unreachable,
+            unwind_target: orig_unwind,
+        }
+
+        for inst in b.insts {
+            match inst {
+                .IcGet { dst, site_id, obj, name_id, tv } => {
+                    let fname_opt = opt_shapes_resolve_name(strings, name_id)
+                    let otv_opt = val_tv.lookup(obj)
+                    if fname_opt is .Some(fname) && otv_opt is .Some(otv) {
+                        match otv.ty {
+                            .Shape { shape_id } => {
+                                if opt_shapes_lookup_field(tbl, shape_id, fname) is .Some(entry) {
+                                    if otv.prov == .Proven {
+                                        if opt_shapes_get_plan(entry.desc.kind_tag, tv, true) is .Some((field_tv, needs_box)) {
+                                            if needs_box {
+                                                let raw = opt_shapes_alloc_val(mut next_val)
+                                                val_tv.insert(raw, field_tv)
+                                                cur_block.insts.push(.FieldGet {
+                                                    dst: raw,
+                                                    obj,
+                                                    shape_id,
+                                                    field_idx: entry.field_idx,
+                                                    tv: field_tv,
+                                                })
+                                                cur_block.insts.push(.BoxJsVal { dst, src: raw })
+                                                val_tv.insert(dst, SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+                                            } else {
+                                                cur_block.insts.push(.FieldGet {
+                                                    dst,
+                                                    obj,
+                                                    shape_id,
+                                                    field_idx: entry.field_idx,
+                                                    tv: field_tv,
+                                                })
+                                                val_tv.insert(dst, field_tv)
+                                            }
+                                            stats.static_field_gets += 1u64
+                                        } else {
+                                            cur_block.insts.push(inst.clone())
+                                            stats.ic_fallbacks_kept += 1u64
+                                        }
+                                    } else if otv.prov == .Hinted {
+                                        if opt_shapes_get_plan(entry.desc.kind_tag, tv, true) is .Some((field_tv, needs_box)) {
+                                            opt_shapes_emit_guarded_get(
+                                                mut cur_block,
+                                                mut new_blocks,
+                                                mut next_bb_id,
+                                                mut next_val,
+                                                mut val_tv,
+                                                orig_unwind,
+                                                base_label,
+                                                dst,
+                                                site_id,
+                                                obj,
+                                                name_id,
+                                                tv,
+                                                .IsShape { shape_id },
+                                                shape_id,
+                                                entry.field_idx,
+                                                field_tv,
+                                                needs_box,
+                                            )
+                                            stats.guarded_shape_checks += 1u64
+                                            stats.static_field_gets += 1u64
+                                        } else {
+                                            cur_block.insts.push(inst.clone())
+                                            stats.ic_fallbacks_kept += 1u64
+                                        }
+                                    } else {
+                                        cur_block.insts.push(inst.clone())
+                                        stats.ic_fallbacks_kept += 1u64
+                                    }
+                                } else {
+                                    cur_block.insts.push(inst.clone())
+                                    stats.ic_fallbacks_kept += 1u64
+                                }
+                            },
+                            .Union { union_id } => {
+                                if opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname) is .Some(plan) {
+                                    if opt_shapes_get_plan(plan.kind_tag, tv, true) is .Some((field_tv, needs_box)) {
+                                        opt_shapes_emit_guarded_get(
+                                            mut cur_block,
+                                            mut new_blocks,
+                                            mut next_bb_id,
+                                            mut next_val,
+                                            mut val_tv,
+                                            orig_unwind,
+                                            base_label,
+                                            dst,
+                                            site_id,
+                                            obj,
+                                            name_id,
+                                            tv,
+                                            .IsShapeRange { lo_shape_id: plan.lo_shape_id, hi_shape_id: plan.hi_shape_id },
+                                            plan.rep_shape_id,
+                                            plan.field_idx,
+                                            field_tv,
+                                            needs_box,
+                                        )
+                                        stats.union_range_checks += 1u64
+                                        stats.static_field_gets += 1u64
+                                    } else {
+                                        cur_block.insts.push(inst.clone())
+                                        stats.ic_fallbacks_kept += 1u64
+                                    }
+                                } else {
+                                    cur_block.insts.push(inst.clone())
+                                    stats.ic_fallbacks_kept += 1u64
+                                }
+                            },
+                            _ => {
+                                cur_block.insts.push(inst.clone())
+                                stats.ic_fallbacks_kept += 1u64
+                            },
+                        }
+                    } else {
+                        cur_block.insts.push(inst.clone())
+                        stats.ic_fallbacks_kept += 1u64
+                    }
+                },
+                .IcSet { site_id, obj, name_id, val } => {
+                    let fname_opt = opt_shapes_resolve_name(strings, name_id)
+                    let otv_opt = val_tv.lookup(obj)
+                    let vtv_opt = val_tv.lookup(val)
+                    if fname_opt is .Some(fname) && otv_opt is .Some(otv) && vtv_opt is .Some(vtv) {
+                        match otv.ty {
+                            .Shape { shape_id } => {
+                                if opt_shapes_lookup_field(tbl, shape_id, fname) is .Some(entry)
+                                    && opt_shapes_field_kind_matches(entry.desc.kind_tag, vtv.ty)
+                                {
+                                    if otv.prov == .Proven {
+                                        cur_block.insts.push(.FieldSet {
+                                            obj,
+                                            shape_id,
+                                            field_idx: entry.field_idx,
+                                            val,
+                                        })
+                                        stats.static_field_sets += 1u64
+                                    } else if otv.prov == .Hinted {
+                                        opt_shapes_emit_guarded_set(
+                                            mut cur_block,
+                                            mut new_blocks,
+                                            mut next_bb_id,
+                                            mut next_val,
+                                            mut val_tv,
+                                            orig_unwind,
+                                            base_label,
+                                            site_id,
+                                            obj,
+                                            name_id,
+                                            val,
+                                            .IsShape { shape_id },
+                                            shape_id,
+                                            entry.field_idx,
+                                        )
+                                        stats.guarded_shape_checks += 1u64
+                                        stats.static_field_sets += 1u64
+                                    } else {
+                                        cur_block.insts.push(inst.clone())
+                                        stats.ic_fallbacks_kept += 1u64
+                                    }
+                                } else {
+                                    cur_block.insts.push(inst.clone())
+                                    stats.ic_fallbacks_kept += 1u64
+                                }
+                            },
+                            .Union { union_id } => {
+                                if opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname) is .Some(plan)
+                                    && opt_shapes_field_kind_matches(plan.kind_tag, vtv.ty)
+                                {
+                                    opt_shapes_emit_guarded_set(
+                                        mut cur_block,
+                                        mut new_blocks,
+                                        mut next_bb_id,
+                                        mut next_val,
+                                        mut val_tv,
+                                        orig_unwind,
+                                        base_label,
+                                        site_id,
+                                        obj,
+                                        name_id,
+                                        val,
+                                        .IsShapeRange { lo_shape_id: plan.lo_shape_id, hi_shape_id: plan.hi_shape_id },
+                                        plan.rep_shape_id,
+                                        plan.field_idx,
+                                    )
+                                    stats.union_range_checks += 1u64
+                                    stats.static_field_sets += 1u64
+                                } else {
+                                    cur_block.insts.push(inst.clone())
+                                    stats.ic_fallbacks_kept += 1u64
+                                }
+                            },
+                            _ => {
+                                cur_block.insts.push(inst.clone())
+                                stats.ic_fallbacks_kept += 1u64
+                            },
+                        }
+                    } else {
+                        cur_block.insts.push(inst.clone())
+                        stats.ic_fallbacks_kept += 1u64
+                    }
+                },
+                _ => cur_block.insts.push(inst.clone()),
+            }
+        }
+
+        cur_block.term = b.term.clone()
+        new_blocks.push(move cur_block)
+    }
+
+    SsaFunc {
+        id: f.id,
+        name: f.name.clone(),
+        param_count: f.param_count,
+        ret_ty: f.ret_ty,
+        ret_prov: f.ret_prov,
+        ret_rc: f.ret_rc,
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        is_exported: f.is_exported,
+        has_this: f.has_this,
+        has_new_target: f.has_new_target,
+        js_param_count: f.js_param_count,
+        capture_count: f.capture_count,
+        frame_id: f.frame_id,
+        locals: f.locals.clone(),
+        blocks: move new_blocks,
+        next_val,
+    }
+}
+
+/// Rewrite IC property loads/stores on known shapes and contiguous union ranges
+/// into fixed-offset `FieldGet` / `FieldSet` ops guarded where provenance requires.
+pub fn opt_shapes_module(m: SsaModule, sema: SemaDb) -> (SsaModule, OptShapesStats) {
+    let stats = opt_shapes_empty_stats()
+    let tbl = opt_shapes_build_table(m)
+    let out_fns: Vec<SsaFunc> = []
+    for fi in 0..m.functions.len() {
+        out_fns.push(opt_shapes_transform_func(tbl, m.strings, sema, m.functions[fi], mut stats))
+    }
+    let out = SsaModule {
+        file_name: m.file_name.clone(),
+        type_table: m.type_table.clone(),
+        shapes: m.shapes.clone(),
+        strings: m.strings.clone(),
+        string_index: m.string_index.clone(),
+        functions: move out_fns,
+        frames: m.frames.clone(),
+        ic_site_count: m.ic_site_count,
+        entry_fn_id: m.entry_fn_id,
+        module_init_fn_id: m.module_init_fn_id,
+    }
+    (move out, stats)
+}
