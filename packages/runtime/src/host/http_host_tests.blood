@@ -4111,10 +4111,10 @@ test "http_host routes verified loopback HTTPS fetch via JamConfig ca_certs" {
     }
 }
 
-test "http_host enforces default-deny outbound policy and cascades client disconnect aborts" {
+test "http_host enforces outbound policy opt-out and SSRF blocking and cascades client disconnect aborts" {
     provide { JamRuntimeApi, TlsShim } {
         let (lfd, port) = hh_eg_listen_ephemeral()
-        // 1. Default-deny when outbound is unconfigured.
+        // 1a. Default config keeps SSRF loopback blocking active (127.0.0.1 denied).
         let cfg_deny = config_for_single_worker("")
         let (hs_d, cli_d, wrk_d) = hh_eg_make_host(cfg_deny, false) ?? { assert false; return }
         let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
@@ -4145,6 +4145,35 @@ test "http_host enforces default-deny outbound policy and cascades client discon
         JamRuntimeApi.fd_close(cli_d)
         JamRuntimeApi.fd_close(wrk_d)
         hs_shutdown(mut hs_d)
+
+        // 1b. Explicit outbound opt-out (enabled=false) denies even when allow_private_ips=true.
+        let cfg_off = config_for_single_worker("")
+        cfg_off.workers[0].outbound.enabled = false
+        cfg_off.workers[0].outbound.allow_private_ips = true
+        let (hs_off, cli_off, wrk_off) = hh_eg_make_host(cfg_off, false) ?? { assert false; return }
+        assert JamRuntimeApi.fd_write_some(cli_off, req) == req.len().to_i32()
+        let sid_off = hh_eg_recv_req_head(wrk_off, mut hs_off, mut tokens, mut events)
+        hh_eg_send_frame(wrk_off, sid_off, OP_FETCH_START, 0u16, hh_eg_make_start(2u32, "GET", "http://127.0.0.1:${port}/x", false))
+        let w_rx_off: Vec<u8> = Vec.new()
+        let got_off = false
+        steps = 0
+        while !got_off && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs_off, mut tokens, mut events, 5)
+            let fo = hh_eg_try_recv_frame(wrk_off, mut w_rx_off)
+            if fo is .Some((fsid, fop, _, fpayload)) {
+                assert fsid == sid_off && fop == OP_FETCH_ABORT
+                match ipc_decode_fetch_abort(fpayload) {
+                    .Ok(ma) => assert ma.subfetch_id == 2u32 && ma.reason_code == EGRESS_MGR_ERR_POLICY,
+                    .Error(_) => assert false,
+                }
+                got_off = true
+            }
+        }
+        assert got_off && egress_mgr_active_count(hs_off.egress) == 0u32
+        JamRuntimeApi.fd_close(cli_off)
+        JamRuntimeApi.fd_close(wrk_off)
+        hs_shutdown(mut hs_off)
 
         // 2. Client disconnect mid-upload aborts active upstream egress & sends OP_STREAM_RESET.
         let cfg_allow = config_for_single_worker("")
@@ -4542,7 +4571,12 @@ test "http_host isolates per-tenant outbound policy and CA stores and partitions
                 },
                 \"beta\": {
                     \"main\": \"b.jam\",
+                    \"outbound\": false,
                     \"routes\": [{ \"host\": \"b.test\", \"path_prefix\": \"/\" }]
+                },
+                \"gamma\": {
+                    \"main\": \"g.jam\",
+                    \"routes\": [{ \"host\": \"g.test\", \"path_prefix\": \"/\" }]
                 }
             }
         }"
@@ -4551,13 +4585,15 @@ test "http_host isolates per-tenant outbound policy and CA stores and partitions
         let cfg = cfg_opt ?? { assert false; return }
         let _ = cerr
 
-        // Verify partition_config_for_shard splits outbound.max_concurrent fairly and preserves default-deny.
+        // Verify partition_config_for_shard splits outbound.max_concurrent fairly and preserves opt-out + SSRF defaults.
         let p0 = partition_config_for_shard(cfg, 0u32, 2u32)
         let p1 = partition_config_for_shard(cfg, 1u32, 2u32)
         assert p0.workers[0].outbound.max_concurrent == 3u32
         assert p1.workers[0].outbound.max_concurrent == 2u32
-        assert p0.workers[1].outbound.allow.is_empty() && !p0.workers[1].outbound.allow_private_ips
-        assert p1.workers[1].outbound.allow.is_empty() && !p1.workers[1].outbound.allow_private_ips
+        assert !p0.workers[1].outbound.enabled && !p0.workers[1].outbound.allow_private_ips
+        assert !p1.workers[1].outbound.enabled && !p1.workers[1].outbound.allow_private_ips
+        assert p0.workers[2].outbound.enabled && !p0.workers[2].outbound.has_allow_list && !p0.workers[2].outbound.allow_private_ips
+        assert p1.workers[2].outbound.enabled && !p1.workers[2].outbound.has_allow_list && !p1.workers[2].outbound.allow_private_ips
 
         // Re-write CA temporarily for live HostServer tenant registration.
         assert JamRuntimeApi.write_file(ca_pb, ca_data) == 0
@@ -4569,9 +4605,23 @@ test "http_host isolates per-tenant outbound policy and CA stores and partitions
         }
         JamRuntimeApi.unlink(ca_pb)
 
-        // Tenant alpha (t0) allows loopback; tenant beta (t1) default-denies.
+        // Tenant alpha (t0) allows loopback; beta (t1) opted out; gamma (t2) default blocks loopback via SSRF.
         let evs_b = egress_mgr_start(
             mut hs.egress, hs.ev_fd, hs_tenant_key(1u64), 0u32, 1u32,
+            IpcFetchStart {
+                subfetch_id: 1u32, flags: FETCH_START_FLAG_NO_BODY, redirect_mode: FETCH_REDIRECT_FOLLOW,
+                method: hh_eg_bytes("GET"), url: hh_eg_bytes("https://example.com/x"),
+                headers: Vec.new(), timeout_ms: 0u32,
+            },
+            JamRuntimeApi.now_ns(), 1u32,
+        )
+        assert evs_b.len() == 1
+        match evs_b[0] {
+            .Abort { error_code, .. } => assert error_code == EGRESS_MGR_ERR_POLICY,
+            _ => assert false,
+        }
+        let evs_g = egress_mgr_start(
+            mut hs.egress, hs.ev_fd, hs_tenant_key(2u64), 0u32, 1u32,
             IpcFetchStart {
                 subfetch_id: 1u32, flags: FETCH_START_FLAG_NO_BODY, redirect_mode: FETCH_REDIRECT_FOLLOW,
                 method: hh_eg_bytes("GET"), url: hh_eg_bytes("http://127.0.0.1:${port}/x"),
@@ -4579,8 +4629,8 @@ test "http_host isolates per-tenant outbound policy and CA stores and partitions
             },
             JamRuntimeApi.now_ns(), 1u32,
         )
-        assert evs_b.len() == 1
-        match evs_b[0] {
+        assert evs_g.len() == 1
+        match evs_g[0] {
             .Abort { error_code, .. } => assert error_code == EGRESS_MGR_ERR_POLICY,
             _ => assert false,
         }

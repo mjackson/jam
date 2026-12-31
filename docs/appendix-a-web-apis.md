@@ -52,7 +52,7 @@ Every API below links to its MDN Web Docs reference. For Node.js compatibility s
 Reference: [`fetch()` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch)
 
 - **Supported:**
-  - Outbound HTTP/1.1 and HTTPS proxied through the host with TLS 1.2+, mandatory certificate/hostname verification, custom per-tenant `ca_certs`, DNS/IP SSRF pinning, default-deny `outbound` allow/deny policies, and HTTPS-only host-injected headers (`outbound.inject_headers`).
+  - Outbound HTTP/1.1 and HTTPS proxied through the host with TLS 1.2+, mandatory certificate/hostname verification, custom per-tenant `ca_certs`, DNS/IP SSRF pinning (public hosts allowed by default; opt out via `"outbound": false` or `"outbound": { "allow": [] }`), `outbound` allow/deny policies, and HTTPS-only host-injected headers (`outbound.inject_headers`).
   - Backpressure-driven streaming `Response.body` and `Request.body` (`duplex: "half"`), `data:` URLs, `redirect` modes (`"follow"`, `"manual"` returning `opaqueredirect`, `"error"`), `Response.url` / `Response.redirected` / `Response.type`, immediate and live `AbortSignal`, client-disconnect abort propagation, and `ctx.waitUntil(promise)` post-response drain.
 - **Not supported:**
   - Outbound HTTP/2 or HTTP/3, cross-tenant connection pooling, browser CORS/CSP/SRI/referrer/cookie jar semantics, `blob:` URLs, and non-UTF-8/VT/FF control bytes in outbound HTTP headers (intentionally rejected for security).

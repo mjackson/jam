@@ -92,7 +92,7 @@ export default {
 
 ## Outbound `fetch()` and `ctx.waitUntil()`
 
-Workers can call global `fetch(input, init)` to make outbound HTTP/1.1 and HTTPS requests proxied safely through the host process, including streaming request/response bodies (`duplex: "half"`), `data:` URLs, `AbortSignal`, and `redirect` modes (`"follow"`, `"manual"`, `"error"`). Outbound requests are **denied by default** until explicitly allowed in `jam.json` under `outbound` (see [Serving Workers](./03-serving-workers.md#outbound-egress-and-custom-ca-certificates)).
+Workers can call global `fetch(input, init)` to make outbound HTTP/1.1 and HTTPS requests proxied safely through the host process, including streaming request/response bodies (`duplex: "half"`), `data:` URLs, `AbortSignal`, and `redirect` modes (`"follow"`, `"manual"`, `"error"`). Outbound requests to **public internet hosts are allowed by default** (with SSRF protection blocking private, loopback, and cloud-metadata IPs unless opted in). You can disable outbound `fetch()` entirely with `"outbound": false` or restrict hosts with `"allow"`/`"deny"` in `jam.json` (see [Serving Workers](./03-serving-workers.md#outbound-egress-and-custom-ca-certificates)).
 
 The optional third parameter `ctx` provides `ctx.waitUntil(promise)` to run background work (such as logging or webhook delivery) after the HTTP response is sent to the client, bounded by `max_wall_time` (plus a 2 s host shutdown grace period):
 

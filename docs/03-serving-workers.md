@@ -69,7 +69,7 @@ Incoming requests are routed by normalized `Host` header (case-insensitive, port
 
 ## Outbound Egress and Custom CA Certificates
 
-Outbound `fetch()` calls are **denied by default**. Configure `outbound` and `ca_certs` at the top level (inherited by workers) or per worker in `jam.json`:
+Outbound `fetch()` calls to **public internet hosts are allowed by default** (proxied through the host with TLS 1.2+ and SSRF protection blocking private, loopback, and cloud-metadata IPs). Set `"outbound": false` to disable outbound requests completely, `"outbound": { "allow": [] }` to opt out via an empty allowlist, or configure `outbound` and `ca_certs` at the top level (inherited by workers) or per worker in `jam.json`:
 
 ```jsonc
 {
@@ -88,7 +88,7 @@ Outbound `fetch()` calls are **denied by default**. Configure `outbound` and `ca
 }
 ```
 
-- `allow` / `deny` — Hostname/port/wildcard rules (up to `256` entries each; deny rules always win; empty `allow` denies all outbound requests).
+- `allow` / `deny` — Hostname/port/wildcard rules (up to `256` entries each; deny rules always win). When `allow` is omitted, all public hosts not matching `deny` are allowed. When `allow` is provided, only matching hosts are allowed (so `"allow": []` disables all outbound requests). Set `"outbound": false` to disable outbound `fetch()` directly, or `"outbound": true` on a worker to re-enable public outbound access under a top-level `"outbound": false`.
 - `allow_private_ips` — Defaults to `false`, blocking loopback, RFC 1918, CGNAT, link-local / cloud metadata (`169.254.0.0/16`), unspecified, multicast, IPv4-mapped/compatible, and NAT64 targets on every DNS lookup and redirect hop. Set to `true` only for trusted local testing.
 - `max_redirects` — Maximum redirects followed (default `20`, range `0`–`20`). Every redirect hop is re-validated against the outbound policy and SSRF classifier.
 - `max_concurrent` — Maximum concurrent outbound requests per tenant (default `16`, range `1`–`1024`). When running parallel `SO_REUSEPORT` reactors on Linux, this limit is partitioned across shards (minimum `1` per shard).
