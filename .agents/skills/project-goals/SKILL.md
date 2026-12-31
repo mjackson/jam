@@ -74,9 +74,13 @@ A change does **not** ship if any applicable floor fails. All applicable floors 
   - Compact, self-contained `.jam` (`JAM1`) flat images with zero external imports, zero relocations, zero writable globals, 4 KiB-aligned code/rodata split, and zero `WX` segments.
   - Fast dev compile latency (`-O0`/`-O1`) alongside peak production optimization (`-O3`).
 - **Measure:**
-  - `make aot-conformance` and `make aot-conformance-report`
+  - `make aot-scorecard` (zero-`clang` post-opt SSA stats, per-pass SSA verify, and emitted LLVM IR slow-call counts)
+  - `make aot-fuzz` (deterministic 3-way QuickJS vs `-O1` vs `-O3` differential fuzzing across typed + dynamic JS workers)
+  - `make aot-conformance` and `make aot-conformance-report` (per-pass SSA verification on by default)
+  - `./.cache/jam-aot-conformance --case <file.ts> --bisect` and `--dump-ir [--fn <substr>]`
   - `./.cache/jam-aot-conformance --audit-apps` (bailout leaderboard for `examples/` and `tests/apps/`)
-  - `jam build <entry> -o <out.jam>` (inspect printed `mode=`, module count, and byte size)
+  - `make aot-test262` (pinned upstream Test262 differential sweep)
+  - `jam build <entry> -o <out.jam> --explain-aot` (inspect printed `mode=`, module count, byte size, and specialization hints)
   - `make check-ratchets` and `make test-pkg PKG="jam_compiler"` (CI: `make test` and `make test-san`)
 
 ### `packages/runtime` (`jam_runtime`) — Sandbox, IPC, Scheduler & Host Loop

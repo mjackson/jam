@@ -10,7 +10,7 @@ endif
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
 
-.PHONY: test test-san test-pkg test-pkg-san verify verify-full test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report lint clean changes-validate changes-preview package
+.PHONY: test test-san test-pkg test-pkg-san verify verify-full test-apps bundle-test-build build bench-build bench check check-c check-ratchets check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -55,6 +55,21 @@ aot-conformance: aot-conformance-build
 
 aot-conformance-report: aot-conformance-build
 	./.cache/jam-aot-conformance --markdown
+
+aot-scorecard: aot-conformance-build
+	./.cache/jam-aot-conformance --scorecard $(AOT_SCORECARD_ARGS)
+
+AOT_FUZZ_TRIALS ?= 12
+AOT_FUZZ_SEED ?= 1
+
+aot-fuzz: aot-conformance-build
+	./.cache/jam-aot-conformance --fuzz-trials $(AOT_FUZZ_TRIALS) --seed $(AOT_FUZZ_SEED) $(AOT_FUZZ_ARGS)
+
+test262-fixtures:
+	python3 scripts/setup_test262.py
+
+aot-test262: aot-conformance-build test262-fixtures
+	./.cache/jam-aot-conformance --manifest tools/aot_conformance/test262_manifest.json --no-drift $(AOT_TEST262_ARGS)
 
 gen-builtins-build:
 	mkdir -p .cache

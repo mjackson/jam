@@ -1,0 +1,58 @@
+---
+name: aot-compiler
+description: Repo-local pipeline map, soundness and ABI invariants, and fast verification/bisection/IR-telemetry feedback loops for Jam's AOT compiler (`packages/compiler/`, `tools/aot_conformance/`, `packages/runtime/c/aot_abi.*`). Use when modifying compiler passes, lowering, SSA/LLVM emission, ABI structs, or debugging AOT correctness and specialization.
+---
+
+# Jam AOT Compiler — Map, Invariants & Fast Feedback Loops
+
+This skill gives you the exact Jam compiler layout, non-negotiable invariants, and fastest local feedback commands. It intentionally avoids prescribing optimization designs — invent the best solution for Jam's zero-JIT architecture and prove it with the oracles below.
+
+## 1. Pipeline & File Map
+
+Every TS/TSX/JS/JSX/ESM/CJS/JSON worker compiles through one total pipeline with zero bailouts:
+`graph → sema → ssa → ipa → opt → backend → clang -c → JAM1`
+
+| Stage | Location | Owns |
+| --- | --- | --- |
+| **Driver** | `packages/compiler/src/driver.blood` | Single/VFS compilation entrypoints, `verify_each_pass` fail-fast gate, `compile_*_scorecard` |
+| **Module graph** | `packages/compiler/src/graph/`, `bundler/` | VFS resolution, ESM/CJS binding tables, topological init |
+| **Sema** | `packages/compiler/src/sema/` | Type lattice (`Proven` / `Hinted` / `Dynamic`), narrowing, closed-world shapes, `.d.ts` hints, intrinsic catalog |
+| **SSA IR & verify** | `packages/compiler/src/ssa/` | Block-parameter SSA lowering (`lower_*.blood`) and mandatory dominance/type/RC verifier (`ssa_verify.blood`) |
+| **IPA** | `packages/compiler/src/ipa/` | Tarjan-SCC function summaries (`fixpoint.blood`, `summary.blood`) and escape/lifetime analysis (`escape.blood`) |
+| **Opt passes** | `packages/compiler/src/opt/pipeline.blood` | 7 pure `SsaModule → SsaModule` passes in order: `inline`, `shapes`, `collections`, `loop_version`, `unbox`, `async_opt`, `rc_elide` |
+| **LLVM backend** | `packages/compiler/src/backend/` | ABI v6 LLVM IR emission (`emit.blood`, `emit_ops.blood`, `emit_coro.blood`, `parallel_emit.blood`) |
+| **Linker/Verify** | `packages/compiler/src/security/` | Pure-Blood `JAM1` linker, relocation/global rejection, artifact verifier |
+| **ABI & Host API** | `packages/compiler/src/llvm/abi_schema.blood` ↔ `packages/runtime/c/aot_abi.{h,c}` ↔ `packages/runtime/c/qjs_adapter.c` | `JamHostApi` vtable, `JamRequestCtx`, `JamWorkerDescriptor`, `JS_NAN_BOXING_64` value representation, `_Static_assert` layout locks |
+| **Diagnostics** | `packages/compiler/src/diag/explain.blood` | `--explain-aot` metrics, emitted LLVM IR `JamHostApi` call counters, filtered IR extraction |
+
+## 2. Non-Negotiable Jam Compiler Invariants
+
+1. **TS annotations are `Hinted`, not trusted:** At dynamic/untrusted boundaries (`any`, `as T`, `JSON.parse`, dynamic callers, exported entries), guard specialized fast paths with cold checks (`llvm.expect.i1(..., 0)`) and deopt cleanly to QuickJS-NG semantics.
+2. **Widen conservatively on caps or ambiguity:** Any fixpoint iteration cap, missing shape, unknown callee, or unprovable escape must fall back to the sound conservative tier (`Dynamic` / `QuickJsHeap`), never an optimistic assumption.
+3. **Preserve SSA & memory invariants after every pass:** Every pass must satisfy `verify_ssa_module()` (`verify_each_pass = true`), keep multi-request `JamArena` resets isolated, and preserve `JS_DupValue`/`JS_FreeValue` pairing across throws, `finally`, and timeout unwinds.
+4. **Preserve JS edge semantics on native fast paths:** Watch `-0.0` (never copy `double` via `fadd ..., 0.0`), `NaN`, `i32` overflow, getter/`Proxy` side effects (never hoist/elide observable loads), and loop-backedge `interrupt_flag` preemption checks.
+5. **Lockstep ABI changes:** Any struct/field change in `JamHostApi`, `JamRequestCtx`, `JamWorkerDescriptor`, `JamIcSlot`, or `JamAotShapeDesc` must update `abi_schema.blood`, `aot_abi.h`, `aot_abi.c` `_Static_assert`s, and `abi_schema_tests.blood` together (bump `abi_version` on breaking layout changes).
+6. **Keep C minimal:** Shared codecs and AOT string/URL/JSON helpers belong in `packages/web/src/web_aot_ops.blood` via `JamHostApi`, not in `packages/runtime/c/aot_abi.c` (`make check-c` + `make test-pkg-san PKG="jam_runtime"` when touching C/FFI).
+
+## 3. Fast Feedback Loops (Escalating Order)
+
+Run the cheapest oracle that answers your question first — keep outputs tight and targeted:
+
+| Goal | Command | Typical Time |
+| --- | --- | --- |
+| **Measure specialization & IR quality** (zero `clang`, per-pass SSA verify, emitted `JamHostApi` slow-call counts, opt-pass win counters) | `make aot-scorecard` (filter: `AOT_SCORECARD_ARGS="--filter compute"` or `--json` to diff before/after) | **< 1 s** |
+| **Inspect emitted LLVM IR without dumping whole module** | `./.cache/jam-aot-conformance --case <file.ts> --dump-ir` (lists signatures + scorecard), then add `--fn <substr>` (or `--opt 0` / `--disable-pass <name>`) | **< 1 s** |
+| **Targeted compiler unit tests** | `make test-pkg PKG="jam_compiler" TEST_ARGS="-k <pattern>"` | **2–6 s** |
+| **Single-case 3-way parity + automatic pass bisection** (QuickJS vs `-O0` vs `-O3` + solo-disable & prefix-enable across all 7 opt passes) | `./.cache/jam-aot-conformance --case <file.ts> --bisect` (add `--bundle` for multi-file, `--url`/`--method`/`--body` as needed) | **1–3 s** |
+| **Single-case parity with custom flags** | `./.cache/jam-aot-conformance --case <file.ts> --opt 3 --disable-pass <name>` (`verify_passes` is on by default) | **< 1 s** |
+| **3-way differential fuzzing** (typed boundary math/strings/arrays + dynamic closures/classes/unwind/multi-await/getters, 3 warm requests/worker, `verify_passes=on`) | `make aot-fuzz` (more trials/seeds: `AOT_FUZZ_TRIALS=30 AOT_FUZZ_SEED=7 AOT_FUZZ_ARGS="--fuzz-unicode"`) | **3–8 s** |
+| **Full 138-case conformance + per-pass SSA verify** | `make aot-conformance` (filter while iterating: `AOT_CONFORMANCE_ARGS="--filter <substr>"`) | **~10 s** |
+| **Real-world app specialization telemetry** | `./.cache/jam-aot-conformance --aot-diff --filter <app>` | **2–5 s** |
+| **Upstream Test262 spec sweep** | `make aot-test262` (filter: `AOT_TEST262_ARGS="--filter <substr>"`) | **~15–30 s** |
+
+### Debugging Playbook for Miscompilations
+
+1. Reproduce minimally in a scratch `.ts` worker and run `--case <file.ts> --bisect`.
+2. If `culprit=lower_or_backend`, inspect with `--case <file.ts> --dump-ir --opt 0 --fn <name>`.
+3. If `culprit=<pass>`, compare `--dump-ir --fn <name>` with and without `--disable-pass <pass>`.
+4. Fix the root cause, add a focused sibling `*_tests.blood` unit test, verify with `make test-pkg PKG="jam_compiler"`, `make aot-fuzz`, and `make aot-conformance`, and check `make aot-scorecard` to confirm specialization didn't regress.

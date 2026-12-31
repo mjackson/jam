@@ -1,0 +1,519 @@
+namespace jam_aot_conformance
+
+// Fast compiler diagnostic & feedback-loop modes for `jam-aot-conformance`:
+//   --scorecard   : zero-clang post-opt SSA stats + emitted LLVM IR host-call counts
+//   --dump-ir     : compact function signature list or filtered LLVM IR dump (`--fn <substr>`)
+//   --bisect      : automated QuickJS == O0 == O3 + per-pass bisection on `--case <path>`
+
+pub fn canonical_scorecard_targets() -> Vec<str> {
+    [
+        "bench/hello.ts",
+        "bench/compute.ts",
+        "bench/scoring.ts",
+        "bench/router_json.ts",
+        "bench/js_light.ts",
+        "bench/js_heavy.ts",
+        "bench/hybrid_str.ts",
+        "bench/hybrid_mix.ts",
+        "bench/webapi.ts",
+    ]
+}
+
+pub fn is_valid_opt_pass_name(name: str) -> bool {
+    if name == "all" { return true }
+    for p in jam_compiler.opt_pipeline_pass_names() {
+        if p == name { return true }
+    }
+    false
+}
+
+priv fn fmt_kb_tenths(bytes: u64) -> str {
+    let tenths = (bytes * 10u64 + 512u64) / 1024u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}KB"
+}
+
+priv fn fmt_opt_wins_short(opt: jam_compiler.OptPipelineStats) -> str {
+    let rc_elided = opt.rc_elide.dups_elided + opt.rc_elide.frees_elided
+    let inl = opt.inline.inlined_calls + opt.inline.devirtualized_calls
+    let shp = opt.shapes.static_field_gets + opt.shapes.static_field_sets
+    let asy = opt.async_opt.frame_locals_unboxed + opt.async_opt.settled_await_fast_paths
+    "u=${opt.unbox.unboxed_ops} i=$inl s=$shp lv=${opt.loop_version.loops_versioned} rc=$rc_elided as=$asy"
+}
+
+priv fn fmt_slow_calls_short(c: jam_compiler.AotIrHostCalls) -> str {
+    let tot = jam_compiler.aot_ir_slow_call_total(c)
+    let ic = c.ic_get + c.ic_set + c.ic_call
+    "$tot (bin=${c.js_binop} ic=$ic call=${c.js_call} rt=${c.rt_op})"
+}
+
+priv fn resolve_scorecard_targets(opts: CliOptions) -> Vec<str> needs { std.sys.Fs } {
+    if !opts.case_path.is_empty() {
+        return [opts.case_path.clone()]
+    }
+    let out: Vec<str> = []
+    for p in canonical_scorecard_targets() {
+        if !opts.filter.is_empty() && !p.contains(opts.filter) {
+            continue
+        }
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            out.push(p.clone())
+        }
+    }
+    if out.is_empty() && !opts.filter.is_empty() {
+        let exists = try { std.sys.Fs.exists(opts.filter)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            out.push(opts.filter.clone())
+        }
+    }
+    move out
+}
+
+pub fn run_scorecard_mode(opts: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let targets = resolve_scorecard_targets(opts)
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("error: --scorecard matched no existing targets (filter='${opts.filter}')")
+        return 1
+    }
+
+    let ok_count: u64 = 0
+    let err_count: u64 = 0
+    let verify_fail_count: u64 = 0
+    let sum_ir_bytes: u64 = 0
+    let sum_slow_calls: u64 = 0
+    let sum_dup_free: u64 = 0
+    let sum_unboxed_ops: u64 = 0
+    let sum_rc_elided: u64 = 0
+
+    let cards: Vec<Option<jam_compiler.AotCompileScorecard>> = []
+    let errs: Vec<str> = []
+
+    for path in targets {
+        let err_msg = ""
+        let res_opt: Option<jam_compiler.AotCompileScorecard> = try {
+            let (sc, _ir) = jam_runtime.inspect_worker_file_scorecard(
+                path,
+                opts.opt_level,
+                opts.disabled_passes,
+                opts.verify_passes,
+            )?
+            .Some(move sc)
+        } catch {
+            jam_runtime.BuildError { message } => {
+                err_msg = message
+                .None
+            },
+            std.sys.IoError { kind, path: ep } => {
+                err_msg = "I/O error (${std.text.show(kind)}: $ep)"
+                .None
+            },
+        }
+        if res_opt is .Some(sc) {
+            sum_ir_bytes += sc.ir_bytes
+            sum_slow_calls += jam_compiler.aot_ir_slow_call_total(sc.ir_calls)
+            sum_dup_free += sc.ir_calls.jsval_dup + sc.ir_calls.jsval_free
+            sum_unboxed_ops += sc.opt.unbox.unboxed_ops
+            sum_rc_elided += sc.opt.rc_elide.dups_elided + sc.opt.rc_elide.frees_elided
+            if sc.verify_errors > 0u64 {
+                verify_fail_count += 1
+            } else {
+                ok_count += 1
+            }
+            cards.push(.Some(move sc))
+            errs.push("")
+        } else {
+            err_count += 1
+            cards.push(.None)
+            errs.push(move err_msg)
+        }
+    }
+
+    let opt_name = jam_runtime.jam_opt_level_name(opts.opt_level)
+    let io_rc: u8 = try {
+        if opts.fmt_json {
+            let vflag = if opts.verify_passes { "true" } else { "false" }
+            std.sys.Stdio.write_out("{\"opt\":\"$opt_name\",\"verify_passes\":$vflag,\"ok\":$ok_count,\"verify_failed\":$verify_fail_count,\"errors\":$err_count,\"total_ir_bytes\":$sum_ir_bytes,\"total_slow_calls\":$sum_slow_calls,\"total_dup_free\":$sum_dup_free,\"total_unboxed_ops\":$sum_unboxed_ops,\"total_rc_elided\":$sum_rc_elided,\"targets\":[\n")?
+            for i in 0..targets.len() {
+                let path = targets[i]
+                let comma = if i + 1 < targets.len() { "," } else { "" }
+                if cards[i] is .Some(sc) {
+                    let c = sc.ir_calls
+                    let slow = jam_compiler.aot_ir_slow_call_total(c)
+                    let ex = sc.explain
+                    let sp = jam_compiler.explain_pct(ex.static_prop_accesses, ex.total_prop_accesses)
+                    let uo = jam_compiler.explain_pct(ex.unboxable_ops, ex.total_ops)
+                    let dv = jam_compiler.explain_pct(ex.devirt_calls, ex.total_calls)
+                    let rc_el = sc.opt.rc_elide.dups_elided + sc.opt.rc_elide.frees_elided
+                    std.sys.Stdio.write_out("  {\"path\":\"${json_escape(path)}\",\"modules\":${sc.modules},\"ssa_fns\":${sc.ssa_fns},\"ir_bytes\":${sc.ir_bytes},\"verify_errors\":${sc.verify_errors},\"first_verify_pass\":\"${json_escape(sc.first_verify_pass)}\",\"first_verify_error\":\"${json_escape(sc.first_verify_error)}\",\"slow_calls\":$slow,\"ic_get\":${c.ic_get},\"ic_set\":${c.ic_set},\"ic_call\":${c.ic_call},\"js_binop\":${c.js_binop},\"js_unop\":${c.js_unop},\"js_call\":${c.js_call},\"rt_op\":${c.rt_op},\"jsval_dup\":${c.jsval_dup},\"jsval_free\":${c.jsval_free},\"qjs_box_guard\":${c.qjs_box_guard},\"web_op\":${c.web_op},\"unboxed_ops\":${sc.opt.unbox.unboxed_ops},\"unboxed_locals\":${sc.opt.unbox.unboxed_locals},\"unbox_guards\":${sc.opt.unbox.inserted_guards},\"inlined_calls\":${sc.opt.inline.inlined_calls},\"devirt_calls_opt\":${sc.opt.inline.devirtualized_calls},\"shape_gets\":${sc.opt.shapes.static_field_gets},\"loops_versioned\":${sc.opt.loop_version.loops_versioned},\"rc_elided\":$rc_el,\"async_unboxed\":${sc.opt.async_opt.frame_locals_unboxed},\"static_props_pct\":$sp,\"unboxable_ops_pct\":$uo,\"devirt_calls_pct\":$dv}$comma\n")?
+                } else {
+                    std.sys.Stdio.write_out("  {\"path\":\"${json_escape(path)}\",\"error\":\"${json_escape(errs[i])}\"}$comma\n")?
+                }
+            }
+            std.sys.Stdio.write_out("]}\n")?
+        } else {
+            let vlabel = if opts.verify_passes { "on" } else { "off" }
+            std.sys.Stdio.write_out("# AOT Compiler IR Scorecard ($opt_name, verify_passes=$vlabel)\n\n")?
+            std.sys.Stdio.write_out("| Worker | Verify | IR | Slow Calls | Dup/Free | Opt Wins | Static% (p/o/c) |\n")?
+            std.sys.Stdio.write_out("| --- | --- | ---: | --- | ---: | --- | --- |\n")?
+            for i in 0..targets.len() {
+                let path = targets[i]
+                if cards[i] is .Some(sc) {
+                    let vstr = if sc.verify_errors == 0u64 {
+                        "OK"
+                    } else {
+                        "FAIL(${sc.first_verify_pass}: ${sc.first_verify_error})"
+                    }
+                    let ir_s = "${fmt_kb_tenths(sc.ir_bytes)} (${sc.ssa_fns}fn)"
+                    let slow_s = fmt_slow_calls_short(sc.ir_calls)
+                    let df_s = "${sc.ir_calls.jsval_dup}/${sc.ir_calls.jsval_free}"
+                    let opt_s = fmt_opt_wins_short(sc.opt)
+                    let ex = sc.explain
+                    let sp = jam_compiler.explain_pct(ex.static_prop_accesses, ex.total_prop_accesses)
+                    let uo = jam_compiler.explain_pct(ex.unboxable_ops, ex.total_ops)
+                    let dv = jam_compiler.explain_pct(ex.devirt_calls, ex.total_calls)
+                    std.sys.Stdio.write_out("| `${md_cell_escape(path)}` | ${md_cell_escape(vstr)} | $ir_s | $slow_s | $df_s | $opt_s | $sp/$uo/$dv |\n")?
+                } else {
+                    std.sys.Stdio.write_out("| `${md_cell_escape(path)}` | ERROR | — | — | — | — | ${md_cell_escape(errs[i])} |\n")?
+                }
+            }
+            std.sys.Stdio.write_out("\n**Summary:** ok=$ok_count verify_failed=$verify_fail_count errors=$err_count total_ir=${fmt_kb_tenths(sum_ir_bytes)} slow_calls=$sum_slow_calls dup_free=$sum_dup_free unboxed_ops=$sum_unboxed_ops rc_elided=$sum_rc_elided\n")?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+    if io_rc != 0 || err_count > 0 || verify_fail_count > 0 { 1 } else { 0 }
+}
+
+pub fn run_dump_ir_mode(opts: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let err_msg = ""
+    let res_opt: Option<(jam_compiler.AotCompileScorecard, str)> = try {
+        .Some(jam_runtime.inspect_worker_file_scorecard(
+            opts.case_path,
+            opts.opt_level,
+            opts.disabled_passes,
+            opts.verify_passes,
+        )?)
+    } catch {
+        jam_runtime.BuildError { message } => {
+            err_msg = message
+            .None
+        },
+        std.sys.IoError { kind, path: ep } => {
+            err_msg = "I/O error (${std.text.show(kind)}: $ep)"
+            .None
+        },
+    }
+    let (sc, ir) = res_opt ?? {
+        std.sys.Stdio.eprintln("dump-ir: failed for '${opts.case_path}': $err_msg")
+        return 1
+    }
+    let opt_name = jam_runtime.jam_opt_level_name(opts.opt_level)
+    let verify_s = if sc.verify_errors == 0u64 {
+        "OK"
+    } else {
+        "FAIL(${sc.first_verify_pass}: ${sc.first_verify_error})"
+    }
+    let io_rc: u8 = try {
+        std.sys.Stdio.write_out("; file=${opts.case_path} opt=$opt_name verify=$verify_s ir=${fmt_kb_tenths(sc.ir_bytes)} ssa_fns=${sc.ssa_fns}\n")?
+        std.sys.Stdio.write_out("; slow_calls=${fmt_slow_calls_short(sc.ir_calls)} dup/free=${sc.ir_calls.jsval_dup}/${sc.ir_calls.jsval_free}\n")?
+        std.sys.Stdio.write_out("; opt_wins: ${fmt_opt_wins_short(sc.opt)}\n")?
+        if opts.fn_filter.is_empty() {
+            std.sys.Stdio.write_out("; functions (pass --fn <substr> or --fn all to inspect body):\n")?
+            std.sys.Stdio.write_out(jam_compiler.list_llvm_ir_functions(ir))?
+        } else if opts.fn_filter == "all" {
+            std.sys.Stdio.write_out("\n")?
+            std.sys.Stdio.write_out(jam_compiler.extract_llvm_ir_functions(ir, ""))?
+        } else {
+            let body = jam_compiler.extract_llvm_ir_functions(ir, opts.fn_filter)
+            if body.is_empty() {
+                std.sys.Stdio.write_out("; no LLVM functions matched '--fn ${opts.fn_filter}'. Available:\n")?
+                std.sys.Stdio.write_out(jam_compiler.list_llvm_ir_functions(ir))?
+                return 1
+            }
+            std.sys.Stdio.write_out("\n")?
+            std.sys.Stdio.write_out(body)?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+    if io_rc != 0 || sc.verify_errors > 0u64 { 1 } else { 0 }
+}
+
+// ============================================================================
+// `--case <path> --bisect` automated pass bisection
+// ============================================================================
+
+priv struct BisectProbeResult {
+    ok: bool
+    status: i32
+    content_type: str
+    body: str
+    reason: str
+}
+
+priv fn bisect_run_worker(
+    zygote: jam_runtime.ZygoteHandle,
+    jam_path: [u8],
+    method: str,
+    url: str,
+    body: str,
+    timeout_ms: u32,
+    label: str,
+) -> BisectProbeResult needs { jam_runtime.JamRuntimeApi } {
+    let w = jam_runtime.spawn_verified_worker(zygote, jam_path)
+    if w.is_null() {
+        return BisectProbeResult { ok: false, status: 0, content_type: "", body: "", reason: "$label worker spawn failed" }
+    }
+    let pid = jam_runtime.worker_pid(w)
+    let r = jam_runtime.dispatch_worker_request_full_with_watchdog(mut w, 1u32, method, url, body, timeout_ms)
+    if r.rc != 0 {
+        kill_and_close_worker(mut w, pid)
+        let msg = if r.rc == jam_runtime.ERR_WATCHDOG_KILLED {
+            "$label timeout after ${timeout_ms}ms"
+        } else {
+            "$label dispatch failed (rc=${r.rc})"
+        }
+        return BisectProbeResult { ok: false, status: r.status, content_type: "", body: "", reason: move msg }
+    }
+    jam_runtime.worker_close(mut w)
+    BisectProbeResult { ok: true, status: r.status, content_type: move r.content_type, body: move r.body, reason: "" }
+}
+
+priv fn bisect_test_variant(
+    zygote: jam_runtime.ZygoteHandle,
+    opts: CliOptions,
+    source_opt: Option<str>,
+    opt_level: u8,
+    disabled_passes: Vec<str>,
+    oracle: BisectProbeResult,
+    label: str,
+) -> (bool, str) needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, std.sys.Fs } {
+    let cand_path = jam_runtime.get_unique_temp_path("aot_bisect", "jam")
+    let cp: [u8] = cand_path
+    let cerr = ""
+    let compiled = if opts.case_bundle {
+        try {
+            let _ = jam_runtime.compile_worker_file_with_options(
+                opts.case_path,
+                jam_runtime.CompileOptions {
+                    out_path: cand_path.clone(),
+                    opt_level,
+                    disabled_passes: disabled_passes.clone(),
+                    verify_passes: opts.verify_passes,
+                },
+            )?
+            true
+        } catch {
+            jam_runtime.BuildError { message } => { cerr = message; false },
+            std.sys.IoError { kind, path: ep } => { cerr = "I/O error (${std.text.show(kind)}: $ep)"; false },
+        }
+    } else {
+        let src = source_opt ?? ""
+        try {
+            let _ = jam_runtime.compile_worker_source_with_options(
+                opts.case_path,
+                src,
+                jam_runtime.CompileOptions {
+                    out_path: cand_path.clone(),
+                    opt_level,
+                    disabled_passes: disabled_passes.clone(),
+                    verify_passes: opts.verify_passes,
+                },
+            )?
+            true
+        } catch {
+            jam_runtime.BuildError { message } => { cerr = message; false },
+        }
+    }
+    if !compiled {
+        let _ = jam_runtime.JamRuntimeApi.unlink(cp)
+        return (false, "$label compile failed: $cerr")
+    }
+    let got = bisect_run_worker(zygote, cp, opts.case_method, opts.case_url, opts.case_body, opts.timeout_ms, label)
+    let _ = jam_runtime.JamRuntimeApi.unlink(cp)
+    if !got.ok {
+        return (false, move got.reason)
+    }
+    if got.status != oracle.status {
+        return (false, "$label status mismatch: oracle=${oracle.status}, got=${got.status} (body='${got.body}')")
+    }
+    if got.content_type != oracle.content_type {
+        return (false, "$label content-type mismatch: oracle='${oracle.content_type}', got='${got.content_type}'")
+    }
+    if got.body != oracle.body {
+        return (false, "$label body mismatch: oracle='${oracle.body}', got='${got.body}'")
+    }
+    (true, "")
+}
+
+pub fn run_bisect_mode(
+    zygote: jam_runtime.ZygoteHandle,
+    opts: CliOptions,
+) -> u8 needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, std.sys.Fs, std.sys.Stdio } {
+    let source_opt: Option<str> = if opts.case_bundle {
+        .None
+    } else {
+        let r: Option<str> = try {
+            let raw = std.sys.Fs.read(opts.case_path)?
+            .Some(std.text.from_utf8(raw)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        if r.is_none() {
+            std.sys.Stdio.eprintln("bisect: failed to read '${opts.case_path}'")
+            return 1
+        }
+        move r
+    }
+
+    // Step 1: compile & run QuickJS-NG oracle once.
+    let orac_path = jam_runtime.get_unique_temp_path("aot_bisect_orac", "jam")
+    let op: [u8] = orac_path
+    let oerr = ""
+    let o_built = if opts.case_bundle {
+        try {
+            let _ = jam_runtime.compile_hybrid_oracle_file(opts.case_path, orac_path)?
+            true
+        } catch {
+            jam_runtime.BuildError { message } => { oerr = message; false },
+            std.sys.IoError { kind, path: ep } => { oerr = "I/O error (${std.text.show(kind)}: $ep)"; false },
+        }
+    } else {
+        let src = source_opt ?? ""
+        try {
+            let _ = jam_runtime.compile_hybrid_oracle_source(opts.case_path, src, orac_path)?
+            true
+        } catch {
+            jam_runtime.BuildError { message } => { oerr = message; false },
+        }
+    }
+    if !o_built {
+        let _ = jam_runtime.JamRuntimeApi.unlink(op)
+        std.sys.Stdio.eprintln("bisect: oracle compile failed: $oerr")
+        return 1
+    }
+    let oracle = bisect_run_worker(zygote, op, opts.case_method, opts.case_url, opts.case_body, opts.timeout_ms, "oracle")
+    let _ = jam_runtime.JamRuntimeApi.unlink(op)
+    if !oracle.ok {
+        std.sys.Stdio.eprintln("bisect: ${oracle.reason}")
+        return 1
+    }
+
+    // Step 2: check AOT -O0 (lowering/backend baseline) and AOT -O3 (full opt pipeline).
+    let (o0_ok, o0_err) = bisect_test_variant(zygote, opts, source_opt, jam_runtime.JAM_OPT_O0, [], oracle, "aot-O0")
+    let (o3_ok, o3_err) = bisect_test_variant(zygote, opts, source_opt, jam_runtime.JAM_OPT_O3, [], oracle, "aot-O3")
+
+    let culprit = ""
+    let o3_nopass_ok = true
+    let o3_nopass_err = ""
+    let first_prefix_fail = ""
+    let first_prefix_err = ""
+    let solo_fixes: Vec<str> = []
+
+    if o0_ok && o3_ok {
+        culprit = "none"
+    } else if !o0_ok {
+        culprit = "lower_or_backend"
+    } else {
+        // Probe 0: isolate LLVM -O3 / parallel emitter from the 7 SSA opt passes.
+        let (np_ok, np_err) = bisect_test_variant(zygote, opts, source_opt, jam_runtime.JAM_OPT_O3, ["all"], oracle, "aot-O3-nopass")
+        o3_nopass_ok = np_ok
+        o3_nopass_err = move np_err
+        if !o3_nopass_ok {
+            culprit = "llvm_o3_or_parallel_emit"
+        } else {
+            let passes = jam_compiler.opt_pipeline_pass_names()
+            // Probe A: disable each pass individually at -O3.
+            for p in passes {
+                let (ok_without, _) = bisect_test_variant(zygote, opts, source_opt, jam_runtime.JAM_OPT_O3, [p.clone()], oracle, "without-$p")
+                if ok_without {
+                    solo_fixes.push(p.clone())
+                }
+            }
+            // Probe B: incremental prefix enable [0..=k] for k < passes.len() - 1
+            // (the full prefix k == passes.len() - 1 is identical to already-failed aot-O3).
+            if passes.len() > 0 {
+                let last_idx = passes.len() - 1
+                for k in 0..last_idx {
+                    let dis: Vec<str> = []
+                    for j in (k + 1)..passes.len() {
+                        dis.push(passes[j].clone())
+                    }
+                    let pname = passes[k]
+                    let (ok_pref, pref_err) = bisect_test_variant(zygote, opts, source_opt, jam_runtime.JAM_OPT_O3, dis, oracle, "prefix-$pname")
+                    if !ok_pref {
+                        first_prefix_fail = pname.clone()
+                        first_prefix_err = move pref_err
+                        break
+                    }
+                }
+                if first_prefix_fail.is_empty() {
+                    first_prefix_fail = passes[last_idx].clone()
+                    first_prefix_err = o3_err.clone()
+                }
+            }
+            culprit = if solo_fixes.len() == 1 {
+                solo_fixes[0].clone()
+            } else if solo_fixes.len() > 1 {
+                "pass_interaction"
+            } else if !first_prefix_fail.is_empty() {
+                first_prefix_fail.clone()
+            } else {
+                "pass_interaction"
+            }
+        }
+    }
+
+    let passed = o0_ok && o3_ok
+    let io_rc: u8 = try {
+        if opts.fmt_json {
+            let ps = if passed { "true" } else { "false" }
+            let o0s = if o0_ok { "true" } else { "false" }
+            let o3s = if o3_ok { "true" } else { "false" }
+            let nps = if o3_nopass_ok { "true" } else { "false" }
+            std.sys.Stdio.write_out("{\"path\":\"${json_escape(opts.case_path)}\",\"passed\":$ps,\"o0_ok\":$o0s,\"o3_ok\":$o3s,\"o3_nopass_ok\":$nps,\"culprit\":\"${json_escape(culprit)}\",\"o0_error\":\"${json_escape(o0_err)}\",\"o3_error\":\"${json_escape(o3_err)}\",\"o3_nopass_error\":\"${json_escape(o3_nopass_err)}\",\"first_breaking_prefix\":\"${json_escape(first_prefix_fail)}\",\"first_breaking_error\":\"${json_escape(first_prefix_err)}\",\"solo_disable_fixes\":[")?
+            for i in 0..solo_fixes.len() {
+                let comma = if i + 1 < solo_fixes.len() { "," } else { "" }
+                std.sys.Stdio.write_out("\"${json_escape(solo_fixes[i])}\"$comma")?
+            }
+            std.sys.Stdio.write_out("]}\n")?
+        } else if passed {
+            std.sys.Stdio.write_out("bisect: PASS ${opts.case_path} (QJS == O0 == O3, status=${oracle.status}, verify_passes=${opts.verify_passes})\n")?
+        } else {
+            std.sys.Stdio.write_out("bisect: FAIL ${opts.case_path} -> culprit=$culprit\n")?
+            if !o0_ok {
+                std.sys.Stdio.write_out("  O0: FAIL :: $o0_err\n")?
+            } else {
+                std.sys.Stdio.write_out("  O0: PASS (status=${oracle.status})\n")?
+            }
+            if !o3_ok {
+                std.sys.Stdio.write_out("  O3: FAIL :: $o3_err\n")?
+            }
+            if !o3_nopass_ok {
+                std.sys.Stdio.write_out("  O3(--disable-pass all): FAIL :: $o3_nopass_err\n")?
+            }
+            if !first_prefix_fail.is_empty() {
+                std.sys.Stdio.write_out("  first_breaking_prefix: $first_prefix_fail :: $first_prefix_err\n")?
+            }
+            if !solo_fixes.is_empty() {
+                let sf = ""
+                for i in 0..solo_fixes.len() {
+                    if i > 0 { sf.push(", ") }
+                    sf.push(solo_fixes[i])
+                }
+                std.sys.Stdio.write_out("  solo_disable_fixes: $sf\n")?
+            }
+            if culprit != "lower_or_backend" && culprit != "llvm_o3_or_parallel_emit" && culprit != "pass_interaction" {
+                std.sys.Stdio.write_out("  next: ./.cache/jam-aot-conformance --case ${opts.case_path} --dump-ir --disable-pass $culprit\n")?
+            }
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+    if passed && io_rc == 0 { 0 } else { 1 }
+}
