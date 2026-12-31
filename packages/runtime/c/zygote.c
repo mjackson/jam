@@ -1623,6 +1623,7 @@ void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id) {
         jam_qjs_set_active_req(rt->qjs_ctx, NULL);
         jam_qjs_clear_oom_hit(rt->qjs_ctx);
     }
+    if (rt->sched_outbox) jam_sched_outbox_clear(rt->sched_outbox);
     if (rt->arena) {
         jam_arena_reset(rt->arena);
     }

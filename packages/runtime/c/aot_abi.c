@@ -714,7 +714,7 @@ static uint32_t host_suspend_fetch(
     if (!method_ptr) method_len = 0u;
     if (!headers_ptr) headers_len = 0u;
     if (!body_ptr) body_len = 0u;
-    if (url_len > 16384u || method_len > 64u || headers_len > 65536u || body_len > 4194304u) {
+    if (url_len > 16384u || method_len > 64u || headers_len > 65536u || body_len > 65536u) {
         return 0u;
     }
     JamAotFetchReq *req = (JamAotFetchReq *)jam_arena_alloc(

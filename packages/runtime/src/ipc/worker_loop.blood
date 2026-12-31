@@ -351,8 +351,10 @@ priv struct WorkerLoopState {
     log_scratch: Vec<u8>
     fetch_scratch: Vec<u8>
     pending_js_aborts: Vec<PendingJsAbort> = Vec.new()
+    pending_aot_resumes: Vec<AotFetchResume> = Vec.new()
     in_reset: bool = false
     in_deliver_abort_loop: bool = false
+    in_aot_resume_flush: bool = false
     slot: WorkerSlot
     rx: IpcByteQueue
     tx: IpcByteQueue
@@ -719,6 +721,53 @@ priv fn wl_pack_aot_fetch_res(res: AotFetchResume) -> Vec<u8> {
     move out
 }
 
+priv fn wl_clone_aot_resume(r: AotFetchResume) -> AotFetchResume {
+    let hw: Vec<u8> = Vec.with_capacity(r.res_headers_wire.len())
+    for i in 0..r.res_headers_wire.len() { hw.push(r.res_headers_wire[i]) }
+    let rb: Vec<u8> = Vec.with_capacity(r.res_body.len())
+    for i in 0..r.res_body.len() { rb.push(r.res_body[i]) }
+    AotFetchResume {
+        stream_id: r.stream_id,
+        op_id: r.op_id,
+        subfetch_id: r.subfetch_id,
+        frame_ptr: r.frame_ptr,
+        resume_fn: r.resume_fn,
+        rejected: r.rejected,
+        error_code: r.error_code,
+        status: r.status,
+        res_headers_wire: move hw,
+        res_body: move rb,
+    }
+}
+
+priv fn wl_flush_pending_aot_resumes(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.in_aot_resume_flush || wl.pending_aot_resumes.is_empty() {
+        return
+    }
+    wl.in_aot_resume_flush = true
+    let steps: u32 = 0u32
+    while !wl.in_reset && wl.slot.sm.phase == .Suspended && !wl.pending_aot_resumes.is_empty() && steps < 64u32 {
+        steps += 1u32
+        let batch: Vec<AotFetchResume> = Vec.with_capacity(wl.pending_aot_resumes.len())
+        for i in 0..wl.pending_aot_resumes.len() {
+            batch.push(wl_clone_aot_resume(wl.pending_aot_resumes[i]))
+        }
+        wl.pending_aot_resumes.clear()
+        for i in 0..batch.len() {
+            if wl.in_reset || wl.slot.sm.phase != .Suspended {
+                break
+            }
+            let sid = batch[i].stream_id
+            wl_resume_aot_fetch(mut wl, sid, batch[i], mut ct_scratch, mut body_scratch)
+        }
+    }
+    wl.in_aot_resume_flush = false
+}
+
 priv fn wl_resume_aot_fetch(
     mut wl: WorkerLoopState,
     sid: u32,
@@ -726,7 +775,16 @@ priv fn wl_resume_aot_fetch(
     mut ct_scratch: Vec<u8>,
     mut body_scratch: Vec<u8>,
 ) needs { JamRuntimeApi } {
-    if wl.in_reset || wl.rt.is_null() || !wl_is_active_stream(wl, sid) || wl.slot.sm.phase != .Suspended {
+    if wl.in_reset || !wl_is_active_stream(wl, sid) {
+        return
+    }
+    if wl.slot.sm.phase == .Ready {
+        if wl.pending_aot_resumes.len() < 256 {
+            wl.pending_aot_resumes.push(wl_clone_aot_resume(res))
+        }
+        return
+    }
+    if wl.rt.is_null() || wl.slot.sm.phase != .Suspended {
         return
     }
     let tag: u32 = JAM_ASYNC_TAG_REJECTED
@@ -750,7 +808,7 @@ priv fn wl_resume_aot_fetch(
     )
     wl.slot.cpu_used_ns = out_cpu[0]
     wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-    if rrc == 2 || rrc == 3 || (rrc == 0 && !ws_stream_has_pending_ops(wl.sched, sid)) {
+    if rrc == 2 || rrc == 3 || (rrc == 0 && !ws_stream_has_pending_ops(wl.sched, sid) && wl.pending_aot_resumes.is_empty()) {
         wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
     } else if rrc < 0 {
         JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
@@ -772,7 +830,9 @@ priv fn wl_start_aot_fetch(
     mut ct_scratch: Vec<u8>,
     mut body_scratch: Vec<u8>,
 ) needs { JamRuntimeApi } {
-    if wl.in_reset || !wl_is_active_stream(wl, ev.stream_id) || ev.p2 == 0u64 {
+    if wl.in_reset || !wl_is_active_stream(wl, ev.stream_id) || ev.p2 == 0u64
+        || (wl.slot.sm.phase != .Ready && wl.slot.sm.phase != .Suspended)
+    {
         return
     }
     let sid = ev.stream_id
@@ -851,7 +911,9 @@ priv fn wl_start_aot_fetch(
         return
     }
     if !wl_queue_frame(mut wl, sid, OP_FETCH_START, 0u16, start_enc) {
-        let _ = ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 2u32)
+        if ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 2u32) is .Some(rej) {
+            wl_resume_aot_fetch(mut wl, sid, rej, mut ct_scratch, mut body_scratch)
+        }
         return
     }
     if body.is_empty() {
@@ -871,8 +933,9 @@ priv fn wl_start_aot_fetch(
         .Ok(benc) => {
             if wl_queue_frame(mut wl, sid, OP_FETCH_REQ_BODY, 0u16, benc) {
                 let _ = ws_subfetch_mark_req_done(mut wl.sched, sid, sf_id, sref.gen)
-            } else {
-                let _ = ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 2u32)
+            } else if ws_aot_fetch_on_abort(mut wl.sched, sid, sf_id, 2u32) is .Some(rej) {
+                wl_emit_fetch_abort(mut wl, sid, sf_id, 2u32)
+                wl_resume_aot_fetch(mut wl, sid, rej, mut ct_scratch, mut body_scratch)
             }
         },
         .Error(_) => {
@@ -924,6 +987,12 @@ priv fn wl_drain_sched_events(
             }
             if ev.kind == SCHED_EV_WAIT_UNTIL_SETTLE {
                 let _ = ws_wait_until_settle(mut wl.sched, ev.stream_id)
+                continue
+            }
+            if ev.kind == SCHED_EV_CANCEL_AOT_OP {
+                if ws_cancel_aot_op_with_abort(mut wl.sched, ev.stream_id, ev.op_id) is .Some(sf_id) {
+                    wl_emit_fetch_abort(mut wl, ev.stream_id, sf_id, 10u32)
+                }
                 continue
             }
             let sidx_opt: Option<u32> = if ev.kind == SCHED_EV_ARM_AOT_TIMER || ev.kind == SCHED_EV_ARM_QJS_TIMER {
@@ -983,6 +1052,7 @@ priv fn wl_finish_slot(mut wl: WorkerLoopState, saved_sid: u32) needs { JamRunti
     let sid = if saved_sid != 0 { saved_sid } else { wl.slot.sm.stream_id }
     let emit_wait_until_end = wl.slot.sent_wait_until_flag && sid != 0u32
     wl.slot.sent_wait_until_flag = false
+    wl.pending_aot_resumes.clear()
     let aborts = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
     for a in aborts {
         wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
@@ -1034,6 +1104,7 @@ priv fn wl_abort_streaming_body(mut wl: WorkerLoopState, sid: u32, err_code: u32
         wl.poisoned_microtasks = true
     }
     wl.slot.sent_wait_until_flag = false
+    wl.pending_aot_resumes.clear()
     wl_finish_slot(mut wl, eff_sid)
     wl_send_reset(mut wl, eff_sid, code)
 }
@@ -1165,6 +1236,7 @@ priv fn wl_pump_streaming_body(
                     let end_flags = wl_response_end_flags(mut wl, sid, 0u16)
                     if !wl_write_or_queue_frame(mut wl, sid, OP_STREAM_END, end_flags, empty) {
                         wl.slot.sent_wait_until_flag = false
+    wl.pending_aot_resumes.clear()
                         wl_finish_slot(mut wl, sid)
                         return
                     }
@@ -1178,6 +1250,7 @@ priv fn wl_pump_streaming_body(
                         wl.streams.rings[rslot].buf[start..start + len],
                     ) {
                         wl.slot.sent_wait_until_flag = false
+    wl.pending_aot_resumes.clear()
                         wl_finish_slot(mut wl, sid)
                         return
                     }
@@ -1369,8 +1442,9 @@ priv fn wl_start_stream_exec(
     )
     wl.slot.cpu_used_ns = out_cpu[0]
     wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-    if rc == 1 && ws_stream_has_pending_ops(wl.sched, sid) {
+    if rc == 1 && (ws_stream_has_pending_ops(wl.sched, sid) || !wl.pending_aot_resumes.is_empty()) {
         worker_sm_mark_suspended(mut wl.slot.sm)
+        wl_flush_pending_aot_resumes(mut wl, mut ct_scratch, mut body_scratch)
         return
     }
     wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
@@ -1463,6 +1537,7 @@ priv fn wl_handle_frame(
             wl.in_reset = false
             wl.pending_js_aborts.clear()
             wl.slot.sent_wait_until_flag = false
+    wl.pending_aot_resumes.clear()
             wl_finish_slot(mut wl, sid)
         }
         return false
@@ -1479,8 +1554,11 @@ priv fn wl_handle_frame(
         let is_err = (msg.flags & FETCH_RES_FLAG_ERROR) != 0u16
         let no_body = (msg.flags & FETCH_RES_FLAG_NO_BODY) != 0u16
         if ws_is_aot_subfetch(wl.sched, msg.subfetch_id) {
-            let hwire = wl_encode_wire_headers(msg.headers)
+            let hwire = if is_err { Vec.new() } else { wl_encode_wire_headers(msg.headers) }
             if ws_aot_fetch_on_res_head(mut wl.sched, sid, msg.subfetch_id, msg.status, hwire, is_err, no_body, msg.error_code) is .Some(res) {
+                if res.rejected && !is_err {
+                    wl_emit_fetch_abort(mut wl, sid, msg.subfetch_id, res.error_code)
+                }
                 wl_resume_aot_fetch(mut wl, sid, res, mut ct_scratch, mut body_scratch)
             }
             return false
@@ -1529,6 +1607,9 @@ priv fn wl_handle_frame(
                 return false
             }
             if ws_aot_fetch_on_res_body(mut wl.sched, sid, msg.subfetch_id, msg.data, is_err, is_end, msg.error_code) is .Some(res) {
+                if res.rejected && !is_err {
+                    wl_emit_fetch_abort(mut wl, sid, msg.subfetch_id, res.error_code)
+                }
                 wl_resume_aot_fetch(mut wl, sid, res, mut ct_scratch, mut body_scratch)
             } else if msg.data.len() > 0 && ws_subfetch_add_res_credit(mut wl.sched, sid, msg.subfetch_id, gen, msg.data.len().to_u32()) {
                 match ipc_encode_fetch_window(IpcFetchWindow { subfetch_id: msg.subfetch_id, dir: FETCH_WINDOW_DIR_RES, delta: msg.data.len().to_u32() }) {
@@ -1917,8 +1998,9 @@ priv fn worker_process_loop(
                 }
                 ws_set_stream_wall_deadline(mut wl.sched, 0, wopt)
                 wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-                if fb_meta[4] == 1u64 && ws_stream_has_pending_ops(wl.sched, sid) {
+                if fb_meta[4] == 1u64 && (ws_stream_has_pending_ops(wl.sched, sid) || !wl.pending_aot_resumes.is_empty()) {
                     worker_sm_mark_suspended(mut wl.slot.sm)
+                    wl_flush_pending_aot_resumes(mut wl, mut ct_scratch, mut body_scratch)
                 } else {
                     wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
                 }
