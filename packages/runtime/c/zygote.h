@@ -105,6 +105,7 @@ uint64_t jam_worker_drain_logs(
     uint32_t *out_dropped, size_t out_dropped_cap
 );
 uint64_t jam_worker_drain_fetch_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap);
+int32_t jam_worker_has_pending_fetch_cmds(const JamWorkerRt *rt);
 int32_t jam_worker_deliver_fetch_event(
     JamWorkerRt *rt,
     uint32_t kind, uint32_t subfetch_id, uint32_t flags, uint32_t code,

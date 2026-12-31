@@ -348,6 +348,9 @@ priv struct WorkerLoopState {
     console_rl: jam_web.ConsoleRateLimiter
     log_scratch: Vec<u8>
     fetch_scratch: Vec<u8>
+    pending_js_aborts: Vec<PendingJsAbort> = Vec.new()
+    in_reset: bool = false
+    in_deliver_abort_loop: bool = false
     slot: WorkerSlot
     rx: IpcByteQueue
     tx: IpcByteQueue
@@ -483,14 +486,15 @@ priv fn wl_deliver_fetch_ev(
     )
     wl.slot.cpu_used_ns = out_cpu[0]
     wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
-    if drc == 2 && wl_is_active_stream(wl, sid) {
+    if !wl.in_reset && (drc == 2 || drc < 0) && wl_is_active_stream(wl, sid) {
+        let is_timeout = drc == 2
         if wl.slot.sm.phase == .StreamingBody {
-            JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
-            wl_abort_streaming_body(mut wl, sid, 11u32, true)
+            if is_timeout { JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid) }
+            wl_abort_streaming_body(mut wl, sid, if is_timeout { 11u32 } else { 12u32 }, is_timeout)
         } else if wl.slot.sm.phase == .DrainingWaitUntil {
             wl_finish_slot(mut wl, sid)
         } else if wl.slot.sm.phase != .SendingBody && wl.slot.sm.phase != .Unused {
-            JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid)
+            if is_timeout { JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid) }
             wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
         }
     }
@@ -503,6 +507,39 @@ priv struct PendingJsAbort {
     code: u32
 }
 
+priv fn wl_enqueue_js_abort(mut wl: WorkerLoopState, sid: u32, sf_id: u32, code: u32) {
+    if wl.pending_js_aborts.len() < 256 {
+        wl.pending_js_aborts.push(PendingJsAbort { sid, subfetch_id: sf_id, code })
+    }
+}
+
+priv fn wl_flush_js_aborts(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.in_deliver_abort_loop || wl.pending_js_aborts.is_empty() {
+        return
+    }
+    wl.in_deliver_abort_loop = true
+    let empty: [u8; 0] = []
+    let steps: u32 = 0u32
+    while !wl.pending_js_aborts.is_empty() && steps < 64u32 {
+        steps += 1u32
+        let batch: Vec<PendingJsAbort> = Vec.with_capacity(wl.pending_js_aborts.len())
+        for i in 0..wl.pending_js_aborts.len() {
+            batch.push(wl.pending_js_aborts[i])
+        }
+        wl.pending_js_aborts.clear()
+        for a in batch {
+            wl_deliver_fetch_ev(
+                mut wl, a.sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, a.code, empty, mut ct_scratch, mut body_scratch,
+            )
+        }
+    }
+    wl.in_deliver_abort_loop = false
+}
+
 priv fn wl_process_fetch_cmd_record(
     mut wl: WorkerLoopState,
     sid: u32,
@@ -510,15 +547,14 @@ priv fn wl_process_fetch_cmd_record(
     kind: u16,
     aux: u32,
     payload: [u8],
-    mut aborts_out: Vec<PendingJsAbort>,
 ) {
-    if !wl_is_active_stream(wl, sid) || sf_id == 0u32 {
+    if wl.in_reset || !wl_is_active_stream(wl, sid) || sf_id == 0u32 {
         return
     }
     let k32 = kind.to_u32()
     if k32 == SCHED_EV_FETCH_START {
         if payload.len() < 14 {
-            aborts_out.push(PendingJsAbort { sid, subfetch_id: sf_id, code: 1u32 })
+            wl_enqueue_js_abort(mut wl, sid, sf_id, 1u32)
             return
         }
         let patched: Vec<u8> = Vec.with_capacity(payload.len())
@@ -530,14 +566,14 @@ priv fn wl_process_fetch_cmd_record(
         let start_msg = match ipc_decode_fetch_start(patched) {
             .Ok(m) => m,
             .Error(_) => {
-                aborts_out.push(PendingJsAbort { sid, subfetch_id: sf_id, code: 1u32 })
+                wl_enqueue_js_abort(mut wl, sid, sf_id, 1u32)
                 return
             },
         }
         let sref = ws_subfetch_open(
             mut wl.sched, sid, sf_id, WS_DEFAULT_SUBFETCH_WINDOW_BYTES, WS_DEFAULT_SUBFETCH_WINDOW_BYTES,
         ) ?? {
-            aborts_out.push(PendingJsAbort { sid, subfetch_id: sf_id, code: 2u32 })
+            wl_enqueue_js_abort(mut wl, sid, sf_id, 2u32)
             return
         }
         if !wl_queue_frame(mut wl, sid, OP_FETCH_START, 0u16, patched) {
@@ -549,13 +585,19 @@ priv fn wl_process_fetch_cmd_record(
         }
     } else if k32 == SCHED_EV_FETCH_REQ_BODY {
         let gen = wl_lookup_subfetch(wl.sched, sid, sf_id) ?? { return }
+        if (aux & 0xFFFF0000u32) != 0u32 || (aux & ~0x3u32) != 0u32 {
+            let _ = ws_subfetch_abort(mut wl.sched, sid, sf_id, gen)
+            wl_emit_fetch_abort(mut wl, sid, sf_id, 1u32)
+            wl_enqueue_js_abort(mut wl, sid, sf_id, 1u32)
+            return
+        }
         let flags = (aux & 0xFFFFu32).to_u16()
         if payload.len() > IPC_FETCH_MAX_BODY_CHUNK.to_u64()
             || (payload.len() > 0 && !ws_subfetch_consume_req_credit(mut wl.sched, sid, sf_id, gen, payload.len().to_u32()))
         {
             let _ = ws_subfetch_abort(mut wl.sched, sid, sf_id, gen)
             wl_emit_fetch_abort(mut wl, sid, sf_id, 6u32)
-            aborts_out.push(PendingJsAbort { sid, subfetch_id: sf_id, code: 6u32 })
+            wl_enqueue_js_abort(mut wl, sid, sf_id, 6u32)
             return
         }
         let body_copy: Vec<u8> = Vec.with_capacity(payload.len())
@@ -569,7 +611,7 @@ priv fn wl_process_fetch_cmd_record(
             .Error(_) => {
                 let _ = ws_subfetch_abort(mut wl.sched, sid, sf_id, gen)
                 wl_emit_fetch_abort(mut wl, sid, sf_id, 1u32)
-                aborts_out.push(PendingJsAbort { sid, subfetch_id: sf_id, code: 1u32 })
+                wl_enqueue_js_abort(mut wl, sid, sf_id, 1u32)
                 return
             },
         }
@@ -587,7 +629,7 @@ priv fn wl_process_fetch_cmd_record(
         }
     } else if k32 == SCHED_EV_FETCH_WINDOW {
         let gen = wl_lookup_subfetch(wl.sched, sid, sf_id) ?? { return }
-        if aux == 0u32 || !ws_subfetch_add_res_credit(mut wl.sched, sid, sf_id, gen, aux) {
+        if aux == 0u32 || aux > IPC_FETCH_MAX_WINDOW_DELTA || !ws_subfetch_add_res_credit(mut wl.sched, sid, sf_id, gen, aux) {
             return
         }
         match ipc_encode_fetch_window(IpcFetchWindow { subfetch_id: sf_id, dir: FETCH_WINDOW_DIR_RES, delta: aux }) {
@@ -603,7 +645,7 @@ priv fn wl_process_fetch_cmd_record(
 
 priv fn wl_drain_fetch_cmds(
     mut wl: WorkerLoopState,
-    saw_fetch_ev: bool,
+    _saw_fetch_ev: bool,
     mut ct_scratch: Vec<u8>,
     mut body_scratch: Vec<u8>,
 ) needs { JamRuntimeApi } {
@@ -614,14 +656,12 @@ priv fn wl_drain_fetch_cmds(
         wl.fetch_scratch = Vec.with_capacity(65536)
         for _ in 0..65536 { wl.fetch_scratch.push(0u8) }
     }
-    let aborts: Vec<PendingJsAbort> = []
     let max_cap: u64 = 18u64 + IPC_FETCH_MAX_BODY_CHUNK.to_u64()
-    let retry_grow = saw_fetch_ev
     let more = true
     while more {
         let got = JamRuntimeApi.worker_drain_fetch_cmds(wl.rt, mut wl.fetch_scratch)
         if got == 0u64 {
-            if retry_grow && wl.fetch_scratch.len() < max_cap {
+            if JamRuntimeApi.worker_has_pending_fetch_cmds(wl.rt) != 0 && wl.fetch_scratch.len() < max_cap {
                 let next_cap = wl.fetch_scratch.len() * 4u64
                 if next_cap > max_cap { next_cap = max_cap }
                 let grown: Vec<u8> = Vec.with_capacity(next_cap)
@@ -632,7 +672,6 @@ priv fn wl_drain_fetch_cmds(
             more = false
             break
         }
-        retry_grow = false
         let off: u64 = 0u64
         while off + 18u64 <= got {
             let sid = ipc_u32(wl.fetch_scratch, off)
@@ -644,16 +683,13 @@ priv fn wl_drain_fetch_cmds(
                 break
             }
             wl_process_fetch_cmd_record(
-                mut wl, sid, sf_id, kind, aux, wl.fetch_scratch[off + 18u64..off + 18u64 + plen], mut aborts,
+                mut wl, sid, sf_id, kind, aux, wl.fetch_scratch[off + 18u64..off + 18u64 + plen],
             )
             off += 18u64 + plen
         }
     }
-    let empty: [u8; 0] = []
-    for a in aborts {
-        wl_deliver_fetch_ev(
-            mut wl, a.sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, a.code, empty, mut ct_scratch, mut body_scratch,
-        )
+    if !wl.in_reset {
+        wl_flush_js_aborts(mut wl, mut ct_scratch, mut body_scratch)
     }
 }
 
@@ -682,7 +718,11 @@ priv fn wl_drain_sched_events(
             }
             if ev.kind == SCHED_EV_WAIT_UNTIL_REG {
                 if wl_is_active_stream(wl, ev.stream_id) {
-                    let _ = ws_wait_until_register(mut wl.sched, ev.stream_id, ev.wake_at_ns)
+                    let dl = ev.wake_at_ns
+                    if wl.slot.wall_deadline_ns > 0u64 && (dl == 0u64 || dl > wl.slot.wall_deadline_ns) {
+                        dl = wl.slot.wall_deadline_ns
+                    }
+                    let _ = ws_wait_until_register(mut wl.sched, ev.stream_id, dl)
                 }
                 continue
             }
@@ -1036,7 +1076,10 @@ priv fn wl_begin_response(
     // Cancel pending timers/ops for this stream before entering SendingBody or finishing,
     // unless ctx.waitUntil() is keeping background work alive past the HTTP response.
     if ws_wait_until_pending(wl.sched, sid) == 0u32 {
-        ws_cancel_stream(mut wl.sched, 0, sid)
+        let aborts = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
+        for a in aborts {
+            wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
+        }
         wl.slot.wall_deadline_ns = 0
     }
 
@@ -1064,7 +1107,9 @@ priv fn wl_begin_response(
                 ipc_push_u16(mut wl.tx.data, out_ct_len[0])
                 for j in 0..ct_len { wl.tx.data.push(ct_scratch[j]) }
             }
-            wl.slot.wall_deadline_ns = 0
+            if ws_wait_until_pending(wl.sched, sid) == 0u32 {
+                wl.slot.wall_deadline_ns = 0
+            }
             wl_complete_response_sent(mut wl, sid)
         },
         .SendHeadThenBody => {
@@ -1191,12 +1236,15 @@ priv fn wl_handle_frame(
             let sid = wl.slot.sm.stream_id
             let aborts = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
             let empty: [u8; 0] = []
+            wl.in_reset = true
             for a in aborts {
                 wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
                 wl_deliver_fetch_ev(
                     mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 10u32, empty, mut ct_scratch, mut body_scratch,
                 )
             }
+            wl.in_reset = false
+            wl.pending_js_aborts.clear()
             wl_finish_slot(mut wl, sid)
         }
         return false
@@ -1211,6 +1259,11 @@ priv fn wl_handle_frame(
             .Error(_) => { return false },
         }
         let gen = wl_lookup_subfetch(wl.sched, sid, msg.subfetch_id) ?? { return false }
+        if ws_subfetch_get(wl.sched, sid, msg.subfetch_id, gen) is .Some(st) {
+            if st.res_done {
+                return false
+            }
+        }
         let is_err = (msg.flags & FETCH_RES_FLAG_ERROR) != 0u16
         if is_err || (msg.flags & FETCH_RES_FLAG_NO_BODY) != 0u16 {
             let _ = ws_subfetch_mark_res_done(mut wl.sched, sid, msg.subfetch_id, gen)
@@ -1239,6 +1292,11 @@ priv fn wl_handle_frame(
             .Error(_) => { return false },
         }
         let gen = wl_lookup_subfetch(wl.sched, sid, msg.subfetch_id) ?? { return false }
+        if ws_subfetch_get(wl.sched, sid, msg.subfetch_id, gen) is .Some(st) {
+            if st.res_done {
+                return false
+            }
+        }
         if msg.data.len() > 0 && !ws_subfetch_consume_res_credit(mut wl.sched, sid, msg.subfetch_id, gen, msg.data.len().to_u32()) {
             let _ = ws_subfetch_abort(mut wl.sched, sid, msg.subfetch_id, gen)
             wl_emit_fetch_abort(mut wl, sid, msg.subfetch_id, 8u32)
@@ -1449,11 +1507,14 @@ priv fn wl_compute_poll_timeout_ms(wl: WorkerLoopState) -> i32 needs { JamRuntim
     if ws_has_ready_fetches(wl.sched) {
         return 0
     }
-    if wl.has_qjs && !wl.poisoned_microtasks && JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 {
+    if wl.has_qjs && !wl.poisoned_microtasks && (JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 || JamRuntimeApi.worker_has_pending_fetch_cmds(wl.rt) != 0) {
         return 0
     }
     if wl.slot.sm.phase == .DrainingWaitUntil {
         let now = JamRuntimeApi.now_ns()
+        if ws_wait_until_pending(wl.sched, wl.slot.sm.stream_id) == 0u32 {
+            return 0
+        }
         if ws_stream_can_reset_arena(wl.sched, wl.slot.sm.stream_id, true, now) {
             return 0
         }
@@ -1947,16 +2008,35 @@ priv fn worker_process_loop(
         if wl.slot.sm.phase == .DrainingWaitUntil {
             let sid = wl.slot.sm.stream_id
             let now = JamRuntimeApi.now_ns()
-            let exp_aborts = ws_expire_wait_until(mut wl.sched, 0, sid, now)
-            let empty: [u8; 0] = []
-            for a in exp_aborts {
-                wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 11u32)
-                wl_deliver_fetch_ev(
-                    mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 11u32, empty, mut ct_scratch, mut body_scratch,
-                )
-            }
-            if exp_aborts.len() > 0 || (wl.slot.sm.phase == .DrainingWaitUntil && ws_stream_can_reset_arena(wl.sched, sid, true, now)) {
+            if ws_wait_until_pending(wl.sched, sid) == 0u32 {
+                // waitUntil settled: cancel any leftover unowned sub-fetches/timers and finish slot.
+                let leftover = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
+                let empty: [u8; 0] = []
+                wl.in_reset = true
+                for a in leftover {
+                    wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
+                    wl_deliver_fetch_ev(
+                        mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 10u32, empty, mut ct_scratch, mut body_scratch,
+                    )
+                }
+                wl.in_reset = false
+                wl.pending_js_aborts.clear()
                 wl_finish_slot(mut wl, sid)
+            } else {
+                let exp_aborts = ws_expire_wait_until(mut wl.sched, 0, sid, now)
+                let empty: [u8; 0] = []
+                wl.in_reset = true
+                for a in exp_aborts {
+                    wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 11u32)
+                    wl_deliver_fetch_ev(
+                        mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 11u32, empty, mut ct_scratch, mut body_scratch,
+                    )
+                }
+                wl.in_reset = false
+                wl.pending_js_aborts.clear()
+                if exp_aborts.len() > 0 || (wl.slot.sm.phase == .DrainingWaitUntil && ws_stream_can_reset_arena(wl.sched, sid, true, now)) {
+                    wl_finish_slot(mut wl, sid)
+                }
             }
         }
 

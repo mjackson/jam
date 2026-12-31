@@ -784,6 +784,7 @@ static JSValue op_fetch_req_body(JSContext *ctx, JSValueConst this_val, int argc
     if (argc < 2) return JS_NewInt32(ctx, 0);
     uint32_t sf_id = 0u, flags = 0u;
     if (JS_ToUint32(ctx, &sf_id, argv[0]) < 0 || JS_ToUint32(ctx, &flags, argv[1]) < 0) return JS_EXCEPTION;
+    if ((flags & ~0x3u) != 0u) return JS_NewInt32(ctx, 0);
     uint8_t *ptr = NULL;
     size_t len = 0u;
     JSValue keep = JS_UNDEFINED;
@@ -800,7 +801,7 @@ static JSValue op_fetch_pull_credit(JSContext *ctx, JSValueConst this_val, int a
     if (argc < 2) return JS_NewInt32(ctx, 0);
     uint32_t sf_id = 0u, delta = 0u;
     if (JS_ToUint32(ctx, &sf_id, argv[0]) < 0 || JS_ToUint32(ctx, &delta, argv[1]) < 0) return JS_EXCEPTION;
-    if (sf_id == 0u || delta == 0u) return JS_NewInt32(ctx, 0);
+    if (sf_id == 0u || delta == 0u || delta > 67108864u) return JS_NewInt32(ctx, 0);
     uint32_t ok = jam_qjs_push_fetch_cmd(ctx, (uint16_t)JAM_SCHED_EV_FETCH_WINDOW, sf_id, delta, NULL, 0u);
     return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
 }
