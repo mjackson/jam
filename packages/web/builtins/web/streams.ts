@@ -3135,6 +3135,10 @@
     const s = _wmGet(_rsState, v);
     return s ? !!s.disturbed : false;
   };
+  W.isReadableStreamLocked = (v: any): boolean => {
+    const s = _wmGet(_rsState, v);
+    return s ? s.reader !== undefined : false;
+  };
   W.teeReadableStream = (v: any, cloneForBranch2: boolean): any[] => {
     const s = _wmGet(_rsState, v);
     if (!s) throw new _TypeError("Expected a ReadableStream.");

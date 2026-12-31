@@ -75,6 +75,8 @@
   const _isFormData = W.isFormData;
   const _isReadableStream = W.isReadableStream;
   const _isReadableStreamDisturbed = W.isReadableStreamDisturbed;
+  const _isReadableStreamLocked = W.isReadableStreamLocked;
+  const _staticStreamRaw = new _WeakMap();
   const _rsReaderRead: any = _uncurry(W.ReadableStreamDefaultReader.prototype.read);
   const _rsReaderCancel: any = _uncurry(W.ReadableStreamDefaultReader.prototype.cancel);
   const _rsCtrlProto = (W.g as any).ReadableStreamDefaultController.prototype;
@@ -111,6 +113,7 @@
   const _opsTextEncodeUtf16 = ops.textEncodeUtf16;
   const _opsTextDecoderInit = ops.textDecoderInit;
   const _opsTextDecode = ops.textDecode;
+  const _opsUtf8DecodeSlice = ops.utf8DecodeSlice;
   const _opsSetFetchDeliver = ops.setFetchDeliver;
   const _opsFetchStart = ops.fetchStart;
   const _opsFetchReqBody = ops.fetchReqBody;
@@ -153,43 +156,54 @@
     }
     return s;
   }
+  const _TOKEN_LUT = new _Uint8Array(128);
+  for (let i = 0x30; i <= 0x39; i++) _TOKEN_LUT[i] = 1;
+  for (let i = 0x41; i <= 0x5a; i++) _TOKEN_LUT[i] = 1;
+  for (let i = 0x61; i <= 0x7a; i++) _TOKEN_LUT[i] = 1;
+  const _tokExtra = [0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2a, 0x2b, 0x2d, 0x2e, 0x5e, 0x5f, 0x60, 0x7c, 0x7e];
+  for (let i = 0; i < _tokExtra.length; i++) _TOKEN_LUT[_tokExtra[i]] = 1;
   function asciiLower(s: string): string {
+    const n = s.length;
+    let hasUpper = false;
+    let isAscii = true;
+    for (let i = 0; i < n; i++) {
+      const c = _strCharCodeAt(s, i);
+      if (c >= 0x41 && c <= 0x5a) hasUpper = true;
+      else if (c >= 0x80) { isAscii = false; break; }
+    }
+    if (!hasUpper && isAscii) return s;
+    if (isAscii) return _strToLowerCase(s);
     let out = "";
     let changed = false;
-    for (let i = 0; i < s.length; i++) {
+    for (let i = 0; i < n; i++) {
       const c = _strCharCodeAt(s, i);
-      if (c >= 0x41 && c <= 0x5a) {
-        out += _strFromCharCode(c + 32);
-        changed = true;
-      } else {
-        out += _strFromCharCode(c);
-      }
+      if (c >= 0x41 && c <= 0x5a) { out += _strFromCharCode(c + 32); changed = true; }
+      else out += _strFromCharCode(c);
     }
     return changed ? out : s;
   }
   function asciiUpper(s: string): string {
+    const n = s.length;
+    let hasLower = false;
+    let isAscii = true;
+    for (let i = 0; i < n; i++) {
+      const c = _strCharCodeAt(s, i);
+      if (c >= 0x61 && c <= 0x7a) hasLower = true;
+      else if (c >= 0x80) { isAscii = false; break; }
+    }
+    if (!hasLower && isAscii) return s;
+    if (isAscii) return _strToUpperCase(s);
     let out = "";
     let changed = false;
-    for (let i = 0; i < s.length; i++) {
+    for (let i = 0; i < n; i++) {
       const c = _strCharCodeAt(s, i);
-      if (c >= 0x61 && c <= 0x7a) {
-        out += _strFromCharCode(c - 32);
-        changed = true;
-      } else {
-        out += _strFromCharCode(c);
-      }
+      if (c >= 0x61 && c <= 0x7a) { out += _strFromCharCode(c - 32); changed = true; }
+      else out += _strFromCharCode(c);
     }
     return changed ? out : s;
   }
   function isTokenChar(c: number): boolean {
-    if (c >= 0x30 && c <= 0x39) return true;
-    if (c >= 0x41 && c <= 0x5a) return true;
-    if (c >= 0x61 && c <= 0x7a) return true;
-    return (
-      c === 0x21 || c === 0x23 || c === 0x24 || c === 0x25 || c === 0x26 ||
-      c === 0x27 || c === 0x2a || c === 0x2b || c === 0x2d || c === 0x2e ||
-      c === 0x5e || c === 0x5f || c === 0x60 || c === 0x7c || c === 0x7e
-    );
+    return c < 128 && _TOKEN_LUT[c] === 1;
   }
   function isValidHeaderName(name: string): boolean {
     if (name.length === 0) return false;
@@ -856,6 +870,7 @@
       },
     });
     W.attachResponseStreamPull(rs);
+    _wmSet(_staticStreamRaw, rs, rawHint !== undefined ? rawHint : bytes);
     if (rawHint !== undefined) {
       _defineProperty(rs, "__jamRawBody", {
         value: rawHint,
@@ -881,6 +896,7 @@
       },
     });
     W.attachResponseStreamPull(rs);
+    _wmSet(_staticStreamRaw, rs, s);
     _defineProperty(rs, "__jamRawBody", {
       value: s,
       writable: false,
@@ -907,7 +923,9 @@
       return { stream: null, source: object, contentType: "text/plain;charset=UTF-8", lazyKind: "string", lazyVal: object, rawHint: object };
     }
     if (_isReadableStream(object)) {
-      W.attachResponseStreamPull(object);
+      if (_wmGet(_staticStreamRaw, object) === undefined) {
+        W.attachResponseStreamPull(object);
+      }
       return { stream: object, source: null, contentType: null };
     }
     if (_isBlob(object)) {
@@ -2651,6 +2669,42 @@
     const encodeWireHeaders = (hSt: any): Uint8Array | undefined => {
       if (!hSt || hSt.len === 0) return undefined;
       if (hSt.len === 1 && hSt.items[0].name === "content-type") return undefined;
+      let allAscii = true;
+      let asciiTotal = 2;
+      let asciiCount = 0;
+      for (let i = 0; i < hSt.len; i++) {
+        const nm = hSt.items[i].name;
+        const vl = hSt.items[i].value;
+        const nl = nm.length;
+        const vlen = vl.length;
+        for (let j = 0; j < nl; j++) { if (_strCharCodeAt(nm, j) >= 0x80) { allAscii = false; break; } }
+        if (!allAscii) break;
+        for (let j = 0; j < vlen; j++) { if (_strCharCodeAt(vl, j) >= 0x80) { allAscii = false; break; } }
+        if (!allAscii) break;
+        if (nl > 0xffff || vlen > 0xffff || asciiTotal + 4 + nl + vlen > 16384 || asciiCount >= 256) break;
+        asciiTotal += 4 + nl + vlen;
+        asciiCount++;
+      }
+      if (allAscii) {
+        if (asciiCount === 0) return undefined;
+        const buf = new _Uint8Array(asciiTotal);
+        buf[0] = asciiCount & 0xff;
+        buf[1] = (asciiCount >>> 8) & 0xff;
+        let off = 2;
+        for (let i = 0; i < asciiCount; i++) {
+          const nm = hSt.items[i].name;
+          const vl = hSt.items[i].value;
+          const nl = nm.length;
+          const vlen = vl.length;
+          buf[off++] = nl & 0xff;
+          buf[off++] = (nl >>> 8) & 0xff;
+          buf[off++] = vlen & 0xff;
+          buf[off++] = (vlen >>> 8) & 0xff;
+          for (let j = 0; j < nl; j++) buf[off++] = _strCharCodeAt(nm, j);
+          for (let j = 0; j < vlen; j++) buf[off++] = _strCharCodeAt(vl, j);
+        }
+        return buf;
+      }
       let total = 2;
       const encs = _arrNew();
       let count = 0;
@@ -2680,6 +2734,12 @@
       }
       return buf;
     };
+    const decodeWireStr = (bytes: Uint8Array, start: number, end: number): string => {
+      for (let i = start; i < end; i++) {
+        if (bytes[i] >= 0x80) return utf8Decode(_taSubarray(bytes, start, end));
+      }
+      return _opsUtf8DecodeSlice(bytes, start, end);
+    };
     const decodeWireHeadersInto = (hSt: any, rawBuf: any): void => {
       if (!_isArrayBuffer(rawBuf)) return;
       const bytes = new _Uint8Array(rawBuf);
@@ -2693,9 +2753,9 @@
         const vlen = bytes[off + 2] | (bytes[off + 3] << 8);
         off += 4;
         if (off + nlen + vlen > blen) break;
-        const name = utf8Decode(_taSubarray(bytes, off, off + nlen));
+        const name = decodeWireStr(bytes, off, off + nlen);
         off += nlen;
-        const value = utf8Decode(_taSubarray(bytes, off, off + vlen));
+        const value = decodeWireStr(bytes, off, off + vlen);
         off += vlen;
         if (isValidHeaderName(name) && isValidHeaderValue(value)) {
           _arrSet(hSt.items, hSt.len++, { name: asciiLower(name), value: normalizeHeaderValue(value) });
@@ -2806,12 +2866,21 @@
           out.body = "";
         } else if (bo.rawHint !== undefined) {
           out.body = bo.rawHint;
-        } else if (bo.stream && typeof bo.stream === "object" && _hasOwn(bo.stream, "__jamStreamPull")) {
-          const pullFn = bo.stream.__jamStreamPull;
-          if (typeof pullFn === "function") {
-            out.isStream = true;
-            out.streamObj = bo.stream;
-            out.pullFn = pullFn;
+        } else if (bo.stream && typeof bo.stream === "object") {
+          const sr = _wmGet(_staticStreamRaw, bo.stream);
+          if (sr !== undefined && !_isReadableStreamDisturbed(bo.stream) && !_isReadableStreamLocked(bo.stream)) {
+            out.body = sr;
+            return out;
+          }
+          if (_hasOwn(bo.stream, "__jamStreamPull")) {
+            const pullFn = bo.stream.__jamStreamPull;
+            if (typeof pullFn === "function") {
+              out.isStream = true;
+              out.streamObj = bo.stream;
+              out.pullFn = pullFn;
+            } else {
+              out.body = "";
+            }
           } else {
             out.body = "";
           }
@@ -2842,19 +2911,38 @@
         let bodyVal: any = _hasOwn(res, "__jamRawBody") ? res.__jamRawBody : undefined;
         if (bodyVal === undefined) {
           bodyVal = res.body;
-          if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function") && _hasOwn(bodyVal, "__jamRawBody")) {
-            const raw2 = bodyVal.__jamRawBody;
-            if (raw2 !== undefined) bodyVal = raw2;
+          if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function")) {
+            const sr0 = _wmGet(_staticStreamRaw, bodyVal);
+            if (sr0 !== undefined) {
+              if (!_isReadableStreamDisturbed(bodyVal) && !_isReadableStreamLocked(bodyVal)) {
+                out.status = status;
+                out.ct = ct;
+                out.body = sr0;
+                return out;
+              }
+            } else if (_hasOwn(bodyVal, "__jamRawBody")) {
+              const raw2 = bodyVal.__jamRawBody;
+              if (raw2 !== undefined) bodyVal = raw2;
+            }
           }
         }
         out.status = status;
         out.ct = ct;
-        if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function") && _hasOwn(bodyVal, "__jamStreamPull")) {
-          const pullFn = bodyVal.__jamStreamPull;
-          if (typeof pullFn === "function") {
-            out.isStream = true;
-            out.streamObj = bodyVal;
-            out.pullFn = pullFn;
+        if (bodyVal !== null && (typeof bodyVal === "object" || typeof bodyVal === "function")) {
+          const sr = _wmGet(_staticStreamRaw, bodyVal);
+          if (sr !== undefined && !_isReadableStreamDisturbed(bodyVal) && !_isReadableStreamLocked(bodyVal)) {
+            out.body = sr;
+            return out;
+          }
+          if (_hasOwn(bodyVal, "__jamStreamPull")) {
+            const pullFn = bodyVal.__jamStreamPull;
+            if (typeof pullFn === "function") {
+              out.isStream = true;
+              out.streamObj = bodyVal;
+              out.pullFn = pullFn;
+            } else {
+              out.body = bodyVal;
+            }
           } else {
             out.body = bodyVal;
           }

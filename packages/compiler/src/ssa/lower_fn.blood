@@ -39,6 +39,13 @@ pub struct SsaClassEnv {
     pub private_vals: Vec<str> = []
 }
 
+@derive(Copy)
+pub struct SsaDirectFnInfo {
+    pub fn_id: u64
+    pub js_param_count: u64
+    pub has_this: bool
+}
+
 pub struct SsaFnEnv {
     pub is_arrow: bool = false
     pub is_derived_ctor: bool = false
@@ -57,6 +64,9 @@ pub struct SsaFnEnv {
     pub declared_set: Set<str> = Set.new()
     pub mutated_in_fn: Set<str> = Set.new()
     pub fn_name_to_id: Map<str, u64> = Map.new()
+    pub direct_fns: Map<str, SsaDirectFnInfo> = Map.new()
+    pub unsafe_direct_fns: Set<str> = Set.new()
+    pub has_eval_or_with: bool = false
     pub active_super_ctor_name: str = ""
     pub active_super_is_static: bool = false
     pub active_super_called_name: str = ""
@@ -1919,6 +1929,33 @@ priv fn fn_lower_call(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.Node
             return dst
         }
     }
+    if ck == .Identifier && spread_arr is .None {
+        let fname = ssa_node_name(ctx, callee_node)
+        if env.direct_fns.lookup(fname) is .Some(dinfo)
+            && dinfo.fn_id < ctx.mod_out.functions.len()
+            && args.len() <= dinfo.js_param_count
+            && ssa_lookup_local(ctx, fname).is_none()
+            && env.cell_slots.lookup(fname).is_none()
+            && env.mod_export_cells.lookup(fname).is_none()
+            && env.mod_import_cells.lookup(fname).is_none()
+            && !env.boxed_names.contains(fname)
+            && !env.mutated_in_fn.contains(fname)
+        {
+            while args.len() < dinfo.js_param_count {
+                args.push(ssa_emit_undef(mut ctx))
+            }
+            let call_args: Vec<u64> = if dinfo.has_this {
+                let ca: Vec<u64> = [ssa_emit_undef(mut ctx)]
+                for a in args { ca.push(a) }
+                ca
+            } else {
+                move args
+            }
+            let dst = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .CallDirect { dst, fn_id: dinfo.fn_id, args: move call_args, tv: ssa_dyn_tv() })
+            return dst
+        }
+    }
     let callee = fn_lower_expr(mut ctx, mut env, callee_node)
     let this_val = ssa_emit_undef(mut ctx)
     if spread_arr is .Some(sarr) {
@@ -3611,6 +3648,7 @@ pub fn fn_lower_callable(
         pending_derived_fields: if is_derived_ctor { preamble_fields.clone() } else { [] },
         mod_export_cells: env.mod_export_cells.clone(),
         mod_import_cells: env.mod_import_cells.clone(),
+        direct_fns: env.direct_fns.clone(),
         in_module_top: false,
         cjs_mode: env.cjs_mode,
     }
@@ -4048,8 +4086,166 @@ priv fn fn_lower_ts_namespace_decl(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node
     ns_obj
 }
 
+priv fn fn_ast_uses_this(tree: jam_ts.SyntaxTree, fn_node: jam_ts.NodeId) -> bool {
+    let stack: Vec<jam_ts.NodeId> = []
+    for c in jam_ts.node_children(tree, fn_node) { stack.push(c) }
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        let k = jam_ts.node_kind(tree, cur)
+        if k == .ThisKeyword { return true }
+        if k is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration {
+            continue
+        }
+        for c in jam_ts.node_children(tree, cur) { stack.push(c) }
+    }
+    false
+}
+
+priv fn fn_unwrap_parens(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> jam_ts.NodeId {
+    let cur = node
+    for _ in 0..16 {
+        if jam_ts.node_kind(tree, cur) == .ParenthesizedExpression && jam_ts.node_has_children(tree, cur) {
+            cur = jam_ts.node_first_child(tree, cur)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn fn_mark_pattern_idents(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId, mut unsafe_set: Set<str>) {
+    let ds: Vec<jam_ts.NodeId> = [root]
+    while !ds.is_empty() {
+        let p = ds.pop() ?? break
+        if jam_ts.node_kind(tree, p) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, p)
+            if !nm.is_empty() { unsafe_set.insert(nm) }
+        }
+        for ch in jam_ts.node_children(tree, p) { ds.push(ch) }
+    }
+}
+
+priv fn fn_scan_module_direct_safety(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId) -> (Set<str>, bool) {
+    let unsafe_set: Set<str> = Set.new()
+    let fn_seen: Set<str> = Set.new()
+    let has_eval_with = false
+    for stmt in jam_ts.node_children(tree, root) {
+        let sk = jam_ts.node_kind(tree, stmt)
+        if sk == .FunctionDeclaration {
+            for ci in 0..jam_ts.node_child_count(tree, stmt) {
+                let id_n = jam_ts.node_child(tree, stmt, ci)
+                if jam_ts.node_kind(tree, id_n) == .Identifier {
+                    let nm = jam_ts.node_spelling(text, tree, id_n)
+                    if !nm.is_empty() {
+                        if fn_seen.contains(nm) { unsafe_set.insert(nm.clone()) } else { fn_seen.insert(nm) }
+                    }
+                    break
+                }
+            }
+        } else if sk is .ClassDeclaration | .EnumDeclaration {
+            for ci in 0..jam_ts.node_child_count(tree, stmt) {
+                let id_n = jam_ts.node_child(tree, stmt, ci)
+                if jam_ts.node_kind(tree, id_n) == .Identifier {
+                    let nm = jam_ts.node_spelling(text, tree, id_n)
+                    if !nm.is_empty() { unsafe_set.insert(nm) }
+                    break
+                }
+            }
+        } else if sk == .VariableStatement {
+            for vc in jam_ts.node_children(tree, stmt) {
+                if jam_ts.node_kind(tree, vc) == .VariableDeclarationList {
+                    for decl in jam_ts.node_children(tree, vc) {
+                        if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                            fn_mark_pattern_idents(text, tree, jam_ts.node_child(tree, decl, 0u64), mut unsafe_set)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let stack: Vec<jam_ts.NodeId> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        let k = jam_ts.node_kind(tree, cur)
+        if k == .WithStatement {
+            has_eval_with = true
+        } else if k == .FunctionDeclaration && cur != root {
+            for ci in 0..jam_ts.node_child_count(tree, cur) {
+                let id_n = jam_ts.node_child(tree, cur, ci)
+                if jam_ts.node_kind(tree, id_n) == .Identifier {
+                    let nm = jam_ts.node_spelling(text, tree, id_n)
+                    if !nm.is_empty() && fn_seen.contains(nm) {
+                        // Top-level FunctionDeclarations appear once; any nested duplicate marks unsafe.
+                        let is_top = false
+                        for st in jam_ts.node_children(tree, root) {
+                            if st == cur { is_top = true; break }
+                        }
+                        if !is_top { unsafe_set.insert(nm) }
+                    }
+                    break
+                }
+            }
+        } else if k is .ForOfStatement | .ForInStatement && jam_ts.node_has_children(tree, cur) {
+            let lhs = fn_unwrap_parens(tree, jam_ts.node_first_child(tree, cur))
+            if jam_ts.node_kind(tree, lhs) == .VariableDeclarationList {
+                for decl in jam_ts.node_children(tree, lhs) {
+                    if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                        fn_mark_pattern_idents(text, tree, jam_ts.node_child(tree, decl, 0u64), mut unsafe_set)
+                    }
+                }
+            } else {
+                fn_mark_pattern_idents(text, tree, lhs, mut unsafe_set)
+            }
+        } else if k == .CallExpression && jam_ts.node_has_children(tree, cur) {
+            let cal = fn_unwrap_parens(tree, jam_ts.node_first_child(tree, cur))
+            if jam_ts.node_kind(tree, cal) == .Identifier && jam_ts.node_spelling(text, tree, cal) == "eval" {
+                has_eval_with = true
+            }
+        } else if k == .BinaryExpression && jam_ts.node_child_count(tree, cur) >= 3u64 {
+            let op_k = jam_ts.node_kind(tree, jam_ts.node_child(tree, cur, 1u64))
+            if op_k is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+                .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+                .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+                .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+                .GreaterThanGreaterThanGreaterThanEqualsToken |
+                .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken {
+                let lhs = fn_unwrap_parens(tree, jam_ts.node_first_child(tree, cur))
+                if jam_ts.node_kind(tree, lhs) == .Identifier {
+                    let nm = jam_ts.node_spelling(text, tree, lhs)
+                    if !nm.is_empty() { unsafe_set.insert(nm) }
+                } else if jam_ts.node_kind(tree, lhs) is .ObjectLiteralExpression | .ArrayLiteralExpression {
+                    fn_mark_pattern_idents(text, tree, lhs, mut unsafe_set)
+                }
+            }
+        } else if k is .PrefixUnaryExpression | .PostfixUnaryExpression && jam_ts.node_has_children(tree, cur) {
+            let op = jam_ts.node_op(tree, cur)
+            if op is .Increment | .Decrement {
+                let inner = fn_unwrap_parens(tree, jam_ts.node_first_child(tree, cur))
+                if jam_ts.node_kind(tree, inner) == .Identifier {
+                    let nm = jam_ts.node_spelling(text, tree, inner)
+                    if !nm.is_empty() { unsafe_set.insert(nm) }
+                }
+            }
+        }
+        for c in jam_ts.node_children(tree, cur) { stack.push(c) }
+    }
+    (move unsafe_set, has_eval_with)
+}
+
+/// Initialize module-top `unsafe_direct_fns` and `has_eval_or_with` before hoisting top-level functions.
+pub fn fn_init_module_direct_safety(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId, mut env: SsaFnEnv) {
+    let (us, ew) = fn_scan_module_direct_safety(text, tree, root)
+    env.unsafe_direct_fns = move us
+    env.has_eval_or_with = ew
+}
+
 /// Hoist direct `FunctionDeclaration` children inside a block/module before executing statements.
 pub fn fn_hoist_block_decls(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, block_node: jam_ts.NodeId) {
+    if env.in_module_top {
+        let (us, ew) = fn_scan_module_direct_safety(ctx.text, ctx.tree, block_node)
+        env.unsafe_direct_fns = move us
+        env.has_eval_or_with = ew
+    }
     let n = jam_ts.node_child_count(ctx.tree, block_node)
     for i in 0..n {
         let ch = jam_ts.node_child(ctx.tree, block_node, i)
@@ -4086,6 +4282,23 @@ pub fn ssa_lower_function_decl(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: ja
     let fv = fn_lower_callable(mut ctx, mut env, node, false, fn_name.clone(), [], [], false)
     if !fn_name.is_empty() {
         env.fn_name_to_id.insert(fn_name.clone(), fn_id)
+        if env.in_module_top
+            && !env.has_eval_or_with
+            && !env.unsafe_direct_fns.contains(fn_name)
+            && env.mod_export_cells.lookup(fn_name).is_none()
+            && env.mod_import_cells.lookup(fn_name).is_none()
+            && fn_id < ctx.mod_out.functions.len()
+        {
+            let lf = ctx.mod_out.functions[fn_id]
+            let no_args_rest = lf.blocks.is_empty() || (!lf.blocks[0].label.contains(".args") && !lf.blocks[0].label.contains(".rest_"))
+            if !lf.is_generator && lf.capture_count == 0u64 && !lf.has_new_target && no_args_rest && !fn_ast_uses_this(ctx.tree, node) {
+                env.direct_fns.insert(fn_name.clone(), SsaDirectFnInfo {
+                    fn_id,
+                    js_param_count: lf.js_param_count,
+                    has_this: lf.has_this,
+                })
+            }
+        }
         let _ = fn_declare_and_init_var(mut ctx, mut env, fn_name, fv, false)
     }
     fv

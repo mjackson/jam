@@ -30,7 +30,6 @@
   const _defineWebMethod = W.defineWebMethod;
   const _toUSVString = W.toUSVString;
   const _createWebIteratorPrototype = W.createWebIteratorPrototype;
-  const _decodeUtf8Slice = W.decodeUtf8Slice;
   const _readU32Le = W.readU32Le;
 
   const _opsUrlParse = ops.urlParse;
@@ -39,6 +38,7 @@
   const _opsUrlspParse = ops.urlspParse;
   const _opsUrlspSerialize = ops.urlspSerialize;
   const _opsUrlspSort = ops.urlspSort;
+  const _opsUtf8DecodeSlice = ops.utf8DecodeSlice;
 
   const FIELD_HREF = 0;
   const FIELD_PROTOCOL = 1;
@@ -111,7 +111,7 @@
         _arrSet(out, i, "");
         break;
       }
-      _arrSet(out, i, _decodeUtf8Slice(packed, off, off + flen));
+      _arrSet(out, i, _opsUtf8DecodeSlice(packed, off, off + flen));
       off += flen;
     }
     return out;
@@ -129,13 +129,13 @@
       const klen = _readU32Le(packed, off);
       off += 4;
       if (off + klen > plen) break;
-      const k = _decodeUtf8Slice(packed, off, off + klen);
+      const k = _opsUtf8DecodeSlice(packed, off, off + klen);
       off += klen;
       if (off + 4 > plen) break;
       const vlen = _readU32Le(packed, off);
       off += 4;
       if (off + vlen > plen) break;
-      const v = _decodeUtf8Slice(packed, off, off + vlen);
+      const v = _opsUtf8DecodeSlice(packed, off, off + vlen);
       off += vlen;
       _arrSet(pairs, outIdx++, [k, v]);
     }
@@ -600,17 +600,11 @@
   const _urlState = new _WeakMap();
 
   function initUrlState(self: any, packed: Uint8Array): void {
-    const parts = decodeUrlParts(packed);
-    const pairs = decodePairs(_opsUrlspParse(parts[9]));
-    const st: any = {
-      parts,
+    _wmSet(_urlState, self, {
+      parts: decodeUrlParts(packed),
       searchParams: null,
       spState: null,
-    };
-    const sp = new URLSearchParams(_uspToken, pairs, st);
-    st.searchParams = sp;
-    st.spState = _wmGet(_uspState, sp);
-    _wmSet(_urlState, self, st);
+    });
   }
 
   function URL(this: any): void {
@@ -700,7 +694,7 @@
           return;
         }
         st.parts = decodeUrlParts(packed);
-        if (fieldId === FIELD_HREF || fieldId === FIELD_SEARCH) {
+        if (st.spState !== null && (fieldId === FIELD_HREF || fieldId === FIELD_SEARCH)) {
           replacePairsInPlace(st.spState.pairs, decodePairs(_opsUrlspParse(st.parts[9])));
         }
       }
@@ -724,6 +718,13 @@
   _defineWebGetter(URL.prototype, "searchParams", function (this: any): any {
     const st = _wmGet(_urlState, this);
     if (st === undefined) throw new _TypeError("Illegal invocation");
+    if (st.searchParams === null) {
+      const q = st.parts[9];
+      const pairs = q.length > 0 ? decodePairs(_opsUrlspParse(q)) : [];
+      const sp = new URLSearchParams(_uspToken, pairs, st);
+      st.searchParams = sp;
+      st.spState = _wmGet(_uspState, sp);
+    }
     return st.searchParams;
   });
   defineUrlField("hash", 10, FIELD_HASH);

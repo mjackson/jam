@@ -66860,20 +66860,10 @@ JSValue JS_AotRtOp(
         return arr;
     }
     case 25u: { /* PROMISE_THEN(val, on_fulfill, argv[0]=on_reject) */
-        JSValue g = JS_GetGlobalObject(ctx);
-        JSValue p_ctor = JS_GetPropertyStr(ctx, g, "Promise");
-        JS_FreeValue(ctx, g);
-        if (JS_IsException(p_ctor)) return p_ctor;
-        JSAtom res_atom = JS_NewAtom(ctx, "resolve");
-        JSValue p = JS_Invoke(ctx, p_ctor, res_atom, 1, (JSValueConst *)&a0);
-        JS_FreeAtom(ctx, res_atom);
-        JS_FreeValue(ctx, p_ctor);
+        JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, (JSValueConst *)&a0, 0);
         if (JS_IsException(p)) return p;
-        JSValue then_fn = JS_GetProperty(ctx, p, JS_ATOM_then);
-        if (JS_IsException(then_fn)) { JS_FreeValue(ctx, p); return then_fn; }
-        JSValue targs[2] = { a1, (argc > 0 && argv) ? argv[0] : JS_UNDEFINED };
-        JSValue res = JS_Call(ctx, then_fn, p, (argc > 0) ? 2 : 1, targs);
-        JS_FreeValue(ctx, then_fn);
+        JSValue on_rej = (argc > 0 && argv) ? argv[0] : JS_UNDEFINED;
+        JSValue res = JS_PromiseThen(ctx, p, a1, on_rej);
         JS_FreeValue(ctx, p);
         return res;
     }

@@ -263,6 +263,21 @@ static JSValue op_dom_exception_code(JSContext *ctx, JSValueConst this_val, int 
     return JS_NewUint32(ctx, code);
 }
 
+static JSValue op_utf8_decode_slice(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_NewStringLen(ctx, "", 0);
+    uint32_t start = 0u, end = 0u;
+    if (JS_ToUint32(ctx, &start, argv[1]) < 0 || JS_ToUint32(ctx, &end, argv[2]) < 0) return JS_EXCEPTION;
+    uint8_t *ptr = NULL; size_t len = 0u; JSValue keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[0], 0, &ptr, &len, &keep);
+    if (JS_IsException(err)) return err;
+    JSValue res = (start <= end && (size_t)end <= len && (end == start || ptr != NULL))
+        ? JS_NewStringLen(ctx, end > start ? (const char *)(ptr + start) : "", (size_t)(end - start))
+        : JS_ThrowRangeError(ctx, "utf8DecodeSlice bounds");
+    JS_FreeValue(ctx, keep);
+    return res;
+}
+
 static JSValue op_url_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1) return JS_NULL;
@@ -270,41 +285,17 @@ static JSValue op_url_parse(JSContext *ctx, JSValueConst this_val, int argc, JSV
     const char *in_cs = JS_ToCStringLen(ctx, &in_len, argv[0]);
     if (!in_cs) return JS_EXCEPTION;
     uint32_t has_base = (argc >= 3 && JS_ToBool(ctx, argv[1]) > 0) ? 1u : 0u;
-    const char *base_cs = NULL;
-    if (has_base) {
-        base_cs = JS_ToCStringLen(ctx, &base_len, argv[2]);
-        if (!base_cs) {
-            JS_FreeCString(ctx, in_cs);
-            return JS_EXCEPTION;
-        }
-    }
-    uint8_t stack[WEB_OPS_STACK_CAP];
-    uint8_t *buf = stack;
-    size_t cap = sizeof(stack);
-    uint64_t olen = 0u;
-    int32_t rc = jam_web_url_parse(
-        (const uint8_t *)in_cs, in_len, has_base,
-        base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len,
-        buf, cap, &olen, 1u
-    );
-    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
-        if (base_cs) JS_FreeCString(ctx, base_cs);
-        JS_FreeCString(ctx, in_cs);
-        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
-    }
+    const char *base_cs = has_base ? JS_ToCStringLen(ctx, &base_len, argv[2]) : NULL;
+    if (has_base && !base_cs) { JS_FreeCString(ctx, in_cs); return JS_EXCEPTION; }
+    uint8_t stack[WEB_OPS_STACK_CAP], *buf = stack; size_t cap = sizeof(stack); uint64_t olen = 0u;
+    const uint8_t *bp = base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"";
+    int32_t rc = jam_web_url_parse((const uint8_t *)in_cs, in_len, has_base, bp, base_len, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) { if (base_cs) JS_FreeCString(ctx, base_cs); JS_FreeCString(ctx, in_cs); return JS_ThrowRangeError(ctx, "web op output exceeds maximum size"); }
     if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
-        if (!buf) {
-            if (base_cs) JS_FreeCString(ctx, base_cs);
-            JS_FreeCString(ctx, in_cs);
-            return JS_ThrowOutOfMemory(ctx);
-        }
+        if (!buf) { if (base_cs) JS_FreeCString(ctx, base_cs); JS_FreeCString(ctx, in_cs); return JS_ThrowOutOfMemory(ctx); }
         cap = (size_t)olen;
-        rc = jam_web_url_parse(
-            (const uint8_t *)in_cs, in_len, has_base,
-            base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len,
-            buf, cap, &olen, 1u
-        );
+        rc = jam_web_url_parse((const uint8_t *)in_cs, in_len, has_base, bp, base_len, buf, cap, &olen, 1u);
     }
     if (base_cs) JS_FreeCString(ctx, base_cs);
     JS_FreeCString(ctx, in_cs);
@@ -320,18 +311,9 @@ static JSValue op_url_can_parse(JSContext *ctx, JSValueConst this_val, int argc,
     const char *in_cs = JS_ToCStringLen(ctx, &in_len, argv[0]);
     if (!in_cs) return JS_EXCEPTION;
     uint32_t has_base = (argc >= 3 && JS_ToBool(ctx, argv[1]) > 0) ? 1u : 0u;
-    const char *base_cs = NULL;
-    if (has_base) {
-        base_cs = JS_ToCStringLen(ctx, &base_len, argv[2]);
-        if (!base_cs) {
-            JS_FreeCString(ctx, in_cs);
-            return JS_EXCEPTION;
-        }
-    }
-    int32_t ok = jam_web_url_can_parse(
-        (const uint8_t *)in_cs, in_len, has_base,
-        base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len
-    );
+    const char *base_cs = has_base ? JS_ToCStringLen(ctx, &base_len, argv[2]) : NULL;
+    if (has_base && !base_cs) { JS_FreeCString(ctx, in_cs); return JS_EXCEPTION; }
+    int32_t ok = jam_web_url_can_parse((const uint8_t *)in_cs, in_len, has_base, base_cs ? (const uint8_t *)base_cs : (const uint8_t *)"", base_len);
     if (base_cs) JS_FreeCString(ctx, base_cs);
     JS_FreeCString(ctx, in_cs);
     return JS_NewBool(ctx, ok != 0);
@@ -340,48 +322,23 @@ static JSValue op_url_can_parse(JSContext *ctx, JSValueConst this_val, int argc,
 static JSValue op_url_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 3) return JS_NULL;
-    uint32_t field_id = 0u;
-    if (JS_ToUint32(ctx, &field_id, argv[0]) < 0) return JS_EXCEPTION;
+    uint32_t field_id = 0u; if (JS_ToUint32(ctx, &field_id, argv[0]) < 0) return JS_EXCEPTION;
     size_t href_len = 0u, val_len = 0u;
     const char *href_cs = JS_ToCStringLen(ctx, &href_len, argv[1]);
     if (!href_cs) return JS_EXCEPTION;
     const char *val_cs = JS_ToCStringLen(ctx, &val_len, argv[2]);
-    if (!val_cs) {
-        JS_FreeCString(ctx, href_cs);
-        return JS_EXCEPTION;
-    }
-    uint8_t stack[WEB_OPS_STACK_CAP];
-    uint8_t *buf = stack;
-    size_t cap = sizeof(stack);
-    uint64_t olen = 0u;
-    int32_t rc = jam_web_url_set(
-        field_id,
-        ops_safe_cp((const uint8_t *)href_cs, href_len), href_len,
-        ops_safe_cp((const uint8_t *)val_cs, val_len), val_len,
-        buf, cap, &olen, 1u
-    );
-    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
-        JS_FreeCString(ctx, val_cs);
-        JS_FreeCString(ctx, href_cs);
-        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
-    }
+    if (!val_cs) { JS_FreeCString(ctx, href_cs); return JS_EXCEPTION; }
+    uint8_t stack[WEB_OPS_STACK_CAP], *buf = stack; size_t cap = sizeof(stack); uint64_t olen = 0u;
+    const uint8_t *hp = ops_safe_cp((const uint8_t *)href_cs, href_len), *vp = ops_safe_cp((const uint8_t *)val_cs, val_len);
+    int32_t rc = jam_web_url_set(field_id, hp, href_len, vp, val_len, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) { JS_FreeCString(ctx, val_cs); JS_FreeCString(ctx, href_cs); return JS_ThrowRangeError(ctx, "web op output exceeds maximum size"); }
     if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
-        if (!buf) {
-            JS_FreeCString(ctx, val_cs);
-            JS_FreeCString(ctx, href_cs);
-            return JS_ThrowOutOfMemory(ctx);
-        }
+        if (!buf) { JS_FreeCString(ctx, val_cs); JS_FreeCString(ctx, href_cs); return JS_ThrowOutOfMemory(ctx); }
         cap = (size_t)olen;
-        rc = jam_web_url_set(
-            field_id,
-            ops_safe_cp((const uint8_t *)href_cs, href_len), href_len,
-            ops_safe_cp((const uint8_t *)val_cs, val_len), val_len,
-            buf, cap, &olen, 1u
-        );
+        rc = jam_web_url_set(field_id, hp, href_len, vp, val_len, buf, cap, &olen, 1u);
     }
-    JS_FreeCString(ctx, val_cs);
-    JS_FreeCString(ctx, href_cs);
+    JS_FreeCString(ctx, val_cs); JS_FreeCString(ctx, href_cs);
     JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NULL;
     if (buf != stack) js_free(ctx, buf);
     return res;
@@ -393,21 +350,12 @@ static JSValue op_urlsp_parse(JSContext *ctx, JSValueConst this_val, int argc, J
     size_t in_len = 0u;
     const char *in_cs = JS_ToCStringLen(ctx, &in_len, argv[0]);
     if (!in_cs) return JS_EXCEPTION;
-    uint8_t stack[WEB_OPS_STACK_CAP];
-    uint8_t *buf = stack;
-    size_t cap = sizeof(stack);
-    uint64_t olen = 0u;
+    uint8_t stack[WEB_OPS_STACK_CAP], *buf = stack; size_t cap = sizeof(stack); uint64_t olen = 0u;
     int32_t rc = jam_web_urlsp_parse((const uint8_t *)in_cs, in_len, buf, cap, &olen, 1u);
-    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
-        JS_FreeCString(ctx, in_cs);
-        return JS_ThrowRangeError(ctx, "web op output exceeds maximum size");
-    }
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) { JS_FreeCString(ctx, in_cs); return JS_ThrowRangeError(ctx, "web op output exceeds maximum size"); }
     if (rc == -2 && olen > cap) {
         buf = (uint8_t *)js_malloc(ctx, (size_t)olen);
-        if (!buf) {
-            JS_FreeCString(ctx, in_cs);
-            return JS_ThrowOutOfMemory(ctx);
-        }
+        if (!buf) { JS_FreeCString(ctx, in_cs); return JS_ThrowOutOfMemory(ctx); }
         cap = (size_t)olen;
         rc = jam_web_urlsp_parse((const uint8_t *)in_cs, in_len, buf, cap, &olen, 1u);
     }
@@ -855,6 +803,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("pushLog", 2, op_push_log),
     JS_CFUNC_DEF("domExceptionCode", 1, op_dom_exception_code),
     JS_CFUNC_DEF("urlParse", 3, op_url_parse),
+    JS_CFUNC_DEF("utf8DecodeSlice", 3, op_utf8_decode_slice),
     JS_CFUNC_DEF("urlCanParse", 3, op_url_can_parse),
     JS_CFUNC_DEF("urlSet", 3, op_url_set),
     JS_CFUNC_DEF("urlspParse", 1, op_urlsp_parse),
