@@ -1,0 +1,443 @@
+namespace jam_compiler
+
+// ShapeLayout planner converting structural TS object/interface/class types into
+// naturally aligned, overflow-safe `FieldSlot` layouts (reusing `sema_layout_shape`)
+// and assigning consecutive shape IDs (`UnionRange`) for discriminated unions and
+// class hierarchies so Task 3.2 can emit single integer range checks.
+
+pub struct UnionVariantShape {
+    pub tag_text: str
+    pub variant_type: SemTypeId
+    pub shape_id: u64
+}
+
+pub struct DiscriminatedUnionPlan {
+    pub union_id: u64
+    pub union_type: SemTypeId
+    pub tag_field: str
+    pub range: UnionRange
+    pub variants: Vec<UnionVariantShape> = []
+}
+
+pub struct ClassHierarchyPlan {
+    pub root_class: str
+    pub range: UnionRange
+    pub class_ranges: Map<str, UnionRange> = Map.new()
+    pub class_shape_ids: Map<str, u64> = Map.new()
+}
+
+pub struct ShapePlanner {
+    pub shapes: Vec<ShapeLayout> = []
+    pub type_to_shape: Map<u32, u64> = Map.new()
+    pub class_to_shape: Map<str, u64> = Map.new()
+    pub union_ranges: Map<u64, UnionRange> = Map.new()
+    pub union_plans: Vec<DiscriminatedUnionPlan> = []
+    pub union_type_to_id: Map<u32, u64> = Map.new()
+    pub class_ranges: Map<str, UnionRange> = Map.new()
+}
+
+pub fn shape_planner_new() -> ShapePlanner {
+    ShapePlanner {}
+}
+
+/// Map a semantic `SemTypeId` to its packed `FieldSlotKind`.
+/// Optional fields always stay `.JsVal` so `undefined` is never mis-unboxed.
+pub fn sem_field_slot_kind(
+    tbl: SemTypeTable,
+    type_to_shape: Map<u32, u64>,
+    ty: SemTypeId,
+    optional: bool,
+) -> FieldSlotKind {
+    if optional { return .JsVal }
+    let cur = ty
+    for _ in 0..8 {
+        if type_to_shape.lookup(cur.raw) is .Some(sid) {
+            return .ObjRef { shape_id: sid }
+        }
+        match sem_type_get(tbl, cur) {
+            .Alias { def } if def.type_params.is_empty() => { cur = def.target },
+            .TypeRef { name, args } if args.is_empty() => {
+                if tbl.type_id_by_name.lookup(name) is .Some(nid) {
+                    if nid.raw == cur.raw { return .JsVal }
+                    cur = nid
+                } else {
+                    return .JsVal
+                }
+            },
+            .Prim { kind: .Bool } | .LitBool { .. } => return .Bool,
+            .Prim { kind: .I32 } => return .I32,
+            .LitNum { is_i32, .. } => return if is_i32 { .F64 } else { .F64 },
+            .Prim { kind: .F64 } | .Prim { kind: .Number } => return .F64,
+            .Prim { kind: .String } | .LitStr { .. } => return .Str,
+            _ => return .JsVal,
+        }
+    }
+    .JsVal
+}
+
+/// Sort field `(name, kind)` definitions for minimal internal padding:
+/// descending natural alignment (8 -> 4 -> 1), then deterministic ascending name.
+priv fn sp_sort_field_defs(mut defs: Vec<(str, FieldSlotKind)>) {
+    let n = defs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = defs[i].clone()
+        let (_, cur_al) = field_slot_size_align(cur.1)
+        let j = i
+        while j > 0u64 {
+            let (_, prev_al) = field_slot_size_align(defs[j - 1u64].1)
+            let swap = if prev_al != cur_al {
+                prev_al < cur_al
+            } else {
+                defs[j - 1u64].0 > cur.0
+            }
+            if !swap { break }
+            defs[j] = defs[j - 1u64].clone()
+            j -= 1u64
+        }
+        defs[j] = move cur
+        i += 1u64
+    }
+}
+
+/// Compute a naturally aligned `ShapeLayout` from `SemProp`s using `sema_layout_shape`
+/// (checked `u64` arithmetic guarantees zero offset/size overflow).
+pub fn sp_layout_from_props(
+    tbl: SemTypeTable,
+    type_to_shape: Map<u32, u64>,
+    id: u64,
+    name: str,
+    props: [SemProp],
+    is_sealed: bool,
+) -> ShapeLayout {
+    let defs: Vec<(str, FieldSlotKind)> = []
+    for p in props {
+        let kind = sem_field_slot_kind(tbl, type_to_shape, p.ty, p.optional)
+        defs.push((p.name.clone(), kind))
+    }
+    sp_sort_field_defs(mut defs)
+    sema_layout_shape(id, name, defs, is_sealed)
+}
+
+/// Append a packed `ShapeLayout` for an object/interface/class type to `planner`.
+/// Reuses an existing shape ID if `ty` was already planned.
+pub fn plan_object_shape(
+    mut planner: ShapePlanner,
+    tbl: SemTypeTable,
+    ty: SemTypeId,
+    name: str,
+    is_sealed: bool = true,
+) -> Option<u64> {
+    if planner.type_to_shape.lookup(ty.raw) is .Some(existing) {
+        return .Some(existing)
+    }
+    let view_obj = sem_extract_object_view(tbl, ty) ?? { return .None }
+    let id = planner.shapes.len()
+    let layout = sp_layout_from_props(tbl, planner.type_to_shape, id, name, view_obj.props, is_sealed)
+    planner.shapes.push(move layout)
+    planner.type_to_shape.insert(ty.raw, id)
+    .Some(id)
+}
+
+// ---- Discriminated union planning with consecutive shape IDs ----
+
+priv fn sp_literal_tag_text(tbl: SemTypeTable, ty: SemTypeId, optional: bool) -> Option<str> {
+    if optional { return .None }
+    let cur = ty
+    for _ in 0..8 {
+        match sem_type_get(tbl, cur) {
+            .Alias { def } if def.type_params.is_empty() => { cur = def.target },
+            .LitStr { val } => return .Some("s:$val"),
+            .LitNum { text, .. } => return .Some("n:$text"),
+            .LitBool { val } => return .Some(if val { "b:true" } else { "b:false" }),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn sp_find_discriminant_field(tbl: SemTypeTable, member_objs: [SemObjectDef]) -> Option<(str, Vec<str>)> {
+    if member_objs.len() < 2u64 { return .None }
+    let first = member_objs[0u64]
+    for cand in first.props {
+        if cand.optional { continue }
+        let tag0 = sp_literal_tag_text(tbl, cand.ty, cand.optional) ?? { continue }
+        let seen: Set<str> = Set.new()
+        seen.insert(tag0.clone())
+        let tags: Vec<str> = [move tag0]
+        let ok = true
+        for i in 1..member_objs.len() {
+            let mo = member_objs[i]
+            let found_prop: Option<SemProp> = .None
+            for mp in mo.props {
+                if mp.name == cand.name {
+                    found_prop = .Some(mp.clone())
+                    break
+                }
+            }
+            if found_prop is .Some(fp) {
+                if sp_literal_tag_text(tbl, fp.ty, fp.optional) is .Some(t) {
+                    if seen.contains(t) {
+                        ok = false
+                        break
+                    }
+                    seen.insert(t.clone())
+                    tags.push(move t)
+                } else {
+                    ok = false
+                    break
+                }
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some((cand.name.clone(), move tags))
+        }
+    }
+    .None
+}
+
+/// Detect a discriminated union and allocate **consecutive shape IDs**
+/// `[lo_shape_id, hi_shape_id]` for its variants so runtime checks reduce
+/// to a single unsigned range comparison `(shape_id - lo) <= (hi - lo)`.
+/// Variant IDs are always allocated fresh as a contiguous tail slice so no
+/// unrelated shape can ever sit inside `[lo, hi]`.
+pub fn plan_discriminated_union_shapes(
+    mut planner: ShapePlanner,
+    tbl: SemTypeTable,
+    union_ty: SemTypeId,
+    name_prefix: str = "Variant",
+) -> Option<DiscriminatedUnionPlan> {
+    if planner.union_type_to_id.lookup(union_ty.raw) is .Some(uid) {
+        if uid < planner.union_plans.len() {
+            return .Some(planner.union_plans[uid].clone())
+        }
+    }
+    let members: Vec<SemTypeId> = match sem_type_get(tbl, union_ty) {
+        .Union { members: ms } => ms.clone(),
+        .Alias { def } if def.type_params.is_empty() => {
+            return plan_discriminated_union_shapes(mut planner, tbl, def.target, name_prefix)
+        },
+        _ => return .None,
+    }
+    if members.len() < 2u64 { return .None }
+
+    let member_objs: Vec<SemObjectDef> = []
+    for m in members {
+        let obj = sem_extract_object_view(tbl, m) ?? { return .None }
+        member_objs.push(move obj)
+    }
+
+    let (tag_field, tags) = sp_find_discriminant_field(tbl, member_objs) ?? { return .None }
+
+    let lo = planner.shapes.len()
+    let variants: Vec<UnionVariantShape> = []
+    for i in 0..members.len() {
+        let sid = planner.shapes.len()
+        let vname = "${name_prefix}_${tags[i]}"
+        let layout = sp_layout_from_props(tbl, planner.type_to_shape, sid, vname, member_objs[i].props, true)
+        planner.shapes.push(move layout)
+        planner.type_to_shape.insert(members[i].raw, sid)
+        variants.push(UnionVariantShape {
+            tag_text: tags[i].clone(),
+            variant_type: members[i],
+            shape_id: sid,
+        })
+    }
+    let hi = planner.shapes.len() - 1u64
+    let union_id = planner.union_plans.len()
+    let range = UnionRange { union_id, lo_shape_id: lo, hi_shape_id: hi }
+    let plan = DiscriminatedUnionPlan {
+        union_id,
+        union_type: union_ty,
+        tag_field: move tag_field,
+        range,
+        variants: move variants,
+    }
+    planner.union_ranges.insert(union_id, range)
+    planner.union_type_to_id.insert(union_ty.raw, union_id)
+    planner.union_plans.push(plan.clone())
+    .Some(move plan)
+}
+
+// ---- Class hierarchy planning with DFS pre-order consecutive shape ranges ----
+
+priv fn sp_resolve_base_class_name(tbl: SemTypeTable, base_ty: SemTypeId) -> Option<str> {
+    match sem_type_get(tbl, base_ty) {
+        .Class { def } => .Some(def.name.clone()),
+        .TypeRef { name, .. } => {
+            if tbl.classes.contains(name) { .Some(name.clone()) } else { .None }
+        },
+        .Alias { def } if def.type_params.is_empty() => sp_resolve_base_class_name(tbl, def.target),
+        _ => .None,
+    }
+}
+
+priv fn sp_collect_class_children(tbl: SemTypeTable, parent_name: str) -> Vec<str> {
+    let kids: Vec<str> = []
+    for cname in tbl.class_order {
+        if tbl.classes.lookup(cname) is .Some(cdef) {
+            if cdef.base is .Some(bt) {
+                if sp_resolve_base_class_name(tbl, bt) is .Some(bn) {
+                    if bn == parent_name {
+                        kids.push(cname.clone())
+                    }
+                }
+            }
+        }
+    }
+    move kids
+}
+
+/// Build a subclass layout preserving the exact field prefix (names + offsets)
+/// of `base_layout`, appending only newly introduced subclass fields naturally aligned.
+priv fn sp_layout_class_with_prefix(
+    tbl: SemTypeTable,
+    type_to_shape: Map<u32, u64>,
+    id: u64,
+    name: str,
+    base_layout: Option<ShapeLayout>,
+    own_props: [SemProp],
+) -> ShapeLayout {
+    let defs: Vec<(str, FieldSlotKind)> = []
+    let seen: Set<str> = Set.new()
+    let prefix_fields: Vec<FieldSlot> = []
+    let cur: u64 = 0u64
+    let max_align: u64 = 1u64
+
+    if base_layout is .Some(bl) {
+        for bf in bl.fields {
+            seen.insert(bf.name.clone())
+            prefix_fields.push(bf.clone())
+            let end = bf.offset.to_u64() + bf.size.to_u64()
+            if end > cur { cur = end }
+            if bf.align.to_u64() > max_align { max_align = bf.align.to_u64() }
+        }
+    }
+
+    for p in own_props {
+        if seen.contains(p.name) { continue }
+        seen.insert(p.name.clone())
+        let kind = sem_field_slot_kind(tbl, type_to_shape, p.ty, p.optional)
+        defs.push((p.name.clone(), kind))
+    }
+    sp_sort_field_defs(mut defs)
+
+    // Lay out subclass tail after the base prefix using the same checked u64 math as `sema_layout_shape`.
+    if base_layout.is_none() {
+        return sema_layout_shape(id, name, defs, true)
+    }
+
+    let fields: Vec<FieldSlot> = move prefix_fields
+    for (fname, kind) in defs {
+        let (sz, al) = field_slot_size_align(kind)
+        let al64 = al.to_u64()
+        let rem = if al64 <= 1u64 { 0u64 } else { cur % al64 }
+        if rem != 0u64 { cur = cur + (al64 - rem) }
+        assert(cur <= 0xFFFFFFFFu64 - sz.to_u64())
+        fields.push(FieldSlot {
+            name: move fname,
+            kind,
+            offset: cur.to_u32(),
+            size: sz,
+            align: al,
+        })
+        cur += sz.to_u64()
+        if al64 > max_align { max_align = al64 }
+    }
+    let rem_end = if max_align <= 1u64 { 0u64 } else { cur % max_align }
+    let byte_size = if rem_end == 0u64 { cur } else { cur + (max_align - rem_end) }
+    assert(byte_size <= 0xFFFFFFFFu64)
+    ShapeLayout {
+        id,
+        name: name.clone(),
+        fields: move fields,
+        byte_size: byte_size.to_u32(),
+        align: max_align.to_u32(),
+        is_sealed: true,
+    }
+}
+
+priv fn sp_plan_class_dfs(
+    mut planner: ShapePlanner,
+    tbl: SemTypeTable,
+    cname: str,
+    base_layout: Option<ShapeLayout>,
+    mut visiting: Set<str>,
+    mut class_ranges: Map<str, UnionRange>,
+    mut class_shape_ids: Map<str, u64>,
+) -> Option<UnionRange> {
+    if visiting.contains(cname) { return .None }
+    let cdef = tbl.classes.lookup(cname) ?? { return .None }
+    visiting.insert(cname.clone())
+
+    let lo = planner.shapes.len()
+    let layout = sp_layout_class_with_prefix(tbl, planner.type_to_shape, lo, cname, base_layout, cdef.props)
+    let layout_copy = layout.clone()
+    planner.shapes.push(move layout)
+    class_shape_ids.insert(cname.clone(), lo)
+    planner.class_to_shape.insert(cname.clone(), lo)
+    if tbl.type_id_by_name.lookup(cname) is .Some(tid) {
+        planner.type_to_shape.insert(tid.raw, lo)
+    }
+
+    let kids = sp_collect_class_children(tbl, cname)
+    let hi = lo
+    for kid in kids {
+        if sp_plan_class_dfs(mut planner, tbl, kid, .Some(layout_copy.clone()), mut visiting, mut class_ranges, mut class_shape_ids) is .Some(kr) {
+            if kr.hi_shape_id > hi { hi = kr.hi_shape_id }
+        }
+    }
+
+    let range = UnionRange {
+        union_id: lo,
+        lo_shape_id: lo,
+        hi_shape_id: hi,
+    }
+    class_ranges.insert(cname.clone(), range)
+    planner.class_ranges.insert(cname.clone(), range)
+    visiting.remove(cname)
+    .Some(range)
+}
+
+/// Plan consecutive DFS pre-order shape IDs for a class hierarchy rooted at
+/// `root_class_name`. Every class `C` in the hierarchy gets a contiguous range
+/// `[lo(C), hi(C)]` covering `C` and all transitive subclasses, and every subclass
+/// preserves its base class's exact field prefix offsets.
+pub fn plan_class_hierarchy_shapes(
+    mut planner: ShapePlanner,
+    tbl: SemTypeTable,
+    root_class_name: str,
+) -> Option<ClassHierarchyPlan> {
+    if !tbl.classes.contains(root_class_name) { return .None }
+    let visiting: Set<str> = Set.new()
+    let class_ranges: Map<str, UnionRange> = Map.new()
+    let class_shape_ids: Map<str, u64> = Map.new()
+    let root_range = sp_plan_class_dfs(mut planner, tbl, root_class_name, .None, mut visiting, mut class_ranges, mut class_shape_ids) ?? { return .None }
+    .Some(ClassHierarchyPlan {
+        root_class: root_class_name.clone(),
+        range: root_range,
+        class_ranges: move class_ranges,
+        class_shape_ids: move class_shape_ids,
+    })
+}
+
+/// Check whether `shape_id` falls inside `range` without unsigned underflow.
+pub fn shape_in_union_range(shape_id: u64, range: UnionRange) -> bool {
+    if range.lo_shape_id > range.hi_shape_id { return false }
+    shape_id >= range.lo_shape_id && shape_id <= range.hi_shape_id
+}
+
+/// Commit all planned shapes and union ranges into a non-stub `SemaDb`.
+pub fn shape_planner_commit(planner: ShapePlanner, mut db: SemaDb) {
+    assert(!db.is_dynamic_stub)
+    db.shapes = []
+    for sh in planner.shapes {
+        db.shapes.push(sh.clone())
+    }
+    for plan in planner.union_plans {
+        sema_register_union_range(mut db, plan.range.union_id, plan.range.lo_shape_id, plan.range.hi_shape_id)
+    }
+}
