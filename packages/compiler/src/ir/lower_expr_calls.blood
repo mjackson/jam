@@ -85,6 +85,25 @@ priv fn lower_call_expr(
         if try_lower_static_member_call(mut ctx, mut m, mut f, n, count, n_start, recv_node, method, prop_txt, expected_ty)? is .Some(sv) {
             return sv
         }
+        // Zero-alloc fast path for incoming `req.headers.get(name)` / `req.headers.has(name)`.
+        if count == 2 && (method == "get" || method == "has")
+            && jam_ts.node_kind(ctx.tree, recv_node) == .PropertyAccessExpression
+            && jam_ts.node_child_count(ctx.tree, recv_node) >= 2
+            && !has_kind(ctx.tree, recv_node, .QuestionDotToken)
+            && jam_ts.node_spelling(ctx.text, ctx.tree, jam_ts.node_child(ctx.tree, recv_node, 1)) == "headers"
+        {
+            let h_base = jam_ts.node_child(ctx.tree, recv_node, 0)
+            if jam_ts.node_kind(ctx.tree, h_base) == .Identifier {
+                let h_name = jam_ts.node_spelling(ctx.text, ctx.tree, h_base)
+                if find_local_lexical(ctx, f, h_name) is .Some(rslot) && f.locals[rslot].ty == .Request {
+                    let kr = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 1), .Some(.Str))?
+                    let kv = to_str_val(mut ctx, mut m, mut f, kr, n_start)?
+                    let got = emit_req_headers_get(mut ctx, mut m, mut f, kv)
+                    if method == "get" { return got }
+                    return opt_check(mut ctx, mut f, got, .OptStr, 2u8)
+                }
+            }
+        }
         // Try lowering receiver as AOT Str / Array / Struct-method / This!
         let recv_is_aot = expr_refs_aot_local(ctx, f, recv_node)
             || (jam_ts.node_kind(ctx.tree, recv_node) is .ThisKeyword | .StringLiteral | .TemplateExpression | .NoSubstitutionTemplateLiteral | .ArrayLiteralExpression | .CallExpression | .PropertyAccessExpression | .ElementAccessExpression | .NewExpression)
@@ -330,8 +349,101 @@ priv fn lower_await_expr(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, 
                     }
                 }
             }
+            // `await crypto.subtle.digest(alg, data)` -> pure-Blood `web_crypto_digest`
+            let ic_txt = ctx.text[jam_ts.node_start(ctx.tree, inner_callee)..jam_ts.node_end(ctx.tree, inner_callee)].trim()
+            if icount == 3 && ((ic_txt == "crypto.subtle.digest" && is_global_unshadowed(ctx, f, "crypto"))
+                || (ic_txt == "globalThis.crypto.subtle.digest" && is_global_unshadowed(ctx, f, "globalThis"))
+                || (ic_txt == "self.crypto.subtle.digest" && is_global_unshadowed(ctx, f, "self")))
+            {
+                let alg_node = jam_ts.node_child(ctx.tree, inner, 1)
+                let alg_v: u64 = if jam_ts.node_kind(ctx.tree, alg_node) == .ObjectLiteralExpression {
+                    let found_name: Option<u64> = .None
+                    for mem in jam_ts.node_children(ctx.tree, alg_node) {
+                        let mk = jam_ts.node_kind(ctx.tree, mem)
+                        if mk == .PropertyAssignment && jam_ts.node_child_count(ctx.tree, mem) >= 2 {
+                            let kn = jam_ts.node_child(ctx.tree, mem, 0)
+                            if (jam_ts.node_kind(ctx.tree, kn) is .Identifier | .StringLiteral)
+                                && jam_ts.node_spelling(ctx.text, ctx.tree, kn) == "name"
+                            {
+                                let nr = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, mem, 1), .Some(.Str))?
+                                found_name = .Some(to_str_val(mut ctx, mut m, mut f, nr, n_start)?)
+                            }
+                        } else if mk == .ShorthandPropertyAssignment && jam_ts.node_has_children(ctx.tree, mem) {
+                            let sn = jam_ts.node_first_child(ctx.tree, mem)
+                            if jam_ts.node_spelling(ctx.text, ctx.tree, sn) == "name" {
+                                let nr = lower_expr(mut ctx, mut m, mut f, sn, .Some(.Str))?
+                                found_name = .Some(to_str_val(mut ctx, mut m, mut f, nr, n_start)?)
+                            }
+                        }
+                    }
+                    found_name ?? {
+                        fail LowerError { message: "crypto.subtle.digest algorithm object requires 'name' property", at: n_start }
+                    }
+                } else {
+                    let av = lower_expr(mut ctx, mut m, mut f, alg_node)?
+                    let aty = val_type(f, av)
+                    if aty is .Struct { shape_id } {
+                        if find_shape_field(m, shape_id, "name") is .Some((fidx, .Str)) {
+                            let ns = new_val(mut f, .Str)
+                            emit_inst(mut f, ctx.cur_bb, IrInst.StructGet { dst: ns, obj: av, shape_id, field_idx: fidx, ty: .Str })
+                            ns
+                        } else {
+                            fail LowerError { message: "crypto.subtle.digest algorithm struct requires string 'name' field", at: n_start }
+                        }
+                    } else {
+                        to_str_val(mut ctx, mut m, mut f, av, n_start)?
+                    }
+                }
+                let data_raw = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, inner, 2))?
+                let dty = val_type(f, data_raw)
+                let data_s = if dty == .Uint8Array || dty == .DataView {
+                    let bs = new_val(mut f, .Str)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.BytesToStr { dst: bs, src: data_raw })
+                    bs
+                } else if dty == .Str {
+                    data_raw
+                } else {
+                    fail LowerError { message: "crypto.subtle.digest data must be Uint8Array, ArrayBuffer, DataView, or string in AOT mode", at: n_start }
+                }
+                let z0 = make_const_f64(mut ctx, mut f, 0.0)
+                let (_, digest_s) = emit_web_op(mut ctx, mut f, 64u32, z0, alg_v, .Some(data_s), .None)
+                emit_try_host_exc_check(mut ctx, mut m, mut f)
+                let dst = new_val(mut f, .Uint8Array)
+                emit_inst(mut f, ctx.cur_bb, IrInst.BytesFromStr { dst, src: digest_s })
+                return dst
+            }
             let recv_v = lower_expr(mut ctx, mut m, mut f, irecv)?
             let rv_ty = val_type(f, recv_v)
+            if rv_ty == .Request && icount == 1 {
+                if imethod == "text" {
+                    emit_consume_req_body_used(mut ctx, mut m, mut f)
+                    let dst = new_val(mut f, .Str)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.ReqBody { dst })
+                    return dst
+                }
+                if imethod == "arrayBuffer" {
+                    emit_consume_req_body_used(mut ctx, mut m, mut f)
+                    let raw_b = new_val(mut f, .Str)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.ReqBody { dst: raw_b })
+                    let dst = new_val(mut f, .Uint8Array)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.BytesFromStr { dst, src: raw_b })
+                    return dst
+                }
+                if imethod == "json" {
+                    emit_consume_req_body_used(mut ctx, mut m, mut f)
+                    let raw_b = new_val(mut f, .Str)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.ReqBody { dst: raw_b })
+                    let z = make_const_f64(mut ctx, mut f, 0.0)
+                    let (_, validated) = emit_web_op(mut ctx, mut f, 40u32, z, raw_b, .None, .None)
+                    emit_try_host_exc_check(mut ctx, mut m, mut f)
+                    if expected_ty is .Some(ety) && ety != .JamVal && ety != .Void {
+                        return lower_json_decode_value(mut ctx, mut m, mut f, validated, ety, n_start)?
+                    }
+                    let dst = new_val(mut f, .JsonVal)
+                    emit_inst(mut f, ctx.cur_bb, IrInst.StrSlice { dst, src: validated, start: z, end: .None })
+                    return dst
+                }
+            }
             if rv_ty is .Struct { shape_id } && icount == 1 {
                 if is_local_req_shape(m, shape_id) {
                     if imethod == "text" {
