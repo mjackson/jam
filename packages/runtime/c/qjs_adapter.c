@@ -93,7 +93,8 @@ struct JamQjsContext {
     JSValue fetch_deliver_fn;
     uint32_t wait_until_stream_id, wait_until_pending;
     /* Tamper-proof hidden JS helpers & module entry (never stored on globalThis). */
-    JSValue add_fn, entry_obj, dispatch_fn, extract_fn, mod_cells, pending_aot_exc;
+    JSValue add_fn, entry_obj, dispatch_fn, extract_fn, mod_cells, pending_aot_exc, empty_str, get_str, post_str, inbound_req_proto, inbound_ctx_proto, fast_res_arr, active_inbound_ctx;
+    JSAtom inbound_atoms[11];
     /* Active streaming response source (`__jamStreamPull`). */
     uint32_t next_res_stream_gen;
     JamQjsResStream res_stream;
@@ -214,10 +215,46 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
     if (ctx) ctx->active_req = req;
 }
 
+enum {
+    QJS_ATOM_FETCH = 0, QJS_ATOM_URL, QJS_ATOM_METHOD, QJS_ATOM_BODY,
+    QJS_ATOM_STATUS, QJS_ATOM_CT, QJS_ATOM_HDRS_WIRE, QJS_ATOM_IS_STREAM,
+    QJS_ATOM_STREAM_OBJ, QJS_ATOM_PULL_FN, QJS_ATOM_K_HDR_BUF
+};
+static const char *const kInboundAtomNames[10] = {
+    "fetch", "url", "method", "body", "status", "ct", "headersWire", "isStream", "streamObj", "pullFn"
+};
+static void init_inbound_atoms(JamQjsContext *qctx) {
+    for (int i = 0; i < 10; i++)
+        if (qctx->inbound_atoms[i] == JS_ATOM_NULL) {
+            qctx->inbound_atoms[i] = JS_NewAtom(qctx->ctx, kInboundAtomNames[i]);
+            if (qctx->inbound_atoms[i] == JS_ATOM_NULL) clear_exc(qctx->ctx);
+        }
+}
+static void clear_fast_res(JamQjsContext *qctx) {
+    if (!qctx || !qctx->ctx || !JS_IsObject(qctx->fast_res_arr)) return;
+    static const uint32_t kSlots[3] = { 0u, 2u, 3u };
+    for (int i = 0; i < 3; i++)
+        if (JS_SetPropertyUint32(qctx->ctx, qctx->fast_res_arr, kSlots[i], JS_UNDEFINED) < 0) clear_exc(qctx->ctx);
+}
+static JSValue norm_exc_undef(JSContext *ctx, JSValue v) {
+    if (JS_IsException(v)) { clear_exc(ctx); return JS_UNDEFINED; }
+    return v;
+}
+static int def_prop_take(JSContext *ctx, JSValueConst obj, JSAtom atom, JSValue val, int flags) {
+    if (JS_IsException(val)) return 0;
+    return JS_DefinePropertyValue(ctx, obj, atom, val, flags) >= 0;
+}
+int32_t jam_qjs_is_active_ctx(JSContext *js_ctx, JSValueConst v) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    return (qctx && JS_IsObject(qctx->active_inbound_ctx) && JS_IsObject(v) && JS_VALUE_GET_PTR(qctx->active_inbound_ctx) == JS_VALUE_GET_PTR(v)) ? 1 : 0;
+}
+
 void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     if (!ctx || !ctx->ctx) return;
     for (size_t i = 0; i < ctx->req_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->req_handles[i]); ctx->req_handles[i] = JS_UNDEFINED; }
     ctx->req_handle_count = 0; ctx->req_handle_active = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
+    JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); ctx->active_inbound_ctx = JS_UNDEFINED;
+    clear_fast_res(ctx);
     if (ctx->req_handle_cap > 4096u) { free(ctx->req_handles); ctx->req_handles = NULL; ctx->req_handle_cap = 0; }
 }
 
@@ -236,15 +273,19 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx) {
     }
 }
 
-void jam_qjs_set_inbound_dispatch(JSContext *js_ctx, JSValueConst dispatch_fn, JSValueConst extract_fn) {
+void jam_qjs_set_inbound_dispatch(JSContext *js_ctx, JSValueConst dispatch_fn, JSValueConst extract_fn, JSValueConst fast_cfg) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
     if (!qctx || !JS_IsUndefined(qctx->dispatch_fn)) return;
-    JSValue nd = JS_DupValue(js_ctx, dispatch_fn);
-    JSValue ne = JS_DupValue(js_ctx, extract_fn);
-    JS_FreeValue(js_ctx, qctx->dispatch_fn);
-    JS_FreeValue(js_ctx, qctx->extract_fn);
-    qctx->dispatch_fn = nd;
-    qctx->extract_fn = ne;
+    qctx->dispatch_fn = JS_DupValue(js_ctx, dispatch_fn);
+    qctx->extract_fn = JS_DupValue(js_ctx, extract_fn);
+    if (JS_IsObject(fast_cfg)) {
+        qctx->inbound_req_proto = norm_exc_undef(js_ctx, JS_GetPropertyStr(js_ctx, fast_cfg, "reqProto"));
+        qctx->inbound_ctx_proto = norm_exc_undef(js_ctx, JS_GetPropertyStr(js_ctx, fast_cfg, "ctxProto"));
+        qctx->fast_res_arr = norm_exc_undef(js_ctx, JS_GetPropertyStr(js_ctx, fast_cfg, "fastRes"));
+        JSValue kh = norm_exc_undef(js_ctx, JS_GetPropertyStr(js_ctx, fast_cfg, "kHdrBuf"));
+        qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF] = JS_IsSymbol(kh) ? JS_ValueToAtom(js_ctx, kh) : JS_ATOM_NULL;
+        JS_FreeValue(js_ctx, kh); clear_exc(js_ctx);
+    }
 }
 
 static int jam_qjs_over_limit(JamQjsRuntime *w, size_t add) {
@@ -748,7 +789,7 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     wrap->rt_wrap = rt;
     wrap->rt = rt->rt;
     wrap->ctx = ctx;
-    wrap->add_fn = wrap->entry_obj = wrap->dispatch_fn = wrap->extract_fn = wrap->mod_cells = wrap->pending_aot_exc = JS_UNDEFINED;
+    wrap->add_fn = wrap->entry_obj = wrap->dispatch_fn = wrap->extract_fn = wrap->mod_cells = wrap->pending_aot_exc = wrap->empty_str = wrap->get_str = wrap->post_str = wrap->inbound_req_proto = wrap->inbound_ctx_proto = wrap->fast_res_arr = wrap->active_inbound_ctx = JS_UNDEFINED;
     wrap->fetch_deliver_fn = JS_UNDEFINED;
     wrap->res_stream.pull_fn = JS_UNDEFINED;
     wrap->res_stream.body_obj = JS_UNDEFINED;
@@ -779,8 +820,10 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
         JS_FreeValue(ctx->ctx, ctx->extract_fn);
         JS_FreeValue(ctx->ctx, ctx->fetch_deliver_fn);
         JS_FreeValue(ctx->ctx, ctx->mod_cells);
-        JS_FreeValue(ctx->ctx, ctx->pending_aot_exc);
-        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->mod_cells = ctx->pending_aot_exc = JS_UNDEFINED;
+        JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); JS_FreeValue(ctx->ctx, ctx->empty_str); JS_FreeValue(ctx->ctx, ctx->get_str); JS_FreeValue(ctx->ctx, ctx->post_str);
+        JS_FreeValue(ctx->ctx, ctx->inbound_req_proto); JS_FreeValue(ctx->ctx, ctx->inbound_ctx_proto); JS_FreeValue(ctx->ctx, ctx->fast_res_arr); JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx);
+        for (int i = 0; i < 11; i++) if (ctx->inbound_atoms[i] != JS_ATOM_NULL) { JS_FreeAtom(ctx->ctx, ctx->inbound_atoms[i]); ctx->inbound_atoms[i] = JS_ATOM_NULL; }
+        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->mod_cells = ctx->pending_aot_exc = ctx->empty_str = ctx->get_str = ctx->post_str = ctx->inbound_req_proto = ctx->inbound_ctx_proto = ctx->fast_res_arr = ctx->active_inbound_ctx = JS_UNDEFINED;
         for (size_t i = 0; i < ctx->timer_payload_len; i++) free_timer_slot(ctx, &ctx->timer_payloads[i]);
         if (ctx->pending_fetch.in_use) {
             if (ctx->pending_fetch.settled) JS_FreeValue(ctx->ctx, ctx->pending_fetch.result);
@@ -1508,84 +1551,79 @@ static int32_t install_res_stream(JamRequestCtx *req, JSContext *js_ctx, JSValue
     return 0;
 }
 
+static void copy_js_ct(JSContext *js_ctx, JamArena *arena, JSValueConst ct_v, const uint8_t **ct_ptr, size_t *ct_len) {
+    if (!JS_IsException(ct_v) && JS_IsString(ct_v)) {
+        size_t clen = 0; const char *cs = JS_ToCStringLen(js_ctx, &clen, ct_v);
+        if (cs && clen == 0) { *ct_ptr = (const uint8_t *)""; *ct_len = 0u; JS_FreeCString(js_ctx, cs); }
+        else if (cs) { uint8_t *cc = arena_dup_bytes(arena, (const uint8_t *)cs, clen); if (cc) { *ct_ptr = cc; *ct_len = clen; } JS_FreeCString(js_ctx, cs); }
+        else clear_exc(js_ctx);
+    } else clear_exc(js_ctx);
+}
+
 static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSValue res, int rejected) {
-    if (rejected) { report_qjs_error_value(req, js_ctx, res, "Unhandled Promise rejection", 0); return -6; }
+    if (rejected) { clear_fast_res(req->qjs_ctx); report_qjs_error_value(req, js_ctx, res, "Unhandled Promise rejection", 0); return -6; }
     JamQjsContext *qctx = req->qjs_ctx;
-    int32_t status = 200;
-    const uint8_t *ct_ptr = (const uint8_t *)"text/plain;charset=UTF-8";
-    size_t ct_len = 24u;
-    JSValue desc = JS_UNDEFINED, body_src = JS_UNDEFINED;
-    int has_desc = 0;
+    int32_t status = 200; const uint8_t *ct_ptr = (const uint8_t *)"text/plain;charset=UTF-8"; size_t ct_len = 24u;
+    JSValue desc = JS_UNDEFINED, body_src = JS_UNDEFINED; int has_desc = 0;
+    if (qctx && JS_IsObject(qctx->fast_res_arr) && JS_IsObject(res)) {
+        JSValue s0 = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 0u);
+        int hit = !JS_IsException(s0) && JS_IsObject(s0) && JS_VALUE_GET_PTR(s0) == JS_VALUE_GET_PTR(res);
+        if (JS_IsException(s0)) clear_exc(js_ctx); JS_FreeValue(js_ctx, s0);
+        if (hit) {
+            JSValue st_v = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 1u), ct_v = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 2u);
+            body_src = JS_GetPropertyUint32(js_ctx, qctx->fast_res_arr, 3u); clear_fast_res(qctx); JS_FreeValue(js_ctx, res);
+            if (!JS_IsException(st_v) && JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v); else clear_exc(js_ctx);
+            copy_js_ct(js_ctx, req->arena, ct_v, &ct_ptr, &ct_len); JS_FreeValue(js_ctx, st_v); JS_FreeValue(js_ctx, ct_v);
+            if (JS_IsException(body_src)) { capture_qjs_exception(req, js_ctx); return -6; }
+            goto extract_body_bytes;
+        }
+        clear_fast_res(qctx);
+    } else clear_fast_res(qctx);
     if (qctx && JS_IsFunction(js_ctx, qctx->extract_fn)) {
-        desc = JS_Call(js_ctx, qctx->extract_fn, JS_UNDEFINED, 1, &res);
-        JS_FreeValue(js_ctx, res);
+        init_inbound_atoms(qctx);
+        desc = JS_Call(js_ctx, qctx->extract_fn, JS_UNDEFINED, 1, &res); JS_FreeValue(js_ctx, res);
         if (JS_IsException(desc)) { capture_qjs_exception(req, js_ctx); return -6; }
         has_desc = 1;
-        JSValue st_v = JS_GetPropertyStr(js_ctx, desc, "status");
+        JSValue st_v = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_STATUS]);
         if (JS_IsException(st_v)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
-        if (JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v);
-        JS_FreeValue(js_ctx, st_v);
-        JSValue ct_v = JS_GetPropertyStr(js_ctx, desc, "ct");
+        if (JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v); JS_FreeValue(js_ctx, st_v);
+        JSValue ct_v = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_CT]);
         if (JS_IsException(ct_v)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
-        if (JS_IsString(ct_v)) {
-            size_t clen = 0;
-            const char *cs = JS_ToCStringLen(js_ctx, &clen, ct_v);
-            if (!cs) clear_exc(js_ctx);
-            uint8_t *cc = (cs && clen > 0) ? arena_dup_bytes(req->arena, (const uint8_t *)cs, clen) : NULL;
-            if (cc) { ct_ptr = cc; ct_len = clen; }
-            if (cs) JS_FreeCString(js_ctx, cs);
-        }
-        JS_FreeValue(js_ctx, ct_v);
-        JSValue hw_v = JS_GetPropertyStr(js_ctx, desc, "headersWire");
+        copy_js_ct(js_ctx, req->arena, ct_v, &ct_ptr, &ct_len); JS_FreeValue(js_ctx, ct_v);
+        JSValue hw_v = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_HDRS_WIRE]);
         if (!JS_IsException(hw_v) && !JS_IsUndefined(hw_v) && !JS_IsNull(hw_v)) {
-            const uint8_t *hptr = NULL;
-            size_t hlen = 0;
-            JSValue hkeep = JS_UNDEFINED;
+            const uint8_t *hptr = NULL; size_t hlen = 0; JSValue hkeep = JS_UNDEFINED;
             if (extract_js_bytes(js_ctx, hw_v, &hptr, &hlen, &hkeep) == 0) {
-                if (hlen > 0u && hlen <= 16384u) {
-                    uint8_t *hcopy = arena_dup_bytes(req->arena, hptr, hlen);
-                    if (hcopy) { req->res_headers_ptr = hcopy; req->res_headers_len = hlen; }
-                }
+                if (hlen > 0u && hlen <= 16384u) { uint8_t *hcopy = arena_dup_bytes(req->arena, hptr, hlen); if (hcopy) { req->res_headers_ptr = hcopy; req->res_headers_len = hlen; } }
                 JS_FreeValue(js_ctx, hkeep);
-            } else {
-                clear_exc(js_ctx);
-            }
-        } else {
-            clear_exc(js_ctx);
-        }
+            } else clear_exc(js_ctx);
+        } else clear_exc(js_ctx);
         JS_FreeValue(js_ctx, hw_v);
-        JSValue is_s = JS_GetPropertyStr(js_ctx, desc, "isStream");
+        JSValue is_s = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_IS_STREAM]);
         if (JS_IsException(is_s)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
-        int is_stream = JS_ToBool(js_ctx, is_s) > 0;
-        JS_FreeValue(js_ctx, is_s);
+        int is_stream = JS_ToBool(js_ctx, is_s) > 0; JS_FreeValue(js_ctx, is_s);
         if (is_stream) {
-            JSValue sobj = JS_GetPropertyStr(js_ctx, desc, "streamObj");
-            JSValue pfn = JS_GetPropertyStr(js_ctx, desc, "pullFn");
+            JSValue sobj = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_STREAM_OBJ]), pfn = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_PULL_FN]);
             JS_FreeValue(js_ctx, desc);
             if (JS_IsException(sobj) || JS_IsException(pfn) || !JS_IsFunction(js_ctx, pfn) || !JS_IsObject(sobj)) {
-                clear_exc(js_ctx);
-                JS_FreeValue(js_ctx, sobj); JS_FreeValue(js_ctx, pfn);
-                req->has_exception = 1; req->res_status = 500;
-                return -6;
+                clear_exc(js_ctx); JS_FreeValue(js_ctx, sobj); JS_FreeValue(js_ctx, pfn); req->has_exception = 1; req->res_status = 500; return -6;
             }
             return install_res_stream(req, js_ctx, sobj, pfn, status, ct_ptr, ct_len);
         }
-        body_src = JS_GetPropertyStr(js_ctx, desc, "body");
+        body_src = JS_GetProperty(js_ctx, desc, qctx->inbound_atoms[QJS_ATOM_BODY]);
         if (JS_IsException(body_src)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
     } else {
         /* Minimal fallback for bare contexts without precompiled Web globals. */
         if (JS_IsObject(res)) {
             JSValue st_v = JS_GetPropertyStr(js_ctx, res, "status");
             if (JS_IsException(st_v)) { JS_FreeValue(js_ctx, res); capture_qjs_exception(req, js_ctx); return -6; }
-            if (JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v);
-            JS_FreeValue(js_ctx, st_v);
+            if (JS_IsNumber(st_v)) (void)JS_ToInt32(js_ctx, &status, st_v); JS_FreeValue(js_ctx, st_v);
             JSValue b = JS_GetPropertyStr(js_ctx, res, "body");
             if (!JS_IsException(b) && !JS_IsUndefined(b)) { body_src = JS_IsNull(b) ? (JS_FreeValue(js_ctx, b), JS_NewString(js_ctx, "")) : b; JS_FreeValue(js_ctx, res); }
             else { clear_exc(js_ctx); body_src = res; }
-        } else {
-            body_src = res;
-        }
+        } else body_src = res;
     }
+extract_body_bytes: ;
     uint8_t *copy = NULL;
     size_t blen = 0;
     const uint8_t *bptr = NULL;
@@ -1656,13 +1694,17 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
         if (JS_IsException(entry)) { capture_qjs_exception(req, js_ctx); return -4; }
     }
     if (JS_IsUndefined(entry) || JS_IsNull(entry)) { JS_FreeValue(js_ctx, entry); return -2; }
-    JSValue fetch_fn = JS_GetPropertyStr(js_ctx, entry, "fetch");
+    init_inbound_atoms(qctx);
+    JSValue fetch_fn = JS_GetProperty(js_ctx, entry, qctx->inbound_atoms[QJS_ATOM_FETCH]);
     if (JS_IsException(fetch_fn)) { JS_FreeValue(js_ctx, entry); capture_qjs_exception(req, js_ctx); return -4; }
     if (!JS_IsFunction(js_ctx, fetch_fn)) { JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry); return -3; }
-
-    JSValue v_meth = JS_NewStringLen(js_ctx, req->method_ptr ? (const char *)req->method_ptr : "", req->method_ptr ? (size_t)req->method_len : 0u);
+    if (JS_IsUndefined(qctx->empty_str)) { qctx->empty_str = norm_exc_undef(js_ctx, JS_NewStringLen(js_ctx, "", 0u)); qctx->get_str = norm_exc_undef(js_ctx, JS_NewStringLen(js_ctx, "GET", 3u)); qctx->post_str = norm_exc_undef(js_ctx, JS_NewStringLen(js_ctx, "POST", 4u)); }
+    if (JS_IsUndefined(qctx->empty_str) || JS_IsUndefined(qctx->get_str) || JS_IsUndefined(qctx->post_str)) { JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry); capture_qjs_exception(req, js_ctx); return -4; }
+    JSValue v_meth = (req->method_ptr && req->method_len == 3u && memcmp(req->method_ptr, "GET", 3u) == 0) ? JS_DupValue(js_ctx, qctx->get_str)
+        : (req->method_ptr && req->method_len == 4u && memcmp(req->method_ptr, "POST", 4u) == 0) ? JS_DupValue(js_ctx, qctx->post_str)
+        : JS_NewStringLen(js_ctx, req->method_ptr ? (const char *)req->method_ptr : "", req->method_ptr ? (size_t)req->method_len : 0u);
     JSValue v_url = JS_NewStringLen(js_ctx, req->url_ptr ? (const char *)req->url_ptr : "", req->url_ptr ? (size_t)req->url_len : 0u);
-    JSValue v_body = JS_NewStringLen(js_ctx, req->body_ptr ? (const char *)req->body_ptr : "", req->body_ptr ? (size_t)req->body_len : 0u);
+    JSValue v_body = (!req->body_ptr || req->body_len == 0u) ? JS_DupValue(js_ctx, qctx->empty_str) : JS_NewStringLen(js_ctx, (const char *)req->body_ptr, (size_t)req->body_len);
     if (JS_IsException(v_meth) || JS_IsException(v_url) || JS_IsException(v_body)) {
         JS_FreeValue(js_ctx, v_meth); JS_FreeValue(js_ctx, v_url); JS_FreeValue(js_ctx, v_body);
         JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry);
@@ -1670,7 +1712,18 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
         return -4;
     }
     JSValue res = JS_UNDEFINED;
-    if (JS_IsFunction(js_ctx, qctx->dispatch_fn)) {
+    if (JS_IsObject(qctx->inbound_req_proto) && JS_IsObject(qctx->inbound_ctx_proto)) {
+        JSValue r = JS_NewObjectProto(js_ctx, qctx->inbound_req_proto), env = JS_NewObjectProto(js_ctx, JS_NULL), ctx = JS_NewObjectProto(js_ctx, qctx->inbound_ctx_proto);
+        int ok = !JS_IsException(r) && !JS_IsException(env) && !JS_IsException(ctx);
+        ok = (ok && def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_URL], v_url, JS_PROP_ENUMERABLE)) ? 1 : (ok ? 0 : (JS_FreeValue(js_ctx, v_url), 0));
+        ok = (ok && def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_METHOD], v_meth, JS_PROP_ENUMERABLE)) ? 1 : (ok ? 0 : (JS_FreeValue(js_ctx, v_meth), 0));
+        ok = (ok && def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_BODY], v_body, JS_PROP_ENUMERABLE)) ? 1 : (ok ? 0 : (JS_FreeValue(js_ctx, v_body), 0));
+        if (ok && req->req_headers_ptr && req->req_headers_len > 0u && qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF] != JS_ATOM_NULL)
+            ok = def_prop_take(js_ctx, r, qctx->inbound_atoms[QJS_ATOM_K_HDR_BUF], JS_NewArrayBufferCopy(js_ctx, req->req_headers_ptr, (size_t)req->req_headers_len), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        if (ok) { JS_FreeValue(js_ctx, qctx->active_inbound_ctx); qctx->active_inbound_ctx = JS_DupValue(js_ctx, ctx); JSValue dargs[3] = { r, env, ctx }; res = JS_Call(js_ctx, fetch_fn, entry, 3, dargs); }
+        JS_FreeValue(js_ctx, r); JS_FreeValue(js_ctx, env); JS_FreeValue(js_ctx, ctx);
+        if (!ok) { JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry); clear_fast_res(qctx); capture_qjs_exception(req, js_ctx); return -4; }
+    } else if (JS_IsFunction(js_ctx, qctx->dispatch_fn)) {
         JSValue v_hdrs = (req->req_headers_ptr && req->req_headers_len > 0u)
             ? JS_NewArrayBufferCopy(js_ctx, req->req_headers_ptr, (size_t)req->req_headers_len)
             : JS_UNDEFINED;
@@ -1705,8 +1758,9 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     }
     JS_FreeValue(js_ctx, fetch_fn);
     JS_FreeValue(js_ctx, entry);
-    if (JS_IsException(res)) { capture_qjs_exception(req, js_ctx); return -4; }
+    if (JS_IsException(res)) { clear_fast_res(qctx); capture_qjs_exception(req, js_ctx); return -4; }
     if (req_is_timed_out(req)) {
+        clear_fast_res(qctx);
         JS_FreeValue(js_ctx, res);
         if (req->api && req->api->throw_timeout) req->api->throw_timeout(req);
         return -4;

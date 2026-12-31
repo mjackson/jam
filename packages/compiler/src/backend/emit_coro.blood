@@ -1120,6 +1120,7 @@ pub fn ssa_emit_worker_descriptor(
     thunk_count: u64,
     has_module_init: bool,
     emit_shape_table: bool = true,
+    extra_flags: u32 = 0u32,
 ) {
     let frame_count = m.frames.len()
     let shape_count = if emit_shape_table { m.shapes.len() } else { 0u64 }
@@ -1132,7 +1133,7 @@ pub fn ssa_emit_worker_descriptor(
     out.push("  i32 ")
     ssa_ir_push_u32(mut out, JAM_AOT_ABI_VERSION)
     out.push(",\n  i32 ")
-    ssa_ir_push_u32(mut out, JAM_WORKER_FLAG_AOT_TOTAL)
+    ssa_ir_push_u32(mut out, JAM_WORKER_FLAG_AOT_TOTAL | extra_flags)
     out.push(",\n  ptr @.entry_name,\n  ptr ")
     out.push(frames_ptr)
     out.push(",\n  i32 ")
@@ -1150,4 +1151,131 @@ pub fn ssa_emit_worker_descriptor(
     out.push(",\n  i32 0,\n  ptr ")
     out.push(mod_init_ptr)
     out.push("\n}\n\n")
+}
+
+priv fn ssa_df_str(m: SsaModule, name_id: u64) -> str {
+    if name_id < m.strings.len() { m.strings[name_id].clone() } else { "" }
+}
+
+/// Conservative static analysis determining whether an AOT module can read `req.headers`.
+/// Unlocks the zero-syscall Linux SHM fast path when `false`.
+pub fn ssa_module_reads_req_headers(m: SsaModule) -> bool {
+    let init_idx: Option<u64> = .None
+    let entry_obj: Option<u64> = .None
+    for i in 0..m.functions.len() {
+        for b in m.functions[i].blocks {
+            for inst in b.insts {
+                match inst {
+                    .EvalDynamic { .. } => return true,
+                    .IcGet { name_id, .. } | .IcCallMethod { name_id, .. } => {
+                        if ssa_df_str(m, name_id) == "headers" { return true }
+                    },
+                    .IntrinsicCall { intrinsic_id, args, .. } if intrinsic_id == SSA_INTR_SET_ENTRY_OBJ && args.len() == 1u64 => {
+                        init_idx = .Some(i)
+                        entry_obj = .Some(args[0])
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let ii = init_idx ?? { return true }
+    let eo = entry_obj ?? { return true }
+    let fetch_v: Option<u64> = .None
+    let fetch_set_count = 0u64
+    for b in m.functions[ii].blocks {
+        for inst in b.insts {
+            match inst {
+                .IcSet { obj, name_id, val, .. } if obj == eo => {
+                    if ssa_df_str(m, name_id) == "fetch" {
+                        fetch_v = .Some(val)
+                        fetch_set_count += 1u64
+                    }
+                },
+                .IntrinsicCall { intrinsic_id, args, .. } if intrinsic_id == SSA_INTR_SET_ENTRY_OBJ && args.len() == 1u64 => {},
+                _ => {
+                    let euses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut euses)
+                    for u in euses { if u == eo { return true } }
+                },
+            }
+        }
+        let etuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut etuses)
+        for u in etuses { if u == eo { return true } }
+    }
+    if fetch_set_count != 1u64 { return true }
+    let fv = fetch_v ?? { return true }
+    let fetch_fid: Option<u64> = .None
+    for b in m.functions[ii].blocks {
+        for inst in b.insts {
+            match inst {
+                .MakeClosure { dst, fn_id, .. } | .MakeAsyncFrame { dst, fn_id, .. } if dst == fv => {
+                    fetch_fid = .Some(fn_id)
+                },
+                _ => {},
+            }
+        }
+    }
+    let fid = fetch_fid ?? { return true }
+    let fi: Option<u64> = .None
+    for i in 0..m.functions.len() {
+        if m.functions[i].id == fid { fi = .Some(i); break }
+    }
+    let fetch_f = m.functions[fi ?? { return true }]
+    if fetch_f.blocks.is_empty() { return true }
+    if fetch_f.blocks[0].label.ends_with(".args") { return true }
+    let has_meta = fetch_f.has_this || fetch_f.has_new_target || fetch_f.js_param_count > 0u64 || fetch_f.capture_count > 0u64
+    if has_meta && fetch_f.js_param_count == 0u64 { return false }
+    let req_idx: u64 = if fetch_f.has_this { 1u64 } else { 0u64 }
+    if req_idx >= fetch_f.blocks[0].params.len() { return false }
+
+    let req_vals: Set<u64> = Set.new()
+    let req_slots: Set<u64> = Set.new()
+    req_vals.insert(fetch_f.blocks[0].params[req_idx].val)
+    let changed = true
+    let iters = 0u32
+    while changed && iters < 8u32 {
+        changed = false
+        iters += 1u32
+        for b in fetch_f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .StoreLocal { slot, src } if req_vals.contains(src) && !req_slots.contains(slot) => {
+                        req_slots.insert(slot); changed = true
+                    },
+                    .LoadLocal { dst, slot, .. } if req_slots.contains(slot) && !req_vals.contains(dst) => {
+                        req_vals.insert(dst); changed = true
+                    },
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } if req_vals.contains(src) && !req_vals.contains(dst) => {
+                        req_vals.insert(dst); changed = true
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    if changed { return true }
+    for b in fetch_f.blocks {
+        for inst in b.insts {
+            match inst {
+                .StoreLocal { .. } | .LoadLocal { .. } | .Narrow { .. } | .RcDup { .. } | .RcFree { .. } => {},
+                .IcGet { obj, name_id, .. } => {
+                    if req_vals.contains(obj) {
+                        let nm = ssa_df_str(m, name_id)
+                        if nm != "url" && nm != "method" && nm != "body" { return true }
+                    }
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses { if req_vals.contains(u) { return true } }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses { if req_vals.contains(u) { return true } }
+    }
+    false
 }

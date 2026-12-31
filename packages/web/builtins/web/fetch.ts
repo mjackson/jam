@@ -34,6 +34,7 @@
   const _keys = W.keys;
   const _hasOwn = W.hasOwn;
   const _safeCall = W.call;
+  const _Symbol = W.Symbol;
   const _uncurry = W.uncurry;
   const _symIterator = W.symIterator;
   const _symToStringTag = W.symToStringTag;
@@ -116,6 +117,7 @@
   const _opsFetchPullCredit = ops.fetchPullCredit;
   const _opsFetchAbort = ops.fetchAbort;
   const _opsWaitUntilTrack = ops.waitUntilTrack;
+  const _opsIsCtx = ops.isCtx;
 
   function pResolve(v: any): any {
     return new _Promise((res: any) => res(v));
@@ -696,8 +698,9 @@
       _safeCall(callback, thisArg, p.value, p.name, this);
     }
   }, 1);
+  const _hdrProtoEntries = Headers.prototype.entries;
   _defineProperty(Headers.prototype, _symIterator, {
-    value: Headers.prototype.entries,
+    value: _hdrProtoEntries,
     writable: true,
     enumerable: false,
     configurable: true,
@@ -900,6 +903,9 @@
   }
 
   function extractBody(object: any): { stream: any; source: any; contentType: string | null; lazyKind?: string; lazyVal?: any; rawHint?: any; emptyFormData?: boolean } {
+    if (typeof object === "string") {
+      return { stream: null, source: object, contentType: "text/plain;charset=UTF-8", lazyKind: "string", lazyVal: object, rawHint: object };
+    }
     if (_isReadableStream(object)) {
       W.attachResponseStreamPull(object);
       return { stream: object, source: null, contentType: null };
@@ -1062,6 +1068,7 @@
     _defineWebGetter(proto, "body", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) throw new _TypeError("Illegal invocation");
+      clearFastResIf(this);
       return st.bodyObj ? ensureBodyStream(st.bodyObj) : null;
     });
     _defineWebGetter(proto, "bodyUsed", function (this: any): boolean {
@@ -1073,6 +1080,7 @@
     _defineWebMethod(proto, "arrayBuffer", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
+      clearFastResIf(this);
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => {
         const ab = new _ArrayBuffer(b.byteLength);
         if (b.byteLength > 0) _taSet(new _Uint8Array(ab), b);
@@ -1082,30 +1090,35 @@
     _defineWebMethod(proto, "bytes", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
+      clearFastResIf(this);
       return consumeBodyBytes(st.bodyObj);
     }, 0);
     _defineWebMethod(proto, "blob", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
+      clearFastResIf(this);
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => {
-        const mime = asciiLower(getMimeType(st.headersState));
+        const mime = asciiLower(st.headersState === null ? (st.defaultCt || "") : getMimeType(st.headersState));
         return W.createBlobRaw(b, mime);
       });
     }, 0);
     _defineWebMethod(proto, "text", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
+      clearFastResIf(this);
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => utf8Decode(b));
     }, 0);
     _defineWebMethod(proto, "json", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
+      clearFastResIf(this);
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => _parseJSON(utf8Decode(b)));
     }, 0);
     _defineWebMethod(proto, "formData", function (this: any): any {
       const st = _wmGet(stateMap, this);
       if (!st) return pReject(new _TypeError("Illegal invocation"));
-      const ct = getMimeType(st.headersState);
+      clearFastResIf(this);
+      const ct = st.headersState === null ? (st.defaultCt || "") : getMimeType(st.headersState);
       const isEmptyFd = st.bodyObj !== null && st.bodyObj.emptyFormData === true;
       return _promiseThen(consumeBodyBytes(st.bodyObj), (b: Uint8Array) => {
         const semi = _strIndexOf(ct, ";");
@@ -1451,33 +1464,107 @@
 
   // ---- Response ----
   const _resState = new _WeakMap();
+  const _fastRes: any[] = [undefined, 200, "text/plain;charset=UTF-8", ""];
+  function clearFastResIf(res: any): void {
+    if (_fastRes[0] === res) {
+      _fastRes[0] = undefined;
+      _fastRes[2] = "";
+      _fastRes[3] = "";
+    }
+  }
+  function ensureResponseHeaders(st: any, res?: any): any {
+    if (st.headers === null) {
+      const h = createHeaders("response");
+      const hs = _wmGet(_hdrState, h);
+      if (st.defaultCt !== null) hdrAppendInternal(hs, "content-type", st.defaultCt);
+      st.headers = h;
+      st.headersState = hs;
+    }
+    if (res !== undefined) clearFastResIf(res);
+    return st.headers;
+  }
+  function hdrFillFromKeys(st: any, init: any, ks: any[]): void {
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      const desc = _getOwnPropDesc(init, k);
+      if (desc && desc.enumerable) {
+        const keyStr = toByteString(k, "Header name");
+        const valStr = toByteString(init[k], "Header value");
+        hdrAppendInternal(st, keyStr, valStr);
+      }
+    }
+  }
+  function tryLazyHeadersInit(initHeaders: any): { lazy: boolean; ct: string | null; keys: any[] | null } {
+    if (initHeaders === undefined) return { lazy: true, ct: null, keys: null };
+    if (initHeaders === null || (typeof initHeaders !== "object" && typeof initHeaders !== "function")) {
+      return { lazy: false, ct: null, keys: null };
+    }
+    const srcSt = _wmGet(_hdrState, initHeaders);
+    if (srcSt !== undefined) {
+      if (initHeaders[_symIterator] !== _hdrProtoEntries) return { lazy: false, ct: null, keys: null };
+      if (srcSt.len === 0) return { lazy: true, ct: null, keys: null };
+      if (srcSt.len === 1 && srcSt.items[0].name === "content-type") return { lazy: true, ct: srcSt.items[0].value, keys: null };
+      return { lazy: false, ct: null, keys: null };
+    }
+    if (typeof initHeaders === "object") {
+      const proto = _getProtoOf(initHeaders);
+      if (proto === _ObjectProto || proto === null) {
+        if (initHeaders[_symIterator] !== undefined) return { lazy: false, ct: null, keys: null };
+        const ks = _reflectOwnKeys(initHeaders);
+        if (ks.length === 0) return { lazy: true, ct: null, keys: ks };
+        if (ks.length === 1 && typeof ks[0] === "string") {
+          const desc = _getOwnPropDesc(initHeaders, ks[0]);
+          if (desc && desc.enumerable && !desc.get && !desc.set && asciiLower(ks[0]) === "content-type") {
+            const valStr = normalizeHeaderValue(toByteString(initHeaders[ks[0]], "Header value"));
+            if (!isValidHeaderValue(valStr)) throw new _TypeError("Invalid header value.");
+            return { lazy: true, ct: valStr, keys: null };
+          }
+        }
+        return { lazy: false, ct: null, keys: ks };
+      }
+    }
+    return { lazy: false, ct: null, keys: null };
+  }
 
   function Response(this: any, body?: any, init?: any): void {
     if (!new.target) throw new _TypeError("Failed to construct 'Response': Please use the 'new' operator.");
     if (arguments.length === 1 && arguments[0] === _tok) return;
-    if (init !== undefined && init !== null && typeof init !== "object" && typeof init !== "function") {
+    const hasInit = init !== undefined && init !== null;
+    if (hasInit && typeof init !== "object" && typeof init !== "function") {
       throw new _TypeError("ResponseInit must be an object.");
     }
-    const opts = init !== undefined && init !== null ? init : _objectCreate(null);
     let status = 200;
-    if (opts.status !== undefined) {
-      const n = _Number(opts.status) >>> 0;
-      if (n < 200 || n > 599) {
-        throw new _RangeError("Response status (" + n + ") is outside [200, 599].");
-      }
-      status = n;
-    }
     let statusText = "";
-    if (opts.statusText !== undefined) {
-      statusText = toByteString(opts.statusText, "statusText");
-      if (!isValidStatusText(statusText)) {
-        throw new _TypeError("Invalid statusText.");
+    let initHeaders: any = undefined;
+    if (hasInit) {
+      const rawStatus = init.status;
+      if (rawStatus !== undefined) {
+        const n = _Number(rawStatus) >>> 0;
+        if (n < 200 || n > 599) {
+          throw new _RangeError("Response status (" + n + ") is outside [200, 599].");
+        }
+        status = n;
       }
+      const rawStatusText = init.statusText;
+      if (rawStatusText !== undefined) {
+        statusText = toByteString(rawStatusText, "statusText");
+        if (!isValidStatusText(statusText)) {
+          throw new _TypeError("Invalid statusText.");
+        }
+      }
+      initHeaders = init.headers;
     }
-    const headers = createHeaders("response");
-    const headersSt = _wmGet(_hdrState, headers);
-    if (opts.headers !== undefined) {
-      hdrFill(headersSt, opts.headers);
+    let headers: any = null;
+    let headersSt: any = null;
+    let defaultCt: string | null = null;
+    const lazyInfo = tryLazyHeadersInit(initHeaders);
+    if (lazyInfo.lazy) {
+      defaultCt = lazyInfo.ct;
+    } else {
+      headers = createHeaders("response");
+      headersSt = _wmGet(_hdrState, headers);
+      if (lazyInfo.keys !== null) hdrFillFromKeys(headersSt, initHeaders, lazyInfo.keys);
+      else hdrFill(headersSt, initHeaders);
     }
     let bodyObj: any = null;
     if (body !== undefined && body !== null) {
@@ -1486,8 +1573,12 @@
       }
       const extracted = extractBody(body);
       bodyObj = makeBodyObj(extracted);
-      if (extracted.contentType !== null && !hdrHasInternal(headersSt, "content-type")) {
-        hdrAppendInternal(headersSt, "content-type", extracted.contentType);
+      if (extracted.contentType !== null) {
+        if (headers === null) {
+          if (defaultCt === null) defaultCt = extracted.contentType;
+        } else if (!hdrHasInternal(headersSt, "content-type")) {
+          hdrAppendInternal(headersSt, "content-type", extracted.contentType);
+        }
       }
     }
     _wmSet(_resState, this, {
@@ -1498,8 +1589,15 @@
       statusText,
       headers,
       headersState: headersSt,
+      defaultCt,
       bodyObj,
     });
+    if (headers === null && (bodyObj === null || bodyObj.lazyKind === "string")) {
+      _fastRes[0] = this;
+      _fastRes[1] = status;
+      _fastRes[2] = defaultCt !== null ? defaultCt : "text/plain;charset=UTF-8";
+      _fastRes[3] = bodyObj === null ? "" : bodyObj.rawHint;
+    }
   }
   _defineWebInterface(Response, "Response", _ObjectProto);
   _defineProperty(Response, "length", { value: 0, writable: false, enumerable: false, configurable: true });
@@ -1537,7 +1635,7 @@
   _defineWebGetter(Response.prototype, "headers", function (this: any): any {
     const st = _wmGet(_resState, this);
     if (!st) throw new _TypeError("Illegal invocation");
-    return st.headers;
+    return ensureResponseHeaders(st, this);
   });
   _defineProperty(Response.prototype, "__jamRawBody", {
     get(this: any): any {
@@ -1552,6 +1650,7 @@
     const st = _wmGet(_resState, this);
     if (!st) throw new _TypeError("Illegal invocation");
     if (isBodyUnusable(st.bodyObj)) throw new _TypeError("Response body is unusable.");
+    ensureResponseHeaders(st, this);
     const clonedBody = cloneBody(st.bodyObj);
     const clonedHeaders = createHeaders(st.headersState.guard);
     hdrCopyRaw(_wmGet(_hdrState, clonedHeaders), st.headersState);
@@ -1564,6 +1663,7 @@
       statusText: st.statusText,
       headers: clonedHeaders,
       headersState: _wmGet(_hdrState, clonedHeaders),
+      defaultCt: null,
       bodyObj: clonedBody,
     });
     return copy;
@@ -1580,6 +1680,7 @@
       statusText: "",
       headers,
       headersState: _wmGet(_hdrState, headers),
+      defaultCt: null,
       bodyObj: null,
     });
     return r;
@@ -1604,6 +1705,7 @@
       statusText: "",
       headers,
       headersState: hs,
+      defaultCt: null,
       bodyObj: null,
     });
     return r;
@@ -1613,29 +1715,43 @@
     if (arguments.length < 1) throw new _TypeError("1 argument required.");
     const encoded = _stringifyJSON(data);
     if (encoded === undefined) throw new _TypeError("Value is not JSON serializable.");
-    if (init !== undefined && init !== null && typeof init !== "object" && typeof init !== "function") {
+    const hasInit = init !== undefined && init !== null;
+    if (hasInit && typeof init !== "object" && typeof init !== "function") {
       throw new _TypeError("ResponseInit must be an object.");
     }
-    const opts = init !== undefined && init !== null ? init : _objectCreate(null);
     let status = 200;
-    if (opts.status !== undefined) {
-      const n = _Number(opts.status) >>> 0;
-      if (n < 200 || n > 599) throw new _RangeError("Invalid status: " + n);
-      status = n;
-    }
-    if (isNullBodyStatus(status)) throw new _TypeError("Response.json cannot use null body status.");
     let statusText = "";
-    if (opts.statusText !== undefined) {
-      statusText = toByteString(opts.statusText, "statusText");
-      if (!isValidStatusText(statusText)) throw new _TypeError("Invalid statusText.");
+    let initHeaders: any = undefined;
+    if (hasInit) {
+      const rawStatus = init.status;
+      if (rawStatus !== undefined) {
+        const n = _Number(rawStatus) >>> 0;
+        if (n < 200 || n > 599) throw new _RangeError("Invalid status: " + n);
+        status = n;
+      }
+      if (isNullBodyStatus(status)) throw new _TypeError("Response.json cannot use null body status.");
+      const rawStatusText = init.statusText;
+      if (rawStatusText !== undefined) {
+        statusText = toByteString(rawStatusText, "statusText");
+        if (!isValidStatusText(statusText)) throw new _TypeError("Invalid statusText.");
+      }
+      initHeaders = init.headers;
     }
-    const headers = createHeaders("response");
-    const hs = _wmGet(_hdrState, headers);
-    if (opts.headers !== undefined) hdrFill(hs, opts.headers);
-    if (!hdrHasInternal(hs, "content-type")) {
-      hdrAppendInternal(hs, "content-type", "application/json");
+    let headers: any = null;
+    let hs: any = null;
+    let defaultCt: string | null = null;
+    const lazyInfo = tryLazyHeadersInit(initHeaders);
+    if (lazyInfo.lazy) {
+      defaultCt = lazyInfo.ct !== null ? lazyInfo.ct : "application/json";
+    } else {
+      headers = createHeaders("response");
+      hs = _wmGet(_hdrState, headers);
+      if (lazyInfo.keys !== null) hdrFillFromKeys(hs, initHeaders, lazyInfo.keys);
+      else hdrFill(hs, initHeaders);
+      if (!hdrHasInternal(hs, "content-type")) {
+        hdrAppendInternal(hs, "content-type", "application/json");
+      }
     }
-    const bytes = utf8Encode(encoded);
     const r = new Response(_tok);
     _wmSet(_resState, r, {
       type: "default",
@@ -1645,8 +1761,15 @@
       statusText,
       headers,
       headersState: hs,
-      bodyObj: { stream: null, source: bytes, disturbed: false, rawHint: encoded, lazyKind: "bytes", lazyVal: bytes },
+      defaultCt,
+      bodyObj: { stream: null, source: encoded, disturbed: false, rawHint: encoded, lazyKind: "string", lazyVal: encoded },
     });
+    if (headers === null) {
+      _fastRes[0] = r;
+      _fastRes[1] = status;
+      _fastRes[2] = defaultCt !== null ? defaultCt : "application/json";
+      _fastRes[3] = encoded;
+    }
     return r;
   }, 1);
 
@@ -1839,6 +1962,7 @@
     st.statusText = statusText;
     st.headers = headers;
     st.headersState = _wmGet(_hdrState, headers);
+    st.defaultCt = null;
     st.bodyObj = bodyObj;
     _wmSet(_resState, r, st);
     return r;
@@ -2267,6 +2391,7 @@
         rst.statusText = "";
         rst.headers = emptyHdrs;
         rst.headersState = _wmGet(_hdrState, emptyHdrs);
+        rst.defaultCt = null;
         rst.bodyObj = null;
         _wmSet(_resState, r, rst);
         entry.settled = true;
@@ -2496,7 +2621,7 @@
       _defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
     };
     const waitUntil = function (this: any, p: any): void {
-      if (!_wsHas(_ctxBrand, this)) {
+      if (!_wsHas(_ctxBrand, this) && !(typeof _opsIsCtx === "function" && _opsIsCtx(this))) {
         throw new _TypeError("Illegal invocation");
       }
       if (arguments.length < 1) {
@@ -2577,62 +2702,102 @@
         }
       }
     };
-    const inboundDispatch = (entry: any, fetchFn: any, method: string, url: string, bodyStr: string, reqHeadersBuf: any): any => {
-      const hdrs = createHeaders("none");
-      const hSt = _wmGet(_hdrState, hdrs);
-      if (hSt !== undefined && reqHeadersBuf !== undefined) {
-        decodeWireHeadersInto(hSt, reqHeadersBuf);
-      }
-      let bodyUsed = false;
-      const consumeBody = (): boolean => {
-        if (bodyUsed) return false;
-        bodyUsed = true;
-        return true;
-      };
-      const req = _objectCreate(_ObjectProto);
-      defData(req, "url", url);
-      defData(req, "method", method);
-      defData(req, "body", bodyStr);
-      defData(req, "headers", hdrs);
-      _defineProperty(req, "bodyUsed", {
-        get: (): boolean => bodyUsed,
-        enumerable: true,
-        configurable: true,
-      });
-      defData(req, "text", (): any => {
-        if (!consumeBody()) return pReject(new _TypeError("Body has already been consumed."));
-        return pResolve(bodyStr);
-      });
-      defData(req, "json", (): any => {
-        if (!consumeBody()) return pReject(new _TypeError("Body has already been consumed."));
-        try {
-          return pResolve(_parseJSON(bodyStr));
-        } catch (e) {
-          return pReject(e);
+    const _kBodyUsed = _Symbol("jam.bodyUsed");
+    const _kHdrBuf = _Symbol("jam.hdrBuf");
+    const _kHdrs = _Symbol("jam.hdrs");
+    const _InboundReqProto = _objectCreate(_ObjectProto);
+    _defineProperty(_InboundReqProto, "bodyUsed", {
+      get(this: any): boolean { return this[_kBodyUsed] === true; },
+      enumerable: true,
+      configurable: true,
+    });
+    _defineProperty(_InboundReqProto, "headers", {
+      get(this: any): any {
+        let h = this[_kHdrs];
+        if (h === undefined) {
+          h = createHeaders("none");
+          const buf = this[_kHdrBuf];
+          if (buf !== undefined) {
+            const hSt = _wmGet(_hdrState, h);
+            if (hSt !== undefined) decodeWireHeadersInto(hSt, buf);
+            this[_kHdrBuf] = undefined;
+          }
+          this[_kHdrs] = h;
         }
-      });
-      defData(req, "arrayBuffer", (): any => {
-        if (!consumeBody()) return pReject(new _TypeError("Body has already been consumed."));
-        const bytes = utf8Encode(bodyStr);
-        return pResolve(cloneU8(bytes).buffer);
-      });
+        return h;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    defData(_InboundReqProto, "text", function (this: any): any {
+      if (this[_kBodyUsed]) return pReject(new _TypeError("Body has already been consumed."));
+      this[_kBodyUsed] = true;
+      return pResolve(this.body);
+    });
+    defData(_InboundReqProto, "json", function (this: any): any {
+      if (this[_kBodyUsed]) return pReject(new _TypeError("Body has already been consumed."));
+      this[_kBodyUsed] = true;
+      try {
+        return pResolve(_parseJSON(this.body));
+      } catch (e) {
+        return pReject(e);
+      }
+    });
+    defData(_InboundReqProto, "arrayBuffer", function (this: any): any {
+      if (this[_kBodyUsed]) return pReject(new _TypeError("Body has already been consumed."));
+      this[_kBodyUsed] = true;
+      const bytes = utf8Encode(this.body);
+      return pResolve(cloneU8(bytes).buffer);
+    });
+    const _InboundCtxProto = _objectCreate(_ObjectProto);
+    defData(_InboundCtxProto, "waitUntil", waitUntil);
+    const _extractOut = _objectCreate(null);
+    _extractOut.status = 200;
+    _extractOut.ct = "text/plain;charset=UTF-8";
+    _extractOut.headersWire = undefined;
+    _extractOut.isStream = false;
+    _extractOut.streamObj = undefined;
+    _extractOut.pullFn = undefined;
+    _extractOut.body = "";
+    const InboundRequest = function (this: any, method: string, url: string, bodyStr: string, reqHeadersBuf: any): void {
+      this.url = url;
+      this.method = method;
+      this.body = bodyStr;
+      this[_kBodyUsed] = false;
+      this[_kHdrBuf] = reqHeadersBuf;
+      this[_kHdrs] = undefined;
+    };
+    InboundRequest.prototype = _InboundReqProto;
+    _Object.freeze(_InboundReqProto);
+    _Object.freeze(_InboundCtxProto);
+    const inboundDispatch = (entry: any, fetchFn: any, method: string, url: string, bodyStr: string, reqHeadersBuf: any): any => {
+      const req = new (InboundRequest as any)(method, url, bodyStr, reqHeadersBuf);
       const env = _objectCreate(null);
-      const ctx = _objectCreate(_ObjectProto);
+      const ctx = _objectCreate(_InboundCtxProto);
       _wsAdd(_ctxBrand, ctx);
-      defData(ctx, "waitUntil", waitUntil);
       return _safeCall(fetchFn, entry, req, env, ctx);
     };
     const inboundExtract = (res: any): any => {
-      const out = _objectCreate(null);
+      const out = _extractOut;
       let status = 200;
       let ct = "text/plain;charset=UTF-8";
+      out.headersWire = undefined;
+      out.isStream = false;
+      out.streamObj = undefined;
+      out.pullFn = undefined;
+      out.body = "";
       const isObj = res !== null && (typeof res === "object" || typeof res === "function");
       const rSt = isObj ? _wmGet(_resState, res) : undefined;
       if (rSt !== undefined) {
         status = rSt.status > 0 ? rSt.status : 200;
-        const hct = hdrGetInternal(rSt.headersState, "content-type");
-        if (hct !== null && hct.length > 0) ct = hct;
-        const hw = encodeWireHeaders(rSt.headersState);
+        let hw: Uint8Array | undefined = undefined;
+        if (rSt.headersState === null) {
+          if (rSt.defaultCt !== null) ct = rSt.defaultCt;
+        } else {
+          const hct = hdrGetInternal(rSt.headersState, "content-type");
+          if (hct !== null) ct = hct;
+          hw = encodeWireHeaders(rSt.headersState);
+        }
         const bo = rSt.bodyObj;
         out.status = status;
         out.ct = ct;
@@ -2703,7 +2868,12 @@
       out.body = res;
       return out;
     };
-    _opsSetInboundDispatch(inboundDispatch, inboundExtract);
+    _opsSetInboundDispatch(inboundDispatch, inboundExtract, {
+      reqProto: _InboundReqProto,
+      ctxProto: _InboundCtxProto,
+      kHdrBuf: _kHdrBuf,
+      fastRes: _fastRes,
+    });
   }
 
   // Expose on private `ops._` for host integration.

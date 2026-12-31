@@ -10,7 +10,8 @@
 #define WEB_OPS_MAX_BYTES (16u * 1024u * 1024u)
 #define WEB_OPS_COARSEN_NS 100000ull
 
-extern void jam_qjs_set_inbound_dispatch(JSContext *js_ctx, JSValueConst dispatch_fn, JSValueConst extract_fn);
+extern void jam_qjs_set_inbound_dispatch(JSContext *js_ctx, JSValueConst dispatch_fn, JSValueConst extract_fn, JSValueConst fast_cfg);
+extern int32_t jam_qjs_is_active_ctx(JSContext *js_ctx, JSValueConst v);
 
 static uint64_t g_math_rng_state = 0u;
 static uint64_t g_clock_epoch = 0u;
@@ -747,10 +748,15 @@ static int eval_global_bytecode(JSContext *ctx, uint32_t idx, JSValueConst ops) 
     return 0;
 }
 
+static JSValue op_is_ctx(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return JS_NewBool(ctx, argc >= 1 && jam_qjs_is_active_ctx(ctx, argv[0]));
+}
+
 static JSValue op_set_inbound_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
-        jam_qjs_set_inbound_dispatch(ctx, argv[0], (argc >= 2 && JS_IsFunction(ctx, argv[1])) ? argv[1] : JS_UNDEFINED);
+        jam_qjs_set_inbound_dispatch(ctx, argv[0], (argc >= 2 && JS_IsFunction(ctx, argv[1])) ? argv[1] : JS_UNDEFINED, argc >= 3 ? argv[2] : JS_UNDEFINED);
     }
     return JS_UNDEFINED;
 }
@@ -829,6 +835,7 @@ static JSValue op_wait_until_track(JSContext *ctx, JSValueConst this_val, int ar
 
 static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("setInboundDispatch", 2, op_set_inbound_dispatch),
+    JS_CFUNC_DEF("isCtx", 1, op_is_ctx),
     JS_CFUNC_DEF("setFetchDeliver", 1, op_set_fetch_deliver),
     JS_CFUNC_DEF("fetchStart", 2, op_fetch_start),
     JS_CFUNC_DEF("fetchReqBody", 3, op_fetch_req_body),
