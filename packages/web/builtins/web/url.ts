@@ -19,9 +19,9 @@
   const _reflectOwnKeys = W.reflectOwnKeys;
   const _safeCall = W.call;
   const _symIterator = W.Symbol.iterator;
-  const _strCharCodeAt = W.strCharCodeAt;
   const _taLength = W.taLength;
   const _arrPush = W.arrPush;
+  const _emptyU8 = W.emptyU8;
 
   const _arrNew = W.arrNew;
   const _arrSet = W.arrSet;
@@ -41,6 +41,7 @@
   const _opsUrlspSerialize = ops.urlspSerialize;
   const _opsUrlspSort = ops.urlspSort;
   const _opsUtf8DecodeSlice = ops.utf8DecodeSlice;
+  const _opsTextEncodeUtf16 = ops.textEncodeUtf16;
   const _opsClockEpoch = ops.clockEpoch;
 
   const FIELD_HREF = 0;
@@ -62,41 +63,7 @@
   }
 
   function encodeUsvUtf8(s: string): Uint8Array {
-    const n = s.length;
-    const tmp = new _Uint8Array(n * 3);
-    let o = 0;
-    for (let i = 0; i < n; i++) {
-      const cu = _strCharCodeAt(s, i);
-      if (cu < 0x80) {
-        tmp[o++] = cu;
-      } else if (cu < 0x800) {
-        tmp[o++] = 0xc0 | (cu >> 6);
-        tmp[o++] = 0x80 | (cu & 0x3f);
-      } else if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < n) {
-        const next = _strCharCodeAt(s, i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          i++;
-          const cp = 0x10000 + ((cu - 0xd800) << 10) + (next - 0xdc00);
-          tmp[o++] = 0xf0 | (cp >> 18);
-          tmp[o++] = 0x80 | ((cp >> 12) & 0x3f);
-          tmp[o++] = 0x80 | ((cp >> 6) & 0x3f);
-          tmp[o++] = 0x80 | (cp & 0x3f);
-        } else {
-          tmp[o++] = 0xef;
-          tmp[o++] = 0xbf;
-          tmp[o++] = 0xbd;
-        }
-      } else if (cu >= 0xd800 && cu <= 0xdfff) {
-        tmp[o++] = 0xef;
-        tmp[o++] = 0xbf;
-        tmp[o++] = 0xbd;
-      } else {
-        tmp[o++] = 0xe0 | (cu >> 12);
-        tmp[o++] = 0x80 | ((cu >> 6) & 0x3f);
-        tmp[o++] = 0x80 | (cu & 0x3f);
-      }
-    }
-    return _taSubarray(tmp, 0, o);
+    return s.length === 0 ? _emptyU8 : _opsTextEncodeUtf16(s);
   }
 
   function scanUrlOffsets(packed: Uint8Array): any {

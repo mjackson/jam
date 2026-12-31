@@ -108,10 +108,8 @@
   const _defineWebGetter = W.defineWebGetter;
   const _defineWebMethod = W.defineWebMethod;
   const _toWebIDLString = W.toWebIDLString;
-  const _encodeUtf16Le = W.encodeUtf16Le;
 
   const _opsTextEncodeUtf16 = ops.textEncodeUtf16;
-  const _opsTextDecoderInit = ops.textDecoderInit;
   const _opsTextDecode = ops.textDecode;
   const _opsUtf8DecodeSlice = ops.utf8DecodeSlice;
   const _opsSetFetchDeliver = ops.setFetchDeliver;
@@ -128,12 +126,29 @@
   function pReject(r: any): any {
     return new _Promise((_res: any, rej: any) => rej(r));
   }
+  let _utf8DecScratch: Uint8Array | null = null;
   function utf8Encode(s: string): Uint8Array {
-    return _opsTextEncodeUtf16(_encodeUtf16Le(s));
+    return s.length === 0 ? new _Uint8Array(0) : _opsTextEncodeUtf16(s);
   }
   function utf8Decode(bytes: Uint8Array, ignoreBom: boolean = false, fatal: boolean = false): string {
-    const stateBuf = new _Uint8Array(16);
-    _opsTextDecoderInit("utf-8", fatal, ignoreBom, stateBuf);
+    if (_taByteLength(bytes) === 0) return "";
+    let stateBuf = _utf8DecScratch;
+    if (stateBuf === null) {
+      stateBuf = new _Uint8Array(16);
+      _utf8DecScratch = stateBuf;
+    }
+    stateBuf[0] = 0;
+    stateBuf[1] = (fatal ? 1 : 0) | (ignoreBom ? 2 : 0);
+    stateBuf[2] = 0;
+    stateBuf[3] = 0;
+    stateBuf[4] = 0x80;
+    stateBuf[5] = 0xbf;
+    stateBuf[6] = 0;
+    stateBuf[7] = 0;
+    stateBuf[8] = 0;
+    stateBuf[9] = 0;
+    stateBuf[10] = 0;
+    stateBuf[11] = 0;
     const out = _opsTextDecode(stateBuf, bytes, false);
     if (out === null) {
       if (fatal) throw new _TypeError("Invalid UTF-8.");
@@ -1918,8 +1933,15 @@
     return out;
   }
   function bytesToByteString(b: Uint8Array, off: number, len: number): string {
+    if (len === 0) return "";
+    const end = off + len;
+    let ascii = true;
+    for (let i = off; i < end; i++) {
+      if (b[i] >= 0x80) { ascii = false; break; }
+    }
+    if (ascii) return _opsUtf8DecodeSlice(b, off, end);
     let out = "";
-    for (let i = 0; i < len; i++) out += _strFromCharCode(b[off + i]);
+    for (let i = off; i < end; i++) out += _strFromCharCode(b[i]);
     return out;
   }
   function isValidHeaderValBytes(b: Uint8Array, off: number, len: number): boolean {
