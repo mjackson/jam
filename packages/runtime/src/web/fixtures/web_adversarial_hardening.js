@@ -39,6 +39,29 @@
   const _throwsDC = (fn) => {
     try { fn(); return false; } catch (e) { return _isDC(e); }
   };
+  const _expectGetterBrand = (proto, prop, recv) => {
+    const desc = _origGetOwnPropDesc(proto, prop);
+    if (!desc || typeof desc.get !== "function") return false;
+    return _throwsTE(() => _call(desc.get, recv));
+  };
+  const _expectSetterBrand = (proto, prop, recv, val) => {
+    const desc = _origGetOwnPropDesc(proto, prop);
+    if (!desc || typeof desc.set !== "function") return false;
+    return _throwsTE(() => _call(desc.set, recv, val));
+  };
+  const _expectSetter0Arg = (proto, prop, recv) => {
+    const desc = _origGetOwnPropDesc(proto, prop);
+    if (!desc || typeof desc.set !== "function") return false;
+    return _throwsTE(() => _call(desc.set, recv));
+  };
+  function _expectMethodBrand(proto, name, recv, a1, a2) {
+    const desc = _origGetOwnPropDesc(proto, name);
+    if (!desc || typeof desc.value !== "function") return false;
+    const fn = desc.value;
+    if (arguments.length >= 5) return _throwsTE(() => _call(fn, recv, a1, a2));
+    if (arguments.length >= 4) return _throwsTE(() => _call(fn, recv, a1));
+    return _throwsTE(() => _call(fn, recv));
+  }
 
   // 2b. Verify WorkerGlobalScope / DedicatedWorkerGlobalScope / Navigator hierarchy & descriptors.
   if (self !== globalThis) return "GS_SELF";
@@ -81,13 +104,12 @@
     }
   }
   for (let j = 0; j < badRecvs.length; j++) {
-    if (!_throwsTE(() => _call(WorkerGlobalScope.prototype.btoa, badRecvs[j], "a"))) return "GS_RECV_BTOA";
-    if (!_throwsTE(() => _call(WorkerGlobalScope.prototype.atob, badRecvs[j], "YQ=="))) return "GS_RECV_ATOB";
-    if (!_throwsTE(() => _call(WorkerGlobalScope.prototype.reportError, badRecvs[j], new Error("x")))) return "GS_RECV_REPORTERR";
+    if (!_expectMethodBrand(WorkerGlobalScope.prototype, "btoa", badRecvs[j], "a")) return "GS_RECV_BTOA";
+    if (!_expectMethodBrand(WorkerGlobalScope.prototype, "atob", badRecvs[j], "YQ==")) return "GS_RECV_ATOB";
+    if (!_expectMethodBrand(WorkerGlobalScope.prototype, "reportError", badRecvs[j], new Error("x"))) return "GS_RECV_REPORTERR";
   }
-  const navUaGet = _origGetOwnPropDesc(Navigator.prototype, "userAgent").get;
-  if (!_throwsTE(() => _call(navUaGet, {}))) return "GS_NAV_RECV_OBJ";
-  if (!_throwsTE(() => _call(navUaGet, _origCreate(navigator)))) return "GS_NAV_RECV_SUB";
+  if (!_expectGetterBrand(Navigator.prototype, "userAgent", {})) return "GS_NAV_RECV_OBJ";
+  if (!_expectGetterBrand(Navigator.prototype, "userAgent", _origCreate(navigator))) return "GS_NAV_RECV_SUB";
 
   // 3. Tamper with primordials aggressively before running every Web API.
   const _proto0Desc = {
@@ -147,20 +169,18 @@
   if (!_throwsTE(() => new MessageEvent("m", { ports: [{}] }))) return "TAMPER_ME_BAD_PORT";
   const plainEv = new Event("plain");
   for (const prop of ["data", "origin", "lastEventId", "source", "ports"]) {
-    const g = _origGetOwnPropDesc(MessageEvent.prototype, prop).get;
-    if (!_throwsTE(() => _call(g, {})) || !_throwsTE(() => _call(g, plainEv))) {
+    if (!_expectGetterBrand(MessageEvent.prototype, prop, {}) || !_expectGetterBrand(MessageEvent.prototype, prop, plainEv)) {
       return "TAMPER_ME_BRAND_" + prop;
     }
   }
-  if (!_throwsTE(() => _call(MessageEvent.prototype.initMessageEvent, {}, "x"))) return "TAMPER_ME_BRAND_INIT";
+  if (!_expectMethodBrand(MessageEvent.prototype, "initMessageEvent", {}, "x")) return "TAMPER_ME_BRAND_INIT";
 
   const ceDef = new CloseEvent("close");
   if (ceDef.wasClean !== false || ceDef.code !== 0 || ceDef.reason !== "") return "TAMPER_CE_DEF";
   const ceFull = new CloseEvent("close", { wasClean: 1, code: 65536 + 1000, reason: "bye" });
   if (ceFull.wasClean !== true || ceFull.code !== 1000 || ceFull.reason !== "bye") return "TAMPER_CE_FULL";
   for (const prop of ["wasClean", "code", "reason"]) {
-    const g = _origGetOwnPropDesc(CloseEvent.prototype, prop).get;
-    if (!_throwsTE(() => _call(g, {})) || !_throwsTE(() => _call(g, plainEv))) {
+    if (!_expectGetterBrand(CloseEvent.prototype, prop, {}) || !_expectGetterBrand(CloseEvent.prototype, prop, plainEv)) {
       return "TAMPER_CE_BRAND_" + prop;
     }
   }
@@ -171,8 +191,7 @@
   const preEv = new PromiseRejectionEvent("unhandledrejection", { promise: dummyP, reason: "boom", cancelable: true });
   if (preEv.promise !== dummyP || preEv.reason !== "boom" || !preEv.cancelable) return "TAMPER_PRE_VAL";
   for (const prop of ["promise", "reason"]) {
-    const g = _origGetOwnPropDesc(PromiseRejectionEvent.prototype, prop).get;
-    if (!_throwsTE(() => _call(g, {})) || !_throwsTE(() => _call(g, plainEv))) {
+    if (!_expectGetterBrand(PromiseRejectionEvent.prototype, prop, {}) || !_expectGetterBrand(PromiseRejectionEvent.prototype, prop, plainEv)) {
       return "TAMPER_PRE_BRAND_" + prop;
     }
   }
@@ -278,16 +297,15 @@
   const mc1 = new MessageChannel();
   const mc2 = new MessageChannel();
   if (!(mc1.port1 instanceof MessagePort) || !(mc1.port2 instanceof EventTarget)) return "TAMPER_MC_INST";
-  if (!_throwsTE(() => _call(_origGetOwnPropDesc(MessageChannel.prototype, "port1").get, {}))) return "TAMPER_MC_BRAND1";
-  if (!_throwsTE(() => _call(_origGetOwnPropDesc(MessageChannel.prototype, "port2").get, {}))) return "TAMPER_MC_BRAND2";
-  if (!_throwsTE(() => _call(MessagePort.prototype.postMessage, {}, 1))) return "TAMPER_MP_BRAND_PM";
-  if (!_throwsTE(() => _call(MessagePort.prototype.start, {}))) return "TAMPER_MP_BRAND_ST";
-  if (!_throwsTE(() => _call(MessagePort.prototype.close, {}))) return "TAMPER_MP_BRAND_CL";
+  if (!_expectGetterBrand(MessageChannel.prototype, "port1", {})) return "TAMPER_MC_BRAND1";
+  if (!_expectGetterBrand(MessageChannel.prototype, "port2", {})) return "TAMPER_MC_BRAND2";
+  if (!_expectMethodBrand(MessagePort.prototype, "postMessage", {}, 1)) return "TAMPER_MP_BRAND_PM";
+  if (!_expectMethodBrand(MessagePort.prototype, "start", {})) return "TAMPER_MP_BRAND_ST";
+  if (!_expectMethodBrand(MessagePort.prototype, "close", {})) return "TAMPER_MP_BRAND_CL";
   for (const hName of ["onmessage", "onmessageerror"]) {
-    const d = _origGetOwnPropDesc(MessagePort.prototype, hName);
-    if (!_throwsTE(() => _call(d.get, {}))) return "TAMPER_MP_BRAND_G_" + hName;
-    if (!_throwsTE(() => _call(d.set, {}, null))) return "TAMPER_MP_BRAND_S_" + hName;
-    if (!_throwsTE(() => _call(d.set, mc1.port1))) return "TAMPER_MP_0ARG_" + hName;
+    if (!_expectGetterBrand(MessagePort.prototype, hName, {})) return "TAMPER_MP_BRAND_G_" + hName;
+    if (!_expectSetterBrand(MessagePort.prototype, hName, {}, null)) return "TAMPER_MP_BRAND_S_" + hName;
+    if (!_expectSetter0Arg(MessagePort.prototype, hName, mc1.port1)) return "TAMPER_MP_0ARG_" + hName;
   }
   if (!_throwsTE(() => mc1.port1.postMessage())) return "TAMPER_MP_PM_0ARG";
   // postMessage(undefined) succeeds.
@@ -363,13 +381,13 @@
     return "TAMPER_PERF_SORT_ALL";
   }
   // Cross-class and plain-object brand checks + DataCloneError on performance objects.
-  if (!_throwsTE(() => _call(_origGetOwnPropDesc(PerformanceEntry.prototype, "name").get, {}))) return "TAMPER_PE_BRAND";
-  if (!_throwsTE(() => _call(_origGetOwnPropDesc(PerformanceMark.prototype, "detail").get, ms15))) return "TAMPER_PMK_CROSS_BRAND";
-  if (!_throwsTE(() => _call(_origGetOwnPropDesc(PerformanceMeasure.prototype, "detail").get, mk30))) return "TAMPER_PMS_CROSS_BRAND";
-  if (!_throwsTE(() => _call(PerformanceObserverEntryList.prototype.getEntries, {}))) return "TAMPER_POEL_BRAND";
-  if (!_throwsTE(() => _call(Performance.prototype.mark, {}, "x"))) return "TAMPER_P_BRAND";
+  if (!_expectGetterBrand(PerformanceEntry.prototype, "name", {})) return "TAMPER_PE_BRAND";
+  if (!_expectGetterBrand(PerformanceMark.prototype, "detail", ms15)) return "TAMPER_PMK_CROSS_BRAND";
+  if (!_expectGetterBrand(PerformanceMeasure.prototype, "detail", mk30)) return "TAMPER_PMS_CROSS_BRAND";
+  if (!_expectMethodBrand(PerformanceObserverEntryList.prototype, "getEntries", {})) return "TAMPER_POEL_BRAND";
+  if (!_expectMethodBrand(Performance.prototype, "mark", {}, "x")) return "TAMPER_P_BRAND";
   const po = new PerformanceObserver(() => {});
-  if (!_throwsTE(() => _call(PerformanceObserver.prototype.observe, {}, { type: "mark" }))) return "TAMPER_PO_BRAND";
+  if (!_expectMethodBrand(PerformanceObserver.prototype, "observe", {}, { type: "mark" })) return "TAMPER_PO_BRAND";
   if (!_throwsTE(() => po.observe({}))) return "TAMPER_PO_EMPTY";
   if (!_throwsTE(() => po.observe({ entryTypes: ["mark"], type: "mark" }))) return "TAMPER_PO_BOTH";
   if (!_throwsTE(() => po.observe({ entryTypes: ["mark"], buffered: true }))) return "TAMPER_PO_BUF_ET";
