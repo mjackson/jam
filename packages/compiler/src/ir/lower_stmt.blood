@@ -354,7 +354,9 @@ priv fn lower_var_decl_list(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunctio
             }
             let has_init = jam_ts.node_op(ctx.tree, decl) == .Equals
             let ann_ty: Option<IrType> = if (has_init && dcount >= 3) || (!has_init && dcount >= 2) {
-                .Some(resolve_type_node(ctx.text, ctx.tree, ctx.named_shapes, mut m, jam_ts.node_child(ctx.tree, decl, 1)))
+                let rt = resolve_type_node(ctx.text, ctx.tree, ctx.named_shapes, mut m, jam_ts.node_child(ctx.tree, decl, 1))
+                sync_union_str_f64_sid(mut ctx, m)
+                .Some(rt)
             } else {
                 .None
             }
@@ -893,17 +895,21 @@ priv fn lower_switch_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
     if jam_ts.node_child_count(ctx.tree, n) < 2 {
         fail LowerError { message: "malformed switch statement", at: n_start }
     }
-    let disc = lower_expr(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 0))?
+    let disc_node = jam_ts.node_child(ctx.tree, n, 0)
+    let disc = lower_expr(mut ctx, mut m, mut f, disc_node)?
     let dty = val_type(f, disc)
     if dty != .F64 && dty != .Str && dty != .I1 {
         fail LowerError { message: "switch discriminant must be number, string, or boolean in AOT mode", at: n_start }
     }
     let disc_slot = add_local(mut f, fresh_temp_name(mut ctx, "sw"), dty, if dty == .Str { AllocTier.RequestArena } else { AllocTier.Stack })
     emit_inst(mut f, ctx.cur_bb, IrInst.StoreLocal { slot: disc_slot, src: disc, ty: dty })
+    let sw_union = match_switch_union_disc(ctx, m, f, disc_node)
 
     let case_block = jam_ts.node_child(ctx.tree, n, 1)
     let clause_count = jam_ts.node_child_count(ctx.tree, case_block)
     let clause_bbs: Vec<u64> = []
+    let clause_tags: Vec<Option<i32>> = []
+    let covered_tags: Set<i32> = Set.new()
     let default_idx: Option<u64> = .None
     for i in 0..clause_count {
         let cl = jam_ts.node_child(ctx.tree, case_block, i)
@@ -912,6 +918,13 @@ priv fn lower_switch_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
                 fail LowerError { message: "duplicate default clause in switch statement", at: jam_ts.node_start(ctx.tree, cl) }
             }
             default_idx = .Some(i)
+            clause_tags.push(.None)
+        } else if sw_union is .Some((_, _, usid)) && jam_ts.node_has_children(ctx.tree, cl) {
+            let ct = switch_case_union_tag(ctx, m, usid, jam_ts.node_first_child(ctx.tree, cl))
+            if ct is .Some(tid) { covered_tags.insert(tid) }
+            clause_tags.push(ct)
+        } else {
+            clause_tags.push(.None)
         }
         clause_bbs.push(new_block(mut f, "sw_case"))
     }
@@ -947,17 +960,40 @@ priv fn lower_switch_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
     let sw_local_len = f.locals.len()
     let saved_closures = clone_local_closures(ctx.local_closures)
     let saved_meta = clone_var_meta(ctx.var_meta)
+    let saved_unions = clone_narrowed_union_vars(ctx.narrowed_union_vars)
     ctx.break_targets.push(end_bb)
+    let prev_terminated = true
     for i in 0..clause_count {
         let cl = jam_ts.node_child(ctx.tree, case_block, i)
         ctx.cur_bb = clause_bbs[i]
         let stmt_start: u64 = if jam_ts.node_kind(ctx.tree, cl) == .CaseClause { 1 } else { 0 }
         let c_children = jam_ts.node_child_count(ctx.tree, cl)
+        ctx.narrowed_union_vars = clone_narrowed_union_vars(saved_unions)
+        if prev_terminated && sw_union is .Some((uvname, uslot, usid)) {
+            let mutates = false
+            for si in stmt_start..c_children {
+                if node_mutates_ident(ctx, jam_ts.node_child(ctx.tree, cl, si), uvname) {
+                    mutates = true
+                    break
+                }
+            }
+            if !mutates {
+                let tag_opt: Option<i32> = if jam_ts.node_kind(ctx.tree, cl) == .DefaultClause {
+                    find_single_uncovered_tag(m, usid, covered_tags)
+                } else {
+                    clause_tags[i]
+                }
+                if tag_opt is .Some(tid) {
+                    ctx.narrowed_union_vars.insert(uvname.clone(), (uslot, usid, tid))
+                }
+            }
+        }
         for si in stmt_start..c_children {
             lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, cl, si))?
             if is_terminated(f, ctx.cur_bb) { break }
         }
-        if !is_terminated(f, ctx.cur_bb) {
+        prev_terminated = is_terminated(f, ctx.cur_bb)
+        if !prev_terminated {
             let fall_bb = if i + 1 < clause_count { clause_bbs[i + 1] } else { end_bb }
             f.blocks[ctx.cur_bb].term = IrTerm.Br { target: fall_bb }
         }
@@ -968,6 +1004,7 @@ priv fn lower_switch_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction,
     }
     ctx.local_closures = move saved_closures
     ctx.var_meta = move saved_meta
+    ctx.narrowed_union_vars = move saved_unions
     ctx.cur_bb = end_bb
 }
 
@@ -982,15 +1019,53 @@ pub fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_
             let prev_local_len = f.locals.len()
             let saved_closures = clone_local_closures(ctx.local_closures)
             let saved_meta = clone_var_meta(ctx.var_meta)
-            for child in jam_ts.node_children(ctx.tree, n) {
+            let saved_unions = clone_narrowed_union_vars(ctx.narrowed_union_vars)
+            let bcount = jam_ts.node_child_count(ctx.tree, n)
+            for si in 0..bcount {
+                let child = jam_ts.node_child(ctx.tree, n, si)
+                let post_plan: NarrowPlan = .None
+                if jam_ts.node_kind(ctx.tree, child) == .IfStatement && jam_ts.node_child_count(ctx.tree, child) == 2 {
+                    let then_n = jam_ts.node_child(ctx.tree, child, 1)
+                    if stmt_always_terminates(ctx, then_n) {
+                        post_plan = extract_narrow_plan(ctx, m, f, jam_ts.node_child(ctx.tree, child, 0))
+                    }
+                }
                 lower_stmt(mut ctx, mut m, mut f, child)?
                 if is_terminated(f, ctx.cur_bb) { break }
+                match post_plan {
+                    .UnionTag { var_name, slot, shape_id, else_tag: .Some(eid), .. } => {
+                        let mutates_rest = false
+                        for ri in (si + 1)..bcount {
+                            if node_mutates_ident(ctx, jam_ts.node_child(ctx.tree, n, ri), var_name) {
+                                mutates_rest = true
+                                break
+                            }
+                        }
+                        if !mutates_rest {
+                            ctx.narrowed_union_vars.insert(var_name.clone(), (slot, shape_id, eid))
+                        }
+                    },
+                    .PrimType { var_name, slot, shape_id, else_ty: .Some(ety), .. } => {
+                        let mutates_rest = false
+                        for ri in (si + 1)..bcount {
+                            if node_mutates_ident(ctx, jam_ts.node_child(ctx.tree, n, ri), var_name) {
+                                mutates_rest = true
+                                break
+                            }
+                        }
+                        if !mutates_rest {
+                            let _ = apply_prim_narrow_shadow(mut ctx, mut f, var_name, slot, shape_id, ety)
+                        }
+                    },
+                    _ => {},
+                }
             }
             for i in prev_local_len..f.locals.len() {
                 f.locals[i].name = ""
             }
             ctx.local_closures = move saved_closures
             ctx.var_meta = move saved_meta
+            ctx.narrowed_union_vars = move saved_unions
         },
         .VariableStatement => {
             for child in jam_ts.node_children(ctx.tree, n) {
@@ -1051,16 +1126,55 @@ pub fn lower_stmt(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunction, n: jam_
                     }
                 }
             }
+            let narrow_plan = extract_narrow_plan(ctx, m, f, cond_node)
+            let saved_unions = clone_narrowed_union_vars(ctx.narrowed_union_vars)
+            let prim_then_slot: Option<u64> = .None
+            match narrow_plan {
+                .UnionTag { var_name, slot, shape_id, then_tag: .Some(tid), .. } => {
+                    if !node_mutates_ident(ctx, then_node, var_name) {
+                        ctx.narrowed_union_vars.insert(var_name.clone(), (slot, shape_id, tid))
+                    }
+                },
+                .PrimType { var_name, slot, shape_id, then_ty: .Some(tty), .. } => {
+                    if !node_mutates_ident(ctx, then_node, var_name) {
+                        prim_then_slot = .Some(apply_prim_narrow_shadow(mut ctx, mut f, var_name, slot, shape_id, tty))
+                    }
+                },
+                _ => {},
+            }
             lower_stmt(mut ctx, mut m, mut f, then_node)?
             if narrow_slot is .Some(ns) {
                 f.locals[ns].name = ""
             }
+            if prim_then_slot is .Some(ps) {
+                f.locals[ps].name = ""
+            }
+            ctx.narrowed_union_vars = clone_narrowed_union_vars(saved_unions)
             if !is_terminated(f, ctx.cur_bb) {
                 f.blocks[ctx.cur_bb].term = IrTerm.Br { target: merge_bb }
             }
             if has_else {
                 ctx.cur_bb = else_bb
-                lower_stmt(mut ctx, mut m, mut f, jam_ts.node_child(ctx.tree, n, 2))?
+                let else_node = jam_ts.node_child(ctx.tree, n, 2)
+                let prim_else_slot: Option<u64> = .None
+                match narrow_plan {
+                    .UnionTag { var_name, slot, shape_id, else_tag: .Some(eid), .. } => {
+                        if !node_mutates_ident(ctx, else_node, var_name) {
+                            ctx.narrowed_union_vars.insert(var_name.clone(), (slot, shape_id, eid))
+                        }
+                    },
+                    .PrimType { var_name, slot, shape_id, else_ty: .Some(ety), .. } => {
+                        if !node_mutates_ident(ctx, else_node, var_name) {
+                            prim_else_slot = .Some(apply_prim_narrow_shadow(mut ctx, mut f, var_name, slot, shape_id, ety))
+                        }
+                    },
+                    _ => {},
+                }
+                lower_stmt(mut ctx, mut m, mut f, else_node)?
+                if prim_else_slot is .Some(ps) {
+                    f.locals[ps].name = ""
+                }
+                ctx.narrowed_union_vars = move saved_unions
                 if !is_terminated(f, ctx.cur_bb) {
                     f.blocks[ctx.cur_bb].term = IrTerm.Br { target: merge_bb }
                 }
@@ -1471,7 +1585,21 @@ priv fn emit_ret_completion(mut ctx: LowerCtx, mut m: IrModule, mut f: IrFunctio
     }
 }
 
-priv fn node_mutates_ident(ctx: LowerCtx, node: jam_ts.NodeId, name: str) -> bool {
+priv fn stmt_always_terminates(ctx: LowerCtx, node: jam_ts.NodeId) -> bool {
+    let nk = jam_ts.node_kind(ctx.tree, node)
+    if nk is .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement {
+        return true
+    }
+    if nk == .Block {
+        let cc = jam_ts.node_child_count(ctx.tree, node)
+        if cc > 0 {
+            return stmt_always_terminates(ctx, jam_ts.node_child(ctx.tree, node, cc - 1))
+        }
+    }
+    false
+}
+
+pub fn node_mutates_ident(ctx: LowerCtx, node: jam_ts.NodeId, name: str) -> bool {
     let nk = jam_ts.node_kind(ctx.tree, node)
     let count = jam_ts.node_child_count(ctx.tree, node)
     if nk == .BinaryExpression && count >= 3 {
