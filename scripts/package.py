@@ -325,9 +325,13 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
     openssl_prefix = resolve_darwin_openssl_prefix(
         required_path="lib/libcrypto.a", prefer_brew=True
     )
+    libssl_a = openssl_prefix / "lib" / "libssl.a"
+    if not libssl_a.is_file():
+        raise FileNotFoundError(f"Expected OpenSSL static archive at {libssl_a}")
     static_lib_dir = temp / "openssl-static-lib"
     static_lib_dir.mkdir(parents=True, exist_ok=True)
     (static_lib_dir / "libcrypto.a").symlink_to(openssl_prefix / "lib" / "libcrypto.a")
+    (static_lib_dir / "libssl.a").symlink_to(libssl_a)
     q_inc = shlex.quote(str(openssl_prefix / "include"))
     q_lib = shlex.quote(str(static_lib_dir))
 
