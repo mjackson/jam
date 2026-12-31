@@ -1995,3 +1995,286 @@ test "worker_loop AOT subfetch queues early rejects in Ready and aborts out-of-o
     JamRuntimeApi.fd_close(fds[1])
     }
 }
+
+test "worker_loop_global_scope_and_messaging_warm_requests" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let js = "let reqCount = 0;\n"
+        js.push("export default {\n")
+        js.push("  async fetch(req) {\n")
+        js.push("    reqCount += 1;\n")
+        js.push("    if (self !== globalThis) return new Response('BAD_SELF', { status: 500 });\n")
+        js.push("    if (!(globalThis instanceof DedicatedWorkerGlobalScope)) return new Response('BAD_DWGS', { status: 500 });\n")
+        js.push("    if (!(globalThis instanceof WorkerGlobalScope)) return new Response('BAD_WGS', { status: 500 });\n")
+        js.push("    if (!(globalThis instanceof EventTarget)) return new Response('BAD_ET', { status: 500 });\n")
+        js.push("    if (isSecureContext !== true) return new Response('BAD_SECURE', { status: 500 });\n")
+        js.push("    if (origin !== 'null') return new Response('BAD_ORIGIN', { status: 500 });\n")
+        js.push("    if (!(navigator instanceof Navigator) || navigator.userAgent !== 'Jam') return new Response('BAD_NAV', { status: 500 });\n")
+        js.push("    if ('language' in navigator || 'platform' in navigator || 'hardwareConcurrency' in navigator) return new Response('BAD_NAV_LEAK', { status: 500 });\n")
+        js.push("    const ch1 = new MessageChannel();\n")
+        js.push("    const ch2 = new MessageChannel();\n")
+        js.push("    const buf = new Uint8Array([reqCount, 10 + reqCount, 20 + reqCount, 30 + reqCount]).buffer;\n")
+        js.push("    const forwarded = new Promise((resolve, reject) => {\n")
+        js.push("      ch1.port2.onmessage = (ev) => {\n")
+        js.push("        try {\n")
+        js.push("          if (!ev.isTrusted || !(ev instanceof MessageEvent)) return reject('BAD_EV');\n")
+        js.push("          if (!Object.isFrozen(ev.ports) || ev.ports.length !== 1 || ev.ports[0] !== ev.data.sub) return reject('BAD_PORTS');\n")
+        js.push("          const u8 = new Uint8Array(ev.data.buf);\n")
+        js.push("          if (u8.byteLength !== 4 || u8[0] !== reqCount || u8[3] !== 30 + reqCount) return reject('BAD_BUF');\n")
+        js.push("          ev.ports[0].postMessage(ev.data.path + ':' + u8[1]);\n")
+        js.push("          ev.ports[0].close();\n")
+        js.push("          resolve('fwd-ok');\n")
+        js.push("        } catch (e) { reject(String(e)); }\n")
+        js.push("      };\n")
+        js.push("    });\n")
+        js.push("    const reply = new Promise((resolve) => {\n")
+        js.push("      ch2.port1.onmessage = (ev) => resolve(ev.data);\n")
+        js.push("    });\n")
+        js.push("    ch1.port1.postMessage({ path: req.url, buf, sub: ch2.port2 }, [buf, ch2.port2]);\n")
+        js.push("    if (buf.byteLength !== 0) return new Response('BUF_NOT_DETACHED', { status: 500 });\n")
+        js.push("    let neuteredThrew = false;\n")
+        js.push("    try { ch1.port1.postMessage({ p: ch2.port2 }, [ch2.port2]); } catch (e) { neuteredThrew = e instanceof DOMException && e.name === 'DataCloneError'; }\n")
+        js.push("    if (!neuteredThrew) return new Response('PORT_NOT_NEUTERED', { status: 500 });\n")
+        js.push("    const fRes = await forwarded;\n")
+        js.push("    const rRes = await reply;\n")
+        js.push("    ch1.port1.close(); ch1.port2.close(); ch2.port1.close();\n")
+        js.push("    return new Response(fRes + '|' + rRes + '|n=' + reqCount);\n")
+        js.push("  }\n")
+        js.push("};\n")
+
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let out_path = get_unique_temp_path("test_wloop_gs_msg_warm", "jam")
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(worker_ping(worker) == 0)
+
+        let r1 = dispatch_worker_request_split(mut worker, 1, "GET", "/warm-1", "", 2000, 5000, 8000)
+        assert(r1.rc == 0 && r1.status == 200 && r1.body == "fwd-ok|/warm-1:11|n=1")
+
+        let r2 = dispatch_worker_request_split(mut worker, 2, "GET", "/warm-2", "", 2000, 5000, 8000)
+        assert(r2.rc == 0 && r2.status == 200 && r2.body == "fwd-ok|/warm-2:12|n=2")
+
+        let r3 = dispatch_worker_request_split(mut worker, 3, "GET", "/warm-3", "", 2000, 5000, 8000)
+        assert(r3.rc == 0 && r3.status == 200 && r3.body == "fwd-ok|/warm-3:13|n=3")
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(out_bytes)
+    }
+}
+
+test "worker_loop_rejection_and_task_isolation_across_warm_requests" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let js = "let currentReq = 'init';\n"
+        js.push("const seenRejections = [];\n")
+        js.push("let danglingTimerFired = 0;\n")
+        js.push("let danglingPortFired = 0;\n")
+        js.push("let keptDanglingChannel = null;\n")
+        js.push("addEventListener('unhandledrejection', (ev) => {\n")
+        js.push("  ev.preventDefault();\n")
+        js.push("  seenRejections.push(currentReq + ':' + String(ev.reason));\n")
+        js.push("});\n")
+        js.push("function nextTaskTurn() {\n")
+        js.push("  return new Promise((resolve) => {\n")
+        js.push("    const ch = new MessageChannel();\n")
+        js.push("    ch.port2.onmessage = () => { ch.port1.close(); ch.port2.close(); resolve(); };\n")
+        js.push("    ch.port1.postMessage(1);\n")
+        js.push("  });\n")
+        js.push("}\n")
+        js.push("export default {\n")
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/req1') {\n")
+        js.push("      currentReq = 'r1';\n")
+        js.push("      // Trigger an unhandled rejection observed & prevented during Request 1's microtask checkpoint.\n")
+        js.push("      Promise.reject('r1-unhandled');\n")
+        js.push("      // Queue dangling timer & MessagePort task right before returning from Request 1.\n")
+        js.push("      setTimeout(() => { danglingTimerFired += 1; }, 0);\n")
+        js.push("      keptDanglingChannel = new MessageChannel();\n")
+        js.push("      keptDanglingChannel.port2.onmessage = () => { danglingPortFired += 1; };\n")
+        js.push("      keptDanglingChannel.port1.postMessage('dangling-r1');\n")
+        js.push("      return new Response('r1-ok');\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/req2') {\n")
+        js.push("      // Before updating currentReq, verify Request 1's rejection fired during Request 1.\n")
+        js.push("      if (seenRejections.length !== 1 || seenRejections[0] !== 'r1:r1-unhandled') {\n")
+        js.push("        return new Response('R1_REJ_BAD:' + seenRejections.join(','), { status: 500 });\n")
+        js.push("      }\n")
+        js.push("      currentReq = 'r2';\n")
+        js.push("      // Yield across both MessagePort and setTimeout turns so any uncancelled R1 work would fire.\n")
+        js.push("      await nextTaskTurn();\n")
+        js.push("      await new Promise((resolve) => setTimeout(resolve, 0));\n")
+        js.push("      if (danglingTimerFired !== 0 || danglingPortFired !== 0) {\n")
+        js.push("        return new Response('LEAK_TASK:' + danglingTimerFired + ':' + danglingPortFired, { status: 500 });\n")
+        js.push("      }\n")
+        js.push("      if (seenRejections.length !== 1) {\n")
+        js.push("        return new Response('LEAK_REJ:' + seenRejections.join(','), { status: 500 });\n")
+        js.push("      }\n")
+        js.push("      // Verify top-level unhandledrejection listener survived across warm Request 1 -> Request 2.\n")
+        js.push("      Promise.reject('r2-unhandled');\n")
+        js.push("      await nextTaskTurn();\n")
+        js.push("      if (keptDanglingChannel) { keptDanglingChannel.port1.close(); keptDanglingChannel.port2.close(); keptDanglingChannel = null; }\n")
+        js.push("      return new Response('r2-ok|t=' + danglingTimerFired + '|p=' + danglingPortFired + '|rej=' + seenRejections.join(','));\n")
+        js.push("    }\n")
+        js.push("    currentReq = 'r3';\n")
+        js.push("    await nextTaskTurn();\n")
+        js.push("    return new Response('r3-ok|t=' + danglingTimerFired + '|p=' + danglingPortFired + '|n=' + seenRejections.length);\n")
+        js.push("  }\n")
+        js.push("};\n")
+
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let out_path = get_unique_temp_path("test_wloop_rej_task_iso", "jam")
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(worker_ping(worker) == 0)
+
+        let r1 = dispatch_worker_request_split(mut worker, 1, "GET", "/req1", "", 2000, 5000, 8000)
+        assert(r1.rc == 0)
+        assert(r1.body == "r1-ok")
+        assert(r1.status == 200)
+
+        let r2 = dispatch_worker_request_split(mut worker, 2, "GET", "/req2", "", 2000, 5000, 8000)
+        assert(r2.rc == 0)
+        assert(r2.body == "r2-ok|t=0|p=0|rej=r1:r1-unhandled,r2:r2-unhandled")
+        assert(r2.status == 200)
+
+        let r3 = dispatch_worker_request_split(mut worker, 3, "GET", "/req3", "", 2000, 5000, 8000)
+        assert(r3.rc == 0)
+        assert(r3.body == "r3-ok|t=0|p=0|n=2")
+        assert(r3.status == 200)
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(out_bytes)
+    }
+}
+
+test "worker_loop_performance_timeline_bounded_warm_requests" {
+    provide { JamRuntimeApi, QjsRuntime } {
+        let js = "export default {\n"
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/r1') {\n")
+        js.push("      // 1. Verify PerformanceObserver async delivery for marks & measures.\n")
+        js.push("      const observed = new Promise((resolve, reject) => {\n")
+        js.push("        const obs = new PerformanceObserver((list) => {\n")
+        js.push("          obs.disconnect();\n")
+        js.push("          const all = list.getEntries();\n")
+        js.push("          const mks = list.getEntriesByType('mark');\n")
+        js.push("          const mss = list.getEntriesByType('measure');\n")
+        js.push("          if (all.length !== 3 || mks.length !== 2 || mss.length !== 1) {\n")
+        js.push("            return reject('BAD_OBS_LEN:' + all.length + ':' + mks.length + ':' + mss.length);\n")
+        js.push("          }\n")
+        js.push("          if (all[0].name !== 'obs-a' || all[1].name !== 'obs-ms' || all[2].name !== 'obs-b') {\n")
+        js.push("            return reject('BAD_OBS_ORDER');\n")
+        js.push("          }\n")
+        js.push("          resolve('obs-3');\n")
+        js.push("        });\n")
+        js.push("        obs.observe({ entryTypes: ['mark', 'measure'] });\n")
+        js.push("      });\n")
+        js.push("      performance.mark('obs-b', { startTime: 20 });\n")
+        js.push("      performance.mark('obs-a', { startTime: 10 });\n")
+        js.push("      performance.measure('obs-ms', { start: 15, duration: 2 });\n")
+        js.push("      const obsTag = await observed;\n")
+        js.push("      // 2. Clear and populate 2,500 marks + 2,500 measures in Request 1.\n")
+        js.push("      performance.clearMarks();\n")
+        js.push("      performance.clearMeasures();\n")
+        js.push("      for (let i = 0; i < 2500; i++) {\n")
+        js.push("        performance.mark('r1-m-' + i, { startTime: i + 1 });\n")
+        js.push("        performance.measure('r1-ms-' + i, { start: i + 1, duration: 1 });\n")
+        js.push("      }\n")
+        js.push("      return new Response(obsTag + '|m=' + performance.getEntriesByType('mark').length + '|ms=' + performance.getEntriesByType('measure').length);\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/r2') {\n")
+        js.push("      // Push 2,500 more marks & measures across warm request boundary -> 5,000 total, capped at 4,096 each.\n")
+        js.push("      for (let i = 0; i < 2500; i++) {\n")
+        js.push("        performance.mark('r2-m-' + i, { startTime: 3000 + i });\n")
+        js.push("        performance.measure('r2-ms-' + i, { start: 3000 + i, duration: 1 });\n")
+        js.push("      }\n")
+        js.push("      const marks = performance.getEntriesByType('mark');\n")
+        js.push("      const measures = performance.getEntriesByType('measure');\n")
+        js.push("      if (marks.length !== 4096 || measures.length !== 4096) {\n")
+        js.push("        return new Response('BAD_CAP:' + marks.length + ':' + measures.length, { status: 500 });\n")
+        js.push("      }\n")
+        js.push("      if (marks[0].name !== 'r1-m-904' || marks[4095].name !== 'r2-m-2499') {\n")
+        js.push("        return new Response('BAD_FIFO_M:' + marks[0].name + ':' + marks[4095].name, { status: 500 });\n")
+        js.push("      }\n")
+        js.push("      if (measures[0].name !== 'r1-ms-904' || measures[4095].name !== 'r2-ms-2499') {\n")
+        js.push("        return new Response('BAD_FIFO_MS:' + measures[0].name + ':' + measures[4095].name, { status: 500 });\n")
+        js.push("      }\n")
+        js.push("      // Buffered observer receives bounded 4,096 mark entries cleanly.\n")
+        js.push("      const bufCount = await new Promise((resolve) => {\n")
+        js.push("        const obs = new PerformanceObserver((list) => {\n")
+        js.push("          obs.disconnect();\n")
+        js.push("          resolve(list.getEntries().length);\n")
+        js.push("        });\n")
+        js.push("        obs.observe({ type: 'mark', buffered: true });\n")
+        js.push("      });\n")
+        js.push("      return new Response('r2-ok|m=' + marks.length + '|ms=' + measures.length + '|buf=' + bufCount);\n")
+        js.push("    }\n")
+        js.push("    // Request 3: live observer on measures stays bounded at 4,096 and delivers only new entries.\n")
+        js.push("    const liveCount = await new Promise((resolve) => {\n")
+        js.push("      const obs = new PerformanceObserver((list) => {\n")
+        js.push("        obs.disconnect();\n")
+        js.push("        resolve(list.getEntries().length);\n")
+        js.push("      });\n")
+        js.push("      obs.observe({ type: 'measure' });\n")
+        js.push("      performance.measure('r3-ms-1', { start: 9000, duration: 1 });\n")
+        js.push("      performance.measure('r3-ms-2', { start: 9001, duration: 1 });\n")
+        js.push("    });\n")
+        js.push("    const mLen = performance.getEntriesByType('mark').length;\n")
+        js.push("    const msLen = performance.getEntriesByType('measure').length;\n")
+        js.push("    return new Response('r3-ok|m=' + mLen + '|ms=' + msLen + '|live=' + liveCount);\n")
+        js.push("  }\n")
+        js.push("};\n")
+
+        let vfs = jam_compiler.vfs_new()
+        jam_compiler.vfs_add(mut vfs, "/index.js", js)
+        let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+            jam_compiler.BundleError { .. } => { assert(false); return },
+        }
+        let out_path = get_unique_temp_path("test_wloop_perf_bounded", "jam")
+        let ll_bytes: [u8] = ll
+        let out_bytes: [u8] = out_path
+        let sz: [u64; 1] = [0]
+        assert(compile_verified_worker_ll(ll_bytes, out_bytes, mut sz) == 0)
+
+        let zygote = zygote_start()
+        assert(!zygote.is_null())
+        let worker = spawn_verified_worker(zygote, out_bytes)
+        assert(!worker.is_null())
+        assert(worker_ping(worker) == 0)
+
+        let r1 = dispatch_worker_request_split(mut worker, 1, "GET", "/r1", "", 3000, 8000, 12000)
+        assert(r1.rc == 0 && r1.status == 200 && r1.body == "obs-3|m=2500|ms=2500")
+
+        let r2 = dispatch_worker_request_split(mut worker, 2, "GET", "/r2", "", 3000, 8000, 12000)
+        assert(r2.rc == 0 && r2.status == 200 && r2.body == "r2-ok|m=4096|ms=4096|buf=4096")
+
+        let r3 = dispatch_worker_request_split(mut worker, 3, "GET", "/r3", "", 3000, 8000, 12000)
+        assert(r3.rc == 0 && r3.status == 200 && r3.body == "r3-ok|m=4096|ms=4096|live=2")
+
+        worker_close(mut worker)
+        zygote_stop(mut zygote)
+        worker_unlink(out_bytes)
+    }
+}

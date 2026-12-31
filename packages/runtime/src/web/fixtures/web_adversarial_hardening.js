@@ -20,8 +20,76 @@
   try { new Performance(); } catch (e) { perfCtorThrew = e instanceof TypeError; }
   if (!perfCtorThrew) return "PERF_CTOR";
 
-  // 3. Tamper with primordials aggressively before running every Web API.
+  // Capture pristine helpers for assertions before aggressive primordial tampering.
   const _origDefProp = Object.defineProperty;
+  const _origGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const _origGetProtoOf = Object.getPrototypeOf;
+  const _origHasOwn = Object.hasOwn;
+  const _origIsFrozen = Object.isFrozen;
+  const _origCreate = Object.create;
+  const _origIsArray = Array.isArray;
+  const _call = Function.prototype.call.bind(Function.prototype.call);
+  const _origEtAdd = EventTarget.prototype.addEventListener;
+  const _origEtRemove = EventTarget.prototype.removeEventListener;
+  const _origEtDispatch = EventTarget.prototype.dispatchEvent;
+  const _isDC = (e) => e instanceof DOMException && e.name === "DataCloneError" && e.code === 25;
+  const _throwsTE = (fn) => {
+    try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+  };
+  const _throwsDC = (fn) => {
+    try { fn(); return false; } catch (e) { return _isDC(e); }
+  };
+
+  // 2b. Verify WorkerGlobalScope / DedicatedWorkerGlobalScope / Navigator hierarchy & descriptors.
+  if (self !== globalThis) return "GS_SELF";
+  if (isSecureContext !== true) return "GS_SECURE";
+  if (origin !== "null") return "GS_ORIGIN";
+  if (!(globalThis instanceof DedicatedWorkerGlobalScope)) return "GS_DWGS_INST";
+  if (!(globalThis instanceof WorkerGlobalScope)) return "GS_WGS_INST";
+  if (!(globalThis instanceof EventTarget)) return "GS_ET_INST";
+  if (_origGetProtoOf(globalThis) !== DedicatedWorkerGlobalScope.prototype) return "GS_PROTO_1";
+  if (_origGetProtoOf(DedicatedWorkerGlobalScope.prototype) !== WorkerGlobalScope.prototype) return "GS_PROTO_2";
+  if (_origGetProtoOf(WorkerGlobalScope.prototype) !== EventTarget.prototype) return "GS_PROTO_3";
+  if (!_throwsTE(() => new WorkerGlobalScope())) return "GS_WGS_CTOR";
+  if (!_throwsTE(() => new DedicatedWorkerGlobalScope())) return "GS_DWGS_CTOR";
+  if (!_throwsTE(() => new Navigator())) return "GS_NAV_CTOR";
+  if (!(navigator instanceof Navigator) || navigator.userAgent !== "Jam") return "GS_NAV_UA";
+  if ("language" in navigator || "languages" in navigator || "platform" in navigator || "hardwareConcurrency" in navigator) {
+    return "GS_NAV_BROWSER_LEAK";
+  }
+  if (navigator.language !== undefined || navigator.platform !== undefined || navigator.hardwareConcurrency !== undefined) {
+    return "GS_NAV_BROWSER_VAL";
+  }
+  if (!_throwsDC(() => structuredClone(navigator))) return "GS_NAV_CLONE";
+
+  // Incompatible receiver TypeError on Object.create(globalThis) and {}.
+  const fakeGlobal = _origCreate(globalThis);
+  const badRecvs = [fakeGlobal, {}];
+  const wgsGetters = ["self", "isSecureContext", "origin", "navigator", "onerror", "onunhandledrejection", "onrejectionhandled"];
+  for (let i = 0; i < wgsGetters.length; i++) {
+    const desc = _origGetOwnPropDesc(WorkerGlobalScope.prototype, wgsGetters[i]);
+    if (!desc || typeof desc.get !== "function") return "GS_DESC_" + wgsGetters[i];
+    for (let j = 0; j < badRecvs.length; j++) {
+      if (!_throwsTE(() => _call(desc.get, badRecvs[j]))) return "GS_RECV_GET_" + wgsGetters[i];
+    }
+    if (typeof desc.set === "function") {
+      for (let j = 0; j < badRecvs.length; j++) {
+        if (!_throwsTE(() => _call(desc.set, badRecvs[j], null))) return "GS_RECV_SET_" + wgsGetters[i];
+      }
+      // 0-arg setter must throw TypeError.
+      if (!_throwsTE(() => _call(desc.set, globalThis))) return "GS_SET_0ARG_" + wgsGetters[i];
+    }
+  }
+  for (let j = 0; j < badRecvs.length; j++) {
+    if (!_throwsTE(() => _call(WorkerGlobalScope.prototype.btoa, badRecvs[j], "a"))) return "GS_RECV_BTOA";
+    if (!_throwsTE(() => _call(WorkerGlobalScope.prototype.atob, badRecvs[j], "YQ=="))) return "GS_RECV_ATOB";
+    if (!_throwsTE(() => _call(WorkerGlobalScope.prototype.reportError, badRecvs[j], new Error("x")))) return "GS_RECV_REPORTERR";
+  }
+  const navUaGet = _origGetOwnPropDesc(Navigator.prototype, "userAgent").get;
+  if (!_throwsTE(() => _call(navUaGet, {}))) return "GS_NAV_RECV_OBJ";
+  if (!_throwsTE(() => _call(navUaGet, _origCreate(navigator)))) return "GS_NAV_RECV_SUB";
+
+  // 3. Tamper with primordials aggressively before running every Web API.
   const _proto0Desc = {
     __proto__: null,
     set() { throw new Error("protoIdx0Set"); },
@@ -48,6 +116,297 @@
   Map.prototype.get = () => { throw new Error("mapGet"); };
 
   // 4. Smoke-check all Web APIs under hostile primordials.
+  // 4a. origin [Replaceable] under tampered Object.defineProperty & Object.prototype pollution.
+  if (self !== globalThis || isSecureContext !== true || origin !== "null" || navigator.userAgent !== "Jam") {
+    return "TAMPER_GS_ATTR";
+  }
+  globalThis.origin = "https://replaced.example";
+  if (!_origHasOwn(globalThis, "origin") || globalThis.origin !== "https://replaced.example") {
+    return "TAMPER_ORIGIN_REPLACE";
+  }
+  delete globalThis.origin;
+  if (_origHasOwn(globalThis, "origin") || globalThis.origin !== "null") {
+    return "TAMPER_ORIGIN_RESTORE";
+  }
+
+  // 4b. MessageEvent, CloseEvent, PromiseRejectionEvent & global event handlers under tampering.
+  const chEv = new MessageChannel();
+  const meDef = new MessageEvent("msg");
+  if (meDef.data !== null || meDef.origin !== "" || meDef.lastEventId !== "" || meDef.source !== null || !_origIsArray(meDef.ports) || meDef.ports.length !== 0 || !_origIsFrozen(meDef.ports)) {
+    return "TAMPER_ME_DEF";
+  }
+  const meFull = new MessageEvent("msg", { data: { k: 1 }, origin: "https://a.test", lastEventId: "id-1", source: chEv.port1, ports: [chEv.port2] });
+  if (meFull.data.k !== 1 || meFull.origin !== "https://a.test" || meFull.lastEventId !== "id-1" || meFull.source !== chEv.port1 || meFull.ports.length !== 1 || meFull.ports[0] !== chEv.port2 || !_origIsFrozen(meFull.ports)) {
+    return "TAMPER_ME_FULL";
+  }
+  meDef.initMessageEvent("m2", true, true, "hi", "https://b.test", "id-2", chEv.port1, [chEv.port2]);
+  if (meDef.type !== "m2" || !meDef.bubbles || !meDef.cancelable || meDef.data !== "hi" || meDef.origin !== "https://b.test" || meDef.lastEventId !== "id-2" || meDef.source !== chEv.port1 || meDef.ports[0] !== chEv.port2) {
+    return "TAMPER_ME_INIT";
+  }
+  if (!_throwsTE(() => new MessageEvent("m", { source: {} }))) return "TAMPER_ME_BAD_SRC";
+  if (!_throwsTE(() => new MessageEvent("m", { ports: [{}] }))) return "TAMPER_ME_BAD_PORT";
+  const plainEv = new Event("plain");
+  for (const prop of ["data", "origin", "lastEventId", "source", "ports"]) {
+    const g = _origGetOwnPropDesc(MessageEvent.prototype, prop).get;
+    if (!_throwsTE(() => _call(g, {})) || !_throwsTE(() => _call(g, plainEv))) {
+      return "TAMPER_ME_BRAND_" + prop;
+    }
+  }
+  if (!_throwsTE(() => _call(MessageEvent.prototype.initMessageEvent, {}, "x"))) return "TAMPER_ME_BRAND_INIT";
+
+  const ceDef = new CloseEvent("close");
+  if (ceDef.wasClean !== false || ceDef.code !== 0 || ceDef.reason !== "") return "TAMPER_CE_DEF";
+  const ceFull = new CloseEvent("close", { wasClean: 1, code: 65536 + 1000, reason: "bye" });
+  if (ceFull.wasClean !== true || ceFull.code !== 1000 || ceFull.reason !== "bye") return "TAMPER_CE_FULL";
+  for (const prop of ["wasClean", "code", "reason"]) {
+    const g = _origGetOwnPropDesc(CloseEvent.prototype, prop).get;
+    if (!_throwsTE(() => _call(g, {})) || !_throwsTE(() => _call(g, plainEv))) {
+      return "TAMPER_CE_BRAND_" + prop;
+    }
+  }
+
+  const dummyP = Promise.resolve(1);
+  if (!_throwsTE(() => new PromiseRejectionEvent("unhandledrejection"))) return "TAMPER_PRE_1ARG";
+  if (!_throwsTE(() => new PromiseRejectionEvent("unhandledrejection", { promise: {} }))) return "TAMPER_PRE_NOTP";
+  const preEv = new PromiseRejectionEvent("unhandledrejection", { promise: dummyP, reason: "boom", cancelable: true });
+  if (preEv.promise !== dummyP || preEv.reason !== "boom" || !preEv.cancelable) return "TAMPER_PRE_VAL";
+  for (const prop of ["promise", "reason"]) {
+    const g = _origGetOwnPropDesc(PromiseRejectionEvent.prototype, prop).get;
+    if (!_throwsTE(() => _call(g, {})) || !_throwsTE(() => _call(g, plainEv))) {
+      return "TAMPER_PRE_BRAND_" + prop;
+    }
+  }
+  // Events / EventTarget / AbortController are non-serializable (DataCloneError).
+  if (!_throwsDC(() => structuredClone(meFull))) return "TAMPER_CLONE_ME";
+  if (!_throwsDC(() => structuredClone(ceFull))) return "TAMPER_CLONE_CE";
+  if (!_throwsDC(() => structuredClone(preEv))) return "TAMPER_CLONE_PRE";
+  if (!_throwsDC(() => structuredClone(new ErrorEvent("error")))) return "TAMPER_CLONE_EE";
+  if (!_throwsDC(() => structuredClone(new EventTarget()))) return "TAMPER_CLONE_ET";
+
+  // Global event handler slot ordering, 5-arg onerror cancellation, and listener exception + re-entrancy guard.
+  let orderLog = "";
+  const errF1 = () => { orderLog += "f1,"; };
+  const errF2 = () => { orderLog += "f2,"; };
+  let onErrArgsOk = false;
+  addEventListener("error", errF1);
+  globalThis.onerror = () => { orderLog += "h1,"; };
+  addEventListener("error", errF2);
+  globalThis.onerror = (msg, file, line, col, err) => {
+    onErrArgsOk = msg === "m" && file === "f.js" && line === 12 && col === 3 && err === "eObj";
+    orderLog += "h2,";
+    return true;
+  };
+  const ee1 = new ErrorEvent("error", { cancelable: true, message: "m", filename: "f.js", lineno: 12, colno: 3, error: "eObj" });
+  dispatchEvent(ee1);
+  if (orderLog !== "f1,h2,f2," || !onErrArgsOk || !ee1.defaultPrevented) {
+    return "TAMPER_ONERROR_SLOT1:" + orderLog;
+  }
+  // Non-function coerces to null and removes slot; re-setting appends at end.
+  globalThis.onerror = 123;
+  if (globalThis.onerror !== null) return "TAMPER_ONERROR_NONFN";
+  globalThis.onerror = () => { orderLog += "h3,"; };
+  orderLog = "";
+  dispatchEvent(new ErrorEvent("error"));
+  if (orderLog !== "f1,f2,h3,") return "TAMPER_ONERROR_SLOT2:" + orderLog;
+  removeEventListener("error", errF1);
+  removeEventListener("error", errF2);
+  globalThis.onerror = null;
+
+  // Slot ordering & return-false cancellation for onunhandledrejection and onrejectionhandled.
+  for (const kind of ["unhandledrejection", "rejectionhandled"]) {
+    const prop = "on" + kind;
+    let lg = "";
+    const l1 = () => { lg += "a,"; };
+    const l2 = () => { lg += "b,"; };
+    addEventListener(kind, l1);
+    globalThis[prop] = () => { lg += "h1,"; };
+    addEventListener(kind, l2);
+    globalThis[prop] = () => { lg += "h2,"; return false; };
+    const ev1 = new PromiseRejectionEvent(kind, { promise: dummyP, reason: "r", cancelable: true });
+    dispatchEvent(ev1);
+    if (lg !== "a,h2,b," || !ev1.defaultPrevented) return "TAMPER_SLOT_" + kind;
+    globalThis[prop] = null;
+    globalThis[prop] = () => { lg += "h3,"; };
+    lg = "";
+    dispatchEvent(new PromiseRejectionEvent(kind, { promise: dummyP, reason: "r" }));
+    if (lg !== "a,b,h3,") return "TAMPER_SLOT2_" + kind;
+    removeEventListener(kind, l1);
+    removeEventListener(kind, l2);
+    globalThis[prop] = null;
+  }
+
+  // Listener exception reporting + re-entrancy guard.
+  const reported = _origCreate(null);
+  let reportedLen = 0;
+  const sentinelErr1 = new Error("listener-boom");
+  const sentinelErr2 = new Error("reentrant-boom");
+  const sentinelErr3 = new Error("after-reentry");
+  let reentryAttempted = false;
+  const errCatcher = (ev) => {
+    reported[reportedLen++] = ev.error;
+    if (!ev.isTrusted) reported[reportedLen++] = "UNTRUSTED";
+    if (ev.error === sentinelErr1 && !reentryAttempted) {
+      reentryAttempted = true;
+      reportError(sentinelErr2);
+      throw sentinelErr2;
+    }
+  };
+  addEventListener("error", errCatcher);
+  const etThrow = new EventTarget();
+  let secondListenerRan = false;
+  etThrow.addEventListener("go", () => { throw sentinelErr1; });
+  etThrow.addEventListener("go", () => { secondListenerRan = true; });
+  etThrow.dispatchEvent(new Event("go"));
+  if (!secondListenerRan || reportedLen !== 1 || reported[0] !== sentinelErr1) {
+    removeEventListener("error", errCatcher);
+    return "TAMPER_REENTRY_1";
+  }
+  // Guard must reset cleanly after re-entrant throw so subsequent reportError dispatches.
+  reportError(sentinelErr3);
+  removeEventListener("error", errCatcher);
+  if (reportedLen !== 2 || reported[1] !== sentinelErr3) return "TAMPER_REENTRY_2";
+  chEv.port1.close();
+  chEv.port2.close();
+
+  // 4c. MessageChannel / MessagePort under Array.prototype & EventTarget.prototype tampering.
+  const savedArrIterEarly = Array.prototype[Symbol.iterator];
+  EventTarget.prototype.addEventListener = () => { throw new Error("etAdd"); };
+  EventTarget.prototype.removeEventListener = () => { throw new Error("etRem"); };
+  EventTarget.prototype.dispatchEvent = () => { throw new Error("etDisp"); };
+  if (!_throwsTE(() => MessageChannel())) return "TAMPER_MC_NONEW";
+  if (!_throwsTE(() => new MessagePort())) return "TAMPER_MP_CTOR";
+  const mc1 = new MessageChannel();
+  const mc2 = new MessageChannel();
+  if (!(mc1.port1 instanceof MessagePort) || !(mc1.port2 instanceof EventTarget)) return "TAMPER_MC_INST";
+  if (!_throwsTE(() => _call(_origGetOwnPropDesc(MessageChannel.prototype, "port1").get, {}))) return "TAMPER_MC_BRAND1";
+  if (!_throwsTE(() => _call(_origGetOwnPropDesc(MessageChannel.prototype, "port2").get, {}))) return "TAMPER_MC_BRAND2";
+  if (!_throwsTE(() => _call(MessagePort.prototype.postMessage, {}, 1))) return "TAMPER_MP_BRAND_PM";
+  if (!_throwsTE(() => _call(MessagePort.prototype.start, {}))) return "TAMPER_MP_BRAND_ST";
+  if (!_throwsTE(() => _call(MessagePort.prototype.close, {}))) return "TAMPER_MP_BRAND_CL";
+  for (const hName of ["onmessage", "onmessageerror"]) {
+    const d = _origGetOwnPropDesc(MessagePort.prototype, hName);
+    if (!_throwsTE(() => _call(d.get, {}))) return "TAMPER_MP_BRAND_G_" + hName;
+    if (!_throwsTE(() => _call(d.set, {}, null))) return "TAMPER_MP_BRAND_S_" + hName;
+    if (!_throwsTE(() => _call(d.set, mc1.port1))) return "TAMPER_MP_0ARG_" + hName;
+  }
+  if (!_throwsTE(() => mc1.port1.postMessage())) return "TAMPER_MP_PM_0ARG";
+  // postMessage(undefined) succeeds.
+  mc1.port1.postMessage(undefined);
+  // Self-transfer throws DataCloneError atomically without detaching other buffers or neutering self.
+  const atomBuf = new Uint8Array([1, 2, 3, 4]).buffer;
+  if (!_throwsDC(() => mc1.port1.postMessage({ a: atomBuf }, [atomBuf, mc1.port1]))) return "TAMPER_MP_SELF_XFER";
+  if (atomBuf.byteLength !== 4) return "TAMPER_MP_SELF_DETACHED";
+  // Port transfer neuters transferred port (mc2.port1) cleanly.
+  mc1.port1.postMessage({ p: mc2.port1 }, [mc2.port1]);
+  if (!_throwsDC(() => mc1.port1.postMessage({ p: mc2.port1 }, [mc2.port1]))) return "TAMPER_MP_NEUTERED";
+  if (!_throwsDC(() => structuredClone(mc1.port1))) return "TAMPER_MP_CLONE";
+  if (!_throwsDC(() => structuredClone(mc1))) return "TAMPER_MC_CLONE";
+  // Doomed peer transfer runs transfer (detaches atomBuf and neuters mc1.port2) without throwing.
+  mc1.port1.postMessage({ b: atomBuf, peer: mc1.port2 }, [atomBuf, mc1.port2]);
+  if (atomBuf.byteLength !== 0) return "TAMPER_MP_DOOMED_BUF";
+  if (!_throwsDC(() => mc1.port1.postMessage({ peer: mc1.port2 }, [mc1.port2]))) return "TAMPER_MP_DOOMED_PEER";
+  // Verify onmessage setter works even with tampered EventTarget.prototype & Array.prototype[Symbol.iterator].
+  const mc3 = new MessageChannel();
+  const abSet = new Uint8Array([9, 8]).buffer;
+  const abSetTransfer = new Set();
+  abSetTransfer.add(abSet);
+  Array.prototype[Symbol.iterator] = () => { throw new Error("arrIter"); };
+  mc3.port1.postMessage({ ab: abSet }, { transfer: abSetTransfer });
+  if (abSet.byteLength !== 0) return "TAMPER_MP_SET_XFER";
+  mc3.port1.onmessage = () => {};
+  if (typeof mc3.port1.onmessage !== "function") return "TAMPER_MP_ONMSG";
+  mc3.port1.onmessage = null;
+  mc1.port1.close();
+  mc1.port2.close();
+  mc2.port1.close();
+  mc2.port2.close();
+  mc3.port1.close();
+  mc3.port2.close();
+  Array.prototype[Symbol.iterator] = savedArrIterEarly;
+  EventTarget.prototype.addEventListener = _origEtAdd;
+  EventTarget.prototype.removeEventListener = _origEtRemove;
+  EventTarget.prototype.dispatchEvent = _origEtDispatch;
+
+  // 4d. PerformanceEntry / Mark / Measure / Observer / 4096 FIFO ring cap under Array.prototype.sort tampering.
+  if (!_throwsTE(() => new PerformanceEntry())) return "TAMPER_PE_CTOR";
+  if (!_throwsTE(() => new PerformanceMeasure())) return "TAMPER_PMS_CTOR";
+  if (!_throwsTE(() => new PerformanceObserverEntryList())) return "TAMPER_POEL_CTOR";
+  if (!_throwsTE(() => PerformanceMark("x"))) return "TAMPER_PMK_NONEW";
+  if (!_throwsTE(() => PerformanceObserver(() => {}))) return "TAMPER_PO_NONEW";
+  const supTypes = PerformanceObserver.supportedEntryTypes;
+  if (!_origIsArray(supTypes) || !_origIsFrozen(supTypes) || supTypes.length !== 2 || supTypes[0] !== "mark" || supTypes[1] !== "measure") {
+    return "TAMPER_PO_SUP";
+  }
+  // BigInt & valueOf() -> BigInt must throw TypeError on startTime and duration.
+  if (!_throwsTE(() => new PerformanceMark("bi1", { startTime: 1n }))) return "TAMPER_PMK_BIGINT";
+  if (!_throwsTE(() => new PerformanceMark("bi2", { startTime: { valueOf() { return 1n; } } }))) return "TAMPER_PMK_BIGINT_VOF";
+  if (!_throwsTE(() => performance.mark("bi3", { startTime: { valueOf() { return 1n; } } }))) return "TAMPER_PM_BIGINT_VOF";
+  if (!_throwsTE(() => performance.measure("bi4", { start: 0, duration: { valueOf() { return 1n; } } }))) return "TAMPER_PMS_BIGINT_VOF";
+  // Non-serializable detail throws DataCloneError.
+  if (!_throwsDC(() => new PerformanceMark("bad-d", { detail: () => {} }))) return "TAMPER_PMK_DC_DETAIL";
+  if (!_throwsDC(() => performance.measure("bad-d", { start: 0, end: 1, detail: () => {} }))) return "TAMPER_PMS_DC_DETAIL";
+
+  performance.clearMarks();
+  performance.clearMeasures();
+  // Out-of-order startTimes must sort cleanly without touching tampered Array.prototype.sort.
+  const mk30 = performance.mark("m30", { startTime: 30, detail: { n: 30 } });
+  const mk10a = performance.mark("m10a", { startTime: 10 });
+  const mk20 = performance.mark("m20", { startTime: 20 });
+  const mk10b = performance.mark("m10b", { startTime: 10 });
+  const ms15 = performance.measure("ms15", { start: 15, duration: 5, detail: { d: 5 } });
+  const sortedMarks = performance.getEntriesByType("mark");
+  if (sortedMarks.length !== 4 || sortedMarks[0] !== mk10a || sortedMarks[1] !== mk10b || sortedMarks[2] !== mk20 || sortedMarks[3] !== mk30) {
+    return "TAMPER_PERF_SORT_MARK";
+  }
+  const sortedAll = performance.getEntries();
+  if (sortedAll.length !== 5 || sortedAll[0] !== mk10a || sortedAll[1] !== mk10b || sortedAll[2] !== ms15 || sortedAll[3] !== mk20 || sortedAll[4] !== mk30) {
+    return "TAMPER_PERF_SORT_ALL";
+  }
+  // Cross-class and plain-object brand checks + DataCloneError on performance objects.
+  if (!_throwsTE(() => _call(_origGetOwnPropDesc(PerformanceEntry.prototype, "name").get, {}))) return "TAMPER_PE_BRAND";
+  if (!_throwsTE(() => _call(_origGetOwnPropDesc(PerformanceMark.prototype, "detail").get, ms15))) return "TAMPER_PMK_CROSS_BRAND";
+  if (!_throwsTE(() => _call(_origGetOwnPropDesc(PerformanceMeasure.prototype, "detail").get, mk30))) return "TAMPER_PMS_CROSS_BRAND";
+  if (!_throwsTE(() => _call(PerformanceObserverEntryList.prototype.getEntries, {}))) return "TAMPER_POEL_BRAND";
+  if (!_throwsTE(() => _call(Performance.prototype.mark, {}, "x"))) return "TAMPER_P_BRAND";
+  const po = new PerformanceObserver(() => {});
+  if (!_throwsTE(() => _call(PerformanceObserver.prototype.observe, {}, { type: "mark" }))) return "TAMPER_PO_BRAND";
+  if (!_throwsTE(() => po.observe({}))) return "TAMPER_PO_EMPTY";
+  if (!_throwsTE(() => po.observe({ entryTypes: ["mark"], type: "mark" }))) return "TAMPER_PO_BOTH";
+  if (!_throwsTE(() => po.observe({ entryTypes: ["mark"], buffered: true }))) return "TAMPER_PO_BUF_ET";
+  po.observe({ type: "mark", buffered: true });
+  const taken = po.takeRecords();
+  if (taken.length !== 4) return "TAMPER_PO_TAKE";
+  let modErr = false;
+  try { po.observe({ entryTypes: ["mark"] }); } catch (e) { modErr = e instanceof DOMException && e.name === "InvalidModificationError"; }
+  if (!modErr) return "TAMPER_PO_MODERR";
+  po.disconnect();
+  if (!_throwsDC(() => structuredClone(performance))) return "TAMPER_CLONE_PERF";
+  if (!_throwsDC(() => structuredClone(mk30))) return "TAMPER_CLONE_MK";
+  if (!_throwsDC(() => structuredClone(ms15))) return "TAMPER_CLONE_MS";
+  if (!_throwsDC(() => structuredClone(po))) return "TAMPER_CLONE_PO";
+
+  // 4096 FIFO ring cap per entry type (marks & measures).
+  performance.clearMarks();
+  performance.clearMeasures();
+  for (let i = 0; i < 4120; i++) {
+    performance.mark("cap-m-" + i, { startTime: i + 1 });
+  }
+  const capMarks = performance.getEntriesByType("mark");
+  if (capMarks.length !== 4096 || capMarks[0].name !== "cap-m-24" || capMarks[4095].name !== "cap-m-4119") {
+    return "TAMPER_PERF_CAP_M:" + capMarks.length;
+  }
+  for (let i = 0; i < 4110; i++) {
+    performance.measure("cap-ms-" + i, { start: i + 1, duration: 1 });
+  }
+  const capMeasures = performance.getEntriesByType("measure");
+  if (capMeasures.length !== 4096 || capMeasures[0].name !== "cap-ms-14" || capMeasures[4095].name !== "cap-ms-4109") {
+    return "TAMPER_PERF_CAP_MS:" + capMeasures.length;
+  }
+  if (performance.getEntries().length !== 8192) return "TAMPER_PERF_CAP_ALL";
+  performance.clearMarks();
+  performance.clearMeasures();
+  if (performance.getEntries().length !== 0) return "TAMPER_PERF_CLEAR_ALL";
+
   if (btoa("Man") !== "TWFu" || atob("TWFu") !== "Man") return "TAMPER_B64";
   const te = new TextEncoder();
   const td = new TextDecoder();
