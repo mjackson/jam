@@ -1,0 +1,853 @@
+namespace jam_compiler
+
+// Tests and pkg/verify formal specification for interprocedural escape &
+// lifetime analysis (Task 2.4).
+
+priv fn esc_dyn_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+}
+
+priv fn esc_shape_tv(shape_id: u64) -> SsaTypedVal {
+    SsaTypedVal { ty: .Shape { shape_id }, prov: .Proven, rc: .Owned }
+}
+
+priv fn esc_make_mod(shapes: Vec<SsaShapeDesc>) -> SsaModule {
+    SsaModule { file_name: "/esc_test.ts", shapes: shapes.clone() }
+}
+
+priv fn esc_point_shape(id: u64, byte_size: u32) -> SsaShapeDesc {
+    SsaShapeDesc {
+        id,
+        name: "Point",
+        fields: [
+            SsaShapeFieldDesc { name_id: 0, kind_tag: 4u8, offset: 0u32, size: 8u32 },
+        ],
+        byte_size,
+        is_sealed: true,
+    }
+}
+
+priv fn esc_make_fn(id: u64, name: str, param_count: u64) -> SsaFunc {
+    SsaFunc {
+        id,
+        name: name.clone(),
+        param_count,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    }
+}
+
+priv fn esc_inst_alloc_dst(inst: SsaInst) -> Option<u64> {
+    match inst {
+        .CellNew { dst, .. }
+        | .NewObject { dst }
+        | .NewAotObject { dst, .. }
+        | .ArrayNew { dst, .. }
+        | .MakeClosure { dst, .. }
+        | .MakeAsyncFrame { dst, .. }
+        | .NewClass { dst, .. } => .Some(dst),
+        _ => .None,
+    }
+}
+
+priv fn esc_assert_db_invariants(m: SsaModule, db: EscapeDb) {
+    let seen_stack: u64 = 0
+    let seen_arena: u64 = 0
+    let seen_heap: u64 = 0
+    for f in m.functions {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if esc_inst_alloc_dst(inst) is .Some(vid) {
+                    if db.allocs.lookup(ipa_esc_key(f.id, vid)) is .Some(info) {
+                        assert(info.fn_id == f.id && info.val_id == vid)
+                        match info.state {
+                            .GlobalEscape => {
+                                assert(info.tier == .QuickJsHeap)
+                                assert(info.tier != .Stack)
+                                assert(info.tier != .RequestArena)
+                            },
+                            .ArgEscape => {
+                                assert(info.tier != .Stack)
+                            },
+                            .NoEscape => {},
+                        }
+                        assert(ipa_escape_state(db, info.fn_id, info.val_id) == info.state)
+                        assert(ipa_alloc_tier(db, info.fn_id, info.val_id) == info.tier)
+                        match info.tier {
+                            .Stack => seen_stack += 1,
+                            .RequestArena => seen_arena += 1,
+                            .QuickJsHeap => seen_heap += 1,
+                        }
+                    } else {
+                        assert(false)
+                    }
+                }
+            }
+        }
+    }
+    assert(seen_stack == db.stack_count)
+    assert(seen_arena == db.arena_count)
+    assert(seen_heap == db.heap_count)
+    // Unknown / missing queries always default conservatively.
+    assert(ipa_escape_state(db, 99999, 88888) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 99999, 88888) == .QuickJsHeap)
+}
+
+// ---- pkg/verify exhaustive state machine over escape transitions ----
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EscSpecState {
+    // Bitmask of enabled SSA features in our 2-function mini-program:
+    //   bit 0: copy v0 -> v1 (Narrow alias)
+    //   bit 1: store v1 into v0.f0 (FieldSet)
+    //   bit 2: capture v1 in closure v2 (MakeClosure)
+    //   bit 3: return v0 from internal callee (fn 1)
+    //   bit 4: caller stores callee() return value into module global
+    //   bit 5: direct module global store of v0 (ModuleSet)
+    //   bit 6: throw v2
+    //   bit 7: pass v1 to CallIndirect
+    flags: u16
+    violated: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EscSpecAction {
+    CopyV0ToV1,
+    StoreV1InV0,
+    CaptureV1InV2,
+    RetV0FromCallee,
+    CallerEscapeRet,
+    ModuleStoreV0,
+    ThrowV2,
+    IndirectCallV1,
+}
+
+priv fn esc_flag_bit(a: EscSpecAction) -> u16 {
+    match a {
+        .CopyV0ToV1 => 1u16,
+        .StoreV1InV0 => 2u16,
+        .CaptureV1InV2 => 4u16,
+        .RetV0FromCallee => 8u16,
+        .CallerEscapeRet => 16u16,
+        .ModuleStoreV0 => 32u16,
+        .ThrowV2 => 64u16,
+        .IndirectCallV1 => 128u16,
+    }
+}
+
+priv fn esc_has_bit(flags: u16, bit: u16) -> bool {
+    (flags & bit) != 0u16
+}
+
+// Pure reference oracle computing minimum required escape state for v0, v1, v2.
+priv fn esc_oracle_ranks(flags: u16) -> (u8, u8, u8) {
+    let e0: u8 = 0u8
+    let e1: u8 = 0u8
+    let e2: u8 = 0u8
+    let copy01 = esc_has_bit(flags, 1u16)
+    let store1in0 = esc_has_bit(flags, 2u16)
+    let cap1in2 = esc_has_bit(flags, 4u16)
+    let ret0 = esc_has_bit(flags, 8u16)
+    let caller_esc = esc_has_bit(flags, 16u16)
+    let mod0 = esc_has_bit(flags, 32u16)
+    let throw2 = esc_has_bit(flags, 64u16)
+    let ind1 = esc_has_bit(flags, 128u16)
+
+    if ret0 { e0 = if caller_esc { 2u8 } else { 1u8 } }
+    if mod0 { e0 = 2u8 }
+    if throw2 { e2 = 2u8 }
+    if ind1 { e1 = 2u8 }
+
+    // Fixpoint over alias, store, and capture edges in the oracle.
+    let changed = true
+    while changed {
+        changed = false
+        if copy01 {
+            let m = if e0 > e1 { e0 } else { e1 }
+            if m > e0 { e0 = m; changed = true }
+            if m > e1 { e1 = m; changed = true }
+        }
+        if store1in0 && e0 > e1 {
+            e1 = e0
+            changed = true
+        }
+        if cap1in2 && e2 > e1 {
+            e1 = e2
+            changed = true
+        }
+    }
+    (e0, e1, e2)
+}
+
+// Build an actual SsaModule matching `flags` (callee id=1, caller id=0).
+priv fn esc_build_spec_module(flags: u16) -> SsaModule {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    // Callee (fn 1): internal non-entry function with allocs v0=1, v1=2, v2=3.
+    let callee = esc_make_fn(1, "callee", 0)
+    let cbb = ssa_add_block(mut callee, "entry")
+    let v0 = ssa_alloc_val(mut callee) // 1: NewAotObject
+    let v1 = ssa_alloc_val(mut callee) // 2: NewAotObject
+    let v1_alias = ssa_alloc_val(mut callee) // 3: optional copy of v0
+    let undef_v = ssa_alloc_val(mut callee) // 4
+    let v2 = ssa_alloc_val(mut callee) // 5: MakeClosure
+    let dummy_dst = ssa_alloc_val(mut callee) // 6
+
+    callee.blocks[cbb].insts.push(.NewAotObject { dst: v0, shape_id: 0, tier: .QuickJsHeap })
+    callee.blocks[cbb].insts.push(.NewAotObject { dst: v1, shape_id: 0, tier: .QuickJsHeap })
+    callee.blocks[cbb].insts.push(.ConstUndef { dst: undef_v })
+    if esc_has_bit(flags, 1u16) {
+        callee.blocks[cbb].insts.push(.Narrow { dst: v1_alias, src: v0, guard: .None, tv: esc_shape_tv(0) })
+        // Tie v1 and v1_alias into same local slot so v0 and v1 alias.
+        callee.blocks[cbb].insts.push(.StoreLocal { slot: 0, src: v1_alias })
+        callee.blocks[cbb].insts.push(.StoreLocal { slot: 0, src: v1 })
+    }
+    if esc_has_bit(flags, 2u16) {
+        callee.blocks[cbb].insts.push(.FieldSet { obj: v0, shape_id: 0, field_idx: 0u32, val: v1 })
+    }
+    if esc_has_bit(flags, 4u16) {
+        callee.blocks[cbb].insts.push(.MakeClosure { dst: v2, fn_id: 99, captures: [v1], lambda_set_id: 0, tier: .QuickJsHeap })
+    } else {
+        callee.blocks[cbb].insts.push(.MakeClosure { dst: v2, fn_id: 99, captures: [], lambda_set_id: 0, tier: .QuickJsHeap })
+    }
+    if esc_has_bit(flags, 32u16) {
+        callee.blocks[cbb].insts.push(.ModuleSet { binding_id: 0, val: v0 })
+    }
+    if esc_has_bit(flags, 128u16) {
+        callee.blocks[cbb].insts.push(.CallIndirect { dst: dummy_dst, callee: undef_v, this_val: undef_v, args: [v1], tv: esc_dyn_tv() })
+    }
+    if esc_has_bit(flags, 64u16) && esc_has_bit(flags, 8u16) {
+        let cond_v = ssa_alloc_val(mut callee)
+        let th_bb = ssa_add_block(mut callee, "throw_bb")
+        let ret_bb = ssa_add_block(mut callee, "ret_bb")
+        callee.blocks[cbb].insts.push(.ConstBool { dst: cond_v, val: false })
+        callee.blocks[cbb].term = .CondBr { cond: cond_v, then_bb: th_bb, then_args: [], else_bb: ret_bb, else_args: [] }
+        callee.blocks[th_bb].term = .Throw { val: v2 }
+        callee.blocks[ret_bb].term = .Ret { val: .Some(v0) }
+    } else if esc_has_bit(flags, 64u16) {
+        callee.blocks[cbb].term = .Throw { val: v2 }
+    } else if esc_has_bit(flags, 8u16) {
+        callee.blocks[cbb].term = .Ret { val: .Some(v0) }
+    } else {
+        callee.blocks[cbb].term = .Ret { val: .None }
+    }
+
+    // Caller (fn 0): entry function calling callee.
+    let caller = esc_make_fn(0, "main", 0)
+    let mbb = ssa_add_block(mut caller, "entry")
+    let res = ssa_alloc_val(mut caller)
+    caller.blocks[mbb].insts.push(.CallDirect { dst: res, fn_id: 1, args: [], tv: esc_dyn_tv() })
+    if esc_has_bit(flags, 16u16) {
+        caller.blocks[mbb].insts.push(.ModuleSet { binding_id: 1, val: res })
+    }
+    caller.blocks[mbb].term = .Ret { val: .None }
+
+    m.functions.push(move caller)
+    m.functions.push(move callee)
+    m
+}
+
+@derive(Copy)
+priv struct EscSpecModel {}
+
+impl verify.Named<EscSpecAction> for EscSpecModel {
+    fn action_name(_m: EscSpecModel, a: EscSpecAction) -> str { "$a" }
+}
+
+impl verify.Model<EscSpecState, EscSpecAction> for EscSpecModel {
+    fn init(_m: EscSpecModel, mut out: Vec<EscSpecState>) {
+        out.push(EscSpecState { flags: 0u16, violated: false })
+    }
+
+    fn actions(_m: EscSpecModel, s: EscSpecState, mut out: Vec<EscSpecAction>) {
+        let all: Vec<EscSpecAction> = [
+            .CopyV0ToV1, .StoreV1InV0, .CaptureV1InV2, .RetV0FromCallee,
+            .CallerEscapeRet, .ModuleStoreV0, .ThrowV2, .IndirectCallV1,
+        ]
+        for a in all {
+            if !esc_has_bit(s.flags, esc_flag_bit(a)) {
+                out.push(a)
+            }
+        }
+    }
+
+    fn step(_m: EscSpecModel, s: EscSpecState, a: EscSpecAction) -> Option<EscSpecState> {
+        .Some(EscSpecState { flags: s.flags | esc_flag_bit(a), violated: false })
+    }
+
+    fn check(_m: EscSpecModel, s: EscSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.violated {
+            broken.push(verify.FailureId.invariant("tier_violation", .Custom("violated tier invariant")))
+        }
+        let (o0, o1, o2) = esc_oracle_ranks(s.flags)
+        let db = ipa_analyze_escape(esc_build_spec_module(s.flags))
+        let vals: Vec<(u64, u8)> = [(1, o0), (2, o1), (5, o2)]
+        for (vid, oracle_rank) in vals {
+            let st = ipa_escape_state(db, 1, vid)
+            let tier = ipa_alloc_tier(db, 1, vid)
+            if ipa_esc_rank(st) < oracle_rank {
+                broken.push(verify.FailureId.invariant("escape_unsound", .Custom("state below oracle")))
+            }
+            if st == .GlobalEscape && tier != .QuickJsHeap {
+                broken.push(verify.FailureId.invariant("global_not_heap", .Custom("global escaped off heap")))
+            }
+            if st == .ArgEscape && tier == .Stack {
+                broken.push(verify.FailureId.invariant("arg_on_stack", .Custom("arg escape on stack")))
+            }
+        }
+        // Unknown query invariant.
+        if ipa_escape_state(db, 777, 888) != .GlobalEscape || ipa_alloc_tier(db, 777, 888) != .QuickJsHeap {
+            broken.push(verify.FailureId.invariant("unknown_default", .Custom("unknown query not conservative")))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct EscSpecSut {
+    flags: u16 = 0u16
+    inject_bad_tier: bool = false
+    violated: bool = false
+}
+
+impl verify.Snapshot<(u16, bool)> for EscSpecSut {
+    fn save(sut: EscSpecSut) -> (u16, bool) { (sut.flags, sut.violated) }
+    fn restore(mut sut: EscSpecSut, move snap: (u16, bool)) {
+        sut.flags = snap.0
+        sut.violated = snap.1
+    }
+}
+
+impl verify.Sut<EscSpecState, EscSpecAction> for EscSpecSut {
+    fn reset(mut sut: EscSpecSut) {
+        sut.flags = 0u16
+        sut.violated = false
+    }
+
+    fn apply(mut sut: EscSpecSut, a: EscSpecAction) fails { verify.Refused } {
+        sut.flags = sut.flags | esc_flag_bit(a)
+        let db = ipa_analyze_escape(esc_build_spec_module(sut.flags))
+        let vals: Vec<u64> = [1, 2, 5]
+        for vid in vals {
+            let st = ipa_escape_state(db, 1, vid)
+            let tier: SsaAllocTier = if sut.inject_bad_tier && st == .ArgEscape { .Stack } else { ipa_alloc_tier(db, 1, vid) }
+            if st == .GlobalEscape && tier != .QuickJsHeap { sut.violated = true }
+            if st == .ArgEscape && tier == .Stack { sut.violated = true }
+        }
+    }
+
+    fn observe(sut: EscSpecSut) -> EscSpecState {
+        EscSpecState { flags: sut.flags, violated: sut.violated }
+    }
+}
+
+test "ipa_escape_verify_spec_and_mutation_check" {
+    let sp = verify.spec<EscSpecModel, EscSpecState, EscSpecAction>(EscSpecModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "ipa-escape-lattice", deadlock: false })
+    assert(g.states_len() == 256)
+    let sut = EscSpecSut {}
+    sp.refine_out(g, mut sut, verify.RefineOptions { name: "ipa-escape-tiers" },
+        |s: EscSpecState| -> EscSpecState { s },
+        |_s: EscSpecState, _a: EscSpecAction, code: EscSpecSut| -> bool { !code.violated },
+    )
+    // Mutation check: verify that putting ArgEscape onto Stack is caught.
+    sut.inject_bad_tier = true
+    let bad = sp.try_conform(g, mut sut, verify.ConformOptions { name: "arg-escape-stack-bug" })
+    verify.breaks("arg-escape-stack-bug", bad, verify.BreakOptions { kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "ipa_escape_property_random_ssa_invariants" {
+    verify.property(verify.TrialOptions { seed: 20261231, trials: 120, name: "ipa-escape-fuzz" }) { mut t =>
+        let m = esc_make_mod([esc_point_shape(0, 16u32), esc_point_shape(1, 512u32)])
+        let fn_count = t.uint_span(1, 3)
+        m.entry_fn_id = .Some(0)
+
+        let must_global: Vec<(u64, u64)> = []
+        for fi in 0..fn_count {
+            let f = esc_make_fn(fi, "f", 1)
+            f.is_async = fi == 2 && t.pick(2) == 0
+            let bb = ssa_add_block(mut f, "entry")
+            let p0 = ssa_alloc_val(mut f)
+            f.blocks[bb].params.push(SsaBlockParam { val: p0, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+            let vals: Vec<u64> = [p0]
+            let n_allocs = t.uint_span(1, 4)
+            for _ in 0..n_allocs {
+                let d = ssa_alloc_val(mut f)
+                let kind = t.pick(5)
+                if kind == 0 {
+                    f.blocks[bb].insts.push(.NewAotObject { dst: d, shape_id: 0, tier: .QuickJsHeap })
+                } else if kind == 1 {
+                    f.blocks[bb].insts.push(.NewAotObject { dst: d, shape_id: 1, tier: .QuickJsHeap })
+                } else if kind == 2 {
+                    f.blocks[bb].insts.push(.NewObject { dst: d })
+                } else if kind == 3 {
+                    f.blocks[bb].insts.push(.ArrayNew { dst: d, elem: .Dynamic, init_cap: 4, tier: .QuickJsHeap })
+                } else {
+                    let cap = vals[t.uint_span(0, vals.len() - 1)]
+                    f.blocks[bb].insts.push(.MakeClosure { dst: d, fn_id: 999, captures: [cap], lambda_set_id: 0, tier: .QuickJsHeap })
+                }
+                vals.push(d)
+            }
+            let n_ops = t.uint_span(1, 6)
+            for _ in 0..n_ops {
+                let a = vals[t.uint_span(0, vals.len() - 1)]
+                let b = vals[t.uint_span(0, vals.len() - 1)]
+                let op = t.pick(5)
+                if op == 0 {
+                    f.blocks[bb].insts.push(.FieldSet { obj: a, shape_id: 0, field_idx: 0u32, val: b })
+                } else if op == 1 {
+                    let d = ssa_alloc_val(mut f)
+                    f.blocks[bb].insts.push(.Narrow { dst: d, src: a, guard: .None, tv: esc_dyn_tv() })
+                    vals.push(d)
+                } else if op == 2 {
+                    f.blocks[bb].insts.push(.ModuleSet { binding_id: 0, val: a })
+                    if a != p0 { must_global.push((fi, a)) }
+                } else if op == 3 {
+                    let target = t.uint_span(0, fn_count - 1)
+                    let d = ssa_alloc_val(mut f)
+                    f.blocks[bb].insts.push(.CallDirect { dst: d, fn_id: target, args: [a], tv: esc_dyn_tv() })
+                    vals.push(d)
+                } else {
+                    let d = ssa_alloc_val(mut f)
+                    f.blocks[bb].insts.push(.CallIndirect { dst: d, callee: a, this_val: a, args: [b], tv: esc_dyn_tv() })
+                    if a != p0 { must_global.push((fi, a)) }
+                    if b != p0 { must_global.push((fi, b)) }
+                    vals.push(d)
+                }
+            }
+            let term_kind = t.pick(3)
+            let tv = vals[t.uint_span(0, vals.len() - 1)]
+            if term_kind == 0 {
+                f.blocks[bb].term = .Throw { val: tv }
+                if tv != p0 { must_global.push((fi, tv)) }
+            } else if term_kind == 1 {
+                f.blocks[bb].term = .Ret { val: .Some(tv) }
+                if (fi == 0 || f.is_async) && tv != p0 { must_global.push((fi, tv)) }
+            } else {
+                f.blocks[bb].term = .Ret { val: .None }
+            }
+            m.functions.push(move f)
+        }
+
+        let db = ipa_analyze_escape(m)
+        esc_assert_db_invariants(m, db)
+        for (fid, vid) in must_global {
+            if ipa_escape_state(db, fid, vid) != .GlobalEscape { return false }
+            if ipa_alloc_tier(db, fid, vid) != .QuickJsHeap { return false }
+        }
+        true
+    }
+}
+
+// ---- Unit tests ----
+
+test "ipa_escape_local_non_escaping_object_and_closure" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    let f = esc_make_fn(0, "main", 0)
+    let bb = ssa_add_block(mut f, "entry")
+    let obj = ssa_alloc_val(mut f)
+    let cell = ssa_alloc_val(mut f)
+    let clos = ssa_alloc_val(mut f)
+    let arr = ssa_alloc_val(mut f)
+    let dyn_obj = ssa_alloc_val(mut f)
+    let c1 = ssa_alloc_val(mut f)
+    f.blocks[bb].insts.push(.ConstI32 { dst: c1, val: 42 })
+    f.blocks[bb].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.CellNew { dst: cell, init: c1, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.MakeClosure { dst: clos, fn_id: 10, captures: [cell], lambda_set_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.ArrayNew { dst: arr, elem: .F64, init_cap: 8, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewObject { dst: dyn_obj })
+    f.blocks[bb].insts.push(.FieldSet { obj, shape_id: 0, field_idx: 0u32, val: c1 })
+    f.blocks[bb].term = .Ret { val: .None }
+    m.functions.push(move f)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, obj) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, obj) == .Stack)
+    assert(ipa_escape_state(db, 0, cell) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, cell) == .Stack)
+    assert(ipa_escape_state(db, 0, clos) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, clos) == .Stack)
+    assert(ipa_escape_state(db, 0, arr) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, arr) == .RequestArena)
+    assert(ipa_escape_state(db, 0, dyn_obj) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, dyn_obj) == .RequestArena)
+}
+
+test "ipa_escape_field_store_aliasing_into_escaping_object" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    let f = esc_make_fn(0, "main", 0)
+    let bb = ssa_add_block(mut f, "entry")
+    let outer = ssa_alloc_val(mut f)
+    let inner = ssa_alloc_val(mut f)
+    let deep = ssa_alloc_val(mut f)
+    let alias = ssa_alloc_val(mut f)
+    let local_only = ssa_alloc_val(mut f)
+
+    f.blocks[bb].insts.push(.NewAotObject { dst: outer, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: inner, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: deep, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: local_only, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.FieldSet { obj: outer, shape_id: 0, field_idx: 0u32, val: inner })
+    f.blocks[bb].insts.push(.Narrow { dst: alias, src: inner, guard: .None, tv: esc_shape_tv(0) })
+    f.blocks[bb].insts.push(.FieldSet { obj: alias, shape_id: 0, field_idx: 0u32, val: deep })
+    f.blocks[bb].insts.push(.ModuleSet { binding_id: 0, val: outer })
+    f.blocks[bb].term = .Ret { val: .None }
+    m.functions.push(move f)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, outer) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, outer) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, inner) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, inner) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, deep) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, deep) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, local_only) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, local_only) == .Stack)
+}
+
+test "ipa_escape_global_and_module_cell_store" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    let f = esc_make_fn(0, "stores", 0)
+    let bb = ssa_add_block(mut f, "entry")
+    let nm = ssa_alloc_val(mut f)
+    let g_obj = ssa_alloc_val(mut f)
+    let m_obj = ssa_alloc_val(mut f)
+    let set_dst = ssa_alloc_val(mut f)
+    f.blocks[bb].insts.push(.ConstStr { dst: nm, str_id: 0 })
+    f.blocks[bb].insts.push(.NewAotObject { dst: g_obj, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: m_obj, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.IntrinsicCall { dst: set_dst, intrinsic_id: 0x10001u32, args: [nm, g_obj], tv: esc_dyn_tv() })
+    f.blocks[bb].insts.push(.ModuleSet { binding_id: 3, val: m_obj })
+    f.blocks[bb].term = .Ret { val: .None }
+    m.functions.push(move f)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, g_obj) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, g_obj) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, m_obj) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, m_obj) == .QuickJsHeap)
+}
+
+test "ipa_escape_throw_escape" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    let f = esc_make_fn(0, "throws", 0)
+    let bb = ssa_add_block(mut f, "entry")
+    let err_obj = ssa_alloc_val(mut f)
+    let cap_obj = ssa_alloc_val(mut f)
+    f.blocks[bb].insts.push(.NewAotObject { dst: cap_obj, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.MakeClosure { dst: err_obj, fn_id: 7, captures: [cap_obj], lambda_set_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].term = .Throw { val: err_obj }
+    m.functions.push(move f)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, err_obj) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, err_obj) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, cap_obj) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, cap_obj) == .QuickJsHeap)
+}
+
+test "ipa_escape_async_generator_and_entry_return_escape" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    let f_entry = esc_make_fn(0, "entry", 0)
+    let b0 = ssa_add_block(mut f_entry, "entry")
+    let v0 = ssa_alloc_val(mut f_entry)
+    f_entry.blocks[b0].insts.push(.NewAotObject { dst: v0, shape_id: 0, tier: .QuickJsHeap })
+    f_entry.blocks[b0].term = .Ret { val: .Some(v0) }
+
+    let f_exp = esc_make_fn(1, "exported", 0)
+    f_exp.is_exported = true
+    let b1 = ssa_add_block(mut f_exp, "entry")
+    let v1 = ssa_alloc_val(mut f_exp)
+    f_exp.blocks[b1].insts.push(.NewAotObject { dst: v1, shape_id: 0, tier: .QuickJsHeap })
+    f_exp.blocks[b1].term = .Ret { val: .Some(v1) }
+
+    let f_async = esc_make_fn(2, "asyncFn", 0)
+    f_async.is_async = true
+    let b2 = ssa_add_block(mut f_async, "entry")
+    let v2 = ssa_alloc_val(mut f_async)
+    let v2_frame = ssa_alloc_val(mut f_async)
+    f_async.blocks[b2].insts.push(.NewAotObject { dst: v2, shape_id: 0, tier: .QuickJsHeap })
+    f_async.blocks[b2].insts.push(.MakeAsyncFrame { dst: v2_frame, fn_id: 2, captures: [v2], tier: .QuickJsHeap })
+    f_async.blocks[b2].term = .Ret { val: .Some(v2_frame) }
+
+    let f_gen = esc_make_fn(3, "genFn", 0)
+    f_gen.is_generator = true
+    let b3 = ssa_add_block(mut f_gen, "entry")
+    let v3 = ssa_alloc_val(mut f_gen)
+    let y_dst = ssa_alloc_val(mut f_gen)
+    f_gen.blocks[b3].insts.push(.NewAotObject { dst: v3, shape_id: 0, tier: .QuickJsHeap })
+    f_gen.blocks[b3].insts.push(.Yield { dst: y_dst, val: v3, tv: esc_dyn_tv() })
+    f_gen.blocks[b3].term = .Ret { val: .None }
+
+    m.functions.push(move f_entry)
+    m.functions.push(move f_exp)
+    m.functions.push(move f_async)
+    m.functions.push(move f_gen)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, v0) == .GlobalEscape && ipa_alloc_tier(db, 0, v0) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 1, v1) == .GlobalEscape && ipa_alloc_tier(db, 1, v1) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 2, v2) == .GlobalEscape && ipa_alloc_tier(db, 2, v2) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 2, v2_frame) == .GlobalEscape && ipa_alloc_tier(db, 2, v2_frame) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 3, v3) == .GlobalEscape && ipa_alloc_tier(db, 3, v3) == .QuickJsHeap)
+}
+
+test "ipa_escape_internal_callee_return_arg_and_global" {
+    // Case A: internal callee returns alloc, caller keeps it local -> ArgEscape / RequestArena.
+    let m1 = esc_make_mod([esc_point_shape(0, 16u32)])
+    m1.entry_fn_id = .Some(0)
+
+    let c1 = esc_make_fn(1, "makeLocal", 0)
+    let cb1 = ssa_add_block(mut c1, "entry")
+    let alloc1 = ssa_alloc_val(mut c1)
+    c1.blocks[cb1].insts.push(.NewAotObject { dst: alloc1, shape_id: 0, tier: .QuickJsHeap })
+    c1.blocks[cb1].term = .Ret { val: .Some(alloc1) }
+
+    let main1 = esc_make_fn(0, "main", 0)
+    let mb1 = ssa_add_block(mut main1, "entry")
+    let r1 = ssa_alloc_val(mut main1)
+    main1.blocks[mb1].insts.push(.CallDirect { dst: r1, fn_id: 1, args: [], tv: esc_shape_tv(0) })
+    main1.blocks[mb1].term = .Ret { val: .None }
+
+    m1.functions.push(move main1)
+    m1.functions.push(move c1)
+
+    let db1 = ipa_analyze_escape(m1)
+    esc_assert_db_invariants(m1, db1)
+    assert(ipa_escape_state(db1, 1, alloc1) == .ArgEscape)
+    assert(ipa_alloc_tier(db1, 1, alloc1) == .RequestArena)
+
+    // Case B: two callers — one keeps local, one escapes return globally -> promoted to GlobalEscape!
+    let m2 = esc_make_mod([esc_point_shape(0, 16u32)])
+    m2.entry_fn_id = .Some(0)
+
+    let c2 = esc_make_fn(1, "makeShared", 0)
+    let cb2 = ssa_add_block(mut c2, "entry")
+    let alloc2 = ssa_alloc_val(mut c2)
+    c2.blocks[cb2].insts.push(.NewAotObject { dst: alloc2, shape_id: 0, tier: .QuickJsHeap })
+    c2.blocks[cb2].term = .Ret { val: .Some(alloc2) }
+
+    let main2 = esc_make_fn(0, "main", 0)
+    let mb2 = ssa_add_block(mut main2, "entry")
+    let r2_local = ssa_alloc_val(mut main2)
+    let r2_esc = ssa_alloc_val(mut main2)
+    main2.blocks[mb2].insts.push(.CallDirect { dst: r2_local, fn_id: 1, args: [], tv: esc_shape_tv(0) })
+    main2.blocks[mb2].insts.push(.CallDirect { dst: r2_esc, fn_id: 1, args: [], tv: esc_shape_tv(0) })
+    main2.blocks[mb2].insts.push(.ModuleSet { binding_id: 0, val: r2_esc })
+    main2.blocks[mb2].term = .Ret { val: .None }
+
+    m2.functions.push(move main2)
+    m2.functions.push(move c2)
+
+    let db2 = ipa_analyze_escape(m2)
+    esc_assert_db_invariants(m2, db2)
+    assert(ipa_escape_state(db2, 1, alloc2) == .GlobalEscape)
+    assert(ipa_alloc_tier(db2, 1, alloc2) == .QuickJsHeap)
+}
+
+test "ipa_escape_mutual_recursion_fixpoint" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    // fn 1 (a): returns b(p0)
+    let fa = esc_make_fn(1, "a", 1)
+    let ab = ssa_add_block(mut fa, "entry")
+    let pa = ssa_alloc_val(mut fa)
+    let ra = ssa_alloc_val(mut fa)
+    fa.blocks[ab].params.push(SsaBlockParam { val: pa, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    fa.blocks[ab].insts.push(.CallDirect { dst: ra, fn_id: 2, args: [pa], tv: esc_dyn_tv() })
+    fa.blocks[ab].term = .Ret { val: .Some(ra) }
+
+    // fn 2 (b): returns a(p0) or p0
+    let fb = esc_make_fn(2, "b", 1)
+    let bb = ssa_add_block(mut fb, "entry")
+    let b_then = ssa_add_block(mut fb, "then")
+    let b_else = ssa_add_block(mut fb, "else")
+    let pb = ssa_alloc_val(mut fb)
+    let cond = ssa_alloc_val(mut fb)
+    let rb = ssa_alloc_val(mut fb)
+    fb.blocks[bb].params.push(SsaBlockParam { val: pb, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    fb.blocks[bb].insts.push(.ConstBool { dst: cond, val: false })
+    fb.blocks[bb].term = .CondBr { cond, then_bb: b_then, then_args: [], else_bb: b_else, else_args: [] }
+    fb.blocks[b_then].insts.push(.CallDirect { dst: rb, fn_id: 1, args: [pb], tv: esc_dyn_tv() })
+    fb.blocks[b_then].term = .Ret { val: .Some(rb) }
+    fb.blocks[b_else].term = .Ret { val: .Some(pb) }
+
+    // main: allocates obj, calls a(obj), escapes result to module global.
+    let fmain = esc_make_fn(0, "main", 0)
+    let mb = ssa_add_block(mut fmain, "entry")
+    let obj = ssa_alloc_val(mut fmain)
+    let res = ssa_alloc_val(mut fmain)
+    fmain.blocks[mb].insts.push(.NewAotObject { dst: obj, shape_id: 0, tier: .QuickJsHeap })
+    fmain.blocks[mb].insts.push(.CallDirect { dst: res, fn_id: 1, args: [obj], tv: esc_dyn_tv() })
+    fmain.blocks[mb].insts.push(.ModuleSet { binding_id: 0, val: res })
+    fmain.blocks[mb].term = .Ret { val: .None }
+
+    m.functions.push(move fmain)
+    m.functions.push(move fa)
+    m.functions.push(move fb)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, obj) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, obj) == .QuickJsHeap)
+    if db.fn_summaries.lookup(1) is .Some(sa) {
+        assert(sa.param_escapes.len() == 1 && sa.param_escapes[0] == .GlobalEscape)
+        assert(sa.ret_escapes_arg.len() == 1 && sa.ret_escapes_arg[0] == 0u32)
+    } else {
+        assert(false)
+    }
+    if db.fn_summaries.lookup(2) is .Some(sb) {
+        assert(sb.param_escapes.len() == 1 && sb.param_escapes[0] == .GlobalEscape)
+        assert(sb.ret_escapes_arg.len() == 1 && sb.ret_escapes_arg[0] == 0u32)
+    } else {
+        assert(false)
+    }
+}
+
+test "ipa_escape_indirect_and_unknown_call_args" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    let f = esc_make_fn(0, "main", 0)
+    let bb = ssa_add_block(mut f, "entry")
+    let fn_val = ssa_alloc_val(mut f)
+    let a_ind = ssa_alloc_val(mut f)
+    let a_unk = ssa_alloc_val(mut f)
+    let a_ctor = ssa_alloc_val(mut f)
+    let d1 = ssa_alloc_val(mut f)
+    let d2 = ssa_alloc_val(mut f)
+    let d3 = ssa_alloc_val(mut f)
+    f.blocks[bb].insts.push(.ConstUndef { dst: fn_val })
+    f.blocks[bb].insts.push(.NewAotObject { dst: a_ind, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: a_unk, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: a_ctor, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.CallIndirect { dst: d1, callee: fn_val, this_val: fn_val, args: [a_ind], tv: esc_dyn_tv() })
+    f.blocks[bb].insts.push(.CallDirect { dst: d2, fn_id: 404, args: [a_unk], tv: esc_dyn_tv() })
+    f.blocks[bb].insts.push(.Construct { dst: d3, ctor: fn_val, args: [a_ctor], tv: esc_dyn_tv() })
+    f.blocks[bb].term = .Ret { val: .None }
+    m.functions.push(move f)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, a_ind) == .GlobalEscape && ipa_alloc_tier(db, 0, a_ind) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, a_unk) == .GlobalEscape && ipa_alloc_tier(db, 0, a_unk) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, a_ctor) == .GlobalEscape && ipa_alloc_tier(db, 0, a_ctor) == .QuickJsHeap)
+}
+
+test "ipa_escape_eval_dynamic_and_container_loaded_global" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32)])
+    m.entry_fn_id = .Some(0)
+
+    // Function 0: stores global into non-escaping holder, loads it back, stores local into loaded ref.
+    let f0 = esc_make_fn(0, "main", 0)
+    let b0 = ssa_add_block(mut f0, "entry")
+    let holder = ssa_alloc_val(mut f0)
+    let g = ssa_alloc_val(mut f0)
+    let loaded = ssa_alloc_val(mut f0)
+    let secret = ssa_alloc_val(mut f0)
+    f0.blocks[b0].insts.push(.NewAotObject { dst: holder, shape_id: 0, tier: .QuickJsHeap })
+    f0.blocks[b0].insts.push(.ModuleGet { dst: g, binding_id: 0, tv: esc_dyn_tv() })
+    f0.blocks[b0].insts.push(.FieldSet { obj: holder, shape_id: 0, field_idx: 0u32, val: g })
+    f0.blocks[b0].insts.push(.FieldGet { dst: loaded, obj: holder, shape_id: 0, field_idx: 0u32, tv: esc_dyn_tv() })
+    f0.blocks[b0].insts.push(.NewAotObject { dst: secret, shape_id: 0, tier: .QuickJsHeap })
+    f0.blocks[b0].insts.push(.FieldSet { obj: loaded, shape_id: 0, field_idx: 0u32, val: secret })
+    f0.blocks[b0].term = .Ret { val: .None }
+
+    // Function 1: contains EvalDynamic -> every local allocation must be GlobalEscape.
+    let f1 = esc_make_fn(1, "withEval", 0)
+    let b1 = ssa_add_block(mut f1, "entry")
+    let code = ssa_alloc_val(mut f1)
+    let ev_dst = ssa_alloc_val(mut f1)
+    let local = ssa_alloc_val(mut f1)
+    f1.blocks[b1].insts.push(.ConstStr { dst: code, str_id: 0 })
+    f1.blocks[b1].insts.push(.NewAotObject { dst: local, shape_id: 0, tier: .QuickJsHeap })
+    f1.blocks[b1].insts.push(.EvalDynamic { dst: ev_dst, code })
+    f1.blocks[b1].term = .Ret { val: .None }
+
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_escape_state(db, 0, secret) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, secret) == .QuickJsHeap)
+    assert(ipa_escape_state(db, 0, holder) == .NoEscape)
+    assert(ipa_alloc_tier(db, 0, holder) == .Stack)
+    assert(ipa_escape_state(db, 1, local) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 1, local) == .QuickJsHeap)
+}
+
+test "ipa_escape_large_shape_uses_arena_not_stack" {
+    let m = esc_make_mod([esc_point_shape(0, 16u32), esc_point_shape(1, 512u32)])
+    m.entry_fn_id = .Some(0)
+
+    let f = esc_make_fn(0, "main", 0)
+    let bb = ssa_add_block(mut f, "entry")
+    let small = ssa_alloc_val(mut f)
+    let big = ssa_alloc_val(mut f)
+    f.blocks[bb].insts.push(.NewAotObject { dst: small, shape_id: 0, tier: .QuickJsHeap })
+    f.blocks[bb].insts.push(.NewAotObject { dst: big, shape_id: 1, tier: .QuickJsHeap })
+    f.blocks[bb].term = .Ret { val: .None }
+    m.functions.push(move f)
+
+    let db = ipa_analyze_escape(m)
+    esc_assert_db_invariants(m, db)
+    assert(ipa_alloc_tier(db, 0, small) == .Stack)
+    assert(ipa_alloc_tier(db, 0, big) == .RequestArena)
+}
+
+test "ipa_escape_missing_query_and_collision_defaults" {
+    let db = EscapeDb {
+        fn_summaries: Map.new(),
+        allocs: Map.new(),
+        stack_count: 0,
+        arena_count: 0,
+        heap_count: 0,
+    }
+    assert(ipa_escape_state(db, 0, 1) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 0, 1) == .QuickJsHeap)
+
+    // Simulate >32-bit key collision: stored entry belongs to a different val_id.
+    let key = ipa_esc_key(1, 2)
+    db.allocs.insert(key, AllocEscapeInfo {
+        fn_id: 1,
+        val_id: 2,
+        state: .NoEscape,
+        tier: .Stack,
+        reason: "no_escape",
+    })
+    assert(ipa_escape_state(db, 1, 2) == .NoEscape)
+    assert(ipa_alloc_tier(db, 1, 2) == .Stack)
+    assert(ipa_escape_state(db, 1, (1u64 << 32) | 2u64) == .GlobalEscape)
+    assert(ipa_alloc_tier(db, 1, (1u64 << 32) | 2u64) == .QuickJsHeap)
+}
+
+test "ipa_escape_lattice_and_tier_invariants" {
+    assert(ipa_esc_rank(.NoEscape) < ipa_esc_rank(.ArgEscape))
+    assert(ipa_esc_rank(.ArgEscape) < ipa_esc_rank(.GlobalEscape))
+    assert(ipa_esc_join(.NoEscape, .ArgEscape) == .ArgEscape)
+    assert(ipa_esc_join(.ArgEscape, .GlobalEscape) == .GlobalEscape)
+    assert(ipa_esc_join(.GlobalEscape, .NoEscape) == .GlobalEscape)
+    assert(ipa_esc_tier_for(.GlobalEscape, .Cell) == .QuickJsHeap)
+    assert(ipa_esc_tier_for(.GlobalEscape, .AotObject) == .QuickJsHeap)
+    assert(ipa_esc_tier_for(.GlobalEscape, .Closure) == .QuickJsHeap)
+    assert(ipa_esc_tier_for(.ArgEscape, .Cell) == .RequestArena)
+    assert(ipa_esc_tier_for(.ArgEscape, .AotObject) == .RequestArena)
+    assert(ipa_esc_tier_for(.ArgEscape, .Closure) == .RequestArena)
+    assert(ipa_esc_tier_for(.NoEscape, .AotObject) == .Stack)
+    assert(ipa_esc_tier_for(.NoEscape, .Array) == .RequestArena)
+}

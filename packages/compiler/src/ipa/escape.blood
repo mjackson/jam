@@ -1,0 +1,1143 @@
+namespace jam_compiler
+
+// Interprocedural Escape & Lifetime Analysis (Task 2.4).
+// Sound, conservative, iterative fixpoint analysis over canonical block-parameter
+// SSA IR. Maps every tracked allocation to a strict 3-tier memory lifetime:
+//   GlobalEscape -> ALWAYS QuickJsHeap
+//   ArgEscape    -> RequestArena (NEVER Stack)
+//   NoEscape     -> Stack (small fixed cell/object/closure) or RequestArena (dynamic/array/async frame/class)
+//
+// Any missing/unknown query defaults conservatively to (GlobalEscape, QuickJsHeap).
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EscapeState {
+    NoEscape,
+    ArgEscape,
+    GlobalEscape,
+}
+
+@derive(Copy, Eq)
+pub enum EscAllocKind {
+    Cell,
+    AotObject,
+    Closure,
+    DynObject,
+    Array,
+    AsyncFrame,
+    ClassObj,
+}
+
+pub struct AllocEscapeInfo {
+    pub fn_id: u64
+    pub val_id: u64
+    pub state: EscapeState
+    pub tier: SsaAllocTier
+    pub reason: str
+}
+
+pub struct FnEscapeSummary {
+    pub fn_id: u64
+    pub param_escapes: Vec<EscapeState>
+    pub ret_escapes_arg: Vec<u32>
+}
+
+pub struct EscapeDb {
+    pub fn_summaries: Map<u64, FnEscapeSummary>
+    pub allocs: Map<u64, AllocEscapeInfo>
+    pub stack_count: u64
+    pub arena_count: u64
+    pub heap_count: u64
+}
+
+priv const IPA_ESC_MAX_ITERS: u64 = 64
+priv const IPA_ESC_MAX_STACK_OBJ_BYTES: u32 = 256u32
+
+// Intrinsic IDs emitted by lower_expr.blood / lower_fn.blood.
+priv const IPA_ESC_INTR_GLOBAL_GET: u32 = 0x10000u32
+priv const IPA_ESC_INTR_GLOBAL_SET: u32 = 0x10001u32
+
+// Reason tags recorded without string allocation during fixpoint iteration.
+priv const ESC_RSN_NONE: u8 = 0u8
+priv const ESC_RSN_RET: u8 = 1u8
+priv const ESC_RSN_ENTRY_RET: u8 = 2u8
+priv const ESC_RSN_THROW: u8 = 3u8
+priv const ESC_RSN_MOD_SET: u8 = 4u8
+priv const ESC_RSN_INTRINSIC: u8 = 5u8
+priv const ESC_RSN_INDIRECT_CALL: u8 = 6u8
+priv const ESC_RSN_UNKNOWN_CALL: u8 = 7u8
+priv const ESC_RSN_STORE_ALIAS: u8 = 8u8
+priv const ESC_RSN_CAPTURE: u8 = 9u8
+priv const ESC_RSN_ASYNC_YIELD: u8 = 10u8
+priv const ESC_RSN_CALL_PARAM: u8 = 11u8
+priv const ESC_RSN_EVAL: u8 = 12u8
+priv const ESC_RSN_FIXPOINT_CAP: u8 = 13u8
+priv const ESC_RSN_EXTERN_PARAM: u8 = 14u8
+
+@derive(Copy)
+priv struct EscAllocSite {
+    val_id: u64
+    val_idx: u64
+    kind: EscAllocKind
+    shape_id: Option<u64>
+}
+
+@derive(Copy)
+priv struct EscEdge {
+    from: u64
+    to: u64
+}
+
+priv struct EscCallSite {
+    callee_fn_id: u64
+    args: Vec<u64>
+    dst_idx: Option<u64>
+}
+
+priv struct EscClosureSite {
+    dst_idx: u64
+    fn_id: u64
+    captures: Vec<u64>
+}
+
+priv struct EscFnWork {
+    fn_id: u64
+    param_count: u64
+    is_extern_entry: bool
+    extern_reachable: bool
+    has_eval: bool
+    val_to_idx: Map<u64, u64>
+    slot_to_idx: Map<u64, u64>
+    val_esc: Vec<u8>
+    content_esc: Vec<u8>
+    loaded_esc: Vec<u8>
+    reason_tag: Vec<u8>
+    param_val_idx: Vec<Option<u64>>
+    ret_val_idx: Vec<u64>
+    ret_val_esc: u8
+    ret_content_esc: u8
+    ret_loaded_esc: u8
+    ret_escapes_arg: Vec<u32>
+    allocs: Vec<EscAllocSite>
+    alias_edges: Vec<EscEdge>
+    // store_edges: (container -> stored_val)
+    // content_esc[container] -> val_esc[stored_val]
+    // val_esc[stored_val] -> loaded_esc[container]
+    store_edges: Vec<EscEdge>
+    // load_edges: (container -> loaded_dst)
+    // val_esc[loaded_dst] -> content_esc[container]
+    // loaded_esc[container] -> val_esc[loaded_dst]
+    load_edges: Vec<EscEdge>
+    calls: Vec<EscCallSite>
+    closures: Vec<EscClosureSite>
+}
+
+/// Deterministic key packing `(fn_id, val_id)` for `EscapeDb.allocs`.
+/// Lookups also verify exact `(info.fn_id, info.val_id)` to guard against >32-bit collisions.
+pub fn ipa_esc_key(fn_id: u64, val_id: u64) -> u64 {
+    (fn_id << 32) | (val_id & 0xFFFFFFFFu64)
+}
+
+/// Rank ordering for the escape lattice: NoEscape (0) < ArgEscape (1) < GlobalEscape (2).
+pub fn ipa_esc_rank(s: EscapeState) -> u8 {
+    match s {
+        .NoEscape => 0u8,
+        .ArgEscape => 1u8,
+        .GlobalEscape => 2u8,
+    }
+}
+
+pub fn ipa_esc_from_rank(r: u8) -> EscapeState {
+    if r >= 2u8 {
+        .GlobalEscape
+    } else if r == 1u8 {
+        .ArgEscape
+    } else {
+        .NoEscape
+    }
+}
+
+/// Lattice join (least upper bound): max(a, b).
+pub fn ipa_esc_join(a: EscapeState, b: EscapeState) -> EscapeState {
+    if ipa_esc_rank(a) >= ipa_esc_rank(b) { a } else { b }
+}
+
+/// Strict allocation tier mapping enforcing Jam's 3-tier memory invariants:
+/// - GlobalEscape -> ALWAYS QuickJsHeap
+/// - ArgEscape    -> RequestArena (NEVER Stack)
+/// - NoEscape     -> Stack (Cell, AotObject, Closure) or RequestArena (DynObject, Array, AsyncFrame, ClassObj)
+pub fn ipa_esc_tier_for(state: EscapeState, kind: EscAllocKind) -> SsaAllocTier {
+    match state {
+        .GlobalEscape => .QuickJsHeap,
+        .ArgEscape => .RequestArena,
+        .NoEscape => match kind {
+            .Cell | .AotObject | .Closure => .Stack,
+            .DynObject | .Array | .AsyncFrame | .ClassObj => .RequestArena,
+        },
+    }
+}
+
+priv fn ipa_esc_reason_str(state: EscapeState, tag: u8) -> str {
+    match state {
+        .NoEscape => "no_escape",
+        .ArgEscape => match tag {
+            ESC_RSN_RET => "arg_escape_ret",
+            ESC_RSN_CALL_PARAM => "arg_escape_call",
+            ESC_RSN_CAPTURE => "arg_escape_capture",
+            ESC_RSN_STORE_ALIAS => "arg_escape_store_alias",
+            _ => "arg_escape",
+        },
+        .GlobalEscape => match tag {
+            ESC_RSN_ENTRY_RET => "global_escape_entry_ret",
+            ESC_RSN_RET => "global_escape_ret",
+            ESC_RSN_THROW => "global_escape_throw",
+            ESC_RSN_MOD_SET => "global_escape_mod_set",
+            ESC_RSN_INTRINSIC => "global_escape_intrinsic",
+            ESC_RSN_INDIRECT_CALL => "global_escape_indirect_call",
+            ESC_RSN_UNKNOWN_CALL => "global_escape_unknown_call",
+            ESC_RSN_STORE_ALIAS => "global_escape_store_alias",
+            ESC_RSN_CAPTURE => "global_escape_capture",
+            ESC_RSN_ASYNC_YIELD => "global_escape_async_yield",
+            ESC_RSN_CALL_PARAM => "global_escape_call",
+            ESC_RSN_EVAL => "global_escape_eval",
+            ESC_RSN_FIXPOINT_CAP => "global_escape_fixpoint_cap",
+            ESC_RSN_EXTERN_PARAM => "global_escape_extern_param",
+            _ => "global_escape",
+        },
+    }
+}
+
+priv fn ipa_esc_new_node(mut w: EscFnWork) -> u64 {
+    let idx = w.val_esc.len()
+    w.val_esc.push(0u8)
+    w.content_esc.push(0u8)
+    w.loaded_esc.push(0u8)
+    w.reason_tag.push(ESC_RSN_NONE)
+    idx
+}
+
+priv fn ipa_esc_ensure_val(mut w: EscFnWork, val_id: u64) -> u64 {
+    if w.val_to_idx.lookup(val_id) is .Some(idx) {
+        return idx
+    }
+    let idx = ipa_esc_new_node(mut w)
+    w.val_to_idx.insert(val_id, idx)
+    idx
+}
+
+priv fn ipa_esc_ensure_slot(mut w: EscFnWork, slot: u64) -> u64 {
+    if w.slot_to_idx.lookup(slot) is .Some(idx) {
+        return idx
+    }
+    let idx = ipa_esc_new_node(mut w)
+    w.slot_to_idx.insert(slot, idx)
+    idx
+}
+
+priv fn ipa_esc_raise_val(mut w: EscFnWork, idx: u64, rank: u8, tag: u8) -> bool {
+    let changed = false
+    if rank > w.val_esc[idx] {
+        w.val_esc[idx] = rank
+        if tag != ESC_RSN_NONE {
+            w.reason_tag[idx] = tag
+        }
+        changed = true
+    } else if rank == w.val_esc[idx] && rank > 0u8 && w.reason_tag[idx] == ESC_RSN_NONE && tag != ESC_RSN_NONE {
+        w.reason_tag[idx] = tag
+    }
+    if rank > w.content_esc[idx] {
+        w.content_esc[idx] = rank
+        changed = true
+    }
+    if rank > w.loaded_esc[idx] {
+        w.loaded_esc[idx] = rank
+        changed = true
+    }
+    changed
+}
+
+priv fn ipa_esc_raise_content(mut w: EscFnWork, idx: u64, rank: u8) -> bool {
+    let changed = false
+    if rank > w.content_esc[idx] {
+        w.content_esc[idx] = rank
+        changed = true
+    }
+    if rank > w.loaded_esc[idx] {
+        w.loaded_esc[idx] = rank
+        changed = true
+    }
+    changed
+}
+
+priv fn ipa_esc_raise_loaded(mut w: EscFnWork, idx: u64, rank: u8) -> bool {
+    if rank > w.loaded_esc[idx] {
+        w.loaded_esc[idx] = rank
+        return true
+    }
+    false
+}
+
+priv fn ipa_esc_join_vec_elem(mut v: Vec<u8>, idx: u64, rank: u8) -> bool {
+    if rank > v[idx] {
+        v[idx] = rank
+        return true
+    }
+    false
+}
+
+priv fn ipa_esc_is_extern_entry(m: SsaModule, f: SsaFunc) -> bool {
+    if f.is_exported || f.is_async || f.is_generator {
+        return true
+    }
+    if m.entry_fn_id is .Some(eid) && eid == f.id {
+        return true
+    }
+    if m.module_init_fn_id is .Some(mid) && mid == f.id {
+        return true
+    }
+    false
+}
+
+priv fn ipa_esc_shape_too_large_for_stack(m: SsaModule, shape_id: u64) -> bool {
+    for sh in m.shapes {
+        if sh.id == shape_id {
+            return sh.byte_size > IPA_ESC_MAX_STACK_OBJ_BYTES
+        }
+    }
+    false
+}
+
+priv fn ipa_esc_seed_extern_fn(mut w: EscFnWork) -> bool {
+    let changed = false
+    if w.ret_val_esc < 2u8 {
+        w.ret_val_esc = 2u8
+        changed = true
+    }
+    if w.ret_content_esc < 2u8 {
+        w.ret_content_esc = 2u8
+        changed = true
+    }
+    if w.ret_loaded_esc < 2u8 {
+        w.ret_loaded_esc = 2u8
+        changed = true
+    }
+    for p_opt in w.param_val_idx {
+        if p_opt is .Some(pidx) {
+            if ipa_esc_raise_val(mut w, pidx, 2u8, ESC_RSN_EXTERN_PARAM) {
+                changed = true
+            }
+        }
+    }
+    for rv in w.ret_val_idx {
+        if ipa_esc_raise_val(mut w, rv, 2u8, ESC_RSN_ENTRY_RET) {
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc) -> EscFnWork {
+    let is_ext = ipa_esc_is_extern_entry(m, f)
+    let w = EscFnWork {
+        fn_id: f.id,
+        param_count: f.param_count,
+        is_extern_entry: is_ext,
+        extern_reachable: is_ext,
+        has_eval: false,
+        val_to_idx: Map.new(),
+        slot_to_idx: Map.new(),
+        val_esc: [],
+        content_esc: [],
+        loaded_esc: [],
+        reason_tag: [],
+        param_val_idx: [],
+        ret_val_idx: [],
+        ret_val_esc: if is_ext { 2u8 } else { 1u8 },
+        ret_content_esc: if is_ext { 2u8 } else { 0u8 },
+        ret_loaded_esc: if is_ext { 2u8 } else { 0u8 },
+        ret_escapes_arg: [],
+        allocs: [],
+        alias_edges: [],
+        store_edges: [],
+        load_edges: [],
+        calls: [],
+        closures: [],
+    }
+
+    let block_to_idx: Map<u64, u64> = Map.new()
+    for bi in 0..f.blocks.len() {
+        block_to_idx.insert(f.blocks[bi].id, bi)
+        for p in f.blocks[bi].params {
+            let _ = ipa_esc_ensure_val(mut w, p.val)
+        }
+    }
+
+    // Bind function parameters from entry block params (index 0).
+    for pi in 0..f.param_count {
+        if f.blocks.len() > 0 && pi < f.blocks[0].params.len() {
+            let pidx = ipa_esc_ensure_val(mut w, f.blocks[0].params[pi].val)
+            w.param_val_idx.push(.Some(pidx))
+        } else {
+            w.param_val_idx.push(.None)
+        }
+    }
+
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            match inst {
+                .ConstUndef { dst }
+                | .ConstNull { dst }
+                | .ConstBool { dst, .. }
+                | .ConstI32 { dst, .. }
+                | .ConstF64 { dst, .. }
+                | .ConstStr { dst, .. }
+                | .TypeGuard { dst, .. }
+                | .ArrayLen { dst, .. }
+                | .DeleteProp { dst, .. } => {
+                    let _ = ipa_esc_ensure_val(mut w, dst)
+                },
+                .CheckInterrupt => {},
+                .BinOp { dst, .. } | .UnaryOp { dst, .. } => {
+                    let _ = ipa_esc_ensure_val(mut w, dst)
+                },
+                .LoadLocal { dst, slot, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let sidx = ipa_esc_ensure_slot(mut w, slot)
+                    w.alias_edges.push(EscEdge { from: sidx, to: didx })
+                },
+                .StoreLocal { slot, src } => {
+                    let sidx = ipa_esc_ensure_slot(mut w, slot)
+                    let vidx = ipa_esc_ensure_val(mut w, src)
+                    w.alias_edges.push(EscEdge { from: vidx, to: sidx })
+                },
+                .CellNew { dst, init, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let iidx = ipa_esc_ensure_val(mut w, init)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .Cell, shape_id: .None })
+                    w.store_edges.push(EscEdge { from: didx, to: iidx })
+                },
+                .CellGet { dst, cell, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let cidx = ipa_esc_ensure_val(mut w, cell)
+                    w.load_edges.push(EscEdge { from: cidx, to: didx })
+                },
+                .CellSet { cell, val } => {
+                    let cidx = ipa_esc_ensure_val(mut w, cell)
+                    let vidx = ipa_esc_ensure_val(mut w, val)
+                    w.store_edges.push(EscEdge { from: cidx, to: vidx })
+                },
+                .ModuleGet { dst, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_MOD_SET)
+                },
+                .ModuleSet { val, .. } => {
+                    let vidx = ipa_esc_ensure_val(mut w, val)
+                    let _ = ipa_esc_raise_val(mut w, vidx, 2u8, ESC_RSN_MOD_SET)
+                },
+                .NewObject { dst } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .DynObject, shape_id: .None })
+                },
+                .NewAotObject { dst, shape_id, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .AotObject, shape_id: .Some(shape_id) })
+                },
+                .ArrayNew { dst, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .Array, shape_id: .None })
+                },
+                .FieldGet { dst, obj, .. }
+                | .IcGet { dst, obj, .. }
+                | .IcGetElem { dst, obj, .. }
+                | .ArrayGet { dst, arr: obj, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let oidx = ipa_esc_ensure_val(mut w, obj)
+                    w.load_edges.push(EscEdge { from: oidx, to: didx })
+                },
+                .FieldSet { obj, val, .. }
+                | .IcSet { obj, val, .. }
+                | .IcSetElem { obj, val, .. }
+                | .ArraySet { arr: obj, val, .. } => {
+                    let oidx = ipa_esc_ensure_val(mut w, obj)
+                    let vidx = ipa_esc_ensure_val(mut w, val)
+                    w.store_edges.push(EscEdge { from: oidx, to: vidx })
+                },
+                .ArrayPush { dst, arr, val } => {
+                    let _ = ipa_esc_ensure_val(mut w, dst)
+                    let aidx = ipa_esc_ensure_val(mut w, arr)
+                    let vidx = ipa_esc_ensure_val(mut w, val)
+                    w.store_edges.push(EscEdge { from: aidx, to: vidx })
+                },
+                .ArraySpread { dst, dst_arr, src_iter } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let aidx = ipa_esc_ensure_val(mut w, dst_arr)
+                    let sidx = ipa_esc_ensure_val(mut w, src_iter)
+                    // Spreading invokes arbitrary iterator protocol on src_iter.
+                    let _ = ipa_esc_raise_val(mut w, sidx, 2u8, ESC_RSN_ASYNC_YIELD)
+                    let _ = ipa_esc_raise_content(mut w, aidx, 2u8)
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_ASYNC_YIELD)
+                },
+                .Narrow { dst, src, .. }
+                | .BoxJsVal { dst, src }
+                | .UnboxJsVal { dst, src, .. }
+                | .RcDup { dst, src } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let sidx = ipa_esc_ensure_val(mut w, src)
+                    w.alias_edges.push(EscEdge { from: sidx, to: didx })
+                },
+                .RcFree { src } => {
+                    let _ = ipa_esc_ensure_val(mut w, src)
+                },
+                .MakeClosure { dst, fn_id, captures, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .Closure, shape_id: .None })
+                    let cap_idxs: Vec<u64> = []
+                    for c in captures {
+                        let cidx = ipa_esc_ensure_val(mut w, c)
+                        w.store_edges.push(EscEdge { from: didx, to: cidx })
+                        cap_idxs.push(cidx)
+                    }
+                    w.closures.push(EscClosureSite { dst_idx: didx, fn_id, captures: move cap_idxs })
+                },
+                .MakeAsyncFrame { dst, fn_id, captures, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .AsyncFrame, shape_id: .None })
+                    let cap_idxs: Vec<u64> = []
+                    for c in captures {
+                        let cidx = ipa_esc_ensure_val(mut w, c)
+                        w.store_edges.push(EscEdge { from: didx, to: cidx })
+                        cap_idxs.push(cidx)
+                    }
+                    w.closures.push(EscClosureSite { dst_idx: didx, fn_id, captures: move cap_idxs })
+                },
+                .CallDirect { dst, fn_id, args, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let aidxs: Vec<u64> = []
+                    for a in args { aidxs.push(ipa_esc_ensure_val(mut w, a)) }
+                    w.calls.push(EscCallSite { callee_fn_id: fn_id, args: move aidxs, dst_idx: .Some(didx) })
+                },
+                .CallIndirect { dst, callee, this_val, args, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let cidx = ipa_esc_ensure_val(mut w, callee)
+                    let tidx = ipa_esc_ensure_val(mut w, this_val)
+                    let _ = ipa_esc_raise_val(mut w, cidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    let _ = ipa_esc_raise_val(mut w, tidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    for a in args {
+                        let aidx = ipa_esc_ensure_val(mut w, a)
+                        let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    }
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INDIRECT_CALL)
+                },
+                .IcCallMethod { dst, recv, args, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let ridx = ipa_esc_ensure_val(mut w, recv)
+                    let _ = ipa_esc_raise_val(mut w, ridx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    for a in args {
+                        let aidx = ipa_esc_ensure_val(mut w, a)
+                        let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    }
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INDIRECT_CALL)
+                },
+                .Construct { dst, ctor, args, .. } | .SuperCall { dst, super_ctor: ctor, args, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let cidx = ipa_esc_ensure_val(mut w, ctor)
+                    let _ = ipa_esc_raise_val(mut w, cidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    for a in args {
+                        let aidx = ipa_esc_ensure_val(mut w, a)
+                        let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    }
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INDIRECT_CALL)
+                },
+                .NewClass { dst, ctor_fn_id, super_ctor, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .ClassObj, shape_id: .None })
+                    if super_ctor is .Some(sc) {
+                        let sidx = ipa_esc_ensure_val(mut w, sc)
+                        let _ = ipa_esc_raise_val(mut w, sidx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    }
+                    w.closures.push(EscClosureSite { dst_idx: didx, fn_id: ctor_fn_id, captures: [] })
+                },
+                .Await { dst, src, .. } | .Yield { dst, val: src, .. } | .YieldStar { dst, iter: src, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let sidx = ipa_esc_ensure_val(mut w, src)
+                    let _ = ipa_esc_raise_val(mut w, sidx, 2u8, ESC_RSN_ASYNC_YIELD)
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_ASYNC_YIELD)
+                },
+                .CatchVal { dst } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_THROW)
+                },
+                .IterInit { dst, src, .. } | .IterNext { dst, iter: src } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let sidx = ipa_esc_ensure_val(mut w, src)
+                    let _ = ipa_esc_raise_val(mut w, sidx, 2u8, ESC_RSN_ASYNC_YIELD)
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_ASYNC_YIELD)
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    if intrinsic_id == IPA_ESC_INTR_GLOBAL_GET {
+                        // Global read: returned value comes from global scope.
+                        let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INTRINSIC)
+                    } else if intrinsic_id == IPA_ESC_INTR_GLOBAL_SET {
+                        // Global store: stored value (and any extra args) escape globally.
+                        for a in args {
+                            let aidx = ipa_esc_ensure_val(mut w, a)
+                            let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INTRINSIC)
+                        }
+                        let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INTRINSIC)
+                    } else {
+                        // Conservatively escape all args and result of unknown intrinsics.
+                        for a in args {
+                            let aidx = ipa_esc_ensure_val(mut w, a)
+                            let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INTRINSIC)
+                        }
+                        let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INTRINSIC)
+                    }
+                },
+                .EvalDynamic { dst, code } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let cidx = ipa_esc_ensure_val(mut w, code)
+                    w.has_eval = true
+                    let _ = ipa_esc_raise_val(mut w, cidx, 2u8, ESC_RSN_EVAL)
+                    let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_EVAL)
+                },
+            }
+        }
+
+        match blk.term {
+            .Unreachable => {},
+            .Br { target, args } => {
+                ipa_esc_add_edge_args(mut w, f, block_to_idx, target, args)
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                let _ = ipa_esc_ensure_val(mut w, cond)
+                ipa_esc_add_edge_args(mut w, f, block_to_idx, then_bb, then_args)
+                ipa_esc_add_edge_args(mut w, f, block_to_idx, else_bb, else_args)
+            },
+            .Switch { val, cases, default_bb, default_args } => {
+                let _ = ipa_esc_ensure_val(mut w, val)
+                for c in cases {
+                    ipa_esc_add_edge_args(mut w, f, block_to_idx, c.target, c.args)
+                }
+                ipa_esc_add_edge_args(mut w, f, block_to_idx, default_bb, default_args)
+            },
+            .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                let didx = ipa_esc_ensure_val(mut w, dst)
+                let aidxs: Vec<u64> = []
+                for a in args { aidxs.push(ipa_esc_ensure_val(mut w, a)) }
+                w.calls.push(EscCallSite { callee_fn_id: fn_id, args: move aidxs, dst_idx: .Some(didx) })
+                ipa_esc_add_edge_args(mut w, f, block_to_idx, normal_bb, normal_args)
+                ipa_esc_add_edge_args(mut w, f, block_to_idx, unwind_bb, unwind_args)
+            },
+            .Ret { val } => {
+                if val is .Some(v) {
+                    let vidx = ipa_esc_ensure_val(mut w, v)
+                    w.ret_val_idx.push(vidx)
+                    if is_ext {
+                        let _ = ipa_esc_raise_val(mut w, vidx, 2u8, ESC_RSN_ENTRY_RET)
+                    } else {
+                        let _ = ipa_esc_raise_val(mut w, vidx, 1u8, ESC_RSN_RET)
+                    }
+                }
+            },
+            .Throw { val } => {
+                let vidx = ipa_esc_ensure_val(mut w, val)
+                let _ = ipa_esc_raise_val(mut w, vidx, 2u8, ESC_RSN_THROW)
+            },
+        }
+    }
+
+    if is_ext {
+        let _ = ipa_esc_seed_extern_fn(mut w)
+    }
+
+    if w.has_eval {
+        // Dynamic eval can read/escape any local or param in this function.
+        for i in 0..w.val_esc.len() {
+            let _ = ipa_esc_raise_val(mut w, i, 2u8, ESC_RSN_EVAL)
+        }
+    }
+
+    w
+}
+
+priv fn ipa_esc_add_edge_args(mut w: EscFnWork, f: SsaFunc, block_to_idx: Map<u64, u64>, target: u64, args: Vec<u64>) {
+    if block_to_idx.lookup(target) is .Some(tbi) {
+        let params = f.blocks[tbi].params
+        let n = if args.len() < params.len() { args.len() } else { params.len() }
+        for i in 0..n {
+            let aidx = ipa_esc_ensure_val(mut w, args[i])
+            let pidx = ipa_esc_ensure_val(mut w, params[i].val)
+            w.alias_edges.push(EscEdge { from: aidx, to: pidx })
+        }
+    }
+}
+
+priv fn ipa_esc_add_unique_u32(mut xs: Vec<u32>, v: u32) -> bool {
+    for x in xs {
+        if x == v { return false }
+    }
+    xs.push(v)
+    true
+}
+
+priv fn ipa_esc_add_unique_edge(mut es: Vec<EscEdge>, from: u64, to: u64) -> bool {
+    if from == to { return false }
+    for e in es {
+        if (e.from == from && e.to == to) || (e.from == to && e.to == from) {
+            return false
+        }
+    }
+    es.push(EscEdge { from, to })
+    true
+}
+
+priv fn ipa_esc_propagate_intra(mut w: EscFnWork) -> bool {
+    let any_changed = false
+    let local_changed = true
+    let iters: u64 = 0
+
+    while local_changed && iters < IPA_ESC_MAX_ITERS {
+        local_changed = false
+        iters += 1
+
+        // 1. Return values track function-level return escape state.
+        for rv in w.ret_val_idx {
+            let rtag = if w.extern_reachable { ESC_RSN_ENTRY_RET } else { ESC_RSN_RET }
+            if ipa_esc_raise_val(mut w, rv, w.ret_val_esc, rtag) {
+                local_changed = true
+            }
+            if ipa_esc_raise_content(mut w, rv, w.ret_content_esc) {
+                local_changed = true
+            }
+            if ipa_esc_raise_loaded(mut w, rv, w.ret_loaded_esc) {
+                local_changed = true
+            }
+            if w.content_esc[rv] > w.ret_content_esc {
+                w.ret_content_esc = w.content_esc[rv]
+                local_changed = true
+            }
+            if w.loaded_esc[rv] > w.ret_loaded_esc {
+                w.ret_loaded_esc = w.loaded_esc[rv]
+                local_changed = true
+            }
+        }
+
+        // 2. Symmetric alias edges (copies, narrows, boxes, locals, block params).
+        for e in w.alias_edges {
+            let r_val = if w.val_esc[e.from] > w.val_esc[e.to] { w.val_esc[e.from] } else { w.val_esc[e.to] }
+            let r_cnt = if w.content_esc[e.from] > w.content_esc[e.to] { w.content_esc[e.from] } else { w.content_esc[e.to] }
+            let r_lod = if w.loaded_esc[e.from] > w.loaded_esc[e.to] { w.loaded_esc[e.from] } else { w.loaded_esc[e.to] }
+            let tag_from = w.reason_tag[e.from]
+            let tag_to = w.reason_tag[e.to]
+            let prop_tag = if w.val_esc[e.from] >= w.val_esc[e.to] { tag_from } else { tag_to }
+            if ipa_esc_raise_val(mut w, e.from, r_val, prop_tag) { local_changed = true }
+            if ipa_esc_raise_val(mut w, e.to, r_val, prop_tag) { local_changed = true }
+            if ipa_esc_raise_content(mut w, e.from, r_cnt) { local_changed = true }
+            if ipa_esc_raise_content(mut w, e.to, r_cnt) { local_changed = true }
+            if ipa_esc_raise_loaded(mut w, e.from, r_lod) { local_changed = true }
+            if ipa_esc_raise_loaded(mut w, e.to, r_lod) { local_changed = true }
+        }
+
+        // 3. Store edges (container -> stored_val).
+        //    - If container's contents escape, the stored value escapes.
+        //    - If an escaping value is stored into container, anything loaded from
+        //      container may alias that escaping value (loaded_esc).
+        for e in w.store_edges {
+            let c_cnt = w.content_esc[e.from]
+            if c_cnt > 0u8 {
+                let st_tag = if c_cnt >= 2u8 { ESC_RSN_STORE_ALIAS } else { w.reason_tag[e.from] }
+                if ipa_esc_raise_val(mut w, e.to, c_cnt, st_tag) { local_changed = true }
+            }
+            let v_lod = w.loaded_esc[e.to]
+            if v_lod > 0u8 {
+                if ipa_esc_raise_loaded(mut w, e.from, v_lod) { local_changed = true }
+            }
+        }
+
+        // 4. Load edges (container -> loaded_dst).
+        //    - If loaded_dst escapes, values stored inside container escape (content_esc).
+        //    - If container holds an escaping value (loaded_esc), loaded_dst inherits it.
+        for e in w.load_edges {
+            let d_cnt = w.content_esc[e.to]
+            if d_cnt > 0u8 {
+                if ipa_esc_raise_content(mut w, e.from, d_cnt) { local_changed = true }
+            }
+            let c_lod = w.loaded_esc[e.from]
+            if c_lod > 0u8 {
+                let ld_tag = if c_lod >= 2u8 { ESC_RSN_STORE_ALIAS } else { w.reason_tag[e.from] }
+                if ipa_esc_raise_val(mut w, e.to, c_lod, ld_tag) { local_changed = true }
+            }
+        }
+
+        // 5. Closure/async frame captures propagate like escaping stores when dst escapes.
+        for cl in w.closures {
+            let d_esc = w.val_esc[cl.dst_idx]
+            if d_esc > 0u8 {
+                for cidx in cl.captures {
+                    if ipa_esc_raise_val(mut w, cidx, d_esc, ESC_RSN_CAPTURE) {
+                        local_changed = true
+                    }
+                }
+            }
+        }
+
+        if local_changed {
+            any_changed = true
+        }
+    }
+
+    if local_changed {
+        // Soundness fallback on intra-procedural non-convergence.
+        for i in 0..w.val_esc.len() {
+            let _ = ipa_esc_raise_val(mut w, i, 2u8, ESC_RSN_FIXPOINT_CAP)
+        }
+        return true
+    }
+
+    any_changed
+}
+
+priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
+    if w.ret_val_idx.is_empty() || w.param_val_idx.is_empty() {
+        return false
+    }
+    let n = w.val_esc.len()
+    let changed = false
+
+    // For each parameter i, check if it can reach any return value through
+    // alias edges (bidirectional), store/load edges (param stored in returned
+    // container, or container returned after loading from param).
+    for pi in 0..w.param_val_idx.len() {
+        if w.param_val_idx[pi] is .Some(start) {
+            let seen: Vec<bool> = []
+            for _ in 0..n { seen.push(false) }
+            let queue: Vec<u64> = [start]
+            seen[start] = true
+            let head: u64 = 0
+            while head < queue.len() {
+                let cur = queue[head]
+                head += 1
+                for e in w.alias_edges {
+                    if e.from == cur && !seen[e.to] {
+                        seen[e.to] = true
+                        queue.push(e.to)
+                    } else if e.to == cur && !seen[e.from] {
+                        seen[e.from] = true
+                        queue.push(e.from)
+                    }
+                }
+                for e in w.store_edges {
+                    // stored value `to` flows into container `from`
+                    if e.to == cur && !seen[e.from] {
+                        seen[e.from] = true
+                        queue.push(e.from)
+                    }
+                }
+                for e in w.load_edges {
+                    // container `from` flows into loaded value `to`
+                    if e.from == cur && !seen[e.to] {
+                        seen[e.to] = true
+                        queue.push(e.to)
+                    }
+                }
+            }
+            for rv in w.ret_val_idx {
+                if seen[rv] {
+                    if ipa_esc_add_unique_u32(mut w.ret_escapes_arg, pi.to_u32()) {
+                        changed = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Perform conservative, sound interprocedural escape & lifetime analysis across `m`.
+pub fn ipa_analyze_escape(m: SsaModule) -> EscapeDb {
+    let works: Vec<EscFnWork> = []
+    let fn_to_idx: Map<u64, u64> = Map.new()
+
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        fn_to_idx.insert(f.id, fi)
+        works.push(ipa_esc_build_fn_work(m, f))
+    }
+
+    // Compute intra-procedural `ret_escapes_arg` once (depends only on SSA structure).
+    for fi in 0..works.len() {
+        let _ = ipa_esc_compute_ret_args(mut works[fi])
+    }
+
+    // Iterative interprocedural fixpoint with explicit cap.
+    let changed = true
+    let iter: u64 = 0
+    while changed && iter < IPA_ESC_MAX_ITERS {
+        changed = false
+        iter += 1
+
+        // Intra-procedural propagation and transitive `ret_escapes_arg` discovery.
+        for w in mut works {
+            if w.extern_reachable {
+                if ipa_esc_seed_extern_fn(mut w) {
+                    changed = true
+                }
+            }
+            if ipa_esc_compute_ret_args(mut w) {
+                changed = true
+            }
+            if ipa_esc_propagate_intra(mut w) {
+                changed = true
+            }
+        }
+
+        // Interprocedural propagation across direct calls, invokes, and closures.
+        for fi in 0..works.len() {
+            // 1. Escaping closures/async frames/classes expose their target fn to unknown callers.
+            let num_cl = works[fi].closures.len()
+            for ci in 0..num_cl {
+                let dst_idx = works[fi].closures[ci].dst_idx
+                let target_fn_id = works[fi].closures[ci].fn_id
+                let d_esc = works[fi].val_esc[dst_idx]
+                if d_esc > 0u8 {
+                    if fn_to_idx.lookup(target_fn_id) is .Some(tfi) {
+                        if !works[tfi].extern_reachable {
+                            works[tfi].extern_reachable = true
+                            changed = true
+                        }
+                        if ipa_esc_seed_extern_fn(mut works[tfi]) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            // 2. Direct calls and invokes.
+            let num_calls = works[fi].calls.len()
+            for ci in 0..num_calls {
+                let callee_id = works[fi].calls[ci].callee_fn_id
+                let args = works[fi].calls[ci].args
+                let dst_opt = works[fi].calls[ci].dst_idx
+
+                if fn_to_idx.lookup(callee_id) is .Some(cfi) {
+                    // Caller arg -> Callee param escape state.
+                    for ai in 0..args.len() {
+                        let aidx = args[ai]
+                        if ai < works[cfi].param_val_idx.len() {
+                            if works[cfi].param_val_idx[ai] is .Some(pidx) {
+                                let p_val = works[cfi].val_esc[pidx]
+                                let p_cnt = works[cfi].content_esc[pidx]
+                                let p_lod = works[cfi].loaded_esc[pidx]
+                                if p_val > 0u8 {
+                                    if ipa_esc_raise_val(mut works[fi], aidx, p_val, ESC_RSN_CALL_PARAM) {
+                                        changed = true
+                                    }
+                                }
+                                if p_cnt > 0u8 {
+                                    if ipa_esc_raise_content(mut works[fi], aidx, p_cnt) {
+                                        changed = true
+                                    }
+                                }
+                                if p_lod > 0u8 {
+                                    if ipa_esc_raise_loaded(mut works[fi], aidx, p_lod) {
+                                        changed = true
+                                    }
+                                }
+                                // Caller arg loaded_esc -> callee param loaded_esc (if caller passes an
+                                // escaping object, callee loading from it gets GlobalEscape too).
+                                let a_lod = works[fi].loaded_esc[aidx]
+                                if a_lod > p_lod {
+                                    if ipa_esc_raise_loaded(mut works[cfi], pidx, a_lod) {
+                                        changed = true
+                                    }
+                                }
+                            }
+                        } else {
+                            // Extra argument beyond callee's declared param_count: escape globally.
+                            if ipa_esc_raise_val(mut works[fi], aidx, 2u8, ESC_RSN_UNKNOWN_CALL) {
+                                changed = true
+                            }
+                        }
+                    }
+
+                    // Caller call result <-> Callee return state & return-aliasing params.
+                    if dst_opt is .Some(didx) {
+                        let d_val = works[fi].val_esc[didx]
+                        let d_cnt = works[fi].content_esc[didx]
+                        let d_lod = works[fi].loaded_esc[didx]
+
+                        if d_val > works[cfi].ret_val_esc {
+                            works[cfi].ret_val_esc = d_val
+                            changed = true
+                        }
+                        if d_cnt > works[cfi].ret_content_esc {
+                            works[cfi].ret_content_esc = d_cnt
+                            changed = true
+                        }
+                        if d_lod > works[cfi].ret_loaded_esc {
+                            works[cfi].ret_loaded_esc = d_lod
+                            changed = true
+                        }
+                        if works[cfi].ret_loaded_esc > d_lod {
+                            if ipa_esc_raise_loaded(mut works[fi], didx, works[cfi].ret_loaded_esc) {
+                                changed = true
+                            }
+                        }
+
+                        let ret_args = works[cfi].ret_escapes_arg
+                        for rai in ret_args {
+                            let ra = rai.to_u64()
+                            if ra < args.len() {
+                                let aidx = args[ra]
+                                if ipa_esc_add_unique_edge(mut works[fi].alias_edges, aidx, didx) {
+                                    changed = true
+                                }
+                                let r_v = if works[fi].val_esc[didx] > works[fi].val_esc[aidx] {
+                                    works[fi].val_esc[didx]
+                                } else {
+                                    works[fi].val_esc[aidx]
+                                }
+                                let r_c = if works[fi].content_esc[didx] > works[fi].content_esc[aidx] {
+                                    works[fi].content_esc[didx]
+                                } else {
+                                    works[fi].content_esc[aidx]
+                                }
+                                let r_l = if works[fi].loaded_esc[didx] > works[fi].loaded_esc[aidx] {
+                                    works[fi].loaded_esc[didx]
+                                } else {
+                                    works[fi].loaded_esc[aidx]
+                                }
+                                let rtag = if works[fi].val_esc[didx] >= works[fi].val_esc[aidx] {
+                                    works[fi].reason_tag[didx]
+                                } else {
+                                    works[fi].reason_tag[aidx]
+                                }
+                                if ipa_esc_raise_val(mut works[fi], aidx, r_v, rtag) { changed = true }
+                                if ipa_esc_raise_val(mut works[fi], didx, r_v, rtag) { changed = true }
+                                if ipa_esc_raise_content(mut works[fi], aidx, r_c) { changed = true }
+                                if ipa_esc_raise_content(mut works[fi], didx, r_c) { changed = true }
+                                if ipa_esc_raise_loaded(mut works[fi], aidx, r_l) { changed = true }
+                                if ipa_esc_raise_loaded(mut works[fi], didx, r_l) { changed = true }
+                            }
+                        }
+                    }
+                } else {
+                    // Unknown callee: conservatively escape all args and the return value.
+                    for aidx in args {
+                        if ipa_esc_raise_val(mut works[fi], aidx, 2u8, ESC_RSN_UNKNOWN_CALL) {
+                            changed = true
+                        }
+                    }
+                    if dst_opt is .Some(didx) {
+                        if ipa_esc_raise_val(mut works[fi], didx, 2u8, ESC_RSN_UNKNOWN_CALL) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Soundness fallback if global fixpoint hit iteration cap without converging.
+    if changed {
+        for fi in 0..works.len() {
+            for vi in 0..works[fi].val_esc.len() {
+                let _ = ipa_esc_raise_val(mut works[fi], vi, 2u8, ESC_RSN_FIXPOINT_CAP)
+            }
+        }
+    }
+
+    // Materialize EscapeDb with strict 3-tier mapping invariants.
+    let db = EscapeDb {
+        fn_summaries: Map.new(),
+        allocs: Map.new(),
+        stack_count: 0,
+        arena_count: 0,
+        heap_count: 0,
+    }
+
+    for fi in 0..works.len() {
+        let w = works[fi]
+        let p_escapes: Vec<EscapeState> = []
+        for pi in 0..w.param_count {
+            let st: EscapeState = if w.extern_reachable {
+                .GlobalEscape
+            } else if pi < w.param_val_idx.len() {
+                if w.param_val_idx[pi] is .Some(pidx) {
+                    ipa_esc_from_rank(w.val_esc[pidx])
+                } else {
+                    .NoEscape
+                }
+            } else {
+                .NoEscape
+            }
+            p_escapes.push(st)
+        }
+        db.fn_summaries.insert(w.fn_id, FnEscapeSummary {
+            fn_id: w.fn_id,
+            param_escapes: move p_escapes,
+            ret_escapes_arg: w.ret_escapes_arg.clone(),
+        })
+
+        for al in w.allocs {
+            let state = ipa_esc_from_rank(w.val_esc[al.val_idx])
+            let base_tier = ipa_esc_tier_for(state, al.kind)
+            let tier: SsaAllocTier = if base_tier == .Stack {
+                if al.shape_id is .Some(sid) && ipa_esc_shape_too_large_for_stack(m, sid) {
+                    .RequestArena
+                } else {
+                    .Stack
+                }
+            } else {
+                base_tier
+            }
+            // Enforce non-negotiable safety invariants before storing.
+            let final_tier: SsaAllocTier = match state {
+                .GlobalEscape => .QuickJsHeap,
+                .ArgEscape => if tier == .Stack { .RequestArena } else { tier },
+                .NoEscape => tier,
+            }
+            match final_tier {
+                .Stack => db.stack_count += 1,
+                .RequestArena => db.arena_count += 1,
+                .QuickJsHeap => db.heap_count += 1,
+            }
+            let rsn = ipa_esc_reason_str(state, w.reason_tag[al.val_idx])
+            db.allocs.insert(ipa_esc_key(w.fn_id, al.val_id), AllocEscapeInfo {
+                fn_id: w.fn_id,
+                val_id: al.val_id,
+                state,
+                tier: final_tier,
+                reason: rsn,
+            })
+        }
+    }
+
+    db
+}
+
+/// Query allocation tier for `(fn_id, val_id)`. Defaults conservatively to `.QuickJsHeap`.
+pub fn ipa_alloc_tier(db: EscapeDb, fn_id: u64, val_id: u64) -> SsaAllocTier {
+    if db.allocs.lookup(ipa_esc_key(fn_id, val_id)) is .Some(info) {
+        if info.fn_id == fn_id && info.val_id == val_id {
+            return match info.state {
+                .GlobalEscape => .QuickJsHeap,
+                .ArgEscape => if info.tier == .Stack { .RequestArena } else { info.tier },
+                .NoEscape => info.tier,
+            }
+        }
+    }
+    .QuickJsHeap
+}
+
+/// Query escape state for `(fn_id, val_id)`. Defaults conservatively to `.GlobalEscape`.
+pub fn ipa_escape_state(db: EscapeDb, fn_id: u64, val_id: u64) -> EscapeState {
+    if db.allocs.lookup(ipa_esc_key(fn_id, val_id)) is .Some(info) {
+        if info.fn_id == fn_id && info.val_id == val_id {
+            return info.state
+        }
+    }
+    .GlobalEscape
+}
