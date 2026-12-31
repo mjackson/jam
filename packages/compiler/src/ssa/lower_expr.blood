@@ -1,0 +1,1869 @@
+namespace jam_compiler
+
+// Full ES/TS expression lowering into canonical block-parameter SSA IR.
+// Zero dependency on legacy `ir/` or `hir/`.
+//
+// Public entrypoints for Task 1.7 wiring:
+// - `ssa_jsx_default_config()`
+// - `ssa_expr_default_hooks()`
+// - `ssa_lower_expr(mut ctx, node)`
+// - `ssa_lower_expr_with_hooks(mut ctx, node, hooks)`
+// - `ssa_lower_assign_target(mut ctx, lhs, val, hooks)`
+// - `ssa_lower_binding_pattern(mut ctx, pat, val, hooks)`
+// - `ssa_lower_expr_to_module(path, source, sema, hooks)`
+
+@derive(Copy, Eq)
+pub enum SsaJsxMode {
+    Automatic,
+    Classic,
+}
+
+pub struct SsaJsxConfig {
+    pub mode: SsaJsxMode = .Automatic
+    pub import_source: str = "preact"
+    pub pragma: str = "h"
+    pub pragma_frag: str = "Fragment"
+}
+
+/// Optional delegation hooks so Task 1.7 can wire `lower_fn` and `lower_class`
+/// without editing `lower_expr.blood` or introducing symbol conflicts.
+pub struct SsaExprHooks {
+    pub on_fn_expr: Option<fn(mut SsaLowerCtx, jam_ts.NodeId) -> u64> = .None
+    pub on_arrow_fn: Option<fn(mut SsaLowerCtx, jam_ts.NodeId) -> u64> = .None
+    pub on_class_expr: Option<fn(mut SsaLowerCtx, jam_ts.NodeId) -> u64> = .None
+    pub jsx: SsaJsxConfig = SsaJsxConfig {}
+}
+
+pub fn ssa_jsx_default_config() -> SsaJsxConfig {
+    SsaJsxConfig {}
+}
+
+pub fn ssa_expr_default_hooks() -> SsaExprHooks {
+    SsaExprHooks {}
+}
+
+// ---------------------------------------------------------------------------
+// Scope / global placeholder helpers
+// ---------------------------------------------------------------------------
+
+priv fn expr_lookup_or_declare_global(mut ctx: SsaLowerCtx, name: str) -> u64 {
+    if ssa_lookup_local(ctx, name) is .Some(slot) {
+        return slot
+    }
+    if ctx.scope_stack.is_empty() {
+        ctx.scope_stack.push(Map.new())
+    }
+    let slot = ctx.fn_out.locals.len()
+    ctx.fn_out.locals.push(SsaLocal {
+        name: name.clone(),
+        ty: .Dynamic,
+        prov: .Dynamic,
+        rc: .Owned,
+        tier: .QuickJsHeap,
+        is_param: false,
+    })
+    if !name.is_empty() {
+        ctx.scope_stack[0].insert(name.clone(), slot)
+    }
+    slot
+}
+
+priv fn expr_load_global(mut ctx: SsaLowerCtx, name: str) -> u64 {
+    let slot = expr_lookup_or_declare_global(mut ctx, name)
+    ssa_emit_load_local(mut ctx, slot)
+}
+
+priv fn expr_load_ident(mut ctx: SsaLowerCtx, name: str) -> u64 {
+    if name == "undefined" {
+        return ssa_emit_undef(mut ctx)
+    }
+    let slot = expr_lookup_or_declare_global(mut ctx, name)
+    ssa_emit_load_local(mut ctx, slot)
+}
+
+priv fn expr_emit_nullish_check(mut ctx: SsaLowerCtx, val: u64, nullish_bb: u64, nonnull_bb: u64) {
+    let is_null = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .TypeGuard { dst: is_null, src: val, kind: .IsNull })
+    let check_undef_bb = ssa_new_bb(mut ctx, "nullish.chk")
+    ssa_term(mut ctx, .CondBr { cond: is_null, then_bb: nullish_bb, then_args: [], else_bb: check_undef_bb, else_args: [] })
+    ssa_switch_bb(mut ctx, check_undef_bb)
+    let is_undef = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .TypeGuard { dst: is_undef, src: val, kind: .IsUndefined })
+    ssa_term(mut ctx, .CondBr { cond: is_undef, then_bb: nullish_bb, then_args: [], else_bb: nonnull_bb, else_args: [] })
+}
+
+priv fn expr_emit_method_call(mut ctx: SsaLowerCtx, recv: u64, method_name: str, move args: Vec<u64>) -> u64 {
+    let name_id = ssa_intern_str(mut ctx, method_name)
+    let site_id = ssa_alloc_ic_site(mut ctx)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .IcCallMethod { dst, site_id, recv, name_id, args: move args, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn expr_emit_object_assign(mut ctx: SsaLowerCtx, target: u64, src: u64) {
+    let obj_ctor = expr_load_global(mut ctx, "Object")
+    let _ = expr_emit_method_call(mut ctx, obj_ctor, "assign", [target, src])
+}
+
+priv fn expr_emit_prop_get(mut ctx: SsaLowerCtx, obj: u64, name: str) -> u64 {
+    let name_id = ssa_intern_str(mut ctx, name)
+    let site_id = ssa_alloc_ic_site(mut ctx)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .IcGet { dst, site_id, obj, name_id, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn expr_emit_prop_set(mut ctx: SsaLowerCtx, obj: u64, name: str, val: u64) {
+    let name_id = ssa_intern_str(mut ctx, name)
+    let site_id = ssa_alloc_ic_site(mut ctx)
+    ssa_emit(mut ctx, .IcSet { site_id, obj, name_id, val })
+}
+
+priv fn expr_emit_elem_get(mut ctx: SsaLowerCtx, obj: u64, key: u64) -> u64 {
+    let site_id = ssa_alloc_ic_site(mut ctx)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .IcGetElem { dst, site_id, obj, key, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn expr_emit_elem_set(mut ctx: SsaLowerCtx, obj: u64, key: u64, val: u64) {
+    let site_id = ssa_alloc_ic_site(mut ctx)
+    ssa_emit(mut ctx, .IcSetElem { site_id, obj, key, val })
+}
+
+priv fn expr_unwrap_parens(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> jam_ts.NodeId {
+    let cur = node
+    while jam_ts.node_kind(tree, cur) == .ParenthesizedExpression && jam_ts.node_child_count(tree, cur) > 0 {
+        cur = jam_ts.node_child(tree, cur, 0)
+    }
+    cur
+}
+
+priv fn expr_has_question_dot(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    let count = jam_ts.node_child_count(tree, node)
+    for i in 0..count {
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, node, i)) == .QuestionDotToken {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expr_node_raw(ctx: SsaLowerCtx, node: jam_ts.NodeId) -> str {
+    jam_ts.node_text(ctx.text, ctx.tree, node).to_owned()
+}
+
+priv fn expr_strip_numeric_seps(raw: str) -> str {
+    if !raw.contains("_") {
+        return raw.clone()
+    }
+    let clean = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != 95u8 && b < 128u8 {
+            clean.push_byte(b)
+        }
+    }
+    clean
+}
+
+priv fn expr_hex_digit(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1
+}
+
+priv fn expr_parse_radix_u64(s: str, base: u64) -> (bool, u64) {
+    if s.is_empty() {
+        return (false, 0)
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let d = expr_hex_digit(s.byte(i))
+        if d < 0 || d.to_u64() >= base {
+            return (false, 0)
+        }
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d.to_u64()) / base {
+            return (false, 0)
+        }
+        acc = acc * base + d.to_u64()
+    }
+    (true, acc)
+}
+
+priv fn expr_emit_number_literal(mut ctx: SsaLowerCtx, raw: str) -> u64 {
+    let clean = expr_strip_numeric_seps(raw)
+    if clean.len() >= 2 && clean.byte(0) == 48u8 {
+        let p = clean.byte(1)
+        if p == 120u8 || p == 88u8 {
+            let digits = clean[2..clean.len()]
+            let (ok, val) = expr_parse_radix_u64(digits, 16)
+            if ok && val <= 2147483647u64 {
+                return ssa_emit_i32(mut ctx, val.to_i32())
+            }
+            if ok {
+                return ssa_emit_f64(mut ctx, val.to_f64())
+            }
+        } else if p == 98u8 || p == 66u8 {
+            let digits = clean[2..clean.len()]
+            let (ok, val) = expr_parse_radix_u64(digits, 2)
+            if ok && val <= 2147483647u64 {
+                return ssa_emit_i32(mut ctx, val.to_i32())
+            }
+            if ok {
+                return ssa_emit_f64(mut ctx, val.to_f64())
+            }
+        } else if p == 111u8 || p == 79u8 {
+            let digits = clean[2..clean.len()]
+            let (ok, val) = expr_parse_radix_u64(digits, 8)
+            if ok && val <= 2147483647u64 {
+                return ssa_emit_i32(mut ctx, val.to_i32())
+            }
+            if ok {
+                return ssa_emit_f64(mut ctx, val.to_f64())
+            }
+        }
+    }
+    let has_float = for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            break true
+        }
+    } else { false }
+    if !has_float {
+        let (ok, val) = expr_parse_radix_u64(clean, 10)
+        if ok && val <= 2147483647u64 {
+            return ssa_emit_i32(mut ctx, val.to_i32())
+        }
+    }
+    ssa_emit_f64(mut ctx, std.num.parse_f64(clean) ?? 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// String / template literal escape decoding
+// ---------------------------------------------------------------------------
+
+priv fn expr_strip_template_delims(raw: str, kind: jam_ts.Syntax) -> str {
+    let n = raw.len()
+    let start: u64 = 0
+    let end: u64 = n
+    match kind {
+        .NoSubstitutionTemplateLiteral => {
+            if n >= 1 && raw.byte(0) == 96u8 { start = 1 }
+            if end > start && raw.byte(end - 1) == 96u8 { end -= 1 }
+        },
+        .TemplateHead => {
+            if n >= 1 && raw.byte(0) == 96u8 { start = 1 }
+            if end >= start + 2 && raw.byte(end - 2) == 36u8 && raw.byte(end - 1) == 123u8 {
+                end -= 2
+            }
+        },
+        .TemplateMiddle => {
+            if n >= 1 && raw.byte(0) == 125u8 { start = 1 }
+            if end >= start + 2 && raw.byte(end - 2) == 36u8 && raw.byte(end - 1) == 123u8 {
+                end -= 2
+            }
+        },
+        .TemplateTail => {
+            if n >= 1 && raw.byte(0) == 125u8 { start = 1 }
+            if end > start && raw.byte(end - 1) == 96u8 { end -= 1 }
+        },
+        _ => {},
+    }
+    if start >= end {
+        return ""
+    }
+    raw[start..end]
+}
+
+/// Normalize CRLF/CR to LF per ES template literal TV/TRV spec.
+priv fn expr_normalize_template_raw(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1 < raw.len() && raw.byte(i + 1) == 10u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            let d = std.text.decode_char(raw, i)
+            let len = if d.len > 0 { d.len } else { 1 }
+            out.push(raw[i..i + len])
+            i += len
+        }
+    }
+    out
+}
+
+/// Unescape JS string/template escape sequences. Returns `(decoded, ok)`.
+/// `ok` is `false` for invalid escape sequences (used by tagged templates).
+priv fn expr_unescape_js(src: str) -> (str, bool) {
+    let out = ""
+    let i: u64 = 0
+    let ok = true
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b != 92u8 {
+            let d = std.text.decode_char(src, i)
+            let len = if d.len > 0 { d.len } else { 1 }
+            out.push(src[i..i + len])
+            i += len
+            continue
+        }
+        i += 1
+        if i >= n {
+            ok = false
+            break
+        }
+        let esc = src.byte(i)
+        i += 1
+        match esc {
+            110u8 => out.push_byte(10u8),  // \n
+            114u8 => out.push_byte(13u8),  // \r
+            116u8 => out.push_byte(9u8),   // \t
+            98u8 => out.push_byte(8u8),    // \b
+            102u8 => out.push_byte(12u8),  // \f
+            118u8 => out.push_byte(11u8),  // \v
+            48u8 => {
+                if i < n && src.byte(i) >= 48u8 && src.byte(i) <= 57u8 {
+                    ok = false
+                }
+                out.push_byte(0u8)
+            },
+            10u8 => {}, // line continuation \LF
+            13u8 => {   // line continuation \CR or \CRLF
+                if i < n && src.byte(i) == 10u8 { i += 1 }
+            },
+            120u8 => {  // \xHH
+                if i + 2 <= n {
+                    let h0 = expr_hex_digit(src.byte(i))
+                    let h1 = expr_hex_digit(src.byte(i + 1))
+                    if h0 >= 0 && h1 >= 0 {
+                        std.text.push_scalar(mut out, ((h0 * 16 + h1).to_u32()))
+                        i += 2
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            },
+            117u8 => {  // \uHHHH or \u{H...}
+                if i < n && src.byte(i) == 123u8 {
+                    i += 1
+                    let cp: u32 = 0u32
+                    let count: u64 = 0
+                    let valid = true
+                    while i < n && src.byte(i) != 125u8 {
+                        let d = expr_hex_digit(src.byte(i))
+                        if d < 0 {
+                            valid = false
+                            break
+                        }
+                        if cp > 0x10FFFFu32 {
+                            valid = false
+                        } else {
+                            cp = cp * 16u32 + d.to_u32()
+                        }
+                        count += 1
+                        i += 1
+                    }
+                    if valid && count > 0 && i < n && src.byte(i) == 125u8 && cp <= 0x10FFFFu32 {
+                        std.text.push_scalar(mut out, cp)
+                        i += 1
+                    } else {
+                        ok = false
+                        if i < n && src.byte(i) == 125u8 { i += 1 }
+                    }
+                } else if i + 4 <= n {
+                    let h0 = expr_hex_digit(src.byte(i))
+                    let h1 = expr_hex_digit(src.byte(i + 1))
+                    let h2 = expr_hex_digit(src.byte(i + 2))
+                    let h3 = expr_hex_digit(src.byte(i + 3))
+                    if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+                        let cp = ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3).to_u32()
+                        std.text.push_scalar(mut out, cp)
+                        i += 4
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            },
+            _ => {
+                if esc < 128u8 {
+                    out.push_byte(esc)
+                } else {
+                    let start_esc = i - 1
+                    let d = std.text.decode_char(src, start_esc)
+                    let len = if d.len > 0 { d.len } else { 1 }
+                    out.push(src[start_esc..start_esc + len])
+                    i = start_esc + len
+                }
+            },
+        }
+    }
+    (out, ok)
+}
+
+priv fn expr_template_part(ctx: SsaLowerCtx, node: jam_ts.NodeId) -> (str, str, bool) {
+    let kind = jam_ts.node_kind(ctx.tree, node)
+    let raw_full = expr_node_raw(ctx, node)
+    let raw_inner = expr_normalize_template_raw(expr_strip_template_delims(raw_full, kind))
+    let (cooked, ok) = expr_unescape_js(raw_inner)
+    (raw_inner, cooked, ok)
+}
+
+priv fn expr_emit_regex_literal(mut ctx: SsaLowerCtx, node: jam_ts.NodeId) -> u64 {
+    let raw = expr_node_raw(ctx, node)
+    let last_slash: i64 = -1
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw.byte(i) == 47u8 {
+            last_slash = i.to_i64()
+            break
+        }
+    }
+    let pattern = if last_slash >= 1 {
+        raw[1..last_slash.to_u64()].clone()
+    } else {
+        raw.clone()
+    }
+    let flags = if last_slash >= 1 && last_slash.to_u64() + 1 < raw.len() {
+        raw[last_slash.to_u64() + 1..raw.len()].clone()
+    } else {
+        ""
+    }
+    let ctor = expr_load_global(mut ctx, "RegExp")
+    let pat_v = ssa_emit_str(mut ctx, pattern)
+    let flg_v = ssa_emit_str(mut ctx, flags)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .Construct { dst, ctor, args: [pat_v, flg_v], tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn expr_emit_bigint_literal(mut ctx: SsaLowerCtx, node: jam_ts.NodeId) -> u64 {
+    let raw = expr_strip_numeric_seps(expr_node_raw(ctx, node))
+    let digits = if !raw.is_empty() && raw.byte(raw.len() - 1) == 110u8 {
+        raw[0..raw.len() - 1].clone()
+    } else {
+        raw.clone()
+    }
+    let callee = expr_load_global(mut ctx, "BigInt")
+    let this_val = ssa_emit_undef(mut ctx)
+    let arg = ssa_emit_str(mut ctx, digits)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val, args: [arg], tv: ssa_dyn_tv() })
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Operator mapping
+// ---------------------------------------------------------------------------
+
+priv fn expr_map_binop(kind: jam_ts.Syntax) -> Option<SsaBinOp> {
+    match kind {
+        .PlusToken | .PlusEqualsToken => .Some(.Add),
+        .MinusToken | .MinusEqualsToken => .Some(.Sub),
+        .AsteriskToken | .AsteriskEqualsToken => .Some(.Mul),
+        .SlashToken | .SlashEqualsToken => .Some(.Div),
+        .PercentToken | .PercentEqualsToken => .Some(.Mod),
+        .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken => .Some(.Pow),
+        .AmpersandToken | .AmpersandEqualsToken => .Some(.BitAnd),
+        .BarToken | .BarEqualsToken => .Some(.BitOr),
+        .CaretToken | .CaretEqualsToken => .Some(.BitXor),
+        .LessThanLessThanToken | .LessThanLessThanEqualsToken => .Some(.Shl),
+        .GreaterThanGreaterThanToken | .GreaterThanGreaterThanEqualsToken => .Some(.Shr),
+        .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken => .Some(.UShr),
+        .LessThanToken => .Some(.Lt),
+        .LessThanEqualsToken => .Some(.Le),
+        .GreaterThanToken => .Some(.Gt),
+        .GreaterThanEqualsToken => .Some(.Ge),
+        .EqualsEqualsToken => .Some(.Eq),
+        .ExclamationEqualsToken => .Some(.Ne),
+        .EqualsEqualsEqualsToken => .Some(.StrictEq),
+        .ExclamationEqualsEqualsToken => .Some(.StrictNe),
+        .InKeyword => .Some(.In),
+        .InstanceOfKeyword => .Some(.InstanceOf),
+        _ => .None,
+    }
+}
+
+priv fn expr_is_assign_op(kind: jam_ts.Syntax) -> bool {
+    kind is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+        .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken |
+        .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+priv fn expr_is_logical_assign_op(kind: jam_ts.Syntax) -> bool {
+    kind is .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+// ---------------------------------------------------------------------------
+// Single-evaluation LValue target helper (for compound & logical assignment, ++/--)
+// ---------------------------------------------------------------------------
+
+priv enum ExprLValue {
+    Local { slot: u64 },
+    Prop { obj_slot: u64, name: str },
+    Elem { obj_slot: u64, key_slot: u64 },
+    Fallback { node: jam_ts.NodeId },
+}
+
+priv fn expr_eval_lvalue(mut ctx: SsaLowerCtx, target_node: jam_ts.NodeId, hooks: SsaExprHooks) -> ExprLValue {
+    let target = expr_unwrap_parens(ctx.tree, target_node)
+    let tk = jam_ts.node_kind(ctx.tree, target)
+    match tk {
+        .Identifier => {
+            let name = ssa_node_name(ctx, target)
+            let slot = expr_lookup_or_declare_global(mut ctx, name)
+            .Local { slot }
+        },
+        .PropertyAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, target)
+            if count >= 2 {
+                let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, 0), hooks)
+                let obj_slot = ssa_declare_tmp_local(mut ctx, "lv_obj")
+                ssa_emit_store_local(mut ctx, obj_slot, obj)
+                let prop = jam_ts.node_child(ctx.tree, target, count - 1)
+                .Prop { obj_slot, name: ssa_node_name(ctx, prop) }
+            } else {
+                .Fallback { node: target }
+            }
+        },
+        .ElementAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, target)
+            if count >= 2 {
+                let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, 0), hooks)
+                let obj_slot = ssa_declare_tmp_local(mut ctx, "lv_obj")
+                ssa_emit_store_local(mut ctx, obj_slot, obj)
+                let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, count - 1), hooks)
+                let key_slot = ssa_declare_tmp_local(mut ctx, "lv_key")
+                ssa_emit_store_local(mut ctx, key_slot, key)
+                .Elem { obj_slot, key_slot }
+            } else {
+                .Fallback { node: target }
+            }
+        },
+        _ => .Fallback { node: target },
+    }
+}
+
+priv fn expr_read_lvalue(mut ctx: SsaLowerCtx, lv: ExprLValue, hooks: SsaExprHooks) -> u64 {
+    match lv {
+        .Local { slot } => ssa_emit_load_local(mut ctx, slot),
+        .Prop { obj_slot, name } => {
+            let obj = ssa_emit_load_local(mut ctx, obj_slot)
+            expr_emit_prop_get(mut ctx, obj, name)
+        },
+        .Elem { obj_slot, key_slot } => {
+            let obj = ssa_emit_load_local(mut ctx, obj_slot)
+            let key = ssa_emit_load_local(mut ctx, key_slot)
+            expr_emit_elem_get(mut ctx, obj, key)
+        },
+        .Fallback { node } => ssa_lower_expr_with_hooks(mut ctx, node, hooks),
+    }
+}
+
+priv fn expr_write_lvalue(mut ctx: SsaLowerCtx, lv: ExprLValue, val: u64, hooks: SsaExprHooks) {
+    match lv {
+        .Local { slot } => ssa_emit_store_local(mut ctx, slot, val),
+        .Prop { obj_slot, name } => {
+            let obj = ssa_emit_load_local(mut ctx, obj_slot)
+            expr_emit_prop_set(mut ctx, obj, name, val)
+        },
+        .Elem { obj_slot, key_slot } => {
+            let obj = ssa_emit_load_local(mut ctx, obj_slot)
+            let key = ssa_emit_load_local(mut ctx, key_slot)
+            expr_emit_elem_set(mut ctx, obj, key, val)
+        },
+        .Fallback { node } => ssa_lower_assign_target(mut ctx, node, val, hooks),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Defaults & Destructuring (assignment targets and binding patterns)
+// ---------------------------------------------------------------------------
+
+priv fn expr_apply_default(mut ctx: SsaLowerCtx, val: u64, default_node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let slot = ssa_declare_tmp_local(mut ctx, "def")
+    ssa_emit_store_local(mut ctx, slot, val)
+    let is_undef = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .TypeGuard { dst: is_undef, src: val, kind: .IsUndefined })
+    let eval_bb = ssa_new_bb(mut ctx, "def.eval")
+    let end_bb = ssa_new_bb(mut ctx, "def.end")
+    ssa_term(mut ctx, .CondBr { cond: is_undef, then_bb: eval_bb, then_args: [], else_bb: end_bb, else_args: [] })
+    ssa_switch_bb(mut ctx, eval_bb)
+    let dv = ssa_lower_expr_with_hooks(mut ctx, default_node, hooks)
+    ssa_emit_store_local(mut ctx, slot, dv)
+    ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+    ssa_switch_bb(mut ctx, end_bb)
+    ssa_emit_load_local(mut ctx, slot)
+}
+
+priv fn expr_emit_object_rest(mut ctx: SsaLowerCtx, src_obj: u64, excluded_keys: Vec<u64>) -> u64 {
+    let rest = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewObject { dst: rest })
+    expr_emit_object_assign(mut ctx, rest, src_obj)
+    for k in excluded_keys {
+        let d = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .DeleteProp { dst: d, obj: rest, key: k })
+    }
+    rest
+}
+
+priv fn expr_emit_array_slice(mut ctx: SsaLowerCtx, arr: u64, start_idx: u64) -> u64 {
+    let idx_v = ssa_emit_i32(mut ctx, start_idx.to_i32())
+    expr_emit_method_call(mut ctx, arr, "slice", [idx_v])
+}
+
+priv fn expr_split_default_node(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> (jam_ts.NodeId, Option<jam_ts.NodeId>) {
+    if jam_ts.node_kind(tree, node) == .BinaryExpression && jam_ts.node_child_count(tree, node) >= 3 {
+        let op_node = jam_ts.node_child(tree, node, 1)
+        if jam_ts.node_kind(tree, op_node) == .EqualsToken {
+            return (jam_ts.node_child(tree, node, 0), .Some(jam_ts.node_child(tree, node, 2)))
+        }
+    }
+    (node, .None)
+}
+
+/// Lower any JS assignment target (identifier, member access, or nested
+/// array/object destructuring pattern with defaults and rest elements).
+pub fn ssa_lower_assign_target(mut ctx: SsaLowerCtx, lhs: jam_ts.NodeId, val: u64, hooks: SsaExprHooks) {
+    let target = expr_unwrap_parens(ctx.tree, lhs)
+    let lk = jam_ts.node_kind(ctx.tree, target)
+    match lk {
+        .Identifier => {
+            let name = ssa_node_name(ctx, target)
+            let slot = expr_lookup_or_declare_global(mut ctx, name)
+            ssa_emit_store_local(mut ctx, slot, val)
+        },
+        .PropertyAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, target)
+            if count >= 2 {
+                let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, 0), hooks)
+                let prop = jam_ts.node_child(ctx.tree, target, count - 1)
+                expr_emit_prop_set(mut ctx, obj, ssa_node_name(ctx, prop), val)
+            }
+        },
+        .ElementAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, target)
+            if count >= 2 {
+                let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, 0), hooks)
+                let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, count - 1), hooks)
+                expr_emit_elem_set(mut ctx, obj, key, val)
+            }
+        },
+        .ArrayLiteralExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, target)
+            let idx: u64 = 0
+            for i in 0..count {
+                let elem = jam_ts.node_child(ctx.tree, target, i)
+                let ek = jam_ts.node_kind(ctx.tree, elem)
+                if ek == .OmittedExpression {
+                    idx += 1
+                    continue
+                }
+                if ek == .SpreadElement && jam_ts.node_child_count(ctx.tree, elem) > 0 {
+                    let rest_v = expr_emit_array_slice(mut ctx, val, idx)
+                    ssa_lower_assign_target(mut ctx, jam_ts.node_child(ctx.tree, elem, 0), rest_v, hooks)
+                    idx += 1
+                    continue
+                }
+                let key_v = ssa_emit_i32(mut ctx, idx.to_i32())
+                let raw_elem_v = expr_emit_elem_get(mut ctx, val, key_v)
+                let (inner_target, def_opt) = expr_split_default_node(ctx.tree, elem)
+                let final_v = match def_opt {
+                    .Some(def_node) => expr_apply_default(mut ctx, raw_elem_v, def_node, hooks),
+                    .None => raw_elem_v,
+                }
+                ssa_lower_assign_target(mut ctx, inner_target, final_v, hooks)
+                idx += 1
+            }
+        },
+        .ObjectLiteralExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, target)
+            let excluded: Vec<u64> = []
+            for i in 0..count {
+                let member = jam_ts.node_child(ctx.tree, target, i)
+                let mk = jam_ts.node_kind(ctx.tree, member)
+                let mc = jam_ts.node_child_count(ctx.tree, member)
+                if mk == .ShorthandPropertyAssignment && mc >= 1 {
+                    let key_node = jam_ts.node_child(ctx.tree, member, 0)
+                    let key_name = ssa_node_name(ctx, key_node)
+                    let prop_v = expr_emit_prop_get(mut ctx, val, key_name)
+                    excluded.push(ssa_emit_str(mut ctx, key_name))
+                    let final_v = if mc >= 3 && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, member, 1)) == .EqualsToken {
+                        expr_apply_default(mut ctx, prop_v, jam_ts.node_child(ctx.tree, member, 2), hooks)
+                    } else {
+                        prop_v
+                    }
+                    ssa_lower_assign_target(mut ctx, key_node, final_v, hooks)
+                } else if mk == .PropertyAssignment && mc >= 2 {
+                    let key_node = jam_ts.node_child(ctx.tree, member, 0)
+                    let val_node = jam_ts.node_child(ctx.tree, member, mc - 1)
+                    let prop_v = if jam_ts.node_kind(ctx.tree, key_node) == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, key_node) > 0 {
+                        let kv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, key_node, 0), hooks)
+                        excluded.push(kv)
+                        expr_emit_elem_get(mut ctx, val, kv)
+                    } else {
+                        let key_name = ssa_strip_string_quotes(ssa_node_name(ctx, key_node))
+                        excluded.push(ssa_emit_str(mut ctx, key_name))
+                        expr_emit_prop_get(mut ctx, val, key_name)
+                    }
+                    let (inner_target, def_opt) = expr_split_default_node(ctx.tree, val_node)
+                    let final_v = match def_opt {
+                        .Some(def_node) => expr_apply_default(mut ctx, prop_v, def_node, hooks),
+                        .None => prop_v,
+                    }
+                    ssa_lower_assign_target(mut ctx, inner_target, final_v, hooks)
+                } else if mk == .SpreadAssignment && mc >= 1 {
+                    let rest_v = expr_emit_object_rest(mut ctx, val, excluded)
+                    ssa_lower_assign_target(mut ctx, jam_ts.node_child(ctx.tree, member, 0), rest_v, hooks)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Lower a JS/TS binding pattern (`Identifier`, `ArrayBindingPattern`,
+/// `ObjectBindingPattern`) with nested patterns, defaults, and rest elements.
+pub fn ssa_lower_binding_pattern(mut ctx: SsaLowerCtx, pat: jam_ts.NodeId, val: u64, hooks: SsaExprHooks) {
+    let pk = jam_ts.node_kind(ctx.tree, pat)
+    match pk {
+        .Identifier => {
+            let name = ssa_node_name(ctx, pat)
+            let slot = ssa_declare_dyn_local(mut ctx, name, false)
+            ssa_emit_store_local(mut ctx, slot, val)
+        },
+        .ArrayBindingPattern => {
+            let pcount = jam_ts.node_child_count(ctx.tree, pat)
+            let idx: u64 = 0
+            for ei in 0..pcount {
+                let elem = jam_ts.node_child(ctx.tree, pat, ei)
+                let ek = jam_ts.node_kind(ctx.tree, elem)
+                if ek == .OmittedExpression {
+                    idx += 1
+                    continue
+                }
+                if ek != .BindingElement {
+                    continue
+                }
+                let ecount = jam_ts.node_child_count(ctx.tree, elem)
+                if ecount == 0 {
+                    idx += 1
+                    continue
+                }
+                let pos: u64 = 0
+                let is_rest = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, elem, 0)) == .DotDotDotToken
+                if is_rest {
+                    pos = 1
+                }
+                if pos >= ecount {
+                    idx += 1
+                    continue
+                }
+                let target_pat = jam_ts.node_child(ctx.tree, elem, pos)
+                let elem_v = if is_rest {
+                    expr_emit_array_slice(mut ctx, val, idx)
+                } else {
+                    let key_v = ssa_emit_i32(mut ctx, idx.to_i32())
+                    expr_emit_elem_get(mut ctx, val, key_v)
+                }
+                let final_v = if pos + 1 < ecount {
+                    expr_apply_default(mut ctx, elem_v, jam_ts.node_child(ctx.tree, elem, pos + 1), hooks)
+                } else {
+                    elem_v
+                }
+                ssa_lower_binding_pattern(mut ctx, target_pat, final_v, hooks)
+                idx += 1
+            }
+        },
+        .ObjectBindingPattern => {
+            let pcount = jam_ts.node_child_count(ctx.tree, pat)
+            let excluded: Vec<u64> = []
+            for ei in 0..pcount {
+                let elem = jam_ts.node_child(ctx.tree, pat, ei)
+                if jam_ts.node_kind(ctx.tree, elem) != .BindingElement {
+                    continue
+                }
+                let ecount = jam_ts.node_child_count(ctx.tree, elem)
+                if ecount == 0 {
+                    continue
+                }
+                let pos: u64 = 0
+                let is_rest = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, elem, 0)) == .DotDotDotToken
+                if is_rest {
+                    pos = 1
+                    if pos < ecount {
+                        let rest_pat = jam_ts.node_child(ctx.tree, elem, pos)
+                        let rest_v = expr_emit_object_rest(mut ctx, val, excluded)
+                        ssa_lower_binding_pattern(mut ctx, rest_pat, rest_v, hooks)
+                    }
+                    continue
+                }
+                let has_colon = jam_ts.node_op(ctx.tree, elem) == .Colon
+                let prop_node = jam_ts.node_child(ctx.tree, elem, pos)
+                let target_pat = if has_colon && pos + 1 < ecount {
+                    pos += 1
+                    jam_ts.node_child(ctx.tree, elem, pos)
+                } else {
+                    prop_node
+                }
+                let prop_v = if jam_ts.node_kind(ctx.tree, prop_node) == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, prop_node) > 0 {
+                    let kv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, prop_node, 0), hooks)
+                    excluded.push(kv)
+                    expr_emit_elem_get(mut ctx, val, kv)
+                } else {
+                    let prop_name = ssa_strip_string_quotes(ssa_node_name(ctx, prop_node))
+                    excluded.push(ssa_emit_str(mut ctx, prop_name))
+                    expr_emit_prop_get(mut ctx, val, prop_name)
+                }
+                let final_v = if pos + 1 < ecount {
+                    expr_apply_default(mut ctx, prop_v, jam_ts.node_child(ctx.tree, elem, pos + 1), hooks)
+                } else {
+                    prop_v
+                }
+                ssa_lower_binding_pattern(mut ctx, target_pat, final_v, hooks)
+            }
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logical short-circuit & binary / assignment lowering
+// ---------------------------------------------------------------------------
+
+priv fn expr_lower_short_circuit(mut ctx: SsaLowerCtx, lhs_node: jam_ts.NodeId, rhs_node: jam_ts.NodeId, op_kind: jam_ts.Syntax, hooks: SsaExprHooks) -> u64 {
+    let lhs = ssa_lower_expr_with_hooks(mut ctx, lhs_node, hooks)
+    let res_slot = ssa_declare_tmp_local(mut ctx, "sc")
+    ssa_emit_store_local(mut ctx, res_slot, lhs)
+
+    let rhs_bb = ssa_new_bb(mut ctx, "sc.rhs")
+    let end_bb = ssa_new_bb(mut ctx, "sc.end")
+    if op_kind == .QuestionQuestionToken {
+        expr_emit_nullish_check(mut ctx, lhs, rhs_bb, end_bb)
+    } else {
+        let cond = ssa_emit_truthy(mut ctx, lhs)
+        if op_kind == .AmpersandAmpersandToken {
+            ssa_term(mut ctx, .CondBr { cond, then_bb: rhs_bb, then_args: [], else_bb: end_bb, else_args: [] })
+        } else {
+            ssa_term(mut ctx, .CondBr { cond, then_bb: end_bb, then_args: [], else_bb: rhs_bb, else_args: [] })
+        }
+    }
+    ssa_switch_bb(mut ctx, rhs_bb)
+    let rhs = ssa_lower_expr_with_hooks(mut ctx, rhs_node, hooks)
+    ssa_emit_store_local(mut ctx, res_slot, rhs)
+    ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+    ssa_switch_bb(mut ctx, end_bb)
+    ssa_emit_load_local(mut ctx, res_slot)
+}
+
+priv fn expr_lower_binary(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    if jam_ts.node_child_count(ctx.tree, node) < 3 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let lhs_node = jam_ts.node_child(ctx.tree, node, 0)
+    let op_node = jam_ts.node_child(ctx.tree, node, 1)
+    let rhs_node = jam_ts.node_child(ctx.tree, node, 2)
+    let op_kind = jam_ts.node_kind(ctx.tree, op_node)
+
+    if op_kind == .CommaToken {
+        let _ = ssa_lower_expr_with_hooks(mut ctx, lhs_node, hooks)
+        return ssa_lower_expr_with_hooks(mut ctx, rhs_node, hooks)
+    }
+    if op_kind is .AmpersandAmpersandToken | .BarBarToken | .QuestionQuestionToken {
+        return expr_lower_short_circuit(mut ctx, lhs_node, rhs_node, op_kind, hooks)
+    }
+    if expr_is_assign_op(op_kind) {
+        if op_kind == .EqualsToken {
+            let val = ssa_lower_expr_with_hooks(mut ctx, rhs_node, hooks)
+            ssa_lower_assign_target(mut ctx, lhs_node, val, hooks)
+            return val
+        }
+        let lv = expr_eval_lvalue(mut ctx, lhs_node, hooks)
+        let cur = expr_read_lvalue(mut ctx, lv, hooks)
+        if expr_is_logical_assign_op(op_kind) {
+            let res_slot = ssa_declare_tmp_local(mut ctx, "log_assign")
+            ssa_emit_store_local(mut ctx, res_slot, cur)
+            let set_bb = ssa_new_bb(mut ctx, "assign.rhs")
+            let end_bb = ssa_new_bb(mut ctx, "assign.end")
+            if op_kind == .QuestionQuestionEqualsToken {
+                expr_emit_nullish_check(mut ctx, cur, set_bb, end_bb)
+            } else {
+                let cond = ssa_emit_truthy(mut ctx, cur)
+                if op_kind == .BarBarEqualsToken {
+                    ssa_term(mut ctx, .CondBr { cond, then_bb: end_bb, then_args: [], else_bb: set_bb, else_args: [] })
+                } else {
+                    ssa_term(mut ctx, .CondBr { cond, then_bb: set_bb, then_args: [], else_bb: end_bb, else_args: [] })
+                }
+            }
+            ssa_switch_bb(mut ctx, set_bb)
+            let rhs = ssa_lower_expr_with_hooks(mut ctx, rhs_node, hooks)
+            ssa_emit_store_local(mut ctx, res_slot, rhs)
+            expr_write_lvalue(mut ctx, lv, rhs, hooks)
+            ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+            ssa_switch_bb(mut ctx, end_bb)
+            return ssa_emit_load_local(mut ctx, res_slot)
+        }
+        let rhs = ssa_lower_expr_with_hooks(mut ctx, rhs_node, hooks)
+        let bop = expr_map_binop(op_kind) ?? .Add
+        let dst = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .BinOp { dst, op: bop, lhs: cur, rhs, tv: ssa_dyn_tv() })
+        expr_write_lvalue(mut ctx, lv, dst, hooks)
+        return dst
+    }
+    let lhs = ssa_lower_expr_with_hooks(mut ctx, lhs_node, hooks)
+    let rhs = ssa_lower_expr_with_hooks(mut ctx, rhs_node, hooks)
+    let bop = expr_map_binop(op_kind) ?? .Add
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .BinOp { dst, op: bop, lhs, rhs, tv: ssa_dyn_tv() })
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Unary & delete lowering
+// ---------------------------------------------------------------------------
+
+priv fn expr_lower_unary(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, is_postfix: bool, hooks: SsaExprHooks) -> u64 {
+    let op = jam_ts.node_op(ctx.tree, node)
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let operand_node = jam_ts.node_child(ctx.tree, node, 0)
+    if op is .Increment | .Decrement {
+        let lv = expr_eval_lvalue(mut ctx, operand_node, hooks)
+        let old_v = expr_read_lvalue(mut ctx, lv, hooks)
+        let one = ssa_emit_i32(mut ctx, 1)
+        let bop: SsaBinOp = if op == .Increment { .Add } else { .Sub }
+        let new_v = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .BinOp { dst: new_v, op: bop, lhs: old_v, rhs: one, tv: ssa_dyn_tv() })
+        expr_write_lvalue(mut ctx, lv, new_v, hooks)
+        return if is_postfix { old_v } else { new_v }
+    }
+    let src = ssa_lower_expr_with_hooks(mut ctx, operand_node, hooks)
+    let uop: SsaUnaryOp = match op {
+        .Minus => .Neg,
+        .Plus => .Pos,
+        .Not => .Not,
+        .BitNot => .BitNot,
+        .TypeOf => .TypeOf,
+        .Void => .Void,
+        _ => .Void,
+    }
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .UnaryOp { dst, op: uop, src, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn expr_lower_delete(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_bool(mut ctx, true)
+    }
+    let target = expr_unwrap_parens(ctx.tree, jam_ts.node_child(ctx.tree, node, 0))
+    let tk = jam_ts.node_kind(ctx.tree, target)
+    let tc = jam_ts.node_child_count(ctx.tree, target)
+    if (tk == .PropertyAccessExpression || tk == .ElementAccessExpression) && tc >= 2 {
+        let is_opt = expr_has_question_dot(ctx.tree, target)
+        let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, 0), hooks)
+        if is_opt {
+            let res_slot = ssa_declare_tmp_local(mut ctx, "del")
+            let t_val = ssa_emit_bool(mut ctx, true)
+            ssa_emit_store_local(mut ctx, res_slot, t_val)
+            let do_bb = ssa_new_bb(mut ctx, "del.do")
+            let end_bb = ssa_new_bb(mut ctx, "del.end")
+            expr_emit_nullish_check(mut ctx, obj, end_bb, do_bb)
+            ssa_switch_bb(mut ctx, do_bb)
+            let key = if tk == .PropertyAccessExpression {
+                ssa_emit_str(mut ctx, ssa_node_name(ctx, jam_ts.node_child(ctx.tree, target, tc - 1)))
+            } else {
+                ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, tc - 1), hooks)
+            }
+            let d = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .DeleteProp { dst: d, obj, key })
+            ssa_emit_store_local(mut ctx, res_slot, d)
+            ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+            ssa_switch_bb(mut ctx, end_bb)
+            return ssa_emit_load_local(mut ctx, res_slot)
+        }
+        let key = if tk == .PropertyAccessExpression {
+            ssa_emit_str(mut ctx, ssa_node_name(ctx, jam_ts.node_child(ctx.tree, target, tc - 1)))
+        } else {
+            ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, target, tc - 1), hooks)
+        }
+        let dst = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .DeleteProp { dst, obj, key })
+        return dst
+    }
+    if tk != .Identifier {
+        let _ = ssa_lower_expr_with_hooks(mut ctx, target, hooks)
+    }
+    ssa_emit_bool(mut ctx, true)
+}
+
+// ---------------------------------------------------------------------------
+// Calls, spread args, new, and optional chaining
+// ---------------------------------------------------------------------------
+
+priv fn expr_collect_call_args(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, start_idx: u64, hooks: SsaExprHooks) -> (Vec<u64>, bool) {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    let has_spread = for i in start_idx..count {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        if jam_ts.node_kind(ctx.tree, ch) == .SpreadElement {
+            break true
+        }
+    } else { false }
+    if !has_spread {
+        let args: Vec<u64> = []
+        for i in start_idx..count {
+            let ch = jam_ts.node_child(ctx.tree, node, i)
+            let ck = jam_ts.node_kind(ctx.tree, ch)
+            if ck == .QuestionDotToken || jam_ts.annotation_node(ck) {
+                continue
+            }
+            args.push(ssa_lower_expr_with_hooks(mut ctx, ch, hooks))
+        }
+        return (move args, false)
+    }
+    let arr = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .ArrayNew { dst: arr, elem: .Dynamic, init_cap: count, tier: .QuickJsHeap })
+    for i in start_idx..count {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .QuestionDotToken || jam_ts.annotation_node(ck) {
+            continue
+        }
+        if ck == .SpreadElement && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+            let iter = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, ch, 0), hooks)
+            let s = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArraySpread { dst: s, dst_arr: arr, src_iter: iter })
+        } else {
+            let v = ssa_lower_expr_with_hooks(mut ctx, ch, hooks)
+            let p = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayPush { dst: p, arr, val: v })
+        }
+    }
+    ([arr], true)
+}
+
+priv fn expr_has_optional_chain(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    let cur = node
+    loop {
+        let k = jam_ts.node_kind(tree, cur)
+        if !(k is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression) {
+            return false
+        }
+        if expr_has_question_dot(tree, cur) {
+            return true
+        }
+        if jam_ts.node_child_count(tree, cur) == 0 {
+            return false
+        }
+        cur = jam_ts.node_child(tree, cur, 0)
+    }
+}
+
+priv fn expr_emit_invoke_with_args(
+    mut ctx: SsaLowerCtx,
+    callee: u64,
+    this_val: u64,
+    move args: Vec<u64>,
+    has_spread: bool,
+) -> u64 {
+    if has_spread {
+        return expr_emit_method_call(mut ctx, callee, "apply", [this_val, args[0]])
+    }
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val, args: move args, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn expr_lower_optional_chain(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    // Collect chain steps bottom-up, then reverse so index 0 is innermost.
+    let rev_steps: Vec<jam_ts.NodeId> = []
+    let base = node
+    loop {
+        let k = jam_ts.node_kind(ctx.tree, base)
+        if !(k is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression) {
+            break
+        }
+        if jam_ts.node_child_count(ctx.tree, base) == 0 {
+            break
+        }
+        rev_steps.push(base)
+        base = jam_ts.node_child(ctx.tree, base, 0)
+    }
+    let steps: Vec<jam_ts.NodeId> = []
+    let ri = rev_steps.len()
+    while ri > 0 {
+        ri -= 1
+        steps.push(rev_steps[ri])
+    }
+
+    let res_slot = ssa_declare_tmp_local(mut ctx, "opt")
+    let undef_v = ssa_emit_undef(mut ctx)
+    ssa_emit_store_local(mut ctx, res_slot, undef_v)
+    let short_bb = ssa_new_bb(mut ctx, "opt.end")
+
+    let cur = ssa_lower_expr_with_hooks(mut ctx, base, hooks)
+    let prev_recv: Option<u64> = .None
+    let prev_prop_name: Option<str> = .None
+
+    for si in 0..steps.len() {
+        let step = steps[si]
+        let sk = jam_ts.node_kind(ctx.tree, step)
+        let sc = jam_ts.node_child_count(ctx.tree, step)
+        let is_opt = expr_has_question_dot(ctx.tree, step)
+
+        if is_opt {
+            let cont_bb = ssa_new_bb(mut ctx, "opt.cont")
+            expr_emit_nullish_check(mut ctx, cur, short_bb, cont_bb)
+            ssa_switch_bb(mut ctx, cont_bb)
+        }
+
+        if sk == .PropertyAccessExpression && sc >= 2 {
+            let prop_name = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, step, sc - 1))
+            let next_is_direct_call = si + 1 < steps.len() &&
+                jam_ts.node_kind(ctx.tree, steps[si + 1]) == .CallExpression &&
+                !expr_has_question_dot(ctx.tree, steps[si + 1])
+            prev_recv = .Some(cur)
+            prev_prop_name = .Some(prop_name.clone())
+            if !next_is_direct_call {
+                cur = expr_emit_prop_get(mut ctx, cur, prop_name)
+            } else {
+                // Defer property lookup until the call step so IcCallMethod can fire.
+                cur = cur
+            }
+        } else if sk == .ElementAccessExpression && sc >= 2 {
+            let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, step, sc - 1), hooks)
+            prev_recv = .Some(cur)
+            prev_prop_name = .None
+            cur = expr_emit_elem_get(mut ctx, cur, key)
+        } else if sk == .CallExpression {
+            let (args, has_spread) = expr_collect_call_args(mut ctx, step, 1, hooks)
+            if prev_prop_name is .Some(mname) && prev_recv is .Some(recv) {
+                if !is_opt && !has_spread {
+                    cur = expr_emit_method_call(mut ctx, recv, mname, move args)
+                } else {
+                    let callee = if is_opt { cur } else { expr_emit_prop_get(mut ctx, recv, mname) }
+                    cur = expr_emit_invoke_with_args(mut ctx, callee, recv, move args, has_spread)
+                }
+            } else if prev_recv is .Some(recv) {
+                cur = expr_emit_invoke_with_args(mut ctx, cur, recv, move args, has_spread)
+            } else {
+                let tv = ssa_emit_undef(mut ctx)
+                cur = expr_emit_invoke_with_args(mut ctx, cur, tv, move args, has_spread)
+            }
+            prev_recv = .None
+            prev_prop_name = .None
+        }
+    }
+
+    ssa_emit_store_local(mut ctx, res_slot, cur)
+    ssa_term(mut ctx, .Br { target: short_bb, args: [] })
+    ssa_switch_bb(mut ctx, short_bb)
+    ssa_emit_load_local(mut ctx, res_slot)
+}
+
+priv fn expr_lower_call(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    if expr_has_optional_chain(ctx.tree, node) {
+        return expr_lower_optional_chain(mut ctx, node, hooks)
+    }
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let callee_node = jam_ts.node_child(ctx.tree, node, 0)
+    let ck = jam_ts.node_kind(ctx.tree, callee_node)
+    let (args, has_spread) = expr_collect_call_args(mut ctx, node, 1, hooks)
+
+    if ck == .SuperKeyword {
+        let super_ctor = expr_load_global(mut ctx, "super")
+        if has_spread {
+            let reflect_v = expr_load_global(mut ctx, "Reflect")
+            return expr_emit_method_call(mut ctx, reflect_v, "construct", [super_ctor, args[0]])
+        }
+        let dst = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .SuperCall { dst, super_ctor, args: move args, tv: ssa_dyn_tv() })
+        return dst
+    }
+    if ck == .ImportKeyword {
+        let imp = expr_load_global(mut ctx, "__import__")
+        let tv = ssa_emit_undef(mut ctx)
+        return expr_emit_invoke_with_args(mut ctx, imp, tv, move args, has_spread)
+    }
+    if ck == .Identifier && !has_spread && args.len() >= 1 && ssa_node_name(ctx, callee_node) == "eval" {
+        let dst = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .EvalDynamic { dst, code: args[0] })
+        return dst
+    }
+    if ck == .PropertyAccessExpression {
+        let pc = jam_ts.node_child_count(ctx.tree, callee_node)
+        if pc >= 2 {
+            let recv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, callee_node, 0), hooks)
+            let prop_name = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, callee_node, pc - 1))
+            if has_spread {
+                let fn_v = expr_emit_prop_get(mut ctx, recv, prop_name)
+                return expr_emit_method_call(mut ctx, fn_v, "apply", [recv, args[0]])
+            }
+            return expr_emit_method_call(mut ctx, recv, prop_name, move args)
+        }
+    }
+    if ck == .ElementAccessExpression {
+        let pc = jam_ts.node_child_count(ctx.tree, callee_node)
+        if pc >= 2 {
+            let recv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, callee_node, 0), hooks)
+            let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, callee_node, pc - 1), hooks)
+            let fn_v = expr_emit_elem_get(mut ctx, recv, key)
+            return expr_emit_invoke_with_args(mut ctx, fn_v, recv, move args, has_spread)
+        }
+    }
+    let callee = ssa_lower_expr_with_hooks(mut ctx, callee_node, hooks)
+    let this_val = ssa_emit_undef(mut ctx)
+    expr_emit_invoke_with_args(mut ctx, callee, this_val, move args, has_spread)
+}
+
+priv fn expr_lower_new(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let ctor = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+    let (args, has_spread) = expr_collect_call_args(mut ctx, node, 1, hooks)
+    if has_spread {
+        let reflect_v = expr_load_global(mut ctx, "Reflect")
+        return expr_emit_method_call(mut ctx, reflect_v, "construct", [ctor, args[0]])
+    }
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .Construct { dst, ctor, args: move args, tv: ssa_dyn_tv() })
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Template literals & tagged template literals
+// ---------------------------------------------------------------------------
+
+priv fn expr_lower_template_expr(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_str(mut ctx, "")
+    }
+    let head = jam_ts.node_child(ctx.tree, node, 0)
+    let (_, head_cooked, _) = expr_template_part(ctx, head)
+    let acc = ssa_emit_str(mut ctx, head_cooked)
+    for i in 1..count {
+        let span = jam_ts.node_child(ctx.tree, node, i)
+        if jam_ts.node_kind(ctx.tree, span) != .TemplateSpan {
+            continue
+        }
+        let sc = jam_ts.node_child_count(ctx.tree, span)
+        if sc >= 1 {
+            let expr_v = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, span, 0), hooks)
+            let sum = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .BinOp { dst: sum, op: .Add, lhs: acc, rhs: expr_v, tv: ssa_dyn_tv() })
+            acc = sum
+        }
+        if sc >= 2 {
+            let lit_node = jam_ts.node_child(ctx.tree, span, sc - 1)
+            let (_, cooked, _) = expr_template_part(ctx, lit_node)
+            if !cooked.is_empty() {
+                let s_v = ssa_emit_str(mut ctx, cooked)
+                let sum = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .BinOp { dst: sum, op: .Add, lhs: acc, rhs: s_v, tv: ssa_dyn_tv() })
+                acc = sum
+            }
+        }
+    }
+    acc
+}
+
+priv fn expr_lower_tagged_template(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count < 2 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let tag_node = jam_ts.node_child(ctx.tree, node, 0)
+    let tmpl_node = jam_ts.node_child(ctx.tree, node, count - 1)
+    let tmpl_kind = jam_ts.node_kind(ctx.tree, tmpl_node)
+
+    let cooked_arr = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .ArrayNew { dst: cooked_arr, elem: .Dynamic, init_cap: 4, tier: .QuickJsHeap })
+    let raw_arr = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .ArrayNew { dst: raw_arr, elem: .Str, init_cap: 4, tier: .QuickJsHeap })
+    let call_args: Vec<u64> = [cooked_arr]
+
+    if tmpl_kind == .NoSubstitutionTemplateLiteral {
+        let (raw_s, cooked_s, ok) = expr_template_part(ctx, tmpl_node)
+        let cv = if ok { ssa_emit_str(mut ctx, cooked_s) } else { ssa_emit_undef(mut ctx) }
+        let rv = ssa_emit_str(mut ctx, raw_s)
+        let p0 = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .ArrayPush { dst: p0, arr: cooked_arr, val: cv })
+        let p1 = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .ArrayPush { dst: p1, arr: raw_arr, val: rv })
+    } else if tmpl_kind == .TemplateExpression {
+        let tc = jam_ts.node_child_count(ctx.tree, tmpl_node)
+        if tc >= 1 {
+            let (raw_h, cooked_h, ok_h) = expr_template_part(ctx, jam_ts.node_child(ctx.tree, tmpl_node, 0))
+            let cv = if ok_h { ssa_emit_str(mut ctx, cooked_h) } else { ssa_emit_undef(mut ctx) }
+            let rv = ssa_emit_str(mut ctx, raw_h)
+            let p0 = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayPush { dst: p0, arr: cooked_arr, val: cv })
+            let p1 = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayPush { dst: p1, arr: raw_arr, val: rv })
+        }
+        for i in 1..tc {
+            let span = jam_ts.node_child(ctx.tree, tmpl_node, i)
+            if jam_ts.node_kind(ctx.tree, span) != .TemplateSpan {
+                continue
+            }
+            let sc = jam_ts.node_child_count(ctx.tree, span)
+            if sc >= 1 {
+                call_args.push(ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, span, 0), hooks))
+            }
+            if sc >= 2 {
+                let (raw_p, cooked_p, ok_p) = expr_template_part(ctx, jam_ts.node_child(ctx.tree, span, sc - 1))
+                let cv = if ok_p { ssa_emit_str(mut ctx, cooked_p) } else { ssa_emit_undef(mut ctx) }
+                let rv = ssa_emit_str(mut ctx, raw_p)
+                let p0 = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .ArrayPush { dst: p0, arr: cooked_arr, val: cv })
+                let p1 = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .ArrayPush { dst: p1, arr: raw_arr, val: rv })
+            }
+        }
+    }
+
+    expr_emit_prop_set(mut ctx, cooked_arr, "raw", raw_arr)
+
+    let tk = jam_ts.node_kind(ctx.tree, tag_node)
+    if tk == .PropertyAccessExpression {
+        let pc = jam_ts.node_child_count(ctx.tree, tag_node)
+        if pc >= 2 {
+            let recv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, tag_node, 0), hooks)
+            let name = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, tag_node, pc - 1))
+            return expr_emit_method_call(mut ctx, recv, name, move call_args)
+        }
+    }
+    if tk == .ElementAccessExpression {
+        let pc = jam_ts.node_child_count(ctx.tree, tag_node)
+        if pc >= 2 {
+            let recv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, tag_node, 0), hooks)
+            let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, tag_node, pc - 1), hooks)
+            let callee = expr_emit_elem_get(mut ctx, recv, key)
+            let dst = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val: recv, args: move call_args, tv: ssa_dyn_tv() })
+            return dst
+        }
+    }
+    let callee = ssa_lower_expr_with_hooks(mut ctx, tag_node, hooks)
+    let this_val = ssa_emit_undef(mut ctx)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val, args: move call_args, tv: ssa_dyn_tv() })
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Function / arrow / class delegation (clean fallback stubs when hooks are None)
+// ---------------------------------------------------------------------------
+
+priv fn expr_has_child_kind(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId, target: jam_ts.Syntax) -> bool {
+    let count = jam_ts.node_child_count(tree, node)
+    for i in 0..count {
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, node, i)) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expr_alloc_stub_fn(mut ctx: SsaLowerCtx, name: str, is_async: bool, is_gen: bool) -> u64 {
+    let fn_id = ctx.mod_out.functions.len()
+    let f = SsaFunc {
+        id: fn_id,
+        name: name.clone(),
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+        is_async,
+        is_generator: is_gen,
+    }
+    let bb = ssa_add_block(mut f, "entry")
+    let u = ssa_alloc_val(mut f)
+    f.blocks[bb].insts.push(.ConstUndef { dst: u })
+    f.blocks[bb].term = .Ret { val: .Some(u) }
+    ctx.mod_out.functions.push(move f)
+    fn_id
+}
+
+priv fn expr_lower_fn_or_arrow_delegated(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, is_arrow: bool, hooks: SsaExprHooks) -> u64 {
+    if is_arrow {
+        if hooks.on_arrow_fn is .Some(cb) {
+            return cb(mut ctx, node)
+        }
+    } else {
+        if hooks.on_fn_expr is .Some(cb) {
+            return cb(mut ctx, node)
+        }
+    }
+    let is_async = expr_has_child_kind(ctx.tree, node, .AsyncKeyword)
+    let is_gen = !is_arrow && expr_has_child_kind(ctx.tree, node, .AsteriskToken)
+    let fn_id = expr_alloc_stub_fn(mut ctx, if is_arrow { "arrow" } else { "fn_expr" }, is_async, is_gen)
+    let dst = ssa_val(mut ctx)
+    if is_async || is_gen {
+        ssa_emit(mut ctx, .MakeAsyncFrame { dst, fn_id, captures: [], tier: .QuickJsHeap })
+    } else {
+        ssa_emit(mut ctx, .MakeClosure { dst, fn_id, captures: [], lambda_set_id: fn_id, tier: .QuickJsHeap })
+    }
+    dst
+}
+
+priv fn expr_lower_class_delegated(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    if hooks.on_class_expr is .Some(cb) {
+        return cb(mut ctx, node)
+    }
+    let class_name = "anon_class"
+    let super_ctor: Option<u64> = .None
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    for i in 0..count {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .Identifier && class_name == "anon_class" {
+            class_name = ssa_node_name(ctx, ch)
+        } else if ck == .HeritageClause && jam_ts.node_op(ctx.tree, ch) == .Extends && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+            let ewta = jam_ts.node_child(ctx.tree, ch, 0)
+            let super_node = if jam_ts.node_kind(ctx.tree, ewta) == .ExpressionWithTypeArguments && jam_ts.node_child_count(ctx.tree, ewta) > 0 {
+                jam_ts.node_child(ctx.tree, ewta, 0)
+            } else {
+                ewta
+            }
+            super_ctor = .Some(ssa_lower_expr_with_hooks(mut ctx, super_node, hooks))
+        }
+    }
+    let ctor_fn_id = expr_alloc_stub_fn(mut ctx, class_name, false, false)
+    let name_id = ssa_intern_str(mut ctx, class_name)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewClass { dst, ctor_fn_id, super_ctor, name_id })
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Object & array literals
+// ---------------------------------------------------------------------------
+
+priv fn expr_find_object_member_key(tree: jam_ts.SyntaxTree, member: jam_ts.NodeId) -> Option<jam_ts.NodeId> {
+    let count = jam_ts.node_child_count(tree, member)
+    for i in 0..count {
+        let ch = jam_ts.node_child(tree, member, i)
+        let ck = jam_ts.node_kind(tree, ch)
+        if ck is .AsyncKeyword | .AsteriskToken | .StaticKeyword | .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword | .Decorator {
+            continue
+        }
+        return .Some(ch)
+    }
+    .None
+}
+
+priv fn expr_emit_define_accessor(
+    mut ctx: SsaLowerCtx,
+    obj: u64,
+    key_node: jam_ts.NodeId,
+    is_getter: bool,
+    fn_val: u64,
+    hooks: SsaExprHooks,
+) {
+    let key_v = if jam_ts.node_kind(ctx.tree, key_node) == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, key_node) > 0 {
+        ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, key_node, 0), hooks)
+    } else {
+        ssa_emit_str(mut ctx, ssa_strip_string_quotes(ssa_node_name(ctx, key_node)))
+    }
+    let desc = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewObject { dst: desc })
+    expr_emit_prop_set(mut ctx, desc, if is_getter { "get" } else { "set" }, fn_val)
+    let conf = ssa_emit_bool(mut ctx, true)
+    expr_emit_prop_set(mut ctx, desc, "configurable", conf)
+    let enm = ssa_emit_bool(mut ctx, true)
+    expr_emit_prop_set(mut ctx, desc, "enumerable", enm)
+    let obj_ctor = expr_load_global(mut ctx, "Object")
+    let _ = expr_emit_method_call(mut ctx, obj_ctor, "defineProperty", [obj, key_v, desc])
+}
+
+priv fn expr_lower_object_literal(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let obj = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewObject { dst: obj })
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    for i in 0..count {
+        let member = jam_ts.node_child(ctx.tree, node, i)
+        let mk = jam_ts.node_kind(ctx.tree, member)
+        let mc = jam_ts.node_child_count(ctx.tree, member)
+        match mk {
+            .PropertyAssignment => {
+                if mc >= 2 {
+                    let key_node = jam_ts.node_child(ctx.tree, member, 0)
+                    let val_node = jam_ts.node_child(ctx.tree, member, mc - 1)
+                    if jam_ts.node_kind(ctx.tree, key_node) == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, key_node) > 0 {
+                        let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, key_node, 0), hooks)
+                        let val = ssa_lower_expr_with_hooks(mut ctx, val_node, hooks)
+                        expr_emit_elem_set(mut ctx, obj, key, val)
+                    } else {
+                        let val = ssa_lower_expr_with_hooks(mut ctx, val_node, hooks)
+                        let key_name = ssa_strip_string_quotes(ssa_node_name(ctx, key_node))
+                        expr_emit_prop_set(mut ctx, obj, key_name, val)
+                    }
+                }
+            },
+            .ShorthandPropertyAssignment => {
+                if mc >= 1 {
+                    let key_node = jam_ts.node_child(ctx.tree, member, 0)
+                    let val = ssa_lower_expr_with_hooks(mut ctx, key_node, hooks)
+                    expr_emit_prop_set(mut ctx, obj, ssa_node_name(ctx, key_node), val)
+                }
+            },
+            .SpreadAssignment => {
+                if mc >= 1 {
+                    let src = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, member, 0), hooks)
+                    expr_emit_object_assign(mut ctx, obj, src)
+                }
+            },
+            .MethodDeclaration => {
+                if expr_find_object_member_key(ctx.tree, member) is .Some(key_node) {
+                    let fn_v = expr_lower_fn_or_arrow_delegated(mut ctx, member, false, hooks)
+                    if jam_ts.node_kind(ctx.tree, key_node) == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, key_node) > 0 {
+                        let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, key_node, 0), hooks)
+                        expr_emit_elem_set(mut ctx, obj, key, fn_v)
+                    } else {
+                        let key_name = ssa_strip_string_quotes(ssa_node_name(ctx, key_node))
+                        expr_emit_prop_set(mut ctx, obj, key_name, fn_v)
+                    }
+                }
+            },
+            .GetAccessor => {
+                if expr_find_object_member_key(ctx.tree, member) is .Some(key_node) {
+                    let fn_v = expr_lower_fn_or_arrow_delegated(mut ctx, member, false, hooks)
+                    expr_emit_define_accessor(mut ctx, obj, key_node, true, fn_v, hooks)
+                }
+            },
+            .SetAccessor => {
+                if expr_find_object_member_key(ctx.tree, member) is .Some(key_node) {
+                    let fn_v = expr_lower_fn_or_arrow_delegated(mut ctx, member, false, hooks)
+                    expr_emit_define_accessor(mut ctx, obj, key_node, false, fn_v, hooks)
+                }
+            },
+            _ => {},
+        }
+    }
+    obj
+}
+
+priv fn expr_lower_array_literal(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    let arr = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .ArrayNew { dst: arr, elem: .Dynamic, init_cap: count, tier: .QuickJsHeap })
+    for i in 0..count {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .OmittedExpression {
+            let u = ssa_emit_undef(mut ctx)
+            let p = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayPush { dst: p, arr, val: u })
+        } else if ck == .SpreadElement && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+            let iter = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, ch, 0), hooks)
+            let s = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArraySpread { dst: s, dst_arr: arr, src_iter: iter })
+        } else {
+            let v = ssa_lower_expr_with_hooks(mut ctx, ch, hooks)
+            let p = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayPush { dst: p, arr, val: v })
+        }
+    }
+    arr
+}
+
+// ---------------------------------------------------------------------------
+// Public expression lowering entrypoints
+// ---------------------------------------------------------------------------
+
+/// Lower any ES/TS/JSX expression using the default hooks and automatic JSX config.
+pub fn ssa_lower_expr(mut ctx: SsaLowerCtx, node: jam_ts.NodeId) -> u64 {
+    ssa_lower_expr_with_hooks(mut ctx, node, ssa_expr_default_hooks())
+}
+
+/// Lower any ES/TS/JSX expression with explicit delegation hooks and JSX config.
+pub fn ssa_lower_expr_with_hooks(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    if ctx.cur_terminated {
+        return ssa_emit_undef(mut ctx)
+    }
+    let kind = jam_ts.node_kind(ctx.tree, node)
+    match kind {
+        .UndefinedKeyword => ssa_emit_undef(mut ctx),
+        .NullKeyword => ssa_emit_null(mut ctx),
+        .TrueKeyword => ssa_emit_bool(mut ctx, true),
+        .FalseKeyword => ssa_emit_bool(mut ctx, false),
+        .NumericLiteral => expr_emit_number_literal(mut ctx, expr_node_raw(ctx, node)),
+        .BigIntLiteral => expr_emit_bigint_literal(mut ctx, node),
+        .RegularExpressionLiteral => expr_emit_regex_literal(mut ctx, node),
+        .StringLiteral => ssa_emit_str(mut ctx, ssa_strip_string_quotes(ssa_node_name(ctx, node))),
+        .NoSubstitutionTemplateLiteral => {
+            let (_, cooked, _) = expr_template_part(ctx, node)
+            ssa_emit_str(mut ctx, cooked)
+        },
+        .TemplateExpression => expr_lower_template_expr(mut ctx, node, hooks),
+        .TaggedTemplateExpression => expr_lower_tagged_template(mut ctx, node, hooks),
+        .ThisKeyword => expr_load_ident(mut ctx, "this"),
+        .SuperKeyword => expr_load_ident(mut ctx, "super"),
+        .Identifier | .PrivateIdentifier => expr_load_ident(mut ctx, ssa_node_name(ctx, node)),
+        .MetaProperty => {
+            let raw = expr_node_raw(ctx, node)
+            if raw.starts_with("import") {
+                expr_load_global(mut ctx, "import.meta")
+            } else {
+                expr_load_global(mut ctx, "new.target")
+            }
+        },
+        .ParenthesizedExpression
+        | .AsExpression
+        | .SatisfiesExpression
+        | .NonNullExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .TypeAssertionExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count > 0 {
+                ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, count - 1), hooks)
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .BinaryExpression => expr_lower_binary(mut ctx, node, hooks),
+        .PrefixUnaryExpression => expr_lower_unary(mut ctx, node, false, hooks),
+        .PostfixUnaryExpression => expr_lower_unary(mut ctx, node, true, hooks),
+        .TypeOfExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let src = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .UnaryOp { dst, op: .TypeOf, src, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                ssa_emit_str(mut ctx, "undefined")
+            }
+        },
+        .VoidExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let _ = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+            }
+            ssa_emit_undef(mut ctx)
+        },
+        .DeleteExpression => expr_lower_delete(mut ctx, node, hooks),
+        .AwaitExpression => {
+            let src = if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+            let dst = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .Await { dst, src, tv: ssa_dyn_tv() })
+            dst
+        },
+        .YieldExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count == 0 {
+                let u = ssa_emit_undef(mut ctx)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Yield { dst, val: u, tv: ssa_dyn_tv() })
+                dst
+            } else if jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 0)) == .AsteriskToken {
+                let iter = if count >= 2 {
+                    ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 1), hooks)
+                } else {
+                    ssa_emit_undef(mut ctx)
+                }
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .YieldStar { dst, iter, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                let val = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Yield { dst, val, tv: ssa_dyn_tv() })
+                dst
+            }
+        },
+        .ConditionalExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count >= 5 {
+                let cond_v = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+                let cond = ssa_emit_truthy(mut ctx, cond_v)
+                let res_slot = ssa_declare_tmp_local(mut ctx, "cond")
+                let then_bb = ssa_new_bb(mut ctx, "cond.then")
+                let else_bb = ssa_new_bb(mut ctx, "cond.else")
+                let end_bb = ssa_new_bb(mut ctx, "cond.end")
+                ssa_term(mut ctx, .CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] })
+                ssa_switch_bb(mut ctx, then_bb)
+                let tv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 2), hooks)
+                ssa_emit_store_local(mut ctx, res_slot, tv)
+                ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+                ssa_switch_bb(mut ctx, else_bb)
+                let ev = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 4), hooks)
+                ssa_emit_store_local(mut ctx, res_slot, ev)
+                ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+                ssa_switch_bb(mut ctx, end_bb)
+                ssa_emit_load_local(mut ctx, res_slot)
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .PropertyAccessExpression => {
+            if expr_has_optional_chain(ctx.tree, node) {
+                return expr_lower_optional_chain(mut ctx, node, hooks)
+            }
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count >= 2 {
+                let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+                let prop = jam_ts.node_child(ctx.tree, node, count - 1)
+                expr_emit_prop_get(mut ctx, obj, ssa_node_name(ctx, prop))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .ElementAccessExpression => {
+            if expr_has_optional_chain(ctx.tree, node) {
+                return expr_lower_optional_chain(mut ctx, node, hooks)
+            }
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count >= 2 {
+                let obj = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+                let key = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, count - 1), hooks)
+                expr_emit_elem_get(mut ctx, obj, key)
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .CallExpression => expr_lower_call(mut ctx, node, hooks),
+        .NewExpression => expr_lower_new(mut ctx, node, hooks),
+        .ArrayLiteralExpression => expr_lower_array_literal(mut ctx, node, hooks),
+        .ObjectLiteralExpression => expr_lower_object_literal(mut ctx, node, hooks),
+        .FunctionExpression => expr_lower_fn_or_arrow_delegated(mut ctx, node, false, hooks),
+        .ArrowFunction => expr_lower_fn_or_arrow_delegated(mut ctx, node, true, hooks),
+        .ClassExpression => expr_lower_class_delegated(mut ctx, node, hooks),
+        .JsxElement => ssa_lower_jsx_element(mut ctx, node, hooks),
+        .JsxSelfClosingElement => ssa_lower_jsx_self_closing(mut ctx, node, hooks),
+        .JsxFragment => ssa_lower_jsx_fragment(mut ctx, node, hooks),
+        .JsxExpression => ssa_lower_jsx_expr(mut ctx, node, hooks),
+        _ => ssa_emit_undef(mut ctx),
+    }
+}
+
+/// Parse a TS/JS/TSX/JSX source snippet and lower its top-level statements
+/// (variable declarations, expression statements, return statements) through
+/// `ssa_lower_expr_with_hooks` into a complete `SsaModule`.
+pub fn ssa_lower_expr_to_module(
+    path: str,
+    source: str,
+    sema: SemaDb,
+    hooks: SsaExprHooks = ssa_expr_default_hooks(),
+) -> SsaModule fails { jam_ts.Unsupported } {
+    let parsed = jam_ts.parse(
+        source,
+        jam_ts.ParseOptions {
+            javascript: jam_ts.javascript_source(path),
+            jsx: jam_ts.is_jsx_path(path),
+        },
+    )?
+    let mod_out = SsaModule {
+        file_name: path.clone(),
+        entry_fn_id: .Some(0),
+    }
+    let main_fn = SsaFunc {
+        id: 0,
+        name: "main",
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    }
+    let _ = ssa_add_block(mut main_fn, "entry")
+    mod_out.functions.push(SsaFunc {
+        id: 0,
+        name: "main",
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    })
+
+    let ctx = ssa_new_lower_ctx(source.clone(), move parsed.tree, sema.clone(), 0u32, move mod_out, move main_fn)
+    let rcount = jam_ts.node_child_count(ctx.tree, parsed.root)
+    for ri in 0..rcount {
+        if ctx.cur_terminated {
+            break
+        }
+        let ch = jam_ts.node_child(ctx.tree, parsed.root, ri)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        match ck {
+            .ExpressionStatement => {
+                if jam_ts.node_child_count(ctx.tree, ch) > 0 {
+                    let _ = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, ch, 0), hooks)
+                }
+            },
+            .ReturnStatement => {
+                let rv = if jam_ts.node_child_count(ctx.tree, ch) > 0 {
+                    ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, ch, 0), hooks)
+                } else {
+                    ssa_emit_undef(mut ctx)
+                }
+                ssa_term(mut ctx, .Ret { val: .Some(rv) })
+            },
+            .VariableStatement => {
+                let vc = jam_ts.node_child_count(ctx.tree, ch)
+                for vi in 0..vc {
+                    let list_node = jam_ts.node_child(ctx.tree, ch, vi)
+                    if jam_ts.node_kind(ctx.tree, list_node) != .VariableDeclarationList {
+                        continue
+                    }
+                    let lc = jam_ts.node_child_count(ctx.tree, list_node)
+                    for di in 0..lc {
+                        let decl = jam_ts.node_child(ctx.tree, list_node, di)
+                        if jam_ts.node_kind(ctx.tree, decl) != .VariableDeclaration {
+                            continue
+                        }
+                        let dc = jam_ts.node_child_count(ctx.tree, decl)
+                        if dc == 0 {
+                            continue
+                        }
+                        let pat = jam_ts.node_child(ctx.tree, decl, 0)
+                        let init_v = if jam_ts.node_op(ctx.tree, decl) == .Equals && dc >= 2 {
+                            ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, decl, dc - 1), hooks)
+                        } else {
+                            ssa_emit_undef(mut ctx)
+                        }
+                        ssa_lower_binding_pattern(mut ctx, pat, init_v, hooks)
+                    }
+                }
+            },
+            _ => ssa_lower_stmt(mut ctx, ch),
+        }
+    }
+    if !ctx.cur_terminated {
+        let u = ssa_emit_undef(mut ctx)
+        ssa_term(mut ctx, .Ret { val: .Some(u) })
+    }
+    ctx.mod_out.functions[0] = move ctx.fn_out
+    move ctx.mod_out
+}

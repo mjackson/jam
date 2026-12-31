@@ -1,0 +1,372 @@
+namespace jam_compiler
+
+// Automatic & classic JSX lowering into canonical block-parameter SSA IR.
+// Supports Preact SSR (`jsx` / `jsxs` / `Fragment` automatic runtime and
+// `h` / `Fragment` classic runtime), spread props, `key`, fragments,
+// expressions, and spec-compliant JSX text trimming.
+// Zero dependency on legacy `ir/` or `hir/`.
+
+/// Trim JSX text content per the React / Preact / TypeScript JSX spec:
+/// - Single-line text without line breaks is preserved verbatim.
+/// - Multi-line text replaces tabs with spaces, trims leading whitespace from
+///   non-first lines, trims trailing whitespace from non-last lines, drops
+///   empty lines, and joins remaining lines with a single space.
+pub fn ssa_jsx_trim_text(raw: str) -> str {
+    let has_nl = for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 10u8 || b == 13u8 {
+            break true
+        }
+    } else { false }
+    if !has_nl {
+        return raw.clone()
+    }
+    let lines: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13u8 {
+            lines.push(move cur)
+            cur = ""
+            if i + 1 < raw.len() && raw.byte(i + 1) == 10u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if b == 10u8 {
+            lines.push(move cur)
+            cur = ""
+            i += 1
+        } else if b == 9u8 {
+            cur.push_byte(32u8)
+            i += 1
+        } else {
+            let d = std.text.decode_char(raw, i)
+            let len = if d.len > 0 { d.len } else { 1 }
+            cur.push(raw[i..i + len])
+            i += len
+        }
+    }
+    lines.push(move cur)
+
+    let last_idx = lines.len() - 1
+    let kept: Vec<str> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let start: u64 = 0
+        let end = line.len()
+        if li > 0 {
+            while start < end && line.byte(start) == 32u8 {
+                start += 1
+            }
+        }
+        if li < last_idx {
+            while end > start && line.byte(end - 1) == 32u8 {
+                end -= 1
+            }
+        }
+        if start < end {
+            kept.push(line[start..end].clone())
+        }
+    }
+
+    let out = ""
+    for ki in 0..kept.len() {
+        if ki > 0 {
+            out.push_byte(32u8)
+        }
+        out.push(kept[ki])
+    }
+    out
+}
+
+priv fn jsx_attr_name_text(ctx: SsaLowerCtx, node: jam_ts.NodeId) -> str {
+    let kind = jam_ts.node_kind(ctx.tree, node)
+    if kind == .JsxNamespacedName && jam_ts.node_child_count(ctx.tree, node) >= 2 {
+        let ns = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, node, 0))
+        let nm = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, node, 1))
+        return "$ns:$nm"
+    }
+    ssa_node_name(ctx, node)
+}
+
+priv fn jsx_strip_outer_quotes_literal(raw: str) -> str {
+    // Per JSX spec, backslashes in quoted JSX attribute strings are literal characters.
+    let n = raw.len()
+    if n >= 2 {
+        let first = raw.byte(0)
+        if (first == 34u8 || first == 39u8) && raw.byte(n - 1) == first {
+            return raw[1..n - 1].clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn jsx_emit_tag(mut ctx: SsaLowerCtx, tag_node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let kind = jam_ts.node_kind(ctx.tree, tag_node)
+    if kind == .JsxNamespacedName {
+        return ssa_emit_str(mut ctx, jsx_attr_name_text(ctx, tag_node))
+    }
+    if kind == .PropertyAccessExpression {
+        return ssa_lower_expr_with_hooks(mut ctx, tag_node, hooks)
+    }
+    if kind == .ThisKeyword {
+        return ssa_lower_expr_with_hooks(mut ctx, tag_node, hooks)
+    }
+    let name = ssa_node_name(ctx, tag_node)
+    if !name.is_empty() {
+        let first = name.byte(0)
+        let is_lower = first >= 97u8 && first <= 122u8
+        if is_lower || name.contains("-") {
+            return ssa_emit_str(mut ctx, name)
+        }
+    }
+    ssa_lower_expr_with_hooks(mut ctx, tag_node, hooks)
+}
+
+priv fn jsx_lower_attr_value(mut ctx: SsaLowerCtx, val_node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let vk = jam_ts.node_kind(ctx.tree, val_node)
+    match vk {
+        .StringLiteral => {
+            let raw = jam_ts.node_text(ctx.text, ctx.tree, val_node).to_owned()
+            ssa_emit_str(mut ctx, jsx_strip_outer_quotes_literal(raw))
+        },
+        .JsxExpression => ssa_lower_jsx_expr(mut ctx, val_node, hooks),
+        .JsxElement => ssa_lower_jsx_element(mut ctx, val_node, hooks),
+        .JsxSelfClosingElement => ssa_lower_jsx_self_closing(mut ctx, val_node, hooks),
+        .JsxFragment => ssa_lower_jsx_fragment(mut ctx, val_node, hooks),
+        _ => ssa_lower_expr_with_hooks(mut ctx, val_node, hooks),
+    }
+}
+
+priv fn jsx_lower_attributes(
+    mut ctx: SsaLowerCtx,
+    attrs_node: jam_ts.NodeId,
+    is_automatic: bool,
+    hooks: SsaExprHooks,
+) -> (Option<u64>, Option<u64>) {
+    let ac = jam_ts.node_child_count(ctx.tree, attrs_node)
+    if ac == 0 && !is_automatic {
+        return (.None, .None)
+    }
+    let props = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewObject { dst: props })
+    let key_val: Option<u64> = .None
+    let wrote_any = false
+
+    for i in 0..ac {
+        let attr = jam_ts.node_child(ctx.tree, attrs_node, i)
+        let ak = jam_ts.node_kind(ctx.tree, attr)
+        let cc = jam_ts.node_child_count(ctx.tree, attr)
+        if ak == .JsxSpreadAttribute && cc >= 1 {
+            let src = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, attr, 0), hooks)
+            let obj_ctor = expr_load_global(mut ctx, "Object")
+            let _ = expr_emit_method_call(mut ctx, obj_ctor, "assign", [props, src])
+            wrote_any = true
+        } else if ak == .JsxAttribute && cc >= 1 {
+            let name = jsx_attr_name_text(ctx, jam_ts.node_child(ctx.tree, attr, 0))
+            let val = if cc >= 2 {
+                jsx_lower_attr_value(mut ctx, jam_ts.node_child(ctx.tree, attr, 1), hooks)
+            } else {
+                ssa_emit_bool(mut ctx, true)
+            }
+            if is_automatic && name == "key" {
+                key_val = .Some(val)
+            } else {
+                let name_id = ssa_intern_str(mut ctx, name)
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                ssa_emit(mut ctx, .IcSet { site_id, obj: props, name_id, val })
+                wrote_any = true
+            }
+        }
+    }
+
+    if !is_automatic && !wrote_any {
+        return (.None, .None)
+    }
+    (.Some(props), key_val)
+}
+
+priv fn jsx_lower_children(mut ctx: SsaLowerCtx, elem_node: jam_ts.NodeId, start_idx: u64, end_idx: u64, hooks: SsaExprHooks) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in start_idx..end_idx {
+        let ch = jam_ts.node_child(ctx.tree, elem_node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        match ck {
+            .JsxText => {
+                let raw = jam_ts.node_text(ctx.text, ctx.tree, ch).to_owned()
+                let trimmed = ssa_jsx_trim_text(raw)
+                if !trimmed.is_empty() {
+                    out.push(ssa_emit_str(mut ctx, trimmed))
+                }
+            },
+            .JsxExpression => {
+                let cc = jam_ts.node_child_count(ctx.tree, ch)
+                if cc == 0 {
+                    continue
+                }
+                let first = jam_ts.node_child(ctx.tree, ch, 0)
+                if jam_ts.node_kind(ctx.tree, first) == .DotDotDotToken {
+                    if cc >= 2 {
+                        out.push(ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, ch, 1), hooks))
+                    }
+                } else {
+                    out.push(ssa_lower_expr_with_hooks(mut ctx, first, hooks))
+                }
+            },
+            .JsxElement => out.push(ssa_lower_jsx_element(mut ctx, ch, hooks)),
+            .JsxSelfClosingElement => out.push(ssa_lower_jsx_self_closing(mut ctx, ch, hooks)),
+            .JsxFragment => out.push(ssa_lower_jsx_fragment(mut ctx, ch, hooks)),
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv fn jsx_emit_factory_call(
+    mut ctx: SsaLowerCtx,
+    tag: u64,
+    props_opt: Option<u64>,
+    key_opt: Option<u64>,
+    children: Vec<u64>,
+    hooks: SsaExprHooks,
+) -> u64 {
+    if hooks.jsx.mode == .Automatic {
+        let props = match props_opt {
+            .Some(p) => p,
+            .None => {
+                let p = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .NewObject { dst: p })
+                p
+            },
+        }
+        let n_children = children.len()
+        let callee_name = if n_children > 1 { "jsxs" } else { "jsx" }
+        if n_children == 1 {
+            let cid = ssa_intern_str(mut ctx, "children")
+            let site_id = ssa_alloc_ic_site(mut ctx)
+            ssa_emit(mut ctx, .IcSet { site_id, obj: props, name_id: cid, val: children[0] })
+        } else if n_children > 1 {
+            let arr = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayNew { dst: arr, elem: .Dynamic, init_cap: n_children, tier: .QuickJsHeap })
+            for c in children {
+                let p = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .ArrayPush { dst: p, arr, val: c })
+            }
+            let cid = ssa_intern_str(mut ctx, "children")
+            let site_id = ssa_alloc_ic_site(mut ctx)
+            ssa_emit(mut ctx, .IcSet { site_id, obj: props, name_id: cid, val: arr })
+        }
+        let callee = expr_load_global(mut ctx, callee_name)
+        let this_val = ssa_emit_undef(mut ctx)
+        let args: Vec<u64> = [tag, props]
+        if key_opt is .Some(kv) {
+            args.push(kv)
+        }
+        let dst = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val, args: move args, tv: ssa_dyn_tv() })
+        return dst
+    }
+
+    // Classic transform: h(tag, props | null, ...children)
+    let pragma = if hooks.jsx.pragma.is_empty() { "h" } else { hooks.jsx.pragma.clone() }
+    let callee = expr_load_global(mut ctx, pragma)
+    let this_val = ssa_emit_undef(mut ctx)
+    let props = match props_opt {
+        .Some(p) => p,
+        .None => ssa_emit_null(mut ctx),
+    }
+    let args: Vec<u64> = [tag, props]
+    for c in children {
+        args.push(c)
+    }
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val, args: move args, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn jsx_find_attrs_node(tree: jam_ts.SyntaxTree, opening: jam_ts.NodeId) -> Option<jam_ts.NodeId> {
+    let count = jam_ts.node_child_count(tree, opening)
+    for i in 1..count {
+        let ch = jam_ts.node_child(tree, opening, i)
+        if jam_ts.node_kind(tree, ch) == .JsxAttributes {
+            return .Some(ch)
+        }
+    }
+    .None
+}
+
+/// Lower a `{expr}` JSX expression container.
+pub fn ssa_lower_jsx_expr(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let cc = jam_ts.node_child_count(ctx.tree, node)
+    if cc == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let first = jam_ts.node_child(ctx.tree, node, 0)
+    if jam_ts.node_kind(ctx.tree, first) == .DotDotDotToken {
+        if cc >= 2 {
+            return ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, node, 1), hooks)
+        }
+        return ssa_emit_undef(mut ctx)
+    }
+    ssa_lower_expr_with_hooks(mut ctx, first, hooks)
+}
+
+/// Lower a self-closing JSX element (`<Tag ... />`).
+pub fn ssa_lower_jsx_self_closing(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let tag = jsx_emit_tag(mut ctx, jam_ts.node_child(ctx.tree, node, 0), hooks)
+    let is_auto = hooks.jsx.mode == .Automatic
+    let (props_opt, key_opt): (Option<u64>, Option<u64>) = match jsx_find_attrs_node(ctx.tree, node) {
+        .Some(attrs) => jsx_lower_attributes(mut ctx, attrs, is_auto, hooks),
+        .None => (.None, .None),
+    }
+    jsx_emit_factory_call(mut ctx, tag, props_opt, key_opt, [], hooks)
+}
+
+/// Lower a paired JSX element (`<Tag ...>children</Tag>`).
+pub fn ssa_lower_jsx_element(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let opening = jam_ts.node_child(ctx.tree, node, 0)
+    if jam_ts.node_child_count(ctx.tree, opening) == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let tag = jsx_emit_tag(mut ctx, jam_ts.node_child(ctx.tree, opening, 0), hooks)
+    let is_auto = hooks.jsx.mode == .Automatic
+    let (props_opt, key_opt): (Option<u64>, Option<u64>) = match jsx_find_attrs_node(ctx.tree, opening) {
+        .Some(attrs) => jsx_lower_attributes(mut ctx, attrs, is_auto, hooks),
+        .None => (.None, .None),
+    }
+    let end_idx = if count >= 2 && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, count - 1)) == .JsxClosingElement {
+        count - 1
+    } else {
+        count
+    }
+    let children = jsx_lower_children(mut ctx, node, 1, end_idx, hooks)
+    jsx_emit_factory_call(mut ctx, tag, props_opt, key_opt, children, hooks)
+}
+
+/// Lower a JSX fragment (`<>children</>`).
+pub fn ssa_lower_jsx_fragment(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExprHooks) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    let frag_name = if hooks.jsx.mode == .Automatic || hooks.jsx.pragma_frag.is_empty() {
+        "Fragment"
+    } else {
+        hooks.jsx.pragma_frag.clone()
+    }
+    let tag = expr_load_global(mut ctx, frag_name)
+    let end_idx = if count >= 2 && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, count - 1)) == .JsxClosingFragment {
+        count - 1
+    } else {
+        count
+    }
+    let children = jsx_lower_children(mut ctx, node, 1, end_idx, hooks)
+    jsx_emit_factory_call(mut ctx, tag, .None, .None, children, hooks)
+}
