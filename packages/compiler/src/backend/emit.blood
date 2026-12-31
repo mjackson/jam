@@ -147,13 +147,81 @@ priv fn ssa_func_has_super_call(f: SsaFunc) -> bool {
     false
 }
 
-priv fn ssa_block_body_uses_intr(f: SsaFunc) -> bool {
+priv fn ssa_scan_ctx_uses(f: SsaFunc) -> (bool, bool, bool, bool) {
+    let uses_intr = false
+    let uses_api = false
+    let uses_arena = false
+    let uses_ic = false
     for b in f.blocks {
         for inst in b.insts {
-            if inst is .CheckInterrupt { return true }
+            match inst {
+                .CheckInterrupt => { uses_intr = true },
+                .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. } | .ConstI32 { .. }
+                | .ConstF64 { .. } | .ConstStr { .. } | .LoadLocal { .. } | .StoreLocal { .. }
+                | .FieldGet { .. } | .FieldSet { .. } | .ArrayLen { .. } | .Narrow { .. }
+                | .CallDirect { .. } => {},
+                .IcGet { site_id, .. } | .IcSet { site_id, .. } => {
+                    uses_api = true
+                    if site_id != 0xFFFFFFFFu32 {
+                        uses_ic = true
+                    }
+                },
+                .CellNew { tier, .. } | .NewAotObject { tier, .. } => {
+                    if tier != .Stack {
+                        uses_api = true
+                        uses_arena = true
+                    }
+                },
+                .ArrayNew { init_cap, tier, .. } => {
+                    if tier == .QuickJsHeap {
+                        uses_api = true
+                    } else if tier != .Stack || init_cap > 0 {
+                        uses_api = true
+                        uses_arena = true
+                    }
+                },
+                .ArraySet { .. } | .ArrayPush { .. } => {
+                    uses_api = true
+                    uses_arena = true
+                },
+                .IntrinsicCall { .. } => {
+                    uses_api = true
+                    uses_arena = true
+                },
+                _ => {
+                    uses_api = true
+                },
+            }
+        }
+        match b.term {
+            .Throw { .. } => { uses_api = true },
+            .Unreachable | .Br { .. } | .CondBr { .. } | .Switch { .. } | .Invoke { .. } | .Ret { .. } => {},
+        }
+    }
+    (uses_intr, uses_api, uses_arena, uses_ic)
+}
+
+priv fn ssa_func_has_direct_call(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .CallDirect { .. } { return true }
         }
     }
     false
+}
+
+priv fn ssa_compute_nothrow_fns(m: SsaModule) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let sum_db = ipa_build_summaries(m)
+    for f in m.functions {
+        if f.is_async || f.is_generator { continue }
+        if sum_db.summaries.lookup(f.id) is .Some(s) {
+            if !s.may_throw && !s.has_interrupt && !s.has_indirect_call {
+                out.insert(f.id)
+            }
+        }
+    }
+    out
 }
 
 priv fn ssa_emit_timeout_abort_stub(mut out: str) {
@@ -180,6 +248,7 @@ priv fn ssa_emit_func(
     intr_cat: Option<IntrinsicCatalog>,
     ic_base: u32 = 0u32,
     ic_limit: u32 = 0u32,
+    nothrow_fns: Option<Set<u64>> = .None,
 ) {
     let fsym = fn_syms.lookup(orig_f.id) ?? ssa_ir_sanitize_sym(orig_f.name)
     let has_await = ssa_func_has_await(orig_f)
@@ -271,8 +340,25 @@ priv fn ssa_emit_func(
         st.has_new_target_slot = true
     }
 
-    if ssa_block_body_uses_intr(f) {
-        st.intr_ptr = ssa_load_ctx_field(mut out, mut st, REQ_CTX_F_INTERRUPT_FLAG, "ptr")
+    if nothrow_fns is .Some(nt) {
+        st.nothrow_fns = nt.clone()
+    } else if ssa_func_has_direct_call(f) {
+        st.nothrow_fns = ssa_compute_nothrow_fns(m)
+    }
+
+    let (uses_intr, uses_api, uses_arena, uses_ic) = ssa_scan_ctx_uses(f)
+    if uses_intr {
+        st.intr_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_INTERRUPT_FLAG, "ptr", 8u32)
+    }
+    if uses_api {
+        st.api_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_API, "ptr", 8u32)
+    }
+    if uses_arena {
+        st.arena_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_ARENA, "ptr", 8u32)
+    }
+    if uses_ic && rep == .NanBox64 {
+        st.ic_table_ptr = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_TABLE, "ptr", 8u32)
+        st.ic_site_count_val = ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_IC_SITE_COUNT, "i32", 4u32)
     }
 
     if f.blocks.is_empty() {
@@ -823,6 +909,16 @@ priv fn ssa_collect_emit_metadata(m: SsaModule) -> (Vec<str>, Map<str, u64>, Opt
                             has_catalog_intr = true
                         }
                     },
+                    .UnaryOp { op: .TypeOf, .. } => {
+                        let to_strs: [str] = ["string", "number", "boolean", "undefined", "object", "bigint", "symbol"]
+                        for ts in to_strs {
+                            if str_idx.lookup(ts).is_none() {
+                                let idx = all_strings.len()
+                                str_idx.insert(ts.clone(), idx)
+                                all_strings.push(ts.clone())
+                            }
+                        }
+                    },
                     _ => {},
                 }
             }
@@ -837,17 +933,27 @@ priv fn ssa_collect_emit_metadata(m: SsaModule) -> (Vec<str>, Map<str, u64>, Opt
                     if inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id < 0x10000u32 {
                         if intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
                             if desc.receiver == "Math" && desc.is_static {
-                                let md_opt: Option<str> = match desc.method {
-                                    "sqrt" => .Some("@llvm.sqrt.f64"),
-                                    "floor" => .Some("@llvm.floor.f64"),
-                                    "ceil" => .Some("@llvm.ceil.f64"),
-                                    "abs" => .Some("@llvm.fabs.f64"),
-                                    "trunc" => .Some("@llvm.trunc.f64"),
-                                    _ => .None,
-                                }
-                                if md_opt is .Some(md) && !math_decls_seen.contains(md) {
-                                    math_decls_seen.insert(md.clone())
-                                    math_decls.push(md)
+                                if desc.method == "round" {
+                                    let r_decls: [str] = ["@llvm.fabs.f64", "@llvm.floor.f64"]
+                                    for md in r_decls {
+                                        if !math_decls_seen.contains(md) {
+                                            math_decls_seen.insert(md.clone())
+                                            math_decls.push(md.clone())
+                                        }
+                                    }
+                                } else {
+                                    let md_opt: Option<str> = match desc.method {
+                                        "sqrt" => .Some("@llvm.sqrt.f64"),
+                                        "floor" => .Some("@llvm.floor.f64"),
+                                        "ceil" => .Some("@llvm.ceil.f64"),
+                                        "abs" => .Some("@llvm.fabs.f64"),
+                                        "trunc" => .Some("@llvm.trunc.f64"),
+                                        _ => .None,
+                                    }
+                                    if md_opt is .Some(md) && !math_decls_seen.contains(md) {
+                                        math_decls_seen.insert(md.clone())
+                                        math_decls.push(md)
+                                    }
                                 }
                             }
                             if !desc.method.is_empty() && str_idx.lookup(desc.method).is_none() {
@@ -947,10 +1053,22 @@ pub fn emit_ssa_llvm_ir_with_opts(m: SsaModule, emit_shape_table: bool) -> str {
     // Emit fast functions and boxed QuickJS thunks only for QuickJS-callable functions.
     let (fn_syms, fn_ret_tys, fn_param_tys) = ssa_build_fn_sym_map(m)
     let (fn_ic_bases, ic_site_total) = ssa_compute_intr_ic_sites(m)
+    let any_direct = false
+    for f in m.functions {
+        if ssa_func_has_direct_call(f) {
+            any_direct = true
+            break
+        }
+    }
+    let nothrow_opt: Option<Set<u64>> = if any_direct {
+        .Some(ssa_compute_nothrow_fns(m))
+    } else {
+        .None
+    }
     for i in 0..m.functions.len() {
         let f = m.functions[i]
         let ic_b = fn_ic_bases.lookup(f.id) ?? ic_site_total
-        ssa_emit_func(mut out, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep, all_strings, extra_str_idx, intr_cat, ic_b, ic_site_total)
+        ssa_emit_func(mut out, m, f, fn_syms, fn_ret_tys, fn_param_tys, rep, all_strings, extra_str_idx, intr_cat, ic_b, ic_site_total, nothrow_opt)
         if thunk_fns.contains(f.id) {
             let fsym = fn_syms.lookup(f.id) ?? ssa_ir_sanitize_sym(f.name)
             ssa_emit_qjs_thunk(mut out, f, fsym, rep)
