@@ -393,7 +393,10 @@ priv fn opt_unbox_can_use_merge_tv(m: SsaModule, f: SsaFunc, dst: u64, merge_tv:
                     return false
                 }
             },
-            .Switch { cases, default_bb, default_args, .. } => {
+            .Switch { val, cases, default_bb, default_args } => {
+                if val == dst && merge_tv.ty != .I32 && merge_tv.ty != .Dynamic {
+                    return false
+                }
                 for c in cases {
                     if !opt_unbox_edge_accepts_val(tbl, f, bb_idx, c.target, c.args, dst, merge_tv) {
                         return false
@@ -1084,7 +1087,12 @@ priv fn opt_unbox_split_for_unaryop_guard(
     .Some(merge_bb)
 }
 
-priv fn opt_unbox_insert_guards_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxStats) {
+priv fn opt_unbox_insert_guards_func(
+    m: SsaModule,
+    mut f: SsaFunc,
+    mut stats: OptUnboxStats,
+    slow_block_ids: Set<u64>,
+) {
     if f.blocks.is_empty() { return }
     let work: Vec<u64> = []
     for bi in 0..f.blocks.len() {
@@ -1096,7 +1104,7 @@ priv fn opt_unbox_insert_guards_func(m: SsaModule, mut f: SsaFunc, mut stats: Op
     while wi < work.len() && splits_done < max_splits {
         let bi = work[wi]
         wi += 1u64
-        if f.blocks[bi].label.starts_with("eh_slow") { continue }
+        if slow_block_ids.contains(f.blocks[bi].id) { continue }
         let val_tv = opt_unbox_collect_val_tvs(f)
         let ninsts = f.blocks[bi].insts.len()
         for ii in 0..ninsts {
@@ -1132,6 +1140,26 @@ priv fn opt_unbox_insert_guards_func(m: SsaModule, mut f: SsaFunc, mut stats: Op
 }
 
 // ---- Pass C: Entry guard hoisting (`ExitsToSlowVersion`) & dual fastcc entrypoints ----
+
+priv const OPT_UNBOX_MAX_EH_CLONES_PER_MOD: u64 = 16u64
+priv const OPT_UNBOX_MAX_EH_INSTS_PER_MOD: u64 = 512u64
+
+priv fn opt_unbox_has_backedge(f: SsaFunc) -> bool {
+    let seen: Set<u64> = Set.new()
+    for b in f.blocks {
+        seen.insert(b.id)
+        match b.term {
+            .Br { target, .. } => { if seen.contains(target) { return true } },
+            .CondBr { then_bb, else_bb, .. } => { if seen.contains(then_bb) || seen.contains(else_bb) { return true } },
+            .Switch { cases, default_bb, .. } => {
+                if seen.contains(default_bb) { return true }
+                for c in cases { if seen.contains(c.target) { return true } }
+            },
+            _ => {},
+        }
+    }
+    false
+}
 
 priv fn opt_unbox_block0_has_pred_or_unwind(f: SsaFunc) -> bool {
     if f.blocks.is_empty() { return true }
@@ -1182,15 +1210,25 @@ priv fn opt_unbox_param_distinct_uses(f: SsaFunc, pval: u64) -> u64 {
 /// leading to a specialized fast clone (`ExitsToSlowVersion`) and an unspecialized
 /// slow clone sharing the original blocks. `.Shape` guards are strictly gated on
 /// `opt_has_real_shape_guard()` (never treats `JS_IsObject` alone as a shape proof).
-priv fn opt_unbox_hoist_entry_guards_func(mut f: SsaFunc, mut stats: OptUnboxStats) -> bool {
+priv fn opt_unbox_hoist_entry_guards_func(
+    m: SsaModule,
+    mut f: SsaFunc,
+    mut stats: OptUnboxStats,
+    mut hoisted_clones: u64,
+    mut hoisted_insts: u64,
+    mut slow_block_ids: Set<u64>,
+) -> bool {
     if f.is_async || f.is_generator || f.blocks.is_empty() { return false }
+    if hoisted_clones >= OPT_UNBOX_MAX_EH_CLONES_PER_MOD { return false }
     if opt_unbox_block0_has_pred_or_unwind(f) { return false }
 
     let total_insts: u64 = 0u64
     for b in f.blocks { total_insts += b.insts.len() }
-    if total_insts > 96u64 { return false }
+    if total_insts > 96u64 || hoisted_insts + total_insts > OPT_UNBOX_MAX_EH_INSTS_PER_MOD {
+        return false
+    }
 
-    let specs: Vec<(u64, SsaGuardKind, SsaType)> = []
+    let specs: Vec<(u64, SsaGuardKind, SsaType, RcOwnership)> = []
     let multi_use = false
     for p in f.blocks[0].params {
         if p.prov != .Hinted || p.rc == .Unboxed { continue }
@@ -1205,22 +1243,36 @@ priv fn opt_unbox_hoist_entry_guards_func(mut f: SsaFunc, mut stats: OptUnboxSta
                 .Shape { shape_id } => .Shape { shape_id },
                 _ => opt_unbox_guarded_unbox_ty(p.ty) ?? continue,
             }
+            let is_scalar = opt_unbox_is_unboxable_scalar(uty)
+            let new_tv = if is_scalar {
+                opt_unbox_unboxed_tv(uty)
+            } else {
+                SsaTypedVal { ty: uty, prov: .Proven, rc: p.rc }
+            }
+            if !opt_unbox_can_use_merge_tv(m, f, p.val, new_tv) {
+                continue
+            }
             if opt_unbox_param_distinct_uses(f, p.val) >= 2u64 { multi_use = true }
-            specs.push((p.val, gk, uty))
+            specs.push((p.val, gk, uty, p.rc))
         }
     }
     if specs.is_empty() { return false }
-    // Preserve Pass B per-op split behavior for tiny single-block, single-use functions.
-    if f.blocks.len() == 1u64 && !multi_use { return false }
+    // Only clone hot functions (multi-use hoisted param or loop); keep cold functions compact.
+    if !multi_use && !opt_unbox_has_backedge(f) { return false }
 
     let orig_n = f.blocks.len()
     let orig0_insts = f.blocks[0].insts.clone()
     let orig0_term = f.blocks[0].term.clone()
 
-    // Move original entry body to unspecialized `eh_slow` block; keep blocks[1..orig_n) as slow body.
+    // Move original entry body to unspecialized `eh_slow` block; mark ALL slow
+    // blocks (`eh_slow` + original continuations `1..orig_n`) so Pass B skips them.
     let slow_bb = ssa_add_block(mut f, "eh_slow")
     f.blocks[slow_bb].insts = orig0_insts.clone()
     f.blocks[slow_bb].term = orig0_term.clone()
+    slow_block_ids.insert(f.blocks[slow_bb].id)
+    for bi in 1..orig_n {
+        slow_block_ids.insert(f.blocks[bi].id)
+    }
 
     // Fast version entry + cloned continuation blocks.
     let fast_bb = ssa_add_block(mut f, "eh_fast")
@@ -1246,7 +1298,7 @@ priv fn opt_unbox_hoist_entry_guards_func(mut f: SsaFunc, mut stats: OptUnboxSta
     let cur_bb: u64 = 0u64
     f.blocks[0].insts = []
     for gi in 0..specs.len() {
-        let (pval, gk, uty) = specs[gi]
+        let (pval, gk, uty, prc) = specs[gi]
         let g_dst = ssa_alloc_val(mut f)
         f.blocks[cur_bb].insts.push(.TypeGuard { dst: g_dst, src: pval, kind: gk })
         let u_dst = ssa_alloc_val(mut f)
@@ -1263,7 +1315,7 @@ priv fn opt_unbox_hoist_entry_guards_func(mut f: SsaFunc, mut stats: OptUnboxSta
                 dst: u_dst,
                 src: pval,
                 guard: .Some(g_dst),
-                tv: SsaTypedVal { ty: uty, prov: .Proven, rc: .Owned },
+                tv: SsaTypedVal { ty: uty, prov: .Proven, rc: prc },
             })
         }
         narrow_map.insert(pval, u_dst)
@@ -1332,6 +1384,8 @@ priv fn opt_unbox_hoist_entry_guards_func(mut f: SsaFunc, mut stats: OptUnboxSta
         }
         f.blocks[new_bi].term = opt_lv_remap_term(ob.term, val_map, narrow_map, bb_map)
     }
+    hoisted_clones += 1u64
+    hoisted_insts += total_insts
     true
 }
 
@@ -1941,12 +1995,18 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
         opt_unbox_proven_func(snap1, mut f, mut stats, true)
     }
 
-    // 1b. Entry guard hoisting (`ExitsToSlowVersion`) for multi-use/multi-block Hinted params.
+    // 1b. Entry guard hoisting (`ExitsToSlowVersion`) for hot Hinted params.
     let hoisted_any = false
-    for f in mut out.functions {
-        if opt_unbox_hoist_entry_guards_func(mut f, mut stats) {
+    let hoisted_clones: u64 = 0u64
+    let hoisted_insts: u64 = 0u64
+    let slow_sets: Vec<Set<u64>> = []
+    let snap1h = out.clone()
+    for fi in 0..out.functions.len() {
+        let sids: Set<u64> = Set.new()
+        if opt_unbox_hoist_entry_guards_func(snap1h, mut out.functions[fi], mut stats, mut hoisted_clones, mut hoisted_insts, mut sids) {
             hoisted_any = true
         }
+        slow_sets.push(move sids)
     }
     if hoisted_any {
         let snap1b = out.clone()
@@ -1955,10 +2015,10 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
         }
     }
 
-    // 2. Speculative cold guards for Hinted scalar operands (skips `eh_slow*` blocks).
+    // 2. Speculative cold guards for Hinted scalar operands (skips ALL slow blocks).
     let snap2 = out.clone()
-    for f in mut out.functions {
-        opt_unbox_insert_guards_func(snap2, mut f, mut stats)
+    for fi in 0..out.functions.len() {
+        opt_unbox_insert_guards_func(snap2, mut out.functions[fi], mut stats, slow_sets[fi])
     }
 
     // 3. Dual fastcc unboxed + boxed entrypoints for internal scalar helpers.

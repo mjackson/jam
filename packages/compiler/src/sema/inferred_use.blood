@@ -14,12 +14,14 @@ pub struct InferredUseField {
     pub kind: FieldSlotKind = .JsVal
     pub is_method: bool = false
     pub written: bool = false
+    pub seen_count: u64 = 1u64
 }
 
 pub struct InferredUseShape {
     pub fields: Map<str, InferredUseField> = Map.new()
     pub field_order: Vec<str> = []
     pub methods_by_name: Map<str, u64> = Map.new()
+    pub call_count: u64 = 0u64
 }
 
 pub struct SaidTypes {
@@ -34,14 +36,18 @@ pub fn said_types_new() -> SaidTypes {
     SaidTypes {}
 }
 
-priv fn iu_kind_tag_char(kind: FieldSlotKind) -> str {
+priv fn iu_kind_tag_str(kind: FieldSlotKind) -> str {
     match kind {
         .Bool => "b",
         .I32 => "i",
         .F64 => "f",
         .Str => "s",
         .JsVal => "v",
-        .ObjRef { .. } => "o",
+        .ObjRef { shape_id } => {
+            let s = "o"
+            s.push(std.text.show(shape_id))
+            s
+        },
     }
 }
 
@@ -51,73 +57,170 @@ priv fn iu_join_field_kind(a: FieldSlotKind, b: FieldSlotKind) -> FieldSlotKind 
     .JsVal
 }
 
-priv fn iu_sort_strs(mut xs: Vec<str>) {
-    let n = xs.len()
-    let i: u64 = 1u64
-    while i < n {
-        let cur = xs[i].clone()
-        let j = i
-        while j > 0u64 && xs[j - 1u64] > cur {
-            xs[j] = xs[j - 1u64].clone()
-            j -= 1u64
-        }
-        xs[j] = move cur
-        i += 1u64
-    }
-}
-
-/// Canonical structural signature for a `ShapeLayout` (sorted field names + kinds + seal bit).
+/// Exact canonical signature matching `ShapeLayout` field order, length-prefixed
+/// field names (preventing `:`/`,` collisions), byte offset, `ObjRef` target ID,
+/// and `is_sealed`.
 pub fn iu_canonical_shape_key(layout: ShapeLayout) -> str {
-    let keys: Vec<str> = []
-    let kind_map: Map<str, FieldSlotKind> = Map.new()
+    let out = if layout.is_sealed { "S|" } else { "O|" }
     for f in layout.fields {
-        keys.push(f.name.clone())
-        kind_map.insert(f.name.clone(), f.kind)
-    }
-    iu_sort_strs(mut keys)
-    let out = if layout.is_sealed { "S:" } else { "O:" }
-    for i in 0..keys.len() {
-        if i > 0u64 { out.push(",") }
-        out.push(keys[i])
+        out.push(std.text.show(f.name.len()))
         out.push(":")
-        out.push(iu_kind_tag_char(kind_map.lookup(keys[i]) ?? .JsVal))
+        out.push(f.name)
+        out.push("@")
+        out.push(std.text.show(f.offset))
+        out.push(":")
+        out.push(iu_kind_tag_str(f.kind))
+        out.push(";")
     }
     out
 }
 
-priv fn iu_register_shape_methods(mut said: SaidTypes, sid: u64, fields: [FieldSlot]) {
-    for f in fields {
-        let list = said.methods_by_name.lookup(f.name) ?? []
-        let found = false
-        for existing in list {
-            if existing == sid { found = true; break }
+priv fn iu_collect_range_shape_ids(planner: ShapePlanner) -> Set<u64> {
+    let ids: Set<u64> = Set.new()
+    for r in planner.union_ranges.values() {
+        if r.lo_shape_id <= r.hi_shape_id {
+            let s = r.lo_shape_id
+            while s <= r.hi_shape_id {
+                ids.insert(s)
+                s += 1u64
+            }
         }
-        if !found {
+    }
+    for r in planner.class_ranges.values() {
+        if r.lo_shape_id <= r.hi_shape_id {
+            let s = r.lo_shape_id
+            while s <= r.hi_shape_id {
+                ids.insert(s)
+                s += 1u64
+            }
+        }
+    }
+    for plan in planner.union_plans {
+        for v in plan.variants {
+            ids.insert(v.shape_id)
+        }
+    }
+    ids
+}
+
+priv fn iu_register_shape_methods(
+    mut said: SaidTypes,
+    mut method_seen: Map<str, Set<u64>>,
+    sid: u64,
+    fields: [FieldSlot],
+) {
+    for f in fields {
+        let seen = method_seen.lookup(f.name) ?? Set.new()
+        if !seen.contains(sid) {
+            seen.insert(sid)
+            method_seen.insert(f.name.clone(), move seen)
+            let list = said.methods_by_name.lookup(f.name) ?? []
             list.push(sid)
             said.methods_by_name.insert(f.name.clone(), move list)
         }
     }
 }
 
+priv fn iu_remap_ssa_type(ty: SsaType, remap: Map<u64, u64>) -> SsaType {
+    match ty {
+        .Shape { shape_id } => .Shape { shape_id: remap.lookup(shape_id) ?? shape_id },
+        _ => ty,
+    }
+}
+
+priv fn iu_remap_shape_id_everywhere(
+    mut planner: ShapePlanner,
+    mut db: SemaDb,
+    remap: Map<u64, u64>,
+) {
+    // 1. Remap ObjRef field targets inside planned ShapeLayouts.
+    for si in 0..planner.shapes.len() {
+        for fi in 0..planner.shapes[si].fields.len() {
+            if planner.shapes[si].fields[fi].kind is .ObjRef { shape_id } {
+                if remap.lookup(shape_id) is .Some(new_id) {
+                    planner.shapes[si].fields[fi].kind = .ObjRef { shape_id: new_id }
+                }
+            }
+        }
+    }
+    // 2. Remap planner maps.
+    for k in planner.type_to_shape.keys() {
+        if planner.type_to_shape.lookup(k) is .Some(old_id) {
+            if remap.lookup(old_id) is .Some(new_id) {
+                planner.type_to_shape.insert(k, new_id)
+            }
+        }
+    }
+    for k in planner.class_to_shape.keys() {
+        if planner.class_to_shape.lookup(k) is .Some(old_id) {
+            if remap.lookup(old_id) is .Some(new_id) {
+                planner.class_to_shape.insert(k.clone(), new_id)
+            }
+        }
+    }
+    // 3. Remap db.expr_shapes, db.expr_types, db.symbol_types, and db.type_table.unions.
+    for k in db.expr_shapes.keys() {
+        if db.expr_shapes.lookup(k) is .Some(old_id) {
+            if remap.lookup(old_id) is .Some(new_id) {
+                db.expr_shapes.insert(k, new_id)
+            }
+        }
+    }
+    for k in db.expr_types.keys() {
+        if db.expr_types.lookup(k) is .Some(ti) {
+            let nty = iu_remap_ssa_type(ti.ty, remap)
+            if nty != ti.ty {
+                db.expr_types.insert(k, SemaTypeInfo { ty: nty, prov: ti.prov })
+            }
+        }
+    }
+    for k in db.symbol_types.keys() {
+        if db.symbol_types.lookup(k) is .Some(ti) {
+            let nty = iu_remap_ssa_type(ti.ty, remap)
+            if nty != ti.ty {
+                db.symbol_types.insert(k, SemaTypeInfo { ty: nty, prov: ti.prov })
+            }
+        }
+    }
+    for ui in 0..db.type_table.unions.len() {
+        for mi in 0..db.type_table.unions[ui].members.len() {
+            let old_m = db.type_table.unions[ui].members[mi]
+            let new_m = iu_remap_ssa_type(old_m, remap)
+            if new_m != old_m {
+                db.type_table.unions[ui].members[mi] = new_m
+            }
+        }
+    }
+}
+
 /// Canonicalize identical non-range shapes across ESM modules to shared `shape_id`s.
-/// Preserves all `UnionRange` and `class_ranges` IDs untouched so contiguous range
-/// checks remain 100% sound.
+/// NEVER inserts `UnionRange` / `class_ranges` shapes into `canonical_shapes` so
+/// unrelated plain interfaces can never alias a range ID and falsely pass `IsShapeRange`.
 pub fn iu_canonicalize_planner_shapes(
     mut planner: ShapePlanner,
     mut db: SemaDb,
     mut said: SaidTypes,
 ) -> Map<u64, u64> {
+    let range_ids = iu_collect_range_shape_ids(planner)
+    let method_seen: Map<str, Set<u64>> = Map.new()
     let remap: Map<u64, u64> = Map.new()
+
+    // Iterate ascending so canonical IDs are always established before dependents.
     for sid in 0..planner.shapes.len() {
-        let sh = planner.shapes[sid]
-        let key = iu_canonical_shape_key(sh)
-        if sp_shape_id_in_range(planner, sid) {
-            if !said.canonical_shapes.contains(key) {
-                said.canonical_shapes.insert(move key, sid)
+        // Resolve any already-remapped ObjRef target before computing key.
+        for fi in 0..planner.shapes[sid].fields.len() {
+            if planner.shapes[sid].fields[fi].kind is .ObjRef { shape_id } {
+                if remap.lookup(shape_id) is .Some(new_id) {
+                    planner.shapes[sid].fields[fi].kind = .ObjRef { shape_id: new_id }
+                }
             }
-            iu_register_shape_methods(mut said, sid, sh.fields)
+        }
+        let sh = planner.shapes[sid]
+        iu_register_shape_methods(mut said, mut method_seen, sid, sh.fields)
+        if range_ids.contains(sid) {
             continue
         }
+        let key = iu_canonical_shape_key(sh)
         if said.canonical_shapes.lookup(key) is .Some(canon_id) {
             if canon_id != sid {
                 remap.insert(sid, canon_id)
@@ -126,50 +229,37 @@ pub fn iu_canonicalize_planner_shapes(
         } else {
             said.canonical_shapes.insert(move key, sid)
         }
-        iu_register_shape_methods(mut said, sid, sh.fields)
     }
 
-    if remap.is_empty() {
-        return remap
-    }
-
-    let tkeys: Vec<u32> = planner.type_to_shape.keys()
-    for k in tkeys {
-        if planner.type_to_shape.lookup(k) is .Some(old_id) {
-            if remap.lookup(old_id) is .Some(new_id) {
-                planner.type_to_shape.insert(k, new_id)
-            }
-        }
-    }
-    let ckeys: Vec<str> = planner.class_to_shape.keys()
-    for k in ckeys {
-        if planner.class_to_shape.lookup(k) is .Some(old_id) {
-            if remap.lookup(old_id) is .Some(new_id) {
-                planner.class_to_shape.insert(k.clone(), new_id)
-            }
-        }
-    }
-    let ekeys: Vec<u64> = db.expr_shapes.keys()
-    for k in ekeys {
-        if db.expr_shapes.lookup(k) is .Some(old_id) {
-            if remap.lookup(old_id) is .Some(new_id) {
-                db.expr_shapes.insert(k, new_id)
-            }
-        }
+    if !remap.is_empty() {
+        iu_remap_shape_id_everywhere(mut planner, mut db, remap)
     }
     remap
 }
 
-priv fn iu_record_field(mut sh: InferredUseShape, name: str, kind: FieldSlotKind, is_method: bool, written: bool) {
+priv fn iu_record_field(
+    mut sh: InferredUseShape,
+    name: str,
+    kind: FieldSlotKind,
+    is_method: bool,
+    written: bool,
+) {
     if name.is_empty() { return }
     if sh.fields.lookup(name) is .Some(existing) {
         existing.kind = iu_join_field_kind(existing.kind, kind)
         if is_method { existing.is_method = true }
         if written { existing.written = true }
+        existing.seen_count += 1u64
         sh.fields.insert(name.clone(), move existing)
     } else if sh.field_order.len() < IU_MAX_FIELDS {
         sh.field_order.push(name.clone())
-        sh.fields.insert(name.clone(), InferredUseField { name: name.clone(), kind, is_method, written })
+        sh.fields.insert(name.clone(), InferredUseField {
+            name: name.clone(),
+            kind,
+            is_method,
+            written,
+            seen_count: 1u64,
+        })
     }
     if is_method {
         let prev = sh.methods_by_name.lookup(name) ?? 0u64
@@ -222,7 +312,6 @@ priv fn iu_scan_body_uses(
     mut out: Map<str, InferredUseShape>,
 ) {
     let nk = jam_ts.node_kind(tree, node)
-    // Do not cross into nested functions that may shadow parameters.
     if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
         return
     }
@@ -305,7 +394,18 @@ priv fn iu_extract_obj_lit_fields(text: str, tree: jam_ts.SyntaxTree, lit: jam_t
     saw
 }
 
+priv fn iu_callee_key(mod_id: u32, fn_name: str, arg_idx: u64) -> str {
+    let key = std.text.show(mod_id)
+    key.push(":")
+    key.push(fn_name)
+    key.push("#")
+    key.push(std.text.show(arg_idx))
+    key
+}
+
 priv fn iu_collect_call_arg_shapes(
+    mod_id: u32,
+    import_target: Map<str, (u32, str)>,
     text: str,
     tree: jam_ts.SyntaxTree,
     node: jam_ts.NodeId,
@@ -315,30 +415,31 @@ priv fn iu_collect_call_arg_shapes(
         let cal = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
         if jam_ts.node_kind(tree, cal) == .Identifier {
             let fnm = jam_ts.node_spelling(text, tree, cal)
+            let (tmod, tname) = import_target.lookup(fnm) ?? (mod_id, fnm.clone())
             let cnt = jam_ts.node_child_count(tree, node)
             for ai in 1..cnt {
                 let arg = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, ai))
+                let key = iu_callee_key(tmod, tname, ai - 1u64)
+                let sh = call_shapes.lookup(key) ?? InferredUseShape {}
+                sh.call_count += 1u64
                 if jam_ts.node_kind(tree, arg) == .ObjectLiteralExpression {
-                    let key = fnm.clone()
-                    key.push("#")
-                    key.push(std.text.show(ai - 1u64))
-                    let sh = call_shapes.lookup(key) ?? InferredUseShape {}
-                    if iu_extract_obj_lit_fields(text, tree, arg, mut sh) {
-                        call_shapes.insert(move key, move sh)
-                    }
+                    let _ = iu_extract_obj_lit_fields(text, tree, arg, mut sh)
                 }
+                call_shapes.insert(move key, move sh)
             }
         }
     }
     for ch in jam_ts.node_children(tree, node) {
-        iu_collect_call_arg_shapes(text, tree, ch, mut call_shapes)
+        iu_collect_call_arg_shapes(mod_id, import_target, text, tree, ch, mut call_shapes)
     }
 }
 
-priv fn iu_merge_shapes(mut dst: InferredUseShape, src: InferredUseShape) {
+priv fn iu_merge_call_shapes(mut dst: InferredUseShape, src: InferredUseShape) {
     for fnm in src.field_order {
         if src.fields.lookup(fnm) is .Some(sf) {
-            iu_record_field(mut dst, fnm, sf.kind, sf.is_method, sf.written)
+            // Fields absent at any call site widen to optional `.JsVal`.
+            let fkind: FieldSlotKind = if sf.seen_count < src.call_count { .JsVal } else { sf.kind }
+            iu_record_field(mut dst, fnm, fkind, sf.is_method, sf.written)
         }
     }
 }
@@ -346,6 +447,7 @@ priv fn iu_merge_shapes(mut dst: InferredUseShape, src: InferredUseShape) {
 priv fn iu_plan_or_reuse_shape(
     mut planner: ShapePlanner,
     mut said: SaidTypes,
+    mut method_seen: Map<str, Set<u64>>,
     name: str,
     sh: InferredUseShape,
 ) -> Option<u64> {
@@ -356,6 +458,7 @@ priv fn iu_plan_or_reuse_shape(
             defs.push((fnm.clone(), f.kind))
         }
     }
+    sp_sort_field_defs(mut defs)
     let tmp = sema_layout_shape(0u64, name, defs.clone(), false)
     let key = iu_canonical_shape_key(tmp)
     if said.canonical_shapes.lookup(key) is .Some(existing) {
@@ -363,7 +466,7 @@ priv fn iu_plan_or_reuse_shape(
     }
     let sid = planner.shapes.len()
     let layout = sema_layout_shape(sid, name, defs, false)
-    iu_register_shape_methods(mut said, sid, layout.fields)
+    iu_register_shape_methods(mut said, mut method_seen, sid, layout.fields)
     planner.shapes.push(move layout)
     said.canonical_shapes.insert(move key, sid)
     .Some(sid)
@@ -378,6 +481,7 @@ priv fn iu_infer_fn_node(
     call_shapes: Map<str, InferredUseShape>,
     mut planner: ShapePlanner,
     mut said: SaidTypes,
+    mut method_seen: Map<str, Set<u64>>,
     mut created: u64,
 ) {
     if created >= IU_MAX_SHAPES_PER_MOD { return }
@@ -409,11 +513,9 @@ priv fn iu_infer_fn_node(
     for (pidx, pnm) in params {
         let sh = uses.lookup(pnm) ?? InferredUseShape {}
         if !fn_name.is_empty() {
-            let ckey = fn_name.clone()
-            ckey.push("#")
-            ckey.push(std.text.show(pidx))
+            let ckey = iu_callee_key(mod_id, fn_name, pidx)
             if call_shapes.lookup(ckey) is .Some(csh) {
-                iu_merge_shapes(mut sh, csh)
+                iu_merge_call_shapes(mut sh, csh)
             }
         }
         if sh.field_order.is_empty() { continue }
@@ -422,7 +524,7 @@ priv fn iu_infer_fn_node(
         pkey.push(fn_name)
         pkey.push(":")
         pkey.push(pnm)
-        let sid_opt = iu_plan_or_reuse_shape(mut planner, mut said, pkey, sh)
+        let sid_opt = iu_plan_or_reuse_shape(mut planner, mut said, mut method_seen, pkey, sh)
         if sid_opt is .Some(sid) {
             created += 1u64
             if pidx < resolved.len() { resolved[pidx] = .Some(sid) }
@@ -445,6 +547,7 @@ priv fn iu_walk_fns(
     call_shapes: Map<str, InferredUseShape>,
     mut planner: ShapePlanner,
     mut said: SaidTypes,
+    mut method_seen: Map<str, Set<u64>>,
     mut created: u64,
 ) {
     let nk = jam_ts.node_kind(tree, node)
@@ -456,17 +559,17 @@ priv fn iu_walk_fns(
                 break
             }
         }
-        iu_infer_fn_node(mod_id, text, tree, node, fn_name, call_shapes, mut planner, mut said, mut created)
+        iu_infer_fn_node(mod_id, text, tree, node, fn_name, call_shapes, mut planner, mut said, mut method_seen, mut created)
     } else if nk == .VariableDeclaration && jam_ts.node_child_count(tree, node) >= 2u64 {
         let nm_n = jam_ts.node_child(tree, node, 0u64)
         let init = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, jam_ts.node_child_count(tree, node) - 1u64))
         let ik = jam_ts.node_kind(tree, init)
         if jam_ts.node_kind(tree, nm_n) == .Identifier && (ik is .FunctionExpression | .ArrowFunction) {
-            iu_infer_fn_node(mod_id, text, tree, init, jam_ts.node_spelling(text, tree, nm_n), call_shapes, mut planner, mut said, mut created)
+            iu_infer_fn_node(mod_id, text, tree, init, jam_ts.node_spelling(text, tree, nm_n), call_shapes, mut planner, mut said, mut method_seen, mut created)
         }
     }
     for ch in jam_ts.node_children(tree, node) {
-        iu_walk_fns(mod_id, text, tree, ch, call_shapes, mut planner, mut said, mut created)
+        iu_walk_fns(mod_id, text, tree, ch, call_shapes, mut planner, mut said, mut method_seen, mut created)
     }
 }
 
@@ -481,11 +584,34 @@ pub fn iu_infer_graph_uses(
     let said = said_types_new()
     let _ = iu_canonicalize_planner_shapes(mut planner, mut db, mut said)
 
-    // First pass: collect call-site object literal argument shapes across all modules.
+    // Pre-populate method_seen from already-registered methods_by_name.
+    let method_seen: Map<str, Set<u64>> = Map.new()
+    for mn in said.methods_by_name.keys() {
+        let s: Set<u64> = Set.new()
+        if said.methods_by_name.lookup(mn) is .Some(xs) {
+            for id in xs { s.insert(id) }
+        }
+        method_seen.insert(mn.clone(), move s)
+    }
+
+    // First pass: collect call-site argument shapes keyed by resolved (mod_id, callee_name, arg_idx).
     let call_shapes: Map<str, InferredUseShape> = Map.new()
-    for m in g.modules {
+    for mid in 0..g.modules.len() {
+        let m = g.modules[mid]
+        let import_target: Map<str, (u32, str)> = Map.new()
+        for imp in m.imports {
+            match imp {
+                ModGraphImport.Named { dep_id, imported_name, local_name, .. } => {
+                    import_target.insert(local_name.clone(), (dep_id, imported_name.clone()))
+                },
+                ModGraphImport.Default { dep_id, local_name, .. } => {
+                    import_target.insert(local_name.clone(), (dep_id, "default"))
+                },
+                _ => {},
+            }
+        }
         if m.parsed is .Some(parsed) {
-            iu_collect_call_arg_shapes(m.source, parsed.tree, parsed.root, mut call_shapes)
+            iu_collect_call_arg_shapes(mid.to_u32(), import_target, m.source, parsed.tree, parsed.root, mut call_shapes)
         }
     }
 
@@ -494,7 +620,7 @@ pub fn iu_infer_graph_uses(
         let m = g.modules[mid]
         if m.parsed is .Some(parsed) {
             let created: u64 = 0u64
-            iu_walk_fns(mid.to_u32(), m.source, parsed.tree, parsed.root, call_shapes, mut planner, mut said, mut created)
+            iu_walk_fns(mid.to_u32(), m.source, parsed.tree, parsed.root, call_shapes, mut planner, mut said, mut method_seen, mut created)
         }
     }
     move said
