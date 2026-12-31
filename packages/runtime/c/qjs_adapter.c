@@ -1660,6 +1660,24 @@ static int32_t finalize_qjs_response(JamRequestCtx *req, JSContext *js_ctx, JSVa
             if (cs) JS_FreeCString(js_ctx, cs);
         }
         JS_FreeValue(js_ctx, ct_v);
+        JSValue hw_v = JS_GetPropertyStr(js_ctx, desc, "headersWire");
+        if (!JS_IsException(hw_v) && !JS_IsUndefined(hw_v) && !JS_IsNull(hw_v)) {
+            const uint8_t *hptr = NULL;
+            size_t hlen = 0;
+            JSValue hkeep = JS_UNDEFINED;
+            if (extract_js_bytes(js_ctx, hw_v, &hptr, &hlen, &hkeep) == 0) {
+                if (hlen > 0u && hlen <= 16384u) {
+                    uint8_t *hcopy = arena_dup_bytes(req->arena, hptr, hlen);
+                    if (hcopy) { req->res_headers_ptr = hcopy; req->res_headers_len = hlen; }
+                }
+                JS_FreeValue(js_ctx, hkeep);
+            } else {
+                clear_exc(js_ctx);
+            }
+        } else {
+            clear_exc(js_ctx);
+        }
+        JS_FreeValue(js_ctx, hw_v);
         JSValue is_s = JS_GetPropertyStr(js_ctx, desc, "isStream");
         if (JS_IsException(is_s)) { JS_FreeValue(js_ctx, desc); capture_qjs_exception(req, js_ctx); return -6; }
         int is_stream = JS_ToBool(js_ctx, is_s) > 0;
@@ -1777,8 +1795,18 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     }
     JSValue res = JS_UNDEFINED;
     if (JS_IsFunction(js_ctx, qctx->dispatch_fn)) {
-        JSValue dargs[5] = { entry, fetch_fn, v_meth, v_url, v_body };
-        res = JS_Call(js_ctx, qctx->dispatch_fn, JS_UNDEFINED, 5, dargs);
+        JSValue v_hdrs = (req->req_headers_ptr && req->req_headers_len > 0u)
+            ? JS_NewArrayBufferCopy(js_ctx, req->req_headers_ptr, (size_t)req->req_headers_len)
+            : JS_UNDEFINED;
+        if (JS_IsException(v_hdrs)) {
+            JS_FreeValue(js_ctx, v_meth); JS_FreeValue(js_ctx, v_url); JS_FreeValue(js_ctx, v_body);
+            JS_FreeValue(js_ctx, fetch_fn); JS_FreeValue(js_ctx, entry);
+            capture_qjs_exception(req, js_ctx);
+            return -4;
+        }
+        JSValue dargs[6] = { entry, fetch_fn, v_meth, v_url, v_body, v_hdrs };
+        res = JS_Call(js_ctx, qctx->dispatch_fn, JS_UNDEFINED, 6, dargs);
+        JS_FreeValue(js_ctx, v_hdrs);
         JS_FreeValue(js_ctx, v_meth); JS_FreeValue(js_ctx, v_url); JS_FreeValue(js_ctx, v_body);
     } else {
         /* Minimal fallback for bare contexts without precompiled Web globals. */

@@ -2523,12 +2523,99 @@
       }
     };
     _setFnMeta(waitUntil, "waitUntil", 1);
-    const inboundDispatch = (entry: any, fetchFn: any, method: string, url: string, bodyStr: string): any => {
+    const encodeWireHeaders = (hSt: any): Uint8Array | undefined => {
+      if (!hSt || hSt.len === 0) return undefined;
+      if (hSt.len === 1 && hSt.items[0].name === "content-type") return undefined;
+      let total = 2;
+      const encs: any[] = [];
+      let count = 0;
+      for (let i = 0; i < hSt.len; i++) {
+        const nb = utf8Encode(hSt.items[i].name);
+        const vb = utf8Encode(hSt.items[i].value);
+        const nl = _taByteLength(nb);
+        const vl = _taByteLength(vb);
+        if (nl > 0xffff || vl > 0xffff || total + 4 + nl + vl > 16384 || count >= 0xffff) break;
+        encs[encs.length] = { nb, vb, nl, vl };
+        total += 4 + nl + vl;
+        count++;
+      }
+      if (count === 0) return undefined;
+      const buf = new _Uint8Array(total);
+      buf[0] = count & 0xff;
+      buf[1] = (count >>> 8) & 0xff;
+      let off = 2;
+      for (let i = 0; i < encs.length; i++) {
+        const e = encs[i];
+        buf[off++] = e.nl & 0xff;
+        buf[off++] = (e.nl >>> 8) & 0xff;
+        buf[off++] = e.vl & 0xff;
+        buf[off++] = (e.vl >>> 8) & 0xff;
+        if (e.nl > 0) { _taSet(buf, e.nb, off); off += e.nl; }
+        if (e.vl > 0) { _taSet(buf, e.vb, off); off += e.vl; }
+      }
+      return buf;
+    };
+    const decodeWireHeadersInto = (hSt: any, rawBuf: any): void => {
+      if (!_isArrayBuffer(rawBuf)) return;
+      const bytes = new _Uint8Array(rawBuf);
+      const blen = _taByteLength(bytes);
+      if (blen < 2) return;
+      const count = bytes[0] | (bytes[1] << 8);
+      let off = 2;
+      for (let i = 0; i < count; i++) {
+        if (off + 4 > blen) break;
+        const nlen = bytes[off] | (bytes[off + 1] << 8);
+        const vlen = bytes[off + 2] | (bytes[off + 3] << 8);
+        off += 4;
+        if (off + nlen + vlen > blen) break;
+        const name = utf8Decode(_taSubarray(bytes, off, off + nlen));
+        off += nlen;
+        const value = utf8Decode(_taSubarray(bytes, off, off + vlen));
+        off += vlen;
+        if (isValidHeaderName(name) && isValidHeaderValue(value)) {
+          _arrSet(hSt.items, hSt.len++, { name: asciiLower(name), value: normalizeHeaderValue(value) });
+        }
+      }
+    };
+    const inboundDispatch = (entry: any, fetchFn: any, method: string, url: string, bodyStr: string, reqHeadersBuf: any): any => {
+      const hdrs = createHeaders("none");
+      const hSt = _wmGet(_hdrState, hdrs);
+      if (hSt !== undefined && reqHeadersBuf !== undefined) {
+        decodeWireHeadersInto(hSt, reqHeadersBuf);
+      }
+      let bodyUsed = false;
+      const consumeBody = (): boolean => {
+        if (bodyUsed) return false;
+        bodyUsed = true;
+        return true;
+      };
       const req = _objectCreate(_ObjectProto);
       defData(req, "url", url);
       defData(req, "method", method);
       defData(req, "body", bodyStr);
-      defData(req, "headers", createHeaders("none"));
+      defData(req, "headers", hdrs);
+      _defineProperty(req, "bodyUsed", {
+        get: (): boolean => bodyUsed,
+        enumerable: true,
+        configurable: true,
+      });
+      defData(req, "text", (): any => {
+        if (!consumeBody()) return pReject(new _TypeError("Body has already been consumed."));
+        return pResolve(bodyStr);
+      });
+      defData(req, "json", (): any => {
+        if (!consumeBody()) return pReject(new _TypeError("Body has already been consumed."));
+        try {
+          return pResolve(_parseJSON(bodyStr));
+        } catch (e) {
+          return pReject(e);
+        }
+      });
+      defData(req, "arrayBuffer", (): any => {
+        if (!consumeBody()) return pReject(new _TypeError("Body has already been consumed."));
+        const bytes = utf8Encode(bodyStr);
+        return pResolve(cloneU8(bytes).buffer);
+      });
       const env = _objectCreate(null);
       const ctx = _objectCreate(_ObjectProto);
       _wsAdd(_ctxBrand, ctx);
@@ -2545,9 +2632,11 @@
         status = rSt.status > 0 ? rSt.status : 200;
         const hct = hdrGetInternal(rSt.headersState, "content-type");
         if (hct !== null && hct.length > 0) ct = hct;
+        const hw = encodeWireHeaders(rSt.headersState);
         const bo = rSt.bodyObj;
         out.status = status;
         out.ct = ct;
+        if (hw !== undefined) out.headersWire = hw;
         if (!bo) {
           out.body = "";
         } else if (bo.rawHint !== undefined) {
@@ -2575,6 +2664,8 @@
           if (hSt !== undefined) {
             const hct = hdrGetInternal(hSt, "content-type");
             if (hct !== null && hct.length > 0) ct = hct;
+            const hw = encodeWireHeaders(hSt);
+            if (hw !== undefined) out.headersWire = hw;
           } else {
             const getFn = hdrs.get;
             if (typeof getFn === "function") {
