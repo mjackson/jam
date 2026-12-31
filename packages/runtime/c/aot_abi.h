@@ -8,14 +8,13 @@
 extern "C" {
 #endif
 
-#define JAM_AOT_ABI_VERSION 4u
+#define JAM_AOT_ABI_VERSION 5u
 #define JAM_DEOPT_SENTINEL UINT64_MAX
 #define JAM_SHADOW_STACK_MAX 64u
-
-/* JamWorkerDescriptor.flags bits */
-#define JAM_WORKER_FLAG_PURE_AOT     (1u << 0) /* Worker uses zero QuickJS-NG ops/fallback */
-#define JAM_WORKER_FLAG_HAS_BYTECODE (1u << 1) /* fallback_js points to precompiled QJS bytecode */
-#define JAM_WORKER_FLAG_ESM_BUNDLE   (1u << 2) /* fallback_js is an ES module (JS_EVAL_TYPE_MODULE) */
+#define JAM_WORKER_FLAG_PURE_AOT     (1u << 0)
+#define JAM_WORKER_FLAG_HAS_BYTECODE (1u << 1)
+#define JAM_WORKER_FLAG_ESM_BUNDLE   (1u << 2)
+#define JAM_WORKER_FLAG_AOT_TOTAL    (1u << 4)
 
 typedef struct JamArena JamArena;
 typedef struct JamRequestCtx JamRequestCtx;
@@ -75,6 +74,9 @@ typedef struct JamSchedEvent {
 #define JAM_NO_SANITIZE_FUNCTION
 #endif
 
+typedef struct JamIcSlot { void *shape; uint32_t prop_idx; uint16_t kind; uint16_t proto_epoch; } JamIcSlot;
+typedef struct JamAotShapeDesc { uint32_t shape_id, field_count, byte_size, flags; const char *const *field_names; const uint8_t *field_kinds; const uint32_t *field_offsets; } JamAotShapeDesc;
+typedef int32_t (*JamModuleInitFn)(JamRequestCtx *ctx);
 typedef void (*JamAsyncResumeFn)(void *frame, uint32_t tag, uint64_t lo, uint64_t hi);
 typedef void (*JamWorkerInitFn)(const JamHostApi *api);
 typedef int32_t (*JamFetchStartFn)(JamRequestCtx *ctx);
@@ -290,10 +292,17 @@ struct JamHostApi {
         const uint8_t **out_ptr, uint64_t *out_len
     );
     uint64_t (*qjs_call_export)(JamRequestCtx *ctx, const uint8_t *name_ptr, uint64_t name_len, uint32_t argc, const uint64_t *argv); /* field 44 */
-    uint32_t (*suspend_fetch)(JamRequestCtx *ctx, const uint8_t *url_ptr, uint64_t url_len, /* field 45 */
-        const uint8_t *method_ptr, uint64_t method_len, const uint8_t *headers_ptr, uint64_t headers_len,
-        const uint8_t *body_ptr, uint64_t body_len, uint32_t timeout_ms,
-        void *frame, JamAsyncResumeFn resume_fn);
+    uint32_t (*suspend_fetch)(JamRequestCtx *ctx, const uint8_t *url_ptr, uint64_t url_len, const uint8_t *method_ptr, uint64_t method_len, const uint8_t *headers_ptr, uint64_t headers_len, const uint8_t *body_ptr, uint64_t body_len, uint32_t timeout_ms, void *frame, JamAsyncResumeFn resume_fn); /* 45 */
+    uint64_t (*aot_ic_get)(JamRequestCtx *ctx, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len); /* 46 */
+    int32_t (*aot_ic_set)(JamRequestCtx *ctx, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len, uint64_t val); /* 47 */
+    uint64_t (*aot_ic_call_method)(JamRequestCtx *ctx, uint32_t site_id, uint64_t recv, const uint8_t *name, uint64_t name_len, uint32_t argc, const uint64_t *argv); /* 48 */
+    uint64_t (*aot_obj_new)(JamRequestCtx *ctx, uint32_t shape_id); /* 49 */
+    uint64_t (*aot_closure_new)(JamRequestCtx *ctx, void *fn, void *env, int32_t arity); /* 50 */
+    uint64_t (*aot_jsval_dup)(JamRequestCtx *ctx, uint64_t val); /* 51 */
+    void (*aot_jsval_free)(JamRequestCtx *ctx, uint64_t val); /* 52 */
+    uint64_t (*aot_js_binop)(JamRequestCtx *ctx, uint32_t op, uint64_t lhs, uint64_t rhs); /* 53 */
+    uint64_t (*aot_js_unop)(JamRequestCtx *ctx, uint32_t op, uint64_t src); /* 54 */
+    uint64_t (*aot_js_call)(JamRequestCtx *ctx, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv); /* 55 */
 };
 
 /* Fixed-offset layout shared between C runtime and emitted LLVM IR. */
@@ -340,24 +349,15 @@ struct JamRequestCtx {
     /* Opaque wire headers: [u16 count]([u16 name_len][u16 val_len][name][val])* */
     const uint8_t *req_headers_ptr;        /* field 35 (offset 480) */
     uint64_t req_headers_len;              /* field 36 (offset 488) */
-    const uint8_t *res_headers_ptr;        /* field 37 (offset 496) */
-    uint64_t res_headers_len;              /* field 38 (offset 504) */
+    const uint8_t *res_headers_ptr; uint64_t res_headers_len; /* fields 37..38 (496, 504) */
+    JamIcSlot *ic_table; const JamAotShapeDesc *shape_table; /* fields 39..40 (512, 520) */
+    uint32_t ic_site_count; uint32_t shape_count; /* fields 41..42 (528, 532) */
 };
-
 typedef struct JamWorkerDescriptor {
-    uint32_t abi_version;
-    uint32_t flags;
-    const char *entry_name;
-    const JamFrameEntry *frames;
-    uint32_t frame_count;
-    JamWorkerInitFn init_fn;
-    JamFetchStartFn fetch_fn;
-    /* Optional QuickJS-NG fallback & dual-entry thunks (zero-initialized when unused) */
-    const char *fallback_js;
-    uint64_t fallback_js_len;
-    const JamQjsThunkEntry *qjs_thunks;
-    uint32_t qjs_thunk_count;
-    uint32_t reserved2;
+    uint32_t abi_version, flags; const char *entry_name; const JamFrameEntry *frames; uint32_t frame_count;
+    JamWorkerInitFn init_fn; JamFetchStartFn fetch_fn; const char *fallback_js; uint64_t fallback_js_len;
+    const JamQjsThunkEntry *qjs_thunks; uint32_t qjs_thunk_count, ic_site_count;
+    const JamAotShapeDesc *shape_table; uint32_t shape_count, reserved_v5; JamModuleInitFn module_init_fn;
 } JamWorkerDescriptor;
 
 /* Tier-2 per-request bump arena (O(1) reset between requests). */

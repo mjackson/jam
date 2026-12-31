@@ -2233,3 +2233,14 @@ int32_t jam_qjs_set_global_bytes(JamQjsContext *ctx, const uint8_t *name, size_t
     if (set_rc < 0) { clear_exc(ctx->ctx); return -3; }
     return 0;
 }
+/* ABI v5 forwarders (full JSValue/IC implementations land in Task 1.1). */
+uint64_t jam_qjs_bridge_aot_ic_get(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len) { (void)req; (void)site_id; (void)obj; (void)name; (void)name_len; return JAM_DEOPT_SENTINEL; }
+int32_t jam_qjs_bridge_aot_ic_set(JamRequestCtx *req, uint32_t site_id, uint64_t obj, const uint8_t *name, uint64_t name_len, uint64_t val) { (void)req; (void)site_id; (void)obj; (void)name; (void)name_len; (void)val; return -1; }
+uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id, uint64_t recv, const uint8_t *name, uint64_t name_len, uint32_t argc, const uint64_t *argv) { (void)req; (void)site_id; (void)recv; (void)name; (void)name_len; (void)argc; (void)argv; return JAM_DEOPT_SENTINEL; }
+uint64_t jam_qjs_bridge_aot_obj_new(JamRequestCtx *req, uint32_t shape_id) { (void)req; (void)shape_id; return JAM_DEOPT_SENTINEL; }
+uint64_t jam_qjs_bridge_aot_closure_new(JamRequestCtx *req, void *fn, void *env, int32_t arity) { (void)req; (void)fn; (void)env; (void)arity; return JAM_DEOPT_SENTINEL; }
+uint64_t jam_qjs_bridge_aot_jsval_dup(JamRequestCtx *req, uint64_t val) { (void)req; return val; }
+void jam_qjs_bridge_aot_jsval_free(JamRequestCtx *req, uint64_t val) { (void)req; (void)val; }
+uint64_t jam_qjs_bridge_aot_js_binop(JamRequestCtx *req, uint32_t op, uint64_t lhs, uint64_t rhs) { (void)req; (void)op; (void)lhs; (void)rhs; return JAM_DEOPT_SENTINEL; }
+uint64_t jam_qjs_bridge_aot_js_unop(JamRequestCtx *req, uint32_t op, uint64_t src) { (void)req; (void)op; (void)src; return JAM_DEOPT_SENTINEL; }
+uint64_t jam_qjs_bridge_aot_js_call(JamRequestCtx *req, uint64_t callee, uint64_t this_val, uint32_t argc, const uint64_t *argv) { (void)req; (void)callee; (void)this_val; (void)argc; (void)argv; return JAM_DEOPT_SENTINEL; }

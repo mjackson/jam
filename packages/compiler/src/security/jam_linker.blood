@@ -8,7 +8,7 @@ namespace jam_compiler
 pub const JAM_FORMAT_VERSION: u16 = 1u16
 pub const JAM_ARCH_X86_64: u16 = 0u16
 pub const JAM_ARCH_AARCH64: u16 = 1u16
-pub const JAM_ABI_VERSION: u32 = 4u32
+pub const JAM_ABI_VERSION: u32 = 5u32
 pub const JAM_HEADER_SIZE: u64 = 192u64
 pub const JAM_FRAME_SIZE: u64 = 20u64
 pub const JAM_THUNK_SIZE: u64 = 12u64
@@ -20,6 +20,7 @@ pub const JAM_WORKER_FLAG_PURE_AOT: u32 = 1u32
 pub const JAM_WORKER_FLAG_HAS_BYTECODE: u32 = 2u32
 pub const JAM_WORKER_FLAG_ESM_BUNDLE: u32 = 4u32
 pub const JAM_WORKER_FLAG_READS_REQ_HEADERS: u32 = 8u32
+pub const JAM_WORKER_FLAG_AOT_TOTAL: u32 = 16u32
 
 @derive(Copy, Eq)
 priv enum SecKind {
@@ -281,14 +282,19 @@ priv fn jl_i64_shr(a: i64, sh: u32) -> i64 {
     a >> sh.to_i64()
 }
 
-/// Streaming SHA-256 over a `JAM1` image with bytes `72..192` (`sha256`, `sig_flags`,
-/// `reserved`, `ed25519_sig`) treated as zero.
+/// Streaming SHA-256 over a `JAM1` image with bytes `72..108` (`sha256`, `sig_flags`)
+/// and `128..192` (`ed25519_sig`) treated as zero. ABI v5 metadata (`108..128`) is hashed.
 pub fn jam_image_sha256(data: [u8]) -> [u8; 32] {
     let h = std.crypto.Sha256.new()
-    let zeros: [u8; 120] = [0u8; 120]
+    let zeros_sig: [u8; 36] = [0u8; 36]
+    let zeros_ed: [u8; 64] = [0u8; 64]
     let head_len = if data.len() < 72 { data.len() } else { 72 }
     h.update(data[0..head_len])
-    h.update(zeros)
+    h.update(zeros_sig)
+    if data.len() >= 128 {
+        h.update(data[108..128])
+    }
+    h.update(zeros_ed)
     if data.len() > JAM_HEADER_SIZE {
         h.update(data[JAM_HEADER_SIZE..data.len()])
     }
@@ -838,7 +844,7 @@ priv fn assemble_jam_image(
         }
     }
 
-    // 3. Locate and decode JamWorkerDescriptor (80 bytes).
+    // 3. Locate and decode JamWorkerDescriptor (104 bytes, ABI v5).
     if !desc_sym.is_defined || desc_sym.is_bad || desc_sym.sec_idx >= secs.len() {
         return (.None, "missing required exported symbol 'jam_worker_descriptor'")
     }
@@ -846,7 +852,7 @@ priv fn assemble_jam_image(
     if desc_sec.kind != .Meta && desc_sec.kind != .Rodata {
         return (.None, "jam_worker_descriptor must live in read-only or relro section")
     }
-    if desc_sym.sec_off > desc_sec.size || desc_sec.size - desc_sym.sec_off < 80u64 {
+    if desc_sym.sec_off > desc_sec.size || desc_sec.size - desc_sym.sec_off < 104u64 {
         return (.None, "jam_worker_descriptor offset out of section bounds")
     }
     let desc_off = desc_sec.out_off + desc_sym.sec_off
@@ -854,12 +860,12 @@ priv fn assemble_jam_image(
         return (.None, "jam_worker_descriptor truncated")
     }
     if desc_abi != JAM_ABI_VERSION {
-        return (.None, "jam_worker_descriptor abi_version mismatch (expected 4)")
+        return (.None, "jam_worker_descriptor abi_version mismatch (expected 5)")
     }
     let desc_flags = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 4) ?? {
         return (.None, "jam_worker_descriptor truncated")
     }
-    if (desc_flags & 0xFFFFFFF0u32) != 0u32 {
+    if (desc_flags & 0xFFFFFFE0u32) != 0u32 {
         return (.None, "jam_worker_descriptor has unknown flags")
     }
     let frame_count = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 24) ?? {
@@ -871,9 +877,14 @@ priv fn assemble_jam_image(
     let thunk_count = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 72) ?? {
         return (.None, "jam_worker_descriptor truncated")
     }
-    // Ensure entire 80-byte struct fits.
-    let _ = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 76) ?? {
-        return (.None, "jam_worker_descriptor truncated (< 80 bytes)")
+    let ic_site_count = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 76) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    let shape_count = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 88) ?? {
+        return (.None, "jam_worker_descriptor truncated")
+    }
+    let _ = read_region_u32(meta_buf, rodata_buf, desc_sec.kind, desc_off + 100) ?? {
+        return (.None, "jam_worker_descriptor truncated (< 104 bytes)")
     }
 
     let consumed_relocs: Vec<u8> = Vec.with_capacity(relocs.len())
@@ -1027,6 +1038,33 @@ priv fn assemble_jam_image(
         }
     }
 
+    let shape_ro_off: u32 = JAM_NONE_U32
+    if shape_count > 0u32 {
+        let st = match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 80) {
+            .Resolved(t) => t,
+            .Invalid => { return (.None, "jam_worker_descriptor.shape_table relocation invalid") },
+            .Absent => { return (.None, "jam_worker_descriptor.shape_table pointer missing") },
+        }
+        if st.kind != .Rodata || st.off >= rodata_buf.len() {
+            return (.None, "jam_worker_descriptor.shape_table out of rodata bounds")
+        }
+        shape_ro_off = st.off.to_u32()
+    }
+    let module_init_fn_off: u32 = JAM_NONE_U32
+    match find_ptr_reloc(relocs, mut consumed_relocs, secs, syms, obj_bytes, is_macho, desc_sec.kind, desc_off + 96) {
+        .Resolved(mt) => {
+            if mt.kind != .Code || mt.off >= code_buf.len() {
+                return (.None, "jam_worker_descriptor.module_init_fn must point inside code section")
+            }
+            if arch == JAM_ARCH_AARCH64 && (mt.off & 3u64) != 0u64 {
+                return (.None, "jam_worker_descriptor.module_init_fn misaligned on aarch64")
+            }
+            module_init_fn_off = mt.off.to_u32()
+        },
+        .Invalid => { return (.None, "jam_worker_descriptor.module_init_fn relocation invalid") },
+        .Absent => {},
+    }
+
     // Reject any unconsumed relocation inside mapped .Rodata (would ship unpatched pointers!).
     for idx in 0..relocs.len() {
         let r = relocs[idx]
@@ -1071,8 +1109,15 @@ priv fn assemble_jam_image(
     jl_push_u32(mut out, thunks.len().to_u32())
     jl_push_u32(mut out, entry_name_ro_off)
     jl_push_u32(mut out, total_size.to_u32())
-    // Bytes 72..192: sha256 (32) + sig_flags (4) + reserved (20) + ed25519_sig (64)
-    for _ in 72..JAM_HEADER_SIZE { out.push(0u8) }
+    // Bytes 72..108: sha256 (32) + sig_flags (4)
+    for _ in 72..108u64 { out.push(0u8) }
+    // Bytes 108..124: ABI v5 metadata (ic_site_count, shape_ro_off, shape_count, module_init_fn_off)
+    jl_push_u32(mut out, ic_site_count)
+    jl_push_u32(mut out, if shape_count > 0u32 { shape_ro_off } else { 0u32 })
+    jl_push_u32(mut out, shape_count)
+    jl_push_u32(mut out, if module_init_fn_off != JAM_NONE_U32 { module_init_fn_off } else { 0u32 })
+    // Bytes 124..192: reserved (4) + ed25519_sig (64)
+    for _ in 124..JAM_HEADER_SIZE { out.push(0u8) }
 
     // Metadata tables
     for fr in frames {

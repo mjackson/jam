@@ -1568,6 +1568,34 @@ JS_EXTERN const char* JS_GetVersion(void);
 /* Integration point for quickjs-libc.c, not for public use. */
 JS_EXTERN uintptr_t js_std_cmd(int cmd, ...);
 
+/* Jam AOT v5 engine contract (AOTObject / CompiledShape / non-patching ICs). */
+typedef struct JSAotIcSlot {
+    void *shape;
+    uint32_t prop_idx;
+    uint16_t kind;
+    uint16_t proto_epoch;
+} JSAotIcSlot;
+
+typedef struct JSAotShapeDesc {
+    uint32_t shape_id;
+    uint32_t field_count;
+    uint32_t byte_size;
+    uint32_t flags;
+    const char *const *field_names;
+    const uint8_t *field_kinds;
+    const uint32_t *field_offsets;
+} JSAotShapeDesc;
+
+JS_EXTERN uint16_t JS_AotProtoEpoch(JSContext *ctx);
+JS_EXTERN JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name);
+JS_EXTERN int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val);
+JS_EXTERN JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv);
+JS_EXTERN JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc);
+JS_EXTERN JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic);
+JS_EXTERN JSValue JS_AotBinOp(JSContext *ctx, uint32_t op, JSValueConst lhs, JSValueConst rhs);
+JS_EXTERN JSValue JS_AotUnOp(JSContext *ctx, uint32_t op, JSValueConst src);
+JS_EXTERN JSValue JS_AotCall(JSContext *ctx, JSValueConst callee, JSValueConst this_val, int argc, JSValueConst *argv);
+
 #ifdef __cplusplus
 } /* extern "C" { */
 #endif

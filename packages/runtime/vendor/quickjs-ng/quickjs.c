@@ -66166,3 +66166,42 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef malloc
 #undef free
 #undef realloc
+
+/* Jam AOT v5 safe stubs (full implementations land in Stage 1 Task 1.1). */
+uint16_t JS_AotProtoEpoch(JSContext *ctx) {
+    (void)ctx;
+    return 0u;
+}
+JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name) {
+    (void)slot;
+    return name ? JS_GetPropertyStr(ctx, obj, name) : JS_UNDEFINED;
+}
+int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val) {
+    (void)slot;
+    return name ? JS_SetPropertyStr(ctx, obj, name, JS_DupValue(ctx, val)) : -1;
+}
+JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv) {
+    JSValue fn = JS_AotIcGet(ctx, slot, recv, name);
+    if (JS_IsException(fn)) return fn;
+    JSValue res = JS_Call(ctx, fn, recv, argc, argv);
+    JS_FreeValue(ctx, fn);
+    return res;
+}
+JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc) {
+    (void)shape_desc;
+    return JS_NewObject(ctx);
+}
+JSValue JS_AotClosureNew(JSContext *ctx, JSCClosure *fn, void *env, int arity, int magic) {
+    return fn ? JS_NewCClosure(ctx, fn, "", NULL, arity, magic, env) : JS_UNDEFINED;
+}
+JSValue JS_AotBinOp(JSContext *ctx, uint32_t op, JSValueConst lhs, JSValueConst rhs) {
+    (void)op; (void)lhs; (void)rhs;
+    return JS_ThrowInternalError(ctx, "AOT binop stub");
+}
+JSValue JS_AotUnOp(JSContext *ctx, uint32_t op, JSValueConst src) {
+    (void)op; (void)src;
+    return JS_ThrowInternalError(ctx, "AOT unop stub");
+}
+JSValue JS_AotCall(JSContext *ctx, JSValueConst callee, JSValueConst this_val, int argc, JSValueConst *argv) {
+    return JS_Call(ctx, callee, this_val, argc, argv);
+}

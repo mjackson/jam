@@ -1160,6 +1160,11 @@ static const JamHostApi g_default_host_api = {
     .web_aot_op = host_web_aot_op,
     .qjs_call_export = jam_qjs_bridge_call_export,
     .suspend_fetch = host_suspend_fetch,
+    .aot_ic_get = jam_qjs_bridge_aot_ic_get, .aot_ic_set = jam_qjs_bridge_aot_ic_set,
+    .aot_ic_call_method = jam_qjs_bridge_aot_ic_call_method, .aot_obj_new = jam_qjs_bridge_aot_obj_new,
+    .aot_closure_new = jam_qjs_bridge_aot_closure_new, .aot_jsval_dup = jam_qjs_bridge_aot_jsval_dup,
+    .aot_jsval_free = jam_qjs_bridge_aot_jsval_free, .aot_js_binop = jam_qjs_bridge_aot_js_binop,
+    .aot_js_unop = jam_qjs_bridge_aot_js_unop, .aot_js_call = jam_qjs_bridge_aot_js_call,
 };
 
 const JamHostApi *jam_host_api_default(void) {
@@ -1197,7 +1202,9 @@ _Static_assert(offsetof(JamHostApi, qjs_box_bool) == 328u, "JamHostApi.qjs_box_b
 _Static_assert(offsetof(JamHostApi, web_aot_op) == 336u, "JamHostApi.web_aot_op offset drift");
 _Static_assert(offsetof(JamHostApi, qjs_call_export) == 344u, "JamHostApi.qjs_call_export offset drift");
 _Static_assert(offsetof(JamHostApi, suspend_fetch) == 352u, "JamHostApi.suspend_fetch offset drift");
-_Static_assert(sizeof(JamHostApi) == 360u, "JamHostApi size drift");
+_Static_assert(sizeof(JamHostApi) == 440u, "JamHostApi size drift");
+_Static_assert(offsetof(JamHostApi, aot_ic_get) == 360u, "JamHostApi.aot_ic_get offset drift");
+_Static_assert(offsetof(JamHostApi, aot_js_call) == 432u, "JamHostApi.aot_js_call offset drift");
 _Static_assert(offsetof(JamRequestCtx, arena) == 0u, "JamRequestCtx.arena offset drift");
 _Static_assert(offsetof(JamRequestCtx, api) == 8u, "JamRequestCtx.api offset drift");
 _Static_assert(offsetof(JamRequestCtx, url_ptr) == 32u, "JamRequestCtx.url_ptr offset drift");
@@ -1212,7 +1219,9 @@ _Static_assert(offsetof(JamRequestCtx, req_headers_ptr) == 480u, "JamRequestCtx.
 _Static_assert(offsetof(JamRequestCtx, req_headers_len) == 488u, "JamRequestCtx.req_headers_len offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_ptr) == 496u, "JamRequestCtx.res_headers_ptr offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_len) == 504u, "JamRequestCtx.res_headers_len offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 512u, "JamRequestCtx size drift");
+_Static_assert(sizeof(JamRequestCtx) == 536u, "JamRequestCtx size drift");
+_Static_assert(offsetof(JamRequestCtx, ic_table) == 512u && offsetof(JamRequestCtx, shape_table) == 520u && offsetof(JamRequestCtx, ic_site_count) == 528u && offsetof(JamRequestCtx, shape_count) == 532u, "JamRequestCtx v5 offset drift");
+_Static_assert(sizeof(JamIcSlot) == 16u && sizeof(JamAotShapeDesc) == 40u, "Jam AOT v5 aux size drift");
 _Static_assert(offsetof(JamAotFetchReq, url_len) == 32u, "JamAotFetchReq.url_len offset drift");
 _Static_assert(sizeof(JamAotFetchReq) == 64u, "JamAotFetchReq size drift");
 _Static_assert(offsetof(JamSchedEvent, kind) == 0u, "JamSchedEvent.kind offset drift");
@@ -1227,4 +1236,4 @@ _Static_assert(offsetof(JamSchedEvent, hi) == 48u, "JamSchedEvent.hi offset drif
 _Static_assert(sizeof(JamSchedEvent) == 56u, "JamSchedEvent size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
-_Static_assert(sizeof(JamWorkerDescriptor) == 80u, "JamWorkerDescriptor size drift");
+_Static_assert(sizeof(JamWorkerDescriptor) == 104u && offsetof(JamWorkerDescriptor, ic_site_count) == 76u && offsetof(JamWorkerDescriptor, shape_table) == 80u && offsetof(JamWorkerDescriptor, shape_count) == 88u && offsetof(JamWorkerDescriptor, module_init_fn) == 96u, "JamWorkerDescriptor v5 drift");

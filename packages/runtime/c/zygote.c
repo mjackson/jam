@@ -623,6 +623,7 @@ struct JamWorkerRt {
     JamWorkerDescriptor owned_desc;
     JamFrameEntry *owned_frames;
     JamQjsThunkEntry *owned_thunks;
+    JamIcSlot *ic_table;
     uint8_t *image_base;
     size_t image_code_size;
     size_t image_map_len;
@@ -882,7 +883,7 @@ JamWorkerRt *jam_worker_rt_open(
 #endif
     size_t code_padded = jam_align_up_sz((size_t)code_size, 4096u);
     if (fmt_ver != 1u || arch != host_arch || abi_ver != JAM_AOT_ABI_VERSION ||
-        (flags & ~15u) != 0u || (uint64_t)total_file_size != file_len ||
+        (flags & ~31u) != 0u || (uint64_t)total_file_size != file_len ||
         code_file_off < JAM_IMAGE_HEADER_SIZE || (code_file_off & 4095u) != 0u ||
         code_size == 0u || code_padded == 0u ||
         (uint64_t)code_file_off + (uint64_t)code_padded != (uint64_t)rodata_file_off ||
@@ -904,12 +905,10 @@ JamWorkerRt *jam_worker_rt_open(
         close(artifact_fd);
         return NULL;
     }
-    for (size_t i = 108u; i < 128u; i++) {
-        if (hdr[i] != 0u) {
-            close(artifact_fd);
-            return NULL;
-        }
-    }
+    uint32_t ic_site_count = jam_rd_u32(hdr + 108), shape_ro_off = jam_rd_u32(hdr + 112), shape_count = jam_rd_u32(hdr + 116), mod_init_off = jam_rd_u32(hdr + 120);
+    if (ic_site_count > 65536u || shape_count > 65536u || (mod_init_off != 0u && mod_init_off != JAM_IMAGE_NONE_U32 && (mod_init_off >= code_size || (arch == 1u && (mod_init_off & 3u) != 0u)))) { close(artifact_fd); return NULL; }
+    if ((shape_count > 0u && (shape_ro_off == JAM_IMAGE_NONE_U32 || shape_ro_off >= rodata_size)) || (shape_count == 0u && shape_ro_off != 0u && shape_ro_off != JAM_IMAGE_NONE_U32)) { close(artifact_fd); return NULL; }
+    for (size_t i = 124u; i < 128u; i++) { if (hdr[i] != 0u) { close(artifact_fd); return NULL; } }
     if (sig_flags == 0u) {
         for (size_t i = 128u; i < 192u; i++) {
             if (hdr[i] != 0u) {
@@ -1132,7 +1131,13 @@ JamWorkerRt *jam_worker_rt_open(
     rt->owned_desc.fallback_js_len = (uint64_t)fallback_len;
     rt->owned_desc.qjs_thunks = rt->owned_thunks;
     rt->owned_desc.qjs_thunk_count = thunk_count;
-    rt->owned_desc.reserved2 = 0u;
+    rt->owned_desc.ic_site_count = ic_site_count;
+    rt->owned_desc.shape_table = NULL;
+    rt->owned_desc.shape_count = shape_count;
+    rt->owned_desc.reserved_v5 = 0u;
+    rt->owned_desc.module_init_fn = NULL;
+    if (mod_init_off != 0u && mod_init_off != JAM_IMAGE_NONE_U32) { void *mp = image_base + mod_init_off; memcpy(&rt->owned_desc.module_init_fn, &mp, sizeof(JamModuleInitFn)); }
+    if (ic_site_count > 0u) { rt->ic_table = (JamIcSlot *)calloc(ic_site_count, sizeof(JamIcSlot)); if (!rt->ic_table) { jam_worker_rt_close(rt, -1); return NULL; } }
 
     rt->desc = &rt->owned_desc;
     rt->api = jam_host_api_default();
@@ -1222,6 +1227,7 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
         jam_sched_outbox_free(rt->sched_outbox);
         free(rt->owned_thunks);
         free(rt->owned_frames);
+        free(rt->ic_table);
         if (rt->image_base && rt->image_map_len > 0u) {
             munmap(rt->image_base, rt->image_map_len);
         }
@@ -1307,6 +1313,10 @@ int32_t jam_worker_slot_init(
     rt->ctx.interrupt_flag = &g_worker_interrupt_flag;
     rt->ctx.stream_id = stream_id;
     rt->ctx.sched_outbox = rt->sched_outbox;
+    rt->ctx.ic_table = rt->ic_table;
+    rt->ctx.shape_table = rt->desc->shape_table;
+    rt->ctx.ic_site_count = rt->desc->ic_site_count;
+    rt->ctx.shape_count = rt->desc->shape_count;
     rt->ctx.req_headers_ptr = (const uint8_t *)"";
     rt->req_active = 1;
     return 0;
