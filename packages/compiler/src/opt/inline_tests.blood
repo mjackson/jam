@@ -1,0 +1,789 @@
+namespace jam_compiler
+
+// Unit tests for Stage 3.5: closure devirtualization, small helper inlining,
+// and Tier-2 flat env lowering (`packages/compiler/src/opt/inline.blood`).
+
+priv fn opt_inline_t_dyn_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+}
+
+priv fn opt_inline_t_i32_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_inline_t_empty_sum() -> SummaryDb {
+    SummaryDb {
+        summaries: Map.new(),
+        sccs: [],
+        fn_to_scc: Map.new(),
+        call_site_targets: Map.new(),
+        mod_cell_mutability: Map.new(),
+    }
+}
+
+priv fn opt_inline_t_empty_esc() -> EscapeDb {
+    EscapeDb {
+        fn_summaries: Map.new(),
+        allocs: Map.new(),
+        stack_count: 0u64,
+        arena_count: 0u64,
+        heap_count: 0u64,
+    }
+}
+
+priv fn opt_inline_t_make_fn(id: u64, name: str, param_count: u64, ret_ty: SsaType, ret_prov: TypeProvenance, ret_rc: RcOwnership) -> SsaFunc {
+    SsaFunc {
+        id,
+        name: name.clone(),
+        param_count,
+        ret_ty,
+        ret_prov,
+        ret_rc,
+    }
+}
+
+priv fn opt_inline_t_count_call_direct(f: SsaFunc) -> u64 {
+    let n: u64 = 0u64
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .CallDirect { .. } {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn opt_inline_t_count_call_indirect(f: SsaFunc) -> u64 {
+    let n: u64 = 0u64
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .CallIndirect { .. } {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn opt_inline_t_first_closure_tier(f: SsaFunc) -> Option<SsaAllocTier> {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .MakeClosure { tier, .. } {
+                return .Some(tier)
+            }
+        }
+    }
+    .None
+}
+
+priv fn opt_inline_t_assert_valid(m: SsaModule) {
+    let errs = verify_ssa_module(m)
+    assert(errs.is_empty())
+}
+
+// ---- 1. Closure devirtualization ----
+
+test "opt_inline_devirt_single_target_from_local_make_closure" {
+    let m = SsaModule { file_name: "/opt_inline_devirt_local.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    // fn 0: creates closure(1) with no captures, stores in non-param local 0,
+    // reloads it, and calls indirectly.
+    let main = opt_inline_t_make_fn(0u64, "main", 0u64, .I32, .Proven, .Unboxed)
+    main.locals.push(SsaLocal { name: "cb", ty: .Dynamic, prov: .Dynamic, rc: .Owned, tier: .QuickJsHeap })
+    let m0 = ssa_add_block(mut main, "entry")
+    let c = ssa_alloc_val(mut main)
+    let fref = ssa_alloc_val(mut main)
+    let u = ssa_alloc_val(mut main)
+    let x = ssa_alloc_val(mut main)
+    let r = ssa_alloc_val(mut main)
+    main.blocks[m0].insts.push(.MakeClosure { dst: c, fn_id: 1u64, captures: [], lambda_set_id: 1u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.StoreLocal { slot: 0u64, src: c })
+    main.blocks[m0].insts.push(.LoadLocal { dst: fref, slot: 0u64, tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].insts.push(.ConstUndef { dst: u })
+    main.blocks[m0].insts.push(.ConstI32 { dst: x, val: 5 })
+    main.blocks[m0].insts.push(.CallIndirect { dst: r, callee: fref, this_val: u, args: [x], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(r) }
+
+    // fn 1: recursive helper so we isolate devirtualization without inlining it away.
+    let target = opt_inline_t_make_fn(1u64, "rec_cb", 1u64, .I32, .Proven, .Unboxed)
+    let t0 = ssa_add_block(mut target, "entry")
+    let p0 = ssa_alloc_val(mut target)
+    let tr = ssa_alloc_val(mut target)
+    target.blocks[t0].params.push(SsaBlockParam { val: p0, ty: .I32, prov: .Proven, rc: .Unboxed })
+    target.blocks[t0].insts.push(.CallDirect { dst: tr, fn_id: 1u64, args: [p0], tv: opt_inline_t_i32_tv() })
+    target.blocks[t0].term = .Ret { val: .Some(tr) }
+
+    m.functions.push(move main)
+    m.functions.push(move target)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.devirtualized_calls == 1u64)
+    assert(stats.inlined_calls == 0u64)
+    // Both main -> rec_cb and rec_cb -> rec_cb are skipped as recursive.
+    assert(stats.skipped_recursive == 2u64)
+    assert(opt_inline_t_count_call_indirect(out.functions[0]) == 0u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 1u64)
+}
+
+test "opt_inline_devirt_single_target_from_sum_db" {
+    let m = SsaModule { file_name: "/opt_inline_devirt_sum.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    // fn 0: receives closure as param 0 (local def-use cannot prove it).
+    let caller = opt_inline_t_make_fn(0u64, "apply", 2u64, .I32, .Proven, .Unboxed)
+    let c0 = ssa_add_block(mut caller, "entry")
+    let cb = ssa_alloc_val(mut caller)
+    let arg = ssa_alloc_val(mut caller)
+    let u = ssa_alloc_val(mut caller)
+    let r = ssa_alloc_val(mut caller)
+    caller.blocks[c0].params.push(SsaBlockParam { val: cb, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    caller.blocks[c0].params.push(SsaBlockParam { val: arg, ty: .I32, prov: .Proven, rc: .Unboxed })
+    caller.blocks[c0].insts.push(.ConstUndef { dst: u })
+    // inst_idx 1 is CallIndirect.
+    caller.blocks[c0].insts.push(.CallIndirect { dst: r, callee: cb, this_val: u, args: [arg], tv: opt_inline_t_i32_tv() })
+    caller.blocks[c0].term = .Ret { val: .Some(r) }
+
+    // fn 1: small non-recursive adder (x + 10) -> should be BOTH devirtualized AND inlined!
+    let add10 = opt_inline_t_make_fn(1u64, "add10", 1u64, .I32, .Proven, .Unboxed)
+    let a0 = ssa_add_block(mut add10, "entry")
+    let ax = ssa_alloc_val(mut add10)
+    let c10 = ssa_alloc_val(mut add10)
+    let ar = ssa_alloc_val(mut add10)
+    add10.blocks[a0].params.push(SsaBlockParam { val: ax, ty: .I32, prov: .Proven, rc: .Unboxed })
+    add10.blocks[a0].insts.push(.ConstI32 { dst: c10, val: 10 })
+    add10.blocks[a0].insts.push(.BinOp { dst: ar, op: .Add, lhs: ax, rhs: c10, tv: opt_inline_t_i32_tv() })
+    add10.blocks[a0].term = .Ret { val: .Some(ar) }
+
+    m.functions.push(move caller)
+    m.functions.push(move add10)
+    opt_inline_t_assert_valid(m)
+
+    let sum_db = opt_inline_t_empty_sum()
+    sum_db.call_site_targets.insert(ipa_site_key(0u64, 0u64, 1u64), ipa_sum_closure_singleton(1u64))
+
+    let (out, stats) = opt_inline_module(m, sum_db, opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.devirtualized_calls == 1u64)
+    assert(stats.inlined_calls == 1u64)
+    assert(opt_inline_t_count_call_indirect(out.functions[0]) == 0u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 0u64)
+}
+
+test "opt_inline_devirt_preserves_multi_target_unknown_and_incompatible" {
+    let m = SsaModule { file_name: "/opt_inline_devirt_skip.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 2u64, .Dynamic, .Dynamic, .Owned)
+    let m0 = ssa_add_block(mut main, "entry")
+    let b_then = ssa_add_block(mut main, "then_b")
+    let b_else = ssa_add_block(mut main, "else_b")
+    let b_merge = ssa_add_block(mut main, "merge_b")
+
+    let cond = ssa_alloc_val(mut main)
+    let p_unk = ssa_alloc_val(mut main)
+    let cap_v = ssa_alloc_val(mut main)
+    let c_cap = ssa_alloc_val(mut main)
+    let c_this = ssa_alloc_val(mut main)
+    let c_async = ssa_alloc_val(mut main)
+    let c_arity = ssa_alloc_val(mut main)
+    let c_multi_sum = ssa_alloc_val(mut main)
+    let u = ssa_alloc_val(mut main)
+    let r1 = ssa_alloc_val(mut main)
+    let r2 = ssa_alloc_val(mut main)
+    let r3 = ssa_alloc_val(mut main)
+    let r4 = ssa_alloc_val(mut main)
+    let r5 = ssa_alloc_val(mut main)
+    let r6 = ssa_alloc_val(mut main)
+    let c_a = ssa_alloc_val(mut main)
+    let c_b = ssa_alloc_val(mut main)
+    let c_merged = ssa_alloc_val(mut main)
+    let r7 = ssa_alloc_val(mut main)
+
+    main.blocks[m0].params.push(SsaBlockParam { val: cond, ty: .Bool, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].params.push(SsaBlockParam { val: p_unk, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    main.blocks[m0].insts.push(.ConstUndef { dst: u })
+    main.blocks[m0].insts.push(.ConstI32 { dst: cap_v, val: 1 })
+    // 1. Unknown param closure.
+    main.blocks[m0].insts.push(.CallIndirect { dst: r1, callee: p_unk, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    // 2. Closure with non-empty capture.
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_cap, fn_id: 1u64, captures: [cap_v], lambda_set_id: 1u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.CallIndirect { dst: r2, callee: c_cap, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    // 3. Closure with has_this = true.
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_this, fn_id: 2u64, captures: [], lambda_set_id: 2u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.CallIndirect { dst: r3, callee: c_this, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    // 4. Async closure target.
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_async, fn_id: 3u64, captures: [], lambda_set_id: 3u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.CallIndirect { dst: r4, callee: c_async, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    // 5. Arity mismatch (passes 0 args to 1-param target).
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_arity, fn_id: 4u64, captures: [], lambda_set_id: 4u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.CallIndirect { dst: r5, callee: c_arity, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    // 6. Local single def overridden by multi-target sum_db.
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_multi_sum, fn_id: 5u64, captures: [], lambda_set_id: 5u64, tier: .QuickJsHeap })
+    // inst_idx = 12 in m0
+    main.blocks[m0].insts.push(.CallIndirect { dst: r6, callee: c_multi_sum, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].term = .CondBr { cond, then_bb: b_then, then_args: [], else_bb: b_else, else_args: [] }
+
+    // 7. Branch merge between fn 5 and fn 6 -> polymorphic local merge.
+    main.blocks[b_then].insts.push(.MakeClosure { dst: c_a, fn_id: 5u64, captures: [], lambda_set_id: 5u64, tier: .QuickJsHeap })
+    main.blocks[b_then].term = .Br { target: b_merge, args: [c_a] }
+    main.blocks[b_else].insts.push(.MakeClosure { dst: c_b, fn_id: 6u64, captures: [], lambda_set_id: 6u64, tier: .QuickJsHeap })
+    main.blocks[b_else].term = .Br { target: b_merge, args: [c_b] }
+    main.blocks[b_merge].params.push(SsaBlockParam { val: c_merged, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    main.blocks[b_merge].insts.push(.CallIndirect { dst: r7, callee: c_merged, this_val: u, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[b_merge].term = .Ret { val: .Some(r7) }
+
+    // fn 1: captures = 1
+    let f1 = opt_inline_t_make_fn(1u64, "cap", 0u64, .Dynamic, .Dynamic, .Owned)
+    f1.capture_count = 1u64
+    let f1b = ssa_add_block(mut f1, "entry")
+    f1.blocks[f1b].term = .Ret { val: .None }
+
+    // fn 2: has_this = true
+    let f2 = opt_inline_t_make_fn(2u64, "with_this", 0u64, .Dynamic, .Dynamic, .Owned)
+    f2.has_this = true
+    let f2b = ssa_add_block(mut f2, "entry")
+    f2.blocks[f2b].term = .Ret { val: .None }
+
+    // fn 3: is_async = true
+    let f3 = opt_inline_t_make_fn(3u64, "async_fn", 0u64, .Dynamic, .Dynamic, .Owned)
+    f3.is_async = true
+    let f3b = ssa_add_block(mut f3, "entry")
+    f3.blocks[f3b].term = .Ret { val: .None }
+
+    // fn 4: param_count = 1
+    let f4 = opt_inline_t_make_fn(4u64, "one_arg", 1u64, .Dynamic, .Dynamic, .Owned)
+    let f4b = ssa_add_block(mut f4, "entry")
+    let f4p = ssa_alloc_val(mut f4)
+    f4.blocks[f4b].params.push(SsaBlockParam { val: f4p, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+    f4.blocks[f4b].term = .Ret { val: .Some(f4p) }
+
+    // fn 5 & fn 6: plain zero-arg helpers
+    let f5 = opt_inline_t_make_fn(5u64, "h5", 0u64, .Dynamic, .Dynamic, .Owned)
+    let f5b = ssa_add_block(mut f5, "entry")
+    f5.blocks[f5b].term = .Ret { val: .None }
+
+    let f6 = opt_inline_t_make_fn(6u64, "h6", 0u64, .Dynamic, .Dynamic, .Owned)
+    let f6b = ssa_add_block(mut f6, "entry")
+    f6.blocks[f6b].term = .Ret { val: .None }
+
+    m.functions.push(move main)
+    m.functions.push(move f1)
+    m.functions.push(move f2)
+    m.functions.push(move f3)
+    m.functions.push(move f4)
+    m.functions.push(move f5)
+    m.functions.push(move f6)
+    opt_inline_t_assert_valid(m)
+
+    let sum_db = opt_inline_t_empty_sum()
+    sum_db.call_site_targets.insert(ipa_site_key(0u64, 0u64, 12u64), .Known { fn_ids: [5u64, 6u64] })
+
+    let (out, stats) = opt_inline_module(m, sum_db, opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.devirtualized_calls == 0u64)
+    assert(opt_inline_t_count_call_indirect(out.functions[0]) == 7u64)
+}
+
+// ---- 2. Small non-recursive helper inlining ----
+
+test "opt_inline_small_helper_value_and_local_slot_isolation" {
+    let m = SsaModule { file_name: "/opt_inline_slots.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    // fn 0 uses local slot 0 (Str), calls helper fn 1 which also uses local slot 0 (I32).
+    let main = opt_inline_t_make_fn(0u64, "main", 1u64, .I32, .Proven, .Unboxed)
+    main.locals.push(SsaLocal { name: "x", ty: .Str, prov: .Proven, rc: .Owned, tier: .Stack })
+    let m0 = ssa_add_block(mut main, "entry")
+    let p_in = ssa_alloc_val(mut main)
+    let call_r = ssa_alloc_val(mut main)
+    let c2 = ssa_alloc_val(mut main)
+    let final_r = ssa_alloc_val(mut main)
+    main.blocks[m0].params.push(SsaBlockParam { val: p_in, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].insts.push(.CallDirect { dst: call_r, fn_id: 1u64, args: [p_in], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].insts.push(.ConstI32 { dst: c2, val: 2 })
+    main.blocks[m0].insts.push(.BinOp { dst: final_r, op: .Mul, lhs: call_r, rhs: c2, tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(final_r) }
+
+    let helper = opt_inline_t_make_fn(1u64, "inc_local", 1u64, .I32, .Proven, .Unboxed)
+    helper.locals.push(SsaLocal { name: "tmp", ty: .I32, prov: .Proven, rc: .Unboxed, tier: .Stack })
+    let h0 = ssa_add_block(mut helper, "entry")
+    let hp = ssa_alloc_val(mut helper)
+    let hl = ssa_alloc_val(mut helper)
+    let hc1 = ssa_alloc_val(mut helper)
+    let hsum = ssa_alloc_val(mut helper)
+    helper.blocks[h0].params.push(SsaBlockParam { val: hp, ty: .I32, prov: .Proven, rc: .Unboxed })
+    helper.blocks[h0].insts.push(.StoreLocal { slot: 0u64, src: hp })
+    helper.blocks[h0].insts.push(.LoadLocal { dst: hl, slot: 0u64, tv: opt_inline_t_i32_tv() })
+    helper.blocks[h0].insts.push(.ConstI32 { dst: hc1, val: 1 })
+    helper.blocks[h0].insts.push(.BinOp { dst: hsum, op: .Add, lhs: hl, rhs: hc1, tv: opt_inline_t_i32_tv() })
+    helper.blocks[h0].term = .Ret { val: .Some(hsum) }
+
+    m.functions.push(move main)
+    m.functions.push(move helper)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls == 1u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 0u64)
+    // Caller local 0 stayed untouched; callee local was appended at slot 1.
+    assert(out.functions[0].locals.len() == 2u64)
+    assert(out.functions[0].locals[0].ty == .Str)
+    assert(out.functions[0].locals[1].ty == .I32)
+    let remapped_slot_ok = false
+    for b in out.functions[0].blocks {
+        for inst in b.insts {
+            if inst is .StoreLocal { slot, .. } {
+                assert(slot == 1u64)
+                remapped_slot_ok = true
+            }
+            if inst is .LoadLocal { slot, .. } {
+                assert(slot == 1u64)
+            }
+        }
+    }
+    assert(remapped_slot_ok)
+}
+
+test "opt_inline_multi_block_diamond_callee" {
+    let m = SsaModule { file_name: "/opt_inline_diamond.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 2u64, .I32, .Proven, .Unboxed)
+    let m0 = ssa_add_block(mut main, "entry")
+    let pa = ssa_alloc_val(mut main)
+    let pb = ssa_alloc_val(mut main)
+    let res = ssa_alloc_val(mut main)
+    main.blocks[m0].params.push(SsaBlockParam { val: pa, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].params.push(SsaBlockParam { val: pb, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].insts.push(.CallDirect { dst: res, fn_id: 1u64, args: [pa, pb], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(res) }
+
+    // fn 1: max(a, b) with CondBr returning from both arms.
+    let max_fn = opt_inline_t_make_fn(1u64, "max", 2u64, .I32, .Proven, .Unboxed)
+    let h0 = ssa_add_block(mut max_fn, "entry")
+    let h_then = ssa_add_block(mut max_fn, "then")
+    let h_else = ssa_add_block(mut max_fn, "else")
+    let ha = ssa_alloc_val(mut max_fn)
+    let hb = ssa_alloc_val(mut max_fn)
+    let cmp = ssa_alloc_val(mut max_fn)
+    max_fn.blocks[h0].params.push(SsaBlockParam { val: ha, ty: .I32, prov: .Proven, rc: .Unboxed })
+    max_fn.blocks[h0].params.push(SsaBlockParam { val: hb, ty: .I32, prov: .Proven, rc: .Unboxed })
+    max_fn.blocks[h0].insts.push(.BinOp { dst: cmp, op: .Gt, lhs: ha, rhs: hb, tv: SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed } })
+    max_fn.blocks[h0].term = .CondBr { cond: cmp, then_bb: h_then, then_args: [], else_bb: h_else, else_args: [] }
+    max_fn.blocks[h_then].term = .Ret { val: .Some(ha) }
+    max_fn.blocks[h_else].term = .Ret { val: .Some(hb) }
+
+    m.functions.push(move main)
+    m.functions.push(move max_fn)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls == 1u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 0u64)
+    // Original entry + 3 callee blocks + 1 continuation block = 5 blocks.
+    assert(out.functions[0].blocks.len() == 5u64)
+}
+
+test "opt_inline_nested_depth_inlining" {
+    let m = SsaModule { file_name: "/opt_inline_nested.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 1u64, .I32, .Proven, .Unboxed)
+    let m0 = ssa_add_block(mut main, "entry")
+    let mx = ssa_alloc_val(mut main)
+    let mr = ssa_alloc_val(mut main)
+    main.blocks[m0].params.push(SsaBlockParam { val: mx, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].insts.push(.CallDirect { dst: mr, fn_id: 1u64, args: [mx], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(mr) }
+
+    let f1 = opt_inline_t_make_fn(1u64, "wrap", 1u64, .I32, .Proven, .Unboxed)
+    let b1 = ssa_add_block(mut f1, "entry")
+    let x1 = ssa_alloc_val(mut f1)
+    let r1 = ssa_alloc_val(mut f1)
+    f1.blocks[b1].params.push(SsaBlockParam { val: x1, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f1.blocks[b1].insts.push(.CallDirect { dst: r1, fn_id: 2u64, args: [x1], tv: opt_inline_t_i32_tv() })
+    f1.blocks[b1].term = .Ret { val: .Some(r1) }
+
+    let f2 = opt_inline_t_make_fn(2u64, "leaf", 1u64, .I32, .Proven, .Unboxed)
+    let b2 = ssa_add_block(mut f2, "entry")
+    let x2 = ssa_alloc_val(mut f2)
+    let c1 = ssa_alloc_val(mut f2)
+    let r2 = ssa_alloc_val(mut f2)
+    f2.blocks[b2].params.push(SsaBlockParam { val: x2, ty: .I32, prov: .Proven, rc: .Unboxed })
+    f2.blocks[b2].insts.push(.ConstI32 { dst: c1, val: 1 })
+    f2.blocks[b2].insts.push(.BinOp { dst: r2, op: .Add, lhs: x2, rhs: c1, tv: opt_inline_t_i32_tv() })
+    f2.blocks[b2].term = .Ret { val: .Some(r2) }
+
+    m.functions.push(move main)
+    m.functions.push(move f1)
+    m.functions.push(move f2)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls >= 2u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 0u64)
+    assert(opt_inline_t_count_call_direct(out.functions[1]) == 0u64)
+}
+
+test "opt_inline_void_ret_and_caller_unwind_target" {
+    let m = SsaModule { file_name: "/opt_inline_void_unwind.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 0u64, .Dynamic, .Dynamic, .Owned)
+    let m0 = ssa_add_block(mut main, "entry")
+    let m_catch = ssa_add_block(mut main, "catch")
+    let r = ssa_alloc_val(mut main)
+    let err_v = ssa_alloc_val(mut main)
+    main.blocks[m0].unwind_target = .Some(m_catch)
+    main.blocks[m0].insts.push(.CallDirect { dst: r, fn_id: 1u64, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(r) }
+    main.blocks[m_catch].insts.push(.CatchVal { dst: err_v })
+    main.blocks[m_catch].term = .Ret { val: .Some(err_v) }
+
+    let noop = opt_inline_t_make_fn(1u64, "noop", 0u64, .Undefined, .Proven, .Unboxed)
+    let h0 = ssa_add_block(mut noop, "entry")
+    noop.blocks[h0].term = .Ret { val: .None }
+
+    m.functions.push(move main)
+    m.functions.push(move noop)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls == 1u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 0u64)
+    // Cloned callee block and continuation block inherit caller's unwind target.
+    for b in out.functions[0].blocks {
+        if b.id != m_catch {
+            assert(b.unwind_target == .Some(m_catch))
+        }
+    }
+}
+
+// ---- 3. Rejection tests: recursion, budget, effects, provenance ----
+
+test "opt_inline_skips_recursive_and_mutual_recursive" {
+    let m = SsaModule { file_name: "/opt_inline_rec.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 1u64, .I32, .Proven, .Unboxed)
+    let m0 = ssa_add_block(mut main, "entry")
+    let px = ssa_alloc_val(mut main)
+    let r1 = ssa_alloc_val(mut main)
+    let r2 = ssa_alloc_val(mut main)
+    main.blocks[m0].params.push(SsaBlockParam { val: px, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].insts.push(.CallDirect { dst: r1, fn_id: 1u64, args: [px], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].insts.push(.CallDirect { dst: r2, fn_id: 2u64, args: [px], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(r1) }
+
+    // fn 1: self-recursive.
+    let self_rec = opt_inline_t_make_fn(1u64, "self_rec", 1u64, .I32, .Proven, .Unboxed)
+    let s0 = ssa_add_block(mut self_rec, "entry")
+    let sp = ssa_alloc_val(mut self_rec)
+    let sr = ssa_alloc_val(mut self_rec)
+    self_rec.blocks[s0].params.push(SsaBlockParam { val: sp, ty: .I32, prov: .Proven, rc: .Unboxed })
+    self_rec.blocks[s0].insts.push(.CallDirect { dst: sr, fn_id: 1u64, args: [sp], tv: opt_inline_t_i32_tv() })
+    self_rec.blocks[s0].term = .Ret { val: .Some(sr) }
+
+    // fn 2 <-> fn 3: mutually recursive.
+    let mut_a = opt_inline_t_make_fn(2u64, "mut_a", 1u64, .I32, .Proven, .Unboxed)
+    let a0 = ssa_add_block(mut mut_a, "entry")
+    let ap = ssa_alloc_val(mut mut_a)
+    let ar = ssa_alloc_val(mut mut_a)
+    mut_a.blocks[a0].params.push(SsaBlockParam { val: ap, ty: .I32, prov: .Proven, rc: .Unboxed })
+    mut_a.blocks[a0].insts.push(.CallDirect { dst: ar, fn_id: 3u64, args: [ap], tv: opt_inline_t_i32_tv() })
+    mut_a.blocks[a0].term = .Ret { val: .Some(ar) }
+
+    let mut_b = opt_inline_t_make_fn(3u64, "mut_b", 1u64, .I32, .Proven, .Unboxed)
+    let b0 = ssa_add_block(mut mut_b, "entry")
+    let bp = ssa_alloc_val(mut mut_b)
+    let br = ssa_alloc_val(mut mut_b)
+    mut_b.blocks[b0].params.push(SsaBlockParam { val: bp, ty: .I32, prov: .Proven, rc: .Unboxed })
+    mut_b.blocks[b0].insts.push(.CallDirect { dst: br, fn_id: 2u64, args: [bp], tv: opt_inline_t_i32_tv() })
+    mut_b.blocks[b0].term = .Ret { val: .Some(br) }
+
+    m.functions.push(move main)
+    m.functions.push(move self_rec)
+    m.functions.push(move mut_a)
+    m.functions.push(move mut_b)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls == 0u64)
+    assert(stats.skipped_recursive >= 2u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 2u64)
+}
+
+test "opt_inline_skips_budget_exceeded" {
+    let m = SsaModule { file_name: "/opt_inline_budget.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 0u64, .I32, .Proven, .Unboxed)
+    let m0 = ssa_add_block(mut main, "entry")
+    let r = ssa_alloc_val(mut main)
+    main.blocks[m0].insts.push(.CallDirect { dst: r, fn_id: 1u64, args: [], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(r) }
+
+    // fn 1 exceeds OPT_INLINE_MAX_CALLEE_INSTS (32).
+    let big = opt_inline_t_make_fn(1u64, "big", 0u64, .I32, .Proven, .Unboxed)
+    let b0 = ssa_add_block(mut big, "entry")
+    let acc = ssa_alloc_val(mut big)
+    big.blocks[b0].insts.push(.ConstI32 { dst: acc, val: 0 })
+    for i in 0..40 {
+        let _ = i
+        let c = ssa_alloc_val(mut big)
+        let n = ssa_alloc_val(mut big)
+        big.blocks[b0].insts.push(.ConstI32 { dst: c, val: 1 })
+        big.blocks[b0].insts.push(.BinOp { dst: n, op: .Add, lhs: acc, rhs: c, tv: opt_inline_t_i32_tv() })
+        acc = n
+    }
+    big.blocks[b0].term = .Ret { val: .Some(acc) }
+
+    m.functions.push(move main)
+    m.functions.push(move big)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls == 0u64)
+    assert(stats.skipped_budget == 1u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 1u64)
+}
+
+test "opt_inline_skips_eval_async_generator_and_prov_mismatch" {
+    let m = SsaModule { file_name: "/opt_inline_effects.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 0u64, .Dynamic, .Dynamic, .Owned)
+    let m0 = ssa_add_block(mut main, "entry")
+    let r1 = ssa_alloc_val(mut main)
+    let r2 = ssa_alloc_val(mut main)
+    let r3 = ssa_alloc_val(mut main)
+    let r4 = ssa_alloc_val(mut main)
+    let r5 = ssa_alloc_val(mut main)
+    main.blocks[m0].insts.push(.CallDirect { dst: r1, fn_id: 1u64, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].insts.push(.CallDirect { dst: r2, fn_id: 2u64, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].insts.push(.CallDirect { dst: r3, fn_id: 3u64, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].insts.push(.CallDirect { dst: r4, fn_id: 4u64, args: [], tv: opt_inline_t_dyn_tv() })
+    // Call site claims Proven I32, callee returns Dynamic -> must NOT inline!
+    main.blocks[m0].insts.push(.CallDirect { dst: r5, fn_id: 5u64, args: [], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(r1) }
+
+    // fn 1: EvalDynamic
+    let ev = opt_inline_t_make_fn(1u64, "ev", 0u64, .Dynamic, .Dynamic, .Owned)
+    let eb = ssa_add_block(mut ev, "entry")
+    let es = ssa_alloc_val(mut ev)
+    let er = ssa_alloc_val(mut ev)
+    ev.blocks[eb].insts.push(.ConstStr { dst: es, str_id: 0u64 })
+    ev.blocks[eb].insts.push(.EvalDynamic { dst: er, code: es })
+    ev.blocks[eb].term = .Ret { val: .Some(er) }
+
+    // fn 2: async
+    let af = opt_inline_t_make_fn(2u64, "af", 0u64, .Dynamic, .Dynamic, .Owned)
+    af.is_async = true
+    let ab = ssa_add_block(mut af, "entry")
+    af.blocks[ab].term = .Ret { val: .None }
+
+    // fn 3: generator
+    let gf = opt_inline_t_make_fn(3u64, "gf", 0u64, .Dynamic, .Dynamic, .Owned)
+    gf.is_generator = true
+    let gb = ssa_add_block(mut gf, "entry")
+    gf.blocks[gb].term = .Ret { val: .None }
+
+    // fn 4: Throw
+    let tf = opt_inline_t_make_fn(4u64, "tf", 0u64, .Dynamic, .Dynamic, .Owned)
+    let tb = ssa_add_block(mut tf, "entry")
+    let tv = ssa_alloc_val(mut tf)
+    tf.blocks[tb].insts.push(.ConstStr { dst: tv, str_id: 0u64 })
+    tf.blocks[tb].term = .Throw { val: tv }
+
+    // fn 5: returns Dynamic (provenance mismatch against Proven I32 call site)
+    let df = opt_inline_t_make_fn(5u64, "df", 0u64, .Dynamic, .Dynamic, .Owned)
+    let db = ssa_add_block(mut df, "entry")
+    let dv = ssa_alloc_val(mut df)
+    df.blocks[db].insts.push(.NewObject { dst: dv })
+    df.blocks[db].term = .Ret { val: .Some(dv) }
+
+    let _ = ssa_intern_string(mut m, "1+1")
+    m.functions.push(move main)
+    m.functions.push(move ev)
+    m.functions.push(move af)
+    m.functions.push(move gf)
+    m.functions.push(move tf)
+    m.functions.push(move df)
+    opt_inline_t_assert_valid(m)
+
+    let (out, stats) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out)
+    assert(stats.inlined_calls == 0u64)
+    assert(stats.skipped_effects == 5u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 5u64)
+}
+
+// ---- 4. Tier-2 flat env lowering ----
+
+test "opt_inline_flat_env_lowering_escape_tiers" {
+    let m = SsaModule { file_name: "/opt_inline_env.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    // fn 0 (entry):
+    //   - creates local non-escaping closure (fn 3) -> Stack
+    //   - creates escaping closure (fn 3) and returns it from entry -> GlobalEscape -> QuickJsHeap
+    //   - calls internal helper fn 1 which returns a closure (fn 3) -> ArgEscape -> RequestArena (NEVER Stack)
+    let main = opt_inline_t_make_fn(0u64, "main", 0u64, .Dynamic, .Dynamic, .Owned)
+    let m0 = ssa_add_block(mut main, "entry")
+    let c_local = ssa_alloc_val(mut main)
+    let c_arg_ret = ssa_alloc_val(mut main)
+    let c_global = ssa_alloc_val(mut main)
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_local, fn_id: 3u64, captures: [], lambda_set_id: 3u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.CallDirect { dst: c_arg_ret, fn_id: 1u64, args: [], tv: opt_inline_t_dyn_tv() })
+    main.blocks[m0].insts.push(.MakeClosure { dst: c_global, fn_id: 3u64, captures: [], lambda_set_id: 3u64, tier: .QuickJsHeap })
+    main.blocks[m0].term = .Ret { val: .Some(c_global) }
+
+    // fn 1 (internal, non-exported): returns a closure used locally by main (ArgEscape -> RequestArena).
+    let make_arg = opt_inline_t_make_fn(1u64, "make_arg", 0u64, .Dynamic, .Dynamic, .Owned)
+    let a0 = ssa_add_block(mut make_arg, "entry")
+    let c_arg = ssa_alloc_val(mut make_arg)
+    make_arg.blocks[a0].insts.push(.MakeClosure { dst: c_arg, fn_id: 3u64, captures: [], lambda_set_id: 3u64, tier: .QuickJsHeap })
+    make_arg.blocks[a0].term = .Ret { val: .Some(c_arg) }
+
+    // fn 2 (exported): returns closure globally (GlobalEscape -> QuickJsHeap).
+    let exp = opt_inline_t_make_fn(2u64, "exp", 0u64, .Dynamic, .Dynamic, .Owned)
+    exp.is_exported = true
+    let e0 = ssa_add_block(mut exp, "entry")
+    let c_exp = ssa_alloc_val(mut exp)
+    exp.blocks[e0].insts.push(.MakeClosure { dst: c_exp, fn_id: 3u64, captures: [], lambda_set_id: 3u64, tier: .QuickJsHeap })
+    exp.blocks[e0].term = .Ret { val: .Some(c_exp) }
+
+    // fn 3: leaf target (recursive so we don't inline fn 1 into fn 0 and inspect both cleanly).
+    let leaf = opt_inline_t_make_fn(3u64, "leaf", 0u64, .Dynamic, .Dynamic, .Owned)
+    let l0 = ssa_add_block(mut leaf, "entry")
+    leaf.blocks[l0].term = .Ret { val: .None }
+
+    m.functions.push(move main)
+    m.functions.push(move make_arg)
+    m.functions.push(move exp)
+    m.functions.push(move leaf)
+    opt_inline_t_assert_valid(m)
+
+    let esc_db = ipa_analyze_escape(m)
+    assert(ipa_escape_state(esc_db, 0u64, c_local) == .NoEscape)
+    assert(ipa_escape_state(esc_db, 0u64, c_global) == .GlobalEscape)
+    assert(ipa_escape_state(esc_db, 1u64, c_arg) == .ArgEscape)
+    assert(ipa_escape_state(esc_db, 2u64, c_exp) == .GlobalEscape)
+
+    let sum_db = ipa_build_summaries(m)
+    let (out, stats) = opt_inline_module(m, sum_db, esc_db)
+    opt_inline_t_assert_valid(out)
+
+    // main's c_local lowered to Stack; c_global (moved to inline_cont after
+    // inlining make_arg) stayed QuickJsHeap; inlined ArgEscape closure is RequestArena.
+    let seen_local = false
+    let seen_global = false
+    let seen_inlined_arena = false
+    for b in out.functions[0].blocks {
+        for inst in b.insts {
+            if inst is .MakeClosure { dst, tier, .. } {
+                if dst == c_local {
+                    assert(tier == .Stack)
+                    seen_local = true
+                } else if dst == c_global {
+                    assert(tier == .QuickJsHeap)
+                    seen_global = true
+                } else {
+                    assert(tier == .RequestArena)
+                    seen_inlined_arena = true
+                }
+            }
+        }
+    }
+    assert(seen_local && seen_global && seen_inlined_arena)
+    // ArgEscape closure in fn 1 must be RequestArena (NEVER Stack).
+    assert(opt_inline_t_first_closure_tier(out.functions[1]) == .Some(.RequestArena))
+    // GlobalEscape closure in exported fn 2 must stay QuickJsHeap.
+    assert(opt_inline_t_first_closure_tier(out.functions[2]) == .Some(.QuickJsHeap))
+    assert(stats.envs_lowered_stack == 1u64)
+    assert(stats.envs_lowered_arena == 1u64)
+}
+
+test "opt_inline_empty_escape_db_fails_closed" {
+    let m = SsaModule { file_name: "/opt_inline_empty_esc.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 0u64, .Dynamic, .Dynamic, .Owned)
+    let m0 = ssa_add_block(mut main, "entry")
+    let c = ssa_alloc_val(mut main)
+    main.blocks[m0].insts.push(.MakeClosure { dst: c, fn_id: 1u64, captures: [], lambda_set_id: 1u64, tier: .QuickJsHeap })
+    main.blocks[m0].term = .Ret { val: .None }
+
+    let leaf = opt_inline_t_make_fn(1u64, "leaf", 0u64, .Dynamic, .Dynamic, .Owned)
+    let l0 = ssa_add_block(mut leaf, "entry")
+    leaf.blocks[l0].term = .Ret { val: .None }
+
+    m.functions.push(move main)
+    m.functions.push(move leaf)
+    opt_inline_t_assert_valid(m)
+
+    // 1. Completely empty EscapeDb must fail closed.
+    let (out1, stats1) = opt_inline_module(m, opt_inline_t_empty_sum(), opt_inline_t_empty_esc())
+    opt_inline_t_assert_valid(out1)
+    assert(stats1.envs_lowered_stack == 0u64)
+    assert(stats1.envs_lowered_arena == 0u64)
+    assert(opt_inline_t_first_closure_tier(out1.functions[0]) == .Some(.QuickJsHeap))
+
+    // 2. Partial EscapeDb with fn_summary present but missing alloc entry must also fail closed.
+    let partial_esc = opt_inline_t_empty_esc()
+    partial_esc.fn_summaries.insert(0u64, FnEscapeSummary { fn_id: 0u64, param_escapes: [], ret_escapes_arg: [] })
+    let (out2, stats2) = opt_inline_module(m, opt_inline_t_empty_sum(), partial_esc)
+    opt_inline_t_assert_valid(out2)
+    assert(stats2.envs_lowered_stack == 0u64)
+    assert(stats2.envs_lowered_arena == 0u64)
+    assert(opt_inline_t_first_closure_tier(out2.functions[0]) == .Some(.QuickJsHeap))
+}
+
+test "opt_inline_end_to_end_with_ipa_summary_and_escape" {
+    let m = SsaModule { file_name: "/opt_inline_e2e.ts" }
+    m.entry_fn_id = .Some(0u64)
+
+    let main = opt_inline_t_make_fn(0u64, "main", 1u64, .I32, .Proven, .Unboxed)
+    let m0 = ssa_add_block(mut main, "entry")
+    let px = ssa_alloc_val(mut main)
+    let cb = ssa_alloc_val(mut main)
+    let u = ssa_alloc_val(mut main)
+    let r = ssa_alloc_val(mut main)
+    main.blocks[m0].params.push(SsaBlockParam { val: px, ty: .I32, prov: .Proven, rc: .Unboxed })
+    main.blocks[m0].insts.push(.MakeClosure { dst: cb, fn_id: 1u64, captures: [], lambda_set_id: 1u64, tier: .QuickJsHeap })
+    main.blocks[m0].insts.push(.ConstUndef { dst: u })
+    main.blocks[m0].insts.push(.CallIndirect { dst: r, callee: cb, this_val: u, args: [px], tv: opt_inline_t_i32_tv() })
+    main.blocks[m0].term = .Ret { val: .Some(r) }
+
+    let dbl = opt_inline_t_make_fn(1u64, "dbl", 1u64, .I32, .Proven, .Unboxed)
+    let d0 = ssa_add_block(mut dbl, "entry")
+    let dx = ssa_alloc_val(mut dbl)
+    let dr = ssa_alloc_val(mut dbl)
+    dbl.blocks[d0].params.push(SsaBlockParam { val: dx, ty: .I32, prov: .Proven, rc: .Unboxed })
+    dbl.blocks[d0].insts.push(.BinOp { dst: dr, op: .Add, lhs: dx, rhs: dx, tv: opt_inline_t_i32_tv() })
+    dbl.blocks[d0].term = .Ret { val: .Some(dr) }
+
+    m.functions.push(move main)
+    m.functions.push(move dbl)
+    opt_inline_t_assert_valid(m)
+
+    let sum_db = ipa_build_summaries(m)
+    let esc_db = ipa_analyze_escape(m)
+    let (out, stats) = opt_inline_module(m, sum_db, esc_db)
+    opt_inline_t_assert_valid(out)
+
+    assert(stats.devirtualized_calls == 1u64)
+    assert(stats.inlined_calls == 1u64)
+    assert(opt_inline_t_count_call_indirect(out.functions[0]) == 0u64)
+    assert(opt_inline_t_count_call_direct(out.functions[0]) == 0u64)
+}

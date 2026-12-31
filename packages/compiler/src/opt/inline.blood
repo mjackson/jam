@@ -1,0 +1,1246 @@
+namespace jam_compiler
+
+// Stage 3.5: Closure Devirtualization (`IsClosureOf`), Small Non-Recursive
+// Helper Inlining, and Tier-2 Flat Env Lowering (`MakeClosure`).
+//
+// Pure, sound, verifier-enforced `SsaModule -> SsaModule` pass.
+// All three transforms preserve `verify_ssa_module(out).is_empty()` and never
+// fabricate `Proven` provenance from `Hinted` or `Dynamic` values.
+//
+// Ordering:
+//   1. Closure devirtualization (`CallIndirect` -> `CallDirect`) on unmodified
+//      module so `ipa_site_key(fn_id, bb_id, inst_idx)` matches `sum_db` exactly.
+//   2. Tier-2 flat env lowering (`MakeClosure.tier`) before inlining remaps any
+//      value IDs, strictly verifying `esc_db.fn_summaries.lookup(f.id) is .Some(_)`.
+//   3. Small non-recursive helper inlining on the devirtualized module using a
+//      freshly recomputed direct-call recursion set unioned with `sum_db`.
+
+pub const OPT_INLINE_MAX_CALLEE_INSTS: u64 = 32u64
+pub const OPT_INLINE_MAX_CALLEE_BLOCKS: u64 = 8u64
+pub const OPT_INLINE_MAX_DEPTH: u64 = 3u64
+pub const OPT_INLINE_MAX_CALLER_GROWTH: u64 = 128u64
+pub const OPT_INLINE_MAX_CALLER_INSTS: u64 = 512u64
+pub const OPT_INLINE_MAX_CALLS_PER_FN: u64 = 32u64
+
+priv const OPT_INLINE_LOCAL_CL_MAX_ITERS: u64 = 8u64
+
+@derive(Copy)
+pub struct OptInlineStats {
+    pub devirtualized_calls: u64 = 0u64
+    pub inlined_calls: u64 = 0u64
+    pub envs_lowered_stack: u64 = 0u64
+    pub envs_lowered_arena: u64 = 0u64
+    pub skipped_recursive: u64 = 0u64
+    pub skipped_budget: u64 = 0u64
+    pub skipped_effects: u64 = 0u64
+}
+
+// ---- Value / Block / Function helpers ----
+
+priv fn opt_inline_map_val(val_map: Map<u64, u64>, v: u64) -> u64 {
+    val_map.lookup(v) ?? v
+}
+
+priv fn opt_inline_map_vec(val_map: Map<u64, u64>, vs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in vs {
+        out.push(opt_inline_map_val(val_map, v))
+    }
+    out
+}
+
+priv fn opt_inline_map_opt_val(val_map: Map<u64, u64>, ov: Option<u64>) -> Option<u64> {
+    match ov {
+        .Some(v) => .Some(opt_inline_map_val(val_map, v)),
+        .None => .None,
+    }
+}
+
+priv fn opt_inline_map_bb(bb_map: Map<u64, u64>, bid: u64) -> u64 {
+    bb_map.lookup(bid) ?? bid
+}
+
+priv fn opt_inline_remap_inst(
+    inst: SsaInst,
+    val_map: Map<u64, u64>,
+    slot_base: u64,
+) -> SsaInst {
+    match inst {
+        .ConstUndef { dst } => .ConstUndef { dst: opt_inline_map_val(val_map, dst) },
+        .ConstNull { dst } => .ConstNull { dst: opt_inline_map_val(val_map, dst) },
+        .ConstBool { dst, val } => .ConstBool { dst: opt_inline_map_val(val_map, dst), val },
+        .ConstI32 { dst, val } => .ConstI32 { dst: opt_inline_map_val(val_map, dst), val },
+        .ConstF64 { dst, val } => .ConstF64 { dst: opt_inline_map_val(val_map, dst), val },
+        .ConstStr { dst, str_id } => .ConstStr { dst: opt_inline_map_val(val_map, dst), str_id },
+        .LoadLocal { dst, slot, tv } => .LoadLocal { dst: opt_inline_map_val(val_map, dst), slot: slot + slot_base, tv },
+        .StoreLocal { slot, src } => .StoreLocal { slot: slot + slot_base, src: opt_inline_map_val(val_map, src) },
+        .CellNew { dst, init, tier } => .CellNew { dst: opt_inline_map_val(val_map, dst), init: opt_inline_map_val(val_map, init), tier },
+        .CellGet { dst, cell, tv } => .CellGet { dst: opt_inline_map_val(val_map, dst), cell: opt_inline_map_val(val_map, cell), tv },
+        .CellSet { cell, val } => .CellSet { cell: opt_inline_map_val(val_map, cell), val: opt_inline_map_val(val_map, val) },
+        .ModuleGet { dst, binding_id, tv } => .ModuleGet { dst: opt_inline_map_val(val_map, dst), binding_id, tv },
+        .ModuleSet { binding_id, val } => .ModuleSet { binding_id, val: opt_inline_map_val(val_map, val) },
+        .BinOp { dst, op, lhs, rhs, tv } => .BinOp { dst: opt_inline_map_val(val_map, dst), op, lhs: opt_inline_map_val(val_map, lhs), rhs: opt_inline_map_val(val_map, rhs), tv },
+        .UnaryOp { dst, op, src, tv } => .UnaryOp { dst: opt_inline_map_val(val_map, dst), op, src: opt_inline_map_val(val_map, src), tv },
+        .NewObject { dst } => .NewObject { dst: opt_inline_map_val(val_map, dst) },
+        .NewAotObject { dst, shape_id, tier } => .NewAotObject { dst: opt_inline_map_val(val_map, dst), shape_id, tier },
+        .IcGet { dst, site_id, obj, name_id, tv } => .IcGet { dst: opt_inline_map_val(val_map, dst), site_id, obj: opt_inline_map_val(val_map, obj), name_id, tv },
+        .IcSet { site_id, obj, name_id, val } => .IcSet { site_id, obj: opt_inline_map_val(val_map, obj), name_id, val: opt_inline_map_val(val_map, val) },
+        .IcGetElem { dst, site_id, obj, key, tv } => .IcGetElem { dst: opt_inline_map_val(val_map, dst), site_id, obj: opt_inline_map_val(val_map, obj), key: opt_inline_map_val(val_map, key), tv },
+        .IcSetElem { site_id, obj, key, val } => .IcSetElem { site_id, obj: opt_inline_map_val(val_map, obj), key: opt_inline_map_val(val_map, key), val: opt_inline_map_val(val_map, val) },
+        .IcCallMethod { dst, site_id, recv, name_id, args, tv } => .IcCallMethod { dst: opt_inline_map_val(val_map, dst), site_id, recv: opt_inline_map_val(val_map, recv), name_id, args: opt_inline_map_vec(val_map, args), tv },
+        .FieldGet { dst, obj, shape_id, field_idx, tv } => .FieldGet { dst: opt_inline_map_val(val_map, dst), obj: opt_inline_map_val(val_map, obj), shape_id, field_idx, tv },
+        .FieldSet { obj, shape_id, field_idx, val } => .FieldSet { obj: opt_inline_map_val(val_map, obj), shape_id, field_idx, val: opt_inline_map_val(val_map, val) },
+        .DeleteProp { dst, obj, key } => .DeleteProp { dst: opt_inline_map_val(val_map, dst), obj: opt_inline_map_val(val_map, obj), key: opt_inline_map_val(val_map, key) },
+        .ArrayNew { dst, elem, init_cap, tier } => .ArrayNew { dst: opt_inline_map_val(val_map, dst), elem, init_cap, tier },
+        .ArrayGet { dst, arr, idx, tv } => .ArrayGet { dst: opt_inline_map_val(val_map, dst), arr: opt_inline_map_val(val_map, arr), idx: opt_inline_map_val(val_map, idx), tv },
+        .ArraySet { arr, idx, val } => .ArraySet { arr: opt_inline_map_val(val_map, arr), idx: opt_inline_map_val(val_map, idx), val: opt_inline_map_val(val_map, val) },
+        .ArrayPush { dst, arr, val } => .ArrayPush { dst: opt_inline_map_val(val_map, dst), arr: opt_inline_map_val(val_map, arr), val: opt_inline_map_val(val_map, val) },
+        .ArrayLen { dst, arr, tv } => .ArrayLen { dst: opt_inline_map_val(val_map, dst), arr: opt_inline_map_val(val_map, arr), tv },
+        .ArraySpread { dst, dst_arr, src_iter } => .ArraySpread { dst: opt_inline_map_val(val_map, dst), dst_arr: opt_inline_map_val(val_map, dst_arr), src_iter: opt_inline_map_val(val_map, src_iter) },
+        .MakeClosure { dst, fn_id, captures, lambda_set_id, tier } => .MakeClosure { dst: opt_inline_map_val(val_map, dst), fn_id, captures: opt_inline_map_vec(val_map, captures), lambda_set_id, tier },
+        .CallDirect { dst, fn_id, args, tv } => .CallDirect { dst: opt_inline_map_val(val_map, dst), fn_id, args: opt_inline_map_vec(val_map, args), tv },
+        .CallIndirect { dst, callee, this_val, args, tv } => .CallIndirect { dst: opt_inline_map_val(val_map, dst), callee: opt_inline_map_val(val_map, callee), this_val: opt_inline_map_val(val_map, this_val), args: opt_inline_map_vec(val_map, args), tv },
+        .Construct { dst, ctor, args, tv } => .Construct { dst: opt_inline_map_val(val_map, dst), ctor: opt_inline_map_val(val_map, ctor), args: opt_inline_map_vec(val_map, args), tv },
+        .NewClass { dst, ctor_fn_id, super_ctor, name_id } => .NewClass { dst: opt_inline_map_val(val_map, dst), ctor_fn_id, super_ctor: opt_inline_map_opt_val(val_map, super_ctor), name_id },
+        .SuperCall { dst, super_ctor, args, tv } => .SuperCall { dst: opt_inline_map_val(val_map, dst), super_ctor: opt_inline_map_val(val_map, super_ctor), args: opt_inline_map_vec(val_map, args), tv },
+        .MakeAsyncFrame { dst, fn_id, captures, tier } => .MakeAsyncFrame { dst: opt_inline_map_val(val_map, dst), fn_id, captures: opt_inline_map_vec(val_map, captures), tier },
+        .Await { dst, src, tv } => .Await { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src), tv },
+        .Yield { dst, val, tv } => .Yield { dst: opt_inline_map_val(val_map, dst), val: opt_inline_map_val(val_map, val), tv },
+        .YieldStar { dst, iter, tv } => .YieldStar { dst: opt_inline_map_val(val_map, dst), iter: opt_inline_map_val(val_map, iter), tv },
+        .TypeGuard { dst, src, kind } => .TypeGuard { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src), kind },
+        .Narrow { dst, src, guard, tv } => .Narrow { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src), guard: opt_inline_map_opt_val(val_map, guard), tv },
+        .BoxJsVal { dst, src } => .BoxJsVal { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src) },
+        .UnboxJsVal { dst, src, guard, tv } => .UnboxJsVal { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src), guard: opt_inline_map_opt_val(val_map, guard), tv },
+        .RcDup { dst, src } => .RcDup { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src) },
+        .RcFree { src } => .RcFree { src: opt_inline_map_val(val_map, src) },
+        .CatchVal { dst } => .CatchVal { dst: opt_inline_map_val(val_map, dst) },
+        .IterInit { dst, src, is_async } => .IterInit { dst: opt_inline_map_val(val_map, dst), src: opt_inline_map_val(val_map, src), is_async },
+        .IterNext { dst, iter } => .IterNext { dst: opt_inline_map_val(val_map, dst), iter: opt_inline_map_val(val_map, iter) },
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => .IntrinsicCall { dst: opt_inline_map_val(val_map, dst), intrinsic_id, args: opt_inline_map_vec(val_map, args), tv },
+        .EvalDynamic { dst, code } => .EvalDynamic { dst: opt_inline_map_val(val_map, dst), code: opt_inline_map_val(val_map, code) },
+        .CheckInterrupt => .CheckInterrupt,
+    }
+}
+
+priv fn opt_inline_remap_term(
+    term: SsaTerm,
+    val_map: Map<u64, u64>,
+    bb_map: Map<u64, u64>,
+) -> SsaTerm {
+    match term {
+        .Unreachable => .Unreachable,
+        .Br { target, args } => .Br { target: opt_inline_map_bb(bb_map, target), args: opt_inline_map_vec(val_map, args) },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => .CondBr {
+            cond: opt_inline_map_val(val_map, cond),
+            then_bb: opt_inline_map_bb(bb_map, then_bb),
+            then_args: opt_inline_map_vec(val_map, then_args),
+            else_bb: opt_inline_map_bb(bb_map, else_bb),
+            else_args: opt_inline_map_vec(val_map, else_args),
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let new_cases: Vec<SsaSwitchCase> = []
+            for c in cases {
+                new_cases.push(SsaSwitchCase {
+                    val: opt_inline_map_val(val_map, c.val),
+                    target: opt_inline_map_bb(bb_map, c.target),
+                    args: opt_inline_map_vec(val_map, c.args),
+                })
+            }
+            .Switch {
+                val: opt_inline_map_val(val_map, val),
+                cases: move new_cases,
+                default_bb: opt_inline_map_bb(bb_map, default_bb),
+                default_args: opt_inline_map_vec(val_map, default_args),
+            }
+        },
+        .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => .Invoke {
+            dst: opt_inline_map_val(val_map, dst),
+            fn_id,
+            args: opt_inline_map_vec(val_map, args),
+            normal_bb: opt_inline_map_bb(bb_map, normal_bb),
+            normal_args: opt_inline_map_vec(val_map, normal_args),
+            unwind_bb: opt_inline_map_bb(bb_map, unwind_bb),
+            unwind_args: opt_inline_map_vec(val_map, unwind_args),
+            tv,
+        },
+        .Ret { val } => .Ret { val: opt_inline_map_opt_val(val_map, val) },
+        .Throw { val } => .Throw { val: opt_inline_map_val(val_map, val) },
+    }
+}
+
+priv fn opt_inline_clone_block(b: SsaBlock) -> SsaBlock {
+    let params: Vec<SsaBlockParam> = []
+    for p in b.params {
+        params.push(p)
+    }
+    let insts: Vec<SsaInst> = []
+    let empty_vm: Map<u64, u64> = Map.new()
+    for inst in b.insts {
+        insts.push(opt_inline_remap_inst(inst, empty_vm, 0u64))
+    }
+    let empty_bm: Map<u64, u64> = Map.new()
+    let term = opt_inline_remap_term(b.term, empty_vm, empty_bm)
+    SsaBlock {
+        id: b.id,
+        label: b.label.clone(),
+        params: move params,
+        insts: move insts,
+        term: move term,
+        unwind_target: b.unwind_target,
+    }
+}
+
+priv fn opt_inline_clone_func(f: SsaFunc) -> SsaFunc {
+    let locals: Vec<SsaLocal> = []
+    for loc in f.locals {
+        locals.push(SsaLocal {
+            name: loc.name.clone(),
+            ty: loc.ty,
+            prov: loc.prov,
+            rc: loc.rc,
+            tier: loc.tier,
+            is_param: loc.is_param,
+        })
+    }
+    let blocks: Vec<SsaBlock> = []
+    for b in f.blocks {
+        blocks.push(opt_inline_clone_block(b))
+    }
+    SsaFunc {
+        id: f.id,
+        name: f.name.clone(),
+        param_count: f.param_count,
+        ret_ty: f.ret_ty,
+        ret_prov: f.ret_prov,
+        ret_rc: f.ret_rc,
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        is_exported: f.is_exported,
+        has_this: f.has_this,
+        has_new_target: f.has_new_target,
+        js_param_count: f.js_param_count,
+        capture_count: f.capture_count,
+        frame_id: f.frame_id,
+        locals: move locals,
+        blocks: move blocks,
+        next_val: f.next_val,
+    }
+}
+
+priv fn opt_inline_fn_inst_count(f: SsaFunc) -> u64 {
+    let total: u64 = 0u64
+    for b in f.blocks {
+        total += b.insts.len()
+    }
+    total
+}
+
+priv fn opt_inline_build_fn_map(m: SsaModule) -> Map<u64, u64> {
+    let fn_to_idx: Map<u64, u64> = Map.new()
+    for i in 0..m.functions.len() {
+        fn_to_idx.insert(m.functions[i].id, i)
+    }
+    fn_to_idx
+}
+
+priv fn opt_inline_collect_captured_fns(m: SsaModule) -> Set<u64> {
+    let has_caps: Set<u64> = Set.new()
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .MakeClosure { fn_id, captures, .. }
+                    | .MakeAsyncFrame { fn_id, captures, .. } => {
+                        if !captures.is_empty() {
+                            has_caps.insert(fn_id)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    has_caps
+}
+
+priv fn opt_inline_val_tv_map(f: SsaFunc) -> Map<u64, SsaTypedVal> {
+    let map: Map<u64, SsaTypedVal> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            map.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                map.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            map.insert(dst, tv)
+        }
+    }
+    map
+}
+
+priv fn opt_inline_ensure_fresh_next_val(mut f: SsaFunc) {
+    let max_v: u64 = 0u64
+    for b in f.blocks {
+        for p in b.params {
+            if p.val > max_v { max_v = p.val }
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d > max_v { max_v = d }
+            }
+        }
+        if b.term is .Invoke { dst, .. } {
+            if dst > max_v { max_v = dst }
+        }
+    }
+    if f.next_val <= max_v {
+        f.next_val = max_v + 1u64
+    }
+}
+
+priv fn opt_inline_next_free_bb_id(f: SsaFunc) -> u64 {
+    let max_id: u64 = 0u64
+    let has_any = false
+    for b in f.blocks {
+        if !has_any || b.id > max_id {
+            max_id = b.id
+            has_any = true
+        }
+    }
+    let by_len = f.blocks.len()
+    if !has_any {
+        return by_len
+    }
+    let by_max = max_id + 1u64
+    if by_max > by_len { by_max } else { by_len }
+}
+
+// ---- Phase 1: Sound local closure def-use & devirtualization ----
+
+priv fn opt_inline_join_edge_closures(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    val_cl: Map<u64, ClosureTargetSet>,
+    mut bp_cl: Map<u64, ClosureTargetSet>,
+) -> bool {
+    let ti = bb_idx.lookup(target) ?? { return false }
+    let tbb = f.blocks[ti]
+    let limit = if args.len() < tbb.params.len() { args.len() } else { tbb.params.len() }
+    let changed = false
+    for k in 0..limit {
+        let pv = tbb.params[k].val
+        let ac = val_cl.lookup(args[k]) ?? .Unknown
+        let prev = bp_cl.lookup(pv) ?? .Empty
+        let next = ipa_sum_closure_join(prev, ac)
+        if !ipa_sum_closure_eq(prev, next) {
+            bp_cl.insert(pv, move next)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Conservative intra-procedural closure target analysis for `f`.
+/// Returns an empty map if the bounded fixpoint does not converge (callers treat
+/// missing entries as `.Unknown`).
+priv fn opt_inline_local_closures(f: SsaFunc) -> Map<u64, ClosureTargetSet> {
+    let val_cl: Map<u64, ClosureTargetSet> = Map.new()
+    let local_cl: Map<u64, ClosureTargetSet> = Map.new()
+    let bp_cl: Map<u64, ClosureTargetSet> = Map.new()
+
+    if !f.blocks.is_empty() {
+        for p in f.blocks[0].params {
+            bp_cl.insert(p.val, .Unknown)
+        }
+    }
+    for slot in 0..f.param_count {
+        local_cl.insert(slot, .Unknown)
+    }
+
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..f.blocks.len() {
+        bb_idx.insert(f.blocks[i].id, i)
+    }
+
+    let converged = for iter in 0..OPT_INLINE_LOCAL_CL_MAX_ITERS {
+        let _ = iter
+        let changed = false
+        for bi in 0..f.blocks.len() {
+            let bb = f.blocks[bi]
+            for bp in bb.params {
+                let bc = bp_cl.lookup(bp.val) ?? .Empty
+                val_cl.insert(bp.val, move bc)
+            }
+            for inst in bb.insts {
+                match inst {
+                    .MakeClosure { dst, fn_id, captures, .. } => {
+                        let next: ClosureTargetSet = if captures.is_empty() {
+                            ipa_sum_closure_singleton(fn_id)
+                        } else {
+                            .Unknown
+                        }
+                        let prev = val_cl.lookup(dst) ?? .Empty
+                        if !ipa_sum_closure_eq(prev, next) {
+                            val_cl.insert(dst, move next)
+                            changed = true
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        let lc: ClosureTargetSet = if slot < f.param_count {
+                            .Unknown
+                        } else {
+                            local_cl.lookup(slot) ?? .Empty
+                        }
+                        let prev = val_cl.lookup(dst) ?? .Empty
+                        if !ipa_sum_closure_eq(prev, lc) {
+                            val_cl.insert(dst, move lc)
+                            changed = true
+                        }
+                    },
+                    .StoreLocal { slot, src } => {
+                        if slot >= f.param_count {
+                            let sc = val_cl.lookup(src) ?? .Unknown
+                            let prev = local_cl.lookup(slot) ?? .Empty
+                            let next = ipa_sum_closure_join(prev, sc)
+                            if !ipa_sum_closure_eq(prev, next) {
+                                local_cl.insert(slot, move next)
+                                changed = true
+                            }
+                        }
+                    },
+                    .Narrow { dst, src, .. }
+                    | .BoxJsVal { dst, src }
+                    | .UnboxJsVal { dst, src, .. }
+                    | .RcDup { dst, src } => {
+                        let sc = val_cl.lookup(src) ?? .Unknown
+                        let prev = val_cl.lookup(dst) ?? .Empty
+                        if !ipa_sum_closure_eq(prev, sc) {
+                            val_cl.insert(dst, move sc)
+                            changed = true
+                        }
+                    },
+                    .ConstUndef { dst }
+                    | .ConstNull { dst }
+                    | .ConstBool { dst, .. }
+                    | .ConstI32 { dst, .. }
+                    | .ConstF64 { dst, .. }
+                    | .ConstStr { dst, .. }
+                    | .TypeGuard { dst, .. }
+                    | .NewObject { dst }
+                    | .NewAotObject { dst, .. }
+                    | .ArrayNew { dst, .. }
+                    | .ArrayPush { dst, .. }
+                    | .ArrayLen { dst, .. }
+                    | .ArraySpread { dst, .. }
+                    | .DeleteProp { dst, .. }
+                    | .BinOp { dst, .. }
+                    | .UnaryOp { dst, .. } => {
+                        if val_cl.lookup(dst) is .None {
+                            val_cl.insert(dst, .Empty)
+                            changed = true
+                        }
+                    },
+                    _ => {
+                        if ssa_inst_def(inst) is .Some(dst) {
+                            let prev = val_cl.lookup(dst) ?? .Empty
+                            if !(prev is .Unknown) {
+                                val_cl.insert(dst, .Unknown)
+                                changed = true
+                            }
+                        }
+                    },
+                }
+            }
+            match bb.term {
+                .Br { target, args } => {
+                    if opt_inline_join_edge_closures(f, bb_idx, target, args, val_cl, mut bp_cl) {
+                        changed = true
+                    }
+                },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if opt_inline_join_edge_closures(f, bb_idx, then_bb, then_args, val_cl, mut bp_cl) {
+                        changed = true
+                    }
+                    if opt_inline_join_edge_closures(f, bb_idx, else_bb, else_args, val_cl, mut bp_cl) {
+                        changed = true
+                    }
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for c in cases {
+                        if opt_inline_join_edge_closures(f, bb_idx, c.target, c.args, val_cl, mut bp_cl) {
+                            changed = true
+                        }
+                    }
+                    if opt_inline_join_edge_closures(f, bb_idx, default_bb, default_args, val_cl, mut bp_cl) {
+                        changed = true
+                    }
+                },
+                .Invoke { dst, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    val_cl.insert(dst, .Unknown)
+                    if opt_inline_join_edge_closures(f, bb_idx, normal_bb, normal_args, val_cl, mut bp_cl) {
+                        changed = true
+                    }
+                    if opt_inline_join_edge_closures(f, bb_idx, unwind_bb, unwind_args, val_cl, mut bp_cl) {
+                        changed = true
+                    }
+                },
+                .Ret { .. } | .Throw { .. } | .Unreachable => {},
+            }
+        }
+        if !changed {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if !converged {
+        return Map.new()
+    }
+    val_cl
+}
+
+priv fn opt_inline_can_devirt(
+    m: SsaModule,
+    fn_to_idx: Map<u64, u64>,
+    fn_has_caps: Set<u64>,
+    target_fn_id: u64,
+    arg_count: u64,
+) -> bool {
+    if target_fn_id >= m.functions.len() {
+        return false
+    }
+    let tfi = fn_to_idx.lookup(target_fn_id) ?? { return false }
+    let target = m.functions[tfi]
+    if target.id != target_fn_id {
+        return false
+    }
+    if target.is_async || target.is_generator {
+        return false
+    }
+    if target.has_this || target.has_new_target {
+        return false
+    }
+    if target.capture_count > 0u64 || fn_has_caps.contains(target_fn_id) {
+        return false
+    }
+    if arg_count != target.param_count {
+        return false
+    }
+    if target.js_param_count > 0u64 && target.js_param_count != target.param_count {
+        return false
+    }
+    true
+}
+
+priv fn opt_inline_devirtualize_module(
+    mut m: SsaModule,
+    sum_db: SummaryDb,
+    mut stats: OptInlineStats,
+) {
+    let fn_to_idx = opt_inline_build_fn_map(m)
+    let fn_has_caps = opt_inline_collect_captured_fns(m)
+
+    for fi in 0..m.functions.len() {
+        let f_id = m.functions[fi].id
+        let local_cl = opt_inline_local_closures(m.functions[fi])
+        for bi in 0..m.functions[fi].blocks.len() {
+            let bb_id = m.functions[fi].blocks[bi].id
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                let inst = m.functions[fi].blocks[bi].insts[ii]
+                if inst is .CallIndirect { dst, callee, this_val: _, args, tv } {
+                    let skey = ipa_site_key(f_id, bb_id, ii)
+                    let sum_tgt = ipa_call_targets(sum_db, skey)
+                    let chosen: Option<u64> = match sum_tgt {
+                        .Known { fn_ids } => {
+                            if fn_ids.len() == 1u64 {
+                                .Some(fn_ids[0])
+                            } else {
+                                // Multi-target or empty summary: never override with local guess.
+                                .None
+                            }
+                        },
+                        .Empty | .Unknown => {
+                            match local_cl.lookup(callee) ?? .Unknown {
+                                .Known { fn_ids } => {
+                                    if fn_ids.len() == 1u64 {
+                                        .Some(fn_ids[0])
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .Empty | .Unknown => .None,
+                            }
+                        },
+                    }
+                    if chosen is .Some(tid) {
+                        if opt_inline_can_devirt(m, fn_to_idx, fn_has_caps, tid, args.len()) {
+                            let new_args = args.clone()
+                            m.functions[fi].blocks[bi].insts[ii] = .CallDirect {
+                                dst,
+                                fn_id: tid,
+                                args: move new_args,
+                                tv,
+                            }
+                            stats.devirtualized_calls += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Phase 2: Tier-2 flat env lowering (`MakeClosure`) ----
+
+priv fn opt_inline_lower_envs_module(
+    mut m: SsaModule,
+    esc_db: EscapeDb,
+    mut stats: OptInlineStats,
+) {
+    for fi in 0..m.functions.len() {
+        let f_id = m.functions[fi].id
+        // Fail closed when EscapeDb is empty or missing a summary for this function.
+        if esc_db.fn_summaries.lookup(f_id) is .None {
+            continue
+        }
+        for bi in 0..m.functions[fi].blocks.len() {
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                let inst = m.functions[fi].blocks[bi].insts[ii]
+                if inst is .MakeClosure { dst, fn_id, captures, lambda_set_id, tier } {
+                    if tier != .QuickJsHeap {
+                        continue
+                    }
+                    // Require an exact matching allocation record; missing entries stay QuickJsHeap.
+                    let info_opt = esc_db.allocs.lookup(ipa_esc_key(f_id, dst))
+                    let has_exact = match info_opt {
+                        .Some(info) => info.fn_id == f_id && info.val_id == dst,
+                        .None => false,
+                    }
+                    if !has_exact {
+                        continue
+                    }
+                    let esc_state = ipa_escape_state(esc_db, f_id, dst)
+                    let target_tier = ipa_alloc_tier(esc_db, f_id, dst)
+                    let new_tier: SsaAllocTier = match esc_state {
+                        .GlobalEscape => .QuickJsHeap,
+                        .ArgEscape => if target_tier == .QuickJsHeap { .QuickJsHeap } else { .RequestArena },
+                        .NoEscape => target_tier,
+                    }
+                    if new_tier != .QuickJsHeap {
+                        let new_caps = captures.clone()
+                        m.functions[fi].blocks[bi].insts[ii] = .MakeClosure {
+                            dst,
+                            fn_id,
+                            captures: move new_caps,
+                            lambda_set_id,
+                            tier: new_tier,
+                        }
+                        if new_tier == .Stack {
+                            stats.envs_lowered_stack += 1u64
+                        } else if new_tier == .RequestArena {
+                            stats.envs_lowered_arena += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Phase 3: Fresh recursion detection & small helper inlining ----
+
+priv fn opt_inline_add_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+/// Compute the set of all recursive / mutually-recursive function IDs on the
+/// post-devirtualization direct call graph, unioned with `sum_db` recursion info.
+priv fn opt_inline_compute_recursive_set(m: SsaModule, sum_db: SummaryDb) -> Set<u64> {
+    let n = m.functions.len()
+    let fn_to_idx = opt_inline_build_fn_map(m)
+    let adj: Vec<Vec<u64>> = []
+    let rec: Set<u64> = Set.new()
+
+    for i in 0..n {
+        adj.push([])
+    }
+
+    for i in 0..n {
+        let f = m.functions[i]
+        if ipa_fn_summary(sum_db, f.id) is .Some(cs) {
+            if cs.is_recursive {
+                rec.insert(f.id)
+            }
+        }
+        if sum_db.fn_to_scc.lookup(f.id) is .Some(sid) {
+            if sid.to_u64() < sum_db.sccs.len() && sum_db.sccs[sid.to_u64()].len() > 1u64 {
+                rec.insert(f.id)
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CallDirect { fn_id, .. } {
+                    if fn_id == f.id {
+                        rec.insert(f.id)
+                    }
+                    if fn_to_idx.lookup(fn_id) is .Some(ti) {
+                        opt_inline_add_unique_u64(mut adj[i], ti)
+                    }
+                }
+            }
+            if b.term is .Invoke { fn_id, .. } {
+                if fn_id == f.id {
+                    rec.insert(f.id)
+                }
+                if fn_to_idx.lookup(fn_id) is .Some(ti) {
+                    opt_inline_add_unique_u64(mut adj[i], ti)
+                }
+            }
+        }
+    }
+
+    // Iterative Tarjan SCC decomposition over direct-call edges.
+    let index: Vec<i64> = []
+    let lowlink: Vec<i64> = []
+    let on_stack: Vec<bool> = []
+    for _ in 0..n {
+        index.push(-1)
+        lowlink.push(0)
+        on_stack.push(false)
+    }
+    let cur_index: i64 = 0
+    let tstack: Vec<u64> = []
+    let call_node: Vec<u64> = []
+    let call_edge: Vec<u64> = []
+
+    for root in 0..n {
+        if index[root] != -1 { continue }
+        index[root] = cur_index
+        lowlink[root] = cur_index
+        cur_index += 1
+        tstack.push(root)
+        on_stack[root] = true
+        call_node.push(root)
+        call_edge.push(0u64)
+
+        while !call_node.is_empty() {
+            let top = call_node.len() - 1u64
+            let u = call_node[top]
+            let ei = call_edge[top]
+            if ei < adj[u].len() {
+                call_edge[top] = ei + 1u64
+                let v = adj[u][ei]
+                if index[v] == -1 {
+                    index[v] = cur_index
+                    lowlink[v] = cur_index
+                    cur_index += 1
+                    tstack.push(v)
+                    on_stack[v] = true
+                    call_node.push(v)
+                    call_edge.push(0u64)
+                } else if on_stack[v] {
+                    if index[v] < lowlink[u] {
+                        lowlink[u] = index[v]
+                    }
+                }
+            } else {
+                let _ = call_node.pop() ?? 0u64
+                let _ = call_edge.pop() ?? 0u64
+                if lowlink[u] == index[u] {
+                    let scc: Vec<u64> = []
+                    while !tstack.is_empty() {
+                        let w = tstack.pop() ?? break
+                        on_stack[w] = false
+                        scc.push(m.functions[w].id)
+                        if w == u {
+                            break
+                        }
+                    }
+                    if scc.len() > 1u64 {
+                        for fid in scc {
+                            rec.insert(fid)
+                        }
+                    }
+                }
+                if !call_node.is_empty() {
+                    let p = call_node[call_node.len() - 1u64]
+                    if lowlink[u] < lowlink[p] {
+                        lowlink[p] = lowlink[u]
+                    }
+                }
+            }
+        }
+    }
+
+    rec
+}
+
+@derive(Copy)
+priv enum InlineCheck {
+    Ok,
+    SkipRecursive,
+    SkipBudget,
+    SkipEffects,
+}
+
+priv fn opt_inline_tv_compat(tbl: SsaTypeTable, actual: SsaTypedVal, expected: SsaTypedVal) -> bool {
+    if !ssa_prov_at_least(actual.prov, expected.prov) {
+        return false
+    }
+    if !ssa_is_subtype(tbl, actual.ty, expected.ty) {
+        return false
+    }
+    if expected.rc == .Owned && actual.rc == .Borrowed {
+        return false
+    }
+    if expected.rc == .Unboxed && actual.rc != .Unboxed {
+        return false
+    }
+    true
+}
+
+priv fn opt_inline_check_callee(
+    m: SsaModule,
+    caller_id: u64,
+    callee: SsaFunc,
+    args: Vec<u64>,
+    call_tv: SsaTypedVal,
+    caller_tv: Map<u64, SsaTypedVal>,
+    recursive_fns: Set<u64>,
+    caller_insts: u64,
+    caller_growth: u64,
+    inlined_in_fn: u64,
+) -> InlineCheck {
+    if callee.id == caller_id || recursive_fns.contains(callee.id) {
+        return .SkipRecursive
+    }
+    if callee.is_async || callee.is_generator {
+        return .SkipEffects
+    }
+    if callee.blocks.is_empty() {
+        return .SkipEffects
+    }
+    if callee.has_this || callee.has_new_target || callee.capture_count > 0u64 {
+        return .SkipEffects
+    }
+    if callee.js_param_count > 0u64 && callee.js_param_count != callee.param_count {
+        return .SkipEffects
+    }
+
+    // Budget checks.
+    if inlined_in_fn >= OPT_INLINE_MAX_CALLS_PER_FN {
+        return .SkipBudget
+    }
+    if callee.blocks.len() > OPT_INLINE_MAX_CALLEE_BLOCKS {
+        return .SkipBudget
+    }
+    let callee_insts = opt_inline_fn_inst_count(callee)
+    if callee_insts > OPT_INLINE_MAX_CALLEE_INSTS {
+        return .SkipBudget
+    }
+    if caller_growth + callee_insts > OPT_INLINE_MAX_CALLER_GROWTH {
+        return .SkipBudget
+    }
+    if caller_insts + callee_insts > OPT_INLINE_MAX_CALLER_INSTS {
+        return .SkipBudget
+    }
+
+    // Signature compatibility against callee entry block params.
+    if args.len() != callee.param_count || callee.blocks[0].params.len() != callee.param_count {
+        return .SkipEffects
+    }
+    let tbl = m.type_table
+    for k in 0..args.len() {
+        let atv = caller_tv.lookup(args[k]) ?? { return .SkipEffects }
+        let p = callee.blocks[0].params[k]
+        let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        if !opt_inline_tv_compat(tbl, atv, ptv) {
+            return .SkipEffects
+        }
+    }
+
+    // Scan callee for disallowed effects, unwind mismatches, self-calls, and return compatibility.
+    let callee_tv = opt_inline_val_tv_map(callee)
+    let ret_count: u64 = 0u64
+    for b in callee.blocks {
+        if b.unwind_target is .Some(_) {
+            return .SkipEffects
+        }
+        for inst in b.insts {
+            match inst {
+                .EvalDynamic { .. }
+                | .Yield { .. }
+                | .YieldStar { .. }
+                | .Await { .. }
+                | .NewClass { .. }
+                | .SuperCall { .. }
+                | .MakeAsyncFrame { .. }
+                | .CatchVal { .. } => {
+                    return .SkipEffects
+                },
+                .CallDirect { fn_id, .. } => {
+                    if fn_id == callee.id || fn_id == caller_id {
+                        return .SkipRecursive
+                    }
+                },
+                _ => {},
+            }
+        }
+        match b.term {
+            .Invoke { .. } | .Throw { .. } => {
+                return .SkipEffects
+            },
+            .Ret { val } => {
+                ret_count += 1u64
+                match val {
+                    .None => {
+                        let utv = SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
+                        if !opt_inline_tv_compat(tbl, utv, call_tv) {
+                            return .SkipEffects
+                        }
+                    },
+                    .Some(rv) => {
+                        let rtv = callee_tv.lookup(rv) ?? { return .SkipEffects }
+                        if !opt_inline_tv_compat(tbl, rtv, call_tv) {
+                            return .SkipEffects
+                        }
+                    },
+                }
+            },
+            .Unreachable | .Br { .. } | .CondBr { .. } | .Switch { .. } => {},
+        }
+    }
+    if ret_count == 0u64 {
+        return .SkipEffects
+    }
+    .Ok
+}
+
+priv fn opt_inline_splice_callee(
+    mut caller: SsaFunc,
+    bi: u64,
+    ii: u64,
+    dst: u64,
+    args: Vec<u64>,
+    call_tv: SsaTypedVal,
+    callee: SsaFunc,
+    mut next_bb_id: u64,
+    mut caller_tv: Map<u64, SsaTypedVal>,
+) -> (u64, u64) {
+    // 1. Append cloned callee locals with isolated slot offset.
+    let slot_base = caller.locals.len()
+    for loc in callee.locals {
+        caller.locals.push(SsaLocal {
+            name: loc.name.clone(),
+            ty: loc.ty,
+            prov: loc.prov,
+            rc: loc.rc,
+            tier: loc.tier,
+            is_param: false,
+        })
+    }
+
+    // 2. Allocate fresh block IDs for cloned callee blocks + continuation block.
+    let bb_map: Map<u64, u64> = Map.new()
+    for cb in callee.blocks {
+        bb_map.insert(cb.id, next_bb_id)
+        next_bb_id += 1u64
+    }
+    let inlined_entry = opt_inline_map_bb(bb_map, callee.blocks[0].id)
+    let cont_id = next_bb_id
+    next_bb_id += 1u64
+
+    // 3. Allocate fresh SSA value IDs for all values defined in callee.
+    let val_map: Map<u64, u64> = Map.new()
+    for cb in callee.blocks {
+        for p in cb.params {
+            let nv = ssa_alloc_val(mut caller)
+            val_map.insert(p.val, nv)
+            caller_tv.insert(nv, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in cb.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                let nv = ssa_alloc_val(mut caller)
+                val_map.insert(d, nv)
+                caller_tv.insert(nv, ssa_inst_typed_val(inst))
+            }
+        }
+        if cb.term is .Invoke { dst: idst, tv: itv, .. } {
+            let nv = ssa_alloc_val(mut caller)
+            val_map.insert(idst, nv)
+            caller_tv.insert(nv, itv)
+        }
+    }
+
+    // 4. Split caller block `bi` at instruction `ii`.
+    let orig_bb = opt_inline_clone_block(caller.blocks[bi])
+    let prefix_insts: Vec<SsaInst> = []
+    let empty_vm: Map<u64, u64> = Map.new()
+    for k in 0..ii {
+        prefix_insts.push(opt_inline_remap_inst(orig_bb.insts[k], empty_vm, 0u64))
+    }
+    let suffix_insts: Vec<SsaInst> = []
+    let k = ii + 1u64
+    while k < orig_bb.insts.len() {
+        suffix_insts.push(opt_inline_remap_inst(orig_bb.insts[k], empty_vm, 0u64))
+        k += 1u64
+    }
+
+    let caller_unwind = orig_bb.unwind_target
+    caller.blocks[bi].insts = move prefix_insts
+    caller.blocks[bi].term = .Br { target: inlined_entry, args: args.clone() }
+
+    // 5. Append cloned callee blocks with `Ret` lowered to `Br cont_id`.
+    let added_insts: u64 = 0u64
+    for cb in callee.blocks {
+        let new_id = opt_inline_map_bb(bb_map, cb.id)
+        let new_params: Vec<SsaBlockParam> = []
+        for p in cb.params {
+            new_params.push(SsaBlockParam {
+                val: opt_inline_map_val(val_map, p.val),
+                ty: p.ty,
+                prov: p.prov,
+                rc: p.rc,
+            })
+        }
+        let new_insts: Vec<SsaInst> = []
+        for inst in cb.insts {
+            new_insts.push(opt_inline_remap_inst(inst, val_map, slot_base))
+            added_insts += 1u64
+        }
+        let new_term: SsaTerm = match cb.term {
+            .Ret { val } => match val {
+                .Some(rv) => .Br { target: cont_id, args: [opt_inline_map_val(val_map, rv)] },
+                .None => {
+                    let uv = ssa_alloc_val(mut caller)
+                    new_insts.push(.ConstUndef { dst: uv })
+                    caller_tv.insert(uv, SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed })
+                    added_insts += 1u64
+                    .Br { target: cont_id, args: [uv] }
+                },
+            },
+            _ => opt_inline_remap_term(cb.term, val_map, bb_map),
+        }
+        caller.blocks.push(SsaBlock {
+            id: new_id,
+            label: cb.label.clone(),
+            params: move new_params,
+            insts: move new_insts,
+            term: move new_term,
+            unwind_target: caller_unwind,
+        })
+    }
+
+    // 6. Append continuation block receiving the return value as `dst`.
+    caller.blocks.push(SsaBlock {
+        id: cont_id,
+        label: "inline_cont",
+        params: [SsaBlockParam { val: dst, ty: call_tv.ty, prov: call_tv.prov, rc: call_tv.rc }],
+        insts: move suffix_insts,
+        term: orig_bb.term,
+        unwind_target: caller_unwind,
+    })
+
+    (next_bb_id, added_insts)
+}
+
+priv fn opt_inline_fn_once(
+    m: SsaModule,
+    fn_to_idx: Map<u64, u64>,
+    fi: u64,
+    recursive_fns: Set<u64>,
+    mut stats: OptInlineStats,
+    mut counted_skips: Set<u64>,
+) -> (SsaFunc, bool) {
+    let caller = opt_inline_clone_func(m.functions[fi])
+    opt_inline_ensure_fresh_next_val(mut caller)
+    let caller_tv = opt_inline_val_tv_map(caller)
+    let next_bb_id = opt_inline_next_free_bb_id(caller)
+    let caller_insts = opt_inline_fn_inst_count(caller)
+    let caller_growth: u64 = 0u64
+    let inlined_in_fn: u64 = 0u64
+    let changed = false
+
+    let bi: u64 = 0u64
+    while bi < caller.blocks.len() {
+        let bb_id = caller.blocks[bi].id
+        let ii: u64 = 0u64
+        while ii < caller.blocks[bi].insts.len() {
+            let inst = caller.blocks[bi].insts[ii]
+            if inst is .CallDirect { dst, fn_id, args, tv } {
+                if fn_id < m.functions.len() {
+                    if fn_to_idx.lookup(fn_id) is .Some(tfi) {
+                        let callee = m.functions[tfi]
+                        if callee.id == fn_id {
+                            let chk = opt_inline_check_callee(
+                                m,
+                                caller.id,
+                                callee,
+                                args,
+                                tv,
+                                caller_tv,
+                                recursive_fns,
+                                caller_insts,
+                                caller_growth,
+                                inlined_in_fn,
+                            )
+                            match chk {
+                                .Ok => {
+                                    let args_owned = args.clone()
+                                    let (nbb, added) = opt_inline_splice_callee(
+                                        mut caller,
+                                        bi,
+                                        ii,
+                                        dst,
+                                        args_owned,
+                                        tv,
+                                        callee,
+                                        mut next_bb_id,
+                                        mut caller_tv,
+                                    )
+                                    next_bb_id = nbb
+                                    caller_growth += added
+                                    caller_insts += added
+                                    inlined_in_fn += 1u64
+                                    stats.inlined_calls += 1u64
+                                    changed = true
+                                    break
+                                },
+                                .SkipRecursive => {
+                                    let skey = ipa_site_key(caller.id, bb_id, ii)
+                                    if !counted_skips.contains(skey) {
+                                        counted_skips.insert(skey)
+                                        stats.skipped_recursive += 1u64
+                                    }
+                                },
+                                .SkipBudget => {
+                                    let skey = ipa_site_key(caller.id, bb_id, ii)
+                                    if !counted_skips.contains(skey) {
+                                        counted_skips.insert(skey)
+                                        stats.skipped_budget += 1u64
+                                    }
+                                },
+                                .SkipEffects => {
+                                    let skey = ipa_site_key(caller.id, bb_id, ii)
+                                    if !counted_skips.contains(skey) {
+                                        counted_skips.insert(skey)
+                                        stats.skipped_effects += 1u64
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            ii += 1u64
+        }
+        bi += 1u64
+    }
+
+    (caller, changed)
+}
+
+priv fn opt_inline_clone_module(m: SsaModule) -> SsaModule {
+    let unions: Vec<SsaUnionDef> = []
+    for u in m.type_table.unions {
+        unions.push(SsaUnionDef { id: u.id, members: u.members.clone() })
+    }
+    let shapes: Vec<SsaShapeDesc> = []
+    for sh in m.shapes {
+        shapes.push(SsaShapeDesc {
+            id: sh.id,
+            name: sh.name.clone(),
+            fields: sh.fields.clone(),
+            byte_size: sh.byte_size,
+            is_sealed: sh.is_sealed,
+        })
+    }
+    let strings: Vec<str> = []
+    let string_index: Map<str, u64> = Map.new()
+    for i in 0..m.strings.len() {
+        let s = m.strings[i].clone()
+        string_index.insert(s.clone(), i)
+        strings.push(move s)
+    }
+    let functions: Vec<SsaFunc> = []
+    for f in m.functions {
+        functions.push(opt_inline_clone_func(f))
+    }
+    let frames: Vec<SsaFrameMeta> = []
+    for fr in m.frames {
+        frames.push(SsaFrameMeta {
+            frame_id: fr.frame_id,
+            file_id: fr.file_id,
+            line: fr.line,
+            col: fr.col,
+            fn_name: fr.fn_name.clone(),
+        })
+    }
+    SsaModule {
+        file_name: m.file_name.clone(),
+        type_table: SsaTypeTable { unions: move unions },
+        shapes: move shapes,
+        strings: move strings,
+        string_index: move string_index,
+        functions: move functions,
+        frames: move frames,
+        ic_site_count: m.ic_site_count,
+        entry_fn_id: m.entry_fn_id,
+        module_init_fn_id: m.module_init_fn_id,
+    }
+}
+
+/// Run closure devirtualization, Tier-2 flat env lowering, and small non-recursive
+/// helper inlining over `m`. Preserves `verify_ssa_module(out).is_empty()`.
+pub fn opt_inline_module(
+    m: SsaModule,
+    sum_db: SummaryDb,
+    esc_db: EscapeDb,
+) -> (SsaModule, OptInlineStats) {
+    let out = opt_inline_clone_module(m)
+    let stats = OptInlineStats {}
+
+    // 1. Closure devirtualization (`IsClosureOf`) before blocks are split.
+    opt_inline_devirtualize_module(mut out, sum_db, mut stats)
+
+    // 2. Tier-2 flat env lowering before value IDs are remapped by inlining.
+    opt_inline_lower_envs_module(mut out, esc_db, mut stats)
+
+    // 3. Small non-recursive helper inlining on the devirtualized call graph.
+    let recursive_fns = opt_inline_compute_recursive_set(out, sum_db)
+    let fn_to_idx = opt_inline_build_fn_map(out)
+    let counted_skips: Set<u64> = Set.new()
+
+    for depth in 0..OPT_INLINE_MAX_DEPTH {
+        let _ = depth
+        let round_changed = false
+        for fi in 0..out.functions.len() {
+            let (updated, changed) = opt_inline_fn_once(
+                out,
+                fn_to_idx,
+                fi,
+                recursive_fns,
+                mut stats,
+                mut counted_skips,
+            )
+            if changed {
+                out.functions[fi] = move updated
+                round_changed = true
+            }
+        }
+        if !round_changed {
+            break
+        }
+    }
+
+    (out, stats)
+}
