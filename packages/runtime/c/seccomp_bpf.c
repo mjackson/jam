@@ -304,6 +304,13 @@ int32_t jam_sandbox_self_test_seccomp(void) {
     /* Foreign arch & x32 ABI killed */
     if (jam_sandbox_probe_seccomp(JAM_ARCH_X86_64, 0, JAM_AUDIT_ARCH_AARCH64, 0, 0, 1234) != JAM_SECCOMP_RET_KILL_PROCESS) return -15;
     if (jam_sandbox_probe_seccomp(JAM_ARCH_X86_64, X32_SYSCALL_BIT | 0u, JAM_AUDIT_ARCH_X86_64, 0, 0, 1234) != JAM_SECCOMP_RET_KILL_PROCESS) return -16;
+    /* High-word bypass attempts & additional dangerous syscalls killed on x86_64 */
+    if (jam_sandbox_probe_seccomp(JAM_ARCH_X86_64, 9, JAM_AUDIT_ARCH_X86_64, 0, (1ULL << 32), 1234) != JAM_SECCOMP_RET_KILL_PROCESS) return -17;
+    if (jam_sandbox_probe_seccomp(JAM_ARCH_X86_64, 234, JAM_AUDIT_ARCH_X86_64, (1ULL << 32) | 1234ULL, 0, 1234) != JAM_SECCOMP_RET_KILL_PROCESS) return -18;
+    const uint32_t deny_x86[] = { 101u, 165u, 272u, 319u, 329u, 425u }; /* ptrace, mount, unshare, memfd_create, pkey_mprotect, io_uring_setup */
+    for (size_t i = 0; i < sizeof(deny_x86) / sizeof(deny_x86[0]); i++) {
+        if (jam_sandbox_probe_seccomp(JAM_ARCH_X86_64, deny_x86[i], JAM_AUDIT_ARCH_X86_64, 0, 0, 1234) != JAM_SECCOMP_RET_KILL_PROCESS) return -19;
+    }
 
     /* Verify aarch64 policy */
     if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, 63, JAM_AUDIT_ARCH_AARCH64, 0, 0, 42) != JAM_SECCOMP_RET_ALLOW) return -21;
@@ -319,6 +326,13 @@ int32_t jam_sandbox_self_test_seccomp(void) {
     if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, 203, JAM_AUDIT_ARCH_AARCH64, 0, 0, 42) != JAM_SECCOMP_RET_KILL_PROCESS) return -30;
     if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, 220, JAM_AUDIT_ARCH_AARCH64, 0, 0, 42) != JAM_SECCOMP_RET_KILL_PROCESS) return -31;
     if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, 221, JAM_AUDIT_ARCH_AARCH64, 0, 0, 42) != JAM_SECCOMP_RET_KILL_PROCESS) return -32;
+    /* High-word bypass attempts & additional dangerous syscalls killed on aarch64 */
+    if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, 222, JAM_AUDIT_ARCH_AARCH64, 0, (1ULL << 32), 42) != JAM_SECCOMP_RET_KILL_PROCESS) return -33;
+    if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, 131, JAM_AUDIT_ARCH_AARCH64, (1ULL << 32) | 42ULL, 0, 42) != JAM_SECCOMP_RET_KILL_PROCESS) return -34;
+    const uint32_t deny_arm[] = { 40u, 97u, 117u, 279u, 288u, 425u }; /* mount, unshare, ptrace, memfd_create, pkey_mprotect, io_uring_setup */
+    for (size_t i = 0; i < sizeof(deny_arm) / sizeof(deny_arm[0]); i++) {
+        if (jam_sandbox_probe_seccomp(JAM_ARCH_AARCH64, deny_arm[i], JAM_AUDIT_ARCH_AARCH64, 0, 0, 42) != JAM_SECCOMP_RET_KILL_PROCESS) return -35;
+    }
 
     return 0;
 }

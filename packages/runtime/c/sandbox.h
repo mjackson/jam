@@ -100,6 +100,35 @@ uint32_t jam_sandbox_probe_seccomp(
 );
 int32_t jam_sandbox_self_test_seccomp(void);
 
+/* Live forked-child Linux kernel isolation probe kinds & structured outcomes. */
+#define JAM_PROBE_ZEROFS_PASSWD  1
+#define JAM_PROBE_ZEROFS_PROC    2
+#define JAM_PROBE_ZEROFS_TMP     3
+#define JAM_PROBE_ZEROFS_WRITE   4
+#define JAM_PROBE_SECCOMP_OPENAT 5
+#define JAM_PROBE_SECCOMP_SOCKET 6
+#define JAM_PROBE_SECCOMP_CONNECT 7
+#define JAM_PROBE_SECCOMP_CLONE  8
+#define JAM_PROBE_SECCOMP_EXECVE 9
+#define JAM_PROBE_SECCOMP_MMAP_X 10
+#define JAM_PROBE_SECCOMP_MPROT_X 11
+#define JAM_PROBE_SECCOMP_TGKILL 12
+#define JAM_PROBE_MDWE_MMAP_X    13
+#define JAM_PROBE_MDWE_MPROT_X   14
+#define JAM_PROBE_ZYGOTE_HAS_NS  15
+
+#define JAM_PROBE_UNSUPPORTED (-2)
+#define JAM_PROBE_ERROR       (-1)
+#define JAM_PROBE_ESCAPED     0
+#define JAM_PROBE_SIGSYS      1
+#define JAM_PROBE_ENOENT      2
+#define JAM_PROBE_EROFS       3
+#define JAM_PROBE_EACCES      4
+#define JAM_PROBE_DEGRADED    5
+#define JAM_PROBE_NS_FULL     6
+
+int32_t jam_sandbox_live_probe(int32_t probe_kind);
+
 #ifdef __cplusplus
 }
 #endif

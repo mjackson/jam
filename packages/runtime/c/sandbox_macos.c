@@ -70,6 +70,11 @@ int32_t jam_sandbox_apply_worker(
     return jam_sandbox_seal_worker(cfg);
 }
 
+int32_t jam_sandbox_live_probe(int32_t probe_kind) {
+    (void)probe_kind;
+    return JAM_PROBE_UNSUPPORTED;
+}
+
 int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
     if (!data || len == 0) {
         return -1;

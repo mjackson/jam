@@ -12,11 +12,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef PR_SET_MDWE
@@ -47,23 +50,17 @@
 #endif
 
 static void apply_base_rlimits(void) {
-    struct rlimit zero_lim;
-    zero_lim.rlim_cur = 0;
-    zero_lim.rlim_max = 0;
+    struct rlimit zero_lim = { 0, 0 };
     (void)setrlimit(RLIMIT_CORE, &zero_lim);
     signal(SIGXFSZ, SIG_IGN);
     /* Allow temporary memfd sizing during map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
-    struct rlimit fsize_lim;
-    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
-    fsize_lim.rlim_max = 16u * 1024u * 1024u;
+    struct rlimit fsize_lim = { 16u * 1024u * 1024u, 16u * 1024u * 1024u };
     (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
 }
 
 static int write_proc_str(const char *path, const char *content) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -1;
-    }
+    if (fd < 0) return -1;
     size_t len = strlen(content);
     ssize_t n = write(fd, content, len);
     int err = errno;
@@ -76,92 +73,48 @@ static int setup_userns_id_maps(uid_t uid, gid_t gid) {
     (void)write_proc_str("/proc/self/setgroups", "deny");
     char buf[64];
     snprintf(buf, sizeof(buf), "0 %u 1\n", (unsigned)uid);
-    if (write_proc_str("/proc/self/uid_map", buf) != 0) {
-        return -1;
-    }
+    if (write_proc_str("/proc/self/uid_map", buf) != 0) return -1;
     snprintf(buf, sizeof(buf), "0 %u 1\n", (unsigned)gid);
-    if (write_proc_str("/proc/self/gid_map", buf) != 0) {
-        return -1;
-    }
-    return 0;
+    return write_proc_str("/proc/self/gid_map", buf);
 }
 
 static int drop_all_capabilities(void) {
     for (int cap = 0; cap < 64; cap++) {
-        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 && (errno == EINVAL || errno == EPERM)) {
-            break;
-        }
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 && (errno == EINVAL || errno == EPERM)) break;
     }
     (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-
-    struct {
-        uint32_t version;
-        int32_t pid;
-    } hdr;
-    struct {
-        uint32_t effective;
-        uint32_t permitted;
-        uint32_t inheritable;
-    } data[2];
-
-    hdr.version = 0x20080522u; /* _LINUX_CAPABILITY_VERSION_3 */
-    hdr.pid = 0;
+    struct { uint32_t version; int32_t pid; } hdr = { 0x20080522u, 0 }; /* _LINUX_CAPABILITY_VERSION_3 */
+    struct { uint32_t effective, permitted, inheritable; } data[2];
     memset(data, 0, sizeof(data));
     return syscall(SYS_capset, &hdr, data) == 0 ? 0 : -1;
 }
 
 static int apply_zero_fs_pivot_root(void) {
-    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
-        return -1;
-    }
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) return -1;
     const char *mnt = "/tmp";
     if (mount("none", mnt, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=2,mode=0555") != 0) {
         mnt = "/mnt";
-        if (mount("none", mnt, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=2,mode=0555") != 0) {
-            return -1;
-        }
+        if (mount("none", mnt, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=2,mode=0555") != 0) return -1;
     }
     if (chdir(mnt) != 0) {
-        int e = errno;
-        (void)umount2(mnt, MNT_DETACH);
-        errno = e;
-        return -1;
+        int e = errno; (void)umount2(mnt, MNT_DETACH); errno = e; return -1;
     }
     if (syscall(SYS_pivot_root, ".", ".") != 0) {
-        int e = errno;
-        (void)chdir("/");
-        (void)umount2(mnt, MNT_DETACH);
-        errno = e;
-        return -1;
+        int e = errno; (void)chdir("/"); (void)umount2(mnt, MNT_DETACH); errno = e; return -1;
     }
-    if (umount2(".", MNT_DETACH) != 0) {
-        return -1;
-    }
-    if (chdir("/") != 0) {
-        return -1;
-    }
-    if (mount(NULL, "/", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
-        return -1;
-    }
-    return 0;
+    if (umount2(".", MNT_DETACH) != 0 || chdir("/") != 0) return -1;
+    return mount(NULL, "/", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
 }
 
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
-    if (out_has_namespaces) {
-        *out_has_namespaces = 0;
-    }
+    if (out_has_namespaces) *out_has_namespaces = 0;
     apply_base_rlimits();
-
     uid_t uid = getuid();
     gid_t gid = getgid();
-    int zero_fs_ok = 0;
-    int saved_errno = 0;
+    int zero_fs_ok = 0, saved_errno = 0;
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNS) == 0) {
-        if (setup_userns_id_maps(uid, gid) == 0 && apply_zero_fs_pivot_root() == 0) {
-            zero_fs_ok = 1;
-        } else {
-            saved_errno = errno;
-        }
+        if (setup_userns_id_maps(uid, gid) == 0 && apply_zero_fs_pivot_root() == 0) zero_fs_ok = 1;
+        else saved_errno = errno;
     } else {
         saved_errno = errno;
     }
@@ -172,9 +125,7 @@ int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
     (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     /* Lock dumpable AFTER userns uid_map/gid_map writes so /proc/self/uid_map stays writable. */
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    if (out_has_namespaces) {
-        *out_has_namespaces = zero_fs_ok ? 1 : 0;
-    }
+    if (out_has_namespaces) *out_has_namespaces = zero_fs_ok;
     return 0;
 }
 
@@ -183,42 +134,23 @@ int32_t jam_sandbox_prepare_worker(
     int32_t zygote_has_namespaces,
     int32_t *out_posture
 ) {
-    if (out_posture) {
-        *out_posture = JAM_SANDBOX_PROCESS_ONLY;
-    }
+    if (out_posture) *out_posture = JAM_SANDBOX_PROCESS_ONLY;
     apply_base_rlimits();
-
     if (cfg && cfg->max_open_files > 0) {
-        struct rlimit nofile;
-        nofile.rlim_cur = cfg->max_open_files;
-        nofile.rlim_max = cfg->max_open_files;
+        struct rlimit nofile = { cfg->max_open_files, cfg->max_open_files };
         (void)setrlimit(RLIMIT_NOFILE, &nofile);
     }
 #if !JAM_HAS_ASAN
     if (cfg && cfg->max_memory_bytes > 0) {
-        struct rlimit data_lim;
-        data_lim.rlim_cur = cfg->max_memory_bytes;
-        data_lim.rlim_max = cfg->max_memory_bytes;
+        struct rlimit data_lim = { cfg->max_memory_bytes, cfg->max_memory_bytes };
         (void)setrlimit(RLIMIT_DATA, &data_lim);
     }
 #endif
-
-    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
-        return -7;
-    }
-    if (!zygote_has_namespaces && cfg && cfg->require_namespaces) {
-        return -1;
-    }
-    if (drop_all_capabilities() != 0) {
-        return -6;
-    }
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        return -2;
-    }
-
-    if (out_posture) {
-        *out_posture = zygote_has_namespaces ? JAM_SANDBOX_LINUX_FULL : JAM_SANDBOX_PROCESS_ONLY;
-    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return -7;
+    if (!zygote_has_namespaces && cfg && cfg->require_namespaces) return -1;
+    if (drop_all_capabilities() != 0) return -6;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -2;
+    if (out_posture) *out_posture = zygote_has_namespaces ? JAM_SANDBOX_LINUX_FULL : JAM_SANDBOX_PROCESS_ONLY;
     return 0;
 }
 
@@ -270,6 +202,66 @@ int32_t jam_sandbox_apply_worker(
     }
     return jam_sandbox_seal_worker(cfg);
 }
+int32_t jam_sandbox_live_probe(int32_t probe_kind) {
+    if (probe_kind < JAM_PROBE_ZEROFS_PASSWD || probe_kind > JAM_PROBE_ZYGOTE_HAS_NS) return JAM_PROBE_ERROR;
+    pid_t pid = fork();
+    if (pid < 0) return JAM_PROBE_ERROR;
+    if (pid == 0) {
+        int32_t has_ns = 0;
+        (void)jam_sandbox_apply_zygote(&has_ns);
+        if (probe_kind == JAM_PROBE_ZYGOTE_HAS_NS) _exit(has_ns ? JAM_PROBE_NS_FULL : JAM_PROBE_DEGRADED);
+        if (probe_kind <= JAM_PROBE_ZEROFS_WRITE) {
+            if (!has_ns) _exit(JAM_PROBE_DEGRADED);
+            static const char *const kPaths[4] = { "/etc/passwd", "/proc/self/environ", "/tmp", "/jam_probe_w" };
+            int fl = (probe_kind == JAM_PROBE_ZEROFS_WRITE) ? (O_CREAT | O_WRONLY | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC);
+            int fd = open(kPaths[probe_kind - 1], fl, 0600);
+            if (fd >= 0) { close(fd); _exit(JAM_PROBE_ESCAPED); }
+            _exit(errno == ENOENT ? JAM_PROBE_ENOENT : errno == EROFS ? JAM_PROBE_EROFS : errno == EACCES ? JAM_PROBE_EACCES : 100);
+        }
+        JamSandboxConfig cfg = { 0u, 64u, 0, (probe_kind <= JAM_PROBE_SECCOMP_TGKILL) ? 1 : 0, (probe_kind >= JAM_PROBE_MDWE_MMAP_X) ? 1 : 0 };
+        void *rw = NULL;
+        if (probe_kind == JAM_PROBE_SECCOMP_MPROT_X || probe_kind == JAM_PROBE_MDWE_MPROT_X) {
+            rw = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (rw == MAP_FAILED) _exit(100);
+        }
+        if (jam_sandbox_prepare_worker(&cfg, has_ns, NULL) != 0) _exit(100);
+        if (probe_kind >= JAM_PROBE_MDWE_MMAP_X) {
+            if (prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0) != 0) _exit(errno == EINVAL ? 200 : 100);
+            long r = (probe_kind == JAM_PROBE_MDWE_MMAP_X)
+                ? syscall(SYS_mmap, 0UL, 4096UL, (unsigned long)(PROT_READ | PROT_WRITE | PROT_EXEC), (unsigned long)(MAP_PRIVATE | MAP_ANONYMOUS), -1L, 0L)
+                : syscall(SYS_mprotect, rw, 4096UL, (unsigned long)(PROT_READ | PROT_EXEC));
+            _exit((r == -1L && errno == EACCES) ? JAM_PROBE_EACCES : JAM_PROBE_ESCAPED);
+        }
+        if (jam_sandbox_seal_worker(&cfg) != 0) _exit(100);
+        uint8_t sa[16] = { 0 };
+        char *const av[] = { NULL };
+        pid_t other = (getpid() == 1) ? 2 : 1;
+        switch (probe_kind) {
+            case JAM_PROBE_SECCOMP_OPENAT:  (void)syscall(SYS_openat, AT_FDCWD, "/etc/passwd", O_RDONLY); break;
+            case JAM_PROBE_SECCOMP_SOCKET:  (void)syscall(SYS_socket, AF_INET, SOCK_STREAM, 0); break;
+            case JAM_PROBE_SECCOMP_CONNECT: (void)syscall(SYS_connect, -1, sa, sizeof(sa)); break;
+            case JAM_PROBE_SECCOMP_CLONE:   (void)syscall(SYS_clone, (unsigned long)SIGCHLD, 0UL, NULL, NULL, 0UL); break;
+            case JAM_PROBE_SECCOMP_EXECVE:  (void)syscall(SYS_execve, "/bin/true", av, av); break;
+            case JAM_PROBE_SECCOMP_MMAP_X:  (void)syscall(SYS_mmap, 0UL, 4096UL, (unsigned long)(PROT_READ | PROT_EXEC), (unsigned long)(MAP_PRIVATE | MAP_ANONYMOUS), -1L, 0L); break;
+            case JAM_PROBE_SECCOMP_MPROT_X: (void)syscall(SYS_mprotect, rw, 4096UL, (unsigned long)(PROT_READ | PROT_EXEC)); break;
+            case JAM_PROBE_SECCOMP_TGKILL:  (void)syscall(SYS_tgkill, (long)other, (long)other, 0L); break;
+            default: _exit(100);
+        }
+        _exit(JAM_PROBE_ESCAPED);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) return JAM_PROBE_ERROR;
+    }
+    if (WIFSIGNALED(st)) return (WTERMSIG(st) == SIGSYS) ? JAM_PROBE_SIGSYS : JAM_PROBE_ERROR;
+    if (WIFEXITED(st)) {
+        int code = WEXITSTATUS(st);
+        if (code == 200) return JAM_PROBE_UNSUPPORTED;
+        if (code >= 0 && code <= JAM_PROBE_NS_FULL) return (int32_t)code;
+    }
+    return JAM_PROBE_ERROR;
+}
+
 int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
     if (!data || len == 0) {
         return -1;
