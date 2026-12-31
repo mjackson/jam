@@ -20,7 +20,9 @@ Inside `fetch(req)`, the incoming request object provides:
 
 - `req.method` — HTTP method string (for example `"GET"` or `"POST"`).
 - `req.url` — Request target path and query string (for example `"/greet?name=Ada"`).
+- `req.headers` — Incoming request headers supporting `.get(name)` and `.has(name)` (case-insensitive lookup) in both pure AOT and `hybrid` modes.
 - `req.body` — Request body content as a string.
+- `await req.text()`, `await req.json()`, `await req.arrayBuffer()`, and `req.bodyUsed` — Spec-compliant request body readers (rejecting/throwing `TypeError` on a second read and `SyntaxError` on invalid JSON).
 
 To parse pathnames and query parameters cleanly, pass `req.url` to the built-in `URL` constructor with a base origin:
 
@@ -62,7 +64,7 @@ return new Response(JSON.stringify({ ok: true }), {
 ```
 
 - `status` defaults to `200` (valid HTTP status codes are `100`–`599`).
-- `headers` accepts `"content-type"` (defaults to `"application/json; charset=utf-8"` for string bodies and `"application/octet-stream"` for `ReadableStream` bodies).
+- `headers` accepts `"content-type"` (defaults to `"application/json; charset=utf-8"` for string bodies and `"application/octet-stream"` for `ReadableStream` bodies), plus custom and multi-value response headers (such as `"cache-control"` and `"x-gateway"`) serialized end-to-end across HTTP/1.1 in both pure AOT and `hybrid` modes.
 
 ## Streaming Responses
 
@@ -149,12 +151,15 @@ When a worker stays within typed AOT-supported TypeScript, `jam` compiles it dir
 - lexical inline closures for immediate array higher-order methods and defunctionalized first-class closures with read-only value captures (for middleware and route handler tables),
 - typed `number[]` and `string[]` arrays (`.length`, indexing, `.push`, `for..of`),
 - `for` (including omitted clauses), `for..of`, `switch` (numeric and string with fallthrough), `break`/`continue`, `++`/`--`, compound assignments, `?:`, short-circuit `&&`/`||`, and native 32-bit bitwise/loop arithmetic (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`),
-- fused multi-part template literals and core string methods with exact UTF-16 code-unit semantics for non-ASCII and surrogate pairs (`.length`, `.indexOf`, `.startsWith`, `.endsWith`, `.includes`, `.slice`, `.trim`, `.toLowerCase`, `.toUpperCase`, `.split`),
+- fused multi-part template literals and core string methods with exact UTF-16 code-unit semantics for non-ASCII and surrogate pairs (`.length`, `.indexOf`, `.startsWith`, `.endsWith`, `.includes`, `.slice`, `.trim`, `.toLowerCase`, `.toUpperCase`, `.split`), including full Unicode case folding tables matching QuickJS-NG (`café` → `CAFÉ`, `αβγ` → `ΑΒΓ`, `ß` → `SS`),
 - single-buffer `O(n)` `JSON.stringify()` (escaping quotes/control characters with 64-bit SWAR fast scanning, `NaN`/`Infinity` as `null`, nested objects and arrays),
-- `Math.round`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`, `Date.now()`, `performance.now()`, `crypto.randomUUID()`,
-- `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, `req.body`, and `new Response(body, { status, headers: { "content-type": ... } })`.
+- `Math.round`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`, `Date.now()`, `performance.now()`, `crypto.randomUUID()`, `await crypto.subtle.digest("SHA-256" | "SHA-384" | "SHA-512", data)`,
+- `new URL(input, base?)`, `u.pathname`, `u.search`, `u.searchParams.get(key) ?? fallback`, `btoa()`, `atob()`, `Number()`, `String()`, `req.method`, `req.url`, `req.headers.get(name)` / `.has(name)`, `req.body`, `await req.text()` / `.json()` / `.arrayBuffer()` (`req.bodyUsed`), outbound `await fetch(url, init?)` (with `res.status`, `res.ok`, `res.headers.get()`, `await res.text()`, `await res.json()`), and multi-header `new Response(body, { status, headers })`,
+- static `.json` object/array imports, `import * as ns from "./mod"`, and `export default <ident>` / `{ fetch: fn }` entry forms in multi-file pure-AOT bundles.
 
-When a worker uses dynamic JavaScript features or built-in Web APIs outside the AOT subset (such as `TextEncoder`), `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target. In `hybrid` mode, eligible typed helper functions (`number`, `string`, `boolean`) are compiled to private guarded native thunks that QuickJS-NG invokes directly when runtime argument types match and seamlessly falls back to the original JavaScript body on type mismatch.
+When a worker uses dynamic JavaScript features or built-in Web APIs outside the AOT subset (such as `TextEncoder`), `jam` automatically compiles it in `hybrid` mode so you never have to opt in or configure a separate compiler target. In `hybrid` mode, eligible typed helper functions (`number`, `string`, `boolean`) are compiled to private guarded native thunks that QuickJS-NG invokes directly when runtime argument types match and seamlessly falls back to the original JavaScript body on type mismatch, and a typed `fetch(req)` handler can call plain synchronous local or imported fallback helpers directly through QuickJS-NG when profitable while frameworks like Hono stay cleanly in `hybrid`.
+
+You can also inspect [`examples/multi-file/`](../examples/multi-file/) and [`tools/aot_conformance/workers/edge_gateway/`](../tools/aot_conformance/workers/edge_gateway/) (which combines static JSON config, `Authorization` header lookup, `crypto.subtle.digest("SHA-256", ...)`, `await req.json()`, outbound `await fetch()`, and multi-header responses — all in pure `mode=aot`).
 
 ## Multi-File Projects
 

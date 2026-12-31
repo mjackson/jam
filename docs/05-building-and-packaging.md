@@ -9,14 +9,18 @@ For local development you can run TypeScript and JavaScript files directly with 
 ## Command Usage
 
 ```sh
-jam build <worker.ts|worker.js> [-o <out.jam>]
+jam build <worker.ts|worker.js> [-o <out.jam>] [--dev|--release|--opt <0|1|2|3|z>] [--explain-aot]
 ```
 
 - `<worker.ts|worker.js>` — Entry file for your worker (single file or root of a multi-file project).
 - `-o <out.jam>` — Output path for the built artifact. If omitted, `jam` writes `<entry>.jam` (for example, `worker.ts` produces `worker.ts.jam`).
+- `--release` — Optimize at `-O3` (default for `jam build`).
+- `--dev` — Optimize at `-O1` for faster local rebuilds (default for `jam serve <worker.ts|worker.js>`).
+- `--opt <0|1|2|3|z>` — Explicitly select LLVM optimization level (`0`, `1`, `2`, `3`, or `z`).
+- `--explain-aot` — Print the chosen compilation mode, optimization tier, pure-AOT vs. thunked function counts, and the primary bailout reason with `file:line:col` location when a worker falls back to `hybrid`.
 
 > [!NOTE]
-> `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`.
+> `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`. Prebuilt `.jam` artifacts from ABI v3 must be rebuilt for ABI v4.
 
 ### Deploy & Run
 
@@ -49,7 +53,7 @@ built pricing.jam (mode=hybrid, modules=3, 12345 bytes)
 
 ### `mode=aot` (Pure Native)
 
-Used when the worker (a single file or a static multi-file `.ts`/`.tsx` ES module graph) compiles cleanly to native machine code (including typed interfaces/objects, discriminated unions, sealed single-inheritance classes with getters/setters and default parameters, first-class closures, `number[]`/`string[]` arrays, `for`/`for..of`/`switch`, fused template literals, UTF-16 string methods, `new URL`/`searchParams`, `btoa`/`atob`, `Math.*`, `Date.now()`, `performance.now()`, and single-buffer `JSON.stringify()`). Synchronous `async` handlers skip heap/arena frame allocation completely, non-escaping structs lower to the stack, and the resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
+Used when the worker (a single file or a static multi-file `.ts`/`.tsx` ES module graph, including static `.json` imports, `import * as ns`, and `export default <ident>` / `{ fetch: fn }`) compiles cleanly to native machine code (including typed interfaces/objects, discriminated unions, sealed single-inheritance classes with getters/setters and default parameters, first-class closures, `number[]`/`string[]` arrays, `for`/`for..of`/`switch`, fused template literals, UTF-16 string methods with full Unicode case folding, `req.headers.get`/`has`, `await req.text()`/`json()`/`arrayBuffer()`, `await crypto.subtle.digest()`, outbound `await fetch()`, multi-header `Response`, `new URL`/`searchParams`, `btoa`/`atob`, `Math.*`, `Date.now()`, `performance.now()`, and single-buffer `JSON.stringify()`). Synchronous `async` handlers skip heap/arena frame allocation completely, non-escaping structs lower to the stack, workers that do not inspect `req.headers` stay on the shared-memory request fast path even when clients send standard HTTP headers, default-deny egress skips loading the system CA bundle at startup, and the resulting `.jam` image contains native machine code with zero QuickJS-NG runtime overhead, delivering the smallest artifact size, lowest memory footprint, and highest throughput.
 
 ### `mode=hybrid` (Bundled + QuickJS-NG Bytecode)
 
