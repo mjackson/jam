@@ -114,24 +114,24 @@ priv fn opt_unbox_is_cmp_eq_op(op: SsaBinOp) -> bool {
 priv fn opt_unbox_binop_result_ty(op: SsaBinOp, lty: SsaType, rty: SsaType, allow_promote: bool, orig_ty: SsaType) -> Option<SsaType> {
     let both_num = opt_unbox_is_numeric(lty) && opt_unbox_is_numeric(rty)
     let both_bool = lty == .Bool && rty == .Bool
+    let _ = orig_ty
     match op {
         .Add | .Sub | .Mul | .Div | .Mod => {
             if !both_num { return .None }
+            // Never emit wrapping/UB I32 arithmetic; require F64 promotion for JS IEEE-754 parity.
             if lty == .F64 || rty == .F64 || allow_promote {
                 return .Some(.F64)
             }
-            if orig_ty == .I32 {
-                return .Some(.I32)
-            }
-            .Some(.F64)
+            .None
         },
         .BitAnd | .BitOr | .BitXor => {
-            if both_bool { return .Some(.Bool) }
-            if both_num { return .Some(.I32) }
+            if both_bool { return .Some(.I32) }
+            // Keep F64 bitwise boxed until emit_ops implements JS ToInt32 without fptosi UB.
+            if lty == .I32 && rty == .I32 { return .Some(.I32) }
             .None
         },
         .Shl | .Shr | .UShr => {
-            if both_num { return .Some(.I32) }
+            // Keep shifts boxed until emit_ops masks counts (& 31) and handles UShr uint32->f64.
             .None
         },
         .Lt | .Le | .Gt | .Ge => {
@@ -149,13 +149,13 @@ priv fn opt_unbox_binop_result_ty(op: SsaBinOp, lty: SsaType, rty: SsaType, allo
 
 /// Sound JS result type for `UnaryOp` on a proven/guarded scalar operand.
 priv fn opt_unbox_unaryop_result_ty(op: SsaUnaryOp, sty: SsaType, allow_promote: bool, orig_ty: SsaType) -> Option<SsaType> {
+    let _ = orig_ty
     match op {
         .Neg => {
             if !opt_unbox_is_numeric(sty) { return .None }
-            // Promote I32 Neg to F64 when allowed to avoid -INT32_MIN overflow and preserve -0.0.
+            // Never emit wrapping I32 Neg; require F64 promotion to preserve -0.0 and -INT32_MIN.
             if sty == .F64 || allow_promote { return .Some(.F64) }
-            if orig_ty == .I32 { return .Some(.I32) }
-            .Some(.F64)
+            .None
         },
         .Pos => {
             if opt_unbox_is_numeric(sty) { return .Some(.F64) }
@@ -166,7 +166,8 @@ priv fn opt_unbox_unaryop_result_ty(op: SsaUnaryOp, sty: SsaType, allow_promote:
             .None
         },
         .BitNot => {
-            if opt_unbox_is_numeric(sty) { return .Some(.I32) }
+            // Keep F64 BitNot boxed until emit_ops implements JS ToInt32 without fptosi UB.
+            if sty == .I32 { return .Some(.I32) }
             .None
         },
         .Void | .TypeOf => .None,
@@ -338,6 +339,13 @@ priv fn opt_unbox_can_use_merge_tv(m: SsaModule, f: SsaFunc, dst: u64, merge_tv:
                 },
                 .Narrow { src, tv, .. } | .UnboxJsVal { src, tv, .. } => {
                     if src == dst && tv.prov == .Proven { return false }
+                },
+                .StoreLocal { slot, src } => {
+                    if src == dst && slot < f.locals.len() {
+                        if !ssa_val_assignable(tbl, merge_tv.ty, f.locals[slot].ty) {
+                            return false
+                        }
+                    }
                 },
                 _ => {},
             }
@@ -819,21 +827,14 @@ priv fn opt_unbox_plan_unaryop_guard(op: SsaUnaryOp, stv: SsaTypedVal) -> Option
 }
 
 priv fn opt_unbox_merge_tv_for_guard(orig_tv: SsaTypedVal) -> SsaTypedVal {
-    if orig_tv.ty == .Dynamic && orig_tv.prov == .Dynamic {
-        return SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
-    }
-    if orig_tv.prov == .Hinted {
-        return SsaTypedVal { ty: orig_tv.ty, prov: .Hinted, rc: .Owned }
-    }
+    // On guard failure the cold path executes generic boxed JS ops that can produce any value.
+    let _ = orig_tv
     SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
 }
 
 priv fn opt_unbox_cold_tv_for_merge(merge_tv: SsaTypedVal) -> SsaTypedVal {
-    if merge_tv.ty == .Dynamic {
-        SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
-    } else {
-        SsaTypedVal { ty: merge_tv.ty, prov: .Hinted, rc: .Owned }
-    }
+    let _ = merge_tv
+    SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
 }
 
 priv fn opt_unbox_split_for_binop_guard(
@@ -1340,7 +1341,9 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
                 .Ret { val: .Some(rv) } => {
                     match ctv2.lookup(rv) {
                         .Some(rtv) => {
-                            if !ssa_is_subtype(m.type_table, rtv.ty, rt) { return .None }
+                            if rtv.prov != .Proven || rtv.rc != .Unboxed || !ssa_is_subtype(m.type_table, rtv.ty, rt) {
+                                return .None
+                            }
                         },
                         .None => return .None,
                     }
@@ -1403,16 +1406,14 @@ priv fn opt_unbox_dual_entrypoints(mut m: SsaModule, sum_db: SummaryDb, mut stat
     let orig_count = m.functions.len()
     let fast_map: Map<u64, OptUnboxFastSig> = Map.new()
 
-    // Ensure every clone receives a unique ID matching dense array index when possible.
+    // Ensure every clone receives a dense ID matching its array index in `m.functions`.
     for fi in 0..orig_count {
         let f = m.functions[fi]
         let clone_id = m.functions.len()
-        // Guard against pre-existing non-dense fn IDs.
-        for ef in m.functions {
-            if ef.id >= clone_id {
-                clone_id = ef.id + 1u64
-            }
-        }
+        let id_taken = for ef in m.functions {
+            if ef.id == clone_id { break true }
+        } else { false }
+        if id_taken { continue }
         let sum_opt = ipa_fn_summary(sum_db, f.id)
         if opt_unbox_make_fast_clone(m, f, clone_id, sum_opt) is .Some((clone, sig)) {
             let orig_id = sig.orig_fn_id
