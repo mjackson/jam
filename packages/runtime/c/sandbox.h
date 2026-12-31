@@ -56,13 +56,13 @@ typedef struct JamSandboxConfig {
     int32_t require_namespaces;
     int32_t enable_seccomp;
     int32_t enable_mdwe;
-    const char *cgroup_dir;
 } JamSandboxConfig;
 
-/* Apply baseline hardening inside the clean zygote process before accepting spawns. */
+/* Apply baseline hardening inside the clean zygote process before accepting spawns
+ * (namespaces + CLONE_NEWNS/pivot_root zero-FS + caps drop + NO_NEW_PRIVS). */
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces);
 
-/* Prepare worker isolation (rlimits, dumpable=0, namespaces, caps drop, NO_NEW_PRIVS)
+/* Prepare worker isolation (rlimits, dumpable=0, defensive caps drop & NO_NEW_PRIVS)
  * strictly BEFORE mapping the verified flat JAM1 image. */
 int32_t jam_sandbox_prepare_worker(
     const JamSandboxConfig *cfg,
@@ -79,16 +79,6 @@ int32_t jam_sandbox_apply_worker(
     const JamSandboxConfig *cfg,
     int32_t zygote_has_namespaces,
     int32_t *out_posture
-);
-
-/* Attach a worker PID to a cgroups v2 directory with memory/cpu/pids caps (Linux only). */
-int32_t jam_sandbox_attach_cgroup(
-    int32_t pid,
-    const char *cgroup_dir,
-    uint64_t memory_max_bytes,
-    uint64_t cpu_quota_us,
-    uint64_t cpu_period_us,
-    uint32_t pids_max
 );
 
 /* Create an anonymous, read-only/sealed FD holding verified JAM1 bytes (sealed memfd on Linux;

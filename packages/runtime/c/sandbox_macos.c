@@ -70,23 +70,6 @@ int32_t jam_sandbox_apply_worker(
     return jam_sandbox_seal_worker(cfg);
 }
 
-int32_t jam_sandbox_attach_cgroup(
-    int32_t pid,
-    const char *cgroup_dir,
-    uint64_t memory_max_bytes,
-    uint64_t cpu_quota_us,
-    uint64_t cpu_period_us,
-    uint32_t pids_max
-) {
-    (void)pid;
-    (void)cgroup_dir;
-    (void)memory_max_bytes;
-    (void)cpu_quota_us;
-    (void)cpu_period_us;
-    (void)pids_max;
-    return -1; /* cgroups v2 is Linux-only */
-}
-
 int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
     if (!data || len == 0) {
         return -1;

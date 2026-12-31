@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -33,6 +34,30 @@
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
 #endif
+#if defined(__SANITIZE_ADDRESS__)
+#define JAM_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JAM_HAS_ASAN 1
+#else
+#define JAM_HAS_ASAN 0
+#endif
+#else
+#define JAM_HAS_ASAN 0
+#endif
+
+static void apply_base_rlimits(void) {
+    struct rlimit zero_lim;
+    zero_lim.rlim_cur = 0;
+    zero_lim.rlim_max = 0;
+    (void)setrlimit(RLIMIT_CORE, &zero_lim);
+    signal(SIGXFSZ, SIG_IGN);
+    /* Allow temporary memfd sizing during map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
+    struct rlimit fsize_lim;
+    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
+    fsize_lim.rlim_max = 16u * 1024u * 1024u;
+    (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
+}
 
 static int write_proc_str(const char *path, const char *content) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -63,7 +88,7 @@ static int setup_userns_id_maps(uid_t uid, gid_t gid) {
 
 static int drop_all_capabilities(void) {
     for (int cap = 0; cap < 64; cap++) {
-        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 && errno == EINVAL) {
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 && (errno == EINVAL || errno == EPERM)) {
             break;
         }
     }
@@ -85,30 +110,71 @@ static int drop_all_capabilities(void) {
     return syscall(SYS_capset, &hdr, data) == 0 ? 0 : -1;
 }
 
+static int apply_zero_fs_pivot_root(void) {
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        return -1;
+    }
+    const char *mnt = "/tmp";
+    if (mount("none", mnt, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=2,mode=0555") != 0) {
+        mnt = "/mnt";
+        if (mount("none", mnt, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=2,mode=0555") != 0) {
+            return -1;
+        }
+    }
+    if (chdir(mnt) != 0) {
+        int e = errno;
+        (void)umount2(mnt, MNT_DETACH);
+        errno = e;
+        return -1;
+    }
+    if (syscall(SYS_pivot_root, ".", ".") != 0) {
+        int e = errno;
+        (void)chdir("/");
+        (void)umount2(mnt, MNT_DETACH);
+        errno = e;
+        return -1;
+    }
+    if (umount2(".", MNT_DETACH) != 0) {
+        return -1;
+    }
+    if (chdir("/") != 0) {
+        return -1;
+    }
+    if (mount(NULL, "/", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
     if (out_has_namespaces) {
         *out_has_namespaces = 0;
     }
-    struct rlimit zero_lim;
-    zero_lim.rlim_cur = 0;
-    zero_lim.rlim_max = 0;
-    (void)setrlimit(RLIMIT_CORE, &zero_lim);
-    signal(SIGXFSZ, SIG_IGN);
-    /* Allow temporary memfd sizing during worker map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
-    struct rlimit fsize_lim;
-    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
-    fsize_lim.rlim_max = 16u * 1024u * 1024u;
-    (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
+    apply_base_rlimits();
 
     uid_t uid = getuid();
     gid_t gid = getgid();
-    if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) == 0) {
-        if (setup_userns_id_maps(uid, gid) == 0 && out_has_namespaces) {
-            *out_has_namespaces = 1;
+    int zero_fs_ok = 0;
+    int saved_errno = 0;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNS) == 0) {
+        if (setup_userns_id_maps(uid, gid) == 0 && apply_zero_fs_pivot_root() == 0) {
+            zero_fs_ok = 1;
+        } else {
+            saved_errno = errno;
         }
+    } else {
+        saved_errno = errno;
     }
+    if (!zero_fs_ok) {
+        fprintf(stderr, "jam zygote warning: Linux zero-FS namespace isolation unavailable (errno=%d); continuing with seccomp/MDWE/caps-drop\n", saved_errno);
+    }
+    (void)drop_all_capabilities();
+    (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     /* Lock dumpable AFTER userns uid_map/gid_map writes so /proc/self/uid_map stays writable. */
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    if (out_has_namespaces) {
+        *out_has_namespaces = zero_fs_ok ? 1 : 0;
+    }
     return 0;
 }
 
@@ -120,16 +186,7 @@ int32_t jam_sandbox_prepare_worker(
     if (out_posture) {
         *out_posture = JAM_SANDBOX_PROCESS_ONLY;
     }
-    struct rlimit zero_lim;
-    zero_lim.rlim_cur = 0;
-    zero_lim.rlim_max = 0;
-    (void)setrlimit(RLIMIT_CORE, &zero_lim);
-    signal(SIGXFSZ, SIG_IGN);
-    /* Allow temporary memfd sizing during map_jam_image; seal_worker drops RLIMIT_FSIZE to 0. */
-    struct rlimit fsize_lim;
-    fsize_lim.rlim_cur = 16u * 1024u * 1024u;
-    fsize_lim.rlim_max = 16u * 1024u * 1024u;
-    (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
+    apply_base_rlimits();
 
     if (cfg && cfg->max_open_files > 0) {
         struct rlimit nofile;
@@ -137,17 +194,6 @@ int32_t jam_sandbox_prepare_worker(
         nofile.rlim_max = cfg->max_open_files;
         (void)setrlimit(RLIMIT_NOFILE, &nofile);
     }
-#if defined(__SANITIZE_ADDRESS__)
-#define JAM_HAS_ASAN 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define JAM_HAS_ASAN 1
-#else
-#define JAM_HAS_ASAN 0
-#endif
-#else
-#define JAM_HAS_ASAN 0
-#endif
 #if !JAM_HAS_ASAN
     if (cfg && cfg->max_memory_bytes > 0) {
         struct rlimit data_lim;
@@ -157,39 +203,21 @@ int32_t jam_sandbox_prepare_worker(
     }
 #endif
 
-    /* Per-tenant nested user/IPC/UTS/(and NET if zygote didn't unshare) isolation.
-     * Temporarily allow dumpable=1 strictly across unshare+id_map so /proc/self/uid_map is writable,
-     * then unconditionally lock PR_SET_DUMPABLE=0 immediately afterward (still pre-mmap). */
-    (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-    uid_t uid = getuid();
-    gid_t gid = getgid();
-    int ns_flags = CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWUTS;
-    if (!zygote_has_namespaces) {
-        ns_flags |= CLONE_NEWNET;
-    }
-    int ns_ok = 0;
-    if (unshare(ns_flags) == 0 && setup_userns_id_maps(uid, gid) == 0) {
-        ns_ok = 1;
-    }
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
         return -7;
     }
-    if (!ns_ok && !zygote_has_namespaces) {
-        if (cfg && cfg->require_namespaces) {
-            return -1;
-        }
-        fprintf(stderr, "jam worker warning: Linux namespace isolation unavailable; running without user/net namespace\n");
+    if (!zygote_has_namespaces && cfg && cfg->require_namespaces) {
+        return -1;
     }
     if (drop_all_capabilities() != 0) {
         return -6;
     }
-
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return -2;
     }
 
     if (out_posture) {
-        *out_posture = (ns_ok || zygote_has_namespaces) ? JAM_SANDBOX_LINUX_FULL : JAM_SANDBOX_PROCESS_ONLY;
+        *out_posture = zygote_has_namespaces ? JAM_SANDBOX_LINUX_FULL : JAM_SANDBOX_PROCESS_ONLY;
     }
     return 0;
 }
@@ -242,55 +270,6 @@ int32_t jam_sandbox_apply_worker(
     }
     return jam_sandbox_seal_worker(cfg);
 }
-int32_t jam_sandbox_attach_cgroup(
-    int32_t pid,
-    const char *cgroup_dir,
-    uint64_t memory_max_bytes,
-    uint64_t cpu_quota_us,
-    uint64_t cpu_period_us,
-    uint32_t pids_max
-) {
-    if (pid <= 0 || !cgroup_dir || cgroup_dir[0] == '\0') {
-        return -1;
-    }
-    char path[512];
-    char val[128];
-
-    if (memory_max_bytes > 0) {
-        int pn = snprintf(path, sizeof(path), "%s/memory.max", cgroup_dir);
-        if (pn <= 0 || (size_t)pn >= sizeof(path)) return -2;
-        snprintf(val, sizeof(val), "%llu\n", (unsigned long long)memory_max_bytes);
-        if (write_proc_str(path, val) != 0) {
-            return -2;
-        }
-    }
-    if (cpu_quota_us > 0 && cpu_period_us > 0) {
-        int pn = snprintf(path, sizeof(path), "%s/cpu.max", cgroup_dir);
-        if (pn <= 0 || (size_t)pn >= sizeof(path)) return -3;
-        snprintf(val, sizeof(val), "%llu %llu\n",
-                 (unsigned long long)cpu_quota_us,
-                 (unsigned long long)cpu_period_us);
-        if (write_proc_str(path, val) != 0) {
-            return -3;
-        }
-    }
-    if (pids_max > 0) {
-        int pn = snprintf(path, sizeof(path), "%s/pids.max", cgroup_dir);
-        if (pn <= 0 || (size_t)pn >= sizeof(path)) return -4;
-        snprintf(val, sizeof(val), "%u\n", pids_max);
-        if (write_proc_str(path, val) != 0) {
-            return -4;
-        }
-    }
-    int pn = snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup_dir);
-    if (pn <= 0 || (size_t)pn >= sizeof(path)) return -5;
-    snprintf(val, sizeof(val), "%d\n", pid);
-    if (write_proc_str(path, val) != 0) {
-        return -5;
-    }
-    return 0;
-}
-
 int32_t jam_sandbox_create_sealed_memfd(const uint8_t *data, size_t len) {
     if (!data || len == 0) {
         return -1;

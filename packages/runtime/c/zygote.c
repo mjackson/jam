@@ -443,11 +443,11 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     fsize_lim.rlim_cur = 16u * 1024u * 1024u;
     fsize_lim.rlim_max = 16u * 1024u * 1024u;
     (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
+    (void)setenv("TZ", "UTC", 1);
+    tzset();
     int32_t has_ns = 0;
     (void)jam_sandbox_apply_zygote(&has_ns);
     *out_has_ns = has_ns;
-    (void)setenv("TZ", "UTC", 1);
-    tzset();
     trim_heap_before_fork();
     return 0;
 }
