@@ -1,0 +1,641 @@
+namespace jam_compiler
+
+// ES class lowering into canonical block-parameter SSA IR:
+// declarations, expressions, constructors, `extends` heritage, `super()` with
+// TDZ checks, `super.prop` / `super.method(...)`, public & `#private` instance
+// fields, static fields, static initialization blocks, methods, and getters/setters.
+// Zero dependency on legacy `ir/` or `hir/`.
+
+priv fn cls_u64_to_str(val: u64) -> str {
+    if val == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let n = val
+    while n > 0 {
+        digits.push((48u64 + (n % 10)).to_u8())
+        n = n / 10
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let b = digits[i]
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Mangle a private identifier (`#foo` or `jam_ts` binder spelling `@#foo`)
+/// to a class-unique hidden property name (`__priv_<class_id>_foo`).
+pub fn ssa_mangle_private_name(class_id: u64, raw: str) -> str {
+    let bare = if raw.starts_with("@#") {
+        raw[2..raw.len()]
+    } else if raw.starts_with("#") {
+        raw[1..raw.len()]
+    } else {
+        raw
+    }
+    let out = "__priv_"
+    out.push(cls_u64_to_str(class_id))
+    out.push("_")
+    out.push(bare)
+    out
+}
+
+priv fn cls_has_mod(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId, target: jam_ts.Syntax) -> bool {
+    let n = jam_ts.node_child_count(tree, node)
+    for i in 0..n {
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, node, i)) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cls_is_mod_or_skip(k: jam_ts.Syntax) -> bool {
+    k is .DeclareKeyword | .ExportKeyword | .DefaultKeyword | .PublicKeyword |
+        .PrivateKeyword | .ProtectedKeyword | .StaticKeyword | .AbstractKeyword |
+        .ReadonlyKeyword | .AsyncKeyword | .OverrideKeyword | .AccessorKeyword |
+        .Decorator | .AsteriskToken
+}
+
+priv fn cls_member_name_node(tree: jam_ts.SyntaxTree, member: jam_ts.NodeId) -> Option<jam_ts.NodeId> {
+    let n = jam_ts.node_child_count(tree, member)
+    for i in 0..n {
+        let ch = jam_ts.node_child(tree, member, i)
+        let ck = jam_ts.node_kind(tree, ch)
+        if cls_is_mod_or_skip(ck) {
+            continue
+        }
+        return .Some(ch)
+    }
+    .None
+}
+
+priv fn cls_resolve_key_name(ctx: SsaLowerCtx, env: SsaFnEnv, name_node: jam_ts.NodeId) -> str {
+    let raw = ssa_strip_string_quotes(ssa_node_name(ctx, name_node))
+    if jam_ts.node_kind(ctx.tree, name_node) == .PrivateIdentifier {
+        return fn_resolve_private_name(env, raw) ?? raw
+    }
+    raw
+}
+
+priv fn cls_field_init_expr(tree: jam_ts.SyntaxTree, prop_node: jam_ts.NodeId) -> Option<jam_ts.NodeId> {
+    if jam_ts.node_op(tree, prop_node) != .Equals {
+        return .None
+    }
+    let n = jam_ts.node_child_count(tree, prop_node)
+    if n == 0 {
+        return .None
+    }
+    let last = jam_ts.node_child(tree, prop_node, n - 1)
+    if jam_ts.annotation_node(jam_ts.node_kind(tree, last)) {
+        return .None
+    }
+    .Some(last)
+}
+
+/// Emit initializers for public & private instance fields on the current `this`.
+pub fn cls_emit_instance_field_inits(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    fields: Vec<jam_ts.NodeId>,
+) {
+    if fields.is_empty() {
+        return
+    }
+    let this_v = fn_emit_read_var(mut ctx, env, "this")
+    for fnode in fields {
+        let val = match cls_field_init_expr(ctx.tree, fnode) {
+            .Some(init_expr) => fn_lower_expr(mut ctx, mut env, init_expr),
+            .None => ssa_emit_undef(mut ctx),
+        }
+        if cls_member_name_node(ctx.tree, fnode) is .Some(name_node) {
+            if jam_ts.node_kind(ctx.tree, name_node) == .ComputedPropertyName &&
+                jam_ts.node_child_count(ctx.tree, name_node) > 0 {
+                let key_v = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, name_node, 0))
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                ssa_emit(mut ctx, .IcSetElem { site_id, obj: this_v, key: key_v, val })
+            } else {
+                let key_name = cls_resolve_key_name(ctx, env, name_node)
+                let name_id = ssa_intern_str(mut ctx, key_name)
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                ssa_emit(mut ctx, .IcSet { site_id, obj: this_v, name_id, val })
+            }
+        }
+    }
+}
+
+/// Lower a `super(...)` constructor call inside a derived class constructor.
+/// Updates `this` (boxed cell or local slot) and marks `__super_called = true`
+/// so subsequent `this` reads pass the TDZ check.
+pub fn ssa_lower_super_call(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, move args: Vec<u64>) -> u64 {
+    let super_ctor_val = if !env.active_super_ctor_name.is_empty() {
+        fn_emit_read_var(mut ctx, env, env.active_super_ctor_name)
+    } else {
+        ssa_emit_undef(mut ctx)
+    }
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .SuperCall { dst, super_ctor: super_ctor_val, args: move args, tv: ssa_dyn_tv() })
+    // Update `this` binding with the constructed base instance.
+    fn_emit_write_var(mut ctx, mut env, "this", dst)
+    // Mark `super()` as called for TDZ guards.
+    if !env.active_super_called_name.is_empty() {
+        let t_bool = ssa_emit_bool(mut ctx, true)
+        fn_emit_write_var(mut ctx, mut env, env.active_super_called_name, t_bool)
+    }
+    // Run derived-class instance field initializers immediately after `super(...)`.
+    if !env.pending_derived_fields.is_empty() {
+        let fields = std.mem.take(mut env.pending_derived_fields)
+        cls_emit_instance_field_inits(mut ctx, mut env, fields)
+    }
+    dst
+}
+
+/// Lower a `super.prop` read (for instance methods/ctors reads `superCtor.prototype[prop]`,
+/// for static methods/blocks reads `superCtor[prop]`).
+pub fn ssa_lower_super_member(mut ctx: SsaLowerCtx, env: SsaFnEnv, prop_name: str) -> u64 {
+    let super_ctor_val = if !env.active_super_ctor_name.is_empty() {
+        fn_emit_read_var(mut ctx, env, env.active_super_ctor_name)
+    } else {
+        ssa_emit_undef(mut ctx)
+    }
+    let lookup_base = if env.active_super_is_static {
+        super_ctor_val
+    } else {
+        let proto_name = ssa_intern_str(mut ctx, "prototype")
+        let proto_site = ssa_alloc_ic_site(mut ctx)
+        let proto_v = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .IcGet { dst: proto_v, site_id: proto_site, obj: super_ctor_val, name_id: proto_name, tv: ssa_dyn_tv() })
+        proto_v
+    }
+    let name_id = ssa_intern_str(mut ctx, prop_name)
+    let site_id = ssa_alloc_ic_site(mut ctx)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .IcGet { dst, site_id, obj: lookup_base, name_id, tv: ssa_dyn_tv() })
+    dst
+}
+
+priv fn cls_attach_member_value(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    target_obj: u64,
+    name_node: jam_ts.NodeId,
+    val: u64,
+) {
+    if jam_ts.node_kind(ctx.tree, name_node) == .ComputedPropertyName &&
+        jam_ts.node_child_count(ctx.tree, name_node) > 0 {
+        let key_v = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, name_node, 0))
+        let site_id = ssa_alloc_ic_site(mut ctx)
+        ssa_emit(mut ctx, .IcSetElem { site_id, obj: target_obj, key: key_v, val })
+    } else {
+        let key_name = cls_resolve_key_name(ctx, env, name_node)
+        let name_id = ssa_intern_str(mut ctx, key_name)
+        let site_id = ssa_alloc_ic_site(mut ctx)
+        ssa_emit(mut ctx, .IcSet { site_id, obj: target_obj, name_id, val })
+    }
+}
+
+priv fn cls_attach_accessor(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    target_obj: u64,
+    name_node: jam_ts.NodeId,
+    accessor_fn_val: u64,
+    is_getter: bool,
+) {
+    let desc = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewObject { dst: desc })
+    let slot_name = ssa_intern_str(mut ctx, if is_getter { "get" } else { "set" })
+    let slot_site = ssa_alloc_ic_site(mut ctx)
+    ssa_emit(mut ctx, .IcSet { site_id: slot_site, obj: desc, name_id: slot_name, val: accessor_fn_val })
+    let enum_name = ssa_intern_str(mut ctx, "enumerable")
+    let enum_site = ssa_alloc_ic_site(mut ctx)
+    let f_bool = ssa_emit_bool(mut ctx, false)
+    ssa_emit(mut ctx, .IcSet { site_id: enum_site, obj: desc, name_id: enum_name, val: f_bool })
+    let cfg_name = ssa_intern_str(mut ctx, "configurable")
+    let cfg_site = ssa_alloc_ic_site(mut ctx)
+    let t_bool = ssa_emit_bool(mut ctx, true)
+    ssa_emit(mut ctx, .IcSet { site_id: cfg_site, obj: desc, name_id: cfg_name, val: t_bool })
+
+    let key_v = if jam_ts.node_kind(ctx.tree, name_node) == .ComputedPropertyName &&
+        jam_ts.node_child_count(ctx.tree, name_node) > 0 {
+        fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, name_node, 0))
+    } else {
+        let key_name = cls_resolve_key_name(ctx, env, name_node)
+        ssa_emit_str(mut ctx, key_name)
+    }
+
+    let obj_ctor = fn_emit_read_var(mut ctx, env, "Object")
+    let def_prop_name = ssa_intern_str(mut ctx, "defineProperty")
+    let def_site = ssa_alloc_ic_site(mut ctx)
+    let ignored = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .IcCallMethod {
+        dst: ignored,
+        site_id: def_site,
+        recv: obj_ctor,
+        name_id: def_prop_name,
+        args: [target_obj, key_v, desc],
+        tv: ssa_dyn_tv(),
+    })
+}
+
+priv fn cls_synthesize_default_ctor(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    class_name: str,
+    has_extends: bool,
+    super_ctor_name: str,
+    instance_fields: Vec<jam_ts.NodeId>,
+    move cls_stack: Vec<SsaClassEnv>,
+) -> u64 {
+    let fn_id = ctx.mod_out.functions.len()
+    let ctor_fn = SsaFunc {
+        id: fn_id,
+        name: if class_name.is_empty() { "constructor" } else { class_name.clone() },
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    }
+    let entry_bb = ssa_add_block(mut ctor_fn, "entry")
+    ctx.mod_out.functions.push(SsaFunc {
+        id: fn_id,
+        name: if class_name.is_empty() { "constructor" } else { class_name.clone() },
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    })
+
+    let outer_super_slot: Option<u64> = if has_extends {
+        ssa_lookup_local(ctx, super_ctor_name)
+    } else {
+        .None
+    }
+
+    let sub_ctx = ssa_new_lower_ctx(
+        move ctx.text,
+        move ctx.tree,
+        move ctx.sema,
+        ctx.module_id,
+        move ctx.mod_out,
+        move ctor_fn,
+    )
+    let sub_env = SsaFnEnv {
+        is_derived_ctor: has_extends,
+        class_stack: move cls_stack,
+        next_class_id: env.next_class_id,
+        active_super_ctor_name: if has_extends { super_ctor_name.clone() } else { "" },
+        active_super_called_name: if has_extends { "__super_called" } else { "" },
+    }
+
+    let this_pv = ssa_val(mut sub_ctx)
+    sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+        val: this_pv,
+        ty: .Dynamic,
+        prov: .Dynamic,
+        rc: .Owned,
+    })
+
+    let args_pv: Option<u64> = .None
+    if has_extends {
+        let apv = ssa_val(mut sub_ctx)
+        sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+            val: apv,
+            ty: .Dynamic,
+            prov: .Dynamic,
+            rc: .Owned,
+        })
+        args_pv = .Some(apv)
+    }
+
+    let super_cap_val: Option<u64> = .None
+    if has_extends {
+        if outer_super_slot is .Some(sc_outer) {
+            let sc_pv = ssa_val(mut sub_ctx)
+            sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+                val: sc_pv,
+                ty: .Dynamic,
+                prov: .Dynamic,
+                rc: .Owned,
+            })
+            let sc_slot = ssa_declare_dyn_local(mut sub_ctx, super_ctor_name, true)
+            ssa_emit_store_local(mut sub_ctx, sc_slot, sc_pv)
+            super_cap_val = .Some(sc_outer)
+        }
+    }
+    let _ = super_cap_val
+
+    sub_ctx.fn_out.param_count = sub_ctx.fn_out.blocks[entry_bb].params.len()
+
+    let this_slot = ssa_declare_dyn_local(mut sub_ctx, "this", true)
+    ssa_emit_store_local(mut sub_ctx, this_slot, this_pv)
+    sub_env.this_slot = .Some(this_slot)
+
+    if has_extends {
+        let called_init = ssa_emit_bool(mut sub_ctx, false)
+        let called_slot = ssa_declare_dyn_local(mut sub_ctx, "__super_called", false)
+        ssa_emit_store_local(mut sub_ctx, called_slot, called_init)
+        let super_args: Vec<u64> = if args_pv is .Some(a) { [a] } else { [] }
+        let _ = ssa_lower_super_call(mut sub_ctx, mut sub_env, move super_args)
+    }
+
+    cls_emit_instance_field_inits(mut sub_ctx, mut sub_env, instance_fields)
+    let ret_this = fn_emit_read_var(mut sub_ctx, sub_env, "this")
+    ssa_term(mut sub_ctx, .Ret { val: .Some(ret_this) })
+
+    env.next_class_id = sub_env.next_class_id
+    sub_ctx.mod_out.functions[fn_id] = move sub_ctx.fn_out
+    ctx.text = move sub_ctx.text
+    ctx.tree = move sub_ctx.tree
+    ctx.sema = move sub_ctx.sema
+    ctx.mod_out = move sub_ctx.mod_out
+    fn_id
+}
+
+priv fn cls_lower_explicit_ctor(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    ctor_node: jam_ts.NodeId,
+    class_name: str,
+    has_extends: bool,
+    instance_fields: Vec<jam_ts.NodeId>,
+    move cls_stack: Vec<SsaClassEnv>,
+) -> u64 {
+    let saved_super_name = env.active_super_ctor_name.clone()
+    let saved_super_static = env.active_super_is_static
+    env.active_super_is_static = false
+
+    let is_async = false
+    let is_gen = false
+    let ctor_fn_name = if class_name.is_empty() { "constructor" } else { class_name.clone() }
+    let _ = is_async
+    let _ = is_gen
+    let before_fns = ctx.mod_out.functions.len()
+    let _ = fn_lower_callable(
+        mut ctx,
+        mut env,
+        ctor_node,
+        false,
+        ctor_fn_name,
+        instance_fields,
+        cls_stack,
+        has_extends,
+    )
+    let ctor_fn_id = before_fns
+    env.active_super_ctor_name = saved_super_name
+    env.active_super_is_static = saved_super_static
+    ctor_fn_id
+}
+
+priv fn cls_lower_static_block(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    block_member: jam_ts.NodeId,
+    cls_val: u64,
+    cls_stack: Vec<SsaClassEnv>,
+) {
+    let saved_static = env.active_super_is_static
+    env.active_super_is_static = true
+    let blk_fn = fn_lower_callable(mut ctx, mut env, block_member, false, "static_init", [], cls_stack, false)
+    env.active_super_is_static = saved_static
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .CallIndirect { dst, callee: blk_fn, this_val: cls_val, args: [], tv: ssa_dyn_tv() })
+}
+
+priv fn cls_lower_class_node(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    node: jam_ts.NodeId,
+    bind_in_outer: bool,
+) -> u64 {
+    let class_id = env.next_class_id
+    env.next_class_id = class_id + 1
+
+    let class_name = ""
+    let super_expr: Option<jam_ts.NodeId> = .None
+    let ctor_node: Option<jam_ts.NodeId> = .None
+    let instance_fields: Vec<jam_ts.NodeId> = []
+    let instance_methods: Vec<jam_ts.NodeId> = []
+    let static_methods: Vec<jam_ts.NodeId> = []
+    let static_init_order: Vec<jam_ts.NodeId> = []
+
+    let cls_env = SsaClassEnv {
+        class_id,
+        class_name: "",
+    }
+
+    let n = jam_ts.node_child_count(ctx.tree, node)
+    for i in 0..n {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .Identifier && class_name.is_empty() {
+            class_name = ssa_node_name(ctx, ch)
+            cls_env.class_name = class_name.clone()
+        } else if ck == .HeritageClause && jam_ts.node_op(ctx.tree, ch) == .Extends {
+            if jam_ts.node_child_count(ctx.tree, ch) > 0 {
+                let first_type = jam_ts.node_child(ctx.tree, ch, 0)
+                if jam_ts.node_kind(ctx.tree, first_type) == .ExpressionWithTypeArguments &&
+                    jam_ts.node_child_count(ctx.tree, first_type) > 0 {
+                    super_expr = .Some(jam_ts.node_child(ctx.tree, first_type, 0))
+                } else {
+                    super_expr = .Some(first_type)
+                }
+            }
+        } else if ck == .Constructor {
+            ctor_node = .Some(ch)
+        } else if ck == .PropertyDeclaration {
+            let is_static = cls_has_mod(ctx.tree, ch, .StaticKeyword)
+            if cls_member_name_node(ctx.tree, ch) is .Some(nn) {
+                if jam_ts.node_kind(ctx.tree, nn) == .PrivateIdentifier {
+                    let raw = ssa_node_name(ctx, nn)
+                    let mangled = ssa_mangle_private_name(class_id, raw)
+                    cls_env.private_names.insert(raw.clone(), mangled.clone())
+                    cls_env.private_keys.push(raw)
+                    cls_env.private_vals.push(mangled)
+                }
+            }
+            if is_static {
+                static_init_order.push(ch)
+            } else {
+                instance_fields.push(ch)
+            }
+        } else if ck is .MethodDeclaration | .GetAccessor | .SetAccessor {
+            let is_static = cls_has_mod(ctx.tree, ch, .StaticKeyword)
+            if cls_member_name_node(ctx.tree, ch) is .Some(nn) {
+                if jam_ts.node_kind(ctx.tree, nn) == .PrivateIdentifier {
+                    let raw = ssa_node_name(ctx, nn)
+                    let mangled = ssa_mangle_private_name(class_id, raw)
+                    cls_env.private_names.insert(raw.clone(), mangled.clone())
+                    cls_env.private_keys.push(raw)
+                    cls_env.private_vals.push(mangled)
+                }
+            }
+            if is_static {
+                static_methods.push(ch)
+            } else {
+                instance_methods.push(ch)
+            }
+        } else if ck == .ClassStaticBlockDeclaration {
+            static_init_order.push(ch)
+        }
+    }
+
+    // Evaluate `extends` heritage expression in enclosing scope.
+    let has_extends = super_expr.is_some()
+    let super_ctor_val: Option<u64> = .None
+    let super_ctor_name = ""
+    if super_expr is .Some(se) {
+        let sv = fn_lower_expr(mut ctx, mut env, se)
+        let nm = "__super_ctor_"
+        nm.push(cls_u64_to_str(class_id))
+        super_ctor_name = nm
+        let sc_slot = ssa_declare_dyn_local(mut ctx, super_ctor_name, false)
+        ssa_emit_store_local(mut ctx, sc_slot, sv)
+        cls_env.super_ctor_name = super_ctor_name.clone()
+        cls_env.super_ctor_slot = .Some(sc_slot)
+        cls_env.has_extends = true
+        super_ctor_val = .Some(sv)
+    }
+
+    // Push class env for private name resolution & `super` tracking.
+    let saved_super_name = env.active_super_ctor_name.clone()
+    let saved_super_static = env.active_super_is_static
+    env.class_stack.push(cls_env)
+    if has_extends {
+        env.active_super_ctor_name = super_ctor_name.clone()
+    }
+
+    // Lower constructor (explicit or synthesized default).
+    let ctor_fn_id = match ctor_node {
+        .Some(cn) => cls_lower_explicit_ctor(
+            mut ctx,
+            mut env,
+            cn,
+            class_name,
+            has_extends,
+            instance_fields,
+            fn_snapshot_class_stack(env),
+        ),
+        .None => cls_synthesize_default_ctor(
+            mut ctx,
+            mut env,
+            class_name,
+            has_extends,
+            super_ctor_name,
+            instance_fields,
+            fn_snapshot_class_stack(env),
+        ),
+    }
+
+    // Emit `NewClass` instruction creating the constructor + prototype hierarchy.
+    let name_id = ssa_intern_str(mut ctx, class_name)
+    let cls_val = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewClass { dst: cls_val, ctor_fn_id, super_ctor: super_ctor_val, name_id })
+
+    // Bind class declaration name early so static fields/blocks/methods can reference it.
+    if bind_in_outer && !class_name.is_empty() {
+        let _ = fn_declare_and_init_var(mut ctx, mut env, class_name, cls_val, false)
+    }
+
+    // Attach instance methods, getters, and setters onto `Class.prototype`.
+    if !instance_methods.is_empty() {
+        let proto_name = ssa_intern_str(mut ctx, "prototype")
+        let proto_site = ssa_alloc_ic_site(mut ctx)
+        let proto_obj = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .IcGet { dst: proto_obj, site_id: proto_site, obj: cls_val, name_id: proto_name, tv: ssa_dyn_tv() })
+        env.active_super_is_static = false
+        for mnode in instance_methods {
+            let mk = jam_ts.node_kind(ctx.tree, mnode)
+            let mname_opt = cls_member_name_node(ctx.tree, mnode)
+            let forced_mname = if mname_opt is .Some(mn) { cls_resolve_key_name(ctx, env, mn) } else { "" }
+            let mfn_val = fn_lower_callable(
+                mut ctx,
+                mut env,
+                mnode,
+                false,
+                forced_mname,
+                [],
+                fn_snapshot_class_stack(env),
+                false,
+            )
+            if mname_opt is .Some(mn) {
+                if mk == .GetAccessor {
+                    cls_attach_accessor(mut ctx, mut env, proto_obj, mn, mfn_val, true)
+                } else if mk == .SetAccessor {
+                    cls_attach_accessor(mut ctx, mut env, proto_obj, mn, mfn_val, false)
+                } else {
+                    cls_attach_member_value(mut ctx, mut env, proto_obj, mn, mfn_val)
+                }
+            }
+        }
+    }
+
+    // Attach static methods, getters, and setters directly onto the class constructor.
+    if !static_methods.is_empty() {
+        env.active_super_is_static = true
+        for mnode in static_methods {
+            let mk = jam_ts.node_kind(ctx.tree, mnode)
+            let mname_opt = cls_member_name_node(ctx.tree, mnode)
+            let forced_mname = if mname_opt is .Some(mn) { cls_resolve_key_name(ctx, env, mn) } else { "" }
+            let mfn_val = fn_lower_callable(
+                mut ctx,
+                mut env,
+                mnode,
+                false,
+                forced_mname,
+                [],
+                fn_snapshot_class_stack(env),
+                false,
+            )
+            if mname_opt is .Some(mn) {
+                if mk == .GetAccessor {
+                    cls_attach_accessor(mut ctx, mut env, cls_val, mn, mfn_val, true)
+                } else if mk == .SetAccessor {
+                    cls_attach_accessor(mut ctx, mut env, cls_val, mn, mfn_val, false)
+                } else {
+                    cls_attach_member_value(mut ctx, mut env, cls_val, mn, mfn_val)
+                }
+            }
+        }
+    }
+
+    // Run static field initializers and static initialization blocks in exact source order.
+    env.active_super_is_static = true
+    for snode in static_init_order {
+        if jam_ts.node_kind(ctx.tree, snode) == .ClassStaticBlockDeclaration {
+            cls_lower_static_block(mut ctx, mut env, snode, cls_val, fn_snapshot_class_stack(env))
+        } else {
+            let val = match cls_field_init_expr(ctx.tree, snode) {
+                .Some(init_expr) => fn_lower_expr(mut ctx, mut env, init_expr),
+                .None => ssa_emit_undef(mut ctx),
+            }
+            if cls_member_name_node(ctx.tree, snode) is .Some(mn) {
+                cls_attach_member_value(mut ctx, mut env, cls_val, mn, val)
+            }
+        }
+    }
+
+    // Pop class env and restore outer super context.
+    if !env.class_stack.is_empty() {
+        env.class_stack.truncate(env.class_stack.len() - 1)
+    }
+    env.active_super_ctor_name = saved_super_name
+    env.active_super_is_static = saved_super_static
+    cls_val
+}
+
+/// Public entrypoint (for Task 1.7): lower a `ClassDeclaration` AST node,
+/// binding its name in the enclosing scope and returning the class SSA value.
+pub fn ssa_lower_class_decl(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    cls_lower_class_node(mut ctx, mut env, node, true)
+}
+
+/// Public entrypoint (for Task 1.7): lower a `ClassExpression` AST node.
+pub fn ssa_lower_class_expr(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    cls_lower_class_node(mut ctx, mut env, node, false)
+}

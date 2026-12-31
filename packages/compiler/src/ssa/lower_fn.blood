@@ -1,0 +1,2257 @@
+namespace jam_compiler
+
+// Function, arrow function, closure, lexical capture analysis, mutable upvalue
+// cell boxing, default/rest/destructured parameters, `this`, `arguments`, and
+// `new.target` lowering into canonical block-parameter SSA IR.
+// Zero dependency on legacy `ir/` or `hir/`.
+
+pub struct SsaCaptureInfo {
+    pub name: str
+    pub outer_slot: u64
+    pub is_mutable: bool
+    pub is_this: bool = false
+    pub is_new_target: bool = false
+    pub is_arguments: bool = false
+    pub is_super: bool = false
+}
+
+pub struct SsaCapturePlan {
+    pub captures: Vec<SsaCaptureInfo> = []
+    pub mutable_locals: Vec<str> = []
+    pub uses_this: bool = false
+    pub uses_arguments: bool = false
+    pub uses_new_target: bool = false
+    pub uses_super: bool = false
+    pub param_names: Vec<str> = []
+}
+
+pub struct SsaClassEnv {
+    pub class_id: u64
+    pub class_name: str
+    pub super_ctor_name: str = ""
+    pub super_ctor_slot: Option<u64> = .None
+    pub has_extends: bool = false
+    pub is_static_ctx: bool = false
+    pub super_called_name: str = ""
+    pub super_called_slot: Option<u64> = .None
+    pub private_names: Map<str, str> = Map.new()
+    pub private_keys: Vec<str> = []
+    pub private_vals: Vec<str> = []
+}
+
+pub struct SsaFnEnv {
+    pub is_arrow: bool = false
+    pub is_derived_ctor: bool = false
+    pub is_static_block: bool = false
+    pub is_method: bool = false
+    pub this_slot: Option<u64> = .None
+    pub new_target_slot: Option<u64> = .None
+    pub arguments_slot: Option<u64> = .None
+    pub cell_slots: Map<str, u64> = Map.new()
+    pub boxed_names: Set<str> = Set.new()
+    pub class_stack: Vec<SsaClassEnv> = []
+    pub next_class_id: u64 = 1
+    pub declared_names: Vec<str> = []
+    pub declared_set: Set<str> = Set.new()
+    pub mutated_in_fn: Set<str> = Set.new()
+    pub fn_name_to_id: Map<str, u64> = Map.new()
+    pub active_super_ctor_name: str = ""
+    pub active_super_is_static: bool = false
+    pub active_super_called_name: str = ""
+    pub pending_derived_fields: Vec<jam_ts.NodeId> = []
+}
+
+pub fn ssa_new_fn_env() -> SsaFnEnv {
+    SsaFnEnv {}
+}
+
+priv struct FnAnalysisState {
+    local_decls: Set<str> = Set.new()
+    local_decl_list: Vec<str> = []
+    refs: Set<str> = Set.new()
+    ref_list: Vec<str> = []
+    mutated: Set<str> = Set.new()
+    mutated_list: Vec<str> = []
+    child_refs: Set<str> = Set.new()
+    child_mutated: Set<str> = Set.new()
+    uses_this: bool = false
+    uses_arguments: bool = false
+    uses_new_target: bool = false
+    uses_super: bool = false
+    param_names: Vec<str> = []
+}
+
+priv fn fn_add_unique(mut set: Set<str>, mut list: Vec<str>, name: str) {
+    if name.is_empty() || name == "undefined" {
+        return
+    }
+    if !set.contains(name) {
+        set.insert(name.clone())
+        list.push(name.clone())
+    }
+}
+
+priv fn fn_add_decl(mut st: FnAnalysisState, name: str) {
+    fn_add_unique(mut st.local_decls, mut st.local_decl_list, name)
+}
+
+priv fn fn_add_ref(mut st: FnAnalysisState, name: str, in_child: bool) {
+    if name == "arguments" {
+        st.uses_arguments = true
+        return
+    }
+    fn_add_unique(mut st.refs, mut st.ref_list, name)
+    if in_child {
+        let _ = st.child_refs.insert(name.clone())
+    }
+}
+
+priv fn fn_add_mut(mut st: FnAnalysisState, name: str, in_child: bool) {
+    if name.is_empty() || name == "undefined" {
+        return
+    }
+    fn_add_unique(mut st.mutated, mut st.mutated_list, name)
+    fn_add_unique(mut st.refs, mut st.ref_list, name)
+    if in_child {
+        let _ = st.child_mutated.insert(name.clone())
+        let _ = st.child_refs.insert(name.clone())
+    }
+}
+
+priv fn fn_is_assign_op(kind: jam_ts.Syntax) -> bool {
+    kind is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+        .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken |
+        .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+priv fn fn_is_modifier_kind(k: jam_ts.Syntax) -> bool {
+    k is .DeclareKeyword | .ExportKeyword | .DefaultKeyword | .PublicKeyword |
+        .PrivateKeyword | .ProtectedKeyword | .StaticKeyword | .AbstractKeyword |
+        .ReadonlyKeyword | .AsyncKeyword | .OverrideKeyword | .AccessorKeyword |
+        .Decorator
+}
+
+priv fn fn_has_child_kind(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId, target: jam_ts.Syntax) -> bool {
+    let n = jam_ts.node_child_count(tree, node)
+    for i in 0..n {
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, node, i)) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fn_is_meta_new_target(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    if jam_ts.node_kind(tree, node) != .MetaProperty {
+        return false
+    }
+    let start = jam_ts.node_start(tree, node)
+    if start + 3 <= text.len() {
+        let head = text[start..start + 3]
+        if head != "new" {
+            return false
+        }
+    } else {
+        return false
+    }
+    if jam_ts.node_child_count(tree, node) > 0 {
+        let prop = jam_ts.node_child(tree, node, 0)
+        return jam_ts.node_spelling(text, tree, prop) == "target"
+    }
+    false
+}
+
+priv fn fn_collect_pattern_decls(text: str, tree: jam_ts.SyntaxTree, pat: jam_ts.NodeId, mut st: FnAnalysisState, record_param: bool) {
+    let pk = jam_ts.node_kind(tree, pat)
+    match pk {
+        .Identifier => {
+            let nm = jam_ts.node_spelling(text, tree, pat)
+            fn_add_decl(mut st, nm)
+            if record_param {
+                st.param_names.push(nm)
+            }
+        },
+        .ArrayBindingPattern | .ObjectBindingPattern => {
+            let n = jam_ts.node_child_count(tree, pat)
+            for i in 0..n {
+                let el = jam_ts.node_child(tree, pat, i)
+                if jam_ts.node_kind(tree, el) != .BindingElement {
+                    continue
+                }
+                let ec = jam_ts.node_child_count(tree, el)
+                let pos: u64 = 0
+                if pos < ec && jam_ts.node_kind(tree, jam_ts.node_child(tree, el, pos)) == .DotDotDotToken {
+                    pos += 1
+                }
+                if pos >= ec {
+                    continue
+                }
+                let has_colon = jam_ts.node_op(tree, el) == .Colon
+                let target_pos = if has_colon && pos + 1 < ec { pos + 1 } else { pos }
+                fn_collect_pattern_decls(text, tree, jam_ts.node_child(tree, el, target_pos), mut st, false)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn fn_collect_assign_target_muts(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    lhs: jam_ts.NodeId,
+    mut st: FnAnalysisState,
+    in_child: bool,
+    shadowed: Set<str>,
+) {
+    let lk = jam_ts.node_kind(tree, lhs)
+    match lk {
+        .Identifier => {
+            let nm = jam_ts.node_spelling(text, tree, lhs)
+            if !shadowed.contains(nm) {
+                fn_add_mut(mut st, nm, in_child)
+            }
+        },
+        .ArrayLiteralExpression => {
+            let n = jam_ts.node_child_count(tree, lhs)
+            for i in 0..n {
+                let ch = jam_ts.node_child(tree, lhs, i)
+                let ck = jam_ts.node_kind(tree, ch)
+                if ck == .SpreadElement && jam_ts.node_child_count(tree, ch) > 0 {
+                    fn_collect_assign_target_muts(text, tree, jam_ts.node_child(tree, ch, 0), mut st, in_child, shadowed)
+                } else if ck == .BinaryExpression && jam_ts.node_child_count(tree, ch) >= 3 {
+                    fn_collect_assign_target_muts(text, tree, jam_ts.node_child(tree, ch, 0), mut st, in_child, shadowed)
+                    fn_scan_node(text, tree, jam_ts.node_child(tree, ch, 2), mut st, in_child, false, shadowed)
+                } else if ck != .OmittedExpression {
+                    fn_collect_assign_target_muts(text, tree, ch, mut st, in_child, shadowed)
+                }
+            }
+        },
+        .ObjectLiteralExpression => {
+            let n = jam_ts.node_child_count(tree, lhs)
+            for i in 0..n {
+                let ch = jam_ts.node_child(tree, lhs, i)
+                let ck = jam_ts.node_kind(tree, ch)
+                if ck == .ShorthandPropertyAssignment && jam_ts.node_child_count(tree, ch) > 0 {
+                    fn_collect_assign_target_muts(text, tree, jam_ts.node_child(tree, ch, 0), mut st, in_child, shadowed)
+                } else if ck == .PropertyAssignment && jam_ts.node_child_count(tree, ch) >= 2 {
+                    let key_n = jam_ts.node_child(tree, ch, 0)
+                    if jam_ts.node_kind(tree, key_n) == .ComputedPropertyName {
+                        fn_scan_node(text, tree, key_n, mut st, in_child, false, shadowed)
+                    }
+                    fn_collect_assign_target_muts(text, tree, jam_ts.node_child(tree, ch, jam_ts.node_child_count(tree, ch) - 1), mut st, in_child, shadowed)
+                } else if ck == .SpreadAssignment && jam_ts.node_child_count(tree, ch) > 0 {
+                    fn_collect_assign_target_muts(text, tree, jam_ts.node_child(tree, ch, 0), mut st, in_child, shadowed)
+                }
+            }
+        },
+        .ParenthesizedExpression | .NonNullExpression | .AsExpression => {
+            if jam_ts.node_child_count(tree, lhs) > 0 {
+                fn_collect_assign_target_muts(text, tree, jam_ts.node_child(tree, lhs, 0), mut st, in_child, shadowed)
+            }
+        },
+        _ => fn_scan_node(text, tree, lhs, mut st, in_child, false, shadowed),
+    }
+}
+
+priv fn fn_copy_str_set(src: Set<str>, names: Vec<str>) -> Set<str> {
+    let dst: Set<str> = Set.new()
+    for s in names {
+        if src.contains(s) {
+            dst.insert(s.clone())
+        }
+    }
+    dst
+}
+
+priv fn fn_add_pattern_to_shadow(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    pat: jam_ts.NodeId,
+    mut sh: Set<str>,
+    mut sh_list: Vec<str>,
+) {
+    let pk = jam_ts.node_kind(tree, pat)
+    match pk {
+        .Identifier => {
+            let nm = jam_ts.node_spelling(text, tree, pat)
+            fn_add_unique(mut sh, mut sh_list, nm)
+        },
+        .ArrayBindingPattern | .ObjectBindingPattern => {
+            let n = jam_ts.node_child_count(tree, pat)
+            for i in 0..n {
+                let el = jam_ts.node_child(tree, pat, i)
+                if jam_ts.node_kind(tree, el) != .BindingElement { continue }
+                let ec = jam_ts.node_child_count(tree, el)
+                let pos: u64 = 0
+                if pos < ec && jam_ts.node_kind(tree, jam_ts.node_child(tree, el, pos)) == .DotDotDotToken {
+                    pos += 1
+                }
+                if pos >= ec { continue }
+                let target_pos = if jam_ts.node_op(tree, el) == .Colon && pos + 1 < ec { pos + 1 } else { pos }
+                fn_add_pattern_to_shadow(text, tree, jam_ts.node_child(tree, el, target_pos), mut sh, mut sh_list)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn fn_scan_nested_fn(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    is_arrow: bool,
+    mut st: FnAnalysisState,
+    lex_blocked: bool,
+    outer_shadowed: Set<str>,
+) {
+    let sh: Set<str> = Set.new()
+    let sh_list: Vec<str> = []
+    for nm in st.local_decl_list {
+        if outer_shadowed.contains(nm) {
+            fn_add_unique(mut sh, mut sh_list, nm)
+        }
+    }
+    // Collect names declared directly inside nested fn so they shadow outer names.
+    let sub_st = FnAnalysisState {}
+    let n = jam_ts.node_child_count(tree, node)
+    let first_ident_done = false
+    for i in 0..n {
+        let ch = jam_ts.node_child(tree, node, i)
+        let ck = jam_ts.node_kind(tree, ch)
+        if !is_arrow && ck == .Identifier && !first_ident_done {
+            first_ident_done = true
+            let fn_nm = jam_ts.node_spelling(text, tree, ch)
+            fn_add_unique(mut sh, mut sh_list, fn_nm)
+            continue
+        }
+        if ck == .Parameter {
+            let pc = jam_ts.node_child_count(tree, ch)
+            let ppos: u64 = 0
+            while ppos < pc && fn_is_modifier_kind(jam_ts.node_kind(tree, jam_ts.node_child(tree, ch, ppos))) {
+                ppos += 1
+            }
+            if ppos < pc && jam_ts.node_kind(tree, jam_ts.node_child(tree, ch, ppos)) == .DotDotDotToken {
+                ppos += 1
+            }
+            if ppos < pc {
+                let ppat = jam_ts.node_child(tree, ch, ppos)
+                fn_add_pattern_to_shadow(text, tree, ppat, mut sh, mut sh_list)
+                // Default parameter expressions live in nested fn scope.
+                if jam_ts.node_op(tree, ch) == .Equals && pc > ppos + 1 {
+                    let def_expr = jam_ts.node_child(tree, ch, pc - 1)
+                    if !jam_ts.annotation_node(jam_ts.node_kind(tree, def_expr)) {
+                        fn_scan_node(text, tree, def_expr, mut st, true, lex_blocked || !is_arrow, sh)
+                    }
+                }
+            }
+        }
+    }
+    // Also pre-collect local declarations inside nested fn body for shadowing.
+    for i in 0..n {
+        let ch = jam_ts.node_child(tree, node, i)
+        let ck = jam_ts.node_kind(tree, ch)
+        if ck == .Block {
+            fn_precollect_body_decls(text, tree, ch, mut sub_st)
+        }
+    }
+    for d in sub_st.local_decl_list {
+        fn_add_unique(mut sh, mut sh_list, d)
+    }
+    let next_blocked = lex_blocked || !is_arrow
+    for i in 0..n {
+        let ch = jam_ts.node_child(tree, node, i)
+        let ck = jam_ts.node_kind(tree, ch)
+        if ck == .Parameter || ck == .TypeParameter || ck == .EqualsGreaterThanToken ||
+            fn_is_modifier_kind(ck) || ck == .AsteriskToken || jam_ts.annotation_node(ck) {
+            continue
+        }
+        if !is_arrow && ck == .Identifier {
+            continue
+        }
+        fn_scan_node(text, tree, ch, mut st, true, next_blocked, sh)
+    }
+}
+
+priv fn fn_precollect_body_decls(text: str, tree: jam_ts.SyntaxTree, node: jam_ts.NodeId, mut st: FnAnalysisState) {
+    let k = jam_ts.node_kind(tree, node)
+    if k is .FunctionDeclaration | .ClassDeclaration {
+        let n = jam_ts.node_child_count(tree, node)
+        for i in 0..n {
+            let ch = jam_ts.node_child(tree, node, i)
+            if jam_ts.node_kind(tree, ch) == .Identifier {
+                fn_add_decl(mut st, jam_ts.node_spelling(text, tree, ch))
+                break
+            }
+        }
+        return
+    }
+    if k is .FunctionExpression | .ArrowFunction | .ClassExpression |
+        .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor |
+        .ClassStaticBlockDeclaration {
+        return
+    }
+    if k == .VariableDeclaration && jam_ts.node_child_count(tree, node) > 0 {
+        fn_collect_pattern_decls(text, tree, jam_ts.node_child(tree, node, 0), mut st, false)
+        return
+    }
+    if k == .CatchClause {
+        let n = jam_ts.node_child_count(tree, node)
+        if n >= 2 {
+            let decl = jam_ts.node_child(tree, node, 0)
+            if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_child_count(tree, decl) > 0 {
+                fn_collect_pattern_decls(text, tree, jam_ts.node_child(tree, decl, 0), mut st, false)
+            }
+            fn_precollect_body_decls(text, tree, jam_ts.node_child(tree, node, n - 1), mut st)
+        } else if n == 1 {
+            fn_precollect_body_decls(text, tree, jam_ts.node_child(tree, node, 0), mut st)
+        }
+        return
+    }
+    let n = jam_ts.node_child_count(tree, node)
+    for i in 0..n {
+        fn_precollect_body_decls(text, tree, jam_ts.node_child(tree, node, i), mut st)
+    }
+}
+
+priv fn fn_scan_node(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    mut st: FnAnalysisState,
+    in_child: bool,
+    lex_blocked: bool,
+    shadowed: Set<str>,
+) {
+    let k = jam_ts.node_kind(tree, node)
+    if jam_ts.annotation_node(k) || k == .TypeParameter || k == .EmptyStatement || k == .EndOfFile {
+        return
+    }
+    match k {
+        .Identifier => {
+            let nm = jam_ts.node_spelling(text, tree, node)
+            if !shadowed.contains(nm) {
+                if nm == "arguments" {
+                    if !lex_blocked {
+                        st.uses_arguments = true
+                    }
+                } else {
+                    fn_add_ref(mut st, nm, in_child)
+                }
+            }
+        },
+        .ThisKeyword => {
+            if !lex_blocked {
+                st.uses_this = true
+            }
+        },
+        .SuperKeyword => {
+            if !lex_blocked {
+                st.uses_super = true
+            }
+        },
+        .MetaProperty => {
+            if !lex_blocked && fn_is_meta_new_target(text, tree, node) {
+                st.uses_new_target = true
+            }
+        },
+        .PropertyAccessExpression => {
+            let n = jam_ts.node_child_count(tree, node)
+            if n > 0 {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, 0), mut st, in_child, lex_blocked, shadowed)
+            }
+        },
+        .ElementAccessExpression => {
+            let n = jam_ts.node_child_count(tree, node)
+            if n >= 2 {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, 0), mut st, in_child, lex_blocked, shadowed)
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, n - 1), mut st, in_child, lex_blocked, shadowed)
+            }
+        },
+        .BinaryExpression => {
+            if jam_ts.node_child_count(tree, node) >= 3 {
+                let lhs = jam_ts.node_child(tree, node, 0)
+                let op = jam_ts.node_kind(tree, jam_ts.node_child(tree, node, 1))
+                let rhs = jam_ts.node_child(tree, node, 2)
+                if fn_is_assign_op(op) {
+                    if op != .EqualsToken && jam_ts.node_kind(tree, lhs) == .Identifier {
+                        let nm = jam_ts.node_spelling(text, tree, lhs)
+                        if !shadowed.contains(nm) {
+                            fn_add_ref(mut st, nm, in_child)
+                        }
+                    }
+                    fn_collect_assign_target_muts(text, tree, lhs, mut st, in_child, shadowed)
+                    fn_scan_node(text, tree, rhs, mut st, in_child, lex_blocked, shadowed)
+                } else {
+                    fn_scan_node(text, tree, lhs, mut st, in_child, lex_blocked, shadowed)
+                    fn_scan_node(text, tree, rhs, mut st, in_child, lex_blocked, shadowed)
+                }
+            }
+        },
+        .PrefixUnaryExpression | .PostfixUnaryExpression => {
+            let op = jam_ts.node_op(tree, node)
+            if jam_ts.node_child_count(tree, node) > 0 {
+                let target = jam_ts.node_child(tree, node, 0)
+                if op is .Increment | .Decrement {
+                    fn_collect_assign_target_muts(text, tree, target, mut st, in_child, shadowed)
+                } else {
+                    fn_scan_node(text, tree, target, mut st, in_child, lex_blocked, shadowed)
+                }
+            }
+        },
+        .PropertyAssignment => {
+            let n = jam_ts.node_child_count(tree, node)
+            if n >= 2 {
+                let key_n = jam_ts.node_child(tree, node, 0)
+                if jam_ts.node_kind(tree, key_n) == .ComputedPropertyName {
+                    fn_scan_node(text, tree, key_n, mut st, in_child, lex_blocked, shadowed)
+                }
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, n - 1), mut st, in_child, lex_blocked, shadowed)
+            }
+        },
+        .LabeledStatement => {
+            if jam_ts.node_child_count(tree, node) >= 2 {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, 1), mut st, in_child, lex_blocked, shadowed)
+            }
+        },
+        .BreakStatement | .ContinueStatement => {},
+        .VariableDeclaration => {
+            let n = jam_ts.node_child_count(tree, node)
+            if n > 0 {
+                let pat = jam_ts.node_child(tree, node, 0)
+                if !in_child {
+                    fn_collect_pattern_decls(text, tree, pat, mut st, false)
+                }
+                // Scan default initializers inside destructuring patterns.
+                fn_scan_pattern_defaults(text, tree, pat, mut st, in_child, lex_blocked, shadowed)
+                if jam_ts.node_op(tree, node) == .Equals && n >= 2 {
+                    fn_scan_node(text, tree, jam_ts.node_child(tree, node, n - 1), mut st, in_child, lex_blocked, shadowed)
+                }
+            }
+        },
+        .ForInStatement | .ForOfStatement => {
+            let n = jam_ts.node_child_count(tree, node)
+            let idx: u64 = 0
+            if n > 0 && jam_ts.node_kind(tree, jam_ts.node_child(tree, node, 0)) == .AwaitKeyword {
+                idx = 1
+            }
+            if idx + 2 < n {
+                let lhs = jam_ts.node_child(tree, node, idx)
+                if jam_ts.node_kind(tree, lhs) == .VariableDeclarationList {
+                    fn_scan_node(text, tree, lhs, mut st, in_child, lex_blocked, shadowed)
+                } else {
+                    fn_collect_assign_target_muts(text, tree, lhs, mut st, in_child, shadowed)
+                }
+                for i in (idx + 1)..n {
+                    fn_scan_node(text, tree, jam_ts.node_child(tree, node, i), mut st, in_child, lex_blocked, shadowed)
+                }
+            }
+        },
+        .CatchClause => {
+            let n = jam_ts.node_child_count(tree, node)
+            if n >= 2 {
+                let decl = jam_ts.node_child(tree, node, 0)
+                if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_child_count(tree, decl) > 0 {
+                    let pat = jam_ts.node_child(tree, decl, 0)
+                    if !in_child {
+                        fn_collect_pattern_decls(text, tree, pat, mut st, false)
+                    }
+                    fn_scan_pattern_defaults(text, tree, pat, mut st, in_child, lex_blocked, shadowed)
+                }
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, n - 1), mut st, in_child, lex_blocked, shadowed)
+            } else if n == 1 {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, 0), mut st, in_child, lex_blocked, shadowed)
+            }
+        },
+        .FunctionDeclaration | .FunctionExpression => {
+            let n = jam_ts.node_child_count(tree, node)
+            if k == .FunctionDeclaration && !in_child {
+                for i in 0..n {
+                    let ch = jam_ts.node_child(tree, node, i)
+                    if jam_ts.node_kind(tree, ch) == .Identifier {
+                        fn_add_decl(mut st, jam_ts.node_spelling(text, tree, ch))
+                        break
+                    }
+                }
+            }
+            fn_scan_nested_fn(text, tree, node, false, mut st, lex_blocked, shadowed)
+        },
+        .ArrowFunction => {
+            fn_scan_nested_fn(text, tree, node, true, mut st, lex_blocked, shadowed)
+        },
+        .ClassDeclaration | .ClassExpression => {
+            let n = jam_ts.node_child_count(tree, node)
+            if k == .ClassDeclaration && !in_child {
+                for i in 0..n {
+                    let ch = jam_ts.node_child(tree, node, i)
+                    if jam_ts.node_kind(tree, ch) == .Identifier {
+                        fn_add_decl(mut st, jam_ts.node_spelling(text, tree, ch))
+                        break
+                    }
+                }
+            }
+            for i in 0..n {
+                let ch = jam_ts.node_child(tree, node, i)
+                let ck = jam_ts.node_kind(tree, ch)
+                if ck == .HeritageClause {
+                    fn_scan_node(text, tree, ch, mut st, in_child, lex_blocked, shadowed)
+                } else if ck == .MethodDeclaration || ck == .Constructor || ck == .GetAccessor || ck == .SetAccessor {
+                    fn_scan_nested_fn(text, tree, ch, false, mut st, lex_blocked, shadowed)
+                } else if ck == .ClassStaticBlockDeclaration {
+                    let bn = jam_ts.node_child_count(tree, ch)
+                    for bi in 0..bn {
+                        let bch = jam_ts.node_child(tree, ch, bi)
+                        if jam_ts.node_kind(tree, bch) == .Block {
+                            fn_scan_node(text, tree, bch, mut st, true, true, shadowed)
+                        }
+                    }
+                } else if ck == .PropertyDeclaration {
+                    let pn = jam_ts.node_child_count(tree, ch)
+                    let is_static = fn_has_child_kind(tree, ch, .StaticKeyword)
+                    for pi in 0..pn {
+                        let pch = jam_ts.node_child(tree, ch, pi)
+                        let pck = jam_ts.node_kind(tree, pch)
+                        if pck == .ComputedPropertyName {
+                            fn_scan_node(text, tree, pch, mut st, in_child, lex_blocked, shadowed)
+                        } else if !is_static && !fn_is_modifier_kind(pck) && pck != .Identifier && pck != .PrivateIdentifier &&
+                            pck != .QuestionToken && pck != .ExclamationToken && !jam_ts.annotation_node(pck) {
+                            fn_scan_node(text, tree, pch, mut st, true, true, shadowed)
+                        } else if is_static && !fn_is_modifier_kind(pck) && pck != .Identifier && pck != .PrivateIdentifier &&
+                            pck != .QuestionToken && pck != .ExclamationToken && !jam_ts.annotation_node(pck) {
+                            fn_scan_node(text, tree, pch, mut st, true, true, shadowed)
+                        }
+                    }
+                }
+            }
+        },
+        _ => {
+            let n = jam_ts.node_child_count(tree, node)
+            for i in 0..n {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, i), mut st, in_child, lex_blocked, shadowed)
+            }
+        },
+    }
+}
+
+priv fn fn_scan_pattern_defaults(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    pat: jam_ts.NodeId,
+    mut st: FnAnalysisState,
+    in_child: bool,
+    lex_blocked: bool,
+    shadowed: Set<str>,
+) {
+    let pk = jam_ts.node_kind(tree, pat)
+    if pk is .ArrayBindingPattern | .ObjectBindingPattern {
+        let n = jam_ts.node_child_count(tree, pat)
+        for i in 0..n {
+            let el = jam_ts.node_child(tree, pat, i)
+            if jam_ts.node_kind(tree, el) != .BindingElement { continue }
+            let ec = jam_ts.node_child_count(tree, el)
+            let pos: u64 = 0
+            if pos < ec && jam_ts.node_kind(tree, jam_ts.node_child(tree, el, pos)) == .DotDotDotToken {
+                pos += 1
+            }
+            if pos >= ec { continue }
+            let target_pos = if jam_ts.node_op(tree, el) == .Colon && pos + 1 < ec { pos + 1 } else { pos }
+            fn_scan_pattern_defaults(text, tree, jam_ts.node_child(tree, el, target_pos), mut st, in_child, lex_blocked, shadowed)
+            if target_pos + 1 < ec {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, el, ec - 1), mut st, in_child, lex_blocked, shadowed)
+            }
+        }
+    }
+}
+
+/// Analyze lexical captures and mutable locals for a function, arrow, method,
+/// accessor, or constructor AST node relative to the enclosing `SsaLowerCtx` & `SsaFnEnv`.
+pub fn ssa_analyze_captures(
+    ctx: SsaLowerCtx,
+    env: SsaFnEnv,
+    fn_node: jam_ts.NodeId,
+    is_arrow: bool,
+) -> SsaCapturePlan {
+    let st = FnAnalysisState {}
+    let n = jam_ts.node_child_count(ctx.tree, fn_node)
+    let param_nodes: Vec<jam_ts.NodeId> = []
+    let body_node: Option<jam_ts.NodeId> = .None
+    let self_name = ""
+
+    let is_expr_or_decl = jam_ts.node_kind(ctx.tree, fn_node) is .FunctionDeclaration | .FunctionExpression
+    for i in 0..n {
+        let ch = jam_ts.node_child(ctx.tree, fn_node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if is_expr_or_decl && ck == .Identifier && self_name.is_empty() {
+            self_name = ssa_node_name(ctx, ch)
+        } else if ck == .Parameter {
+            param_nodes.push(ch)
+        } else if ck == .Block {
+            body_node = .Some(ch)
+        } else if is_arrow && i == n - 1 && ck != .EqualsGreaterThanToken && ck != .Parameter && !jam_ts.annotation_node(ck) {
+            body_node = .Some(ch)
+        }
+    }
+
+    // Named function expressions bind their own name inside their body.
+    if jam_ts.node_kind(ctx.tree, fn_node) == .FunctionExpression && !self_name.is_empty() {
+        fn_add_decl(mut st, self_name)
+    }
+
+    let empty_sh: Set<str> = Set.new()
+    for pnode in param_nodes {
+        let pc = jam_ts.node_child_count(ctx.tree, pnode)
+        let pos: u64 = 0
+        while pos < pc && fn_is_modifier_kind(jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, pnode, pos))) {
+            pos += 1
+        }
+        if pos < pc && jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, pnode, pos)) == .DotDotDotToken {
+            pos += 1
+        }
+        if pos < pc {
+            let ppat = jam_ts.node_child(ctx.tree, pnode, pos)
+            fn_collect_pattern_decls(ctx.text, ctx.tree, ppat, mut st, true)
+            fn_scan_pattern_defaults(ctx.text, ctx.tree, ppat, mut st, false, false, empty_sh)
+            if jam_ts.node_op(ctx.tree, pnode) == .Equals && pc > pos + 1 {
+                let def_expr = jam_ts.node_child(ctx.tree, pnode, pc - 1)
+                if !jam_ts.annotation_node(jam_ts.node_kind(ctx.tree, def_expr)) {
+                    fn_scan_node(ctx.text, ctx.tree, def_expr, mut st, false, false, empty_sh)
+                }
+            }
+        }
+    }
+
+    if body_node is .Some(b) {
+        fn_precollect_body_decls(ctx.text, ctx.tree, b, mut st)
+        fn_scan_node(ctx.text, ctx.tree, b, mut st, false, false, empty_sh)
+    }
+
+    // Build capture list for free variables referencing outer scope slots.
+    let captures: Vec<SsaCaptureInfo> = []
+    let captured_names: Set<str> = Set.new()
+    for nm in st.ref_list {
+        if st.local_decls.contains(nm) {
+            continue
+        }
+        if ssa_lookup_local(ctx, nm) is .Some(outer_slot) {
+            if !captured_names.contains(nm) {
+                captured_names.insert(nm.clone())
+                let is_mut = st.mutated.contains(nm) || env.boxed_names.contains(nm)
+                captures.push(SsaCaptureInfo {
+                    name: nm.clone(),
+                    outer_slot,
+                    is_mutable: is_mut,
+                })
+            }
+        }
+    }
+
+    // Arrow functions lexically capture `this`, `arguments`, `new.target`, `super`.
+    if is_arrow {
+        if st.uses_this {
+            if env.this_slot is .Some(ts) {
+                captures.push(SsaCaptureInfo {
+                    name: "this",
+                    outer_slot: ts,
+                    is_mutable: env.boxed_names.contains("this"),
+                    is_this: true,
+                })
+            }
+        }
+        if st.uses_arguments {
+            if env.arguments_slot is .Some(ags) {
+                captures.push(SsaCaptureInfo {
+                    name: "arguments",
+                    outer_slot: ags,
+                    is_mutable: env.boxed_names.contains("arguments"),
+                    is_arguments: true,
+                })
+            }
+        }
+        if st.uses_new_target {
+            if env.new_target_slot is .Some(nts) {
+                captures.push(SsaCaptureInfo {
+                    name: "__new_target",
+                    outer_slot: nts,
+                    is_mutable: false,
+                    is_new_target: true,
+                })
+            }
+        }
+    }
+
+    // If the function references `super` and there is an active class super ctor, capture it.
+    if st.uses_super && !env.active_super_ctor_name.is_empty() {
+        if ssa_lookup_local(ctx, env.active_super_ctor_name) is .Some(sc_slot) {
+            if !captured_names.contains(env.active_super_ctor_name) {
+                captured_names.insert(env.active_super_ctor_name.clone())
+                captures.push(SsaCaptureInfo {
+                    name: env.active_super_ctor_name.clone(),
+                    outer_slot: sc_slot,
+                    is_mutable: false,
+                    is_super: true,
+                })
+            }
+        }
+    }
+
+    // If derived constructor uses `this` in an arrow, also capture super_called flag.
+    if is_arrow && st.uses_this && !env.active_super_called_name.is_empty() {
+        if ssa_lookup_local(ctx, env.active_super_called_name) is .Some(called_slot) {
+            if !captured_names.contains(env.active_super_called_name) {
+                captured_names.insert(env.active_super_called_name.clone())
+                captures.push(SsaCaptureInfo {
+                    name: env.active_super_called_name.clone(),
+                    outer_slot: called_slot,
+                    is_mutable: env.boxed_names.contains(env.active_super_called_name),
+                })
+            }
+        }
+    }
+
+    // Locals declared in THIS function that must be cell-boxed because a nested fn captures
+    // them and either this function or a nested function mutates them.
+    let mutable_locals: Vec<str> = []
+    for d in st.local_decl_list {
+        if st.child_refs.contains(d) && (st.mutated.contains(d) || st.child_mutated.contains(d)) {
+            mutable_locals.push(d.clone())
+        }
+    }
+
+    SsaCapturePlan {
+        captures: move captures,
+        mutable_locals: move mutable_locals,
+        uses_this: st.uses_this,
+        uses_arguments: st.uses_arguments,
+        uses_new_target: st.uses_new_target,
+        uses_super: st.uses_super,
+        param_names: move st.param_names,
+    }
+}
+
+/// Analyze which locals declared inside a body (e.g. module top-level) must be boxed
+/// into heap cells because a nested closure captures and mutates (or observes mutations to) them.
+priv fn fn_analyze_top_level_mutable_locals(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId) -> Vec<str> {
+    let st = FnAnalysisState {}
+    let sh: Set<str> = Set.new()
+    fn_precollect_body_decls(text, tree, root, mut st)
+    fn_scan_node(text, tree, root, mut st, false, false, sh)
+    let out: Vec<str> = []
+    for d in st.local_decl_list {
+        if st.child_refs.contains(d) && (st.mutated.contains(d) || st.child_mutated.contains(d)) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn fn_clone_class_env(c: SsaClassEnv) -> SsaClassEnv {
+    let pm: Map<str, str> = Map.new()
+    let pk: Vec<str> = []
+    let pv: Vec<str> = []
+    for i in 0..c.private_keys.len() {
+        let k = c.private_keys[i].clone()
+        let v = c.private_vals[i].clone()
+        pm.insert(k.clone(), v.clone())
+        pk.push(k)
+        pv.push(v)
+    }
+    SsaClassEnv {
+        class_id: c.class_id,
+        class_name: c.class_name.clone(),
+        super_ctor_name: c.super_ctor_name.clone(),
+        super_ctor_slot: c.super_ctor_slot,
+        has_extends: c.has_extends,
+        is_static_ctx: c.is_static_ctx,
+        super_called_name: c.super_called_name.clone(),
+        super_called_slot: c.super_called_slot,
+        private_names: move pm,
+        private_keys: move pk,
+        private_vals: move pv,
+    }
+}
+
+pub fn fn_snapshot_class_stack(env: SsaFnEnv) -> Vec<SsaClassEnv> {
+    let out: Vec<SsaClassEnv> = []
+    for c in env.class_stack {
+        out.push(fn_clone_class_env(c))
+    }
+    out
+}
+
+pub fn fn_resolve_private_name(env: SsaFnEnv, raw_name: str) -> Option<str> {
+    let i = env.class_stack.len()
+    while i > 0 {
+        i -= 1
+        if env.class_stack[i].private_names.lookup(raw_name) is .Some(mangled) {
+            return .Some(mangled)
+        }
+    }
+    .None
+}
+
+priv fn fn_emit_read_var(mut ctx: SsaLowerCtx, env: SsaFnEnv, name: str) -> u64 {
+    if name == "undefined" {
+        return ssa_emit_undef(mut ctx)
+    }
+    if name == "this" && env.is_derived_ctor && !env.active_super_called_name.is_empty() {
+        fn_emit_super_tdz_check(mut ctx, env)
+    }
+    if env.cell_slots.lookup(name) is .Some(cell_slot) {
+        let cell_v = ssa_emit_load_local(mut ctx, cell_slot)
+        let dst = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .CellGet { dst, cell: cell_v, tv: ssa_dyn_tv() })
+        return dst
+    }
+    if ssa_lookup_local(ctx, name) is .Some(slot) {
+        return ssa_emit_load_local(mut ctx, slot)
+    }
+    let slot = ssa_declare_dyn_local(mut ctx, name, false)
+    ssa_emit_load_local(mut ctx, slot)
+}
+
+pub fn fn_emit_super_tdz_check(mut ctx: SsaLowerCtx, env: SsaFnEnv) {
+    if env.active_super_called_name.is_empty() {
+        return
+    }
+    let called_v = if env.cell_slots.lookup(env.active_super_called_name) is .Some(cs) {
+        let c = ssa_emit_load_local(mut ctx, cs)
+        let d = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .CellGet { dst: d, cell: c, tv: ssa_dyn_tv() })
+        d
+    } else if ssa_lookup_local(ctx, env.active_super_called_name) is .Some(slot) {
+        ssa_emit_load_local(mut ctx, slot)
+    } else {
+        return
+    }
+    let cond = ssa_emit_truthy(mut ctx, called_v)
+    let ok_bb = ssa_new_bb(mut ctx, "super.ok")
+    let err_bb = ssa_new_bb(mut ctx, "super.tdz")
+    ssa_term(mut ctx, .CondBr { cond, then_bb: ok_bb, then_args: [], else_bb: err_bb, else_args: [] })
+    ssa_switch_bb(mut ctx, err_bb)
+    let msg = ssa_emit_str(mut ctx, "ReferenceError: Must call super constructor in derived class before accessing 'this'")
+    ssa_term(mut ctx, .Throw { val: msg })
+    ssa_switch_bb(mut ctx, ok_bb)
+}
+
+priv fn fn_emit_write_var(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, name: str, val: u64) {
+    if env.cell_slots.lookup(name) is .Some(cell_slot) {
+        let cell_v = ssa_emit_load_local(mut ctx, cell_slot)
+        ssa_emit(mut ctx, .CellSet { cell: cell_v, val })
+        return
+    }
+    let slot = match ssa_lookup_local(ctx, name) {
+        .Some(s) => s,
+        .None => ssa_declare_dyn_local(mut ctx, name, false),
+    }
+    ssa_emit_store_local(mut ctx, slot, val)
+}
+
+priv fn fn_declare_and_init_var(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, name: str, init_val: u64, is_param: bool) -> u64 {
+    if env.boxed_names.contains(name) {
+        let cell_v = ssa_val(mut ctx)
+        ssa_emit(mut ctx, .CellNew { dst: cell_v, init: init_val, tier: .QuickJsHeap })
+        let slot = ssa_declare_dyn_local(mut ctx, name, is_param)
+        ssa_emit_store_local(mut ctx, slot, cell_v)
+        env.cell_slots.insert(name.clone(), slot)
+        return slot
+    }
+    let slot = ssa_declare_dyn_local(mut ctx, name, is_param)
+    ssa_emit_store_local(mut ctx, slot, init_val)
+    slot
+}
+
+priv fn fn_apply_default(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, val: u64, def_expr: jam_ts.NodeId) -> u64 {
+    let slot = ssa_declare_tmp_local(mut ctx, "fn_def")
+    ssa_emit_store_local(mut ctx, slot, val)
+    let is_undef = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .TypeGuard { dst: is_undef, src: val, kind: .IsUndefined })
+    let def_bb = ssa_new_bb(mut ctx, "param.default")
+    let end_bb = ssa_new_bb(mut ctx, "param.ready")
+    ssa_term(mut ctx, .CondBr { cond: is_undef, then_bb: def_bb, then_args: [], else_bb: end_bb, else_args: [] })
+    ssa_switch_bb(mut ctx, def_bb)
+    let dv = fn_lower_expr(mut ctx, mut env, def_expr)
+    ssa_emit_store_local(mut ctx, slot, dv)
+    ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+    ssa_switch_bb(mut ctx, end_bb)
+    ssa_emit_load_local(mut ctx, slot)
+}
+
+priv fn fn_ensure_rest_array(mut ctx: SsaLowerCtx, val: u64) -> u64 {
+    let slot = ssa_declare_tmp_local(mut ctx, "rest")
+    ssa_emit_store_local(mut ctx, slot, val)
+    let is_arr = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .TypeGuard { dst: is_arr, src: val, kind: .IsArray })
+    let mk_bb = ssa_new_bb(mut ctx, "rest.mk")
+    let ok_bb = ssa_new_bb(mut ctx, "rest.ok")
+    ssa_term(mut ctx, .CondBr { cond: is_arr, then_bb: ok_bb, then_args: [], else_bb: mk_bb, else_args: [] })
+    ssa_switch_bb(mut ctx, mk_bb)
+    let empty_arr = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .ArrayNew { dst: empty_arr, elem: .Dynamic, init_cap: 0, tier: .QuickJsHeap })
+    ssa_emit_store_local(mut ctx, slot, empty_arr)
+    ssa_term(mut ctx, .Br { target: ok_bb, args: [] })
+    ssa_switch_bb(mut ctx, ok_bb)
+    ssa_emit_load_local(mut ctx, slot)
+}
+
+priv fn fn_bind_pattern(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, pat: jam_ts.NodeId, val: u64, is_param: bool) {
+    let pk = jam_ts.node_kind(ctx.tree, pat)
+    match pk {
+        .Identifier => {
+            let name = ssa_node_name(ctx, pat)
+            let _ = fn_declare_and_init_var(mut ctx, mut env, name, val, is_param)
+        },
+        .ArrayBindingPattern => {
+            let idx: u64 = 0
+            let pcount = jam_ts.node_child_count(ctx.tree, pat)
+            for ei in 0..pcount {
+                let elem = jam_ts.node_child(ctx.tree, pat, ei)
+                if jam_ts.node_kind(ctx.tree, elem) != .BindingElement {
+                    continue
+                }
+                let ecount = jam_ts.node_child_count(ctx.tree, elem)
+                if ecount == 0 {
+                    idx += 1
+                    continue
+                }
+                let pos: u64 = 0
+                let is_rest = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, elem, 0)) == .DotDotDotToken
+                if is_rest {
+                    pos = 1
+                }
+                if pos >= ecount {
+                    idx += 1
+                    continue
+                }
+                let target_pat = jam_ts.node_child(ctx.tree, elem, pos)
+                let elem_v = if is_rest {
+                    let start_idx = ssa_emit_i32(mut ctx, idx.to_i32())
+                    let slice_name = ssa_intern_str(mut ctx, "slice")
+                    let site_id = ssa_alloc_ic_site(mut ctx)
+                    let sv = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .IcCallMethod { dst: sv, site_id, recv: val, name_id: slice_name, args: [start_idx], tv: ssa_dyn_tv() })
+                    sv
+                } else {
+                    let key_v = ssa_emit_i32(mut ctx, idx.to_i32())
+                    let site_id = ssa_alloc_ic_site(mut ctx)
+                    let ev = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .IcGetElem { dst: ev, site_id, obj: val, key: key_v, tv: ssa_dyn_tv() })
+                    ev
+                }
+                let final_v = if pos + 1 < ecount {
+                    fn_apply_default(mut ctx, mut env, elem_v, jam_ts.node_child(ctx.tree, elem, ecount - 1))
+                } else {
+                    elem_v
+                }
+                fn_bind_pattern(mut ctx, mut env, target_pat, final_v, is_param)
+                idx += 1
+            }
+        },
+        .ObjectBindingPattern => {
+            let pcount = jam_ts.node_child_count(ctx.tree, pat)
+            for ei in 0..pcount {
+                let elem = jam_ts.node_child(ctx.tree, pat, ei)
+                if jam_ts.node_kind(ctx.tree, elem) != .BindingElement {
+                    continue
+                }
+                let ecount = jam_ts.node_child_count(ctx.tree, elem)
+                if ecount == 0 {
+                    continue
+                }
+                let pos: u64 = 0
+                let is_rest = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, elem, 0)) == .DotDotDotToken
+                if is_rest {
+                    pos = 1
+                }
+                if pos >= ecount {
+                    continue
+                }
+                if is_rest {
+                    let target_pat = jam_ts.node_child(ctx.tree, elem, pos)
+                    let rest_obj = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .NewObject { dst: rest_obj })
+                    fn_bind_pattern(mut ctx, mut env, target_pat, rest_obj, is_param)
+                    continue
+                }
+                let has_colon = jam_ts.node_op(ctx.tree, elem) == .Colon
+                let prop_node = jam_ts.node_child(ctx.tree, elem, pos)
+                let target_pat = if has_colon && pos + 1 < ecount {
+                    pos += 1
+                    jam_ts.node_child(ctx.tree, elem, pos)
+                } else {
+                    prop_node
+                }
+                let prop_name = ssa_strip_string_quotes(ssa_node_name(ctx, prop_node))
+                let name_id = ssa_intern_str(mut ctx, prop_name)
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                let prop_v = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .IcGet { dst: prop_v, site_id, obj: val, name_id, tv: ssa_dyn_tv() })
+                let final_v = if pos + 1 < ecount {
+                    fn_apply_default(mut ctx, mut env, prop_v, jam_ts.node_child(ctx.tree, elem, ecount - 1))
+                } else {
+                    prop_v
+                }
+                fn_bind_pattern(mut ctx, mut env, target_pat, final_v, is_param)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn fn_map_binop(kind: jam_ts.Syntax) -> Option<SsaBinOp> {
+    match kind {
+        .PlusToken | .PlusEqualsToken => .Some(.Add),
+        .MinusToken | .MinusEqualsToken => .Some(.Sub),
+        .AsteriskToken | .AsteriskEqualsToken => .Some(.Mul),
+        .SlashToken | .SlashEqualsToken => .Some(.Div),
+        .PercentToken | .PercentEqualsToken => .Some(.Mod),
+        .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken => .Some(.Pow),
+        .AmpersandToken | .AmpersandEqualsToken => .Some(.BitAnd),
+        .BarToken | .BarEqualsToken => .Some(.BitOr),
+        .CaretToken | .CaretEqualsToken => .Some(.BitXor),
+        .LessThanLessThanToken | .LessThanLessThanEqualsToken => .Some(.Shl),
+        .GreaterThanGreaterThanToken | .GreaterThanGreaterThanEqualsToken => .Some(.Shr),
+        .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken => .Some(.UShr),
+        .LessThanToken => .Some(.Lt),
+        .LessThanEqualsToken => .Some(.Le),
+        .GreaterThanToken => .Some(.Gt),
+        .GreaterThanEqualsToken => .Some(.Ge),
+        .EqualsEqualsToken => .Some(.Eq),
+        .ExclamationEqualsToken => .Some(.Ne),
+        .EqualsEqualsEqualsToken => .Some(.StrictEq),
+        .ExclamationEqualsEqualsToken => .Some(.StrictNe),
+        .InKeyword => .Some(.In),
+        .InstanceOfKeyword => .Some(.InstanceOf),
+        _ => .None,
+    }
+}
+
+/// Lower `new.target` (or `import.meta`) meta property expressions.
+pub fn ssa_lower_meta_property(mut ctx: SsaLowerCtx, env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    if fn_is_meta_new_target(ctx.text, ctx.tree, node) {
+        if env.new_target_slot is .Some(nts) {
+            if env.cell_slots.lookup("__new_target") is .Some(cs) {
+                let c = ssa_emit_load_local(mut ctx, cs)
+                let d = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .CellGet { dst: d, cell: c, tv: ssa_dyn_tv() })
+                return d
+            }
+            return ssa_emit_load_local(mut ctx, nts)
+        }
+        return ssa_emit_undef(mut ctx)
+    }
+    // `import.meta` placeholder object.
+    let meta_obj = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .NewObject { dst: meta_obj })
+    meta_obj
+}
+
+priv fn fn_emit_assign_target(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, lhs: jam_ts.NodeId, val: u64) {
+    let lk = jam_ts.node_kind(ctx.tree, lhs)
+    match lk {
+        .Identifier => {
+            let name = ssa_node_name(ctx, lhs)
+            fn_emit_write_var(mut ctx, mut env, name, val)
+        },
+        .PropertyAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, lhs)
+            if count >= 2 {
+                let base_node = jam_ts.node_child(ctx.tree, lhs, 0)
+                let prop_node = jam_ts.node_child(ctx.tree, lhs, count - 1)
+                if jam_ts.node_kind(ctx.tree, base_node) == .SuperKeyword {
+                    let recv = fn_emit_read_var(mut ctx, env, "this")
+                    let prop_name = ssa_node_name(ctx, prop_node)
+                    let name_id = ssa_intern_str(mut ctx, prop_name)
+                    let site_id = ssa_alloc_ic_site(mut ctx)
+                    ssa_emit(mut ctx, .IcSet { site_id, obj: recv, name_id, val })
+                    return
+                }
+                let obj = fn_lower_expr(mut ctx, mut env, base_node)
+                let raw_prop = ssa_node_name(ctx, prop_node)
+                let resolved_prop = if jam_ts.node_kind(ctx.tree, prop_node) == .PrivateIdentifier {
+                    fn_resolve_private_name(env, raw_prop) ?? raw_prop
+                } else {
+                    raw_prop
+                }
+                let name_id = ssa_intern_str(mut ctx, resolved_prop)
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                ssa_emit(mut ctx, .IcSet { site_id, obj, name_id, val })
+            }
+        },
+        .ElementAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, lhs)
+            if count >= 2 {
+                let obj = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, lhs, 0))
+                let key = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, lhs, count - 1))
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                ssa_emit(mut ctx, .IcSetElem { site_id, obj, key, val })
+            }
+        },
+        .ParenthesizedExpression | .NonNullExpression => {
+            if jam_ts.node_child_count(ctx.tree, lhs) > 0 {
+                fn_emit_assign_target(mut ctx, mut env, jam_ts.node_child(ctx.tree, lhs, 0), val)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn fn_lower_call(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    let count = jam_ts.node_child_count(ctx.tree, node)
+    if count == 0 {
+        return ssa_emit_undef(mut ctx)
+    }
+    let callee_node = jam_ts.node_child(ctx.tree, node, 0)
+    let args: Vec<u64> = []
+    for i in 1..count {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .QuestionDotToken || jam_ts.annotation_node(ck) {
+            continue
+        }
+        if ck == .SpreadElement && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+            args.push(fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, ch, 0)))
+        } else {
+            args.push(fn_lower_expr(mut ctx, mut env, ch))
+        }
+    }
+    let ck = jam_ts.node_kind(ctx.tree, callee_node)
+    if ck == .SuperKeyword {
+        return ssa_lower_super_call(mut ctx, mut env, move args)
+    }
+    if ck == .PropertyAccessExpression {
+        let pc = jam_ts.node_child_count(ctx.tree, callee_node)
+        if pc >= 2 {
+            let base_node = jam_ts.node_child(ctx.tree, callee_node, 0)
+            let prop_node = jam_ts.node_child(ctx.tree, callee_node, pc - 1)
+            let raw_prop = ssa_node_name(ctx, prop_node)
+            if jam_ts.node_kind(ctx.tree, base_node) == .SuperKeyword {
+                let method_val = ssa_lower_super_member(mut ctx, env, raw_prop)
+                let this_val = fn_emit_read_var(mut ctx, env, "this")
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .CallIndirect { dst, callee: method_val, this_val, args: move args, tv: ssa_dyn_tv() })
+                return dst
+            }
+            let recv = fn_lower_expr(mut ctx, mut env, base_node)
+            let resolved_prop = if jam_ts.node_kind(ctx.tree, prop_node) == .PrivateIdentifier {
+                fn_resolve_private_name(env, raw_prop) ?? raw_prop
+            } else {
+                raw_prop
+            }
+            let name_id = ssa_intern_str(mut ctx, resolved_prop)
+            let site_id = ssa_alloc_ic_site(mut ctx)
+            let dst = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .IcCallMethod { dst, site_id, recv, name_id, args: move args, tv: ssa_dyn_tv() })
+            return dst
+        }
+    }
+    let callee = fn_lower_expr(mut ctx, mut env, callee_node)
+    let this_val = ssa_emit_undef(mut ctx)
+    let dst = ssa_val(mut ctx)
+    ssa_emit(mut ctx, .CallIndirect { dst, callee, this_val, args: move args, tv: ssa_dyn_tv() })
+    dst
+}
+
+/// Recursive expression lowerer supporting closures, arrows, classes, mutable cells,
+/// `this` (including derived-ctor TDZ), `arguments`, `new.target`, `super`, and `#private`.
+pub fn fn_lower_expr(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    if ctx.cur_terminated {
+        return ssa_emit_undef(mut ctx)
+    }
+    let kind = jam_ts.node_kind(ctx.tree, node)
+    match kind {
+        .UndefinedKeyword => ssa_emit_undef(mut ctx),
+        .NullKeyword => ssa_emit_null(mut ctx),
+        .TrueKeyword => ssa_emit_bool(mut ctx, true),
+        .FalseKeyword => ssa_emit_bool(mut ctx, false),
+        .NumericLiteral => {
+            let raw = ssa_node_name(ctx, node)
+            let clean = if raw.contains("_") {
+                let s = ""
+                for i in 0..raw.len() {
+                    let b = raw.byte(i)
+                    if b != 95u8 && b < 128u8 { s.push_byte(b) }
+                }
+                s
+            } else { raw }
+            ssa_emit_f64(mut ctx, std.num.parse_f64(clean) ?? 0.0)
+        },
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            ssa_emit_str(mut ctx, ssa_strip_string_quotes(ssa_node_name(ctx, node)))
+        },
+        .TemplateExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            let acc = ssa_emit_str(mut ctx, "")
+            for i in 0..count {
+                let ch = jam_ts.node_child(ctx.tree, node, i)
+                let ck = jam_ts.node_kind(ctx.tree, ch)
+                let part = if ck == .TemplateSpan && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+                    let ev = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, ch, 0))
+                    let d = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .BinOp { dst: d, op: .Add, lhs: acc, rhs: ev, tv: ssa_dyn_tv() })
+                    acc = d
+                    if jam_ts.node_child_count(ctx.tree, ch) >= 2 {
+                        ssa_emit_str(mut ctx, ssa_node_name(ctx, jam_ts.node_child(ctx.tree, ch, 1)))
+                    } else {
+                        ssa_emit_str(mut ctx, "")
+                    }
+                } else {
+                    ssa_emit_str(mut ctx, ssa_node_name(ctx, ch))
+                }
+                let next_acc = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .BinOp { dst: next_acc, op: .Add, lhs: acc, rhs: part, tv: ssa_dyn_tv() })
+                acc = next_acc
+            }
+            acc
+        },
+        .ThisKeyword => fn_emit_read_var(mut ctx, env, "this"),
+        .Identifier => {
+            let name = ssa_node_name(ctx, node)
+            fn_emit_read_var(mut ctx, env, name)
+        },
+        .MetaProperty => ssa_lower_meta_property(mut ctx, env, node),
+        .FunctionExpression => ssa_lower_fn_expr(mut ctx, mut env, node),
+        .ArrowFunction => ssa_lower_arrow_fn(mut ctx, mut env, node),
+        .ClassExpression => ssa_lower_class_expr(mut ctx, mut env, node),
+        .AwaitExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let src = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Await { dst, src, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                let u = ssa_emit_undef(mut ctx)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Await { dst, src: u, tv: ssa_dyn_tv() })
+                dst
+            }
+        },
+        .YieldExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count == 0 {
+                let u = ssa_emit_undef(mut ctx)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Yield { dst, val: u, tv: ssa_dyn_tv() })
+                dst
+            } else if jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 0)) == .AsteriskToken {
+                let iter = if count >= 2 { fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 1)) } else { ssa_emit_undef(mut ctx) }
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .YieldStar { dst, iter, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                let v = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Yield { dst, val: v, tv: ssa_dyn_tv() })
+                dst
+            }
+        },
+        .ParenthesizedExpression | .AsExpression | .SatisfiesExpression | .NonNullExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .TypeAssertionExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count > 0 {
+                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, count - 1))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .BinaryExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) < 3 {
+                return ssa_emit_undef(mut ctx)
+            }
+            let lhs_node = jam_ts.node_child(ctx.tree, node, 0)
+            let op_kind = jam_ts.node_kind(ctx.tree, jam_ts.node_child(ctx.tree, node, 1))
+            let rhs_node = jam_ts.node_child(ctx.tree, node, 2)
+            if op_kind == .CommaToken {
+                let _ = fn_lower_expr(mut ctx, mut env, lhs_node)
+                return fn_lower_expr(mut ctx, mut env, rhs_node)
+            }
+            if op_kind is .AmpersandAmpersandToken | .BarBarToken | .QuestionQuestionToken {
+                let lhs = fn_lower_expr(mut ctx, mut env, lhs_node)
+                let res_slot = ssa_declare_tmp_local(mut ctx, "fn_sc")
+                ssa_emit_store_local(mut ctx, res_slot, lhs)
+                let cond = if op_kind == .QuestionQuestionToken {
+                    let is_null = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .TypeGuard { dst: is_null, src: lhs, kind: .IsNull })
+                    let is_undef = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .TypeGuard { dst: is_undef, src: lhs, kind: .IsUndefined })
+                    let d = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .BinOp { dst: d, op: .BitOr, lhs: is_null, rhs: is_undef, tv: ssa_bool_tv() })
+                    d
+                } else {
+                    ssa_emit_truthy(mut ctx, lhs)
+                }
+                let rhs_bb = ssa_new_bb(mut ctx, "sc.rhs")
+                let end_bb = ssa_new_bb(mut ctx, "sc.end")
+                if op_kind == .BarBarToken {
+                    ssa_term(mut ctx, .CondBr { cond, then_bb: end_bb, then_args: [], else_bb: rhs_bb, else_args: [] })
+                } else {
+                    ssa_term(mut ctx, .CondBr { cond, then_bb: rhs_bb, then_args: [], else_bb: end_bb, else_args: [] })
+                }
+                ssa_switch_bb(mut ctx, rhs_bb)
+                let rhs = fn_lower_expr(mut ctx, mut env, rhs_node)
+                ssa_emit_store_local(mut ctx, res_slot, rhs)
+                ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+                ssa_switch_bb(mut ctx, end_bb)
+                return ssa_emit_load_local(mut ctx, res_slot)
+            }
+            if fn_is_assign_op(op_kind) {
+                let val = if op_kind == .EqualsToken {
+                    fn_lower_expr(mut ctx, mut env, rhs_node)
+                } else {
+                    let lhs = fn_lower_expr(mut ctx, mut env, lhs_node)
+                    let rhs = fn_lower_expr(mut ctx, mut env, rhs_node)
+                    let bop = fn_map_binop(op_kind) ?? .Add
+                    let dst = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .BinOp { dst, op: bop, lhs, rhs, tv: ssa_dyn_tv() })
+                    dst
+                }
+                fn_emit_assign_target(mut ctx, mut env, lhs_node, val)
+                return val
+            }
+            let lhs = fn_lower_expr(mut ctx, mut env, lhs_node)
+            let rhs = fn_lower_expr(mut ctx, mut env, rhs_node)
+            let bop = fn_map_binop(op_kind) ?? .Add
+            let dst = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .BinOp { dst, op: bop, lhs, rhs, tv: ssa_dyn_tv() })
+            dst
+        },
+        .PrefixUnaryExpression | .PostfixUnaryExpression => {
+            let is_postfix = kind == .PostfixUnaryExpression
+            let op = jam_ts.node_op(ctx.tree, node)
+            if jam_ts.node_child_count(ctx.tree, node) == 0 {
+                return ssa_emit_undef(mut ctx)
+            }
+            let operand = jam_ts.node_child(ctx.tree, node, 0)
+            if op is .Increment | .Decrement {
+                let old_v = fn_lower_expr(mut ctx, mut env, operand)
+                let one = ssa_emit_i32(mut ctx, 1)
+                let bop: SsaBinOp = if op == .Increment { .Add } else { .Sub }
+                let new_v = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .BinOp { dst: new_v, op: bop, lhs: old_v, rhs: one, tv: ssa_dyn_tv() })
+                fn_emit_assign_target(mut ctx, mut env, operand, new_v)
+                return if is_postfix { old_v } else { new_v }
+            }
+            let src = fn_lower_expr(mut ctx, mut env, operand)
+            let uop: SsaUnaryOp = match op {
+                .Minus => .Neg,
+                .Plus => .Pos,
+                .Not => .Not,
+                .BitNot => .BitNot,
+                .TypeOf => .TypeOf,
+                .Void => .Void,
+                _ => .Void,
+            }
+            let dst = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .UnaryOp { dst, op: uop, src, tv: ssa_dyn_tv() })
+            dst
+        },
+        .TypeOfExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let src = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .UnaryOp { dst, op: .TypeOf, src, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                ssa_emit_str(mut ctx, "undefined")
+            }
+        },
+        .VoidExpression => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let _ = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            }
+            ssa_emit_undef(mut ctx)
+        },
+        .ConditionalExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count >= 5 {
+                let cond_v = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+                let cond = ssa_emit_truthy(mut ctx, cond_v)
+                let res_slot = ssa_declare_tmp_local(mut ctx, "fn_cond")
+                let then_bb = ssa_new_bb(mut ctx, "cond.then")
+                let else_bb = ssa_new_bb(mut ctx, "cond.else")
+                let end_bb = ssa_new_bb(mut ctx, "cond.end")
+                ssa_term(mut ctx, .CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] })
+                ssa_switch_bb(mut ctx, then_bb)
+                let tv = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 2))
+                ssa_emit_store_local(mut ctx, res_slot, tv)
+                ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+                ssa_switch_bb(mut ctx, else_bb)
+                let ev = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 4))
+                ssa_emit_store_local(mut ctx, res_slot, ev)
+                ssa_term(mut ctx, .Br { target: end_bb, args: [] })
+                ssa_switch_bb(mut ctx, end_bb)
+                ssa_emit_load_local(mut ctx, res_slot)
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .PropertyAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count >= 2 {
+                let base_node = jam_ts.node_child(ctx.tree, node, 0)
+                let prop_node = jam_ts.node_child(ctx.tree, node, count - 1)
+                let raw_prop = ssa_node_name(ctx, prop_node)
+                if jam_ts.node_kind(ctx.tree, base_node) == .SuperKeyword {
+                    return ssa_lower_super_member(mut ctx, env, raw_prop)
+                }
+                let obj = fn_lower_expr(mut ctx, mut env, base_node)
+                let resolved_prop = if jam_ts.node_kind(ctx.tree, prop_node) == .PrivateIdentifier {
+                    fn_resolve_private_name(env, raw_prop) ?? raw_prop
+                } else {
+                    raw_prop
+                }
+                let name_id = ssa_intern_str(mut ctx, resolved_prop)
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .IcGet { dst, site_id, obj, name_id, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .ElementAccessExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count >= 2 {
+                let obj = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+                let key = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, count - 1))
+                let site_id = ssa_alloc_ic_site(mut ctx)
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .IcGetElem { dst, site_id, obj, key, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .CallExpression => fn_lower_call(mut ctx, mut env, node),
+        .NewExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count > 0 {
+                let ctor = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+                let args: Vec<u64> = []
+                for i in 1..count {
+                    let ch = jam_ts.node_child(ctx.tree, node, i)
+                    if !jam_ts.annotation_node(jam_ts.node_kind(ctx.tree, ch)) {
+                        args.push(fn_lower_expr(mut ctx, mut env, ch))
+                    }
+                }
+                let dst = ssa_val(mut ctx)
+                ssa_emit(mut ctx, .Construct { dst, ctor, args: move args, tv: ssa_dyn_tv() })
+                dst
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+        },
+        .ArrayLiteralExpression => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            let arr = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .ArrayNew { dst: arr, elem: .Dynamic, init_cap: count, tier: .QuickJsHeap })
+            for i in 0..count {
+                let ch = jam_ts.node_child(ctx.tree, node, i)
+                let ck = jam_ts.node_kind(ctx.tree, ch)
+                if ck == .OmittedExpression {
+                    let u = ssa_emit_undef(mut ctx)
+                    let p = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .ArrayPush { dst: p, arr, val: u })
+                } else if ck == .SpreadElement && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+                    let iter = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, ch, 0))
+                    let s = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .ArraySpread { dst: s, dst_arr: arr, src_iter: iter })
+                } else {
+                    let v = fn_lower_expr(mut ctx, mut env, ch)
+                    let p = ssa_val(mut ctx)
+                    ssa_emit(mut ctx, .ArrayPush { dst: p, arr, val: v })
+                }
+            }
+            arr
+        },
+        .ObjectLiteralExpression => {
+            let obj = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .NewObject { dst: obj })
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            for i in 0..count {
+                let ch = jam_ts.node_child(ctx.tree, node, i)
+                let ck = jam_ts.node_kind(ctx.tree, ch)
+                if ck == .PropertyAssignment && jam_ts.node_child_count(ctx.tree, ch) >= 2 {
+                    let key_node = jam_ts.node_child(ctx.tree, ch, 0)
+                    let val_node = jam_ts.node_child(ctx.tree, ch, jam_ts.node_child_count(ctx.tree, ch) - 1)
+                    let val = fn_lower_expr(mut ctx, mut env, val_node)
+                    if jam_ts.node_kind(ctx.tree, key_node) == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, key_node) > 0 {
+                        let key = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, key_node, 0))
+                        let site_id = ssa_alloc_ic_site(mut ctx)
+                        ssa_emit(mut ctx, .IcSetElem { site_id, obj, key, val })
+                    } else {
+                        let name_id = ssa_intern_str(mut ctx, ssa_strip_string_quotes(ssa_node_name(ctx, key_node)))
+                        let site_id = ssa_alloc_ic_site(mut ctx)
+                        ssa_emit(mut ctx, .IcSet { site_id, obj, name_id, val })
+                    }
+                } else if ck == .ShorthandPropertyAssignment && jam_ts.node_child_count(ctx.tree, ch) > 0 {
+                    let key_node = jam_ts.node_child(ctx.tree, ch, 0)
+                    let val = fn_lower_expr(mut ctx, mut env, key_node)
+                    let name_id = ssa_intern_str(mut ctx, ssa_node_name(ctx, key_node))
+                    let site_id = ssa_alloc_ic_site(mut ctx)
+                    ssa_emit(mut ctx, .IcSet { site_id, obj, name_id, val })
+                } else if ck == .MethodDeclaration {
+                    let mc = jam_ts.node_child_count(ctx.tree, ch)
+                    for mi in 0..mc {
+                        let mch = jam_ts.node_child(ctx.tree, ch, mi)
+                        let mck = jam_ts.node_kind(ctx.tree, mch)
+                        if !fn_is_modifier_kind(mck) && mck != .AsteriskToken {
+                            let mval = fn_lower_callable(mut ctx, mut env, ch, false, "", [], [], false)
+                            if mck == .ComputedPropertyName && jam_ts.node_child_count(ctx.tree, mch) > 0 {
+                                let key = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, mch, 0))
+                                let site_id = ssa_alloc_ic_site(mut ctx)
+                                ssa_emit(mut ctx, .IcSetElem { site_id, obj, key, val: mval })
+                            } else {
+                                let name_id = ssa_intern_str(mut ctx, ssa_strip_string_quotes(ssa_node_name(ctx, mch)))
+                                let site_id = ssa_alloc_ic_site(mut ctx)
+                                ssa_emit(mut ctx, .IcSet { site_id, obj, name_id, val: mval })
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            obj
+        },
+        _ => ssa_lower_expr_basic(mut ctx, node),
+    }
+}
+
+/// Statement lowerer paired with `fn_lower_expr` so nested functions, arrows,
+/// classes, closures, and mutable cell variables work seamlessly inside all blocks.
+pub fn fn_lower_stmt(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) {
+    if ctx.cur_terminated {
+        return
+    }
+    let kind = jam_ts.node_kind(ctx.tree, node)
+    match kind {
+        .Block => {
+            ssa_push_scope(mut ctx)
+            let bcount = jam_ts.node_child_count(ctx.tree, node)
+            for bi in 0..bcount {
+                if ctx.cur_terminated { break }
+                fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, bi))
+            }
+            ssa_pop_scope(mut ctx)
+        },
+        .EmptyStatement | .DebuggerStatement | .EndOfFile => {},
+        .VariableStatement => {
+            let ncount = jam_ts.node_child_count(ctx.tree, node)
+            for ci in 0..ncount {
+                let ch = jam_ts.node_child(ctx.tree, node, ci)
+                if jam_ts.node_kind(ctx.tree, ch) == .VariableDeclarationList {
+                    let lcount = jam_ts.node_child_count(ctx.tree, ch)
+                    for di in 0..lcount {
+                        let decl = jam_ts.node_child(ctx.tree, ch, di)
+                        if jam_ts.node_kind(ctx.tree, decl) != .VariableDeclaration { continue }
+                        let dcount = jam_ts.node_child_count(ctx.tree, decl)
+                        if dcount == 0 { continue }
+                        let pat = jam_ts.node_child(ctx.tree, decl, 0)
+                        let init_v = if jam_ts.node_op(ctx.tree, decl) == .Equals && dcount >= 2 {
+                            fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, decl, dcount - 1))
+                        } else {
+                            ssa_emit_undef(mut ctx)
+                        }
+                        fn_bind_pattern(mut ctx, mut env, pat, init_v, false)
+                    }
+                }
+            }
+        },
+        .ExpressionStatement => {
+            if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                let _ = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            }
+        },
+        .IfStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 2 { return }
+            let cond_val = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            let cond = ssa_emit_truthy(mut ctx, cond_val)
+            let then_bb = ssa_new_bb(mut ctx, "if.then")
+            let after_bb = ssa_new_bb(mut ctx, "if.end")
+            let has_else = count >= 3
+            let else_bb = if has_else { ssa_new_bb(mut ctx, "if.else") } else { after_bb }
+            ssa_term(mut ctx, .CondBr { cond, then_bb, then_args: [], else_bb, else_args: [] })
+            ssa_switch_bb(mut ctx, then_bb)
+            fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 1))
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Br { target: after_bb, args: [] })
+            }
+            if has_else {
+                ssa_switch_bb(mut ctx, else_bb)
+                fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 2))
+                if !ctx.cur_terminated {
+                    ssa_term(mut ctx, .Br { target: after_bb, args: [] })
+                }
+            }
+            ssa_switch_bb(mut ctx, after_bb)
+        },
+        .WhileStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count < 2 { return }
+            let header_bb = ssa_new_bb(mut ctx, "while.hdr")
+            let body_bb = ssa_new_bb(mut ctx, "while.body")
+            let exit_bb = ssa_new_bb(mut ctx, "while.exit")
+            ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            ssa_switch_bb(mut ctx, header_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            let cond_val = fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            let cond = ssa_emit_truthy(mut ctx, cond_val)
+            ssa_term(mut ctx, .CondBr { cond, then_bb: body_bb, then_args: [], else_bb: exit_bb, else_args: [] })
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: [],
+                break_bb: exit_bb,
+                continue_bb: header_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 1))
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .ForStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count == 0 { return }
+            let body_node = jam_ts.node_child(ctx.tree, node, count - 1)
+            ssa_push_scope(mut ctx)
+            let header_bb = ssa_new_bb(mut ctx, "for.hdr")
+            let body_bb = ssa_new_bb(mut ctx, "for.body")
+            let incr_bb = ssa_new_bb(mut ctx, "for.incr")
+            let exit_bb = ssa_new_bb(mut ctx, "for.exit")
+            let cond_node: Option<jam_ts.NodeId> = .None
+            let incr_node: Option<jam_ts.NodeId> = .None
+            if count >= 2 {
+                let c0 = jam_ts.node_child(ctx.tree, node, 0)
+                if jam_ts.node_kind(ctx.tree, c0) == .VariableDeclarationList {
+                    let lcount = jam_ts.node_child_count(ctx.tree, c0)
+                    for di in 0..lcount {
+                        let decl = jam_ts.node_child(ctx.tree, c0, di)
+                        if jam_ts.node_kind(ctx.tree, decl) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, decl) > 0 {
+                            let pat = jam_ts.node_child(ctx.tree, decl, 0)
+                            let iv = if jam_ts.node_op(ctx.tree, decl) == .Equals && jam_ts.node_child_count(ctx.tree, decl) >= 2 {
+                                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, decl, jam_ts.node_child_count(ctx.tree, decl) - 1))
+                            } else { ssa_emit_undef(mut ctx) }
+                            fn_bind_pattern(mut ctx, mut env, pat, iv, false)
+                        }
+                    }
+                } else {
+                    let _ = fn_lower_expr(mut ctx, mut env, c0)
+                }
+            }
+            if count >= 3 { cond_node = .Some(jam_ts.node_child(ctx.tree, node, 1)) }
+            if count >= 4 { incr_node = .Some(jam_ts.node_child(ctx.tree, node, 2)) }
+            ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            ssa_switch_bb(mut ctx, header_bb)
+            ssa_emit(mut ctx, .CheckInterrupt)
+            if cond_node is .Some(cn) {
+                let cv = fn_lower_expr(mut ctx, mut env, cn)
+                let cond = ssa_emit_truthy(mut ctx, cv)
+                ssa_term(mut ctx, .CondBr { cond, then_bb: body_bb, then_args: [], else_bb: exit_bb, else_args: [] })
+            } else {
+                ssa_term(mut ctx, .Br { target: body_bb, args: [] })
+            }
+            ctx.loop_stack.push(SsaLoopFrame {
+                labels: [],
+                break_bb: exit_bb,
+                continue_bb: incr_bb,
+                can_continue: true,
+                try_depth: ctx.try_stack.len(),
+            })
+            ssa_switch_bb(mut ctx, body_bb)
+            fn_lower_stmt(mut ctx, mut env, body_node)
+            if !ctx.cur_terminated {
+                ssa_term(mut ctx, .Br { target: incr_bb, args: [] })
+            }
+            ssa_pop_loop_frame(mut ctx)
+            ssa_switch_bb(mut ctx, incr_bb)
+            if incr_node is .Some(inc) {
+                let _ = fn_lower_expr(mut ctx, mut env, inc)
+            }
+            ssa_term(mut ctx, .Br { target: header_bb, args: [] })
+            ssa_pop_scope(mut ctx)
+            ssa_switch_bb(mut ctx, exit_bb)
+        },
+        .ReturnStatement => {
+            let rv = if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+            ssa_term(mut ctx, .Ret { val: .Some(rv) })
+        },
+        .ThrowStatement => {
+            let val = if jam_ts.node_child_count(ctx.tree, node) > 0 {
+                fn_lower_expr(mut ctx, mut env, jam_ts.node_child(ctx.tree, node, 0))
+            } else {
+                ssa_emit_undef(mut ctx)
+            }
+            ssa_term(mut ctx, .Throw { val })
+        },
+        .BreakStatement => {
+            if !ctx.loop_stack.is_empty() {
+                let fr = ctx.loop_stack[ctx.loop_stack.len() - 1]
+                ssa_term(mut ctx, .Br { target: fr.break_bb, args: [] })
+            }
+        },
+        .ContinueStatement => {
+            let i = ctx.loop_stack.len()
+            while i > 0 {
+                i -= 1
+                if ctx.loop_stack[i].can_continue {
+                    ssa_term(mut ctx, .Br { target: ctx.loop_stack[i].continue_bb, args: [] })
+                    break
+                }
+            }
+        },
+        .TryStatement => {
+            let count = jam_ts.node_child_count(ctx.tree, node)
+            if count == 0 { return }
+            let try_block = jam_ts.node_child(ctx.tree, node, 0)
+            let catch_node: Option<jam_ts.NodeId> = .None
+            let finally_node: Option<jam_ts.NodeId> = .None
+            for i in 1..count {
+                let ch = jam_ts.node_child(ctx.tree, node, i)
+                if jam_ts.node_kind(ctx.tree, ch) == .CatchClause { catch_node = .Some(ch) }
+                else { finally_node = .Some(ch) }
+            }
+            let outer_unwind = ssa_current_unwind_target(ctx)
+            let catch_bb = ssa_new_bb_with_unwind(mut ctx, "try.catch", outer_unwind)
+            let try_bb = ssa_new_bb_with_unwind(mut ctx, "try.body", .Some(catch_bb))
+            let after_bb = ssa_new_bb_with_unwind(mut ctx, "try.after", outer_unwind)
+            ssa_term(mut ctx, .Br { target: try_bb, args: [] })
+            ctx.try_stack.push(SsaTryFrame { unwind_bb: catch_bb, finally_node, is_catch_handler: false })
+            ssa_switch_bb(mut ctx, try_bb)
+            fn_lower_stmt(mut ctx, mut env, try_block)
+            if !ctx.cur_terminated {
+                if finally_node is .Some(fn_n) { fn_lower_stmt(mut ctx, mut env, fn_n) }
+                if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: after_bb, args: [] }) }
+            }
+            ssa_pop_try_frame(mut ctx)
+            ssa_switch_bb(mut ctx, catch_bb)
+            let exc = ssa_val(mut ctx)
+            ssa_emit(mut ctx, .CatchVal { dst: exc })
+            if catch_node is .Some(cn) {
+                ssa_push_scope(mut ctx)
+                let cc = jam_ts.node_child_count(ctx.tree, cn)
+                if cc >= 2 {
+                    let decl = jam_ts.node_child(ctx.tree, cn, 0)
+                    if jam_ts.node_kind(ctx.tree, decl) == .VariableDeclaration && jam_ts.node_child_count(ctx.tree, decl) > 0 {
+                        fn_bind_pattern(mut ctx, mut env, jam_ts.node_child(ctx.tree, decl, 0), exc, false)
+                    }
+                    fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, cn, cc - 1))
+                } else if cc == 1 {
+                    fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, cn, 0))
+                }
+                ssa_pop_scope(mut ctx)
+            }
+            if finally_node is .Some(fn_n) { fn_lower_stmt(mut ctx, mut env, fn_n) }
+            if !ctx.cur_terminated { ssa_term(mut ctx, .Br { target: after_bb, args: [] }) }
+            ssa_switch_bb(mut ctx, after_bb)
+        },
+        .FunctionDeclaration => {
+            let _ = ssa_lower_function_decl(mut ctx, mut env, node)
+        },
+        .ClassDeclaration => {
+            let _ = ssa_lower_class_decl(mut ctx, mut env, node)
+        },
+        _ => ssa_lower_stmt(mut ctx, node),
+    }
+}
+
+/// Core shared callable lowerer used by `ssa_lower_function_decl`, `ssa_lower_fn_expr`,
+/// `ssa_lower_arrow_fn`, class constructors, methods, getters, setters, and static blocks.
+///
+/// Entry block parameter convention:
+/// - Regular function / method / ctor / accessor / static block:
+///     `[this, ...explicit_params, (__new_target if used), ...captures]`
+/// - Arrow function:
+///     `[...explicit_params, ...captures]`
+/// Always maintains `sub_fn.param_count == sub_fn.blocks[0].params.len()`.
+pub fn fn_lower_callable(
+    mut ctx: SsaLowerCtx,
+    mut env: SsaFnEnv,
+    node: jam_ts.NodeId,
+    is_arrow: bool,
+    forced_name: str,
+    preamble_fields: Vec<jam_ts.NodeId>,
+    class_stack_override: Vec<SsaClassEnv>,
+    is_derived_ctor: bool,
+) -> u64 {
+    let is_async = fn_has_child_kind(ctx.tree, node, .AsyncKeyword)
+    let is_gen = fn_has_child_kind(ctx.tree, node, .AsteriskToken)
+    let fn_name = forced_name.clone()
+    let param_nodes: Vec<jam_ts.NodeId> = []
+    let body_node: Option<jam_ts.NodeId> = .None
+
+    let n = jam_ts.node_child_count(ctx.tree, node)
+    let is_fn_node = jam_ts.node_kind(ctx.tree, node) is .FunctionDeclaration | .FunctionExpression
+    for i in 0..n {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if is_fn_node && ck == .Identifier && fn_name.is_empty() {
+            fn_name = ssa_node_name(ctx, ch)
+        } else if ck == .Parameter {
+            param_nodes.push(ch)
+        } else if ck == .Block {
+            body_node = .Some(ch)
+        } else if is_arrow && i == n - 1 && ck != .EqualsGreaterThanToken && ck != .Parameter && !jam_ts.annotation_node(ck) {
+            body_node = .Some(ch)
+        }
+    }
+
+    let plan = ssa_analyze_captures(ctx, env, node, is_arrow)
+
+    // For a named FunctionExpression, reserve a self-binding slot if referenced recursively.
+    let self_fn_slot: Option<u64> = .None
+    let is_fn_expr_named = jam_ts.node_kind(ctx.tree, node) == .FunctionExpression && !fn_name.is_empty()
+    let capture_vals: Vec<u64> = []
+    for cap in plan.captures {
+        // Always load the outer slot directly (for boxed locals this passes the Cell handle!).
+        capture_vals.push(ssa_emit_load_local(mut ctx, cap.outer_slot))
+    }
+
+    let fn_id = ctx.mod_out.functions.len()
+    let sub_fn = SsaFunc {
+        id: fn_id,
+        name: if fn_name.is_empty() { "anon" } else { fn_name.clone() },
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+        is_async,
+        is_generator: is_gen,
+    }
+    let entry_bb = ssa_add_block(mut sub_fn, "entry")
+    // Reserve slot so nested functions inside `sub_fn` receive unique subsequent IDs.
+    ctx.mod_out.functions.push(SsaFunc {
+        id: fn_id,
+        name: if fn_name.is_empty() { "anon" } else { fn_name.clone() },
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+        is_async,
+        is_generator: is_gen,
+    })
+
+    let sub_ctx = ssa_new_lower_ctx(
+        move ctx.text,
+        move ctx.tree,
+        move ctx.sema,
+        ctx.module_id,
+        move ctx.mod_out,
+        move sub_fn,
+    )
+    let sub_env = SsaFnEnv {
+        is_arrow,
+        is_derived_ctor,
+        is_static_block: jam_ts.node_kind(sub_ctx.tree, node) == .ClassStaticBlockDeclaration,
+        is_method: jam_ts.node_kind(sub_ctx.tree, node) is .MethodDeclaration | .GetAccessor | .SetAccessor,
+        class_stack: if class_stack_override.is_empty() {
+            fn_snapshot_class_stack(env)
+        } else {
+            class_stack_override
+        },
+        next_class_id: env.next_class_id,
+        active_super_ctor_name: env.active_super_ctor_name.clone(),
+        active_super_is_static: env.active_super_is_static,
+        active_super_called_name: if is_derived_ctor { "__super_called" } else { env.active_super_called_name.clone() },
+        pending_derived_fields: if is_derived_ctor { preamble_fields.clone() } else { [] },
+    }
+    for ml in plan.mutable_locals {
+        let _ = sub_env.boxed_names.insert(ml.clone())
+    }
+
+    // 1. Allocate entry block params in canonical order.
+    let this_param_val: Option<u64> = .None
+    if !is_arrow {
+        let tv = ssa_val(mut sub_ctx)
+        sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+            val: tv,
+            ty: .Dynamic,
+            prov: .Dynamic,
+            rc: .Owned,
+        })
+        this_param_val = .Some(tv)
+    }
+
+    let explicit_pvals: Vec<u64> = []
+    for _ in param_nodes {
+        let pv = ssa_val(mut sub_ctx)
+        sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+            val: pv,
+            ty: .Dynamic,
+            prov: .Dynamic,
+            rc: .Owned,
+        })
+        explicit_pvals.push(pv)
+    }
+
+    let new_target_pval: Option<u64> = .None
+    if !is_arrow && plan.uses_new_target {
+        let ntv = ssa_val(mut sub_ctx)
+        sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+            val: ntv,
+            ty: .Dynamic,
+            prov: .Dynamic,
+            rc: .Owned,
+        })
+        new_target_pval = .Some(ntv)
+    }
+
+    let cap_pvals: Vec<u64> = []
+    for _ in plan.captures {
+        let cv = ssa_val(mut sub_ctx)
+        sub_ctx.fn_out.blocks[entry_bb].params.push(SsaBlockParam {
+            val: cv,
+            ty: .Dynamic,
+            prov: .Dynamic,
+            rc: .Owned,
+        })
+        cap_pvals.push(cv)
+    }
+
+    sub_ctx.fn_out.param_count = sub_ctx.fn_out.blocks[entry_bb].params.len()
+
+    // 2. Bind captured outer variables (and lexically captured this/arguments/new.target).
+    for ci in 0..plan.captures.len() {
+        let cap = plan.captures[ci]
+        let cv = cap_pvals[ci]
+        let slot = ssa_declare_dyn_local(mut sub_ctx, cap.name, true)
+        ssa_emit_store_local(mut sub_ctx, slot, cv)
+        if cap.is_mutable {
+            // `cv` already holds the outer cell pointer!
+            sub_env.cell_slots.insert(cap.name.clone(), slot)
+            sub_env.boxed_names.insert(cap.name.clone())
+        }
+        if cap.is_this {
+            sub_env.this_slot = .Some(slot)
+        }
+        if cap.is_arguments {
+            sub_env.arguments_slot = .Some(slot)
+        }
+        if cap.is_new_target {
+            sub_env.new_target_slot = .Some(slot)
+        }
+    }
+
+    // 3. Bind `this`, `new.target`, and derived-constructor super_called flag.
+    if this_param_val is .Some(tpv) {
+        if is_derived_ctor {
+            // In derived ctors, `this` starts uninitialized (TDZ) until `super(...)` runs.
+            let undef = ssa_emit_undef(mut sub_ctx)
+            let ts = fn_declare_and_init_var(mut sub_ctx, mut sub_env, "this", undef, true)
+            sub_env.this_slot = .Some(ts)
+            let f_bool = ssa_emit_bool(mut sub_ctx, false)
+            let _ = fn_declare_and_init_var(mut sub_ctx, mut sub_env, "__super_called", f_bool, false)
+        } else {
+            let ts = fn_declare_and_init_var(mut sub_ctx, mut sub_env, "this", tpv, true)
+            sub_env.this_slot = .Some(ts)
+        }
+    }
+
+    if new_target_pval is .Some(ntpv) {
+        let nts = fn_declare_and_init_var(mut sub_ctx, mut sub_env, "__new_target", ntpv, true)
+        sub_env.new_target_slot = .Some(nts)
+    }
+
+    // 4. Bind explicit JS parameters left-to-right (handling defaults, rest, destructuring).
+    for pi in 0..param_nodes.len() {
+        let pnode = param_nodes[pi]
+        let pv = explicit_pvals[pi]
+        let pc = jam_ts.node_child_count(sub_ctx.tree, pnode)
+        let pos: u64 = 0
+        while pos < pc && fn_is_modifier_kind(jam_ts.node_kind(sub_ctx.tree, jam_ts.node_child(sub_ctx.tree, pnode, pos))) {
+            pos += 1
+        }
+        let is_rest = pos < pc && jam_ts.node_kind(sub_ctx.tree, jam_ts.node_child(sub_ctx.tree, pnode, pos)) == .DotDotDotToken
+        if is_rest {
+            pos += 1
+        }
+        if pos >= pc {
+            continue
+        }
+        let ppat = jam_ts.node_child(sub_ctx.tree, pnode, pos)
+        let val = if is_rest {
+            fn_ensure_rest_array(mut sub_ctx, pv)
+        } else if jam_ts.node_op(sub_ctx.tree, pnode) == .Equals && pc > pos + 1 {
+            let def_expr = jam_ts.node_child(sub_ctx.tree, pnode, pc - 1)
+            if !jam_ts.annotation_node(jam_ts.node_kind(sub_ctx.tree, def_expr)) {
+                fn_apply_default(mut sub_ctx, mut sub_env, pv, def_expr)
+            } else {
+                pv
+            }
+        } else {
+            pv
+        }
+        fn_bind_pattern(mut sub_ctx, mut sub_env, ppat, val, true)
+    }
+
+    // 5. Materialize `arguments` array object for regular functions that reference it.
+    if !is_arrow && plan.uses_arguments {
+        let args_arr = ssa_val(mut sub_ctx)
+        ssa_emit(mut sub_ctx, .ArrayNew { dst: args_arr, elem: .Dynamic, init_cap: explicit_pvals.len(), tier: .QuickJsHeap })
+        for pv in explicit_pvals {
+            let p = ssa_val(mut sub_ctx)
+            ssa_emit(mut sub_ctx, .ArrayPush { dst: p, arr: args_arr, val: pv })
+        }
+        let ags = fn_declare_and_init_var(mut sub_ctx, mut sub_env, "arguments", args_arr, false)
+        sub_env.arguments_slot = .Some(ags)
+    }
+
+    // 6. Named function expression self-reference binding (scoped strictly inside body).
+    if is_fn_expr_named {
+        let self_slot = ssa_declare_dyn_local(mut sub_ctx, fn_name, false)
+        let self_v = ssa_val(mut sub_ctx)
+        if is_async || is_gen {
+            ssa_emit(mut sub_ctx, .MakeAsyncFrame { dst: self_v, fn_id, captures: [], tier: .QuickJsHeap })
+        } else {
+            ssa_emit(mut sub_ctx, .MakeClosure { dst: self_v, fn_id, captures: [], lambda_set_id: fn_id, tier: .QuickJsHeap })
+        }
+        ssa_emit_store_local(mut sub_ctx, self_slot, self_v)
+        self_fn_slot = .Some(self_slot)
+    }
+
+    // 7. Base-class instance field initializers run at the start of the constructor.
+    if !is_derived_ctor && !preamble_fields.is_empty() {
+        cls_emit_instance_field_inits(mut sub_ctx, mut sub_env, preamble_fields)
+    }
+
+    // 8. Lower body (block or concise arrow expression).
+    if body_node is .Some(b) {
+        if jam_ts.node_kind(sub_ctx.tree, b) == .Block {
+            let bcount = jam_ts.node_child_count(sub_ctx.tree, b)
+            for bi in 0..bcount {
+                if sub_ctx.cur_terminated { break }
+                fn_lower_stmt(mut sub_ctx, mut sub_env, jam_ts.node_child(sub_ctx.tree, b, bi))
+            }
+        } else {
+            let expr_val = fn_lower_expr(mut sub_ctx, mut sub_env, b)
+            if !sub_ctx.cur_terminated {
+                ssa_term(mut sub_ctx, .Ret { val: .Some(expr_val) })
+            }
+        }
+    }
+
+    // 9. Implicit return at fallthrough.
+    if !sub_ctx.cur_terminated {
+        if is_derived_ctor {
+            fn_emit_super_tdz_check(mut sub_ctx, sub_env)
+            let tv = fn_emit_read_var(mut sub_ctx, sub_env, "this")
+            ssa_term(mut sub_ctx, .Ret { val: .Some(tv) })
+        } else {
+            let u = ssa_emit_undef(mut sub_ctx)
+            ssa_term(mut sub_ctx, .Ret { val: .Some(u) })
+        }
+    }
+
+    env.next_class_id = sub_env.next_class_id
+    sub_ctx.mod_out.functions[fn_id] = move sub_ctx.fn_out
+    ctx.text = move sub_ctx.text
+    ctx.tree = move sub_ctx.tree
+    ctx.sema = move sub_ctx.sema
+    ctx.mod_out = move sub_ctx.mod_out
+
+    let _ = self_fn_slot
+    let dst = ssa_val(mut ctx)
+    if is_async || is_gen {
+        ssa_emit(mut ctx, .MakeAsyncFrame { dst, fn_id, captures: move capture_vals, tier: .QuickJsHeap })
+    } else {
+        ssa_emit(mut ctx, .MakeClosure { dst, fn_id, captures: move capture_vals, lambda_set_id: fn_id, tier: .QuickJsHeap })
+    }
+    dst
+}
+
+/// Public entrypoint (for Task 1.7): lower a `FunctionDeclaration` AST node,
+/// binding its name in the enclosing scope and returning the closure SSA value.
+pub fn ssa_lower_function_decl(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    let fn_name = ""
+    let n = jam_ts.node_child_count(ctx.tree, node)
+    for i in 0..n {
+        let ch = jam_ts.node_child(ctx.tree, node, i)
+        if jam_ts.node_kind(ctx.tree, ch) == .Identifier {
+            fn_name = ssa_node_name(ctx, ch)
+            break
+        }
+    }
+    let fv = fn_lower_callable(mut ctx, mut env, node, false, fn_name.clone(), [], [], false)
+    if !fn_name.is_empty() {
+        let _ = fn_declare_and_init_var(mut ctx, mut env, fn_name, fv, false)
+    }
+    fv
+}
+
+/// Public entrypoint (for Task 1.7): lower a `FunctionExpression` AST node.
+pub fn ssa_lower_fn_expr(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    fn_lower_callable(mut ctx, mut env, node, false, "", [], [], false)
+}
+
+/// Public entrypoint (for Task 1.7): lower an `ArrowFunction` AST node with
+/// lexical `this`, `arguments`, `new.target`, and closure capture semantics.
+pub fn ssa_lower_arrow_fn(mut ctx: SsaLowerCtx, mut env: SsaFnEnv, node: jam_ts.NodeId) -> u64 {
+    fn_lower_callable(mut ctx, mut env, node, true, "", [], [], false)
+}
+
+/// Parse and lower a TS/JS source snippet containing functions, closures, arrows,
+/// classes, and statements into a complete `SsaModule` (verified by `verify_ssa_module`).
+pub fn ssa_lower_fn_source_to_module(path: str, source: str, sema: SemaDb) -> SsaModule fails { jam_ts.Unsupported } {
+    let parsed = jam_ts.parse(
+        source,
+        jam_ts.ParseOptions {
+            javascript: jam_ts.javascript_source(path),
+            jsx: jam_ts.is_jsx_path(path),
+        },
+    )?
+    let mod_out = SsaModule {
+        file_name: path.clone(),
+        entry_fn_id: .Some(0),
+    }
+    let main_fn = SsaFunc {
+        id: 0,
+        name: "main",
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    }
+    let _ = ssa_add_block(mut main_fn, "entry")
+    mod_out.functions.push(SsaFunc {
+        id: 0,
+        name: "main",
+        param_count: 0,
+        ret_ty: .Dynamic,
+        ret_prov: .Dynamic,
+        ret_rc: .Owned,
+    })
+
+    let root_id = parsed.root
+    let ctx = ssa_new_lower_ctx(source.clone(), move parsed.tree, sema.clone(), 0u32, move mod_out, move main_fn)
+    let env = ssa_new_fn_env()
+    let mutable_top = fn_analyze_top_level_mutable_locals(ctx.text, ctx.tree, root_id)
+    for ml in mutable_top {
+        let _ = env.boxed_names.insert(ml.clone())
+    }
+
+    let rcount = jam_ts.node_child_count(ctx.tree, root_id)
+    for ri in 0..rcount {
+        if ctx.cur_terminated { break }
+        fn_lower_stmt(mut ctx, mut env, jam_ts.node_child(ctx.tree, root_id, ri))
+    }
+    if !ctx.cur_terminated {
+        let u = ssa_emit_undef(mut ctx)
+        ssa_term(mut ctx, .Ret { val: .Some(u) })
+    }
+    ctx.mod_out.functions[0] = move ctx.fn_out
+    move ctx.mod_out
+}
