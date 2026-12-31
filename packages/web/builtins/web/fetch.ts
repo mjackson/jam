@@ -2527,15 +2527,15 @@
       if (!hSt || hSt.len === 0) return undefined;
       if (hSt.len === 1 && hSt.items[0].name === "content-type") return undefined;
       let total = 2;
-      const encs: any[] = [];
+      const encs = _arrNew();
       let count = 0;
       for (let i = 0; i < hSt.len; i++) {
         const nb = utf8Encode(hSt.items[i].name);
         const vb = utf8Encode(hSt.items[i].value);
         const nl = _taByteLength(nb);
         const vl = _taByteLength(vb);
-        if (nl > 0xffff || vl > 0xffff || total + 4 + nl + vl > 16384 || count >= 0xffff) break;
-        encs[encs.length] = { nb, vb, nl, vl };
+        if (nl > 0xffff || vl > 0xffff || total + 4 + nl + vl > 16384 || count >= 256) break;
+        _arrSet(encs, count, { nb, vb, nl, vl });
         total += 4 + nl + vl;
         count++;
       }
@@ -2544,7 +2544,7 @@
       buf[0] = count & 0xff;
       buf[1] = (count >>> 8) & 0xff;
       let off = 2;
-      for (let i = 0; i < encs.length; i++) {
+      for (let i = 0; i < count; i++) {
         const e = encs[i];
         buf[off++] = e.nl & 0xff;
         buf[off++] = (e.nl >>> 8) & 0xff;
