@@ -292,6 +292,100 @@
     });
   }
 
+  function checkGlobalThis(receiver: any, memberName?: string): any {
+    void memberName;
+    if (receiver === undefined || receiver === null || receiver === g) {
+      return g;
+    }
+    throw new _TypeError("Illegal invocation");
+  }
+
+  function defineGlobalGetter(name: string, getter: any): void {
+    const holder = {
+      g(this: any): any {
+        const self = checkGlobalThis(this, name);
+        return _safeCall(getter, self);
+      },
+    };
+    const wrapped = holder.g;
+    setFnMeta(wrapped, "get " + name, 0);
+    safeDefineProperty(g, name, {
+      get: wrapped,
+      set: undefined,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineGlobalAccessor(name: string, getter: any, setter: any): void {
+    const holder = {
+      g(this: any): any {
+        const self = checkGlobalThis(this, name);
+        return _safeCall(getter, self);
+      },
+      s(this: any, value: any): void {
+        const self = checkGlobalThis(this, name);
+        _safeCall(setter, self, value);
+      },
+    };
+    const wrappedGet = holder.g;
+    const wrappedSet = holder.s;
+    setFnMeta(wrappedGet, "get " + name, 0);
+    setFnMeta(wrappedSet, "set " + name, 1);
+    safeDefineProperty(g, name, {
+      get: wrappedGet,
+      set: wrappedSet,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineGlobalMethod(name: string, fn: any, length: number): void {
+    const holder = {
+      m(this: any): any {
+        const self = checkGlobalThis(this, name);
+        return _reflectApply(fn, self, arguments);
+      },
+    };
+    const wrapped = holder.m;
+    const len = arguments.length >= 3 && length !== undefined ? length : fn.length;
+    setFnMeta(wrapped, name, len);
+    safeDefineProperty(g, name, {
+      value: wrapped,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  function defineReplaceableGlobal(name: string, getter: any): void {
+    const holder = {
+      g(this: any): any {
+        const self = checkGlobalThis(this, name);
+        return _safeCall(getter, self);
+      },
+      s(this: any, value: any): void {
+        const self = checkGlobalThis(this, name);
+        const desc: any = _objectCreate(null);
+        desc.value = value;
+        desc.writable = true;
+        desc.enumerable = true;
+        desc.configurable = true;
+        _defineProperty(self, name, desc);
+      },
+    };
+    const wrappedGet = holder.g;
+    const wrappedSet = holder.s;
+    setFnMeta(wrappedGet, "get " + name, 0);
+    setFnMeta(wrappedSet, "set " + name, 1);
+    safeDefineProperty(g, name, {
+      get: wrappedGet,
+      set: wrappedSet,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
   function defineWebInterface(ctor: any, name: string, parentProto: any): void {
     const proto = ctor.prototype;
     if (parentProto !== undefined && parentProto !== null) {
@@ -439,6 +533,134 @@
       );
     }
     return v;
+  }
+
+  function toWebIDLByteString(v: any, fnName?: string): string {
+    const s = toWebIDLString(v);
+    const n = s.length;
+    for (let i = 0; i < n; i++) {
+      if (_strCharCodeAt(s, i) > 0xff) {
+        const prefix = fnName ? "Failed to execute '" + fnName + "': " : "";
+        throw new _TypeError(prefix + "Value is not a valid ByteString.");
+      }
+    }
+    return s;
+  }
+
+  function toWebIDLBoolean(v: any): boolean {
+    return _Boolean(v);
+  }
+
+  function roundToEven(x: number): number {
+    const f = _mathFloor(x);
+    const diff = x - f;
+    let r: number;
+    if (diff < 0.5) {
+      r = f;
+    } else if (diff > 0.5) {
+      r = f + 1;
+    } else {
+      r = f % 2 === 0 ? f : f + 1;
+    }
+    return r === 0 ? 0 : r;
+  }
+
+  function convertToWebIDLInt(
+    v: any,
+    bitLength: number,
+    signed: boolean,
+    opts?: any
+  ): number {
+    const lowerBound = signed
+      ? bitLength === 32
+        ? -2147483648
+        : -32768
+      : 0;
+    const upperBound = signed
+      ? bitLength === 32
+        ? 2147483647
+        : 32767
+      : bitLength === 32
+        ? 4294967295
+        : 65535;
+    let x = +v;
+    if (x === 0) x = 0;
+    if (opts !== undefined && opts !== null) {
+      if (_hasOwn(opts, "enforceRange") && opts.enforceRange) {
+        if (!_isFinite(x)) {
+          throw new _TypeError("Value is outside the valid range.");
+        }
+        x = _mathTrunc(x);
+        if (x === 0) x = 0;
+        if (x < lowerBound || x > upperBound) {
+          throw new _TypeError("Value is outside the valid range.");
+        }
+        return x;
+      }
+      if (_hasOwn(opts, "clamp") && opts.clamp) {
+        if (_isNaN(x)) return 0;
+        if (x <= lowerBound) return lowerBound;
+        if (x >= upperBound) return upperBound;
+        return roundToEven(x);
+      }
+    }
+    if (!_isFinite(x) || x === 0) return 0;
+    if (bitLength === 32) {
+      return signed ? x | 0 : x >>> 0;
+    }
+    const u16 = (x | 0) & 0xffff;
+    return signed ? (u16 >= 0x8000 ? u16 - 0x10000 : u16) : u16;
+  }
+
+  function toWebIDLLong(v: any, opts?: any): number {
+    return convertToWebIDLInt(v, 32, true, opts);
+  }
+
+  function toWebIDLUnsignedLong(v: any, opts?: any): number {
+    return convertToWebIDLInt(v, 32, false, opts);
+  }
+
+  function toWebIDLUnsignedShort(v: any, opts?: any): number {
+    return convertToWebIDLInt(v, 16, false, opts);
+  }
+
+  function toWebIDLSequence(v: any, fnName?: string, convertItem?: any): any[] {
+    const prefix = fnName ? "Failed to execute '" + fnName + "': " : "";
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) {
+      throw new _TypeError(prefix + "The provided value cannot be converted to a sequence.");
+    }
+    const method = v[_symIterator];
+    if (method === undefined || method === null || typeof method !== "function") {
+      throw new _TypeError(
+        prefix + "The object must have a callable @@iterator property."
+      );
+    }
+    const iterator = _safeCall(method, v);
+    if (
+      iterator === null ||
+      (typeof iterator !== "object" && typeof iterator !== "function")
+    ) {
+      throw new _TypeError(prefix + "Iterator is not an object.");
+    }
+    const nextMethod = iterator.next;
+    if (typeof nextMethod !== "function") {
+      throw new _TypeError(prefix + "Iterator next is not callable.");
+    }
+    const out: any[] = new _Array();
+    let idx = 0;
+    while (true) {
+      const step = _safeCall(nextMethod, iterator);
+      if (step === null || (typeof step !== "object" && typeof step !== "function")) {
+        throw new _TypeError(prefix + "Iterator result is not an object.");
+      }
+      if (step.done) break;
+      let val = step.value;
+      if (convertItem !== undefined) {
+        val = convertItem(val);
+      }
+      arrSet(out, idx++, val);
+    }
+    return out;
   }
 
   function isArrayBuffer(v: any): boolean {
@@ -814,6 +1036,11 @@
     _arrPush(_cloneHandlers, handler);
   }
 
+  const _transferHandlers: any[] = [];
+  function registerTransferHandler(handler: any): void {
+    _arrPush(_transferHandlers, handler);
+  }
+
   const W: any = _objectCreate(null);
   W.g = g;
   W.defineProperty = safeDefineProperty;
@@ -862,6 +1089,8 @@
   W.registerNonSerializable = registerNonSerializable;
   W.cloneHandlers = _cloneHandlers;
   W.registerCloneHandler = registerCloneHandler;
+  W.transferHandlers = _transferHandlers;
+  W.registerTransferHandler = registerTransferHandler;
   W.objToString = _objToString;
   W.boolValueOf = _boolValueOf;
   W.numValueOf = _numValueOf;
@@ -970,6 +1199,11 @@
   W.arrSet = arrSet;
   W.defineGlobal = defineGlobal;
   W.setFnMeta = setFnMeta;
+  W.checkGlobalThis = checkGlobalThis;
+  W.defineGlobalGetter = defineGlobalGetter;
+  W.defineGlobalAccessor = defineGlobalAccessor;
+  W.defineGlobalMethod = defineGlobalMethod;
+  W.defineReplaceableGlobal = defineReplaceableGlobal;
   W.defineWebInterface = defineWebInterface;
   W.defineWebGetter = defineWebGetter;
   W.defineWebAccessor = defineWebAccessor;
@@ -977,6 +1211,12 @@
   W.defineWebConstant = defineWebConstant;
   W.toWebIDLString = toWebIDLString;
   W.toUSVString = toUSVString;
+  W.toWebIDLByteString = toWebIDLByteString;
+  W.toWebIDLBoolean = toWebIDLBoolean;
+  W.toWebIDLLong = toWebIDLLong;
+  W.toWebIDLUnsignedLong = toWebIDLUnsignedLong;
+  W.toWebIDLUnsignedShort = toWebIDLUnsignedShort;
+  W.toWebIDLSequence = toWebIDLSequence;
   W.createWebIteratorPrototype = createWebIteratorPrototype;
   W.toWebIDLDictionary = toWebIDLDictionary;
   W.isArrayBuffer = isArrayBuffer;
