@@ -1,0 +1,440 @@
+namespace jam_compiler
+
+// Frozen Phase 0 contract: Mandatory structural, dominance, unwind, provenance,
+// and RC-ownership verifier for canonical block-parameter SSA IR.
+
+@derive(Copy, Eq)
+pub enum SsaVerifyError {
+    EmptyBlocks { fn_idx: u64 },
+    DuplicateBlockId { fn_idx: u64, block_id: u64 },
+    DuplicateDef { fn_idx: u64, block_id: u64, val: u64 },
+    MissingTarget { fn_idx: u64, block_id: u64, target: u64 },
+    MissingUnwindTarget { fn_idx: u64, block_id: u64, target: u64 },
+    EdgeArityMismatch { fn_idx: u64, block_id: u64, target: u64, expected: u64, got: u64 },
+    EdgeTypeMismatch { fn_idx: u64, block_id: u64, target: u64, param_idx: u64 },
+    UseBeforeDef { fn_idx: u64, block_id: u64, val: u64 },
+    RetTypeMismatch { fn_idx: u64, block_id: u64 },
+    InvalidLocalSlot { fn_idx: u64, block_id: u64, slot: u64 },
+    InvalidShapeId { fn_idx: u64, block_id: u64, shape_id: u64 },
+    InvalidIcSiteId { fn_idx: u64, block_id: u64, site_id: u32 },
+    UnwindTargetHasParams { fn_idx: u64, block_id: u64, target: u64 },
+    UnprovenNarrow { fn_idx: u64, block_id: u64, val: u64 },
+    UnprovenFieldAccess { fn_idx: u64, block_id: u64, obj: u64 },
+    RcFreeOnUnboxed { fn_idx: u64, block_id: u64, val: u64 },
+    RcDoubleFree { fn_idx: u64, block_id: u64, val: u64 },
+    RcDupOnUnboxed { fn_idx: u64, block_id: u64, val: u64 },
+}
+
+priv fn ssa_dom_has(dom: Vec<u64>, words: u64, bi: u64, bit: u64) -> bool {
+    let w = bit / 64
+    let mask = 1u64 << (bit % 64)
+    (dom[bi * words + w] & mask) != 0
+}
+
+priv fn ssa_add_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn ssa_val_assignable(tbl: SsaTypeTable, actual: SsaType, expected: SsaType) -> bool {
+    actual == .Dynamic || ssa_is_subtype(tbl, actual, expected)
+}
+
+priv fn ssa_check_dom(
+    fn_idx: u64,
+    bi: u64,
+    block_id: u64,
+    val: u64,
+    val_def_bb: Map<u64, u64>,
+    local_defs: Set<u64>,
+    reachable: Vec<bool>,
+    dom: Vec<u64>,
+    words: u64,
+    mut errs: Vec<SsaVerifyError>,
+) {
+    match val_def_bb.lookup(val) {
+        .None => errs.push(.UseBeforeDef { fn_idx, block_id, val }),
+        .Some(def_bi) => {
+            if def_bi == bi {
+                if !local_defs.contains(val) {
+                    errs.push(.UseBeforeDef { fn_idx, block_id, val })
+                }
+            } else if reachable[bi] && !ssa_dom_has(dom, words, bi, def_bi) {
+                errs.push(.UseBeforeDef { fn_idx, block_id, val })
+            }
+        },
+    }
+}
+
+priv fn ssa_check_edge(
+    tbl: SsaTypeTable,
+    fn_idx: u64,
+    block_id: u64,
+    target: u64,
+    args: Vec<u64>,
+    bb_idx: Map<u64, u64>,
+    blocks: Vec<SsaBlock>,
+    val_tv: Map<u64, SsaTypedVal>,
+    mut errs: Vec<SsaVerifyError>,
+) {
+    let ti = match bb_idx.lookup(target) {
+        .Some(idx) => idx,
+        .None => {
+            errs.push(.MissingTarget { fn_idx, block_id, target })
+            return
+        },
+    }
+    let params = blocks[ti].params
+    if args.len() != params.len() {
+        errs.push(.EdgeArityMismatch { fn_idx, block_id, target, expected: params.len(), got: args.len() })
+        return
+    }
+    for k in 0..args.len() {
+        if val_tv.lookup(args[k]) is .Some(atv) {
+            if !ssa_val_assignable(tbl, atv.ty, params[k].ty) {
+                errs.push(.EdgeTypeMismatch { fn_idx, block_id, target, param_idx: k })
+            }
+        }
+    }
+}
+
+priv fn ssa_check_shape_and_ic(
+    m: SsaModule,
+    fn_idx: u64,
+    block_id: u64,
+    inst: SsaInst,
+    val_tv: Map<u64, SsaTypedVal>,
+    mut errs: Vec<SsaVerifyError>,
+) {
+    let nshapes = m.shapes.len()
+    let nic = m.ic_site_count
+    match inst {
+        .NewAotObject { shape_id, .. } => {
+            if shape_id >= nshapes {
+                errs.push(.InvalidShapeId { fn_idx, block_id, shape_id })
+            }
+        },
+        .FieldGet { obj, shape_id, .. } | .FieldSet { obj, shape_id, .. } => {
+            if shape_id >= nshapes {
+                errs.push(.InvalidShapeId { fn_idx, block_id, shape_id })
+            }
+            if val_tv.lookup(obj) is .Some(otv) {
+                if otv.prov != .Proven {
+                    errs.push(.UnprovenFieldAccess { fn_idx, block_id, obj })
+                }
+            }
+        },
+        .IcGet { site_id, .. }
+        | .IcSet { site_id, .. }
+        | .IcGetElem { site_id, .. }
+        | .IcSetElem { site_id, .. }
+        | .IcCallMethod { site_id, .. } => {
+            if site_id >= nic {
+                errs.push(.InvalidIcSiteId { fn_idx, block_id, site_id })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn ssa_verify_func(m: SsaModule, fn_idx: u64, f: SsaFunc, mut errs: Vec<SsaVerifyError>) {
+    let tbl = m.type_table
+    let n = f.blocks.len()
+    if n == 0 {
+        errs.push(.EmptyBlocks { fn_idx })
+        return
+    }
+
+    // 1. Unique block IDs.
+    let bb_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let bid = f.blocks[i].id
+        if bb_idx.lookup(bid) is .Some(_) {
+            errs.push(.DuplicateBlockId { fn_idx, block_id: bid })
+        } else {
+            bb_idx.insert(bid, i)
+        }
+    }
+
+    // 2. Collect unique SSA definitions and typed metadata.
+    let val_def_bb: Map<u64, u64> = Map.new()
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let guard_vals: Set<u64> = Set.new()
+    for i in 0..n {
+        let b = f.blocks[i]
+        for p in b.params {
+            if val_def_bb.lookup(p.val) is .Some(_) {
+                errs.push(.DuplicateDef { fn_idx, block_id: b.id, val: p.val })
+            } else {
+                val_def_bb.insert(p.val, i)
+                val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            }
+        }
+        for inst in b.insts {
+            if inst is .TypeGuard { dst, .. } {
+                guard_vals.insert(dst)
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                if val_def_bb.lookup(d) is .Some(_) {
+                    errs.push(.DuplicateDef { fn_idx, block_id: b.id, val: d })
+                } else {
+                    val_def_bb.insert(d, i)
+                    val_tv.insert(d, ssa_inst_typed_val(inst))
+                }
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            if val_def_bb.lookup(dst) is .Some(_) {
+                errs.push(.DuplicateDef { fn_idx, block_id: b.id, val: dst })
+            } else {
+                val_def_bb.insert(dst, i)
+                val_tv.insert(dst, tv)
+            }
+        }
+    }
+
+    // 3. Build CFG separating normal edges from unwind edges.
+    let norm_preds: Vec<Vec<u64>> = []
+    let exc_preds: Vec<Vec<u64>> = []
+    let succs: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        norm_preds.push([])
+        exc_preds.push([])
+        succs.push([])
+    }
+    for i in 0..n {
+        let b = f.blocks[i]
+        if b.unwind_target is .Some(ut) {
+            match bb_idx.lookup(ut) {
+                .Some(ti) => {
+                    if !f.blocks[ti].params.is_empty() {
+                        errs.push(.UnwindTargetHasParams { fn_idx, block_id: b.id, target: ut })
+                    }
+                    ssa_add_unique_u64(mut succs[i], ti)
+                    ssa_add_unique_u64(mut exc_preds[ti], i)
+                },
+                .None => errs.push(.MissingUnwindTarget { fn_idx, block_id: b.id, target: ut }),
+            }
+        }
+        match b.term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) {
+                    ssa_add_unique_u64(mut succs[i], ti)
+                    ssa_add_unique_u64(mut norm_preds[ti], i)
+                }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) {
+                    ssa_add_unique_u64(mut succs[i], ti)
+                    ssa_add_unique_u64(mut norm_preds[ti], i)
+                }
+                if bb_idx.lookup(else_bb) is .Some(ei) {
+                    ssa_add_unique_u64(mut succs[i], ei)
+                    ssa_add_unique_u64(mut norm_preds[ei], i)
+                }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx.lookup(c.target) is .Some(ti) {
+                        ssa_add_unique_u64(mut succs[i], ti)
+                        ssa_add_unique_u64(mut norm_preds[ti], i)
+                    }
+                }
+                if bb_idx.lookup(default_bb) is .Some(di) {
+                    ssa_add_unique_u64(mut succs[i], di)
+                    ssa_add_unique_u64(mut norm_preds[di], i)
+                }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ni) {
+                    ssa_add_unique_u64(mut succs[i], ni)
+                    ssa_add_unique_u64(mut norm_preds[ni], i)
+                }
+                if bb_idx.lookup(unwind_bb) is .Some(ui) {
+                    ssa_add_unique_u64(mut succs[i], ui)
+                    ssa_add_unique_u64(mut exc_preds[ui], i)
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    // 4. Reachability DFS from entry block 0.
+    let reachable: Vec<bool> = []
+    for _ in 0..n { reachable.push(false) }
+    let work: Vec<u64> = [0]
+    reachable[0] = true
+    while !work.is_empty() {
+        let u = work.pop() ?? 0
+        for v in succs[u] {
+            if !reachable[v] {
+                reachable[v] = true
+                work.push(v)
+            }
+        }
+    }
+
+    // 5. Iterative bitset dominators (strict dominance across unwind edges).
+    let words = (n + 63) / 64
+    let full_mask: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let dom: Vec<u64> = []
+    for i in 0..n {
+        for w in 0..words {
+            if i == 0 {
+                dom.push(if w == 0 { 1u64 } else { 0u64 })
+            } else if reachable[i] {
+                dom.push(full_mask)
+            } else {
+                dom.push(0u64)
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1..n {
+            if !reachable[i] { continue }
+            let has_pred = false
+            let tmp: Vec<u64> = []
+            for _ in 0..words { tmp.push(full_mask) }
+            for p in norm_preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                for w in 0..words {
+                    tmp[w] = tmp[w] & dom[p * words + w]
+                }
+            }
+            for p in exc_preds[i] {
+                if !reachable[p] { continue }
+                has_pred = true
+                let pw = p / 64
+                let pmask = 1u64 << (p % 64)
+                for w in 0..words {
+                    let bits = if w == pw { dom[p * words + w] & (full_mask ^ pmask) } else { dom[p * words + w] }
+                    tmp[w] = tmp[w] & bits
+                }
+            }
+            if !has_pred {
+                for w in 0..words { tmp[w] = 0u64 }
+            }
+            let sw = i / 64
+            tmp[sw] = tmp[sw] | (1u64 << (i % 64))
+            for w in 0..words {
+                let idx = i * words + w
+                if dom[idx] != tmp[w] {
+                    dom[idx] = tmp[w]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // 6. Verify instructions, local slots, dominance, provenance, RC balance, edges, and returns.
+    let nloc = f.locals.len()
+    for i in 0..n {
+        let b = f.blocks[i]
+        let local_defs: Set<u64> = Set.new()
+        let freed_in_block: Set<u64> = Set.new()
+        for p in b.params {
+            local_defs.insert(p.val)
+        }
+        for inst in b.insts {
+            match inst {
+                .LoadLocal { slot, .. } | .StoreLocal { slot, .. } => {
+                    if slot >= nloc {
+                        errs.push(.InvalidLocalSlot { fn_idx, block_id: b.id, slot })
+                    }
+                },
+                .Narrow { src, guard, tv, .. } | .UnboxJsVal { src, guard, tv, .. } => {
+                    if tv.prov == .Proven {
+                        let src_proven = if val_tv.lookup(src) is .Some(stv) { stv.prov == .Proven } else { false }
+                        let has_valid_guard = if guard is .Some(g) { guard_vals.contains(g) } else { false }
+                        if !src_proven && !has_valid_guard {
+                            errs.push(.UnprovenNarrow { fn_idx, block_id: b.id, val: src })
+                        }
+                    }
+                },
+                .RcFree { src } => {
+                    if val_tv.lookup(src) is .Some(stv) {
+                        if stv.rc == .Unboxed {
+                            errs.push(.RcFreeOnUnboxed { fn_idx, block_id: b.id, val: src })
+                        }
+                    }
+                    if freed_in_block.contains(src) {
+                        errs.push(.RcDoubleFree { fn_idx, block_id: b.id, val: src })
+                    } else {
+                        freed_in_block.insert(src)
+                    }
+                },
+                .RcDup { src, .. } => {
+                    if val_tv.lookup(src) is .Some(stv) {
+                        if stv.rc == .Unboxed {
+                            errs.push(.RcDupOnUnboxed { fn_idx, block_id: b.id, val: src })
+                        }
+                    }
+                },
+                _ => {},
+            }
+            ssa_check_shape_and_ic(m, fn_idx, b.id, inst, val_tv, mut errs)
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                ssa_check_dom(fn_idx, i, b.id, u, val_def_bb, local_defs, reachable, dom, words, mut errs)
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                local_defs.insert(d)
+            }
+        }
+
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            ssa_check_dom(fn_idx, i, b.id, u, val_def_bb, local_defs, reachable, dom, words, mut errs)
+        }
+        match b.term {
+            .Br { target, args } => {
+                ssa_check_edge(tbl, fn_idx, b.id, target, args, bb_idx, f.blocks, val_tv, mut errs)
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                ssa_check_edge(tbl, fn_idx, b.id, then_bb, then_args, bb_idx, f.blocks, val_tv, mut errs)
+                ssa_check_edge(tbl, fn_idx, b.id, else_bb, else_args, bb_idx, f.blocks, val_tv, mut errs)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for c in cases {
+                    ssa_check_edge(tbl, fn_idx, b.id, c.target, c.args, bb_idx, f.blocks, val_tv, mut errs)
+                }
+                ssa_check_edge(tbl, fn_idx, b.id, default_bb, default_args, bb_idx, f.blocks, val_tv, mut errs)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                ssa_check_edge(tbl, fn_idx, b.id, normal_bb, normal_args, bb_idx, f.blocks, val_tv, mut errs)
+                ssa_check_edge(tbl, fn_idx, b.id, unwind_bb, unwind_args, bb_idx, f.blocks, val_tv, mut errs)
+            },
+            .Ret { val } => match val {
+                .None => {
+                    if !ssa_is_subtype(tbl, .Undefined, f.ret_ty) {
+                        errs.push(.RetTypeMismatch { fn_idx, block_id: b.id })
+                    }
+                },
+                .Some(v) => {
+                    if val_tv.lookup(v) is .Some(vtv) {
+                        if !ssa_val_assignable(tbl, vtv.ty, f.ret_ty) {
+                            errs.push(.RetTypeMismatch { fn_idx, block_id: b.id })
+                        }
+                    }
+                },
+            },
+            .Throw { .. } | .Unreachable => {},
+        }
+    }
+}
+
+/// Mandatory SSA IR verifier run after lowering and after every optimization pass.
+pub fn verify_ssa_module(m: SsaModule) -> Vec<SsaVerifyError> {
+    let errs: Vec<SsaVerifyError> = []
+    for fi in 0..m.functions.len() {
+        ssa_verify_func(m, fi, m.functions[fi], mut errs)
+    }
+    errs
+}
