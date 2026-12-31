@@ -8,7 +8,7 @@ Use this template when creating `<repo-root>/<TOPIC>_ROADMAP.md`. Replace all `<
 # <Topic Title> — Working Multi-Agent Roadmap
 
 > **UNTRACKED WORKING DOCUMENT — DO NOT COMMIT (AND DO NOT DELETE ON COMPLETION).**
-> Never `git add` or commit `<repo-root>/<TOPIC>_ROADMAP.md` (avoid `git add -A` / `git add .` in the primary checkout). This is a **living, writable working document** — not a rigid spec — where agents should post notes and feedback for other agents and evolve tasks, scope, or ordering as needed (while respecting `AGENTS.md` guardrails and human-approval gates). Leave this file in place when work finishes so the user can inspect what was done.
+> Never `git add` or commit `<repo-root>/<TOPIC>_ROADMAP.md` (avoid `git add -A` / `git add .` in the primary checkout). This is a **living, writable working document** — not a rigid spec — where agents should post notes and feedback for other agents and evolve tasks, scope, or ordering as needed (while respecting `AGENTS.md` guardrails). Leave this file in place when work finishes so the user can inspect what was done.
 > Related context / research: `<optional absolute path or doc link, or remove this line>`
 
 **Goal:** <1–2 sentences describing the concrete outcome and acceptance bar.>
@@ -88,15 +88,13 @@ git -C <repo-root> branch -D <topic>-<id>-<slug>
 
 ---
 
-## Jam Guardrails & Human-Approval Gates
+## Jam Guardrails
 
 - **3-tier boundary (`AGENTS.md`, `P1`):** Blood (`packages/*/src/`), precompiled TS (`packages/web/builtins/web/*.ts`), minimal C (`packages/runtime/c/`). Zero JS-API logic or untrusted byte parsing in C; justify any C edit per `AGENTS.md §4`.
 - **Monotonic ratchets (`P12`):** Never raise `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC`, never lower `tools/wpt/ratchet.json` or `tools/aot_conformance/ratchet.json` floors, never add `xfail`/`skip` for regressions, and never suppress warnings.
 - **Binary-size vigilance:** Check `make package && make check-size` early on heavy compiler/web/runtime stages (remember linking a library only shows true size impact once reachable from `packages/cli/src/main.blood`); treat `>= 95%` of `scripts/binary_size_budgets.json` (especially `linux-x64` / `linux-arm64`) or `> +150 KB` wave growth as an early warning. Delete superseded code in the same wave.
 - **Deterministic tests, `blood test -k` & Linux-vs-macOS parity (`P8`, `P12`):** No sleeps or tight wall-clock latency assertions in unit/e2e tests; update `pkg/verify` specs for stateful lifecycle changes. Note `blood test -k <substr>` filters **test titles** (not filenames) — name tests with the module prefix and confirm `executed > 0`. Guard against Linux-only CI asymmetries: free every `HostServer`/`HostEgressMgr`/`SSL_CTX` test helper on all paths (LeakSanitizer), never call `worker_rt_open`/seccomp-installing entrypoints in-process (use `zygote_start()`/`spawn_verified_worker()`), and isolate or drain loopback listeners between mixed aborted-HTTP and HTTPS subtests.
 - **Pre-push gate:** Run scoped checks covering the changed files per `AGENTS.md §2` after the final rebase; CI runs the full cross-platform matrix, sanitizers, E2E apps, and packaging in parallel on `origin/main`.
-- **Human-approval gates for this roadmap (`.agents/skills/land-changes/SKILL.md` Step 4):**
-  - `<List specific tasks touching scripts/check_*.py, .github/, AGENTS.md, sandbox_*.c/seccomp_bpf.c, new C/H files or dependencies, ratchet resets, new workflow skills or repo-wide conventions, or paid bench/box/benchbox runs — or write "None anticipated; pause if scope expands into Step 4 territory.">`
 
 ---
 

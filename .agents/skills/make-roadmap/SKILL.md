@@ -20,7 +20,7 @@ Use [references/roadmap-template.md](./references/roadmap-template.md) as the st
 
 - **Canonical, untracked file:** `<repo-root>/<TOPIC>_ROADMAP.md` (UPPER_SNAKE_CASE).
 - **Living working document (not a rigid spec):**
-  1. **Evolvable starting plan:** Proposed stages, parallel groups, sequential gates, `Touch scope:`, concrete deliverables, and scoped `Verify:` commands that agents should refine, split, merge, reorder, or extend as live code and findings warrant (while upholding `AGENTS.md` guardrails and human-approval boundaries).
+  1. **Evolvable starting plan:** Proposed stages, parallel groups, sequential gates, `Touch scope:`, concrete deliverables, and scoped `Verify:` commands that agents should refine, split, merge, reorder, or extend as live code and findings warrant (while upholding `AGENTS.md` guardrails).
   2. **Writable shared workspace & history:** Live checkbox state (`[ ]`, `[~]`, `[x]`, `[!]`), claim metadata, landed SHAs, agent-to-agent notes and feedback, plan-evolution log, discovered bugs, architectural decisions, and measurements shared across agents and preserved for the user.
 - **Untracked, retained for inspection:** Never `git add` or commit `<TOPIC>_ROADMAP.md`, and **do not delete it** when the swarm finishes. Finalize it in place with landed SHAs, notes, and verification status so the user can inspect the completed work and decide when to remove it.
 
@@ -77,19 +77,12 @@ Treat the roadmap as a **working document, not a prescriptive script**: tasks, `
 2. **Consolidate breaking ABI/wire bumps:** Batch breaking `JAM_AOT_ABI_VERSION`, `JAM1`, or IPC framing changes into **one** sequential gate rather than bumping repeatedly across parallel branches.
 3. **Shared-file conflict map & wave-batch landing:** Call out hotspot files (e.g., `emit.blood`, `aot_abi.{h,c}`, `web_ops.c`, `qjs_adapter.c`, `manifest.json`, `ratchet.json`) in the **Shared-File Conflict Map** table. Per [parallel-swarm](../parallel-swarm/SKILL.md), integrate 2–4 cohesive same-wave tasks onto one wave integration branch for a single scoped wave verification (`make test-pkg PKG="<changed pkgs>"`, area conformance checks, monotonic ratchet check, plus `make test-pkg-san` / `make package && make check-size` only when touching C/FFI or heavy codegen) and a single combined 2-auditor adversarial review; serialize ratchet floor bumps on the wave integration branch.
 4. **Cross-stage pipelining:** Explicitly note greenfield next-stage tasks (brand-new modules with zero file overlap) that can launch while the current wave runs wave verification / adversarial audit.
-5. **Binary-size & codegen hygiene:** Add early `make package && make check-size` checks on heavy compiler, web, or runtime stages, keeping **deferred reachability** in mind: linking a new library or module only reflects its true binary-size impact on the first stage that makes it reachable from `packages/cli/src/main.blood` (pre-authorize any expected `scripts/binary_size_budgets.json` update at the dependency approval gate, apply it once at the reachability stage, and refine after Linux CI numbers arrive). Require in-place cutovers (delete superseded code in the same wave rather than leaving duplicate implementations side by side).
-6. **Human-approval boundaries:** Flag any task that triggers [land-changes](../land-changes/SKILL.md) Step 4 or [run-benchmark](../run-benchmark/SKILL.md) paid infrastructure rules, marking that the orchestrator must stop and request user approval before pushing or provisioning:
-   - Modifying `scripts/check_*.py`, `.github/`, or `AGENTS.md`
-   - Modifying sandbox or seccomp code (`sandbox_*.c`, `seccomp_bpf.c`)
-   - Adding a new `.c`/`.h` file or new external dependency
-   - Loosening any ratchet ceiling/floor for a reset or intentional trade-off
-   - Introducing a new workflow skill or repository-wide convention (unless the user explicitly instructed to push/merge it)
-   - Provisioning a funded Hetzner Cloud `benchbox` server (never expose `HCLOUD_TOKEN`)
-7. **Deterministic tests, formal verification & Linux-vs-macOS CI parity:** Require `pkg/verify` specs for stateful lifecycle changes (`P8`) and deterministic tests (no sleeps or tight wall-clock latency assertions in unit/e2e tests). For runtime tests, host FDs, or C handles, guard against Linux-only CI asymmetries that local macOS runs miss:
+5. **Binary-size & codegen hygiene:** Add early `make package && make check-size` checks on heavy compiler, web, or runtime stages, keeping **deferred reachability** in mind: linking a new library or module only reflects its true binary-size impact on the first stage that makes it reachable from `packages/cli/src/main.blood` (account for any expected `scripts/binary_size_budgets.json` update in the roadmap up front, apply it once at the reachability stage, and refine after Linux CI numbers arrive). Require in-place cutovers (delete superseded code in the same wave rather than leaving duplicate implementations side by side).
+6. **Deterministic tests, formal verification & Linux-vs-macOS CI parity:** Require `pkg/verify` specs for stateful lifecycle changes (`P8`) and deterministic tests (no sleeps or tight wall-clock latency assertions in unit/e2e tests). For runtime tests, host FDs, or C handles, guard against Linux-only CI asymmetries that local macOS runs miss:
    - **LeakSanitizer (Linux ASan):** Every test helper constructing `HostServer`, `HostEgressMgr`, `SSL_CTX`, or similar C/FD handles must pair with explicit shutdown/free on *all* paths (including initial dummy structs created before a `reset` helper).
    - **Linux `seccomp-bpf`:** Never call `worker_rt_open` or other seccomp-installing entrypoints in-process inside tests — spawn isolated workers via `zygote_start()` / `spawn_verified_worker()`.
    - **Loopback `epoll` accept queues:** Never reuse one listening socket across mixed aborted-HTTP and HTTPS subtests without draining pending connections or isolating onto dedicated listeners.
-8. **Mandatory final stage:** Every roadmap ends with a sequential final stage covering:
+7. **Mandatory final stage:** Every roadmap ends with a sequential final stage covering:
    - Locking monotonic ratchets (if applicable)
    - Running [update-docs](../update-docs/SKILL.md) and [make-changes](../make-changes/SKILL.md) for user-facing changes
    - Passing scoped wave verification after the final rebase and confirming every job/test touched by the roadmap passes on `origin/main` CI
@@ -118,9 +111,9 @@ Before finishing, run this self-check:
 
 Respond concisely with:
 1. A clickable `file://` link to `<repo-root>/<TOPIC>_ROADMAP.md`.
-2. A short overview: number of stages/tasks, parallel capacity vs. critical path, and any flagged human-approval gates.
+2. A short overview: number of stages/tasks, parallel capacity, and critical path.
 3. A ready-to-paste launch prompt the user can pass to an orchestrator agent with `/goal`, instructing it to:
    - Read `<repo-root>/<TOPIC>_ROADMAP.md`, `.agents/skills/parallel-swarm/SKILL.md`, and `.agents/skills/land-changes/SKILL.md`.
    - Execute the roadmap wave by wave in bootstrapped sibling `git worktree`s (`python3 scripts/worktree_setup.py`), treating `<repo-root>/<TOPIC>_ROADMAP.md` as a writable living working document — updating checkboxes, claim tags, and landed SHAs, posting cross-agent notes, feedback, and plan adjustments in **Agent Notes, Feedback & Plan Evolution**, and evolving tasks when discoveries warrant (while respecting `AGENTS.md` guardrails).
-   - Land cohesive waves onto `origin/main` after scoped wave verification and a 2-auditor adversarial pass (leaving full-workspace CI checks to `origin/main` CI), pausing at any flagged human-approval gate.
+   - Land cohesive waves onto `origin/main` after scoped wave verification and a 2-auditor adversarial pass (leaving full-workspace CI checks to `origin/main` CI).
    - Leave `<repo-root>/<TOPIC>_ROADMAP.md` in place when finished (**do not delete it**), finalized with `[x]` statuses, landed SHAs, CI status, and a wrap-up summary so the user can inspect what was done.
