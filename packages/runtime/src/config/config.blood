@@ -26,11 +26,14 @@ pub const CFG_AUTO_MAX_CONNECTIONS: u32 = 16384
 pub const CFG_HARD_MAX_CONNECTIONS: u32 = 65535
 pub const CFG_MAX_ARENA_BYTES: u64 = 8388608            // 8 MiB
 pub const CFG_MIN_OS_MEM_BYTES: u64 = 67108864          // 64 MiB
-pub const CFG_DEFAULT_OUTBOUND_MAX_REDIRECTS: u32 = 20
-pub const CFG_MAX_OUTBOUND_MAX_REDIRECTS: u32 = 20
-pub const CFG_DEFAULT_OUTBOUND_MAX_CONCURRENT: u32 = 16
+pub const CFG_DEFAULT_OUTBOUND_MAX_REDIRECTS: u32 = EGRESS_DEFAULT_MAX_REDIRECTS
+pub const CFG_MAX_OUTBOUND_MAX_REDIRECTS: u32 = EGRESS_MAX_REDIRECTS_CAP
+pub const CFG_DEFAULT_OUTBOUND_MAX_CONCURRENT: u32 = EGRESS_DEFAULT_MAX_CONCURRENT
 pub const CFG_MAX_OUTBOUND_MAX_CONCURRENT: u32 = 1024
-pub const CFG_DEFAULT_OUTBOUND_TIMEOUT_MS: u32 = 15000  // 15 s
+pub const CFG_DEFAULT_OUTBOUND_TIMEOUT_MS: u32 = EGRESS_DEFAULT_TIMEOUT_MS
+pub const CFG_MAX_OUTBOUND_RULES: u64 = 256
+pub const CFG_MAX_OUTBOUND_INJECT_HEADERS: u64 = 64
+pub const CFG_MAX_CA_CERTS: u64 = 32
 
 pub struct EnvPair {
     pub key: str
@@ -516,29 +519,29 @@ priv fn cfg_validate_host_pattern(pat: str) -> str {
     if pat.is_empty() {
         return "must be non-empty"
     }
-    let b: [u8] = pat
-    for i in 0..b.len() {
-        let c = b[i]
-        if c <= 0x20 || c == 0x7F {
-            return "must not contain control characters or whitespace"
-        }
+    if !egress_validate_pattern(pat) {
+        return "invalid host/IP/CIDR pattern '${pat}'"
     }
     ""
 }
 
-priv fn cfg_validate_inject_host(host: str) -> str {
+// Validates and canonicalizes an `outbound.inject_headers[].host` entry.
+// Accepts bare host/pattern (validated by `egress_validate_pattern`) or an explicit
+// `https://` origin prefix with no path/query/fragment/userinfo; rejects `http://`
+// and any other scheme. Returns (canonical_pattern, error_msg).
+priv fn cfg_normalize_inject_host(host: str) -> (str, str) {
     if host.is_empty() {
-        return "must be non-empty"
+        return ("", "must be non-empty")
     }
     let b: [u8] = host
     let n = b.len()
     for i in 0..n {
         let c = b[i]
         if c <= 0x20 || c == 0x7F {
-            return "must not contain control characters or whitespace"
+            return ("", "must not contain control characters or whitespace")
         }
         if c == 0x40 {
-            return "must not contain userinfo '@'"
+            return ("", "must not contain userinfo '@'")
         }
     }
     let sep_pos: i64 = -1
@@ -550,22 +553,29 @@ priv fn cfg_validate_inject_host(host: str) -> str {
             }
         }
     }
+    let pattern = host.clone()
     if sep_pos >= 0 {
         let sp = sep_pos.to_u64()
         let scheme = cfg_to_lower(cfg_bytes_to_str(b[0..sp]))
         if scheme != "https" {
-            return "scheme must be 'https://' (got '${scheme}://')"
+            return ("", "scheme must be 'https://' (got '${scheme}://')")
         }
         let rest_start = sp + 3
         if rest_start >= n {
-            return "missing host after 'https://'"
+            return ("", "missing host after 'https://'")
         }
-        let first = b[rest_start]
-        if first == 0x2F || first == 0x3F || first == 0x23 {
-            return "missing host after 'https://'"
+        for i in rest_start..n {
+            let c = b[i]
+            if c == 0x2F || c == 0x3F || c == 0x23 {
+                return ("", "must not contain path, query, or fragment")
+            }
         }
+        pattern = cfg_bytes_to_str(b[rest_start..n])
     }
-    ""
+    if !egress_validate_pattern(pattern) {
+        return ("", "invalid host/IP/CIDR pattern '${host}'")
+    }
+    (pattern, "")
 }
 
 priv fn vec_contains_str(xs: [str], target: str) -> bool {
@@ -735,12 +745,16 @@ priv fn cfg_parse_string_array(
     ctx: str,
     field: str,
     is_host_pattern: bool,
+    max_entries: u64,
 ) -> (Option<Vec<str>>, str) fails { std.json.Bad } {
     if c.kind()? != .Array {
         return (.None, "${ctx}: '${field}' must be an array of strings")
     }
     let out: Vec<str> = Vec.new()
     while c.next_elem()? is .Some(item) {
+        if out.len() >= max_entries {
+            return (.None, "${ctx}: '${field}' exceeds maximum of ${max_entries} entries")
+        }
         if item.kind()? != .Str {
             return (.None, "${ctx}: each entry in '${field}' must be a string")
         }
@@ -768,7 +782,7 @@ priv fn cfg_parse_ca_certs(
     base_dir: str,
     ctx: str,
 ) -> (Option<Vec<str>>, str) fails { std.json.Bad } {
-    let (raw_opt, err) = cfg_parse_string_array(mut c, ctx, "ca_certs", false)?
+    let (raw_opt, err) = cfg_parse_string_array(mut c, ctx, "ca_certs", false, CFG_MAX_CA_CERTS)?
     let raw = raw_opt ?? { return (.None, move err) }
     let resolved: Vec<str> = Vec.new()
     for i in 0..raw.len() {
@@ -828,7 +842,7 @@ priv fn cfg_parse_inject_header_obj(
     if !has_value {
         return (.None, "${ctx}: missing required field 'value' in 'outbound.inject_headers'")
     }
-    let herr = cfg_validate_inject_host(host)
+    let (norm_host, herr) = cfg_normalize_inject_host(host)
     if !herr.is_empty() {
         return (.None, "${ctx}: invalid 'outbound.inject_headers.host': ${herr}")
     }
@@ -838,7 +852,7 @@ priv fn cfg_parse_inject_header_obj(
     if !cfg_is_valid_header_value(value) {
         return (.None, "${ctx}: invalid control character in 'outbound.inject_headers.value'")
     }
-    (.Some(HeaderInjectionConfig { host, name, value }), "")
+    (.Some(HeaderInjectionConfig { host: move norm_host, name, value }), "")
 }
 
 priv fn cfg_parse_outbound_obj(
@@ -859,11 +873,11 @@ priv fn cfg_parse_outbound_obj(
         seen.push(k.clone())
         if k == "allow" {
             let av = f.value
-            let (aopt, aerr) = cfg_parse_string_array(mut av, ctx, "outbound.allow", true)?
+            let (aopt, aerr) = cfg_parse_string_array(mut av, ctx, "outbound.allow", true, CFG_MAX_OUTBOUND_RULES)?
             out.allow = aopt ?? { return (.None, move aerr) }
         } else if k == "deny" {
             let dv = f.value
-            let (dopt, derr) = cfg_parse_string_array(mut dv, ctx, "outbound.deny", true)?
+            let (dopt, derr) = cfg_parse_string_array(mut dv, ctx, "outbound.deny", true, CFG_MAX_OUTBOUND_RULES)?
             out.deny = dopt ?? { return (.None, move derr) }
         } else if k == "allow_private_ips" {
             if f.value.kind()? != .Bool {
@@ -898,6 +912,9 @@ priv fn cfg_parse_outbound_obj(
             let injected: Vec<HeaderInjectionConfig> = Vec.new()
             let iv = f.value
             while iv.next_elem()? is .Some(item) {
+                if injected.len() >= CFG_MAX_OUTBOUND_INJECT_HEADERS {
+                    return (.None, "${ctx}: 'outbound.inject_headers' exceeds maximum of ${CFG_MAX_OUTBOUND_INJECT_HEADERS} entries")
+                }
                 let item_c = item
                 let (hopt, herr) = cfg_parse_inject_header_obj(mut item_c, ctx)?
                 let h = hopt ?? { return (.None, move herr) }
@@ -935,7 +952,7 @@ priv fn cfg_validate_outbound(ob: OutboundConfig, ctx: str) -> str {
     }
     for i in 0..ob.inject_headers.len() {
         let h = ob.inject_headers[i]
-        let herr = cfg_validate_inject_host(h.host)
+        let (_, herr) = cfg_normalize_inject_host(h.host)
         if !herr.is_empty() {
             return "${ctx}: invalid 'outbound.inject_headers.host': ${herr}"
         }

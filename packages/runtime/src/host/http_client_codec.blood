@@ -2,8 +2,8 @@ namespace jam_runtime
 
 // Pure-Blood sans-IO HTTP/1.1 client request serializer and streaming response parser.
 // Zero ambient capabilities and zero external dependencies (`pkg/http` was evaluated and
-// rejected: see OUTBOUND_FETCH findings — `pkg/http` pulls in `pkg/tls`/`tls.io`/`schedule`
-// with [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] and uses a closed `Method` enum).
+// rejected because it pulls in `pkg/tls`/`tls.io`/`schedule` with
+// [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] and uses a closed `Method` enum).
 //
 // Enforces WHATWG Fetch + RFC 9112 smuggling invariants:
 //   - Arbitrary valid HTTP token methods (RFC 9110 §5.6.2)
@@ -677,9 +677,9 @@ priv fn hc_chunk_feed_inner(
 @derive(Copy)
 pub enum HttpClientBodyDecoder {
     NoBody,
-    Fixed(u64),
+    Fixed { rem: u64, decoded: u64 },
     Chunked(HttpClientChunkedDecoder),
-    CloseDelimited,
+    CloseDelimited { decoded: u64 },
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -691,9 +691,9 @@ pub enum HttpClientBodyResult {
 pub fn http_client_body_decoder_is_done(d: HttpClientBodyDecoder) -> bool {
     match d {
         .NoBody => true,
-        .Fixed(rem) => rem == 0u64,
+        .Fixed { rem, .. } => rem == 0u64,
         .Chunked(cd) => http_client_chunked_decoder_is_done(cd),
-        .CloseDelimited => false,
+        .CloseDelimited { .. } => false,
     }
 }
 
@@ -723,19 +723,20 @@ priv fn http_client_body_decoder_feed_inner(
 ) -> HttpClientBodyResult {
     match d {
         .NoBody => .Ok { consumed: 0u64, done: true },
-        .Fixed(rem) => {
+        .Fixed { rem, decoded } => {
             if rem == 0u64 {
                 return .Ok { consumed: 0u64, done: true }
             }
             let take = if src.len() < rem { src.len() } else { rem }
-            if has_cap && (out.len() > max_total_body || take > max_total_body - out.len()) {
+            if has_cap && (decoded > max_total_body || take > max_total_body - decoded) {
                 return .Error(.BodyTooLarge)
             }
             for i in 0..take {
                 out.push(src[i])
             }
             let next_rem = rem - take
-            d = .Fixed(next_rem)
+            let next_decoded = decoded + take
+            d = .Fixed { rem: next_rem, decoded: next_decoded }
             .Ok { consumed: take, done: next_rem == 0u64 }
         },
         .Chunked(cd) => {
@@ -744,14 +745,15 @@ priv fn http_client_body_decoder_feed_inner(
             d = .Chunked(dec)
             res
         },
-        .CloseDelimited => {
+        .CloseDelimited { decoded } => {
             let take = src.len()
-            if has_cap && (out.len() > max_total_body || take > max_total_body - out.len()) {
+            if has_cap && (decoded > max_total_body || take > max_total_body - decoded) {
                 return .Error(.BodyTooLarge)
             }
             for i in 0..take {
                 out.push(src[i])
             }
+            d = .CloseDelimited { decoded: decoded + take }
             .Ok { consumed: take, done: false }
         },
     }
@@ -760,7 +762,7 @@ priv fn http_client_body_decoder_feed_inner(
 pub fn http_client_body_decoder_finish(d: HttpClientBodyDecoder) -> Option<HttpClientCodecError> {
     match d {
         .NoBody => .None,
-        .Fixed(rem) => if rem == 0u64 { .None } else { .Some(.UnexpectedEof) },
+        .Fixed { rem, .. } => if rem == 0u64 { .None } else { .Some(.UnexpectedEof) },
         .Chunked(cd) => {
             match cd.phase {
                 .Done => .None,
@@ -768,7 +770,7 @@ pub fn http_client_body_decoder_finish(d: HttpClientBodyDecoder) -> Option<HttpC
                 _ => .Some(.UnexpectedEof),
             }
         },
-        .CloseDelimited => .None,
+        .CloseDelimited { .. } => .None,
     }
 }
 
@@ -800,6 +802,7 @@ pub struct HttpClientHeadParser {
     priv max_content_length: u64 = HTTP_CLIENT_MAX_CONTENT_LENGTH,
     priv interim_count: u8 = 0u8,
     priv is_head: bool = false,
+    priv failed_err: Option<HttpClientCodecError> = .None,
     pub reject_101: bool = true,
 }
 
@@ -846,7 +849,7 @@ priv fn hc_parse_strict_u64(buf: [u8], lo: u64, hi: u64, max_val: u64) -> Option
             return .None
         }
         let d = (b - 48u8).to_u64()
-        if val > (max_val - d) / 10u64 {
+        if d > max_val || val > (max_val - d) / 10u64 {
             return .None
         }
         val = val * 10u64 + d
@@ -1049,13 +1052,20 @@ priv fn hc_parse_complete_head(
 
         if hc_slice_eq_ascii_ci(buf, pos, colon, "content-length") {
             has_cl = true
-            let .Some(parsed) = hc_parse_content_length_list(buf, v_lo, v_hi, cl_val, max_content_length) else {
+            let .Some(parsed) = hc_parse_content_length_list(buf, v_lo, v_hi, cl_val, HC_U64_MAX) else {
                 return .Error(.ConflictingFraming)
+            }
+            if parsed > max_content_length {
+                return .Error(.BodyTooLarge)
             }
             cl_val = .Some(parsed)
         } else if hc_slice_eq_ascii_ci(buf, pos, colon, "transfer-encoding") {
             if has_te {
                 // Reject duplicate Transfer-Encoding headers (e.g. double chunked).
+                return .Error(.UnsupportedTransferEncoding)
+            }
+            if http_minor == 0u8 {
+                // RFC 9112 §6.1: Transfer-Encoding is forbidden in HTTP/1.0.
                 return .Error(.UnsupportedTransferEncoding)
             }
             has_te = true
@@ -1103,11 +1113,11 @@ priv fn hc_parse_complete_head(
         .Chunked(http_client_chunked_decoder_new())
     } else if has_cl {
         match cl_val {
-            .Some(len) => .Fixed(len),
+            .Some(len) => .Fixed { rem: len, decoded: 0u64 },
             .None => .NoBody,
         }
     } else {
-        .CloseDelimited
+        .CloseDelimited { decoded: 0u64 }
     }
 
     .Final(HttpClientResponseHead {
@@ -1123,11 +1133,16 @@ priv fn hc_parse_complete_head(
 }
 
 pub fn http_client_head_parser_feed(mut p: HttpClientHeadParser, chunk: [u8]) -> HttpClientHeadPoll {
+    match p.failed_err {
+        .Some(err) => return .Error(err),
+        .None => {},
+    }
     let cursor: u64 = 0u64
     let clen = chunk.len()
     while cursor < clen {
         let b = chunk[cursor]
         if p.buf.len() >= p.max_head_bytes {
+            p.failed_err = .Some(.HeadTooLarge)
             return .Error(.HeadTooLarge)
         }
         p.buf.push(b)
@@ -1139,10 +1154,27 @@ pub fn http_client_head_parser_feed(mut p: HttpClientHeadParser, chunk: [u8]) ->
             p.crlf_state = 0u8
             match outcome {
                 .Interim { status } => {
-                    if status == 101u16 && p.reject_101 {
-                        return .Error(.UnexpectedUpgrade)
+                    if status == 101u16 {
+                        if p.reject_101 {
+                            p.failed_err = .Some(.UnexpectedUpgrade)
+                            return .Error(.UnexpectedUpgrade)
+                        }
+                        return .Complete {
+                            head: HttpClientResponseHead {
+                                http_minor: 1u8,
+                                status: 101u16,
+                                reason: "Switching Protocols",
+                                headers: Vec.new(),
+                                content_length: .None,
+                                chunked: false,
+                                connection_close: false,
+                                body_decoder: .NoBody,
+                            },
+                            consumed: cursor,
+                        }
                     }
                     if p.interim_count >= p.max_interim {
+                        p.failed_err = .Some(.TooManyInterim)
                         return .Error(.TooManyInterim)
                     }
                     p.interim_count += 1u8
@@ -1151,6 +1183,7 @@ pub fn http_client_head_parser_feed(mut p: HttpClientHeadParser, chunk: [u8]) ->
                     return .Complete { head: head, consumed: cursor }
                 },
                 .Error(err) => {
+                    p.failed_err = .Some(err)
                     return .Error(err)
                 },
             }
