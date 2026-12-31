@@ -1,0 +1,1160 @@
+namespace jam_runtime
+
+// Pure-Blood sans-IO HTTP/1.1 client request serializer and streaming response parser.
+// Zero ambient capabilities and zero external dependencies (`pkg/http` was evaluated and
+// rejected: see OUTBOUND_FETCH findings — `pkg/http` pulls in `pkg/tls`/`tls.io`/`schedule`
+// with [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] and uses a closed `Method` enum).
+//
+// Enforces WHATWG Fetch + RFC 9112 smuggling invariants:
+//   - Arbitrary valid HTTP token methods (RFC 9110 §5.6.2)
+//   - Origin-form request target starting with `/`, rejecting whitespace/CTL/CRLF/fragment
+//   - Pinned `Host:` header (validated, never duplicated or overridden by caller headers)
+//   - CRLF/NUL/CTL injection rejection across method, target, host, header names, and values
+//   - Hop-by-hop header stripping (RFC 9110 §7.6.1 + dynamic `Connection:` tokens)
+//   - Strict `Content-Length` + `Transfer-Encoding` coexistence rejection
+//   - Duplicate conflicting `Content-Length` rejection
+//   - Unsupported / duplicate `Transfer-Encoding` rejection (only single `chunked` accepted)
+//   - `obs-fold`, whitespace-before-colon, and bare CR/LF line-ending rejection
+//   - `1xx` interim response skipping (bounded; rejects unexpected `101` and CL/TE on `1xx`)
+//   - `204` / `304` / `HEAD` zero-body handling; `close`-delimited fallback otherwise
+//   - Bounded incremental chunked transfer decoder with overflow and trailer bounds
+
+pub const HTTP_CLIENT_MAX_HEAD_BYTES: u64 = 65536
+pub const HTTP_CLIENT_MAX_HEADERS: u64 = 256
+pub const HTTP_CLIENT_MAX_INTERIM: u8 = 8
+pub const HTTP_CLIENT_MAX_CONTENT_LENGTH: u64 = 1073741824
+pub const HTTP_CLIENT_MAX_CHUNK_DIGITS: u64 = 32
+pub const HTTP_CLIENT_MAX_CHUNK_EXT_BYTES: u32 = 4096u32
+pub const HTTP_CLIENT_MAX_TRAILER_BYTES: u32 = 16384u32
+pub const HTTP_CLIENT_MAX_TRAILER_LINES: u32 = 64u32
+
+priv const HC_U64_MAX: u64 = 18446744073709551615u64
+priv const HC_U64_SHIFT4_MAX: u64 = 1152921504606846975u64
+
+pub struct HttpClientHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpClientBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpClientConnectionMode {
+    Close,
+    KeepAlive,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpClientCodecError {
+    InvalidMethod,
+    InvalidTarget,
+    InvalidHost,
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    ConflictingFraming,
+    UnsupportedTransferEncoding,
+    HeadTooLarge,
+    TooManyHeaders,
+    TooManyInterim,
+    InvalidStatusLine,
+    UnexpectedUpgrade,
+    InvalidChunked,
+    ChunkOverflow,
+    TrailerTooLarge,
+    BodyTooLarge,
+    UnexpectedEof,
+}
+
+pub enum HttpClientSerializeResult {
+    Ok(Vec<u8>),
+    Error(HttpClientCodecError),
+}
+
+// ---- Low-level byte & string helpers ----
+
+priv fn hc_is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn hc_is_header_value_byte(b: u8) -> bool {
+    // Allow HTAB (9), SP (32), VCHAR (33..=126), obs-text (128..=255).
+    // Strictly reject NUL (0), CR (13), LF (10), DEL (127), and all other CTLs.
+    b == 9u8 || (b >= 32u8 && b != 127u8)
+}
+
+priv fn hc_slice_eq_ascii_ci(buf: [u8], lo: u64, hi: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if hi < lo || hi - lo != lb.len() || hi > buf.len() {
+        return false
+    }
+    for i in 0..lb.len() {
+        if ascii_lower_byte(buf[lo + i]) != ascii_lower_byte(lb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hc_str_eq_ascii_ci(a: str, lit: str) -> bool {
+    let ab: [u8] = a
+    hc_slice_eq_ascii_ci(ab, 0, ab.len(), lit)
+}
+
+priv fn hc_str_eq_ascii_ci_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hc_slice_to_lower_str(buf: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push(ascii_lower_byte(buf[i]))
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+// Isomorphic (Latin-1) decoding preserves all octets 0x00..=0xFF bijectively as valid UTF-8
+// (matching WHATWG Fetch header value semantics) while avoiding allocation copies for ASCII.
+priv fn hc_slice_to_isomorphic_str(buf: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        let b = buf[i]
+        if b < 128u8 {
+            out.push(b)
+        } else {
+            out.push(0xC0u8 | (b >> 6))
+            out.push(0x80u8 | (b & 0x3Fu8))
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn hc_trim_ows_lo(buf: [u8], lo: u64, hi: u64) -> u64 {
+    let p = lo
+    while p < hi && hc_is_ows(buf[p]) { p += 1 }
+    p
+}
+
+priv fn hc_trim_ows_hi(buf: [u8], lo: u64, hi: u64) -> u64 {
+    let q = hi
+    while q > lo && hc_is_ows(buf[q - 1]) { q -= 1 }
+    q
+}
+
+priv fn hc_push_u64_dec(mut out: Vec<u8>, val: u64) {
+    if val == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let digits: Vec<u8> = Vec.with_capacity(20)
+    let v = val
+    while v > 0u64 {
+        digits.push((48u64 + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(digits[i])
+    }
+}
+
+priv fn hc_push_u64_hex(mut out: Vec<u8>, val: u64) {
+    if val == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let digits: Vec<u8> = Vec.with_capacity(16)
+    let v = val
+    while v > 0u64 {
+        let d = (v & 0xFu64).to_u8()
+        let ch = if d < 10u8 { 48u8 + d } else { 87u8 + d }
+        digits.push(ch)
+        v = v >> 4
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(digits[i])
+    }
+}
+
+priv fn hc_push_hdr(mut out: Vec<u8>, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+// ---- Validation helpers (RFC 9110 / RFC 9112) ----
+
+pub fn http_client_is_valid_method(method: str) -> bool {
+    let b: [u8] = method
+    if b.len() == 0 {
+        return false
+    }
+    for i in 0..b.len() {
+        if !is_http_token_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn http_client_is_valid_target(target: str) -> bool {
+    let b: [u8] = target
+    if b.len() == 0 || b[0] != 47u8 { // Must be origin-form starting with '/'
+        return false
+    }
+    for i in 0..b.len() {
+        let ch = b[i]
+        // Reject CTLs, whitespace (SP/HTAB), DEL, and fragment ('#').
+        if ch <= 32u8 || ch == 127u8 || ch == 35u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn http_client_is_valid_host(host: str) -> bool {
+    let b: [u8] = host
+    if b.len() == 0 {
+        return false
+    }
+    for i in 0..b.len() {
+        let ch = b[i]
+        // Reject whitespace, CTLs, DEL, and authority/target delimiters '/', '?', '#', '@', '\'.
+        if ch <= 32u8 || ch >= 127u8
+            || ch == 47u8 || ch == 63u8 || ch == 35u8 || ch == 64u8 || ch == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn http_client_is_valid_header_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 {
+        return false
+    }
+    for i in 0..b.len() {
+        if !is_http_token_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn http_client_is_valid_header_value(value: str) -> bool {
+    let b: [u8] = value
+    for i in 0..b.len() {
+        if !hc_is_header_value_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn http_client_is_hop_by_hop_name(name: str) -> bool {
+    hc_str_eq_ascii_ci(name, "connection")
+        || hc_str_eq_ascii_ci(name, "keep-alive")
+        || hc_str_eq_ascii_ci(name, "proxy-authenticate")
+        || hc_str_eq_ascii_ci(name, "proxy-authorization")
+        || hc_str_eq_ascii_ci(name, "te")
+        || hc_str_eq_ascii_ci(name, "trailer")
+        || hc_str_eq_ascii_ci(name, "transfer-encoding")
+        || hc_str_eq_ascii_ci(name, "upgrade")
+}
+
+priv fn hc_vec_contains_ci(list: [str], name: str) -> bool {
+    for i in 0..list.len() {
+        if hc_str_eq_ascii_ci_str(list[i], name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hc_collect_connection_tokens(value: str, mut out: Vec<str>) {
+    let b: [u8] = value
+    let pos: u64 = 0
+    while pos < b.len() {
+        while pos < b.len() && (hc_is_ows(b[pos]) || b[pos] == 44u8) {
+            pos += 1
+        }
+        let start = pos
+        while pos < b.len() && b[pos] != 44u8 {
+            pos += 1
+        }
+        let end = hc_trim_ows_hi(b, start, pos)
+        if end > start {
+            let valid = for i in start..end {
+                if !is_http_token_byte(b[i]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if valid {
+                let tok = hc_slice_to_lower_str(b, start, end)
+                if !hc_vec_contains_ci(out, tok) {
+                    out.push(tok)
+                }
+            }
+        }
+    }
+}
+
+// ---- Request Head Serializer & Chunked Request Body Encoders ----
+
+pub fn http_client_serialize_request_head(
+    method: str,
+    target: str,
+    host: str,
+    headers: [HttpClientHeader],
+    framing: HttpClientBodyFraming,
+    conn_mode: HttpClientConnectionMode,
+) -> HttpClientSerializeResult {
+    if !http_client_is_valid_method(method) {
+        return .Error(.InvalidMethod)
+    }
+    if !http_client_is_valid_target(target) {
+        return .Error(.InvalidTarget)
+    }
+    if !http_client_is_valid_host(host) {
+        return .Error(.InvalidHost)
+    }
+
+    // Validate ALL caller headers before stripping so CRLF/NUL injection inside hop-by-hop,
+    // Host, or Content-Length headers is always rejected instead of silently dropped.
+    let conn_tokens: Vec<str> = Vec.new()
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if !http_client_is_valid_header_name(h.name) {
+            return .Error(.InvalidHeaderName)
+        }
+        if !http_client_is_valid_header_value(h.value) {
+            return .Error(.InvalidHeaderValue)
+        }
+        if hc_str_eq_ascii_ci(h.name, "connection") {
+            hc_collect_connection_tokens(h.value, mut conn_tokens)
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(256)
+    out.push_str(method)
+    out.push(32u8)
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+
+    // Pin logical Host: header explicitly (never duplicated or overridden).
+    hc_push_hdr(mut out, "Host", host)
+
+    // Explicit Connection mode.
+    match conn_mode {
+        .Close => hc_push_hdr(mut out, "Connection", "close"),
+        .KeepAlive => hc_push_hdr(mut out, "Connection", "keep-alive"),
+    }
+
+    // Explicit framing owned by serializer.
+    match framing {
+        .None => {},
+        .ContentLength(n) => {
+            out.push_str("Content-Length: ")
+            hc_push_u64_dec(mut out, n)
+            out.push_str("\r\n")
+        },
+        .Chunked => hc_push_hdr(mut out, "Transfer-Encoding", "chunked"),
+    }
+
+    // Emit caller headers excluding hop-by-hop, dynamic Connection tokens, Host, and Content-Length.
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if http_client_is_hop_by_hop_name(h.name)
+            || hc_vec_contains_ci(conn_tokens, h.name)
+            || hc_str_eq_ascii_ci(h.name, "host")
+            || hc_str_eq_ascii_ci(h.name, "content-length") {
+            continue
+        }
+        hc_push_hdr(mut out, h.name, h.value)
+    }
+
+    out.push_str("\r\n")
+    .Ok(out)
+}
+
+/// Encodes one non-empty HTTP/1.1 chunk (`<hex-len>\r\n<data>\r\n`).
+/// Returns empty bytes when `data` is empty so it never emits a premature `0\r\n\r\n` terminator.
+pub fn http_client_encode_chunk(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(if data.len() == 0 { 0 } else { data.len() + 20 })
+    http_client_encode_chunk_into(data, mut out)
+    out
+}
+
+pub fn http_client_encode_chunk_into(data: [u8], mut out: Vec<u8>) {
+    if data.len() == 0 {
+        return
+    }
+    hc_push_u64_hex(mut out, data.len())
+    out.push_str("\r\n")
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    out.push_str("\r\n")
+}
+
+/// Encodes the terminating zero-length HTTP/1.1 chunk (`0\r\n\r\n`).
+pub fn http_client_encode_final_chunk() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5)
+    out.push_str("0\r\n\r\n")
+    out
+}
+
+// ---- Streaming Chunked Transfer Decoder (RFC 9112 §7.1) ----
+
+@derive(Copy, Eq, Hash, Show)
+priv enum HttpClientChunkPhase {
+    Size { value: u64, digits: u64 },
+    BeforeSemi { size: u64, len: u64 },
+    Ext { size: u64, len: u64 },
+    SizeLf { size: u64 },
+    Data { rem: u64 },
+    DataCr,
+    DataLf,
+    TrailerStart,
+    TrailerLine,
+    TrailerLf { empty: bool },
+    Done,
+    Failed(HttpClientCodecError),
+}
+
+@derive(Copy)
+pub struct HttpClientChunkedDecoder {
+    priv phase: HttpClientChunkPhase = .Size { value: 0u64, digits: 0u64 },
+    pub max_chunk_ext_bytes: u32 = HTTP_CLIENT_MAX_CHUNK_EXT_BYTES,
+    pub max_trailer_bytes: u32 = HTTP_CLIENT_MAX_TRAILER_BYTES,
+    pub max_trailer_lines: u32 = HTTP_CLIENT_MAX_TRAILER_LINES,
+    priv trailer_bytes: u32 = 0u32,
+    priv trailer_lines: u32 = 0u32,
+    priv decoded_bytes: u64 = 0u64,
+}
+
+pub fn http_client_chunked_decoder_new() -> HttpClientChunkedDecoder {
+    HttpClientChunkedDecoder {}
+}
+
+pub fn http_client_chunked_decoder_is_done(d: HttpClientChunkedDecoder) -> bool {
+    d.phase is .Done
+}
+
+priv fn hc_chunk_fail(mut d: HttpClientChunkedDecoder, err: HttpClientCodecError) -> HttpClientBodyResult {
+    d.phase = .Failed(err)
+    .Error(err)
+}
+
+priv fn hc_chunk_feed_inner(
+    mut d: HttpClientChunkedDecoder,
+    src: [u8],
+    mut out: Vec<u8>,
+    has_cap: bool,
+    max_total_body: u64,
+) -> HttpClientBodyResult {
+    let pos: u64 = 0
+    let n = src.len()
+    while true {
+        match d.phase {
+            .Done => {
+                return .Ok { consumed: pos, done: true }
+            },
+            .Failed(err) => {
+                return .Error(err)
+            },
+            .Size { value, digits } => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                let b = src[pos]
+                let hv = hex_digit_val(b)
+                if hv >= 0 {
+                    if digits >= HTTP_CLIENT_MAX_CHUNK_DIGITS {
+                        return hc_chunk_fail(mut d, .InvalidChunked)
+                    }
+                    if value > HC_U64_SHIFT4_MAX {
+                        return hc_chunk_fail(mut d, .ChunkOverflow)
+                    }
+                    let next_val = (value << 4) | hv.to_u64()
+                    d.phase = .Size { value: next_val, digits: digits + 1u64 }
+                    pos += 1
+                } else if digits == 0u64 {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                } else if b == 13u8 {
+                    d.phase = .SizeLf { size: value }
+                    pos += 1
+                } else if b == 59u8 { // ';'
+                    if d.max_chunk_ext_bytes == 0u32 {
+                        return hc_chunk_fail(mut d, .InvalidChunked)
+                    }
+                    d.phase = .Ext { size: value, len: 1u64 }
+                    pos += 1
+                } else if hc_is_ows(b) {
+                    if d.max_chunk_ext_bytes == 0u32 {
+                        return hc_chunk_fail(mut d, .InvalidChunked)
+                    }
+                    d.phase = .BeforeSemi { size: value, len: 1u64 }
+                    pos += 1
+                } else {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                }
+            },
+            .BeforeSemi { size, len } => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                let b = src[pos]
+                if hc_is_ows(b) {
+                    if len >= d.max_chunk_ext_bytes.to_u64() {
+                        return hc_chunk_fail(mut d, .InvalidChunked)
+                    }
+                    d.phase = .BeforeSemi { size: size, len: len + 1u64 }
+                    pos += 1
+                } else if b == 59u8 { // ';'
+                    if len >= d.max_chunk_ext_bytes.to_u64() {
+                        return hc_chunk_fail(mut d, .InvalidChunked)
+                    }
+                    d.phase = .Ext { size: size, len: len + 1u64 }
+                    pos += 1
+                } else {
+                    // Reject trailing whitespace without a chunk-ext semicolon.
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                }
+            },
+            .Ext { size, len } => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                let b = src[pos]
+                if b == 13u8 {
+                    d.phase = .SizeLf { size: size }
+                    pos += 1
+                } else if !hc_is_header_value_byte(b) {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                } else {
+                    if len >= d.max_chunk_ext_bytes.to_u64() {
+                        return hc_chunk_fail(mut d, .InvalidChunked)
+                    }
+                    d.phase = .Ext { size: size, len: len + 1u64 }
+                    pos += 1
+                }
+            },
+            .SizeLf { size } => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                if src[pos] != 10u8 {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                }
+                pos += 1
+                if size == 0u64 {
+                    d.phase = .TrailerStart
+                } else {
+                    if has_cap && (d.decoded_bytes > max_total_body || size > max_total_body - d.decoded_bytes) {
+                        return hc_chunk_fail(mut d, .BodyTooLarge)
+                    }
+                    d.phase = .Data { rem: size }
+                }
+            },
+            .Data { rem } => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                let avail = n - pos
+                let take = if avail < rem { avail } else { rem }
+                if has_cap && (d.decoded_bytes > max_total_body || take > max_total_body - d.decoded_bytes) {
+                    return hc_chunk_fail(mut d, .BodyTooLarge)
+                }
+                for i in pos..(pos + take) {
+                    out.push(src[i])
+                }
+                d.decoded_bytes += take
+                pos += take
+                let next_rem = rem - take
+                d.phase = if next_rem == 0u64 { .DataCr } else { .Data { rem: next_rem } }
+            },
+            .DataCr => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                if src[pos] != 13u8 {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                }
+                d.phase = .DataLf
+                pos += 1
+            },
+            .DataLf => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                if src[pos] != 10u8 {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                }
+                d.phase = .Size { value: 0u64, digits: 0u64 }
+                pos += 1
+            },
+            .TrailerStart => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                let b = src[pos]
+                if b == 13u8 {
+                    d.phase = .TrailerLf { empty: true }
+                    pos += 1
+                } else if b == 10u8 || !is_http_token_byte(b) {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                } else {
+                    if d.trailer_lines >= d.max_trailer_lines || d.trailer_bytes >= d.max_trailer_bytes {
+                        return hc_chunk_fail(mut d, .TrailerTooLarge)
+                    }
+                    d.trailer_lines += 1u32
+                    d.trailer_bytes += 1u32
+                    d.phase = .TrailerLine
+                    pos += 1
+                }
+            },
+            .TrailerLine => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                let b = src[pos]
+                if b == 13u8 {
+                    d.phase = .TrailerLf { empty: false }
+                    pos += 1
+                } else if !hc_is_header_value_byte(b) {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                } else {
+                    if d.trailer_bytes >= d.max_trailer_bytes {
+                        return hc_chunk_fail(mut d, .TrailerTooLarge)
+                    }
+                    d.trailer_bytes += 1u32
+                    pos += 1
+                }
+            },
+            .TrailerLf { empty } => {
+                if pos >= n {
+                    return .Ok { consumed: pos, done: false }
+                }
+                if src[pos] != 10u8 {
+                    return hc_chunk_fail(mut d, .InvalidChunked)
+                }
+                pos += 1
+                if empty {
+                    d.phase = .Done
+                    return .Ok { consumed: pos, done: true }
+                } else {
+                    d.phase = .TrailerStart
+                }
+            },
+        }
+    }
+    .Ok { consumed: pos, done: false }
+}
+
+// ---- Unified Streaming Body Decoder ----
+
+@derive(Copy)
+pub enum HttpClientBodyDecoder {
+    NoBody,
+    Fixed(u64),
+    Chunked(HttpClientChunkedDecoder),
+    CloseDelimited,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpClientBodyResult {
+    Ok { consumed: u64, done: bool },
+    Error(HttpClientCodecError),
+}
+
+pub fn http_client_body_decoder_is_done(d: HttpClientBodyDecoder) -> bool {
+    match d {
+        .NoBody => true,
+        .Fixed(rem) => rem == 0u64,
+        .Chunked(cd) => http_client_chunked_decoder_is_done(cd),
+        .CloseDelimited => false,
+    }
+}
+
+pub fn http_client_body_decoder_feed(
+    mut d: HttpClientBodyDecoder,
+    src: [u8],
+    mut out: Vec<u8>,
+) -> HttpClientBodyResult {
+    http_client_body_decoder_feed_inner(mut d, src, mut out, false, HC_U64_MAX)
+}
+
+pub fn http_client_body_decoder_feed_bounded(
+    mut d: HttpClientBodyDecoder,
+    src: [u8],
+    mut out: Vec<u8>,
+    max_total_body: u64,
+) -> HttpClientBodyResult {
+    http_client_body_decoder_feed_inner(mut d, src, mut out, true, max_total_body)
+}
+
+priv fn http_client_body_decoder_feed_inner(
+    mut d: HttpClientBodyDecoder,
+    src: [u8],
+    mut out: Vec<u8>,
+    has_cap: bool,
+    max_total_body: u64,
+) -> HttpClientBodyResult {
+    match d {
+        .NoBody => .Ok { consumed: 0u64, done: true },
+        .Fixed(rem) => {
+            if rem == 0u64 {
+                return .Ok { consumed: 0u64, done: true }
+            }
+            let take = if src.len() < rem { src.len() } else { rem }
+            if has_cap && (out.len() > max_total_body || take > max_total_body - out.len()) {
+                return .Error(.BodyTooLarge)
+            }
+            for i in 0..take {
+                out.push(src[i])
+            }
+            let next_rem = rem - take
+            d = .Fixed(next_rem)
+            .Ok { consumed: take, done: next_rem == 0u64 }
+        },
+        .Chunked(cd) => {
+            let dec = cd
+            let res = hc_chunk_feed_inner(mut dec, src, mut out, has_cap, max_total_body)
+            d = .Chunked(dec)
+            res
+        },
+        .CloseDelimited => {
+            let take = src.len()
+            if has_cap && (out.len() > max_total_body || take > max_total_body - out.len()) {
+                return .Error(.BodyTooLarge)
+            }
+            for i in 0..take {
+                out.push(src[i])
+            }
+            .Ok { consumed: take, done: false }
+        },
+    }
+}
+
+pub fn http_client_body_decoder_finish(d: HttpClientBodyDecoder) -> Option<HttpClientCodecError> {
+    match d {
+        .NoBody => .None,
+        .Fixed(rem) => if rem == 0u64 { .None } else { .Some(.UnexpectedEof) },
+        .Chunked(cd) => {
+            match cd.phase {
+                .Done => .None,
+                .Failed(err) => .Some(err),
+                _ => .Some(.UnexpectedEof),
+            }
+        },
+        .CloseDelimited => .None,
+    }
+}
+
+// ---- Streaming Response Head Parser (RFC 9112) ----
+
+pub struct HttpClientResponseHead {
+    pub http_minor: u8
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<HttpClientHeader>
+    pub content_length: Option<u64>
+    pub chunked: bool
+    pub connection_close: bool
+    pub body_decoder: HttpClientBodyDecoder
+}
+
+pub enum HttpClientHeadPoll {
+    NeedMore,
+    Complete { head: HttpClientResponseHead, consumed: u64 },
+    Error(HttpClientCodecError),
+}
+
+pub struct HttpClientHeadParser {
+    priv buf: Vec<u8> = Vec.new(),
+    priv crlf_state: u8 = 0u8,
+    priv max_head_bytes: u64 = HTTP_CLIENT_MAX_HEAD_BYTES,
+    priv max_headers: u64 = HTTP_CLIENT_MAX_HEADERS,
+    priv max_interim: u8 = HTTP_CLIENT_MAX_INTERIM,
+    priv max_content_length: u64 = HTTP_CLIENT_MAX_CONTENT_LENGTH,
+    priv interim_count: u8 = 0u8,
+    priv is_head: bool = false,
+    pub reject_101: bool = true,
+}
+
+pub fn http_client_head_parser_new(is_head: bool) -> HttpClientHeadParser {
+    HttpClientHeadParser { is_head: is_head }
+}
+
+pub fn http_client_head_parser_with_limits(
+    is_head: bool,
+    max_head_bytes: u64,
+    max_headers: u64,
+    max_interim: u8,
+    max_content_length: u64,
+) -> HttpClientHeadParser {
+    HttpClientHeadParser {
+        is_head: is_head,
+        max_head_bytes: max_head_bytes,
+        max_headers: max_headers,
+        max_interim: max_interim,
+        max_content_length: max_content_length,
+    }
+}
+
+priv fn hc_crlf_step(state: u8, b: u8) -> u8 {
+    if state == 0u8 {
+        if b == 13u8 { 1u8 } else { 0u8 }
+    } else if state == 1u8 {
+        if b == 10u8 { 2u8 } else if b == 13u8 { 1u8 } else { 0u8 }
+    } else if state == 2u8 {
+        if b == 13u8 { 3u8 } else { 0u8 }
+    } else {
+        if b == 10u8 { 4u8 } else if b == 13u8 { 1u8 } else { 0u8 }
+    }
+}
+
+priv fn hc_parse_strict_u64(buf: [u8], lo: u64, hi: u64, max_val: u64) -> Option<u64> {
+    if lo >= hi {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in lo..hi {
+        let b = buf[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > (max_val - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+// Strict Content-Length parsing: supports single integer or comma-separated identical integers.
+// Rejects empty, signs, embedded whitespace, non-digits, overflow, or conflicting values.
+priv fn hc_parse_content_length_list(
+    buf: [u8],
+    lo: u64,
+    hi: u64,
+    existing: Option<u64>,
+    max_val: u64,
+) -> Option<u64> {
+    let cur = existing
+    let pos = lo
+    let saw_any = false
+    while pos <= hi {
+        let seg_start = pos
+        while pos < hi && buf[pos] != 44u8 {
+            pos += 1
+        }
+        let p = hc_trim_ows_lo(buf, seg_start, pos)
+        let q = hc_trim_ows_hi(buf, p, pos)
+        let .Some(v) = hc_parse_strict_u64(buf, p, q, max_val) else {
+            return .None
+        }
+        saw_any = true
+        match cur {
+            .None => { cur = .Some(v) },
+            .Some(prev) => {
+                if v != prev {
+                    return .None
+                }
+            },
+        }
+        if pos == hi {
+            break
+        }
+        pos += 1 // skip ','
+    }
+    if !saw_any { .None } else { cur }
+}
+
+priv fn hc_parse_transfer_encoding(buf: [u8], lo: u64, hi: u64) -> bool {
+    // Strictly accept ONLY a single `chunked` coding token.
+    let p = hc_trim_ows_lo(buf, lo, hi)
+    let q = hc_trim_ows_hi(buf, p, hi)
+    hc_slice_eq_ascii_ci(buf, p, q, "chunked")
+}
+
+priv enum hc_head_parse_outcome {
+    Interim { status: u16 },
+    Final(HttpClientResponseHead),
+    Error(HttpClientCodecError),
+}
+
+priv fn hc_parse_complete_head(
+    buf: [u8],
+    is_head: bool,
+    max_headers: u64,
+    max_content_length: u64,
+) -> hc_head_parse_outcome {
+    let n = buf.len()
+    // Buffer ends with "\r\n\r\n" (at least 4 bytes).
+    if n < 4u64 {
+        return .Error(.InvalidStatusLine)
+    }
+
+    // Locate end of status line (strictly CRLF; reject bare CR or LF).
+    let line_end: u64 = 0u64
+    let found_sl = for i in 0..n {
+        let b = buf[i]
+        if b == 10u8 {
+            return .Error(.InvalidStatusLine)
+        }
+        if b == 13u8 {
+            if i + 1u64 >= n || buf[i + 1u64] != 10u8 {
+                return .Error(.InvalidStatusLine)
+            }
+            line_end = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_sl || line_end < 12u64 {
+        return .Error(.InvalidStatusLine)
+    }
+
+    // Exact "HTTP/1." prefix + ('0' | '1') + ' '
+    if buf[0] != 72u8 || buf[1] != 84u8 || buf[2] != 84u8 || buf[3] != 80u8
+        || buf[4] != 47u8 || buf[5] != 49u8 || buf[6] != 46u8 || buf[8] != 32u8 {
+        return .Error(.InvalidStatusLine)
+    }
+    let http_minor: u8 = if buf[7] == 49u8 { 1u8 }
+        else if buf[7] == 48u8 { 0u8 }
+        else { return .Error(.InvalidStatusLine) }
+
+    // 3 ASCII digits for status code in 100..=599.
+    let d0 = buf[9]
+    let d1 = buf[10]
+    let d2 = buf[11]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        return .Error(.InvalidStatusLine)
+    }
+    let status: u16 = ((d0 - 48u8).to_u16() * 100u16)
+        + ((d1 - 48u8).to_u16() * 10u16)
+        + (d2 - 48u8).to_u16()
+    if status < 100u16 || status > 599u16 {
+        return .Error(.InvalidStatusLine)
+    }
+
+    let reason = ""
+    if line_end > 12u64 {
+        if buf[12] != 32u8 {
+            return .Error(.InvalidStatusLine)
+        }
+        for i in 13..line_end {
+            if !hc_is_header_value_byte(buf[i]) {
+                return .Error(.InvalidStatusLine)
+            }
+        }
+        reason = hc_slice_to_isomorphic_str(buf, 13u64, line_end)
+    }
+
+    // Parse headers strictly until terminating empty CRLF line.
+    let headers: Vec<HttpClientHeader> = Vec.new()
+    let has_cl = false
+    let cl_val: Option<u64> = .None
+    let has_te = false
+    let has_conn_close = false
+    let has_conn_keep_alive = false
+
+    let pos = line_end + 2u64
+    while pos < n {
+        // Empty line marks end of head.
+        if buf[pos] == 13u8 {
+            if pos + 1u64 >= n || buf[pos + 1u64] != 10u8 {
+                return .Error(.InvalidHeaderName)
+            }
+            pos += 2u64
+            break
+        }
+        // Reject obs-fold (line beginning with SP/HTAB) and bare LF.
+        if hc_is_ows(buf[pos]) || buf[pos] == 10u8 {
+            return .Error(.InvalidHeaderName)
+        }
+        if headers.len() >= max_headers {
+            return .Error(.TooManyHeaders)
+        }
+
+        // Find CRLF end of this header line; reject bare CR/LF.
+        let h_end = pos
+        let found_crlf = false
+        while h_end < n {
+            let b = buf[h_end]
+            if b == 10u8 {
+                return .Error(.InvalidHeaderValue)
+            }
+            if b == 13u8 {
+                if h_end + 1u64 >= n || buf[h_end + 1u64] != 10u8 {
+                    return .Error(.InvalidHeaderValue)
+                }
+                found_crlf = true
+                break
+            }
+            h_end += 1u64
+        }
+        if !found_crlf {
+            return .Error(.InvalidHeaderValue)
+        }
+
+        // Split at first ':' and strictly validate token name (no whitespace before ':').
+        let colon = pos
+        let found_colon = false
+        while colon < h_end {
+            if buf[colon] == 58u8 {
+                found_colon = true
+                break
+            }
+            if !is_http_token_byte(buf[colon]) {
+                return .Error(.InvalidHeaderName)
+            }
+            colon += 1u64
+        }
+        if !found_colon || colon == pos {
+            return .Error(.InvalidHeaderName)
+        }
+
+        let v_lo = hc_trim_ows_lo(buf, colon + 1u64, h_end)
+        let v_hi = hc_trim_ows_hi(buf, v_lo, h_end)
+        for i in v_lo..v_hi {
+            if !hc_is_header_value_byte(buf[i]) {
+                return .Error(.InvalidHeaderValue)
+            }
+        }
+
+        if hc_slice_eq_ascii_ci(buf, pos, colon, "content-length") {
+            has_cl = true
+            let .Some(parsed) = hc_parse_content_length_list(buf, v_lo, v_hi, cl_val, max_content_length) else {
+                return .Error(.ConflictingFraming)
+            }
+            cl_val = .Some(parsed)
+        } else if hc_slice_eq_ascii_ci(buf, pos, colon, "transfer-encoding") {
+            if has_te {
+                // Reject duplicate Transfer-Encoding headers (e.g. double chunked).
+                return .Error(.UnsupportedTransferEncoding)
+            }
+            has_te = true
+            if !hc_parse_transfer_encoding(buf, v_lo, v_hi) {
+                return .Error(.UnsupportedTransferEncoding)
+            }
+        } else if hc_slice_eq_ascii_ci(buf, pos, colon, "connection") {
+            if has_http_token_ci(buf, v_lo, v_hi, "close") {
+                has_conn_close = true
+            }
+            if has_http_token_ci(buf, v_lo, v_hi, "keep-alive") {
+                has_conn_keep_alive = true
+            }
+        }
+
+        headers.push(HttpClientHeader {
+            name: hc_slice_to_isomorphic_str(buf, pos, colon),
+            value: hc_slice_to_isomorphic_str(buf, v_lo, v_hi),
+        })
+        pos = h_end + 2u64
+    }
+
+    // Strict RFC 9112 §6.1/§6.3 smuggling rejection: CL and TE must never coexist.
+    if has_cl && has_te {
+        return .Error(.ConflictingFraming)
+    }
+
+    // Interim 1xx responses must not carry Content-Length or Transfer-Encoding.
+    if status >= 100u16 && status < 200u16 {
+        if has_cl || has_te {
+            return .Error(.ConflictingFraming)
+        }
+        return .Interim { status: status }
+    }
+
+    let connection_close = if http_minor == 1u8 {
+        has_conn_close
+    } else {
+        !has_conn_keep_alive || has_conn_close
+    }
+
+    let body_decoder: HttpClientBodyDecoder = if is_head || status == 204u16 || status == 304u16 {
+        .NoBody
+    } else if has_te {
+        .Chunked(http_client_chunked_decoder_new())
+    } else if has_cl {
+        match cl_val {
+            .Some(len) => .Fixed(len),
+            .None => .NoBody,
+        }
+    } else {
+        .CloseDelimited
+    }
+
+    .Final(HttpClientResponseHead {
+        http_minor: http_minor,
+        status: status,
+        reason: reason,
+        headers: headers,
+        content_length: cl_val,
+        chunked: has_te,
+        connection_close: connection_close,
+        body_decoder: body_decoder,
+    })
+}
+
+pub fn http_client_head_parser_feed(mut p: HttpClientHeadParser, chunk: [u8]) -> HttpClientHeadPoll {
+    let cursor: u64 = 0u64
+    let clen = chunk.len()
+    while cursor < clen {
+        let b = chunk[cursor]
+        if p.buf.len() >= p.max_head_bytes {
+            return .Error(.HeadTooLarge)
+        }
+        p.buf.push(b)
+        cursor += 1u64
+        p.crlf_state = hc_crlf_step(p.crlf_state, b)
+        if p.crlf_state == 4u8 {
+            let outcome = hc_parse_complete_head(p.buf, p.is_head, p.max_headers, p.max_content_length)
+            p.buf.clear()
+            p.crlf_state = 0u8
+            match outcome {
+                .Interim { status } => {
+                    if status == 101u16 && p.reject_101 {
+                        return .Error(.UnexpectedUpgrade)
+                    }
+                    if p.interim_count >= p.max_interim {
+                        return .Error(.TooManyInterim)
+                    }
+                    p.interim_count += 1u8
+                },
+                .Final(head) => {
+                    return .Complete { head: head, consumed: cursor }
+                },
+                .Error(err) => {
+                    return .Error(err)
+                },
+            }
+        }
+    }
+    .NeedMore
+}
