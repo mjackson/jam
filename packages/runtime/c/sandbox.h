@@ -127,6 +127,7 @@ int32_t jam_sandbox_self_test_seccomp(void);
 #define JAM_PROBE_DEGRADED    5
 #define JAM_PROBE_NS_FULL     6
 
+/* Precondition: caller must not ignore SIGCHLD (SIG_IGN breaks waitpid). */
 int32_t jam_sandbox_live_probe(int32_t probe_kind);
 
 #ifdef __cplusplus

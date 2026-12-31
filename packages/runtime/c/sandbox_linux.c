@@ -102,21 +102,28 @@ static int apply_zero_fs_pivot_root(void) {
     if (syscall(SYS_pivot_root, ".", ".") != 0) {
         int e = errno; (void)chdir("/"); (void)umount2(mnt, MNT_DETACH); errno = e; return -1;
     }
-    if (umount2(".", MNT_DETACH) != 0 || chdir("/") != 0) return -1;
-    return mount(NULL, "/", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+    if (umount2(".", MNT_DETACH) != 0 || chdir("/") != 0) return -2;
+    return mount(NULL, "/", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0 ? 0 : -2;
 }
 
 int32_t jam_sandbox_apply_zygote(int32_t *out_has_namespaces) {
     if (out_has_namespaces) *out_has_namespaces = 0;
     apply_base_rlimits();
-    uid_t uid = getuid();
-    gid_t gid = getgid();
-    int zero_fs_ok = 0, saved_errno = 0;
+    uid_t uid = geteuid();
+    gid_t gid = getegid();
+    int zero_fs_ok = 0, saved_errno = 0, pivot_rc = 0;
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNS) == 0) {
-        if (setup_userns_id_maps(uid, gid) == 0 && apply_zero_fs_pivot_root() == 0) zero_fs_ok = 1;
-        else saved_errno = errno;
+        if (setup_userns_id_maps(uid, gid) == 0) {
+            pivot_rc = apply_zero_fs_pivot_root();
+            if (pivot_rc == 0) zero_fs_ok = 1;
+            else saved_errno = errno;
+        } else saved_errno = errno;
     } else {
         saved_errno = errno;
+    }
+    if (pivot_rc == -2) {
+        fprintf(stderr, "jam zygote fatal: post-pivot_root lockdown failed (errno=%d)\n", saved_errno);
+        return -1;
     }
     if (!zero_fs_ok) {
         fprintf(stderr, "jam zygote warning: Linux zero-FS namespace isolation unavailable (errno=%d); continuing with seccomp/MDWE/caps-drop\n", saved_errno);
@@ -208,7 +215,7 @@ int32_t jam_sandbox_live_probe(int32_t probe_kind) {
     if (pid < 0) return JAM_PROBE_ERROR;
     if (pid == 0) {
         int32_t has_ns = 0;
-        (void)jam_sandbox_apply_zygote(&has_ns);
+        if (jam_sandbox_apply_zygote(&has_ns) != 0) _exit(100);
         if (probe_kind == JAM_PROBE_ZYGOTE_HAS_NS) _exit(has_ns ? JAM_PROBE_NS_FULL : JAM_PROBE_DEGRADED);
         if (probe_kind <= JAM_PROBE_ZEROFS_WRITE) {
             if (!has_ns) _exit(JAM_PROBE_DEGRADED);
@@ -230,7 +237,7 @@ int32_t jam_sandbox_live_probe(int32_t probe_kind) {
             long r = (probe_kind == JAM_PROBE_MDWE_MMAP_X)
                 ? syscall(SYS_mmap, 0UL, 4096UL, (unsigned long)(PROT_READ | PROT_WRITE | PROT_EXEC), (unsigned long)(MAP_PRIVATE | MAP_ANONYMOUS), -1L, 0L)
                 : syscall(SYS_mprotect, rw, 4096UL, (unsigned long)(PROT_READ | PROT_EXEC));
-            _exit((r == -1L && errno == EACCES) ? JAM_PROBE_EACCES : JAM_PROBE_ESCAPED);
+            _exit((r == -1L) ? ((errno == EACCES) ? JAM_PROBE_EACCES : 100) : JAM_PROBE_ESCAPED);
         }
         if (jam_sandbox_seal_worker(&cfg) != 0) _exit(100);
         uint8_t sa[16] = { 0 };
