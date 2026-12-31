@@ -68730,7 +68730,9 @@ JSValue JS_AotRtOp(
                 return JS_EXCEPTION;
         }
         if (unlikely(!ctx->aot_cell_shape)) {
-            ctx->aot_cell_shape = js_new_shape2(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, 0);
+            /* Keep the zero-prop cell shape out of rt->shape_hash so proto=NULL
+               objects (Proxy, for..in iterator, etc.) never inherit prop_size == 0. */
+            ctx->aot_cell_shape = js_new_shape_nohash(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, 0);
             if (!ctx->aot_cell_shape)
                 return JS_EXCEPTION;
         }
