@@ -21,6 +21,7 @@ struct JamQjsRuntime {
 
 #define JAM_QJS_MAX_TIMERS          4096u
 #define JAM_QJS_MAX_TIMER_ARGS      64
+#define JAM_QJS_MAX_REJECTION_EVENTS 256u
 #define JAM_QJS_MAX_REQ_HANDLES     262144u
 #define JAM_QJS_MAX_QUEUED_LOGS     128u
 #define JAM_QJS_LOG_MAX_MSG         4096u
@@ -62,8 +63,15 @@ typedef struct JamQjsTimerPayload {
     JSValue fn;
     JSValue *args;
     int argc;
-    uint8_t active, is_interval, is_code_str, in_callback, cancelled;
+    uint8_t active, is_interval, is_code_str, is_task, in_callback, cancelled;
 } JamQjsTimerPayload;
+
+typedef struct JamQjsRejectionEvent {
+    JSValue promise;
+    JSValue reason;
+    uint8_t is_handled;
+    uint32_t stream_id;
+} JamQjsRejectionEvent;
 
 struct JamQjsContext {
     JamQjsRuntime *rt_wrap;
@@ -82,6 +90,15 @@ struct JamQjsContext {
     JamQjsTimerPayload *timer_payloads;
     size_t timer_payload_len, timer_payload_cap, timer_payload_active;
     uint32_t next_timer_id, timer_nesting_level;
+    /* HostPromiseRejectionTracker bounded FIFO buffer & microtask checkpoint hooks. */
+    JamQjsRejectionEvent *rej_events;
+    size_t rej_head, rej_len, rej_cap;
+    JSValue promise_rejection_hook;
+    JSValue microtask_checkpoint_hook;
+    JSValue error_report_hook;
+    uint8_t checkpoint_dirty;
+    uint8_t in_checkpoint;
+    uint8_t in_error_report;
     /* Bounded pull-drained console log queue (flushed over IPC OP_LOG). */
     JamQjsLogEntry *log_entries;
     size_t log_head, log_len, log_cap;
@@ -491,6 +508,31 @@ int32_t jam_qjs_arm_timer(
     return 0;
 }
 
+int32_t jam_qjs_queue_task(JSContext *js_ctx, JSValueConst fn) {
+    if (!js_ctx || !JS_IsFunction(js_ctx, fn)) {
+        if (js_ctx) JS_ThrowTypeError(js_ctx, "queueTask requires a function");
+        return -1;
+    }
+    JamQjsContext *qctx = (JamQjsContext *)JS_GetContextOpaque(js_ctx);
+    if (!qctx || !qctx->outbox) { JS_ThrowInternalError(js_ctx, "scheduler outbox unavailable"); return -1; }
+    JamQjsTimerPayload *slot = alloc_timer_payload_slot(qctx);
+    if (!slot) { JS_ThrowInternalError(js_ctx, "too many active timers"); return -1; }
+    uint32_t tid = ++qctx->next_timer_id;
+    if (tid == 0) tid = ++qctx->next_timer_id;
+    uint32_t stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u;
+    if (push_arm_timer_ev(qctx->outbox, stream_id, tid, 0u) != 0) {
+        JS_ThrowInternalError(js_ctx, "scheduler event queue full");
+        return -1;
+    }
+    *slot = (JamQjsTimerPayload){
+        .id = tid, .stream_id = stream_id, .delay_ms = 0u, .nesting_level = 0u,
+        .fn = JS_DupValue(js_ctx, fn), .args = NULL, .argc = 0,
+        .active = 1u, .is_interval = 0u, .is_code_str = 0u, .is_task = 1u,
+    };
+    qctx->timer_payload_active++;
+    return 0;
+}
+
 void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
     if (!qctx || tid == 0) return;
@@ -498,6 +540,7 @@ void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid) {
     for (size_t i = 0; i < qctx->timer_payload_len; i++) {
         JamQjsTimerPayload *slot = &qctx->timer_payloads[i];
         if (!slot->active || slot->id != tid) continue;
+        if (slot->is_task) break;
         if (slot->stream_id == active_sid) {
             if (slot->in_callback) {
                 slot->cancelled = 1u;
@@ -727,6 +770,66 @@ int32_t jam_qjs_set_fetch_deliver(JSContext *js_ctx, JSValueConst fn) {
     return 0;
 }
 
+int32_t jam_qjs_set_promise_rejection_hook(JSContext *js_ctx, JSValueConst fn) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !JS_IsUndefined(qctx->promise_rejection_hook) || !JS_IsFunction(js_ctx, fn)) return -1;
+    qctx->promise_rejection_hook = JS_DupValue(js_ctx, fn);
+    return 0;
+}
+
+int32_t jam_qjs_set_microtask_checkpoint_hook(JSContext *js_ctx, JSValueConst fn) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !JS_IsUndefined(qctx->microtask_checkpoint_hook) || !JS_IsFunction(js_ctx, fn)) return -1;
+    qctx->microtask_checkpoint_hook = JS_DupValue(js_ctx, fn);
+    return 0;
+}
+
+int32_t jam_qjs_set_error_report_hook(JSContext *js_ctx, JSValueConst fn) {
+    JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
+    if (!qctx || !JS_IsUndefined(qctx->error_report_hook) || !JS_IsFunction(js_ctx, fn)) return -1;
+    qctx->error_report_hook = JS_DupValue(js_ctx, fn);
+    return 0;
+}
+
+static void qjs_promise_rejection_tracker(
+    JSContext *ctx, JSValueConst promise, JSValueConst reason, bool is_handled, void *opaque
+) {
+    JamQjsContext *qctx = ctx ? (JamQjsContext *)JS_GetContextOpaque(ctx) : (JamQjsContext *)opaque;
+    if (!qctx || qctx->ctx != ctx) return;
+    if (!JS_IsFunction(ctx, qctx->promise_rejection_hook)) return;
+    if (qctx->rej_len == qctx->rej_cap && qctx->rej_head > 0u) {
+        size_t live = qctx->rej_len - qctx->rej_head;
+        if (live > 0u) {
+            memmove(qctx->rej_events, qctx->rej_events + qctx->rej_head, live * sizeof(JamQjsRejectionEvent));
+        }
+        qctx->rej_head = 0u;
+        qctx->rej_len = live;
+    }
+    if (qctx->rej_len - qctx->rej_head >= JAM_QJS_MAX_REJECTION_EVENTS) {
+        qctx->checkpoint_dirty = 1u;
+        return;
+    }
+    if (qctx->rej_len == qctx->rej_cap) {
+        size_t ncap = qctx->rej_cap == 0u ? 16u : qctx->rej_cap * 2u;
+        if (ncap > JAM_QJS_MAX_REJECTION_EVENTS) ncap = JAM_QJS_MAX_REJECTION_EVENTS;
+        JamQjsRejectionEvent *grown = (JamQjsRejectionEvent *)realloc(
+            qctx->rej_events, ncap * sizeof(JamQjsRejectionEvent));
+        if (!grown) {
+            qctx->checkpoint_dirty = 1u;
+            return;
+        }
+        qctx->rej_events = grown;
+        qctx->rej_cap = ncap;
+    }
+    qctx->rej_events[qctx->rej_len++] = (JamQjsRejectionEvent){
+        .promise = JS_DupValue(ctx, promise),
+        .reason = JS_DupValue(ctx, reason),
+        .is_handled = is_handled ? 1u : 0u,
+        .stream_id = qctx->active_req ? qctx->active_req->stream_id : 0u,
+    };
+    qctx->checkpoint_dirty = 1u;
+}
+
 int32_t jam_qjs_push_wait_until(JSContext *js_ctx, int is_reg, uint32_t token) {
     JamQjsContext *qctx = js_ctx ? (JamQjsContext *)JS_GetContextOpaque(js_ctx) : NULL;
     if (!qctx || !qctx->outbox) return -1;
@@ -797,6 +900,9 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     wrap->ctx = ctx;
     wrap->add_fn = wrap->entry_obj = wrap->dispatch_fn = wrap->extract_fn = wrap->mod_cells = wrap->pending_aot_exc = wrap->empty_str = wrap->get_str = wrap->post_str = wrap->inbound_req_proto = wrap->inbound_ctx_proto = wrap->fast_res_arr = wrap->active_inbound_ctx = JS_UNDEFINED;
     wrap->fetch_deliver_fn = JS_UNDEFINED;
+    wrap->promise_rejection_hook = JS_UNDEFINED;
+    wrap->microtask_checkpoint_hook = JS_UNDEFINED;
+    wrap->error_report_hook = JS_UNDEFINED;
     wrap->res_stream.pull_fn = JS_UNDEFINED;
     wrap->res_stream.body_obj = JS_UNDEFINED;
     wrap->res_stream.enqueue_fn = JS_UNDEFINED;
@@ -804,6 +910,7 @@ static JamQjsContext *qjs_context_new_impl(JamQjsRuntime *rt, int install_web_gl
     wrap->res_stream.error_fn = JS_UNDEFINED;
     JS_SetContextOpaque(ctx, wrap);
     JS_SetInterruptHandler(rt->rt, qjs_interrupt_handler, wrap);
+    JS_SetHostPromiseRejectionTracker(rt->rt, qjs_promise_rejection_tracker, wrap);
     if (install_web_globals && jam_qjs_install_web_globals(ctx) != 0) {
         jam_qjs_context_free(wrap);
         return NULL;
@@ -825,12 +932,19 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
         JS_FreeValue(ctx->ctx, ctx->dispatch_fn);
         JS_FreeValue(ctx->ctx, ctx->extract_fn);
         JS_FreeValue(ctx->ctx, ctx->fetch_deliver_fn);
+        JS_FreeValue(ctx->ctx, ctx->promise_rejection_hook);
+        JS_FreeValue(ctx->ctx, ctx->microtask_checkpoint_hook);
+        JS_FreeValue(ctx->ctx, ctx->error_report_hook);
         JS_FreeValue(ctx->ctx, ctx->mod_cells);
         JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); JS_FreeValue(ctx->ctx, ctx->empty_str); JS_FreeValue(ctx->ctx, ctx->get_str); JS_FreeValue(ctx->ctx, ctx->post_str);
         JS_FreeValue(ctx->ctx, ctx->inbound_req_proto); JS_FreeValue(ctx->ctx, ctx->inbound_ctx_proto); JS_FreeValue(ctx->ctx, ctx->fast_res_arr); JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx);
         for (int i = 0; i < 11; i++) if (ctx->inbound_atoms[i] != JS_ATOM_NULL) { JS_FreeAtom(ctx->ctx, ctx->inbound_atoms[i]); ctx->inbound_atoms[i] = JS_ATOM_NULL; }
-        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->mod_cells = ctx->pending_aot_exc = ctx->empty_str = ctx->get_str = ctx->post_str = ctx->inbound_req_proto = ctx->inbound_ctx_proto = ctx->fast_res_arr = ctx->active_inbound_ctx = JS_UNDEFINED;
+        ctx->add_fn = ctx->entry_obj = ctx->dispatch_fn = ctx->extract_fn = ctx->fetch_deliver_fn = ctx->promise_rejection_hook = ctx->microtask_checkpoint_hook = ctx->error_report_hook = ctx->mod_cells = ctx->pending_aot_exc = ctx->empty_str = ctx->get_str = ctx->post_str = ctx->inbound_req_proto = ctx->inbound_ctx_proto = ctx->fast_res_arr = ctx->active_inbound_ctx = JS_UNDEFINED;
         for (size_t i = 0; i < ctx->timer_payload_len; i++) free_timer_slot(ctx, &ctx->timer_payloads[i]);
+        for (size_t i = ctx->rej_head; i < ctx->rej_len; i++) {
+            JS_FreeValue(ctx->ctx, ctx->rej_events[i].promise);
+            JS_FreeValue(ctx->ctx, ctx->rej_events[i].reason);
+        }
         if (ctx->pending_fetch.in_use) {
             if (ctx->pending_fetch.settled) JS_FreeValue(ctx->ctx, ctx->pending_fetch.result);
             memset(&ctx->pending_fetch, 0, sizeof(ctx->pending_fetch));
@@ -840,6 +954,10 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     free(ctx->timer_payloads);
     ctx->timer_payloads = NULL;
     ctx->timer_payload_len = ctx->timer_payload_cap = ctx->timer_payload_active = 0;
+    free(ctx->rej_events);
+    ctx->rej_events = NULL;
+    ctx->rej_head = ctx->rej_len = ctx->rej_cap = 0u;
+    ctx->checkpoint_dirty = ctx->in_checkpoint = ctx->in_error_report = 0u;
     for (size_t i = ctx->log_head; i < ctx->log_len; i++) free(ctx->log_entries[i].msg);
     free(ctx->log_entries);
     ctx->log_entries = NULL;
@@ -856,7 +974,10 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     free(ctx->req_handles);
     ctx->req_handles = NULL;
     ctx->req_handle_cap = 0;
-    if (ctx->rt) JS_SetInterruptHandler(ctx->rt, NULL, NULL);
+    if (ctx->rt) {
+        JS_SetInterruptHandler(ctx->rt, NULL, NULL);
+        JS_SetHostPromiseRejectionTracker(ctx->rt, NULL, NULL);
+    }
     if (ctx->ctx) {
         JS_SetContextOpaque(ctx->ctx, NULL);
         JS_FreeContext(ctx->ctx);
@@ -984,6 +1105,7 @@ int32_t jam_qjs_load_script(JamQjsContext *ctx, const char *code, size_t code_le
     if (!buf) return -2;
     JSValue val = JS_Eval(ctx->ctx, buf, code_len, filename ? filename : "<bundle>", JS_EVAL_TYPE_GLOBAL);
     free(buf);
+    ctx->checkpoint_dirty = 1u;
     if (JS_IsException(val)) { log_qjs_exc(ctx->ctx, "jam_qjs_load_script error"); return -3; }
     JS_FreeValue(ctx->ctx, val);
     return 0;
@@ -995,6 +1117,7 @@ int32_t jam_qjs_load_bytecode(JamQjsContext *ctx, const uint8_t *bc, size_t bc_l
     JSValue obj = JS_ReadObject(ctx->ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj)) { log_qjs_exc(ctx->ctx, "jam_qjs_load_bytecode read error"); return -2; }
     JSValue val = JS_EvalFunction(ctx->ctx, obj);
+    ctx->checkpoint_dirty = 1u;
     if (JS_IsException(val)) { log_qjs_exc(ctx->ctx, "jam_qjs_load_bytecode eval error"); return -3; }
     JS_FreeValue(ctx->ctx, val);
     return 0;
@@ -1009,6 +1132,7 @@ static int32_t eval_and_bind_module(JamQjsContext *ctx, JSValue mod_obj, const c
         return -3;
     }
     JSValue eval_res = JS_EvalFunction(ctx->ctx, mod_obj);
+    ctx->checkpoint_dirty = 1u;
     if (JS_IsException(eval_res)) { log_qjs_exc(ctx->ctx, label); return -4; }
     if (JS_PromiseState(ctx->ctx, eval_res) == JS_PROMISE_PENDING) {
         for (int jobs = 0; JS_IsJobPending(ctx->rt) && jobs < 100000; jobs++) {
@@ -1282,6 +1406,7 @@ uint64_t jam_qjs_bridge_call_export(JamRequestCtx *req, const uint8_t *name_ptr,
     JSValue jargs[16];
     for (uint32_t i = 0; i < argc; i++) jargs[i] = lookup_jsval(qctx, argv[i]);
     JSValue res = JS_Call(js_ctx, fn, this_obj, (int)argc, jargs);
+    qctx->checkpoint_dirty = 1u;
     JS_FreeValue(js_ctx, fn);
     JS_FreeValue(js_ctx, global);
     if (JS_IsException(res)) { capture_qjs_exception(req, js_ctx); return (uint64_t)JS_UNDEFINED; }
@@ -1461,6 +1586,7 @@ int32_t jam_qjs_step_res_stream(
         rs->pulling = 1u;
         JSValue fns[3] = { rs->enqueue_fn, rs->close_fn, rs->error_fn };
         JSValue rv = JS_Call(js_ctx, rs->pull_fn, rs->body_obj, 3, fns);
+        ctx->checkpoint_dirty = 1u;
         if (JS_IsException(rv)) {
             clear_exc(js_ctx);
             rs->pulling = 0u;
@@ -1667,17 +1793,107 @@ extract_body_bytes: ;
     return 0;
 }
 
-static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req) {
-    JSContext *job_ctx = NULL;
-    for (int jobs = 0; jobs < 10000; jobs++) {
+static int flush_promise_rejections(JamQjsContext *qctx, JamRequestCtx *req, int has_hook) {
+    size_t processed = 0u;
+    int had_events = (qctx->rej_head < qctx->rej_len);
+    while (qctx->rej_head < qctx->rej_len && processed < JAM_QJS_MAX_REJECTION_EVENTS * 2u) {
         if (req_is_timed_out(req)) return -1;
-        int rc = JS_ExecutePendingJob(qctx->rt, &job_ctx);
-        if (rc <= 0) {
-            if (rc < 0 && job_ctx) {
-                if (req) capture_qjs_exception(req, job_ctx);
-                else JS_FreeValue(job_ctx, JS_GetException(job_ctx));
+        JamQjsRejectionEvent ev = qctx->rej_events[qctx->rej_head++];
+        if (qctx->rej_head == qctx->rej_len) {
+            qctx->rej_head = 0u;
+            qctx->rej_len = 0u;
+            if (qctx->rej_cap > 64u) {
+                free(qctx->rej_events);
+                qctx->rej_events = NULL;
+                qctx->rej_cap = 0u;
+            }
+        }
+        processed++;
+        if (has_hook) {
+            JSValue args[3] = { ev.promise, ev.reason, JS_NewInt32(qctx->ctx, (int32_t)ev.is_handled) };
+            JSValue rv = JS_Call(qctx->ctx, qctx->promise_rejection_hook, JS_UNDEFINED, 3, args);
+            JS_FreeValue(qctx->ctx, ev.promise);
+            JS_FreeValue(qctx->ctx, ev.reason);
+            if (JS_IsException(rv)) {
+                if (req) capture_qjs_exception(req, qctx->ctx);
+                else clear_exc(qctx->ctx);
                 return -2;
             }
+            JS_FreeValue(qctx->ctx, rv);
+        } else {
+            JS_FreeValue(qctx->ctx, ev.promise);
+            JS_FreeValue(qctx->ctx, ev.reason);
+        }
+    }
+    if (has_hook && had_events) {
+        if (req_is_timed_out(req)) return -1;
+        JSValue end_args[3] = { JS_NULL, JS_NULL, JS_NewInt32(qctx->ctx, -1) };
+        JSValue rv = JS_Call(qctx->ctx, qctx->promise_rejection_hook, JS_UNDEFINED, 3, end_args);
+        if (JS_IsException(rv)) {
+            if (req) capture_qjs_exception(req, qctx->ctx);
+            else clear_exc(qctx->ctx);
+            return -2;
+        }
+        JS_FreeValue(qctx->ctx, rv);
+    }
+    return 0;
+}
+
+static int drain_qjs_jobs(JamQjsContext *qctx, JamRequestCtx *req) {
+    JSContext *job_ctx = NULL;
+    int total_jobs = 0;
+    int checkpoint_rounds = 0;
+    for (;;) {
+        while (total_jobs < 10000) {
+            if (req_is_timed_out(req)) return -1;
+            int rc = JS_ExecutePendingJob(qctx->rt, &job_ctx);
+            if (rc <= 0) {
+                if (rc < 0 && job_ctx) {
+                    if (req) capture_qjs_exception(req, job_ctx);
+                    else JS_FreeValue(job_ctx, JS_GetException(job_ctx));
+                    return -2;
+                }
+                break;
+            }
+            total_jobs++;
+            qctx->checkpoint_dirty = 1u;
+        }
+        if (total_jobs >= 10000 || qctx->in_checkpoint) break;
+        int has_rej_events = (qctx->rej_head < qctx->rej_len);
+        int has_rej_hook = JS_IsFunction(qctx->ctx, qctx->promise_rejection_hook);
+        int has_cp_hook = JS_IsFunction(qctx->ctx, qctx->microtask_checkpoint_hook);
+        if (!has_rej_events && (!qctx->checkpoint_dirty || !has_cp_hook)) {
+            qctx->checkpoint_dirty = 0u;
+            break;
+        }
+        if (checkpoint_rounds >= 64) {
+            qctx->checkpoint_dirty = 0u;
+            break;
+        }
+        checkpoint_rounds++;
+        qctx->in_checkpoint = 1u;
+        qctx->checkpoint_dirty = 0u;
+        int cprc = 0;
+        if (has_rej_events) {
+            cprc = flush_promise_rejections(qctx, req, has_rej_hook);
+        }
+        if (cprc == 0 && has_cp_hook) {
+            if (req_is_timed_out(req)) {
+                cprc = -1;
+            } else {
+                JSValue rv = JS_Call(qctx->ctx, qctx->microtask_checkpoint_hook, JS_UNDEFINED, 0, NULL);
+                if (JS_IsException(rv)) {
+                    if (req) capture_qjs_exception(req, qctx->ctx);
+                    else clear_exc(qctx->ctx);
+                    cprc = -2;
+                } else {
+                    JS_FreeValue(qctx->ctx, rv);
+                }
+            }
+        }
+        qctx->in_checkpoint = 0u;
+        if (cprc != 0) return cprc;
+        if (!JS_IsJobPending(qctx->rt) && qctx->rej_head >= qctx->rej_len && !qctx->checkpoint_dirty) {
             break;
         }
     }
@@ -1764,6 +1980,7 @@ int32_t jam_qjs_bridge_dispatch_fetch(JamRequestCtx *req) {
     }
     JS_FreeValue(js_ctx, fetch_fn);
     JS_FreeValue(js_ctx, entry);
+    qctx->checkpoint_dirty = 1u;
     if (JS_IsException(res)) { clear_fast_res(qctx); capture_qjs_exception(req, js_ctx); return -4; }
     if (req_is_timed_out(req)) {
         clear_fast_res(qctx);
@@ -1859,7 +2076,14 @@ uint64_t jam_qjs_take_settled_fetches(JamQjsContext *ctx, uint32_t *out_gens, si
 }
 
 int32_t jam_qjs_has_pending_jobs(const JamQjsContext *ctx) {
-    return (ctx && ctx->rt && JS_IsJobPending(ctx->rt)) ? 1 : 0;
+    if (!ctx || !ctx->rt) return 0;
+    if (JS_IsJobPending(ctx->rt)) return 1;
+    if (ctx->rej_head < ctx->rej_len) return 1;
+    if (ctx->checkpoint_dirty && !ctx->in_checkpoint && ctx->ctx
+        && JS_IsFunction(ctx->ctx, ctx->microtask_checkpoint_hook)) {
+        return 1;
+    }
+    return 0;
 }
 
 int32_t jam_qjs_pump_pending_jobs(JamQjsContext *ctx, JamRequestCtx *req) {
@@ -1872,26 +2096,49 @@ int32_t jam_qjs_pump_pending_jobs(JamQjsContext *ctx, JamRequestCtx *req) {
 }
 
 static void run_timer_cb(
-    JamQjsContext *ctx, JSValueConst fn, uint8_t is_code_str, int argc, JSValue *args,
+    JamQjsContext *ctx, JSValueConst fn, uint8_t is_code_str, uint8_t is_task, int argc, JSValue *args,
     uint32_t nesting, const char *label, JamRequestCtx *owner_req
 ) {
     uint32_t prev_nesting = ctx->timer_nesting_level;
-    ctx->timer_nesting_level = nesting;
+    ctx->timer_nesting_level = is_task ? 0u : nesting;
     JSValue rv = JS_UNDEFINED;
     if (is_code_str) {
         size_t clen = 0;
         const char *cs = JS_ToCStringLen(ctx->ctx, &clen, fn);
         if (cs) { rv = JS_Eval(ctx->ctx, cs, clen, label, JS_EVAL_TYPE_GLOBAL); JS_FreeCString(ctx->ctx, cs); }
         else rv = JS_EXCEPTION;
+    } else if (is_task) {
+        rv = JS_Call(ctx->ctx, fn, JS_UNDEFINED, 0, NULL);
     } else {
         JSValue global = JS_GetGlobalObject(ctx->ctx);
         rv = JS_Call(ctx->ctx, fn, global, argc, args);
         JS_FreeValue(ctx->ctx, global);
     }
+    ctx->checkpoint_dirty = 1u;
     if (JS_IsException(rv)) {
         JSValue exc = JS_GetException(ctx->ctx);
-        if (owner_req) report_qjs_error_value(owner_req, ctx->ctx, exc, "Error", 1);
-        else JS_FreeValue(ctx->ctx, exc);
+        int is_timeout = req_is_timed_out(owner_req);
+        int is_oom = JS_IsUninitialized(exc)
+            || JS_IsUncatchableError(exc)
+            || (ctx->rt_wrap && ctx->rt_wrap->oom_hit && JS_IsNull(exc));
+        int handled = 0;
+        if (!is_timeout && !is_oom && !ctx->in_error_report
+            && JS_IsFunction(ctx->ctx, ctx->error_report_hook)) {
+            ctx->in_error_report = 1u;
+            JSValue hr = JS_Call(ctx->ctx, ctx->error_report_hook, JS_UNDEFINED, 1, &exc);
+            ctx->in_error_report = 0u;
+            if (JS_IsException(hr)) {
+                clear_exc(ctx->ctx);
+            } else {
+                handled = (JS_ToBool(ctx->ctx, hr) > 0) ? 1 : 0;
+                JS_FreeValue(ctx->ctx, hr);
+            }
+        }
+        if (owner_req && (!handled || req_is_timed_out(owner_req) || is_oom)) {
+            report_qjs_error_value(owner_req, ctx->ctx, exc, "Error", 1);
+        } else {
+            JS_FreeValue(ctx->ctx, exc);
+        }
     } else {
         JS_FreeValue(ctx->ctx, rv);
     }
@@ -1916,7 +2163,8 @@ int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCt
         memset(&ctx->timer_payloads[found], 0, sizeof(t));
         if (ctx->timer_payload_active > 0) ctx->timer_payload_active--;
         maybe_shrink_timer_payloads(ctx);
-        run_timer_cb(ctx, t.fn, t.is_code_str, t.argc, t.args, t.nesting_level, "<timer>", owner_req);
+        run_timer_cb(ctx, t.fn, t.is_code_str, t.is_task, t.argc, t.args, t.nesting_level,
+            t.is_task ? "<task>" : "<timer>", owner_req);
         JS_FreeValue(ctx->ctx, t.fn);
         free_js_args(ctx->ctx, t.args, t.argc);
     } else {
@@ -1930,7 +2178,7 @@ int32_t jam_qjs_invoke_timer(JamQjsContext *ctx, uint32_t timer_id, JamRequestCt
         JSValue *args = (argc > 0 && slot->args) ? (JSValue *)js_malloc(ctx->ctx, (size_t)argc * sizeof(JSValue)) : NULL;
         if (args) { for (int i = 0; i < argc; i++) args[i] = JS_DupValue(ctx->ctx, slot->args[i]); }
         else argc = 0;
-        run_timer_cb(ctx, fn, is_code_str, argc, args, nesting, "<interval>", owner_req);
+        run_timer_cb(ctx, fn, is_code_str, 0u, argc, args, nesting, "<interval>", owner_req);
         JS_FreeValue(ctx->ctx, fn);
         free_js_args(ctx->ctx, args, argc);
         for (size_t i = 0; i < ctx->timer_payload_len; i++) {
@@ -1990,6 +2238,7 @@ int32_t jam_qjs_deliver_fetch_event(
     }
     JSValue rv = JS_Call(js_ctx, ctx->fetch_deliver_fn, JS_UNDEFINED, 5, args);
     for (int i = 0; i < 5; i++) JS_FreeValue(js_ctx, args[i]);
+    ctx->checkpoint_dirty = 1u;
     if (JS_IsException(rv)) {
         if (req) report_qjs_error_value(req, js_ctx, JS_GetException(js_ctx), "Error", 1);
         else clear_exc(js_ctx);
@@ -2011,6 +2260,27 @@ void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
         else free_timer_slot(ctx, t);
     }
     maybe_shrink_timer_payloads(ctx);
+    if (ctx->rej_head < ctx->rej_len) {
+        size_t w = 0u;
+        for (size_t r = ctx->rej_head; r < ctx->rej_len; r++) {
+            if (ctx->rej_events[r].stream_id == stream_id) {
+                JS_FreeValue(ctx->ctx, ctx->rej_events[r].promise);
+                JS_FreeValue(ctx->ctx, ctx->rej_events[r].reason);
+            } else {
+                ctx->rej_events[w++] = ctx->rej_events[r];
+            }
+        }
+        ctx->rej_head = 0u;
+        ctx->rej_len = w;
+        if (w == 0u && ctx->rej_cap > 64u) {
+            free(ctx->rej_events);
+            ctx->rej_events = NULL;
+            ctx->rej_cap = 0u;
+        }
+    }
+    if (stream_id != 0u && ctx->rej_head == ctx->rej_len && (!ctx->rt || !JS_IsJobPending(ctx->rt))) {
+        ctx->checkpoint_dirty = 0u;
+    }
     if (ctx->fetch_cmd_head < ctx->fetch_cmd_len) {
         size_t w = 0u;
         for (size_t r = ctx->fetch_cmd_head; r < ctx->fetch_cmd_len; r++) {
@@ -2048,6 +2318,7 @@ static int qjs_eval_global(JamQjsContext *ctx, const uint8_t *code, size_t code_
     JS_UpdateStackTop(ctx->rt);
     *out_val = JS_Eval(ctx->ctx, buf, code_len, "<jam>", JS_EVAL_TYPE_GLOBAL);
     free(buf);
+    ctx->checkpoint_dirty = 1u;
     return 0;
 }
 
@@ -2133,6 +2404,28 @@ void jam_qjs_test_req_free(JamRequestCtx *req) {
 }
 
 void jam_qjs_test_req_set_timeout(JamRequestCtx *req, int32_t v) { if (req) req->is_timeout = v; }
+
+void jam_qjs_test_req_set_stream_id(JamRequestCtx *req, uint32_t stream_id) { if (req) req->stream_id = stream_id; }
+
+int32_t jam_qjs_test_eval_with_ops(JamQjsContext *ctx, const uint8_t *code, size_t code_len) {
+    if (!ctx || !ctx->ctx || !code || code_len > JAM_QJS_MAX_CODE_LEN) return -1;
+    char *buf = dup_cstr_buf(code, code_len);
+    if (!buf) return -2;
+    JS_UpdateStackTop(ctx->rt);
+    JSValue fn = JS_Eval(ctx->ctx, buf, code_len, "<jam:test_ops>", JS_EVAL_TYPE_GLOBAL);
+    free(buf);
+    if (JS_IsException(fn)) { clear_exc(ctx->ctx); return -3; }
+    if (!JS_IsFunction(ctx->ctx, fn)) { JS_FreeValue(ctx->ctx, fn); return -4; }
+    JSValue ops = jam_web_ops_new_object(ctx->ctx);
+    if (JS_IsException(ops)) { clear_exc(ctx->ctx); JS_FreeValue(ctx->ctx, fn); return -5; }
+    JSValueConst arg = ops;
+    JSValue rv = JS_Call(ctx->ctx, fn, JS_UNDEFINED, 1, &arg);
+    JS_FreeValue(ctx->ctx, ops);
+    JS_FreeValue(ctx->ctx, fn);
+    if (JS_IsException(rv)) { clear_exc(ctx->ctx); return -6; }
+    JS_FreeValue(ctx->ctx, rv);
+    return 0;
+}
 
 int32_t jam_qjs_test_req_val_to_str(JamRequestCtx *req, uint64_t val, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     if (!req || !out_len) return -1;

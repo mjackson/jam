@@ -151,6 +151,8 @@ uint64_t jam_qjs_memory_used(JamQjsRuntime *rt);
 JamRequestCtx *jam_qjs_test_req_new(JamArena *arena, JamQjsContext *ctx);
 void jam_qjs_test_req_free(JamRequestCtx *req);
 void jam_qjs_test_req_set_timeout(JamRequestCtx *req, int32_t v);
+void jam_qjs_test_req_set_stream_id(JamRequestCtx *req, uint32_t stream_id);
+int32_t jam_qjs_test_eval_with_ops(JamQjsContext *ctx, const uint8_t *code, size_t code_len);
 int32_t jam_qjs_test_req_val_to_str(
     JamRequestCtx *req,
     uint64_t val,

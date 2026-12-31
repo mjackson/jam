@@ -239,6 +239,35 @@ static JSValue op_queue_microtask(JSContext *ctx, JSValueConst this_val, int arg
     return JS_UNDEFINED;
 }
 
+static JSValue op_queue_task(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+        return JS_ThrowTypeError(ctx, "queueTask requires a function");
+    }
+    if (jam_qjs_queue_task(ctx, argv[0]) != 0) {
+        return JS_EXCEPTION;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue op_set_promise_rejection_hook(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, jam_qjs_set_promise_rejection_hook(ctx, argv[0]) == 0 ? 1 : 0);
+}
+
+static JSValue op_set_microtask_checkpoint_hook(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, jam_qjs_set_microtask_checkpoint_hook(ctx, argv[0]) == 0 ? 1 : 0);
+}
+
+static JSValue op_set_error_report_hook(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, jam_qjs_set_error_report_hook(ctx, argv[0]) == 0 ? 1 : 0);
+}
+
 static JSValue op_push_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 2) return JS_UNDEFINED;
@@ -808,6 +837,10 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("setTimer", 3, op_set_timer),
     JS_CFUNC_DEF("clearTimer", 1, op_clear_timer),
     JS_CFUNC_DEF("queueMicrotask", 1, op_queue_microtask),
+    JS_CFUNC_DEF("queueTask", 1, op_queue_task),
+    JS_CFUNC_DEF("setPromiseRejectionHook", 1, op_set_promise_rejection_hook),
+    JS_CFUNC_DEF("setMicrotaskCheckpointHook", 1, op_set_microtask_checkpoint_hook),
+    JS_CFUNC_DEF("setErrorReportHook", 1, op_set_error_report_hook),
     JS_CFUNC_DEF("pushLog", 2, op_push_log),
     JS_CFUNC_DEF("domExceptionCode", 1, op_dom_exception_code),
     JS_CFUNC_DEF("urlParse", 3, op_url_parse),
@@ -828,15 +861,22 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("compressDispatch", 2, op_compress_dispatch),
 };
 
-int jam_qjs_install_web_globals(JSContext *ctx) {
+JSValue jam_web_ops_new_object(JSContext *ctx) {
     JSValue ops = JS_NewObjectProto(ctx, JS_NULL);
     if (JS_IsException(ops)) {
-        drain_pending_exc(ctx);
-        return -1;
+        return JS_EXCEPTION;
     }
     if (JS_SetPropertyFunctionList(ctx, ops, kOpsFuncs, (int)(sizeof(kOpsFuncs) / sizeof(kOpsFuncs[0]))) < 0) {
-        drain_pending_exc(ctx);
         JS_FreeValue(ctx, ops);
+        return JS_EXCEPTION;
+    }
+    return ops;
+}
+
+int jam_qjs_install_web_globals(JSContext *ctx) {
+    JSValue ops = jam_web_ops_new_object(ctx);
+    if (JS_IsException(ops)) {
+        drain_pending_exc(ctx);
         return -1;
     }
 

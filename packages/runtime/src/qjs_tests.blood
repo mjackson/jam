@@ -284,3 +284,396 @@ test "fast JSON.stringify and JSON.parse preserve edge-case compliance" {
         assert val == 0
     }
 }
+
+extern service QjsHookTestApi {
+    fn has_pending_jobs(ctx: std.ffi.MutPtr<u8>) -> i32 = "jam_qjs_has_pending_jobs";
+    fn cancel_stream(ctx: std.ffi.MutPtr<u8>, stream_id: u32) = "jam_qjs_cancel_stream";
+    fn immortalize_prefork(rt: std.ffi.MutPtr<u8>) = "jam_qjs_immortalize_prefork";
+    fn set_active_req(ctx: std.ffi.MutPtr<u8>, req: Option<std.ffi.MutPtr<u8>>) = "jam_qjs_set_active_req";
+    fn test_req_set_stream_id(req: std.ffi.MutPtr<u8>, stream_id: u32) = "jam_qjs_test_req_set_stream_id";
+    fn test_eval_with_ops(ctx: std.ffi.MutPtr<u8>, code: [u8]) -> i32 = "jam_qjs_test_eval_with_ops";
+}
+
+priv fn qjs_test_eval_str(ctx: std.ffi.MutPtr<u8>, code: str) -> (i32, str) needs { QjsRuntime } {
+    let bytes: [u8] = code
+    let buf: Vec<u8> = Vec.with_capacity(8192)
+    for _ in 0..8192 { buf.push(0) }
+    let out_len: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+    let rc = QjsRuntime.eval_utf8(ctx, bytes, mut buf, mut out_len)
+    let n = out_len[0].to_u64()
+    let take = if n <= 8192 { n } else { 8192 }
+    let v: Vec<u8> = Vec.with_capacity(take)
+    for i in 0..take { v.push(buf[i]) }
+    (rc, std.text.from_utf8(v) ?? "")
+}
+
+priv fn qjs_test_drain_events(ctx: std.ffi.MutPtr<u8>) -> Vec<RawSchedEvent> needs { QjsRuntime } {
+    let evs: Vec<RawSchedEvent> = Vec.with_capacity(64)
+    for _ in 0..64 { evs.push(raw_sched_event_zero()) }
+    let n = QjsRuntime.drain_sched_events(ctx, mut evs)
+    let out: Vec<RawSchedEvent> = Vec.with_capacity(n)
+    for i in 0..n { out.push(evs[i]) }
+    move out
+}
+
+test "qjs_queue_task_ordering_unclamped_uncancellable_and_stream_cancel" {
+    provide { QjsRuntime, JamArenaApi, QjsHookTestApi } {
+        let rt = QjsRuntime.runtime_new(16 * 1024 * 1024)
+        assert !rt.is_null()
+        let qctx = QjsRuntime.context_new(rt)
+        assert !qctx.is_null()
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(1024 * 1024))
+        assert !arena.is_null()
+
+        // 1. Validate callable check, undefined return, FIFO ordering after queueMicrotask,
+        //    and resistance to user clearTimeout/clearInterval guessing the internal ID.
+        let req = QjsRuntime.test_req_new(arena, qctx)
+        assert !req.is_null()
+        QjsHookTestApi.test_req_set_stream_id(req, 7u32)
+
+        let setup_ops: [u8] = r#"(function(ops) {
+            if (typeof globalThis.ops !== "undefined") throw new Error("ops leaked to globalThis");
+            let threwMissing = false;
+            try { ops.queueTask(); } catch (e) { threwMissing = e instanceof TypeError; }
+            if (!threwMissing) throw new Error("expected TypeError on missing fn");
+            let threwNonFn = false;
+            try { ops.queueTask(123); } catch (e) { threwNonFn = e instanceof TypeError; }
+            if (!threwNonFn) throw new Error("expected TypeError on non-fn");
+
+            globalThis.__log = [];
+            const r1 = ops.queueTask(() => { globalThis.__log.push("task1"); });
+            if (r1 !== undefined) throw new Error("queueTask must return undefined");
+            queueMicrotask(() => { globalThis.__log.push("micro"); });
+            ops.queueTask(() => { globalThis.__log.push("task2"); });
+            const userTid = setTimeout(() => { globalThis.__log.push("user_timer"); }, 50);
+            // Attempt to cancel internal task IDs with clearTimeout / clearInterval.
+            if (userTid > 2) {
+                clearTimeout(userTid - 2);
+                clearInterval(userTid - 1);
+            }
+            // Expose ops.queueTask via closure for nesting & cancel checks in this isolated test context.
+            globalThis.__qt = ops.queueTask;
+        })"#
+        assert QjsHookTestApi.test_eval_with_ops(qctx, setup_ops) == 0
+
+        let evs = qjs_test_drain_events(qctx)
+        assert evs.len() == 3
+        assert evs[0].kind == SCHED_EV_ARM_QJS_TIMER && evs[0].stream_id == 7u32
+        assert evs[1].kind == SCHED_EV_ARM_QJS_TIMER && evs[1].stream_id == 7u32
+        assert evs[2].kind == SCHED_EV_ARM_QJS_TIMER && evs[2].stream_id == 7u32
+        assert evs[0].wake_at_ns < evs[1].wake_at_ns
+        assert evs[1].wake_at_ns < evs[2].wake_at_ns
+
+        // Microtask MUST execute before queued macrotasks.
+        assert QjsRuntime.pump_pending_jobs(qctx, .Some(req)) == 0
+        let (rc_m, log_m) = qjs_test_eval_str(qctx, "globalThis.__log.join(',')")
+        assert rc_m == 0 && log_m == "micro"
+
+        // Queued internal tasks fire in strict FIFO order despite clearTimeout/clearInterval attempts.
+        assert QjsRuntime.invoke_timer(qctx, evs[0].op_id, .Some(req)) == 1
+        assert QjsRuntime.invoke_timer(qctx, evs[1].op_id, .Some(req)) == 1
+        let (rc_t, log_t) = qjs_test_eval_str(qctx, "globalThis.__log.join(',')")
+        assert rc_t == 0 && log_t == "micro,task1,task2"
+
+        // Cancel remaining user timer via stream cancel; re-arm fresh stream 8 for nesting test.
+        QjsHookTestApi.cancel_stream(qctx, 7u32)
+        assert QjsRuntime.invoke_timer(qctx, evs[2].op_id, .Some(req)) == 0
+        QjsRuntime.test_req_free(req)
+        JamArenaApi.reset(arena)
+
+        // 2. Unclamped after 12 nested hops AND inside a >5-deep nested setTimeout.
+        let req2 = QjsRuntime.test_req_new(arena, qctx)
+        assert !req2.is_null()
+        QjsHookTestApi.test_req_set_stream_id(req2, 8u32)
+
+        let (rc_n0, _) = qjs_test_eval_str(qctx, r#"
+            globalThis.__hops = 0;
+            function hop() {
+                globalThis.__hops++;
+                if (globalThis.__hops < 12) {
+                    globalThis.__qt(hop);
+                } else {
+                    // Schedule both setTimeout(0) and queueTask at hop 12:
+                    // queueTask never incremented timer_nesting_level, so neither clamps to 4ms.
+                    setTimeout(() => { globalThis.__after12 = true; }, 0);
+                    globalThis.__qt(() => { globalThis.__after12Task = true; });
+                }
+            }
+            globalThis.__qt(hop);
+            'ok'
+        "#)
+        assert rc_n0 == 0
+        for _ in 0..12u64 {
+            let hevs = qjs_test_drain_events(qctx)
+            assert hevs.len() == 1
+            assert QjsRuntime.invoke_timer(qctx, hevs[0].op_id, .Some(req2)) == 1
+        }
+        let post12_evs = qjs_test_drain_events(qctx)
+        assert post12_evs.len() == 2
+        // Neither event was 4ms-clamped; their wake times are ~1ns apart (< 1ms).
+        assert post12_evs[1].wake_at_ns > post12_evs[0].wake_at_ns
+        assert post12_evs[1].wake_at_ns - post12_evs[0].wake_at_ns < 1000000u64
+
+        // Now nest setTimeout(..., 0) 6 times so nesting > 5 triggers HTML 4ms clamp:
+        // a sibling ops.queueTask() scheduled at depth 6 MUST have wake_at_ns strictly earlier
+        // than the clamped setTimeout(0) by at least 3ms!
+        QjsHookTestApi.set_active_req(qctx, .Some(req2))
+        let (rc_c0, _) = qjs_test_eval_str(qctx, r#"
+            globalThis.__depth = 0;
+            function deepTimer() {
+                globalThis.__depth++;
+                if (globalThis.__depth < 6) {
+                    setTimeout(deepTimer, 0);
+                } else {
+                    setTimeout(() => {}, 0);
+                    globalThis.__qt(() => {});
+                }
+            }
+            setTimeout(deepTimer, 0);
+            'ok'
+        "#)
+        assert rc_c0 == 0
+        for _ in 0..6u64 {
+            let devs = qjs_test_drain_events(qctx)
+            assert devs.len() == 1
+            assert QjsRuntime.invoke_timer(qctx, devs[0].op_id, .Some(req2)) == 1
+        }
+        let clamp_evs = qjs_test_drain_events(qctx)
+        assert clamp_evs.len() == 2
+        // clamp_evs[0] is the clamped setTimeout(0) (+4ms); clamp_evs[1] is unclamped queueTask (0ms).
+        assert clamp_evs[0].wake_at_ns > clamp_evs[1].wake_at_ns
+        assert clamp_evs[0].wake_at_ns - clamp_evs[1].wake_at_ns >= 3000000u64
+
+        // 3. Deterministic cancellation on jam_qjs_cancel_stream.
+        QjsHookTestApi.set_active_req(qctx, .Some(req2))
+        let (rc_s0, _) = qjs_test_eval_str(qctx, r#"
+            globalThis.__cancelledHit = 0;
+            globalThis.__qt(() => { globalThis.__cancelledHit++; });
+            globalThis.__qt(() => { globalThis.__cancelledHit++; });
+            'ok'
+        "#)
+        assert rc_s0 == 0
+        let cevs = qjs_test_drain_events(qctx)
+        assert cevs.len() == 2
+        QjsHookTestApi.cancel_stream(qctx, 8u32)
+        assert QjsRuntime.invoke_timer(qctx, cevs[0].op_id, .Some(req2)) == 0
+        assert QjsRuntime.invoke_timer(qctx, cevs[1].op_id, .Some(req2)) == 0
+        let (rc_ch, ch_s) = qjs_test_eval_str(qctx, "String(globalThis.__cancelledHit)")
+        assert rc_ch == 0 && ch_s == "0"
+
+        QjsRuntime.test_req_free(req2)
+        QjsRuntime.release_request_handles(qctx)
+        JamArenaApi.destroy(arena)
+        QjsRuntime.context_free(qctx)
+        QjsRuntime.runtime_free(rt)
+    }
+}
+
+test "qjs_promise_rejection_and_microtask_checkpoint_hooks" {
+    provide { QjsRuntime, JamArenaApi, QjsHookTestApi } {
+        let rt = QjsRuntime.runtime_new(16 * 1024 * 1024)
+        assert !rt.is_null()
+        let qctx = QjsRuntime.context_new(rt)
+        assert !qctx.is_null()
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(1024 * 1024))
+        assert !arena.is_null()
+
+        let install_hooks: [u8] = r#"(function(ops) {
+            globalThis.__rejLog = [];
+            globalThis.__cpCount = 0;
+            globalThis.__cpRequeueOnce = false;
+            globalThis.__cpMicroRan = 0;
+            if (ops.setPromiseRejectionHook(42) !== 0) throw new Error("non-fn must return 0");
+            if (ops.setMicrotaskCheckpointHook(null) !== 0) throw new Error("non-fn must return 0");
+            if (ops.setPromiseRejectionHook((p, reason, state) => {
+                if (state === -1) {
+                    if (p !== null || reason !== null) throw new Error("bad checkpoint-end sentinel");
+                    globalThis.__rejLog.push("END");
+                } else {
+                    globalThis.__rejLog.push(String(reason) + ":" + String(state));
+                }
+            }) !== 1) throw new Error("setPromiseRejectionHook failed");
+            if (ops.setPromiseRejectionHook(() => {}) !== 0) throw new Error("write-once must reject second hook");
+            if (ops.setMicrotaskCheckpointHook(() => {
+                globalThis.__cpCount++;
+                if (globalThis.__cpRequeueOnce) {
+                    globalThis.__cpRequeueOnce = false;
+                    queueMicrotask(() => { globalThis.__cpMicroRan++; });
+                }
+            }) !== 1) throw new Error("setMicrotaskCheckpointHook failed");
+            if (ops.setMicrotaskCheckpointHook(() => {}) !== 0) throw new Error("write-once cp must reject second hook");
+        })"#
+        assert QjsHookTestApi.test_eval_with_ops(qctx, install_hooks) == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 0
+
+        // 1. Unhandled rejection buffered -> has_pending_jobs == 1 -> flushed at checkpoint with (p, reason, 0) + (null, null, -1).
+        let (rc1, _) = qjs_test_eval_str(qctx, "globalThis.__p1 = Promise.reject('boom1'); 'ok'")
+        assert rc1 == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 1
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 0
+        let (rc1r, s1) = qjs_test_eval_str(qctx, "globalThis.__rejLog.join('|') + '#' + globalThis.__cpCount")
+        assert rc1r == 0 && s1 == "boom1:0|END#1"
+
+        // Drain checkpoint from the read-eval above, then confirm idle pump does NOT spin or re-fire.
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 0
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        let (rc_idle, cp_idle) = qjs_test_eval_str(qctx, "String(globalThis.__cpCount)")
+        assert rc_idle == 0 && cp_idle == "2"
+
+        // 2. Late-handled rejection in a later turn -> (p, reason, 1) + (null, null, -1).
+        let (rc2, _) = qjs_test_eval_str(qctx, "globalThis.__rejLog = []; globalThis.__p1.catch(() => {}); 'ok'")
+        assert rc2 == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 1
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        let (rc2r, s2) = qjs_test_eval_str(qctx, "globalThis.__rejLog.join('|')")
+        assert rc2r == 0 && s2 == "boom1:1|END"
+
+        // 3. Same-turn reject + catch + checkpoint hook re-queuing a microtask.
+        let (rc3, _) = qjs_test_eval_str(qctx, "globalThis.__rejLog = []; globalThis.__cpRequeueOnce = true; const p2 = Promise.reject('boom2'); p2.catch(() => {}); 'ok'")
+        assert rc3 == 0
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 0
+        let (rc3r, s3) = qjs_test_eval_str(qctx, "globalThis.__rejLog.join('|') + '#' + globalThis.__cpMicroRan")
+        assert rc3r == 0 && s3 == "boom2:0|boom2:1|END#1"
+
+        // 4. Bounded queue overflow (>256 rejections) + per-stream cancellation leaks zero JSValues.
+        let req = QjsRuntime.test_req_new(arena, qctx)
+        assert !req.is_null()
+        QjsHookTestApi.test_req_set_stream_id(req, 9u32)
+        let (rc4, _) = qjs_test_eval_str(qctx, "globalThis.__rejLog = []; for (let i = 0; i < 300; i++) Promise.reject({ idx: i }); 'ok'")
+        assert rc4 == 0
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 1
+        QjsHookTestApi.cancel_stream(qctx, 9u32)
+        assert QjsHookTestApi.has_pending_jobs(qctx) == 0
+        QjsRuntime.test_req_free(req)
+        JamArenaApi.reset(arena)
+
+        // Overflow on stream 0: 300 rejections capped at 256 events + 1 END sentinel.
+        let (rc5, _) = qjs_test_eval_str(qctx, "globalThis.__rejLog = []; for (let i = 0; i < 300; i++) Promise.reject('ov' + i); 'ok'")
+        assert rc5 == 0
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        let (rc5r, s5) = qjs_test_eval_str(qctx, "String(globalThis.__rejLog.length) + ':' + globalThis.__rejLog[0] + ':' + globalThis.__rejLog[256]")
+        assert rc5r == 0 && s5 == "257:ov0:0:END"
+
+        QjsRuntime.release_request_handles(qctx)
+        JamArenaApi.destroy(arena)
+        QjsRuntime.context_free(qctx)
+        QjsRuntime.runtime_free(rt)
+    }
+}
+
+test "qjs_error_report_hook_and_prefork_immortalization" {
+    provide { QjsRuntime, JamArenaApi, QjsHookTestApi } {
+        let rt = QjsRuntime.runtime_new(16 * 1024 * 1024)
+        assert !rt.is_null()
+        let qctx = QjsRuntime.context_new(rt)
+        assert !qctx.is_null()
+        let arena = JamArenaApi.create(std.ffi.CSize.from_u64(65536), std.ffi.CSize.from_u64(1024 * 1024))
+        assert !arena.is_null()
+
+        // Register all three hooks BEFORE jam_qjs_immortalize_prefork (matching zygote lifecycle).
+        let setup_prefork: [u8] = r#"(function(ops) {
+            globalThis.__errs = [];
+            globalThis.__errReturnHandled = false;
+            globalThis.__rejs = [];
+            globalThis.__cp = 0;
+            globalThis.__qt = ops.queueTask;
+            if (ops.setErrorReportHook(123) !== 0) throw new Error("non-fn err hook");
+            if (ops.setErrorReportHook((err) => {
+                globalThis.__errs.push(err && err.message ? err.message : String(err));
+                return globalThis.__errReturnHandled;
+            }) !== 1) throw new Error("setErrorReportHook failed");
+            if (ops.setErrorReportHook(() => {}) !== 0) throw new Error("write-once err hook");
+            if (ops.setPromiseRejectionHook((p, reason, state) => {
+                globalThis.__rejs.push(state === -1 ? "END" : String(reason) + ":" + String(state));
+            }) !== 1) throw new Error("setPromiseRejectionHook failed");
+            if (ops.setMicrotaskCheckpointHook(() => { globalThis.__cp++; }) !== 1) {
+                throw new Error("setMicrotaskCheckpointHook failed");
+            }
+        })"#
+        assert QjsHookTestApi.test_eval_with_ops(qctx, setup_prefork) == 0
+
+        // Immortalize heap objects as zygote does before fork().
+        QjsRuntime.run_gc(qctx)
+        QjsHookTestApi.immortalize_prefork(rt)
+
+        // 1. Standalone timer + queueTask exceptions invoke error_report_hook post-immortalize.
+        let (rc1, _) = qjs_test_eval_str(qctx, r#"
+            setTimeout(() => { throw new Error("timer-boom"); }, 0);
+            globalThis.__qt(() => { throw new Error("task-boom"); });
+            'ok'
+        "#)
+        assert rc1 == 0
+        let evs1 = qjs_test_drain_events(qctx)
+        assert evs1.len() == 2
+        assert QjsRuntime.invoke_timer(qctx, evs1[0].op_id, .None) == 1
+        assert QjsRuntime.invoke_timer(qctx, evs1[1].op_id, .None) == 1
+        let (rc1r, s1) = qjs_test_eval_str(qctx, "globalThis.__errs.join(',')")
+        assert rc1r == 0 && s1 == "timer-boom,task-boom"
+
+        // 2. Request-scoped timer exception: handled=true suppresses fallback req exception;
+        //    handled=false falls back to reporting on req; timeout skips error_report_hook.
+        let req = QjsRuntime.test_req_new(arena, qctx)
+        assert !req.is_null()
+        QjsHookTestApi.test_req_set_stream_id(req, 12u32)
+
+        let (rc2, _) = qjs_test_eval_str(qctx, r#"
+            globalThis.__errReturnHandled = true;
+            globalThis.__qt(() => { throw new Error("handled-boom"); });
+            'ok'
+        "#)
+        assert rc2 == 0
+        let evs2 = qjs_test_drain_events(qctx)
+        assert evs2.len() == 1
+        assert QjsRuntime.invoke_timer(qctx, evs2[0].op_id, .Some(req)) == 1
+        let ebuf: Vec<u8> = Vec.with_capacity(512)
+        for _ in 0..512 { ebuf.push(0) }
+        let elen: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+        assert QjsRuntime.test_req_exc_utf8(req, mut ebuf, mut elen) == 1
+
+        // Now return false from error_report_hook -> fallback reports exception on req.
+        QjsHookTestApi.set_active_req(qctx, .Some(req))
+        let (rc3, _) = qjs_test_eval_str(qctx, r#"
+            globalThis.__errReturnHandled = false;
+            globalThis.__qt(() => { throw new Error("fallback-boom"); });
+            'ok'
+        "#)
+        assert rc3 == 0
+        let evs3 = qjs_test_drain_events(qctx)
+        assert evs3.len() == 1
+        assert QjsRuntime.invoke_timer(qctx, evs3[0].op_id, .Some(req)) == 1
+        assert QjsRuntime.test_req_exc_utf8(req, mut ebuf, mut elen) == 0
+
+        // Timed-out request MUST skip error_report_hook.
+        QjsRuntime.test_req_free(req)
+        JamArenaApi.reset(arena)
+        let req_to = QjsRuntime.test_req_new(arena, qctx)
+        assert !req_to.is_null()
+        QjsHookTestApi.test_req_set_stream_id(req_to, 13u32)
+        let (rc4, _) = qjs_test_eval_str(qctx, r#"
+            globalThis.__qt(() => { throw new Error("timeout-skip"); });
+            'ok'
+        "#)
+        assert rc4 == 0
+        let evs4 = qjs_test_drain_events(qctx)
+        assert evs4.len() == 1
+        QjsRuntime.test_req_set_timeout(req_to, 1)
+        assert QjsRuntime.invoke_timer(qctx, evs4[0].op_id, .Some(req_to)) == 1
+        QjsRuntime.test_req_free(req_to)
+
+        // 3. Post-immortalization rejection + checkpoint hooks work and tear down cleanly.
+        let (rc5, _) = qjs_test_eval_str(qctx, "Promise.reject('post-fork-rej'); 'ok'")
+        assert rc5 == 0
+        assert QjsRuntime.pump_pending_jobs(qctx, .None) == 0
+        let (rc5r, s5) = qjs_test_eval_str(qctx, "globalThis.__errs.join(',') + '|' + globalThis.__rejs.join(',') + '|' + (globalThis.__cp > 0)")
+        assert rc5r == 0 && s5 == "timer-boom,task-boom,handled-boom,fallback-boom|post-fork-rej:0,END|true"
+
+        QjsRuntime.release_request_handles(qctx)
+        JamArenaApi.destroy(arena)
+        QjsRuntime.context_free(qctx)
+        QjsRuntime.runtime_free(rt)
+    }
+}

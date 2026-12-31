@@ -12,6 +12,7 @@ extern "C" {
 /* Install precompiled Web globals (`packages/web/builtins/manifest.json`)
  * wired to a private non-global `ops` object backed by pure-Blood `@c_fn` entrypoints. */
 int jam_qjs_install_web_globals(JSContext *ctx);
+JSValue jam_web_ops_new_object(JSContext *ctx);
 
 /* Reset post-fork per-worker PRNG seed and performance clock origin. */
 void jam_web_ops_post_fork_reset(void);
@@ -27,7 +28,11 @@ int32_t jam_qjs_arm_timer(
     JSValueConst *targv,
     uint32_t *out_id
 );
+int32_t jam_qjs_queue_task(JSContext *js_ctx, JSValueConst fn);
 void jam_qjs_clear_timer(JSContext *js_ctx, uint32_t tid);
+int32_t jam_qjs_set_promise_rejection_hook(JSContext *js_ctx, JSValueConst fn);
+int32_t jam_qjs_set_microtask_checkpoint_hook(JSContext *js_ctx, JSValueConst fn);
+int32_t jam_qjs_set_error_report_hook(JSContext *js_ctx, JSValueConst fn);
 void jam_qjs_push_log(JSContext *js_ctx, uint8_t level, const uint8_t *msg, size_t msg_len);
 uint32_t jam_qjs_push_fetch_cmd(
     JSContext *js_ctx,
