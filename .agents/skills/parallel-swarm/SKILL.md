@@ -1,6 +1,6 @@
 ---
 name: parallel-swarm
-description: Coordinate multi-agent parallel development in isolated sibling git worktrees using wave-batch landing, fast worktree bootstrapping, right-sized 2-auditor reviews, cross-stage pipelining, and early binary-size hygiene. Use when executing multi-task checklists, running parallel subagents, or landing a wave of changes onto `main`.
+description: Coordinate multi-agent parallel development in isolated sibling git worktrees using wave-batch landing, fast worktree bootstrapping, right-sized 2-auditor reviews, cross-stage pipelining, early binary-size hygiene, and high-signal main-thread progress updates. Use when executing multi-task checklists, running parallel subagents, or landing a wave of changes onto `main`.
 ---
 
 # Parallel Swarm & Worktree Workflow
@@ -83,3 +83,13 @@ Running full-workspace suites serially for every single task slows parallel work
   ```
   Keep dispatching unblocked worktrees unless a *real* regression breaks `main`. Fixing a broken `main` remains top priority — spawn a dedicated, focused 1-shot worker subagent to diagnose and fix red `origin/main` CI jobs (especially Linux-only failures) rather than reading logs and patching files inside the coordinator thread.
 - **Untracked canonical board:** For large multi-wave runs, keep one untracked task board in the primary repository root (never `git add` or commit it) with `[ ]` (open), `[~]` (claimed), `[x]` (landed with SHA), and `[!]` (blocked) states. If subagents are sandboxed to their worktrees, the coordinator updates the canonical board immediately on dispatch and landing. Delete it once every task is `[x]` and `origin/main` CI is green (if `CI Gate` is red solely due to a verified pre-existing/unrelated failure on `main`, report the exact failing job(s) and ask the user before deleting).
+
+## 7. High-Signal Progress Updates in the Main Thread
+
+Treat messages posted to the user in the main thread as a **concise, human-readable progress feed** — not a raw log of shell plumbing, waiting loops, or verification boilerplate.
+
+- **Post regular milestone updates on meaningful outcomes:** Share a short, scannable update (3–6 plain-language bullets) whenever something genuinely worth seeing happens:
+  - **A wave or stage lands on `main`:** summarize what actually shipped in plain terms, overall progress (e.g., `14/20 tasks`), and what the next wave is tackling.
+  - **Notable wins or measurable results:** highlight concrete numbers when they move (benchmark/throughput gains, AOT specialization/scorecard jumps, WPT/conformance wins, binary-size reductions, C LOC reclaimed, or PSS/cold-start metrics).
+  - **Real catches & course corrections:** call out interesting bugs caught by adversarial auditors or CI, non-obvious root causes, or material plan/design pivots.
+- **Cut repetitive plumbing noise:** Avoid filling the main thread with "still waiting on worker X/Y", raw test-command listings, cherry-pick/rebase play-by-play, or routine per-worker check-ins that carry no new user-facing insight. Use `update_focus` / `update_steps` for live background status, and if an interim turn has no milestone yet, keep the reply to a single brief sentence at most.
