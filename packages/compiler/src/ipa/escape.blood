@@ -25,6 +25,7 @@ pub enum EscAllocKind {
     Array,
     AsyncFrame,
     ClassObj,
+    WebObj,
 }
 
 pub struct AllocEscapeInfo {
@@ -55,6 +56,87 @@ priv const IPA_ESC_MAX_STACK_OBJ_BYTES: u32 = 256u32
 // Intrinsic IDs emitted by lower_expr.blood / lower_fn.blood.
 priv const IPA_ESC_INTR_GLOBAL_GET: u32 = 0x10000u32
 priv const IPA_ESC_INTR_GLOBAL_SET: u32 = 0x10001u32
+
+// Classify a catalog or internal arena intrinsic ID for escape analysis:
+//   0 = unknown / conservatively escapes all args and dst
+//   1 = tracked WebObj constructor (dst is WebObj alloc; args conservatively escape)
+//   2 = non-escaping read-only receiver op (recv does NOT escape; args conservatively escape; dst fresh/scalar)
+//   3 = non-escaping mutating receiver op returning primitive/undefined (recv does NOT escape; args escape)
+//   4 = Map.get (load_edge recv -> dst; key escapes)
+//   5 = Map.set (store_edges recv -> key/val; alias_edge recv -> dst since returns `this`)
+//   6 = Set.add (store_edge recv -> val; alias_edge recv -> dst since returns `this`)
+priv fn ipa_esc_classify_intrinsic(cat: Option<IntrinsicCatalog>, intrinsic_id: u32) -> u8 {
+    // Internal SSA_INTR_ARENA_* opcodes (0x10030..0x10045)
+    if intrinsic_id == 0x10030u32 || intrinsic_id == 0x10032u32
+        || intrinsic_id == 0x10036u32 || intrinsic_id == 0x10039u32 || intrinsic_id == 0x10040u32
+    {
+        return 1u8
+    }
+    if intrinsic_id == 0x10031u32 || intrinsic_id == 0x10034u32 || intrinsic_id == 0x10035u32
+        || intrinsic_id == 0x10037u32 || intrinsic_id == 0x1003Cu32 || intrinsic_id == 0x1003Fu32
+        || intrinsic_id == 0x10042u32 || intrinsic_id == 0x10045u32
+    {
+        return 2u8
+    }
+    if intrinsic_id == 0x10033u32 || intrinsic_id == 0x10038u32
+        || intrinsic_id == 0x1003Du32 || intrinsic_id == 0x1003Eu32
+        || intrinsic_id == 0x10043u32 || intrinsic_id == 0x10044u32
+    {
+        return 3u8
+    }
+    if intrinsic_id == 0x1003Au32 { return 4u8 }
+    if intrinsic_id == 0x1003Bu32 { return 5u8 }
+    if intrinsic_id == 0x10041u32 { return 6u8 }
+    if intrinsic_id >= 0x10000u32 { return 0u8 }
+    let c = match cat {
+        .Some(cc) => cc,
+        .None => return 0u8,
+    }
+    let desc = match intrinsic_by_id(c, IntrinsicId { id: intrinsic_id }) {
+        .Some(d) => d,
+        .None => return 0u8,
+    }
+    let r = desc.receiver
+    let m = desc.method
+    if m == "constructor" && (r == "URL" || r == "Headers" || r == "Response" || r == "Map" || r == "Set") {
+        return 1u8
+    }
+    if desc.is_static { return 0u8 }
+    if r == "URL" {
+        if m == "href" || m == "origin" || m == "protocol" || m == "username"
+            || m == "password" || m == "host" || m == "hostname" || m == "port"
+            || m == "pathname" || m == "search" || m == "hash" || m == "toString" || m == "toJSON"
+        {
+            return 2u8
+        }
+        return 0u8
+    }
+    if r == "Headers" {
+        if m == "get" || m == "has" { return 2u8 }
+        if m == "append" || m == "set" || m == "delete" { return 3u8 }
+        return 0u8
+    }
+    if r == "Response" {
+        if m == "status" || m == "ok" || m == "type" || m == "url" || m == "redirected" || m == "statusText" {
+            return 2u8
+        }
+        return 0u8
+    }
+    if r == "Map" {
+        if m == "size" || m == "has" { return 2u8 }
+        if m == "delete" || m == "clear" { return 3u8 }
+        if m == "get" { return 4u8 }
+        if m == "set" { return 5u8 }
+        return 0u8
+    }
+    if r == "Set" {
+        if m == "size" || m == "has" { return 2u8 }
+        if m == "delete" || m == "clear" { return 3u8 }
+        if m == "add" { return 6u8 }
+        return 0u8
+    }
+    0u8
+}
 
 // Reason tags recorded without string allocation during fixpoint iteration.
 priv const ESC_RSN_NONE: u8 = 0u8
@@ -171,7 +253,7 @@ pub fn ipa_esc_tier_for(state: EscapeState, kind: EscAllocKind) -> SsaAllocTier 
         .ArgEscape => .RequestArena,
         .NoEscape => match kind {
             .Cell | .AotObject | .Closure => .Stack,
-            .DynObject | .Array | .AsyncFrame | .ClassObj => .RequestArena,
+            .DynObject | .Array | .AsyncFrame | .ClassObj | .WebObj => .RequestArena,
         },
     }
 }
@@ -335,7 +417,7 @@ priv fn ipa_esc_seed_extern_fn(mut w: EscFnWork) -> bool {
     changed
 }
 
-priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc) -> EscFnWork {
+priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<IntrinsicCatalog>) -> EscFnWork {
     let is_ext = ipa_esc_is_extern_entry(m, f)
     let w = EscFnWork {
         fn_id: f.id,
@@ -586,12 +668,49 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc) -> EscFnWork {
                         }
                         let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INTRINSIC)
                     } else {
-                        // Conservatively escape all args and result of unknown intrinsics.
-                        for a in args {
-                            let aidx = ipa_esc_ensure_val(mut w, a)
-                            let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INTRINSIC)
+                        let cls = ipa_esc_classify_intrinsic(catalog, intrinsic_id)
+                        if cls == 1u8 {
+                            // Built-in Web/Collection constructor: track dst as WebObj alloc; args still escape conservatively.
+                            w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .WebObj, shape_id: .None })
+                            for a in args {
+                                let aidx = ipa_esc_ensure_val(mut w, a)
+                                let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INTRINSIC)
+                            }
+                        } else if (cls == 2u8 || cls == 3u8) && !args.is_empty() {
+                            // Non-escaping receiver op: keep args[0] local; conservatively escape extra args.
+                            let _ = ipa_esc_ensure_val(mut w, args[0])
+                            for ai in 1u64..args.len() {
+                                let aidx = ipa_esc_ensure_val(mut w, args[ai])
+                                let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INTRINSIC)
+                            }
+                        } else if cls == 4u8 && args.len() >= 2u64 {
+                            // Map.get(map, key): load_edge(map -> dst), key escapes conservatively.
+                            let ridx = ipa_esc_ensure_val(mut w, args[0])
+                            let kidx = ipa_esc_ensure_val(mut w, args[1])
+                            let _ = ipa_esc_raise_val(mut w, kidx, 2u8, ESC_RSN_INTRINSIC)
+                            w.load_edges.push(EscEdge { from: ridx, to: didx })
+                        } else if cls == 5u8 && args.len() >= 3u64 {
+                            // Map.set(map, key, val): store_edges(map -> key, map -> val) + alias(map -> dst) since returns `this`.
+                            let ridx = ipa_esc_ensure_val(mut w, args[0])
+                            let kidx = ipa_esc_ensure_val(mut w, args[1])
+                            let vidx = ipa_esc_ensure_val(mut w, args[2])
+                            w.store_edges.push(EscEdge { from: ridx, to: kidx })
+                            w.store_edges.push(EscEdge { from: ridx, to: vidx })
+                            w.alias_edges.push(EscEdge { from: ridx, to: didx })
+                        } else if cls == 6u8 && args.len() >= 2u64 {
+                            // Set.add(set, val): store_edge(set -> val) + alias(set -> dst) since returns `this`.
+                            let ridx = ipa_esc_ensure_val(mut w, args[0])
+                            let vidx = ipa_esc_ensure_val(mut w, args[1])
+                            w.store_edges.push(EscEdge { from: ridx, to: vidx })
+                            w.alias_edges.push(EscEdge { from: ridx, to: didx })
+                        } else {
+                            // Conservatively escape all args and result of unknown intrinsics.
+                            for a in args {
+                                let aidx = ipa_esc_ensure_val(mut w, a)
+                                let _ = ipa_esc_raise_val(mut w, aidx, 2u8, ESC_RSN_INTRINSIC)
+                            }
+                            let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INTRINSIC)
                         }
-                        let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INTRINSIC)
                     }
                 },
                 .EvalDynamic { dst, code } => {
@@ -873,15 +992,16 @@ priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
     changed
 }
 
-/// Perform conservative, sound interprocedural escape & lifetime analysis across `m`.
-pub fn ipa_analyze_escape(m: SsaModule) -> EscapeDb {
+/// Perform conservative, sound interprocedural escape & lifetime analysis across `m`
+/// using an explicit `IntrinsicCatalog` to model non-escaping Web/Collection objects.
+pub fn ipa_analyze_escape_with_catalog(m: SsaModule, catalog: Option<IntrinsicCatalog>) -> EscapeDb {
     let works: Vec<EscFnWork> = []
     let fn_to_idx: Map<u64, u64> = Map.new()
 
     for fi in 0..m.functions.len() {
         let f = m.functions[fi]
         fn_to_idx.insert(f.id, fi)
-        works.push(ipa_esc_build_fn_work(m, f))
+        works.push(ipa_esc_build_fn_work(m, f, catalog))
     }
 
     // Compute intra-procedural `ret_escapes_arg` once (depends only on SSA structure).
@@ -1166,4 +1286,9 @@ pub fn ipa_escape_state(db: EscapeDb, fn_id: u64, val_id: u64) -> EscapeState {
         }
     }
     .GlobalEscape
+}
+
+/// Perform conservative, sound interprocedural escape & lifetime analysis across `m`.
+pub fn ipa_analyze_escape(m: SsaModule) -> EscapeDb {
+    ipa_analyze_escape_with_catalog(m, .Some(build_intrinsic_catalog()))
 }

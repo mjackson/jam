@@ -26,12 +26,44 @@ pub struct OptCollectionsStats {
     pub map_set_ops_specialized: u64 = 0u64
     pub string_json_ops_specialized: u64 = 0u64
     pub web_intrinsics_lowered: u64 = 0u64
+    pub web_objs_tiered_arena: u64 = 0u64
+    pub array_loops_inlined: u64 = 0u64
+    pub object_assign_fused: u64 = 0u64
     pub guards_inserted: u64 = 0u64
     pub skipped_unproven: u64 = 0u64
 }
 
+pub const SSA_INTR_ARENA_URL_NEW: u32 = 0x10030u32
+pub const SSA_INTR_ARENA_URL_GET: u32 = 0x10031u32
+pub const SSA_INTR_ARENA_HEADERS_NEW: u32 = 0x10032u32
+pub const SSA_INTR_ARENA_HEADERS_APPEND: u32 = 0x10033u32
+pub const SSA_INTR_ARENA_HEADERS_GET: u32 = 0x10034u32
+pub const SSA_INTR_ARENA_HEADERS_HAS: u32 = 0x10035u32
+pub const SSA_INTR_ARENA_RESPONSE_NEW: u32 = 0x10036u32
+pub const SSA_INTR_ARENA_RESPONSE_GET: u32 = 0x10037u32
+pub const SSA_INTR_ARENA_RESPONSE_COMMIT: u32 = 0x10038u32
+pub const SSA_INTR_ARENA_MAP_NEW: u32 = 0x10039u32
+pub const SSA_INTR_ARENA_MAP_GET: u32 = 0x1003Au32
+pub const SSA_INTR_ARENA_MAP_SET: u32 = 0x1003Bu32
+pub const SSA_INTR_ARENA_MAP_HAS: u32 = 0x1003Cu32
+pub const SSA_INTR_ARENA_MAP_DELETE: u32 = 0x1003Du32
+pub const SSA_INTR_ARENA_MAP_CLEAR: u32 = 0x1003Eu32
+pub const SSA_INTR_ARENA_MAP_SIZE: u32 = 0x1003Fu32
+pub const SSA_INTR_ARENA_SET_NEW: u32 = 0x10040u32
+pub const SSA_INTR_ARENA_SET_ADD: u32 = 0x10041u32
+pub const SSA_INTR_ARENA_SET_HAS: u32 = 0x10042u32
+pub const SSA_INTR_ARENA_SET_DELETE: u32 = 0x10043u32
+pub const SSA_INTR_ARENA_SET_CLEAR: u32 = 0x10044u32
+pub const SSA_INTR_ARENA_SET_SIZE: u32 = 0x10045u32
+pub const SSA_INTR_ARRAY_FAST_JOIN: u32 = 0x10046u32
+pub const SSA_INTR_ARRAY_FAST_MAP: u32 = 0x10047u32
+pub const SSA_INTR_ARRAY_FAST_FILTER: u32 = 0x10048u32
+pub const SSA_INTR_ARRAY_FAST_REDUCE: u32 = 0x10049u32
+pub const SSA_INTR_ARRAY_FAST_FOREACH: u32 = 0x1004Au32
+
 priv const OPT_COL_INTR_GLOBAL_GET: u32 = 0x10000u32
 priv const OPT_COL_INTR_GLOBAL_SET: u32 = 0x10001u32
+priv const OPT_COL_INTR_OBJ_SPREAD: u32 = 0x1001Eu32
 
 priv const OPT_COL_CAT_WEB: u8 = 0u8
 priv const OPT_COL_CAT_ARRAY: u8 = 1u8
@@ -72,6 +104,9 @@ priv struct OptColFnInfo {
     val_const_str: Map<u64, str>
     val_global_ns: Map<u64, str>
     val_builtin_class: Map<u64, str>
+    val_closure_fn: Map<u64, u64> = Map.new()
+    val_fresh_obj: Set<u64> = Set.new()
+    val_aot_obj_shape: Map<u64, u64> = Map.new()
     arena_array_vals: Set<u64> = Set.new()
     constraints: OptColConstraints
     next_val: u64
@@ -81,6 +116,7 @@ priv struct OptColFnInfo {
 priv enum OptColRewrite {
     None,
     Replace { inst: SsaInst },
+    ReplaceMany { insts: Vec<SsaInst> },
     GuardDiamond {
         guard_src: u64,
         guard_kind: SsaGuardKind,
@@ -164,6 +200,9 @@ priv fn opt_col_web_kind_receiver(kind: SsaWebKind) -> Option<str> {
         .Int32Array => .Some("Int32Array"),
         .Float64Array => .Some("Float64Array"),
         .DataView => .Some("DataView"),
+        .Map => .Some("Map"),
+        .Set => .Some("Set"),
+        .ReadableStream => .Some("ReadableStream"),
         .RegExp | .JsonVal | .Error | .Unknown => .None,
     }
 }
@@ -829,7 +868,12 @@ priv fn opt_col_analyze_fn(
         }
     }
 
-    // Phase A: Scan ALL StoreLocal instructions to finalize slot states (single store only).
+    // Phase A: Scan ALL StoreLocal instructions to finalize slot states.
+    // Generalizes beyond single-store slots: multiple stores agreeing on the exact same
+    // namespace or built-in class remain SET (as long as at least one store dominates the load),
+    // while conflicting or unknown stores poison the slot.
+    let slot_ns_sites: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let slot_cls_sites: Map<u64, Vec<(u64, u64)>> = Map.new()
     for bi in 0u64..f.blocks.len() {
         for ii in 0u64..f.blocks[bi].insts.len() {
             if f.blocks[bi].insts[ii] is .StoreLocal { slot, src } {
@@ -840,8 +884,13 @@ priv fn opt_col_analyze_fn(
                             slot_ns_state.insert(slot, OPT_COL_SLOT_SET)
                             slot_ns_name.insert(slot, ns)
                             slot_ns_site.insert(slot, (bi, ii))
+                            slot_ns_sites.insert(slot, [(bi, ii)])
+                        } else if ns_st == OPT_COL_SLOT_SET && (slot_ns_name.lookup(slot) ?? "") == ns {
+                            let sites = slot_ns_sites.lookup(slot) ?? []
+                            let nxt = sites.clone()
+                            nxt.push((bi, ii))
+                            slot_ns_sites.insert(slot, move nxt)
                         } else {
-                            // Multiple stores (even in loops/branches) -> conservatively poison.
                             slot_ns_state.insert(slot, OPT_COL_SLOT_POISON)
                         }
                     },
@@ -856,6 +905,12 @@ priv fn opt_col_analyze_fn(
                             slot_cls_state.insert(slot, OPT_COL_SLOT_SET)
                             slot_cls_name.insert(slot, cls)
                             slot_cls_site.insert(slot, (bi, ii))
+                            slot_cls_sites.insert(slot, [(bi, ii)])
+                        } else if cl_st == OPT_COL_SLOT_SET && (slot_cls_name.lookup(slot) ?? "") == cls {
+                            let sites = slot_cls_sites.lookup(slot) ?? []
+                            let nxt = sites.clone()
+                            nxt.push((bi, ii))
+                            slot_cls_sites.insert(slot, move nxt)
                         } else {
                             slot_cls_state.insert(slot, OPT_COL_SLOT_POISON)
                         }
@@ -868,16 +923,56 @@ priv fn opt_col_analyze_fn(
         }
     }
 
-    // Phase B: Populate LoadLocal only when the unique store dominates the load site,
-    // then propagate through Narrow/RcDup/BoxJsVal.
+    // Track fresh objects, shaped AOT objects (disqualified if mutated), and direct closures.
+    let val_closure_fn: Map<u64, u64> = Map.new()
+    let val_fresh_obj: Set<u64> = Set.new()
+    let val_aot_obj_shape: Map<u64, u64> = Map.new()
+    let mutated_objs: Vec<u64> = []
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .MakeClosure { dst, fn_id, .. } => {
+                    val_closure_fn.insert(dst, fn_id)
+                },
+                .NewObject { dst } => {
+                    val_fresh_obj.insert(dst)
+                },
+                .NewAotObject { dst, shape_id, .. } => {
+                    if shape_id < m.shapes.len() {
+                        val_aot_obj_shape.insert(dst, shape_id)
+                    }
+                },
+                .IcSet { obj, .. } | .IcSetElem { obj, .. } | .DeleteProp { obj, .. } | .FieldSet { obj, .. } => {
+                    mutated_objs.push(obj)
+                },
+                .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } => {
+                    if val_closure_fn.lookup(src) is .Some(fid) {
+                        val_closure_fn.insert(dst, fid)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for bad in mutated_objs {
+        val_aot_obj_shape.remove(bad)
+        val_fresh_obj.remove(bad)
+    }
+
+    // Phase B: Populate LoadLocal when any matching store dominates the load site,
+    // then run an iterative SSA def-use fixpoint across block params and copies.
     let (dom, dom_words) = opt_col_compute_doms(f, bb_idx)
     for bi in 0u64..f.blocks.len() {
         for ii in 0u64..f.blocks[bi].insts.len() {
             if f.blocks[bi].insts[ii] is .LoadLocal { dst, slot, .. } {
                 if (slot_ns_state.lookup(slot) ?? OPT_COL_SLOT_EMPTY) == OPT_COL_SLOT_SET {
-                    if slot_ns_site.lookup(slot) is .Some((sbi, sii)) {
-                        let dominates = (sbi == bi && sii < ii) || (sbi != bi && opt_col_dom_has(dom, dom_words, bi, sbi))
-                        if dominates {
+                    if slot_ns_sites.lookup(slot) is .Some(sites) {
+                        let dom_ok = for (sbi, sii) in sites {
+                            if (sbi == bi && sii < ii) || (sbi != bi && opt_col_dom_has(dom, dom_words, bi, sbi)) {
+                                break true
+                            }
+                        } else { false }
+                        if dom_ok {
                             if slot_ns_name.lookup(slot) is .Some(ns) {
                                 val_global_ns.insert(dst, ns)
                             }
@@ -885,9 +980,13 @@ priv fn opt_col_analyze_fn(
                     }
                 }
                 if (slot_cls_state.lookup(slot) ?? OPT_COL_SLOT_EMPTY) == OPT_COL_SLOT_SET {
-                    if slot_cls_site.lookup(slot) is .Some((sbi, sii)) {
-                        let dominates = (sbi == bi && sii < ii) || (sbi != bi && opt_col_dom_has(dom, dom_words, bi, sbi))
-                        if dominates {
+                    if slot_cls_sites.lookup(slot) is .Some(sites) {
+                        let dom_ok = for (sbi, sii) in sites {
+                            if (sbi == bi && sii < ii) || (sbi != bi && opt_col_dom_has(dom, dom_words, bi, sbi)) {
+                                break true
+                            }
+                        } else { false }
+                        if dom_ok {
                             if slot_cls_name.lookup(slot) is .Some(cls) {
                                 val_builtin_class.insert(dst, cls)
                             }
@@ -897,30 +996,174 @@ priv fn opt_col_analyze_fn(
             }
         }
     }
+
+    // Collect incoming edges per non-entry block param for SSA def-use fixpoint.
+    let bp_incoming: Map<u64, Vec<u64>> = Map.new()
+    let non_entry_params: Vec<u64> = []
+    for bi in 1u64..f.blocks.len() {
+        for p in f.blocks[bi].params {
+            non_entry_params.push(p.val)
+        }
+    }
     for blk in f.blocks {
-        for inst in blk.insts {
-            match inst {
-                .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } => {
-                    if val_global_ns.lookup(src) is .Some(ns) {
-                        val_global_ns.insert(dst, ns)
+        match blk.term {
+            .Br { target, args } => {
+                opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, target, args)
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, then_bb, then_args)
+                opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, else_bb, else_args)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, sc.target, sc.args)
+                }
+                opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, default_bb, default_args)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, normal_bb, normal_args)
+                opt_col_record_bp_in(mut bp_incoming, bb_idx, f.blocks, unwind_bb, unwind_args)
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+    let poisoned_ns: Set<u64> = Set.new()
+    let poisoned_cls: Set<u64> = Set.new()
+    let fix_iter: u64 = 0u64
+    let fix_changed = true
+    while fix_changed && fix_iter < 16u64 {
+        fix_changed = false
+        fix_iter += 1u64
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } => {
+                        if val_global_ns.lookup(src) is .Some(ns) && !poisoned_ns.contains(dst) {
+                            match val_global_ns.lookup(dst) {
+                                .None => { val_global_ns.insert(dst, ns); fix_changed = true },
+                                .Some(prev) => {
+                                    if prev != ns { val_global_ns.remove(dst); poisoned_ns.insert(dst); fix_changed = true }
+                                },
+                            }
+                        } else if poisoned_ns.contains(src) && !poisoned_ns.contains(dst) {
+                            val_global_ns.remove(dst); poisoned_ns.insert(dst); fix_changed = true
+                        }
+                        if val_builtin_class.lookup(src) is .Some(cls) && !poisoned_cls.contains(dst) {
+                            match val_builtin_class.lookup(dst) {
+                                .None => { val_builtin_class.insert(dst, cls); fix_changed = true },
+                                .Some(prev) => {
+                                    if prev != cls { val_builtin_class.remove(dst); poisoned_cls.insert(dst); fix_changed = true }
+                                },
+                            }
+                        } else if poisoned_cls.contains(src) && !poisoned_cls.contains(dst) {
+                            val_builtin_class.remove(dst); poisoned_cls.insert(dst); fix_changed = true
+                        }
+                        if val_closure_fn.lookup(src) is .Some(fid) && val_closure_fn.lookup(dst) is .None {
+                            val_closure_fn.insert(dst, fid); fix_changed = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for pv in non_entry_params {
+            if bp_incoming.lookup(pv) is .Some(srcs) && !srcs.is_empty() {
+                if !poisoned_ns.contains(pv) {
+                    let cand_ns: Option<str> = .None
+                    let ok_ns = true
+                    for sv in srcs {
+                        if sv == pv { continue }
+                        match val_global_ns.lookup(sv) {
+                            .Some(nm) => {
+                                match cand_ns {
+                                    .None => { cand_ns = .Some(nm) },
+                                    .Some(prev) => { if prev != nm { ok_ns = false; break } },
+                                }
+                            },
+                            .None => { ok_ns = false; break },
+                        }
                     }
-                    if val_builtin_class.lookup(src) is .Some(cls) {
-                        val_builtin_class.insert(dst, cls)
+                    if !ok_ns {
+                        if val_global_ns.lookup(pv) is .Some(_) { val_global_ns.remove(pv) }
+                        poisoned_ns.insert(pv)
+                        fix_changed = true
+                    } else if cand_ns is .Some(nm) && val_global_ns.lookup(pv) is .None {
+                        val_global_ns.insert(pv, nm)
+                        fix_changed = true
                     }
-                },
-                _ => {},
+                }
+                if !poisoned_cls.contains(pv) {
+                    let cand_cls: Option<str> = .None
+                    let ok_cls = true
+                    for sv in srcs {
+                        if sv == pv { continue }
+                        match val_builtin_class.lookup(sv) {
+                            .Some(nm) => {
+                                match cand_cls {
+                                    .None => { cand_cls = .Some(nm) },
+                                    .Some(prev) => { if prev != nm { ok_cls = false; break } },
+                                }
+                            },
+                            .None => { ok_cls = false; break },
+                        }
+                    }
+                    if !ok_cls {
+                        if val_builtin_class.lookup(pv) is .Some(_) { val_builtin_class.remove(pv) }
+                        poisoned_cls.insert(pv)
+                        fix_changed = true
+                    } else if cand_cls is .Some(nm) && val_builtin_class.lookup(pv) is .None {
+                        val_builtin_class.insert(pv, nm)
+                        fix_changed = true
+                    }
+                }
             }
         }
     }
+    if fix_changed {
+        // Soundness fallback on fixpoint cap: drop all derived block-param entries.
+        for pv in non_entry_params {
+            val_global_ns.remove(pv)
+            val_builtin_class.remove(pv)
+        }
+    }
+    let _ = slot_ns_site
+    let _ = slot_cls_site
 
     OptColFnInfo {
         val_tv,
         val_const_str,
         val_global_ns,
         val_builtin_class,
+        val_closure_fn,
+        val_fresh_obj,
+        val_aot_obj_shape,
         constraints: move c,
         next_val,
         next_bb_id,
+    }
+}
+
+priv fn opt_col_record_bp_in(
+    mut bp_incoming: Map<u64, Vec<u64>>,
+    bb_idx: Map<u64, u64>,
+    blocks: Vec<SsaBlock>,
+    target: u64,
+    args: Vec<u64>,
+) {
+    if bb_idx.lookup(target) is .Some(ti) && ti != 0u64 {
+        let params = blocks[ti].params
+        let n = if args.len() < params.len() { args.len() } else { params.len() }
+        for k in 0u64..n {
+            let pv = params[k].val
+            match bp_incoming.lookup(pv) {
+                .Some(existing) => {
+                    let nxt = existing.clone()
+                    nxt.push(args[k])
+                    bp_incoming.insert(pv, move nxt)
+                },
+                .None => bp_incoming.insert(pv, [args[k]]),
+            }
+        }
     }
 }
 
@@ -1416,6 +1659,34 @@ priv fn opt_col_try_specialize_inst(
                 if intrinsic_lookup(catalog, "Array", method) is .Some(desc) {
                     if !desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
                         let desired = opt_col_desc_ret_tv(desc)
+                        // Fast counted-loop lowering for dense guarded Array.{join,map,filter,reduce,forEach}.
+                        // Only emit on boxed JSValue arrays (`rc != .Unboxed`) where emit_ops guards
+                        // `proto_epoch == 1`, `class_id == 2`, `fast_array`, `prop[0] == count`, and no holes.
+                        if rtv.prov == .Proven && rtv.rc != .Unboxed {
+                            let fast_id: u32 = if method == "join" && args.len() <= 1u64 {
+                                SSA_INTR_ARRAY_FAST_JOIN
+                            } else if method == "map" && args.len() == 1u64 && info.val_closure_fn.lookup(args[0]) is .Some(_) {
+                                SSA_INTR_ARRAY_FAST_MAP
+                            } else if method == "filter" && args.len() == 1u64 && info.val_closure_fn.lookup(args[0]) is .Some(_) {
+                                SSA_INTR_ARRAY_FAST_FILTER
+                            } else if method == "reduce" && args.len() == 2u64 && info.val_closure_fn.lookup(args[0]) is .Some(_) {
+                                SSA_INTR_ARRAY_FAST_REDUCE
+                            } else if method == "forEach" && args.len() == 1u64 && info.val_closure_fn.lookup(args[0]) is .Some(_) {
+                                SSA_INTR_ARRAY_FAST_FOREACH
+                            } else {
+                                0u32
+                            }
+                            if fast_id != 0u32 {
+                                if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                    let call_args: Vec<u64> = [recv]
+                                    for a in args { call_args.push(a) }
+                                    info.val_tv.insert(dst, chosen)
+                                    stats.array_ops_specialized += 1u64
+                                    stats.array_loops_inlined += 1u64
+                                    return .Replace { inst: .IntrinsicCall { dst, intrinsic_id: fast_id, args: move call_args, tv: chosen } }
+                                }
+                            }
+                        }
                         if rtv.prov == .Proven {
                             if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
                                 let call_args: Vec<u64> = [recv]
@@ -1540,8 +1811,15 @@ priv fn opt_col_try_specialize_inst(
                 return .None
             }
 
-            // 5. Static global namespace calls (`JSON.parse`, `crypto.subtle.digest`, `Response.json`, `URL.parse`, ...).
+            // 5. Static global namespace calls (`JSON.parse`, `crypto.subtle.digest`, `Response.json`, `URL.parse`, `Object.assign`, ...).
             if info.val_global_ns.lookup(recv) is .Some(ns) {
+                // Fuse `Object.assign({}, a, b)` when target is a fresh object and ALL sources
+                // are proven, unmutated `NewAotObject`s with plain shapes (zero getters/symbols).
+                if ns == "Object" && method == "assign" && args.len() >= 2u64 {
+                    if opt_col_try_fuse_object_assign(m, dst, tv, args, mut info, mut stats) is .Some(fused) {
+                        return fused
+                    }
+                }
                 if intrinsic_lookup(catalog, ns, method) is .Some(desc) {
                     if desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
                         let desired = opt_col_desc_ret_tv(desc)
@@ -1601,8 +1879,13 @@ priv fn opt_col_try_specialize_inst(
             .None
         },
 
-        // Refine already-lowered catalog `IntrinsicCall` return type/provenance when still `.Dynamic`.
+        // Fuse `SSA_INTR_OBJ_SPREAD` (`{ ...a }`) when `src` is a proven unmutated `NewAotObject`.
         .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if intrinsic_id == OPT_COL_INTR_OBJ_SPREAD && args.len() == 2u64 && m.ic_site_count > 0u32 {
+                if opt_col_try_fuse_obj_spread(m, dst, tv, args[0], args[1], mut info, mut stats) is .Some(fused) {
+                    return fused
+                }
+            }
             if intrinsic_id < OPT_COL_INTR_GLOBAL_GET && tv.ty == .Dynamic {
                 if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
                     let check_args: Vec<u64> = if desc.is_static {
@@ -1700,6 +1983,21 @@ priv fn opt_col_transform_func(
                     f.blocks[bi].insts[ii] = new_inst
                     ii += 1u64
                 },
+                .ReplaceMany { insts: new_insts } => {
+                    let rebuilt: Vec<SsaInst> = []
+                    for pi in 0u64..ii {
+                        rebuilt.push(f.blocks[bi].insts[pi].clone())
+                    }
+                    let added = new_insts.len()
+                    for ni in new_insts {
+                        rebuilt.push(ni.clone())
+                    }
+                    for si in (ii + 1u64)..f.blocks[bi].insts.len() {
+                        rebuilt.push(f.blocks[bi].insts[si].clone())
+                    }
+                    f.blocks[bi].insts = move rebuilt
+                    ii += added
+                },
                 .GuardDiamond { guard_src, guard_kind, narrow_ty, narrow_src_out, fast_inst, slow_inst, orig_dst, orig_tv } => {
                     let guard_val = opt_col_alloc_val(mut info)
                     let fast_id = opt_col_alloc_bb_id(mut info)
@@ -1796,8 +2094,11 @@ priv fn opt_col_transform_func(
 
 /// Pure, sound, verifier-enforced pass lowering non-escaping `ArrayNew` to `.RequestArena`,
 /// specializing homogeneous `Array<T>` accesses (with `TypeGuard` + `Narrow` diamonds for
-/// `.Hinted` receivers), and lowering `TypedArray`/`DataView`, `Map`/`Set`, `String`/`JSON`,
-/// and WinterCG Web API operations to single-source `IntrinsicCatalog` `IntrinsicCall`s.
+/// `.Hinted` receivers), lowering `TypedArray`/`DataView`, `Map`/`Set`, `String`/`JSON`,
+/// and WinterCG Web API operations to single-source `IntrinsicCatalog` `IntrinsicCall`s,
+/// fusing `Object.assign({}, a, b)` / spread over proven plain shapes, inlining guarded
+/// `Array.{join,map,filter,reduce,forEach}`, and lowering strictly proven `NoEscape`
+/// `URL`/`Headers`/`Response`/`Map`/`Set` allocations to Tier-2 `JamArena`-backed structs.
 pub fn opt_collections_module(
     m: SsaModule,
     catalog: IntrinsicCatalog,
@@ -1821,5 +2122,598 @@ pub fn opt_collections_module(
         entry_fn_id: m.entry_fn_id,
         module_init_fn_id: m.module_init_fn_id,
     }
+    // Pass 3: Lower strictly proven NoEscape URL/Headers/Response/Map/Set to JamArena structs.
+    // Gated on caller's `esc_db.fn_summaries` (never fails open on empty EscapeDb!).
+    let any_web_cand = opt_col_module_has_web_ctor(out, catalog)
+    if any_web_cand && !esc_db.fn_summaries.is_empty() {
+        let fresh_esc = ipa_analyze_escape_with_catalog(out, .Some(catalog.clone()))
+        for fi in 0u64..out.functions.len() {
+            let fid = out.functions[fi].id
+            if esc_db.fn_summaries.lookup(fid) is .Some(_) {
+                opt_col_lower_arena_web_collections(out, mut out.functions[fi], catalog, fresh_esc, mut stats)
+            }
+        }
+    }
     (move out, stats)
+}
+
+// ---- Object.assign / spread fusion helpers ----
+
+priv fn opt_col_field_tag_tv(kind_tag: u8) -> SsaTypedVal {
+    match kind_tag {
+        0u8 => SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed },
+        1u8 => SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed },
+        2u8 => SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed },
+        3u8 => SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed },
+        _ => SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned },
+    }
+}
+
+priv fn opt_col_can_field_get(m: SsaModule, info: OptColFnInfo, obj: u64) -> Option<u64> {
+    let sid = info.val_aot_obj_shape.lookup(obj) ?? { return .None }
+    if sid >= m.shapes.len() { return .None }
+    let otv = info.val_tv.lookup(obj) ?? { return .None }
+    let expected_sh: SsaType = .Shape { shape_id: sid }
+    if otv.prov != .Proven || otv.ty != expected_sh { return .None }
+    .Some(sid)
+}
+
+priv fn opt_col_try_fuse_obj_spread(
+    m: SsaModule,
+    dst: u64,
+    tv: SsaTypedVal,
+    target: u64,
+    src: u64,
+    mut info: OptColFnInfo,
+    mut stats: OptCollectionsStats,
+) -> Option<OptColRewrite> {
+    let src_sid = opt_col_can_field_get(m, info, src) ?? { return .None }
+    // Ensure dst is compatible with Narrow(target) (when target is boxed JSValue / Dynamic).
+    let ttv = info.val_tv.lookup(target) ?? { return .None }
+    if ttv.ty != .Dynamic && !info.val_fresh_obj.contains(target) { return .None }
+    if info.constraints.rc_free_vals.contains(dst) || info.constraints.rc_dup_vals.contains(dst) {
+        return .None
+    }
+    let src_sh = m.shapes[src_sid]
+    if src_sh.fields.is_empty() {
+        stats.object_assign_fused += 1u64
+        return .Some(.Replace { inst: .Narrow { dst, src: target, guard: .None, tv } })
+    }
+    let fused: Vec<SsaInst> = []
+    for fi in 0u64..src_sh.fields.len() {
+        let fld = src_sh.fields[fi]
+        if fld.kind_tag == 5u8 { return .None }
+        let f_tv = opt_col_field_tag_tv(fld.kind_tag)
+        let fv = opt_col_alloc_val(mut info)
+        info.val_tv.insert(fv, f_tv)
+        fused.push(.FieldGet { dst: fv, obj: src, shape_id: src_sid, field_idx: fi.to_u32(), tv: f_tv })
+        fused.push(.IcSet { site_id: 0u32, obj: target, name_id: fld.name_id, val: fv })
+    }
+    fused.push(.Narrow { dst, src: target, guard: .None, tv })
+    stats.object_assign_fused += 1u64
+    .Some(.ReplaceMany { insts: move fused })
+}
+
+priv fn opt_col_try_fuse_object_assign(
+    m: SsaModule,
+    dst: u64,
+    tv: SsaTypedVal,
+    args: Vec<u64>,
+    mut info: OptColFnInfo,
+    mut stats: OptCollectionsStats,
+) -> Option<OptColRewrite> {
+    if m.ic_site_count == 0u32 { return .None }
+    let target = args[0]
+    if !info.val_fresh_obj.contains(target) { return .None }
+    if info.constraints.rc_free_vals.contains(dst) || info.constraints.rc_dup_vals.contains(dst) {
+        return .None
+    }
+    // Verify EVERY source is a proven, unmutated `NewAotObject` with plain non-objref fields.
+    // Deduplicate fields last-writer-wins by `name_id` (preserving insertion order).
+    let seen_names: Vec<u64> = []
+    let src_refs: Vec<(u64, u64, u32, u8)> = [] // (src_val, shape_id, field_idx, kind_tag)
+    let name_to_pos: Map<u64, u64> = Map.new()
+    for ai in 1u64..args.len() {
+        let src = args[ai]
+        let sid = opt_col_can_field_get(m, info, src) ?? { return .None }
+        let sh = m.shapes[sid]
+        for fi in 0u64..sh.fields.len() {
+            let fld = sh.fields[fi]
+            if fld.kind_tag == 5u8 { return .None }
+            let entry = (src, sid, fi.to_u32(), fld.kind_tag)
+            match name_to_pos.lookup(fld.name_id) {
+                .Some(pos) => {
+                    src_refs[pos] = entry
+                },
+                .None => {
+                    name_to_pos.insert(fld.name_id, seen_names.len())
+                    seen_names.push(fld.name_id)
+                    src_refs.push(entry)
+                },
+            }
+        }
+    }
+    // Direct field reads from proven plain shapes + direct property stores into target.
+    let fused: Vec<SsaInst> = []
+    for k in 0u64..seen_names.len() {
+        let nid = seen_names[k]
+        let (src_v, sid, fidx, ktag) = src_refs[k]
+        let f_tv = opt_col_field_tag_tv(ktag)
+        let fv = opt_col_alloc_val(mut info)
+        info.val_tv.insert(fv, f_tv)
+        fused.push(.FieldGet { dst: fv, obj: src_v, shape_id: sid, field_idx: fidx, tv: f_tv })
+        fused.push(.IcSet { site_id: 0u32, obj: target, name_id: nid, val: fv })
+    }
+    fused.push(.Narrow { dst, src: target, guard: .None, tv })
+    stats.object_assign_fused += 1u64
+    .Some(.ReplaceMany { insts: move fused })
+}
+
+// ---- Pass 3: Tier-2 JamArena-backed URL / Headers / Response / Map / Set lowering ----
+
+priv const ARENA_WEB_NONE: u8 = 0u8
+priv const ARENA_WEB_URL: u8 = 1u8
+priv const ARENA_WEB_HEADERS: u8 = 2u8
+priv const ARENA_WEB_RESPONSE: u8 = 3u8
+priv const ARENA_WEB_MAP: u8 = 4u8
+priv const ARENA_WEB_SET: u8 = 5u8
+
+priv const ARENA_KEY_UNKNOWN: u8 = 0u8
+priv const ARENA_KEY_I32: u8 = 1u8
+priv const ARENA_KEY_STR: u8 = 2u8
+priv const ARENA_KEY_BAD: u8 = 3u8
+
+priv fn opt_col_web_ctor_kind(catalog: IntrinsicCatalog, intrinsic_id: u32) -> u8 {
+    if intrinsic_id >= OPT_COL_INTR_GLOBAL_GET { return ARENA_WEB_NONE }
+    let desc = match intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) {
+        .Some(d) => d,
+        .None => return ARENA_WEB_NONE,
+    }
+    if desc.method != "constructor" { return ARENA_WEB_NONE }
+    if desc.receiver == "URL" { return ARENA_WEB_URL }
+    if desc.receiver == "Headers" { return ARENA_WEB_HEADERS }
+    if desc.receiver == "Response" { return ARENA_WEB_RESPONSE }
+    if desc.receiver == "Map" { return ARENA_WEB_MAP }
+    if desc.receiver == "Set" { return ARENA_WEB_SET }
+    ARENA_WEB_NONE
+}
+
+priv fn opt_col_web_kind_enum(wk: u8) -> SsaWebKind {
+    match wk {
+        ARENA_WEB_URL => .Url,
+        ARENA_WEB_HEADERS => .Headers,
+        ARENA_WEB_RESPONSE => .Response,
+        ARENA_WEB_MAP => .Map,
+        ARENA_WEB_SET => .Set,
+        _ => .Unknown,
+    }
+}
+
+priv fn opt_col_url_field_id(method: str) -> Option<i32> {
+    match method {
+        "href" | "toString" | "toJSON" => .Some(0),
+        "origin" => .Some(1),
+        "protocol" => .Some(2),
+        "username" => .Some(3),
+        "password" => .Some(4),
+        "host" => .Some(5),
+        "hostname" => .Some(6),
+        "port" => .Some(7),
+        "pathname" => .Some(8),
+        "search" => .Some(9),
+        "hash" => .Some(10),
+        _ => .None,
+    }
+}
+
+priv fn opt_col_response_field_id(method: str) -> Option<i32> {
+    match method {
+        "status" => .Some(0),
+        "ok" => .Some(1),
+        "bodyUsed" => .Some(2),
+        "redirected" => .Some(3),
+        "type" => .Some(4),
+        "statusText" => .Some(5),
+        "url" => .Some(6),
+        _ => .None,
+    }
+}
+
+priv fn opt_col_is_proven_str_tv(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && tv.ty == .Str
+}
+
+priv fn opt_col_key_kind_of_tv(tv: SsaTypedVal) -> u8 {
+    if tv.prov != .Proven { return ARENA_KEY_BAD }
+    if tv.ty == .I32 { return ARENA_KEY_I32 }
+    if tv.ty == .Str { return ARENA_KEY_STR }
+    ARENA_KEY_BAD
+}
+
+priv fn opt_col_val_ok_for_arena_map(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64 || tv.ty == .Bool || tv.ty == .Str)
+}
+
+priv fn opt_col_join_key_kind(cur: u8, next: u8) -> u8 {
+    if next == ARENA_KEY_BAD || cur == ARENA_KEY_BAD { return ARENA_KEY_BAD }
+    if cur == ARENA_KEY_UNKNOWN { return next }
+    if cur == next { cur } else { ARENA_KEY_BAD }
+}
+
+priv fn opt_col_module_has_web_ctor(m: SsaModule, catalog: IntrinsicCatalog) -> bool {
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IntrinsicCall { intrinsic_id, .. } {
+                    if opt_col_web_ctor_kind(catalog, intrinsic_id) != ARENA_WEB_NONE {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_col_lower_arena_web_collections(
+    m: SsaModule,
+    mut f: SsaFunc,
+    catalog: IntrinsicCatalog,
+    esc_db: EscapeDb,
+    mut stats: OptCollectionsStats,
+) {
+    // Never lower inside async/generator functions (suspend frames live on QuickJS heap).
+    if f.is_async || f.is_generator { return }
+    let has_suspend = for b in f.blocks {
+        let hit = for inst in b.insts {
+            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } { break true }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    if has_suspend { return }
+
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let c = OptColConstraints {}
+    let bb_idx: Map<u64, u64> = Map.new()
+    let max_val: u64 = 0u64
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        bb_idx.insert(blk.id, bi)
+        for p in blk.params {
+            if p.val > max_val { max_val = p.val }
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in blk.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d > max_val { max_val = d }
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+        if blk.term is .Invoke { dst, tv, .. } {
+            if dst > max_val { max_val = dst }
+            val_tv.insert(dst, tv)
+        }
+    }
+    let next_val = if f.next_val > max_val { f.next_val } else { max_val + 1u64 }
+
+    // Collect verifier constraints (RcFree, RcDup, Ret, Narrow, FieldSet, block edges).
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .RcFree { src } => c.rc_free_vals.insert(src),
+                .RcDup { src, .. } => c.rc_dup_vals.insert(src),
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    opt_col_add_field_shape(mut c, obj, shape_id)
+                    if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                        opt_col_add_field_kind(mut c, val, m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag)
+                    }
+                },
+                .Narrow { src, guard, tv, .. } | .UnboxJsVal { src, guard, tv, .. } => {
+                    if tv.prov == .Proven && guard is .None {
+                        opt_col_add_narrow_target(mut c, src, tv.ty)
+                    }
+                },
+                _ => {},
+            }
+        }
+        match blk.term {
+            .Br { target, args } => opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, target, args),
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                c.cond_vals.insert(cond)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, then_bb, then_args)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, else_bb, else_args)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, sc.target, sc.args)
+                }
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, default_bb, default_args)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, normal_bb, normal_args)
+                opt_col_record_edge_constraints(mut c, bb_idx, f.blocks, unwind_bb, unwind_args)
+            },
+            .Ret { val } => {
+                if val is .Some(v) { c.ret_used_vals.insert(v) }
+            },
+            .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    // 1. Gather strictly proven NoEscape constructor candidates.
+    let cand_kind: Map<u64, u8> = Map.new()
+    let cand_root: Map<u64, u64> = Map.new()
+    let cand_keys: Map<u64, u8> = Map.new()
+    let roots: Vec<u64> = []
+    let disqualified: Set<u64> = Set.new()
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } {
+                let wk = opt_col_web_ctor_kind(catalog, intrinsic_id)
+                if wk == ARENA_WEB_NONE { continue }
+                let ainfo = match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
+                    .Some(ai) => ai,
+                    .None => continue,
+                }
+                // Strictly require NoEscape (never ArgEscape, never GlobalEscape, never QuickJsHeap!).
+                if ainfo.state != .NoEscape || ainfo.tier == .QuickJsHeap { continue }
+                if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst) || c.ret_used_vals.contains(dst) {
+                    continue
+                }
+                if c.edge_reqs.lookup(dst) is .Some(_) { continue }
+                // Validate constructor arguments.
+                let ctor_ok = match wk {
+                    ARENA_WEB_URL => {
+                        if args.len() == 1u64 {
+                            opt_col_is_proven_str_tv(val_tv.lookup(args[0]) ?? dyn_tv)
+                        } else if args.len() == 2u64 {
+                            opt_col_is_proven_str_tv(val_tv.lookup(args[0]) ?? dyn_tv)
+                                && opt_col_is_proven_str_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                        } else { false }
+                    },
+                    ARENA_WEB_HEADERS => args.is_empty(),
+                    ARENA_WEB_RESPONSE => {
+                        if args.is_empty() { true }
+                        else if args.len() == 1u64 { opt_col_is_proven_str_tv(val_tv.lookup(args[0]) ?? dyn_tv) }
+                        else { false }
+                    },
+                    ARENA_WEB_MAP | ARENA_WEB_SET => args.is_empty(),
+                    _ => false,
+                }
+                if ctor_ok {
+                    cand_kind.insert(dst, wk)
+                    cand_root.insert(dst, dst)
+                    cand_keys.insert(dst, ARENA_KEY_UNKNOWN)
+                    roots.push(dst)
+                }
+            }
+        }
+    }
+    if roots.is_empty() { return }
+
+    // 2. Propagate Map.set / Set.add chained `this` aliases (to check if chained return escapes!).
+    let alias_changed = true
+    while alias_changed {
+        alias_changed = false
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } {
+                    if intrinsic_id >= OPT_COL_INTR_GLOBAL_GET || args.is_empty() { continue }
+                    let root = match cand_root.lookup(args[0]) {
+                        .Some(r) => r,
+                        .None => continue,
+                    }
+                    let wk = cand_kind.lookup(root) ?? ARENA_WEB_NONE
+                    if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                        if !desc.is_static && ((wk == ARENA_WEB_MAP && desc.method == "set") || (wk == ARENA_WEB_SET && desc.method == "add")) {
+                            if cand_root.lookup(dst) is .None {
+                                if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst) || c.ret_used_vals.contains(dst) || c.edge_reqs.lookup(dst) is .Some(_) {
+                                    disqualified.insert(root)
+                                } else {
+                                    cand_root.insert(dst, root)
+                                    alias_changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Validate EVERY single use of every candidate root (and its chained `this` aliases).
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } {
+                let uses_cand = for a in args {
+                    if cand_root.lookup(a) is .Some(_) { break true }
+                } else { false }
+                if !uses_cand { continue }
+                let recv = args[0]
+                let root = match cand_root.lookup(recv) {
+                    .Some(r) => r,
+                    .None => {
+                        // Candidate appeared as a non-receiver argument -> escapes / unsupported!
+                        for a in args {
+                            if cand_root.lookup(a) is .Some(r2) { disqualified.insert(r2) }
+                        }
+                        continue
+                    },
+                }
+                // Check candidate isn't also passed in args[1..].
+                for ai in 1u64..args.len() {
+                    if cand_root.lookup(args[ai]) is .Some(r2) { disqualified.insert(r2) }
+                }
+                let wk = cand_kind.lookup(root) ?? ARENA_WEB_NONE
+                if intrinsic_id >= OPT_COL_INTR_GLOBAL_GET {
+                    disqualified.insert(root)
+                    continue
+                }
+                let desc = match intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) {
+                    .Some(d) => d,
+                    .None => { disqualified.insert(root); continue },
+                }
+                if desc.is_static { disqualified.insert(root); continue }
+                let ok_op = match wk {
+                    ARENA_WEB_URL => args.len() == 1u64 && opt_col_url_field_id(desc.method) is .Some(_),
+                    ARENA_WEB_HEADERS => {
+                        if desc.method == "append" && args.len() == 3u64 {
+                            opt_col_is_proven_str_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                                && opt_col_is_proven_str_tv(val_tv.lookup(args[2]) ?? dyn_tv)
+                        } else if (desc.method == "get" || desc.method == "has") && args.len() == 2u64 {
+                            opt_col_is_proven_str_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                        } else { false }
+                    },
+                    ARENA_WEB_RESPONSE => args.len() == 1u64 && opt_col_response_field_id(desc.method) is .Some(_),
+                    ARENA_WEB_MAP => {
+                        if desc.method == "size" || desc.method == "clear" {
+                            args.len() == 1u64
+                        } else if (desc.method == "get" || desc.method == "has" || desc.method == "delete") && args.len() == 2u64 {
+                            let kk = opt_col_key_kind_of_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                            let nk = opt_col_join_key_kind(cand_keys.lookup(root) ?? ARENA_KEY_UNKNOWN, kk)
+                            cand_keys.insert(root, nk)
+                            nk != ARENA_KEY_BAD
+                        } else if desc.method == "set" && args.len() == 3u64 {
+                            let kk = opt_col_key_kind_of_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                            let nk = opt_col_join_key_kind(cand_keys.lookup(root) ?? ARENA_KEY_UNKNOWN, kk)
+                            cand_keys.insert(root, nk)
+                            let vok = opt_col_val_ok_for_arena_map(val_tv.lookup(args[2]) ?? dyn_tv)
+                            nk != ARENA_KEY_BAD && vok
+                        } else { false }
+                    },
+                    ARENA_WEB_SET => {
+                        if desc.method == "size" || desc.method == "clear" {
+                            args.len() == 1u64
+                        } else if (desc.method == "add" || desc.method == "has" || desc.method == "delete") && args.len() == 2u64 {
+                            let kk = opt_col_key_kind_of_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                            let nk = opt_col_join_key_kind(cand_keys.lookup(root) ?? ARENA_KEY_UNKNOWN, kk)
+                            cand_keys.insert(root, nk)
+                            nk != ARENA_KEY_BAD
+                        } else { false }
+                    },
+                    _ => false,
+                }
+                if !ok_op {
+                    disqualified.insert(root)
+                }
+                let _ = dst
+            } else {
+                // Any non-IntrinsicCall use (StoreLocal, FieldSet, IcSet, CallDirect, MakeClosure, Ret, Throw, etc.) disqualifies!
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if cand_root.lookup(u) is .Some(r) {
+                        disqualified.insert(r)
+                    }
+                }
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(blk.term, mut tuses)
+        for u in tuses {
+            if cand_root.lookup(u) is .Some(r) {
+                disqualified.insert(r)
+            }
+        }
+    }
+
+    // 4. Rewrite surviving proven NoEscape Web/Collection objects to Tier-2 JamArena intrinsics.
+    let survived: Set<u64> = Set.new()
+    for r in roots {
+        if !disqualified.contains(r) {
+            let wk = cand_kind.lookup(r) ?? ARENA_WEB_NONE
+            let kk = cand_keys.lookup(r) ?? ARENA_KEY_UNKNOWN
+            // Empty Map/Set with 0 keyed ops defaults to I32 key mode (no entries ever inserted).
+            if (wk == ARENA_WEB_MAP || wk == ARENA_WEB_SET) && kk == ARENA_KEY_BAD { continue }
+            survived.insert(r)
+            stats.web_objs_tiered_arena += 1u64
+        }
+    }
+    if survived.is_empty() { return }
+
+    for bi in 0u64..f.blocks.len() {
+        let out_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, args, tv } {
+                let wk_ctor = opt_col_web_ctor_kind(catalog, intrinsic_id)
+                if wk_ctor != ARENA_WEB_NONE && survived.contains(dst) {
+                    let unboxed_tv = SsaTypedVal { ty: .WebObj { kind: opt_col_web_kind_enum(wk_ctor) }, prov: .Proven, rc: .Unboxed }
+                    let new_id: u32 = match wk_ctor {
+                        ARENA_WEB_URL => SSA_INTR_ARENA_URL_NEW,
+                        ARENA_WEB_HEADERS => SSA_INTR_ARENA_HEADERS_NEW,
+                        ARENA_WEB_RESPONSE => SSA_INTR_ARENA_RESPONSE_NEW,
+                        ARENA_WEB_MAP => SSA_INTR_ARENA_MAP_NEW,
+                        _ => SSA_INTR_ARENA_SET_NEW,
+                    }
+                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: new_id, args: args.clone(), tv: unboxed_tv })
+                    continue
+                }
+                if !args.is_empty() {
+                    if cand_root.lookup(args[0]) is .Some(root) && survived.contains(root) {
+                        let wk = cand_kind.lookup(root) ?? ARENA_WEB_NONE
+                        if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                            match wk {
+                                ARENA_WEB_URL => {
+                                    let fid = opt_col_url_field_id(desc.method) ?? 0
+                                    let fv = next_val; next_val += 1u64
+                                    out_insts.push(.ConstI32 { dst: fv, val: fid })
+                                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_URL_GET, args: [args[0], fv], tv })
+                                    continue
+                                },
+                                ARENA_WEB_HEADERS => {
+                                    let hid: u32 = if desc.method == "append" { SSA_INTR_ARENA_HEADERS_APPEND }
+                                        else if desc.method == "get" { SSA_INTR_ARENA_HEADERS_GET }
+                                        else { SSA_INTR_ARENA_HEADERS_HAS }
+                                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: hid, args: args.clone(), tv })
+                                    continue
+                                },
+                                ARENA_WEB_RESPONSE => {
+                                    let fid = opt_col_response_field_id(desc.method) ?? 0
+                                    let fv = next_val; next_val += 1u64
+                                    out_insts.push(.ConstI32 { dst: fv, val: fid })
+                                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_RESPONSE_GET, args: [args[0], fv], tv })
+                                    continue
+                                },
+                                ARENA_WEB_MAP => {
+                                    let mid: u32 = match desc.method {
+                                        "get" => SSA_INTR_ARENA_MAP_GET,
+                                        "set" => SSA_INTR_ARENA_MAP_SET,
+                                        "has" => SSA_INTR_ARENA_MAP_HAS,
+                                        "delete" => SSA_INTR_ARENA_MAP_DELETE,
+                                        "clear" => SSA_INTR_ARENA_MAP_CLEAR,
+                                        _ => SSA_INTR_ARENA_MAP_SIZE,
+                                    }
+                                    let mtv = if mid == SSA_INTR_ARENA_MAP_SET {
+                                        SsaTypedVal { ty: .WebObj { kind: .Map }, prov: .Proven, rc: .Unboxed }
+                                    } else { tv }
+                                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: mid, args: args.clone(), tv: mtv })
+                                    continue
+                                },
+                                ARENA_WEB_SET => {
+                                    let sid: u32 = match desc.method {
+                                        "add" => SSA_INTR_ARENA_SET_ADD,
+                                        "has" => SSA_INTR_ARENA_SET_HAS,
+                                        "delete" => SSA_INTR_ARENA_SET_DELETE,
+                                        "clear" => SSA_INTR_ARENA_SET_CLEAR,
+                                        _ => SSA_INTR_ARENA_SET_SIZE,
+                                    }
+                                    let stv = if sid == SSA_INTR_ARENA_SET_ADD {
+                                        SsaTypedVal { ty: .WebObj { kind: .Set }, prov: .Proven, rc: .Unboxed }
+                                    } else { tv }
+                                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: sid, args: args.clone(), tv: stv })
+                                    continue
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+            out_insts.push(inst.clone())
+        }
+        f.blocks[bi].insts = move out_insts
+    }
+    f.next_val = next_val
 }
