@@ -1,0 +1,740 @@
+namespace jam_compiler
+
+// Multi-file static ESM BundleGraph -> single merged TS unit -> HIR lowering.
+// Uses jam_ts AST + binder symbol IDs for collision-free module mangling (__m<id>_<name>).
+// Never uses regex/substring replacement and never uses string interpolation.
+
+priv struct LbEdit {
+    start: u64
+    end: u64
+    text: str
+}
+
+priv enum LbImportKind {
+    Named,
+    Default,
+}
+
+priv struct LbImport {
+    local_name: str
+    imported_name: str
+    kind: LbImportKind
+}
+
+priv enum LbExportKind {
+    Local(str),
+    Reexport(u64, str),
+}
+
+priv struct LbExport {
+    export_name: str
+    kind: LbExportKind
+}
+
+priv struct LbModuleInfo {
+    slot: u64
+    path: str
+    source: str
+    is_type_only: bool
+    is_entry: bool
+    imports: Vec<LbImport> = []
+    import_deps: Map<str, u64> = Map.new()
+    exports: Vec<LbExport> = []
+    export_stars: Vec<u64> = []
+    local_renames: Map<str, str> = Map.new()
+    has_default_export: bool = false
+    default_local_name: str = ""
+}
+
+priv fn lb_fmt_u64(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let cur = v
+    while cur > 0 {
+        digits.push((48u64 + (cur % 10u64)).to_u8())
+        cur = cur / 10u64
+    }
+    let out: Vec<u8> = []
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+    std.text.from_utf8(out) ?? "0"
+}
+
+priv fn lb_mangle(slot: u64, name: str) -> str {
+    let out = "__m"
+    out.push(lb_fmt_u64(slot))
+    out.push("_")
+    out.push(name)
+    out
+}
+
+priv fn lb_err(msg: str) -> LowerError {
+    LowerError { message: msg.clone(), at: 0 }
+}
+
+priv fn lb_err2(a: str, b: str) -> LowerError {
+    let msg = a.clone()
+    msg.push(b)
+    LowerError { message: move msg, at: 0 }
+}
+
+priv fn lb_apply_edits(source: str, mut edits: Vec<LbEdit>) -> str {
+    if edits.is_empty() { return source.clone() }
+    let n = edits.len()
+    let gap = n / 2
+    while gap > 0 {
+        let i = gap
+        while i < n {
+            let cur = edits[i].clone()
+            let j = i
+            while j >= gap {
+                let ps = edits[j - gap].start
+                let pe = edits[j - gap].end
+                if ps < cur.start || (ps == cur.start && pe <= cur.end) { break }
+                edits[j] = edits[j - gap].clone()
+                j -= gap
+            }
+            edits[j] = move cur
+            i += 1
+        }
+        gap = gap / 2
+    }
+    let out = ""
+    let cursor: u64 = 0
+    for ed in edits {
+        if ed.start < cursor { continue }
+        let s = if ed.start <= source.len() { ed.start } else { source.len() }
+        let e = if ed.end <= source.len() { ed.end } else { source.len() }
+        if s > cursor { out.push(source[cursor..s]) }
+        out.push(ed.text)
+        cursor = e
+    }
+    if cursor < source.len() {
+        out.push(source[cursor..source.len()])
+    }
+    out
+}
+
+priv fn lb_overlaps(ranges: [(u64, u64)], start: u64, end: u64) -> bool {
+    for (rs, re) in ranges {
+        if start < re && end > rs { return true }
+        if rs == re && start <= rs && rs <= end { return true }
+    }
+    false
+}
+
+priv fn lb_is_node_modules_path(path: str) -> bool {
+    path.starts_with("node_modules/") || path.contains("/node_modules/")
+}
+
+priv fn lb_is_ts_path(path: str) -> bool {
+    (path.ends_with(".ts") || path.ends_with(".tsx")) && !path.ends_with(".d.ts")
+}
+
+priv fn lb_parse_ts(path: str, source: str) -> Option<jam_ts.Parsed> {
+    let opts = jam_ts.ParseOptions {
+        javascript: false,
+        jsx: jam_ts.is_jsx_path(path),
+    }
+    try { .Some(jam_ts.parse(source, opts)?) } catch {
+        jam_ts.Unsupported { .. } => .None,
+    }
+}
+
+priv fn lb_find_child(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, k: jam_ts.Syntax) -> Option<jam_ts.NodeId> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == k { return .Some(c) }
+    }
+    .None
+}
+
+priv fn lb_find_export_kw(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<(u64, u64)> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .ExportKeyword {
+            return .Some((jam_ts.node_start(tree, c), jam_ts.node_end(tree, c)))
+        }
+    }
+    .None
+}
+
+priv fn lb_has_default_kw(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> bool {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .DefaultKeyword { return true }
+    }
+    false
+}
+
+priv fn lb_decl_name(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<str> {
+    for c in jam_ts.node_children(tree, n) {
+        if jam_ts.node_kind(tree, c) == .Identifier {
+            let nm = jam_ts.node_spelling(text, tree, c)
+            if !nm.is_empty() { return .Some(move nm) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn lb_decl_spec(text: str, tree: jam_ts.SyntaxTree, decl: jam_ts.NodeId) -> Option<str> {
+    for c in jam_ts.node_children(tree, decl) {
+        if jam_ts.node_kind(tree, c) == .StringLiteral {
+            return .Some(jam_ts.node_spelling(text, tree, c))
+        }
+    }
+    .None
+}
+
+priv fn lb_resolve_spec_slot(
+    from_path: str,
+    spec: str,
+    rt_deps: [DepEdge],
+    graph: BundleGraph,
+    path_to_slot: Map<str, u64>,
+) -> Option<u64> {
+    for d in rt_deps {
+        if d.specifier == spec && !d.is_require && !d.is_dynamic {
+            if path_to_slot.lookup(d.resolved) is .Some(s) { return .Some(s) }
+        }
+    }
+    for (fp, sp, resolved) in graph.type_resolutions {
+        if fp == from_path && sp == spec {
+            if path_to_slot.lookup(resolved) is .Some(s) { return .Some(s) }
+        }
+    }
+    .None
+}
+
+priv fn lb_collect_pattern_names(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, mut names: Vec<str>) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .Identifier {
+        let nm = jam_ts.node_spelling(text, tree, n)
+        if !nm.is_empty() { names.push(move nm) }
+        return
+    }
+    if nk == .BindingElement {
+        let count = jam_ts.node_child_count(tree, n)
+        if count == 0 { return }
+        let idx: u64 = 0
+        if jam_ts.node_kind(tree, jam_ts.node_child(tree, n, idx)) == .DotDotDotToken {
+            idx += 1
+        }
+        if jam_ts.node_op(tree, n) == .Colon && idx + 1 < count {
+            idx += 1
+        }
+        if idx < count {
+            lb_collect_pattern_names(text, tree, jam_ts.node_child(tree, n, idx), mut names)
+        }
+        return
+    }
+    if nk == .ObjectBindingPattern || nk == .ArrayBindingPattern {
+        for c in jam_ts.node_children(tree, n) {
+            lb_collect_pattern_names(text, tree, c, mut names)
+        }
+    }
+}
+
+priv fn lb_collect_var_names(text: str, tree: jam_ts.SyntaxTree, stmt: jam_ts.NodeId, mut names: Vec<str>) {
+    for c in jam_ts.node_children(tree, stmt) {
+        if jam_ts.node_kind(tree, c) == .VariableDeclarationList {
+            for decl in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                    lb_collect_pattern_names(text, tree, jam_ts.node_first_child(tree, decl), mut names)
+                }
+            }
+        }
+    }
+}
+
+priv fn lb_collect_special_positions(tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, mut pos_kind: Map<u64, u8>) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .ShorthandPropertyAssignment && jam_ts.node_has_children(tree, n) {
+        let first = jam_ts.node_first_child(tree, n)
+        if jam_ts.node_kind(tree, first) == .Identifier {
+            pos_kind.insert(jam_ts.node_start(tree, first), 1u8)
+        }
+    } else if nk == .ObjectBindingPattern {
+        for c in jam_ts.node_children(tree, n) {
+            if jam_ts.node_kind(tree, c) == .BindingElement {
+                let has_colon = jam_ts.node_op(tree, c) == .Colon
+                let has_rest = false
+                if jam_ts.node_has_children(tree, c) {
+                    let fc = jam_ts.node_first_child(tree, c)
+                    if jam_ts.node_kind(tree, fc) == .DotDotDotToken { has_rest = true }
+                    if !has_colon && !has_rest && jam_ts.node_kind(tree, fc) == .Identifier {
+                        pos_kind.insert(jam_ts.node_start(tree, fc), 2u8)
+                    }
+                }
+            }
+        }
+    }
+    for c in jam_ts.node_children(tree, n) {
+        lb_collect_special_positions(tree, c, mut pos_kind)
+    }
+}
+
+priv fn lb_has_dynamic_syntax(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId) -> Option<str> {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .WithStatement { return .Some("with statement unsupported in multi-file AOT") }
+    if nk == .MetaProperty { return .Some("import.meta unsupported in multi-file AOT") }
+    if nk == .CallExpression && jam_ts.node_has_children(tree, n) {
+        let callee = jam_ts.node_first_child(tree, n)
+        let ck = jam_ts.node_kind(tree, callee)
+        if ck == .ImportKeyword { return .Some("dynamic import() unsupported in multi-file AOT") }
+        if ck == .Identifier {
+            let cname = jam_ts.node_spelling(text, tree, callee)
+            if cname == "eval" { return .Some("direct eval() unsupported in multi-file AOT") }
+            if cname == "require" { return .Some("cjs require() unsupported in multi-file AOT") }
+        }
+    }
+    if nk == .Identifier && jam_ts.node_spelling(text, tree, n) == "arguments" {
+        return .Some("arguments object unsupported in multi-file AOT")
+    }
+    for c in jam_ts.node_children(tree, n) {
+        if lb_has_dynamic_syntax(text, tree, c) is .Some(msg) { return .Some(msg) }
+    }
+    .None
+}
+
+priv fn lb_has_export(infos: [LbModuleInfo], slot: u64, export_name: str, depth: u64) -> bool {
+    if depth >= 32 || slot >= infos.len() { return false }
+    let info = infos[slot]
+    for ex in info.exports {
+        if ex.export_name == export_name { return true }
+    }
+    if export_name != "default" {
+        for sd in info.export_stars {
+            if lb_has_export(infos, sd, export_name, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn lb_resolve_export(infos: [LbModuleInfo], slot: u64, export_name: str, depth: u64) -> Option<str> {
+    if depth >= 32 || slot >= infos.len() { return .None }
+    let info = infos[slot]
+    for ex in info.exports {
+        if ex.export_name == export_name {
+            match ex.kind {
+                .Local(local_nm) => {
+                    if info.local_renames.lookup(local_nm) is .Some(ren) {
+                        return .Some(ren)
+                    }
+                    for imp in info.imports {
+                        if imp.local_name == local_nm {
+                            if info.import_deps.lookup(imp.local_name) is .Some(dep_slot) {
+                                return lb_resolve_export(infos, dep_slot, imp.imported_name, depth + 1)
+                            }
+                        }
+                    }
+                    return .None
+                },
+                .Reexport(dep_slot, orig_nm) => {
+                    return lb_resolve_export(infos, dep_slot, orig_nm, depth + 1)
+                },
+            }
+        }
+    }
+    if export_name != "default" {
+        for sd in info.export_stars {
+            if lb_has_export(infos, sd, export_name, depth + 1) {
+                return lb_resolve_export(infos, sd, export_name, depth + 1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn lb_collect_imports(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    decl: jam_ts.NodeId,
+    dep_slot: u64,
+    mut info: LbModuleInfo,
+) fails { LowerError } {
+    let clause = lb_find_child(tree, decl, .ImportClause) ?? { return }
+    for c in jam_ts.node_children(tree, clause) {
+        let ck = jam_ts.node_kind(tree, c)
+        if ck == .Identifier {
+            let local = jam_ts.node_spelling(text, tree, c)
+            if !local.is_empty() {
+                info.import_deps.insert(local.clone(), dep_slot)
+                info.imports.push(LbImport { local_name: move local, imported_name: "default", kind: .Default })
+            }
+        } else if ck == .NamespaceImport {
+            fail lb_err("namespace import unsupported in multi-file AOT")
+        } else if ck == .NamedImports {
+            for sp in jam_ts.node_children(tree, c) {
+                if jam_ts.node_kind(tree, sp) != .ImportSpecifier { continue }
+                let sc = jam_ts.node_child_count(tree, sp)
+                if sc == 1 {
+                    let nm = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                    if !nm.is_empty() {
+                        info.import_deps.insert(nm.clone(), dep_slot)
+                        info.imports.push(LbImport { local_name: nm.clone(), imported_name: move nm, kind: .Named })
+                    }
+                } else if sc >= 2 {
+                    let orig = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                    let local = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, sc - 1))
+                    if !orig.is_empty() && !local.is_empty() {
+                        info.import_deps.insert(local.clone(), dep_slot)
+                        info.imports.push(LbImport { local_name: move local, imported_name: move orig, kind: .Named })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn lb_collect_export_decl(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    decl: jam_ts.NodeId,
+    dep_slot_opt: Option<u64>,
+    mut info: LbModuleInfo,
+) fails { LowerError } {
+    if lb_find_child(tree, decl, .NamespaceExport).is_some() {
+        fail lb_err("export namespace re-export unsupported in multi-file AOT")
+    }
+    let named_exp = lb_find_child(tree, decl, .NamedExports)
+    if dep_slot_opt is .Some(dep_slot) {
+        if named_exp is .Some(ne) {
+            for sp in jam_ts.node_children(tree, ne) {
+                if jam_ts.node_kind(tree, sp) != .ExportSpecifier { continue }
+                let sc = jam_ts.node_child_count(tree, sp)
+                if sc == 1 {
+                    let nm = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                    if !nm.is_empty() {
+                        if nm == "default" { info.has_default_export = true }
+                        info.exports.push(LbExport { export_name: nm.clone(), kind: .Reexport(dep_slot, move nm) })
+                    }
+                } else if sc >= 2 {
+                    let orig = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                    let exp_nm = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, sc - 1))
+                    if !orig.is_empty() && !exp_nm.is_empty() {
+                        if exp_nm == "default" { info.has_default_export = true }
+                        info.exports.push(LbExport { export_name: move exp_nm, kind: .Reexport(dep_slot, move orig) })
+                    }
+                }
+            }
+        } else {
+            info.export_stars.push(dep_slot)
+        }
+    } else if named_exp is .Some(ne) {
+        for sp in jam_ts.node_children(tree, ne) {
+            if jam_ts.node_kind(tree, sp) != .ExportSpecifier { continue }
+            let sc = jam_ts.node_child_count(tree, sp)
+            if sc == 1 {
+                let nm = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                if !nm.is_empty() {
+                    if nm == "default" { info.has_default_export = true }
+                    info.exports.push(LbExport { export_name: nm.clone(), kind: .Local(move nm) })
+                }
+            } else if sc >= 2 {
+                let local = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, 0))
+                let exp_nm = jam_ts.node_spelling(text, tree, jam_ts.node_child(tree, sp, sc - 1))
+                if !local.is_empty() && !exp_nm.is_empty() {
+                    if exp_nm == "default" { info.has_default_export = true }
+                    info.exports.push(LbExport { export_name: move exp_nm, kind: .Local(move local) })
+                }
+            }
+        }
+    }
+}
+
+priv fn lb_merge_bundle(graph: BundleGraph, allow_var_stmts: bool) -> str fails { LowerError } {
+    if graph.modules.is_empty() {
+        fail lb_err("empty bundle graph")
+    }
+    if !graph.circular_edges.is_empty() {
+        fail lb_err("circular module dependency unsupported in multi-file AOT")
+    }
+    if !graph.all_aot_eligible {
+        fail lb_err("bundle graph contains non-AOT-eligible module")
+    }
+    let static_mods = static_ts_modules(graph)
+    if static_mods.len() != graph.modules.len() {
+        fail lb_err("bundle graph contains non-static or non-TS module")
+    }
+
+    // Build unified module slot table: runtime modules first (matching BundledModule.id),
+    // followed by deduplicated type-only modules.
+    let path_to_slot: Map<str, u64> = Map.new()
+    let infos: Vec<LbModuleInfo> = []
+    let rt_deps_by_slot: Vec<Vec<DepEdge>> = []
+
+    for m in graph.modules {
+        if m.kind != .Ts || !lb_is_ts_path(m.path) || lb_is_node_modules_path(m.path) {
+            fail lb_err2("non-local or non-TS module: ", m.path)
+        }
+        let slot = infos.len()
+        path_to_slot.insert(m.path.clone(), slot)
+        rt_deps_by_slot.push(m.deps.clone())
+        infos.push(LbModuleInfo {
+            slot,
+            path: m.path.clone(),
+            source: m.folded_source.clone(),
+            is_type_only: false,
+            is_entry: m.path == graph.entry_path,
+        })
+    }
+
+    for tm in graph.type_modules {
+        if path_to_slot.contains(tm.path) { continue }
+        if lb_is_node_modules_path(tm.path) || !lb_is_ts_path(tm.path) { continue }
+        let slot = infos.len()
+        path_to_slot.insert(tm.path.clone(), slot)
+        rt_deps_by_slot.push([])
+        infos.push(LbModuleInfo {
+            slot,
+            path: tm.path.clone(),
+            source: tm.folded_source.clone(),
+            is_type_only: true,
+            is_entry: false,
+        })
+    }
+
+    // Phase 1: Parse each module, validate eligibility, collect imports/exports & top-level decls.
+    let n = infos.len()
+    for i in 0..n {
+        let info = infos[i].clone()
+        let parsed = lb_parse_ts(info.path, info.source) ?? {
+            fail lb_err2("failed to parse TS module: ", info.path)
+        }
+        if !info.is_type_only {
+            if lb_has_dynamic_syntax(info.source, parsed.tree, parsed.root) is .Some(dmsg) {
+                fail lb_err(dmsg)
+            }
+        }
+        for stmt in jam_ts.node_children(parsed.tree, parsed.root) {
+            let sk = jam_ts.node_kind(parsed.tree, stmt)
+            if sk == .EmptyStatement || sk == .EndOfFile { continue }
+            if sk == .ImportDeclaration {
+                if lb_decl_spec(info.source, parsed.tree, stmt) is .Some(spec) {
+                    if !spec.starts_with("./") && !spec.starts_with("../") {
+                        fail lb_err2("external import unsupported in multi-file AOT: ", spec)
+                    }
+                    let dep_slot = lb_resolve_spec_slot(info.path, spec, rt_deps_by_slot[i], graph, path_to_slot) ?? {
+                        fail lb_err2("unresolved import in multi-file AOT: ", spec)
+                    }
+                    lb_collect_imports(info.source, parsed.tree, stmt, dep_slot, mut info)?
+                }
+            } else if sk == .ExportDeclaration {
+                let dep_opt: Option<u64> = if lb_decl_spec(info.source, parsed.tree, stmt) is .Some(spec) {
+                    if !spec.starts_with("./") && !spec.starts_with("../") {
+                        fail lb_err2("external re-export unsupported in multi-file AOT: ", spec)
+                    }
+                    let ds = lb_resolve_spec_slot(info.path, spec, rt_deps_by_slot[i], graph, path_to_slot) ?? {
+                        fail lb_err2("unresolved re-export in multi-file AOT: ", spec)
+                    }
+                    .Some(ds)
+                } else {
+                    .None
+                }
+                lb_collect_export_decl(info.source, parsed.tree, stmt, dep_opt, mut info)?
+            } else if sk == .InterfaceDeclaration || sk == .TypeAliasDeclaration {
+                if lb_decl_name(info.source, parsed.tree, stmt) is .Some(nm) {
+                    if lb_find_export_kw(parsed.tree, stmt).is_some() {
+                        info.exports.push(LbExport { export_name: nm.clone(), kind: .Local(move nm) })
+                    }
+                }
+            } else if info.is_type_only {
+                // Skip non-type runtime declarations inside type-only modules.
+                continue
+            } else if sk == .FunctionDeclaration || sk == .ClassDeclaration {
+                let has_exp = lb_find_export_kw(parsed.tree, stmt).is_some()
+                let is_def = lb_has_default_kw(parsed.tree, stmt)
+                if lb_decl_name(info.source, parsed.tree, stmt) is .Some(nm) {
+                    if has_exp && is_def {
+                        info.has_default_export = true
+                        info.default_local_name = nm.clone()
+                        info.exports.push(LbExport { export_name: "default", kind: .Local(move nm) })
+                    } else if has_exp {
+                        info.exports.push(LbExport { export_name: nm.clone(), kind: .Local(move nm) })
+                    }
+                } else if has_exp && is_def {
+                    fail lb_err("anonymous default export declaration unsupported in multi-file AOT")
+                }
+            } else if sk == .VariableStatement {
+                if !allow_var_stmts {
+                    fail lb_err("top-level variable statement unsupported in multi-file AOT")
+                }
+                if lb_find_export_kw(parsed.tree, stmt).is_some() {
+                    let bnames: Vec<str> = []
+                    lb_collect_var_names(info.source, parsed.tree, stmt, mut bnames)
+                    for bn in bnames {
+                        info.exports.push(LbExport { export_name: bn.clone(), kind: .Local(bn.clone()) })
+                    }
+                }
+            } else if sk == .ExportAssignment {
+                if !info.is_entry {
+                    fail lb_err("export default expression in non-entry module unsupported in multi-file AOT")
+                }
+                if jam_ts.node_has_children(parsed.tree, stmt) {
+                    let expr = jam_ts.node_last_child(parsed.tree, stmt)
+                    if jam_ts.node_kind(parsed.tree, expr) != .ObjectLiteralExpression && !allow_var_stmts {
+                        fail lb_err("entry export default must be object literal in multi-file AOT")
+                    }
+                }
+            } else {
+                fail lb_err("unsupported top-level statement in multi-file AOT")
+            }
+        }
+        let b = jam_ts.bind_file(info.source, parsed, jam_ts.BindOptions { javascript: false })
+        let imp_set: Set<str> = Set.new()
+        for imp in info.imports {
+            imp_set.insert(imp.local_name.clone())
+        }
+        for sym_id_u32 in jam_ts.scope_locals(b, 0) {
+            let sname = b.symbols[sym_id_u32.to_u64()].name
+            if sname.is_empty() || imp_set.contains(sname) { continue }
+            if info.local_renames.contains(sname) { continue }
+            info.local_renames.insert(sname.clone(), lb_mangle(i, sname))
+        }
+        infos[i] = move info
+    }
+
+    // Phase 2: Emit rewritten TS code using binder symbol IDs and AST spans.
+    // Emit type-only modules first, then runtime modules in dependency order (entry last).
+    let out = ""
+    for pass in 0..2 {
+        let want_type = pass == 0
+        for i in 0..n {
+            let info = infos[i]
+            if info.is_type_only != want_type { continue }
+            let parsed = lb_parse_ts(info.path, info.source) ?? {
+                fail lb_err2("failed to reparse TS module: ", info.path)
+            }
+            let b = jam_ts.bind_file(info.source, parsed, jam_ts.BindOptions { javascript: false })
+            let edits: Vec<LbEdit> = []
+            let replaced: Vec<(u64, u64)> = []
+
+            for stmt in jam_ts.node_children(parsed.tree, parsed.root) {
+                let sk = jam_ts.node_kind(parsed.tree, stmt)
+                let ss = jam_ts.node_start(parsed.tree, stmt)
+                let se = jam_ts.node_end(parsed.tree, stmt)
+                if sk == .ImportDeclaration || sk == .ExportDeclaration {
+                    edits.push(LbEdit { start: ss, end: se, text: "" })
+                    replaced.push((ss, se))
+                } else if info.is_type_only && sk != .InterfaceDeclaration && sk != .TypeAliasDeclaration {
+                    edits.push(LbEdit { start: ss, end: se, text: "" })
+                    replaced.push((ss, se))
+                } else if sk == .InterfaceDeclaration || sk == .TypeAliasDeclaration
+                    || sk == .FunctionDeclaration || sk == .ClassDeclaration
+                    || sk == .VariableStatement
+                {
+                    if lb_find_export_kw(parsed.tree, stmt) is .Some((ks, ke)) {
+                        let cut_end = ke
+                        if (sk == .FunctionDeclaration || sk == .ClassDeclaration) && lb_has_default_kw(parsed.tree, stmt) {
+                            for c in jam_ts.node_children(parsed.tree, stmt) {
+                                if jam_ts.node_kind(parsed.tree, c) == .DefaultKeyword {
+                                    cut_end = jam_ts.node_end(parsed.tree, c)
+                                    break
+                                }
+                            }
+                        }
+                        edits.push(LbEdit { start: ks, end: cut_end, text: "" })
+                        replaced.push((ks, cut_end))
+                    }
+                }
+            }
+
+            let sym_target: Map<u64, str> = Map.new()
+            let imp_lookup: Map<str, LbImport> = Map.new()
+            for imp in info.imports {
+                imp_lookup.insert(imp.local_name.clone(), imp.clone())
+            }
+            for sym_id_u32 in jam_ts.scope_locals(b, 0) {
+                let sym_id = sym_id_u32.to_u64()
+                let sname = b.symbols[sym_id].name
+                if sname.is_empty() { continue }
+                let target_opt: Option<str> = if imp_lookup.lookup(sname) is .Some(imp) {
+                    if info.import_deps.lookup(imp.local_name) is .Some(dep_slot) {
+                        lb_resolve_export(infos, dep_slot, imp.imported_name, 0)
+                    } else {
+                        .None
+                    }
+                } else {
+                    info.local_renames.lookup(sname)
+                }
+                let target = target_opt ?? {
+                    if imp_lookup.contains(sname) {
+                        fail lb_err2("missing exported symbol in multi-file AOT: ", sname)
+                    }
+                    continue
+                }
+                let exp_sym_id = jam_ts.symbol_exported(b.symbols[sym_id]).to_u64()
+                if exp_sym_id != 0 {
+                    sym_target.insert(exp_sym_id, target.clone())
+                }
+                sym_target.insert(sym_id, move target)
+            }
+
+            let special_pos: Map<u64, u8> = Map.new()
+            lb_collect_special_positions(parsed.tree, parsed.root, mut special_pos)
+
+            for sym_id_u32 in jam_ts.scope_locals(b, 0) {
+                let sym_id = sym_id_u32.to_u64()
+                let sname = b.symbols[sym_id].name
+                if sname.is_empty() || imp_lookup.contains(sname) { continue }
+                let target = sym_target.lookup(sym_id) ?? { continue }
+                for site in jam_ts.symbol_declarations(b, b.symbols[sym_id]) {
+                    let ds = site.name.start.to_u64()
+                    let de = site.name.end.to_u64()
+                    if de <= ds || de > info.source.len() { continue }
+                    if lb_overlaps(replaced, ds, de) { continue }
+                    let repl = if (special_pos.lookup(ds) ?? 0u8) == 2u8 {
+                        let tmp = info.source[ds..de].clone()
+                        tmp.push(": ")
+                        tmp.push(target)
+                        tmp
+                    } else {
+                        target.clone()
+                    }
+                    edits.push(LbEdit { start: ds, end: de, text: move repl })
+                }
+            }
+
+            for r in b.references {
+                let sym_id = r.symbol.to_u64()
+                if sym_id == 0 { continue }
+                let target = sym_target.lookup(sym_id) ?? { continue }
+                let rs = r.span.start.to_u64()
+                let re = r.span.end.to_u64()
+                if re <= rs || re > info.source.len() { continue }
+                if lb_overlaps(replaced, rs, re) { continue }
+                let repl = if (special_pos.lookup(rs) ?? 0u8) == 1u8 {
+                    let tmp = info.source[rs..re].clone()
+                    tmp.push(": ")
+                    tmp.push(target)
+                    tmp
+                } else {
+                    target.clone()
+                }
+                edits.push(LbEdit { start: rs, end: re, text: move repl })
+            }
+
+            let body = lb_apply_edits(info.source, mut edits)
+            let trimmed = body.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Merge a static local `.ts`/`.tsx` `BundleGraph` into a single mangled TS source string.
+pub fn bundle_to_merged_ts(graph: BundleGraph) -> str fails { LowerError } {
+    lb_merge_bundle(graph, true)?
+}
+
+/// Lower a static local `.ts`/`.tsx` `BundleGraph` into a typed SSA `HirModule`.
+/// Returns `LowerError` whenever the graph requires hybrid fallback.
+pub fn lower_bundle_to_hir(graph: BundleGraph) -> HirModule fails { jam_ts.Unsupported, LowerError } {
+    let merged = lb_merge_bundle(graph, false)?
+    lower_worker_source_to_hir(graph.entry_path, merged)?
+}

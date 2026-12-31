@@ -32,11 +32,140 @@ pub struct BundleGraph {
     pub entry_path: str
     pub modules: Vec<BundledModule> = []
     pub path_to_id: Map<str, u64> = Map.new()
+    pub type_modules: Vec<BundledModule> = []
+    pub type_path_to_id: Map<str, u64> = Map.new()
+    pub type_resolutions: Vec<(str, str, str)> = []
     pub circular_edges: Vec<(str, str)> = []
     pub dce_pruned_branches: u64 = 0
     pub all_aot_eligible: bool = true
     pub is_esm_bundle: bool = true
     pub fallback_js: str = ""
+}
+
+pub fn collect_type_only_deps(text: str, tree: jam_ts.SyntaxTree, n: jam_ts.NodeId, mut specs: Vec<str>) {
+    let nk = jam_ts.node_kind(tree, n)
+    if nk == .ImportDeclaration && is_type_only_import_decl(tree, n) {
+        for child in jam_ts.node_children(tree, n) {
+            if jam_ts.node_kind(tree, child) == .StringLiteral {
+                let s = jam_ts.node_spelling(text, tree, child)
+                if !s.is_empty() { specs.push(move s) }
+            }
+        }
+    } else if nk == .ExportDeclaration && is_type_only_export_decl(tree, n) {
+        for child in jam_ts.node_children(tree, n) {
+            if jam_ts.node_kind(tree, child) == .StringLiteral {
+                let s = jam_ts.node_spelling(text, tree, child)
+                if !s.is_empty() { specs.push(move s) }
+            }
+        }
+    } else if nk == .ImportDeclaration || nk == .ExportDeclaration {
+        let has_type_spec = false
+        for child in jam_ts.node_children(tree, n) {
+            let ck = jam_ts.node_kind(tree, child)
+            if ck == .ImportClause {
+                for cc in jam_ts.node_children(tree, child) {
+                    if jam_ts.node_kind(tree, cc) == .NamedImports {
+                        for sp in jam_ts.node_children(tree, cc) {
+                            if jam_ts.node_kind(tree, sp) == .ImportSpecifier && jam_ts.node_op(tree, sp) == .Type {
+                                has_type_spec = true
+                            }
+                        }
+                    }
+                }
+            } else if ck == .NamedExports {
+                for sp in jam_ts.node_children(tree, child) {
+                    if jam_ts.node_kind(tree, sp) == .ExportSpecifier && jam_ts.node_op(tree, sp) == .Type {
+                        has_type_spec = true
+                    }
+                }
+            }
+        }
+        if has_type_spec {
+            for child in jam_ts.node_children(tree, n) {
+                if jam_ts.node_kind(tree, child) == .StringLiteral {
+                    let s = jam_ts.node_spelling(text, tree, child)
+                    if !s.is_empty() { specs.push(move s) }
+                }
+            }
+        }
+    }
+    for child in jam_ts.node_children(tree, n) {
+        let ck = jam_ts.node_kind(tree, child)
+        if ck == .ImportDeclaration || ck == .ExportDeclaration {
+            collect_type_only_deps(text, tree, child, mut specs)
+        }
+    }
+}
+
+priv fn is_local_ts_spec(spec: str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../")
+}
+
+priv fn is_static_ts_module(m: BundledModule) -> bool {
+    if m.kind != .Ts || !m.aot_eligible { return false }
+    if is_stub_path(m.path) || is_builtin_path(m.path) { return false }
+    if m.path.starts_with("node_modules/") || m.path.contains("/node_modules/") { return false }
+    if !(m.path.ends_with(".ts") || m.path.ends_with(".tsx")) || m.path.ends_with(".d.ts") {
+        return false
+    }
+    for d in m.deps {
+        if d.is_dynamic || d.is_require { return false }
+    }
+    true
+}
+
+/// Return ordered static local `.ts`/`.tsx` runtime modules from a `BundleGraph`.
+/// Fails with empty result only if no modules qualify; callers verifying whole-graph
+/// eligibility should compare the returned length to `graph.modules.len()`.
+pub fn static_ts_modules(graph: BundleGraph) -> Vec<BundledModule> {
+    let out: Vec<BundledModule> = []
+    for m in graph.modules {
+        if is_static_ts_module(m) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn crawl_type_module(
+    vfs: ModuleVfs,
+    path: str,
+    mut graph: BundleGraph,
+    mut seen: Set<str>,
+) {
+    let norm = std.path.normalize(path)
+    if seen.contains(norm) || graph.path_to_id.contains(norm) || graph.type_path_to_id.contains(norm) {
+        return
+    }
+    if norm.starts_with("node_modules/") || norm.contains("/node_modules/") { return }
+    if is_stub_path(norm) || is_builtin_path(norm) { return }
+    if !(norm.ends_with(".ts") || norm.ends_with(".tsx")) { return }
+    let raw_src = vfs_read(vfs, norm) ?? { return }
+    seen.insert(norm.clone())
+    let tspecs: Vec<str> = []
+    if parse_module_ast(norm, .Ts, raw_src) is .Some(parsed) {
+        collect_type_only_deps(raw_src, parsed.tree, parsed.root, mut tspecs)
+    }
+    for spec in tspecs {
+        if !is_local_ts_spec(spec) { continue }
+        if resolve_specifier(vfs, norm, spec, false) is .Some(resolved) {
+            let rnorm = std.path.normalize(resolved)
+            graph.type_resolutions.push((norm.clone(), spec.clone(), rnorm.clone()))
+            crawl_type_module(vfs, rnorm, mut graph, mut seen)
+        }
+    }
+    let tid = graph.type_modules.len()
+    graph.type_path_to_id.insert(norm.clone(), tid)
+    graph.type_modules.push(BundledModule {
+        id: tid,
+        path: move norm,
+        kind: .Ts,
+        source: raw_src.clone(),
+        folded_source: move raw_src,
+        deps: [],
+        aot_eligible: true,
+        fallback_reason: "",
+    })
 }
 
 // ---- AST Span Edit utilities ----
@@ -540,6 +669,7 @@ priv fn crawl_module(
     }
     let kind = detect_module_kind(vfs, norm, raw_src)
     let raw_specs: Vec<(str, bool, bool)> = []
+    let type_specs: Vec<str> = []
     let fallback_reason = ""
     let folded_src = raw_src.clone()
     let pruned: u64 = 0
@@ -583,6 +713,9 @@ priv fn crawl_module(
             if fallback_reason.is_empty() {
                 let b = jam_ts.bind_file(folded_src, cur_parsed, jam_ts.BindOptions { javascript: kind != .Ts })
                 collect_ast_deps_bound(folded_src, cur_parsed.tree, cur_parsed.root, b, mut raw_specs)
+                if kind == .Ts {
+                    collect_type_only_deps(folded_src, cur_parsed.tree, cur_parsed.root, mut type_specs)
+                }
                 fallback_reason = detect_fallback_reason(kind, folded_src, cur_parsed.tree, cur_parsed.root)
             }
         } else {
@@ -615,6 +748,16 @@ priv fn crawl_module(
     }
     if !chain.is_empty() {
         chain.truncate(chain.len() - 1)
+    }
+
+    for spec in type_specs {
+        if !is_local_ts_spec(spec) { continue }
+        if resolve_specifier(vfs, norm, spec, false) is .Some(resolved) {
+            let rnorm = std.path.normalize(resolved)
+            graph.type_resolutions.push((norm.clone(), spec.clone(), rnorm.clone()))
+            let tseen: Set<str> = Set.new()
+            crawl_type_module(vfs, rnorm, mut graph, mut tseen)
+        }
     }
 
     visiting.remove(norm)
