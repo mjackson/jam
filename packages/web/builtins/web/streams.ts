@@ -62,6 +62,7 @@
   const _taSubarray: any = W.taSubarray;
 
   const _AbortController = W.AbortController;
+  const _acSignalGet = _getOwnPropDesc(_AbortController.prototype, "signal").get;
   const _isAbortSignal = W.isAbortSignal;
   const _addAbortStep = W.addAbortStep;
   const _removeAbortStep = W.removeAbortStep;
@@ -1454,12 +1455,16 @@
     });
     return d.promise;
   }, 0);
-  _defineWebMethod(ReadableStreamDefaultReader.prototype, "releaseLock", function (this: any): void {
-    const rSt = _wmGet(_rsDefReaderState, this);
-    if (!rSt) throw new _TypeError("Illegal invocation");
+  function defaultReaderReleaseLock(rSt: any): void {
     if (!rSt.streamState) return;
     defaultReaderErrorReadRequests(rSt, new _TypeError("Reader was released."));
     readerGenericRelease(rSt);
+  }
+
+  _defineWebMethod(ReadableStreamDefaultReader.prototype, "releaseLock", function (this: any): void {
+    const rSt = _wmGet(_rsDefReaderState, this);
+    if (!rSt) throw new _TypeError("Illegal invocation");
+    defaultReaderReleaseLock(rSt);
   }, 0);
 
   function ReadableStreamBYOBReader(this: any, stream: any): void {
@@ -2279,7 +2284,7 @@
     if (wsSt.state === "closed" || wsSt.state === "errored") {
       return promiseResolvedWith(undefined);
     }
-    _signalAbort(wsSt.controller.abortCtrl.signal, reason, true);
+    _signalAbort(wsSt.controller.abortSignal, reason, true);
     if (wsSt.state === "closed" || wsSt.state === "errored") {
       return promiseResolvedWith(undefined);
     }
@@ -2326,10 +2331,12 @@
   function setupWsCtrl(wsSt: any, startAlg: any, writeAlg: any, closeAlg: any, abortAlg: any, hwm: number, sizeAlg: any): void {
     const ctrlObj = new WritableStreamDefaultController(_tok);
     const abortCtrl = new _AbortController();
+    const abortSignal = _safeCall(_acSignalGet, abortCtrl);
     const c: any = {
       obj: ctrlObj,
       streamState: wsSt,
       abortCtrl,
+      abortSignal,
       queueContainer: queueWithSizesNew(),
       started: false,
       strategyHWM: hwm,
@@ -2372,7 +2379,7 @@
   _defineWebGetter(WritableStreamDefaultController.prototype, "signal", function (this: any): any {
     const c = _wmGet(_wsCtrlState, this);
     if (!c) throw new _TypeError("Illegal invocation");
-    return c.abortCtrl.signal;
+    return c.abortSignal;
   });
   _defineWebMethod(WritableStreamDefaultController.prototype, "error", function (this: any, e?: any): void {
     const c = _wmGet(_wsCtrlState, this);
@@ -2464,9 +2471,7 @@
     }
     return wsClose(wSt.streamState);
   }, 0);
-  _defineWebMethod(WritableStreamDefaultWriter.prototype, "releaseLock", function (this: any): void {
-    const wSt = _wmGet(_wsWriterState, this);
-    if (!wSt) throw new _TypeError("Illegal invocation");
+  function wsWriterReleaseLock(wSt: any): void {
     const wsSt = wSt.streamState;
     if (!wsSt) return;
     const relErr = new _TypeError("Writer was released.");
@@ -2484,10 +2489,9 @@
     wsSt.writer = undefined;
     wSt.stream = undefined;
     wSt.streamState = undefined;
-  }, 0);
-  _defineWebMethod(WritableStreamDefaultWriter.prototype, "write", function (this: any, chunk?: any): any {
-    const wSt = _wmGet(_wsWriterState, this);
-    if (!wSt) return promiseRejectedWith(new _TypeError("Illegal invocation"));
+  }
+
+  function wsWriterWrite(wSt: any, chunk: any): any {
     const wsSt = wSt.streamState;
     if (!wsSt) return promiseRejectedWith(new _TypeError("Writer is released."));
     const c = wsSt.controller;
@@ -2520,6 +2524,17 @@
     }
     wsCtrlAdvanceQueueIfNeeded(c);
     return d.promise;
+  }
+
+  _defineWebMethod(WritableStreamDefaultWriter.prototype, "releaseLock", function (this: any): void {
+    const wSt = _wmGet(_wsWriterState, this);
+    if (!wSt) throw new _TypeError("Illegal invocation");
+    wsWriterReleaseLock(wSt);
+  }, 0);
+  _defineWebMethod(WritableStreamDefaultWriter.prototype, "write", function (this: any, chunk?: any): any {
+    const wSt = _wmGet(_wsWriterState, this);
+    if (!wSt) return promiseRejectedWith(new _TypeError("Illegal invocation"));
+    return wsWriterWrite(wSt, chunk);
   }, 0);
 
   function createWritableStream(startAlg: any, writeAlg: any, closeAlg: any, abortAlg: any, hwm: number = 1, sizeAlg: any = () => 1): any {
@@ -2618,10 +2633,10 @@
     function finalize(isError: boolean, error?: any): void {
       if (abortStep && signal) _removeAbortStep(signal, abortStep);
       try {
-        writer.releaseLock();
+        wsWriterReleaseLock(wr);
       } catch (_e) {}
       try {
-        reader.releaseLock();
+        defaultReaderReleaseLock(dr);
       } catch (_e) {}
       if (isError) d.reject(error);
       else d.resolve(undefined);
@@ -2758,7 +2773,7 @@
           currentWrite = wDef.promise;
           setPromiseIsHandledToTrue(wDef.promise);
           uponFulfillment(promiseResolvedWith(undefined), () => {
-            const wp = writer.write(res.value);
+            const wp = wsWriterWrite(wr, res.value);
             uponPromise(wp, (v: any) => wDef.resolve(v), (e: any) => wDef.reject(e));
             pipeLoop();
           });
@@ -2770,7 +2785,7 @@
 
     function pipeLoop(): void {
       if (shuttingDown) return;
-      if (dstSt.backpressure) {
+      if (dstSt.state !== "writable" || dstSt.backpressure) {
         uponPromise(
           wr.readyPromise,
           () => {
@@ -2782,7 +2797,13 @@
         pipeStep();
       }
     }
-    pipeLoop();
+    if (srcSt.controller && !srcSt.controller.started && dstSt.state === "writable" && !dstSt.backpressure) {
+      pipeLoop();
+    } else {
+      uponFulfillment(promiseResolvedWith(undefined), () => {
+        if (!shuttingDown) pipeLoop();
+      });
+    }
     return d.promise;
   }
 
@@ -3172,7 +3193,11 @@
     } catch (e) {
       try {
         packAndPostMessage(port, "error", e);
-      } catch (_e2) {}
+      } catch (e2) {
+        try {
+          packAndPostMessage(port, "error", e2);
+        } catch (_e3) {}
+      }
       throw e;
     }
   }
@@ -3257,7 +3282,7 @@
 
     function cleanup(): void {
       if (abortStep !== null && wsCtrl !== undefined) {
-        _removeAbortStep(wsCtrl.abortCtrl.signal, abortStep);
+        _removeAbortStep(wsCtrl.abortSignal, abortStep);
         abortStep = null;
       }
       closePortAndClearHandlers(port);
@@ -3299,7 +3324,7 @@
     abortStep = function (): void {
       backpressureDeferred.resolve(undefined);
     };
-    _addAbortStep(wsCtrl.abortCtrl.signal, abortStep);
+    _addAbortStep(wsCtrl.abortSignal, abortStep);
 
     _safeCall(_mpSetOnMessage, port, function (ev: any): void {
       const data = _safeCall(_meDataGet, ev);
