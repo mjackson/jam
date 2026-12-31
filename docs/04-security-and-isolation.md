@@ -41,7 +41,7 @@ If the host kernel or container policy (for example, AppArmor or restricted Dock
 
 ## Memory-Safety Boundary
 
-`jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, outbound egress policy/codec, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code under `packages/runtime/c/` is restricted to a small, explicitly allowlisted set of OS/sandbox, OpenSSL 3 (`crypto`/`ssl`), QuickJS-NG, and AOT ABI adapters enforced on every build by `scripts/check_c.py` (`clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
+`jam`'s compiler, bundler, `JAM1` linker/verifier, HTTP/1.1 proxy, outbound egress policy/codec, IPC framing, scheduler, and core Web Standards implementations are all written in **Blood**. First-party C code is confined to `packages/runtime/c/` and verified by `scripts/check_c.py` (`MAX_FIRST_PARTY_C_LOC`, `clang -Werror`, unsafe-libc symbol audit via `nm -u`, and `clang --analyze` with zero findings).
 
 ---
 

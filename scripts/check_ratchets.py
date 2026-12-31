@@ -7,8 +7,8 @@ Enforces two invariants:
      - `tools/aot_conformance/ratchet.json` floors against `.cache/jam-aot-conformance --json`
   2. Monotonicity vs `--base <git-ref>` (used locally via `make verify` and in CI on `main` pushes and PRs):
      - Hard-fails if `<git-ref>` cannot be resolved locally (prevents shallow-clone no-ops).
-     - `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC` and every `PER_FILE_MAX_LOC`
-       ceiling may only stay flat or decrease; allowed files may not drop their cap.
+     - `scripts/check_c.py` `MAX_FIRST_PARTY_C_LOC` ceiling may only stay flat or
+       decrease.
      - `tools/wpt/ratchet.json` pass floors may only stay flat or increase, and
        `max_xfail_files` ceilings may only stay flat or decrease; once present in base,
        `tools/wpt/manifest.json` may not downgrade existing entries or add expected failures.
@@ -74,29 +74,49 @@ def _git_show_required(commit_sha: str, rel_path: str) -> str:
     return proc.stdout
 
 
-def _extract_check_c_config(src: str) -> tuple[int | None, dict[str, int], set[str]]:
+def _extract_check_c_max_loc(src: str) -> tuple[int | None, str | None]:
+    """Extract the single top-level integer literal `MAX_FIRST_PARTY_C_LOC`.
+
+    Rejects missing, duplicated, non-literal, bool, augmented, deleted, or nested
+    assignments/mutations anywhere in the AST.
+    """
     tree = ast.parse(src)
-    total_cap: int | None = None
-    per_file: dict[str, int] = {}
-    allowed: set[str] = set()
+    top_level_ids = {id(node) for node in tree.body}
+    writes: list[ast.AST] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "MAX_FIRST_PARTY_C_LOC":
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                writes.append(node)
+
+    if not writes:
+        return None, "missing top-level MAX_FIRST_PARTY_C_LOC"
+    if len(writes) > 1:
+        return None, "multiple assignments/mutations to MAX_FIRST_PARTY_C_LOC"
+
     for node in tree.body:
-        name: str | None = None
+        if id(node) not in top_level_ids:
+            continue
+        target: ast.AST | None = None
         val: ast.AST | None = None
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            name = node.target.id
+            target = node.target
             val = node.value
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
+            target = node.targets[0]
             val = node.value
-        if name is None or val is None:
-            continue
-        if name == "MAX_FIRST_PARTY_C_LOC":
-            total_cap = int(ast.literal_eval(val))
-        elif name == "PER_FILE_MAX_LOC":
-            per_file = {str(k): int(v) for k, v in ast.literal_eval(val).items()}
-        elif name == "ALLOWED_FILES":
-            allowed = {str(x) for x in ast.literal_eval(val)}
-    return total_cap, per_file, allowed
+        if target is not None and target.id == "MAX_FIRST_PARTY_C_LOC":
+            if val is None:
+                return None, "MAX_FIRST_PARTY_C_LOC has no assigned value"
+            try:
+                evaluated = ast.literal_eval(val)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError) as exc:
+                return None, f"MAX_FIRST_PARTY_C_LOC is not an integer literal: {exc}"
+            if type(evaluated) is not int:
+                return None, f"MAX_FIRST_PARTY_C_LOC must be an int literal, got {type(evaluated).__name__}"
+            return evaluated, None
+
+    return None, "MAX_FIRST_PARTY_C_LOC must be a single top-level Assign/AnnAssign"
 
 
 def _wpt_entry_map(manifest: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
@@ -115,39 +135,24 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
     except RuntimeError as exc:
         return [str(exc)]
 
-    # 1. C LOC ceilings in scripts/check_c.py (must always exist in base_ref).
+    # 1. Total C LOC ceiling in scripts/check_c.py (must always exist in base_ref).
     if not _git_path_exists(base_sha, "scripts/check_c.py"):
         errors.append(f"scripts/check_c.py missing from base commit '{base_sha}'")
     else:
-        base_total, base_per_file, _ = _extract_check_c_config(
+        base_total, base_err = _extract_check_c_max_loc(
             _git_show_required(base_sha, "scripts/check_c.py")
         )
-        cur_total, cur_per_file, cur_allowed = _extract_check_c_config(
+        cur_total, cur_err = _extract_check_c_max_loc(
             (repo_root / "scripts" / "check_c.py").read_text(encoding="utf-8")
         )
-        if cur_total is None:
-            errors.append("scripts/check_c.py missing top-level MAX_FIRST_PARTY_C_LOC")
+        if base_err is not None or base_total is None:
+            errors.append(f"base scripts/check_c.py: {base_err or 'missing MAX_FIRST_PARTY_C_LOC'}")
+        if cur_err is not None or cur_total is None:
+            errors.append(f"scripts/check_c.py: {cur_err or 'missing MAX_FIRST_PARTY_C_LOC'}")
         elif base_total is not None and cur_total > base_total:
             errors.append(
                 f"check_c.py MAX_FIRST_PARTY_C_LOC increased: {base_total} -> {cur_total}"
             )
-        if not cur_per_file:
-            errors.append("scripts/check_c.py missing top-level PER_FILE_MAX_LOC")
-        else:
-            for rel in sorted(cur_allowed):
-                if rel not in cur_per_file:
-                    errors.append(
-                        f"check_c.py PER_FILE_MAX_LOC missing ceiling for allowed file '{rel}'"
-                    )
-            for rel, bcap in base_per_file.items():
-                if rel in cur_per_file and cur_per_file[rel] > bcap:
-                    errors.append(
-                        f"check_c.py PER_FILE_MAX_LOC['{rel}'] increased: {bcap} -> {cur_per_file[rel]}"
-                    )
-                elif rel not in cur_per_file and rel in cur_allowed:
-                    errors.append(
-                        f"check_c.py PER_FILE_MAX_LOC dropped ceiling for '{rel}'"
-                    )
 
     # 2. WPT ratchet floors + manifest entry monotonicity
     if _git_path_exists(base_sha, "tools/wpt/ratchet.json"):

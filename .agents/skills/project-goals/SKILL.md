@@ -27,7 +27,7 @@ A change does **not** ship if any applicable floor fails. All applicable floors 
 
 | Gate | Requirement | Command |
 | :--- | :--- | :--- |
-| **C boundary & LOC ratchets** | Exact `packages/runtime/c/` allowlist, total & per-file C LOC ceilings (`MAX_FIRST_PARTY_C_LOC`, `PER_FILE_MAX_LOC`), structural bans (`JS_Eval` outside `qjs_adapter.c`, no `JSClassDef`/opaque in C, no `malloc`/`calloc`/`realloc` in `web_ops.{c,h}`), 0 unsafe libc APIs (grep + `nm -u`), 0 suppression pragmas, 0 `-Werror` / `clang --analyze` findings | `make check-c` |
+| **C boundary & LOC ratchets** | First-party C/H confined to `packages/runtime/c/`, total C LOC ceiling (`MAX_FIRST_PARTY_C_LOC`), structural bans (`JS_Eval` outside `qjs_adapter.c`, no `JSClassDef`/opaque in C, no `malloc`/`calloc`/`realloc` in `web_ops.{c,h}`), 0 suppression pragmas (comment-stripped), 0 unsafe libc imports (`nm -u`), 0 `-Werror` / `clang --analyze` findings | `make check-c` |
 | **Precompiled built-ins hygiene** | `packages/web/src/web_builtins_gen.blood` matches `packages/web/builtins/` byte-for-byte with zero `eval()`, `new Function()`, or `node:*` imports | `make check-builtins` |
 | **Monotonic WPT, AOT & C ratchets** | Live outputs meet `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`, and ceilings/floors/manifest entries never regress vs. `origin/main` | `make check-ratchets` and `python3 scripts/check_ratchets.py --monotonic-only --base origin/main` |
 | **Typecheck & lint** | 0 check errors, 0 `blood lint` findings (scoped locally; all workspace packages in CI) | `make test-pkg PKG="<pkg>"` (CI: `make check && make lint`) |

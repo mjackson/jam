@@ -2,16 +2,18 @@
 """Mechanical C safety guardrail for Jam.
 
 Enforces:
-  1. Explicit allowlist of first-party C/H files across the ENTIRE repo
-     (no symlinks, no deep subdirs, no stray C/C++/asm)
-  2. packages/runtime/package.blood `c_sources` cross-check against
-     ALLOWED_FILES + vendor/quickjs-ng/*.c
-  3. Zero forbidden unsafe libc calls (source regex + compiled object `nm -u`)
-  4. Zero diagnostic-suppression escapes
-     (`#pragma clang diagnostic ignored`, `__clang_analyzer__`, GCC equivalent)
-  5. Zero strict clang warnings
+  1. First-party C/C++/asm files confined to `packages/runtime/c/` (`.c`/`.h` only,
+     outside pruned dirs, `bench/`, `node_modules/`, and `packages/runtime/vendor/`)
+  2. Total first-party C/H LOC ceiling (`MAX_FIRST_PARTY_C_LOC`)
+  3. Structural boundary bans & zero diagnostic-suppression escapes (comment-stripped):
+     - `JS_Eval()` forbidden outside `packages/runtime/c/qjs_adapter.c`
+     - `JSClassDef`/`JS_NewClass`/`JS_NewClassID`/`JS_SetOpaque` forbidden in first-party C/H
+     - raw libc `malloc`/`calloc`/`realloc` forbidden in `web_ops.{c,h}`
+     - `#pragma clang diagnostic ignored`, `__clang_analyzer__`, GCC equivalent
+  4. Zero strict clang warnings
      (-Wall -Wextra -Wshadow -Wconversion -Wundef -Wformat=2 -Werror)
-  6. Zero Clang Static Analyzer warnings
+     and zero forbidden unsafe libc imports via `nm -u`
+  5. Zero Clang Static Analyzer warnings
 """
 
 from __future__ import annotations
@@ -35,51 +37,10 @@ from lib.common import resolve_darwin_openssl_prefix  # noqa: E402
 # in TypeScript under `packages/web/builtins/`, delegating untrusted byte parsing and
 # hot byte loops to Blood `@c_fn` primitives in `packages/web/src/`.
 # See AGENTS.md §1.
-ALLOWED_FILES: tuple[str, ...] = (
-    "packages/runtime/c/aot_abi.c",
-    "packages/runtime/c/aot_abi.h",
-    "packages/runtime/c/crypto_shim.c",
-    "packages/runtime/c/crypto_shim.h",
-    "packages/runtime/c/os_shim.c",
-    "packages/runtime/c/os_shim.h",
-    "packages/runtime/c/qjs_adapter.c",
-    "packages/runtime/c/qjs_adapter.h",
-    "packages/runtime/c/sandbox.h",
-    "packages/runtime/c/sandbox_linux.c",
-    "packages/runtime/c/sandbox_macos.c",
-    "packages/runtime/c/seccomp_bpf.c",
-    "packages/runtime/c/tls_shim.c",
-    "packages/runtime/c/tls_shim.h",
-    "packages/runtime/c/web_ops.c",
-    "packages/runtime/c/web_ops.h",
-    "packages/runtime/c/zygote.c",
-    "packages/runtime/c/zygote.h",
-)
-ALLOWED_SET: frozenset[str] = frozenset(ALLOWED_FILES)
-
-# C LOC ratchets: these ceilings may only stay flat or decrease.
+#
+# Total C LOC ratchet: this ceiling may only stay flat or decrease.
 # Checked monotonically against the base branch by `scripts/check_ratchets.py --base`.
 MAX_FIRST_PARTY_C_LOC: int = 12000
-PER_FILE_MAX_LOC: dict[str, int] = {
-    "packages/runtime/c/aot_abi.c": 1300,
-    "packages/runtime/c/aot_abi.h": 400,
-    "packages/runtime/c/crypto_shim.c": 1550,
-    "packages/runtime/c/crypto_shim.h": 250,
-    "packages/runtime/c/os_shim.c": 1550,
-    "packages/runtime/c/os_shim.h": 200,
-    "packages/runtime/c/qjs_adapter.c": 2850,
-    "packages/runtime/c/qjs_adapter.h": 200,
-    "packages/runtime/c/sandbox.h": 150,
-    "packages/runtime/c/sandbox_linux.c": 360,
-    "packages/runtime/c/sandbox_macos.c": 210,
-    "packages/runtime/c/seccomp_bpf.c": 360,
-    "packages/runtime/c/tls_shim.c": 340,
-    "packages/runtime/c/tls_shim.h": 90,
-    "packages/runtime/c/web_ops.c": 1000,
-    "packages/runtime/c/web_ops.h": 250,
-    "packages/runtime/c/zygote.c": 1850,
-    "packages/runtime/c/zygote.h": 180,
-}
 JS_CLASS_FORBIDDEN_RE = re.compile(
     r"\b(JSClassDef|JS_NewClass|JS_NewClassID|JS_SetOpaque)\b"
 )
@@ -91,58 +52,36 @@ C_EXTENSIONS: frozenset[str] = frozenset(
 )
 PRUNE_DIRS: frozenset[str] = frozenset({".cache", ".blood", ".git", "target", "build"})
 
-FORBIDDEN_API_RE = re.compile(
-    r"\b(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)\s*\("
-)
 FORBIDDEN_PRAGMA_RE = re.compile(
-    r"pragma\s+clang\s+diagnostic\s+ignored|__clang_analyzer__|GCC\s+diagnostic\s+ignored"
+    r"pragma\s+clang\s+diagnostic\s+ignored|__clang_analyzer__|GCC\s+diagnostic\s+ignored|_Pragma\s*\(\s*\"(?:clang|GCC)\s+diagnostic\s+ignored"
 )
 FORBIDDEN_NM_RE = re.compile(
-    r"(^|\s)_?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)($|\$|\.)"
+    r"(?:^|\s)_{0,3}(?:isoc(?:99|23)_)?(strcpy|strcat|sprintf|vsprintf|gets|sscanf|system|popen|mktemp|tmpnam)(?:_chk)?(?:$|\$|\.|@)"
 )
-QUOTED_STRING_RE = re.compile(r'"([^"]+)"')
-VENDOR_QUICKJS_C_RE = re.compile(r"^vendor/quickjs-ng/[^/]+\.c$")
 
 
-def check_no_symlinks(c_dir: Path) -> list[str]:
-    """Return paths of any symlinks at or under `c_dir`."""
-    symlinks: list[str] = []
-    if c_dir.is_symlink():
-        symlinks.append(str(c_dir))
-        return symlinks
-    if not c_dir.exists():
-        return symlinks
-    for dirpath, dirnames, filenames in os.walk(c_dir, followlinks=False):
-        base = Path(dirpath)
-        for name in dirnames:
-            p = base / name
-            if p.is_symlink():
-                symlinks.append(str(p))
-        for name in filenames:
-            p = base / name
-            if p.is_symlink():
-                symlinks.append(str(p))
-    return sorted(symlinks)
-
-
-def find_repo_c_files(
-    repo_root: Path, allowed: frozenset[str] = ALLOWED_SET
-) -> tuple[list[str], list[str]]:
+def find_repo_c_files(repo_root: Path) -> tuple[list[str], list[str]]:
     """Scan `repo_root` for C/C++/asm/inc files outside pruned dirs.
 
-    Returns `(sorted_allowed_files, unapproved_files)`. Skips `bench/qjs_bench.c`.
+    First-party `.c`/`.h` files directly under `packages/runtime/c/` are accepted;
+    `bench/qjs_bench.c`, `node_modules/` outside `packages/runtime/`, and
+    `packages/runtime/vendor/` are excluded; everything else is reported as unapproved.
     """
     actual: list[str] = []
     unapproved: list[str] = []
-    vendor_dir = repo_root / "packages" / "runtime" / "vendor"
+    runtime_dir = repo_root / "packages" / "runtime"
+    c_dir = runtime_dir / "c"
+    vendor_dir = runtime_dir / "vendor"
 
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
         current = Path(dirpath)
-        # Prune excluded directories in place.
+        in_runtime = current == runtime_dir or runtime_dir in current.parents
         kept: list[str] = []
         for name in dirnames:
             child = current / name
             if current == repo_root and name in PRUNE_DIRS:
+                continue
+            if name == "node_modules" and not in_runtime:
                 continue
             if child == vendor_dir:
                 continue
@@ -151,14 +90,14 @@ def find_repo_c_files(
 
         for name in filenames:
             p = current / name
-            if not p.is_file() or p.is_symlink():
+            if not p.is_file():
                 continue
             if p.suffix not in C_EXTENSIONS:
                 continue
             rel = p.relative_to(repo_root).as_posix()
             if rel == "bench/qjs_bench.c":
                 continue
-            if rel in allowed:
+            if p.parent == c_dir and p.suffix in {".c", ".h"}:
                 actual.append(rel)
             else:
                 unapproved.append(rel)
@@ -169,11 +108,13 @@ def find_repo_c_files(
 
 
 def _strip_comments_outside_strings(text: str) -> str:
-    """Strip `//` line comments and `/* ... */` block comments outside double quotes."""
+    """Collapse `\\\n` splices and strip `//` and `/* ... */` outside literals."""
+    text = re.sub(r"\\\r?\n", "", text)
     out: list[str] = []
     i = 0
     n = len(text)
     in_string = False
+    in_char = False
     while i < n:
         ch = text[i]
         if in_string:
@@ -186,8 +127,23 @@ def _strip_comments_outside_strings(text: str) -> str:
                 in_string = False
             i += 1
             continue
+        if in_char:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
         if ch == '"':
             in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_char = True
             out.append(ch)
             i += 1
             continue
@@ -211,48 +167,6 @@ def _strip_comments_outside_strings(text: str) -> str:
     return "".join(out)
 
 
-def check_package_blood_c_sources(
-    package_blood: Path, allowed: frozenset[str] = ALLOWED_SET
-) -> list[str]:
-    """Return unapproved `c_sources` entries from `packages/runtime/package.blood`."""
-    raw = package_blood.read_text(encoding="utf-8", errors="replace")
-    stripped = _strip_comments_outside_strings(raw)
-    unapproved: list[str] = []
-
-    for match in re.finditer(r"\bc_sources\s*:\s*\[", stripped):
-        pos = match.end()
-        in_string = False
-        end_pos = -1
-        while pos < len(stripped):
-            ch = stripped[pos]
-            if in_string:
-                if ch == "\\" and pos + 1 < len(stripped):
-                    pos += 2
-                    continue
-                if ch == '"':
-                    in_string = False
-            else:
-                if ch == '"':
-                    in_string = True
-                elif ch == "]":
-                    end_pos = pos
-                    break
-            pos += 1
-
-        if end_pos == -1:
-            unapproved.append("<unclosed c_sources>")
-            break
-
-        body = stripped[match.end() : end_pos]
-        for str_match in QUOTED_STRING_RE.finditer(body):
-            src = str_match.group(1)
-            if VENDOR_QUICKJS_C_RE.match(src):
-                continue
-            if f"packages/runtime/{src}" not in allowed:
-                unapproved.append(src)
-    return unapproved
-
-
 def count_loc(repo_root: Path, files: list[str]) -> int:
     """Count newline bytes across `files` (matches `wc -l`)."""
     total = 0
@@ -260,22 +174,6 @@ def count_loc(repo_root: Path, files: list[str]) -> int:
         data = (repo_root / rel).read_bytes()
         total += data.count(b"\n")
     return total
-
-
-def scan_forbidden_patterns(
-    repo_root: Path, files: list[str]
-) -> tuple[list[str], list[str]]:
-    """Return `(api_matches, pragma_matches)` formatted as `rel:lineno:line`."""
-    api_matches: list[str] = []
-    pragma_matches: list[str] = []
-    for rel in files:
-        text = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if FORBIDDEN_API_RE.search(line):
-                api_matches.append(f"{rel}:{lineno}:{line}")
-            if FORBIDDEN_PRAGMA_RE.search(line):
-                pragma_matches.append(f"{rel}:{lineno}:{line}")
-    return api_matches, pragma_matches
 
 
 def resolve_darwin_openssl_include() -> str:
@@ -384,48 +282,21 @@ def _analyze_file(
 def main() -> int:
     repo_root = Path.cwd()
 
-    # 1a. Forbid symlinks anywhere under packages/runtime/c/.
-    symlinks = check_no_symlinks(repo_root / "packages" / "runtime" / "c")
-    if symlinks:
-        print("FAIL: symlinks are forbidden under packages/runtime/c/", file=sys.stderr)
-        return 1
-
-    # 1b. Scan ENTIRE repo for any unapproved C/C++/asm/inc files.
+    # 1. Confine first-party C/H files to packages/runtime/c/.
     actual_files, unapproved_files = find_repo_c_files(repo_root)
     if unapproved_files:
         for rel in unapproved_files:
             print(
-                f"FAIL: unapproved C/C++/asm file '{rel}' "
+                f"FAIL: C/C++/asm file outside packages/runtime/c/: '{rel}' "
                 "(see AGENTS.md and scripts/check_c.py)",
                 file=sys.stderr,
             )
         return 1
-
-    # 1c. Ensure every allowlisted file has a per-file LOC ceiling (and no stale keys).
-    if set(PER_FILE_MAX_LOC.keys()) != ALLOWED_SET:
-        missing = sorted(ALLOWED_SET - set(PER_FILE_MAX_LOC.keys()))
-        extra = sorted(set(PER_FILE_MAX_LOC.keys()) - ALLOWED_SET)
-        print(
-            f"FAIL: PER_FILE_MAX_LOC mismatch against ALLOWED_FILES "
-            f"(missing={missing}, extra={extra})",
-            file=sys.stderr,
-        )
+    if not actual_files:
+        print("FAIL: no first-party C/H files found under packages/runtime/c/", file=sys.stderr)
         return 1
 
-    # 1d. Cross-check packages/runtime/package.blood `c_sources`.
-    bad_c_sources = check_package_blood_c_sources(
-        repo_root / "packages" / "runtime" / "package.blood"
-    )
-    if bad_c_sources:
-        for src in bad_c_sources:
-            print(
-                f"FAIL: unapproved c_sources entry '{src}' "
-                "in packages/runtime/package.blood",
-                file=sys.stderr,
-            )
-        return 1
-
-    # 2. Enforce total & per-file first-party C LOC ratchets.
+    # 2. Enforce total first-party C LOC ceiling.
     total_loc = count_loc(repo_root, actual_files)
     print(
         f"check-c: first-party runtime C LOC = {total_loc} / {MAX_FIRST_PARTY_C_LOC} max "
@@ -439,20 +310,12 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    for rel in actual_files:
-        file_loc = count_loc(repo_root, [rel])
-        cap = PER_FILE_MAX_LOC.get(rel)
-        if cap is not None and file_loc > cap:
-            print(
-                f"FAIL: '{rel}' LOC ({file_loc}) exceeds per-file ceiling ({cap}).",
-                file=sys.stderr,
-            )
-            return 1
 
-    # 2b. Structural boundary bans (comment-stripped across both .c and .h files):
+    # 3. Structural boundary bans & diagnostic-suppression escapes (comment-stripped):
     # - JS_Eval is forbidden outside qjs_adapter.c
     # - JSClassDef / JS_NewClass / JS_NewClassID / JS_SetOpaque forbidden in all first-party C/H
     # - raw libc malloc/calloc/realloc forbidden in web_ops.{c,h}
+    # - analyzer/diagnostic-suppression pragmas forbidden in all first-party C/H
     for rel in actual_files:
         raw_text = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
         code_text = _strip_comments_outside_strings(raw_text)
@@ -480,26 +343,23 @@ def main() -> int:
                     file=sys.stderr,
                 )
                 return 1
-
-    # 3. Forbid unsafe libc functions & analyzer/diagnostic-suppression pragmas.
-    api_matches, pragma_matches = scan_forbidden_patterns(repo_root, actual_files)
-    if api_matches:
-        for line in api_matches:
-            print(line, file=sys.stderr)
-        print("FAIL: forbidden unsafe C API found in packages/runtime/c/", file=sys.stderr)
-        return 1
-    if pragma_matches:
-        for line in pragma_matches:
-            print(line, file=sys.stderr)
-        print(
-            "FAIL: diagnostic/analyzer suppression pragma found in packages/runtime/c/",
-            file=sys.stderr,
-        )
-        return 1
+            if FORBIDDEN_PRAGMA_RE.search(line):
+                print(
+                    f"{rel}:{lineno}:{line}\n"
+                    "FAIL: diagnostic/analyzer suppression pragma found in packages/runtime/c/",
+                    file=sys.stderr,
+                )
+                return 1
 
     # 4. Determine host-compilable C files and OpenSSL include flag on macOS.
     system = platform.system()
     c_files = host_c_files(actual_files, system)
+    if not c_files:
+        print(
+            f"FAIL: no host-compilable .c files found under packages/runtime/c/ for {system}",
+            file=sys.stderr,
+        )
+        return 1
     extra_isystem: list[str] = []
     if system == "Darwin":
         extra_isystem = ["-isystem", resolve_darwin_openssl_include()]

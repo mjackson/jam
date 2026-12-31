@@ -17,7 +17,7 @@ Never argue from memory or intuition when the codebase, a primary spec, or a che
 
 ### 1. Frame the Hypothesis & Load Context
 
-- Restate the ask as 1–3 concrete, falsifiable questions (e.g., *"Does this pattern already compile with `mode=aot`?"*, *"Does this fit the 3-tier boundary without adding C code or raising `check_c.py` caps?"*, *"Does this change actually reduce hot-tenant p99 under churn?"*).
+- Restate the ask as 1–3 concrete, falsifiable questions (e.g., *"Does this pattern already compile with `mode=aot`?"*, *"Does this fit the 3-tier boundary without adding C code or raising `MAX_FIRST_PARTY_C_LOC`?"*, *"Does this change actually reduce hot-tenant p99 under churn?"*).
 - Load [design-principles](../design-principles/SKILL.md) and [project-goals](../project-goals/SKILL.md).
 - If the ask involves performance or Linux profiling, also load [profile-performance](../profile-performance/SKILL.md) and [run-benchmark](../run-benchmark/SKILL.md).
 
@@ -35,8 +35,8 @@ Never argue from memory or intuition when the codebase, a primary spec, or a che
 - When principles collide, apply the strict tie-breaker hierarchy:
   `Security & Memory Safety` > `Density & Cold Start` > `Compatibility & DX` > `Peak Throughput`.
 - Explicitly check:
-  - **3-tier boundary & C/FFI:** Does this belong in precompiled TS (`packages/web/builtins/web/*.ts`), pure Blood (`packages/*/src/`), or a minimal C shim? Any new `.c`/`.h` file in `scripts/check_c.py` or FFI symbol in `packages/runtime/package.blood`? Why can't Blood or precompiled TS express it?
-  - **Monotonic ratchets:** Any risk to `check_c.py` LOC caps, `tools/wpt/ratchet.json`, `tools/aot_conformance/ratchet.json`, or `scripts/binary_size_budgets.json`?
+  - **3-tier boundary & C/FFI:** Does this belong in precompiled TS (`packages/web/builtins/web/*.ts`), pure Blood (`packages/*/src/`), or a minimal C shim? Any new `.c`/`.h` file under `packages/runtime/c/` or FFI symbol in `packages/runtime/package.blood`? Why can't Blood or precompiled TS express it?
+  - **Monotonic ratchets:** Any risk to `check_c.py` `MAX_FIRST_PARTY_C_LOC`, `tools/wpt/ratchet.json`, `tools/aot_conformance/ratchet.json`, or `scripts/binary_size_budgets.json`?
   - **Sandbox & syscalls:** Any impact on `seccomp-bpf`, `pivot_root`, `dlopen()`, `WX` memory, or loop preemption?
   - **Density & CoW:** Any new mutable global state or permanent per-connection buffers?
   - **Control flow:** Does Blood retain pull-based ownership of host and worker loops?

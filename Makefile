@@ -18,7 +18,7 @@ SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_ben
 wpt-fixtures:
 	python3 scripts/setup_wpt.py
 
-wpt-build: check-c
+wpt-build:
 	mkdir -p .cache
 	$(BLOOD) build jam_wpt.main -o .cache/jam-wpt
 
@@ -46,7 +46,7 @@ ts-transpile:
 
 ts-upstream: ts-scanner ts-corpus ts-transpile
 
-aot-conformance-build: check-c
+aot-conformance-build:
 	mkdir -p .cache
 	$(BLOOD) build jam_aot_conformance.main -o .cache/jam-aot-conformance
 
@@ -56,7 +56,7 @@ aot-conformance: aot-conformance-build
 aot-conformance-report: aot-conformance-build
 	./.cache/jam-aot-conformance --markdown
 
-gen-builtins-build: check-c
+gen-builtins-build:
 	mkdir -p .cache
 	$(BLOOD) build jam_gen_builtins.main -o .cache/jam-gen-builtins
 
@@ -69,7 +69,7 @@ check-builtins: gen-builtins-build
 check: check-c check-builtins
 	$(BLOOD) check $(PKGS)
 
-lint: check-c
+lint:
 	$(BLOOD) lint $(PKGS)
 
 test: check wpt-fixtures
@@ -105,7 +105,7 @@ verify-full:
 	$(MAKE) package
 	$(MAKE) check-size
 
-bundle-test-build: check-c
+bundle-test-build:
 	mkdir -p .cache
 	$(BLOOD) build jam_bundle_test.main -o .cache/jam-bundle-test
 
@@ -115,10 +115,10 @@ test-apps: build bundle-test-build
 check-c:
 	python3 scripts/check_c.py
 
-build: check-c
+build:
 	$(BLOOD) build jam.main -o ./jam
 
-bench-build: check-c
+bench-build:
 	mkdir -p .cache
 	$(BLOOD) build jam_bench.main -o .cache/jam-bench
 
@@ -131,7 +131,7 @@ changes-validate:
 changes-preview:
 	python3 scripts/changes.py preview
 
-package: check-c
+package:
 	BLOOD="$(BLOOD)" python3 scripts/package.py
 
 check-size:

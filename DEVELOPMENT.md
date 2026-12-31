@@ -33,7 +33,7 @@ make wpt-fixtures
 
 ```sh
 ./bin/jam ...         # run jam from source (auto-regenerates built-ins & rebuilds into .cache/jam-dev or .cache/jam-release; supports JAM_RELEASE=1 and JAM_REBUILD=1)
-make build            # run check-c, then build ./jam
+make build            # build ./jam
 make gen-builtins     # compile packages/web/builtins/ into web_builtins_gen.blood
 make check-builtins   # verify generated built-in bytecode matches source
 make package          # build relocatable release archive in .cache/dist/ and smoke-test
@@ -48,13 +48,13 @@ You can invoke `./bin/jam` from any directory (or add `bin/` to your `PATH`) to 
 ```sh
 make test-pkg PKG="jam_compiler"      # fast scoped default: check + lint + test for touched package(s)
 make test-pkg-san PKG="jam_runtime"   # targeted ASan and UBSan for touched package(s) (e.g., C/FFI edits)
-make check-c                          # C allowlist, LOC ratchets, -Werror, nm -u, clang --analyze
+make check-c                          # C boundary, total LOC cap, -Werror, nm -u, clang --analyze
 make check-builtins                   # verify generated built-in bytecode matches source
 make check-ratchets                   # verify WPT and AOT conformance ratchets against live runners
 make changes-validate                 # validate .changes/ notes and version parity
 make changes-preview                  # preview next version and CHANGELOG.md section
 make check                            # full-workspace check-c + check-builtins + blood check
-make lint                             # full-workspace check-c + blood lint
+make lint                             # full-workspace blood lint
 make test                             # full-workspace check + blood lint + blood test --all-reaching
 make test-san                         # full-workspace ASan + UBSan (CI runs on Linux x64/arm64; use test-pkg-san locally for C/FFI)
 make verify                           # full-workspace test + ratchet sweep (not a fast inner-loop check)

@@ -32,7 +32,7 @@ Restate the user's goal and inspect live repository state before drafting tasks:
 1. Read `AGENTS.md` and any design notes or research docs referenced by the user.
 2. Inspect the relevant live source trees under `packages/`, `tools/`, `tests/`, `bench/`, and `scripts/` — never invent paths or assume behavior from memory.
 3. Check the active guardrail and ratchet manifests:
-   - `scripts/check_c.py` (`ALLOWED_FILES`, `MAX_FIRST_PARTY_C_LOC`, `PER_FILE_MAX_LOC`)
+   - `scripts/check_c.py` (`MAX_FIRST_PARTY_C_LOC`)
    - `scripts/binary_size_budgets.json`
    - `tools/wpt/ratchet.json` and `tools/aot_conformance/ratchet.json`
    - `Makefile` targets for exact `Verify:` commands
