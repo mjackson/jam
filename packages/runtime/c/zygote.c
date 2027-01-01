@@ -1378,6 +1378,7 @@ void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt) {
 
 int32_t jam_worker_rt_enable_pgo(JamWorkerRt *rt, uint32_t site_count) {
     if (!rt || site_count == 0u || site_count > 65536u) return -1;
+    if (rt->req_active) return -3;
     if (rt->qjs_ctx) {
         if (jam_qjs_pgo_site_count(rt->qjs_ctx) >= site_count) return 0;
         return jam_qjs_init_pgo_sites(rt->qjs_ctx, site_count);
