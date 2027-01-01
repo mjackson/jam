@@ -28,7 +28,7 @@ PKG_DIR_jam_aot_conformance = tools/aot_conformance
 PKG_DIR_jam_test262         = tools/test262
 PKG_TEST_TARGETS            = $(foreach p,$(PKG),$(or $(PKG_DIR_$(p)),$(p)))
 
-.PHONY: test test-unit test-san test-asan test-ubsan test-pkg test-pkg-san verify verify-full test-apps test-release-e2e bundle-test-build build bench-build bench check check-c check-ratchets check-test262-ratchet check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures test262-builtins-build test262-builtins ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
+.PHONY: test test-unit test-san test-asan test-ubsan test-pkg test-pkg-san verify verify-full test-apps test-release-e2e bundle-test-build build bench-build bench check check-c check-ratchets check-test262-ratchet check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures test262-builtins-build test262-builtins ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 aot-test262-extended lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -98,6 +98,9 @@ test262-builtins: test262-builtins-build test262-fixtures
 
 aot-test262: aot-conformance-build test262-fixtures
 	./.cache/jam-aot-conformance --manifest tools/aot_conformance/test262_manifest.json --no-drift $(AOT_TEST262_ARGS)
+
+aot-test262-extended: aot-conformance-build test262-fixtures
+	./.cache/jam-aot-conformance --manifest tools/aot_conformance/test262_extended_manifest.json --no-drift $(AOT_TEST262_ARGS)
 
 gen-builtins-build:
 	mkdir -p .cache
