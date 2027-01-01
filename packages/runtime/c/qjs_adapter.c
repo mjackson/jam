@@ -89,7 +89,7 @@ struct JamQjsContext {
     JSRuntime *rt;
     JSContext *ctx;
     JamRequestCtx *active_req;
-    /* Request-scoped handle table: 1-based JamVal indices -> owned JSValues for active request. */
+    /* Request-scoped handle table: flat bag of owned JSValues (bit 0 marks aot_jsval_dup entries). */
     JSValue *req_handles;
     size_t req_handle_count, req_handle_cap, req_handle_active;
     /* Push-based scheduler event outbox (borrowed from JamWorkerRt, or owned_outbox standalone). */
@@ -226,17 +226,26 @@ static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
         }
         size_t next_cap = qctx->req_handle_cap == 0 ? 64u : qctx->req_handle_cap * 2u;
         if (next_cap > JAM_QJS_MAX_REQ_HANDLES) next_cap = JAM_QJS_MAX_REQ_HANDLES;
-        if (next_cap > SIZE_MAX / sizeof(JSValue) || jam_qjs_over_limit(qctx->rt_wrap, next_cap * sizeof(JSValue))) {
+        if (next_cap > SIZE_MAX / sizeof(JSValue)) {
             set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
             JS_FreeValue(qctx->ctx, v);
             return (uint64_t)JS_UNDEFINED;
         }
-        JSValue *grown = (JSValue *)realloc(qctx->req_handles, next_cap * sizeof(JSValue));
+        size_t old_bytes = qctx->req_handle_cap * sizeof(JSValue);
+        size_t next_bytes = next_cap * sizeof(JSValue);
+        size_t delta = next_bytes - old_bytes;
+        if (jam_qjs_over_limit(qctx->rt_wrap, delta)) {
+            set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
+            JS_FreeValue(qctx->ctx, v);
+            return (uint64_t)JS_UNDEFINED;
+        }
+        JSValue *grown = (JSValue *)realloc(qctx->req_handles, next_bytes);
         if (!grown) {
             set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
             JS_FreeValue(qctx->ctx, v);
             return (uint64_t)JS_UNDEFINED;
         }
+        if (qctx->rt_wrap) qctx->rt_wrap->mem_used_bytes += delta;
         qctx->req_handles = grown;
         qctx->req_handle_cap = next_cap;
     }
@@ -299,6 +308,15 @@ int32_t jam_qjs_is_active_ctx(JSContext *js_ctx, JSValueConst v) {
 
 static void aot_materialize_exc(JamRequestCtx *req);
 
+static void free_req_handles(JamQjsContext *ctx) {
+    if (!ctx) return;
+    size_t old_bytes = ctx->req_handle_cap * sizeof(JSValue);
+    if (ctx->rt_wrap) ctx->rt_wrap->mem_used_bytes = ctx->rt_wrap->mem_used_bytes >= old_bytes ? (ctx->rt_wrap->mem_used_bytes - old_bytes) : 0u;
+    free(ctx->req_handles);
+    ctx->req_handles = NULL;
+    ctx->req_handle_cap = 0;
+}
+
 void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     if (!ctx || !ctx->ctx) return; JS_AotAwaitDetachAll(ctx->ctx);
     if (ctx->active_req && ctx->active_req->has_exception) aot_materialize_exc(ctx->active_req);
@@ -306,7 +324,7 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     ctx->req_handle_count = 0; ctx->req_handle_active = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
     JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); ctx->active_inbound_ctx = JS_UNDEFINED;
     clear_fast_res(ctx);
-    if (ctx->req_handle_cap > 4096u) { free(ctx->req_handles); ctx->req_handles = NULL; ctx->req_handle_cap = 0; }
+    if (ctx->req_handle_cap > 4096u) free_req_handles(ctx);
 }
 
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx) {
@@ -1107,9 +1125,7 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     jam_sched_outbox_free(ctx->owned_outbox);
     ctx->owned_outbox = ctx->outbox = NULL;
     jam_qjs_release_request_handles(ctx);
-    free(ctx->req_handles);
-    ctx->req_handles = NULL;
-    ctx->req_handle_cap = 0;
+    free_req_handles(ctx);
     free(ctx->pgo_sites); ctx->pgo_sites = NULL; ctx->pgo_site_count = 0u;
     if (ctx->rt) {
         JS_SetInterruptHandler(ctx->rt, NULL, NULL);
