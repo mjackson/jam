@@ -1287,6 +1287,75 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
         let safe_prim_keys: Set<u64> = Set.new()
         let arr_roots: Set<u64> = Set.new()
         let safe_root_fns: Set<u64> = Set.new()
+        // Pre-pass: collect primitive constants, ToInt32 BitOp results, and
+        // propagate safe_prim_keys through non-entry block params whose incoming
+        // edges are ALL safe primitive keys (e.g. `i & 3` across shape diamonds).
+        let bb_idx_ps: Map<u64, u64> = Map.new()
+        for bi in 0u64..f.blocks.len() {
+            bb_idx_ps.insert(f.blocks[bi].id, bi)
+            for inst in f.blocks[bi].insts {
+                match inst {
+                    .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstBool { dst, .. } => {
+                        safe_prim_keys.insert(dst)
+                    },
+                    .BinOp { dst, op, .. } => {
+                        match op {
+                            .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+                                safe_prim_keys.insert(dst)
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        let bp_inc_ps: Map<u64, Vec<u64>> = Map.new()
+        for blk in f.blocks {
+            if blk.term is .Br { target, args } {
+                if bb_idx_ps.lookup(target) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if args.len() < ps.len() { args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_inc_ps.lookup(pv) ?? []
+                        prev.push(args[k])
+                        bp_inc_ps.insert(pv, move prev)
+                    }
+                }
+            }
+        }
+        for _ in 0u64..4u64 {
+            let p_chg = false
+            for blk in f.blocks {
+                for inst in blk.insts {
+                    match inst {
+                        .BoxJsVal { dst, src } | .Narrow { dst, src, .. } => {
+                            if safe_prim_keys.contains(src) && !safe_prim_keys.contains(dst) {
+                                safe_prim_keys.insert(dst)
+                                p_chg = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            for bi in 1u64..f.blocks.len() {
+                for p in f.blocks[bi].params {
+                    if safe_prim_keys.contains(p.val) { continue }
+                    if bp_inc_ps.lookup(p.val) is .Some(inc) && !inc.is_empty() {
+                        let all_sp = for a in inc {
+                            if !safe_prim_keys.contains(a) { break false }
+                        } else { true }
+                        if all_sp {
+                            safe_prim_keys.insert(p.val)
+                            p_chg = true
+                        }
+                    }
+                }
+            }
+            if !p_chg { break }
+        }
         for blk in f.blocks {
             for inst in blk.insts {
                 match inst {
@@ -1298,6 +1367,14 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
                     },
                     .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstBool { dst, .. } => {
                         safe_prim_keys.insert(dst)
+                    },
+                    .BinOp { dst, op, .. } => {
+                        match op {
+                            .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+                                safe_prim_keys.insert(dst)
+                            },
+                            _ => {},
+                        }
                     },
                     .Narrow { dst, src, .. } | .RcDup { dst, src } | .BoxJsVal { dst, src } => {
                         if arr_roots.contains(src) { arr_roots.insert(dst) }
@@ -1529,6 +1606,9 @@ priv fn opt_col_array_get_dst_borrow_safe(
                         if inst is .ArrayGet { idx, .. } && idx == cur { return false }
                         let _ = obj
                     },
+                    .FieldSet { val, .. } | .IcSet { val, .. } => {
+                        if val == cur { return false }
+                    },
                     .BinOp { .. } | .UnaryOp { .. } | .TypeGuard { .. } => {},
                     _ => {
                         let uses: Vec<u64> = []
@@ -1650,8 +1730,8 @@ priv fn opt_col_tier_and_refine_arrays(
     let has_fn_summary = esc_db.fn_summaries.lookup(f.id) is .Some(_)
     let arr_proto_safe = opt_col_array_proto_safe(m, mg)
 
-    // Collect candidate `.Dynamic` arrays for homogeneous element inference
-    // and track bounded non-negative ConstI32 / masked non-negative I32 indices.
+    // Collect candidate `.Dynamic` and `.Struct` arrays for homogeneous / polymorphic
+    // element inference, and track non-negative ConstI32 / BitAnd-masked I32 indices.
     let cand_arrays: Set<u64> = Set.new()
     let array_elem_acc: Map<u64, SsaArrayElem> = Map.new()
     let array_has_write: Set<u64> = Set.new()
@@ -1659,30 +1739,178 @@ priv fn opt_col_tier_and_refine_arrays(
     let all_arr_defs: Map<u64, SsaArrayElem> = Map.new()
     let const_i32_vals: Map<u64, i32> = Map.new()
     let nonneg_i32_vals: Set<u64> = Set.new()
+    let masked_i32_upper: Map<u64, i32> = Map.new()
+    let new_aot_obj_shape: Map<u64, u64> = Map.new()
+    let arr_struct_shapes: Map<u64, Vec<u64>> = Map.new()
+    let arr_struct_bad: Set<u64> = Set.new()
+    let arr_struct_cand: Set<u64> = Set.new()
 
+    // Pre-pass: gather all ConstI32 values first so dominating masks in any block order are seen.
     for blk in f.blocks {
         for inst in blk.insts {
             if inst is .ConstI32 { dst, val } {
                 const_i32_vals.insert(dst, val)
-                if val >= 0 { nonneg_i32_vals.insert(dst) }
+                if val >= 0 {
+                    nonneg_i32_vals.insert(dst)
+                    masked_i32_upper.insert(dst, val)
+                }
             }
-            if inst is .BinOp { dst, op: .BitAnd, lhs, rhs, tv } {
-                if opt_col_is_proven_numeric(tv) {
-                    let lm = match const_i32_vals.lookup(lhs) { .Some(v) => v >= 0, .None => false }
-                    let rm = match const_i32_vals.lookup(rhs) { .Some(v) => v >= 0, .None => false }
-                    if lm || rm { nonneg_i32_vals.insert(dst) }
+        }
+    }
+
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .BinOp { dst, op: .BitAnd, lhs, rhs, .. } {
+                // In JS, `a & b` always executes `ToInt32(a) & ToInt32(b)`.
+                // When either operand is a ConstI32(mask) >= 0, the result is always in [0, mask].
+                let lmask = const_i32_vals.lookup(lhs)
+                let rmask = const_i32_vals.lookup(rhs)
+                let upper: Option<i32> = match (lmask, rmask) {
+                    (.Some(lv), .Some(rv)) if lv >= 0 && rv >= 0 => .Some(if lv < rv { lv } else { rv }),
+                    (.Some(lv), _) if lv >= 0 => .Some(lv),
+                    (_, .Some(rv)) if rv >= 0 => .Some(rv),
+                    _ => .None,
+                }
+                if upper is .Some(u) {
+                    nonneg_i32_vals.insert(dst)
+                    masked_i32_upper.insert(dst, u)
+                }
+            }
+            if inst is .NewAotObject { dst, shape_id, .. } {
+                if has_fn_summary && shape_id < m.shapes.len() {
+                    let fields_plain = for fd in m.shapes[shape_id].fields {
+                        if fd.kind_tag > 3u8 { break false }
+                    } else { true }
+                    let esc_ok = fields_plain || match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
+                        .Some(ainfo) => ainfo.state == .NoEscape || ainfo.state == .ArgEscape,
+                        .None => false,
+                    }
+                    if esc_ok {
+                        new_aot_obj_shape.insert(dst, shape_id)
+                    }
                 }
             }
             if inst is .ArrayNew { dst, elem, tier, .. } {
                 all_arr_defs.insert(dst, elem)
-                if has_fn_summary && elem == .Dynamic {
+                if has_fn_summary {
                     if opt_col_lookup_esc_alloc(esc_db, f.id, dst) is .Some(ainfo) {
                         if ainfo.state == .NoEscape || ainfo.state == .ArgEscape {
-                            cand_arrays.insert(dst)
+                            if elem == .Dynamic {
+                                cand_arrays.insert(dst)
+                                arr_struct_cand.insert(dst)
+                            } else if elem is .Struct { shape_id } && shape_id < m.shapes.len() {
+                                arr_struct_cand.insert(dst)
+                                arr_struct_shapes.insert(dst, [shape_id])
+                            }
                         }
                     }
                 }
                 let _ = tier
+            }
+        }
+    }
+
+    // Propagate masked_i32_upper across non-entry block params where ALL incoming args
+    // are bounded non-negative integers (e.g. `i & 3` hoisted out of a shape diamond).
+    let bb_idx_m: Map<u64, u64> = Map.new()
+    for bi in 0u64..f.blocks.len() { bb_idx_m.insert(f.blocks[bi].id, bi) }
+    let bp_inc_m: Map<u64, Vec<u64>> = Map.new()
+    for blk in f.blocks {
+        if blk.term is .Br { target, args } {
+            if bb_idx_m.lookup(target) is .Some(ti) && ti != 0u64 {
+                let ps = f.blocks[ti].params
+                let n = if args.len() < ps.len() { args.len() } else { ps.len() }
+                for k in 0u64..n {
+                    let pv = ps[k].val
+                    let prev = bp_inc_m.lookup(pv) ?? []
+                    prev.push(args[k])
+                    bp_inc_m.insert(pv, move prev)
+                }
+            }
+        }
+    }
+    for _ in 0u64..4u64 {
+        let m_chg = false
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .BoxJsVal { dst, src } | .Narrow { dst, src, guard: .None, .. } => {
+                        if masked_i32_upper.lookup(dst) is .None {
+                            if masked_i32_upper.lookup(src) is .Some(u) {
+                                nonneg_i32_vals.insert(dst)
+                                masked_i32_upper.insert(dst, u)
+                                m_chg = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for bi in 1u64..f.blocks.len() {
+            for p in f.blocks[bi].params {
+                if masked_i32_upper.lookup(p.val) is .Some(_) { continue }
+                if bp_inc_m.lookup(p.val) is .Some(inc) && !inc.is_empty() {
+                    let max_u: i32 = 0
+                    let all_m = true
+                    for a in inc {
+                        match masked_i32_upper.lookup(a) {
+                            .Some(u) => { if u > max_u { max_u = u } },
+                            .None => { all_m = false; break },
+                        }
+                    }
+                    if all_m {
+                        nonneg_i32_vals.insert(p.val)
+                        masked_i32_upper.insert(p.val, max_u)
+                        m_chg = true
+                    }
+                }
+            }
+        }
+        if !m_chg { break }
+    }
+
+    // Track exact shape sets (1..=8) for candidate struct arrays (both `.Struct` and `.Dynamic`).
+    if !arr_struct_cand.is_empty() {
+        for blk in f.blocks {
+            for inst in blk.insts {
+                let write_pair: Option<(u64, u64)> = match inst {
+                    .ArraySet { arr, val, .. } => .Some((arr, val)),
+                    .ArrayPush { arr, val, .. } => .Some((arr, val)),
+                    .IcSetElem { obj, val, .. } => .Some((obj, val)),
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        if name_id < m.strings.len() && m.strings[name_id] == "push" && args.len() == 1u64 {
+                            .Some((recv, args[0]))
+                        } else {
+                            if arr_struct_cand.contains(recv) { arr_struct_bad.insert(recv) }
+                            .None
+                        }
+                    },
+                    _ => .None,
+                }
+                if write_pair is .Some((arr, val)) && arr_struct_cand.contains(arr) {
+                    match new_aot_obj_shape.lookup(val) {
+                        .Some(sid) => {
+                            let existing = arr_struct_shapes.lookup(arr) ?? []
+                            let has_sid = for s in existing {
+                                if s == sid { break true }
+                            } else { false }
+                            if !has_sid {
+                                if existing.len() >= 8u64 {
+                                    arr_struct_bad.insert(arr)
+                                } else {
+                                    let next = existing.clone()
+                                    next.push(sid)
+                                    arr_struct_shapes.insert(arr, move next)
+                                }
+                            }
+                            array_has_write.insert(arr)
+                        },
+                        .None => {
+                            arr_struct_bad.insert(arr)
+                        },
+                    }
+                }
             }
         }
     }
@@ -1887,7 +2115,10 @@ priv fn opt_col_tier_and_refine_arrays(
                             aelem
                         }
                         let ktv = info.val_tv.lookup(key) ?? dyn_tv
-                        let key_ok = key != obj && opt_col_is_proven_numeric(ktv) && nonneg_i32_vals.contains(key)
+                        let key_ok = key != obj && (
+                            (opt_col_is_proven_numeric(ktv) && nonneg_i32_vals.contains(key))
+                            || masked_i32_upper.lookup(key) is .Some(_)
+                        )
                         let tv_opt: Option<SsaTypedVal> = if arr_proto_safe && key_ok {
                             opt_col_pick_array_get_tv(m, f, dst, tv, eff_elem, obj, bi, ii, key, const_i32_vals, info.constraints)
                         } else {
@@ -2006,16 +2237,28 @@ priv fn opt_col_tier_and_refine_arrays(
                 }
 
                 if elem == .Dynamic && cand_arrays.contains(dst) && !array_disqualified.contains(dst) && array_has_write.contains(dst) {
-                    if array_elem_acc.lookup(dst) is .Some(inferred) {
-                        if inferred != .Dynamic {
-                            let new_tv = SsaTypedVal { ty: .Array { elem: inferred }, prov: .Proven, rc: .Owned }
-                            if opt_col_dst_compatible(m, f, dst, new_tv, info.constraints) {
-                                new_elem = inferred
-                                info.val_tv.insert(dst, new_tv)
-                                stats.array_ops_specialized += 1u64
+                    if array_elem_acc.lookup(dst) is .Some(inferred) && inferred != .Dynamic {
+                        let new_tv = SsaTypedVal { ty: .Array { elem: inferred }, prov: .Proven, rc: .Owned }
+                        if opt_col_dst_compatible(m, f, dst, new_tv, info.constraints) {
+                            new_elem = inferred
+                            info.val_tv.insert(dst, new_tv)
+                            stats.array_ops_specialized += 1u64
+                        }
+                    } else if !arr_struct_bad.contains(dst) {
+                        if arr_struct_shapes.lookup(dst) is .Some(shapes) && !shapes.is_empty() && shapes.len() <= 8u64 {
+                            let s0 = shapes[0]
+                            new_elem = .Struct { shape_id: s0 }
+                            if shapes.len() == 1u64 {
+                                let new_tv = SsaTypedVal { ty: .Array { elem: new_elem }, prov: .Proven, rc: .Owned }
+                                if opt_col_dst_compatible(m, f, dst, new_tv, info.constraints) {
+                                    info.val_tv.insert(dst, new_tv)
+                                }
                             }
+                            stats.array_ops_specialized += 1u64
                         }
                     }
+                } else if elem == .Dynamic {
+                    let _ = dst
                 }
 
                 if new_tier == .RequestArena {
@@ -2792,6 +3035,9 @@ pub fn opt_collections_module(
                 }
                 if any_obj_cand {
                     opt_col_lower_arena_objects(out, mut out.functions[fi], fresh_esc, mut stats)
+                    let fcur = out.functions[fi].clone()
+                    opt_col_lower_arena_object_graph(out, mut fcur, mg, fresh_esc, mut stats)
+                    out.functions[fi] = move fcur
                 }
             }
         }

@@ -2551,6 +2551,168 @@ priv fn opt_inline_sweep_scalarized_closures(
     }
 }
 
+/// Iteratively merge any non-entry block `B` with exact single normal predecessor
+/// `P` (`P != B`, zero exception predecessors into `B`, matching `unwind_target`,
+/// and `P.term` is unconditional `.Br { target: B.id, args }`).
+/// Appends `B.insts` into `P`, adopts `B.term`, and substitutes
+/// `B.params[k].val -> args[k]` across `f`.
+priv fn opt_inline_merge_single_pred_blocks(mut f: SsaFunc) {
+    let max_iters = f.blocks.len() * 2u64 + 16u64
+    let empty_nm: Map<u64, u64> = Map.new()
+    let empty_bm: Map<u64, u64> = Map.new()
+
+    for _iter in 0u64..max_iters {
+        let n = f.blocks.len()
+        if n <= 1u64 { break }
+
+        let bb_idx: Map<u64, u64> = Map.new()
+        let pred_count: Vec<u64> = []
+        let exc_count: Vec<u64> = []
+        let single_pred: Vec<u64> = []
+        for i in 0u64..n {
+            bb_idx.insert(f.blocks[i].id, i)
+            pred_count.push(0u64)
+            exc_count.push(0u64)
+            single_pred.push(0u64)
+        }
+        for i in 0u64..n {
+            if f.blocks[i].unwind_target is .Some(ut) {
+                if bb_idx.lookup(ut) is .Some(ti) { exc_count[ti] += 1u64 }
+            }
+            match f.blocks[i].term {
+                .Br { target, .. } => {
+                    if bb_idx.lookup(target) is .Some(ti) {
+                        pred_count[ti] += 1u64
+                        single_pred[ti] = i
+                    }
+                },
+                .CondBr { then_bb, else_bb, .. } => {
+                    if bb_idx.lookup(then_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+                    if bb_idx.lookup(else_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+                },
+                .Switch { cases, default_bb, .. } => {
+                    for c in cases {
+                        if bb_idx.lookup(c.target) is .Some(ti) { pred_count[ti] += 1u64 }
+                    }
+                    if bb_idx.lookup(default_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+                },
+                .Invoke { normal_bb, unwind_bb, .. } => {
+                    if bb_idx.lookup(normal_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+                    if bb_idx.lookup(unwind_bb) is .Some(ti) { exc_count[ti] += 1u64 }
+                },
+                .Ret { .. } | .Throw { .. } | .Unreachable => {},
+            }
+        }
+
+        let val_tv = opt_inline_val_tv_map(f)
+        let rc_uses: Set<u64> = Set.new()
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .RcFree { src } | .RcDup { src, .. } => { rc_uses.insert(src) },
+                    _ => {},
+                }
+            }
+        }
+
+        let merged = false
+        for bi in 1u64..n {
+            if pred_count[bi] != 1u64 || exc_count[bi] != 0u64 { continue }
+            let pi = single_pred[bi]
+            if pi == bi { continue }
+            if f.blocks[pi].unwind_target != f.blocks[bi].unwind_target { continue }
+            let args = match f.blocks[pi].term {
+                .Br { target, args } if target == f.blocks[bi].id => args,
+                _ => continue,
+            }
+            if args.len() != f.blocks[bi].params.len() { continue }
+
+            // Build param substitution and verify RC safety before committing.
+            let b_param_vals: Set<u64> = Set.new()
+            for p in f.blocks[bi].params { b_param_vals.insert(p.val) }
+            let subst: Map<u64, u64> = Map.new()
+            let safe = true
+            for k in 0u64..args.len() {
+                let p = f.blocks[bi].params[k]
+                let av = args[k]
+                if p.val == av || b_param_vals.contains(av) {
+                    safe = false
+                    break
+                }
+                if val_tv.lookup(av) is .Some(atv) {
+                    if atv.rc == .Unboxed && rc_uses.contains(p.val) {
+                        safe = false
+                        break
+                    }
+                    if p.rc == .Owned && atv.rc == .Borrowed {
+                        safe = false
+                        break
+                    }
+                    if p.rc == .Unboxed && atv.rc != .Unboxed {
+                        safe = false
+                        break
+                    }
+                }
+                subst.insert(p.val, av)
+            }
+            if !safe { continue }
+
+            // Append B.insts to P, adopt B.term, remove B, and substitute params across f.
+            let merged_insts = f.blocks[pi].insts.clone()
+            for inst in f.blocks[bi].insts {
+                merged_insts.push(inst.clone())
+            }
+            let merged_term = f.blocks[bi].term.clone()
+            f.blocks[pi].insts = move merged_insts
+            f.blocks[pi].term = move merged_term
+
+            let next_blocks: Vec<SsaBlock> = []
+            for i in 0u64..n {
+                if i != bi {
+                    next_blocks.push(opt_inline_clone_block(f.blocks[i]))
+                }
+            }
+            f.blocks = move next_blocks
+
+            if !subst.is_empty() {
+                for i in 0u64..f.blocks.len() {
+                    let remapped: Vec<SsaInst> = []
+                    for inst in f.blocks[i].insts {
+                        remapped.push(opt_remap_inst(inst, subst, empty_nm, .None, 0u64))
+                    }
+                    f.blocks[i].insts = move remapped
+                    f.blocks[i].term = opt_remap_term(f.blocks[i].term, subst, empty_nm, empty_bm, false)
+                }
+            }
+            merged = true
+            break
+        }
+        if !merged { break }
+    }
+
+    // Renumber remaining block IDs densely `0..f.blocks.len()` so downstream
+    // passes that allocate new block IDs starting from `blocks.len()` never collide.
+    let needs_renum = for i in 0u64..f.blocks.len() {
+        if f.blocks[i].id != i { break true }
+    } else { false }
+    if needs_renum {
+        let bb_map: Map<u64, u64> = Map.new()
+        for i in 0u64..f.blocks.len() {
+            bb_map.insert(f.blocks[i].id, i)
+        }
+        let empty_vm: Map<u64, u64> = Map.new()
+        for i in 0u64..f.blocks.len() {
+            f.blocks[i].id = i
+            if f.blocks[i].unwind_target is .Some(ut) {
+                if bb_map.lookup(ut) is .Some(nut) {
+                    f.blocks[i].unwind_target = .Some(nut)
+                }
+            }
+            f.blocks[i].term = opt_remap_term(f.blocks[i].term, empty_vm, empty_nm, bb_map, true)
+        }
+    }
+}
+
 /// Run closure devirtualization, Tier-2 flat env lowering, benefit-weighted SCC
 /// helper inlining, and closure scalarization over `m`. Preserves `verify_ssa_module(out).is_empty()`.
 pub fn opt_inline_module(
@@ -2627,6 +2789,12 @@ pub fn opt_inline_module(
     // 4. Closure scalarization: prune dead capture params and sweep dead MakeClosure allocations.
     opt_inline_prune_dead_captures(mut out, mut scalarized_candidates)
     opt_inline_sweep_scalarized_closures(mut out, mut scalarized_candidates, mut stats)
+
+    // 5. Collapse single-predecessor unconditional `Br` blocks created by inlining so
+    //    block-parameter `dyn.D.O` boundaries do not erase proven types/unions.
+    for fi in 0..out.functions.len() {
+        opt_inline_merge_single_pred_blocks(mut out.functions[fi])
+    }
 
     if used_async_ic_elem && out.ic_site_count == 0u32 {
         out.ic_site_count = 1u32

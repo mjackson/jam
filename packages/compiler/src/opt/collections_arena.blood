@@ -1065,6 +1065,1065 @@ fn opt_col_lower_arena_objects(
     f.next_val = next_val
 }
 
+// ---- Pass 4b: Whole-graph Tier-2 JamArena struct promotion (mono + poly + unions) ----
+
+priv fn opt_ag_uf_find(mut parent: Map<u64, u64>, x: u64) -> u64 {
+    let cur = x
+    for _ in 0u64..64u64 {
+        match parent.lookup(cur) {
+            .Some(p) if p != cur => { cur = p },
+            _ => { break },
+        }
+    }
+    cur
+}
+
+priv fn opt_ag_uf_union(mut parent: Map<u64, u64>, a: u64, b: u64) {
+    let ra = opt_ag_uf_find(mut parent, a)
+    let rb = opt_ag_uf_find(mut parent, b)
+    if ra != rb {
+        if ra < rb { parent.insert(rb, ra) } else { parent.insert(ra, rb) }
+    }
+}
+
+priv fn opt_ag_merge_shapes(dst: Vec<u64>, src: Vec<u64>) -> Option<Vec<u64>> {
+    let out = dst.clone()
+    for s in src {
+        let seen = for e in out {
+            if e == s { break true }
+        } else { false }
+        if !seen {
+            if out.len() >= 8u64 { return .None }
+            out.push(s)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn opt_ag_shape_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = for y in b {
+            if x == y { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn opt_ag_shape_field(m: SsaModule, sid: u64, fname: str) -> Option<(u32, u8)> {
+    if sid >= m.shapes.len() { return .None }
+    let sh = m.shapes[sid]
+    for fi in 0u64..sh.fields.len() {
+        let fd = sh.fields[fi]
+        if fd.name_id < m.strings.len() && m.strings[fd.name_id] == fname {
+            return .Some((fi.to_u32(), fd.kind_tag))
+        }
+    }
+    .None
+}
+
+priv fn opt_ag_find_nonneg_ivs(f: SsaFunc, const_i32: Map<u64, i32>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let bb_idx: Map<u64, u64> = Map.new()
+    for bi in 0u64..f.blocks.len() { bb_idx.insert(f.blocks[bi].id, bi) }
+
+    // Map BinOp(.Add, lhs, rhs) so we can verify single-step `iv + 1`.
+    let add_defs: Map<u64, (u64, u64)> = Map.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .BinOp { dst, op: .Add, lhs, rhs, .. } {
+                add_defs.insert(dst, (lhs, rhs))
+            }
+        }
+    }
+
+    // Collect incoming args for every non-entry block param.
+    let incoming: Map<u64, Vec<u64>> = Map.new()
+    for blk in f.blocks {
+        match blk.term {
+            .Br { target, args } => {
+                if bb_idx.lookup(target) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if args.len() < ps.len() { args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = incoming.lookup(pv) ?? []
+                        prev.push(args[k])
+                        incoming.insert(pv, move prev)
+                    }
+                }
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if then_args.len() < ps.len() { then_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = incoming.lookup(pv) ?? []
+                        prev.push(then_args[k])
+                        incoming.insert(pv, move prev)
+                    }
+                }
+                if bb_idx.lookup(else_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if else_args.len() < ps.len() { else_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = incoming.lookup(pv) ?? []
+                        prev.push(else_args[k])
+                        incoming.insert(pv, move prev)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    for bi in 1u64..f.blocks.len() {
+        for p in f.blocks[bi].params {
+            let args = incoming.lookup(p.val) ?? []
+            if args.len() != 2u64 { continue }
+            let ok = false
+            for slot in 0u64..2u64 {
+                let init_v = args[slot]
+                let step_v = args[1u64 - slot]
+                if const_i32.lookup(init_v) is .Some(iv0) && iv0 >= 0 {
+                    if add_defs.lookup(step_v) is .Some((a, b)) {
+                        let is_plus_one = (a == p.val && const_i32.lookup(b) == .Some(1))
+                            || (b == p.val && const_i32.lookup(a) == .Some(1))
+                        if is_plus_one { ok = true }
+                    }
+                }
+            }
+            if ok { out.insert(p.val) }
+        }
+    }
+    out
+}
+
+priv fn opt_ag_i32_range(
+    val: u64,
+    val_tv: Map<u64, SsaTypedVal>,
+    const_i32: Map<u64, i32>,
+    nonneg_ivs: Set<u64>,
+    binops: Map<u64, (SsaBinOp, u64, u64)>,
+    narrows: Map<u64, u64>,
+    bp_incoming: Map<u64, Vec<u64>>,
+    depth: u64,
+) -> Option<(i64, i64)> {
+    if depth > 6u64 { return .None }
+    if const_i32.lookup(val) is .Some(cv) {
+        let v = cv.to_i64()
+        return .Some((v, v))
+    }
+    if narrows.lookup(val) is .Some(src) {
+        if opt_ag_i32_range(src, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, depth + 1u64) is .Some(r) {
+            return .Some(r)
+        }
+    }
+    if binops.lookup(val) is .Some((op, lhs, rhs)) {
+        match op {
+            .BitOr | .BitXor | .Shl | .Shr => {
+                // JS ToInt32 ops always produce an exact signed 32-bit integer.
+                return .Some((-2147483648, 2147483647))
+            },
+            .BitAnd => {
+                let lm = const_i32.lookup(lhs)
+                let rm = const_i32.lookup(rhs)
+                return match (lm, rm) {
+                    (.Some(lv), .Some(rv)) if lv >= 0 && rv >= 0 => .Some((0, (if lv < rv { lv } else { rv }).to_i64())),
+                    (.Some(lv), _) if lv >= 0 => .Some((0, lv.to_i64())),
+                    (_, .Some(rv)) if rv >= 0 => .Some((0, rv.to_i64())),
+                    _ => .Some((-2147483648, 2147483647)),
+                }
+            },
+            .Mod => {
+                if nonneg_ivs.contains(lhs) {
+                    if const_i32.lookup(rhs) is .Some(d) && d > 0 {
+                        return .Some((0, d.to_i64() - 1))
+                    }
+                }
+            },
+            .Add => {
+                if opt_ag_i32_range(lhs, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, depth + 1u64) is .Some((l0, l1)) {
+                    if opt_ag_i32_range(rhs, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, depth + 1u64) is .Some((r0, r1)) {
+                        let lo = l0 + r0
+                        let hi = l1 + r1
+                        if lo >= -2147483648 && hi <= 2147483647 {
+                            return .Some((lo, hi))
+                        }
+                    }
+                }
+            },
+            .Sub => {
+                if opt_ag_i32_range(lhs, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, depth + 1u64) is .Some((l0, l1)) {
+                    if opt_ag_i32_range(rhs, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, depth + 1u64) is .Some((r0, r1)) {
+                        let lo = l0 - r1
+                        let hi = l1 - r0
+                        if lo >= -2147483648 && hi <= 2147483647 {
+                            return .Some((lo, hi))
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if bp_incoming.lookup(val) is .Some(inc) && !inc.is_empty() && inc.len() <= 4u64 {
+        let lo: i64 = 2147483647
+        let hi: i64 = -2147483648
+        let all_ok = true
+        for a in inc {
+            match opt_ag_i32_range(a, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, depth + 1u64) {
+                .Some((a0, a1)) => {
+                    if a0 < lo { lo = a0 }
+                    if a1 > hi { hi = a1 }
+                },
+                .None => { all_ok = false; break },
+            }
+        }
+        if all_ok && lo <= hi { return .Some((lo, hi)) }
+    }
+    if val_tv.lookup(val) is .Some(tv) && tv.prov == .Proven && tv.ty == .I32 {
+        return .Some((-2147483648, 2147483647))
+    }
+    .None
+}
+
+priv fn opt_ag_write_val_ok(
+    kind_tag: u8,
+    val: u64,
+    val_tv: Map<u64, SsaTypedVal>,
+    const_i32: Map<u64, i32>,
+    nonneg_ivs: Set<u64>,
+    binops: Map<u64, (SsaBinOp, u64, u64)>,
+    narrows: Map<u64, u64>,
+    bp_incoming: Map<u64, Vec<u64>>,
+) -> bool {
+    let vtv = val_tv.lookup(val) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    match kind_tag {
+        0u8 => vtv.prov == .Proven && vtv.ty == .Bool,
+        1u8 => opt_ag_i32_range(val, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) is .Some(_),
+        2u8 => vtv.prov == .Proven && (vtv.ty == .F64 || vtv.ty == .I32),
+        3u8 => vtv.prov == .Proven && vtv.ty == .Str,
+        _ => false,
+    }
+}
+
+priv fn opt_ag_ensure_const_i32(
+    mut block0_consts: Vec<(u64, i32)>,
+    mut const_i32_by_val: Map<i32, u64>,
+    mut next_val: u64,
+    v: i32,
+) -> u64 {
+    if const_i32_by_val.lookup(v) is .Some(existing) {
+        return existing
+    }
+    let id = next_val
+    next_val += 1u64
+    const_i32_by_val.insert(v, id)
+    block0_consts.push((id, v))
+    id
+}
+
+/// Whole-graph Tier-2 `JamArena` struct promotion for closed-world connected
+/// components of `.NoEscape` `NewAotObject`s, `.RequestArena` `.Struct` arrays,
+/// and block-param phis carrying strictly those arena structs (1..=8 shapes).
+fn opt_col_lower_arena_object_graph(
+    m: SsaModule,
+    mut f: SsaFunc,
+    mg: OptColModGlobals,
+    esc_db: EscapeDb,
+    mut stats: OptCollectionsStats,
+) {
+    if opt_has_suspend_or_eval(f) { return }
+    if !opt_col_array_proto_safe(m, mg) { return }
+    if esc_db.fn_summaries.lookup(f.id) is .None { return }
+
+    // 1. Gather basic value facts.
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let const_i32: Map<u64, i32> = Map.new()
+    let const_i32_by_val: Map<i32, u64> = Map.new()
+    let binops: Map<u64, (SsaBinOp, u64, u64)> = Map.new()
+    let narrows: Map<u64, u64> = Map.new()
+    let bb_idx: Map<u64, u64> = Map.new()
+    let next_val = f.next_val
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        bb_idx.insert(blk.id, bi)
+        for p in blk.params {
+            if p.val >= next_val { next_val = p.val + 1u64 }
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in blk.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d >= next_val { next_val = d + 1u64 }
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+            match inst {
+                .ConstI32 { dst, val } => {
+                    const_i32.insert(dst, val)
+                    if bi == 0u64 && const_i32_by_val.lookup(val) is .None {
+                        const_i32_by_val.insert(val, dst)
+                    }
+                },
+                .BinOp { dst, op, lhs, rhs, .. } => {
+                    binops.insert(dst, (op, lhs, rhs))
+                },
+                .Narrow { dst, src, guard: .None, .. } | .BoxJsVal { dst, src } => {
+                    narrows.insert(dst, src)
+                },
+                _ => {},
+            }
+        }
+        if blk.term is .Invoke { dst, tv, .. } {
+            if dst >= next_val { next_val = dst + 1u64 }
+            val_tv.insert(dst, tv)
+        }
+    }
+
+    // 2. Seed `.NoEscape` NewAotObject roots (plain scalar/str fields only: kind_tag <= 3)
+    //    and `.RequestArena` `.Struct` arrays defined in entry block 0.
+    let obj_defs: Map<u64, (u64, u64, u64)> = Map.new() // dst -> (bi, ii, shape_id)
+    let obj_list: Vec<u64> = []
+    let arr_min_len: Map<u64, u64> = Map.new()
+    let arr_list: Vec<u64> = []
+    let arr_elem_shapes: Map<u64, Vec<u64>> = Map.new()
+    let val_shapes: Map<u64, Vec<u64>> = Map.new()
+    let val_list: Vec<u64> = []
+    let uf: Map<u64, u64> = Map.new()
+    let bad_nodes: Set<u64> = Set.new()
+    let any_heap_root = false
+
+    for bi in 0u64..f.blocks.len() {
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii] {
+                .NewAotObject { dst, shape_id, tier } => {
+                    if shape_id >= m.shapes.len() || m.shapes[shape_id].byte_size == 0u32 { continue }
+                    let fields_ok = for fd in m.shapes[shape_id].fields {
+                        if fd.kind_tag > 3u8 { break false }
+                    } else { true }
+                    if !fields_ok { continue }
+                    // Closed-world plain-field structs (kind_tag <= 3) are proven non-escaping
+                    // by step 4's exhaustive component use check below (avoids false GlobalEscape
+                    // from IPA's conservative `load_edge` across scalar `ic.get` into `call.indirect`).
+                    let esc_ok = if tier == .RequestArena {
+                        true
+                    } else {
+                        fields_ok || match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
+                            .Some(ai) => ai.state == .NoEscape,
+                            .None => false,
+                        }
+                    }
+                    if !esc_ok { continue }
+                    obj_defs.insert(dst, (bi, ii, shape_id))
+                    obj_list.push(dst)
+                    val_shapes.insert(dst, [shape_id])
+                    val_list.push(dst)
+                    uf.insert(dst, dst)
+                    if tier == .QuickJsHeap { any_heap_root = true }
+                },
+                .ArrayNew { dst, elem: .Struct { .. }, tier: .RequestArena, .. } => {
+                    if bi == 0u64 {
+                        arr_min_len.insert(dst, 0u64)
+                        arr_list.push(dst)
+                        arr_elem_shapes.insert(dst, [])
+                        uf.insert(dst, dst)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if !any_heap_root { return }
+
+    // Count guaranteed entry-block pushes for each candidate arena struct array.
+    if !arr_min_len.is_empty() && !f.blocks.is_empty() {
+        for inst in f.blocks[0].insts {
+            if inst is .ArrayPush { arr, .. } {
+                if arr_min_len.lookup(arr) is .Some(n) {
+                    arr_min_len.insert(arr, n + 1u64)
+                }
+            }
+        }
+    }
+
+    let nonneg_ivs = opt_ag_find_nonneg_ivs(f, const_i32)
+
+    // Collect incoming args for all non-entry block params.
+    let bp_incoming: Map<u64, Vec<u64>> = Map.new()
+    for blk in f.blocks {
+        match blk.term {
+            .Br { target, args } => {
+                if bb_idx.lookup(target) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if args.len() < ps.len() { args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_incoming.lookup(pv) ?? []
+                        prev.push(args[k])
+                        bp_incoming.insert(pv, move prev)
+                    }
+                }
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if then_args.len() < ps.len() { then_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_incoming.lookup(pv) ?? []
+                        prev.push(then_args[k])
+                        bp_incoming.insert(pv, move prev)
+                    }
+                }
+                if bb_idx.lookup(else_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if else_args.len() < ps.len() { else_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_incoming.lookup(pv) ?? []
+                        prev.push(else_args[k])
+                        bp_incoming.insert(pv, move prev)
+                    }
+                }
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    if bb_idx.lookup(sc.target) is .Some(ti) && ti != 0u64 {
+                        let ps = f.blocks[ti].params
+                        let n = if sc.args.len() < ps.len() { sc.args.len() } else { ps.len() }
+                        for k in 0u64..n {
+                            let pv = ps[k].val
+                            let prev = bp_incoming.lookup(pv) ?? []
+                            prev.push(sc.args[k])
+                            bp_incoming.insert(pv, move prev)
+                        }
+                    }
+                }
+                if bb_idx.lookup(default_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if default_args.len() < ps.len() { default_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_incoming.lookup(pv) ?? []
+                        prev.push(default_args[k])
+                        bp_incoming.insert(pv, move prev)
+                    }
+                }
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if normal_args.len() < ps.len() { normal_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_incoming.lookup(pv) ?? []
+                        prev.push(normal_args[k])
+                        bp_incoming.insert(pv, move prev)
+                    }
+                }
+                if bb_idx.lookup(unwind_bb) is .Some(ti) && ti != 0u64 {
+                    let ps = f.blocks[ti].params
+                    let n = if unwind_args.len() < ps.len() { unwind_args.len() } else { ps.len() }
+                    for k in 0u64..n {
+                        let pv = ps[k].val
+                        let prev = bp_incoming.lookup(pv) ?? []
+                        prev.push(unwind_args[k])
+                        bp_incoming.insert(pv, move prev)
+                    }
+                }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+
+    // Track guarded `IsShape` checks & their `Narrow` aliases (for single-shape arena structs
+    // where `opt_shapes` already ran after `opt_inline` merged blocks).
+    let shape_guards: Map<u64, (u64, u64)> = Map.new() // guard_dst -> (src, shape_id)
+    let guard_narrows: Map<u64, (u64, u64)> = Map.new() // narrow_dst -> (src, guard_dst)
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .TypeGuard { dst, src, kind: .IsShape { shape_id } } {
+                shape_guards.insert(dst, (src, shape_id))
+            } else if inst is .Narrow { dst, src, guard: .Some(g), .. } {
+                guard_narrows.insert(dst, (src, g))
+            }
+        }
+    }
+
+    // 3. Bounded fixpoint: build closed-world connected components & exact shape sets.
+    let drop_rc_dups: Map<u64, u64> = Map.new() // dst -> src
+    let dup_list: Vec<(u64, u64)> = []
+    let fold_true_guards: Set<u64> = Set.new()
+    for _iter in 0u64..16u64 {
+        let changed = false
+        for blk in f.blocks {
+            for p in blk.params {
+                if bp_incoming.lookup(p.val) is .Some(args) && !args.is_empty() {
+                    let any_in = for a in args {
+                        if val_shapes.lookup(a) is .Some(_) { break true }
+                    } else { false }
+                    if any_in {
+                        let all_in = for a in args {
+                            if val_shapes.lookup(a) is .None { break false }
+                        } else { true }
+                        if !all_in {
+                            // Defer poisoning until after the fixpoint converges so upstream
+                            // phi chains (e.g. bb11 -> bb8 -> bb5) populate cleanly first.
+                            continue
+                        }
+                        let merged: Vec<u64> = []
+                        let ok = true
+                        for a in args {
+                            if val_shapes.lookup(a) is .Some(s) {
+                                match opt_ag_merge_shapes(merged, s) {
+                                    .Some(nm) => { merged = move nm },
+                                    .None => { ok = false; break },
+                                }
+                            }
+                        }
+                        if !ok || merged.is_empty() {
+                            for a in args { bad_nodes.insert(a) }
+                            continue
+                        }
+                        if uf.lookup(p.val) is .None { uf.insert(p.val, p.val) }
+                        for a in args { opt_ag_uf_union(mut uf, p.val, a) }
+                        let was_new = val_shapes.lookup(p.val) is .None
+                        let prev = val_shapes.lookup(p.val) ?? []
+                        if was_new || !opt_ag_shape_eq(prev, merged) {
+                            if was_new { val_list.push(p.val) }
+                            val_shapes.insert(p.val, move merged)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            for inst in blk.insts {
+                match inst {
+                    .ArrayPush { arr, val, .. } | .ArraySet { arr, val, .. } => {
+                        if arr_min_len.lookup(arr) is .Some(_) {
+                            match val_shapes.lookup(val) {
+                                .Some(vs) => {
+                                    opt_ag_uf_union(mut uf, arr, val)
+                                    let prev = arr_elem_shapes.lookup(arr) ?? []
+                                    match opt_ag_merge_shapes(prev, vs) {
+                                        .Some(nm) => {
+                                            if !opt_ag_shape_eq(prev, nm) {
+                                                arr_elem_shapes.insert(arr, move nm)
+                                                changed = true
+                                            }
+                                        },
+                                        .None => {
+                                            bad_nodes.insert(arr)
+                                            bad_nodes.insert(val)
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    bad_nodes.insert(arr)
+                                },
+                            }
+                        }
+                    },
+                    .ArrayGet { dst, arr, idx, .. } => {
+                        if arr_min_len.lookup(arr) is .Some(mlen) {
+                            let es = arr_elem_shapes.lookup(arr) ?? []
+                            if !es.is_empty() {
+                                let ib = match opt_ag_i32_range(idx, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) {
+                                    .Some((lo, hi)) => lo >= 0 && hi.to_u64() < mlen,
+                                    .None => false,
+                                }
+                                if !ib {
+                                    bad_nodes.insert(arr)
+                                    continue
+                                }
+                                if uf.lookup(dst) is .None { uf.insert(dst, dst) }
+                                opt_ag_uf_union(mut uf, dst, arr)
+                                let was_new = val_shapes.lookup(dst) is .None
+                                let prev = val_shapes.lookup(dst) ?? []
+                                if was_new || !opt_ag_shape_eq(prev, es) {
+                                    if was_new { val_list.push(dst) }
+                                    val_shapes.insert(dst, es.clone())
+                                    changed = true
+                                }
+                            }
+                        }
+                    },
+                    .Narrow { dst, src, guard, .. } => {
+                        if val_shapes.lookup(src) is .Some(ss) {
+                            let guard_ok = match guard {
+                                .None => true,
+                                .Some(g) => match shape_guards.lookup(g) {
+                                    .Some((gsrc, gsid)) => gsrc == src && ss.len() == 1u64 && ss[0] == gsid,
+                                    .None => false,
+                                },
+                            }
+                            if !guard_ok {
+                                bad_nodes.insert(src)
+                                continue
+                            }
+                            if guard is .Some(g) {
+                                fold_true_guards.insert(g)
+                                if drop_rc_dups.lookup(dst) is .None {
+                                    drop_rc_dups.insert(dst, src)
+                                    dup_list.push((dst, src))
+                                }
+                            }
+                            if uf.lookup(dst) is .None { uf.insert(dst, dst) }
+                            opt_ag_uf_union(mut uf, dst, src)
+                            let was_new = val_shapes.lookup(dst) is .None
+                            let prev = val_shapes.lookup(dst) ?? []
+                            if was_new || !opt_ag_shape_eq(prev, ss) {
+                                if was_new { val_list.push(dst) }
+                                val_shapes.insert(dst, ss.clone())
+                                changed = true
+                            }
+                        }
+                    },
+                    .RcDup { dst, src } => {
+                        if val_shapes.lookup(src) is .Some(ss) {
+                            if uf.lookup(dst) is .None { uf.insert(dst, dst) }
+                            opt_ag_uf_union(mut uf, dst, src)
+                            if drop_rc_dups.lookup(dst) is .None {
+                                drop_rc_dups.insert(dst, src)
+                                dup_list.push((dst, src))
+                            }
+                            let was_new = val_shapes.lookup(dst) is .None
+                            let prev = val_shapes.lookup(dst) ?? []
+                            if was_new || !opt_ag_shape_eq(prev, ss) {
+                                if was_new { val_list.push(dst) }
+                                val_shapes.insert(dst, ss.clone())
+                                changed = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    // After convergence, poison any graph value that flows into a mixed phi
+    // (where some sibling incoming arg is not a proven graph value).
+    for blk in f.blocks {
+        for p in blk.params {
+            if bp_incoming.lookup(p.val) is .Some(args) && !args.is_empty() {
+                let any_in = for a in args {
+                    if val_shapes.lookup(a) is .Some(_) { break true }
+                } else { false }
+                if any_in {
+                    let all_in = for a in args {
+                        if val_shapes.lookup(a) is .None { break false }
+                    } else { true }
+                    if !all_in || val_shapes.lookup(p.val) is .None {
+                        for a in args {
+                            if val_shapes.lookup(a) is .Some(_) { bad_nodes.insert(a) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check that every graph array has at least one element shape (and no bad nodes).
+    for arr in arr_list {
+        let es = arr_elem_shapes.lookup(arr) ?? []
+        if es.is_empty() { bad_nodes.insert(arr) }
+    }
+
+    // 4. Validate every single use of every value in `val_shapes` across `f`.
+    // Record rewrites to apply once surviving components are known.
+    let get_rewrites: Map<u64, (u64, Vec<u64>, Vec<(u32, u8)>, SsaTypedVal)> = Map.new() // dst -> (obj, sids, pairs, tv)
+    let set_rewrites: Vec<(u64, u64, u64, u64, Vec<u64>, Vec<(u32, u8)>)> = [] // (bi, ii, obj, val, sids, pairs)
+
+    for bi in 0u64..f.blocks.len() {
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            match inst {
+                .ArrayPush { arr, val, .. } | .ArraySet { arr, val, .. } => {
+                    if val_shapes.lookup(val) is .Some(_) {
+                        if arr_min_len.lookup(arr) is .None {
+                            bad_nodes.insert(val)
+                        }
+                    }
+                    if val_shapes.lookup(arr) is .Some(_) { bad_nodes.insert(arr) }
+                    if inst is .ArraySet { idx, .. } && val_shapes.lookup(idx) is .Some(_) { bad_nodes.insert(idx) }
+                },
+                .ArrayGet { arr, idx, .. } => {
+                    if val_shapes.lookup(arr) is .Some(_) { bad_nodes.insert(arr) }
+                    if val_shapes.lookup(idx) is .Some(_) { bad_nodes.insert(idx) }
+                },
+                .IcGet { dst, obj, name_id, tv, .. } => {
+                    if val_shapes.lookup(obj) is .Some(sids) {
+                        if name_id >= m.strings.len() || sids.is_empty() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let fname = m.strings[name_id]
+                        let matched_sids: Vec<u64> = []
+                        let matched_pairs: Vec<(u32, u8)> = []
+                        for s in sids {
+                            if opt_ag_shape_field(m, s, fname) is .Some(pair) {
+                                matched_sids.push(s)
+                                matched_pairs.push(pair)
+                            }
+                        }
+                        if matched_pairs.is_empty() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        // Missing optional field on any shape yields `undefined`, so dst must be boxed `i64`.
+                        let has_missing = matched_pairs.len() < sids.len()
+                        if has_missing && tv.prov == .Proven && tv.rc != .Owned {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        // Every matching slot's kind_tag must be compatible with `tv.ty`.
+                        let kind_ok = for (_, kt) in matched_pairs {
+                            if tv.ty != .Dynamic && !opt_col_field_kind_matches(kt, tv.ty) { break false }
+                        } else { true }
+                        if !kind_ok {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        get_rewrites.insert(dst, (obj, move matched_sids, move matched_pairs, tv))
+                    }
+                },
+                .FieldGet { dst, obj, shape_id, field_idx, tv } => {
+                    if val_shapes.lookup(obj) is .Some(sids) {
+                        if shape_id >= m.shapes.len() || field_idx.to_u64() >= m.shapes[shape_id].fields.len() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let fd = m.shapes[shape_id].fields[field_idx.to_u64()]
+                        if fd.name_id >= m.strings.len() { bad_nodes.insert(obj); continue }
+                        let fname = m.strings[fd.name_id]
+                        let matched_sids: Vec<u64> = []
+                        let matched_pairs: Vec<(u32, u8)> = []
+                        for s in sids {
+                            if opt_ag_shape_field(m, s, fname) is .Some(pair) {
+                                matched_sids.push(s)
+                                matched_pairs.push(pair)
+                            }
+                        }
+                        if matched_pairs.is_empty() { bad_nodes.insert(obj); continue }
+                        let has_missing = matched_pairs.len() < sids.len()
+                        if has_missing && tv.prov == .Proven && tv.rc != .Owned {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let kind_ok = for (_, kt) in matched_pairs {
+                            if tv.ty != .Dynamic && !opt_col_field_kind_matches(kt, tv.ty) { break false }
+                        } else { true }
+                        if !kind_ok { bad_nodes.insert(obj); continue }
+                        get_rewrites.insert(dst, (obj, move matched_sids, move matched_pairs, tv))
+                    }
+                },
+                .IcSet { obj, name_id, val, .. } => {
+                    if val_shapes.lookup(val) is .Some(_) { bad_nodes.insert(val) }
+                    if val_shapes.lookup(obj) is .Some(sids) {
+                        if name_id >= m.strings.len() || sids.is_empty() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let fname = m.strings[name_id]
+                        let matched_sids: Vec<u64> = []
+                        let matched_pairs: Vec<(u32, u8)> = []
+                        let all_have = true
+                        for s in sids {
+                            match opt_ag_shape_field(m, s, fname) {
+                                .Some(pair) => {
+                                    matched_sids.push(s)
+                                    matched_pairs.push(pair)
+                                },
+                                .None => { all_have = false; break },
+                            }
+                        }
+                        if !all_have || matched_pairs.is_empty() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let write_ok = for (_, kt) in matched_pairs {
+                            if !opt_ag_write_val_ok(kt, val, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming) {
+                                break false
+                            }
+                        } else { true }
+                        if !write_ok {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        set_rewrites.push((bi, ii, obj, val, move matched_sids, move matched_pairs))
+                    }
+                },
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    if val_shapes.lookup(val) is .Some(_) { bad_nodes.insert(val) }
+                    if val_shapes.lookup(obj) is .Some(sids) {
+                        if shape_id >= m.shapes.len() || field_idx.to_u64() >= m.shapes[shape_id].fields.len() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let fd = m.shapes[shape_id].fields[field_idx.to_u64()]
+                        if fd.name_id >= m.strings.len() { bad_nodes.insert(obj); continue }
+                        let fname = m.strings[fd.name_id]
+                        let matched_sids: Vec<u64> = []
+                        let matched_pairs: Vec<(u32, u8)> = []
+                        let all_have = true
+                        for s in sids {
+                            match opt_ag_shape_field(m, s, fname) {
+                                .Some(pair) => {
+                                    matched_sids.push(s)
+                                    matched_pairs.push(pair)
+                                },
+                                .None => { all_have = false; break },
+                            }
+                        }
+                        if !all_have || matched_pairs.is_empty() {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        let write_ok = for (_, kt) in matched_pairs {
+                            if !opt_ag_write_val_ok(kt, val, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming) {
+                                break false
+                            }
+                        } else { true }
+                        if !write_ok {
+                            bad_nodes.insert(obj)
+                            continue
+                        }
+                        set_rewrites.push((bi, ii, obj, val, move matched_sids, move matched_pairs))
+                    }
+                },
+                .TypeGuard { dst, src, kind: .IsShape { shape_id } } => {
+                    if val_shapes.lookup(src) is .Some(sids) {
+                        if sids.len() == 1u64 && sids[0] == shape_id {
+                            fold_true_guards.insert(dst)
+                        } else {
+                            bad_nodes.insert(src)
+                        }
+                    }
+                },
+                .Narrow { src, guard, .. } => {
+                    if val_shapes.lookup(src) is .Some(sids) {
+                        match guard {
+                            .None => {},
+                            .Some(g) => {
+                                let ok = match shape_guards.lookup(g) {
+                                    .Some((gsrc, gsid)) => gsrc == src && sids.len() == 1u64 && sids[0] == gsid,
+                                    .None => false,
+                                }
+                                if !ok { bad_nodes.insert(src) }
+                            },
+                        }
+                    }
+                },
+                .RcDup { .. } | .RcFree { .. } => {},
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if val_shapes.lookup(u) is .Some(_) {
+                            bad_nodes.insert(u)
+                        }
+                    }
+                },
+            }
+        }
+        // Terminator uses: only block-param edge args are allowed (already checked in fixpoint).
+        match f.blocks[bi].term {
+            .Br { .. } => {},
+            .CondBr { cond, .. } => {
+                if val_shapes.lookup(cond) is .Some(_) { bad_nodes.insert(cond) }
+            },
+            .Switch { val, .. } => {
+                if val_shapes.lookup(val) is .Some(_) { bad_nodes.insert(val) }
+            },
+            .Invoke { args, .. } => {
+                for a in args {
+                    if val_shapes.lookup(a) is .Some(_) { bad_nodes.insert(a) }
+                }
+            },
+            .Ret { val } => {
+                if val is .Some(v) && val_shapes.lookup(v) is .Some(_) { bad_nodes.insert(v) }
+            },
+            .Throw { val } => {
+                if val_shapes.lookup(val) is .Some(_) { bad_nodes.insert(val) }
+            },
+            .Unreachable => {},
+        }
+    }
+
+    // Propagate badness to entire connected components.
+    let bad_roots: Set<u64> = Set.new()
+    for bn in bad_nodes.items_view() {
+        bad_roots.insert(opt_ag_uf_find(mut uf, bn))
+    }
+
+    let promoted_objs: Set<u64> = Set.new()
+    let surviving_vals: Set<u64> = Set.new()
+    for v in val_list {
+        let r = opt_ag_uf_find(mut uf, v)
+        if !bad_roots.contains(r) {
+            surviving_vals.insert(v)
+        }
+    }
+    if surviving_vals.is_empty() { return }
+
+    let any_promoted_heap = false
+    for dst in obj_list {
+        if surviving_vals.contains(dst) {
+            if obj_defs.lookup(dst) is .Some((bi, ii, shape_id)) {
+                if f.blocks[bi].insts[ii] is .NewAotObject { tier: .QuickJsHeap, .. } {
+                    promoted_objs.insert(dst)
+                    any_promoted_heap = true
+                    let _ = shape_id
+                }
+            }
+        }
+    }
+    if !any_promoted_heap { return }
+
+    // 5. Commit promotion: flip NewAotObject tiers, rewrite field gets/sets to
+    //    direct FieldGet/FieldSet (for single-shape NewAotObject ptrs) or
+    //    SSA_INTR_ARENA_FIELD_{GET,SET}, and drop redundant RcDup/RcFree.
+    for dst in promoted_objs.items_view() {
+        if obj_defs.lookup(dst) is .Some((bi, ii, shape_id)) {
+            f.blocks[bi].insts[ii] = .NewAotObject { dst, shape_id, tier: .RequestArena }
+            stats.objects_tiered_arena += 1u64
+        }
+    }
+
+    // Build quick lookup of set rewrites by `(bi << 32) | ii`.
+    let set_map: Map<u64, (u64, u64, Vec<u64>, Vec<(u32, u8)>)> = Map.new()
+    for (bi, ii, obj, val, sids, pairs) in set_rewrites {
+        if surviving_vals.contains(obj) {
+            set_map.insert((bi << 32u64) | ii, (obj, val, sids.clone(), pairs.clone()))
+        }
+    }
+
+    let block0_consts: Vec<(u64, i32)> = []
+    let dup_subst: Map<u64, u64> = Map.new()
+    for (dst, src) in dup_list {
+        if surviving_vals.contains(src) && surviving_vals.contains(dst) {
+            dup_subst.insert(dst, src)
+        }
+    }
+
+    for bi in 0u64..f.blocks.len() {
+        let out_insts: Vec<SsaInst> = []
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            match inst {
+                .TypeGuard { dst, src, .. } if fold_true_guards.contains(dst) && surviving_vals.contains(src) => {
+                    out_insts.push(.ConstBool { dst, val: true })
+                    continue
+                },
+                .Narrow { dst, src, guard: .Some(_), .. } if dup_subst.lookup(dst) is .Some(_) && surviving_vals.contains(src) => {
+                    continue
+                },
+                .RcDup { dst, .. } if dup_subst.lookup(dst) is .Some(_) => {
+                    continue
+                },
+                .RcFree { src } if surviving_vals.contains(src) => {
+                    continue
+                },
+                .IcGet { dst, obj, .. } | .FieldGet { dst, obj, .. } if surviving_vals.contains(obj) => {
+                    if get_rewrites.lookup(dst) is .Some((robj, sids, pairs, tv)) {
+                        // Direct zero-branch FieldGet when obj is a promoted single-shape NewAotObject (`ptr`)
+                        // and dst type satisfies `ssa_verify`'s FieldTypeMismatch check.
+                        if sids.len() == 1u64 && pairs.len() == 1u64 && promoted_objs.contains(robj)
+                            && opt_col_field_kind_matches(pairs[0].1, tv.ty)
+                        {
+                            out_insts.push(.FieldGet {
+                                dst,
+                                obj: robj,
+                                shape_id: sids[0],
+                                field_idx: pairs[0].0,
+                                tv,
+                            })
+                        } else {
+                            let args: Vec<u64> = [robj]
+                            for pk in 0u64..sids.len() {
+                                args.push(opt_ag_ensure_const_i32(mut block0_consts, mut const_i32_by_val, mut next_val, sids[pk].to_i32()))
+                                args.push(opt_ag_ensure_const_i32(mut block0_consts, mut const_i32_by_val, mut next_val, pairs[pk].0.to_i32()))
+                            }
+                            out_insts.push(.IntrinsicCall {
+                                dst,
+                                intrinsic_id: SSA_INTR_ARENA_FIELD_GET,
+                                args: move args,
+                                tv,
+                            })
+                        }
+                        continue
+                    }
+                },
+                .IcSet { obj, .. } | .FieldSet { obj, .. } if surviving_vals.contains(obj) => {
+                    if set_map.lookup((bi << 32u64) | ii) is .Some((robj, rval, sids, pairs)) {
+                        let rval_ty = (val_tv.lookup(rval) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }).ty
+                        if sids.len() == 1u64 && pairs.len() == 1u64 && promoted_objs.contains(robj)
+                            && opt_col_field_kind_matches(pairs[0].1, rval_ty)
+                        {
+                            out_insts.push(.FieldSet {
+                                obj: robj,
+                                shape_id: sids[0],
+                                field_idx: pairs[0].0,
+                                val: rval,
+                            })
+                        } else {
+                            let args: Vec<u64> = [robj, rval]
+                            for pk in 0u64..sids.len() {
+                                args.push(opt_ag_ensure_const_i32(mut block0_consts, mut const_i32_by_val, mut next_val, sids[pk].to_i32()))
+                                args.push(opt_ag_ensure_const_i32(mut block0_consts, mut const_i32_by_val, mut next_val, pairs[pk].0.to_i32()))
+                            }
+                            let d = next_val; next_val += 1u64
+                            out_insts.push(.IntrinsicCall {
+                                dst: d,
+                                intrinsic_id: SSA_INTR_ARENA_FIELD_SET,
+                                args: move args,
+                                tv: SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed },
+                            })
+                        }
+                        continue
+                    }
+                },
+                _ => {},
+            }
+            out_insts.push(inst.clone())
+        }
+        f.blocks[bi].insts = move out_insts
+    }
+
+    // Substitute dropped RcDup dsts -> src.
+    if !dup_subst.is_empty() {
+        let empty_nm: Map<u64, u64> = Map.new()
+        let empty_bm: Map<u64, u64> = Map.new()
+        for bi in 0u64..f.blocks.len() {
+            let remapped: Vec<SsaInst> = []
+            for inst in f.blocks[bi].insts {
+                remapped.push(opt_remap_inst(inst, dup_subst, empty_nm, .None, 0u64))
+            }
+            f.blocks[bi].insts = move remapped
+            f.blocks[bi].term = opt_remap_term(f.blocks[bi].term, dup_subst, empty_nm, empty_bm, false)
+        }
+    }
+
+    // Prepend any newly allocated shape_id / field_idx ConstI32s to entry block 0.
+    if !block0_consts.is_empty() && !f.blocks.is_empty() {
+        let prefix: Vec<SsaInst> = []
+        for (cid, cval) in block0_consts {
+            prefix.push(.ConstI32 { dst: cid, val: cval })
+        }
+        for inst in f.blocks[0].insts {
+            prefix.push(inst.clone())
+        }
+        f.blocks[0].insts = move prefix
+    }
+
+    f.next_val = next_val
+}
+
 // ---- Pass 5: Guarded `for..of` iterator elimination on `.Array` receivers ----
 
 fn opt_col_module_has_iter_init(m: SsaModule) -> bool {
