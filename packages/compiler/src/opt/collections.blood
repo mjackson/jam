@@ -62,6 +62,7 @@ pub const SSA_INTR_ARRAY_FAST_MAP: u32 = 0x10047u32
 pub const SSA_INTR_ARRAY_FAST_FILTER: u32 = 0x10048u32
 pub const SSA_INTR_ARRAY_FAST_REDUCE: u32 = 0x10049u32
 pub const SSA_INTR_ARRAY_FAST_FOREACH: u32 = 0x1004Au32
+pub const SSA_INTR_OBJECT_KEYS: u32 = 0x10052u32
 
 const OPT_COL_INTR_GLOBAL_GET: u32 = 0x10000u32
 priv const OPT_COL_INTR_GLOBAL_SET: u32 = 0x10001u32
@@ -2351,7 +2352,7 @@ priv fn opt_col_is_recoverable_builtin_method(
             return 3u8
         }
         if ns == "Object" && opt_col_global_is_stable(mg, "Object") && method == "keys" {
-            return 3u8
+            return 4u8
         }
     }
     let rtv = info.val_tv.lookup(recv) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
@@ -2409,6 +2410,18 @@ priv fn opt_col_inst_is_math_eval_safe(
                 && ktv.prov == .Proven
                 && (ktv.ty == .I32 || ktv.ty == .F64)
         },
+        _ => opt_col_inst_is_eval_order_safe(inst, info, catalog),
+    }
+}
+
+priv fn opt_col_inst_is_obj_keys_eval_safe(
+    inst: SsaInst,
+    info: OptColFnInfo,
+    catalog: IntrinsicCatalog,
+) -> bool {
+    match inst {
+        .IcGet { .. } | .IcGetElem { .. } | .FieldGet { .. }
+        | .NewObject { .. } | .NewAotObject { .. } | .ArrayNew { .. } => true,
         _ => opt_col_inst_is_eval_order_safe(inst, info, catalog),
     }
 }
@@ -2570,6 +2583,7 @@ priv fn opt_col_recover_ic_method_calls(
     }
 
     let killed_math_globals: Set<u64> = Set.new()
+    let killed_obj_globals: Set<u64> = Set.new()
     let str_stable = opt_col_global_is_stable(mg, "String")
     let undef_vals: Set<u64> = Set.new()
     let const_str_ids: Map<u64, u64> = Map.new()
@@ -2586,6 +2600,7 @@ priv fn opt_col_recover_ic_method_calls(
         let ic_get_pos: Map<u64, u64> = Map.new()
         let string_ctor_pos: Map<u64, u64> = Map.new()
         let dead_ic_gets: Set<u64> = Set.new()
+        let extra_consts: Map<u64, (u64, i32, u64, i32)> = Map.new()
         let n = f.blocks[bi].insts.len()
         for ci in 0u64..n {
             let inst = f.blocks[bi].insts[ci].clone()
@@ -2693,6 +2708,8 @@ priv fn opt_col_recover_ic_method_calls(
                         let mid_inst = f.blocks[bi].insts[mid]
                         let mid_ok = if kind == 1u8 {
                             opt_col_inst_is_math_eval_safe(m, mid_inst, info, catalog)
+                        } else if kind == 4u8 {
+                            opt_col_inst_is_obj_keys_eval_safe(mid_inst, info, catalog)
                         } else {
                             opt_col_inst_is_eval_order_safe(mid_inst, info, catalog)
                         }
@@ -2702,7 +2719,25 @@ priv fn opt_col_recover_ic_method_calls(
                         }
                     }
                     if !safe { continue }
-                    if kind == 1u8 {
+                    if kind == 4u8 {
+                        if args.len() != 1u64 { continue }
+                        let obj_sid = info.next_ic_site
+                        info.next_ic_site += 1u32
+                        let obj_sv = opt_col_alloc_val(mut info)
+                        let key_sv = opt_col_alloc_val(mut info)
+                        info.val_tv.insert(obj_sv, SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed })
+                        info.val_tv.insert(key_sv, SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed })
+                        extra_consts.insert(ci, (obj_sv, obj_sid.to_i32(), key_sv, site_id.to_i32()))
+                        f.blocks[bi].insts[ci] = .IntrinsicCall {
+                            dst,
+                            intrinsic_id: SSA_INTR_OBJECT_KEYS,
+                            args: [args[0], obj_sv, key_sv],
+                            tv,
+                        }
+                        dead_ic_gets.insert(gi)
+                        killed_obj_globals.insert(recv)
+                        opt_col_bump_stat(mut stats, "Object")
+                    } else if kind == 1u8 {
                         if intrinsic_lookup(catalog, "Math", method) is .Some(desc) {
                             if desc.is_static && !desc.is_getter && intrinsic_arity_ok(desc, args.len().to_u32()) {
                                 let out_tv = if opt_col_args_match_desc(desc, args, info.val_tv) {
@@ -2776,16 +2811,21 @@ priv fn opt_col_recover_ic_method_calls(
             let compacted: Vec<SsaInst> = []
             for ii in 0u64..n {
                 if !dead_ic_gets.contains(ii) {
+                    if extra_consts.lookup(ii) is .Some((osv, osid, ksv, ksid)) {
+                        compacted.push(.ConstI32 { dst: osv, val: osid })
+                        compacted.push(.ConstI32 { dst: ksv, val: ksid })
+                    }
                     compacted.push(f.blocks[bi].insts[ii].clone())
                 }
             }
             f.blocks[bi].insts = move compacted
         }
     }
-    // Drop `intr.global_get("Math")` instructions that directly fed a rewritten
-    // `Math.*` intrinsic (or immediately preceded a static `intr.Math.*` in the same
-    // block with only pure ops in between). Never drops unrelated `global_get("Math")` reads.
-    if opt_col_global_is_stable(mg, "Math") {
+    // Drop `intr.global_get("Math")` / `intr.global_get("Object")` instructions that directly
+    // fed a rewritten `Math.*` / `Object.keys` intrinsic (or immediately preceded a static
+    // `intr.Math.*` in the same block with only pure ops in between).
+    if opt_col_global_is_stable(mg, "Math") || !killed_obj_globals.is_empty() {
+        let math_ok = opt_col_global_is_stable(mg, "Math")
         let live_uses: Set<u64> = Set.new()
         for blk in f.blocks {
             for inst in blk.insts {
@@ -2806,22 +2846,29 @@ priv fn opt_col_recover_ic_method_calls(
                         && args.len() == 1u64
                         && !rc_touched.contains(dst)
                         && !live_uses.contains(dst)
-                        && (info.val_const_str.lookup(args[0]) ?? "") == "Math"
                     {
-                        let ok = killed_math_globals.contains(dst)
-                        if !ok {
-                            for jj in (ii + 1u64)..n {
-                                let mid = f.blocks[bi].insts[jj]
-                                if mid is .IntrinsicCall { intrinsic_id: mid_id, .. } && mid_id < OPT_COL_INTR_GLOBAL_GET {
-                                    if intrinsic_by_id(catalog, IntrinsicId { id: mid_id }) is .Some(desc) {
-                                        if desc.receiver == "Math" && desc.is_static {
-                                            ok = true
-                                            break
+                        let gname = info.val_const_str.lookup(args[0]) ?? ""
+                        let ok = if gname == "Object" {
+                            killed_obj_globals.contains(dst)
+                        } else if math_ok && gname == "Math" {
+                            let mk = killed_math_globals.contains(dst)
+                            if !mk {
+                                for jj in (ii + 1u64)..n {
+                                    let mid = f.blocks[bi].insts[jj]
+                                    if mid is .IntrinsicCall { intrinsic_id: mid_id, .. } && mid_id < OPT_COL_INTR_GLOBAL_GET {
+                                        if intrinsic_by_id(catalog, IntrinsicId { id: mid_id }) is .Some(desc) {
+                                            if desc.receiver == "Math" && desc.is_static {
+                                                mk = true
+                                                break
+                                            }
                                         }
                                     }
+                                    if !opt_col_inst_is_eval_order_safe(mid, info, catalog) { break }
                                 }
-                                if !opt_col_inst_is_eval_order_safe(mid, info, catalog) { break }
                             }
+                            mk
+                        } else {
+                            false
                         }
                         if ok { drop.insert(ii) }
                     }
