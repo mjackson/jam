@@ -1,6 +1,6 @@
 namespace jam_web
 
-// Pure Blood streaming RFC 1951 (DEFLATE), RFC 1950 (zlib), and RFC 1952 (gzip) codec.
+// Pure Blood streaming RFC 1951 (DEFLATE), RFC 1950 (zlib), RFC 1952 (gzip), and RFC 7932 (brotli) codec.
 //
 // Two entrypoints share the exact same fast immutable-table kernels:
 //   1. Stateless C-ABI `jam_web_compress_dispatch(op, req, out, out_len)` (used by `web_ops.c`
@@ -9,9 +9,11 @@ namespace jam_web
 //          0 = compress   (deflate-raw)
 //          1 = compress   (deflate / zlib)
 //          2 = compress   (gzip)
+//          3 = compress   (brotli)
 //          4 = decompress (deflate-raw)
 //          5 = decompress (deflate / zlib)
 //          6 = decompress (gzip)
+//          7 = decompress (brotli)
 //        bit 3 (8) = is_final flag
 //        req = [state_len: u32 LE][state_bytes][chunk_bytes]
 //        out = [trailing_flag: u8][out_len: u32 LE][out_bytes][new_state_bytes]
@@ -34,6 +36,7 @@ pub const COMPRESS_OP_CANCEL: u32 = 16u32
 pub const COMPRESS_FMT_RAW: u32 = 0u32
 pub const COMPRESS_FMT_ZLIB: u32 = 1u32
 pub const COMPRESS_FMT_GZIP: u32 = 2u32
+pub const COMPRESS_FMT_BROTLI: u32 = 3u32
 
 priv const WIN_CAP: u64 = 32768u64
 priv const STATE_HDR_LEN: u64 = 20u64
@@ -1195,6 +1198,8 @@ pub struct CompressionStreamState {
     pub lz_table: LzHashTable
     pub win: Vec<u8>
     pub pend: Vec<u8>
+    pub br_enc: BrotliCompressor
+    pub br_dec: Option<BrotliDecompressor>
 }
 
 pub struct CompressionStore {
@@ -1215,6 +1220,8 @@ priv fn cs_slot_empty(move keep_lz: LzHashTable) -> CompressionStreamState {
         lz_table: move keep_lz,
         win: Vec.new(),
         pend: Vec.new(),
+        br_enc: brotli_compressor_new(),
+        br_dec: .None,
     }
 }
 
@@ -1233,14 +1240,14 @@ pub fn cs_invariants_hold(s: CompressionStore) -> bool {
         let st = s.slots[i]
         if st.active {
             active_slots += 1u64
-            if st.fmt > 2u32 { return false }
+            if st.fmt > COMPRESS_FMT_BROTLI { return false }
             if st.win.len() > WIN_CAP { return false }
             if i >= s.handles.slots.len() { return false }
             if !s.handles.slots[i].active || s.handles.slots[i].kind != .Compression {
                 return false
             }
         } else {
-            if st.flags != 0u8 || st.win.len() != 0u64 || st.pend.len() != 0u64 {
+            if st.flags != 0u8 || st.win.len() != 0u64 || st.pend.len() != 0u64 || st.br_dec.is_some() {
                 return false
             }
         }
@@ -1266,7 +1273,7 @@ pub fn cs_open(
     fmt: u32,
     is_decomp: bool,
 ) -> Option<u32> {
-    if fmt > 2u32 { return .None }
+    if fmt > COMPRESS_FMT_BROTLI { return .None }
     let hid = web_handles_alloc(mut s.handles, stream_id, .Compression, 0u64) ?? {
         return .None
     }
@@ -1275,6 +1282,11 @@ pub fn cs_open(
         s.slots.push(cs_slot_empty(move lz_table_empty()))
     }
     let kept_lz = std.mem.replace(mut s.slots[idx].lz_table, lz_table_empty())
+    let br_dec: Option<BrotliDecompressor> = if fmt == COMPRESS_FMT_BROTLI && is_decomp {
+        .Some(brotli_decoder_new())
+    } else {
+        .None
+    }
     s.slots[idx] = CompressionStreamState {
         active: true,
         is_decomp,
@@ -1287,6 +1299,8 @@ pub fn cs_open(
         lz_table: move kept_lz,
         win: Vec.new(),
         pend: Vec.new(),
+        br_enc: brotli_compressor_new(),
+        br_dec: move br_dec,
     }
     .Some(hid)
 }
@@ -1324,6 +1338,32 @@ pub fn cs_transform(
     }
     let fmt = s.slots[idx].fmt
     let is_decomp = s.slots[idx].is_decomp
+    if fmt == COMPRESS_FMT_BROTLI {
+        if !is_decomp {
+            let (rc, out) = brotli_compress_step(mut s.slots[idx].br_enc, chunk, false)
+            if rc < 0 {
+                let _ = cs_release_internal(mut s, stream_id, handle, false)
+                return (rc, 0u8, Vec.new())
+            }
+            return (WEB_RC_OK, 0u8, move out)
+        }
+        let dec_opt = std.mem.replace(mut s.slots[idx].br_dec, .None)
+        let dec = dec_opt ?? {
+            let _ = cs_release_internal(mut s, stream_id, handle, false)
+            return (WEB_RC_TYPE_ERROR, 0u8, Vec.new())
+        }
+        let (rc, tr, out) = brotli_decompress_step(mut dec, chunk, false)
+        if rc < 0 {
+            let _ = cs_release_internal(mut s, stream_id, handle, false)
+            return (rc, 0u8, Vec.new())
+        }
+        if tr != 0u8 {
+            let _ = cs_release_internal(mut s, stream_id, handle, false)
+            return (WEB_RC_OK, 1u8, move out)
+        }
+        s.slots[idx].br_dec = .Some(move dec)
+        return (WEB_RC_OK, 0u8, move out)
+    }
     if !is_decomp {
         let ht = std.mem.replace(mut s.slots[idx].lz_table, lz_table_empty())
         let out_buf: Vec<u8> = Vec.with_capacity(chunk.len() + 32u64)
@@ -1373,6 +1413,27 @@ pub fn cs_flush(
     let fmt = s.slots[idx].fmt
     let is_decomp = s.slots[idx].is_decomp
     let empty: [u8] = []
+    if fmt == COMPRESS_FMT_BROTLI {
+        if !is_decomp {
+            let (rc, out) = brotli_compress_step(mut s.slots[idx].br_enc, empty, true)
+            let _ = cs_release_internal(mut s, stream_id, handle, false)
+            if rc < 0 {
+                return (rc, 0u8, Vec.new())
+            }
+            return (WEB_RC_OK, 0u8, move out)
+        }
+        let dec_opt = std.mem.replace(mut s.slots[idx].br_dec, .None)
+        let dec = dec_opt ?? {
+            let _ = cs_release_internal(mut s, stream_id, handle, false)
+            return (WEB_RC_TYPE_ERROR, 0u8, Vec.new())
+        }
+        let (rc, tr, out) = brotli_decompress_step(mut dec, empty, true)
+        let _ = cs_release_internal(mut s, stream_id, handle, false)
+        if rc < 0 {
+            return (rc, 0u8, Vec.new())
+        }
+        return (WEB_RC_OK, tr, move out)
+    }
     if !is_decomp {
         let ht = std.mem.replace(mut s.slots[idx].lz_table, lz_table_empty())
         let out_buf: Vec<u8> = Vec.with_capacity(32u64)
@@ -1462,7 +1523,7 @@ pub fn web_compress_store_dispatch(
     let is_decomp = (op & 4u32) != 0u32
     let is_final = (op & COMPRESS_OP_FINAL) != 0u32
     let is_cancel = (op & COMPRESS_OP_CANCEL) != 0u32
-    if fmt > 2u32 {
+    if fmt > COMPRESS_FMT_BROTLI {
         return WEB_RC_TYPE_ERROR
     }
     if is_cancel {
@@ -1500,7 +1561,8 @@ pub fn web_compress_store_dispatch(
         if rc < 0 { return rc }
         return cabi_write_out(pack_store_response(tr, 0u32, bytes.view_of()).view_of(), mut out, mut out_len)
     }
-    let active_h = if hid == 0u32 {
+    let opened_new = hid == 0u32
+    let active_h = if opened_new {
         cs_open(mut s, stream_id, fmt, is_decomp) ?? { return WEB_RC_TYPE_ERROR }
     } else {
         hid
@@ -1508,10 +1570,106 @@ pub fn web_compress_store_dispatch(
     let (rc, tr, bytes) = cs_transform(mut s, stream_id, active_h, chunk)
     if rc < 0 { return rc }
     let next_h = if tr != 0u8 { 0u32 } else { active_h }
-    cabi_write_out(pack_store_response(tr, next_h, bytes.view_of()).view_of(), mut out, mut out_len)
+    let wrc = cabi_write_out(pack_store_response(tr, next_h, bytes.view_of()).view_of(), mut out, mut out_len)
+    if wrc != WEB_RC_OK && opened_new && next_h != 0u32 {
+        let _ = cs_cancel(mut s, stream_id, active_h)
+    }
+    wrc
 }
 
 // ---- Stateless C-ABI Dispatch (zero C edits, CoW-safe) ----
+
+priv fn brotli_compress_stateless_step(is_final: bool, state_in: [u8], chunk: [u8]) -> (i32, Vec<u8>) {
+    let c = brotli_compressor_new()
+    if state_in.len() > 0u64 {
+        if state_in.len() < 3u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        let flags = state_in[0]
+        let bit_cnt = state_in[1]
+        if bit_cnt >= 8u8 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        c.started = (flags & 1u8) != 0u8
+        c.finished = (flags & 2u8) != 0u8
+        c.bit_cnt = bit_cnt
+        c.bit_buf = state_in[2]
+    }
+    let (rc, out) = brotli_compress_step(mut c, chunk, is_final)
+    if rc < 0 {
+        return (rc, Vec.new())
+    }
+    let st: [u8; 3] = [
+        (if c.started { 1u8 } else { 0u8 }) | (if c.finished { 2u8 } else { 0u8 }),
+        c.bit_cnt,
+        c.bit_buf,
+    ]
+    (WEB_RC_OK, pack_response(0u8, out.view_of(), st))
+}
+
+priv fn brotli_make_decomp_state(flags: u8, total_emitted: u64, acc: [u8]) -> Vec<u8> {
+    let st: Vec<u8> = Vec.with_capacity(9u64 + acc.len())
+    st.push(flags)
+    c_wr_u32_le(mut st, (total_emitted & 0xFFFFFFFFu64).to_u32())
+    c_wr_u32_le(mut st, ((total_emitted >> 32) & 0xFFFFFFFFu64).to_u32())
+    for i in 0..acc.len() {
+        st.push(acc[i])
+    }
+    move st
+}
+
+// Mirrors BR_ST_FINISHED in web_brotli.blood so stateless replay drops `acc` as soon as
+// the stream completes (even before `is_final` or trailing bytes).
+priv const BROTLI_DECOMP_STATE_FINISHED: u8 = 6u8
+// Ceiling on accumulated non-final Brotli input in the stateless replay path (1 MiB) to
+// bound O(K^2) CPU/copy amplification when called via stateless `jam_web_compress_dispatch`.
+// `CompressionStore` (`cs_transform` / `cs_flush`) streams in O(N) without replay.
+priv const BROTLI_STATELESS_ACC_CAP: u64 = 1048576u64
+
+priv fn brotli_decompress_stateless_step(is_final: bool, state_in: [u8], chunk: [u8]) -> (i32, Vec<u8>) {
+    let flags: u8 = 0u8
+    let total_emitted: u64 = 0u64
+    let acc_off: u64 = 0u64
+    if state_in.len() > 0u64 {
+        if state_in.len() < 9u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        flags = state_in[0]
+        let lo = c_rd_u32_le(state_in, 1u64).to_u64()
+        let hi = c_rd_u32_le(state_in, 5u64).to_u64()
+        total_emitted = lo | (hi << 32)
+        acc_off = 9u64
+    }
+    let empty: [u8] = []
+    if (flags & S_FINISHED) != 0u8 {
+        let tr: u8 = if chunk.len() > 0u64 { 1u8 } else { 0u8 }
+        let st = brotli_make_decomp_state(S_FINISHED, total_emitted, empty)
+        return (WEB_RC_OK, pack_response(tr, empty, st.view_of()))
+    }
+    let prev_len = state_in.len() - acc_off
+    if (prev_len > 0u64 || !is_final) && (chunk.len() > BROTLI_STATELESS_ACC_CAP || prev_len > BROTLI_STATELESS_ACC_CAP - chunk.len()) {
+        return (WEB_RC_TYPE_ERROR, Vec.new())
+    }
+    let acc: Vec<u8> = Vec.with_capacity(prev_len + chunk.len())
+    for i in acc_off..state_in.len() { acc.push(state_in[i]) }
+    for i in 0..chunk.len() { acc.push(chunk[i]) }
+    let dec = brotli_decoder_new()
+    let (rc, trailing, full_out) = brotli_decompress_step(mut dec, acc.view_of(), is_final)
+    if rc < 0 {
+        return (rc, Vec.new())
+    }
+    let fv = full_out.view_of()
+    if fv.len() < total_emitted {
+        return (WEB_RC_TYPE_ERROR, Vec.new())
+    }
+    let delta = fv[total_emitted..fv.len()]
+    let new_total = fv.len()
+    let finished = dec.state == BROTLI_DECOMP_STATE_FINISHED || trailing != 0u8 || is_final
+    let next_flags: u8 = if finished { S_FINISHED } else { 0u8 }
+    let next_acc = if finished { empty } else { acc.view_of() }
+    let st = brotli_make_decomp_state(next_flags, new_total, next_acc)
+    (WEB_RC_OK, pack_response(trailing, delta, st.view_of()))
+}
 
 pub fn web_compress_dispatch_impl(
     op: u32,
@@ -1531,10 +1689,16 @@ pub fn web_compress_dispatch_impl(
     let fmt = op & 3u32
     let is_decomp = (op & 4u32) != 0u32
     let is_final = (op & COMPRESS_OP_FINAL) != 0u32
-    if fmt > 2u32 {
+    if fmt > COMPRESS_FMT_BROTLI {
         return WEB_RC_TYPE_ERROR
     }
-    let (rc, res) = if is_decomp {
+    let (rc, res) = if fmt == COMPRESS_FMT_BROTLI {
+        if is_decomp {
+            brotli_decompress_stateless_step(is_final, state_in, chunk)
+        } else {
+            brotli_compress_stateless_step(is_final, state_in, chunk)
+        }
+    } else if is_decomp {
         decompress_step(fmt, is_final, state_in, chunk)
     } else {
         (WEB_RC_OK, compress_step(fmt, is_final, state_in, chunk))

@@ -1,6 +1,4 @@
-// Comprehensive gzip / deflate / deflate-raw CompressionStream & DecompressionStream spec tests.
-// Covers WPT scenarios excluded from automated WPT manifest only because upstream formats.js
-// and decompression-input.js unconditionally include brotli (RFC 7932).
+// Comprehensive gzip / deflate / deflate-raw / brotli CompressionStream & DecompressionStream spec tests.
 (async () => {
   async function drain(readable) {
     const r = readable.getReader();
@@ -30,8 +28,8 @@
     return true;
   }
 
-  // Unsupported formats (including brotli) must throw TypeError.
-  for (const bad of ["brotli", "a", "", "gzip2"]) {
+  // Unsupported formats must throw TypeError.
+  for (const bad of ["zstd", "a", "", "gzip2"]) {
     let t1 = false, t2 = false;
     try { new CompressionStream(bad); } catch (e) { t1 = e instanceof TypeError; }
     try { new DecompressionStream(bad); } catch (e) { t2 = e instanceof TypeError; }
@@ -44,11 +42,13 @@
     ["deflate", new Uint8Array([120, 156, 75, 173, 40, 72, 77, 46, 73, 77, 81, 200, 47, 45, 41, 40, 45, 1, 0, 48, 173, 6, 36])],
     ["gzip", new Uint8Array([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 75, 173, 40, 72, 77, 46, 73, 77, 81, 200, 47, 45, 41, 40, 45, 1, 0, 176, 1, 57, 179, 15, 0, 0, 0])],
     ["deflate-raw", new Uint8Array([0x4b, 0xad, 0x28, 0x48, 0x4d, 0x2e, 0x49, 0x4d, 0x51, 0xc8, 0x2f, 0x2d, 0x29, 0x28, 0x2d, 0x01, 0x00])],
+    ["brotli", new Uint8Array([0x21, 0x38, 0x00, 0x04, 0x65, 0x78, 0x70, 0x65, 0x63, 0x74, 0x65, 0x64, 0x20, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x03])],
   ];
   const empties = [
     ["gzip", new Uint8Array([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
     ["deflate", new Uint8Array([120, 156, 3, 0, 0, 0, 0, 1])],
     ["deflate-raw", new Uint8Array([1, 0, 0, 255, 255])],
+    ["brotli", new Uint8Array([0xa1, 0x01])],
   ];
 
   // 1. Reference vectors + split-chunk (1..15 bytes) + BufferSource variants.
@@ -111,7 +111,7 @@
 
   // 3. Round-trip compress -> decompress (empty chunk, multiple chunks, large repetitive input).
   const big = te.encode("Jam Web Compression Stream Test! ".repeat(500));
-  for (const fmt of ["deflate", "deflate-raw", "gzip"]) {
+  for (const fmt of ["deflate", "deflate-raw", "gzip", "brotli"]) {
     const cs = new CompressionStream(fmt);
     const w = cs.writable.getWriter();
     w.write(new Uint8Array(0));
@@ -156,7 +156,7 @@
   if (!badZlibThrew) return "BAD_ZLIB_ADLER";
 
   // 5. Bad non-BufferSource chunk must reject both write and read with TypeError.
-  for (const fmt of ["deflate", "deflate-raw", "gzip"]) {
+  for (const fmt of ["deflate", "deflate-raw", "gzip", "brotli"]) {
     const cs = new CompressionStream(fmt);
     const cr = cs.readable.getReader();
     const cw = cs.writable.getWriter();

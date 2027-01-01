@@ -1,5 +1,5 @@
 // WHATWG Compression Streams Standard: `CompressionStream` and `DecompressionStream`.
-// Supports `deflate-raw`, `deflate` (zlib), and `gzip` via pure-Blood `ops.compressDispatch`.
+// Supports `deflate-raw`, `deflate` (zlib), `gzip`, and `brotli` via pure-Blood `ops.compressDispatch`.
 
 (function (ops: any): void {
   "use strict";
@@ -36,6 +36,7 @@
     if (s === "deflate-raw") return 0;
     if (s === "deflate") return 1;
     if (s === "gzip") return 2;
+    if (s === "brotli") return 3;
     throw new _TypeError("Unsupported compression format: " + s);
   }
 
