@@ -59,6 +59,7 @@ static volatile uint8_t g_worker_interrupt_flag = 0;
 static volatile sig_atomic_t g_worker_in_exec = 0;
 static volatile sig_atomic_t g_vtimer_armed = 0;
 static volatile sig_atomic_t g_rtimer_armed = 0;
+static volatile sig_atomic_t g_serve_stop = 0;
 static uint32_t g_vtimer_armed_ms = 0;
 static uint64_t g_vtimer_armed_mono_ns = 0;
 static uint64_t g_rtimer_expire_mono_ns = 0;
@@ -596,6 +597,37 @@ void jam_zygote_exit(int32_t code) {
     _exit(code);
 }
 
+static void serve_stop_handler(int sig) {
+    (void)sig;
+    g_serve_stop = 1;
+}
+
+void jam_zygote_install_stop_signals(void) {
+    g_serve_stop = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = serve_stop_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+int32_t jam_zygote_stop_requested(void) {
+    return g_serve_stop ? 1 : 0;
+}
+
+static void jam_wr_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void jam_wr_u64(uint8_t *p, uint64_t v) {
+    for (size_t i = 0; i < 8u; i++) p[i] = (uint8_t)((v >> (i * 8u)) & 0xFFu);
+}
+
 /* ---- Worker C-ABI runtime & per-slot execution primitives (zero-dlopen JAM1 loader) ---- */
 
 #define JAM_IMAGE_HEADER_SIZE 192u
@@ -662,6 +694,8 @@ struct JamWorkerRt {
     JamIcSlot *ic_table;
     JamAotShapeDesc *owned_shapes;
     const char **owned_shape_names;
+    JamPgoSite *pgo_sites;
+    uint32_t pgo_site_count;
     uint8_t *image_base;
     size_t image_code_size;
     size_t image_map_len;
@@ -1297,6 +1331,7 @@ void jam_worker_rt_close(JamWorkerRt *rt, int32_t ipc_fd) {
         free(rt->ic_table);
         free(rt->owned_shapes);
         free(rt->owned_shape_names);
+        free(rt->pgo_sites);
         if (rt->image_base && rt->image_map_len > 0u) {
             munmap(rt->image_base, rt->image_map_len);
         }
@@ -1339,6 +1374,65 @@ void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_k
 void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt) {
     (void)rt;
     trim_heap_pages();
+}
+
+int32_t jam_worker_rt_enable_pgo(JamWorkerRt *rt, uint32_t site_count) {
+    if (!rt || site_count == 0u || site_count > 65536u) return -1;
+    if (rt->qjs_ctx) {
+        if (jam_qjs_pgo_site_count(rt->qjs_ctx) >= site_count) return 0;
+        return jam_qjs_init_pgo_sites(rt->qjs_ctx, site_count);
+    }
+    if (rt->pgo_sites && rt->pgo_site_count >= site_count) return 0;
+    JamPgoSite *sites = (JamPgoSite *)calloc((size_t)site_count, sizeof(JamPgoSite));
+    if (!sites) return -2;
+    free(rt->pgo_sites);
+    rt->pgo_sites = sites;
+    rt->pgo_site_count = site_count;
+    return 0;
+}
+
+uint64_t jam_worker_rt_export_pgo(
+    const JamWorkerRt *rt,
+    uint32_t start_idx,
+    uint8_t *out_buf, size_t out_cap,
+    uint32_t *out_next_idx, size_t out_next_cap
+) {
+    if (!out_next_idx || out_next_cap < 1u) return 0u;
+    *out_next_idx = 0xFFFFFFFFu;
+    if (!rt || !out_buf || out_cap < 36u) return 0u;
+    uint32_t total = rt->qjs_ctx ? jam_qjs_pgo_site_count(rt->qjs_ctx) : rt->pgo_site_count;
+    if (start_idx >= total) return 0u;
+    size_t written = 0u;
+    uint32_t idx = start_idx;
+    while (idx < total) {
+        JamPgoSite site;
+        memset(&site, 0, sizeof(site));
+        if (rt->qjs_ctx) {
+            if (jam_qjs_pgo_get_site(rt->qjs_ctx, idx, &site) != 0) break;
+        } else if (rt->pgo_sites) {
+            site = rt->pgo_sites[idx];
+        } else {
+            break;
+        }
+        if (site.hit_count != 0u || site.alt_hits != 0u) {
+            if (out_cap - written < 36u) {
+                *out_next_idx = idx;
+                return (uint64_t)written;
+            }
+            uint8_t *p = out_buf + written;
+            jam_wr_u64(p + 0, site.target_id);
+            jam_wr_u64(p + 8, site.hit_count);
+            jam_wr_u32(p + 16, idx);
+            jam_wr_u32(p + 20, site.kind);
+            jam_wr_u32(p + 24, site.flags);
+            jam_wr_u32(p + 28, site.alt_target);
+            jam_wr_u32(p + 32, site.alt_hits);
+            written += 36u;
+        }
+        idx++;
+    }
+    *out_next_idx = 0xFFFFFFFFu;
+    return (uint64_t)written;
 }
 
 int32_t jam_worker_slot_init(
@@ -1386,6 +1480,11 @@ int32_t jam_worker_slot_init(
     rt->ctx.shape_table = rt->desc->shape_table;
     rt->ctx.ic_site_count = rt->desc->ic_site_count;
     rt->ctx.shape_count = rt->desc->shape_count;
+    if (rt->pgo_sites && rt->pgo_site_count > 0u) {
+        rt->ctx.pgo_sites = rt->pgo_sites;
+        rt->ctx.pgo_site_count = rt->pgo_site_count;
+        rt->ctx.abi_v7_flags |= JAM_ABI_V7_FLAG_PGO_CAPTURE;
+    }
     rt->ctx.req_headers_ptr = (const uint8_t *)"";
     rt->req_active = 1;
     rt->req_handle_peak = 0u;

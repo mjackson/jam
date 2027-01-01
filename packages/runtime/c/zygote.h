@@ -32,6 +32,8 @@ int32_t jam_zygote_recv_spawn_req(
 );
 int32_t jam_zygote_fork_worker(int32_t ctrl_fd, int32_t worker_ipc_fd, int32_t artifact_fd);
 void jam_zygote_exit(int32_t code);
+void jam_zygote_install_stop_signals(void);
+int32_t jam_zygote_stop_requested(void);
 
 /* Worker C-ABI runtime & single-request execution primitives (flat JAM1 mmap, seccomp, ITIMER, QuickJS). */
 JamWorkerRt *jam_worker_rt_open(
@@ -45,6 +47,13 @@ int32_t jam_worker_rt_has_qjs(const JamWorkerRt *rt);
 int32_t jam_worker_has_pending_logs(const JamWorkerRt *rt);
 void jam_worker_rt_set_limits(JamWorkerRt *rt, uint32_t qjs_kb, uint32_t arena_kb, uint32_t max_response_bytes);
 void jam_worker_rt_trim_after_first_req(JamWorkerRt *rt);
+int32_t jam_worker_rt_enable_pgo(JamWorkerRt *rt, uint32_t site_count);
+uint64_t jam_worker_rt_export_pgo(
+    const JamWorkerRt *rt,
+    uint32_t start_idx,
+    uint8_t *out_buf, size_t out_cap,
+    uint32_t *out_next_idx, size_t out_next_cap
+);
 
 int32_t jam_worker_slot_init(
     JamWorkerRt *rt,
