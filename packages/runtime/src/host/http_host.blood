@@ -1633,6 +1633,8 @@ priv struct HostServer {
     pool: WorkerPoolSm
     memory: HostMemory
     egress: HostEgressMgr
+    ws_egress: HostWsEgressMgr
+    cache_mgr: HostCacheMgr
     workers: Vec<HostWorkerSlot>
     tenant_waiters: Vec<std.VecDeque<u64>>
     clients: Vec<HostClientSlot>
@@ -1959,6 +1961,67 @@ priv fn hs_dispatch_egress_events(
     }
 }
 
+priv fn hs_dispatch_ws_events(
+    mut hs: HostServer,
+    evs: Vec<WsEgressOutEvent>,
+    now_ns: u64,
+) needs { JamRuntimeApi, TlsShim } {
+    if evs.is_empty() { return }
+    let any_dirty = false
+    for i in 0..evs.len() {
+        match evs[i] {
+            .WantEvCtl { op, fd, events, token } => {
+                let _ = hs_ev_ctl(mut hs, op, fd, events, token)
+            },
+            .Event { worker_slot, worker_gen, stream_id, event } => {
+                let widx = worker_slot.to_u64()
+                if widx < hs.workers.len()
+                    && hs.workers[widx].phase != .Vacant
+                    && hs_worker_owns_stream(hs, widx, worker_gen, stream_id)
+                {
+                    match ipc_encode_ws_event(event) {
+                        .Ok(payload) => {
+                            if !iq_queue_frame(mut hs.workers[widx].ipc_tx, stream_id, OP_WS_EVENT, 0u16, payload, HTTP_MAX_IPC_TX_BYTES) {
+                                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                            } else {
+                                let _ = hs.dirty_worker_tx.set(widx)
+                                any_dirty = true
+                            }
+                        },
+                        .Error(_) => {
+                            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                        },
+                    }
+                }
+            },
+            .Window { worker_slot, worker_gen, stream_id, window } => {
+                let widx = worker_slot.to_u64()
+                if widx < hs.workers.len()
+                    && hs.workers[widx].phase != .Vacant
+                    && hs_worker_owns_stream(hs, widx, worker_gen, stream_id)
+                {
+                    match ipc_encode_ws_window(window) {
+                        .Ok(payload) => {
+                            if !iq_queue_frame(mut hs.workers[widx].ipc_tx, stream_id, OP_WS_WINDOW, 0u16, payload, HTTP_MAX_IPC_TX_BYTES) {
+                                hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                            } else {
+                                let _ = hs.dirty_worker_tx.set(widx)
+                                any_dirty = true
+                            }
+                        },
+                        .Error(_) => {
+                            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                        },
+                    }
+                }
+            },
+        }
+    }
+    if any_dirty {
+        hs_flush_dirty_workers(mut hs, now_ns)
+    }
+}
+
 priv fn hs_abort_worker_egress(
     mut hs: HostServer,
     widx: u64,
@@ -1968,6 +2031,8 @@ priv fn hs_abort_worker_egress(
     if sid == 0u32 { return }
     let evs = egress_mgr_abort_stream(mut hs.egress, hs.ev_fd, widx.to_u32(), sid)
     hs_dispatch_egress_events(mut hs, evs, now_ns)
+    let ws_evs = ws_egress_mgr_abort_stream(mut hs.ws_egress, hs.ev_fd, widx.to_u32(), sid)
+    hs_dispatch_ws_events(mut hs, ws_evs, now_ns)
 }
 
 priv fn hs_finish_wait_until(
@@ -2537,6 +2602,12 @@ priv fn hs_stop_worker_slot(
     let eg_evs = egress_mgr_abort_worker(mut hs.egress, hs.ev_fd, widx.to_u32(), EGRESS_REASON_CANCELLED)
     for ei in 0..eg_evs.len() {
         if eg_evs[ei] is .WantEvCtl { op, fd, events, token } {
+            let _ = hs_ev_ctl(mut hs, op, fd, events, token)
+        }
+    }
+    let ws_evs = ws_egress_mgr_abort_worker(mut hs.ws_egress, hs.ev_fd, widx.to_u32(), WS_REASON_CANCELLED)
+    for ei in 0..ws_evs.len() {
+        if ws_evs[ei] is .WantEvCtl { op, fd, events, token } {
             let _ = hs_ev_ctl(mut hs, op, fd, events, token)
         }
     }
@@ -3930,6 +4001,52 @@ priv fn hs_complete_stream(mut hs: HostServer, cidx: u64, now_ns: u64) needs { J
     hs_complete_stream_ex(mut hs, cidx, now_ns, false)
 }
 
+priv fn hs_cache_quota_res_bytes(req_id: u32, op: u8) -> Option<Vec<u8>> {
+    let quota_res = IpcCacheRes {
+        req_id,
+        op,
+        status: IPC_CACHE_STATUS_QUOTA,
+        bool_val: false,
+        has_bucket: false,
+        bucket_index: 0i32,
+        cache_names: Vec.new(),
+        requests: Vec.new(),
+        responses: Vec.new(),
+    }
+    match ipc_encode_cache_res(quota_res) {
+        .Ok(qp) => .Some(move qp),
+        .Error(_) => .None,
+    }
+}
+
+priv fn hs_encode_cache_res_or_quota(res: IpcCacheRes, queued_tx_bytes: u64, tx_cap: u64) -> Option<Vec<u8>> {
+    let req_id = res.req_id
+    let req_op = res.op
+    let is_quota_err = false
+    let encoded = ipc_encode_cache_res(res)
+    match encoded {
+        .Ok(_) => {},
+        .Error(.PayloadTooLarge) | .Error(.TooManyItems) | .Error(.FieldTooLarge) => {
+            is_quota_err = true
+        },
+        .Error(_) => return .None,
+    }
+    if is_quota_err {
+        return hs_cache_quota_res_bytes(req_id, req_op)
+    }
+    if move encoded is .Ok(p) {
+        if p.len() > tx_cap || IPC_HEADER_SIZE > tx_cap - p.len() {
+            return hs_cache_quota_res_bytes(req_id, req_op)
+        }
+        let need = p.len() + IPC_HEADER_SIZE
+        if queued_tx_bytes > tx_cap - need {
+            return hs_cache_quota_res_bytes(req_id, req_op)
+        }
+        return .Some(move p)
+    }
+    .None
+}
+
 priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> bool needs { JamRuntimeApi, TlsShim } {
     let wgen = hs.workers[widx].gen
     let max_resp = hs.workers[widx].max_response_bytes.to_u64()
@@ -4281,6 +4398,85 @@ priv fn hs_process_worker_ipc_rx(mut hs: HostServer, widx: u64, now_ns: u64) -> 
                 hs_dispatch_egress_events(mut hs, evs, now_ns)
                 if hs.workers[widx].gen != wgen { return false }
             }
+        } else if opcode == OP_WS_OPEN {
+            let msg = match ipc_decode_ws_open(hs.workers[widx].ipc_rx.data[pstart..pend]) {
+                .Ok(m) => m,
+                .Error(_) => {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                },
+            }
+            if hs_worker_owns_stream(hs, widx, wgen, sid) {
+                let tkey = hs_tenant_key(hs.workers[widx].tenant_idx.to_u64())
+                let evs = ws_egress_mgr_open(mut hs.ws_egress, hs.ev_fd, tkey, widx.to_u32(), sid, msg, now_ns, wgen)
+                hs_dispatch_ws_events(mut hs, evs, now_ns)
+                if hs.workers[widx].gen != wgen { return false }
+            }
+        } else if opcode == OP_WS_SEND {
+            let msg = match ipc_decode_ws_send(hs.workers[widx].ipc_rx.data[pstart..pend]) {
+                .Ok(m) => m,
+                .Error(_) => {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                },
+            }
+            if hs_worker_owns_stream(hs, widx, wgen, sid) {
+                let evs = ws_egress_mgr_send(mut hs.ws_egress, hs.ev_fd, widx.to_u32(), sid, msg)
+                hs_dispatch_ws_events(mut hs, evs, now_ns)
+                if hs.workers[widx].gen != wgen { return false }
+            }
+        } else if opcode == OP_WS_CLOSE {
+            let msg = match ipc_decode_ws_close(hs.workers[widx].ipc_rx.data[pstart..pend]) {
+                .Ok(m) => m,
+                .Error(_) => {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                },
+            }
+            if hs_worker_owns_stream(hs, widx, wgen, sid) {
+                let evs = ws_egress_mgr_close(mut hs.ws_egress, hs.ev_fd, widx.to_u32(), sid, msg)
+                hs_dispatch_ws_events(mut hs, evs, now_ns)
+                if hs.workers[widx].gen != wgen { return false }
+            }
+        } else if opcode == OP_WS_WINDOW {
+            let msg = match ipc_decode_ws_window(hs.workers[widx].ipc_rx.data[pstart..pend]) {
+                .Ok(m) => m,
+                .Error(_) => {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                },
+            }
+            if msg.dir == WS_WINDOW_DIR_RECV && hs_worker_owns_stream(hs, widx, wgen, sid) {
+                let evs = ws_egress_mgr_add_credit(mut hs.ws_egress, hs.ev_fd, widx.to_u32(), sid, msg.ws_id, msg.delta)
+                hs_dispatch_ws_events(mut hs, evs, now_ns)
+                if hs.workers[widx].gen != wgen { return false }
+            }
+        } else if opcode == OP_CACHE_REQ {
+            let msg = match ipc_decode_cache_req(hs.workers[widx].ipc_rx.data[pstart..pend]) {
+                .Ok(m) => m,
+                .Error(_) => {
+                    hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                    return false
+                },
+            }
+            if hs_worker_owns_stream(hs, widx, wgen, sid) {
+                let tkey = hs_tenant_key(hs.workers[widx].tenant_idx.to_u64())
+                let res = cache_mgr_handle_req(mut hs.cache_mgr, tkey, msg)
+                let queued = iq_len(hs.workers[widx].ipc_tx)
+                match hs_encode_cache_res_or_quota(res, queued, HTTP_MAX_IPC_TX_BYTES) {
+                    .Some(payload) => {
+                        if !iq_queue_frame(mut hs.workers[widx].ipc_tx, sid, OP_CACHE_RES, 0u16, payload, HTTP_MAX_IPC_TX_BYTES) {
+                            hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                            return false
+                        }
+                        let _ = hs.dirty_worker_tx.set(widx)
+                    },
+                    .None => {
+                        hs_stop_worker_slot(mut hs, widx, true, now_ns)
+                        return false
+                    },
+                }
+            }
         } else if opcode == OP_LOG {
             if plen > 4100 {
                 hs_stop_worker_slot(mut hs, widx, true, now_ns)
@@ -4359,6 +4555,8 @@ priv fn hs_coarse_sweep(mut hs: HostServer, now_ns: u64) needs { JamRuntimeApi, 
     }
     let eg_evs = egress_mgr_sweep_timeouts(mut hs.egress, hs.ev_fd, now_ns)
     hs_dispatch_egress_events(mut hs, eg_evs, now_ns)
+    let ws_evs = ws_egress_mgr_sweep_timeouts(mut hs.ws_egress, hs.ev_fd, now_ns)
+    hs_dispatch_ws_events(mut hs, ws_evs, now_ns)
     if hs.use_pool {
         for wi in 0..hs.workers.len() {
             if (hs.workers[wi].phase == .Launching || hs.workers[wi].phase == .SettingLimits)
@@ -4923,6 +5121,16 @@ priv fn hs_step_tx(
             hs_dispatch_egress_events(mut hs, out_evs, now_ns)
             continue
         }
+        if ws_token_is_ws(tok) {
+            let em_ev: u32 = 0u32
+            if (ev & JAM_EV_READ) != 0u32 { em_ev |= EGRESS_EV_READ }
+            if (ev & JAM_EV_WRITE) != 0u32 { em_ev |= EGRESS_EV_WRITE }
+            if (ev & JAM_EV_HUP) != 0u32 { em_ev |= EGRESS_EV_HUP }
+            if (ev & JAM_EV_ERR) != 0u32 { em_ev |= EGRESS_EV_ERR }
+            let out_evs = ws_egress_mgr_on_ev(mut hs.ws_egress, hs.ev_fd, tok, em_ev)
+            hs_dispatch_ws_events(mut hs, out_evs, now_ns)
+            continue
+        }
         if conn_token_kind(tok) != TOKEN_KIND_WORKER { continue }
         let widx = conn_token_slot(tok).to_u64()
         let wgen = conn_token_gen(tok)
@@ -5381,16 +5589,35 @@ priv fn hs_new_common(
         workers.push(worker_slot_empty())
     }
     let egress = egress_mgr_new()
+    let ws_egress = ws_egress_mgr_new()
+    let cache_mgr = cache_mgr_new(CFG_DEFAULT_CACHE_MAX_BYTES, CFG_DEFAULT_CACHE_MAX_ENTRIES)
     for i in 0..cfg.workers.len() {
         let wc = cfg.workers[i]
         let tkey = hs_tenant_key(i)
         if egress_mgr_register_tenant(mut egress, tkey, wc.outbound, wc.ca_certs) != 0 {
+            ws_egress_mgr_free(mut ws_egress)
+            cache_mgr_free(mut cache_mgr)
             egress_mgr_free(mut egress)
             if shm_done_efd >= 0 { JamRuntimeApi.fd_close(shm_done_efd) }
             for j in 0..artifact_fds.len() { JamRuntimeApi.fd_close(artifact_fds[j]) }
             JamRuntimeApi.fd_close(ev_fd)
             return .None
         }
+        let shared_ctx: Option<std.ffi.MutPtr<u8>> = .None
+        let load_def: i32 = 1
+        for ti in 0..egress.tenants.len() {
+            if egress.tenants[ti].tenant_id == tkey {
+                shared_ctx = egress.tenants[ti].tls_ctx
+                load_def = egress.tenants[ti].load_default_paths
+                break
+            }
+        }
+        let ws_policy = egress_mgr_build_policy_from_config(wc.outbound)
+        ws_policy.max_concurrent = wc.outbound.max_websockets
+        ws_egress_mgr_register_shared_tenant(mut ws_egress, tkey, ws_policy, shared_ctx, load_def)
+        let cache_bytes: u64 = if wc.cache.enabled { wc.cache.max_bytes } else { 0u64 }
+        let cache_entries: u64 = if wc.cache.enabled { wc.cache.max_entries } else { 0u64 }
+        let _ = cache_mgr_register_tenant(mut cache_mgr, tkey, cache_bytes, cache_entries)
     }
     let sec = JamRuntimeApi.wall_time_sec()
     let now = JamRuntimeApi.now_ns()
@@ -5421,6 +5648,8 @@ priv fn hs_new_common(
         pool: move pool,
         memory: hs_memory_new(use_pool, ev_fd),
         egress: move egress,
+        ws_egress: move ws_egress,
+        cache_mgr: move cache_mgr,
         workers: move workers,
         tenant_waiters: move tenant_waiters,
         clients: Vec.new(),
@@ -5454,6 +5683,8 @@ priv fn hs_shutdown(mut hs: HostServer) needs { JamRuntimeApi, TlsShim } {
             hs_stop_worker_slot(mut hs, wi, false, now)
         }
     }
+    ws_egress_mgr_free(mut hs.ws_egress)
+    cache_mgr_free(mut hs.cache_mgr)
     egress_mgr_free(mut hs.egress)
     for level in mut hs.memory.levels {
         pool_level_close(mut level)
@@ -5706,6 +5937,11 @@ pub fn partition_config_for_shard(cfg: JamConfig, shard_idx: u32, shard_count: u
         if ob_mc > 0u32 {
             let ob_part = partition_u32(ob_mc, shard_idx, shard_count)
             out.workers[i].outbound.max_concurrent = if ob_part == 0u32 { 1u32 } else { ob_part }
+        }
+        let ob_mw = cfg.workers[i].outbound.max_websockets
+        if ob_mw > 0u32 {
+            let ws_part = partition_u32(ob_mw, shard_idx, shard_count)
+            out.workers[i].outbound.max_websockets = if ws_part == 0u32 { 1u32 } else { ws_part }
         }
     }
     move out

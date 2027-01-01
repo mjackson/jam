@@ -4887,3 +4887,477 @@ test "http_host isolates per-tenant outbound policy and CA stores and partitions
     }
 }
 
+priv fn hh_ws_make_open(ws_id: u32, url: str) -> Vec<u8> {
+    let msg = IpcWsOpen {
+        ws_id,
+        flags: 0u16,
+        url: hh_eg_bytes(url),
+        origin: Vec.new(),
+        protocols: Vec.new(),
+        headers: Vec.new(),
+        timeout_ms: 0u32,
+    }
+    match ipc_encode_ws_open(msg) {
+        .Ok(b) => move b,
+        .Error(_) => { assert false; Vec.new() },
+    }
+}
+
+priv fn hh_cache_make_req_wire(req_id: u32, op: u8, name: str, has_req: bool, method: str, url: str, has_res: bool, body: str) -> Vec<u8> {
+    let req = IpcCacheReq {
+        req_id,
+        op,
+        flags: 0u16,
+        cache_name: hh_eg_bytes(name),
+        has_request: has_req,
+        request: if has_req {
+            IpcCacheRequestData { method: hh_eg_bytes(method), url: hh_eg_bytes(url), headers: Vec.new() }
+        } else {
+            ipc_cache_empty_request()
+        },
+        has_response: has_res,
+        response: if has_res {
+            IpcCacheResponseData {
+                status: 200u16,
+                status_text: hh_eg_bytes("OK"),
+                url: hh_eg_bytes(url),
+                headers: Vec.new(),
+                body: hh_eg_bytes(body),
+            }
+        } else {
+            ipc_cache_empty_response()
+        },
+    }
+    match ipc_encode_cache_req(req) {
+        .Ok(b) => move b,
+        .Error(_) => { assert false; Vec.new() },
+    }
+}
+
+priv fn hh_cache_wait_res(
+    wrk_fd: i32,
+    mut hs: HostServer,
+    mut tokens: [u64],
+    mut events: [u32],
+    mut rx: Vec<u8>,
+) -> IpcCacheRes needs { JamRuntimeApi, TlsShim } {
+    for _ in 0..200 {
+        let fo = hh_eg_try_recv_frame(wrk_fd, mut rx)
+        if fo is .Some((_, fop, _, fpayload)) {
+            if fop == OP_CACHE_RES {
+                match ipc_decode_cache_res(fpayload) {
+                    .Ok(r) => return move r,
+                    .Error(_) => assert false,
+                }
+            }
+        }
+        assert hs_step(mut hs, mut tokens, mut events, 5)
+    }
+    assert false
+    IpcCacheRes {
+        req_id: 0u32, op: 0u8, status: -99i32, bool_val: false, has_bucket: false,
+        bucket_index: 0i32, cache_names: Vec.new(), requests: Vec.new(), responses: Vec.new(),
+    }
+}
+
+test "http_host wires HostWsEgressMgr with shared TLS ctx, concurrency cap, sweep, and clean FD cleanup" {
+    provide { JamRuntimeApi, TlsShim } {
+        let (lfd, port) = hh_eg_listen_ephemeral()
+        let ca_path = "/tmp/jam_hh_ws_ca_${JamRuntimeApi.now_ns()}.pem"
+        let ca_pb: [u8] = ca_path
+        let ca_data: [u8] = HH_TEST_CA_PEM
+        assert JamRuntimeApi.write_file(ca_pb, ca_data) == 0
+
+        let raw = "{
+            \"max_workers\": 2,
+            \"workers\": {
+                \"alpha\": {
+                    \"main\": \"a.jam\",
+                    \"default\": true,
+                    \"outbound\": { \"allow\": [\"127.0.0.1:${port}\"], \"allow_private_ips\": true, \"max_websockets\": 1 },
+                    \"ca_certs\": [\"${ca_path}\"]
+                }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(raw, ".")
+        let cfg = cfg_opt ?? { JamRuntimeApi.unlink(ca_pb); JamRuntimeApi.fd_close(lfd); assert false; return }
+
+        // partition_config_for_shard splits outbound.max_websockets across shards.
+        let cfg_p = cfg.clone()
+        cfg_p.workers[0].outbound.max_websockets = 5u32
+        let p0 = partition_config_for_shard(cfg_p, 0u32, 2u32)
+        let p1 = partition_config_for_shard(cfg_p, 1u32, 2u32)
+        assert p0.workers[0].outbound.max_websockets == 3u32
+        assert p1.workers[0].outbound.max_websockets == 2u32
+
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { JamRuntimeApi.unlink(ca_pb); JamRuntimeApi.fd_close(lfd); assert false; return }
+        let no_z = ZygoteHandle { ctrl_fd: -1, pid: -1 }
+        let hs = hs_new_common(-1, false, no_z, cfg, router, Vec.new(), 0u32) ?? {
+            JamRuntimeApi.unlink(ca_pb); JamRuntimeApi.fd_close(lfd); assert false; return
+        }
+        JamRuntimeApi.unlink(ca_pb)
+
+        // Shared TLS ctx invariant: borrowed from HostEgressMgr with owns_tls_ctx == false (no double-free).
+        assert hs.ws_egress.tenants.len() == 1
+        assert !hs.ws_egress.tenants[0].owns_tls_ctx
+        assert hs.ws_egress.tenants[0].policy.max_concurrent == 1u32
+
+        let wp: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut wp) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp[0]) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(wp[1]) == 0
+        let wrk_fd = wp[1]
+        hs.workers[0].phase = .Ready
+        hs.workers[0].handle = WorkerHandle { ipc_fd: wp[0], pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+        hs_sync_worker_ev(mut hs, 0u64)
+
+        let cp: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut cp) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(cp[1]) == 0
+        assert hs_alloc_client(mut hs, cp[0], JamRuntimeApi.now_ns())
+        let req1 = "GET /ws1 HTTP/1.1\r\nHost: w.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cp[1], req1) == req1.len().to_i32()
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+        let sid1 = hh_eg_recv_req_head(wrk_fd, mut hs, mut tokens, mut events)
+
+        // 1. OP_WS_OPEN creates an active outbound WS connection; second exceeds max_websockets=1.
+        hh_eg_send_frame(wrk_fd, sid1, OP_WS_OPEN, 0u16, hh_ws_make_open(1u32, "ws://127.0.0.1:${port}/sock1"))
+        let steps: i32 = 0
+        while ws_egress_mgr_active_count(hs.ws_egress) == 0u32 && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 1u32
+
+        hh_eg_send_frame(wrk_fd, sid1, OP_WS_OPEN, 0u16, hh_ws_make_open(2u32, "ws://127.0.0.1:${port}/sock2"))
+        let w_rx: Vec<u8> = Vec.new()
+        let saw_conc_err = false
+        steps = 0
+        while !saw_conc_err && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+            while true {
+                let fo = hh_eg_try_recv_frame(wrk_fd, mut w_rx)
+                let .Some((fsid, fop, _, fpayload)) = fo else { break }
+                if fsid == sid1 && fop == OP_WS_EVENT {
+                    match ipc_decode_ws_event(fpayload) {
+                        .Ok(ev) => {
+                            if ev.ws_id == 2u32 && ev.kind == WS_EVENT_ERROR && ev.error_code == WS_MGR_ERR_CONCURRENCY {
+                                saw_conc_err = true
+                            }
+                        },
+                        .Error(_) => assert false,
+                    }
+                }
+            }
+        }
+        assert saw_conc_err
+
+        // 2. Stale worker_gen event in hs_dispatch_ws_events is dropped without queuing.
+        let stale_evs: Vec<WsEgressOutEvent> = Vec.new()
+        stale_evs.push(.Event {
+            worker_slot: 0u32,
+            worker_gen: hs.workers[0].gen + 1u32,
+            stream_id: sid1,
+            event: IpcWsEvent {
+                ws_id: 99u32, kind: WS_EVENT_ERROR, flags: 0u16, code: 0u16,
+                error_code: WS_ERR_CONNECT, protocol: Vec.new(), data: hh_eg_bytes("stale"),
+            },
+        })
+        hs_dispatch_ws_events(mut hs, stale_evs, JamRuntimeApi.now_ns())
+        assert hh_eg_try_recv_frame(wrk_fd, mut w_rx).is_none()
+
+        // 3. Normal stream end aborts leftover WS egress connection cleanly.
+        let rh: Vec<u8> = Vec.new()
+        ipc_push_u16(mut rh, 200u16); ipc_push_u16(mut rh, 10u16); rh.push_str("text/plain")
+        hh_eg_send_frame(wrk_fd, sid1, OP_RES_HEAD, RES_FLAG_END_STREAM, rh)
+        steps = 0
+        while ws_egress_mgr_active_count(hs.ws_egress) > 0u32 && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+        JamRuntimeApi.fd_close(cp[1])
+
+        // 4. Coarse timeout sweep expires overdue WS handshake and notifies owning worker.
+        let cp2: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut cp2) == 0
+        assert JamRuntimeApi.fd_set_nonblocking(cp2[1]) == 0
+        assert hs_alloc_client(mut hs, cp2[0], JamRuntimeApi.now_ns())
+        let req2 = "GET /ws-timeout HTTP/1.1\r\nHost: w.test\r\n\r\n"
+        assert JamRuntimeApi.fd_write_some(cp2[1], req2) == req2.len().to_i32()
+        let sid2 = hh_eg_recv_req_head(wrk_fd, mut hs, mut tokens, mut events)
+        hh_eg_send_frame(wrk_fd, sid2, OP_WS_OPEN, 0u16, hh_ws_make_open(3u32, "ws://127.0.0.1:${port}/hang"))
+        steps = 0
+        while ws_egress_mgr_active_count(hs.ws_egress) == 0u32 && steps < 200 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 1u32
+        let fut_ns: u64 = 0u64
+        for ci in 0..hs.ws_egress.conns.len() {
+            if ws_conn_sm_is_active(hs.ws_egress.conns[ci].sm) {
+                fut_ns = hs.ws_egress.conns[ci].deadline_ns + 1u64
+            }
+        }
+        assert fut_ns > 0u64
+        hs_coarse_sweep(mut hs, fut_ns)
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+        let saw_timeout = false
+        for _ in 0..10 {
+            let fo = hh_eg_try_recv_frame(wrk_fd, mut w_rx)
+            if fo is .Some((fsid, fop, _, fpayload)) {
+                if fsid == sid2 && fop == OP_WS_EVENT {
+                    match ipc_decode_ws_event(fpayload) {
+                        .Ok(ev) => {
+                            if ev.ws_id == 3u32 && ev.kind == WS_EVENT_ERROR { saw_timeout = true }
+                        },
+                        .Error(_) => assert false,
+                    }
+                }
+            }
+        }
+        assert saw_timeout
+
+        // 5. hs_stop_worker_slot aborts ALL WS conns for worker slot (even non-current stream_id).
+        let _ = ws_egress_mgr_open(
+            mut hs.ws_egress, hs.ev_fd, hs_tenant_key(0u64), 0u32, 999u32,
+            IpcWsOpen {
+                ws_id: 4u32, flags: 0u16, url: hh_eg_bytes("ws://127.0.0.1:${port}/orphan"),
+                origin: Vec.new(), protocols: Vec.new(), headers: Vec.new(), timeout_ms: 0u32,
+            },
+            JamRuntimeApi.now_ns(), hs.workers[0].gen,
+        )
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 1u32
+        hs_stop_worker_slot(mut hs, 0u64, true, JamRuntimeApi.now_ns())
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+
+        JamRuntimeApi.fd_close(cp2[1])
+        JamRuntimeApi.fd_close(lfd)
+        JamRuntimeApi.fd_close(wrk_fd)
+        hs_shutdown(mut hs)
+    }
+}
+
+test "http_host dispatches OP_CACHE_REQ with tenant isolation, disabled cache, and clean shutdown" {
+    provide { JamRuntimeApi, TlsShim } {
+        let raw = "{
+            \"max_workers\": 3,
+            \"workers\": {
+                \"alpha\": {
+                    \"main\": \"a.jam\",
+                    \"cache\": { \"max_bytes\": 65536, \"max_entries\": 16 },
+                    \"routes\": [{ \"host\": \"a.test\", \"path_prefix\": \"/\" }]
+                },
+                \"beta\": {
+                    \"main\": \"b.jam\",
+                    \"cache\": { \"max_bytes\": 65536, \"max_entries\": 16 },
+                    \"routes\": [{ \"host\": \"b.test\", \"path_prefix\": \"/\" }]
+                },
+                \"gamma\": {
+                    \"main\": \"g.jam\",
+                    \"cache\": false,
+                    \"routes\": [{ \"host\": \"g.test\", \"path_prefix\": \"/\" }]
+                }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(raw, ".")
+        let cfg = cfg_opt ?? { assert false; return }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { assert false; return }
+        let no_z = ZygoteHandle { ctrl_fd: -1, pid: -1 }
+        let hs = hs_new_common(-1, false, no_z, cfg, router, Vec.new(), 0u32) ?? { assert false; return }
+        hs.use_pool = true
+
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        let wp0: [i32; 2] = [-1, -1]
+        let wp1: [i32; 2] = [-1, -1]
+        let wp2: [i32; 2] = [-1, -1]
+        assert JamRuntimeApi.socketpair(mut wp0) == 0
+        assert JamRuntimeApi.socketpair(mut wp1) == 0
+        assert JamRuntimeApi.socketpair(mut wp2) == 0
+        let wfds: [i32; 3] = [wp0[1], wp1[1], wp2[1]]
+        let host_fds: [i32; 3] = [wp0[0], wp1[0], wp2[0]]
+        let now_init = JamRuntimeApi.now_ns()
+        for i in 0..3u64 {
+            assert JamRuntimeApi.fd_set_nonblocking(host_fds[i]) == 0
+            assert JamRuntimeApi.fd_set_nonblocking(wfds[i]) == 0
+            hs.workers[i].phase = .Ready
+            hs.workers[i].tenant_idx = i.to_u32()
+            hs.workers[i].handle = WorkerHandle { ipc_fd: host_fds[i], pid: -1, initial_window_bytes: IPC_DEFAULT_WINDOW_BYTES }
+            pool_sm_commit_spawn(mut hs.pool, i.to_u32(), i.to_u32(), now_init)
+            hs_sync_worker_ev(mut hs, i)
+            hs.workers[i].active_stream = (i.to_u32() + 1u32) * 10u32
+            hs.workers[i].wait_until_active = true
+            hs.workers[i].wait_until_stream_id = (i.to_u32() + 1u32) * 10u32
+            hs.workers[i].wait_until_deadline_ns = now_init + 60000000000u64
+        }
+
+        // Alpha (t0) OPEN + PUT + MATCH succeeds.
+        let rx0: Vec<u8> = Vec.new()
+        let sid0 = 10u32
+        hh_eg_send_frame(wfds[0], sid0, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(1u32, CACHE_OP_OPEN, "v1", false, "", "", false, ""))
+        let r_open = hh_cache_wait_res(wfds[0], mut hs, mut tokens, mut events, mut rx0)
+        assert r_open.status == IPC_CACHE_STATUS_OK && r_open.has_bucket
+
+        hh_eg_send_frame(wfds[0], sid0, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(2u32, CACHE_OP_PUT, "v1", true, "GET", "https://a.test/x", true, "alpha-val"))
+        let r_put = hh_cache_wait_res(wfds[0], mut hs, mut tokens, mut events, mut rx0)
+        assert r_put.status == IPC_CACHE_STATUS_OK
+
+        hh_eg_send_frame(wfds[0], sid0, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(3u32, CACHE_OP_MATCH, "v1", true, "GET", "https://a.test/x", false, ""))
+        let r_hit = hh_cache_wait_res(wfds[0], mut hs, mut tokens, mut events, mut rx0)
+        assert r_hit.status == IPC_CACHE_STATUS_OK && r_hit.bool_val && r_hit.responses.len() == 1
+        assert (std.text.from_utf8(r_hit.responses[0].body) ?? "") == "alpha-val"
+
+        // Beta (t1) cannot see Alpha's entry (strict tenant isolation).
+        let rx1: Vec<u8> = Vec.new()
+        let sid1 = 20u32
+        hh_eg_send_frame(wfds[1], sid1, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(4u32, CACHE_OP_MATCH, "v1", true, "GET", "https://a.test/x", false, ""))
+        let r_miss = hh_cache_wait_res(wfds[1], mut hs, mut tokens, mut events, mut rx1)
+        assert r_miss.status == IPC_CACHE_STATUS_NOT_FOUND && !r_miss.bool_val
+
+        // Gamma (t2, cache: false) rejects OPEN and PUT with IPC_CACHE_STATUS_QUOTA (-7); HAS is false.
+        let rx2: Vec<u8> = Vec.new()
+        let sid2 = 30u32
+        hh_eg_send_frame(wfds[2], sid2, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(5u32, CACHE_OP_OPEN, "v1", false, "", "", false, ""))
+        let r_dis_open = hh_cache_wait_res(wfds[2], mut hs, mut tokens, mut events, mut rx2)
+        assert r_dis_open.status == IPC_CACHE_STATUS_QUOTA
+
+        hh_eg_send_frame(wfds[2], sid2, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(6u32, CACHE_OP_PUT, "v1", true, "GET", "https://g.test/x", true, "blocked"))
+        let r_dis_put = hh_cache_wait_res(wfds[2], mut hs, mut tokens, mut events, mut rx2)
+        assert r_dis_put.status == IPC_CACHE_STATUS_QUOTA
+
+        hh_eg_send_frame(wfds[2], sid2, OP_CACHE_REQ, 0u16, hh_cache_make_req_wire(7u32, CACHE_OP_HAS, "v1", false, "", "", false, ""))
+        let r_dis_has = hh_cache_wait_res(wfds[2], mut hs, mut tokens, mut events, mut rx2)
+        assert r_dis_has.status == IPC_CACHE_STATUS_OK && !r_dis_has.bool_val
+
+        // Malformed OP_CACHE_REQ stops only the offending worker slot (beta), leaving alpha healthy.
+        let bad_bytes: [u8] = [1u8, 2u8, 3u8]
+        hh_eg_send_frame(wfds[1], sid1, OP_CACHE_REQ, 0u16, bad_bytes)
+        let steps: i32 = 0
+        while hs.workers[1].phase != .Vacant && steps < 100 {
+            steps += 1
+            assert hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert hs.workers[1].phase == .Vacant
+        assert hs.workers[0].phase == .Ready
+
+        // Oversized OP_CACHE_RES encode failures (.TooManyItems, .FieldTooLarge, .PayloadTooLarge)
+        // and TX-headroom overflow map to IPC_CACHE_STATUS_QUOTA instead of killing the worker.
+        let too_many_names: Vec<Vec<u8>> = Vec.with_capacity(IPC_CACHE_MAX_ITEMS.to_u64() + 1u64)
+        for _ in 0..(IPC_CACHE_MAX_ITEMS.to_u64() + 1u64) {
+            too_many_names.push(hh_eg_bytes("c"))
+        }
+        let r_many = IpcCacheRes {
+            req_id: 11u32, op: CACHE_OP_KEYS_CACHE, status: IPC_CACHE_STATUS_OK, bool_val: false,
+            has_bucket: false, bucket_index: 0i32, cache_names: move too_many_names,
+            requests: Vec.new(), responses: Vec.new(),
+        }
+        let b_many = hs_encode_cache_res_or_quota(r_many, 0u64, HTTP_MAX_IPC_TX_BYTES) ?? { assert false; Vec.new() }
+        match ipc_decode_cache_res(b_many) {
+            .Ok(d) => assert d.req_id == 11u32 && d.op == CACHE_OP_KEYS_CACHE && d.status == IPC_CACHE_STATUS_QUOTA,
+            .Error(_) => assert false,
+        }
+
+        let big_name: Vec<u8> = Vec.with_capacity(IPC_CACHE_MAX_NAME_BYTES.to_u64() + 1u64)
+        for _ in 0..(IPC_CACHE_MAX_NAME_BYTES.to_u64() + 1u64) { big_name.push(97u8) }
+        let big_names: Vec<Vec<u8>> = Vec.new()
+        big_names.push(move big_name)
+        let r_field = IpcCacheRes {
+            req_id: 12u32, op: CACHE_OP_KEYS_CACHE, status: IPC_CACHE_STATUS_OK, bool_val: false,
+            has_bucket: false, bucket_index: 0i32, cache_names: move big_names,
+            requests: Vec.new(), responses: Vec.new(),
+        }
+        let b_field = hs_encode_cache_res_or_quota(r_field, 0u64, HTTP_MAX_IPC_TX_BYTES) ?? { assert false; Vec.new() }
+        match ipc_decode_cache_res(b_field) {
+            .Ok(d) => assert d.req_id == 12u32 && d.op == CACHE_OP_KEYS_CACHE && d.status == IPC_CACHE_STATUS_QUOTA,
+            .Error(_) => assert false,
+        }
+
+        let big_body: Vec<u8> = Vec.with_capacity(IPC_CACHE_MAX_BODY_BYTES.to_u64() + 1u64)
+        for _ in 0..(IPC_CACHE_MAX_BODY_BYTES.to_u64() + 1u64) { big_body.push(65u8) }
+        let big_resps: Vec<IpcCacheResponseData> = Vec.new()
+        big_resps.push(IpcCacheResponseData {
+            status: 200u16, status_text: hh_eg_bytes("OK"), url: hh_eg_bytes("https://a.test/big"),
+            headers: Vec.new(), body: move big_body,
+        })
+        let r_payload = IpcCacheRes {
+            req_id: 13u32, op: CACHE_OP_MATCH, status: IPC_CACHE_STATUS_OK, bool_val: true,
+            has_bucket: false, bucket_index: 0i32, cache_names: Vec.new(),
+            requests: Vec.new(), responses: move big_resps,
+        }
+        let b_payload = hs_encode_cache_res_or_quota(r_payload, 0u64, HTTP_MAX_IPC_TX_BYTES) ?? { assert false; Vec.new() }
+        match ipc_decode_cache_res(b_payload) {
+            .Ok(d) => assert d.req_id == 13u32 && d.op == CACHE_OP_MATCH && d.status == IPC_CACHE_STATUS_QUOTA,
+            .Error(_) => assert false,
+        }
+
+        // Non-quota encode error (invalid req_id == 0) still fails closed (.None).
+        let r_invalid = IpcCacheRes {
+            req_id: 0u32, op: CACHE_OP_OPEN, status: IPC_CACHE_STATUS_OK, bool_val: false,
+            has_bucket: false, bucket_index: 0i32, cache_names: Vec.new(),
+            requests: Vec.new(), responses: Vec.new(),
+        }
+        assert hs_encode_cache_res_or_quota(r_invalid, 0u64, HTTP_MAX_IPC_TX_BYTES).is_none()
+
+        // Overflow-safe TX headroom: small encoded response falls back to QUOTA when queued bytes leave insufficient room.
+        let r_ok_small = IpcCacheRes {
+            req_id: 14u32, op: CACHE_OP_MATCH, status: IPC_CACHE_STATUS_OK, bool_val: true,
+            has_bucket: false, bucket_index: 0i32, cache_names: Vec.new(),
+            requests: Vec.new(),
+            responses: [IpcCacheResponseData {
+                status: 200u16, status_text: hh_eg_bytes("OK"), url: hh_eg_bytes("https://a.test/x"),
+                headers: Vec.new(), body: hh_eg_bytes("alpha-val"),
+            }],
+        }
+        let b_headroom = hs_encode_cache_res_or_quota(r_ok_small, HTTP_MAX_IPC_TX_BYTES - 48u64, HTTP_MAX_IPC_TX_BYTES) ?? { assert false; Vec.new() }
+        match ipc_decode_cache_res(b_headroom) {
+            .Ok(d) => assert d.req_id == 14u32 && d.op == CACHE_OP_MATCH && d.status == IPC_CACHE_STATUS_QUOTA,
+            .Error(_) => assert false,
+        }
+
+        // Overflow check with u64::MAX queued bytes.
+        let r_max = IpcCacheRes {
+            req_id: 15u32, op: CACHE_OP_HAS, status: IPC_CACHE_STATUS_OK, bool_val: false,
+            has_bucket: false, bucket_index: 0i32, cache_names: Vec.new(),
+            requests: Vec.new(), responses: Vec.new(),
+        }
+        let b_max = hs_encode_cache_res_or_quota(r_max, 18446744073709551615u64, HTTP_MAX_IPC_TX_BYTES) ?? { assert false; Vec.new() }
+        match ipc_decode_cache_res(b_max) {
+            .Ok(d) => assert d.req_id == 15u32 && d.op == CACHE_OP_HAS && d.status == IPC_CACHE_STATUS_QUOTA,
+            .Error(_) => assert false,
+        }
+
+        // Live handler regression: pre-fill alpha's ipc_tx leaving 64 bytes headroom (< hit frame, >= 36-byte QUOTA frame).
+        let fill_len = HTTP_MAX_IPC_TX_BYTES - 64u64
+        hs.workers[0].ipc_tx = iq_with_capacity(fill_len + 64u64)
+        for _ in 0..fill_len { hs.workers[0].ipc_tx.data.push(0u8) }
+        let match_req = hh_cache_make_req_wire(16u32, CACHE_OP_MATCH, "v1", true, "GET", "https://a.test/x", false, "")
+        hs.workers[0].ipc_rx = iq_new()
+        ipc_push_u32(mut hs.workers[0].ipc_rx.data, sid0)
+        ipc_push_u16(mut hs.workers[0].ipc_rx.data, OP_CACHE_REQ)
+        ipc_push_u16(mut hs.workers[0].ipc_rx.data, 0u16)
+        ipc_push_u32(mut hs.workers[0].ipc_rx.data, match_req.len().to_u32())
+        hs.workers[0].ipc_rx.data.push_bytes(match_req)
+        assert hs_process_worker_ipc_rx(mut hs, 0u64, JamRuntimeApi.now_ns())
+        assert hs.workers[0].phase == .Ready
+        let tx_len = hs.workers[0].ipc_tx.data.len()
+        assert tx_len == fill_len + 36u64
+        assert ipc_u32(hs.workers[0].ipc_tx.data, fill_len) == sid0
+        assert ipc_u16(hs.workers[0].ipc_tx.data, fill_len + 4u64) == OP_CACHE_RES
+        match ipc_decode_cache_res(hs.workers[0].ipc_tx.data[(fill_len + 12u64)..tx_len]) {
+            .Ok(d) => assert d.req_id == 16u32 && d.op == CACHE_OP_MATCH && d.status == IPC_CACHE_STATUS_QUOTA,
+            .Error(_) => assert false,
+        }
+
+        for i in 0..3u64 { JamRuntimeApi.fd_close(wfds[i]) }
+        hs_shutdown(mut hs)
+    }
+}
+
