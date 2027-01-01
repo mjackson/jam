@@ -78,7 +78,7 @@ function parseIters(urlStr: string): number {
   if (raw === null) return DEFAULT_ITERS;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_ITERS;
-  return Math.min(Math.floor(n), 1_000_000);
+  return Math.min(Math.floor(n), 10_000_000);
 }
 
 export function runMicro(iters: number): MicroResult {

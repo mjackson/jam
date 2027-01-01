@@ -93,6 +93,35 @@ EXPECTED_REALWORLD_CHECKSUMS = {
     "rw_preact": (30, 489933114),
     "rw_markdown_yaml": (10, 2702263711),
 }
+VALID_ITERS_MODES = ("default", "calibrated", "both")
+# Calibrated iteration counts so every workload runs >= 5 ms (target ~6-15 ms)
+# on pinned Bun 1.5.0 AOT, avoiding Jam's 100 us Spectre timer quantization.
+CALIBRATED_ITERS: dict[str, int] = {
+    # core (7)
+    "numeric_loop": 60_000,
+    "object_shape": 3_000_000,
+    "json_serde": 10_000,
+    "closure_hof": 80_000,
+    "ssr_string": 2_000,
+    "regex_route": 80_000,
+    "dynamic_js": 4_000_000,
+    # holdout (5)
+    "ast_eval": 10_000,
+    "constraint_solver": 20_000,
+    "raytrace_vec": 3_000,
+    "api_transform": 3_000,
+    "component_ssr": 1_000,
+    # extended (5)
+    "async_pipeline": 12_000,
+    "map_set_graph": 40,
+    "binary_codec": 10_000,
+    "spread_destruct": 80_000,
+    "unicode_text": 20_000,
+    # realworld (3)
+    "rw_zod": 4_000,
+    "rw_preact": 400,
+    "rw_markdown_yaml": 250,
+}
 
 JAM_BATCH_REQUESTS = 10000
 JAM_CONCURRENCY = 32
@@ -538,6 +567,20 @@ def _expected_micro_entry(name: str) -> tuple[int, int]:
     raise KeyError(f"missing expected checksum for {name}")
 
 
+def calibrated_iters_for(name: str) -> int:
+    if name not in CALIBRATED_ITERS:
+        raise KeyError(f"missing calibrated iters for {name}")
+    return CALIBRATED_ITERS[name]
+
+
+def _micro_request_path(name: str, iters_mode: str) -> str:
+    if iters_mode == "calibrated":
+        return f"/?iters={calibrated_iters_for(name)}"
+    if iters_mode == "default":
+        return "/run"
+    raise ValueError(f"invalid single iters_mode: {iters_mode!r}")
+
+
 def _sha256_file_hex(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -643,16 +686,25 @@ def _geomean(values: list[float]) -> float | None:
     return math.exp(sum(math.log(v) for v in positives) / len(positives))
 
 
-def _validate_micro_payload(name: str, data: dict) -> tuple[int, float]:
+def _validate_micro_payload(
+    name: str,
+    data: dict,
+    *,
+    expected_iters: int | None = None,
+    verify_expected_checksum: bool = True,
+) -> tuple[int, float]:
     if not isinstance(data, dict) or data.get("micro") != name:
         raise RuntimeError(f"micro {name} unexpected payload: {data!r}")
     iters = data.get("iters")
     checksum = data.get("checksum")
     elapsed = data.get("elapsedMs")
     exp_iters, exp_sum = _expected_micro_entry(name)
-    if type(iters) is not int or iters != exp_iters:
-        raise RuntimeError(f"micro {name} expected iters={exp_iters}, got {iters!r}")
-    if type(checksum) is not int or checksum != exp_sum:
+    target_iters = exp_iters if expected_iters is None else expected_iters
+    if type(iters) is not int or iters != target_iters:
+        raise RuntimeError(f"micro {name} expected iters={target_iters}, got {iters!r}")
+    if type(checksum) is not int or checksum < 0:
+        raise RuntimeError(f"micro {name} invalid checksum: {checksum!r}")
+    if verify_expected_checksum and iters == exp_iters and checksum != exp_sum:
         raise RuntimeError(f"micro {name} checksum mismatch: expected {exp_sum}, got {checksum!r}")
     if (
         isinstance(elapsed, bool)
@@ -671,14 +723,17 @@ def _format_error_reason(exc: Exception) -> str:
     return msg
 
 
-def run_micros_local(
+def _run_micros_single(
     runs: int = 3,
     suite: str = "core",
     *,
     filter_substr: str | None = None,
     use_bun_cache: bool = True,
+    iters_mode: str = "default",
 ) -> dict:
-    """Directional local runner for micro/holdout/extended/realworld suites against jam and Bun 1.5 AOT."""
+    """Run a single iters_mode ('default' or 'calibrated') across selected workloads."""
+    if iters_mode not in ("default", "calibrated"):
+        raise ValueError(f"unknown iters_mode: {iters_mode!r} (expected default or calibrated)")
     workloads = _workloads_for_suite(suite)
     if filter_substr:
         workloads = tuple(w for w in workloads if filter_substr in w)
@@ -697,9 +752,11 @@ def run_micros_local(
             f"Note: skipping Bun {bun_ver} for micros (requires Bun 1.5.x AOT)."
         )
 
+    is_calibrated = iters_mode == "calibrated"
+    mode_note = ", iters=calibrated" if is_calibrated else ""
     filter_note = f", filter={filter_substr!r}" if filter_substr else ""
     print(
-        f"\n=== Pure-AOT Microbenchmarks [{suite}{filter_note}] ({runs} runs each, directional local check) ==="
+        f"\n=== Pure-AOT Microbenchmarks [{suite}{mode_note}{filter_note}] ({runs} runs each, directional local check) ==="
     )
     ok_count = 0
     err_count = 0
@@ -709,6 +766,10 @@ def run_micros_local(
             jam_art = os.path.join(td, f"{name}.jam")
             compile_ms: float | None = None
             jam_kb: float | None = None
+            target_iters = (
+                calibrated_iters_for(name) if is_calibrated else _expected_micro_entry(name)[0]
+            )
+            req_path = _micro_request_path(name, iters_mode)
             try:
                 t_build = time.perf_counter()
                 subprocess.check_call(
@@ -737,20 +798,30 @@ def run_micros_local(
                     ]
                 ) as srv:
                     status, _hdrs, body = srv.wait_for_http(
-                        port, "/run", timeout=15.0, poll_interval=0.005, label=f"jam {name}"
+                        port, req_path, timeout=15.0, poll_interval=0.005, label=f"jam {name}"
                     )
                     if status != 200:
                         raise RuntimeError(f"jam micro {name} warmup HTTP {status}: {body[:160]}")
-                    checksum, _ = _validate_micro_payload(name, json.loads(body))
+                    checksum, _ = _validate_micro_payload(
+                        name,
+                        json.loads(body),
+                        expected_iters=target_iters if is_calibrated else None,
+                        verify_expected_checksum=not is_calibrated,
+                    )
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
                     try:
                         for _ in range(runs):
-                            conn.request("GET", "/run")
+                            conn.request("GET", req_path)
                             resp = conn.getresponse()
                             raw = resp.read().decode("utf-8", errors="replace")
                             if resp.status != 200:
                                 raise RuntimeError(f"jam micro {name} HTTP {resp.status}: {raw[:160]}")
-                            got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
+                            got_sum, elapsed = _validate_micro_payload(
+                                name,
+                                json.loads(raw),
+                                expected_iters=target_iters if is_calibrated else None,
+                                verify_expected_checksum=not is_calibrated,
+                            )
                             if got_sum != checksum:
                                 raise RuntimeError(
                                     f"jam micro {name} checksum drift: {got_sum} != {checksum}"
@@ -772,11 +843,16 @@ def run_micros_local(
                     b_samples: list[float] = []
                     with ManagedProcess([outfile], env=env) as bsrv:
                         b_st, _h, b_body = bsrv.wait_for_http(
-                            b_port, "/run", timeout=15.0, poll_interval=0.005, label=f"bun {name}"
+                            b_port, req_path, timeout=15.0, poll_interval=0.005, label=f"bun {name}"
                         )
                         if b_st != 200:
                             raise RuntimeError(f"bun micro {name} warmup HTTP {b_st}: {b_body[:160]}")
-                        b_sum, _ = _validate_micro_payload(name, json.loads(b_body))
+                        b_sum, _ = _validate_micro_payload(
+                            name,
+                            json.loads(b_body),
+                            expected_iters=target_iters if is_calibrated else None,
+                            verify_expected_checksum=not is_calibrated,
+                        )
                         if b_sum != checksum:
                             raise RuntimeError(
                                 f"checksum mismatch for {name}: jam={checksum} bun={b_sum}"
@@ -784,14 +860,19 @@ def run_micros_local(
                         conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=30.0)
                         try:
                             for _ in range(runs):
-                                conn.request("GET", "/run")
+                                conn.request("GET", req_path)
                                 resp = conn.getresponse()
                                 raw = resp.read().decode("utf-8", errors="replace")
                                 if resp.status != 200:
                                     raise RuntimeError(
                                         f"bun micro {name} HTTP {resp.status}: {raw[:160]}"
                                     )
-                                got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
+                                got_sum, elapsed = _validate_micro_payload(
+                                    name,
+                                    json.loads(raw),
+                                    expected_iters=target_iters if is_calibrated else None,
+                                    verify_expected_checksum=not is_calibrated,
+                                )
                                 if got_sum != checksum:
                                     raise RuntimeError(
                                         f"bun micro {name} checksum drift: {got_sum} != {checksum}"
@@ -804,13 +885,14 @@ def run_micros_local(
                 ratio_val = (bun_med / jam_med) if (bun_med is not None and jam_med > 0) else None
                 ratio_str = f" (bun/jam={ratio_val:.2f}x)" if ratio_val is not None else ""
                 bun_str = f" bun_aot={bun_med:.3f}ms" if bun_med is not None else ""
+                iters_str = f" iters={target_iters}" if is_calibrated else ""
                 compile_str = f" compile={compile_ms:.1f}ms" if compile_ms is not None else ""
                 size_str = f" size={jam_kb:.1f}KB" if jam_kb is not None else ""
                 print(
-                    f"  [{name:17s}] checksum={checksum} jam={jam_med:.3f}ms"
+                    f"  [{name:17s}]{iters_str} checksum={checksum} jam={jam_med:.3f}ms"
                     f"{bun_str}{ratio_str}{compile_str}{size_str}"
                 )
-                results[name] = {
+                entry_res: dict[str, Any] = {
                     "checksum": checksum,
                     "jam_ms": jam_med,
                     "jam_samples_ms": jam_samples,
@@ -820,15 +902,23 @@ def run_micros_local(
                     "jam_kb": jam_kb,
                     "bun_cache_hit": bun_cache_hit if use_bun_aot else None,
                 }
+                if is_calibrated:
+                    entry_res["iters"] = target_iters
+                    entry_res["iters_mode"] = iters_mode
+                results[name] = entry_res
                 ok_count += 1
             except Exception as exc:
                 reason = _format_error_reason(exc)
                 print(f"  [{name:17s}] ERR ({reason})")
-                results[name] = {
+                err_res: dict[str, Any] = {
                     "error": reason,
                     "compile_ms": compile_ms,
                     "jam_kb": jam_kb,
                 }
+                if is_calibrated:
+                    err_res["iters"] = target_iters
+                    err_res["iters_mode"] = iters_mode
+                results[name] = err_res
                 err_count += 1
 
     ratios = [
@@ -836,11 +926,66 @@ def run_micros_local(
         for r in results.values()
         if "error" not in r and r.get("bun_over_jam_ratio") is not None
     ]
-    geo = _geomean(ratios)
-    if geo is not None and len(ratios) > 1:
-        print(f"  [{'geomean':17s}] bun/jam={geo:.2f}x ({len(ratios)} workloads)")
+    core_ratios = [
+        r["bun_over_jam_ratio"]
+        for w, r in results.items()
+        if w in MICRO_WORKLOADS and "error" not in r and r.get("bun_over_jam_ratio") is not None
+    ]
+    if is_calibrated:
+        core_geo = _geomean(core_ratios)
+        if core_geo is not None and len(core_ratios) > 1:
+            core_label = "7-core" if len(core_ratios) == len(MICRO_WORKLOADS) else f"{len(core_ratios)}-core"
+            print(f"  [{f'geomean {core_label}':17s}] bun/jam={core_geo:.2f}x ({len(core_ratios)} workloads)")
+        all_geo = _geomean(ratios)
+        if all_geo is not None and len(ratios) > 1:
+            all_total = len(MICRO_WORKLOADS) + len(HOLDOUT_WORKLOADS) + len(EXTENDED_WORKLOADS) + len(REALWORLD_WORKLOADS)
+            all_label = "20-all" if len(ratios) == all_total else f"{len(ratios)}-all"
+            print(f"  [{f'geomean {all_label}':17s}] bun/jam={all_geo:.2f}x ({len(ratios)} workloads)")
+    else:
+        geo = _geomean(ratios)
+        if geo is not None and len(ratios) > 1:
+            print(f"  [{'geomean':17s}] bun/jam={geo:.2f}x ({len(ratios)} workloads)")
     print(f"  [{'summary':17s}] passed={ok_count}/{len(workloads)} errors={err_count}")
     return results
+
+
+def run_micros_local(
+    runs: int = 3,
+    suite: str = "core",
+    *,
+    filter_substr: str | None = None,
+    use_bun_cache: bool = True,
+    iters_mode: str = "default",
+) -> dict:
+    """Directional local runner for micro/holdout/extended/realworld suites against jam and Bun 1.5 AOT."""
+    if iters_mode not in VALID_ITERS_MODES:
+        raise ValueError(
+            f"unknown iters_mode: {iters_mode!r} (expected one of {', '.join(VALID_ITERS_MODES)})"
+        )
+    if iters_mode == "both":
+        return {
+            "default": _run_micros_single(
+                runs=runs,
+                suite=suite,
+                filter_substr=filter_substr,
+                use_bun_cache=use_bun_cache,
+                iters_mode="default",
+            ),
+            "calibrated": _run_micros_single(
+                runs=runs,
+                suite=suite,
+                filter_substr=filter_substr,
+                use_bun_cache=use_bun_cache,
+                iters_mode="calibrated",
+            ),
+        }
+    return _run_micros_single(
+        runs=runs,
+        suite=suite,
+        filter_substr=filter_substr,
+        use_bun_cache=use_bun_cache,
+        iters_mode=iters_mode,
+    )
 
 
 def main():
@@ -889,6 +1034,12 @@ def main():
         default=3,
         help="Measured runs per microbenchmark when --micros or --holdout is set (default: 3).",
     )
+    parser.add_argument(
+        "--iters-mode",
+        choices=VALID_ITERS_MODES,
+        default="default",
+        help="Iteration count mode for microbenchmarks: default, calibrated (>=5ms on Bun 1.5.0 AOT), or both.",
+    )
     args = parser.parse_args()
 
     if args.holdout and args.suite not in (None, "holdout"):
@@ -916,8 +1067,12 @@ def main():
             micro_kwargs["filter_substr"] = args.filter
         if args.no_bun_cache:
             micro_kwargs["use_bun_cache"] = False
+        if args.iters_mode != "default":
+            micro_kwargs["iters_mode"] = args.iters_mode
         micro_res = run_micros_local(**micro_kwargs)
         payload = {"schema_version": 2, "suite": suite, "metadata": metadata, "micros": micro_res}
+        if args.iters_mode != "default":
+            payload["iters_mode"] = args.iters_mode
     else:
         jam_res = run_jam_benchmarks()
         qjs_res = run_qjs_benchmark()

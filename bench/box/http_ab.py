@@ -140,9 +140,38 @@ EXPECTED_REALWORLD_CHECKSUMS: dict[str, tuple[int, int]] = {
     "rw_preact": (30, 489933114),
     "rw_markdown_yaml": (10, 2702263711),
 }
+VALID_ITERS_MODES: tuple[str, ...] = ("default", "calibrated", "both")
+# Calibrated iteration counts so every workload runs >= 5 ms (target ~6-15 ms)
+# on pinned Bun 1.5.0 AOT, avoiding Jam's 100 us Spectre timer quantization.
+CALIBRATED_ITERS: dict[str, int] = {
+    # core (7)
+    "numeric_loop": 60_000,
+    "object_shape": 3_000_000,
+    "json_serde": 10_000,
+    "closure_hof": 80_000,
+    "ssr_string": 2_000,
+    "regex_route": 80_000,
+    "dynamic_js": 4_000_000,
+    # holdout (5)
+    "ast_eval": 10_000,
+    "constraint_solver": 20_000,
+    "raytrace_vec": 3_000,
+    "api_transform": 3_000,
+    "component_ssr": 1_000,
+    # extended (5)
+    "async_pipeline": 12_000,
+    "map_set_graph": 40,
+    "binary_codec": 10_000,
+    "spread_destruct": 80_000,
+    "unicode_text": 20_000,
+    # realworld (3)
+    "rw_zod": 4_000,
+    "rw_preact": 400,
+    "rw_markdown_yaml": 250,
+}
 _PATH_ONLY_REQ_WORKLOADS: frozenset[str] = frozenset({"hello", "compute"})
 _MICRO_OPTION_KEYS: frozenset[str] = frozenset(
-    {"micros", "suite", "runs", "warmup", "comparator", "bun-bin"}
+    {"micros", "suite", "runs", "warmup", "comparator", "bun-bin", "iters-mode"}
 )
 _JS_HEAVY_MSG = "jam-bench"
 _JS_HEAVY_SHA256 = hashlib.sha256(_JS_HEAVY_MSG.encode("utf-8")).hexdigest()
@@ -436,11 +465,39 @@ def _expected_micro_checksum_entry(micro: str) -> tuple[int, int] | None:
     return None
 
 
+def calibrated_iters_for(micro: str) -> int:
+    """Return the calibrated iteration count (>= 5 ms on Bun 1.5.0 AOT) for a workload."""
+    if micro not in CALIBRATED_ITERS:
+        raise KeyError(f"missing calibrated iters for {micro}")
+    return CALIBRATED_ITERS[micro]
+
+
+def _micro_iters_modes(iters_mode: str) -> tuple[str, ...]:
+    if iters_mode == "default":
+        return ("default",)
+    if iters_mode == "calibrated":
+        return ("calibrated",)
+    if iters_mode == "both":
+        return ("default", "calibrated")
+    raise ValueError(
+        f"unknown iters-mode: {iters_mode!r} (expected one of {', '.join(VALID_ITERS_MODES)})"
+    )
+
+
+def _micro_request_path(micro: str, iters_mode: str) -> str:
+    if iters_mode == "calibrated":
+        return f"/?iters={calibrated_iters_for(micro)}"
+    if iters_mode == "default":
+        return "/run"
+    raise ValueError(f"invalid single iters_mode: {iters_mode!r}")
+
+
 def parse_micro_output(
     text: str,
     expected_micro: str | None = None,
     *,
     strict_iters: bool = True,
+    expected_iters: int | None = None,
 ) -> dict[str, Any]:
     """Parse and validate a microbenchmark JSON response."""
     data = json.loads(text)
@@ -469,7 +526,16 @@ def parse_micro_output(
     ):
         raise ValueError(f"invalid elapsedMs: {elapsed!r}")
     expected_entry = _expected_micro_checksum_entry(micro)
-    if expected_entry is not None:
+    if expected_iters is not None:
+        if iters != expected_iters:
+            raise ValueError(
+                f"microbenchmark {micro} expected iters={expected_iters}, got {iters}"
+            )
+        if expected_entry is not None and iters == expected_entry[0] and checksum != expected_entry[1]:
+            raise AssertionError(
+                f"microbenchmark {micro} checksum mismatch: expected {expected_entry[1]}, got {checksum}"
+            )
+    elif expected_entry is not None:
         exp_iters, exp_sum = expected_entry
         if strict_iters and iters != exp_iters:
             raise ValueError(
@@ -546,6 +612,11 @@ def micro_options(args: list[str]) -> dict[str, Any]:
     comparator = values.get("comparator", "bun-aot")
     if comparator not in ("none", "bun-aot"):
         raise ValueError(f"unknown comparator: {comparator!r} (expected none or bun-aot)")
+    iters_mode = values.get("iters-mode", "default")
+    if iters_mode not in VALID_ITERS_MODES:
+        raise ValueError(
+            f"unknown iters-mode: {iters_mode!r} (expected one of {', '.join(VALID_ITERS_MODES)})"
+        )
     return {
         "suite": suite,
         "micros": selected,
@@ -553,6 +624,7 @@ def micro_options(args: list[str]) -> dict[str, Any]:
         "warmup": _parse_int(values.get("warmup", "1"), 20),
         "comparator": comparator,
         "bunBin": values.get("bun-bin"),
+        "itersMode": iters_mode,
     }
 
 
@@ -1226,6 +1298,9 @@ def _measure_micro_jam(
     artifact: str,
     opts: dict[str, Any],
     server_mask: str,
+    *,
+    iters_mode: str = "default",
+    tag_mode: bool = False,
 ) -> list[dict[str, Any]]:
     port = free_port()
     args = [
@@ -1245,21 +1320,26 @@ def _measure_micro_jam(
         "--max-cpu",
         "5s",
     ]
+    req_path = _micro_request_path(micro, iters_mode)
+    expected_iters = calibrated_iters_for(micro) if iters_mode == "calibrated" else None
 
     def _run(address: str, _pid: int, _abort_event: threading.Event) -> list[dict[str, Any]]:
-        url = address + "/run"
+        url = address + req_path
         for _ in range(opts["warmup"]):
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"micro {micro} warmup HTTP {status}")
-            parse_micro_output(body, micro)
+            parse_micro_output(body, micro, expected_iters=expected_iters)
         rows: list[dict[str, Any]] = []
         for run_idx in range(opts["runs"]):
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"micro {micro} run {run_idx} HTTP {status}")
-            parsed = parse_micro_output(body, micro)
-            rows.append({"name": binary_name, "run": run_idx, **parsed})
+            parsed = parse_micro_output(body, micro, expected_iters=expected_iters)
+            row: dict[str, Any] = {"name": binary_name, "run": run_idx, **parsed}
+            if tag_mode or iters_mode != "default":
+                row["itersMode"] = iters_mode
+            rows.append(row)
         return rows
 
     return with_server("taskset", args, _run)
@@ -1441,38 +1521,46 @@ def _measure_micro_bun_aot(
     opts: dict[str, Any],
     server_mask: str,
     *,
+    iters_mode: str = "default",
+    tag_mode: bool = False,
+    prebuilt_bin: str | None = None,
     startup_timeout_sec: float = 15.0,
     build_timeout_sec: float = 180.0,
     spawn_prefix: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    wrapper = out_dir / f"{micro}-bun-aot.ts"
-    outfile = out_dir / f"{micro}-bun-aot-bin"
-    wrapper.write_text(
-        _bun_http_wrapper_source(micro, entry_path),
-        encoding="utf-8",
-    )
-    extra_flags = ("--jsx-runtime", "classic") if entry_path.endswith(".tsx") else ()
-    subprocess.run(
-        bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile), extra_flags=extra_flags),
-        stdin=subprocess.DEVNULL,
-        check=True,
-        timeout=build_timeout_sec,
-    )
+    if prebuilt_bin is not None:
+        outfile = Path(prebuilt_bin)
+    else:
+        wrapper = out_dir / f"{micro}-bun-aot.ts"
+        outfile = out_dir / f"{micro}-bun-aot-bin"
+        wrapper.write_text(
+            _bun_http_wrapper_source(micro, entry_path),
+            encoding="utf-8",
+        )
+        extra_flags = ("--jsx-runtime", "classic") if entry_path.endswith(".tsx") else ()
+        subprocess.run(
+            bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile), extra_flags=extra_flags),
+            stdin=subprocess.DEVNULL,
+            check=True,
+            timeout=build_timeout_sec,
+        )
     port = free_port()
     env = os.environ.copy()
     env["PORT"] = str(port)
     env["BUN_REUSE_PORT"] = "0"
     prefix = ["taskset", "-c", server_mask] if spawn_prefix is None else spawn_prefix
+    req_path = _micro_request_path(micro, iters_mode)
+    expected_iters = calibrated_iters_for(micro) if iters_mode == "calibrated" else None
 
     def _run(address: str, _pid: int, abort_event: threading.Event) -> list[dict[str, Any]]:
-        url = address + "/run"
+        url = address + req_path
         for _ in range(opts["warmup"]):
             if abort_event.is_set():
                 raise _BenchmarkAborted("benchmark interrupted")
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"bun micro {micro} warmup HTTP {status}")
-            parse_micro_output(body, micro)
+            parse_micro_output(body, micro, expected_iters=expected_iters)
         rows: list[dict[str, Any]] = []
         for run_idx in range(opts["runs"]):
             if abort_event.is_set():
@@ -1480,8 +1568,11 @@ def _measure_micro_bun_aot(
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"bun micro {micro} run {run_idx} HTTP {status}")
-            parsed = parse_micro_output(body, micro)
-            rows.append({"name": comp_name, "run": run_idx, **parsed})
+            parsed = parse_micro_output(body, micro, expected_iters=expected_iters)
+            row: dict[str, Any] = {"name": comp_name, "run": run_idx, **parsed}
+            if tag_mode or iters_mode != "default":
+                row["itersMode"] = iters_mode
+            rows.append(row)
         return rows
 
     return _with_bun_server(
@@ -1647,13 +1738,16 @@ def _resolve_bun_comparator(opts: dict[str, Any]) -> tuple[dict[str, Any] | None
 def run_micros(argv: list[str]) -> int:
     if len(argv) < 3:
         raise AssertionError(
-            "usage: http_ab.py micros <result> <base> <candidate> [--suite core|holdout|extended|realworld|all] [--micros ...] [--runs N] [--warmup N] [--comparator bun-aot|none]"
+            "usage: http_ab.py micros <result> <base> <candidate> [--suite core|holdout|extended|realworld|all] [--micros ...] [--runs N] [--warmup N] [--comparator bun-aot|none] [--iters-mode default|calibrated|both]"
         )
     name, a, b, *args = argv
     if not (all(_VALID_NAME_RE.fullmatch(n) for n in (name, a, b)) and a != b):
         raise AssertionError("expected a result and two distinct builds")
 
     opts = micro_options(args)
+    iters_mode = opts["itersMode"]
+    modes_to_run = _micro_iters_modes(iters_mode)
+    tag_mode = iters_mode != "default"
     topology = _exec(["lscpu", "-p=CPU,CORE,SOCKET"])
     cpu_layout = placement(
         topology,
@@ -1688,6 +1782,16 @@ def run_micros(argv: list[str]) -> int:
         with (out / filename).open("x", encoding="utf-8") as fh:
             fh.write(text)
 
+    meta_opts: dict[str, Any] = {
+        "suite": opts["suite"],
+        "micros": opts["micros"],
+        "runs": opts["runs"],
+        "warmup": opts["warmup"],
+        "comparator": opts["comparator"],
+    }
+    if iters_mode != "default":
+        meta_opts["itersMode"] = iters_mode
+
     meta: dict[str, Any] = {
         "schema": 1,
         "mode": "micros",
@@ -1695,13 +1799,7 @@ def run_micros(argv: list[str]) -> int:
         "binaries": binaries,
         "comparator": comparator_meta,
         "harness": _read("revision"),
-        "options": {
-            "suite": opts["suite"],
-            "micros": opts["micros"],
-            "runs": opts["runs"],
-            "warmup": opts["warmup"],
-            "comparator": opts["comparator"],
-        },
+        "options": meta_opts,
         "server": server,
         "client": client,
         "topology": topology,
@@ -1712,6 +1810,8 @@ def run_micros(argv: list[str]) -> int:
         "python": platform.python_version(),
         "command": ["bench/box/benchbox", "micros-ab", a, b, *args],
     }
+    if iters_mode != "default":
+        meta["calibratedIters"] = {m: calibrated_iters_for(m) for m in opts["micros"]}
     write_exclusive("metadata.json", json.dumps(meta, indent=2) + "\n")
 
     _exec(["taskset", "-apc", ",".join(str(x) for x in client), str(os.getpid())])
@@ -1721,54 +1821,123 @@ def run_micros(argv: list[str]) -> int:
         entry = str(micro_entry_path(micro, bench_dir, repo_root))
         print(f"Micro {micro}", file=sys.stderr)
         for bin_name in (a, b):
+            art = str((artifact_out / f"{micro}-{bin_name}.jam").resolve())
             try:
-                art = str((artifact_out / f"{micro}-{bin_name}.jam").resolve())
                 _exec([str(Path("bins", bin_name).resolve()), "build", entry, "-o", art])
-                bin_rows = _measure_micro_jam(bin_name, micro, art, opts, server_mask)
-                for row in bin_rows:
-                    with raw_path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(row) + "\n")
-                    rows.append(row)
             except _BenchmarkAborted:
                 raise
             except Exception as exc:
                 err_msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
                 print(f"Micro {micro} [{bin_name}] ERR: {err_msg}", file=sys.stderr)
-                err_row = {"name": bin_name, "micro": micro, "error": err_msg}
-                with raw_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(err_row) + "\n")
-                rows.append(err_row)
-        if comparator_meta is not None and bun_bin is not None:
-            try:
-                comp_rows = _measure_micro_bun_aot(
-                    bun_bin,
-                    comparator_meta["name"],
-                    micro,
-                    entry,
-                    artifact_out,
-                    opts,
-                    server_mask,
-                )
-                for row in comp_rows:
+                for m in modes_to_run:
+                    err_row: dict[str, Any] = {"name": bin_name, "micro": micro, "error": err_msg}
+                    if tag_mode:
+                        err_row["itersMode"] = m
                     with raw_path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(row) + "\n")
-                    rows.append(row)
-            except _BenchmarkAborted:
-                raise
-            except Exception as exc:
-                err_msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-                print(
-                    f"Micro {micro} [{comparator_meta['name']}] ERR: {err_msg}",
-                    file=sys.stderr,
-                )
-                err_row = {
-                    "name": comparator_meta["name"],
-                    "micro": micro,
-                    "error": err_msg,
-                }
-                with raw_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(err_row) + "\n")
-                rows.append(err_row)
+                        fh.write(json.dumps(err_row) + "\n")
+                    rows.append(err_row)
+                continue
+            for m in modes_to_run:
+                try:
+                    bin_rows = _measure_micro_jam(
+                        bin_name,
+                        micro,
+                        art,
+                        opts,
+                        server_mask,
+                        iters_mode=m,
+                        tag_mode=tag_mode,
+                    )
+                    for row in bin_rows:
+                        with raw_path.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(row) + "\n")
+                        rows.append(row)
+                except _BenchmarkAborted:
+                    raise
+                except Exception as exc:
+                    err_msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+                    print(f"Micro {micro} [{bin_name}/{m}] ERR: {err_msg}", file=sys.stderr)
+                    err_row = {"name": bin_name, "micro": micro, "error": err_msg}
+                    if tag_mode:
+                        err_row["itersMode"] = m
+                    with raw_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(err_row) + "\n")
+                    rows.append(err_row)
+        if comparator_meta is not None and bun_bin is not None:
+            bun_prebuilt: str | None = None
+            bun_build_err: str | None = None
+            if len(modes_to_run) > 1:
+                try:
+                    wrapper = artifact_out / f"{micro}-bun-aot.ts"
+                    outfile = artifact_out / f"{micro}-bun-aot-bin"
+                    wrapper.write_text(
+                        _bun_http_wrapper_source(micro, entry),
+                        encoding="utf-8",
+                    )
+                    extra_flags = ("--jsx-runtime", "classic") if entry.endswith(".tsx") else ()
+                    subprocess.run(
+                        bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile), extra_flags=extra_flags),
+                        stdin=subprocess.DEVNULL,
+                        check=True,
+                        timeout=180.0,
+                    )
+                    bun_prebuilt = str(outfile)
+                except _BenchmarkAborted:
+                    raise
+                except Exception as exc:
+                    bun_build_err = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+            for m in modes_to_run:
+                if bun_build_err is not None:
+                    print(
+                        f"Micro {micro} [{comparator_meta['name']}/{m}] ERR: {bun_build_err}",
+                        file=sys.stderr,
+                    )
+                    err_row = {
+                        "name": comparator_meta["name"],
+                        "micro": micro,
+                        "error": bun_build_err,
+                    }
+                    if tag_mode:
+                        err_row["itersMode"] = m
+                    with raw_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(err_row) + "\n")
+                    rows.append(err_row)
+                    continue
+                try:
+                    comp_rows = _measure_micro_bun_aot(
+                        bun_bin,
+                        comparator_meta["name"],
+                        micro,
+                        entry,
+                        artifact_out,
+                        opts,
+                        server_mask,
+                        iters_mode=m,
+                        tag_mode=tag_mode,
+                        prebuilt_bin=bun_prebuilt,
+                    )
+                    for row in comp_rows:
+                        with raw_path.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(row) + "\n")
+                        rows.append(row)
+                except _BenchmarkAborted:
+                    raise
+                except Exception as exc:
+                    err_msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+                    print(
+                        f"Micro {micro} [{comparator_meta['name']}/{m}] ERR: {err_msg}",
+                        file=sys.stderr,
+                    )
+                    err_row = {
+                        "name": comparator_meta["name"],
+                        "micro": micro,
+                        "error": err_msg,
+                    }
+                    if tag_mode:
+                        err_row["itersMode"] = m
+                    with raw_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(err_row) + "\n")
+                    rows.append(err_row)
 
     rendered = micro_reports(meta, rows)
     write_exclusive("summary.csv", rendered["csv"])

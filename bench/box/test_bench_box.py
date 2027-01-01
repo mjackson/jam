@@ -1252,6 +1252,255 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
                 ["/home/jamrun/bin/bun", "install", "--cwd", str(app_dir), "--ignore-scripts", "--no-save"],
             )
 
+    def test_calibrated_iters_table_clamps_and_cli_parsing(self) -> None:
+        import re
+
+        bench_dir_path = Path(_BOX_DIR).resolve().parent
+        repo_root = bench_dir_path.parent
+        if str(bench_dir_path) not in sys.path:
+            sys.path.insert(0, str(bench_dir_path))
+        import compare  # noqa: E402
+
+        self.assertEqual(http_ab.CALIBRATED_ITERS, compare.CALIBRATED_ITERS)
+        all_names = http_ab.all_micro_workloads()
+        self.assertEqual(len(all_names), 20)
+        self.assertEqual(set(http_ab.CALIBRATED_ITERS.keys()), set(all_names))
+
+        for name in all_names:
+            cal = http_ab.calibrated_iters_for(name)
+            self.assertEqual(cal, compare.calibrated_iters_for(name))
+            def_iters, _ = compare._expected_micro_entry(name)
+            self.assertGreater(cal, def_iters, f"{name} calibrated iters must exceed default")
+            self.assertEqual(http_ab._micro_request_path(name, "default"), "/run")
+            self.assertEqual(http_ab._micro_request_path(name, "calibrated"), f"/?iters={cal}")
+            self.assertEqual(compare._micro_request_path(name, "default"), "/run")
+            self.assertEqual(compare._micro_request_path(name, "calibrated"), f"/?iters={cal}")
+
+            # Verify every workload's parseIters upper clamp allows calibrated iters.
+            src = http_ab.micro_entry_path(name, bench_dir_path, repo_root).read_text(encoding="utf-8")
+            m = re.search(r"Math\.min\(Math\.floor\(n\),\s*([0-9_]+)\)", src)
+            self.assertIsNotNone(m, f"{name} missing parseIters upper clamp")
+            clamp = int(m.group(1).replace("_", ""))
+            self.assertGreaterEqual(
+                clamp, cal, f"{name} parseIters clamp {clamp} truncates calibrated {cal}"
+            )
+
+        with self.assertRaises(KeyError):
+            http_ab.calibrated_iters_for("nonexistent_micro")
+        with self.assertRaises(KeyError):
+            compare.calibrated_iters_for("nonexistent_micro")
+
+        self.assertEqual(http_ab.micro_options([])["itersMode"], "default")
+        self.assertEqual(http_ab.micro_options(["--iters-mode", "calibrated"])["itersMode"], "calibrated")
+        self.assertEqual(http_ab.micro_options(["--iters-mode=both"])["itersMode"], "both")
+        with self.assertRaises(ValueError):
+            http_ab.micro_options(["--iters-mode=bogus"])
+
+        # Strict expected_iters validation in parse_micro_output.
+        cal_nl = http_ab.calibrated_iters_for("numeric_loop")
+        ok = http_ab.parse_micro_output(
+            json.dumps({"micro": "numeric_loop", "iters": cal_nl, "checksum": 939606859, "elapsedMs": 6.8}),
+            "numeric_loop",
+            expected_iters=cal_nl,
+        )
+        self.assertEqual(ok["iters"], cal_nl)
+        with self.assertRaises(ValueError):
+            http_ab.parse_micro_output(
+                json.dumps({"micro": "numeric_loop", "iters": cal_nl - 1, "checksum": 1, "elapsedMs": 6.8}),
+                "numeric_loop",
+                expected_iters=cal_nl,
+            )
+
+        # compare.main forwards --iters-mode calibrated / both and keeps default unchanged.
+        with mock.patch.object(compare.os.path, "exists", return_value=True), \
+            mock.patch.object(compare, "collect_metadata", return_value={}), \
+            mock.patch.object(compare, "run_micros_local", return_value={}) as rm_mock:
+            with mock.patch.object(
+                sys, "argv", ["compare.py", "--micros", "--iters-mode", "calibrated", "--no-write"]
+            ):
+                self.assertEqual(compare.main(), 0)
+            rm_mock.assert_called_with(runs=3, suite="core", iters_mode="calibrated")
+
+            with mock.patch.object(
+                sys, "argv", ["compare.py", "--micros", "--suite", "all", "--iters-mode", "both", "--no-write"]
+            ):
+                self.assertEqual(compare.main(), 0)
+            rm_mock.assert_called_with(runs=3, suite="all", iters_mode="both")
+
+    def test_compare_calibrated_and_both_modes_with_checksum_crosscheck(self) -> None:
+        bench_dir = str(Path(_BOX_DIR).resolve().parent)
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+        import compare  # noqa: E402
+
+        cal_nl = compare.calibrated_iters_for("numeric_loop")
+        def_nl, def_sum = compare.EXPECTED_MICRO_CHECKSUMS["numeric_loop"]
+        seen_paths: list[str] = []
+
+        def make_fake_srv(jam_payload: dict, bun_payload: dict):
+            class FakeSrv:
+                def __init__(self, cmd, **_kw) -> None:
+                    self._is_bun = any("bun_bin" in str(x) for x in cmd)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def wait_for_http(self, _port, path, **_kw):
+                    seen_paths.append(path)
+                    payload = bun_payload if self._is_bun else jam_payload
+                    return 200, {}, json.dumps(payload)
+
+            return FakeSrv
+
+        class FakeResp:
+            status = 200
+
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return json.dumps(self._payload).encode("utf-8")
+
+        def make_fake_conn(jam_payload: dict, bun_payload: dict):
+            state = {"n": 0}
+
+            class FakeConn:
+                def __init__(self, *_a, **_kw) -> None:
+                    state["n"] += 1
+                    self._is_bun = state["n"] % 2 == 0
+
+                def request(self, _m: str, path: str) -> None:
+                    seen_paths.append(path)
+
+                def getresponse(self) -> FakeResp:
+                    return FakeResp(bun_payload if self._is_bun else jam_payload)
+
+                def close(self) -> None:
+                    pass
+
+            return FakeConn
+
+        jam_cal = {"micro": "numeric_loop", "iters": cal_nl, "checksum": 939606859, "elapsedMs": 14.0}
+        bun_cal_ok = {"micro": "numeric_loop", "iters": cal_nl, "checksum": 939606859, "elapsedMs": 7.0}
+        bun_cal_bad = {"micro": "numeric_loop", "iters": cal_nl, "checksum": 939606860, "elapsedMs": 7.0}
+
+        with mock.patch.object(compare, "MICRO_WORKLOADS", ("numeric_loop",)), \
+            mock.patch.object(compare, "BUN_BIN", "/fake/bun"), \
+            mock.patch.object(compare.os.path, "exists", lambda p: p == "/fake/bun"), \
+            mock.patch.object(compare, "run_text", return_value="1.5.0"), \
+            mock.patch.object(compare, "_get_or_build_bun_aot_binary", return_value=("/tmp/bun_bin", True)), \
+            mock.patch.object(compare.subprocess, "check_call"), \
+            mock.patch.object(compare, "ManagedProcess", make_fake_srv(jam_cal, bun_cal_ok)), \
+            mock.patch.object(compare.http.client, "HTTPConnection", make_fake_conn(jam_cal, bun_cal_ok)):
+            res = compare.run_micros_local(runs=1, suite="core", iters_mode="calibrated")
+        self.assertEqual(res["numeric_loop"]["iters"], cal_nl)
+        self.assertEqual(res["numeric_loop"]["iters_mode"], "calibrated")
+        self.assertEqual(res["numeric_loop"]["checksum"], 939606859)
+        self.assertAlmostEqual(res["numeric_loop"]["bun_over_jam_ratio"], 0.5)
+        self.assertTrue(all(p == f"/?iters={cal_nl}" for p in seen_paths))
+
+        # Checksum mismatch between Jam and Bun in calibrated mode must fail loudly.
+        with mock.patch.object(compare, "MICRO_WORKLOADS", ("numeric_loop",)), \
+            mock.patch.object(compare, "BUN_BIN", "/fake/bun"), \
+            mock.patch.object(compare.os.path, "exists", lambda p: p == "/fake/bun"), \
+            mock.patch.object(compare, "run_text", return_value="1.5.0"), \
+            mock.patch.object(compare, "_get_or_build_bun_aot_binary", return_value=("/tmp/bun_bin", True)), \
+            mock.patch.object(compare.subprocess, "check_call"), \
+            mock.patch.object(compare, "ManagedProcess", make_fake_srv(jam_cal, bun_cal_bad)), \
+            mock.patch.object(compare.http.client, "HTTPConnection", make_fake_conn(jam_cal, bun_cal_bad)):
+            err_res = compare.run_micros_local(runs=1, suite="core", iters_mode="calibrated")
+        self.assertIn("error", err_res["numeric_loop"])
+        self.assertIn("checksum mismatch", err_res["numeric_loop"]["error"])
+
+        # both mode runs default and calibrated and returns both dicts.
+        def fake_single(**kw):
+            if kw["iters_mode"] == "default":
+                return {"numeric_loop": {"checksum": def_sum, "jam_ms": 1.0, "iters": def_nl}}
+            return {"numeric_loop": {"checksum": 939606859, "jam_ms": 14.0, "iters": cal_nl}}
+
+        with mock.patch.object(compare, "_run_micros_single", side_effect=fake_single) as rs_mock:
+            both_res = compare.run_micros_local(runs=1, suite="core", iters_mode="both")
+        self.assertEqual(rs_mock.call_count, 2)
+        self.assertEqual(both_res["default"]["numeric_loop"]["iters"], def_nl)
+        self.assertEqual(both_res["calibrated"]["numeric_loop"]["iters"], cal_nl)
+
+    def test_micro_report_calibrated_and_both_modes(self) -> None:
+        all_core = list(http_report.CORE_MICROS)
+        micros = [*all_core, "ast_eval"]
+        meta_cal = {
+            "schema": 1,
+            "mode": "micros",
+            "cpu": "Test CPU",
+            "binaries": [
+                {"name": "base", "revision": "111111111111"},
+                {"name": "cand", "revision": "222222222222"},
+            ],
+            "comparator": {"name": "bun-aot", "label": "Bun 1.5.0 AOT"},
+            "options": {"micros": micros, "runs": 1, "itersMode": "calibrated"},
+        }
+        cal_rows = []
+        for idx, m in enumerate(micros):
+            cal = http_ab.calibrated_iters_for(m)
+            cs = 1000 + idx
+            # core base/cand = 2.0x; ast_eval base/cand = 16.0x (so 7-core vs 8-all differ!)
+            base_ms = 32.0 if m == "ast_eval" else 20.0
+            cand_ms = 2.0 if m == "ast_eval" else 10.0
+            cal_rows.extend(
+                [
+                    {"name": "base", "micro": m, "iters": cal, "checksum": cs, "elapsedMs": base_ms, "itersMode": "calibrated"},
+                    {"name": "cand", "micro": m, "iters": cal, "checksum": cs, "elapsedMs": cand_ms, "itersMode": "calibrated"},
+                    {"name": "bun-aot", "micro": m, "iters": cal, "checksum": cs, "elapsedMs": 10.0, "itersMode": "calibrated"},
+                ]
+            )
+        rendered_cal = http_report.micro_reports(meta_cal, cal_rows)
+        self.assertIn("calibrated iters (target >= 5 ms on Bun 1.5.0 AOT)", rendered_cal["md"])
+        self.assertIn("| **Geomean (7-core)** | — | — | — | — | — | 2.00x |", rendered_cal["md"])
+        # (2^7 * 16)^(1/8) = 2^(11/8) = 2.593679... -> 2.59x
+        self.assertIn("| **Geomean (8-all)** | — | — | — | — | — | 2.59x |", rendered_cal["md"])
+
+        # Mismatched base vs cand checksum fails loudly in calibrated mode.
+        bad_cal = [dict(r) for r in cal_rows]
+        bad_cal[1]["checksum"] = 999999
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            http_report.summarize_micros(meta_cal, bad_cal)
+
+        # both mode separates default & calibrated sections and CSV itersMode column.
+        meta_both = dict(meta_cal)
+        meta_both["options"] = {"micros": ["numeric_loop", "ast_eval"], "runs": 1, "itersMode": "both"}
+        both_rows = [
+            {"name": "base", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 2.0, "itersMode": "default"},
+            {"name": "cand", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 1.0, "itersMode": "default"},
+            {"name": "bun-aot", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 0.4, "itersMode": "default"},
+            {"name": "base", "micro": "ast_eval", "iters": 80, "checksum": 3137887204, "elapsedMs": 1.0, "itersMode": "default"},
+            {"name": "cand", "micro": "ast_eval", "iters": 80, "checksum": 3137887204, "elapsedMs": 1.0, "itersMode": "default"},
+            {"name": "bun-aot", "micro": "ast_eval", "iters": 80, "checksum": 3137887204, "elapsedMs": 0.2, "itersMode": "default"},
+            {"name": "base", "micro": "numeric_loop", "iters": 60000, "checksum": 939606859, "elapsedMs": 30.0, "itersMode": "calibrated"},
+            {"name": "cand", "micro": "numeric_loop", "iters": 60000, "checksum": 939606859, "elapsedMs": 15.0, "itersMode": "calibrated"},
+            {"name": "bun-aot", "micro": "numeric_loop", "iters": 60000, "checksum": 939606859, "elapsedMs": 7.0, "itersMode": "calibrated"},
+            {"name": "base", "micro": "ast_eval", "iters": 10000, "checksum": 2568826067, "elapsedMs": 40.0, "itersMode": "calibrated"},
+            {"name": "cand", "micro": "ast_eval", "iters": 10000, "checksum": 2568826067, "elapsedMs": 10.0, "itersMode": "calibrated"},
+            {"name": "bun-aot", "micro": "ast_eval", "iters": 10000, "checksum": 2568826067, "elapsedMs": 8.5, "itersMode": "calibrated"},
+        ]
+        rendered_both = http_report.micro_reports(meta_both, both_rows)
+        self.assertIn("## Default iters", rendered_both["md"])
+        self.assertIn("## Calibrated iters (target >= 5 ms on Bun 1.5.0 AOT)", rendered_both["md"])
+        parsed_csv = list(csv.reader(io.StringIO(rendered_both["csv"])))
+        self.assertEqual(len(parsed_csv), 5)  # header + 2 default + 2 calibrated
+        mode_idx = parsed_csv[0].index("itersMode")
+        self.assertEqual([r[mode_idx] for r in parsed_csv[1:]], ["default", "default", "calibrated", "calibrated"])
+
+        # Round-trip via http_report.main succeeds.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "metadata.json").write_text(json.dumps(meta_both), encoding="utf-8")
+            (d / "raw.jsonl").write_text("\n".join(json.dumps(r) for r in both_rows) + "\n", encoding="utf-8")
+            (d / "summary.csv").write_text(rendered_both["csv"], encoding="utf-8")
+            (d / "report.md").write_text(rendered_both["md"], encoding="utf-8")
+            self.assertEqual(http_report.main([str(d)]), 0)
+
 
 class PerfProfileTests(unittest.TestCase):
     def test_parse_perf_args_and_workload_resolution(self) -> None:

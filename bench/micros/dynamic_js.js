@@ -50,7 +50,7 @@ function parseIters(urlStr) {
   if (raw === null) return DEFAULT_ITERS;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_ITERS;
-  return Math.min(Math.floor(n), 1000000);
+  return Math.min(Math.floor(n), 10000000);
 }
 
 export function runMicro(iters) {

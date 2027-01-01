@@ -18,6 +18,16 @@ from http_cpus import placement, unique  # noqa: E402
 
 METRICS: tuple[str, ...] = ("rps", "p50Ms", "p99Ms", "coldMs", "rssMiB")
 OPTIONAL_MEM_METRICS: tuple[str, ...] = ("pssMiB", "privateDirtyMiB", "sharedCleanMiB")
+CORE_MICROS: tuple[str, ...] = (
+    "numeric_loop",
+    "object_shape",
+    "json_serde",
+    "closure_hof",
+    "ssr_string",
+    "regex_route",
+    "dynamic_js",
+)
+ALL_MICROS_COUNT = 20
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -470,7 +480,10 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def summarize_micros(
-    meta: dict[str, Any], rows: list[dict[str, Any]]
+    meta: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    iters_mode: str | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate pure-AOT microbenchmark timings with base/candidate/comparator ratios."""
     binaries = meta["binaries"]
@@ -488,6 +501,10 @@ def summarize_micros(
     runs = meta["options"]["runs"]
     if not _is_safe_int(runs) or runs <= 0:
         raise ValueError("invalid microbenchmark run count")
+
+    if iters_mode is not None:
+        rows = [r for r in rows if r.get("itersMode", "default") == iters_mode]
+    meta_iters_mode = meta["options"].get("itersMode", "default")
 
     summary: list[dict[str, Any]] = []
     for micro in micros:
@@ -552,6 +569,8 @@ def summarize_micros(
             "candidateOverComparatorRatio": ratio(cand_ms, comp_ms),
             "comparatorOverCandidateRatio": ratio(comp_ms, cand_ms),
         }
+        if meta_iters_mode == "both" and iters_mode is not None:
+            entry["itersMode"] = iters_mode
         err_parts: list[str] = []
         if base_errs:
             err_parts.append(f"{base_name}: {base_errs[0]}")
@@ -568,28 +587,13 @@ def summarize_micros(
     return summary
 
 
-def micro_reports(
-    meta: dict[str, Any], rows: list[dict[str, Any]]
-) -> dict[str, str]:
-    summary = summarize_micros(meta, rows)
-    if not summary:
-        raise ValueError("empty microbenchmark summary")
-    columns = list(dict.fromkeys(k for row in summary for k in row.keys()))
-    csv_text = _write_csv(columns, summary)
-
-    comp_meta = meta.get("comparator")
-    has_comp = isinstance(comp_meta, dict) and (
-        any(r["comparatorMs"] is not None for r in summary)
-        or any(r.get("comparatorError") for r in summary)
-    )
-    comp_label = (
-        str(comp_meta.get("label") or comp_meta.get("name") or "Comparator")
-        if isinstance(comp_meta, dict)
-        else "Comparator"
-    )
-    base_label = meta["binaries"][0]["name"]
-    cand_label = meta["binaries"][1]["name"]
-
+def _render_micro_table(
+    summary: list[dict[str, Any]],
+    *,
+    has_comp: bool,
+    comp_label: str,
+    show_core_geomean: bool = False,
+) -> list[str]:
     def fmt_ms(v: float | None, err: str | None = None) -> str:
         if err:
             return "ERR"
@@ -603,24 +607,24 @@ def micro_reports(
             return "—"
         return ("+" if v > 0 else "") + f"{v:.1f}%"
 
-    md_lines = [
-        "# Jam pure-AOT microbenchmark comparison",
-        "",
-        f"{base_label} ({meta['binaries'][0]['revision'][:12]}) → "
-        f"{cand_label} ({meta['binaries'][1]['revision'][:12]})"
-        + (f" vs {comp_label}" if has_comp else ""),
-        "",
-        f"{meta['cpu']} · {meta['options']['runs']} measured runs per arm (lower ms is faster).",
-        "Ratios show speedup (`base/cand` > 1.0x means candidate is faster; "
-        "`comp/cand` > 1.0x means candidate is faster than comparator).",
-        "",
-    ]
+    def geo_row(label: str, geo_map: dict[str, float | None]) -> str:
+        cells = [label, "—", "—", "—", "—", "—", fmt_ratio(geo_map["baseOverCandidateRatio"])]
+        if has_comp:
+            cells.extend(
+                [
+                    "—",
+                    fmt_ratio(geo_map["baseOverComparatorRatio"]),
+                    fmt_ratio(geo_map["comparatorOverCandidateRatio"]),
+                ]
+            )
+        return "| " + " | ".join(cells) + " |"
+
     header = "| Micro | Iters | Checksum | Base ms | Cand ms | Delta | Base/Cand |"
     sep = "|---|---:|---:|---:|---:|---:|---:|"
     if has_comp:
         header += f" {comp_label} ms | Base/Comp | Comp/Cand |"
         sep += "---:|---:|---:|"
-    md_lines.extend([header, sep])
+    lines = [header, sep]
     for r in summary:
         cells = [
             str(r["micro"]),
@@ -639,26 +643,116 @@ def micro_reports(
                     fmt_ratio(r["comparatorOverCandidateRatio"]),
                 ]
             )
-        md_lines.append("| " + " | ".join(cells) + " |")
-    geo = micro_geomean_ratios(summary)
-    geo_cells = [
-        "**Geomean**",
-        "—",
-        "—",
-        "—",
-        "—",
-        "—",
-        fmt_ratio(geo["baseOverCandidateRatio"]),
-    ]
-    if has_comp:
-        geo_cells.extend(
-            [
-                "—",
-                fmt_ratio(geo["baseOverComparatorRatio"]),
-                fmt_ratio(geo["comparatorOverCandidateRatio"]),
-            ]
+        lines.append("| " + " | ".join(cells) + " |")
+    if show_core_geomean:
+        core_rows = [r for r in summary if r["micro"] in CORE_MICROS]
+        if core_rows:
+            core_label = (
+                "**Geomean (7-core)**"
+                if len(core_rows) == len(CORE_MICROS)
+                else f"**Geomean ({len(core_rows)}-core)**"
+            )
+            lines.append(geo_row(core_label, micro_geomean_ratios(core_rows)))
+        all_label = (
+            "**Geomean (20-all)**"
+            if len(summary) == ALL_MICROS_COUNT
+            else f"**Geomean ({len(summary)}-all)**"
         )
-    md_lines.append("| " + " | ".join(geo_cells) + " |")
+        lines.append(geo_row(all_label, micro_geomean_ratios(summary)))
+    else:
+        lines.append(geo_row("**Geomean**", micro_geomean_ratios(summary)))
+    return lines
+
+
+def micro_reports(
+    meta: dict[str, Any], rows: list[dict[str, Any]]
+) -> dict[str, str]:
+    iters_mode = meta["options"].get("itersMode", "default")
+    comp_meta = meta.get("comparator")
+    comp_label = (
+        str(comp_meta.get("label") or comp_meta.get("name") or "Comparator")
+        if isinstance(comp_meta, dict)
+        else "Comparator"
+    )
+    base_label = meta["binaries"][0]["name"]
+    cand_label = meta["binaries"][1]["name"]
+
+    if iters_mode == "both":
+        default_summary = summarize_micros(meta, rows, iters_mode="default")
+        calibrated_summary = summarize_micros(meta, rows, iters_mode="calibrated")
+        if not default_summary or not calibrated_summary:
+            raise ValueError("empty microbenchmark summary")
+        combined = [*default_summary, *calibrated_summary]
+        columns = list(dict.fromkeys(k for row in combined for k in row.keys()))
+        csv_text = _write_csv(columns, combined)
+        has_comp = isinstance(comp_meta, dict) and (
+            any(r["comparatorMs"] is not None for r in combined)
+            or any(r.get("comparatorError") for r in combined)
+        )
+        md_lines = [
+            "# Jam pure-AOT microbenchmark comparison",
+            "",
+            f"{base_label} ({meta['binaries'][0]['revision'][:12]}) → "
+            f"{cand_label} ({meta['binaries'][1]['revision'][:12]})"
+            + (f" vs {comp_label}" if has_comp else ""),
+            "",
+            f"{meta['cpu']} · {meta['options']['runs']} measured runs per arm (lower ms is faster).",
+            "Ratios show speedup (`base/cand` > 1.0x means candidate is faster; "
+            "`comp/cand` > 1.0x means candidate is faster than comparator).",
+            "",
+            "## Default iters",
+            "",
+            *_render_micro_table(
+                default_summary, has_comp=has_comp, comp_label=comp_label, show_core_geomean=False
+            ),
+            "",
+            "## Calibrated iters (target >= 5 ms on Bun 1.5.0 AOT)",
+            "",
+            *_render_micro_table(
+                calibrated_summary, has_comp=has_comp, comp_label=comp_label, show_core_geomean=True
+            ),
+        ]
+        error_rows = [
+            (str(r.get("itersMode", "")), r) for r in combined if r.get("error")
+        ]
+        if error_rows:
+            md_lines.extend(["", "## Errors", ""])
+            for mode_lbl, r in error_rows:
+                md_lines.append(f"- `{r['micro']}` ({mode_lbl}): {r['error']}")
+        md_lines.append("")
+        return {"csv": csv_text, "md": "\n".join(md_lines)}
+
+    summary = summarize_micros(meta, rows)
+    if not summary:
+        raise ValueError("empty microbenchmark summary")
+    columns = list(dict.fromkeys(k for row in summary for k in row.keys()))
+    csv_text = _write_csv(columns, summary)
+    has_comp = isinstance(comp_meta, dict) and (
+        any(r["comparatorMs"] is not None for r in summary)
+        or any(r.get("comparatorError") for r in summary)
+    )
+    is_calibrated = iters_mode == "calibrated"
+    mode_desc = (
+        " · calibrated iters (target >= 5 ms on Bun 1.5.0 AOT)" if is_calibrated else ""
+    )
+    md_lines = [
+        "# Jam pure-AOT microbenchmark comparison",
+        "",
+        f"{base_label} ({meta['binaries'][0]['revision'][:12]}) → "
+        f"{cand_label} ({meta['binaries'][1]['revision'][:12]})"
+        + (f" vs {comp_label}" if has_comp else ""),
+        "",
+        f"{meta['cpu']} · {meta['options']['runs']} measured runs per arm (lower ms is faster){mode_desc}.",
+        "Ratios show speedup (`base/cand` > 1.0x means candidate is faster; "
+        "`comp/cand` > 1.0x means candidate is faster than comparator).",
+        "",
+        *_render_micro_table(
+            summary,
+            has_comp=has_comp,
+            comp_label=comp_label,
+            show_core_geomean=is_calibrated,
+        ),
+    ]
     error_rows = [r for r in summary if r.get("error")]
     if error_rows:
         md_lines.extend(["", "## Errors", ""])
