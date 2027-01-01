@@ -854,6 +854,179 @@ priv fn opt_shapes_func_has_delete(f: SsaFunc) -> bool {
     false
 }
 
+priv fn opt_shapes_typeof_guard_kind(tag: str) -> Option<SsaGuardKind> {
+    if tag == "string" { return .Some(.IsStr) }
+    if tag == "number" { return .Some(.IsF64) }
+    if tag == "boolean" { return .Some(.IsBool) }
+    .None
+}
+
+priv fn opt_shapes_count_val_uses(f: SsaFunc) -> Map<u64, u64> {
+    let counts: Map<u64, u64> = Map.new()
+    let tmp: Vec<u64> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            tmp = []
+            ssa_inst_uses(inst, mut tmp)
+            for u in tmp {
+                counts.insert(u, (counts.lookup(u) ?? 0u64) + 1u64)
+            }
+        }
+        tmp = []
+        ssa_term_uses(b.term, mut tmp)
+        for u in tmp {
+            counts.insert(u, (counts.lookup(u) ?? 0u64) + 1u64)
+        }
+    }
+    counts
+}
+
+priv fn opt_shapes_fold_typeof_cmps(
+    f: SsaFunc,
+    strings: Vec<str>,
+    mut val_tv: Map<u64, SsaTypedVal>,
+    mut next_val: u64,
+) -> (SsaFunc, bool) {
+    let typeof_src: Map<u64, u64> = Map.new()
+    let const_str: Map<u64, str> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .UnaryOp { dst, op: .TypeOf, src, .. } => {
+                    typeof_src.insert(dst, src)
+                },
+                .ConstStr { dst, str_id } => {
+                    if str_id < strings.len() {
+                        const_str.insert(dst, strings[str_id].clone())
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if typeof_src.is_empty() || const_str.is_empty() {
+        return (f.clone(), false)
+    }
+
+    let use_counts = opt_shapes_count_val_uses(f)
+    let dead_typeof: Set<u64> = Set.new()
+    let folded_any = false
+    let new_blocks: Vec<SsaBlock> = []
+    let bool_u_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+
+    for b in f.blocks {
+        let new_insts: Vec<SsaInst> = []
+        for inst in b.insts {
+            let replaced = false
+            if inst is .BinOp { dst, op, lhs, rhs, tv } {
+                let is_eq = op is .StrictEq | .Eq
+                let is_ne = op is .StrictNe | .Ne
+                if is_eq || is_ne {
+                    let match_opt: Option<(u64, u64, SsaGuardKind)> = match (typeof_src.lookup(lhs), const_str.lookup(rhs)) {
+                        (.Some(tsrc), .Some(s)) => {
+                            match opt_shapes_typeof_guard_kind(s) {
+                                .Some(gk) => .Some((lhs, tsrc, gk)),
+                                .None => .None,
+                            }
+                        },
+                        _ => match (const_str.lookup(lhs), typeof_src.lookup(rhs)) {
+                            (.Some(s), .Some(tsrc)) => {
+                                match opt_shapes_typeof_guard_kind(s) {
+                                    .Some(gk) => .Some((rhs, tsrc, gk)),
+                                    .None => .None,
+                                }
+                            },
+                            _ => .None,
+                        },
+                    }
+                    if match_opt is .Some((to_val, tsrc, gk)) {
+                        let wants_box = tv.rc != .Unboxed
+                        if !is_ne && !wants_box {
+                            new_insts.push(.TypeGuard { dst, src: tsrc, kind: gk })
+                            val_tv.insert(dst, bool_u_tv)
+                        } else if !is_ne && wants_box {
+                            let gv = opt_shapes_alloc_val(mut next_val)
+                            val_tv.insert(gv, bool_u_tv)
+                            new_insts.push(.TypeGuard { dst: gv, src: tsrc, kind: gk })
+                            new_insts.push(.BoxJsVal { dst, src: gv })
+                        } else if is_ne && !wants_box {
+                            let gv = opt_shapes_alloc_val(mut next_val)
+                            val_tv.insert(gv, bool_u_tv)
+                            new_insts.push(.TypeGuard { dst: gv, src: tsrc, kind: gk })
+                            new_insts.push(.UnaryOp { dst, op: .Not, src: gv, tv: bool_u_tv })
+                        } else {
+                            let gv = opt_shapes_alloc_val(mut next_val)
+                            let ngv = opt_shapes_alloc_val(mut next_val)
+                            val_tv.insert(gv, bool_u_tv)
+                            val_tv.insert(ngv, bool_u_tv)
+                            new_insts.push(.TypeGuard { dst: gv, src: tsrc, kind: gk })
+                            new_insts.push(.UnaryOp { dst: ngv, op: .Not, src: gv, tv: bool_u_tv })
+                            new_insts.push(.BoxJsVal { dst, src: ngv })
+                        }
+                        let rem = (use_counts.lookup(to_val) ?? 1u64) - 1u64
+                        use_counts.insert(to_val, rem)
+                        if rem == 0u64 {
+                            dead_typeof.insert(to_val)
+                        }
+                        folded_any = true
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced {
+                new_insts.push(inst.clone())
+            }
+        }
+        new_blocks.push(SsaBlock {
+            id: b.id,
+            label: b.label.clone(),
+            params: b.params.clone(),
+            insts: move new_insts,
+            term: b.term.clone(),
+            unwind_target: b.unwind_target,
+        })
+    }
+
+    if !folded_any {
+        return (f.clone(), false)
+    }
+
+    if !dead_typeof.is_empty() {
+        for bi in 0..new_blocks.len() {
+            let kept: Vec<SsaInst> = []
+            for inst in new_blocks[bi].insts {
+                if inst is .UnaryOp { dst, op: .TypeOf, .. } && dead_typeof.contains(dst) {
+                    continue
+                }
+                kept.push(inst.clone())
+            }
+            new_blocks[bi].insts = move kept
+        }
+    }
+
+    let out_f = SsaFunc {
+        id: f.id,
+        name: f.name.clone(),
+        param_count: f.param_count,
+        ret_ty: f.ret_ty,
+        ret_prov: f.ret_prov,
+        ret_rc: f.ret_rc,
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        is_ctor: f.is_ctor,
+        is_exported: f.is_exported,
+        has_this: f.has_this,
+        has_new_target: f.has_new_target,
+        js_param_count: f.js_param_count,
+        capture_count: f.capture_count,
+        frame_id: f.frame_id,
+        locals: f.locals.clone(),
+        blocks: move new_blocks,
+        next_val,
+    }
+    (move out_f, true)
+}
+
 priv fn opt_shapes_transform_func(
     tbl: OptShapesTable,
     type_table: SsaTypeTable,
@@ -886,6 +1059,8 @@ priv fn opt_shapes_transform_func(
 
     let next_bb_id = max_bb_id
     let next_val = if f.next_val > max_val { f.next_val } else { max_val }
+    let (f_folded, _did_typeof_fold) = opt_shapes_fold_typeof_cmps(f, strings, mut val_tv, mut next_val)
+    let f = f_folded
     let param_ranges = opt_shapes_collect_param_shape_ranges(f, val_tv, tbl.num_shapes)
     let new_blocks: Vec<SsaBlock> = []
 
