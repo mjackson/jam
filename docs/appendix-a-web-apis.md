@@ -48,8 +48,8 @@ Every API below links to its MDN Web Docs reference. For Node.js compatibility s
 | | [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) | 🟡 Partial | Outbound client `WebSocket` (`ws:` / `wss:`) proxied through the host with SSRF pinning, subprotocols, text/binary frames, and `outbound.max_websockets` limits; no inbound server WebSocket upgrade or hibernation yet ([details](#websocket)). |
 | | [`EventSource`](https://developer.mozilla.org/en-US/docs/Web/API/EventSource) | ✅ Supported | Outbound Server-Sent Events client over the host proxy with `Last-Event-ID` reconnection, retry timing, named events, and outbound egress/SSRF policy enforcement. |
 | **JavaScript Built-Ins** | [`JSON`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON) & ECMAScript standard library | ✅ Supported | Provided by QuickJS-NG in hybrid and JavaScript workers (`Promise`, `Uint8Array`, `ArrayBuffer`, `DataView`, `Map`, `Set`, `RegExp`, etc.). |
-| | [`Intl`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl) | ❌ Not supported | Planned (ECMA-402 internationalization). |
-| | [`Temporal`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal) | ❌ Not supported | Planned. |
+| | [`Intl`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl) | 🟡 Partial | `Locale` (with Locale Info), `PluralRules`, `Collator`, `Segmenter`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `NumberFormat`, `DateTimeFormat`, `DurationFormat`, `getCanonicalLocales()`, `supportedValuesOf()`, and `.toLocale*`/`.localeCompare()` bridges across 40 built-in CLDR 46.0.0 locales ([details](#intl)). |
+| | [`Temporal`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal) | 🟡 Partial | `Now`, `Instant`, `Duration`, `PlainDate`, `PlainTime`, `PlainDateTime`, `PlainYearMonth`, `PlainMonthDay`, `ZonedDateTime`, `Date.prototype.toTemporalInstant()`, 598 IANA `tzdata2026f` zones (343 canonical + POSIX tail rules), and 13 algorithmic calendars ([details](#temporal)). |
 
 ## Partial Support Details
 
@@ -110,6 +110,30 @@ Reference: [`WebSocket` (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/
   - RFC 6455 framing for text and binary messages (`binaryType` `"blob"` or `"arraybuffer"`), subprotocol negotiation, `bufferedAmount`, `close(code, reason)`, and `open`/`message`/`error`/`close` event handlers.
 - **Not supported:**
   - Inbound server-side WebSocket upgrades (`WebSocketPair`) and WebSocket hibernation.
+
+### `Intl`
+
+Reference: [`Intl` (MDN)](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl)
+
+- **Supported:**
+  - `Intl.getCanonicalLocales()` and `Intl.supportedValuesOf()` (`"calendar"`, `"collation"`, `"currency"`, `"numberingSystem"`, `"timeZone"`, `"unit"`).
+  - `Intl.Locale` (including Locale Info methods `getCalendars()`, `getCollations()`, `getHourCycles()`, `getNumberingSystems()`, `getTextInfo()`, `getTimeZones()`, and `getWeekInfo()`), `Intl.PluralRules`, `Intl.Collator`, `Intl.Segmenter`, `Intl.RelativeTimeFormat`, `Intl.ListFormat`, `Intl.DisplayNames`, `Intl.NumberFormat`, `Intl.DateTimeFormat`, and `Intl.DurationFormat`.
+  - Built-in prototype bridges: `Number.prototype.toLocaleString()`, `BigInt.prototype.toLocaleString()`, `Date.prototype.toLocaleString()` / `toLocaleDateString()` / `toLocaleTimeString()`, `String.prototype.localeCompare()` / `toLocaleLowerCase()` / `toLocaleUpperCase()`, and `Temporal.*.prototype.toLocaleString()`.
+  - 40 built-in Unicode CLDR `46.0.0` / UCD & UCA `16.0.0` locales compiled directly into immutable tables with BCP 47 parent/likely-subtags fallback and zero runtime filesystem access.
+- **Not supported:**
+  - Optional external CLDR locale packs beyond the 40 built-in locales (deferred), and lunisolar calendar formatting tables (`chinese`, `dangi`).
+
+### `Temporal`
+
+Reference: [`Temporal` (MDN)](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal)
+
+- **Supported:**
+  - `Temporal.Now` (`timeZoneId()`, `instant()`, `zonedDateTimeISO()`, `plainDateTimeISO()`, `plainDateISO()`, `plainTimeISO()`), `Temporal.Instant`, `Temporal.Duration`, `Temporal.PlainDate`, `Temporal.PlainTime`, `Temporal.PlainDateTime`, `Temporal.PlainYearMonth`, `Temporal.PlainMonthDay`, `Temporal.ZonedDateTime`, and `Date.prototype.toTemporalInstant()`.
+  - 598 embedded IANA `tzdata2026f` time zones (343 canonical) with historical transitions and POSIX tail rules, requiring zero runtime filesystem access.
+  - 13 algorithmic calendars: `iso8601`, `gregory`, `japanese`, `buddhist`, `roc`, `coptic`, `ethiopic`, `ethioaa`, `islamic-civil`, `islamic-tbla`, `hebrew`, `persian`, and `indian`.
+  - Deterministic zero-FS worker default time zone `"UTC"` and coarsened `Temporal.Now` wall clock (preventing ambient host clock/timezone fingerprinting).
+- **Not supported:**
+  - Table-driven lunisolar calendars (`chinese`, `dangi`) and observational Islamic calendars (deferred).
 
 ---
 

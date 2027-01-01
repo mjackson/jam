@@ -202,6 +202,33 @@ Workers run inside a standard `DedicatedWorkerGlobalScope` (inheriting from `Wor
 
 See [Appendix A: Web API Compatibility](./appendix-a-web-apis.md) for the complete compatibility matrix.
 
+## Dates, Time Zones, and Internationalization (`Temporal` & `Intl`)
+
+Workers include built-in `Temporal` and `Intl` APIs backed by embedded IANA `tzdata2026f` time zone data (598 zones, 343 canonical) and Unicode CLDR `46.0.0` / UCD & UCA `16.0.0` tables (40 locales with BCP 47 fallback), requiring zero runtime filesystem access. For determinism and isolation, workers default to `"UTC"` and `Temporal.Now` reads Jam's coarsened wall clock.
+
+```ts
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url, "http://localhost");
+    const tz = url.searchParams.get("tz") ?? "America/New_York";
+    const locale = url.searchParams.get("locale") ?? "en-US";
+
+    const instant = Temporal.Now.instant();
+    const local = instant.toZonedDateTimeISO(tz);
+    const amount = new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "USD",
+    }).format(1234.5);
+
+    return Response.json({
+      utc: instant.toString(),
+      local: local.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }),
+      amount,
+    });
+  },
+};
+```
+
 ## Typed `async`/`await` for Pure AOT
 
 Single-file TypeScript workers that use straightforward typed logic compile straight to native machine code via LLVM (`mode=aot`), with zero QuickJS runtime overhead. Here is [`examples/aot-compute/worker.ts`](../examples/aot-compute/worker.ts):
