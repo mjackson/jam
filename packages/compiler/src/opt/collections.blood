@@ -1863,6 +1863,11 @@ priv fn opt_col_transform_func(
     // Pass 1: Tier non-escaping `ArrayNew` to `.RequestArena` and infer homogeneous `elem`.
     opt_col_tier_and_refine_arrays(m, mut f, mut info, esc_db, mut stats)
 
+    // Pass 1.5: Recover eval-order-safe `IcGet(recv, name_id) + CallIndirect(fn_v, recv, args)`
+    // pairs into `IntrinsicCall` (static `Math.*` / proven `String.{charCodeAt,charAt}`) or
+    // `IcCallMethod` (for Pass 2 & `opt_codecs` specialization), removing dead `IcGet`s.
+    opt_col_recover_ic_method_calls(m, mut f, catalog, mg, mut info, mut stats)
+
     // Pass 2: Specialize collection/string/JSON/Web API operations, emitting guard diamonds for Hinted receivers.
     let skip_blocks: Set<u64> = Set.new()
     let bi: u64 = 0u64
@@ -2026,6 +2031,7 @@ pub fn opt_collections_module(
         ic_site_count: next_ic_site,
         entry_fn_id: m.entry_fn_id,
         module_init_fn_id: m.module_init_fn_id,
+        module_init_fn_ids: m.module_init_fn_ids.clone(),
     }
     // Pass 3: Lower strictly proven NoEscape URL/Headers/Response/Map/Set and
     // Tier-2 packed NoEscape/ArgEscape NewAotObject allocations to JamArena structs,
@@ -2169,4 +2175,335 @@ priv fn opt_col_try_fuse_object_assign(
     fused.push(.Narrow { dst, src: target, guard: .None, tv })
     stats.object_assign_fused += 1u64
     .Some(.ReplaceMany { insts: move fused })
+}
+
+// ---- Eval-order-safe `IcGet + CallIndirect` recovery helpers ----
+
+priv fn opt_col_is_primitive_proven(info: OptColFnInfo, v: u64) -> bool {
+    match info.val_tv.lookup(v) {
+        .Some(tv) => tv.prov == .Proven && (
+            tv.ty == .I32 || tv.ty == .F64 || tv.ty == .Bool
+            || tv.ty == .Str || tv.ty == .Null || tv.ty == .Undefined
+        ),
+        .None => false,
+    }
+}
+
+priv fn opt_col_is_pure_math_method(name: str) -> bool {
+    name == "imul" || name == "floor" || name == "ceil" || name == "trunc"
+        || name == "abs" || name == "sqrt" || name == "min" || name == "max"
+        || name == "clz32" || name == "round"
+}
+
+priv fn opt_col_is_recoverable_builtin_method(
+    info: OptColFnInfo,
+    mg: OptColModGlobals,
+    regexp_vals: Set<u64>,
+    recv: u64,
+    method: str,
+) -> u8 {
+    // Returns: 0 = none, 1 = Math static -> IntrinsicCall, 2 = String.{charCodeAt,charAt},
+    //          3 = JSON.{stringify,parse} / Array.{push,map,filter,reduce,forEach} / RegExp.{exec,test} -> IcCallMethod
+    if info.val_global_ns.lookup(recv) is .Some(ns) {
+        if ns == "Math" && opt_col_global_is_stable(mg, "Math") && opt_col_is_pure_math_method(method) {
+            return 1u8
+        }
+        if ns == "JSON" && opt_col_global_is_stable(mg, "JSON") && (method == "stringify" || method == "parse") {
+            return 3u8
+        }
+    }
+    let rtv = info.val_tv.lookup(recv) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    if rtv.ty == .Str && (rtv.prov == .Proven || rtv.prov == .Hinted)
+        && (method == "charCodeAt" || method == "charAt")
+    {
+        return 2u8
+    }
+    if rtv.ty is .Array { .. } && (rtv.prov == .Proven || rtv.prov == .Hinted)
+        && (method == "push" || method == "map" || method == "filter" || method == "reduce" || method == "forEach")
+    {
+        return 3u8
+    }
+    if (rtv.ty == .WebObj { kind: .RegExp } || regexp_vals.contains(recv))
+        && (method == "exec" || method == "test")
+    {
+        return 3u8
+    }
+    0u8
+}
+
+priv fn opt_col_inst_is_eval_order_safe(
+    inst: SsaInst,
+    info: OptColFnInfo,
+    catalog: IntrinsicCatalog,
+) -> bool {
+    match inst {
+        .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+        | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+        | .LoadLocal { .. } | .StoreLocal { .. } | .ModuleGet { .. }
+        | .Narrow { .. } | .RcDup { .. } | .RcFree { .. }
+        | .BoxJsVal { .. } | .UnboxJsVal { .. } | .TypeGuard { .. }
+        | .CheckInterrupt | .FieldGet { .. } | .ArrayGet { .. } | .ArrayLen { .. }
+        | .MakeClosure { .. } => true,
+        .BinOp { lhs, rhs, .. } => {
+            opt_col_is_primitive_proven(info, lhs) && opt_col_is_primitive_proven(info, rhs)
+        },
+        .UnaryOp { src, .. } => {
+            opt_col_is_primitive_proven(info, src)
+        },
+        .IntrinsicCall { intrinsic_id, args, .. } => {
+            if intrinsic_id == OPT_COL_INTR_GLOBAL_GET {
+                return false
+            }
+            if intrinsic_id < OPT_COL_INTR_GLOBAL_GET {
+                if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                    if desc.purity == .Pure
+                        && (desc.effects & (EFFECT_WRITES_HEAP | EFFECT_IO | EFFECT_MAY_SUSPEND)) == 0u32
+                    {
+                        let check_args: Vec<u64> = if desc.is_static {
+                            args.clone()
+                        } else if !args.is_empty() {
+                            let rtv = info.val_tv.lookup(args[0]) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                            if rtv.prov != .Proven { return false }
+                            let rest: Vec<u64> = []
+                            for ai in 1u64..args.len() { rest.push(args[ai]) }
+                            move rest
+                        } else {
+                            return false
+                        }
+                        return opt_col_args_match_desc(desc, check_args, info.val_tv)
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_col_collect_regexp_bindings(m: SsaModule, mg: OptColModGlobals) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if !opt_col_global_is_stable(mg, "RegExp") { return move out }
+    let init_set: Set<u64> = Set.new()
+    for iid in m.module_init_fn_ids { init_set.insert(iid) }
+    if m.module_init_fn_id is .Some(iid) { init_set.insert(iid) }
+    if init_set.is_empty() { return move out }
+    let poisoned: Vec<u64> = []
+    for f in m.functions {
+        if init_set.contains(f.id) {
+            let strs: Map<u64, str> = Map.new()
+            let globals: Map<u64, str> = Map.new()
+            let local_re: Set<u64> = Set.new()
+            for blk in f.blocks {
+                for inst in blk.insts {
+                    match inst {
+                        .ConstStr { dst, str_id } => {
+                            if str_id < m.strings.len() { strs.insert(dst, m.strings[str_id].clone()) }
+                        },
+                        .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                            if intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 {
+                                if strs.lookup(args[0]) is .Some(gn) { globals.insert(dst, gn) }
+                            }
+                        },
+                        .Construct { dst, ctor, .. } => {
+                            if (globals.lookup(ctor) ?? "") == "RegExp" { local_re.insert(dst) }
+                        },
+                        .ModuleSet { binding_id, val } => {
+                            if local_re.contains(val) {
+                                if out.contains(binding_id) { poisoned.push(binding_id) }
+                                else { out.insert(binding_id) }
+                            } else {
+                                poisoned.push(binding_id)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        } else {
+            for blk in f.blocks {
+                for inst in blk.insts {
+                    if inst is .ModuleSet { binding_id, .. } { poisoned.push(binding_id) }
+                }
+            }
+        }
+    }
+    for bid in poisoned { out.remove(bid) }
+    move out
+}
+
+priv fn opt_col_recover_ic_method_calls(
+    m: SsaModule,
+    mut f: SsaFunc,
+    catalog: IntrinsicCatalog,
+    mg: OptColModGlobals,
+    mut info: OptColFnInfo,
+    mut stats: OptCollectionsStats,
+) {
+    // Count uses and RC touches across the whole function so we only eliminate
+    // single-use IcGet destinations that are never dup'd/freed/referenced elsewhere.
+    let use_counts: Map<u64, u64> = Map.new()
+    let rc_touched: Set<u64> = Set.new()
+    let regexp_vals: Set<u64> = Set.new()
+    let mod_re_bindings = opt_col_collect_regexp_bindings(m, mg)
+    let local_re_ctors: Set<u64> = Set.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
+            }
+            match inst {
+                .RcDup { dst, src } => {
+                    rc_touched.insert(src)
+                    if regexp_vals.contains(src) { regexp_vals.insert(dst) }
+                },
+                .RcFree { src } => { rc_touched.insert(src) },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 {
+                        if (info.val_const_str.lookup(args[0]) ?? "") == "RegExp"
+                            && opt_col_global_is_stable(mg, "RegExp")
+                        {
+                            local_re_ctors.insert(dst)
+                        }
+                    }
+                },
+                .Construct { dst, ctor, .. } => {
+                    if local_re_ctors.contains(ctor) { regexp_vals.insert(dst) }
+                },
+                .ModuleGet { dst, binding_id, .. } => {
+                    if mod_re_bindings.contains(binding_id) { regexp_vals.insert(dst) }
+                },
+                .Narrow { dst, src, .. } | .BoxJsVal { dst, src } => {
+                    if regexp_vals.contains(src) { regexp_vals.insert(dst) }
+                },
+                _ => {},
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(blk.term, mut tuses)
+        for u in tuses {
+            use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
+        }
+    }
+
+    for bi in 0u64..f.blocks.len() {
+        let ic_get_pos: Map<u64, u64> = Map.new()
+        let dead_ic_gets: Set<u64> = Set.new()
+        let n = f.blocks[bi].insts.len()
+        for ci in 0u64..n {
+            let inst = f.blocks[bi].insts[ci].clone()
+            if inst is .IcGet { dst, .. } {
+                ic_get_pos.insert(dst, ci)
+                continue
+            }
+            if inst is .CallIndirect { dst, callee, this_val, args, tv } {
+                if rc_touched.contains(callee) || (use_counts.lookup(callee) ?? 0u64) != 1u64 {
+                    continue
+                }
+                let gi = ic_get_pos.lookup(callee) ?? { continue }
+                if dead_ic_gets.contains(gi) { continue }
+                let gi_inst = f.blocks[bi].insts[gi].clone()
+                if gi_inst is .IcGet { site_id, obj: recv, name_id, .. } {
+                    if this_val != recv || callee == recv || name_id >= m.strings.len() {
+                        continue
+                    }
+                    let method = m.strings[name_id]
+                    let kind = opt_col_is_recoverable_builtin_method(info, mg, regexp_vals, recv, method)
+                    if kind == 0u8 { continue }
+                    // Reject if callee appears in args (would violate single-use after rewrite).
+                    let arg_uses_callee = for a in args {
+                        if a == callee { break true }
+                    } else { false }
+                    if arg_uses_callee { continue }
+                    // ECMA-262 §13.3.6.1 eval-order check: every live instruction strictly
+                    // between IcGet (gi) and CallIndirect (ci) must be pure and non-mutating.
+                    let safe = true
+                    for mid in (gi + 1u64)..ci {
+                        if dead_ic_gets.contains(mid) { continue }
+                        if !opt_col_inst_is_eval_order_safe(f.blocks[bi].insts[mid], info, catalog) {
+                            safe = false
+                            break
+                        }
+                    }
+                    if !safe { continue }
+                    if kind == 1u8 {
+                        if intrinsic_lookup(catalog, "Math", method) is .Some(desc) {
+                            if desc.is_static && !desc.is_getter && intrinsic_arity_ok(desc, args.len().to_u32()) {
+                                let out_tv = if opt_col_args_match_desc(desc, args, info.val_tv) {
+                                    let desired = opt_col_desc_ret_tv(desc)
+                                    opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) ?? tv
+                                } else {
+                                    tv
+                                }
+                                info.val_tv.insert(dst, out_tv)
+                                f.blocks[bi].insts[ci] = .IntrinsicCall {
+                                    dst,
+                                    intrinsic_id: desc.id.id,
+                                    args: args.clone(),
+                                    tv: out_tv,
+                                }
+                                dead_ic_gets.insert(gi)
+                                opt_col_bump_stat(mut stats, "Math")
+                            }
+                        }
+                    } else if kind == 2u8 {
+                        let rtv = info.val_tv.lookup(recv) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                        let lowered_direct = false
+                        if rtv.prov == .Proven {
+                            if intrinsic_lookup(catalog, "String", method) is .Some(desc) {
+                                if !desc.is_static && !desc.is_getter && opt_col_args_match_desc(desc, args, info.val_tv) {
+                                    let desired = opt_col_desc_ret_tv(desc)
+                                    if opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(chosen) {
+                                        let call_args: Vec<u64> = [recv]
+                                        for a in args { call_args.push(a) }
+                                        info.val_tv.insert(dst, chosen)
+                                        f.blocks[bi].insts[ci] = .IntrinsicCall {
+                                            dst,
+                                            intrinsic_id: desc.id.id,
+                                            args: move call_args,
+                                            tv: chosen,
+                                        }
+                                        dead_ic_gets.insert(gi)
+                                        opt_col_bump_stat(mut stats, "String")
+                                        lowered_direct = true
+                                    }
+                                }
+                            }
+                        }
+                        if !lowered_direct {
+                            f.blocks[bi].insts[ci] = .IcCallMethod {
+                                dst,
+                                site_id,
+                                recv,
+                                name_id,
+                                args: args.clone(),
+                                tv,
+                            }
+                            dead_ic_gets.insert(gi)
+                        }
+                    } else {
+                        f.blocks[bi].insts[ci] = .IcCallMethod {
+                            dst,
+                            site_id,
+                            recv,
+                            name_id,
+                            args: args.clone(),
+                            tv,
+                        }
+                        dead_ic_gets.insert(gi)
+                    }
+                }
+            }
+        }
+        if !dead_ic_gets.is_empty() {
+            let compacted: Vec<SsaInst> = []
+            for ii in 0u64..n {
+                if !dead_ic_gets.contains(ii) {
+                    compacted.push(f.blocks[bi].insts[ii].clone())
+                }
+            }
+            f.blocks[bi].insts = move compacted
+        }
+    }
 }
