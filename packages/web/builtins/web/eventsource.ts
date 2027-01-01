@@ -175,8 +175,22 @@
     return req;
   }
 
-  function sseInit(): Uint8Array | null {
-    const res = _opsSseDispatch(SSE_OP_INIT, _sseInitReq);
+  function sseInit(initialLastEventId: Uint8Array | null): Uint8Array | null {
+    let req: Uint8Array = _sseInitReq;
+    if (initialLastEventId !== null) {
+      const idLen = _taByteLength(initialLastEventId);
+      if (idLen > 0) {
+        const chunk = new _Uint8Array(12 + idLen);
+        // [max_bytes:u64 LE = 0 (default)][id_len:u32 LE][initial_last_event_id]
+        chunk[8] = idLen & 0xff;
+        chunk[9] = (idLen >>> 8) & 0xff;
+        chunk[10] = (idLen >>> 16) & 0xff;
+        chunk[11] = (idLen >>> 24) & 0xff;
+        _taSet(_taSubarray(chunk, 12, 12 + idLen), initialLastEventId);
+        req = packSseReq(null, chunk);
+      }
+    }
+    const res = _opsSseDispatch(SSE_OP_INIT, req);
     if (typeof res === "number" || !res || !_isUint8Array(res)) return null;
     const blen = _taByteLength(res);
     if (blen < 4) return null;
@@ -185,22 +199,22 @@
     return copyBytes(res, 4, slen);
   }
 
-  // Extract `last_event_id` (4th length-prefixed field) from packed SSE1 v1 state
-  // so empty-data `id:` frames are preserved across reconnects.
+  // Extract `committed_last_event_id` (5th length-prefixed field) from packed SSE1 v2 state
+  // so empty-data `id:\n\n` frames commit cleanly without committing incomplete EOF blocks.
   function syncLastEventIdFromState(st: any, state: Uint8Array): void {
     const blen = _taByteLength(state);
-    if (blen < 56) return;
+    if (blen < 60) return;
     if (
       state[0] !== 0x53 || // 'S'
       state[1] !== 0x53 || // 'S'
       state[2] !== 0x45 || // 'E'
       state[3] !== 0x31 || // '1'
-      state[4] !== 1
+      state[4] !== 2
     ) {
       return;
     }
     let pos = 40;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       if (pos + 4 > blen) return;
       const n = _readU32Le(state, pos);
       pos += 4;
@@ -513,7 +527,12 @@
             eventOrigin = st.origin;
           }
         }
-        const initialSseState = sseInit();
+        let initialSseState: Uint8Array | null = null;
+        try {
+          initialSseState = sseInit(st.lastEventIdBytes);
+        } catch (_e) {
+          initialSseState = null;
+        }
         if (initialSseState === null) {
           failConnection(self, st, ioGen);
           return;

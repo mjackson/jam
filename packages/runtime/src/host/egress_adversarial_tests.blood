@@ -1072,3 +1072,723 @@ test "egress_adversarial keeps handles, active counts, and open FDs flat over 10
         JamRuntimeApi.fd_close(ev_fd)
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Real forked-worker E2E: WebSocket ws:// & wss://, EventSource, and Cache
+// ---------------------------------------------------------------------------
+
+priv fn ea_e2e_compile(prefix: str, js_src: str) -> (Vec<u8>, str) needs { JamRuntimeApi, QjsRuntime } {
+    let out_path = get_unique_temp_path(prefix, "jam")
+    let vfs = jam_compiler.vfs_new()
+    jam_compiler.vfs_add(mut vfs, "/index.js", js_src)
+    let (ll, _) = try { emit_bundled_worker_ll(vfs, "/index.js")? } catch {
+        jam_compiler.BundleError { .. } => {
+            worker_unlink(out_path)
+            assert false
+            return (Vec.new(), out_path)
+        },
+    }
+    let sz: [u64; 1] = [0]
+    let crc = compile_verified_worker_ll(ll, out_path, mut sz)
+    if crc != 0 {
+        worker_unlink(out_path)
+        assert false
+        return (Vec.new(), out_path)
+    }
+    let art = read_and_verify_artifact_bytes(out_path) ?? {
+        worker_unlink(out_path)
+        assert false
+        return (Vec.new(), out_path)
+    }
+    (move art, out_path)
+}
+
+priv fn ea_e2e_open_cli(mut hs: HostServer, raw_req: str) -> i32 needs { JamRuntimeApi, TlsShim } {
+    let p: [i32; 2] = [-1, -1]
+    assert JamRuntimeApi.socketpair(mut p) == 0
+    assert JamRuntimeApi.fd_set_nonblocking(p[1]) == 0
+    assert hs_alloc_client(mut hs, p[0], JamRuntimeApi.now_ns())
+    let rb: [u8] = raw_req
+    assert ipc_write_all_until(p[1], rb, JamRuntimeApi.now_ns() + 2000000000u64) == 0
+    p[1]
+}
+
+priv fn ea_e2e_drain_cli(fd: i32, mut out: Vec<u8>) -> bool needs { JamRuntimeApi } {
+    let tmp: [u8; 4096] = [0u8; 4096]
+    while true {
+        let n = JamRuntimeApi.fd_read(fd, mut tmp)
+        if n > 0 {
+            for i in 0..n.to_u64() { out.push(tmp[i]) }
+        } else if n == 0 {
+            return true
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn ea_e2e_http_body(raw: str) -> str {
+    let b: [u8] = raw
+    let off = ea_find_crlfcrlf(b)
+    if off < 0 { return "" }
+    ea_str(b[off.to_u64()..b.len()])
+}
+
+priv fn ea_e2e_run_req(
+    mut hs: HostServer,
+    mut tokens: [u64],
+    mut events: [u32],
+    raw: str,
+) -> str needs { JamRuntimeApi, TlsShim } {
+    let cf = ea_e2e_open_cli(mut hs, raw)
+    let ob: Vec<u8> = Vec.new()
+    let done = false
+    let st: i32 = 0
+    while !done && st < 2000 {
+        st += 1
+        let _ = hs_step(mut hs, mut tokens, mut events, 5)
+        if ea_e2e_drain_cli(cf, mut ob) { done = true }
+    }
+    JamRuntimeApi.fd_close(cf)
+    assert done
+    ea_e2e_http_body(ea_str(ob))
+}
+
+priv fn ea_e2e_ws_extract_hdr(req: str, name: str) -> str {
+    let b: [u8] = req
+    let nb: [u8] = name
+    let pos: u64 = 0
+    while pos < b.len() {
+        let ls = pos
+        while pos + 1 < b.len() && !(b[pos] == 13u8 && b[pos + 1] == 10u8) { pos += 1 }
+        let le = pos
+        pos += 2
+        if le == ls { break }
+        if le - ls > nb.len() + 1 {
+            let ok = true
+            for i in 0..nb.len() {
+                if b[ls + i] != nb[i] { ok = false; break }
+            }
+            if ok && b[ls + nb.len()] == 58u8 {
+                let vs = ls + nb.len() + 1
+                while vs < le && (b[vs] == 32u8 || b[vs] == 9u8) { vs += 1 }
+                let ve = le
+                while ve > vs && (b[ve - 1] == 32u8 || b[ve - 1] == 9u8) { ve -= 1 }
+                return ea_str(b[vs..ve])
+            }
+        }
+    }
+    ""
+}
+
+priv fn ea_e2e_ws_read(fd: i32, tls_conn: Option<std.ffi.MutPtr<u8>>, mut dst: Vec<u8>) -> i32 needs { JamRuntimeApi, TlsShim } {
+    let tmp: [u8; 4096] = [0u8; 4096]
+    match tls_conn {
+        .Some(sc) => {
+            let out_n: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+            let rc = TlsShim.read(sc, mut tmp, mut out_n)
+            if rc == 0 {
+                let got = out_n[0].to_u64()
+                for i in 0..got { dst.push(tmp[i]) }
+                return got.to_i32()
+            }
+            if rc == 3 { return 0 }
+            -1
+        },
+        .None => {
+            let n = JamRuntimeApi.fd_read(fd, mut tmp)
+            if n > 0 { for i in 0..n.to_u64() { dst.push(tmp[i]) } }
+            n
+        },
+    }
+}
+
+priv fn ea_e2e_ws_write_all(fd: i32, tls_conn: Option<std.ffi.MutPtr<u8>>, data: [u8]) needs { JamRuntimeApi, TlsShim } {
+    let off: u64 = 0
+    let steps: i32 = 0
+    while off < data.len() && steps < 64 {
+        steps += 1
+        let sl = data[off..data.len()]
+        match tls_conn {
+            .Some(sc) => {
+                let out_n: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+                if TlsShim.write(sc, sl, mut out_n) == 0 { off += out_n[0].to_u64() }
+            },
+            .None => {
+                let n = JamRuntimeApi.fd_write_some(fd, sl)
+                if n > 0 { off += n.to_u64() }
+            },
+        }
+    }
+}
+
+test "egress_adversarial forked worker ws and wss roundtrip, PING->PONG, close, SSRF, and zero FD leaks" {
+    provide { JamRuntimeApi, TlsShim, QjsRuntime } {
+        let (lfd_ws, port_ws) = ea_listen_ephemeral()
+        let (lfd_wss, port_wss) = ea_listen_ephemeral()
+        let (lfd_drop, port_drop) = ea_listen_ephemeral()
+        let .Some(sctx) = TlsShim.test_server_ctx_new(EA_SRV_A_PEM, EA_SRV_A_KEY) else {
+            JamRuntimeApi.fd_close(lfd_drop); JamRuntimeApi.fd_close(lfd_wss); JamRuntimeApi.fd_close(lfd_ws)
+            assert false
+            return
+        }
+
+        let nonce = ea_random_hex8()
+        let ca_path = "/tmp/jam_ea_ws_ca_${nonce}.pem"
+        let ca_pb: [u8] = ca_path
+        if JamRuntimeApi.write_file(ca_pb, EA_CA_A_PEM) != 0 {
+            JamRuntimeApi.unlink(ca_pb)
+            TlsShim.ctx_free(sctx)
+            JamRuntimeApi.fd_close(lfd_drop); JamRuntimeApi.fd_close(lfd_wss); JamRuntimeApi.fd_close(lfd_ws)
+            assert false
+            return
+        }
+
+        let js = "export default {\n"
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/ws-echo') {\n")
+        js.push("      return new Promise((resolve) => {\n")
+        js.push("        const ws = new WebSocket('ws://127.0.0.1:${port_ws}/echo');\n")
+        js.push("        ws.binaryType = 'arraybuffer';\n")
+        js.push("        const seen = [];\n")
+        js.push("        ws.addEventListener('open', (ev) => {\n")
+        js.push("          if (!ev.isTrusted) { seen.push('UNTRUSTED_OPEN'); }\n")
+        js.push("          ws.send('hello-ws');\n")
+        js.push("          ws.send(new Uint8Array([1, 2, 3, 4]));\n")
+        js.push("        });\n")
+        js.push("        ws.addEventListener('message', (ev) => {\n")
+        js.push("          if (!ev.isTrusted) seen.push('UNTRUSTED_MSG');\n")
+        js.push("          if (typeof ev.data === 'string') seen.push('T:' + ev.data);\n")
+        js.push("          else if (ev.data instanceof ArrayBuffer) seen.push('B:' + Array.from(new Uint8Array(ev.data)).join(','));\n")
+        js.push("          if (seen.length === 2) ws.close(1000, 'bye');\n")
+        js.push("        });\n")
+        js.push("        ws.addEventListener('close', (ev) => {\n")
+        js.push("          resolve(new Response([seen.join('|'), ev.wasClean, ev.isTrusted, ev.code, ev.reason].join(';')));\n")
+        js.push("        });\n")
+        js.push("      });\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/wss-echo') {\n")
+        js.push("      return new Promise((resolve) => {\n")
+        js.push("        const ws = new WebSocket('wss://127.0.0.1:${port_wss}/sec');\n")
+        js.push("        let msg = '';\n")
+        js.push("        ws.onopen = () => ws.send('hello-wss');\n")
+        js.push("        ws.onmessage = (ev) => { msg = ev.data; ws.close(1000, 'bye'); };\n")
+        js.push("        ws.onclose = (ev) => resolve(new Response([msg, ev.wasClean, ev.isTrusted, ev.code, ev.reason].join(';')));\n")
+        js.push("        ws.onerror = () => { msg = 'ERR'; };\n")
+        js.push("      });\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/ws-drop') {\n")
+        js.push("      return new Promise((resolve) => {\n")
+        js.push("        const ws = new WebSocket('ws://127.0.0.1:${port_drop}/drop');\n")
+        js.push("        ws.onclose = (ev) => resolve(new Response([ev.wasClean, ev.isTrusted, ev.code].join(';')));\n")
+        js.push("      });\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/ws-teardown') {\n")
+        js.push("      new WebSocket('ws://127.0.0.1:${port_ws}/leak');\n")
+        js.push("      return new Response('opened');\n")
+        js.push("    }\n")
+        js.push("    const targets = ['ws://127.0.0.1:${port_ws}/s', 'ws://10.0.0.1/s', 'ws://169.254.169.254/latest/meta-data'];\n")
+        js.push("    const res = [];\n")
+        js.push("    for (const u of targets) {\n")
+        js.push("      const r = await new Promise((resolve) => {\n")
+        js.push("        let sawErr = false;\n")
+        js.push("        const ws = new WebSocket(u);\n")
+        js.push("        ws.onerror = (e) => { sawErr = !!e.isTrusted; };\n")
+        js.push("        ws.onclose = (e) => resolve((sawErr && !e.wasClean && e.isTrusted) ? 'OK' : 'BAD');\n")
+        js.push("      });\n")
+        js.push("      res.push(r);\n")
+        js.push("    }\n")
+        js.push("    return new Response(res.join(','));\n")
+        js.push("  }\n")
+        js.push("};\n")
+
+        let (art_a, p_js) = ea_e2e_compile("test_ea_ws_e2e", js)
+        let art_b = wem_clone_vec_u8(art_a)
+        let raw_cfg = "{
+            \"max_workers\": 2,
+            \"max_workers_per_tenant\": 1,
+            \"idle_timeout\": \"60s\",
+            \"workers\": {
+                \"ws\": {
+                    \"main\": \"a.jam\",
+                    \"max_cpu\": \"5000ms\",
+                    \"outbound\": { \"allow\": [\"127.0.0.1:${port_ws}\", \"127.0.0.1:${port_wss}\", \"127.0.0.1:${port_drop}\"], \"allow_private_ips\": true, \"max_websockets\": 4 },
+                    \"ca_certs\": [\"${ca_path}\"],
+                    \"routes\": [{ \"host\": \"ws.test\", \"path_prefix\": \"/\" }]
+                },
+                \"ssrf\": {
+                    \"main\": \"b.jam\",
+                    \"max_cpu\": \"5000ms\",
+                    \"outbound\": { \"allow\": [\"*\"], \"allow_private_ips\": false, \"max_websockets\": 4 },
+                    \"routes\": [{ \"host\": \"ssrf.test\", \"path_prefix\": \"/\" }]
+                }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(raw_cfg, ".")
+        let cfg = cfg_opt ?? {
+            JamRuntimeApi.unlink(ca_pb); worker_unlink(p_js)
+            TlsShim.ctx_free(sctx)
+            JamRuntimeApi.fd_close(lfd_drop); JamRuntimeApi.fd_close(lfd_wss); JamRuntimeApi.fd_close(lfd_ws)
+            assert false; return
+        }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? {
+            JamRuntimeApi.unlink(ca_pb); worker_unlink(p_js)
+            TlsShim.ctx_free(sctx)
+            JamRuntimeApi.fd_close(lfd_drop); JamRuntimeApi.fd_close(lfd_wss); JamRuntimeApi.fd_close(lfd_ws)
+            assert false; return
+        }
+        let arts: Vec<Vec<u8>> = Vec.new()
+        arts.push(move art_a)
+        arts.push(move art_b)
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let hs = hs_new_common(-1, true, zygote, cfg, router, arts, 0u32) ?? {
+            zygote_stop(mut zygote)
+            JamRuntimeApi.unlink(ca_pb); worker_unlink(p_js)
+            TlsShim.ctx_free(sctx)
+            JamRuntimeApi.fd_close(lfd_drop); JamRuntimeApi.fd_close(lfd_wss); JamRuntimeApi.fd_close(lfd_ws)
+            assert false; return
+        }
+        JamRuntimeApi.unlink(ca_pb)
+
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        // 1. Outbound ws:// round-trip: text, binary, PING->PONG, clean close(1000,"bye").
+        let c1 = ea_e2e_open_cli(mut hs, "GET /ws-echo HTTP/1.1\r\nHost: ws.test\r\nConnection: close\r\n\r\n")
+        let o1: Vec<u8> = Vec.new()
+        let afd1: i32 = -1
+        let rx1: Vec<u8> = Vec.new()
+        let hs1 = false
+        let dec1 = jam_web.ws_decoder_new(jam_web.WsRole.Server)
+        let got_pong = false
+        let got_close1 = false
+        let done1 = false
+        let steps: i32 = 0
+        while !done1 && steps < 2000 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            if afd1 < 0 && ea_poll_one(lfd_ws, EA_POLLIN, 0) > 0 {
+                afd1 = JamRuntimeApi.tcp_accept(lfd_ws)
+                if afd1 >= 0 { let _ = JamRuntimeApi.fd_set_nonblocking(afd1) }
+            }
+            if afd1 >= 0 {
+                let chunk: Vec<u8> = Vec.new()
+                if ea_e2e_ws_read(afd1, .None, mut chunk) > 0 {
+                    if !hs1 {
+                        for i in 0..chunk.len() { rx1.push(chunk[i]) }
+                        if ea_find_crlfcrlf(rx1) >= 0 {
+                            let key = ea_e2e_ws_extract_hdr(ea_str(rx1), "Sec-WebSocket-Key")
+                            let hsb: Vec<u8> = match jam_web.ws_build_server_handshake(ea_bytes(key), .None) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                            let pingb: Vec<u8> = match jam_web.ws_encode_ping_frame(ea_bytes("p1"), .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                            ea_e2e_ws_write_all(afd1, .None, hsb)
+                            ea_e2e_ws_write_all(afd1, .None, pingb)
+                            hs1 = true
+                        }
+                    } else {
+                        let srem = jam_web.ws_decoder_feed(mut dec1, chunk)
+                        let off: u64 = srem.consumed
+                        let guard: i32 = 0
+                        while guard < 16 {
+                            guard += 1
+                            match srem.event {
+                                .Text(t) => {
+                                    let tf: Vec<u8> = match jam_web.ws_encode_text_frame(t, .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                                    ea_e2e_ws_write_all(afd1, .None, tf)
+                                },
+                                .Binary(bn) => {
+                                    let bf: Vec<u8> = match jam_web.ws_encode_binary_frame(bn, .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                                    ea_e2e_ws_write_all(afd1, .None, bf)
+                                },
+                                .Pong(p) => {
+                                    if ea_str(p) == "p1" { got_pong = true }
+                                },
+                                .Close { code, reason } => {
+                                    let cf: Vec<u8> = match jam_web.ws_encode_close_frame(code, reason, .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                                    ea_e2e_ws_write_all(afd1, .None, cf)
+                                    got_close1 = true
+                                },
+                                .NeedMore => break,
+                                _ => {},
+                            }
+                            if off >= chunk.len() { break }
+                            let rest = chunk[off..chunk.len()]
+                            srem = jam_web.ws_decoder_feed(mut dec1, rest)
+                            off += srem.consumed
+                        }
+                    }
+                }
+            }
+            if ea_e2e_drain_cli(c1, mut o1) { done1 = true }
+        }
+        if afd1 >= 0 { JamRuntimeApi.fd_close(afd1) }
+        JamRuntimeApi.fd_close(c1)
+        assert done1 && got_pong && got_close1
+        let body1 = ea_e2e_http_body(ea_str(o1))
+        assert body1 == "T:hello-ws|B:1,2,3,4;true;true;1000;bye"
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+
+        // 2. Outbound wss:// round-trip with custom ca_certs.
+        let c2 = ea_e2e_open_cli(mut hs, "GET /wss-echo HTTP/1.1\r\nHost: ws.test\r\nConnection: close\r\n\r\n")
+        let o2: Vec<u8> = Vec.new()
+        let afd2: i32 = -1
+        let tc2: Option<std.ffi.MutPtr<u8>> = .None
+        let tls_hs2 = false
+        let ws_hs2 = false
+        let rx2: Vec<u8> = Vec.new()
+        let dec2 = jam_web.ws_decoder_new(jam_web.WsRole.Server)
+        let done2 = false
+        steps = 0
+        while !done2 && steps < 2000 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            if afd2 < 0 && ea_poll_one(lfd_wss, EA_POLLIN, 0) > 0 {
+                afd2 = JamRuntimeApi.tcp_accept(lfd_wss)
+                if afd2 >= 0 {
+                    let _ = JamRuntimeApi.fd_set_nonblocking(afd2)
+                    tc2 = TlsShim.test_server_conn_new(sctx, afd2)
+                }
+            }
+            if afd2 >= 0 && tc2 is .Some(sc) {
+                if !tls_hs2 {
+                    if TlsShim.handshake(sc) == 0 { tls_hs2 = true }
+                } else {
+                    let chunk: Vec<u8> = Vec.new()
+                    if ea_e2e_ws_read(afd2, .Some(sc), mut chunk) > 0 {
+                        if !ws_hs2 {
+                            for i in 0..chunk.len() { rx2.push(chunk[i]) }
+                            if ea_find_crlfcrlf(rx2) >= 0 {
+                                let key = ea_e2e_ws_extract_hdr(ea_str(rx2), "Sec-WebSocket-Key")
+                                let hsb: Vec<u8> = match jam_web.ws_build_server_handshake(ea_bytes(key), .None) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                                ea_e2e_ws_write_all(afd2, .Some(sc), hsb)
+                                ws_hs2 = true
+                            }
+                        } else {
+                            match jam_web.ws_decoder_feed(mut dec2, chunk).event {
+                                .Text(t) => {
+                                    let reply_t = if ea_str(t) == "hello-wss" { "ack-wss" } else { "bad" }
+                                    let tf: Vec<u8> = match jam_web.ws_encode_text_frame(ea_bytes(reply_t), .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                                    ea_e2e_ws_write_all(afd2, .Some(sc), tf)
+                                },
+                                .Close { code, reason } => {
+                                    let cf: Vec<u8> = match jam_web.ws_encode_close_frame(code, reason, .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                                    ea_e2e_ws_write_all(afd2, .Some(sc), cf)
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+            if ea_e2e_drain_cli(c2, mut o2) { done2 = true }
+        }
+        if tc2 is .Some(sc) { let _ = TlsShim.shutdown(sc); TlsShim.conn_free(sc); tc2 = .None }
+        if afd2 >= 0 { JamRuntimeApi.fd_close(afd2) }
+        JamRuntimeApi.fd_close(c2)
+        assert done2
+        assert ea_e2e_http_body(ea_str(o2)) == "ack-wss;true;true;1000;bye"
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+
+        // 3. Abrupt TCP drop yields CloseEvent with wasClean === false, isTrusted === true, code === 1006.
+        let c3 = ea_e2e_open_cli(mut hs, "GET /ws-drop HTTP/1.1\r\nHost: ws.test\r\nConnection: close\r\n\r\n")
+        let o3: Vec<u8> = Vec.new()
+        let afd3: i32 = -1
+        let rx3: Vec<u8> = Vec.new()
+        let dropped3 = false
+        let done3 = false
+        steps = 0
+        while !done3 && steps < 2000 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            if !dropped3 && afd3 < 0 && ea_poll_one(lfd_drop, EA_POLLIN, 0) > 0 {
+                afd3 = JamRuntimeApi.tcp_accept(lfd_drop)
+                if afd3 >= 0 { let _ = JamRuntimeApi.fd_set_nonblocking(afd3) }
+            }
+            if afd3 >= 0 && !dropped3 {
+                let chunk: Vec<u8> = Vec.new()
+                if ea_e2e_ws_read(afd3, .None, mut chunk) > 0 {
+                    for i in 0..chunk.len() { rx3.push(chunk[i]) }
+                    if ea_find_crlfcrlf(rx3) >= 0 {
+                        let key = ea_e2e_ws_extract_hdr(ea_str(rx3), "Sec-WebSocket-Key")
+                        let hsb: Vec<u8> = match jam_web.ws_build_server_handshake(ea_bytes(key), .None) { .Ok(b) => move b, .Error(_) => { assert false; Vec.new() } }
+                        ea_e2e_ws_write_all(afd3, .None, hsb)
+                        JamRuntimeApi.fd_close(afd3)
+                        afd3 = -1
+                        dropped3 = true
+                    }
+                }
+            }
+            if ea_e2e_drain_cli(c3, mut o3) { done3 = true }
+        }
+        if afd3 >= 0 { JamRuntimeApi.fd_close(afd3) }
+        JamRuntimeApi.fd_close(c3)
+        assert done3 && dropped3
+        assert ea_e2e_http_body(ea_str(o3)) == "false;true;1006"
+
+        // 4. Deterministic socket close on request teardown with zero FD leaks.
+        let base_fd = ea_probe_lowest_fd()
+        let c4 = ea_e2e_open_cli(mut hs, "GET /ws-teardown HTTP/1.1\r\nHost: ws.test\r\nConnection: close\r\n\r\n")
+        let o4: Vec<u8> = Vec.new()
+        let done4 = false
+        steps = 0
+        while !done4 && steps < 2000 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            if ea_e2e_drain_cli(c4, mut o4) { done4 = true }
+        }
+        JamRuntimeApi.fd_close(c4)
+        steps = 0
+        while ws_egress_mgr_active_count(hs.ws_egress) > 0u32 && steps < 200 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+        }
+        assert done4 && ea_e2e_http_body(ea_str(o4)) == "opened"
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+        assert ea_probe_lowest_fd() == base_fd
+
+        // 5. SSRF denial on loopback, RFC1918, and cloud-metadata IPs when allow_private_ips == false.
+        let c5 = ea_e2e_open_cli(mut hs, "GET /ssrf HTTP/1.1\r\nHost: ssrf.test\r\nConnection: close\r\n\r\n")
+        let o5: Vec<u8> = Vec.new()
+        let done5 = false
+        steps = 0
+        while !done5 && steps < 2000 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            if ea_e2e_drain_cli(c5, mut o5) { done5 = true }
+        }
+        JamRuntimeApi.fd_close(c5)
+        assert done5 && ea_e2e_http_body(ea_str(o5)) == "OK,OK,OK"
+        assert ws_egress_mgr_active_count(hs.ws_egress) == 0u32
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+        worker_unlink(p_js)
+        TlsShim.ctx_free(sctx)
+        JamRuntimeApi.fd_close(lfd_drop)
+        JamRuntimeApi.fd_close(lfd_wss)
+        JamRuntimeApi.fd_close(lfd_ws)
+    }
+}
+
+test "egress_adversarial forked worker EventSource streams events, custom types, Last-Event-ID, and aborts on close" {
+    provide { JamRuntimeApi, TlsShim, QjsRuntime } {
+        let (lfd, port) = ea_listen_ephemeral()
+        let js = "export default {\n"
+        js.push("  async fetch(req) {\n")
+        js.push("    if (req.url === '/sse') {\n")
+        js.push("      return new Promise((resolve) => {\n")
+        js.push("        const es = new EventSource('http://127.0.0.1:${port}/events');\n")
+        js.push("        const log = [];\n")
+        js.push("        es.addEventListener('message', (ev) => {\n")
+        js.push("          log.push('M:' + ev.lastEventId + ':' + ev.data);\n")
+        js.push("          if (ev.data === 'gamma') { es.close(); resolve(new Response(log.join('|'))); }\n")
+        js.push("        });\n")
+        js.push("        es.addEventListener('custom', (ev) => {\n")
+        js.push("          log.push('C:' + ev.lastEventId + ':' + ev.data);\n")
+        js.push("        });\n")
+        js.push("      });\n")
+        js.push("    }\n")
+        js.push("    return new Promise((resolve) => {\n")
+        js.push("      const es = new EventSource('http://127.0.0.1:${port}/hang');\n")
+        js.push("      es.onmessage = (ev) => { es.close(); resolve(new Response('closed:' + ev.data)); };\n")
+        js.push("    });\n")
+        js.push("  }\n")
+        js.push("};\n")
+
+        let (art, p_js) = ea_e2e_compile("test_ea_sse_e2e", js)
+        let raw_cfg = "{
+            \"max_workers\": 1,
+            \"workers\": {
+                \"sse\": {
+                    \"main\": \"a.jam\",
+                    \"max_cpu\": \"5000ms\",
+                    \"outbound\": { \"allow\": [\"127.0.0.1:${port}\"], \"allow_private_ips\": true },
+                    \"routes\": [{ \"host\": \"sse.test\", \"path_prefix\": \"/\" }]
+                }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(raw_cfg, ".")
+        let cfg = cfg_opt ?? { worker_unlink(p_js); JamRuntimeApi.fd_close(lfd); assert false; return }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { worker_unlink(p_js); JamRuntimeApi.fd_close(lfd); assert false; return }
+        let arts: Vec<Vec<u8>> = Vec.new()
+        arts.push(move art)
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let hs = hs_new_common(-1, true, zygote, cfg, router, arts, 0u32) ?? {
+            zygote_stop(mut zygote); worker_unlink(p_js); JamRuntimeApi.fd_close(lfd); assert false; return
+        }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        // 1. Multi-event streaming, custom event type, and Last-Event-ID reconnect.
+        let c1 = ea_e2e_open_cli(mut hs, "GET /sse HTTP/1.1\r\nHost: sse.test\r\nConnection: close\r\n\r\n")
+        let o1: Vec<u8> = Vec.new()
+        let afd: [i32; 1] = [-1]
+        let rd: [bool; 1] = [false]
+        let ro: [u64; 1] = [0u64]
+        let rbuf: Vec<u8> = Vec.new()
+        let req_num: i32 = 0
+        let saw_last_id = false
+        let done1 = false
+        let sse1 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nretry: 10\n\nid: e1\ndata: alpha\n\nevent: custom\nid: e2\ndata: beta\n\n"
+        let sse2 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: gamma\n\n"
+        let steps: i32 = 0
+        while !done1 && steps < 2500 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            let cur_rep = if req_num == 0 { sse1 } else { sse2 }
+            let cur_b: [u8] = cur_rep
+            let _ = ea_hh_srv_step(lfd, mut afd, mut rbuf, mut rd, cur_b, mut ro)
+            if rd[0] && ro[0] >= cur_b.len() {
+                let req_s = ea_str(rbuf)
+                if req_num == 1 && (ea_contains(req_s, "Last-Event-ID: e2") || ea_contains(req_s, "last-event-id: e2")) { saw_last_id = true }
+                if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]); afd[0] = -1 }
+                rbuf.clear(); rd[0] = false; ro[0] = 0u64
+                req_num += 1
+            }
+            if ea_e2e_drain_cli(c1, mut o1) { done1 = true }
+        }
+        if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]); afd[0] = -1 }
+        JamRuntimeApi.fd_close(c1)
+        assert done1 && req_num >= 2 && saw_last_id
+        assert ea_e2e_http_body(ea_str(o1)) == "M:e1:alpha|C:e2:beta|M:e2:gamma"
+
+        // 2. close() aborts in-flight upstream SSE fetch deterministically.
+        let c2 = ea_e2e_open_cli(mut hs, "GET /sse-abort HTTP/1.1\r\nHost: sse.test\r\nConnection: close\r\n\r\n")
+        let o2: Vec<u8> = Vec.new()
+        let hang_rep: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nd\r\ndata: first\n\n\r\n"
+        rbuf.clear(); rd[0] = false; ro[0] = 0u64
+        let up_eof = false
+        let done2 = false
+        steps = 0
+        while (!done2 || !up_eof) && steps < 2500 {
+            steps += 1
+            let _ = hs_step(mut hs, mut tokens, mut events, 5)
+            if !up_eof { up_eof = ea_hh_srv_step(lfd, mut afd, mut rbuf, mut rd, hang_rep, mut ro) }
+            if !done2 && ea_e2e_drain_cli(c2, mut o2) { done2 = true }
+        }
+        if afd[0] >= 0 { JamRuntimeApi.fd_close(afd[0]) }
+        JamRuntimeApi.fd_close(c2)
+        assert done2 && up_eof
+        assert ea_e2e_http_body(ea_str(o2)) == "closed:first"
+        assert egress_mgr_active_count(hs.egress) == 0u32
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+        worker_unlink(p_js)
+        JamRuntimeApi.fd_close(lfd)
+    }
+}
+
+test "egress_adversarial forked worker caches persist across warm reuse and eviction with tenant isolation, Vary, and quota" {
+    provide { JamRuntimeApi, TlsShim, QjsRuntime } {
+        let js = "async function expectReject(p, checkFn, tag) {\n"
+        js.push("  let ok = false;\n")
+        js.push("  try { await p; } catch (e) { ok = checkFn(e); if (!ok) throw new Error('BAD_' + tag + ':' + e); }\n")
+        js.push("  if (!ok) throw new Error('NO_REJ_' + tag);\n")
+        js.push("}\n")
+        js.push("export default {\n")
+        js.push("  async fetch(req) {\n")
+        js.push("    const isTE = (e) => e instanceof TypeError;\n")
+        js.push("    const isQuota = (e) => e instanceof DOMException && e.name === 'QuotaExceededError';\n")
+        js.push("    if (req.url === '/put') {\n")
+        js.push("      const c = await caches.open('v1');\n")
+        js.push("      await expectReject(c.put('ftp://example.test/x', new Response('a')), isTE, 'scheme');\n")
+        js.push("      await expectReject(c.put(new Request('https://example.test/p', { method: 'POST', body: 'x' }), new Response('a')), isTE, 'method');\n")
+        js.push("      await expectReject(c.put('https://example.test/206', new Response('a', { status: 206 })), isTE, '206');\n")
+        js.push("      await expectReject(c.put('https://example.test/vary', new Response('a', { headers: { Vary: '*' } })), isTE, 'vary_star');\n")
+        js.push("      const used = new Response('used'); await used.text();\n")
+        js.push("      await expectReject(c.put('https://example.test/used', used), isTE, 'used');\n")
+        js.push("      await expectReject(c.put('https://example.test/big', new Response('x'.repeat(20000))), isQuota, 'quota');\n")
+        js.push("      await c.put(new Request('https://example.test/g', { headers: { 'Accept-Language': 'en' } }), new Response('hello-en', { headers: { Vary: 'Accept-Language' } }));\n")
+        js.push("      await c.put(new Request('https://example.test/g', { headers: { 'Accept-Language': 'fr' } }), new Response('bonjour-fr', { headers: { Vary: 'Accept-Language' } }));\n")
+        js.push("      return new Response('put-ok');\n")
+        js.push("    }\n")
+        js.push("    if (req.url === '/check') {\n")
+        js.push("      const c = await caches.open('v1');\n")
+        js.push("      const en = await c.match(new Request('https://example.test/g', { headers: { 'Accept-Language': 'en' } }));\n")
+        js.push("      const fr = await c.match(new Request('https://example.test/g', { headers: { 'Accept-Language': 'fr' } }));\n")
+        js.push("      const miss = await c.match('https://example.test/b-only');\n")
+        js.push("      return new Response([en ? await en.text() : 'MISS', fr ? await fr.text() : 'MISS', miss ? 'LEAK' : 'NONE'].join('|'));\n")
+        js.push("    }\n")
+        js.push("    const hasV1 = await caches.has('v1');\n")
+        js.push("    const leak = await caches.match(new Request('https://example.test/g', { headers: { 'Accept-Language': 'en' } }));\n")
+        js.push("    const cb = await caches.open('v1');\n")
+        js.push("    await cb.put('https://example.test/b-only', new Response('from-b'));\n")
+        js.push("    return new Response([hasV1, !!leak].join('|'));\n")
+        js.push("  }\n")
+        js.push("};\n")
+
+        let (art_a, p_js) = ea_e2e_compile("test_ea_cache_e2e", js)
+        let art_b = wem_clone_vec_u8(art_a)
+        let raw_cfg = "{
+            \"max_workers\": 2,
+            \"max_workers_per_tenant\": 1,
+            \"idle_timeout\": \"60s\",
+            \"workers\": {
+                \"alpha\": {
+                    \"main\": \"a.jam\",
+                    \"max_cpu\": \"5000ms\",
+                    \"cache\": { \"max_bytes\": 16384, \"max_entries\": 16 },
+                    \"routes\": [{ \"host\": \"a.test\", \"path_prefix\": \"/\" }]
+                },
+                \"beta\": {
+                    \"main\": \"b.jam\",
+                    \"max_cpu\": \"5000ms\",
+                    \"cache\": { \"max_bytes\": 16384, \"max_entries\": 16 },
+                    \"routes\": [{ \"host\": \"b.test\", \"path_prefix\": \"/\" }]
+                }
+            }
+        }"
+        let (cfg_opt, _) = parse_jam_config(raw_cfg, ".")
+        let cfg = cfg_opt ?? { worker_unlink(p_js); assert false; return }
+        let (ropt, _) = router_compile(cfg.workers)
+        let router = ropt ?? { worker_unlink(p_js); assert false; return }
+        let arts: Vec<Vec<u8>> = Vec.new()
+        arts.push(move art_a)
+        arts.push(move art_b)
+        let zygote = zygote_start()
+        assert !zygote.is_null()
+        let hs = hs_new_common(-1, true, zygote, cfg, router, arts, 0u32) ?? {
+            zygote_stop(mut zygote); worker_unlink(p_js); assert false; return
+        }
+        let tokens: Vec<u64> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        let events: Vec<u32> = Vec.with_capacity(HTTP_EV_BATCH_CAP)
+        for _ in 0..HTTP_EV_BATCH_CAP { tokens.push(0u64); events.push(0u32) }
+
+        // 1. Tenant A validates put() rejections, QuotaExceededError, and writes Vary entries.
+        assert ea_e2e_run_req(mut hs, mut tokens, mut events, "GET /put HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n") == "put-ok"
+        // 2. Warm worker reuse sees persisted entries with Vary matching.
+        assert ea_e2e_run_req(mut hs, mut tokens, mut events, "GET /check HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n") == "hello-en|bonjour-fr|NONE"
+        // 3. Tenant B cannot see Tenant A's caches or entries.
+        assert ea_e2e_run_req(mut hs, mut tokens, mut events, "GET /iso HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n") == "false|false"
+        // 4. Evict Tenant A's worker and verify a freshly forked worker still reads Tenant A's persisted cache (and not B's).
+        let slot_a: i64 = -1
+        for wi in 0..hs.workers.len() {
+            if hs.workers[wi].phase != .Vacant && hs.workers[wi].tenant_idx == 0u32 {
+                slot_a = wi.to_i64()
+            }
+        }
+        assert slot_a >= 0
+        let old_pid = hs.workers[slot_a.to_u64()].handle.pid
+        hs_stop_worker_slot(mut hs, slot_a.to_u64(), false, JamRuntimeApi.now_ns())
+        assert hs.pool.tenant_live[0] == 0
+        assert ea_e2e_run_req(mut hs, mut tokens, mut events, "GET /check HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n") == "hello-en|bonjour-fr|NONE"
+        let new_pid: i32 = -1
+        for wi in 0..hs.workers.len() {
+            if hs.workers[wi].phase != .Vacant && hs.workers[wi].tenant_idx == 0u32 {
+                new_pid = hs.workers[wi].handle.pid
+            }
+        }
+        assert new_pid > 0 && new_pid != old_pid
+
+        hs_shutdown(mut hs)
+        zygote_stop(mut zygote)
+        worker_unlink(p_js)
+    }
+}

@@ -1888,6 +1888,12 @@
         if (rb.length !== klen) throw domErr("DataError", canon + " raw public key must be " + klen + " bytes.");
         return createCryptoKey("public", ext, spec, mask, rb);
       }
+      if (fmt === "raw-seed") {
+        validateUsages(canon, "private", mask, false);
+        const rb = rawBytes as Uint8Array;
+        if (rb.length !== klen) throw domErr("DataError", canon + " raw-seed private key must be " + klen + " bytes.");
+        return createCryptoKey("private", ext, spec, mask, rb);
+      }
       if (fmt === "spki") {
         validateUsages(canon, "public", mask, true);
         const pub = dispatch(OP_OKP_PARSE_SPKI, packReq([algId], [rawBytes as Uint8Array]), "Invalid " + canon + " SPKI");
@@ -2032,6 +2038,10 @@
       const pubOp = isOkp448Alg(name) ? OP_OKP448_PUB_FROM_PRIV : OP_OKP_PUB_FROM_PRIV;
       if (isRawOrPublic(fmt)) {
         if (kst.type !== "public") throw domErr("InvalidAccessError", "Cannot export private " + name + " key as raw.");
+        return toArrayBuffer(kst.material);
+      }
+      if (fmt === "raw-seed") {
+        if (kst.type !== "private") throw domErr("InvalidAccessError", "Cannot export public " + name + " key as raw-seed.");
         return toArrayBuffer(kst.material);
       }
       if (fmt === "spki") {

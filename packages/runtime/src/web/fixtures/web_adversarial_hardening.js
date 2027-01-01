@@ -425,6 +425,137 @@
   performance.clearMeasures();
   if (performance.getEntries().length !== 0) return "TAMPER_PERF_CLEAR_ALL";
 
+  // 4e. WebSocket, EventSource, Cache / CacheStorage / caches under hostile primordials.
+  const _savedObjThen = _origGetOwnPropDesc(Object.prototype, "then");
+  const _savedArr0 = _origGetOwnPropDesc(Array.prototype, 0);
+  const _objThenThrow = {
+    __proto__: null,
+    get() { throw new Error("objProtoThen"); },
+    configurable: true,
+  };
+  const _arr0Throw = {
+    __proto__: null,
+    set() { throw new Error("arrProtoIdx0Set"); },
+    configurable: true,
+  };
+  _origDefProp(Object.prototype, "then", _objThenThrow);
+  _origDefProp(Array.prototype, 0, _arr0Throw);
+
+  // WebSocket constants (ctor & prototype, non-writable/non-configurable).
+  for (const [cname, cval] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]]) {
+    const dc = _origGetOwnPropDesc(WebSocket, cname);
+    const dp = _origGetOwnPropDesc(WebSocket.prototype, cname);
+    if (!dc || dc.value !== cval || dc.writable !== false || dc.configurable !== false) return "TAMPER_WS_CTOR_CONST_" + cname;
+    if (!dp || dp.value !== cval || dp.writable !== false || dp.configurable !== false) return "TAMPER_WS_PROTO_CONST_" + cname;
+  }
+  if (!_throwsTE(() => WebSocket("ws://example.test/"))) return "TAMPER_WS_NONEW";
+  if (!_throwsTE(() => new WebSocket())) return "TAMPER_WS_0ARG";
+  const _isDomErr = (fn, name) => {
+    try { fn(); return false; } catch (e) { return e instanceof DOMException && e.name === name; }
+  };
+  // URL upgrade (http->ws, https->wss per WHATWG WebSockets) and scheme/fragment/subprotocol rejections.
+  const wsUpHttp = new WebSocket("http://example.test/up");
+  if (wsUpHttp.url !== "ws://example.test/up") return "TAMPER_WS_HTTP_UP";
+  wsUpHttp.close(1000);
+  const wsUpHttps = new WebSocket("https://example.test/up");
+  if (wsUpHttps.url !== "wss://example.test/up") return "TAMPER_WS_HTTPS_UP";
+  wsUpHttps.close(1000);
+  if (!_isDomErr(() => new WebSocket("ftp://example.test/"), "SyntaxError")) return "TAMPER_WS_FTP";
+  if (!_isDomErr(() => new WebSocket("data:text/plain,hi"), "SyntaxError")) return "TAMPER_WS_DATA";
+  if (!_isDomErr(() => new WebSocket("ws://example.test/#frag"), "SyntaxError")) return "TAMPER_WS_FRAG";
+  if (!_isDomErr(() => new WebSocket("ws://example.test/", ""), "SyntaxError")) return "TAMPER_WS_EMPTY_PROTO";
+  if (!_isDomErr(() => new WebSocket("ws://example.test/", ["a", "a"]), "SyntaxError")) return "TAMPER_WS_DUP_PROTO";
+  if (!_isDomErr(() => new WebSocket("ws://example.test/", "bad proto"), "SyntaxError")) return "TAMPER_WS_BAD_PROTO";
+  if (!_isDomErr(() => new WebSocket("ws://[::1"), "SyntaxError")) return "TAMPER_WS_BAD_URL";
+  // Brand checks on getters, setters, and methods.
+  for (const prop of ["url", "readyState", "bufferedAmount", "extensions", "protocol", "binaryType", "onopen", "onerror", "onclose", "onmessage"]) {
+    if (!_expectGetterBrand(WebSocket.prototype, prop, {})) return "TAMPER_WS_GBRAND_" + prop;
+    if (!_expectGetterBrand(WebSocket.prototype, prop, plainEv)) return "TAMPER_WS_GBRAND_EV_" + prop;
+  }
+  for (const prop of ["binaryType", "onopen", "onerror", "onclose", "onmessage"]) {
+    if (!_expectSetterBrand(WebSocket.prototype, prop, {}, null)) return "TAMPER_WS_SBRAND_" + prop;
+  }
+  if (!_expectMethodBrand(WebSocket.prototype, "send", {}, "x")) return "TAMPER_WS_BRAND_SEND";
+  if (!_expectMethodBrand(WebSocket.prototype, "close", {})) return "TAMPER_WS_BRAND_CLOSE";
+  // Valid instance checks under tampering.
+  const wsAdv = new WebSocket("ws://example.test/adv", ["chat.v1"]);
+  if (wsAdv.readyState !== 0 || wsAdv.binaryType !== "blob" || wsAdv.extensions !== "" || wsAdv.protocol !== "") {
+    return "TAMPER_WS_INIT";
+  }
+  wsAdv.binaryType = "arraybuffer";
+  if (wsAdv.binaryType !== "arraybuffer") return "TAMPER_WS_BT_AB";
+  wsAdv.binaryType = "invalid";
+  if (wsAdv.binaryType !== "arraybuffer") return "TAMPER_WS_BT_IGN";
+  if (!_isDomErr(() => wsAdv.send("hello"), "InvalidStateError")) return "TAMPER_WS_SEND_CONN";
+  // close() [Clamp] & reason > 123 UTF-8 bytes.
+  if (!_isDomErr(() => wsAdv.close(1001), "InvalidAccessError")) return "TAMPER_WS_CLOSE_1001";
+  if (!_isDomErr(() => wsAdv.close(NaN), "InvalidAccessError")) return "TAMPER_WS_CLOSE_NAN";
+  if (!_isDomErr(() => wsAdv.close(65536), "InvalidAccessError")) return "TAMPER_WS_CLOSE_65536";
+  if (!_isDomErr(() => wsAdv.close(-5), "InvalidAccessError")) return "TAMPER_WS_CLOSE_NEG";
+  let bigReason = "";
+  for (let i = 0; i < 124; i++) bigReason += "x";
+  if (!_isDomErr(() => wsAdv.close(1000, bigReason), "SyntaxError")) return "TAMPER_WS_CLOSE_124B";
+  // 42 * 3-byte UTF-8 chars = 126 bytes > 123 bytes.
+  let bigUtf8 = "";
+  for (let i = 0; i < 42; i++) bigUtf8 += "\u20AC";
+  if (!_isDomErr(() => wsAdv.close(1000, bigUtf8), "SyntaxError")) return "TAMPER_WS_CLOSE_UTF8";
+  if (!_throwsDC(() => structuredClone(wsAdv))) return "TAMPER_WS_CLONE";
+  wsAdv.close(1000, "bye");
+  if (wsAdv.readyState !== 2 && wsAdv.readyState !== 3) return "TAMPER_WS_CLOSED";
+
+  // EventSource constants, brand checks, invalid URL/dict, DataCloneError, and tampering.
+  for (const [cname, cval] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSED", 2]]) {
+    const dc = _origGetOwnPropDesc(EventSource, cname);
+    const dp = _origGetOwnPropDesc(EventSource.prototype, cname);
+    if (!dc || dc.value !== cval || dc.writable !== false || dc.configurable !== false) return "TAMPER_ES_CTOR_CONST_" + cname;
+    if (!dp || dp.value !== cval || dp.writable !== false || dp.configurable !== false) return "TAMPER_ES_PROTO_CONST_" + cname;
+  }
+  if (!_throwsTE(() => EventSource("http://example.test/sse"))) return "TAMPER_ES_NONEW";
+  if (!_throwsTE(() => new EventSource())) return "TAMPER_ES_0ARG";
+  if (!_isDomErr(() => new EventSource("http://[::1"), "SyntaxError")) return "TAMPER_ES_BAD_URL";
+  if (!_throwsTE(() => new EventSource("http://example.test/sse", 123))) return "TAMPER_ES_BAD_DICT";
+  for (const prop of ["url", "withCredentials", "readyState", "onopen", "onmessage", "onerror"]) {
+    if (!_expectGetterBrand(EventSource.prototype, prop, {})) return "TAMPER_ES_GBRAND_" + prop;
+    if (!_expectGetterBrand(EventSource.prototype, prop, plainEv)) return "TAMPER_ES_GBRAND_EV_" + prop;
+  }
+  for (const prop of ["onopen", "onmessage", "onerror"]) {
+    if (!_expectSetterBrand(EventSource.prototype, prop, {}, null)) return "TAMPER_ES_SBRAND_" + prop;
+  }
+  if (!_expectMethodBrand(EventSource.prototype, "close", {})) return "TAMPER_ES_BRAND_CLOSE";
+  const esAdv = new EventSource("http://example.test/sse", { withCredentials: true });
+  if (esAdv.url !== "http://example.test/sse" || esAdv.withCredentials !== true || esAdv.readyState !== 0) {
+    esAdv.close();
+    return "TAMPER_ES_INIT";
+  }
+  if (!_throwsDC(() => structuredClone(esAdv))) {
+    esAdv.close();
+    return "TAMPER_ES_CLONE";
+  }
+  esAdv.close();
+  if (esAdv.readyState !== 2) return "TAMPER_ES_CLOSED";
+
+  // Cache / CacheStorage / caches illegal ctors, DataCloneError, and Promise brand check return type.
+  if (!_throwsTE(() => new Cache())) return "TAMPER_CACHE_CTOR";
+  if (!_throwsTE(() => new CacheStorage())) return "TAMPER_CACHES_CTOR";
+  if (!(caches instanceof CacheStorage)) return "TAMPER_CACHES_INST";
+  if (!_throwsDC(() => structuredClone(caches))) return "TAMPER_CACHES_CLONE";
+  for (const m of ["match", "matchAll", "add", "addAll", "put", "delete", "keys"]) {
+    const desc = _origGetOwnPropDesc(Cache.prototype, m);
+    if (!desc || typeof desc.value !== "function") return "TAMPER_CACHE_NO_M_" + m;
+    const p = _call(desc.value, {}, "https://example.test/x", new Response("ok"));
+    if (!(p instanceof Promise)) return "TAMPER_CACHE_BRAND_NOP_" + m;
+  }
+  for (const m of ["open", "has", "delete", "keys", "match"]) {
+    const desc = _origGetOwnPropDesc(CacheStorage.prototype, m);
+    if (!desc || typeof desc.value !== "function") return "TAMPER_CS_NO_M_" + m;
+    const p = _call(desc.value, {}, "x");
+    if (!(p instanceof Promise)) return "TAMPER_CS_BRAND_NOP_" + m;
+  }
+  if (_savedObjThen !== undefined) _origDefProp(Object.prototype, "then", _savedObjThen);
+  else delete Object.prototype.then;
+  if (_savedArr0 !== undefined) _origDefProp(Array.prototype, 0, _savedArr0);
+  else delete Array.prototype[0];
+
   if (btoa("Man") !== "TWFu" || atob("TWFu") !== "Man") return "TAMPER_B64";
   const te = new TextEncoder();
   const td = new TextDecoder();
