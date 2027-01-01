@@ -390,9 +390,54 @@ priv fn ipa_sum_closure_val_escapes(f: SsaFunc, dst: u64) -> bool {
     false
 }
 
+/// Return `true` if `inst` mutates object prototypes or defines dynamic properties
+/// (`Object.defineProperty`, `defineProperties`, `setPrototypeOf`, `assign`, `Reflect.*`).
+priv fn ipa_sum_is_proto_mutator_intrinsic(cat: IntrinsicCatalog, intrinsic_id: u32) -> bool {
+    if intrinsic_id >= 0x10000u32 {
+        return false
+    }
+    if intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+        if desc.receiver == "Reflect" {
+            return true
+        }
+        if desc.receiver == "Object" {
+            return desc.method == "defineProperty"
+                || desc.method == "defineProperties"
+                || desc.method == "setPrototypeOf"
+                || desc.method == "assign"
+        }
+    }
+    false
+}
+
+/// Return `true` if `name_id` names a prototype-hijacking property.
+priv fn ipa_sum_is_proto_prop(m: SsaModule, name_id: u64) -> bool {
+    if name_id >= m.strings.len() {
+        return true
+    }
+    let nm = m.strings[name_id]
+    nm == "prototype" || nm == "__proto__" || nm == "constructor"
+}
+
+/// Resolve the `name_id` of field `field_idx` inside shape `shape_id`, if present.
+priv fn ipa_sum_shape_field_name_id(m: SsaModule, shape_id: u64, field_idx: u32) -> Option<u64> {
+    if shape_id >= m.shapes.len() {
+        return .None
+    }
+    let fi = field_idx.to_u64()
+    if fi >= m.shapes[shape_id].fields.len() {
+        return .None
+    }
+    .Some(m.shapes[shape_id].fields[fi].name_id)
+}
+
 /// Build `(shape_id, method_name_id) -> ClosureTargetSet` from `NewClass` +
 /// `prototype` `IcSet`s and `NewAotObject` `IcSet`s. Non-closure overwrites
 /// poison the entry to `.Unknown`.
+/// Conservatively poisons affected names on `FieldSet`, constant-key `DeleteProp`,
+/// and untracked `IcSet`, and poisons everything on dynamic keys, prototype writes,
+/// `Object.defineProperty`/`setPrototypeOf`/`assign`/`Reflect.*`, `EvalDynamic`,
+/// and `CallIndirect`.
 priv fn ipa_sum_build_shape_methods(m: SsaModule) -> Map<str, ClosureTargetSet> {
     let cls_name_to_shape: Map<str, u64> = Map.new()
     let dup_names: Set<str> = Set.new()
@@ -419,19 +464,35 @@ priv fn ipa_sum_build_shape_methods(m: SsaModule) -> Map<str, ClosureTargetSet> 
         }
     }
 
+    let cat = build_intrinsic_catalog()
     let out: Map<str, ClosureTargetSet> = Map.new()
-    // Conservatively poison any method name mutated on an untracked receiver,
-    // via `FieldSet`, or via dynamic computed `IcSetElem` so instance overrides
-    // (`new A(); a.m = () => 2; a.m()`) and escaped prototypes never mis-devirtualize.
     let poisoned_names: Set<u64> = Set.new()
+    let poisoned_name_list: Vec<u64> = []
+    let poisoned_field_keys: Set<str> = Set.new()
     let poison_all = false
     for f in m.functions {
         let cls_val_shape: Map<u64, u64> = Map.new()
         let obj_val_shape: Map<u64, u64> = Map.new()
         let fn_val_id: Map<u64, u64> = Map.new()
+        let const_strs: Map<u64, str> = Map.new()
+        let const_str_ids: Map<u64, u64> = Map.new()
+        let proven_arr_vals: Set<u64> = Set.new()
+        let proven_num_vals: Set<u64> = Set.new()
         for bb in f.blocks {
             for inst in bb.insts {
                 match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            const_strs.insert(dst, m.strings[str_id].clone())
+                            const_str_ids.insert(dst, str_id)
+                        }
+                    },
+                    .ConstI32 { dst, .. } | .ConstF64 { dst, .. } => {
+                        proven_num_vals.insert(dst)
+                    },
+                    .ArrayNew { dst, .. } => {
+                        proven_arr_vals.insert(dst)
+                    },
                     .NewClass { dst, name_id, .. } => {
                         if name_id < m.strings.len() {
                             if cls_name_to_shape.lookup(m.strings[name_id]) is .Some(sid) {
@@ -462,10 +523,53 @@ priv fn ipa_sum_build_shape_methods(m: SsaModule) -> Map<str, ClosureTargetSet> 
                             }
                             out.insert(mk, move next)
                         } else {
-                            poisoned_names.insert(name_id)
+                            if ipa_sum_is_proto_prop(m, name_id) {
+                                poison_all = true
+                            } else if !poisoned_names.contains(name_id) {
+                                poisoned_names.insert(name_id)
+                                poisoned_name_list.push(name_id)
+                            }
                         }
                     },
-                    .FieldSet { .. } | .IcSetElem { .. } | .DeleteProp { .. } | .CallIndirect { .. } => {
+                    .FieldSet { shape_id, field_idx, .. } => {
+                        if ipa_sum_shape_field_name_id(m, shape_id, field_idx) is .Some(nid) {
+                            poisoned_field_keys.insert(ipa_sum_method_key(shape_id, nid))
+                        } else {
+                            poison_all = true
+                        }
+                    },
+                    .IcSetElem { obj, key, .. } => {
+                        if proven_arr_vals.contains(obj) && proven_num_vals.contains(key) {
+                            // Numeric store on a freshly allocated proven array cannot mutate object methods.
+                        } else if const_str_ids.lookup(key) is .Some(kid) {
+                            if ipa_sum_is_proto_prop(m, kid) {
+                                poison_all = true
+                            } else if !poisoned_names.contains(kid) {
+                                poisoned_names.insert(kid)
+                                poisoned_name_list.push(kid)
+                            }
+                        } else {
+                            poison_all = true
+                        }
+                    },
+                    .DeleteProp { key, .. } => {
+                        if const_str_ids.lookup(key) is .Some(kid) {
+                            if ipa_sum_is_proto_prop(m, kid) {
+                                poison_all = true
+                            } else if !poisoned_names.contains(kid) {
+                                poisoned_names.insert(kid)
+                                poisoned_name_list.push(kid)
+                            }
+                        } else {
+                            poison_all = true
+                        }
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } => {
+                        if ipa_sum_is_proto_mutator_intrinsic(cat, intrinsic_id) {
+                            poison_all = true
+                        }
+                    },
+                    .EvalDynamic { .. } | .CallIndirect { .. } => {
                         poison_all = true
                     },
                     _ => {},
@@ -476,23 +580,93 @@ priv fn ipa_sum_build_shape_methods(m: SsaModule) -> Map<str, ClosureTargetSet> 
     if poison_all {
         return Map.new()
     }
-    // Drop any entry whose method name was also written on an untracked receiver.
+    // Drop any entry whose method name was written on an untracked receiver or deleted,
+    // or whose exact `(shape_id, field_name_id)` was overwritten by `FieldSet`.
     let drop_keys: Vec<str> = []
-    for f in m.functions {
-        for bb in f.blocks {
-            for inst in bb.insts {
-                if inst is .IcSet { name_id, .. } && poisoned_names.contains(name_id) {
-                    for sh in m.shapes {
-                        drop_keys.push(ipa_sum_method_key(sh.id, name_id))
-                    }
-                }
-            }
+    for k in out.keys() {
+        if poisoned_field_keys.contains(k) {
+            drop_keys.push(k.clone())
+        }
+    }
+    for name_id in poisoned_name_list {
+        for sh in m.shapes {
+            drop_keys.push(ipa_sum_method_key(sh.id, name_id))
         }
     }
     for dk in drop_keys {
         out.remove(dk)
     }
     out
+}
+
+/// Pre-scan `m` for container field write hazards so `field_shapes` / `field_closures`
+/// widen conservatively to `.Unknown` on `delete`, dynamic `IcSetElem`,
+/// `Object.defineProperty`/`setPrototypeOf`/`assign`/`Reflect.*`, `EvalDynamic`,
+/// or prototype-mutating `IcSet`.
+priv fn ipa_sum_scan_field_hazards(m: SsaModule, cat: IntrinsicCatalog) -> (bool, Set<u64>) {
+    let poison_all = false
+    let poisoned_names: Set<u64> = Set.new()
+    for f in m.functions {
+        let const_str_ids: Map<u64, u64> = Map.new()
+        let proven_arr_vals: Set<u64> = Set.new()
+        let proven_num_vals: Set<u64> = Set.new()
+        for bb in f.blocks {
+            for inst in bb.insts {
+                match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            const_str_ids.insert(dst, str_id)
+                        }
+                    },
+                    .ConstI32 { dst, .. } | .ConstF64 { dst, .. } => {
+                        proven_num_vals.insert(dst)
+                    },
+                    .ArrayNew { dst, .. } => {
+                        proven_arr_vals.insert(dst)
+                    },
+                    .IcSetElem { obj, key, .. } => {
+                        if proven_arr_vals.contains(obj) && proven_num_vals.contains(key) {
+                            // Safe numeric array element write.
+                        } else if const_str_ids.lookup(key) is .Some(kid) {
+                            if ipa_sum_is_proto_prop(m, kid) {
+                                poison_all = true
+                            } else {
+                                poisoned_names.insert(kid)
+                            }
+                        } else {
+                            poison_all = true
+                        }
+                    },
+                    .DeleteProp { key, .. } => {
+                        if const_str_ids.lookup(key) is .Some(kid) {
+                            if ipa_sum_is_proto_prop(m, kid) {
+                                poison_all = true
+                            } else {
+                                poisoned_names.insert(kid)
+                            }
+                        } else {
+                            poison_all = true
+                        }
+                    },
+                    .IcSet { name_id, .. } => {
+                        if ipa_sum_is_proto_prop(m, name_id) {
+                            poison_all = true
+                        }
+                    },
+                    .IntrinsicCall { intrinsic_id, .. } => {
+                        if ipa_sum_is_proto_mutator_intrinsic(cat, intrinsic_id) {
+                            poison_all = true
+                        }
+                    },
+                    .EvalDynamic { .. } => {
+                        poison_all = true
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    (poison_all, move poisoned_names)
 }
 
 /// Extract direct call edges (indices into `m.functions`), self-recursion flags,
@@ -632,13 +806,13 @@ priv fn ipa_sum_tarjan_sccs(
     (sccs, fn_to_scc)
 }
 
-/// Join callee summary facts (`ret_type`, `effects`, `reads/writes_mod_cells`,
+/// Join callee summary facts (`ret_type`, `ret_shapes`, `effects`, `reads/writes_mod_cells`,
 /// `returned_closures`, `has_indirect_call`) into caller accumulators.
 priv fn ipa_sum_merge_callee_facts(
     callee: FnSummary,
     mut caller_s: FnSummary,
     eff: u32,
-) -> (SemaTypeInfo, ClosureTargetSet, u32) {
+) -> (SemaTypeInfo, ClosureTargetSet, ShapeIdSet, u32) {
     let next_eff = eff | callee.effects
     for c in callee.reads_mod_cells {
         ipa_sum_insert_u32(mut caller_s.reads_mod_cells, c)
@@ -649,17 +823,114 @@ priv fn ipa_sum_merge_callee_facts(
     if callee.has_indirect_call {
         caller_s.has_indirect_call = true
     }
-    (callee.ret_type, ipa_sum_closure_clone(callee.returned_closures), next_eff)
+    (callee.ret_type, ipa_sum_closure_clone(callee.returned_closures), ipa_sum_shape_clone(callee.ret_shapes), next_eff)
 }
 
-/// Helper to join argument types and closure target sets into a callee summary's
-/// `param_types` and `param_closures`, returning `true` if anything grew.
+/// Join a `(ShapeIdSet, ClosureTargetSet)` into container field `(shape_id, name_id)`.
+priv fn ipa_sum_join_field_flow(
+    shape_id: u64,
+    name_id: u64,
+    val_sh: ShapeIdSet,
+    val_cl: ClosureTargetSet,
+    poison_all: bool,
+    poisoned_names: Set<u64>,
+    mut field_shapes: Map<str, ShapeIdSet>,
+    mut field_closures: Map<str, ClosureTargetSet>,
+) -> bool {
+    let mk = ipa_sum_method_key(shape_id, name_id)
+    let is_poisoned = poison_all || poisoned_names.contains(name_id)
+    let grew = false
+    let next_s_in: ShapeIdSet = if is_poisoned { .Unknown } else { val_sh }
+    let prev_s = field_shapes.lookup(mk) ?? .Empty
+    let next_s = ipa_sum_shape_join(prev_s, next_s_in)
+    if !ipa_sum_shape_eq(prev_s, next_s) {
+        field_shapes.insert(mk.clone(), move next_s)
+        grew = true
+    }
+    let next_c_in: ClosureTargetSet = if is_poisoned { .Unknown } else { val_cl }
+    let prev_c = field_closures.lookup(mk) ?? .Empty
+    let next_c = ipa_sum_closure_join(prev_c, next_c_in)
+    if !ipa_sum_closure_eq(prev_c, next_c) {
+        field_closures.insert(mk, move next_c)
+        grew = true
+    }
+    grew
+}
+
+/// Propagate `MakeClosure`/`MakeAsyncFrame` capture values into the callee's
+/// immutable capture parameter slots (`[param_count - capture_count .. param_count)`).
+/// Sound even for exported/escaping closures because external callers cannot supply
+/// or overwrite closure capture slots.
+priv fn ipa_sum_propagate_captures(
+    fn_id: u64,
+    captures: Vec<u64>,
+    fn_param_count: u64,
+    fn_capture_count: u64,
+    val_types: Map<u64, SemaTypeInfo>,
+    val_closures: Map<u64, ClosureTargetSet>,
+    val_shapes: Map<u64, ShapeIdSet>,
+    mut summaries: Map<u64, FnSummary>,
+    mut param_closures: Map<u64, Vec<ClosureTargetSet>>,
+    cap_only_fns: Map<u64, bool>,
+) -> bool {
+    if fn_capture_count == 0u64 || captures.len() != fn_capture_count || fn_param_count < fn_capture_count {
+        return false
+    }
+    if !(cap_only_fns.lookup(fn_id) ?? false) {
+        return false
+    }
+    let cs = summaries.lookup(fn_id) ?? { return false }
+    let pcl = param_closures.lookup(fn_id) ?? []
+    let dyn_ti = ipa_sum_dyn_type_info()
+    let base = fn_param_count - fn_capture_count
+    let grew = false
+    for ci in 0..fn_capture_count {
+        let pk = base + ci
+        let cv = captures[ci]
+        if pk < cs.param_types.len() {
+            let ct = val_types.lookup(cv) ?? dyn_ti
+            let nt = ipa_join_type_info(cs.param_types[pk], ct)
+            if !ipa_sum_type_info_eq(cs.param_types[pk], nt) {
+                cs.param_types[pk] = nt
+                grew = true
+            }
+        }
+        if pk < cs.param_shapes.len() {
+            let csh = val_shapes.lookup(cv) ?? .Unknown
+            let nsh = ipa_sum_shape_join(cs.param_shapes[pk], csh)
+            if !ipa_sum_shape_eq(cs.param_shapes[pk], nsh) {
+                cs.param_shapes[pk] = move nsh
+                grew = true
+            }
+        }
+        if pk < pcl.len() {
+            let cc = val_closures.lookup(cv) ?? .Unknown
+            let nc = ipa_sum_closure_join(pcl[pk], cc)
+            if !ipa_sum_closure_eq(pcl[pk], nc) {
+                pcl[pk] = move nc
+                grew = true
+            }
+        }
+    }
+    if grew {
+        summaries.insert(fn_id, move cs)
+        param_closures.insert(fn_id, move pcl)
+    }
+    grew
+}
+
+/// Helper to join argument types, shape sets, and closure target sets into a callee
+/// summary's `param_types`, `param_shapes`, `this_shapes`, and `param_closures`,
+/// returning `true` if anything grew.
 priv fn ipa_sum_propagate_call_args(
     fn_id: u64,
     args: Vec<u64>,
+    this_val_opt: Option<u64>,
     val_types: Map<u64, SemaTypeInfo>,
     val_closures: Map<u64, ClosureTargetSet>,
+    val_shapes: Map<u64, ShapeIdSet>,
     internal_params: Map<u64, bool>,
+    fn_has_this: Map<u64, bool>,
     mut summaries: Map<u64, FnSummary>,
     mut param_closures: Map<u64, Vec<ClosureTargetSet>>,
 ) -> bool {
@@ -670,16 +941,52 @@ priv fn ipa_sum_propagate_call_args(
     let pcl = param_closures.lookup(fn_id) ?? []
     let dyn_ti = ipa_sum_dyn_type_info()
     let undef_ti = SemaTypeInfo { ty: .Undefined, prov: .Proven }
+    let has_this = fn_has_this.lookup(fn_id) ?? false
     let grew = false
+
+    if has_this {
+        if this_val_opt is .Some(tv) {
+            let tsh = val_shapes.lookup(tv) ?? .Unknown
+            let ntsh = ipa_sum_shape_join(cs.this_shapes, tsh)
+            if !ipa_sum_shape_eq(cs.this_shapes, ntsh) {
+                cs.this_shapes = move ntsh
+                grew = true
+            }
+        } else if !args.is_empty() {
+            let tsh = val_shapes.lookup(args[0]) ?? .Unknown
+            let ntsh = ipa_sum_shape_join(cs.this_shapes, tsh)
+            if !ipa_sum_shape_eq(cs.this_shapes, ntsh) {
+                cs.this_shapes = move ntsh
+                grew = true
+            }
+        }
+    }
+
+    let arg_offset: u64 = if has_this && this_val_opt.is_some() { 1u64 } else { 0u64 }
     for k in 0..cs.param_types.len() {
-        let arg_t = if k < args.len() { val_types.lookup(args[k]) ?? dyn_ti } else { undef_ti }
+        let (has_arg, av) = if has_this && this_val_opt is .Some(tv) && k == 0u64 {
+            (true, tv)
+        } else if k >= arg_offset && (k - arg_offset) < args.len() {
+            (true, args[k - arg_offset])
+        } else {
+            (false, 0u64)
+        }
+        let arg_t = if has_arg { val_types.lookup(av) ?? dyn_ti } else { undef_ti }
         let next_t = ipa_join_type_info(cs.param_types[k], arg_t)
         if !ipa_sum_type_info_eq(cs.param_types[k], next_t) {
             cs.param_types[k] = next_t
             grew = true
         }
+        if k < cs.param_shapes.len() {
+            let arg_s: ShapeIdSet = if has_arg { val_shapes.lookup(av) ?? .Unknown } else { .Empty }
+            let next_s = ipa_sum_shape_join(cs.param_shapes[k], arg_s)
+            if !ipa_sum_shape_eq(cs.param_shapes[k], next_s) {
+                cs.param_shapes[k] = move next_s
+                grew = true
+            }
+        }
         if k < pcl.len() {
-            let arg_c: ClosureTargetSet = if k < args.len() { val_closures.lookup(args[k]) ?? .Unknown } else { .Empty }
+            let arg_c: ClosureTargetSet = if has_arg { val_closures.lookup(av) ?? .Unknown } else { .Empty }
             let next_c = ipa_sum_closure_join(pcl[k], arg_c)
             if !ipa_sum_closure_eq(pcl[k], next_c) {
                 pcl[k] = move next_c
@@ -695,20 +1002,33 @@ priv fn ipa_sum_propagate_call_args(
 }
 
 /// Evaluate one function body against the current interprocedural summary state,
-/// updating `summaries[f.id]`, `call_site_targets`, `mod_cell_types`, `mod_cell_closures`,
-/// and internal direct-callee parameter lattices. Returns `true` if any lattice value grew.
+/// updating `summaries[f.id]`, `call_site_targets`, `call_site_shapes`, `field_shapes`,
+/// `field_closures`, `mod_cell_types`, `mod_cell_closures`, `mod_cell_shapes`,
+/// and internal direct/resolved-indirect callee parameter lattices.
+/// Returns `true` if any lattice value grew.
 priv fn ipa_sum_analyze_func(
+    m: SsaModule,
     f: SsaFunc,
     cat: IntrinsicCatalog,
     is_recursive: bool,
     scc_id: u32,
     internal_params: Map<u64, bool>,
+    cap_only_fns: Map<u64, bool>,
+    fn_has_this: Map<u64, bool>,
+    fn_param_counts: Map<u64, u64>,
+    fn_capture_counts: Map<u64, u64>,
     mut summaries: Map<u64, FnSummary>,
     mut param_closures: Map<u64, Vec<ClosureTargetSet>>,
     mut call_site_targets: Map<u64, ClosureTargetSet>,
+    mut call_site_shapes: Map<u64, ShapeIdSet>,
+    mut field_shapes: Map<str, ShapeIdSet>,
+    mut field_closures: Map<str, ClosureTargetSet>,
+    field_poison_all: bool,
+    field_poisoned_names: Set<u64>,
     mod_cell_mut: Map<u32, ModCellMutability>,
     mut mod_cell_types: Map<u32, SemaTypeInfo>,
     mut mod_cell_closures: Map<u32, ClosureTargetSet>,
+    mut mod_cell_shapes: Map<u32, ShapeIdSet>,
     shape_methods: Map<str, ClosureTargetSet>,
 ) -> bool {
     let dyn_ti = ipa_sum_dyn_type_info()
@@ -716,7 +1036,10 @@ priv fn ipa_sum_analyze_func(
     let s = FnSummary {
         fn_id: f.id,
         param_types: prev.param_types.clone(),
+        param_shapes: prev.param_shapes.clone(),
+        this_shapes: ipa_sum_shape_clone(prev.this_shapes),
         ret_type: prev.ret_type,
+        ret_shapes: ipa_sum_shape_clone(prev.ret_shapes),
         effects: prev.effects,
         may_throw: prev.may_throw,
         has_interrupt: prev.has_interrupt,
@@ -732,14 +1055,18 @@ priv fn ipa_sum_analyze_func(
 
     let val_types: Map<u64, SemaTypeInfo> = Map.new()
     let val_closures: Map<u64, ClosureTargetSet> = Map.new()
+    let val_shapes: Map<u64, ShapeIdSet> = Map.new()
     let local_types: Map<u64, SemaTypeInfo> = Map.new()
     let local_closures: Map<u64, ClosureTargetSet> = Map.new()
+    let local_shapes: Map<u64, ShapeIdSet> = Map.new()
 
     for slot in 0..f.param_count {
         let pt = if slot < s.param_types.len() { s.param_types[slot] } else { dyn_ti }
         let pc: ClosureTargetSet = if slot < pcl.len() { ipa_sum_closure_clone(pcl[slot]) } else { .Unknown }
+        let psh: ShapeIdSet = if slot < s.param_shapes.len() { ipa_sum_shape_clone(s.param_shapes[slot]) } else { .Unknown }
         local_types.insert(slot, pt)
         local_closures.insert(slot, move pc)
+        local_shapes.insert(slot, move psh)
     }
 
     let bb_idx: Map<u64, u64> = Map.new()
@@ -750,14 +1077,17 @@ priv fn ipa_sum_analyze_func(
     // Track block parameter joins separately so values flow cleanly across edges & loops.
     let bp_types: Map<u64, SemaTypeInfo> = Map.new()
     let bp_closures: Map<u64, ClosureTargetSet> = Map.new()
-    // Seed entry block parameters directly from summary param types / closure sets.
+    let bp_shapes: Map<u64, ShapeIdSet> = Map.new()
+    // Seed entry block parameters directly from summary param types / closure sets / shape sets.
     if !f.blocks.is_empty() {
         for pk in 0..f.blocks[0].params.len() {
             let pval = f.blocks[0].params[pk].val
             let pt = if pk < s.param_types.len() { s.param_types[pk] } else { dyn_ti }
             let pc: ClosureTargetSet = if pk < pcl.len() { ipa_sum_closure_clone(pcl[pk]) } else { .Unknown }
+            let psh: ShapeIdSet = if pk < s.param_shapes.len() { ipa_sum_shape_clone(s.param_shapes[pk]) } else { .Unknown }
             bp_types.insert(pval, pt)
             bp_closures.insert(pval, move pc)
+            bp_shapes.insert(pval, move psh)
         }
     }
 
@@ -765,6 +1095,7 @@ priv fn ipa_sum_analyze_func(
     let has_ret = false
     let ret_acc = ipa_sum_never_type_info()
     let ret_cl: ClosureTargetSet = .Empty
+    let ret_sh: ShapeIdSet = .Empty
     let global_changed = false
     let local_converged = false
 
@@ -777,14 +1108,17 @@ priv fn ipa_sum_analyze_func(
         has_ret = false
         ret_acc = ipa_sum_never_type_info()
         ret_cl = .Empty
+        ret_sh = .Empty
 
         for bi in 0..f.blocks.len() {
             let bb = f.blocks[bi]
             for bp in bb.params {
                 let bt = bp_types.lookup(bp.val) ?? ipa_sum_never_type_info()
                 let bc = bp_closures.lookup(bp.val) ?? .Empty
+                let bsh = bp_shapes.lookup(bp.val) ?? .Empty
                 val_types.insert(bp.val, bt)
                 val_closures.insert(bp.val, move bc)
+                val_shapes.insert(bp.val, move bsh)
             }
 
             for ii in 0..bb.insts.len() {
@@ -792,11 +1126,13 @@ priv fn ipa_sum_analyze_func(
                 let dst_opt = ssa_inst_def(inst)
                 let def_ty: Option<SemaTypeInfo> = .None
                 let def_cl: Option<ClosureTargetSet> = .None
+                let def_sh: Option<ShapeIdSet> = .None
 
                 match inst {
                     .ConstUndef { .. } => {
                         def_ty = .Some(SemaTypeInfo { ty: .Undefined, prov: .Proven })
                         def_cl = .Some(.Unknown)
+                        def_sh = .Some(.Unknown)
                     },
                     .ConstNull { .. } => {
                         def_ty = .Some(SemaTypeInfo { ty: .Null, prov: .Proven })
@@ -821,8 +1157,10 @@ priv fn ipa_sum_analyze_func(
                     .LoadLocal { slot, .. } => {
                         let lt = local_types.lookup(slot) ?? ipa_sum_never_type_info()
                         let lc = local_closures.lookup(slot) ?? .Empty
+                        let ls = local_shapes.lookup(slot) ?? .Empty
                         def_ty = .Some(lt)
                         def_cl = .Some(move lc)
+                        def_sh = .Some(move ls)
                     },
                     .StoreLocal { slot, src } => {
                         let st = val_types.lookup(src) ?? ipa_sum_never_type_info()
@@ -839,6 +1177,13 @@ priv fn ipa_sum_analyze_func(
                             local_closures.insert(slot, move next_c)
                             local_changed = true
                         }
+                        let ssh = val_shapes.lookup(src) ?? .Empty
+                        let prev_s = local_shapes.lookup(slot) ?? .Empty
+                        let next_s = ipa_sum_shape_join(prev_s, ssh)
+                        if !ipa_sum_shape_eq(prev_s, next_s) {
+                            local_shapes.insert(slot, move next_s)
+                            local_changed = true
+                        }
                     },
                     .ModuleGet { binding_id, .. } => {
                         eff = eff | EFFECT_READS_HEAP
@@ -849,13 +1194,16 @@ priv fn ipa_sum_analyze_func(
                             if mut_kind == .ConstInit {
                                 def_ty = .Some(mod_cell_types.lookup(cid) ?? dyn_ti)
                                 def_cl = .Some(mod_cell_closures.lookup(cid) ?? .Unknown)
+                                def_sh = .Some(mod_cell_shapes.lookup(cid) ?? .Unknown)
                             } else {
                                 def_ty = .Some(dyn_ti)
                                 def_cl = .Some(.Unknown)
+                                def_sh = .Some(.Unknown)
                             }
                         } else {
                             def_ty = .Some(dyn_ti)
                             def_cl = .Some(.Unknown)
+                            def_sh = .Some(.Unknown)
                         }
                     },
                     .ModuleSet { binding_id, val } => {
@@ -879,6 +1227,13 @@ priv fn ipa_sum_analyze_func(
                                 let next_mc = ipa_sum_closure_join(prev_mc, vc)
                                 if !ipa_sum_closure_eq(prev_mc, next_mc) {
                                     mod_cell_closures.insert(cid, move next_mc)
+                                    global_changed = true
+                                }
+                                let vs = val_shapes.lookup(val) ?? .Empty
+                                let prev_ms = mod_cell_shapes.lookup(cid) ?? .Empty
+                                let next_ms = ipa_sum_shape_join(prev_ms, vs)
+                                if !ipa_sum_shape_eq(prev_ms, next_ms) {
+                                    mod_cell_shapes.insert(cid, move next_ms)
                                     global_changed = true
                                 }
                             }
@@ -921,19 +1276,85 @@ priv fn ipa_sum_analyze_func(
                         eff = eff | EFFECT_ALLOCATES
                         def_ty = .Some(SemaTypeInfo { ty: .Shape { shape_id }, prov: .Proven })
                         def_cl = .Some(.Unknown)
+                        def_sh = .Some(ipa_sum_shape_singleton(shape_id))
                     },
-                    .IcGet { .. } | .IcGetElem { .. } => {
+                    .IcGet { obj, name_id, .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(dyn_ti)
+                        let osh = val_shapes.lookup(obj) ?? .Unknown
+                        if field_poison_all || field_poisoned_names.contains(name_id) {
+                            def_cl = .Some(.Unknown)
+                            def_sh = .Some(.Unknown)
+                        } else if osh is .Known { shape_ids } && !shape_ids.is_empty() {
+                            let acc_s: ShapeIdSet = .Empty
+                            let acc_c: ClosureTargetSet = .Empty
+                            for sid in shape_ids {
+                                let mk = ipa_sum_method_key(sid, name_id)
+                                acc_s = ipa_sum_shape_join(acc_s, field_shapes.lookup(mk) ?? .Unknown)
+                                acc_c = ipa_sum_closure_join(acc_c, field_closures.lookup(mk) ?? .Unknown)
+                            }
+                            def_sh = .Some(move acc_s)
+                            def_cl = .Some(move acc_c)
+                        } else {
+                            def_cl = .Some(.Unknown)
+                            def_sh = .Some(.Unknown)
+                        }
+                    },
+                    .IcGetElem { .. } => {
                         eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
                         def_ty = .Some(dyn_ti)
                         def_cl = .Some(.Unknown)
+                        def_sh = .Some(.Unknown)
                     },
-                    .IcSet { .. } | .IcSetElem { .. } | .DeleteProp { .. } => {
+                    .IcSet { obj, name_id, val, .. } => {
+                        eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                        def_ty = .Some(SemaTypeInfo { ty: .Bool, prov: .Proven })
+                        def_cl = .Some(.Unknown)
+                        let osh = val_shapes.lookup(obj) ?? .Unknown
+                        let vsh = val_shapes.lookup(val) ?? .Unknown
+                        let vcl = val_closures.lookup(val) ?? .Unknown
+                        if osh is .Known { shape_ids } && !shape_ids.is_empty() {
+                            for sid in shape_ids {
+                                if ipa_sum_join_field_flow(sid, name_id, vsh, vcl, field_poison_all, field_poisoned_names, mut field_shapes, mut field_closures) {
+                                    global_changed = true
+                                }
+                            }
+                        } else if !field_poison_all {
+                            // Untracked receiver write widens this property name conservatively.
+                            let pkey_drop: Vec<str> = []
+                            for k in field_shapes.keys() {
+                                if k.ends_with(":${name_id}") {
+                                    pkey_drop.push(k.clone())
+                                }
+                            }
+                            for dk in pkey_drop {
+                                let prev_s = field_shapes.lookup(dk) ?? .Empty
+                                if !(prev_s is .Unknown) {
+                                    field_shapes.insert(dk.clone(), .Unknown)
+                                    global_changed = true
+                                }
+                                let prev_c = field_closures.lookup(dk) ?? .Empty
+                                if !(prev_c is .Unknown) {
+                                    field_closures.insert(dk.clone(), .Unknown)
+                                    global_changed = true
+                                }
+                            }
+                        }
+                    },
+                    .IcSetElem { .. } | .DeleteProp { .. } => {
                         eff = eff | EFFECT_READS_HEAP | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
                         def_ty = .Some(SemaTypeInfo { ty: .Bool, prov: .Proven })
                         def_cl = .Some(.Unknown)
                     },
-                    .IcCallMethod { recv, name_id, .. } => {
+                    .IcCallMethod { recv, name_id, args, .. } => {
                         let skey = ipa_site_key(f.id, bb.id, ii)
+                        let rsh = val_shapes.lookup(recv) ?? .Unknown
+                        let prev_rsh = call_site_shapes.lookup(skey) ?? .Empty
+                        let next_rsh = ipa_sum_shape_join(prev_rsh, rsh)
+                        if !ipa_sum_shape_eq(prev_rsh, next_rsh) {
+                            call_site_shapes.insert(skey, ipa_sum_shape_clone(next_rsh))
+                            global_changed = true
+                        }
                         let ot = val_types.lookup(recv) ?? dyn_ti
                         let resolved: ClosureTargetSet = if ot.prov == .Proven {
                             match ot.ty {
@@ -958,16 +1379,24 @@ priv fn ipa_sum_analyze_func(
                                     eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                                     def_ty = .Some(dyn_ti)
                                     def_cl = .Some(.Unknown)
+                                    def_sh = .Some(.Unknown)
                                 } else {
                                     let all_known = true
                                     let acc_t = ipa_sum_never_type_info()
                                     let acc_c: ClosureTargetSet = .Empty
+                                    let acc_s: ShapeIdSet = .Empty
                                     for tid in fn_ids {
                                         if summaries.lookup(tid) is .Some(cs) {
-                                            let (rt, rc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                                            let (rt, rc, rs, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
                                             eff = ne
                                             acc_t = ipa_join_type_info(acc_t, rt)
                                             acc_c = ipa_sum_closure_join(acc_c, rc)
+                                            acc_s = ipa_sum_shape_join(acc_s, rs)
+                                            if tid != f.id {
+                                                if ipa_sum_propagate_call_args(tid, args, .Some(recv), val_types, val_closures, val_shapes, internal_params, fn_has_this, mut summaries, mut param_closures) {
+                                                    global_changed = true
+                                                }
+                                            }
                                         } else {
                                             all_known = false
                                         }
@@ -975,10 +1404,12 @@ priv fn ipa_sum_analyze_func(
                                     if all_known {
                                         def_ty = .Some(acc_t)
                                         def_cl = .Some(move acc_c)
+                                        def_sh = .Some(move acc_s)
                                     } else {
                                         eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                                         def_ty = .Some(dyn_ti)
                                         def_cl = .Some(.Unknown)
+                                        def_sh = .Some(.Unknown)
                                     }
                                 }
                             },
@@ -986,14 +1417,16 @@ priv fn ipa_sum_analyze_func(
                                 eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                                 def_ty = .Some(dyn_ti)
                                 def_cl = .Some(.Unknown)
+                                def_sh = .Some(.Unknown)
                             },
                         }
                     },
-                    .FieldGet { obj, shape_id, tv, .. } => {
+                    .FieldGet { obj, shape_id, field_idx, tv, .. } => {
                         let ot = val_types.lookup(obj) ?? dyn_ti
                         if ot.ty == .Never && ot.prov == .Proven {
                             def_ty = .Some(ipa_sum_never_type_info())
                             def_cl = .Some(.Empty)
+                            def_sh = .Some(.Empty)
                         } else {
                             let ok = ot.prov == .Proven && ot.ty == .Shape { shape_id }
                             if ok {
@@ -1003,10 +1436,27 @@ priv fn ipa_sum_analyze_func(
                                 eff = eff | EFFECT_READS_HEAP | EFFECT_MAY_THROW
                                 def_ty = .Some(dyn_ti)
                             }
-                            def_cl = .Some(.Unknown)
+                            if !field_poison_all {
+                                if ipa_sum_shape_field_name_id(m, shape_id, field_idx) is .Some(nid) {
+                                    if !field_poisoned_names.contains(nid) {
+                                        let mk = ipa_sum_method_key(shape_id, nid)
+                                        def_sh = .Some(field_shapes.lookup(mk) ?? .Unknown)
+                                        def_cl = .Some(field_closures.lookup(mk) ?? .Unknown)
+                                    } else {
+                                        def_cl = .Some(.Unknown)
+                                        def_sh = .Some(.Unknown)
+                                    }
+                                } else {
+                                    def_cl = .Some(.Unknown)
+                                    def_sh = .Some(.Unknown)
+                                }
+                            } else {
+                                def_cl = .Some(.Unknown)
+                                def_sh = .Some(.Unknown)
+                            }
                         }
                     },
-                    .FieldSet { obj, shape_id, .. } => {
+                    .FieldSet { obj, shape_id, field_idx, val } => {
                         let ot = val_types.lookup(obj) ?? dyn_ti
                         if !(ot.ty == .Never && ot.prov == .Proven) {
                             let ok = ot.prov == .Proven && ot.ty == .Shape { shape_id }
@@ -1014,6 +1464,13 @@ priv fn ipa_sum_analyze_func(
                                 eff | EFFECT_WRITES_HEAP
                             } else {
                                 eff | EFFECT_WRITES_HEAP | EFFECT_MAY_THROW
+                            }
+                            if ipa_sum_shape_field_name_id(m, shape_id, field_idx) is .Some(nid) {
+                                let vsh = val_shapes.lookup(val) ?? .Unknown
+                                let vcl = val_closures.lookup(val) ?? .Unknown
+                                if ipa_sum_join_field_flow(shape_id, nid, vsh, vcl, field_poison_all, field_poisoned_names, mut field_shapes, mut field_closures) {
+                                    global_changed = true
+                                }
                             }
                         }
                     },
@@ -1070,19 +1527,35 @@ priv fn ipa_sum_analyze_func(
                         def_ty = .Some(dyn_ti)
                         def_cl = .Some(.Unknown)
                     },
-                    .MakeClosure { fn_id, lambda_set_id, tier, .. } => {
+                    .MakeClosure { fn_id, captures, lambda_set_id, tier, .. } => {
                         if tier != .Stack {
                             eff = eff | EFFECT_ALLOCATES
                         }
                         def_ty = .Some(SemaTypeInfo { ty: .Closure { lambda_set_id }, prov: .Proven })
                         def_cl = .Some(ipa_sum_closure_singleton(fn_id))
+                        def_sh = .Some(.Unknown)
+                        let fpc = fn_param_counts.lookup(fn_id) ?? 0u64
+                        let fcc = fn_capture_counts.lookup(fn_id) ?? 0u64
+                        if fcc > 0u64 && fn_id != f.id {
+                            if ipa_sum_propagate_captures(fn_id, captures, fpc, fcc, val_types, val_closures, val_shapes, mut summaries, mut param_closures, cap_only_fns) {
+                                global_changed = true
+                            }
+                        }
                     },
-                    .MakeAsyncFrame { fn_id, tier, .. } => {
+                    .MakeAsyncFrame { fn_id, captures, tier, .. } => {
                         if tier != .Stack {
                             eff = eff | EFFECT_ALLOCATES
                         }
                         def_ty = .Some(dyn_ti)
                         def_cl = .Some(ipa_sum_closure_singleton(fn_id))
+                        def_sh = .Some(.Unknown)
+                        let fpc = fn_param_counts.lookup(fn_id) ?? 0u64
+                        let fcc = fn_capture_counts.lookup(fn_id) ?? 0u64
+                        if fcc > 0u64 && fn_id != f.id {
+                            if ipa_sum_propagate_captures(fn_id, captures, fpc, fcc, val_types, val_closures, val_shapes, mut summaries, mut param_closures, cap_only_fns) {
+                                global_changed = true
+                            }
+                        }
                     },
                     .CallDirect { fn_id, args, .. } => {
                         let skey = ipa_site_key(f.id, bb.id, ii)
@@ -1094,18 +1567,20 @@ priv fn ipa_sum_analyze_func(
                         }
                         ipa_sum_insert_u64(mut s.direct_callees, fn_id)
                         if summaries.lookup(fn_id) is .Some(cs) {
-                            let (rt, rc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                            let (rt, rc, rs, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
                             eff = ne
                             def_ty = .Some(rt)
                             def_cl = .Some(move rc)
+                            def_sh = .Some(move rs)
                         } else {
                             eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                             s.has_indirect_call = true
                             def_ty = .Some(dyn_ti)
                             def_cl = .Some(.Unknown)
+                            def_sh = .Some(.Unknown)
                         }
                         if fn_id != f.id {
-                            if ipa_sum_propagate_call_args(fn_id, args, val_types, val_closures, internal_params, mut summaries, mut param_closures) {
+                            if ipa_sum_propagate_call_args(fn_id, args, .None, val_types, val_closures, val_shapes, internal_params, fn_has_this, mut summaries, mut param_closures) {
                                 global_changed = true
                             }
                         } else {
@@ -1123,6 +1598,18 @@ priv fn ipa_sum_analyze_func(
                                         }
                                         local_changed = true
                                     }
+                                    if k < s.param_shapes.len() {
+                                        let arg_s: ShapeIdSet = if k < args.len() { val_shapes.lookup(args[k]) ?? .Unknown } else { .Empty }
+                                        let ns = ipa_sum_shape_join(s.param_shapes[k], arg_s)
+                                        if !ipa_sum_shape_eq(s.param_shapes[k], ns) {
+                                            s.param_shapes[k] = ipa_sum_shape_clone(ns)
+                                            local_shapes.insert(k, ipa_sum_shape_clone(ns))
+                                            if !f.blocks.is_empty() && k < f.blocks[0].params.len() {
+                                                bp_shapes.insert(f.blocks[0].params[k].val, move ns)
+                                            }
+                                            local_changed = true
+                                        }
+                                    }
                                     if k < pcl.len() {
                                         let arg_c: ClosureTargetSet = if k < args.len() { val_closures.lookup(args[k]) ?? .Unknown } else { .Empty }
                                         let nc = ipa_sum_closure_join(pcl[k], arg_c)
@@ -1139,8 +1626,15 @@ priv fn ipa_sum_analyze_func(
                             }
                         }
                     },
-                    .CallIndirect { callee, .. } => {
+                    .CallIndirect { callee, this_val, args, .. } => {
                         let skey = ipa_site_key(f.id, bb.id, ii)
+                        let rsh = val_shapes.lookup(this_val) ?? .Unknown
+                        let prev_rsh = call_site_shapes.lookup(skey) ?? .Empty
+                        let next_rsh = ipa_sum_shape_join(prev_rsh, rsh)
+                        if !ipa_sum_shape_eq(prev_rsh, next_rsh) {
+                            call_site_shapes.insert(skey, ipa_sum_shape_clone(next_rsh))
+                            global_changed = true
+                        }
                         let tgt = val_closures.lookup(callee) ?? .Unknown
                         let prev_sk = call_site_targets.lookup(skey) ?? .Empty
                         let next_sk = ipa_sum_closure_join(prev_sk, tgt)
@@ -1155,16 +1649,24 @@ priv fn ipa_sum_analyze_func(
                                     eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                                     def_ty = .Some(dyn_ti)
                                     def_cl = .Some(.Unknown)
+                                    def_sh = .Some(.Unknown)
                                 } else {
                                     let all_known = true
                                     let acc_t = ipa_sum_never_type_info()
                                     let acc_c: ClosureTargetSet = .Empty
+                                    let acc_s: ShapeIdSet = .Empty
                                     for tid in fn_ids {
                                         if summaries.lookup(tid) is .Some(cs) {
-                                            let (rt, rc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                                            let (rt, rc, rs, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
                                             eff = ne
                                             acc_t = ipa_join_type_info(acc_t, rt)
                                             acc_c = ipa_sum_closure_join(acc_c, rc)
+                                            acc_s = ipa_sum_shape_join(acc_s, rs)
+                                            if tid != f.id {
+                                                if ipa_sum_propagate_call_args(tid, args, .Some(this_val), val_types, val_closures, val_shapes, internal_params, fn_has_this, mut summaries, mut param_closures) {
+                                                    global_changed = true
+                                                }
+                                            }
                                         } else {
                                             all_known = false
                                         }
@@ -1172,10 +1674,12 @@ priv fn ipa_sum_analyze_func(
                                     if all_known {
                                         def_ty = .Some(acc_t)
                                         def_cl = .Some(move acc_c)
+                                        def_sh = .Some(move acc_s)
                                     } else {
                                         eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                                         def_ty = .Some(dyn_ti)
                                         def_cl = .Some(.Unknown)
+                                        def_sh = .Some(.Unknown)
                                     }
                                 }
                             },
@@ -1183,6 +1687,7 @@ priv fn ipa_sum_analyze_func(
                                 eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                                 def_ty = .Some(dyn_ti)
                                 def_cl = .Some(.Unknown)
+                                def_sh = .Some(.Unknown)
                             },
                         }
                     },
@@ -1204,24 +1709,39 @@ priv fn ipa_sum_analyze_func(
                     },
                     .Narrow { guard, tv, src, .. } => {
                         if guard is .Some(_) {
-                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                            let ti = ipa_sum_type_info_from_tv(tv)
+                            def_ty = .Some(ti)
+                            if ti.prov == .Proven && ti.ty is .Shape { shape_id } {
+                                def_sh = .Some(ipa_sum_shape_singleton(shape_id))
+                            } else {
+                                def_sh = .Some(val_shapes.lookup(src) ?? .Unknown)
+                            }
                         } else {
                             def_ty = .Some(val_types.lookup(src) ?? dyn_ti)
+                            def_sh = .Some(val_shapes.lookup(src) ?? .Unknown)
                         }
                         def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
                     },
                     .UnboxJsVal { guard, tv, src, .. } => {
                         if guard is .Some(_) {
-                            def_ty = .Some(ipa_sum_type_info_from_tv(tv))
+                            let ti = ipa_sum_type_info_from_tv(tv)
+                            def_ty = .Some(ti)
+                            if ti.prov == .Proven && ti.ty is .Shape { shape_id } {
+                                def_sh = .Some(ipa_sum_shape_singleton(shape_id))
+                            } else {
+                                def_sh = .Some(val_shapes.lookup(src) ?? .Unknown)
+                            }
                         } else {
                             eff = eff | EFFECT_MAY_THROW
                             def_ty = .Some(dyn_ti)
+                            def_sh = .Some(.Unknown)
                         }
                         def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
                     },
                     .BoxJsVal { src, .. } | .RcDup { src, .. } => {
                         def_ty = .Some(val_types.lookup(src) ?? dyn_ti)
                         def_cl = .Some(val_closures.lookup(src) ?? .Unknown)
+                        def_sh = .Some(val_shapes.lookup(src) ?? .Unknown)
                     },
                     .RcFree { .. } => {},
                     .CatchVal { .. } => {
@@ -1276,31 +1796,41 @@ priv fn ipa_sum_analyze_func(
                             local_changed = true
                         }
                     }
+                    let ns_val: ShapeIdSet = def_sh ?? .Unknown
+                    if val_shapes.lookup(dst) is .Some(psh) {
+                        if !ipa_sum_shape_eq(psh, ns_val) {
+                            val_shapes.insert(dst, move ns_val)
+                            local_changed = true
+                        }
+                    } else {
+                        val_shapes.insert(dst, move ns_val)
+                        local_changed = true
+                    }
                 }
             }
 
             // Propagate edge arguments into target block params.
             match bb.term {
                 .Br { target, args } => {
-                    if ipa_sum_join_edge_args(f, bb_idx, target, args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                    if ipa_sum_join_edge_args(f, bb_idx, target, args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                         local_changed = true
                     }
                 },
                 .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
-                    if ipa_sum_join_edge_args(f, bb_idx, then_bb, then_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                    if ipa_sum_join_edge_args(f, bb_idx, then_bb, then_args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                         local_changed = true
                     }
-                    if ipa_sum_join_edge_args(f, bb_idx, else_bb, else_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                    if ipa_sum_join_edge_args(f, bb_idx, else_bb, else_args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                         local_changed = true
                     }
                 },
                 .Switch { cases, default_bb, default_args, .. } => {
                     for c in cases {
-                        if ipa_sum_join_edge_args(f, bb_idx, c.target, c.args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                        if ipa_sum_join_edge_args(f, bb_idx, c.target, c.args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                             local_changed = true
                         }
                     }
-                    if ipa_sum_join_edge_args(f, bb_idx, default_bb, default_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                    if ipa_sum_join_edge_args(f, bb_idx, default_bb, default_args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                         local_changed = true
                     }
                 },
@@ -1315,19 +1845,22 @@ priv fn ipa_sum_analyze_func(
                     ipa_sum_insert_u64(mut s.direct_callees, fn_id)
                     let rt = dyn_ti
                     let rc: ClosureTargetSet = .Unknown
+                    let rs: ShapeIdSet = .Unknown
                     if summaries.lookup(fn_id) is .Some(cs) {
-                        let (mrt, mrc, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
+                        let (mrt, mrc, mrs, ne) = ipa_sum_merge_callee_facts(cs, mut s, eff)
                         eff = ne
                         rt = mrt
                         rc = mrc
+                        rs = mrs
                     } else {
                         eff = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
                         s.has_indirect_call = true
                     }
                     val_types.insert(dst, rt)
                     val_closures.insert(dst, move rc)
+                    val_shapes.insert(dst, move rs)
                     if fn_id != f.id {
-                        if ipa_sum_propagate_call_args(fn_id, args, val_types, val_closures, internal_params, mut summaries, mut param_closures) {
+                        if ipa_sum_propagate_call_args(fn_id, args, .None, val_types, val_closures, val_shapes, internal_params, fn_has_this, mut summaries, mut param_closures) {
                             global_changed = true
                         }
                     } else if internal_params.lookup(f.id) ?? false {
@@ -1343,6 +1876,18 @@ priv fn ipa_sum_analyze_func(
                                 }
                                 local_changed = true
                             }
+                            if k < s.param_shapes.len() {
+                                let arg_s: ShapeIdSet = if k < args.len() { val_shapes.lookup(args[k]) ?? .Unknown } else { .Empty }
+                                let ns = ipa_sum_shape_join(s.param_shapes[k], arg_s)
+                                if !ipa_sum_shape_eq(s.param_shapes[k], ns) {
+                                    s.param_shapes[k] = ipa_sum_shape_clone(ns)
+                                    local_shapes.insert(k, ipa_sum_shape_clone(ns))
+                                    if !f.blocks.is_empty() && k < f.blocks[0].params.len() {
+                                        bp_shapes.insert(f.blocks[0].params[k].val, move ns)
+                                    }
+                                    local_changed = true
+                                }
+                            }
                             if k < pcl.len() {
                                 let arg_c: ClosureTargetSet = if k < args.len() { val_closures.lookup(args[k]) ?? .Unknown } else { .Empty }
                                 let nc = ipa_sum_closure_join(pcl[k], arg_c)
@@ -1357,10 +1902,10 @@ priv fn ipa_sum_analyze_func(
                             }
                         }
                     }
-                    if ipa_sum_join_edge_args(f, bb_idx, normal_bb, normal_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                    if ipa_sum_join_edge_args(f, bb_idx, normal_bb, normal_args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                         local_changed = true
                     }
-                    if ipa_sum_join_edge_args(f, bb_idx, unwind_bb, unwind_args, val_types, val_closures, mut bp_types, mut bp_closures) {
+                    if ipa_sum_join_edge_args(f, bb_idx, unwind_bb, unwind_args, val_types, val_closures, val_shapes, mut bp_types, mut bp_closures, mut bp_shapes) {
                         local_changed = true
                     }
                 },
@@ -1379,6 +1924,11 @@ priv fn ipa_sum_analyze_func(
                         .Some(v) => val_closures.lookup(v) ?? .Unknown,
                     }
                     ret_cl = ipa_sum_closure_join(ret_cl, rc)
+                    let rs: ShapeIdSet = match val {
+                        .None => .Empty,
+                        .Some(v) => val_shapes.lookup(v) ?? .Unknown,
+                    }
+                    ret_sh = ipa_sum_shape_join(ret_sh, rs)
                 },
                 .Unreachable => {},
             }
@@ -1401,12 +1951,16 @@ priv fn ipa_sum_analyze_func(
     if !local_converged {
         for pk in 0..s.param_types.len() {
             s.param_types[pk] = dyn_ti
+            if pk < s.param_shapes.len() { s.param_shapes[pk] = .Unknown }
             if pk < pcl.len() { pcl[pk] = .Unknown }
         }
+        s.this_shapes = .Unknown
+        s.ret_shapes = .Unknown
         s.returned_closures = .Unknown
         s.effects = eff | IPA_SUM_UNKNOWN_CALL_EFFECTS
         s.has_indirect_call = true
     } else {
+        s.ret_shapes = move ret_sh
         s.returned_closures = move ret_cl
         s.effects = eff
     }
@@ -1414,6 +1968,8 @@ priv fn ipa_sum_analyze_func(
 
     let sum_changed =
         !ipa_sum_type_info_eq(prev.ret_type, s.ret_type)
+        || !ipa_sum_shape_eq(prev.ret_shapes, s.ret_shapes)
+        || !ipa_sum_shape_eq(prev.this_shapes, s.this_shapes)
         || prev.effects != s.effects
         || prev.has_indirect_call != s.has_indirect_call
         || !ipa_sum_closure_eq(prev.returned_closures, s.returned_closures)
@@ -1427,6 +1983,10 @@ priv fn ipa_sum_analyze_func(
                 sum_changed = true
                 break
             }
+            if k < s.param_shapes.len() && k < prev.param_shapes.len() && !ipa_sum_shape_eq(prev.param_shapes[k], s.param_shapes[k]) {
+                sum_changed = true
+                break
+            }
         }
     }
 
@@ -1435,7 +1995,7 @@ priv fn ipa_sum_analyze_func(
     sum_changed || global_changed
 }
 
-/// Join outgoing edge argument types and closure target sets into `target`'s block params.
+/// Join outgoing edge argument types, closure target sets, and shape ID sets into `target`'s block params.
 priv fn ipa_sum_join_edge_args(
     f: SsaFunc,
     bb_idx: Map<u64, u64>,
@@ -1443,8 +2003,10 @@ priv fn ipa_sum_join_edge_args(
     args: Vec<u64>,
     val_types: Map<u64, SemaTypeInfo>,
     val_closures: Map<u64, ClosureTargetSet>,
+    val_shapes: Map<u64, ShapeIdSet>,
     mut bp_types: Map<u64, SemaTypeInfo>,
     mut bp_closures: Map<u64, ClosureTargetSet>,
+    mut bp_shapes: Map<u64, ShapeIdSet>,
 ) -> bool {
     let ti = bb_idx.lookup(target) ?? { return false }
     let tbb = f.blocks[ti]
@@ -1467,6 +2029,13 @@ priv fn ipa_sum_join_edge_args(
             bp_closures.insert(pv, move next_c)
             changed = true
         }
+        let ash = val_shapes.lookup(av) ?? .Empty
+        let prev_s = bp_shapes.lookup(pv) ?? .Empty
+        let next_s = ipa_sum_shape_join(prev_s, ash)
+        if !ipa_sum_shape_eq(prev_s, next_s) {
+            bp_shapes.insert(pv, move next_s)
+            changed = true
+        }
     }
     changed
 }
@@ -1486,10 +2055,34 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
     let (mod_cell_mut, cell_ids) = ipa_sum_compute_mod_cell_mutability(m, fn_to_idx, esm_init_order, esm_init_set)
     let (adj, self_rec, addr_taken) = ipa_sum_extract_call_graph(m, fn_to_idx)
     let shape_methods = ipa_sum_build_shape_methods(m)
+    let (field_poison_all, field_poisoned_names) = ipa_sum_scan_field_hazards(m, cat)
     let (sccs, fn_to_scc) = ipa_sum_tarjan_sccs(m, adj)
 
+    let fn_has_this: Map<u64, bool> = Map.new()
+    let fn_param_counts: Map<u64, u64> = Map.new()
+    let fn_capture_counts: Map<u64, u64> = Map.new()
+    let has_make_closure: Map<u64, bool> = Map.new()
+    for i in 0..n {
+        let f = m.functions[i]
+        fn_has_this.insert(f.id, f.has_this)
+        fn_param_counts.insert(f.id, f.param_count)
+        fn_capture_counts.insert(f.id, f.capture_count)
+        for bb in f.blocks {
+            for inst in bb.insts {
+                match inst {
+                    .MakeClosure { fn_id, captures, .. } | .MakeAsyncFrame { fn_id, captures, .. } => {
+                        if !captures.is_empty() && fn_id != f.id {
+                            has_make_closure.insert(fn_id, true)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
     // Determine which functions are strictly internal and have >= 1 direct caller
-    // (their parameter types/closures can be soundly refined from known call sites).
+    // (their parameter types/shapes/closures can be soundly refined from known call sites).
     let has_direct_caller: Map<u64, bool> = Map.new()
     for i in 0..n {
         for ti in adj[i] {
@@ -1498,6 +2091,7 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
     }
 
     let internal_params: Map<u64, bool> = Map.new()
+    let cap_only_fns: Map<u64, bool> = Map.new()
     let summaries: Map<u64, FnSummary> = Map.new()
     let param_closures: Map<u64, Vec<ClosureTargetSet>> = Map.new()
     let dyn_ti = ipa_sum_dyn_type_info()
@@ -1514,37 +2108,60 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
         let called_directly = has_direct_caller.lookup(f.id) ?? false
         let can_refine_params = !f.is_exported && !f.is_async && !f.is_generator && !is_entry && !is_init && !escapes && called_directly
         internal_params.insert(f.id, can_refine_params)
+        let can_refine_caps = !is_init && f.capture_count > 0u64 && f.param_count >= f.capture_count && (has_make_closure.lookup(f.id) ?? false)
+        cap_only_fns.insert(f.id, can_refine_caps)
 
         let init_param = if can_refine_params { never_ti } else { dyn_ti }
         let scc_id = fn_to_scc.lookup(f.id) ?? 0u32
         let scc_rec = scc_id.to_u64() < sccs.len() && sccs[scc_id.to_u64()].len() > 1u64
         let s = ipa_sum_fn_summary_empty(f, init_param, never_ti)
+        let cap_base = if f.param_count >= f.capture_count { f.param_count - f.capture_count } else { f.param_count }
+        for pk in 0..f.param_count {
+            let is_cap_slot = can_refine_caps && pk >= cap_base
+            if can_refine_params || is_cap_slot {
+                s.param_types[pk] = never_ti
+                s.param_shapes[pk] = .Empty
+            } else {
+                s.param_shapes[pk] = .Unknown
+            }
+        }
+        s.this_shapes = if can_refine_params && f.has_this { .Empty } else { .Unknown }
         s.is_recursive = scc_rec || self_rec[i]
         s.scc_id = scc_id
         summaries.insert(f.id, move s)
 
         let pcl: Vec<ClosureTargetSet> = []
-        let init_pcl: ClosureTargetSet = if can_refine_params { .Empty } else { .Unknown }
-        for _ in 0..f.param_count {
-            pcl.push(ipa_sum_closure_clone(init_pcl))
+        for pk in 0..f.param_count {
+            let is_cap_slot = can_refine_caps && pk >= cap_base
+            if can_refine_params || is_cap_slot {
+                pcl.push(.Empty)
+            } else {
+                pcl.push(.Unknown)
+            }
         }
         param_closures.insert(f.id, move pcl)
     }
 
     let mod_cell_types: Map<u32, SemaTypeInfo> = Map.new()
     let mod_cell_closures: Map<u32, ClosureTargetSet> = Map.new()
+    let mod_cell_shapes: Map<u32, ShapeIdSet> = Map.new()
     for cid in cell_ids {
         let mut_kind = mod_cell_mut.lookup(cid) ?? .Mutable
         if mut_kind == .ConstInit {
             mod_cell_types.insert(cid, never_ti)
             mod_cell_closures.insert(cid, .Empty)
+            mod_cell_shapes.insert(cid, .Empty)
         } else {
             mod_cell_types.insert(cid, dyn_ti)
             mod_cell_closures.insert(cid, .Unknown)
+            mod_cell_shapes.insert(cid, .Unknown)
         }
     }
 
     let call_site_targets: Map<u64, ClosureTargetSet> = Map.new()
+    let call_site_shapes: Map<u64, ShapeIdSet> = Map.new()
+    let field_shapes: Map<str, ShapeIdSet> = Map.new()
+    let field_closures: Map<str, ClosureTargetSet> = Map.new()
 
     let converged = for iter in 0..IPA_SUM_MAX_ITERS {
         let _ = iter
@@ -1560,17 +2177,28 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
                     if fn_to_idx.lookup(fid) is .Some(fi) {
                         let is_rec = scc.len() > 1u64 || self_rec[fi]
                         let ch = ipa_sum_analyze_func(
+                            m,
                             m.functions[fi],
                             cat,
                             is_rec,
                             scc_idx.to_u32(),
                             internal_params,
+                            cap_only_fns,
+                            fn_has_this,
+                            fn_param_counts,
+                            fn_capture_counts,
                             mut summaries,
                             mut param_closures,
                             mut call_site_targets,
+                            mut call_site_shapes,
+                            mut field_shapes,
+                            mut field_closures,
+                            field_poison_all,
+                            field_poisoned_names,
                             mod_cell_mut,
                             mut mod_cell_types,
                             mut mod_cell_closures,
+                            mut mod_cell_shapes,
                             shape_methods,
                         )
                         if ch {
@@ -1591,13 +2219,21 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
     // Sound finalization: if fixpoint hit the iteration cap, widen unresolved summaries.
     if !converged {
         call_site_targets = Map.new()
+        call_site_shapes = Map.new()
+        field_shapes = Map.new()
+        field_closures = Map.new()
         for i in 0..n {
             let fid = m.functions[i].id
             if summaries.lookup(fid) is .Some(s) {
                 for pt in mut s.param_types {
                     pt = dyn_ti
                 }
+                for ps in mut s.param_shapes {
+                    ps = .Unknown
+                }
+                s.this_shapes = .Unknown
                 s.ret_type = dyn_ti
+                s.ret_shapes = .Unknown
                 s.returned_closures = .Unknown
                 s.effects = s.effects | IPA_SUM_UNKNOWN_CALL_EFFECTS
                 s.has_indirect_call = true
@@ -1607,35 +2243,303 @@ pub fn ipa_build_summaries(m: SsaModule) -> SummaryDb {
         }
     } else {
         // Any parameter still at bottom (e.g. unreachable self-recursive cycle)
-        // widens soundly to `Dynamic` (along with its return/effects).
+        // widens soundly to `Dynamic` / `.Unknown` (along with its return/effects).
         for i in 0..n {
             let fid = m.functions[i].id
             if summaries.lookup(fid) is .Some(s) {
                 let touched = false
-                for pt in mut s.param_types {
-                    if pt.ty == .Never && pt.prov == .Proven {
-                        pt = dyn_ti
+                for pk in 0..s.param_types.len() {
+                    if s.param_types[pk].ty == .Never && s.param_types[pk].prov == .Proven {
+                        s.param_types[pk] = dyn_ti
                         touched = true
                     }
+                    if pk < s.param_shapes.len() && (s.param_shapes[pk] is .Empty) {
+                        s.param_shapes[pk] = .Unknown
+                    }
+                }
+                if s.this_shapes is .Empty {
+                    s.this_shapes = .Unknown
                 }
                 if touched {
                     s.ret_type = dyn_ti
+                    s.ret_shapes = .Unknown
                     s.returned_closures = .Unknown
                     s.effects = s.effects | IPA_SUM_UNKNOWN_CALL_EFFECTS
                     ipa_sum_sync_flags(mut s)
-                    summaries.insert(fid, move s)
                 }
+                summaries.insert(fid, move s)
             }
+        }
+        // Finalize poisoned container fields to `.Unknown`.
+        if field_poison_all {
+            field_shapes = Map.new()
+            field_closures = Map.new()
         }
     }
 
-    SummaryDb {
+    let db = SummaryDb {
         summaries: move summaries,
         sccs: move sccs,
         fn_to_scc: move fn_to_scc,
         call_site_targets: move call_site_targets,
+        call_site_shapes: move call_site_shapes,
+        field_shapes: move field_shapes,
+        field_closures: move field_closures,
         mod_cell_mutability: move mod_cell_mut,
+        specialized_clones: [],
     }
+    db.specialized_clones = ipa_plan_monomorphic_clones(m, db)
+    db
+}
+
+// ---- Bounded Monomorphic Call-Site Specialization (Cloning) ----
+
+priv fn ipa_spec_count_insts(f: SsaFunc) -> u64 {
+    let total: u64 = 0u64
+    for bb in f.blocks {
+        total += bb.insts.len()
+    }
+    total
+}
+
+priv fn ipa_spec_is_polymorphic_shape(s: ShapeIdSet) -> bool {
+    match s {
+        .Unknown => true,
+        .Known { shape_ids } => shape_ids.len() > IPA_SPEC_MAX_NARROW_SET,
+        .Empty => false,
+    }
+}
+
+priv fn ipa_spec_compute_val_shapes(f: SsaFunc, sum_db: SummaryDb) -> Map<u64, ShapeIdSet> {
+    let out: Map<u64, ShapeIdSet> = Map.new()
+    let local_sh: Map<u64, ShapeIdSet> = Map.new()
+    if sum_db.summaries.lookup(f.id) is .Some(fs) {
+        for slot in 0..f.param_count {
+            if slot < fs.param_shapes.len() {
+                local_sh.insert(slot, ipa_sum_shape_clone(fs.param_shapes[slot]))
+            }
+        }
+        if !f.blocks.is_empty() {
+            for pk in 0..f.blocks[0].params.len() {
+                if pk < fs.param_shapes.len() {
+                    out.insert(f.blocks[0].params[pk].val, ipa_sum_shape_clone(fs.param_shapes[pk]))
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        for bb in f.blocks {
+            for inst in bb.insts {
+                match inst {
+                    .NewAotObject { dst, shape_id, .. } => {
+                        out.insert(dst, ipa_sum_shape_singleton(shape_id))
+                    },
+                    .Narrow { dst, guard: .Some(_), tv, src } | .UnboxJsVal { dst, guard: .Some(_), tv, src } => {
+                        if tv.prov == .Proven && tv.ty is .Shape { shape_id } {
+                            out.insert(dst, ipa_sum_shape_singleton(shape_id))
+                        } else if out.lookup(src) is .Some(ss) {
+                            out.insert(dst, ipa_sum_shape_clone(ss))
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if local_sh.lookup(slot) is .Some(ls) {
+                            out.insert(dst, ipa_sum_shape_clone(ls))
+                        }
+                    },
+                    .StoreLocal { slot, src } => {
+                        let ss = out.lookup(src) ?? .Unknown
+                        let prev = local_sh.lookup(slot) ?? .Empty
+                        local_sh.insert(slot, ipa_sum_shape_join(prev, ss))
+                    },
+                    .BoxJsVal { dst, src } | .RcDup { dst, src } => {
+                        if out.lookup(src) is .Some(ss) {
+                            out.insert(dst, ipa_sum_shape_clone(ss))
+                        }
+                    },
+                    .CallDirect { dst, fn_id, .. } => {
+                        out.insert(dst, ipa_fn_ret_shapes(sum_db, fn_id))
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn ipa_spec_is_eligible_callee(m: SsaModule, f: SsaFunc, sum_db: SummaryDb) -> bool {
+    if f.is_exported || f.is_async || f.is_generator || f.has_new_target {
+        return false
+    }
+    if m.entry_fn_id is .Some(eid) && eid == f.id {
+        return false
+    }
+    if m.module_init_fn_id is .Some(iid) && iid == f.id {
+        return false
+    }
+    for mid in m.module_init_fn_ids {
+        if mid == f.id { return false }
+    }
+    if sum_db.summaries.lookup(f.id) is .Some(cs) {
+        if cs.is_recursive { return false }
+    }
+    true
+}
+
+/// Plan bounded monomorphic call-site specialization clones (`<= 16` clones/module,
+/// `<= 160` insts/clone, `|set| <= 2` narrow shape/callee argument into polymorphic callee).
+pub fn ipa_plan_monomorphic_clones(m: SsaModule, sum_db: SummaryDb) -> Vec<IpaSpecClonePlan> {
+    let fn_to_idx: Map<u64, u64> = Map.new()
+    let next_fn_id: u64 = 0u64
+    for i in 0..m.functions.len() {
+        let fid = m.functions[i].id
+        fn_to_idx.insert(fid, i)
+        if fid >= next_fn_id { next_fn_id = fid + 1u64 }
+    }
+
+    let plans: Vec<IpaSpecClonePlan> = []
+    let seen_keys: Map<str, u64> = Map.new()
+
+    for fi in 0..m.functions.len() {
+        if plans.len() >= IPA_SPEC_MAX_CLONES_PER_MOD { break }
+        let caller = m.functions[fi]
+        let val_sh = ipa_spec_compute_val_shapes(caller, sum_db)
+        for bb in caller.blocks {
+            if plans.len() >= IPA_SPEC_MAX_CLONES_PER_MOD { break }
+            for inst in bb.insts {
+                if plans.len() >= IPA_SPEC_MAX_CLONES_PER_MOD { break }
+                if inst is .CallDirect { fn_id, args, .. } {
+                    let ci = fn_to_idx.lookup(fn_id) ?? { continue }
+                    let callee = m.functions[ci]
+                    if !ipa_spec_is_eligible_callee(m, callee, sum_db) { continue }
+                    if ipa_spec_count_insts(callee) > IPA_SPEC_MAX_INSTS_PER_CLONE { continue }
+                    let cs = sum_db.summaries.lookup(fn_id) ?? { continue }
+                    for k in 0..args.len() {
+                        if k >= cs.param_shapes.len() { break }
+                        if !ipa_spec_is_polymorphic_shape(cs.param_shapes[k]) { continue }
+                        let ash = val_sh.lookup(args[k]) ?? .Unknown
+                        if ipa_sum_shape_is_narrow(ash) {
+                            let sk = "${fn_id}:p${k}:${ipa_sum_shape_key(ash)}"
+                            if !seen_keys.contains(sk) {
+                                let cid = next_fn_id
+                                next_fn_id += 1u64
+                                seen_keys.insert(sk.clone(), cid)
+                                plans.push(IpaSpecClonePlan {
+                                    orig_fn_id: fn_id,
+                                    clone_fn_id: cid,
+                                    param_idx: k,
+                                    is_this: callee.has_this && k == 0u64,
+                                    spec_key: move sk,
+                                    shapes: move ash,
+                                    callees: .Unknown,
+                                })
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move plans
+}
+
+/// Clone eligible polymorphic helpers for narrow monomorphic call sites (`|set| <= 2`),
+/// strictly capped at `<= 16` clones/module and `<= 160` insts/clone.
+/// Preserves `is_ctor`, ABI flags, locals, and SSA validity (`verify_ssa_module`).
+pub fn ipa_specialize_monomorphic_clones(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, IpaSpecStats) {
+    let stats = IpaSpecStats {}
+    let out = m.clone()
+    let fn_to_idx: Map<u64, u64> = Map.new()
+    let next_fn_id: u64 = 0u64
+    for i in 0..out.functions.len() {
+        let fid = out.functions[i].id
+        fn_to_idx.insert(fid, i)
+        if fid >= next_fn_id { next_fn_id = fid + 1u64 }
+    }
+
+    let key_to_clone: Map<str, u64> = Map.new()
+    let orig_count = out.functions.len()
+
+    for fi in 0..orig_count {
+        let val_sh = ipa_spec_compute_val_shapes(out.functions[fi], sum_db)
+        for bi in 0..out.functions[fi].blocks.len() {
+            for ii in 0..out.functions[fi].blocks[bi].insts.len() {
+                let call_opt: Option<(u64, u64, Vec<u64>, SsaTypedVal)> = match out.functions[fi].blocks[bi].insts[ii] {
+                    .CallDirect { dst, fn_id, args, tv } => .Some((dst, fn_id, args.clone(), tv)),
+                    _ => .None,
+                }
+                if call_opt is .Some((dst, fn_id, args, tv)) {
+                    let ci = fn_to_idx.lookup(fn_id) ?? { continue }
+                    let callee = out.functions[ci].clone()
+                    if !ipa_spec_is_eligible_callee(out, callee, sum_db) {
+                        if sum_db.summaries.lookup(fn_id) is .Some(cs) && cs.is_recursive {
+                            stats.skipped_recursive += 1u64
+                        }
+                        continue
+                    }
+                    if ipa_spec_count_insts(callee) > IPA_SPEC_MAX_INSTS_PER_CLONE {
+                        stats.skipped_inst_cap += 1u64
+                        continue
+                    }
+                    let cs = sum_db.summaries.lookup(fn_id) ?? { continue }
+                    let chosen_sk: Option<str> = .None
+                    for k in 0..args.len() {
+                        if k >= cs.param_shapes.len() { break }
+                        if !ipa_spec_is_polymorphic_shape(cs.param_shapes[k]) { continue }
+                        let ash = val_sh.lookup(args[k]) ?? .Unknown
+                        if ipa_sum_shape_is_narrow(ash) {
+                            chosen_sk = .Some("${fn_id}:p${k}:${ipa_sum_shape_key(ash)}")
+                            break
+                        }
+                    }
+                    let sk = chosen_sk ?? { continue }
+                    let clone_id: u64 = if key_to_clone.lookup(sk) is .Some(existing) {
+                        existing
+                    } else if stats.clones_created >= IPA_SPEC_MAX_CLONES_PER_MOD {
+                        stats.skipped_clone_cap += 1u64
+                        continue
+                    } else {
+                        let cid = next_fn_id
+                        next_fn_id += 1u64
+                        let clone_fn = SsaFunc {
+                            id: cid,
+                            name: "${callee.name}__spec_${stats.clones_created}",
+                            param_count: callee.param_count,
+                            ret_ty: callee.ret_ty,
+                            ret_prov: callee.ret_prov,
+                            ret_rc: callee.ret_rc,
+                            is_async: callee.is_async,
+                            is_generator: callee.is_generator,
+                            is_ctor: callee.is_ctor,
+                            is_exported: false,
+                            has_this: callee.has_this,
+                            has_new_target: callee.has_new_target,
+                            js_param_count: callee.js_param_count,
+                            capture_count: callee.capture_count,
+                            frame_id: callee.frame_id,
+                            locals: callee.locals.clone(),
+                            blocks: callee.blocks.clone(),
+                            next_val: callee.next_val,
+                        }
+                        fn_to_idx.insert(cid, out.functions.len())
+                        out.functions.push(move clone_fn)
+                        key_to_clone.insert(move sk, cid)
+                        stats.clones_created += 1u64
+                        cid
+                    }
+                    out.functions[fi].blocks[bi].insts[ii] = .CallDirect {
+                        dst,
+                        fn_id: clone_id,
+                        args: move args,
+                        tv,
+                    }
+                    stats.calls_rewritten += 1u64
+                }
+            }
+        }
+    }
+    (move out, stats)
 }
 
 // ---- Whole-Program `AlwaysLocked` Builtin Analysis (fail-closed) ----

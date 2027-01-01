@@ -10,7 +10,12 @@ pub const EFFECT_HAS_INTERRUPT: u32 = 128u32
 pub const EFFECT_MUTATES_MOD_CELL: u32 = 256u32
 
 pub const IPA_SUM_CLOSURE_CAP: u64 = 8u64
+pub const IPA_SUM_SHAPE_CAP: u64 = 8u64
 pub const IPA_SUM_MAX_ITERS: u32 = 64u32
+
+pub const IPA_SPEC_MAX_CLONES_PER_MOD: u64 = 16u64
+pub const IPA_SPEC_MAX_INSTS_PER_CLONE: u64 = 160u64
+pub const IPA_SPEC_MAX_NARROW_SET: u64 = 2u64
 
 pub const IPA_SUM_UNKNOWN_CALL_EFFECTS: u32 =
     EFFECT_MAY_THROW
@@ -30,6 +35,34 @@ pub enum ClosureTargetSet {
     Unknown,
 }
 
+/// Lattice of possible concrete `shape_id` values (`IsShape` / `IsShapeRange`).
+/// `Empty` is bottom, `Known` holds up to 8 sorted distinct `shape_id`s, `Unknown` is top.
+pub enum ShapeIdSet {
+    Empty,
+    Known { shape_ids: Vec<u64> },
+    Unknown,
+}
+
+/// Plan describing a bounded monomorphic call-site specialization clone.
+pub struct IpaSpecClonePlan {
+    pub orig_fn_id: u64
+    pub clone_fn_id: u64
+    pub param_idx: u64
+    pub is_this: bool
+    pub spec_key: str
+    pub shapes: ShapeIdSet
+    pub callees: ClosureTargetSet
+}
+
+/// Counters emitted by `ipa_specialize_monomorphic_clones`.
+pub struct IpaSpecStats {
+    pub clones_created: u64 = 0u64
+    pub calls_rewritten: u64 = 0u64
+    pub skipped_inst_cap: u64 = 0u64
+    pub skipped_clone_cap: u64 = 0u64
+    pub skipped_recursive: u64 = 0u64
+}
+
 /// Mutability classification for an ESM module binding cell.
 /// `ConstInit` means written at most once outside loops inside module init
 /// (or never written across functions); otherwise `Mutable`.
@@ -43,7 +76,10 @@ pub enum ModCellMutability {
 pub struct FnSummary {
     pub fn_id: u64
     pub param_types: Vec<SemaTypeInfo>
+    pub param_shapes: Vec<ShapeIdSet> = []
+    pub this_shapes: ShapeIdSet = .Unknown
     pub ret_type: SemaTypeInfo
+    pub ret_shapes: ShapeIdSet = .Empty
     pub effects: u32
     pub may_throw: bool
     pub has_interrupt: bool
@@ -62,7 +98,11 @@ pub struct SummaryDb {
     pub sccs: Vec<Vec<u64>> = []
     pub fn_to_scc: Map<u64, u32> = Map.new()
     pub call_site_targets: Map<u64, ClosureTargetSet> = Map.new()
+    pub call_site_shapes: Map<u64, ShapeIdSet> = Map.new()
+    pub field_shapes: Map<str, ShapeIdSet> = Map.new()
+    pub field_closures: Map<str, ClosureTargetSet> = Map.new()
     pub mod_cell_mutability: Map<u32, ModCellMutability> = Map.new()
+    pub specialized_clones: Vec<IpaSpecClonePlan> = []
 }
 
 /// Deterministic site key packing `(fn_id, bb_id, inst_idx)` into 64 bits
@@ -218,6 +258,149 @@ pub fn ipa_sum_closure_join(a: ClosureTargetSet, b: ClosureTargetSet) -> Closure
                 }
             }
             acc
+        },
+    }
+}
+
+/// Clone a `ShapeIdSet`.
+pub fn ipa_sum_shape_clone(s: ShapeIdSet) -> ShapeIdSet {
+    match s {
+        .Empty => .Empty,
+        .Known { shape_ids } => .Known { shape_ids: shape_ids.clone() },
+        .Unknown => .Unknown,
+    }
+}
+
+/// Singleton shape ID set `{ shape_id }`.
+pub fn ipa_sum_shape_singleton(shape_id: u64) -> ShapeIdSet {
+    .Known { shape_ids: [shape_id] }
+}
+
+/// Number of known distinct shape IDs in `s` (`0` for `Empty`/`Unknown`).
+pub fn ipa_sum_shape_len(s: ShapeIdSet) -> u64 {
+    match s {
+        .Known { shape_ids } => shape_ids.len(),
+        .Empty | .Unknown => 0u64,
+    }
+}
+
+/// Return `true` if `shape_id` is in `s` (for `Unknown`, returns `false`).
+pub fn ipa_sum_shape_contains(s: ShapeIdSet, shape_id: u64) -> bool {
+    match s {
+        .Known { shape_ids } => {
+            for id in shape_ids {
+                if id == shape_id { return true }
+            }
+            false
+        },
+        .Empty | .Unknown => false,
+    }
+}
+
+/// Return `true` if `s` is narrow enough (`1 <= |set| <= 2`) for monomorphic cloning.
+pub fn ipa_sum_shape_is_narrow(s: ShapeIdSet) -> bool {
+    let n = ipa_sum_shape_len(s)
+    n >= 1u64 && n <= IPA_SPEC_MAX_NARROW_SET
+}
+
+/// Return `true` if closure target set `s` is narrow enough (`1 <= |set| <= 2`) for cloning.
+pub fn ipa_sum_closure_is_narrow(s: ClosureTargetSet) -> bool {
+    let n = ipa_sum_closure_len(s)
+    n >= 1u64 && n <= IPA_SPEC_MAX_NARROW_SET
+}
+
+/// Exact structural equality for canonical (sorted, deduplicated) `ShapeIdSet`s.
+pub fn ipa_sum_shape_eq(a: ShapeIdSet, b: ShapeIdSet) -> bool {
+    match (a, b) {
+        (.Empty, .Empty) => true,
+        (.Unknown, .Unknown) => true,
+        (.Known { shape_ids: xs }, .Known { shape_ids: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Insert `shape_id` into `s`, maintaining sorted distinct order.
+/// Widens to `.Unknown` once distinct shapes exceed `IPA_SUM_SHAPE_CAP` (8).
+pub fn ipa_sum_shape_insert(s: ShapeIdSet, shape_id: u64) -> ShapeIdSet {
+    match s {
+        .Empty => .Known { shape_ids: [shape_id] },
+        .Unknown => .Unknown,
+        .Known { shape_ids } => {
+            let out = shape_ids.clone()
+            for id in out {
+                if id == shape_id {
+                    return .Known { shape_ids: move out }
+                }
+            }
+            if out.len() >= IPA_SUM_SHAPE_CAP {
+                return .Unknown
+            }
+            out.push(shape_id)
+            let i = out.len() - 1u64
+            while i > 0u64 && out[i] < out[i - 1u64] {
+                let tmp = out[i - 1u64]
+                out[i - 1u64] = out[i]
+                out[i] = tmp
+                i -= 1u64
+            }
+            .Known { shape_ids: move out }
+        },
+    }
+}
+
+/// Lattice join for `ShapeIdSet`.
+/// `Empty` is bottom, `Unknown` is top, and unions exceeding 8 distinct shapes widen to `Unknown`.
+pub fn ipa_sum_shape_join(a: ShapeIdSet, b: ShapeIdSet) -> ShapeIdSet {
+    match (a, b) {
+        (.Unknown, _) | (_, .Unknown) => .Unknown,
+        (.Empty, x) | (x, .Empty) => ipa_sum_shape_clone(x),
+        (.Known { shape_ids: xs }, .Known { shape_ids: ys }) => {
+            let acc: ShapeIdSet = .Known { shape_ids: xs.clone() }
+            for y in ys {
+                acc = ipa_sum_shape_insert(acc, y)
+                if acc is .Unknown {
+                    return .Unknown
+                }
+            }
+            acc
+        },
+    }
+}
+
+/// Canonical string key for a bounded `ShapeIdSet`.
+pub fn ipa_sum_shape_key(s: ShapeIdSet) -> str {
+    match s {
+        .Empty => "E",
+        .Unknown => "U",
+        .Known { shape_ids } => {
+            let out = "K:"
+            for i in 0..shape_ids.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(std.text.show(shape_ids[i]))
+            }
+            out
+        },
+    }
+}
+
+/// Canonical string key for a bounded `ClosureTargetSet`.
+pub fn ipa_sum_closure_key(s: ClosureTargetSet) -> str {
+    match s {
+        .Empty => "E",
+        .Unknown => "U",
+        .Known { fn_ids } => {
+            let out = "C:"
+            for i in 0..fn_ids.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(std.text.show(fn_ids[i]))
+            }
+            out
         },
     }
 }
@@ -378,13 +561,18 @@ pub fn ipa_sum_unaryop_info(op: SsaUnaryOp, src: SemaTypeInfo, tv: SsaTypedVal) 
 /// Construct an empty `FnSummary` for `f`.
 pub fn ipa_sum_fn_summary_empty(f: SsaFunc, default_param: SemaTypeInfo, default_ret: SemaTypeInfo) -> FnSummary {
     let params: Vec<SemaTypeInfo> = []
+    let pshapes: Vec<ShapeIdSet> = []
     for _ in 0..f.param_count {
         params.push(default_param)
+        pshapes.push(.Unknown)
     }
     FnSummary {
         fn_id: f.id,
         param_types: move params,
+        param_shapes: move pshapes,
+        this_shapes: .Unknown,
         ret_type: default_ret,
+        ret_shapes: .Empty,
         effects: EFFECT_NONE,
         may_throw: false,
         has_interrupt: false,
@@ -798,6 +986,47 @@ pub fn ipa_fn_summary(db: SummaryDb, fn_id: u64) -> Option<FnSummary> {
 /// Read-only lookup for resolved closure target sets at a call site key.
 pub fn ipa_call_targets(db: SummaryDb, site_key: u64) -> ClosureTargetSet {
     db.call_site_targets.lookup(site_key) ?? .Unknown
+}
+
+/// Read-only lookup for resolved receiver `ShapeIdSet` at a call site key.
+pub fn ipa_call_receiver_shapes(db: SummaryDb, site_key: u64) -> ShapeIdSet {
+    db.call_site_shapes.lookup(site_key) ?? .Unknown
+}
+
+/// Read-only lookup for a function's inferred return `ShapeIdSet`.
+pub fn ipa_fn_ret_shapes(db: SummaryDb, fn_id: u64) -> ShapeIdSet {
+    if db.summaries.lookup(fn_id) is .Some(s) {
+        return ipa_sum_shape_clone(s.ret_shapes)
+    }
+    .Unknown
+}
+
+/// Read-only lookup for a function parameter's inferred `ShapeIdSet`.
+pub fn ipa_fn_param_shapes(db: SummaryDb, fn_id: u64, param_idx: u64) -> ShapeIdSet {
+    if db.summaries.lookup(fn_id) is .Some(s) {
+        if param_idx < s.param_shapes.len() {
+            return ipa_sum_shape_clone(s.param_shapes[param_idx])
+        }
+    }
+    .Unknown
+}
+
+/// Read-only lookup for a function's inferred `this` receiver `ShapeIdSet`.
+pub fn ipa_fn_this_shapes(db: SummaryDb, fn_id: u64) -> ShapeIdSet {
+    if db.summaries.lookup(fn_id) is .Some(s) {
+        return ipa_sum_shape_clone(s.this_shapes)
+    }
+    .Unknown
+}
+
+/// Read-only lookup for a container field's inferred `ShapeIdSet`.
+pub fn ipa_field_shapes(db: SummaryDb, shape_id: u64, name_id: u64) -> ShapeIdSet {
+    db.field_shapes.lookup("${shape_id}:${name_id}") ?? .Unknown
+}
+
+/// Read-only lookup for a container field's inferred `ClosureTargetSet`.
+pub fn ipa_field_closures(db: SummaryDb, shape_id: u64, name_id: u64) -> ClosureTargetSet {
+    db.field_closures.lookup("${shape_id}:${name_id}") ?? .Unknown
 }
 
 /// Read-only lookup for a module binding cell's mutability (`Mutable` if unknown).

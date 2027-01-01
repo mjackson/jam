@@ -7,7 +7,8 @@ namespace jam_compiler
 // shapes across ESM modules to shared `shape_id`s.
 
 priv const IU_MAX_FIELDS: u64 = 16u64
-priv const IU_MAX_SHAPES_PER_MOD: u64 = 64u64
+priv const IU_MAX_NS_FIELDS: u64 = 256u64
+priv const IU_MAX_SHAPES_PER_MOD: u64 = 256u64
 
 pub struct InferredUseField {
     pub name: str
@@ -305,12 +306,213 @@ priv fn iu_param_name_and_untyped(text: str, tree: jam_ts.SyntaxTree, p: jam_ts.
     .Some(name)
 }
 
+priv fn iu_is_builtin_global_name(nm: str) -> bool {
+    nm == "Object" || nm == "Array" || nm == "Math" || nm == "JSON" || nm == "Promise"
+        || nm == "Number" || nm == "String" || nm == "Boolean" || nm == "Symbol" || nm == "BigInt"
+        || nm == "RegExp" || nm == "Date" || nm == "Map" || nm == "Set" || nm == "WeakMap" || nm == "WeakSet"
+        || nm == "Reflect" || nm == "Proxy" || nm == "Error" || nm == "TypeError" || nm == "RangeError"
+        || nm == "URL" || nm == "URLSearchParams" || nm == "Headers" || nm == "Request" || nm == "Response"
+        || nm == "TextEncoder" || nm == "TextDecoder" || nm == "ReadableStream" || nm == "WritableStream"
+        || nm == "Uint8Array" || nm == "Int32Array" || nm == "Float64Array" || nm == "ArrayBuffer"
+        || nm == "DataView" || nm == "console" || nm == "globalThis" || nm == "crypto" || nm == "AbortController"
+}
+
+priv fn iu_node_has_type_annot(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) -> bool {
+    for ch in jam_ts.node_children(tree, node) {
+        if jam_ts.annotation_node(jam_ts.node_kind(tree, ch)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect untyped local/for-of identifier bindings inside `node` (stopping at
+/// nested function boundaries) so property-use shapes also cover `for (const x of ...)`
+/// and `const ctx = ...` locals in untyped JS dependencies.
+priv fn iu_collect_untyped_locals(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    mut seen_names: Set<str>,
+    mut out_locals: Vec<str>,
+) {
+    let nk = jam_ts.node_kind(tree, node)
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .Constructor {
+        return
+    }
+    if nk == .VariableDeclaration && jam_ts.node_has_children(tree, node) {
+        if !iu_node_has_type_annot(tree, node) {
+            let v0 = jam_ts.node_first_child(tree, node)
+            if jam_ts.node_kind(tree, v0) == .Identifier {
+                let vnm = jam_ts.node_spelling(text, tree, v0)
+                if !vnm.is_empty() && !iu_is_builtin_global_name(vnm) && !seen_names.contains(vnm) {
+                    seen_names.insert(vnm.clone())
+                    out_locals.push(move vnm)
+                }
+            }
+        }
+    }
+    for ch in jam_ts.node_children(tree, node) {
+        iu_collect_untyped_locals(text, tree, ch, mut seen_names, mut out_locals)
+    }
+}
+
+priv fn iu_scan_hazards_and_assigns(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    mut poisoned_params: Set<str>,
+    mut reassigned_vars: Set<str>,
+) {
+    let nk = jam_ts.node_kind(tree, node)
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
+        return
+    }
+    if nk == .DeleteExpression && jam_ts.node_has_children(tree, node) {
+        let tgt = iu_unwrap_parens(tree, jam_ts.node_first_child(tree, node))
+        let tk = jam_ts.node_kind(tree, tgt)
+        if (tk == .PropertyAccessExpression || tk == .ElementAccessExpression) && jam_ts.node_has_children(tree, tgt) {
+            let obj = iu_unwrap_parens(tree, jam_ts.node_first_child(tree, tgt))
+            if jam_ts.node_kind(tree, obj) == .Identifier {
+                poisoned_params.insert(jam_ts.node_spelling(text, tree, obj))
+            }
+        }
+    } else if nk == .CallExpression && jam_ts.node_child_count(tree, node) >= 2u64 {
+        let cal = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
+        if jam_ts.node_kind(tree, cal) == .PropertyAccessExpression && jam_ts.node_child_count(tree, cal) >= 2u64 {
+            let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, cal, 0u64))
+            let prop_n = jam_ts.node_child(tree, cal, jam_ts.node_child_count(tree, cal) - 1u64)
+            if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_spelling(text, tree, obj) == "Object" {
+                let mn = jam_ts.node_spelling(text, tree, prop_n)
+                if mn == "defineProperty" || mn == "defineProperties" || mn == "setPrototypeOf" {
+                    let arg0 = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 1u64))
+                    if jam_ts.node_kind(tree, arg0) == .Identifier {
+                        poisoned_params.insert(jam_ts.node_spelling(text, tree, arg0))
+                    }
+                }
+            }
+        }
+    } else if nk == .BinaryExpression && jam_ts.node_child_count(tree, node) >= 3u64 {
+        let lhs = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
+        let opk = jam_ts.node_kind(tree, jam_ts.node_child(tree, node, 1u64))
+        let is_assign = opk is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+            .SlashEqualsToken | .PercentEqualsToken | .BarEqualsToken | .AmpersandEqualsToken |
+            .CaretEqualsToken | .QuestionQuestionEqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken
+        if is_assign {
+            let lk = jam_ts.node_kind(tree, lhs)
+            if lk == .Identifier {
+                reassigned_vars.insert(jam_ts.node_spelling(text, tree, lhs))
+            } else if lk == .ElementAccessExpression && jam_ts.node_has_children(tree, lhs) {
+                let obj = iu_unwrap_parens(tree, jam_ts.node_first_child(tree, lhs))
+                if jam_ts.node_kind(tree, obj) == .Identifier {
+                    poisoned_params.insert(jam_ts.node_spelling(text, tree, obj))
+                }
+            }
+        }
+    } else if nk == .PrefixUnaryExpression || nk == .PostfixUnaryExpression {
+        let op = jam_ts.node_op(tree, node)
+        if (op == .Increment || op == .Decrement) && jam_ts.node_has_children(tree, node) {
+            let inner = iu_unwrap_parens(tree, jam_ts.node_first_child(tree, node))
+            if jam_ts.node_kind(tree, inner) == .Identifier {
+                reassigned_vars.insert(jam_ts.node_spelling(text, tree, inner))
+            }
+        }
+    }
+    for ch in jam_ts.node_children(tree, node) {
+        iu_scan_hazards_and_assigns(text, tree, ch, mut poisoned_params, mut reassigned_vars)
+    }
+}
+
+priv fn iu_collect_local_aliases(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    param_set: Set<str>,
+    reassigned_vars: Set<str>,
+    mut alias_to_root: Map<str, str>,
+    mut alias_to_chain: Map<str, (str, str)>,
+) {
+    let nk = jam_ts.node_kind(tree, node)
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
+        return
+    }
+    if nk == .VariableDeclaration && jam_ts.node_child_count(tree, node) >= 2u64 {
+        let name_n = jam_ts.node_child(tree, node, 0u64)
+        let init = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, jam_ts.node_child_count(tree, node) - 1u64))
+        if jam_ts.node_kind(tree, name_n) == .Identifier {
+            let vnm = jam_ts.node_spelling(text, tree, name_n)
+            if !vnm.is_empty() && !reassigned_vars.contains(vnm) && !param_set.contains(vnm) {
+                let ik = jam_ts.node_kind(tree, init)
+                if ik == .Identifier {
+                    let src = jam_ts.node_spelling(text, tree, init)
+                    if param_set.contains(src) {
+                        alias_to_root.insert(move vnm, move src)
+                    } else if alias_to_root.lookup(src) is .Some(root) {
+                        alias_to_root.insert(move vnm, move root)
+                    }
+                } else if ik == .PropertyAccessExpression && jam_ts.node_child_count(tree, init) >= 2u64 {
+                    let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, init, 0u64))
+                    let prop_n = jam_ts.node_child(tree, init, jam_ts.node_child_count(tree, init) - 1u64)
+                    let ok = jam_ts.node_kind(tree, obj)
+                    if ok == .Identifier && jam_ts.node_kind(tree, prop_n) == .Identifier {
+                        let onm = jam_ts.node_spelling(text, tree, obj)
+                        let pnm = jam_ts.node_spelling(text, tree, prop_n)
+                        if param_set.contains(onm) {
+                            alias_to_chain.insert(move vnm, (move onm, move pnm))
+                        } else if alias_to_root.lookup(onm) is .Some(root) {
+                            alias_to_chain.insert(move vnm, (move root, move pnm))
+                        }
+                    } else if ok == .PropertyAccessExpression && jam_ts.node_child_count(tree, obj) >= 2u64 && jam_ts.node_kind(tree, prop_n) == .Identifier {
+                        // 2-hop alias: `const def = inst._zod.def`
+                        let inner_obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, obj, 0u64))
+                        let inner_prop = jam_ts.node_child(tree, obj, jam_ts.node_child_count(tree, obj) - 1u64)
+                        if jam_ts.node_kind(tree, inner_obj) == .Identifier {
+                            let ionm = jam_ts.node_spelling(text, tree, inner_obj)
+                            let ipnm = jam_ts.node_spelling(text, tree, inner_prop)
+                            let pnm = jam_ts.node_spelling(text, tree, prop_n)
+                            let root_opt: Option<str> = if param_set.contains(ionm) {
+                                .Some(ionm)
+                            } else {
+                                alias_to_root.lookup(ionm)
+                            }
+                            if root_opt is .Some(root) && !ipnm.is_empty() && !pnm.is_empty() {
+                                alias_to_chain.insert(move vnm, (iu_chain_key(root, ipnm), move pnm))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ch in jam_ts.node_children(tree, node) {
+        iu_collect_local_aliases(text, tree, ch, param_set, reassigned_vars, mut alias_to_root, mut alias_to_chain)
+    }
+}
+
+priv fn iu_chain_key(root: str, prop: str) -> str {
+    let k = root.clone()
+    k.push(".")
+    k.push(prop)
+    k
+}
+
+priv fn iu_record_recv_node(mut recv_nodes: Map<str, Vec<u32>>, key: str, node_id: u32) {
+    let list = recv_nodes.lookup(key) ?? []
+    list.push(node_id)
+    recv_nodes.insert(key.clone(), move list)
+}
+
 priv fn iu_scan_body_uses(
     text: str,
     tree: jam_ts.SyntaxTree,
     node: jam_ts.NodeId,
     param_set: Set<str>,
+    alias_to_root: Map<str, str>,
+    alias_to_chain: Map<str, (str, str)>,
     mut out: Map<str, InferredUseShape>,
+    mut sub_out: Map<str, InferredUseShape>,
+    mut recv_nodes: Map<str, Vec<u32>>,
+    mut sub_recv_nodes: Map<str, Vec<u32>>,
 ) {
     let nk = jam_ts.node_kind(tree, node)
     if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
@@ -320,13 +522,46 @@ priv fn iu_scan_body_uses(
         let cal = iu_unwrap_parens(tree, jam_ts.node_first_child(tree, node))
         if jam_ts.node_kind(tree, cal) == .PropertyAccessExpression && jam_ts.node_child_count(tree, cal) >= 2u64 {
             let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, cal, 0u64))
-            let prop_n = jam_ts.node_child(tree, cal, 1u64)
-            if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_kind(tree, prop_n) == .Identifier {
+            let prop_n = jam_ts.node_child(tree, cal, jam_ts.node_child_count(tree, cal) - 1u64)
+            let ok = jam_ts.node_kind(tree, obj)
+            let prop_nm = jam_ts.node_spelling(text, tree, prop_n)
+            if ok == .Identifier && !prop_nm.is_empty() {
                 let onm = jam_ts.node_spelling(text, tree, obj)
                 if param_set.contains(onm) {
                     let sh = out.lookup(onm) ?? InferredUseShape {}
-                    iu_record_field(mut sh, jam_ts.node_spelling(text, tree, prop_n), .JsVal, true, false)
-                    out.insert(move onm, move sh)
+                    iu_record_field(mut sh, prop_nm, .JsVal, true, false)
+                    out.insert(onm.clone(), move sh)
+                    iu_record_recv_node(mut recv_nodes, onm, obj.raw)
+                } else if alias_to_root.lookup(onm) is .Some(root) {
+                    let sh = out.lookup(root) ?? InferredUseShape {}
+                    iu_record_field(mut sh, prop_nm, .JsVal, true, false)
+                    out.insert(root.clone(), move sh)
+                    iu_record_recv_node(mut recv_nodes, root, obj.raw)
+                } else if alias_to_chain.lookup(onm) is .Some((root, field)) {
+                    let ck = iu_chain_key(root, field)
+                    let ssh = sub_out.lookup(ck) ?? InferredUseShape {}
+                    iu_record_field(mut ssh, prop_nm, .JsVal, true, false)
+                    sub_out.insert(ck.clone(), move ssh)
+                    iu_record_recv_node(mut sub_recv_nodes, ck, obj.raw)
+                }
+            } else if ok == .PropertyAccessExpression && jam_ts.node_child_count(tree, obj) >= 2u64 && !prop_nm.is_empty() {
+                let inner_obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, obj, 0u64))
+                let inner_prop = jam_ts.node_child(tree, obj, jam_ts.node_child_count(tree, obj) - 1u64)
+                if jam_ts.node_kind(tree, inner_obj) == .Identifier {
+                    let ionm = jam_ts.node_spelling(text, tree, inner_obj)
+                    let ipnm = jam_ts.node_spelling(text, tree, inner_prop)
+                    let root_opt: Option<str> = if param_set.contains(ionm) {
+                        .Some(ionm)
+                    } else {
+                        alias_to_root.lookup(ionm)
+                    }
+                    if root_opt is .Some(root) && !ipnm.is_empty() {
+                        let ck = iu_chain_key(root, ipnm)
+                        let ssh = sub_out.lookup(ck) ?? InferredUseShape {}
+                        iu_record_field(mut ssh, prop_nm, .JsVal, true, false)
+                        sub_out.insert(ck.clone(), move ssh)
+                        iu_record_recv_node(mut sub_recv_nodes, ck, obj.raw)
+                    }
                 }
             }
         }
@@ -335,31 +570,97 @@ priv fn iu_scan_body_uses(
         let opk = jam_ts.node_kind(tree, jam_ts.node_child(tree, node, 1u64))
         if opk == .EqualsToken && jam_ts.node_kind(tree, lhs) == .PropertyAccessExpression && jam_ts.node_child_count(tree, lhs) >= 2u64 {
             let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, lhs, 0u64))
-            let prop_n = jam_ts.node_child(tree, lhs, 1u64)
-            if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_kind(tree, prop_n) == .Identifier {
+            let prop_n = jam_ts.node_child(tree, lhs, jam_ts.node_child_count(tree, lhs) - 1u64)
+            let prop_nm = jam_ts.node_spelling(text, tree, prop_n)
+            if jam_ts.node_kind(tree, obj) == .Identifier && !prop_nm.is_empty() {
                 let onm = jam_ts.node_spelling(text, tree, obj)
+                let rk = iu_infer_literal_kind(tree, iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 2u64)))
                 if param_set.contains(onm) {
-                    let rk = iu_infer_literal_kind(tree, iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 2u64)))
                     let sh = out.lookup(onm) ?? InferredUseShape {}
-                    iu_record_field(mut sh, jam_ts.node_spelling(text, tree, prop_n), rk, false, true)
-                    out.insert(move onm, move sh)
+                    iu_record_field(mut sh, prop_nm, rk, false, true)
+                    out.insert(onm.clone(), move sh)
+                    iu_record_recv_node(mut recv_nodes, onm, obj.raw)
+                } else if alias_to_root.lookup(onm) is .Some(root) {
+                    let sh = out.lookup(root) ?? InferredUseShape {}
+                    iu_record_field(mut sh, prop_nm, rk, false, true)
+                    out.insert(root.clone(), move sh)
+                    iu_record_recv_node(mut recv_nodes, root, obj.raw)
+                } else if alias_to_chain.lookup(onm) is .Some((root, field)) {
+                    let ck = iu_chain_key(root, field)
+                    let ssh = sub_out.lookup(ck) ?? InferredUseShape {}
+                    iu_record_field(mut ssh, prop_nm, rk, false, true)
+                    sub_out.insert(ck.clone(), move ssh)
+                    iu_record_recv_node(mut sub_recv_nodes, ck, obj.raw)
+                }
+            } else if jam_ts.node_kind(tree, obj) == .PropertyAccessExpression && jam_ts.node_child_count(tree, obj) >= 2u64 && !prop_nm.is_empty() {
+                let inner_obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, obj, 0u64))
+                let inner_prop = jam_ts.node_child(tree, obj, jam_ts.node_child_count(tree, obj) - 1u64)
+                if jam_ts.node_kind(tree, inner_obj) == .Identifier {
+                    let ionm = jam_ts.node_spelling(text, tree, inner_obj)
+                    let ipnm = jam_ts.node_spelling(text, tree, inner_prop)
+                    let root_opt: Option<str> = if param_set.contains(ionm) {
+                        .Some(ionm)
+                    } else {
+                        alias_to_root.lookup(ionm)
+                    }
+                    if root_opt is .Some(root) && !ipnm.is_empty() {
+                        let rk = iu_infer_literal_kind(tree, iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 2u64)))
+                        let ck = iu_chain_key(root, ipnm)
+                        let ssh = sub_out.lookup(ck) ?? InferredUseShape {}
+                        iu_record_field(mut ssh, prop_nm, rk, false, true)
+                        sub_out.insert(ck.clone(), move ssh)
+                        iu_record_recv_node(mut sub_recv_nodes, ck, obj.raw)
+                    }
                 }
             }
         }
     } else if nk == .PropertyAccessExpression && jam_ts.node_child_count(tree, node) >= 2u64 {
         let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
-        let prop_n = jam_ts.node_child(tree, node, 1u64)
-        if jam_ts.node_kind(tree, obj) == .Identifier && jam_ts.node_kind(tree, prop_n) == .Identifier {
+        let prop_n = jam_ts.node_child(tree, node, jam_ts.node_child_count(tree, node) - 1u64)
+        let ok = jam_ts.node_kind(tree, obj)
+        let prop_nm = jam_ts.node_spelling(text, tree, prop_n)
+        if ok == .Identifier && !prop_nm.is_empty() {
             let onm = jam_ts.node_spelling(text, tree, obj)
             if param_set.contains(onm) {
                 let sh = out.lookup(onm) ?? InferredUseShape {}
-                iu_record_field(mut sh, jam_ts.node_spelling(text, tree, prop_n), .JsVal, false, false)
-                out.insert(move onm, move sh)
+                iu_record_field(mut sh, prop_nm, .JsVal, false, false)
+                out.insert(onm.clone(), move sh)
+                iu_record_recv_node(mut recv_nodes, onm, obj.raw)
+            } else if alias_to_root.lookup(onm) is .Some(root) {
+                let sh = out.lookup(root) ?? InferredUseShape {}
+                iu_record_field(mut sh, prop_nm, .JsVal, false, false)
+                out.insert(root.clone(), move sh)
+                iu_record_recv_node(mut recv_nodes, root, obj.raw)
+            } else if alias_to_chain.lookup(onm) is .Some((root, field)) {
+                let ck = iu_chain_key(root, field)
+                let ssh = sub_out.lookup(ck) ?? InferredUseShape {}
+                iu_record_field(mut ssh, prop_nm, .JsVal, false, false)
+                sub_out.insert(ck.clone(), move ssh)
+                iu_record_recv_node(mut sub_recv_nodes, ck, obj.raw)
+            }
+        } else if ok == .PropertyAccessExpression && jam_ts.node_child_count(tree, obj) >= 2u64 && !prop_nm.is_empty() {
+            let inner_obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, obj, 0u64))
+            let inner_prop = jam_ts.node_child(tree, obj, jam_ts.node_child_count(tree, obj) - 1u64)
+            if jam_ts.node_kind(tree, inner_obj) == .Identifier {
+                let ionm = jam_ts.node_spelling(text, tree, inner_obj)
+                let ipnm = jam_ts.node_spelling(text, tree, inner_prop)
+                let root_opt: Option<str> = if param_set.contains(ionm) {
+                    .Some(ionm)
+                } else {
+                    alias_to_root.lookup(ionm)
+                }
+                if root_opt is .Some(root) && !ipnm.is_empty() {
+                    let ck = iu_chain_key(root, ipnm)
+                    let ssh = sub_out.lookup(ck) ?? InferredUseShape {}
+                    iu_record_field(mut ssh, prop_nm, .JsVal, false, false)
+                    sub_out.insert(ck.clone(), move ssh)
+                    iu_record_recv_node(mut sub_recv_nodes, ck, obj.raw)
+                }
             }
         }
     }
     for ch in jam_ts.node_children(tree, node) {
-        iu_scan_body_uses(text, tree, ch, param_set, mut out)
+        iu_scan_body_uses(text, tree, ch, param_set, alias_to_root, alias_to_chain, mut out, mut sub_out, mut recv_nodes, mut sub_recv_nodes)
     }
 }
 
@@ -473,6 +774,34 @@ priv fn iu_plan_or_reuse_shape(
     .Some(sid)
 }
 
+/// Record a strictly `.Hinted` inferred shape onto `node_id` ONLY if it is
+/// currently `.Dynamic` (or unannotated) and has no existing shape.
+/// Keeps `SemaCheckStats` counters exact (`proven + hinted + dynamic == db.expr_types.len()`).
+priv fn iu_record_hinted_shape(
+    mut db: SemaDb,
+    mut stats: SemaCheckStats,
+    mod_id: u32,
+    node_id: u32,
+    shape_id: u64,
+) {
+    let key = sema_key(mod_id, node_id)
+    if db.expr_shapes.contains(key) {
+        return
+    }
+    if db.expr_types.lookup(key) is .Some(prev) {
+        if prev.prov != .Dynamic || prev.ty != .Dynamic {
+            return
+        }
+        if stats.dynamic_exprs > 0u64 {
+            stats.dynamic_exprs -= 1u64
+        }
+    }
+    db.expr_types.insert(key, SemaTypeInfo { ty: .Shape { shape_id }, prov: .Hinted })
+    stats.hinted_exprs += 1u64
+    db.expr_shapes.insert(key, shape_id)
+    stats.resolved_shapes += 1u64
+}
+
 priv fn iu_infer_fn_node(
     mod_id: u32,
     text: str,
@@ -481,15 +810,17 @@ priv fn iu_infer_fn_node(
     fn_name: str,
     call_shapes: Map<str, InferredUseShape>,
     mut planner: ShapePlanner,
+    mut db: SemaDb,
+    mut stats: SemaCheckStats,
     mut said: SaidTypes,
     mut method_seen: Map<str, Set<u64>>,
     mut created: u64,
 ) {
-    if created >= IU_MAX_SHAPES_PER_MOD { return }
     let params: Vec<(u64, str)> = []
     let param_set: Set<str> = Set.new()
-    let body_opt: Option<jam_ts.NodeId> = .None
+    let body_nodes: Vec<jam_ts.NodeId> = []
     let pi: u64 = 0u64
+    let seen_block = false
     for ch in jam_ts.node_children(tree, fn_node) {
         let ck = jam_ts.node_kind(tree, ch)
         if ck == .Parameter {
@@ -499,19 +830,65 @@ priv fn iu_infer_fn_node(
             }
             pi += 1u64
         } else if ck == .Block {
-            body_opt = .Some(ch)
+            body_nodes.push(ch)
+            seen_block = true
         }
     }
-    if params.is_empty() { return }
-    let body = body_opt ?? return
+    // Handle expression-bodied arrow functions: `(c) => c.json(...)`
+    if !seen_block && jam_ts.node_kind(tree, fn_node) == .ArrowFunction && jam_ts.node_has_children(tree, fn_node) {
+        let last = jam_ts.node_last_child(tree, fn_node)
+        let lk = jam_ts.node_kind(tree, last)
+        if lk != .Parameter && !jam_ts.annotation_node(lk) {
+            body_nodes.push(last)
+        }
+    }
+    if body_nodes.is_empty() { return }
+
+    let poisoned_params: Set<str> = Set.new()
+    let reassigned_vars: Set<str> = Set.new()
+    for bn in body_nodes {
+        iu_scan_hazards_and_assigns(text, tree, bn, mut poisoned_params, mut reassigned_vars)
+    }
+
+    // Include unannotated, un-reassigned locals & `for-of` loop vars in body use tracking
+    // (skipping builtins, explicit TS annotations, and hazardous variables).
+    let local_seen: Set<str> = param_set.clone()
+    let local_names: Vec<str> = []
+    for bn in body_nodes {
+        iu_collect_untyped_locals(text, tree, bn, mut local_seen, mut local_names)
+    }
+
+    let safe_param_set: Set<str> = Set.new()
+    for (_, pnm) in params {
+        if !poisoned_params.contains(pnm) {
+            safe_param_set.insert(pnm.clone())
+        }
+    }
+    for lnm in local_names {
+        if !poisoned_params.contains(lnm) && !reassigned_vars.contains(lnm) {
+            safe_param_set.insert(lnm.clone())
+        }
+    }
+    if safe_param_set.is_empty() { return }
+
+    let alias_to_root: Map<str, str> = Map.new()
+    let alias_to_chain: Map<str, (str, str)> = Map.new()
+    for bn in body_nodes {
+        iu_collect_local_aliases(text, tree, bn, safe_param_set, reassigned_vars, mut alias_to_root, mut alias_to_chain)
+    }
+
     let uses: Map<str, InferredUseShape> = Map.new()
-    for ch in jam_ts.node_children(tree, body) {
-        iu_scan_body_uses(text, tree, ch, param_set, mut uses)
+    let sub_uses: Map<str, InferredUseShape> = Map.new()
+    let recv_nodes: Map<str, Vec<u32>> = Map.new()
+    let sub_recv_nodes: Map<str, Vec<u32>> = Map.new()
+    for bn in body_nodes {
+        iu_scan_body_uses(text, tree, bn, safe_param_set, alias_to_root, alias_to_chain, mut uses, mut sub_uses, mut recv_nodes, mut sub_recv_nodes)
     }
 
     let resolved: Vec<Option<u64>> = []
     for _ in 0..pi { resolved.push(.None) }
     for (pidx, pnm) in params {
+        if poisoned_params.contains(pnm) { continue }
         let sh = uses.lookup(pnm) ?? InferredUseShape {}
         if !fn_name.is_empty() {
             let ckey = iu_callee_key(mod_id, fn_name, pidx)
@@ -520,17 +897,74 @@ priv fn iu_infer_fn_node(
             }
         }
         if sh.field_order.is_empty() { continue }
+
+        // Plan nested sub-shapes (`p.req.param`, `inst._zod.def`) and link via `ObjRef`.
+        for fname in sh.field_order {
+            let ck = iu_chain_key(pnm, fname)
+            if sub_uses.lookup(ck) is .Some(ssh) && !ssh.field_order.is_empty() {
+                if created < IU_MAX_SHAPES_PER_MOD {
+                    let spkey = std.text.show(mod_id)
+                    spkey.push(":")
+                    spkey.push(fn_name)
+                    spkey.push(":")
+                    spkey.push(ck)
+                    if iu_plan_or_reuse_shape(mut planner, mut said, mut method_seen, spkey, ssh) is .Some(sub_sid) {
+                        created += 1u64
+                        if sh.fields.lookup(fname) is .Some(existing) {
+                            existing.kind = .ObjRef { shape_id: sub_sid }
+                            sh.fields.insert(fname.clone(), move existing)
+                        }
+                        if sub_recv_nodes.lookup(ck) is .Some(nids) {
+                            for nid in nids {
+                                iu_record_hinted_shape(mut db, mut stats, mod_id, nid, sub_sid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let pkey = std.text.show(mod_id)
         pkey.push(":")
         pkey.push(fn_name)
         pkey.push(":")
         pkey.push(pnm)
-        let sid_opt = iu_plan_or_reuse_shape(mut planner, mut said, mut method_seen, pkey, sh)
+        let sid_opt: Option<u64> = if created < IU_MAX_SHAPES_PER_MOD {
+            iu_plan_or_reuse_shape(mut planner, mut said, mut method_seen, pkey, sh)
+        } else {
+            .None
+        }
         if sid_opt is .Some(sid) {
             created += 1u64
             if pidx < resolved.len() { resolved[pidx] = .Some(sid) }
+            if recv_nodes.lookup(pnm) is .Some(nids) {
+                for nid in nids {
+                    iu_record_hinted_shape(mut db, mut stats, mod_id, nid, sid)
+                }
+            }
         }
         said.param_shapes.insert(move pkey, move sh)
+    }
+    // Apply inferred open `.Hinted` shapes for untyped local & `for-of` bindings.
+    for lnm in local_names {
+        if poisoned_params.contains(lnm) || reassigned_vars.contains(lnm) { continue }
+        let sh = uses.lookup(lnm) ?? { continue }
+        if sh.field_order.is_empty() { continue }
+        let lkey = std.text.show(mod_id)
+        lkey.push(":")
+        lkey.push(fn_name)
+        lkey.push(":local:")
+        lkey.push(lnm)
+        if created < IU_MAX_SHAPES_PER_MOD {
+            if iu_plan_or_reuse_shape(mut planner, mut said, mut method_seen, lkey, sh) is .Some(sid) {
+                created += 1u64
+                if recv_nodes.lookup(lnm) is .Some(nids) {
+                    for nid in nids {
+                        iu_record_hinted_shape(mut db, mut stats, mod_id, nid, sid)
+                    }
+                }
+            }
+        }
     }
     if !fn_name.is_empty() {
         let fkey = std.text.show(mod_id)
@@ -547,12 +981,16 @@ priv fn iu_walk_fns(
     node: jam_ts.NodeId,
     call_shapes: Map<str, InferredUseShape>,
     mut planner: ShapePlanner,
+    mut db: SemaDb,
+    mut stats: SemaCheckStats,
     mut said: SaidTypes,
     mut method_seen: Map<str, Set<u64>>,
     mut created: u64,
+    mut visited_fns: Set<u32>,
 ) {
     let nk = jam_ts.node_kind(tree, node)
-    if nk == .FunctionDeclaration {
+    if nk == .FunctionDeclaration && !visited_fns.contains(node.raw) {
+        visited_fns.insert(node.raw)
         let fn_name = ""
         for ch in jam_ts.node_children(tree, node) {
             if jam_ts.node_kind(tree, ch) == .Identifier {
@@ -560,27 +998,252 @@ priv fn iu_walk_fns(
                 break
             }
         }
-        iu_infer_fn_node(mod_id, text, tree, node, fn_name, call_shapes, mut planner, mut said, mut method_seen, mut created)
+        iu_infer_fn_node(mod_id, text, tree, node, fn_name, call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created)
     } else if nk == .VariableDeclaration && jam_ts.node_child_count(tree, node) >= 2u64 {
         let nm_n = jam_ts.node_child(tree, node, 0u64)
         let init = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, jam_ts.node_child_count(tree, node) - 1u64))
         let ik = jam_ts.node_kind(tree, init)
-        if jam_ts.node_kind(tree, nm_n) == .Identifier && (ik is .FunctionExpression | .ArrowFunction) {
-            iu_infer_fn_node(mod_id, text, tree, init, jam_ts.node_spelling(text, tree, nm_n), call_shapes, mut planner, mut said, mut method_seen, mut created)
+        if jam_ts.node_kind(tree, nm_n) == .Identifier && (ik is .FunctionExpression | .ArrowFunction) && !visited_fns.contains(init.raw) {
+            visited_fns.insert(init.raw)
+            iu_infer_fn_node(mod_id, text, tree, init, jam_ts.node_spelling(text, tree, nm_n), call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created)
+        }
+    } else if (nk == .MethodDeclaration || nk == .Constructor) && !visited_fns.contains(node.raw) {
+        visited_fns.insert(node.raw)
+        let fn_name = ""
+        if nk == .MethodDeclaration && jam_ts.node_has_children(tree, node) {
+            let kn = jam_ts.node_first_child(tree, node)
+            if jam_ts.node_kind(tree, kn) is .Identifier | .StringLiteral {
+                fn_name = jam_ts.node_spelling(text, tree, kn)
+            }
+        }
+        iu_infer_fn_node(mod_id, text, tree, node, fn_name, call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created)
+    } else if nk == .PropertyAssignment && jam_ts.node_child_count(tree, node) >= 2u64 {
+        let kn = jam_ts.node_child(tree, node, 0u64)
+        let vn = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, jam_ts.node_child_count(tree, node) - 1u64))
+        let vk = jam_ts.node_kind(tree, vn)
+        if (vk is .FunctionExpression | .ArrowFunction) && !visited_fns.contains(vn.raw) {
+            visited_fns.insert(vn.raw)
+            let fn_name = if jam_ts.node_kind(tree, kn) is .Identifier | .StringLiteral {
+                jam_ts.node_spelling(text, tree, kn)
+            } else {
+                ""
+            }
+            iu_infer_fn_node(mod_id, text, tree, vn, fn_name, call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created)
+        }
+    } else if (nk == .FunctionExpression || nk == .ArrowFunction) && !visited_fns.contains(node.raw) {
+        visited_fns.insert(node.raw)
+        let fn_name = ""
+        if nk == .FunctionExpression {
+            for ch in jam_ts.node_children(tree, node) {
+                if jam_ts.node_kind(tree, ch) == .Identifier {
+                    fn_name = jam_ts.node_spelling(text, tree, ch)
+                    break
+                }
+            }
+        }
+        iu_infer_fn_node(mod_id, text, tree, node, fn_name, call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created)
+    }
+    for ch in jam_ts.node_children(tree, node) {
+        iu_walk_fns(mod_id, text, tree, ch, call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created, mut visited_fns)
+    }
+}
+
+/// Recursively collect static ESM export names for `mod_id` with cycle protection.
+priv fn iu_collect_esm_export_names(
+    g: ModGraph,
+    mod_id: u32,
+    mut seen_mods: Set<u32>,
+    mut seen_names: Set<str>,
+    mut out_names: Vec<str>,
+) {
+    if seen_mods.contains(mod_id) || out_names.len() >= IU_MAX_NS_FIELDS {
+        return
+    }
+    let idx = mod_id.to_u64()
+    if idx >= g.modules.len() {
+        return
+    }
+    let m = g.modules[idx]
+    if m.kind == .Cjs || m.is_stub || m.has_cjs_module_exports {
+        return
+    }
+    seen_mods.insert(mod_id)
+    for ex in m.exports {
+        if out_names.len() >= IU_MAX_NS_FIELDS { break }
+        match ex {
+            ModGraphExport.Local { export_name, .. } => {
+                if !export_name.is_empty() && !seen_names.contains(export_name) {
+                    seen_names.insert(export_name.clone())
+                    out_names.push(export_name.clone())
+                }
+            },
+            ModGraphExport.DefaultExpr { export_name, .. } => {
+                if !export_name.is_empty() && !seen_names.contains(export_name) {
+                    seen_names.insert(export_name.clone())
+                    out_names.push(export_name.clone())
+                }
+            },
+            ModGraphExport.Reexport { export_name, .. } => {
+                if !export_name.is_empty() && !seen_names.contains(export_name) {
+                    seen_names.insert(export_name.clone())
+                    out_names.push(export_name.clone())
+                }
+            },
+            ModGraphExport.StarReexport { dep_id, .. } => {
+                iu_collect_esm_export_names(g, dep_id, mut seen_mods, mut seen_names, mut out_names)
+            },
+        }
+    }
+}
+
+/// Annotate unshadowed `ns.prop` accesses on static `import * as ns from "./esm"`
+/// bindings with the module namespace's `.Hinted` open shape.
+priv fn iu_annotate_ns_uses(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    node: jam_ts.NodeId,
+    mod_id: u32,
+    ns_shapes: Map<str, u64>,
+    shadowed: Set<str>,
+    mut db: SemaDb,
+    mut stats: SemaCheckStats,
+) {
+    let nk = jam_ts.node_kind(tree, node)
+    let next_shadowed = shadowed.clone()
+    if nk == .Block {
+        for stmt in jam_ts.node_children(tree, node) {
+            if jam_ts.node_kind(tree, stmt) == .VariableStatement {
+                for ch in jam_ts.node_children(tree, stmt) {
+                    if jam_ts.node_kind(tree, ch) == .VariableDeclarationList {
+                        for decl in jam_ts.node_children(tree, ch) {
+                            if jam_ts.node_kind(tree, decl) == .VariableDeclaration && jam_ts.node_has_children(tree, decl) {
+                                let v0 = jam_ts.node_first_child(tree, decl)
+                                if jam_ts.node_kind(tree, v0) == .Identifier {
+                                    let vnm = jam_ts.node_spelling(text, tree, v0)
+                                    if ns_shapes.contains(vnm) {
+                                        next_shadowed.insert(move vnm)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if jam_ts.node_kind(tree, stmt) is .FunctionDeclaration | .ClassDeclaration {
+                for ch in jam_ts.node_children(tree, stmt) {
+                    if jam_ts.node_kind(tree, ch) == .Identifier {
+                        let dnm = jam_ts.node_spelling(text, tree, ch)
+                        if ns_shapes.contains(dnm) {
+                            next_shadowed.insert(move dnm)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    } else if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .Constructor {
+        for ch in jam_ts.node_children(tree, node) {
+            if jam_ts.node_kind(tree, ch) == .Parameter {
+                if jam_ts.node_has_children(tree, ch) {
+                    let p0 = jam_ts.node_first_child(tree, ch)
+                    if jam_ts.node_kind(tree, p0) == .Identifier {
+                        let pnm = jam_ts.node_spelling(text, tree, p0)
+                        if ns_shapes.contains(pnm) {
+                            next_shadowed.insert(move pnm)
+                        }
+                    }
+                }
+            }
+        }
+    } else if nk == .PropertyAccessExpression && jam_ts.node_child_count(tree, node) >= 2u64 {
+        let obj = iu_unwrap_parens(tree, jam_ts.node_child(tree, node, 0u64))
+        if jam_ts.node_kind(tree, obj) == .Identifier {
+            let onm = jam_ts.node_spelling(text, tree, obj)
+            if !next_shadowed.contains(onm) {
+                if ns_shapes.lookup(onm) is .Some(sid) {
+                    iu_record_hinted_shape(mut db, mut stats, mod_id, obj.raw, sid)
+                }
+            }
         }
     }
     for ch in jam_ts.node_children(tree, node) {
-        iu_walk_fns(mod_id, text, tree, ch, call_shapes, mut planner, mut said, mut method_seen, mut created)
+        iu_annotate_ns_uses(text, tree, ch, mod_id, ns_shapes, next_shadowed, mut db, mut stats)
+    }
+}
+
+/// Plan/reuse open `.Hinted` shapes for static ESM `import * as ns` bindings across `g`.
+priv fn iu_apply_namespace_shapes(
+    g: ModGraph,
+    mut planner: ShapePlanner,
+    mut db: SemaDb,
+    mut stats: SemaCheckStats,
+    mut said: SaidTypes,
+    mut method_seen: Map<str, Set<u64>>,
+) {
+    let dep_ns_shape: Map<u32, u64> = Map.new()
+    for mid in 0..g.modules.len() {
+        let m = g.modules[mid]
+        let parsed = m.parsed ?? { continue }
+        let ns_shapes: Map<str, u64> = Map.new()
+        for imp in m.imports {
+            if imp is ModGraphImport.Namespace { dep_id, local_name, .. } {
+                let d_idx = dep_id.to_u64()
+                if d_idx >= g.modules.len() { continue }
+                let dep = g.modules[d_idx]
+                if dep.kind == .Cjs || dep.is_stub || dep.has_cjs_module_exports { continue }
+                let sid_opt = dep_ns_shape.lookup(dep_id)
+                let final_sid: Option<u64> = match sid_opt {
+                    .Some(s) => .Some(s),
+                    .None => {
+                        let seen_mods: Set<u32> = Set.new()
+                        let seen_names: Set<str> = Set.new()
+                        let export_names: Vec<str> = []
+                        iu_collect_esm_export_names(g, dep_id, mut seen_mods, mut seen_names, mut export_names)
+                        if export_names.is_empty() {
+                            .None
+                        } else {
+                            let defs: Vec<(str, FieldSlotKind)> = []
+                            for en in export_names {
+                                defs.push((en.clone(), .JsVal))
+                            }
+                            sp_sort_field_defs(mut defs)
+                            let nm = "Ns_${dep_id}"
+                            let tmp = sema_layout_shape(0u64, nm, defs.clone(), false)
+                            let key = iu_canonical_shape_key(tmp)
+                            let sid = if said.canonical_shapes.lookup(key) is .Some(existing) {
+                                existing
+                            } else {
+                                let new_sid = planner.shapes.len()
+                                let layout = sema_layout_shape(new_sid, nm, defs, false)
+                                iu_register_shape_methods(mut said, mut method_seen, new_sid, layout.fields)
+                                planner.shapes.push(move layout)
+                                said.canonical_shapes.insert(move key, new_sid)
+                                new_sid
+                            }
+                            dep_ns_shape.insert(dep_id, sid)
+                            .Some(sid)
+                        }
+                    },
+                }
+                if final_sid is .Some(sid) {
+                    ns_shapes.insert(local_name.clone(), sid)
+                }
+            }
+        }
+        if !ns_shapes.is_empty() {
+            let empty_shadow: Set<str> = Set.new()
+            iu_annotate_ns_uses(m.source, parsed.tree, parsed.root, mid.to_u32(), ns_shapes, empty_shadow, mut db, mut stats)
+        }
     }
 }
 
 /// Run cross-module canonicalization + use-based / call-site shape inference (`SaidTypes`)
-/// across all parsed modules in `g`. All inferred shapes are strictly open (`is_sealed = false`)
-/// and `.Hinted` per P6.
-pub fn iu_infer_graph_uses(
+/// across all parsed modules in `g`, propagating strictly open `.Hinted` shapes into
+/// `db.expr_shapes` / `db.expr_types` while keeping `stats` exact.
+pub fn iu_infer_graph_uses_with_stats(
     g: ModGraph,
     mut planner: ShapePlanner,
     mut db: SemaDb,
+    mut stats: SemaCheckStats,
 ) -> SaidTypes {
     let said = said_types_new()
     let _ = iu_canonicalize_planner_shapes(mut planner, mut db, mut said)
@@ -616,13 +1279,29 @@ pub fn iu_infer_graph_uses(
         }
     }
 
-    // Second pass: infer structural shapes from property/method uses on untyped params.
+    // Second pass: infer structural shapes from property/method uses on untyped params
+    // across declarations, methods, constructors, object methods, and anonymous callbacks.
     for mid in 0..g.modules.len() {
         let m = g.modules[mid]
         if m.parsed is .Some(parsed) {
             let created: u64 = 0u64
-            iu_walk_fns(mid.to_u32(), m.source, parsed.tree, parsed.root, call_shapes, mut planner, mut said, mut method_seen, mut created)
+            let visited_fns: Set<u32> = Set.new()
+            iu_walk_fns(mid.to_u32(), m.source, parsed.tree, parsed.root, call_shapes, mut planner, mut db, mut stats, mut said, mut method_seen, mut created, mut visited_fns)
         }
     }
+    // Third pass: static ESM `import * as ns` module namespace shapes (strictly `.Hinted`).
+    iu_apply_namespace_shapes(g, mut planner, mut db, mut stats, mut said, mut method_seen)
     move said
+}
+
+/// Run cross-module canonicalization + use-based / call-site shape inference (`SaidTypes`)
+/// across all parsed modules in `g`. All inferred shapes are strictly open (`is_sealed = false`)
+/// and `.Hinted` per P6.
+pub fn iu_infer_graph_uses(
+    g: ModGraph,
+    mut planner: ShapePlanner,
+    mut db: SemaDb,
+) -> SaidTypes {
+    let throwaway = SemaCheckStats {}
+    iu_infer_graph_uses_with_stats(g, mut planner, mut db, mut throwaway)
 }
