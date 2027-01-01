@@ -1685,6 +1685,7 @@ JS_EXTERN int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, c
 JS_EXTERN JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv);
 JS_EXTERN JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc);
 JS_EXTERN void *JS_AotGetCachedShape(JSContext *ctx, uint32_t shape_id);
+JS_EXTERN void *const *JS_AotCachedShapes(JSContext *ctx, uint32_t *out_count);
 JS_EXTERN JSValue JS_AotNewInboundReq(
     JSContext *ctx, JSValueConst proto,
     JSAtom url_atom, JSValue url,

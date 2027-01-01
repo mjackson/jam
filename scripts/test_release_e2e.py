@@ -159,7 +159,7 @@ def _test_examples(jam_bin: Path, tmp_dir: Path) -> None:
     hello_jam = out_dir / "hello.jam"
     run_checked([str(jam_bin), "build", str(hello_src), "-o", str(hello_jam)], cwd=REPO_ROOT, env=build_env, timeout=60)
     insp = json.loads(run_checked([str(jam_bin), "inspect", str(hello_jam), "--json"], env=serve_only_env, timeout=30))
-    assert insp.get("valid") is True and insp.get("abi_version") == 6, f"hello inspect: {insp}"
+    assert insp.get("valid") is True and insp.get("abi_version") == 7, f"hello inspect: {insp}"
     port = free_port()
     with ManagedProcess(
         [str(jam_bin), "serve", str(hello_jam), "--port", str(port)],

@@ -345,8 +345,8 @@ def main(argv: list[str]) -> int:
                         raise AssertionError(
                             f"{app_name}: jam inspect failed: {info.get('error')}"
                         )
-                    if info.get("abi_version") != 6:
-                        raise AssertionError(f"{app_name}: expected JAM1 abi_version == 6")
+                    if info.get("abi_version") != 7:
+                        raise AssertionError(f"{app_name}: expected JAM1 abi_version == 7")
                     if (info.get("flags", {}).get("raw", 0) & 16) == 0:
                         raise AssertionError(f"{app_name}: expected JAM1 AOT_TOTAL flag (16)")
                     if len(info.get("sha256", "")) != 64:

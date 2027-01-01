@@ -67925,6 +67925,12 @@ void *JS_AotGetCachedShape(JSContext *ctx, uint32_t shape_id) {
     return ctx->cached_shapes[shape_id];
 }
 
+void *const *JS_AotCachedShapes(JSContext *ctx, uint32_t *out_count) {
+    if (!ctx) { if (out_count) *out_count = 0u; return NULL; }
+    if (out_count) *out_count = ctx->cached_shapes_cap;
+    return (void *const *)(void *)ctx->cached_shapes;
+}
+
 JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc) {
     if (!ctx || !ctx->rt) return JS_UNDEFINED;
     if (!shape_desc || shape_desc->field_count == 0u || !shape_desc->field_names)
