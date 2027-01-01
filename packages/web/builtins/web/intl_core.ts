@@ -1144,19 +1144,27 @@
     const oNum = getOption(opts, "numeric", "boolean", undefined, undefined);
     const oCf = getOption(opts, "caseFirst", "string", CASE_LIST, undefined);
     const sens = getOption(opts, "sensitivity", "string", SENS_LIST, "variant");
-    const ignP = getOption(opts, "ignorePunctuation", "boolean", undefined, false);
+    const ignPOpt = getOption(opts, "ignorePunctuation", "boolean", undefined, undefined);
     const res = resolveLocale(req, matcher, ["co", "kn", "kf"]);
-    const collation = oCo !== undefined ? oCo : res.extensions.co || "default";
-    const numeric =
-      oNum !== undefined ? oNum : res.extensions.kn === "" || res.extensions.kn === "true";
-    const caseFirst =
-      oCf !== undefined
-        ? oCf
-        : idxOf(CASE_LIST, res.extensions.kf || "") >= 0
-          ? res.extensions.kf
-          : "false";
+    let loc = res.locale;
+    let uExt = "";
+    const coExt = res.extensions.co;
+    const coExtOk = coExt && coExt !== "standard" && coExt !== "search";
+    const collation = oCo !== undefined ? oCo : coExtOk ? coExt : "default";
+    if (coExtOk && collation === coExt) uExt += "-co-" + coExt;
+    const cfExt = res.extensions.kf;
+    const cfValid = idxOf(CASE_LIST, cfExt || "") >= 0;
+    const caseFirst = oCf !== undefined ? oCf : cfValid ? cfExt : "false";
+    if (cfValid && caseFirst === cfExt) uExt += "-kf-" + cfExt;
+    const knExt = res.extensions.kn;
+    const knValid = knExt === "" || knExt === "true" || knExt === "false";
+    const knVal = knExt === "" || knExt === "true";
+    const numeric = oNum !== undefined ? oNum : knVal;
+    if (knValid && numeric === knVal) uExt += knExt === "false" ? "-kn-false" : "-kn";
+    if (uExt) loc += "-u" + uExt;
+    const ignP = ignPOpt !== undefined ? ignPOpt : primaryLang(res.dataLocale) === "th";
     _wmSet(_colState, self, {
-      locale: res.locale,
+      locale: loc,
       dataLocale: res.dataLocale,
       usage,
       usageId: usage === "search" ? 1 : 0,
@@ -1412,10 +1420,14 @@
     const style = getOption(opts, "style", "string", ["long", "short", "narrow"], "long");
     const numeric = getOption(opts, "numeric", "string", ["always", "auto"], "always");
     const res = resolveLocale(req, matcher, ["nu"]);
-    const candNu = oNu !== undefined ? oNu : res.extensions.nu;
-    const ns = candNu && idxOf(supportedNs(), candNu) >= 0 ? candNu : res.defaultNs;
+    const nuExt = res.extensions.nu;
+    const supNs = supportedNs();
+    const oNuOk = oNu !== undefined && idxOf(supNs, oNu) >= 0;
+    const nuExtOk = nuExt !== undefined && idxOf(supNs, nuExt) >= 0;
+    const ns = oNuOk ? oNu : nuExtOk ? nuExt : res.defaultNs;
+    const loc = nuExtOk && ns === nuExt ? res.locale + "-u-nu-" + nuExt : res.locale;
     _wmSet(_rtfState, this, {
-      locale: res.locale,
+      locale: loc,
       dataLocale: res.dataLocale,
       style,
       styleId: idxOf(STYLE_LIST, style),

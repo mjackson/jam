@@ -710,7 +710,6 @@
     if (a.kind !== b.kind) {
       throw new _TypeError("Mismatched date/time types for formatRange");
     }
-    if (a.ms > b.ms) throw new _RangeError("Invalid range: start > end");
     const o = adjustDtOpts(st, a);
     const p = Pack.new(112);
     packDtOpts(p, o);
