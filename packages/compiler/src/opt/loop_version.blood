@@ -169,9 +169,36 @@ priv fn opt_lv_find_loops(f: SsaFunc, cfg: OptCfg) -> Vec<OptLvLoopInfo> {
     loops
 }
 
-/// ABI v6 does not yet expose `JS_AotGetCachedShape` / `ctx->cached_shapes[shape_id]`
-/// to AOT LLVM IR without a C/ABI change; never treat `JS_IsObject` as a shape proof.
-pub fn opt_has_real_shape_guard() -> bool { false }
+/// ABI v7 exposes `ctx->cached_shapes` / `ctx->cached_shape_count` to LLVM IR
+/// (loaded non-invariantly because `jam_qjs_bridge_aot_obj_new` can realloc).
+pub fn opt_has_real_shape_guard() -> bool { true }
+
+priv fn opt_lv_loop_may_mutate_shapes(f: SsaFunc, lp: OptLvLoopInfo, sum_db: SummaryDb) -> bool {
+    for bi in lp.body_idxs {
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .DeleteProp { .. } | .IcSet { .. } | .IcSetElem { .. }
+                | .IcCallMethod { .. } | .CallIndirect { .. } | .Construct { .. }
+                | .SuperCall { .. } | .NewClass { .. } | .EvalDynamic { .. }
+                | .Await { .. } | .Yield { .. } | .YieldStar { .. } => {
+                    return true
+                },
+                .CallDirect { fn_id, .. } => {
+                    match sum_db.summaries.lookup(fn_id) {
+                        .Some(s) => {
+                            if (s.effects & (EFFECT_WRITES_HEAP | EFFECT_IO | EFFECT_MUTATES_MOD_CELL)) != 0u32 {
+                                return true
+                            }
+                        },
+                        .None => return true,
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
 
 priv fn opt_lv_guard_kind_for_type(ty: SsaType) -> Option<SsaGuardKind> {
     match ty {
@@ -491,6 +518,7 @@ priv fn opt_lv_collect_guards(
 ) -> (Vec<OptLvGuardSpec>, bool) {
     let specs: Vec<OptLvGuardSpec> = []
     let saw_side_effect_guard = false
+    let loop_mutates_shapes = opt_lv_loop_may_mutate_shapes(f, lp, sum_db)
 
     for bi in lp.body_idxs {
         let b = f.blocks[bi]
@@ -504,6 +532,45 @@ priv fn opt_lv_collect_guards(
                     if !opt_has_real_shape_guard() && (kind is .IsShape { .. } | .IsShapeRange { .. }) {
                         continue
                     }
+                    if kind is .IsShapeRange { lo_shape_id, hi_shape_id } {
+                        if lo_shape_id > hi_shape_id || loop_mutates_shapes { continue }
+                        let stv = match val_info.tv.lookup(src) {
+                            .Some(v) => v,
+                            .None => continue,
+                        }
+                        if stv.prov == .Proven {
+                            if stv.ty is .Shape { shape_id } && shape_id >= lo_shape_id && shape_id <= hi_shape_id {
+                                continue
+                            }
+                        }
+                        let def_bi = match val_info.def_bb_idx.lookup(src) {
+                            .Some(bi2) => bi2,
+                            .None => continue,
+                        }
+                        if lp.body_set.contains(def_bi) || !cfg.reachable[def_bi] || !opt_cfg_dom_has(cfg, lp.header_idx, def_bi) {
+                            continue
+                        }
+                        if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
+                            saw_side_effect_guard = true
+                            continue
+                        }
+                        if !opt_lv_has_guard_spec(specs, src, kind) {
+                            let then_opt = opt_lv_find_condbr_for_guard(b, dst)
+                            let orig_cond_bb: Option<u64> = if then_opt is .Some(_) { .Some(b.id) } else { .None }
+                            let orig_cond_then_bb = then_opt ?? 0u64
+                            specs.push(OptLvGuardSpec {
+                                src,
+                                kind,
+                                target_ty: stv.ty,
+                                is_invariant: true,
+                                header_param_idx: 0u64,
+                                orig_guard_dst: .Some(dst),
+                                orig_cond_bb,
+                                orig_cond_then_bb,
+                            })
+                        }
+                        continue
+                    }
                     let target_ty = match opt_lv_guard_target_type(kind, .None) {
                         .Some(t) => t,
                         .None => continue,
@@ -511,6 +578,9 @@ priv fn opt_lv_collect_guards(
                     let cls = match opt_lv_src_classification(f, cfg, lp, val_info, src, target_ty, tbl) {
                         .Some(c) => c,
                         .None => continue,
+                    }
+                    if cls.0 && loop_mutates_shapes && (kind is .IsShape { .. }) {
+                        continue
                     }
                     if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
                         saw_side_effect_guard = true
@@ -669,6 +739,7 @@ priv fn opt_lv_collect_guards(
                         .Some(c) => c,
                         .None => continue,
                     }
+                    if cls.0 && loop_mutates_shapes { continue }
                     if !opt_lv_prefix_is_side_effect_free(f, cfg, lp, bi, ii, val_info, sum_db, cat) {
                         saw_side_effect_guard = true
                         continue
@@ -1058,8 +1129,10 @@ priv fn opt_lv_version_loop(
         if gs.orig_cond_bb is .Some(cbb) {
             folded_cond_bbs.insert(cbb, gs.orig_cond_then_bb)
         }
-        let orig_tv = val_info.tv.lookup(gs.src) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
-        inv_narrow_entries.push((gs.src, gs.src, g_dst, orig_tv, gs.target_ty))
+        if !(gs.kind is .IsShapeRange { .. }) {
+            let orig_tv = val_info.tv.lookup(gs.src) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+            inv_narrow_entries.push((gs.src, gs.src, g_dst, orig_tv, gs.target_ty))
+        }
 
         if gi + 1u64 < inv_guards.len() {
             let next_pre = ssa_add_block(mut f, "lv_pre_guard")
