@@ -21,10 +21,15 @@ extern "C" {
 #define JAM_CRYPTO_ERR_TYPE_MISMATCH (-10)
 
 /* Hash / curve / JWK constants (matches packages/web/src/web_crypto.blood). */
-#define JAM_CRYPTO_SHA1   1u
-#define JAM_CRYPTO_SHA256 2u
-#define JAM_CRYPTO_SHA384 3u
-#define JAM_CRYPTO_SHA512 4u
+#define JAM_CRYPTO_SHA1     1u
+#define JAM_CRYPTO_SHA256   2u
+#define JAM_CRYPTO_SHA384   3u
+#define JAM_CRYPTO_SHA512   4u
+#define JAM_CRYPTO_SHA3_256 5u
+#define JAM_CRYPTO_SHA3_384 6u
+#define JAM_CRYPTO_SHA3_512 7u
+#define JAM_CRYPTO_SHAKE128 8u
+#define JAM_CRYPTO_SHAKE256 9u
 
 #define JAM_CRYPTO_CRV_P256 1u
 #define JAM_CRYPTO_CRV_P384 2u
@@ -221,6 +226,68 @@ int32_t jam_crypto_pbkdf2_derive(
     const uint8_t *salt, size_t salt_len,
     uint32_t iterations,
     uint8_t *out, size_t out_len);
+
+/* ChaCha20-Poly1305 AEAD (RFC 8439: 32-byte key, 12-byte nonce, 16-byte tag). */
+int32_t jam_crypto_chacha20_poly1305_encrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t in_len,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+
+int32_t jam_crypto_chacha20_poly1305_decrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t in_len,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+
+/* SHA-3 digests (JAM_CRYPTO_SHA3_256 / 384 / 512) and SHAKE XOF (128 / 256). */
+int32_t jam_crypto_sha3_digest(
+    uint32_t hash_id,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+
+int32_t jam_crypto_shake_xof(
+    uint32_t xof_id,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_len);
+
+/* KMAC128 / KMAC256 (NIST SP 800-185 via OpenSSL 3 EVP_MAC). */
+int32_t jam_crypto_kmac(
+    int is_kmac256,
+    const uint8_t *key, size_t key_len,
+    const uint8_t *custom, size_t custom_len,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t *out, size_t out_len);
+
+/* OKP-448 primitives (Ed448 / X448; 57-byte Ed448 keys / 114-byte sigs, 56-byte X448 keys). */
+int32_t jam_crypto_okp448_generate(
+    int is_x448,
+    uint8_t *out_pub, size_t pub_cap,
+    uint8_t *out_priv, size_t priv_cap);
+
+int32_t jam_crypto_okp448_pub_from_priv(
+    int is_x448,
+    const uint8_t *priv, size_t priv_len,
+    uint8_t *out_pub, size_t pub_cap);
+
+int32_t jam_crypto_ed448_sign(
+    const uint8_t priv[57],
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t out_sig[114]);
+
+int32_t jam_crypto_ed448_verify(
+    const uint8_t pub[57],
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *sig, size_t sig_len,
+    const uint8_t *msg, size_t msg_len);
+
+int32_t jam_crypto_x448_derive(
+    const uint8_t priv[56],
+    const uint8_t pub[56],
+    uint8_t out_secret[56]);
 
 #ifdef __cplusplus
 }

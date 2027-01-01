@@ -1,0 +1,651 @@
+namespace jam_web
+
+// Pure Blood RFC 7693 (BLAKE2b) and RFC 9106 (Argon2d, Argon2i, Argon2id).
+//
+// Zero mutable globals (CoW-safe), explicit parameter bounds and memory ceiling
+// guards against worker OOM DoS, and explicit zeroization of all sensitive
+// working buffers before returning.
+
+pub const ARGON2_TYPE_D: u32 = 0u32
+pub const ARGON2_TYPE_I: u32 = 1u32
+pub const ARGON2_TYPE_ID: u32 = 2u32
+pub const ARGON2_VERSION_13: u32 = 0x13u32
+
+pub const ARGON2_SYNC_POINTS: u64 = 4u64
+pub const ARGON2_BLOCK_WORDS: u64 = 128u64
+pub const ARGON2_BLOCK_BYTES: u64 = 1024u64
+pub const ARGON2_MIN_NONCE_LEN: u64 = 8u64
+pub const ARGON2_MIN_TAG_LEN: u64 = 4u64
+pub const ARGON2_MAX_TAG_LEN: u64 = 1048576u64 // 1 MiB
+pub const ARGON2_MAX_LANES: u32 = 0x00FFFFFFu32
+pub const ARGON2_MAX_PASSES: u32 = 64u32
+pub const ARGON2_MAX_MEMORY_KIB: u64 = 32768u64 // 32 MiB default ceiling
+priv const ARGON2_ABS_MAX_MEMORY_KIB: u64 = 262144u64 // 256 MiB hard ceiling
+priv const ARGON2_MAX_U32_LEN: u64 = 0xFFFFFFFFu64
+
+// ---- Immutable .rodata BLAKE2b tables (RFC 7693 §2.6, §2.7) ----
+
+priv const BLAKE2B_IV: [u64; 8] = [
+    0x6A09E667F3BCC908u64, 0xBB67AE8584CAA73Bu64,
+    0x3C6EF372FE94F82Bu64, 0xA54FF53A5F1D36F1u64,
+    0x510E527FADE682D1u64, 0x9B05688C2B3E6C1Fu64,
+    0x1F83D9ABFB41BD6Bu64, 0x5BE0CD19137E2179u64,
+]
+
+priv const BLAKE2B_SIGMA: [u64; 160] = [
+     0u64,  1u64,  2u64,  3u64,  4u64,  5u64,  6u64,  7u64,  8u64,  9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64,
+    14u64, 10u64,  4u64,  8u64,  9u64, 15u64, 13u64,  6u64,  1u64, 12u64,  0u64,  2u64, 11u64,  7u64,  5u64,  3u64,
+    11u64,  8u64, 12u64,  0u64,  5u64,  2u64, 15u64, 13u64, 10u64, 14u64,  3u64,  6u64,  7u64,  1u64,  9u64,  4u64,
+     7u64,  9u64,  3u64,  1u64, 13u64, 12u64, 11u64, 14u64,  2u64,  6u64,  5u64, 10u64,  4u64,  0u64, 15u64,  8u64,
+     9u64,  0u64,  5u64,  7u64,  2u64,  4u64, 10u64, 15u64, 14u64,  1u64, 11u64, 12u64,  6u64,  8u64,  3u64, 13u64,
+     2u64, 12u64,  6u64, 10u64,  0u64, 11u64,  8u64,  3u64,  4u64, 13u64,  7u64,  5u64, 15u64, 14u64,  1u64,  9u64,
+    12u64,  5u64,  1u64, 15u64, 14u64, 13u64,  4u64, 10u64,  0u64,  7u64,  6u64,  3u64,  9u64,  2u64,  8u64, 11u64,
+    13u64, 11u64,  7u64, 14u64, 12u64,  1u64,  3u64,  9u64,  5u64,  0u64, 15u64,  4u64,  8u64,  6u64,  2u64, 10u64,
+     6u64, 15u64, 14u64,  9u64, 11u64,  3u64,  0u64,  8u64, 12u64,  2u64, 13u64,  7u64,  1u64,  4u64, 10u64,  5u64,
+    10u64,  2u64,  8u64,  4u64,  7u64,  6u64,  1u64,  5u64, 15u64, 11u64,  9u64, 14u64,  3u64, 12u64, 13u64,  0u64,
+]
+
+// ---- Small byte/word & zeroization helpers ----
+
+priv fn a2_add(a: u64, b: u64) -> u64 {
+    let mask: u64 = 0x7FFFFFFFFFFFFFFFu64
+    let lo = (a & mask) + (b & mask)
+    lo ^ ((a ^ b) & 0x8000000000000000u64)
+}
+
+priv fn a2_rotr64(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64u64 - n))
+}
+
+priv fn a2_read_u64_le(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64())
+        | ((b[off + 1u64].to_u64()) << 8)
+        | ((b[off + 2u64].to_u64()) << 16)
+        | ((b[off + 3u64].to_u64()) << 24)
+        | ((b[off + 4u64].to_u64()) << 32)
+        | ((b[off + 5u64].to_u64()) << 40)
+        | ((b[off + 6u64].to_u64()) << 48)
+        | ((b[off + 7u64].to_u64()) << 56)
+}
+
+priv fn a2_write_u64_le(mut out: [u8], off: u64, v: u64) {
+    out[off] = (v & 0xFFu64).to_u8()
+    out[off + 1u64] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 2u64] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 3u64] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 4u64] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 5u64] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 6u64] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 7u64] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+priv fn a2_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn a2_push_bytes(mut out: Vec<u8>, data: [u8]) {
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+}
+
+priv fn a2_zero_bytes(mut buf: [u8]) {
+    std.mem.volatile_zero(mut buf)
+}
+
+priv fn a2_zero_u64s(mut buf: [u64]) {
+    std.mem.volatile_zero_slice(mut buf)
+}
+
+// ---- RFC 7693 BLAKE2b (unkeyed, 1..64 byte digest) ----
+
+priv fn blake2b_g(mut v: [u64], a: u64, b: u64, c: u64, d: u64, x: u64, y: u64) {
+    v[a] = a2_add(a2_add(v[a], v[b]), x)
+    v[d] = a2_rotr64(v[d] ^ v[a], 32u64)
+    v[c] = a2_add(v[c], v[d])
+    v[b] = a2_rotr64(v[b] ^ v[c], 24u64)
+    v[a] = a2_add(a2_add(v[a], v[b]), y)
+    v[d] = a2_rotr64(v[d] ^ v[a], 16u64)
+    v[c] = a2_add(v[c], v[d])
+    v[b] = a2_rotr64(v[b] ^ v[c], 63u64)
+}
+
+priv fn blake2b_compress(mut h: [u64], block: [u8], t0: u64, t1: u64, is_last: bool) {
+    let m: [u64; 16] = [0u64; 16]
+    for i in 0u64..16u64 {
+        m[i] = a2_read_u64_le(block, i * 8u64)
+    }
+
+    let v: [u64; 16] = [0u64; 16]
+    for i in 0u64..8u64 {
+        v[i] = h[i]
+        v[i + 8u64] = BLAKE2B_IV[i]
+    }
+    v[12] = v[12] ^ t0
+    v[13] = v[13] ^ t1
+    if is_last {
+        v[14] = v[14] ^ 0xFFFFFFFFFFFFFFFFu64
+    }
+
+    for r in 0u64..12u64 {
+        let s = (r % 10u64) * 16u64
+        blake2b_g(mut v, 0u64, 4u64,  8u64, 12u64, m[BLAKE2B_SIGMA[s]],          m[BLAKE2B_SIGMA[s + 1u64]])
+        blake2b_g(mut v, 1u64, 5u64,  9u64, 13u64, m[BLAKE2B_SIGMA[s + 2u64]],  m[BLAKE2B_SIGMA[s + 3u64]])
+        blake2b_g(mut v, 2u64, 6u64, 10u64, 14u64, m[BLAKE2B_SIGMA[s + 4u64]],  m[BLAKE2B_SIGMA[s + 5u64]])
+        blake2b_g(mut v, 3u64, 7u64, 11u64, 15u64, m[BLAKE2B_SIGMA[s + 6u64]],  m[BLAKE2B_SIGMA[s + 7u64]])
+        blake2b_g(mut v, 0u64, 5u64, 10u64, 15u64, m[BLAKE2B_SIGMA[s + 8u64]],  m[BLAKE2B_SIGMA[s + 9u64]])
+        blake2b_g(mut v, 1u64, 6u64, 11u64, 12u64, m[BLAKE2B_SIGMA[s + 10u64]], m[BLAKE2B_SIGMA[s + 11u64]])
+        blake2b_g(mut v, 2u64, 7u64,  8u64, 13u64, m[BLAKE2B_SIGMA[s + 12u64]], m[BLAKE2B_SIGMA[s + 13u64]])
+        blake2b_g(mut v, 3u64, 4u64,  9u64, 14u64, m[BLAKE2B_SIGMA[s + 14u64]], m[BLAKE2B_SIGMA[s + 15u64]])
+    }
+
+    for i in 0u64..8u64 {
+        h[i] = h[i] ^ v[i] ^ v[i + 8u64]
+    }
+    a2_zero_u64s(mut m)
+    a2_zero_u64s(mut v)
+}
+
+priv fn blake2b_into(data: [u8], mut out: [u8]) {
+    let out_len = out.len()
+    let h: [u64; 8] = BLAKE2B_IV
+    h[0] = h[0] ^ (0x01010000u64 | out_len)
+
+    let t0: u64 = 0u64
+    let t1: u64 = 0u64
+    let buf: [u8; 128] = [0u8; 128]
+    let total = data.len()
+    let pos: u64 = 0u64
+
+    while total - pos > 128u64 {
+        for i in 0u64..128u64 {
+            buf[i] = data[pos + i]
+        }
+        pos = pos + 128u64
+        t0 = a2_add(t0, 128u64)
+        if t0 < 128u64 { t1 = a2_add(t1, 1u64) }
+        blake2b_compress(mut h, buf, t0, t1, false)
+    }
+
+    let rem = total - pos
+    a2_zero_bytes(mut buf)
+    for i in 0u64..rem {
+        buf[i] = data[pos + i]
+    }
+    t0 = a2_add(t0, rem)
+    if t0 < rem { t1 = a2_add(t1, 1u64) }
+    blake2b_compress(mut h, buf, t0, t1, true)
+
+    let raw: [u8; 64] = [0u8; 64]
+    for i in 0u64..8u64 {
+        a2_write_u64_le(mut raw, i * 8u64, h[i])
+    }
+    for i in 0u64..out_len {
+        out[i] = raw[i]
+    }
+
+    a2_zero_bytes(mut buf)
+    a2_zero_bytes(mut raw)
+    a2_zero_u64s(mut h)
+}
+
+/// Computes an unkeyed RFC 7693 BLAKE2b digest with output length `1..=64` bytes.
+pub fn web_blake2b_hash(data: [u8], out_len: u64) -> Option<Vec<u8>> {
+    if out_len < 1u64 || out_len > 64u64 {
+        return .None
+    }
+    let out = Vec.with_capacity(out_len)
+    for _ in 0u64..out_len {
+        out.push(0u8)
+    }
+    blake2b_into(data, mut out)
+    .Some(out)
+}
+
+/// Computes Argon2's variable-length hash `H'` (RFC 9106 §3.3).
+pub fn web_blake2b_prime(data: [u8], out_len: u64) -> Option<Vec<u8>> {
+    if out_len < 1u64 || out_len > ARGON2_MAX_TAG_LEN {
+        return .None
+    }
+    let in_buf = Vec.with_capacity(4u64 + data.len())
+    a2_push_u32_le(mut in_buf, out_len.to_u32())
+    a2_push_bytes(mut in_buf, data)
+
+    let out = Vec.with_capacity(out_len)
+    if out_len <= 64u64 {
+        for _ in 0u64..out_len {
+            out.push(0u8)
+        }
+        blake2b_into(in_buf, mut out)
+        a2_zero_bytes(mut in_buf)
+        return .Some(out)
+    }
+
+    let r = ((out_len + 31u64) / 32u64) - 2u64
+    let v: [u8; 64] = [0u8; 64]
+    let next_v: [u8; 64] = [0u8; 64]
+
+    blake2b_into(in_buf, mut v)
+    for i in 0u64..32u64 {
+        out.push(v[i])
+    }
+    for _ in 1u64..r {
+        blake2b_into(v, mut next_v)
+        for i in 0u64..64u64 {
+            v[i] = next_v[i]
+        }
+        for i in 0u64..32u64 {
+            out.push(v[i])
+        }
+    }
+
+    let rem = out_len - (32u64 * r)
+    let tail = Vec.with_capacity(rem)
+    for _ in 0u64..rem {
+        tail.push(0u8)
+    }
+    blake2b_into(v, mut tail)
+    for i in 0u64..rem {
+        out.push(tail[i])
+    }
+
+    a2_zero_bytes(mut tail)
+    a2_zero_bytes(mut v)
+    a2_zero_bytes(mut next_v)
+    a2_zero_bytes(mut in_buf)
+    .Some(out)
+}
+
+// ---- RFC 9106 Argon2 core ----
+
+priv fn a2_blamka(x: u64, y: u64) -> u64 {
+    let m: u64 = 0xFFFFFFFFu64
+    let prod = (x & m) * (y & m)
+    a2_add(a2_add(x, y), prod << 1)
+}
+
+priv fn a2_gb(mut q: [u64], a: u64, b: u64, c: u64, d: u64) {
+    q[a] = a2_blamka(q[a], q[b])
+    q[d] = a2_rotr64(q[d] ^ q[a], 32u64)
+    q[c] = a2_blamka(q[c], q[d])
+    q[b] = a2_rotr64(q[b] ^ q[c], 24u64)
+    q[a] = a2_blamka(q[a], q[b])
+    q[d] = a2_rotr64(q[d] ^ q[a], 16u64)
+    q[c] = a2_blamka(q[c], q[d])
+    q[b] = a2_rotr64(q[b] ^ q[c], 63u64)
+}
+
+priv fn a2_permute_16(mut q: [u64], idx: [u64; 16]) {
+    a2_gb(mut q, idx[0], idx[4],  idx[8], idx[12])
+    a2_gb(mut q, idx[1], idx[5],  idx[9], idx[13])
+    a2_gb(mut q, idx[2], idx[6], idx[10], idx[14])
+    a2_gb(mut q, idx[3], idx[7], idx[11], idx[15])
+    a2_gb(mut q, idx[0], idx[5], idx[10], idx[15])
+    a2_gb(mut q, idx[1], idx[6], idx[11], idx[12])
+    a2_gb(mut q, idx[2], idx[7],  idx[8], idx[13])
+    a2_gb(mut q, idx[3], idx[4],  idx[9], idx[14])
+}
+
+/// Runs Argon2 `P` row/column permutation on `r`/`q` (initialized to `X ^ Y`) and writes `R ^ Q` into `dst`.
+priv fn a2_compress_rq(
+    mut dst: [u64], dst_off: u64,
+    with_xor: bool,
+    mut r: [u64],
+    mut q: [u64],
+) {
+
+    // Apply P column-wise on the 8x16 byte rows (each row is 16 u64 words).
+    for row in 0u64..8u64 {
+        let b = row * 16u64
+        let idx: [u64; 16] = [
+            b, b + 1u64, b + 2u64, b + 3u64,
+            b + 4u64, b + 5u64, b + 6u64, b + 7u64,
+            b + 8u64, b + 9u64, b + 10u64, b + 11u64,
+            b + 12u64, b + 13u64, b + 14u64, b + 15u64,
+        ]
+        a2_permute_16(mut q, idx)
+    }
+
+    // Apply P row-wise across the 8 pairs of u64 words per column.
+    for col in 0u64..8u64 {
+        let c = col * 2u64
+        let idx: [u64; 16] = [
+            c, c + 1u64,
+            c + 16u64, c + 17u64,
+            c + 32u64, c + 33u64,
+            c + 48u64, c + 49u64,
+            c + 64u64, c + 65u64,
+            c + 80u64, c + 81u64,
+            c + 96u64, c + 97u64,
+            c + 112u64, c + 113u64,
+        ]
+        a2_permute_16(mut q, idx)
+    }
+
+    if with_xor {
+        for i in 0u64..128u64 {
+            dst[dst_off + i] = dst[dst_off + i] ^ r[i] ^ q[i]
+        }
+    } else {
+        for i in 0u64..128u64 {
+            dst[dst_off + i] = r[i] ^ q[i]
+        }
+    }
+}
+
+priv fn a2_next_addresses(
+    input_block: [u64],
+    mut addresses: [u64],
+    zero_block: [u64],
+    mut tmp_r: [u64],
+    mut tmp_q: [u64],
+    mut inter: [u64],
+) {
+    for i in 0u64..128u64 {
+        let xr = zero_block[i] ^ input_block[i]
+        tmp_r[i] = xr
+        tmp_q[i] = xr
+    }
+    a2_compress_rq(mut inter, 0u64, false, mut tmp_r, mut tmp_q)
+    for i in 0u64..128u64 {
+        let xr = zero_block[i] ^ inter[i]
+        tmp_r[i] = xr
+        tmp_q[i] = xr
+    }
+    a2_compress_rq(mut addresses, 0u64, false, mut tmp_r, mut tmp_q)
+}
+
+priv fn a2_index_alpha(
+    pass: u64,
+    slice: u64,
+    index: u64,
+    segment_len: u64,
+    lane_len: u64,
+    pseudo_rand: u32,
+    same_lane: bool,
+) -> u64 {
+    let ref_area_size: u64 = if pass == 0u64 {
+        if slice == 0u64 {
+            index - 1u64
+        } else if same_lane {
+            slice * segment_len + index - 1u64
+        } else if index == 0u64 {
+            slice * segment_len - 1u64
+        } else {
+            slice * segment_len
+        }
+    } else if same_lane {
+        lane_len - segment_len + index - 1u64
+    } else if index == 0u64 {
+        lane_len - segment_len - 1u64
+    } else {
+        lane_len - segment_len
+    }
+
+    let j1 = pseudo_rand.to_u64()
+    let rel = (j1 * j1) >> 32
+    let rel2 = ref_area_size - 1u64 - ((ref_area_size * rel) >> 32)
+    let start_pos: u64 = if pass != 0u64 && slice != 3u64 {
+        (slice + 1u64) * segment_len
+    } else {
+        0u64
+    }
+    (start_pos + rel2) % lane_len
+}
+
+priv fn a2_fill_initial_block(
+    h0: [u8],
+    block_idx: u32,
+    lane: u32,
+    mut mem: [u64],
+    dst_off: u64,
+) -> bool {
+    let seed: [u8; 72] = [0u8; 72]
+    for i in 0u64..64u64 {
+        seed[i] = h0[i]
+    }
+    seed[64] = (block_idx & 0xFFu32).to_u8()
+    seed[65] = ((block_idx >> 8) & 0xFFu32).to_u8()
+    seed[66] = ((block_idx >> 16) & 0xFFu32).to_u8()
+    seed[67] = ((block_idx >> 24) & 0xFFu32).to_u8()
+    seed[68] = (lane & 0xFFu32).to_u8()
+    seed[69] = ((lane >> 8) & 0xFFu32).to_u8()
+    seed[70] = ((lane >> 16) & 0xFFu32).to_u8()
+    seed[71] = ((lane >> 24) & 0xFFu32).to_u8()
+
+    let blk_bytes = web_blake2b_prime(seed, ARGON2_BLOCK_BYTES) ?? {
+        a2_zero_bytes(mut seed)
+        return false
+    }
+    for i in 0u64..ARGON2_BLOCK_WORDS {
+        mem[dst_off + i] = a2_read_u64_le(blk_bytes, i * 8u64)
+    }
+    a2_zero_bytes(mut blk_bytes)
+    a2_zero_bytes(mut seed)
+    true
+}
+
+/// Derives a tag using RFC 9106 Argon2d, Argon2i, or Argon2id (version 0x13)
+/// with the default memory ceiling (`ARGON2_MAX_MEMORY_KIB`).
+pub fn web_argon2_derive(
+    argon_type: u32,
+    version: u32,
+    message: [u8],
+    nonce: [u8],
+    parallelism: u32,
+    memory_kib: u32,
+    passes: u32,
+    secret: [u8],
+    associated_data: [u8],
+    tag_len: u64,
+) -> (i32, Vec<u8>) {
+    web_argon2_derive_with_limit(
+        argon_type, version, message, nonce,
+        parallelism, memory_kib, passes, secret, associated_data, tag_len,
+        ARGON2_MAX_MEMORY_KIB,
+    )
+}
+
+/// Derives a tag using RFC 9106 Argon2d, Argon2i, or Argon2id (version 0x13)
+/// bounded by caller-supplied `max_memory_kib` (clamped to `ARGON2_ABS_MAX_MEMORY_KIB`).
+/// Returns `(WEB_CRYPTO_OK, tag)` on success, or `(err_code, empty)` on invalid parameters.
+pub fn web_argon2_derive_with_limit(
+    argon_type: u32,
+    version: u32,
+    message: [u8],
+    nonce: [u8],
+    parallelism: u32,
+    memory_kib: u32,
+    passes: u32,
+    secret: [u8],
+    associated_data: [u8],
+    tag_len: u64,
+    max_memory_kib: u64,
+) -> (i32, Vec<u8>) {
+    if argon_type != ARGON2_TYPE_D && argon_type != ARGON2_TYPE_I && argon_type != ARGON2_TYPE_ID {
+        return (WEB_CRYPTO_ERR_NOT_SUPPORTED, Vec.new())
+    }
+    if version != ARGON2_VERSION_13 {
+        return (WEB_CRYPTO_ERR_NOT_SUPPORTED, Vec.new())
+    }
+    if parallelism < 1u32 || parallelism > ARGON2_MAX_LANES {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+    if passes < 1u32 || passes > ARGON2_MAX_PASSES {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+    if nonce.len() < ARGON2_MIN_NONCE_LEN || nonce.len() > ARGON2_MAX_U32_LEN {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+    if message.len() > ARGON2_MAX_U32_LEN || secret.len() > ARGON2_MAX_U32_LEN || associated_data.len() > ARGON2_MAX_U32_LEN {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+    if tag_len < ARGON2_MIN_TAG_LEN || tag_len > ARGON2_MAX_TAG_LEN {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+
+    let lanes = parallelism.to_u64()
+    let mem_req = memory_kib.to_u64()
+    let eff_limit = if max_memory_kib < ARGON2_ABS_MAX_MEMORY_KIB { max_memory_kib } else { ARGON2_ABS_MAX_MEMORY_KIB }
+    let min_mem = 2u64 * ARGON2_SYNC_POINTS * lanes // 8 * p
+    if eff_limit == 0u64 || mem_req < min_mem || mem_req > eff_limit {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+
+    let sync_lanes = ARGON2_SYNC_POINTS * lanes
+    let segment_len = mem_req / sync_lanes
+    if segment_len < 2u64 {
+        return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+    }
+    let lane_len = segment_len * ARGON2_SYNC_POINTS
+    let mem_blocks = lane_len * lanes
+    let total_words = mem_blocks * ARGON2_BLOCK_WORDS
+
+    // Build H0 = BLAKE2b-64(p || T || m || t || v || y || |P| || P || |S| || S || |K| || K || |X| || X).
+    let h0_in_len = 40u64 + message.len() + nonce.len() + secret.len() + associated_data.len()
+    let h0_in = Vec.with_capacity(h0_in_len)
+    a2_push_u32_le(mut h0_in, parallelism)
+    a2_push_u32_le(mut h0_in, tag_len.to_u32())
+    a2_push_u32_le(mut h0_in, memory_kib)
+    a2_push_u32_le(mut h0_in, passes)
+    a2_push_u32_le(mut h0_in, version)
+    a2_push_u32_le(mut h0_in, argon_type)
+    a2_push_u32_le(mut h0_in, message.len().to_u32())
+    a2_push_bytes(mut h0_in, message)
+    a2_push_u32_le(mut h0_in, nonce.len().to_u32())
+    a2_push_bytes(mut h0_in, nonce)
+    a2_push_u32_le(mut h0_in, secret.len().to_u32())
+    a2_push_bytes(mut h0_in, secret)
+    a2_push_u32_le(mut h0_in, associated_data.len().to_u32())
+    a2_push_bytes(mut h0_in, associated_data)
+
+    let h0: [u8; 64] = [0u8; 64]
+    blake2b_into(h0_in, mut h0)
+    a2_zero_bytes(mut h0_in)
+
+    // Allocate memory matrix B[0..lanes][0..lane_len] of 128-u64 (1024-byte) blocks.
+    let mem = Vec.with_capacity(total_words)
+    for _ in 0u64..total_words {
+        mem.push(0u64)
+    }
+
+    for lane in 0u64..lanes {
+        let lane_base = lane * lane_len * ARGON2_BLOCK_WORDS
+        if !a2_fill_initial_block(h0, 0u32, lane.to_u32(), mut mem, lane_base) {
+            a2_zero_bytes(mut h0)
+            a2_zero_u64s(mut mem)
+            return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+        }
+        if !a2_fill_initial_block(h0, 1u32, lane.to_u32(), mut mem, lane_base + ARGON2_BLOCK_WORDS) {
+            a2_zero_bytes(mut h0)
+            a2_zero_u64s(mut mem)
+            return (WEB_CRYPTO_ERR_OPERATION, Vec.new())
+        }
+    }
+    a2_zero_bytes(mut h0)
+
+    let zero_block: [u64; 128] = [0u64; 128]
+    let input_block: [u64; 128] = [0u64; 128]
+    let addresses: [u64; 128] = [0u64; 128]
+    let inter_block: [u64; 128] = [0u64; 128]
+    let tmp_r: [u64; 128] = [0u64; 128]
+    let tmp_q: [u64; 128] = [0u64; 128]
+
+    let passes_u64 = passes.to_u64()
+    for pass in 0u64..passes_u64 {
+        for slice in 0u64..ARGON2_SYNC_POINTS {
+            let data_independent = argon_type == ARGON2_TYPE_I
+                || (argon_type == ARGON2_TYPE_ID && pass == 0u64 && slice < 2u64)
+            for lane in 0u64..lanes {
+                if data_independent {
+                    a2_zero_u64s(mut input_block)
+                    input_block[0] = pass
+                    input_block[1] = lane
+                    input_block[2] = slice
+                    input_block[3] = mem_blocks
+                    input_block[4] = passes_u64
+                    input_block[5] = argon_type.to_u64()
+                }
+
+                let start_idx: u64 = if pass == 0u64 && slice == 0u64 { 2u64 } else { 0u64 }
+                if data_independent && start_idx == 2u64 {
+                    input_block[6] = input_block[6] + 1u64
+                    a2_next_addresses(input_block, mut addresses, zero_block, mut tmp_r, mut tmp_q, mut inter_block)
+                }
+
+                let lane_base = lane * lane_len
+                let curr_col = slice * segment_len + start_idx
+                let prev_col: u64 = if curr_col == 0u64 { lane_len - 1u64 } else { curr_col - 1u64 }
+
+                for i in start_idx..segment_len {
+                    if data_independent && (i % 128u64) == 0u64 {
+                        input_block[6] = input_block[6] + 1u64
+                        a2_next_addresses(input_block, mut addresses, zero_block, mut tmp_r, mut tmp_q, mut inter_block)
+                    }
+
+                    let pseudo_rand: u64 = if data_independent {
+                        addresses[i % 128u64]
+                    } else {
+                        mem[(lane_base + prev_col) * ARGON2_BLOCK_WORDS]
+                    }
+
+                    let j1 = (pseudo_rand & 0xFFFFFFFFu64).to_u32()
+                    let j2 = (pseudo_rand >> 32)
+                    let ref_lane: u64 = if pass == 0u64 && slice == 0u64 {
+                        lane
+                    } else {
+                        j2 % lanes
+                    }
+                    let ref_col = a2_index_alpha(pass, slice, i, segment_len, lane_len, j1, ref_lane == lane)
+
+                    let prev_off = (lane_base + prev_col) * ARGON2_BLOCK_WORDS
+                    let ref_off = (ref_lane * lane_len + ref_col) * ARGON2_BLOCK_WORDS
+                    let curr_off = (lane_base + curr_col) * ARGON2_BLOCK_WORDS
+                    for k in 0u64..128u64 {
+                        let xr = mem[prev_off + k] ^ mem[ref_off + k]
+                        tmp_r[k] = xr
+                        tmp_q[k] = xr
+                    }
+                    a2_compress_rq(mut mem, curr_off, pass > 0u64, mut tmp_r, mut tmp_q)
+
+                    prev_col = curr_col
+                    curr_col = curr_col + 1u64
+                }
+            }
+        }
+    }
+
+    // Finalize: C = XOR of the last block in every lane; tag = H'_tag_len(C).
+    let final_block: [u64; 128] = [0u64; 128]
+    for lane in 0u64..lanes {
+        let last_off = (lane * lane_len + lane_len - 1u64) * ARGON2_BLOCK_WORDS
+        for i in 0u64..ARGON2_BLOCK_WORDS {
+            final_block[i] = final_block[i] ^ mem[last_off + i]
+        }
+    }
+
+    let final_bytes: [u8; 1024] = [0u8; 1024]
+    for i in 0u64..ARGON2_BLOCK_WORDS {
+        a2_write_u64_le(mut final_bytes, i * 8u64, final_block[i])
+    }
+
+    let res = web_blake2b_prime(final_bytes, tag_len)
+
+    // Explicit zeroization of all sensitive working state.
+    a2_zero_u64s(mut mem)
+    a2_zero_u64s(mut input_block)
+    a2_zero_u64s(mut addresses)
+    a2_zero_u64s(mut inter_block)
+    a2_zero_u64s(mut tmp_r)
+    a2_zero_u64s(mut tmp_q)
+    a2_zero_u64s(mut final_block)
+    a2_zero_bytes(mut final_bytes)
+
+    match res {
+        .Some(tag) => (WEB_CRYPTO_OK, tag),
+        .None => (WEB_CRYPTO_ERR_OPERATION, Vec.new()),
+    }
+}

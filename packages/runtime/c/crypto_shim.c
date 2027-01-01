@@ -7,6 +7,7 @@
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/param_build.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
@@ -26,29 +27,71 @@ static inline void write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static int g_crypto_initialized = 0;
+static CRYPTO_ONCE g_crypto_once = CRYPTO_ONCE_STATIC_INIT;
+static int g_crypto_init_rc = -1;
+static EVP_CIPHER *g_chacha20_poly1305 = NULL;
+static EVP_MD *g_sha3_256 = NULL;
+static EVP_MD *g_sha3_384 = NULL;
+static EVP_MD *g_sha3_512 = NULL;
+static EVP_MD *g_shake128 = NULL;
+static EVP_MD *g_shake256 = NULL;
+static EVP_MAC *g_kmac128 = NULL;
+static EVP_MAC *g_kmac256 = NULL;
 
-int jam_crypto_init(void) {
-    if (g_crypto_initialized) {
-        return 0;
-    }
+static void crypto_init_once(void) {
     /* Never read /etc/ssl/openssl.cnf inside sandboxed workers (seccomp zero-FS). */
     if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT, NULL) != 1) {
-        return -1;
+        return;
     }
     /* Eagerly activate the default OpenSSL 3 provider, method store, and DRBG before
      * Linux seccomp-bpf sealing so post-seal crypto calls require zero filesystem syscalls. */
     EVP_CIPHER *c = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
-    if (!c) return -1;
-    EVP_CIPHER_free(c);
     EVP_MD *md = EVP_MD_fetch(NULL, "SHA2-256", NULL);
-    if (!md) return -1;
-    EVP_MD_free(md);
+    EVP_CIPHER *chacha = EVP_CIPHER_fetch(NULL, "ChaCha20-Poly1305", NULL);
+    EVP_MD *sha3_256 = EVP_MD_fetch(NULL, OSSL_DIGEST_NAME_SHA3_256, NULL);
+    EVP_MD *sha3_384 = EVP_MD_fetch(NULL, OSSL_DIGEST_NAME_SHA3_384, NULL);
+    EVP_MD *sha3_512 = EVP_MD_fetch(NULL, OSSL_DIGEST_NAME_SHA3_512, NULL);
+    EVP_MD *shake128 = EVP_MD_fetch(NULL, "SHAKE128", NULL);
+    EVP_MD *shake256 = EVP_MD_fetch(NULL, "SHAKE256", NULL);
+    EVP_MAC *kmac128 = EVP_MAC_fetch(NULL, OSSL_MAC_NAME_KMAC128, NULL);
+    EVP_MAC *kmac256 = EVP_MAC_fetch(NULL, OSSL_MAC_NAME_KMAC256, NULL);
     uint8_t seed_probe = 0;
-    if (RAND_bytes(&seed_probe, 1) != 1) return -1;
+    int rand_ok = RAND_bytes(&seed_probe, 1);
     OPENSSL_cleanse(&seed_probe, 1);
-    g_crypto_initialized = 1;
-    return 0;
+    EVP_CIPHER_free(c);
+    EVP_MD_free(md);
+    if (!c || !md || !chacha || !sha3_256 || !sha3_384 || !sha3_512 ||
+        !shake128 || !shake256 || !kmac128 || !kmac256 || rand_ok != 1) {
+        EVP_CIPHER_free(chacha);
+        EVP_MD_free(sha3_256);
+        EVP_MD_free(sha3_384);
+        EVP_MD_free(sha3_512);
+        EVP_MD_free(shake128);
+        EVP_MD_free(shake256);
+        EVP_MAC_free(kmac128);
+        EVP_MAC_free(kmac256);
+        return;
+    }
+    g_chacha20_poly1305 = chacha;
+    g_sha3_256 = sha3_256;
+    g_sha3_384 = sha3_384;
+    g_sha3_512 = sha3_512;
+    g_shake128 = shake128;
+    g_shake256 = shake256;
+    g_kmac128 = kmac128;
+    g_kmac256 = kmac256;
+    g_crypto_init_rc = 0;
+}
+
+int jam_crypto_init(void) {
+    if (!CRYPTO_THREAD_run_once(&g_crypto_once, crypto_init_once)) {
+        return -1;
+    }
+    return g_crypto_init_rc;
+}
+
+static inline int ensure_crypto_init(void) {
+    return jam_crypto_init();
 }
 
 void jam_crypto_cleanse(void *ptr, size_t len) {
@@ -1595,6 +1638,427 @@ int32_t jam_crypto_x25519_derive(
     }
     if (acc == 0u) goto done;
     memcpy(out_secret, secret, 32u);
+    rc = JAM_CRYPTO_OK;
+
+done:
+    OPENSSL_cleanse(secret, sizeof(secret));
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(priv_key);
+    EVP_PKEY_free(pub_key);
+    return rc;
+}
+
+/* ---- ChaCha20-Poly1305 AEAD (RFC 8439) ---- */
+
+int32_t jam_crypto_chacha20_poly1305_encrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t in_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (ensure_crypto_init() != 0 || !g_chacha20_poly1305) return JAM_CRYPTO_ERR_OPERATION;
+    if (!key || key_len != 32u || !nonce || nonce_len != 12u) return JAM_CRYPTO_ERR_OPERATION;
+    if (in_len > SIZE_MAX - 16u || in_len > (size_t)INT_MAX || aad_len > (size_t)INT_MAX) {
+        return JAM_CRYPTO_ERR_OPERATION;
+    }
+    if ((aad_len > 0u && !aad) || (in_len > 0u && !in)) return JAM_CRYPTO_ERR_OPERATION;
+    size_t need = in_len + 16u;
+    if (out_len) *out_len = need;
+    if (out_cap < need) return JAM_CRYPTO_ERR_BUF_TOO_SMALL;
+    if (!out) return JAM_CRYPTO_ERR_OPERATION;
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return JAM_CRYPTO_ERR_OPERATION;
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    int len = 0, flen = 0;
+
+    if (EVP_EncryptInit_ex2(ctx, g_chacha20_poly1305, NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_EncryptInit_ex2(ctx, NULL, key, nonce, NULL) != 1) {
+        goto done;
+    }
+    if (aad_len > 0u) {
+        int aad_out = 0;
+        if (EVP_EncryptUpdate(ctx, NULL, &aad_out, aad, (int)aad_len) != 1) goto done;
+    }
+    if (in_len > 0u && EVP_EncryptUpdate(ctx, out, &len, in, (int)in_len) != 1) goto done;
+    if (len < 0 || (size_t)len > in_len) goto done;
+    if (EVP_EncryptFinal_ex(ctx, out + len, &flen) != 1) goto done;
+    if (flen < 0 || (size_t)len + (size_t)flen != in_len) goto done;
+    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, out + in_len) != 1) goto done;
+    if (out_len) *out_len = need;
+    rc = JAM_CRYPTO_OK;
+
+done:
+    if (rc != JAM_CRYPTO_OK) OPENSSL_cleanse(out, need);
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+}
+
+int32_t jam_crypto_chacha20_poly1305_decrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t in_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (ensure_crypto_init() != 0 || !g_chacha20_poly1305) return JAM_CRYPTO_ERR_OPERATION;
+    if (!key || key_len != 32u || !nonce || nonce_len != 12u) return JAM_CRYPTO_ERR_OPERATION;
+    if (!in || in_len < 16u || aad_len > (size_t)INT_MAX) return JAM_CRYPTO_ERR_OPERATION;
+    if (aad_len > 0u && !aad) return JAM_CRYPTO_ERR_OPERATION;
+    size_t ct_len = in_len - 16u;
+    if (ct_len > (size_t)INT_MAX) return JAM_CRYPTO_ERR_OPERATION;
+    if (out_len) *out_len = ct_len;
+    if (out_cap < ct_len) return JAM_CRYPTO_ERR_BUF_TOO_SMALL;
+    if (ct_len > 0u && !out) return JAM_CRYPTO_ERR_OPERATION;
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return JAM_CRYPTO_ERR_OPERATION;
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    int len = 0, flen = 0;
+    uint8_t tag_copy[16];
+    uint8_t scratch[16];
+    memcpy(tag_copy, in + ct_len, 16u);
+    uint8_t *dst = ct_len > 0u ? out : scratch;
+
+    if (EVP_DecryptInit_ex2(ctx, g_chacha20_poly1305, NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_DecryptInit_ex2(ctx, NULL, key, nonce, NULL) != 1) {
+        goto done;
+    }
+    if (aad_len > 0u) {
+        int aad_out = 0;
+        if (EVP_DecryptUpdate(ctx, NULL, &aad_out, aad, (int)aad_len) != 1) goto done;
+    }
+    if (ct_len > 0u && EVP_DecryptUpdate(ctx, dst, &len, in, (int)ct_len) != 1) goto done;
+    if (len < 0 || (size_t)len > ct_len) goto done;
+    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag_copy) != 1) goto done;
+    if (EVP_DecryptFinal_ex(ctx, dst + len, &flen) != 1) goto done;
+    if (flen < 0 || (size_t)len + (size_t)flen != ct_len) goto done;
+    if (out_len) *out_len = ct_len;
+    rc = JAM_CRYPTO_OK;
+
+done:
+    if (rc != JAM_CRYPTO_OK && ct_len > 0u) OPENSSL_cleanse(out, ct_len);
+    OPENSSL_cleanse(tag_copy, sizeof(tag_copy));
+    OPENSSL_cleanse(scratch, sizeof(scratch));
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+}
+
+/* ---- SHA-3 digests & SHAKE XOF ---- */
+
+int32_t jam_crypto_sha3_digest(
+    uint32_t hash_id,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    const EVP_MD *md = NULL;
+    size_t dlen = 0u;
+    switch (hash_id) {
+    case JAM_CRYPTO_SHA3_256: md = g_sha3_256; dlen = 32u; break;
+    case JAM_CRYPTO_SHA3_384: md = g_sha3_384; dlen = 48u; break;
+    case JAM_CRYPTO_SHA3_512: md = g_sha3_512; dlen = 64u; break;
+    default: return JAM_CRYPTO_ERR_NOT_SUPPORTED;
+    }
+    if (!md || (!data && data_len > 0u)) return JAM_CRYPTO_ERR_OPERATION;
+    if (out_len) *out_len = dlen;
+    if (out_cap < dlen) return JAM_CRYPTO_ERR_BUF_TOO_SMALL;
+    if (!out) return JAM_CRYPTO_ERR_OPERATION;
+
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return JAM_CRYPTO_ERR_OPERATION;
+    static const uint8_t kEmpty = 0u;
+    unsigned int written = 0u;
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    if (EVP_DigestInit_ex2(ctx, md, NULL) == 1 &&
+        EVP_DigestUpdate(ctx, data ? data : &kEmpty, data_len) == 1 &&
+        EVP_DigestFinal_ex(ctx, out, &written) == 1 &&
+        (size_t)written == dlen) {
+        rc = JAM_CRYPTO_OK;
+    } else {
+        OPENSSL_cleanse(out, dlen);
+    }
+    EVP_MD_CTX_free(ctx);
+    return rc;
+}
+
+int32_t jam_crypto_shake_xof(
+    uint32_t xof_id,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_len)
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    const EVP_MD *md = NULL;
+    switch (xof_id) {
+    case JAM_CRYPTO_SHAKE128: md = g_shake128; break;
+    case JAM_CRYPTO_SHAKE256: md = g_shake256; break;
+    default: return JAM_CRYPTO_ERR_NOT_SUPPORTED;
+    }
+    if (!md || (!data && data_len > 0u) || out_len > (size_t)INT_MAX) {
+        return JAM_CRYPTO_ERR_OPERATION;
+    }
+    if (out_len == 0u) return JAM_CRYPTO_OK;
+    if (!out) return JAM_CRYPTO_ERR_OPERATION;
+
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return JAM_CRYPTO_ERR_OPERATION;
+    static const uint8_t kEmpty = 0u;
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    if (EVP_DigestInit_ex2(ctx, md, NULL) == 1 &&
+        EVP_DigestUpdate(ctx, data ? data : &kEmpty, data_len) == 1 &&
+        EVP_DigestFinalXOF(ctx, out, out_len) == 1) {
+        rc = JAM_CRYPTO_OK;
+    } else {
+        OPENSSL_cleanse(out, out_len);
+    }
+    EVP_MD_CTX_free(ctx);
+    return rc;
+}
+
+/* ---- KMAC128 / KMAC256 (NIST SP 800-185) ---- */
+
+int32_t jam_crypto_kmac(
+    int is_kmac256,
+    const uint8_t *key, size_t key_len,
+    const uint8_t *custom, size_t custom_len,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t *out, size_t out_len)
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    EVP_MAC *mac = is_kmac256 ? g_kmac256 : g_kmac128;
+    if (!mac) return JAM_CRYPTO_ERR_OPERATION;
+    if ((!key && key_len > 0u) || (!custom && custom_len > 0u) || (!msg && msg_len > 0u)) {
+        return JAM_CRYPTO_ERR_OPERATION;
+    }
+    if (out_len > (size_t)INT_MAX) return JAM_CRYPTO_ERR_OPERATION;
+    /* OpenSSL 3.0's EVP_MAC-KMAC enforces key_len in [4, 512] and custom_len <= 256
+     * on older 3.0 builds; return NOT_SUPPORTED so callers can run pure-Blood KMAC. */
+    if (key_len < 4u || key_len > 512u || custom_len > 256u) {
+        return JAM_CRYPTO_ERR_NOT_SUPPORTED;
+    }
+    if (out_len == 0u) return JAM_CRYPTO_OK;
+    if (!out) return JAM_CRYPTO_ERR_OPERATION;
+
+    EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(mac);
+    if (!ctx) return JAM_CRYPTO_ERR_OPERATION;
+    static const uint8_t kEmpty = 0u;
+    uint8_t custom_copy[256];
+    OSSL_PARAM params[3];
+    size_t nparams = 0u;
+    params[nparams++] = OSSL_PARAM_construct_size_t(OSSL_MAC_PARAM_SIZE, &out_len);
+    if (custom_len > 0u) {
+        memcpy(custom_copy, custom, custom_len);
+        params[nparams++] = OSSL_PARAM_construct_octet_string(
+            OSSL_MAC_PARAM_CUSTOM, custom_copy, custom_len);
+    }
+    params[nparams] = OSSL_PARAM_construct_end();
+
+    size_t written = 0u;
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    if (EVP_MAC_init(ctx, key ? key : &kEmpty, key_len, params) == 1 &&
+        EVP_MAC_update(ctx, msg ? msg : &kEmpty, msg_len) == 1 &&
+        EVP_MAC_final(ctx, out, &written, out_len) == 1 &&
+        written == out_len) {
+        rc = JAM_CRYPTO_OK;
+    } else {
+        OPENSSL_cleanse(out, out_len);
+    }
+    if (custom_len > 0u) OPENSSL_cleanse(custom_copy, custom_len);
+    EVP_MAC_CTX_free(ctx);
+    return rc;
+}
+
+/* ---- OKP-448 primitives (Ed448 / X448) ---- */
+
+int32_t jam_crypto_okp448_generate(
+    int is_x448,
+    uint8_t *out_pub, size_t pub_cap,
+    uint8_t *out_priv, size_t priv_cap)
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    size_t need = is_x448 ? 56u : 57u;
+    if (!out_pub || !out_priv) return JAM_CRYPTO_ERR_OPERATION;
+    if (pub_cap < need || priv_cap < need) return JAM_CRYPTO_ERR_BUF_TOO_SMALL;
+    int id = is_x448 ? EVP_PKEY_X448 : EVP_PKEY_ED448;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(id, NULL);
+    EVP_PKEY *pkey = NULL;
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    size_t pub_len = need, priv_len = need;
+    if (!ctx || EVP_PKEY_keygen_init(ctx) != 1 || EVP_PKEY_keygen(ctx, &pkey) != 1 || !pkey) {
+        goto done;
+    }
+    if (EVP_PKEY_get_raw_public_key(pkey, out_pub, &pub_len) != 1 || pub_len != need ||
+        EVP_PKEY_get_raw_private_key(pkey, out_priv, &priv_len) != 1 || priv_len != need) {
+        OPENSSL_cleanse(out_pub, need);
+        OPENSSL_cleanse(out_priv, need);
+        goto done;
+    }
+    rc = JAM_CRYPTO_OK;
+
+done:
+    EVP_PKEY_free(pkey);
+    EVP_PKEY_CTX_free(ctx);
+    return rc;
+}
+
+int32_t jam_crypto_okp448_pub_from_priv(
+    int is_x448,
+    const uint8_t *priv, size_t priv_len,
+    uint8_t *out_pub, size_t pub_cap)
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    size_t need = is_x448 ? 56u : 57u;
+    if (!priv || priv_len != need || !out_pub) return JAM_CRYPTO_ERR_OPERATION;
+    if (pub_cap < need) return JAM_CRYPTO_ERR_BUF_TOO_SMALL;
+    int id = is_x448 ? EVP_PKEY_X448 : EVP_PKEY_ED448;
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(id, NULL, priv, need);
+    if (!pkey) return JAM_CRYPTO_ERR_DATA;
+    size_t pub_len = need;
+    int32_t rc = (EVP_PKEY_get_raw_public_key(pkey, out_pub, &pub_len) == 1 && pub_len == need)
+        ? JAM_CRYPTO_OK
+        : JAM_CRYPTO_ERR_OPERATION;
+    if (rc != JAM_CRYPTO_OK) OPENSSL_cleanse(out_pub, need);
+    EVP_PKEY_free(pkey);
+    return rc;
+}
+
+int32_t jam_crypto_ed448_sign(
+    const uint8_t priv[57],
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t out_sig[114])
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    if (!priv || !out_sig || (!ctx && ctx_len > 0u) || (!msg && msg_len > 0u) || ctx_len > 255u) {
+        return JAM_CRYPTO_ERR_OPERATION;
+    }
+    uint8_t ctx_copy[255];
+    if (ctx_len > 0u) {
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30200000L && defined(OSSL_SIGNATURE_PARAM_CONTEXT_STRING)
+        memcpy(ctx_copy, ctx, ctx_len);
+#else
+        /* OpenSSL 3.0.x lacks OSSL_SIGNATURE_PARAM_CONTEXT_STRING; fail closed rather
+         * than silently producing an un-contextualized signature. */
+        return JAM_CRYPTO_ERR_NOT_SUPPORTED;
+#endif
+    }
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED448, NULL, priv, 57u);
+    if (!pkey) {
+        if (ctx_len > 0u) OPENSSL_cleanse(ctx_copy, ctx_len);
+        return JAM_CRYPTO_ERR_DATA;
+    }
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    int init_ok = 0;
+    if (mctx) {
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30200000L && defined(OSSL_SIGNATURE_PARAM_CONTEXT_STRING)
+        if (ctx_len > 0u) {
+            OSSL_PARAM params[3];
+            params[0] = OSSL_PARAM_construct_utf8_string(OSSL_SIGNATURE_PARAM_INSTANCE, (char *)"Ed448", 0u);
+            params[1] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, ctx_copy, ctx_len);
+            params[2] = OSSL_PARAM_construct_end();
+            init_ok = EVP_DigestSignInit_ex(mctx, NULL, NULL, NULL, NULL, pkey, params) == 1;
+        } else
+#endif
+        {
+            init_ok = EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey) == 1;
+        }
+    }
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    static const uint8_t kEmpty = 0u;
+    size_t sig_len = 114u;
+    if (init_ok && EVP_DigestSign(mctx, out_sig, &sig_len, msg ? msg : &kEmpty, msg_len) == 1 &&
+        sig_len == 114u) {
+        rc = JAM_CRYPTO_OK;
+    } else {
+        OPENSSL_cleanse(out_sig, 114u);
+    }
+    if (ctx_len > 0u) OPENSSL_cleanse(ctx_copy, ctx_len);
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+    return rc;
+}
+
+int32_t jam_crypto_ed448_verify(
+    const uint8_t pub[57],
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *sig, size_t sig_len,
+    const uint8_t *msg, size_t msg_len)
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    if (!pub || (!ctx && ctx_len > 0u) || (!msg && msg_len > 0u) || ctx_len > 255u) {
+        return JAM_CRYPTO_ERR_OPERATION;
+    }
+    if (!sig || sig_len != 114u) return 0;
+    uint8_t ctx_copy[255];
+    if (ctx_len > 0u) {
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30200000L && defined(OSSL_SIGNATURE_PARAM_CONTEXT_STRING)
+        memcpy(ctx_copy, ctx, ctx_len);
+#else
+        return JAM_CRYPTO_ERR_NOT_SUPPORTED;
+#endif
+    }
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED448, NULL, pub, 57u);
+    if (!pkey) {
+        if (ctx_len > 0u) OPENSSL_cleanse(ctx_copy, ctx_len);
+        return 0;
+    }
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    int init_ok = 0;
+    if (mctx) {
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30200000L && defined(OSSL_SIGNATURE_PARAM_CONTEXT_STRING)
+        if (ctx_len > 0u) {
+            OSSL_PARAM params[3];
+            params[0] = OSSL_PARAM_construct_utf8_string(OSSL_SIGNATURE_PARAM_INSTANCE, (char *)"Ed448", 0u);
+            params[1] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, ctx_copy, ctx_len);
+            params[2] = OSSL_PARAM_construct_end();
+            init_ok = EVP_DigestVerifyInit_ex(mctx, NULL, NULL, NULL, NULL, pkey, params) == 1;
+        } else
+#endif
+        {
+            init_ok = EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) == 1;
+        }
+    }
+    static const uint8_t kEmpty = 0u;
+    int32_t rc = 0;
+    if (init_ok && EVP_DigestVerify(mctx, sig, 114u, msg ? msg : &kEmpty, msg_len) == 1) {
+        rc = 1;
+    }
+    if (ctx_len > 0u) OPENSSL_cleanse(ctx_copy, ctx_len);
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+    return rc;
+}
+
+int32_t jam_crypto_x448_derive(
+    const uint8_t priv[56],
+    const uint8_t pub[56],
+    uint8_t out_secret[56])
+{
+    if (ensure_crypto_init() != 0) return JAM_CRYPTO_ERR_OPERATION;
+    if (!priv || !pub || !out_secret) return JAM_CRYPTO_ERR_OPERATION;
+    EVP_PKEY *priv_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_X448, NULL, priv, 56u);
+    EVP_PKEY *pub_key = EVP_PKEY_new_raw_public_key(EVP_PKEY_X448, NULL, pub, 56u);
+    EVP_PKEY_CTX *ctx = NULL;
+    uint8_t secret[56];
+    size_t slen = sizeof(secret);
+    int32_t rc = JAM_CRYPTO_ERR_OPERATION;
+    if (!priv_key || !pub_key) goto done;
+    ctx = EVP_PKEY_CTX_new_from_pkey(NULL, priv_key, NULL);
+    if (!ctx || EVP_PKEY_derive_init(ctx) != 1 ||
+        EVP_PKEY_derive_set_peer(ctx, pub_key) != 1 ||
+        EVP_PKEY_derive(ctx, secret, &slen) != 1 || slen != 56u) {
+        goto done;
+    }
+    /* RFC 7748 / WebCrypto: reject all-zero shared secrets in constant time. */
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < 56u; i++) {
+        acc |= secret[i];
+    }
+    if (acc == 0u) goto done;
+    memcpy(out_secret, secret, 56u);
     rc = JAM_CRYPTO_OK;
 
 done:
