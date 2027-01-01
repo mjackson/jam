@@ -23,6 +23,8 @@ SENTINEL_FILES: tuple[str, ...] = (
     "harness/assert.js",
     "harness/sta.js",
     "test/language/expressions/addition/S11.6.1_A1.js",
+    "test/built-ins/Temporal/prop-desc.js",
+    "test/intl402/default-locale-is-supported.js",
 )
 
 SPARSE_PATHS: tuple[str, ...] = (
@@ -37,6 +39,8 @@ SPARSE_PATHS: tuple[str, ...] = (
     "test/language/block-scope",
     "test/language/destructuring",
     "test/language/arrow-function",
+    "test/built-ins/Temporal",
+    "test/intl402",
 )
 
 
@@ -53,7 +57,7 @@ def _git(*args: str, cwd: Path | None = None) -> None:
     )
 
 
-def _is_ready(target: Path) -> bool:
+def _is_at_pinned_rev(target: Path) -> bool:
     if not (target / ".git").exists():
         return False
     proc = subprocess.run(
@@ -63,7 +67,11 @@ def _is_ready(target: Path) -> bool:
         text=True,
         check=False,
     )
-    if proc.returncode != 0 or proc.stdout.strip() != TEST262_REV:
+    return proc.returncode == 0 and proc.stdout.strip() == TEST262_REV
+
+
+def _is_ready(target: Path) -> bool:
+    if not _is_at_pinned_rev(target):
         return False
     return all((target / rel).is_file() for rel in SENTINEL_FILES)
 
@@ -84,9 +92,48 @@ def main() -> int:
         print(f"test262: missing or not at pinned rev {TEST262_REV[:12]}")
         return 1
 
+    if TEST262_DIR.is_symlink():
+        if _is_ready(TEST262_DIR):
+            print(f"test262: ready via symlink at {TEST262_DIR} ({TEST262_REV[:12]})")
+            return 0
+        print(
+            f"test262: {TEST262_DIR} is a symlink and is missing pinned rev {TEST262_REV[:12]} "
+            "or required sentinel files; refusing to mutate or delete symlink target",
+            file=sys.stderr,
+        )
+        return 1
+
     if _is_ready(TEST262_DIR):
         print(f"test262: already pinned at {TEST262_DIR} ({TEST262_REV[:12]})")
         return 0
+
+    if _is_at_pinned_rev(TEST262_DIR):
+        proc = subprocess.run(
+            ["git", "sparse-checkout", "init", "--cone"],
+            cwd=str(TEST262_DIR),
+            check=False,
+        )
+        if proc.returncode == 0:
+            proc = subprocess.run(
+                ["git", "sparse-checkout", "set", *SPARSE_PATHS],
+                cwd=str(TEST262_DIR),
+                check=False,
+            )
+        if proc.returncode == 0:
+            proc = subprocess.run(
+                ["git", "checkout", "--detach", TEST262_REV],
+                cwd=str(TEST262_DIR),
+                check=False,
+            )
+        if proc.returncode == 0 and _is_ready(TEST262_DIR):
+            print(f"test262: upgraded sparse checkout at {TEST262_DIR} ({TEST262_REV[:12]})")
+            return 0
+        print(
+            f"test262: failed to upgrade existing sparse checkout at {TEST262_DIR}; "
+            "refusing to delete it automatically",
+            file=sys.stderr,
+        )
+        return 1
 
     if TEST262_DIR.exists():
         if sys.version_info >= (3, 12):

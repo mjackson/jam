@@ -233,6 +233,60 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
             cur_tm.get("cases", []),
         )
 
+    # 4. Test262 built-ins ratchet floors + manifest entry monotonicity
+    if _git_path_exists(base_sha, "tools/test262/ratchet.json"):
+        base_tb = json.loads(_git_show_required(base_sha, "tools/test262/ratchet.json"))
+        cur_tb = _load_json(repo_root / "tools" / "test262" / "ratchet.json")
+        if cur_tb["min_total_pass_files"] < base_tb["min_total_pass_files"]:
+            errors.append(
+                f"tools/test262/ratchet.json min_total_pass_files lowered: "
+                f"{base_tb['min_total_pass_files']} -> {cur_tb['min_total_pass_files']}"
+            )
+        if cur_tb["max_xfail_files"] > base_tb["max_xfail_files"]:
+            errors.append(
+                f"tools/test262/ratchet.json max_xfail_files increased: "
+                f"{base_tb['max_xfail_files']} -> {cur_tb['max_xfail_files']}"
+            )
+        for sname, bsuite in base_tb.get("suites", {}).items():
+            csuite = cur_tb.get("suites", {}).get(sname)
+            if csuite is None:
+                errors.append(f"tools/test262/ratchet.json removed locked suite '{sname}'")
+                continue
+            if csuite["min_pass_files"] < bsuite["min_pass_files"]:
+                errors.append(
+                    f"tools/test262/ratchet.json suites.{sname}.min_pass_files lowered: "
+                    f"{bsuite['min_pass_files']} -> {csuite['min_pass_files']}"
+                )
+            if csuite["max_xfail_files"] > bsuite["max_xfail_files"]:
+                errors.append(
+                    f"tools/test262/ratchet.json suites.{sname}.max_xfail_files increased: "
+                    f"{bsuite['max_xfail_files']} -> {csuite['max_xfail_files']}"
+                )
+
+        if _git_path_exists(base_sha, "tools/test262/manifest.json"):
+            def _tb_entry_map(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+                out: dict[str, dict[str, Any]] = {}
+                for s_cfg in manifest.get("suites", {}).values():
+                    for entry in s_cfg.get("entries", []):
+                        out[str(entry.get("path", ""))] = entry
+                return out
+
+            base_tb_map = _tb_entry_map(
+                json.loads(_git_show_required(base_sha, "tools/test262/manifest.json"))
+            )
+            cur_tb_map = _tb_entry_map(_load_json(repo_root / "tools" / "test262" / "manifest.json"))
+            for path, bentry in base_tb_map.items():
+                centry = cur_tb_map.get(path)
+                if centry is None:
+                    errors.append(f"tools/test262/manifest.json removed tracked entry '{path}'")
+                    continue
+                bst = str(bentry.get("status", "skip"))
+                cst = str(centry.get("status", "skip"))
+                if WPT_STATUS_RANK.get(cst, -1) < WPT_STATUS_RANK.get(bst, 0):
+                    errors.append(
+                        f"tools/test262/manifest.json downgraded '{path}': {bst} -> {cst}"
+                    )
+
     return errors
 
 
@@ -569,12 +623,110 @@ def check_test262_ratchet(repo_root: Path, *, summary_path: Path | None = None) 
     return errors
 
 
+def _format_test262_builtins_summary_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        "## Test262 Built-ins Report",
+        "",
+        "| Suite | Pass | XFail | Skip | Fail | Time |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for s in report.get("suites", []):
+        lines.append(
+            f"| `{s.get('name', '')}` | {int(s.get('files_pass', 0))} | "
+            f"{int(s.get('files_xfail', 0))} | {int(s.get('files_skip', 0))} | "
+            f"{int(s.get('files_failed', 0))} | {int(s.get('duration_ms', 0))}ms |"
+        )
+    lines.append(
+        f"| **TOTAL** | **{int(report.get('files_pass', 0))}** | "
+        f"**{int(report.get('files_xfail', 0))}** | **{int(report.get('files_skip', 0))}** | "
+        f"**{int(report.get('files_failed', 0))}** | **{int(report.get('duration_ms', 0))}ms** |"
+    )
+    failed_entries = [
+        e for e in report.get("entries", []) if not e.get("skipped") and not e.get("ok")
+    ]
+    if failed_entries:
+        lines.append("")
+        lines.append("Failed Test262 built-ins entries:")
+        for e in failed_entries[:25]:
+            lines.append(f"- `{e.get('path', '')}`: {e.get('summary', '')}")
+    return "\n".join(lines) + "\n"
+
+
+def check_test262_builtins_ratchet(repo_root: Path, *, summary_path: Path | None = None) -> list[str]:
+    errors: list[str] = []
+    ratchet = _load_json(repo_root / "tools" / "test262" / "ratchet.json")
+    rc, report, stderr = _run_json_tool([str(repo_root / ".cache" / "jam-test262"), "--json"])
+    if not report:
+        return [f"jam-test262 failed: {stderr}"]
+    if summary_path is not None:
+        _append_summary(summary_path, _format_test262_builtins_summary_markdown(report))
+    if rc != 0 or not report.get("ok", False):
+        failed_paths = [
+            str(e.get("path", ""))
+            for e in report.get("entries", [])
+            if not e.get("skipped") and not e.get("ok")
+        ]
+        detail = f", failed_entries={failed_paths[:10]}" if failed_paths else ""
+        errors.append(
+            f"jam-test262 reported failures (rc={rc}, ok={report.get('ok')}, "
+            f"files_failed={report.get('files_failed')}, unclassified={report.get('unclassified')}{detail})"
+        )
+
+    files_pass = int(report.get("files_pass", 0))
+    files_xfail = int(report.get("files_xfail", 0))
+    if files_pass < int(ratchet["min_total_pass_files"]):
+        errors.append(
+            f"Test262 built-ins files_pass ({files_pass}) below ratchet "
+            f"min_total_pass_files ({ratchet['min_total_pass_files']})"
+        )
+    if files_xfail > int(ratchet["max_xfail_files"]):
+        errors.append(
+            f"Test262 built-ins files_xfail ({files_xfail}) above ratchet "
+            f"max_xfail_files ({ratchet['max_xfail_files']})"
+        )
+
+    by_suite = {s["name"]: s for s in report.get("suites", [])}
+    for sname, cfg in ratchet.get("suites", {}).items():
+        actual = by_suite.get(sname)
+        if actual is None:
+            errors.append(f"Test262 built-ins suite '{sname}' missing from report")
+            continue
+        if int(actual.get("files_pass", 0)) < int(cfg["min_pass_files"]):
+            errors.append(
+                f"Test262 built-ins suite '{sname}' files_pass ({actual.get('files_pass')}) "
+                f"< min_pass_files ({cfg['min_pass_files']})"
+            )
+        if int(actual.get("files_xfail", 0)) > int(cfg["max_xfail_files"]):
+            errors.append(
+                f"Test262 built-ins suite '{sname}' files_xfail ({actual.get('files_xfail')}) "
+                f"> max_xfail_files ({cfg['max_xfail_files']})"
+            )
+
+    if not errors:
+        print(
+            f"check-ratchets: Test262 built-ins ok "
+            f"(files_pass={files_pass} >= {ratchet['min_total_pass_files']}, "
+            f"files_xfail={files_xfail} <= {ratchet['max_xfail_files']})"
+        )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Jam monotonic WPT and AOT ratchets.")
     parser.add_argument("--base", default=None, help="Git ref to enforce monotonic ratchet rules against")
     parser.add_argument("--monotonic-only", action="store_true", help="Only run git --base monotonicity check")
     parser.add_argument("--test262", action="store_true", help="Also verify pinned Test262 AOT differential ratchet")
     parser.add_argument("--test262-only", action="store_true", help="Only verify pinned Test262 AOT differential ratchet")
+    parser.add_argument(
+        "--test262-builtins",
+        action="store_true",
+        help="Also verify pinned Test262 built-ins ratchet via .cache/jam-test262",
+    )
+    parser.add_argument(
+        "--test262-builtins-only",
+        action="store_true",
+        help="Only verify pinned Test262 built-ins ratchet via .cache/jam-test262",
+    )
     parser.add_argument(
         "--summary",
         default=None,
@@ -595,11 +747,15 @@ def main() -> int:
     if not args.monotonic_only:
         if args.test262_only:
             errors.extend(check_test262_ratchet(repo_root, summary_path=summary_path))
+        elif args.test262_builtins_only:
+            errors.extend(check_test262_builtins_ratchet(repo_root, summary_path=summary_path))
         else:
             errors.extend(check_wpt_ratchet(repo_root, summary_path=summary_path))
             errors.extend(check_aot_ratchet(repo_root, summary_path=summary_path))
             if args.test262:
                 errors.extend(check_test262_ratchet(repo_root, summary_path=summary_path))
+            if args.test262_builtins:
+                errors.extend(check_test262_builtins_ratchet(repo_root, summary_path=summary_path))
 
     if errors:
         for err in errors:

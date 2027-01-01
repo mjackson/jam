@@ -7,8 +7,8 @@ export BLOOD_CC := $(CURDIR)/scripts/blood-cc-macos.sh
 export BLOOD_LD := $(CURDIR)/scripts/blood-ld-macos.sh
 endif
 
-PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
-SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance
+PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance jam_test262
+SAN_PKGS = jam_web jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance jam_test262
 
 # Map workspace package names (mirroring workspace.blood) to package directories
 # so `make test-pkg` / `make test-pkg-san` run only depth-0 Direct tests in the
@@ -25,9 +25,10 @@ PKG_DIR_jam_bench           = tools/bench
 PKG_DIR_jam_bundle_test     = tools/bundle_test
 PKG_DIR_jam_ts_conformance  = tools/ts_conformance
 PKG_DIR_jam_aot_conformance = tools/aot_conformance
+PKG_DIR_jam_test262         = tools/test262
 PKG_TEST_TARGETS            = $(foreach p,$(PKG),$(or $(PKG_DIR_$(p)),$(p)))
 
-.PHONY: test test-unit test-san test-asan test-ubsan test-pkg test-pkg-san verify verify-full test-apps test-release-e2e bundle-test-build build bench-build bench check check-c check-ratchets check-test262-ratchet check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
+.PHONY: test test-unit test-san test-asan test-ubsan test-pkg test-pkg-san verify verify-full test-apps test-release-e2e bundle-test-build build bench-build bench check check-c check-ratchets check-test262-ratchet check-size gen-builtins-build gen-builtins check-builtins wpt-fixtures wpt-build wpt wpt-report test262-fixtures test262-builtins-build test262-builtins ts-conformance-build ts-scanner ts-corpus ts-transpile ts-upstream aot-conformance-build aot-conformance aot-conformance-report aot-scorecard aot-fuzz aot-test262 lint clean changes-validate changes-preview package
 
 .cache/wpt/resources/testharness.js:
 	python3 scripts/setup_wpt.py
@@ -87,6 +88,13 @@ aot-fuzz: aot-conformance-build
 
 test262-fixtures:
 	python3 scripts/setup_test262.py
+
+test262-builtins-build:
+	mkdir -p .cache
+	$(BLOOD) build jam_test262.main -o .cache/jam-test262
+
+test262-builtins: test262-builtins-build test262-fixtures
+	./.cache/jam-test262 $(TEST262_ARGS)
 
 aot-test262: aot-conformance-build test262-fixtures
 	./.cache/jam-aot-conformance --manifest tools/aot_conformance/test262_manifest.json --no-drift $(AOT_TEST262_ARGS)
@@ -186,4 +194,4 @@ check-size:
 	python3 scripts/check_binary_size.py
 
 clean:
-	rm -f ./jam .cache/jam-dev .cache/jam-dev.stamp .cache/jam-dev.lock .cache/jam-release .cache/jam-release.stamp .cache/jam-release.lock .cache/jam-builtins.stamp .cache/jam-wpt .cache/jam-gen-builtins .cache/jam-gen-builtins.stamp .cache/jam-gen-builtins.lock .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance .cache/jam-aot-conformance .cache/.jam-*.tmp
+	rm -f ./jam .cache/jam-dev .cache/jam-dev.stamp .cache/jam-dev.lock .cache/jam-release .cache/jam-release.stamp .cache/jam-release.lock .cache/jam-builtins.stamp .cache/jam-wpt .cache/jam-gen-builtins .cache/jam-gen-builtins.stamp .cache/jam-gen-builtins.lock .cache/jam-bench .cache/jam-bundle-test .cache/jam-ts-conformance .cache/jam-aot-conformance .cache/jam-test262 .cache/.jam-*.tmp
