@@ -271,11 +271,13 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="Check that tests/apps npm dependencies are installed and exit.",
     )
+    cpu_count = os.cpu_count() or 2
+    default_jobs = 1 if cpu_count < 3 else min(3, max(2, cpu_count // 2))
     parser.add_argument(
         "--jobs",
         type=int,
-        default=max(1, min(os.cpu_count() or 2, 4)),
-        help="Max parallel workers for running independent test apps (default: min(cpus, 4)).",
+        default=default_jobs,
+        help="Max parallel workers for running independent test apps (default: 2 on 3-5 CPUs, 3 on 6+ CPUs).",
     )
     args = parser.parse_args(argv)
     if args.app is not None and not args.app:
