@@ -435,11 +435,20 @@ static void release_zygote_qjs(void) {
     }
 }
 
+static void ignore_sigchld_nocldwait(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NOCLDWAIT;
+    (void)sigaction(SIGCHLD, &sa, NULL);
+}
+
 int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     if (!out_has_ns || out_cap < 1u) {
         return -1;
     }
-    signal(SIGCHLD, SIG_IGN);
+    ignore_sigchld_nocldwait();
     signal(SIGPIPE, SIG_IGN);
     struct rlimit zero_lim;
     zero_lim.rlim_cur = 0;
@@ -478,6 +487,8 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
 }
 
 int32_t jam_zygote_prewarm_qjs(void) {
+    /* On macOS/XNU, fork() clears SA_NOCLDWAIT even with SIG_IGN; re-arm it in qjs_sub_pid. */
+    ignore_sigchld_nocldwait();
     if (g_zygote_qjs_ctx) return 0;
     if (jam_crypto_init() != 0) return -1;
     release_zygote_qjs();
