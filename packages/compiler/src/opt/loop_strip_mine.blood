@@ -154,19 +154,101 @@ priv fn opt_sm_loop_is_innermost(loops: Vec<OptCfgLoop>, idx: u64) -> bool {
     true
 }
 
-priv fn opt_sm_enclosing_has_check(f: SsaFunc, loops: Vec<OptCfgLoop>, idx: u64) -> bool {
+/// Verify that the induced subgraph of `outer.body_set` contains no cycle
+/// avoiding every `CheckInterrupt` block (treating `lp` as a single pass-through
+/// node to its exits inside `outer.body_set`). Guarantees that an elided inner
+/// loop cannot be re-entered via an irreducible cycle without polling.
+priv fn opt_sm_no_unchecked_enclosing_cycle(
+    f: SsaFunc,
+    cfg: OptCfg,
+    outer: OptCfgLoop,
+    lp: OptCfgLoop,
+) -> bool {
+    let lp_exits: Vec<u64> = []
+    for bi in lp.body_idxs {
+        for s in cfg.norm_succs[bi] {
+            if !lp.body_set.contains(s) && outer.body_set.contains(s) {
+                opt_cfg_add_unique_u64(mut lp_exits, s)
+            }
+        }
+    }
+    // 0 = unvisited, 1 = on stack, 2 = done.
+    let color: Map<u64, u8> = Map.new()
+    for start in outer.body_idxs {
+        if lp.body_set.contains(start) && start != lp.header_idx { continue }
+        if color.lookup(start) is .Some(_) { continue }
+        let stack: Vec<(u64, bool)> = [(start, false)]
+        while !stack.is_empty() {
+            let (u, expanded) = stack.pop() ?? (0u64, true)
+            if expanded {
+                color.insert(u, 2u8)
+                continue
+            }
+            if color.lookup(u) is .Some(c) {
+                if c == 1u8 { return false }
+                continue
+            }
+            if u != lp.header_idx && opt_sm_block_has_check(f.blocks[u]) {
+                color.insert(u, 2u8)
+                continue
+            }
+            color.insert(u, 1u8)
+            stack.push((u, true))
+            let nexts: Vec<u64> = if u == lp.header_idx { lp_exits.clone() } else { cfg.norm_succs[u].clone() }
+            for v in nexts {
+                if !outer.body_set.contains(v) { continue }
+                if lp.body_set.contains(v) && v != lp.header_idx { continue }
+                if v != lp.header_idx && opt_sm_block_has_check(f.blocks[v]) { continue }
+                match color.lookup(v) {
+                    .Some(1u8) => return false,
+                    .Some(_) => {},
+                    .None => stack.push((v, false)),
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn opt_sm_find_checked_immediate_enclosing(
+    f: SsaFunc,
+    cfg: OptCfg,
+    loops: Vec<OptCfgLoop>,
+    idx: u64,
+    elided_trips_by_outer: Map<u64, i64>,
+    trips: i64,
+) -> Option<u64> {
     let lp = loops[idx]
+    let best_idx: Option<u64> = .None
+    let best_sz: u64 = 0u64
+    let tie = false
     for j in 0..loops.len() {
         if j == idx { continue }
         let other = loops[j]
-        if other.header_idx != lp.header_idx
-            && other.body_set.contains(lp.header_idx)
-            && opt_sm_block_has_check(f.blocks[other.header_idx])
-        {
-            return true
+        if other.header_idx == lp.header_idx || !other.body_set.contains(lp.header_idx) {
+            continue
+        }
+        let sz = other.body_set.len()
+        if best_idx is .None || sz < best_sz {
+            best_idx = .Some(j)
+            best_sz = sz
+            tie = false
+        } else if sz == best_sz {
+            tie = true
         }
     }
-    false
+    if tie { return .None }
+    let oj = best_idx ?? return .None
+    let outer = loops[oj]
+    if !outer.is_reducible || !outer.has_outside_entry { return .None }
+    if !opt_cfg_dom_has(cfg, lp.header_idx, outer.header_idx) { return .None }
+    if !cfg.exc_preds[outer.header_idx].is_empty() { return .None }
+    if !opt_sm_block_has_check(f.blocks[outer.header_idx]) { return .None }
+    if !opt_sm_no_unchecked_enclosing_cycle(f, cfg, outer, lp) { return .None }
+    let outer_h_id = f.blocks[outer.header_idx].id
+    let already = elided_trips_by_outer.lookup(outer_h_id) ?? 0
+    if already + trips > OPT_SM_CHUNK_I64 { return .None }
+    .Some(outer_h_id)
 }
 
 priv fn opt_sm_collect_outside_preds(cfg: OptCfg, lp: OptCfgLoop) -> Vec<u64> {
@@ -375,48 +457,50 @@ priv fn opt_sm_const_step(vidx: OptSmValIndex, latch_arg: u64, iv_val: u64) -> O
     }
 }
 
-priv fn opt_sm_check_bounded_trip(start: i64, limit: i64, step: i64, op: SsaBinOp) -> bool {
-    if step == 0 { return false }
+/// Returns `.Some(exact_trips)` when the loop is statically bounded to `<= 2048`
+/// trips without signed `i32` overflow, or `.None` otherwise.
+priv fn opt_sm_check_bounded_trip(start: i64, limit: i64, step: i64, op: SsaBinOp) -> Option<i64> {
+    if step == 0 { return .None }
     if step > 0 {
         match op {
             .Lt => {
-                if start >= limit { return true }
+                if start >= limit { return .Some(0) }
                 let diff = limit - start
                 let trips = (diff + step - 1) / step
-                if trips > OPT_SM_CHUNK_I64 { return false }
+                if trips > OPT_SM_CHUNK_I64 { return .None }
                 let final_iv = start + trips * step
-                final_iv <= OPT_SM_I32_MAX_I64
+                if final_iv <= OPT_SM_I32_MAX_I64 { .Some(trips) } else { .None }
             },
             .Le => {
-                if start > limit { return true }
+                if start > limit { return .Some(0) }
                 let diff = limit - start
                 let trips = diff / step + 1
-                if trips > OPT_SM_CHUNK_I64 { return false }
+                if trips > OPT_SM_CHUNK_I64 { return .None }
                 let final_iv = start + trips * step
-                final_iv <= OPT_SM_I32_MAX_I64
+                if final_iv <= OPT_SM_I32_MAX_I64 { .Some(trips) } else { .None }
             },
-            _ => false,
+            _ => .None,
         }
     } else {
         let abs_step = -step
         match op {
             .Gt => {
-                if start <= limit { return true }
+                if start <= limit { return .Some(0) }
                 let diff = start - limit
                 let trips = (diff + abs_step - 1) / abs_step
-                if trips > OPT_SM_CHUNK_I64 { return false }
+                if trips > OPT_SM_CHUNK_I64 { return .None }
                 let final_iv = start - trips * abs_step
-                final_iv >= OPT_SM_I32_MIN_I64
+                if final_iv >= OPT_SM_I32_MIN_I64 { .Some(trips) } else { .None }
             },
             .Ge => {
-                if start < limit { return true }
+                if start < limit { return .Some(0) }
                 let diff = start - limit
                 let trips = diff / abs_step + 1
-                if trips > OPT_SM_CHUNK_I64 { return false }
+                if trips > OPT_SM_CHUNK_I64 { return .None }
                 let final_iv = start - trips * abs_step
-                final_iv >= OPT_SM_I32_MIN_I64
+                if final_iv >= OPT_SM_I32_MIN_I64 { .Some(trips) } else { .None }
             },
-            _ => false,
+            _ => .None,
         }
     }
 }
@@ -535,6 +619,7 @@ priv fn opt_sm_try_case_a(
     vidx: OptSmValIndex,
     hdr: OptSmHeaderInfo,
     outside_preds: Vec<u64>,
+    mut elided_trips_by_outer: Map<u64, i64>,
     mut stats: OptLoopStripMineStats,
 ) -> bool {
     let lp = loops[loop_idx]
@@ -606,12 +691,13 @@ priv fn opt_sm_try_case_a(
         }
     }
     let step_i64 = step_opt ?? return false
-    if !opt_sm_check_bounded_trip(start_i32.to_i64(), limit_i32.to_i64(), step_i64, eff_op) {
-        return false
-    }
+    let trips = opt_sm_check_bounded_trip(start_i32.to_i64(), limit_i32.to_i64(), step_i64, eff_op) ?? return false
 
-    let need_preheader = !opt_sm_enclosing_has_check(f, loops, loop_idx)
-    if need_preheader {
+    let skip_outer_opt = opt_sm_find_checked_immediate_enclosing(f, cfg, loops, loop_idx, elided_trips_by_outer, trips)
+    if skip_outer_opt is .Some(outer_h_id) {
+        let prev = elided_trips_by_outer.lookup(outer_h_id) ?? 0
+        elided_trips_by_outer.insert(outer_h_id, prev + trips)
+    } else {
         if outside_preds.len() == 1u64
             && cfg.norm_succs[outside_preds[0]].len() == 1u64
             && cfg.exc_succs[outside_preds[0]].is_empty()
@@ -725,6 +811,12 @@ priv fn opt_sm_try_case_b(
     }
     if removed_checks == 0u64 { return false }
     if opt_sm_val_used_outside_header_term(f, h_idx, hdr.cond_val) { return false }
+    for a in hdr.body_args {
+        if a == hdr.cond_val { return false }
+    }
+    for a in hdr.exit_args {
+        if a == hdr.cond_val { return false }
+    }
     if hdr.guard_idx is .Some(_) {
         // Ensure `cmp_val` is used only by the unwrapped header TypeGuard.
         for bi in 0..f.blocks.len() {
@@ -906,6 +998,7 @@ priv fn opt_sm_try_case_b(
 priv fn opt_sm_func(mut f: SsaFunc, mut stats: OptLoopStripMineStats) {
     if f.blocks.is_empty() { return }
     let processed_headers: Set<u64> = Set.new()
+    let elided_trips_by_outer: Map<u64, i64> = Map.new()
     let max_iters = f.blocks.len() + 1u64
     let iter: u64 = 0u64
     while iter < max_iters {
@@ -978,7 +1071,7 @@ priv fn opt_sm_func(mut f: SsaFunc, mut stats: OptLoopStripMineStats) {
             }
 
             // Try Case A (small statically bounded inner loop <= 2048 trips).
-            if opt_sm_try_case_a(mut f, cfg, loops, li, vidx, hdr, outside_preds, mut stats) {
+            if opt_sm_try_case_a(mut f, cfg, loops, li, vidx, hdr, outside_preds, mut elided_trips_by_outer, mut stats) {
                 break true
             }
             // Try Case B (general counted loop -> 2-level strip-mined chunk loop).
