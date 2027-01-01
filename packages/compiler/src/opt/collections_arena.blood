@@ -117,12 +117,30 @@ priv fn opt_col_join_key_kind(cur: u8, next: u8) -> u8 {
 
 fn opt_col_module_has_web_ctor(m: SsaModule, catalog: IntrinsicCatalog) -> bool {
     for f in m.functions {
+        let strs: Set<u64> = Set.new()
+        let url_ctors: Set<u64> = Set.new()
         for b in f.blocks {
             for inst in b.insts {
-                if inst is .IntrinsicCall { intrinsic_id, .. } {
-                    if opt_col_web_ctor_kind(catalog, intrinsic_id) != ARENA_WEB_NONE {
-                        return true
-                    }
+                match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() && m.strings[str_id] == "URL" {
+                            strs.insert(dst)
+                        }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if opt_col_web_ctor_kind(catalog, intrinsic_id) != ARENA_WEB_NONE {
+                            return true
+                        }
+                        if intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 && strs.contains(args[0]) {
+                            url_ctors.insert(dst)
+                        }
+                    },
+                    .Construct { ctor, args, .. } => {
+                        if url_ctors.contains(ctor) && (args.len() == 1u64 || args.len() == 2u64) {
+                            return true
+                        }
+                    },
+                    _ => {},
                 }
             }
         }
@@ -130,15 +148,309 @@ fn opt_col_module_has_web_ctor(m: SsaModule, catalog: IntrinsicCatalog) -> bool 
     false
 }
 
+priv fn opt_col_lower_arena_construct_urls(
+    m: SsaModule,
+    mut f: SsaFunc,
+    catalog: IntrinsicCatalog,
+    val_tv: Map<u64, SsaTypedVal>,
+    c: OptColConstraints,
+    mut next_val: u64,
+    mut stats: OptCollectionsStats,
+) {
+    let url_str_vals: Set<u64> = Set.new()
+    let url_ctor_vals: Set<u64> = Set.new()
+    let ctor_def: Map<u64, u64> = Map.new()
+    let cand_urls: Vec<u64> = []
+    let cand_url_set: Set<u64> = Set.new()
+    let sp_to_url: Map<u64, u64> = Map.new()
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+
+    // 1. Collect `new URL(url[, base])` Construct sites (stable global `URL`).
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .ConstStr { dst, str_id } => {
+                    if str_id < m.strings.len() && m.strings[str_id] == "URL" {
+                        url_str_vals.insert(dst)
+                    }
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 && url_str_vals.contains(args[0]) {
+                        url_ctor_vals.insert(dst)
+                    }
+                },
+                .Construct { dst, ctor, args, .. } => {
+                    if url_ctor_vals.contains(ctor) && (args.len() == 1u64 || args.len() == 2u64) {
+                        if !c.rc_free_vals.contains(dst) && !c.rc_dup_vals.contains(dst)
+                            && !c.ret_used_vals.contains(dst) && c.edge_reqs.lookup(dst) is .None
+                        {
+                            cand_urls.push(dst)
+                            cand_url_set.insert(dst)
+                            ctor_def.insert(dst, ctor)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if cand_urls.is_empty() { return }
+
+    // 2. Collect `u.searchParams` alias sites.
+    let disq: Set<u64> = Set.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .IcGet { dst, obj, name_id, .. } => {
+                    if cand_url_set.contains(obj) && name_id < m.strings.len() && m.strings[name_id] == "searchParams" {
+                        if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst)
+                            || c.ret_used_vals.contains(dst) || c.edge_reqs.lookup(dst) is .Some(_)
+                        {
+                            disq.insert(obj)
+                        } else {
+                            sp_to_url.insert(dst, obj)
+                        }
+                    }
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id < OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 && cand_url_set.contains(args[0]) {
+                        if intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
+                            if !desc.is_static && desc.receiver == "URL" && desc.method == "searchParams" {
+                                if c.rc_free_vals.contains(dst) || c.rc_dup_vals.contains(dst)
+                                    || c.ret_used_vals.contains(dst) || c.edge_reqs.lookup(dst) is .Some(_)
+                                {
+                                    disq.insert(args[0])
+                                } else {
+                                    sp_to_url.insert(dst, args[0])
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // 3. Validate every use of every candidate `u` and every `u.searchParams` alias.
+    let url_uses_field: Map<u64, i32> = Map.new()
+    let sp_get_calls: Map<u64, (u64, u64)> = Map.new() // call_dst -> (url_val, key_val)
+    let drop_sp_defs: Set<u64> = Set.new()
+
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .IcGet { dst, obj, name_id, .. } => {
+                    if cand_url_set.contains(obj) {
+                        if name_id >= m.strings.len() {
+                            disq.insert(obj)
+                        } else {
+                            let nm = m.strings[name_id]
+                            if nm == "searchParams" {
+                                drop_sp_defs.insert(dst)
+                            } else if opt_col_url_field_id(nm) is .Some(fid) {
+                                url_uses_field.insert(dst, fid)
+                            } else {
+                                disq.insert(obj)
+                            }
+                        }
+                    } else if sp_to_url.lookup(obj) is .Some(u) {
+                        disq.insert(u)
+                    }
+                },
+                .IcCallMethod { dst, recv, name_id, args, .. } => {
+                    for a in args {
+                        if cand_url_set.contains(a) { disq.insert(a) }
+                        if sp_to_url.lookup(a) is .Some(u) { disq.insert(u) }
+                    }
+                    if cand_url_set.contains(recv) {
+                        disq.insert(recv)
+                    } else if sp_to_url.lookup(recv) is .Some(u) {
+                        if name_id < m.strings.len() && m.strings[name_id] == "get" && args.len() == 1u64
+                            && opt_col_is_proven_str_tv(val_tv.lookup(args[0]) ?? dyn_tv)
+                        {
+                            sp_get_calls.insert(dst, (u, args[0]))
+                        } else {
+                            disq.insert(u)
+                        }
+                    }
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    let any_u = false
+                    for a in args {
+                        if cand_url_set.contains(a) { any_u = true }
+                        if sp_to_url.lookup(a) is .Some(_) { any_u = true }
+                    }
+                    if any_u {
+                        if args.is_empty() || intrinsic_id >= OPT_COL_INTR_GLOBAL_GET {
+                            for a in args {
+                                if cand_url_set.contains(a) { disq.insert(a) }
+                                if sp_to_url.lookup(a) is .Some(u) { disq.insert(u) }
+                            }
+                        } else {
+                            for ai in 1u64..args.len() {
+                                if cand_url_set.contains(args[ai]) { disq.insert(args[ai]) }
+                                if sp_to_url.lookup(args[ai]) is .Some(u) { disq.insert(u) }
+                            }
+                            let recv = args[0]
+                            let desc_opt = intrinsic_by_id(catalog, IntrinsicId { id: intrinsic_id })
+                            if cand_url_set.contains(recv) {
+                                if desc_opt is .Some(desc) && !desc.is_static && desc.receiver == "URL" && args.len() == 1u64 {
+                                    if desc.method == "searchParams" {
+                                        drop_sp_defs.insert(dst)
+                                    } else if opt_col_url_field_id(desc.method) is .Some(fid) {
+                                        url_uses_field.insert(dst, fid)
+                                    } else {
+                                        disq.insert(recv)
+                                    }
+                                } else {
+                                    disq.insert(recv)
+                                }
+                            } else if sp_to_url.lookup(recv) is .Some(u) {
+                                if desc_opt is .Some(desc) && !desc.is_static && desc.receiver == "URLSearchParams"
+                                    && desc.method == "get" && args.len() == 2u64
+                                    && opt_col_is_proven_str_tv(val_tv.lookup(args[1]) ?? dyn_tv)
+                                {
+                                    sp_get_calls.insert(dst, (u, args[1]))
+                                } else {
+                                    disq.insert(u)
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for v in uses {
+                        if cand_url_set.contains(v) { disq.insert(v) }
+                        if sp_to_url.lookup(v) is .Some(u) { disq.insert(u) }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(blk.term, mut tuses)
+        for v in tuses {
+            if cand_url_set.contains(v) { disq.insert(v) }
+            if sp_to_url.lookup(v) is .Some(u) { disq.insert(u) }
+        }
+    }
+
+    let survived: Set<u64> = Set.new()
+    for u in cand_urls {
+        if !disq.contains(u) {
+            survived.insert(u)
+            stats.web_objs_tiered_arena += 1u64
+        }
+    }
+    if survived.is_empty() { return }
+
+    // 4. Rewrite surviving Construct sites, field reads, and searchParams.get calls.
+    let drop_ctors: Set<u64> = Set.new()
+    let ctor_other_use: Set<u64> = Set.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .Construct { dst, ctor, args, .. } {
+                if survived.contains(dst) {
+                    for a in args {
+                        if url_ctor_vals.contains(a) { ctor_other_use.insert(a) }
+                    }
+                    continue
+                }
+                if url_ctor_vals.contains(ctor) { ctor_other_use.insert(ctor) }
+                for a in args {
+                    if url_ctor_vals.contains(a) { ctor_other_use.insert(a) }
+                }
+            } else {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for v in uses {
+                    if url_ctor_vals.contains(v) { ctor_other_use.insert(v) }
+                }
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(blk.term, mut tuses)
+        for v in tuses {
+            if url_ctor_vals.contains(v) { ctor_other_use.insert(v) }
+        }
+    }
+    for u in survived.items_view() {
+        if ctor_def.lookup(u) is .Some(cv) && !ctor_other_use.contains(cv)
+            && !c.rc_free_vals.contains(cv) && !c.rc_dup_vals.contains(cv)
+            && !c.ret_used_vals.contains(cv) && c.edge_reqs.lookup(cv) is .None
+        {
+            drop_ctors.insert(cv)
+        }
+    }
+
+    for bi in 0u64..f.blocks.len() {
+        let out_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if drop_ctors.contains(d) { continue }
+                if drop_sp_defs.contains(d) {
+                    if sp_to_url.lookup(d) is .Some(u) && survived.contains(u) {
+                        continue
+                    }
+                }
+            }
+            if inst is .Construct { dst, args, .. } && survived.contains(dst) {
+                let unboxed_tv = SsaTypedVal { ty: .WebObj { kind: .Url }, prov: .Proven, rc: .Unboxed }
+                out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_URL_NEW, args: args.clone(), tv: unboxed_tv })
+                continue
+            }
+            if inst is .IcGet { dst, obj, tv, .. } && survived.contains(obj) {
+                if url_uses_field.lookup(dst) is .Some(fid) {
+                    let fv = next_val; next_val += 1u64
+                    out_insts.push(.ConstI32 { dst: fv, val: fid })
+                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_URL_GET, args: [obj, fv], tv })
+                    continue
+                }
+            }
+            if inst is .IcCallMethod { dst, tv, .. } {
+                if sp_get_calls.lookup(dst) is .Some((u, key)) && survived.contains(u) {
+                    let fv = next_val; next_val += 1u64
+                    out_insts.push(.ConstI32 { dst: fv, val: -1 })
+                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_URL_GET, args: [u, fv, key], tv })
+                    continue
+                }
+            }
+            if inst is .IntrinsicCall { dst, args, tv, .. } {
+                if !args.is_empty() && survived.contains(args[0]) {
+                    if url_uses_field.lookup(dst) is .Some(fid) {
+                        let fv = next_val; next_val += 1u64
+                        out_insts.push(.ConstI32 { dst: fv, val: fid })
+                        out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_URL_GET, args: [args[0], fv], tv })
+                        continue
+                    }
+                }
+                if sp_get_calls.lookup(dst) is .Some((u, key)) && survived.contains(u) {
+                    let fv = next_val; next_val += 1u64
+                    out_insts.push(.ConstI32 { dst: fv, val: -1 })
+                    out_insts.push(.IntrinsicCall { dst, intrinsic_id: SSA_INTR_ARENA_URL_GET, args: [u, fv, key], tv })
+                    continue
+                }
+            }
+            out_insts.push(inst.clone())
+        }
+        f.blocks[bi].insts = move out_insts
+    }
+    f.next_val = next_val
+}
+
 fn opt_col_lower_arena_web_collections(
     m: SsaModule,
     mut f: SsaFunc,
     catalog: IntrinsicCatalog,
     esc_db: EscapeDb,
+    url_global_stable: bool,
     mut stats: OptCollectionsStats,
 ) {
-    // Never lower inside async/generator functions (suspend frames live on QuickJS heap).
-    if f.is_async || f.is_generator { return }
+    // Never lower inside generators or functions with suspend points (frames live on QuickJS heap).
+    // Async functions with zero awaits/yields execute synchronously inside jam_worker_fetch.
+    if f.is_generator { return }
     let has_suspend = for b in f.blocks {
         let hit = for inst in b.insts {
             if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } { break true }
@@ -268,7 +580,13 @@ fn opt_col_lower_arena_web_collections(
             }
         }
     }
-    if roots.is_empty() { return }
+    if url_global_stable {
+        opt_col_lower_arena_construct_urls(m, mut f, catalog, val_tv, c, mut next_val, mut stats)
+    }
+    if roots.is_empty() {
+        f.next_val = next_val
+        return
+    }
 
     // 2. Propagate Map.set / Set.add chained `this` aliases (to check if chained return escapes!).
     let alias_changed = true
