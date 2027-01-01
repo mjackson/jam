@@ -1682,6 +1682,8 @@ JS_EXTERN JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst
 JS_EXTERN int JS_AotIcSetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len, JSValueConst val);
 JS_EXTERN JSValue JS_AotIcGet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name);
 JS_EXTERN int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, JSValueConst val);
+JS_EXTERN JSValue JS_AotIcCallMethodLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, size_t name_len, int argc, JSValueConst *argv);
+JS_EXTERN int JS_AotIcCallMethodFastLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, size_t name_len, int argc, JSValueConst *argv, JSValue *out_res, JSValue *out_fn);
 JS_EXTERN JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv);
 JS_EXTERN JSValue JS_AotObjectNew(JSContext *ctx, const JSAotShapeDesc *shape_desc);
 JS_EXTERN void *JS_AotGetCachedShape(JSContext *ctx, uint32_t shape_id);

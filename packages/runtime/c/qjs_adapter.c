@@ -2782,12 +2782,22 @@ static uint64_t aot_call_extracted(JamRequestCtx *req, JSContext *c, JSValueCons
 }
 uint64_t jam_qjs_bridge_aot_ic_call_method(JamRequestCtx *req, uint32_t site_id, uint64_t recv, const uint8_t *name, uint64_t name_len, uint32_t argc, const uint64_t *argv) {
     if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx) return JAM_DEOPT_SENTINEL;
-    JSContext *c = req->qjs_ctx->ctx; JSValue fn = JS_AotIcGetLen(c, aot_slot(req, site_id), lookup_jsval(req->qjs_ctx, recv), (const char *)name, (size_t)name_len);
-    if (JS_IsException(fn)) { aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; }
-    int h = 0; uint64_t r = aot_call_extracted(req, c, fn, recv, argc, argv, &h); if (h) { JS_FreeValue(c, fn); return r; }
-    if (argc && (!argv || argc > 65535u)) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
-    JSValue sa[8], *hp = NULL; JSValueConst *ja = aot_san_argv(argc, argv, sa, &hp); if (argc && !ja) { JS_FreeValue(c, fn); return JAM_DEOPT_SENTINEL; }
-    JSValue v = JS_AotCall(c, fn, lookup_jsval(req->qjs_ctx, recv), (int)argc, ja); JS_FreeValue(c, fn); free(hp); return aot_ret(req, v);
+    if (argc && (!argv || argc > 65535u)) return JAM_DEOPT_SENTINEL;
+    JSContext *c = req->qjs_ctx->ctx;
+    JSValueConst jrecv = lookup_jsval(req->qjs_ctx, recv);
+    JSValue sa[8], *hp = NULL;
+    JSValueConst *ja = aot_san_argv(argc, argv, sa, &hp);
+    if (argc && !ja) return JAM_DEOPT_SENTINEL;
+    JSValue fast_res = JS_UNDEFINED, fn = JS_UNDEFINED;
+    if (JS_AotIcCallMethodFastLen(c, aot_slot(req, site_id), jrecv, (const char *)name, (size_t)name_len, (int)argc, ja, &fast_res, &fn)) {
+        free(hp);
+        return aot_ret(req, fast_res);
+    }
+    if (JS_IsException(fn)) { free(hp); aot_capture_exc(req); return (uint64_t)JS_UNDEFINED; }
+    int h = 0; uint64_t r = aot_call_extracted(req, c, fn, recv, argc, argv, &h);
+    if (h) { JS_FreeValue(c, fn); free(hp); return r; }
+    JSValue v = JS_AotCall(c, fn, jrecv, (int)argc, ja);
+    JS_FreeValue(c, fn); free(hp); return aot_ret(req, v);
 }
 uint64_t jam_qjs_bridge_aot_obj_new(JamRequestCtx *req, uint32_t shape_id) {
     if (!req || !req->qjs_ctx || !req->qjs_ctx->ctx || !req->shape_table || shape_id >= req->shape_count) return JAM_DEOPT_SENTINEL;
