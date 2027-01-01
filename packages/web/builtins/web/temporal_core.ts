@@ -37,7 +37,7 @@
   const _strSlice = W.strSlice;
   const _strIndexOf = W.strIndexOf;
   const _taSet = W.taSet;
-  const _taSubarray = W.taSubarray;
+  const _taByteLength = W.taByteLength;
   const _dateGetTime = W.dateGetTime;
   const _encodeUtf16Le = W.encodeUtf16Le;
   const _decodeUtf8Slice = W.decodeUtf8Slice;
@@ -197,6 +197,9 @@
   }
 
   function packI128(v: bigint, buf: Uint8Array, off: number): void {
+    if (v < -_bi127m || v >= _bi127m) {
+      throw new _RangeError("I128 value out of range");
+    }
     let u = v < _bi0 ? v + _bi128m : v;
     for (let i = 0; i < 16; i++) {
       buf[off + i] = _Number(u & _bi255);
@@ -242,9 +245,10 @@
   }
 
   function packStrBytes(bytes: Uint8Array, buf: Uint8Array, off: number): number {
-    packU32(bytes.byteLength, buf, off);
-    if (bytes.byteLength > 0) _taSet(_taSubarray(buf, off + 4, off + 4 + bytes.byteLength), bytes);
-    return off + 4 + bytes.byteLength;
+    const len = _taByteLength(bytes);
+    packU32(len, buf, off);
+    if (len > 0) _taSet(buf, bytes, off + 4);
+    return off + 4 + len;
   }
 
   function unpackStr(buf: Uint8Array, off: number): any {
@@ -509,6 +513,27 @@
 
   function roundI128(v: bigint, incNs: bigint, mode: number): bigint {
     if (incNs === _bi1) return v;
+    if (incNs >= _bi64m) {
+      const q = v / incNs;
+      const r = v % incNs;
+      if (r === _bi0) return v;
+      const neg = r < _bi0;
+      const absR = neg ? -r : r;
+      const compl = incNs - absR;
+      const cmpHalf = absR < compl ? -1 : absR > compl ? 1 : 0;
+      const qOdd = (q & _bi1) !== _bi0;
+      let away = false;
+      if (mode === 0) away = !neg;
+      else if (mode === 1) away = neg;
+      else if (mode === 2) away = true;
+      else if (mode === 3) away = false;
+      else if (mode === 4) away = cmpHalf > 0 || (cmpHalf === 0 && !neg);
+      else if (mode === 5) away = cmpHalf > 0 || (cmpHalf === 0 && neg);
+      else if (mode === 6) away = cmpHalf >= 0;
+      else if (mode === 7) away = cmpHalf > 0;
+      else if (mode === 8) away = cmpHalf > 0 || (cmpHalf === 0 && qOdd);
+      return (away ? (neg ? q - _bi1 : q + _bi1) : q) * incNs;
+    }
     const req = new _Uint8Array(28);
     packI128(v, req, 0);
     packI64(incNs, req, 16);
@@ -580,7 +605,7 @@
 
   function parseIsoStr(kind: number, s: string): any {
     const bytes = encodeUtf8(s);
-    const req = new _Uint8Array(8 + bytes.byteLength);
+    const req = new _Uint8Array(8 + _taByteLength(bytes));
     packU32(kind, req, 0);
     packStrBytes(bytes, req, 4);
     const res = temporalCall(T_OP_PARSE_ISO, req);
@@ -734,6 +759,28 @@
     return obj;
   }
 
+  function toPrimitiveString(obj: any): any {
+    const prim = obj[_symToPrimitive];
+    if (prim !== undefined && prim !== null) {
+      const r = _call(prim, obj, "string");
+      if (r !== null && (typeof r === "object" || typeof r === "function")) {
+        throw new _TypeError("Cannot convert object to primitive value");
+      }
+      return r;
+    }
+    const ts = obj.toString;
+    if (typeof ts === "function") {
+      const r = _call(ts, obj);
+      if (r === null || (typeof r !== "object" && typeof r !== "function")) return r;
+    }
+    const vo = obj.valueOf;
+    if (typeof vo === "function") {
+      const r = _call(vo, obj);
+      if (r === null || (typeof r !== "object" && typeof r !== "function")) return r;
+    }
+    throw new _TypeError("Cannot convert object to primitive value");
+  }
+
   function toTemporalInstant(item: any): bigint {
     if (item !== null && (typeof item === "object" || typeof item === "function")) {
       const ns = _wmGet(_instantSlots, item);
@@ -742,12 +789,7 @@
         const zns = _zdtToEpochNsHook(item);
         if (zns !== null) return zns;
       }
-      const prim = item[_symToPrimitive];
-      if (prim !== undefined && prim !== null) {
-        item = _call(prim, item, "string");
-      } else {
-        item = _String(item);
-      }
+      item = toPrimitiveString(item);
     }
     if (typeof item !== "string") throw new _TypeError("Expected a string or Temporal.Instant");
     if (_strIndexOf(item, "\u2212") >= 0) throw new _RangeError("Invalid minus sign");
@@ -1065,22 +1107,23 @@
 
   function toDurationRecord(item: any): any {
     if (typeof item === "string") {
+      if (_strIndexOf(item, "\u2212") >= 0) throw new _RangeError("Invalid minus sign");
       const bytes = encodeUtf8(item);
-      const req = new _Uint8Array(4 + bytes.byteLength);
+      const req = new _Uint8Array(4 + _taByteLength(bytes));
       packStrBytes(bytes, req, 0);
       const res = temporalCall(T_OP_PARSE_DURATION, req);
       const neg = res[0] !== 0 ? -1 : 1;
       return validateDuration({
-        years: neg * unpackI64(res, 1),
-        months: neg * unpackI64(res, 9),
-        weeks: neg * unpackI64(res, 17),
-        days: neg * unpackI64(res, 25),
-        hours: neg * unpackI64(res, 33),
-        minutes: neg * unpackI64(res, 41),
-        seconds: neg * unpackI64(res, 49),
-        milliseconds: neg * unpackI64(res, 57),
-        microseconds: neg * unpackI64(res, 65),
-        nanoseconds: neg * unpackI64(res, 73),
+        years: normZero(neg * unpackI64(res, 1)),
+        months: normZero(neg * unpackI64(res, 9)),
+        weeks: normZero(neg * unpackI64(res, 17)),
+        days: normZero(neg * unpackI64(res, 25)),
+        hours: normZero(neg * unpackI64(res, 33)),
+        minutes: normZero(neg * unpackI64(res, 41)),
+        seconds: normZero(neg * unpackI64(res, 49)),
+        milliseconds: normZero(neg * unpackI64(res, 57)),
+        microseconds: normZero(neg * unpackI64(res, 65)),
+        nanoseconds: normZero(neg * unpackI64(res, 73)),
       });
     }
     if (item === null || typeof item !== "object") {
