@@ -396,7 +396,7 @@ priv fn opt_sra_analyze_object(
 
         // B. Fold CondBr on folded guards when the dead target has strictly 1 normal pred and 0 exc preds.
         for bi in 0u64..f.blocks.len() {
-            if p.dead_blocks.contains(bi) || p.fold_conds.lookup(bi) is .Some(_) { continue }
+            if !cfg.reachable[bi] || p.dead_blocks.contains(bi) || p.fold_conds.lookup(bi) is .Some(_) { continue }
             if f.blocks[bi].term is .CondBr { cond, then_bb, then_args, else_bb, else_args } {
                 if p.fold_guards.lookup(cond) is .Some(bval) {
                     let (live_bb, live_args, dead_bb) = if bval {
@@ -617,6 +617,7 @@ priv fn opt_sra_try_single_block(
     let cur_val: Map<u32, u64> = Map.new()
     let subst: Map<u64, u64> = Map.new()
     let owned_freed_once: Set<u64> = Set.new()
+    let owned_forwarded: Set<u64> = Set.new()
     let out_insts: Vec<SsaInst> = []
     let n_sets: u64 = 0u64
     let n_gets: u64 = 0u64
@@ -645,13 +646,21 @@ priv fn opt_sra_try_single_block(
                 let stv = val_tv.lookup(sv) ?? dyn_tv
                 if stv.rc == .Unboxed && rc_frees.contains(dst) { return false }
                 if stv.rc == .Unboxed && rc_dups.contains(dst) { return false }
-                if stv.rc == .Owned && (rc_frees.contains(dst) || rc_dups.contains(dst)) {
-                    // Reject if `sv` is also freed, freed twice via another FieldGet, or still
-                    // referenced anywhere outside the single FieldSet (prevents UAF / double-free).
-                    if owned_freed_once.contains(sv) || rc_frees.contains(sv) || opt_sra_val_use_count(f, sv) > 1u64 {
+                if stv.rc == .Owned {
+                    // Reject unconditionally if the stored source is freed directly (prevents UAF even when dst is not freed).
+                    if rc_frees.contains(sv) { return false }
+                    let sv_is_imm = opt_sra_val_is_imm_def(f, sv, val_tv)
+                    if tv.rc == .Owned && owned_forwarded.contains(sv) && !sv_is_imm {
                         return false
                     }
-                    owned_freed_once.insert(sv)
+                    if rc_frees.contains(dst) || rc_dups.contains(dst) {
+                        // Reject if freed twice via another FieldGet or still referenced outside the single FieldSet.
+                        if owned_freed_once.contains(sv) || opt_sra_val_use_count(f, sv) > 1u64 {
+                            return false
+                        }
+                        owned_freed_once.insert(sv)
+                    }
+                    if tv.rc == .Owned { owned_forwarded.insert(sv) }
                 }
                 if opt_sra_tv_compat(tbl, stv, tv) {
                     subst.insert(dst, sv)
@@ -712,6 +721,32 @@ priv fn opt_sra_emit_default_const(mut f: SsaFunc, mut out: Vec<SsaInst>, kind_t
     .Some(v)
 }
 
+priv fn opt_sra_rc_check_edge(
+    f: SsaFunc,
+    cfg_rc: OptCfg,
+    dead_blocks: Set<u64>,
+    target: u64,
+    args: Vec<u64>,
+    mut get_dsts: Set<u64>,
+    rc_frees: Set<u64>,
+    rc_dups: Set<u64>,
+) -> (bool, bool) {
+    let changed = false
+    if cfg_rc.bb_idx.lookup(target) is .Some(tbi) && !dead_blocks.contains(tbi) {
+        for pi in 0u64..args.len() {
+            if get_dsts.contains(args[pi]) && pi < f.blocks[tbi].params.len() {
+                let pv = f.blocks[tbi].params[pi].val
+                if rc_frees.contains(pv) || rc_dups.contains(pv) { return (false, false) }
+                if !get_dsts.contains(pv) {
+                    get_dsts.insert(pv)
+                    changed = true
+                }
+            }
+        }
+    }
+    (true, changed)
+}
+
 priv fn opt_sra_dyn_field_rc_safe(
     f: SsaFunc,
     plan: OptSraPlan,
@@ -728,10 +763,12 @@ priv fn opt_sra_dyn_field_rc_safe(
             let inst = f.blocks[bi].insts[ii]
             match inst {
                 .FieldSet { obj, field_idx, val, .. } if plan.aliases.contains(obj) && field_idx == fi => {
+                    if rc_frees.contains(val) { return false }
                     if !opt_sra_val_is_imm_def(f, val, val_tv) { all_imm = false }
                 },
                 .IcSet { val, .. } => {
                     if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) && rfi == fi {
+                        if rc_frees.contains(val) { return false }
                         if !opt_sra_val_is_imm_def(f, val, val_tv) { all_imm = false }
                     }
                 },
@@ -749,10 +786,10 @@ priv fn opt_sra_dyn_field_rc_safe(
     }
     if all_imm || get_dsts.is_empty() { return true }
     let cfg_rc = opt_cfg_build(f)
-    // Follow single-hop/multi-hop diamond join phis (e.g. from IsShape diamonds) transitively.
+    // Propagate through narrows, boxes, and all terminator edges to fixpoint; fail closed on cap.
     let rc_changed = true
     let rc_iter: u64 = 0u64
-    while rc_changed && rc_iter < 4u64 {
+    while rc_changed && rc_iter < 64u64 {
         rc_changed = false
         rc_iter += 1u64
         for bi in 0u64..f.blocks.len() {
@@ -769,40 +806,39 @@ priv fn opt_sra_dyn_field_rc_safe(
             }
             match f.blocks[bi].term {
                 .Br { target, args } => {
-                    if cfg_rc.bb_idx.lookup(target) is .Some(tbi) && !plan.dead_blocks.contains(tbi) {
-                        for pi in 0u64..args.len() {
-                            if get_dsts.contains(args[pi]) && pi < f.blocks[tbi].params.len() {
-                                let pv = f.blocks[tbi].params[pi].val
-                                if rc_frees.contains(pv) || rc_dups.contains(pv) { return false }
-                                if !get_dsts.contains(pv) {
-                                    get_dsts.insert(pv)
-                                    rc_changed = true
-                                }
-                            }
-                        }
-                    }
+                    let (ok, ch) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, target, args, mut get_dsts, rc_frees, rc_dups)
+                    if !ok { return false }
+                    if ch { rc_changed = true }
                 },
                 .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
-                    let check_pair: Vec<(u64, Vec<u64>)> = [(then_bb, then_args.clone()), (else_bb, else_args.clone())]
-                    for (tbb, targs) in check_pair {
-                        if cfg_rc.bb_idx.lookup(tbb) is .Some(tbi) && !plan.dead_blocks.contains(tbi) {
-                            for pi in 0u64..targs.len() {
-                                if get_dsts.contains(targs[pi]) && pi < f.blocks[tbi].params.len() {
-                                    let pv = f.blocks[tbi].params[pi].val
-                                    if rc_frees.contains(pv) || rc_dups.contains(pv) { return false }
-                                    if !get_dsts.contains(pv) {
-                                        get_dsts.insert(pv)
-                                        rc_changed = true
-                                    }
-                                }
-                            }
-                        }
+                    let (ok1, ch1) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, then_bb, then_args, mut get_dsts, rc_frees, rc_dups)
+                    if !ok1 { return false }
+                    let (ok2, ch2) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, else_bb, else_args, mut get_dsts, rc_frees, rc_dups)
+                    if !ok2 { return false }
+                    if ch1 || ch2 { rc_changed = true }
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for sc in cases {
+                        let (ok, ch) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, sc.target, sc.args, mut get_dsts, rc_frees, rc_dups)
+                        if !ok { return false }
+                        if ch { rc_changed = true }
                     }
+                    let (okd, chd) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, default_bb, default_args, mut get_dsts, rc_frees, rc_dups)
+                    if !okd { return false }
+                    if chd { rc_changed = true }
+                },
+                .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    let (okn, chn) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, normal_bb, normal_args, mut get_dsts, rc_frees, rc_dups)
+                    if !okn { return false }
+                    let (oku, chu) = opt_sra_rc_check_edge(f, cfg_rc, plan.dead_blocks, unwind_bb, unwind_args, mut get_dsts, rc_frees, rc_dups)
+                    if !oku { return false }
+                    if chn || chu { rc_changed = true }
                 },
                 _ => {},
             }
         }
     }
+    if rc_changed { return false }
     for bi in 0u64..f.blocks.len() {
         if plan.dead_blocks.contains(bi) { continue }
         for inst in f.blocks[bi].insts {
@@ -826,6 +862,61 @@ priv fn opt_sra_dyn_field_rc_safe(
             },
             .CondBr { cond, .. } if get_dsts.contains(cond) => return false,
             _ => {},
+        }
+    }
+    true
+}
+
+priv fn opt_sra_field_always_init(f: SsaFunc, cfg: OptCfg, def_bi: u64, obj_dst: u64, plan: OptSraPlan, fi: u32) -> bool {
+    let init_blocks: Vec<u64> = []
+    for bi in 0u64..f.blocks.len() {
+        if !cfg.reachable[bi] || plan.dead_blocks.contains(bi) { continue }
+        let wrote_here = false
+        let saw_obj = bi != def_bi
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if bi == def_bi && inst is .NewAotObject { dst, .. } && dst == obj_dst {
+                saw_obj = true
+            }
+            let writes_fi = match inst {
+                .FieldSet { obj, field_idx, .. } => plan.aliases.contains(obj) && field_idx == fi,
+                .IcSet { .. } => plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) && rfi == fi,
+                _ => false,
+            }
+            if writes_fi && saw_obj {
+                wrote_here = true
+                break
+            }
+        }
+        if wrote_here {
+            init_blocks.push(bi)
+        }
+    }
+    for bi in 0u64..f.blocks.len() {
+        if !cfg.reachable[bi] || plan.dead_blocks.contains(bi) { continue }
+        let wrote_before = false
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            let is_write = match inst {
+                .FieldSet { obj, field_idx, .. } => plan.aliases.contains(obj) && field_idx == fi,
+                .IcSet { .. } => plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) && rfi == fi,
+                _ => false,
+            }
+            if is_write {
+                wrote_before = true
+                continue
+            }
+            let is_read = match inst {
+                .FieldGet { obj, field_idx, .. } => plan.aliases.contains(obj) && field_idx == fi,
+                .IcGet { .. } => plan.ic_get_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) && rfi == fi,
+                _ => false,
+            }
+            if is_read && !wrote_before {
+                let dom_ok = for ib in init_blocks {
+                    if opt_cfg_sdom_has(cfg, bi, ib) { break true }
+                } else { false }
+                if !dom_ok { return false }
+            }
         }
     }
     true
@@ -942,11 +1033,14 @@ priv fn opt_sra_try_multi_block(
         }
     }
 
-    // Validate every touched field has a supported type and RC safety before cloning/mutating.
+    // Validate every touched field has a supported type, definite init (for Bool/I32/F64), and RC safety.
     for fi in 0u32..sh.fields.len().to_u32() {
         if !plan.touched.contains(fi) { continue }
         let ktag = fi_ktag.lookup(fi) ?? { return .None }
         if opt_sra_field_default_tv(ktag) is .None { return .None }
+        if ktag <= 2u8 && !opt_sra_field_always_init(f_in, cfg, def_bi, obj_dst, plan, fi) {
+            return .None
+        }
         if ktag == 4u8 && !opt_sra_dyn_field_rc_safe(f_in, plan, fi, val_tv, rc_frees, rc_dups) {
             return .None
         }
@@ -974,6 +1068,7 @@ priv fn opt_sra_try_multi_block(
     let n_gets: u64 = 0u64
     for bi in 0u64..f.blocks.len() {
         if plan.dead_blocks.contains(bi) {
+            f.blocks[bi].params = []
             f.blocks[bi].insts = []
             f.blocks[bi].term = .Unreachable
             f.blocks[bi].unwind_target = .None
