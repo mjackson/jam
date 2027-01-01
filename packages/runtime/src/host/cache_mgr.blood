@@ -1,0 +1,437 @@
+namespace jam_runtime
+
+// Per-tenant isolated host-side Cache Storage manager (`HostCacheMgr`) backed by
+// `jam_web.CacheStore`. Handles structured `IpcCacheReq -> IpcCacheRes` operations
+// (`open`, `has`, `delete_cache`, `keys_cache`, `match`, `match_all`, `put`,
+// `delete_entry`, `keys_entry`) with strict per-tenant byte/entry quotas and clean
+// LeakSanitizer-safe shutdown teardown.
+
+pub struct CacheTenantEntry {
+    pub tenant_id: str
+    pub numeric_id: u64
+}
+
+pub struct HostCacheMgr {
+    pub store: jam_web.CacheStore
+    pub tenants: Vec<CacheTenantEntry>
+    pub next_numeric_id: u64
+}
+
+priv fn cm_bytes_to_str(b: [u8]) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn cm_str_to_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    move out
+}
+
+priv fn cm_to_web_headers(src: [IpcFetchHeader]) -> Option<Vec<jam_web.CacheHeader>> {
+    let out: Vec<jam_web.CacheHeader> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let .Some(n) = cm_bytes_to_str(src[i].name) else { return .None }
+        let .Some(v) = cm_bytes_to_str(src[i].value) else { return .None }
+        out.push(jam_web.CacheHeader { name: n, value: v })
+    }
+    .Some(move out)
+}
+
+priv fn cm_from_web_headers(src: [jam_web.CacheHeader]) -> Vec<IpcFetchHeader> {
+    let out: Vec<IpcFetchHeader> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(IpcFetchHeader {
+            name: cm_str_to_bytes(src[i].name),
+            value: cm_str_to_bytes(src[i].value),
+        })
+    }
+    move out
+}
+
+priv fn cm_to_web_request(req: IpcCacheRequestData) -> Option<jam_web.CacheRequest> {
+    let .Some(method) = cm_bytes_to_str(req.method) else { return .None }
+    let .Some(url) = cm_bytes_to_str(req.url) else { return .None }
+    let .Some(headers) = cm_to_web_headers(req.headers) else { return .None }
+    .Some(jam_web.CacheRequest { method, url, headers: move headers })
+}
+
+priv fn cm_from_web_request(req: jam_web.CacheRequest) -> IpcCacheRequestData {
+    IpcCacheRequestData {
+        method: cm_str_to_bytes(req.method),
+        url: cm_str_to_bytes(req.url),
+        headers: cm_from_web_headers(req.headers),
+    }
+}
+
+priv fn cm_to_web_response(res: IpcCacheResponseData) -> Option<jam_web.CacheResponse> {
+    let .Some(status_text) = cm_bytes_to_str(res.status_text) else { return .None }
+    let .Some(url) = cm_bytes_to_str(res.url) else { return .None }
+    let .Some(headers) = cm_to_web_headers(res.headers) else { return .None }
+    let body: Vec<u8> = Vec.with_capacity(res.body.len())
+    for i in 0..res.body.len() { body.push(res.body[i]) }
+    .Some(jam_web.CacheResponse {
+        status: res.status,
+        status_text,
+        url,
+        headers: move headers,
+        body: move body,
+    })
+}
+
+priv fn cm_from_web_response(res: jam_web.CacheResponse) -> IpcCacheResponseData {
+    let body: Vec<u8> = Vec.with_capacity(res.body.len())
+    for i in 0..res.body.len() { body.push(res.body[i]) }
+    IpcCacheResponseData {
+        status: res.status,
+        status_text: cm_str_to_bytes(res.status_text),
+        url: cm_str_to_bytes(res.url),
+        headers: cm_from_web_headers(res.headers),
+        body: move body,
+    }
+}
+
+priv fn cm_match_opts(flags: u16) -> jam_web.CacheMatchOptions {
+    jam_web.CacheMatchOptions {
+        ignore_search: (flags & CACHE_MATCH_FLAG_IGNORE_SEARCH) != 0u16,
+        ignore_method: (flags & CACHE_MATCH_FLAG_IGNORE_METHOD) != 0u16,
+        ignore_vary: (flags & CACHE_MATCH_FLAG_IGNORE_VARY) != 0u16,
+    }
+}
+
+priv fn cm_empty_res(req_id: u32, op: u8, status: i32) -> IpcCacheRes {
+    IpcCacheRes {
+        req_id,
+        op,
+        status,
+        bool_val: false,
+        has_bucket: false,
+        bucket_index: 0i32,
+        cache_names: Vec.new(),
+        requests: Vec.new(),
+        responses: Vec.new(),
+    }
+}
+
+pub fn cache_mgr_new(default_max_bytes: u64, default_max_entries: u64) -> HostCacheMgr {
+    HostCacheMgr {
+        store: jam_web.web_cache_store_new(default_max_bytes, default_max_entries),
+        tenants: Vec.new(),
+        next_numeric_id: 1u64,
+    }
+}
+
+priv fn cm_find_tenant_entry(mgr: HostCacheMgr, tenant_id: str) -> Option<u64> {
+    for i in 0..mgr.tenants.len() {
+        if mgr.tenants[i].tenant_id == tenant_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cm_find_ns_idx(store: jam_web.CacheStore, numeric_id: u64) -> Option<u64> {
+    for i in 0..store.namespaces.len() {
+        if store.namespaces[i].tenant_id == numeric_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cm_ensure_tenant_id(mut mgr: HostCacheMgr, tenant_id: str) -> u64 {
+    if cm_find_tenant_entry(mgr, tenant_id) is .Some(idx) {
+        return mgr.tenants[idx].numeric_id
+    }
+    let id = mgr.next_numeric_id
+    mgr.next_numeric_id += 1u64
+    mgr.tenants.push(CacheTenantEntry { tenant_id: tenant_id.clone(), numeric_id: id })
+    id
+}
+
+// Registers or updates a tenant's isolated cache namespace with explicit quotas.
+// Setting `max_bytes == 0` or `max_entries == 0` disables caching for the tenant
+// (every open/put returns `IPC_CACHE_STATUS_QUOTA`).
+pub fn cache_mgr_register_tenant(
+    mut mgr: HostCacheMgr,
+    tenant_id: str,
+    max_bytes: u64,
+    max_entries: u64,
+) -> u64 {
+    let id = cm_ensure_tenant_id(mut mgr, tenant_id)
+    match cm_find_ns_idx(mgr.store, id) {
+        .Some(ns_idx) => {
+            mgr.store.namespaces[ns_idx].max_bytes = max_bytes
+            mgr.store.namespaces[ns_idx].max_entries = max_entries
+        },
+        .None => {
+            mgr.store.namespaces.push(jam_web.web_cache_namespace_new(id, max_bytes, max_entries))
+        },
+    }
+    id
+}
+
+pub fn cache_mgr_drop_tenant(mut mgr: HostCacheMgr, tenant_id: str) -> bool {
+    let .Some(t_idx) = cm_find_tenant_entry(mgr, tenant_id) else { return false }
+    let num_id = mgr.tenants[t_idx].numeric_id
+    if cm_find_ns_idx(mgr.store, num_id) is .Some(ns_idx) {
+        try {
+            let _ = mgr.store.namespaces.remove(ns_idx)?
+        } catch {
+            std.NotFound { .. } => return false,
+        }
+    }
+    try {
+        let _ = mgr.tenants.remove(t_idx)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    true
+}
+
+pub fn cache_mgr_used_bytes(mgr: HostCacheMgr, tenant_id: str) -> u64 {
+    let .Some(t_idx) = cm_find_tenant_entry(mgr, tenant_id) else { return 0u64 }
+    let .Some(ns_idx) = cm_find_ns_idx(mgr.store, mgr.tenants[t_idx].numeric_id) else { return 0u64 }
+    mgr.store.namespaces[ns_idx].used_bytes
+}
+
+pub fn cache_mgr_entry_count(mgr: HostCacheMgr, tenant_id: str) -> u64 {
+    let .Some(t_idx) = cm_find_tenant_entry(mgr, tenant_id) else { return 0u64 }
+    let .Some(ns_idx) = cm_find_ns_idx(mgr.store, mgr.tenants[t_idx].numeric_id) else { return 0u64 }
+    mgr.store.namespaces[ns_idx].entry_count
+}
+
+// Clean shutdown teardown (LeakSanitizer clean).
+pub fn cache_mgr_free(mut mgr: HostCacheMgr) {
+    mgr.store.namespaces.clear()
+    mgr.tenants.clear()
+}
+
+pub fn cache_mgr_handle_req(
+    mut mgr: HostCacheMgr,
+    tenant_id: str,
+    req: IpcCacheReq,
+) -> IpcCacheRes {
+    let .Some(cache_name) = cm_bytes_to_str(req.cache_name) else {
+        return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+    }
+
+    if req.op == CACHE_OP_OPEN {
+        let num_id = cm_ensure_tenant_id(mut mgr, tenant_id)
+        let rc = jam_web.web_cache_open(mut mgr.store, num_id, cache_name)
+        if rc < 0 {
+            let status = if rc == jam_web.WEB_CACHE_ERR_QUOTA {
+                IPC_CACHE_STATUS_QUOTA
+            } else {
+                IPC_CACHE_STATUS_INVALID
+            }
+            return cm_empty_res(req.req_id, req.op, status)
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: false,
+            has_bucket: true,
+            bucket_index: rc,
+            cache_names: Vec.new(),
+            requests: Vec.new(),
+            responses: Vec.new(),
+        }
+    }
+
+    if req.op == CACHE_OP_HAS {
+        let exists = match cm_find_tenant_entry(mgr, tenant_id) {
+            .Some(t_idx) => jam_web.web_cache_has(mgr.store, mgr.tenants[t_idx].numeric_id, cache_name),
+            .None => false,
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: exists,
+            has_bucket: false,
+            bucket_index: 0i32,
+            cache_names: Vec.new(),
+            requests: Vec.new(),
+            responses: Vec.new(),
+        }
+    }
+
+    if req.op == CACHE_OP_DELETE_CACHE {
+        let deleted = match cm_find_tenant_entry(mgr, tenant_id) {
+            .Some(t_idx) => jam_web.web_cache_delete(mut mgr.store, mgr.tenants[t_idx].numeric_id, cache_name),
+            .None => false,
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: deleted,
+            has_bucket: false,
+            bucket_index: 0i32,
+            cache_names: Vec.new(),
+            requests: Vec.new(),
+            responses: Vec.new(),
+        }
+    }
+
+    if req.op == CACHE_OP_KEYS_CACHE {
+        let names: Vec<Vec<u8>> = Vec.new()
+        match cm_find_tenant_entry(mgr, tenant_id) {
+            .Some(t_idx) => {
+                let raw = jam_web.web_cache_keys(mgr.store, mgr.tenants[t_idx].numeric_id)
+                for i in 0..raw.len() { names.push(cm_str_to_bytes(raw[i])) }
+            },
+            .None => {},
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: false,
+            has_bucket: false,
+            bucket_index: 0i32,
+            cache_names: move names,
+            requests: Vec.new(),
+            responses: Vec.new(),
+        }
+    }
+
+    if req.op == CACHE_OP_PUT {
+        if !req.has_request || !req.has_response {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let .Some(wreq) = cm_to_web_request(req.request) else {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let .Some(wres) = cm_to_web_response(req.response) else {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let num_id = cm_ensure_tenant_id(mut mgr, tenant_id)
+        let rc = jam_web.web_cache_put(mut mgr.store, num_id, cache_name, wreq, wres)
+        let status = if rc == jam_web.WEB_CACHE_OK {
+            IPC_CACHE_STATUS_OK
+        } else if rc == jam_web.WEB_CACHE_ERR_QUOTA {
+            IPC_CACHE_STATUS_QUOTA
+        } else {
+            IPC_CACHE_STATUS_INVALID
+        }
+        return cm_empty_res(req.req_id, req.op, status)
+    }
+
+    if req.op == CACHE_OP_MATCH {
+        if !req.has_request {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let .Some(wreq) = cm_to_web_request(req.request) else {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let .Some(t_idx) = cm_find_tenant_entry(mgr, tenant_id) else {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_NOT_FOUND)
+        }
+        let opts = cm_match_opts(req.flags)
+        match jam_web.web_cache_match(mut mgr.store, mgr.tenants[t_idx].numeric_id, cache_name, wreq, opts) {
+            .Some(hit) => {
+                let responses: Vec<IpcCacheResponseData> = Vec.with_capacity(1)
+                responses.push(cm_from_web_response(hit))
+                return IpcCacheRes {
+                    req_id: req.req_id,
+                    op: req.op,
+                    status: IPC_CACHE_STATUS_OK,
+                    bool_val: true,
+                    has_bucket: false,
+                    bucket_index: 0i32,
+                    cache_names: Vec.new(),
+                    requests: Vec.new(),
+                    responses: move responses,
+                }
+            },
+            .None => return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_NOT_FOUND),
+        }
+    }
+
+    if req.op == CACHE_OP_MATCH_ALL {
+        if !req.has_request {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let .Some(wreq) = cm_to_web_request(req.request) else {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let responses: Vec<IpcCacheResponseData> = Vec.new()
+        if cm_find_tenant_entry(mgr, tenant_id) is .Some(t_idx) {
+            let opts = cm_match_opts(req.flags)
+            let hits = jam_web.web_cache_match_all(mut mgr.store, mgr.tenants[t_idx].numeric_id, cache_name, wreq, opts)
+            for i in 0..hits.len() {
+                responses.push(cm_from_web_response(hits[i]))
+            }
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: !responses.is_empty(),
+            has_bucket: false,
+            bucket_index: 0i32,
+            cache_names: Vec.new(),
+            requests: Vec.new(),
+            responses: move responses,
+        }
+    }
+
+    if req.op == CACHE_OP_DELETE_ENTRY {
+        if !req.has_request {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let .Some(wreq) = cm_to_web_request(req.request) else {
+            return cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+        }
+        let deleted = match cm_find_tenant_entry(mgr, tenant_id) {
+            .Some(t_idx) => {
+                let opts = cm_match_opts(req.flags)
+                jam_web.web_cache_delete_entry(mut mgr.store, mgr.tenants[t_idx].numeric_id, cache_name, wreq, opts)
+            },
+            .None => false,
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: deleted,
+            has_bucket: false,
+            bucket_index: 0i32,
+            cache_names: Vec.new(),
+            requests: Vec.new(),
+            responses: Vec.new(),
+        }
+    }
+
+    if req.op == CACHE_OP_KEYS_ENTRY {
+        let requests: Vec<IpcCacheRequestData> = Vec.new()
+        if cm_find_tenant_entry(mgr, tenant_id) is .Some(t_idx) {
+            let keys = jam_web.web_cache_entry_keys(mgr.store, mgr.tenants[t_idx].numeric_id, cache_name)
+            for i in 0..keys.len() {
+                requests.push(cm_from_web_request(keys[i]))
+            }
+        }
+        return IpcCacheRes {
+            req_id: req.req_id,
+            op: req.op,
+            status: IPC_CACHE_STATUS_OK,
+            bool_val: false,
+            has_bucket: false,
+            bucket_index: 0i32,
+            cache_names: Vec.new(),
+            requests: move requests,
+            responses: Vec.new(),
+        }
+    }
+
+    cm_empty_res(req.req_id, req.op, IPC_CACHE_STATUS_INVALID)
+}

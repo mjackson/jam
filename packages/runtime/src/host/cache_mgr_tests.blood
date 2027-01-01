@@ -1,0 +1,285 @@
+namespace jam_runtime
+
+// Unit tests for `HostCacheMgr` and `OP_CACHE_*` IPC codecs.
+// Covers multi-record codec roundtrips, invalid-input rejection, multi-tenant
+// isolation, byte/entry quotas (`WEB_CACHE_ERR_QUOTA = -7`), Vary matching,
+// LRU eviction, and clean shutdown teardown.
+
+priv fn ct_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    move out
+}
+
+priv fn ct_str(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn ct_hdr(name: str, val: str) -> IpcFetchHeader {
+    IpcFetchHeader { name: ct_bytes(name), value: ct_bytes(val) }
+}
+
+priv fn ct_req_data(method: str, url: str, move headers: Vec<IpcFetchHeader>) -> IpcCacheRequestData {
+    IpcCacheRequestData { method: ct_bytes(method), url: ct_bytes(url), headers: move headers }
+}
+
+priv fn ct_res_data(status: u16, status_text: str, url: str, move headers: Vec<IpcFetchHeader>, body: str) -> IpcCacheResponseData {
+    IpcCacheResponseData {
+        status,
+        status_text: ct_bytes(status_text),
+        url: ct_bytes(url),
+        headers: move headers,
+        body: ct_bytes(body),
+    }
+}
+
+priv fn ct_make_req(req_id: u32, op: u8, flags: u16, cache_name: str) -> IpcCacheReq {
+    IpcCacheReq {
+        req_id,
+        op,
+        flags,
+        cache_name: ct_bytes(cache_name),
+        has_request: false,
+        request: ipc_cache_empty_request(),
+        has_response: false,
+        response: ipc_cache_empty_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// host_ipc OP_CACHE_* codec tests
+// ---------------------------------------------------------------------------
+
+test "host_ipc OP_CACHE_* codecs roundtrip multi-record requests and responses and reject malformed inputs" {
+    assert OP_CACHE_REQ == 24u16
+    assert OP_CACHE_RES == 25u16
+    assert IPC_CACHE_STATUS_QUOTA == jam_web.WEB_CACHE_ERR_QUOTA
+
+    let req_hdrs: Vec<IpcFetchHeader> = [ct_hdr("accept-language", "en-US")]
+    let res_hdrs: Vec<IpcFetchHeader> = [ct_hdr("content-type", "text/plain"), ct_hdr("vary", "Accept-Language")]
+    let put_req = IpcCacheReq {
+        req_id: 99u32,
+        op: CACHE_OP_PUT,
+        flags: CACHE_MATCH_FLAG_IGNORE_SEARCH,
+        cache_name: ct_bytes("assets-v1"),
+        has_request: true,
+        request: ct_req_data("GET", "https://example.com/a.txt", move req_hdrs),
+        has_response: true,
+        response: ct_res_data(200u16, "OK", "https://example.com/a.txt", move res_hdrs, "hello-cache"),
+    }
+    let req_wire = match ipc_encode_cache_req(put_req) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+    match ipc_decode_cache_req(req_wire) {
+        .Ok(d) => {
+            assert d.req_id == 99u32 && d.op == CACHE_OP_PUT
+            assert d.flags == CACHE_MATCH_FLAG_IGNORE_SEARCH
+            assert ct_str(d.cache_name) == "assets-v1"
+            assert d.has_request && ct_str(d.request.method) == "GET"
+            assert ct_str(d.request.url) == "https://example.com/a.txt"
+            assert d.request.headers.len() == 1 && ct_str(d.request.headers[0].value) == "en-US"
+            assert d.has_response && d.response.status == 200u16 && ct_str(d.response.body) == "hello-cache"
+            assert d.response.headers.len() == 2
+        },
+        .Error(_) => assert false,
+    }
+    assert ipc_decode_cache_req(req_wire[0..(req_wire.len() - 1)]) is .Error(.Truncated)
+    let extra = ct_bytes("")
+    for i in 0..req_wire.len() { extra.push(req_wire[i]) }
+    extra.push(42u8)
+    assert ipc_decode_cache_req(extra) is .Error(.TrailingBytes)
+
+    // Multi-record response roundtrip including negative status (QUOTA = -7).
+    let names: Vec<Vec<u8>> = [ct_bytes("c1"), ct_bytes("c2")]
+    let reqs: Vec<IpcCacheRequestData> = [
+        ct_req_data("GET", "https://example.com/1", Vec.new()),
+        ct_req_data("POST", "https://example.com/2", Vec.new()),
+    ]
+    let resps: Vec<IpcCacheResponseData> = [
+        ct_res_data(200u16, "OK", "https://example.com/1", Vec.new(), "one"),
+        ct_res_data(201u16, "Created", "https://example.com/2", Vec.new(), "two"),
+    ]
+    let multi_res = IpcCacheRes {
+        req_id: 99u32,
+        op: CACHE_OP_MATCH_ALL,
+        status: IPC_CACHE_STATUS_QUOTA,
+        bool_val: true,
+        has_bucket: true,
+        bucket_index: 3i32,
+        cache_names: move names,
+        requests: move reqs,
+        responses: move resps,
+    }
+    let res_wire = match ipc_encode_cache_res(multi_res) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+    match ipc_decode_cache_res(res_wire) {
+        .Ok(d) => {
+            assert d.req_id == 99u32 && d.op == CACHE_OP_MATCH_ALL
+            assert d.status == IPC_CACHE_STATUS_QUOTA
+            assert d.bool_val && d.has_bucket && d.bucket_index == 3i32
+            assert d.cache_names.len() == 2 && ct_str(d.cache_names[1]) == "c2"
+            assert d.requests.len() == 2 && ct_str(d.requests[1].method) == "POST"
+            assert d.responses.len() == 2 && ct_str(d.responses[1].body) == "two"
+        },
+        .Error(_) => assert false,
+    }
+    assert ipc_encode_cache_req(ct_make_req(0u32, CACHE_OP_OPEN, 0u16, "x")) is .Error(.InvalidReqId)
+    assert ipc_encode_cache_req(ct_make_req(1u32, 99u8, 0u16, "x")) is .Error(.InvalidOp)
+    assert ipc_encode_cache_req(ct_make_req(1u32, CACHE_OP_OPEN, 0x100u16, "x")) is .Error(.InvalidFlags)
+    assert ipc_decode_cache_res(res_wire[0..10]) is .Error(.Truncated)
+}
+
+// ---------------------------------------------------------------------------
+// cache_mgr isolation, quota, Vary, LRU eviction, and teardown tests
+// ---------------------------------------------------------------------------
+
+test "cache_mgr supports all ops, multi-tenant isolation, and clean drop/free" {
+    let mgr = cache_mgr_new(65536u64, 64u64)
+    let _ = cache_mgr_register_tenant(mut mgr, "tenant-a", 65536u64, 64u64)
+    let _ = cache_mgr_register_tenant(mut mgr, "tenant-b", 65536u64, 64u64)
+
+    // OPEN
+    let r_open = cache_mgr_handle_req(mut mgr, "tenant-a", ct_make_req(1u32, CACHE_OP_OPEN, 0u16, "v1"))
+    assert r_open.status == IPC_CACHE_STATUS_OK && r_open.has_bucket && r_open.bucket_index == 0i32
+    let r_open2 = cache_mgr_handle_req(mut mgr, "tenant-a", ct_make_req(2u32, CACHE_OP_OPEN, 0u16, "v2"))
+    assert r_open2.status == IPC_CACHE_STATUS_OK && r_open2.bucket_index == 1i32
+
+    // HAS & KEYS_CACHE isolate tenant-a vs tenant-b
+    assert cache_mgr_handle_req(mut mgr, "tenant-a", ct_make_req(3u32, CACHE_OP_HAS, 0u16, "v1")).bool_val
+    assert !cache_mgr_handle_req(mut mgr, "tenant-b", ct_make_req(4u32, CACHE_OP_HAS, 0u16, "v1")).bool_val
+    let ka = cache_mgr_handle_req(mut mgr, "tenant-a", ct_make_req(5u32, CACHE_OP_KEYS_CACHE, 0u16, ""))
+    assert ka.cache_names.len() == 2
+    let kb = cache_mgr_handle_req(mut mgr, "tenant-b", ct_make_req(6u32, CACHE_OP_KEYS_CACHE, 0u16, ""))
+    assert kb.cache_names.len() == 0
+
+    // PUT & MATCH (tenant-b cannot see tenant-a entry)
+    let put = ct_make_req(7u32, CACHE_OP_PUT, 0u16, "v1")
+    put.has_request = true
+    put.request = ct_req_data("GET", "https://example.com/item?x=1", Vec.new())
+    put.has_response = true
+    put.response = ct_res_data(200u16, "OK", "https://example.com/item?x=1", [ct_hdr("x-k", "v")], "alpha")
+    assert cache_mgr_handle_req(mut mgr, "tenant-a", put).status == IPC_CACHE_STATUS_OK
+
+    let q_exact = ct_make_req(8u32, CACHE_OP_MATCH, 0u16, "v1")
+    q_exact.has_request = true
+    q_exact.request = ct_req_data("GET", "https://example.com/item?x=1", Vec.new())
+    let hit = cache_mgr_handle_req(mut mgr, "tenant-a", q_exact)
+    assert hit.status == IPC_CACHE_STATUS_OK && hit.bool_val && hit.responses.len() == 1
+    assert ct_str(hit.responses[0].body) == "alpha"
+
+    let q_other_tenant = ct_make_req(9u32, CACHE_OP_MATCH, 0u16, "v1")
+    q_other_tenant.has_request = true
+    q_other_tenant.request = ct_req_data("GET", "https://example.com/item?x=1", Vec.new())
+    assert cache_mgr_handle_req(mut mgr, "tenant-b", q_other_tenant).status == IPC_CACHE_STATUS_NOT_FOUND
+
+    // ignore_search + ignore_method
+    let q_ignore = ct_make_req(10u32, CACHE_OP_MATCH, CACHE_MATCH_FLAG_IGNORE_SEARCH | CACHE_MATCH_FLAG_IGNORE_METHOD, "v1")
+    q_ignore.has_request = true
+    q_ignore.request = ct_req_data("HEAD", "https://example.com/item?x=99", Vec.new())
+    assert cache_mgr_handle_req(mut mgr, "tenant-a", q_ignore).status == IPC_CACHE_STATUS_OK
+
+    // KEYS_ENTRY & DELETE_ENTRY
+    let ek = cache_mgr_handle_req(mut mgr, "tenant-a", ct_make_req(11u32, CACHE_OP_KEYS_ENTRY, 0u16, "v1"))
+    assert ek.requests.len() == 1
+    let del_e = ct_make_req(12u32, CACHE_OP_DELETE_ENTRY, 0u16, "v1")
+    del_e.has_request = true
+    del_e.request = ct_req_data("GET", "https://example.com/item?x=1", Vec.new())
+    assert cache_mgr_handle_req(mut mgr, "tenant-a", del_e).bool_val
+    assert cache_mgr_entry_count(mgr, "tenant-a") == 0u64
+
+    // DELETE_CACHE & drop_tenant & free
+    assert cache_mgr_handle_req(mut mgr, "tenant-a", ct_make_req(13u32, CACHE_OP_DELETE_CACHE, 0u16, "v2")).bool_val
+    assert cache_mgr_drop_tenant(mut mgr, "tenant-a")
+    assert !cache_mgr_drop_tenant(mut mgr, "tenant-a")
+    cache_mgr_free(mut mgr)
+    assert cache_mgr_used_bytes(mgr, "tenant-b") == 0u64
+}
+
+test "cache_mgr enforces quotas, Vary matching, match_all, and LRU eviction" {
+    let mgr = cache_mgr_new(4096u64, 16u64)
+
+    // Zero-quota tenant rejects open and put with IPC_CACHE_STATUS_QUOTA (-7).
+    let _ = cache_mgr_register_tenant(mut mgr, "disabled", 0u64, 0u64)
+    assert cache_mgr_handle_req(mut mgr, "disabled", ct_make_req(1u32, CACHE_OP_OPEN, 0u16, "c")).status == IPC_CACHE_STATUS_QUOTA
+
+    // Small entry-count quota triggers LRU eviction across puts.
+    let _ = cache_mgr_register_tenant(mut mgr, "lru", 4096u64, 2u64)
+    let p1 = ct_make_req(2u32, CACHE_OP_PUT, 0u16, "c")
+    p1.has_request = true
+    p1.request = ct_req_data("GET", "https://example.com/1", Vec.new())
+    p1.has_response = true
+    p1.response = ct_res_data(200u16, "OK", "https://example.com/1", Vec.new(), "one")
+    assert cache_mgr_handle_req(mut mgr, "lru", p1).status == IPC_CACHE_STATUS_OK
+
+    let p2 = ct_make_req(3u32, CACHE_OP_PUT, 0u16, "c")
+    p2.has_request = true
+    p2.request = ct_req_data("GET", "https://example.com/2", Vec.new())
+    p2.has_response = true
+    p2.response = ct_res_data(200u16, "OK", "https://example.com/2", Vec.new(), "two")
+    assert cache_mgr_handle_req(mut mgr, "lru", p2).status == IPC_CACHE_STATUS_OK
+
+    // Touch /1 so /2 becomes LRU.
+    let m1 = ct_make_req(4u32, CACHE_OP_MATCH, 0u16, "c")
+    m1.has_request = true
+    m1.request = ct_req_data("GET", "https://example.com/1", Vec.new())
+    assert cache_mgr_handle_req(mut mgr, "lru", m1).status == IPC_CACHE_STATUS_OK
+
+    let p3 = ct_make_req(5u32, CACHE_OP_PUT, 0u16, "c")
+    p3.has_request = true
+    p3.request = ct_req_data("GET", "https://example.com/3", Vec.new())
+    p3.has_response = true
+    p3.response = ct_res_data(200u16, "OK", "https://example.com/3", Vec.new(), "three")
+    assert cache_mgr_handle_req(mut mgr, "lru", p3).status == IPC_CACHE_STATUS_OK
+    assert cache_mgr_entry_count(mgr, "lru") == 2u64
+
+    let m2 = ct_make_req(6u32, CACHE_OP_MATCH, 0u16, "c")
+    m2.has_request = true
+    m2.request = ct_req_data("GET", "https://example.com/2", Vec.new())
+    assert cache_mgr_handle_req(mut mgr, "lru", m2).status == IPC_CACHE_STATUS_NOT_FOUND
+
+    // Oversized single entry returns QUOTA (-7) without evicting existing entries.
+    let _ = cache_mgr_register_tenant(mut mgr, "tiny-bytes", 200u64, 10u64)
+    let big_body: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 { big_body.push(65u8) }
+    let p_big = ct_make_req(7u32, CACHE_OP_PUT, 0u16, "c")
+    p_big.has_request = true
+    p_big.request = ct_req_data("GET", "https://example.com/big", Vec.new())
+    p_big.has_response = true
+    p_big.response = IpcCacheResponseData { status: 200u16, status_text: ct_bytes("OK"), url: ct_bytes("https://example.com/big"), headers: Vec.new(), body: move big_body }
+    assert cache_mgr_handle_req(mut mgr, "tiny-bytes", p_big).status == IPC_CACHE_STATUS_QUOTA
+
+    // Vary matching + match_all with ignore_vary.
+    let _ = cache_mgr_register_tenant(mut mgr, "vary", 16384u64, 16u64)
+    let pe = ct_make_req(8u32, CACHE_OP_PUT, 0u16, "c")
+    pe.has_request = true
+    pe.request = ct_req_data("GET", "https://example.com/greet", [ct_hdr("accept-language", "en")])
+    pe.has_response = true
+    pe.response = ct_res_data(200u16, "OK", "https://example.com/greet", [ct_hdr("vary", "Accept-Language")], "hello")
+    assert cache_mgr_handle_req(mut mgr, "vary", pe).status == IPC_CACHE_STATUS_OK
+
+    let pf = ct_make_req(9u32, CACHE_OP_PUT, 0u16, "c")
+    pf.has_request = true
+    pf.request = ct_req_data("GET", "https://example.com/greet", [ct_hdr("accept-language", "fr")])
+    pf.has_response = true
+    pf.response = ct_res_data(200u16, "OK", "https://example.com/greet", [ct_hdr("vary", "Accept-Language")], "bonjour")
+    assert cache_mgr_handle_req(mut mgr, "vary", pf).status == IPC_CACHE_STATUS_OK
+
+    let q_fr = ct_make_req(10u32, CACHE_OP_MATCH, 0u16, "c")
+    q_fr.has_request = true
+    q_fr.request = ct_req_data("GET", "https://example.com/greet", [ct_hdr("accept-language", "fr")])
+    let h_fr = cache_mgr_handle_req(mut mgr, "vary", q_fr)
+    assert h_fr.status == IPC_CACHE_STATUS_OK && ct_str(h_fr.responses[0].body) == "bonjour"
+
+    let q_all = ct_make_req(11u32, CACHE_OP_MATCH_ALL, CACHE_MATCH_FLAG_IGNORE_VARY, "c")
+    q_all.has_request = true
+    q_all.request = ct_req_data("GET", "https://example.com/greet", Vec.new())
+    let h_all = cache_mgr_handle_req(mut mgr, "vary", q_all)
+    assert h_all.status == IPC_CACHE_STATUS_OK && h_all.responses.len() == 2
+
+    // Invalid UTF-8 cache name rejected cleanly.
+    let bad = ct_make_req(12u32, CACHE_OP_OPEN, 0u16, "")
+    bad.cache_name.push(0xFFu8)
+    assert cache_mgr_handle_req(mut mgr, "vary", bad).status == IPC_CACHE_STATUS_INVALID
+
+    cache_mgr_free(mut mgr)
+}

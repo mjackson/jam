@@ -1,0 +1,2082 @@
+namespace jam_runtime
+
+// Pure-Blood non-blocking outbound WebSocket (RFC 6455) egress manager (`HostWsEgressMgr`).
+// Composes:
+//   - `ws_sm.blood`         (WsConnSm, generational TOKEN_KIND_WS = 9u8, bidirectional credits)
+//   - `jam_web.web_ws`      (RFC 6455 handshake builder/validator, frame codec, streaming decoder)
+//   - `egress_policy.blood` (SSRF IP classification, DNS pinning, ws/wss allow/deny, wss header injection)
+//   - `JamRuntimeApi` / `TlsShim` (non-blocking TCP, kqueue/epoll ev_ctl, CSPRNG, OpenSSL 3 TLS 1.2+)
+//
+// Invariants:
+//   - Connects directly to the pinned IP from `egress_validate_and_pin_dns` (zero DNS rebinding TOCTOU).
+//   - Preserves original hostname for TLS SNI and SAN verification on `wss://`.
+//   - Auto-replies `PING` -> `PONG` natively in Blood without waking JS, with a bounded DoS-safe queue.
+//   - TCP-coalescing safe: ALWAYS emits every already-decoded complete frame BEFORE any coalesced
+//     `Close`, `Error`, or EOF event (and drains trailing frames right after HTTP 101 headers).
+//   - Closes every FD and frees every owned SSL handle on cancel, error, EOF, worker death, and free.
+
+pub const WS_EGRESS_SCRATCH_CAP: u64 = 65536
+pub const WS_EGRESS_DNS_SCRATCH_CAP: u64 = 640
+pub const WS_EGRESS_INITIAL_SEND_CREDIT: u32 = 262144u32
+pub const WS_EGRESS_INITIAL_RECV_CREDIT: u32 = 262144u32
+pub const WS_EGRESS_MAX_PENDING_PONGS: u64 = 8
+pub const WS_EGRESS_MAX_TX_BYTES: u64 = 16777216
+pub const WS_EGRESS_MAX_PENDING_BYTES: u64 = 16777216
+pub const WS_EGRESS_MAX_RX_BYTES: u64 = 16777216
+pub const WS_EGRESS_MAX_CA_TOTAL_BYTES: u64 = 4194304
+pub const WS_EGRESS_DEFAULT_TIMEOUT_MS: u32 = 15000u32
+
+// Manager-level error codes emitted in `IpcWsEvent.error_code`.
+// Codes 1..=9 mirror `WS_ERR_*` in `ws_sm.blood`.
+pub const WS_MGR_ERR_TIMEOUT: u32 = 10u32
+pub const WS_MGR_ERR_POLICY: u32 = 11u32
+pub const WS_MGR_ERR_CONCURRENCY: u32 = 12u32
+pub const WS_MGR_ERR_BAD_URL: u32 = 13u32
+pub const WS_MGR_ERR_TLS_VERIFY: u32 = 14u32
+pub const WS_MGR_ERR_CREDIT: u32 = 15u32
+
+priv const WEM_TLS_OK: i32 = 0
+priv const WEM_TLS_WANT_READ: i32 = 1
+priv const WEM_TLS_WANT_WRITE: i32 = 2
+priv const WEM_TLS_EOF: i32 = 3
+priv const WEM_TLS_ERR_VERIFY: i32 = -2
+
+pub enum WsEgressOutEvent {
+    Event {
+        worker_slot: u32,
+        worker_gen: u32,
+        stream_id: u32,
+        event: IpcWsEvent,
+    },
+    Window {
+        worker_slot: u32,
+        worker_gen: u32,
+        stream_id: u32,
+        window: IpcWsWindow,
+    },
+    WantEvCtl {
+        op: i32,
+        fd: i32,
+        events: u32,
+        token: u64,
+    },
+}
+
+pub struct WsEgressTenant {
+    pub tenant_id: str
+    pub policy: OutboundPolicy
+    pub tls_ctx: Option<std.ffi.MutPtr<u8>>
+    pub owns_tls_ctx: bool
+    pub load_default_paths: i32
+    pub active_count: u32
+}
+
+priv struct WsPendingMsg {
+    kind: u8
+    data: Vec<u8>
+}
+
+priv struct WsPendingClose {
+    code: u16
+    reason: Vec<u8>
+}
+
+pub struct WsEgressConn {
+    pub sm: WsConnSm
+    pub worker_slot: u32
+    pub worker_gen: u32
+    pub stream_id: u32
+    pub ws_id: u32
+    pub tenant_idx: u64
+    pub fd: i32
+    pub tls_conn: Option<std.ffi.MutPtr<u8>>
+    pub ev_registered: bool
+    pub ev_events: u32
+    pub deadline_ns: u64
+    pub url: ParsedEgressUrl
+    pub origin: Option<str>
+    pub protocols: Vec<str>
+    pub base_headers: Vec<EgressHeader>
+    pub client_key: str
+    pub pinned_ip: ParsedIp
+    pub decoder: jam_web.WsFrameDecoder
+    pub rx_buf: Vec<u8>
+    pub rx_off: u64
+    pub tx_buf: Vec<u8>
+    pub tx_off: u64
+    pub send_credit_owed: u32
+    pub pong_queue: Vec<Vec<u8>>
+    pub pending_events: Vec<WsPendingMsg>
+    pub pending_bytes: u64
+    pub pending_close: Option<WsPendingClose>
+    pub pending_close_emitted: bool
+    pub pending_error: Option<(u32, str)>
+    pub pending_eof: bool
+    pub close_frame_queued: bool
+    pub tls_hs_want_write: bool
+    pub tls_want_read_for_write: bool
+    pub tls_want_write_for_read: bool
+}
+
+pub struct HostWsEgressMgr {
+    pub tenants: Vec<WsEgressTenant>
+    pub conns: Vec<WsEgressConn>
+    pub rx_scratch: Vec<u8>
+    pub dns_scratch: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Low-level helpers
+// ---------------------------------------------------------------------------
+
+priv fn wem_str_to_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    move out
+}
+
+priv fn wem_bytes_to_str(b: [u8]) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn wem_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn wem_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() { dst.push(src[i]) }
+}
+
+priv fn wem_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn wem_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if wem_lower_byte(ab[i]) != wem_lower_byte(bb[i]) { return false }
+    }
+    true
+}
+
+priv fn wem_is_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn wem_slice_str(b: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(b[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn wem_slice_lower_str(b: [u8], lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(wem_lower_byte(b[i])) }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn wem_parse_port_strict(b: [u8]) -> Option<u16> {
+    if b.len() == 0 || b.len() > 5 || b[0] == 0x30u8 { return .None }
+    let val: u32 = 0u32
+    for i in 0..b.len() {
+        let c = b[i]
+        if !wem_is_digit(c) { return .None }
+        val = val * 10u32 + (c - 0x30u8).to_u32()
+    }
+    if val < 1u32 || val > 65535u32 { return .None }
+    .Some(val.to_u16())
+}
+
+priv fn wem_push_u16_dec(mut out: Vec<u8>, v: u16) {
+    if v == 0u16 {
+        out.push(0x30u8)
+        return
+    }
+    let digits: Vec<u8> = Vec.with_capacity(5)
+    let x = v
+    while x > 0u16 {
+        digits.push((0x30u16 + (x % 10u16)).to_u8())
+        x /= 10u16
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+}
+
+priv fn wem_is_dns_name(b: [u8]) -> bool {
+    if b.len() == 0 || b.len() > 253 { return false }
+    if b[0] == 0x2Eu8 || b[0] == 0x2Du8 || b[b.len() - 1] == 0x2Du8 { return false }
+    let label_len: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 0x61u8 && c <= 0x7Au8) || (c >= 0x41u8 && c <= 0x5Au8) || wem_is_digit(c) || c == 0x2Du8 || c == 0x2Eu8
+        if !ok { return false }
+        if c == 0x2Eu8 {
+            if label_len == 0 || label_len > 63 { return false }
+            if i > 0 && b[i - 1] == 0x2Du8 { return false }
+            label_len = 0
+        } else {
+            if label_len == 0 && c == 0x2Du8 { return false }
+            label_len += 1
+            if label_len > 63 { return false }
+        }
+    }
+    label_len > 0 && label_len <= 63
+}
+
+priv fn wem_is_obfuscated_v4(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let last_start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 0x2Eu8 { last_start = i + 1 }
+    }
+    let last = b[last_start..b.len()]
+    if last.len() == 0 { return false }
+    if last.len() >= 2 && last[0] == 0x30u8 && (last[1] == 0x78u8 || last[1] == 0x58u8) {
+        return true
+    }
+    for i in 0..last.len() {
+        if !wem_is_digit(last[i]) { return false }
+    }
+    true
+}
+
+priv fn wem_empty_url() -> ParsedEgressUrl {
+    ParsedEgressUrl {
+        scheme: "",
+        host: "",
+        host_header: "",
+        origin: "",
+        port: 0u16,
+        target: "/",
+        canonical_url: "",
+        is_ip_literal: false,
+        literal_ip: .None,
+    }
+}
+
+priv fn wem_zero_ipv4() -> ParsedIp {
+    .V4(Ipv4Addr { bits: 0u32 })
+}
+
+priv fn wem_clone_policy(p: OutboundPolicy) -> OutboundPolicy {
+    let allow: Vec<str> = Vec.with_capacity(p.allow.len())
+    for i in 0..p.allow.len() { allow.push(p.allow[i].clone()) }
+    let deny: Vec<str> = Vec.with_capacity(p.deny.len())
+    for i in 0..p.deny.len() { deny.push(p.deny[i].clone()) }
+    let header_rules: Vec<HeaderInjectionRule> = Vec.with_capacity(p.header_rules.len())
+    for i in 0..p.header_rules.len() {
+        let r = p.header_rules[i]
+        header_rules.push(HeaderInjectionRule {
+            host_pattern: r.host_pattern.clone(),
+            name: r.name.clone(),
+            value: r.value.clone(),
+        })
+    }
+    OutboundPolicy {
+        enabled: p.enabled,
+        has_allow_list: p.has_allow_list,
+        allow: move allow,
+        deny: move deny,
+        allow_private_ips: p.allow_private_ips,
+        max_redirects: p.max_redirects,
+        max_concurrent: p.max_concurrent,
+        max_response_bytes: p.max_response_bytes,
+        timeout_ms: p.timeout_ms,
+        header_rules: move header_rules,
+    }
+}
+
+// Strict `ws://` / `wss://` URL parser (rejects fragments per WHATWG WebSockets §9.3,
+// userinfo '@', backslashes, CTLs, obfuscated IPv4, and unbracketed IPv6).
+pub fn ws_egress_parse_url(raw: str) -> Option<ParsedEgressUrl> {
+    let b: [u8] = raw
+    if b.len() == 0 || b.len() > IPC_WS_MAX_URL_BYTES.to_u64() {
+        return .None
+    }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7Fu8 || c == 0x5Cu8 || c == 0x23u8 {
+            return .None
+        }
+    }
+    let sep: i64 = -1i64
+    if b.len() >= 3 {
+        for i in 0..(b.len() - 2) {
+            if b[i] == 0x3Au8 {
+                if b[i + 1] == 0x2Fu8 && b[i + 2] == 0x2Fu8 {
+                    sep = i.to_i64()
+                }
+                break
+            }
+        }
+    }
+    if sep <= 0i64 { return .None }
+    let s_end = sep.to_u64()
+    let scheme_raw = wem_slice_lower_str(b, 0, s_end)
+    let scheme = if scheme_raw == "ws" { "ws" }
+        else if scheme_raw == "wss" { "wss" }
+        else { return .None }
+    let def_port: u16 = if scheme == "wss" { 443u16 } else { 80u16 }
+
+    let auth_start = s_end + 3
+    let auth_end = b.len()
+    for i in auth_start..b.len() {
+        let c = b[i]
+        if c == 0x2Fu8 || c == 0x3Fu8 {
+            auth_end = i
+            break
+        }
+        if c == 0x40u8 { return .None }
+    }
+    let auth = b[auth_start..auth_end]
+    if auth.len() == 0 { return .None }
+
+    let host_lo: u64 = 0
+    let host_hi: u64 = auth.len()
+    let port_opt: Option<u16> = .None
+    if auth[0] == 0x5Bu8 {
+        let close: i64 = -1i64
+        for i in 1..auth.len() {
+            if auth[i] == 0x5Du8 { close = i.to_i64(); break }
+        }
+        if close <= 1i64 { return .None }
+        let ci = close.to_u64()
+        host_hi = ci + 1
+        if ci + 1 < auth.len() {
+            if auth[ci + 1] != 0x3Au8 { return .None }
+            let .Some(p) = wem_parse_port_strict(auth[(ci + 2)..auth.len()]) else { return .None }
+            port_opt = .Some(p)
+        }
+    } else {
+        let colon: i64 = -1i64
+        for i in 0..auth.len() {
+            if auth[i] == 0x3Au8 {
+                if colon >= 0i64 { return .None }
+                colon = i.to_i64()
+            }
+        }
+        if colon >= 0i64 {
+            let ci = colon.to_u64()
+            if ci == 0 { return .None }
+            host_hi = ci
+            let .Some(p) = wem_parse_port_strict(auth[(ci + 1)..auth.len()]) else { return .None }
+            port_opt = .Some(p)
+        }
+    }
+
+    let hb = auth[host_lo..host_hi]
+    if hb.len() == 0 || hb.len() > 253 { return .None }
+    let norm_host = ""
+    let auth_host = ""
+    let is_ip_literal = false
+    let literal_ip: Option<ParsedIp> = .None
+
+    if hb[0] == 0x5Bu8 {
+        if hb[hb.len() - 1] != 0x5Du8 { return .None }
+        let inner = wem_slice_str(hb, 1, hb.len() - 1)
+        let .Some(v6) = egress_parse_ipv6(inner) else { return .None }
+        let fmt = egress_format_ipv6(v6)
+        norm_host = fmt.clone()
+        auth_host = "[${fmt}]"
+        is_ip_literal = true
+        literal_ip = .Some(.V6(v6))
+    } else {
+        if hb[hb.len() - 1] == 0x5Du8 { return .None }
+        let host_raw = wem_slice_str(hb, 0, hb.len())
+        match egress_parse_ipv4(host_raw) {
+            .Some(v4) => {
+                let fmt = egress_format_ipv4(v4)
+                norm_host = fmt.clone()
+                auth_host = fmt
+                is_ip_literal = true
+                literal_ip = .Some(.V4(v4))
+            },
+            .None => {
+                for i in 0..hb.len() {
+                    if hb[i] == 0x3Au8 || hb[i] == 0x25u8 { return .None }
+                }
+                let end = hb.len()
+                if end > 1 && hb[end - 1] == 0x2Eu8 { end -= 1 }
+                if wem_is_obfuscated_v4(hb[0..end]) { return .None }
+                if !wem_is_dns_name(hb[0..end]) { return .None }
+                norm_host = wem_slice_lower_str(hb, 0, hb.len())
+                auth_host = norm_host.clone()
+            },
+        }
+    }
+
+    let port = match port_opt { .Some(p) => p, .None => def_port }
+    let host_header = if port == def_port {
+        auth_host.clone()
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(auth_host.len() + 6)
+        out.push_str(auth_host)
+        out.push(0x3Au8)
+        wem_push_u16_dec(mut out, port)
+        std.text.from_utf8(out) ?? ""
+    }
+    let target = if auth_end >= b.len() {
+        "/"
+    } else if b[auth_end] == 0x3Fu8 {
+        let q = wem_slice_str(b, auth_end, b.len())
+        "/${q}"
+    } else {
+        wem_slice_str(b, auth_end, b.len())
+    }
+    let origin = "${scheme}://${host_header}"
+    let canonical_url = "${origin}${target}"
+    .Some(ParsedEgressUrl {
+        scheme: scheme.clone(),
+        host: norm_host,
+        host_header,
+        origin,
+        port,
+        target,
+        canonical_url,
+        is_ip_literal,
+        literal_ip,
+    })
+}
+
+priv fn wem_ipv4_from_raw(buf: [u8], off: u64) -> Ipv4Addr {
+    let bits = (buf[off].to_u32() << 24u32)
+        | (buf[off + 1].to_u32() << 16u32)
+        | (buf[off + 2].to_u32() << 8u32)
+        | buf[off + 3].to_u32()
+    Ipv4Addr { bits }
+}
+
+priv fn wem_ipv6_from_raw(buf: [u8], off: u64) -> Ipv6Addr {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0..8 { hi = (hi << 8u64) | buf[off + i].to_u64() }
+    for i in 0..8 { lo = (lo << 8u64) | buf[off + 8 + i].to_u64() }
+    Ipv6Addr { hi, lo }
+}
+
+priv fn wem_decode_resolved_ips(buf: [u8], total_len: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let off: u64 = 0
+    while off < total_len {
+        let fam = buf[off]
+        if fam == 4u8 {
+            if off + 5 > total_len { return .None }
+            out.push(egress_format_ip(.V4(wem_ipv4_from_raw(buf, off + 1))))
+            off += 5
+        } else if fam == 6u8 {
+            if off + 17 > total_len { return .None }
+            out.push(egress_format_ip(.V6(wem_ipv6_from_raw(buf, off + 1))))
+            off += 17
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+priv fn wem_random_mask() -> Option<jam_web.WsMask> needs { JamRuntimeApi } {
+    let mk: [u8; 4] = [0u8; 4]
+    if JamRuntimeApi.fill_random(mut mk) != 0 {
+        return .None
+    }
+    .Some(jam_web.WsMask.Masked(mk))
+}
+
+priv fn wem_random_key() -> Option<str> needs { JamRuntimeApi } {
+    let r16: [u8; 16] = [0u8; 16]
+    if JamRuntimeApi.fill_random(mut r16) != 0 {
+        return .None
+    }
+    jam_web.ws_generate_key(r16)
+}
+
+priv fn wem_is_reserved_header_ci(name: str) -> bool {
+    wem_eq_ci(name, "host")
+        || wem_eq_ci(name, "upgrade")
+        || wem_eq_ci(name, "connection")
+        || wem_eq_ci(name, "sec-websocket-key")
+        || wem_eq_ci(name, "sec-websocket-version")
+        || wem_eq_ci(name, "sec-websocket-protocol")
+        || wem_eq_ci(name, "sec-websocket-extensions")
+}
+
+// ---------------------------------------------------------------------------
+// Manager construction, tenant registration, and teardown
+// ---------------------------------------------------------------------------
+
+pub fn ws_egress_mgr_new() -> HostWsEgressMgr {
+    let rx: Vec<u8> = Vec.with_capacity(WS_EGRESS_SCRATCH_CAP)
+    for _ in 0..WS_EGRESS_SCRATCH_CAP { rx.push(0u8) }
+    let dns: Vec<u8> = Vec.with_capacity(WS_EGRESS_DNS_SCRATCH_CAP)
+    for _ in 0..WS_EGRESS_DNS_SCRATCH_CAP { dns.push(0u8) }
+    HostWsEgressMgr {
+        tenants: Vec.new(),
+        conns: Vec.new(),
+        rx_scratch: move rx,
+        dns_scratch: move dns,
+    }
+}
+
+priv fn wem_find_tenant(mgr: HostWsEgressMgr, tenant_id: str) -> Option<u64> {
+    for i in 0..mgr.tenants.len() {
+        if mgr.tenants[i].tenant_id == tenant_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Registers or updates a tenant borrowing a shared SSL_CTX (e.g. from HostEgressMgr).
+// `ws_egress_mgr_free` will NOT free the borrowed SSL_CTX.
+pub fn ws_egress_mgr_register_shared_tenant(
+    mut mgr: HostWsEgressMgr,
+    tenant_id: str,
+    policy: OutboundPolicy,
+    shared_tls_ctx: Option<std.ffi.MutPtr<u8>>,
+    load_default_paths: i32,
+) needs { TlsShim } {
+    match wem_find_tenant(mgr, tenant_id) {
+        .Some(idx) => {
+            if mgr.tenants[idx].owns_tls_ctx {
+                match mgr.tenants[idx].tls_ctx {
+                    .Some(old) => { TlsShim.ctx_free(old) },
+                    .None => {},
+                }
+            }
+            mgr.tenants[idx].policy = wem_clone_policy(policy)
+            mgr.tenants[idx].tls_ctx = shared_tls_ctx
+            mgr.tenants[idx].owns_tls_ctx = false
+            mgr.tenants[idx].load_default_paths = load_default_paths
+        },
+        .None => {
+            mgr.tenants.push(WsEgressTenant {
+                tenant_id: tenant_id.clone(),
+                policy: wem_clone_policy(policy),
+                tls_ctx: shared_tls_ctx,
+                owns_tls_ctx: false,
+                load_default_paths,
+                active_count: 0u32,
+            })
+        },
+    }
+}
+
+// Registers or updates a tenant with its own CA PEM bundle (freed on replace/free).
+pub fn ws_egress_mgr_register_tenant_ca_pem(
+    mut mgr: HostWsEgressMgr,
+    tenant_id: str,
+    policy: OutboundPolicy,
+    ca_pem: [u8],
+    load_default_paths: i32,
+) -> i32 needs { TlsShim } {
+    if ca_pem.len() > WS_EGRESS_MAX_CA_TOTAL_BYTES {
+        return -1
+    }
+    let ctx_opt: Option<std.ffi.MutPtr<u8>> = if ca_pem.is_empty() {
+        .None
+    } else {
+        let .Some(ctx) = TlsShim.ctx_new(ca_pem, load_default_paths) else { return -1 }
+        .Some(ctx)
+    }
+    match wem_find_tenant(mgr, tenant_id) {
+        .Some(idx) => {
+            if mgr.tenants[idx].owns_tls_ctx {
+                match mgr.tenants[idx].tls_ctx {
+                    .Some(old) => TlsShim.ctx_free(old),
+                    .None => {},
+                }
+            }
+            mgr.tenants[idx].policy = wem_clone_policy(policy)
+            mgr.tenants[idx].tls_ctx = ctx_opt
+            mgr.tenants[idx].owns_tls_ctx = ctx_opt.is_some()
+            mgr.tenants[idx].load_default_paths = load_default_paths
+        },
+        .None => {
+            mgr.tenants.push(WsEgressTenant {
+                tenant_id: tenant_id.clone(),
+                policy: wem_clone_policy(policy),
+                tls_ctx: ctx_opt,
+                owns_tls_ctx: ctx_opt.is_some(),
+                load_default_paths,
+                active_count: 0u32,
+            })
+        },
+    }
+    0
+}
+
+priv fn wem_emit_ev_ctl(
+    mut out: Vec<WsEgressOutEvent>,
+    ev_fd: i32,
+    op: i32,
+    fd: i32,
+    events: u32,
+    token: u64,
+) -> i32 needs { JamRuntimeApi } {
+    if ev_fd >= 0 {
+        return JamRuntimeApi.ev_ctl(ev_fd, op, fd, events, token)
+    }
+    out.push(.WantEvCtl { op, fd, events, token })
+    0
+}
+
+priv fn wem_conn_release_io(
+    mut conn: WsEgressConn,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    if conn.fd >= 0 && conn.ev_registered {
+        let _ = wem_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_DEL, conn.fd, 0u32, 0u64)
+        conn.ev_registered = false
+        conn.ev_events = 0u32
+    }
+    match conn.tls_conn {
+        .Some(tc) => {
+            TlsShim.conn_free(tc)
+            conn.tls_conn = .None
+        },
+        .None => {},
+    }
+    if conn.fd >= 0 {
+        JamRuntimeApi.fd_close(conn.fd)
+        conn.fd = -1
+    }
+    conn.tls_hs_want_write = false
+    conn.tls_want_read_for_write = false
+    conn.tls_want_write_for_read = false
+}
+
+pub fn ws_egress_mgr_free(mut mgr: HostWsEgressMgr) needs { JamRuntimeApi, TlsShim } {
+    let dummy: Vec<WsEgressOutEvent> = Vec.new()
+    for conn in mut mgr.conns {
+        wem_conn_release_io(mut conn, -1, mut dummy)
+        let _ = ws_conn_sm_cancel(mut conn.sm, WS_REASON_CANCELLED)
+    }
+    mgr.conns.clear()
+    for tenant in mut mgr.tenants {
+        if tenant.owns_tls_ctx {
+            match tenant.tls_ctx {
+                .Some(ctx) => {
+                    TlsShim.ctx_free(ctx)
+                    tenant.tls_ctx = .None
+                },
+                .None => {},
+            }
+            tenant.owns_tls_ctx = false
+        }
+        tenant.active_count = 0u32
+    }
+    mgr.tenants.clear()
+}
+
+pub fn ws_egress_mgr_active_count(mgr: HostWsEgressMgr) -> u32 {
+    let count: u32 = 0u32
+    for i in 0..mgr.conns.len() {
+        if ws_conn_sm_is_active(mgr.conns[i].sm) {
+            count += 1u32
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Internal connection helpers & ev_ctl sync
+// ---------------------------------------------------------------------------
+
+priv fn wem_desired_events(conn: WsEgressConn) -> u32 {
+    if !ws_conn_sm_is_active(conn.sm) { return 0u32 }
+    match conn.sm.phase {
+        .Connecting => EGRESS_EV_WRITE,
+        .TlsHandshake => if conn.tls_hs_want_write { EGRESS_EV_WRITE } else { EGRESS_EV_READ },
+        .Handshaking => {
+            let ev: u32 = 0u32
+            if conn.tx_off < conn.tx_buf.len() {
+                ev = ev | (if conn.tls_want_read_for_write { EGRESS_EV_READ } else { EGRESS_EV_WRITE })
+            }
+            if conn.tls_want_write_for_read {
+                ev = ev | EGRESS_EV_WRITE
+            } else {
+                ev = ev | EGRESS_EV_READ
+            }
+            ev
+        },
+        .Open | .Closing => {
+            let ev: u32 = 0u32
+            let want_tx = conn.tx_off < conn.tx_buf.len() || (!conn.pong_queue.is_empty() && !conn.close_frame_queued)
+            if want_tx {
+                ev = ev | (if conn.tls_want_read_for_write { EGRESS_EV_READ } else { EGRESS_EV_WRITE })
+            }
+            let can_rx = !conn.sm.close_recvd
+                && !conn.pending_eof
+                && conn.pending_close.is_none()
+                && conn.pending_error.is_none()
+                && conn.pending_bytes < WS_EGRESS_MAX_PENDING_BYTES
+                && (conn.sm.recv_credit > 0u32 || conn.pending_events.is_empty())
+            if can_rx {
+                ev = ev | (if conn.tls_want_write_for_read { EGRESS_EV_WRITE } else { EGRESS_EV_READ })
+            }
+            ev
+        },
+        _ => 0u32,
+    }
+}
+
+priv fn wem_sync_ev_ctl(
+    mut conn: WsEgressConn,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi } {
+    if conn.fd < 0 || !ws_conn_sm_is_active(conn.sm) {
+        if conn.fd >= 0 && conn.ev_registered {
+            let _ = wem_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_DEL, conn.fd, 0u32, 0u64)
+            conn.ev_registered = false
+            conn.ev_events = 0u32
+        }
+        return true
+    }
+    let want = wem_desired_events(conn)
+    if want == 0u32 {
+        if conn.ev_registered {
+            let _ = wem_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_DEL, conn.fd, 0u32, 0u64)
+            conn.ev_registered = false
+            conn.ev_events = 0u32
+        }
+        return true
+    }
+    let tok = ws_conn_sm_token(conn.sm)
+    if !conn.ev_registered {
+        if wem_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_ADD, conn.fd, want, tok) < 0 {
+            return false
+        }
+        conn.ev_registered = true
+        conn.ev_events = want
+    } else if conn.ev_events != want {
+        if wem_emit_ev_ctl(mut out, ev_fd, EGRESS_EV_MOD, conn.fd, want, tok) < 0 {
+            return false
+        }
+        conn.ev_events = want
+    }
+    true
+}
+
+priv fn wem_dec_tenant_active(mut mgr: HostWsEgressMgr, tenant_idx: u64) {
+    if tenant_idx < mgr.tenants.len() && mgr.tenants[tenant_idx].active_count > 0u32 {
+        mgr.tenants[tenant_idx].active_count -= 1u32
+    }
+}
+
+priv fn wem_emit_error_event(conn: WsEgressConn, error_code: u32, reason: str, mut out: Vec<WsEgressOutEvent>) {
+    out.push(.Event {
+        worker_slot: conn.worker_slot,
+        worker_gen: conn.worker_gen,
+        stream_id: conn.stream_id,
+        event: IpcWsEvent {
+            ws_id: conn.ws_id,
+            kind: WS_EVENT_ERROR,
+            flags: 0u16,
+            code: 0u16,
+            error_code,
+            protocol: Vec.new(),
+            data: wem_str_to_bytes(reason),
+        },
+    })
+}
+
+priv fn wem_emit_close_event(conn: WsEgressConn, code: u16, was_clean: bool, reason: [u8], mut out: Vec<WsEgressOutEvent>) {
+    let flags: u16 = if was_clean { WS_EVENT_FLAG_WAS_CLEAN } else { 0u16 }
+    out.push(.Event {
+        worker_slot: conn.worker_slot,
+        worker_gen: conn.worker_gen,
+        stream_id: conn.stream_id,
+        event: IpcWsEvent {
+            ws_id: conn.ws_id,
+            kind: WS_EVENT_CLOSE,
+            flags,
+            code,
+            error_code: 0u32,
+            protocol: Vec.new(),
+            data: wem_copy_bytes(reason),
+        },
+    })
+}
+
+priv fn wem_fail_conn(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    sm_err: u32,
+    out_err: u32,
+    reason: str,
+    mut out: Vec<WsEgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    let was_active = ws_conn_sm_is_active(mgr.conns[slot].sm)
+    wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    let _ = ws_conn_sm_fail(mut mgr.conns[slot].sm, sm_err)
+    let tidx = mgr.conns[slot].tenant_idx
+    if was_active { wem_dec_tenant_active(mut mgr, tidx) }
+    wem_emit_error_event(mgr.conns[slot], out_err, reason, mut out)
+}
+
+priv fn wem_cancel_conn_internal(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    reason_code: u32,
+    emit_event: bool,
+    reason: str,
+    mut out: Vec<WsEgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    if !ws_conn_sm_is_active(mgr.conns[slot].sm) { return }
+    wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    let _ = ws_conn_sm_cancel(mut mgr.conns[slot].sm, reason_code)
+    let tidx = mgr.conns[slot].tenant_idx
+    wem_dec_tenant_active(mut mgr, tidx)
+    if emit_event {
+        if reason_code == WS_REASON_TIMEOUT {
+            wem_emit_error_event(mgr.conns[slot], WS_MGR_ERR_TIMEOUT, reason, mut out)
+        } else {
+            wem_emit_close_event(mgr.conns[slot], jam_web.WS_CLOSE_ABNORMAL, false, wem_str_to_bytes(reason), mut out)
+        }
+    }
+}
+
+priv fn wem_finish_clean(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) needs { JamRuntimeApi, TlsShim } {
+    let was_active = ws_conn_sm_is_active(mgr.conns[slot].sm)
+    wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    let tidx = mgr.conns[slot].tenant_idx
+    if was_active { wem_dec_tenant_active(mut mgr, tidx) }
+}
+
+priv fn wem_sync_ev_ctl_or_fail(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    if !wem_sync_ev_ctl(mut mgr.conns[slot], ev_fd, mut out) {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_CONNECT, WS_ERR_CONNECT, "event loop registration failed", mut out)
+        return false
+    }
+    true
+}
+
+priv fn wem_alloc_slot(mut mgr: HostWsEgressMgr) -> u64 {
+    for i in 0..mgr.conns.len() {
+        let ph = mgr.conns[i].sm.phase
+        if ph == .Idle {
+            return i
+        }
+        if ws_conn_sm_is_terminal(ph) {
+            let _ = ws_conn_sm_recycle(mut mgr.conns[i].sm)
+            return i
+        }
+    }
+    let idx = mgr.conns.len()
+    mgr.conns.push(WsEgressConn {
+        sm: ws_conn_sm_new(idx.to_u32(), 1u32),
+        worker_slot: 0u32,
+        worker_gen: 0u32,
+        stream_id: 0u32,
+        ws_id: 0u32,
+        tenant_idx: 0,
+        fd: -1,
+        tls_conn: .None,
+        ev_registered: false,
+        ev_events: 0u32,
+        deadline_ns: 0u64,
+        url: wem_empty_url(),
+        origin: .None,
+        protocols: Vec.new(),
+        base_headers: Vec.new(),
+        client_key: "",
+        pinned_ip: wem_zero_ipv4(),
+        decoder: jam_web.ws_decoder_new(jam_web.WsRole.Client),
+        rx_buf: Vec.new(),
+        rx_off: 0u64,
+        tx_buf: Vec.new(),
+        tx_off: 0u64,
+        send_credit_owed: 0u32,
+        pong_queue: Vec.new(),
+        pending_events: Vec.new(),
+        pending_bytes: 0u64,
+        pending_close: .None,
+        pending_close_emitted: false,
+        pending_error: .None,
+        pending_eof: false,
+        close_frame_queued: false,
+        tls_hs_want_write: false,
+        tls_want_read_for_write: false,
+        tls_want_write_for_read: false,
+    })
+    idx
+}
+
+priv fn wem_find_active(
+    mgr: HostWsEgressMgr,
+    worker_slot: u32,
+    stream_id: u32,
+    ws_id: u32,
+) -> Option<u64> {
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if ws_conn_sm_is_active(c.sm)
+            && c.worker_slot == worker_slot
+            && c.stream_id == stream_id
+            && c.ws_id == ws_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Low-level read/write dispatch (plain TCP or TLS)
+// ---------------------------------------------------------------------------
+
+priv fn wem_write_some(conn: WsEgressConn, data: [u8]) -> (i32, u64) needs { JamRuntimeApi, TlsShim } {
+    match conn.tls_conn {
+        .Some(tc) => {
+            let out_n: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+            let rc = TlsShim.write(tc, data, mut out_n)
+            if rc == WEM_TLS_OK { return (0, out_n[0].to_u64()) }
+            if rc == WEM_TLS_WANT_READ { return (WEM_TLS_WANT_READ, 0u64) }
+            if rc == WEM_TLS_WANT_WRITE { return (WEM_TLS_WANT_WRITE, 0u64) }
+            if rc == WEM_TLS_ERR_VERIFY { return (WEM_TLS_ERR_VERIFY, 0u64) }
+            (-1, 0u64)
+        },
+        .None => {
+            let n = JamRuntimeApi.fd_write_some(conn.fd, data)
+            if n == -2 { return (WEM_TLS_WANT_WRITE, 0u64) }
+            if n < 0 { return (-1, 0u64) }
+            (0, n.to_u64())
+        },
+    }
+}
+
+priv fn wem_read_some(conn: WsEgressConn, mut buf: [u8]) -> (i32, u64) needs { JamRuntimeApi, TlsShim } {
+    match conn.tls_conn {
+        .Some(tc) => {
+            let out_n: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+            let rc = TlsShim.read(tc, mut buf, mut out_n)
+            if rc == WEM_TLS_OK {
+                let got = out_n[0].to_u64()
+                return (if got == 0 { WEM_TLS_EOF } else { 0 }, got)
+            }
+            if rc == WEM_TLS_WANT_READ { return (WEM_TLS_WANT_READ, 0u64) }
+            if rc == WEM_TLS_WANT_WRITE { return (WEM_TLS_WANT_WRITE, 0u64) }
+            if rc == WEM_TLS_EOF { return (WEM_TLS_EOF, 0u64) }
+            if rc == WEM_TLS_ERR_VERIFY { return (WEM_TLS_ERR_VERIFY, 0u64) }
+            (-1, 0u64)
+        },
+        .None => {
+            let n = JamRuntimeApi.fd_read(conn.fd, mut buf)
+            if n == -2 { return (WEM_TLS_WANT_READ, 0u64) }
+            if n == 0 { return (WEM_TLS_EOF, 0u64) }
+            if n < 0 { return (-1, 0u64) }
+            (0, n.to_u64())
+        },
+    }
+}
+
+priv fn wem_compact_buf(mut buf: Vec<u8>, mut off: [u64; 1]) {
+    if off[0] == 0u64 { return }
+    if off[0] >= buf.len() {
+        buf.clear()
+        off[0] = 0u64
+        return
+    }
+    let rem = buf.len() - off[0]
+    let shifted: Vec<u8> = Vec.with_capacity(rem)
+    for i in 0..rem { shifted.push(buf[off[0] + i]) }
+    buf = move shifted
+    off[0] = 0u64
+}
+
+priv fn wem_compact_tx(mut conn: WsEgressConn) {
+    if conn.tx_off == 0u64 { return }
+    if conn.tx_off >= conn.tx_buf.len() {
+        conn.tx_buf.clear()
+        conn.tx_off = 0u64
+        return
+    }
+    let rem = conn.tx_buf.len() - conn.tx_off
+    let shifted: Vec<u8> = Vec.with_capacity(rem)
+    for i in 0..rem { shifted.push(conn.tx_buf[conn.tx_off + i]) }
+    conn.tx_buf = move shifted
+    conn.tx_off = 0u64
+}
+
+priv fn wem_compact_rx(mut conn: WsEgressConn) {
+    if conn.rx_off == 0u64 { return }
+    if conn.rx_off >= conn.rx_buf.len() {
+        conn.rx_buf.clear()
+        conn.rx_off = 0u64
+        return
+    }
+    let rem = conn.rx_buf.len() - conn.rx_off
+    let shifted: Vec<u8> = Vec.with_capacity(rem)
+    for i in 0..rem { shifted.push(conn.rx_buf[conn.rx_off + i]) }
+    conn.rx_buf = move shifted
+    conn.rx_off = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Handshake, TX (with bounded PONG queue), RX (coalescing-safe!)
+// ---------------------------------------------------------------------------
+
+priv fn wem_queue_handshake(mut mgr: HostWsEgressMgr, slot: u64) -> bool needs { JamRuntimeApi } {
+    let .Some(key) = wem_random_key() else { return false }
+    let tidx = mgr.conns[slot].tenant_idx
+    let policy = wem_clone_policy(mgr.tenants[tidx].policy)
+    let url = mgr.conns[slot].url
+    let injected = egress_inject_headers_for_url(policy, url.scheme, url.host, url.port)
+
+    let extra: Vec<jam_web.WsHandshakeHeader> = Vec.new()
+    let has_origin = mgr.conns[slot].origin.is_some()
+    for i in 0..mgr.conns[slot].base_headers.len() {
+        let h = mgr.conns[slot].base_headers[i]
+        if has_origin && wem_eq_ci(h.name, "origin") { continue }
+        let overridden = for k in 0..injected.len() {
+            if wem_eq_ci(injected[k].name, h.name) { break true }
+        } else { false }
+        if overridden { continue }
+        extra.push(jam_web.WsHandshakeHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    for i in 0..injected.len() {
+        let ih = injected[i]
+        if wem_is_reserved_header_ci(ih.name) { continue }
+        if has_origin && wem_eq_ci(ih.name, "origin") { continue }
+        extra.push(jam_web.WsHandshakeHeader { name: ih.name.clone(), value: ih.value.clone() })
+    }
+    match jam_web.ws_build_client_handshake(
+        url.target,
+        url.host_header,
+        key,
+        mgr.conns[slot].origin,
+        mgr.conns[slot].protocols,
+        extra,
+    ) {
+        .Ok(bytes) => {
+            mgr.conns[slot].client_key = key
+            mgr.conns[slot].tx_buf = move bytes
+            mgr.conns[slot].tx_off = 0u64
+            true
+        },
+        .Error(_) => false,
+    }
+}
+
+priv fn wem_on_tcp_connected(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    if !wem_queue_handshake(mut mgr, slot) {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_HANDSHAKE, WS_ERR_HANDSHAKE, "failed to build WebSocket handshake", mut out)
+        return false
+    }
+    let _ = ws_conn_sm_connected(mut mgr.conns[slot].sm)
+    if mgr.conns[slot].sm.is_tls {
+        let tidx = mgr.conns[slot].tenant_idx
+        if mgr.tenants[tidx].tls_ctx.is_none() && mgr.tenants[tidx].policy.enabled {
+            let empty_pem: [u8] = []
+            mgr.tenants[tidx].tls_ctx = TlsShim.ctx_new(empty_pem, mgr.tenants[tidx].load_default_paths)
+            mgr.tenants[tidx].owns_tls_ctx = mgr.tenants[tidx].tls_ctx.is_some()
+        }
+        let .Some(ctx) = mgr.tenants[tidx].tls_ctx else {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_ERR_TLS, "TLS context not configured", mut out)
+            return false
+        }
+        let is_lit_i32: i32 = if mgr.conns[slot].url.is_ip_literal { 1 } else { 0 }
+        let host_bytes = wem_str_to_bytes(mgr.conns[slot].url.host)
+        let .Some(tc) = TlsShim.conn_new(ctx, mgr.conns[slot].fd, host_bytes, is_lit_i32) else {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_ERR_TLS, "TLS connection init failed", mut out)
+            return false
+        }
+        mgr.conns[slot].tls_conn = .Some(tc)
+        return wem_drive_tls_handshake(mut mgr, slot, ev_fd, mut out)
+    }
+    wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+}
+
+priv fn wem_drive_tls_handshake(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    let .Some(tc) = mgr.conns[slot].tls_conn else {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_ERR_TLS, "missing TLS conn", mut out)
+        return false
+    }
+    let rc = TlsShim.handshake(tc)
+    if rc == WEM_TLS_WANT_READ {
+        mgr.conns[slot].tls_hs_want_write = false
+        return wem_sync_ev_ctl_or_fail(mut mgr, slot, ev_fd, mut out)
+    }
+    if rc == WEM_TLS_WANT_WRITE {
+        mgr.conns[slot].tls_hs_want_write = true
+        return wem_sync_ev_ctl_or_fail(mut mgr, slot, ev_fd, mut out)
+    }
+    if rc == WEM_TLS_ERR_VERIFY {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_MGR_ERR_TLS_VERIFY, "TLS certificate verification failed", mut out)
+        return false
+    }
+    if rc != WEM_TLS_OK {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_ERR_TLS, "TLS handshake failed", mut out)
+        return false
+    }
+    let _ = ws_conn_sm_tls_established(mut mgr.conns[slot].sm)
+    wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+}
+
+priv fn wem_flush_pong_queue_into_tx(mut conn: WsEgressConn) -> bool needs { JamRuntimeApi } {
+    if conn.pong_queue.is_empty() || conn.close_frame_queued {
+        return true
+    }
+    for i in 0..conn.pong_queue.len() {
+        let .Some(mask) = wem_random_mask() else { return false }
+        match jam_web.ws_encode_pong_frame(conn.pong_queue[i], mask) {
+            .Ok(frame) => {
+                if conn.tx_buf.len() <= WS_EGRESS_MAX_TX_BYTES && WS_EGRESS_MAX_TX_BYTES - conn.tx_buf.len() >= frame.len() {
+                    wem_append_bytes(mut conn.tx_buf, frame)
+                }
+            },
+            .Error(_) => {},
+        }
+    }
+    conn.pong_queue.clear()
+    true
+}
+
+priv fn wem_drive_tx(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    mgr.conns[slot].tls_want_read_for_write = false
+    if mgr.conns[slot].tx_off >= mgr.conns[slot].tx_buf.len() {
+        wem_compact_tx(mut mgr.conns[slot])
+        if !wem_flush_pong_queue_into_tx(mut mgr.conns[slot]) {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "CSPRNG failure generating WebSocket mask", mut out)
+            return false
+        }
+    }
+    while mgr.conns[slot].tx_off < mgr.conns[slot].tx_buf.len() {
+        let off = mgr.conns[slot].tx_off
+        let end = mgr.conns[slot].tx_buf.len()
+        let slice = mgr.conns[slot].tx_buf[off..end]
+        let (rc, wrote) = wem_write_some(mgr.conns[slot], slice)
+        if rc == WEM_TLS_WANT_WRITE { break }
+        if rc == WEM_TLS_WANT_READ {
+            mgr.conns[slot].tls_want_read_for_write = true
+            break
+        }
+        if rc == WEM_TLS_ERR_VERIFY {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_MGR_ERR_TLS_VERIFY, "TLS certificate verification failed", mut out)
+            return false
+        }
+        if rc < 0 {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "WebSocket write failed", mut out)
+            return false
+        }
+        if wrote == 0u64 { break }
+        mgr.conns[slot].tx_off += wrote
+    }
+
+    if mgr.conns[slot].tx_off >= mgr.conns[slot].tx_buf.len() {
+        wem_compact_tx(mut mgr.conns[slot])
+        // Refund worker send credit once queued bytes are actually written to the socket.
+        let refund = mgr.conns[slot].send_credit_owed
+        if refund > 0u32 {
+            mgr.conns[slot].send_credit_owed = 0u32
+            if mgr.conns[slot].sm.phase == .Open || (mgr.conns[slot].sm.phase == .Closing && !mgr.conns[slot].sm.close_sent) {
+                let _ = ws_conn_sm_grant_send_credit(mut mgr.conns[slot].sm, refund)
+            }
+            out.push(.Window {
+                worker_slot: mgr.conns[slot].worker_slot,
+                worker_gen: mgr.conns[slot].worker_gen,
+                stream_id: mgr.conns[slot].stream_id,
+                window: IpcWsWindow {
+                    ws_id: mgr.conns[slot].ws_id,
+                    dir: WS_WINDOW_DIR_SEND,
+                    delta: refund,
+                },
+            })
+        }
+        // Flush any PONGs that arrived while the previous frame was mid-write.
+        if !mgr.conns[slot].pong_queue.is_empty() && !mgr.conns[slot].close_frame_queued {
+            if !wem_flush_pong_queue_into_tx(mut mgr.conns[slot]) {
+                wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "CSPRNG failure generating WebSocket mask", mut out)
+                return false
+            }
+            if mgr.conns[slot].tx_off < mgr.conns[slot].tx_buf.len() {
+                return wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+            }
+        }
+        // Clean close finishes only after the Close reply frame is flushed AND pending events drained.
+        if mgr.conns[slot].sm.phase == .Closed
+            && mgr.conns[slot].sm.was_clean
+            && mgr.conns[slot].pending_events.is_empty()
+            && mgr.conns[slot].pending_close_emitted {
+            wem_finish_clean(mut mgr, slot, ev_fd, mut out)
+            return false
+        }
+    }
+    wem_sync_ev_ctl_or_fail(mut mgr, slot, ev_fd, mut out)
+}
+
+priv fn wem_queue_pong(mut conn: WsEgressConn, payload: [u8]) {
+    if conn.sm.close_sent || conn.close_frame_queued { return }
+    let copy = wem_copy_bytes(payload)
+    if conn.pong_queue.len() >= WS_EGRESS_MAX_PENDING_PONGS {
+        // Per RFC 6455 §5.5.2, retain the most recent PING payload under flood.
+        let last = conn.pong_queue.len() - 1
+        conn.pong_queue[last] = move copy
+        return
+    }
+    conn.pong_queue.push(move copy)
+}
+
+priv fn wem_queue_close_frame(mut conn: WsEgressConn, code: u16, reason: [u8]) -> bool needs { JamRuntimeApi } {
+    if conn.close_frame_queued { return true }
+    let .Some(mask) = wem_random_mask() else { return false }
+    let res = if code == 0u16 || code == jam_web.WS_CLOSE_NO_STATUS {
+        jam_web.ws_encode_empty_close_frame(mask)
+    } else if jam_web.ws_is_valid_wire_close_code(code) {
+        jam_web.ws_encode_close_frame(code, reason, mask)
+    } else {
+        jam_web.ws_encode_empty_close_frame(mask)
+    }
+    match res {
+        .Ok(frame) => {
+            conn.pong_queue.clear() // RFC 6455 §5.5.1: no frames after Close
+            wem_append_bytes(mut conn.tx_buf, frame)
+            conn.close_frame_queued = true
+            true
+        },
+        .Error(_) => false,
+    }
+}
+
+priv fn wem_pop_first_pending(mut conn: WsEgressConn) -> Option<WsPendingMsg> {
+    if conn.pending_events.is_empty() { return .None }
+    let first_kind = conn.pending_events[0].kind
+    let first_data = wem_copy_bytes(conn.pending_events[0].data)
+    let first_len = first_data.len()
+    let rest: Vec<WsPendingMsg> = Vec.with_capacity(conn.pending_events.len() - 1)
+    for i in 1..conn.pending_events.len() {
+        rest.push(WsPendingMsg {
+            kind: conn.pending_events[i].kind,
+            data: wem_copy_bytes(conn.pending_events[i].data),
+        })
+    }
+    conn.pending_events = move rest
+    if first_len <= conn.pending_bytes {
+        conn.pending_bytes -= first_len
+    } else {
+        conn.pending_bytes = 0u64
+    }
+    .Some(WsPendingMsg { kind: first_kind, data: move first_data })
+}
+
+// Delivers queued complete messages strictly BEFORE any coalesced Close, Error, or EOF.
+priv fn wem_drain_pending(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    while !mgr.conns[slot].pending_events.is_empty() {
+        let next_len = mgr.conns[slot].pending_events[0].data.len()
+        let can_deliver = if next_len == 0 {
+            true
+        } else {
+            next_len <= mgr.conns[slot].sm.recv_credit.to_u64()
+        }
+        if !can_deliver {
+            return true
+        }
+        if next_len > 0 {
+            let _ = ws_conn_sm_recv_frame(mut mgr.conns[slot].sm, next_len.to_u32())
+        }
+        let .Some(msg) = wem_pop_first_pending(mut mgr.conns[slot]) else { break }
+        out.push(.Event {
+            worker_slot: mgr.conns[slot].worker_slot,
+            worker_gen: mgr.conns[slot].worker_gen,
+            stream_id: mgr.conns[slot].stream_id,
+            event: IpcWsEvent {
+                ws_id: mgr.conns[slot].ws_id,
+                kind: msg.kind,
+                flags: 0u16,
+                code: 0u16,
+                error_code: 0u32,
+                protocol: Vec.new(),
+                data: move msg.data,
+            },
+        })
+    }
+
+    // Only emit Close / Error / EOF once EVERY preceding decoded message has been emitted.
+    match mgr.conns[slot].pending_close {
+        .Some(cl) => {
+            let code = cl.code
+            let reason = wem_copy_bytes(cl.reason)
+            mgr.conns[slot].pending_close = .None
+            mgr.conns[slot].pending_close_emitted = true
+            let was_clean = mgr.conns[slot].sm.phase == .Closed && mgr.conns[slot].sm.was_clean
+            wem_emit_close_event(mgr.conns[slot], code, was_clean, reason, mut out)
+            if was_clean && mgr.conns[slot].tx_off >= mgr.conns[slot].tx_buf.len() {
+                wem_finish_clean(mut mgr, slot, ev_fd, mut out)
+                return false
+            }
+            if !was_clean && mgr.conns[slot].pending_eof {
+                wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_EOF, WS_ERR_EOF, "peer closed before close handshake completed", mut out)
+                return false
+            }
+        },
+        .None => {},
+    }
+
+    match mgr.conns[slot].pending_error {
+        .Some((err_code, reason)) => {
+            let r = reason.clone()
+            mgr.conns[slot].pending_error = .None
+            wem_fail_conn(mut mgr, slot, ev_fd, err_code, err_code, r, mut out)
+            return false
+        },
+        .None => {},
+    }
+
+    if mgr.conns[slot].pending_eof {
+        mgr.conns[slot].pending_eof = false
+        if mgr.conns[slot].sm.phase == .Closed && mgr.conns[slot].sm.was_clean {
+            wem_finish_clean(mut mgr, slot, ev_fd, mut out)
+            return false
+        }
+        let was_active = ws_conn_sm_is_active(mgr.conns[slot].sm)
+        wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+        let _ = ws_conn_sm_fail(mut mgr.conns[slot].sm, WS_ERR_EOF)
+        let tidx = mgr.conns[slot].tenant_idx
+        if was_active { wem_dec_tenant_active(mut mgr, tidx) }
+        wem_emit_close_event(mgr.conns[slot], jam_web.WS_CLOSE_ABNORMAL, false, wem_str_to_bytes("unexpected EOF"), mut out)
+        return false
+    }
+    true
+}
+
+priv fn wem_decode_rx_frames(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    while mgr.conns[slot].rx_off < mgr.conns[slot].rx_buf.len()
+        && mgr.conns[slot].pending_close.is_none()
+        && mgr.conns[slot].pending_error.is_none()
+        && !mgr.conns[slot].sm.close_recvd {
+        let off = mgr.conns[slot].rx_off
+        let end = mgr.conns[slot].rx_buf.len()
+        let slice = mgr.conns[slot].rx_buf[off..end]
+        let step = jam_web.ws_decoder_feed(mut mgr.conns[slot].decoder, slice)
+        if step.consumed == 0u64 {
+            match step.event {
+                .NeedMore => break,
+                .Error(_) => {
+                    mgr.conns[slot].pending_error = .Some((WS_ERR_PROTOCOL, "WebSocket protocol error"))
+                    break
+                },
+                _ => break,
+            }
+        }
+        mgr.conns[slot].rx_off += step.consumed
+        match step.event {
+            .NeedMore => break,
+            .Ping(payload) => {
+                // Auto-reply PING -> PONG natively in Blood without waking JS.
+                wem_queue_pong(mut mgr.conns[slot], payload)
+            },
+            .Pong(_) => {},
+            .Text(data) => {
+                let dlen = data.len()
+                if mgr.conns[slot].pending_events.is_empty()
+                    && (dlen == 0 || dlen <= mgr.conns[slot].sm.recv_credit.to_u64()) {
+                    if dlen > 0 {
+                        let _ = ws_conn_sm_recv_frame(mut mgr.conns[slot].sm, dlen.to_u32())
+                    }
+                    out.push(.Event {
+                        worker_slot: mgr.conns[slot].worker_slot,
+                        worker_gen: mgr.conns[slot].worker_gen,
+                        stream_id: mgr.conns[slot].stream_id,
+                        event: IpcWsEvent {
+                            ws_id: mgr.conns[slot].ws_id,
+                            kind: WS_EVENT_TEXT,
+                            flags: 0u16,
+                            code: 0u16,
+                            error_code: 0u32,
+                            protocol: Vec.new(),
+                            data: move data,
+                        },
+                    })
+                } else {
+                    if dlen > WS_EGRESS_MAX_PENDING_BYTES || mgr.conns[slot].pending_bytes > WS_EGRESS_MAX_PENDING_BYTES - dlen {
+                        mgr.conns[slot].pending_error = .Some((WS_ERR_PROTOCOL, "pending receive buffer overflow"))
+                        break
+                    }
+                    mgr.conns[slot].pending_bytes += dlen
+                    mgr.conns[slot].pending_events.push(WsPendingMsg { kind: WS_EVENT_TEXT, data: move data })
+                }
+            },
+            .Binary(data) => {
+                let dlen = data.len()
+                if mgr.conns[slot].pending_events.is_empty()
+                    && (dlen == 0 || dlen <= mgr.conns[slot].sm.recv_credit.to_u64()) {
+                    if dlen > 0 {
+                        let _ = ws_conn_sm_recv_frame(mut mgr.conns[slot].sm, dlen.to_u32())
+                    }
+                    out.push(.Event {
+                        worker_slot: mgr.conns[slot].worker_slot,
+                        worker_gen: mgr.conns[slot].worker_gen,
+                        stream_id: mgr.conns[slot].stream_id,
+                        event: IpcWsEvent {
+                            ws_id: mgr.conns[slot].ws_id,
+                            kind: WS_EVENT_BINARY,
+                            flags: 0u16,
+                            code: 0u16,
+                            error_code: 0u32,
+                            protocol: Vec.new(),
+                            data: move data,
+                        },
+                    })
+                } else {
+                    if dlen > WS_EGRESS_MAX_PENDING_BYTES || mgr.conns[slot].pending_bytes > WS_EGRESS_MAX_PENDING_BYTES - dlen {
+                        mgr.conns[slot].pending_error = .Some((WS_ERR_PROTOCOL, "pending receive buffer overflow"))
+                        break
+                    }
+                    mgr.conns[slot].pending_bytes += dlen
+                    mgr.conns[slot].pending_events.push(WsPendingMsg { kind: WS_EVENT_BINARY, data: move data })
+                }
+            },
+            .Close { code, reason } => {
+                let was_sent = mgr.conns[slot].sm.close_sent
+                let _ = ws_conn_sm_recv_close(mut mgr.conns[slot].sm, code)
+                if !was_sent {
+                    let reply_code = if code == jam_web.WS_CLOSE_NO_STATUS { jam_web.WS_CLOSE_NORMAL } else { code }
+                    let empty_r: [u8; 0] = []
+                    let _ = wem_queue_close_frame(mut mgr.conns[slot], reply_code, empty_r)
+                    let _ = ws_conn_sm_send_close(mut mgr.conns[slot].sm, reply_code)
+                }
+                mgr.conns[slot].pending_close = .Some(WsPendingClose { code, reason: move reason })
+                break
+            },
+            .Error(err) => {
+                let _ = jam_web.ws_error_close_code(err)
+                mgr.conns[slot].pending_error = .Some((WS_ERR_PROTOCOL, "WebSocket protocol error"))
+                break
+            },
+        }
+    }
+    wem_compact_rx(mut mgr.conns[slot])
+    wem_drain_pending(mut mgr, slot, ev_fd, mut out)
+}
+
+priv fn wem_drive_rx(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    mgr.conns[slot].tls_want_write_for_read = false
+
+    if mgr.conns[slot].sm.phase == .Open || mgr.conns[slot].sm.phase == .Closing {
+        if !wem_drain_pending(mut mgr, slot, ev_fd, mut out) {
+            return false
+        }
+    }
+
+    let reads: i32 = 0
+    let saw_eof = false
+    while reads < 8 && ws_conn_sm_is_active(mgr.conns[slot].sm) {
+        reads += 1
+        if mgr.conns[slot].rx_buf.len() >= WS_EGRESS_MAX_RX_BYTES {
+            mgr.conns[slot].pending_error = .Some((WS_ERR_PROTOCOL, "receive buffer limit exceeded"))
+            break
+        }
+        let room = WS_EGRESS_MAX_RX_BYTES - mgr.conns[slot].rx_buf.len()
+        let max_read = if room < WS_EGRESS_SCRATCH_CAP { room } else { WS_EGRESS_SCRATCH_CAP }
+        let rbuf = mgr.rx_scratch.slice_mut(0, max_read)
+        let (rc, got) = wem_read_some(mgr.conns[slot], mut rbuf)
+        if rc == WEM_TLS_WANT_READ { break }
+        if rc == WEM_TLS_WANT_WRITE {
+            mgr.conns[slot].tls_want_write_for_read = true
+            break
+        }
+        if rc == WEM_TLS_ERR_VERIFY {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_MGR_ERR_TLS_VERIFY, "TLS certificate verification failed", mut out)
+            return false
+        }
+        if rc == WEM_TLS_EOF {
+            saw_eof = true
+            break
+        }
+        if rc < 0 {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_RECV, WS_ERR_RECV, "WebSocket read failed", mut out)
+            return false
+        }
+        if got == 0 { break }
+        for i in 0..got {
+            mgr.conns[slot].rx_buf.push(mgr.rx_scratch[i])
+        }
+
+        if mgr.conns[slot].sm.phase == .Handshaking {
+            let key_bytes = wem_str_to_bytes(mgr.conns[slot].client_key)
+            match jam_web.ws_validate_server_handshake(mgr.conns[slot].rx_buf, key_bytes, mgr.conns[slot].protocols) {
+                .Incomplete => {},
+                .Error(_) => {
+                    wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_HANDSHAKE, WS_ERR_HANDSHAKE, "invalid WebSocket upgrade response", mut out)
+                    return false
+                },
+                .Ok(resp) => {
+                    let _ = ws_conn_sm_handshake_ok(mut mgr.conns[slot].sm)
+                    mgr.conns[slot].deadline_ns = 0u64 // long-lived WS connection established
+                    let proto_bytes = match resp.selected_protocol {
+                        .Some(p) => wem_str_to_bytes(p),
+                        .None => Vec.new(),
+                    }
+                    out.push(.Event {
+                        worker_slot: mgr.conns[slot].worker_slot,
+                        worker_gen: mgr.conns[slot].worker_gen,
+                        stream_id: mgr.conns[slot].stream_id,
+                        event: IpcWsEvent {
+                            ws_id: mgr.conns[slot].ws_id,
+                            kind: WS_EVENT_OPEN,
+                            flags: 0u16,
+                            code: 0u16,
+                            error_code: 0u32,
+                            protocol: move proto_bytes,
+                            data: Vec.new(),
+                        },
+                    })
+                    // Strip HTTP 101 headers while preserving ANY coalesced WS frames.
+                    mgr.conns[slot].rx_off = resp.header_end
+                    wem_compact_rx(mut mgr.conns[slot])
+                    if !wem_decode_rx_frames(mut mgr, slot, ev_fd, mut out) {
+                        return false
+                    }
+                },
+            }
+        } else if mgr.conns[slot].sm.phase == .Open || mgr.conns[slot].sm.phase == .Closing {
+            if !wem_decode_rx_frames(mut mgr, slot, ev_fd, mut out) {
+                return false
+            }
+            if mgr.conns[slot].pending_bytes >= WS_EGRESS_MAX_PENDING_BYTES
+                || (mgr.conns[slot].sm.recv_credit == 0u32 && !mgr.conns[slot].pending_events.is_empty()) {
+                break
+            }
+        }
+    }
+
+    // Flush any queued PONG or Close reply generated while decoding frames.
+    if mgr.conns[slot].close_frame_queued || !mgr.conns[slot].pong_queue.is_empty() {
+        let _ = wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+    }
+
+    // CRITICAL TCP-coalescing invariant: drain any remaining decoded frames BEFORE handling EOF.
+    if saw_eof {
+        if mgr.conns[slot].sm.phase == .Handshaking {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_HANDSHAKE, WS_ERR_HANDSHAKE, "unexpected EOF during WebSocket handshake", mut out)
+            return false
+        }
+        mgr.conns[slot].pending_eof = true
+        if !wem_decode_rx_frames(mut mgr, slot, ev_fd, mut out) {
+            return false
+        }
+    } else if mgr.conns[slot].pending_error.is_some() || mgr.conns[slot].pending_close.is_some() {
+        if !wem_drain_pending(mut mgr, slot, ev_fd, mut out) {
+            return false
+        }
+    }
+
+    if ws_conn_sm_is_active(mgr.conns[slot].sm) {
+        return wem_sync_ev_ctl_or_fail(mut mgr, slot, ev_fd, mut out)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// DNS pinning & non-blocking connect
+// ---------------------------------------------------------------------------
+
+priv fn wem_connect(
+    mut mgr: HostWsEgressMgr,
+    slot: u64,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> bool needs { JamRuntimeApi, TlsShim } {
+    let tidx = mgr.conns[slot].tenant_idx
+    let policy = wem_clone_policy(mgr.tenants[tidx].policy)
+    let url_scheme = mgr.conns[slot].url.scheme.clone()
+    let url_host = mgr.conns[slot].url.host.clone()
+    let url_port = mgr.conns[slot].url.port
+    let is_ip_lit = mgr.conns[slot].url.is_ip_literal
+    let lit_ip = mgr.conns[slot].url.literal_ip
+
+    match egress_evaluate_target(policy, url_scheme, url_host, url_port) {
+        .Allow => {},
+        .Deny(_) => {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_DNS, WS_MGR_ERR_POLICY, "WebSocket target denied by policy", mut out)
+            return false
+        },
+    }
+
+    let candidate_ips: Vec<str> = Vec.new()
+    if is_ip_lit {
+        match lit_ip {
+            .Some(ip) => candidate_ips.push(egress_format_ip(ip)),
+            .None => {
+                wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_DNS, WS_MGR_ERR_BAD_URL, "invalid IP literal", mut out)
+                return false
+            },
+        }
+    } else {
+        let dns_len: [std.ffi.CSize; 1] = [std.ffi.CSize.from_u64(0)]
+        let host_bytes = wem_str_to_bytes(url_host)
+        let rc = JamRuntimeApi.resolve_host_ips(host_bytes, mut mgr.dns_scratch, mut dns_len)
+        if rc <= 0 {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_DNS, WS_ERR_DNS, "DNS resolution failed", mut out)
+            return false
+        }
+        let .Some(ips) = wem_decode_resolved_ips(mgr.dns_scratch, dns_len[0].to_u64()) else {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_DNS, WS_ERR_DNS, "malformed DNS response", mut out)
+            return false
+        }
+        candidate_ips = move ips
+    }
+
+    let pinned_ip = match egress_validate_and_pin_dns(policy, url_scheme, url_host, url_port, candidate_ips) {
+        .Pinned { canonical_ip: _, ip } => ip,
+        .Deny(_) => {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_DNS, WS_MGR_ERR_POLICY, "resolved IP blocked by SSRF policy", mut out)
+            return false
+        },
+    }
+    mgr.conns[slot].pinned_ip = pinned_ip
+
+    let (is_v6, raw_ip) = egress_ip_to_raw_bytes(pinned_ip)
+    let connected_out: [i32; 1] = [0]
+    let fd = JamRuntimeApi.tcp_connect_ip_nb(is_v6, raw_ip, url_port, mut connected_out)
+    if fd < 0 {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_CONNECT, WS_ERR_CONNECT, "TCP connect failed", mut out)
+        return false
+    }
+    mgr.conns[slot].fd = fd
+    let _ = ws_conn_sm_resolved(mut mgr.conns[slot].sm)
+    if connected_out[0] != 0 {
+        return wem_on_tcp_connected(mut mgr, slot, ev_fd, mut out)
+    }
+    wem_sync_ev_ctl_or_fail(mut mgr, slot, ev_fd, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+priv fn wem_push_open_err(
+    worker_slot: u32,
+    worker_gen: u32,
+    stream_id: u32,
+    ws_id: u32,
+    error_code: u32,
+    reason: str,
+    mut out: Vec<WsEgressOutEvent>,
+) {
+    out.push(.Event {
+        worker_slot,
+        worker_gen,
+        stream_id,
+        event: IpcWsEvent {
+            ws_id,
+            kind: WS_EVENT_ERROR,
+            flags: 0u16,
+            code: 0u16,
+            error_code,
+            protocol: Vec.new(),
+            data: wem_str_to_bytes(reason),
+        },
+    })
+}
+
+pub fn ws_egress_mgr_open(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    tenant_id: str,
+    worker_slot: u32,
+    stream_id: u32,
+    req: IpcWsOpen,
+    now_ns: u64,
+    worker_gen: u32 = 0u32,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    let .Some(tidx) = wem_find_tenant(mgr, tenant_id) else {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_MGR_ERR_POLICY, "unknown tenant egress policy", mut out)
+        return move out
+    }
+    if req.ws_id == 0u32 {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_PROTOCOL, "invalid ws_id", mut out)
+        return move out
+    }
+    if wem_find_active(mgr, worker_slot, stream_id, req.ws_id).is_some() {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_PROTOCOL, "duplicate active ws_id", mut out)
+        return move out
+    }
+    let .Some(url_str) = wem_bytes_to_str(req.url) else {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_MGR_ERR_BAD_URL, "invalid UTF-8 URL", mut out)
+        return move out
+    }
+    let .Some(parsed_url) = ws_egress_parse_url(url_str) else {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_MGR_ERR_BAD_URL, "invalid or unsupported WebSocket URL", mut out)
+        return move out
+    }
+    let origin_opt: Option<str> = if (req.flags & WS_OPEN_FLAG_HAS_ORIGIN) != 0u16 {
+        let .Some(orig) = wem_bytes_to_str(req.origin) else {
+            wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_HANDSHAKE, "invalid UTF-8 Origin", mut out)
+            return move out
+        }
+        .Some(orig)
+    } else {
+        .None
+    }
+    let protocols: Vec<str> = Vec.with_capacity(req.protocols.len())
+    for i in 0..req.protocols.len() {
+        let .Some(ps) = wem_bytes_to_str(req.protocols[i]) else {
+            wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_HANDSHAKE, "invalid UTF-8 subprotocol", mut out)
+            return move out
+        }
+        protocols.push(ps)
+    }
+    if !protocols.is_empty() && !jam_web.ws_validate_subprotocols(protocols) {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_HANDSHAKE, "invalid or duplicate WebSocket subprotocol", mut out)
+        return move out
+    }
+    let base_headers: Vec<EgressHeader> = Vec.with_capacity(req.headers.len())
+    for i in 0..req.headers.len() {
+        let .Some(hn) = wem_bytes_to_str(req.headers[i].name) else {
+            wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_HANDSHAKE, "invalid header name encoding", mut out)
+            return move out
+        }
+        let .Some(hv) = wem_bytes_to_str(req.headers[i].value) else {
+            wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_HANDSHAKE, "invalid header value encoding", mut out)
+            return move out
+        }
+        if !egress_is_valid_header_name(hn) || !egress_is_valid_header_value(hv) || wem_is_reserved_header_ci(hn) {
+            wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_ERR_HANDSHAKE, "forbidden or invalid WebSocket header", mut out)
+            return move out
+        }
+        base_headers.push(EgressHeader { name: hn, value: hv })
+    }
+
+    let max_conc = mgr.tenants[tidx].policy.max_concurrent
+    if max_conc > 0u32 && mgr.tenants[tidx].active_count >= max_conc {
+        wem_push_open_err(worker_slot, worker_gen, stream_id, req.ws_id, WS_MGR_ERR_CONCURRENCY, "max concurrent outbound WebSockets exceeded", mut out)
+        return move out
+    }
+
+    let p_to = mgr.tenants[tidx].policy.timeout_ms
+    let timeout_ms = if (req.flags & WS_OPEN_FLAG_HAS_TIMEOUT) != 0u16 && req.timeout_ms > 0u32 {
+        if p_to > 0u32 && req.timeout_ms > p_to { p_to } else { req.timeout_ms }
+    } else if p_to > 0u32 {
+        p_to
+    } else {
+        WS_EGRESS_DEFAULT_TIMEOUT_MS
+    }
+    let deadline_ns: u64 = if timeout_ms > 0u32 {
+        let dur_ns = timeout_ms.to_u64() * 1000000u64
+        let max_u64 = 18446744073709551615u64
+        if now_ns > max_u64 - dur_ns { max_u64 } else { now_ns + dur_ns }
+    } else {
+        0u64
+    }
+
+    let is_tls = parsed_url.scheme == "wss"
+    let slot = wem_alloc_slot(mut mgr)
+    let _ = ws_conn_sm_start(mut mgr.conns[slot].sm, WsConnSpec {
+        is_tls,
+        initial_send_credit: WS_EGRESS_INITIAL_SEND_CREDIT,
+        initial_recv_credit: WS_EGRESS_INITIAL_RECV_CREDIT,
+    })
+    mgr.tenants[tidx].active_count += 1u32
+
+    mgr.conns[slot].worker_slot = worker_slot
+    mgr.conns[slot].worker_gen = worker_gen
+    mgr.conns[slot].stream_id = stream_id
+    mgr.conns[slot].ws_id = req.ws_id
+    mgr.conns[slot].tenant_idx = tidx
+    mgr.conns[slot].fd = -1
+    mgr.conns[slot].tls_conn = .None
+    mgr.conns[slot].ev_registered = false
+    mgr.conns[slot].ev_events = 0u32
+    mgr.conns[slot].deadline_ns = deadline_ns
+    mgr.conns[slot].url = move parsed_url
+    mgr.conns[slot].origin = origin_opt
+    mgr.conns[slot].protocols = move protocols
+    mgr.conns[slot].base_headers = move base_headers
+    mgr.conns[slot].client_key = ""
+    mgr.conns[slot].decoder = jam_web.ws_decoder_new(jam_web.WsRole.Client)
+    mgr.conns[slot].rx_buf.clear()
+    mgr.conns[slot].rx_off = 0u64
+    mgr.conns[slot].tx_buf.clear()
+    mgr.conns[slot].tx_off = 0u64
+    mgr.conns[slot].send_credit_owed = 0u32
+    mgr.conns[slot].pong_queue.clear()
+    mgr.conns[slot].pending_events.clear()
+    mgr.conns[slot].pending_bytes = 0u64
+    mgr.conns[slot].pending_close = .None
+    mgr.conns[slot].pending_close_emitted = false
+    mgr.conns[slot].pending_error = .None
+    mgr.conns[slot].pending_eof = false
+    mgr.conns[slot].close_frame_queued = false
+    mgr.conns[slot].tls_hs_want_write = false
+    mgr.conns[slot].tls_want_read_for_write = false
+    mgr.conns[slot].tls_want_write_for_read = false
+
+    let _ = wem_connect(mut mgr, slot, ev_fd, mut out)
+    move out
+}
+
+pub fn ws_egress_mgr_on_ev(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    token: u64,
+    events: u32,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    if !ws_token_is_ws(token) { return move out }
+    let slot = ws_token_slot(token).to_u64()
+    if slot >= mgr.conns.len() { return move out }
+    if !ws_conn_sm_matches_live_token(mgr.conns[slot].sm, token) { return move out }
+
+    let ph = mgr.conns[slot].sm.phase
+    if ph == .Connecting {
+        let so_err = JamRuntimeApi.fd_so_error(mgr.conns[slot].fd)
+        if so_err != 0 {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_CONNECT, WS_ERR_CONNECT, "TCP connect failed", mut out)
+            return move out
+        }
+        let _ = wem_on_tcp_connected(mut mgr, slot, ev_fd, mut out)
+        return move out
+    }
+    if ph == .TlsHandshake {
+        if (events & EGRESS_EV_ERR) != 0u32 {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_TLS, WS_ERR_TLS, "socket error during TLS handshake", mut out)
+            return move out
+        }
+        let _ = wem_drive_tls_handshake(mut mgr, slot, ev_fd, mut out)
+        return move out
+    }
+
+    // Drain readable frames FIRST even if EGRESS_EV_HUP / EGRESS_EV_ERR are also set
+    // (TCP-coalescing invariant).
+    if (events & (EGRESS_EV_READ | EGRESS_EV_HUP | EGRESS_EV_ERR)) != 0u32 {
+        if !wem_drive_rx(mut mgr, slot, ev_fd, mut out) {
+            return move out
+        }
+    }
+    if ws_conn_sm_is_active(mgr.conns[slot].sm) && (events & (EGRESS_EV_WRITE | EGRESS_EV_READ)) != 0u32 {
+        let _ = wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+    }
+    if ws_conn_sm_is_active(mgr.conns[slot].sm) && (events & EGRESS_EV_ERR) != 0u32 {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_RECV, WS_ERR_RECV, "socket error", mut out)
+    }
+    move out
+}
+
+pub fn ws_egress_mgr_send(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    msg: IpcWsSend,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    let .Some(slot) = wem_find_active(mgr, worker_slot, stream_id, msg.ws_id) else {
+        return move out
+    }
+    let ph = mgr.conns[slot].sm.phase
+    if (ph != .Open && !(ph == .Closing && !mgr.conns[slot].sm.close_sent)) || mgr.conns[slot].close_frame_queued {
+        return move out
+    }
+    let dlen = msg.data.len()
+    if dlen > mgr.conns[slot].sm.send_credit.to_u64() {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_MGR_ERR_CREDIT, "WebSocket send credit exceeded", mut out)
+        return move out
+    }
+    let .Some(mask) = wem_random_mask() else {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "CSPRNG failure generating WebSocket mask", mut out)
+        return move out
+    }
+    let enc = if msg.kind == WS_SEND_KIND_TEXT {
+        jam_web.ws_encode_text_frame(msg.data, mask)
+    } else if msg.kind == WS_SEND_KIND_BINARY {
+        jam_web.ws_encode_binary_frame(msg.data, mask)
+    } else {
+        jam_web.WsFrameEncodeResult.Error(.ProtocolError)
+    }
+    let frame = match enc {
+        .Ok(b) => move b,
+        .Error(_) => {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_PROTOCOL, WS_ERR_PROTOCOL, "invalid outbound WebSocket frame", mut out)
+            return move out
+        },
+    }
+    wem_compact_tx(mut mgr.conns[slot])
+    if frame.len() > WS_EGRESS_MAX_TX_BYTES || mgr.conns[slot].tx_buf.len() > WS_EGRESS_MAX_TX_BYTES - frame.len() {
+        wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "outbound WebSocket buffer exceeded", mut out)
+        return move out
+    }
+    if dlen > 0 {
+        let _ = ws_conn_sm_send_frame(mut mgr.conns[slot].sm, dlen.to_u32())
+        mgr.conns[slot].send_credit_owed += dlen.to_u32()
+    }
+    wem_append_bytes(mut mgr.conns[slot].tx_buf, frame)
+    let _ = wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+    move out
+}
+
+pub fn ws_egress_mgr_close(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    msg: IpcWsClose,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    let .Some(slot) = wem_find_active(mgr, worker_slot, stream_id, msg.ws_id) else {
+        return move out
+    }
+    let ph = mgr.conns[slot].sm.phase
+    if ph == .Resolving || ph == .Connecting || ph == .TlsHandshake || ph == .Handshaking {
+        wem_cancel_conn_internal(mut mgr, slot, ev_fd, WS_REASON_CANCELLED, true, "closed before open", mut out)
+        return move out
+    }
+    if ph == .Open || (ph == .Closing && !mgr.conns[slot].sm.close_sent) {
+        let has_code = (msg.flags & WS_CLOSE_FLAG_HAS_CODE) != 0u16
+        let code = if has_code { msg.code } else { 0u16 }
+        if !wem_queue_close_frame(mut mgr.conns[slot], code, msg.reason) {
+            wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "failed to encode WebSocket close frame", mut out)
+            return move out
+        }
+        let sm_code = if has_code { msg.code } else { jam_web.WS_CLOSE_NO_STATUS }
+        let _ = ws_conn_sm_send_close(mut mgr.conns[slot].sm, sm_code)
+        let _ = wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+    }
+    move out
+}
+
+pub fn ws_egress_mgr_add_credit(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    ws_id: u32,
+    delta: u32,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    if delta == 0u32 { return move out }
+    let .Some(slot) = wem_find_active(mgr, worker_slot, stream_id, ws_id) else {
+        return move out
+    }
+    if !ws_conn_sm_grant_recv_credit(mut mgr.conns[slot].sm, delta) {
+        return move out
+    }
+    if !wem_drain_pending(mut mgr, slot, ev_fd, mut out) {
+        return move out
+    }
+    if ws_conn_sm_is_active(mgr.conns[slot].sm) {
+        let _ = wem_drive_rx(mut mgr, slot, ev_fd, mut out)
+    }
+    move out
+}
+
+pub fn ws_egress_mgr_cancel(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+    ws_id: u32,
+    reason_code: u32,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    let .Some(slot) = wem_find_active(mgr, worker_slot, stream_id, ws_id) else {
+        return move out
+    }
+    wem_cancel_conn_internal(mut mgr, slot, ev_fd, reason_code, true, "WebSocket cancelled", mut out)
+    move out
+}
+
+pub fn ws_egress_mgr_abort_stream(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    stream_id: u32,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if ws_conn_sm_is_active(c.sm) && c.worker_slot == worker_slot && c.stream_id == stream_id {
+            wem_cancel_conn_internal(mut mgr, i, ev_fd, WS_REASON_CANCELLED, false, "parent stream disconnected", mut out)
+        }
+    }
+    move out
+}
+
+pub fn ws_egress_mgr_abort_worker(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    worker_slot: u32,
+    reason_code: u32,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if ws_conn_sm_is_active(c.sm) && c.worker_slot == worker_slot {
+            wem_cancel_conn_internal(mut mgr, i, ev_fd, reason_code, false, "worker stopped", mut out)
+        }
+    }
+    move out
+}
+
+pub fn ws_egress_mgr_sweep_timeouts(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    now_ns: u64,
+) -> Vec<WsEgressOutEvent> needs { JamRuntimeApi, TlsShim } {
+    let out: Vec<WsEgressOutEvent> = Vec.new()
+    for i in 0..mgr.conns.len() {
+        let c = mgr.conns[i]
+        if ws_conn_sm_is_active(c.sm) && c.deadline_ns > 0u64 && now_ns >= c.deadline_ns {
+            wem_cancel_conn_internal(mut mgr, i, ev_fd, WS_REASON_TIMEOUT, true, "WebSocket handshake timed out", mut out)
+        }
+    }
+    move out
+}
