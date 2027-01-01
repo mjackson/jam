@@ -816,6 +816,13 @@ struct JSStringRope {
     JSValue left;
     JSValue right;        /* might be the empty string */
 };
+#if INTPTR_MAX == INT64_MAX && defined(JS_NAN_BOXING_64) && JS_NAN_BOXING_64
+_Static_assert(sizeof(JSValue) == 8 &&
+               offsetof(JSStringRope, len) == 0 &&
+               offsetof(JSStringRope, left) == 8 &&
+               offsetof(JSStringRope, right) == 16,
+               "JSStringRope ABI layout lock");
+#endif
 
 static inline void *strv(JSString *p)
 {
@@ -68212,6 +68219,73 @@ int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char 
     if (!name) { JS_ThrowTypeError(ctx, "AOT property name is null"); return -1; }
     return JS_AotIcSetLen(ctx, slot, obj, name, strlen(name), val);
 }
+static JSValue js_aot_linearize_rope_cache(JSContext *ctx, JSValueConst rope)
+{
+    JSStringRope *r = JS_VALUE_GET_STRING_ROPE(rope);
+    if (JS_VALUE_GET_TAG(r->right) == JS_TAG_STRING &&
+        JS_VALUE_GET_STRING(r->right)->len == 0 &&
+        JS_VALUE_GET_TAG(r->left) == JS_TAG_STRING) {
+        return js_dup(r->left);
+    }
+    StringBuffer b_s, *b = &b_s;
+    if (string_buffer_init2(ctx, b, r->len, r->is_wide_char))
+        return JS_EXCEPTION;
+    if (string_buffer_concat_value(b, rope)) {
+        string_buffer_free(b);
+        return JS_EXCEPTION;
+    }
+    JSValue ret = string_buffer_end(b);
+    if (unlikely(JS_IsException(ret)))
+        return ret;
+    if (JS_REF_COUNT(r) != INT_MAX) {
+        JSValue old_left = r->left;
+        JSValue old_right = r->right;
+        r->left = js_dup(ret);
+        r->right = js_empty_string(ctx->rt);
+        JS_FreeValue(ctx, old_left);
+        JS_FreeValue(ctx, old_right);
+    }
+    return ret;
+}
+
+static bool js_aot_try_fast_str_char_op(
+    JSContext *ctx, JSValueConst recv,
+    const char *name, size_t name_len, int argc, JSValueConst *argv,
+    JSValue *out_res
+) {
+    if (ctx->rt->aot_proto_epoch != 1u || !name || argc < 0 || (argc > 0 && !argv))
+        return false;
+    bool is_code_at = (name_len == 10u && memcmp(name, "charCodeAt", 10u) == 0);
+    if (!is_code_at && !(name_len == 6u && memcmp(name, "charAt", 6u) == 0))
+        return false;
+    JSValue val;
+    if (JS_VALUE_GET_TAG(recv) == JS_TAG_STRING_ROPE) {
+        val = js_aot_linearize_rope_cache(ctx, recv);
+        if (unlikely(JS_IsException(val))) {
+            *out_res = val;
+            return true;
+        }
+    } else {
+        val = js_dup(recv);
+    }
+    int idx = 0;
+    JSValueConst arg0 = (argc >= 1) ? argv[0] : JS_UNDEFINED;
+    if (unlikely(JS_ToInt32Sat(ctx, &idx, arg0))) {
+        JS_FreeValue(ctx, val);
+        *out_res = JS_EXCEPTION;
+        return true;
+    }
+    JSString *p = JS_VALUE_GET_STRING(val);
+    if (idx < 0 || idx >= (int)p->len) {
+        *out_res = is_code_at ? JS_NAN : js_empty_string(ctx->rt);
+    } else {
+        int c = string_get(p, idx);
+        *out_res = is_code_at ? js_int32(c) : js_new_string_char(ctx, (uint16_t)c);
+    }
+    JS_FreeValue(ctx, val);
+    return true;
+}
+
 int JS_AotIcCallMethodFastLen(
     JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv,
     const char *name, size_t name_len, int argc, JSValueConst *argv,
@@ -68219,6 +68293,10 @@ int JS_AotIcCallMethodFastLen(
 ) {
     if (!ctx || !ctx->rt) {
         *out_res = JS_UNDEFINED;
+        return 1;
+    }
+    if (unlikely(tag_is_string(JS_VALUE_GET_TAG(recv)) &&
+                 js_aot_try_fast_str_char_op(ctx, recv, name, name_len, argc, argv, out_res))) {
         return 1;
     }
     if (likely(slot && name && slot->atom != JS_ATOM_NULL && JS_IsObject(recv))) {
