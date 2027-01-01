@@ -2021,7 +2021,7 @@ priv fn c_ja_build_arena_desc(
         let fd = sh.fields[fi]
         if fd.name_id >= m.strings.len() { return .None }
         let fname = m.strings[fd.name_id]
-        if fname == "toJSON" { return .None }
+        if fname == "toJSON" || fname == "__proto__" { return .None }
         if fd.kind_tag > 5u8 { return .None }
         let (aek, aes) = arr_infos.lookup(fd.name_id) ?? (255u8, 0u32)
         if fd.kind_tag >= 4u8 { has_dyn = true }
@@ -2097,7 +2097,7 @@ priv fn c_ja_try_promote_root(
     }
     g.objs.insert(root_obj, root_orig_sid)
 
-    // Collect `root_obj` Narrow/RcDup aliases (e.g., `%v161 = narrow %v79`, `%v193 = narrow %v161 by %v192`).
+    // Collect `root_obj` Narrow aliases (reject `.RcDup` aliases so RC semantics stay exact).
     let alias_vec: Vec<u64> = []
     let alias_changed = true
     while alias_changed {
@@ -2105,13 +2105,16 @@ priv fn c_ja_try_promote_root(
         for b in f.blocks {
             for inst in b.insts {
                 match inst {
-                    .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                    .Narrow { dst, src, .. } => {
                         if (src == root_obj || g.obj_aliases.contains(src)) && !g.obj_aliases.contains(dst) {
                             if rc_touched.contains(dst) { return false }
                             g.obj_aliases.insert(dst)
                             alias_vec.push(dst)
                             alias_changed = true
                         }
+                    },
+                    .RcDup { src, .. } => {
+                        if src == root_obj || g.obj_aliases.contains(src) { return false }
                     },
                     _ => {},
                 }
@@ -2214,23 +2217,9 @@ priv fn c_ja_try_promote_root(
                                 }
                             }
                         },
-                        .ArraySet { arr, val, .. } if arr == cur => {
-                            let lst = g.arr_writes.lookup(cur) ?? []
-                            lst.push(val)
-                            g.arr_writes.insert(cur, move lst)
-                            if !tracked_all.contains(val) {
-                                if def_inst.lookup(val) is .Some(vi) {
-                                    match vi {
-                                        .NewAotObject { shape_id: vsid, tier: .QuickJsHeap, .. } => {
-                                            if vsid >= m.shapes.len() || rc_touched.contains(val) { return false }
-                                            g.objs.insert(val, vsid)
-                                            tracked_all.insert(val)
-                                            wl.push(val)
-                                        },
-                                        _ => {},
-                                    }
-                                }
-                            }
+                        .ArraySet { arr, .. } if arr == cur => {
+                            // Reject ArraySet so sparse writes (`a[0]=1; a[2]=3`) never emit 0/false/"" instead of null.
+                            return false
                         },
                         _ => {},
                     }
@@ -2239,15 +2228,18 @@ priv fn c_ja_try_promote_root(
         }
     }
 
-    // Must not contain any `toJSON` field on any promoted object; verify ZERO escaping uses.
+    // Must not contain any `toJSON` or `__proto__` field on any promoted object; verify ZERO escaping uses.
     let stringify_calls: Vec<(u64, u64, u64)> = [] // (bi, ii, dst)
+    let slow_json_calls: Vec<(u64, u64, u64)> = [] // (bi, ii, dst)
     for ov in g.objs.keys() {
         let osid = g.objs.lookup(ov) ?? { return false }
         if osid >= m.shapes.len() { return false }
         let sh = m.shapes[osid]
         if sh.fields.len() > 64 { return false }
         for fd in sh.fields {
-            if fd.name_id >= m.strings.len() || m.strings[fd.name_id] == "toJSON" { return false }
+            if fd.name_id >= m.strings.len() || m.strings[fd.name_id] == "toJSON" || m.strings[fd.name_id] == "__proto__" {
+                return false
+            }
         }
     }
     for bi in 0..f.blocks.len() {
@@ -2262,22 +2254,23 @@ priv fn c_ja_try_promote_root(
             if !touches { continue }
             match inst {
                 .FieldSet { obj, val, .. } => {
+                    if g.obj_aliases.contains(obj) || g.obj_aliases.contains(val) { return false }
                     if tracked_all.contains(obj) && g.objs.lookup(obj).is_none() { return false }
                     if tracked_all.contains(val) && g.objs.lookup(obj).is_none() { return false }
                 },
                 .IcSet { obj, val, .. } => {
+                    if g.obj_aliases.contains(obj) || g.obj_aliases.contains(val) { return false }
                     if tracked_all.contains(obj) && g.objs.lookup(obj).is_none() { return false }
                     if tracked_all.contains(val) && g.objs.lookup(obj).is_none() { return false }
                 },
                 .ArrayPush { arr, val, .. } => {
-                    if !g.arrs.contains(arr) { return false }
+                    if !g.arrs.contains(arr) || g.obj_aliases.contains(val) { return false }
                     if tracked_all.contains(val) && g.objs.lookup(val).is_none() { return false }
                 },
-                .ArraySet { arr, idx, val } => {
-                    if !g.arrs.contains(arr) || tracked_all.contains(idx) { return false }
-                    if tracked_all.contains(val) && g.objs.lookup(val).is_none() { return false }
+                .ArraySet { .. } => {
+                    return false
                 },
-                .Narrow { dst, src, .. } | .RcDup { dst, src } => {
+                .Narrow { dst, src, .. } => {
                     if !(src == root_obj || g.obj_aliases.contains(src)) || !g.obj_aliases.contains(dst) {
                         return false
                     }
@@ -2291,6 +2284,7 @@ priv fn c_ja_try_promote_root(
                         stringify_calls.push((bi, ii, dst))
                     } else if json_intr_id is .Some(jid) && intrinsic_id == jid && args.len() == 1u64 {
                         if !(args[0] == root_obj || g.obj_aliases.contains(args[0])) { return false }
+                        slow_json_calls.push((bi, ii, dst))
                     } else {
                         return false
                     }
@@ -2304,7 +2298,85 @@ priv fn c_ja_try_promote_root(
             if tracked_all.contains(u) { return false }
         }
     }
-    if stringify_calls.is_empty() { return false }
+    if stringify_calls.len() != 1u64 { return false }
+
+    // Up-front strict diamond validation BEFORE mutating `m` or `f`:
+    // if a cold `json_intr_id(root_obj)` branch exists, we MUST prove it can be collapsed
+    // cleanly so `json_intr_id` can never receive a raw `.RequestArena` `ptr`.
+    let collapse_plan: Option<(u64, u64, u64, u64, u64, u64)> = .None // (pbi, fbi, sbi, mbi, merge_id, fast_dst)
+    if !slow_json_calls.is_empty() {
+        if slow_json_calls.len() != 1u64 { return false }
+        let (fbi, _, fast_dst) = stringify_calls[0]
+        let (sbi, _, slow_dst) = slow_json_calls[0]
+        if fbi == sbi { return false }
+        let fast_bb_id = f.blocks[fbi].id
+        let slow_bb_id = f.blocks[sbi].id
+        let merge_id = match f.blocks[fbi].term {
+            .Br { target, args } if args.len() == 1u64 && args[0] == fast_dst => target,
+            _ => return false,
+        }
+        match f.blocks[sbi].term {
+            .Br { target, args } if target == merge_id && args.len() == 1u64 && args[0] == slow_dst => {},
+            _ => return false,
+        }
+        // `sbi` must have zero other instructions besides the single slow `JSON.stringify` call.
+        if f.blocks[sbi].insts.len() != 1u64 { return false }
+        // `fbi` and `sbi` must each have exactly ONE predecessor, which is the same `CondBr` block `pbi`.
+        let fast_preds: Vec<u64> = []
+        let slow_preds: Vec<u64> = []
+        let merge_preds: Vec<u64> = []
+        for bi in 0..f.blocks.len() {
+            match f.blocks[bi].term {
+                .Br { target, .. } => {
+                    if target == fast_bb_id { fast_preds.push(bi) }
+                    if target == slow_bb_id { slow_preds.push(bi) }
+                    if target == merge_id { merge_preds.push(bi) }
+                },
+                .CondBr { then_bb, else_bb, .. } => {
+                    if then_bb == fast_bb_id || else_bb == fast_bb_id { fast_preds.push(bi) }
+                    if then_bb == slow_bb_id || else_bb == slow_bb_id { slow_preds.push(bi) }
+                    if then_bb == merge_id || else_bb == merge_id { merge_preds.push(bi) }
+                },
+                .Switch { cases, default_bb, .. } => {
+                    let hf = false; let hs = false; let hm = false
+                    if default_bb == fast_bb_id { hf = true }
+                    if default_bb == slow_bb_id { hs = true }
+                    if default_bb == merge_id { hm = true }
+                    for sc in cases {
+                        if sc.target == fast_bb_id { hf = true }
+                        if sc.target == slow_bb_id { hs = true }
+                        if sc.target == merge_id { hm = true }
+                    }
+                    if hf { fast_preds.push(bi) }
+                    if hs { slow_preds.push(bi) }
+                    if hm { merge_preds.push(bi) }
+                },
+                _ => {},
+            }
+            if f.blocks[bi].unwind_target is .Some(ut) {
+                if ut == fast_bb_id || ut == slow_bb_id || ut == merge_id { return false }
+            }
+        }
+        if fast_preds.len() != 1u64 || slow_preds.len() != 1u64 || fast_preds[0] != slow_preds[0] {
+            return false
+        }
+        let pbi = fast_preds[0]
+        match f.blocks[pbi].term {
+            .CondBr { then_bb, else_bb, .. } if then_bb == fast_bb_id && else_bb == slow_bb_id => {},
+            _ => return false,
+        }
+        // `merge_id` must have ONLY `fbi` and `sbi` as predecessors and a single block param.
+        if merge_preds.len() != 2u64 { return false }
+        let mp_ok = (merge_preds[0] == fbi && merge_preds[1] == sbi) || (merge_preds[0] == sbi && merge_preds[1] == fbi)
+        if !mp_ok { return false }
+        let mbi_opt: Option<u64> = .None
+        for bi in 0..f.blocks.len() {
+            if f.blocks[bi].id == merge_id { mbi_opt = .Some(bi); break }
+        }
+        let mbi = mbi_opt ?? { return false }
+        if f.blocks[mbi].params.len() != 1u64 { return false }
+        collapse_plan = .Some((pbi, fbi, sbi, mbi, merge_id, fast_dst))
+    }
 
     // Reject if any child object/array is stored into more than one slot (alias-free tree check),
     // and compute homogeneous element kind for every array.
@@ -2572,94 +2644,66 @@ priv fn c_ja_try_promote_root(
         f.blocks[bi].insts = move next_insts
     }
 
-    // Collapse the single-exit `json_fast`/`json_slow` diamond around `root_obj`, keeping
-    // `encoded` as unboxed `str.P.O` (`{ ptr, i64 }`) when all downstream uses are safe.
-    if stringify_calls.len() == 1u64 {
-        let (fbi, _, fast_dst) = stringify_calls[0]
-        let fast_bb_id = f.blocks[fbi].id
-        if f.blocks[fbi].term is .Br { target: merge_id, args: margs }
-            && margs.len() == 1u64 && margs[0] == fast_dst
-        {
-            let mbi_opt: Option<u64> = .None
-            for bi in 0..f.blocks.len() {
-                if f.blocks[bi].id == merge_id { mbi_opt = .Some(bi); break }
-            }
-            if mbi_opt is .Some(mbi) && f.blocks[mbi].params.len() == 1u64 {
-                let merged_val = f.blocks[mbi].params[0].val
-                // Find the predecessor `CondBr` targeting `fast_bb_id`.
-                let pbi_opt: Option<u64> = .None
-                for bi in 0..f.blocks.len() {
-                    if f.blocks[bi].term is .CondBr { then_bb, .. } && then_bb == fast_bb_id {
-                        pbi_opt = .Some(bi); break
-                    }
-                }
-                if pbi_opt is .Some(pbi) {
-                    let s_bb_id = match f.blocks[pbi].term {
-                        .CondBr { else_bb, .. } => else_bb,
-                        _ => fast_bb_id,
-                    }
-                    // Inline `fast_bb` body into `pbi` and jump straight to `merge_id([fast_dst])`.
-                    let fast_insts = f.blocks[fbi].insts.clone()
-                    for fi_inst in fast_insts {
-                        f.blocks[pbi].insts.push(fi_inst.clone())
-                    }
-                    f.blocks[pbi].term = .Br { target: merge_id, args: [fast_dst] }
-                    // Clear dead `slow_bb` edge if it only jumped to `merge_id`.
-                    for bi in 0..f.blocks.len() {
-                        if f.blocks[bi].id == s_bb_id {
-                            f.blocks[bi].insts = []
-                            f.blocks[bi].term = .Unreachable
-                            break
-                        }
-                    }
-                    f.blocks[fbi].insts = []
-                    f.blocks[fbi].term = .Unreachable
+    // Execute the pre-validated diamond collapse around `root_obj`, keeping `encoded`
+    // as unboxed `str.P.U` only when every use is a schema `JSON.parse` (`args[0] < 0`).
+    if collapse_plan is .Some((pbi, fbi, sbi, mbi, merge_id, fast_dst)) {
+        let fast_insts = f.blocks[fbi].insts.clone()
+        for fi_inst in fast_insts {
+            f.blocks[pbi].insts.push(fi_inst.clone())
+        }
+        f.blocks[pbi].term = .Br { target: merge_id, args: [fast_dst] }
+        f.blocks[sbi].insts = []
+        f.blocks[sbi].term = .Unreachable
+        f.blocks[fbi].insts = []
+        f.blocks[fbi].term = .Unreachable
 
-                    // If all uses of `merged_val` accept `{ ptr, i64 }` directly (and no O(N) `String.length`
-                    // / `charCodeAt` loop calls that lower to `web_ops[13]`), avoid boxing `encoded`.
-                    let only_parse_use = true
-                    for u_bi in 0..f.blocks.len() {
-                        for u_inst in f.blocks[u_bi].insts {
-                            let uses: Vec<u64> = []
-                            ssa_inst_uses(u_inst, mut uses)
-                            let hits = false
-                            for u in uses { if u == merged_val { hits = true; break } }
-                            if !hits { continue }
-                            match u_inst {
-                                .IntrinsicCall { intrinsic_id, args, .. }
-                                    if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && args.len() == 2u64 && args[1] == merged_val => {},
-                                _ => { only_parse_use = false; break },
-                            }
-                        }
-                        if !only_parse_use { break }
-                        let tuses: Vec<u64> = []
-                        ssa_term_uses(f.blocks[u_bi].term, mut tuses)
-                        for u in tuses { if u == merged_val { only_parse_use = false; break } }
-                        if !only_parse_use { break }
-                    }
-                    if only_parse_use {
-                        f.blocks[mbi].params[0].ty = .Str
-                        f.blocks[mbi].params[0].prov = .Proven
-                        f.blocks[mbi].params[0].rc = .Unboxed
-                        for pi in 0..f.blocks[pbi].insts.len() {
-                            if f.blocks[pbi].insts[pi] is .IntrinsicCall { dst, intrinsic_id, args, .. }
-                                && dst == fast_dst && intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE
-                            {
-                                f.blocks[pbi].insts[pi] = .IntrinsicCall {
-                                    dst,
-                                    intrinsic_id,
-                                    args: args.clone(),
-                                    tv: SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed },
-                                }
-                            }
-                        }
-                    } else if c_ja_collect_str_uses_safe(f, m.strings, merged_val, str_len_id, str_cc_id, 0u32) {
-                        f.blocks[mbi].params[0].ty = .Str
-                        f.blocks[mbi].params[0].prov = .Proven
-                        f.blocks[mbi].params[0].rc = .Owned
+        let merged_val = f.blocks[mbi].params[0].val
+        let only_parse_use = true
+        for u_bi in 0..f.blocks.len() {
+            for u_inst in f.blocks[u_bi].insts {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(u_inst, mut uses)
+                let hits = false
+                for u in uses { if u == merged_val { hits = true; break } }
+                if !hits { continue }
+                match u_inst {
+                    .IntrinsicCall { intrinsic_id, args, .. }
+                        if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && args.len() == 2u64 && args[1] == merged_val => {
+                        // Must be a schema JSON.parse op (negative ConstI32 descriptor id), NOT stringify.
+                        let is_neg_parse = if def_inst.lookup(args[0]) is .Some(.ConstI32 { val, .. }) {
+                            val < 0
+                        } else { false }
+                        if !is_neg_parse { only_parse_use = false; break }
+                    },
+                    _ => { only_parse_use = false; break },
+                }
+            }
+            if !only_parse_use { break }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(f.blocks[u_bi].term, mut tuses)
+            for u in tuses { if u == merged_val { only_parse_use = false; break } }
+            if !only_parse_use { break }
+        }
+        if only_parse_use {
+            f.blocks[mbi].params[0].ty = .Str
+            f.blocks[mbi].params[0].prov = .Proven
+            f.blocks[mbi].params[0].rc = .Unboxed
+            for pi in 0..f.blocks[pbi].insts.len() {
+                if f.blocks[pbi].insts[pi] is .IntrinsicCall { dst, intrinsic_id, args, .. }
+                    && dst == fast_dst && intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE
+                {
+                    f.blocks[pbi].insts[pi] = .IntrinsicCall {
+                        dst,
+                        intrinsic_id,
+                        args: args.clone(),
+                        tv: SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed },
                     }
                 }
             }
+        } else if c_ja_collect_str_uses_safe(f, m.strings, merged_val, str_len_id, str_cc_id, 0u32) {
+            f.blocks[mbi].params[0].ty = .Str
+            f.blocks[mbi].params[0].prov = .Proven
+            f.blocks[mbi].params[0].rc = .Owned
         }
     }
 
