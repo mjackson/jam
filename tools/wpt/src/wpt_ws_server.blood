@@ -1,0 +1,598 @@
+namespace jam_wpt
+
+// Deterministic pure-Blood non-blocking loopback RFC 6455 WebSocket fixture server
+// for WPT `websockets/` suites. Bound to `127.0.0.1:0`, driven by the shared `ev_fd` poll loop.
+// Reuses `jam_web.web_ws` for handshake negotiation, frame decoding, and frame encoding.
+// Zero sleeps, zero external processes, zero FD leaks on free/close.
+
+priv const WWS_TOK_KIND_LISTEN: u8 = 3u8
+priv const WWS_TOK_KIND_CONN: u8 = 4u8
+priv const WWS_MAX_REQ_HEAD: u64 = 16384u64
+priv const WWS_MAX_RX_BYTES: u64 = 16777216u64
+priv const WWS_MAX_TX_BYTES: u64 = 16777216u64
+
+@derive(Copy)
+priv enum WwsHandler {
+    Echo,
+    ProtocolArray,
+    NoExtensions,
+    BackpressureLen,
+    EchoReferrer,
+}
+
+pub struct WwsConn {
+    pub active: bool
+    pub gen: u32
+    pub fd: i32
+    pub upgraded: bool
+    pub handler: WwsHandler
+    pub rx_buf: Vec<u8>
+    pub rx_off: u64
+    pub tx_buf: Vec<u8>
+    pub tx_off: u64
+    pub close_sent: bool
+    pub close_after_tx: bool
+    pub decoder: jam_web.WsFrameDecoder
+}
+
+pub struct WptWsServer {
+    pub listen_fd: i32
+    pub port: u16
+    pub ev_fd: i32
+    pub conns: Vec<WwsConn>
+    pub next_gen: u32
+}
+
+priv fn wws_next_gen(mut srv: WptWsServer) -> u32 {
+    let g = (srv.next_gen + 1u32) & 0xFFFFFFu32
+    if g == 0u32 { g = 1u32 }
+    srv.next_gen = g
+    g
+}
+
+priv fn wws_tok_listen() -> u64 {
+    jam_runtime.conn_token_pack(WWS_TOK_KIND_LISTEN, 1u32, 0u32)
+}
+
+priv fn wws_tok_conn(gen: u32, slot: u32) -> u64 {
+    jam_runtime.conn_token_pack(WWS_TOK_KIND_CONN, gen, slot)
+}
+
+pub fn wws_is_server_token(tok: u64) -> bool {
+    let k = jam_runtime.conn_token_kind(tok)
+    k == WWS_TOK_KIND_LISTEN || k == WWS_TOK_KIND_CONN
+}
+
+priv fn wws_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn wws_eq_ci_bytes(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len() != bs.len() { return false }
+    for i in 0..a.len() {
+        if wws_ascii_lower_byte(a[i]) != wws_ascii_lower_byte(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wws_trim_bytes(b: [u8]) -> Vec<u8> {
+    let s: u64 = 0
+    let e = b.len()
+    while s < e && (b[s] == 32u8 || b[s] == 9u8 || b[s] == 13u8 || b[s] == 10u8) { s += 1 }
+    while e > s && (b[e - 1] == 32u8 || b[e - 1] == 9u8 || b[e - 1] == 13u8 || b[e - 1] == 10u8) { e -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    for i in s..e { out.push(b[i]) }
+    move out
+}
+
+priv fn wws_find_crlfcrlf(buf: [u8], start: u64) -> i64 {
+    if buf.len() < start + 4u64 { return -1i64 }
+    let limit = buf.len() - 4u64
+    for i in start..=limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return (i + 4u64).to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn wws_append(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn wws_compact_rx(mut conn: WwsConn) {
+    if conn.rx_off == 0u64 { return }
+    if conn.rx_off >= conn.rx_buf.len() {
+        conn.rx_buf.clear()
+        conn.rx_off = 0u64
+        return
+    }
+    if conn.rx_off < 4096u64 && conn.rx_off * 2u64 < conn.rx_buf.len() { return }
+    let rem = conn.rx_buf.len() - conn.rx_off
+    let next: Vec<u8> = Vec.with_capacity(rem)
+    for i in conn.rx_off..conn.rx_buf.len() { next.push(conn.rx_buf[i]) }
+    conn.rx_buf = move next
+    conn.rx_off = 0u64
+}
+
+priv fn wws_compact_tx(mut conn: WwsConn) {
+    if conn.tx_off == 0u64 { return }
+    if conn.tx_off >= conn.tx_buf.len() {
+        conn.tx_buf.clear()
+        conn.tx_off = 0u64
+        return
+    }
+    if conn.tx_off < 4096u64 && conn.tx_off * 2u64 < conn.tx_buf.len() { return }
+    let rem = conn.tx_buf.len() - conn.tx_off
+    let next: Vec<u8> = Vec.with_capacity(rem)
+    for i in conn.tx_off..conn.tx_buf.len() { next.push(conn.tx_buf[i]) }
+    conn.tx_buf = move next
+    conn.tx_off = 0u64
+}
+
+priv fn wws_split_tokens(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 44u8 {
+            let trimmed = wws_trim_bytes(raw[start..i])
+            if !trimmed.is_empty() {
+                let s = std.text.from_utf8(trimmed) ?? ""
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    move out
+}
+
+pub fn wpt_ws_server_new(ev_fd: i32) -> Option<WptWsServer> needs { jam_runtime.JamRuntimeApi } {
+    let host: [u8] = "127.0.0.1"
+    let lfd = jam_runtime.JamRuntimeApi.tcp_listen_host(host, 0u16, 0)
+    if lfd < 0 { return .None }
+    let port_i32 = jam_runtime.JamRuntimeApi.tcp_local_port(lfd)
+    if port_i32 <= 0 || port_i32 > 65535 {
+        jam_runtime.JamRuntimeApi.fd_close(lfd)
+        return .None
+    }
+    let _ = jam_runtime.JamRuntimeApi.fd_set_nonblocking(lfd)
+    if jam_runtime.JamRuntimeApi.ev_ctl(ev_fd, jam_runtime.EGRESS_EV_ADD, lfd, jam_runtime.EGRESS_EV_READ, wws_tok_listen()) < 0 {
+        jam_runtime.JamRuntimeApi.fd_close(lfd)
+        return .None
+    }
+    .Some(WptWsServer {
+        listen_fd: lfd,
+        port: port_i32.to_u16(),
+        ev_fd,
+        conns: Vec.new(),
+        next_gen: 1u32,
+    })
+}
+
+pub fn wpt_ws_server_free(mut srv: WptWsServer) needs { jam_runtime.JamRuntimeApi } {
+    for i in 0..srv.conns.len() {
+        if srv.conns[i].active && srv.conns[i].fd >= 0 {
+            let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_DEL, srv.conns[i].fd, 0u32, 0u64)
+            jam_runtime.JamRuntimeApi.fd_close(srv.conns[i].fd)
+            srv.conns[i].active = false
+            srv.conns[i].fd = -1
+        }
+    }
+    if srv.listen_fd >= 0 {
+        let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_DEL, srv.listen_fd, 0u32, 0u64)
+        jam_runtime.JamRuntimeApi.fd_close(srv.listen_fd)
+        srv.listen_fd = -1
+    }
+}
+
+priv fn wws_close_conn(mut srv: WptWsServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let fd = srv.conns[slot].fd
+    if fd >= 0 {
+        let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_DEL, fd, 0u32, 0u64)
+        jam_runtime.JamRuntimeApi.fd_close(fd)
+    }
+    srv.conns[slot].active = false
+    srv.conns[slot].fd = -1
+    srv.conns[slot].rx_buf.clear()
+    srv.conns[slot].rx_off = 0u64
+    srv.conns[slot].tx_buf.clear()
+    srv.conns[slot].tx_off = 0u64
+    srv.conns[slot].upgraded = false
+    srv.conns[slot].close_sent = false
+    srv.conns[slot].close_after_tx = false
+}
+
+priv fn wws_update_interest(mut srv: WptWsServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let ev = jam_runtime.EGRESS_EV_READ
+    if srv.conns[slot].tx_off < srv.conns[slot].tx_buf.len() {
+        ev = ev | jam_runtime.EGRESS_EV_WRITE
+    }
+    let tok = wws_tok_conn(srv.conns[slot].gen, slot.to_u32())
+    let _ = jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_MOD, srv.conns[slot].fd, ev, tok)
+}
+
+priv fn wws_queue_frame(mut srv: WptWsServer, slot: u64, res: jam_web.WsFrameEncodeResult) -> bool {
+    match res {
+        .Ok(frame) => {
+            wws_compact_tx(mut srv.conns[slot])
+            if frame.len() > WWS_MAX_TX_BYTES || srv.conns[slot].tx_buf.len() > WWS_MAX_TX_BYTES - frame.len() {
+                return false
+            }
+            wws_append(mut srv.conns[slot].tx_buf, frame)
+            true
+        },
+        .Error(_) => false,
+    }
+}
+
+priv fn wws_accept_all(mut srv: WptWsServer) needs { jam_runtime.JamRuntimeApi } {
+    for _ in 0..64 {
+        let cfd = jam_runtime.JamRuntimeApi.tcp_accept(srv.listen_fd)
+        if cfd < 0 { break }
+        let _ = jam_runtime.JamRuntimeApi.fd_set_nonblocking(cfd)
+        let gen = wws_next_gen(mut srv)
+        let slot: u64 = srv.conns.len()
+        for i in 0..srv.conns.len() {
+            if !srv.conns[i].active {
+                slot = i
+                break
+            }
+        }
+        let conn = WwsConn {
+            active: true,
+            gen,
+            fd: cfd,
+            upgraded: false,
+            handler: .Echo,
+            rx_buf: Vec.new(),
+            rx_off: 0u64,
+            tx_buf: Vec.new(),
+            tx_off: 0u64,
+            close_sent: false,
+            close_after_tx: false,
+            decoder: jam_web.ws_decoder_new(jam_web.WsRole.Server),
+        }
+        if slot == srv.conns.len() {
+            srv.conns.push(move conn)
+        } else {
+            srv.conns[slot] = move conn
+        }
+        let tok = wws_tok_conn(gen, slot.to_u32())
+        if jam_runtime.JamRuntimeApi.ev_ctl(srv.ev_fd, jam_runtime.EGRESS_EV_ADD, cfd, jam_runtime.EGRESS_EV_READ, tok) < 0 {
+            wws_close_conn(mut srv, slot)
+        }
+    }
+}
+
+priv fn wws_drive_write(mut srv: WptWsServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    while srv.conns[slot].tx_off < srv.conns[slot].tx_buf.len() {
+        let off = srv.conns[slot].tx_off
+        let rem = srv.conns[slot].tx_buf[off..srv.conns[slot].tx_buf.len()]
+        let n = jam_runtime.JamRuntimeApi.fd_write_some(srv.conns[slot].fd, rem)
+        if n > 0 {
+            srv.conns[slot].tx_off += n.to_u64()
+        } else if n == -2 {
+            wws_update_interest(mut srv, slot)
+            return
+        } else {
+            wws_close_conn(mut srv, slot)
+            return
+        }
+    }
+    wws_compact_tx(mut srv.conns[slot])
+    if srv.conns[slot].close_after_tx {
+        wws_close_conn(mut srv, slot)
+        return
+    }
+    wws_update_interest(mut srv, slot)
+}
+
+priv fn wws_strip_query(target: str) -> str {
+    let b: [u8] = target
+    for i in 0..b.len() {
+        if b[i] == 63u8 {
+            let pv: Vec<u8> = Vec.with_capacity(i)
+            for j in 0..i { pv.push(b[j]) }
+            return std.text.from_utf8(pv) ?? "/"
+        }
+    }
+    target.clone()
+}
+
+priv fn wws_try_handshake(mut srv: WptWsServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    let head_end_i = wws_find_crlfcrlf(srv.conns[slot].rx_buf, srv.conns[slot].rx_off)
+    if head_end_i < 0 {
+        if srv.conns[slot].rx_buf.len() - srv.conns[slot].rx_off > WWS_MAX_REQ_HEAD {
+            wws_close_conn(mut srv, slot)
+        }
+        return
+    }
+    let head_end = head_end_i.to_u64()
+    let head_bytes = srv.conns[slot].rx_buf[srv.conns[slot].rx_off..(head_end - 4u64)]
+
+    let target = "/"
+    let ws_key: Vec<u8> = Vec.new()
+    let req_protos: Vec<str> = Vec.new()
+    let referrer = ""
+    let line_idx: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < head_bytes.len() {
+        let end = pos
+        while end < head_bytes.len() && !(head_bytes[end] == 13u8 && end + 1u64 < head_bytes.len() && head_bytes[end + 1u64] == 10u8) {
+            end += 1u64
+        }
+        let line = head_bytes[pos..end]
+        if line_idx == 0u64 {
+            let sp1: u64 = line.len()
+            let sp2: u64 = line.len()
+            for i in 0..line.len() {
+                if line[i] == 32u8 {
+                    if sp1 == line.len() { sp1 = i } else { sp2 = i; break }
+                }
+            }
+            if sp1 == line.len() || sp2 == line.len() {
+                wws_close_conn(mut srv, slot)
+                return
+            }
+            let tv: Vec<u8> = Vec.with_capacity(sp2 - sp1 - 1u64)
+            for i in (sp1 + 1u64)..sp2 { tv.push(line[i]) }
+            target = std.text.from_utf8(tv) ?? "/"
+        } else {
+            let colon: i64 = -1i64
+            for i in 0..line.len() {
+                if line[i] == 58u8 { colon = i.to_i64(); break }
+            }
+            if colon > 0 {
+                let cpos = colon.to_u64()
+                let hn = wws_trim_bytes(line[0..cpos])
+                let hv = wws_trim_bytes(line[(cpos + 1u64)..line.len()])
+                if wws_eq_ci_bytes(hn, "sec-websocket-key") {
+                    ws_key = move hv
+                } else if wws_eq_ci_bytes(hn, "sec-websocket-protocol") {
+                    let toks = wws_split_tokens(hv)
+                    for ti in 0..toks.len() {
+                        req_protos.push(toks[ti].clone())
+                    }
+                } else if wws_eq_ci_bytes(hn, "referer") {
+                    referrer = std.text.from_utf8(hv) ?? ""
+                }
+            }
+        }
+        line_idx += 1u64
+        pos = if end + 2u64 <= head_bytes.len() { end + 2u64 } else { head_bytes.len() }
+    }
+
+    if ws_key.is_empty() {
+        let bad: [u8] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        wws_append(mut srv.conns[slot].tx_buf, bad)
+        srv.conns[slot].close_after_tx = true
+        wws_drive_write(mut srv, slot)
+        return
+    }
+
+    let path = wws_strip_query(target)
+    let handler: WwsHandler = .Echo
+    let selected_proto: Option<str> = .None
+    if path == "/protocol_array" {
+        handler = .ProtocolArray
+        if !req_protos.is_empty() {
+            selected_proto = .Some(req_protos[0].clone())
+        }
+    } else if path == "/handshake_no_extensions" {
+        handler = .NoExtensions
+    } else if path == "/receive-many-with-backpressure" {
+        handler = .BackpressureLen
+    } else if path == "/referrer" {
+        handler = .EchoReferrer
+    } else {
+        handler = .Echo
+        for i in 0..req_protos.len() {
+            if req_protos[i] == "echo" {
+                selected_proto = .Some("echo")
+                break
+            }
+        }
+    }
+
+    let resp_bytes = match jam_web.ws_build_server_handshake(ws_key, selected_proto.clone()) {
+        .Ok(b) => move b,
+        .Error(_) => {
+            wws_close_conn(mut srv, slot)
+            return
+        },
+    }
+    wws_append(mut srv.conns[slot].tx_buf, resp_bytes)
+    srv.conns[slot].rx_off = head_end
+    srv.conns[slot].upgraded = true
+    srv.conns[slot].handler = handler
+
+    match handler {
+        .ProtocolArray => {
+            let msg = selected_proto ?? ""
+            let mb: [u8] = msg
+            let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_text_frame(mb, jam_web.WsMask.Unmasked))
+        },
+        .EchoReferrer => {
+            let msg = if referrer.is_empty() { "MISSING AS PER FETCH" } else { referrer }
+            let rb: [u8] = msg
+            let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_text_frame(rb, jam_web.WsMask.Unmasked))
+        },
+        _ => {},
+    }
+    wws_drive_write(mut srv, slot)
+}
+
+priv fn wws_drive_frames(mut srv: WptWsServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    while slot < srv.conns.len() && srv.conns[slot].active && srv.conns[slot].rx_off < srv.conns[slot].rx_buf.len() {
+        let off = srv.conns[slot].rx_off
+        let slice = srv.conns[slot].rx_buf[off..srv.conns[slot].rx_buf.len()]
+        let step = jam_web.ws_decoder_feed(mut srv.conns[slot].decoder, slice)
+        srv.conns[slot].rx_off += step.consumed
+        match step.event {
+            .NeedMore => { break },
+            .Text(data) => {
+                match srv.conns[slot].handler {
+                    .Echo => {
+                        if !wws_queue_frame(mut srv, slot, jam_web.ws_encode_text_frame(data, jam_web.WsMask.Unmasked)) {
+                            wws_close_conn(mut srv, slot)
+                            return
+                        }
+                        if data.len() == 7 && data[0] == 71u8 && data[1] == 111u8 && data[2] == 111u8 && data[3] == 100u8 && data[4] == 98u8 && data[5] == 121u8 && data[6] == 101u8 {
+                            if !srv.conns[slot].close_sent {
+                                let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_empty_close_frame(jam_web.WsMask.Unmasked))
+                                srv.conns[slot].close_sent = true
+                            }
+                            srv.conns[slot].close_after_tx = true
+                        }
+                    },
+                    .BackpressureLen => {
+                        let s = "${data.len()}"
+                        let sb: [u8] = s
+                        let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_text_frame(sb, jam_web.WsMask.Unmasked))
+                    },
+                    _ => {},
+                }
+            },
+            .Binary(data) => {
+                match srv.conns[slot].handler {
+                    .Echo => {
+                        if !wws_queue_frame(mut srv, slot, jam_web.ws_encode_binary_frame(data, jam_web.WsMask.Unmasked)) {
+                            wws_close_conn(mut srv, slot)
+                            return
+                        }
+                    },
+                    .BackpressureLen => {
+                        let s = "${data.len()}"
+                        let sb: [u8] = s
+                        let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_text_frame(sb, jam_web.WsMask.Unmasked))
+                    },
+                    _ => {},
+                }
+            },
+            .Ping(data) => {
+                let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_pong_frame(data, jam_web.WsMask.Unmasked))
+            },
+            .Pong(_) => {},
+            .Close { code, reason } => {
+                if !srv.conns[slot].close_sent {
+                    let res = if code == jam_web.WS_CLOSE_NO_STATUS || code == 0u16 {
+                        jam_web.ws_encode_empty_close_frame(jam_web.WsMask.Unmasked)
+                    } else {
+                        jam_web.ws_encode_close_frame(code, reason, jam_web.WsMask.Unmasked)
+                    }
+                    let _ = wws_queue_frame(mut srv, slot, res)
+                    srv.conns[slot].close_sent = true
+                }
+                srv.conns[slot].close_after_tx = true
+                break
+            },
+            .Error(err) => {
+                if !srv.conns[slot].close_sent {
+                    let empty: [u8; 0] = []
+                    let _ = wws_queue_frame(mut srv, slot, jam_web.ws_encode_close_frame(jam_web.ws_error_close_code(err), empty, jam_web.WsMask.Unmasked))
+                    srv.conns[slot].close_sent = true
+                }
+                srv.conns[slot].close_after_tx = true
+                break
+            },
+        }
+        if step.consumed == 0u64 { break }
+    }
+    if slot < srv.conns.len() && srv.conns[slot].active {
+        wws_compact_rx(mut srv.conns[slot])
+        if srv.conns[slot].tx_off < srv.conns[slot].tx_buf.len() || srv.conns[slot].close_after_tx {
+            wws_drive_write(mut srv, slot)
+        }
+    }
+}
+
+priv fn wws_drive_read(mut srv: WptWsServer, slot: u64) needs { jam_runtime.JamRuntimeApi } {
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    let tmp: [u8; 8192] = [0u8; 8192]
+    for _ in 0..8 {
+        if !srv.conns[slot].active { return }
+        let n = jam_runtime.JamRuntimeApi.fd_read(srv.conns[slot].fd, mut tmp)
+        if n > 0 {
+            let un = n.to_u64()
+            if srv.conns[slot].rx_buf.len() + un > WWS_MAX_RX_BYTES {
+                wws_close_conn(mut srv, slot)
+                return
+            }
+            for i in 0..un { srv.conns[slot].rx_buf.push(tmp[i]) }
+        } else if n == 0 {
+            if !srv.conns[slot].upgraded {
+                wws_close_conn(mut srv, slot)
+                return
+            }
+            wws_drive_frames(mut srv, slot)
+            if slot < srv.conns.len() && srv.conns[slot].active {
+                if srv.conns[slot].tx_off < srv.conns[slot].tx_buf.len() {
+                    srv.conns[slot].close_after_tx = true
+                    wws_drive_write(mut srv, slot)
+                } else {
+                    wws_close_conn(mut srv, slot)
+                }
+            }
+            return
+        } else if n == -2 {
+            break
+        } else {
+            wws_close_conn(mut srv, slot)
+            return
+        }
+    }
+    if !srv.conns[slot].upgraded {
+        wws_try_handshake(mut srv, slot)
+    }
+    if slot < srv.conns.len() && srv.conns[slot].active && srv.conns[slot].upgraded {
+        wws_drive_frames(mut srv, slot)
+    }
+}
+
+pub fn wpt_ws_server_on_ev(
+    mut srv: WptWsServer,
+    token: u64,
+    events: u32,
+) needs { jam_runtime.JamRuntimeApi } {
+    let kind = jam_runtime.conn_token_kind(token)
+    if kind == WWS_TOK_KIND_LISTEN {
+        wws_accept_all(mut srv)
+        return
+    }
+    if kind != WWS_TOK_KIND_CONN { return }
+    let slot = jam_runtime.conn_token_slot(token).to_u64()
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    if srv.conns[slot].gen != jam_runtime.conn_token_gen(token) { return }
+    if (events & jam_runtime.EGRESS_EV_ERR) != 0u32 {
+        wws_close_conn(mut srv, slot)
+        return
+    }
+    if (events & jam_runtime.EGRESS_EV_READ) != 0u32 {
+        wws_drive_read(mut srv, slot)
+    }
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    if (events & jam_runtime.EGRESS_EV_WRITE) != 0u32 {
+        wws_drive_write(mut srv, slot)
+    }
+    if slot >= srv.conns.len() || !srv.conns[slot].active { return }
+    if (events & jam_runtime.EGRESS_EV_HUP) != 0u32 {
+        if srv.conns[slot].tx_off < srv.conns[slot].tx_buf.len() {
+            srv.conns[slot].close_after_tx = true
+            wws_drive_write(mut srv, slot)
+        } else {
+            wws_close_conn(mut srv, slot)
+        }
+    }
+}

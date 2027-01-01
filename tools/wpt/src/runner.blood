@@ -402,10 +402,242 @@ priv fn wpt_le_u32(b: [u8], off: u64) -> u32 {
         | (b[off + 3u64].to_u32() << 24)
 }
 
+extern service WptQjsExtra {
+    fn has_pending_ws_cmds(ctx: std.ffi.MutPtr<u8>) -> i32 = "jam_qjs_has_pending_ws_cmds";
+    fn drain_ws_cmds(ctx: std.ffi.MutPtr<u8>, mut out_buf: [u8]) -> u64 = "jam_qjs_drain_ws_cmds";
+    fn deliver_ws_event(
+        ctx: std.ffi.MutPtr<u8>,
+        req: Option<std.ffi.MutPtr<u8>>,
+        kind: u32,
+        ws_id: u32,
+        flags: u32,
+        code: u32,
+        error_code: u32,
+        proto: [u8],
+        data: [u8],
+    ) -> i32 = "jam_qjs_deliver_ws_event";
+    fn has_pending_cache_cmds(ctx: std.ffi.MutPtr<u8>) -> i32 = "jam_qjs_has_pending_cache_cmds";
+    fn drain_cache_cmds(ctx: std.ffi.MutPtr<u8>, mut out_buf: [u8]) -> u64 = "jam_qjs_drain_cache_cmds";
+    fn deliver_cache_res(
+        ctx: std.ffi.MutPtr<u8>,
+        req: Option<std.ffi.MutPtr<u8>>,
+        req_id: u32,
+        op: u32,
+        status: i32,
+        flags: u32,
+        bucket_index: i32,
+        data: [u8],
+    ) -> i32 = "jam_qjs_deliver_cache_res";
+}
+
 priv fn wpt_uses_real_fetch(rel_path: str) -> bool {
     rel_path.starts_with("fetch/api/basic/")
         || rel_path.starts_with("fetch/api/redirect/")
         || rel_path.starts_with("fetch/api/abort/")
+        || rel_path.starts_with("eventsource/")
+        || rel_path.starts_with("websockets/")
+        || rel_path.starts_with("service-workers/cache-storage/")
+}
+
+priv fn wpt_uses_real_ws(rel_path: str) -> bool {
+    rel_path.starts_with("websockets/")
+}
+
+priv fn wpt_deliver_ws_egress_events(
+    ctx: std.ffi.MutPtr<u8>,
+    evs: [jam_runtime.WsEgressOutEvent],
+) needs { WptQjsExtra } {
+    let empty: [u8; 0] = []
+    for i in 0..evs.len() {
+        match evs[i] {
+            .Event { event, .. } => {
+                let _ = WptQjsExtra.deliver_ws_event(
+                    ctx,
+                    .None,
+                    event.kind.to_u32(),
+                    event.ws_id,
+                    event.flags.to_u32(),
+                    event.code.to_u32(),
+                    event.error_code,
+                    event.protocol,
+                    event.data,
+                )
+            },
+            .Window { window, .. } => {
+                let _ = WptQjsExtra.deliver_ws_event(
+                    ctx,
+                    .None,
+                    jam_runtime.QJS_WS_EV_WINDOW,
+                    window.ws_id,
+                    window.dir.to_u32(),
+                    window.delta,
+                    0u32,
+                    empty,
+                    empty,
+                )
+            },
+            .WantEvCtl { .. } => {},
+        }
+    }
+}
+
+priv fn wpt_drain_real_ws_cmds(
+    ctx: std.ffi.MutPtr<u8>,
+    mut ws_egress: jam_runtime.HostWsEgressMgr,
+    ev_fd: i32,
+) -> bool needs { WptQjsExtra, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim } {
+    let any = false
+    let max_cap: u64 = 4194304u64 + 18u64
+    let cmd_buf: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 { cmd_buf.push(0u8) }
+    while WptQjsExtra.has_pending_ws_cmds(ctx) != 0 {
+        let got = WptQjsExtra.drain_ws_cmds(ctx, mut cmd_buf)
+        if got == 0u64 {
+            if WptQjsExtra.has_pending_ws_cmds(ctx) != 0 && cmd_buf.len() < max_cap {
+                let next_cap = cmd_buf.len() * 4u64
+                if next_cap > max_cap { next_cap = max_cap }
+                let grown: Vec<u8> = Vec.with_capacity(next_cap)
+                for _ in 0..next_cap { grown.push(0u8) }
+                cmd_buf = move grown
+                continue
+            }
+            break
+        }
+        any = true
+        let off: u64 = 0u64
+        while off + 18u64 <= got {
+            let sid = wpt_le_u32(cmd_buf, off)
+            let ws_id = wpt_le_u32(cmd_buf, off + 4u64)
+            let kind = wpt_le_u16(cmd_buf, off + 8u64).to_u32()
+            let aux = wpt_le_u32(cmd_buf, off + 10u64)
+            let plen = wpt_le_u32(cmd_buf, off + 14u64).to_u64()
+            if plen > got - (off + 18u64) { break }
+            let payload = cmd_buf[(off + 18u64)..(off + 18u64 + plen)]
+            off += 18u64 + plen
+
+            if kind == jam_runtime.SCHED_EV_WS_OPEN {
+                let empty: [u8; 0] = []
+                if payload.len() < 14 {
+                    let _ = WptQjsExtra.deliver_ws_event(ctx, .None, jam_runtime.QJS_WS_EV_ERROR, ws_id, 0u32, 0u32, 1u32, empty, empty)
+                    continue
+                }
+                let patched: Vec<u8> = Vec.with_capacity(payload.len())
+                for pi in 0..payload.len() { patched.push(payload[pi]) }
+                patched[0] = (ws_id & 0xFFu32).to_u8()
+                patched[1] = ((ws_id >> 8) & 0xFFu32).to_u8()
+                patched[2] = ((ws_id >> 16) & 0xFFu32).to_u8()
+                patched[3] = ((ws_id >> 24) & 0xFFu32).to_u8()
+                match jam_runtime.ipc_decode_ws_open(patched) {
+                    .Ok(decoded_msg) => {
+                        let msg = move decoded_msg
+                        msg.ws_id = ws_id
+                        let now_ns = jam_runtime.JamRuntimeApi.now_ns()
+                        let evs = jam_runtime.ws_egress_mgr_open(
+                            mut ws_egress, ev_fd, "wpt", 0u32, sid, msg, now_ns, 1u32,
+                        )
+                        wpt_deliver_ws_egress_events(ctx, evs)
+                    },
+                    .Error(_) => {
+                        let _ = WptQjsExtra.deliver_ws_event(ctx, .None, jam_runtime.QJS_WS_EV_ERROR, ws_id, 0u32, 0u32, 1u32, empty, empty)
+                    },
+                }
+            } else if kind == jam_runtime.SCHED_EV_WS_SEND {
+                let data_copy: Vec<u8> = Vec.with_capacity(payload.len())
+                for bi in 0..payload.len() { data_copy.push(payload[bi]) }
+                let msg = jam_runtime.IpcWsSend {
+                    ws_id,
+                    kind: (aux & 0xFFu32).to_u8(),
+                    flags: 0u16,
+                    data: move data_copy,
+                }
+                let evs = jam_runtime.ws_egress_mgr_send(mut ws_egress, ev_fd, 0u32, sid, msg)
+                wpt_deliver_ws_egress_events(ctx, evs)
+            } else if kind == jam_runtime.SCHED_EV_WS_CLOSE {
+                let flags = if (aux & (1u32 << 16)) != 0u32 { jam_runtime.WS_CLOSE_FLAG_HAS_CODE } else { 0u16 }
+                let code = (aux & 0xFFFFu32).to_u16()
+                let rcopy: Vec<u8> = Vec.with_capacity(payload.len())
+                for ri in 0..payload.len() { rcopy.push(payload[ri]) }
+                let msg = jam_runtime.IpcWsClose { ws_id, flags, code, reason: move rcopy }
+                let evs = jam_runtime.ws_egress_mgr_close(mut ws_egress, ev_fd, 0u32, sid, msg)
+                wpt_deliver_ws_egress_events(ctx, evs)
+            } else if kind == jam_runtime.SCHED_EV_WS_WINDOW {
+                if aux > 0u32 && aux <= jam_runtime.IPC_WS_MAX_WINDOW_DELTA {
+                    let evs = jam_runtime.ws_egress_mgr_add_credit(mut ws_egress, ev_fd, 0u32, sid, ws_id, aux)
+                    wpt_deliver_ws_egress_events(ctx, evs)
+                }
+            }
+        }
+    }
+    any
+}
+
+priv fn wpt_drain_real_cache_cmds(
+    ctx: std.ffi.MutPtr<u8>,
+    mut cache_mgr: jam_runtime.HostCacheMgr,
+) -> bool needs { WptQjsExtra } {
+    let any = false
+    let max_cap: u64 = 4194304u64 + 18u64
+    let cmd_buf: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 { cmd_buf.push(0u8) }
+    let empty: [u8; 0] = []
+    while WptQjsExtra.has_pending_cache_cmds(ctx) != 0 {
+        let got = WptQjsExtra.drain_cache_cmds(ctx, mut cmd_buf)
+        if got == 0u64 {
+            if WptQjsExtra.has_pending_cache_cmds(ctx) != 0 && cmd_buf.len() < max_cap {
+                let next_cap = cmd_buf.len() * 4u64
+                if next_cap > max_cap { next_cap = max_cap }
+                let grown: Vec<u8> = Vec.with_capacity(next_cap)
+                for _ in 0..next_cap { grown.push(0u8) }
+                cmd_buf = move grown
+                continue
+            }
+            break
+        }
+        any = true
+        let off: u64 = 0u64
+        while off + 18u64 <= got {
+            let _sid = wpt_le_u32(cmd_buf, off)
+            let req_id = wpt_le_u32(cmd_buf, off + 4u64)
+            let aux = wpt_le_u32(cmd_buf, off + 10u64)
+            let plen = wpt_le_u32(cmd_buf, off + 14u64).to_u64()
+            if plen > got - (off + 18u64) { break }
+            let payload = cmd_buf[(off + 18u64)..(off + 18u64 + plen)]
+            off += 18u64 + plen
+
+            if payload.len() < 12 || payload[4].to_u32() != aux {
+                let _ = WptQjsExtra.deliver_cache_res(ctx, .None, req_id, aux, jam_runtime.IPC_CACHE_STATUS_INVALID, 0u32, 0i32, empty)
+                continue
+            }
+            let patched: Vec<u8> = Vec.with_capacity(payload.len())
+            for pi in 0..payload.len() { patched.push(payload[pi]) }
+            patched[0] = (req_id & 0xFFu32).to_u8()
+            patched[1] = ((req_id >> 8) & 0xFFu32).to_u8()
+            patched[2] = ((req_id >> 16) & 0xFFu32).to_u8()
+            patched[3] = ((req_id >> 24) & 0xFFu32).to_u8()
+            match jam_runtime.ipc_decode_cache_req(patched) {
+                .Ok(req) => {
+                    let res = jam_runtime.cache_mgr_handle_req(mut cache_mgr, "wpt", req)
+                    let flags: u32 = (if res.bool_val { jam_runtime.CACHE_RES_FLAG_BOOL.to_u32() } else { 0u32 })
+                        | (if res.has_bucket { jam_runtime.CACHE_RES_FLAG_HAS_BUCKET.to_u32() } else { 0u32 })
+                    let r_op = res.op.to_u32()
+                    let r_status = res.status
+                    let r_bucket = res.bucket_index
+                    match jam_runtime.ipc_encode_cache_res(res) {
+                        .Ok(wire) => {
+                            let _ = WptQjsExtra.deliver_cache_res(ctx, .None, req_id, r_op, r_status, flags, r_bucket, wire)
+                        },
+                        .Error(_) => {
+                            let _ = WptQjsExtra.deliver_cache_res(ctx, .None, req_id, aux, jam_runtime.IPC_CACHE_STATUS_INVALID, 0u32, 0i32, empty)
+                        },
+                    }
+                },
+                .Error(_) => {
+                    let _ = WptQjsExtra.deliver_cache_res(ctx, .None, req_id, aux, jam_runtime.IPC_CACHE_STATUS_INVALID, 0u32, 0i32, empty)
+                },
+            }
+        }
+    }
+    any
 }
 
 priv fn wpt_deliver_egress_events(
@@ -561,14 +793,20 @@ priv fn wpt_pump_events_real_fetch(
     ctx: std.ffi.MutPtr<u8>,
     mut egress: jam_runtime.HostEgressMgr,
     mut srv: WptFetchServer,
+    mut ws_egress: jam_runtime.HostWsEgressMgr,
+    mut ws_srv: WptWsServer,
+    has_ws: bool,
+    mut cache_mgr: jam_runtime.HostCacheMgr,
     max_steps: u32,
-) needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs } {
+) needs { jam_runtime.QjsRuntime, WptQjsExtra, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs } {
     let sched = jam_runtime.ws_new(4096)
     let out_toks: [u64; 64] = [0u64; 64]
     let out_evs: [u32; 64] = [0u32; 64]
 
     let _ = jam_runtime.QjsRuntime.pump_pending_jobs(ctx, .None)
     let _ = wpt_drain_real_fetch_cmds(ctx, mut egress, srv.ev_fd)
+    if has_ws { let _ = wpt_drain_real_ws_cmds(ctx, mut ws_egress, srv.ev_fd) }
+    let _ = wpt_drain_real_cache_cmds(ctx, mut cache_mgr)
     wpt_drain_sched(ctx, mut sched)
 
     for _ in 0..max_steps.to_u64() {
@@ -576,6 +814,7 @@ priv fn wpt_pump_events_real_fetch(
         if rc_d == 0 && done_s == "1" { break }
 
         let active = jam_runtime.egress_mgr_active_count(egress)
+        if has_ws { active += jam_runtime.ws_egress_mgr_active_count(ws_egress) }
         let next_ns = jam_runtime.ws_next_deadline_ns(sched)
         let timeout_ms: i32 = if active > 0u32 { 10 } else if next_ns.is_some() { 0 } else { 5 }
 
@@ -587,17 +826,27 @@ priv fn wpt_pump_events_real_fetch(
                 if jam_runtime.egress_token_is_egress(tok) {
                     let evs = jam_runtime.egress_mgr_on_ev(mut egress, srv.ev_fd, tok, ev)
                     wpt_deliver_egress_events(ctx, evs)
+                } else if has_ws && jam_runtime.ws_token_is_ws(tok) {
+                    let evs = jam_runtime.ws_egress_mgr_on_ev(mut ws_egress, srv.ev_fd, tok, ev)
+                    wpt_deliver_ws_egress_events(ctx, evs)
                 } else if wfs_is_server_token(tok) {
                     wpt_fetch_server_on_ev(mut srv, tok, ev)
+                } else if has_ws && wws_is_server_token(tok) {
+                    wpt_ws_server_on_ev(mut ws_srv, tok, ev)
                 }
             }
         }
 
         let _ = jam_runtime.QjsRuntime.pump_pending_jobs(ctx, .None)
         let had_cmds = wpt_drain_real_fetch_cmds(ctx, mut egress, srv.ev_fd)
+        if has_ws && wpt_drain_real_ws_cmds(ctx, mut ws_egress, srv.ev_fd) { had_cmds = true }
+        if wpt_drain_real_cache_cmds(ctx, mut cache_mgr) { had_cmds = true }
         wpt_drain_sched(ctx, mut sched)
 
-        if n <= 0 && !had_cmds && jam_runtime.egress_mgr_active_count(egress) == 0u32 {
+        let active_after = jam_runtime.egress_mgr_active_count(egress)
+        if has_ws { active_after += jam_runtime.ws_egress_mgr_active_count(ws_egress) }
+
+        if n <= 0 && !had_cmds && active_after == 0u32 {
             let some_ns = jam_runtime.ws_next_deadline_ns(sched) ?? { break }
             let now_ns = jam_runtime.JamRuntimeApi.now_ns()
             let fire_ns = if some_ns > now_ns { some_ns } else { now_ns }
@@ -610,6 +859,8 @@ priv fn wpt_pump_events_real_fetch(
             }
             let _ = jam_runtime.QjsRuntime.pump_pending_jobs(ctx, .None)
             let _ = wpt_drain_real_fetch_cmds(ctx, mut egress, srv.ev_fd)
+            if has_ws { let _ = wpt_drain_real_ws_cmds(ctx, mut ws_egress, srv.ev_fd) }
+            let _ = wpt_drain_real_cache_cmds(ctx, mut cache_mgr)
             wpt_drain_sched(ctx, mut sched)
         } else if n <= 0 && !had_cmds {
             let now_ns = jam_runtime.JamRuntimeApi.now_ns()
@@ -617,12 +868,20 @@ priv fn wpt_pump_events_real_fetch(
             if !t_evs.is_empty() {
                 wpt_deliver_egress_events(ctx, t_evs)
             }
+            if has_ws {
+                let wt_evs = jam_runtime.ws_egress_mgr_sweep_timeouts(mut ws_egress, srv.ev_fd, now_ns)
+                if !wt_evs.is_empty() {
+                    wpt_deliver_ws_egress_events(ctx, wt_evs)
+                }
+            }
             if jam_runtime.ws_next_deadline_ns(sched) is .Some(some_ns) {
                 if some_ns <= now_ns {
                     if jam_runtime.ws_pop_due(mut sched, now_ns) is .Some(.QjsTimer { cb_id, .. }) {
                         let _ = jam_runtime.QjsRuntime.invoke_timer(ctx, cb_id, .None)
                         let _ = jam_runtime.QjsRuntime.pump_pending_jobs(ctx, .None)
                         let _ = wpt_drain_real_fetch_cmds(ctx, mut egress, srv.ev_fd)
+                        if has_ws { let _ = wpt_drain_real_ws_cmds(ctx, mut ws_egress, srv.ev_fd) }
+                        let _ = wpt_drain_real_cache_cmds(ctx, mut cache_mgr)
                         wpt_drain_sched(ctx, mut sched)
                     }
                 }
@@ -708,8 +967,19 @@ priv fn wpt_split_bytes(s: str, sep: u8) -> Vec<str> {
 priv fn wpt_cleanup_real_fetch(
     move eg_opt: Option<jam_runtime.HostEgressMgr>,
     move sv_opt: Option<WptFetchServer>,
+    move we_opt: Option<jam_runtime.HostWsEgressMgr>,
+    move ws_opt: Option<WptWsServer>,
+    move cm_opt: Option<jam_runtime.HostCacheMgr>,
     ev_fd: i32,
 ) needs { jam_runtime.JamRuntimeApi, jam_runtime.TlsShim } {
+    if we_opt is .Some(we_val) {
+        let we = move we_val
+        jam_runtime.ws_egress_mgr_free(mut we)
+    }
+    if ws_opt is .Some(ws_val) {
+        let ws = move ws_val
+        wpt_ws_server_free(mut ws)
+    }
     if eg_opt is .Some(eg_val) {
         let eg = move eg_val
         jam_runtime.egress_mgr_free(mut eg)
@@ -718,9 +988,50 @@ priv fn wpt_cleanup_real_fetch(
         let sv = move sv_val
         wpt_fetch_server_free(mut sv)
     }
+    if cm_opt is .Some(cm_val) {
+        let cm = move cm_val
+        jam_runtime.cache_mgr_free(mut cm)
+    }
     if ev_fd >= 0 {
         jam_runtime.JamRuntimeApi.fd_close(ev_fd)
     }
+}
+
+priv fn wpt_replace_all(src: str, needle: str, repl: str) -> str {
+    let sb: [u8] = src
+    let nb: [u8] = needle
+    let rb: [u8] = repl
+    if nb.is_empty() || sb.len() < nb.len() { return src.clone() }
+    let out: Vec<u8> = Vec.with_capacity(sb.len())
+    let i: u64 = 0u64
+    while i < sb.len() {
+        let matched = false
+        if i + nb.len() <= sb.len() {
+            matched = true
+            for j in 0..nb.len() {
+                if sb[i + j] != nb[j] { matched = false; break }
+            }
+        }
+        if matched {
+            for j in 0..rb.len() { out.push(rb[j]) }
+            i += nb.len()
+        } else {
+            out.push(sb[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8(out) ?? src.clone()
+}
+
+priv fn wpt_subst_sub_js(src: str, http_port: u16, ws_port: u16) -> str {
+    let s = wpt_replace_all(src, "{{host}}", "127.0.0.1")
+    s = wpt_replace_all(s, "{{hosts[alt][www]}}", "127.0.0.1")
+    s = wpt_replace_all(s, "{{hosts[][www]}}", "127.0.0.1")
+    s = wpt_replace_all(s, "{{ports[http][0]}}", "$http_port")
+    s = wpt_replace_all(s, "{{ports[https][0]}}", "$http_port")
+    s = wpt_replace_all(s, "{{ports[ws][0]}}", "$ws_port")
+    s = wpt_replace_all(s, "{{ports[wss][0]}}", "$ws_port")
+    move s
 }
 
 priv fn wpt_skip_hspace(bs: [u8], start: u64) -> u64 {
@@ -808,7 +1119,7 @@ pub fn wpt_extract_worker_import_scripts(source: str) -> (Vec<str>, str) {
 /// Runs a single unmodified WPT `.any.js` file with an explicit query/variant string
 /// (e.g. `""` or `"?1-1000"` or `"?include=file"`).
 pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
-    needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs }
+    needs { jam_runtime.QjsRuntime, WptQjsExtra, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs }
 {
     let start_ns = jam_runtime.JamRuntimeApi.now_ns()
     let wpt_root = ".cache/wpt"
@@ -829,9 +1140,15 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     }
 
     let use_real_fetch = wpt_uses_real_fetch(rel_path)
+    let use_real_ws = wpt_uses_real_ws(rel_path)
     let ev_fd: i32 = -1
     let srv_opt: Option<WptFetchServer> = .None
     let egress_opt: Option<jam_runtime.HostEgressMgr> = .None
+    let ws_srv_opt: Option<WptWsServer> = .None
+    let ws_egress_opt: Option<jam_runtime.HostWsEgressMgr> = .None
+    let cache_mgr_opt: Option<jam_runtime.HostCacheMgr> = .None
+    let http_port: u16 = 0u16
+    let ws_port: u16 = 0u16
     let origin_proto = "https:"
     let origin_host = "web-platform.test"
     let origin_hostname = "web-platform.test"
@@ -846,6 +1163,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
             jam_runtime.JamRuntimeApi.fd_close(ev_fd)
             return wpt_err_result(rel_path, variant, -2, start_ns, "wpt_fetch_server_new failed")
         }
+        http_port = srv.port
         let egress = jam_runtime.egress_mgr_new()
         let pol = jam_runtime.outbound_policy_default()
         pol.allow.push("127.0.0.1:${srv.port}")
@@ -858,6 +1176,32 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
             jam_runtime.JamRuntimeApi.fd_close(ev_fd)
             return wpt_err_result(rel_path, variant, -2, start_ns, "egress_mgr_register_tenant failed")
         }
+        if use_real_ws {
+            let ws_srv = wpt_ws_server_new(ev_fd) ?? {
+                jam_runtime.egress_mgr_free(mut egress)
+                wpt_fetch_server_free(mut srv)
+                jam_runtime.JamRuntimeApi.fd_close(ev_fd)
+                return wpt_err_result(rel_path, variant, -2, start_ns, "wpt_ws_server_new failed")
+            }
+            ws_port = ws_srv.port
+            let ws_egress = jam_runtime.ws_egress_mgr_new()
+            let ws_pol = jam_runtime.outbound_policy_default()
+            ws_pol.allow.push("127.0.0.1:${ws_srv.port}")
+            ws_pol.allow.push("127.0.0.1:${srv.port}")
+            ws_pol.allow_private_ips = true
+            ws_pol.max_concurrent = 32u32
+            if jam_runtime.ws_egress_mgr_register_tenant_ca_pem(mut ws_egress, "wpt", ws_pol, empty_ca, 0) < 0 {
+                jam_runtime.ws_egress_mgr_free(mut ws_egress)
+                wpt_ws_server_free(mut ws_srv)
+                jam_runtime.egress_mgr_free(mut egress)
+                wpt_fetch_server_free(mut srv)
+                jam_runtime.JamRuntimeApi.fd_close(ev_fd)
+                return wpt_err_result(rel_path, variant, -2, start_ns, "ws_egress_mgr_register_tenant failed")
+            }
+            ws_srv_opt = .Some(move ws_srv)
+            ws_egress_opt = .Some(move ws_egress)
+        }
+        cache_mgr_opt = .Some(jam_runtime.cache_mgr_new(16777216u64, 2048u64))
         origin_proto = "http:"
         origin_host = "127.0.0.1:${srv.port}"
         origin_hostname = "127.0.0.1"
@@ -868,13 +1212,13 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
 
     let rt = jam_runtime.QjsRuntime.runtime_new(128 * 1024 * 1024)
     if rt.is_null() {
-        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
         return wpt_err_result(rel_path, variant, -2, start_ns, "runtime_new failed")
     }
     let ctx = jam_runtime.QjsRuntime.context_new(rt)
     if ctx.is_null() {
         jam_runtime.QjsRuntime.runtime_free(rt)
-        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
         return wpt_err_result(rel_path, variant, -2, start_ns, "context_new failed")
     }
     if use_real_fetch {
@@ -903,7 +1247,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     prelude.push(origin_host)
     prelude.push("', hostname: '")
     prelude.push(origin_hostname)
-    prelude.push("' };\n")
+    prelude.push("', toString: function() { return this.href; } };\n")
     if !use_real_fetch {
         prelude.push("globalThis.__wptPendingFetches = [];\n")
         prelude.push("globalThis.__wptResolveNextFetch = function(bytes) {\n")
@@ -938,7 +1282,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     if rc_p != 0 {
         jam_runtime.QjsRuntime.context_free(ctx)
         jam_runtime.QjsRuntime.runtime_free(rt)
-        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
         return wpt_err_result(rel_path, variant, -3, start_ns, "prelude failed: $err_p")
     }
 
@@ -946,7 +1290,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     if rc_h != 0 {
         jam_runtime.QjsRuntime.context_free(ctx)
         jam_runtime.QjsRuntime.runtime_free(rt)
-        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
         return wpt_err_result(rel_path, variant, -4, start_ns, "testharness.js failed: $err_h")
     }
 
@@ -975,7 +1319,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     if rc_k != 0 {
         jam_runtime.QjsRuntime.context_free(ctx)
         jam_runtime.QjsRuntime.runtime_free(rt)
-        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
         return wpt_err_result(rel_path, variant, -5, start_ns, "hook failed: $err_k")
     }
 
@@ -1007,14 +1351,17 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
         let sp_src = wpt_read_text(sp_full) ?? {
             jam_runtime.QjsRuntime.context_free(ctx)
             jam_runtime.QjsRuntime.runtime_free(rt)
-            wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+            wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
             return wpt_err_result(rel_path, variant, -6, start_ns, "missing META script: $sp_full")
+        }
+        if use_real_fetch && sp.ends_with(".sub.js") {
+            sp_src = wpt_subst_sub_js(sp_src, http_port, ws_port)
         }
         let (rc_m, err_m) = wpt_eval_str(ctx, sp_src)
         if rc_m != 0 {
             jam_runtime.QjsRuntime.context_free(ctx)
             jam_runtime.QjsRuntime.runtime_free(rt)
-            wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+            wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
             return wpt_err_result(rel_path, variant, -7, start_ns, "META script $sp failed: $err_m")
         }
     }
@@ -1023,7 +1370,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     if rc_t != 0 {
         jam_runtime.QjsRuntime.context_free(ctx)
         jam_runtime.QjsRuntime.runtime_free(rt)
-        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, ev_fd)
+        wpt_cleanup_real_fetch(move egress_opt, move srv_opt, move ws_egress_opt, move ws_srv_opt, move cache_mgr_opt, ev_fd)
         return wpt_err_result(rel_path, variant, -8, start_ns, "test script threw: $err_t")
     }
 
@@ -1031,23 +1378,27 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
     if use_real_fetch {
         let eg_opt2 = move egress_opt
         let sv_opt2 = move srv_opt
-        match (move eg_opt2, move sv_opt2) {
-            (.Some(eg_val), .Some(sv_val)) => {
-                let eg = move eg_val
-                let sv = move sv_val
-                wpt_pump_events_real_fetch(ctx, mut eg, mut sv, 2000)
-                jam_runtime.egress_mgr_free(mut eg)
-                wpt_fetch_server_free(mut sv)
+        let we_opt2 = move ws_egress_opt
+        let ws_opt2 = move ws_srv_opt
+        let cm_opt2 = move cache_mgr_opt
+        match (move eg_opt2, move sv_opt2, move cm_opt2) {
+            (.Some(eg_val), .Some(sv_val), .Some(cm_val)) => {
+                let (we, ws) = match (move we_opt2, move ws_opt2) {
+                    (.Some(we_v), .Some(ws_v)) => (move we_v, move ws_v),
+                    (.Some(we_v), .None) => (move we_v, WptWsServer { listen_fd: -1, port: 0u16, ev_fd: -1, conns: Vec.new(), next_gen: 1u32 }),
+                    (.None, .Some(ws_v)) => (jam_runtime.ws_egress_mgr_new(), move ws_v),
+                    (.None, .None) => (jam_runtime.ws_egress_mgr_new(), WptWsServer { listen_fd: -1, port: 0u16, ev_fd: -1, conns: Vec.new(), next_gen: 1u32 }),
+                }
+                wpt_pump_events_real_fetch(ctx, mut eg_val, mut sv_val, mut we, mut ws, use_real_ws, mut cm_val, 2000)
+                jam_runtime.ws_egress_mgr_free(mut we)
+                wpt_ws_server_free(mut ws)
+                jam_runtime.egress_mgr_free(mut eg_val)
+                wpt_fetch_server_free(mut sv_val)
+                jam_runtime.cache_mgr_free(mut cm_val)
             },
-            (.Some(eg_val), .None) => {
-                let eg = move eg_val
-                jam_runtime.egress_mgr_free(mut eg)
+            (e, s, c) => {
+                wpt_cleanup_real_fetch(move e, move s, move we_opt2, move ws_opt2, move c, -1)
             },
-            (.None, .Some(sv_val)) => {
-                let sv = move sv_val
-                wpt_fetch_server_free(mut sv)
-            },
-            (.None, .None) => {},
         }
     } else {
         wpt_pump_events(ctx, 2000)
@@ -1145,7 +1496,7 @@ pub fn run_wpt_any_js_variant(rel_path: str, variant: str) -> WptSuiteResult
 
 /// Runs a single unmodified WPT `.any.js` file (optionally including a `?variant` suffix).
 pub fn run_wpt_any_js(rel_spec: str) -> WptSuiteResult
-    needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs }
+    needs { jam_runtime.QjsRuntime, WptQjsExtra, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs }
 {
     let (rel_path, variant) = wpt_split_path_variant(rel_spec)
     run_wpt_any_js_variant(rel_path, variant)
@@ -1568,7 +1919,7 @@ pub fn run_wpt_manifest(
     filters: [str],
     opts: WptRunOptions,
 ) -> WptRunReport
-    needs { jam_runtime.QjsRuntime, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs }
+    needs { jam_runtime.QjsRuntime, WptQjsExtra, jam_runtime.JamRuntimeApi, jam_runtime.TlsShim, std.sys.Fs }
 {
     let entries: Vec<WptEntryReport> = Vec.new()
     let suites: Vec<WptSuiteSummary> = Vec.new()

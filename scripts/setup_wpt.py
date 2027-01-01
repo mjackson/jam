@@ -38,6 +38,9 @@ SENTINEL_FILES: tuple[str, ...] = (
     "hr-time/monotonic-clock.any.js",
     "urlpattern/urlpattern.any.js",
     "compression/compression-stream.any.js",
+    "eventsource/eventsource-prototype.any.js",
+    "websockets/Create-valid-url.any.js",
+    "service-workers/cache-storage/cache-storage.https.any.js",
     "webmessaging/MessageEvent.any.js",
     "user-timing/mark.any.js",
     "performance-timeline/po-observe.any.js",
@@ -54,6 +57,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "dom/abort",
     "dom/events",
     "encoding",
+    "eventsource",
     "fetch/api/abort",
     "fetch/api/basic",
     "fetch/api/headers",
@@ -71,6 +75,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "html/webappapis/timers",
     "interfaces",
     "performance-timeline",
+    "service-workers/cache-storage",
     "streams",
     "url",
     "urlpattern",
@@ -78,6 +83,7 @@ SPARSE_PATHS: tuple[str, ...] = (
     "WebCryptoAPI",
     "webidl",
     "webmessaging",
+    "websockets",
     "xhr",
 )
 
