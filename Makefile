@@ -3,14 +3,8 @@ BASE_REF ?= origin/main
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
 ifeq ($(shell uname -s),Darwin)
-# Only use the BLOOD_CC/BLOOD_LD wrapper fallback when OpenSSL 3 is not linked
-# into Homebrew's standard prefix (/opt/homebrew or /usr/local). Leaving
-# BLOOD_CC unset lets Blood use its parallel in-process libLLVM backend and
-# avoids per-shard shell wrapper overhead.
-ifeq ($(wildcard /opt/homebrew/include/openssl/evp.h /usr/local/include/openssl/evp.h),)
 export BLOOD_CC := $(CURDIR)/scripts/blood-cc-macos.sh
 export BLOOD_LD := $(CURDIR)/scripts/blood-ld-macos.sh
-endif
 endif
 
 PKGS = jam_web jam_ts jam_compiler jam_runtime jam jam_wpt jam_gen_builtins jam_bench jam_bundle_test jam_ts_conformance jam_aot_conformance jam_test262
@@ -128,7 +122,7 @@ test: check wpt-fixtures
 	$(BLOOD) lint $(PKGS)
 	$(BLOOD) test $(PKGS) --all-reaching
 
-test-unit: check wpt-fixtures
+test-unit: check-c wpt-fixtures
 	$(BLOOD) lint $(PKGS)
 	$(BLOOD) test $(PKGS) --all-reaching --skip-tag wpt-suite
 

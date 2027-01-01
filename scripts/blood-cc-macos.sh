@@ -39,7 +39,13 @@ done
 
 EXTRA=()
 if [ "$HAS_C" = "1" ] || [ "$HAS_LCRYPTO" = "1" ]; then
-  OPENSSL_PREFIX="$(resolve_openssl_prefix)"
+  if [ -d /opt/homebrew/opt/openssl@3/include ]; then
+    OPENSSL_PREFIX=/opt/homebrew/opt/openssl@3
+  elif [ -d /usr/local/opt/openssl@3/include ]; then
+    OPENSSL_PREFIX=/usr/local/opt/openssl@3
+  else
+    OPENSSL_PREFIX="$(resolve_openssl_prefix)"
+  fi
   if [ "$HAS_C" = "1" ]; then
     EXTRA+=("-isystem" "${OPENSSL_PREFIX}/include")
   fi
