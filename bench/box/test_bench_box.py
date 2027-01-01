@@ -19,6 +19,7 @@ if _BOX_DIR not in sys.path:
 import density_ab  # noqa: E402
 import http_ab  # noqa: E402
 import http_report  # noqa: E402
+import perf_profile  # noqa: E402
 import proc_mem  # noqa: E402
 
 
@@ -663,8 +664,9 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
             mock.patch.object(compare, "BUN_BIN", ""), \
             mock.patch.object(compare.subprocess, "check_call"), \
             mock.patch.object(compare, "ManagedProcess", make_fake_srv(bad_payload)):
-            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
-                compare.run_micros_local(runs=1)
+            err_res = compare.run_micros_local(runs=1)
+            self.assertIn("error", err_res["numeric_loop"])
+            self.assertIn("checksum mismatch", err_res["numeric_loop"]["error"])
 
     def test_measure_micro_bun_aot_timeout_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -744,8 +746,9 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
         self.assertEqual(all_opts["suite"], "all")
         self.assertEqual(
             all_opts["micros"],
-            list(http_ab.MICRO_WORKLOADS) + list(http_ab.HOLDOUT_WORKLOADS),
+            list(http_ab.all_micro_workloads()),
         )
+        self.assertEqual(len(all_opts["micros"]), 20)
 
         single_holdout = http_ab.micro_options(["--micros=ast_eval"])
         self.assertEqual(single_holdout["micros"], ["ast_eval"])
@@ -755,9 +758,14 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
 
         self.assertEqual(compare._workloads_for_suite("core"), compare.MICRO_WORKLOADS)
         self.assertEqual(compare._workloads_for_suite("holdout"), compare.HOLDOUT_WORKLOADS)
+        self.assertEqual(compare._workloads_for_suite("extended"), compare.EXTENDED_WORKLOADS)
+        self.assertEqual(compare._workloads_for_suite("realworld"), compare.REALWORLD_WORKLOADS)
         self.assertEqual(
             compare._workloads_for_suite("all"),
-            compare.MICRO_WORKLOADS + compare.HOLDOUT_WORKLOADS,
+            compare.MICRO_WORKLOADS
+            + compare.HOLDOUT_WORKLOADS
+            + compare.EXTENDED_WORKLOADS
+            + compare.REALWORLD_WORKLOADS,
         )
         with self.assertRaises(ValueError):
             compare._workloads_for_suite("bogus")
@@ -823,6 +831,443 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
 
         rendered = http_report.micro_reports(meta, rows)
         self.assertIn("| **Geomean** | — | — | — | — | — | 2.00x | — | 2.00x | 1.00x |", rendered["md"])
+
+    def test_extended_and_realworld_manifests_and_checksums(self) -> None:
+        bench_dir_path = Path(_BOX_DIR).resolve().parent
+        repo_root = bench_dir_path.parent
+        bench_dir_str = str(bench_dir_path)
+        if bench_dir_str not in sys.path:
+            sys.path.insert(0, bench_dir_str)
+        import compare  # noqa: E402
+
+        self.assertEqual(len(http_ab.EXTENDED_WORKLOADS), 5)
+        self.assertEqual(len(http_ab.REALWORLD_WORKLOADS), 3)
+        self.assertEqual(http_ab.EXTENDED_WORKLOADS, compare.EXTENDED_WORKLOADS)
+        self.assertEqual(http_ab.REALWORLD_WORKLOADS, compare.REALWORLD_WORKLOADS)
+        self.assertEqual(http_ab.EXPECTED_EXTENDED_CHECKSUMS, compare.EXPECTED_EXTENDED_CHECKSUMS)
+        self.assertEqual(http_ab.EXPECTED_REALWORLD_CHECKSUMS, compare.EXPECTED_REALWORLD_CHECKSUMS)
+
+        for name in http_ab.EXTENDED_WORKLOADS:
+            path = http_ab.micro_entry_path(name, bench_dir_path, repo_root)
+            self.assertTrue(path.is_file(), f"missing extended benchmark: {path}")
+            self.assertEqual(path.parent.name, "extended")
+            self.assertEqual(compare.micro_path(name), str(path))
+            exp_iters, exp_sum = http_ab.EXPECTED_EXTENDED_CHECKSUMS[name]
+            ok = http_ab.parse_micro_output(
+                json.dumps({"micro": name, "iters": exp_iters, "checksum": exp_sum, "elapsedMs": 0.4}),
+                name,
+            )
+            self.assertEqual(ok["checksum"], exp_sum)
+            with self.assertRaises(AssertionError):
+                http_ab.parse_micro_output(
+                    json.dumps({"micro": name, "iters": exp_iters, "checksum": exp_sum + 1, "elapsedMs": 0.4}),
+                    name,
+                )
+
+        for name in http_ab.REALWORLD_WORKLOADS:
+            path = http_ab.micro_entry_path(name, bench_dir_path, repo_root)
+            self.assertTrue(path.is_file(), f"missing realworld benchmark: {path}")
+            self.assertEqual(compare.micro_path(name), str(path))
+            exp_iters, exp_sum = http_ab.EXPECTED_REALWORLD_CHECKSUMS[name]
+            ok = http_ab.parse_micro_output(
+                json.dumps({"micro": name, "iters": exp_iters, "checksum": exp_sum, "elapsedMs": 0.9}),
+                name,
+            )
+            self.assertEqual(ok["checksum"], exp_sum)
+            with self.assertRaises(AssertionError):
+                http_ab.parse_micro_output(
+                    json.dumps({"micro": name, "iters": exp_iters, "checksum": exp_sum + 1, "elapsedMs": 0.9}),
+                    name,
+                )
+
+        ext_opts = http_ab.micro_options(["--suite=extended"])
+        self.assertEqual(ext_opts["micros"], list(http_ab.EXTENDED_WORKLOADS))
+        rw_opts = http_ab.micro_options(["--suite", "realworld"])
+        self.assertEqual(rw_opts["micros"], list(http_ab.REALWORLD_WORKLOADS))
+
+    def test_compare_filter_resilient_errors_and_bun_cache_key(self) -> None:
+        bench_dir = str(Path(_BOX_DIR).resolve().parent)
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+        import compare  # noqa: E402
+
+        # 1. CLI forwarding for --suite extended/realworld, --filter, --no-bun-cache
+        with mock.patch.object(compare.os.path, "exists", return_value=True), \
+            mock.patch.object(compare, "collect_metadata", return_value={}), \
+            mock.patch.object(compare, "run_micros_local", return_value={}) as rm_mock:
+            with mock.patch.object(
+                sys,
+                "argv",
+                ["compare.py", "--suite", "extended", "--filter", "binary", "--no-bun-cache", "--no-write"],
+            ):
+                self.assertEqual(compare.main(), 0)
+            rm_mock.assert_called_with(
+                runs=3, suite="extended", filter_substr="binary", use_bun_cache=False
+            )
+
+        # 2. Resilient error handling: first workload fails build, second completes cleanly
+        exp_iters, exp_sum = compare.EXPECTED_MICRO_CHECKSUMS["object_shape"]
+        good_payload = {"micro": "object_shape", "iters": exp_iters, "checksum": exp_sum, "elapsedMs": 1.25}
+
+        def fake_check_call(cmd, **_kw):
+            if any("numeric_loop" in str(x) for x in cmd):
+                raise compare.subprocess.CalledProcessError(1, cmd)
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(b"x" * 2048)
+
+        class FakeResp:
+            status = 200
+
+            def read(self) -> bytes:
+                return json.dumps(good_payload).encode("utf-8")
+
+        class FakeConn:
+            def request(self, _m: str, _p: str) -> None:
+                pass
+
+            def getresponse(self) -> FakeResp:
+                return FakeResp()
+
+            def close(self) -> None:
+                pass
+
+        class FakeSrv:
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def wait_for_http(self, *_a, **_kw):
+                return 200, {}, json.dumps(good_payload)
+
+        with mock.patch.object(compare, "MICRO_WORKLOADS", ("numeric_loop", "object_shape")), \
+            mock.patch.object(compare, "BUN_BIN", ""), \
+            mock.patch.object(compare.subprocess, "check_call", fake_check_call), \
+            mock.patch.object(compare, "ManagedProcess", FakeSrv), \
+            mock.patch.object(compare.http.client, "HTTPConnection", lambda *_a, **_kw: FakeConn()):
+            res = compare.run_micros_local(runs=1, suite="core")
+            self.assertIn("error", res["numeric_loop"])
+            self.assertNotIn("error", res["object_shape"])
+            self.assertEqual(res["object_shape"]["checksum"], exp_sum)
+            self.assertAlmostEqual(res["object_shape"]["jam_kb"], 2.0)
+            self.assertIsNotNone(res["object_shape"]["compile_ms"])
+
+            filtered = compare.run_micros_local(runs=1, suite="core", filter_substr="object")
+            self.assertEqual(list(filtered.keys()), ["object_shape"])
+
+        # 3. Bun AOT binary cache key invalidation & cache hit
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = Path(tmp) / "w.ts"
+            lock = Path(tmp) / "pnpm-lock.yaml"
+            entry.write_text("export default { fetch: () => new Response('1') };\n", encoding="utf-8")
+            lock.write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+            k1 = compare.bun_aot_cache_key("1.5.0", str(entry), str(lock))
+            k2 = compare.bun_aot_cache_key("1.5.0", str(entry), str(lock))
+            self.assertEqual(k1, k2)
+            self.assertEqual(len(k1), 64)
+            self.assertNotEqual(k1, compare.bun_aot_cache_key("1.5.1", str(entry), str(lock)))
+
+            entry.write_text("export default { fetch: () => new Response('2') };\n", encoding="utf-8")
+            k3 = compare.bun_aot_cache_key("1.5.0", str(entry), str(lock))
+            self.assertNotEqual(k1, k3)
+
+            lock.write_text("lockfileVersion: '9.1'\n", encoding="utf-8")
+            k4 = compare.bun_aot_cache_key("1.5.0", str(entry), str(lock))
+            self.assertNotEqual(k3, k4)
+
+            cache_dir = Path(tmp) / "cache"
+            build_calls: list[list[str]] = []
+
+            def fake_bun_build(cmd, **_kw):
+                build_calls.append(cmd)
+                out_idx = cmd.index("--outfile") + 1
+                p = Path(cmd[out_idx])
+                p.write_bytes(b"#!/bin/sh\n")
+                p.chmod(0o755)
+
+            with mock.patch.object(compare, "BUN_AOT_CACHE_DIR", str(cache_dir)), \
+                mock.patch.object(compare, "ROOT", tmp), \
+                mock.patch.object(compare, "BUN_BIN", "/fake/bun"), \
+                mock.patch.object(compare.subprocess, "check_call", fake_bun_build):
+                bin1, hit1 = compare._get_or_build_bun_aot_binary("w", str(entry), "1.5.0", tmp, use_bun_cache=True)
+                self.assertFalse(hit1)
+                self.assertEqual(len(build_calls), 1)
+                bin2, hit2 = compare._get_or_build_bun_aot_binary("w", str(entry), "1.5.0", tmp, use_bun_cache=True)
+                self.assertTrue(hit2)
+                self.assertEqual(bin1, bin2)
+                self.assertEqual(len(build_calls), 1)
+                _bin3, hit3 = compare._get_or_build_bun_aot_binary("w", str(entry), "1.5.0", tmp, use_bun_cache=False)
+                self.assertFalse(hit3)
+                self.assertEqual(len(build_calls), 2)
+
+    def test_http_ab_comparator_options_wrappers_and_report(self) -> None:
+        default_opts = http_ab.options([], 6)
+        self.assertEqual(default_opts["comparator"], "none")
+        comp_opts = http_ab.options(["--comparator=bun-aot", "--workloads=hono,zod,preact_ssr,hello"], 6)
+        self.assertEqual(comp_opts["comparator"], "bun-aot")
+        self.assertEqual(comp_opts["workloads"], ["hono", "zod", "preact_ssr", "hello"])
+        with self.assertRaises(ValueError):
+            http_ab.options(["--comparator=bun-1.4"], 6)
+
+        hello_wrap = http_ab._bun_http_wrapper_source("hello", "/src/bench/hello.ts")
+        self.assertIn("req.url.indexOf", hello_wrap)
+        hono_wrap = http_ab._bun_http_wrapper_source("hono", "/src/tests/apps/10-hono-router/src/worker.ts")
+        self.assertIn("fetch: (req: Request) => worker.fetch(req)", hono_wrap)
+        self.assertEqual(
+            http_ab.bun_aot_build_cmd("bun", "in.ts", "out", extra_flags=("--jsx-runtime", "classic")),
+            ["bun", "build", "--compile", "--aot", "--jsx-runtime", "classic", "in.ts", "--outfile", "out"],
+        )
+
+        meta = {
+            "schema": 2,
+            "binaries": [
+                {"name": "base", "revision": "aaaaaaaaaaaa"},
+                {"name": "cand", "revision": "bbbbbbbbbbbb"},
+            ],
+            "comparator": {"name": "bun-aot", "label": "Bun 1.5.0 AOT"},
+            "server": [0, 1],
+            "client": [2],
+            "topology": "0,0,0\n1,1,0\n2,2,0\n",
+            "cpu": "Test CPU",
+            "options": {"pairs": 2, "samples": 1, "workers": [1]},
+            "routes": [{"id": "hono", "connections": 32}],
+        }
+
+        def mk_row(name: str, block: int, rps: float, resp_hash: str = "abc123") -> dict:
+            return {
+                "block": block,
+                "name": name,
+                "route": "hono",
+                "workers": 1,
+                "connections": 32,
+                "mask": "0,1",
+                "coldMs": 5.0,
+                "responseHash": resp_hash,
+                "rssMiB": 12.0,
+                "warmup": {"requests": 200, "status": {"200": 200}, "errors": {}, "rps": rps, "p50Ms": 0.5, "p99Ms": 1.0},
+                "windows": [{"requests": 200, "status": {"200": 200}, "errors": {}, "rps": rps, "p50Ms": 0.5, "p99Ms": 1.0}],
+            }
+
+        rows = [
+            mk_row("base", 0, 10000.0),
+            mk_row("cand", 0, 15000.0),
+            mk_row("bun-aot", 0, 30000.0),
+            mk_row("cand", 1, 15000.0),
+            mk_row("base", 1, 10000.0),
+            mk_row("bun-aot", 1, 30000.0),
+        ]
+        summary = http_report.summarize(meta, rows)
+        self.assertEqual(len(summary), 1)
+        self.assertAlmostEqual(summary[0]["comparatorRps"], 30000.0)
+        self.assertAlmostEqual(summary[0]["candOverBaseRatio"], 1.5)
+        self.assertAlmostEqual(summary[0]["candOverCompRatio"], 0.5)
+
+        out = http_report.reports(meta, rows)
+        self.assertIn("Bun 1.5.0 AOT req/s | Cand/Base | Cand/Bun", out["md"])
+        self.assertIn("30000 | 1.50x | 0.50x", out["md"])
+        self.assertIn("comparatorRps", out["csv"])
+
+        # Mismatched comparator response hash must fail loudly.
+        bad_rows = [dict(r) for r in rows]
+        bad_rows[2]["responseHash"] = "different"
+        with self.assertRaisesRegex(ValueError, "comparator response mismatch"):
+            http_report.summarize(meta, bad_rows)
+
+    def test_micro_report_handles_error_rows_gracefully(self) -> None:
+        meta = {
+            "schema": 1,
+            "mode": "micros",
+            "cpu": "Test CPU",
+            "binaries": [
+                {"name": "base", "revision": "111111111111"},
+                {"name": "cand", "revision": "222222222222"},
+            ],
+            "comparator": {"name": "bun-aot", "label": "Bun 1.5.0 AOT"},
+            "options": {"micros": ["async_pipeline", "rw_zod"], "runs": 1},
+        }
+        rows = [
+            {"name": "base", "micro": "async_pipeline", "iters": 300, "checksum": 996407231, "elapsedMs": 8.0},
+            {"name": "cand", "micro": "async_pipeline", "iters": 300, "checksum": 996407231, "elapsedMs": 4.0},
+            {"name": "bun-aot", "micro": "async_pipeline", "iters": 300, "checksum": 996407231, "elapsedMs": 2.0},
+            {"name": "base", "micro": "rw_zod", "error": "HTTP 507 memory limit"},
+            {"name": "cand", "micro": "rw_zod", "iters": 100, "checksum": 990973331, "elapsedMs": 5.0},
+            {"name": "bun-aot", "micro": "rw_zod", "iters": 100, "checksum": 990973331, "elapsedMs": 1.0},
+        ]
+        rendered = http_report.micro_reports(meta, rows)
+        self.assertIn("| rw_zod | 100 | 990973331 | ERR | 5.000 |", rendered["md"])
+        self.assertIn("## Errors", rendered["md"])
+        self.assertIn("HTTP 507 memory limit", rendered["md"])
+        self.assertIn("| **Geomean** |", rendered["md"])
+
+    def test_ensure_framework_deps_bun_fallback_and_realworld(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "tests" / "apps" / "08-markdown-yaml"
+            (app_dir / "src").mkdir(parents=True)
+            (app_dir / "src" / "bench_cpu.ts").write_text("", encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def fake_which(name: str):
+                return "/home/jamrun/bin/bun" if name == "bun" else None
+
+            def fake_run(cmd: list[str], **_kw):
+                calls.append(cmd)
+                (app_dir / "node_modules").mkdir()
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(http_ab.shutil, "which", fake_which), \
+                mock.patch.object(http_ab.subprocess, "run", fake_run):
+                http_ab.ensure_framework_deps(["rw_markdown_yaml"], root)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                calls[0],
+                ["/home/jamrun/bin/bun", "install", "--cwd", str(app_dir), "--ignore-scripts", "--no-save"],
+            )
+
+
+class PerfProfileTests(unittest.TestCase):
+    def test_parse_perf_args_and_workload_resolution(self) -> None:
+        opts = perf_profile.parse_perf_args(["cand", "numeric_loop"])
+        self.assertEqual(opts["build"], "cand")
+        self.assertEqual(opts["workload"], "numeric_loop")
+        self.assertIsNone(opts["url"])
+        self.assertEqual(opts["duration"], 5)
+        self.assertFalse(opts["profile"])
+
+        custom = perf_profile.parse_perf_args(
+            ["cand", "hono", "--url", "/hello/jam", "--duration=10", "--warmup", "2", "--profile", "--top", "15"]
+        )
+        self.assertEqual(custom["url"], "/hello/jam")
+        self.assertEqual(custom["duration"], 10)
+        self.assertEqual(custom["warmup"], 2)
+        self.assertTrue(custom["profile"])
+        self.assertEqual(custom["top"], 15)
+
+        for bad in (
+            ["cand"],
+            ["bad name", "numeric_loop"],
+            ["cand", "numeric_loop", "--url", "no-slash"],
+            ["cand", "numeric_loop", "--duration", "0"],
+            ["cand", "numeric_loop", "--bogus", "1"],
+        ):
+            with self.assertRaises(ValueError):
+                perf_profile.parse_perf_args(bad)
+
+        repo_root = Path(_BOX_DIR).resolve().parents[1]
+        bench_dir = repo_root / "bench"
+        ext_entry, ext_url = perf_profile.resolve_workload("async_pipeline", bench_dir, repo_root)
+        self.assertTrue(ext_entry.is_file())
+        self.assertEqual(ext_url, "/run")
+
+        rw_entry, rw_url = perf_profile.resolve_workload("rw_zod", bench_dir, repo_root)
+        self.assertTrue(rw_entry.is_file())
+        self.assertEqual(rw_url, "/run")
+
+        hono_entry, hono_url = perf_profile.resolve_workload("hono", bench_dir, repo_root)
+        self.assertTrue(hono_entry.is_file())
+        self.assertEqual(hono_url, "/hello/jam")
+
+    def test_discover_worker_pids_and_output_parsers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_dir = Path(tmp)
+            for pid, ppid in ((100, 1), (101, 100), (102, 101), (200, 1)):
+                p = proc_dir / str(pid)
+                p.mkdir()
+                (p / "stat").write_text(f"{pid} (jam) S {ppid} 1 1 0 0 0\n", encoding="utf-8")
+            self.assertEqual(perf_profile.discover_worker_pids(100, proc_dir=proc_dir), [101, 102])
+            self.assertEqual(perf_profile.discover_worker_pids(200, proc_dir=proc_dir), [200])
+
+        sample_report = """
+# Overhead  Command  Shared Object      Symbol
+# ........  .......  .................  ..................................
+    34.21%  jam      worker.jam         [.] __jam_fn_runNumericLoop
+    18.50%  jam      jam                [.] jam_host_json_stringify
+     4.12%  jam      libc.so.6          [.] __memcpy_avx_unaligned_erms
+"""
+        syms = perf_profile.parse_perf_report(sample_report, top=2)
+        self.assertEqual(len(syms), 2)
+        self.assertAlmostEqual(syms[0]["overheadPct"], 34.21)
+        self.assertEqual(syms[0]["symbol"], "__jam_fn_runNumericLoop")
+        self.assertEqual(syms[1]["dso"], "jam")
+
+        sample_stat = """
+ Performance counter stats for process id '101,102':
+
+          4,992.10 msec task-clock                #    0.998 CPUs utilized
+    14,200,123,456      cycles                    #    2.844 GHz
+    28,400,000,000      instructions              #    2.00  insn per cycle
+       5.001234567 seconds time elapsed
+"""
+        counters = perf_profile.parse_perf_stat(sample_stat)
+        metrics = {c["metric"]: c["value"] for c in counters}
+        self.assertEqual(metrics["cycles"], "14,200,123,456")
+        self.assertEqual(metrics["instructions"], "28,400,000,000")
+        self.assertIn("task-clock", metrics)
+
+        sample_stderr = "\n".join(
+            [
+                "unrelated log line",
+                "__JAM_AOT_PROF__ host_call=obj_get count=100 total_ns=5000",
+                "__JAM_AOT_PROF__ host_call=obj_get count=50 total_ns=2500",
+                '__JAM_AOT_PROF__ {"host_call": "str_concat", "count": 40, "total_ns": 9000}',
+            ]
+        )
+        prof = perf_profile.parse_aot_profile_lines(sample_stderr)
+        self.assertEqual(len(prof["rawLines"]), 3)
+        self.assertEqual(prof["aggregated"][0]["name"], "str_concat")
+        self.assertEqual(prof["aggregated"][0]["total_ns"], 9000)
+        self.assertEqual(prof["aggregated"][1]["name"], "obj_get")
+        self.assertEqual(prof["aggregated"][1]["count"], 150)
+        self.assertEqual(prof["aggregated"][1]["total_ns"], 7500)
+
+        md = perf_profile.format_perf_report(
+            {"build": "cand", "workload": "numeric_loop", "duration": 5, "workers": 1, "connections": 1, "profile": True},
+            Path("/src/bench/micros/numeric_loop.ts"),
+            "/run",
+            120.5,
+            32.0,
+            {"driver": "oha", "rps": 450.0, "requests": 2250, "errors": 0, "p50Ms": 2.1, "p99Ms": 2.8},
+            {"mode": "perf_record", "symbols": syms, "counters": [], "note": ""},
+            prof,
+        )
+        self.assertIn("__jam_fn_runNumericLoop", md)
+        self.assertIn("str_concat", md)
+        self.assertIn("obj_get", md)
+
+    def test_capture_perf_falls_back_to_perf_stat(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw):
+            calls.append(cmd)
+            if "record" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="Error: perf_event_paranoid=2 denies access\n")
+            return mock.Mock(
+                returncode=0,
+                stdout="",
+                stderr="    1,234,567      cycles                    #    2.500 GHz\n",
+            )
+
+        fake_load = {"driver": "oha", "requests": 100, "errors": 0, "rps": 20.0}
+        with mock.patch.object(perf_profile.shutil, "which", return_value="/usr/bin/perf"), \
+            mock.patch.object(perf_profile, "_drive_load", return_value=fake_load), \
+            mock.patch.object(perf_profile.time, "sleep", lambda _s: None), \
+            mock.patch.object(perf_profile.subprocess, "run", fake_run):
+            perf_res, load_res = perf_profile.capture_perf(
+                [101, 102], 1, url="http://127.0.0.1:18000/run", connections=1
+            )
+        self.assertEqual(perf_res["mode"], "perf_stat_fallback")
+        self.assertIn("perf_event_paranoid", perf_res["note"])
+        self.assertEqual(perf_res["counters"][0]["metric"], "cycles")
+        self.assertEqual(load_res["rps"], 20.0)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("record", calls[0])
+        self.assertIn("stat", calls[1])
 
 
 if __name__ == "__main__":

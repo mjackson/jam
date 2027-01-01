@@ -197,9 +197,23 @@ def summarize(
     hashes: dict[str, str] = {}
     pairs = opts["pairs"]
     samples = opts["samples"]
-    expected_rows = pairs * 2 * len(workers) * len(routes)
-    if len(rows) != expected_rows:
+    comp_meta = meta.get("comparator")
+    comp_name = (
+        comp_meta["name"]
+        if isinstance(comp_meta, dict) and comp_meta.get("name")
+        else None
+    )
+    jam_rows = [r for r in rows if comp_name is None or r.get("name") != comp_name]
+    comp_rows_all = (
+        [r for r in rows if r.get("name") == comp_name] if comp_name is not None else []
+    )
+    expected_jam_rows = pairs * 2 * len(workers) * len(routes)
+    if len(jam_rows) != expected_jam_rows:
         raise ValueError("incomplete study")
+    if comp_name is not None and comp_rows_all:
+        expected_comp_rows = pairs * len(workers) * len(routes)
+        if len(comp_rows_all) != expected_comp_rows:
+            raise ValueError("incomplete comparator study")
 
     summary: list[dict[str, Any]] = []
     expected_mask = ",".join(str(x) for x in server)
@@ -212,7 +226,7 @@ def summarize(
         for count in workers:
             group = [
                 row
-                for row in rows
+                for row in jam_rows
                 if row["route"] == route_id and row["workers"] == count
             ]
             if len(group) != 2 * pairs:
@@ -278,6 +292,36 @@ def summarize(
                         out[f"{key}Pct"] = median(delta)
                     else:
                         out[f"{key}Pct"] = None
+            if comp_name is not None and comp_rows_all:
+                comp_group = [
+                    row
+                    for row in comp_rows_all
+                    if row["route"] == route_id and row["workers"] == count
+                ]
+                if len(comp_group) != pairs:
+                    raise ValueError("missing comparator route or worker count")
+                comp_arms: list[dict[str, float]] = []
+                for block_idx, row in enumerate(comp_group):
+                    if row["block"] != block_idx:
+                        raise ValueError("unexpected comparator block index")
+                    if row["mask"] != expected_mask:
+                        raise ValueError("unexpected comparator server CPU mask")
+                    if row["connections"] != connections:
+                        raise ValueError("unexpected comparator connection count")
+                    resp_hash = row.get("responseHash")
+                    if not resp_hash or resp_hash != hashes[route_id]:
+                        raise ValueError("comparator response mismatch")
+                    _validate_window(row.get("warmup"), req_limit, require_counts)
+                    for w in row["windows"]:
+                        _validate_window(w, req_limit, require_counts)
+                    comp_arms.append(_arm(row, opts))
+                out["comparatorRps"] = median([v["rps"] for v in comp_arms])
+                out["comparatorP50Ms"] = median([v["p50Ms"] for v in comp_arms])
+                out["comparatorP99Ms"] = median([v["p99Ms"] for v in comp_arms])
+                out["comparatorColdMs"] = median([v["coldMs"] for v in comp_arms])
+                out["comparatorRssMiB"] = median([v["rssMiB"] for v in comp_arms])
+                out["candOverBaseRatio"] = ratio(out["rpsCandidate"], out["rpsBase"])
+                out["candOverCompRatio"] = ratio(out["rpsCandidate"], out["comparatorRps"])
             summary.append(out)
     return summary
 
@@ -348,7 +392,8 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
     )
     sep_cols = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     if has_comparator:
-        header_cols += f" {comp_label} req/s | Cand/Base | Cand/Comp |"
+        comp_short = "Bun" if "bun" in comp_label.lower() else "Comp"
+        header_cols += f" {comp_label} req/s | Cand/Base | Cand/{comp_short} |"
         sep_cols += "---:|---:|---:|"
     if has_smaps:
         header_cols += " End PSS MiB | Private Dirty MiB | Shared Clean MiB |"
@@ -434,51 +479,79 @@ def summarize_micros(
 
     summary: list[dict[str, Any]] = []
     for micro in micros:
-        base_rows = [r for r in rows if r["micro"] == micro and r["name"] == base_name]
-        cand_rows = [r for r in rows if r["micro"] == micro and r["name"] == cand_name]
-        if len(base_rows) != runs or len(cand_rows) != runs:
-            raise ValueError(f"incomplete microbenchmark samples for {micro}")
-        comp_rows = (
+        base_all = [r for r in rows if r["micro"] == micro and r["name"] == base_name]
+        cand_all = [r for r in rows if r["micro"] == micro and r["name"] == cand_name]
+        comp_all = (
             [r for r in rows if r["micro"] == micro and r["name"] == comp_name]
             if comp_name is not None
             else []
         )
-        if comp_name is not None and len(comp_rows) != runs:
+        base_errs = [str(r["error"]) for r in base_all if "error" in r]
+        cand_errs = [str(r["error"]) for r in cand_all if "error" in r]
+        comp_errs = [str(r["error"]) for r in comp_all if "error" in r]
+        base_rows = [r for r in base_all if "error" not in r]
+        cand_rows = [r for r in cand_all if "error" not in r]
+        comp_rows = [r for r in comp_all if "error" not in r]
+
+        if not base_errs and len(base_rows) != runs:
+            raise ValueError(f"incomplete microbenchmark samples for {micro}")
+        if not cand_errs and len(cand_rows) != runs:
+            raise ValueError(f"incomplete microbenchmark samples for {micro}")
+        if comp_name is not None and not comp_errs and len(comp_rows) != runs:
             raise ValueError(f"incomplete comparator samples for {micro}")
 
-        all_group = [*base_rows, *cand_rows, *comp_rows]
-        checksums = {r.get("checksum") for r in all_group}
-        if len(checksums) != 1 or None in checksums:
-            raise ValueError(f"checksum mismatch for microbenchmark {micro}: {sorted(str(c) for c in checksums)}")
-        iters_set = {r.get("iters") for r in all_group}
-        if len(iters_set) != 1:
-            raise ValueError(f"iteration count mismatch for microbenchmark {micro}")
+        all_ok = [*base_rows, *cand_rows, *comp_rows]
+        checksum_val: int | None = None
+        iters_val: int | None = None
+        if all_ok:
+            checksums = {r.get("checksum") for r in all_ok}
+            if len(checksums) != 1 or None in checksums:
+                raise ValueError(
+                    f"checksum mismatch for microbenchmark {micro}: {sorted(str(c) for c in checksums)}"
+                )
+            iters_set = {r.get("iters") for r in all_ok}
+            if len(iters_set) != 1:
+                raise ValueError(f"iteration count mismatch for microbenchmark {micro}")
+            checksum_val = next(iter(checksums))
+            iters_val = next(iter(iters_set))
 
-        base_ms = median([float(r["elapsedMs"]) for r in base_rows])
-        cand_ms = median([float(r["elapsedMs"]) for r in cand_rows])
+        base_ms = median([float(r["elapsedMs"]) for r in base_rows]) if base_rows and not base_errs else None
+        cand_ms = median([float(r["elapsedMs"]) for r in cand_rows]) if cand_rows and not cand_errs else None
+        comp_ms = median([float(r["elapsedMs"]) for r in comp_rows]) if comp_rows and not comp_errs else None
+
         base_vs_cand = ratio(base_ms, cand_ms)
-        delta_pct = (cand_ms / base_ms - 1.0) * 100.0 if base_ms > 0 else None
+        delta_pct = (
+            (cand_ms / base_ms - 1.0) * 100.0
+            if (base_ms is not None and cand_ms is not None and base_ms > 0)
+            else None
+        )
 
         entry: dict[str, Any] = {
             "micro": micro,
-            "iters": next(iter(iters_set)),
-            "checksum": next(iter(checksums)),
+            "iters": iters_val,
+            "checksum": checksum_val,
             "runs": runs,
             "baseMs": base_ms,
             "candidateMs": cand_ms,
             "candidatePct": delta_pct,
             "baseOverCandidateRatio": base_vs_cand,
-            "comparatorMs": None,
-            "baseOverComparatorRatio": None,
-            "candidateOverComparatorRatio": None,
-            "comparatorOverCandidateRatio": None,
+            "comparatorMs": comp_ms,
+            "baseOverComparatorRatio": ratio(base_ms, comp_ms),
+            "candidateOverComparatorRatio": ratio(cand_ms, comp_ms),
+            "comparatorOverCandidateRatio": ratio(comp_ms, cand_ms),
         }
-        if comp_rows:
-            comp_ms = median([float(r["elapsedMs"]) for r in comp_rows])
-            entry["comparatorMs"] = comp_ms
-            entry["baseOverComparatorRatio"] = ratio(base_ms, comp_ms)
-            entry["candidateOverComparatorRatio"] = ratio(cand_ms, comp_ms)
-            entry["comparatorOverCandidateRatio"] = ratio(comp_ms, cand_ms)
+        err_parts: list[str] = []
+        if base_errs:
+            err_parts.append(f"{base_name}: {base_errs[0]}")
+        if cand_errs:
+            err_parts.append(f"{cand_name}: {cand_errs[0]}")
+        if comp_errs and comp_name is not None:
+            err_parts.append(f"{comp_name}: {comp_errs[0]}")
+        if err_parts:
+            entry["error"] = "; ".join(err_parts)
+            entry["baseError"] = base_errs[0] if base_errs else None
+            entry["candidateError"] = cand_errs[0] if cand_errs else None
+            entry["comparatorError"] = comp_errs[0] if comp_errs else None
         summary.append(entry)
     return summary
 
@@ -496,7 +569,10 @@ def micro_reports(
     csv_text = "\n".join(csv_lines) + "\n"
 
     comp_meta = meta.get("comparator")
-    has_comp = isinstance(comp_meta, dict) and any(r["comparatorMs"] is not None for r in summary)
+    has_comp = isinstance(comp_meta, dict) and (
+        any(r["comparatorMs"] is not None for r in summary)
+        or any(r.get("comparatorError") for r in summary)
+    )
     comp_label = (
         str(comp_meta.get("label") or comp_meta.get("name") or "Comparator")
         if isinstance(comp_meta, dict)
@@ -505,7 +581,9 @@ def micro_reports(
     base_label = meta["binaries"][0]["name"]
     cand_label = meta["binaries"][1]["name"]
 
-    def fmt_ms(v: float | None) -> str:
+    def fmt_ms(v: float | None, err: str | None = None) -> str:
+        if err:
+            return "ERR"
         return f"{v:.3f}" if v is not None else "—"
 
     def fmt_ratio(v: float | None) -> str:
@@ -537,17 +615,17 @@ def micro_reports(
     for r in summary:
         cells = [
             str(r["micro"]),
-            str(r["iters"]),
-            str(r["checksum"]),
-            fmt_ms(r["baseMs"]),
-            fmt_ms(r["candidateMs"]),
+            str(r["iters"]) if r["iters"] is not None else "—",
+            str(r["checksum"]) if r["checksum"] is not None else "—",
+            fmt_ms(r["baseMs"], r.get("baseError")),
+            fmt_ms(r["candidateMs"], r.get("candidateError")),
             fmt_pct(r["candidatePct"]),
             fmt_ratio(r["baseOverCandidateRatio"]),
         ]
         if has_comp:
             cells.extend(
                 [
-                    fmt_ms(r["comparatorMs"]),
+                    fmt_ms(r["comparatorMs"], r.get("comparatorError")),
                     fmt_ratio(r["baseOverComparatorRatio"]),
                     fmt_ratio(r["comparatorOverCandidateRatio"]),
                 ]
@@ -572,6 +650,11 @@ def micro_reports(
             ]
         )
     md_lines.append("| " + " | ".join(geo_cells) + " |")
+    error_rows = [r for r in summary if r.get("error")]
+    if error_rows:
+        md_lines.extend(["", "## Errors", ""])
+        for r in error_rows:
+            md_lines.append(f"- `{r['micro']}`: {r['error']}")
     md_lines.append("")
     return {"csv": csv_text, "md": "\n".join(md_lines)}
 

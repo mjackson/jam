@@ -65,27 +65,49 @@ jq '{jam_rps: .jam.compute.req_per_sec, jam_fp_kb: .jam.density.avg_footprint_kb
 | [`qjs_bench.c`](./qjs_bench.c) | In-process C harness running the equivalent compute workload on vendored QuickJS-NG. |
 | [`micros/`](./micros/) | 7 deterministic pure-AOT CPU microbenchmarks (`numeric_loop`, `object_shape`, `json_serde`, `closure_hof`, `ssr_string`, `regex_route`, `dynamic_js`). |
 | [`holdout/`](./holdout/) | 5 unseen anti-overfitting holdout benchmarks (`ast_eval`, `constraint_solver`, `raytrace_vec`, `api_transform`, `component_ssr`). |
-| [`box/http_ab.py`](./box/http_ab.py) | Isolated Linux paired HTTP A/B runner (12 workloads including `hono`, `zod`, `preact_ssr`) and `micros` runner (`--suite core\|holdout\|all`) with pinned Bun `1.5.0` AOT comparator. |
-| [`compare.py`](./compare.py) | Runs `jam-bench`, `jam serve`, QuickJS-NG, and Bun 1.5.x AOT (or `--micros` / `--holdout`) locally for directional checks. |
+| [`extended/`](./extended/) | 5 extended language-category pure-CPU benchmarks (`async_pipeline`, `map_set_graph`, `binary_codec`, `spread_destruct`, `unicode_text`). |
+| `tests/apps/*/src/bench_cpu.ts(x)` | 3 real-world unmodified external npm pure-CPU workloads (`rw_zod`, `rw_preact`, `rw_markdown_yaml`). |
+| [`box/http_ab.py`](./box/http_ab.py) | Isolated Linux paired HTTP A/B runner (12 workloads including `hono`, `zod`, `preact_ssr`, optional `--comparator bun-aot`) and `micros` runner (`--suite core\|holdout\|extended\|realworld\|all`) with pinned Bun `1.5.0` AOT comparator. |
+| [`box/perf_profile.py`](./box/perf_profile.py) | Isolated Linux `perf record`/`perf report` (with `perf stat` fallback) + optional `JAM_AOT_PROFILE=1` dynamic host-call profiler (`bench/box/benchbox perf`). |
+| [`compare.py`](./compare.py) | Runs `jam-bench`, `jam serve`, QuickJS-NG, and Bun 1.5.x AOT locally for directional checks, with `--suite core\|holdout\|extended\|realworld\|all`, `--filter`, Bun AOT binary caching, compile time / `.jam` size reporting, and resilient per-workload error handling. |
 
-### Pure-AOT Microbenchmarks & Unseen Holdout Suite
+### Pure-AOT Microbenchmarks, Holdout, Extended & Real-World npm Suites
 
-Run the 7 deterministic core microbenchmarks, the 5 unseen anti-overfitting holdout benchmarks under [`holdout/`](./holdout/), or both (checksum-verified across Jam baseline, Jam candidate, and pinned Bun `1.5.0` AOT) on an isolated Linux benchbox:
+Run the 7 core microbenchmarks, 5 unseen holdout benchmarks (`holdout/`), 5 extended language-category benchmarks (`extended/`), 3 real-world npm workloads (`rw_zod`, `rw_preact`, `rw_markdown_yaml`), or all 20 workloads (checksum-verified across Jam baseline, Jam candidate, and pinned Bun `1.5.0` AOT) on an isolated Linux benchbox:
 
 ```sh
 bench/box/benchbox micros-ab <base> <candidate> --suite core --runs 5 --warmup 1 --comparator bun-aot
 bench/box/benchbox micros-ab <base> <candidate> --suite holdout --runs 5 --warmup 1 --comparator bun-aot
+bench/box/benchbox micros-ab <base> <candidate> --suite extended --runs 5 --warmup 1 --comparator bun-aot
+bench/box/benchbox micros-ab <base> <candidate> --suite realworld --runs 5 --warmup 1 --comparator bun-aot
 bench/box/benchbox micros-ab <base> <candidate> --suite all --runs 5 --warmup 1 --comparator bun-aot
 ```
 
-The report includes a `Geomean` summary row covering `Base/Cand`, `Base/Comp`, and `Comp/Cand` geometric-mean speedups across completed rows.
+The report includes a `Geomean` summary row covering `Base/Cand`, `Base/Comp`, and `Comp/Cand` geometric-mean speedups across completed rows, and records per-arm error rows cleanly without aborting remaining workloads.
 
-Or run them locally for quick directional checks (skips Bun if installed version is not `1.5.x`):
+### Head-to-Head HTTP A/B with Bun `1.5.0` AOT Comparator & Linux `perf` Profiling
+
+Compare two Jam builds head-to-head against pinned Bun `1.5.0` AOT (`--comparator bun-aot`) on identical `oha` load, CPU masks, warmup/duration, and response SHA-256 verification (including real frameworks `hono`, `zod`, `preact_ssr`):
+
+```sh
+bench/box/benchbox http-ab <base> <candidate> --workloads hono,zod,preact_ssr,scoring,router_json,compute,hello --comparator bun-aot
+```
+
+Profile a single build and workload on an isolated Linux benchbox (top 30 `perf report` symbols with `perf stat` fallback, plus optional `JAM_AOT_PROFILE=1` dynamic host-call breakdown):
+
+```sh
+bench/box/benchbox perf <build> <workload> --url /run --duration 5 --profile
+```
+
+Or run microbenchmarks locally for quick directional checks (caches compiled Bun 1.5 AOT binaries under `.cache/bench-bun-aot/` and skips Bun if installed version is not `1.5.x`):
 
 ```sh
 python3 bench/compare.py --micros --micro-runs 3
 python3 bench/compare.py --holdout --micro-runs 3
+python3 bench/compare.py --micros --suite extended --micro-runs 3
+python3 bench/compare.py --micros --suite realworld --micro-runs 3
 python3 bench/compare.py --micros --suite all --micro-runs 3
+python3 bench/compare.py --micros --suite all --filter rw_ --micro-runs 3
 ```
 
 ### Run Jam-Only Benchmarks
@@ -110,5 +132,7 @@ Options for `bench/compare.py`:
 - `--no-write` — Print results to stdout without writing a JSON file.
 - `--micros` — Run the pure-AOT microbenchmarks (defaults to `--suite core`).
 - `--holdout` — Shorthand for `--micros --suite holdout` (runs the 5 unseen holdout benchmarks under `bench/holdout/`).
-- `--suite <core|holdout|all>` — Select core (`bench/micros/`), holdout (`bench/holdout/`), or all 12 benchmarks when running microbenchmarks (implies `--micros`).
+- `--suite <core|holdout|extended|realworld|all>` — Select core (`bench/micros/`), holdout (`bench/holdout/`), extended (`bench/extended/`), realworld (`tests/apps/*/src/bench_cpu.ts(x)`), or all 20 benchmarks when running microbenchmarks (implies `--micros`).
+- `--filter <substr>` — Filter selected microbenchmarks by substring (e.g. `--filter numeric_loop`).
+- `--no-bun-cache` — Disable `.cache/bench-bun-aot/` binary caching for Bun 1.5 AOT microbenchmarks.
 - `--micro-runs <N>` — Number of measured runs per microbenchmark when `--micros` or `--holdout` is set (default: `3`).

@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import math
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SCRIPTS_DIR = os.path.join(ROOT, "scripts")
@@ -27,6 +29,9 @@ BUN_REQUIRED_MINOR = (1, 5)
 DEFAULT_OUTPUT = os.path.join(ROOT, "bench", "results.json")
 MICROS_DIR = os.path.join(ROOT, "bench", "micros")
 HOLDOUT_DIR = os.path.join(ROOT, "bench", "holdout")
+EXTENDED_DIR = os.path.join(ROOT, "bench", "extended")
+BUN_AOT_CACHE_DIR = os.path.join(ROOT, ".cache", "bench-bun-aot")
+_BUN_WRAPPER_CACHE_VER = "v1-bun-serve-bound"
 MICRO_WORKLOADS = (
     "numeric_loop",
     "object_shape",
@@ -43,6 +48,23 @@ HOLDOUT_WORKLOADS = (
     "api_transform",
     "component_ssr",
 )
+EXTENDED_WORKLOADS = (
+    "async_pipeline",
+    "map_set_graph",
+    "binary_codec",
+    "spread_destruct",
+    "unicode_text",
+)
+REALWORLD_WORKLOADS = (
+    "rw_zod",
+    "rw_preact",
+    "rw_markdown_yaml",
+)
+REALWORLD_PATHS = {
+    "rw_zod": os.path.join("tests", "apps", "04-zod-validation", "src", "bench_cpu.ts"),
+    "rw_preact": os.path.join("tests", "apps", "06-preact-ssr", "src", "bench_cpu.tsx"),
+    "rw_markdown_yaml": os.path.join("tests", "apps", "08-markdown-yaml", "src", "bench_cpu.ts"),
+}
 EXPECTED_MICRO_CHECKSUMS = {
     "numeric_loop": (2000, 1770420380),
     "object_shape": (5000, 3784547189),
@@ -58,6 +80,18 @@ EXPECTED_HOLDOUT_CHECKSUMS = {
     "raytrace_vec": (15, 516307668),
     "api_transform": (200, 1513662967),
     "component_ssr": (15, 1398297894),
+}
+EXPECTED_EXTENDED_CHECKSUMS = {
+    "async_pipeline": (300, 996407231),
+    "map_set_graph": (3, 3964256963),
+    "binary_codec": (400, 231383378),
+    "spread_destruct": (1000, 1377838223),
+    "unicode_text": (500, 1299377973),
+}
+EXPECTED_REALWORLD_CHECKSUMS = {
+    "rw_zod": (100, 990973331),
+    "rw_preact": (30, 489933114),
+    "rw_markdown_yaml": (10, 2702263711),
 }
 
 JAM_BATCH_REQUESTS = 10000
@@ -459,6 +493,10 @@ Bun.serve({
 
 
 def micro_path(name: str) -> str:
+    if name in REALWORLD_PATHS:
+        return os.path.join(ROOT, REALWORLD_PATHS[name])
+    if name in EXTENDED_WORKLOADS:
+        return os.path.join(EXTENDED_DIR, f"{name}.ts")
     if name in HOLDOUT_WORKLOADS:
         return os.path.join(HOLDOUT_DIR, f"{name}.ts")
     if name in MICRO_WORKLOADS:
@@ -472,17 +510,122 @@ def _workloads_for_suite(suite: str) -> tuple[str, ...]:
         return MICRO_WORKLOADS
     if suite == "holdout":
         return HOLDOUT_WORKLOADS
+    if suite == "extended":
+        return EXTENDED_WORKLOADS
+    if suite == "realworld":
+        return REALWORLD_WORKLOADS
     if suite == "all":
-        return MICRO_WORKLOADS + HOLDOUT_WORKLOADS
-    raise ValueError(f"unknown suite: {suite!r} (expected core, holdout, or all)")
+        return (
+            MICRO_WORKLOADS
+            + HOLDOUT_WORKLOADS
+            + EXTENDED_WORKLOADS
+            + REALWORLD_WORKLOADS
+        )
+    raise ValueError(
+        f"unknown suite: {suite!r} (expected core, holdout, extended, realworld, or all)"
+    )
 
 
 def _expected_micro_entry(name: str) -> tuple[int, int]:
-    if name in EXPECTED_MICRO_CHECKSUMS:
-        return EXPECTED_MICRO_CHECKSUMS[name]
-    if name in EXPECTED_HOLDOUT_CHECKSUMS:
-        return EXPECTED_HOLDOUT_CHECKSUMS[name]
+    for table in (
+        EXPECTED_MICRO_CHECKSUMS,
+        EXPECTED_HOLDOUT_CHECKSUMS,
+        EXPECTED_EXTENDED_CHECKSUMS,
+        EXPECTED_REALWORLD_CHECKSUMS,
+    ):
+        if name in table:
+            return table[name]
     raise KeyError(f"missing expected checksum for {name}")
+
+
+def _sha256_file_hex(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def bun_aot_cache_key(
+    bun_version: str, entry_path: str, lockfile_path: str | None = None
+) -> str:
+    """Compute a deterministic cache key for a Bun 1.5 AOT compiled micro binary."""
+    abs_entry = os.path.abspath(entry_path)
+    entry_sha = _sha256_file_hex(abs_entry)
+    lock_sha = ""
+    if lockfile_path and os.path.isfile(lockfile_path):
+        lock_sha = _sha256_file_hex(lockfile_path)
+    material = "\n".join(
+        (
+            _BUN_WRAPPER_CACHE_VER,
+            bun_version.strip(),
+            abs_entry,
+            entry_sha,
+            lock_sha,
+        )
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def _get_or_build_bun_aot_binary(
+    name: str,
+    entry: str,
+    bun_ver: str,
+    td: str,
+    *,
+    use_bun_cache: bool,
+) -> tuple[str, bool]:
+    """Return `(binary_path, cache_hit)` for the Bun 1.5 AOT worker binary."""
+    wrapper_code = (
+        f"import worker from {json.dumps(entry)};\n"
+        'const port = Number(process.env.PORT || "18889");\n'
+        "Bun.serve({ port, fetch: (req: Request) => worker.fetch(req) });\n"
+    )
+    extra_flags = ["--jsx-runtime", "classic"] if entry.endswith(".tsx") else []
+
+    if not use_bun_cache:
+        wrapper = os.path.join(td, f"{name}_bun.ts")
+        outfile = os.path.join(td, f"{name}_bun_bin")
+        with open(wrapper, "w", encoding="utf-8") as fh:
+            fh.write(wrapper_code)
+        subprocess.check_call(
+            [BUN_BIN, "build", "--compile", "--aot", *extra_flags, wrapper, "--outfile", outfile],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+        )
+        return outfile, False
+
+    lockfile = os.path.join(ROOT, "pnpm-lock.yaml")
+    key = bun_aot_cache_key(bun_ver, entry, lockfile if os.path.isfile(lockfile) else None)
+    cache_slot = os.path.join(BUN_AOT_CACHE_DIR, key)
+    cached_bin = os.path.join(cache_slot, f"{name}_bun_bin")
+    if os.path.isfile(cached_bin) and os.access(cached_bin, os.X_OK):
+        return cached_bin, True
+
+    os.makedirs(cache_slot, exist_ok=True)
+    wrapper = os.path.join(td, f"{name}_bun.ts")
+    tmp_bin = os.path.join(cache_slot, f".{name}_bun_bin.{os.getpid()}.tmp")
+    with open(wrapper, "w", encoding="utf-8") as fh:
+        fh.write(wrapper_code)
+    try:
+        subprocess.check_call(
+            [BUN_BIN, "build", "--compile", "--aot", *extra_flags, wrapper, "--outfile", tmp_bin],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+        )
+        os.replace(tmp_bin, cached_bin)
+    except BaseException:
+        try:
+            os.unlink(tmp_bin)
+        except OSError:
+            pass
+        raise
+    return cached_bin, False
 
 
 def _median(values: list[float]) -> float:
@@ -521,10 +664,32 @@ def _validate_micro_payload(name: str, data: dict) -> tuple[int, float]:
     return checksum, float(elapsed)
 
 
-def run_micros_local(runs: int = 3, suite: str = "core") -> dict:
-    """Directional local runner for bench/micros/* and bench/holdout/* against jam and Bun 1.5 AOT."""
+def _format_error_reason(exc: Exception) -> str:
+    msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    if len(msg) > 160:
+        msg = msg[:157] + "..."
+    return msg
+
+
+def run_micros_local(
+    runs: int = 3,
+    suite: str = "core",
+    *,
+    filter_substr: str | None = None,
+    use_bun_cache: bool = True,
+) -> dict:
+    """Directional local runner for micro/holdout/extended/realworld suites against jam and Bun 1.5 AOT."""
     workloads = _workloads_for_suite(suite)
+    if filter_substr:
+        workloads = tuple(w for w in workloads if filter_substr in w)
     results: dict[str, dict] = {}
+    if not workloads:
+        print(
+            f"Note: no workloads in suite {suite!r} matched --filter {filter_substr!r}.",
+            file=sys.stderr,
+        )
+        return results
+
     bun_ver = run_text([BUN_BIN, "--version"]) if BUN_BIN and os.path.exists(BUN_BIN) else ""
     use_bun_aot = is_bun_1_5(bun_ver)
     if bun_ver and not use_bun_aot:
@@ -532,117 +697,149 @@ def run_micros_local(runs: int = 3, suite: str = "core") -> dict:
             f"Note: skipping Bun {bun_ver} for micros (requires Bun 1.5.x AOT)."
         )
 
+    filter_note = f", filter={filter_substr!r}" if filter_substr else ""
     print(
-        f"\n=== Pure-AOT Microbenchmarks [{suite}] ({runs} runs each, directional local check) ==="
+        f"\n=== Pure-AOT Microbenchmarks [{suite}{filter_note}] ({runs} runs each, directional local check) ==="
     )
+    ok_count = 0
+    err_count = 0
     with tempfile.TemporaryDirectory() as td:
         for name in workloads:
             entry = micro_path(name)
             jam_art = os.path.join(td, f"{name}.jam")
-            subprocess.check_call(
-                [JAM_BIN, "build", entry, "-o", jam_art],
-                stdout=subprocess.DEVNULL,
-                timeout=120,
-            )
-            port = free_port()
-            jam_samples: list[float] = []
-            checksum = None
-            with ManagedProcess(
-                [
-                    JAM_BIN,
-                    "serve",
-                    jam_art,
-                    "--port",
-                    str(port),
-                    "--max-memory",
-                    "64mb",
-                    "--max-cpu",
-                    "5s",
-                ]
-            ) as srv:
-                _status, _hdrs, body = srv.wait_for_http(
-                    port, "/run", timeout=10.0, poll_interval=0.005, label=f"jam {name}"
-                )
-                checksum, _ = _validate_micro_payload(name, json.loads(body))
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
-                try:
-                    for _ in range(runs):
-                        conn.request("GET", "/run")
-                        resp = conn.getresponse()
-                        raw = resp.read().decode("utf-8")
-                        if resp.status != 200:
-                            raise RuntimeError(f"jam micro {name} HTTP {resp.status}: {raw}")
-                        got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
-                        if got_sum != checksum:
-                            raise RuntimeError(f"jam micro {name} checksum drift: {got_sum} != {checksum}")
-                        jam_samples.append(elapsed)
-                finally:
-                    conn.close()
-
-            jam_med = _median(jam_samples)
-            bun_med = None
-            if use_bun_aot:
-                wrapper = os.path.join(td, f"{name}_bun.ts")
-                outfile = os.path.join(td, f"{name}_bun_bin")
-                with open(wrapper, "w", encoding="utf-8") as fh:
-                    fh.write(
-                        f'import worker from {json.dumps(entry)};\n'
-                        'const port = Number(process.env.PORT || "18889");\n'
-                        'Bun.serve({ port, fetch: worker.fetch });\n'
-                    )
+            compile_ms: float | None = None
+            jam_kb: float | None = None
+            try:
+                t_build = time.perf_counter()
                 subprocess.check_call(
-                    [BUN_BIN, "build", "--compile", "--aot", wrapper, "--outfile", outfile],
+                    [JAM_BIN, "build", entry, "-o", jam_art],
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
                     timeout=180,
                 )
-                b_port = free_port()
-                env = os.environ.copy()
-                env["PORT"] = str(b_port)
-                b_samples: list[float] = []
-                with ManagedProcess([outfile], env=env) as bsrv:
-                    _st, _h, b_body = bsrv.wait_for_http(
-                        b_port, "/run", timeout=10.0, poll_interval=0.005, label=f"bun {name}"
+                compile_ms = (time.perf_counter() - t_build) * 1000.0
+                if os.path.exists(jam_art):
+                    jam_kb = os.path.getsize(jam_art) / 1024.0
+
+                port = free_port()
+                jam_samples: list[float] = []
+                checksum: int | None = None
+                with ManagedProcess(
+                    [
+                        JAM_BIN,
+                        "serve",
+                        jam_art,
+                        "--port",
+                        str(port),
+                        "--max-memory",
+                        "64mb",
+                        "--max-cpu",
+                        "5s",
+                    ]
+                ) as srv:
+                    status, _hdrs, body = srv.wait_for_http(
+                        port, "/run", timeout=15.0, poll_interval=0.005, label=f"jam {name}"
                     )
-                    b_sum, _ = _validate_micro_payload(name, json.loads(b_body))
-                    if b_sum != checksum:
-                        raise RuntimeError(
-                            f"checksum mismatch for {name}: jam={checksum} bun={b_sum}"
-                        )
-                    conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=30.0)
+                    if status != 200:
+                        raise RuntimeError(f"jam micro {name} warmup HTTP {status}: {body[:160]}")
+                    checksum, _ = _validate_micro_payload(name, json.loads(body))
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
                     try:
                         for _ in range(runs):
                             conn.request("GET", "/run")
                             resp = conn.getresponse()
-                            raw = resp.read().decode("utf-8")
+                            raw = resp.read().decode("utf-8", errors="replace")
                             if resp.status != 200:
-                                raise RuntimeError(f"bun micro {name} HTTP {resp.status}: {raw}")
+                                raise RuntimeError(f"jam micro {name} HTTP {resp.status}: {raw[:160]}")
                             got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
                             if got_sum != checksum:
-                                raise RuntimeError(f"bun micro {name} checksum drift: {got_sum} != {checksum}")
-                            b_samples.append(elapsed)
+                                raise RuntimeError(
+                                    f"jam micro {name} checksum drift: {got_sum} != {checksum}"
+                                )
+                            jam_samples.append(elapsed)
                     finally:
                         conn.close()
-                bun_med = _median(b_samples)
 
-            ratio_str = f" (bun/jam={bun_med / jam_med:.2f}x)" if bun_med and jam_med > 0 else ""
-            bun_str = f" bun_aot={bun_med:.3f}ms" if bun_med is not None else ""
-            print(f"  [{name:17s}] checksum={checksum} jam={jam_med:.3f}ms{bun_str}{ratio_str}")
-            results[name] = {
-                "checksum": checksum,
-                "jam_ms": jam_med,
-                "jam_samples_ms": jam_samples,
-                "bun_aot_ms": bun_med,
-                "bun_over_jam_ratio": (bun_med / jam_med) if (bun_med is not None and jam_med > 0) else None,
-            }
+                jam_med = _median(jam_samples)
+                bun_med: float | None = None
+                bun_cache_hit = False
+                if use_bun_aot:
+                    outfile, bun_cache_hit = _get_or_build_bun_aot_binary(
+                        name, entry, bun_ver, td, use_bun_cache=use_bun_cache
+                    )
+                    b_port = free_port()
+                    env = os.environ.copy()
+                    env["PORT"] = str(b_port)
+                    b_samples: list[float] = []
+                    with ManagedProcess([outfile], env=env) as bsrv:
+                        b_st, _h, b_body = bsrv.wait_for_http(
+                            b_port, "/run", timeout=15.0, poll_interval=0.005, label=f"bun {name}"
+                        )
+                        if b_st != 200:
+                            raise RuntimeError(f"bun micro {name} warmup HTTP {b_st}: {b_body[:160]}")
+                        b_sum, _ = _validate_micro_payload(name, json.loads(b_body))
+                        if b_sum != checksum:
+                            raise RuntimeError(
+                                f"checksum mismatch for {name}: jam={checksum} bun={b_sum}"
+                            )
+                        conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=30.0)
+                        try:
+                            for _ in range(runs):
+                                conn.request("GET", "/run")
+                                resp = conn.getresponse()
+                                raw = resp.read().decode("utf-8", errors="replace")
+                                if resp.status != 200:
+                                    raise RuntimeError(
+                                        f"bun micro {name} HTTP {resp.status}: {raw[:160]}"
+                                    )
+                                got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
+                                if got_sum != checksum:
+                                    raise RuntimeError(
+                                        f"bun micro {name} checksum drift: {got_sum} != {checksum}"
+                                    )
+                                b_samples.append(elapsed)
+                        finally:
+                            conn.close()
+                    bun_med = _median(b_samples)
+
+                ratio_val = (bun_med / jam_med) if (bun_med is not None and jam_med > 0) else None
+                ratio_str = f" (bun/jam={ratio_val:.2f}x)" if ratio_val is not None else ""
+                bun_str = f" bun_aot={bun_med:.3f}ms" if bun_med is not None else ""
+                compile_str = f" compile={compile_ms:.1f}ms" if compile_ms is not None else ""
+                size_str = f" size={jam_kb:.1f}KB" if jam_kb is not None else ""
+                print(
+                    f"  [{name:17s}] checksum={checksum} jam={jam_med:.3f}ms"
+                    f"{bun_str}{ratio_str}{compile_str}{size_str}"
+                )
+                results[name] = {
+                    "checksum": checksum,
+                    "jam_ms": jam_med,
+                    "jam_samples_ms": jam_samples,
+                    "bun_aot_ms": bun_med,
+                    "bun_over_jam_ratio": ratio_val,
+                    "compile_ms": compile_ms,
+                    "jam_kb": jam_kb,
+                    "bun_cache_hit": bun_cache_hit if use_bun_aot else None,
+                }
+                ok_count += 1
+            except Exception as exc:
+                reason = _format_error_reason(exc)
+                print(f"  [{name:17s}] ERR ({reason})")
+                results[name] = {
+                    "error": reason,
+                    "compile_ms": compile_ms,
+                    "jam_kb": jam_kb,
+                }
+                err_count += 1
+
     ratios = [
         r["bun_over_jam_ratio"]
         for r in results.values()
-        if r["bun_over_jam_ratio"] is not None
+        if "error" not in r and r.get("bun_over_jam_ratio") is not None
     ]
     geo = _geomean(ratios)
     if geo is not None and len(ratios) > 1:
         print(f"  [{'geomean':17s}] bun/jam={geo:.2f}x ({len(ratios)} workloads)")
+    print(f"  [{'summary':17s}] passed={ok_count}/{len(workloads)} errors={err_count}")
     return results
 
 
@@ -672,9 +869,19 @@ def main():
     )
     parser.add_argument(
         "--suite",
-        choices=("core", "holdout", "all"),
+        choices=("core", "holdout", "extended", "realworld", "all"),
         default=None,
-        help="Microbenchmark suite to run: core, holdout, or all (implies --micros).",
+        help="Microbenchmark suite to run: core, holdout, extended, realworld, or all (implies --micros).",
+    )
+    parser.add_argument(
+        "--filter",
+        default=None,
+        help="Filter selected microbenchmarks by substring (e.g. --filter numeric_loop).",
+    )
+    parser.add_argument(
+        "--no-bun-cache",
+        action="store_true",
+        help="Disable .cache/bench-bun-aot binary caching for Bun 1.5 AOT microbenchmarks.",
     )
     parser.add_argument(
         "--micro-runs",
@@ -686,7 +893,7 @@ def main():
 
     if args.holdout and args.suite not in (None, "holdout"):
         parser.error("--holdout conflicts with --suite " + args.suite)
-    run_micros = args.micros or args.holdout or (args.suite is not None)
+    run_micros = args.micros or args.holdout or (args.suite is not None) or (args.filter is not None)
     suite = "holdout" if args.holdout else (args.suite or "core")
 
     missing = []
@@ -704,7 +911,12 @@ def main():
 
     metadata = collect_metadata()
     if run_micros:
-        micro_res = run_micros_local(runs=max(1, args.micro_runs), suite=suite)
+        micro_kwargs: dict[str, Any] = {"runs": max(1, args.micro_runs), "suite": suite}
+        if args.filter is not None:
+            micro_kwargs["filter_substr"] = args.filter
+        if args.no_bun_cache:
+            micro_kwargs["use_bun_cache"] = False
+        micro_res = run_micros_local(**micro_kwargs)
         payload = {"schema_version": 2, "suite": suite, "metadata": metadata, "micros": micro_res}
     else:
         jam_res = run_jam_benchmarks()

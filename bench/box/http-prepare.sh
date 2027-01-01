@@ -83,17 +83,38 @@ PY
   trap - EXIT
 fi
 
-if [ "${1:-}" = "--install-only" ]; then
-  if [ -f "src/pnpm-workspace.yaml" ]; then
-    if command -v pnpm >/dev/null 2>&1; then
-      pnpm --dir src install --frozen-lockfile --ignore-scripts \
-        --filter @jam-test/app-10-hono-router \
-        --filter @jam-test/app-04-zod-validation \
-        --filter @jam-test/app-06-preact-ssr
-    else
-      echo "http-prepare.sh: warning: pnpm not found; framework workloads (hono, zod, preact_ssr) require pnpm to install src/pnpm-lock.yaml dependencies" >&2
-    fi
+install_workspace_deps() {
+  if [ ! -f "src/pnpm-workspace.yaml" ]; then
+    return 0
   fi
+  if command -v pnpm >/dev/null 2>&1; then
+    pnpm --dir src install --frozen-lockfile --ignore-scripts \
+      --filter @jam-test/app-10-hono-router \
+      --filter @jam-test/app-04-zod-validation \
+      --filter @jam-test/app-06-preact-ssr \
+      --filter @jam-test/app-08-markdown-yaml
+    return 0
+  fi
+
+  local app_dir
+  for app_dir in \
+    src/tests/apps/10-hono-router \
+    src/tests/apps/04-zod-validation \
+    src/tests/apps/06-preact-ssr \
+    src/tests/apps/08-markdown-yaml; do
+    if [ -f "$app_dir/package.json" ] && [ ! -d "$app_dir/node_modules" ]; then
+      "$bun_bin" install --cwd "$app_dir" --ignore-scripts --no-save
+    fi
+    if [ -f "$app_dir/package.json" ] && [ ! -d "$app_dir/node_modules" ]; then
+      echo "http-prepare.sh: bun install failed to populate $app_dir/node_modules" >&2
+      exit 1
+    fi
+  done
+}
+
+install_workspace_deps
+
+if [ "${1:-}" = "--install-only" ]; then
   exit 0
 fi
 exec python3 src/bench/box/http_ab.py "$@"
