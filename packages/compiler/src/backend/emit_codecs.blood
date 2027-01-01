@@ -555,3 +555,398 @@ pub fn ssa_emit_codec_intr(
         ssa_emit_codec_str_builder_append(mut out, mut st, dst, args, dst_ty)
     }
 }
+
+// ---- Generalized `JamArena` String-Builder Family Emitter ----
+
+pub struct SsaEmitSbPlan {
+    pub num_fams: u32
+    pub val_to_fam: Map<u64, u32>
+    pub seed_vals: Set<u64>
+    pub consumed_charat: Set<u64>
+    pub charat_info: Map<u64, (u32, u64, u64, u64)> // charat_dst -> (site_id, recv, name_id, arg0)
+}
+
+priv fn ssa_sb_is_pure_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn ssa_sb_slot_name(fid: u32) -> str {
+    let nm = "%sb_"
+    ssa_ir_push_u32(mut nm, fid)
+    nm
+}
+
+/// Analyze `f` for strictly linear `JamArena` string-builder families containing
+/// at least one `SSA_INTR_STR_BUILDER_APPEND`. Returns `None` if none apply.
+pub fn ssa_sb_analyze_func(f: SsaFunc) -> Option<SsaEmitSbPlan> {
+    let fams = c_sb_find_families(f, true)
+    if fams.is_empty() { return .None }
+    let val_to_fam: Map<u64, u32> = Map.new()
+    let seed_vals: Set<u64> = Set.new()
+    let consumed_charat: Set<u64> = Set.new()
+    let charat_info: Map<u64, (u32, u64, u64, u64)> = Map.new()
+    let (use_counts, rc_touched) = c_count_uses(f)
+
+    for fam in fams {
+        seed_vals.insert(fam.seed_val)
+        for v in fam.acc_set.items_view() {
+            val_to_fam.insert(v, fam.id)
+        }
+        // Fuse single-use immediately-preceding `s.charAt(i)` directly into byte append.
+        for (abi, aii) in fam.append_insts {
+            if aii == 0u64 { continue }
+            let ainst = f.blocks[abi].insts[aii]
+            if ainst is .IntrinsicCall { intrinsic_id, args, .. }
+                && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND
+                && args.len() == 2u64
+            {
+                let cval = args[1]
+                let prev = f.blocks[abi].insts[aii - 1u64]
+                if prev is .IcCallMethod { dst, site_id, recv, name_id, args: cargs, .. }
+                    && dst == cval
+                    && cargs.len() == 1u64
+                    && (use_counts.lookup(dst) ?? 0u64) == 1u64
+                    && !rc_touched.contains(dst)
+                {
+                    consumed_charat.insert(dst)
+                    charat_info.insert(dst, (site_id, recv, name_id, cargs[0]))
+                }
+            }
+        }
+    }
+    .Some(SsaEmitSbPlan {
+        num_fams: fams.len().to_u32(),
+        val_to_fam: move val_to_fam,
+        seed_vals: move seed_vals,
+        consumed_charat: move consumed_charat,
+        charat_info: move charat_info,
+    })
+}
+
+pub fn ssa_sb_emit_allocas(mut st: SsaEmitFnState, plan: SsaEmitSbPlan) {
+    for fid in 0u32..plan.num_fams {
+        let nm = ssa_sb_slot_name(fid)
+        st.entry_allocas.push("  ")
+        st.entry_allocas.push(nm)
+        st.entry_allocas.push(" = alloca { ptr, i64, i64 }, align 8\n  store { ptr, i64, i64 } zeroinitializer, ptr ")
+        st.entry_allocas.push(nm)
+        st.entry_allocas.push(", align 8\n")
+    }
+}
+
+pub fn ssa_sb_fam_of_val(st: SsaEmitFnState, v: u64) -> Option<u32> {
+    if st.sb_plan is .Some(sp) {
+        return sp.val_to_fam.lookup(v)
+    }
+    .None
+}
+
+priv fn ssa_sb_emit_reset_len(mut out: str, mut st: SsaEmitFnState, sb_ptr: str) {
+    let lp = ssa_next_tmp(mut st, "sb_lp")
+    out.push("  "); out.push(lp); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 1\n")
+    out.push("  store i64 0, ptr "); out.push(lp); out.push(", align 8\n")
+}
+
+priv fn ssa_sb_emit_ensure_cap(mut out: str, mut st: SsaEmitFnState, sb_ptr: str, add_len_s: str, seq: u64) -> (str, str) {
+    let bp_p = ssa_next_tmp(mut st, "sbg_bp")
+    let lp_p = ssa_next_tmp(mut st, "sbg_lp")
+    let cp_p = ssa_next_tmp(mut st, "sbg_cp")
+    out.push("  "); out.push(bp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 0\n")
+    out.push("  "); out.push(lp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 1\n")
+    out.push("  "); out.push(cp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 2\n")
+    let cur_l = ssa_ir_load(mut out, mut st, "sbg_l", "i64", lp_p)
+    let cur_c = ssa_ir_load(mut out, mut st, "sbg_c", "i64", cp_p)
+    let ok0 = ssa_icmp(mut out, mut st, "sbg_o0", "ule", "i64", cur_l, cur_c)
+    let rem = ssa_ir_bop(mut out, mut st, "sbg_rm", "sub i64", cur_c, cur_l)
+    let ok1 = ssa_icmp(mut out, mut st, "sbg_o1", "ule", "i64", add_len_s, rem)
+    let fits = ssa_ir_and1(mut out, mut st, "sbg_ft", ok0, ok1)
+    let fits_e = ssa_expect_i1(mut out, mut st, "sbg_fe", fits, true)
+    let gr_l = ssa_ir_lbl_seq("sbg_g_", seq)
+    let wr_l = ssa_ir_lbl_seq("sbg_w_", seq)
+    ssa_ir_cond_br(mut out, fits_e, wr_l, gr_l)
+    ssa_ir_label(mut out, gr_l); st.cur_lbl = gr_l
+    let gok = ssa_next_tmp(mut st, "sbg_ok")
+    out.push("  "); out.push(gok); out.push(" = call i1 @__jam_sb_grow(ptr %ctx, ptr "); out.push(sb_ptr); out.push(", i64 "); out.push(add_len_s); out.push(")\n")
+    ssa_emit_exc_check(mut out, mut st)
+    ssa_ir_br(mut out, wr_l)
+    ssa_ir_label(mut out, wr_l); st.cur_lbl = wr_l
+    let buf = ssa_ir_load(mut out, mut st, "sbg_b", "ptr", bp_p)
+    (buf, cur_l)
+}
+
+priv fn ssa_sb_emit_append_ascii_lit(mut out: str, mut st: SsaEmitFnState, sb_ptr: str, lit: str) {
+    let n = lit.len()
+    if n == 0u64 { return }
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    if n > 8u64 {
+        let (p, l) = ssa_emit_extra_str_parts(st, lit)
+        out.push("  call void @__jam_sb_append_bytes(ptr %ctx, ptr "); out.push(sb_ptr)
+        out.push(", ptr "); out.push(p); out.push(", i64 "); out.push(l); out.push(")\n")
+        ssa_emit_exc_check(mut out, mut st)
+        return
+    }
+    let ns = ssa_ir_u64_str(n)
+    let (buf, cur_l) = ssa_sb_emit_ensure_cap(mut out, mut st, sb_ptr, ns, seq)
+    let dst_p = ssa_ir_gep_off(mut out, mut st, "sbl_d", "i8", buf, cur_l)
+    out.push("  store i8 "); out.push(ssa_ir_u64_str(lit.byte(0u64).to_u64())); out.push(", ptr "); out.push(dst_p); out.push(", align 1\n")
+    for i in 1u64..n {
+        let wp = ssa_ir_gep_off(mut out, mut st, "sbl_p", "i8", dst_p, ssa_ir_u64_str(i))
+        out.push("  store i8 "); out.push(ssa_ir_u64_str(lit.byte(i).to_u64())); out.push(", ptr "); out.push(wp); out.push(", align 1\n")
+    }
+    let nl = ssa_ir_bop(mut out, mut st, "sbl_nl", "add i64", cur_l, ns)
+    let lp_p = ssa_next_tmp(mut st, "sbl_lp")
+    out.push("  "); out.push(lp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 1\n")
+    out.push("  store i64 "); out.push(nl); out.push(", ptr "); out.push(lp_p); out.push(", align 8\n")
+}
+
+priv fn ssa_sb_emit_append_val(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, sb_ptr: str, val_id: u64) {
+    // Compile-time constant string literal fast path.
+    if ssa_codec_find_const_str(f, st, val_id) is .Some(lit) {
+        if lit.is_empty() { return }
+        if ssa_sb_is_pure_ascii(lit) {
+            ssa_sb_emit_append_ascii_lit(mut out, mut st, sb_ptr, lit)
+            return
+        }
+        let (p, l) = ssa_emit_extra_str_parts(st, lit)
+        out.push("  call void @__jam_sb_append_bytes(ptr %ctx, ptr "); out.push(sb_ptr)
+        out.push(", ptr "); out.push(p); out.push(", i64 "); out.push(l); out.push(")\n")
+        ssa_emit_exc_check(mut out, mut st)
+        return
+    }
+    let at = ssa_val_ty(st, val_id)
+    if at == "{ ptr, i64 }" {
+        let (p, l) = ssa_emit_extract_str_parts(mut out, mut st, val_id)
+        out.push("  call void @__jam_sb_append_bytes(ptr %ctx, ptr "); out.push(sb_ptr)
+        out.push(", ptr "); out.push(p); out.push(", i64 "); out.push(l); out.push(")\n")
+        ssa_emit_exc_check(mut out, mut st)
+        return
+    }
+    if at == "i1" {
+        let (tp, tl) = ssa_emit_extra_str_parts(st, "true")
+        let (fp, fl) = ssa_emit_extra_str_parts(st, "false")
+        let p = ssa_ir_sel(mut out, mut st, "sbb_p", ssa_ir_val_name(val_id), "ptr", tp, fp)
+        let l = ssa_ir_sel(mut out, mut st, "sbb_l", ssa_ir_val_name(val_id), "i64", tl, fl)
+        out.push("  call void @__jam_sb_append_bytes(ptr %ctx, ptr "); out.push(sb_ptr)
+        out.push(", ptr "); out.push(p); out.push(", i64 "); out.push(l); out.push(")\n")
+        ssa_emit_exc_check(mut out, mut st)
+        return
+    }
+    if at == "i32" || at == "double" {
+        let arena = ssa_load_arena(mut out, mut st)
+        let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+        if at == "i32" {
+            let v64 = ssa_ir_cvt(mut out, mut st, "sbi_i", "sext i32", ssa_ir_val_name(val_id), "i64")
+            let ifn = ssa_load_api_fn(mut out, mut st, HOST_API_F_I64_TO_STR)
+            ssa_ir_call_ctx_fmt_out2(mut out, ifn, arena, "i64", v64, opp, olp)
+        } else {
+            let ffn = ssa_load_api_fn(mut out, mut st, HOST_API_F_F64_TO_STR)
+            ssa_ir_call_ctx_fmt_out2(mut out, ffn, arena, "double", ssa_ir_val_name(val_id), opp, olp)
+        }
+        let sp = ssa_ir_load(mut out, mut st, "sbi_p", "ptr", opp)
+        let sl = ssa_ir_load(mut out, mut st, "sbi_l", "i64", olp)
+        out.push("  call void @__jam_sb_append_bytes(ptr %ctx, ptr "); out.push(sb_ptr)
+        out.push(", ptr "); out.push(sp); out.push(", i64 "); out.push(sl); out.push(")\n")
+        ssa_emit_exc_check(mut out, mut st)
+        return
+    }
+    let bv = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val_id), at)
+    out.push("  call void @__jam_sb_append_jsval(ptr %ctx, ptr "); out.push(sb_ptr)
+    out.push(", i64 "); out.push(bv); out.push(")\n")
+    ssa_emit_exc_check(mut out, mut st)
+}
+
+priv fn ssa_sb_emit_charat_append(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    sb_ptr: str,
+    site_id: u32,
+    recv: u64,
+    name_id: u64,
+    arg0: u64,
+) {
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let ep_ptr = if !st.proto_epoch_ptr.is_empty() {
+        st.proto_epoch_ptr.clone()
+    } else {
+        ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_PROTO_EPOCH_PTR, "ptr", 8u32)
+    }
+    let recv_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(recv), ssa_val_ty(st, recv))
+    let a0_ty = ssa_val_ty(st, arg0)
+    let a0_nm = ssa_ir_val_name(arg0)
+    let ep_l = ssa_ir_lbl_seq("sbca_e_", seq)
+    let ok_l = ssa_ir_lbl_seq("sbca_o_", seq)
+    let idx_l = ssa_ir_lbl_seq("sbca_x_", seq)
+    let rd_l = ssa_ir_lbl_seq("sbca_r_", seq)
+    let wr_l = ssa_ir_lbl_seq("sbca_w_", seq)
+    let slow_l = ssa_ir_lbl_seq("sbca_s_", seq)
+    let join_l = ssa_ir_lbl_seq("sbca_j_", seq)
+
+    let rhi = ssa_ir_lshr48(mut out, mut st, "sbca_rh", recv_i64)
+    let is_str = ssa_icmp(mut out, mut st, "sbca_is", "eq", "i64", rhi, "65523")
+    let ep_nn = ssa_icmp(mut out, mut st, "sbca_en", "ne", "ptr", ep_ptr, "null")
+    let g0 = ssa_ir_and1(mut out, mut st, "sbca_g0", is_str, ep_nn)
+    ssa_ir_cond_br(mut out, g0, ep_l, slow_l)
+
+    ssa_ir_label(mut out, ep_l); st.cur_lbl = ep_l
+    let ep_v = ssa_ir_load(mut out, mut st, "sbca_ev", "i16", ep_ptr)
+    let ep_ok = ssa_icmp(mut out, mut st, "sbca_eo", "eq", "i16", ep_v, "1")
+    ssa_ir_cond_br(mut out, ep_ok, ok_l, slow_l)
+
+    ssa_ir_label(mut out, ok_l); st.cur_lbl = ok_l
+    let sp = ssa_emit_nanbox_unmask_obj(mut out, mut st, recv_i64)
+    let w0 = ssa_ir_load(mut out, mut st, "sbca_w0", "i32", sp)
+    let w1 = ssa_emit_load_i32_at(mut out, mut st, sp, "4")
+    let kind = ssa_ir_bop(mut out, mut st, "sbca_kd", "and i32", w1, "805306368")
+    let is_norm = ssa_icmp(mut out, mut st, "sbca_kn", "eq", "i32", kind, "0")
+    let is_narrow = ssa_icmp(mut out, mut st, "sbca_nr", "sge", "i32", w0, "0")
+    let fn_ok = ssa_ir_and1(mut out, mut st, "sbca_fn", is_norm, is_narrow)
+    ssa_ir_cond_br(mut out, fn_ok, idx_l, slow_l)
+
+    ssa_ir_label(mut out, idx_l); st.cur_lbl = idx_l
+    let idx_i32 = ""
+    let idx_ok = ""
+    if a0_ty == "i32" {
+        idx_i32 = a0_nm.clone()
+        idx_ok = ssa_icmp(mut out, mut st, "sbca_ig", "sge", "i32", idx_i32, "0")
+    } else if a0_ty == "double" {
+        idx_i32 = ssa_ir_cvt(mut out, mut st, "sbca_fi", "fptosi double", a0_nm, "i32")
+        let back = ssa_ir_cvt(mut out, mut st, "sbca_bf", "sitofp i32", idx_i32, "double")
+        let exact = ssa_ir_bop(mut out, mut st, "sbca_ex", "fcmp oeq double", back, a0_nm)
+        let nn = ssa_icmp(mut out, mut st, "sbca_ig", "sge", "i32", idx_i32, "0")
+        idx_ok = ssa_ir_and1(mut out, mut st, "sbca_ik", exact, nn)
+    } else {
+        let a0_i64 = ssa_emit_box_expr(mut out, mut st, a0_nm, a0_ty)
+        let ihi = ssa_ir_lshr48(mut out, mut st, "sbca_ih", a0_i64)
+        idx_i32 = ssa_ir_cvt(mut out, mut st, "sbca_ix", "trunc i64", a0_i64, "i32")
+        idx_ok = ssa_icmp(mut out, mut st, "sbca_ii", "eq", "i64", ihi, "65528")
+    }
+    let slen = ssa_ir_bop(mut out, mut st, "sbca_ln", "and i32", w0, "2147483647")
+    let inb = ssa_icmp(mut out, mut st, "sbca_ib", "ult", "i32", idx_i32, slen)
+    let ok_idx = ssa_ir_and1(mut out, mut st, "sbca_oi", idx_ok, inb)
+    ssa_ir_cond_br(mut out, ok_idx, rd_l, slow_l)
+
+    ssa_ir_label(mut out, rd_l); st.cur_lbl = rd_l
+    let base = ssa_ir_gep_off(mut out, mut st, "sbca_bs", "i8", sp, "40")
+    let idx64 = ssa_ir_cvt(mut out, mut st, "sbca_i6", "zext i32", idx_i32, "i64")
+    let p8 = ssa_ir_gep_off(mut out, mut st, "sbca_p8", "i8", base, idx64)
+    let c8 = ssa_ir_load(mut out, mut st, "sbca_c8", "i8", p8)
+    let is_asc = ssa_icmp(mut out, mut st, "sbca_ia", "sge", "i8", c8, "0")
+    ssa_ir_cond_br(mut out, is_asc, wr_l, slow_l)
+
+    ssa_ir_label(mut out, wr_l); st.cur_lbl = wr_l
+    let (buf, cur_l) = ssa_sb_emit_ensure_cap(mut out, mut st, sb_ptr, "1", seq)
+    let dst_p = ssa_ir_gep_off(mut out, mut st, "sbca_dp", "i8", buf, cur_l)
+    out.push("  store i8 "); out.push(c8); out.push(", ptr "); out.push(dst_p); out.push(", align 1\n")
+    let nl = ssa_ir_bop(mut out, mut st, "sbca_nl", "add i64", cur_l, "1")
+    let lp_p = ssa_next_tmp(mut st, "sbca_lp")
+    out.push("  "); out.push(lp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 1\n")
+    out.push("  store i64 "); out.push(nl); out.push(", ptr "); out.push(lp_p); out.push(", align 8\n")
+    ssa_ir_br(mut out, join_l)
+
+    ssa_ir_label(mut out, slow_l); st.cur_lbl = slow_l
+    let (name_p, name_l) = ssa_emit_str_const_parts(mut out, mut st, name_id)
+    let argv_p = ssa_emit_argv_array(mut out, mut st, [arg0])
+    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+    let sv = ssa_emit_ic_call_site_raw(mut out, mut st, "sbca_sv", hfn, ssa_ir_u32_str(site_id), recv_i64, name_p, name_l, 1u64, argv_p)
+    ssa_emit_exc_check(mut out, mut st)
+    out.push("  call void @__jam_sb_append_jsval(ptr %ctx, ptr "); out.push(sb_ptr)
+    out.push(", i64 "); out.push(sv); out.push(")\n")
+    ssa_emit_exc_check(mut out, mut st)
+    ssa_ir_br(mut out, join_l)
+
+    ssa_ir_label(mut out, join_l); st.cur_lbl = join_l
+}
+
+/// Intercept instructions belonging to a fused `JamArena` string-builder family.
+/// Returns `true` when emitted/elided here.
+pub fn ssa_sb_maybe_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: SsaInst) -> bool {
+    let sp = st.sb_plan ?? { return false }
+    // Skip fused single-use `s.charAt(i)` (emitted inline at its builder append).
+    if ssa_inst_def(inst) is .Some(cd) && sp.consumed_charat.contains(cd) {
+        return true
+    }
+    match inst {
+        .ConstStr { dst, str_id } => {
+            if !sp.seed_vals.contains(dst) { return false }
+            let fid = sp.val_to_fam.lookup(dst) ?? { return false }
+            let sb_ptr = ssa_sb_slot_name(fid)
+            ssa_record_val(mut st, dst, ssa_inst_typed_val(inst), "{ ptr, i64 }")
+            ssa_sb_emit_reset_len(mut out, mut st, sb_ptr)
+            if str_id < st.strings.len() {
+                let lit = st.strings[str_id]
+                if !lit.is_empty() {
+                    if ssa_sb_is_pure_ascii(lit) {
+                        ssa_sb_emit_append_ascii_lit(mut out, mut st, sb_ptr, lit)
+                    } else {
+                        let (p, l) = ssa_emit_str_const_parts(mut out, mut st, str_id)
+                        out.push("  call void @__jam_sb_append_bytes(ptr %ctx, ptr "); out.push(sb_ptr)
+                        out.push(", ptr "); out.push(p); out.push(", i64 "); out.push(l); out.push(")\n")
+                        ssa_emit_exc_check(mut out, mut st)
+                    }
+                }
+            }
+            ssa_emit_assign_from(mut out, mut st, dst, "{ ptr, i64 }", "zeroinitializer")
+            true
+        },
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if intrinsic_id == SSA_INTR_STR_CAT && sp.seed_vals.contains(dst) {
+                let fid = sp.val_to_fam.lookup(dst) ?? { return false }
+                let sb_ptr = ssa_sb_slot_name(fid)
+                let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
+                ssa_record_val(mut st, dst, tv, dst_ty)
+                ssa_sb_emit_reset_len(mut out, mut st, sb_ptr)
+                for a in args {
+                    ssa_sb_emit_append_val(mut out, mut st, f, sb_ptr, a)
+                }
+                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+                return true
+            }
+            if intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() >= 2u64 {
+                let fid = sp.val_to_fam.lookup(args[0]) ?? { return false }
+                let sb_ptr = ssa_sb_slot_name(fid)
+                let dst_ty = ssa_llvm_ty(tv.ty, tv.prov, tv.rc, st.rep)
+                ssa_record_val(mut st, dst, tv, dst_ty)
+                if args.len() == 2u64 && sp.charat_info.lookup(args[1]) is .Some((site_id, recv, name_id, arg0)) {
+                    ssa_sb_emit_charat_append(mut out, mut st, sb_ptr, site_id, recv, name_id, arg0)
+                } else {
+                    for ai in 1u64..args.len() {
+                        ssa_sb_emit_append_val(mut out, mut st, f, sb_ptr, args[ai])
+                    }
+                }
+                ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Materialize a fused `JamArena` string builder ONCE at function exit.
+pub fn ssa_sb_emit_materialize(mut out: str, mut st: SsaEmitFnState, fid: u32, rty: str) -> str {
+    let sb_ptr = ssa_sb_slot_name(fid)
+    let bp_p = ssa_next_tmp(mut st, "sbm_bp")
+    let lp_p = ssa_next_tmp(mut st, "sbm_lp")
+    out.push("  "); out.push(bp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 0\n")
+    out.push("  "); out.push(lp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 1\n")
+    let buf = ssa_ir_load(mut out, mut st, "sbm_b", "ptr", bp_p)
+    let len = ssa_ir_load(mut out, mut st, "sbm_l", "i64", lp_p)
+    if rty == "{ ptr, i64 }" {
+        return ssa_ir_insert_str(mut out, mut st, "sbm_p", buf, len)
+    }
+    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
+    let boxed = ssa_ir_call_ctx_str(mut out, mut st, "sbm_s", bfn, buf, len)
+    ssa_emit_coerce(mut out, mut st, boxed, "i64", rty)
+}
+
+/// Emit per-module internal `JamArena` string-builder helpers (only when referenced).
+/// Zero undefined symbols; dispatches solely through `%ctx->api` vtable slots.
+pub fn ssa_emit_sb_helpers(mut out: str) {
+    ssa_ir_emit_cstr(mut out, ".sb_oom_msg", "RangeError: string OOM")
+    out.push("define internal i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %add) #0 {\nentry:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%buf = load ptr, ptr %bp_p, align 8\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ugt i64 %add, 16777216\n%o1 = icmp ugt i64 %len, 16777216\n%oa = or i1 %o0, %o1\n%rm = sub i64 16777216, %len\n%o2 = icmp ugt i64 %add, %rm\n%ov = or i1 %oa, %o2\nbr i1 %ov, label %oom, label %calc\ncalc:\n%need = add i64 %len, %add\n%dbl = shl i64 %cap, 1\n%g0 = icmp ugt i64 %dbl, 64\n%c1 = select i1 %g0, i64 %dbl, i64 64\n%g1 = icmp ugt i64 %c1, %need\n%nc = select i1 %g1, i64 %c1, i64 %need\n%gl = icmp ugt i64 %nc, 16777216\n%fc = select i1 %gl, i64 %need, i64 %nc\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 2\n%fn = load ptr, ptr %fp, align 8\n%nb = call ptr %fn(ptr %ar, i64 %fc, i64 1)\n%ok = icmp ne ptr %nb, null\nbr i1 %ok, label %ci, label %oom\nci:\n%ho = icmp ne i64 %len, 0\nbr i1 %ho, label %cp, label %dn\ncp:\n%i = phi i64 [ 0, %ci ], [ %ni, %cp ]\n%sp = getelementptr inbounds i8, ptr %buf, i64 %i\n%dp = getelementptr inbounds i8, ptr %nb, i64 %i\n%b = load i8, ptr %sp, align 1\nstore i8 %b, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %len\nbr i1 %mo, label %cp, label %dn\ndn:\nstore ptr %nb, ptr %bp_p, align 8\nstore i64 %fc, ptr %cp_p, align 8\nret i1 true\noom:\n%a2p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%a2 = load ptr, ptr %a2p, align 8, !invariant.load !{}\n%tp = getelementptr inbounds %JamHostApi, ptr %a2, i32 0, i32 11\n%tf = load ptr, ptr %tp, align 8\ncall void %tf(ptr %ctx, ptr @.sb_oom_msg, i64 22)\nret i1 false\n}\n\n")
+    out.push("define internal void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %src, i64 %slen) #0 {\nentry:\n%nz = icmp ne i64 %slen, 0\nbr i1 %nz, label %go, label %done\ngo:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%buf0 = load ptr, ptr %bp_p, align 8\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %len, %cap\n%rm = sub i64 %cap, %len\n%o1 = icmp ule i64 %slen, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %chk, label %gr\ngr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %slen)\nbr i1 %gok, label %chk, label %done\nchk:\n%buf = load ptr, ptr %bp_p, align 8\n%a3 = icmp uge i64 %len, 3\n%c3 = icmp uge i64 %slen, 3\n%b3 = and i1 %a3, %c3\nbr i1 %b3, label %bc, label %ci\nbc:\n%lo = sub i64 %len, 3\n%ap3 = getelementptr inbounds i8, ptr %buf, i64 %lo\n%ab = load i8, ptr %ap3, align 1\n%cb = load i8, ptr %src, align 1\n%ae = icmp eq i8 %ab, -19\n%ce = icmp eq i8 %cb, -19\n%mm = and i1 %ae, %ce\nbr i1 %mm, label %w8, label %ci\nw8:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%wfp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 43\n%wfn = load ptr, ptr %wfp, align 8\n%wrc = call i32 %wfn(ptr %ctx, i32 16, double 0.0, ptr %ap3, i64 3, ptr %src, i64 3, ptr null, i64 0, ptr %op, ptr %ol)\n%wok = icmp sge i32 %wrc, 0\nbr i1 %wok, label %w8_cp, label %done\nw8_cp:\n%wmp = load ptr, ptr %op, align 8\n%wml = load i64, ptr %ol, align 8\n%wmn = icmp ne i64 %wml, 0\nbr i1 %wmn, label %w8_l, label %w8_t0\nw8_l:\n%wi = phi i64 [ 0, %w8_cp ], [ %wni, %w8_l ]\n%wsp = getelementptr inbounds i8, ptr %wmp, i64 %wi\n%wdp = getelementptr inbounds i8, ptr %ap3, i64 %wi\n%wb = load i8, ptr %wsp, align 1\nstore i8 %wb, ptr %wdp, align 1\n%wni = add i64 %wi, 1\n%wmo = icmp ult i64 %wni, %wml\nbr i1 %wmo, label %w8_l, label %w8_t0\nw8_t0:\n%tl0 = add i64 %lo, %wml\n%ts = sub i64 %slen, 3\n%th = icmp ne i64 %ts, 0\nbr i1 %th, label %w8_tl, label %w8_dn\nw8_tl:\n%ti = phi i64 [ 0, %w8_t0 ], [ %tni, %w8_tl ]\n%tso = add i64 %ti, 3\n%tsp = getelementptr inbounds i8, ptr %src, i64 %tso\n%tdo = add i64 %tl0, %ti\n%tdp = getelementptr inbounds i8, ptr %buf, i64 %tdo\n%tb = load i8, ptr %tsp, align 1\nstore i8 %tb, ptr %tdp, align 1\n%tni = add i64 %ti, 1\n%tmo = icmp ult i64 %tni, %ts\nbr i1 %tmo, label %w8_tl, label %w8_dn\nw8_dn:\n%wnl = add i64 %tl0, %ts\nstore i64 %wnl, ptr %lp_p, align 8\nret void\nci:\n%i = phi i64 [ 0, %chk ], [ 0, %bc ], [ %ni, %ci ]\n%sp = getelementptr inbounds i8, ptr %src, i64 %i\n%do = add i64 %len, %i\n%dp = getelementptr inbounds i8, ptr %buf, i64 %do\n%b = load i8, ptr %sp, align 1\nstore i8 %b, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %slen\nbr i1 %mo, label %ci, label %dn\ndn:\n%nl = add i64 %len, %slen\nstore i64 %nl, ptr %lp_p, align 8\nbr label %done\ndone:\nret void\n}\n\n")
+    out.push("define internal void @__jam_sb_append_jsval(ptr %ctx, ptr %sb, i64 %val) #0 {\nentry:\n%hi = lshr i64 %val, 48\n%is_s = icmp eq i64 %hi, 65523\nbr i1 %is_s, label %chk_f, label %slow\nchk_f:\n%mp = and i64 %val, 281474976710655\n%sp = inttoptr i64 %mp to ptr\n%w0 = load i32, ptr %sp, align 4\n%w1p = getelementptr inbounds i8, ptr %sp, i64 4\n%w1 = load i32, ptr %w1p, align 4\n%kd = and i32 %w1, 805306368\n%kn = icmp eq i32 %kd, 0\n%nr = icmp sge i32 %w0, 0\n%fk = and i1 %kn, %nr\nbr i1 %fk, label %fast, label %slow\nfast:\n%sl32 = and i32 %w0, 2147483647\n%sl = zext i32 %sl32 to i64\n%nz = icmp ne i64 %sl, 0\nbr i1 %nz, label %f_cap, label %done\nf_cap:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %len, %cap\n%rm = sub i64 %cap, %len\n%o1 = icmp ule i64 %sl, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %f_go, label %f_gr\nf_gr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %sl)\nbr i1 %gok, label %f_go, label %done\nf_go:\n%buf = load ptr, ptr %bp_p, align 8\n%base = getelementptr inbounds i8, ptr %sp, i64 40\nbr label %f_lp\nf_lp:\n%i = phi i64 [ 0, %f_go ], [ %ni, %f_nx ]\n%csp = getelementptr inbounds i8, ptr %base, i64 %i\n%cb = load i8, ptr %csp, align 1\n%asc = icmp sge i8 %cb, 0\nbr i1 %asc, label %f_nx, label %slow\nf_nx:\n%do = add i64 %len, %i\n%dp = getelementptr inbounds i8, ptr %buf, i64 %do\nstore i8 %cb, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %sl\nbr i1 %mo, label %f_lp, label %f_dn\nf_dn:\n%nl = add i64 %len, %sl\nstore i64 %nl, ptr %lp_p, align 8\nret void\nslow:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 15\n%fn = load ptr, ptr %fp, align 8\ncall void %fn(ptr %ctx, i64 %val, ptr %op, ptr %ol)\n%ep = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%ev = load i32, ptr %ep, align 4\n%eh = icmp ne i32 %ev, 0\nbr i1 %eh, label %done, label %s_ap\ns_ap:\n%sptr = load ptr, ptr %op, align 8\n%slen = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %sptr, i64 %slen)\nbr label %done\ndone:\nret void\n}\n\n")
+}

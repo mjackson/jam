@@ -1200,7 +1200,17 @@ priv fn opt_codecs_regex_func(
     }
 }
 
-// ---- Pass 3: Chained string-builder fusion & loop-accumulated `out += chunk` ----
+// ---- Pass 3: Chained string-builder fusion & generalized linear builder families ----
+
+pub struct OptSbFamily {
+    pub id: u32
+    pub seed_val: u64
+    pub acc_set: Set<u64>
+    pub append_insts: Vec<(u64, u64)>
+    pub in_loop_appends: u64
+    pub first_loop_hdr_bb: u64
+    pub first_acc_param: u64
+}
 
 priv fn c_is_safe_str_operand(tv: SsaTypedVal) -> bool {
     tv.prov == .Proven && (tv.ty == .Str || tv.ty == .I32 || tv.ty == .F64 || tv.ty == .Bool)
@@ -1225,6 +1235,568 @@ priv fn c_str_cat_args(inst: SsaInst, val_tv: Map<u64, SsaTypedVal>) -> Option<(
             .None
         },
         _ => .None,
+    }
+}
+
+priv fn c_sb_is_str_root(
+    val: u64,
+    const_strs: Set<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    def_inst_map: Map<u64, (u64, u64)>,
+    f: SsaFunc,
+    depth: u32,
+) -> bool {
+    if depth > 16u32 { return false }
+    if const_strs.contains(val) { return true }
+    if val_tv.lookup(val) is .Some(tv) && tv.ty == .Str && tv.prov == .Proven {
+        return true
+    }
+    if def_inst_map.lookup(val) is .Some((bi, ii)) {
+        match f.blocks[bi].insts[ii] {
+            .IntrinsicCall { intrinsic_id, .. } => {
+                if intrinsic_id == SSA_INTR_STR_CAT { return true }
+            },
+            .BinOp { op: .Add, lhs, .. } => {
+                return c_sb_is_str_root(lhs, const_strs, val_tv, def_inst_map, f, depth + 1u32)
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn c_sb_as_append(inst: SsaInst, is_emit_mode: bool) -> Option<(u64, Vec<u64>, SsaTypedVal)> {
+    match inst {
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() >= 2 {
+                return .Some((dst, args.clone(), tv))
+            }
+            if !is_emit_mode && intrinsic_id == SSA_INTR_STR_CAT && args.len() >= 2 {
+                return .Some((dst, args.clone(), tv))
+            }
+            .None
+        },
+        .BinOp { dst, op: .Add, lhs, rhs, tv } => {
+            if !is_emit_mode {
+                return .Some((dst, [lhs, rhs], tv))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv struct CSbPredEdge {
+    pred_bi: u64
+    args: Vec<u64>
+}
+
+priv fn c_sb_push_edge_args(
+    mut preds: Vec<Vec<CSbPredEdge>>,
+    bb_idx_by_id: Map<u64, u64>,
+    pred_bi: u64,
+    tgt_id: u64,
+    args: [u64],
+) {
+    if bb_idx_by_id.lookup(tgt_id) is .Some(tbi) {
+        let copy: Vec<u64> = Vec.with_capacity(args.len())
+        for a in args { copy.push(a) }
+        preds[tbi].push(CSbPredEdge { pred_bi, args: move copy })
+    }
+}
+
+priv fn c_sb_edge_targets_acc(
+    f: SsaFunc,
+    bb_idx_by_id: Map<u64, u64>,
+    tgt_id: u64,
+    args: [u64],
+    live_in_t: Set<u64>,
+    acc_set: Set<u64>,
+    mut out: Set<u64>,
+) {
+    if bb_idx_by_id.lookup(tgt_id) is .Some(tbi) {
+        let params = f.blocks[tbi].params
+        for pi in 0..params.len() {
+            let pv = params[pi].val
+            if live_in_t.contains(pv) && pi < args.len() && acc_set.contains(args[pi]) {
+                out.insert(args[pi])
+            }
+        }
+        for lv in live_in_t.items_view() {
+            let is_param = for p in params {
+                if p.val == lv { break true }
+            } else { false }
+            if !is_param && acc_set.contains(lv) {
+                out.insert(lv)
+            }
+        }
+    }
+}
+
+/// Backward liveness linearity check: proves at most ONE value in `acc_set` is
+/// live at any program point, so mutating a single `JamArena` buffer in place
+/// is observationally identical to immutable string concatenation.
+priv fn c_sb_check_linear(
+    f: SsaFunc,
+    bb_idx_by_id: Map<u64, u64>,
+    acc_set: Set<u64>,
+) -> bool {
+    let nb = f.blocks.len()
+    let live_in: Vec<Set<u64>> = []
+    let live_out: Vec<Set<u64>> = []
+    let param_acc_count: Vec<u64> = []
+    for bi in 0..nb {
+        live_in.push(Set.new())
+        live_out.push(Set.new())
+        let pc: u64 = 0u64
+        for p in f.blocks[bi].params {
+            if acc_set.contains(p.val) { pc += 1u64 }
+        }
+        if pc > 1u64 { return false }
+        param_acc_count.push(pc)
+    }
+    let iter: u32 = 0u32
+    let changed = true
+    while changed && iter < 64u32 {
+        changed = false
+        iter += 1u32
+        let bi = nb
+        while bi > 0u64 {
+            bi -= 1u64
+            let b = f.blocks[bi]
+            let new_out: Set<u64> = Set.new()
+            match b.term {
+                .Br { target, args } => {
+                    if bb_idx_by_id.lookup(target) is .Some(tbi) {
+                        c_sb_edge_targets_acc(f, bb_idx_by_id, target, args, live_in[tbi], acc_set, mut new_out)
+                    }
+                },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if bb_idx_by_id.lookup(then_bb) is .Some(tbi) {
+                        c_sb_edge_targets_acc(f, bb_idx_by_id, then_bb, then_args, live_in[tbi], acc_set, mut new_out)
+                    }
+                    if bb_idx_by_id.lookup(else_bb) is .Some(ebi) {
+                        c_sb_edge_targets_acc(f, bb_idx_by_id, else_bb, else_args, live_in[ebi], acc_set, mut new_out)
+                    }
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for sc in cases {
+                        if bb_idx_by_id.lookup(sc.target) is .Some(sbi) {
+                            c_sb_edge_targets_acc(f, bb_idx_by_id, sc.target, sc.args, live_in[sbi], acc_set, mut new_out)
+                        }
+                    }
+                    if bb_idx_by_id.lookup(default_bb) is .Some(dbi) {
+                        c_sb_edge_targets_acc(f, bb_idx_by_id, default_bb, default_args, live_in[dbi], acc_set, mut new_out)
+                    }
+                },
+                .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    if bb_idx_by_id.lookup(normal_bb) is .Some(nbi) {
+                        c_sb_edge_targets_acc(f, bb_idx_by_id, normal_bb, normal_args, live_in[nbi], acc_set, mut new_out)
+                    }
+                    if bb_idx_by_id.lookup(unwind_bb) is .Some(ubi) {
+                        c_sb_edge_targets_acc(f, bb_idx_by_id, unwind_bb, unwind_args, live_in[ubi], acc_set, mut new_out)
+                    }
+                },
+                .Ret { val } => {
+                    if val is .Some(rv) && acc_set.contains(rv) {
+                        new_out.insert(rv)
+                    }
+                },
+                _ => {},
+            }
+            if new_out.len() > 1u64 { return false }
+            let live = new_out.clone()
+            let ii = b.insts.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let inst = b.insts[ii]
+                if ssa_inst_def(inst) is .Some(d) && acc_set.contains(d) {
+                    live.remove(d)
+                    if !live.is_empty() { return false }
+                }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if acc_set.contains(u) {
+                        live.insert(u)
+                    }
+                }
+                if live.len() > 1u64 { return false }
+            }
+            for p in b.params {
+                if acc_set.contains(p.val) {
+                    live.remove(p.val)
+                }
+            }
+            if param_acc_count[bi] > 0u64 && !live.is_empty() { return false }
+            if live.len() > 1u64 { return false }
+            if new_out.len() != live_out[bi].len() || live.len() != live_in[bi].len() {
+                changed = true
+            } else {
+                for x in new_out.items_view() { if !live_out[bi].contains(x) { changed = true; break } }
+                if !changed {
+                    for x in live.items_view() { if !live_in[bi].contains(x) { changed = true; break } }
+                }
+            }
+            live_out[bi] = move new_out
+            live_in[bi] = move live
+        }
+    }
+    if changed { return false }
+    true
+}
+
+priv fn c_sb_check_term_edge(
+    f: SsaFunc,
+    bb_idx_by_id: Map<u64, u64>,
+    rc_touched: Set<u64>,
+    v: u64,
+    tgt_id: u64,
+    args: [u64],
+    mut acc_set: Set<u64>,
+    mut worklist: Vec<u64>,
+    mut param_defs: Vec<(u64, u64)>,
+) -> bool {
+    let tbi = bb_idx_by_id.lookup(tgt_id) ?? { return false }
+    let params = f.blocks[tbi].params
+    for pi in 0..args.len() {
+        if args[pi] != v { continue }
+        if pi >= params.len() { return false }
+        let p = params[pi]
+        if rc_touched.contains(p.val) { return false }
+        if p.ty != .Str && p.ty != .Dynamic { return false }
+        if !acc_set.contains(p.val) {
+            acc_set.insert(p.val)
+            worklist.push(p.val)
+            param_defs.push((tbi, pi))
+        }
+    }
+    true
+}
+
+/// Discover all disjoint, strictly linear `JamArena` string-builder families in `f`.
+/// When `is_emit_mode` is true, only follows `SSA_INTR_STR_BUILDER_APPEND` edges and
+/// requires at least one `SSA_INTR_STR_BUILDER_APPEND` in the family.
+pub fn c_sb_find_families(f: SsaFunc, is_emit_mode: bool) -> Vec<OptSbFamily> {
+    let val_tv = c_collect_val_tvs(f)
+    let (_, rc_touched) = c_count_uses(f)
+    let nb = f.blocks.len()
+    let bb_idx_by_id: Map<u64, u64> = Map.new()
+    for bi in 0..nb { bb_idx_by_id.insert(f.blocks[bi].id, bi) }
+
+    // Pre-index loops (only needed for opt heuristic).
+    let loop_hdr_by_bb: Map<u64, u64> = Map.new()
+    let in_loop_bb: Set<u64> = Set.new()
+    if !is_emit_mode {
+        let cfg = opt_cfg_build(f)
+        let loops = opt_cfg_find_natural_loops(cfg)
+        for lp in loops {
+            if lp.header_idx < nb {
+                let hid = f.blocks[lp.header_idx].id
+                for lbi in lp.body_idxs {
+                    in_loop_bb.insert(lbi)
+                    if loop_hdr_by_bb.lookup(lbi).is_none() {
+                        loop_hdr_by_bb.insert(lbi, hid)
+                    }
+                }
+            }
+        }
+    }
+
+    // Build preds, const_strs, def_inst_map, inst_uses, term_uses.
+    let preds: Vec<Vec<CSbPredEdge>> = []
+    for _ in 0..nb { preds.push([]) }
+    let const_strs: Set<u64> = Set.new()
+    let def_inst_map: Map<u64, (u64, u64)> = Map.new()
+    let inst_uses_map: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let term_uses_map: Map<u64, Vec<u64>> = Map.new()
+    let seeds: Vec<u64> = []
+    let has_any_sb_intr = false
+
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        for ii in 0..b.insts.len() {
+            let inst = b.insts[ii]
+            if ssa_inst_def(inst) is .Some(d) {
+                def_inst_map.insert(d, (bi, ii))
+            }
+            match inst {
+                .ConstStr { dst, .. } => {
+                    const_strs.insert(dst)
+                    if !rc_touched.contains(dst) { seeds.push(dst) }
+                },
+                .IntrinsicCall { dst, intrinsic_id, tv, .. } => {
+                    if intrinsic_id == SSA_INTR_STR_BUILDER_APPEND { has_any_sb_intr = true }
+                    if intrinsic_id == SSA_INTR_STR_CAT && tv.ty == .Str && tv.prov == .Proven && !rc_touched.contains(dst) {
+                        seeds.push(dst)
+                    }
+                },
+                _ => {},
+            }
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            let seen_u: Set<u64> = Set.new()
+            for u in uses {
+                if !seen_u.contains(u) {
+                    seen_u.insert(u)
+                    let lst = inst_uses_map.lookup(u) ?? []
+                    lst.push((bi, ii))
+                    inst_uses_map.insert(u, move lst)
+                }
+            }
+        }
+        match b.term {
+            .Br { target, args } => c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, target, args),
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, then_bb, then_args)
+                c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, else_bb, else_args)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases { c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, sc.target, sc.args) }
+                c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, default_bb, default_args)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, normal_bb, normal_args)
+                c_sb_push_edge_args(mut preds, bb_idx_by_id, bi, unwind_bb, unwind_args)
+            },
+            _ => {},
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        let seen_t: Set<u64> = Set.new()
+        for u in tuses {
+            if !seen_t.contains(u) {
+                seen_t.insert(u)
+                let lst = term_uses_map.lookup(u) ?? []
+                lst.push(bi)
+                term_uses_map.insert(u, move lst)
+            }
+        }
+    }
+    if is_emit_mode && !has_any_sb_intr { return [] }
+
+    let out: Vec<OptSbFamily> = []
+    let claimed: Set<u64> = Set.new()
+    for seed in seeds {
+        if claimed.contains(seed) { continue }
+        let acc_set: Set<u64> = Set.new()
+        acc_set.insert(seed)
+        let worklist: Vec<u64> = [seed]
+        let param_defs: Vec<(u64, u64)> = []
+        let append_insts: Vec<(u64, u64)> = []
+        let seen_appends: Set<u64> = Set.new()
+        let valid = true
+        let has_sb_intr = false
+        let in_loop_appends: u64 = 0u64
+        let first_loop_hdr: u64 = 0u64
+        let first_acc_param: u64 = seed
+
+        while !worklist.is_empty() && valid {
+            if acc_set.len() > 64u64 { valid = false; break }
+            let v = worklist.pop() ?? break
+            if inst_uses_map.lookup(v) is .Some(ius) {
+                for (ubi, uii) in ius {
+                    let inst = f.blocks[ubi].insts[uii]
+                    if c_sb_as_append(inst, is_emit_mode) is .Some((dst, args, _)) {
+                        if args[0] != v { valid = false; break }
+                        let self_alias = false
+                        for ai in 1u64..args.len() {
+                            if args[ai] == v { self_alias = true; break }
+                        }
+                        if self_alias || rc_touched.contains(dst) { valid = false; break }
+                        if inst is .IntrinsicCall { intrinsic_id, .. } && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND {
+                            has_sb_intr = true
+                        }
+                        if !seen_appends.contains(dst) {
+                            seen_appends.insert(dst)
+                            append_insts.push((ubi, uii))
+                            if in_loop_bb.contains(ubi) {
+                                in_loop_appends += 1u64
+                                if first_loop_hdr == 0u64 {
+                                    first_loop_hdr = loop_hdr_by_bb.lookup(ubi) ?? f.blocks[ubi].id
+                                }
+                            }
+                        }
+                        if !acc_set.contains(dst) {
+                            acc_set.insert(dst)
+                            worklist.push(dst)
+                        }
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+            }
+            if !valid { break }
+            if term_uses_map.lookup(v) is .Some(tus) {
+                for tbi in tus {
+                    match f.blocks[tbi].term {
+                        .Ret { val } => {
+                            if val != .Some(v) { valid = false; break }
+                        },
+                        .Br { target, args } => {
+                            if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, target, args, mut acc_set, mut worklist, mut param_defs) {
+                                valid = false; break
+                            }
+                        },
+                        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                            if cond == v { valid = false; break }
+                            if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, then_bb, then_args, mut acc_set, mut worklist, mut param_defs) {
+                                valid = false; break
+                            }
+                            if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, else_bb, else_args, mut acc_set, mut worklist, mut param_defs) {
+                                valid = false; break
+                            }
+                        },
+                        .Switch { val, cases, default_bb, default_args } => {
+                            if val == v { valid = false; break }
+                            for sc in cases {
+                                if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, sc.target, sc.args, mut acc_set, mut worklist, mut param_defs) {
+                                    valid = false; break
+                                }
+                            }
+                            if !valid { break }
+                            if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, default_bb, default_args, mut acc_set, mut worklist, mut param_defs) {
+                                valid = false; break
+                            }
+                        },
+                        .Invoke { args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                            for ia in args { if ia == v { valid = false; break } }
+                            if !valid { break }
+                            if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, normal_bb, normal_args, mut acc_set, mut worklist, mut param_defs) {
+                                valid = false; break
+                            }
+                            if !c_sb_check_term_edge(f, bb_idx_by_id, rc_touched, v, unwind_bb, unwind_args, mut acc_set, mut worklist, mut param_defs) {
+                                valid = false; break
+                            }
+                        },
+                        .Throw { .. } | .Unreachable => { valid = false; break },
+                    }
+                }
+            }
+        }
+        if !valid { continue }
+        // Require non-trivial builder benefit.
+        if is_emit_mode {
+            if !has_sb_intr || append_insts.is_empty() { continue }
+        } else {
+            if in_loop_appends == 0u64 && append_insts.len() < 2u64 { continue }
+        }
+        // Reject if any append argument in `args[1..]` aliases another value in `acc_set`.
+        for (abi, aii) in append_insts {
+            if c_sb_as_append(f.blocks[abi].insts[aii], is_emit_mode) is .Some((_, args, _)) {
+                for ai in 1u64..args.len() {
+                    if acc_set.contains(args[ai]) { valid = false; break }
+                }
+            }
+            if !valid { break }
+        }
+        if !valid { continue }
+        // Every predecessor edge into every param in `acc_set` must come from `acc_set`.
+        for (pbi, pi) in param_defs {
+            let pval = f.blocks[pbi].params[pi].val
+            if first_acc_param == seed { first_acc_param = pval }
+            for pe in preds[pbi] {
+                if pi >= pe.args.len() || !acc_set.contains(pe.args[pi]) {
+                    valid = false
+                    break
+                }
+            }
+            if !valid { break }
+        }
+        if !valid { continue }
+        // Ensure disjointness with previously claimed families.
+        for x in acc_set.items_view() {
+            if claimed.contains(x) { valid = false; break }
+        }
+        if !valid { continue }
+        // Exact backward liveness linearity check.
+        if !c_sb_check_linear(f, bb_idx_by_id, acc_set) { continue }
+        for x in acc_set.items_view() { claimed.insert(x) }
+        out.push(OptSbFamily {
+            id: out.len().to_u32(),
+            seed_val: seed,
+            acc_set: move acc_set,
+            append_insts: move append_insts,
+            in_loop_appends,
+            first_loop_hdr_bb: first_loop_hdr,
+            first_acc_param,
+        })
+    }
+    let _ = val_tv
+    move out
+}
+
+priv fn c_sb_flatten_rhs(
+    f: SsaFunc,
+    bi: u64,
+    rhs: u64,
+    const_strs: Set<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    use_counts: Map<u64, u64>,
+    rc_touched: Set<u64>,
+    def_inst_map: Map<u64, (u64, u64)>,
+    acc_set: Set<u64>,
+    max_more: u64,
+    mut out_args: Vec<u64>,
+    mut drop_set: Set<u64>,
+) {
+    let cur_args: Vec<u64> = []
+    let cur_drops: Vec<u64> = []
+    let cur = rhs
+    let ok = true
+    while ok && cur_args.len() + 2u64 <= max_more {
+        if acc_set.contains(cur) || rc_touched.contains(cur) { break }
+        if (use_counts.lookup(cur) ?? 0u64) != 1u64 { break }
+        let (dbi, dii) = def_inst_map.lookup(cur) ?? { break }
+        if dbi != bi { break }
+        match f.blocks[bi].insts[dii] {
+            .IntrinsicCall { intrinsic_id, args, .. } => {
+                if intrinsic_id == SSA_INTR_STR_CAT && args.len() >= 1 && cur_args.len() + args.len() <= max_more {
+                    let any_acc = for a in args { if acc_set.contains(a) { break true } } else { false }
+                    if any_acc { break }
+                    let ki = args.len()
+                    while ki > 0u64 {
+                        ki -= 1u64
+                        cur_args.push(args[ki])
+                    }
+                    cur_drops.push(dii)
+                    ok = false
+                } else {
+                    break
+                }
+            },
+            .BinOp { op: .Add, lhs, rhs: brhs, .. } => {
+                if acc_set.contains(brhs) || !c_sb_is_str_root(lhs, const_strs, val_tv, def_inst_map, f, 0u32) {
+                    break
+                }
+                cur_args.push(brhs)
+                cur_drops.push(dii)
+                cur = lhs
+            },
+            _ => { break },
+        }
+    }
+    if cur_drops.is_empty() {
+        out_args.push(rhs)
+        return
+    }
+    if ok {
+        if acc_set.contains(cur) {
+            out_args.push(rhs)
+            return
+        }
+        cur_args.push(cur)
+    }
+    if cur_args.len() > max_more {
+        out_args.push(rhs)
+        return
+    }
+    for dii in cur_drops { drop_set.insert(dii) }
+    let ci = cur_args.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        out_args.push(cur_args[ci])
     }
 }
 
@@ -1270,14 +1842,12 @@ priv fn opt_codecs_str_func(mut f: SsaFunc, mut plan: OptCodecsPlan) {
                 }
                 def_args.insert(dst, merged.clone())
                 def_idx.insert(dst, ii)
-                if did_fuse || (new_insts[ii] is .BinOp { .. }) {
-                    if did_fuse {
-                        new_insts[ii] = .IntrinsicCall {
-                            dst,
-                            intrinsic_id: SSA_INTR_STR_CAT,
-                            args: move merged,
-                            tv,
-                        }
+                if did_fuse {
+                    new_insts[ii] = .IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_STR_CAT,
+                        args: move merged,
+                        tv,
                     }
                 }
             }
@@ -1293,129 +1863,65 @@ priv fn opt_codecs_str_func(mut f: SsaFunc, mut plan: OptCodecsPlan) {
         }
     }
 
-    // 3b. Detect & rewrite loop-accumulated `out += chunk` onto `SSA_INTR_STR_BUILDER_APPEND`.
-    let cfg = opt_cfg_build(f)
-    let loops = opt_cfg_find_natural_loops(cfg)
-    let (_, post_rc) = c_count_uses(f)
+    // 3b. Detect & rewrite generalized linear string-builder families (multi-branch
+    // loops, sequential multi-loop accumulators, and early-exit `return html + "/>"`).
+    let fams = c_sb_find_families(f, false)
+    if fams.is_empty() { return }
     let post_tv = c_collect_val_tvs(f)
-    for lp in loops {
-        let hdr_bi = lp.header_idx
-        if hdr_bi >= f.blocks.len() { continue }
-        let hdr_id = f.blocks[hdr_bi].id
-        for pi in 0..f.blocks[hdr_bi].params.len() {
-            let p = f.blocks[hdr_bi].params[pi]
-            if p.ty != .Str || p.prov != .Proven || post_rc.contains(p.val) { continue }
-            // Find unique in-loop concat instruction using `p.val` as its first argument
-            // that feeds every back-edge to `hdr_id` for parameter `pi`.
-            let append_loc: Option<(u64, u64, u64)> = .None // (bi, ii, dst)
-            let ok = true
-            let in_loop_uses: u64 = 0u64
-            for lbi in lp.body_idxs {
-                for ii in 0..f.blocks[lbi].insts.len() {
-                    let inst = f.blocks[lbi].insts[ii]
-                    let uses: Vec<u64> = []
-                    ssa_inst_uses(inst, mut uses)
-                    let hits: u64 = 0u64
-                    for u in uses {
-                        if u == p.val { hits += 1u64 }
-                    }
-                    if hits == 0u64 { continue }
-                    in_loop_uses += hits
-                    if hits == 1u64 && append_loc is .None {
-                        if c_str_cat_args(inst, post_tv) is .Some((dst, args, _)) {
-                            if args.len() >= 2 && args[0] == p.val && !post_rc.contains(dst) {
-                                append_loc = .Some((lbi, ii, dst))
-                                continue
-                            }
-                        }
-                    }
-                    ok = false
+    let (post_uses, post_rc) = c_count_uses(f)
+    let const_strs: Set<u64> = Set.new()
+    let def_inst_map: Map<u64, (u64, u64)> = Map.new()
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if ssa_inst_def(inst) is .Some(d) { def_inst_map.insert(d, (bi, ii)) }
+            if inst is .ConstStr { dst, .. } { const_strs.insert(dst) }
+        }
+    }
+    let drop_by_bb: Map<u64, Set<u64>> = Map.new()
+    for fam in fams {
+        let total_terms: u32 = 0u32
+        for (abi, aii) in fam.append_insts {
+            let inst = f.blocks[abi].insts[aii]
+            if c_sb_as_append(inst, false) is .Some((dst, args, tv)) {
+                let flat: Vec<u64> = [args[0]]
+                let ds = drop_by_bb.lookup(abi) ?? Set.new()
+                for ai in 1u64..args.len() {
+                    let rem = if CODEC_STR_CHAIN_MAX_TERMS > flat.len() { CODEC_STR_CHAIN_MAX_TERMS - flat.len() } else { 0u64 }
+                    if rem == 0u64 { break }
+                    c_sb_flatten_rhs(f, abi, args[ai], const_strs, post_tv, post_uses, post_rc, def_inst_map, fam.acc_set, rem, mut flat, mut ds)
                 }
-                let tuses: Vec<u64> = []
-                ssa_term_uses(f.blocks[lbi].term, mut tuses)
-                for u in tuses {
-                    if u == p.val { ok = false }
-                }
-            }
-            if !ok || in_loop_uses != 1u64 { continue }
-            let (abi, aii, adst) = append_loc ?? { continue }
-            let back_ok = false
-            let all_back_match = true
-            for lbi in lp.body_idxs {
-                match f.blocks[lbi].term {
-                    .Br { target, args } => {
-                        if target == hdr_id {
-                            if pi < args.len() && args[pi] == adst { back_ok = true } else { all_back_match = false }
-                        }
-                    },
-                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
-                        if then_bb == hdr_id {
-                            if pi < then_args.len() && then_args[pi] == adst { back_ok = true } else { all_back_match = false }
-                        }
-                        if else_bb == hdr_id {
-                            if pi < else_args.len() && else_args[pi] == adst { back_ok = true } else { all_back_match = false }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if !back_ok || !all_back_match { continue }
-            // Reject if `p.val` is directly used outside the loop (except a pure `Ret`
-            // where `emit_codecs.blood` materializes the arena buffer), or if `adst`
-            // is read by another in-loop instruction.
-            let outside_use = false
-            for bi in 0..f.blocks.len() {
-                if lp.body_set.contains(bi) { continue }
-                for inst in f.blocks[bi].insts {
-                    let uses: Vec<u64> = []
-                    ssa_inst_uses(inst, mut uses)
-                    for u in uses {
-                        if u == p.val { outside_use = true }
-                    }
-                }
-                match f.blocks[bi].term {
-                    .Ret { .. } => {},
-                    _ => {
-                        let tuses: Vec<u64> = []
-                        ssa_term_uses(f.blocks[bi].term, mut tuses)
-                        for u in tuses {
-                            if u == p.val { outside_use = true }
-                        }
-                    },
-                }
-            }
-            if outside_use { continue }
-            let adst_leaked = false
-            for lbi in lp.body_idxs {
-                for inst in f.blocks[lbi].insts {
-                    let uses: Vec<u64> = []
-                    ssa_inst_uses(inst, mut uses)
-                    for u in uses {
-                        if u == adst { adst_leaked = true }
-                    }
-                }
-            }
-            if adst_leaked { continue }
-            let ainst = f.blocks[abi].insts[aii]
-            if c_str_cat_args(ainst, post_tv) is .Some((dst, args, tv)) {
-                let tc = args.len().to_u32()
+                if !ds.is_empty() { drop_by_bb.insert(abi, move ds) }
+                total_terms += flat.len().to_u32()
                 f.blocks[abi].insts[aii] = .IntrinsicCall {
                     dst,
                     intrinsic_id: SSA_INTR_STR_BUILDER_APPEND,
-                    args: move args,
+                    args: move flat,
                     tv,
                 }
-                let bid = plan.str_builders.len().to_u32()
-                plan.str_builders.push(OptStrBuilderDesc {
-                    id: bid,
-                    fn_id: f.id,
-                    kind: 1u8,
-                    term_count: tc,
-                    loop_hdr_bb: hdr_id,
-                    acc_param_val: p.val,
-                })
-                plan.stats.str_chains_fused += 1u64
             }
+        }
+        let bid = plan.str_builders.len().to_u32()
+        let kind: u8 = if fam.in_loop_appends > 0u64 { 1u8 } else { 2u8 }
+        plan.str_builders.push(OptStrBuilderDesc {
+            id: bid,
+            fn_id: f.id,
+            kind,
+            term_count: total_terms,
+            loop_hdr_bb: fam.first_loop_hdr_bb,
+            acc_param_val: fam.first_acc_param,
+        })
+        plan.stats.str_chains_fused += 1u64
+    }
+    for bi in 0..f.blocks.len() {
+        if drop_by_bb.lookup(bi) is .Some(ds) && !ds.is_empty() {
+            let compacted: Vec<SsaInst> = []
+            for ii in 0..f.blocks[bi].insts.len() {
+                if !ds.contains(ii) {
+                    compacted.push(f.blocks[bi].insts[ii].clone())
+                }
+            }
+            f.blocks[bi].insts = move compacted
         }
     }
 }
