@@ -40,15 +40,20 @@ Run the cheapest oracle that answers your question first — keep outputs tight 
 
 | Goal | Command | Typical Time |
 | --- | --- | --- |
-| **Measure specialization & IR quality** (zero `clang`, per-pass SSA verify, emitted `JamHostApi` slow-call counts, opt-pass win counters) | `make aot-scorecard` (filter: `AOT_SCORECARD_ARGS="--filter compute"` or `--json` to diff before/after) | **< 1 s** |
+| **Measure specialization, compile time & IR quality** (zero `clang`, per-pass SSA verify, emitted `JamHostApi` slow-call counts, opt-pass win counters, compile ms) | `make aot-scorecard` (filter: `AOT_SCORECARD_ARGS="--filter compute"`, `--apps`, `--json-out`, or `--compare <base.json>`) | **< 1 s** |
+| **Inspect typed SSA IR after any pass** (`lower`, `mem2reg`, `inline`, `shapes`, `sra`, `collections`, `codecs`, `loop_version`, `unbox`, `tail_call`, `async_opt`, `rc_elide`, `all`) | `./.cache/jam-aot-conformance --case <file.ts> --dump-ssa [pass] [--fn <substr\|all>]` | **< 1 s** |
 | **Inspect emitted LLVM IR without dumping whole module** | `./.cache/jam-aot-conformance --case <file.ts> --dump-ir` (lists signatures + scorecard), then add `--fn <substr>` (or `--opt 0` / `--disable-pass <name>`) | **< 1 s** |
+| **Inspect post-LLVM `-O3` IR or target assembly** | `./.cache/jam-aot-conformance --case <file.ts> --dump-opt-ir [--fn <substr>]` or `--dump-asm [--fn <substr>]` | **< 1 s** |
+| **In-process timing + dynamic runtime host-call/handle/arena profiler** (zero `./jam` rebuild; emits `__JAM_AOT_PROF__` exact `JamHostApi`/`rt_ops`/`web_ops`/`req_handles_peak`/`arena_used` counts) | `./.cache/jam-aot-conformance --case <file.ts> --bench-case [--url /run] [--runs 5] [--profile]` (or `JAM_AOT_PROFILE=1 ./jam serve ...`) | **1–3 s** |
 | **Targeted compiler unit tests** | `make test-pkg PKG="jam_compiler" TEST_ARGS="-k <pattern>"` | **2–6 s** |
 | **Single-case 3-way parity + automatic pass bisection** (QuickJS vs `-O0` vs `-O3` + solo-disable & prefix-enable across all 11 opt passes) | `./.cache/jam-aot-conformance --case <file.ts> --bisect` (add `--bundle` for multi-file, `--url`/`--method`/`--body` as needed) | **1–3 s** |
 | **Single-case parity with custom flags** | `./.cache/jam-aot-conformance --case <file.ts> --opt 3 --disable-pass <name>` (`verify_passes` is on by default) | **< 1 s** |
 | **3-way differential fuzzing** (typed boundary math/strings/arrays + dynamic closures/classes/unwind/multi-await/getters, 3 warm requests/worker, `verify_passes=on`) | `make aot-fuzz` (more trials/seeds: `AOT_FUZZ_TRIALS=30 AOT_FUZZ_SEED=7 AOT_FUZZ_ARGS="--fuzz-unicode"`) | **3–8 s** |
 | **Full conformance suite + per-pass SSA verify** | `make aot-conformance` (filter while iterating: `AOT_CONFORMANCE_ARGS="--filter <substr>"`) | **~10 s** |
 | **Real-world app specialization telemetry** | `./.cache/jam-aot-conformance --aot-diff --filter <app>` | **2–5 s** |
-| **Upstream Test262 spec sweep** | `make aot-test262` (filter: `AOT_TEST262_ARGS="--filter <substr>"`) | **~15–30 s** |
+| **Upstream Test262 spec sweeps** (Tier 1 CI 560 cases / Tier 2 stress 1,600 cases) | `make aot-test262` (`~15–35 s`) and `make aot-test262-extended` (`~40 s`) | **15–40 s** |
+| **Local directional micros vs. cached Bun 1.5 AOT** (`core`, `holdout`, `extended`, `realworld`, `all`; resilient to errors; reports compile ms & `.jam` size) | `python3 bench/compare.py --micros --suite <suite> [--filter <substr>] --no-write` | **3–30 s** |
+| **Isolated Linux `ccx33` profiling & Bun AOT framework A/B** | `bench/box/benchbox perf <build> <workload> [--profile]` and `bench/box/benchbox http-ab <base> <cand> --comparator bun-aot` | **ccx33** |
 
 ### Debugging Playbook for Miscompilations
 
