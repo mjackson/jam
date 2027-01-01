@@ -48,6 +48,7 @@ priv const CODEC_RX_GROUP: u8 = 11u8
 
 priv const CODEC_STR_CHAIN_MAX_TERMS: u64 = 64u64
 priv const CODEC_INTR_GLOBAL_GET: u32 = 0x10000u32
+priv const CODEC_INTR_GLOBAL_SET: u32 = 0x10001u32
 
 // ---- Public stats & descriptor API (consumed by `pipeline.blood` & `emit_codecs.blood`) ----
 
@@ -146,10 +147,9 @@ priv fn c_str_bytes_copy(s: str) -> Vec<u8> {
 
 // ---- 1. JSON key escaping & shape descriptor builder ----
 
-/// Pre-escape an object property key into a JSON string literal (`"..."`),
+/// Pre-escape raw UTF-8/WTF-8 key bytes into a JSON string literal (`"..."`),
 /// handling quotes, backslashes, control chars (`\u00xx`), and WTF-8 lone surrogates.
-pub fn opt_codecs_escape_json_key(key: str) -> str {
-    let bs: [u8] = key
+pub fn opt_codecs_escape_json_key_bytes(bs: [u8]) -> Vec<u8> {
     let n = bs.len()
     let out: Vec<u8> = Vec.with_capacity(n + 4)
     out.push(34u8)
@@ -182,7 +182,18 @@ pub fn opt_codecs_escape_json_key(key: str) -> str {
         }
     }
     out.push(34u8)
-    std.text.from_utf8(out) ?? "\"\""
+    move out
+}
+
+/// Pre-escape an object property key into a JSON string literal (`"..."`).
+/// Returns `None` if the escaped output is not valid UTF-8.
+pub fn opt_codecs_escape_json_key(key: str) -> Option<str> {
+    let bs: [u8] = key
+    try {
+        .Some(std.text.from_utf8(opt_codecs_escape_json_key_bytes(bs))?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
 }
 
 priv fn c_json_field_tv(kind_tag: u8) -> SsaTypedVal {
@@ -216,7 +227,7 @@ pub fn opt_codecs_build_json_desc(
         let fname = m.strings[fd.name_id]
         if fname == "toJSON" { return .None }
         if fd.kind_tag == 4u8 || fd.kind_tag == 5u8 { has_dyn = true }
-        let key_lit = opt_codecs_escape_json_key(fname)
+        let key_lit = opt_codecs_escape_json_key(fname) ?? { return .None }
         key_lit.push(":")
         let kbytes = c_str_bytes_copy(key_lit)
         if kbytes.len() > 0xFFFF { return .None }
@@ -286,6 +297,7 @@ priv fn crx_unescape(esc: u8, in_class: bool) -> Option<u8> {
     if esc == 102u8 { return .Some(12u8) }
     if esc == 118u8 { return .Some(11u8) }
     if in_class && esc == 98u8 { return .Some(8u8) }
+    if in_class && esc == 66u8 { return .None }
     if esc == 48u8 || esc == 117u8 || esc == 120u8 || esc == 99u8 || esc == 112u8 || esc == 80u8 {
         return .None
     }
@@ -915,6 +927,103 @@ priv fn opt_codecs_json_func(
 }
 
 // ---- Pass 2: Compile-time static `RegExp` descriptors ----
+// Note for Task `4.4` (`emit_codecs.blood`): emit `proto_epoch` guards on every
+// `SSA_INTR_JSON_STRINGIFY_SHAPE` and `SSA_INTR_REGEX_{TEST,EXEC}_STATIC` fast path.
+
+priv fn c_collect_reassigned_globals(m: SsaModule) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for f in m.functions {
+        let str_consts: Map<u64, str> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            str_consts.insert(dst, m.strings[str_id].clone())
+                        }
+                    },
+                    .IntrinsicCall { intrinsic_id, args, .. } => {
+                        if intrinsic_id == CODEC_INTR_GLOBAL_SET && args.len() >= 1 {
+                            if str_consts.lookup(args[0]) is .Some(gn) {
+                                out.insert(gn.clone())
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn c_mark_inst_escapes(m: SsaModule, inst: SsaInst, mut escaped: Set<u64>) {
+    match inst {
+        .IcSet { obj, val, .. } => { let _ = escaped.insert(obj); let _ = escaped.insert(val) },
+        .IcSetElem { obj, key, val, .. } => { let _ = escaped.insert(obj); let _ = escaped.insert(key); let _ = escaped.insert(val) },
+        .DeleteProp { obj, key, .. } => { let _ = escaped.insert(obj); let _ = escaped.insert(key) },
+        .FieldSet { val, .. }
+        | .ArraySet { val, .. }
+        | .ArrayPush { val, .. }
+        | .ModuleSet { val, .. }
+        | .CellSet { val, .. } => { let _ = escaped.insert(val) },
+        .CellNew { init, .. } => { let _ = escaped.insert(init) },
+        .StoreLocal { src, .. }
+        | .BoxJsVal { src, .. }
+        | .RcDup { src, .. }
+        | .Narrow { src, .. }
+        | .UnboxJsVal { src, .. }
+        | .EvalDynamic { code: src, .. } => { let _ = escaped.insert(src) },
+        .MakeClosure { captures, .. } | .MakeAsyncFrame { captures, .. } => {
+            for c in captures { let _ = escaped.insert(c) }
+        },
+        .IcCallMethod { recv, name_id, args, .. } => {
+            let mn = if name_id < m.strings.len() { m.strings[name_id] } else { "" }
+            if mn != "test" && mn != "exec" { let _ = escaped.insert(recv) }
+            for a in args { let _ = escaped.insert(a) }
+        },
+        .CallDirect { args, .. } | .SuperCall { args, .. } | .IntrinsicCall { args, .. } => {
+            for a in args { let _ = escaped.insert(a) }
+        },
+        .CallIndirect { callee, this_val, args, .. } => {
+            let _ = escaped.insert(callee)
+            let _ = escaped.insert(this_val)
+            for a in args { let _ = escaped.insert(a) }
+        },
+        .Construct { ctor, args, .. } => {
+            let _ = escaped.insert(ctor)
+            for a in args { let _ = escaped.insert(a) }
+        },
+        _ => {},
+    }
+}
+
+priv fn c_mark_term_escapes(term: SsaTerm, mut escaped: Set<u64>) {
+    match term {
+        .Ret { val } => { if val is .Some(v) { let _ = escaped.insert(v) } },
+        .Throw { val } => { let _ = escaped.insert(val) },
+        .Br { args, .. } => { for a in args { let _ = escaped.insert(a) } },
+        .CondBr { cond, then_args, else_args, .. } => {
+            let _ = escaped.insert(cond)
+            for a in then_args { let _ = escaped.insert(a) }
+            for a in else_args { let _ = escaped.insert(a) }
+        },
+        .Switch { val, cases, default_args, .. } => {
+            let _ = escaped.insert(val)
+            for c in cases {
+                let _ = escaped.insert(c.val)
+                for a in c.args { let _ = escaped.insert(a) }
+            }
+            for a in default_args { let _ = escaped.insert(a) }
+        },
+        .Invoke { args, normal_args, unwind_args, .. } => {
+            for a in args { let _ = escaped.insert(a) }
+            for a in normal_args { let _ = escaped.insert(a) }
+            for a in unwind_args { let _ = escaped.insert(a) }
+        },
+        .Unreachable => {},
+    }
+}
 
 priv fn c_collect_module_regexes(m: SsaModule, mut plan: OptCodecsPlan) -> Map<u64, u32> {
     let mod_re: Map<u64, u32> = Map.new()
@@ -924,6 +1033,7 @@ priv fn c_collect_module_regexes(m: SsaModule, mut plan: OptCodecsPlan) -> Map<u
         let f = m.functions[init_id]
         let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
         let local_re: Map<u64, u32> = Map.new()
+        let init_esc: Set<u64> = Set.new()
         for b in f.blocks {
             for inst in b.insts {
                 match inst {
@@ -942,7 +1052,16 @@ priv fn c_collect_module_regexes(m: SsaModule, mut plan: OptCodecsPlan) -> Map<u
                             }
                         }
                     },
-                    .ModuleSet { binding_id, val } => {
+                    .ModuleSet { .. } => {},
+                    _ => c_mark_inst_escapes(m, inst, mut init_esc),
+                }
+            }
+            c_mark_term_escapes(b.term, mut init_esc)
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ModuleSet { binding_id, val } {
+                    if !init_esc.contains(val) {
                         if local_re.lookup(val) is .Some(did) {
                             if mod_re.lookup(binding_id) is .Some(_) {
                                 poisoned.push(binding_id)
@@ -952,8 +1071,9 @@ priv fn c_collect_module_regexes(m: SsaModule, mut plan: OptCodecsPlan) -> Map<u
                         } else {
                             poisoned.push(binding_id)
                         }
-                    },
-                    _ => {},
+                    } else {
+                        poisoned.push(binding_id)
+                    }
                 }
             }
         }
@@ -963,10 +1083,19 @@ priv fn c_collect_module_regexes(m: SsaModule, mut plan: OptCodecsPlan) -> Map<u
         let is_init = for iid in m.module_init_fn_ids {
             if iid == f.id { break true }
         } else { false }
-        if is_init { continue }
+        let esc: Set<u64> = Set.new()
         for b in f.blocks {
             for inst in b.insts {
-                if inst is .ModuleSet { binding_id, .. } {
+                if !is_init && inst is .ModuleSet { binding_id, .. } {
+                    poisoned.push(binding_id)
+                }
+                c_mark_inst_escapes(m, inst, mut esc)
+            }
+            c_mark_term_escapes(b.term, mut esc)
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ModuleGet { dst, binding_id, .. } && esc.contains(dst) {
                     poisoned.push(binding_id)
                 }
             }
@@ -986,9 +1115,10 @@ priv fn opt_codecs_regex_func(
     mut plan: OptCodecsPlan,
 ) {
     let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
+    let val_tv = c_collect_val_tvs(f)
     let (_, rc_touched) = c_count_uses(f)
     let re_origin: Map<u64, u32> = Map.new()
-    let mutated: Set<u64> = Set.new()
+    let escaped: Set<u64> = Set.new()
 
     // First pass: discover constant RegExp constructions and detect any mutations/escapes.
     for b in f.blocks {
@@ -1008,39 +1138,31 @@ priv fn opt_codecs_regex_func(
                             }
                         }
                     }
+                    c_mark_inst_escapes(m, inst, mut escaped)
                 },
                 .ModuleGet { dst, binding_id, .. } => {
                     if mod_re.lookup(binding_id) is .Some(did) {
                         re_origin.insert(dst, did)
                     }
                 },
-                .IcSet { obj, .. } | .IcSetElem { obj, .. } | .DeleteProp { obj, .. } => {
-                    mutated.insert(obj)
-                },
-                .IcCallMethod { recv, name_id, args, .. } => {
-                    let mn = if name_id < m.strings.len() { m.strings[name_id] } else { "" }
-                    if mn != "test" && mn != "exec" { mutated.insert(recv) }
-                    for a in args { mutated.insert(a) }
-                },
-                .CallDirect { args, .. }
-                | .CallIndirect { args, .. }
-                | .Construct { args, .. }
-                | .IntrinsicCall { args, .. } => {
-                    for a in args { mutated.insert(a) }
-                },
-                _ => {},
+                _ => c_mark_inst_escapes(m, inst, mut escaped),
             }
         }
+        c_mark_term_escapes(b.term, mut escaped)
     }
 
-    // Second pass: rewrite clean non-global `.test(s)` / `.exec(s)` calls.
+    // Second pass: rewrite clean non-global `.test(s)` / `.exec(s)` calls with Proven Str arg.
     for bi in 0..f.blocks.len() {
         let old_insts = f.blocks[bi].insts.clone()
         let new_insts: Vec<SsaInst> = []
         for inst in old_insts {
             if inst is .IcCallMethod { dst, recv, name_id, args, tv, .. } {
-                if args.len() == 1 && !mutated.contains(recv) && name_id < m.strings.len() {
-                    if re_origin.lookup(recv) is .Some(did) {
+                if args.len() == 1 && !escaped.contains(recv) && name_id < m.strings.len() {
+                    let arg_is_str = match val_tv.lookup(args[0]) {
+                        .Some(atv) => atv.ty == .Str && atv.prov == .Proven,
+                        .None => false,
+                    }
+                    if arg_is_str && re_origin.lookup(recv) is .Some(did) {
                         if did.to_u64() < plan.regexes.len() && !plan.regexes[did.to_u64()].is_global {
                             let mn = m.strings[name_id]
                             if mn == "test" {
@@ -1237,7 +1359,31 @@ priv fn opt_codecs_str_func(mut f: SsaFunc, mut plan: OptCodecsPlan) {
                 }
             }
             if !back_ok || !all_back_match { continue }
-            // Verify `adst` is only passed on back-edges, not read by another in-loop inst.
+            // Reject if `p.val` is directly used outside the loop (except a pure `Ret`
+            // where `emit_codecs.blood` materializes the arena buffer), or if `adst`
+            // is read by another in-loop instruction.
+            let outside_use = false
+            for bi in 0..f.blocks.len() {
+                if lp.body_set.contains(bi) { continue }
+                for inst in f.blocks[bi].insts {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if u == p.val { outside_use = true }
+                    }
+                }
+                match f.blocks[bi].term {
+                    .Ret { .. } => {},
+                    _ => {
+                        let tuses: Vec<u64> = []
+                        ssa_term_uses(f.blocks[bi].term, mut tuses)
+                        for u in tuses {
+                            if u == p.val { outside_use = true }
+                        }
+                    },
+                }
+            }
+            if outside_use { continue }
             let adst_leaked = false
             for lbi in lp.body_idxs {
                 for inst in f.blocks[lbi].insts {
@@ -1278,18 +1424,25 @@ priv fn opt_codecs_str_func(mut f: SsaFunc, mut plan: OptCodecsPlan) {
 pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaModule, OptCodecsPlan) {
     let out = m.clone()
     let plan = opt_codecs_empty_plan()
+    let reassigned_globals = c_collect_reassigned_globals(out)
+    let json_safe = !reassigned_globals.contains("JSON")
+    let regex_safe = !reassigned_globals.contains("RegExp")
     let json_intr_id: Option<u32> = match intrinsic_id_of(cat, "JSON", "stringify") {
         .Some(id) => .Some(id.id),
         .None => .None,
     }
-    let mod_re = c_collect_module_regexes(out, mut plan)
+    let mod_re: Map<u64, u32> = if regex_safe { c_collect_module_regexes(out, mut plan) } else { Map.new() }
     let init_set: Set<u64> = Set.new()
     for iid in out.module_init_fn_ids { init_set.insert(iid) }
 
     for fi in 0..out.functions.len() {
         let f = out.functions[fi].clone()
-        opt_codecs_json_func(out, mut f, json_intr_id, mut plan)
-        opt_codecs_regex_func(out, mut f, mod_re, init_set.contains(f.id), mut plan)
+        if json_safe {
+            opt_codecs_json_func(out, mut f, json_intr_id, mut plan)
+        }
+        if regex_safe {
+            opt_codecs_regex_func(out, mut f, mod_re, init_set.contains(f.id), mut plan)
+        }
         opt_codecs_str_func(mut f, mut plan)
         out.functions[fi] = move f
     }
