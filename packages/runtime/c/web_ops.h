@@ -43,6 +43,22 @@ uint32_t jam_qjs_push_fetch_cmd(
     size_t data_len
 );
 int32_t jam_qjs_set_fetch_deliver(JSContext *js_ctx, JSValueConst fn);
+uint32_t jam_qjs_push_ws_cmd(
+    JSContext *js_ctx,
+    uint16_t kind,
+    uint32_t ws_id,
+    uint32_t aux,
+    const uint8_t *data,
+    size_t data_len
+);
+int32_t jam_qjs_set_ws_deliver(JSContext *js_ctx, JSValueConst fn);
+uint32_t jam_qjs_push_cache_cmd(
+    JSContext *js_ctx,
+    uint32_t op,
+    const uint8_t *data,
+    size_t data_len
+);
+int32_t jam_qjs_set_cache_deliver(JSContext *js_ctx, JSValueConst fn);
 int32_t jam_qjs_push_wait_until(JSContext *js_ctx, int is_reg, uint32_t token);
 
 /* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
@@ -122,6 +138,12 @@ int32_t jam_rt_crypto_dispatch(
 int32_t jam_web_compress_dispatch(
     uint32_t op,
     const uint8_t *req, size_t req_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_sse_dispatch(
+    uint32_t op,
+    const uint8_t *state_in, size_t state_in_len,
+    const uint8_t *chunk, size_t chunk_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
 

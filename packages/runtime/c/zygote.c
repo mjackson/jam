@@ -1903,3 +1903,66 @@ int32_t jam_worker_deliver_fetch_event(
     }
     return drc;
 }
+
+uint64_t jam_worker_drain_ws_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap) {
+    return (rt && rt->qjs_ctx) ? jam_qjs_drain_ws_cmds(rt->qjs_ctx, out_buf, out_cap) : 0;
+}
+int32_t jam_worker_has_pending_ws_cmds(const JamWorkerRt *rt) {
+    return (rt && rt->qjs_ctx) ? jam_qjs_has_pending_ws_cmds(rt->qjs_ctx) : 0;
+}
+
+int32_t jam_worker_deliver_ws_event(
+    JamWorkerRt *rt, uint32_t kind, uint32_t ws_id, uint32_t flags, uint32_t code, uint32_t error_code,
+    const uint8_t *proto, size_t proto_len,
+    const uint8_t *data, size_t len,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+) {
+    if (!rt || !rt->qjs_ctx || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
+    JamTimerState tstate;
+    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
+        *out_cpu_used_ns = cpu_used_ns;
+        jam_qjs_cancel_stream(rt->qjs_ctx, rt->ctx.stream_id);
+        rt->api->throw_timeout(&rt->ctx);
+        return 2;
+    }
+    int32_t drc = jam_qjs_deliver_ws_event(rt->qjs_ctx, &rt->ctx, kind, ws_id, flags, code, error_code, proto, proto_len, data, len);
+    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
+    if (g_worker_interrupt_flag != 0 || rt->ctx.is_timeout) {
+        jam_qjs_cancel_stream(rt->qjs_ctx, rt->ctx.stream_id);
+        rt->api->throw_timeout(&rt->ctx);
+        return 2;
+    }
+    return drc;
+}
+
+uint64_t jam_worker_drain_cache_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap) {
+    return (rt && rt->qjs_ctx) ? jam_qjs_drain_cache_cmds(rt->qjs_ctx, out_buf, out_cap) : 0;
+}
+int32_t jam_worker_has_pending_cache_cmds(const JamWorkerRt *rt) {
+    return (rt && rt->qjs_ctx) ? jam_qjs_has_pending_cache_cmds(rt->qjs_ctx) : 0;
+}
+
+int32_t jam_worker_deliver_cache_res(
+    JamWorkerRt *rt, uint32_t req_id, uint32_t op, int32_t status, uint32_t flags, int32_t bucket_index,
+    const uint8_t *data, size_t len,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+) {
+    if (!rt || !rt->qjs_ctx || !rt->req_active || !out_cpu_used_ns || out_cpu_cap < 1u) return 0;
+    JamTimerState tstate;
+    if (arm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate) != 0) {
+        *out_cpu_used_ns = cpu_used_ns;
+        jam_qjs_cancel_stream(rt->qjs_ctx, rt->ctx.stream_id);
+        rt->api->throw_timeout(&rt->ctx);
+        return 2;
+    }
+    int32_t drc = jam_qjs_deliver_cache_res(rt->qjs_ctx, &rt->ctx, req_id, op, status, flags, bucket_index, data, len);
+    *out_cpu_used_ns = disarm_stream_timers(cpu_budget_ms, cpu_used_ns, wall_deadline_ns, &tstate);
+    if (g_worker_interrupt_flag != 0 || rt->ctx.is_timeout) {
+        jam_qjs_cancel_stream(rt->qjs_ctx, rt->ctx.stream_id);
+        rt->api->throw_timeout(&rt->ctx);
+        return 2;
+    }
+    return drc;
+}

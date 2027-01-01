@@ -350,10 +350,16 @@ priv struct WorkerLoopState {
     console_rl: jam_web.ConsoleRateLimiter
     log_scratch: Vec<u8>
     fetch_scratch: Vec<u8>
+    ws_scratch: Vec<u8> = Vec.new()
+    cache_scratch: Vec<u8> = Vec.new()
     pending_js_aborts: Vec<PendingJsAbort> = Vec.new()
+    pending_ws_aborts: Vec<PendingWsAbort> = Vec.new()
+    pending_cache_aborts: Vec<PendingCacheAbort> = Vec.new()
     pending_aot_resumes: Vec<AotFetchResume> = Vec.new()
     in_reset: bool = false
     in_deliver_abort_loop: bool = false
+    in_deliver_ws_abort: bool = false
+    in_deliver_cache_abort: bool = false
     in_aot_resume_flush: bool = false
     slot: WorkerSlot
     rx: IpcByteQueue
@@ -509,6 +515,385 @@ priv struct PendingJsAbort {
     sid: u32
     subfetch_id: u32
     code: u32
+}
+
+@derive(Copy)
+priv struct PendingWsAbort {
+    sid: u32
+    ws_id: u32
+    kind: u32
+    code: u32
+    error_code: u32
+}
+
+@derive(Copy)
+priv struct PendingCacheAbort {
+    sid: u32
+    req_id: u32
+    op: u32
+    status: i32
+}
+
+priv fn wl_emit_ws_close(mut wl: WorkerLoopState, stream_id: u32, ws_id: u32, code: u16) {
+    match ipc_encode_ws_close(IpcWsClose {
+        ws_id, flags: WS_CLOSE_FLAG_HAS_CODE, code, reason: Vec.new(),
+    }) {
+        .Ok(payload) => { let _ = wl_queue_frame(mut wl, stream_id, OP_WS_CLOSE, 0u16, payload) },
+        .Error(_) => {},
+    }
+}
+
+priv fn wl_deliver_ws_ev(
+    mut wl: WorkerLoopState,
+    sid: u32,
+    kind: u32,
+    ws_id: u32,
+    flags: u32,
+    code: u32,
+    error_code: u32,
+    proto: [u8],
+    data: [u8],
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if !wl.has_qjs || wl.poisoned_microtasks || !wl_is_active_stream(wl, sid) {
+        return
+    }
+    let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+    let drc = JamRuntimeApi.worker_deliver_ws_event(
+        wl.rt, kind, ws_id, flags, code, error_code, proto, data,
+        wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+        mut out_cpu,
+    )
+    wl.slot.cpu_used_ns = out_cpu[0]
+    wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+    if !wl.in_reset && (drc == 2 || drc < 0) && wl_is_active_stream(wl, sid) {
+        let is_timeout = drc == 2
+        if wl.slot.sm.phase == .StreamingBody {
+            if is_timeout { JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid) }
+            wl_abort_streaming_body(mut wl, sid, if is_timeout { 11u32 } else { 12u32 }, is_timeout)
+        } else if wl.slot.sm.phase == .DrainingWaitUntil {
+            wl_finish_slot(mut wl, sid)
+        } else if wl.slot.sm.phase != .SendingBody && wl.slot.sm.phase != .Unused {
+            if is_timeout { JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid) }
+            wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+        }
+    }
+}
+
+priv fn wl_deliver_cache_res(
+    mut wl: WorkerLoopState,
+    sid: u32,
+    req_id: u32,
+    op: u32,
+    status: i32,
+    flags: u32,
+    bucket_index: i32,
+    data: [u8],
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if !wl.has_qjs || wl.poisoned_microtasks || !wl_is_active_stream(wl, sid) {
+        return
+    }
+    let out_cpu: [u64; 1] = [wl.slot.cpu_used_ns]
+    let drc = JamRuntimeApi.worker_deliver_cache_res(
+        wl.rt, req_id, op, status, flags, bucket_index, data,
+        wl.slot.cpu_budget_ms, wl.slot.cpu_used_ns, wl.slot.wall_deadline_ns,
+        mut out_cpu,
+    )
+    wl.slot.cpu_used_ns = out_cpu[0]
+    wl_drain_sched_events(mut wl, mut ct_scratch, mut body_scratch)
+    if !wl.in_reset && (drc == 2 || drc < 0) && wl_is_active_stream(wl, sid) {
+        let is_timeout = drc == 2
+        if wl.slot.sm.phase == .StreamingBody {
+            if is_timeout { JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid) }
+            wl_abort_streaming_body(mut wl, sid, if is_timeout { 11u32 } else { 12u32 }, is_timeout)
+        } else if wl.slot.sm.phase == .DrainingWaitUntil {
+            wl_finish_slot(mut wl, sid)
+        } else if wl.slot.sm.phase != .SendingBody && wl.slot.sm.phase != .Unused {
+            if is_timeout { JamRuntimeApi.worker_slot_force_timeout(wl.rt, sid) }
+            wl_begin_response(mut wl, mut ct_scratch, mut body_scratch)
+        }
+    }
+}
+
+priv fn wl_enqueue_ws_abort(mut wl: WorkerLoopState, sid: u32, ws_id: u32, kind: u32, code: u32, error_code: u32) {
+    if wl.pending_ws_aborts.len() < 256 {
+        wl.pending_ws_aborts.push(PendingWsAbort { sid, ws_id, kind, code, error_code })
+    }
+}
+
+priv fn wl_enqueue_cache_abort(mut wl: WorkerLoopState, sid: u32, req_id: u32, op: u32, status: i32) {
+    if wl.pending_cache_aborts.len() < 256 {
+        wl.pending_cache_aborts.push(PendingCacheAbort { sid, req_id, op, status })
+    }
+}
+
+priv fn wl_flush_ws_aborts(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.in_deliver_ws_abort || wl.pending_ws_aborts.is_empty() {
+        return
+    }
+    wl.in_deliver_ws_abort = true
+    let empty: [u8; 0] = []
+    let steps: u32 = 0u32
+    while !wl.pending_ws_aborts.is_empty() && steps < 64u32 {
+        steps += 1u32
+        let batch: Vec<PendingWsAbort> = Vec.with_capacity(wl.pending_ws_aborts.len())
+        for i in 0..wl.pending_ws_aborts.len() { batch.push(wl.pending_ws_aborts[i]) }
+        wl.pending_ws_aborts.clear()
+        for a in batch {
+            wl_deliver_ws_ev(mut wl, a.sid, a.kind, a.ws_id, 0u32, a.code, a.error_code, empty, empty, mut ct_scratch, mut body_scratch)
+        }
+    }
+    wl.in_deliver_ws_abort = false
+}
+
+priv fn wl_flush_cache_aborts(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if wl.in_deliver_cache_abort || wl.pending_cache_aborts.is_empty() {
+        return
+    }
+    wl.in_deliver_cache_abort = true
+    let empty: [u8; 0] = []
+    let steps: u32 = 0u32
+    while !wl.pending_cache_aborts.is_empty() && steps < 64u32 {
+        steps += 1u32
+        let batch: Vec<PendingCacheAbort> = Vec.with_capacity(wl.pending_cache_aborts.len())
+        for i in 0..wl.pending_cache_aborts.len() { batch.push(wl.pending_cache_aborts[i]) }
+        wl.pending_cache_aborts.clear()
+        for a in batch {
+            wl_deliver_cache_res(mut wl, a.sid, a.req_id, a.op, a.status, 0u32, 0i32, empty, mut ct_scratch, mut body_scratch)
+        }
+    }
+    wl.in_deliver_cache_abort = false
+}
+
+priv fn wl_process_ws_cmd_record(
+    mut wl: WorkerLoopState,
+    sid: u32,
+    ws_id: u32,
+    kind: u16,
+    aux: u32,
+    payload: [u8],
+) {
+    if wl.in_reset || !wl_is_active_stream(wl, sid) || ws_id == 0u32 {
+        return
+    }
+    let k32 = kind.to_u32()
+    if k32 == SCHED_EV_WS_OPEN {
+        if payload.len() < 14 {
+            wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 1u32)
+            return
+        }
+        let patched: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0..payload.len() { patched.push(payload[i]) }
+        patched[0] = (ws_id & 0xFFu32).to_u8()
+        patched[1] = ((ws_id >> 8) & 0xFFu32).to_u8()
+        patched[2] = ((ws_id >> 16) & 0xFFu32).to_u8()
+        patched[3] = ((ws_id >> 24) & 0xFFu32).to_u8()
+        match ipc_decode_ws_open(patched) {
+            .Ok(_) => {},
+            .Error(_) => {
+                wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 1u32)
+                return
+            },
+        }
+        let wref = ws_socket_open(
+            mut wl.sched, sid, ws_id, WS_DEFAULT_SUBFETCH_WINDOW_BYTES, WS_DEFAULT_SUBFETCH_WINDOW_BYTES,
+        ) ?? {
+            wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 2u32)
+            return
+        }
+        if !wl_queue_frame(mut wl, sid, OP_WS_OPEN, 0u16, patched) {
+            let _ = ws_socket_close(mut wl.sched, sid, ws_id, wref.gen)
+        }
+    } else if k32 == SCHED_EV_WS_SEND {
+        let gen = ws_socket_lookup_gen(wl.sched, sid, ws_id) ?? { return }
+        if (aux & ~0xFFu32) != 0u32 {
+            let _ = ws_socket_close(mut wl.sched, sid, ws_id, gen)
+            wl_emit_ws_close(mut wl, sid, ws_id, 1002u16)
+            wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 1u32)
+            return
+        }
+        let skind = (aux & 0xFFu32).to_u8()
+        if skind != WS_SEND_KIND_TEXT && skind != WS_SEND_KIND_BINARY {
+            let _ = ws_socket_close(mut wl.sched, sid, ws_id, gen)
+            wl_emit_ws_close(mut wl, sid, ws_id, 1002u16)
+            wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 1u32)
+            return
+        }
+        if payload.len() > IPC_WS_MAX_DATA_BYTES.to_u64()
+            || (payload.len() > 0 && !ws_socket_consume_send_credit(mut wl.sched, sid, ws_id, gen, payload.len().to_u32()))
+        {
+            let _ = ws_socket_close(mut wl.sched, sid, ws_id, gen)
+            wl_emit_ws_close(mut wl, sid, ws_id, 1008u16)
+            wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 6u32)
+            return
+        }
+        let data_copy: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0..payload.len() { data_copy.push(payload[i]) }
+        match ipc_encode_ws_send(IpcWsSend { ws_id, kind: skind, flags: 0u16, data: move data_copy }) {
+            .Ok(enc) => { let _ = wl_queue_frame(mut wl, sid, OP_WS_SEND, 0u16, enc) },
+            .Error(_) => {
+                let _ = ws_socket_close(mut wl.sched, sid, ws_id, gen)
+                wl_emit_ws_close(mut wl, sid, ws_id, 1002u16)
+                wl_enqueue_ws_abort(mut wl, sid, ws_id, QJS_WS_EV_ERROR, 0u32, 1u32)
+            },
+        }
+    } else if k32 == SCHED_EV_WS_CLOSE {
+        let gen = ws_socket_lookup_gen(wl.sched, sid, ws_id) ?? { return }
+        let _ = ws_socket_close(mut wl.sched, sid, ws_id, gen)
+        let flags = if (aux & (1u32 << 16)) != 0u32 { WS_CLOSE_FLAG_HAS_CODE } else { 0u16 }
+        let code = (aux & 0xFFFFu32).to_u16()
+        let rcopy: Vec<u8> = Vec.with_capacity(payload.len())
+        for i in 0..payload.len() { rcopy.push(payload[i]) }
+        match ipc_encode_ws_close(IpcWsClose { ws_id, flags, code, reason: move rcopy }) {
+            .Ok(enc) => { let _ = wl_queue_frame(mut wl, sid, OP_WS_CLOSE, 0u16, enc) },
+            .Error(_) => { wl_emit_ws_close(mut wl, sid, ws_id, 1000u16) },
+        }
+    } else if k32 == SCHED_EV_WS_WINDOW {
+        let gen = ws_socket_lookup_gen(wl.sched, sid, ws_id) ?? { return }
+        if aux == 0u32 || aux > IPC_WS_MAX_WINDOW_DELTA || !ws_socket_add_recv_credit(mut wl.sched, sid, ws_id, gen, aux) {
+            return
+        }
+        match ipc_encode_ws_window(IpcWsWindow { ws_id, dir: WS_WINDOW_DIR_RECV, delta: aux }) {
+            .Ok(enc) => { let _ = wl_queue_frame(mut wl, sid, OP_WS_WINDOW, 0u16, enc) },
+            .Error(_) => {},
+        }
+    }
+}
+
+priv fn wl_process_cache_cmd_record(
+    mut wl: WorkerLoopState,
+    sid: u32,
+    req_id: u32,
+    aux: u32,
+    payload: [u8],
+) {
+    if wl.in_reset || !wl_is_active_stream(wl, sid) || req_id == 0u32 {
+        return
+    }
+    if payload.len() < 12 || payload[4].to_u32() != aux {
+        wl_enqueue_cache_abort(mut wl, sid, req_id, aux, IPC_CACHE_STATUS_INVALID)
+        return
+    }
+    let patched: Vec<u8> = Vec.with_capacity(payload.len())
+    for i in 0..payload.len() { patched.push(payload[i]) }
+    patched[0] = (req_id & 0xFFu32).to_u8()
+    patched[1] = ((req_id >> 8) & 0xFFu32).to_u8()
+    patched[2] = ((req_id >> 16) & 0xFFu32).to_u8()
+    patched[3] = ((req_id >> 24) & 0xFFu32).to_u8()
+    match ipc_decode_cache_req(patched) {
+        .Ok(_) => {},
+        .Error(_) => {
+            wl_enqueue_cache_abort(mut wl, sid, req_id, aux, IPC_CACHE_STATUS_INVALID)
+            return
+        },
+    }
+    let cref = ws_cache_req_open(mut wl.sched, sid, req_id) ?? {
+        wl_enqueue_cache_abort(mut wl, sid, req_id, aux, IPC_CACHE_STATUS_QUOTA)
+        return
+    }
+    if !wl_queue_frame(mut wl, sid, OP_CACHE_REQ, 0u16, patched) {
+        let _ = ws_cache_req_complete(mut wl.sched, sid, req_id, cref.gen)
+    }
+}
+
+priv fn wl_drain_ws_cmds(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if !wl.has_qjs { return }
+    if wl.ws_scratch.is_empty() {
+        wl.ws_scratch = Vec.with_capacity(65536)
+        for _ in 0..65536 { wl.ws_scratch.push(0u8) }
+    }
+    let max_cap: u64 = 18u64 + 4194304u64
+    let more = true
+    while more {
+        let got = JamRuntimeApi.worker_drain_ws_cmds(wl.rt, mut wl.ws_scratch)
+        if got == 0u64 {
+            if JamRuntimeApi.worker_has_pending_ws_cmds(wl.rt) != 0 && wl.ws_scratch.len() < max_cap {
+                let next_cap = wl.ws_scratch.len() * 4u64
+                if next_cap > max_cap { next_cap = max_cap }
+                let grown: Vec<u8> = Vec.with_capacity(next_cap)
+                for _ in 0..next_cap { grown.push(0u8) }
+                wl.ws_scratch = move grown
+                continue
+            }
+            more = false
+            break
+        }
+        let off: u64 = 0u64
+        while off + 18u64 <= got {
+            let sid = ipc_u32(wl.ws_scratch, off)
+            let ws_id = ipc_u32(wl.ws_scratch, off + 4u64)
+            let kind = ipc_u16(wl.ws_scratch, off + 8u64)
+            let aux = ipc_u32(wl.ws_scratch, off + 10u64)
+            let plen = ipc_u32(wl.ws_scratch, off + 14u64).to_u64()
+            if plen > got - (off + 18u64) { break }
+            wl_process_ws_cmd_record(
+                mut wl, sid, ws_id, kind, aux, wl.ws_scratch[off + 18u64..off + 18u64 + plen],
+            )
+            off += 18u64 + plen
+        }
+    }
+    if !wl.in_reset {
+        wl_flush_ws_aborts(mut wl, mut ct_scratch, mut body_scratch)
+    }
+}
+
+priv fn wl_drain_cache_cmds(
+    mut wl: WorkerLoopState,
+    mut ct_scratch: Vec<u8>,
+    mut body_scratch: Vec<u8>,
+) needs { JamRuntimeApi } {
+    if !wl.has_qjs { return }
+    if wl.cache_scratch.is_empty() {
+        wl.cache_scratch = Vec.with_capacity(65536)
+        for _ in 0..65536 { wl.cache_scratch.push(0u8) }
+    }
+    let max_cap: u64 = 18u64 + 4194304u64
+    let more = true
+    while more {
+        let got = JamRuntimeApi.worker_drain_cache_cmds(wl.rt, mut wl.cache_scratch)
+        if got == 0u64 {
+            if JamRuntimeApi.worker_has_pending_cache_cmds(wl.rt) != 0 && wl.cache_scratch.len() < max_cap {
+                let next_cap = wl.cache_scratch.len() * 4u64
+                if next_cap > max_cap { next_cap = max_cap }
+                let grown: Vec<u8> = Vec.with_capacity(next_cap)
+                for _ in 0..next_cap { grown.push(0u8) }
+                wl.cache_scratch = move grown
+                continue
+            }
+            more = false
+            break
+        }
+        let off: u64 = 0u64
+        while off + 18u64 <= got {
+            let sid = ipc_u32(wl.cache_scratch, off)
+            let req_id = ipc_u32(wl.cache_scratch, off + 4u64)
+            let aux = ipc_u32(wl.cache_scratch, off + 10u64)
+            let plen = ipc_u32(wl.cache_scratch, off + 14u64).to_u64()
+            if plen > got - (off + 18u64) { break }
+            wl_process_cache_cmd_record(
+                mut wl, sid, req_id, aux, wl.cache_scratch[off + 18u64..off + 18u64 + plen],
+            )
+            off += 18u64 + plen
+        }
+    }
+    if !wl.in_reset {
+        wl_flush_cache_aborts(mut wl, mut ct_scratch, mut body_scratch)
+    }
 }
 
 priv fn wl_enqueue_js_abort(mut wl: WorkerLoopState, sid: u32, sf_id: u32, code: u32) {
@@ -975,6 +1360,12 @@ priv fn wl_drain_sched_events(
                 saw_fetch_ev = true
                 continue
             }
+            if ev.kind == SCHED_EV_WS_OPEN || ev.kind == SCHED_EV_WS_SEND
+                || ev.kind == SCHED_EV_WS_CLOSE || ev.kind == SCHED_EV_WS_WINDOW
+                || ev.kind == SCHED_EV_CACHE_REQ
+            {
+                continue
+            }
             if ev.kind == SCHED_EV_WAIT_UNTIL_REG {
                 if wl_is_active_stream(wl, ev.stream_id) {
                     let dl = ev.wake_at_ns
@@ -1034,6 +1425,8 @@ priv fn wl_drain_sched_events(
         }
     }
     wl_drain_fetch_cmds(mut wl, saw_fetch_ev, mut ct_scratch, mut body_scratch)
+    wl_drain_ws_cmds(mut wl, mut ct_scratch, mut body_scratch)
+    wl_drain_cache_cmds(mut wl, mut ct_scratch, mut body_scratch)
     for aev in aot_fetches {
         wl_start_aot_fetch(mut wl, aev, mut ct_scratch, mut body_scratch)
     }
@@ -1053,9 +1446,12 @@ priv fn wl_finish_slot(mut wl: WorkerLoopState, saved_sid: u32) needs { JamRunti
     let emit_wait_until_end = wl.slot.sent_wait_until_flag && sid != 0u32
     wl.slot.sent_wait_until_flag = false
     wl.pending_aot_resumes.clear()
-    let aborts = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
-    for a in aborts {
+    let cops = ws_cancel_stream_all(mut wl.sched, 0, sid)
+    for a in cops.subfetches {
         wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
+    }
+    for ws_id in cops.websockets {
+        wl_emit_ws_close(mut wl, sid, ws_id, 1001u16)
     }
     if emit_wait_until_end {
         let empty: [u8; 0] = []
@@ -1412,9 +1808,12 @@ priv fn wl_begin_response(
     // Cancel pending timers/ops for this stream before entering SendingBody or finishing,
     // unless ctx.waitUntil() is keeping background work alive past the HTTP response.
     if ws_wait_until_pending(wl.sched, sid) == 0u32 {
-        let aborts = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
-        for a in aborts {
+        let cops = ws_cancel_stream_all(mut wl.sched, 0, sid)
+        for a in cops.subfetches {
             wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
+        }
+        for ws_id in cops.websockets {
+            wl_emit_ws_close(mut wl, sid, ws_id, 1001u16)
         }
         wl.slot.wall_deadline_ns = 0
     }
@@ -1550,19 +1949,32 @@ priv fn wl_handle_frame(
     if hdr.opcode == OP_STREAM_RESET {
         if wl_is_active_stream(wl, hdr.stream_id) {
             let sid = wl.slot.sm.stream_id
-            let aborts = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
+            let cops = ws_cancel_stream_all(mut wl.sched, 0, sid)
             let empty: [u8; 0] = []
             wl.in_reset = true
-            for a in aborts {
+            for a in cops.subfetches {
                 wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
                 wl_deliver_fetch_ev(
                     mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 10u32, empty, mut ct_scratch, mut body_scratch,
                 )
             }
+            for ws_id in cops.websockets {
+                wl_emit_ws_close(mut wl, sid, ws_id, 1001u16)
+                wl_deliver_ws_ev(
+                    mut wl, sid, QJS_WS_EV_CLOSE, ws_id, 0u32, 1001u32, 0u32, empty, empty, mut ct_scratch, mut body_scratch,
+                )
+            }
+            for req_id in cops.cache_reqs {
+                wl_deliver_cache_res(
+                    mut wl, sid, req_id, 0u32, IPC_CACHE_STATUS_INVALID, 0u32, 0i32, empty, mut ct_scratch, mut body_scratch,
+                )
+            }
             wl.in_reset = false
             wl.pending_js_aborts.clear()
+            wl.pending_ws_aborts.clear()
+            wl.pending_cache_aborts.clear()
             wl.slot.sent_wait_until_flag = false
-    wl.pending_aot_resumes.clear()
+            wl.pending_aot_resumes.clear()
             wl_finish_slot(mut wl, sid)
         }
         return false
@@ -1717,6 +2129,76 @@ priv fn wl_handle_frame(
         let empty: [u8; 0] = []
         wl_deliver_fetch_ev(
             mut wl, sid, QJS_FETCH_EV_ABORT, msg.subfetch_id, 0u32, msg.reason_code, empty, mut ct_scratch, mut body_scratch,
+        )
+        return false
+    }
+    if hdr.opcode == OP_WS_EVENT {
+        if !wl_is_active_stream(wl, hdr.stream_id) {
+            return false
+        }
+        let sid = wl.slot.sm.stream_id
+        let msg = match ipc_decode_ws_event(payload) {
+            .Ok(m) => m,
+            .Error(_) => { return false },
+        }
+        let gen = ws_socket_lookup_gen(wl.sched, sid, msg.ws_id) ?? { return false }
+        if (msg.kind == WS_EVENT_TEXT || msg.kind == WS_EVENT_BINARY) && msg.data.len() > 0 {
+            if !ws_socket_consume_recv_credit(mut wl.sched, sid, msg.ws_id, gen, msg.data.len().to_u32()) {
+                let _ = ws_socket_close(mut wl.sched, sid, msg.ws_id, gen)
+                wl_emit_ws_close(mut wl, sid, msg.ws_id, 1008u16)
+                let empty: [u8; 0] = []
+                wl_deliver_ws_ev(
+                    mut wl, sid, QJS_WS_EV_ERROR, msg.ws_id, 0u32, 0u32, 8u32, empty, empty, mut ct_scratch, mut body_scratch,
+                )
+                return false
+            }
+        }
+        if msg.kind == WS_EVENT_CLOSE || msg.kind == WS_EVENT_ERROR {
+            let _ = ws_socket_close(mut wl.sched, sid, msg.ws_id, gen)
+        }
+        wl_deliver_ws_ev(
+            mut wl, sid, msg.kind.to_u32(), msg.ws_id, msg.flags.to_u32(), msg.code.to_u32(), msg.error_code,
+            msg.protocol, msg.data, mut ct_scratch, mut body_scratch,
+        )
+        return false
+    }
+    if hdr.opcode == OP_WS_WINDOW {
+        if !wl_is_active_stream(wl, hdr.stream_id) {
+            return false
+        }
+        let sid = wl.slot.sm.stream_id
+        let msg = match ipc_decode_ws_window(payload) {
+            .Ok(m) => m,
+            .Error(_) => { return false },
+        }
+        if msg.dir != WS_WINDOW_DIR_SEND {
+            return false
+        }
+        let gen = ws_socket_lookup_gen(wl.sched, sid, msg.ws_id) ?? { return false }
+        if !ws_socket_add_send_credit(mut wl.sched, sid, msg.ws_id, gen, msg.delta) {
+            return false
+        }
+        let empty: [u8; 0] = []
+        wl_deliver_ws_ev(
+            mut wl, sid, QJS_WS_EV_WINDOW, msg.ws_id, msg.dir.to_u32(), msg.delta, 0u32, empty, empty, mut ct_scratch, mut body_scratch,
+        )
+        return false
+    }
+    if hdr.opcode == OP_CACHE_RES {
+        if !wl_is_active_stream(wl, hdr.stream_id) {
+            return false
+        }
+        let sid = wl.slot.sm.stream_id
+        let msg = match ipc_decode_cache_res(payload) {
+            .Ok(m) => m,
+            .Error(_) => { return false },
+        }
+        let gen = ws_cache_req_lookup_gen(wl.sched, sid, msg.req_id) ?? { return false }
+        let _ = ws_cache_req_complete(mut wl.sched, sid, msg.req_id, gen)
+        let flags: u32 = (if msg.bool_val { CACHE_RES_FLAG_BOOL.to_u32() } else { 0u32 })
+            | (if msg.has_bucket { CACHE_RES_FLAG_HAS_BUCKET.to_u32() } else { 0u32 })
+        wl_deliver_cache_res(
+            mut wl, sid, msg.req_id, msg.op.to_u32(), msg.status, flags, msg.bucket_index, payload, mut ct_scratch, mut body_scratch,
         )
         return false
     }
@@ -1889,7 +2371,12 @@ priv fn wl_compute_poll_timeout_ms(wl: WorkerLoopState) -> i32 needs { JamRuntim
     if ws_has_ready_fetches(wl.sched) {
         return 0
     }
-    if wl.has_qjs && !wl.poisoned_microtasks && (JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0 || JamRuntimeApi.worker_has_pending_fetch_cmds(wl.rt) != 0) {
+    if wl.has_qjs && !wl.poisoned_microtasks && (
+        JamRuntimeApi.worker_qjs_has_pending_jobs(wl.rt) != 0
+        || JamRuntimeApi.worker_has_pending_fetch_cmds(wl.rt) != 0
+        || JamRuntimeApi.worker_has_pending_ws_cmds(wl.rt) != 0
+        || JamRuntimeApi.worker_has_pending_cache_cmds(wl.rt) != 0
+    ) {
         return 0
     }
     if wl.slot.sm.phase == .DrainingWaitUntil {
@@ -2392,32 +2879,59 @@ priv fn worker_process_loop(
             let sid = wl.slot.sm.stream_id
             let now = JamRuntimeApi.now_ns()
             if ws_wait_until_pending(wl.sched, sid) == 0u32 {
-                // waitUntil settled: cancel any leftover unowned sub-fetches/timers and finish slot.
-                let leftover = ws_cancel_stream_with_aborts(mut wl.sched, 0, sid)
+                // waitUntil settled: cancel any leftover unowned sub-fetches/WS/cache/timers and finish slot.
+                let leftover = ws_cancel_stream_all(mut wl.sched, 0, sid)
                 let empty: [u8; 0] = []
                 wl.in_reset = true
-                for a in leftover {
+                for a in leftover.subfetches {
                     wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 10u32)
                     wl_deliver_fetch_ev(
                         mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 10u32, empty, mut ct_scratch, mut body_scratch,
                     )
                 }
+                for ws_id in leftover.websockets {
+                    wl_emit_ws_close(mut wl, sid, ws_id, 1001u16)
+                    wl_deliver_ws_ev(
+                        mut wl, sid, QJS_WS_EV_CLOSE, ws_id, 0u32, 1001u32, 0u32, empty, empty, mut ct_scratch, mut body_scratch,
+                    )
+                }
+                for req_id in leftover.cache_reqs {
+                    wl_deliver_cache_res(
+                        mut wl, sid, req_id, 0u32, IPC_CACHE_STATUS_INVALID, 0u32, 0i32, empty, mut ct_scratch, mut body_scratch,
+                    )
+                }
                 wl.in_reset = false
                 wl.pending_js_aborts.clear()
+                wl.pending_ws_aborts.clear()
+                wl.pending_cache_aborts.clear()
                 wl_finish_slot(mut wl, sid)
             } else {
-                let exp_aborts = ws_expire_wait_until(mut wl.sched, 0, sid, now)
+                let exp = ws_expire_wait_until_all(mut wl.sched, 0, sid, now)
                 let empty: [u8; 0] = []
                 wl.in_reset = true
-                for a in exp_aborts {
+                for a in exp.subfetches {
                     wl_emit_fetch_abort(mut wl, sid, a.subfetch_id, 11u32)
                     wl_deliver_fetch_ev(
                         mut wl, sid, QJS_FETCH_EV_ABORT, a.subfetch_id, 0u32, 11u32, empty, mut ct_scratch, mut body_scratch,
                     )
                 }
+                for ws_id in exp.websockets {
+                    wl_emit_ws_close(mut wl, sid, ws_id, 1001u16)
+                    wl_deliver_ws_ev(
+                        mut wl, sid, QJS_WS_EV_CLOSE, ws_id, 0u32, 1001u32, 0u32, empty, empty, mut ct_scratch, mut body_scratch,
+                    )
+                }
+                for req_id in exp.cache_reqs {
+                    wl_deliver_cache_res(
+                        mut wl, sid, req_id, 0u32, IPC_CACHE_STATUS_INVALID, 0u32, 0i32, empty, mut ct_scratch, mut body_scratch,
+                    )
+                }
                 wl.in_reset = false
                 wl.pending_js_aborts.clear()
-                if exp_aborts.len() > 0 || (wl.slot.sm.phase == .DrainingWaitUntil && ws_stream_can_reset_arena(wl.sched, sid, true, now)) {
+                wl.pending_ws_aborts.clear()
+                wl.pending_cache_aborts.clear()
+                let had_exp = exp.subfetches.len() > 0 || exp.websockets.len() > 0 || exp.cache_reqs.len() > 0
+                if had_exp || (wl.slot.sm.phase == .DrainingWaitUntil && ws_stream_can_reset_arena(wl.sched, sid, true, now)) {
                     wl_finish_slot(mut wl, sid)
                 }
             }

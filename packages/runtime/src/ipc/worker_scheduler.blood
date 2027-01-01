@@ -14,6 +14,10 @@ pub const WS_DEFAULT_MAX_SUBFETCHES_WORKER: u64 = 128
 pub const WS_DEFAULT_MAX_SUBFETCHES_PER_STREAM: u64 = 32
 pub const WS_DEFAULT_SUBFETCH_WINDOW_BYTES: u32 = 65536
 pub const WS_MAX_SUBFETCH_WINDOW_BYTES: u32 = 67108864
+pub const WS_DEFAULT_MAX_WS_WORKER: u64 = 32
+pub const WS_DEFAULT_MAX_WS_PER_STREAM: u64 = 8
+pub const WS_DEFAULT_MAX_CACHE_REQS_WORKER: u64 = 64
+pub const WS_DEFAULT_MAX_CACHE_REQS_PER_STREAM: u64 = 16
 pub const SCHED_EV_AOT_FETCH: u32 = 15
 pub const JAM_ASYNC_TAG_STR: u32 = 4
 pub const JAM_ASYNC_TAG_REJECTED: u32 = 0x80000000u32
@@ -73,6 +77,40 @@ pub enum Continuation {
         hi: u64
     },
     AbortSignal { stream_id: u32, signal_id: u32 },
+    WebSocket {
+        stream_id: u32
+        ws_id: u32
+        gen: u32
+        send_credit: u32
+        recv_credit: u32
+    },
+    CacheReq {
+        stream_id: u32
+        req_id: u32
+        gen: u32
+    },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WsRef {
+    pub stream_id: u32
+    pub ws_id: u32
+    pub gen: u32
+    pub handle_id: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CacheReqRef {
+    pub stream_id: u32
+    pub req_id: u32
+    pub gen: u32
+    pub handle_id: u32
+}
+
+pub struct CancelledStreamOps {
+    pub subfetches: Vec<CancelledSubFetch>
+    pub websockets: Vec<u32>
+    pub cache_reqs: Vec<u32>
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -144,6 +182,14 @@ pub struct WorkerScheduler {
     pub aot_fetches: Map<u32, AotFetchEntry>
     pub next_aot_subfetch_id: u32
     pub abort_signal_handles: Map<u64, u32>
+    pub ws_by_id: Map<u32, u32>
+    pub cache_req_by_id: Map<u32, u32>
+    pub max_ws_worker: u64
+    pub max_ws_per_stream: u64
+    pub max_cache_reqs_worker: u64
+    pub max_cache_reqs_per_stream: u64
+    pub next_ws_gen: u32
+    pub next_cache_gen: u32
     pub wait_until_states: Map<u32, WaitUntilState>
     pub max_subfetches_worker: u64
     pub max_subfetches_per_stream: u64
@@ -193,6 +239,12 @@ priv fn ws_release_handle_full(mut ws: WorkerScheduler, stream_id: u32, handle_i
             .AbortSignal { stream_id: sid, signal_id } => {
                 let _ = ws.abort_signal_handles.remove(ws_pair_key(sid, signal_id))
             },
+            .WebSocket { ws_id, .. } => {
+                let _ = ws.ws_by_id.remove(ws_id)
+            },
+            .CacheReq { req_id, .. } => {
+                let _ = ws.cache_req_by_id.remove(req_id)
+            },
             .None => {},
         }
     }
@@ -215,6 +267,14 @@ pub fn ws_new(max_handles: u64) -> WorkerScheduler {
         aot_fetches: Map.new(),
         next_aot_subfetch_id: WS_AOT_SUBFETCH_ID_MIN,
         abort_signal_handles: Map.new(),
+        ws_by_id: Map.new(),
+        cache_req_by_id: Map.new(),
+        max_ws_worker: WS_DEFAULT_MAX_WS_WORKER,
+        max_ws_per_stream: WS_DEFAULT_MAX_WS_PER_STREAM,
+        max_cache_reqs_worker: WS_DEFAULT_MAX_CACHE_REQS_WORKER,
+        max_cache_reqs_per_stream: WS_DEFAULT_MAX_CACHE_REQS_PER_STREAM,
+        next_ws_gen: 1u32,
+        next_cache_gen: 1u32,
         wait_until_states: Map.new(),
         max_subfetches_worker: WS_DEFAULT_MAX_SUBFETCHES_WORKER,
         max_subfetches_per_stream: WS_DEFAULT_MAX_SUBFETCHES_PER_STREAM,
@@ -526,6 +586,12 @@ pub fn ws_pop_due(mut ws: WorkerScheduler, now_ns: u64) -> Option<DueEvent> {
             },
             .AbortSignal { stream_id, signal_id } => {
                 let _ = ws.abort_signal_handles.remove(ws_pair_key(stream_id, signal_id))
+            },
+            .WebSocket { ws_id, .. } => {
+                let _ = ws.ws_by_id.remove(ws_id)
+            },
+            .CacheReq { req_id, .. } => {
+                let _ = ws.cache_req_by_id.remove(req_id)
             },
             .None => {},
         }
@@ -1170,18 +1236,250 @@ pub fn ws_stream_can_reset_arena(
     }
 }
 
-pub fn ws_cancel_stream_with_aborts(
+pub fn ws_socket_count_for_stream(ws: WorkerScheduler, stream_id: u32) -> u64 {
+    if stream_id == 0 { return 0 }
+    let count: u64 = 0
+    for i in 0..ws.continuations.len() {
+        if ws.handle_streams[i] != stream_id { continue }
+        match ws.continuations[i] {
+            .WebSocket { .. } => { count += 1 },
+            _ => {},
+        }
+    }
+    count
+}
+
+priv fn ws_socket_slot_for(ws: WorkerScheduler, stream_id: u32, ws_id: u32, gen: u32) -> Option<u64> {
+    if stream_id == 0 || ws_id == 0 || gen == 0 { return .None }
+    let hid = ws.ws_by_id.lookup(ws_id) ?? { return .None }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .WebSocket).is_none() { return .None }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    if h_slot >= ws.continuations.len() { return .None }
+    match ws.continuations[h_slot] {
+        .WebSocket { stream_id: s, ws_id: id, gen: g, .. } => {
+            if s == stream_id && id == ws_id && g == gen { .Some(h_slot) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn ws_socket_lookup_gen(ws: WorkerScheduler, stream_id: u32, ws_id: u32) -> Option<u32> {
+    if stream_id == 0 || ws_id == 0 { return .None }
+    let hid = ws.ws_by_id.lookup(ws_id) ?? { return .None }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .WebSocket).is_none() { return .None }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    if h_slot >= ws.continuations.len() { return .None }
+    match ws.continuations[h_slot] {
+        .WebSocket { stream_id: s, ws_id: id, gen, .. } => {
+            if s == stream_id && id == ws_id { .Some(gen) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn ws_socket_open(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    ws_id: u32,
+    initial_send_credit: u32,
+    initial_recv_credit: u32,
+) -> Option<WsRef> {
+    if stream_id == 0 || ws_id == 0 { return .None }
+    if initial_send_credit > WS_MAX_SUBFETCH_WINDOW_BYTES
+        || initial_recv_credit > WS_MAX_SUBFETCH_WINDOW_BYTES
+    {
+        return .None
+    }
+    if ws.ws_by_id.contains(ws_id) { return .None }
+    if ws.ws_by_id.len() >= ws.max_ws_worker { return .None }
+    if ws_socket_count_for_stream(ws, stream_id) >= ws.max_ws_per_stream { return .None }
+    let gen = ws.next_ws_gen
+    ws.next_ws_gen = if gen == 0xFFFFFFFFu32 { 1u32 } else { gen + 1u32 }
+    if gen == 0u32 { gen = 1u32 }
+    let hid = jam_web.web_handles_alloc(mut ws.handles, stream_id, .WebSocket, ws_pair_key(ws_id, gen)) ?? {
+        return .None
+    }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    ws_ensure_slot_vecs(mut ws, h_slot)
+    ws.continuations[h_slot] = .WebSocket {
+        stream_id,
+        ws_id,
+        gen,
+        send_credit: initial_send_credit,
+        recv_credit: initial_recv_credit,
+    }
+    ws.handle_streams[h_slot] = stream_id
+    ws.handle_ids[h_slot] = hid
+    ws.ws_by_id.insert(ws_id, hid)
+    .Some(WsRef { stream_id, ws_id, gen, handle_id: hid })
+}
+
+pub fn ws_socket_consume_send_credit(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    ws_id: u32,
+    gen: u32,
+    bytes: u32,
+) -> bool {
+    let h_slot = ws_socket_slot_for(ws, stream_id, ws_id, gen) ?? { return false }
+    match ws.continuations[h_slot] {
+        .WebSocket { send_credit, recv_credit, .. } => {
+            if bytes > send_credit { return false }
+            ws.continuations[h_slot] = .WebSocket {
+                stream_id, ws_id, gen, send_credit: send_credit - bytes, recv_credit,
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn ws_socket_add_send_credit(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    ws_id: u32,
+    gen: u32,
+    delta: u32,
+) -> bool {
+    if delta == 0 || delta > WS_MAX_SUBFETCH_WINDOW_BYTES { return false }
+    let h_slot = ws_socket_slot_for(ws, stream_id, ws_id, gen) ?? { return false }
+    match ws.continuations[h_slot] {
+        .WebSocket { send_credit, recv_credit, .. } => {
+            if send_credit > WS_MAX_SUBFETCH_WINDOW_BYTES - delta { return false }
+            ws.continuations[h_slot] = .WebSocket {
+                stream_id, ws_id, gen, send_credit: send_credit + delta, recv_credit,
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn ws_socket_consume_recv_credit(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    ws_id: u32,
+    gen: u32,
+    bytes: u32,
+) -> bool {
+    let h_slot = ws_socket_slot_for(ws, stream_id, ws_id, gen) ?? { return false }
+    match ws.continuations[h_slot] {
+        .WebSocket { send_credit, recv_credit, .. } => {
+            if bytes > recv_credit { return false }
+            ws.continuations[h_slot] = .WebSocket {
+                stream_id, ws_id, gen, send_credit, recv_credit: recv_credit - bytes,
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn ws_socket_add_recv_credit(
+    mut ws: WorkerScheduler,
+    stream_id: u32,
+    ws_id: u32,
+    gen: u32,
+    delta: u32,
+) -> bool {
+    if delta == 0 || delta > WS_MAX_SUBFETCH_WINDOW_BYTES { return false }
+    let h_slot = ws_socket_slot_for(ws, stream_id, ws_id, gen) ?? { return false }
+    match ws.continuations[h_slot] {
+        .WebSocket { send_credit, recv_credit, .. } => {
+            if recv_credit > WS_MAX_SUBFETCH_WINDOW_BYTES - delta { return false }
+            ws.continuations[h_slot] = .WebSocket {
+                stream_id, ws_id, gen, send_credit, recv_credit: recv_credit + delta,
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn ws_socket_close(mut ws: WorkerScheduler, stream_id: u32, ws_id: u32, gen: u32) -> bool {
+    let h_slot = ws_socket_slot_for(ws, stream_id, ws_id, gen) ?? { return false }
+    let hid = ws.handle_ids[h_slot]
+    ws_release_handle_full(mut ws, stream_id, hid)
+    true
+}
+
+pub fn ws_cache_req_count_for_stream(ws: WorkerScheduler, stream_id: u32) -> u64 {
+    if stream_id == 0 { return 0 }
+    let count: u64 = 0
+    for i in 0..ws.continuations.len() {
+        if ws.handle_streams[i] != stream_id { continue }
+        match ws.continuations[i] {
+            .CacheReq { .. } => { count += 1 },
+            _ => {},
+        }
+    }
+    count
+}
+
+pub fn ws_cache_req_lookup_gen(ws: WorkerScheduler, stream_id: u32, req_id: u32) -> Option<u32> {
+    if stream_id == 0 || req_id == 0 { return .None }
+    let hid = ws.cache_req_by_id.lookup(req_id) ?? { return .None }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .CacheReq).is_none() { return .None }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    if h_slot >= ws.continuations.len() { return .None }
+    match ws.continuations[h_slot] {
+        .CacheReq { stream_id: s, req_id: id, gen } => {
+            if s == stream_id && id == req_id { .Some(gen) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn ws_cache_req_open(mut ws: WorkerScheduler, stream_id: u32, req_id: u32) -> Option<CacheReqRef> {
+    if stream_id == 0 || req_id == 0 { return .None }
+    if ws.cache_req_by_id.contains(req_id) { return .None }
+    if ws.cache_req_by_id.len() >= ws.max_cache_reqs_worker { return .None }
+    if ws_cache_req_count_for_stream(ws, stream_id) >= ws.max_cache_reqs_per_stream { return .None }
+    let gen = ws.next_cache_gen
+    ws.next_cache_gen = if gen == 0xFFFFFFFFu32 { 1u32 } else { gen + 1u32 }
+    if gen == 0u32 { gen = 1u32 }
+    let hid = jam_web.web_handles_alloc(mut ws.handles, stream_id, .CacheReq, ws_pair_key(req_id, gen)) ?? {
+        return .None
+    }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    ws_ensure_slot_vecs(mut ws, h_slot)
+    ws.continuations[h_slot] = .CacheReq { stream_id, req_id, gen }
+    ws.handle_streams[h_slot] = stream_id
+    ws.handle_ids[h_slot] = hid
+    ws.cache_req_by_id.insert(req_id, hid)
+    .Some(CacheReqRef { stream_id, req_id, gen, handle_id: hid })
+}
+
+pub fn ws_cache_req_complete(mut ws: WorkerScheduler, stream_id: u32, req_id: u32, gen: u32) -> bool {
+    if stream_id == 0 || req_id == 0 || gen == 0 { return false }
+    let hid = ws.cache_req_by_id.lookup(req_id) ?? { return false }
+    if jam_web.web_handles_get(ws.handles, stream_id, hid, .CacheReq).is_none() { return false }
+    let h_slot = jam_web.web_handle_slot_index(hid)
+    if h_slot >= ws.continuations.len() { return false }
+    match ws.continuations[h_slot] {
+        .CacheReq { stream_id: s, req_id: id, gen: g } => {
+            if s != stream_id || id != req_id || g != gen { return false }
+        },
+        _ => { return false },
+    }
+    ws_release_handle_full(mut ws, stream_id, hid)
+    true
+}
+
+pub fn ws_cancel_stream_all(
     mut ws: WorkerScheduler,
     slot_idx: u64,
     stream_id: u32,
-) -> Vec<CancelledSubFetch> {
+) -> CancelledStreamOps {
     if slot_idx < WS_STREAM_WALL_SLOTS {
         ws.timers.set(slot_idx, .None)
     }
-    let aborts: Vec<CancelledSubFetch> = []
+    let subfetches: Vec<CancelledSubFetch> = []
+    let websockets: Vec<u32> = []
+    let cache_reqs: Vec<u32> = []
     // Never wipe top-level module-init timers (stream_id == 0) when a request stream closes.
     if stream_id == 0 {
-        return move aborts
+        return CancelledStreamOps { subfetches: move subfetches, websockets: move websockets, cache_reqs: move cache_reqs }
     }
     let ids = jam_web.web_handles_ids_for_stream(ws.handles, stream_id)
     for hid in ids {
@@ -1190,8 +1488,14 @@ pub fn ws_cancel_stream_with_aborts(
             match ws.continuations[h_slot] {
                 .SubFetch { subfetch_id, gen, aborted, .. } => {
                     if !aborted {
-                        aborts.push(CancelledSubFetch { subfetch_id, gen })
+                        subfetches.push(CancelledSubFetch { subfetch_id, gen })
                     }
+                },
+                .WebSocket { ws_id, .. } => {
+                    websockets.push(ws_id)
+                },
+                .CacheReq { req_id, .. } => {
+                    cache_reqs.push(req_id)
                 },
                 _ => {},
             }
@@ -1204,7 +1508,35 @@ pub fn ws_cancel_stream_with_aborts(
         ws.ready_fetches.clear()
         ws.ready_fetch_head = 0
     }
-    move aborts
+    CancelledStreamOps { subfetches: move subfetches, websockets: move websockets, cache_reqs: move cache_reqs }
+}
+
+pub fn ws_cancel_stream_with_aborts(
+    mut ws: WorkerScheduler,
+    slot_idx: u64,
+    stream_id: u32,
+) -> Vec<CancelledSubFetch> {
+    let ops = ws_cancel_stream_all(mut ws, slot_idx, stream_id)
+    move ops.subfetches
+}
+
+pub fn ws_expire_wait_until_all(
+    mut ws: WorkerScheduler,
+    slot_idx: u64,
+    stream_id: u32,
+    now_ns: u64,
+) -> CancelledStreamOps {
+    if stream_id != 0 {
+        match ws.wait_until_states.lookup(stream_id) {
+            .Some(cur) => {
+                if cur.pending > 0 && cur.deadline_ns > 0 && now_ns >= cur.deadline_ns {
+                    return ws_cancel_stream_all(mut ws, slot_idx, stream_id)
+                }
+            },
+            .None => {},
+        }
+    }
+    CancelledStreamOps { subfetches: [], websockets: [], cache_reqs: [] }
 }
 
 pub fn ws_expire_wait_until(
@@ -1213,18 +1545,8 @@ pub fn ws_expire_wait_until(
     stream_id: u32,
     now_ns: u64,
 ) -> Vec<CancelledSubFetch> {
-    if stream_id == 0 {
-        return []
-    }
-    match ws.wait_until_states.lookup(stream_id) {
-        .Some(cur) => {
-            if cur.pending > 0 && cur.deadline_ns > 0 && now_ns >= cur.deadline_ns {
-                return ws_cancel_stream_with_aborts(mut ws, slot_idx, stream_id)
-            }
-        },
-        .None => {},
-    }
-    []
+    let ops = ws_expire_wait_until_all(mut ws, slot_idx, stream_id, now_ns)
+    move ops.subfetches
 }
 
 pub fn ws_cancel_stream(mut ws: WorkerScheduler, slot_idx: u64, stream_id: u32) {
@@ -1242,6 +1564,8 @@ pub fn ws_stream_has_pending_ops(ws: WorkerScheduler, stream_id: u32) -> bool {
             .QjsFetch { .. } => { return true },
             .SubFetch { .. } => { return true },
             .AotTimer { .. } => { return true },
+            .WebSocket { .. } => { return true },
+            .CacheReq { .. } => { return true },
             .AbortSignal { .. } => {},
             .None => {},
         }
@@ -1297,10 +1621,12 @@ pub fn ws_invariants_hold(ws: WorkerScheduler) -> bool {
     if ws.continuations.len() != ws.handle_streams.len() { return false }
     if ws.continuations.len() != ws.handle_ids.len() { return false }
     if ws.ready_fetch_head > ws.ready_fetches.len() { return false }
-    let map_total = ws.qjs_timer_handles.len() + ws.aot_op_handles.len() + ws.qjs_fetch_handles.len() + ws.subfetch_by_id.len() + ws.abort_signal_handles.len()
+    let map_total = ws.qjs_timer_handles.len() + ws.aot_op_handles.len() + ws.qjs_fetch_handles.len() + ws.subfetch_by_id.len() + ws.abort_signal_handles.len() + ws.ws_by_id.len() + ws.cache_req_by_id.len()
     if map_total != ws.handles.active_count { return false }
     if ws.subfetch_by_id.len() > ws.max_subfetches_worker { return false }
-    if ws.next_subfetch_gen == 0u32 { return false }
+    if ws.ws_by_id.len() > ws.max_ws_worker { return false }
+    if ws.cache_req_by_id.len() > ws.max_cache_reqs_worker { return false }
+    if ws.next_subfetch_gen == 0u32 || ws.next_ws_gen == 0u32 || ws.next_cache_gen == 0u32 { return false }
     for sid in ws.wait_until_states.keys() {
         if sid == 0 { return false }
         match ws.wait_until_states.lookup(sid) {
@@ -1311,6 +1637,8 @@ pub fn ws_invariants_hold(ws: WorkerScheduler) -> bool {
         }
     }
     let per_stream_sf: Map<u32, u64> = Map.new()
+    let per_stream_ws: Map<u32, u64> = Map.new()
+    let per_stream_cache: Map<u32, u64> = Map.new()
     for sf_id in ws.aot_fetches.keys() {
         let hid = ws.subfetch_by_id.lookup(sf_id) ?? { return false }
         let hs = jam_web.web_handle_slot_index(hid)
@@ -1375,6 +1703,29 @@ pub fn ws_invariants_hold(ws: WorkerScheduler) -> bool {
                 if ws.abort_signal_handles.lookup(ws_pair_key(stream_id, signal_id)) != .Some(hid) { return false }
                 if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_some() { return false }
             },
+            .WebSocket { stream_id, ws_id, gen, send_credit, recv_credit } => {
+                let hid = ws.handle_ids[i]
+                if stream_id == 0 || ws_id == 0 || gen == 0 { return false }
+                if ws.handle_streams[i] != stream_id { return false }
+                if jam_web.web_handles_get(ws.handles, stream_id, hid, .WebSocket).is_none() { return false }
+                if ws.ws_by_id.lookup(ws_id) != .Some(hid) { return false }
+                if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_some() { return false }
+                if send_credit > WS_MAX_SUBFETCH_WINDOW_BYTES || recv_credit > WS_MAX_SUBFETCH_WINDOW_BYTES { return false }
+                let wc = (per_stream_ws.lookup(stream_id) ?? 0u64) + 1u64
+                if wc > ws.max_ws_per_stream { return false }
+                per_stream_ws.insert(stream_id, wc)
+            },
+            .CacheReq { stream_id, req_id, gen } => {
+                let hid = ws.handle_ids[i]
+                if stream_id == 0 || req_id == 0 || gen == 0 { return false }
+                if ws.handle_streams[i] != stream_id { return false }
+                if jam_web.web_handles_get(ws.handles, stream_id, hid, .CacheReq).is_none() { return false }
+                if ws.cache_req_by_id.lookup(req_id) != .Some(hid) { return false }
+                if ws.timers.due_of(WS_STREAM_WALL_SLOTS + i).is_some() { return false }
+                let cc = (per_stream_cache.lookup(stream_id) ?? 0u64) + 1u64
+                if cc > ws.max_cache_reqs_per_stream { return false }
+                per_stream_cache.insert(stream_id, cc)
+            },
         }
     }
     true
@@ -1392,6 +1743,8 @@ pub struct WorkerSchedulerSm {
     pub s1_task_pending: bool // immediate unclamped internal macrotask (t0, cb_id=11)
     pub s1_task_done: bool   // internal macrotask executed in this stream lifecycle
     pub s1_fetch_state: u8   // 0 = none, 1 = pending(gen=1), 2 = settled(gen=1)
+    pub s1_ws_open: bool     // outbound WebSocket active on stream 1
+    pub s1_cache_pending: bool // in-flight Cache RPC active on stream 1
     pub top_timer_live: bool // module-init timer (stream_id == 0) survives request cancel
     pub microtask_pending: bool
     pub s1_closed: bool
@@ -1407,6 +1760,8 @@ pub fn ws_sm_new() -> WorkerSchedulerSm {
         s1_task_pending: false,
         s1_task_done: false,
         s1_fetch_state: 0,
+        s1_ws_open: false,
+        s1_cache_pending: false,
         top_timer_live: true,
         microtask_pending: false,
         s1_closed: false,
@@ -1421,6 +1776,8 @@ pub fn ws_sm_is_idle(s: WorkerSchedulerSm) -> bool {
         && s.s1_aot_timer_due == 0
         && !s.s1_task_pending
         && s.s1_fetch_state == 0
+        && !s.s1_ws_open
+        && !s.s1_cache_pending
         && !s.microtask_pending
 }
 
@@ -1432,7 +1789,7 @@ pub fn ws_sm_invariants_hold(s: WorkerSchedulerSm) -> bool {
     if s.s1_fetch_state > 2 { return false }
     if s.s1_last_due > 4 { return false }
     if s.s1_task_pending && s.s1_task_done { return false }
-    if s.s1_closed && (s.s1_wall_due != 0 || s.s1_qjs_timer_due != 0 || s.s1_aot_timer_due != 0 || s.s1_task_pending || s.s1_fetch_state != 0) {
+    if s.s1_closed && (s.s1_wall_due != 0 || s.s1_qjs_timer_due != 0 || s.s1_aot_timer_due != 0 || s.s1_task_pending || s.s1_fetch_state != 0 || s.s1_ws_open || s.s1_cache_pending) {
         return false
     }
     true

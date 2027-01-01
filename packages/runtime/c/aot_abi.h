@@ -38,6 +38,11 @@ typedef struct JamSchedOutbox JamSchedOutbox;
 #define JAM_SCHED_EV_WAIT_UNTIL_REG      13u
 #define JAM_SCHED_EV_WAIT_UNTIL_SETTLE   14u
 #define JAM_SCHED_EV_AOT_FETCH           15u
+#define JAM_SCHED_EV_WS_OPEN             16u
+#define JAM_SCHED_EV_WS_SEND             17u
+#define JAM_SCHED_EV_WS_CLOSE            18u
+#define JAM_SCHED_EV_WS_WINDOW           19u
+#define JAM_SCHED_EV_CACHE_REQ           20u
 
 typedef struct JamSchedEvent {
     uint32_t kind;

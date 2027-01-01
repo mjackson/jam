@@ -59,6 +59,12 @@ void jam_qjs_clear_oom_hit(JamQjsContext *ctx);
 #define JAM_QJS_FETCH_EV_RES_BODY 2u
 #define JAM_QJS_FETCH_EV_WINDOW   3u
 #define JAM_QJS_FETCH_EV_ABORT    4u
+#define JAM_QJS_WS_EV_OPEN   1u
+#define JAM_QJS_WS_EV_TEXT   2u
+#define JAM_QJS_WS_EV_BINARY 3u
+#define JAM_QJS_WS_EV_CLOSE  4u
+#define JAM_QJS_WS_EV_ERROR  5u
+#define JAM_QJS_WS_EV_WINDOW 6u
 void jam_qjs_set_sched_outbox(JamQjsContext *ctx, JamSchedOutbox *outbox);
 void jam_qjs_set_default_stream_id(JamQjsContext *ctx, uint32_t stream_id);
 uint64_t jam_qjs_drain_sched_events(JamQjsContext *ctx, JamSchedEvent *out, size_t out_cap);
@@ -66,10 +72,25 @@ uint64_t jam_qjs_drain_logs(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap
 int32_t jam_qjs_has_pending_logs(const JamQjsContext *ctx);
 uint64_t jam_qjs_drain_fetch_cmds(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap);
 int32_t jam_qjs_has_pending_fetch_cmds(const JamQjsContext *ctx);
+uint64_t jam_qjs_drain_ws_cmds(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap);
+int32_t jam_qjs_has_pending_ws_cmds(const JamQjsContext *ctx);
+uint64_t jam_qjs_drain_cache_cmds(JamQjsContext *ctx, uint8_t *out_buf, size_t out_cap);
+int32_t jam_qjs_has_pending_cache_cmds(const JamQjsContext *ctx);
 int32_t jam_qjs_has_wait_until(const JamQjsContext *ctx, uint32_t stream_id);
 int32_t jam_qjs_deliver_fetch_event(
     JamQjsContext *ctx, JamRequestCtx *req,
     uint32_t kind, uint32_t subfetch_id, uint32_t flags, uint32_t code,
+    const uint8_t *data, size_t len
+);
+int32_t jam_qjs_deliver_ws_event(
+    JamQjsContext *ctx, JamRequestCtx *req,
+    uint32_t kind, uint32_t ws_id, uint32_t flags, uint32_t code, uint32_t error_code,
+    const uint8_t *proto, size_t proto_len,
+    const uint8_t *data, size_t len
+);
+int32_t jam_qjs_deliver_cache_res(
+    JamQjsContext *ctx, JamRequestCtx *req,
+    uint32_t req_id, uint32_t op, int32_t status, uint32_t flags, int32_t bucket_index,
     const uint8_t *data, size_t len
 );
 uint64_t jam_qjs_take_settled_fetches(JamQjsContext *ctx, uint32_t *out_gens, size_t out_gens_cap);

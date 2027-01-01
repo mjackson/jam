@@ -113,6 +113,25 @@ int32_t jam_worker_deliver_fetch_event(
     uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
     uint64_t *out_cpu_used_ns, size_t out_cpu_cap
 );
+uint64_t jam_worker_drain_ws_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap);
+int32_t jam_worker_has_pending_ws_cmds(const JamWorkerRt *rt);
+int32_t jam_worker_deliver_ws_event(
+    JamWorkerRt *rt,
+    uint32_t kind, uint32_t ws_id, uint32_t flags, uint32_t code, uint32_t error_code,
+    const uint8_t *proto, size_t proto_len,
+    const uint8_t *data, size_t len,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
+uint64_t jam_worker_drain_cache_cmds(JamWorkerRt *rt, uint8_t *out_buf, size_t out_cap);
+int32_t jam_worker_has_pending_cache_cmds(const JamWorkerRt *rt);
+int32_t jam_worker_deliver_cache_res(
+    JamWorkerRt *rt,
+    uint32_t req_id, uint32_t op, int32_t status, uint32_t flags, int32_t bucket_index,
+    const uint8_t *data, size_t len,
+    uint32_t cpu_budget_ms, uint64_t cpu_used_ns, uint64_t wall_deadline_ns,
+    uint64_t *out_cpu_used_ns, size_t out_cpu_cap
+);
 uint64_t jam_worker_qjs_take_settled_fetches(JamWorkerRt *rt, uint32_t *out_gens, size_t out_gens_cap);
 int32_t jam_worker_qjs_invoke_timer(
     JamWorkerRt *rt,

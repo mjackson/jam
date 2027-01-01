@@ -708,6 +708,55 @@ static JSValue op_compress_dispatch(JSContext *ctx, JSValueConst this_val, int a
     return call_dispatch_op(ctx, argc, argv, jam_web_compress_dispatch);
 }
 
+/* req wire format: [state_len:u32 LE][state_bytes][chunk_bytes]. */
+static JSValue op_sse_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_ThrowTypeError(ctx, "sseDispatch requires (op, req)");
+    uint32_t op = 0u;
+    if (JS_ToUint32(ctx, &op, argv[0]) < 0) return JS_EXCEPTION;
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    JSValue err = ops_extract_bytes(ctx, argv[1], 0, &ptr, &len, &keep);
+    if (JS_IsException(err)) return JS_EXCEPTION;
+    if (len < 4u || !ptr) {
+        JS_FreeValue(ctx, keep);
+        return JS_NewInt32(ctx, -3);
+    }
+    uint32_t st_len = ((uint32_t)ptr[0]) | ((uint32_t)ptr[1] << 8)
+                    | ((uint32_t)ptr[2] << 16) | ((uint32_t)ptr[3] << 24);
+    if ((size_t)st_len > len - 4u) {
+        JS_FreeValue(ctx, keep);
+        return JS_NewInt32(ctx, -3);
+    }
+    const uint8_t *st_ptr = ops_safe_cp(ptr + 4u, (size_t)st_len);
+    size_t ch_len = (len - 4u) - (size_t)st_len;
+    const uint8_t *ch_ptr = ops_safe_cp(ptr + 4u + (size_t)st_len, ch_len);
+    uint8_t stack[WEB_OPS_STACK_CAP];
+    uint8_t *buf = stack;
+    size_t cap = sizeof(stack);
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_sse_dispatch(op, st_ptr, (size_t)st_len, ch_ptr, ch_len, buf, cap, &olen, 1u);
+    if (rc == -2 && olen > WEB_OPS_MAX_BYTES) {
+        JS_FreeValue(ctx, keep);
+        return JS_NewInt32(ctx, -7);
+    }
+    if (rc == -2 && olen > cap) {
+        uint8_t *bigger = (uint8_t *)js_malloc(ctx, (size_t)olen);
+        if (!bigger) {
+            JS_FreeValue(ctx, keep);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        buf = bigger;
+        cap = (size_t)olen;
+        rc = jam_web_sse_dispatch(op, st_ptr, (size_t)st_len, ch_ptr, ch_len, buf, cap, &olen, 1u);
+    }
+    JS_FreeValue(ctx, keep);
+    JSValue res = (rc == 0 && olen <= cap) ? ops_return_u8(ctx, buf, (size_t)olen) : JS_NewInt32(ctx, rc);
+    if (buf != stack) js_free(ctx, buf);
+    return res;
+}
+
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((noinline))
 #endif
@@ -829,6 +878,95 @@ static JSValue op_fetch_abort(JSContext *ctx, JSValueConst this_val, int argc, J
     return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
 }
 
+static JSValue op_set_ws_deliver(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, jam_qjs_set_ws_deliver(ctx, argv[0]) == 0 ? 1 : 0);
+}
+
+static JSValue op_ws_open(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NewUint32(ctx, 0u);
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    if (JS_IsException(ops_extract_bytes(ctx, argv[0], 0, &ptr, &len, &keep))) return JS_EXCEPTION;
+    uint32_t id = jam_qjs_push_ws_cmd(ctx, (uint16_t)JAM_SCHED_EV_WS_OPEN, 0u, 0u, ops_safe_cp(ptr, len), len);
+    JS_FreeValue(ctx, keep);
+    return JS_NewUint32(ctx, id);
+}
+
+static JSValue op_ws_send(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_NewInt32(ctx, 0);
+    uint32_t ws_id = 0u, flags = 0u;
+    if (JS_ToUint32(ctx, &ws_id, argv[0]) < 0 || JS_ToUint32(ctx, &flags, argv[1]) < 0) return JS_EXCEPTION;
+    if (ws_id == 0u || (flags & ~0xFFu) != 0u || (flags != 1u && flags != 2u)) return JS_NewInt32(ctx, 0);
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    if (!JS_IsNull(argv[2]) && !JS_IsUndefined(argv[2])) {
+        if (JS_IsException(ops_extract_bytes(ctx, argv[2], 0, &ptr, &len, &keep))) return JS_EXCEPTION;
+    }
+    uint32_t ok = jam_qjs_push_ws_cmd(ctx, (uint16_t)JAM_SCHED_EV_WS_SEND, ws_id, flags, ops_safe_cp(ptr, len), len);
+    JS_FreeValue(ctx, keep);
+    return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
+}
+
+static JSValue op_ws_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_NewInt32(ctx, 0);
+    uint32_t ws_id = 0u, code = 0u;
+    if (JS_ToUint32(ctx, &ws_id, argv[0]) < 0) return JS_EXCEPTION;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) && JS_ToUint32(ctx, &code, argv[1]) < 0) return JS_EXCEPTION;
+    if (ws_id == 0u || code > 65535u) return JS_NewInt32(ctx, 0);
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    if (argc >= 3 && !JS_IsNull(argv[2]) && !JS_IsUndefined(argv[2])) {
+        if (JS_IsException(ops_extract_bytes(ctx, argv[2], 0, &ptr, &len, &keep))) return JS_EXCEPTION;
+    }
+    if (len > 123u || (code == 0u && len > 0u)) {
+        JS_FreeValue(ctx, keep);
+        return JS_NewInt32(ctx, 0);
+    }
+    uint32_t aux = (code != 0u) ? ((1u << 16) | (code & 0xFFFFu)) : 0u;
+    uint32_t ok = jam_qjs_push_ws_cmd(ctx, (uint16_t)JAM_SCHED_EV_WS_CLOSE, ws_id, aux, ops_safe_cp(ptr, len), len);
+    JS_FreeValue(ctx, keep);
+    return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
+}
+
+static JSValue op_ws_pull_credit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_NewInt32(ctx, 0);
+    uint32_t ws_id = 0u, delta = 0u;
+    if (JS_ToUint32(ctx, &ws_id, argv[0]) < 0 || JS_ToUint32(ctx, &delta, argv[1]) < 0) return JS_EXCEPTION;
+    if (ws_id == 0u || delta == 0u || delta > 67108864u) return JS_NewInt32(ctx, 0);
+    uint32_t ok = jam_qjs_push_ws_cmd(ctx, (uint16_t)JAM_SCHED_EV_WS_WINDOW, ws_id, delta, NULL, 0u);
+    return JS_NewInt32(ctx, ok != 0u ? 1 : 0);
+}
+
+static JSValue op_set_cache_deliver(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, jam_qjs_set_cache_deliver(ctx, argv[0]) == 0 ? 1 : 0);
+}
+
+static JSValue op_cache_op(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_NewUint32(ctx, 0u);
+    uint32_t op = 0u;
+    if (JS_ToUint32(ctx, &op, argv[0]) < 0) return JS_EXCEPTION;
+    if (op < 1u || op > 9u) return JS_NewUint32(ctx, 0u);
+    uint8_t *ptr = NULL;
+    size_t len = 0u;
+    JSValue keep = JS_UNDEFINED;
+    if (JS_IsException(ops_extract_bytes(ctx, argv[1], 0, &ptr, &len, &keep))) return JS_EXCEPTION;
+    uint32_t id = jam_qjs_push_cache_cmd(ctx, op, ops_safe_cp(ptr, len), len);
+    JS_FreeValue(ctx, keep);
+    return JS_NewUint32(ctx, id);
+}
+
 static JSValue op_is_promise(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     return JS_NewBool(ctx, argc >= 1 && JS_IsPromise(argv[0]));
@@ -852,6 +990,13 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("fetchReqBody", 3, op_fetch_req_body),
     JS_CFUNC_DEF("fetchPullCredit", 2, op_fetch_pull_credit),
     JS_CFUNC_DEF("fetchAbort", 2, op_fetch_abort),
+    JS_CFUNC_DEF("setWsDeliver", 1, op_set_ws_deliver),
+    JS_CFUNC_DEF("wsOpen", 1, op_ws_open),
+    JS_CFUNC_DEF("wsSend", 3, op_ws_send),
+    JS_CFUNC_DEF("wsClose", 3, op_ws_close),
+    JS_CFUNC_DEF("wsPullCredit", 2, op_ws_pull_credit),
+    JS_CFUNC_DEF("setCacheDeliver", 1, op_set_cache_deliver),
+    JS_CFUNC_DEF("cacheOp", 2, op_cache_op),
     JS_CFUNC_DEF("waitUntilTrack", 2, op_wait_until_track),
     JS_CFUNC_DEF("clockWallMs", 0, op_clock_wall_ms),
     JS_CFUNC_DEF("clockMonoNs", 0, op_clock_mono_ns),
@@ -886,6 +1031,7 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("textDecode", 3, op_text_decode),
     JS_CFUNC_DEF("cryptoDispatch", 2, op_crypto_dispatch),
     JS_CFUNC_DEF("compressDispatch", 2, op_compress_dispatch),
+    JS_CFUNC_DEF("sseDispatch", 2, op_sse_dispatch),
 };
 
 JSValue jam_web_ops_new_object(JSContext *ctx) {
