@@ -67705,7 +67705,7 @@ JSValue JS_AotAwaitAttach(
 }
 
 static inline void js_aot_ic_entry_clear(JSRuntime *rt, JSAotIcEntry *e) {
-    if (e->shape && e->kind >= 1u && e->kind <= 5u)
+    if (e->shape && e->kind >= 1u && e->kind <= 7u)
         js_free_shape(rt, (JSShape *)e->shape);
     e->shape = NULL;
     e->prop_idx = 0u;
@@ -67841,6 +67841,119 @@ int JS_AotFastArrayPush(JSContext *ctx, JSValueConst arr, JSValueConst val) {
     return JS_SetPropertyInt64(ctx, arr, len, JS_DupValue(ctx, val));
 }
 
+static inline bool js_aot_is_exotic_ic_class(uint16_t class_id) {
+    return class_id == JS_CLASS_ARRAY ||
+           (class_id >= JS_CLASS_UINT8C_ARRAY && class_id <= JS_CLASS_FLOAT64_ARRAY);
+}
+
+static inline bool js_aot_atom_is_safe_exotic_prop(JSRuntime *rt, JSAtom atom, uint16_t class_id) {
+    if (atom == JS_ATOM_NULL || atom == JS_ATOM_length || __JS_AtomIsTaggedInt(atom) ||
+        atom >= (JSAtom)rt->atom_size)
+        return false;
+    JSAtomStruct *p = rt->atom_array[atom];
+    if (atom_is_free(p) || p->atom_type != JS_ATOM_TYPE_STRING || p->len == 0 || p->is_wide_char)
+        return false;
+    uint8_t c = str8(p)[0];
+    if (c >= '0' && c <= '9')
+        return false;
+    if (class_id == JS_CLASS_ARRAY)
+        return true;
+    /* TypedArray: also reject canonical numeric index strings ('-0', '-1.5', '-Infinity', 'Infinity', 'NaN'). */
+    if (c == '-')
+        return false;
+    if (p->len == 3 && memcmp(str8(p), "NaN", 3) == 0)
+        return false;
+    if (p->len == 8 && memcmp(str8(p), "Infinity", 8) == 0)
+        return false;
+    return true;
+}
+
+static inline bool js_aot_is_array_push_cfunc(JSContext *ctx, JSValueConst fn) {
+    if (JS_VALUE_GET_TAG(fn) != JS_TAG_OBJECT)
+        return false;
+    JSObject *fo = JS_VALUE_GET_OBJ(fn);
+    return fo->class_id == JS_CLASS_C_FUNCTION &&
+           fo->u.cfunc.cproto == JS_CFUNC_generic_magic &&
+           fo->u.cfunc.magic == 0 &&
+           fo->u.cfunc.realm == ctx &&
+           fo->u.cfunc.c_function.generic_magic == js_array_push;
+}
+
+static inline bool js_aot_try_fast_cfunc_call(
+    JSContext *ctx, JSValueConst fn, JSValueConst recv, int argc, JSValueConst *argv, JSValue *out_res
+) {
+    if (JS_VALUE_GET_TAG(fn) != JS_TAG_OBJECT || (argc > 0 && !argv))
+        return false;
+    JSObject *fo = JS_VALUE_GET_OBJ(fn);
+    if (fo->class_id != JS_CLASS_C_FUNCTION || fo->u.cfunc.realm != ctx)
+        return false;
+    if (fo->u.cfunc.cproto == JS_CFUNC_generic_magic) {
+        JSCFunctionMagic *fn_m = fo->u.cfunc.c_function.generic_magic;
+        int magic = fo->u.cfunc.magic;
+        if (fn_m == js_map_get && magic == 0 && argc >= 1) {
+            *out_res = js_map_get(ctx, recv, argc, argv, 0);
+            return true;
+        }
+        if (fn_m == js_map_set && ((magic == 0 && argc >= 2) || (magic == MAGIC_SET && argc >= 1))) {
+            *out_res = js_map_set(ctx, recv, argc, argv, magic);
+            return true;
+        }
+        if (fn_m == js_map_has && (magic == 0 || magic == MAGIC_SET) && argc >= 1) {
+            *out_res = js_map_has(ctx, recv, argc, argv, magic);
+            return true;
+        }
+        if (fn_m == js_array_push && magic == 0 && argc == 1) {
+            *out_res = js_array_push(ctx, recv, argc, argv, 0);
+            return true;
+        }
+        if (fn_m == js_dataview_getValue && argc >= 1) {
+            *out_res = js_dataview_getValue(ctx, recv, argc, argv, magic);
+            return true;
+        }
+        if (fn_m == js_dataview_setValue && argc >= 2) {
+            *out_res = js_dataview_setValue(ctx, recv, argc, argv, magic);
+            return true;
+        }
+    } else if (fo->u.cfunc.cproto == JS_CFUNC_generic &&
+               fo->u.cfunc.c_function.generic == js_typed_array_set && argc >= 1) {
+        *out_res = js_typed_array_set(ctx, recv, argc, argv);
+        return true;
+    }
+    return false;
+}
+
+static inline bool js_aot_holder_ok_for_atom(JSRuntime *rt, JSObject *h, JSAtom atom) {
+    if (!h || !h->prop || !h->shape)
+        return false;
+    if (!h->is_exotic)
+        return true;
+    return js_aot_is_exotic_ic_class(h->class_id) &&
+           js_aot_atom_is_safe_exotic_prop(rt, atom, h->class_id);
+}
+
+static inline bool js_aot_can_cache_add_prop(JSContext *ctx, JSObject *p, JSAtom atom) {
+    if (!p || p->is_exotic || p->is_prototype || !p->extensible || !p->shape || !p->shape->is_hashed)
+        return false;
+    if (p == JS_VALUE_GET_OBJ(ctx->global_obj))
+        return false;
+    if (atom == JS_ATOM_NULL || atom == JS_ATOM___proto__ || atom == JS_ATOM_length ||
+        __JS_AtomIsTaggedInt(atom) || atom >= (JSAtom)ctx->rt->atom_size)
+        return false;
+    JSAtomStruct *ap = ctx->rt->atom_array[atom];
+    if (atom_is_free(ap) || ap->atom_type != JS_ATOM_TYPE_STRING)
+        return false;
+    JSProperty *pr = NULL;
+    if (find_own_property(&pr, p, atom) != NULL)
+        return false;
+    for (JSObject *h = p->shape->proto; h != NULL; h = h->shape->proto) {
+        if (h->is_exotic || !h->shape)
+            return false;
+        if (find_own_property(&pr, h, atom) != NULL)
+            return false;
+    }
+    return true;
+}
+
 JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char *name, size_t name_len) {
     if (!ctx || !ctx->rt) return JS_UNDEFINED;
     if (JS_IsUninitialized(obj)) obj = ctx->global_obj;
@@ -67849,24 +67962,31 @@ JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, cons
         atom_hit = js_aot_atom_eq_utf8(ctx->rt, (JSAtom)slot->atom, name, name_len);
         if (likely(atom_hit && JS_IsObject(obj))) {
             JSObject *p = JS_VALUE_GET_OBJ(obj);
-            if (likely(!p->is_exotic && p->shape)) {
+            bool is_exo = p->is_exotic != 0;
+            bool exo_ok = !is_exo ||
+                (js_aot_is_exotic_ic_class(p->class_id) &&
+                 js_aot_atom_is_safe_exotic_prop(ctx->rt, (JSAtom)slot->atom, p->class_id));
+            if (likely(exo_ok && p->shape)) {
                 const JSAotIcEntry *es = (const JSAotIcEntry *)slot;
                 uint16_t cur_ep = ctx->rt->aot_proto_epoch;
                 for (uint32_t i = 0; i < 4u; i++) {
                     const JSAotIcEntry *e = &es[i];
                     if (e->shape != p->shape) continue;
-                    if (e->kind == 1u && p->prop && e->prop_idx < (uint32_t)p->shape->prop_count)
+                    if (!is_exo && e->kind == 1u && p->prop && e->prop_idx < (uint32_t)p->shape->prop_count)
                         return JS_DupValue(ctx, p->prop[e->prop_idx].u.value);
                     if ((e->kind == 3u || e->kind == 4u) && e->proto_epoch != 0u && e->proto_epoch == cur_ep) {
                         JSObject *h = js_aot_ic_holder(p, (uint32_t)(e->kind - 2u), e->proto_epoch, cur_ep);
-                        if (likely(h && !h->is_exotic && h->prop && h->shape && e->prop_idx < (uint32_t)h->shape->prop_count))
+                        if (likely(js_aot_holder_ok_for_atom(ctx->rt, h, (JSAtom)slot->atom) &&
+                                   e->prop_idx < (uint32_t)h->shape->prop_count))
                             return JS_DupValue(ctx, h->prop[e->prop_idx].u.value);
                     }
                     if (e->kind == 5u) {
                         uint32_t hop = (e->prop_idx >> 28) & 3u;
                         uint32_t idx = e->prop_idx & 0x0FFFFFFFu;
+                        if (is_exo && hop == 0u) continue;
                         JSObject *h = js_aot_ic_holder(p, hop, e->proto_epoch, cur_ep);
-                        if (likely(h && !h->is_exotic && h->prop && h->shape && idx < (uint32_t)h->shape->prop_count &&
+                        if (likely(js_aot_holder_ok_for_atom(ctx->rt, h, (JSAtom)slot->atom) &&
+                                   idx < (uint32_t)h->shape->prop_count &&
                                    (get_shape_prop(h->shape)[idx].flags & JS_PROP_TMASK) == JS_PROP_GETSET)) {
                             JSObject *g = h->prop[idx].u.getset.getter;
                             return g ? JS_Call(ctx, JS_MKPTR(JS_TAG_OBJECT, g), obj, 0, NULL) : JS_UNDEFINED;
@@ -67882,11 +68002,23 @@ JSValue JS_AotIcGetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, cons
     JSValue res = JS_GetProperty(ctx, obj, atom);
     if (!JS_IsException(res) && slot && JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
-        if (!p->is_exotic && p->shape && p->shape->is_hashed) {
+        bool is_exo = p->is_exotic != 0;
+        bool exo_ok = !is_exo ||
+            (js_aot_is_exotic_ic_class(p->class_id) &&
+             js_aot_atom_is_safe_exotic_prop(ctx->rt, atom, p->class_id));
+        if (exo_ok && p->shape && p->shape->is_hashed) {
             uint16_t cur_ep = ctx->rt->aot_proto_epoch;
             bool cached = false;
             JSObject *h = p;
-            for (uint32_t hop = 0; hop <= 2u && h && !h->is_exotic && h->prop && h->shape; hop++) {
+            for (uint32_t hop = 0; hop <= 2u && h && h->shape; hop++) {
+                if (hop == 0u && is_exo) {
+                    JSProperty *own_pr = NULL;
+                    if (find_own_property(&own_pr, p, atom) != NULL)
+                        break;
+                    h = h->shape->proto;
+                    continue;
+                }
+                if (!js_aot_holder_ok_for_atom(ctx->rt, h, atom)) break;
                 if (hop > 0u && cur_ep == 0u) break;
                 JSProperty *pr = NULL;
                 JSShapeProperty *prs = find_own_property(&pr, h, atom);
@@ -67937,6 +68069,15 @@ int JS_AotIcSetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const ch
                         JS_FreeValue(ctx, old);
                         return 1;
                     }
+                    if (e->kind == 6u && p->extensible &&
+                        e->proto_epoch != 0u && e->proto_epoch == cur_ep &&
+                        p != JS_VALUE_GET_OBJ(ctx->global_obj) &&
+                        (JSAtom)slot->atom != JS_ATOM___proto__) {
+                        JSProperty *pr = add_property(ctx, p, (JSAtom)slot->atom, JS_PROP_C_W_E);
+                        if (unlikely(!pr)) return -1;
+                        pr->u.value = JS_DupValue(ctx, val);
+                        return 1;
+                    }
                     if (e->kind == 5u) {
                         uint32_t hop = (e->prop_idx >> 28) & 3u;
                         uint32_t idx = e->prop_idx & 0x0FFFFFFFu;
@@ -67962,7 +68103,26 @@ int JS_AotIcSetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const ch
     }
     JSAtom atom = atom_hit ? JS_DupAtom(ctx, (JSAtom)slot->atom) : JS_NewAtomLen(ctx, name, name_len);
     if (atom == JS_ATOM_NULL) return -1;
+    JSShape *pre_sh = NULL;
+    uint16_t pre_ep = ctx->rt->aot_proto_epoch;
+    if (slot && pre_ep != 0u && JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (js_aot_can_cache_add_prop(ctx, p, atom))
+            pre_sh = js_dup_shape(p->shape);
+    }
     int ret = JS_SetProperty(ctx, obj, atom, JS_DupValue(ctx, val));
+    if (pre_sh) {
+        if (ret > 0 && JS_IsObject(obj) && ctx->rt->aot_proto_epoch == pre_ep) {
+            JSObject *p = JS_VALUE_GET_OBJ(obj);
+            if (!p->is_exotic && !p->is_prototype && p->shape && p->shape != pre_sh) {
+                js_aot_ic_upsert(ctx->rt, slot, atom, pre_sh, 0u, 6u, pre_ep);
+                js_free_shape(ctx->rt, pre_sh);
+                JS_FreeAtom(ctx, atom);
+                return ret;
+            }
+        }
+        js_free_shape(ctx->rt, pre_sh);
+    }
     if (ret > 0 && slot && JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (!p->is_exotic && !p->is_prototype && p->shape && p->shape->is_hashed) {
@@ -68000,8 +68160,84 @@ int JS_AotIcSet(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const char 
     return JS_AotIcSetLen(ctx, slot, obj, name, strlen(name), val);
 }
 JSValue JS_AotIcCallMethod(JSContext *ctx, JSAotIcSlot *slot, JSValueConst recv, const char *name, int argc, JSValueConst *argv) {
+    if (!ctx || !ctx->rt) return JS_UNDEFINED;
+    if (likely(slot && name && slot->atom != JS_ATOM_NULL && JS_IsObject(recv))) {
+        size_t name_len = strlen(name);
+        if (likely(js_aot_atom_eq_utf8(ctx->rt, (JSAtom)slot->atom, name, name_len))) {
+            JSObject *p = JS_VALUE_GET_OBJ(recv);
+            if (likely(p->shape)) {
+                const JSAotIcEntry *es = (const JSAotIcEntry *)slot;
+                uint16_t cur_ep = ctx->rt->aot_proto_epoch;
+                bool is_exo = p->is_exotic != 0;
+                for (uint32_t i = 0; i < 4u; i++) {
+                    const JSAotIcEntry *e = &es[i];
+                    if (e->shape != p->shape) continue;
+                    if (e->kind == 7u) {
+                        if (likely(cur_ep == 1u && argc == 1 && argv &&
+                                   p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible &&
+                                   p->shape->prop_count == 1 && p->prop &&
+                                   JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+                                   p->u.array.count == (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) &&
+                                   p->u.array.count < (uint32_t)INT32_MAX &&
+                                   (get_shape_prop(p->shape)[0].flags & JS_PROP_WRITABLE))) {
+                            if (unlikely(add_fast_array_element(ctx, p, JS_DupValue(ctx, argv[0]), JS_PROP_THROW) < 0))
+                                return JS_EXCEPTION;
+                            return js_int32((int32_t)p->u.array.count);
+                        }
+                        break;
+                    }
+                    if (!is_exo && e->kind == 1u && p->prop && e->prop_idx < (uint32_t)p->shape->prop_count) {
+                        JSValueConst fn_c = p->prop[e->prop_idx].u.value;
+                        JSValue fast_res;
+                        if (js_aot_try_fast_cfunc_call(ctx, fn_c, recv, argc, argv, &fast_res))
+                            return fast_res;
+                        JSValue fn_dup = JS_DupValue(ctx, fn_c);
+                        JSValue res = JS_Call(ctx, fn_dup, recv, argc, argv);
+                        JS_FreeValue(ctx, fn_dup);
+                        return res;
+                    }
+                    if ((e->kind == 3u || e->kind == 4u) && e->proto_epoch != 0u && e->proto_epoch == cur_ep) {
+                        bool exo_ok = !is_exo ||
+                            (js_aot_is_exotic_ic_class(p->class_id) &&
+                             js_aot_atom_is_safe_exotic_prop(ctx->rt, (JSAtom)slot->atom, p->class_id));
+                        if (likely(exo_ok)) {
+                            JSObject *h = js_aot_ic_holder(p, (uint32_t)(e->kind - 2u), e->proto_epoch, cur_ep);
+                            if (likely(js_aot_holder_ok_for_atom(ctx->rt, h, (JSAtom)slot->atom) &&
+                                       e->prop_idx < (uint32_t)h->shape->prop_count)) {
+                                JSValueConst fn_c = h->prop[e->prop_idx].u.value;
+                                JSValue fast_res;
+                                if (js_aot_try_fast_cfunc_call(ctx, fn_c, recv, argc, argv, &fast_res))
+                                    return fast_res;
+                                JSValue fn_dup = JS_DupValue(ctx, fn_c);
+                                JSValue res = JS_Call(ctx, fn_dup, recv, argc, argv);
+                                JS_FreeValue(ctx, fn_dup);
+                                return res;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     JSValue fn = JS_AotIcGet(ctx, slot, recv, name);
     if (JS_IsException(fn)) return fn;
+    if (slot && JS_IsObject(recv) && ctx->rt->aot_proto_epoch == 1u && argc == 1 && argv &&
+        slot->atom != JS_ATOM_NULL && js_aot_atom_eq_utf8(ctx->rt, (JSAtom)slot->atom, "push", 4)) {
+        JSObject *p = JS_VALUE_GET_OBJ(recv);
+        if (p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible &&
+            p->shape && p->shape->is_hashed && p->shape->prop_count == 1 &&
+            p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
+            js_aot_is_array_push_cfunc(ctx, fn)) {
+            js_aot_ic_upsert(ctx->rt, slot, (JSAtom)slot->atom, p->shape, 0u, 7u, 1u);
+            JS_FreeValue(ctx, fn);
+            return js_array_push(ctx, recv, 1, argv, 0);
+        }
+    }
+    JSValue fast_res;
+    if (js_aot_try_fast_cfunc_call(ctx, fn, recv, argc, argv, &fast_res)) {
+        JS_FreeValue(ctx, fn);
+        return fast_res;
+    }
     JSValue res = JS_Call(ctx, fn, recv, argc, argv);
     JS_FreeValue(ctx, fn);
     return res;
