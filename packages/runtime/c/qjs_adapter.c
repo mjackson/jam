@@ -218,41 +218,44 @@ _Static_assert(sizeof(JSValue) == 8u, "JSValue must be 8 bytes under JS_NAN_BOXI
 
 static int jam_qjs_over_limit(JamQjsRuntime *w, size_t add);
 
+static int ensure_req_handle_cap(JamQjsContext *qctx) {
+    if (qctx->req_handle_count < qctx->req_handle_cap) return 0;
+    static const char kCapMsg[] = "JS handle table limit exceeded";
+    static const char kOomMsg[] = "out of memory growing JS handle table";
+    if (qctx->req_handle_cap >= JAM_QJS_MAX_REQ_HANDLES) {
+        set_req_oom_err(qctx, kCapMsg, sizeof(kCapMsg) - 1u);
+        return -1;
+    }
+    size_t next_cap = qctx->req_handle_cap == 0 ? 64u : qctx->req_handle_cap * 2u;
+    if (next_cap > JAM_QJS_MAX_REQ_HANDLES) next_cap = JAM_QJS_MAX_REQ_HANDLES;
+    if (next_cap > SIZE_MAX / sizeof(JSValue)) {
+        set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
+        return -1;
+    }
+    size_t old_bytes = qctx->req_handle_cap * sizeof(JSValue);
+    size_t next_bytes = next_cap * sizeof(JSValue);
+    size_t delta = next_bytes - old_bytes;
+    if (jam_qjs_over_limit(qctx->rt_wrap, delta)) {
+        set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
+        return -1;
+    }
+    JSValue *grown = (JSValue *)realloc(qctx->req_handles, next_bytes);
+    if (!grown) {
+        set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
+        return -1;
+    }
+    if (qctx->rt_wrap) qctx->rt_wrap->mem_used_bytes += delta;
+    qctx->req_handles = grown;
+    qctx->req_handle_cap = next_cap;
+    return 0;
+}
+
 static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
     if (!JS_VALUE_HAS_REF_COUNT(v)) return (uint64_t)v;
     if (!qctx) return (uint64_t)JS_UNDEFINED;
-    if (qctx->req_handle_count == qctx->req_handle_cap) {
-        static const char kCapMsg[] = "JS handle table limit exceeded";
-        static const char kOomMsg[] = "out of memory growing JS handle table";
-        if (qctx->req_handle_cap >= JAM_QJS_MAX_REQ_HANDLES) {
-            set_req_oom_err(qctx, kCapMsg, sizeof(kCapMsg) - 1u);
-            JS_FreeValue(qctx->ctx, v);
-            return (uint64_t)JS_UNDEFINED;
-        }
-        size_t next_cap = qctx->req_handle_cap == 0 ? 64u : qctx->req_handle_cap * 2u;
-        if (next_cap > JAM_QJS_MAX_REQ_HANDLES) next_cap = JAM_QJS_MAX_REQ_HANDLES;
-        if (next_cap > SIZE_MAX / sizeof(JSValue)) {
-            set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
-            JS_FreeValue(qctx->ctx, v);
-            return (uint64_t)JS_UNDEFINED;
-        }
-        size_t old_bytes = qctx->req_handle_cap * sizeof(JSValue);
-        size_t next_bytes = next_cap * sizeof(JSValue);
-        size_t delta = next_bytes - old_bytes;
-        if (jam_qjs_over_limit(qctx->rt_wrap, delta)) {
-            set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
-            JS_FreeValue(qctx->ctx, v);
-            return (uint64_t)JS_UNDEFINED;
-        }
-        JSValue *grown = (JSValue *)realloc(qctx->req_handles, next_bytes);
-        if (!grown) {
-            set_req_oom_err(qctx, kOomMsg, sizeof(kOomMsg) - 1u);
-            JS_FreeValue(qctx->ctx, v);
-            return (uint64_t)JS_UNDEFINED;
-        }
-        if (qctx->rt_wrap) qctx->rt_wrap->mem_used_bytes += delta;
-        qctx->req_handles = grown;
-        qctx->req_handle_cap = next_cap;
+    if (ensure_req_handle_cap(qctx) != 0) {
+        JS_FreeValue(qctx->ctx, v);
+        return (uint64_t)JS_UNDEFINED;
     }
     size_t idx = qctx->req_handle_count++;
     qctx->req_handles[idx] = v;
@@ -2871,10 +2874,17 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
         if (mod_cell_ensure(q, idx) != 0) return JAM_DEOPT_SENTINEL;
         JSValue nv = lookup_jsval(q, a1), old = q->mod_cell_vals[idx];
         if (old == nv) return a1;
+        int keep_old = q->active_req && JS_VALUE_HAS_REF_COUNT(old);
+        if (keep_old && ensure_req_handle_cap(q) != 0) return JAM_DEOPT_SENTINEL;
         q->mod_cell_vals[idx] = JS_DupValue(c, nv);
         if (idx >= q->mod_cell_len) q->mod_cell_len = idx + 1u;
-        if (q->active_req && JS_VALUE_HAS_REF_COUNT(old)) (void)track_jsval(q, old);
-        else JS_FreeValue(c, old);
+        if (keep_old) {
+            q->req_handles[q->req_handle_count++] = old;
+            q->req_handle_active++;
+            if (q->req_handle_active > q->req_handle_peak) q->req_handle_peak = q->req_handle_active;
+        } else {
+            JS_FreeValue(c, old);
+        }
         return a1;
     }
     if (op == 20u) { JS_FreeValue(c, q->entry_obj); q->entry_obj = JS_DupValue(c, lookup_jsval(q, a0)); return a0; }
