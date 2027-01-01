@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -145,7 +146,7 @@ def resolve_workload(
     repo_root: Path,
     url_override: str | None = None,
 ) -> tuple[Path, str]:
-    """Resolve `<workload>` to `(entry_path, default_url)` across micros, HTTP routes, or file paths."""
+    """Resolve `<workload>` to `(entry_path, default_url)` across micros, HTTP routes, or repo-confined file paths."""
     all_micros = http_ab.all_micro_workloads()
     if workload in all_micros:
         entry = http_ab.micro_entry_path(workload, bench_dir, repo_root)
@@ -154,13 +155,13 @@ def resolve_workload(
         entry = http_ab.workload_entry_path(workload, bench_dir, repo_root)
         default_url = http_ab.routes_for_workload(workload, "")[0]["path"]
         return entry, url_override or default_url
+    resolved_root = repo_root.resolve()
     cand = Path(workload)
-    if not cand.is_absolute():
-        rel_repo = (repo_root / cand).resolve()
-        if rel_repo.is_file():
-            return rel_repo, url_override or "/run"
-    if cand.is_file():
-        return cand.resolve(), url_override or "/run"
+    resolved = cand.resolve() if cand.is_absolute() else (resolved_root / cand).resolve()
+    if not resolved.is_relative_to(resolved_root):
+        raise ValueError(f"workload path must reside inside repo root: {workload!r}")
+    if resolved.is_file():
+        return resolved, url_override or "/run"
     raise ValueError(f"unknown workload: {workload!r}")
 
 
@@ -314,7 +315,99 @@ def parse_aot_profile_lines(stderr_text: str) -> dict[str, Any]:
     }
 
 
-def _drive_load_python(url: str, duration_sec: float, connections: int) -> dict[str, Any]:
+_PROC_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+
+
+def _kill_proc(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def _track_proc(proc: subprocess.Popen[Any]) -> None:
+    with _PROC_LOCK:
+        _ACTIVE_PROCS.add(proc)
+
+
+def _untrack_proc(proc: subprocess.Popen[Any]) -> None:
+    with _PROC_LOCK:
+        _ACTIVE_PROCS.discard(proc)
+
+
+def _kill_all_tracked_procs() -> None:
+    with _PROC_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_proc(proc)
+
+
+def _run_tracked_cmd(
+    cmd: list[str],
+    *,
+    timeout: float,
+    abort_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _track_proc(proc)
+    try:
+        if abort_event is not None and abort_event.is_set():
+            _kill_proc(proc)
+        deadline = time.monotonic() + timeout
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _read_stream(stream, bucket: list[str]) -> None:
+            try:
+                bucket.append(stream.read())
+            finally:
+                stream.close()
+
+        t_out = threading.Thread(target=_read_stream, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_read_stream, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        while proc.poll() is None:
+            if abort_event is not None and abort_event.is_set():
+                _kill_proc(proc)
+                break
+            if time.monotonic() >= deadline:
+                _kill_proc(proc)
+                proc.wait()
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.05)
+        rc = proc.wait()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return subprocess.CompletedProcess(
+            cmd, rc, "".join(out_chunks), "".join(err_chunks)
+        )
+    finally:
+        _kill_proc(proc)
+        if proc.poll() is None:
+            proc.wait()
+        _untrack_proc(proc)
+
+
+def _drive_load_python(
+    url: str,
+    duration_sec: float,
+    connections: int,
+    *,
+    abort_event: threading.Event | None = None,
+) -> dict[str, Any]:
     parts = urlsplit(url)
     host = parts.hostname or "127.0.0.1"
     port = parts.port or 80
@@ -330,6 +423,8 @@ def _drive_load_python(url: str, duration_sec: float, connections: int) -> dict[
         conn = http.client.HTTPConnection(host, port, timeout=10.0)
         try:
             while time.monotonic() < deadline:
+                if abort_event is not None and abort_event.is_set():
+                    break
                 try:
                     conn.request("GET", path)
                     resp = conn.getresponse()
@@ -366,7 +461,13 @@ def _drive_load_python(url: str, duration_sec: float, connections: int) -> dict[
     }
 
 
-def _drive_load(url: str, duration_sec: float, connections: int) -> dict[str, Any]:
+def _drive_load(
+    url: str,
+    duration_sec: float,
+    connections: int,
+    *,
+    abort_event: threading.Event | None = None,
+) -> dict[str, Any]:
     oha_bin = shutil.which("oha")
     if oha_bin:
         ms = max(100, int(round(duration_sec * 1000)))
@@ -384,14 +485,8 @@ def _drive_load(url: str, duration_sec: float, connections: int) -> dict[str, An
             "json",
             url,
         ]
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=max(60.0, duration_sec + 30.0),
-            check=False,
+        proc = _run_tracked_cmd(
+            cmd, timeout=max(60.0, duration_sec + 30.0), abort_event=abort_event
         )
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout)
@@ -408,7 +503,7 @@ def _drive_load(url: str, duration_sec: float, connections: int) -> dict[str, An
                 "p99Ms": float(lat["p99"]) * 1000.0 if isinstance(lat.get("p99"), (int, float)) else None,
                 "elapsedSec": duration_sec,
             }
-    return _drive_load_python(url, duration_sec, connections)
+    return _drive_load_python(url, duration_sec, connections, abort_event=abort_event)
 
 
 def capture_perf(
@@ -419,13 +514,16 @@ def capture_perf(
     connections: int,
     top: int = 30,
     freq: int = 999,
+    abort_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run load concurrently with `perf record`/`perf report`, falling back cleanly to `perf stat`."""
     perf_bin = shutil.which("perf")
     load_holder: dict[str, Any] = {}
 
     def _run_load(dur: float) -> None:
-        load_holder["result"] = _drive_load(url, dur, connections)
+        load_holder["result"] = _drive_load(
+            url, dur, connections, abort_event=abort_event
+        )
 
     if not perf_bin:
         _run_load(float(duration_sec))
@@ -447,7 +545,7 @@ def capture_perf(
         )
         load_thread.start()
         time.sleep(0.15)
-        rec = subprocess.run(
+        rec = _run_tracked_cmd(
             [
                 perf_bin,
                 "record",
@@ -464,18 +562,17 @@ def capture_perf(
                 "sleep",
                 str(duration_sec),
             ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
             timeout=duration_sec + 30,
-            check=False,
+            abort_event=abort_event,
         )
         load_thread.join(timeout=duration_sec + 30)
         load_res = load_holder.get("result", {})
 
+        if abort_event is not None and abort_event.is_set():
+            raise RuntimeError("perf capture interrupted")
+
         if rec.returncode == 0 and perf_data.is_file() and perf_data.stat().st_size > 0:
-            rep = subprocess.run(
+            rep = _run_tracked_cmd(
                 [
                     perf_bin,
                     "report",
@@ -486,12 +583,8 @@ def capture_perf(
                     "-i",
                     str(perf_data),
                 ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
                 timeout=60,
-                check=False,
+                abort_event=abort_event,
             )
             if rep.returncode == 0:
                 return (
@@ -515,17 +608,15 @@ def capture_perf(
         )
         stat_thread.start()
         time.sleep(0.15)
-        st = subprocess.run(
+        st = _run_tracked_cmd(
             [perf_bin, "stat", "-p", pid_csv, "--", "sleep", str(duration_sec)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
             timeout=duration_sec + 30,
-            check=False,
+            abort_event=abort_event,
         )
         stat_thread.join(timeout=duration_sec + 30)
         stat_load = load_holder.get("result") or load_res
+        if abort_event is not None and abort_event.is_set():
+            raise RuntimeError("perf capture interrupted")
         if st.returncode == 0:
             return (
                 {
@@ -641,6 +732,9 @@ def format_perf_report(
 def _spawn_jam_for_perf(
     cmd: list[str],
     env: dict[str, str],
+    *,
+    startup_timeout_sec: float = 30.0,
+    abort_event: threading.Event | None = None,
 ) -> tuple[subprocess.Popen[bytes], str, list[str], threading.Thread, threading.Thread]:
     proc = subprocess.Popen(
         cmd,
@@ -649,6 +743,7 @@ def _spawn_jam_for_perf(
         stderr=subprocess.PIPE,
         env=env,
     )
+    _track_proc(proc)
     assert proc.stdout is not None and proc.stderr is not None
     stderr_lines: list[str] = []
     err_lock = threading.Lock()
@@ -675,22 +770,54 @@ def _spawn_jam_for_perf(
     err_thread.start()
 
     address: str | None = None
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        raw_line = proc.stdout.readline()
-        if not raw_line:
+    deadline = time.monotonic() + startup_timeout_sec
+    stdout_fd = proc.stdout.fileno()
+    pending = b""
+    while True:
+        if abort_event is not None and abort_event.is_set():
             break
-        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-        m = _LISTENING_RE.match(line)
-        if m:
-            address = m.group(1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        readable, _, _ = select.select([stdout_fd], [], [], min(remaining, 0.1))
+        if not readable:
+            if proc.poll() is not None:
+                break
+            continue
+        chunk = os.read(stdout_fd, 4096)
+        if not chunk:
+            break
+        pending += chunk
+        while b"\n" in pending:
+            raw_line, pending = pending.split(b"\n", 1)
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            m = _LISTENING_RE.match(line)
+            if m:
+                address = m.group(1)
+                break
+        if address is not None:
             break
 
     if address is None:
-        proc.kill()
-        proc.wait()
+        _kill_proc(proc)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            _kill_proc(proc)
+            proc.wait()
+        _untrack_proc(proc)
         err_thread.join(timeout=1.0)
-        raise RuntimeError(f"Jam failed to start: {' | '.join(stderr_lines[-10:])}")
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.stderr is not None and not proc.stderr.closed and not err_thread.is_alive():
+            proc.stderr.close()
+        with err_lock:
+            tail = " | ".join(stderr_lines[-10:])
+        if abort_event is not None and abort_event.is_set():
+            raise RuntimeError(f"Jam startup aborted: {tail}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Jam startup timed out after {startup_timeout_sec}s: {tail}")
+        raise RuntimeError(f"Jam failed to start: {tail}")
 
     out_thread = threading.Thread(target=_drain_out, daemon=True)
     out_thread.start()
@@ -728,90 +855,122 @@ def main(argv: list[str]) -> int:
                 check=False,
             )
 
-    with tempfile.TemporaryDirectory(prefix="jam-perf-art-") as td:
-        artifact = Path(td) / f"{opts['build']}.jam"
-        t0 = time.perf_counter()
-        subprocess.run(
-            [str(bin_path), "build", str(entry), "-o", str(artifact)],
-            stdin=subprocess.DEVNULL,
-            check=True,
-            timeout=180,
-        )
-        compile_ms = (time.perf_counter() - t0) * 1000.0
-        jam_kb = artifact.stat().st_size / 1024.0
+    abort_event = threading.Event()
+    prev_handlers: dict[int, Any] = {}
 
-        port = free_port()
-        serve_cmd = [
-            str(bin_path),
-            "serve",
-            str(artifact),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--max-workers",
-            str(opts["workers"]),
-            "--max-memory",
-            "64mb",
-            "--max-cpu",
-            "5s",
-        ]
-        if server_mask and shutil.which("taskset"):
-            serve_cmd = ["taskset", "-c", server_mask, *serve_cmd]
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        abort_event.set()
+        _kill_all_tracked_procs()
 
-        env = os.environ.copy()
-        if opts["profile"]:
-            env["JAM_AOT_PROFILE"] = "1"
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            prev_handlers[sig] = signal.signal(sig, _on_signal)
 
-        proc, address, stderr_lines, err_thread, out_thread = _spawn_jam_for_perf(serve_cmd, env)
-        try:
-            url = address + url_path
-            parts = urlsplit(url)
-            status, _hdrs, _body = http_request(
-                parts.port or port,
-                url_path,
-                host=parts.hostname or "127.0.0.1",
-                timeout=15.0,
+    try:
+        with tempfile.TemporaryDirectory(prefix="jam-perf-art-") as td:
+            artifact = Path(td) / f"{opts['build']}.jam"
+            t0 = time.perf_counter()
+            subprocess.run(
+                [str(bin_path), "build", str(entry), "-o", str(artifact)],
+                stdin=subprocess.DEVNULL,
+                check=True,
+                timeout=180,
             )
-            if status != 200:
-                raise RuntimeError(f"initial probe to {url} returned HTTP {status}")
+            compile_ms = (time.perf_counter() - t0) * 1000.0
+            jam_kb = artifact.stat().st_size / 1024.0
 
-            if opts["warmup"] > 0:
-                _drive_load(url, float(opts["warmup"]), opts["connections"])
+            port = free_port()
+            serve_cmd = [
+                str(bin_path),
+                "serve",
+                str(artifact),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--max-workers",
+                str(opts["workers"]),
+                "--max-memory",
+                "64mb",
+                "--max-cpu",
+                "5s",
+            ]
+            if server_mask and shutil.which("taskset"):
+                serve_cmd = ["taskset", "-c", server_mask, *serve_cmd]
 
-            worker_pids = discover_worker_pids(proc.pid)
-            perf_res, load_res = capture_perf(
-                worker_pids,
-                opts["duration"],
-                url=url,
-                connections=opts["connections"],
-                top=opts["top"],
-                freq=opts["freq"],
+            env = os.environ.copy()
+            if opts["profile"]:
+                env["JAM_AOT_PROFILE"] = "1"
+
+            proc, address, stderr_lines, err_thread, out_thread = _spawn_jam_for_perf(
+                serve_cmd, env, abort_event=abort_event
             )
-        finally:
-            if proc.poll() is None:
-                try:
-                    proc.send_signal(signal.SIGTERM)
-                    proc.wait(timeout=2.0)
-                except (ProcessLookupError, subprocess.TimeoutExpired):
-                    proc.kill()
-                    proc.wait()
-            err_thread.join(timeout=2.0)
-            out_thread.join(timeout=1.0)
+            try:
+                url = address + url_path
+                parts = urlsplit(url)
+                status, _hdrs, _body = http_request(
+                    parts.port or port,
+                    url_path,
+                    host=parts.hostname or "127.0.0.1",
+                    timeout=15.0,
+                )
+                if status != 200:
+                    raise RuntimeError(f"initial probe to {url} returned HTTP {status}")
 
-        aot_prof = parse_aot_profile_lines("\n".join(stderr_lines))
-        print(
-            format_perf_report(
-                opts,
-                entry,
-                url_path,
-                compile_ms,
-                jam_kb,
-                load_res,
-                perf_res,
-                aot_prof,
+                if opts["warmup"] > 0 and not abort_event.is_set():
+                    _drive_load(
+                        url,
+                        float(opts["warmup"]),
+                        opts["connections"],
+                        abort_event=abort_event,
+                    )
+
+                if abort_event.is_set():
+                    raise RuntimeError("perf run interrupted")
+
+                worker_pids = discover_worker_pids(proc.pid)
+                perf_res, load_res = capture_perf(
+                    worker_pids,
+                    opts["duration"],
+                    url=url,
+                    connections=opts["connections"],
+                    top=opts["top"],
+                    freq=opts["freq"],
+                    abort_event=abort_event,
+                )
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                        proc.wait(timeout=2.0)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        _kill_proc(proc)
+                        proc.wait()
+                _untrack_proc(proc)
+                err_thread.join(timeout=2.0)
+                out_thread.join(timeout=1.0)
+                if proc.stdout is not None and not proc.stdout.closed and not out_thread.is_alive():
+                    proc.stdout.close()
+                if proc.stderr is not None and not proc.stderr.closed and not err_thread.is_alive():
+                    proc.stderr.close()
+
+            aot_prof = parse_aot_profile_lines("\n".join(stderr_lines))
+            print(
+                format_perf_report(
+                    opts,
+                    entry,
+                    url_path,
+                    compile_ms,
+                    jam_kb,
+                    load_res,
+                    perf_res,
+                    aot_prof,
+                )
             )
-        )
+    finally:
+        _kill_all_tracked_procs()
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
     return 0
 
 

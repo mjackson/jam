@@ -602,13 +602,13 @@ def _get_or_build_bun_aot_binary(
     lockfile = os.path.join(ROOT, "pnpm-lock.yaml")
     key = bun_aot_cache_key(bun_ver, entry, lockfile if os.path.isfile(lockfile) else None)
     cache_slot = os.path.join(BUN_AOT_CACHE_DIR, key)
-    cached_bin = os.path.join(cache_slot, f"{name}_bun_bin")
+    cached_bin = os.path.join(cache_slot, "bun_bin")
     if os.path.isfile(cached_bin) and os.access(cached_bin, os.X_OK):
         return cached_bin, True
 
     os.makedirs(cache_slot, exist_ok=True)
     wrapper = os.path.join(td, f"{name}_bun.ts")
-    tmp_bin = os.path.join(cache_slot, f".{name}_bun_bin.{os.getpid()}.tmp")
+    tmp_bin = os.path.join(cache_slot, f".bun_bin.{os.getpid()}.tmp")
     with open(wrapper, "w", encoding="utf-8") as fh:
         fh.write(wrapper_code)
     try:

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 from pathlib import Path
@@ -36,6 +38,15 @@ def _fmt_csv_value(value: Any) -> str:
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
         return str(int(value))
     return str(value)
+
+
+def _write_csv(columns: list[str], summary: list[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(columns)
+    for row in summary:
+        writer.writerow([_fmt_csv_value(row.get(k)) for k in columns])
+    return buf.getvalue()
 
 
 def ratio(numerator: float | None, denominator: float | None) -> float | None:
@@ -203,6 +214,8 @@ def summarize(
         if isinstance(comp_meta, dict) and comp_meta.get("name")
         else None
     )
+    if comp_name is not None and comp_name in {b["name"] for b in binaries}:
+        raise ValueError(f"build name cannot collide with comparator name {comp_name!r}")
     jam_rows = [r for r in rows if comp_name is None or r.get("name") != comp_name]
     comp_rows_all = (
         [r for r in rows if r.get("name") == comp_name] if comp_name is not None else []
@@ -331,10 +344,7 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
     if not summary:
         raise ValueError("empty study summary")
     columns = list(dict.fromkeys(k for row in summary for k in row.keys()))
-    csv_lines = [",".join(columns)]
-    for row in summary:
-        csv_lines.append(",".join(_fmt_csv_value(row.get(k)) for k in columns))
-    csv_text = "\n".join(csv_lines) + "\n"
+    csv_text = _write_csv(columns, summary)
 
     def pct(n: float | None) -> str:
         if n is None:
@@ -471,6 +481,8 @@ def summarize_micros(
         raise ValueError("base and candidate binaries must be distinct")
     comp_meta = meta.get("comparator")
     comp_name = comp_meta["name"] if isinstance(comp_meta, dict) and comp_meta.get("name") else None
+    if comp_name is not None and comp_name in (base_name, cand_name):
+        raise ValueError(f"build name cannot collide with comparator name {comp_name!r}")
     micros = list(meta["options"]["micros"])
     unique(micros)
     runs = meta["options"]["runs"]
@@ -563,10 +575,7 @@ def micro_reports(
     if not summary:
         raise ValueError("empty microbenchmark summary")
     columns = list(dict.fromkeys(k for row in summary for k in row.keys()))
-    csv_lines = [",".join(columns)]
-    for row in summary:
-        csv_lines.append(",".join(_fmt_csv_value(row.get(k)) for k in columns))
-    csv_text = "\n".join(csv_lines) + "\n"
+    csv_text = _write_csv(columns, summary)
 
     comp_meta = meta.get("comparator")
     has_comp = isinstance(comp_meta, dict) and (

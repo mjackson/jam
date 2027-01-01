@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import csv
 import errno
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -996,6 +998,7 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
                 mock.patch.object(compare.subprocess, "check_call", fake_bun_build):
                 bin1, hit1 = compare._get_or_build_bun_aot_binary("w", str(entry), "1.5.0", tmp, use_bun_cache=True)
                 self.assertFalse(hit1)
+                self.assertEqual(Path(bin1).name, "bun_bin")
                 self.assertEqual(len(build_calls), 1)
                 bin2, hit2 = compare._get_or_build_bun_aot_binary("w", str(entry), "1.5.0", tmp, use_bun_cache=True)
                 self.assertTrue(hit2)
@@ -1078,6 +1081,107 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "comparator response mismatch"):
             http_report.summarize(meta, bad_rows)
 
+        # Build name colliding with comparator name must be rejected.
+        with self.assertRaisesRegex(ValueError, "cannot collide"):
+            http_ab._validate_comparator_build_names(("base", "bun-aot"), {"name": "bun-aot"})
+        with self.assertRaisesRegex(ValueError, "cannot collide"):
+            http_ab._validate_comparator_build_names(("bun-aot", "cand"), {"name": "bun-aot"})
+        http_ab._validate_comparator_build_names(("base", "bun-aot"), None)
+
+        bad_meta = dict(meta)
+        bad_meta["binaries"] = [
+            {"name": "bun-aot", "revision": "aaaaaaaaaaaa"},
+            {"name": "cand", "revision": "bbbbbbbbbbbb"},
+        ]
+        with self.assertRaisesRegex(ValueError, "cannot collide"):
+            http_report.summarize(bad_meta, rows)
+
+        # Multi-worker Bun reusePort wrapper, cluster spawn count, and block rotation.
+        rp_wrap = http_ab._bun_http_wrapper_source("hono", "/src/worker.ts", reuse_port=True)
+        self.assertIn("reusePort", rp_wrap)
+        self.assertIn("BUN_REUSE_PORT", rp_wrap)
+
+        bins = [{"name": "base"}, {"name": "cand"}]
+        comp = {"name": "bun-aot"}
+        sched = [
+            [x[1]["name"] for x in http_ab._block_arm_schedule(bins, comp, blk)]
+            for blk in range(6)
+        ]
+        self.assertEqual(
+            sched,
+            [
+                ["base", "cand", "bun-aot"],
+                ["bun-aot", "cand", "base"],
+                ["base", "bun-aot", "cand"],
+                ["cand", "base", "bun-aot"],
+                ["bun-aot", "base", "cand"],
+                ["cand", "bun-aot", "base"],
+            ],
+        )
+
+        # Multi-worker _measure_http_bun_aot passes BUN_REUSE_PORT=1 and spawns `workers` procs.
+        cluster_calls: list[tuple[int, str]] = []
+
+        def fake_cluster(cmd, env, workers, run, **_kw):
+            cluster_calls.append((workers, env.get("BUN_REUSE_PORT", "")))
+            pids = [1000 + i for i in range(workers)]
+            return run("http://127.0.0.1:45678", pids, http_ab.threading.Event())
+
+        fake_win = {"requests": 200, "status": {"200": 200}, "errors": {}, "rps": 25000.0, "p50Ms": 0.4, "p99Ms": 0.9}
+        fake_mem = {
+            "foundRoot": True,
+            "processCount": 1,
+            "rssKb": 4096,
+            "pssKb": 2048,
+            "privateDirtyKb": 1024,
+            "sharedCleanKb": 1024,
+        }
+        route = {
+            "id": "hono",
+            "path": "/hello/jam",
+            "connections": 32,
+            "expect": lambda b: b,
+            "bunBinary": "/tmp/hono-bun-bin",
+        }
+        meta_6w = {
+            "server": [0, 1, 2],
+            "options": {"connections": 32, "samples": 1, "warmupMs": 100, "durationMs": 100},
+        }
+        with mock.patch.object(http_ab, "_with_bun_cluster", fake_cluster), \
+            mock.patch.object(http_ab, "_http_get_no_redirect", return_value=(200, '{"greeting":"hi jam"}')), \
+            mock.patch.object(http_ab, "_load", return_value=fake_win), \
+            mock.patch.object(http_ab, "process_tree_memory_kb", return_value=fake_mem):
+            row_3w = http_ab._measure_http_bun_aot(comp, route, 3, meta_6w, spawn_prefix=[])
+            row_1w = http_ab._measure_http_bun_aot(comp, route, 1, meta_6w, spawn_prefix=[])
+        self.assertEqual(cluster_calls, [(3, "1"), (1, "0")])
+        self.assertEqual(row_3w["processCount"], 3)
+        self.assertAlmostEqual(row_3w["rssMiB"], 12.0)
+        self.assertAlmostEqual(row_3w["pssMiB"], 6.0)
+        self.assertEqual(row_1w["processCount"], 1)
+        self.assertAlmostEqual(row_1w["rssMiB"], 4.0)
+
+        # _BenchmarkAborted propagates out of _with_bun_cluster when aborted mid-run.
+        orig_popen = http_ab.subprocess.Popen
+        with mock.patch.object(
+            http_ab.subprocess,
+            "Popen",
+            lambda cmd, **kw: orig_popen(
+                [sys.executable, "-c", 'print("bun listening on http://127.0.0.1:45679", flush=True); import time; time.sleep(30)'],
+                stdin=kw.get("stdin"),
+                stdout=kw.get("stdout"),
+                stderr=kw.get("stderr"),
+                env=kw.get("env"),
+            ),
+        ):
+            def abort_during_run(_addr, _pids, abort_ev):
+                abort_ev.set()
+                return "ignored"
+
+            with self.assertRaises(http_ab._BenchmarkAborted):
+                http_ab._with_bun_cluster(
+                    ["fake"], {}, 1, abort_during_run, label="abort-test", startup_timeout_sec=5.0
+                )
+
     def test_micro_report_handles_error_rows_gracefully(self) -> None:
         meta = {
             "schema": 1,
@@ -1094,15 +1198,33 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
             {"name": "base", "micro": "async_pipeline", "iters": 300, "checksum": 996407231, "elapsedMs": 8.0},
             {"name": "cand", "micro": "async_pipeline", "iters": 300, "checksum": 996407231, "elapsedMs": 4.0},
             {"name": "bun-aot", "micro": "async_pipeline", "iters": 300, "checksum": 996407231, "elapsedMs": 2.0},
-            {"name": "base", "micro": "rw_zod", "error": "HTTP 507 memory limit"},
+            {"name": "base", "micro": "rw_zod", "error": 'HTTP 507, "memory limit", exceeded'},
             {"name": "cand", "micro": "rw_zod", "iters": 100, "checksum": 990973331, "elapsedMs": 5.0},
             {"name": "bun-aot", "micro": "rw_zod", "iters": 100, "checksum": 990973331, "elapsedMs": 1.0},
         ]
         rendered = http_report.micro_reports(meta, rows)
         self.assertIn("| rw_zod | 100 | 990973331 | ERR | 5.000 |", rendered["md"])
         self.assertIn("## Errors", rendered["md"])
-        self.assertIn("HTTP 507 memory limit", rendered["md"])
+        self.assertIn('HTTP 507, "memory limit", exceeded', rendered["md"])
         self.assertIn("| **Geomean** |", rendered["md"])
+
+        # CSV escaping via csv.writer preserves exact column counts even with commas & quotes.
+        parsed_csv = list(csv.reader(io.StringIO(rendered["csv"])))
+        self.assertEqual(len(parsed_csv), 3)
+        header, row_ok, row_err = parsed_csv
+        self.assertEqual(len(row_ok), len(header))
+        self.assertEqual(len(row_err), len(header))
+        err_col = header.index("baseError")
+        self.assertEqual(row_err[err_col], 'HTTP 507, "memory limit", exceeded')
+
+        # Build name colliding with comparator name must fail in summarize_micros too.
+        bad_micro_meta = dict(meta)
+        bad_micro_meta["binaries"] = [
+            {"name": "base", "revision": "111111111111"},
+            {"name": "bun-aot", "revision": "222222222222"},
+        ]
+        with self.assertRaisesRegex(ValueError, "cannot collide"):
+            http_report.summarize_micros(bad_micro_meta, rows)
 
     def test_ensure_framework_deps_bun_fallback_and_realworld(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1172,6 +1294,11 @@ class PerfProfileTests(unittest.TestCase):
         hono_entry, hono_url = perf_profile.resolve_workload("hono", bench_dir, repo_root)
         self.assertTrue(hono_entry.is_file())
         self.assertEqual(hono_url, "/hello/jam")
+
+        with self.assertRaisesRegex(ValueError, "inside repo root"):
+            perf_profile.resolve_workload("/etc/hosts", bench_dir, repo_root)
+        with self.assertRaisesRegex(ValueError, "inside repo root"):
+            perf_profile.resolve_workload("../../outside.ts", bench_dir, repo_root)
 
     def test_discover_worker_pids_and_output_parsers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1243,7 +1370,7 @@ class PerfProfileTests(unittest.TestCase):
     def test_capture_perf_falls_back_to_perf_stat(self) -> None:
         calls: list[list[str]] = []
 
-        def fake_run(cmd: list[str], **_kw):
+        def fake_tracked(cmd: list[str], **_kw):
             calls.append(cmd)
             if "record" in cmd:
                 return mock.Mock(returncode=1, stdout="", stderr="Error: perf_event_paranoid=2 denies access\n")
@@ -1257,7 +1384,7 @@ class PerfProfileTests(unittest.TestCase):
         with mock.patch.object(perf_profile.shutil, "which", return_value="/usr/bin/perf"), \
             mock.patch.object(perf_profile, "_drive_load", return_value=fake_load), \
             mock.patch.object(perf_profile.time, "sleep", lambda _s: None), \
-            mock.patch.object(perf_profile.subprocess, "run", fake_run):
+            mock.patch.object(perf_profile, "_run_tracked_cmd", fake_tracked):
             perf_res, load_res = perf_profile.capture_perf(
                 [101, 102], 1, url="http://127.0.0.1:18000/run", connections=1
             )
@@ -1268,6 +1395,31 @@ class PerfProfileTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("record", calls[0])
         self.assertIn("stat", calls[1])
+
+    def test_spawn_jam_for_perf_times_out_and_closes_pipes(self) -> None:
+        holder: dict = {}
+        orig_popen = perf_profile.subprocess.Popen
+
+        def fake_popen(_cmd, **kw):
+            proc = orig_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=kw.get("stdin"),
+                stdout=kw.get("stdout"),
+                stderr=kw.get("stderr"),
+                env=kw.get("env"),
+            )
+            holder["proc"] = proc
+            return proc
+
+        with mock.patch.object(perf_profile.subprocess, "Popen", fake_popen):
+            with self.assertRaises(TimeoutError):
+                perf_profile._spawn_jam_for_perf(
+                    ["fake-jam"], {}, startup_timeout_sec=0.3
+                )
+        proc = holder["proc"]
+        self.assertIsNotNone(proc.poll())
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
 
 
 if __name__ == "__main__":

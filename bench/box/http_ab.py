@@ -167,6 +167,11 @@ _OPTION_KEYS: frozenset[str] = frozenset(
 )
 MAX_OHA_BUFFER = 16 * 1024 * 1024
 
+
+class _BenchmarkAborted(RuntimeError):
+    """Raised when the benchmark process receives SIGINT/SIGTERM/SIGHUP."""
+
+
 # Async-signal-safe, nestable self-pipe dispatcher for SIGINT/SIGTERM/SIGHUP.
 _SIGNAL_LOCK = threading.Lock()
 _ACTIVE_ABORTS: list[Callable[[str], None]] = []
@@ -285,15 +290,24 @@ def bun_aot_build_cmd(
     return [bun_bin, *BUN_AOT_FLAGS, *extra_flags, entry_path, "--outfile", outfile]
 
 
-def _bun_http_wrapper_source(name: str, entry_path: str) -> str:
+def _bun_http_wrapper_source(
+    name: str, entry_path: str, *, reuse_port: bool = False
+) -> str:
     """Generate a Bun.serve wrapper matching Jam's HTTP fetch contract for a workload."""
+    default_reuse = "true" if reuse_port else "false"
+    reuse_line = (
+        f'const reusePort = process.env.BUN_REUSE_PORT === "1" ? true : '
+        f'(process.env.BUN_REUSE_PORT === "0" ? false : {default_reuse});\n'
+    )
     if name in _PATH_ONLY_REQ_WORKLOADS:
         return (
             f"import worker from {json.dumps(entry_path)};\n"
             'const port = Number(process.env.PORT || "18889");\n'
+            f"{reuse_line}"
             "const srv = Bun.serve({\n"
             "  port,\n"
             '  hostname: "127.0.0.1",\n'
+            "  reusePort,\n"
             "  fetch(req: Request) {\n"
             '    const idx = req.url.indexOf("/", 7);\n'
             '    const path = idx >= 0 ? req.url.slice(idx) : "/";\n'
@@ -305,13 +319,54 @@ def _bun_http_wrapper_source(name: str, entry_path: str) -> str:
     return (
         f"import worker from {json.dumps(entry_path)};\n"
         'const port = Number(process.env.PORT || "18889");\n'
+        f"{reuse_line}"
         "const srv = Bun.serve({\n"
         "  port,\n"
         '  hostname: "127.0.0.1",\n'
+        "  reusePort,\n"
         "  fetch: (req: Request) => worker.fetch(req),\n"
         "});\n"
         'console.log("bun listening on http://127.0.0.1:" + srv.port);\n'
     )
+
+
+def _validate_comparator_build_names(
+    bin_names: tuple[str, str], comparator_meta: dict[str, Any] | None
+) -> None:
+    """Reject Jam build names that collide with the active comparator name."""
+    if comparator_meta is None:
+        return
+    comp_name = comparator_meta.get("name")
+    if comp_name and comp_name in bin_names:
+        raise ValueError(
+            f"build name cannot collide with comparator name {comp_name!r}"
+        )
+
+
+def _block_arm_schedule(
+    binaries: list[dict[str, Any]],
+    comparator_meta: dict[str, Any] | None,
+    block: int,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return balanced arm execution order for a paired block.
+
+    Preserves base-first on even blocks and candidate-first on odd blocks for Jam
+    pairs while rotating the comparator position (after, before, between) across blocks.
+    """
+    jam_pair: list[tuple[str, dict[str, Any]]] = (
+        [("jam", binaries[1]), ("jam", binaries[0])]
+        if block % 2
+        else [("jam", binaries[0]), ("jam", binaries[1])]
+    )
+    if comparator_meta is None:
+        return jam_pair
+    comp_arm: tuple[str, dict[str, Any]] = ("comparator", comparator_meta)
+    slot = block % 3
+    if slot == 0:
+        return [jam_pair[0], jam_pair[1], comp_arm]
+    if slot == 1:
+        return [comp_arm, jam_pair[0], jam_pair[1]]
+    return [jam_pair[0], comp_arm, jam_pair[1]]
 
 
 def all_micro_workloads() -> tuple[str, ...]:
@@ -813,7 +868,7 @@ def _load(
     abort_event: threading.Event,
 ) -> dict[str, Any]:
     if abort_event.is_set():
-        raise RuntimeError("benchmark interrupted")
+        raise _BenchmarkAborted("benchmark interrupted")
 
     requests = opts.get("requests")
     if requests:
@@ -875,7 +930,7 @@ def _load(
                 if abort_event.is_set():
                     _kill_process(proc)
                     proc.wait()
-                    raise RuntimeError("benchmark interrupted")
+                    raise _BenchmarkAborted("benchmark interrupted")
                 if time.monotonic() >= deadline:
                     _kill_process(proc)
                     proc.wait()
@@ -904,6 +959,7 @@ def with_server(
 ) -> T:
     """Spawn Jam and wait for its listening banner, guaranteeing cleanup on exit/signal."""
     abort_event = threading.Event()
+    signal_aborted = threading.Event()
     teardown = threading.Event()
     abort_lock = threading.Lock()
     abort_state: dict[str, Any] = {"reason": None}
@@ -918,7 +974,11 @@ def with_server(
         abort_event.set()
         _kill_process(child_holder["proc"])
 
-    registered = _register_abort(_trigger_abort)
+    def _trigger_signal_abort(reason: str) -> None:
+        signal_aborted.set()
+        _trigger_abort(reason)
+
+    registered = _register_abort(_trigger_signal_abort)
     timer: threading.Timer | None = None
     err_thread: threading.Thread | None = None
     out_thread: threading.Thread | None = None
@@ -1008,6 +1068,8 @@ def with_server(
                 stderr_tail = err_state["stderr"]
             with abort_lock:
                 reason = abort_state["reason"] or str(cause)
+            if signal_aborted.is_set() or isinstance(cause, _BenchmarkAborted):
+                raise _BenchmarkAborted(f"{reason}: {stderr_tail}") from cause
             raise RuntimeError(f"{reason}: {stderr_tail}") from cause
         finally:
             if timer is not None:
@@ -1036,7 +1098,7 @@ def with_server(
     finally:
         if timer is not None:
             timer.cancel()
-        _unregister_abort(_trigger_abort, registered)
+        _unregister_abort(_trigger_signal_abort, registered)
 
 
 def process_tree_rss_kb(root_pid: int) -> int:
@@ -1203,6 +1265,154 @@ def _measure_micro_jam(
     return with_server("taskset", args, _run)
 
 
+def _with_bun_cluster(
+    cmd: list[str],
+    env: dict[str, str],
+    workers: int,
+    run: Callable[[str, list[int], threading.Event], T],
+    *,
+    label: str,
+    startup_timeout_sec: float = 15.0,
+) -> T:
+    """Spawn `workers` compiled Bun AOT HTTP servers (sharing a port via reusePort when >1)."""
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    abort_event = threading.Event()
+    abort_lock = threading.Lock()
+    abort_state: dict[str, Any] = {"reason": None}
+    procs: list[subprocess.Popen[bytes]] = []
+    procs_lock = threading.Lock()
+
+    def _trigger_abort(reason: str) -> None:
+        with abort_lock:
+            if abort_state["reason"] is None:
+                abort_state["reason"] = reason
+        abort_event.set()
+        with procs_lock:
+            for p in procs:
+                _kill_process(p)
+
+    registered = _register_abort(_trigger_abort)
+    err_state: dict[str, Any] = {"stderr": ""}
+    err_lock = threading.Lock()
+    err_threads: list[threading.Thread | None] = []
+    out_threads: list[threading.Thread | None] = []
+    try:
+        for _ in range(workers):
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            with procs_lock:
+                procs.append(proc)
+            out_threads.append(None)
+            err_threads.append(None)
+            if abort_event.is_set():
+                _kill_process(proc)
+                raise _BenchmarkAborted(abort_state["reason"] or "benchmark interrupted")
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            t_err = threading.Thread(
+                target=_drain_stderr, args=(proc.stderr, err_state, err_lock), daemon=True
+            )
+            err_threads[-1] = t_err
+            t_err.start()
+
+        deadline = time.monotonic() + startup_timeout_sec
+        addresses: list[str | None] = [None] * workers
+        pending_bufs: list[bytes] = [b""] * workers
+        remaining_indices = list(range(workers))
+        while remaining_indices and not abort_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            fd_to_idx: dict[int, int] = {}
+            for idx in list(remaining_indices):
+                p = procs[idx]
+                assert p.stdout is not None
+                fd_to_idx[p.stdout.fileno()] = idx
+            readable, _, _ = select.select(list(fd_to_idx.keys()), [], [], min(remaining, 0.1))
+            if not readable:
+                if any(procs[idx].poll() is not None for idx in remaining_indices):
+                    break
+                continue
+            for fd in readable:
+                idx = fd_to_idx[fd]
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    remaining_indices.remove(idx)
+                    continue
+                pending_bufs[idx] += chunk
+                while b"\n" in pending_bufs[idx]:
+                    raw_line, pending_bufs[idx] = pending_bufs[idx].split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line.startswith("bun listening on http://127.0.0.1:"):
+                        addresses[idx] = line.split("bun listening on ", 1)[1].strip()
+                        remaining_indices.remove(idx)
+                        break
+
+        if any(addr is None for addr in addresses):
+            if abort_event.is_set():
+                raise _BenchmarkAborted(abort_state["reason"] or "benchmark interrupted")
+            with err_lock:
+                tail = err_state["stderr"]
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"bun AOT comparator timed out after {startup_timeout_sec}s for {label}: {tail}"
+                )
+            raise RuntimeError(f"bun AOT comparator failed to start for {label}: {tail}")
+
+        address = addresses[0]
+        assert address is not None
+        for idx, proc in enumerate(procs):
+            assert proc.stdout is not None
+            t_out = threading.Thread(
+                target=_drain_stdout, args=(proc.stdout,), daemon=True
+            )
+            out_threads[idx] = t_out
+            t_out.start()
+
+        if abort_event.is_set():
+            raise _BenchmarkAborted(abort_state["reason"] or "benchmark interrupted")
+        result = run(address, [p.pid for p in procs], abort_event)
+        if abort_event.is_set():
+            raise _BenchmarkAborted(abort_state["reason"] or "benchmark interrupted")
+        return result
+    finally:
+        with procs_lock:
+            to_stop = list(procs)
+        for proc in to_stop:
+            _kill_process(proc)
+        for idx, proc in enumerate(to_stop):
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                _kill_process(proc)
+                proc.wait()
+            t_out = out_threads[idx] if idx < len(out_threads) else None
+            t_err = err_threads[idx] if idx < len(err_threads) else None
+            if t_out is not None:
+                t_out.join(timeout=1.0)
+            if t_err is not None:
+                t_err.join(timeout=1.0)
+            if (
+                proc.stdout is not None
+                and not proc.stdout.closed
+                and (t_out is None or not t_out.is_alive())
+            ):
+                proc.stdout.close()
+            if (
+                proc.stderr is not None
+                and not proc.stderr.closed
+                and (t_err is None or not t_err.is_alive())
+            ):
+                proc.stderr.close()
+        _unregister_abort(_trigger_abort, registered)
+
+
 def _with_bun_server(
     cmd: list[str],
     env: dict[str, str],
@@ -1211,100 +1421,15 @@ def _with_bun_server(
     label: str,
     startup_timeout_sec: float = 15.0,
 ) -> T:
-    """Spawn a compiled Bun AOT HTTP server, wait for listening banner, and guarantee cleanup."""
-    abort_event = threading.Event()
-    abort_lock = threading.Lock()
-    abort_state: dict[str, Any] = {"reason": None}
-    child_holder: dict[str, subprocess.Popen[bytes] | None] = {"proc": None}
-
-    def _trigger_abort(reason: str) -> None:
-        with abort_lock:
-            if abort_state["reason"] is None:
-                abort_state["reason"] = reason
-        abort_event.set()
-        _kill_process(child_holder["proc"])
-
-    registered = _register_abort(_trigger_abort)
-    proc: subprocess.Popen[bytes] | None = None
-    err_state: dict[str, Any] = {"stderr": ""}
-    err_lock = threading.Lock()
-    err_thread: threading.Thread | None = None
-    out_thread: threading.Thread | None = None
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        child_holder["proc"] = proc
-        if abort_event.is_set():
-            _kill_process(proc)
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-        err_thread = threading.Thread(
-            target=_drain_stderr, args=(proc.stderr, err_state, err_lock), daemon=True
-        )
-        err_thread.start()
-
-        deadline = time.monotonic() + startup_timeout_sec
-        address: str | None = None
-        stdout_fd = proc.stdout.fileno()
-        pending = b""
-        while not abort_event.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            readable, _, _ = select.select([stdout_fd], [], [], min(remaining, 0.1))
-            if not readable:
-                if proc.poll() is not None:
-                    break
-                continue
-            chunk = os.read(stdout_fd, 4096)
-            if not chunk:
-                break
-            pending += chunk
-            while b"\n" in pending:
-                raw_line, pending = pending.split(b"\n", 1)
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if line.startswith("bun listening on http://127.0.0.1:"):
-                    address = line.split("bun listening on ", 1)[1].strip()
-                    break
-            if address is not None:
-                break
-        if address is None:
-            if abort_event.is_set():
-                raise RuntimeError(abort_state["reason"] or "benchmark interrupted")
-            with err_lock:
-                tail = err_state["stderr"]
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"bun AOT comparator timed out after {startup_timeout_sec}s for {label}: {tail}"
-                )
-            raise RuntimeError(f"bun AOT comparator failed to start for {label}: {tail}")
-        out_thread = threading.Thread(
-            target=_drain_stdout, args=(proc.stdout,), daemon=True
-        )
-        out_thread.start()
-        return run(address, proc.pid, abort_event)
-    finally:
-        if proc is not None:
-            _kill_process(proc)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                _kill_process(proc)
-                proc.wait()
-            if out_thread is not None:
-                out_thread.join(timeout=1.0)
-            if err_thread is not None:
-                err_thread.join(timeout=1.0)
-            if proc.stdout is not None and not proc.stdout.closed:
-                proc.stdout.close()
-            if proc.stderr is not None and not proc.stderr.closed:
-                proc.stderr.close()
-        _unregister_abort(_trigger_abort, registered)
+    """Spawn a single compiled Bun AOT HTTP server, wait for listening banner, and guarantee cleanup."""
+    return _with_bun_cluster(
+        cmd,
+        env,
+        1,
+        lambda address, pids, abort_event: run(address, pids[0], abort_event),
+        label=label,
+        startup_timeout_sec=startup_timeout_sec,
+    )
 
 
 def _measure_micro_bun_aot(
@@ -1336,13 +1461,14 @@ def _measure_micro_bun_aot(
     port = free_port()
     env = os.environ.copy()
     env["PORT"] = str(port)
+    env["BUN_REUSE_PORT"] = "0"
     prefix = ["taskset", "-c", server_mask] if spawn_prefix is None else spawn_prefix
 
     def _run(address: str, _pid: int, abort_event: threading.Event) -> list[dict[str, Any]]:
         url = address + "/run"
         for _ in range(opts["warmup"]):
             if abort_event.is_set():
-                raise RuntimeError("benchmark interrupted")
+                raise _BenchmarkAborted("benchmark interrupted")
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"bun micro {micro} warmup HTTP {status}")
@@ -1350,7 +1476,7 @@ def _measure_micro_bun_aot(
         rows: list[dict[str, Any]] = []
         for run_idx in range(opts["runs"]):
             if abort_event.is_set():
-                raise RuntimeError("benchmark interrupted")
+                raise _BenchmarkAborted("benchmark interrupted")
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"bun micro {micro} run {run_idx} HTTP {status}")
@@ -1382,7 +1508,10 @@ def _prepare_bun_http_binaries(
         entry_path = str(workload_entry_path(name, bench_dir, repo_root))
         wrapper = out_dir / f"{name}-bun-aot-http.ts"
         outfile = out_dir / f"{name}-bun-aot-http-bin"
-        wrapper.write_text(_bun_http_wrapper_source(name, entry_path), encoding="utf-8")
+        wrapper.write_text(
+            _bun_http_wrapper_source(name, entry_path, reuse_port=True),
+            encoding="utf-8",
+        )
         extra_flags = ("--jsx-runtime", "classic") if entry_path.endswith(".tsx") else ()
         subprocess.run(
             bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile), extra_flags=extra_flags),
@@ -1394,6 +1523,37 @@ def _prepare_bun_http_binaries(
     return compiled
 
 
+def _sum_cluster_memory_kb(pids: list[int]) -> dict[str, Any]:
+    """Aggregate Linux process-tree memory metrics across a multi-process cluster."""
+    total_rss = 0
+    total_procs = 0
+    total_pss = 0
+    total_dirty = 0
+    total_shared = 0
+    all_found = True
+    all_smaps = True
+    for pid in pids:
+        mem = process_tree_memory_kb(pid)
+        if not mem["foundRoot"] or mem["rssKb"] <= 0:
+            all_found = False
+        total_rss += int(mem["rssKb"])
+        total_procs += int(mem["processCount"])
+        if mem.get("pssKb") is None:
+            all_smaps = False
+        else:
+            total_pss += int(mem["pssKb"])
+            total_dirty += int(mem["privateDirtyKb"])
+            total_shared += int(mem["sharedCleanKb"])
+    return {
+        "foundRoot": all_found and bool(pids),
+        "processCount": total_procs,
+        "rssKb": total_rss,
+        "pssKb": total_pss if (all_smaps and pids) else None,
+        "privateDirtyKb": total_dirty if (all_smaps and pids) else None,
+        "sharedCleanKb": total_shared if (all_smaps and pids) else None,
+    }
+
+
 def _measure_http_bun_aot(
     comparator: dict[str, Any],
     route: dict[str, Any],
@@ -1402,18 +1562,19 @@ def _measure_http_bun_aot(
     *,
     spawn_prefix: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Measure a Bun 1.5 AOT standalone HTTP binary under the exact same oha load & CPU mask."""
+    """Measure `workers` Bun 1.5 AOT HTTP process(es) under the exact same oha load & CPU mask."""
     opts = meta["options"]
     mask = ",".join(str(x) for x in meta["server"])
     connections = opts["connections"] if opts["connections"] is not None else route["connections"]
     port = free_port()
     env = os.environ.copy()
     env["PORT"] = str(port)
+    env["BUN_REUSE_PORT"] = "1" if workers > 1 else "0"
     prefix = ["taskset", "-c", mask] if spawn_prefix is None else spawn_prefix
     bun_binary = route["bunBinary"]
     start = time.perf_counter()
 
-    def _run(address: str, pid: int, abort_event: threading.Event) -> dict[str, Any]:
+    def _run(address: str, pids: list[int], abort_event: threading.Event) -> dict[str, Any]:
         url = address + route["path"]
         status, body = _http_get_no_redirect(url, timeout_sec=5.0)
         if status != 200:
@@ -1425,7 +1586,7 @@ def _measure_http_bun_aot(
             _load(url, connections, opts, False, abort_event)
             for _ in range(opts["samples"])
         ]
-        mem = process_tree_memory_kb(pid)
+        mem = _sum_cluster_memory_kb(pids)
         total_rss_kb = mem["rssKb"]
         if not mem["foundRoot"] or total_rss_kb <= 0:
             raise AssertionError("bun comparator server exited or RSS unavailable")
@@ -1450,11 +1611,12 @@ def _measure_http_bun_aot(
             row["sharedCleanMiB"] = mem["sharedCleanKb"] / 1024.0
         return row
 
-    return _with_bun_server(
+    return _with_bun_cluster(
         [*prefix, bun_binary],
         env,
+        workers,
         _run,
-        label=f"{comparator['name']} {route['id']}",
+        label=f"{comparator['name']} {route['id']} {workers}w",
         startup_timeout_sec=15.0,
     )
 
@@ -1512,6 +1674,7 @@ def run_micros(argv: list[str]) -> int:
     ]
 
     comparator_meta, bun_bin = _resolve_bun_comparator(opts)
+    _validate_comparator_build_names((a, b), comparator_meta)
 
     out = Path("results") / name
     out.mkdir(parents=True, exist_ok=True)
@@ -1566,6 +1729,8 @@ def run_micros(argv: list[str]) -> int:
                     with raw_path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(row) + "\n")
                     rows.append(row)
+            except _BenchmarkAborted:
+                raise
             except Exception as exc:
                 err_msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
                 print(f"Micro {micro} [{bin_name}] ERR: {err_msg}", file=sys.stderr)
@@ -1588,6 +1753,8 @@ def run_micros(argv: list[str]) -> int:
                     with raw_path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(row) + "\n")
                     rows.append(row)
+            except _BenchmarkAborted:
+                raise
             except Exception as exc:
                 err_msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
                 print(
@@ -1646,6 +1813,7 @@ def main(argv: list[str]) -> int:
     client = cpu_layout["client"]
     opts = options(args, len(server))
     comparator_meta, bun_bin = _resolve_bun_comparator(opts)
+    _validate_comparator_build_names((a, b), comparator_meta)
     binaries = [
         {
             "name": bin_name,
@@ -1746,41 +1914,32 @@ def main(argv: list[str]) -> int:
     for block in range(opts["pairs"]):
         for route in routes:
             for count in opts["workers"]:
-                order = [binaries[1], binaries[0]] if block % 2 else binaries
+                schedule = _block_arm_schedule(binaries, comparator_meta, block)
                 print(
                     f"Pair {block + 1}/{opts['pairs']} · {route['id']} · {count}w",
                     file=sys.stderr,
                 )
-                for binary in order:
+                for kind, target in schedule:
                     try:
-                        result = _measure(binary, route, count, meta)
+                        if kind == "comparator":
+                            result = _measure_http_bun_aot(target, route, count, meta)
+                        else:
+                            result = _measure(target, route, count, meta)
+                    except _BenchmarkAborted:
+                        raise
                     except Exception as exc:
                         raise RuntimeError(
-                            f"{binary['name']} {route['id']} {count}w failed"
+                            f"{target['name']} {route['id']} {count}w failed"
                         ) from exc
                     row = {"block": block, **result}
                     if route["id"] not in hashes:
                         hashes[route["id"]] = row["responseHash"]
                     if row["responseHash"] != hashes[route["id"]]:
-                        raise AssertionError(f"{route['id']} response mismatch")
+                        label = "comparator response mismatch" if kind == "comparator" else "response mismatch"
+                        raise AssertionError(f"{route['id']} {label}")
                     with raw_path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(row) + "\n")
                     rows.append(row)
-                if comparator_meta is not None:
-                    try:
-                        comp_res = _measure_http_bun_aot(comparator_meta, route, count, meta)
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"{comparator_meta['name']} {route['id']} {count}w failed"
-                        ) from exc
-                    comp_row = {"block": block, **comp_res}
-                    if comp_row["responseHash"] != hashes[route["id"]]:
-                        raise AssertionError(
-                            f"{route['id']} comparator response mismatch"
-                        )
-                    with raw_path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(comp_row) + "\n")
-                    rows.append(comp_row)
 
     rendered = reports(meta, rows)
     write_exclusive("summary.csv", rendered["csv"])
