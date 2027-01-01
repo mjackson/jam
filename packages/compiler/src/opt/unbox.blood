@@ -1073,16 +1073,23 @@ priv fn opt_unbox_narrow_bounded_ivs(
             }
         }
     }
-    // Propagate ConstI32 through single-incoming Br block params (e.g. loop-version entry guards).
-    for bi in 0..f.blocks.len() {
-        if cfg.norm_preds[bi].len() != 1u64 || !cfg.exc_preds[bi].is_empty() { continue }
-        for p in f.blocks[bi].params {
-            if single_br_in.lookup(p.val) is .Some(list) && list.len() == 1u64 {
-                if const_i32.lookup(list[0]) is .Some(cv) {
-                    const_i32.insert(p.val, cv)
+    // Propagate ConstI32 through single-incoming Br block params (e.g. loop-version entry guards
+    // and chained LICM/LV preheaders).
+    for _prop_round in 0..4 {
+        let prop_changed = false
+        for bi in 0..f.blocks.len() {
+            if cfg.norm_preds[bi].len() != 1u64 || !cfg.exc_preds[bi].is_empty() { continue }
+            for p in f.blocks[bi].params {
+                if const_i32.lookup(p.val) is .Some(_) { continue }
+                if single_br_in.lookup(p.val) is .Some(list) && list.len() == 1u64 {
+                    if const_i32.lookup(list[0]) is .Some(cv) {
+                        const_i32.insert(p.val, cv)
+                        prop_changed = true
+                    }
                 }
             }
         }
+        if !prop_changed { break }
     }
 
     let narrowed_any = false
@@ -1092,7 +1099,8 @@ priv fn opt_unbox_narrow_bounded_ivs(
         let h_idx = lp.header_idx
         let h = f.blocks[h_idx]
         if h.params.is_empty() { continue }
-        // Require header terminator to be a direct bound check `CondBr(cmp, body, exit)`.
+        // Require header terminator to be a direct bound check `CondBr(cmp, body, exit)`
+        // (unwrapping optional `guard.is_truthy` inserted by lowering).
         let cmp_val = match h.term {
             .CondBr { cond, then_bb, else_bb, .. } => {
                 let ti = cfg.bb_idx.lookup(then_bb) ?? continue
@@ -1104,6 +1112,12 @@ priv fn opt_unbox_narrow_bounded_ivs(
         }
         let (cmp_bi, cmp_ii) = def_loc.lookup(cmp_val) ?? continue
         if cmp_bi != h_idx { continue }
+        if f.blocks[cmp_bi].insts[cmp_ii] is .TypeGuard { kind: .IsTruthy, src, .. } {
+            let (nbi, nii) = def_loc.lookup(src) ?? continue
+            if nbi != h_idx { continue }
+            cmp_bi = nbi
+            cmp_ii = nii
+        }
         let (cmp_op, cmp_lhs, cmp_rhs) = match f.blocks[cmp_bi].insts[cmp_ii] {
             .BinOp { op, lhs, rhs, .. } => (op, lhs, rhs),
             _ => continue,
@@ -1226,7 +1240,31 @@ priv fn opt_unbox_narrow_bounded_ivs(
 
 // ---- Pass A: Proven scalar unboxing ----
 
-priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxStats, count_consts: bool) {
+priv fn opt_unbox_peel_box_edge_args(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    unboxed_param_ids: Set<u64>,
+    box_src: Map<u64, u64>,
+) -> Vec<u64> {
+    let ti = match bb_idx.lookup(target) { .Some(x) => x, .None => return args.clone() }
+    let params = f.blocks[ti].params
+    let out_a: Vec<u64> = []
+    for k in 0..args.len() {
+        let a = args[k]
+        if k < params.len() && unboxed_param_ids.contains(params[k].val) {
+            if box_src.lookup(a) is .Some(s) {
+                out_a.push(s)
+                continue
+            }
+        }
+        out_a.push(a)
+    }
+    move out_a
+}
+
+priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxStats, count_consts: bool, allow_one_num_arith: bool = false) {
     if f.blocks.is_empty() { return }
     let pinned = opt_unbox_collect_rc_pinned(f)
     let no_widen = opt_unbox_collect_no_widen_i32(m, f)
@@ -1266,7 +1304,17 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
     for _iter in 0..8 {
         let changed = false
 
-        // 1. Unbox non-entry block params when all incoming args are compatible proven scalars.
+        // 1. Unbox non-entry block params when all incoming args are compatible proven scalars
+        //    (peeling `BoxJsVal` wrappers inserted by earlier guard splitting).
+        let box_src: Map<u64, u64> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .BoxJsVal { dst, src } {
+                    box_src.insert(dst, src)
+                }
+            }
+        }
+        let unboxed_param_ids: Set<u64> = Set.new()
         for bi in 1..f.blocks.len() {
             let nparams = f.blocks[bi].params.len()
             for pi in 0..nparams {
@@ -1279,8 +1327,13 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                 if args.is_empty() { continue }
                 let joined: Option<SsaType> = .None
                 let all_ok = true
+                let used_unbox = false
                 for a in args {
-                    match val_tv.lookup(a) {
+                    let eff_a = match box_src.lookup(a) {
+                        .Some(s) => { used_unbox = true; s },
+                        .None => a,
+                    }
+                    match val_tv.lookup(eff_a) {
                         .Some(atv) => {
                             if !opt_unbox_is_proven_unboxed(atv) {
                                 all_ok = false
@@ -1307,11 +1360,42 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                     if opt_unbox_val_change_safe(m, f, bp.val, new_tv) {
                         f.blocks[bi].params[pi] = SsaBlockParam { val: bp.val, ty: jty, prov: .Proven, rc: .Unboxed }
                         val_tv.insert(bp.val, new_tv)
+                        if used_unbox { unboxed_param_ids.insert(bp.val) }
                         stats.unboxed_locals += 1u64
                         changed = true
                     }
                 }
             }
+        }
+        if !unboxed_param_ids.is_empty() {
+            let bb_idx = opt_unbox_bb_idx_map(f)
+            for bi in 0..f.blocks.len() {
+                let old_term = f.blocks[bi].term.clone()
+                let new_term: SsaTerm = match old_term {
+                    .Br { target, args } => .Br { target, args: opt_unbox_peel_box_edge_args(f, bb_idx, target, args, unboxed_param_ids, box_src) },
+                    .CondBr { cond, then_bb, then_args, else_bb, else_args } => .CondBr {
+                        cond,
+                        then_bb, then_args: opt_unbox_peel_box_edge_args(f, bb_idx, then_bb, then_args, unboxed_param_ids, box_src),
+                        else_bb, else_args: opt_unbox_peel_box_edge_args(f, bb_idx, else_bb, else_args, unboxed_param_ids, box_src),
+                    },
+                    .Switch { val, cases, default_bb, default_args } => {
+                        let nc: Vec<SsaSwitchCase> = []
+                        for c in cases {
+                            nc.push(SsaSwitchCase { val: c.val, target: c.target, args: opt_unbox_peel_box_edge_args(f, bb_idx, c.target, c.args, unboxed_param_ids, box_src) })
+                        }
+                        .Switch { val, cases: move nc, default_bb, default_args: opt_unbox_peel_box_edge_args(f, bb_idx, default_bb, default_args, unboxed_param_ids, box_src) }
+                    },
+                    .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => .Invoke {
+                        dst, fn_id, args,
+                        normal_bb, normal_args: opt_unbox_peel_box_edge_args(f, bb_idx, normal_bb, normal_args, unboxed_param_ids, box_src),
+                        unwind_bb, unwind_args: opt_unbox_peel_box_edge_args(f, bb_idx, unwind_bb, unwind_args, unboxed_param_ids, box_src),
+                        tv,
+                    },
+                    other => other,
+                }
+                f.blocks[bi].term = move new_term
+            }
+            incoming = opt_unbox_collect_incoming_edges(f)
         }
 
         // 2. Unbox proven locals (all stores must be compatible proven scalars).
@@ -1406,11 +1490,29 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                         if pinned.contains(dst) { continue }
                         let ltv = val_tv.lookup(lhs) ?? continue
                         let rtv = val_tv.lookup(rhs) ?? continue
-                        if !opt_unbox_is_proven_unboxed(ltv) || !opt_unbox_is_proven_unboxed(rtv) {
+                        let both_unb = opt_unbox_is_proven_unboxed(ltv) && opt_unbox_is_proven_unboxed(rtv)
+                        let one_num = (opt_unbox_is_proven_unboxed(ltv) && opt_unbox_is_numeric(ltv.ty))
+                            || (opt_unbox_is_proven_unboxed(rtv) && opt_unbox_is_numeric(rtv.ty))
+                        // ECMA-262: bitwise/shift with at least one proven numeric operand always
+                        // either returns an exact Int32 (Uint32 -> F64 for UShr) or throws (BigInt).
+                        let one_num_bw = !both_unb && opt_unbox_is_bitwise_op(op) && one_num
+                        // ECMA-262: Sub/Mul/Div/Mod with at least one proven numeric operand always
+                        // either returns an IEEE-754 F64 or throws (BigInt/Symbol/valueOf).
+                        // Binary Add is excluded because `x + 1` yields a string when `x` is a string.
+                        let one_num_arith = allow_one_num_arith && !both_unb && one_num && (op is .Sub | .Mul | .Div | .Mod)
+                        if !both_unb && !one_num_bw && !one_num_arith {
                             continue
                         }
                         let allow_promote = !no_widen.contains(dst)
-                        if opt_unbox_binop_result_ty(op, ltv.ty, rtv.ty, allow_promote, tv.ty) is .Some(rty) {
+                        let res_ty_opt: Option<SsaType> = if both_unb {
+                            opt_unbox_binop_result_ty(op, ltv.ty, rtv.ty, allow_promote, tv.ty)
+                        } else if one_num_arith || op == .UShr {
+                            .Some(.F64)
+                        } else {
+                            .Some(.I32)
+                        }
+                        if res_ty_opt is .Some(rty) {
+                            if rty == .F64 && no_widen.contains(dst) { continue }
                             let new_tv = opt_unbox_unboxed_tv(rty)
                             if tv.ty != new_tv.ty || tv.prov != new_tv.prov || tv.rc != new_tv.rc {
                                 if !opt_unbox_val_change_safe(m, f, dst, new_tv) { continue }
@@ -1483,9 +1585,254 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
             if opt_unbox_narrow_bounded_ivs(m, mut f, pinned, incoming, mut val_tv) {
                 continue
             }
+            if opt_unbox_narrow_uint32_bitwise_webs(mut f, pinned, mut val_tv) {
+                continue
+            }
             break
         }
     }
+}
+
+priv fn opt_unbox_u32_check_edge(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    mut cands: Set<u64>,
+) -> bool {
+    let ti = match bb_idx.lookup(target) { .Some(x) => x, .None => return false }
+    let params = f.blocks[ti].params
+    let changed = false
+    for k in 0..args.len() {
+        let a = args[k]
+        if cands.contains(a) {
+            if k >= params.len() || !cands.contains(params[k].val) {
+                cands.remove(a)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn opt_unbox_u32_map_edge_args(
+    mut f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    cands: Set<u64>,
+    const_u32_f64: Map<u64, i32>,
+    mut val_tv: Map<u64, SsaTypedVal>,
+    mut u32_const_repl: Map<u64, u64>,
+    mut new_insts: Vec<SsaInst>,
+) -> Vec<u64> {
+    let ti = match bb_idx.lookup(target) { .Some(x) => x, .None => return args.clone() }
+    let params = f.blocks[ti].params
+    let i32_tv = opt_unbox_unboxed_tv(.I32)
+    let out_a: Vec<u64> = []
+    for k in 0..args.len() {
+        let a = args[k]
+        if k < params.len() && cands.contains(params[k].val) {
+            if const_u32_f64.lookup(a) is .Some(iv) {
+                let repl = match u32_const_repl.lookup(a) {
+                    .Some(r) => r,
+                    .None => {
+                        let nv = ssa_alloc_val(mut f)
+                        new_insts.push(.ConstI32 { dst: nv, val: iv })
+                        val_tv.insert(nv, i32_tv)
+                        u32_const_repl.insert(a, nv)
+                        nv
+                    },
+                }
+                out_a.push(repl)
+                continue
+            }
+        }
+        out_a.push(a)
+    }
+    move out_a
+}
+
+/// Narrow `F64` values produced by `UShr` (and block-param webs fed solely by `UShr` and
+/// integer `ConstF64` in `[0, 4294967295]`) down to raw 32-bit `I32` when EVERY use is a
+/// bitwise/shift op (or another member of the web). Eliminates `uitofp`/`fptoui` round-trips
+/// in hot CRC/hash loops while remaining 100% ECMA-262 exact (`ToInt32` identity on uint32).
+priv fn opt_unbox_narrow_uint32_bitwise_webs(
+    mut f: SsaFunc,
+    pinned: Set<u64>,
+    mut val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    if f.blocks.is_empty() { return false }
+    let const_u32_f64: Map<u64, i32> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstF64 { dst, val } {
+                if val >= 0.0 && val <= 4294967295.0 {
+                    let u = val.to_u64()
+                    if u.to_f64() == val {
+                        const_u32_f64.insert(dst, u.to_i32())
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect candidate values: proven unboxed F64 params and UShr results.
+    let cands: Set<u64> = Set.new()
+    let param_locs: Vec<(u64, u64, u64)> = []
+    let ushr_locs: Vec<(u64, u64, u64)> = []
+    for bi in 0..f.blocks.len() {
+        for pi in 0..f.blocks[bi].params.len() {
+            let p = f.blocks[bi].params[pi]
+            if bi > 0u64 && p.prov == .Proven && p.rc == .Unboxed && p.ty == .F64 && !pinned.contains(p.val) {
+                cands.insert(p.val)
+                param_locs.push((bi, pi, p.val))
+            }
+        }
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .BinOp { dst, op: .UShr, tv, .. } {
+                if tv.prov == .Proven && tv.rc == .Unboxed && tv.ty == .F64 && !pinned.contains(dst) {
+                    cands.insert(dst)
+                    ushr_locs.push((bi, ii, dst))
+                }
+            }
+        }
+    }
+    if cands.is_empty() { return false }
+
+    let bb_idx = opt_unbox_bb_idx_map(f)
+    let incoming = opt_unbox_collect_incoming_edges(f)
+
+    let changed = true
+    while changed {
+        changed = false
+        for pl in param_locs {
+            let (bi, pi, pv) = pl
+            if !cands.contains(pv) { continue }
+            let args = incoming[bi][pi]
+            if args.is_empty() {
+                cands.remove(pv); changed = true; continue
+            }
+            let ok = for a in args {
+                if !cands.contains(a) && const_u32_f64.lookup(a) is .None {
+                    match val_tv.lookup(a) {
+                        .Some(atv) => { if !(atv.prov == .Proven && atv.rc == .Unboxed && atv.ty == .I32) { break false } },
+                        .None => { break false },
+                    }
+                }
+            } else { true }
+            if !ok {
+                cands.remove(pv)
+                changed = true
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                let is_bw = match inst { .BinOp { op, .. } => opt_unbox_is_bitwise_op(op), _ => false }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if cands.contains(u) && !is_bw {
+                        cands.remove(u)
+                        changed = true
+                    }
+                }
+            }
+            match b.term {
+                .Ret { val: .Some(v) } => { if cands.contains(v) { cands.remove(v); changed = true } },
+                .Throw { val } => { if cands.contains(val) { cands.remove(val); changed = true } },
+                .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                    if cands.contains(cond) { cands.remove(cond); changed = true }
+                    if opt_unbox_u32_check_edge(f, bb_idx, then_bb, then_args, mut cands) { changed = true }
+                    if opt_unbox_u32_check_edge(f, bb_idx, else_bb, else_args, mut cands) { changed = true }
+                },
+                .Br { target, args } => {
+                    if opt_unbox_u32_check_edge(f, bb_idx, target, args, mut cands) { changed = true }
+                },
+                .Switch { val, cases, default_bb, default_args } => {
+                    if cands.contains(val) { cands.remove(val); changed = true }
+                    for c in cases {
+                        if opt_unbox_u32_check_edge(f, bb_idx, c.target, c.args, mut cands) { changed = true }
+                    }
+                    if opt_unbox_u32_check_edge(f, bb_idx, default_bb, default_args, mut cands) { changed = true }
+                },
+                .Invoke { args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    for a in args { if cands.contains(a) { cands.remove(a); changed = true } }
+                    if opt_unbox_u32_check_edge(f, bb_idx, normal_bb, normal_args, mut cands) { changed = true }
+                    if opt_unbox_u32_check_edge(f, bb_idx, unwind_bb, unwind_args, mut cands) { changed = true }
+                },
+                _ => {},
+            }
+        }
+    }
+    if cands.is_empty() { return false }
+
+    let i32_tv = opt_unbox_unboxed_tv(.I32)
+    let u32_const_repl: Map<u64, u64> = Map.new()
+    for bi in 0..f.blocks.len() {
+        let new_insts: Vec<SsaInst> = []
+        let old_term = f.blocks[bi].term.clone()
+        let new_term: SsaTerm = match old_term {
+            .Br { target, args } => .Br {
+                target,
+                args: opt_unbox_u32_map_edge_args(mut f, bb_idx, target, args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+            },
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => .CondBr {
+                cond,
+                then_bb,
+                then_args: opt_unbox_u32_map_edge_args(mut f, bb_idx, then_bb, then_args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+                else_bb,
+                else_args: opt_unbox_u32_map_edge_args(mut f, bb_idx, else_bb, else_args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+            },
+            .Switch { val, cases, default_bb, default_args } => {
+                let nc: Vec<SsaSwitchCase> = []
+                for c in cases {
+                    nc.push(SsaSwitchCase {
+                        val: c.val,
+                        target: c.target,
+                        args: opt_unbox_u32_map_edge_args(mut f, bb_idx, c.target, c.args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+                    })
+                }
+                .Switch {
+                    val,
+                    cases: move nc,
+                    default_bb,
+                    default_args: opt_unbox_u32_map_edge_args(mut f, bb_idx, default_bb, default_args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+                }
+            },
+            .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => .Invoke {
+                dst, fn_id, args,
+                normal_bb,
+                normal_args: opt_unbox_u32_map_edge_args(mut f, bb_idx, normal_bb, normal_args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+                unwind_bb,
+                unwind_args: opt_unbox_u32_map_edge_args(mut f, bb_idx, unwind_bb, unwind_args, cands, const_u32_f64, mut val_tv, mut u32_const_repl, mut new_insts),
+                tv,
+            },
+            other => other,
+        }
+        if !new_insts.is_empty() {
+            for ni in new_insts { f.blocks[bi].insts.push(ni.clone()) }
+        }
+        f.blocks[bi].term = move new_term
+    }
+
+    for pl in param_locs {
+        let (bi, pi, pv) = pl
+        if cands.contains(pv) {
+            f.blocks[bi].params[pi] = SsaBlockParam { val: pv, ty: .I32, prov: .Proven, rc: .Unboxed }
+            val_tv.insert(pv, i32_tv)
+        }
+    }
+    for ul in ushr_locs {
+        let (bi, ii, dv) = ul
+        if cands.contains(dv) {
+            if f.blocks[bi].insts[ii] is .BinOp { dst, op, lhs, rhs, .. } {
+                f.blocks[bi].insts[ii] = .BinOp { dst, op, lhs, rhs, tv: i32_tv }
+                val_tv.insert(dv, i32_tv)
+            }
+        }
+    }
+    true
 }
 
 // ---- Pass B: Speculative cold guards for Hinted scalar operands ----
@@ -3384,6 +3731,14 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
     for fi in 0..out.functions.len() {
         opt_unbox_guard_num_chains_func(snap2, mut out.functions[fi], mut stats, mut slow_sets[fi])
         opt_unbox_insert_guards_func(snap2, mut out.functions[fi], mut stats, slow_sets[fi])
+    }
+
+    // 2b. Propagate ECMA-262 Sub/Mul/Div/Mod F64 results across cold merge paths and
+    //     accumulator loop phis (AFTER num-chain guard coalescing so TypedArray reads
+    //     still receive inline hot unboxed guards first).
+    let snap2b = out.clone()
+    for f in mut out.functions {
+        opt_unbox_proven_func(snap2b, mut f, mut stats, false, true)
     }
 
     // 3. Dual fastcc unboxed + boxed entrypoints for internal scalar helpers.
