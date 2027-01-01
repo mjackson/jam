@@ -48,6 +48,10 @@ priv fn opt_unbox_is_proven_unboxed(tv: SsaTypedVal) -> bool {
     tv.prov == .Proven && tv.rc == .Unboxed && opt_unbox_is_unboxable_scalar(tv.ty)
 }
 
+priv fn opt_unbox_is_proven_unboxed_val(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && tv.rc == .Unboxed && (opt_unbox_is_unboxable_scalar(tv.ty) || tv.ty == .Str)
+}
+
 priv fn opt_unbox_is_proven_scalar(tv: SsaTypedVal) -> bool {
     tv.prov == .Proven && opt_unbox_is_unboxable_scalar(tv.ty)
 }
@@ -1144,25 +1148,33 @@ priv fn opt_unbox_narrow_bounded_ivs(
         let h_id = f.blocks[h_idx].id
         let h = f.blocks[h_idx]
         if h.params.is_empty() { continue }
-        // Accept either the header itself or a versioned `lv_fast_hdr` containing
-        // only `CheckInterrupt` and branching unconditionally to `lv_fast_body_hdr`.
+        // Accept either the header itself or up to 2 empty/CheckInterrupt-only blocks
+        // leading directly to `cond_bi` (e.g. `lv_fast_hdr -> lv_fast_body_hdr -> cond`).
         let cond_bi = h_idx
-        if !(h.term is .CondBr { .. }) {
-            if h.term is .Br { target, args } && args.is_empty() {
-                let only_ci = for inst in h.insts {
-                    if !(inst is .CheckInterrupt) { break false }
-                } else { true }
-                if !only_ci { continue }
-                let ti = cfg.bb_idx.lookup(target) ?? continue
-                if !lp.body_set.contains(ti) || !f.blocks[ti].params.is_empty() { continue }
-                if cfg.norm_preds[ti].len() != 1u64 || cfg.norm_preds[ti][0] != h_idx || !cfg.exc_preds[ti].is_empty() {
-                    continue
-                }
-                cond_bi = ti
-            } else {
-                continue
+        let _cur_h = h_idx
+        for _skip in 0..2 {
+            if f.blocks[cond_bi].term is .CondBr { .. } { break }
+            match f.blocks[cond_bi].term {
+                .Br { target, args } if args.is_empty() => {
+                    let only_ci = for inst in f.blocks[cond_bi].insts {
+                        if !(inst is .CheckInterrupt) { break false }
+                    } else { true }
+                    if !only_ci { break }
+                    let ti = match cfg.bb_idx.lookup(target) {
+                        .Some(idx) => idx,
+                        .None => break,
+                    }
+                    if !lp.body_set.contains(ti) || !f.blocks[ti].params.is_empty() { break }
+                    if cfg.norm_preds[ti].len() != 1u64 || cfg.norm_preds[ti][0] != _cur_h || !cfg.exc_preds[ti].is_empty() {
+                        break
+                    }
+                    _cur_h = ti
+                    cond_bi = ti
+                },
+                _ => break,
             }
         }
+        if !(f.blocks[cond_bi].term is .CondBr { .. }) { continue }
         // Require condition block terminator to be a direct bound check `CondBr(cmp, body, exit)`
         // (unwrapping optional `guard.is_truthy` inserted by lowering).
         let cmp_val = match f.blocks[cond_bi].term {
@@ -1196,6 +1208,13 @@ priv fn opt_unbox_narrow_bounded_ivs(
             },
             .None => {
                 if cmp_op == .Lt && len_bounds.contains(cmp_rhs) {
+                    is_len_bound = true
+                    2147483647
+                } else if cmp_op == .Lt && (val_tv.lookup(cmp_rhs) is .Some(rtv_i)
+                    && rtv_i.prov == .Proven && rtv_i.rc == .Unboxed && rtv_i.ty == .I32)
+                {
+                    // Any proven signed `i32` satisfies `bound <= INT32_MAX`, so `0 <= iv < bound`
+                    // guarantees `iv + 1 <= INT32_MAX` with zero signed overflow.
                     is_len_bound = true
                     2147483647
                 } else if val_tv.lookup(cmp_rhs) is .Some(rtv) {
@@ -3745,6 +3764,111 @@ priv fn opt_unbox_infer_ret_scalar(f: SsaFunc, sum_opt: Option<FnSummary>, val_t
     if saw_ret { acc } else { .None }
 }
 
+/// Infer an unboxed `.Str` (`{ ptr, i64 }`) return type when every `Ret` returns
+/// a proven unboxed string (or `BoxJsVal` wrapping one). Since all `{ ptr, i64 }`
+/// strings reside in `.rodata` or the request bump arena, returning them across
+/// `CallDirect` is lifetime-safe with zero `JS_DupValue`/`qjs_box_str` round-trips.
+priv fn opt_unbox_infer_ret_str(f: SsaFunc, val_tv: Map<u64, SsaTypedVal>) -> bool {
+    let box_src: Map<u64, u64> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .BoxJsVal { dst, src } {
+                box_src.insert(dst, src)
+            }
+        }
+    }
+    let saw_ret = false
+    for b in f.blocks {
+        match b.term {
+            .Ret { val: .None } => return false,
+            .Ret { val: .Some(v) } => {
+                saw_ret = true
+                let eff = box_src.lookup(v) ?? v
+                match val_tv.lookup(eff) {
+                    .Some(tv) => {
+                        if !opt_unbox_is_proven_unboxed_val(tv) || tv.ty != .Str { return false }
+                    },
+                    .None => return false,
+                }
+            },
+            _ => {},
+        }
+    }
+    saw_ret
+}
+
+priv fn opt_unbox_str_param_uses_unboxed_ok(f: SsaFunc, pval: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .CallDirect { args, .. } => {
+                    let _ = args
+                },
+                .IntrinsicCall { .. } => {},
+                .BinOp { op, lhs, rhs, .. } => {
+                    if (lhs == pval || rhs == pval)
+                        && !(op is .Eq | .Ne | .StrictEq | .StrictNe)
+                    {
+                        return false
+                    }
+                },
+                .TypeGuard { src, kind, .. } => {
+                    if src == pval && kind != .IsStr { return false }
+                },
+                .StoreLocal { .. } | .BoxJsVal { .. } => {},
+                _ => {
+                    // Reject IcCallMethod/IcGet/IcSet/FieldSet/ArraySet/CellSet/Rc*/etc.
+                    // so we never introduce repeated `qjs_box_str` round-trips inside a clone.
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if u == pval { return false }
+                    }
+                },
+            }
+        }
+        match b.term {
+            .Ret { .. } | .Br { .. } | .CondBr { .. } | .Switch { .. } | .Invoke { .. } => {},
+            other => {
+                let tuses: Vec<u64> = []
+                ssa_term_uses(other, mut tuses)
+                for u in tuses {
+                    if u == pval { return false }
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn opt_unbox_infer_param_str(
+    f: SsaFunc,
+    param_idx: u64,
+    sum_opt: Option<FnSummary>,
+) -> bool {
+    if !f.blocks.is_empty() && param_idx < f.blocks[0].params.len() {
+        let bp = f.blocks[0].params[param_idx]
+        if bp.prov == .Proven && bp.ty == .Str {
+            return true
+        }
+    }
+    if sum_opt is .Some(sum) {
+        if param_idx < sum.param_types.len() {
+            let pt = sum.param_types[param_idx]
+            if pt.prov == .Proven && pt.ty == .Str {
+                return true
+            }
+        }
+    }
+    if param_idx < f.locals.len() {
+        let loc = f.locals[param_idx]
+        if loc.prov == .Proven && loc.ty == .Str {
+            return true
+        }
+    }
+    false
+}
+
 priv fn opt_unbox_infer_param_scalar(
     f: SsaFunc,
     param_idx: u64,
@@ -3777,6 +3901,9 @@ priv fn opt_unbox_param_safe_for_clone(m: SsaModule, f: SsaFunc, pval: u64, pty:
     if !opt_unbox_val_change_safe(m, f, pval, opt_unbox_unboxed_tv(pty)) {
         return false
     }
+    if pty == .Str && !opt_unbox_str_param_uses_unboxed_ok(f, pval) {
+        return false
+    }
     for b in f.blocks {
         for inst in b.insts {
             match inst {
@@ -3790,15 +3917,21 @@ priv fn opt_unbox_param_safe_for_clone(m: SsaModule, f: SsaFunc, pval: u64, pty:
     true
 }
 
+priv const OPT_UNBOX_RET_ONLY_CLONE_MAX_INSTS: u64 = 64u64
+
 priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_opt: Option<FnSummary>) -> Option<(SsaFunc, OptUnboxFastSig)> {
     if !opt_unbox_is_eligible_for_dual_entry(m, f) { return .None }
     let param_unboxed: Vec<Option<SsaType>> = []
     let improves = false
+    let param_improved = false
     for i in 0..f.param_count {
         let ps = opt_unbox_infer_param_scalar(f, i, sum_opt)
+        if ps is .None && opt_unbox_infer_param_str(f, i, sum_opt) {
+            ps = .Some(.Str)
+        }
         if ps is .Some(pty) {
             let already = i < f.blocks[0].params.len()
-                && opt_unbox_is_proven_unboxed(SsaTypedVal {
+                && opt_unbox_is_proven_unboxed_val(SsaTypedVal {
                     ty: f.blocks[0].params[i].ty,
                     prov: f.blocks[0].params[i].prov,
                     rc: f.blocks[0].params[i].rc,
@@ -3808,16 +3941,29 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
                     ps = .None
                 } else {
                     improves = true
+                    param_improved = true
                 }
             } else if !already {
                 improves = true
+                param_improved = true
             }
         }
         param_unboxed.push(ps)
     }
 
+    if !param_improved {
+        let total_insts: u64 = 0u64
+        for b in f.blocks {
+            total_insts += b.insts.len()
+            if total_insts > OPT_UNBOX_RET_ONLY_CLONE_MAX_INSTS { return .None }
+        }
+    }
+
     let val_tv = opt_unbox_collect_val_tvs(f)
     let ret_unboxed = opt_unbox_infer_ret_scalar(f, sum_opt, val_tv)
+    if ret_unboxed is .None && opt_unbox_infer_ret_str(f, val_tv) {
+        ret_unboxed = .Some(.Str)
+    }
     if ret_unboxed is .Some(rt) {
         if f.ret_rc != .Unboxed || f.ret_prov != .Proven || f.ret_ty != rt {
             improves = true
@@ -3832,7 +3978,7 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
     clone.name = move cname
     clone.is_exported = false
 
-    // Update entry block params to Unboxed proven scalars.
+    // Update entry block params to Unboxed proven scalars / unboxed `{ ptr, i64 }` strings.
     for i in 0..clone.param_count {
         if i < clone.blocks[0].params.len() && param_unboxed[i] is .Some(pty) {
             let old_p = clone.blocks[0].params[i]
@@ -3840,7 +3986,7 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
         }
     }
 
-    // Update parameter local slots when no store writes a conflicting non-scalar value.
+    // Update parameter local slots when no store writes a conflicting value.
     for i in 0..clone.param_count {
         if i < clone.locals.len() && param_unboxed[i] is .Some(pty) {
             let stores_ok = true
@@ -3849,7 +3995,12 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
                     if inst is .StoreLocal { slot, src } && slot == i {
                         match val_tv.lookup(src) {
                             .Some(stv) => {
-                                if !opt_unbox_is_proven_scalar(stv) || !ssa_is_subtype(m.type_table, stv.ty, pty) {
+                                let ok_ty = if pty == .Str {
+                                    opt_unbox_is_proven_unboxed_val(stv) && stv.ty == .Str
+                                } else {
+                                    opt_unbox_is_proven_scalar(stv) && ssa_is_subtype(m.type_table, stv.ty, pty)
+                                }
+                                if !ok_ty {
                                     stores_ok = false
                                     break
                                 }
@@ -3878,7 +4029,7 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
         }
     }
 
-    // Update return type if scalar return is already proven.
+    // Update return type if scalar or `.Str` return is already proven.
     if ret_unboxed is .Some(rt) {
         clone.ret_ty = rt
         clone.ret_prov = .Proven
@@ -3889,14 +4040,18 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
     let dummy = opt_unbox_empty_stats()
     opt_unbox_proven_func(m, mut clone, mut dummy, false)
 
-    // Re-infer return scalar after body unboxing (catches helpers whose return
-    // only became Proven unboxed once parameters were unboxed).
+    // Re-infer return scalar or `.Str` after body unboxing.
     if ret_unboxed is .None {
         let post_tv = opt_unbox_collect_val_tvs(clone)
         let inferred = opt_unbox_infer_ret_scalar(clone, .None, post_tv)
         if inferred is .Some(rt) {
             ret_unboxed = .Some(rt)
             clone.ret_ty = rt
+            clone.ret_prov = .Proven
+            clone.ret_rc = .Unboxed
+        } else if opt_unbox_infer_ret_str(clone, post_tv) {
+            ret_unboxed = .Some(.Str)
+            clone.ret_ty = .Str
             clone.ret_prov = .Proven
             clone.ret_rc = .Unboxed
         }
@@ -3917,7 +4072,7 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
             if clone.blocks[bi].term is .Ret { val: .Some(rv) } {
                 if box_src.lookup(rv) is .Some(orig_s) {
                     if ctv.lookup(orig_s) is .Some(stv) {
-                        if opt_unbox_is_proven_unboxed(stv) && ssa_is_subtype(m.type_table, stv.ty, rt) {
+                        if opt_unbox_is_proven_unboxed_val(stv) && ssa_is_subtype(m.type_table, stv.ty, rt) {
                             clone.blocks[bi].term = .Ret { val: .Some(orig_s) }
                         }
                     }
@@ -3984,7 +4139,7 @@ priv fn opt_unbox_call_args_fit_fast(
         if param_unboxed[i] is .Some(pty) {
             match val_tv.lookup(args[i]) {
                 .Some(atv) => {
-                    if !opt_unbox_is_proven_unboxed(atv) || !ssa_is_subtype(tbl, atv.ty, pty) {
+                    if !opt_unbox_is_proven_unboxed_val(atv) || !ssa_is_subtype(tbl, atv.ty, pty) {
                         return false
                     }
                 },
@@ -4051,6 +4206,11 @@ priv fn opt_unbox_dual_entrypoints(mut m: SsaModule, sum_db: SummaryDb, mut stat
 
 /// Generate a guarded fast clone for a helper with `.Hinted` scalar/shape parameters.
 /// Checks each guarded param at entry; on guard failure dispatches to `f.id`.
+/// Capped to compact functions (`<= 64` insts, `<= 16` blocks) that actually simplify
+/// at least 1 op so large functions do not bloat generated code / icache.
+priv const OPT_UNBOX_HINTED_CLONE_MAX_INSTS: u64 = 64u64
+priv const OPT_UNBOX_HINTED_CLONE_MAX_BLOCKS: u64 = 16u64
+
 priv fn opt_unbox_make_hinted_fast_clone(
     m: SsaModule,
     f: SsaFunc,
@@ -4058,6 +4218,12 @@ priv fn opt_unbox_make_hinted_fast_clone(
 ) -> Option<(SsaFunc, u64)> {
     if !opt_unbox_is_eligible_for_dual_entry(m, f) { return .None }
     if opt_unbox_block0_has_pred_or_unwind(f) { return .None }
+    if f.blocks.len() > OPT_UNBOX_HINTED_CLONE_MAX_BLOCKS { return .None }
+    let total_insts: u64 = 0u64
+    for b in f.blocks {
+        total_insts += b.insts.len()
+        if total_insts > OPT_UNBOX_HINTED_CLONE_MAX_INSTS { return .None }
+    }
     let b0 = f.blocks[0]
     let guard_specs: Vec<(u64, u64, SsaGuardKind, SsaTypedVal)> = []
     for i in 0..f.param_count {
@@ -4224,6 +4390,30 @@ priv fn opt_unbox_make_hinted_fast_clone(
 
     let dummy = opt_unbox_empty_stats()
     opt_unbox_proven_func(m, mut clone, mut dummy, false)
+    // Require a concrete net win: at least 1 unboxed op/local or a narrowed shape field access.
+    let has_narrowed_shape_field = false
+    let narrowed_vals: Set<u64> = Set.new()
+    for (_, pval, gkind, _) in guard_specs {
+        if gkind is .IsShape { .. } {
+            if subst.lookup(pval) is .Some(nv) { narrowed_vals.insert(nv) }
+        }
+    }
+    if !narrowed_vals.is_empty() {
+        for b in clone.blocks {
+            for inst in b.insts {
+                match inst {
+                    .FieldGet { obj, .. } | .FieldSet { obj, .. } | .IcGet { obj, .. } => {
+                        if narrowed_vals.contains(obj) { has_narrowed_shape_field = true; break }
+                    },
+                    _ => {},
+                }
+            }
+            if has_narrowed_shape_field { break }
+        }
+    }
+    if dummy.unboxed_ops == 0u64 && dummy.unboxed_locals == 0u64 && !has_narrowed_shape_field {
+        return .None
+    }
     .Some((move clone, f.id))
 }
 
@@ -4526,12 +4716,31 @@ priv fn opt_unbox_callee_param_is_dynamic(m: SsaModule, fn_id: u64, param_idx: u
 }
 
 priv fn opt_unbox_intrinsic_takes_unboxed_arg(cat: IntrinsicCatalog, intrinsic_id: u32, arg_ty: SsaType) -> bool {
-    if !opt_unbox_is_numeric(arg_ty) {
-        return false
-    }
     let desc = match intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) {
         .Some(d) => d,
         .None => return false,
+    }
+    if arg_ty == .Str {
+        return desc.receiver == "String" && (
+            desc.method == "length"
+            || desc.method == "charAt"
+            || desc.method == "charCodeAt"
+            || desc.method == "concat"
+            || desc.method == "indexOf"
+            || desc.method == "lastIndexOf"
+            || desc.method == "includes"
+            || desc.method == "startsWith"
+            || desc.method == "endsWith"
+            || desc.method == "slice"
+            || desc.method == "toLowerCase"
+            || desc.method == "toUpperCase"
+            || desc.method == "trim"
+            || desc.method == "trimStart"
+            || desc.method == "trimEnd"
+        )
+    }
+    if !opt_unbox_is_numeric(arg_ty) {
+        return false
     }
     if desc.receiver == "Math" && desc.is_static {
         return desc.method == "imul"
@@ -4545,8 +4754,10 @@ priv fn opt_unbox_intrinsic_takes_unboxed_arg(cat: IntrinsicCatalog, intrinsic_i
             || desc.method == "min"
             || desc.method == "max"
     }
-    if desc.receiver == "String" && desc.method == "slice" {
-        return arg_ty == .I32
+    if desc.receiver == "String" {
+        return (desc.method == "slice" && arg_ty == .I32)
+            || desc.method == "charCodeAt"
+            || desc.method == "charAt"
     }
     false
 }
@@ -4661,7 +4872,7 @@ priv fn opt_unbox_insert_boundary_boxes(m: SsaModule, mut f: SsaFunc, cat: Intri
                     for a in args {
                         let skip_box = match val_tv.lookup(a) {
                             .Some(atv) => {
-                                opt_unbox_is_proven_unboxed(atv)
+                                opt_unbox_is_proven_unboxed_val(atv)
                                     && opt_unbox_intrinsic_takes_unboxed_arg(cat, intrinsic_id, atv.ty)
                             },
                             .None => false,

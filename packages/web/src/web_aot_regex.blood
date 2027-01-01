@@ -1347,6 +1347,159 @@ priv fn rx_write_caps_out(ms: u64, me: u64, caps_s: [u64], caps_e: [u64], num_ca
     }
 }
 
+// 128-bit ASCII bitset helpers (covers bytes 0..127; non-ASCII >= 0x80 handled separately
+// for exact Unicode whitespace/negation semantics).
+priv const RX_BS_DIGIT_LO: u64 = 0x03FF000000000000u64
+priv const RX_BS_WORD_LO: u64 = 0x03FF000000000000u64
+priv const RX_BS_WORD_HI: u64 = 0x07FFFFFE87FFFFFEu64
+priv const RX_BS_SPACE_LO: u64 = 0x0000000100003E00u64
+
+priv fn rx_bs_has(lo: u64, hi: u64, b: u8) -> bool {
+    if b < 64u8 {
+        (lo & (1u64 << b.to_u64())) != 0u64
+    } else if b < 128u8 {
+        (hi & (1u64 << (b - 64u8).to_u64())) != 0u64
+    } else {
+        false
+    }
+}
+
+priv fn rx_bs_range_mask(lo_b: u8, hi_b: u8) -> (u64, u64) {
+    let mlo: u64 = 0u64
+    let mhi: u64 = 0u64
+    if lo_b < 64u8 {
+        let end_lo = if hi_b < 64u8 { hi_b } else { 63u8 }
+        let width = (end_lo - lo_b + 1u8).to_u32()
+        let ones = if width >= 64u32 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << width) - 1u64 }
+        mlo = ones << lo_b.to_u32()
+    }
+    if hi_b >= 64u8 {
+        let start_hi = if lo_b >= 64u8 { lo_b - 64u8 } else { 0u8 }
+        let end_hi = if hi_b < 128u8 { hi_b - 64u8 } else { 63u8 }
+        let width = (end_hi - start_hi + 1u8).to_u32()
+        let ones = if width >= 64u32 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << width) - 1u64 }
+        mhi = ones << start_hi.to_u32()
+    }
+    (mlo, mhi)
+}
+
+priv fn rx_bs_short_mask(code: u8) -> (u64, u64) {
+    if code == 100u8 { return (RX_BS_DIGIT_LO, 0u64) }
+    if code == 68u8 { return (~RX_BS_DIGIT_LO, 0xFFFFFFFFFFFFFFFFu64) }
+    if code == 119u8 { return (RX_BS_WORD_LO, RX_BS_WORD_HI) }
+    if code == 87u8 { return (~RX_BS_WORD_LO, ~RX_BS_WORD_HI) }
+    if code == 115u8 { return (RX_BS_SPACE_LO, 0u64) }
+    if code == 83u8 { return (~RX_BS_SPACE_LO, 0xFFFFFFFFFFFFFFFFu64) }
+    (0u64, 0u64)
+}
+
+priv fn rx_desc_class_bitset(desc: [u8], rg_off: u64, a: u64, b: u64, neg: bool, ci: bool) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    for ri in a..b {
+        let ro = rg_off + ri * 4
+        let rs = desc[ro + 2]
+        if rs != 0u8 {
+            let (ml, mh) = rx_bs_short_mask(rs)
+            lo = lo | ml
+            hi = hi | mh
+        } else {
+            let rlo = desc[ro]
+            let rhi = desc[ro + 1]
+            let (ml, mh) = rx_bs_range_mask(rlo, rhi)
+            lo = lo | ml
+            hi = hi | mh
+            if ci {
+                // Mirror ASCII 'A'..'Z' (hi bits 1..26) <-> 'a'..'z' (hi bits 33..58).
+                let upper_mask: u64 = 0x0000000007FFFFFEu64
+                let lower_mask: u64 = 0x07FFFFFE00000000u64
+                let u_hit = mh & upper_mask
+                let l_hit = mh & lower_mask
+                hi = hi | (u_hit << 32) | (l_hit >> 32)
+            }
+        }
+    }
+    if neg { (~lo, ~hi) } else { (lo, hi) }
+}
+
+priv fn rx_word_has_byte(w: u64, splat: u64) -> bool {
+    let lo7: u64 = 0x7F7F7F7F7F7F7F7Fu64
+    let x = w ^ splat
+    // Borrow-free/overflow-free zero-byte check: byte is 0x00 iff bit 7 stays 0.
+    (((x & lo7) + lo7) | x | lo7) != 0xFFFFFFFFFFFFFFFFu64
+}
+
+// Extract an ASCII start filter for `root_id` to skip non-matching positions without
+// constructing `RxSimpleExecCtx`. Returns `(mode, byte_or_unused, min_lit_len, bs_lo, bs_hi)`:
+//   mode == 0: no filter
+//   mode == 1: exact literal first byte (case-sensitive, ASCII < 128 -> UTF-8 safe!)
+//   mode == 2: ASCII bitset (non-ASCII bytes >= 0x80 are skipped)
+priv fn rx_desc_extract_start_filter(
+    desc: [u8],
+    nnodes: u64,
+    nch: u64,
+    nrg: u64,
+    ch_off: u64,
+    rg_off: u64,
+    root_id: u64,
+    flags: u32,
+) -> (u8, u8, u64, u64, u64) {
+    let ci = (flags & RX_FLAG_I) != 0u32
+    let cur = root_id
+    let depth: u32 = 0u32
+    while depth < 8u32 && cur < nnodes {
+        depth += 1u32
+        let noff = RX_DESC_HDR_LEN + cur * 8
+        let tag = desc[noff]
+        let val = desc[noff + 1]
+        let a = rx_read_u16_le(desc, noff + 2).to_u64()
+        let b = rx_read_u16_le(desc, noff + 4).to_u64()
+        if tag == RX_GROUP {
+            cur = a
+            continue
+        }
+        if tag == RX_SEQ {
+            if a >= b || b > nch { return (0u8, 0u8, 0u64, 0u64, 0u64) }
+            let idx = a
+            while idx < b {
+                let cid = rx_read_u16_le(desc, ch_off + idx * 2).to_u64()
+                if cid >= nnodes { return (0u8, 0u8, 0u64, 0u64, 0u64) }
+                if desc[RX_DESC_HDR_LEN + cid * 8] == RX_BOL {
+                    idx += 1
+                    continue
+                }
+                cur = cid
+                break
+            }
+            if idx >= b { return (0u8, 0u8, 0u64, 0u64, 0u64) }
+            continue
+        }
+        if tag == RX_LIT {
+            if !ci && val < 128u8 {
+                return (1u8, val, 1u64, 0u64, 0u64)
+            }
+            return (0u8, 0u8, 0u64, 0u64, 0u64)
+        }
+        if tag == RX_SHORT {
+            if val == 100u8 || val == 119u8 {
+                let (ml, mh) = rx_bs_short_mask(val)
+                return (2u8, 0u8, 1u64, ml, mh)
+            }
+            return (0u8, 0u8, 0u64, 0u64, 0u64)
+        }
+        if tag == RX_CLASS && val == 0u8 && a <= b && b <= nrg && rx_desc_class_is_ascii(desc, rg_off, a, b) {
+            let (ml, mh) = rx_desc_class_bitset(desc, rg_off, a, b, false, ci)
+            return (2u8, 0u8, 1u64, ml, mh)
+        }
+        if tag == RX_QUANT && b >= 1u64 && a < nnodes {
+            cur = a
+            continue
+        }
+        return (0u8, 0u8, 0u64, 0u64, 0u64)
+    }
+    (0u8, 0u8, 0u64, 0u64, 0u64)
+}
+
 priv fn rx_exec_literal_desc(desc: [u8], flags: u32, anchors: u8, text: [u8], from_byte: u64, mut out_caps: [u64]) -> i32 {
     let lit_len = rx_read_u16_le(desc, 10).to_u64()
     if RX_DESC_HDR_LEN + lit_len != desc.len() { return WEB_RC_TYPE_ERROR }
@@ -1356,9 +1509,28 @@ priv fn rx_exec_literal_desc(desc: [u8], flags: u32, anchors: u8, text: [u8], fr
     let ml = (flags & RX_FLAG_M) != 0u32
     let anch_bol = (anchors & RX_ANCHOR_BOL) != 0u8
     let anch_eol = (anchors & RX_ANCHOR_EOL) != 0u8
+    let can_swar = lit_len >= 1u64 && !ci && !anch_bol
+    let first_b: u8 = if lit_len >= 1u64 { desc[RX_DESC_HDR_LEN] } else { 0u8 }
+    let splat: u64 = first_b.to_u64() * 0x0101010101010101u64
     let pos = from_byte
     let steps: u64 = 0
     while pos + lit_len <= n {
+        if can_swar && pos + 8 <= n - lit_len + 1 {
+            let w = text[pos].to_u64()
+                | (text[pos + 1].to_u64() << 8)
+                | (text[pos + 2].to_u64() << 16)
+                | (text[pos + 3].to_u64() << 24)
+                | (text[pos + 4].to_u64() << 32)
+                | (text[pos + 5].to_u64() << 40)
+                | (text[pos + 6].to_u64() << 48)
+                | (text[pos + 7].to_u64() << 56)
+            if !rx_word_has_byte(w, splat) {
+                steps += 8
+                if steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                pos += 8
+                continue
+            }
+        }
         steps += 1
         if steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
         if anch_bol && pos > 0 && !(ml && rx_is_lineterm_prev(text, pos)) {
@@ -1562,16 +1734,31 @@ priv fn rx_simple_match(
         let cnt: u64 = 0
         let cur_p = pos
         let max_pos = cur_p
-        // Fast zero-alloc path for single-byte ASCII atoms (LIT, \d, \w, and pure-ASCII CLASS).
+        // Fast zero-alloc path for single-byte ASCII atoms (LIT, \d, \w, and pure-ASCII CLASS)
+        // using precomputed 128-bit ASCII bitset for O(1) per-byte matching.
         let is_ascii_only = (ctag == RX_LIT) || (ctag == RX_SHORT && (cval == 100u8 || cval == 119u8))
             || (ctag == RX_CLASS && cval == 0u8 && rx_desc_class_is_ascii(desc, ctx.rg_off, ca, cb))
         if is_ascii_only {
+            let ci_q = (ctx.flags & RX_FLAG_I) != 0u32
+            let (bs_lo, bs_hi) = if ctag == RX_CLASS {
+                rx_desc_class_bitset(desc, ctx.rg_off, ca, cb, false, ci_q)
+            } else if ctag == RX_SHORT {
+                rx_bs_short_mask(cval)
+            } else {
+                (0u64, 0u64)
+            }
             while max_c == RX_UNSET || cnt < max_c {
                 ctx.steps += 1
                 if ctx.steps > RX_MAX_STEPS { ctx.budget_hit = true; return .None }
-                let step = rx_desc_match_atom(desc, ctx.rg_off, ctx.flags, ctag, cval, ca, cb, text, cur_p)
-                if step == 0 { break }
-                cur_p += step
+                if cur_p >= n { break }
+                let tb = text[cur_p]
+                let ok_b = if ctag == RX_LIT {
+                    rx_match_lit(cval, tb, ci_q)
+                } else {
+                    tb < 128u8 && rx_bs_has(bs_lo, bs_hi, tb)
+                }
+                if !ok_b { break }
+                cur_p += 1
                 cnt += 1
             }
             max_pos = cur_p
@@ -1691,10 +1878,52 @@ priv fn rx_exec_simple_desc(desc: [u8], flags: u32, anchors: u8, num_caps: u64, 
     if from_byte > n { return 0 }
     let anch_bol = (anchors & RX_ANCHOR_BOL) != 0u8
     let ml = (flags & RX_FLAG_M) != 0u32
+    let (sf_mode, sf_byte, sf_min, sf_lo, sf_hi) = if !anch_bol {
+        rx_desc_extract_start_filter(desc, nnodes, nch, nrg, ch_off, rg_off, root_id, flags)
+    } else {
+        (0u8, 0u8, 0u64, 0u64, 0u64)
+    }
+    let sf_splat = sf_byte.to_u64() * 0x0101010101010101u64
     let empty_c: [u64; 32] = [0; 32]
     let pos = from_byte
     let total_steps: u64 = 0
     while pos <= n {
+        if sf_mode != 0u8 {
+            if pos + sf_min > n { return 0 }
+            if sf_mode == 1u8 {
+                if pos + 8 <= n {
+                    let w = text[pos].to_u64()
+                        | (text[pos + 1].to_u64() << 8)
+                        | (text[pos + 2].to_u64() << 16)
+                        | (text[pos + 3].to_u64() << 24)
+                        | (text[pos + 4].to_u64() << 32)
+                        | (text[pos + 5].to_u64() << 40)
+                        | (text[pos + 6].to_u64() << 48)
+                        | (text[pos + 7].to_u64() << 56)
+                    if !rx_word_has_byte(w, sf_splat) {
+                        total_steps += 8
+                        if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                        pos += 8
+                        continue
+                    }
+                }
+                if text[pos] != sf_byte {
+                    total_steps += 1
+                    if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                    pos += 1
+                    continue
+                }
+            } else if sf_mode == 2u8 {
+                let tb = text[pos]
+                if tb >= 128u8 || !rx_bs_has(sf_lo, sf_hi, tb) {
+                    total_steps += 1
+                    if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                    let st = rx_utf8_len(tb)
+                    pos = if pos + st <= n { pos + st } else { n }
+                    continue
+                }
+            }
+        }
         total_steps += 1
         if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
         if anch_bol && pos > 0 && !(ml && rx_is_lineterm_prev(text, pos)) {
@@ -1903,14 +2132,28 @@ priv fn rx_gen_quant_atom(
     let is_ascii_only = (ctag == RX_LIT) || (ctag == RX_SHORT && (cval == 100u8 || cval == 119u8))
         || (ctag == RX_CLASS && cval == 0u8 && rx_desc_class_is_ascii(desc, ctx.rg_off, ca, cb))
     if is_ascii_only {
+        let ci_q = (ctx.flags & RX_FLAG_I) != 0u32
+        let (bs_lo, bs_hi) = if ctag == RX_CLASS {
+            rx_desc_class_bitset(desc, ctx.rg_off, ca, cb, false, ci_q)
+        } else if ctag == RX_SHORT {
+            rx_bs_short_mask(cval)
+        } else {
+            (0u64, 0u64)
+        }
         let cnt: u64 = 0
         let cur_p = pos
         while max_c == RX_UNSET || cnt < max_c {
             ctx.steps += 1
             if ctx.steps > RX_MAX_STEPS { ctx.budget_hit = true; return .None }
-            let step = rx_desc_match_atom(desc, ctx.rg_off, ctx.flags, ctag, cval, ca, cb, text, cur_p)
-            if step == 0 { break }
-            cur_p += step
+            if cur_p >= text.len() { break }
+            let tb = text[cur_p]
+            let ok_b = if ctag == RX_LIT {
+                rx_match_lit(cval, tb, ci_q)
+            } else {
+                tb < 128u8 && rx_bs_has(bs_lo, bs_hi, tb)
+            }
+            if !ok_b { break }
+            cur_p += 1
             cnt += 1
         }
         if cnt < min_c { return .None }
@@ -2101,10 +2344,52 @@ priv fn rx_exec_in_place_desc(desc: [u8], flags: u32, anchors: u8, num_caps: u64
     if from_byte > n { return 0 }
     let anch_bol = (anchors & RX_ANCHOR_BOL) != 0u8
     let ml = (flags & RX_FLAG_M) != 0u32
+    let (sf_mode, sf_byte, sf_min, sf_lo, sf_hi) = if !anch_bol {
+        rx_desc_extract_start_filter(desc, nnodes, nch, nrg, ch_off, rg_off, root_id, flags)
+    } else {
+        (0u8, 0u8, 0u64, 0u64, 0u64)
+    }
+    let sf_splat = sf_byte.to_u64() * 0x0101010101010101u64
     let empty_c: [u64; 32] = [0; 32]
     let pos = from_byte
     let total_steps: u64 = 0
     while pos <= n {
+        if sf_mode != 0u8 {
+            if pos + sf_min > n { return 0 }
+            if sf_mode == 1u8 {
+                if pos + 8 <= n {
+                    let w = text[pos].to_u64()
+                        | (text[pos + 1].to_u64() << 8)
+                        | (text[pos + 2].to_u64() << 16)
+                        | (text[pos + 3].to_u64() << 24)
+                        | (text[pos + 4].to_u64() << 32)
+                        | (text[pos + 5].to_u64() << 40)
+                        | (text[pos + 6].to_u64() << 48)
+                        | (text[pos + 7].to_u64() << 56)
+                    if !rx_word_has_byte(w, sf_splat) {
+                        total_steps += 8
+                        if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                        pos += 8
+                        continue
+                    }
+                }
+                if text[pos] != sf_byte {
+                    total_steps += 1
+                    if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                    pos += 1
+                    continue
+                }
+            } else if sf_mode == 2u8 {
+                let tb = text[pos]
+                if tb >= 128u8 || !rx_bs_has(sf_lo, sf_hi, tb) {
+                    total_steps += 1
+                    if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
+                    let st = rx_utf8_len(tb)
+                    pos = if pos + st <= n { pos + st } else { n }
+                    continue
+                }
+            }
+        }
         total_steps += 1
         if total_steps > RX_MAX_STEPS { return WEB_RC_RANGE_ERROR }
         if anch_bol && pos > 0 && !(ml && rx_is_lineterm_prev(text, pos)) {
