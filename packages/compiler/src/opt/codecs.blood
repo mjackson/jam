@@ -1,0 +1,1302 @@
+namespace jam_compiler
+
+// Shape-specialized `JSON.stringify`, compile-time `.rodata` `RegExp` descriptors,
+// and chained / loop-accumulated string-builder fusion.
+//
+// Binary-size hygiene: compact non-interpolating Blood (zero integer interpolation).
+// Wire formats match `jam_web`'s pure-Blood kernels in `web_aot_json.blood`,
+// `web_aot_regex.blood`, and `web_aot_str.blood`.
+
+// ---- Reserved intrinsic IDs (contiguous after `SSA_INTR_ARRAY_FAST_FOREACH`) ----
+pub const SSA_INTR_JSON_STRINGIFY_SHAPE: u32 = 0x1004Bu32
+pub const SSA_INTR_REGEX_EXEC_STATIC: u32 = 0x1004Cu32
+pub const SSA_INTR_REGEX_TEST_STATIC: u32 = 0x1004Du32
+pub const SSA_INTR_STR_BUILDER_APPEND: u32 = 0x1004Eu32
+
+// ---- Shared RegExp descriptor format constants (matches `web_aot_regex.blood`) ----
+priv const CODEC_RX_MAGIC_LO: u8 = 0x58u8
+priv const CODEC_RX_MAGIC_HI: u8 = 0x52u8
+priv const CODEC_RX_VERSION: u8 = 1u8
+priv const CODEC_RX_HDR_LEN: u64 = 18u64
+
+pub const CODEC_RX_FLAG_I: u32 = 1u32
+pub const CODEC_RX_FLAG_M: u32 = 2u32
+pub const CODEC_RX_FLAG_S: u32 = 4u32
+pub const CODEC_RX_FLAG_G: u32 = 8u32
+
+pub const CODEC_RX_FAST_NONE: u8 = 0u8
+pub const CODEC_RX_FAST_LITERAL: u8 = 1u8
+pub const CODEC_RX_FAST_SIMPLE: u8 = 2u8
+
+pub const CODEC_RX_ANCHOR_BOL: u8 = 1u8
+pub const CODEC_RX_ANCHOR_EOL: u8 = 2u8
+
+priv const CODEC_RX_UNSET: u16 = 0xFFFFu16
+priv const CODEC_RX_MAX_NODES: u64 = 512u64
+
+priv const CODEC_RX_LIT: u8 = 1u8
+priv const CODEC_RX_DOT: u8 = 2u8
+priv const CODEC_RX_CLASS: u8 = 3u8
+priv const CODEC_RX_SHORT: u8 = 4u8
+priv const CODEC_RX_BOL: u8 = 5u8
+priv const CODEC_RX_EOL: u8 = 6u8
+priv const CODEC_RX_WB: u8 = 7u8
+priv const CODEC_RX_SEQ: u8 = 8u8
+priv const CODEC_RX_ALT: u8 = 9u8
+priv const CODEC_RX_QUANT: u8 = 10u8
+priv const CODEC_RX_GROUP: u8 = 11u8
+
+priv const CODEC_STR_CHAIN_MAX_TERMS: u64 = 64u64
+priv const CODEC_INTR_GLOBAL_GET: u32 = 0x10000u32
+
+// ---- Public stats & descriptor API (consumed by `pipeline.blood` & `emit_codecs.blood`) ----
+
+@derive(Copy)
+pub struct OptCodecsStats {
+    pub json_specialized: u64 = 0u64
+    pub regex_compiled: u64 = 0u64
+    pub str_chains_fused: u64 = 0u64
+}
+
+pub fn opt_codecs_empty_stats() -> OptCodecsStats {
+    OptCodecsStats {}
+}
+
+pub struct OptJsonFieldDesc {
+    pub prefix: str
+    pub key_lit: str
+    pub field_idx: u32
+    pub name_id: u64
+    pub kind_tag: u8
+}
+
+pub struct OptJsonShapeDesc {
+    pub id: u32
+    pub shape_id: u64
+    pub fields: Vec<OptJsonFieldDesc>
+    pub suffix: str
+    pub has_dynamic_fields: bool
+    pub needs_shape_guard: bool
+    pub needs_proto_guard: bool
+    pub encoded: Vec<u8>
+}
+
+pub struct OptRegexDesc {
+    pub id: u32
+    pub pattern: str
+    pub flags_str: str
+    pub flags_bits: u32
+    pub fast_kind: u8
+    pub anchor_flags: u8
+    pub num_caps: u8
+    pub is_global: bool
+    pub desc_bytes: Vec<u8>
+}
+
+@derive(Copy)
+pub struct OptStrBuilderDesc {
+    pub id: u32
+    pub fn_id: u64
+    pub kind: u8
+    pub term_count: u32
+    pub loop_hdr_bb: u64
+    pub acc_param_val: u64
+}
+
+pub struct OptCodecsPlan {
+    pub stats: OptCodecsStats
+    pub json_shapes: Vec<OptJsonShapeDesc>
+    pub regexes: Vec<OptRegexDesc>
+    pub str_builders: Vec<OptStrBuilderDesc>
+}
+
+pub fn opt_codecs_empty_plan() -> OptCodecsPlan {
+    OptCodecsPlan {
+        stats: opt_codecs_empty_stats(),
+        json_shapes: [],
+        regexes: [],
+        str_builders: [],
+    }
+}
+
+// ---- Byte helpers ----
+
+priv fn c_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn c_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn c_hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn c_str_bytes_copy(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs { out.push(b) }
+    move out
+}
+
+// ---- 1. JSON key escaping & shape descriptor builder ----
+
+/// Pre-escape an object property key into a JSON string literal (`"..."`),
+/// handling quotes, backslashes, control chars (`\u00xx`), and WTF-8 lone surrogates.
+pub fn opt_codecs_escape_json_key(key: str) -> str {
+    let bs: [u8] = key
+    let n = bs.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 4)
+    out.push(34u8)
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == 34u8 { out.push(92u8); out.push(34u8); i += 1 }
+        else if b == 92u8 { out.push(92u8); out.push(92u8); i += 1 }
+        else if b == 8u8 { out.push(92u8); out.push(98u8); i += 1 }
+        else if b == 12u8 { out.push(92u8); out.push(102u8); i += 1 }
+        else if b == 10u8 { out.push(92u8); out.push(110u8); i += 1 }
+        else if b == 13u8 { out.push(92u8); out.push(114u8); i += 1 }
+        else if b == 9u8 { out.push(92u8); out.push(116u8); i += 1 }
+        else if b < 0x20u8 {
+            out.push(92u8); out.push(117u8); out.push(48u8); out.push(48u8)
+            out.push(c_hex_lower((b >> 4) & 0x0Fu8))
+            out.push(c_hex_lower(b & 0x0Fu8))
+            i += 1
+        } else if b == 0xEDu8 && i + 2 < n && bs[i + 1] >= 0xA0u8 && bs[i + 1] <= 0xBFu8 && (bs[i + 2] & 0xC0u8) == 0x80u8 {
+            let cp = ((b & 0x0Fu8).to_u32() << 12) | ((bs[i + 1] & 0x3Fu8).to_u32() << 6) | (bs[i + 2] & 0x3Fu8).to_u32()
+            out.push(92u8); out.push(117u8)
+            out.push(c_hex_lower(((cp >> 12) & 0x0Fu32).to_u8()))
+            out.push(c_hex_lower(((cp >> 8) & 0x0Fu32).to_u8()))
+            out.push(c_hex_lower(((cp >> 4) & 0x0Fu32).to_u8()))
+            out.push(c_hex_lower((cp & 0x0Fu32).to_u8()))
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out.push(34u8)
+    std.text.from_utf8(out) ?? "\"\""
+}
+
+priv fn c_json_field_tv(kind_tag: u8) -> SsaTypedVal {
+    match kind_tag {
+        0u8 => SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed },
+        1u8 => SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed },
+        2u8 => SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed },
+        3u8 => SsaTypedVal { ty: .Str, prov: .Proven, rc: .Owned },
+        _ => SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned },
+    }
+}
+
+/// Build a compact shape serialization descriptor for `m.shapes[shape_id]`.
+/// Returns `None` if the shape is missing, has an own `toJSON` field, or exceeds limits.
+pub fn opt_codecs_build_json_desc(
+    m: SsaModule,
+    shape_id: u64,
+    desc_id: u32,
+    needs_shape_guard: bool,
+) -> Option<OptJsonShapeDesc> {
+    if shape_id >= m.shapes.len() { return .None }
+    let sh = m.shapes[shape_id]
+    if sh.fields.len() > 0xFFFF { return .None }
+    let fields: Vec<OptJsonFieldDesc> = []
+    let encoded: Vec<u8> = []
+    c_push_u16_le(mut encoded, sh.fields.len().to_u16())
+    let has_dyn = false
+    for fi in 0..sh.fields.len() {
+        let fd = sh.fields[fi]
+        if fd.name_id >= m.strings.len() { return .None }
+        let fname = m.strings[fd.name_id]
+        if fname == "toJSON" { return .None }
+        if fd.kind_tag == 4u8 || fd.kind_tag == 5u8 { has_dyn = true }
+        let key_lit = opt_codecs_escape_json_key(fname)
+        key_lit.push(":")
+        let kbytes = c_str_bytes_copy(key_lit)
+        if kbytes.len() > 0xFFFF { return .None }
+        c_push_u16_le(mut encoded, kbytes.len().to_u16())
+        for b in kbytes { encoded.push(b) }
+        let pfx = if fi == 0 { "{" } else { "," }
+        let full_pfx = pfx.clone()
+        full_pfx.push(key_lit)
+        fields.push(OptJsonFieldDesc {
+            prefix: move full_pfx,
+            key_lit: move key_lit,
+            field_idx: fi.to_u32(),
+            name_id: fd.name_id,
+            kind_tag: fd.kind_tag,
+        })
+    }
+    .Some(OptJsonShapeDesc {
+        id: desc_id,
+        shape_id,
+        fields: move fields,
+        suffix: "}",
+        has_dynamic_fields: has_dyn,
+        needs_shape_guard,
+        needs_proto_guard: true,
+        encoded: move encoded,
+    })
+}
+
+// ---- 2. Compile-time RegExp parser & `.rodata` descriptor encoder ----
+
+@derive(Copy)
+priv struct CRxRange {
+    lo: u8
+    hi: u8
+    short: u8
+}
+
+@derive(Copy)
+priv struct CRxNode {
+    tag: u8
+    val: u8
+    a: u16
+    b: u16
+    c: u16
+}
+
+priv struct CRxParser {
+    pat: Vec<u8>
+    pos: u64
+    nodes: Vec<CRxNode>
+    children: Vec<u16>
+    ranges: Vec<CRxRange>
+    num_caps: u8
+    ok: bool
+}
+
+priv fn crx_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn crx_is_short(esc: u8) -> bool {
+    esc == 100u8 || esc == 68u8 || esc == 119u8 || esc == 87u8 || esc == 115u8 || esc == 83u8
+}
+
+priv fn crx_unescape(esc: u8, in_class: bool) -> Option<u8> {
+    if esc == 110u8 { return .Some(10u8) }
+    if esc == 114u8 { return .Some(13u8) }
+    if esc == 116u8 { return .Some(9u8) }
+    if esc == 102u8 { return .Some(12u8) }
+    if esc == 118u8 { return .Some(11u8) }
+    if in_class && esc == 98u8 { return .Some(8u8) }
+    if esc == 48u8 || esc == 117u8 || esc == 120u8 || esc == 99u8 || esc == 112u8 || esc == 80u8 {
+        return .None
+    }
+    if esc >= 49u8 && esc <= 57u8 { return .None }
+    .Some(esc)
+}
+
+priv fn crx_push_node(mut p: CRxParser, tag: u8, val: u8, a: u16, b: u16, c: u16) -> u16 {
+    if p.nodes.len() >= CODEC_RX_MAX_NODES { p.ok = false; return 0u16 }
+    let id = p.nodes.len().to_u16()
+    p.nodes.push(CRxNode { tag, val, a, b, c })
+    id
+}
+
+priv fn crx_parse_u16(mut p: CRxParser) -> Option<u16> {
+    let start = p.pos
+    let val: u64 = 0
+    while p.pos < p.pat.len() && crx_is_digit(p.pat[p.pos]) {
+        val = val * 10 + (p.pat[p.pos] - 48u8).to_u64()
+        if val > 10000 { return .None }
+        p.pos += 1
+    }
+    if p.pos == start { .None } else { .Some(val.to_u16()) }
+}
+
+priv fn crx_parse_class(mut p: CRxParser) -> u16 {
+    p.pos += 1 // '['
+    let neg: u8 = 0u8
+    if p.pos < p.pat.len() && p.pat[p.pos] == 94u8 { neg = 1u8; p.pos += 1 }
+    let start_r = p.ranges.len()
+    while p.pos < p.pat.len() && p.pat[p.pos] != 93u8 {
+        let ch = p.pat[p.pos]
+        if ch == 92u8 {
+            p.pos += 1
+            if p.pos >= p.pat.len() { p.ok = false; return 0u16 }
+            let esc = p.pat[p.pos]
+            p.pos += 1
+            if crx_is_short(esc) {
+                p.ranges.push(CRxRange { lo: 0u8, hi: 0u8, short: esc })
+                continue
+            }
+            ch = crx_unescape(esc, true) ?? { p.ok = false; return 0u16 }
+        } else {
+            p.pos += 1
+        }
+        if p.pos + 1 < p.pat.len() && p.pat[p.pos] == 45u8 && p.pat[p.pos + 1] != 93u8 {
+            p.pos += 1 // '-'
+            let hi = p.pat[p.pos]
+            if hi == 92u8 {
+                p.pos += 1
+                if p.pos >= p.pat.len() { p.ok = false; return 0u16 }
+                let hesc = p.pat[p.pos]
+                if crx_is_short(hesc) { p.ok = false; return 0u16 }
+                hi = crx_unescape(hesc, true) ?? { p.ok = false; return 0u16 }
+            }
+            p.pos += 1
+            if ch > hi { p.ok = false; return 0u16 }
+            p.ranges.push(CRxRange { lo: ch, hi, short: 0u8 })
+        } else {
+            p.ranges.push(CRxRange { lo: ch, hi: ch, short: 0u8 })
+        }
+    }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != 93u8 || p.ranges.len() > 2048 {
+        p.ok = false
+        return 0u16
+    }
+    p.pos += 1
+    let end_r = p.ranges.len()
+    crx_push_node(mut p, CODEC_RX_CLASS, neg, start_r.to_u16(), end_r.to_u16(), 0u16)
+}
+
+priv fn crx_parse_atom(mut p: CRxParser, depth: u32) -> u16 {
+    if !p.ok || p.pos >= p.pat.len() || depth > 32u32 { p.ok = false; return 0u16 }
+    let ch = p.pat[p.pos]
+    if ch == 46u8 { p.pos += 1; return crx_push_node(mut p, CODEC_RX_DOT, 0u8, 0u16, 0u16, 0u16) }
+    if ch == 94u8 { p.pos += 1; return crx_push_node(mut p, CODEC_RX_BOL, 0u8, 0u16, 0u16, 0u16) }
+    if ch == 36u8 { p.pos += 1; return crx_push_node(mut p, CODEC_RX_EOL, 0u8, 0u16, 0u16, 0u16) }
+    if ch == 91u8 { return crx_parse_class(mut p) }
+    if ch == 40u8 {
+        p.pos += 1
+        let gidx: u8 = 0u8
+        if p.pos + 1 < p.pat.len() && p.pat[p.pos] == 63u8 && p.pat[p.pos + 1] == 58u8 {
+            p.pos += 2
+        } else if p.pos < p.pat.len() && p.pat[p.pos] == 63u8 {
+            p.ok = false
+            return 0u16
+        } else {
+            if p.num_caps >= 9u8 { p.ok = false; return 0u16 }
+            p.num_caps += 1u8
+            gidx = p.num_caps
+        }
+        let inner = crx_parse_alt(mut p, depth + 1u32)
+        if !p.ok || p.pos >= p.pat.len() || p.pat[p.pos] != 41u8 { p.ok = false; return 0u16 }
+        p.pos += 1
+        return crx_push_node(mut p, CODEC_RX_GROUP, gidx, inner, 0u16, 0u16)
+    }
+    if ch == 92u8 {
+        p.pos += 1
+        if p.pos >= p.pat.len() { p.ok = false; return 0u16 }
+        let esc = p.pat[p.pos]
+        p.pos += 1
+        if esc == 98u8 { return crx_push_node(mut p, CODEC_RX_WB, 0u8, 0u16, 0u16, 0u16) }
+        if esc == 66u8 { return crx_push_node(mut p, CODEC_RX_WB, 1u8, 0u16, 0u16, 0u16) }
+        if crx_is_short(esc) { return crx_push_node(mut p, CODEC_RX_SHORT, esc, 0u16, 0u16, 0u16) }
+        let lit = crx_unescape(esc, false) ?? { p.ok = false; return 0u16 }
+        return crx_push_node(mut p, CODEC_RX_LIT, lit, 0u16, 0u16, 0u16)
+    }
+    if ch == 42u8 || ch == 43u8 || ch == 63u8 || ch == 123u8 || ch == 41u8 || ch == 124u8 || ch == 93u8 {
+        p.ok = false
+        return 0u16
+    }
+    p.pos += 1
+    crx_push_node(mut p, CODEC_RX_LIT, ch, 0u16, 0u16, 0u16)
+}
+
+priv fn crx_parse_quant(mut p: CRxParser, depth: u32) -> u16 {
+    let atom = crx_parse_atom(mut p, depth)
+    if !p.ok || p.pos >= p.pat.len() { return atom }
+    let tag = p.nodes[atom.to_u64()].tag
+    if tag == CODEC_RX_BOL || tag == CODEC_RX_EOL || tag == CODEC_RX_WB { return atom }
+    let ch = p.pat[p.pos]
+    let min_c: u16 = 0u16
+    let max_c: u16 = 0u16
+    let has_q = false
+    if ch == 42u8 { p.pos += 1; max_c = CODEC_RX_UNSET; has_q = true }
+    else if ch == 43u8 { p.pos += 1; min_c = 1u16; max_c = CODEC_RX_UNSET; has_q = true }
+    else if ch == 63u8 { p.pos += 1; max_c = 1u16; has_q = true }
+    else if ch == 123u8 {
+        let save = p.pos
+        p.pos += 1
+        if crx_parse_u16(mut p) is .Some(n1) {
+            min_c = n1
+            max_c = n1
+            if p.pos < p.pat.len() && p.pat[p.pos] == 44u8 {
+                p.pos += 1
+                if p.pos < p.pat.len() && p.pat[p.pos] == 125u8 {
+                    max_c = CODEC_RX_UNSET; p.pos += 1; has_q = true
+                } else if crx_parse_u16(mut p) is .Some(n2) {
+                    if p.pos < p.pat.len() && p.pat[p.pos] == 125u8 && n2 >= n1 {
+                        max_c = n2; p.pos += 1; has_q = true
+                    } else { p.pos = save }
+                } else { p.pos = save }
+            } else if p.pos < p.pat.len() && p.pat[p.pos] == 125u8 {
+                p.pos += 1; has_q = true
+            } else { p.pos = save }
+        } else { p.pos = save }
+    }
+    if !has_q { return atom }
+    let lazy: u8 = 0u8
+    if p.pos < p.pat.len() && p.pat[p.pos] == 63u8 { lazy = 1u8; p.pos += 1 }
+    crx_push_node(mut p, CODEC_RX_QUANT, lazy, atom, min_c, max_c)
+}
+
+priv fn crx_parse_seq(mut p: CRxParser, depth: u32) -> u16 {
+    let items: Vec<u16> = []
+    while p.ok && p.pos < p.pat.len() {
+        let ch = p.pat[p.pos]
+        if ch == 124u8 || ch == 41u8 { break }
+        items.push(crx_parse_quant(mut p, depth))
+    }
+    if items.len() == 1 { return items[0] }
+    if p.children.len() + items.len() > 4096 { p.ok = false; return 0u16 }
+    let s = p.children.len().to_u16()
+    for it in items { p.children.push(it) }
+    let e = p.children.len().to_u16()
+    crx_push_node(mut p, CODEC_RX_SEQ, 0u8, s, e, 0u16)
+}
+
+priv fn crx_parse_alt(mut p: CRxParser, depth: u32) -> u16 {
+    let branches: Vec<u16> = [crx_parse_seq(mut p, depth)]
+    while p.ok && p.pos < p.pat.len() && p.pat[p.pos] == 124u8 {
+        p.pos += 1
+        branches.push(crx_parse_seq(mut p, depth))
+    }
+    if branches.len() == 1 { return branches[0] }
+    if p.children.len() + branches.len() > 4096 { p.ok = false; return 0u16 }
+    let s = p.children.len().to_u16()
+    for br in branches { p.children.push(br) }
+    let e = p.children.len().to_u16()
+    crx_push_node(mut p, CODEC_RX_ALT, 0u8, s, e, 0u16)
+}
+
+priv fn crx_parse_flags(flags: str) -> Option<u32> {
+    let fb: [u8] = flags
+    let bits: u32 = 0u32
+    for b in fb {
+        let bit: u32 = if b == 105u8 { CODEC_RX_FLAG_I }
+            else if b == 109u8 { CODEC_RX_FLAG_M }
+            else if b == 115u8 { CODEC_RX_FLAG_S }
+            else if b == 103u8 { CODEC_RX_FLAG_G }
+            else { return .None }
+        if (bits & bit) != 0u32 { return .None }
+        bits = bits | bit
+    }
+    .Some(bits)
+}
+
+priv fn crx_is_simple_atom(tag: u8) -> bool {
+    tag == CODEC_RX_LIT || tag == CODEC_RX_DOT || tag == CODEC_RX_CLASS || tag == CODEC_RX_SHORT
+}
+
+priv fn crx_simple_depth(nodes: Vec<CRxNode>, children: Vec<u16>, nid: u64, depth: u32) -> Option<u64> {
+    if depth > 32u32 || nid >= nodes.len() { return .None }
+    let nd = nodes[nid]
+    if crx_is_simple_atom(nd.tag) || nd.tag == CODEC_RX_BOL || nd.tag == CODEC_RX_EOL || nd.tag == CODEC_RX_WB {
+        return .Some(0)
+    }
+    if nd.tag == CODEC_RX_SEQ {
+        let a = nd.a.to_u64()
+        let b = nd.b.to_u64()
+        if a > b || b > children.len() { return .None }
+        let worst = b - a
+        let i = a
+        while i < b {
+            let cd = crx_simple_depth(nodes, children, children[i].to_u64(), depth + 1u32) ?? { return .None }
+            let rem = b - i - 1
+            if cd + rem > worst { worst = cd + rem }
+            i += 1
+        }
+        return if worst <= 32 { .Some(worst) } else { .None }
+    }
+    if nd.tag == CODEC_RX_GROUP {
+        let inner = crx_simple_depth(nodes, children, nd.a.to_u64(), depth + 1u32) ?? { return .None }
+        let need = if nd.val != 0u8 { inner + 1 } else { inner }
+        return if need <= 32 { .Some(need) } else { .None }
+    }
+    if nd.tag == CODEC_RX_QUANT {
+        let a = nd.a.to_u64()
+        if a >= nodes.len() { return .None }
+        return if crx_is_simple_atom(nodes[a].tag) { .Some(0) } else { .None }
+    }
+    .None
+}
+
+priv fn crx_extract_literal(nodes: Vec<CRxNode>, children: Vec<u16>, root: u64) -> Option<(Vec<u8>, u8)> {
+    let lit: Vec<u8> = []
+    let anchors: u8 = 0u8
+    let rn = nodes[root]
+    if rn.tag == CODEC_RX_LIT { lit.push(rn.val); return .Some((move lit, 0u8)) }
+    if rn.tag != CODEC_RX_SEQ { return .None }
+    let idx = rn.a.to_u64()
+    let stop = rn.b.to_u64()
+    if idx < stop && nodes[children[idx].to_u64()].tag == CODEC_RX_BOL {
+        anchors = anchors | CODEC_RX_ANCHOR_BOL
+        idx += 1
+    }
+    if stop > idx && nodes[children[stop - 1].to_u64()].tag == CODEC_RX_EOL {
+        anchors = anchors | CODEC_RX_ANCHOR_EOL
+        stop -= 1
+    }
+    for i in idx..stop {
+        let nd = nodes[children[i].to_u64()]
+        if nd.tag != CODEC_RX_LIT { return .None }
+        lit.push(nd.val)
+    }
+    .Some((move lit, anchors))
+}
+
+priv fn crx_detect_anchors(nodes: Vec<CRxNode>, children: Vec<u16>, root: u64) -> u8 {
+    let anchors: u8 = 0u8
+    let rn = nodes[root]
+    if rn.tag == CODEC_RX_BOL { return CODEC_RX_ANCHOR_BOL }
+    if rn.tag == CODEC_RX_EOL { return CODEC_RX_ANCHOR_EOL }
+    if rn.tag == CODEC_RX_SEQ && rn.b > rn.a {
+        if nodes[children[rn.a.to_u64()].to_u64()].tag == CODEC_RX_BOL { anchors = anchors | CODEC_RX_ANCHOR_BOL }
+        if nodes[children[rn.b.to_u64() - 1].to_u64()].tag == CODEC_RX_EOL { anchors = anchors | CODEC_RX_ANCHOR_EOL }
+    }
+    anchors
+}
+
+/// Compile a constant RegExp `(pattern, flags)` at AOT compile time into an immutable
+/// `.rodata` descriptor matching `jam_web_aot_regex_exec_desc`.
+pub fn opt_codecs_compile_regex_desc(pat: str, flags: str) -> Option<OptRegexDesc> {
+    let flags_bits = crx_parse_flags(flags) ?? { return .None }
+    let pb: [u8] = pat
+    let owned: Vec<u8> = Vec.with_capacity(pb.len())
+    for b in pb {
+        if b >= 128u8 { return .None }
+        owned.push(b)
+    }
+    let p = CRxParser {
+        pat: move owned,
+        pos: 0,
+        nodes: [],
+        children: [],
+        ranges: [],
+        num_caps: 0u8,
+        ok: true,
+    }
+    let root_u16 = crx_parse_alt(mut p, 0u32)
+    if !p.ok || p.pos != p.pat.len() || p.nodes.is_empty() { return .None }
+    let root = root_u16.to_u64()
+
+    let is_global = (flags_bits & CODEC_RX_FLAG_G) != 0u32
+    if crx_extract_literal(p.nodes, p.children, root) is .Some((lit, anchors)) {
+        if lit.len() <= 0xFFFF {
+            let out: Vec<u8> = Vec.with_capacity(CODEC_RX_HDR_LEN + lit.len())
+            out.push(CODEC_RX_MAGIC_LO)
+            out.push(CODEC_RX_MAGIC_HI)
+            out.push(CODEC_RX_VERSION)
+            out.push(CODEC_RX_FAST_LITERAL)
+            c_push_u32_le(mut out, flags_bits)
+            out.push(0u8)
+            out.push(anchors)
+            c_push_u16_le(mut out, lit.len().to_u16())
+            c_push_u16_le(mut out, 0u16)
+            c_push_u16_le(mut out, 0u16)
+            c_push_u16_le(mut out, 0u16)
+            for b in lit { out.push(b) }
+            return .Some(OptRegexDesc {
+                id: 0u32,
+                pattern: pat.clone(),
+                flags_str: flags.clone(),
+                flags_bits,
+                fast_kind: CODEC_RX_FAST_LITERAL,
+                anchor_flags: anchors,
+                num_caps: 0u8,
+                is_global,
+                desc_bytes: move out,
+            })
+        }
+    }
+    let anchors = crx_detect_anchors(p.nodes, p.children, root)
+    let fast_kind = if crx_simple_depth(p.nodes, p.children, root, 0u32) is .Some(_) {
+        CODEC_RX_FAST_SIMPLE
+    } else {
+        CODEC_RX_FAST_NONE
+    }
+    let total = CODEC_RX_HDR_LEN + p.nodes.len() * 8 + p.children.len() * 2 + p.ranges.len() * 4
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push(CODEC_RX_MAGIC_LO)
+    out.push(CODEC_RX_MAGIC_HI)
+    out.push(CODEC_RX_VERSION)
+    out.push(fast_kind)
+    c_push_u32_le(mut out, flags_bits)
+    out.push(p.num_caps)
+    out.push(anchors)
+    c_push_u16_le(mut out, p.nodes.len().to_u16())
+    c_push_u16_le(mut out, p.children.len().to_u16())
+    c_push_u16_le(mut out, p.ranges.len().to_u16())
+    c_push_u16_le(mut out, root_u16)
+    for nd in p.nodes {
+        out.push(nd.tag)
+        out.push(nd.val)
+        c_push_u16_le(mut out, nd.a)
+        c_push_u16_le(mut out, nd.b)
+        c_push_u16_le(mut out, nd.c)
+    }
+    for ch in p.children { c_push_u16_le(mut out, ch) }
+    for rg in p.ranges {
+        out.push(rg.lo)
+        out.push(rg.hi)
+        out.push(rg.short)
+        out.push(0u8)
+    }
+    .Some(OptRegexDesc {
+        id: 0u32,
+        pattern: pat.clone(),
+        flags_str: flags.clone(),
+        flags_bits,
+        fast_kind,
+        anchor_flags: anchors,
+        num_caps: p.num_caps,
+        is_global,
+        desc_bytes: move out,
+    })
+}
+
+// ---- Shared SSA value analysis helpers ----
+
+priv fn c_collect_val_tvs(f: SsaFunc) -> Map<u64, SsaTypedVal> {
+    let m: Map<u64, SsaTypedVal> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            m.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                m.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+    }
+    m
+}
+
+priv fn c_count_uses(f: SsaFunc) -> (Map<u64, u64>, Set<u64>) {
+    let counts: Map<u64, u64> = Map.new()
+    let rc_touched: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                let prev = counts.lookup(u) ?? 0u64
+                counts.insert(u, prev + 1u64)
+            }
+            match inst {
+                .RcDup { src, .. } | .RcFree { src } => { rc_touched.insert(src) },
+                _ => {},
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            let prev = counts.lookup(u) ?? 0u64
+            counts.insert(u, prev + 1u64)
+        }
+    }
+    (move counts, move rc_touched)
+}
+
+priv fn c_collect_consts_and_globals(
+    m: SsaModule,
+    f: SsaFunc,
+) -> (Map<u64, str>, Map<u64, str>, Map<u64, (u64, str)>) {
+    let str_consts: Map<u64, str> = Map.new()
+    let globals: Map<u64, str> = Map.new()
+    let ic_gets: Map<u64, (u64, str)> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstStr { dst, str_id } => {
+                    if str_id < m.strings.len() {
+                        str_consts.insert(dst, m.strings[str_id].clone())
+                    }
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == CODEC_INTR_GLOBAL_GET && args.len() == 1 {
+                        if str_consts.lookup(args[0]) is .Some(gname) {
+                            globals.insert(dst, gname.clone())
+                        }
+                    }
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    if name_id < m.strings.len() {
+                        ic_gets.insert(dst, (obj, m.strings[name_id].clone()))
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    (move str_consts, move globals, move ic_gets)
+}
+
+// ---- Pass 1: Shape-specialized `JSON.stringify(obj)` ----
+
+priv fn c_json_stringify_arg(
+    m: SsaModule,
+    json_intr_id: Option<u32>,
+    globals: Map<u64, str>,
+    ic_gets: Map<u64, (u64, str)>,
+    inst: SsaInst,
+) -> Option<(u64, u64, SsaTypedVal)> {
+    match inst {
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if json_intr_id is .Some(jid) && intrinsic_id == jid && args.len() == 1 {
+                return .Some((dst, args[0], tv))
+            }
+            .None
+        },
+        .IcCallMethod { dst, recv, name_id, args, tv, .. } => {
+            if args.len() == 1 && name_id < m.strings.len() && m.strings[name_id] == "stringify" {
+                if globals.lookup(recv) is .Some(gn) && gn == "JSON" {
+                    return .Some((dst, args[0], tv))
+                }
+            }
+            .None
+        },
+        .CallIndirect { dst, callee, args, tv, .. } => {
+            if args.len() == 1 {
+                if ic_gets.lookup(callee) is .Some((obj, prop)) && prop == "stringify" {
+                    if globals.lookup(obj) is .Some(gn) && gn == "JSON" {
+                        return .Some((dst, args[0], tv))
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_codecs_json_func(
+    m: SsaModule,
+    mut f: SsaFunc,
+    json_intr_id: Option<u32>,
+    mut plan: OptCodecsPlan,
+) {
+    let (_, globals, ic_gets) = c_collect_consts_and_globals(m, f)
+    let (_, rc_touched) = c_count_uses(f)
+    let skip_bbs: Set<u64> = Set.new()
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        if skip_bbs.contains(bi) { bi += 1; continue }
+        let val_tv = c_collect_val_tvs(f)
+        let insts = f.blocks[bi].insts.clone()
+        let split_at: Option<u64> = .None
+        let out_insts: Vec<SsaInst> = []
+        let ii: u64 = 0
+        while ii < insts.len() {
+            let inst = insts[ii].clone()
+            if c_json_stringify_arg(m, json_intr_id, globals, ic_gets, inst) is .Some((dst, obj, orig_tv)) {
+                if val_tv.lookup(obj) is .Some(otv) && otv.ty is .Shape { shape_id } {
+                    if otv.prov == .Proven {
+                        let desc_id = plan.json_shapes.len().to_u32()
+                        if opt_codecs_build_json_desc(m, shape_id, desc_id, false) is .Some(desc) {
+                            let res_tv = if rc_touched.contains(dst) { orig_tv } else {
+                                SsaTypedVal { ty: .Str, prov: .Proven, rc: .Owned }
+                            }
+                            let did_v = ssa_alloc_val(mut f)
+                            out_insts.push(.ConstI32 { dst: did_v, val: desc.id.to_i32() })
+                            let call_args: Vec<u64> = [did_v, obj]
+                            for fd in desc.fields {
+                                let fv = ssa_alloc_val(mut f)
+                                out_insts.push(.FieldGet {
+                                    dst: fv,
+                                    obj,
+                                    shape_id,
+                                    field_idx: fd.field_idx,
+                                    tv: c_json_field_tv(fd.kind_tag),
+                                })
+                                call_args.push(fv)
+                            }
+                            out_insts.push(.IntrinsicCall {
+                                dst,
+                                intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                                args: move call_args,
+                                tv: res_tv,
+                            })
+                            plan.json_shapes.push(move desc)
+                            plan.stats.json_specialized += 1u64
+                            ii += 1
+                            continue
+                        }
+                    } else if otv.prov == .Hinted {
+                        let desc_id = plan.json_shapes.len().to_u32()
+                        if opt_codecs_build_json_desc(m, shape_id, desc_id, true) is .Some(desc) {
+                            // Cold-guarded diamond for Hinted shapes (preserves sound fallback).
+                            let orig_term = f.blocks[bi].term.clone()
+                            let unwind_t = f.blocks[bi].unwind_target
+                            let then_bb = ssa_add_block(mut f, "json_fast")
+                            let else_bb = ssa_add_block(mut f, "json_slow")
+                            let merge_bb = ssa_add_block(mut f, "json_merge")
+                            f.blocks[then_bb].unwind_target = unwind_t
+                            f.blocks[else_bb].unwind_target = unwind_t
+                            f.blocks[merge_bb].unwind_target = unwind_t
+                            skip_bbs.insert(then_bb)
+                            skip_bbs.insert(else_bb)
+
+                            let gv = ssa_alloc_val(mut f)
+                            out_insts.push(.TypeGuard { dst: gv, src: obj, kind: .IsShape { shape_id } })
+                            f.blocks[bi].insts = out_insts.clone()
+                            f.blocks[bi].term = .CondBr {
+                                cond: gv,
+                                then_bb,
+                                then_args: [],
+                                else_bb,
+                                else_args: [],
+                            }
+
+                            let nobj = ssa_alloc_val(mut f)
+                            let fast_tv = SsaTypedVal { ty: .Str, prov: .Proven, rc: .Owned }
+                            let fast_dst = ssa_alloc_val(mut f)
+                            f.blocks[then_bb].insts.push(.Narrow {
+                                dst: nobj,
+                                src: obj,
+                                guard: .Some(gv),
+                                tv: SsaTypedVal { ty: .Shape { shape_id }, prov: .Proven, rc: otv.rc },
+                            })
+                            let did_v = ssa_alloc_val(mut f)
+                            f.blocks[then_bb].insts.push(.ConstI32 { dst: did_v, val: desc.id.to_i32() })
+                            let call_args: Vec<u64> = [did_v, nobj]
+                            for fd in desc.fields {
+                                let fv = ssa_alloc_val(mut f)
+                                f.blocks[then_bb].insts.push(.FieldGet {
+                                    dst: fv,
+                                    obj: nobj,
+                                    shape_id,
+                                    field_idx: fd.field_idx,
+                                    tv: c_json_field_tv(fd.kind_tag),
+                                })
+                                call_args.push(fv)
+                            }
+                            f.blocks[then_bb].insts.push(.IntrinsicCall {
+                                dst: fast_dst,
+                                intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                                args: move call_args,
+                                tv: fast_tv,
+                            })
+                            f.blocks[then_bb].term = .Br { target: merge_bb, args: [fast_dst] }
+
+                            let slow_dst = ssa_alloc_val(mut f)
+                            let slow_inst = opt_remap_inst(inst, Map.new(), Map.new(), .Some(slow_dst), 0u64)
+                            f.blocks[else_bb].insts.push(slow_inst)
+                            f.blocks[else_bb].term = .Br { target: merge_bb, args: [slow_dst] }
+
+                            f.blocks[merge_bb].params.push(SsaBlockParam {
+                                val: dst,
+                                ty: orig_tv.ty,
+                                prov: orig_tv.prov,
+                                rc: orig_tv.rc,
+                            })
+                            let k = ii + 1
+                            while k < insts.len() {
+                                f.blocks[merge_bb].insts.push(insts[k].clone())
+                                k += 1
+                            }
+                            f.blocks[merge_bb].term = orig_term
+
+                            plan.json_shapes.push(move desc)
+                            plan.stats.json_specialized += 1u64
+                            split_at = .Some(ii)
+                            break
+                        }
+                    }
+                }
+            }
+            out_insts.push(inst)
+            ii += 1
+        }
+        if split_at is .None {
+            f.blocks[bi].insts = move out_insts
+        }
+        bi += 1
+    }
+}
+
+// ---- Pass 2: Compile-time static `RegExp` descriptors ----
+
+priv fn c_collect_module_regexes(m: SsaModule, mut plan: OptCodecsPlan) -> Map<u64, u32> {
+    let mod_re: Map<u64, u32> = Map.new()
+    let poisoned: Vec<u64> = []
+    for init_id in m.module_init_fn_ids {
+        if init_id >= m.functions.len() { continue }
+        let f = m.functions[init_id]
+        let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
+        let local_re: Map<u64, u32> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .Construct { dst, ctor, args, .. } => {
+                        if args.len() == 2 && (globals.lookup(ctor) ?? "") == "RegExp" {
+                            if str_consts.lookup(args[0]) is .Some(pat) {
+                                if str_consts.lookup(args[1]) is .Some(flg) {
+                                    if opt_codecs_compile_regex_desc(pat, flg) is .Some(desc) {
+                                        let did = plan.regexes.len().to_u32()
+                                        desc.id = did
+                                        local_re.insert(dst, did)
+                                        plan.regexes.push(move desc)
+                                        plan.stats.regex_compiled += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .ModuleSet { binding_id, val } => {
+                        if local_re.lookup(val) is .Some(did) {
+                            if mod_re.lookup(binding_id) is .Some(_) {
+                                poisoned.push(binding_id)
+                            } else {
+                                mod_re.insert(binding_id, did)
+                            }
+                        } else {
+                            poisoned.push(binding_id)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        let is_init = for iid in m.module_init_fn_ids {
+            if iid == f.id { break true }
+        } else { false }
+        if is_init { continue }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ModuleSet { binding_id, .. } {
+                    poisoned.push(binding_id)
+                }
+            }
+        }
+    }
+    for bid in poisoned {
+        mod_re.remove(bid)
+    }
+    move mod_re
+}
+
+priv fn opt_codecs_regex_func(
+    m: SsaModule,
+    mut f: SsaFunc,
+    mod_re: Map<u64, u32>,
+    is_mod_init: bool,
+    mut plan: OptCodecsPlan,
+) {
+    let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
+    let (_, rc_touched) = c_count_uses(f)
+    let re_origin: Map<u64, u32> = Map.new()
+    let mutated: Set<u64> = Set.new()
+
+    // First pass: discover constant RegExp constructions and detect any mutations/escapes.
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .Construct { dst, ctor, args, .. } => {
+                    if !is_mod_init && args.len() == 2 && (globals.lookup(ctor) ?? "") == "RegExp" {
+                        if str_consts.lookup(args[0]) is .Some(pat) {
+                            if str_consts.lookup(args[1]) is .Some(flg) {
+                                if opt_codecs_compile_regex_desc(pat, flg) is .Some(desc) {
+                                    let did = plan.regexes.len().to_u32()
+                                    desc.id = did
+                                    re_origin.insert(dst, did)
+                                    plan.regexes.push(move desc)
+                                    plan.stats.regex_compiled += 1u64
+                                }
+                            }
+                        }
+                    }
+                },
+                .ModuleGet { dst, binding_id, .. } => {
+                    if mod_re.lookup(binding_id) is .Some(did) {
+                        re_origin.insert(dst, did)
+                    }
+                },
+                .IcSet { obj, .. } | .IcSetElem { obj, .. } | .DeleteProp { obj, .. } => {
+                    mutated.insert(obj)
+                },
+                .IcCallMethod { recv, name_id, args, .. } => {
+                    let mn = if name_id < m.strings.len() { m.strings[name_id] } else { "" }
+                    if mn != "test" && mn != "exec" { mutated.insert(recv) }
+                    for a in args { mutated.insert(a) }
+                },
+                .CallDirect { args, .. }
+                | .CallIndirect { args, .. }
+                | .Construct { args, .. }
+                | .IntrinsicCall { args, .. } => {
+                    for a in args { mutated.insert(a) }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Second pass: rewrite clean non-global `.test(s)` / `.exec(s)` calls.
+    for bi in 0..f.blocks.len() {
+        let old_insts = f.blocks[bi].insts.clone()
+        let new_insts: Vec<SsaInst> = []
+        for inst in old_insts {
+            if inst is .IcCallMethod { dst, recv, name_id, args, tv, .. } {
+                if args.len() == 1 && !mutated.contains(recv) && name_id < m.strings.len() {
+                    if re_origin.lookup(recv) is .Some(did) {
+                        if did.to_u64() < plan.regexes.len() && !plan.regexes[did.to_u64()].is_global {
+                            let mn = m.strings[name_id]
+                            if mn == "test" {
+                                let did_v = ssa_alloc_val(mut f)
+                                new_insts.push(.ConstI32 { dst: did_v, val: did.to_i32() })
+                                let out_tv = if rc_touched.contains(dst) { tv } else {
+                                    SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+                                }
+                                new_insts.push(.IntrinsicCall {
+                                    dst,
+                                    intrinsic_id: SSA_INTR_REGEX_TEST_STATIC,
+                                    args: [did_v, args[0]],
+                                    tv: out_tv,
+                                })
+                                continue
+                            } else if mn == "exec" {
+                                let did_v = ssa_alloc_val(mut f)
+                                new_insts.push(.ConstI32 { dst: did_v, val: did.to_i32() })
+                                new_insts.push(.IntrinsicCall {
+                                    dst,
+                                    intrinsic_id: SSA_INTR_REGEX_EXEC_STATIC,
+                                    args: [did_v, args[0]],
+                                    tv,
+                                })
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            new_insts.push(inst.clone())
+        }
+        f.blocks[bi].insts = move new_insts
+    }
+}
+
+// ---- Pass 3: Chained string-builder fusion & loop-accumulated `out += chunk` ----
+
+priv fn c_is_safe_str_operand(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && (tv.ty == .Str || tv.ty == .I32 || tv.ty == .F64 || tv.ty == .Bool)
+}
+
+priv fn c_str_cat_args(inst: SsaInst, val_tv: Map<u64, SsaTypedVal>) -> Option<(u64, Vec<u64>, SsaTypedVal)> {
+    match inst {
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if intrinsic_id == SSA_INTR_STR_CAT && tv.ty == .Str && tv.prov == .Proven && args.len() >= 1 {
+                return .Some((dst, args.clone(), tv))
+            }
+            .None
+        },
+        .BinOp { dst, op: .Add, lhs, rhs, tv } => {
+            if tv.ty == .Str && tv.prov == .Proven {
+                if val_tv.lookup(lhs) is .Some(ltv) && val_tv.lookup(rhs) is .Some(rtv) {
+                    if c_is_safe_str_operand(ltv) && c_is_safe_str_operand(rtv) {
+                        return .Some((dst, [lhs, rhs], tv))
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_codecs_str_func(mut f: SsaFunc, mut plan: OptCodecsPlan) {
+    let val_tv = c_collect_val_tvs(f)
+    let (use_counts, rc_touched) = c_count_uses(f)
+
+    // 3a. Fuse single-use same-block string concat chains (`a + b + c + ...`).
+    for bi in 0..f.blocks.len() {
+        let new_insts = f.blocks[bi].insts.clone()
+        let def_args: Map<u64, Vec<u64>> = Map.new()
+        let def_idx: Map<u64, u64> = Map.new()
+        let dropped: Set<u64> = Set.new()
+        for ii in 0..new_insts.len() {
+            if c_str_cat_args(new_insts[ii], val_tv) is .Some((dst, args, tv)) {
+                let merged: Vec<u64> = []
+                let did_fuse = false
+                for a in args {
+                    let uc = use_counts.lookup(a) ?? 0u64
+                    if uc == 1u64 && !rc_touched.contains(a) {
+                        if def_args.lookup(a) is .Some(sub) && merged.len() + sub.len() <= CODEC_STR_CHAIN_MAX_TERMS {
+                            if def_idx.lookup(a) is .Some(di) {
+                                for s in sub { merged.push(s) }
+                                dropped.insert(di)
+                                did_fuse = true
+                                continue
+                            }
+                        }
+                    }
+                    merged.push(a)
+                }
+                if did_fuse {
+                    let bid = plan.str_builders.len().to_u32()
+                    plan.str_builders.push(OptStrBuilderDesc {
+                        id: bid,
+                        fn_id: f.id,
+                        kind: 0u8,
+                        term_count: merged.len().to_u32(),
+                        loop_hdr_bb: f.blocks[bi].id,
+                        acc_param_val: dst,
+                    })
+                    plan.stats.str_chains_fused += 1u64
+                }
+                def_args.insert(dst, merged.clone())
+                def_idx.insert(dst, ii)
+                if did_fuse || (new_insts[ii] is .BinOp { .. }) {
+                    if did_fuse {
+                        new_insts[ii] = .IntrinsicCall {
+                            dst,
+                            intrinsic_id: SSA_INTR_STR_CAT,
+                            args: move merged,
+                            tv,
+                        }
+                    }
+                }
+            }
+        }
+        if !dropped.is_empty() {
+            let compacted: Vec<SsaInst> = []
+            for ii in 0..new_insts.len() {
+                if !dropped.contains(ii) {
+                    compacted.push(new_insts[ii].clone())
+                }
+            }
+            f.blocks[bi].insts = move compacted
+        }
+    }
+
+    // 3b. Detect & rewrite loop-accumulated `out += chunk` onto `SSA_INTR_STR_BUILDER_APPEND`.
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    let (_, post_rc) = c_count_uses(f)
+    let post_tv = c_collect_val_tvs(f)
+    for lp in loops {
+        let hdr_bi = lp.header_idx
+        if hdr_bi >= f.blocks.len() { continue }
+        let hdr_id = f.blocks[hdr_bi].id
+        for pi in 0..f.blocks[hdr_bi].params.len() {
+            let p = f.blocks[hdr_bi].params[pi]
+            if p.ty != .Str || p.prov != .Proven || post_rc.contains(p.val) { continue }
+            // Find unique in-loop concat instruction using `p.val` as its first argument
+            // that feeds every back-edge to `hdr_id` for parameter `pi`.
+            let append_loc: Option<(u64, u64, u64)> = .None // (bi, ii, dst)
+            let ok = true
+            let in_loop_uses: u64 = 0u64
+            for lbi in lp.body_idxs {
+                for ii in 0..f.blocks[lbi].insts.len() {
+                    let inst = f.blocks[lbi].insts[ii]
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    let hits: u64 = 0u64
+                    for u in uses {
+                        if u == p.val { hits += 1u64 }
+                    }
+                    if hits == 0u64 { continue }
+                    in_loop_uses += hits
+                    if hits == 1u64 && append_loc is .None {
+                        if c_str_cat_args(inst, post_tv) is .Some((dst, args, _)) {
+                            if args.len() >= 2 && args[0] == p.val && !post_rc.contains(dst) {
+                                append_loc = .Some((lbi, ii, dst))
+                                continue
+                            }
+                        }
+                    }
+                    ok = false
+                }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(f.blocks[lbi].term, mut tuses)
+                for u in tuses {
+                    if u == p.val { ok = false }
+                }
+            }
+            if !ok || in_loop_uses != 1u64 { continue }
+            let (abi, aii, adst) = append_loc ?? { continue }
+            let back_ok = false
+            let all_back_match = true
+            for lbi in lp.body_idxs {
+                match f.blocks[lbi].term {
+                    .Br { target, args } => {
+                        if target == hdr_id {
+                            if pi < args.len() && args[pi] == adst { back_ok = true } else { all_back_match = false }
+                        }
+                    },
+                    .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == hdr_id {
+                            if pi < then_args.len() && then_args[pi] == adst { back_ok = true } else { all_back_match = false }
+                        }
+                        if else_bb == hdr_id {
+                            if pi < else_args.len() && else_args[pi] == adst { back_ok = true } else { all_back_match = false }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if !back_ok || !all_back_match { continue }
+            // Verify `adst` is only passed on back-edges, not read by another in-loop inst.
+            let adst_leaked = false
+            for lbi in lp.body_idxs {
+                for inst in f.blocks[lbi].insts {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if u == adst { adst_leaked = true }
+                    }
+                }
+            }
+            if adst_leaked { continue }
+            let ainst = f.blocks[abi].insts[aii]
+            if c_str_cat_args(ainst, post_tv) is .Some((dst, args, tv)) {
+                let tc = args.len().to_u32()
+                f.blocks[abi].insts[aii] = .IntrinsicCall {
+                    dst,
+                    intrinsic_id: SSA_INTR_STR_BUILDER_APPEND,
+                    args: move args,
+                    tv,
+                }
+                let bid = plan.str_builders.len().to_u32()
+                plan.str_builders.push(OptStrBuilderDesc {
+                    id: bid,
+                    fn_id: f.id,
+                    kind: 1u8,
+                    term_count: tc,
+                    loop_hdr_bb: hdr_id,
+                    acc_param_val: p.val,
+                })
+                plan.stats.str_chains_fused += 1u64
+            }
+        }
+    }
+}
+
+// ---- Module entrypoints ----
+
+pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaModule, OptCodecsPlan) {
+    let out = m.clone()
+    let plan = opt_codecs_empty_plan()
+    let json_intr_id: Option<u32> = match intrinsic_id_of(cat, "JSON", "stringify") {
+        .Some(id) => .Some(id.id),
+        .None => .None,
+    }
+    let mod_re = c_collect_module_regexes(out, mut plan)
+    let init_set: Set<u64> = Set.new()
+    for iid in out.module_init_fn_ids { init_set.insert(iid) }
+
+    for fi in 0..out.functions.len() {
+        let f = out.functions[fi].clone()
+        opt_codecs_json_func(out, mut f, json_intr_id, mut plan)
+        opt_codecs_regex_func(out, mut f, mod_re, init_set.contains(f.id), mut plan)
+        opt_codecs_str_func(mut f, mut plan)
+        out.functions[fi] = move f
+    }
+    (move out, move plan)
+}
+
+pub fn opt_codecs_module(m: SsaModule, cat: IntrinsicCatalog) -> (SsaModule, OptCodecsStats) {
+    let (next, plan) = opt_codecs_module_with_plan(m, cat)
+    (move next, plan.stats)
+}

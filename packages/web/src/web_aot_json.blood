@@ -7,6 +7,19 @@ namespace jam_web
 priv const JSON_MAX_DEPTH: u64 = 256
 priv const JSON_MAX_BYTES: u64 = 16777216
 
+// Field kind tags for shape-specialized `JSON.stringify` (`jam_web_aot_json_stringify_shape`).
+pub const JSON_FK_OMIT: u8 = 0u8
+pub const JSON_FK_NULL: u8 = 1u8
+pub const JSON_FK_BOOL: u8 = 2u8
+pub const JSON_FK_I32: u8 = 3u8
+pub const JSON_FK_F64: u8 = 4u8
+pub const JSON_FK_STR: u8 = 5u8
+pub const JSON_FK_RAW_JSON: u8 = 6u8
+pub const JSON_FK_DYNAMIC: u8 = 7u8
+
+// Returned when a dynamic/cyclic/unsupported value requires QuickJS fallback.
+pub const WEB_RC_FALLBACK: i32 = -10
+
 priv fn j_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
@@ -934,4 +947,147 @@ pub fn aot_text_decoder_op(flags: f64, bytes: [u8], label: [u8], mut out: [u8], 
         return aot_write_err("TypeError: The encoded data was not valid for encoding", mut out, mut out_len, WEB_RC_TYPE_ERROR)
     }
     aot_write_bytes(decoded, mut out, mut out_len)
+}
+
+// ---- Shape-specialized JSON.stringify kernel ----
+// Descriptor format: `[u16 count]` followed by `count` entries of
+// `[u16 key_lit_len][key_lit_bytes]` where `key_lit_bytes` is pre-escaped `"key":`.
+// Preserves exact ECMA-262 rules: omit undefined/fn/sym with exact comma placement,
+// NaN/±Infinity -> null, -0.0 -> "0", lone surrogates & control chars escaped,
+// and WEB_RC_FALLBACK for dynamic/cyclic/invalid nested values.
+
+priv fn j_out_byte(b: u8, mut out: [u8], mut pos: u64, mut overflow: bool) {
+    if pos < out.len() {
+        out[pos] = b
+    } else {
+        overflow = true
+    }
+    pos += 1
+}
+
+priv fn j_out_slice(src: [u8], s: u64, e: u64, mut out: [u8], mut pos: u64, mut overflow: bool) {
+    let i = s
+    while i < e {
+        if pos < out.len() {
+            out[pos] = src[i]
+        } else {
+            overflow = true
+        }
+        pos += 1
+        i += 1
+    }
+}
+
+priv fn j_out_lit(lit: str, mut out: [u8], mut pos: u64, mut overflow: bool) {
+    let lb: [u8] = lit
+    j_out_slice(lb, 0, lb.len(), mut out, mut pos, mut overflow)
+}
+
+priv fn j_read_u16_le(bs: [u8], off: u64) -> u16 {
+    bs[off].to_u16() | (bs[off + 1].to_u16() << 8)
+}
+
+@c_fn("jam_web_aot_json_stringify_shape")
+pub fn jam_web_aot_json_stringify_shape(
+    desc: [u8],
+    kinds: [u8],
+    i64_vals: [i64],
+    f64_vals: [f64],
+    str_bytes: [u8],
+    str_lens: [u64],
+    mut out: [u8],
+    mut out_len: [u64],
+) -> i32 {
+    if out_len.len() > 0 { out_len[0] = 0 }
+    if desc.len() < 2 { return WEB_RC_TYPE_ERROR }
+    let count = j_read_u16_le(desc, 0).to_u64()
+    if kinds.len() < count { return WEB_RC_TYPE_ERROR }
+
+    let dpos: u64 = 2
+    let pos: u64 = 0
+    let overflow = false
+    let emitted = false
+    let str_off: u64 = 0
+    let num_buf: [u8; 24] = [0u8; 24]
+    let num_len: [u64; 1] = [0]
+    let esc_len: [u64; 1] = [0]
+    let inf: f64 = 1.0 / 0.0
+
+    for i in 0..count {
+        if dpos + 2 > desc.len() { return WEB_RC_TYPE_ERROR }
+        let klen = j_read_u16_le(desc, dpos).to_u64()
+        dpos += 2
+        if klen > desc.len() - dpos { return WEB_RC_TYPE_ERROR }
+        let ks = dpos
+        let ke = dpos + klen
+        dpos = ke
+
+        let kind = kinds[i]
+        if kind == JSON_FK_DYNAMIC { return WEB_RC_FALLBACK }
+        if kind > JSON_FK_DYNAMIC { return WEB_RC_TYPE_ERROR }
+        if kind == JSON_FK_OMIT { continue }
+
+        if !emitted {
+            j_out_byte(123u8, mut out, mut pos, mut overflow) // '{'
+            emitted = true
+        } else {
+            j_out_byte(44u8, mut out, mut pos, mut overflow) // ','
+        }
+        j_out_slice(desc, ks, ke, mut out, mut pos, mut overflow)
+
+        if kind == JSON_FK_NULL {
+            j_out_lit("null", mut out, mut pos, mut overflow)
+        } else if kind == JSON_FK_BOOL {
+            if i >= i64_vals.len() { return WEB_RC_TYPE_ERROR }
+            if i64_vals[i] != 0 {
+                j_out_lit("true", mut out, mut pos, mut overflow)
+            } else {
+                j_out_lit("false", mut out, mut pos, mut overflow)
+            }
+        } else if kind == JSON_FK_I32 {
+            if i >= i64_vals.len() { return WEB_RC_TYPE_ERROR }
+            let _ = aot_format_i64_ascii(i64_vals[i], mut num_buf, mut num_len)
+            j_out_slice(num_buf, 0, num_len[0], mut out, mut pos, mut overflow)
+        } else if kind == JSON_FK_F64 {
+            if i >= f64_vals.len() { return WEB_RC_TYPE_ERROR }
+            let fv = f64_vals[i]
+            if fv != fv || fv == inf || fv == -inf {
+                j_out_lit("null", mut out, mut pos, mut overflow)
+            } else if fv == 0.0 {
+                j_out_byte(48u8, mut out, mut pos, mut overflow) // handles +0.0 and -0.0
+            } else {
+                let fb = aot_format_f64_ecma(fv)
+                j_out_slice(fb, 0, fb.len(), mut out, mut pos, mut overflow)
+            }
+        } else if kind == JSON_FK_STR {
+            if i >= str_lens.len() { return WEB_RC_TYPE_ERROR }
+            let slen = str_lens[i]
+            if slen > str_bytes.len() - str_off { return WEB_RC_TYPE_ERROR }
+            let rc = aot_json_escape_at(str_bytes[str_off..(str_off + slen)], mut out, pos, mut esc_len)
+            str_off += slen
+            if rc == WEB_RC_RANGE_ERROR { return WEB_RC_RANGE_ERROR }
+            if rc == WEB_RC_BUF_TOO_SMALL { overflow = true }
+            pos += esc_len[0]
+        } else { // JSON_FK_RAW_JSON
+            if i >= str_lens.len() { return WEB_RC_TYPE_ERROR }
+            let slen = str_lens[i]
+            if slen > str_bytes.len() - str_off { return WEB_RC_TYPE_ERROR }
+            let raw = str_bytes[str_off..(str_off + slen)]
+            str_off += slen
+            let ve = j_scan_val_end(raw, 0, 0) ?? { return WEB_RC_FALLBACK }
+            if j_skip_ws(raw, ve) != raw.len() { return WEB_RC_FALLBACK }
+            j_out_slice(raw, 0, raw.len(), mut out, mut pos, mut overflow)
+        }
+        if pos > JSON_MAX_BYTES { return WEB_RC_RANGE_ERROR }
+    }
+
+    if dpos != desc.len() { return WEB_RC_TYPE_ERROR }
+    if !emitted {
+        j_out_byte(123u8, mut out, mut pos, mut overflow) // '{'
+    }
+    j_out_byte(125u8, mut out, mut pos, mut overflow) // '}'
+    if pos > JSON_MAX_BYTES { return WEB_RC_RANGE_ERROR }
+    if out_len.len() > 0 { out_len[0] = pos }
+    if overflow { return WEB_RC_BUF_TOO_SMALL }
+    WEB_RC_OK
 }
