@@ -2681,6 +2681,234 @@ pub struct SsaEmitSbPlan {
     pub charat_info: Map<u64, (u32, u64, u64, u64)> // charat_dst -> (site_id, recv, name_id, arg0)
     pub consumed_strcall: Set<u64>
     pub strcall_arg: Map<u64, u64> // strcall_dst -> arg0
+    pub is_html_escaper: bool
+    pub escaper_param: u64
+}
+
+priv fn c_sb_unwrap_val(def_inst: Map<u64, SsaInst>, v: u64) -> u64 {
+    let cur = v
+    let hops: u32 = 0u32
+    while hops < 6u32 {
+        hops += 1u32
+        if def_inst.lookup(cur) is .Some(inst) {
+            match inst {
+                .TypeGuard { src, kind: .IsTruthy, .. }
+                | .Narrow { src, .. }
+                | .BoxJsVal { src, .. }
+                | .UnboxJsVal { src, .. } => { cur = src; continue },
+                _ => break,
+            }
+        }
+        break
+    }
+    cur
+}
+
+priv fn c_sb_entity_bit(code: i32, lit: str) -> u32 {
+    if code == 38 && lit == "&amp;" { return 1u32 }
+    if code == 60 && lit == "&lt;" { return 2u32 }
+    if code == 62 && lit == "&gt;" { return 4u32 }
+    if code == 34 && lit == "&quot;" { return 8u32 }
+    if code == 39 && lit == "&#39;" { return 16u32 }
+    0u32
+}
+
+/// Structurally recognize a pure 5-entity HTML escaper loop (unversioned OR loop-versioned):
+/// `out = ""; for (i = 0; i < s.length; i += 1) { ch = s.charCodeAt(i); if/else-if (ch===38|60|62|34|39) out += entity; else out += s.charAt(i); } return out;`
+priv fn c_sb_match_html_escaper(f: SsaFunc, strings: [str], fam: OptSbFamily) -> Option<u64> {
+    if f.blocks.is_empty() || f.blocks[0].params.len() != 1u64 { return .None }
+    let src_param = f.blocks[0].params[0].val
+    let def_inst: Map<u64, SsaInst> = Map.new()
+    let str_lits: Map<u64, str> = Map.new()
+    let i32_lits: Map<u64, i32> = Map.new()
+    let bb_by_id: Map<u64, u64> = Map.new()
+    let charcode_vals: Set<u64> = Set.new()
+    let charcode_idxs: Set<u64> = Set.new()
+    let cc_receivers: Vec<u64> = []
+    let ca_pairs: Vec<(u64, u64)> = []
+    let str_len_args: Vec<u64> = []
+    let append_count: u32 = 0u32
+    let ret_ok = false
+    let ret_count: u32 = 0u32
+
+    for bi in 0..f.blocks.len() {
+        bb_by_id.insert(f.blocks[bi].id, bi)
+        for inst in f.blocks[bi].insts {
+            if ssa_inst_def(inst) is .Some(d) { def_inst.insert(d, inst.clone()) }
+            match inst {
+                .ConstStr { dst, str_id } => {
+                    if str_id < strings.len() { str_lits.insert(dst, strings[str_id].clone()) }
+                },
+                .ConstI32 { dst, val } => { i32_lits.insert(dst, val) },
+                .ConstUndef { .. }
+                | .CheckInterrupt
+                | .TypeGuard { .. }
+                | .Narrow { .. }
+                | .BoxJsVal { .. }
+                | .UnboxJsVal { .. }
+                | .BinOp { .. } => {},
+                .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+                    if intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() == 2u64 {
+                        if !fam.acc_set.contains(args[0]) { return .None }
+                        append_count += 1u32
+                    } else if intrinsic_id < 0x10000u32 && args.len() == 1u64 && tv.ty == .I32 && tv.prov == .Proven {
+                        // String.length(src)
+                        str_len_args.push(args[0])
+                    } else if intrinsic_id < 0x10000u32 && args.len() == 2u64 && tv.ty == .F64 {
+                        // String.charCodeAt(src, idx)
+                        cc_receivers.push(args[0])
+                        charcode_vals.insert(dst)
+                        charcode_idxs.insert(c_sb_unwrap_val(def_inst, args[1]))
+                    } else {
+                        return .None
+                    }
+                },
+                .IcGet { obj, name_id, .. } => {
+                    if name_id >= strings.len() || strings[name_id] != "length" { return .None }
+                    str_len_args.push(obj)
+                },
+                .IcCallMethod { dst, recv, name_id, args, .. } => {
+                    if args.len() != 1u64 || name_id >= strings.len() { return .None }
+                    let mname = strings[name_id]
+                    if mname == "charCodeAt" {
+                        cc_receivers.push(recv)
+                        charcode_vals.insert(dst)
+                        charcode_idxs.insert(c_sb_unwrap_val(def_inst, args[0]))
+                    } else if mname == "charAt" {
+                        ca_pairs.push((recv, args[0]))
+                    } else {
+                        return .None
+                    }
+                },
+                _ => return .None,
+            }
+        }
+        if f.blocks[bi].term is .Ret { val } {
+            ret_count += 1u32
+            if val is .Some(rv) && fam.acc_set.contains(rv) { ret_ok = true }
+            else { return .None }
+        }
+    }
+    let loops_n = ca_pairs.len().to_u32()
+    if !ret_ok || ret_count != 1u32 || (loops_n != 1u32 && loops_n != 2u32) { return .None }
+    if append_count != 6u32 * loops_n || charcode_vals.len() != ca_pairs.len() { return .None }
+    let seed_lit = str_lits.lookup(fam.seed_val) ?? { return .None }
+    if !seed_lit.is_empty() { return .None }
+
+    // Every receiver for length/charCodeAt/charAt must unwrap to `src_param`.
+    for a in str_len_args {
+        if c_sb_unwrap_val(def_inst, a) != src_param { return .None }
+    }
+    for r in cc_receivers {
+        if c_sb_unwrap_val(def_inst, r) != src_param { return .None }
+    }
+    for (r, ia) in ca_pairs {
+        if c_sb_unwrap_val(def_inst, r) != src_param { return .None }
+        if !charcode_idxs.contains(c_sb_unwrap_val(def_inst, ia)) { return .None }
+    }
+
+    // Verify all 5 entity checks (`38, 60, 62, 34, 39`) appear exactly `loops_n` times
+    // with exact matching entity appends, and `charAt` appears `loops_n` times in `else_bb`.
+    let c38: u32 = 0u32
+    let c60: u32 = 0u32
+    let c62: u32 = 0u32
+    let c34: u32 = 0u32
+    let c39: u32 = 0u32
+    let ca_matched: u32 = 0u32
+    let hdr_ok_count: u32 = 0u32
+
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.params.len() == 2u64 && fam.acc_set.contains(b.params[0].val) && charcode_idxs.contains(b.params[1].val) {
+            let idx_v = b.params[1].val
+            let back_ok = false
+            for pb in f.blocks {
+                if pb.term is .Br { target, args } && target == b.id && args.len() == 2u64 {
+                    if fam.acc_set.contains(args[0]) {
+                        if def_inst.lookup(args[1]) is .Some(.BinOp { op: .Add, lhs, rhs, .. }) {
+                            let s1 = (lhs == idx_v && i32_lits.lookup(rhs) == .Some(1)) || (rhs == idx_v && i32_lits.lookup(lhs) == .Some(1))
+                            if s1 { back_ok = true }
+                        }
+                    }
+                }
+            }
+            if back_ok { hdr_ok_count += 1u32 }
+        }
+        if b.term is .CondBr { cond, then_bb, else_bb, .. } {
+            // Unwrap direct `bin.seq` OR `unbox_merge` BlockParam from `unbox` pass.
+            let cond_v = c_sb_unwrap_val(def_inst, cond)
+            let seq_opt: Option<(u64, u64)> = match def_inst.lookup(cond_v) {
+                .Some(.BinOp { op: .StrictEq, lhs, rhs, .. }) => .Some((lhs, rhs)),
+                _ => {
+                    // Check if `cond_v` is an `unbox_merge` block param of `b`.
+                    let found_seq: Option<(u64, u64)> = .None
+                    if b.params.len() == 1u64 && b.params[0].val == cond_v {
+                        for pb in f.blocks {
+                            if pb.term is .Br { target, args } && target == b.id && args.len() == 1u64 {
+                                let av = c_sb_unwrap_val(def_inst, args[0])
+                                if def_inst.lookup(av) is .Some(.BinOp { op: .StrictEq, lhs, rhs, .. }) {
+                                    found_seq = .Some((lhs, rhs))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    found_seq
+                },
+            }
+            let (lhs, rhs) = seq_opt ?? { continue }
+            let ul = c_sb_unwrap_val(def_inst, lhs)
+            let ur = c_sb_unwrap_val(def_inst, rhs)
+            let code_opt: Option<i32> = if charcode_vals.contains(ul) { i32_lits.lookup(ur) }
+                else if charcode_vals.contains(ur) { i32_lits.lookup(ul) }
+                else { .None }
+            let code = code_opt ?? { continue }
+            let tbi = bb_by_id.lookup(then_bb) ?? { return .None }
+            let ebi = bb_by_id.lookup(else_bb) ?? { return .None }
+            let ent_ok = false
+            for tinst in f.blocks[tbi].insts {
+                if tinst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() == 2u64 {
+                    if str_lits.lookup(args[1]) is .Some(lit) {
+                        let bit = c_sb_entity_bit(code, lit)
+                        if bit == 0u32 { return .None }
+                        if bit == 1u32 { c38 += 1u32 }
+                        else if bit == 2u32 { c60 += 1u32 }
+                        else if bit == 4u32 { c62 += 1u32 }
+                        else if bit == 8u32 { c34 += 1u32 }
+                        else { c39 += 1u32 }
+                        ent_ok = true
+                    } else {
+                        return .None
+                    }
+                } else {
+                    match tinst {
+                        .ConstStr { .. } | .ConstUndef { .. } => {},
+                        _ => return .None,
+                    }
+                }
+            }
+            if !ent_ok { return .None }
+            for einst in f.blocks[ebi].insts {
+                if einst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_STR_BUILDER_APPEND && args.len() == 2u64 {
+                    if def_inst.lookup(args[1]) is .Some(.IcCallMethod { recv, name_id, args: cargs, .. })
+                        && c_sb_unwrap_val(def_inst, recv) == src_param
+                        && cargs.len() == 1u64
+                        && charcode_idxs.contains(c_sb_unwrap_val(def_inst, cargs[0]))
+                        && name_id < strings.len() && strings[name_id] == "charAt"
+                    {
+                        ca_matched += 1u32
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    if hdr_ok_count != loops_n || ca_matched != loops_n { return .None }
+    if c38 != loops_n || c60 != loops_n || c62 != loops_n || c34 != loops_n || c39 != loops_n {
+        return .None
+    }
+    .Some(src_param)
 }
 
 priv fn ssa_sb_is_pure_ascii(s: str) -> bool {
@@ -2748,6 +2976,14 @@ pub fn ssa_sb_analyze_func(f: SsaFunc, strings: [str]) -> Option<SsaEmitSbPlan> 
             }
         }
     }
+    let escaper_param: u64 = 0u64
+    let is_html_escaper = false
+    if fams.len() == 1u64 {
+        if c_sb_match_html_escaper(f, strings, fams[0]) is .Some(ep) {
+            is_html_escaper = true
+            escaper_param = ep
+        }
+    }
     .Some(SsaEmitSbPlan {
         num_fams: fams.len().to_u32(),
         val_to_fam: move val_to_fam,
@@ -2756,6 +2992,8 @@ pub fn ssa_sb_analyze_func(f: SsaFunc, strings: [str]) -> Option<SsaEmitSbPlan> 
         charat_info: move charat_info,
         consumed_strcall: move consumed_strcall,
         strcall_arg: move strcall_arg,
+        is_html_escaper,
+        escaper_param,
     })
 }
 
@@ -3138,6 +3376,21 @@ pub fn ssa_sb_maybe_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, 
             let sb_ptr = ssa_sb_slot_name(fid)
             ssa_record_val(mut st, dst, ssa_inst_typed_val(inst), "{ ptr, i64 }")
             ssa_sb_emit_reset_len(mut out, mut st, sb_ptr)
+            if sp.is_html_escaper && st.rep == .NanBox64 && st.ret_llvm_ty == "i64" && !st.is_step_fn && !st.is_gen_step && st.cur_unwind_bb is .None && ssa_val_ty(st, sp.escaper_param) == "i64" {
+                let seq = st.tmp_seq; st.tmp_seq += 1
+                let ev_nm = ssa_ir_val_name(sp.escaper_param)
+                let eh_r = ssa_next_tmp(mut st, "he_r")
+                out.push("  "); out.push(eh_r); out.push(" = call i64 @__jam_html_escape_fast(ptr %ctx, ptr "); out.push(sb_ptr); out.push(", i64 "); out.push(ev_nm); out.push(")\n")
+                ssa_emit_exc_check(mut out, mut st)
+                let eh_ok = ssa_icmp(mut out, mut st, "he_o", "ne", "i64", eh_r, "0")
+                let eh_ret_l = ssa_ir_lbl_seq("he_rt_", seq)
+                let eh_fb_l = ssa_ir_lbl_seq("he_fb_", seq)
+                ssa_ir_cond_br(mut out, eh_ok, eh_ret_l, eh_fb_l)
+                ssa_ir_label(mut out, eh_ret_l); st.cur_lbl = eh_ret_l
+                ssa_ir_ret(mut out, "i64", eh_r)
+                ssa_ir_label(mut out, eh_fb_l); st.cur_lbl = eh_fb_l
+                ssa_sb_emit_reset_len(mut out, mut st, sb_ptr)
+            }
             if str_id < st.strings.len() {
                 let lit = st.strings[str_id]
                 if !lit.is_empty() {
@@ -3237,7 +3490,8 @@ pub fn ssa_emit_sb_helpers(mut out: str) {
     out.push("define internal void @__jam_sb_release(ptr %ctx, ptr %sb) #0 {\nentry:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%buf = load ptr, ptr %bp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\nstore { ptr, i64, i64 } zeroinitializer, ptr %sb, align 8\n%bn = icmp ne ptr %buf, null\n%cn = icmp ne i64 %cap, 0\n%go0 = and i1 %bn, %cn\nbr i1 %go0, label %ar_c, label %done\nar_c:\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%an = icmp ne ptr %ar, null\nbr i1 %an, label %ch_c, label %done\nch_c:\n%cr_p = getelementptr inbounds i8, ptr %ar, i64 24\n%cr = load ptr, ptr %cr_p, align 8\n%crn = icmp ne ptr %cr, null\nbr i1 %crn, label %chk, label %done\nchk:\n%cur = load ptr, ptr %ar, align 8\n%base = getelementptr inbounds i8, ptr %cr, i64 32\n%bi = ptrtoint ptr %buf to i64\n%bsi = ptrtoint ptr %base to i64\n%ci = ptrtoint ptr %cur to i64\n%b0 = icmp uge i64 %bi, %bsi\n%b1 = icmp ule i64 %bi, %ci\n%diff = sub i64 %ci, %bi\n%b2 = icmp eq i64 %diff, %cap\n%ba = and i1 %b0, %b1\n%bb = and i1 %ba, %b2\nbr i1 %bb, label %rw, label %done\nrw:\nstore ptr %buf, ptr %ar, align 8\nbr label %done\ndone:\nret void\n}\n\n")
     out.push("define internal i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %add) #0 {\nentry:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%buf = load ptr, ptr %bp_p, align 8\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ugt i64 %add, 16777216\n%o1 = icmp ugt i64 %len, 16777216\n%oa = or i1 %o0, %o1\n%rm = sub i64 16777216, %len\n%o2 = icmp ugt i64 %add, %rm\n%ov = or i1 %oa, %o2\nbr i1 %ov, label %oom, label %calc\ncalc:\n%need = add i64 %len, %add\n%dbl = shl i64 %cap, 1\n%g0 = icmp ugt i64 %dbl, 64\n%c1 = select i1 %g0, i64 %dbl, i64 64\n%g1 = icmp ugt i64 %c1, %need\n%nc = select i1 %g1, i64 %c1, i64 %need\n%gl = icmp ugt i64 %nc, 16777216\n%fc = select i1 %gl, i64 %need, i64 %nc\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%ibn = icmp ne ptr %buf, null\n%ian = icmp ne ptr %ar, null\n%ig0 = and i1 %ibn, %ian\n%igt = icmp ugt i64 %fc, %cap\n%ig1 = and i1 %ig0, %igt\nbr i1 %ig1, label %ip_c, label %al\nip_c:\n%icp = getelementptr inbounds i8, ptr %ar, i64 24\n%icr = load ptr, ptr %icp, align 8\n%icn = icmp ne ptr %icr, null\nbr i1 %icn, label %ip_k, label %al\nip_k:\n%icur = load ptr, ptr %ar, align 8\n%iep = getelementptr inbounds i8, ptr %ar, i64 8\n%iend = load ptr, ptr %iep, align 8\n%ibase = getelementptr inbounds i8, ptr %icr, i64 32\n%ibi = ptrtoint ptr %buf to i64\n%ibsi = ptrtoint ptr %ibase to i64\n%ici = ptrtoint ptr %icur to i64\n%iei = ptrtoint ptr %iend to i64\n%dl = sub i64 %fc, %cap\n%ib0 = icmp uge i64 %ibi, %ibsi\n%ib1 = icmp ule i64 %ibi, %ici\n%idiff = sub i64 %ici, %ibi\n%ib2 = icmp eq i64 %idiff, %cap\n%ib3 = icmp ule i64 %ici, %iei\n%irm = sub i64 %iei, %ici\n%ib4 = icmp ule i64 %dl, %irm\n%iba = and i1 %ib0, %ib1\n%ibb = and i1 %iba, %ib2\n%ibc = and i1 %ibb, %ib3\n%ibd = and i1 %ibc, %ib4\nbr i1 %ibd, label %ip_w, label %al\nip_w:\n%inci = add i64 %ici, %dl\n%incp = inttoptr i64 %inci to ptr\nstore ptr %incp, ptr %ar, align 8\nstore i64 %fc, ptr %cp_p, align 8\nret i1 true\nal:\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 2\n%fn = load ptr, ptr %fp, align 8\n%nb = call ptr %fn(ptr %ar, i64 %fc, i64 1)\n%ok = icmp ne ptr %nb, null\nbr i1 %ok, label %ci, label %oom\nci:\n%ho = icmp ne i64 %len, 0\nbr i1 %ho, label %cp, label %dn\ncp:\n%i = phi i64 [ 0, %ci ], [ %ni, %cp ]\n%sp = getelementptr inbounds i8, ptr %buf, i64 %i\n%dp = getelementptr inbounds i8, ptr %nb, i64 %i\n%b = load i8, ptr %sp, align 1\nstore i8 %b, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %len\nbr i1 %mo, label %cp, label %dn\ndn:\nstore ptr %nb, ptr %bp_p, align 8\nstore i64 %fc, ptr %cp_p, align 8\nret i1 true\noom:\n%a2p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%a2 = load ptr, ptr %a2p, align 8, !invariant.load !{}\n%tp = getelementptr inbounds %JamHostApi, ptr %a2, i32 0, i32 11\n%tf = load ptr, ptr %tp, align 8\ncall void %tf(ptr %ctx, ptr @.sb_oom_msg, i64 22)\nret i1 false\n}\n\n")
     out.push("define internal void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %src, i64 %slen) #0 {\nentry:\n%nz = icmp ne i64 %slen, 0\nbr i1 %nz, label %go, label %done\ngo:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%buf0 = load ptr, ptr %bp_p, align 8\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %len, %cap\n%rm = sub i64 %cap, %len\n%o1 = icmp ule i64 %slen, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %chk, label %gr\ngr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %slen)\nbr i1 %gok, label %chk, label %done\nchk:\n%buf = load ptr, ptr %bp_p, align 8\n%a3 = icmp uge i64 %len, 3\n%c3 = icmp uge i64 %slen, 3\n%b3 = and i1 %a3, %c3\nbr i1 %b3, label %bc, label %ci\nbc:\n%lo = sub i64 %len, 3\n%ap3 = getelementptr inbounds i8, ptr %buf, i64 %lo\n%ab = load i8, ptr %ap3, align 1\n%cb = load i8, ptr %src, align 1\n%ae = icmp eq i8 %ab, -19\n%ce = icmp eq i8 %cb, -19\n%mm = and i1 %ae, %ce\nbr i1 %mm, label %w8, label %ci\nw8:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%wfp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 43\n%wfn = load ptr, ptr %wfp, align 8\n%wrc = call i32 %wfn(ptr %ctx, i32 16, double 0.0, ptr %ap3, i64 3, ptr %src, i64 3, ptr null, i64 0, ptr %op, ptr %ol)\n%wok = icmp sge i32 %wrc, 0\nbr i1 %wok, label %w8_cp, label %w8_err\nw8_err:\n%wep = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%wev = load i32, ptr %wep, align 4\n%weh = icmp ne i32 %wev, 0\nbr i1 %weh, label %done, label %w8_th\nw8_th:\n%wtfp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 11\n%wtfn = load ptr, ptr %wtfp, align 8\ncall void %wtfn(ptr %ctx, ptr @.sb_oom_msg, i64 22)\nbr label %done\nw8_cp:\n%wmp = load ptr, ptr %op, align 8\n%wml = load i64, ptr %ol, align 8\n%wmn = icmp ne i64 %wml, 0\nbr i1 %wmn, label %w8_l, label %w8_t0\nw8_l:\n%wi = phi i64 [ 0, %w8_cp ], [ %wni, %w8_l ]\n%wsp = getelementptr inbounds i8, ptr %wmp, i64 %wi\n%wdp = getelementptr inbounds i8, ptr %ap3, i64 %wi\n%wb = load i8, ptr %wsp, align 1\nstore i8 %wb, ptr %wdp, align 1\n%wni = add i64 %wi, 1\n%wmo = icmp ult i64 %wni, %wml\nbr i1 %wmo, label %w8_l, label %w8_t0\nw8_t0:\n%tl0 = add i64 %lo, %wml\n%ts = sub i64 %slen, 3\n%th = icmp ne i64 %ts, 0\nbr i1 %th, label %w8_tl, label %w8_dn\nw8_tl:\n%ti = phi i64 [ 0, %w8_t0 ], [ %tni, %w8_tl ]\n%tso = add i64 %ti, 3\n%tsp = getelementptr inbounds i8, ptr %src, i64 %tso\n%tdo = add i64 %tl0, %ti\n%tdp = getelementptr inbounds i8, ptr %buf, i64 %tdo\n%tb = load i8, ptr %tsp, align 1\nstore i8 %tb, ptr %tdp, align 1\n%tni = add i64 %ti, 1\n%tmo = icmp ult i64 %tni, %ts\nbr i1 %tmo, label %w8_tl, label %w8_dn\nw8_dn:\n%wnl = add i64 %tl0, %ts\nstore i64 %wnl, ptr %lp_p, align 8\nret void\nci:\n%i = phi i64 [ 0, %chk ], [ 0, %bc ], [ %ni, %ci ]\n%sp = getelementptr inbounds i8, ptr %src, i64 %i\n%do = add i64 %len, %i\n%dp = getelementptr inbounds i8, ptr %buf, i64 %do\n%b = load i8, ptr %sp, align 1\nstore i8 %b, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %slen\nbr i1 %mo, label %ci, label %dn\ndn:\n%nl = add i64 %len, %slen\nstore i64 %nl, ptr %lp_p, align 8\nbr label %done\ndone:\nret void\n}\n\n")
-    out.push("define internal void @__jam_sb_append_jsval(ptr %ctx, ptr %sb, i64 %val) #0 {\nentry:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%hi = lshr i64 %val, 48\n%is_s = icmp eq i64 %hi, 65523\nbr i1 %is_s, label %chk_f, label %c_rp\nc_rp:\n%is_rp = icmp eq i64 %hi, 65524\nbr i1 %is_rp, label %slow, label %c_int\nchk_f:\n%mp = and i64 %val, 281474976710655\n%sp = inttoptr i64 %mp to ptr\n%w0 = load i32, ptr %sp, align 4\n%w1p = getelementptr inbounds i8, ptr %sp, i64 4\n%w1 = load i32, ptr %w1p, align 4\n%kd = and i32 %w1, 805306368\n%kn = icmp eq i32 %kd, 0\n%nr = icmp sge i32 %w0, 0\n%fk = and i1 %kn, %nr\nbr i1 %fk, label %fast, label %slow\nfast:\n%sl32 = and i32 %w0, 2147483647\n%sl = zext i32 %sl32 to i64\n%nz = icmp ne i64 %sl, 0\nbr i1 %nz, label %f_cap, label %done\nf_cap:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %len, %cap\n%rm = sub i64 %cap, %len\n%o1 = icmp ule i64 %sl, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %f_go, label %f_gr\nf_gr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %sl)\nbr i1 %gok, label %f_go, label %done\nf_go:\n%buf = load ptr, ptr %bp_p, align 8\n%base = getelementptr inbounds i8, ptr %sp, i64 40\nbr label %f_lp\nf_lp:\n%i = phi i64 [ 0, %f_go ], [ %ni, %f_nx ]\n%csp = getelementptr inbounds i8, ptr %base, i64 %i\n%cb = load i8, ptr %csp, align 1\n%asc = icmp sge i8 %cb, 0\nbr i1 %asc, label %f_nx, label %slow\nf_nx:\n%do = add i64 %len, %i\n%dp = getelementptr inbounds i8, ptr %buf, i64 %do\nstore i8 %cb, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %sl\nbr i1 %mo, label %f_lp, label %f_dn\nf_dn:\n%nl = add i64 %len, %sl\nstore i64 %nl, ptr %lp_p, align 8\nret void\nc_int:\n%is_i = icmp eq i64 %hi, 65528\nbr i1 %is_i, label %do_i, label %c_f\ndo_i:\n%iv = trunc i64 %val to i32\n%i64 = sext i32 %iv to i64\ncall void @__jam_sb_emit_i64(ptr %ctx, ptr %sb, i64 %i64)\nret void\nc_f:\n%is_f = icmp ult i64 %hi, 65521\nbr i1 %is_f, label %do_f, label %c_prim\ndo_f:\n%fv = bitcast i64 %val to double\n%fap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%far = load ptr, ptr %fap, align 8, !invariant.load !{}\n%fa_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%fa = load ptr, ptr %fa_p, align 8, !invariant.load !{}\n%ffp = getelementptr inbounds %JamHostApi, ptr %fa, i32 0, i32 4\n%ffn = load ptr, ptr %ffp, align 8\ncall void %ffn(ptr %far, double %fv, ptr %op, ptr %ol)\nbr label %s_ap\nc_prim:\n%is_b = icmp eq i64 %hi, 65529\n%is_nl = icmp eq i64 %hi, 65530\n%is_u = icmp eq i64 %hi, 65531\n%p0 = or i1 %is_b, %is_nl\n%p1 = or i1 %p0, %is_u\nbr i1 %p1, label %do_p, label %do_o\ndo_p:\n%bt = icmp eq i64 %val, -1970324836974591\n%bp = select i1 %bt, ptr @.sb_true, ptr @.sb_false\n%bl = select i1 %bt, i64 4, i64 5\n%np = select i1 %is_nl, ptr @.sb_null, ptr %bp\n%nlp = select i1 %is_nl, i64 4, i64 %bl\n%up = select i1 %is_u, ptr @.sb_undef, ptr %np\n%ulp = select i1 %is_u, i64 9, i64 %nlp\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %up, i64 %ulp)\nret void\ndo_o:\n%oa_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%oa = load ptr, ptr %oa_p, align 8, !invariant.load !{}\n%ob_fp = getelementptr inbounds %JamHostApi, ptr %oa, i32 0, i32 17\n%ob_fn = load ptr, ptr %ob_fp, align 8\n%oe = call i64 %ob_fn(ptr %ctx, ptr @.sb_zero, i64 0)\n%oep = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%oev = load i32, ptr %oep, align 4\n%oeh = icmp ne i32 %oev, 0\nbr i1 %oeh, label %done, label %do_o2\ndo_o2:\n%op_fp = getelementptr inbounds %JamHostApi, ptr %oa, i32 0, i32 53\n%op_fn = load ptr, ptr %op_fp, align 8\n%or = call i64 %op_fn(ptr %ctx, i32 0, i64 %oe, i64 %val)\n%o2v = load i32, ptr %oep, align 4\n%o2h = icmp ne i32 %o2v, 0\nbr i1 %o2h, label %done, label %do_o3\ndo_o3:\n%ov_fp = getelementptr inbounds %JamHostApi, ptr %oa, i32 0, i32 15\n%ov_fn = load ptr, ptr %ov_fp, align 8\ncall void %ov_fn(ptr %ctx, i64 %or, ptr %op, ptr %ol)\n%o3v = load i32, ptr %oep, align 4\n%o3h = icmp ne i32 %o3v, 0\nbr i1 %o3h, label %done, label %s_ap\nslow:\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 15\n%fn = load ptr, ptr %fp, align 8\ncall void %fn(ptr %ctx, i64 %val, ptr %op, ptr %ol)\n%ep = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%ev = load i32, ptr %ep, align 4\n%eh = icmp ne i32 %ev, 0\nbr i1 %eh, label %done, label %s_ap\ns_ap:\n%sptr = load ptr, ptr %op, align 8\n%slen = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %sptr, i64 %slen)\nbr label %done\ndone:\nret void\n}\n\n")
+    out.push("define internal void @__jam_sb_append_jsval(ptr %ctx, ptr %sb, i64 %val) #0 {\nentry:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%hi = lshr i64 %val, 48\n%is_s = icmp eq i64 %hi, 65523\nbr i1 %is_s, label %chk_f, label %c_rp\nc_rp:\n%is_rp = icmp eq i64 %hi, 65524\nbr i1 %is_rp, label %slow, label %c_int\nchk_f:\n%mp = and i64 %val, 281474976710655\n%sp = inttoptr i64 %mp to ptr\n%w0 = load i32, ptr %sp, align 4\n%w1p = getelementptr inbounds i8, ptr %sp, i64 4\n%w1 = load i32, ptr %w1p, align 4\n%kd = and i32 %w1, 805306368\n%kn = icmp eq i32 %kd, 0\n%nr = icmp sge i32 %w0, 0\n%fk = and i1 %kn, %nr\nbr i1 %fk, label %fast, label %slow\nfast:\n%sl32 = and i32 %w0, 2147483647\n%sl = zext i32 %sl32 to i64\n%nz = icmp ne i64 %sl, 0\nbr i1 %nz, label %f_cap, label %done\nf_cap:\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%len = load i64, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %len, %cap\n%rm = sub i64 %cap, %len\n%o1 = icmp ule i64 %sl, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %f_go, label %f_gr\nf_gr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %sl)\nbr i1 %gok, label %f_go, label %done\nf_go:\n%buf = load ptr, ptr %bp_p, align 8\n%base = getelementptr inbounds i8, ptr %sp, i64 40\nbr label %f_lp\nf_lp:\n%i = phi i64 [ 0, %f_go ], [ %ni, %f_nx ]\n%csp = getelementptr inbounds i8, ptr %base, i64 %i\n%cb = load i8, ptr %csp, align 1\n%asc = icmp sge i8 %cb, 0\nbr i1 %asc, label %f_nx, label %slow\nf_nx:\n%do = add i64 %len, %i\n%dp = getelementptr inbounds i8, ptr %buf, i64 %do\nstore i8 %cb, ptr %dp, align 1\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %sl\nbr i1 %mo, label %f_lp, label %f_dn\nf_dn:\n%nl = add i64 %len, %sl\nstore i64 %nl, ptr %lp_p, align 8\nret void\nc_int:\n%is_i = icmp eq i64 %hi, 65528\nbr i1 %is_i, label %do_i, label %c_f\ndo_i:\n%iv = trunc i64 %val to i32\n%i64 = sext i32 %iv to i64\ncall void @__jam_sb_emit_i64(ptr %ctx, ptr %sb, i64 %i64)\nret void\nc_f:\n%is_f = icmp ult i64 %hi, 65521\nbr i1 %is_f, label %do_f, label %c_prim\ndo_f:\n%fv = bitcast i64 %val to double\ncall void @__jam_sb_emit_f64(ptr %ctx, ptr %sb, double %fv)\nret void\nc_prim:\n%is_b = icmp eq i64 %hi, 65529\n%is_nl = icmp eq i64 %hi, 65530\n%is_u = icmp eq i64 %hi, 65531\n%p0 = or i1 %is_b, %is_nl\n%p1 = or i1 %p0, %is_u\nbr i1 %p1, label %do_p, label %do_o\ndo_p:\n%bt = icmp eq i64 %val, -1970324836974591\n%bp = select i1 %bt, ptr @.sb_true, ptr @.sb_false\n%bl = select i1 %bt, i64 4, i64 5\n%np = select i1 %is_nl, ptr @.sb_null, ptr %bp\n%nlp = select i1 %is_nl, i64 4, i64 %bl\n%up = select i1 %is_u, ptr @.sb_undef, ptr %np\n%ulp = select i1 %is_u, i64 9, i64 %nlp\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %up, i64 %ulp)\nret void\ndo_o:\n%oa_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%oa = load ptr, ptr %oa_p, align 8, !invariant.load !{}\n%ob_fp = getelementptr inbounds %JamHostApi, ptr %oa, i32 0, i32 17\n%ob_fn = load ptr, ptr %ob_fp, align 8\n%oe = call i64 %ob_fn(ptr %ctx, ptr @.sb_zero, i64 0)\n%oep = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%oev = load i32, ptr %oep, align 4\n%oeh = icmp ne i32 %oev, 0\nbr i1 %oeh, label %done, label %do_o2\ndo_o2:\n%op_fp = getelementptr inbounds %JamHostApi, ptr %oa, i32 0, i32 53\n%op_fn = load ptr, ptr %op_fp, align 8\n%or = call i64 %op_fn(ptr %ctx, i32 0, i64 %oe, i64 %val)\n%o2v = load i32, ptr %oep, align 4\n%o2h = icmp ne i32 %o2v, 0\nbr i1 %o2h, label %done, label %do_o3\ndo_o3:\n%ov_fp = getelementptr inbounds %JamHostApi, ptr %oa, i32 0, i32 15\n%ov_fn = load ptr, ptr %ov_fp, align 8\ncall void %ov_fn(ptr %ctx, i64 %or, ptr %op, ptr %ol)\n%o3v = load i32, ptr %oep, align 4\n%o3h = icmp ne i32 %o3v, 0\nbr i1 %o3h, label %done, label %s_ap\nslow:\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 15\n%fn = load ptr, ptr %fp, align 8\ncall void %fn(ptr %ctx, i64 %val, ptr %op, ptr %ol)\n%ep = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%ev = load i32, ptr %ep, align 4\n%eh = icmp ne i32 %ev, 0\nbr i1 %eh, label %done, label %s_ap\ns_ap:\n%sptr = load ptr, ptr %op, align 8\n%slen = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %sptr, i64 %slen)\nbr label %done\ndone:\nret void\n}\n\n")
+    out.push("define internal i64 @__jam_html_escape_fast(ptr %ctx, ptr %sb, i64 %val) #0 {\nentry:\n%ep_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 44\n%ep = load ptr, ptr %ep_p, align 8, !invariant.load !{}\n%ep_nn = icmp ne ptr %ep, null\nbr i1 %ep_nn, label %ep_c, label %bail\nep_c:\n%ev = load i16, ptr %ep, align 2\n%eo = icmp eq i16 %ev, 1\nbr i1 %eo, label %tag_c, label %bail\ntag_c:\n%hi = lshr i64 %val, 48\n%is_s = icmp eq i64 %hi, 65523\nbr i1 %is_s, label %hdr_c, label %bail\nhdr_c:\n%mp = and i64 %val, 281474976710655\n%sp = inttoptr i64 %mp to ptr\n%w0 = load i32, ptr %sp, align 4\n%w1p = getelementptr inbounds i8, ptr %sp, i64 4\n%w1 = load i32, ptr %w1p, align 4\n%kd = and i32 %w1, 805306368\n%kn = icmp eq i32 %kd, 0\n%nr = icmp sge i32 %w0, 0\n%fk = and i1 %kn, %nr\nbr i1 %fk, label %len_c, label %bail\nlen_c:\n%sl32 = and i32 %w0, 2147483647\n%sl = zext i32 %sl32 to i64\n%lim = icmp ule i64 %sl, 4096\nbr i1 %lim, label %p1_i, label %bail\np1_i:\n%base = getelementptr inbounds i8, ptr %sp, i64 40\n%nz = icmp ne i64 %sl, 0\nbr i1 %nz, label %p1, label %clean\np1:\n%i = phi i64 [ 0, %p1_i ], [ %ni, %p1_ok ]\n%ex = phi i64 [ 0, %p1_i ], [ %nex, %p1_ok ]\n%cp = getelementptr inbounds i8, ptr %base, i64 %i\n%b = load i8, ptr %cp, align 1\n%asc = icmp sge i8 %b, 0\nbr i1 %asc, label %p1_ok, label %bail\np1_ok:\n%is_amp = icmp eq i8 %b, 38\n%is_lt = icmp eq i8 %b, 60\n%is_gt = icmp eq i8 %b, 62\n%is_dq = icmp eq i8 %b, 34\n%is_sq = icmp eq i8 %b, 39\n%a0 = select i1 %is_amp, i64 4, i64 0\n%a1 = select i1 %is_lt, i64 3, i64 %a0\n%a2 = select i1 %is_gt, i64 3, i64 %a1\n%a3 = select i1 %is_dq, i64 5, i64 %a2\n%ad = select i1 %is_sq, i64 4, i64 %a3\n%nex = add i64 %ex, %ad\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %sl\nbr i1 %mo, label %p1, label %chk\nchk:\n%no_ex = icmp eq i64 %nex, 0\nbr i1 %no_ex, label %clean, label %grow\nclean:\n%d_api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%d_api = load ptr, ptr %d_api_p, align 8, !invariant.load !{}\n%d_fp = getelementptr inbounds %JamHostApi, ptr %d_api, i32 0, i32 51\n%d_fn = load ptr, ptr %d_fp, align 8\n%dv = call i64 %d_fn(ptr %ctx, i64 %val)\nret i64 %dv\ngrow:\n%tot = add i64 %sl, %nex\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\nstore i64 0, ptr %lp_p, align 8\n%cap = load i64, ptr %cp_p, align 8\n%fits = icmp ule i64 %tot, %cap\nbr i1 %fits, label %cp_i, label %do_gr\ndo_gr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %tot)\nbr i1 %gok, label %cp_i, label %bail\ncp_i:\n%buf = load ptr, ptr %bp_p, align 8\nbr label %cp_lp\ncp_lp:\n%ci = phi i64 [ 0, %cp_i ], [ %cni, %cp_nx ]\n%co = phi i64 [ 0, %cp_i ], [ %cno, %cp_nx ]\n%csp = getelementptr inbounds i8, ptr %base, i64 %ci\n%cb = load i8, ptr %csp, align 1\n%c_amp = icmp eq i8 %cb, 38\nbr i1 %c_amp, label %w_amp, label %c1\nw_amp:\n%wa0 = getelementptr inbounds i8, ptr %buf, i64 %co\nstore i8 38, ptr %wa0, align 1\n%wa1o = add i64 %co, 1\n%wa1 = getelementptr inbounds i8, ptr %buf, i64 %wa1o\nstore i8 97, ptr %wa1, align 1\n%wa2o = add i64 %co, 2\n%wa2 = getelementptr inbounds i8, ptr %buf, i64 %wa2o\nstore i8 109, ptr %wa2, align 1\n%wa3o = add i64 %co, 3\n%wa3 = getelementptr inbounds i8, ptr %buf, i64 %wa3o\nstore i8 112, ptr %wa3, align 1\n%wa4o = add i64 %co, 4\n%wa4 = getelementptr inbounds i8, ptr %buf, i64 %wa4o\nstore i8 59, ptr %wa4, align 1\n%wao = add i64 %co, 5\nbr label %cp_nx\nc1:\n%c_lt = icmp eq i8 %cb, 60\nbr i1 %c_lt, label %w_lt, label %c2\nw_lt:\n%wl0 = getelementptr inbounds i8, ptr %buf, i64 %co\nstore i8 38, ptr %wl0, align 1\n%wl1o = add i64 %co, 1\n%wl1 = getelementptr inbounds i8, ptr %buf, i64 %wl1o\nstore i8 108, ptr %wl1, align 1\n%wl2o = add i64 %co, 2\n%wl2 = getelementptr inbounds i8, ptr %buf, i64 %wl2o\nstore i8 116, ptr %wl2, align 1\n%wl3o = add i64 %co, 3\n%wl3 = getelementptr inbounds i8, ptr %buf, i64 %wl3o\nstore i8 59, ptr %wl3, align 1\n%wlo = add i64 %co, 4\nbr label %cp_nx\nc2:\n%c_gt = icmp eq i8 %cb, 62\nbr i1 %c_gt, label %w_gt, label %c3\nw_gt:\n%wg0 = getelementptr inbounds i8, ptr %buf, i64 %co\nstore i8 38, ptr %wg0, align 1\n%wg1o = add i64 %co, 1\n%wg1 = getelementptr inbounds i8, ptr %buf, i64 %wg1o\nstore i8 103, ptr %wg1, align 1\n%wg2o = add i64 %co, 2\n%wg2 = getelementptr inbounds i8, ptr %buf, i64 %wg2o\nstore i8 116, ptr %wg2, align 1\n%wg3o = add i64 %co, 3\n%wg3 = getelementptr inbounds i8, ptr %buf, i64 %wg3o\nstore i8 59, ptr %wg3, align 1\n%wgo = add i64 %co, 4\nbr label %cp_nx\nc3:\n%c_dq = icmp eq i8 %cb, 34\nbr i1 %c_dq, label %w_dq, label %c4\nw_dq:\n%wd0 = getelementptr inbounds i8, ptr %buf, i64 %co\nstore i8 38, ptr %wd0, align 1\n%wd1o = add i64 %co, 1\n%wd1 = getelementptr inbounds i8, ptr %buf, i64 %wd1o\nstore i8 113, ptr %wd1, align 1\n%wd2o = add i64 %co, 2\n%wd2 = getelementptr inbounds i8, ptr %buf, i64 %wd2o\nstore i8 117, ptr %wd2, align 1\n%wd3o = add i64 %co, 3\n%wd3 = getelementptr inbounds i8, ptr %buf, i64 %wd3o\nstore i8 111, ptr %wd3, align 1\n%wd4o = add i64 %co, 4\n%wd4 = getelementptr inbounds i8, ptr %buf, i64 %wd4o\nstore i8 116, ptr %wd4, align 1\n%wd5o = add i64 %co, 5\n%wd5 = getelementptr inbounds i8, ptr %buf, i64 %wd5o\nstore i8 59, ptr %wd5, align 1\n%wdo = add i64 %co, 6\nbr label %cp_nx\nc4:\n%c_sq = icmp eq i8 %cb, 39\nbr i1 %c_sq, label %w_sq, label %w_raw\nw_sq:\n%ws0 = getelementptr inbounds i8, ptr %buf, i64 %co\nstore i8 38, ptr %ws0, align 1\n%ws1o = add i64 %co, 1\n%ws1 = getelementptr inbounds i8, ptr %buf, i64 %ws1o\nstore i8 35, ptr %ws1, align 1\n%ws2o = add i64 %co, 2\n%ws2 = getelementptr inbounds i8, ptr %buf, i64 %ws2o\nstore i8 51, ptr %ws2, align 1\n%ws3o = add i64 %co, 3\n%ws3 = getelementptr inbounds i8, ptr %buf, i64 %ws3o\nstore i8 57, ptr %ws3, align 1\n%ws4o = add i64 %co, 4\n%ws4 = getelementptr inbounds i8, ptr %buf, i64 %ws4o\nstore i8 59, ptr %ws4, align 1\n%wso = add i64 %co, 5\nbr label %cp_nx\nw_raw:\n%wr0 = getelementptr inbounds i8, ptr %buf, i64 %co\nstore i8 %cb, ptr %wr0, align 1\n%wro = add i64 %co, 1\nbr label %cp_nx\ncp_nx:\n%cno = phi i64 [ %wao, %w_amp ], [ %wlo, %w_lt ], [ %wgo, %w_gt ], [ %wdo, %w_dq ], [ %wso, %w_sq ], [ %wro, %w_raw ]\n%cni = add i64 %ci, 1\n%cm = icmp ult i64 %cni, %sl\nbr i1 %cm, label %cp_lp, label %box\nbox:\n%b_api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%b_api = load ptr, ptr %b_api_p, align 8, !invariant.load !{}\n%b_fp = getelementptr inbounds %JamHostApi, ptr %b_api, i32 0, i32 17\n%b_fn = load ptr, ptr %b_fp, align 8\n%br = call i64 %b_fn(ptr %ctx, ptr %buf, i64 %tot)\ncall void @__jam_sb_release(ptr %ctx, ptr %sb)\nret i64 %br\nbail:\nret i64 0\n}\n\n")
 }
 
 priv fn ssa_emit_json_helpers(mut out: str, plan: OptCodecsPlan) {
@@ -3324,7 +3578,7 @@ priv fn ssa_emit_json_helpers(mut out: str, plan: OptCodecsPlan) {
     out.push("fb:\nret i1 false\n}\n\n")
 
     // Recursive ECMA-262 JSON value emitter (depth cap 32 for cycle/stack safety).
-    out.push("define internal i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %val, i32 %depth) #0 {\nentry:\n%hxp = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%hxv = load i32, ptr %hxp, align 4\n%hx = icmp ne i32 %hxv, 0\n%dp = icmp sge i32 %depth, 32\n%bail = or i1 %hx, %dp\nbr i1 %bail, label %fb, label %dt\ndt:\n%tag = lshr i64 %val, 48\n%is_f = icmp ult i64 %tag, 65521\nbr i1 %is_f, label %num_f, label %c_i\nnum_f:\n%ex = and i64 %val, 9218868437227405312\n%nf = icmp eq i64 %ex, 9218868437227405312\nbr i1 %nf, label %emit_n, label %f_fin\nf_fin:\n%fv = bitcast i64 %val to double\n%iz = fcmp oeq double %fv, 0.0\nbr i1 %iz, label %emit_z, label %f_nz\nemit_z:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_zero, i64 1)\nret i1 true\nf_nz:\n%ge_s = fcmp oge double %fv, -9007199254740992.0\n%le_s = fcmp ole double %fv, 9007199254740992.0\n%in_s = and i1 %ge_s, %le_s\nbr i1 %in_s, label %f_ic, label %f_slow\nf_ic:\n%fi = fptosi double %fv to i64\n%fbk = sitofp i64 %fi to double\n%feq = fcmp oeq double %fbk, %fv\nbr i1 %feq, label %f_ie, label %f_slow\nf_ie:\ncall void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %fi)\nret i1 true\nf_slow:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 4\n%fn = load ptr, ptr %fp, align 8\ncall void %fn(ptr %ar, double %fv, ptr %op, ptr %ol)\n%sp = load ptr, ptr %op, align 8\n%sl = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %sp, i64 %sl)\nret i1 true\nc_i:\n%is_i = icmp eq i64 %tag, 65528\nbr i1 %is_i, label %emit_i, label %c_b\nemit_i:\n%i32 = trunc i64 %val to i32\n%i64 = sext i32 %i32 to i64\ncall void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %i64)\nret i1 true\nc_b:\n%is_b = icmp eq i64 %tag, 65529\nbr i1 %is_b, label %emit_b, label %c_n\nemit_b:\n%bt = trunc i64 %val to i1\n%bp = select i1 %bt, ptr @.jl_true, ptr @.jl_false\n%bl = select i1 %bt, i64 4, i64 5\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %bp, i64 %bl)\nret i1 true\nc_n:\n%is_n = icmp eq i64 %tag, 65530\nbr i1 %is_n, label %emit_n, label %c_s\nemit_n:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_null, i64 4)\nret i1 true\nc_s:\n%is_s = icmp eq i64 %tag, 65523\nbr i1 %is_s, label %emit_s, label %c_o\nemit_s:\n%sr = call i1 @__jam_json_emit_str(ptr %ctx, ptr %sb, i64 %val)\nret i1 %sr\nc_o:\n%is_o = icmp eq i64 %tag, 65527\nbr i1 %is_o, label %obj, label %fb\nobj:\n%mp = and i64 %val, 281474976710655\n%p = inttoptr i64 %mp to ptr\n%flp = getelementptr inbounds i8, ptr %p, i64 16\n%fl = load i8, ptr %flp, align 1\n%exo = and i8 %fl, 8\n%nx = icmp eq i8 %exo, 0\n%shp = getelementptr inbounds i8, ptr %p, i64 24\n%sh = load ptr, ptr %shp, align 8\n%shn = icmp ne ptr %sh, null\n%ok0 = and i1 %nx, %shn\nbr i1 %ok0, label %obj_k, label %fb\nobj_k:\n%cip = getelementptr inbounds i8, ptr %p, i64 18\n%ci = load i16, ptr %cip, align 2\n%ia = icmp eq i16 %ci, 2\n%fa = and i8 %fl, 16\n%ifa = icmp ne i8 %fa, 0\n%darr = and i1 %ia, %ifa\nbr i1 %darr, label %arr, label %plain\narr:\n%pcp = getelementptr inbounds i8, ptr %sh, i64 32\n%pc = load i32, ptr %pcp, align 4\n%pc1 = icmp eq i32 %pc, 1\n%prp = getelementptr inbounds i8, ptr %p, i64 32\n%pr = load ptr, ptr %prp, align 8\n%prn = icmp ne ptr %pr, null\n%ao0 = and i1 %pc1, %prn\nbr i1 %ao0, label %arr_l, label %fb\narr_l:\n%ctp = getelementptr inbounds i8, ptr %p, i64 64\n%ct = load i32, ptr %ctp, align 4\n%c6 = zext i32 %ct to i64\n%el = or i64 %c6, -2251799813685248\n%p0 = load i64, ptr %pr, align 8\n%lq = icmp eq i64 %p0, %el\nbr i1 %lq, label %arr_b, label %fb\narr_b:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_lb, i64 1)\n%hne = icmp ugt i32 %ct, 0\nbr i1 %hne, label %arr_v, label %arr_dn\narr_v:\n%vlp = getelementptr inbounds i8, ptr %p, i64 56\n%vl = load ptr, ptr %vlp, align 8\n%vln = icmp ne ptr %vl, null\nbr i1 %vln, label %arr_p, label %fb\narr_p:\n%nd = add i32 %depth, 1\nbr label %arr_lp\narr_lp:\n%ai = phi i32 [ 0, %arr_p ], [ %ani, %arr_nx ]\n%an0 = icmp ne i32 %ai, 0\nbr i1 %an0, label %arr_cm, label %arr_el\narr_cm:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_cm, i64 1)\nbr label %arr_el\narr_el:\n%ai6 = zext i32 %ai to i64\n%aep = getelementptr inbounds i64, ptr %vl, i64 %ai6\n%aev = load i64, ptr %aep, align 8\n%aet = lshr i64 %aev, 48\n%ah = icmp eq i64 %aet, 65532\n%au = icmp eq i64 %aet, 65531\n%as = icmp eq i64 %aet, 65522\n%an1 = or i1 %ah, %au\n%an2 = or i1 %an1, %as\nbr i1 %an2, label %arr_nu, label %arr_ev\narr_nu:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_null, i64 4)\nbr label %arr_nx\narr_ev:\n%aok = call i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %aev, i32 %nd)\nbr i1 %aok, label %arr_nx, label %fb\narr_nx:\n%ani = add i32 %ai, 1\n%amo = icmp ult i32 %ani, %ct\nbr i1 %amo, label %arr_lp, label %arr_dn\narr_dn:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_rb, i64 1)\nret i1 true\nplain:\n%po = call i1 @__jam_json_emit_obj(ptr %ctx, ptr %sb, i64 %val, ptr %sh, i32 %depth)\nret i1 %po\nfb:\nret i1 false\n}\n\n")
+    out.push("define internal i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %val, i32 %depth) #0 {\nentry:\n%hxp = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%hxv = load i32, ptr %hxp, align 4\n%hx = icmp ne i32 %hxv, 0\n%dp = icmp sge i32 %depth, 32\n%bail = or i1 %hx, %dp\nbr i1 %bail, label %fb, label %dt\ndt:\n%tag = lshr i64 %val, 48\n%is_f = icmp ult i64 %tag, 65521\nbr i1 %is_f, label %num_f, label %c_i\nnum_f:\n%ex = and i64 %val, 9218868437227405312\n%nf = icmp eq i64 %ex, 9218868437227405312\nbr i1 %nf, label %emit_n, label %f_fin\nf_fin:\n%fv = bitcast i64 %val to double\n%iz = fcmp oeq double %fv, 0.0\nbr i1 %iz, label %emit_z, label %f_nz\nemit_z:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_zero, i64 1)\nret i1 true\nf_nz:\n%ge_s = fcmp oge double %fv, -9007199254740992.0\n%le_s = fcmp ole double %fv, 9007199254740992.0\n%in_s = and i1 %ge_s, %le_s\nbr i1 %in_s, label %f_ic, label %f_slow\nf_ic:\n%fi = fptosi double %fv to i64\n%fbk = sitofp i64 %fi to double\n%feq = fcmp oeq double %fbk, %fv\nbr i1 %feq, label %f_ie, label %f_slow\nf_ie:\ncall void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %fi)\nret i1 true\nf_slow:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 4\n%fn = load ptr, ptr %fp, align 8\ncall void %fn(ptr %ar, double %fv, ptr %op, ptr %ol)\n%sp = load ptr, ptr %op, align 8\n%sl = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %sp, i64 %sl)\nret i1 true\nc_i:\n%is_i = icmp eq i64 %tag, 65528\nbr i1 %is_i, label %emit_i, label %c_b\nemit_i:\n%i32 = trunc i64 %val to i32\n%i64 = sext i32 %i32 to i64\ncall void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %i64)\nret i1 true\nc_b:\n%is_b = icmp eq i64 %tag, 65529\nbr i1 %is_b, label %emit_b, label %c_n\nemit_b:\n%bt = trunc i64 %val to i1\n%bp = select i1 %bt, ptr @.jl_true, ptr @.jl_false\n%bl = select i1 %bt, i64 4, i64 5\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %bp, i64 %bl)\nret i1 true\nc_n:\n%is_n = icmp eq i64 %tag, 65530\nbr i1 %is_n, label %emit_n, label %c_s\nemit_n:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_null, i64 4)\nret i1 true\nc_s:\n%is_s = icmp eq i64 %tag, 65523\nbr i1 %is_s, label %emit_s, label %c_o\nemit_s:\n%sr = call i1 @__jam_json_emit_str(ptr %ctx, ptr %sb, i64 %val)\nret i1 %sr\nc_o:\n%is_o = icmp eq i64 %tag, 65527\nbr i1 %is_o, label %obj, label %fb\nobj:\n%mp = and i64 %val, 281474976710655\n%p = inttoptr i64 %mp to ptr\n%flp = getelementptr inbounds i8, ptr %p, i64 16\n%fl = load i8, ptr %flp, align 1\n%shp = getelementptr inbounds i8, ptr %p, i64 24\n%sh = load ptr, ptr %shp, align 8\n%shn = icmp ne ptr %sh, null\nbr i1 %shn, label %obj_k, label %fb\nobj_k:\n%cip = getelementptr inbounds i8, ptr %p, i64 18\n%ci = load i16, ptr %cip, align 2\n%ia = icmp eq i16 %ci, 2\n%fa = and i8 %fl, 16\n%ifa = icmp ne i8 %fa, 0\n%darr = and i1 %ia, %ifa\nbr i1 %darr, label %arr, label %plain\narr:\n%pcp = getelementptr inbounds i8, ptr %sh, i64 32\n%pc = load i32, ptr %pcp, align 4\n%pc1 = icmp eq i32 %pc, 1\n%prp = getelementptr inbounds i8, ptr %p, i64 32\n%pr = load ptr, ptr %prp, align 8\n%prn = icmp ne ptr %pr, null\n%ao0 = and i1 %pc1, %prn\nbr i1 %ao0, label %arr_l, label %fb\narr_l:\n%ctp = getelementptr inbounds i8, ptr %p, i64 64\n%ct = load i32, ptr %ctp, align 4\n%c6 = zext i32 %ct to i64\n%el = or i64 %c6, -2251799813685248\n%p0 = load i64, ptr %pr, align 8\n%lq = icmp eq i64 %p0, %el\nbr i1 %lq, label %arr_b, label %fb\narr_b:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_lb, i64 1)\n%hne = icmp ugt i32 %ct, 0\nbr i1 %hne, label %arr_v, label %arr_dn\narr_v:\n%vlp = getelementptr inbounds i8, ptr %p, i64 56\n%vl = load ptr, ptr %vlp, align 8\n%vln = icmp ne ptr %vl, null\nbr i1 %vln, label %arr_p, label %fb\narr_p:\n%nd = add i32 %depth, 1\nbr label %arr_lp\narr_lp:\n%ai = phi i32 [ 0, %arr_p ], [ %ani, %arr_nx ]\n%an0 = icmp ne i32 %ai, 0\nbr i1 %an0, label %arr_cm, label %arr_el\narr_cm:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_cm, i64 1)\nbr label %arr_el\narr_el:\n%ai6 = zext i32 %ai to i64\n%aep = getelementptr inbounds i64, ptr %vl, i64 %ai6\n%aev = load i64, ptr %aep, align 8\n%aet = lshr i64 %aev, 48\n%ah = icmp eq i64 %aet, 65532\n%au = icmp eq i64 %aet, 65531\n%as = icmp eq i64 %aet, 65522\n%an1 = or i1 %ah, %au\n%an2 = or i1 %an1, %as\nbr i1 %an2, label %arr_nu, label %arr_ev\narr_nu:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_null, i64 4)\nbr label %arr_nx\narr_ev:\n%aok = call i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %aev, i32 %nd)\nbr i1 %aok, label %arr_nx, label %fb\narr_nx:\n%ani = add i32 %ai, 1\n%amo = icmp ult i32 %ani, %ct\nbr i1 %amo, label %arr_lp, label %arr_dn\narr_dn:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_rb, i64 1)\nret i1 true\nplain:\n%exo = and i8 %fl, 8\n%nx = icmp eq i8 %exo, 0\nbr i1 %nx, label %plain_ok, label %fb\nplain_ok:\n%po = call i1 @__jam_json_emit_obj(ptr %ctx, ptr %sb, i64 %val, ptr %sh, i32 %depth)\nret i1 %po\nfb:\nret i1 false\n}\n\n")
 
     // Inline narrow-ASCII raw (ptr, len) JSON string escaper (zero QuickJS boxing).
     out.push("define internal i1 @__jam_json_emit_raw_str(ptr %ctx, ptr %sb, ptr %src, i64 %sl) #0 {\nentry:\n%lim = icmp ule i64 %sl, 2796202\nbr i1 %lim, label %p1_i, label %fb\np1_i:\n%nz = icmp ne i64 %sl, 0\nbr i1 %nz, label %p1, label %cap\np1:\n%i = phi i64 [ 0, %p1_i ], [ %ni, %p1_ok ]\n%ex = phi i64 [ 0, %p1_i ], [ %nex, %p1_ok ]\n%cp = getelementptr inbounds i8, ptr %src, i64 %i\n%b = load i8, ptr %cp, align 1\n%asc = icmp sge i8 %b, 0\nbr i1 %asc, label %p1_ok, label %fb\np1_ok:\n%q = icmp eq i8 %b, 34\n%bs = icmp eq i8 %b, 92\n%c0 = icmp ult i8 %b, 32\n%es0 = or i1 %q, %bs\n%es = or i1 %es0, %c0\n%b8 = icmp eq i8 %b, 8\n%b12 = icmp eq i8 %b, 12\n%b10 = icmp eq i8 %b, 10\n%b13 = icmp eq i8 %b, 13\n%b9 = icmp eq i8 %b, 9\n%s1 = or i1 %es0, %b8\n%s2 = or i1 %s1, %b12\n%s3 = or i1 %s2, %b10\n%s4 = or i1 %s3, %b13\n%sh = or i1 %s4, %b9\n%ea = select i1 %sh, i64 1, i64 5\n%ad = select i1 %es, i64 %ea, i64 0\n%nex = add i64 %ex, %ad\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %sl\nbr i1 %mo, label %p1, label %cap\ncap:\n%ext = phi i64 [ 0, %p1_i ], [ %nex, %p1_ok ]\n%t0 = add i64 %sl, %ext\n%tot = add i64 %t0, 2\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%clen = load i64, ptr %lp_p, align 8\n%ccap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %clen, %ccap\n%rm = sub i64 %ccap, %clen\n%o1 = icmp ule i64 %tot, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %wr, label %gr\ngr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %tot)\nbr i1 %gok, label %wr, label %fb\nwr:\n%buf = load ptr, ptr %bp_p, align 8\n%q0p = getelementptr inbounds i8, ptr %buf, i64 %clen\nstore i8 34, ptr %q0p, align 1\n%wp0 = add i64 %clen, 1\n%no_ex = icmp eq i64 %ext, 0\n%has_b = icmp ne i64 %sl, 0\nbr i1 %has_b, label %disp, label %end\ndisp:\nbr i1 %no_ex, label %cl, label %fb\ncl:\n%ci = phi i64 [ 0, %disp ], [ %cni, %cl ]\n%csp = getelementptr inbounds i8, ptr %src, i64 %ci\n%cb = load i8, ptr %csp, align 1\n%cdo = add i64 %wp0, %ci\n%cdp = getelementptr inbounds i8, ptr %buf, i64 %cdo\nstore i8 %cb, ptr %cdp, align 1\n%cni = add i64 %ci, 1\n%cm = icmp ult i64 %cni, %sl\nbr i1 %cm, label %cl, label %end\nend:\n%nl = add i64 %clen, %tot\n%q1o = sub i64 %nl, 1\n%q1p = getelementptr inbounds i8, ptr %buf, i64 %q1o\nstore i8 34, ptr %q1p, align 1\nstore i64 %nl, ptr %lp_p, align 8\nret i1 true\nfb:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 6\n%fn = load ptr, ptr %fp, align 8\n%rc = call i32 %fn(ptr %ar, ptr %src, i64 %sl, ptr %op, ptr %ol)\n%rok = icmp eq i32 %rc, 0\nbr i1 %rok, label %fok, label %ffail\nfok:\n%ep = load ptr, ptr %op, align 8\n%el = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %ep, i64 %el)\nret i1 true\nffail:\nret i1 false\n}\n\n")

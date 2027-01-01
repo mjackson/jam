@@ -859,15 +859,26 @@ priv fn c_json_stringify_arg(
 }
 
 priv fn c_json_calldirect_ret_shape(m: SsaModule, f: SsaFunc, obj: u64) -> Option<u64> {
+    let cur = obj
     let target_fn: Option<u64> = .None
-    for b in f.blocks {
-        for inst in b.insts {
-            if inst is .CallDirect { dst, fn_id, .. } && dst == obj {
-                target_fn = .Some(fn_id)
-                break
+    let hops: u32 = 0u32
+    while hops < 6u32 {
+        hops += 1u32
+        let stepped = false
+        for b in f.blocks {
+            for inst in b.insts {
+                if ssa_inst_def(inst) == .Some(cur) {
+                    match inst {
+                        .NewAotObject { shape_id, .. } => return .Some(shape_id),
+                        .CallDirect { fn_id, .. } => { target_fn = .Some(fn_id); stepped = true; break },
+                        .Narrow { src, .. } | .RcDup { src, .. } => { cur = src; stepped = true; break },
+                        _ => return .None,
+                    }
+                }
             }
+            if stepped || target_fn is .Some(_) { break }
         }
-        if target_fn is .Some(_) { break }
+        if target_fn is .Some(_) || !stepped { break }
     }
     let fid = target_fn ?? { return .None }
     let callee_idx: Option<u64> = .None
@@ -1485,40 +1496,60 @@ priv fn c_jp_trace_stringify_obj(
 }
 
 priv fn c_jp_resolve_producer(m: SsaModule, f: SsaFunc, obj: u64) -> Option<(u64, u64, u64)> {
-    // Returns (fn_idx_in_m, root_val, root_shape_id).
-    for b in f.blocks {
-        for inst in b.insts {
-            if inst is .NewAotObject { dst, shape_id, .. } && dst == obj {
-                for fi in 0..m.functions.len() {
-                    if m.functions[fi].id == f.id {
-                        return .Some((fi, obj, shape_id))
+    // Returns (fn_idx_in_m, root_val, root_shape_id). Unwraps `Narrow`/`RcDup` from inlining.
+    let cur = obj
+    let hops: u32 = 0u32
+    while hops < 6u32 {
+        hops += 1u32
+        let stepped = false
+        for b in f.blocks {
+            for inst in b.insts {
+                if ssa_inst_def(inst) == .Some(cur) {
+                    match inst {
+                        .Narrow { src, .. } | .RcDup { src, .. } => {
+                            cur = src
+                            stepped = true
+                            break
+                        },
+                        .NewAotObject { dst, shape_id, .. } => {
+                            for fi in 0..m.functions.len() {
+                                if m.functions[fi].id == f.id {
+                                    return .Some((fi, dst, shape_id))
+                                }
+                            }
+                            return .None
+                        },
+                        .CallDirect { fn_id, .. } => {
+                            for fi in 0..m.functions.len() {
+                                if m.functions[fi].id == fn_id {
+                                    let cf = m.functions[fi]
+                                    let nobjs: Map<u64, u64> = Map.new()
+                                    for cb in cf.blocks {
+                                        for ci in cb.insts {
+                                            if ci is .NewAotObject { dst: nd, shape_id, .. } { nobjs.insert(nd, shape_id) }
+                                        }
+                                    }
+                                    let ret_v: Option<(u64, u64)> = .None
+                                    for cb in cf.blocks {
+                                        if cb.term is .Ret { val: .Some(rv) } {
+                                            let sid = nobjs.lookup(rv) ?? { return .None }
+                                            if ret_v is .Some((_, psid)) && psid != sid { return .None }
+                                            if ret_v is .None { ret_v = .Some((rv, sid)) }
+                                        }
+                                    }
+                                    if ret_v is .Some((rv, sid)) { return .Some((fi, rv, sid)) }
+                                    return .None
+                                }
+                            }
+                            return .None
+                        },
+                        _ => return .None,
                     }
                 }
             }
-            if inst is .CallDirect { dst, fn_id, .. } && dst == obj {
-                for fi in 0..m.functions.len() {
-                    if m.functions[fi].id == fn_id {
-                        let cf = m.functions[fi]
-                        let nobjs: Map<u64, u64> = Map.new()
-                        for cb in cf.blocks {
-                            for ci in cb.insts {
-                                if ci is .NewAotObject { dst: nd, shape_id, .. } { nobjs.insert(nd, shape_id) }
-                            }
-                        }
-                        let ret_v: Option<(u64, u64)> = .None
-                        for cb in cf.blocks {
-                            if cb.term is .Ret { val: .Some(rv) } {
-                                let sid = nobjs.lookup(rv) ?? { return .None }
-                                if ret_v is .Some((_, psid)) && psid != sid { return .None }
-                                if ret_v is .None { ret_v = .Some((rv, sid)) }
-                            }
-                        }
-                        if ret_v is .Some((rv, sid)) { return .Some((fi, rv, sid)) }
-                        return .None
-                    }
-                }
-            }
+            if stepped { break }
         }
+        if !stepped { break }
     }
     .None
 }
@@ -4732,8 +4763,32 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
     for fi in 0..out.functions.len() {
         let f = out.functions[fi].clone()
         if json_safe {
+            let prev_js = plan.stats.json_specialized
+            let prev_jp = plan.stats.json_parse_specialized
             opt_codecs_json_func(out, mut f, json_intr_id, mut plan)
             opt_codecs_json_parse_func(out, mut f, json_intr_id, json_parse_intr_id, mut plan)
+            if plan.stats.json_specialized > prev_js || plan.stats.json_parse_specialized > prev_jp {
+                // Drop zero-use `global_get("JSON")` left dead by JSON.stringify/parse rewrites.
+                let (use_counts, _) = c_count_uses(f)
+                let (const_strs, _, _) = c_collect_consts_and_globals(out, f)
+                for bi in 0..f.blocks.len() {
+                    let kept: Vec<SsaInst> = []
+                    let changed_b = false
+                    for inst in f.blocks[bi].insts {
+                        let drop_it = false
+                        if inst is .IntrinsicCall { dst, intrinsic_id, args, .. }
+                            && intrinsic_id == CODEC_INTR_GLOBAL_GET
+                            && args.len() == 1u64
+                            && (use_counts.lookup(dst) ?? 0u64) == 0u64
+                            && const_strs.lookup(args[0]) == .Some("JSON")
+                        {
+                            drop_it = true
+                        }
+                        if drop_it { changed_b = true } else { kept.push(inst.clone()) }
+                    }
+                    if changed_b { f.blocks[bi].insts = move kept }
+                }
+            }
         }
         if regex_safe {
             let cap_re = cell_caps.lookup(f.id) ?? Map.new()
