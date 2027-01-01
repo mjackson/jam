@@ -67928,6 +67928,8 @@ int JS_AotIcSetLen(JSContext *ctx, JSAotIcSlot *slot, JSValueConst obj, const ch
                     const JSAotIcEntry *e = &es[i];
                     if (e->shape != p->shape) continue;
                     if (e->kind == 2u && p->prop && e->prop_idx < (uint32_t)p->shape->prop_count) {
+                        if (unlikely(js_aot_tracks_prop_mutation(ctx, p, (JSAtom)slot->atom)))
+                            js_aot_bump_proto_epoch(ctx->rt);
                         JSValue old = p->prop[e->prop_idx].u.value;
                         p->prop[e->prop_idx].u.value = JS_DupValue(ctx, val);
                         JS_FreeValue(ctx, old);
