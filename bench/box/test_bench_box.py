@@ -407,6 +407,7 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
                 "repoRoot": str(repo_root),
                 "outDir": str(Path(tempfile.gettempdir()) / "jam-test-out"),
                 "buildSimple": fake_build,
+                "ensureFrameworkDeps": lambda _sel, _root: None,
             },
         )
         self.assertEqual(len(paired), 4)
@@ -529,6 +530,178 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
         self.assertFalse(compare.is_bun_1_5("1.4.4"))
         self.assertFalse(compare.is_bun_1_5("1.3.14"))
         self.assertFalse(compare.is_bun_1_5(""))
+
+    def test_parse_micro_output_rejects_nonfinite_and_bad_iters(self) -> None:
+        exp_iters, exp_sum = http_ab.EXPECTED_MICRO_CHECKSUMS["numeric_loop"]
+        for bad_elapsed in ("NaN", "Infinity", "-Infinity", "-1.0"):
+            raw = (
+                f'{{"micro":"numeric_loop","iters":{exp_iters},'
+                f'"checksum":{exp_sum},"elapsedMs":{bad_elapsed}}}'
+            )
+            with self.assertRaises(ValueError):
+                http_ab.parse_micro_output(raw, "numeric_loop")
+        wrong_iters = json.dumps(
+            {"micro": "numeric_loop", "iters": exp_iters + 1, "checksum": 0, "elapsedMs": 1.0}
+        )
+        with self.assertRaises(ValueError):
+            http_ab.parse_micro_output(wrong_iters, "numeric_loop")
+
+    def test_ensure_framework_deps_actionable_error_and_pnpm_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "tests" / "apps" / "10-hono-router"
+            (app_dir / "src").mkdir(parents=True)
+            (app_dir / "src" / "worker.ts").write_text("", encoding="utf-8")
+
+            with mock.patch.object(http_ab.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "pnpm is required"):
+                    http_ab.ensure_framework_deps(["hono"], root)
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kw) -> mock.Mock:
+                calls.append(cmd)
+                (app_dir / "node_modules").mkdir()
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(http_ab.shutil, "which", return_value="/usr/bin/pnpm"), mock.patch.object(
+                http_ab.subprocess, "run", fake_run
+            ):
+                http_ab.ensure_framework_deps(["hono"], root)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--frozen-lockfile", calls[0])
+            self.assertIn("--ignore-scripts", calls[0])
+            self.assertIn("@jam-test/app-10-hono-router", calls[0])
+
+    def test_http_report_main_dispatches_micros_mode(self) -> None:
+        meta = {
+            "schema": 1,
+            "mode": "micros",
+            "cpu": "Test CPU",
+            "binaries": [
+                {"name": "base", "revision": "111111111111"},
+                {"name": "cand", "revision": "222222222222"},
+            ],
+            "options": {"micros": ["numeric_loop"], "runs": 1},
+        }
+        rows = [
+            {"name": "base", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 10.0},
+            {"name": "cand", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 5.0},
+        ]
+        rendered = http_report.micro_reports(meta, rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+            (d / "raw.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            (d / "summary.csv").write_text(rendered["csv"], encoding="utf-8")
+            (d / "report.md").write_text(rendered["md"], encoding="utf-8")
+            self.assertEqual(http_report.main([str(d)]), 0)
+            (d / "report.md").write_text("tampered\n", encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                http_report.main([str(d)])
+
+    def test_compare_run_micros_local_validates_golden_checksum(self) -> None:
+        bench_dir = str(Path(_BOX_DIR).resolve().parent)
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+        import compare  # noqa: E402
+
+        self.assertEqual(compare.EXPECTED_MICRO_CHECKSUMS, http_ab.EXPECTED_MICRO_CHECKSUMS)
+
+        class FakeResp:
+            status = 200
+
+            def __init__(self, payload: dict) -> None:
+                self._bytes = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._bytes
+
+        class FakeConn:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def request(self, _method: str, _path: str) -> None:
+                pass
+
+            def getresponse(self) -> FakeResp:
+                return FakeResp(self._payload)
+
+            def close(self) -> None:
+                pass
+
+        exp_iters, exp_sum = compare.EXPECTED_MICRO_CHECKSUMS["numeric_loop"]
+        bad_payload = {"micro": "numeric_loop", "iters": exp_iters, "checksum": exp_sum + 1, "elapsedMs": 1.0}
+        good_payload = {"micro": "numeric_loop", "iters": exp_iters, "checksum": exp_sum, "elapsedMs": 1.0}
+
+        def make_fake_srv(payload: dict):
+            class FakeSrv:
+                def __init__(self, *_a, **_kw) -> None:
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def wait_for_http(self, *_a, **_kw):
+                    return 200, {}, json.dumps(payload)
+
+            return FakeSrv
+
+        with mock.patch.object(compare, "MICRO_WORKLOADS", ("numeric_loop",)), \
+            mock.patch.object(compare, "BUN_BIN", ""), \
+            mock.patch.object(compare.subprocess, "check_call") as cc_mock, \
+            mock.patch.object(compare, "ManagedProcess", make_fake_srv(good_payload)), \
+            mock.patch.object(compare.http.client, "HTTPConnection", lambda *_a, **_kw: FakeConn(good_payload)):
+            res = compare.run_micros_local(runs=1)
+            self.assertEqual(res["numeric_loop"]["checksum"], exp_sum)
+            self.assertIn("timeout", cc_mock.call_args.kwargs)
+
+        with mock.patch.object(compare, "MICRO_WORKLOADS", ("numeric_loop",)), \
+            mock.patch.object(compare, "BUN_BIN", ""), \
+            mock.patch.object(compare.subprocess, "check_call"), \
+            mock.patch.object(compare, "ManagedProcess", make_fake_srv(bad_payload)):
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                compare.run_micros_local(runs=1)
+
+    def test_measure_micro_bun_aot_timeout_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            holder: dict = {}
+            orig_popen = http_ab.subprocess.Popen
+
+            def fake_popen(cmd: list[str], **kw):
+                # Silent hanging child that ignores stdout until killed.
+                proc = orig_popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=kw.get("stdin"),
+                    stdout=kw.get("stdout"),
+                    stderr=kw.get("stderr"),
+                    env=kw.get("env"),
+                )
+                holder["proc"] = proc
+                return proc
+
+            with mock.patch.object(http_ab.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(http_ab.subprocess, "Popen", fake_popen):
+                with self.assertRaises(TimeoutError):
+                    http_ab._measure_micro_bun_aot(
+                        "bun",
+                        "bun-aot",
+                        "numeric_loop",
+                        "/tmp/fake.ts",
+                        out_dir,
+                        {"warmup": 0, "runs": 1},
+                        "0",
+                        startup_timeout_sec=0.3,
+                        spawn_prefix=[],
+                    )
+            proc = holder["proc"]
+            self.assertIsNotNone(proc.poll())
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
 
 
 if __name__ == "__main__":

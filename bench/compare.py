@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -34,6 +35,15 @@ MICRO_WORKLOADS = (
     "regex_route",
     "dynamic_js",
 )
+EXPECTED_MICRO_CHECKSUMS = {
+    "numeric_loop": (2000, 1770420380),
+    "object_shape": (5000, 3784547189),
+    "json_serde": (500, 23500186),
+    "closure_hof": (500, 3375093542),
+    "ssr_string": (400, 3279398394),
+    "regex_route": (2000, 567929972),
+    "dynamic_js": (5000, 615339348),
+}
 
 JAM_BATCH_REQUESTS = 10000
 JAM_CONCURRENCY = 32
@@ -446,6 +456,27 @@ def _median(values: list[float]) -> float:
     return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
+def _validate_micro_payload(name: str, data: dict) -> tuple[int, float]:
+    if not isinstance(data, dict) or data.get("micro") != name:
+        raise RuntimeError(f"micro {name} unexpected payload: {data!r}")
+    iters = data.get("iters")
+    checksum = data.get("checksum")
+    elapsed = data.get("elapsedMs")
+    exp_iters, exp_sum = EXPECTED_MICRO_CHECKSUMS[name]
+    if type(iters) is not int or iters != exp_iters:
+        raise RuntimeError(f"micro {name} expected iters={exp_iters}, got {iters!r}")
+    if type(checksum) is not int or checksum != exp_sum:
+        raise RuntimeError(f"micro {name} checksum mismatch: expected {exp_sum}, got {checksum!r}")
+    if (
+        isinstance(elapsed, bool)
+        or not isinstance(elapsed, (int, float))
+        or not math.isfinite(elapsed)
+        or elapsed < 0
+    ):
+        raise RuntimeError(f"micro {name} invalid elapsedMs: {elapsed!r}")
+    return checksum, float(elapsed)
+
+
 def run_micros_local(runs: int = 3) -> dict:
     """Directional local runner for bench/micros/* against jam and Bun 1.5 AOT."""
     results: dict[str, dict] = {}
@@ -461,7 +492,11 @@ def run_micros_local(runs: int = 3) -> dict:
         for name in MICRO_WORKLOADS:
             entry = micro_path(name)
             jam_art = os.path.join(td, f"{name}.jam")
-            subprocess.check_call([JAM_BIN, "build", entry, "-o", jam_art], stdout=subprocess.DEVNULL)
+            subprocess.check_call(
+                [JAM_BIN, "build", entry, "-o", jam_art],
+                stdout=subprocess.DEVNULL,
+                timeout=120,
+            )
             port = free_port()
             jam_samples: list[float] = []
             checksum = None
@@ -469,17 +504,19 @@ def run_micros_local(runs: int = 3) -> dict:
                 _status, _hdrs, body = srv.wait_for_http(
                     port, "/run", timeout=10.0, poll_interval=0.005, label=f"jam {name}"
                 )
-                warmup = json.loads(body)
-                checksum = warmup["checksum"]
+                checksum, _ = _validate_micro_payload(name, json.loads(body))
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
                 try:
                     for _ in range(runs):
                         conn.request("GET", "/run")
                         resp = conn.getresponse()
-                        data = json.loads(resp.read().decode("utf-8"))
-                        if resp.status != 200 or data["checksum"] != checksum:
-                            raise RuntimeError(f"jam micro {name} validation failed: {data}")
-                        jam_samples.append(float(data["elapsedMs"]))
+                        raw = resp.read().decode("utf-8")
+                        if resp.status != 200:
+                            raise RuntimeError(f"jam micro {name} HTTP {resp.status}: {raw}")
+                        got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
+                        if got_sum != checksum:
+                            raise RuntimeError(f"jam micro {name} checksum drift: {got_sum} != {checksum}")
+                        jam_samples.append(elapsed)
                 finally:
                     conn.close()
 
@@ -498,6 +535,7 @@ def run_micros_local(runs: int = 3) -> dict:
                     [BUN_BIN, "build", "--compile", "--aot", wrapper, "--outfile", outfile],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    timeout=180,
                 )
                 b_port = free_port()
                 env = os.environ.copy()
@@ -507,20 +545,23 @@ def run_micros_local(runs: int = 3) -> dict:
                     _st, _h, b_body = bsrv.wait_for_http(
                         b_port, "/run", timeout=10.0, poll_interval=0.005, label=f"bun {name}"
                     )
-                    b_warm = json.loads(b_body)
-                    if b_warm["checksum"] != checksum:
+                    b_sum, _ = _validate_micro_payload(name, json.loads(b_body))
+                    if b_sum != checksum:
                         raise RuntimeError(
-                            f"checksum mismatch for {name}: jam={checksum} bun={b_warm['checksum']}"
+                            f"checksum mismatch for {name}: jam={checksum} bun={b_sum}"
                         )
                     conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=30.0)
                     try:
                         for _ in range(runs):
                             conn.request("GET", "/run")
                             resp = conn.getresponse()
-                            data = json.loads(resp.read().decode("utf-8"))
-                            if resp.status != 200 or data["checksum"] != checksum:
-                                raise RuntimeError(f"bun micro {name} validation failed: {data}")
-                            b_samples.append(float(data["elapsedMs"]))
+                            raw = resp.read().decode("utf-8")
+                            if resp.status != 200:
+                                raise RuntimeError(f"bun micro {name} HTTP {resp.status}: {raw}")
+                            got_sum, elapsed = _validate_micro_payload(name, json.loads(raw))
+                            if got_sum != checksum:
+                                raise RuntimeError(f"bun micro {name} checksum drift: {got_sum} != {checksum}")
+                            b_samples.append(elapsed)
                     finally:
                         conn.close()
                 bun_med = _median(b_samples)

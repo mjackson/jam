@@ -10,10 +10,12 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -66,6 +68,11 @@ FRAMEWORK_WORKLOADS: dict[str, str] = {
     "hono": "tests/apps/10-hono-router/src/worker.ts",
     "zod": "tests/apps/04-zod-validation/src/worker.ts",
     "preact_ssr": "tests/apps/06-preact-ssr/src/worker.tsx",
+}
+FRAMEWORK_PACKAGES: dict[str, str] = {
+    "hono": "@jam-test/app-10-hono-router",
+    "zod": "@jam-test/app-04-zod-validation",
+    "preact_ssr": "@jam-test/app-06-preact-ssr",
 }
 MICRO_WORKLOADS: tuple[str, ...] = (
     "numeric_loop",
@@ -241,7 +248,12 @@ def micro_entry_path(name: str, bench_dir: Path) -> Path:
     return (bench_dir / "micros" / f"{name}{ext}").resolve()
 
 
-def parse_micro_output(text: str, expected_micro: str | None = None) -> dict[str, Any]:
+def parse_micro_output(
+    text: str,
+    expected_micro: str | None = None,
+    *,
+    strict_iters: bool = True,
+) -> dict[str, Any]:
     """Parse and validate a microbenchmark JSON response."""
     data = json.loads(text)
     if not isinstance(data, dict):
@@ -261,10 +273,19 @@ def parse_micro_output(text: str, expected_micro: str | None = None) -> dict[str
         raise ValueError(f"invalid iters: {iters!r}")
     if type(checksum) is not int or checksum < 0:
         raise ValueError(f"invalid checksum: {checksum!r}")
-    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed < 0:
+    if (
+        isinstance(elapsed, bool)
+        or not isinstance(elapsed, (int, float))
+        or not math.isfinite(elapsed)
+        or elapsed < 0
+    ):
         raise ValueError(f"invalid elapsedMs: {elapsed!r}")
     if micro in EXPECTED_MICRO_CHECKSUMS:
         exp_iters, exp_sum = EXPECTED_MICRO_CHECKSUMS[micro]
+        if strict_iters and iters != exp_iters:
+            raise ValueError(
+                f"microbenchmark {micro} expected iters={exp_iters}, got {iters}"
+            )
         if iters == exp_iters and checksum != exp_sum:
             raise AssertionError(
                 f"microbenchmark {micro} checksum mismatch: expected {exp_sum}, got {checksum}"
@@ -524,6 +545,37 @@ def pair_route_artifacts(
     return paired
 
 
+def ensure_framework_deps(selected: list[str], repo_root: Path) -> None:
+    """Install node_modules via frozen pnpm lockfile for any selected framework apps."""
+    missing = [
+        name
+        for name in selected
+        if name in FRAMEWORK_WORKLOADS
+        and not (repo_root / FRAMEWORK_WORKLOADS[name]).parents[1].joinpath("node_modules").is_dir()
+    ]
+    if not missing:
+        return
+    pnpm_bin = shutil.which("pnpm")
+    if not pnpm_bin:
+        raise RuntimeError(
+            f"pnpm is required to install dependencies for framework workload(s) "
+            f"{', '.join(missing)} from pnpm-lock.yaml; install pnpm or exclude them via --workloads"
+        )
+    cmd = [pnpm_bin, "--dir", str(repo_root), "install", "--frozen-lockfile", "--ignore-scripts"]
+    for name in missing:
+        cmd.extend(["--filter", FRAMEWORK_PACKAGES[name]])
+    subprocess.run(cmd, check=True, timeout=180)
+    still_missing = [
+        name
+        for name in missing
+        if not (repo_root / FRAMEWORK_WORKLOADS[name]).parents[1].joinpath("node_modules").is_dir()
+    ]
+    if still_missing:
+        raise RuntimeError(
+            f"pnpm install completed but node_modules is still missing for: {', '.join(still_missing)}"
+        )
+
+
 def prepare_workloads(
     selected: list[str],
     bin_names: list[str],
@@ -537,6 +589,8 @@ def prepare_workloads(
     repo_root = Path(d.get("repoRoot", bench_dir.parent)).resolve()
     out_dir = Path(d.get("outDir", bench_dir / "results")).resolve()
     compiler_for = d.get("compilerFor", lambda bin_name: str(Path("bins", bin_name).resolve()))
+    ensure_deps = d.get("ensureFrameworkDeps", ensure_framework_deps)
+    ensure_deps(selected, repo_root)
 
     def default_build(compiler: str, entry_path: str, artifact: str) -> str:
         Path(artifact).parent.mkdir(parents=True, exist_ok=True)
@@ -993,6 +1047,10 @@ def _measure_micro_bun_aot(
     out_dir: Path,
     opts: dict[str, Any],
     server_mask: str,
+    *,
+    startup_timeout_sec: float = 15.0,
+    build_timeout_sec: float = 180.0,
+    spawn_prefix: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     wrapper = out_dir / f"{micro}-bun-aot.ts"
     outfile = out_dir / f"{micro}-bun-aot-bin"
@@ -1003,40 +1061,87 @@ def _measure_micro_bun_aot(
         'console.log("bun listening on http://127.0.0.1:" + srv.port);\n',
         encoding="utf-8",
     )
-    run_checked(bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile)), inherit_stderr=True)
+    subprocess.run(
+        bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile)),
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=build_timeout_sec,
+    )
     port = free_port()
     env = os.environ.copy()
     env["PORT"] = str(port)
-    proc = subprocess.Popen(
-        ["taskset", "-c", server_mask, str(outfile)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
+    prefix = ["taskset", "-c", server_mask] if spawn_prefix is None else spawn_prefix
+
+    abort_event = threading.Event()
+    abort_lock = threading.Lock()
+    abort_state: dict[str, Any] = {"reason": None}
+    child_holder: dict[str, subprocess.Popen[bytes] | None] = {"proc": None}
+
+    def _trigger_abort(reason: str) -> None:
+        with abort_lock:
+            if abort_state["reason"] is None:
+                abort_state["reason"] = reason
+        abort_event.set()
+        _kill_process(child_holder["proc"])
+
+    registered = _register_abort(_trigger_abort)
+    proc: subprocess.Popen[bytes] | None = None
     err_state: dict[str, Any] = {"stderr": ""}
     err_lock = threading.Lock()
-    err_thread = threading.Thread(
-        target=_drain_stderr, args=(proc.stderr, err_state, err_lock), daemon=True
-    )
-    err_thread.start()
+    err_thread: threading.Thread | None = None
     out_thread: threading.Thread | None = None
     try:
+        proc = subprocess.Popen(
+            [*prefix, str(outfile)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        child_holder["proc"] = proc
+        if abort_event.is_set():
+            _kill_process(proc)
         assert proc.stdout is not None
-        deadline = time.monotonic() + 15.0
+        assert proc.stderr is not None
+        err_thread = threading.Thread(
+            target=_drain_stderr, args=(proc.stderr, err_state, err_lock), daemon=True
+        )
+        err_thread.start()
+
+        deadline = time.monotonic() + startup_timeout_sec
         address: str | None = None
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-            if not line:
+        stdout_fd = proc.stdout.fileno()
+        pending = b""
+        while not abort_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            readable, _, _ = select.select([stdout_fd], [], [], min(remaining, 0.1))
+            if not readable:
                 if proc.poll() is not None:
                     break
                 continue
-            if line.startswith("bun listening on http://127.0.0.1:"):
-                address = line.split("bun listening on ", 1)[1].strip()
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                break
+            pending += chunk
+            while b"\n" in pending:
+                raw_line, pending = pending.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("bun listening on http://127.0.0.1:"):
+                    address = line.split("bun listening on ", 1)[1].strip()
+                    break
+            if address is not None:
                 break
         if address is None:
+            if abort_event.is_set():
+                raise RuntimeError(abort_state["reason"] or "benchmark interrupted")
             with err_lock:
                 tail = err_state["stderr"]
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"bun AOT comparator timed out after {startup_timeout_sec}s for {micro}: {tail}"
+                )
             raise RuntimeError(f"bun AOT comparator failed to start for {micro}: {tail}")
         out_thread = threading.Thread(
             target=_drain_stdout, args=(proc.stdout,), daemon=True
@@ -1044,12 +1149,16 @@ def _measure_micro_bun_aot(
         out_thread.start()
         url = address + "/run"
         for _ in range(opts["warmup"]):
+            if abort_event.is_set():
+                raise RuntimeError(abort_state["reason"] or "benchmark interrupted")
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"bun micro {micro} warmup HTTP {status}")
             parse_micro_output(body, micro)
         rows: list[dict[str, Any]] = []
         for run_idx in range(opts["runs"]):
+            if abort_event.is_set():
+                raise RuntimeError(abort_state["reason"] or "benchmark interrupted")
             status, body = _http_get_no_redirect(url, timeout_sec=30.0)
             if status != 200:
                 raise AssertionError(f"bun micro {micro} run {run_idx} HTTP {status}")
@@ -1057,13 +1166,22 @@ def _measure_micro_bun_aot(
             rows.append({"name": comp_name, "run": run_idx, **parsed})
         return rows
     finally:
-        _kill_process(proc)
-        proc.wait()
-        if out_thread is not None:
-            out_thread.join(timeout=1.0)
-        elif proc.stdout is not None and not proc.stdout.closed:
-            proc.stdout.close()
-        err_thread.join(timeout=1.0)
+        if proc is not None:
+            _kill_process(proc)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                _kill_process(proc)
+                proc.wait()
+            if out_thread is not None:
+                out_thread.join(timeout=1.0)
+            if err_thread is not None:
+                err_thread.join(timeout=1.0)
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr is not None and not proc.stderr.closed:
+                proc.stderr.close()
+        _unregister_abort(_trigger_abort, registered)
 
 
 def run_micros(argv: list[str]) -> int:

@@ -547,7 +547,7 @@ def main(argv: list[str]) -> int:
     raw_text = (result_dir / "raw.jsonl").read_text(encoding="utf-8").strip()
     rows = [json.loads(line) for line in raw_text.split("\n")] if raw_text else []
     meta = json.loads((result_dir / "metadata.json").read_text(encoding="utf-8"))
-    result = reports(meta, rows)
+    result = micro_reports(meta, rows) if meta.get("mode") == "micros" else reports(meta, rows)
     expected_csv = (result_dir / "summary.csv").read_text(encoding="utf-8")
     expected_md = (result_dir / "report.md").read_text(encoding="utf-8")
     if result["csv"] != expected_csv:
