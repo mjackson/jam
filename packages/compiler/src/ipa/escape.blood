@@ -211,6 +211,7 @@ priv struct EscFnWork {
     ret_field_args: Vec<u64>
     ret_store_args: Vec<u32>
     field_map: Map<u64, u64>
+    field_owner: Map<u64, u64>
     obj_fields: Map<u64, Vec<EscFieldSlot>>
     field_objs: Vec<u64>
     node_shape: Map<u64, u64>
@@ -355,6 +356,7 @@ priv fn ipa_esc_ensure_field(mut w: EscFnWork, obj: u64, field_idx: u32) -> u64 
     }
     let n = ipa_esc_new_node(mut w)
     w.field_map.insert(key, n)
+    w.field_owner.insert(n, obj)
     if slots.is_empty() {
         w.field_objs.push(obj)
     }
@@ -362,6 +364,24 @@ priv fn ipa_esc_ensure_field(mut w: EscFnWork, obj: u64, field_idx: u32) -> u64 
     next.push(EscFieldSlot { field_idx, node: n })
     w.obj_fields.insert(obj, move next)
     n
+}
+
+priv fn ipa_esc_merge_shape(mut w: EscFnWork, src: u64, dst: u64) -> bool {
+    if w.node_shape.lookup(src) is .Some(s) {
+        match w.node_shape.lookup(dst) {
+            .Some(prev) => {
+                if prev != s && !w.dyn_container.contains(dst) {
+                    let _ = w.dyn_container.insert(dst)
+                    return true
+                }
+            },
+            .None => {
+                w.node_shape.insert(dst, s)
+                return true
+            },
+        }
+    }
+    false
 }
 
 priv fn ipa_esc_record_shape(mut w: EscFnWork, obj: u64, shape_id: u64) {
@@ -569,6 +589,7 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
         ret_field_args: [],
         ret_store_args: [],
         field_map: Map.new(),
+        field_owner: Map.new(),
         obj_fields: Map.new(),
         field_objs: [],
         node_shape: Map.new(),
@@ -940,8 +961,11 @@ priv fn ipa_esc_sync_field_pair(mut w: EscFnWork, a: u64, b: u64) -> bool {
 
 priv fn ipa_esc_link_alias_fields(mut w: EscFnWork, src: u64, dst: u64) -> bool {
     let changed = false
+    if ipa_esc_merge_shape(mut w, src, dst) {
+        changed = true
+    }
     if w.dyn_container.contains(src) && !w.dyn_container.contains(dst) {
-        w.dyn_container.insert(dst)
+        let _ = w.dyn_container.insert(dst)
         changed = true
     }
     if w.obj_fields.lookup(src) is .Some(slots) {
@@ -1003,12 +1027,17 @@ priv fn ipa_esc_propagate_intra(mut w: EscFnWork) -> bool {
 
         // 2b. Field-sensitive object -> field propagation.
         //     - If an object reference itself escapes, ALL of its fields escape.
+        //     - If an object's container-level content_esc/loaded_esc is raised
+        //       (e.g. external param `g` passed to `put(g, local)`), propagate down
+        //       to ALL of its fields.
         //     - If an object also has dynamic/coarse access, link its coarse
         //       content_esc/loaded_esc symmetrically with all of its fields.
         let n_fobjs = w.field_objs.len()
         for oi in 0..n_fobjs {
             let obj = w.field_objs[oi]
             let o_val = w.val_esc[obj]
+            let o_cnt = w.content_esc[obj]
+            let o_lod = w.loaded_esc[obj]
             let is_dyn = w.dyn_container.contains(obj)
             if w.obj_fields.lookup(obj) is .Some(slots) {
                 let sc = slots.clone()
@@ -1016,6 +1045,16 @@ priv fn ipa_esc_propagate_intra(mut w: EscFnWork) -> bool {
                     let fn_idx = sl.node
                     if o_val > 0u8 {
                         if ipa_esc_raise_val(mut w, fn_idx, o_val, w.reason_tag[obj]) {
+                            local_changed = true
+                        }
+                    }
+                    if o_cnt > 0u8 {
+                        if ipa_esc_raise_content(mut w, fn_idx, o_cnt) {
+                            local_changed = true
+                        }
+                    }
+                    if o_lod > 0u8 {
+                        if ipa_esc_raise_loaded(mut w, fn_idx, o_lod) {
                             local_changed = true
                         }
                     }
@@ -1214,27 +1253,39 @@ priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
                         }
                     }
                 }
+                if w.field_owner.lookup(cur) is .Some(owner) {
+                    if !seen[owner] {
+                        seen[owner] = true
+                        queue.push(owner)
+                    }
+                }
             }
             if ipa_esc_hits_ret(w, seen) {
                 if ipa_esc_add_unique_u32(mut w.ret_escapes_arg, p_u32) {
                     changed = true
                 }
-                // Check whether `start` reaches ret purely by being stored into a returned container
-                // vs a dynamic/multi-hop load (conservative fallback to ret_direct_args).
-                if has_dyn_p || !saw_field_ret {
-                    let stored_only = !has_dyn_p && for e in w.store_edges {
-                        if e.to < alias_seen.len() && alias_seen[e.to] {
-                            let cseen = ipa_esc_alias_closure(w, e.from)
-                            if ipa_esc_hits_ret(w, cseen) {
-                                break true
+                // Check independently whether `start` is stored into a returned container
+                // (`wrap(p) { return { y: p } }`) or escapes through a non-field path.
+                // Never skip these just because the same param also hit `ret_field_args`.
+                let stored_into_ret = false
+                for e in w.store_edges {
+                    if e.to < alias_seen.len() && alias_seen[e.to] {
+                        let cseen = ipa_esc_alias_closure(w, e.from)
+                        if ipa_esc_hits_ret(w, cseen) {
+                            stored_into_ret = true
+                        } else if w.field_owner.lookup(e.from) is .Some(owner) {
+                            let oseen = ipa_esc_alias_closure(w, owner)
+                            if ipa_esc_hits_ret(w, oseen) {
+                                stored_into_ret = true
                             }
                         }
-                    } else { false }
-                    if stored_only {
-                        if ipa_esc_add_unique_u32(mut w.ret_store_args, p_u32) { changed = true }
-                    } else {
-                        if ipa_esc_add_unique_u32(mut w.ret_direct_args, p_u32) { changed = true }
                     }
+                }
+                if stored_into_ret {
+                    if ipa_esc_add_unique_u32(mut w.ret_store_args, p_u32) { changed = true }
+                }
+                if has_dyn_p || (!saw_field_ret && !stored_into_ret) {
+                    if ipa_esc_add_unique_u32(mut w.ret_direct_args, p_u32) { changed = true }
                 }
             }
         }
@@ -1349,17 +1400,63 @@ pub fn ipa_analyze_escape_with_catalog(m: SsaModule, catalog: Option<IntrinsicCa
                                         changed = true
                                     }
                                 }
+                                // Propagate shape_id across caller/callee boundary; conflicting shapes fall back to dyn_container.
+                                if works[cfi].node_shape.lookup(pidx) is .Some(ps) {
+                                    match works[fi].node_shape.lookup(aidx) {
+                                        .Some(prev) => {
+                                            if prev != ps && !works[fi].dyn_container.contains(aidx) {
+                                                let _ = works[fi].dyn_container.insert(aidx)
+                                                changed = true
+                                            }
+                                        },
+                                        .None => {
+                                            works[fi].node_shape.insert(aidx, ps)
+                                            changed = true
+                                        },
+                                    }
+                                }
+                                if works[fi].node_shape.lookup(aidx) is .Some(ash) {
+                                    match works[cfi].node_shape.lookup(pidx) {
+                                        .Some(prev) => {
+                                            if prev != ash && !works[cfi].dyn_container.contains(pidx) {
+                                                let _ = works[cfi].dyn_container.insert(pidx)
+                                                changed = true
+                                            }
+                                        },
+                                        .None => {
+                                            works[cfi].node_shape.insert(pidx, ash)
+                                            changed = true
+                                        },
+                                    }
+                                }
                                 // Field-sensitive arg <-> param propagation.
                                 if works[cfi].dyn_container.contains(pidx) {
                                     if !works[fi].dyn_container.contains(aidx) {
-                                        works[fi].dyn_container.insert(aidx)
+                                        let _ = works[fi].dyn_container.insert(aidx)
                                         changed = true
                                     }
                                 }
                                 if works[fi].dyn_container.contains(aidx) {
                                     if !works[cfi].dyn_container.contains(pidx) {
-                                        works[cfi].dyn_container.insert(pidx)
+                                        let _ = works[cfi].dyn_container.insert(pidx)
                                         changed = true
+                                    }
+                                }
+                                // If caller passes a value whose container contents/loaded values escape
+                                // (e.g. an external param `g` in `put(g, local)`), propagate to all callee field slots.
+                                if works[fi].val_esc[aidx] > 0u8 || works[fi].content_esc[aidx] > 0u8 {
+                                    if works[cfi].obj_fields.lookup(pidx) is .Some(pslots_e) {
+                                        let pse = pslots_e.clone()
+                                        let ac_max = if works[fi].val_esc[aidx] > works[fi].content_esc[aidx] {
+                                            works[fi].val_esc[aidx]
+                                        } else {
+                                            works[fi].content_esc[aidx]
+                                        }
+                                        for sl in pse {
+                                            if ipa_esc_raise_content(mut works[cfi], sl.node, ac_max) {
+                                                changed = true
+                                            }
+                                        }
                                     }
                                 }
                                 if works[cfi].obj_fields.lookup(pidx) is .Some(pslots) {
@@ -1452,6 +1549,12 @@ pub fn ipa_analyze_escape_with_catalog(m: SsaModule, catalog: Option<IntrinsicCa
                             let ra = rai.to_u64()
                             if ra < args.len() {
                                 let aidx = args[ra]
+                                // Mark returned container coarse so field-sensitive reads on caller's
+                                // return value (e.g. `global = wrap(local).y`) propagate back to `aidx`.
+                                if !works[fi].dyn_container.contains(didx) {
+                                    let _ = works[fi].dyn_container.insert(didx)
+                                    changed = true
+                                }
                                 if ipa_esc_add_unique_dir_edge(mut works[fi].store_edges, didx, aidx) {
                                     changed = true
                                 }

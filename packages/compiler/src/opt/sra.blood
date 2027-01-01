@@ -33,7 +33,7 @@ pub fn opt_sra_empty_stats() -> OptSraStats {
 
 priv const OPT_SRA_MAX_FIELDS: u64 = 8u64
 
-priv fn opt_sra_has_suspend_or_eval(f: SsaFunc) -> bool {
+fn opt_has_suspend_or_eval(f: SsaFunc) -> bool {
     if f.is_async || f.is_generator { return true }
     for b in f.blocks {
         for inst in b.insts {
@@ -57,9 +57,28 @@ priv fn opt_sra_lookup_esc(esc_db: EscapeDb, fn_id: u64, val_id: u64) -> Option<
 priv fn opt_sra_tv_compat(tbl: SsaTypeTable, src: SsaTypedVal, dst: SsaTypedVal) -> bool {
     if !ssa_prov_at_least(src.prov, dst.prov) { return false }
     if !ssa_is_subtype(tbl, src.ty, dst.ty) { return false }
-    if dst.rc == .Owned && src.rc == .Borrowed { return false }
+    if dst.rc == .Owned && src.rc != .Owned { return false }
     if dst.rc == .Unboxed && src.rc != .Unboxed { return false }
     true
+}
+
+priv fn opt_sra_val_use_count(f: SsaFunc, target: u64) -> u64 {
+    let n: u64 = 0u64
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                if u == target { n += 1u64 }
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if u == target { n += 1u64 }
+        }
+    }
+    n
 }
 
 priv fn opt_sra_collect_val_tv(f: SsaFunc) -> Map<u64, SsaTypedVal> {
@@ -93,9 +112,10 @@ priv fn opt_sra_collect_rc_uses(f: SsaFunc) -> (Set<u64>, Set<u64>) {
 }
 
 /// Build the pure same-shape `Narrow` alias set rooted at `obj_dst`.
-/// Returns `(aliases, pure_narrow_defs)`.
-priv fn opt_sra_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>, Set<u64>) {
+/// Returns `(aliases, alias_list, pure_narrow_defs)`.
+fn opt_obj_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>, Vec<u64>, Set<u64>) {
     let aliases: Set<u64> = Set.new()
+    let alias_list: Vec<u64> = [obj_dst]
     let narrows: Set<u64> = Set.new()
     aliases.insert(obj_dst)
     let expected: SsaType = .Shape { shape_id }
@@ -109,6 +129,7 @@ priv fn opt_sra_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>,
                         && aliases.contains(src) && !aliases.contains(dst)
                     {
                         aliases.insert(dst)
+                        alias_list.push(dst)
                         narrows.insert(dst)
                         changed = true
                     }
@@ -116,7 +137,7 @@ priv fn opt_sra_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>,
             }
         }
     }
-    (move aliases, move narrows)
+    (move aliases, move alias_list, move narrows)
 }
 
 /// Verify that EVERY use of any value in `aliases` is strictly a matching
@@ -268,8 +289,10 @@ priv fn opt_sra_try_single_block(
                 let stv = val_tv.lookup(sv) ?? dyn_tv
                 if stv.rc == .Unboxed && rc_frees.contains(dst) { return false }
                 if stv.rc == .Unboxed && rc_dups.contains(dst) { return false }
-                if stv.rc == .Owned && rc_frees.contains(dst) {
-                    if owned_freed_once.contains(sv) || rc_frees.contains(sv) {
+                if stv.rc == .Owned && (rc_frees.contains(dst) || rc_dups.contains(dst)) {
+                    // Reject if `sv` is also freed, freed twice via another FieldGet, or still
+                    // referenced anywhere outside the single FieldSet (prevents UAF / double-free).
+                    if owned_freed_once.contains(sv) || rc_frees.contains(sv) || opt_sra_val_use_count(f, sv) > 1u64 {
                         return false
                     }
                     owned_freed_once.insert(sv)
@@ -312,11 +335,11 @@ priv fn opt_sra_try_single_block(
 }
 
 priv fn opt_sra_field_default_tv(kind_tag: u8) -> Option<SsaTypedVal> {
+    // Multi-block SRA only promotes unboxed primitive scalar fields (zero RC ops).
     match kind_tag {
         0u8 => .Some(SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }),
         1u8 => .Some(SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }),
         2u8 => .Some(SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }),
-        4u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
         _ => .None,
     }
 }
@@ -327,7 +350,6 @@ priv fn opt_sra_emit_default_const(mut f: SsaFunc, mut out: Vec<SsaInst>, kind_t
         0u8 => out.push(.ConstBool { dst: v, val: false }),
         1u8 => out.push(.ConstI32 { dst: v, val: 0 }),
         2u8 => out.push(.ConstF64 { dst: v, val: 0.0 }),
-        4u8 => out.push(.ConstUndef { dst: v }),
         _ => return .None,
     }
     .Some(v)
@@ -355,7 +377,6 @@ priv fn opt_sra_try_multi_block(
 
     // Reject if def_bi or any FieldGet/FieldSet crosses an unwind-edge block to preserve exact catch/finally state.
     if !cfg.exc_preds[def_bi].is_empty() || cfg.in_unwind_region[def_bi] { return false }
-    let set_bbs: Map<u32, Vec<u64>> = Map.new()
     for bi in 0u64..f.blocks.len() {
         for inst in f.blocks[bi].insts {
             if inst is .FieldSet { obj, field_idx, val, .. } && aliases.contains(obj) {
@@ -363,10 +384,6 @@ priv fn opt_sra_try_multi_block(
                 let ftv = opt_sra_field_default_tv(sh.fields[field_idx.to_u64()].kind_tag) ?? { return false }
                 let vtv = val_tv.lookup(val) ?? dyn_tv
                 if !opt_sra_tv_compat(tbl, vtv, ftv) { return false }
-                let prev = set_bbs.lookup(field_idx) ?? []
-                let nxt = prev.clone()
-                nxt.push(bi)
-                set_bbs.insert(field_idx, move nxt)
             }
             if inst is .FieldGet { dst, obj, field_idx, tv, .. } && aliases.contains(obj) {
                 if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return false }
@@ -433,7 +450,6 @@ priv fn opt_sra_try_multi_block(
         f.blocks[bi].insts = move out_insts
     }
     let _ = def_bi
-    let _ = set_bbs
     stats.objects_scalarized += 1u64
     stats.fields_promoted += touched.len()
     stats.loads_eliminated += n_gets
@@ -485,7 +501,7 @@ priv fn opt_sra_transform_func(
     if esc_db.fn_summaries.lookup(f.id) is .None {
         return (move f, false)
     }
-    if opt_sra_has_suspend_or_eval(f) {
+    if opt_has_suspend_or_eval(f) {
         return (move f, false)
     }
 
@@ -514,7 +530,7 @@ priv fn opt_sra_transform_func(
         let (rc_frees, rc_dups) = opt_sra_collect_rc_uses(f)
         let cfg_opt: Option<OptCfg> = .None
         for (def_bi, dst, shape_id) in cands {
-            let (aliases, narrows) = opt_sra_alias_set(f, dst, shape_id)
+            let (aliases, _, narrows) = opt_obj_alias_set(f, dst, shape_id)
             let (ok, single_bb, _, _, touched) = opt_sra_check_uses(m, f, def_bi, shape_id, aliases, narrows)
             if !ok { continue }
             if single_bb {

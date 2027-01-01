@@ -523,53 +523,15 @@ fn opt_col_module_has_heap_aot_obj(m: SsaModule) -> bool {
     false
 }
 
-priv fn opt_col_has_suspend_or_eval(f: SsaFunc) -> bool {
-    if f.is_async || f.is_generator { return true }
-    for b in f.blocks {
-        for inst in b.insts {
-            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } | .EvalDynamic { .. } {
-                return true
-            }
-        }
-    }
-    false
-}
-
 priv fn opt_col_shape_field_tv(kind_tag: u8) -> Option<SsaTypedVal> {
+    // Only unboxed plain field kinds (zero RC duplication required on lazy materialization).
     match kind_tag {
         0u8 => .Some(SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }),
         1u8 => .Some(SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }),
         2u8 => .Some(SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }),
         3u8 => .Some(SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed }),
-        4u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
-        5u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
         _ => .None,
     }
-}
-
-priv fn opt_col_obj_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>, Vec<u64>) {
-    let aliases: Set<u64> = Set.new()
-    let alias_list: Vec<u64> = [obj_dst]
-    aliases.insert(obj_dst)
-    let expected: SsaType = .Shape { shape_id }
-    let changed = true
-    while changed {
-        changed = false
-        for b in f.blocks {
-            for inst in b.insts {
-                if inst is .Narrow { dst, src, guard, tv } {
-                    if guard is .None && tv.prov == .Proven && tv.ty == expected
-                        && aliases.contains(src) && !aliases.contains(dst)
-                    {
-                        aliases.insert(dst)
-                        alias_list.push(dst)
-                        changed = true
-                    }
-                }
-            }
-        }
-    }
-    (move aliases, move alias_list)
 }
 
 fn opt_col_lower_arena_objects(
@@ -578,7 +540,7 @@ fn opt_col_lower_arena_objects(
     esc_db: EscapeDb,
     mut stats: OptCollectionsStats,
 ) {
-    if opt_col_has_suspend_or_eval(f) { return }
+    if opt_has_suspend_or_eval(f) { return }
     let cands: Vec<(u64, u64, u64, u64)> = [] // (def_bi, def_ii, dst, shape_id)
     for bi in 0u64..f.blocks.len() {
         for ii in 0u64..f.blocks[bi].insts.len() {
@@ -611,7 +573,7 @@ fn opt_col_lower_arena_objects(
         } else { true }
         if !layout_ok { continue }
 
-        let (aliases, alias_list) = opt_col_obj_alias_set(f, obj_dst, shape_id)
+        let (aliases, alias_list, _) = opt_obj_alias_set(f, obj_dst, shape_id)
         let pure_ok = true
         let field_ops: u64 = 0u64
         let mat_sites: Vec<(u64, u64)> = [] // (bi, ii) of conditional boundary uses
@@ -708,11 +670,22 @@ fn opt_col_lower_arena_objects(
         if !pure_ok && mat_term_ok && field_ops > 0u64 && mat_sites.len() == 1u64
             && def_written.len() == nfields && nfields <= 8u64
         {
-            let all_plain = for fd in sh.fields {
-                if fd.kind_tag == 5u8 { break false }
+            // Only allow lazy materialization at a strictly final escaping `Ret` outside any loop
+            // with zero subsequent/post-materialization field accesses (zero arena/heap divergence).
+            let all_unboxed_plain = for fd in sh.fields {
+                if fd.kind_tag > 3u8 { break false }
             } else { true }
-            if !all_plain { continue }
+            if !all_unboxed_plain { continue }
             let (mbi, mii) = mat_sites[0]
+            if mii != f.blocks[mbi].insts.len() { continue }
+            let has_mbi_field_op = for inst in f.blocks[mbi].insts {
+                let is_fop = match inst {
+                    .FieldGet { obj, .. } | .FieldSet { obj, .. } => aliases.contains(obj),
+                    _ => false,
+                }
+                if is_fop { break true }
+            } else { false }
+            if has_mbi_field_op { continue }
             let c = match cfg {
                 .Some(cc) => cc,
                 .None => {
@@ -721,14 +694,15 @@ fn opt_col_lower_arena_objects(
                     cc
                 },
             }
-            // Reject if mbi is unreachable, doesn't have def_bi as strict dom, or is a loop header/latch.
+            // Reject if mbi is unreachable, doesn't have def_bi as strict dom, has exc preds, or lies in ANY natural loop.
             if !c.reachable[mbi] || !opt_cfg_sdom_has(c, mbi, def_bi) || !c.exc_preds[mbi].is_empty() {
                 continue
             }
-            let in_cycle = for s in c.succs[mbi] {
-                if opt_cfg_dom_has(c, mbi, s) { break true }
+            let loops = opt_cfg_find_natural_loops(c)
+            let in_any_loop = for lp in loops {
+                if lp.body_set.contains(mbi) { break true }
             } else { false }
-            if in_cycle { continue }
+            if in_any_loop { continue }
             // Require def_bi to terminate with a CondBr so mbi is strictly conditional.
             if !(f.blocks[def_bi].term is .CondBr { .. }) { continue }
 
@@ -859,15 +833,44 @@ priv fn opt_col_rewrite_edge_args(
     }
 }
 
+priv fn opt_col_arena_arr_pure(f: SsaFunc, arr_val: u64, iter_init_val: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ArrayGet { idx, .. } => { if idx == arr_val { return false } },
+                .ArraySet { idx, val, .. } => { if idx == arr_val || val == arr_val { return false } },
+                .ArrayPush { val, .. } => { if val == arr_val { return false } },
+                .ArrayLen { .. } => {},
+                .IterInit { dst, src, is_async: false } if dst == iter_init_val && src == arr_val => {},
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if u == arr_val { return false }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if u == arr_val { return false }
+        }
+    }
+    true
+}
+
 fn opt_col_eliminate_for_of(
-    m: SsaModule,
+    strings: Vec<str>,
+    fn_is_ext: bool,
     mut f: SsaFunc,
     len_nid: u64,
     al: AlwaysLockedBuiltins,
+    mut next_ic_site: u32,
     mut stats: OptCollectionsStats,
 ) {
-    if opt_col_has_suspend_or_eval(f) { return }
-    let arr_proto_locked = ipa_is_builtin_always_locked(al, "Array.prototype")
+    if opt_has_suspend_or_eval(f) { return }
+    let arr_proto_locked = ipa_is_builtin_always_locked(al, "Array.prototype") && aopt_has_obj_proto_epoch_guard()
 
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let arena_arrays: Set<u64> = Set.new()
@@ -937,11 +940,14 @@ fn opt_col_eliminate_for_of(
             _ => continue,
         }
 
-        // Receiver must be a proven RequestArena Array OR a proven boxed Array under AlwaysLockedBuiltins.
+        // Receiver must be a pure RequestArena Array (no prototype/own props) OR a proven boxed
+        // Array in a non-entry function under AlwaysLockedBuiltins + ABI proto_epoch_ptr guard.
         let is_arena = arena_arrays.contains(iterable)
         let itv = val_tv.lookup(iterable) ?? dyn_tv
-        if !is_arena {
-            if !(arr_proto_locked && itv.prov == .Proven && itv.ty is .Array { .. }) {
+        if is_arena {
+            if !opt_col_arena_arr_pure(f, iterable, iter_val) { continue }
+        } else {
+            if !(arr_proto_locked && !fn_is_ext && itv.prov == .Proven && itv.ty is .Array { .. }) {
                 continue
             }
         }
@@ -971,8 +977,8 @@ fn opt_col_eliminate_for_of(
             _ => continue,
         }
         hi += 1u64
-        let (done_val, done_site) = match hinsts[hi] {
-            .IcGet { dst, site_id, obj, name_id, .. } if obj == raw_step && name_id < m.strings.len() && m.strings[name_id] == "done" => (dst, site_id),
+        let (done_val, _) = match hinsts[hi] {
+            .IcGet { dst, site_id, obj, name_id, .. } if obj == raw_step && name_id < strings.len() && strings[name_id] == "done" => (dst, site_id),
             _ => continue,
         }
         hi += 1u64
@@ -993,9 +999,13 @@ fn opt_col_eliminate_for_of(
             .None => continue,
         }
         if body_bi == pre_bi || body_bi == hdr_bi || f.blocks[body_bi].insts.is_empty() { continue }
-        let (bound_v, val_site, bound_tv) = match f.blocks[body_bi].insts[0] {
+        // Require body_bi to have a single normal predecessor (hdr_bi) and no exception preds.
+        if cfg.norm_preds[body_bi].len() != 1u64 || cfg.norm_preds[body_bi][0] != hdr_bi || !cfg.exc_preds[body_bi].is_empty() {
+            continue
+        }
+        let (bound_v, _, bound_tv) = match f.blocks[body_bi].insts[0] {
             .IcGet { dst, site_id, obj, name_id, tv }
-                if obj == raw_step && name_id < m.strings.len() && m.strings[name_id] == "value" => (dst, site_id, tv),
+                if obj == raw_step && name_id < strings.len() && strings[name_id] == "value" => (dst, site_id, tv),
             _ => continue,
         }
 
@@ -1035,29 +1045,54 @@ fn opt_col_eliminate_for_of(
         }
         f.blocks[pre_bi].insts = move new_pre
 
-        // 2. Header: always preserve CheckInterrupt (P2 preemption guard), add idx param, test idx < len.
+        // 2. Header: always preserve CheckInterrupt (P2 preemption guard), add idx param, test idx < len
+        //    and guard against i32 wrap (`idx < 2147483647`) via a dedicated guard block `hdr_chk_id`.
         let _ = has_chk
+        let max_i32_v = next_val; next_val += 1u64
+        let no_wrap_v = next_val; next_val += 1u64
+        let hdr_chk_id = f.blocks.len()
+        let max_bb_id: u64 = 0u64
+        for bb in f.blocks {
+            if bb.id >= max_bb_id { max_bb_id = bb.id + 1u64 }
+        }
+        if max_bb_id > hdr_chk_id { hdr_chk_id = max_bb_id }
         let new_hdr: Vec<SsaInst> = [.CheckInterrupt]
         let loop_cond = cond_val
+        let len_site: u32 = 0u32
+        let elem_site: u32 = 0u32
         if is_arena {
             new_hdr.push(.ArrayLen { dst: len_val, arr: iterable, tv: i32_tv })
             new_hdr.push(.BinOp { dst: cond_val, op: .Lt, lhs: idx_param, rhs: len_val, tv: bool_tv })
         } else {
-            new_hdr.push(.IcGet { dst: len_val, site_id: done_site, obj: iterable, name_id: len_nid, tv: dyn_tv })
+            len_site = next_ic_site; next_ic_site += 1u32
+            elem_site = next_ic_site; next_ic_site += 1u32
+            new_hdr.push(.IcGet { dst: len_val, site_id: len_site, obj: iterable, name_id: len_nid, tv: dyn_tv })
             let cmp_v = next_val; next_val += 1u64
             new_hdr.push(.BinOp { dst: cmp_v, op: .Lt, lhs: idx_param, rhs: len_val, tv: dyn_tv })
             new_hdr.push(.TypeGuard { dst: cond_val, src: cmp_v, kind: .IsTruthy })
         }
         f.blocks[hdr_bi].params.push(SsaBlockParam { val: idx_param, ty: .I32, prov: .Proven, rc: .Unboxed })
         f.blocks[hdr_bi].insts = move new_hdr
-        f.blocks[hdr_bi].term = .CondBr { cond: loop_cond, then_bb: body_bb_id, then_args: [], else_bb: exit_bb_id, else_args: [] }
+        f.blocks[hdr_bi].term = .CondBr { cond: loop_cond, then_bb: hdr_chk_id, then_args: [], else_bb: exit_bb_id, else_args: [] }
+        let hdr_chk_bb = SsaBlock {
+            id: hdr_chk_id,
+            label: "forof.nwrap",
+            params: [],
+            insts: [
+                .ConstI32 { dst: max_i32_v, val: 2147483647 },
+                .BinOp { dst: no_wrap_v, op: .Lt, lhs: idx_param, rhs: max_i32_v, tv: bool_tv },
+            ],
+            term: .CondBr { cond: no_wrap_v, then_bb: body_bb_id, then_args: [], else_bb: exit_bb_id, else_args: [] },
+            unwind_target: f.blocks[hdr_bi].unwind_target,
+        }
+        f.blocks.push(move hdr_chk_bb)
 
-        // 3. Body: replace IcGet("value") with ArrayGet/IcGetElem and compute idx_next before user code.
+        // 3. Body: replace IcGet("value") with ArrayGet/IcGetElem (fresh disjoint IC site) and compute idx_next before user code.
         let new_body: Vec<SsaInst> = []
         if is_arena {
             new_body.push(.ArrayGet { dst: bound_v, arr: iterable, idx: idx_param, tv: bound_tv })
         } else {
-            new_body.push(.IcGetElem { dst: bound_v, site_id: val_site, obj: iterable, key: idx_param, tv: bound_tv })
+            new_body.push(.IcGetElem { dst: bound_v, site_id: elem_site, obj: iterable, key: idx_param, tv: bound_tv })
         }
         new_body.push(.ConstI32 { dst: one_val, val: 1 })
         new_body.push(.BinOp { dst: idx_next, op: .Add, lhs: idx_param, rhs: one_val, tv: i32_tv })
