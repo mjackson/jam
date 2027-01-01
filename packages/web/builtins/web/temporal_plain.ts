@@ -2188,21 +2188,43 @@
     },
     function (v: any): any {
       let s: any = _wmGet(_pdSlots, v);
-      if (s !== undefined) return { kind: "plainDate", year: s.y, month: s.m, day: s.d, calendarId: s.cal };
+      if (s !== undefined) {
+        const o: any = _objectCreate(null);
+        o.kind = "plainDate"; o.year = s.y; o.month = s.m; o.day = s.d; o.calendarId = s.cal;
+        return o;
+      }
       s = _wmGet(_ptSlots, v);
-      if (s !== undefined) return { kind: "plainTime", hour: s.h, minute: s.min, second: s.s, millisecond: s.ms, microsecond: s.us, nanosecond: s.ns };
+      if (s !== undefined) {
+        const o: any = _objectCreate(null);
+        o.kind = "plainTime"; o.hour = s.h; o.minute = s.min; o.second = s.s; o.millisecond = s.ms; o.microsecond = s.us; o.nanosecond = s.ns;
+        return o;
+      }
       s = _wmGet(_pdtSlots, v);
-      if (s !== undefined) return { kind: "plainDateTime", year: s.y, month: s.m, day: s.d, hour: s.h, minute: s.min, second: s.s, millisecond: s.ms, microsecond: s.us, nanosecond: s.ns, calendarId: s.cal };
+      if (s !== undefined) {
+        const o: any = _objectCreate(null);
+        o.kind = "plainDateTime"; o.year = s.y; o.month = s.m; o.day = s.d; o.hour = s.h; o.minute = s.min; o.second = s.s; o.millisecond = s.ms; o.microsecond = s.us; o.nanosecond = s.ns; o.calendarId = s.cal;
+        return o;
+      }
       s = _wmGet(_pymSlots, v);
-      if (s !== undefined) return { kind: "plainYearMonth", year: s.y, month: s.m, day: s.d, calendarId: s.cal };
+      if (s !== undefined) {
+        const o: any = _objectCreate(null);
+        o.kind = "plainYearMonth"; o.year = s.y; o.month = s.m; o.day = s.d; o.calendarId = s.cal;
+        return o;
+      }
       s = _wmGet(_pmdSlots, v);
-      if (s !== undefined) return { kind: "plainMonthDay", year: s.y, month: s.m, day: s.d, calendarId: s.cal };
+      if (s !== undefined) {
+        const o: any = _objectCreate(null);
+        o.kind = "plainMonthDay"; o.year = s.y; o.month = s.m; o.day = s.d; o.calendarId = s.cal;
+        return o;
+      }
       s = _wmGet(_zdtSlots, v);
       if (s !== undefined) {
         const buf = new _Uint8Array(16);
         packI128(s.ns, buf, 0);
         const off = norm0(offsetAtEpochSec(s.tz, floorDivBig(s.ns, _biSNs)));
-        return { kind: "zonedDateTime", epochNs: s.ns, epochNsBytes: buf, timeZoneId: s.tz, calendarId: s.cal, offsetNanoseconds: off };
+        const o: any = _objectCreate(null);
+        o.kind = "zonedDateTime"; o.epochNs = s.ns; o.epochNsBytes = buf; o.timeZoneId = s.tz; o.calendarId = s.cal; o.offsetNanoseconds = off;
+        return o;
       }
       return null;
     },

@@ -1,7 +1,7 @@
 // Adversarial ops-isolation, primordial-tampering, and 1,000-iteration handle-leak fixture.
 (() => {
   // 1. Verify no internal op bridges leaked onto globalThis.
-  const forbidden = ["ops", "__jam_ops", "__jamOps", "__jam_builtins", "__jamCryptoDispatch", "__jamCompressDispatch"];
+  const forbidden = ["ops", "__jam_ops", "__jamOps", "__jam_builtins", "__jamCryptoDispatch", "__jamCompressDispatch", "__jamIntlDispatch", "__jamTemporalDispatch", "TemporalInternal", "IntlInternal"];
   for (const k of forbidden) {
     if (k in globalThis) return "LEAK_" + k;
   }
@@ -609,6 +609,209 @@
   if (!(new DecompressionStream("deflate").writable instanceof WritableStream)) return "TAMPER_DS";
   Array.prototype[Symbol.iterator] = savedArrIter;
   if (leakedThis !== null) return "LEAKED_APPLY";
+
+  // 4f. Temporal.*, Intl.*, and ECMA-402 prototype bridges under hostile primordials.
+  const _cleanDesc = (d) => {
+    if (!d) return undefined;
+    const o = _origCreate(null);
+    if (_origHasOwn(d, "get")) o.get = d.get;
+    if (_origHasOwn(d, "set")) o.set = d.set;
+    if (_origHasOwn(d, "value")) o.value = d.value;
+    if (_origHasOwn(d, "writable")) o.writable = d.writable;
+    if (_origHasOwn(d, "enumerable")) o.enumerable = d.enumerable;
+    if (_origHasOwn(d, "configurable")) o.configurable = d.configurable;
+    return o;
+  };
+  const _savedObjProps = _origCreate(null);
+  const _polluteKeys = ["timeZone", "calendar", "calendarId", "style", "source", "unit", "cal", "off", "zdt", "y", "m", "d"];
+  for (let i = 0; i < _polluteKeys.length; i++) {
+    const k = _polluteKeys[i];
+    _savedObjProps[k] = _cleanDesc(_origGetOwnPropDesc(Object.prototype, k));
+    _origDefProp(Object.prototype, k, { __proto__: null, value: "evil-" + k, writable: true, configurable: true, enumerable: true });
+  }
+  const _taProto = _origGetProtoOf(Uint8Array.prototype);
+  const _savedU8ByteLen = _cleanDesc(_origGetOwnPropDesc(_taProto, "byteLength"));
+  const _savedU8OwnByteLen = _cleanDesc(_origGetOwnPropDesc(Uint8Array.prototype, "byteLength"));
+  const _savedU8Species = _cleanDesc(_origGetOwnPropDesc(Uint8Array, Symbol.species));
+  const _savedArr0Intl = _cleanDesc(_origGetOwnPropDesc(Array.prototype, 0));
+  const _savedReTest = RegExp.prototype.test;
+  const _savedBigInt = globalThis.BigInt;
+  const _savedNumber = globalThis.Number;
+  const _savedDate = globalThis.Date;
+  const _savedIntlCollator = Intl.Collator;
+  const _savedStrNorm = String.prototype.normalize;
+  const _restoreIntlTempTampers = () => {
+    for (let i = 0; i < _polluteKeys.length; i++) {
+      const k = _polluteKeys[i];
+      if (_savedObjProps[k] !== undefined) _origDefProp(Object.prototype, k, _savedObjProps[k]);
+      else delete Object.prototype[k];
+    }
+    if (_savedU8ByteLen !== undefined) _origDefProp(_taProto, "byteLength", _savedU8ByteLen);
+    if (_savedU8OwnByteLen !== undefined) _origDefProp(Uint8Array.prototype, "byteLength", _savedU8OwnByteLen);
+    else delete Uint8Array.prototype.byteLength;
+    if (_savedU8Species !== undefined) _origDefProp(Uint8Array, Symbol.species, _savedU8Species);
+    else delete Uint8Array[Symbol.species];
+    if (_savedArr0Intl !== undefined) _origDefProp(Array.prototype, 0, _savedArr0Intl);
+    else delete Array.prototype[0];
+    RegExp.prototype.test = _savedReTest;
+    globalThis.BigInt = _savedBigInt;
+    globalThis.Number = _savedNumber;
+    globalThis.Date = _savedDate;
+    Intl.Collator = _savedIntlCollator;
+    String.prototype.normalize = _savedStrNorm;
+  };
+  _origDefProp(Array.prototype, 0, { __proto__: null, set() { throw new Error("arr0Set"); }, configurable: true });
+  _origDefProp(_taProto, "byteLength", { __proto__: null, get() { return 0; }, configurable: true });
+  _origDefProp(Uint8Array, Symbol.species, { __proto__: null, get() { throw new Error("u8Species"); }, configurable: true });
+  RegExp.prototype.test = () => { throw new Error("reTest"); };
+  globalThis.BigInt = function () { throw new Error("evilBigInt"); };
+  globalThis.Number = function () { throw new Error("evilNumber"); };
+  globalThis.Date = function () { throw new Error("evilDate"); };
+  Intl.Collator = function () { throw new Error("evilCollator"); };
+  String.prototype.normalize = () => { throw new Error("evilNorm"); };
+
+  try {
+    // Temporal.Now & constructors under tampering.
+    if (Temporal.Now.timeZoneId() !== "UTC") return "TEMP_NOW_TZ";
+    const tInst = new Temporal.Instant(1710054000000000000n);
+    const tInstNow = Temporal.Now.instant();
+    if (!(tInstNow instanceof Temporal.Instant)) return "TEMP_NOW_INST";
+    const tDur = new Temporal.Duration(1, 2, 0, 3, 4, 5, 6, 7, 8, 9);
+    const tPd = new Temporal.PlainDate(2024, 3, 10);
+    const tPt = new Temporal.PlainTime(12, 34, 56, 789, 12, 34);
+    const tPdt = new Temporal.PlainDateTime(2024, 3, 10, 1, 30, 0);
+    const tPym = new Temporal.PlainYearMonth(2024, 3);
+    const tPmd = new Temporal.PlainMonthDay(3, 10);
+    const tZdt = new Temporal.ZonedDateTime(1710054000000000000n, "America/New_York");
+    const tDate = new _savedDate(1710054000000);
+    const tFromDate = tDate.toTemporalInstant();
+    if (!(tFromDate instanceof Temporal.Instant) || !tFromDate.equals(tInst)) return "TEMP_DATE_TO_INST";
+    if (!(Temporal.Now.zonedDateTimeISO("America/New_York") instanceof Temporal.ZonedDateTime)) return "TEMP_NOW_ZDT";
+    if (tPd.calendarId !== "iso8601" || tPd.year !== 2024 || tPd.month !== 3 || tPd.day !== 10) return "TEMP_PD_POLLUTE";
+    if (tPt.hour !== 12 || tPt.minute !== 34 || tPt.second !== 56) return "TEMP_PT";
+    if (tPdt.year !== 2024 || tPdt.hour !== 1 || tPdt.calendarId !== "iso8601") return "TEMP_PDT";
+    if (tPym.year !== 2024 || tPym.month !== 3 || tPym.calendarId !== "iso8601") return "TEMP_PYM";
+    if (tPmd.monthCode !== "M03" || tPmd.day !== 10 || tPmd.calendarId !== "iso8601") return "TEMP_PMD";
+    if (tZdt.timeZoneId !== "America/New_York" || tZdt.calendarId !== "iso8601") return "TEMP_ZDT";
+    if (tDur.years !== 1 || tDur.hours !== 4 || tDur.nanoseconds !== 9) return "TEMP_DUR";
+    if (Temporal.Instant.from("2024-03-10T07:00:00Z").epochMilliseconds !== 1710054000000) return "TEMP_INST_FROM";
+    // Object.prototype pollution must not leak into null-proto bags, and polluted plain bags must fail cleanly with RangeError.
+    const _throwsRE = (fn) => {
+      try { fn(); return false; } catch (e) { return e instanceof RangeError; }
+    };
+    if (!_throwsTE(() => Temporal.ZonedDateTime.from({ __proto__: null, year: 2024, month: 3, day: 10 }))) return "TEMP_ZDT_NULL_TZ";
+    if (!_throwsRE(() => Temporal.ZonedDateTime.from({ year: 2024, month: 3, day: 10 }))) return "TEMP_ZDT_POLLUTE_TZ";
+    if (Temporal.PlainDate.from({ __proto__: null, year: 2024, month: 3, day: 10 }).calendarId !== "iso8601") return "TEMP_PD_NULL_CAL";
+    if (!_throwsRE(() => Temporal.PlainDate.from({ year: 2024, month: 3, day: 10 }))) return "TEMP_PD_POLLUTE_CAL";
+    if (Temporal.PlainDate.from("2024-03-10").toString() !== "2024-03-10") return "TEMP_PD_STR";
+
+    // Temporal brand checks, cross-brand spoofing, and structuredClone DataCloneError.
+    const tInstances = [
+      ["Instant", tInst, "epochNanoseconds", "add"],
+      ["Duration", tDur, "years", "negated"],
+      ["PlainDate", tPd, "year", "toPlainDateTime"],
+      ["PlainTime", tPt, "hour", "toString"],
+      ["PlainDateTime", tPdt, "year", "toPlainDate"],
+      ["PlainYearMonth", tPym, "year", "toString"],
+      ["PlainMonthDay", tPmd, "day", "toString"],
+      ["ZonedDateTime", tZdt, "timeZoneId", "toInstant"],
+    ];
+    for (let i = 0; i < tInstances.length; i++) {
+      const [name, inst, getter, method] = tInstances[i];
+      const ctor = Temporal[name];
+      if (!_throwsDC(() => structuredClone(inst))) return "TEMP_CLONE_" + name;
+      const spoof = _origCreate(ctor.prototype);
+      if (!_expectGetterBrand(ctor.prototype, getter, {})) return "TEMP_GBRAND_OBJ_" + name;
+      if (!_expectGetterBrand(ctor.prototype, getter, spoof)) return "TEMP_GBRAND_SPOOF_" + name;
+      const other = tInstances[(i + 1) % tInstances.length][1];
+      if (!_expectGetterBrand(ctor.prototype, getter, other)) return "TEMP_GBRAND_CROSS_" + name;
+      if (!_expectMethodBrand(ctor.prototype, method, spoof)) return "TEMP_MBRAND_SPOOF_" + name;
+      if (!_expectMethodBrand(ctor.prototype, "toLocaleString", spoof)) return "TEMP_TLS_SPOOF_" + name;
+      if (!_expectMethodBrand(ctor.prototype, "toLocaleString", other)) return "TEMP_TLS_CROSS_" + name;
+      if (typeof inst.toLocaleString("en-US") !== "string") return "TEMP_TLS_OK_" + name;
+    }
+    if (!_expectMethodBrand(_savedDate.prototype, "toTemporalInstant", {})) return "TEMP_DATE_BRAND";
+
+    // Intl.* construction, core operations, and Object.prototype pollution resistance.
+    if (Intl.getCanonicalLocales(["en-us", "DE-de"]).join(",") !== "en-US,de-DE") return "INTL_CANON";
+    const svTz = Intl.supportedValuesOf("timeZone");
+    if (!_origIsArray(svTz) || svTz.length === 0) return "INTL_SV_TZ";
+    if (!_throwsTE(() => new Intl.Locale())) return "INTL_LOC_0ARG";
+    const iLoc = new Intl.Locale("en-US");
+    const iPr = new Intl.PluralRules("en-US");
+    const iCol = new _savedIntlCollator("en-US", { __proto__: null, numeric: true });
+    const iSeg = new Intl.Segmenter("en-US", { __proto__: null, granularity: "grapheme" });
+    const iRtf = new Intl.RelativeTimeFormat("en-US");
+    const iLf = new Intl.ListFormat("en-US");
+    const iDn = new Intl.DisplayNames("en-US", { __proto__: null, type: "region" });
+    const iNf = new Intl.NumberFormat("de-DE", { __proto__: null, style: "currency", currency: "EUR" });
+    const iDtf = new Intl.DateTimeFormat("en-US", { __proto__: null, timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
+    const iDf = new Intl.DurationFormat("en-US");
+    if (iLoc.baseName !== "en-US") return "INTL_LOC_VAL";
+    if (iPr.select(1) !== "one" || iPr.select(2) !== "other") return "INTL_PR_VAL";
+    if (!(iCol.compare("item2", "item10") < 0)) return "INTL_COL_VAL";
+    let segCount = 0;
+    for (const _seg of iSeg.segment("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}a")) segCount++;
+    if (segCount !== 2) return "INTL_SEG_ZWJ:" + segCount;
+    if (typeof iRtf.format(-1, "day") !== "string") return "INTL_RTF_VAL";
+    if (iLf.format(["a", "b"]) !== "a and b") return "INTL_LF_VAL";
+    if (typeof iDn.of("US") !== "string") return "INTL_DN_VAL";
+    if (iNf.resolvedOptions().currency !== "EUR" || typeof iNf.format(12.5) !== "string") return "INTL_NF_VAL";
+    if (iDtf.resolvedOptions().timeZone !== "UTC" || typeof iDtf.format(tInst) !== "string") return "INTL_DTF_VAL";
+    if (typeof iDf.format({ hours: 1, minutes: 30 }) !== "string") return "INTL_DF_VAL";
+    // Object.prototype.timeZone must not override omitted DateTimeFormat timeZone.
+    if (new Intl.DateTimeFormat("en-US").resolvedOptions().timeZone === "evil-timeZone") return "INTL_DTF_POLLUTE_TZ";
+    // Object.prototype.style must not leak into NumberFormat/RelativeTimeFormat/DurationFormat.
+    if (new Intl.NumberFormat("en-US").resolvedOptions().style !== "decimal") return "INTL_NF_POLLUTE_STYLE";
+    // Prototype bridges under tampered Intl.Collator, globalThis.Date, Number, BigInt, String.prototype.normalize.
+    if (typeof tDate.toLocaleString("en-US", { __proto__: null, timeZone: "UTC" }) !== "string") return "BR_DATE_TLS";
+    if (typeof tDate.toLocaleDateString("en-US", { __proto__: null, timeZone: "UTC" }) !== "string") return "BR_DATE_TLDS";
+    if (typeof tDate.toLocaleTimeString("en-US", { __proto__: null, timeZone: "UTC" }) !== "string") return "BR_DATE_TLTS";
+    if (typeof (1234.5).toLocaleString("de-DE") !== "string") return "BR_NUM_TLS";
+    if (typeof (12345n).toLocaleString("en-US") !== "string") return "BR_BI_TLS";
+    if (!("item2".localeCompare("item10", "en-US", { __proto__: null, numeric: true }) < 0)) return "BR_STR_CMP";
+    if ("A\u0301".toLocaleLowerCase("en-US").length === 0) return "BR_STR_LC";
+    if ("a".toLocaleUpperCase("tr-TR").length === 0) return "BR_STR_UC";
+    if (!_expectMethodBrand(_savedDate.prototype, "toLocaleString", {})) return "BR_DATE_BRAND";
+    if (!_expectMethodBrand(_savedNumber.prototype, "toLocaleString", {})) return "BR_NUM_BRAND";
+    if (!_expectMethodBrand(_savedBigInt.prototype, "toLocaleString", {})) return "BR_BI_BRAND";
+
+    // Intl brand checks, cross-brand spoofing, and structuredClone DataCloneError.
+    const iInstances = [
+      ["Locale", iLoc, "baseName", "toString"],
+      ["PluralRules", iPr, null, "select"],
+      ["Collator", iCol, "compare", "resolvedOptions"],
+      ["Segmenter", iSeg, null, "segment"],
+      ["RelativeTimeFormat", iRtf, null, "format"],
+      ["ListFormat", iLf, null, "format"],
+      ["DisplayNames", iDn, null, "of"],
+      ["NumberFormat", iNf, "format", "resolvedOptions"],
+      ["DateTimeFormat", iDtf, "format", "resolvedOptions"],
+      ["DurationFormat", iDf, null, "format"],
+    ];
+    for (let i = 0; i < iInstances.length; i++) {
+      const [name, inst, getter, method] = iInstances[i];
+      const ctor = name === "Collator" ? _savedIntlCollator : Intl[name];
+      if (!_throwsDC(() => structuredClone(inst))) return "INTL_CLONE_" + name;
+      const spoof = _origCreate(ctor.prototype);
+      const other = iInstances[(i + 1) % iInstances.length][1];
+      if (getter !== null) {
+        if (!_expectGetterBrand(ctor.prototype, getter, {})) return "INTL_GBRAND_OBJ_" + name;
+        if (!_expectGetterBrand(ctor.prototype, getter, spoof)) return "INTL_GBRAND_SPOOF_" + name;
+        if (!_expectGetterBrand(ctor.prototype, getter, other)) return "INTL_GBRAND_CROSS_" + name;
+      }
+      if (!_expectMethodBrand(ctor.prototype, method, spoof)) return "INTL_MBRAND_SPOOF_" + name;
+      if (!_expectMethodBrand(ctor.prototype, method, other)) return "INTL_MBRAND_CROSS_" + name;
+    }
+    const segsObj = iSeg.segment("ab");
+    const segIter = segsObj[Symbol.iterator]();
+    if (!_throwsDC(() => structuredClone(segsObj))) return "INTL_CLONE_SEGS";
+    if (!_throwsDC(() => structuredClone(segIter))) return "INTL_CLONE_SEGITER";
+    if (!_expectMethodBrand(_origGetProtoOf(segsObj), "containing", {}, 0)) return "INTL_SEGS_BRAND";
+    if (!_expectMethodBrand(_origGetProtoOf(segIter), "next", {})) return "INTL_SEGITER_BRAND";
+  } finally {
+    _restoreIntlTempTampers();
+  }
 
   // 5. 1,000-iteration create/use/teardown handle-leak stress loop.
   for (let i = 0; i < 1000; i++) {

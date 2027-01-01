@@ -47,7 +47,7 @@
   const _arrJoin = W.arrJoin;
   const _arrSort: any = W.uncurry(_Array.prototype.sort);
   const _taSet = W.taSet;
-  const _taSubarray = W.taSubarray;
+  const _taBuffer = W.taBuffer;
   const _taLength = W.taLength;
   const _toWebIDLString = W.toWebIDLString;
   const _decodeUtf8Slice = W.decodeUtf8Slice;
@@ -213,7 +213,7 @@
   function wrF64(p: any, v: number): void {
     _dvSetF64(_f64Dv, 0, v, true);
     packGrow(p, 8);
-    _taSet(_taSubarray(p.b, p.n, p.n + 8), _f64U8);
+    _taSet(p.b, _f64U8, p.n);
     p.n += 8;
   }
 
@@ -226,7 +226,7 @@
     const n = _taLength(u);
     wrU32(p, n);
     packGrow(p, n);
-    _taSet(_taSubarray(p.b, p.n, p.n + n), u);
+    _taSet(p.b, u, p.n);
     p.n += n;
   }
 
@@ -236,7 +236,7 @@
   }
 
   function packBytes(p: any): Uint8Array {
-    return _taSubarray(p.b, 0, p.n);
+    return new _Uint8Array(_taBuffer(p.b), 0, p.n);
   }
 
   function reTest(re: any, s: string): boolean {

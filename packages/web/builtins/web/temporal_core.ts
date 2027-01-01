@@ -1492,7 +1492,11 @@
     if (ns !== undefined) {
       const buf = new _Uint8Array(16);
       packI128(ns, buf, 0);
-      return { kind: "instant", epochNs: ns, epochNsBytes: buf };
+      const out: any = _objectCreate(null);
+      out.kind = "instant";
+      out.epochNs = ns;
+      out.epochNsBytes = buf;
+      return out;
     }
     for (let i = 0; i < _extraInspectors.length; i++) {
       const res = _extraInspectors[i](v);

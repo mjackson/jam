@@ -49,6 +49,7 @@
   const _RegExp = W.RegExp;
   const _reExec = W.reExec;
   const _objectCreate = W.objectCreate;
+  const _hasOwn = W.hasOwn;
   const _defineProperty = W.defineProperty;
   const _reflectApply = W.reflectApply;
   const _call = W.call;
@@ -575,7 +576,9 @@
   }
 
   function numField(info: any, a: string, b: string): number {
-    return info[a] !== undefined ? info[a] : info[b] !== undefined ? info[b] : 0;
+    if (_hasOwn(info, a) && info[a] !== undefined) return info[a];
+    if (_hasOwn(info, b) && info[b] !== undefined) return info[b];
+    return 0;
   }
 
   // Returns { kind: "date"|"instant"|temporalKind, ms: number, tz?: string, cal?: string }
@@ -608,11 +611,14 @@
       }
       const days = _Number(TI.isoToEpochDays(y, mo, d));
       const todMs = ((h * 60 + mi) * 60 + s) * 1000 + ms;
+      const cal = _hasOwn(info, "calendarId") && info.calendarId !== undefined
+        ? info.calendarId
+        : _hasOwn(info, "calendar") ? info.calendar : undefined;
       return {
         kind: k,
         ms: timeClip(days * 86400000 + todMs),
         tz: "UTC",
-        cal: info.calendarId !== undefined ? info.calendarId : info.calendar,
+        cal,
       };
     }
     return { kind: "date", ms: timeClip(toNum(v)) };
@@ -1096,7 +1102,9 @@
           defData(opts, "timeZone", info.timeZoneId);
           const dtf = new DateTimeFormat(locales, opts);
           const st = _wmGet(_dtfState, dtf);
-          const cal = info.calendarId !== undefined ? info.calendarId : info.calendar;
+          const cal = _hasOwn(info, "calendarId") && info.calendarId !== undefined
+            ? info.calendarId
+            : _hasOwn(info, "calendar") ? info.calendar : undefined;
           if (cal !== undefined && cal !== "iso8601" && cal !== st.calendar) {
             throw new _RangeError("Incompatible calendar: " + cal);
           }
@@ -1114,7 +1122,8 @@
         _defMethod(ctor.prototype, "toLocaleString", function toLocaleString(this: any, locales?: any, options?: any): string {
           const info = TI.inspectFormattable(this);
           if (!info || info.kind !== expected) throw new _TypeError("Illegal invocation");
-          return dtfCall(_wmGet(_dtfState, new DateTimeFormat(locales, options)), this).text;
+          const dtOpts = expected === "plainTime" ? toDtOpts(options, "time", "time") : options;
+          return dtfCall(_wmGet(_dtfState, new DateTimeFormat(locales, dtOpts)), this).text;
         }, 0);
       }
     }
