@@ -269,20 +269,22 @@ static JSValue lookup_jsval(const JamQjsContext *qctx, uint64_t handle) {
     return handle == JAM_DEOPT_SENTINEL ? JS_UNDEFINED : (JSValue)handle;
 }
 
-static inline void sync_req_v7(JamQjsContext *q, JamRequestCtx *req) {
+static inline void sync_req_v8(JamQjsContext *q, JamRequestCtx *req) {
     if (!req || !q) return;
     uint32_t n = 0u;
     req->cached_shapes = q->ctx ? JS_AotCachedShapes(q->ctx, &n) : NULL;
     req->cached_shape_count = n;
     req->pgo_sites = q->pgo_sites; req->pgo_site_count = q->pgo_site_count;
     req->abi_v7_flags = q->pgo_sites ? (req->abi_v7_flags | JAM_ABI_V7_FLAG_PGO_CAPTURE) : (req->abi_v7_flags & ~JAM_ABI_V7_FLAG_PGO_CAPTURE);
+    req->mod_cell_vals = (uint64_t *)q->mod_cell_vals;
+    req->mod_cell_len = q->mod_cell_len;
 }
 static JSValue aot_closure_trampoline(JSContext *c, JSValueConst tv, int ac, JSValueConst *av, int m, void *op);
 void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req) {
     if (!ctx) return;
     ctx->active_req = req;
     if (req && ctx->ctx) { JSCClosure *tr = aot_closure_trampoline; memcpy(&req->aot_trampoline_ptr, &tr, sizeof(tr)); req->proto_epoch_ptr = JS_AotProtoEpochPtr(ctx->ctx); if (ctx->rt) JS_UpdateStackTop(ctx->rt); req->stack_limit = JS_AotStackLimit(ctx->ctx); }
-    if (req) sync_req_v7(ctx, req);
+    if (req) sync_req_v8(ctx, req);
 }
 
 enum {
@@ -1144,6 +1146,7 @@ void jam_qjs_context_free(JamQjsContext *ctx) {
     size_t mc_bytes = (size_t)ctx->mod_cell_cap * sizeof(JSValue);
     if (ctx->rt_wrap) ctx->rt_wrap->mem_used_bytes = ctx->rt_wrap->mem_used_bytes >= mc_bytes ? (ctx->rt_wrap->mem_used_bytes - mc_bytes) : 0u;
     free(ctx->mod_cell_vals); ctx->mod_cell_vals = NULL; ctx->mod_cell_len = ctx->mod_cell_cap = 0u;
+    if (ctx->active_req) { ctx->active_req->mod_cell_vals = NULL; ctx->active_req->mod_cell_len = 0u; }
     free(ctx->pgo_sites); ctx->pgo_sites = NULL; ctx->pgo_site_count = 0u;
     if (ctx->rt) {
         JS_SetInterruptHandler(ctx->rt, NULL, NULL);
@@ -2758,7 +2761,7 @@ int32_t jam_qjs_init_pgo_sites(JamQjsContext *ctx, uint32_t count) {
     free(ctx->pgo_sites);
     ctx->pgo_sites = count ? (JamPgoSite *)calloc((size_t)count, sizeof(JamPgoSite)) : NULL;
     ctx->pgo_site_count = ctx->pgo_sites ? count : 0u;
-    if (ctx->active_req) sync_req_v7(ctx, ctx->active_req);
+    if (ctx->active_req) sync_req_v8(ctx, ctx->active_req);
     return (!count || ctx->pgo_sites) ? 0 : -2;
 }
 uint32_t jam_qjs_pgo_site_count(const JamQjsContext *ctx) {
@@ -2882,12 +2885,14 @@ uint64_t jam_qjs_bridge_aot_rt_op(JamRequestCtx *req, uint32_t op, uint64_t a0, 
     if (op == 19u) {
         uint32_t idx = (uint32_t)a0;
         if (mod_cell_ensure(q, idx) != 0) return JAM_DEOPT_SENTINEL;
+        if (req) req->mod_cell_vals = (uint64_t *)q->mod_cell_vals;
         JSValue nv = lookup_jsval(q, a1), old = q->mod_cell_vals[idx];
         if (old == nv) return a1;
         int keep_old = q->active_req && JS_VALUE_HAS_REF_COUNT(old);
         if (keep_old && ensure_req_handle_cap(q) != 0) return JAM_DEOPT_SENTINEL;
         q->mod_cell_vals[idx] = JS_DupValue(c, nv);
         if (idx >= q->mod_cell_len) q->mod_cell_len = idx + 1u;
+        if (req) req->mod_cell_len = q->mod_cell_len;
         if (keep_old) {
             q->req_handles[q->req_handle_count++] = old;
             q->req_handle_active++;

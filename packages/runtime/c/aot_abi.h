@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define JAM_AOT_ABI_VERSION 7u
+#define JAM_AOT_ABI_VERSION 8u
 #define JAM_ABI_V7_FLAG_ARENA_STRUCT (1u << 0)
 #define JAM_ABI_V7_FLAG_PGO_CAPTURE  (1u << 1)
 #define JAM_DEOPT_SENTINEL UINT64_MAX
@@ -367,6 +367,9 @@ struct JamRequestCtx {
     const void *aot_trampoline_ptr; const uint16_t *proto_epoch_ptr; uintptr_t stack_limit; /* fields 43..45 (536, 544, 552) */
     void *const *cached_shapes; JamPgoSite *pgo_sites; /* fields 46..47 (560, 568) */
     uint32_t cached_shape_count, pgo_site_count, abi_v7_flags, pad3; /* fields 48..51 (576, 580, 584, 588) */
+    uint64_t *mod_cell_vals; /* field 52 (offset 592) */
+    uint32_t mod_cell_len;   /* field 53 (offset 600) */
+    uint32_t pad4;           /* field 54 (offset 604) */
 };
 typedef struct JamWorkerDescriptor {
     uint32_t abi_version, flags; const char *entry_name; const JamFrameEntry *frames; uint32_t frame_count;

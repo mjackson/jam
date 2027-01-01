@@ -18,13 +18,14 @@ typedef struct JamArenaChunk {
 } JamArenaChunk;
 
 struct JamArena {
-    JamArenaChunk *head;
-    JamArenaChunk *current;
-    size_t initial_bytes;
-    size_t max_bytes;
-    size_t total_capacity;
-    size_t total_used;
-    int32_t oom_hit;
+    uint8_t *cur;           /* offset 0: live bump pointer in current chunk */
+    uint8_t *end;           /* offset 8: current->data + current->capacity */
+    JamArenaChunk *head;    /* offset 16 */
+    JamArenaChunk *current; /* offset 24 */
+    size_t initial_bytes;   /* offset 32 */
+    size_t max_bytes;       /* offset 40 */
+    size_t total_capacity;  /* offset 48 */
+    int32_t oom_hit;        /* offset 56 */
 };
 
 static size_t align_up(size_t value, size_t align) {
@@ -90,38 +91,46 @@ JamArena *jam_arena_create(size_t initial_bytes, size_t max_bytes) {
         free(arena);
         return NULL;
     }
+    arena->cur = first->data;
+    arena->end = first->data + first->capacity;
     arena->head = first;
     arena->current = first;
     arena->initial_bytes = initial_bytes;
     arena->max_bytes = max_bytes;
     arena->total_capacity = initial_bytes;
-    arena->total_used = 0;
     return arena;
 }
 
 void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
-    if (!arena || size == 0) {
+    if (!arena || size == 0 || !arena->current) {
         return NULL;
     }
     if (align == 0) {
         align = 8;
     }
 
-    JamArenaChunk *chunk = arena->current;
-    size_t offset = chunk_aligned_offset(chunk, align);
-    if (offset <= chunk->capacity && size <= chunk->capacity - offset) {
-        chunk->used = offset + size;
-        arena->total_used += size;
-        return chunk->data + offset;
+    size_t eff_align = (align <= 1u) ? 1u : (((align & (align - 1u)) == 0u) ? align : 8u);
+    uintptr_t cur_p = (uintptr_t)arena->cur;
+    uintptr_t end_p = (uintptr_t)arena->end;
+    uintptr_t mask = (uintptr_t)(eff_align - 1u);
+    if (cur_p <= UINTPTR_MAX - mask) {
+        uintptr_t aligned = (cur_p + mask) & ~mask;
+        if (aligned <= end_p && size <= (size_t)(end_p - aligned)) {
+            arena->cur = (uint8_t *)(aligned + size);
+            return (void *)aligned;
+        }
     }
 
+    JamArenaChunk *chunk = arena->current;
+    chunk->used = (size_t)(arena->cur - chunk->data);
     while (chunk->next != NULL) {
         chunk = chunk->next;
-        offset = chunk_aligned_offset(chunk, align);
+        size_t offset = chunk_aligned_offset(chunk, align);
         if (offset <= chunk->capacity && size <= chunk->capacity - offset) {
-            arena->current = chunk;
             chunk->used = offset + size;
-            arena->total_used += size;
+            arena->current = chunk;
+            arena->cur = chunk->data + offset + size;
+            arena->end = chunk->data + chunk->capacity;
             return chunk->data + offset;
         }
     }
@@ -154,15 +163,16 @@ void *jam_arena_alloc(JamArena *arena, size_t size, size_t align) {
         return NULL;
     }
     chunk->next = fresh;
-    arena->current = fresh;
     arena->total_capacity += next_cap;
-    offset = chunk_aligned_offset(fresh, align);
+    size_t offset = chunk_aligned_offset(fresh, align);
     if (offset > fresh->capacity || size > fresh->capacity - offset) {
         arena->oom_hit = 1;
         return NULL;
     }
     fresh->used = offset + size;
-    arena->total_used += size;
+    arena->current = fresh;
+    arena->cur = fresh->data + offset + size;
+    arena->end = fresh->data + fresh->capacity;
     return fresh->data + offset;
 }
 
@@ -180,12 +190,20 @@ void jam_arena_reset(JamArena *arena) {
     arena->head->next = NULL;
     arena->head->used = 0;
     arena->current = arena->head;
-    arena->total_used = 0;
+    arena->cur = arena->head->data;
+    arena->end = arena->head->data + arena->head->capacity;
     arena->oom_hit = 0;
 }
 
 size_t jam_arena_used(const JamArena *arena) {
-    return arena ? arena->total_used : 0;
+    if (!arena || !arena->current) {
+        return 0;
+    }
+    size_t used = 0;
+    for (const JamArenaChunk *c = arena->head; c != NULL && c != arena->current; c = c->next) {
+        used += c->used;
+    }
+    return used + (size_t)(arena->cur - arena->current->data);
 }
 
 int32_t jam_arena_oom(const JamArena *arena) {
@@ -231,9 +249,15 @@ static void host_str_concat(JamArena *arena, const uint8_t *a_ptr, uint64_t a_le
     *out_ptr = (const uint8_t *)""; *out_len = 0u;
     if (!arena || !arena->current || al > (uint64_t)SIZE_MAX || bl > (uint64_t)SIZE_MAX - al || al + bl == 0u) return;
     JamArenaChunk *c = arena->current;
-    if (al > 0u && c->used >= al && a_ptr == c->data + (c->used - al) && bl <= c->capacity - c->used) {
-        if (bl > 0u && jam_web_aot_str_concat(kE, 0u, b_ptr, (size_t)bl, 1u, c->data + c->used, (size_t)bl, &on, 1u) != 0) return;
-        c->used += (size_t)bl; arena->total_used += (size_t)bl;
+    uintptr_t ap_i = (uintptr_t)a_ptr;
+    uintptr_t cd_i = (uintptr_t)c->data;
+    uintptr_t cur_i = (uintptr_t)arena->cur;
+    uintptr_t end_i = (uintptr_t)arena->end;
+    if (al > 0u && ap_i >= cd_i && ap_i <= cur_i &&
+        (size_t)(cur_i - ap_i) == (size_t)al &&
+        cur_i <= end_i && (size_t)bl <= (size_t)(end_i - cur_i)) {
+        if (bl > 0u && jam_web_aot_str_concat(kE, 0u, b_ptr, (size_t)bl, 1u, arena->cur, (size_t)bl, &on, 1u) != 0) return;
+        arena->cur += (size_t)bl;
         *out_ptr = a_ptr; *out_len = al + bl; return;
     }
     uint8_t *buf = (uint8_t *)jam_arena_alloc(arena, (size_t)(al + bl), 1u);
@@ -734,9 +758,8 @@ static int32_t run_blood_web_op(
     }
     const uint8_t *ap = a_ptr ? a_ptr : kEmpty, *bp = b_ptr ? b_ptr : kEmpty, *cp = c_ptr ? c_ptr : kEmpty;
     uint8_t sbuf[512];
-    JamArenaChunk *cur = arena->current;
-    size_t cap = cur->used < cur->capacity ? (cur->capacity - cur->used) : 0u;
-    uint8_t *buf = cap > 0u ? (cur->data + cur->used) : sbuf;
+    size_t cap = arena->cur < arena->end ? (size_t)(arena->end - arena->cur) : 0u;
+    uint8_t *buf = cap > 0u ? arena->cur : sbuf;
     int state = 0; /* 0 = arena tail peek, 1 = arena alloc, 2 = stack sbuf */
     uint64_t out_n = 0u;
     int32_t rc = jam_web_aot_op(op, arg_num, ap, (size_t)al, bp, (size_t)bl, cp, (size_t)cl, buf, cap, &out_n, 1u);
@@ -761,7 +784,7 @@ static int32_t run_blood_web_op(
             memcpy(dst, buf, (size_t)out_n);
             buf = dst;
         } else if (state == 0) {
-            cur->used += (size_t)out_n; arena->total_used += (size_t)out_n;
+            arena->cur += (size_t)out_n;
         }
         *out_ptr = buf; *out_len = out_n;
     } else if (rc < 0 && err_ctx) {
@@ -1167,8 +1190,9 @@ _Static_assert(offsetof(JamRequestCtx, req_headers_ptr) == 480u, "JamRequestCtx.
 _Static_assert(offsetof(JamRequestCtx, req_headers_len) == 488u, "JamRequestCtx.req_headers_len offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_ptr) == 496u, "JamRequestCtx.res_headers_ptr offset drift");
 _Static_assert(offsetof(JamRequestCtx, res_headers_len) == 504u, "JamRequestCtx.res_headers_len offset drift");
-_Static_assert(sizeof(JamRequestCtx) == 592u && offsetof(JamRequestCtx, aot_trampoline_ptr) == 536u && offsetof(JamRequestCtx, proto_epoch_ptr) == 544u && offsetof(JamRequestCtx, stack_limit) == 552u, "JamRequestCtx v7 size drift");
+_Static_assert(sizeof(JamRequestCtx) == 608u && offsetof(JamRequestCtx, aot_trampoline_ptr) == 536u && offsetof(JamRequestCtx, proto_epoch_ptr) == 544u && offsetof(JamRequestCtx, stack_limit) == 552u, "JamRequestCtx v8 size drift");
 _Static_assert(offsetof(JamRequestCtx, cached_shapes) == 560u && offsetof(JamRequestCtx, pgo_sites) == 568u && offsetof(JamRequestCtx, cached_shape_count) == 576u && offsetof(JamRequestCtx, pgo_site_count) == 580u && offsetof(JamRequestCtx, abi_v7_flags) == 584u && offsetof(JamRequestCtx, pad3) == 588u, "JamRequestCtx v7 field offset drift");
+_Static_assert(offsetof(JamRequestCtx, mod_cell_vals) == 592u && offsetof(JamRequestCtx, mod_cell_len) == 600u && offsetof(JamRequestCtx, pad4) == 604u, "JamRequestCtx v8 field offset drift");
 _Static_assert(sizeof(JamPgoSite) == 32u && offsetof(JamPgoSite, hit_count) == 0u && offsetof(JamPgoSite, target_id) == 8u && offsetof(JamPgoSite, kind) == 16u && offsetof(JamPgoSite, flags) == 20u && offsetof(JamPgoSite, alt_target) == 24u && offsetof(JamPgoSite, alt_hits) == 28u, "JamPgoSite layout drift");
 _Static_assert(offsetof(JamRequestCtx, ic_table) == 512u && offsetof(JamRequestCtx, shape_table) == 520u && offsetof(JamRequestCtx, ic_site_count) == 528u && offsetof(JamRequestCtx, shape_count) == 532u, "JamRequestCtx v6 offset drift");
 _Static_assert(sizeof(JamIcSlot) == 72u && offsetof(JamIcSlot, shape) == 0u && offsetof(JamIcSlot, prop_idx) == 8u && offsetof(JamIcSlot, kind) == 12u && offsetof(JamIcSlot, proto_epoch) == 14u && offsetof(JamIcSlot, atom) == 64u && offsetof(JamIcSlot, next_evict) == 68u && sizeof(JamAotShapeDesc) == 40u, "Jam AOT v6 aux size drift");
@@ -1187,5 +1211,5 @@ _Static_assert(sizeof(JamSchedEvent) == 56u, "JamSchedEvent size drift");
 _Static_assert(sizeof(JamFrameEntry) == 32u, "JamFrameEntry size drift");
 _Static_assert(sizeof(JamQjsThunkEntry) == 24u, "JamQjsThunkEntry size drift");
 _Static_assert(sizeof(JamWorkerDescriptor) == 104u && offsetof(JamWorkerDescriptor, ic_site_count) == 76u && offsetof(JamWorkerDescriptor, shape_table) == 80u && offsetof(JamWorkerDescriptor, shape_count) == 88u && offsetof(JamWorkerDescriptor, module_init_fn) == 96u, "JamWorkerDescriptor v5 drift");
-_Static_assert(offsetof(JamArena, head) == 0u && offsetof(JamArena, current) == 8u && offsetof(JamArena, total_used) == 40u, "JamArena layout drift");
+_Static_assert(offsetof(JamArena, cur) == 0u && offsetof(JamArena, end) == 8u && offsetof(JamArena, head) == 16u && offsetof(JamArena, current) == 24u, "JamArena layout drift");
 _Static_assert(offsetof(JamArenaChunk, next) == 0u && offsetof(JamArenaChunk, capacity) == 8u && offsetof(JamArenaChunk, used) == 16u && offsetof(JamArenaChunk, data) == 32u, "JamArenaChunk layout drift");
