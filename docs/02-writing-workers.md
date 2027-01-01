@@ -118,6 +118,80 @@ export default {
 };
 ```
 
+## Outbound WebSocket, Server-Sent Events, Caching, and Brotli
+
+Outbound `WebSocket` and `EventSource` connections share the same host proxy, SSRF pinning, TLS verification, and `outbound` policy rules as `fetch()`. Inbound server WebSocket upgrades are not supported yet.
+
+```ts
+// Outbound WebSocket client
+export default {
+  async fetch(): Promise<Response> {
+    const reply = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket("wss://echo.example.com/ws");
+      ws.addEventListener("open", () => ws.send("ping"));
+      ws.addEventListener("message", (ev) => {
+        resolve(String(ev.data));
+        ws.close(1000, "done");
+      });
+      ws.addEventListener("error", () => reject(new Error("WebSocket failed")));
+    });
+    return new Response(reply);
+  },
+};
+```
+
+```ts
+// Outbound EventSource (Server-Sent Events) client
+export default {
+  async fetch(): Promise<Response> {
+    const data = await new Promise<string>((resolve, reject) => {
+      const es = new EventSource("https://events.example.com/stream");
+      es.addEventListener("message", (ev) => {
+        resolve(String(ev.data));
+        es.close();
+      });
+      es.addEventListener("error", () => {
+        es.close();
+        reject(new Error("EventSource failed"));
+      });
+    });
+    return new Response(data);
+  },
+};
+```
+
+`caches` provides tenant-scoped, host-backed Cache Storage (`caches.open()`, `match()`, `put()`, `delete()`, `keys()`, `has()`), bounded by `cache.max_bytes` and `cache.max_entries` in `jam.json`:
+
+```ts
+export default {
+  async fetch(req: Request): Promise<Response> {
+    const cache = await caches.open("responses");
+    const hit = await cache.match(req);
+    if (hit) return hit;
+
+    const res = new Response(JSON.stringify({ cached: true }), {
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+    await cache.put(req, res.clone());
+    return res;
+  },
+};
+```
+
+`CompressionStream` and `DecompressionStream` support `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"brotli"`:
+
+```ts
+export default {
+  async fetch(): Promise<Response> {
+    const input = new Blob(["Hello from Brotli compression!"]);
+    const compressed = input.stream().pipeThrough(new CompressionStream("brotli"));
+    return new Response(compressed, {
+      headers: { "content-encoding": "br", "content-type": "text/plain; charset=utf-8" },
+    });
+  },
+};
+```
+
 ## Worker Globals, Error Handling, and Timing
 
 Workers run inside a standard `DedicatedWorkerGlobalScope` (inheriting from `WorkerGlobalScope` and `EventTarget`), exposing `self`, `isSecureContext` (`true`), `origin` (`"null"`), and a minimal WinterTC `navigator` (`navigator.userAgent === "Jam"`).

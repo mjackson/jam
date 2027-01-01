@@ -74,12 +74,17 @@ Outbound `fetch()` calls to **public internet hosts are allowed by default** (pr
 ```jsonc
 {
   "ca_certs": ["certs/internal-ca.pem"],
+  "cache": {
+    "max_bytes": "16mb",
+    "max_entries": 2048
+  },
   "outbound": {
     "allow": ["api.example.com", "*.partner.example.com:443"],
     "deny": ["internal.example.com"],
     "allow_private_ips": false,
     "max_redirects": 20,
     "max_concurrent": 16,
+    "max_websockets": 16,
     "timeout": "15s",
     "inject_headers": [
       { "host": "api.example.com", "name": "Authorization", "value": "Bearer sk-example" }
@@ -92,9 +97,11 @@ Outbound `fetch()` calls to **public internet hosts are allowed by default** (pr
 - `allow_private_ips` — Defaults to `false`, blocking loopback, RFC 1918, CGNAT, link-local / cloud metadata (`169.254.0.0/16`), unspecified, multicast, IPv4-mapped/compatible, and NAT64 targets on every DNS lookup and redirect hop. Set to `true` only for trusted local testing.
 - `max_redirects` — Maximum redirects followed (default `20`, range `0`–`20`). Every redirect hop is re-validated against the outbound policy and SSRF classifier.
 - `max_concurrent` — Maximum concurrent outbound requests per tenant (default `16`, range `1`–`1024`). When running parallel `SO_REUSEPORT` reactors on Linux, this limit is partitioned across shards (minimum `1` per shard).
+- `max_websockets` — Maximum concurrent outbound `WebSocket` connections per tenant (default `16`, range `1`–`256`).
 - `timeout` — Per-subfetch deadline (default `15s`, range `1ms`–`10m`). Outbound response bodies are capped at `16mb`.
 - `inject_headers` — Host-injected HTTPS-only headers (up to `64` entries). Because injection happens in the host process, raw upstream credentials never enter worker memory, and sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, and injected headers) are stripped automatically on cross-origin redirects.
 - `ca_certs` — Optional array of PEM CA certificate bundle paths (up to `32` entries) loaded per tenant for outbound TLS verification (TLS 1.2+ with mandatory hostname verification).
+- `cache` — Per-tenant host-backed Cache Storage configuration (inherited top-level or overridden per worker). Set to `false` to disable caching, or pass `{ "max_bytes": "16mb", "max_entries": 2048 }` (defaults `16mb` / `2048` entries; maximum `256mb` / `65536` entries). Exceeding quotas rejects writes with `QuotaExceededError`.
 
 ## Sticky Worker Pooling & Runtime Limits
 
