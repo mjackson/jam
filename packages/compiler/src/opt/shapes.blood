@@ -706,6 +706,7 @@ priv fn opt_shapes_is_pure_math_method_name(nm: str) -> bool {
 priv fn opt_shapes_is_math_mutator_prop(nm: str) -> bool {
     nm == "defineProperty" || nm == "defineProperties" || nm == "assign"
         || nm == "setPrototypeOf" || nm == "__proto__" || nm == "constructor"
+        || nm == "prototype" || nm == "__defineGetter__" || nm == "__defineSetter__"
 }
 
 priv fn opt_shapes_module_writes_math(m: SsaModule) -> bool {
@@ -2002,8 +2003,8 @@ priv fn opt_shapes_propagate_homog_array_gets(
     f: SsaFunc,
     num_shapes: u64,
     strings: Vec<str>,
-    mut local_type_table: SsaTypeTable,
     mut val_tv: Map<u64, SsaTypedVal>,
+    mut arr_union_ranges: Map<u64, (u64, u64)>,
 ) {
     if f.blocks.is_empty() || num_shapes == 0u64 { return }
     let arr_def: Map<u64, (u64, u64)> = Map.new()
@@ -2020,14 +2021,6 @@ priv fn opt_shapes_propagate_homog_array_gets(
                 .ConstI32 { dst, val } => {
                     const_i32.insert(dst, val)
                 },
-                .ArrayLen { dst, arr } => {
-                    len_of_arr.insert(dst, arr)
-                },
-                .IcGet { dst, obj, name_id, .. } => {
-                    if name_id < strings.len() && strings[name_id] == "length" {
-                        len_of_arr.insert(dst, obj)
-                    }
-                },
                 _ => {},
             }
         }
@@ -2035,17 +2028,32 @@ priv fn opt_shapes_propagate_homog_array_gets(
     if arr_def.is_empty() { return }
     for b in f.blocks {
         for inst in b.insts {
-            if inst is .BinOp { dst, op: .BitAnd, lhs, rhs, .. } {
-                let m_opt: Option<i32> = if const_i32.lookup(rhs) is .Some(rv) {
-                    if rv >= 0 { .Some(rv) } else { .None }
-                } else if const_i32.lookup(lhs) is .Some(lv) {
-                    if lv >= 0 { .Some(lv) } else { .None }
-                } else {
-                    .None
-                }
-                if m_opt is .Some(mv) {
-                    bitand_max.insert(dst, mv)
-                }
+            match inst {
+                .ArrayLen { dst, arr } => {
+                    if arr_def.contains(arr) {
+                        len_of_arr.insert(dst, arr)
+                    }
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    if arr_def.contains(obj) && dst != obj
+                        && name_id < strings.len() && strings[name_id] == "length"
+                    {
+                        len_of_arr.insert(dst, obj)
+                    }
+                },
+                .BinOp { dst, op: .BitAnd, lhs, rhs, .. } => {
+                    let m_opt: Option<i32> = if const_i32.lookup(rhs) is .Some(rv) {
+                        if rv >= 0 { .Some(rv) } else { .None }
+                    } else if const_i32.lookup(lhs) is .Some(lv) {
+                        if lv >= 0 { .Some(lv) } else { .None }
+                    } else {
+                        .None
+                    }
+                    if m_opt is .Some(mv) {
+                        bitand_max.insert(dst, mv)
+                    }
+                },
+                _ => {},
             }
         }
     }
@@ -2270,14 +2278,23 @@ priv fn opt_shapes_propagate_homog_array_gets(
                     false
                 }
                 if idx_ok {
-                    let elem_ty: SsaType = if sids.len() == 1u64 {
-                        .Shape { shape_id: sids[0] }
+                    if sids.len() == 1u64 {
+                        val_tv.insert(dst, SsaTypedVal { ty: .Shape { shape_id: sids[0] }, prov: .Hinted, rc: tv.rc })
                     } else {
-                        let members: Vec<SsaType> = []
-                        for sid in sids { members.push(.Shape { shape_id: sid }) }
-                        ssa_intern_union(mut local_type_table, members)
+                        // Record contiguous 2..8-shape ranges directly in `arr_union_ranges`
+                        // (keyed by SSA dst val) so they never collide with `sema.union_ranges` IDs.
+                        let lo = sids[0]
+                        let hi = sids[0]
+                        let seen: Set<u64> = Set.new()
+                        for sid in sids {
+                            if sid < lo { lo = sid }
+                            if sid > hi { hi = sid }
+                            seen.insert(sid)
+                        }
+                        if seen.len() >= 2u64 && seen.len() <= 8u64 && hi >= lo && (hi - lo + 1u64) == seen.len() {
+                            arr_union_ranges.insert(dst, (lo, hi))
+                        }
                     }
-                    val_tv.insert(dst, SsaTypedVal { ty: elem_ty, prov: .Hinted, rc: tv.rc })
                 }
             }
         }
@@ -2332,11 +2349,10 @@ priv fn opt_shapes_transform_func(
     let next_val = if f.next_val > max_val { f.next_val } else { max_val }
     let (f_folded, _did_typeof_fold) = opt_shapes_fold_typeof_cmps(f, strings, mut val_tv, mut next_val)
     let f = f_folded
-    let local_type_table = type_table.clone()
-    opt_shapes_propagate_homog_array_gets(f, tbl.num_shapes, strings, mut local_type_table, mut val_tv)
+    let param_ranges = opt_shapes_collect_param_shape_ranges(f, val_tv, tbl.num_shapes)
+    opt_shapes_propagate_homog_array_gets(f, tbl.num_shapes, strings, mut val_tv, mut param_ranges)
     let (math_globals, math_methods) = opt_shapes_collect_math_vals(f, strings, const_strs, module_writes_math)
     let proven_num = opt_shapes_collect_proven_num(f, val_tv, cat, module_writes_math)
-    let param_ranges = opt_shapes_collect_param_shape_ranges(f, val_tv, tbl.num_shapes)
     let new_blocks: Vec<SsaBlock> = []
 
     for b in f.blocks {
@@ -2364,7 +2380,7 @@ priv fn opt_shapes_transform_func(
             let inst = b.insts[i_idx]
             // Coalesce 2+ guarded IcGet/IcSet on the same object & guard kind in the same block.
             let empty_num: Map<u64, SsaType> = Map.new()
-            if opt_shapes_try_plan_guarded_access(tbl, local_type_table, strings, sema, val_tv, empty_num, param_ranges, inst) is .Some((t_obj, first_p)) {
+            if opt_shapes_try_plan_guarded_access(tbl, type_table, strings, sema, val_tv, empty_num, param_ranges, inst) is .Some((t_obj, first_p)) {
                 let span_plans: Map<u64, OptShapesGuardedPlan> = Map.new()
                 span_plans.insert(i_idx, first_p.clone())
                 let scan_num = proven_num.clone()
@@ -2377,13 +2393,12 @@ priv fn opt_shapes_transform_func(
                     .Set { .. } => {},
                 }
                 let last_match = i_idx
-                let last_field_match = i_idx
                 let span_scan_defs: Set<u64> = Set.new()
                 if ssa_inst_def(inst) is .Some(d0) { span_scan_defs.insert(d0) }
                 let scan = i_idx + 1u64
                 while scan < b.insts.len() {
                     let sinst = b.insts[scan]
-                    if opt_shapes_try_plan_guarded_access(tbl, local_type_table, strings, sema, val_tv, scan_num, param_ranges, sinst) is .Some((s_obj, sp)) {
+                    if opt_shapes_try_plan_guarded_access(tbl, type_table, strings, sema, val_tv, scan_num, param_ranges, sinst) is .Some((s_obj, sp)) {
                         if s_obj == t_obj && opt_shapes_guard_kind_eq(sp.guard_kind, first_p.guard_kind) {
                             match sp.op {
                                 .Get { dst: sdst, field_tv, .. } => {
@@ -2396,12 +2411,16 @@ priv fn opt_shapes_transform_func(
                             }
                             span_plans.insert(scan, sp)
                             last_match = scan
-                            last_field_match = scan
                             scan += 1u64
                             continue
                         }
                         break
                     }
+                    let breaks_unbox_narrow = match sinst {
+                        .UnboxJsVal { src, .. } | .Narrow { src, .. } => span_scan_defs.contains(src),
+                        _ => false,
+                    }
+                    if breaks_unbox_narrow { break }
                     if opt_shapes_inst_is_coalesce_safe(b, scan, sinst, t_obj, scan_num, const_strs, strings, used_vals, math_globals, math_methods, cat, module_writes_math) {
                         let is_tail_math_or_op = match sinst {
                             .CallIndirect { .. } => {
@@ -2423,7 +2442,6 @@ priv fn opt_shapes_transform_func(
                     }
                     break
                 }
-                let _ = last_field_match
                 if span_plans.len() >= 2u64 {
                     opt_shapes_emit_coalesced_run(
                         mut cur_block,
@@ -2536,7 +2554,7 @@ priv fn opt_shapes_transform_func(
                             .Union { union_id } => {
                                 let plan_opt: Option<OptShapesUnionRangePlan> = match opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname) {
                                     .Some(p) => .Some(p),
-                                    .None => opt_shapes_plan_type_table_union_field(tbl, local_type_table, union_id, fname),
+                                    .None => opt_shapes_plan_type_table_union_field(tbl, type_table, union_id, fname),
                                 }
                                 if plan_opt is .Some(plan) {
                                     if opt_shapes_get_plan(plan.kind_tag, tv, true) is .Some((field_tv, needs_box)) {
@@ -2674,7 +2692,7 @@ priv fn opt_shapes_transform_func(
                             .Union { union_id } => {
                                 let plan_opt: Option<OptShapesUnionRangePlan> = match opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname) {
                                     .Some(p) => .Some(p),
-                                    .None => opt_shapes_plan_type_table_union_field(tbl, local_type_table, union_id, fname),
+                                    .None => opt_shapes_plan_type_table_union_field(tbl, type_table, union_id, fname),
                                 }
                                 if plan_opt is .Some(plan)
                                     && opt_shapes_field_kind_matches(plan.kind_tag, vtv.ty)
