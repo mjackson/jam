@@ -1,0 +1,1131 @@
+namespace jam_compiler
+
+// Cytron/SSA Local-Slot Promotion (`mem2reg`) — Optimization Pass 0.
+//
+// Promotes eligible `LoadLocal`/`StoreLocal` slots into canonical block-parameter
+// SSA values (`SsaBlock.params` + edge arguments on `Br`, `CondBr`, `Switch`, `Invoke`),
+// reusing the shared CFG, strict-unwind dominators, dominance frontiers, and SSA
+// remappers from `opt/cfg.blood`.
+//
+// Soundness invariants:
+//   1. Functions containing `EvalDynamic` are skipped untouched.
+//   2. Captured mutable slots (`CellNew` / `CellGet` / `CellSet`) are never promoted.
+//   3. Slots live across `Await` / `Yield` / `YieldStar` suspension points are left
+//      to `async_opt.blood` (single-segment temporaries may still be promoted).
+//   4. Exception edges: `ssa_verify.blood` forbids block params on unwind landing pads.
+//      Any slot whose liveness-pruned iterated dominance frontier intersects a block
+//      with `exc_preds`, or that is live-in to a non-entry dominator-forest root, is
+//      excluded so catch/finally handlers always observe exact pre-throw values.
+//   5. Entry live-in / conditional-def slots: only `.Dynamic`/`.Undefined` locals may
+//      receive a synthesized entry `ConstUndef`; typed locals must be definitely defined.
+//   6. RC ownership & provenance: never fabricates `.Proven` from `.Hinted`/`.Dynamic`.
+//      Never mixes `.Owned` and `.Borrowed` stores unless conservative compatibility holds
+//      (slots mixing `.Owned` and `.Borrowed` are left untouched to preserve exact RC).
+//   7. Unreachable predecessors of reachable blocks that gain new block params receive
+//      type-exact dummy `LoadLocal` arguments so `ssa_verify.blood`'s edge checks hold.
+//   8. Post-rename per-slot soundness check verifies every replaced load satisfies all
+//      downstream use constraints (`CondNotBool`, `UnprovenFieldAccess`, `FieldTypeMismatch`,
+//      `RetTypeMismatch`, `Edge*Mismatch`, `Rc*`). Any failing slot is dropped and the
+//      function is cleanly promoted without it.
+
+@derive(Copy)
+pub struct OptMem2RegStats {
+    pub slots_promoted: u64
+    pub loads_eliminated: u64
+    pub stores_eliminated: u64
+    pub block_params_inserted: u64
+}
+
+pub fn opt_mem2reg_empty_stats() -> OptMem2RegStats {
+    OptMem2RegStats {
+        slots_promoted: 0u64,
+        loads_eliminated: 0u64,
+        stores_eliminated: 0u64,
+        block_params_inserted: 0u64,
+    }
+}
+
+priv fn opt_m2r_is_suspend(inst: SsaInst) -> bool {
+    inst is .Await { .. } | .Yield { .. } | .YieldStar { .. }
+}
+
+priv fn opt_m2r_bv_zero(words: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..words { out.push(0u64) }
+    out
+}
+
+priv fn opt_m2r_bv_has(bv: Vec<u64>, bit: u64) -> bool {
+    let w = bit / 64u64
+    let mask = 1u64 << (bit % 64u64)
+    (bv[w] & mask) != 0u64
+}
+
+priv fn opt_m2r_bv_set(mut bv: Vec<u64>, bit: u64) -> bool {
+    let w = bit / 64u64
+    let mask = 1u64 << (bit % 64u64)
+    let prev = bv[w]
+    let next = prev | mask
+    if next == prev { return false }
+    bv[w] = next
+    true
+}
+
+priv fn opt_m2r_bv_clear(mut bv: Vec<u64>, bit: u64) {
+    let w = bit / 64u64
+    let mask = 1u64 << (bit % 64u64)
+    let full: u64 = 0xFFFFFFFFFFFFFFFFu64
+    bv[w] = bv[w] & (full ^ mask)
+}
+
+/// Conservative SSA typed-value join for inserted block parameters.
+/// Unlike `ssa_join_typed`, avoids downgrading `Unboxed + Owned` or
+/// `Unboxed(I32) + Unboxed(Undefined)` to `.Borrowed`: when neither side is
+/// `.Borrowed`, the boxed JSValue result is `.Owned`!
+priv fn opt_m2r_join_tv(mut tbl: SsaTypeTable, a: SsaTypedVal, b: SsaTypedVal) -> SsaTypedVal {
+    let ty = ssa_join_type(mut tbl, a.ty, b.ty)
+    let prov = ssa_join_prov(a.prov, b.prov)
+    let rc: RcOwnership = if a.rc == .Unboxed && b.rc == .Unboxed && prov != .Dynamic {
+        if ssa_type_is_unboxed_scalar(ty) || ty == .Str {
+            .Unboxed
+        } else if ty is .Shape { .. } | .Array { .. } | .Closure { .. } | .WebObj { .. } {
+            .Unboxed
+        } else {
+            .Owned
+        }
+    } else if a.rc != .Borrowed && b.rc != .Borrowed {
+        .Owned
+    } else {
+        .Borrowed
+    }
+    SsaTypedVal { ty, prov, rc }
+}
+
+priv fn opt_m2r_undef_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_m2r_dyn_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+}
+
+/// Compute backward MAY-liveness of local slots across the full CFG (including
+/// exception edges), returning `(live_in, live_out, live_across_suspend)`.
+priv fn opt_m2r_slot_liveness(
+    f: SsaFunc,
+    cfg: OptCfg,
+    nloc: u64,
+) -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Set<u64>) {
+    let n = cfg.n
+    let words = if nloc == 0u64 { 1u64 } else { (nloc + 63u64) / 64u64 }
+    let use_bv: Vec<Vec<u64>> = []
+    let def_bv: Vec<Vec<u64>> = []
+    let live_in: Vec<Vec<u64>> = []
+    let live_out: Vec<Vec<u64>> = []
+    let has_suspend = false
+
+    for bi in 0..n {
+        let u = opt_m2r_bv_zero(words)
+        let d = opt_m2r_bv_zero(words)
+        if cfg.reachable[bi] {
+            for inst in f.blocks[bi].insts {
+                if opt_m2r_is_suspend(inst) { has_suspend = true }
+                match inst {
+                    .LoadLocal { slot, .. } if slot < nloc => {
+                        if !opt_m2r_bv_has(d, slot) {
+                            let _ = opt_m2r_bv_set(mut u, slot)
+                        }
+                    },
+                    .StoreLocal { slot, .. } if slot < nloc => {
+                        let _ = opt_m2r_bv_set(mut d, slot)
+                    },
+                    _ => {},
+                }
+            }
+        }
+        use_bv.push(move u)
+        def_bv.push(move d)
+        live_in.push(opt_m2r_bv_zero(words))
+        live_out.push(opt_m2r_bv_zero(words))
+    }
+
+    let full: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let changed = true
+    while changed {
+        changed = false
+        let bi = n
+        while bi > 0u64 {
+            bi -= 1u64
+            if !cfg.reachable[bi] { continue }
+            for w in 0..words {
+                let lo = 0u64
+                for s in cfg.succs[bi] {
+                    if cfg.reachable[s] {
+                        lo = lo | live_in[s][w]
+                    }
+                }
+                if lo != live_out[bi][w] {
+                    live_out[bi][w] = lo
+                    changed = true
+                }
+                let li = use_bv[bi][w] | (lo & (full ^ def_bv[bi][w]))
+                if li != live_in[bi][w] {
+                    live_in[bi][w] = li
+                    changed = true
+                }
+            }
+        }
+    }
+
+    let live_across_susp: Set<u64> = Set.new()
+    if has_suspend {
+        for bi in 0..n {
+            if !cfg.reachable[bi] { continue }
+            let cur = live_out[bi].clone()
+            let ii = f.blocks[bi].insts.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let inst = f.blocks[bi].insts[ii]
+                if opt_m2r_is_suspend(inst) {
+                    for slot in 0..nloc {
+                        if opt_m2r_bv_has(cur, slot) {
+                            live_across_susp.insert(slot)
+                        }
+                    }
+                } else if inst is .StoreLocal { slot, .. } && slot < nloc {
+                    opt_m2r_bv_clear(mut cur, slot)
+                } else if inst is .LoadLocal { slot, .. } && slot < nloc {
+                    let _ = opt_m2r_bv_set(mut cur, slot)
+                }
+            }
+        }
+    }
+
+    (move live_in, move live_out, move live_across_susp)
+}
+
+priv fn opt_m2r_func_has_eval(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .EvalDynamic { .. } { return true }
+        }
+    }
+    false
+}
+
+/// Collect static `(ty, prov, rc)` for all pre-existing SSA definitions in `f`.
+priv fn opt_m2r_collect_val_tv(f: SsaFunc) -> Map<u64, SsaTypedVal> {
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+        }
+    }
+    val_tv
+}
+
+/// Determine the initial candidate set of promotable local slots for `f`.
+priv fn opt_m2r_find_candidates(
+    f: SsaFunc,
+    cfg: OptCfg,
+    live_in: Vec<Vec<u64>>,
+    live_across_susp: Set<u64>,
+) -> (Vec<bool>, Vec<Vec<u64>>, Vec<bool>) {
+    let nloc = f.locals.len()
+    let excluded: Vec<bool> = []
+    let has_access: Vec<bool> = []
+    let has_owned_store: Vec<bool> = []
+    let has_borrowed_store: Vec<bool> = []
+    let has_unboxed_store: Vec<bool> = []
+    let def_blocks: Vec<Vec<u64>> = []
+    let slot_loads: Vec<Vec<u64>> = []
+    for _ in 0..nloc {
+        excluded.push(false)
+        has_access.push(false)
+        has_owned_store.push(false)
+        has_borrowed_store.push(false)
+        has_unboxed_store.push(false)
+        def_blocks.push([])
+        slot_loads.push([])
+    }
+
+    let cell_new_vals: Set<u64> = Set.new()
+    let val_tv = opt_m2r_collect_val_tv(f)
+    let load_val_to_slot: Map<u64, u64> = Map.new()
+    for bi in 0..cfg.n {
+        if !cfg.reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .CellNew { dst, .. } => { cell_new_vals.insert(dst) },
+                .LoadLocal { dst, slot, .. } if slot < nloc => {
+                    load_val_to_slot.insert(dst, slot)
+                    slot_loads[slot].push(dst)
+                    has_access[slot] = true
+                },
+                .StoreLocal { slot, .. } if slot < nloc => {
+                    has_access[slot] = true
+                    opt_cfg_add_unique_u64(mut def_blocks[slot], bi)
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Disqualify slots touching closure cells, RC mismatches, or suspension points.
+    for s in 0..nloc {
+        if !has_access[s] { excluded[s] = true }
+        if live_across_susp.contains(s) { excluded[s] = true }
+    }
+
+    for bi in 0..cfg.n {
+        if !cfg.reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .StoreLocal { slot, src } if slot < nloc => {
+                    if cell_new_vals.contains(src) {
+                        excluded[slot] = true
+                    }
+                    if val_tv.lookup(src) is .Some(stv) {
+                        match stv.rc {
+                            .Owned => has_owned_store[slot] = true,
+                            .Borrowed => has_borrowed_store[slot] = true,
+                            .Unboxed => has_unboxed_store[slot] = true,
+                        }
+                    }
+                },
+                .CellGet { cell, .. } | .CellSet { cell, .. } => {
+                    if load_val_to_slot.lookup(cell) is .Some(s) {
+                        excluded[s] = true
+                    }
+                },
+                .RcFree { src } => {
+                    if load_val_to_slot.lookup(src) is .Some(s) {
+                        if has_borrowed_store[s] || has_unboxed_store[s] {
+                            excluded[s] = true
+                        }
+                    }
+                },
+                .RcDup { src, .. } => {
+                    if load_val_to_slot.lookup(src) is .Some(s) {
+                        if has_unboxed_store[s] {
+                            excluded[s] = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Second pass for RcFree/RcDup on slots where store came after the use in block order
+    // (e.g. inside a loop) AND exclude any slot mixing Owned and Borrowed stores.
+    for s in 0..nloc {
+        if has_owned_store[s] && has_borrowed_store[s] {
+            excluded[s] = true
+        }
+    }
+    for bi in 0..cfg.n {
+        if !cfg.reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .RcFree { src } => {
+                    if load_val_to_slot.lookup(src) is .Some(s) {
+                        if has_borrowed_store[s] || has_unboxed_store[s] {
+                            excluded[s] = true
+                        }
+                    }
+                },
+                .RcDup { src, .. } => {
+                    if load_val_to_slot.lookup(src) is .Some(s) {
+                        if has_unboxed_store[s] {
+                            excluded[s] = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Also disqualify slots whose load is passed directly to an `.Owned` block param
+    // when the slot has `.Borrowed` stores.
+    let bb_idx = cfg.bb_idx
+    for bi in 0..cfg.n {
+        if !cfg.reachable[bi] { continue }
+        match f.blocks[bi].term {
+            .Br { target, args } => opt_m2r_check_borrowed_edge(f, bb_idx, target, args, load_val_to_slot, has_borrowed_store, mut excluded),
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                opt_m2r_check_borrowed_edge(f, bb_idx, then_bb, then_args, load_val_to_slot, has_borrowed_store, mut excluded)
+                opt_m2r_check_borrowed_edge(f, bb_idx, else_bb, else_args, load_val_to_slot, has_borrowed_store, mut excluded)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for c in cases {
+                    opt_m2r_check_borrowed_edge(f, bb_idx, c.target, c.args, load_val_to_slot, has_borrowed_store, mut excluded)
+                }
+                opt_m2r_check_borrowed_edge(f, bb_idx, default_bb, default_args, load_val_to_slot, has_borrowed_store, mut excluded)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_m2r_check_borrowed_edge(f, bb_idx, normal_bb, normal_args, load_val_to_slot, has_borrowed_store, mut excluded)
+                opt_m2r_check_borrowed_edge(f, bb_idx, unwind_bb, unwind_args, load_val_to_slot, has_borrowed_store, mut excluded)
+            },
+            _ => {},
+        }
+    }
+
+    // Compute liveness-pruned IDF for each remaining slot, excluding slots that:
+    //   - need a phi on an unwind landing pad (`!exc_preds[y].is_empty()`),
+    //   - are live-in to a non-entry dominator-forest root,
+    //   - are live-in at entry with a non-Dynamic / non-Undefined local type.
+    let phi_blocks: Vec<Vec<u64>> = []
+    let needs_undef: Vec<bool> = []
+    for _ in 0..nloc {
+        phi_blocks.push([])
+        needs_undef.push(false)
+    }
+
+    for s in 0..nloc {
+        if excluded[s] { continue }
+        let allow_undef = f.locals[s].ty == .Dynamic || f.locals[s].ty == .Undefined
+        if cfg.n > 0u64 && cfg.reachable[0] && opt_m2r_bv_has(live_in[0], s) {
+            if allow_undef {
+                needs_undef[s] = true
+            } else {
+                excluded[s] = true
+                continue
+            }
+        }
+        // Check non-entry dominator-forest roots (blocks severed by unwind edges).
+        let bad_root = for bi in 1..cfg.n {
+            if cfg.reachable[bi] && cfg.idom[bi].is_none() && opt_m2r_bv_has(live_in[bi], s) {
+                break true
+            }
+        } else {
+            false
+        }
+        if bad_root {
+            excluded[s] = true
+            continue
+        }
+
+        // Liveness-pruned iterated dominance frontier using `cfg.df`.
+        let has_phi: Set<u64> = Set.new()
+        let in_work: Set<u64> = Set.new()
+        let work: Vec<u64> = []
+        for dbi in def_blocks[s] {
+            if !in_work.contains(dbi) {
+                in_work.insert(dbi)
+                work.push(dbi)
+            }
+        }
+        let unwind_blocked = false
+        while !work.is_empty() {
+            let x = work.pop() ?? 0u64
+            for y in cfg.df[x] {
+                if !cfg.reachable[y] { continue }
+                if !opt_m2r_bv_has(live_in[y], s) { continue }
+                if !cfg.exc_preds[y].is_empty() {
+                    unwind_blocked = true
+                    break
+                }
+                if !has_phi.contains(y) {
+                    has_phi.insert(y)
+                    phi_blocks[s].push(y)
+                    if !in_work.contains(y) {
+                        in_work.insert(y)
+                        work.push(y)
+                    }
+                }
+            }
+            if unwind_blocked { break }
+        }
+        if unwind_blocked {
+            excluded[s] = true
+            phi_blocks[s] = []
+        }
+    }
+
+    (move excluded, move phi_blocks, move needs_undef)
+}
+
+priv fn opt_m2r_check_borrowed_edge(
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    load_val_to_slot: Map<u64, u64>,
+    has_borrowed_store: Vec<bool>,
+    mut excluded: Vec<bool>,
+) {
+    if bb_idx.lookup(target) is .Some(ti) {
+        let params = f.blocks[ti].params
+        let limit = if args.len() < params.len() { args.len() } else { params.len() }
+        for k in 0..limit {
+            if params[k].rc == .Owned {
+                if load_val_to_slot.lookup(args[k]) is .Some(s) && has_borrowed_store[s] {
+                    excluded[s] = true
+                }
+            }
+        }
+    }
+}
+
+priv struct OptM2rNewPhi {
+    bb_idx: u64
+    param_idx: u64
+    val: u64
+    slot: u64
+}
+
+priv struct OptM2rRenameState {
+    next_val: u64
+    stacks: Vec<Vec<u64>>
+    val_map: Map<u64, u64>
+    load_val_slot: Map<u64, u64>
+    loads_eliminated: u64
+    stores_eliminated: u64
+    undef_val: Option<u64>
+    bad_slots: Set<u64>
+    incoming: Map<u64, Vec<u64>>
+    phi_by_val: Map<u64, u64>
+}
+
+priv fn opt_m2r_resolve(val_map: Map<u64, u64>, v: u64) -> u64 {
+    let cur = v
+    for _ in 0..16 {
+        match val_map.lookup(cur) {
+            .Some(next) if next != cur => cur = next,
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+priv fn opt_m2r_slot_top(
+    f: SsaFunc,
+    mut st: OptM2rRenameState,
+    slot: u64,
+    allow_undef: bool,
+) -> u64 {
+    let len = st.stacks[slot].len()
+    if len > 0u64 {
+        return st.stacks[slot][len - 1u64]
+    }
+    if allow_undef {
+        if st.undef_val is .Some(uv) {
+            return uv
+        }
+        let uv = st.next_val
+        st.next_val += 1u64
+        st.undef_val = .Some(uv)
+        return uv
+    }
+    // Non-Dynamic/non-Undefined slot reached without a dominating store.
+    st.bad_slots.insert(slot)
+    0u64
+}
+
+priv fn opt_m2r_record_phi_incoming(mut st: OptM2rRenameState, phi_val: u64, arg_val: u64) {
+    if st.incoming.lookup(phi_val) is .Some(vs) {
+        let next = vs.clone()
+        next.push(arg_val)
+        st.incoming.insert(phi_val, move next)
+    } else {
+        st.incoming.insert(phi_val, [arg_val])
+    }
+}
+
+priv fn opt_m2r_edge_append_args(
+    f: SsaFunc,
+    cfg: OptCfg,
+    target_bb_id: u64,
+    args: Vec<u64>,
+    bb_phi_slots: Vec<Vec<u64>>,
+    bb_phi_vals: Vec<Vec<u64>>,
+    mut st: OptM2rRenameState,
+) -> Vec<u64> {
+    let out = args.clone()
+    if cfg.bb_idx.lookup(target_bb_id) is .Some(ti) {
+        if cfg.reachable[ti] {
+            let slots = bb_phi_slots[ti]
+            let pvals = bb_phi_vals[ti]
+            for k in 0..slots.len() {
+                let s = slots[k]
+                let allow_undef = f.locals[s].ty == .Dynamic || f.locals[s].ty == .Undefined
+                let v = opt_m2r_slot_top(f, mut st, s, allow_undef)
+                out.push(v)
+                opt_m2r_record_phi_incoming(mut st, pvals[k], v)
+            }
+        }
+    }
+    move out
+}
+
+priv fn opt_m2r_rename_block(
+    mut f: SsaFunc,
+    cfg: OptCfg,
+    children: Vec<Vec<u64>>,
+    promoted: Vec<bool>,
+    bb_phi_slots: Vec<Vec<u64>>,
+    bb_phi_vals: Vec<Vec<u64>>,
+    bi: u64,
+    mut st: OptM2rRenameState,
+) {
+    let nloc = f.locals.len()
+    let push_counts: Vec<u64> = []
+    for _ in 0..nloc { push_counts.push(0u64) }
+
+    // 1. Push newly inserted block params at the start of `bi`.
+    let pslots = bb_phi_slots[bi]
+    let pvals = bb_phi_vals[bi]
+    for k in 0..pslots.len() {
+        let s = pslots[k]
+        st.stacks[s].push(pvals[k])
+        push_counts[s] += 1u64
+    }
+
+    // 2. Rewrite instructions in `bi`, eliminating promoted LoadLocal/StoreLocal.
+    let empty_narrow: Map<u64, u64> = Map.new()
+    let new_insts: Vec<SsaInst> = []
+    for inst in f.blocks[bi].insts {
+        match inst {
+            .LoadLocal { dst, slot, .. } if slot < nloc && promoted[slot] => {
+                let allow_undef = f.locals[slot].ty == .Dynamic || f.locals[slot].ty == .Undefined
+                let cur = opt_m2r_slot_top(f, mut st, slot, allow_undef)
+                st.val_map.insert(dst, cur)
+                st.load_val_slot.insert(dst, slot)
+                st.loads_eliminated += 1u64
+            },
+            .StoreLocal { slot, src } if slot < nloc && promoted[slot] => {
+                let rv = opt_m2r_resolve(st.val_map, src)
+                st.stacks[slot].push(rv)
+                push_counts[slot] += 1u64
+                st.stores_eliminated += 1u64
+            },
+            _ => {
+                let remapped = opt_remap_inst(inst, st.val_map, empty_narrow, ssa_inst_def(inst), 0u64)
+                new_insts.push(move remapped)
+            },
+        }
+    }
+    f.blocks[bi].insts = move new_insts
+
+    // 3. Rewrite terminator operands and append edge arguments for reachable target phis.
+    let empty_bb: Map<u64, u64> = Map.new()
+    let t = opt_remap_term(f.blocks[bi].term, st.val_map, empty_narrow, empty_bb, false)
+    let new_term: SsaTerm = match t {
+        .Br { target, args } => {
+            let nargs = opt_m2r_edge_append_args(f, cfg, target, args, bb_phi_slots, bb_phi_vals, mut st)
+            .Br { target, args: move nargs }
+        },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            let ta = opt_m2r_edge_append_args(f, cfg, then_bb, then_args, bb_phi_slots, bb_phi_vals, mut st)
+            let ea = opt_m2r_edge_append_args(f, cfg, else_bb, else_args, bb_phi_slots, bb_phi_vals, mut st)
+            .CondBr { cond, then_bb, then_args: move ta, else_bb, else_args: move ea }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let ncases: Vec<SsaSwitchCase> = []
+            for c in cases {
+                let ca = opt_m2r_edge_append_args(f, cfg, c.target, c.args, bb_phi_slots, bb_phi_vals, mut st)
+                ncases.push(SsaSwitchCase { val: c.val, target: c.target, args: move ca })
+            }
+            let da = opt_m2r_edge_append_args(f, cfg, default_bb, default_args, bb_phi_slots, bb_phi_vals, mut st)
+            .Switch { val, cases: move ncases, default_bb, default_args: move da }
+        },
+        .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+            let na = opt_m2r_edge_append_args(f, cfg, normal_bb, normal_args, bb_phi_slots, bb_phi_vals, mut st)
+            .Invoke { dst, fn_id, args, normal_bb, normal_args: move na, unwind_bb, unwind_args, tv }
+        },
+        other => other,
+    }
+    f.blocks[bi].term = move new_term
+
+    // 4. Recurse into dominator-forest children.
+    for ch in children[bi] {
+        opt_m2r_rename_block(mut f, cfg, children, promoted, bb_phi_slots, bb_phi_vals, ch, mut st)
+    }
+
+    // 5. Pop definitions pushed in `bi`.
+    for s in 0..nloc {
+        for _ in 0..push_counts[s] {
+            let _ = st.stacks[s].pop() ?? 0u64
+        }
+    }
+}
+
+priv fn opt_m2r_unreach_edge_args(
+    cfg: OptCfg,
+    next_val: u64,
+    mut prefix_insts: Vec<SsaInst>,
+    target_bb_id: u64,
+    args: Vec<u64>,
+    bb_phi_slots: Vec<Vec<u64>>,
+    bb_phi_vals: Vec<Vec<u64>>,
+    phi_tv_map: Map<u64, SsaTypedVal>,
+) -> (Vec<u64>, u64) {
+    let nv = next_val
+    let out = args.clone()
+    if cfg.bb_idx.lookup(target_bb_id) is .Some(ti) {
+        if cfg.reachable[ti] {
+            let slots = bb_phi_slots[ti]
+            let pvals = bb_phi_vals[ti]
+            for k in 0..slots.len() {
+                let s = slots[k]
+                let ptv = phi_tv_map.lookup(pvals[k]) ?? opt_m2r_dyn_tv()
+                let dv = nv
+                nv += 1u64
+                if ptv.ty == .Undefined {
+                    prefix_insts.push(.ConstUndef { dst: dv })
+                } else if ptv.ty == .Null {
+                    prefix_insts.push(.ConstNull { dst: dv })
+                } else if ptv.ty == .Bool {
+                    prefix_insts.push(.ConstBool { dst: dv, val: false })
+                } else if ptv.ty == .I32 {
+                    prefix_insts.push(.ConstI32 { dst: dv, val: 0 })
+                } else if ptv.ty == .F64 {
+                    prefix_insts.push(.ConstF64 { dst: dv, val: 0.0 })
+                } else {
+                    prefix_insts.push(.LoadLocal { dst: dv, slot: s, tv: ptv })
+                }
+                out.push(dv)
+            }
+        }
+    }
+    (move out, nv)
+}
+
+priv fn opt_m2r_field_kind_matches(kind_tag: u8, ty: SsaType) -> bool {
+    match kind_tag {
+        0u8 => ty == .Bool,
+        1u8 => ty == .I32,
+        2u8 => ty == .F64,
+        3u8 => ty == .Str,
+        4u8 => true,
+        5u8 => ty is .Shape { .. } | .Null,
+        _ => false,
+    }
+}
+
+/// Verify that every replaced load value in `f` satisfies all SSA verifier
+/// constraints under the computed phi types. Returns any violating local slots.
+priv fn opt_m2r_check_transformed_func(
+    m: SsaModule,
+    f: SsaFunc,
+    cfg: OptCfg,
+    val_tv: Map<u64, SsaTypedVal>,
+    val_map: Map<u64, u64>,
+    load_val_slot: Map<u64, u64>,
+) -> Set<u64> {
+    let bad: Set<u64> = Set.new()
+    let tbl = m.type_table
+
+    // Map every new SSA value back to the set of replaced load slots that fed it (or phi slot).
+    let slot_of_val: Map<u64, u64> = Map.new()
+    for orig_ld in load_val_slot.keys() {
+        if load_val_slot.lookup(orig_ld) is .Some(s) {
+            let rv = opt_m2r_resolve(val_map, orig_ld)
+            slot_of_val.insert(rv, s)
+        }
+    }
+
+    for bi in 0..cfg.n {
+        if !cfg.reachable[bi] { continue }
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            match inst {
+                .FieldGet { obj, shape_id, .. } => {
+                    if val_tv.lookup(obj) is .Some(otv) {
+                        let exp: SsaType = .Shape { shape_id }
+                        if otv.prov != .Proven || otv.ty != exp {
+                            if slot_of_val.lookup(obj) is .Some(s) { bad.insert(s) }
+                        }
+                    }
+                },
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    if val_tv.lookup(obj) is .Some(otv) {
+                        let exp: SsaType = .Shape { shape_id }
+                        if otv.prov != .Proven || otv.ty != exp {
+                            if slot_of_val.lookup(obj) is .Some(s) { bad.insert(s) }
+                        }
+                    }
+                    if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                        if val_tv.lookup(val) is .Some(vtv) {
+                            let kt = m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag
+                            if !opt_m2r_field_kind_matches(kt, vtv.ty) {
+                                if slot_of_val.lookup(val) is .Some(s) { bad.insert(s) }
+                            }
+                        }
+                    }
+                },
+                .RcFree { src } => {
+                    if val_tv.lookup(src) is .Some(stv) {
+                        if stv.rc == .Unboxed || stv.rc == .Borrowed {
+                            if slot_of_val.lookup(src) is .Some(s) { bad.insert(s) }
+                        }
+                    }
+                },
+                .RcDup { src, .. } => {
+                    if val_tv.lookup(src) is .Some(stv) {
+                        if stv.rc == .Unboxed {
+                            if slot_of_val.lookup(src) is .Some(s) { bad.insert(s) }
+                        }
+                    }
+                },
+                .Narrow { src, guard, tv, .. } | .UnboxJsVal { src, guard, tv, .. } => {
+                    if tv.prov == .Proven && guard is .None {
+                        if val_tv.lookup(src) is .Some(stv) {
+                            if !(stv.prov == .Proven && ssa_is_subtype(tbl, stv.ty, tv.ty)) {
+                                if slot_of_val.lookup(src) is .Some(s) { bad.insert(s) }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        match b.term {
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                if val_tv.lookup(cond) is .Some(ctv) {
+                    if ctv.ty != .Bool && ctv.ty != .Dynamic {
+                        if slot_of_val.lookup(cond) is .Some(s) { bad.insert(s) }
+                    }
+                }
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, then_bb, then_args, val_tv, slot_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, else_bb, else_args, val_tv, slot_of_val, mut bad)
+            },
+            .Br { target, args } => {
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, target, args, val_tv, slot_of_val, mut bad)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for c in cases {
+                    opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, c.target, c.args, val_tv, slot_of_val, mut bad)
+                }
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, default_bb, default_args, val_tv, slot_of_val, mut bad)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, normal_bb, normal_args, val_tv, slot_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, unwind_bb, unwind_args, val_tv, slot_of_val, mut bad)
+            },
+            .Ret { val: .Some(v) } => {
+                if val_tv.lookup(v) is .Some(vtv) {
+                    if !ssa_is_subtype(tbl, vtv.ty, f.ret_ty) {
+                        if slot_of_val.lookup(v) is .Some(s) { bad.insert(s) }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    bad
+}
+
+priv fn opt_m2r_check_edge_compat(
+    tbl: SsaTypeTable,
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    slot_of_val: Map<u64, u64>,
+    mut bad: Set<u64>,
+) {
+    if bb_idx.lookup(target) is .Some(ti) {
+        let params = f.blocks[ti].params
+        let limit = if args.len() < params.len() { args.len() } else { params.len() }
+        for k in 0..limit {
+            if val_tv.lookup(args[k]) is .Some(atv) {
+                let p = params[k]
+                let ok = ssa_prov_at_least(atv.prov, p.prov)
+                    && ssa_is_subtype(tbl, atv.ty, p.ty)
+                    && !(p.rc == .Owned && atv.rc == .Borrowed)
+                    && !(p.rc == .Unboxed && atv.rc != .Unboxed)
+                if !ok {
+                    if slot_of_val.lookup(args[k]) is .Some(s) { bad.insert(s) }
+                }
+            }
+        }
+    }
+}
+
+/// Promote eligible local slots in a single function, retrying without any slot
+/// flagged by the post-rename soundness verifier (typically 1 iteration).
+priv fn opt_mem2reg_func(
+    mut m: SsaModule,
+    orig_f: SsaFunc,
+    mut stats: OptMem2RegStats,
+) -> SsaFunc {
+    let nloc = orig_f.locals.len()
+    if nloc == 0u64 || orig_f.blocks.is_empty() {
+        return orig_f.clone()
+    }
+    if opt_m2r_func_has_eval(orig_f) {
+        return orig_f.clone()
+    }
+
+    let cfg = opt_cfg_build(orig_f)
+    let children = opt_cfg_dom_children(cfg)
+    let (live_in, _live_out, live_across_susp) = opt_m2r_slot_liveness(orig_f, cfg, nloc)
+    let (excluded, phi_blocks, needs_undef) = opt_m2r_find_candidates(orig_f, cfg, live_in, live_across_susp)
+
+    // Retry loop drops only the exact slots that caused a post-rename compatibility conflict.
+    for _attempt in 0..4 {
+        let promoted: Vec<bool> = []
+        let n_promoted: u64 = 0u64
+        for s in 0..nloc {
+            let p = !excluded[s]
+            promoted.push(p)
+            if p { n_promoted += 1u64 }
+        }
+        if n_promoted == 0u64 {
+            return orig_f.clone()
+        }
+
+        let f = orig_f.clone()
+        // Ensure `f.next_val` strictly exceeds every existing SSA value ID in `f`.
+        let max_v: u64 = f.next_val
+        for b in f.blocks {
+            for p in b.params { if p.val >= max_v { max_v = p.val + 1u64 } }
+            for inst in b.insts {
+                if ssa_inst_def(inst) is .Some(d) && d >= max_v { max_v = d + 1u64 }
+            }
+            if b.term is .Invoke { dst, .. } && dst >= max_v { max_v = dst + 1u64 }
+        }
+        f.next_val = max_v
+
+        // Allocate block params for every liveness-pruned phi block.
+        let bb_phi_slots: Vec<Vec<u64>> = []
+        let bb_phi_vals: Vec<Vec<u64>> = []
+        for _ in 0..cfg.n {
+            bb_phi_slots.push([])
+            bb_phi_vals.push([])
+        }
+        let new_phis: Vec<OptM2rNewPhi> = []
+        let phi_by_val: Map<u64, u64> = Map.new()
+        let val_tv = opt_m2r_collect_val_tv(f)
+        for s in 0..nloc {
+            if !promoted[s] { continue }
+            for bi in phi_blocks[s] {
+                let pv = f.next_val
+                f.next_val += 1u64
+                let pidx = f.blocks[bi].params.len()
+                f.blocks[bi].params.push(SsaBlockParam {
+                    val: pv,
+                    ty: .Never,
+                    prov: .Proven,
+                    rc: .Unboxed,
+                })
+                bb_phi_slots[bi].push(s)
+                bb_phi_vals[bi].push(pv)
+                phi_by_val.insert(pv, new_phis.len())
+                new_phis.push(OptM2rNewPhi { bb_idx: bi, param_idx: pidx, val: pv, slot: s })
+            }
+        }
+
+        // Seed entry undef value only for promoted slots live-in at entry.
+        let stacks: Vec<Vec<u64>> = []
+        for _ in 0..nloc { stacks.push([]) }
+        let entry_undef: Option<u64> = .None
+        for s in 0..nloc {
+            if promoted[s] && needs_undef[s] {
+                let uv = match entry_undef {
+                    .Some(existing) => existing,
+                    .None => {
+                        let nuv = f.next_val
+                        f.next_val += 1u64
+                        entry_undef = .Some(nuv)
+                        nuv
+                    },
+                }
+                stacks[s].push(uv)
+            }
+        }
+
+        let rst = OptM2rRenameState {
+            next_val: f.next_val,
+            stacks: move stacks,
+            val_map: Map.new(),
+            load_val_slot: Map.new(),
+            loads_eliminated: 0u64,
+            stores_eliminated: 0u64,
+            undef_val: entry_undef,
+            bad_slots: Set.new(),
+            incoming: Map.new(),
+            phi_by_val: move phi_by_val,
+        }
+
+        if cfg.reachable[0] {
+            opt_m2r_rename_block(mut f, cfg, children, promoted, bb_phi_slots, bb_phi_vals, 0u64, mut rst)
+        }
+        for bi in 1..cfg.n {
+            if cfg.reachable[bi] && cfg.idom[bi].is_none() {
+                opt_m2r_rename_block(mut f, cfg, children, promoted, bb_phi_slots, bb_phi_vals, bi, mut rst)
+            }
+        }
+        f.next_val = rst.next_val
+
+        // If renaming discovered a non-Dynamic slot reached without a dominating def, drop it and retry.
+        if !rst.bad_slots.is_empty() {
+            let dropped = false
+            for s in 0..nloc {
+                if rst.bad_slots.contains(s) && !excluded[s] {
+                    excluded[s] = true
+                    dropped = true
+                }
+            }
+            if dropped { continue }
+            return orig_f.clone()
+        }
+
+        // Prepend the single shared `ConstUndef` at block 0 if any undef-seeded slot needed it.
+        if rst.undef_val is .Some(uv) {
+            let patched: Vec<SsaInst> = [.ConstUndef { dst: uv }]
+            for inst in f.blocks[0].insts {
+                patched.push(inst.clone())
+            }
+            f.blocks[0].insts = move patched
+            val_tv.insert(uv, opt_m2r_undef_tv())
+        }
+
+        // Fixpoint join for every inserted block param's `(ty, prov, rc)`.
+        let tbl = m.type_table
+        for phi in new_phis {
+            val_tv.insert(phi.val, SsaTypedVal { ty: .Never, prov: .Proven, rc: .Unboxed })
+        }
+        let changed = true
+        let iters: u32 = 0u32
+        while changed && iters < 16u32 {
+            changed = false
+            iters += 1u32
+            for phi in new_phis {
+                if rst.incoming.lookup(phi.val) is .Some(args) {
+                    let acc: Option<SsaTypedVal> = .None
+                    for a in args {
+                        if val_tv.lookup(a) is .Some(atv) {
+                            if atv.ty == .Never { continue }
+                            acc = match acc {
+                                .None => .Some(atv),
+                                .Some(prev) => .Some(opt_m2r_join_tv(mut tbl, prev, atv)),
+                            }
+                        }
+                    }
+                    if acc is .Some(ntv) {
+                        let old_tv = val_tv.lookup(phi.val) ?? SsaTypedVal { ty: .Never, prov: .Proven, rc: .Unboxed }
+                        if ntv != old_tv {
+                            val_tv.insert(phi.val, ntv)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        // Any phi still non-converged or unresolved widens conservatively to Dynamic.
+        let phi_tv_map: Map<u64, SsaTypedVal> = Map.new()
+        for phi in new_phis {
+            let final_tv = if changed {
+                opt_m2r_dyn_tv()
+            } else {
+                let tv = val_tv.lookup(phi.val) ?? opt_m2r_dyn_tv()
+                if tv.ty == .Never { opt_m2r_undef_tv() } else { tv }
+            }
+            f.blocks[phi.bb_idx].params[phi.param_idx] = SsaBlockParam {
+                val: phi.val,
+                ty: final_tv.ty,
+                prov: final_tv.prov,
+                rc: final_tv.rc,
+            }
+            val_tv.insert(phi.val, final_tv)
+            phi_tv_map.insert(phi.val, final_tv)
+        }
+        m.type_table = move tbl
+
+        // Verify all replaced load uses satisfy SSA invariants under the resolved phi types.
+        let bad_after = opt_m2r_check_transformed_func(m, f, cfg, val_tv, rst.val_map, rst.load_val_slot)
+        if !bad_after.is_empty() {
+            let dropped = false
+            for s in 0..nloc {
+                if bad_after.contains(s) && !excluded[s] {
+                    excluded[s] = true
+                    dropped = true
+                }
+            }
+            if dropped { continue }
+            return orig_f.clone()
+        }
+
+        // Patch outgoing edges from UNREACHABLE blocks into reachable blocks that gained phis
+        // so `ssa_verify.blood`'s edge-arity check remains 100% clean.
+        if !new_phis.is_empty() {
+            let nv = f.next_val
+            for bi in 0..cfg.n {
+                if cfg.reachable[bi] { continue }
+                let extra: Vec<SsaInst> = []
+                let orig_term = f.blocks[bi].term.clone()
+                let nt: SsaTerm = match orig_term {
+                    .Br { target, args } => {
+                        let (na, nnv) = opt_m2r_unreach_edge_args(cfg, nv, mut extra, target, args, bb_phi_slots, bb_phi_vals, phi_tv_map)
+                        nv = nnv
+                        .Br { target, args: move na }
+                    },
+                    .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                        let (ta, nnv1) = opt_m2r_unreach_edge_args(cfg, nv, mut extra, then_bb, then_args, bb_phi_slots, bb_phi_vals, phi_tv_map)
+                        let (ea, nnv2) = opt_m2r_unreach_edge_args(cfg, nnv1, mut extra, else_bb, else_args, bb_phi_slots, bb_phi_vals, phi_tv_map)
+                        nv = nnv2
+                        .CondBr { cond, then_bb, then_args: move ta, else_bb, else_args: move ea }
+                    },
+                    .Switch { val, cases, default_bb, default_args } => {
+                        let ncases: Vec<SsaSwitchCase> = []
+                        for c in cases {
+                            let (ca, nnv) = opt_m2r_unreach_edge_args(cfg, nv, mut extra, c.target, c.args, bb_phi_slots, bb_phi_vals, phi_tv_map)
+                            nv = nnv
+                            ncases.push(SsaSwitchCase { val: c.val, target: c.target, args: move ca })
+                        }
+                        let (da, nnv_d) = opt_m2r_unreach_edge_args(cfg, nv, mut extra, default_bb, default_args, bb_phi_slots, bb_phi_vals, phi_tv_map)
+                        nv = nnv_d
+                        .Switch { val, cases: move ncases, default_bb, default_args: move da }
+                    },
+                    .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+                        let (na, nnv) = opt_m2r_unreach_edge_args(cfg, nv, mut extra, normal_bb, normal_args, bb_phi_slots, bb_phi_vals, phi_tv_map)
+                        nv = nnv
+                        .Invoke { dst, fn_id, args: args.clone(), normal_bb, normal_args: move na, unwind_bb, unwind_args: unwind_args.clone(), tv }
+                    },
+                    other => other.clone(),
+                }
+                for ei in extra {
+                    f.blocks[bi].insts.push(ei.clone())
+                }
+                f.blocks[bi].term = move nt
+            }
+            f.next_val = nv
+        }
+
+        stats.slots_promoted += n_promoted
+        stats.loads_eliminated += rst.loads_eliminated
+        stats.stores_eliminated += rst.stores_eliminated
+        stats.block_params_inserted += new_phis.len()
+        return move f
+    }
+
+    orig_f.clone()
+}
+
+/// Promote eligible `LoadLocal`/`StoreLocal` slots to canonical block-parameter
+/// SSA values across every function in `m`.
+pub fn opt_mem2reg_module(m: SsaModule) -> (SsaModule, OptMem2RegStats) {
+    let out = m.clone()
+    let stats = opt_mem2reg_empty_stats()
+    let nfns = out.functions.len()
+    for fi in 0..nfns {
+        let f = out.functions[fi].clone()
+        let nf = opt_mem2reg_func(mut out, f, mut stats)
+        out.functions[fi] = move nf
+    }
+    (move out, move stats)
+}
