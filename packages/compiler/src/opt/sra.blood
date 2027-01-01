@@ -45,15 +45,6 @@ fn opt_has_suspend_or_eval(f: SsaFunc) -> bool {
     false
 }
 
-priv fn opt_sra_lookup_esc(esc_db: EscapeDb, fn_id: u64, val_id: u64) -> Option<AllocEscapeInfo> {
-    if esc_db.allocs.lookup(ipa_esc_key(fn_id, val_id)) is .Some(info) {
-        if info.fn_id == fn_id && info.val_id == val_id {
-            return .Some(info)
-        }
-    }
-    .None
-}
-
 priv fn opt_sra_tv_compat(tbl: SsaTypeTable, src: SsaTypedVal, dst: SsaTypedVal) -> bool {
     if !ssa_prov_at_least(src.prov, dst.prov) { return false }
     if !ssa_is_subtype(tbl, src.ty, dst.ty) { return false }
@@ -140,79 +131,444 @@ fn opt_obj_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>, Vec<
     (move aliases, move alias_list, move narrows)
 }
 
-/// Verify that EVERY use of any value in `aliases` is strictly a matching
-/// `FieldGet`, `FieldSet.obj` (with `val` not in `aliases`), or pure same-shape `Narrow`.
-/// Returns `(ok, single_block_idx, field_set_count, field_get_count, touched_fields)`.
-priv fn opt_sra_check_uses(
-    m: SsaModule,
-    f: SsaFunc,
-    def_bi: u64,
-    shape_id: u64,
-    aliases: Set<u64>,
-    narrows: Set<u64>,
-) -> (bool, bool, u64, u64, Set<u32>) {
-    let nfields = m.shapes[shape_id].fields.len()
-    let all_in_def_bb = true
-    let n_sets: u64 = 0u64
-    let n_gets: u64 = 0u64
-    let touched: Set<u32> = Set.new()
+priv fn opt_sra_find_field_by_name(m: SsaModule, shape_id: u64, name_id: u64) -> Option<u32> {
+    if shape_id >= m.shapes.len() || name_id >= m.strings.len() { return .None }
+    let fname = m.strings[name_id]
+    let fields = m.shapes[shape_id].fields
+    for fi in 0u64..fields.len() {
+        let nid = fields[fi].name_id
+        if nid < m.strings.len() && m.strings[nid] == fname {
+            return .Some(fi.to_u32())
+        }
+    }
+    .None
+}
 
-    for bi in 0u64..f.blocks.len() {
-        let b = f.blocks[bi]
+priv fn opt_sra_inst_is_non_transfer_use(inst: SsaInst) -> bool {
+    inst is .BinOp { .. } | .UnaryOp { .. } | .TypeGuard { .. } | .UnboxJsVal { .. } | .Narrow { .. } | .BoxJsVal { .. }
+}
+
+priv fn opt_sra_val_is_imm_def(f: SsaFunc, val_id: u64, val_tv: Map<u64, SsaTypedVal>) -> bool {
+    if val_tv.lookup(val_id) is .Some(tv) && tv.rc == .Unboxed {
+        return true
+    }
+    for b in f.blocks {
         for inst in b.insts {
             match inst {
-                .FieldGet { obj, shape_id: fsid, field_idx, .. } => {
-                    if aliases.contains(obj) {
-                        if fsid != shape_id || field_idx.to_u64() >= nfields {
-                            return (false, false, 0u64, 0u64, move touched)
+                .ConstUndef { dst } | .ConstNull { dst } | .ConstBool { dst, .. }
+                | .ConstI32 { dst, .. } | .ConstF64 { dst, .. } if dst == val_id => return true,
+                .BoxJsVal { dst, src } if dst == val_id => {
+                    if val_tv.lookup(src) is .Some(stv) && stv.rc == .Unboxed {
+                        return true
+                    }
+                    return false
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv struct OptSraPlan {
+    ok: bool
+    single_bb: bool
+    aliases: Set<u64>
+    narrows: Set<u64>
+    rc_dups_elide: Set<u64>
+    locals: Set<u64>
+    removed_params: Set<u64> // (bi << 32) | param_idx
+    fold_guards: Map<u64, bool>
+    fold_conds: Map<u64, (u64, Vec<u64>)>
+    dead_blocks: Set<u64>
+    ic_get_rewrites: Map<u64, u32> // (bi << 32) | ii -> field_idx
+    ic_set_rewrites: Map<u64, u32> // (def_bi << 32) | ii -> field_idx (literal init on obj_dst only)
+    touched: Set<u32>
+}
+
+priv fn opt_sra_pack_pair(a: u64, b: u64) -> u64 {
+    (a << 32) | (b & 0xFFFFFFFFu64)
+}
+
+priv fn opt_sra_empty_plan() -> OptSraPlan {
+    OptSraPlan {
+        ok: false,
+        single_bb: false,
+        aliases: Set.new(),
+        narrows: Set.new(),
+        rc_dups_elide: Set.new(),
+        locals: Set.new(),
+        removed_params: Set.new(),
+        fold_guards: Map.new(),
+        fold_conds: Map.new(),
+        dead_blocks: Set.new(),
+        ic_get_rewrites: Map.new(),
+        ic_set_rewrites: Map.new(),
+        touched: Set.new(),
+    }
+}
+
+priv fn opt_sra_term_targets_param_removed(
+    term: SsaTerm,
+    cfg: OptCfg,
+    aliases: Set<u64>,
+    removed_params: Set<u64>,
+    is_folded_cond: bool,
+    live_args: Vec<u64>,
+) -> bool {
+    if is_folded_cond {
+        for u in live_args {
+            if aliases.contains(u) { return false }
+        }
+        return true
+    }
+    match term {
+        .Unreachable => true,
+        .Ret { val } => match val {
+            .Some(v) => !aliases.contains(v),
+            .None => true,
+        },
+        .Throw { val } => !aliases.contains(val),
+        .Br { target, args } => opt_sra_edge_args_ok(cfg, target, args, aliases, removed_params),
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            if aliases.contains(cond) { return false }
+            opt_sra_edge_args_ok(cfg, then_bb, then_args, aliases, removed_params)
+                && opt_sra_edge_args_ok(cfg, else_bb, else_args, aliases, removed_params)
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            if aliases.contains(val) { return false }
+            for sc in cases {
+                if aliases.contains(sc.val) { return false }
+                if !opt_sra_edge_args_ok(cfg, sc.target, sc.args, aliases, removed_params) { return false }
+            }
+            opt_sra_edge_args_ok(cfg, default_bb, default_args, aliases, removed_params)
+        },
+        .Invoke { args, normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+            for a in args { if aliases.contains(a) { return false } }
+            opt_sra_edge_args_ok(cfg, normal_bb, normal_args, aliases, removed_params)
+                && opt_sra_edge_args_ok(cfg, unwind_bb, unwind_args, aliases, removed_params)
+        },
+    }
+}
+
+priv fn opt_sra_edge_args_ok(
+    cfg: OptCfg,
+    target: u64,
+    args: Vec<u64>,
+    aliases: Set<u64>,
+    removed_params: Set<u64>,
+) -> bool {
+    let tbi = match cfg.bb_idx.lookup(target) {
+        .Some(idx) => idx,
+        .None => {
+            for a in args { if aliases.contains(a) { return false } }
+            return true
+        },
+    }
+    for pi in 0u64..args.len() {
+        if aliases.contains(args[pi]) && !removed_params.contains(opt_sra_pack_pair(tbi, pi)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_sra_check_edge_all_aliases(
+    f: SsaFunc,
+    cfg: OptCfg,
+    tbi: u64,
+    pi: u64,
+    aliases: Set<u64>,
+    dead_blocks: Set<u64>,
+    fold_conds: Map<u64, (u64, Vec<u64>)>,
+) -> bool {
+    let target_id = f.blocks[tbi].id
+    let saw_edge = false
+    for bi in 0u64..f.blocks.len() {
+        if dead_blocks.contains(bi) || !cfg.reachable[bi] { continue }
+        let term = f.blocks[bi].term
+        if fold_conds.lookup(bi) is .Some((lbb, largs)) {
+            if lbb == target_id {
+                if pi >= largs.len() || !aliases.contains(largs[pi]) { return false }
+                saw_edge = true
+            }
+            continue
+        }
+        match term {
+            .Br { target, args } if target == target_id => {
+                if pi >= args.len() || !aliases.contains(args[pi]) { return false }
+                saw_edge = true
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if then_bb == target_id {
+                    if pi >= then_args.len() || !aliases.contains(then_args[pi]) { return false }
+                    saw_edge = true
+                }
+                if else_bb == target_id {
+                    if pi >= else_args.len() || !aliases.contains(else_args[pi]) { return false }
+                    saw_edge = true
+                }
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    if sc.target == target_id {
+                        if pi >= sc.args.len() || !aliases.contains(sc.args[pi]) { return false }
+                        saw_edge = true
+                    }
+                }
+                if default_bb == target_id {
+                    if pi >= default_args.len() || !aliases.contains(default_args[pi]) { return false }
+                    saw_edge = true
+                }
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                if unwind_bb == target_id { return false }
+                if normal_bb == target_id {
+                    if pi >= normal_args.len() || !aliases.contains(normal_args[pi]) { return false }
+                    saw_edge = true
+                }
+            },
+            _ => {},
+        }
+    }
+    saw_edge
+}
+
+priv fn opt_sra_local_only_aliases(f: SsaFunc, slot: u64, aliases: Set<u64>, dead_blocks: Set<u64>) -> bool {
+    if slot >= f.locals.len() || f.locals[slot].is_param { return false }
+    for bi in 0u64..f.blocks.len() {
+        if dead_blocks.contains(bi) { continue }
+        for inst in f.blocks[bi].insts {
+            if inst is .StoreLocal { slot: s, src } && s == slot {
+                if !aliases.contains(src) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Build a strictly conservative post-inline intra-procedural SRA plan for `obj_dst`.
+/// Handles pure & folded-`IsShape` `Narrow`s, single-owner non-escaping local slots,
+/// block-parameter phi forwarding where every live incoming edge is strictly an alias
+/// of this single `NewAotObject`, `RcDup`/`RcFree` on the object itself, and guarded
+/// `IsShape`/`IsShapeRange` diamonds (dead branch elimination + shape-matching `IcGet`).
+priv fn opt_sra_analyze_object(
+    m: SsaModule,
+    f: SsaFunc,
+    cfg: OptCfg,
+    def_bi: u64,
+    obj_dst: u64,
+    shape_id: u64,
+) -> OptSraPlan {
+    let p = opt_sra_empty_plan()
+    let nfields = m.shapes[shape_id].fields.len()
+    let expected: SsaType = .Shape { shape_id }
+    p.aliases.insert(obj_dst)
+    let false_guard_live: Set<u64> = Set.new()
+
+    let iter: u64 = 0u64
+    let changed = true
+    while changed && iter < 8u64 {
+        changed = false
+        iter += 1u64
+
+        // A. Fold IsShape / IsShapeRange guards on known aliases.
+        for bi in 0u64..f.blocks.len() {
+            if p.dead_blocks.contains(bi) { continue }
+            for inst in f.blocks[bi].insts {
+                if inst is .TypeGuard { dst, src, kind } && p.aliases.contains(src) {
+                    if p.fold_guards.lookup(dst) is .None {
+                        let bv_opt: Option<bool> = match kind {
+                            .IsShape { shape_id: gsid } => .Some(gsid == shape_id),
+                            .IsShapeRange { lo_shape_id, hi_shape_id } => {
+                                .Some(opt_shapes_check_in_range(shape_id, lo_shape_id, hi_shape_id))
+                            },
+                            _ => .None,
                         }
+                        if bv_opt is .Some(bv) {
+                            p.fold_guards.insert(dst, bv)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // B. Fold CondBr on folded guards when the dead target has strictly 1 normal pred and 0 exc preds.
+        for bi in 0u64..f.blocks.len() {
+            if p.dead_blocks.contains(bi) || p.fold_conds.lookup(bi) is .Some(_) { continue }
+            if f.blocks[bi].term is .CondBr { cond, then_bb, then_args, else_bb, else_args } {
+                if p.fold_guards.lookup(cond) is .Some(bval) {
+                    let (live_bb, live_args, dead_bb) = if bval {
+                        (then_bb, then_args.clone(), else_bb)
+                    } else {
+                        (else_bb, else_args.clone(), then_bb)
+                    }
+                    if live_bb != dead_bb {
+                        if cfg.bb_idx.lookup(dead_bb) is .Some(dead_bi) {
+                            if dead_bi != 0u64 && cfg.exc_preds[dead_bi].is_empty()
+                                && cfg.norm_preds[dead_bi].len() == 1u64
+                                && cfg.norm_preds[dead_bi][0] == bi
+                                && !p.aliases.contains(cond)
+                            {
+                                p.fold_conds.insert(bi, (live_bb, live_args.clone()))
+                                p.dead_blocks.insert(dead_bi)
+                                if !bval {
+                                    if cfg.bb_idx.lookup(live_bb) is .Some(live_bi) {
+                                        if cfg.norm_preds[live_bi].len() == 1u64 && cfg.norm_preds[live_bi][0] == bi {
+                                            false_guard_live.insert(live_bi)
+                                        }
+                                    }
+                                }
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // C. Propagate aliases through Narrow, RcDup, alias-only locals, and alias-only block params.
+        for bi in 0u64..f.blocks.len() {
+            if p.dead_blocks.contains(bi) { continue }
+            for inst in f.blocks[bi].insts {
+                match inst {
+                    .Narrow { dst, src, guard, tv } if p.aliases.contains(src) && !p.aliases.contains(dst) => {
+                        let pure_ok = guard is .None && ((tv.prov == .Proven && tv.ty == expected) || tv.ty == .Dynamic)
+                        let guarded_ok = if guard is .Some(g) {
+                            p.fold_guards.lookup(g) is .Some(true) && (tv.ty == expected || tv.ty == .Dynamic)
+                        } else { false }
+                        if pure_ok || guarded_ok {
+                            p.aliases.insert(dst)
+                            p.narrows.insert(dst)
+                            changed = true
+                        }
+                    },
+                    .BoxJsVal { dst, src } if p.aliases.contains(src) && !p.aliases.contains(dst) => {
+                        p.aliases.insert(dst)
+                        p.narrows.insert(dst)
+                        changed = true
+                    },
+                    .RcDup { dst, src } if p.aliases.contains(src) && !p.aliases.contains(dst) => {
+                        p.aliases.insert(dst)
+                        p.rc_dups_elide.insert(dst)
+                        changed = true
+                    },
+                    .StoreLocal { slot, src } if p.aliases.contains(src) && !p.locals.contains(slot) => {
+                        if opt_sra_local_only_aliases(f, slot, p.aliases, p.dead_blocks) {
+                            p.locals.insert(slot)
+                            changed = true
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } if p.locals.contains(slot) && !p.aliases.contains(dst) => {
+                        p.aliases.insert(dst)
+                        changed = true
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        for tbi in 1u64..f.blocks.len() {
+            if p.dead_blocks.contains(tbi) || !cfg.reachable[tbi] || !cfg.exc_preds[tbi].is_empty() { continue }
+            let params = f.blocks[tbi].params
+            for pi in 0u64..params.len() {
+                let pv = params[pi].val
+                if p.aliases.contains(pv) { continue }
+                if opt_sra_check_edge_all_aliases(f, cfg, tbi, pi, p.aliases, p.dead_blocks, p.fold_conds) {
+                    p.aliases.insert(pv)
+                    p.removed_params.insert(opt_sra_pack_pair(tbi, pi))
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // D. Verify every live use of every alias is strictly in the safe allowlist.
+    let all_in_def_bb = p.dead_blocks.is_empty() && p.removed_params.is_empty() && p.locals.is_empty() && p.fold_guards.is_empty() && p.rc_dups_elide.is_empty()
+    for bi in 0u64..f.blocks.len() {
+        if p.dead_blocks.contains(bi) { continue }
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            let inst = b.insts[ii]
+            match inst {
+                .NewAotObject { dst, .. } if dst == obj_dst => {},
+                .FieldGet { obj, shape_id: fsid, field_idx, .. } => {
+                    if p.aliases.contains(obj) {
+                        if fsid != shape_id || field_idx.to_u64() >= nfields { return p }
                         if bi != def_bi { all_in_def_bb = false }
-                        n_gets += 1u64
-                        touched.insert(field_idx)
+                        p.touched.insert(field_idx)
                     }
                 },
                 .FieldSet { obj, shape_id: fsid, field_idx, val } => {
-                    if aliases.contains(val) {
-                        // Object stored into any field -> escapes or self-references.
-                        return (false, false, 0u64, 0u64, move touched)
-                    }
-                    if aliases.contains(obj) {
-                        if fsid != shape_id || field_idx.to_u64() >= nfields {
-                            return (false, false, 0u64, 0u64, move touched)
-                        }
+                    if p.aliases.contains(val) { return p }
+                    if p.aliases.contains(obj) {
+                        if fsid != shape_id || field_idx.to_u64() >= nfields { return p }
                         if bi != def_bi { all_in_def_bb = false }
-                        n_sets += 1u64
-                        touched.insert(field_idx)
+                        p.touched.insert(field_idx)
                     }
                 },
-                .Narrow { dst, src, .. } => {
-                    if aliases.contains(src) {
-                        if !narrows.contains(dst) {
-                            return (false, false, 0u64, 0u64, move touched)
-                        }
-                        if bi != def_bi { all_in_def_bb = false }
+                .IcGet { obj, name_id, .. } if p.aliases.contains(obj) => {
+                    if !false_guard_live.contains(bi) { return p }
+                    let fi = opt_sra_find_field_by_name(m, shape_id, name_id) ?? { return p }
+                    p.ic_get_rewrites.insert(opt_sra_pack_pair(bi, ii), fi)
+                    p.touched.insert(fi)
+                    all_in_def_bb = false
+                },
+                .IcSet { obj, name_id, val, .. } => {
+                    if p.aliases.contains(val) { return p }
+                    if p.aliases.contains(obj) {
+                        // Only allow literal-initializer IcSet directly on `obj_dst` matching a shape field.
+                        if obj != obj_dst { return p }
+                        let fi = opt_sra_find_field_by_name(m, shape_id, name_id) ?? { return p }
+                        p.ic_set_rewrites.insert(opt_sra_pack_pair(bi, ii), fi)
+                        p.touched.insert(fi)
+                        all_in_def_bb = false
                     }
+                },
+                .Narrow { dst, src, .. } | .BoxJsVal { dst, src } if p.aliases.contains(src) => {
+                    if !p.narrows.contains(dst) { return p }
+                    if bi != def_bi { all_in_def_bb = false }
+                },
+                .TypeGuard { dst, src, .. } if p.aliases.contains(src) => {
+                    if p.fold_guards.lookup(dst) is .None { return p }
+                    all_in_def_bb = false
+                },
+                .RcDup { dst, src } if p.aliases.contains(src) => {
+                    if !p.rc_dups_elide.contains(dst) { return p }
+                    all_in_def_bb = false
+                },
+                .RcFree { src } if p.aliases.contains(src) => {
+                    all_in_def_bb = false
+                },
+                .StoreLocal { slot, src } if p.aliases.contains(src) => {
+                    if !p.locals.contains(slot) { return p }
+                    all_in_def_bb = false
+                },
+                .LoadLocal { slot, .. } if p.locals.contains(slot) => {
+                    all_in_def_bb = false
                 },
                 _ => {
                     let uses: Vec<u64> = []
                     ssa_inst_uses(inst, mut uses)
                     for u in uses {
-                        if aliases.contains(u) {
-                            return (false, false, 0u64, 0u64, move touched)
-                        }
+                        if p.aliases.contains(u) { return p }
                     }
                 },
             }
         }
-        let tuses: Vec<u64> = []
-        ssa_term_uses(b.term, mut tuses)
-        for u in tuses {
-            if aliases.contains(u) {
-                return (false, false, 0u64, 0u64, move touched)
-            }
+        let (is_fc, live_args): (bool, Vec<u64>) = match p.fold_conds.lookup(bi) {
+            .Some((_, la)) => (true, la),
+            .None => (false, []),
+        }
+        if !opt_sra_term_targets_param_removed(b.term, cfg, p.aliases, p.removed_params, is_fc, live_args) {
+            return p
         }
     }
-    (true, all_in_def_bb, n_sets, n_gets, move touched)
+
+    p.ok = true
+    p.single_bb = all_in_def_bb
+    p
 }
 
 priv fn opt_sra_rewrite_val(val_subst: Map<u64, u64>, v: u64) -> u64 {
@@ -335,11 +691,11 @@ priv fn opt_sra_try_single_block(
 }
 
 priv fn opt_sra_field_default_tv(kind_tag: u8) -> Option<SsaTypedVal> {
-    // Multi-block SRA only promotes unboxed primitive scalar fields (zero RC ops).
     match kind_tag {
         0u8 => .Some(SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }),
         1u8 => .Some(SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }),
         2u8 => .Some(SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }),
+        4u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
         _ => .None,
     }
 }
@@ -350,60 +706,258 @@ priv fn opt_sra_emit_default_const(mut f: SsaFunc, mut out: Vec<SsaInst>, kind_t
         0u8 => out.push(.ConstBool { dst: v, val: false }),
         1u8 => out.push(.ConstI32 { dst: v, val: 0 }),
         2u8 => out.push(.ConstF64 { dst: v, val: 0.0 }),
+        4u8 => out.push(.ConstUndef { dst: v }),
         _ => return .None,
     }
     .Some(v)
 }
 
-/// Multi-block SRA: lower each promoted field to a typed `.Stack` local slot
-/// (which `opt_mem2reg_module` lifts into SSA block parameters).
+priv fn opt_sra_dyn_field_rc_safe(
+    f: SsaFunc,
+    plan: OptSraPlan,
+    fi: u32,
+    val_tv: Map<u64, SsaTypedVal>,
+    rc_frees: Set<u64>,
+    rc_dups: Set<u64>,
+) -> bool {
+    let get_dsts: Set<u64> = Set.new()
+    let all_imm = true
+    for bi in 0u64..f.blocks.len() {
+        if plan.dead_blocks.contains(bi) { continue }
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            match inst {
+                .FieldSet { obj, field_idx, val, .. } if plan.aliases.contains(obj) && field_idx == fi => {
+                    if !opt_sra_val_is_imm_def(f, val, val_tv) { all_imm = false }
+                },
+                .IcSet { val, .. } => {
+                    if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) && rfi == fi {
+                        if !opt_sra_val_is_imm_def(f, val, val_tv) { all_imm = false }
+                    }
+                },
+                .FieldGet { dst, obj, field_idx, tv, .. } if plan.aliases.contains(obj) && field_idx == fi => {
+                    if rc_frees.contains(dst) || rc_dups.contains(dst) { return false }
+                    if tv.rc == .Owned { get_dsts.insert(dst) }
+                },
+                .IcGet { dst, .. } if plan.ic_get_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) && rfi == fi => {
+                    if rc_frees.contains(dst) || rc_dups.contains(dst) { return false }
+                    get_dsts.insert(dst)
+                },
+                _ => {},
+            }
+        }
+    }
+    if all_imm || get_dsts.is_empty() { return true }
+    let cfg_rc = opt_cfg_build(f)
+    // Follow single-hop/multi-hop diamond join phis (e.g. from IsShape diamonds) transitively.
+    let rc_changed = true
+    let rc_iter: u64 = 0u64
+    while rc_changed && rc_iter < 4u64 {
+        rc_changed = false
+        rc_iter += 1u64
+        for bi in 0u64..f.blocks.len() {
+            if plan.dead_blocks.contains(bi) { continue }
+            for inst in f.blocks[bi].insts {
+                match inst {
+                    .Narrow { dst, src, .. } | .BoxJsVal { dst, src } if get_dsts.contains(src) && !get_dsts.contains(dst) => {
+                        if rc_frees.contains(dst) || rc_dups.contains(dst) { return false }
+                        get_dsts.insert(dst)
+                        rc_changed = true
+                    },
+                    _ => {},
+                }
+            }
+            match f.blocks[bi].term {
+                .Br { target, args } => {
+                    if cfg_rc.bb_idx.lookup(target) is .Some(tbi) && !plan.dead_blocks.contains(tbi) {
+                        for pi in 0u64..args.len() {
+                            if get_dsts.contains(args[pi]) && pi < f.blocks[tbi].params.len() {
+                                let pv = f.blocks[tbi].params[pi].val
+                                if rc_frees.contains(pv) || rc_dups.contains(pv) { return false }
+                                if !get_dsts.contains(pv) {
+                                    get_dsts.insert(pv)
+                                    rc_changed = true
+                                }
+                            }
+                        }
+                    }
+                },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    let check_pair: Vec<(u64, Vec<u64>)> = [(then_bb, then_args.clone()), (else_bb, else_args.clone())]
+                    for (tbb, targs) in check_pair {
+                        if cfg_rc.bb_idx.lookup(tbb) is .Some(tbi) && !plan.dead_blocks.contains(tbi) {
+                            for pi in 0u64..targs.len() {
+                                if get_dsts.contains(targs[pi]) && pi < f.blocks[tbi].params.len() {
+                                    let pv = f.blocks[tbi].params[pi].val
+                                    if rc_frees.contains(pv) || rc_dups.contains(pv) { return false }
+                                    if !get_dsts.contains(pv) {
+                                        get_dsts.insert(pv)
+                                        rc_changed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for bi in 0u64..f.blocks.len() {
+        if plan.dead_blocks.contains(bi) { continue }
+        for inst in f.blocks[bi].insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                if get_dsts.contains(u) && !opt_sra_inst_is_non_transfer_use(inst) {
+                    return false
+                }
+            }
+        }
+        match f.blocks[bi].term {
+            .Ret { val: .Some(v) } if get_dsts.contains(v) => return false,
+            .Throw { val } if get_dsts.contains(val) => return false,
+            .Invoke { args, .. } => {
+                for a in args { if get_dsts.contains(a) { return false } }
+            },
+            .Switch { val, cases, .. } => {
+                if get_dsts.contains(val) { return false }
+                for sc in cases { if get_dsts.contains(sc.val) { return false } }
+            },
+            .CondBr { cond, .. } if get_dsts.contains(cond) => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn opt_sra_strip_edge_args(cfg: OptCfg, target: u64, args: Vec<u64>, removed_params: Set<u64>) -> Vec<u64> {
+    if removed_params.is_empty() { return args.clone() }
+    let tbi = match cfg.bb_idx.lookup(target) {
+        .Some(idx) => idx,
+        .None => return args.clone(),
+    }
+    let out: Vec<u64> = []
+    for pi in 0u64..args.len() {
+        if !removed_params.contains(opt_sra_pack_pair(tbi, pi)) {
+            out.push(args[pi])
+        }
+    }
+    out
+}
+
+/// Multi-block / post-inline SRA: apply folded `IsShape` guards & dead-branch
+/// pruning, strip alias-only block params/locals/`RcDup`/`RcFree`, and lower
+/// each promoted field to a typed `.Stack` local slot (lifted by `mem2reg`).
 priv fn opt_sra_try_multi_block(
     m: SsaModule,
-    mut f: SsaFunc,
+    f_in: SsaFunc,
     cfg: OptCfg,
     def_bi: u64,
     obj_dst: u64,
     shape_id: u64,
-    aliases: Set<u64>,
-    narrows: Set<u64>,
+    plan: OptSraPlan,
     val_tv: Map<u64, SsaTypedVal>,
     rc_frees: Set<u64>,
-    touched: Set<u32>,
+    rc_dups: Set<u64>,
     mut stats: OptSraStats,
-) -> bool {
+) -> Option<SsaFunc> {
     let sh = m.shapes[shape_id]
     let tbl = m.type_table
     let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
 
-    // Reject if def_bi or any FieldGet/FieldSet crosses an unwind-edge block to preserve exact catch/finally state.
-    if !cfg.exc_preds[def_bi].is_empty() || cfg.in_unwind_region[def_bi] { return false }
-    for bi in 0u64..f.blocks.len() {
-        for inst in f.blocks[bi].insts {
-            if inst is .FieldSet { obj, field_idx, val, .. } && aliases.contains(obj) {
-                if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return false }
-                let ftv = opt_sra_field_default_tv(sh.fields[field_idx.to_u64()].kind_tag) ?? { return false }
-                let vtv = val_tv.lookup(val) ?? dyn_tv
-                if !opt_sra_tv_compat(tbl, vtv, ftv) { return false }
-            }
-            if inst is .FieldGet { dst, obj, field_idx, tv, .. } && aliases.contains(obj) {
-                if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return false }
-                let ftv = opt_sra_field_default_tv(sh.fields[field_idx.to_u64()].kind_tag) ?? { return false }
-                if !opt_sra_tv_compat(tbl, ftv, tv) { return false }
-                if rc_frees.contains(dst) && ftv.rc != .Owned { return false }
+    // Reject if def_bi or any live FieldGet/FieldSet/IcGet crosses an unwind-edge block.
+    if !cfg.exc_preds[def_bi].is_empty() || cfg.in_unwind_region[def_bi] { return .None }
+    if !plan.fold_guards.is_empty() {
+        for bi in 0u64..f_in.blocks.len() {
+            if plan.dead_blocks.contains(bi) { continue }
+            for inst in f_in.blocks[bi].insts {
+                if inst is .TypeGuard { dst, .. } && plan.fold_guards.lookup(dst) is .Some(_) {
+                    if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return .None }
+                }
             }
         }
     }
-    // Validate every touched field has a supported scalar/dynamic default before mutating `f.locals`.
+    let fi_ktag: Map<u32, u8> = Map.new()
     for fi in 0u32..sh.fields.len().to_u32() {
-        if !touched.contains(fi) { continue }
-        let ktag = sh.fields[fi.to_u64()].kind_tag
-        if opt_sra_field_default_tv(ktag) is .None { return false }
+        if plan.touched.contains(fi) {
+            fi_ktag.insert(fi, sh.fields[fi.to_u64()].kind_tag)
+        }
     }
+    if !plan.ic_set_rewrites.is_empty() {
+        for bi in 0u64..f_in.blocks.len() {
+            if plan.dead_blocks.contains(bi) { continue }
+            for ii in 0u64..f_in.blocks[bi].insts.len() {
+                if f_in.blocks[bi].insts[ii] is .IcSet { val, .. } {
+                    if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
+                        let cur_kt = fi_ktag.lookup(rfi) ?? 4u8
+                        let ftv = opt_sra_field_default_tv(cur_kt) ?? { return .None }
+                        let vtv = val_tv.lookup(val) ?? dyn_tv
+                        if !opt_sra_tv_compat(tbl, vtv, ftv) {
+                            fi_ktag.insert(rfi, 4u8)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for bi in 0u64..f_in.blocks.len() {
+        if plan.dead_blocks.contains(bi) { continue }
+        for ii in 0u64..f_in.blocks[bi].insts.len() {
+            let inst = f_in.blocks[bi].insts[ii]
+            if inst is .FieldSet { obj, field_idx, val, .. } && plan.aliases.contains(obj) {
+                if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return .None }
+                let kt = fi_ktag.lookup(field_idx) ?? { return .None }
+                let ftv = opt_sra_field_default_tv(kt) ?? { return .None }
+                let vtv = val_tv.lookup(val) ?? dyn_tv
+                if !opt_sra_tv_compat(tbl, vtv, ftv) { return .None }
+            }
+            if inst is .IcSet { val, .. } {
+                if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
+                    if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return .None }
+                    let kt = fi_ktag.lookup(rfi) ?? { return .None }
+                    let ftv = opt_sra_field_default_tv(kt) ?? { return .None }
+                    let vtv = val_tv.lookup(val) ?? dyn_tv
+                    if !opt_sra_tv_compat(tbl, vtv, ftv) { return .None }
+                }
+            }
+            if inst is .FieldGet { dst, obj, field_idx, tv, .. } && plan.aliases.contains(obj) {
+                if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return .None }
+                let kt = fi_ktag.lookup(field_idx) ?? { return .None }
+                let ftv = opt_sra_field_default_tv(kt) ?? { return .None }
+                let box_ok = ftv.rc == .Unboxed && tv.ty == .Dynamic && tv.rc == .Owned
+                if !opt_sra_tv_compat(tbl, ftv, tv) && !box_ok { return .None }
+                if rc_frees.contains(dst) && ftv.rc != .Owned { return .None }
+            }
+            if inst is .IcGet { dst, tv, .. } {
+                if plan.ic_get_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
+                    if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return .None }
+                    let kt = fi_ktag.lookup(rfi) ?? { return .None }
+                    let ftv = opt_sra_field_default_tv(kt) ?? { return .None }
+                    let box_ok = ftv.rc == .Unboxed && tv.ty == .Dynamic && tv.rc == .Owned
+                    if !opt_sra_tv_compat(tbl, ftv, tv) && !box_ok { return .None }
+                    if rc_frees.contains(dst) && ftv.rc != .Owned { return .None }
+                }
+            }
+        }
+    }
+
+    // Validate every touched field has a supported type and RC safety before cloning/mutating.
+    for fi in 0u32..sh.fields.len().to_u32() {
+        if !plan.touched.contains(fi) { continue }
+        let ktag = fi_ktag.lookup(fi) ?? { return .None }
+        if opt_sra_field_default_tv(ktag) is .None { return .None }
+        if ktag == 4u8 && !opt_sra_dyn_field_rc_safe(f_in, plan, fi, val_tv, rc_frees, rc_dups) {
+            return .None
+        }
+    }
+
+    let f = opt_sra_clone_func(f_in)
     let fi_to_slot: Map<u32, u64> = Map.new()
     for fi in 0u32..sh.fields.len().to_u32() {
-        if !touched.contains(fi) { continue }
-        let ktag = sh.fields[fi.to_u64()].kind_tag
-        let ftv = opt_sra_field_default_tv(ktag) ?? { return false }
+        if !plan.touched.contains(fi) { continue }
+        let ktag = fi_ktag.lookup(fi) ?? { return .None }
+        let ftv = opt_sra_field_default_tv(ktag) ?? { return .None }
         let slot = f.locals.len()
         f.locals.push(SsaLocal {
             name: "sra_f",
@@ -416,45 +970,156 @@ priv fn opt_sra_try_multi_block(
         fi_to_slot.insert(fi, slot)
     }
 
-    // Rewrite blocks: remove NewAotObject + pure narrows, lower FieldSet -> StoreLocal, FieldGet -> LoadLocal.
     let n_sets: u64 = 0u64
     let n_gets: u64 = 0u64
     for bi in 0u64..f.blocks.len() {
+        if plan.dead_blocks.contains(bi) {
+            f.blocks[bi].insts = []
+            f.blocks[bi].term = .Unreachable
+            f.blocks[bi].unwind_target = .None
+            continue
+        }
+        // Strip removed block parameters.
+        if !plan.removed_params.is_empty() && !f.blocks[bi].params.is_empty() {
+            let kept_params: Vec<SsaBlockParam> = []
+            for pi in 0u64..f.blocks[bi].params.len() {
+                if !plan.removed_params.contains(opt_sra_pack_pair(bi, pi)) {
+                    kept_params.push(f.blocks[bi].params[pi])
+                }
+            }
+            f.blocks[bi].params = move kept_params
+        }
         let out_insts: Vec<SsaInst> = []
-        for inst in f.blocks[bi].insts {
+        let orig_insts = f.blocks[bi].insts
+        for ii in 0u64..orig_insts.len() {
+            let inst = orig_insts[ii]
             match inst {
                 .NewAotObject { dst, .. } if dst == obj_dst => {
                     for fi in 0u32..sh.fields.len().to_u32() {
                         if fi_to_slot.lookup(fi) is .Some(slot) {
-                            let ktag = sh.fields[fi.to_u64()].kind_tag
+                            let ktag = fi_ktag.lookup(fi) ?? 4u8
                             if opt_sra_emit_default_const(mut f, mut out_insts, ktag) is .Some(zv) {
                                 out_insts.push(.StoreLocal { slot, src: zv })
                             }
                         }
                     }
                 },
-                .Narrow { dst, .. } if narrows.contains(dst) => {},
-                .FieldSet { obj, field_idx, val, .. } if aliases.contains(obj) => {
-                    let slot = fi_to_slot.lookup(field_idx) ?? { return false }
+                .Narrow { dst, .. } | .BoxJsVal { dst, .. } if plan.narrows.contains(dst) => {},
+                .RcDup { dst, .. } if plan.rc_dups_elide.contains(dst) => {},
+                .RcFree { src } if plan.aliases.contains(src) => {},
+                .StoreLocal { slot, .. } if plan.locals.contains(slot) => {},
+                .LoadLocal { slot, .. } if plan.locals.contains(slot) => {},
+                .TypeGuard { dst, .. } => {
+                    if plan.fold_guards.lookup(dst) is .Some(bv) {
+                        out_insts.push(.ConstBool { dst, val: bv })
+                    } else {
+                        out_insts.push(inst.clone())
+                    }
+                },
+                .FieldSet { obj, field_idx, val, .. } if plan.aliases.contains(obj) => {
+                    let slot = fi_to_slot.lookup(field_idx) ?? { return .None }
                     out_insts.push(.StoreLocal { slot, src: val })
                     n_sets += 1u64
                 },
-                .FieldGet { dst, obj, field_idx, tv, .. } if aliases.contains(obj) => {
-                    let slot = fi_to_slot.lookup(field_idx) ?? { return false }
-                    out_insts.push(.LoadLocal { dst, slot, tv })
+                .IcSet { val, .. } => {
+                    if plan.ic_set_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
+                        let slot = fi_to_slot.lookup(rfi) ?? { return .None }
+                        out_insts.push(.StoreLocal { slot, src: val })
+                        n_sets += 1u64
+                    } else {
+                        out_insts.push(inst.clone())
+                    }
+                },
+                .FieldGet { dst, obj, field_idx, tv, .. } if plan.aliases.contains(obj) => {
+                    let slot = fi_to_slot.lookup(field_idx) ?? { return .None }
+                    let kt = fi_ktag.lookup(field_idx) ?? { return .None }
+                    let ftv = opt_sra_field_default_tv(kt) ?? { return .None }
+                    if opt_sra_tv_compat(tbl, ftv, tv) {
+                        out_insts.push(.LoadLocal { dst, slot, tv })
+                    } else {
+                        let t = ssa_alloc_val(mut f)
+                        out_insts.push(.LoadLocal { dst: t, slot, tv: ftv })
+                        out_insts.push(.BoxJsVal { dst, src: t })
+                    }
                     n_gets += 1u64
+                },
+                .IcGet { dst, tv, .. } => {
+                    if plan.ic_get_rewrites.lookup(opt_sra_pack_pair(bi, ii)) is .Some(rfi) {
+                        let slot = fi_to_slot.lookup(rfi) ?? { return .None }
+                        let kt = fi_ktag.lookup(rfi) ?? { return .None }
+                        let ftv = opt_sra_field_default_tv(kt) ?? { return .None }
+                        if opt_sra_tv_compat(tbl, ftv, tv) {
+                            out_insts.push(.LoadLocal { dst, slot, tv })
+                        } else {
+                            let t = ssa_alloc_val(mut f)
+                            out_insts.push(.LoadLocal { dst: t, slot, tv: ftv })
+                            out_insts.push(.BoxJsVal { dst, src: t })
+                        }
+                        n_gets += 1u64
+                    } else {
+                        out_insts.push(inst.clone())
+                    }
                 },
                 _ => out_insts.push(inst.clone()),
             }
         }
         f.blocks[bi].insts = move out_insts
+
+        // Rewrite folded CondBr -> Br and strip removed edge args on live terminators.
+        if plan.fold_conds.lookup(bi) is .Some((lbb, largs)) {
+            f.blocks[bi].term = .Br {
+                target: lbb,
+                args: opt_sra_strip_edge_args(cfg, lbb, largs, plan.removed_params),
+            }
+        } else if !plan.removed_params.is_empty() {
+            let old_term = f.blocks[bi].term.clone()
+            f.blocks[bi].term = match old_term {
+                .Br { target, args } => .Br {
+                    target,
+                    args: opt_sra_strip_edge_args(cfg, target, args, plan.removed_params),
+                },
+                .CondBr { cond, then_bb, then_args, else_bb, else_args } => .CondBr {
+                    cond,
+                    then_bb,
+                    then_args: opt_sra_strip_edge_args(cfg, then_bb, then_args, plan.removed_params),
+                    else_bb,
+                    else_args: opt_sra_strip_edge_args(cfg, else_bb, else_args, plan.removed_params),
+                },
+                .Switch { val, cases, default_bb, default_args } => {
+                    let ncases: Vec<SsaSwitchCase> = []
+                    for sc in cases {
+                        ncases.push(SsaSwitchCase {
+                            val: sc.val,
+                            target: sc.target,
+                            args: opt_sra_strip_edge_args(cfg, sc.target, sc.args, plan.removed_params),
+                        })
+                    }
+                    .Switch {
+                        val,
+                        cases: move ncases,
+                        default_bb,
+                        default_args: opt_sra_strip_edge_args(cfg, default_bb, default_args, plan.removed_params),
+                    }
+                },
+                .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => .Invoke {
+                    dst,
+                    fn_id,
+                    args: args.clone(),
+                    normal_bb,
+                    normal_args: opt_sra_strip_edge_args(cfg, normal_bb, normal_args, plan.removed_params),
+                    unwind_bb,
+                    unwind_args: opt_sra_strip_edge_args(cfg, unwind_bb, unwind_args, plan.removed_params),
+                    tv,
+                },
+                other => other.clone(),
+            }
+        }
     }
-    let _ = def_bi
     stats.objects_scalarized += 1u64
-    stats.fields_promoted += touched.len()
+    stats.fields_promoted += plan.touched.len()
     stats.loads_eliminated += n_gets
     stats.stores_eliminated += n_sets
-    true
+    .Some(move f)
 }
 
 priv fn opt_sra_clone_func(f_in: SsaFunc) -> SsaFunc {
@@ -508,7 +1173,7 @@ priv fn opt_sra_transform_func(
     let used_multi_block = false
     let iter: u64 = 0u64
     let changed = true
-    while changed && iter < 4u64 {
+    while changed && iter < 16u64 {
         changed = false
         iter += 1u64
         let cands: Vec<(u64, u64, u64)> = []
@@ -516,11 +1181,7 @@ priv fn opt_sra_transform_func(
             for inst in f.blocks[bi].insts {
                 if inst is .NewAotObject { dst, shape_id, .. } {
                     if shape_id < m.shapes.len() && m.shapes[shape_id].fields.len() <= OPT_SRA_MAX_FIELDS {
-                        if opt_sra_lookup_esc(esc_db, f.id, dst) is .Some(ai) {
-                            if ai.state == .NoEscape {
-                                cands.push((bi, dst, shape_id))
-                            }
-                        }
+                        cands.push((bi, dst, shape_id))
                     }
                 }
             }
@@ -528,26 +1189,19 @@ priv fn opt_sra_transform_func(
         if cands.is_empty() { break }
         let val_tv = opt_sra_collect_val_tv(f)
         let (rc_frees, rc_dups) = opt_sra_collect_rc_uses(f)
-        let cfg_opt: Option<OptCfg> = .None
+        let cfg = opt_cfg_build(f)
         for (def_bi, dst, shape_id) in cands {
-            let (aliases, _, narrows) = opt_obj_alias_set(f, dst, shape_id)
-            let (ok, single_bb, _, _, touched) = opt_sra_check_uses(m, f, def_bi, shape_id, aliases, narrows)
-            if !ok { continue }
-            if single_bb {
-                if opt_sra_try_single_block(m, mut f, def_bi, dst, shape_id, aliases, narrows, val_tv, rc_frees, rc_dups, touched, mut stats) {
+            if !cfg.reachable[def_bi] { continue }
+            let plan = opt_sra_analyze_object(m, f, cfg, def_bi, dst, shape_id)
+            if !plan.ok { continue }
+            if plan.single_bb {
+                if opt_sra_try_single_block(m, mut f, def_bi, dst, shape_id, plan.aliases, plan.narrows, val_tv, rc_frees, rc_dups, plan.touched, mut stats) {
                     changed = true
                     break
                 }
             } else {
-                let cfg = match cfg_opt {
-                    .Some(c) => c,
-                    .None => {
-                        let c = opt_cfg_build(f)
-                        cfg_opt = .Some(c.clone())
-                        c
-                    },
-                }
-                if opt_sra_try_multi_block(m, mut f, cfg, def_bi, dst, shape_id, aliases, narrows, val_tv, rc_frees, touched, mut stats) {
+                if opt_sra_try_multi_block(m, f, cfg, def_bi, dst, shape_id, plan, val_tv, rc_frees, rc_dups, mut stats) is .Some(nf) {
+                    f = move nf
                     used_multi_block = true
                     changed = true
                     break
