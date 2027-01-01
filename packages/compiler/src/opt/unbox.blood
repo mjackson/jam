@@ -4049,6 +4049,394 @@ priv fn opt_unbox_dual_entrypoints(mut m: SsaModule, sum_db: SummaryDb, mut stat
     }
 }
 
+/// Generate a guarded fast clone for a helper with `.Hinted` scalar/shape parameters.
+/// Checks each guarded param at entry; on guard failure dispatches to `f.id`.
+priv fn opt_unbox_make_hinted_fast_clone(
+    m: SsaModule,
+    f: SsaFunc,
+    clone_id: u64,
+) -> Option<(SsaFunc, u64)> {
+    if !opt_unbox_is_eligible_for_dual_entry(m, f) { return .None }
+    if opt_unbox_block0_has_pred_or_unwind(f) { return .None }
+    let b0 = f.blocks[0]
+    let guard_specs: Vec<(u64, u64, SsaGuardKind, SsaTypedVal)> = []
+    for i in 0..f.param_count {
+        if i >= b0.params.len() { continue }
+        let bp = b0.params[i]
+        if bp.prov != .Hinted || bp.rc == .Unboxed { continue }
+        match bp.ty {
+            .Bool => {
+                if opt_unbox_val_change_safe(m, f, bp.val, opt_unbox_unboxed_tv(.Bool)) {
+                    guard_specs.push((i, bp.val, .IsBool, opt_unbox_unboxed_tv(.Bool)))
+                }
+            },
+            .I32 | .F64 => {
+                if opt_unbox_val_change_safe(m, f, bp.val, opt_unbox_unboxed_tv(.F64)) {
+                    guard_specs.push((i, bp.val, .IsF64, opt_unbox_unboxed_tv(.F64)))
+                }
+            },
+            .Shape { shape_id } => {
+                let ntv = SsaTypedVal { ty: .Shape { shape_id }, prov: .Proven, rc: .Borrowed }
+                guard_specs.push((i, bp.val, .IsShape { shape_id }, ntv))
+            },
+            _ => {},
+        }
+    }
+    if guard_specs.is_empty() { return .None }
+
+    let clone = f.clone()
+    clone.id = clone_id
+    let cname = f.name.clone()
+    cname.push("__guarded")
+    clone.name = move cname
+    clone.is_exported = false
+
+    // Skip if parameter is already guarded directly at entry.
+    for (_, pval, _, _) in guard_specs {
+        for inst in clone.blocks[0].insts {
+            if inst is .TypeGuard { src, .. } && src == pval { return .None }
+        }
+    }
+
+    let max_bb: u64 = 0u64
+    let max_val: u64 = clone.next_val
+    for b in clone.blocks {
+        if b.id >= max_bb { max_bb = b.id + 1u64 }
+        for p in b.params { if p.val >= max_val { max_val = p.val + 1u64 } }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) && d >= max_val { max_val = d + 1u64 }
+        }
+        if b.term is .Invoke { dst, .. } && dst >= max_val { max_val = dst + 1u64 }
+    }
+    clone.next_val = max_val
+
+    let entry_params: Vec<SsaBlockParam> = b0.params.clone()
+    let call_args: Vec<u64> = []
+    for i in 0..clone.param_count {
+        if i < entry_params.len() { call_args.push(entry_params[i].val) }
+    }
+
+    // Build fallback block calling the original unguarded function `f.id`.
+    let cold_id = max_bb; max_bb += 1u64
+    let cold_dst = ssa_alloc_val(mut clone)
+    let ret_tv = SsaTypedVal { ty: clone.ret_ty, prov: clone.ret_prov, rc: clone.ret_rc }
+    let cold_bb = SsaBlock {
+        id: cold_id,
+        label: "guarded_cold",
+        params: [],
+        insts: [.CallDirect { dst: cold_dst, fn_id: f.id, args: move call_args, tv: ret_tv }],
+        term: .Ret { val: .Some(cold_dst) },
+        unwind_target: .None,
+    }
+
+    // Build hot body starting block with unboxed/narrowed substitutions.
+    let hot_id = clone.blocks[0].id
+    let new_entry_id = max_bb; max_bb += 1u64
+    let subst: Map<u64, u64> = Map.new()
+    let hot_prefix: Vec<SsaInst> = []
+    let guard_blocks: Vec<SsaBlock> = []
+    let cur_id = new_entry_id
+    for gi in 0..guard_specs.len() {
+        let (_, pval, gkind, target_tv) = guard_specs[gi]
+        let gval = ssa_alloc_val(mut clone)
+        let next_id = if gi + 1u64 < guard_specs.len() {
+            let nid = max_bb; max_bb += 1u64; nid
+        } else {
+            hot_id
+        }
+        let gbb = SsaBlock {
+            id: cur_id,
+            label: "guarded_chk",
+            params: if gi == 0u64 { entry_params.clone() } else { [] },
+            insts: [.TypeGuard { dst: gval, src: pval, kind: gkind }],
+            term: .CondBr { cond: gval, then_bb: next_id, then_args: [], else_bb: cold_id, else_args: [] },
+            unwind_target: .None,
+        }
+        guard_blocks.push(move gbb)
+        let nv = ssa_alloc_val(mut clone)
+        match gkind {
+            .IsShape { .. } => {
+                hot_prefix.push(.Narrow { dst: nv, src: pval, guard: .Some(gval), tv: target_tv })
+                let safe_sub = opt_unbox_val_change_safe(m, f, pval, target_tv)
+                if safe_sub {
+                    for b in clone.blocks {
+                        for inst in b.insts {
+                            match inst {
+                                .FieldGet { obj, .. } | .IcGet { obj, .. } => {
+                                    let _ = obj
+                                },
+                                .FieldSet { obj, val, .. } | .IcSet { obj, val, .. } => {
+                                    let _ = obj
+                                    if val == pval { safe_sub = false }
+                                },
+                                _ => {
+                                    let uses: Vec<u64> = []
+                                    ssa_inst_uses(inst, mut uses)
+                                    for u in uses { if u == pval { safe_sub = false } }
+                                },
+                            }
+                        }
+                        let tuses: Vec<u64> = []
+                        ssa_term_uses(b.term, mut tuses)
+                        for u in tuses { if u == pval { safe_sub = false } }
+                    }
+                }
+                if safe_sub {
+                    subst.insert(pval, nv)
+                }
+            },
+            _ => {
+                hot_prefix.push(.UnboxJsVal { dst: nv, src: pval, guard: .Some(gval), tv: target_tv })
+                subst.insert(pval, nv)
+            },
+        }
+        cur_id = next_id
+    }
+
+    // Rewrite original blocks to substitute guarded params.
+    let empty_val_map: Map<u64, u64> = Map.new()
+    let empty_bb_map: Map<u64, u64> = Map.new()
+    clone.blocks[0].params = []
+    let new_hot_insts: Vec<SsaInst> = move hot_prefix
+    for inst in clone.blocks[0].insts {
+        new_hot_insts.push(opt_remap_inst(inst, subst, empty_bb_map, .None, 0u64))
+    }
+    clone.blocks[0].insts = move new_hot_insts
+    clone.blocks[0].term = opt_remap_term(clone.blocks[0].term, subst, empty_val_map, empty_bb_map, false)
+    for bi in 1..clone.blocks.len() {
+        let ri: Vec<SsaInst> = []
+        for inst in clone.blocks[bi].insts {
+            ri.push(opt_remap_inst(inst, subst, empty_bb_map, .None, 0u64))
+        }
+        clone.blocks[bi].insts = move ri
+        clone.blocks[bi].term = opt_remap_term(clone.blocks[bi].term, subst, empty_val_map, empty_bb_map, false)
+    }
+
+    let final_blocks: Vec<SsaBlock> = []
+    for gbb in guard_blocks { final_blocks.push(gbb.clone()) }
+    for b in clone.blocks { final_blocks.push(b.clone()) }
+    final_blocks.push(move cold_bb)
+    clone.blocks = move final_blocks
+
+    let dummy = opt_unbox_empty_stats()
+    opt_unbox_proven_func(m, mut clone, mut dummy, false)
+    .Some((move clone, f.id))
+}
+
+/// Generate guarded Function Version fast clones for helpers with `.Hinted`
+/// scalar/shape parameters and rewrite non-self direct calls to them.
+priv fn opt_unbox_hinted_dual_entrypoints(mut m: SsaModule, mut stats: OptUnboxStats) {
+    let orig_count = m.functions.len()
+    let guarded_map: Map<u64, u64> = Map.new()
+    for fi in 0..orig_count {
+        let f = m.functions[fi]
+        let clone_id = m.functions.len()
+        let id_taken = for ef in m.functions {
+            if ef.id == clone_id { break true }
+        } else { false }
+        if id_taken { continue }
+        if opt_unbox_make_hinted_fast_clone(m, f, clone_id) is .Some((clone, orig_id)) {
+            m.functions.push(move clone)
+            guarded_map.insert(orig_id, clone_id)
+            stats.dual_entrypoints += 1u64
+        }
+    }
+    if guarded_map.is_empty() { return }
+    for fi in 0..orig_count {
+        let fid = m.functions[fi].id
+        for bi in 0..m.functions[fi].blocks.len() {
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                if m.functions[fi].blocks[bi].insts[ii] is .CallDirect { dst, fn_id, args, tv } {
+                    if fn_id != fid && guarded_map.lookup(fn_id) is .Some(gid) {
+                        m.functions[fi].blocks[bi].insts[ii] = .CallDirect {
+                            dst,
+                            fn_id: gid,
+                            args: args.clone(),
+                            tv,
+                        }
+                        stats.fast_calls_rewritten += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Post-unbox `Math.*` intrinsic recovery: once operands are unboxed to `i32`/`f64`,
+/// recover `global_get("Math")` + `ic.get Math.<m>` + `call.indirect` into
+/// `IntrinsicCall` (preserving exact JS edge semantics and runtime `proto_epoch == 1`
+/// guard via `ssa_emit_catalog_math`), gated on `!opt_shapes_module_writes_math(m)`.
+priv fn opt_unbox_recover_math_intrinsics(mut m: SsaModule, cat: IntrinsicCatalog) {
+    if opt_shapes_module_writes_math(m) { return }
+    let snap = m.clone()
+    let dummy = opt_unbox_empty_stats()
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        let const_strs: Map<u64, str> = Map.new()
+        let math_globals: Set<u64> = Set.new()
+        let math_methods: Map<u64, (u64, str)> = Map.new()
+        let val_tv = opt_unbox_collect_val_tvs(f)
+        let box_src: Map<u64, u64> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            const_strs.insert(dst, m.strings[str_id].clone())
+                        }
+                    },
+                    .BoxJsVal { dst, src } => {
+                        box_src.insert(dst, src)
+                    },
+                    .Narrow { dst, src, guard: .None, .. } => {
+                        box_src.insert(dst, src)
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } {
+                    if intrinsic_id == 0x10000u32 && args.len() == 1u64 {
+                        if (const_strs.lookup(args[0]) ?? "") == "Math" {
+                            math_globals.insert(dst)
+                        }
+                    }
+                }
+            }
+        }
+        if math_globals.is_empty() { continue }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IcGet { dst, obj, name_id, .. } && math_globals.contains(obj) {
+                    if name_id < m.strings.len() {
+                        let nm = m.strings[name_id]
+                        if nm == "imul" || nm == "sqrt" || nm == "floor" || nm == "ceil"
+                            || nm == "abs" || nm == "min" || nm == "max" || nm == "round" || nm == "trunc"
+                        {
+                            math_methods.insert(dst, (obj, nm.clone()))
+                        }
+                    }
+                }
+            }
+        }
+        if math_methods.is_empty() { continue }
+
+        let rewrote = false
+        for bi in 0..m.functions[fi].blocks.len() {
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                if m.functions[fi].blocks[bi].insts[ii] is .CallIndirect { dst, callee, this_val, args, tv } {
+                    let (mobj, mname) = match math_methods.lookup(callee) {
+                        .Some(x) => x,
+                        .None => continue,
+                    }
+                    if mobj != this_val { continue }
+                    let want_arity: u64 = if mname == "imul" || mname == "min" || mname == "max" { 2u64 } else { 1u64 }
+                    if args.len() != want_arity { continue }
+                    let unboxed_args: Vec<u64> = []
+                    let all_num = true
+                    let all_i32 = true
+                    for a in args {
+                        let cur = a
+                        let steps: u64 = 0u64
+                        while steps < 8u64 {
+                            match box_src.lookup(cur) {
+                                .Some(next_v) => { cur = next_v; steps += 1u64 },
+                                .None => break,
+                            }
+                        }
+                        match val_tv.lookup(cur) {
+                            .Some(atv) => {
+                                if atv.prov == .Proven && atv.rc == .Unboxed && opt_unbox_is_numeric(atv.ty) {
+                                    if atv.ty != .I32 { all_i32 = false }
+                                    unboxed_args.push(cur)
+                                } else {
+                                    all_num = false
+                                    break
+                                }
+                            },
+                            .None => {
+                                all_num = false
+                                break
+                            },
+                        }
+                    }
+                    if !all_num { continue }
+                    let id = match intrinsic_id_of(cat, "Math", mname) {
+                        .Some(i) => i,
+                        .None => continue,
+                    }
+                    let desc = match intrinsic_by_id(cat, id) {
+                        .Some(d) => d,
+                        .None => continue,
+                    }
+                    if desc.purity != .Pure || !desc.is_static || desc.receiver != "Math" { continue }
+                    if (desc.effects & (EFFECT_MAY_THROW | EFFECT_WRITES_HEAP | EFFECT_IO | EFFECT_MAY_SUSPEND)) != 0u32 {
+                        continue
+                    }
+                    if !intrinsic_arity_ok(desc, unboxed_args.len().to_u32()) { continue }
+                    let ret_ty: SsaType = if mname == "imul" {
+                        .I32
+                    } else if (mname == "min" || mname == "max") && all_i32 {
+                        .I32
+                    } else {
+                        .F64
+                    }
+                    // `ssa_emit_catalog_math` skips inline float path when dst_ty is i32.
+                    if ret_ty == .F64 && tv.ty == .I32 { continue }
+                    let cand_tv = opt_unbox_unboxed_tv(ret_ty)
+                    let new_tv = if opt_unbox_val_change_safe(snap, m.functions[fi], dst, cand_tv) {
+                        cand_tv
+                    } else {
+                        tv
+                    }
+                    m.functions[fi].blocks[bi].insts[ii] = .IntrinsicCall {
+                        dst,
+                        intrinsic_id: id.id,
+                        args: move unboxed_args,
+                        tv: new_tv,
+                    }
+                    val_tv.insert(dst, new_tv)
+                    rewrote = true
+                }
+            }
+        }
+        if rewrote {
+            // Drop dead `ic.get Math.<m>` and `global_get("Math")` defs.
+            for _pass in 0..2 {
+                let used: Set<u64> = Set.new()
+                let tmp: Vec<u64> = []
+                for b in m.functions[fi].blocks {
+                    for inst in b.insts {
+                        tmp = []
+                        ssa_inst_uses(inst, mut tmp)
+                        for u in tmp { used.insert(u) }
+                    }
+                    tmp = []
+                    ssa_term_uses(b.term, mut tmp)
+                    for u in tmp { used.insert(u) }
+                }
+                for bi in 0..m.functions[fi].blocks.len() {
+                    let kept: Vec<SsaInst> = []
+                    for inst in m.functions[fi].blocks[bi].insts {
+                        let drop = match inst {
+                            .IcGet { dst, .. } => math_methods.contains(dst) && !used.contains(dst),
+                            .IntrinsicCall { dst, intrinsic_id, .. } => {
+                                intrinsic_id == 0x10000u32 && math_globals.contains(dst) && !used.contains(dst)
+                            },
+                            _ => false,
+                        }
+                        if !drop { kept.push(inst.clone()) }
+                    }
+                    m.functions[fi].blocks[bi].insts = move kept
+                }
+            }
+            opt_unbox_proven_func(snap, mut m.functions[fi], mut dummy, false)
+        }
+    }
+}
+
 // ---- Pass D: Explicit BoxJsVal insertion at escaping / dynamic boundaries ----
 
 priv fn opt_unbox_get_or_emit_box(
@@ -4413,10 +4801,14 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
 
     // 3. Dual fastcc unboxed + boxed entrypoints for internal scalar helpers.
     opt_unbox_dual_entrypoints(mut out, sum_db, mut stats)
+    opt_unbox_hinted_dual_entrypoints(mut out, mut stats)
+
+    // 3b. Post-unbox Math.* intrinsic recovery (exact ECMA-262 + proto_epoch guard).
+    let cat = build_intrinsic_catalog()
+    opt_unbox_recover_math_intrinsics(mut out, cat)
 
     // 4. Explicit BoxJsVal insertion at remaining escaping/dynamic boundaries.
     let snap4 = out.clone()
-    let cat = build_intrinsic_catalog()
     for f in mut out.functions {
         opt_unbox_insert_boundary_boxes(snap4, mut f, cat)
     }

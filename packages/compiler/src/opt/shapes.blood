@@ -1136,6 +1136,129 @@ priv fn opt_shapes_is_dead_math_global_get(
     }
 }
 
+priv fn opt_shapes_collect_math_vals(
+    f: SsaFunc,
+    strings: Vec<str>,
+    const_strs: Map<u64, str>,
+    module_writes_math: bool,
+) -> (Set<u64>, Map<u64, (u64, str)>) {
+    let math_globals: Set<u64> = Set.new()
+    let math_methods: Map<u64, (u64, str)> = Map.new()
+    if module_writes_math {
+        return (move math_globals, move math_methods)
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } {
+                if intrinsic_id == 0x10000u32 && args.len() == 1u64 {
+                    if (const_strs.lookup(args[0]) ?? "") == "Math" {
+                        math_globals.insert(dst)
+                    }
+                }
+            }
+        }
+    }
+    if math_globals.is_empty() {
+        return (move math_globals, move math_methods)
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IcGet { dst, obj, name_id, .. } && math_globals.contains(obj) {
+                if name_id < strings.len() {
+                    let nm = strings[name_id]
+                    if opt_shapes_is_pure_math_method_name(nm) {
+                        math_methods.insert(dst, (obj, nm.clone()))
+                    }
+                }
+            }
+        }
+    }
+    (move math_globals, move math_methods)
+}
+
+priv fn opt_shapes_math_call_intr_info(
+    cat: IntrinsicCatalog,
+    math_methods: Map<u64, (u64, str)>,
+    inst: SsaInst,
+    hot_num: Map<u64, SsaType>,
+    module_writes_math: bool,
+) -> Option<(u32, SsaType)> {
+    if module_writes_math { return .None }
+    match inst {
+        .CallIndirect { callee, this_val, args, .. } => {
+            let (mobj, mname) = math_methods.lookup(callee) ?? { return .None }
+            if mobj != this_val { return .None }
+            let unary_ok = mname == "sqrt" || mname == "floor" || mname == "ceil"
+                || mname == "abs" || mname == "round" || mname == "trunc" || mname == "clz32"
+            let binary_ok = mname == "imul" || mname == "min" || mname == "max"
+            if unary_ok {
+                if args.len() != 1u64 { return .None }
+            } else if binary_ok {
+                if args.len() != 2u64 { return .None }
+            } else {
+                return .None
+            }
+            let all_i32 = true
+            for a in args {
+                let aty = hot_num.lookup(a) ?? { return .None }
+                if aty != .I32 && aty != .F64 { return .None }
+                if aty != .I32 { all_i32 = false }
+            }
+            let id = intrinsic_id_of(cat, "Math", mname) ?? { return .None }
+            let desc = intrinsic_by_id(cat, id) ?? { return .None }
+            if desc.purity != .Pure || !desc.is_static || desc.receiver != "Math" { return .None }
+            if (desc.effects & (EFFECT_MAY_THROW | EFFECT_WRITES_HEAP | EFFECT_IO | EFFECT_MAY_SUSPEND)) != 0u32 {
+                return .None
+            }
+            if !intrinsic_arity_ok(desc, args.len().to_u32()) { return .None }
+            let ret_ty: SsaType = if mname == "imul" || mname == "clz32" {
+                .I32
+            } else if (mname == "min" || mname == "max") && all_i32 {
+                .I32
+            } else {
+                .F64
+            }
+            .Some((id.id, ret_ty))
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_shapes_math_val_dead_in_hot(
+    f: SsaFunc,
+    target_val: u64,
+    dead_consumers: Set<u64>,
+    live_set: Set<u64>,
+) -> bool {
+    if live_set.contains(target_val) { return false }
+    let saw_use = false
+    for ob in f.blocks {
+        for oi in ob.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(oi, mut uses)
+            let matched = false
+            for u in uses {
+                if u == target_val { matched = true; break }
+            }
+            if matched {
+                saw_use = true
+                match ssa_inst_def(oi) {
+                    .Some(d) => {
+                        if !dead_consumers.contains(d) { return false }
+                    },
+                    .None => return false,
+                }
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(ob.term, mut tuses)
+        for u in tuses {
+            if u == target_val { return false }
+        }
+    }
+    saw_use
+}
+
 priv fn opt_shapes_inst_is_coalesce_safe(
     b: SsaBlock,
     idx: u64,
@@ -1143,7 +1266,10 @@ priv fn opt_shapes_inst_is_coalesce_safe(
     target_obj: u64,
     hot_num: Map<u64, SsaType>,
     const_strs: Map<u64, str>,
+    strings: Vec<str>,
     used_vals: Set<u64>,
+    math_globals: Set<u64>,
+    math_methods: Map<u64, (u64, str)>,
     cat: IntrinsicCatalog,
     module_writes_math: bool,
 ) -> bool {
@@ -1153,6 +1279,10 @@ priv fn opt_shapes_inst_is_coalesce_safe(
         | .LoadLocal { .. } | .StoreLocal { .. }
         | .BoxJsVal { .. } | .UnboxJsVal { .. } | .Narrow { .. } => true,
         .FieldGet { obj, .. } | .FieldSet { obj, .. } => obj == target_obj,
+        .IcGet { obj, name_id, .. } => {
+            !module_writes_math && math_globals.contains(obj)
+                && name_id < strings.len() && opt_shapes_is_pure_math_method_name(strings[name_id])
+        },
         .BinOp { op, lhs, rhs, tv, .. } => {
             if tv.prov == .Proven && tv.rc == .Unboxed {
                 true
@@ -1171,8 +1301,15 @@ priv fn opt_shapes_inst_is_coalesce_safe(
                 false
             }
         },
+        .CallIndirect { .. } => {
+            opt_shapes_math_call_intr_info(cat, math_methods, inst, hot_num, module_writes_math) is .Some(_)
+        },
         .IntrinsicCall { intrinsic_id, args, .. } => {
             if opt_shapes_pure_math_intr_ret_ty(cat, intrinsic_id, args, hot_num, module_writes_math) is .Some(_) {
+                true
+            } else if !module_writes_math && intrinsic_id == 0x10000u32 && args.len() == 1u64
+                && (const_strs.lookup(args[0]) ?? "") == "Math"
+            {
                 true
             } else {
                 opt_shapes_is_dead_math_global_get(b, idx, inst, const_strs, used_vals, cat, module_writes_math)
@@ -1185,6 +1322,7 @@ priv fn opt_shapes_inst_is_coalesce_safe(
 priv fn opt_shapes_update_hot_num(
     inst: SsaInst,
     cat: IntrinsicCatalog,
+    math_methods: Map<u64, (u64, str)>,
     module_writes_math: bool,
     mut hot_num: Map<u64, SsaType>,
 ) {
@@ -1216,6 +1354,11 @@ priv fn opt_shapes_update_hot_num(
                 if opt_shapes_unop_num_ty(op, st) is .Some(res_ty) {
                     hot_num.insert(dst, res_ty)
                 }
+            }
+        },
+        .CallIndirect { dst, .. } => {
+            if opt_shapes_math_call_intr_info(cat, math_methods, inst, hot_num, module_writes_math) is .Some((_, res_ty)) {
+                hot_num.insert(dst, res_ty)
             }
         },
         .IntrinsicCall { dst, intrinsic_id, args, .. } => {
@@ -1278,6 +1421,10 @@ priv fn opt_shapes_emit_coalesced_run(
     first_plan: OptShapesGuardedPlan,
     span_plans: Map<u64, OptShapesGuardedPlan>,
     proven_num: Map<u64, SsaType>,
+    const_strs: Map<u64, str>,
+    strings: Vec<str>,
+    math_globals: Set<u64>,
+    math_methods: Map<u64, (u64, str)>,
     cat: IntrinsicCatalog,
     module_writes_math: bool,
     mut stats: OptShapesStats,
@@ -1345,6 +1492,50 @@ priv fn opt_shapes_emit_coalesced_run(
     ]
     let cold_insts: Vec<SsaInst> = []
     let hot_live_deferred: Vec<(u64, u64, SsaTypedVal)> = []
+    // Pre-scan which pure Math.* CallIndirect defs in the span will be lowered to IntrinsicCall
+    // so we can elide dead `global_get("Math")` / `ic.get Math.<m>` on the hot path only.
+    let pre_hot_num = proven_num.clone()
+    let dead_math_consumers: Set<u64> = Set.new()
+    for psi in start_idx..(end_idx + 1u64) {
+        let po = b.insts[psi]
+        if span_plans.lookup(psi) is .Some(psp) {
+            if psp.op is .Get { dst: pdst, field_tv: pftv, .. } {
+                if pftv.prov == .Proven && opt_shapes_is_num_prim(pftv.ty) {
+                    pre_hot_num.insert(pdst, pftv.ty)
+                }
+            }
+        } else if po is .CallIndirect { dst: cdst, .. } {
+            if opt_shapes_math_call_intr_info(cat, math_methods, po, pre_hot_num, module_writes_math) is .Some((_, rt)) {
+                pre_hot_num.insert(cdst, rt)
+                dead_math_consumers.insert(cdst)
+            }
+        } else {
+            opt_shapes_update_hot_num(po, cat, math_methods, module_writes_math, mut pre_hot_num)
+        }
+    }
+    let skip_hot_idx: Set<u64> = Set.new()
+    if !dead_math_consumers.is_empty() {
+        for psi in start_idx..(end_idx + 1u64) {
+            if b.insts[psi] is .IcGet { dst: mdst, obj, name_id, .. } && math_globals.contains(obj) {
+                if name_id < strings.len() && opt_shapes_is_pure_math_method_name(strings[name_id]) {
+                    if opt_shapes_math_val_dead_in_hot(f, mdst, dead_math_consumers, live_set) {
+                        dead_math_consumers.insert(mdst)
+                        skip_hot_idx.insert(psi)
+                    }
+                }
+            }
+        }
+        for psi in start_idx..(end_idx + 1u64) {
+            if b.insts[psi] is .IntrinsicCall { dst: gdst, intrinsic_id, args, .. }
+                && intrinsic_id == 0x10000u32 && args.len() == 1u64
+                && (const_strs.lookup(args[0]) ?? "") == "Math"
+            {
+                if opt_shapes_math_val_dead_in_hot(f, gdst, dead_math_consumers, live_set) {
+                    skip_hot_idx.insert(psi)
+                }
+            }
+        }
+    }
     for si in start_idx..(end_idx + 1u64) {
         let orig = b.insts[si]
         if span_plans.lookup(si) is .Some(sp) {
@@ -1390,6 +1581,8 @@ priv fn opt_shapes_emit_coalesced_run(
             if def_opt is .Some(d) {
                 let is_live = live_set.contains(d)
                 let orig_dtv = val_tv.lookup(d) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                let skip_hot = skip_hot_idx.contains(si)
+                let math_call_opt = opt_shapes_math_call_intr_info(cat, math_methods, orig, hot_num, module_writes_math)
                 let specialized_tv: Option<SsaTypedVal> = match orig {
                     .BinOp { op, lhs, rhs, tv, .. } => {
                         if tv.prov == .Proven && tv.rc == .Unboxed {
@@ -1421,7 +1614,25 @@ priv fn opt_shapes_emit_coalesced_run(
                     },
                     _ => .None,
                 }
-                if specialized_tv is .Some(stv) {
+                if !skip_hot && math_call_opt is .Some((intr_id, ret_ty)) {
+                    let stv = SsaTypedVal { ty: ret_ty, prov: .Proven, rc: .Unboxed }
+                    let hraw = if is_live { opt_shapes_alloc_val(mut next_val) } else { d }
+                    val_tv.insert(hraw, stv)
+                    hot_map.insert(d, hraw)
+                    let hargs: Vec<u64> = []
+                    if orig is .CallIndirect { args: oargs, .. } {
+                        for oa in oargs {
+                            hargs.push(match hot_map.lookup(oa) { .Some(v) => v, .None => oa })
+                        }
+                    }
+                    hot_insts.push(.IntrinsicCall { dst: hraw, intrinsic_id: intr_id, args: move hargs, tv: stv })
+                    hot_num.insert(d, ret_ty)
+                    hot_num.insert(hraw, ret_ty)
+                    if is_live {
+                        let hd = hot_live_hd.lookup(d) ?? d
+                        hot_live_deferred.push((hraw, hd, orig_dtv))
+                    }
+                } else if !skip_hot && specialized_tv is .Some(stv) {
                     let hraw = if is_live { opt_shapes_alloc_val(mut next_val) } else { d }
                     val_tv.insert(hraw, stv)
                     hot_map.insert(d, hraw)
@@ -1444,10 +1655,10 @@ priv fn opt_shapes_emit_coalesced_run(
                         let hd = hot_live_hd.lookup(d) ?? d
                         hot_live_deferred.push((hraw, hd, orig_dtv))
                     }
-                } else {
+                } else if !skip_hot {
                     let hdst = match hot_map.lookup(d) { .Some(v) => v, .None => d }
                     hot_insts.push(opt_remap_inst(orig, hot_map, empty_map, .Some(hdst), 0u64))
-                    opt_shapes_update_hot_num(orig, cat, module_writes_math, mut hot_num)
+                    opt_shapes_update_hot_num(orig, cat, math_methods, module_writes_math, mut hot_num)
                     if hot_num.lookup(d) is .Some(ht) {
                         hot_num.insert(hdst, ht)
                     }
@@ -1523,7 +1734,7 @@ priv fn opt_shapes_emit_coalesced_run(
     }
 }
 
-priv fn opt_shapes_inst_is_pure(inst: SsaInst) -> bool {
+priv fn opt_shapes_inst_is_pure_with(inst: SsaInst, proven_num: Map<u64, SsaType>) -> bool {
     match inst {
         .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
         | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
@@ -1532,13 +1743,39 @@ priv fn opt_shapes_inst_is_pure(inst: SsaInst) -> bool {
         | .BoxJsVal { .. } | .UnboxJsVal { .. } | .Narrow { .. }
         | .TypeGuard { .. } | .CheckInterrupt | .RcDup { .. }
         | .ArrayLen { .. } | .CellGet { .. } | .ModuleGet { .. } => true,
-        .BinOp { tv, .. } | .UnaryOp { tv, .. } => tv.prov == .Proven && tv.rc == .Unboxed,
+        .BinOp { op, lhs, rhs, tv, .. } => {
+            if tv.prov == .Proven && tv.rc == .Unboxed {
+                true
+            } else if proven_num.lookup(lhs) is .Some(lt) && proven_num.lookup(rhs) is .Some(rt) {
+                opt_shapes_binop_num_ty(op, lt, rt) is .Some(_)
+            } else {
+                false
+            }
+        },
+        .UnaryOp { op, src, tv, .. } => {
+            if tv.prov == .Proven && tv.rc == .Unboxed {
+                true
+            } else if proven_num.lookup(src) is .Some(st) {
+                opt_shapes_unop_num_ty(op, st) is .Some(_)
+            } else {
+                false
+            }
+        },
         _ => false,
     }
 }
 
+priv fn opt_shapes_inst_is_pure(inst: SsaInst) -> bool {
+    let empty: Map<u64, SsaType> = Map.new()
+    opt_shapes_inst_is_pure_with(inst, empty)
+}
+
 priv fn opt_shapes_inst_may_mutate(inst: SsaInst) -> bool {
     !opt_shapes_inst_is_pure(inst)
+}
+
+priv fn opt_shapes_inst_may_mutate_with(inst: SsaInst, proven_num: Map<u64, SsaType>) -> bool {
+    !opt_shapes_inst_is_pure_with(inst, proven_num)
 }
 
 priv fn opt_shapes_func_has_delete(f: SsaFunc) -> bool {
@@ -1757,18 +1994,22 @@ priv fn opt_shapes_fold_typeof_cmps(
 /// For local non-escaping arrays created by `ArrayNew` whose only writes are
 /// `ArrayPush` of proven `Shape { shape_id }` values in the defining block (no
 /// `IcSetElem`/`ArraySet`/`ArraySpread`/escape), refine `IcGetElem` results with
-/// proven in-bounds indices (`ConstI32(k)` or `BitAnd(_, ConstI32(mask))` with
-/// `0 <= k/mask < push_count`) to `.Shape { shape_id }` (`.Hinted`) in `val_tv`
-/// so downstream `IcGet`/`IcSet` lower to guarded `FieldGet`/`FieldSet`.
+/// proven in-bounds indices (`ConstI32(k)`, `BitAnd(_, ConstI32(mask))`, or
+/// bounded `i < arr.length` induction variables) to `.Shape { shape_id }` or
+/// `2..8`-shape `.Union` (`.Hinted`) in `val_tv` so downstream `IcGet`/`IcSet`
+/// lower to guarded `FieldGet`/`FieldSet`.
 priv fn opt_shapes_propagate_homog_array_gets(
     f: SsaFunc,
     num_shapes: u64,
+    strings: Vec<str>,
+    mut local_type_table: SsaTypeTable,
     mut val_tv: Map<u64, SsaTypedVal>,
 ) {
     if f.blocks.is_empty() || num_shapes == 0u64 { return }
     let arr_def: Map<u64, (u64, u64)> = Map.new()
     let const_i32: Map<u64, i32> = Map.new()
     let bitand_max: Map<u64, i32> = Map.new()
+    let len_of_arr: Map<u64, u64> = Map.new() // len_val -> arr_val
     for bi in 0u64..f.blocks.len() {
         let b = f.blocks[bi]
         for ii in 0u64..b.insts.len() {
@@ -1778,6 +2019,14 @@ priv fn opt_shapes_propagate_homog_array_gets(
                 },
                 .ConstI32 { dst, val } => {
                     const_i32.insert(dst, val)
+                },
+                .ArrayLen { dst, arr } => {
+                    len_of_arr.insert(dst, arr)
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    if name_id < strings.len() && strings[name_id] == "length" {
+                        len_of_arr.insert(dst, obj)
+                    }
                 },
                 _ => {},
             }
@@ -1801,7 +2050,7 @@ priv fn opt_shapes_propagate_homog_array_gets(
         }
     }
 
-    let arr_shape: Map<u64, u64> = Map.new()
+    let arr_shapes: Map<u64, Vec<u64>> = Map.new()
     let arr_count: Map<u64, u64> = Map.new()
     let arr_last_push: Map<u64, u64> = Map.new()
     let disq: Set<u64> = Set.new()
@@ -1817,15 +2066,21 @@ priv fn opt_shapes_propagate_homog_array_gets(
                             disq.insert(arr)
                         } else if val_tv.lookup(val) is .Some(vtv) {
                             if vtv.prov == .Proven && vtv.ty is .Shape { shape_id } && shape_id < num_shapes {
-                                match arr_shape.lookup(arr) {
-                                    .Some(prev_sid) => {
-                                        if prev_sid != shape_id {
-                                            disq.insert(arr)
-                                        }
-                                    },
-                                    .None => {
-                                        arr_shape.insert(arr, shape_id)
-                                    },
+                                let cur_sids: Vec<u64> = match arr_shapes.lookup(arr) {
+                                    .Some(xs) => xs,
+                                    .None => [],
+                                }
+                                let seen = false
+                                for sx in cur_sids {
+                                    if sx == shape_id { seen = true; break }
+                                }
+                                if !seen {
+                                    if cur_sids.len() >= 8u64 {
+                                        disq.insert(arr)
+                                    } else {
+                                        cur_sids.push(shape_id)
+                                        arr_shapes.insert(arr, move cur_sids)
+                                    }
                                 }
                                 let c = (arr_count.lookup(arr) ?? 0u64) + 1u64
                                 arr_count.insert(arr, c)
@@ -1841,6 +2096,13 @@ priv fn opt_shapes_propagate_homog_array_gets(
                 },
                 .ArrayLen { arr, .. } => {
                     let _ = arr
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    if name_id < strings.len() && strings[name_id] == "length" && dst != obj {
+                        let _ = obj
+                    } else if arr_def.contains(obj) {
+                        disq.insert(obj)
+                    }
                 },
                 .IcGetElem { obj, key, .. } => {
                     if arr_def.contains(key) { disq.insert(key) }
@@ -1863,13 +2125,128 @@ priv fn opt_shapes_propagate_homog_array_gets(
     }
 
     let cfg = opt_cfg_build(f)
+    // Collect bounded `i < arr.length` induction variables:
+    // map `idx_val -> Vec<(arr_val, guard_then_bi)>`.
+    let def_inst_map: Map<u64, SsaInst> = Map.new()
+    let incoming: Vec<Vec<Vec<(u64, u64)>>> = []
+    for bi in 0u64..f.blocks.len() {
+        let pv: Vec<Vec<(u64, u64)>> = []
+        for _ in 0u64..f.blocks[bi].params.len() { pv.push([]) }
+        incoming.push(move pv)
+        for inst in f.blocks[bi].insts {
+            if ssa_inst_def(inst) is .Some(d) { def_inst_map.insert(d, inst.clone()) }
+        }
+    }
+    for bi in 0u64..f.blocks.len() {
+        match f.blocks[bi].term {
+            .Br { target, args } => {
+                if cfg.bb_idx.lookup(target) is .Some(ti) {
+                    let k = if args.len() < incoming[ti].len() { args.len() } else { incoming[ti].len() }
+                    for pi in 0u64..k { incoming[ti][pi].push((bi, args[pi])) }
+                }
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if cfg.bb_idx.lookup(then_bb) is .Some(ti) {
+                    let k = if then_args.len() < incoming[ti].len() { then_args.len() } else { incoming[ti].len() }
+                    for pi in 0u64..k { incoming[ti][pi].push((bi, then_args[pi])) }
+                }
+                if cfg.bb_idx.lookup(else_bb) is .Some(ti) {
+                    let k = if else_args.len() < incoming[ti].len() { else_args.len() } else { incoming[ti].len() }
+                    for pi in 0u64..k { incoming[ti][pi].push((bi, else_args[pi])) }
+                }
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for c in cases {
+                    if cfg.bb_idx.lookup(c.target) is .Some(ti) {
+                        let k = if c.args.len() < incoming[ti].len() { c.args.len() } else { incoming[ti].len() }
+                        for pi in 0u64..k { incoming[ti][pi].push((bi, c.args[pi])) }
+                    }
+                }
+                if cfg.bb_idx.lookup(default_bb) is .Some(ti) {
+                    let k = if default_args.len() < incoming[ti].len() { default_args.len() } else { incoming[ti].len() }
+                    for pi in 0u64..k { incoming[ti][pi].push((bi, default_args[pi])) }
+                }
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                if cfg.bb_idx.lookup(normal_bb) is .Some(ti) {
+                    let k = if normal_args.len() < incoming[ti].len() { normal_args.len() } else { incoming[ti].len() }
+                    for pi in 0u64..k { incoming[ti][pi].push((bi, normal_args[pi])) }
+                }
+                if cfg.bb_idx.lookup(unwind_bb) is .Some(ti) {
+                    let k = if unwind_args.len() < incoming[ti].len() { unwind_args.len() } else { incoming[ti].len() }
+                    for pi in 0u64..k { incoming[ti][pi].push((bi, unwind_args[pi])) }
+                }
+            },
+            _ => {},
+        }
+    }
+    let bounded_iv: Map<u64, Vec<(u64, u64)>> = Map.new()
+    for hbi in 1u64..f.blocks.len() {
+        if !cfg.reachable[hbi] { continue }
+        if f.blocks[hbi].term is .CondBr { cond, then_bb, .. } {
+            let cmp_v = match def_inst_map.lookup(cond) {
+                .Some(.TypeGuard { src, kind: .IsTruthy, .. }) => src,
+                _ => cond,
+            }
+            if def_inst_map.lookup(cmp_v) is .Some(.BinOp { op: .Lt, lhs: iv_v, rhs: len_v, .. }) {
+                if len_of_arr.lookup(len_v) is .Some(arr_v) && !disq.contains(arr_v) {
+                    if cfg.bb_idx.lookup(then_bb) is .Some(then_bi)
+                        && cfg.norm_preds[then_bi].len() == 1u64
+                        && cfg.norm_preds[then_bi][0] == hbi
+                    {
+                        let matched_pi: Option<u64> = .None
+                        for pi in 0u64..f.blocks[hbi].params.len() {
+                            if f.blocks[hbi].params[pi].val == iv_v {
+                                matched_pi = .Some(pi)
+                                break
+                            }
+                        }
+                        if matched_pi is .Some(pi) {
+                            let edges = incoming[hbi][pi]
+                            let saw_init = false
+                            let iv_ok = !edges.is_empty()
+                            for (pbi, eval) in edges {
+                                let is_back = cfg.reachable[pbi] && opt_cfg_dom_has(cfg, pbi, hbi)
+                                if !is_back {
+                                    if const_i32.lookup(eval) is .Some(k0) && k0 >= 0 {
+                                        saw_init = true
+                                    } else {
+                                        iv_ok = false; break
+                                    }
+                                } else {
+                                    let step_ok = match def_inst_map.lookup(eval) {
+                                        .Some(.BinOp { op: .Add, lhs: a, rhs: b_v, .. }) => {
+                                            (a == iv_v && (const_i32.lookup(b_v) ?? 0) >= 1)
+                                                || (b_v == iv_v && (const_i32.lookup(a) ?? 0) >= 1)
+                                        },
+                                        _ => eval == iv_v,
+                                    }
+                                    if !step_ok { iv_ok = false; break }
+                                }
+                            }
+                            if iv_ok && saw_init {
+                                let list = match bounded_iv.lookup(iv_v) {
+                                    .Some(xs) => xs,
+                                    .None => [],
+                                }
+                                list.push((arr_v, then_bi))
+                                bounded_iv.insert(iv_v, move list)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for bi in 0u64..f.blocks.len() {
         let b = f.blocks[bi]
         for ii in 0u64..b.insts.len() {
             if b.insts[ii] is .IcGetElem { dst, obj, key, tv, .. } {
                 if tv.ty != .Dynamic || disq.contains(obj) { continue }
                 let (dbi, _) = arr_def.lookup(obj) ?? continue
-                let sid = arr_shape.lookup(obj) ?? continue
+                let sids = arr_shapes.lookup(obj) ?? continue
+                if sids.is_empty() || sids.len() > 8u64 { continue }
                 let cnt = arr_count.lookup(obj) ?? 0u64
                 if cnt == 0u64 { continue }
                 let last_p = arr_last_push.lookup(obj) ?? 0u64
@@ -1883,11 +2260,24 @@ priv fn opt_shapes_propagate_homog_array_gets(
                     kv >= 0 && kv.to_u64() < cnt
                 } else if bitand_max.lookup(key) is .Some(mv) {
                     mv >= 0 && mv.to_u64() < cnt
+                } else if bounded_iv.lookup(key) is .Some(guards) {
+                    for (g_arr, g_then_bi) in guards {
+                        if g_arr == obj && cfg.reachable[bi] && opt_cfg_dom_has(cfg, bi, g_then_bi) {
+                            break true
+                        }
+                    } else { false }
                 } else {
                     false
                 }
                 if idx_ok {
-                    val_tv.insert(dst, SsaTypedVal { ty: .Shape { shape_id: sid }, prov: .Hinted, rc: tv.rc })
+                    let elem_ty: SsaType = if sids.len() == 1u64 {
+                        .Shape { shape_id: sids[0] }
+                    } else {
+                        let members: Vec<SsaType> = []
+                        for sid in sids { members.push(.Shape { shape_id: sid }) }
+                        ssa_intern_union(mut local_type_table, members)
+                    }
+                    val_tv.insert(dst, SsaTypedVal { ty: elem_ty, prov: .Hinted, rc: tv.rc })
                 }
             }
         }
@@ -1942,7 +2332,9 @@ priv fn opt_shapes_transform_func(
     let next_val = if f.next_val > max_val { f.next_val } else { max_val }
     let (f_folded, _did_typeof_fold) = opt_shapes_fold_typeof_cmps(f, strings, mut val_tv, mut next_val)
     let f = f_folded
-    opt_shapes_propagate_homog_array_gets(f, tbl.num_shapes, mut val_tv)
+    let local_type_table = type_table.clone()
+    opt_shapes_propagate_homog_array_gets(f, tbl.num_shapes, strings, mut local_type_table, mut val_tv)
+    let (math_globals, math_methods) = opt_shapes_collect_math_vals(f, strings, const_strs, module_writes_math)
     let proven_num = opt_shapes_collect_proven_num(f, val_tv, cat, module_writes_math)
     let param_ranges = opt_shapes_collect_param_shape_ranges(f, val_tv, tbl.num_shapes)
     let new_blocks: Vec<SsaBlock> = []
@@ -1972,7 +2364,7 @@ priv fn opt_shapes_transform_func(
             let inst = b.insts[i_idx]
             // Coalesce 2+ guarded IcGet/IcSet on the same object & guard kind in the same block.
             let empty_num: Map<u64, SsaType> = Map.new()
-            if opt_shapes_try_plan_guarded_access(tbl, type_table, strings, sema, val_tv, empty_num, param_ranges, inst) is .Some((t_obj, first_p)) {
+            if opt_shapes_try_plan_guarded_access(tbl, local_type_table, strings, sema, val_tv, empty_num, param_ranges, inst) is .Some((t_obj, first_p)) {
                 let span_plans: Map<u64, OptShapesGuardedPlan> = Map.new()
                 span_plans.insert(i_idx, first_p.clone())
                 let scan_num = proven_num.clone()
@@ -1985,33 +2377,53 @@ priv fn opt_shapes_transform_func(
                     .Set { .. } => {},
                 }
                 let last_match = i_idx
+                let last_field_match = i_idx
+                let span_scan_defs: Set<u64> = Set.new()
+                if ssa_inst_def(inst) is .Some(d0) { span_scan_defs.insert(d0) }
                 let scan = i_idx + 1u64
                 while scan < b.insts.len() {
                     let sinst = b.insts[scan]
-                    if opt_shapes_try_plan_guarded_access(tbl, type_table, strings, sema, val_tv, scan_num, param_ranges, sinst) is .Some((s_obj, sp)) {
+                    if opt_shapes_try_plan_guarded_access(tbl, local_type_table, strings, sema, val_tv, scan_num, param_ranges, sinst) is .Some((s_obj, sp)) {
                         if s_obj == t_obj && opt_shapes_guard_kind_eq(sp.guard_kind, first_p.guard_kind) {
                             match sp.op {
                                 .Get { dst: sdst, field_tv, .. } => {
                                     if field_tv.prov == .Proven && opt_shapes_is_num_prim(field_tv.ty) {
                                         scan_num.insert(sdst, field_tv.ty)
                                     }
+                                    span_scan_defs.insert(sdst)
                                 },
                                 .Set { .. } => {},
                             }
                             span_plans.insert(scan, sp)
                             last_match = scan
+                            last_field_match = scan
                             scan += 1u64
                             continue
                         }
                         break
                     }
-                    if opt_shapes_inst_is_coalesce_safe(b, scan, sinst, t_obj, scan_num, const_strs, used_vals, cat, module_writes_math) {
-                        opt_shapes_update_hot_num(sinst, cat, module_writes_math, mut scan_num)
+                    if opt_shapes_inst_is_coalesce_safe(b, scan, sinst, t_obj, scan_num, const_strs, strings, used_vals, math_globals, math_methods, cat, module_writes_math) {
+                        let is_tail_math_or_op = match sinst {
+                            .CallIndirect { .. } => {
+                                opt_shapes_math_call_intr_info(cat, math_methods, sinst, scan_num, module_writes_math) is .Some(_)
+                            },
+                            .BinOp { lhs, rhs, .. } => {
+                                span_scan_defs.contains(lhs) || span_scan_defs.contains(rhs)
+                            },
+                            .UnaryOp { src, .. } => span_scan_defs.contains(src),
+                            _ => false,
+                        }
+                        opt_shapes_update_hot_num(sinst, cat, math_methods, module_writes_math, mut scan_num)
+                        if ssa_inst_def(sinst) is .Some(sd) { span_scan_defs.insert(sd) }
+                        if span_plans.len() >= 2u64 && is_tail_math_or_op {
+                            last_match = scan
+                        }
                         scan += 1u64
                         continue
                     }
                     break
                 }
+                let _ = last_field_match
                 if span_plans.len() >= 2u64 {
                     opt_shapes_emit_coalesced_run(
                         mut cur_block,
@@ -2027,6 +2439,10 @@ priv fn opt_shapes_transform_func(
                         first_p,
                         span_plans,
                         proven_num,
+                        const_strs,
+                        strings,
+                        math_globals,
+                        math_methods,
                         cat,
                         module_writes_math,
                         mut stats,
@@ -2120,7 +2536,7 @@ priv fn opt_shapes_transform_func(
                             .Union { union_id } => {
                                 let plan_opt: Option<OptShapesUnionRangePlan> = match opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname) {
                                     .Some(p) => .Some(p),
-                                    .None => opt_shapes_plan_type_table_union_field(tbl, type_table, union_id, fname),
+                                    .None => opt_shapes_plan_type_table_union_field(tbl, local_type_table, union_id, fname),
                                 }
                                 if plan_opt is .Some(plan) {
                                     if opt_shapes_get_plan(plan.kind_tag, tv, true) is .Some((field_tv, needs_box)) {
@@ -2258,7 +2674,7 @@ priv fn opt_shapes_transform_func(
                             .Union { union_id } => {
                                 let plan_opt: Option<OptShapesUnionRangePlan> = match opt_shapes_plan_union_field_tbl(tbl, sema, union_id, fname) {
                                     .Some(p) => .Some(p),
-                                    .None => opt_shapes_plan_type_table_union_field(tbl, type_table, union_id, fname),
+                                    .None => opt_shapes_plan_type_table_union_field(tbl, local_type_table, union_id, fname),
                                 }
                                 if plan_opt is .Some(plan)
                                     && opt_shapes_field_kind_matches(plan.kind_tag, vtv.ty)
@@ -2335,11 +2751,11 @@ priv fn opt_shapes_transform_func(
                 },
                 _ => cur_block.insts.push(inst.clone()),
             }
-            if !rewrote_clean && opt_shapes_inst_may_mutate(inst) {
+            if !rewrote_clean && opt_shapes_inst_may_mutate_with(inst, proven_num) {
                 mut_epoch += 1u64
             }
             if inst_def is .Some(dv) {
-                def_epoch.insert(dv, if !rewrote_clean && opt_shapes_inst_may_mutate(inst) { mut_epoch } else { cur_mut_epoch })
+                def_epoch.insert(dv, if !rewrote_clean && opt_shapes_inst_may_mutate_with(inst, proven_num) { mut_epoch } else { cur_mut_epoch })
             }
         }
 
