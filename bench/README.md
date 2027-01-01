@@ -19,11 +19,11 @@ Measured on **Apple M5** running **macOS 26.7.3 (25G342)** (`arm64`, `Apple clan
 
 **Worker density (`jam.density`):** 100 concurrent `hello` workers spawned in **37.5 ms**, averaging **960 KB** physical footprint and **1,360 KB** RSS per worker (**~1,092 workers/GiB**).
 
-> **Note on Bun flags:** Bun `1.4.4` does not expose `--aot` or `--no-compile-runtime` in `bun build --help`, so `compare.py` ran `bun build --compile` and recorded `aot_module_bytes: null` in `results.json`.
+> **Note on Bun comparator:** Historical `results.json` was captured with Bun `1.4.4` (`--compile` only, `aot_module_bytes: null`). The harness now requires pinned **Bun `bun-v1.5.0`** (`bun build --compile --aot`, SHA-256 verified in [`box/http-prepare.sh`](./box/http-prepare.sh)) and refuses earlier `1.4.x`/`1.3.x` versions.
 
 ### Linux HTTP A/B Summary (Hetzner `ccx33`)
 
-Exploratory paired run comparing `289394a` → `48f8d89` on dedicated **AMD EPYC-Milan** (8 vCPU, ~32 GiB RAM, kernel `6.8.0-137-generic`, 3 pairs × 3 windows, `checksums.txt` OK, `16,109,195` HTTP 200s, server destroyed). Repeat with six pairs and five windows before drawing conclusions. `%` deltas are medians of within-pair percentages (not ratios of displayed req/s medians). `http_ab.py` does not include `zod`, `preact_ssr`, or `hono`.
+Exploratory paired run comparing `289394a` → `48f8d89` on dedicated **AMD EPYC-Milan** (8 vCPU, ~32 GiB RAM, kernel `6.8.0-137-generic`, 3 pairs × 3 windows, `checksums.txt` OK, `16,109,195` HTTP 200s, server destroyed). Repeat with six pairs and five windows before drawing conclusions. `%` deltas are medians of within-pair percentages (not ratios of displayed req/s medians). This historical run predated the `hono`, `zod`, and `preact_ssr` routes now registered in `http_ab.py`.
 
 | Workload | 1w req/s (`289394a` → `48f8d89`) | 6w req/s (`289394a` → `48f8d89`) | 6w stats (`p50` / `p99` / `PSS`) |
 | --- | ---: | ---: | --- |
@@ -63,7 +63,23 @@ jq '{jam_rps: .jam.compute.req_per_sec, jam_fp_kb: .jam.density.avg_footprint_kb
 | [`hello.ts`](./hello.ts) | Minimal JSON `fetch` worker used for baseline artifact size, cold start, IPC throughput, and density measurements. |
 | [`compute.ts`](./compute.ts) | Typed `async`/`await` loop (`computeSum(1000)`) + JSON response worker used for AOT compute and HTTP/1.1 keep-alive measurements. |
 | [`qjs_bench.c`](./qjs_bench.c) | In-process C harness running the equivalent compute workload on vendored QuickJS-NG. |
-| [`compare.py`](./compare.py) | Runs `jam-bench`, `jam serve`, QuickJS-NG, and Bun (when installed) and writes raw JSON to `bench/results.json`. |
+| [`micros/`](./micros/) | 7 deterministic pure-AOT CPU microbenchmarks (`numeric_loop`, `object_shape`, `json_serde`, `closure_hof`, `ssr_string`, `regex_route`, `dynamic_js`). |
+| [`box/http_ab.py`](./box/http_ab.py) | Isolated Linux paired HTTP A/B runner (12 workloads including `hono`, `zod`, `preact_ssr`) and `micros` runner with pinned Bun `1.5.0` AOT comparator. |
+| [`compare.py`](./compare.py) | Runs `jam-bench`, `jam serve`, QuickJS-NG, and Bun 1.5.x AOT (or `--micros`) locally for directional checks. |
+
+### Pure-AOT Microbenchmarks
+
+Run all 7 deterministic microbenchmarks (checksum-verified across Jam baseline, Jam candidate, and pinned Bun `1.5.0` AOT) on an isolated Linux benchbox:
+
+```sh
+bench/box/benchbox micros-ab <base> <candidate> --runs 5 --warmup 1 --comparator bun-aot
+```
+
+Or run them locally for quick directional checks (skips Bun if installed version is not `1.5.x`):
+
+```sh
+python3 bench/compare.py --micros --micro-runs 3
+```
 
 ### Run Jam-Only Benchmarks
 
@@ -85,3 +101,5 @@ Options for `bench/compare.py`:
 
 - `--output <path>` — Write raw JSON results to a custom path instead of `bench/results.json`.
 - `--no-write` — Print results to stdout without writing a JSON file.
+- `--micros` — Run the 7 pure-AOT microbenchmarks under `bench/micros/` instead of the full suite.
+- `--micro-runs <N>` — Number of measured runs per microbenchmark when `--micros` is set (default: `3`).

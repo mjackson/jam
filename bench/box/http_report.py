@@ -38,6 +38,16 @@ def _fmt_csv_value(value: Any) -> str:
     return str(value)
 
 
+def ratio(numerator: float | None, denominator: float | None) -> float | None:
+    if (
+        not _is_finite_number(numerator)
+        or not _is_finite_number(denominator)
+        or float(denominator) <= 0.0
+    ):
+        return None
+    return float(numerator) / float(denominator)
+
+
 def median(values: list[float]) -> float:
     if not values or not all(_is_finite_number(v) for v in values):
         raise ValueError("missing or invalid samples")
@@ -306,11 +316,22 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
         all(f"{k}Base" in r and f"{k}Candidate" in r for k in OPTIONAL_MEM_METRICS)
         for r in summary
     )
+    has_comparator = bool(meta.get("comparator")) and any(
+        _is_finite_number(r.get("comparatorRps")) for r in summary
+    )
+    comp_label = (
+        str(meta["comparator"].get("label") or meta["comparator"].get("name") or "Comparator")
+        if isinstance(meta.get("comparator"), dict)
+        else "Comparator"
+    )
     header_cols = (
         "| Route | Workers | req/s | Wins | Range | Base first / candidate first "
         "| p50 ms | p99 ms | First response ms | End RSS MiB |"
     )
     sep_cols = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    if has_comparator:
+        header_cols += f" {comp_label} req/s | Cand/Base | Cand/Comp |"
+        sep_cols += "---:|---:|---:|"
     if has_smaps:
         header_cols += " End PSS MiB | Private Dirty MiB | Shared Clean MiB |"
         sep_cols += "---:|---:|---:|"
@@ -340,6 +361,17 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
             cell(r, "coldMs"),
             cell(r, "rssMiB"),
         ]
+        if has_comparator:
+            comp_rps = r.get("comparatorRps")
+            base_ratio = ratio(r.get("rpsCandidate"), r.get("rpsBase"))
+            comp_ratio = ratio(r.get("rpsCandidate"), comp_rps)
+            row_cells.extend(
+                [
+                    f"{float(comp_rps):.0f}" if _is_finite_number(comp_rps) else "—",
+                    f"{base_ratio:.2f}x" if base_ratio is not None else "—",
+                    f"{comp_ratio:.2f}x" if comp_ratio is not None else "—",
+                ]
+            )
         if has_smaps:
             for k in OPTIONAL_MEM_METRICS:
                 row_cells.append(cell(r, k))
@@ -360,6 +392,149 @@ def reports(meta: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, str]:
         md_lines.append(
             "Some windows have fewer than 100 requests. Use longer windows to assess p99."
         )
+    md_lines.append("")
+    return {"csv": csv_text, "md": "\n".join(md_lines)}
+
+
+def summarize_micros(
+    meta: dict[str, Any], rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Aggregate pure-AOT microbenchmark timings with base/candidate/comparator ratios."""
+    binaries = meta["binaries"]
+    if len(binaries) != 2:
+        raise ValueError("expected exactly two Jam binaries (base and candidate)")
+    base_name, cand_name = binaries[0]["name"], binaries[1]["name"]
+    if base_name == cand_name:
+        raise ValueError("base and candidate binaries must be distinct")
+    comp_meta = meta.get("comparator")
+    comp_name = comp_meta["name"] if isinstance(comp_meta, dict) and comp_meta.get("name") else None
+    micros = list(meta["options"]["micros"])
+    unique(micros)
+    runs = meta["options"]["runs"]
+    if not _is_safe_int(runs) or runs <= 0:
+        raise ValueError("invalid microbenchmark run count")
+
+    summary: list[dict[str, Any]] = []
+    for micro in micros:
+        base_rows = [r for r in rows if r["micro"] == micro and r["name"] == base_name]
+        cand_rows = [r for r in rows if r["micro"] == micro and r["name"] == cand_name]
+        if len(base_rows) != runs or len(cand_rows) != runs:
+            raise ValueError(f"incomplete microbenchmark samples for {micro}")
+        comp_rows = (
+            [r for r in rows if r["micro"] == micro and r["name"] == comp_name]
+            if comp_name is not None
+            else []
+        )
+        if comp_name is not None and len(comp_rows) != runs:
+            raise ValueError(f"incomplete comparator samples for {micro}")
+
+        all_group = [*base_rows, *cand_rows, *comp_rows]
+        checksums = {r.get("checksum") for r in all_group}
+        if len(checksums) != 1 or None in checksums:
+            raise ValueError(f"checksum mismatch for microbenchmark {micro}: {sorted(str(c) for c in checksums)}")
+        iters_set = {r.get("iters") for r in all_group}
+        if len(iters_set) != 1:
+            raise ValueError(f"iteration count mismatch for microbenchmark {micro}")
+
+        base_ms = median([float(r["elapsedMs"]) for r in base_rows])
+        cand_ms = median([float(r["elapsedMs"]) for r in cand_rows])
+        base_vs_cand = ratio(base_ms, cand_ms)
+        delta_pct = (cand_ms / base_ms - 1.0) * 100.0 if base_ms > 0 else None
+
+        entry: dict[str, Any] = {
+            "micro": micro,
+            "iters": next(iter(iters_set)),
+            "checksum": next(iter(checksums)),
+            "runs": runs,
+            "baseMs": base_ms,
+            "candidateMs": cand_ms,
+            "candidatePct": delta_pct,
+            "baseOverCandidateRatio": base_vs_cand,
+            "comparatorMs": None,
+            "baseOverComparatorRatio": None,
+            "candidateOverComparatorRatio": None,
+            "comparatorOverCandidateRatio": None,
+        }
+        if comp_rows:
+            comp_ms = median([float(r["elapsedMs"]) for r in comp_rows])
+            entry["comparatorMs"] = comp_ms
+            entry["baseOverComparatorRatio"] = ratio(base_ms, comp_ms)
+            entry["candidateOverComparatorRatio"] = ratio(cand_ms, comp_ms)
+            entry["comparatorOverCandidateRatio"] = ratio(comp_ms, cand_ms)
+        summary.append(entry)
+    return summary
+
+
+def micro_reports(
+    meta: dict[str, Any], rows: list[dict[str, Any]]
+) -> dict[str, str]:
+    summary = summarize_micros(meta, rows)
+    if not summary:
+        raise ValueError("empty microbenchmark summary")
+    columns = list(dict.fromkeys(k for row in summary for k in row.keys()))
+    csv_lines = [",".join(columns)]
+    for row in summary:
+        csv_lines.append(",".join(_fmt_csv_value(row.get(k)) for k in columns))
+    csv_text = "\n".join(csv_lines) + "\n"
+
+    comp_meta = meta.get("comparator")
+    has_comp = isinstance(comp_meta, dict) and any(r["comparatorMs"] is not None for r in summary)
+    comp_label = (
+        str(comp_meta.get("label") or comp_meta.get("name") or "Comparator")
+        if isinstance(comp_meta, dict)
+        else "Comparator"
+    )
+    base_label = meta["binaries"][0]["name"]
+    cand_label = meta["binaries"][1]["name"]
+
+    def fmt_ms(v: float | None) -> str:
+        return f"{v:.3f}" if v is not None else "—"
+
+    def fmt_ratio(v: float | None) -> str:
+        return f"{v:.2f}x" if v is not None else "—"
+
+    def fmt_pct(v: float | None) -> str:
+        if v is None:
+            return "—"
+        return ("+" if v > 0 else "") + f"{v:.1f}%"
+
+    md_lines = [
+        "# Jam pure-AOT microbenchmark comparison",
+        "",
+        f"{base_label} ({meta['binaries'][0]['revision'][:12]}) → "
+        f"{cand_label} ({meta['binaries'][1]['revision'][:12]})"
+        + (f" vs {comp_label}" if has_comp else ""),
+        "",
+        f"{meta['cpu']} · {meta['options']['runs']} measured runs per arm (lower ms is faster).",
+        "Ratios show speedup (`base/cand` > 1.0x means candidate is faster; "
+        "`comp/cand` > 1.0x means candidate is faster than comparator).",
+        "",
+    ]
+    header = "| Micro | Iters | Checksum | Base ms | Cand ms | Delta | Base/Cand |"
+    sep = "|---|---:|---:|---:|---:|---:|---:|"
+    if has_comp:
+        header += f" {comp_label} ms | Base/Comp | Comp/Cand |"
+        sep += "---:|---:|---:|"
+    md_lines.extend([header, sep])
+    for r in summary:
+        cells = [
+            str(r["micro"]),
+            str(r["iters"]),
+            str(r["checksum"]),
+            fmt_ms(r["baseMs"]),
+            fmt_ms(r["candidateMs"]),
+            fmt_pct(r["candidatePct"]),
+            fmt_ratio(r["baseOverCandidateRatio"]),
+        ]
+        if has_comp:
+            cells.extend(
+                [
+                    fmt_ms(r["comparatorMs"]),
+                    fmt_ratio(r["baseOverComparatorRatio"]),
+                    fmt_ratio(r["comparatorOverCandidateRatio"]),
+                ]
+            )
+        md_lines.append("| " + " | ".join(cells) + " |")
     md_lines.append("")
     return {"csv": csv_text, "md": "\n".join(md_lines)}
 

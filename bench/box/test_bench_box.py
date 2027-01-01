@@ -362,5 +362,174 @@ class DensityReportTests(unittest.TestCase):
         self.assertEqual(default_opts["workloads"], ["js_light", "js_heavy"])
 
 
+class FrameworkMicroAndBunAotTests(unittest.TestCase):
+    def test_twelve_http_workloads_and_framework_routes(self) -> None:
+        self.assertEqual(len(http_ab.WORKLOADS), 12)
+        for fw in ("hono", "zod", "preact_ssr"):
+            self.assertIn(fw, http_ab.WORKLOADS)
+            self.assertIn(fw, http_ab.FRAMEWORK_WORKLOADS)
+
+        repo_root = Path(_BOX_DIR).resolve().parents[1]
+        bench_dir = repo_root / "bench"
+        for fw in ("hono", "zod", "preact_ssr"):
+            entry = http_ab.workload_entry_path(fw, bench_dir, repo_root)
+            self.assertTrue(entry.is_file(), f"missing framework entry: {entry}")
+
+        hono = http_ab.routes_for_workload("hono", "a.jam")[0]
+        self.assertEqual(hono["path"], "/hello/jam")
+        hono["expect"](json.dumps({"greeting": "hi jam"}))
+        with self.assertRaises(AssertionError):
+            hono["expect"](json.dumps({"greeting": "wrong"}))
+
+        zod = http_ab.routes_for_workload("zod", "a.jam")[0]
+        self.assertEqual(zod["path"], "/?name=Ada&age=36")
+        zod["expect"](json.dumps({"ok": True, "user": {"name": "Ada", "age": 36, "role": "user"}}))
+        with self.assertRaises(AssertionError):
+            zod["expect"](json.dumps({"ok": False, "issues": 1}))
+
+        preact = http_ab.routes_for_workload("preact_ssr", "a.jam")[0]
+        self.assertEqual(preact["path"], "/?title=Edge&count=7")
+        preact["expect"]('<section class="card"><h1>Edge</h1><span>7</span></section>')
+        with self.assertRaises(AssertionError):
+            preact["expect"]("<section>wrong</section>")
+
+        built_entries: list[str] = []
+
+        def fake_build(_compiler: str, entry: str, _artifact: str) -> str:
+            built_entries.append(entry)
+            return ""
+
+        paired = http_ab.prepare_workloads(
+            ["hello", "hono", "zod", "preact_ssr"],
+            ["base", "cand"],
+            {
+                "benchDir": str(bench_dir),
+                "repoRoot": str(repo_root),
+                "outDir": str(Path(tempfile.gettempdir()) / "jam-test-out"),
+                "buildSimple": fake_build,
+            },
+        )
+        self.assertEqual(len(paired), 4)
+        self.assertTrue(any(e.endswith("10-hono-router/src/worker.ts") for e in built_entries))
+        self.assertTrue(any(e.endswith("04-zod-validation/src/worker.ts") for e in built_entries))
+        self.assertTrue(any(e.endswith("06-preact-ssr/src/worker.tsx") for e in built_entries))
+
+    def test_bun_1_5_aot_guard_and_checksums(self) -> None:
+        self.assertEqual(http_ab.BUN_PINNED_TAG, "bun-v1.5.0")
+        self.assertEqual(http_ab.BUN_PINNED_VERSION, "1.5.0")
+        self.assertEqual(len(http_ab.BUN_SHA256["bun-linux-x64.zip"]), 64)
+        self.assertEqual(len(http_ab.BUN_SHA256["bun-darwin-aarch64.zip"]), 64)
+        self.assertEqual(http_ab.validate_bun_aot_version("1.5.0"), "1.5.0")
+        self.assertEqual(http_ab.validate_bun_aot_version("1.5.2\n"), "1.5.2")
+        for bad in ("1.4.4", "1.3.14", "2.0.0", "unknown"):
+            with self.assertRaises(ValueError):
+                http_ab.validate_bun_aot_version(bad)
+        self.assertEqual(
+            http_ab.bun_aot_build_cmd("/home/jamrun/bin/bun", "in.ts", "out"),
+            ["/home/jamrun/bin/bun", "build", "--compile", "--aot", "in.ts", "--outfile", "out"],
+        )
+
+    def test_micro_manifest_cli_and_checksum_validation(self) -> None:
+        repo_root = Path(_BOX_DIR).resolve().parents[1]
+        bench_dir = repo_root / "bench"
+        self.assertEqual(len(http_ab.MICRO_WORKLOADS), 7)
+        for m in http_ab.MICRO_WORKLOADS:
+            path = http_ab.micro_entry_path(m, bench_dir)
+            self.assertTrue(path.is_file(), f"missing microbenchmark: {path}")
+            if m == "dynamic_js":
+                self.assertEqual(path.suffix, ".js")
+            else:
+                self.assertEqual(path.suffix, ".ts")
+
+        default_opts = http_ab.micro_options([])
+        self.assertEqual(default_opts["micros"], list(http_ab.MICRO_WORKLOADS))
+        self.assertEqual(default_opts["runs"], 5)
+        self.assertEqual(default_opts["comparator"], "bun-aot")
+
+        custom_opts = http_ab.micro_options(
+            ["--micros=numeric_loop,dynamic_js", "--runs", "3", "--warmup=2", "--comparator=none"]
+        )
+        self.assertEqual(custom_opts["micros"], ["numeric_loop", "dynamic_js"])
+        self.assertEqual(custom_opts["runs"], 3)
+        self.assertEqual(custom_opts["warmup"], 2)
+        self.assertEqual(custom_opts["comparator"], "none")
+
+        with self.assertRaises(ValueError):
+            http_ab.micro_options(["--comparator=bun-1.4"])
+        with self.assertRaises(ValueError):
+            http_ab.micro_options(["--micros=does_not_exist"])
+
+        exp_iters, exp_sum = http_ab.EXPECTED_MICRO_CHECKSUMS["numeric_loop"]
+        ok = http_ab.parse_micro_output(
+            json.dumps({"micro": "numeric_loop", "iters": exp_iters, "checksum": exp_sum, "elapsedMs": 1.2}),
+            "numeric_loop",
+        )
+        self.assertEqual(ok["checksum"], exp_sum)
+        with self.assertRaises(AssertionError):
+            http_ab.parse_micro_output(
+                json.dumps({"micro": "numeric_loop", "iters": exp_iters, "checksum": exp_sum + 1, "elapsedMs": 1.2}),
+                "numeric_loop",
+            )
+
+    def test_micro_ratio_math_and_comparator_columns(self) -> None:
+        self.assertAlmostEqual(http_report.ratio(10.0, 2.5), 4.0)
+        self.assertIsNone(http_report.ratio(10.0, 0.0))
+        meta = {
+            "schema": 1,
+            "mode": "micros",
+            "cpu": "Test CPU",
+            "binaries": [
+                {"name": "base", "revision": "111111111111"},
+                {"name": "cand", "revision": "222222222222"},
+            ],
+            "comparator": {"name": "bun-aot", "label": "Bun 1.5.0 AOT"},
+            "options": {"micros": ["numeric_loop"], "runs": 3},
+        }
+        rows = [
+            {"name": "base", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 20.0},
+            {"name": "base", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 22.0},
+            {"name": "base", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 18.0},
+            {"name": "cand", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 10.0},
+            {"name": "cand", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 9.0},
+            {"name": "cand", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 11.0},
+            {"name": "bun-aot", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 15.0},
+            {"name": "bun-aot", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 14.0},
+            {"name": "bun-aot", "micro": "numeric_loop", "iters": 2000, "checksum": 1770420380, "elapsedMs": 16.0},
+        ]
+        summary = http_report.summarize_micros(meta, rows)
+        self.assertEqual(len(summary), 1)
+        row = summary[0]
+        self.assertAlmostEqual(row["baseMs"], 20.0)
+        self.assertAlmostEqual(row["candidateMs"], 10.0)
+        self.assertAlmostEqual(row["comparatorMs"], 15.0)
+        self.assertAlmostEqual(row["baseOverCandidateRatio"], 2.0)
+        self.assertAlmostEqual(row["comparatorOverCandidateRatio"], 1.5)
+        self.assertAlmostEqual(row["candidatePct"], -50.0)
+
+        rendered = http_report.micro_reports(meta, rows)
+        self.assertIn("Bun 1.5.0 AOT ms", rendered["md"])
+        self.assertIn("2.00x", rendered["md"])
+        self.assertIn("1.50x", rendered["md"])
+        self.assertIn("baseOverCandidateRatio", rendered["csv"])
+
+        # Mismatched checksum across arms must fail loudly.
+        bad_rows = [dict(r) for r in rows]
+        bad_rows[-1]["checksum"] = 999
+        with self.assertRaises(ValueError):
+            http_report.summarize_micros(meta, bad_rows)
+
+    def test_compare_is_bun_1_5(self) -> None:
+        bench_dir = str(Path(_BOX_DIR).resolve().parent)
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+        import compare  # noqa: E402
+
+        self.assertTrue(compare.is_bun_1_5("1.5.0"))
+        self.assertTrue(compare.is_bun_1_5("1.5.3"))
+        self.assertFalse(compare.is_bun_1_5("1.4.4"))
+        self.assertFalse(compare.is_bun_1_5("1.3.14"))
+        self.assertFalse(compare.is_bun_1_5(""))
+
+
 if __name__ == "__main__":
     unittest.main()

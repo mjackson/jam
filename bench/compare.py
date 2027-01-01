@@ -21,8 +21,19 @@ if _SCRIPTS_DIR not in sys.path:
 from lib.common import ManagedProcess, free_port  # noqa: E402
 JAM_BIN = os.path.join(ROOT, "jam")
 JAM_BENCH_BIN = os.path.join(ROOT, ".cache", "jam-bench")
-BUN_BIN = shutil.which("bun") or os.environ.get("BUN_BIN") or ""
+BUN_BIN = os.environ.get("BUN_BIN") or shutil.which("bun") or ""
+BUN_REQUIRED_MINOR = (1, 5)
 DEFAULT_OUTPUT = os.path.join(ROOT, "bench", "results.json")
+MICROS_DIR = os.path.join(ROOT, "bench", "micros")
+MICRO_WORKLOADS = (
+    "numeric_loop",
+    "object_shape",
+    "json_serde",
+    "closure_hof",
+    "ssr_string",
+    "regex_route",
+    "dynamic_js",
+)
 
 JAM_BATCH_REQUESTS = 10000
 JAM_CONCURRENCY = 32
@@ -276,11 +287,24 @@ def run_qjs_benchmark() -> dict:
         }
 
 
+def is_bun_1_5(version_text: str) -> bool:
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", version_text.strip())
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2))) == BUN_REQUIRED_MINOR
+
+
 def run_bun_benchmarks():
     if not BUN_BIN or not os.path.exists(BUN_BIN):
-        print("\n=== 3. Bun: not installed ===")
+        print("\n=== 3. Bun: not installed (requires Bun 1.5.x AOT) ===")
         return None
     ver = subprocess.check_output([BUN_BIN, "--version"], text=True).strip()
+    if not is_bun_1_5(ver):
+        print(
+            f"\n=== 3. Bun {ver}: skipped (requires pinned Bun 1.5.x AOT; "
+            "earlier 1.4.x/1.3.x versions are disallowed) ==="
+        )
+        return None
     bun_worker_src = """
 async function computeSum(n: number): Promise<number> {
   let sum = 0;
@@ -324,8 +348,13 @@ Bun.serve({
         supports_no_compile_runtime = bool(
             re.search(r"(?m)^\s*--no-compile-runtime(?:\s|=|$)", build_help)
         )
+        if not supports_aot:
+            print(
+                f"\n=== 3. Bun {ver}: skipped (--aot flag missing in bun build --help) ==="
+            )
+            return None
 
-        build_flags = ["--compile", "--aot"] if supports_aot else ["--compile"]
+        build_flags = ["--compile", "--aot"]
         t0 = time.perf_counter()
         subprocess.check_call(
             [BUN_BIN, "build", *build_flags, src_path, "--outfile", standalone_bin],
@@ -339,7 +368,7 @@ Bun.serve({
         print(f"\n=== 3. Bun {ver} ({mode_label}) ===")
 
         aot_mod_sz = None
-        if supports_aot and supports_no_compile_runtime:
+        if supports_no_compile_runtime:
             try:
                 subprocess.check_call(
                     [BUN_BIN, "build", "--compile", "--aot", "--no-compile-runtime", src_path, "--outfile", aot_only_bin],
@@ -404,6 +433,111 @@ Bun.serve({
         }
 
 
+def micro_path(name: str) -> str:
+    ext = ".js" if name == "dynamic_js" else ".ts"
+    return os.path.join(MICROS_DIR, f"{name}{ext}")
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def run_micros_local(runs: int = 3) -> dict:
+    """Directional local runner for bench/micros/* against jam and Bun 1.5 AOT."""
+    results: dict[str, dict] = {}
+    bun_ver = run_text([BUN_BIN, "--version"]) if BUN_BIN and os.path.exists(BUN_BIN) else ""
+    use_bun_aot = is_bun_1_5(bun_ver)
+    if bun_ver and not use_bun_aot:
+        print(
+            f"Note: skipping Bun {bun_ver} for micros (requires Bun 1.5.x AOT)."
+        )
+
+    print(f"\n=== Pure-AOT Microbenchmarks ({runs} runs each, directional local check) ===")
+    with tempfile.TemporaryDirectory() as td:
+        for name in MICRO_WORKLOADS:
+            entry = micro_path(name)
+            jam_art = os.path.join(td, f"{name}.jam")
+            subprocess.check_call([JAM_BIN, "build", entry, "-o", jam_art], stdout=subprocess.DEVNULL)
+            port = free_port()
+            jam_samples: list[float] = []
+            checksum = None
+            with ManagedProcess([JAM_BIN, "serve", jam_art, "--port", str(port)]) as srv:
+                _status, _hdrs, body = srv.wait_for_http(
+                    port, "/run", timeout=10.0, poll_interval=0.005, label=f"jam {name}"
+                )
+                warmup = json.loads(body)
+                checksum = warmup["checksum"]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
+                try:
+                    for _ in range(runs):
+                        conn.request("GET", "/run")
+                        resp = conn.getresponse()
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if resp.status != 200 or data["checksum"] != checksum:
+                            raise RuntimeError(f"jam micro {name} validation failed: {data}")
+                        jam_samples.append(float(data["elapsedMs"]))
+                finally:
+                    conn.close()
+
+            jam_med = _median(jam_samples)
+            bun_med = None
+            if use_bun_aot:
+                wrapper = os.path.join(td, f"{name}_bun.ts")
+                outfile = os.path.join(td, f"{name}_bun_bin")
+                with open(wrapper, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        f'import worker from {json.dumps(entry)};\n'
+                        'const port = Number(process.env.PORT || "18889");\n'
+                        'Bun.serve({ port, fetch: worker.fetch });\n'
+                    )
+                subprocess.check_call(
+                    [BUN_BIN, "build", "--compile", "--aot", wrapper, "--outfile", outfile],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                b_port = free_port()
+                env = os.environ.copy()
+                env["PORT"] = str(b_port)
+                b_samples: list[float] = []
+                with ManagedProcess([outfile], env=env) as bsrv:
+                    _st, _h, b_body = bsrv.wait_for_http(
+                        b_port, "/run", timeout=10.0, poll_interval=0.005, label=f"bun {name}"
+                    )
+                    b_warm = json.loads(b_body)
+                    if b_warm["checksum"] != checksum:
+                        raise RuntimeError(
+                            f"checksum mismatch for {name}: jam={checksum} bun={b_warm['checksum']}"
+                        )
+                    conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=30.0)
+                    try:
+                        for _ in range(runs):
+                            conn.request("GET", "/run")
+                            resp = conn.getresponse()
+                            data = json.loads(resp.read().decode("utf-8"))
+                            if resp.status != 200 or data["checksum"] != checksum:
+                                raise RuntimeError(f"bun micro {name} validation failed: {data}")
+                            b_samples.append(float(data["elapsedMs"]))
+                    finally:
+                        conn.close()
+                bun_med = _median(b_samples)
+
+            ratio_str = f" (bun/jam={bun_med / jam_med:.2f}x)" if bun_med and jam_med > 0 else ""
+            bun_str = f" bun_aot={bun_med:.3f}ms" if bun_med is not None else ""
+            print(f"  [{name:12s}] checksum={checksum} jam={jam_med:.3f}ms{bun_str}{ratio_str}")
+            results[name] = {
+                "checksum": checksum,
+                "jam_ms": jam_med,
+                "jam_samples_ms": jam_samples,
+                "bun_aot_ms": bun_med,
+                "bun_over_jam_ratio": (bun_med / jam_med) if (bun_med is not None and jam_med > 0) else None,
+            }
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run head-to-head benchmarks for jam, QuickJS-NG, and Bun."
@@ -418,12 +552,23 @@ def main():
         action="store_true",
         help="Print benchmark output without writing JSON results.",
     )
+    parser.add_argument(
+        "--micros",
+        action="store_true",
+        help="Run the 7 pure-AOT microbenchmarks under bench/micros/.",
+    )
+    parser.add_argument(
+        "--micro-runs",
+        type=int,
+        default=3,
+        help="Measured runs per microbenchmark when --micros is set (default: 3).",
+    )
     args = parser.parse_args()
 
     missing = []
     if not os.path.exists(JAM_BIN):
         missing.append(JAM_BIN)
-    if not os.path.exists(JAM_BENCH_BIN):
+    if not args.micros and not os.path.exists(JAM_BENCH_BIN):
         missing.append(JAM_BENCH_BIN)
     if missing:
         print(
@@ -434,17 +579,20 @@ def main():
         return 1
 
     metadata = collect_metadata()
-    jam_res = run_jam_benchmarks()
-    qjs_res = run_qjs_benchmark()
-    bun_res = run_bun_benchmarks()
-
-    payload = {
-        "schema_version": 1,
-        "metadata": metadata,
-        "jam": jam_res,
-        "quickjs_ng": qjs_res,
-        "bun": bun_res,
-    }
+    if args.micros:
+        micro_res = run_micros_local(runs=max(1, args.micro_runs))
+        payload = {"schema_version": 2, "metadata": metadata, "micros": micro_res}
+    else:
+        jam_res = run_jam_benchmarks()
+        qjs_res = run_qjs_benchmark()
+        bun_res = run_bun_benchmarks()
+        payload = {
+            "schema_version": 1,
+            "metadata": metadata,
+            "jam": jam_res,
+            "quickjs_ng": qjs_res,
+            "bun": bun_res,
+        }
 
     if not args.no_write:
         out_dir = os.path.dirname(os.path.abspath(args.output))

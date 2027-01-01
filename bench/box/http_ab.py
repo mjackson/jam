@@ -31,11 +31,22 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 from http_cpus import placement, unique  # noqa: E402
-from http_report import reports, window_stats  # noqa: E402
+from http_report import micro_reports, reports, window_stats  # noqa: E402
 from lib.common import free_port, http_request, run_checked, sha256_bytes, sha256_file  # noqa: E402
 from proc_mem import process_tree_memory_kb  # noqa: E402
 
 T = TypeVar("T")
+
+# Pinned Bun 1.5.x release for AOT comparator (`bun build --compile --aot`).
+# Official checksums from:
+#   https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/SHASUMS256.txt
+BUN_PINNED_TAG = "bun-v1.5.0"
+BUN_PINNED_VERSION = "1.5.0"
+BUN_SHA256: dict[str, str] = {
+    "bun-linux-x64.zip": "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e",
+    "bun-darwin-aarch64.zip": "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67",
+}
+BUN_AOT_FLAGS: tuple[str, ...] = ("build", "--compile", "--aot")
 
 WORKLOADS: tuple[str, ...] = (
     "hello",
@@ -47,9 +58,39 @@ WORKLOADS: tuple[str, ...] = (
     "hybrid_str",
     "js_light",
     "js_heavy",
+    "hono",
+    "zod",
+    "preact_ssr",
+)
+FRAMEWORK_WORKLOADS: dict[str, str] = {
+    "hono": "tests/apps/10-hono-router/src/worker.ts",
+    "zod": "tests/apps/04-zod-validation/src/worker.ts",
+    "preact_ssr": "tests/apps/06-preact-ssr/src/worker.tsx",
+}
+MICRO_WORKLOADS: tuple[str, ...] = (
+    "numeric_loop",
+    "object_shape",
+    "json_serde",
+    "closure_hof",
+    "ssr_string",
+    "regex_route",
+    "dynamic_js",
+)
+EXPECTED_MICRO_CHECKSUMS: dict[str, tuple[int, int]] = {
+    "numeric_loop": (2000, 1770420380),
+    "object_shape": (5000, 3784547189),
+    "json_serde": (500, 23500186),
+    "closure_hof": (500, 3375093542),
+    "ssr_string": (400, 3279398394),
+    "regex_route": (2000, 567929972),
+    "dynamic_js": (5000, 615339348),
+}
+_MICRO_OPTION_KEYS: frozenset[str] = frozenset(
+    {"micros", "runs", "warmup", "comparator", "bun-bin"}
 )
 _JS_HEAVY_MSG = "jam-bench"
 _JS_HEAVY_SHA256 = hashlib.sha256(_JS_HEAVY_MSG.encode("utf-8")).hexdigest()
+_PREACT_SSR_EXPECTED = '<section class="card"><h1>Edge</h1><span>7</span></section>'
 _VALID_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _POS_INT_RE = re.compile(r"[1-9][0-9]*")
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -161,7 +202,100 @@ def _parse_int(value: str, max_val: int = 1_000_000) -> int:
     return num
 
 
-def _parse_cli_flags(args: list[str]) -> dict[str, str]:
+def validate_bun_aot_version(version_text: str) -> str:
+    """Ensure the Bun comparator is a 1.5.x release (never earlier 1.4.x/1.3.x)."""
+    cleaned = version_text.strip()
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", cleaned)
+    if not match:
+        raise ValueError(f"unrecognized Bun version string: {version_text!r}")
+    major, minor = int(match.group(1)), int(match.group(2))
+    if (major, minor) != (1, 5):
+        raise ValueError(
+            f"Bun comparator must be 1.5.x AOT ({BUN_PINNED_TAG}), got {cleaned!r}"
+        )
+    return cleaned
+
+
+def bun_aot_build_cmd(bun_bin: str, entry_path: str, outfile: str) -> list[str]:
+    """Return the exact Bun 1.5 AOT standalone compile command."""
+    return [bun_bin, *BUN_AOT_FLAGS, entry_path, "--outfile", outfile]
+
+
+def workload_entry_path(
+    name: str, bench_dir: Path, repo_root: Path | None = None
+) -> Path:
+    """Resolve the source entry file for any of the 12 HTTP benchmark workloads."""
+    if name in FRAMEWORK_WORKLOADS:
+        root = repo_root if repo_root is not None else bench_dir.parent
+        return (root / FRAMEWORK_WORKLOADS[name]).resolve()
+    if name in WORKLOADS:
+        return (bench_dir / f"{name}.ts").resolve()
+    raise ValueError(f"unknown workload: {name}")
+
+
+def micro_entry_path(name: str, bench_dir: Path) -> Path:
+    """Resolve the source file for a pure-AOT microbenchmark under bench/micros/."""
+    if name not in MICRO_WORKLOADS:
+        raise ValueError(f"unknown microbenchmark: {name}")
+    ext = ".js" if name == "dynamic_js" else ".ts"
+    return (bench_dir / "micros" / f"{name}{ext}").resolve()
+
+
+def parse_micro_output(text: str, expected_micro: str | None = None) -> dict[str, Any]:
+    """Parse and validate a microbenchmark JSON response."""
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("microbenchmark output must be a JSON object")
+    for key in ("micro", "iters", "checksum", "elapsedMs"):
+        if key not in data:
+            raise ValueError(f"microbenchmark output missing field: {key}")
+    micro = data["micro"]
+    iters = data["iters"]
+    checksum = data["checksum"]
+    elapsed = data["elapsedMs"]
+    if not isinstance(micro, str) or not micro:
+        raise ValueError(f"invalid micro name: {micro!r}")
+    if expected_micro is not None and micro != expected_micro:
+        raise ValueError(f"expected micro {expected_micro!r}, got {micro!r}")
+    if type(iters) is not int or iters <= 0:
+        raise ValueError(f"invalid iters: {iters!r}")
+    if type(checksum) is not int or checksum < 0:
+        raise ValueError(f"invalid checksum: {checksum!r}")
+    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed < 0:
+        raise ValueError(f"invalid elapsedMs: {elapsed!r}")
+    if micro in EXPECTED_MICRO_CHECKSUMS:
+        exp_iters, exp_sum = EXPECTED_MICRO_CHECKSUMS[micro]
+        if iters == exp_iters and checksum != exp_sum:
+            raise AssertionError(
+                f"microbenchmark {micro} checksum mismatch: expected {exp_sum}, got {checksum}"
+            )
+    return data
+
+
+def _expect_hono(text: str) -> str:
+    parsed = json.loads(text)
+    if parsed != {"greeting": "hi jam"}:
+        raise AssertionError(f"unexpected hono body: {text!r}")
+    return text
+
+
+def _expect_zod(text: str) -> str:
+    parsed = json.loads(text)
+    expected = {"ok": True, "user": {"name": "Ada", "age": 36, "role": "user"}}
+    if parsed != expected:
+        raise AssertionError(f"unexpected zod body: {text!r}")
+    return text
+
+
+def _expect_preact_ssr(text: str) -> str:
+    if text != _PREACT_SSR_EXPECTED:
+        raise AssertionError(f"unexpected preact_ssr body: {text!r}")
+    return text
+
+
+def _parse_cli_flags(
+    args: list[str], allowed_keys: frozenset[str] = _OPTION_KEYS
+) -> dict[str, str]:
     values: dict[str, str] = {}
     i = 0
     while i < len(args):
@@ -171,12 +305,12 @@ def _parse_cli_flags(args: list[str]) -> dict[str, str]:
         body = arg[2:]
         if "=" in body:
             key, val = body.split("=", 1)
-            if key not in _OPTION_KEYS:
+            if key not in allowed_keys:
                 raise ValueError(f"unknown option: --{key}")
             i += 1
         else:
             key = body
-            if key not in _OPTION_KEYS:
+            if key not in allowed_keys:
                 raise ValueError(f"unknown option: --{key}")
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for --{key}")
@@ -184,6 +318,28 @@ def _parse_cli_flags(args: list[str]) -> dict[str, str]:
             i += 2
         values[key] = val
     return values
+
+
+def micro_options(args: list[str]) -> dict[str, Any]:
+    values = _parse_cli_flags(args, _MICRO_OPTION_KEYS)
+    selected = (
+        unique(values["micros"].split(","))
+        if "micros" in values
+        else list(MICRO_WORKLOADS)
+    )
+    for m in selected:
+        if m not in MICRO_WORKLOADS:
+            raise ValueError(f"unknown microbenchmark: {m}")
+    comparator = values.get("comparator", "bun-aot")
+    if comparator not in ("none", "bun-aot"):
+        raise ValueError(f"unknown comparator: {comparator!r} (expected none or bun-aot)")
+    return {
+        "micros": selected,
+        "runs": _parse_int(values.get("runs", "5"), 100),
+        "warmup": _parse_int(values.get("warmup", "1"), 20),
+        "comparator": comparator,
+        "bunBin": values.get("bun-bin"),
+    }
 
 
 def options(args: list[str], available: int) -> dict[str, Any]:
@@ -337,6 +493,12 @@ def routes_for_workload(name: str, artifact: str) -> list[dict[str, Any]]:
         return [_workload_route("js_light", "/light?name=jam", artifact, _expect_js_light)]
     if name == "js_heavy":
         return [_workload_route("js_heavy", f"/heavy?msg={_JS_HEAVY_MSG}", artifact, _expect_js_heavy)]
+    if name == "hono":
+        return [_workload_route("hono", "/hello/jam", artifact, _expect_hono)]
+    if name == "zod":
+        return [_workload_route("zod", "/?name=Ada&age=36", artifact, _expect_zod)]
+    if name == "preact_ssr":
+        return [_workload_route("preact_ssr", "/?title=Edge&count=7", artifact, _expect_preact_ssr)]
     raise ValueError(f"unknown workload: {name}")
 
 
@@ -372,6 +534,7 @@ def prepare_workloads(
     a, b = bin_names
     d = deps or {}
     bench_dir = Path(d.get("benchDir", "src/bench")).resolve()
+    repo_root = Path(d.get("repoRoot", bench_dir.parent)).resolve()
     out_dir = Path(d.get("outDir", bench_dir / "results")).resolve()
     compiler_for = d.get("compilerFor", lambda bin_name: str(Path("bins", bin_name).resolve()))
 
@@ -384,7 +547,7 @@ def prepare_workloads(
     for name in selected:
         if name not in WORKLOADS:
             raise ValueError(f"unknown workload: {name}")
-        entry_path = str(bench_dir / f"{name}.ts")
+        entry_path = str(workload_entry_path(name, bench_dir, repo_root))
         for bin_name in (a, b):
             compiler = compiler_for(bin_name)
             artifact = str(out_dir / f"{name}-{bin_name}-http.jam")
@@ -777,7 +940,269 @@ def _measure(
     return with_server("taskset", args, _run)
 
 
+def _measure_micro_jam(
+    binary_name: str,
+    micro: str,
+    artifact: str,
+    opts: dict[str, Any],
+    server_mask: str,
+) -> list[dict[str, Any]]:
+    port = free_port()
+    args = [
+        "-c",
+        server_mask,
+        f"bins/{binary_name}",
+        "serve",
+        artifact,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--max-workers",
+        "1",
+        "--max-memory",
+        "64mb",
+        "--max-cpu",
+        "5s",
+    ]
+
+    def _run(address: str, _pid: int, _abort_event: threading.Event) -> list[dict[str, Any]]:
+        url = address + "/run"
+        for _ in range(opts["warmup"]):
+            status, body = _http_get_no_redirect(url, timeout_sec=30.0)
+            if status != 200:
+                raise AssertionError(f"micro {micro} warmup HTTP {status}")
+            parse_micro_output(body, micro)
+        rows: list[dict[str, Any]] = []
+        for run_idx in range(opts["runs"]):
+            status, body = _http_get_no_redirect(url, timeout_sec=30.0)
+            if status != 200:
+                raise AssertionError(f"micro {micro} run {run_idx} HTTP {status}")
+            parsed = parse_micro_output(body, micro)
+            rows.append({"name": binary_name, "run": run_idx, **parsed})
+        return rows
+
+    return with_server("taskset", args, _run)
+
+
+def _measure_micro_bun_aot(
+    bun_bin: str,
+    comp_name: str,
+    micro: str,
+    entry_path: str,
+    out_dir: Path,
+    opts: dict[str, Any],
+    server_mask: str,
+) -> list[dict[str, Any]]:
+    wrapper = out_dir / f"{micro}-bun-aot.ts"
+    outfile = out_dir / f"{micro}-bun-aot-bin"
+    wrapper.write_text(
+        f"import worker from {json.dumps(entry_path)};\n"
+        'const port = Number(process.env.PORT || "18889");\n'
+        "const srv = Bun.serve({ port, fetch: worker.fetch });\n"
+        'console.log("bun listening on http://127.0.0.1:" + srv.port);\n',
+        encoding="utf-8",
+    )
+    run_checked(bun_aot_build_cmd(bun_bin, str(wrapper), str(outfile)), inherit_stderr=True)
+    port = free_port()
+    env = os.environ.copy()
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        ["taskset", "-c", server_mask, str(outfile)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    err_state: dict[str, Any] = {"stderr": ""}
+    err_lock = threading.Lock()
+    err_thread = threading.Thread(
+        target=_drain_stderr, args=(proc.stderr, err_state, err_lock), daemon=True
+    )
+    err_thread.start()
+    out_thread: threading.Thread | None = None
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 15.0
+        address: str | None = None
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+            if not line:
+                if proc.poll() is not None:
+                    break
+                continue
+            if line.startswith("bun listening on http://127.0.0.1:"):
+                address = line.split("bun listening on ", 1)[1].strip()
+                break
+        if address is None:
+            with err_lock:
+                tail = err_state["stderr"]
+            raise RuntimeError(f"bun AOT comparator failed to start for {micro}: {tail}")
+        out_thread = threading.Thread(
+            target=_drain_stdout, args=(proc.stdout,), daemon=True
+        )
+        out_thread.start()
+        url = address + "/run"
+        for _ in range(opts["warmup"]):
+            status, body = _http_get_no_redirect(url, timeout_sec=30.0)
+            if status != 200:
+                raise AssertionError(f"bun micro {micro} warmup HTTP {status}")
+            parse_micro_output(body, micro)
+        rows: list[dict[str, Any]] = []
+        for run_idx in range(opts["runs"]):
+            status, body = _http_get_no_redirect(url, timeout_sec=30.0)
+            if status != 200:
+                raise AssertionError(f"bun micro {micro} run {run_idx} HTTP {status}")
+            parsed = parse_micro_output(body, micro)
+            rows.append({"name": comp_name, "run": run_idx, **parsed})
+        return rows
+    finally:
+        _kill_process(proc)
+        proc.wait()
+        if out_thread is not None:
+            out_thread.join(timeout=1.0)
+        elif proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        err_thread.join(timeout=1.0)
+
+
+def run_micros(argv: list[str]) -> int:
+    if len(argv) < 3:
+        raise AssertionError(
+            "usage: http_ab.py micros <result> <base> <candidate> [--micros ...] [--runs N] [--warmup N] [--comparator bun-aot|none]"
+        )
+    name, a, b, *args = argv
+    if not (all(_VALID_NAME_RE.fullmatch(n) for n in (name, a, b)) and a != b):
+        raise AssertionError("expected a result and two distinct builds")
+
+    opts = micro_options(args)
+    topology = _exec(["lscpu", "-p=CPU,CORE,SOCKET"])
+    cpu_layout = placement(
+        topology,
+        os.environ.get("JAM_SERVER_CPUS") or None,
+        os.environ.get("JAM_CLIENT_CPUS") or None,
+    )
+    server = cpu_layout["server"]
+    client = cpu_layout["client"]
+    server_mask = ",".join(str(x) for x in server)
+
+    binaries = [
+        {
+            "name": bin_name,
+            "revision": _read(f"bins/{bin_name}.rev"),
+            "sha256": sha256_file(f"bins/{bin_name}"),
+        }
+        for bin_name in (a, b)
+    ]
+
+    comparator_meta: dict[str, Any] | None = None
+    bun_bin: str | None = None
+    if opts["comparator"] == "bun-aot":
+        bun_bin = opts["bunBin"] or shutil.which("bun") or str(Path.home() / "bin" / "bun")
+        if not Path(bun_bin).exists():
+            raise RuntimeError(
+                f"Bun 1.5 AOT comparator requested but not found at {bun_bin}. "
+                "Run bench/box/http-prepare.sh --install-only first or pass --comparator none."
+            )
+        bun_ver = validate_bun_aot_version(_exec([bun_bin, "--version"]))
+        comparator_meta = {
+            "name": "bun-aot",
+            "label": f"Bun {bun_ver} AOT",
+            "version": bun_ver,
+            "tag": BUN_PINNED_TAG,
+            "flags": list(BUN_AOT_FLAGS),
+            "sha256": sha256_file(bun_bin),
+        }
+
+    out = Path("results") / name
+    out.mkdir(parents=True, exist_ok=True)
+    artifact_out = Path("results") / f"{name}-artifacts"
+    artifact_out.mkdir(parents=True, exist_ok=True)
+    bench_dir = Path("src/bench").resolve()
+
+    def write_exclusive(filename: str, text: str) -> None:
+        with (out / filename).open("x", encoding="utf-8") as fh:
+            fh.write(text)
+
+    meta: dict[str, Any] = {
+        "schema": 1,
+        "mode": "micros",
+        "name": name,
+        "binaries": binaries,
+        "comparator": comparator_meta,
+        "harness": _read("revision"),
+        "options": {
+            "micros": opts["micros"],
+            "runs": opts["runs"],
+            "warmup": opts["warmup"],
+            "comparator": opts["comparator"],
+        },
+        "server": server,
+        "client": client,
+        "topology": topology,
+        "started": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "cpu": _cpu_model(),
+        "totalMemory": _total_memory_bytes(),
+        "kernel": platform.release(),
+        "python": platform.python_version(),
+        "command": ["bench/box/benchbox", "micros-ab", a, b, *args],
+    }
+    write_exclusive("metadata.json", json.dumps(meta, indent=2) + "\n")
+
+    _exec(["taskset", "-apc", ",".join(str(x) for x in client), str(os.getpid())])
+    raw_path = out / "raw.jsonl"
+    rows: list[dict[str, Any]] = []
+    for micro in opts["micros"]:
+        entry = str(micro_entry_path(micro, bench_dir))
+        print(f"Micro {micro}", file=sys.stderr)
+        for bin_name in (a, b):
+            art = str((artifact_out / f"{micro}-{bin_name}.jam").resolve())
+            _exec([str(Path("bins", bin_name).resolve()), "build", entry, "-o", art])
+            bin_rows = _measure_micro_jam(bin_name, micro, art, opts, server_mask)
+            for row in bin_rows:
+                with raw_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+                rows.append(row)
+        if comparator_meta is not None and bun_bin is not None:
+            comp_rows = _measure_micro_bun_aot(
+                bun_bin,
+                comparator_meta["name"],
+                micro,
+                entry,
+                artifact_out,
+                opts,
+                server_mask,
+            )
+            for row in comp_rows:
+                with raw_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+                rows.append(row)
+
+    rendered = micro_reports(meta, rows)
+    write_exclusive("summary.csv", rendered["csv"])
+    write_exclusive("report.md", rendered["md"])
+    readme = (
+        f"# Reproduce {name}\n\n"
+        f"Build {a} and {b} at their metadata.json revisions with benchbox build, "
+        f"then sync harness {meta['harness']}.\n\n"
+        f"    JAM_SERVER_CPUS={server_mask} "
+        f"JAM_CLIENT_CPUS={','.join(str(x) for x in client)} "
+        f"{' '.join(meta['command'])}\n\n"
+        "Verify files with shasum -a 256 -c checksums.txt.\n"
+    )
+    write_exclusive("README.md", readme)
+    checksum_files = ("README.md", "metadata.json", "raw.jsonl", "summary.csv", "report.md")
+    checksum_lines = [
+        f"{sha256_file(out / filename)}  {filename}\n" for filename in checksum_files
+    ]
+    write_exclusive("checksums.txt", "".join(checksum_lines))
+    print(rendered["md"])
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if argv and argv[0] == "micros":
+        return run_micros(argv[1:])
     if len(argv) < 3:
         raise AssertionError("expected a result and two distinct builds")
     name, a, b, *args = argv
