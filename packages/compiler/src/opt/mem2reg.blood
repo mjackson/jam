@@ -285,6 +285,9 @@ priv fn opt_m2r_find_candidates(
         if live_across_susp.contains(s) { excluded[s] = true }
     }
 
+    // Track direct slot-to-slot copies (`StoreLocal(dst, LoadLocal(src))`) so `RcFree`
+    // aliasing exclusion propagates transitively across copied `.Owned` slots.
+    let rc_freed_slots: Set<u64> = Set.new()
     for bi in 0..cfg.n {
         if !cfg.reachable[bi] { continue }
         for inst in f.blocks[bi].insts {
@@ -308,16 +311,8 @@ priv fn opt_m2r_find_candidates(
                 },
                 .RcFree { src } => {
                     if load_val_to_slot.lookup(src) is .Some(s) {
-                        if has_borrowed_store[s] || has_unboxed_store[s] {
-                            excluded[s] = true
-                        }
-                    }
-                },
-                .RcDup { src, .. } => {
-                    if load_val_to_slot.lookup(src) is .Some(s) {
-                        if has_unboxed_store[s] {
-                            excluded[s] = true
-                        }
+                        rc_freed_slots.insert(s)
+                        excluded[s] = true
                     }
                 },
                 _ => {},
@@ -325,8 +320,25 @@ priv fn opt_m2r_find_candidates(
         }
     }
 
-    // Second pass for RcFree/RcDup on slots where store came after the use in block order
-    // (e.g. inside a loop) AND exclude any slot mixing Owned and Borrowed stores.
+    // Propagate RcFree aliasing backward across direct slot copies (`StoreLocal(dst, LoadLocal(src))`).
+    let prop_chg = true
+    while prop_chg {
+        prop_chg = false
+        for bi in 0..cfg.n {
+            if !cfg.reachable[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                if inst is .StoreLocal { slot, src } && slot < nloc && rc_freed_slots.contains(slot) {
+                    if load_val_to_slot.lookup(src) is .Some(src_slot) && !rc_freed_slots.contains(src_slot) {
+                        rc_freed_slots.insert(src_slot)
+                        excluded[src_slot] = true
+                        prop_chg = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Exclude any slot mixing Owned and Borrowed stores, or feeding RcDup from an Unboxed store.
     for s in 0..nloc {
         if has_owned_store[s] && has_borrowed_store[s] {
             excluded[s] = true
@@ -335,22 +347,10 @@ priv fn opt_m2r_find_candidates(
     for bi in 0..cfg.n {
         if !cfg.reachable[bi] { continue }
         for inst in f.blocks[bi].insts {
-            match inst {
-                .RcFree { src } => {
-                    if load_val_to_slot.lookup(src) is .Some(s) {
-                        if has_borrowed_store[s] || has_unboxed_store[s] {
-                            excluded[s] = true
-                        }
-                    }
-                },
-                .RcDup { src, .. } => {
-                    if load_val_to_slot.lookup(src) is .Some(s) {
-                        if has_unboxed_store[s] {
-                            excluded[s] = true
-                        }
-                    }
-                },
-                _ => {},
+            if inst is .RcDup { src, .. } {
+                if load_val_to_slot.lookup(src) is .Some(s) && has_unboxed_store[s] {
+                    excluded[s] = true
+                }
             }
         }
     }
@@ -425,14 +425,16 @@ priv fn opt_m2r_find_candidates(
                 work.push(dbi)
             }
         }
-        let unwind_blocked = false
+        let blocked = false
         while !work.is_empty() {
             let x = work.pop() ?? 0u64
             for y in cfg.df[x] {
                 if !cfg.reachable[y] { continue }
                 if !opt_m2r_bv_has(live_in[y], s) { continue }
-                if !cfg.exc_preds[y].is_empty() {
-                    unwind_blocked = true
+                // Entry block 0 must never gain a phi (`EntryParamMismatch`), and
+                // unwind landing pads must never gain a phi (`UnwindTargetHasParams`).
+                if y == 0u64 || !cfg.exc_preds[y].is_empty() {
+                    blocked = true
                     break
                 }
                 if !has_phi.contains(y) {
@@ -444,9 +446,9 @@ priv fn opt_m2r_find_candidates(
                     }
                 }
             }
-            if unwind_blocked { break }
+            if blocked { break }
         }
-        if unwind_blocked {
+        if blocked {
             excluded[s] = true
             phi_blocks[s] = []
         }
@@ -713,8 +715,26 @@ priv fn opt_m2r_field_kind_matches(kind_tag: u8, ty: SsaType) -> bool {
     }
 }
 
-/// Verify that every replaced load value in `f` satisfies all SSA verifier
-/// constraints under the computed phi types. Returns any violating local slots.
+priv fn opt_m2r_record_val_slot(mut slots_of_val: Map<u64, Vec<u64>>, val: u64, slot: u64) {
+    if slots_of_val.lookup(val) is .Some(prev) {
+        let next = prev.clone()
+        opt_cfg_add_unique_u64(mut next, slot)
+        slots_of_val.insert(val, move next)
+    } else {
+        slots_of_val.insert(val, [slot])
+    }
+}
+
+priv fn opt_m2r_mark_bad_val(slots_of_val: Map<u64, Vec<u64>>, val: u64, mut bad: Set<u64>) {
+    if slots_of_val.lookup(val) is .Some(ss) {
+        for s in ss {
+            bad.insert(s)
+        }
+    }
+}
+
+/// Verify that every replaced load value and inserted phi in `f` satisfies all SSA
+/// verifier constraints under the computed phi types. Returns any violating local slots.
 priv fn opt_m2r_check_transformed_func(
     m: SsaModule,
     f: SsaFunc,
@@ -722,16 +742,36 @@ priv fn opt_m2r_check_transformed_func(
     val_tv: Map<u64, SsaTypedVal>,
     val_map: Map<u64, u64>,
     load_val_slot: Map<u64, u64>,
+    new_phis: Vec<OptM2rNewPhi>,
+    incoming: Map<u64, Vec<u64>>,
 ) -> Set<u64> {
     let bad: Set<u64> = Set.new()
     let tbl = m.type_table
 
-    // Map every new SSA value back to the set of replaced load slots that fed it (or phi slot).
-    let slot_of_val: Map<u64, u64> = Map.new()
+    // Map every resolved SSA value and inserted phi to ALL slots that fed it.
+    let slots_of_val: Map<u64, Vec<u64>> = Map.new()
     for orig_ld in load_val_slot.keys() {
         if load_val_slot.lookup(orig_ld) is .Some(s) {
             let rv = opt_m2r_resolve(val_map, orig_ld)
-            slot_of_val.insert(rv, s)
+            opt_m2r_record_val_slot(mut slots_of_val, rv, s)
+        }
+    }
+    for phi in new_phis {
+        opt_m2r_record_val_slot(mut slots_of_val, phi.val, phi.slot)
+        // Verify every direct incoming edge arg into this inserted phi (covers non-load edges).
+        let p = f.blocks[phi.bb_idx].params[phi.param_idx]
+        if incoming.lookup(phi.val) is .Some(args) {
+            for a in args {
+                if val_tv.lookup(a) is .Some(atv) {
+                    let ok = ssa_prov_at_least(atv.prov, p.prov)
+                        && ssa_is_subtype(tbl, atv.ty, p.ty)
+                        && !(p.rc == .Owned && atv.rc == .Borrowed)
+                        && !(p.rc == .Unboxed && atv.rc != .Unboxed)
+                    if !ok {
+                        bad.insert(phi.slot)
+                    }
+                }
+            }
         }
     }
 
@@ -744,7 +784,7 @@ priv fn opt_m2r_check_transformed_func(
                     if val_tv.lookup(obj) is .Some(otv) {
                         let exp: SsaType = .Shape { shape_id }
                         if otv.prov != .Proven || otv.ty != exp {
-                            if slot_of_val.lookup(obj) is .Some(s) { bad.insert(s) }
+                            opt_m2r_mark_bad_val(slots_of_val, obj, mut bad)
                         }
                     }
                 },
@@ -752,14 +792,14 @@ priv fn opt_m2r_check_transformed_func(
                     if val_tv.lookup(obj) is .Some(otv) {
                         let exp: SsaType = .Shape { shape_id }
                         if otv.prov != .Proven || otv.ty != exp {
-                            if slot_of_val.lookup(obj) is .Some(s) { bad.insert(s) }
+                            opt_m2r_mark_bad_val(slots_of_val, obj, mut bad)
                         }
                     }
                     if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
                         if val_tv.lookup(val) is .Some(vtv) {
                             let kt = m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag
                             if !opt_m2r_field_kind_matches(kt, vtv.ty) {
-                                if slot_of_val.lookup(val) is .Some(s) { bad.insert(s) }
+                                opt_m2r_mark_bad_val(slots_of_val, val, mut bad)
                             }
                         }
                     }
@@ -767,14 +807,14 @@ priv fn opt_m2r_check_transformed_func(
                 .RcFree { src } => {
                     if val_tv.lookup(src) is .Some(stv) {
                         if stv.rc == .Unboxed || stv.rc == .Borrowed {
-                            if slot_of_val.lookup(src) is .Some(s) { bad.insert(s) }
+                            opt_m2r_mark_bad_val(slots_of_val, src, mut bad)
                         }
                     }
                 },
                 .RcDup { src, .. } => {
                     if val_tv.lookup(src) is .Some(stv) {
                         if stv.rc == .Unboxed {
-                            if slot_of_val.lookup(src) is .Some(s) { bad.insert(s) }
+                            opt_m2r_mark_bad_val(slots_of_val, src, mut bad)
                         }
                     }
                 },
@@ -782,7 +822,7 @@ priv fn opt_m2r_check_transformed_func(
                     if tv.prov == .Proven && guard is .None {
                         if val_tv.lookup(src) is .Some(stv) {
                             if !(stv.prov == .Proven && ssa_is_subtype(tbl, stv.ty, tv.ty)) {
-                                if slot_of_val.lookup(src) is .Some(s) { bad.insert(s) }
+                                opt_m2r_mark_bad_val(slots_of_val, src, mut bad)
                             }
                         }
                     }
@@ -794,29 +834,29 @@ priv fn opt_m2r_check_transformed_func(
             .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
                 if val_tv.lookup(cond) is .Some(ctv) {
                     if ctv.ty != .Bool && ctv.ty != .Dynamic {
-                        if slot_of_val.lookup(cond) is .Some(s) { bad.insert(s) }
+                        opt_m2r_mark_bad_val(slots_of_val, cond, mut bad)
                     }
                 }
-                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, then_bb, then_args, val_tv, slot_of_val, mut bad)
-                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, else_bb, else_args, val_tv, slot_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, then_bb, then_args, val_tv, slots_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, else_bb, else_args, val_tv, slots_of_val, mut bad)
             },
             .Br { target, args } => {
-                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, target, args, val_tv, slot_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, target, args, val_tv, slots_of_val, mut bad)
             },
             .Switch { cases, default_bb, default_args, .. } => {
                 for c in cases {
-                    opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, c.target, c.args, val_tv, slot_of_val, mut bad)
+                    opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, c.target, c.args, val_tv, slots_of_val, mut bad)
                 }
-                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, default_bb, default_args, val_tv, slot_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, default_bb, default_args, val_tv, slots_of_val, mut bad)
             },
             .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
-                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, normal_bb, normal_args, val_tv, slot_of_val, mut bad)
-                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, unwind_bb, unwind_args, val_tv, slot_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, normal_bb, normal_args, val_tv, slots_of_val, mut bad)
+                opt_m2r_check_edge_compat(tbl, f, cfg.bb_idx, unwind_bb, unwind_args, val_tv, slots_of_val, mut bad)
             },
             .Ret { val: .Some(v) } => {
                 if val_tv.lookup(v) is .Some(vtv) {
                     if !ssa_is_subtype(tbl, vtv.ty, f.ret_ty) {
-                        if slot_of_val.lookup(v) is .Some(s) { bad.insert(s) }
+                        opt_m2r_mark_bad_val(slots_of_val, v, mut bad)
                     }
                 }
             },
@@ -834,7 +874,7 @@ priv fn opt_m2r_check_edge_compat(
     target: u64,
     args: Vec<u64>,
     val_tv: Map<u64, SsaTypedVal>,
-    slot_of_val: Map<u64, u64>,
+    slots_of_val: Map<u64, Vec<u64>>,
     mut bad: Set<u64>,
 ) {
     if bb_idx.lookup(target) is .Some(ti) {
@@ -848,7 +888,7 @@ priv fn opt_m2r_check_edge_compat(
                     && !(p.rc == .Owned && atv.rc == .Borrowed)
                     && !(p.rc == .Unboxed && atv.rc != .Unboxed)
                 if !ok {
-                    if slot_of_val.lookup(args[k]) is .Some(s) { bad.insert(s) }
+                    opt_m2r_mark_bad_val(slots_of_val, args[k], mut bad)
                 }
             }
         }
@@ -875,8 +915,9 @@ priv fn opt_mem2reg_func(
     let (live_in, _live_out, live_across_susp) = opt_m2r_slot_liveness(orig_f, cfg, nloc)
     let (excluded, phi_blocks, needs_undef) = opt_m2r_find_candidates(orig_f, cfg, live_in, live_across_susp)
 
-    // Retry loop drops only the exact slots that caused a post-rename compatibility conflict.
-    for _attempt in 0..4 {
+    // Retry loop drops only the exact slots that caused a non-convergence or compatibility conflict.
+    let max_attempts = if nloc < 32u64 { nloc + 1u64 } else { 32u64 }
+    for _attempt in 0..max_attempts {
         let promoted: Vec<bool> = []
         let n_promoted: u64 = 0u64
         for s in 0..nloc {
@@ -995,7 +1036,7 @@ priv fn opt_mem2reg_func(
         }
 
         // Fixpoint join for every inserted block param's `(ty, prov, rc)`.
-        let tbl = m.type_table
+        let tbl = m.type_table.clone()
         for phi in new_phis {
             val_tv.insert(phi.val, SsaTypedVal { ty: .Never, prov: .Proven, rc: .Unboxed })
         }
@@ -1026,15 +1067,23 @@ priv fn opt_mem2reg_func(
                 }
             }
         }
-        // Any phi still non-converged or unresolved widens conservatively to Dynamic.
+        // Never widen a non-converged phi to `.Owned` (could clobber `.Borrowed` edges):
+        // drop every slot with a non-converged phi and retry cleanly.
+        if changed {
+            let dropped_nc = false
+            for phi in new_phis {
+                if !excluded[phi.slot] {
+                    excluded[phi.slot] = true
+                    dropped_nc = true
+                }
+            }
+            if dropped_nc { continue }
+            return orig_f.clone()
+        }
         let phi_tv_map: Map<u64, SsaTypedVal> = Map.new()
         for phi in new_phis {
-            let final_tv = if changed {
-                opt_m2r_dyn_tv()
-            } else {
-                let tv = val_tv.lookup(phi.val) ?? opt_m2r_dyn_tv()
-                if tv.ty == .Never { opt_m2r_undef_tv() } else { tv }
-            }
+            let tv = val_tv.lookup(phi.val) ?? opt_m2r_dyn_tv()
+            let final_tv = if tv.ty == .Never { opt_m2r_undef_tv() } else { tv }
             f.blocks[phi.bb_idx].params[phi.param_idx] = SsaBlockParam {
                 val: phi.val,
                 ty: final_tv.ty,
@@ -1046,8 +1095,8 @@ priv fn opt_mem2reg_func(
         }
         m.type_table = move tbl
 
-        // Verify all replaced load uses satisfy SSA invariants under the resolved phi types.
-        let bad_after = opt_m2r_check_transformed_func(m, f, cfg, val_tv, rst.val_map, rst.load_val_slot)
+        // Verify all replaced load uses and direct phi incoming edges satisfy SSA invariants.
+        let bad_after = opt_m2r_check_transformed_func(m, f, cfg, val_tv, rst.val_map, rst.load_val_slot, new_phis, rst.incoming)
         if !bad_after.is_empty() {
             let dropped = false
             for s in 0..nloc {
