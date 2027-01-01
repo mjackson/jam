@@ -1,0 +1,2572 @@
+namespace jam_web
+
+// Pure-Blood ECMA-402 Intl core engine backed by immutable `.rodata` CLDR 46.0.0
+// and Unicode 16.0.0 / UCA 16.0.0 tables in `web_intl_data.blood`.
+// Zero mutable globals, zero FS syscalls, 100% CoW-safe across forked workers.
+//
+// Components:
+//   - Locale table accessors & display name lookup (shared with `web_intl_fmt.blood`)
+//   - BCP 47 / UTS #35 parser, validator, canonicalizer, `-u-` extension,
+//     AddLikelySubtags / RemoveLikelySubtags, Lookup/BestFit matching,
+//     and `supportedValuesOf` registries
+//   - Intl.PluralRules bytecode evaluator (cardinal, ordinal, selectRange)
+//   - Intl.Segmenter UAX #29 grapheme / word / sentence iterators (UTF-16 offsets)
+//   - Intl.Collator UCA 16.0.0 comparator with locale tailoring & numeric mode
+
+pub const INTL_PLURAL_ZERO: u8 = 0u8
+pub const INTL_PLURAL_ONE: u8 = 1u8
+pub const INTL_PLURAL_TWO: u8 = 2u8
+pub const INTL_PLURAL_FEW: u8 = 3u8
+pub const INTL_PLURAL_MANY: u8 = 4u8
+pub const INTL_PLURAL_OTHER: u8 = 5u8
+
+pub const INTL_DN_LANGUAGE: u8 = 0u8
+pub const INTL_DN_REGION: u8 = 1u8
+pub const INTL_DN_SCRIPT: u8 = 2u8
+pub const INTL_DN_CURRENCY: u8 = 3u8
+pub const INTL_DN_CALENDAR: u8 = 4u8
+pub const INTL_DN_DATETIME_FIELD: u8 = 5u8
+
+pub const INTL_SENS_BASE: u8 = 0u8
+pub const INTL_SENS_ACCENT: u8 = 1u8
+pub const INTL_SENS_CASE: u8 = 2u8
+pub const INTL_SENS_VARIANT: u8 = 3u8
+
+pub const INTL_USAGE_SORT: u8 = 0u8
+pub const INTL_USAGE_SEARCH: u8 = 1u8
+
+pub const INTL_CASE_FALSE: u8 = 0u8
+pub const INTL_CASE_UPPER: u8 = 1u8
+pub const INTL_CASE_LOWER: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Low-level .rodata readers & string pool helpers
+// ---------------------------------------------------------------------------
+
+priv fn intl_u16_le(buf: [u8], off: u64) -> u16 {
+    if off + 2 > buf.len() { return 0u16 }
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn intl_u32_le(buf: [u8], off: u64) -> u32 {
+    if off + 4 > buf.len() { return 0u32 }
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn intl_uleb128(buf: [u8], start: u64) -> (u64, u64) {
+    let val: u64 = 0
+    let shift: u64 = 0
+    let pos = start
+    while pos < buf.len() {
+        let b = buf[pos]
+        pos += 1
+        if shift < 64 {
+            val |= (b & 0x7Fu8).to_u64() << shift
+        }
+        if (b & 0x80u8) == 0u8 {
+            return (val, pos)
+        }
+        shift += 7
+    }
+    (val, pos)
+}
+
+priv fn intl_bytes_to_str(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn intl_slice_to_str(bytes: [u8], start: u64, end: u64) -> str {
+    if start >= end || end > bytes.len() { return "" }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(bytes[i])
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn intl_pool_str(pool: [u8], off: u64) -> str {
+    if off >= pool.len() { return "" }
+    let (slen, data_off) = intl_uleb128(pool, off)
+    if slen == 0 || data_off + slen > pool.len() { return "" }
+    intl_slice_to_str(pool, data_off, data_off + slen)
+}
+
+priv fn intl_pool_cmp_bytes(pool: [u8], off: u64, key: [u8]) -> i32 {
+    if off >= pool.len() { return -1 }
+    let (slen, data_off) = intl_uleb128(pool, off)
+    if data_off + slen > pool.len() { return -1 }
+    let min_len = if slen < key.len() { slen } else { key.len() }
+    for i in 0..min_len {
+        let a = pool[data_off + i]
+        let b = key[i]
+        if a < b { return -1 }
+        if a > b { return 1 }
+    }
+    if slen < key.len() { -1 }
+    else if slen > key.len() { 1 }
+    else { 0 }
+}
+
+priv fn intl_pool_eq_bytes(pool: [u8], off: u64, key: [u8]) -> bool {
+    intl_pool_cmp_bytes(pool, off, key) == 0
+}
+
+priv fn intl_meta_str(off: u64) -> str { intl_pool_str(INTL_META_STRS, off) }
+priv fn intl_fmt_str(off: u64) -> str { intl_pool_str(INTL_FMT_STRS, off) }
+priv fn intl_dn_str(off: u64) -> str { intl_pool_str(INTL_DN_STRS, off) }
+
+priv fn intl_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn intl_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn intl_is_ascii_alnum(b: u8) -> bool {
+    intl_is_ascii_alpha(b) || intl_is_ascii_digit(b)
+}
+
+priv fn intl_to_lower_b(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn intl_to_upper_b(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn intl_ascii_lower(s: str) -> str {
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(sb.len())
+    for i in 0..sb.len() {
+        out.push(intl_to_lower_b(sb[i]))
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn intl_ascii_upper(s: str) -> str {
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(sb.len())
+    for i in 0..sb.len() {
+        out.push(intl_to_upper_b(sb[i]))
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn intl_ascii_title(s: str) -> str {
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(sb.len())
+    for i in 0..sb.len() {
+        if i == 0 { out.push(intl_to_upper_b(sb[i])) }
+        else { out.push(intl_to_lower_b(sb[i])) }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn intl_cmp_3b_buf(buf: [u8], off: u64, k0: u8, k1: u8, k2: u8) -> i32 {
+    if buf[off] < k0 { return -1 }
+    if buf[off] > k0 { return 1 }
+    if buf[off + 1] < k1 { return -1 }
+    if buf[off + 1] > k1 { return 1 }
+    if buf[off + 2] < k2 { return -1 }
+    if buf[off + 2] > k2 { return 1 }
+    0
+}
+
+priv fn intl_key_3b(s: str) -> (u8, u8, u8) {
+    let b: [u8] = s
+    let k0: u8 = if b.len() > 0 { b[0] } else { 0u8 }
+    let k1: u8 = if b.len() > 1 { b[1] } else { 0u8 }
+    let k2: u8 = if b.len() > 2 { b[2] } else { 0u8 }
+    (k0, k1, k2)
+}
+
+priv fn intl_str_from_3b(k0: u8, k1: u8, k2: u8) -> str {
+    let out: Vec<u8> = Vec.with_capacity(3)
+    if k0 != 0u8 { out.push(k0) }
+    if k1 != 0u8 { out.push(k1) }
+    if k2 != 0u8 { out.push(k2) }
+    std.text.from_utf8(out) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 decoding (safe on empty / malformed / lone-surrogate inputs)
+// ---------------------------------------------------------------------------
+
+// Returns (codepoint, next_utf8_offset, utf16_units_consumed).
+priv fn intl_next_cp(b: [u8], pos: u64) -> (u32, u64, u64) {
+    let n = b.len()
+    if pos >= n { return (0u32, n, 0) }
+    let b0 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1, 1)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1 < n {
+        let b1 = b[pos + 1]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 {
+                return (cp, pos + 2, 1)
+            }
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2 < n {
+        let b1 = b[pos + 1]
+        let b2 = b[pos + 2]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                | ((b1 & 0x3Fu8).to_u32() << 6)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 {
+                return (cp, pos + 3, 1)
+            }
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3 < n {
+        let b1 = b[pos + 1]
+        let b2 = b[pos + 2]
+        let b3 = b[pos + 3]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18)
+                | ((b1 & 0x3Fu8).to_u32() << 12)
+                | ((b2 & 0x3Fu8).to_u32() << 6)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, pos + 4, 2)
+            }
+        }
+    }
+    // Invalid / truncated byte -> replacement char, 1 byte, 1 UTF-16 code unit.
+    (0xFFFDu32, pos + 1, 1)
+}
+
+priv fn intl_push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Locale table accessors & display names (shared with web_intl_fmt.blood)
+// ---------------------------------------------------------------------------
+
+pub fn intl_locale_count() -> u64 {
+    INTL_LOCALE_COUNT
+}
+
+pub fn intl_locale_tag(loc_idx: u64) -> str {
+    if loc_idx >= INTL_LOCALE_COUNT { return "en" }
+    let off = intl_u16_le(INTL_LOCALE_META, loc_idx * 6).to_u64()
+    intl_meta_str(off)
+}
+
+pub fn intl_locale_find(tag: str) -> Option<u64> {
+    let tb: [u8] = tag
+    for i in 0..INTL_LOCALE_COUNT {
+        let off = intl_u16_le(INTL_LOCALE_META, i * 6).to_u64()
+        if intl_pool_eq_bytes(INTL_META_STRS, off, tb) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn intl_locale_parent(loc_idx: u64) -> Option<u64> {
+    if loc_idx >= INTL_LOCALE_COUNT { return .None }
+    let p = INTL_LOCALE_META[loc_idx * 6 + 2]
+    if p == 0xFFu8 { .None } else { .Some(p.to_u64()) }
+}
+
+pub fn intl_locale_default_ns(loc_idx: u64) -> str {
+    if loc_idx >= INTL_LOCALE_COUNT { return "latn" }
+    let ns_i = INTL_LOCALE_META[loc_idx * 6 + 3].to_u64()
+    if ns_i >= INTL_NUM_SYS_COUNT { return "latn" }
+    let off = intl_u16_le(INTL_NUM_SYS, ns_i * 6).to_u64()
+    intl_meta_str(off)
+}
+
+pub fn intl_locale_is_rtl(loc_idx: u64) -> bool {
+    if loc_idx >= INTL_LOCALE_COUNT { return false }
+    (INTL_LOCALE_META[loc_idx * 6 + 4] & 1u8) != 0u8
+}
+
+pub fn intl_locale_has_backwards2(loc_idx: u64) -> bool {
+    if loc_idx >= INTL_LOCALE_COUNT { return false }
+    (INTL_LOCALE_META[loc_idx * 6 + 4] & 2u8) != 0u8
+}
+
+pub fn intl_locale_min_group_digits(loc_idx: u64) -> u8 {
+    if loc_idx >= INTL_LOCALE_COUNT { return 1u8 }
+    let v = (INTL_LOCALE_META[loc_idx * 6 + 4] >> 2) & 3u8
+    if v == 0u8 { 1u8 } else { v }
+}
+
+priv fn intl_field_fallback(fid: u64) -> Option<u64> {
+    if fid >= 36 && fid < 72 { return .Some(fid - 36) }
+    if fid >= 93 && fid < 114 { return .Some(fid - 21) }
+    if fid >= 116 && fid < 120 { return .Some(114 + (fid % 2)) }
+    if fid >= 122 && fid < 126 { return .Some(120 + (fid % 2)) }
+    if fid >= 184 && fid < 224 && (fid % 2) == 0 { return .Some(fid + 1) }
+    if fid >= 224 && fid < 260 {
+        let off = (fid - 224) % 12
+        if (off % 4) == 1 { return .Some(fid - 1) }
+        if off >= 4 { return .Some(fid - (off / 4) * 4) }
+    }
+    if fid >= 260 && fid < 356 {
+        let r = fid - 260
+        if (r % 2) == 0 { return .Some(fid + 1) }
+        let u_off = r % 12
+        if u_off >= 4 { return .Some(fid - (u_off / 4) * 4) }
+    }
+    if fid >= 368 && fid < 416 {
+        let d = fid - 368
+        if (d % 2) == 0 { return .Some(fid + 1) }
+        let u_off = d % 6
+        if u_off >= 2 { return .Some(fid - (u_off / 2) * 2) }
+    }
+    .None
+}
+
+priv fn intl_locale_field_self(loc_idx: u64, target_fid: u64) -> Option<u64> {
+    if loc_idx >= INTL_LOCALE_COUNT { return .None }
+    let start = intl_u16_le(INTL_LOCALE_FIELD_OFFS, loc_idx * 2).to_u64()
+    let count = intl_u16_le(INTL_LOCALE_FIELD_COUNTS, loc_idx * 2).to_u64()
+    let cur_fid: u64 = 0
+    for i in 0..count {
+        let idx = start + i
+        let delta = INTL_LOCALE_FID_DELTAS[idx].to_u64()
+        if i == 0 { cur_fid = delta } else { cur_fid = cur_fid + 1 + delta }
+        if cur_fid == target_fid {
+            let lo = INTL_LOCALE_STR_LO[idx].to_u64()
+            let hi = INTL_LOCALE_STR_HI[idx].to_u64()
+            return .Some(lo | (hi << 8))
+        }
+        if cur_fid > target_fid { return .None }
+    }
+    .None
+}
+
+priv fn intl_locale_field_chain(loc_idx: u64, fid: u64) -> Option<u64> {
+    let cur: u64 = loc_idx
+    let steps: u64 = 0
+    while steps < 8 {
+        match intl_locale_field_self(cur, fid) {
+            .Some(soff) => { return .Some(soff) },
+            .None => {},
+        }
+        match intl_locale_parent(cur) {
+            .Some(p) => { cur = p },
+            .None => { return .None },
+        }
+        steps += 1
+    }
+    .None
+}
+
+pub fn intl_locale_field(loc_idx: u64, fid: u64) -> str {
+    if fid >= INTL_FIELD_COUNT { return "" }
+    let li = if loc_idx >= INTL_LOCALE_COUNT { 0 } else { loc_idx }
+    match intl_locale_field_chain(li, fid) {
+        .Some(soff) => { return intl_fmt_str(soff) },
+        .None => {},
+    }
+    let cur_fb = intl_field_fallback(fid)
+    let guard: u64 = 0
+    while guard < 8 {
+        match cur_fb {
+            .Some(fb) => {
+                match intl_locale_field_chain(li, fb) {
+                    .Some(soff) => { return intl_fmt_str(soff) },
+                    .None => {},
+                }
+                cur_fb = intl_field_fallback(fb)
+            },
+            .None => { break },
+        }
+        guard += 1
+    }
+    if li != 0 {
+        return intl_locale_field(0, fid)
+    }
+    ""
+}
+
+priv fn intl_dn_find_key(kind: u8, code: str) -> Option<u8> {
+    let cb: [u8] = code
+    for i in 0..INTL_DN_KEY_COUNT {
+        let base = i * 3
+        if INTL_DN_KEYS[base] == kind {
+            let off = intl_u16_le(INTL_DN_KEYS, base + 1).to_u64()
+            if intl_pool_eq_bytes(INTL_META_STRS, off, cb) {
+                return .Some(i.to_u8())
+            }
+        }
+    }
+    .None
+}
+
+priv fn intl_dn_self(loc_idx: u64, key_idx: u8) -> Option<str> {
+    let start = intl_u16_le(INTL_DN_OFFS, loc_idx * 2).to_u64()
+    let count = INTL_DN_COUNTS[loc_idx].to_u64()
+    for i in 0..count {
+        let idx = start + i
+        if INTL_DN_KIS[idx] == key_idx {
+            let soff = INTL_DN_STR_LO[idx].to_u64() | (INTL_DN_STR_HI[idx].to_u64() << 8)
+            return .Some(intl_dn_str(soff))
+        }
+    }
+    .None
+}
+
+pub fn intl_display_name(loc_idx: u64, kind: u8, code: str) -> Option<str> {
+    let ki = intl_dn_find_key(kind, code) ?? { return .None }
+    let li = if loc_idx >= INTL_LOCALE_COUNT { 0 } else { loc_idx }
+    let cur = li
+    let steps: u64 = 0
+    while steps < 8 {
+        match intl_dn_self(cur, ki) {
+            .Some(s) => { return .Some(move s) },
+            .None => {},
+        }
+        match intl_locale_parent(cur) {
+            .Some(p) => { cur = p },
+            .None => { break },
+        }
+        steps += 1
+    }
+    if li != 0 {
+        return intl_dn_self(0, ki)
+    }
+    .None
+}
+
+pub fn intl_currency_digits(code: str) -> u8 {
+    let (k0, k1, k2) = intl_key_3b(intl_ascii_upper(code))
+    let lo: u64 = 0
+    let hi = INTL_CURRENCY_DIGITS_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = intl_cmp_3b_buf(INTL_CURRENCY_DIGITS, mid * 5, k0, k1, k2)
+        if c == 0 { return INTL_CURRENCY_DIGITS[mid * 5 + 3] }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    2u8
+}
+
+pub fn intl_currency_symbol(code: str, narrow: bool) -> str {
+    let up = intl_ascii_upper(code)
+    let (k0, k1, k2) = intl_key_3b(up)
+    let lo: u64 = 0
+    let hi = INTL_CURRENCY_SYMS_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 7
+        let c = intl_cmp_3b_buf(INTL_CURRENCY_SYMS, base, k0, k1, k2)
+        if c == 0 {
+            let off = if narrow {
+                intl_u16_le(INTL_CURRENCY_SYMS, base + 5).to_u64()
+            } else {
+                intl_u16_le(INTL_CURRENCY_SYMS, base + 3).to_u64()
+            }
+            return intl_meta_str(off)
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    up
+}
+
+pub fn intl_numbering_system_digit(ns: str, d: u8) -> str {
+    if d >= 10u8 { return "" }
+    let lns = intl_ascii_lower(ns)
+    let lb: [u8] = lns
+    let lo: u64 = 0
+    let hi = INTL_NUM_SYS_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 6
+        let off = intl_u16_le(INTL_NUM_SYS, base).to_u64()
+        let c = intl_pool_cmp_bytes(INTL_META_STRS, off, lb)
+        if c == 0 {
+            let zcp = intl_u32_le(INTL_NUM_SYS, base + 2)
+            let cp: u32 = if zcp == 0u32 {
+                intl_u32_le(INTL_HANIDEC_CPS, d.to_u64() * 4)
+            } else {
+                zcp + d.to_u32()
+            }
+            let out: Vec<u8> = Vec.with_capacity(4)
+            intl_push_utf8_cp(mut out, cp)
+            return std.text.from_utf8(out) ?? ""
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<u8> = Vec.with_capacity(1)
+    out.push(48u8 + d)
+    std.text.from_utf8(out) ?? ""
+}
+
+pub struct IntlRegionMeta {
+    pub first_day: u8
+    pub min_days: u8
+    pub weekend_start: u8
+    pub weekend_end: u8
+    pub preferred_hc: str
+    pub allowed_hc_mask: u8
+}
+
+priv fn intl_find_region_meta_row(k0: u8, k1: u8, k2: u8) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = INTL_REGION_META_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = intl_cmp_3b_buf(INTL_REGION_META, mid * 6, k0, k1, k2)
+        if c == 0 { return .Some(mid * 6) }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn intl_region_meta(reg: str) -> IntlRegionMeta {
+    let up = intl_ascii_upper(reg)
+    let (k0, k1, k2) = intl_key_3b(up)
+    let off = intl_find_region_meta_row(k0, k1, k2)
+        ?? intl_find_region_meta_row(48u8, 48u8, 49u8)
+        ?? 0
+    let b3 = INTL_REGION_META[off + 3]
+    let b4 = INTL_REGION_META[off + 4]
+    let b5 = INTL_REGION_META[off + 5]
+    let pref = (b5 >> 6) & 3u8
+    let hc = if pref == 1u8 { "h12" }
+        else if pref == 2u8 { "h11" }
+        else if pref == 3u8 { "h24" }
+        else { "h23" }
+    IntlRegionMeta {
+        first_day: (b3 >> 4) & 0xFu8,
+        min_days: b3 & 0xFu8,
+        weekend_start: (b4 >> 4) & 0xFu8,
+        weekend_end: b4 & 0xFu8,
+        preferred_hc: hc,
+        allowed_hc_mask: b5 & 0x3Fu8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BCP 47 / UTS #35 parser, canonicalizer, likely subtags, locale matching
+// ---------------------------------------------------------------------------
+
+pub struct IntlUnicodeExt {
+    pub key: str
+    pub value: str
+}
+
+pub struct IntlLocaleTag {
+    pub language: str
+    pub script: str
+    pub reg: str
+    pub variants: Vec<str>
+    pub u_exts: Vec<IntlUnicodeExt>
+    pub u_attrs: Vec<str>
+    pub other_exts: Vec<str>
+    pub private_use: str
+}
+
+priv fn intl_is_lang_subtag(s: [u8]) -> bool {
+    let n = s.len()
+    if n < 2 || n > 8 || n == 4 { return false }
+    for i in 0..n { if !intl_is_ascii_alpha(s[i]) { return false } }
+    true
+}
+
+priv fn intl_is_script_subtag(s: [u8]) -> bool {
+    if s.len() != 4 { return false }
+    for i in 0..4 { if !intl_is_ascii_alpha(s[i]) { return false } }
+    true
+}
+
+priv fn intl_is_region_subtag(s: [u8]) -> bool {
+    if s.len() == 2 {
+        return intl_is_ascii_alpha(s[0]) && intl_is_ascii_alpha(s[1])
+    }
+    if s.len() == 3 {
+        return intl_is_ascii_digit(s[0]) && intl_is_ascii_digit(s[1]) && intl_is_ascii_digit(s[2])
+    }
+    false
+}
+
+priv fn intl_is_variant_subtag(s: [u8]) -> bool {
+    let n = s.len()
+    if n >= 5 && n <= 8 {
+        for i in 0..n { if !intl_is_ascii_alnum(s[i]) { return false } }
+        return true
+    }
+    if n == 4 && intl_is_ascii_digit(s[0]) {
+        for i in 1..4 { if !intl_is_ascii_alnum(s[i]) { return false } }
+        return true
+    }
+    false
+}
+
+priv fn intl_is_singleton(s: [u8]) -> bool {
+    s.len() == 1 && intl_is_ascii_alnum(s[0])
+}
+
+priv fn intl_is_ukey(s: [u8]) -> bool {
+    s.len() == 2 && intl_is_ascii_alnum(s[0]) && intl_is_ascii_digit(s[1])
+        || (s.len() == 2 && intl_is_ascii_alnum(s[0]) && intl_is_ascii_alpha(s[1]))
+}
+
+priv fn intl_lookup_lang_alias(lower_key: str) -> Option<str> {
+    let kb: [u8] = lower_key
+    let lo: u64 = 0
+    let hi = INTL_LANG_ALIAS_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 4
+        let koff = intl_u16_le(INTL_LANG_ALIASES, base).to_u64()
+        let c = intl_pool_cmp_bytes(INTL_META_STRS, koff, kb)
+        if c == 0 {
+            let voff = intl_u16_le(INTL_LANG_ALIASES, base + 2).to_u64()
+            return .Some(intl_meta_str(voff))
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn intl_lookup_script_alias(title_scr: str) -> str {
+    let sb: [u8] = title_scr
+    if sb.len() != 4 { return title_scr.clone() }
+    for i in 0..INTL_SCRIPT_ALIAS_COUNT {
+        let base = i * 8
+        if INTL_SCRIPT_ALIASES[base] == sb[0]
+            && INTL_SCRIPT_ALIASES[base + 1] == sb[1]
+            && INTL_SCRIPT_ALIASES[base + 2] == sb[2]
+            && INTL_SCRIPT_ALIASES[base + 3] == sb[3] {
+            return intl_slice_to_str(INTL_SCRIPT_ALIASES, base + 4, base + 8)
+        }
+    }
+    title_scr.clone()
+}
+
+priv fn intl_lookup_terr_alias(upper_reg: str) -> str {
+    let (k0, k1, k2) = intl_key_3b(upper_reg)
+    let lo: u64 = 0
+    let hi = INTL_TERR_ALIAS_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 5
+        let c = intl_cmp_3b_buf(INTL_TERR_ALIASES, base, k0, k1, k2)
+        if c == 0 {
+            return intl_slice_to_str(INTL_TERR_ALIASES, base + 3, base + 5)
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    upper_reg.clone()
+}
+
+priv fn intl_lookup_variant_alias(lower_var: str) -> str {
+    let vb: [u8] = lower_var
+    for i in 0..INTL_VARIANT_ALIAS_COUNT {
+        let base = i * 4
+        let koff = intl_u16_le(INTL_VARIANT_ALIASES, base).to_u64()
+        if intl_pool_eq_bytes(INTL_META_STRS, koff, vb) {
+            let voff = intl_u16_le(INTL_VARIANT_ALIASES, base + 2).to_u64()
+            return intl_meta_str(voff)
+        }
+    }
+    lower_var.clone()
+}
+
+priv fn intl_split_dash(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 45u8 {
+            out.push(intl_slice_to_str(b, start, i))
+            start = i + 1
+        }
+    }
+    out.push(intl_slice_to_str(b, start, b.len()))
+    move out
+}
+
+priv fn intl_str_cmp(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let m = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..m {
+        if ab[i] < bb[i] { return -1 }
+        if ab[i] > bb[i] { return 1 }
+    }
+    if ab.len() < bb.len() { -1 }
+    else if ab.len() > bb.len() { 1 }
+    else { 0 }
+}
+
+priv fn intl_sort_strs(mut arr: Vec<str>) {
+    let n = arr.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && intl_str_cmp(arr[j - 1], arr[j]) > 0 {
+            let a = arr[j - 1].clone()
+            let b = arr[j].clone()
+            arr[j - 1] = move b
+            arr[j] = move a
+            j -= 1
+        }
+    }
+}
+
+priv fn intl_sort_uexts(mut arr: Vec<IntlUnicodeExt>) {
+    let n = arr.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && intl_str_cmp(arr[j - 1].key, arr[j].key) > 0 {
+            let tmp = IntlUnicodeExt { key: arr[j - 1].key.clone(), value: arr[j - 1].value.clone() }
+            arr[j - 1] = IntlUnicodeExt { key: arr[j].key.clone(), value: arr[j].value.clone() }
+            arr[j] = move tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn intl_push_str(mut out: Vec<u8>, s: str) {
+    let sb: [u8] = s
+    for i in 0..sb.len() {
+        out.push(sb[i])
+    }
+}
+
+priv fn intl_join_uext_value(parts: [str]) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push(45u8) }
+        intl_push_str(mut out, parts[i])
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn intl_canonicalize_u_val(key: str, val: str) -> str {
+    if val == "true" { return "" }
+    if key == "tz" { return intl_ascii_lower(val) }
+    if key == "ca" && val == "islamicc" { return "islamic-civil" }
+    val.clone()
+}
+
+pub fn intl_parse_locale(input: str) -> Option<IntlLocaleTag> {
+    let ib: [u8] = input
+    if ib.len() == 0 { return .None }
+    // Check ASCII only and no underscores/spaces.
+    for i in 0..ib.len() {
+        let c = ib[i]
+        if c != 45u8 && !intl_is_ascii_alnum(c) { return .None }
+    }
+    let lowered = intl_ascii_lower(input)
+    let raw_parts = intl_split_dash(lowered)
+    for i in 0..raw_parts.len() {
+        let p: [u8] = raw_parts[i]
+        if p.len() == 0 || p.len() > 8 { return .None }
+    }
+
+    // Check whole-tag grandfathered/legacy alias first.
+    match intl_lookup_lang_alias(lowered) {
+        .Some(rep) => {
+            if intl_ascii_lower(rep) != lowered {
+                return intl_parse_locale(rep)
+            }
+        },
+        .None => {},
+    }
+
+    // Check prefix legacy aliases like `zh-hakka`, `en-gb-oed`, `art-lojban`, `no-bok` before extensions.
+    let parts = move raw_parts
+    if parts.len() >= 2 {
+        let p01 = "${parts[0]}-${parts[1]}"
+        match intl_lookup_lang_alias(p01) {
+            .Some(rep) => {
+                if intl_ascii_lower(rep) != p01 {
+                    let rebuilt: Vec<u8> = Vec.new()
+                    intl_push_str(mut rebuilt, rep)
+                    for i in 2..parts.len() {
+                        rebuilt.push(45u8)
+                        intl_push_str(mut rebuilt, parts[i])
+                    }
+                    return intl_parse_locale(std.text.from_utf8(rebuilt) ?? "")
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let p0b: [u8] = parts[0]
+    if !intl_is_lang_subtag(p0b) {
+        return .None
+    }
+    let lang = parts[0].clone()
+    // Canonicalize deprecated/bibliographic/overlong language subtag.
+    match intl_lookup_lang_alias(lang) {
+        .Some(rep) => {
+            let rb: [u8] = rep
+            if rb.len() >= 2 && !rep.contains("-") {
+                lang = intl_ascii_lower(rep)
+            } else if rb.len() >= 2 {
+                // Multi-subtag replacement (e.g., sh -> sr-Latn)
+                let rebuilt: Vec<u8> = Vec.new()
+                intl_push_str(mut rebuilt, rep)
+                for i in 1..parts.len() {
+                    rebuilt.push(45u8)
+                    intl_push_str(mut rebuilt, parts[i])
+                }
+                return intl_parse_locale(std.text.from_utf8(rebuilt) ?? "")
+            }
+        },
+        .None => {},
+    }
+
+    let idx: u64 = 1
+    let script = ""
+    if idx < parts.len() {
+        let pb: [u8] = parts[idx]
+        if intl_is_script_subtag(pb) {
+            script = intl_lookup_script_alias(intl_ascii_title(parts[idx]))
+            idx += 1
+        }
+    }
+
+    let reg = ""
+    if idx < parts.len() {
+        let pb: [u8] = parts[idx]
+        if intl_is_region_subtag(pb) {
+            reg = intl_lookup_terr_alias(intl_ascii_upper(parts[idx]))
+            idx += 1
+        }
+    }
+
+    let variants: Vec<str> = Vec.new()
+    while idx < parts.len() {
+        let pb: [u8] = parts[idx]
+        if intl_is_singleton(pb) { break }
+        if !intl_is_variant_subtag(pb) { return .None }
+        let v = intl_lookup_variant_alias(parts[idx])
+        // Reject duplicate variants per BCP 47 / ECMA-402.
+        for k in 0..variants.len() {
+            if variants[k] == v { return .None }
+        }
+        variants.push(move v)
+        idx += 1
+    }
+    intl_sort_strs(mut variants)
+
+    let u_exts: Vec<IntlUnicodeExt> = Vec.new()
+    let u_attrs: Vec<str> = Vec.new()
+    let other_exts: Vec<str> = Vec.new()
+    let seen_singletons: Vec<u8> = Vec.new()
+    let private_use = ""
+
+    while idx < parts.len() {
+        let sb: [u8] = parts[idx]
+        if !intl_is_singleton(sb) { return .None }
+        let sing = sb[0]
+        idx += 1
+        if sing == 120u8 { // 'x' privateuse
+            if idx >= parts.len() { return .None }
+            let pu: Vec<u8> = Vec.new()
+            pu.push(120u8)
+            while idx < parts.len() {
+                let xb: [u8] = parts[idx]
+                if xb.len() < 1 || xb.len() > 8 { return .None }
+                pu.push(45u8)
+                intl_push_str(mut pu, parts[idx])
+                idx += 1
+            }
+            private_use = std.text.from_utf8(pu) ?? ""
+            break
+        }
+        // Reject duplicate extension singletons.
+        for k in 0..seen_singletons.len() {
+            if seen_singletons[k] == sing { return .None }
+        }
+        seen_singletons.push(sing)
+
+        let ext_start = idx
+        if sing == 117u8 { // 'u' Unicode extension
+            while idx < parts.len() {
+                let eb: [u8] = parts[idx]
+                if intl_is_singleton(eb) { break }
+                if eb.len() >= 3 && eb.len() <= 8 {
+                    let attr = parts[idx].clone()
+                    let dup = false
+                    for k in 0..u_attrs.len() {
+                        if u_attrs[k] == attr { dup = true }
+                    }
+                    if !dup { u_attrs.push(move attr) }
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            while idx < parts.len() {
+                let kb: [u8] = parts[idx]
+                if intl_is_singleton(kb) { break }
+                if !intl_is_ukey(kb) { return .None }
+                let key = parts[idx].clone()
+                idx += 1
+                let tvals: Vec<str> = Vec.new()
+                while idx < parts.len() {
+                    let vb: [u8] = parts[idx]
+                    if intl_is_singleton(vb) || vb.len() == 2 { break }
+                    if vb.len() < 3 || vb.len() > 8 { return .None }
+                    tvals.push(parts[idx].clone())
+                    idx += 1
+                }
+                let raw_val = intl_join_uext_value(tvals)
+                let canon_val = intl_canonicalize_u_val(key, raw_val)
+                // Keep first occurrence of duplicate keys per RFC 6067 / ECMA-402.
+                let exists = false
+                for k in 0..u_exts.len() {
+                    if u_exts[k].key == key { exists = true }
+                }
+                if !exists {
+                    u_exts.push(IntlUnicodeExt { key: move key, value: move canon_val })
+                }
+            }
+            if idx == ext_start { return .None }
+        } else {
+            let ext: Vec<u8> = Vec.new()
+            intl_push_str(mut ext, parts[idx - 1])
+            let count: u64 = 0
+            while idx < parts.len() {
+                let eb: [u8] = parts[idx]
+                if intl_is_singleton(eb) { break }
+                if eb.len() < 2 || eb.len() > 8 { return .None }
+                ext.push(45u8)
+                intl_push_str(mut ext, parts[idx])
+                count += 1
+                idx += 1
+            }
+            if count == 0 { return .None }
+            other_exts.push(std.text.from_utf8(ext) ?? "")
+        }
+    }
+
+    intl_sort_strs(mut u_attrs)
+    intl_sort_uexts(mut u_exts)
+    intl_sort_strs(mut other_exts)
+
+    .Some(IntlLocaleTag {
+        language: move lang,
+        script: move script,
+        reg: move reg,
+        variants: move variants,
+        u_exts: move u_exts,
+        u_attrs: move u_attrs,
+        other_exts: move other_exts,
+        private_use: move private_use,
+    })
+}
+
+pub fn intl_format_locale(tag: IntlLocaleTag) -> str {
+    let out: Vec<u8> = Vec.new()
+    intl_push_str(mut out, tag.language)
+    if !tag.script.is_empty() {
+        out.push(45u8)
+        intl_push_str(mut out, tag.script)
+    }
+    if !tag.reg.is_empty() {
+        out.push(45u8)
+        intl_push_str(mut out, tag.reg)
+    }
+    for i in 0..tag.variants.len() {
+        out.push(45u8)
+        intl_push_str(mut out, tag.variants[i])
+    }
+    for i in 0..tag.other_exts.len() {
+        out.push(45u8)
+        intl_push_str(mut out, tag.other_exts[i])
+    }
+    if tag.u_attrs.len() > 0 || tag.u_exts.len() > 0 {
+        intl_push_str(mut out, "-u")
+        for i in 0..tag.u_attrs.len() {
+            out.push(45u8)
+            intl_push_str(mut out, tag.u_attrs[i])
+        }
+        for i in 0..tag.u_exts.len() {
+            out.push(45u8)
+            intl_push_str(mut out, tag.u_exts[i].key)
+            if !tag.u_exts[i].value.is_empty() {
+                out.push(45u8)
+                intl_push_str(mut out, tag.u_exts[i].value)
+            }
+        }
+    }
+    if !tag.private_use.is_empty() {
+        out.push(45u8)
+        intl_push_str(mut out, tag.private_use)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub fn intl_canonicalize_locale(input: str) -> Option<str> {
+    let tag = intl_parse_locale(input) ?? { return .None }
+    .Some(intl_format_locale(tag))
+}
+
+pub fn intl_canonicalize_locale_list(inputs: [str]) -> Option<Vec<str>> {
+    let seen: Vec<str> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        let canon = intl_canonicalize_locale(inputs[i]) ?? { return .None }
+        let dup = for j in 0..seen.len() {
+            if seen[j] == canon { break true }
+        } else { false }
+        if !dup { seen.push(move canon) }
+    }
+    .Some(move seen)
+}
+
+// --- Likely subtags lookup ---
+
+priv fn intl_find_script_id(scr: str) -> u8 {
+    if scr.is_empty() { return 0u8 }
+    let sb: [u8] = scr
+    if sb.len() != 4 { return 0u8 }
+    let lo: u64 = 0
+    let hi = INTL_SCRIPT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 4
+        let c: i32 = 0
+        for k in 0..4 {
+            if c == 0 {
+                let a = INTL_SCRIPTS[base + k]
+                let b = sb[k]
+                if a < b { c = -1 } else if a > b { c = 1 }
+            }
+        }
+        if c == 0 { return (mid + 1).to_u8() }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    0u8
+}
+
+priv fn intl_find_region_id(reg: str) -> u8 {
+    if reg.is_empty() { return 0u8 }
+    let (k0, k1, k2) = intl_key_3b(reg)
+    let lo: u64 = 0
+    let hi = INTL_REGION_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = intl_cmp_3b_buf(INTL_REGIONS, mid * 3, k0, k1, k2)
+        if c == 0 { return (mid + 1).to_u8() }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    0u8
+}
+
+priv fn intl_script_from_id(id: u8) -> str {
+    if id == 0u8 || id.to_u64() > INTL_SCRIPT_COUNT { return "" }
+    let base = (id.to_u64() - 1) * 4
+    intl_slice_to_str(INTL_SCRIPTS, base, base + 4)
+}
+
+priv fn intl_region_from_id(id: u8) -> str {
+    if id == 0u8 || id.to_u64() > INTL_REGION_COUNT { return "" }
+    let base = (id.to_u64() - 1) * 3
+    intl_str_from_3b(INTL_REGIONS[base], INTL_REGIONS[base + 1], INTL_REGIONS[base + 2])
+}
+
+priv fn intl_cmp_ls_key(buf: [u8], base: u64, k0: u8, k1: u8, k2: u8, ks: u8, kr: u8) -> i32 {
+    let c = intl_cmp_3b_buf(buf, base, k0, k1, k2)
+    if c != 0 { return c }
+    if buf[base + 3] < ks { return -1 }
+    if buf[base + 3] > ks { return 1 }
+    if buf[base + 4] < kr { return -1 }
+    if buf[base + 4] > kr { return 1 }
+    0
+}
+
+priv fn intl_lookup_likely(lang: str, scr: str, reg: str) -> Option<(str, str, str)> {
+    let is_und = lang == "und" || lang.is_empty()
+    let (k0, k1, k2) = if is_und { (0u8, 0u8, 0u8) } else { intl_key_3b(lang) }
+    let ks = intl_find_script_id(scr)
+    let kr = intl_find_region_id(reg)
+    if !scr.is_empty() && ks == 0u8 { return .None }
+    if !reg.is_empty() && kr == 0u8 { return .None }
+
+    if !is_und {
+        let lo: u64 = 0
+        let hi = INTL_LIKELY_SAME_COUNT
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let base = mid * 7
+            let c = intl_cmp_ls_key(INTL_LIKELY_SAME, base, k0, k1, k2, ks, kr)
+            if c == 0 {
+                let vs = intl_script_from_id(INTL_LIKELY_SAME[base + 5])
+                let vr = intl_region_from_id(INTL_LIKELY_SAME[base + 6])
+                return .Some((lang.clone(), move vs, move vr))
+            }
+            if c < 0 { lo = mid + 1 } else { hi = mid }
+        }
+    }
+
+    let lo2: u64 = 0
+    let hi2 = INTL_LIKELY_DIFF_COUNT
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        let base = mid * 10
+        let c = intl_cmp_ls_key(INTL_LIKELY_DIFF, base, k0, k1, k2, ks, kr)
+        if c == 0 {
+            let vl = intl_str_from_3b(
+                INTL_LIKELY_DIFF[base + 5],
+                INTL_LIKELY_DIFF[base + 6],
+                INTL_LIKELY_DIFF[base + 7],
+            )
+            let vs = intl_script_from_id(INTL_LIKELY_DIFF[base + 8])
+            let vr = intl_region_from_id(INTL_LIKELY_DIFF[base + 9])
+            return .Some((move vl, move vs, move vr))
+        }
+        if c < 0 { lo2 = mid + 1 } else { hi2 = mid }
+    }
+    .None
+}
+
+priv fn intl_maximize_lsr(lang: str, scr: str, reg: str) -> (str, str, str) {
+    let l = if lang == "und" { "" } else { lang }
+    let match_res: Option<(str, str, str)> = .None
+    if !l.is_empty() && !scr.is_empty() && !reg.is_empty() {
+        return (l.clone(), scr.clone(), reg.clone())
+    }
+    if !l.is_empty() && !reg.is_empty() {
+        match_res = intl_lookup_likely(l, "", reg)
+    }
+    match match_res {
+        .None => {
+            if !l.is_empty() && !scr.is_empty() {
+                match_res = intl_lookup_likely(l, scr, "")
+            }
+        },
+        .Some(_) => {},
+    }
+    match match_res {
+        .None => {
+            if !l.is_empty() {
+                match_res = intl_lookup_likely(l, "", "")
+            }
+        },
+        .Some(_) => {},
+    }
+    match match_res {
+        .None => {
+            if !scr.is_empty() && !reg.is_empty() {
+                match_res = intl_lookup_likely("und", scr, reg)
+            }
+        },
+        .Some(_) => {},
+    }
+    match match_res {
+        .None => {
+            if !reg.is_empty() {
+                match_res = intl_lookup_likely("und", "", reg)
+            }
+        },
+        .Some(_) => {},
+    }
+    match match_res {
+        .None => {
+            if !scr.is_empty() {
+                match_res = intl_lookup_likely("und", scr, "")
+            }
+        },
+        .Some(_) => {},
+    }
+    match match_res {
+        .None => {
+            match_res = intl_lookup_likely("und", "", "")
+        },
+        .Some(_) => {},
+    }
+    match match_res {
+        .Some((ml, ms, mr)) => {
+            let out_l = if l.is_empty() { ml } else { l.clone() }
+            let out_s = if scr.is_empty() { ms } else { scr.clone() }
+            let out_r = if reg.is_empty() { mr } else { reg.clone() }
+            (move out_l, move out_s, move out_r)
+        },
+        .None => {
+            let out_l = if l.is_empty() { "en" } else { l.clone() }
+            let out_s = if scr.is_empty() { "Latn" } else { scr.clone() }
+            let out_r = if reg.is_empty() { "US" } else { reg.clone() }
+            (move out_l, move out_s, move out_r)
+        },
+    }
+}
+
+pub fn intl_add_likely_subtags(input: str) -> Option<str> {
+    let tag = intl_parse_locale(input) ?? { return .None }
+    let (ml, ms, mr) = intl_maximize_lsr(tag.language, tag.script, tag.reg)
+    tag.language = move ml
+    tag.script = move ms
+    tag.reg = move mr
+    .Some(intl_format_locale(tag))
+}
+
+pub fn intl_remove_likely_subtags(input: str) -> Option<str> {
+    let tag = intl_parse_locale(input) ?? { return .None }
+    let (ml, ms, mr) = intl_maximize_lsr(tag.language, tag.script, tag.reg)
+    let (t1l, t1s, t1r) = intl_maximize_lsr(ml, "", "")
+    if t1l == ml && t1s == ms && t1r == mr {
+        tag.language = move ml
+        tag.script = ""
+        tag.reg = ""
+        return .Some(intl_format_locale(tag))
+    }
+    let (t2l, t2s, t2r) = intl_maximize_lsr(ml, "", mr)
+    if t2l == ml && t2s == ms && t2r == mr {
+        tag.language = move ml
+        tag.script = ""
+        tag.reg = move mr
+        return .Some(intl_format_locale(tag))
+    }
+    let (t3l, t3s, t3r) = intl_maximize_lsr(ml, ms, "")
+    if t3l == ml && t3s == ms && t3r == mr {
+        tag.language = move ml
+        tag.script = move ms
+        tag.reg = ""
+        return .Some(intl_format_locale(tag))
+    }
+    tag.language = move ml
+    tag.script = move ms
+    tag.reg = move mr
+    .Some(intl_format_locale(tag))
+}
+
+priv fn intl_strip_last_subtag(s: str) -> Option<str> {
+    let b: [u8] = s
+    let last_dash: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == 45u8 { last_dash = i }
+    }
+    if last_dash == b.len() { return .None }
+    let cut = last_dash
+    if cut >= 2 && b[cut - 2] == 45u8 { cut -= 2 }
+    .Some(intl_slice_to_str(b, 0, cut))
+}
+
+pub fn intl_lookup_supported_locale(available: [str], tag: str) -> Option<str> {
+    let cur = intl_canonicalize_locale(tag) ?? { return .None }
+    let guard: u64 = 0
+    while guard < 16 {
+        for i in 0..available.len() {
+            if available[i] == cur {
+                return .Some(available[i].clone())
+            }
+        }
+        match intl_strip_last_subtag(cur) {
+            .Some(next) => { cur = move next },
+            .None => { break },
+        }
+        guard += 1
+    }
+    .None
+}
+
+pub fn intl_resolve_locale(requested: [str], available: [str], best_fit: bool) -> str {
+    for i in 0..requested.len() {
+        let canon = intl_canonicalize_locale(requested[i]) ?? { continue }
+        // Exact match always wins first.
+        for j in 0..available.len() {
+            if available[j] == canon { return available[j].clone() }
+        }
+        if best_fit {
+            // Try maximized tag (e.g., zh-HK -> zh-Hant-HK -> zh-Hant) before stripping to bare language.
+            match intl_add_likely_subtags(canon) {
+                .Some(max_tag) => {
+                    match intl_lookup_supported_locale(available, max_tag) {
+                        .Some(m) => { return move m },
+                        .None => {},
+                    }
+                    match intl_parse_locale(max_tag) {
+                        .Some(parsed) => {
+                            let ls = "${parsed.language}-${parsed.script}"
+                            for j in 0..available.len() {
+                                if available[j] == ls { return available[j].clone() }
+                            }
+                            for j in 0..available.len() {
+                                if available[j] == parsed.language { return available[j].clone() }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        match intl_lookup_supported_locale(available, canon) {
+            .Some(m) => { return move m },
+            .None => {},
+        }
+    }
+    if available.len() > 0 { available[0].clone() } else { "en" }
+}
+
+pub fn intl_resolve_locale_idx(requested: [str]) -> u64 {
+    let avail: Vec<str> = Vec.with_capacity(INTL_LOCALE_COUNT)
+    for i in 0..INTL_LOCALE_COUNT {
+        avail.push(intl_locale_tag(i))
+    }
+    let matched = intl_resolve_locale(requested, avail, true)
+    intl_locale_find(matched) ?? 0
+}
+
+pub fn intl_supported_values_of(key: str) -> Option<Vec<str>> {
+    if key == "calendar" {
+        let v: Vec<str> = Vec.new()
+        v.push("buddhist"); v.push("chinese"); v.push("coptic"); v.push("dangi")
+        v.push("ethioaa"); v.push("ethiopic"); v.push("gregory"); v.push("hebrew")
+        v.push("indian"); v.push("islamic"); v.push("islamic-civil"); v.push("islamic-rgsa")
+        v.push("islamic-tbla"); v.push("islamic-umalqura"); v.push("iso8601")
+        v.push("japanese"); v.push("persian"); v.push("roc")
+        return .Some(move v)
+    }
+    if key == "collation" {
+        let v: Vec<str> = Vec.new()
+        v.push("compat"); v.push("dict"); v.push("emoji"); v.push("eor")
+        v.push("phonebk"); v.push("pinyin"); v.push("reformed"); v.push("searchjl")
+        v.push("stroke"); v.push("trad"); v.push("unihan"); v.push("zhuyin")
+        return .Some(move v)
+    }
+    if key == "currency" {
+        let v: Vec<str> = Vec.with_capacity(INTL_CURRENCY_SYMS_COUNT)
+        for i in 0..INTL_CURRENCY_SYMS_COUNT {
+            let base = i * 7
+            v.push(intl_slice_to_str(INTL_CURRENCY_SYMS, base, base + 3))
+        }
+        return .Some(move v)
+    }
+    if key == "numberingSystem" {
+        let v: Vec<str> = Vec.with_capacity(INTL_NUM_SYS_COUNT)
+        for i in 0..INTL_NUM_SYS_COUNT {
+            let off = intl_u16_le(INTL_NUM_SYS, i * 6).to_u64()
+            v.push(intl_meta_str(off))
+        }
+        return .Some(move v)
+    }
+    if key == "unit" {
+        let v: Vec<str> = Vec.new()
+        v.push("acre"); v.push("bit"); v.push("byte"); v.push("celsius")
+        v.push("centimeter"); v.push("day"); v.push("degree"); v.push("fahrenheit")
+        v.push("fluid-ounce"); v.push("foot"); v.push("gallon"); v.push("gigabit")
+        v.push("gigabyte"); v.push("gram"); v.push("hectare"); v.push("hour")
+        v.push("inch"); v.push("kilobit"); v.push("kilobyte"); v.push("kilogram")
+        v.push("kilometer"); v.push("liter"); v.push("megabit"); v.push("megabyte")
+        v.push("meter"); v.push("microsecond"); v.push("mile"); v.push("mile-scandinavian")
+        v.push("milliliter"); v.push("millimeter"); v.push("millisecond"); v.push("minute")
+        v.push("month"); v.push("nanosecond"); v.push("ounce"); v.push("percent")
+        v.push("petabyte"); v.push("pound"); v.push("second"); v.push("stone")
+        v.push("terabit"); v.push("terabyte"); v.push("week"); v.push("yard"); v.push("year")
+        return .Some(move v)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Intl.PluralRules bytecode evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct IntlPluralOperands {
+    pub i: u64
+    pub v: u64
+    pub w: u64
+    pub f: u64
+    pub t: u64
+    pub c: u64
+    pub e: u64
+}
+
+pub fn intl_plural_cat_name(cat: u8) -> str {
+    if cat == INTL_PLURAL_ZERO { "zero" }
+    else if cat == INTL_PLURAL_ONE { "one" }
+    else if cat == INTL_PLURAL_TWO { "two" }
+    else if cat == INTL_PLURAL_FEW { "few" }
+    else if cat == INTL_PLURAL_MANY { "many" }
+    else { "other" }
+}
+
+pub fn intl_plural_operands_from_str(s: str) -> IntlPluralOperands {
+    let b: [u8] = s
+    let pos: u64 = 0
+    if pos < b.len() && (b[pos] == 45u8 || b[pos] == 43u8) { pos += 1 }
+
+    // Parse optional exponent first by locating 'e'/'E'.
+    let exp_pos: u64 = b.len()
+    for k in pos..b.len() {
+        if b[k] == 101u8 || b[k] == 69u8 { exp_pos = k; break }
+    }
+    let exp_val: u64 = 0
+    if exp_pos < b.len() {
+        let ep = exp_pos + 1
+        if ep < b.len() && b[ep] == 43u8 { ep += 1 }
+        while ep < b.len() && intl_is_ascii_digit(b[ep]) {
+            exp_val = exp_val * 10 + (b[ep] - 48u8).to_u64()
+            ep += 1
+        }
+    }
+
+    let i_val: u64 = 0
+    let f_val: u64 = 0
+    let t_val: u64 = 0
+    let v_cnt: u64 = 0
+    let w_cnt: u64 = 0
+    let in_frac = false
+    let frac_digits: Vec<u8> = Vec.new()
+
+    while pos < exp_pos {
+        let ch = b[pos]
+        if ch == 46u8 {
+            in_frac = true
+        } else if intl_is_ascii_digit(ch) {
+            let d = (ch - 48u8).to_u64()
+            if !in_frac {
+                if i_val < 1000000000000000u64 {
+                    i_val = i_val * 10 + d
+                }
+            } else {
+                frac_digits.push(ch - 48u8)
+            }
+        }
+        pos += 1
+    }
+
+    // Shift decimal right by exp_val if scientific notation was supplied.
+    let shifted: u64 = 0
+    while shifted < exp_val && shifted < frac_digits.len() {
+        i_val = i_val * 10 + frac_digits[shifted].to_u64()
+        shifted += 1
+    }
+    if exp_val > frac_digits.len() {
+        let rem = exp_val - frac_digits.len()
+        for _ in 0..rem {
+            if i_val < 1000000000000000u64 { i_val = i_val * 10 }
+        }
+    } else {
+        v_cnt = frac_digits.len() - shifted
+        let last_nz = v_cnt
+        while last_nz > 0 && frac_digits[shifted + last_nz - 1] == 0u8 {
+            last_nz -= 1
+        }
+        w_cnt = last_nz
+        for k in 0..v_cnt {
+            if f_val < 1000000000000000u64 {
+                f_val = f_val * 10 + frac_digits[shifted + k].to_u64()
+            }
+        }
+        for k in 0..w_cnt {
+            if t_val < 1000000000000000u64 {
+                t_val = t_val * 10 + frac_digits[shifted + k].to_u64()
+            }
+        }
+    }
+
+    IntlPluralOperands {
+        i: i_val,
+        v: v_cnt,
+        w: w_cnt,
+        f: f_val,
+        t: t_val,
+        c: 0,
+        e: 0,
+    }
+}
+
+pub fn intl_plural_operands_from_f64(x: f64, min_frac: u64, max_frac: u64) -> IntlPluralOperands {
+    if x != x { return IntlPluralOperands { i: 0, v: 0, w: 0, f: 0, t: 0, c: 0, e: 0 } }
+    let ax = if x < 0.0 { -x } else { x }
+    let iv = ax.to_u64()
+    let frac = ax - iv.to_f64()
+    let scale: u64 = 1
+    let mf = if max_frac > 9 { 9 } else { max_frac }
+    for _ in 0..mf { scale *= 10 }
+    let f_raw = (frac * scale.to_f64() + 0.5).to_u64()
+    if f_raw >= scale {
+        iv += 1
+        f_raw = 0
+    }
+    let digits = mf
+    while digits > min_frac && (f_raw % 10) == 0 {
+        f_raw /= 10
+        digits -= 1
+    }
+    let tv = f_raw
+    let wv = digits
+    while wv > 0 && (tv % 10) == 0 {
+        tv /= 10
+        wv -= 1
+    }
+    IntlPluralOperands {
+        i: iv,
+        v: digits,
+        w: wv,
+        f: f_raw,
+        t: tv,
+        c: 0,
+        e: 0,
+    }
+}
+
+priv fn intl_find_plural_prog(lang: str, is_ordinal: bool) -> Option<u8> {
+    let (k0, k1, k2) = intl_key_3b(lang)
+    let lo: u64 = 0
+    let hi = if is_ordinal { INTL_PLURAL_ORD_COUNT } else { INTL_PLURAL_CARD_COUNT }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 4
+        let c = if is_ordinal {
+            intl_cmp_3b_buf(INTL_PLURAL_ORD_MAP, base, k0, k1, k2)
+        } else {
+            intl_cmp_3b_buf(INTL_PLURAL_CARD_MAP, base, k0, k1, k2)
+        }
+        if c == 0 {
+            let pidx = if is_ordinal {
+                INTL_PLURAL_ORD_MAP[base + 3]
+            } else {
+                INTL_PLURAL_CARD_MAP[base + 3]
+            }
+            return .Some(pidx)
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn intl_locale_primary_lang(locale: str) -> str {
+    match intl_parse_locale(locale) {
+        .Some(t) => t.language.clone(),
+        .None => {
+            let parts = intl_split_dash(intl_ascii_lower(locale))
+            if parts.len() > 0 { parts[0].clone() } else { "en" }
+        },
+    }
+}
+
+priv fn intl_eval_plural_prog(pidx: u8, ops: IntlPluralOperands) -> u8 {
+    if pidx.to_u64() >= INTL_PLURAL_PROG_COUNT { return INTL_PLURAL_OTHER }
+    let pos = intl_u16_le(INTL_PLURAL_OFFS, pidx.to_u64() * 2).to_u64()
+    if pos >= INTL_PLURAL_CODE.len() { return INTL_PLURAL_OTHER }
+    let n_rules = INTL_PLURAL_CODE[pos].to_u64()
+    pos += 1
+    for _ in 0..n_rules {
+        if pos + 2 > INTL_PLURAL_CODE.len() { return INTL_PLURAL_OTHER }
+        let cat = INTL_PLURAL_CODE[pos]
+        let n_or = INTL_PLURAL_CODE[pos + 1].to_u64()
+        pos += 2
+        let cat_match = false
+        for _ in 0..n_or {
+            if pos >= INTL_PLURAL_CODE.len() { return INTL_PLURAL_OTHER }
+            let n_and = INTL_PLURAL_CODE[pos].to_u64()
+            pos += 1
+            let and_ok = true
+            for _ in 0..n_and {
+                if pos >= INTL_PLURAL_CODE.len() { return INTL_PLURAL_OTHER }
+                let hdr = INTL_PLURAL_CODE[pos]
+                pos += 1
+                let op = hdr & 7u8
+                let neg = (hdr & 8u8) != 0u8
+                let has_mod = (hdr & 16u8) != 0u8
+                let mod_v: u64 = 0
+                if has_mod {
+                    let (mv, np) = intl_uleb128(INTL_PLURAL_CODE, pos)
+                    mod_v = mv
+                    pos = np
+                }
+                let n_rng = INTL_PLURAL_CODE[pos].to_u64()
+                pos += 1
+                let lhs: u64 = if op == 0u8 { ops.i }
+                    else if op == 1u8 { ops.i }
+                    else if op == 2u8 { ops.v }
+                    else if op == 3u8 { ops.w }
+                    else if op == 4u8 { ops.f }
+                    else if op == 5u8 { ops.t }
+                    else if op == 6u8 { ops.c }
+                    else { ops.e }
+                let non_int_n = op == 0u8 && ops.w != 0
+                if has_mod && mod_v > 0 && !non_int_n {
+                    lhs = lhs % mod_v
+                }
+                let in_any = false
+                for _ in 0..n_rng {
+                    let (lo_v, p1) = intl_uleb128(INTL_PLURAL_CODE, pos)
+                    let (hi_v, p2) = intl_uleb128(INTL_PLURAL_CODE, p1)
+                    pos = p2
+                    if !non_int_n && lhs >= lo_v && lhs <= hi_v {
+                        in_any = true
+                    }
+                }
+                let pred_ok = if neg { !in_any } else { in_any }
+                if !pred_ok { and_ok = false }
+            }
+            if and_ok { cat_match = true }
+        }
+        if cat_match { return cat }
+    }
+    INTL_PLURAL_OTHER
+}
+
+pub fn intl_plural_select(locale: str, is_ordinal: bool, ops: IntlPluralOperands) -> u8 {
+    let lang = intl_locale_primary_lang(locale)
+    let pidx = intl_find_plural_prog(lang, is_ordinal)
+        ?? intl_find_plural_prog("root", is_ordinal)
+        ?? { return INTL_PLURAL_OTHER }
+    intl_eval_plural_prog(pidx, ops)
+}
+
+pub fn intl_plural_select_str(locale: str, is_ordinal: bool, num_str: str) -> str {
+    let ops = intl_plural_operands_from_str(num_str)
+    intl_plural_cat_name(intl_plural_select(locale, is_ordinal, ops))
+}
+
+pub fn intl_plural_select_number(locale: str, is_ordinal: bool, x: f64) -> str {
+    let ops = intl_plural_operands_from_f64(x, 0, 6)
+    intl_plural_cat_name(intl_plural_select(locale, is_ordinal, ops))
+}
+
+pub fn intl_plural_select_range(locale: str, start_cat: u8, end_cat: u8) -> u8 {
+    let lang = intl_locale_primary_lang(locale)
+    let (k0, k1, k2) = intl_key_3b(lang)
+    let lo: u64 = 0
+    let hi = INTL_PLURAL_RANGE_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 6
+        let c = intl_cmp_3b_buf(INTL_PLURAL_RANGE_MAP, base, k0, k1, k2)
+        if c == 0 {
+            let off = intl_u16_le(INTL_PLURAL_RANGE_MAP, base + 3).to_u64()
+            let cnt = INTL_PLURAL_RANGE_MAP[base + 5].to_u64()
+            let key = (start_cat << 4) | (end_cat & 0xFu8)
+            for i in 0..cnt {
+                if INTL_PLURAL_RANGE_PAIRS[off + i * 2] == key {
+                    return INTL_PLURAL_RANGE_PAIRS[off + i * 2 + 1]
+                }
+            }
+            return end_cat
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    end_cat
+}
+
+// ---------------------------------------------------------------------------
+// UAX #29 property lookup (delta-varint 64-range block index)
+// ---------------------------------------------------------------------------
+
+priv fn intl_lookup_range_prop(idx_buf: [u8], data_buf: [u8], block_count: u64, cp: u32) -> u8 {
+    if block_count == 0 { return 0u8 }
+    // Binary search for last block whose first_cp <= cp.
+    let lo: u64 = 0
+    let hi = block_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let first_cp = intl_u32_le(idx_buf, mid * 6)
+        if first_cp <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0u8 }
+    let bi = lo - 1
+    let cur_cp = intl_u32_le(idx_buf, bi * 6).to_u64()
+    let pos = intl_u16_le(idx_buf, bi * 6 + 4).to_u64()
+    if pos >= data_buf.len() { return 0u8 }
+    let cnt = data_buf[pos].to_u64()
+    pos += 1
+    let prev_end = cur_cp
+    let target = cp.to_u64()
+    for _ in 0..cnt {
+        let (delta, p1) = intl_uleb128(data_buf, pos)
+        let (sp, p2) = intl_uleb128(data_buf, p1)
+        pos = p2
+        let start = prev_end + delta
+        let span = sp >> 5
+        let prop = (sp & 31).to_u8()
+        let end = start + span
+        if target < start { return 0u8 }
+        if target <= end { return prop }
+        prev_end = end
+    }
+    0u8
+}
+
+// GBP values: 0=Other,1=CR,2=LF,3=Control,4=Extend,5=ZWJ,6=RI,7=Prepend,8=SpacingMark,9=L,10=V,11=T,12=LV,13=LVT
+pub fn intl_gbp(cp: u32) -> u8 {
+    intl_lookup_range_prop(INTL_GBP_IDX, INTL_GBP_DATA, INTL_GBP_BLOCK_COUNT, cp)
+}
+
+// WBP values: 0=Other,1=CR,2=LF,3=Newline,4=Extend,5=ZWJ,6=RI,7=Format,8=Katakana,9=ALetter,
+// 10=MidLetter,11=MidNum,12=MidNumLet,13=Numeric,14=ExtendNumLet,15=Hebrew_Letter,
+// 16=Double_Quote,17=Single_Quote,18=WSegSpace
+pub fn intl_wbp(cp: u32) -> u8 {
+    intl_lookup_range_prop(INTL_WBP_IDX, INTL_WBP_DATA, INTL_WBP_BLOCK_COUNT, cp)
+}
+
+// SBP values: 0=Other,1=CR,2=LF,3=Sep,4=Format,5=Sp,6=Lower,7=Upper,8=OLetter,
+// 9=Numeric,10=ATerm,11=STerm,12=Close,13=SContinue,14=Extend
+pub fn intl_sbp(cp: u32) -> u8 {
+    intl_lookup_range_prop(INTL_SBP_IDX, INTL_SBP_DATA, INTL_SBP_BLOCK_COUNT, cp)
+}
+
+pub fn intl_is_ext_pict(cp: u32) -> bool {
+    intl_lookup_range_prop(INTL_EXTPICT_IDX, INTL_EXTPICT_DATA, INTL_EXTPICT_BLOCK_COUNT, cp) != 0u8
+}
+
+// InCB values: 0=None,1=Linker,2=Consonant,3=Extend
+pub fn intl_incb(cp: u32) -> u8 {
+    intl_lookup_range_prop(INTL_INCB_IDX, INTL_INCB_DATA, INTL_INCB_BLOCK_COUNT, cp)
+}
+
+// ---------------------------------------------------------------------------
+// Intl.Segmenter UAX #29 iterators (UTF-8 + exact UTF-16 code-unit offsets)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct IntlSegment {
+    pub utf8_start: u64
+    pub utf8_end: u64
+    pub utf16_start: u64
+    pub utf16_end: u64
+    pub is_word_like: bool
+}
+
+priv struct IntlCpStream {
+    pub cps: Vec<u32>
+    pub u8_offs: Vec<u64>
+    pub u16_offs: Vec<u64>
+}
+
+priv fn intl_decode_stream(input: str) -> IntlCpStream {
+    let b: [u8] = input
+    let cps: Vec<u32> = Vec.with_capacity(b.len())
+    let u8_offs: Vec<u64> = Vec.with_capacity(b.len() + 1)
+    let u16_offs: Vec<u64> = Vec.with_capacity(b.len() + 1)
+    let pos: u64 = 0
+    let u16_pos: u64 = 0
+    u8_offs.push(0)
+    u16_offs.push(0)
+    while pos < b.len() {
+        let (cp, next_pos, u16_len) = intl_next_cp(b, pos)
+        cps.push(cp)
+        pos = next_pos
+        u16_pos += u16_len
+        u8_offs.push(pos)
+        u16_offs.push(u16_pos)
+    }
+    IntlCpStream { cps: move cps, u8_offs: move u8_offs, u16_offs: move u16_offs }
+}
+
+pub fn intl_segment_graphemes(input: str) -> Vec<IntlSegment> {
+    let st = intl_decode_stream(input)
+    let n = st.cps.len()
+    let segs: Vec<IntlSegment> = Vec.new()
+    if n == 0 { return move segs }
+
+    let props: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { props.push(intl_gbp(st.cps[i])) }
+
+    let seg_start: u64 = 0
+    let ri_count: u64 = if props[0] == 6u8 { 1 } else { 0 }
+    // GB11 state: 0=none, 1=ExtPict(+Extend*), 2=saw ZWJ after ExtPict(+Extend*)
+    let ep_state: u8 = if intl_is_ext_pict(st.cps[0]) { 1u8 } else { 0u8 }
+    // GB9c state: 0=none, 1=Consonant(+Extend*), 2=saw Linker(+Extend|Linker)*
+    let incb0 = intl_incb(st.cps[0])
+    let incb_state: u8 = if incb0 == 2u8 { 1u8 } else { 0u8 }
+
+    for i in 1..n {
+        let prev = props[i - 1]
+        let cur = props[i]
+        let cur_cp = st.cps[i]
+        let brk = true
+
+        if prev == 1u8 && cur == 2u8 { brk = false } // GB3: CR x LF
+        else if prev == 1u8 || prev == 2u8 || prev == 3u8 { brk = true } // GB4
+        else if cur == 1u8 || cur == 2u8 || cur == 3u8 { brk = true } // GB5
+        else if prev == 9u8 && (cur == 9u8 || cur == 10u8 || cur == 12u8 || cur == 13u8) { brk = false } // GB6
+        else if (prev == 12u8 || prev == 10u8) && (cur == 10u8 || cur == 11u8) { brk = false } // GB7
+        else if (prev == 13u8 || prev == 11u8) && cur == 11u8 { brk = false } // GB8
+        else if cur == 4u8 || cur == 5u8 { brk = false } // GB9: x (Extend | ZWJ)
+        else if cur == 8u8 { brk = false } // GB9a: x SpacingMark
+        else if prev == 7u8 { brk = false } // GB9b: Prepend x
+        else if incb_state == 2u8 && intl_incb(cur_cp) == 2u8 { brk = false } // GB9c
+        else if ep_state == 2u8 && intl_is_ext_pict(cur_cp) { brk = false } // GB11
+        else if prev == 6u8 && cur == 6u8 && (ri_count % 2) == 1 { brk = false } // GB12/13
+
+        if brk {
+            segs.push(IntlSegment {
+                utf8_start: st.u8_offs[seg_start],
+                utf8_end: st.u8_offs[i],
+                utf16_start: st.u16_offs[seg_start],
+                utf16_end: st.u16_offs[i],
+                is_word_like: false,
+            })
+            seg_start = i
+        }
+
+        // Update RI count
+        if cur == 6u8 {
+            if !brk { ri_count += 1 } else { ri_count = 1 }
+        } else {
+            ri_count = 0
+        }
+        // Update GB11 state
+        if intl_is_ext_pict(cur_cp) {
+            ep_state = 1u8
+        } else if ep_state == 1u8 && cur == 4u8 {
+            ep_state = 1u8
+        } else if ep_state == 1u8 && cur == 5u8 {
+            ep_state = 2u8
+        } else {
+            ep_state = 0u8
+        }
+        // Update GB9c state
+        let incb_c = intl_incb(cur_cp)
+        if incb_c == 2u8 {
+            incb_state = 1u8
+        } else if incb_state >= 1u8 && incb_c == 1u8 {
+            incb_state = 2u8
+        } else if incb_state >= 1u8 && incb_c == 3u8 {
+            // stay in current state
+        } else {
+            incb_state = 0u8
+        }
+    }
+
+    segs.push(IntlSegment {
+        utf8_start: st.u8_offs[seg_start],
+        utf8_end: st.u8_offs[n],
+        utf16_start: st.u16_offs[seg_start],
+        utf16_end: st.u16_offs[n],
+        is_word_like: false,
+    })
+    move segs
+}
+
+priv fn intl_wbp_is_ahletter(p: u8) -> bool { p == 9u8 || p == 15u8 }
+priv fn intl_wbp_is_midnumletq(p: u8) -> bool { p == 12u8 || p == 17u8 }
+priv fn intl_wbp_is_ignorable(p: u8) -> bool { p == 4u8 || p == 7u8 || p == 5u8 }
+
+priv fn intl_wbp_prev_eff(props: [u8], idx: u64) -> Option<u64> {
+    let i = idx
+    while i > 0 {
+        i -= 1
+        if !intl_wbp_is_ignorable(props[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn intl_wbp_next_eff(props: [u8], idx: u64) -> Option<u64> {
+    let i = idx + 1
+    while i < props.len() {
+        if !intl_wbp_is_ignorable(props[i]) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn intl_cp_is_cjk_word(cp: u32) -> bool {
+    (cp >= 0x3040u32 && cp <= 0x30FFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2A6DFu32)
+}
+
+priv fn intl_seg_is_word_like(cps: [u32], props: [u8], s: u64, e: u64) -> bool {
+    for i in s..e {
+        let p = props[i]
+        if p == 9u8 || p == 15u8 || p == 13u8 || p == 8u8 { return true }
+        if intl_cp_is_cjk_word(cps[i]) { return true }
+    }
+    false
+}
+
+pub fn intl_segment_words(input: str) -> Vec<IntlSegment> {
+    let st = intl_decode_stream(input)
+    let n = st.cps.len()
+    let segs: Vec<IntlSegment> = Vec.new()
+    if n == 0 { return move segs }
+
+    let props: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { props.push(intl_wbp(st.cps[i])) }
+
+    let seg_start: u64 = 0
+    for i in 1..n {
+        let raw_prev = props[i - 1]
+        let raw_cur = props[i]
+        let brk = true
+
+        // WB3, WB3a, WB3b, WB3c, WB3d
+        if raw_prev == 1u8 && raw_cur == 2u8 { brk = false }
+        else if raw_prev == 3u8 || raw_prev == 1u8 || raw_prev == 2u8 { brk = true }
+        else if raw_cur == 3u8 || raw_cur == 1u8 || raw_cur == 2u8 { brk = true }
+        else if raw_prev == 5u8 && intl_is_ext_pict(st.cps[i]) { brk = false }
+        else if raw_prev == 18u8 && raw_cur == 18u8 { brk = false }
+        // WB4: ignore Extend/Format/ZWJ after non-newline
+        else if intl_wbp_is_ignorable(raw_cur) { brk = false }
+        else {
+            // Effective previous non-ignorable index (skipping WB4).
+            let pi_opt: Option<u64> = if !intl_wbp_is_ignorable(raw_prev) {
+                .Some(i - 1)
+            } else {
+                intl_wbp_prev_eff(props, i - 1)
+            }
+            match pi_opt {
+                .None => { brk = true },
+                .Some(pi) => {
+                    let pp = props[pi]
+                    let cp = raw_cur
+                    let n_eff = intl_wbp_next_eff(props, i)
+                    let p_eff = intl_wbp_prev_eff(props, pi)
+                    let np: u8 = match n_eff { .Some(ni) => props[ni], .None => 0u8 }
+                    let ppp: u8 = match p_eff { .Some(p2) => props[p2], .None => 0u8 }
+
+                    if intl_wbp_is_ahletter(pp) && intl_wbp_is_ahletter(cp) { brk = false } // WB5
+                    else if intl_wbp_is_ahletter(pp) && (cp == 10u8 || intl_wbp_is_midnumletq(cp)) && intl_wbp_is_ahletter(np) { brk = false } // WB6
+                    else if (pp == 10u8 || intl_wbp_is_midnumletq(pp)) && intl_wbp_is_ahletter(cp) && intl_wbp_is_ahletter(ppp) { brk = false } // WB7
+                    else if pp == 15u8 && cp == 17u8 { brk = false } // WB7a
+                    else if pp == 15u8 && cp == 16u8 && np == 15u8 { brk = false } // WB7b
+                    else if pp == 16u8 && cp == 15u8 && ppp == 15u8 { brk = false } // WB7c
+                    else if pp == 13u8 && cp == 13u8 { brk = false } // WB8
+                    else if intl_wbp_is_ahletter(pp) && cp == 13u8 { brk = false } // WB9
+                    else if pp == 13u8 && intl_wbp_is_ahletter(cp) { brk = false } // WB10
+                    else if (pp == 11u8 || intl_wbp_is_midnumletq(pp)) && cp == 13u8 && ppp == 13u8 { brk = false } // WB11
+                    else if pp == 13u8 && (cp == 11u8 || intl_wbp_is_midnumletq(cp)) && np == 13u8 { brk = false } // WB12
+                    else if pp == 8u8 && cp == 8u8 { brk = false } // WB13
+                    else if (intl_wbp_is_ahletter(pp) || pp == 13u8 || pp == 8u8 || pp == 14u8) && cp == 14u8 { brk = false } // WB13a
+                    else if pp == 14u8 && (intl_wbp_is_ahletter(cp) || cp == 13u8 || cp == 8u8) { brk = false } // WB13b
+                    else if pp == 6u8 && cp == 6u8 {
+                        // WB15/WB16: count contiguous preceding RIs (ignoring WB4).
+                        let cnt: u64 = 1
+                        let scan = pi
+                        while true {
+                            match intl_wbp_prev_eff(props, scan) {
+                                .Some(prev_r) => {
+                                    if props[prev_r] == 6u8 { cnt += 1; scan = prev_r } else { break }
+                                },
+                                .None => { break },
+                            }
+                        }
+                        if (cnt % 2) == 1 { brk = false }
+                    }
+                },
+            }
+        }
+
+        if brk {
+            segs.push(IntlSegment {
+                utf8_start: st.u8_offs[seg_start],
+                utf8_end: st.u8_offs[i],
+                utf16_start: st.u16_offs[seg_start],
+                utf16_end: st.u16_offs[i],
+                is_word_like: intl_seg_is_word_like(st.cps, props, seg_start, i),
+            })
+            seg_start = i
+        }
+    }
+
+    segs.push(IntlSegment {
+        utf8_start: st.u8_offs[seg_start],
+        utf8_end: st.u8_offs[n],
+        utf16_start: st.u16_offs[seg_start],
+        utf16_end: st.u16_offs[n],
+        is_word_like: intl_seg_is_word_like(st.cps, props, seg_start, n),
+    })
+    move segs
+}
+
+priv fn intl_sbp_is_para_sep(p: u8) -> bool { p == 3u8 || p == 1u8 || p == 2u8 }
+priv fn intl_sbp_is_sat_term(p: u8) -> bool { p == 10u8 || p == 11u8 }
+priv fn intl_sbp_is_ignorable(p: u8) -> bool { p == 14u8 || p == 4u8 }
+
+priv fn intl_sbp_prev_eff(props: [u8], idx: u64) -> Option<u64> {
+    let i = idx
+    while i > 0 {
+        i -= 1
+        if !intl_sbp_is_ignorable(props[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn intl_sbp_next_eff(props: [u8], idx: u64) -> Option<u64> {
+    let i = idx
+    while i < props.len() {
+        if !intl_sbp_is_ignorable(props[i]) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn intl_segment_sentences(input: str) -> Vec<IntlSegment> {
+    let st = intl_decode_stream(input)
+    let n = st.cps.len()
+    let segs: Vec<IntlSegment> = Vec.new()
+    if n == 0 { return move segs }
+
+    let props: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { props.push(intl_sbp(st.cps[i])) }
+
+    let seg_start: u64 = 0
+    for i in 1..n {
+        let raw_prev = props[i - 1]
+        let raw_cur = props[i]
+        let brk = false
+
+        if raw_prev == 1u8 && raw_cur == 2u8 { brk = false } // SB3
+        else if intl_sbp_is_para_sep(raw_prev) { brk = true } // SB4
+        else if intl_sbp_is_ignorable(raw_cur) { brk = false } // SB5
+        else {
+            let pi = if !intl_sbp_is_ignorable(raw_prev) { i - 1 } else {
+                intl_sbp_prev_eff(props, i - 1) ?? i - 1
+            }
+            let pp = props[pi]
+            let cp = raw_cur
+
+            // SB6: ATerm x Numeric
+            if pp == 10u8 && cp == 9u8 { brk = false }
+            // SB7: (Upper | Lower) ATerm x Upper
+            else if pp == 10u8 && cp == 7u8 {
+                let p2 = intl_sbp_prev_eff(props, pi)
+                match p2 {
+                    .Some(j) => { brk = !(props[j] == 7u8 || props[j] == 6u8) },
+                    .None => { brk = true },
+                }
+            }
+            // SB8: ATerm Close* Sp* x (!(OLetter|Upper|Lower|ParaSep|SATerm))* Lower
+            else if !intl_sbp_is_para_sep(cp) && cp != 12u8 && cp != 5u8 && cp != 13u8 && !intl_sbp_is_sat_term(cp) {
+                // Walk backwards over Sp*, then Close* to see if we hit a terminator.
+                let k: u64 = pi
+                let saw_sp = false
+                while true {
+                    if props[k] == 5u8 { saw_sp = true } else { break }
+                    match intl_sbp_prev_eff(props, k) {
+                        .Some(prev_k) => { k = prev_k },
+                        .None => { k = n; break },
+                    }
+                }
+                let saw_close = false
+                while k < n {
+                    if props[k] == 12u8 { saw_close = true } else { break }
+                    match intl_sbp_prev_eff(props, k) {
+                        .Some(prev_k) => { k = prev_k },
+                        .None => { k = n; break },
+                    }
+                }
+                if k < n && intl_sbp_is_sat_term(props[k]) {
+                    let term = props[k]
+                    if term == 10u8 {
+                        // Check SB8: lookahead for Lower before OLetter/Upper/ParaSep/SATerm
+                        let sb8_hit = false
+                        let look = i
+                        while look < n {
+                            match intl_sbp_next_eff(props, look) {
+                                .Some(li) => {
+                                    let lp = props[li]
+                                    if lp == 6u8 { sb8_hit = true; break }
+                                    if lp == 8u8 || lp == 7u8 || intl_sbp_is_para_sep(lp) || intl_sbp_is_sat_term(lp) { break }
+                                    look = li + 1
+                                },
+                                .None => { break },
+                            }
+                        }
+                        if !sb8_hit { brk = true }
+                    } else {
+                        // STerm: SB11 breaks after STerm Close* Sp*
+                        brk = true
+                    }
+                } else {
+                    let _unused = saw_sp || saw_close
+                    brk = false
+                }
+            }
+        }
+
+        if brk {
+            segs.push(IntlSegment {
+                utf8_start: st.u8_offs[seg_start],
+                utf8_end: st.u8_offs[i],
+                utf16_start: st.u16_offs[seg_start],
+                utf16_end: st.u16_offs[i],
+                is_word_like: false,
+            })
+            seg_start = i
+        }
+    }
+
+    segs.push(IntlSegment {
+        utf8_start: st.u8_offs[seg_start],
+        utf8_end: st.u8_offs[n],
+        utf16_start: st.u16_offs[seg_start],
+        utf16_end: st.u16_offs[n],
+        is_word_like: false,
+    })
+    move segs
+}
+
+// ---------------------------------------------------------------------------
+// Intl.Collator (UCA 16.0.0 DUCET + locale tailoring + numeric mode)
+// ---------------------------------------------------------------------------
+
+pub struct IntlCollatorOptions {
+    pub sensitivity: u8
+    pub usage: u8
+    pub numeric: bool
+    pub ignore_punctuation: bool
+    pub case_first: u8
+    pub collation: str
+}
+
+pub fn intl_collator_default_options() -> IntlCollatorOptions {
+    IntlCollatorOptions {
+        sensitivity: INTL_SENS_VARIANT,
+        usage: INTL_USAGE_SORT,
+        numeric: false,
+        ignore_punctuation: false,
+        case_first: INTL_CASE_FALSE,
+        collation: "default",
+    }
+}
+
+@derive(Copy)
+priv struct IntlCE {
+    pub p: u16
+    pub s: u8
+    pub t: u8
+    pub is_var: bool
+}
+
+priv fn intl_lookup_ducet(cp: u32, mut out: Vec<IntlCE>) -> bool {
+    if cp > 0xFFFFu32 { return false }
+    let target = cp.to_u16()
+
+    // 1. 1-CE fast table
+    let lo: u64 = 0
+    let hi = INTL_COLL_1CE_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = mid * 6
+        let k = intl_u16_le(INTL_COLL_1CE, base)
+        if k == target {
+            let pv = intl_u16_le(INTL_COLL_1CE, base + 2)
+            out.push(IntlCE {
+                p: pv & 0x7FFFu16,
+                s: INTL_COLL_1CE[base + 4],
+                t: INTL_COLL_1CE[base + 5],
+                is_var: (pv & 0x8000u16) != 0u16,
+            })
+            return true
+        }
+        if k < target { lo = mid + 1 } else { hi = mid }
+    }
+
+    // 2. 2-CE common accented letter table
+    let lo2: u64 = 0
+    let hi2 = INTL_COLL_2CE_COUNT
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        let base = mid * 7
+        let k = intl_u16_le(INTL_COLL_2CE, base)
+        if k == target {
+            let pv = intl_u16_le(INTL_COLL_2CE, base + 2)
+            out.push(IntlCE {
+                p: pv & 0x7FFFu16,
+                s: INTL_COLL_2CE[base + 4],
+                t: INTL_COLL_2CE[base + 5],
+                is_var: (pv & 0x8000u16) != 0u16,
+            })
+            out.push(IntlCE {
+                p: 0u16,
+                s: INTL_COLL_2CE[base + 6],
+                t: 2u8,
+                is_var: false,
+            })
+            return true
+        }
+        if k < target { lo2 = mid + 1 } else { hi2 = mid }
+    }
+
+    // 3. Multi-CE overflow table
+    let lo3: u64 = 0
+    let hi3 = INTL_COLL_MULTI_COUNT
+    while lo3 < hi3 {
+        let mid = lo3 + (hi3 - lo3) / 2
+        let base = mid * 5
+        let k = intl_u16_le(INTL_COLL_MULTI_IDX, base)
+        if k == target {
+            let off = intl_u16_le(INTL_COLL_MULTI_IDX, base + 2).to_u64()
+            let cnt = INTL_COLL_MULTI_IDX[base + 4].to_u64()
+            for i in 0..cnt {
+                let pv = intl_u16_le(INTL_COLL_MULTI_CES, off + i * 4)
+                out.push(IntlCE {
+                    p: pv & 0x7FFFu16,
+                    s: INTL_COLL_MULTI_CES[off + i * 4 + 2],
+                    t: INTL_COLL_MULTI_CES[off + i * 4 + 3],
+                    is_var: (pv & 0x8000u16) != 0u16,
+                })
+            }
+            return true
+        }
+        if k < target { lo3 = mid + 1 } else { hi3 = mid }
+    }
+    false
+}
+
+priv fn intl_push_implicit_ce(cp: u32, mut out: Vec<IntlCE>) {
+    // Deterministic fallback primary above Latin/Greek/Cyrillic (0x4000+).
+    let hi = (0x4000u32 + (cp >> 15)).to_u16()
+    let lo = (0x8000u32 | (cp & 0x7FFFu32)).to_u16()
+    out.push(IntlCE { p: hi, s: 0x20u8, t: 0x02u8, is_var: false })
+    out.push(IntlCE { p: lo, s: 0u8, t: 0u8, is_var: false })
+}
+
+// Primary anchor values right after 'z' (0x2665 in UCA 16.0.0; resolved dynamically below).
+priv fn intl_tailor_primary(base_cp: u32, delta: u16) -> u16 {
+    let tmp: Vec<IntlCE> = Vec.with_capacity(2)
+    if intl_lookup_ducet(base_cp, mut tmp) && tmp.len() > 0 {
+        return tmp[0].p + delta
+    }
+    0x2700u16 + delta
+}
+
+priv fn intl_push_letter_ce(cp: u32, p: u16, is_upper: bool, mut out: Vec<IntlCE>) {
+    let t: u8 = if is_upper { 0x08u8 } else { 0x02u8 }
+    out.push(IntlCE { p: p, s: 0x20u8, t: t, is_var: false })
+}
+
+// Tailored CE emission for a single codepoint (returns 1 or 2 for digraph consumption).
+priv fn intl_emit_tailored(
+    lang: str,
+    coll: str,
+    cps: [u32],
+    pos: u64,
+    ignore_punct: bool,
+    mut out: Vec<IntlCE>,
+) -> u64 {
+    let cp = cps[pos]
+    let next_cp: u32 = if pos + 1 < cps.len() { cps[pos + 1] } else { 0u32 }
+
+    // German phonebook: ä->ae, ö->oe, ü->ue
+    if lang == "de" && coll == "phonebk" {
+        if cp == 0x00E4u32 || cp == 0x00C4u32 {
+            intl_push_letter_ce(cp, intl_tailor_primary(0x61u32, 0u16), cp == 0x00C4u32, mut out)
+            intl_push_letter_ce(cp, intl_tailor_primary(0x65u32, 0u16), false, mut out)
+            return 1
+        }
+        if cp == 0x00F6u32 || cp == 0x00D6u32 {
+            intl_push_letter_ce(cp, intl_tailor_primary(0x6Fu32, 0u16), cp == 0x00D6u32, mut out)
+            intl_push_letter_ce(cp, intl_tailor_primary(0x65u32, 0u16), false, mut out)
+            return 1
+        }
+        if cp == 0x00FCu32 || cp == 0x00DCu32 {
+            intl_push_letter_ce(cp, intl_tailor_primary(0x75u32, 0u16), cp == 0x00DCu32, mut out)
+            intl_push_letter_ce(cp, intl_tailor_primary(0x65u32, 0u16), false, mut out)
+            return 1
+        }
+    }
+
+    // Swedish / Finnish: &z < å <<< Å < ä <<< Ä < ö <<< Ö
+    if lang == "sv" || lang == "fi" {
+        let pz = intl_tailor_primary(0x7Au32, 0u16)
+        if cp == 0x00E5u32 || cp == 0x00C5u32 { intl_push_letter_ce(cp, pz + 1u16, cp == 0x00C5u32, mut out); return 1 }
+        if cp == 0x00E4u32 || cp == 0x00C4u32 { intl_push_letter_ce(cp, pz + 2u16, cp == 0x00C4u32, mut out); return 1 }
+        if cp == 0x00F6u32 || cp == 0x00D6u32 { intl_push_letter_ce(cp, pz + 3u16, cp == 0x00D6u32, mut out); return 1 }
+    }
+
+    // Danish / Norwegian: &z < æ <<< Æ << ä <<< Ä < ø <<< Ø << ö <<< Ö < å <<< Å (and aa == å)
+    if lang == "da" || lang == "nb" || lang == "nn" || lang == "no" {
+        let pz = intl_tailor_primary(0x7Au32, 0u16)
+        if cp == 0x00E6u32 || cp == 0x00C6u32 { intl_push_letter_ce(cp, pz + 1u16, cp == 0x00C6u32, mut out); return 1 }
+        if cp == 0x00E4u32 || cp == 0x00C4u32 { out.push(IntlCE { p: pz + 1u16, s: 0x22u8, t: if cp == 0x00C4u32 { 0x08u8 } else { 0x02u8 }, is_var: false }); return 1 }
+        if cp == 0x00F8u32 || cp == 0x00D8u32 { intl_push_letter_ce(cp, pz + 2u16, cp == 0x00D8u32, mut out); return 1 }
+        if cp == 0x00F6u32 || cp == 0x00D6u32 { out.push(IntlCE { p: pz + 2u16, s: 0x22u8, t: if cp == 0x00D6u32 { 0x08u8 } else { 0x02u8 }, is_var: false }); return 1 }
+        if cp == 0x00E5u32 || cp == 0x00C5u32 { intl_push_letter_ce(cp, pz + 3u16, cp == 0x00C5u32, mut out); return 1 }
+        if (cp == 0x61u32 || cp == 0x41u32) && (next_cp == 0x61u32 || next_cp == 0x41u32) {
+            out.push(IntlCE { p: pz + 3u16, s: 0x21u8, t: if cp == 0x41u32 { 0x08u8 } else { 0x02u8 }, is_var: false })
+            return 2
+        }
+    }
+
+    // Spanish: &N < ñ <<< Ñ; trad: ch after c, ll after l
+    if lang == "es" {
+        if cp == 0x00F1u32 || cp == 0x00D1u32 {
+            intl_push_letter_ce(cp, intl_tailor_primary(0x6Eu32, 1u16), cp == 0x00D1u32, mut out)
+            return 1
+        }
+        if coll == "trad" {
+            if (cp == 0x63u32 || cp == 0x43u32) && (next_cp == 0x68u32 || next_cp == 0x48u32) {
+                intl_push_letter_ce(cp, intl_tailor_primary(0x63u32, 1u16), cp == 0x43u32, mut out)
+                return 2
+            }
+            if (cp == 0x6Cu32 || cp == 0x4Cu32) && (next_cp == 0x6Cu32 || next_cp == 0x4Cu32) {
+                intl_push_letter_ce(cp, intl_tailor_primary(0x6Cu32, 1u16), cp == 0x4Cu32, mut out)
+                return 2
+            }
+        }
+    }
+
+    // Turkish: ç, ğ, ı < i, ö, ş, ü
+    if lang == "tr" {
+        if cp == 0x00E7u32 || cp == 0x00C7u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x63u32, 1u16), cp == 0x00C7u32, mut out); return 1 }
+        if cp == 0x011Fu32 || cp == 0x011Eu32 { intl_push_letter_ce(cp, intl_tailor_primary(0x67u32, 1u16), cp == 0x011Eu32, mut out); return 1 }
+        if cp == 0x0131u32 || cp == 0x0049u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x69u32, 0u16) - 1u16, cp == 0x0049u32, mut out); return 1 }
+        if cp == 0x0069u32 || cp == 0x0130u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x69u32, 0u16), cp == 0x0130u32, mut out); return 1 }
+        if cp == 0x00F6u32 || cp == 0x00D6u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x6Fu32, 1u16), cp == 0x00D6u32, mut out); return 1 }
+        if cp == 0x015Fu32 || cp == 0x015Eu32 { intl_push_letter_ce(cp, intl_tailor_primary(0x73u32, 1u16), cp == 0x015Eu32, mut out); return 1 }
+        if cp == 0x00FCu32 || cp == 0x00DCu32 { intl_push_letter_ce(cp, intl_tailor_primary(0x75u32, 1u16), cp == 0x00DCu32, mut out); return 1 }
+    }
+
+    // Polish: ą, ć, ę, ł, ń, ó, ś, ź, ż
+    if lang == "pl" {
+        if cp == 0x0105u32 || cp == 0x0104u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x61u32, 1u16), cp == 0x0104u32, mut out); return 1 }
+        if cp == 0x0107u32 || cp == 0x0106u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x63u32, 1u16), cp == 0x0106u32, mut out); return 1 }
+        if cp == 0x0119u32 || cp == 0x0118u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x65u32, 1u16), cp == 0x0118u32, mut out); return 1 }
+        if cp == 0x0142u32 || cp == 0x0141u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x6Cu32, 1u16), cp == 0x0141u32, mut out); return 1 }
+        if cp == 0x0144u32 || cp == 0x0143u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x6Eu32, 1u16), cp == 0x0143u32, mut out); return 1 }
+        if cp == 0x00F3u32 || cp == 0x00D3u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x6Fu32, 1u16), cp == 0x00D3u32, mut out); return 1 }
+        if cp == 0x015Bu32 || cp == 0x015Au32 { intl_push_letter_ce(cp, intl_tailor_primary(0x73u32, 1u16), cp == 0x015Au32, mut out); return 1 }
+        if cp == 0x017Au32 || cp == 0x0179u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x7Au32, 1u16), cp == 0x0179u32, mut out); return 1 }
+        if cp == 0x017Cu32 || cp == 0x017Bu32 { intl_push_letter_ce(cp, intl_tailor_primary(0x7Au32, 2u16), cp == 0x017Bu32, mut out); return 1 }
+    }
+
+    // Czech: č, ch, ř, š, ž
+    if lang == "cs" {
+        if cp == 0x010Du32 || cp == 0x010Cu32 { intl_push_letter_ce(cp, intl_tailor_primary(0x63u32, 1u16), cp == 0x010Cu32, mut out); return 1 }
+        if (cp == 0x63u32 || cp == 0x43u32) && (next_cp == 0x68u32 || next_cp == 0x48u32) {
+            intl_push_letter_ce(cp, intl_tailor_primary(0x68u32, 1u16), cp == 0x43u32, mut out)
+            return 2
+        }
+        if cp == 0x0159u32 || cp == 0x0158u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x72u32, 1u16), cp == 0x0158u32, mut out); return 1 }
+        if cp == 0x0161u32 || cp == 0x0160u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x73u32, 1u16), cp == 0x0160u32, mut out); return 1 }
+        if cp == 0x017Eu32 || cp == 0x017Du32 { intl_push_letter_ce(cp, intl_tailor_primary(0x7Au32, 1u16), cp == 0x017Du32, mut out); return 1 }
+    }
+
+    // Hungarian: ö, ü
+    if lang == "hu" {
+        if cp == 0x00F6u32 || cp == 0x00D6u32 { intl_push_letter_ce(cp, intl_tailor_primary(0x6Fu32, 1u16), cp == 0x00D6u32, mut out); return 1 }
+        if cp == 0x00FCu32 || cp == 0x00DCu32 { intl_push_letter_ce(cp, intl_tailor_primary(0x75u32, 1u16), cp == 0x00DCu32, mut out); return 1 }
+    }
+
+    // Default UCA 16.0.0 DUCET lookup.
+    let tmp: Vec<IntlCE> = Vec.with_capacity(4)
+    if !intl_lookup_ducet(cp, mut tmp) {
+        intl_push_implicit_ce(cp, mut tmp)
+    }
+    for i in 0..tmp.len() {
+        let ce = tmp[i]
+        if ignore_punct && ce.is_var { continue }
+        out.push(ce)
+    }
+    1
+}
+
+priv fn intl_str_to_cps(s: str) -> Vec<u32> {
+    let b: [u8] = s
+    let cps: Vec<u32> = Vec.with_capacity(b.len())
+    let pos: u64 = 0
+    while pos < b.len() {
+        let (cp, next_pos, _) = intl_next_cp(b, pos)
+        cps.push(cp)
+        pos = next_pos
+    }
+    move cps
+}
+
+priv fn intl_build_ces(lang: str, coll: str, ignore_punct: bool, cps: [u32]) -> Vec<IntlCE> {
+    let ces: Vec<IntlCE> = Vec.with_capacity(cps.len() * 2)
+    let pos: u64 = 0
+    while pos < cps.len() {
+        let step = intl_emit_tailored(lang, coll, cps, pos, ignore_punct, mut ces)
+        pos += step
+    }
+    move ces
+}
+
+priv fn intl_ce_tertiary_cmp(t1: u8, t2: u8, case_first: u8) -> i32 {
+    if t1 == t2 { return 0 }
+    if case_first == INTL_CASE_UPPER {
+        let u1 = t1 >= 0x08u8 && t1 <= 0x1Fu8
+        let u2 = t2 >= 0x08u8 && t2 <= 0x1Fu8
+        if u1 && !u2 { return -1 }
+        if !u1 && u2 { return 1 }
+    }
+    if t1 < t2 { -1 } else { 1 }
+}
+
+priv fn intl_compare_ces(
+    ca: [IntlCE],
+    cb: [IntlCE],
+    sens: u8,
+    case_first: u8,
+    backwards2: bool,
+) -> i32 {
+    // Level 1: Primary weights (skip 0 primaries).
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while true {
+        while ia < ca.len() && ca[ia].p == 0u16 { ia += 1 }
+        while ib < cb.len() && cb[ib].p == 0u16 { ib += 1 }
+        if ia >= ca.len() && ib >= cb.len() { break }
+        if ia >= ca.len() { return -1 }
+        if ib >= cb.len() { return 1 }
+        if ca[ia].p < cb[ib].p { return -1 }
+        if ca[ia].p > cb[ib].p { return 1 }
+        ia += 1
+        ib += 1
+    }
+
+    // Level 2: Secondary weights (accent / variant sensitivity).
+    if sens == INTL_SENS_ACCENT || sens == INTL_SENS_VARIANT {
+        let sa: Vec<u8> = Vec.with_capacity(ca.len())
+        let sb: Vec<u8> = Vec.with_capacity(cb.len())
+        for i in 0..ca.len() { if ca[i].s != 0u8 { sa.push(ca[i].s) } }
+        for i in 0..cb.len() { if cb[i].s != 0u8 { sb.push(cb[i].s) } }
+        if backwards2 {
+            let la = sa.len()
+            let lb = sb.len()
+            let m = if la < lb { la } else { lb }
+            for i in 0..m {
+                let va = sa[la - 1 - i]
+                let vb = sb[lb - 1 - i]
+                if va < vb { return -1 }
+                if va > vb { return 1 }
+            }
+            if la < lb { return -1 }
+            if la > lb { return 1 }
+        } else {
+            let m = if sa.len() < sb.len() { sa.len() } else { sb.len() }
+            for i in 0..m {
+                if sa[i] < sb[i] { return -1 }
+                if sa[i] > sb[i] { return 1 }
+            }
+            if sa.len() < sb.len() { return -1 }
+            if sa.len() > sb.len() { return 1 }
+        }
+    }
+
+    // Level 3: Tertiary weights (case / variant sensitivity).
+    if sens == INTL_SENS_CASE || sens == INTL_SENS_VARIANT {
+        let skip_combining_t = sens == INTL_SENS_CASE
+        let ta: u64 = 0
+        let tb: u64 = 0
+        while true {
+            while ta < ca.len() && (ca[ta].t == 0u8 || (skip_combining_t && ca[ta].p == 0u16)) { ta += 1 }
+            while tb < cb.len() && (cb[tb].t == 0u8 || (skip_combining_t && cb[tb].p == 0u16)) { tb += 1 }
+            if ta >= ca.len() && tb >= cb.len() { break }
+            if ta >= ca.len() { return -1 }
+            if tb >= cb.len() { return 1 }
+            let cmp = intl_ce_tertiary_cmp(ca[ta].t, cb[tb].t, case_first)
+            if cmp != 0 { return cmp }
+            ta += 1
+            tb += 1
+        }
+    }
+    0
+}
+
+priv fn intl_is_digit_cp(cp: u32) -> bool { cp >= 48u32 && cp <= 57u32 }
+
+priv fn intl_compare_numeric_run(
+    ca: [u32],
+    a_start: u64,
+    a_end: u64,
+    cb: [u32],
+    b_start: u64,
+    b_end: u64,
+) -> i32 {
+    let sa = a_start
+    let sb = b_start
+    while sa < a_end && ca[sa] == 48u32 { sa += 1 }
+    while sb < b_end && cb[sb] == 48u32 { sb += 1 }
+    let la = a_end - sa
+    let lb = b_end - sb
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    for i in 0..la {
+        if ca[sa + i] < cb[sb + i] { return -1 }
+        if ca[sa + i] > cb[sb + i] { return 1 }
+    }
+    // Equal numeric value: defer tie-breaking to caller (so "01" vs "1" compares equal).
+    0
+}
+
+pub fn intl_compare(locale: str, opts: IntlCollatorOptions, a: str, b: str) -> i32 {
+    let lang = intl_locale_primary_lang(locale)
+    let coll = opts.collation.clone()
+    let backwards2 = false
+    match intl_parse_locale(locale) {
+        .Some(parsed) => {
+            if parsed.language == "fr" && parsed.reg == "CA" { backwards2 = true }
+            if coll == "default" || coll.is_empty() {
+                for i in 0..parsed.u_exts.len() {
+                    if parsed.u_exts[i].key == "co" && !parsed.u_exts[i].value.is_empty() {
+                        coll = parsed.u_exts[i].value.clone()
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let cps_a = intl_str_to_cps(a)
+    let cps_b = intl_str_to_cps(b)
+
+    if opts.numeric {
+        let ia: u64 = 0
+        let ib: u64 = 0
+        while ia < cps_a.len() && ib < cps_b.len() {
+            if intl_is_digit_cp(cps_a[ia]) && intl_is_digit_cp(cps_b[ib]) {
+                let ea = ia
+                let eb = ib
+                while ea < cps_a.len() && intl_is_digit_cp(cps_a[ea]) { ea += 1 }
+                while eb < cps_b.len() && intl_is_digit_cp(cps_b[eb]) { eb += 1 }
+                let nc = intl_compare_numeric_run(cps_a, ia, ea, cps_b, ib, eb)
+                if nc != 0 { return nc }
+                ia = ea
+                ib = eb
+            } else {
+                // Compare next non-digit chunk up to next digit run (or end).
+                let ea = ia
+                let eb = ib
+                while ea < cps_a.len() && !intl_is_digit_cp(cps_a[ea]) { ea += 1 }
+                while eb < cps_b.len() && !intl_is_digit_cp(cps_b[eb]) { eb += 1 }
+                let sub_a: Vec<u32> = Vec.with_capacity(ea - ia)
+                let sub_b: Vec<u32> = Vec.with_capacity(eb - ib)
+                for k in ia..ea { sub_a.push(cps_a[k]) }
+                for k in ib..eb { sub_b.push(cps_b[k]) }
+                let cea = intl_build_ces(lang, coll, opts.ignore_punctuation, sub_a)
+                let ceb = intl_build_ces(lang, coll, opts.ignore_punctuation, sub_b)
+                let cc = intl_compare_ces(cea, ceb, opts.sensitivity, opts.case_first, backwards2)
+                if cc != 0 { return cc }
+                ia = ea
+                ib = eb
+            }
+        }
+        if ia < cps_a.len() { return 1 }
+        if ib < cps_b.len() { return -1 }
+        return 0
+    }
+
+    let ces_a = intl_build_ces(lang, coll, opts.ignore_punctuation, cps_a)
+    let ces_b = intl_build_ces(lang, coll, opts.ignore_punctuation, cps_b)
+    intl_compare_ces(ces_a, ces_b, opts.sensitivity, opts.case_first, backwards2)
+}
