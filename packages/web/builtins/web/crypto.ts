@@ -124,6 +124,18 @@
   const OP_ED25519_VERIFY = 53;
   const OP_X25519_DERIVE = 54;
 
+  const OP_ARGON2_DERIVE = 60;
+  const OP_CHACHA20_POLY1305_ENC = 61;
+  const OP_CHACHA20_POLY1305_DEC = 62;
+  const OP_CSHAKE = 63;
+  const OP_KMAC_SIGN = 64;
+  const OP_KMAC_VERIFY = 65;
+  const OP_OKP448_GEN = 66;
+  const OP_OKP448_PUB_FROM_PRIV = 67;
+  const OP_ED448_SIGN = 68;
+  const OP_ED448_VERIFY = 69;
+  const OP_X448_DERIVE = 70;
+
   // Status codes (must match packages/web/src/web_crypto.blood & crypto_shim.h).
   const RC_TYPE = -3;
   const RC_NOT_SUPPORTED = -4;
@@ -139,12 +151,17 @@
   const HASH_SHA256 = 2;
   const HASH_SHA384 = 3;
   const HASH_SHA512 = 4;
+  const HASH_SHA3_256 = 5;
+  const HASH_SHA3_384 = 6;
+  const HASH_SHA3_512 = 7;
 
   const CRV_P256 = 1;
   const CRV_P384 = 2;
   const CRV_P521 = 3;
   const CRV_ED25519 = 4;
   const CRV_X25519 = 5;
+  const CRV_ED448 = 6;
+  const CRV_X448 = 7;
 
   const KTY_OCT = 0;
   const KTY_RSA = 1;
@@ -168,6 +185,13 @@
 
   const ALG_ED25519_ID = 32;
   const ALG_X25519_ID = 33;
+  const ALG_ED448_ID = 34;
+  const ALG_X448_ID = 35;
+
+  const ARGON2_TYPE_D = 0;
+  const ARGON2_TYPE_I = 1;
+  const ARGON2_TYPE_ID = 2;
+  const ARGON2_VERSION_13 = 0x13;
 
   // KeyUsage bitmasks.
   const USE_ENCRYPT = 1;
@@ -434,12 +458,17 @@
     throw new _TypeError("Algorithm must be a string or object.");
   }
 
-  function normHash(hashAlg: any): { id: number; name: string; blockBits: number; byteLen: number } {
+  function normHash(hashAlg: any, allowSha3: boolean = false): { id: number; name: string; blockBits: number; byteLen: number } {
     const a = parseAlgName(hashAlg);
     if (a.lower === "sha-1") return { id: HASH_SHA1, name: "SHA-1", blockBits: 512, byteLen: 20 };
     if (a.lower === "sha-256") return { id: HASH_SHA256, name: "SHA-256", blockBits: 512, byteLen: 32 };
     if (a.lower === "sha-384") return { id: HASH_SHA384, name: "SHA-384", blockBits: 1024, byteLen: 48 };
     if (a.lower === "sha-512") return { id: HASH_SHA512, name: "SHA-512", blockBits: 1024, byteLen: 64 };
+    if (allowSha3) {
+      if (a.lower === "sha3-256") return { id: HASH_SHA3_256, name: "SHA3-256", blockBits: 1088, byteLen: 32 };
+      if (a.lower === "sha3-384") return { id: HASH_SHA3_384, name: "SHA3-384", blockBits: 832, byteLen: 48 };
+      if (a.lower === "sha3-512") return { id: HASH_SHA3_512, name: "SHA3-512", blockBits: 576, byteLen: 64 };
+    }
     throw domErr("NotSupportedError", "Unrecognized hash algorithm: " + a.name);
   }
 
@@ -448,6 +477,9 @@
     if (id === HASH_SHA256) return { id: HASH_SHA256, name: "SHA-256", blockBits: 512, byteLen: 32 };
     if (id === HASH_SHA384) return { id: HASH_SHA384, name: "SHA-384", blockBits: 1024, byteLen: 48 };
     if (id === HASH_SHA512) return { id: HASH_SHA512, name: "SHA-512", blockBits: 1024, byteLen: 64 };
+    if (id === HASH_SHA3_256) return { id: HASH_SHA3_256, name: "SHA3-256", blockBits: 1088, byteLen: 32 };
+    if (id === HASH_SHA3_384) return { id: HASH_SHA3_384, name: "SHA3-384", blockBits: 832, byteLen: 48 };
+    if (id === HASH_SHA3_512) return { id: HASH_SHA3_512, name: "SHA3-512", blockBits: 576, byteLen: 64 };
     throw domErr("NotSupportedError", "Unrecognized hash id");
   }
 
@@ -472,6 +504,9 @@
     if (lower === "aes-ctr") return "AES-CTR";
     if (lower === "aes-gcm") return "AES-GCM";
     if (lower === "aes-kw") return "AES-KW";
+    if (lower === "chacha20-poly1305") return "ChaCha20-Poly1305";
+    if (lower === "kmac128") return "KMAC128";
+    if (lower === "kmac256") return "KMAC256";
     if (lower === "rsassa-pkcs1-v1_5") return "RSASSA-PKCS1-v1_5";
     if (lower === "rsa-pss") return "RSA-PSS";
     if (lower === "rsa-oaep") return "RSA-OAEP";
@@ -479,13 +514,34 @@
     if (lower === "ecdh") return "ECDH";
     if (lower === "ed25519") return "Ed25519";
     if (lower === "x25519") return "X25519";
+    if (lower === "ed448") return "Ed448";
+    if (lower === "x448") return "X448";
     if (lower === "hkdf") return "HKDF";
     if (lower === "pbkdf2") return "PBKDF2";
+    if (lower === "argon2d") return "Argon2d";
+    if (lower === "argon2i") return "Argon2i";
+    if (lower === "argon2id") return "Argon2id";
+    if (lower === "cshake128") return "cSHAKE128";
+    if (lower === "cshake256") return "cSHAKE256";
     return "";
   }
 
   function isAesAlg(name: string): boolean {
     return name === "AES-CBC" || name === "AES-CTR" || name === "AES-GCM" || name === "AES-KW";
+  }
+
+  function isKmacAlg(name: string): boolean {
+    return name === "KMAC128" || name === "KMAC256";
+  }
+
+  function isArgon2Alg(name: string): boolean {
+    return name === "Argon2d" || name === "Argon2i" || name === "Argon2id";
+  }
+
+  function argon2TypeId(name: string): number {
+    if (name === "Argon2d") return ARGON2_TYPE_D;
+    if (name === "Argon2i") return ARGON2_TYPE_I;
+    return ARGON2_TYPE_ID;
   }
 
   function isRsaAlg(name: string): boolean {
@@ -497,7 +553,51 @@
   }
 
   function isOkpAlg(name: string): boolean {
-    return name === "Ed25519" || name === "X25519";
+    return name === "Ed25519" || name === "X25519" || name === "Ed448" || name === "X448";
+  }
+
+  function isOkp448Alg(name: string): boolean {
+    return name === "Ed448" || name === "X448";
+  }
+
+  function okpAlgId(name: string): number {
+    if (name === "Ed25519") return ALG_ED25519_ID;
+    if (name === "X25519") return ALG_X25519_ID;
+    if (name === "Ed448") return ALG_ED448_ID;
+    return ALG_X448_ID;
+  }
+
+  function okpCrvId(name: string): number {
+    if (name === "Ed25519") return CRV_ED25519;
+    if (name === "X25519") return CRV_X25519;
+    if (name === "Ed448") return CRV_ED448;
+    return CRV_X448;
+  }
+
+  function okpKeyBytes(name: string): number {
+    if (name === "Ed448") return 57;
+    if (name === "X448") return 56;
+    return 32;
+  }
+
+  function isValidKeyFormat(fmt: string): boolean {
+    return (
+      fmt === "raw" ||
+      fmt === "spki" ||
+      fmt === "pkcs8" ||
+      fmt === "jwk" ||
+      fmt === "raw-public" ||
+      fmt === "raw-secret" ||
+      fmt === "raw-seed"
+    );
+  }
+
+  function isLegacyRawOrSecret(fmt: string): boolean {
+    return fmt === "raw" || fmt === "raw-secret";
+  }
+
+  function isRawOrPublic(fmt: string): boolean {
+    return fmt === "raw" || fmt === "raw-public";
   }
 
   function parseUsageName(s: string): number {
@@ -535,8 +635,8 @@
   }
 
   function allowedUsagesFor(algName: string, keyType: string): number {
-    if (algName === "HMAC") return keyType === "secret" ? USE_SIGN | USE_VERIFY : 0;
-    if (algName === "AES-CBC" || algName === "AES-CTR" || algName === "AES-GCM") {
+    if (algName === "HMAC" || isKmacAlg(algName)) return keyType === "secret" ? USE_SIGN | USE_VERIFY : 0;
+    if (algName === "AES-CBC" || algName === "AES-CTR" || algName === "AES-GCM" || algName === "ChaCha20-Poly1305") {
       return keyType === "secret" ? USE_ENCRYPT | USE_DECRYPT | USE_WRAP_KEY | USE_UNWRAP_KEY : 0;
     }
     if (algName === "AES-KW") {
@@ -552,13 +652,13 @@
           ? USE_DECRYPT | USE_UNWRAP_KEY
           : 0;
     }
-    if (algName === "ECDH" || algName === "X25519") {
+    if (algName === "ECDH" || algName === "X25519" || algName === "X448") {
       return keyType === "private" ? USE_DERIVE_KEY | USE_DERIVE_BITS : 0;
     }
-    if (algName === "Ed25519") {
+    if (algName === "Ed25519" || algName === "Ed448") {
       return keyType === "private" ? USE_SIGN : keyType === "public" ? USE_VERIFY : 0;
     }
-    if (algName === "HKDF" || algName === "PBKDF2") {
+    if (algName === "HKDF" || algName === "PBKDF2" || isArgon2Alg(algName)) {
       return keyType === "secret" ? USE_DERIVE_KEY | USE_DERIVE_BITS : 0;
     }
     return 0;
@@ -607,7 +707,7 @@
         length: spec.length,
       };
     }
-    if (isAesAlg(name)) {
+    if (isAesAlg(name) || isKmacAlg(name)) {
       return { name, length: spec.length };
     }
     if (isRsaAlg(name)) {
@@ -641,11 +741,17 @@
       if (spec.hashId === HASH_SHA256) return "HS256";
       if (spec.hashId === HASH_SHA384) return "HS384";
       if (spec.hashId === HASH_SHA512) return "HS512";
+      if (spec.hashId === HASH_SHA3_256) return "HS3-256";
+      if (spec.hashId === HASH_SHA3_384) return "HS3-384";
+      if (spec.hashId === HASH_SHA3_512) return "HS3-512";
     }
     if (n === "AES-CBC") return "A" + spec.length + "CBC";
     if (n === "AES-CTR") return "A" + spec.length + "CTR";
     if (n === "AES-GCM") return "A" + spec.length + "GCM";
     if (n === "AES-KW") return "A" + spec.length + "KW";
+    if (n === "ChaCha20-Poly1305") return "C20P";
+    if (n === "KMAC128") return "K128";
+    if (n === "KMAC256") return "K256";
     if (n === "RSASSA-PKCS1-v1_5") {
       if (spec.hashId === HASH_SHA1) return "RS1";
       if (spec.hashId === HASH_SHA256) return "RS256";
@@ -670,6 +776,7 @@
       if (spec.curveId === CRV_P521) return "ES512";
     }
     if (n === "Ed25519") return "Ed25519";
+    if (n === "Ed448") return "Ed448";
     return "";
   }
 
@@ -677,14 +784,23 @@
     if (useStr === "sig") {
       return (
         algName === "HMAC" ||
+        isKmacAlg(algName) ||
         algName === "RSASSA-PKCS1-v1_5" ||
         algName === "RSA-PSS" ||
         algName === "ECDSA" ||
-        algName === "Ed25519"
+        algName === "Ed25519" ||
+        algName === "Ed448"
       );
     }
     if (useStr === "enc") {
-      return isAesAlg(algName) || algName === "RSA-OAEP" || algName === "ECDH" || algName === "X25519";
+      return (
+        isAesAlg(algName) ||
+        algName === "ChaCha20-Poly1305" ||
+        algName === "RSA-OAEP" ||
+        algName === "ECDH" ||
+        algName === "X25519" ||
+        algName === "X448"
+      );
     }
     void keyType;
     return false;
@@ -812,7 +928,11 @@
   ): void {
     const expAlg = expectedJwkAlg(spec);
     if (parsed.algStr !== null && expAlg !== "" && parsed.algStr !== expAlg) {
-      if (!(spec.name === "Ed25519" && parsed.algStr === "EdDSA")) {
+      const okAlias =
+        ((spec.name === "Ed25519" || spec.name === "Ed448") && parsed.algStr === "EdDSA") ||
+        (spec.name === "KMAC128" && parsed.algStr === "KMAC128") ||
+        (spec.name === "KMAC256" && parsed.algStr === "KMAC256");
+      if (!okAlias) {
         throw domErr("DataError", "JWK 'alg' member does not match algorithm.");
       }
     }
@@ -956,6 +1076,60 @@
     throw domErr("NotSupportedError", "Unsupported AES algorithm.");
   }
 
+  function readChachaParams(a: any): { iv: Uint8Array; aad: Uint8Array } {
+    if (!a.obj) {
+      throw new _TypeError("ChaCha20Poly1305Params must be an object.");
+    }
+    const iv = readBufferSource(a.obj.iv, "ChaCha20Poly1305Params.iv");
+    if (iv.length !== 12) {
+      throw domErr("OperationError", "ChaCha20-Poly1305 iv must be 12 bytes.");
+    }
+    const aad =
+      a.obj.additionalData !== undefined
+        ? readBufferSource(a.obj.additionalData, "ChaCha20Poly1305Params.additionalData")
+        : new _Uint8Array(0);
+    if (a.obj.tagLength !== undefined) {
+      const tagBits = toWebIDLUint(a.obj.tagLength, 8, true);
+      if (tagBits !== 128) {
+        throw domErr("OperationError", "ChaCha20-Poly1305 tagLength must be 128.");
+      }
+    }
+    return { iv, aad };
+  }
+
+  function readKmacParams(a: any): { outBytes: number; custom: Uint8Array } {
+    if (!a.obj || a.obj.length === undefined) {
+      // Fall through to check outputLength (WebCrypto modern-algos uses `outputLength` or `length`).
+    }
+    if (!a.obj) {
+      throw new _TypeError("KmacParams must be an object.");
+    }
+    const rawLen = a.obj.outputLength !== undefined ? a.obj.outputLength : a.obj.length;
+    if (rawLen === undefined) {
+      throw new _TypeError("KmacParams requires outputLength.");
+    }
+    const outBits = toWebIDLUint(rawLen, 32, true);
+    if ((outBits & 7) !== 0) {
+      throw domErr("OperationError", "KMAC outputLength must be a multiple of 8 bits.");
+    }
+    const custom =
+      a.obj.customization !== undefined
+        ? readBufferSource(a.obj.customization, "KmacParams.customization")
+        : new _Uint8Array(0);
+    return { outBytes: outBits / 8, custom };
+  }
+
+  function readEd448Context(a: any): Uint8Array {
+    if (!a.obj || a.obj.context === undefined) {
+      return new _Uint8Array(0);
+    }
+    const ctx = readBufferSource(a.obj.context, "Ed448Params.context");
+    if (ctx.length > 255) {
+      throw domErr("OperationError", "Ed448 context length must not exceed 255 bytes.");
+    }
+    return ctx;
+  }
+
   function normDerivedKeyAlg(derivedAlg: any): { algName: string; spec: any } {
     const a = parseAlgName(derivedAlg);
     const canon = normCanonicalAlgName(a.lower);
@@ -965,19 +1139,55 @@
       checkAesLength(len);
       return { algName: canon, spec: { name: canon, length: len } };
     }
+    if (canon === "ChaCha20-Poly1305") {
+      return { algName: canon, spec: { name: canon, length: 256 } };
+    }
     if (canon === "HMAC") {
       if (!a.obj) throw new _TypeError("HMAC derived key algorithm requires hash.");
-      const h = normHash(a.obj.hash);
+      const h = normHash(a.obj.hash, true);
       const len = a.obj.length !== undefined ? toWebIDLUint(a.obj.length, 32, true) : h.blockBits;
       if (len === 0) throw domErr("OperationError", "HMAC key length must be > 0.");
       return { algName: "HMAC", spec: { name: "HMAC", hashId: h.id, length: len } };
+    }
+    if (isKmacAlg(canon)) {
+      const defLen = canon === "KMAC128" ? 128 : 256;
+      const len = a.obj && a.obj.length !== undefined ? toWebIDLUint(a.obj.length, 32, true) : defLen;
+      if (len === 0) throw domErr("OperationError", canon + " key length must be > 0.");
+      return { algName: canon, spec: { name: canon, length: len } };
     }
     throw domErr("NotSupportedError", "Unsupported derivedKeyAlgorithm: " + a.name);
   }
 
   // ---- SubtleCrypto core operations ----
   function subtleDigest(algorithm: any, data: any): ArrayBuffer {
-    const h = normHash(algorithm);
+    const a = parseAlgName(algorithm);
+    if (a.lower === "cshake128" || a.lower === "cshake256") {
+      if (!a.obj) throw new _TypeError("CShakeParams must be an object.");
+      const rawOutLen = a.obj.outputLength !== undefined ? a.obj.outputLength : a.obj.length;
+      if (rawOutLen === undefined) {
+        throw new _TypeError("CShakeParams requires outputLength.");
+      }
+      const outBits = toWebIDLUint(rawOutLen, 32, true);
+      if ((outBits & 7) !== 0) {
+        throw domErr("OperationError", "cSHAKE outputLength must be a multiple of 8 bits.");
+      }
+      const fnName =
+        a.obj.functionName !== undefined
+          ? readBufferSource(a.obj.functionName, "CShakeParams.functionName")
+          : new _Uint8Array(0);
+      const custom =
+        a.obj.customization !== undefined
+          ? readBufferSource(a.obj.customization, "CShakeParams.customization")
+          : new _Uint8Array(0);
+      const buf = readBufferSource(data, "data");
+      const outBytes = outBits / 8;
+      if (outBytes === 0) return new _ArrayBuffer(0);
+      const is256 = a.lower === "cshake256" ? 1 : 0;
+      return toArrayBuffer(
+        dispatch(OP_CSHAKE, packReq([is256, outBytes], [fnName, custom, buf]), "cSHAKE digest failed")
+      );
+    }
+    const h = normHash(a.obj || a.name, true);
     const buf = readBufferSource(data, "data");
     const out = dispatch(OP_DIGEST, packReq([h.id], [buf]), "digest failed");
     return toArrayBuffer(out);
@@ -987,7 +1197,13 @@
     const a = parseAlgName(algorithm);
     const kst = requireCryptoKey(key, "key");
     const canon = normCanonicalAlgName(a.lower);
-    if (canon !== "AES-GCM" && canon !== "AES-CBC" && canon !== "AES-CTR" && canon !== "RSA-OAEP") {
+    if (
+      canon !== "AES-GCM" &&
+      canon !== "AES-CBC" &&
+      canon !== "AES-CTR" &&
+      canon !== "ChaCha20-Poly1305" &&
+      canon !== "RSA-OAEP"
+    ) {
       throw domErr("NotSupportedError", "Algorithm does not support encrypt: " + a.name);
     }
     requireKeyAlg(kst, canon);
@@ -1012,6 +1228,12 @@
         dispatch(OP_AES_CTR_CRYPT, packReq([p.ctrBits], [kst.material, p.iv, pt]), "AES-CTR encrypt failed")
       );
     }
+    if (canon === "ChaCha20-Poly1305") {
+      const p = readChachaParams(a);
+      return toArrayBuffer(
+        dispatch(OP_CHACHA20_POLY1305_ENC, packReq([], [kst.material, p.iv, p.aad, pt]), "ChaCha20-Poly1305 encrypt failed")
+      );
+    }
     const label =
       a.obj && a.obj.label !== undefined ? readBufferSource(a.obj.label, "RsaOaepParams.label") : new _Uint8Array(0);
     return toArrayBuffer(
@@ -1027,7 +1249,13 @@
     const a = parseAlgName(algorithm);
     const kst = requireCryptoKey(key, "key");
     const canon = normCanonicalAlgName(a.lower);
-    if (canon !== "AES-GCM" && canon !== "AES-CBC" && canon !== "AES-CTR" && canon !== "RSA-OAEP") {
+    if (
+      canon !== "AES-GCM" &&
+      canon !== "AES-CBC" &&
+      canon !== "AES-CTR" &&
+      canon !== "ChaCha20-Poly1305" &&
+      canon !== "RSA-OAEP"
+    ) {
       throw domErr("NotSupportedError", "Algorithm does not support decrypt: " + a.name);
     }
     requireKeyAlg(kst, canon);
@@ -1052,6 +1280,12 @@
         dispatch(OP_AES_CTR_CRYPT, packReq([p.ctrBits], [kst.material, p.iv, ct]), "AES-CTR decrypt failed")
       );
     }
+    if (canon === "ChaCha20-Poly1305") {
+      const p = readChachaParams(a);
+      return toArrayBuffer(
+        dispatch(OP_CHACHA20_POLY1305_DEC, packReq([], [kst.material, p.iv, p.aad, ct]), "ChaCha20-Poly1305 decrypt failed")
+      );
+    }
     const label =
       a.obj && a.obj.label !== undefined ? readBufferSource(a.obj.label, "RsaOaepParams.label") : new _Uint8Array(0);
     return toArrayBuffer(
@@ -1069,10 +1303,12 @@
     const canon = normCanonicalAlgName(a.lower);
     if (
       canon !== "HMAC" &&
+      !isKmacAlg(canon) &&
       canon !== "RSASSA-PKCS1-v1_5" &&
       canon !== "RSA-PSS" &&
       canon !== "ECDSA" &&
-      canon !== "Ed25519"
+      canon !== "Ed25519" &&
+      canon !== "Ed448"
     ) {
       throw domErr("NotSupportedError", "Algorithm does not support sign: " + a.name);
     }
@@ -1083,6 +1319,14 @@
     if (canon === "HMAC") {
       return toArrayBuffer(
         dispatch(OP_HMAC_SIGN, packReq([kst.algSpec.hashId], [kst.material, msg]), "HMAC sign failed")
+      );
+    }
+    if (isKmacAlg(canon)) {
+      const p = readKmacParams(a);
+      const is256 = canon === "KMAC256" ? 1 : 0;
+      if (p.outBytes === 0) return new _ArrayBuffer(0);
+      return toArrayBuffer(
+        dispatch(OP_KMAC_SIGN, packReq([is256, p.outBytes], [kst.material, p.custom, msg]), canon + " sign failed")
       );
     }
     if (canon === "RSASSA-PKCS1-v1_5") {
@@ -1109,10 +1353,14 @@
     }
     if (canon === "ECDSA") {
       if (!a.obj) throw new _TypeError("EcdsaParams requires hash.");
-      const h = normHash(a.obj.hash);
+      const h = normHash(a.obj.hash, false);
       return toArrayBuffer(
         dispatch(OP_EC_SIGN, packReq([kst.algSpec.curveId, h.id], [kst.material, msg]), "ECDSA sign failed")
       );
+    }
+    if (canon === "Ed448") {
+      const ctx = readEd448Context(a);
+      return toArrayBuffer(dispatch(OP_ED448_SIGN, packReq([], [kst.material, ctx, msg]), "Ed448 sign failed"));
     }
     return toArrayBuffer(dispatch(OP_ED25519_SIGN, packReq([], [kst.material, msg]), "Ed25519 sign failed"));
   }
@@ -1123,10 +1371,12 @@
     const canon = normCanonicalAlgName(a.lower);
     if (
       canon !== "HMAC" &&
+      !isKmacAlg(canon) &&
       canon !== "RSASSA-PKCS1-v1_5" &&
       canon !== "RSA-PSS" &&
       canon !== "ECDSA" &&
-      canon !== "Ed25519"
+      canon !== "Ed25519" &&
+      canon !== "Ed448"
     ) {
       throw domErr("NotSupportedError", "Algorithm does not support verify: " + a.name);
     }
@@ -1138,6 +1388,10 @@
     let res: Uint8Array;
     if (canon === "HMAC") {
       res = dispatch(OP_HMAC_VERIFY, packReq([kst.algSpec.hashId], [kst.material, sig, msg]), "HMAC verify failed");
+    } else if (isKmacAlg(canon)) {
+      const p = readKmacParams(a);
+      const is256 = canon === "KMAC256" ? 1 : 0;
+      res = dispatch(OP_KMAC_VERIFY, packReq([is256, p.outBytes], [kst.material, p.custom, sig, msg]), canon + " verify failed");
     } else if (canon === "RSASSA-PKCS1-v1_5") {
       res = dispatch(
         OP_RSA_VERIFY,
@@ -1156,12 +1410,15 @@
       );
     } else if (canon === "ECDSA") {
       if (!a.obj) throw new _TypeError("EcdsaParams requires hash.");
-      const h = normHash(a.obj.hash);
+      const h = normHash(a.obj.hash, false);
       res = dispatch(
         OP_EC_VERIFY,
         packReq([kst.algSpec.curveId, h.id], [kst.material, sig, msg]),
         "ECDSA verify failed"
       );
+    } else if (canon === "Ed448") {
+      const ctx = readEd448Context(a);
+      res = dispatch(OP_ED448_VERIFY, packReq([], [kst.material, ctx, sig, msg]), "Ed448 verify failed");
     } else {
       res = dispatch(OP_ED25519_VERIFY, packReq([], [kst.material, sig, msg]), "Ed25519 verify failed");
     }
@@ -1172,7 +1429,7 @@
     const a = parseAlgName(algorithm);
     const kst = requireCryptoKey(baseKey, "baseKey");
     const canon = normCanonicalAlgName(a.lower);
-    if (canon !== "ECDH" && canon !== "X25519" && canon !== "HKDF" && canon !== "PBKDF2") {
+    if (canon !== "ECDH" && canon !== "X25519" && canon !== "X448" && canon !== "HKDF" && canon !== "PBKDF2" && !isArgon2Alg(canon)) {
       throw domErr("NotSupportedError", "Algorithm does not support deriveBits: " + a.name);
     }
     requireKeyAlg(kst, canon);
@@ -1211,18 +1468,20 @@
       return sliced;
     }
 
-    if (canon === "X25519") {
+    if (canon === "X25519" || canon === "X448") {
       if (!a.obj) throw new _TypeError("EcdhKeyDeriveParams requires public key.");
       const pubSt = requireCryptoKey(a.obj.public, "public");
       if (pubSt.type !== "public") {
-        throw domErr("InvalidAccessError", "X25519 public key must be of type 'public'.");
+        throw domErr("InvalidAccessError", canon + " public key must be of type 'public'.");
       }
-      requireKeyAlg(pubSt, "X25519");
+      requireKeyAlg(pubSt, canon);
+      const maxBits = canon === "X448" ? 448 : 256;
       if (hasLen && reqBits === 0) return new _Uint8Array(0);
-      if (hasLen && reqBits > 256) {
-        throw domErr("OperationError", "Requested X25519 bits exceed 256.");
+      if (hasLen && reqBits > maxBits) {
+        throw domErr("OperationError", "Requested " + canon + " bits exceed " + maxBits + ".");
       }
-      const full = dispatch(OP_X25519_DERIVE, packReq([], [kst.material, pubSt.material]), "X25519 deriveBits failed");
+      const op = canon === "X448" ? OP_X448_DERIVE : OP_X25519_DERIVE;
+      const full = dispatch(op, packReq([], [kst.material, pubSt.material]), canon + " deriveBits failed");
       if (!hasLen) return full;
       const outBytes = _mathCeil(reqBits / 8);
       const sliced = copySlice(full, 0, outBytes);
@@ -1237,7 +1496,7 @@
       if (!hasLen) throw domErr("OperationError", "HKDF deriveBits requires non-null length.");
       if ((reqBits & 7) !== 0) throw domErr("OperationError", "HKDF length must be a multiple of 8.");
       if (!a.obj) throw new _TypeError("HkdfParams must be an object.");
-      const h = normHash(a.obj.hash);
+      const h = normHash(a.obj.hash, true);
       const salt = readBufferSource(a.obj.salt, "HkdfParams.salt");
       const info = readBufferSource(a.obj.info, "HkdfParams.info");
       if (reqBits === 0) return new _Uint8Array(0);
@@ -1248,11 +1507,36 @@
       );
     }
 
+    if (isArgon2Alg(canon)) {
+      if (!hasLen) throw domErr("OperationError", canon + " deriveBits requires non-null length.");
+      if ((reqBits & 7) !== 0) throw domErr("OperationError", canon + " length must be a multiple of 8.");
+      if (reqBits < 32) throw domErr("OperationError", canon + " length must be at least 32 bits.");
+      if (!a.obj) throw new _TypeError("Argon2Params must be an object.");
+      const nonce = readBufferSource(a.obj.nonce, "Argon2Params.nonce");
+      const parallelism = toWebIDLUint(a.obj.parallelism, 32, true);
+      const memory = toWebIDLUint(a.obj.memory, 32, true);
+      const passes = toWebIDLUint(a.obj.passes, 32, true);
+      const version = a.obj.version !== undefined ? toWebIDLUint(a.obj.version, 8, true) : ARGON2_VERSION_13;
+      const secret =
+        a.obj.secretValue !== undefined
+          ? readBufferSource(a.obj.secretValue, "Argon2Params.secretValue")
+          : new _Uint8Array(0);
+      const aad =
+        a.obj.associatedData !== undefined
+          ? readBufferSource(a.obj.associatedData, "Argon2Params.associatedData")
+          : new _Uint8Array(0);
+      return dispatch(
+        OP_ARGON2_DERIVE,
+        packReq([argon2TypeId(canon), version, parallelism, memory, passes, reqBits / 8], [kst.material, nonce, secret, aad]),
+        canon + " deriveBits failed"
+      );
+    }
+
     // PBKDF2
     if (!hasLen) throw domErr("OperationError", "PBKDF2 deriveBits requires non-null length.");
     if ((reqBits & 7) !== 0) throw domErr("OperationError", "PBKDF2 length must be a multiple of 8.");
     if (!a.obj) throw new _TypeError("Pbkdf2Params must be an object.");
-    const h = normHash(a.obj.hash);
+    const h = normHash(a.obj.hash, false);
     const salt = readBufferSource(a.obj.salt, "Pbkdf2Params.salt");
     const iterations = toWebIDLUint(a.obj.iterations, 32, false);
     if (iterations === 0) throw domErr("OperationError", "PBKDF2 iterations must be > 0.");
@@ -1272,13 +1556,29 @@
 
     if (canon === "HMAC") {
       if (!a.obj) throw new _TypeError("HmacKeyGenParams requires hash.");
-      const h = normHash(a.obj.hash);
+      const h = normHash(a.obj.hash, true);
       const lenBits = a.obj.length !== undefined ? toWebIDLUint(a.obj.length, 32, true) : h.blockBits;
       if (lenBits === 0) throw domErr("OperationError", "HMAC key length must be > 0.");
       validateUsages("HMAC", "secret", mask, false);
       const byteLen = _mathCeil(lenBits / 8);
       const raw = dispatch(OP_RAND_BYTES, packReq([byteLen], []), "CSPRNG failure");
       return createCryptoKey("secret", ext, { name: "HMAC", hashId: h.id, length: lenBits }, mask, raw);
+    }
+
+    if (isKmacAlg(canon)) {
+      const defLen = canon === "KMAC128" ? 128 : 256;
+      const lenBits = a.obj && a.obj.length !== undefined ? toWebIDLUint(a.obj.length, 32, true) : defLen;
+      if (lenBits === 0) throw domErr("OperationError", canon + " key length must be > 0.");
+      validateUsages(canon, "secret", mask, false);
+      const byteLen = _mathCeil(lenBits / 8);
+      const raw = dispatch(OP_RAND_BYTES, packReq([byteLen], []), "CSPRNG failure");
+      return createCryptoKey("secret", ext, { name: canon, length: lenBits }, mask, raw);
+    }
+
+    if (canon === "ChaCha20-Poly1305") {
+      validateUsages(canon, "secret", mask, false);
+      const raw = dispatch(OP_RAND_BYTES, packReq([32], []), "CSPRNG failure");
+      return createCryptoKey("secret", ext, { name: canon }, mask, raw);
     }
 
     if (isAesAlg(canon)) {
@@ -1292,7 +1592,7 @@
 
     if (isRsaAlg(canon)) {
       if (!a.obj) throw new _TypeError("RsaHashedKeyGenParams must be an object.");
-      const h = normHash(a.obj.hash);
+      const h = normHash(a.obj.hash, false);
       const me = checkRsaModExp(a.obj);
       const privAllowed = canon === "RSA-OAEP" ? USE_DECRYPT | USE_UNWRAP_KEY : USE_SIGN;
       const pubAllowed = canon === "RSA-OAEP" ? USE_ENCRYPT | USE_WRAP_KEY : USE_VERIFY;
@@ -1334,18 +1634,21 @@
     }
 
     if (isOkpAlg(canon)) {
-      const privAllowed = canon === "Ed25519" ? USE_SIGN : USE_DERIVE_KEY | USE_DERIVE_BITS;
-      const pubAllowed = canon === "Ed25519" ? USE_VERIFY : 0;
+      const isSign = canon === "Ed25519" || canon === "Ed448";
+      const privAllowed = isSign ? USE_SIGN : USE_DERIVE_KEY | USE_DERIVE_BITS;
+      const pubAllowed = isSign ? USE_VERIFY : 0;
       if ((mask & ~(privAllowed | pubAllowed)) !== 0) {
         throw domErr("SyntaxError", "Invalid key usages for " + canon + " key generation.");
       }
       if ((mask & privAllowed) === 0) {
         throw domErr("SyntaxError", "Usages cannot be empty for " + canon + " private key.");
       }
-      const isX = canon === "X25519" ? 1 : 0;
-      const pair = dispatch(OP_OKP_GEN, packReq([isX], []), canon + " key generation failed");
-      const pubBytes = copySlice(pair, 0, 32);
-      const privBytes = copySlice(pair, 32, 64);
+      const klen = okpKeyBytes(canon);
+      const isX = canon === "X25519" || canon === "X448" ? 1 : 0;
+      const genOp = isOkp448Alg(canon) ? OP_OKP448_GEN : OP_OKP_GEN;
+      const pair = dispatch(genOp, packReq([isX], []), canon + " key generation failed");
+      const pubBytes = copySlice(pair, 0, klen);
+      const privBytes = copySlice(pair, klen, klen * 2);
       const spec = { name: canon };
       return {
         publicKey: createCryptoKey("public", true, spec, mask & pubAllowed, pubBytes),
@@ -1358,13 +1661,33 @@
 
   function subtleImportKey(format: any, keyData: any, algorithm: any, extractable: any, keyUsages: any): any {
     const fmt = _toWebIDLString(format);
-    if (fmt !== "raw" && fmt !== "spki" && fmt !== "pkcs8" && fmt !== "jwk") {
+    if (!isValidKeyFormat(fmt)) {
       throw new _TypeError("Invalid key format: " + fmt);
     }
+    // Per spec, normalize algorithm BEFORE reading keyData bytes (runs any getters first).
     const a = parseAlgName(algorithm);
     const canon = normCanonicalAlgName(a.lower);
     const ext = toWebIDLBool(extractable);
     const mask = parseUsagesSeq(keyUsages);
+
+    // Pre-validate format-agnostic algorithm params before copying keyData.
+    let preHash: any = null;
+    let preHmacLen: number | undefined = undefined;
+    let preKmacLen: number | undefined = undefined;
+    let preCurve: any = null;
+    if (canon === "HMAC") {
+      if (!a.obj) throw new _TypeError("HmacImportParams requires hash.");
+      preHash = normHash(a.obj.hash, true);
+      if (a.obj.length !== undefined) preHmacLen = toWebIDLUint(a.obj.length, 32, true);
+    } else if (isKmacAlg(canon)) {
+      if (a.obj && a.obj.length !== undefined) preKmacLen = toWebIDLUint(a.obj.length, 32, true);
+    } else if (isRsaAlg(canon)) {
+      if (!a.obj) throw new _TypeError("RsaHashedImportParams requires hash.");
+      preHash = normHash(a.obj.hash, false);
+    } else if (isEcAlg(canon)) {
+      if (!a.obj) throw new _TypeError("EcKeyImportParams requires namedCurve.");
+      preCurve = normCurve(a.obj.namedCurve);
+    }
 
     let rawBytes: Uint8Array | null = null;
     let jwkParsed: any = null;
@@ -1381,10 +1704,9 @@
 
     if (canon === "HMAC") {
       validateUsages("HMAC", "secret", mask, false);
-      if (!a.obj) throw new _TypeError("HmacImportParams requires hash.");
-      const h = normHash(a.obj.hash);
+      const h = preHash;
       let kBytes: Uint8Array;
-      if (fmt === "raw") {
+      if (isLegacyRawOrSecret(fmt)) {
         kBytes = rawBytes as Uint8Array;
       } else if (fmt === "jwk") {
         if (jwkParsed.kty !== KTY_OCT) throw domErr("DataError", "HMAC JWK must have kty 'oct'.");
@@ -1395,7 +1717,7 @@
       } else {
         throw domErr("NotSupportedError", "Unsupported format for HMAC importKey.");
       }
-      const lengthBits = a.obj.length !== undefined ? toWebIDLUint(a.obj.length, 32, true) : kBytes.length * 8;
+      const lengthBits = preHmacLen !== undefined ? preHmacLen : kBytes.length * 8;
       if (lengthBits === 0) throw domErr("DataError", "HMAC key length cannot be 0.");
       if (lengthBits > kBytes.length * 8 || lengthBits <= (kBytes.length - 1) * 8) {
         throw domErr("DataError", "HMAC length parameter does not match key data length.");
@@ -1403,10 +1725,52 @@
       return createCryptoKey("secret", ext, { name: "HMAC", hashId: h.id, length: lengthBits }, mask, kBytes);
     }
 
+    if (isKmacAlg(canon)) {
+      validateUsages(canon, "secret", mask, false);
+      let kBytes: Uint8Array;
+      if (isLegacyRawOrSecret(fmt)) {
+        kBytes = rawBytes as Uint8Array;
+      } else if (fmt === "jwk") {
+        if (jwkParsed.kty !== KTY_OCT) throw domErr("DataError", canon + " JWK must have kty 'oct'.");
+        const k = findJwkField(jwkParsed.fields, JWK_F_K);
+        if (!k) throw domErr("DataError", canon + " JWK missing 'k'.");
+        validateJwkMeta(jwkParsed, { name: canon }, "secret", ext, mask);
+        kBytes = k;
+      } else {
+        throw domErr("NotSupportedError", "Unsupported format for " + canon + " importKey.");
+      }
+      const lengthBits = preKmacLen !== undefined ? preKmacLen : kBytes.length * 8;
+      if (preKmacLen !== undefined && (lengthBits === 0 || lengthBits > kBytes.length * 8 || lengthBits <= (kBytes.length - 1) * 8)) {
+        throw domErr("DataError", canon + " length parameter does not match key data length.");
+      }
+      return createCryptoKey("secret", ext, { name: canon, length: lengthBits }, mask, kBytes);
+    }
+
+    if (canon === "ChaCha20-Poly1305") {
+      validateUsages(canon, "secret", mask, false);
+      let kBytes: Uint8Array;
+      if (isLegacyRawOrSecret(fmt)) {
+        kBytes = rawBytes as Uint8Array;
+      } else if (fmt === "jwk") {
+        if (jwkParsed.kty !== KTY_OCT) throw domErr("DataError", "ChaCha20-Poly1305 JWK must have kty 'oct'.");
+        const k = findJwkField(jwkParsed.fields, JWK_F_K);
+        if (!k) throw domErr("DataError", "ChaCha20-Poly1305 JWK missing 'k'.");
+        kBytes = k;
+      } else {
+        throw domErr("NotSupportedError", "Unsupported format for ChaCha20-Poly1305 importKey.");
+      }
+      if (kBytes.length !== 32) {
+        throw domErr("DataError", "ChaCha20-Poly1305 key must be 32 bytes.");
+      }
+      const spec = { name: canon };
+      if (fmt === "jwk") validateJwkMeta(jwkParsed, spec, "secret", ext, mask);
+      return createCryptoKey("secret", ext, spec, mask, kBytes);
+    }
+
     if (isAesAlg(canon)) {
       validateUsages(canon, "secret", mask, false);
       let kBytes: Uint8Array;
-      if (fmt === "raw") {
+      if (isLegacyRawOrSecret(fmt)) {
         kBytes = rawBytes as Uint8Array;
       } else if (fmt === "jwk") {
         if (jwkParsed.kty !== KTY_OCT) throw domErr("DataError", "AES JWK must have kty 'oct'.");
@@ -1423,16 +1787,21 @@
       return createCryptoKey("secret", ext, spec, mask, kBytes);
     }
 
-    if (canon === "HKDF" || canon === "PBKDF2") {
-      if (fmt !== "raw") throw domErr("NotSupportedError", canon + " only supports 'raw' import.");
+    if (canon === "HKDF" || canon === "PBKDF2" || isArgon2Alg(canon)) {
+      if (isArgon2Alg(canon)) {
+        if (fmt !== "raw-secret" && fmt !== "raw") {
+          throw domErr("NotSupportedError", canon + " only supports 'raw-secret' import.");
+        }
+      } else if (!isLegacyRawOrSecret(fmt)) {
+        throw domErr("NotSupportedError", canon + " only supports 'raw' import.");
+      }
       if (ext) throw domErr("SyntaxError", canon + " keys cannot be extractable.");
       validateUsages(canon, "secret", mask, false);
       return createCryptoKey("secret", false, { name: canon }, mask, rawBytes as Uint8Array);
     }
 
     if (isRsaAlg(canon)) {
-      if (!a.obj) throw new _TypeError("RsaHashedImportParams requires hash.");
-      const h = normHash(a.obj.hash);
+      const h = preHash;
       if (fmt === "spki") {
         validateUsages(canon, "public", mask, true);
         const info = dispatch(OP_RSA_SPKI_INFO, packReq([], [rawBytes as Uint8Array]), "Invalid RSA SPKI");
@@ -1469,10 +1838,9 @@
     }
 
     if (isEcAlg(canon)) {
-      if (!a.obj) throw new _TypeError("EcKeyImportParams requires namedCurve.");
-      const c = normCurve(a.obj.namedCurve);
+      const c = preCurve;
       const spec = { name: canon, curveId: c.id };
-      if (fmt === "raw") {
+      if (isRawOrPublic(fmt)) {
         validateUsages(canon, "public", mask, true);
         const spki = dispatch(OP_EC_IMPORT_RAW, packReq([c.id], [rawBytes as Uint8Array]), "Invalid EC raw key");
         return createCryptoKey("public", ext, spec, mask, spki);
@@ -1508,13 +1876,16 @@
     }
 
     if (isOkpAlg(canon)) {
-      const algId = canon === "Ed25519" ? ALG_ED25519_ID : ALG_X25519_ID;
-      const crvId = canon === "Ed25519" ? CRV_ED25519 : CRV_X25519;
+      const algId = okpAlgId(canon);
+      const crvId = okpCrvId(canon);
+      const klen = okpKeyBytes(canon);
+      const isX = canon === "X25519" || canon === "X448" ? 1 : 0;
+      const pubOp = isOkp448Alg(canon) ? OP_OKP448_PUB_FROM_PRIV : OP_OKP_PUB_FROM_PRIV;
       const spec = { name: canon };
-      if (fmt === "raw") {
+      if (isRawOrPublic(fmt)) {
         validateUsages(canon, "public", mask, true);
         const rb = rawBytes as Uint8Array;
-        if (rb.length !== 32) throw domErr("DataError", canon + " raw public key must be 32 bytes.");
+        if (rb.length !== klen) throw domErr("DataError", canon + " raw public key must be " + klen + " bytes.");
         return createCryptoKey("public", ext, spec, mask, rb);
       }
       if (fmt === "spki") {
@@ -1525,7 +1896,7 @@
       if (fmt === "pkcs8") {
         validateUsages(canon, "private", mask, false);
         const res = dispatch(OP_OKP_PARSE_PKCS8, packReq([algId], [rawBytes as Uint8Array]), "Invalid " + canon + " PKCS#8");
-        const privK = copySlice(res, 0, 32);
+        const privK = copySlice(res, 0, klen);
         return createCryptoKey("private", ext, spec, mask, privK);
       }
       if (fmt === "jwk") {
@@ -1536,17 +1907,13 @@
         validateUsages(canon, kType, mask, !jwkParsed.isPrivate);
         validateJwkMeta(jwkParsed, spec, kType, ext, mask);
         const x = findJwkField(jwkParsed.fields, JWK_F_X);
-        if (!x || x.length !== 32) throw domErr("DataError", canon + " JWK missing valid 'x'.");
+        if (!x || x.length !== klen) throw domErr("DataError", canon + " JWK missing valid 'x'.");
         if (jwkParsed.isPrivate) {
           const d = findJwkField(jwkParsed.fields, JWK_F_EC_D);
-          if (!d || d.length !== 32) throw domErr("DataError", canon + " JWK missing valid 'd'.");
-          const derivedPub = dispatch(
-            OP_OKP_PUB_FROM_PRIV,
-            packReq([canon === "X25519" ? 1 : 0], [d]),
-            canon + " invalid private key."
-          );
+          if (!d || d.length !== klen) throw domErr("DataError", canon + " JWK missing valid 'd'.");
+          const derivedPub = dispatch(pubOp, packReq([isX], [d]), canon + " invalid private key.");
           let diff = 0;
-          for (let i = 0; i < 32; i++) {
+          for (let i = 0; i < klen; i++) {
             diff |= derivedPub[i] ^ x[i];
           }
           if (diff !== 0) {
@@ -1564,22 +1931,22 @@
 
   function subtleExportKey(format: any, key: any): any {
     const fmt = _toWebIDLString(format);
-    if (fmt !== "raw" && fmt !== "spki" && fmt !== "pkcs8" && fmt !== "jwk") {
+    if (!isValidKeyFormat(fmt)) {
       throw new _TypeError("Invalid key format: " + fmt);
     }
     const kst = requireCryptoKey(key, "key");
     const name = kst.algName;
 
     // Step 6 (NotSupportedError) MUST precede Step 7 (extractable InvalidAccessError).
-    if (name === "HKDF" || name === "PBKDF2") {
+    if (name === "HKDF" || name === "PBKDF2" || isArgon2Alg(name)) {
       throw domErr("NotSupportedError", name + " keys cannot be exported.");
     }
     if (!kst.extractable) {
       throw domErr("InvalidAccessError", "key is not extractable.");
     }
 
-    if (name === "HMAC" || isAesAlg(name)) {
-      if (fmt === "raw") return toArrayBuffer(kst.material);
+    if (name === "HMAC" || isAesAlg(name) || isKmacAlg(name) || name === "ChaCha20-Poly1305") {
+      if (isLegacyRawOrSecret(fmt)) return toArrayBuffer(kst.material);
       if (fmt === "jwk") {
         const packed = buildPackedJwk(
           KTY_OCT,
@@ -1626,7 +1993,7 @@
 
     if (isEcAlg(name)) {
       const crvId = kst.algSpec.curveId;
-      if (fmt === "raw") {
+      if (isRawOrPublic(fmt)) {
         if (kst.type !== "public") throw domErr("InvalidAccessError", "Cannot export private EC key as raw.");
         return toArrayBuffer(dispatch(OP_EC_EXPORT_RAW, packReq([crvId], [kst.material]), "EC raw export failed"));
       }
@@ -1659,9 +2026,11 @@
     }
 
     if (isOkpAlg(name)) {
-      const algId = name === "Ed25519" ? ALG_ED25519_ID : ALG_X25519_ID;
-      const crvId = name === "Ed25519" ? CRV_ED25519 : CRV_X25519;
-      if (fmt === "raw") {
+      const algId = okpAlgId(name);
+      const crvId = okpCrvId(name);
+      const isX = name === "X25519" || name === "X448" ? 1 : 0;
+      const pubOp = isOkp448Alg(name) ? OP_OKP448_PUB_FROM_PRIV : OP_OKP_PUB_FROM_PRIV;
+      if (isRawOrPublic(fmt)) {
         if (kst.type !== "public") throw domErr("InvalidAccessError", "Cannot export private " + name + " key as raw.");
         return toArrayBuffer(kst.material);
       }
@@ -1677,7 +2046,7 @@
         const isPriv = kst.type === "private";
         const fields: any[] = [];
         if (isPriv) {
-          const pub = dispatch(OP_OKP_PUB_FROM_PRIV, packReq([name === "X25519" ? 1 : 0], [kst.material]), name + " pub derivation failed");
+          const pub = dispatch(pubOp, packReq([isX], [kst.material]), name + " pub derivation failed");
           _arrPush(fields, [JWK_F_X, pub]);
           _arrPush(fields, [JWK_F_EC_D, kst.material]);
         } else {
@@ -1700,22 +2069,58 @@
     throw domErr("NotSupportedError", "Unsupported key algorithm for exportKey.");
   }
 
+  function subtleGetPublicKey(key: any, keyUsages: any): any {
+    const kst = requireCryptoKey(key, "key");
+    const mask = parseUsagesSeq(keyUsages);
+    const name = kst.algName;
+    if (kst.type === "secret") {
+      throw domErr("NotSupportedError", name + " does not support getPublicKey.");
+    }
+    if (kst.type !== "private") {
+      throw domErr("InvalidAccessError", "Key must be a private key.");
+    }
+    validateUsages(name, "public", mask, true);
+    if (isRsaAlg(name)) {
+      const info = dispatch(OP_RSA_PKCS8_TO_SPKI, packReq([], [kst.material]), "Invalid RSA PKCS#8");
+      const spki = readLp(info, 4).bytes;
+      return createCryptoKey("public", true, kst.algSpec, mask, spki);
+    }
+    if (isEcAlg(name)) {
+      const spki = dispatch(OP_EC_PKCS8_TO_SPKI, packReq([kst.algSpec.curveId], [kst.material]), "Invalid EC PKCS#8");
+      return createCryptoKey("public", true, kst.algSpec, mask, spki);
+    }
+    if (isOkpAlg(name)) {
+      const isX = name === "X25519" || name === "X448" ? 1 : 0;
+      const pubOp = isOkp448Alg(name) ? OP_OKP448_PUB_FROM_PRIV : OP_OKP_PUB_FROM_PRIV;
+      const pub = dispatch(pubOp, packReq([isX], [kst.material]), name + " pub derivation failed");
+      return createCryptoKey("public", true, kst.algSpec, mask, pub);
+    }
+    throw domErr("NotSupportedError", name + " does not support getPublicKey.");
+  }
+
   function subtleWrapKey(format: any, key: any, wrappingKey: any, wrapAlgorithm: any): ArrayBuffer {
     const fmt = _toWebIDLString(format);
-    if (fmt !== "raw" && fmt !== "spki" && fmt !== "pkcs8" && fmt !== "jwk") {
+    if (!isValidKeyFormat(fmt)) {
       throw new _TypeError("Invalid key format: " + fmt);
     }
     const wA = parseAlgName(wrapAlgorithm);
     const wCanon = normCanonicalAlgName(wA.lower);
     const wkst = requireCryptoKey(wrappingKey, "wrappingKey");
-    if (wCanon !== "AES-KW" && wCanon !== "AES-GCM" && wCanon !== "AES-CBC" && wCanon !== "AES-CTR" && wCanon !== "RSA-OAEP") {
+    if (
+      wCanon !== "AES-KW" &&
+      wCanon !== "AES-GCM" &&
+      wCanon !== "AES-CBC" &&
+      wCanon !== "AES-CTR" &&
+      wCanon !== "ChaCha20-Poly1305" &&
+      wCanon !== "RSA-OAEP"
+    ) {
       throw domErr("NotSupportedError", "Algorithm does not support wrapKey: " + wA.name);
     }
     requireKeyAlg(wkst, wCanon);
     requireUsage(wkst, USE_WRAP_KEY, "wrapKey");
 
     const kst = requireCryptoKey(key, "key");
-    if (kst.algName === "HKDF" || kst.algName === "PBKDF2") {
+    if (kst.algName === "HKDF" || kst.algName === "PBKDF2" || isArgon2Alg(kst.algName)) {
       throw domErr("NotSupportedError", kst.algName + " keys cannot be exported.");
     }
     if (!kst.extractable) {
@@ -1740,6 +2145,10 @@
       const p = readAesParams(wA);
       return toArrayBuffer(dispatch(OP_AES_CTR_CRYPT, packReq([p.ctrBits], [wkst.material, p.iv, plain]), "AES-CTR wrap failed"));
     }
+    if (wCanon === "ChaCha20-Poly1305") {
+      const p = readChachaParams(wA);
+      return toArrayBuffer(dispatch(OP_CHACHA20_POLY1305_ENC, packReq([], [wkst.material, p.iv, p.aad, plain]), "ChaCha20-Poly1305 wrap failed"));
+    }
     const label = wA.obj && wA.obj.label !== undefined ? readBufferSource(wA.obj.label, "RsaOaepParams.label") : new _Uint8Array(0);
     return toArrayBuffer(dispatch(OP_RSA_OAEP_ENC, packReq([wkst.algSpec.hashId], [label, wkst.material, plain]), "RSA-OAEP wrap failed"));
   }
@@ -1754,13 +2163,20 @@
     keyUsages: any
   ): any {
     const fmt = _toWebIDLString(format);
-    if (fmt !== "raw" && fmt !== "spki" && fmt !== "pkcs8" && fmt !== "jwk") {
+    if (!isValidKeyFormat(fmt)) {
       throw new _TypeError("Invalid key format: " + fmt);
     }
     const uA = parseAlgName(unwrapAlgorithm);
     const uCanon = normCanonicalAlgName(uA.lower);
     const ukst = requireCryptoKey(unwrappingKey, "unwrappingKey");
-    if (uCanon !== "AES-KW" && uCanon !== "AES-GCM" && uCanon !== "AES-CBC" && uCanon !== "AES-CTR" && uCanon !== "RSA-OAEP") {
+    if (
+      uCanon !== "AES-KW" &&
+      uCanon !== "AES-GCM" &&
+      uCanon !== "AES-CBC" &&
+      uCanon !== "AES-CTR" &&
+      uCanon !== "ChaCha20-Poly1305" &&
+      uCanon !== "RSA-OAEP"
+    ) {
       throw domErr("NotSupportedError", "Algorithm does not support unwrapKey: " + uA.name);
     }
     requireKeyAlg(ukst, uCanon);
@@ -1779,6 +2195,9 @@
     } else if (uCanon === "AES-CTR") {
       const p = readAesParams(uA);
       plain = dispatch(OP_AES_CTR_CRYPT, packReq([p.ctrBits], [ukst.material, p.iv, ct]), "AES-CTR unwrap failed");
+    } else if (uCanon === "ChaCha20-Poly1305") {
+      const p = readChachaParams(uA);
+      plain = dispatch(OP_CHACHA20_POLY1305_DEC, packReq([], [ukst.material, p.iv, p.aad, ct]), "ChaCha20-Poly1305 unwrap failed");
     } else {
       const label = uA.obj && uA.obj.label !== undefined ? readBufferSource(uA.obj.label, "RsaOaepParams.label") : new _Uint8Array(0);
       plain = dispatch(OP_RSA_OAEP_DEC, packReq([ukst.algSpec.hashId], [label, ukst.material, ct]), "RSA-OAEP unwrap failed");
@@ -1786,6 +2205,238 @@
 
     const keyData = fmt === "jwk" ? _parseJSON(_decodeUtf8Bytes(plain)) : plain;
     return subtleImportKey(fmt, keyData, unwrappedKeyAlgorithm, extractable, keyUsages);
+  }
+
+  function subtleSupports(operation: any, algorithm: any, lengthOrAdditional?: any): boolean {
+    try {
+      const op = _toWebIDLString(operation);
+      const a = parseAlgName(algorithm);
+      const canon = normCanonicalAlgName(a.lower);
+
+      if (op === "digest") {
+        if (a.lower === "cshake128" || a.lower === "cshake256") {
+          if (!a.obj) return true;
+          const rawOut = a.obj.outputLength !== undefined ? a.obj.outputLength : a.obj.length;
+          if (rawOut !== undefined) {
+            const outBits = toWebIDLUint(rawOut, 32, true);
+            if ((outBits & 7) !== 0) return false;
+          }
+          return true;
+        }
+        normHash(a.obj || a.name, true);
+        return true;
+      }
+
+      if (op === "generateKey") {
+        if (canon === "HMAC") {
+          if (!a.obj) return false;
+          normHash(a.obj.hash, true);
+          if (a.obj.length !== undefined && toWebIDLUint(a.obj.length, 32, true) === 0) return false;
+          return true;
+        }
+        if (isKmacAlg(canon)) {
+          if (a.obj && a.obj.length !== undefined && toWebIDLUint(a.obj.length, 32, true) === 0) return false;
+          return true;
+        }
+        if (canon === "ChaCha20-Poly1305") return true;
+        if (isAesAlg(canon)) {
+          if (!a.obj) return false;
+          checkAesLength(toWebIDLUint(a.obj.length, 16, true));
+          return true;
+        }
+        if (isRsaAlg(canon)) {
+          if (!a.obj) return false;
+          normHash(a.obj.hash, false);
+          const me = checkRsaModExp(a.obj);
+          // Reject publicExponent >= 2^modulusLength - 1 (or equal to all-1s of modulus byte length).
+          const modBytes = _mathCeil(me.modBits / 8);
+          if (me.pubExp.length >= modBytes) {
+            let firstNz = 0;
+            while (firstNz < me.pubExp.length && me.pubExp[firstNz] === 0) firstNz++;
+            if (me.pubExp.length - firstNz > modBytes) return false;
+            if (me.pubExp.length - firstNz === modBytes) {
+              let allFf = true;
+              for (let i = firstNz; i < me.pubExp.length; i++) {
+                if (me.pubExp[i] !== 0xff) { allFf = false; break; }
+              }
+              if (allFf) return false;
+            }
+          }
+          return true;
+        }
+        if (isEcAlg(canon)) {
+          if (!a.obj) return false;
+          normCurve(a.obj.namedCurve);
+          return true;
+        }
+        return isOkpAlg(canon);
+      }
+
+      if (op === "importKey") {
+        if (canon === "HMAC") {
+          if (!a.obj) return false;
+          normHash(a.obj.hash, true);
+          if (a.obj.length !== undefined && toWebIDLUint(a.obj.length, 32, true) === 0) return false;
+          return true;
+        }
+        if (isKmacAlg(canon)) {
+          if (a.obj && a.obj.length !== undefined && toWebIDLUint(a.obj.length, 32, true) === 0) return false;
+          return true;
+        }
+        if (canon === "ChaCha20-Poly1305" || isAesAlg(canon) || canon === "HKDF" || canon === "PBKDF2" || isArgon2Alg(canon)) {
+          return true;
+        }
+        if (isRsaAlg(canon)) {
+          if (!a.obj) return false;
+          normHash(a.obj.hash, false);
+          return true;
+        }
+        if (isEcAlg(canon)) {
+          if (!a.obj) return false;
+          normCurve(a.obj.namedCurve);
+          return true;
+        }
+        return isOkpAlg(canon);
+      }
+
+      if (op === "exportKey") {
+        return (
+          canon === "HMAC" ||
+          isKmacAlg(canon) ||
+          isAesAlg(canon) ||
+          canon === "ChaCha20-Poly1305" ||
+          isRsaAlg(canon) ||
+          isEcAlg(canon) ||
+          isOkpAlg(canon)
+        );
+      }
+
+      if (op === "getPublicKey") {
+        return isRsaAlg(canon) || isEcAlg(canon) || isOkpAlg(canon);
+      }
+
+      if (op === "encrypt" || op === "decrypt") {
+        if (canon === "AES-GCM" || canon === "AES-CBC" || canon === "AES-CTR") {
+          if (!a.obj) return false;
+          readAesParams(a);
+          return true;
+        }
+        if (canon === "ChaCha20-Poly1305") {
+          if (!a.obj) return false;
+          readChachaParams(a);
+          return true;
+        }
+        if (canon === "RSA-OAEP") {
+          if (a.obj && a.obj.label !== undefined) readBufferSource(a.obj.label, "label");
+          return true;
+        }
+        return false;
+      }
+
+      if (op === "sign" || op === "verify") {
+        if (canon === "HMAC" || canon === "RSASSA-PKCS1-v1_5" || canon === "Ed25519") {
+          return true;
+        }
+        if (canon === "Ed448") {
+          if (a.obj && a.obj.context !== undefined) readEd448Context(a);
+          return true;
+        }
+        if (canon === "RSA-PSS") {
+          if (!a.obj || a.obj.saltLength === undefined) return false;
+          toWebIDLUint(a.obj.saltLength, 32, false);
+          return true;
+        }
+        if (canon === "ECDSA") {
+          if (!a.obj) return false;
+          normHash(a.obj.hash, false);
+          return true;
+        }
+        if (isKmacAlg(canon)) {
+          if (!a.obj) return false;
+          readKmacParams(a);
+          return true;
+        }
+        return false;
+      }
+
+      if (op === "deriveBits" || op === "deriveKey") {
+        let reqBits: number | null = null;
+        if (op === "deriveKey") {
+          if (lengthOrAdditional === undefined) return false;
+          const d = normDerivedKeyAlg(lengthOrAdditional);
+          reqBits = d.spec.length !== undefined ? d.spec.length : d.algName === "ChaCha20-Poly1305" ? 256 : null;
+          if (reqBits === null) return false;
+        } else if (lengthOrAdditional !== undefined && lengthOrAdditional !== null) {
+          reqBits = toWebIDLUint(lengthOrAdditional, 32, true);
+        }
+
+        if (canon === "ECDH") {
+          if (!a.obj) return false;
+          const pubSt = requireCryptoKey(a.obj.public, "public");
+          if (pubSt.type !== "public" || pubSt.algName !== "ECDH") return false;
+          const cInfo = curveInfoById(pubSt.algSpec.curveId);
+          if (reqBits !== null && reqBits > cInfo.coordBytes * 8) return false;
+          return true;
+        }
+        if (canon === "X25519" || canon === "X448") {
+          if (!a.obj) return false;
+          const pubSt = requireCryptoKey(a.obj.public, "public");
+          if (pubSt.type !== "public" || pubSt.algName !== canon) return false;
+          const maxBits = canon === "X448" ? 448 : 256;
+          if (reqBits !== null && reqBits > maxBits) return false;
+          return true;
+        }
+        if (canon === "HKDF") {
+          if (reqBits === null || (reqBits & 7) !== 0) return false;
+          if (!a.obj) return false;
+          const h = normHash(a.obj.hash, true);
+          readBufferSource(a.obj.salt, "salt");
+          readBufferSource(a.obj.info, "info");
+          if (reqBits > 255 * h.byteLen * 8) return false;
+          return true;
+        }
+        if (canon === "PBKDF2") {
+          if (reqBits === null || (reqBits & 7) !== 0) return false;
+          if (!a.obj) return false;
+          normHash(a.obj.hash, false);
+          readBufferSource(a.obj.salt, "salt");
+          if (toWebIDLUint(a.obj.iterations, 32, false) === 0) return false;
+          return true;
+        }
+        if (isArgon2Alg(canon)) {
+          if (reqBits === null || (reqBits & 7) !== 0 || reqBits < 32) return false;
+          if (!a.obj) return false;
+          const nonce = readBufferSource(a.obj.nonce, "nonce");
+          if (nonce.length < 8) return false;
+          const p = toWebIDLUint(a.obj.parallelism, 32, true);
+          const m = toWebIDLUint(a.obj.memory, 32, true);
+          const t = toWebIDLUint(a.obj.passes, 32, true);
+          if (p < 1 || t < 1 || m < 8 * p) return false;
+          if (a.obj.version !== undefined && toWebIDLUint(a.obj.version, 8, true) !== ARGON2_VERSION_13) return false;
+          return true;
+        }
+        return false;
+      }
+
+      if (op === "wrapKey" || op === "unwrapKey") {
+        const canWrap =
+          canon === "AES-KW" ||
+          canon === "AES-GCM" ||
+          canon === "AES-CBC" ||
+          canon === "AES-CTR" ||
+          canon === "ChaCha20-Poly1305" ||
+          canon === "RSA-OAEP";
+        if (!canWrap) return false;
+        if (lengthOrAdditional === undefined) return false;
+        const inner = parseAlgName(lengthOrAdditional);
+        const innerCanon = normCanonicalAlgName(inner.lower);
+        return subtleSupports("exportKey", innerCanon || inner.name);
+      }
+
+      return false;
+    } catch (_e) {
+      return false;
+    }
   }
 
   // ---- WebIDL SubtleCrypto ----
@@ -1945,6 +2596,19 @@
       );
     });
   }, 7);
+
+  _defineWebMethod(SubtleCrypto.prototype, "getPublicKey", function (this: any, key: any, keyUsages: any): Promise<any> {
+    return asyncOp(() => {
+      requireSubtle(this);
+      if (arguments.length < 2) throw new _TypeError("2 arguments required");
+      return subtleGetPublicKey(key, keyUsages);
+    });
+  }, 2);
+
+  _defineWebMethod(SubtleCrypto, "supports", function (operation: any, algorithm: any, lengthOrAdditional?: any): boolean {
+    if (arguments.length < 2) throw new _TypeError("2 arguments required");
+    return subtleSupports(operation, algorithm, lengthOrAdditional);
+  }, 2);
 
   // ---- WebIDL Crypto ----
   const _cryptoState = new _WeakMap();
