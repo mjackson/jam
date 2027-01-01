@@ -20,6 +20,7 @@ jam serve [<jam.json|worker.jam|worker.ts|worker.js>] [flags]
   - `--max-wall-time <dur>` (default `15s`)
   - `--idle-timeout <dur>` (default `30s`; `0` disables age-based shutdown)
   - `--max-connections <1-65535>` (default: auto-sized up to `16384` within FD headroom)
+  - `--pgo-out <profile.json>` (capture branch profiles from `--pgo-capture` workers and merge/write them to the given path on clean shutdown; workers keep zero filesystem access)
 
 ## `jam.json` (JSONC) Configuration
 

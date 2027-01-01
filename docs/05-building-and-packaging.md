@@ -18,11 +18,24 @@ jam build <worker.ts|worker.js> [-o <out.jam>] [--dev|--release|--opt <0|1|2|3|z
 - `--dev` — Optimize at `-O1` for faster local rebuilds (default for `jam serve <worker.ts|worker.js>`).
 - `--opt <0|1|2|3|z>` — Explicitly select LLVM optimization level (`0`, `1`, `2`, `3`, or `z`).
 - `--explain-aot` — Print the chosen compilation mode, optimization tier, pure-AOT vs. thunked function counts, static property access, unboxable operation, and devirtualized call percentages, allocation escape tiers, and per-site generic fallback diagnostics.
-- `--pgo-capture` — Emit conditional-branch counter instrumentation (`PGO_SITE_KIND_BRANCH`, `JamPgoSite` `32B`) into the compiled `.jam` artifact. Automatic runtime profile allocation and export in `jam serve` is not yet wired (`jam_qjs_init_pgo_sites` has no host caller yet). Cannot be combined with `--pgo`.
+- `--pgo-capture` — Emit conditional-branch counter instrumentation (`PGO_SITE_KIND_BRANCH`, `JamPgoSite` `32B`) into the compiled `.jam` artifact for collection by `jam serve --pgo-out <profile.json>`. Cannot be combined with `--pgo`.
 - `--pgo <profile.json>` — Attach LLVM `!prof` `branch_weights` metadata on conditional branches from validated profile entries as guarded hints without weakening runtime guards. Cannot be combined with `--pgo-capture`.
 
 > [!NOTE]
 > `jam build` requires `clang` on your system to compile generated LLVM IR into an object file. Once built, `.jam` files can be run with `jam serve` without `clang`. Prebuilt `.jam` artifacts from ABI v6 or earlier must be rebuilt for ABI v7.
+
+### Profile-Guided Optimization (PGO)
+
+```sh
+# 1. Build an instrumented artifact
+jam build worker.ts -o worker.cap.jam --pgo-capture
+
+# 2. Serve representative traffic and export merged branch counts on clean shutdown
+jam serve worker.cap.jam --port 8787 --pgo-out worker.pgo.json
+
+# 3. Rebuild with guarded branch-weight hints
+jam build worker.ts -o worker.jam --pgo worker.pgo.json
+```
 
 ### Deploy & Run
 
