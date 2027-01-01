@@ -2386,17 +2386,17 @@ int32_t jam_qjs_deliver_fetch_event(
     return (jrc != 0) ? -4 : 1;
 }
 
-static int32_t deliver_cb_finish(JamQjsContext *ctx, JamRequestCtx *req, JSContext *js_ctx, JSValue rv) {
+static int32_t deliver_cb_finish(JamQjsContext *ctx, JamRequestCtx *req, JSContext *js_ctx, JSValue rv, JamRequestCtx *prev_req) {
     ctx->checkpoint_dirty = 1u;
     if (JS_IsException(rv)) {
         if (req) report_qjs_error_value(req, js_ctx, JS_GetException(js_ctx), "Error", 1);
         else clear_exc(js_ctx);
-        ctx->active_req = NULL;
+        ctx->active_req = prev_req;
         return -3;
     }
     JS_FreeValue(js_ctx, rv);
     int jrc = drain_qjs_jobs(ctx, req);
-    ctx->active_req = NULL;
+    ctx->active_req = prev_req;
     return (jrc != 0) ? -4 : 1;
 }
 
@@ -2411,6 +2411,7 @@ int32_t jam_qjs_deliver_ws_event(
     if (len > 16777216u || (!data && len > 0u)) return -1;
     JS_UpdateStackTop(ctx->rt);
     JSContext *js_ctx = ctx->ctx;
+    JamRequestCtx *prev_req = ctx->active_req;
     ctx->active_req = req;
     JSValue args[7];
     args[0] = JS_NewUint32(js_ctx, kind);
@@ -2424,12 +2425,12 @@ int32_t jam_qjs_deliver_ws_event(
         for (int i = 0; i < 7; i++) JS_FreeValue(js_ctx, args[i]);
         if (req) capture_qjs_exception(req, js_ctx);
         else clear_exc(js_ctx);
-        ctx->active_req = NULL;
+        ctx->active_req = prev_req;
         return -2;
     }
     JSValue rv = JS_Call(js_ctx, ctx->ws_deliver_fn, JS_UNDEFINED, 7, args);
     for (int i = 0; i < 7; i++) JS_FreeValue(js_ctx, args[i]);
-    return deliver_cb_finish(ctx, req, js_ctx, rv);
+    return deliver_cb_finish(ctx, req, js_ctx, rv, prev_req);
 }
 
 int32_t jam_qjs_deliver_cache_res(
@@ -2441,6 +2442,7 @@ int32_t jam_qjs_deliver_cache_res(
     if (len > 16777216u || (!data && len > 0u)) return -1;
     JS_UpdateStackTop(ctx->rt);
     JSContext *js_ctx = ctx->ctx;
+    JamRequestCtx *prev_req = ctx->active_req;
     ctx->active_req = req;
     JSValue args[6];
     args[0] = JS_NewUint32(js_ctx, req_id);
@@ -2453,12 +2455,12 @@ int32_t jam_qjs_deliver_cache_res(
         for (int i = 0; i < 6; i++) JS_FreeValue(js_ctx, args[i]);
         if (req) capture_qjs_exception(req, js_ctx);
         else clear_exc(js_ctx);
-        ctx->active_req = NULL;
+        ctx->active_req = prev_req;
         return -2;
     }
     JSValue rv = JS_Call(js_ctx, ctx->cache_deliver_fn, JS_UNDEFINED, 6, args);
     for (int i = 0; i < 6; i++) JS_FreeValue(js_ctx, args[i]);
-    return deliver_cb_finish(ctx, req, js_ctx, rv);
+    return deliver_cb_finish(ctx, req, js_ctx, rv, prev_req);
 }
 
 void jam_qjs_cancel_stream(JamQjsContext *ctx, uint32_t stream_id) {
