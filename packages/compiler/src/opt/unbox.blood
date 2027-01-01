@@ -52,6 +52,22 @@ priv fn opt_unbox_is_proven_unboxed_val(tv: SsaTypedVal) -> bool {
     tv.prov == .Proven && tv.rc == .Unboxed && (opt_unbox_is_unboxable_scalar(tv.ty) || tv.ty == .Str)
 }
 
+/// True when `v` is safe as the non-proven operand of a `one_num_bw` unboxed
+/// bitwise/shift op (rejects `Str` `{ ptr, i64 }` / string coercion and non-scalar
+/// unboxed values).
+priv fn opt_unbox_bw_operand_safe(v: u64, val_tv: Map<u64, SsaTypedVal>) -> bool {
+    match val_tv.lookup(v) {
+        .Some(tv) => {
+            if tv.ty == .Str { return false }
+            if tv.rc == .Unboxed && !opt_unbox_is_unboxable_scalar(tv.ty) {
+                return false
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
 priv fn opt_unbox_is_proven_scalar(tv: SsaTypedVal) -> bool {
     tv.prov == .Proven && opt_unbox_is_unboxable_scalar(tv.ty)
 }
@@ -856,6 +872,8 @@ priv fn opt_unbox_phi_webs(
                         && (l_is_num || r_is_num)
                         && ll != OPT_UNBOX_LAT_TOP
                         && rl != OPT_UNBOX_LAT_TOP
+                        && opt_unbox_bw_operand_safe(lhs, val_tv)
+                        && opt_unbox_bw_operand_safe(rhs, val_tv)
                     {
                         if op == .UShr { OPT_UNBOX_LAT_F64 } else { OPT_UNBOX_LAT_I32 }
                     } else if ll == OPT_UNBOX_LAT_BOT || rl == OPT_UNBOX_LAT_BOT {
@@ -944,7 +962,10 @@ priv fn opt_unbox_phi_webs(
                 .BinOp { op, lhs, rhs, .. } => {
                     if seeded.contains(lhs) && seeded.contains(rhs) {
                         true
-                    } else if opt_unbox_is_bitwise_op(op) {
+                    } else if opt_unbox_is_bitwise_op(op)
+                        && opt_unbox_bw_operand_safe(lhs, val_tv)
+                        && opt_unbox_bw_operand_safe(rhs, val_tv)
+                    {
                         let ll = lat.lookup(lhs) ?? OPT_UNBOX_LAT_BOT
                         let rl = lat.lookup(rhs) ?? OPT_UNBOX_LAT_BOT
                         (seeded.contains(lhs) && (ll == OPT_UNBOX_LAT_I32 || ll == OPT_UNBOX_LAT_F64))
@@ -1014,10 +1035,12 @@ priv fn opt_unbox_phi_webs(
                         },
                         (.Some(lty), .None) => {
                             opt_unbox_is_bitwise_op(op) && opt_unbox_is_numeric(lty)
+                                && opt_unbox_bw_operand_safe(rhs, val_tv)
                                 && ((op == .UShr && cur_ty == .F64) || (op != .UShr && cur_ty == .I32))
                         },
                         (.None, .Some(rty)) => {
                             opt_unbox_is_bitwise_op(op) && opt_unbox_is_numeric(rty)
+                                && opt_unbox_bw_operand_safe(lhs, val_tv)
                                 && ((op == .UShr && cur_ty == .F64) || (op != .UShr && cur_ty == .I32))
                         },
                         _ => false,
@@ -1834,7 +1857,73 @@ priv fn opt_unbox_narrow_wrapping_i32_arith(
     if cands.is_empty() { return false }
 
     // Bound DAG depth conservatively (<= 16 chained Add/Sub) so IEEE-754 double
-    // intermediate sums can never lose precision beyond 2^53 before ToInt32.
+    // intermediate sums never exceed 2^(31+16) = 2^47 << 2^53 before ToInt32.
+    // Iterative bottom-up labeling avoids recursion and safely ignores cycles.
+    let depth_map: Map<u64, u64> = Map.new()
+    for _dround in 0..16 {
+        let dchanged = false
+        for cl in cand_list {
+            let (bi, ii, dst) = cl
+            if !cands.contains(dst) || depth_map.lookup(dst) is .Some(_) { continue }
+            if f.blocks[bi].insts[ii] is .BinOp { lhs, rhs, .. } {
+                let ld: Option<u64> = if !cands.contains(lhs) { .Some(0u64) } else { depth_map.lookup(lhs) }
+                let rd: Option<u64> = if !cands.contains(rhs) { .Some(0u64) } else { depth_map.lookup(rhs) }
+                match (ld, rd) {
+                    (.Some(l), .Some(r)) => {
+                        let mx = if l > r { l } else { r }
+                        if mx < 16u64 {
+                            depth_map.insert(dst, mx + 1u64)
+                            dchanged = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !dchanged { break }
+    }
+    let dropped_deep = false
+    for cl in cand_list {
+        let dst = cl.2
+        if cands.contains(dst) && depth_map.lookup(dst) is .None {
+            cands.remove(dst)
+            dropped_deep = true
+        }
+    }
+    // Re-prune any node that feeds a dropped (depth > 16) f64 Add/Sub so an
+    // intermediate wrap can never alter rounding once the parent exceeds 2^53.
+    if dropped_deep {
+        let pchanged = true
+        while pchanged {
+            pchanged = false
+            for b in f.blocks {
+                for inst in b.insts {
+                    let consumer_ok = match inst {
+                        .BinOp { dst, op, tv, .. } => {
+                            cands.contains(dst)
+                                || (opt_unbox_is_bitwise_op(op) && tv.prov == .Proven && tv.rc == .Unboxed
+                                    && (tv.ty == .I32 || (op == .UShr && tv.ty == .F64)))
+                        },
+                        .UnaryOp { op: .BitNot, tv, .. } => {
+                            tv.prov == .Proven && tv.rc == .Unboxed && tv.ty == .I32
+                        },
+                        _ => false,
+                    }
+                    if consumer_ok { continue }
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if cands.contains(u) {
+                            cands.remove(u)
+                            pchanged = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() { return false }
+
     let narrowed_any = false
     for cl in cand_list {
         let (bi, ii, dst) = cl
@@ -2488,6 +2577,8 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                         // ECMA-262: bitwise/shift with at least one proven numeric operand always
                         // either returns an exact Int32 (Uint32 -> F64 for UShr) or throws (BigInt).
                         let one_num_bw = !both_unb && opt_unbox_is_bitwise_op(op) && one_num
+                            && opt_unbox_bw_operand_safe(lhs, val_tv)
+                            && opt_unbox_bw_operand_safe(rhs, val_tv)
                         // ECMA-262: Sub/Mul/Div/Mod with at least one proven numeric operand always
                         // either returns an IEEE-754 F64 or throws (BigInt/Symbol/valueOf).
                         // Binary Add is excluded because `x + 1` yields a string when `x` is a string.
@@ -2803,8 +2894,11 @@ priv fn opt_unbox_narrow_uint32_bitwise_webs(
             }
         }
         for ii in 0..f.blocks[bi].insts.len() {
-            if f.blocks[bi].insts[ii] is .BinOp { dst, op: .UShr, tv, .. } {
-                if tv.prov == .Proven && tv.rc == .Unboxed && tv.ty == .F64 && !pinned.contains(dst) {
+            if f.blocks[bi].insts[ii] is .BinOp { dst, op: .UShr, lhs, rhs, tv } {
+                if tv.prov == .Proven && tv.rc == .Unboxed && tv.ty == .F64 && !pinned.contains(dst)
+                    && opt_unbox_bw_operand_safe(lhs, val_tv)
+                    && opt_unbox_bw_operand_safe(rhs, val_tv)
+                {
                     cands.insert(dst)
                     ushr_locs.push((bi, ii, dst))
                 }
