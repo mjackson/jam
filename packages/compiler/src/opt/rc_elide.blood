@@ -1635,6 +1635,7 @@ priv fn opt_rc_elide_func(f_in: SsaFunc, esc_db: EscapeDb, mut stats: OptRcStats
                                 let p = f.blocks[tbi].params[pi]
                                 if src_rc == .Borrowed && p.rc == .Owned {
                                     f.blocks[tbi].params[pi] = SsaBlockParam { val: p.val, ty: p.ty, prov: p.prov, rc: .Borrowed }
+                                    info.val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: .Borrowed })
                                 }
                                 stats.dups_elided += 1
                                 round_elided += 1
@@ -1753,6 +1754,57 @@ priv fn opt_rc_elide_func(f_in: SsaFunc, esc_db: EscapeDb, mut stats: OptRcStats
     }
 
     f
+}
+
+priv fn opt_rc_add_origin_vec(mut m: Map<u64, Vec<u64>>, key: u64, val: u64) -> bool {
+    match m.lookup(key) {
+        .Some(xs) => {
+            if opt_rc_vec_has(xs, val) {
+                return false
+            }
+            let next = xs.clone()
+            next.push(val)
+            m.insert(key, move next)
+            true
+        },
+        .None => {
+            m.insert(key, [val])
+            true
+        },
+    }
+}
+
+priv fn opt_rc_bp_group_check_origin(
+    f: SsaFunc,
+    cfg: OptCfg,
+    info: OptRcFuncInfo,
+    esc_db: EscapeDb,
+    pv: u64,
+    bi: u64,
+    a: u64,
+) -> bool {
+    let a_root = opt_rc_trace_root(info, a)
+    if !opt_rc_esc_db_allows(esc_db, f.id, info, a)
+        || !opt_rc_esc_db_allows(esc_db, f.id, info, a_root)
+    {
+        return false
+    }
+    let atv = match info.val_tv.lookup(a) {
+        .Some(tv) => tv,
+        .None => return false,
+    }
+    if atv.rc == .Unboxed { return false }
+    let a_root_borrowed = match info.val_tv.lookup(a_root) {
+        .Some(rtv) => rtv.rc == .Borrowed,
+        .None => false,
+    }
+    let a_borrowed = atv.rc == .Borrowed || a_root_borrowed
+    if info.freed_vals.contains(a) || info.freed_vals.contains(a_root) || a_borrowed {
+        if !opt_rc_borrow_path_safe(f, cfg, info, pv, bi, 0, .None, .Some(a), a_borrowed, a_borrowed) {
+            return false
+        }
+    }
+    true
 }
 
 /// Convert a closed group of mutually-feeding read-only non-entry `Owned` block
@@ -1901,33 +1953,104 @@ priv fn opt_rc_convert_bp_group(
             let inc_ok = true
             for a in inc {
                 if cand_vals.contains(a) { continue }
-                let a_root = opt_rc_trace_root(info, a)
-                if !opt_rc_esc_db_allows(esc_db, f.id, info, a)
-                    || !opt_rc_esc_db_allows(esc_db, f.id, info, a_root)
-                {
+                if !opt_rc_bp_group_check_origin(f, cfg, info, esc_db, pv, bi, a) {
                     inc_ok = false
                     break
-                }
-                let atv = match info.val_tv.lookup(a) {
-                    .Some(tv) => tv,
-                    .None => { inc_ok = false; break },
-                }
-                if atv.rc == .Unboxed { inc_ok = false; break }
-                let a_root_borrowed = match info.val_tv.lookup(a_root) {
-                    .Some(rtv) => rtv.rc == .Borrowed,
-                    .None => false,
-                }
-                let a_borrowed = atv.rc == .Borrowed || a_root_borrowed
-                if info.freed_vals.contains(a) || info.freed_vals.contains(a_root) || a_borrowed {
-                    if !opt_rc_borrow_path_safe(f, cfg, info, pv, bi, 0, .None, .Some(a), a_borrowed, a_borrowed) {
-                        inc_ok = false
-                        break
-                    }
                 }
             }
             if !inc_ok {
                 cand_vals.remove(pv)
                 changed = true
+            }
+        }
+    }
+
+    // Transitively propagate every external origin across `cand_vals` edges and verify
+    // each group member's entire path to all uses stays safe against every transitive
+    // external origin (prevents multi-hop UAF / mutated-borrow in `entry(a) -> bb1(pv1) -> bb2(pv2)`).
+    let ext_origins: Map<u64, Vec<u64>> = Map.new()
+    let prop_changed = true
+    while prop_changed {
+        prop_changed = false
+        for (bi, pi, pv) in cand_list {
+            if !cand_vals.contains(pv) { continue }
+            let inc = opt_rc_collect_incoming_args(f, f.blocks[bi].id, pi)
+            for a in inc {
+                if !cand_vals.contains(a) {
+                    if opt_rc_add_origin_vec(mut ext_origins, pv, a) {
+                        prop_changed = true
+                    }
+                } else if ext_origins.lookup(a) is .Some(a_origs) {
+                    for orig in a_origs {
+                        if opt_rc_add_origin_vec(mut ext_origins, pv, orig) {
+                            prop_changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let prune_changed = true
+    while prune_changed {
+        prune_changed = false
+        for (bi, pi, pv) in cand_list {
+            if !cand_vals.contains(pv) { continue }
+            let origs = match ext_origins.lookup(pv) {
+                .Some(os) => os,
+                .None => {
+                    cand_vals.remove(pv)
+                    prune_changed = true
+                    continue
+                },
+            }
+            let ok = true
+            for orig in origs {
+                if !opt_rc_bp_group_check_origin(f, cfg, info, esc_db, pv, bi, orig) {
+                    ok = false
+                    break
+                }
+            }
+            // Also reject if any `cand_vals` member feeding `pv` can reach a free/overwrite/mut
+            // of a transitive external origin before forwarding to `pv`.
+            if ok {
+                let inc = opt_rc_collect_incoming_args(f, f.blocks[bi].id, pi)
+                for a in inc {
+                    if !cand_vals.contains(a) { continue }
+                    for (abi, _api, apv) in cand_list {
+                        if apv == a {
+                            for orig in origs {
+                                if !opt_rc_bp_group_check_origin(f, cfg, info, esc_db, a, abi, orig) {
+                                    ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if !ok { break }
+                    }
+                    if !ok { break }
+                }
+            }
+            if !ok {
+                cand_vals.remove(pv)
+                prune_changed = true
+            }
+        }
+    }
+
+    // Re-ensure group closure after transitive-origin pruning.
+    let close_changed = true
+    while close_changed {
+        close_changed = false
+        for (_bi, _pi, pv) in cand_list {
+            if !cand_vals.contains(pv) { continue }
+            for (tbi, tpi, tpv) in cand_list {
+                if cand_vals.contains(tpv) { continue }
+                let tinc = opt_rc_collect_incoming_args(f, f.blocks[tbi].id, tpi)
+                if opt_rc_vec_has(tinc, pv) {
+                    cand_vals.remove(pv)
+                    close_changed = true
+                    break
+                }
             }
         }
     }
