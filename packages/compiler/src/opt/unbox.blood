@@ -1031,8 +1031,40 @@ priv fn opt_unbox_phi_webs(
     committed
 }
 
+/// Collect SSA values holding non-negative `< 2^31` lengths (`ArrayLen`,
+/// `String.length`, `<TypedArray>.length`) proven `i32.P.U`.
+priv fn opt_unbox_is_len_bound_inst(inst: SsaInst, cat: IntrinsicCatalog) -> bool {
+    match inst {
+        .ArrayLen { tv, .. } => {
+            opt_unbox_is_proven_unboxed(tv) && tv.ty == .I32
+        },
+        .IntrinsicCall { intrinsic_id, tv, .. } => {
+            if !opt_unbox_is_proven_unboxed(tv) || tv.ty != .I32 { return false }
+            match intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) {
+                .Some(desc) => {
+                    if desc.method != "length" { return false }
+                    desc.receiver == "String"
+                        || desc.receiver == "Float64Array"
+                        || desc.receiver == "Float32Array"
+                        || desc.receiver == "Uint32Array"
+                        || desc.receiver == "Int32Array"
+                        || desc.receiver == "Uint16Array"
+                        || desc.receiver == "Int16Array"
+                        || desc.receiver == "Uint8Array"
+                        || desc.receiver == "Uint8ClampedArray"
+                        || desc.receiver == "Int8Array"
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
 /// Bounded induction-variable range narrowing (`0 <= iv <= limit` with proven `ConstI32`
-/// init, positive `step`, and `limit + step <= INT32_MAX` checked in `i64`).
+/// init, positive `step`, and `limit + step <= INT32_MAX` checked in `i64`; OR
+/// `0 <= iv < len` with `step == 1` and `len` from `ArrayLen`/`String.length`/`TypedArray.length`,
+/// all `< 2^31` in QuickJS so `iv + 1 <= INT32_MAX` cannot overflow signed `i32`).
 /// Safely narrows `iv`, `iv + step`, and bound comparisons from `F64` back to `I32`/`Bool`
 /// without ever wrapping `INT32_MAX + 1` or losing IEEE-754 `-0.0`.
 priv fn opt_unbox_narrow_bounded_ivs(
@@ -1047,7 +1079,9 @@ priv fn opt_unbox_narrow_bounded_ivs(
     let loops = opt_cfg_find_natural_loops(cfg)
     if loops.is_empty() { return false }
 
+    let cat = build_intrinsic_catalog()
     let const_i32: Map<u64, i32> = Map.new()
+    let len_bounds: Set<u64> = Set.new()
     let def_loc: Map<u64, (u64, u64)> = Map.new()
     let single_br_in: Map<u64, Vec<u64>> = Map.new()
     for bi in 0..f.blocks.len() {
@@ -1058,6 +1092,9 @@ priv fn opt_unbox_narrow_bounded_ivs(
             }
             if ssa_inst_def(inst) is .Some(d) {
                 def_loc.insert(d, (bi, ii))
+                if opt_unbox_is_len_bound_inst(inst, cat) {
+                    len_bounds.insert(d)
+                }
             }
         }
         if f.blocks[bi].term is .Br { target, args } {
@@ -1073,18 +1110,25 @@ priv fn opt_unbox_narrow_bounded_ivs(
             }
         }
     }
-    // Propagate ConstI32 through single-incoming Br block params (e.g. loop-version entry guards
-    // and chained LICM/LV preheaders).
+    // Propagate ConstI32 and len_bounds through single-incoming Br block params
+    // (e.g. loop-version entry guards and chained LICM/LV preheaders).
     for _prop_round in 0..4 {
         let prop_changed = false
         for bi in 0..f.blocks.len() {
             if cfg.norm_preds[bi].len() != 1u64 || !cfg.exc_preds[bi].is_empty() { continue }
             for p in f.blocks[bi].params {
-                if const_i32.lookup(p.val) is .Some(_) { continue }
                 if single_br_in.lookup(p.val) is .Some(list) && list.len() == 1u64 {
-                    if const_i32.lookup(list[0]) is .Some(cv) {
-                        const_i32.insert(p.val, cv)
-                        prop_changed = true
+                    if const_i32.lookup(p.val) is .None {
+                        if const_i32.lookup(list[0]) is .Some(cv) {
+                            const_i32.insert(p.val, cv)
+                            prop_changed = true
+                        }
+                    }
+                    if p.prov == .Proven && p.rc == .Unboxed && p.ty == .I32 && !len_bounds.contains(p.val) {
+                        if len_bounds.contains(list[0]) {
+                            len_bounds.insert(p.val)
+                            prop_changed = true
+                        }
                     }
                 }
             }
@@ -1123,8 +1167,18 @@ priv fn opt_unbox_narrow_bounded_ivs(
             _ => continue,
         }
         if !(cmp_op is .Lt | .Le) { continue }
-        let limit_v = const_i32.lookup(cmp_rhs) ?? continue
-        if limit_v < 0 { continue }
+        let is_len_bound = false
+        let limit_v = match const_i32.lookup(cmp_rhs) {
+            .Some(lv) => {
+                if lv < 0 { continue }
+                lv
+            },
+            .None => {
+                if cmp_op != .Lt || !len_bounds.contains(cmp_rhs) { continue }
+                is_len_bound = true
+                2147483647
+            },
+        }
 
         // Find matching header param `iv` used as `cmp_lhs`.
         let match_pi: Option<u64> = .None
@@ -1211,14 +1265,21 @@ priv fn opt_unbox_narrow_bounded_ivs(
         if inc_op != .Add || inc_lhs != iv_p.val { continue }
         let step_v = const_i32.lookup(inc_rhs) ?? continue
         if step_v < 1 || step_v > 1024 { continue }
-        // Exact overflow check in i64: when `inc` runs in header before `CondBr`, the exit
-        // iteration enters with `iv <= limit + step` and computes `iv + step <= limit + 2 * step`.
-        let max_next: i64 = if inc_bi == h_idx {
-            limit_v.to_i64() + 2i64 * step_v.to_i64()
+        // Exact overflow check in i64:
+        // - For length-bounded `< len` loops (len <= INT32_MAX), require step == 1 and
+        //   increment outside the header so `iv + 1` only runs when `iv < len <= INT32_MAX`.
+        // - For constant limits, when `inc` runs in header before `CondBr`, the exit
+        //   iteration enters with `iv <= limit + step` and computes `iv + step <= limit + 2 * step`.
+        if is_len_bound {
+            if step_v != 1 || inc_bi == h_idx { continue }
         } else {
-            limit_v.to_i64() + step_v.to_i64()
+            let max_next: i64 = if inc_bi == h_idx {
+                limit_v.to_i64() + 2i64 * step_v.to_i64()
+            } else {
+                limit_v.to_i64() + step_v.to_i64()
+            }
+            if max_next > 2147483647i64 { continue }
         }
-        if max_next > 2147483647i64 { continue }
 
         // Check `iv` and `inc` sinks tolerate narrowing from F64 to I32.
         let tmp_lat: Map<u64, u8> = Map.new()
@@ -1264,12 +1325,140 @@ priv fn opt_unbox_peel_box_edge_args(
     move out_a
 }
 
+/// Check if every use of `dst` is a non-escaping numeric/bitwise/comparison consumer
+/// suitable for directly unboxing a TypedArray `IcGetElem` or `Math.imul(i32, i32)`.
+priv fn opt_unbox_ta_get_unboxed_ty(
+    f: SsaFunc,
+    dst: u64,
+    obj_tv: SsaTypedVal,
+    in_loop: bool,
+    val_tv: Map<u64, SsaTypedVal>,
+) -> Option<SsaType> {
+    if obj_tv.prov != .Proven { return .None }
+    let (cand_ty, is_fp): (SsaType, bool) = match obj_tv.ty {
+        .WebObj { kind: .Float64Array | .Float32Array } => (.F64, true),
+        .WebObj { kind: .Int8Array | .Uint8Array | .Int16Array | .Uint16Array | .Int32Array | .Uint32Array } => (.I32, false),
+        _ => return .None,
+    }
+    if is_fp && !in_loop { return .None }
+    let saw_use = false
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            let hits = for u in uses {
+                if u == dst { break true }
+            } else { false }
+            if !hits { continue }
+            saw_use = true
+            let ok = match inst {
+                .BinOp { op, lhs, rhs, .. } => {
+                    if is_fp {
+                        if op is .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge {
+                            true
+                        } else if op == .Add {
+                            let other = if lhs == dst { rhs } else { lhs }
+                            if lhs == rhs {
+                                true
+                            } else {
+                                match val_tv.lookup(other) {
+                                    .Some(otv) => opt_unbox_is_proven_unboxed(otv) && opt_unbox_is_numeric(otv.ty),
+                                    .None => false,
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        opt_unbox_is_bitwise_op(op)
+                    }
+                },
+                .UnaryOp { op, .. } => {
+                    if is_fp { op is .Neg | .Pos } else { op == .BitNot }
+                },
+                _ => false,
+            }
+            if !ok { return .None }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if u == dst { return .None }
+        }
+    }
+    if saw_use { .Some(cand_ty) } else { .None }
+}
+
+priv fn opt_unbox_imul_all_uses_numeric(f: SsaFunc, dst: u64, val_tv: Map<u64, SsaTypedVal>, cat: IntrinsicCatalog) -> bool {
+    let saw_use = false
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            let hits = for u in uses {
+                if u == dst { break true }
+            } else { false }
+            if !hits { continue }
+            saw_use = true
+            let ok = match inst {
+                .BinOp { op, lhs, rhs, .. } => {
+                    if opt_unbox_is_bitwise_op(op) {
+                        true
+                    } else if op is .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge {
+                        let other = if lhs == dst { rhs } else { lhs }
+                        if lhs == rhs {
+                            true
+                        } else {
+                            match val_tv.lookup(other) {
+                                .Some(otv) => opt_unbox_is_proven_unboxed(otv) && opt_unbox_is_numeric(otv.ty),
+                                .None => false,
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .UnaryOp { op, .. } => op is .Neg | .Pos | .BitNot,
+                .IntrinsicCall { intrinsic_id, .. } => {
+                    match intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) {
+                        .Some(desc) => desc.receiver == "Math" && desc.is_static && (desc.method == "imul" || desc.method == "clz32"),
+                        .None => false,
+                    }
+                },
+                _ => false,
+            }
+            if !ok { return false }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if u == dst { return false }
+        }
+    }
+    saw_use
+}
+
+priv fn opt_unbox_collect_loop_blocks(f: SsaFunc) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if f.blocks.len() < 2u64 { return out }
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    for lp in loops {
+        for bi in lp.body_idxs {
+            out.insert(bi)
+        }
+    }
+    out
+}
+
 priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxStats, count_consts: bool, allow_one_num_arith: bool = false) {
     if f.blocks.is_empty() { return }
     let pinned = opt_unbox_collect_rc_pinned(f)
     let no_widen = opt_unbox_collect_no_widen_i32(m, f)
     let incoming = opt_unbox_collect_incoming_edges(f)
     let val_tv = opt_unbox_collect_val_tvs(f)
+    let loop_blocks = opt_unbox_collect_loop_blocks(f)
+    let cat = build_intrinsic_catalog()
 
     // Track locals that have values loaded from them pinned by RC ops.
     let rc_pinned_slots: Set<u64> = Set.new()
@@ -1570,6 +1759,41 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                                 val_tv.insert(dst, new_tv)
                                 stats.unboxed_ops += 1u64
                                 changed = true
+                            }
+                        }
+                    },
+                    .IcGetElem { dst, site_id, obj, key, tv } => {
+                        if pinned.contains(dst) || opt_unbox_is_proven_unboxed(tv) { continue }
+                        let otv = val_tv.lookup(obj) ?? continue
+                        if opt_unbox_ta_get_unboxed_ty(f, dst, otv, loop_blocks.contains(bi), val_tv) is .Some(rty) {
+                            if rty == .F64 && no_widen.contains(dst) { continue }
+                            let new_tv = opt_unbox_unboxed_tv(rty)
+                            if opt_unbox_val_change_safe(m, f, dst, new_tv) {
+                                f.blocks[bi].insts[ii] = .IcGetElem { dst, site_id, obj, key, tv: new_tv }
+                                val_tv.insert(dst, new_tv)
+                                stats.unboxed_ops += 1u64
+                                changed = true
+                            }
+                        }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+                        if pinned.contains(dst) || opt_unbox_is_proven_unboxed(tv) { continue }
+                        if args.len() != 2u64 { continue }
+                        let desc = intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) ?? continue
+                        if desc.receiver == "Math" && desc.is_static && desc.method == "imul" {
+                            let t0 = val_tv.lookup(args[0]) ?? continue
+                            let t1 = val_tv.lookup(args[1]) ?? continue
+                            if opt_unbox_is_proven_unboxed(t0) && t0.ty == .I32
+                                && opt_unbox_is_proven_unboxed(t1) && t1.ty == .I32
+                                && opt_unbox_imul_all_uses_numeric(f, dst, val_tv, cat)
+                            {
+                                let new_tv = opt_unbox_unboxed_tv(.I32)
+                                if opt_unbox_val_change_safe(m, f, dst, new_tv) {
+                                    f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id, args: args.clone(), tv: new_tv }
+                                    val_tv.insert(dst, new_tv)
+                                    stats.unboxed_ops += 1u64
+                                    changed = true
+                                }
                             }
                         }
                     },
@@ -3536,8 +3760,16 @@ priv fn opt_unbox_insert_boundary_boxes(m: SsaModule, mut f: SsaFunc, cat: Intri
                     .IcSet { site_id, obj, name_id, val: nv }
                 },
                 .IcSetElem { site_id, obj, key, val } => {
-                    let nk = opt_unbox_get_or_emit_box(mut f, mut out_insts, mut box_cache, val_tv, key)
-                    let nv = opt_unbox_get_or_emit_box(mut f, mut out_insts, mut box_cache, val_tv, val)
+                    let skip_k = match val_tv.lookup(key) {
+                        .Some(ktv) => opt_unbox_is_proven_unboxed(ktv) && opt_unbox_is_numeric(ktv.ty),
+                        .None => false,
+                    }
+                    let skip_v = match val_tv.lookup(val) {
+                        .Some(vtv) => opt_unbox_is_proven_unboxed(vtv) && opt_unbox_is_numeric(vtv.ty),
+                        .None => false,
+                    }
+                    let nk = if skip_k { key } else { opt_unbox_get_or_emit_box(mut f, mut out_insts, mut box_cache, val_tv, key) }
+                    let nv = if skip_v { val } else { opt_unbox_get_or_emit_box(mut f, mut out_insts, mut box_cache, val_tv, val) }
                     .IcSetElem { site_id, obj, key: nk, val: nv }
                 },
                 .IcCallMethod { dst, site_id, recv, name_id, args, tv } => {
