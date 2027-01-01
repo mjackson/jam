@@ -985,7 +985,7 @@ typedef struct JamAotProfileCounters {
     uint64_t aot_ic_get, aot_ic_set, aot_ic_call_method, aot_obj_new, aot_closure_new;
     uint64_t aot_jsval_dup, aot_jsval_free, aot_js_binop, aot_js_unop, aot_js_call;
     uint64_t aot_rt_op_total, rt_op_counts[40], qjs_box_str, qjs_val_to_str, str_concat;
-    uint64_t web_aot_op_total, web_op_counts[64], arena_alloc;
+    uint64_t web_aot_op_total, web_op_counts[80], arena_alloc;
 } JamAotProfileCounters;
 static int g_aot_profile_enabled = 0;
 static JamAotProfileCounters g_aot_prof;
@@ -994,7 +994,7 @@ static void *prof_arena_alloc(JamArena *a, uint64_t sz, uint64_t al) { g_aot_pro
 static void prof_str_concat(JamArena *a, const uint8_t *ap, uint64_t al, const uint8_t *bp, uint64_t bl, const uint8_t **op, uint64_t *ol) { g_aot_prof.str_concat++; host_str_concat(a, ap, al, bp, bl, op, ol); }
 static void prof_qjs_val_to_str(JamRequestCtx *c, uint64_t v, const uint8_t **op, uint64_t *ol) { g_aot_prof.qjs_val_to_str++; jam_qjs_bridge_val_to_str(c, v, op, ol); }
 static uint64_t prof_qjs_box_str(JamRequestCtx *c, const uint8_t *p, uint64_t l) { g_aot_prof.qjs_box_str++; return jam_qjs_bridge_box_str(c, p, l); }
-static int32_t prof_web_aot_op(JamRequestCtx *c, uint32_t op, double an, const uint8_t *ap, uint64_t al, const uint8_t *bp, uint64_t bl, const uint8_t *cp, uint64_t cl, const uint8_t **op2, uint64_t *ol) { g_aot_prof.web_aot_op_total++; if (op < 64u) g_aot_prof.web_op_counts[op]++; return host_web_aot_op(c, op, an, ap, al, bp, bl, cp, cl, op2, ol); }
+static int32_t prof_web_aot_op(JamRequestCtx *c, uint32_t op, double an, const uint8_t *ap, uint64_t al, const uint8_t *bp, uint64_t bl, const uint8_t *cp, uint64_t cl, const uint8_t **op2, uint64_t *ol) { g_aot_prof.web_aot_op_total++; if (op < 80u) g_aot_prof.web_op_counts[op]++; return host_web_aot_op(c, op, an, ap, al, bp, bl, cp, cl, op2, ol); }
 static uint64_t prof_aot_ic_get(JamRequestCtx *c, uint32_t s, uint64_t o, const uint8_t *n, uint64_t nl) { g_aot_prof.aot_ic_get++; return jam_qjs_bridge_aot_ic_get(c, s, o, n, nl); }
 static int32_t prof_aot_ic_set(JamRequestCtx *c, uint32_t s, uint64_t o, const uint8_t *n, uint64_t nl, uint64_t v) { g_aot_prof.aot_ic_set++; return jam_qjs_bridge_aot_ic_set(c, s, o, n, nl, v); }
 static uint64_t prof_aot_ic_call_method(JamRequestCtx *c, uint32_t s, uint64_t r, const uint8_t *n, uint64_t nl, uint32_t ac, const uint64_t *av) { g_aot_prof.aot_ic_call_method++; return jam_qjs_bridge_aot_ic_call_method(c, s, r, n, nl, ac, av); }
@@ -1071,14 +1071,14 @@ static void prof_append_u64(char *buf, size_t cap, size_t *pos, const char *k, u
 
 static void prof_append_top_ops(char *buf, size_t cap, size_t *pos, const char *k, const uint64_t *arr, size_t len) {
     if (*pos >= cap - 1u) return;
-    uint8_t used[64];
+    uint8_t used[80];
     memset(used, 0, sizeof(used));
     int n = snprintf(buf + *pos, cap - *pos, ",\"%s\":{", k);
     if (n > 0) { size_t sn = (size_t)n; *pos = (sn < cap - *pos) ? (*pos + sn) : (cap - 1u); }
     int first = 1;
     for (int pick = 0; pick < 8; pick++) {
         size_t best_i = len; uint64_t best_v = 0u;
-        for (size_t i = 0; i < len && i < 64u; i++) {
+        for (size_t i = 0; i < len && i < 80u; i++) {
             if (!used[i] && arr[i] > best_v) { best_v = arr[i]; best_i = i; }
         }
         if (best_i >= len || best_v == 0u) break;
@@ -1110,7 +1110,7 @@ void jam_aot_profile_dump_stderr(size_t arena_used, size_t req_handles_peak) {
     prof_append_u64(buf, sizeof(buf), &pos, "qjs_val_to_str", g_aot_prof.qjs_val_to_str);
     prof_append_u64(buf, sizeof(buf), &pos, "str_concat", g_aot_prof.str_concat);
     prof_append_u64(buf, sizeof(buf), &pos, "web_aot_op_total", g_aot_prof.web_aot_op_total);
-    if (g_aot_prof.web_aot_op_total > 0u) prof_append_top_ops(buf, sizeof(buf), &pos, "web_ops", g_aot_prof.web_op_counts, 64u);
+    if (g_aot_prof.web_aot_op_total > 0u) prof_append_top_ops(buf, sizeof(buf), &pos, "web_ops", g_aot_prof.web_op_counts, 80u);
     prof_append_u64(buf, sizeof(buf), &pos, "arena_alloc", g_aot_prof.arena_alloc);
     if (pos < sizeof(buf) - 2u) { buf[pos++] = '}'; buf[pos++] = '\n'; }
     ssize_t wn = write(STDERR_FILENO, buf, pos);

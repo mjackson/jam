@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <malloc/malloc.h>
@@ -381,10 +382,9 @@ int32_t jam_zygote_start_or_child(
     (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     const char *prof_env = getenv("JAM_AOT_PROFILE");
-    int prof_from_env = (prof_env && prof_env[0] == '1' && prof_env[1] == '\0');
+    int prof_on = jam_aot_profile_is_enabled() || (prof_env && prof_env[0] == '1' && prof_env[1] == '\0');
     char exe_path[1024];
-    int can_reexec = g_zygote_reexec_enabled && !prof_from_env && !jam_aot_profile_is_enabled()
-        && resolve_self_exe(exe_path, sizeof(exe_path)) == 0;
+    int can_reexec = g_zygote_reexec_enabled && resolve_self_exe(exe_path, sizeof(exe_path)) == 0;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -394,7 +394,6 @@ int32_t jam_zygote_start_or_child(
     }
     if (pid == 0) {
         close(fds[0]);
-        if (prof_from_env) jam_aot_profile_set(1);
         if (can_reexec) {
             if (fds[1] != JAM_ZYGOTE_INHERITED_FD) {
                 if (dup2(fds[1], JAM_ZYGOTE_INHERITED_FD) < 0) {
@@ -404,11 +403,16 @@ int32_t jam_zygote_start_or_child(
             }
             (void)fcntl(JAM_ZYGOTE_INHERITED_FD, F_SETFD, 0);
             close_fds_except(JAM_ZYGOTE_INHERITED_FD);
-            char *argv[] = { "jam-zygote", "--jam-internal-zygote", NULL };
+            char *argv[] = {
+                "jam-zygote",
+                prof_on ? "--jam-internal-zygote-profile" : "--jam-internal-zygote",
+                NULL
+            };
             char *envp[] = { NULL };
             execve(exe_path, argv, envp);
             _exit(127);
         }
+        if (prof_on) jam_aot_profile_set(1);
         close_fds_except(fds[1]);
         *out_ctrl_fd = (int32_t)fds[1];
         *out_pid = 0;
@@ -447,6 +451,23 @@ int32_t jam_zygote_harden_self(int32_t *out_has_ns, size_t out_cap) {
     fsize_lim.rlim_cur = 16u * 1024u * 1024u;
     fsize_lim.rlim_max = 16u * 1024u * 1024u;
     (void)setrlimit(RLIMIT_FSIZE, &fsize_lim);
+#if defined(__linux__)
+    (void)clearenv();
+#elif defined(__APPLE__)
+    char ***ep = _NSGetEnviron();
+    if (ep && *ep) {
+        for (size_t guard = 0u; guard < 4096u && (*ep)[0] != NULL; guard++) {
+            const char *entry = (*ep)[0];
+            const char *eq = strchr(entry, '=');
+            size_t klen = eq ? (size_t)(eq - entry) : strlen(entry);
+            if (klen == 0u || klen >= 256u) { (*ep)[0] = NULL; break; }
+            char key[256];
+            memcpy(key, entry, klen);
+            key[klen] = '\0';
+            if (unsetenv(key) != 0 || (*ep)[0] == entry) { (*ep)[0] = NULL; break; }
+        }
+    }
+#endif
     (void)setenv("TZ", "UTC", 1);
     tzset();
     int32_t has_ns = 0;
@@ -1673,7 +1694,7 @@ uint64_t jam_worker_arena_stage_bytes(JamWorkerRt *rt, const uint8_t *data, size
 
 void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id) {
     if (!rt) return;
-    if (jam_aot_profile_is_enabled()) {
+    if (rt->req_active && jam_aot_profile_is_enabled()) {
         size_t pk = rt->req_handle_peak;
         if (rt->qjs_ctx) {
             size_t pk2 = jam_qjs_req_handle_peak(rt->qjs_ctx);
