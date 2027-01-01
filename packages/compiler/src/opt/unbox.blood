@@ -1115,23 +1115,50 @@ priv fn opt_unbox_narrow_bounded_ivs(
         }
     }
     // Propagate ConstI32 and len_bounds through single-incoming Br block params
-    // (e.g. loop-version entry guards and chained LICM/LV preheaders).
+    // (e.g. loop-version entry guards and chained LICM/LV preheaders), and merge
+    // proven String.length/ArrayLen i32.P.U block params (e.g. col.fast/col.slow after unbox).
     for _prop_round in 0..8 {
         let prop_changed = false
         for bi in 0..f.blocks.len() {
-            if cfg.norm_preds[bi].len() != 1u64 || !cfg.exc_preds[bi].is_empty() { continue }
-            for p in f.blocks[bi].params {
-                if single_br_in.lookup(p.val) is .Some(list) && list.len() == 1u64 {
-                    if p.prov == .Proven && p.rc == .Unboxed && p.ty == .I32 && const_i32.lookup(p.val) is .None {
-                        if const_i32.lookup(list[0]) is .Some(cv) {
-                            const_i32.insert(p.val, cv)
-                            prop_changed = true
+            if !cfg.exc_preds[bi].is_empty() { continue }
+            for pi in 0..f.blocks[bi].params.len() {
+                let p = f.blocks[bi].params[pi]
+                if cfg.norm_preds[bi].len() == 1u64 {
+                    if single_br_in.lookup(p.val) is .Some(list) && list.len() == 1u64 {
+                        if p.prov == .Proven && p.rc == .Unboxed && p.ty == .I32 && const_i32.lookup(p.val) is .None {
+                            if const_i32.lookup(list[0]) is .Some(cv) {
+                                const_i32.insert(p.val, cv)
+                                prop_changed = true
+                            }
+                        }
+                        if p.prov == .Proven && p.rc == .Unboxed && p.ty == .I32 && !len_bounds.contains(p.val) {
+                            if len_bounds.contains(list[0]) {
+                                len_bounds.insert(p.val)
+                                prop_changed = true
+                            }
                         }
                     }
-                    if p.prov == .Proven && p.rc == .Unboxed && p.ty == .I32 && !len_bounds.contains(p.val) {
-                        if len_bounds.contains(list[0]) {
-                            len_bounds.insert(p.val)
-                            prop_changed = true
+                } else if cfg.norm_preds[bi].len() > 1u64 && !pinned.contains(p.val) && !len_bounds.contains(p.val) {
+                    let inc = incoming[bi][pi]
+                    if !inc.is_empty() {
+                        let all_len = true
+                        for av in inc {
+                            if !len_bounds.contains(av) {
+                                all_len = false
+                                break
+                            }
+                        }
+                        if all_len {
+                            let i32_tv = opt_unbox_unboxed_tv(.I32)
+                            if p.prov == .Proven && p.rc == .Unboxed && p.ty == .I32 {
+                                len_bounds.insert(p.val)
+                                prop_changed = true
+                            } else if opt_unbox_val_change_safe(m, f, p.val, i32_tv) {
+                                f.blocks[bi].params[pi] = SsaBlockParam { val: p.val, ty: .I32, prov: .Proven, rc: .Unboxed }
+                                val_tv.insert(p.val, i32_tv)
+                                len_bounds.insert(p.val)
+                                prop_changed = true
+                            }
                         }
                     }
                 }
@@ -2225,6 +2252,74 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                             }
                         }
                     },
+                    .IcGet { dst, site_id, obj, name_id, tv } => {
+                        if name_id < m.strings.len() && m.strings[name_id] == "length" {
+                            let otv = val_tv.lookup(obj) ?? continue
+                            if otv.prov == .Proven && otv.ty == .Str {
+                                if intrinsic_lookup(cat, "String", "length") is .Some(desc) {
+                                    let want_tv = opt_unbox_unboxed_tv(.I32)
+                                    let new_tv = if !pinned.contains(dst) && opt_unbox_val_change_safe(m, f, dst, want_tv) {
+                                        want_tv
+                                    } else {
+                                        tv
+                                    }
+                                    f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: [obj], tv: new_tv }
+                                    val_tv.insert(dst, new_tv)
+                                    stats.unboxed_ops += 1u64
+                                    changed = true
+                                }
+                            }
+                        }
+                        let _ = site_id
+                    },
+                    .IcCallMethod { dst, site_id, recv, name_id, args, tv } => {
+                        if name_id < m.strings.len() {
+                            let rtv = val_tv.lookup(recv) ?? continue
+                            if rtv.prov == .Proven && rtv.ty == .Str {
+                                let mname = m.strings[name_id]
+                                let rewrite_ok = false
+                                if mname == "charCodeAt" && args.len() == 1u64 {
+                                    rewrite_ok = true
+                                } else if mname == "charAt" && args.len() == 1u64 {
+                                    // Preserve emit_codecs.blood's zero-alloc `str_builder_append(sb, s.charAt(i))` fusion.
+                                    let fused_sb = if ii + 1u64 < f.blocks[bi].insts.len() {
+                                        if f.blocks[bi].insts[ii + 1u64] is .IntrinsicCall { intrinsic_id: next_iid, args: next_args, .. } {
+                                            next_iid == SSA_INTR_STR_BUILDER_APPEND && next_args.len() >= 2u64 && next_args[1] == dst
+                                        } else { false }
+                                    } else { false }
+                                    if !fused_sb { rewrite_ok = true }
+                                } else if mname == "indexOf" && args.len() == 1u64 {
+                                    if val_tv.lookup(args[0]) is .Some(atv) {
+                                        if atv.prov == .Proven && atv.ty == .Str { rewrite_ok = true }
+                                    }
+                                } else if mname == "slice" && (args.len() == 1u64 || args.len() == 2u64) {
+                                    let all_i32 = true
+                                    for a in args {
+                                        match val_tv.lookup(a) {
+                                            .Some(atv) => {
+                                                if !(atv.prov == .Proven && atv.ty == .I32) { all_i32 = false; break }
+                                            },
+                                            .None => { all_i32 = false; break },
+                                        }
+                                    }
+                                    rewrite_ok = all_i32
+                                }
+                                if rewrite_ok {
+                                    if intrinsic_lookup(cat, "String", mname) is .Some(desc) {
+                                        if !desc.is_static && !desc.is_getter && intrinsic_arity_ok(desc, args.len().to_u32()) {
+                                            let call_args: Vec<u64> = [recv]
+                                            for a in args { call_args.push(a) }
+                                            f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id: desc.id.id, args: move call_args, tv }
+                                            val_tv.insert(dst, tv)
+                                            stats.unboxed_ops += 1u64
+                                            changed = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = site_id
+                    },
                     .IntrinsicCall { dst, intrinsic_id, args, tv } => {
                         if pinned.contains(dst) || opt_unbox_is_proven_unboxed(tv) { continue }
                         if args.len() != 2u64 { continue }
@@ -2232,8 +2327,8 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
                         if desc.receiver == "Math" && desc.is_static && desc.method == "imul" {
                             let t0 = val_tv.lookup(args[0]) ?? continue
                             let t1 = val_tv.lookup(args[1]) ?? continue
-                            if opt_unbox_is_proven_unboxed(t0) && t0.ty == .I32
-                                && opt_unbox_is_proven_unboxed(t1) && t1.ty == .I32
+                            if t0.prov != .Dynamic && opt_unbox_is_numeric(t0.ty)
+                                && t1.prov != .Dynamic && opt_unbox_is_numeric(t1.ty)
                                 && opt_unbox_imul_all_uses_numeric(f, dst, val_tv, cat)
                             {
                                 let new_tv = opt_unbox_unboxed_tv(.I32)
@@ -3797,7 +3892,7 @@ priv fn opt_unbox_infer_ret_str(f: SsaFunc, val_tv: Map<u64, SsaTypedVal>) -> bo
     saw_ret
 }
 
-priv fn opt_unbox_str_param_uses_unboxed_ok(f: SsaFunc, pval: u64) -> bool {
+priv fn opt_unbox_str_param_uses_unboxed_ok(m: SsaModule, f: SsaFunc, pval: u64) -> bool {
     for b in f.blocks {
         for inst in b.insts {
             match inst {
@@ -3805,6 +3900,24 @@ priv fn opt_unbox_str_param_uses_unboxed_ok(f: SsaFunc, pval: u64) -> bool {
                     let _ = args
                 },
                 .IntrinsicCall { .. } => {},
+                .IcGet { obj, name_id, .. } => {
+                    if obj == pval {
+                        if name_id >= m.strings.len() || m.strings[name_id] != "length" {
+                            return false
+                        }
+                    }
+                },
+                .IcCallMethod { recv, name_id, args, .. } => {
+                    if recv == pval {
+                        if name_id >= m.strings.len() { return false }
+                        let mn = m.strings[name_id]
+                        let ok = mn == "charCodeAt" || mn == "charAt" || mn == "indexOf" || mn == "slice"
+                        if !ok { return false }
+                    }
+                    for a in args {
+                        if a == pval { return false }
+                    }
+                },
                 .BinOp { op, lhs, rhs, .. } => {
                     if (lhs == pval || rhs == pval)
                         && !(op is .Eq | .Ne | .StrictEq | .StrictNe)
@@ -3815,10 +3928,11 @@ priv fn opt_unbox_str_param_uses_unboxed_ok(f: SsaFunc, pval: u64) -> bool {
                 .TypeGuard { src, kind, .. } => {
                     if src == pval && kind != .IsStr { return false }
                 },
+                .Narrow { src, tv, .. } => {
+                    if src == pval && tv.ty != .Str { return false }
+                },
                 .StoreLocal { .. } | .BoxJsVal { .. } => {},
                 _ => {
-                    // Reject IcCallMethod/IcGet/IcSet/FieldSet/ArraySet/CellSet/Rc*/etc.
-                    // so we never introduce repeated `qjs_box_str` round-trips inside a clone.
                     let uses: Vec<u64> = []
                     ssa_inst_uses(inst, mut uses)
                     for u in uses {
@@ -3901,13 +4015,19 @@ priv fn opt_unbox_param_safe_for_clone(m: SsaModule, f: SsaFunc, pval: u64, pty:
     if !opt_unbox_val_change_safe(m, f, pval, opt_unbox_unboxed_tv(pty)) {
         return false
     }
-    if pty == .Str && !opt_unbox_str_param_uses_unboxed_ok(f, pval) {
+    if pty == .Str && !opt_unbox_str_param_uses_unboxed_ok(m, f, pval) {
         return false
     }
     for b in f.blocks {
         for inst in b.insts {
             match inst {
-                .TypeGuard { src, .. } | .UnboxJsVal { src, .. } | .Narrow { src, .. } => {
+                .TypeGuard { src, kind, .. } => {
+                    if src == pval && !(pty == .Str && kind == .IsStr) { return false }
+                },
+                .Narrow { src, tv, .. } => {
+                    if src == pval && !(pty == .Str && tv.ty == .Str) { return false }
+                },
+                .UnboxJsVal { src, .. } => {
                     if src == pval { return false }
                 },
                 _ => {},
@@ -3983,6 +4103,19 @@ priv fn opt_unbox_make_fast_clone(m: SsaModule, f: SsaFunc, clone_id: u64, sum_o
         if i < clone.blocks[0].params.len() && param_unboxed[i] is .Some(pty) {
             let old_p = clone.blocks[0].params[i]
             clone.blocks[0].params[i] = SsaBlockParam { val: old_p.val, ty: pty, prov: .Proven, rc: .Unboxed }
+            if pty == .Str {
+                let pv = old_p.val
+                let str_u = opt_unbox_unboxed_tv(.Str)
+                for bi in 0..clone.blocks.len() {
+                    for ii in 0..clone.blocks[bi].insts.len() {
+                        if clone.blocks[bi].insts[ii] is .Narrow { dst, src, guard, tv } && src == pv && tv.ty == .Str {
+                            if opt_unbox_val_change_safe(m, clone, dst, str_u) {
+                                clone.blocks[bi].insts[ii] = .Narrow { dst, src, guard, tv: str_u }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4717,6 +4850,9 @@ priv fn opt_unbox_callee_param_is_dynamic(m: SsaModule, fn_id: u64, param_idx: u
 
 priv fn opt_unbox_intrinsic_takes_unboxed_arg(cat: IntrinsicCatalog, intrinsic_id: u32, arg_ty: SsaType) -> bool {
     if intrinsic_id >= 0x10060u32 && intrinsic_id <= 0x10062u32 && arg_ty == .I32 {
+        return true
+    }
+    if (intrinsic_id == 0x10053u32 || intrinsic_id == 0x10054u32) && opt_unbox_is_numeric(arg_ty) {
         return true
     }
     let desc = match intrinsic_by_id(cat, IntrinsicId { id: intrinsic_id }) {
