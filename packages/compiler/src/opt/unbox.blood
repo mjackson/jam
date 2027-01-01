@@ -540,6 +540,625 @@ priv fn opt_unbox_local_init_safe(f: SsaFunc, slot: u64) -> bool {
     true
 }
 
+// ---- Pass A2: Optimistic cyclic phi-web scalar unboxing & bounded IV narrowing ----
+
+priv const OPT_UNBOX_LAT_TOP: u8 = 0u8
+priv const OPT_UNBOX_LAT_BOOL: u8 = 1u8
+priv const OPT_UNBOX_LAT_I32: u8 = 2u8
+priv const OPT_UNBOX_LAT_F64: u8 = 3u8
+priv const OPT_UNBOX_LAT_BOT: u8 = 4u8
+
+priv fn opt_unbox_lat_of_ty(ty: SsaType) -> u8 {
+    match ty {
+        .Bool => OPT_UNBOX_LAT_BOOL,
+        .I32 => OPT_UNBOX_LAT_I32,
+        .F64 => OPT_UNBOX_LAT_F64,
+        _ => OPT_UNBOX_LAT_BOT,
+    }
+}
+
+priv fn opt_unbox_ty_of_lat(lat: u8) -> Option<SsaType> {
+    match lat {
+        1u8 => .Some(.Bool),
+        2u8 => .Some(.I32),
+        3u8 => .Some(.F64),
+        _ => .None,
+    }
+}
+
+priv fn opt_unbox_lat_join(a: u8, b: u8) -> u8 {
+    if a == OPT_UNBOX_LAT_TOP { return b }
+    if b == OPT_UNBOX_LAT_TOP { return a }
+    if a == OPT_UNBOX_LAT_BOT || b == OPT_UNBOX_LAT_BOT { return OPT_UNBOX_LAT_BOT }
+    if a == b { return a }
+    if (a == OPT_UNBOX_LAT_I32 || a == OPT_UNBOX_LAT_F64)
+        && (b == OPT_UNBOX_LAT_I32 || b == OPT_UNBOX_LAT_F64)
+    {
+        return OPT_UNBOX_LAT_F64
+    }
+    OPT_UNBOX_LAT_BOT
+}
+
+priv fn opt_unbox_is_web_binop(op: SsaBinOp) -> bool {
+    op is .Add | .Sub | .Mul | .Div | .Mod
+        | .Lt | .Le | .Gt | .Ge
+        | .Eq | .Ne | .StrictEq | .StrictNe
+        | .BitAnd | .BitOr | .BitXor
+}
+
+priv fn opt_unbox_is_web_unaryop(op: SsaUnaryOp) -> bool {
+    op is .Neg | .Pos | .Not | .BitNot
+}
+
+priv fn opt_unbox_lat_tv(v: u64, lat: Map<u64, u8>, val_tv: Map<u64, SsaTypedVal>) -> SsaTypedVal {
+    if lat.lookup(v) is .Some(lv) {
+        if opt_unbox_ty_of_lat(lv) is .Some(ty) {
+            return opt_unbox_unboxed_tv(ty)
+        }
+    }
+    val_tv.lookup(v) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+}
+
+priv fn opt_unbox_web_edge_ok(
+    tbl: SsaTypeTable,
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    dst: u64,
+    new_tv: SsaTypedVal,
+    lat: Map<u64, u8>,
+    val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    let ti = match bb_idx.lookup(target) {
+        .Some(idx) => idx,
+        .None => return true,
+    }
+    let params = f.blocks[ti].params
+    for k in 0..args.len() {
+        if args[k] == dst && k < params.len() {
+            let p = params[k]
+            let ptv = opt_unbox_lat_tv(p.val, lat, val_tv)
+            if !ssa_prov_at_least(new_tv.prov, ptv.prov) { return false }
+            if !ssa_is_subtype(tbl, new_tv.ty, ptv.ty) { return false }
+            if ptv.rc == .Owned && new_tv.rc == .Borrowed { return false }
+            if ptv.rc == .Unboxed && new_tv.rc != .Unboxed { return false }
+        }
+    }
+    true
+}
+
+priv fn opt_unbox_web_val_sinks_ok(
+    m: SsaModule,
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    dst: u64,
+    new_tv: SsaTypedVal,
+    lat: Map<u64, u8>,
+    val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    let tbl = m.type_table
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .RcFree { src } | .RcDup { src, .. } => {
+                    if src == dst { return false }
+                },
+                .FieldGet { obj, .. } | .FieldSet { obj, .. } => {
+                    if obj == dst { return false }
+                },
+                .Narrow { src, tv, .. } | .UnboxJsVal { src, tv, .. } => {
+                    if src == dst && tv.prov == .Proven { return false }
+                },
+                .StoreLocal { slot, src } => {
+                    if src == dst && slot < f.locals.len() {
+                        if !ssa_val_assignable(tbl, new_tv.ty, f.locals[slot].ty) {
+                            return false
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if inst is .FieldSet { shape_id, field_idx, val, .. } && val == dst {
+                if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                    let kt = m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag
+                    if kt != 4u8 {
+                        let ok = match kt {
+                            0u8 => new_tv.ty == .Bool,
+                            1u8 => new_tv.ty == .I32,
+                            2u8 => new_tv.ty == .F64,
+                            3u8 => new_tv.ty == .Str,
+                            5u8 => new_tv.ty is .Shape { .. } | .Null,
+                            _ => false,
+                        }
+                        if !ok { return false }
+                    }
+                }
+            }
+        }
+        match b.term {
+            .Ret { val: .Some(v) } => {
+                if v == dst && !ssa_is_subtype(tbl, new_tv.ty, f.ret_ty) {
+                    return false
+                }
+            },
+            .Ret { val: .None } => {},
+            .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+                if cond == dst && new_tv.ty != .Bool && new_tv.ty != .Dynamic {
+                    return false
+                }
+                if !opt_unbox_web_edge_ok(tbl, f, bb_idx, then_bb, then_args, dst, new_tv, lat, val_tv) {
+                    return false
+                }
+                if !opt_unbox_web_edge_ok(tbl, f, bb_idx, else_bb, else_args, dst, new_tv, lat, val_tv) {
+                    return false
+                }
+            },
+            .Br { target, args } => {
+                if !opt_unbox_web_edge_ok(tbl, f, bb_idx, target, args, dst, new_tv, lat, val_tv) {
+                    return false
+                }
+            },
+            .Switch { val, cases, default_bb, default_args } => {
+                if val == dst && new_tv.ty != .I32 && new_tv.ty != .Dynamic {
+                    return false
+                }
+                for c in cases {
+                    if !opt_unbox_web_edge_ok(tbl, f, bb_idx, c.target, c.args, dst, new_tv, lat, val_tv) {
+                        return false
+                    }
+                }
+                if !opt_unbox_web_edge_ok(tbl, f, bb_idx, default_bb, default_args, dst, new_tv, lat, val_tv) {
+                    return false
+                }
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                if !opt_unbox_web_edge_ok(tbl, f, bb_idx, normal_bb, normal_args, dst, new_tv, lat, val_tv) {
+                    return false
+                }
+                if !opt_unbox_web_edge_ok(tbl, f, bb_idx, unwind_bb, unwind_args, dst, new_tv, lat, val_tv) {
+                    return false
+                }
+            },
+            .Throw { .. } | .Unreachable => {},
+        }
+    }
+    true
+}
+
+/// Optimistically unbox closed scalar phi-webs across `mem2reg`-promoted loop-header
+/// block parameters and pure scalar arithmetic/comparison/bitwise instructions.
+/// Preserves exact IEEE-754 `-0.0`, `NaN`, `Infinity`, and `INT32_MAX + 1` semantics
+/// by promoting arithmetic to `F64` (never wrapping `I32`).
+priv fn opt_unbox_phi_webs(
+    m: SsaModule,
+    mut f: SsaFunc,
+    pinned: Set<u64>,
+    no_widen: Set<u64>,
+    incoming: Vec<Vec<Vec<u64>>>,
+    mut val_tv: Map<u64, SsaTypedVal>,
+    mut stats: OptUnboxStats,
+) -> bool {
+    if f.blocks.len() < 2u64 { return false }
+    let cfg = opt_cfg_build(f)
+    let bb_idx = opt_unbox_bb_idx_map(f)
+
+    let lat: Map<u64, u8> = Map.new()
+    let seeded: Set<u64> = Set.new()
+    let cand_params: Vec<(u64, u64, u64)> = []
+    let cand_ops: Vec<(u64, u64, u64)> = []
+    let cand_list: Vec<u64> = []
+
+    // Seed lattice from pre-existing Proven Unboxed scalars; mark cyclic candidates Top.
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for pi in 0..b.params.len() {
+            let p = b.params[pi]
+            let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+            if opt_unbox_is_proven_unboxed(ptv) {
+                lat.insert(p.val, opt_unbox_lat_of_ty(p.ty))
+                seeded.insert(p.val)
+            } else if bi > 0u64 && cfg.reachable[bi] && !pinned.contains(p.val) && !incoming[bi][pi].is_empty() {
+                lat.insert(p.val, OPT_UNBOX_LAT_TOP)
+                cand_params.push((bi, pi, p.val))
+                cand_list.push(p.val)
+            } else {
+                lat.insert(p.val, OPT_UNBOX_LAT_BOT)
+            }
+        }
+        for ii in 0..b.insts.len() {
+            let inst = b.insts[ii]
+            let dst = match ssa_inst_def(inst) {
+                .Some(d) => d,
+                .None => continue,
+            }
+            let tv = ssa_inst_typed_val(inst)
+            if opt_unbox_is_proven_unboxed(tv) {
+                lat.insert(dst, opt_unbox_lat_of_ty(tv.ty))
+                seeded.insert(dst)
+                continue
+            }
+            let eligible = if cfg.reachable[bi] && !pinned.contains(dst) {
+                match inst {
+                    .BinOp { op, .. } => opt_unbox_is_web_binop(op),
+                    .UnaryOp { op, .. } => opt_unbox_is_web_unaryop(op),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            if eligible {
+                lat.insert(dst, OPT_UNBOX_LAT_TOP)
+                cand_ops.push((bi, ii, dst))
+                cand_list.push(dst)
+            } else {
+                lat.insert(dst, OPT_UNBOX_LAT_BOT)
+            }
+        }
+        if b.term is .Invoke { dst, .. } {
+            lat.insert(dst, OPT_UNBOX_LAT_BOT)
+        }
+    }
+
+    if cand_params.is_empty() { return false }
+
+    // Phase 1: Fixed-point optimistic propagation (Top -> Bool/I32 -> F64 -> Bot).
+    for _iter in 0..16 {
+        let changed = false
+        for cp in cand_params {
+            let (bi, pi, pv) = cp
+            let old = lat.lookup(pv) ?? OPT_UNBOX_LAT_BOT
+            if old == OPT_UNBOX_LAT_BOT { continue }
+            let acc = OPT_UNBOX_LAT_TOP
+            for a in incoming[bi][pi] {
+                let al = lat.lookup(a) ?? OPT_UNBOX_LAT_BOT
+                acc = opt_unbox_lat_join(acc, al)
+                if acc == OPT_UNBOX_LAT_BOT { break }
+            }
+            let next = opt_unbox_lat_join(old, acc)
+            if next == OPT_UNBOX_LAT_F64 && no_widen.contains(pv) {
+                next = OPT_UNBOX_LAT_BOT
+            }
+            if next != old {
+                lat.insert(pv, next)
+                changed = true
+            }
+        }
+        for co in cand_ops {
+            let (bi, ii, dv) = co
+            let old = lat.lookup(dv) ?? OPT_UNBOX_LAT_BOT
+            if old == OPT_UNBOX_LAT_BOT { continue }
+            let allow_promote = !no_widen.contains(dv)
+            let next = match f.blocks[bi].insts[ii] {
+                .BinOp { op, lhs, rhs, tv, .. } => {
+                    let ll = lat.lookup(lhs) ?? OPT_UNBOX_LAT_BOT
+                    let rl = lat.lookup(rhs) ?? OPT_UNBOX_LAT_BOT
+                    if ll == OPT_UNBOX_LAT_BOT || rl == OPT_UNBOX_LAT_BOT {
+                        OPT_UNBOX_LAT_BOT
+                    } else if ll == OPT_UNBOX_LAT_TOP || rl == OPT_UNBOX_LAT_TOP {
+                        OPT_UNBOX_LAT_TOP
+                    } else {
+                        let lty = opt_unbox_ty_of_lat(ll) ?? .Dynamic
+                        let rty = opt_unbox_ty_of_lat(rl) ?? .Dynamic
+                        match opt_unbox_binop_result_ty(op, lty, rty, allow_promote, tv.ty) {
+                            .Some(rty) => opt_unbox_lat_of_ty(rty),
+                            .None => OPT_UNBOX_LAT_BOT,
+                        }
+                    }
+                },
+                .UnaryOp { op, src, tv, .. } => {
+                    let sl = lat.lookup(src) ?? OPT_UNBOX_LAT_BOT
+                    if sl == OPT_UNBOX_LAT_BOT {
+                        OPT_UNBOX_LAT_BOT
+                    } else if sl == OPT_UNBOX_LAT_TOP {
+                        OPT_UNBOX_LAT_TOP
+                    } else {
+                        let sty = opt_unbox_ty_of_lat(sl) ?? .Dynamic
+                        match opt_unbox_unaryop_result_ty(op, sty, allow_promote, tv.ty) {
+                            .Some(rty) => opt_unbox_lat_of_ty(rty),
+                            .None => OPT_UNBOX_LAT_BOT,
+                        }
+                    }
+                },
+                _ => OPT_UNBOX_LAT_BOT,
+            }
+            let merged = if next == OPT_UNBOX_LAT_BOT {
+                OPT_UNBOX_LAT_BOT
+            } else {
+                opt_unbox_lat_join(old, next)
+            }
+            if merged == OPT_UNBOX_LAT_F64 && no_widen.contains(dv) {
+                lat.insert(dv, OPT_UNBOX_LAT_BOT)
+                changed = true
+            } else if merged != old {
+                lat.insert(dv, merged)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+
+    // Drop any unresolved Top values.
+    for v in cand_list {
+        let lv = lat.lookup(v) ?? OPT_UNBOX_LAT_BOT
+        if lv == OPT_UNBOX_LAT_TOP {
+            lat.insert(v, OPT_UNBOX_LAT_BOT)
+        }
+    }
+
+    // Phase 2: Require every promoted cycle to be grounded by a concrete Proven scalar seed.
+    let schanged = true
+    while schanged {
+        schanged = false
+        for cp in cand_params {
+            let (bi, pi, pv) = cp
+            if seeded.contains(pv) { continue }
+            let lv = lat.lookup(pv) ?? OPT_UNBOX_LAT_BOT
+            if opt_unbox_ty_of_lat(lv) is .None { continue }
+            let has_seed = for a in incoming[bi][pi] {
+                if seeded.contains(a) { break true }
+            } else { false }
+            if has_seed {
+                seeded.insert(pv)
+                schanged = true
+            }
+        }
+        for co in cand_ops {
+            let (bi, ii, dv) = co
+            if seeded.contains(dv) { continue }
+            let lv = lat.lookup(dv) ?? OPT_UNBOX_LAT_BOT
+            if opt_unbox_ty_of_lat(lv) is .None { continue }
+            let ok = match f.blocks[bi].insts[ii] {
+                .BinOp { lhs, rhs, .. } => seeded.contains(lhs) && seeded.contains(rhs),
+                .UnaryOp { src, .. } => seeded.contains(src),
+                _ => false,
+            }
+            if ok {
+                seeded.insert(dv)
+                schanged = true
+            }
+        }
+    }
+    for v in cand_list {
+        if !seeded.contains(v) {
+            lat.insert(v, OPT_UNBOX_LAT_BOT)
+        }
+    }
+
+    // Phase 3: Sink-safety pruning until every remaining member passes all downstream checks.
+    let pchanged = true
+    while pchanged {
+        pchanged = false
+        for v in cand_list {
+            let lv = lat.lookup(v) ?? OPT_UNBOX_LAT_BOT
+            let ty = opt_unbox_ty_of_lat(lv) ?? continue
+            let new_tv = opt_unbox_unboxed_tv(ty)
+            if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, v, new_tv, lat, val_tv) {
+                lat.insert(v, OPT_UNBOX_LAT_BOT)
+                pchanged = true
+            }
+        }
+        for cp in cand_params {
+            let (bi, pi, pv) = cp
+            let lv = lat.lookup(pv) ?? OPT_UNBOX_LAT_BOT
+            if opt_unbox_ty_of_lat(lv) is .None { continue }
+            for a in incoming[bi][pi] {
+                let al = lat.lookup(a) ?? OPT_UNBOX_LAT_BOT
+                if opt_unbox_ty_of_lat(al) is .None {
+                    lat.insert(pv, OPT_UNBOX_LAT_BOT)
+                    pchanged = true
+                    break
+                }
+            }
+        }
+        for co in cand_ops {
+            let (bi, ii, dv) = co
+            let lv = lat.lookup(dv) ?? OPT_UNBOX_LAT_BOT
+            if opt_unbox_ty_of_lat(lv) is .None { continue }
+            let bad = match f.blocks[bi].insts[ii] {
+                .BinOp { lhs, rhs, .. } => {
+                    opt_unbox_ty_of_lat(lat.lookup(lhs) ?? OPT_UNBOX_LAT_BOT) is .None
+                        || opt_unbox_ty_of_lat(lat.lookup(rhs) ?? OPT_UNBOX_LAT_BOT) is .None
+                },
+                .UnaryOp { src, .. } => {
+                    opt_unbox_ty_of_lat(lat.lookup(src) ?? OPT_UNBOX_LAT_BOT) is .None
+                },
+                _ => true,
+            }
+            if bad {
+                lat.insert(dv, OPT_UNBOX_LAT_BOT)
+                pchanged = true
+            }
+        }
+    }
+
+    // Phase 4: Commit surviving unboxed phi-web members.
+    let committed = false
+    for cp in cand_params {
+        let (bi, pi, pv) = cp
+        let ty = opt_unbox_ty_of_lat(lat.lookup(pv) ?? OPT_UNBOX_LAT_BOT) ?? continue
+        let new_tv = opt_unbox_unboxed_tv(ty)
+        f.blocks[bi].params[pi] = SsaBlockParam { val: pv, ty, prov: .Proven, rc: .Unboxed }
+        val_tv.insert(pv, new_tv)
+        stats.unboxed_locals += 1u64
+        committed = true
+    }
+    for co in cand_ops {
+        let (bi, ii, dv) = co
+        let ty = opt_unbox_ty_of_lat(lat.lookup(dv) ?? OPT_UNBOX_LAT_BOT) ?? continue
+        let new_tv = opt_unbox_unboxed_tv(ty)
+        match f.blocks[bi].insts[ii] {
+            .BinOp { dst, op, lhs, rhs, .. } => {
+                f.blocks[bi].insts[ii] = .BinOp { dst, op, lhs, rhs, tv: new_tv }
+                val_tv.insert(dv, new_tv)
+                stats.unboxed_ops += 1u64
+                committed = true
+            },
+            .UnaryOp { dst, op, src, .. } => {
+                f.blocks[bi].insts[ii] = .UnaryOp { dst, op, src, tv: new_tv }
+                val_tv.insert(dv, new_tv)
+                stats.unboxed_ops += 1u64
+                committed = true
+            },
+            _ => {},
+        }
+    }
+    committed
+}
+
+/// Bounded induction-variable range narrowing (`0 <= iv <= limit` with proven `ConstI32`
+/// init, positive `step`, and `limit + step <= INT32_MAX` checked in `i64`).
+/// Safely narrows `iv`, `iv + step`, and bound comparisons from `F64` back to `I32`/`Bool`
+/// without ever wrapping `INT32_MAX + 1` or losing IEEE-754 `-0.0`.
+priv fn opt_unbox_narrow_bounded_ivs(
+    m: SsaModule,
+    mut f: SsaFunc,
+    pinned: Set<u64>,
+    incoming: Vec<Vec<Vec<u64>>>,
+    mut val_tv: Map<u64, SsaTypedVal>,
+) -> bool {
+    if f.blocks.len() < 2u64 { return false }
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    if loops.is_empty() { return false }
+
+    let const_i32: Map<u64, i32> = Map.new()
+    let def_loc: Map<u64, (u64, u64)> = Map.new()
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if inst is .ConstI32 { dst, val } {
+                const_i32.insert(dst, val)
+            }
+            if ssa_inst_def(inst) is .Some(d) {
+                def_loc.insert(d, (bi, ii))
+            }
+        }
+    }
+
+    let narrowed_any = false
+    let i32_tv = opt_unbox_unboxed_tv(.I32)
+    for lp in loops {
+        if !lp.is_reducible || !lp.has_outside_entry { continue }
+        let h_idx = lp.header_idx
+        let h = f.blocks[h_idx]
+        if h.params.is_empty() { continue }
+        // Require header terminator to be a direct bound check `CondBr(cmp, body, exit)`.
+        let cmp_val = match h.term {
+            .CondBr { cond, then_bb, else_bb, .. } => {
+                let ti = cfg.bb_idx.lookup(then_bb) ?? continue
+                let ei = cfg.bb_idx.lookup(else_bb) ?? continue
+                if !lp.body_set.contains(ti) || lp.body_set.contains(ei) { continue }
+                cond
+            },
+            _ => continue,
+        }
+        let (cmp_bi, cmp_ii) = def_loc.lookup(cmp_val) ?? continue
+        if cmp_bi != h_idx { continue }
+        let (cmp_op, cmp_lhs, cmp_rhs) = match f.blocks[cmp_bi].insts[cmp_ii] {
+            .BinOp { op, lhs, rhs, .. } => (op, lhs, rhs),
+            _ => continue,
+        }
+        if !(cmp_op is .Lt | .Le) { continue }
+        let limit_v = const_i32.lookup(cmp_rhs) ?? continue
+        if limit_v < 0 { continue }
+
+        // Find matching header param `iv` used as `cmp_lhs`.
+        let match_pi: Option<u64> = .None
+        for pi in 0..h.params.len() {
+            if h.params[pi].val == cmp_lhs {
+                match_pi = .Some(pi)
+                break
+            }
+        }
+        let pi = match_pi ?? continue
+        let iv_p = h.params[pi]
+        if iv_p.prov != .Proven || iv_p.rc != .Unboxed || iv_p.ty != .F64 { continue }
+        if pinned.contains(iv_p.val) { continue }
+
+        // Collect all incoming edges: outside edges must be non-negative ConstI32 <= limit;
+        // back-edges must all share a single `inc = BinOp(Add, iv, ConstI32(step))` with step >= 1.
+        let outside_ok = true
+        let saw_outside = false
+        let saw_back = false
+        let back_inc: Option<u64> = .None
+        let back_ok = true
+        let n_args = incoming[h_idx][pi].len()
+        let preds = cfg.norm_preds[h_idx]
+        if n_args == 0u64 { continue }
+        // Inspect edges directly from predecessors for exact inside/outside classification.
+        for pred_bi in preds {
+            if !cfg.reachable[pred_bi] { continue }
+            let is_back = lp.body_set.contains(pred_bi)
+            let edge_arg: Option<u64> = .None
+            match f.blocks[pred_bi].term {
+                .Br { target, args } => {
+                    if target == h.id && pi < args.len() { edge_arg = .Some(args[pi]) }
+                },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if then_bb == h.id && pi < then_args.len() { edge_arg = .Some(then_args[pi]) }
+                    else if else_bb == h.id && pi < else_args.len() { edge_arg = .Some(else_args[pi]) }
+                },
+                _ => {
+                    outside_ok = false
+                    back_ok = false
+                },
+            }
+            let av = edge_arg ?? { outside_ok = false; back_ok = false; continue }
+            if !is_back {
+                saw_outside = true
+                match const_i32.lookup(av) {
+                    .Some(init_v) => {
+                        if init_v < 0 || init_v > limit_v { outside_ok = false }
+                    },
+                    .None => { outside_ok = false },
+                }
+            } else {
+                saw_back = true
+                if back_inc is .None {
+                    back_inc = .Some(av)
+                } else if back_inc != .Some(av) {
+                    back_ok = false
+                }
+            }
+        }
+        if !saw_outside || !outside_ok || !saw_back || !back_ok { continue }
+        let inc_v = back_inc ?? continue
+        if pinned.contains(inc_v) { continue }
+        let (inc_bi, inc_ii) = def_loc.lookup(inc_v) ?? continue
+        if !lp.body_set.contains(inc_bi) { continue }
+        let (inc_op, inc_lhs, inc_rhs) = match f.blocks[inc_bi].insts[inc_ii] {
+            .BinOp { op, lhs, rhs, tv, .. } => {
+                if tv.prov != .Proven || tv.rc != .Unboxed || tv.ty != .F64 { continue }
+                (op, lhs, rhs)
+            },
+            _ => continue,
+        }
+        if inc_op != .Add || inc_lhs != iv_p.val { continue }
+        let step_v = const_i32.lookup(inc_rhs) ?? continue
+        if step_v < 1 || step_v > 1024 { continue }
+        // Exact overflow check in i64: `limit + step <= INT32_MAX` ensures `iv + step` never wraps.
+        let max_next: i64 = limit_v.to_i64() + step_v.to_i64()
+        if max_next > 2147483647i64 { continue }
+
+        // Check `iv` and `inc` sinks tolerate narrowing from F64 to I32.
+        let tmp_lat: Map<u64, u8> = Map.new()
+        tmp_lat.insert(iv_p.val, OPT_UNBOX_LAT_I32)
+        tmp_lat.insert(inc_v, OPT_UNBOX_LAT_I32)
+        let bb_idx = opt_unbox_bb_idx_map(f)
+        if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, iv_p.val, i32_tv, tmp_lat, val_tv) { continue }
+        if !opt_unbox_web_val_sinks_ok(m, f, bb_idx, inc_v, i32_tv, tmp_lat, val_tv) { continue }
+
+        // Commit narrowing of `iv` and `inc` to Proven Unboxed I32.
+        f.blocks[h_idx].params[pi] = SsaBlockParam { val: iv_p.val, ty: .I32, prov: .Proven, rc: .Unboxed }
+        val_tv.insert(iv_p.val, i32_tv)
+        f.blocks[inc_bi].insts[inc_ii] = .BinOp { dst: inc_v, op: .Add, lhs: inc_lhs, rhs: inc_rhs, tv: i32_tv }
+        val_tv.insert(inc_v, i32_tv)
+        narrowed_any = true
+    }
+    narrowed_any
+}
+
 // ---- Pass A: Proven scalar unboxing ----
 
 priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxStats, count_consts: bool) {
@@ -780,7 +1399,15 @@ priv fn opt_unbox_proven_func(m: SsaModule, mut f: SsaFunc, mut stats: OptUnboxS
             }
         }
 
-        if !changed { break }
+        if !changed {
+            if opt_unbox_phi_webs(m, mut f, pinned, no_widen, incoming, mut val_tv, mut stats) {
+                continue
+            }
+            if opt_unbox_narrow_bounded_ivs(m, mut f, pinned, incoming, mut val_tv) {
+                continue
+            }
+            break
+        }
     }
 }
 
@@ -1210,6 +1837,90 @@ priv fn opt_unbox_param_distinct_uses(f: SsaFunc, pval: u64) -> u64 {
 /// leading to a specialized fast clone (`ExitsToSlowVersion`) and an unspecialized
 /// slow clone sharing the original blocks. `.Shape` guards are strictly gated on
 /// `opt_has_real_shape_guard()` (never treats `JS_IsObject` alone as a shape proof).
+priv fn opt_unbox_func_has_suspend(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_unbox_func_is_loop_versioned(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        if b.label == "lv_preheader" || b.label == "lv_fast_hdr" {
+            return true
+        }
+    }
+    false
+}
+
+/// Identify fallback loop body blocks belonging to loops versioned by `loop_version`
+/// so Pass B never emits per-op guard diamonds inside cold fallback loops.
+priv fn opt_unbox_collect_lv_slow_blocks(f: SsaFunc, mut slow_ids: Set<u64>) {
+    if !opt_unbox_func_is_loop_versioned(f) { return }
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    let fallback_hdr_ids: Set<u64> = Set.new()
+    for b in f.blocks {
+        if b.label == "lv_preheader" || b.label == "lv_pre_guard"
+            || b.label == "lv_fast_hdr" || b.label == "lv_fast_guard"
+        {
+            if b.term is .CondBr { else_bb, .. } {
+                fallback_hdr_ids.insert(else_bb)
+            }
+        }
+    }
+    for lp in loops {
+        let hid = f.blocks[lp.header_idx].id
+        if fallback_hdr_ids.contains(hid) {
+            for bi in lp.body_idxs {
+                slow_ids.insert(f.blocks[bi].id)
+            }
+        }
+    }
+}
+
+priv fn opt_unbox_param_feeds_arith_chain(f: SsaFunc, pval: u64) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            let fed_dst: Option<u64> = match inst {
+                .BinOp { dst, op, lhs, rhs, .. } => {
+                    if (lhs == pval || rhs == pval) && (op is .Add | .Sub | .Mul | .Div | .Mod) {
+                        .Some(dst)
+                    } else { .None }
+                },
+                .UnaryOp { dst, op, src, .. } => {
+                    if src == pval && (op is .Neg | .Pos) { .Some(dst) } else { .None }
+                },
+                _ => .None,
+            }
+            if fed_dst is .Some(d) {
+                if opt_unbox_param_distinct_uses(f, d) >= 1u64 {
+                    for b2 in f.blocks {
+                        for inst2 in b2.insts {
+                            match inst2 {
+                                .BinOp { op, lhs, rhs, .. } => {
+                                    if (lhs == d || rhs == d) && (op is .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe) {
+                                        return true
+                                    }
+                                },
+                                .UnaryOp { op, src, .. } => {
+                                    if src == d && (op is .Neg | .Pos) { return true }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn opt_unbox_hoist_entry_guards_func(
     m: SsaModule,
     mut f: SsaFunc,
@@ -1218,13 +1929,14 @@ priv fn opt_unbox_hoist_entry_guards_func(
     mut hoisted_insts: u64,
     mut slow_block_ids: Set<u64>,
 ) -> bool {
-    if f.is_async || f.is_generator || f.blocks.is_empty() { return false }
+    if f.is_generator || opt_unbox_func_has_suspend(f) || f.blocks.is_empty() { return false }
+    if opt_unbox_func_is_loop_versioned(f) { return false }
     if hoisted_clones >= OPT_UNBOX_MAX_EH_CLONES_PER_MOD { return false }
     if opt_unbox_block0_has_pred_or_unwind(f) { return false }
 
     let total_insts: u64 = 0u64
     for b in f.blocks { total_insts += b.insts.len() }
-    if total_insts > 96u64 || hoisted_insts + total_insts > OPT_UNBOX_MAX_EH_INSTS_PER_MOD {
+    if total_insts > 128u64 || hoisted_insts + total_insts > OPT_UNBOX_MAX_EH_INSTS_PER_MOD {
         return false
     }
 
@@ -1252,7 +1964,11 @@ priv fn opt_unbox_hoist_entry_guards_func(
             if !opt_unbox_can_use_merge_tv(m, f, p.val, new_tv) {
                 continue
             }
-            if opt_unbox_param_distinct_uses(f, p.val) >= 2u64 { multi_use = true }
+            if opt_unbox_param_distinct_uses(f, p.val) >= 2u64
+                || opt_unbox_param_feeds_arith_chain(f, p.val)
+            {
+                multi_use = true
+            }
             specs.push((p.val, gk, uty, p.rc))
         }
     }
@@ -2003,6 +2719,7 @@ pub fn opt_unbox_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptUnbox
     let snap1h = out.clone()
     for fi in 0..out.functions.len() {
         let sids: Set<u64> = Set.new()
+        opt_unbox_collect_lv_slow_blocks(out.functions[fi], mut sids)
         if opt_unbox_hoist_entry_guards_func(snap1h, mut out.functions[fi], mut stats, mut hoisted_clones, mut hoisted_insts, mut sids) {
             hoisted_any = true
         }
