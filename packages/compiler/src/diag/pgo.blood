@@ -66,12 +66,23 @@ pub struct PgoSiteEntry {
     pub alt_hits: u32 = 0u32
 }
 
-/// Versioned, in-memory PGO profile indexed by `fn_hash` for O(1) function lookup.
+/// Versioned, in-memory PGO profile indexed by `fn_hash` and `(fn_hash, site_id)` hash chains
+/// for O(1) amortized insert/lookup without cloning buckets.
 pub struct JamPgoProfile {
     pub version: u32 = PGO_FORMAT_VERSION
     pub flags: u32 = 0u32
     pub entries: Vec<PgoSiteEntry> = []
-    pub index: Map<u64, Vec<u64>> = Map.new()
+    pub fn_heads: Map<u64, u64> = Map.new()
+    pub fn_next: Vec<u64> = []
+    pub site_heads: Map<u64, u64> = Map.new()
+    pub site_next: Vec<u64> = []
+}
+
+priv const PGO_IDX_NONE: u64 = 18446744073709551615u64
+
+priv fn pgo_pair_hash(fn_hash: u64, site_id: u32) -> u64 {
+    let h = fn_hash ^ (site_id.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64))
+    h ^ (h >> 32u64)
 }
 
 /// Hint derived from a PGO profile entry. `prov` is ALWAYS `TypeProvenance.Hinted`.
@@ -267,33 +278,30 @@ pub fn pgo_site_count(profile: JamPgoProfile) -> u64 {
     profile.entries.len()
 }
 
-/// Insert or replace an entry keyed by `(entry.fn_hash, entry.site_id)`.
+/// Insert or replace an entry keyed by `(entry.fn_hash, entry.site_id)` in O(1) amortized time.
 /// Returns `false` if inserting a new entry would exceed `PGO_MAX_SITES`.
 pub fn pgo_insert_site(mut profile: JamPgoProfile, entry: PgoSiteEntry) -> bool {
-    if profile.index.lookup(entry.fn_hash) is .Some(list) {
-        for idx in list {
-            if profile.entries[idx].site_id == entry.site_id {
-                profile.entries[idx] = entry
-                return true
-            }
+    let ph = pgo_pair_hash(entry.fn_hash, entry.site_id)
+    let cur = profile.site_heads.lookup(ph) ?? PGO_IDX_NONE
+    while cur != PGO_IDX_NONE {
+        let e = profile.entries[cur]
+        if e.fn_hash == entry.fn_hash && e.site_id == entry.site_id {
+            profile.entries[cur] = entry
+            return true
         }
-        if profile.entries.len() >= PGO_MAX_SITES {
-            return false
-        }
-        let new_idx = profile.entries.len()
-        profile.entries.push(entry)
-        let updated = list.clone()
-        updated.push(new_idx)
-        profile.index.insert(entry.fn_hash, move updated)
-        return true
+        cur = profile.site_next[cur]
     }
     if profile.entries.len() >= PGO_MAX_SITES {
         return false
     }
     let new_idx = profile.entries.len()
     profile.entries.push(entry)
-    let bucket: Vec<u64> = [new_idx]
-    profile.index.insert(entry.fn_hash, move bucket)
+    let prev_site = profile.site_heads.lookup(ph) ?? PGO_IDX_NONE
+    profile.site_next.push(prev_site)
+    profile.site_heads.insert(ph, new_idx)
+    let prev_fn = profile.fn_heads.lookup(entry.fn_hash) ?? PGO_IDX_NONE
+    profile.fn_next.push(prev_fn)
+    profile.fn_heads.insert(entry.fn_hash, new_idx)
     true
 }
 
@@ -315,12 +323,14 @@ pub fn pgo_record_site(
 }
 
 pub fn pgo_lookup_site(profile: JamPgoProfile, fn_hash: u64, site_id: u32) -> Option<PgoSiteEntry> {
-    let bucket = profile.index.lookup(fn_hash) ?? return .None
-    for idx in bucket {
-        let e = profile.entries[idx]
-        if e.site_id == site_id {
+    let ph = pgo_pair_hash(fn_hash, site_id)
+    let cur = profile.site_heads.lookup(ph) ?? PGO_IDX_NONE
+    while cur != PGO_IDX_NONE {
+        let e = profile.entries[cur]
+        if e.fn_hash == fn_hash && e.site_id == site_id {
             return .Some(e)
         }
+        cur = profile.site_next[cur]
     }
     .None
 }
@@ -457,8 +467,9 @@ pub fn pgo_type_tag_to_ssa_type(tag: u64) -> Option<SsaType> {
 /// - Never promotes to `.Proven`.
 /// - Leaves existing `.Proven` values completely untouched.
 /// - Leaves existing specific `.Hinted` values untouched (only refines `.Dynamic`).
-/// - Always keeps `rc: .Owned` for boxed `.Dynamic` values so downstream passes
-///   must emit a cold runtime guard before unboxing.
+/// - Preserves `current.rc` so `.Borrowed`/`.Owned`/`.Unboxed` ownership is never silently flipped.
+/// - For `PGO_SITE_KIND_SHAPE`, callers must bounds-check `shape_id` against the module's
+///   shape table and emit a runtime guard before accessing fields.
 pub fn pgo_apply_type_hint(current: SsaTypedVal, hint: PgoSiteHint) -> SsaTypedVal {
     if current.prov == .Proven {
         return current
@@ -471,12 +482,12 @@ pub fn pgo_apply_type_hint(current: SsaTypedVal, hint: PgoSiteHint) -> SsaTypedV
     }
     if hint.kind == PGO_SITE_KIND_TYPE {
         if pgo_type_tag_to_ssa_type(hint.target_id) is .Some(ty) {
-            return SsaTypedVal { ty, prov: .Hinted, rc: .Owned }
+            return SsaTypedVal { ty, prov: .Hinted, rc: current.rc }
         }
         return current
     }
     if hint.kind == PGO_SITE_KIND_SHAPE {
-        return SsaTypedVal { ty: .Shape { shape_id: hint.target_id }, prov: .Hinted, rc: .Owned }
+        return SsaTypedVal { ty: .Shape { shape_id: hint.target_id }, prov: .Hinted, rc: current.rc }
     }
     current
 }
@@ -501,18 +512,18 @@ pub fn pgo_collect_module_hints(m: SsaModule, profile: JamPgoProfile) -> Vec<Pgo
     }
     for f in m.functions {
         let fh = pgo_fn_hash(f.name)
-        if profile.index.lookup(fh) is .Some(bucket) {
-            for idx in bucket {
-                let e = profile.entries[idx]
-                if pgo_site_hint(profile, fh, e.site_id) is .Some(hint) {
-                    out.push(PgoResolvedModuleHint {
-                        fn_id: f.id,
-                        fn_hash: fh,
-                        site_id: e.site_id,
-                        hint,
-                    })
-                }
+        let cur = profile.fn_heads.lookup(fh) ?? PGO_IDX_NONE
+        while cur != PGO_IDX_NONE {
+            let e = profile.entries[cur]
+            if pgo_site_hint(profile, fh, e.site_id) is .Some(hint) {
+                out.push(PgoResolvedModuleHint {
+                    fn_id: f.id,
+                    fn_hash: fh,
+                    site_id: e.site_id,
+                    hint,
+                })
             }
+            cur = profile.fn_next[cur]
         }
     }
     out
@@ -658,7 +669,19 @@ priv fn pj_parse_string(mut p: PgoJsonParser) -> str fails { PgoParseError } {
     fail pj_err(p, "unterminated JSON string")
 }
 
-/// Strictly validate and skip any JSON string (escapes allowed).
+priv fn pj_parse_hex4(mut p: PgoJsonParser) -> u32 fails { PgoParseError } {
+    let acc: u32 = 0u32
+    for _ in 0u64..4u64 {
+        if pj_eof(p) || !pj_is_hex(pj_peek(p)) {
+            fail pj_err(p, "invalid \\uXXXX escape in JSON string")
+        }
+        acc = (acc << 4u32) | pj_hex_val(pj_peek(p)).to_u32()
+        p.pos += 1u64
+    }
+    acc
+}
+
+/// Strictly validate and skip any JSON string (escapes allowed, lone UTF-16 surrogates rejected).
 priv fn pj_skip_string(mut p: PgoJsonParser) fails { PgoParseError } {
     pj_expect_byte(mut p, 34u8, "expected '\"'")?
     let n = p.src.len()
@@ -683,11 +706,18 @@ priv fn pj_skip_string(mut p: PgoJsonParser) fails { PgoParseError } {
                 p.pos += 1u64
             } else if esc == 117u8 {
                 p.pos += 1u64
-                for _ in 0u64..4u64 {
-                    if pj_eof(p) || !pj_is_hex(pj_peek(p)) {
-                        fail pj_err(p, "invalid \\uXXXX escape in JSON string")
+                let cu = pj_parse_hex4(mut p)?
+                if cu >= 0xD800u32 && cu <= 0xDBFFu32 {
+                    if p.pos + 2u64 > n || p.src.byte(p.pos) != 92u8 || p.src.byte(p.pos + 1u64) != 117u8 {
+                        fail pj_err(p, "lone high surrogate in JSON string")
                     }
-                    p.pos += 1u64
+                    p.pos += 2u64
+                    let lo = pj_parse_hex4(mut p)?
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        fail pj_err(p, "invalid low surrogate after high surrogate in JSON string")
+                    }
+                } else if cu >= 0xDC00u32 && cu <= 0xDFFFu32 {
+                    fail pj_err(p, "lone low surrogate in JSON string")
                 }
             } else {
                 fail pj_err(p, "invalid escape sequence in JSON string")
@@ -1043,6 +1073,9 @@ pub fn pgo_parse_json(input: str) -> JamPgoProfile fails { PgoParseError } {
             } else {
                 loop {
                     let entry = pj_parse_site_entry(mut p)?
+                    if pgo_lookup_site(profile, entry.fn_hash, entry.site_id).is_some() {
+                        fail pj_err(p, "duplicate PGO site entry for (fn_hash, site_id)")
+                    }
                     if !pgo_insert_site(mut profile, entry) {
                         fail pj_err(p, "PGO profile exceeds maximum site count ($PGO_MAX_SITES)")
                     }
