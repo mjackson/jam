@@ -1,0 +1,1057 @@
+namespace jam_web
+
+// Pure Blood, zero-alloc, CoW-clean IANA TZDB engine (backed by `web_tz_data.blood`).
+// Zero mutable globals, zero filesystem syscalls, zero raw libc calls.
+//
+// Return codes for `web_tz_dispatch` match `web_cabi.blood`:
+//   WEB_RC_OK          (0)  = OK
+//   WEB_RC_TYPE_ERROR  (-3) = malformed request payload / unknown op
+//   WEB_RC_RANGE_ERROR (-4) = unknown zone / out-of-range index / invalid offset / rejected disambiguation
+
+pub const TZ_DISAMBIG_COMPATIBLE: u8 = 0u8
+pub const TZ_DISAMBIG_EARLIER: u8 = 1u8
+pub const TZ_DISAMBIG_LATER: u8 = 2u8
+pub const TZ_DISAMBIG_REJECT: u8 = 3u8
+
+pub const TZ_OP_LOOKUP: u32 = 1u32
+pub const TZ_OP_ZONE_NAME: u32 = 2u32
+pub const TZ_OP_CANONICAL_NAME: u32 = 3u32
+pub const TZ_OP_LIST_CANONICAL: u32 = 4u32
+pub const TZ_OP_PARSE_OFFSET: u32 = 5u32
+pub const TZ_OP_OFFSET_AT: u32 = 6u32
+pub const TZ_OP_POSSIBLE_INSTANTS: u32 = 7u32
+pub const TZ_OP_DISAMBIGUATE: u32 = 8u32
+pub const TZ_OP_NEXT_TRANSITION: u32 = 9u32
+pub const TZ_OP_PREV_TRANSITION: u32 = 10u32
+
+priv const TZ_SEC_PER_DAY: i64 = 86400i64
+priv const TZ_NS_PER_SEC: i64 = 1000000000i64
+priv const TZ_I64_MIN: i64 = -9223372036854775807i64 - 1i64
+priv const TZ_I64_MAX: i64 = 9223372036854775807i64
+// Safe civil-year bound for POSIX rule evaluation (far beyond Temporal's ±275,760 years).
+priv const TZ_MIN_POSIX_YEAR: i64 = -1000000000i64
+priv const TZ_MAX_POSIX_YEAR: i64 = 1000000000i64
+// Safe epoch bound matching TZ_MIN_POSIX_YEAR..TZ_MAX_POSIX_YEAR (~365.25 * 86400 * 1e9 / 1).
+priv const TZ_MAX_SEARCH_SEC: i64 = 31557600000000000i64
+
+@derive(Copy)
+pub struct TzZoneInfo {
+    pub zone_idx: u32,
+    pub canonical_idx: u32,
+    pub body_idx: u32,
+    pub is_canonical: bool,
+}
+
+@derive(Copy)
+pub struct TzOffsetInfo {
+    pub utoff_s: i32,
+    pub is_dst: bool,
+    pub ttinfo_idx: u16,
+}
+
+@derive(Copy)
+pub struct TzPossible {
+    pub count: u8,
+    pub first_utoff_s: i32,
+    pub second_utoff_s: i32,
+}
+
+// ---- Checked arithmetic & LE binary readers ----
+
+priv fn tz_checked_sub(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a < TZ_I64_MIN + b {
+        return .None
+    }
+    if b < 0i64 && a > TZ_I64_MAX + b {
+        return .None
+    }
+    .Some(a - b)
+}
+
+priv fn tz_checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > TZ_I64_MAX - b {
+        return .None
+    }
+    if b < 0i64 && a < TZ_I64_MIN - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn tz_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8)
+}
+
+priv fn tz_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8)
+        | (buf[off + 2u64].to_u32() << 16)
+        | (buf[off + 3u64].to_u32() << 24)
+}
+
+priv fn tz_u32_to_i32(u: u32) -> i32 {
+    if (u & 0x80000000u32) != 0u32 {
+        let inv = (u ^ 0xFFFFFFFFu32).to_i64()
+        (-inv - 1i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn tz_i32_le(buf: [u8], off: u64) -> i32 {
+    tz_u32_to_i32(tz_u32_le(buf, off))
+}
+
+priv fn tz_i64_le(buf: [u8], off: u64) -> i64 {
+    let lo = tz_u32_le(buf, off).to_u64()
+    let hi = tz_u32_le(buf, off + 4u64).to_u64()
+    let u = lo | (hi << 32)
+    if (hi & 0x80000000u64) != 0u64 {
+        let inv = (u ^ 0xFFFFFFFFFFFFFFFFu64).to_i64()
+        -inv - 1i64
+    } else {
+        u.to_i64()
+    }
+}
+
+priv fn tz_read_uvarint(buf: [u8], p: u64) -> (u64, u64) {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    let idx: u64 = p
+    while idx < buf.len() && shift < 64u64 {
+        let b = buf[idx]
+        idx = idx + 1u64
+        val = val | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (val, idx)
+        }
+        shift = shift + 7u64
+    }
+    (val, idx)
+}
+
+priv fn tz_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn tz_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn tz_push_i32_le(mut out: Vec<u8>, v: i32) {
+    let u: u32 = if v < 0 {
+        let inv = (-v.to_i64() - 1i64).to_u32()
+        inv ^ 0xFFFFFFFFu32
+    } else {
+        v.to_u32()
+    }
+    tz_push_u32_le(mut out, u)
+}
+
+priv fn tz_push_i64_le(mut out: Vec<u8>, v: i64) {
+    let u: u64 = if v < 0i64 {
+        let inv = (-(v + 1i64)).to_u64()
+        inv ^ 0xFFFFFFFFFFFFFFFFu64
+    } else {
+        v.to_u64()
+    }
+    tz_push_u32_le(mut out, (u & 0xFFFFFFFFu64).to_u32())
+    tz_push_u32_le(mut out, ((u >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn tz_bytes_to_str(src: [u8], off: u64, len: u64) -> Option<str> {
+    if off + len > src.len() {
+        return .None
+    }
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        v.push(src[off + i])
+    }
+    try {
+        .Some(std.text.from_utf8(v)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn tz_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b | 0x20u8 } else { b }
+}
+
+priv fn tz_cmp_ci(query: [u8], name_off: u64, name_len: u64) -> i32 {
+    let min_len = if query.len() < name_len { query.len() } else { name_len }
+    for i in 0u64..min_len {
+        let a = tz_ascii_lower(query[i])
+        let b = tz_ascii_lower(TZ_NAMES[name_off + i])
+        if a < b { return -1 }
+        if a > b { return 1 }
+    }
+    if query.len() < name_len { -1 }
+    else if query.len() > name_len { 1 }
+    else { 0 }
+}
+
+// ---- Table accessors ----
+
+pub fn tz_zone_count() -> u32 {
+    TZ_ZONE_COUNT.to_u32()
+}
+
+pub fn tz_canonical_count() -> u32 {
+    TZ_CANON_COUNT.to_u32()
+}
+
+priv fn tz_read_zone(zone_idx: u32) -> Option<TzZoneInfo> {
+    let idx = zone_idx.to_u64()
+    if idx >= TZ_ZONE_COUNT {
+        return .None
+    }
+    let off = idx * 8u64
+    let flags = TZ_ZONES[off + 3u64]
+    let canon_idx = tz_u16_le(TZ_ZONES, off + 4u64).to_u32()
+    let body_idx = tz_u16_le(TZ_ZONES, off + 6u64).to_u32()
+    .Some(TzZoneInfo {
+        zone_idx: zone_idx,
+        canonical_idx: canon_idx,
+        body_idx: body_idx,
+        is_canonical: (flags & 1u8) != 0u8,
+    })
+}
+
+pub fn tz_lookup(name: str) -> Option<TzZoneInfo> {
+    let q: [u8] = name
+    if q.len() == 0u64 || TZ_ZONE_COUNT == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = TZ_ZONE_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 8u64
+        let noff = tz_u16_le(TZ_ZONES, off).to_u64()
+        let nlen = TZ_ZONES[off + 2u64].to_u64()
+        let cmp = tz_cmp_ci(q, noff, nlen)
+        if cmp == 0 {
+            return tz_read_zone(mid.to_u32())
+        } else if cmp < 0 {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    .None
+}
+
+pub fn tz_zone_name(zone_idx: u32) -> Option<str> {
+    let idx = zone_idx.to_u64()
+    if idx >= TZ_ZONE_COUNT {
+        return .None
+    }
+    let off = idx * 8u64
+    let noff = tz_u16_le(TZ_ZONES, off).to_u64()
+    let nlen = TZ_ZONES[off + 2u64].to_u64()
+    tz_bytes_to_str(TZ_NAMES, noff, nlen)
+}
+
+pub fn tz_canonical_name(zone_idx: u32) -> Option<str> {
+    let info = tz_read_zone(zone_idx) ?? { return .None }
+    tz_zone_name(info.canonical_idx)
+}
+
+pub fn tz_list_canonical() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(TZ_CANON_COUNT)
+    for i in 0u64..TZ_CANON_COUNT {
+        let zidx = tz_u16_le(TZ_CANON_ORDER, i * 2u64).to_u32()
+        match tz_zone_name(zidx) {
+            .Some(s) => out.push(move s),
+            .None => {},
+        }
+    }
+    move out
+}
+
+priv fn tz_read_ttinfo(ttinfo_idx: u16) -> TzOffsetInfo {
+    let idx = ttinfo_idx.to_u64()
+    if idx >= TZ_TTINFO_COUNT {
+        return TzOffsetInfo { utoff_s: 0, is_dst: false, ttinfo_idx: 0u16 }
+    }
+    let off = idx * 8u64
+    TzOffsetInfo {
+        utoff_s: tz_i32_le(TZ_TTINFOS, off),
+        is_dst: TZ_TTINFOS[off + 7u64] != 0u8,
+        ttinfo_idx: ttinfo_idx,
+    }
+}
+
+priv fn tz_read_ttinfo_abbr(ttinfo_idx: u16) -> Option<str> {
+    let idx = ttinfo_idx.to_u64()
+    if idx >= TZ_TTINFO_COUNT {
+        return .None
+    }
+    let off = idx * 8u64
+    let aoff = tz_u16_le(TZ_TTINFOS, off + 4u64).to_u64()
+    let alen = TZ_TTINFOS[off + 6u64].to_u64()
+    tz_bytes_to_str(TZ_ABBRS, aoff, alen)
+}
+
+priv fn tz_read_body_header(body_idx: u32) -> Option<(u64, u64, u64, u64, u16, u64)> {
+    let idx = body_idx.to_u64()
+    if idx >= TZ_BODY_COUNT {
+        return .None
+    }
+    let off = idx * 16u64
+    let trans_off = tz_u32_le(TZ_BODIES, off).to_u64()
+    let tidx_off = tz_u32_le(TZ_BODIES, off + 4u64).to_u64()
+    let trans_count = tz_u16_le(TZ_BODIES, off + 8u64).to_u64()
+    let posix_idx = tz_u16_le(TZ_BODIES, off + 10u64).to_u64()
+    let init_tt = tz_u16_le(TZ_BODIES, off + 12u64)
+    let type_count = TZ_BODIES[off + 14u64].to_u64()
+    .Some((trans_off, tidx_off, trans_count, posix_idx, init_tt, type_count))
+}
+
+priv fn tz_body_ttinfo_at(tidx_off: u64, type_count: u64, i: u64) -> u16 {
+    let lt = TZ_BODY_BLOB[tidx_off + type_count * 2u64 + i].to_u64()
+    tz_u16_le(TZ_BODY_BLOB, tidx_off + lt * 2u64)
+}
+
+// ---- Howard Hinnant civil <-> epoch day math & POSIX rule evaluator ----
+
+priv fn tz_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn tz_year_from_days(z_in: i64) -> i64 {
+    let z = z_in + 719468i64
+    let era = tz_floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 { y + 1i64 } else { y }
+}
+
+priv fn tz_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = tz_floor_div(y, 400i64)
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn tz_is_leap(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn tz_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 1i64 || m == 3i64 || m == 5i64 || m == 7i64 || m == 8i64 || m == 10i64 || m == 12i64 {
+        31i64
+    } else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        30i64
+    } else if tz_is_leap(y) {
+        29i64
+    } else {
+        28i64
+    }
+}
+
+@derive(Copy)
+priv struct TzPosixRule {
+    std_tt: u16,
+    dst_tt: u16,
+    has_dst: bool,
+    sm: u8,
+    sn: u8,
+    sd: u8,
+    st: i32,
+    em: u8,
+    en: u8,
+    ed: u8,
+    et: i32,
+}
+
+priv fn tz_read_posix_rule(posix_idx: u64) -> Option<TzPosixRule> {
+    if posix_idx >= TZ_POSIX_COUNT {
+        return .None
+    }
+    let off = posix_idx * 20u64
+    .Some(TzPosixRule {
+        std_tt: tz_u16_le(TZ_POSIX_RULES, off),
+        dst_tt: tz_u16_le(TZ_POSIX_RULES, off + 2u64),
+        has_dst: (TZ_POSIX_RULES[off + 4u64] & 1u8) != 0u8,
+        sm: TZ_POSIX_RULES[off + 5u64],
+        sn: TZ_POSIX_RULES[off + 6u64],
+        sd: TZ_POSIX_RULES[off + 7u64],
+        st: tz_i32_le(TZ_POSIX_RULES, off + 8u64),
+        em: TZ_POSIX_RULES[off + 12u64],
+        en: TZ_POSIX_RULES[off + 13u64],
+        ed: TZ_POSIX_RULES[off + 14u64],
+        et: tz_i32_le(TZ_POSIX_RULES, off + 16u64),
+    })
+}
+
+priv fn tz_posix_event_utc(year: i64, m: u8, n: u8, d: u8, time_s: i32, prev_utoff_s: i32) -> i64 {
+    let mi = m.to_i64()
+    let ni = n.to_i64()
+    let di = d.to_i64()
+    let first_day = tz_days_from_civil(year, mi, 1i64)
+    let dim = tz_days_in_month(year, mi)
+    let dow1 = (first_day + 4i64) % 7i64
+    let dow1_pos = if dow1 < 0i64 { dow1 + 7i64 } else { dow1 }
+    let dom: i64 = if ni == 5i64 {
+        let last_dow = (dow1_pos + dim - 1i64) % 7i64
+        dim - ((last_dow - di + 7i64) % 7i64)
+    } else {
+        let off = (di - dow1_pos + 7i64) % 7i64
+        1i64 + off + (ni - 1i64) * 7i64
+    }
+    (first_day + dom - 1i64) * TZ_SEC_PER_DAY + time_s.to_i64() - prev_utoff_s.to_i64()
+}
+
+priv fn tz_posix_eval(rule: TzPosixRule, epoch_sec: i64) -> TzOffsetInfo {
+    if !rule.has_dst {
+        return tz_read_ttinfo(rule.std_tt)
+    }
+    if epoch_sec < -TZ_MAX_SEARCH_SEC || epoch_sec > TZ_MAX_SEARCH_SEC {
+        return tz_read_ttinfo(rule.std_tt)
+    }
+    let std_info = tz_read_ttinfo(rule.std_tt)
+    let dst_info = tz_read_ttinfo(rule.dst_tt)
+    let days = tz_floor_div(epoch_sec, TZ_SEC_PER_DAY)
+    let yr = tz_year_from_days(days)
+    if yr < TZ_MIN_POSIX_YEAR + 2i64 || yr > TZ_MAX_POSIX_YEAR - 2i64 {
+        return std_info
+    }
+    // Check 6 events across yr-1, yr, yr+1 and pick the largest event_utc <= epoch_sec.
+    let best_t: i64 = TZ_I64_MIN
+    let best_is_dst: bool = false
+    for dy in -1i64..2i64 {
+        let y = yr + dy
+        let st_t = tz_posix_event_utc(y, rule.sm, rule.sn, rule.sd, rule.st, std_info.utoff_s)
+        if st_t <= epoch_sec && st_t >= best_t {
+            best_t = st_t
+            best_is_dst = true
+        }
+        let en_t = tz_posix_event_utc(y, rule.em, rule.en, rule.ed, rule.et, dst_info.utoff_s)
+        if en_t <= epoch_sec && en_t >= best_t {
+            best_t = en_t
+            best_is_dst = false
+        }
+    }
+    if best_is_dst { dst_info } else { std_info }
+}
+
+// ---- Offset & abbreviation queries ----
+
+pub fn tz_offset_info_at_epoch_sec(zone_idx: u32, epoch_sec: i64) -> Option<TzOffsetInfo> {
+    let zone = tz_read_zone(zone_idx) ?? { return .None }
+    let (trans_off, tidx_off, trans_count, posix_idx, init_tt, type_count) =
+        tz_read_body_header(zone.body_idx) ?? { return .None }
+    let rule = tz_read_posix_rule(posix_idx) ?? { return .None }
+
+    if trans_count == 0u64 {
+        return .Some(tz_posix_eval(rule, epoch_sec))
+    }
+
+    let p = trans_off
+    let t = tz_i64_le(TZ_BODY_BLOB, p)
+    p = p + 8u64
+    let active_tt: u16 = init_tt
+    let last_t: i64 = t
+
+    if epoch_sec < t {
+        return .Some(tz_read_ttinfo(init_tt))
+    }
+    active_tt = tz_body_ttinfo_at(tidx_off, type_count, 0u64)
+
+    for i in 1u64..trans_count {
+        let (uv, next_p) = tz_read_uvarint(TZ_BODY_BLOB, p)
+        p = next_p
+        let delta: i64 = if (uv & 1u64) != 0u64 {
+            (uv >> 1).to_i64()
+        } else {
+            (uv >> 1).to_i64() * 60i64
+        }
+        t = t + delta
+        last_t = t
+        if epoch_sec < t {
+            return .Some(tz_read_ttinfo(active_tt))
+        }
+        active_tt = tz_body_ttinfo_at(tidx_off, type_count, i)
+    }
+
+    if epoch_sec > last_t {
+        .Some(tz_posix_eval(rule, epoch_sec))
+    } else {
+        .Some(tz_read_ttinfo(active_tt))
+    }
+}
+
+pub fn tz_offset_at_epoch_sec(zone_idx: u32, epoch_sec: i64) -> Option<i32> {
+    let info = tz_offset_info_at_epoch_sec(zone_idx, epoch_sec) ?? { return .None }
+    .Some(info.utoff_s)
+}
+
+pub fn tz_abbr_at_epoch_sec(zone_idx: u32, epoch_sec: i64) -> Option<str> {
+    let info = tz_offset_info_at_epoch_sec(zone_idx, epoch_sec) ?? { return .None }
+    tz_read_ttinfo_abbr(info.ttinfo_idx)
+}
+
+// ---- Next / previous offset-changing transition ----
+
+priv fn tz_posix_next_transition(rule: TzPosixRule, after_sec: i64) -> Option<i64> {
+    if !rule.has_dst {
+        return .None
+    }
+    let std_info = tz_read_ttinfo(rule.std_tt)
+    let dst_info = tz_read_ttinfo(rule.dst_tt)
+    if std_info.utoff_s == dst_info.utoff_s {
+        return .None
+    }
+    if after_sec < -TZ_MAX_SEARCH_SEC || after_sec > TZ_MAX_SEARCH_SEC {
+        return .None
+    }
+    let days = tz_floor_div(after_sec, TZ_SEC_PER_DAY)
+    let yr = tz_year_from_days(days)
+    if yr < TZ_MIN_POSIX_YEAR + 2i64 || yr > TZ_MAX_POSIX_YEAR - 3i64 {
+        return .None
+    }
+    let found: bool = false
+    let best_t: i64 = TZ_I64_MAX
+    for dy in -1i64..3i64 {
+        let y = yr + dy
+        let st_t = tz_posix_event_utc(y, rule.sm, rule.sn, rule.sd, rule.st, std_info.utoff_s)
+        if st_t > after_sec && (!found || st_t < best_t) {
+            best_t = st_t
+            found = true
+        }
+        let en_t = tz_posix_event_utc(y, rule.em, rule.en, rule.ed, rule.et, dst_info.utoff_s)
+        if en_t > after_sec && (!found || en_t < best_t) {
+            best_t = en_t
+            found = true
+        }
+    }
+    if found { .Some(best_t) } else { .None }
+}
+
+priv fn tz_posix_prev_transition(rule: TzPosixRule, before_sec: i64) -> Option<i64> {
+    if !rule.has_dst {
+        return .None
+    }
+    let std_info = tz_read_ttinfo(rule.std_tt)
+    let dst_info = tz_read_ttinfo(rule.dst_tt)
+    if std_info.utoff_s == dst_info.utoff_s {
+        return .None
+    }
+    if before_sec < -TZ_MAX_SEARCH_SEC || before_sec > TZ_MAX_SEARCH_SEC {
+        return .None
+    }
+    let days = tz_floor_div(before_sec, TZ_SEC_PER_DAY)
+    let yr = tz_year_from_days(days)
+    if yr < TZ_MIN_POSIX_YEAR + 3i64 || yr > TZ_MAX_POSIX_YEAR - 2i64 {
+        return .None
+    }
+    let found: bool = false
+    let best_t: i64 = TZ_I64_MIN
+    for dy in -2i64..2i64 {
+        let y = yr + dy
+        let st_t = tz_posix_event_utc(y, rule.sm, rule.sn, rule.sd, rule.st, std_info.utoff_s)
+        if st_t < before_sec && (!found || st_t > best_t) {
+            best_t = st_t
+            found = true
+        }
+        let en_t = tz_posix_event_utc(y, rule.em, rule.en, rule.ed, rule.et, dst_info.utoff_s)
+        if en_t < before_sec && (!found || en_t > best_t) {
+            best_t = en_t
+            found = true
+        }
+    }
+    if found { .Some(best_t) } else { .None }
+}
+
+pub fn tz_next_transition(zone_idx: u32, epoch_sec: i64) -> Option<i64> {
+    let zone = tz_read_zone(zone_idx) ?? { return .None }
+    let (trans_off, tidx_off, trans_count, posix_idx, init_tt, type_count) =
+        tz_read_body_header(zone.body_idx) ?? { return .None }
+    let rule = tz_read_posix_rule(posix_idx) ?? { return .None }
+
+    if trans_count == 0u64 {
+        return tz_posix_next_transition(rule, epoch_sec)
+    }
+
+    let p = trans_off
+    let t = tz_i64_le(TZ_BODY_BLOB, p)
+    p = p + 8u64
+    let prev_off = tz_read_ttinfo(init_tt).utoff_s
+    let cur_tt = tz_body_ttinfo_at(tidx_off, type_count, 0u64)
+    let cur_off = tz_read_ttinfo(cur_tt).utoff_s
+    if t > epoch_sec && cur_off != prev_off {
+        return .Some(t)
+    }
+    prev_off = cur_off
+    let last_t = t
+
+    for i in 1u64..trans_count {
+        let (uv, next_p) = tz_read_uvarint(TZ_BODY_BLOB, p)
+        p = next_p
+        let delta: i64 = if (uv & 1u64) != 0u64 {
+            (uv >> 1).to_i64()
+        } else {
+            (uv >> 1).to_i64() * 60i64
+        }
+        t = t + delta
+        last_t = t
+        let next_tt = tz_body_ttinfo_at(tidx_off, type_count, i)
+        let next_off = tz_read_ttinfo(next_tt).utoff_s
+        if t > epoch_sec && next_off != prev_off {
+            return .Some(t)
+        }
+        prev_off = next_off
+    }
+
+    let search_after = if epoch_sec > last_t { epoch_sec } else { last_t }
+    // Handle boundary where POSIX state right after last_t differs from prev_off.
+    let cand = tz_posix_next_transition(rule, search_after)
+    match cand {
+        .Some(ct) => {
+            // Double check offset actually changes relative to the state just before `ct`.
+            let before_ct = tz_offset_at_epoch_sec(zone_idx, ct - 1i64) ?? { return .Some(ct) }
+            let at_ct = tz_offset_at_epoch_sec(zone_idx, ct) ?? { return .Some(ct) }
+            if at_ct != before_ct {
+                .Some(ct)
+            } else {
+                tz_posix_next_transition(rule, ct)
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn tz_prev_transition(zone_idx: u32, epoch_sec: i64) -> Option<i64> {
+    let zone = tz_read_zone(zone_idx) ?? { return .None }
+    let (trans_off, tidx_off, trans_count, posix_idx, init_tt, type_count) =
+        tz_read_body_header(zone.body_idx) ?? { return .None }
+    let rule = tz_read_posix_rule(posix_idx) ?? { return .None }
+
+    if trans_count == 0u64 {
+        return tz_posix_prev_transition(rule, epoch_sec)
+    }
+
+    let p = trans_off
+    let t = tz_i64_le(TZ_BODY_BLOB, p)
+    p = p + 8u64
+    let prev_off = tz_read_ttinfo(init_tt).utoff_s
+    let cur_tt = tz_body_ttinfo_at(tidx_off, type_count, 0u64)
+    let cur_off = tz_read_ttinfo(cur_tt).utoff_s
+    let best_found: bool = false
+    let best_t: i64 = TZ_I64_MIN
+    if t < epoch_sec && cur_off != prev_off {
+        best_t = t
+        best_found = true
+    }
+    prev_off = cur_off
+    let last_t = t
+
+    for i in 1u64..trans_count {
+        let (uv, next_p) = tz_read_uvarint(TZ_BODY_BLOB, p)
+        p = next_p
+        let delta: i64 = if (uv & 1u64) != 0u64 {
+            (uv >> 1).to_i64()
+        } else {
+            (uv >> 1).to_i64() * 60i64
+        }
+        t = t + delta
+        last_t = t
+        if t >= epoch_sec {
+            break
+        }
+        let next_tt = tz_body_ttinfo_at(tidx_off, type_count, i)
+        let next_off = tz_read_ttinfo(next_tt).utoff_s
+        if next_off != prev_off {
+            best_t = t
+            best_found = true
+        }
+        prev_off = next_off
+    }
+
+    if epoch_sec > last_t {
+        let p_cand = tz_posix_prev_transition(rule, epoch_sec)
+        match p_cand {
+            .Some(pt) => {
+                if pt > last_t {
+                    return .Some(pt)
+                }
+            },
+            .None => {},
+        }
+    }
+
+    if best_found { .Some(best_t) } else { .None }
+}
+
+// ---- Possible instants & Temporal disambiguation ----
+
+priv fn tz_add_cand_offset(
+    zone_idx: u32,
+    civil_epoch_sec: i64,
+    cand_off: i32,
+    mut count: u8,
+    mut off0: i32,
+    mut off1: i32,
+) -> (u8, i32, i32) {
+    if count >= 1u8 && off0 == cand_off {
+        return (count, off0, off1)
+    }
+    if count >= 2u8 && off1 == cand_off {
+        return (count, off0, off1)
+    }
+    let inst = tz_checked_sub(civil_epoch_sec, cand_off.to_i64()) ?? {
+        return (count, off0, off1)
+    }
+    let actual = tz_offset_at_epoch_sec(zone_idx, inst) ?? {
+        return (count, off0, off1)
+    }
+    if actual != cand_off {
+        return (count, off0, off1)
+    }
+    if count == 0u8 {
+        return (1u8, cand_off, 0)
+    }
+    // Order by ascending instant: `civil - off` smaller means `off` LARGER.
+    if cand_off > off0 {
+        return (2u8, cand_off, off0)
+    }
+    (2u8, off0, cand_off)
+}
+
+pub fn tz_possible_instants(zone_idx: u32, civil_epoch_sec: i64) -> Option<TzPossible> {
+    if zone_idx.to_u64() >= TZ_ZONE_COUNT {
+        return .None
+    }
+    let lo = tz_checked_sub(civil_epoch_sec, TZ_SEC_PER_DAY) ?? civil_epoch_sec
+    let hi = tz_checked_add(civil_epoch_sec, TZ_SEC_PER_DAY) ?? civil_epoch_sec
+    let count: u8 = 0u8
+    let off0: i32 = 0
+    let off1: i32 = 0
+
+    let o_lo = tz_offset_at_epoch_sec(zone_idx, lo) ?? { return .None }
+    let r1 = tz_add_cand_offset(zone_idx, civil_epoch_sec, o_lo, mut count, mut off0, mut off1)
+    count = r1.0; off0 = r1.1; off1 = r1.2
+
+    let o_mid = tz_offset_at_epoch_sec(zone_idx, civil_epoch_sec) ?? { return .None }
+    let r2 = tz_add_cand_offset(zone_idx, civil_epoch_sec, o_mid, mut count, mut off0, mut off1)
+    count = r2.0; off0 = r2.1; off1 = r2.2
+
+    let o_hi = tz_offset_at_epoch_sec(zone_idx, hi) ?? { return .None }
+    let r3 = tz_add_cand_offset(zone_idx, civil_epoch_sec, o_hi, mut count, mut off0, mut off1)
+    count = r3.0; off0 = r3.1; off1 = r3.2
+
+    // Also inspect transitions strictly inside (lo, hi] in case a transition occurs
+    // within 24h of civil_epoch_sec (e.g. Pacific/Apia 24h jump or two transitions close together).
+    let scan_t = lo
+    let steps: u32 = 0u32
+    while steps < 4u32 {
+        match tz_next_transition(zone_idx, scan_t) {
+            .Some(nt) => {
+                if nt > hi {
+                    break
+                }
+                let o_a = tz_offset_at_epoch_sec(zone_idx, nt) ?? { break }
+                let ra = tz_add_cand_offset(zone_idx, civil_epoch_sec, o_a, mut count, mut off0, mut off1)
+                count = ra.0; off0 = ra.1; off1 = ra.2
+                scan_t = nt
+                steps = steps + 1u32
+            },
+            .None => { break },
+        }
+    }
+
+    .Some(TzPossible {
+        count: count,
+        first_utoff_s: off0,
+        second_utoff_s: off1,
+    })
+}
+
+pub fn tz_disambiguate(zone_idx: u32, civil_epoch_sec: i64, mode: u8) -> Option<i64> {
+    if mode > TZ_DISAMBIG_REJECT {
+        return .None
+    }
+    let poss = tz_possible_instants(zone_idx, civil_epoch_sec) ?? { return .None }
+    if poss.count == 1u8 {
+        return tz_checked_sub(civil_epoch_sec, poss.first_utoff_s.to_i64())
+    }
+    if poss.count == 2u8 {
+        if mode == TZ_DISAMBIG_REJECT {
+            return .None
+        }
+        if mode == TZ_DISAMBIG_LATER {
+            return tz_checked_sub(civil_epoch_sec, poss.second_utoff_s.to_i64())
+        }
+        // compatible & earlier both return the earlier instant on folds.
+        return tz_checked_sub(civil_epoch_sec, poss.first_utoff_s.to_i64())
+    }
+    // Gap (count == 0): find offsets immediately before and after the skipped interval.
+    if mode == TZ_DISAMBIG_REJECT {
+        return .None
+    }
+    let lo = tz_checked_sub(civil_epoch_sec, TZ_SEC_PER_DAY) ?? civil_epoch_sec
+    let hi = tz_checked_add(civil_epoch_sec, TZ_SEC_PER_DAY) ?? civil_epoch_sec
+    let off_before = tz_offset_at_epoch_sec(zone_idx, lo) ?? { return .None }
+    let off_after = tz_offset_at_epoch_sec(zone_idx, hi) ?? { return .None }
+    match tz_next_transition(zone_idx, lo) {
+        .Some(nt) => {
+            if nt <= hi && nt > TZ_I64_MIN {
+                match tz_offset_at_epoch_sec(zone_idx, nt - 1i64) {
+                    .Some(ob) => { off_before = ob },
+                    .None => {},
+                }
+                match tz_offset_at_epoch_sec(zone_idx, nt) {
+                    .Some(oa) => { off_after = oa },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if mode == TZ_DISAMBIG_EARLIER {
+        // Shift backward by gap: (civil - gap) - off_before == civil - off_after.
+        tz_checked_sub(civil_epoch_sec, off_after.to_i64())
+    } else {
+        // compatible & later shift forward by gap: (civil + gap) - off_after == civil - off_before.
+        tz_checked_sub(civil_epoch_sec, off_before.to_i64())
+    }
+}
+
+// ---- Strict ISO 8601 / Temporal UTC offset parser ----
+//
+// Contract:
+// - Accepts "Z" or "z" -> Some(0).
+// - Accepts ASCII "+" or "-" followed by:
+//     HH
+//     HH:MM           or  HHMM
+//     HH:MM:SS        or  HHMMSS
+//     HH:MM:SS.f{1,9} or  HHMMSS.f{1,9}  (`.` or `,` decimal separator)
+// - Enforces 0 <= HH <= 23, 0 <= MM <= 59, 0 <= SS <= 59.
+// - Enforces consistent colon usage (rejects mixed forms like "+01:3000" or "+0130:00").
+// - Rejects leading/trailing whitespace, non-ASCII minus signs, trailing garbage,
+//   > 9 fractional digits, empty strings, and negative zero (e.g. "-00", "-00:00", "-00:00:00.0").
+// - Returns total signed nanoseconds within (-86_400_000_000_000, +86_400_000_000_000).
+
+priv fn tz_parse_2digits(b: [u8], pos: u64) -> Option<i64> {
+    if pos + 2u64 > b.len() {
+        return .None
+    }
+    let d0 = b[pos]
+    let d1 = b[pos + 1u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 {
+        return .None
+    }
+    .Some(((d0 - 48u8).to_i64()) * 10i64 + (d1 - 48u8).to_i64())
+}
+
+pub fn tz_parse_offset_ns(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n == 1u64 && (b[0] == 90u8 || b[0] == 122u8) {
+        return .Some(0i64)
+    }
+    let sign: i64 = if b[0] == 43u8 { 1i64 }
+        else if b[0] == 45u8 { -1i64 }
+        else { return .None }
+
+    let hh = tz_parse_2digits(b, 1u64) ?? { return .None }
+    if hh >= 24i64 {
+        return .None
+    }
+    let p: u64 = 3u64
+    let mm: i64 = 0i64
+    let ss: i64 = 0i64
+    let ns_frac: i64 = 0i64
+
+    if p < n {
+        let has_colon = b[p] == 58u8
+        if has_colon {
+            p = p + 1u64
+        }
+        mm = tz_parse_2digits(b, p) ?? { return .None }
+        if mm >= 60i64 {
+            return .None
+        }
+        p = p + 2u64
+
+        if p < n {
+            if has_colon {
+                if b[p] != 58u8 {
+                    return .None
+                }
+                p = p + 1u64
+            } else if b[p] == 58u8 {
+                return .None
+            }
+            ss = tz_parse_2digits(b, p) ?? { return .None }
+            if ss >= 60i64 {
+                return .None
+            }
+            p = p + 2u64
+
+            if p < n {
+                if b[p] != 46u8 && b[p] != 44u8 {
+                    return .None
+                }
+                p = p + 1u64
+                if p >= n {
+                    return .None
+                }
+                let fcount: u64 = 0u64
+                let scale: i64 = 100000000i64
+                while p < n {
+                    let ch = b[p]
+                    if ch < 48u8 || ch > 57u8 || fcount >= 9u64 {
+                        return .None
+                    }
+                    ns_frac = ns_frac + (ch - 48u8).to_i64() * scale
+                    scale = scale / 10i64
+                    fcount = fcount + 1u64
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+
+    let abs_ns = ((hh * 3600i64 + mm * 60i64 + ss) * TZ_NS_PER_SEC) + ns_frac
+    if sign < 0i64 && abs_ns == 0i64 {
+        return .None
+    }
+    .Some(sign * abs_ns)
+}
+
+// ---- Binary dispatch entrypoint for C-ABI / QuickJS / AOT ----
+
+pub fn web_tz_dispatch(op: u32, req: [u8]) -> (i32, Vec<u8>) {
+    if op == TZ_OP_LOOKUP {
+        let name = tz_bytes_to_str(req, 0u64, req.len()) ?? { return (WEB_RC_TYPE_ERROR, Vec.new()) }
+        let info = tz_lookup(name) ?? { return (WEB_RC_RANGE_ERROR, Vec.new()) }
+        let out: Vec<u8> = Vec.with_capacity(13u64)
+        tz_push_u32_le(mut out, info.zone_idx)
+        tz_push_u32_le(mut out, info.canonical_idx)
+        tz_push_u32_le(mut out, info.body_idx)
+        out.push(if info.is_canonical { 1u8 } else { 0u8 })
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_ZONE_NAME || op == TZ_OP_CANONICAL_NAME {
+        if req.len() != 4u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        let zidx = tz_u32_le(req, 0u64)
+        let res = if op == TZ_OP_ZONE_NAME {
+            tz_zone_name(zidx)
+        } else {
+            tz_canonical_name(zidx)
+        }
+        let s = res ?? { return (WEB_RC_RANGE_ERROR, Vec.new()) }
+        let sb: [u8] = s
+        let out: Vec<u8> = Vec.with_capacity(sb.len())
+        for i in 0u64..sb.len() { out.push(sb[i]) }
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_LIST_CANONICAL {
+        let list = tz_list_canonical()
+        let out: Vec<u8> = Vec.with_capacity(4u64 + list.len() * 20u64)
+        tz_push_u32_le(mut out, list.len().to_u32())
+        for i in 0u64..list.len() {
+            let sb: [u8] = list[i]
+            tz_push_u16_le(mut out, sb.len().to_u16())
+            for j in 0u64..sb.len() { out.push(sb[j]) }
+        }
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_PARSE_OFFSET {
+        let s = tz_bytes_to_str(req, 0u64, req.len()) ?? { return (WEB_RC_TYPE_ERROR, Vec.new()) }
+        let ns = tz_parse_offset_ns(s) ?? { return (WEB_RC_RANGE_ERROR, Vec.new()) }
+        let out: Vec<u8> = Vec.with_capacity(8u64)
+        tz_push_i64_le(mut out, ns)
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_OFFSET_AT {
+        if req.len() != 12u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        let zidx = tz_u32_le(req, 0u64)
+        let ep = tz_i64_le(req, 4u64)
+        let info = tz_offset_info_at_epoch_sec(zidx, ep) ?? { return (WEB_RC_RANGE_ERROR, Vec.new()) }
+        let abbr = tz_read_ttinfo_abbr(info.ttinfo_idx) ?? ""
+        let ab: [u8] = abbr
+        let out: Vec<u8> = Vec.with_capacity(6u64 + ab.len())
+        tz_push_i32_le(mut out, info.utoff_s)
+        out.push(if info.is_dst { 1u8 } else { 0u8 })
+        out.push(ab.len().to_u8())
+        for i in 0u64..ab.len() { out.push(ab[i]) }
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_POSSIBLE_INSTANTS {
+        if req.len() != 12u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        let zidx = tz_u32_le(req, 0u64)
+        let civil = tz_i64_le(req, 4u64)
+        let poss = tz_possible_instants(zidx, civil) ?? { return (WEB_RC_RANGE_ERROR, Vec.new()) }
+        let out: Vec<u8> = Vec.with_capacity(9u64)
+        out.push(poss.count)
+        tz_push_i32_le(mut out, poss.first_utoff_s)
+        tz_push_i32_le(mut out, poss.second_utoff_s)
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_DISAMBIGUATE {
+        if req.len() != 13u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        let zidx = tz_u32_le(req, 0u64)
+        let civil = tz_i64_le(req, 4u64)
+        let mode = req[12]
+        let inst = tz_disambiguate(zidx, civil, mode) ?? { return (WEB_RC_RANGE_ERROR, Vec.new()) }
+        let out: Vec<u8> = Vec.with_capacity(8u64)
+        tz_push_i64_le(mut out, inst)
+        return (WEB_RC_OK, move out)
+    }
+    if op == TZ_OP_NEXT_TRANSITION || op == TZ_OP_PREV_TRANSITION {
+        if req.len() != 12u64 {
+            return (WEB_RC_TYPE_ERROR, Vec.new())
+        }
+        let zidx = tz_u32_le(req, 0u64)
+        let ep = tz_i64_le(req, 4u64)
+        if zidx.to_u64() >= TZ_ZONE_COUNT {
+            return (WEB_RC_RANGE_ERROR, Vec.new())
+        }
+        let res = if op == TZ_OP_NEXT_TRANSITION {
+            tz_next_transition(zidx, ep)
+        } else {
+            tz_prev_transition(zidx, ep)
+        }
+        let out: Vec<u8> = Vec.with_capacity(9u64)
+        match res {
+            .Some(t) => {
+                out.push(1u8)
+                tz_push_i64_le(mut out, t)
+            },
+            .None => {
+                out.push(0u8)
+                tz_push_i64_le(mut out, 0i64)
+            },
+        }
+        return (WEB_RC_OK, move out)
+    }
+    (WEB_RC_TYPE_ERROR, Vec.new())
+}
