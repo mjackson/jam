@@ -549,10 +549,18 @@ priv fn ssa_emit_intrinsic_call(mut out: str, mut st: SsaEmitFnState, f: SsaFunc
     }
 }
 
-/// True when `obj` is guaranteed to hold `shape_id` with no intervening
-/// shape-mutating op in its defining basic block (so `FieldGet`/`FieldSet`
-/// can emit direct inline `p->prop[fidx].u.value` access with zero helper calls).
-priv fn ssa_exact_shape_inline_ok(f: SsaFunc, obj: u64, shape_id: u64) -> bool {
+/// True when `obj` is guaranteed to hold `shape_id` at every matching use
+/// (`FieldGet` by unique `dst`, or `FieldSet` by `(obj, shape_id, field_idx, val)`)
+/// inside `obj`'s defining basic block, with NO intervening shape-mutating op
+/// in `(def_inst_idx + 1) .. use_inst_idx`. Rejects cross-block uses strictly.
+priv fn ssa_exact_shape_inline_ok(
+    f: SsaFunc,
+    obj: u64,
+    shape_id: u64,
+    get_dst: Option<u64>,
+    set_field_idx: u32,
+    set_val: u64,
+) -> bool {
     let guard_id: Option<u64> = .None
     let is_new_aot = false
     let def_bb_idx: u64 = 0u64
@@ -596,8 +604,28 @@ priv fn ssa_exact_shape_inline_ok(f: SsaFunc, obj: u64, shape_id: u64) -> bool {
         }
         if !matched { return false }
     }
+    // Locate all matching uses and reject any cross-block use or use before def.
+    let max_use_idx: u64 = 0u64
+    let saw_use = false
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for ii in 0u64..b.insts.len() {
+            let is_match = if get_dst is .Some(gd) {
+                b.insts[ii] is .FieldGet { dst, .. } && dst == gd
+            } else {
+                b.insts[ii] is .FieldSet { obj: fo, shape_id: fsid, field_idx: ffi, val: fv }
+                    && fo == obj && fsid == shape_id && ffi == set_field_idx && fv == set_val
+            }
+            if is_match {
+                if bi != def_bb_idx || ii <= def_inst_idx { return false }
+                if !saw_use || ii > max_use_idx { max_use_idx = ii }
+                saw_use = true
+            }
+        }
+    }
+    if !saw_use { return false }
     let db = f.blocks[def_bb_idx]
-    for ki in (def_inst_idx + 1u64)..db.insts.len() {
+    for ki in (def_inst_idx + 1u64)..max_use_idx {
         match db.insts[ki] {
             .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
             | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
@@ -760,7 +788,7 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
                 && st.shapes[shape_id].fields[field_idx.to_u64()].name_id < st.strings.len()
             {
                 let do_dup = !(tv.rc == .Borrowed || dst_ty == "i1" || dst_ty == "i32" || dst_ty == "double")
-                if ssa_exact_shape_inline_ok(f, obj, shape_id) {
+                if ssa_exact_shape_inline_ok(f, obj, shape_id, .Some(dst), 0u32, 0u64) {
                     let vp = ssa_emit_inline_prop_ptr(mut out, mut st, ssa_ir_val_name(obj), field_idx)
                     let raw = ssa_ir_load(mut out, mut st, "fgi_v", "i64", vp)
                     if do_dup {
@@ -802,33 +830,18 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
             {
                 let vty = ssa_val_ty(st, val)
                 let val_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(val), vty)
-                if ssa_exact_shape_inline_ok(f, obj, shape_id) {
+                if ssa_exact_shape_inline_ok(f, obj, shape_id, .None, field_idx, val) {
                     let new_is_imm = vty == "i1" || vty == "i32" || vty == "double" || vty == "i8"
                     let vp = ssa_emit_inline_prop_ptr(mut out, mut st, ssa_ir_val_name(obj), field_idx)
                     let old_v = ssa_ir_load(mut out, mut st, "fsi_ov", "i64", vp)
                     let seq = st.tmp_seq; st.tmp_seq += 1
                     let slow_lbl = ssa_ir_lbl_seq("fsi_sl_", seq)
-                    let done_lbl = ssa_ir_lbl_seq("fsi_dn_", seq)
-                    let ochk_lbl = ssa_ir_lbl_seq("fsi_oc_", seq)
-                    let odck_lbl = ssa_ir_lbl_seq("fsi_ok_", seq)
-                    let odec_lbl = ssa_ir_lbl_seq("fsi_od_", seq)
                     let st_lbl = ssa_ir_lbl_seq("fsi_st_", seq)
+                    let done_lbl = ssa_ir_lbl_seq("fsi_dn_", seq)
+                    // Keep inline FieldSet compact: overwrite immediate slots directly;
+                    // route RC old_v decrements out-of-line to @__jam_field_set.
                     let old_is_rc = ssa_emit_nanbox_is_rc(mut out, mut st, old_v)
-                    ssa_ir_cond_br(mut out, old_is_rc, ochk_lbl, st_lbl)
-                    ssa_ir_label(mut out, ochk_lbl)
-                    let op = ssa_emit_nanbox_unmask_obj(mut out, mut st, old_v)
-                    let orcp = ssa_next_tmp(mut st, "fsi_rp")
-                    ssa_ir_ln4(mut out, orcp, " = getelementptr i8, ptr ", op, ", i64 -4")
-                    let orc = ssa_ir_load(mut out, mut st, "fsi_rv", "i32", orcp)
-                    let ne_max = ssa_icmp(mut out, mut st, "fsi_nm", "ne", "i32", orc, "2147483647")
-                    ssa_ir_cond_br(mut out, ne_max, odck_lbl, st_lbl)
-                    ssa_ir_label(mut out, odck_lbl)
-                    let gt1 = ssa_icmp(mut out, mut st, "fsi_g1", "sgt", "i32", orc, "1")
-                    ssa_ir_cond_br(mut out, gt1, odec_lbl, slow_lbl)
-                    ssa_ir_label(mut out, odec_lbl)
-                    let drc = ssa_ir_bop(mut out, mut st, "fsi_dn", "add i32", orc, "-1")
-                    ssa_ir_store(mut out, "i32", drc, orcp)
-                    ssa_ir_br(mut out, st_lbl)
+                    ssa_ir_cond_br(mut out, old_is_rc, slow_lbl, st_lbl)
                     ssa_ir_label(mut out, st_lbl); st.cur_lbl = st_lbl.clone()
                     if !new_is_imm {
                         ssa_emit_inline_rc_inc(mut out, mut st, val_i64)
