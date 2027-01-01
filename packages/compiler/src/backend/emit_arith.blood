@@ -625,9 +625,179 @@ priv fn ssa_emit_mixed_f64_binop(
     ssa_emit_binop_slow_join(mut out, mut st, dst, dst_ty, op, slow_lbl, join_lbl, fast_val, fast_lbl, ln, lty, rn, rty, "bf_m")
 }
 
+/// Locate a pure-ASCII string literal of length <= 16 defined by `ConstStr` in `f`.
+priv fn ssa_find_const_ascii_str(f: SsaFunc, st: SsaEmitFnState, val: u64) -> Option<str> {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstStr { dst, str_id } && dst == val {
+                if str_id >= st.strings.len() { return .None }
+                let s = st.strings[str_id]
+                let n = s.len()
+                if n > 16u64 { return .None }
+                for i in 0u64..n {
+                    if s.byte(i) >= 128u8 { return .None }
+                }
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Emit fast inline strict equality (`===` / `!==`) between a NanBox64 value and
+/// a short ASCII string literal (<= 16 bytes). Strictly checks `JS_TAG_STRING`
+/// (65523, NEVER rope 65524), `kind == 0` (word1 & 0x30000000 == 0),
+/// `!is_wide_char` (word0 >= 0), and `len == K` at QuickJS LP64 offsets (+0/+4/+40).
+priv fn ssa_emit_strict_eq_const_ascii_nanbox(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    dst: u64,
+    op: SsaBinOp,
+    dyn_v: str,
+    lit: str,
+    lit_val: str,
+    dst_ty: str,
+) {
+    let is_eq = op == .StrictEq
+    let k = lit.len()
+    let seq = st.tmp_seq; st.tmp_seq += 1
+    let str_lbl = ssa_ir_lbl_seq("seqc_s_", seq)
+    let cmp_lbl = ssa_ir_lbl_seq("seqc_c_", seq)
+    let slow_lbl = ssa_ir_lbl_seq("seqc_f_", seq)
+    let join_lbl = ssa_ir_lbl_seq("seqc_j_", seq)
+    let non_lbl = ssa_ir_lbl_seq("seqc_n_", seq)
+    let eq_i1 = if is_eq { "true" } else { "false" }
+    let ne_i1 = if is_eq { "false" } else { "true" }
+    let hi = ssa_ir_lshr48(mut out, mut st, "sc_hi", dyn_v)
+    let is_str = ssa_icmp(mut out, mut st, "sc_is", "eq", "i64", hi, "65523")
+    ssa_ir_cond_br(mut out, is_str, str_lbl, non_lbl)
+
+    // Non-flat-string: rope (65524) MUST take slow path; everything else cannot === string.
+    ssa_ir_label(mut out, non_lbl); st.cur_lbl = non_lbl.clone()
+    let is_rope = ssa_icmp(mut out, mut st, "sc_rp", "eq", "i64", hi, "65524")
+    let non_done = ssa_ir_lbl_seq("seqc_d_", seq)
+    ssa_ir_cond_br(mut out, is_rope, slow_lbl, non_done)
+    ssa_ir_label(mut out, non_done); st.cur_lbl = non_done.clone()
+    ssa_ir_br(mut out, join_lbl)
+
+    // Flat JSString (tag 65523): check kind == 0, !is_wide_char, len == K.
+    ssa_ir_label(mut out, str_lbl); st.cur_lbl = str_lbl.clone()
+    let sp = ssa_emit_nanbox_unmask_obj(mut out, mut st, dyn_v)
+    let w0 = ssa_ir_load(mut out, mut st, "sc_w0", "i32", sp)
+    let w1 = ssa_emit_load_i32_at(mut out, mut st, sp, "4")
+    let kind = ssa_ir_bop(mut out, mut st, "sc_kd", "and i32", w1, "805306368")
+    let is_norm = ssa_icmp(mut out, mut st, "sc_kn", "eq", "i32", kind, "0")
+    let is_narrow = ssa_icmp(mut out, mut st, "sc_nw", "sge", "i32", w0, "0")
+    let hdr_ok = ssa_ir_and1(mut out, mut st, "sc_ho", is_norm, is_narrow)
+    ssa_ir_cond_br(mut out, hdr_ok, cmp_lbl, slow_lbl)
+
+    ssa_ir_label(mut out, cmp_lbl); st.cur_lbl = cmp_lbl.clone()
+    let len_eq = ssa_icmp(mut out, mut st, "sc_le", "eq", "i32", w0, ssa_ir_u64_str(k))
+    let eq_val: str = if k == 0u64 {
+        len_eq
+    } else {
+        let pay_lbl = ssa_ir_lbl_seq("seqc_p_", seq)
+        let mm_lbl = ssa_ir_lbl_seq("seqc_m_", seq)
+        ssa_ir_cond_br(mut out, len_eq, pay_lbl, mm_lbl)
+        ssa_ir_label(mut out, mm_lbl); st.cur_lbl = mm_lbl.clone()
+        ssa_ir_br(mut out, join_lbl)
+        ssa_ir_label(mut out, pay_lbl); st.cur_lbl = pay_lbl.clone()
+        let base = ssa_ir_gep_off(mut out, mut st, "sc_bs", "i8", sp, "40")
+        let acc = "true"
+        let off: u64 = 0u64
+        while off < k {
+            let rem = k - off
+            let ptr_v = if off == 0u64 {
+                base
+            } else {
+                ssa_ir_gep_off(mut out, mut st, "sc_op", "i8", base, ssa_ir_u64_str(off))
+            }
+            let chunk_eq: str = if rem >= 8u64 {
+                let want: u64 = 0u64
+                for bi in 0u64..8u64 { want = want | (lit.byte(off + bi).to_u64() << (bi * 8u64)) }
+                let lv = ssa_next_tmp(mut st, "sc_q")
+                ssa_ir_assign_t(mut out, lv, "load i64, ptr "); out.push(ptr_v); out.push(", align 1\n")
+                off += 8u64
+                ssa_icmp(mut out, mut st, "sc_qe", "eq", "i64", lv, ssa_ir_u64_str(want))
+            } else if rem >= 4u64 {
+                let want: u64 = 0u64
+                for bi in 0u64..4u64 { want = want | (lit.byte(off + bi).to_u64() << (bi * 8u64)) }
+                let lv = ssa_next_tmp(mut st, "sc_d")
+                ssa_ir_assign_t(mut out, lv, "load i32, ptr "); out.push(ptr_v); out.push(", align 1\n")
+                off += 4u64
+                ssa_icmp(mut out, mut st, "sc_de", "eq", "i32", lv, ssa_ir_u64_str(want))
+            } else if rem >= 2u64 {
+                let want: u64 = lit.byte(off).to_u64() | (lit.byte(off + 1u64).to_u64() << 8u64)
+                let lv = ssa_next_tmp(mut st, "sc_h")
+                ssa_ir_assign_t(mut out, lv, "load i16, ptr "); out.push(ptr_v); out.push(", align 1\n")
+                off += 2u64
+                ssa_icmp(mut out, mut st, "sc_he", "eq", "i16", lv, ssa_ir_u64_str(want))
+            } else {
+                let want: u64 = lit.byte(off).to_u64()
+                let lv = ssa_next_tmp(mut st, "sc_b")
+                ssa_ir_assign_t(mut out, lv, "load i8, ptr "); out.push(ptr_v); out.push(", align 1\n")
+                off += 1u64
+                ssa_icmp(mut out, mut st, "sc_be", "eq", "i8", lv, ssa_ir_u64_str(want))
+            }
+            acc = if acc == "true" { chunk_eq } else { ssa_ir_and1(mut out, mut st, "sc_an", acc, chunk_eq) }
+        }
+        let pay_res = if is_eq { acc } else { ssa_ir_bop(mut out, mut st, "sc_nx", "xor i1", acc, "true") }
+        let pay_end = st.cur_lbl.clone()
+        ssa_ir_br(mut out, join_lbl)
+
+        // Slow path: rope, slice/indirect, or wide-char JSString.
+        ssa_ir_label(mut out, slow_lbl); st.cur_lbl = slow_lbl.clone()
+        let blit = ssa_emit_box_expr(mut out, mut st, lit_val, "{ ptr, i64 }")
+        let sv_raw = ssa_emit_binop_slow(mut out, mut st, "sc_sv", op, dyn_v, blit)
+        let sv = ssa_icmp(mut out, mut st, "sc_sb", "eq", "i64", sv_raw, ssa_valrep_true(st.rep))
+        let slow_end = st.cur_lbl.clone()
+        ssa_ir_br(mut out, join_lbl)
+
+        ssa_ir_label(mut out, join_lbl); st.cur_lbl = move join_lbl
+        let mg = ssa_next_tmp(mut st, "sc_mg")
+        ssa_ir_assign_t(mut out, mg, "phi i1 [ ")
+        out.push(ne_i1); out.push(", %"); out.push(non_done)
+        out.push(" ], [ "); out.push(ne_i1); out.push(", %"); out.push(mm_lbl)
+        out.push(" ], [ "); out.push(pay_res); out.push(", %"); out.push(pay_end)
+        out.push(" ], [ "); out.push(sv); out.push(", %"); out.push(slow_end); out.push(" ]\n")
+        if dst_ty == "i1" {
+            ssa_emit_assign_from(mut out, mut st, dst, "i1", mg)
+        } else {
+            let bx = ssa_ir_sel_nanbox_bool(mut out, mut st, "sc_bx", mg)
+            ssa_emit_assign_box_or_unbox(mut out, mut st, dst, dst_ty, bx)
+        }
+        return
+    }
+    let zres = if is_eq { eq_val } else { ssa_ir_bop(mut out, mut st, "sc_zx", "xor i1", eq_val, "true") }
+    let cmp_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, join_lbl)
+
+    ssa_ir_label(mut out, slow_lbl); st.cur_lbl = slow_lbl.clone()
+    let blit = ssa_emit_box_expr(mut out, mut st, lit_val, "{ ptr, i64 }")
+    let sv_raw = ssa_emit_binop_slow(mut out, mut st, "sc_sv", op, dyn_v, blit)
+    let sv = ssa_icmp(mut out, mut st, "sc_sb", "eq", "i64", sv_raw, ssa_valrep_true(st.rep))
+    let slow_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, join_lbl)
+
+    ssa_ir_label(mut out, join_lbl); st.cur_lbl = move join_lbl
+    let mg = ssa_next_tmp(mut st, "sc_mg")
+    let _ = eq_i1
+    ssa_ir_assign_t(mut out, mg, "phi i1 [ ")
+    out.push(ne_i1); out.push(", %"); out.push(non_done)
+    out.push(" ], [ "); out.push(zres); out.push(", %"); out.push(cmp_end)
+    out.push(" ], [ "); out.push(sv); out.push(", %"); out.push(slow_end); out.push(" ]\n")
+    if dst_ty == "i1" {
+        ssa_emit_assign_from(mut out, mut st, dst, "i1", mg)
+    } else {
+        let bx = ssa_ir_sel_nanbox_bool(mut out, mut st, "sc_bx", mg)
+        ssa_emit_assign_box_or_unbox(mut out, mut st, dst, dst_ty, bx)
+    }
+}
+
 priv fn ssa_emit_binop(
     mut out: str,
     mut st: SsaEmitFnState,
+    f: SsaFunc,
     dst: u64,
     op: SsaBinOp,
     lhs: u64,
@@ -656,6 +826,20 @@ priv fn ssa_emit_binop(
         let c = ssa_emit_coerce(mut out, mut st, eq1, "i1", dst_ty)
         ssa_emit_assign_from(mut out, mut st, dst, dst_ty, c)
         return
+    }
+    // Fast inline StrictEq/StrictNe between NanBox64 dynamic i64 and short ASCII literal string (<= 16 bytes).
+    if st.rep == .NanBox64 && (op == .StrictEq || op == .StrictNe) {
+        if lty == "i64" && rty == "{ ptr, i64 }" {
+            if ssa_find_const_ascii_str(f, st, rhs) is .Some(lit) {
+                ssa_emit_strict_eq_const_ascii_nanbox(mut out, mut st, dst, op, ln, lit, rn, dst_ty)
+                return
+            }
+        } else if rty == "i64" && lty == "{ ptr, i64 }" {
+            if ssa_find_const_ascii_str(f, st, lhs) is .Some(lit) {
+                ssa_emit_strict_eq_const_ascii_nanbox(mut out, mut st, dst, op, rn, lit, ln, dst_ty)
+                return
+            }
+        }
     }
     // Zero-cost StrictEq/StrictNe between NanBox64 dynamic i64 and unboxed bool i1.
     if st.rep == .NanBox64 && (op == .StrictEq || op == .StrictNe)
