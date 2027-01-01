@@ -32,6 +32,7 @@ pub struct OptLvStats {
     pub loops_detected: u64
     pub loops_versioned: u64
     pub hoisted_guards: u64
+    pub hoisted_invariants: u64 = 0u64
     pub restart_edges: u64
     pub skipped_side_effect: u64
     pub skipped_budget: u64
@@ -183,6 +184,32 @@ priv fn opt_lv_scalar_or_str_proven(val_info: OptLvValInfo, v: u64) -> bool {
     }
 }
 
+priv fn opt_lv_is_typed_array_ty(ty: SsaType) -> bool {
+    match ty {
+        .WebObj { kind } => match kind {
+            .Uint8Array | .Int8Array | .Uint16Array | .Int16Array
+            | .Int32Array | .Uint32Array | .Float32Array | .Float64Array => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_lv_is_readonly_elem_get(val_info: OptLvValInfo, obj: u64, key: u64) -> bool {
+    let otv = match val_info.tv.lookup(obj) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let ktv = match val_info.tv.lookup(key) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if otv.prov != .Proven || ktv.prov != .Proven || !ipa_sum_is_numeric_ty(ktv.ty) {
+        return false
+    }
+    opt_lv_is_typed_array_ty(otv.ty) || (otv.ty is .Array { .. })
+}
+
 priv fn opt_lv_loop_may_mutate_shapes(f: SsaFunc, lp: OptLvLoopInfo, val_info: OptLvValInfo, sum_db: SummaryDb) -> bool {
     for bi in lp.body_idxs {
         if f.blocks[bi].term is .Invoke { .. } {
@@ -200,6 +227,11 @@ priv fn opt_lv_loop_may_mutate_shapes(f: SsaFunc, lp: OptLvLoopInfo, val_info: O
                 | .ArrayGet { .. } | .ArrayLen { .. }
                 | .MakeClosure { .. } | .MakeAsyncFrame { .. }
                 | .CheckInterrupt => {},
+                .IcGetElem { obj, key, .. } => {
+                    if !opt_lv_is_readonly_elem_get(val_info, obj, key) {
+                        return true
+                    }
+                },
                 .BinOp { op, lhs, rhs, .. } => {
                     if !(op is .StrictEq | .StrictNe)
                         && (!opt_lv_scalar_or_str_proven(val_info, lhs) || !opt_lv_scalar_or_str_proven(val_info, rhs))
@@ -224,8 +256,8 @@ priv fn opt_lv_loop_may_mutate_shapes(f: SsaFunc, lp: OptLvLoopInfo, val_info: O
                         .None => return true,
                     }
                 },
-                // Conservative: FieldSet (cold setter/transition), FieldGet/IcGet/IcGetElem (getters/Proxy),
-                // IntrinsicCall (Object.freeze/defineProperty/setPrototypeOf), Array mutations, DeleteProp,
+                // Conservative: FieldSet (cold setter/transition), FieldGet/IcGet (getters/Proxy),
+                // non-proven/non-numeric IcGetElem, IntrinsicCall, Array mutations, DeleteProp,
                 // RcDup/RcFree, IcSet/IcSetElem/IcCallMethod, CallIndirect, Construct, NewClass, SuperCall,
                 // IterInit/IterNext, EvalDynamic, Await/Yield/YieldStar, CatchVal all return true.
                 _ => return true,
@@ -349,6 +381,9 @@ priv fn opt_lv_inst_is_side_effect_free(
             let (eff, _, _) = ipa_sum_intrinsic_info(cat, intrinsic_id)
             (eff & OPT_LV_DISALLOWED_CALL_EFFECTS) == 0u32
         },
+        .IcGetElem { obj, key, .. } => {
+            opt_lv_is_readonly_elem_get(val_info, obj, key)
+        },
         .StoreLocal { .. }
         | .CellNew { .. }
         | .CellSet { .. }
@@ -357,7 +392,6 @@ priv fn opt_lv_inst_is_side_effect_free(
         | .NewAotObject { .. }
         | .IcGet { .. }
         | .IcSet { .. }
-        | .IcGetElem { .. }
         | .IcSetElem { .. }
         | .IcCallMethod { .. }
         | .FieldSet { .. }
@@ -1426,6 +1460,247 @@ priv fn opt_lv_version_loop(
     stats.loops_versioned += 1u64
 }
 
+priv fn opt_lv_collect_immut_mod_bindings(m: SsaModule) -> Set<u64> {
+    let init_set: Set<u64> = Set.new()
+    for iid in m.module_init_fn_ids {
+        init_set.insert(iid)
+    }
+    let mutated: Set<u64> = Set.new()
+    let init_writes: Map<u64, u64> = Map.new()
+    let all_gets: Vec<u64> = []
+    for f in m.functions {
+        let is_init = init_set.contains(f.id)
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .EvalDynamic { .. } => return Set.new(),
+                    .ModuleSet { binding_id, .. } => {
+                        if !is_init {
+                            mutated.insert(binding_id)
+                        } else {
+                            let c = (init_writes.lookup(binding_id) ?? 0u64) + 1u64
+                            init_writes.insert(binding_id, c)
+                            if c > 1u64 {
+                                mutated.insert(binding_id)
+                            }
+                        }
+                    },
+                    .ModuleGet { binding_id, .. } => {
+                        all_gets.push(binding_id)
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let immut: Set<u64> = Set.new()
+    for bid in all_gets {
+        if !mutated.contains(bid) {
+            immut.insert(bid)
+        }
+    }
+    immut
+}
+
+priv fn opt_lv_loop_mutation_flags(
+    f: SsaFunc,
+    lp: OptLvLoopInfo,
+    sum_db: SummaryDb,
+    cat: IntrinsicCatalog,
+) -> (bool, bool) {
+    let has_mod_mut = false
+    let has_cell_mut = false
+    for bi in lp.body_idxs {
+        if f.blocks[bi].term is .Invoke { .. } {
+            return (true, true)
+        }
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .ModuleSet { .. } | .EvalDynamic { .. }
+                | .Await { .. } | .Yield { .. } | .YieldStar { .. }
+                | .CallIndirect { .. } | .Construct { .. }
+                | .NewClass { .. } | .SuperCall { .. }
+                | .IcCallMethod { .. } | .IcSet { .. } | .IcSetElem { .. }
+                | .DeleteProp { .. } | .ArraySet { .. }
+                | .ArrayPush { .. } | .ArraySpread { .. } | .FieldSet { .. } => {
+                    has_mod_mut = true
+                    has_cell_mut = true
+                },
+                .CellSet { .. } => {
+                    has_cell_mut = true
+                },
+                .CallDirect { fn_id, .. } => {
+                    match sum_db.summaries.lookup(fn_id) {
+                        .Some(s) => {
+                            if s.has_indirect_call || (s.effects & EFFECT_MUTATES_MOD_CELL) != 0u32 {
+                                has_mod_mut = true
+                                has_cell_mut = true
+                            } else if (s.effects & EFFECT_WRITES_HEAP) != 0u32 {
+                                has_cell_mut = true
+                            }
+                        },
+                        .None => {
+                            has_mod_mut = true
+                            has_cell_mut = true
+                        },
+                    }
+                },
+                .IntrinsicCall { intrinsic_id, .. } => {
+                    let (eff, _, _) = ipa_sum_intrinsic_info(cat, intrinsic_id)
+                    if (eff & EFFECT_MUTATES_MOD_CELL) != 0u32 {
+                        has_mod_mut = true
+                        has_cell_mut = true
+                    } else if (eff & EFFECT_WRITES_HEAP) != 0u32 {
+                        has_cell_mut = true
+                    }
+                },
+                _ => {},
+            }
+            if has_mod_mut && has_cell_mut {
+                return (true, true)
+            }
+        }
+    }
+    (has_mod_mut, has_cell_mut)
+}
+
+priv fn opt_lv_collect_rc_freed(f: SsaFunc) -> Set<u64> {
+    let freed: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .RcFree { src } {
+                freed.insert(src)
+            }
+        }
+    }
+    freed
+}
+
+priv fn opt_lv_hoist_invariants(
+    mut f: SsaFunc,
+    cfg: OptCfg,
+    lp: OptLvLoopInfo,
+    val_info: OptLvValInfo,
+    immut_mod_bindings: Set<u64>,
+    is_init_fn: bool,
+    sum_db: SummaryDb,
+    cat: IntrinsicCatalog,
+    mut stats: OptLvStats,
+) -> bool {
+    if lp.has_unwind || is_init_fn || lp.header_idx == 0u64 {
+        return false
+    }
+    let (has_mod_mut, has_cell_mut) = opt_lv_loop_mutation_flags(f, lp, sum_db, cat)
+    let rc_freed = opt_lv_collect_rc_freed(f)
+    let stored_in_loop: Set<u64> = Set.new()
+    for bi in lp.body_idxs {
+        for inst in f.blocks[bi].insts {
+            if inst is .StoreLocal { slot, .. } {
+                stored_in_loop.insert(slot)
+            }
+        }
+    }
+    let stored_outside_dom: Set<u64> = Set.new()
+    for bi in 0..f.blocks.len() {
+        if lp.body_set.contains(bi) || !cfg.reachable[bi] { continue }
+        if !opt_cfg_dom_has(cfg, lp.header_idx, bi) { continue }
+        for inst in f.blocks[bi].insts {
+            if inst is .StoreLocal { slot, .. } {
+                stored_outside_dom.insert(slot)
+            }
+        }
+    }
+
+    let hoisted: Vec<SsaInst> = []
+    let hoisted_vals: Set<u64> = Set.new()
+    let cell_used_in_loop: Set<u64> = Set.new()
+    if !has_cell_mut {
+        for bi in lp.body_idxs {
+            for inst in f.blocks[bi].insts {
+                if inst is .CellGet { cell, .. } {
+                    cell_used_in_loop.insert(cell)
+                }
+            }
+        }
+    }
+
+    for bi in lp.body_idxs {
+        let orig_insts = f.blocks[bi].insts.clone()
+        let keep_insts: Vec<SsaInst> = []
+        let changed_bb = false
+        for inst in orig_insts {
+            let can_hoist = match inst {
+                .ModuleGet { dst, binding_id, .. } => {
+                    !has_mod_mut
+                        && immut_mod_bindings.contains(binding_id)
+                        && !rc_freed.contains(dst)
+                },
+                .LoadLocal { dst, slot, .. } => {
+                    // Only hoist read-only Cell-holder locals (never stored in loop, initialized
+                    // in a block dominating loop header) so their CellGet hoists cleanly too.
+                    !has_cell_mut
+                        && cell_used_in_loop.contains(dst)
+                        && !stored_in_loop.contains(slot)
+                        && !rc_freed.contains(dst)
+                        && (slot < f.param_count || stored_outside_dom.contains(slot))
+                },
+                .CellGet { dst, cell, .. } => {
+                    if has_cell_mut || rc_freed.contains(dst) {
+                        false
+                    } else if hoisted_vals.contains(cell) {
+                        true
+                    } else if val_info.def_bb_idx.lookup(cell) is .Some(def_bi) {
+                        !lp.body_set.contains(def_bi)
+                            && cfg.reachable[def_bi]
+                            && opt_cfg_dom_has(cfg, lp.header_idx, def_bi)
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+            if can_hoist {
+                if ssa_inst_def(inst) is .Some(d) {
+                    hoisted_vals.insert(d)
+                }
+                hoisted.push(inst.clone())
+                changed_bb = true
+            } else {
+                keep_insts.push(inst.clone())
+            }
+        }
+        if changed_bb {
+            f.blocks[bi].insts = move keep_insts
+        }
+    }
+
+    if hoisted.is_empty() {
+        return false
+    }
+    let orig_n = f.blocks.len()
+    let orig_h_id = f.blocks[lp.header_idx].id
+    let orig_h_params = f.blocks[lp.header_idx].params.clone()
+    let pre_id = ssa_add_block(mut f, "licm_preheader")
+    let pre_args: Vec<u64> = []
+    for p in orig_h_params {
+        let pv = ssa_alloc_val(mut f)
+        f.blocks[pre_id].params.push(SsaBlockParam {
+            val: pv,
+            ty: p.ty,
+            prov: p.prov,
+            rc: p.rc,
+        })
+        pre_args.push(pv)
+    }
+    opt_lv_redirect_outside_edges(mut f, orig_n, lp.body_set, orig_h_id, pre_id)
+    for h_inst in hoisted {
+        f.blocks[pre_id].insts.push(h_inst.clone())
+        stats.hoisted_invariants += 1u64
+    }
+    f.blocks[pre_id].term = .Br { target: orig_h_id, args: move pre_args }
+    true
+}
+
 /// Version eligible single-header reducible loops across `m` into fast
 /// (guard-specialized) + generic fallback loops with side-effect-free
 /// iteration restart edges. Preserves `CheckInterrupt` in both loops.
@@ -1435,21 +1710,46 @@ pub fn opt_lv_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptLvStats)
         loops_detected: 0u64,
         loops_versioned: 0u64,
         hoisted_guards: 0u64,
+        hoisted_invariants: 0u64,
         restart_edges: 0u64,
         skipped_side_effect: 0u64,
         skipped_budget: 0u64,
     }
     let cat = build_intrinsic_catalog()
     let tbl = out.type_table
+    let immut_mod_bindings = opt_lv_collect_immut_mod_bindings(out)
+    let init_fn_set: Set<u64> = Set.new()
+    for iid in out.module_init_fn_ids {
+        init_fn_set.insert(iid)
+    }
 
     for fi in 0..out.functions.len() {
         let f = out.functions[fi].clone()
         if f.blocks.len() < 2u64 { continue }
 
         opt_lv_sync_next_val(mut f)
+        let is_init_fn = init_fn_set.contains(f.id)
         let cfg = opt_cfg_build(f)
         let val_info = opt_lv_collect_val_info(f)
         let loops = opt_lv_find_loops(f, cfg)
+        let hoisted_in_fn = false
+        // Hoist loop-invariant immutable ModuleGet / read-only CellGet innermost-first,
+        // recomputing loops after each hoist so nested loops propagate invariants all the
+        // way out to the outermost pre-header with fresh CFG/dominator/body_set state.
+        for _licm_round in 0..8 {
+            let hoisted_round = false
+            for lp in loops {
+                if opt_lv_hoist_invariants(mut f, cfg, lp, val_info, immut_mod_bindings, is_init_fn, sum_db, cat, mut stats) {
+                    hoisted_in_fn = true
+                    hoisted_round = true
+                    cfg = opt_cfg_build(f)
+                    val_info = opt_lv_collect_val_info(f)
+                    loops = opt_lv_find_loops(f, cfg)
+                    break
+                }
+            }
+            if !hoisted_round { break }
+        }
         let claimed: Set<u64> = Set.new()
         let versioned_in_fn = 0u64
 
@@ -1511,7 +1811,7 @@ pub fn opt_lv_module(m: SsaModule, sum_db: SummaryDb) -> (SsaModule, OptLvStats)
             val_info = opt_lv_collect_val_info(f)
         }
 
-        if versioned_in_fn > 0u64 {
+        if versioned_in_fn > 0u64 || hoisted_in_fn {
             out.functions[fi] = move f
         }
     }
