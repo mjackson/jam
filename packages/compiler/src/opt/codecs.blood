@@ -1693,6 +1693,7 @@ priv fn opt_codecs_regex_func(
     cap_re: Map<u64, u32>,
     single_fn_g: Set<u32>,
     is_mod_init: bool,
+    str_len_id: Option<u32>,
     mut plan: OptCodecsPlan,
 ) {
     let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
@@ -2070,7 +2071,7 @@ priv fn opt_codecs_regex_func(
     // phi merging only exec results of the same descriptor) only flows into null checks,
     // truthy guards, and constant-index `m[k]` reads (0 <= k <= num_caps), avoid allocating
     // a QuickJS Array or setting `index`/`input`.
-    c_rx_scalarize_matches(mut f, plan)
+    c_rx_scalarize_matches(mut f, m.strings, str_len_id, plan)
 }
 
 priv fn c_rx_find_const_i32_map(f: SsaFunc) -> Map<u64, i32> {
@@ -2256,7 +2257,7 @@ priv fn c_rx_phi_overlaps_exec(
     false
 }
 
-priv fn c_rx_scalarize_matches(mut f: SsaFunc, plan: OptCodecsPlan) {
+priv fn c_rx_scalarize_matches(mut f: SsaFunc, strings: [str], str_len_id: Option<u32>, plan: OptCodecsPlan) {
     let i32s = c_rx_find_const_i32_map(f)
     let nulls = c_rx_find_null_set(f)
     let exec_did: Map<u64, u32> = Map.new() // dst -> did
@@ -2440,6 +2441,434 @@ priv fn c_rx_scalarize_matches(mut f: SsaFunc, plan: OptCodecsPlan) {
             new_insts.push(inst.clone())
         }
         f.blocks[bi].insts = move new_insts
+    }
+
+    // Zero-copy capture consumption: avoid boxing `m[k]` into a QuickJS JSString
+    // when its only uses are `is_str` checks, `String.length`, and `charCodeAt(idx)`
+    // (sinking lazy boxing into any cold `ic.get "length"` fallback block).
+    if str_len_id is .Some(sl_id) {
+        c_rx_eliminate_cap_boxing(mut f, strings, sl_id)
+    }
+}
+
+priv fn c_rx_slot_written_between(f: SsaFunc, cap_bi: u64, cap_ii: u64, target_sid: i32, use_bbs: Set<u64>) -> bool {
+    let bb_idx_by_id: Map<u64, u64> = Map.new()
+    for bi in 0..f.blocks.len() { bb_idx_by_id.insert(f.blocks[bi].id, bi) }
+    let i32s = c_rx_find_const_i32_map(f)
+    // Check remaining instructions in cap_bi after cap_ii.
+    for ii in (cap_ii + 1u64)..f.blocks[cap_bi].insts.len() {
+        if f.blocks[cap_bi].insts[ii] is .IntrinsicCall { intrinsic_id, args, .. }
+            && intrinsic_id == SSA_INTR_REGEX_EXEC_STATIC
+            && args.len() >= 6u64
+            && (i32s.lookup(args[5]) ?? -1) == target_sid
+        {
+            return true
+        }
+    }
+    // Collect blocks that can reach any use_bb via backward BFS.
+    let preds: Vec<Vec<u64>> = []
+    for _ in 0..f.blocks.len() { preds.push([]) }
+    for bi in 0..f.blocks.len() {
+        match f.blocks[bi].term {
+            .Br { target, .. } => { if bb_idx_by_id.lookup(target) is .Some(ni) { preds[ni].push(bi) } },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx_by_id.lookup(then_bb) is .Some(ni) { preds[ni].push(bi) }
+                if bb_idx_by_id.lookup(else_bb) is .Some(ni) { preds[ni].push(bi) }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases { if bb_idx_by_id.lookup(c.target) is .Some(ni) { preds[ni].push(bi) } }
+                if bb_idx_by_id.lookup(default_bb) is .Some(ni) { preds[ni].push(bi) }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx_by_id.lookup(normal_bb) is .Some(ni) { preds[ni].push(bi) }
+                if bb_idx_by_id.lookup(unwind_bb) is .Some(ni) { preds[ni].push(bi) }
+            },
+            _ => {},
+        }
+    }
+    let can_reach_use: Set<u64> = Set.new()
+    let bwork: Vec<u64> = []
+    for ubi in use_bbs.items_view() {
+        if !can_reach_use.contains(ubi) { can_reach_use.insert(ubi); bwork.push(ubi) }
+    }
+    while !bwork.is_empty() {
+        let cur = bwork.pop() ?? { break }
+        if cur == cap_bi { continue }
+        for p in preds[cur] {
+            if !can_reach_use.contains(p) {
+                can_reach_use.insert(p)
+                bwork.push(p)
+            }
+        }
+    }
+    // Check forward-reachable blocks from cap_bi that can reach any use_bb.
+    let visited: Set<u64> = Set.new()
+    let fwork: Vec<u64> = []
+    match f.blocks[cap_bi].term {
+        .Br { target, .. } => { if bb_idx_by_id.lookup(target) is .Some(ni) { fwork.push(ni) } },
+        .CondBr { then_bb, else_bb, .. } => {
+            if bb_idx_by_id.lookup(then_bb) is .Some(ni) { fwork.push(ni) }
+            if bb_idx_by_id.lookup(else_bb) is .Some(ni) { fwork.push(ni) }
+        },
+        .Switch { cases, default_bb, .. } => {
+            for c in cases { if bb_idx_by_id.lookup(c.target) is .Some(ni) { fwork.push(ni) } }
+            if bb_idx_by_id.lookup(default_bb) is .Some(ni) { fwork.push(ni) }
+        },
+        .Invoke { normal_bb, unwind_bb, .. } => {
+            if bb_idx_by_id.lookup(normal_bb) is .Some(ni) { fwork.push(ni) }
+            if bb_idx_by_id.lookup(unwind_bb) is .Some(ni) { fwork.push(ni) }
+        },
+        _ => {},
+    }
+    while !fwork.is_empty() {
+        let cur = fwork.pop() ?? { break }
+        if visited.contains(cur) || cur == cap_bi || !can_reach_use.contains(cur) { continue }
+        visited.insert(cur)
+        for inst in f.blocks[cur].insts {
+            if inst is .IntrinsicCall { intrinsic_id, args, .. }
+                && intrinsic_id == SSA_INTR_REGEX_EXEC_STATIC
+                && args.len() >= 6u64
+                && (i32s.lookup(args[5]) ?? -1) == target_sid
+            {
+                return true
+            }
+        }
+        match f.blocks[cur].term {
+            .Br { target, .. } => { if bb_idx_by_id.lookup(target) is .Some(ni) { fwork.push(ni) } },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx_by_id.lookup(then_bb) is .Some(ni) { fwork.push(ni) }
+                if bb_idx_by_id.lookup(else_bb) is .Some(ni) { fwork.push(ni) }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases { if bb_idx_by_id.lookup(c.target) is .Some(ni) { fwork.push(ni) } }
+                if bb_idx_by_id.lookup(default_bb) is .Some(ni) { fwork.push(ni) }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx_by_id.lookup(normal_bb) is .Some(ni) { fwork.push(ni) }
+                if bb_idx_by_id.lookup(unwind_bb) is .Some(ni) { fwork.push(ni) }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+@inline(never)
+priv fn c_rx_eliminate_cap_boxing(mut f: SsaFunc, strings: [str], str_len_id: u32) {
+    let i32s = c_rx_find_const_i32_map(f)
+    // Gather all 3-arg capture read sites `[slot_id, cap_idx, -2]`.
+    let cap_sites: Vec<(u64, u64, u64, i32, i32)> = [] // (bi, ii, dst, slot_id, cap_idx)
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .IntrinsicCall { dst, intrinsic_id, args, .. }
+                && intrinsic_id == SSA_INTR_REGEX_EXEC_STATIC
+                && args.len() == 3u64
+                && (i32s.lookup(args[2]) ?? 0) == -2
+            {
+                if i32s.lookup(args[0]) is .Some(sid) && i32s.lookup(args[1]) is .Some(k) && k >= 0 {
+                    cap_sites.push((bi, ii, dst, sid, k))
+                }
+            }
+        }
+    }
+    if cap_sites.is_empty() { return }
+
+    let bb_idx_by_id: Map<u64, u64> = Map.new()
+    let pred_counts: Vec<u64> = []
+    for bi in 0..f.blocks.len() {
+        bb_idx_by_id.insert(f.blocks[bi].id, bi)
+        pred_counts.push(0u64)
+    }
+    for bi in 0..f.blocks.len() {
+        match f.blocks[bi].term {
+            .Br { target, .. } => { if bb_idx_by_id.lookup(target) is .Some(ni) { pred_counts[ni] += 1u64 } },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx_by_id.lookup(then_bb) is .Some(ni) { pred_counts[ni] += 1u64 }
+                if bb_idx_by_id.lookup(else_bb) is .Some(ni) { pred_counts[ni] += 1u64 }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases { if bb_idx_by_id.lookup(c.target) is .Some(ni) { pred_counts[ni] += 1u64 } }
+                if bb_idx_by_id.lookup(default_bb) is .Some(ni) { pred_counts[ni] += 1u64 }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx_by_id.lookup(normal_bb) is .Some(ni) { pred_counts[ni] += 1u64 }
+                if bb_idx_by_id.lookup(unwind_bb) is .Some(ni) { pred_counts[ni] += 1u64 }
+            },
+            _ => {},
+        }
+    }
+
+    // Track per-block removals and rewrites for eligible cap sites.
+    for (_, _, root_dst, sid, k) in cap_sites {
+        // Re-locate `root_dst` (earlier rewrites may have shifted instruction indices in its block).
+        let cap_bi: u64 = 0u64
+        let cap_ii: u64 = 0u64
+        let found = false
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                if f.blocks[bi].insts[ii] is .IntrinsicCall { dst, .. } && dst == root_dst {
+                    cap_bi = bi; cap_ii = ii; found = true; break
+                }
+            }
+            if found { break }
+        }
+        if !found { continue }
+
+        // Transitively collect alias set across single-pred Narrow & single-pred Br->block param.
+        let aliases: Set<u64> = Set.new()
+        aliases.insert(root_dst)
+        let is_str_guards: Set<u64> = Set.new()
+        let dead_narrows: Set<u64> = Set.new()
+        let dead_br_params: Vec<(u64, u64, u64)> = [] // (src_bi, tgt_bi, param_idx)
+        let changed = true
+        while changed {
+            changed = false
+            for bi in 0..f.blocks.len() {
+                for inst in f.blocks[bi].insts {
+                    match inst {
+                        .Narrow { dst, src, guard, .. } => {
+                            if aliases.contains(src) && !aliases.contains(dst) {
+                                let g_ok = match guard {
+                                    .None => true,
+                                    .Some(gv) => is_str_guards.contains(gv),
+                                }
+                                if g_ok {
+                                    aliases.insert(dst)
+                                    dead_narrows.insert(dst)
+                                    changed = true
+                                }
+                            }
+                        },
+                        .TypeGuard { dst, src, kind: .IsStr } => {
+                            if aliases.contains(src) && !is_str_guards.contains(dst) {
+                                is_str_guards.insert(dst)
+                                changed = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if f.blocks[bi].term is .Br { target, args } {
+                    if bb_idx_by_id.lookup(target) is .Some(tbi) && pred_counts[tbi] == 1u64 {
+                        for ai in 0..args.len() {
+                            if aliases.contains(args[ai]) && ai < f.blocks[tbi].params.len() {
+                                let pv = f.blocks[tbi].params[ai].val
+                                if !aliases.contains(pv) {
+                                    aliases.insert(pv)
+                                    dead_br_params.push((bi, tbi, ai))
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify ALL uses of ALL aliases (and all is_str_guards only feed Narrow/CondBr).
+        let ok = true
+        let saw_hot_use = false
+        let use_bbs: Set<u64> = Set.new()
+        let rewrite_len: Set<u64> = Set.new()
+        let rewrite_cca: Set<u64> = Set.new()
+        let sink_slow_len: Set<u64> = Set.new()
+        for bi in 0..f.blocks.len() {
+            for inst in f.blocks[bi].insts {
+                match inst {
+                    .Narrow { dst, src, guard, .. } => {
+                        if aliases.contains(src) && !dead_narrows.contains(dst) { ok = false; break }
+                        if guard is .Some(gv) && is_str_guards.contains(gv) && !dead_narrows.contains(dst) {
+                            ok = false; break
+                        }
+                    },
+                    .TypeGuard { src, kind: .IsStr, .. } => {
+                        if aliases.contains(src) { saw_hot_use = true; use_bbs.insert(bi) }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if intrinsic_id == str_len_id && args.len() == 1u64 && aliases.contains(args[0]) {
+                            rewrite_len.insert(dst)
+                            saw_hot_use = true
+                            use_bbs.insert(bi)
+                        } else {
+                            let uv: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uv)
+                            for u in uv {
+                                if aliases.contains(u) || is_str_guards.contains(u) { ok = false; break }
+                            }
+                        }
+                    },
+                    .IcCallMethod { dst, recv, name_id, args, .. } => {
+                        if name_id < strings.len() && strings[name_id] == "charCodeAt" && args.len() == 1u64
+                            && aliases.contains(recv) && !aliases.contains(args[0])
+                        {
+                            rewrite_cca.insert(dst)
+                            saw_hot_use = true
+                            use_bbs.insert(bi)
+                        } else {
+                            let uv: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uv)
+                            for u in uv {
+                                if aliases.contains(u) || is_str_guards.contains(u) { ok = false; break }
+                            }
+                        }
+                    },
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if name_id < strings.len() && strings[name_id] == "length" && aliases.contains(obj) {
+                            sink_slow_len.insert(dst)
+                            use_bbs.insert(bi)
+                        } else {
+                            let uv: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uv)
+                            for u in uv {
+                                if aliases.contains(u) || is_str_guards.contains(u) { ok = false; break }
+                            }
+                        }
+                    },
+                    _ => {
+                        let uv: Vec<u64> = []
+                        ssa_inst_uses(inst, mut uv)
+                        for u in uv {
+                            if aliases.contains(u) || is_str_guards.contains(u) { ok = false; break }
+                        }
+                    },
+                }
+                if !ok { break }
+            }
+            if !ok { break }
+            match f.blocks[bi].term {
+                .Br { target, args } => {
+                    for ai in 0..args.len() {
+                        if is_str_guards.contains(args[ai]) { ok = false; break }
+                        if aliases.contains(args[ai]) {
+                            let is_dead_edge = false
+                            if bb_idx_by_id.lookup(target) is .Some(tbi) {
+                                for (sbi, dtbi, dpi) in dead_br_params {
+                                    if sbi == bi && dtbi == tbi && dpi == ai { is_dead_edge = true; break }
+                                }
+                            }
+                            if !is_dead_edge { ok = false; break }
+                        }
+                    }
+                },
+                .CondBr { cond, then_args, else_args, .. } => {
+                    if aliases.contains(cond) { ok = false; break }
+                    for a in then_args { if aliases.contains(a) || is_str_guards.contains(a) { ok = false; break } }
+                    for a in else_args { if aliases.contains(a) || is_str_guards.contains(a) { ok = false; break } }
+                },
+                _ => {
+                    let tuv: Vec<u64> = []
+                    ssa_term_uses(f.blocks[bi].term, mut tuv)
+                    for u in tuv {
+                        if aliases.contains(u) || is_str_guards.contains(u) { ok = false; break }
+                    }
+                },
+            }
+            if !ok { break }
+        }
+        if !ok || !saw_hot_use { continue }
+        if c_rx_slot_written_between(f, cap_bi, cap_ii, sid, use_bbs) { continue }
+
+        // Apply rewrites!
+        for bi in 0..f.blocks.len() {
+            let old_insts = f.blocks[bi].insts.clone()
+            let new_insts: Vec<SsaInst> = []
+            for inst in old_insts {
+                if inst is .IntrinsicCall { dst, .. } && dst == root_dst {
+                    continue
+                }
+                if inst is .Narrow { dst, .. } && dead_narrows.contains(dst) {
+                    continue
+                }
+                if inst is .TypeGuard { dst, kind: .IsStr, .. } && is_str_guards.contains(dst) {
+                    let sid_v = ssa_alloc_val(mut f)
+                    let k_v = ssa_alloc_val(mut f)
+                    let tag_v = ssa_alloc_val(mut f)
+                    new_insts.push(.ConstI32 { dst: sid_v, val: sid })
+                    new_insts.push(.ConstI32 { dst: k_v, val: k })
+                    new_insts.push(.ConstI32 { dst: tag_v, val: -5 })
+                    new_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_EXEC_STATIC,
+                        args: [sid_v, k_v, tag_v],
+                        tv: SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed },
+                    })
+                    continue
+                }
+                if inst is .IntrinsicCall { dst, tv, .. } && rewrite_len.contains(dst) {
+                    let sid_v = ssa_alloc_val(mut f)
+                    let k_v = ssa_alloc_val(mut f)
+                    let tag_v = ssa_alloc_val(mut f)
+                    new_insts.push(.ConstI32 { dst: sid_v, val: sid })
+                    new_insts.push(.ConstI32 { dst: k_v, val: k })
+                    new_insts.push(.ConstI32 { dst: tag_v, val: -3 })
+                    new_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_EXEC_STATIC,
+                        args: [sid_v, k_v, tag_v],
+                        tv,
+                    })
+                    continue
+                }
+                if inst is .IcCallMethod { dst, args, tv, .. } && rewrite_cca.contains(dst) {
+                    let sid_v = ssa_alloc_val(mut f)
+                    let k_v = ssa_alloc_val(mut f)
+                    let tag_v = ssa_alloc_val(mut f)
+                    new_insts.push(.ConstI32 { dst: sid_v, val: sid })
+                    new_insts.push(.ConstI32 { dst: k_v, val: k })
+                    new_insts.push(.ConstI32 { dst: tag_v, val: -4 })
+                    new_insts.push(.IntrinsicCall {
+                        dst,
+                        intrinsic_id: SSA_INTR_REGEX_EXEC_STATIC,
+                        args: [sid_v, k_v, args[0], tag_v],
+                        tv,
+                    })
+                    continue
+                }
+                if inst is .IcGet { dst, site_id, name_id, tv, .. } && sink_slow_len.contains(dst) {
+                    let sid_v = ssa_alloc_val(mut f)
+                    let k_v = ssa_alloc_val(mut f)
+                    let tag_v = ssa_alloc_val(mut f)
+                    let lazy_v = ssa_alloc_val(mut f)
+                    new_insts.push(.ConstI32 { dst: sid_v, val: sid })
+                    new_insts.push(.ConstI32 { dst: k_v, val: k })
+                    new_insts.push(.ConstI32 { dst: tag_v, val: -2 })
+                    new_insts.push(.IntrinsicCall {
+                        dst: lazy_v,
+                        intrinsic_id: SSA_INTR_REGEX_EXEC_STATIC,
+                        args: [sid_v, k_v, tag_v],
+                        tv: SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned },
+                    })
+                    new_insts.push(.IcGet { dst, site_id, obj: lazy_v, name_id, tv })
+                    continue
+                }
+                new_insts.push(inst.clone())
+            }
+            f.blocks[bi].insts = move new_insts
+        }
+
+        // Remove dead single-pred Br args and corresponding target block params (in descending index order).
+        for bi in 0..f.blocks.len() {
+            if f.blocks[bi].term is .Br { target, args } {
+                if bb_idx_by_id.lookup(target) is .Some(tbi) {
+                    let rm: Set<u64> = Set.new()
+                    for (sbi, dtbi, dpi) in dead_br_params {
+                        if sbi == bi && dtbi == tbi { rm.insert(dpi) }
+                    }
+                    if !rm.is_empty() {
+                        let na: Vec<u64> = []
+                        for ai in 0..args.len() {
+                            if !rm.contains(ai) { na.push(args[ai]) }
+                        }
+                        let np: Vec<SsaBlockParam> = []
+                        for pi in 0..f.blocks[tbi].params.len() {
+                            if !rm.contains(pi) { np.push(f.blocks[tbi].params[pi]) }
+                        }
+                        f.blocks[bi].term = .Br { target, args: move na }
+                        f.blocks[tbi].params = move np
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3449,6 +3878,10 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
         .Some(id) => .Some(id.id),
         .None => .None,
     }
+    let str_len_id: Option<u32> = match intrinsic_id_of(cat, "String", "length") {
+        .Some(id) => .Some(id.id),
+        .None => .None,
+    }
     let mod_re: Map<u64, u32> = if regex_safe { c_collect_module_regexes(out, mut plan) } else { Map.new() }
     let (cell_caps, single_fn_g): (Map<u64, Map<u64, u32>>, Set<u32>) = if regex_safe {
         c_rx_collect_cell_regex_caps(out, reassigned_globals, mut plan)
@@ -3465,7 +3898,7 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
         }
         if regex_safe {
             let cap_re = cell_caps.lookup(f.id) ?? Map.new()
-            opt_codecs_regex_func(mut out, mut f, mod_re, cap_re, single_fn_g, init_set.contains(f.id), mut plan)
+            opt_codecs_regex_func(mut out, mut f, mod_re, cap_re, single_fn_g, init_set.contains(f.id), str_len_id, mut plan)
         }
         opt_codecs_str_func(mut f, out.strings, mut plan)
         out.functions[fi] = move f
