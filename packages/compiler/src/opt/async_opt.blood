@@ -1893,7 +1893,7 @@ pub fn opt_async_opt_module_with_opts(
         if opts.allow_sync_settled_await {
             let is_eligible = !opts.require_non_escaping_context || eligible_fns.contains(fn_item.id)
             aopt_collapse_inlined_settled_promises(out.type_table, mut fn_item, is_eligible, mut stats)
-            aopt_elide_await_promise_resolve(out.strings, mut fn_item, promise_immutable, is_eligible, mut stats)
+            aopt_elide_await_promise_resolve(out.strings, mut fn_item, promise_immutable, mut stats)
             if is_eligible {
                 aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)
             }
@@ -1925,20 +1925,26 @@ priv fn aopt_is_promise_static_prop(name: str) -> bool {
     name == "resolve" || name == "reject" || name == "all" || name == "allSettled" || name == "race" || name == "any"
 }
 
-priv fn aopt_is_global_alias_name(name: str) -> bool {
-    name == "globalThis" || name == "self" || name == "window" || name == "top" || name == "frames"
+priv fn aopt_is_global_alias_or_meta_name(name: str) -> bool {
+    name == "globalThis" || name == "self" || name == "window" || name == "top"
+        || name == "frames" || name == "global" || name == "Function"
+        || name == "Reflect" || name == "Object" || name == "Proxy"
+}
+
+priv fn aopt_is_promise_sensitive_prop(name: str) -> bool {
+    name == "Promise" || name == "resolve" || name == "then"
+        || name == "constructor" || name == "prototype"
 }
 
 priv fn aopt_str_at(strings: Vec<str>, idx: u64) -> str {
     if idx < strings.len() { strings[idx].clone() } else { "" }
 }
 
-/// Conservative closed-world check proving `globalThis.Promise` and `Promise.resolve`
-/// cannot be overwritten or deleted anywhere in `m`.
+/// Conservative closed-world check proving `globalThis.Promise`, `Promise.resolve`,
+/// and `Promise.prototype.then` cannot be overwritten or deleted anywhere in `m`.
+/// Note: `aopt_elide_await_promise_resolve` additionally requires a proven non-object
+/// primitive argument, which per ECMA-262 §27.2.1.3.2 step 8 never reads `.then`.
 priv fn aopt_module_promise_immutable(m: SsaModule) -> bool {
-    if !aopt_has_obj_proto_epoch_guard() {
-        return false
-    }
     for f in m.functions {
         let const_strs: Map<u64, str> = Map.new()
         let promise_objs: Set<u64> = Set.new()
@@ -1954,12 +1960,13 @@ priv fn aopt_module_promise_immutable(m: SsaModule) -> bool {
             for inst in b.insts {
                 match inst {
                     .EvalDynamic { .. } => return false,
+                    .IcSetElem { .. } => return false,
                     .IntrinsicCall { dst, intrinsic_id, args, .. } => {
                         if intrinsic_id == SSA_INTR_GLOBAL_SET {
                             if args.len() < 1u64 { return false }
                             match const_strs.lookup(args[0]) {
                                 .Some(k) => {
-                                    if k == "Promise" || aopt_is_global_alias_name(k) {
+                                    if k == "Promise" || aopt_is_global_alias_or_meta_name(k) {
                                         return false
                                     }
                                 },
@@ -1967,7 +1974,7 @@ priv fn aopt_module_promise_immutable(m: SsaModule) -> bool {
                             }
                         } else if intrinsic_id == SSA_INTR_GLOBAL_GET && args.len() == 1u64 {
                             if const_strs.lookup(args[0]) is .Some(k) {
-                                if aopt_is_global_alias_name(k) {
+                                if aopt_is_global_alias_or_meta_name(k) {
                                     return false
                                 }
                                 if k == "Promise" {
@@ -1977,15 +1984,22 @@ priv fn aopt_module_promise_immutable(m: SsaModule) -> bool {
                         }
                     },
                     .IcSet { name_id, .. } => {
-                        let nm = aopt_str_at(m.strings, name_id)
-                        if nm == "Promise" || nm == "resolve" {
+                        if aopt_is_promise_sensitive_prop(aopt_str_at(m.strings, name_id)) {
+                            return false
+                        }
+                    },
+                    .FieldSet { shape_id, field_idx, .. } => {
+                        if shape_id >= m.shapes.len() { return false }
+                        let sh = m.shapes[shape_id]
+                        if field_idx >= sh.fields.len() { return false }
+                        if aopt_is_promise_sensitive_prop(aopt_str_at(m.strings, sh.fields[field_idx].name_id)) {
                             return false
                         }
                     },
                     .DeleteProp { key, .. } => {
                         match const_strs.lookup(key) {
                             .Some(k) => {
-                                if k == "Promise" || k == "resolve" {
+                                if aopt_is_promise_sensitive_prop(k) {
                                     return false
                                 }
                             },
@@ -2164,10 +2178,12 @@ priv fn aopt_collapse_inlined_settled_promises(
         // Locate resolve and reject blocks and verify shape + no extra uses.
         let res_bi_opt: Option<u64> = .None
         let res_call_ii: u64 = 0u64
+        let res_call_dst: u64 = 0u64
         let res_arg_v: u64 = 0u64
         let res_undef_v: Option<u64> = .None
         let rej_bi_opt: Option<u64> = .None
         let rej_call_ii: u64 = 0u64
+        let rej_call_dst: u64 = 0u64
         let rej_err_v: u64 = 0u64
         let rej_undef_v: Option<u64> = .None
         let calls_ok = true
@@ -2176,17 +2192,19 @@ priv fn aopt_collapse_inlined_settled_promises(
         for bi in 0..f.blocks.len() {
             let b = f.blocks[bi]
             for ii in 0..b.insts.len() {
-                if b.insts[ii] is .CallIndirect { dst: _, callee, this_val, args, .. } {
+                if b.insts[ii] is .CallIndirect { dst: cdst, callee, this_val, args, .. } {
                     if callee == res_fn_v {
                         if res_bi_opt.is_some() || args.len() != 1u64 { calls_ok = false; break }
                         res_bi_opt = .Some(bi)
                         res_call_ii = ii
+                        res_call_dst = cdst
                         res_arg_v = args[0]
                         res_undef_v = .Some(this_val)
                     } else if callee == rej_fn_v {
                         if rej_bi_opt.is_some() || args.len() != 1u64 { calls_ok = false; break }
                         rej_bi_opt = .Some(bi)
                         rej_call_ii = ii
+                        rej_call_dst = cdst
                         rej_err_v = args[0]
                         rej_undef_v = .Some(this_val)
                     }
@@ -2197,6 +2215,7 @@ priv fn aopt_collapse_inlined_settled_promises(
         if !calls_ok { continue }
         let res_bi = match res_bi_opt { .Some(v) => v, .None => continue }
         if (uses.lookup(res_fn_v) ?? 0u64) != 1u64 { continue }
+        if (uses.lookup(res_call_dst) ?? 0u64) != 0u64 { continue }
 
         // Check `res_bb` terminator branches to `cont_bb(prom_v)` and has only pure setup insts.
         let cont_id = match f.blocks[res_bi].term {
@@ -2221,6 +2240,7 @@ priv fn aopt_collapse_inlined_settled_promises(
         if rej_bi_opt is .Some(rej_bi) {
             if rej_bi == res_bi { continue }
             if (uses.lookup(rej_fn_v) ?? 0u64) != 1u64 { continue }
+            if (uses.lookup(rej_call_dst) ?? 0u64) != 0u64 { continue }
             if !f.blocks[rej_bi].params.is_empty() { continue }
             let rej_br_ok = match f.blocks[rej_bi].term {
                 .Br { target, args } => target == cont_id && args.len() == 1u64 && args[0] == prom_v,
@@ -2387,13 +2407,11 @@ priv fn aopt_elide_await_promise_resolve(
     strings: Vec<str>,
     mut f: SsaFunc,
     promise_immutable: bool,
-    is_eligible: bool,
     mut stats: OptAsyncStats,
 ) {
     if !promise_immutable || f.is_generator || aopt_has_any_yield(f) {
         return
     }
-    let _ = is_eligible
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let box_src: Map<u64, u64> = Map.new()
     let narrow_src: Map<u64, u64> = Map.new()
@@ -2449,7 +2467,7 @@ priv fn aopt_elide_await_promise_resolve(
                         aw_ii_opt = .Some(scan)
                         break
                     }
-                    if aopt_is_suspend(s_inst) || !aopt_inst_is_pure(s_inst, val_tv) {
+                    if aopt_is_suspend(s_inst) || s_inst is .RcFree { .. } | .RcDup { .. } || !aopt_inst_is_pure(s_inst, val_tv) {
                         break
                     }
                     scan += 1u64
