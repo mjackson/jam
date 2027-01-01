@@ -1704,6 +1704,8 @@ static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh);
 static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
                                    JSShapeProperty **pprs);
+static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
+                                                             JSObject *p);
 static int init_shape_hash(JSRuntime *rt);
 static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
                                        JSValueConst obj);
@@ -9855,7 +9857,16 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
             /* Note: for Proxy objects, proto is NULL */
             p1 = p1->shape->proto;
         } while (p1 != NULL);
+        if (p->class_id == JS_CLASS_ARRAY && p->fast_array &&
+            proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])) {
+            if (convert_fast_array_to_array(ctx, p))
+                return -1;
+        }
         js_dup(proto_val);
+    } else if (p->class_id == JS_CLASS_ARRAY && p->fast_array &&
+               JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) != NULL) {
+        if (convert_fast_array_to_array(ctx, p))
+            return -1;
     }
 
     if (js_shape_prepare_update(ctx, p, NULL))
@@ -9864,7 +9875,10 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (sh->proto)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     sh->proto = proto;
-    js_aot_bump_proto_epoch(ctx->rt);
+    if (p->is_prototype ||
+        (JS_IsObject(ctx->global_obj) && p == JS_VALUE_GET_OBJ(ctx->global_obj))) {
+        js_aot_bump_proto_epoch(ctx->rt);
+    }
     if (proto)
         proto->is_prototype = true;
     if (p->is_prototype) {
@@ -67799,12 +67813,16 @@ const uint16_t *JS_AotProtoEpochPtr(JSContext *ctx) {
 
 void JS_AotProtoEpochSeal(JSContext *ctx) {
     if (ctx && ctx->rt && ctx->std_array_prototype) {
-        /* Ensure primitive String.prototype and Math mutations bump
-         * aot_proto_epoch even when no boxed `new String(...)` exists or
-         * Math is mutated through an alias / Object.defineProperty. */
-        if (JS_IsObject(ctx->class_proto[JS_CLASS_STRING])) {
-            JSObject *sp = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]);
-            sp->is_prototype = true;
+        /* Ensure primitive/built-in prototype and Math/Object mutations bump
+         * aot_proto_epoch even when no instance exists yet or Math/Object is
+         * mutated through an alias / Object.defineProperty. */
+        static const uint16_t sealed_protos[] = {
+            JS_CLASS_STRING, JS_CLASS_ARRAY, JS_CLASS_REGEXP
+        };
+        for (size_t i = 0; i < countof(sealed_protos); i++) {
+            JSValue pv = ctx->class_proto[sealed_protos[i]];
+            if (JS_IsObject(pv))
+                JS_VALUE_GET_OBJ(pv)->is_prototype = true;
         }
         JSValue math_obj = JS_GetPropertyStr(ctx, ctx->global_obj, "Math");
         if (JS_IsObject(math_obj)) {
