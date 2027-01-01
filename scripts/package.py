@@ -346,7 +346,7 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
                 'if [ ! -x "$REAL_CLANG" ]; then REAL_CLANG="$(command -v clang)"; fi',
                 "HAS_C=0; HAS_LC=0",
                 'for a in "$@"; do',
-                '  if [ "$a" = "-c" ]; then HAS_C=1; elif [ "$a" = "-lcrypto" ]; then HAS_LC=1; fi',
+                '  if [ "$a" = "-c" ] || [ "$a" = "-E" ]; then HAS_C=1; elif [ "$a" = "-lcrypto" ]; then HAS_LC=1; fi',
                 "done",
                 "EXTRA=()",
                 f'if [ "$HAS_C" = "1" ]; then EXTRA+=("-isystem" {q_inc}); fi',

@@ -30,7 +30,7 @@ fi
 HAS_C=0
 HAS_LCRYPTO=0
 for arg in "$@"; do
-  if [ "$arg" = "-c" ]; then
+  if [ "$arg" = "-c" ] || [ "$arg" = "-E" ]; then
     HAS_C=1
   elif [ "$arg" = "-lcrypto" ]; then
     HAS_LCRYPTO=1

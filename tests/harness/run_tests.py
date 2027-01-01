@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -269,6 +271,12 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="Check that tests/apps npm dependencies are installed and exit.",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=max(1, min(os.cpu_count() or 2, 4)),
+        help="Max parallel workers for running independent test apps (default: min(cpus, 4)).",
+    )
     args = parser.parse_args(argv)
     if args.app is not None and not args.app:
         raise RuntimeError("Missing value for --app")
@@ -298,6 +306,108 @@ def main(argv: list[str]) -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="jam-test-apps-"))
     failures = 0
     passed_apps = 0
+    jobs = max(1, int(args.jobs))
+    # Serialize ephemeral port allocation + server startup so parallel apps never
+    # collide on the same localhost port before `jam serve` binds it.
+    serve_bind_lock = threading.Lock()
+
+    # Schedule heaviest bundling/AOT apps first (LPT) to avoid long tail stragglers.
+    heavy_priority = {
+        "08-markdown-yaml": 0,
+        "09-date-serialization": 1,
+        "07-cjs-classics": 2,
+        "04-zod-validation": 3,
+        "05-jose-jwt": 4,
+        "06-preact-ssr": 5,
+        "10-hono-router": 6,
+    }
+
+    def _run_one_app(app_name: str) -> tuple[str, bool, str]:
+        app_dir = APPS_DIR / app_name
+        spec = json.loads((app_dir / "cases.json").read_text(encoding="utf-8"))
+        entry_path = app_dir / spec["entry"]
+        out_mjs = tmp_dir / f"{app_name}.mjs"
+        out_jam = tmp_dir / f"{app_name}.jam"
+
+        try:
+            t0 = time.perf_counter()
+            # Layer 2: Emit standalone ESM via internal tool and execute in Node.
+            _run_bundle_test([str(entry_path), "--root", str(REPO_ROOT), "--out", str(out_mjs)])
+            esm_src = out_mjs.read_text(encoding="utf-8")
+            if "globalThis.__jam_entry" in esm_src:
+                raise AssertionError(
+                    f"{app_name}: emitted ESM must not reference globalThis.__jam_entry"
+                )
+
+            node_result_path = tmp_dir / f"{app_name}.node-results.json"
+            node_results = _run_node_esm(node_bin, out_mjs, spec["requests"], node_result_path)
+            if len(node_results) != len(spec["requests"]):
+                raise AssertionError(f"{app_name}: unexpected Node ESM result count")
+            for tc, nr in zip(spec["requests"], node_results):
+                _check_response(
+                    f"{app_name} [Layer2 Node ESM {tc['path']}]",
+                    nr["status"],
+                    nr["body"],
+                    tc,
+                )
+
+            # Layer 3: Full Jam build -> inspect -> serve HTTP E2E.
+            layer3_label = "Layer2 only"
+            if spec.get("jamE2e") and not skip_layer3:
+                _run_jam(jam_bin, ["build", str(entry_path), "-o", str(out_jam)])
+                inspect_raw = _run_jam(jam_bin, ["inspect", str(out_jam), "--json"])
+                info = json.loads(inspect_raw)
+                if info.get("valid") is not True:
+                    raise AssertionError(
+                        f"{app_name}: jam inspect failed: {info.get('error')}"
+                    )
+                if info.get("abi_version") != 8:
+                    raise AssertionError(f"{app_name}: expected JAM1 abi_version == 8")
+                if (info.get("flags", {}).get("raw", 0) & 16) == 0:
+                    raise AssertionError(f"{app_name}: expected JAM1 AOT_TOTAL flag (16)")
+                if len(info.get("sha256", "")) != 64:
+                    raise AssertionError(f"{app_name}: expected 64-char SHA-256 hex")
+
+                with serve_bind_lock:
+                    port = free_port()
+                    srv_ctx = ManagedProcess(
+                        [str(jam_bin), "serve", str(out_jam), "--port", str(port)],
+                        cwd=REPO_ROOT,
+                    )
+                    srv = srv_ctx.__enter__()
+                    try:
+                        srv.wait_for_port(port)
+                    except Exception:
+                        srv_ctx.__exit__(*sys.exc_info())
+                        raise
+                try:
+                    try:
+                        for idx, tc in enumerate(spec["requests"]):
+                            status, _hdrs, body = http_request(
+                                port, tc["path"], method=tc.get("method", "GET"), timeout=10.0
+                            )
+                            _check_response(
+                                f"{app_name} [Layer3 Jam HTTP {tc['path']}]",
+                                status,
+                                body,
+                                tc,
+                            )
+                            if body != node_results[idx]["body"]:
+                                raise AssertionError(
+                                    f"{app_name} [{tc['path']}]: Jam HTTP body diverged from Node ESM output"
+                                )
+                    except Exception as exc:
+                        srv.stop()
+                        raise RuntimeError(f"{exc}\njam serve stderr:\n{srv.stderr_text()}") from exc
+                finally:
+                    srv_ctx.__exit__(None, None, None)
+
+                layer3_label = f"Layer2+Layer3 ({info['total_size']}B)"
+
+            ms = round((time.perf_counter() - t0) * 1000)
+            return app_name, True, f"  [PASS] {app_name} — {layer3_label} in {ms}ms"
+        except Exception as exc:
+            return app_name, False, f"  [FAIL] {app_name}: {exc}"
 
     try:
         app_names = sorted(
@@ -305,86 +415,26 @@ def main(argv: list[str]) -> int:
             for entry in APPS_DIR.iterdir()
             if entry.is_dir() and (not app_filter or app_filter in entry.name)
         )
+        scheduled = sorted(app_names, key=lambda n: (heavy_priority.get(n, 99), n))
+        results_by_name: dict[str, tuple[bool, str]] = {}
+
+        if jobs <= 1 or len(scheduled) <= 1:
+            for app_name in scheduled:
+                name, ok, line = _run_one_app(app_name)
+                results_by_name[name] = (ok, line)
+        else:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(scheduled))) as executor:
+                for name, ok, line in executor.map(_run_one_app, scheduled):
+                    results_by_name[name] = (ok, line)
 
         for app_name in app_names:
-            app_dir = APPS_DIR / app_name
-            spec = json.loads((app_dir / "cases.json").read_text(encoding="utf-8"))
-            entry_path = app_dir / spec["entry"]
-            out_mjs = tmp_dir / f"{app_name}.mjs"
-            out_jam = tmp_dir / f"{app_name}.jam"
-
-            try:
-                t0 = time.perf_counter()
-                # Layer 2: Emit standalone ESM via internal tool and execute in Node.
-                _run_bundle_test([str(entry_path), "--root", str(REPO_ROOT), "--out", str(out_mjs)])
-                esm_src = out_mjs.read_text(encoding="utf-8")
-                if "globalThis.__jam_entry" in esm_src:
-                    raise AssertionError(
-                        f"{app_name}: emitted ESM must not reference globalThis.__jam_entry"
-                    )
-
-                node_result_path = tmp_dir / f"{app_name}.node-results.json"
-                node_results = _run_node_esm(node_bin, out_mjs, spec["requests"], node_result_path)
-                if len(node_results) != len(spec["requests"]):
-                    raise AssertionError(f"{app_name}: unexpected Node ESM result count")
-                for tc, nr in zip(spec["requests"], node_results):
-                    _check_response(
-                        f"{app_name} [Layer2 Node ESM {tc['path']}]",
-                        nr["status"],
-                        nr["body"],
-                        tc,
-                    )
-
-                # Layer 3: Full Jam build -> inspect -> serve HTTP E2E.
-                layer3_label = "Layer2 only"
-                if spec.get("jamE2e") and not skip_layer3:
-                    _run_jam(jam_bin, ["build", str(entry_path), "-o", str(out_jam)])
-                    inspect_raw = _run_jam(jam_bin, ["inspect", str(out_jam), "--json"])
-                    info = json.loads(inspect_raw)
-                    if info.get("valid") is not True:
-                        raise AssertionError(
-                            f"{app_name}: jam inspect failed: {info.get('error')}"
-                        )
-                    if info.get("abi_version") != 7:
-                        raise AssertionError(f"{app_name}: expected JAM1 abi_version == 7")
-                    if (info.get("flags", {}).get("raw", 0) & 16) == 0:
-                        raise AssertionError(f"{app_name}: expected JAM1 AOT_TOTAL flag (16)")
-                    if len(info.get("sha256", "")) != 64:
-                        raise AssertionError(f"{app_name}: expected 64-char SHA-256 hex")
-
-                    port = free_port()
-                    with ManagedProcess(
-                        [str(jam_bin), "serve", str(out_jam), "--port", str(port)],
-                        cwd=REPO_ROOT,
-                    ) as srv:
-                        try:
-                            srv.wait_for_port(port)
-                            for idx, tc in enumerate(spec["requests"]):
-                                status, _hdrs, body = http_request(
-                                    port, tc["path"], method=tc.get("method", "GET"), timeout=10.0
-                                )
-                                _check_response(
-                                    f"{app_name} [Layer3 Jam HTTP {tc['path']}]",
-                                    status,
-                                    body,
-                                    tc,
-                                )
-                                if body != node_results[idx]["body"]:
-                                    raise AssertionError(
-                                        f"{app_name} [{tc['path']}]: Jam HTTP body diverged from Node ESM output"
-                                    )
-                        except Exception as exc:
-                            srv.stop()
-                            raise RuntimeError(f"{exc}\njam serve stderr:\n{srv.stderr_text()}") from exc
-
-                    layer3_label = f"Layer2+Layer3 ({info['total_size']}B)"
-
-                ms = round((time.perf_counter() - t0) * 1000)
-                print(f"  [PASS] {app_name} — {layer3_label} in {ms}ms")
+            ok, line = results_by_name[app_name]
+            if ok:
+                print(line)
                 passed_apps += 1
-            except Exception as exc:
+            else:
+                print(line, file=sys.stderr)
                 failures += 1
-                print(f"  [FAIL] {app_name}: {exc}", file=sys.stderr)
 
         if not app_filter and not skip_layer3:
             try:

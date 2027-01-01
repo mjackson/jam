@@ -19,7 +19,9 @@ Enforces two invariants:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -290,6 +292,10 @@ def check_monotonic_against_base(repo_root: Path, base_ref: str) -> list[str]:
     return errors
 
 
+def _default_jobs() -> int:
+    return max(1, min(os.cpu_count() or 2, 6))
+
+
 def _run_json_tool(cmd: list[str]) -> tuple[int, dict[str, Any], str]:
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     try:
@@ -297,6 +303,172 @@ def _run_json_tool(cmd: list[str]) -> tuple[int, dict[str, Any], str]:
     except json.JSONDecodeError as exc:
         return proc.returncode, {}, f"invalid JSON from {' '.join(cmd)}: {exc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
     return proc.returncode, data, proc.stderr
+
+
+def _run_wpt_parallel(repo_root: Path, jobs: int) -> tuple[int, dict[str, Any], str]:
+    wpt_bin = str(repo_root / ".cache" / "jam-wpt")
+    manifest = _load_json(repo_root / "tools" / "wpt" / "manifest.json")
+    manifest_suites = manifest.get("suites", [])
+    if jobs <= 1 or len(manifest_suites) <= 1:
+        return _run_json_tool([wpt_bin, "--json"])
+
+    # Schedule largest active suites first (LPT) so heavy suites like webcrypto/streams
+    # start immediately instead of trailing at the end of the pool.
+    indexed_suites: list[tuple[int, str, int]] = []
+    for idx, suite in enumerate(manifest_suites):
+        name = str(suite.get("name", ""))
+        active = sum(1 for e in suite.get("entries", []) if e.get("status") != "skip")
+        indexed_suites.append((idx, name, active))
+    work_order = sorted(indexed_suites, key=lambda item: (-item[2], item[0]))
+
+    def _run_suite(item: tuple[int, str, int]) -> tuple[int, int, dict[str, Any], str]:
+        idx, name, _active = item
+        cmd = [wpt_bin, "--suite", name, "--json"]
+        if idx != 0:
+            cmd.append("--no-drift")
+        rc, rep, err = _run_json_tool(cmd)
+        return idx, rc, rep, err
+
+    per_suite: dict[int, tuple[int, dict[str, Any], str]] = {}
+    with ThreadPoolExecutor(max_workers=min(jobs, len(work_order))) as executor:
+        for idx, rc, rep, err in executor.map(_run_suite, work_order):
+            per_suite[idx] = (rc, rep, err)
+
+    merged_suites: list[dict[str, Any]] = []
+    merged_entries: list[dict[str, Any]] = []
+    unclassified: list[str] = []
+    tot_files = tot_pass = tot_xfail = tot_skip = tot_failed = 0
+    tot_sub_pass = tot_sub_fail = tot_sub_total = tot_dur = 0
+    any_nonzero = False
+
+    for idx in range(len(manifest_suites)):
+        rc, rep, err = per_suite[idx]
+        if not rep:
+            return rc or 1, {}, err
+        if rc != 0:
+            any_nonzero = True
+        if idx == 0:
+            unclassified = list(rep.get("unclassified", []))
+        merged_suites.extend(rep.get("suites", []))
+        merged_entries.extend(rep.get("entries", []))
+        tot_files += int(rep.get("files_total", 0))
+        tot_pass += int(rep.get("files_pass", 0))
+        tot_xfail += int(rep.get("files_xfail", 0))
+        tot_skip += int(rep.get("files_skip", 0))
+        tot_failed += int(rep.get("files_failed", 0))
+        tot_sub_pass += int(rep.get("subtests_passed", 0))
+        tot_sub_fail += int(rep.get("subtests_failed", 0))
+        tot_sub_total += int(rep.get("subtests_total", 0))
+        tot_dur += int(rep.get("duration_ms", 0))
+
+    merged_ok = (tot_failed == 0) and (len(unclassified) == 0) and (not any_nonzero)
+    merged: dict[str, Any] = {
+        "ok": merged_ok,
+        "files_total": tot_files,
+        "files_pass": tot_pass,
+        "files_xfail": tot_xfail,
+        "files_skip": tot_skip,
+        "files_failed": tot_failed,
+        "subtests_passed": tot_sub_pass,
+        "subtests_failed": tot_sub_fail,
+        "subtests_total": tot_sub_total,
+        "duration_ms": tot_dur,
+        "suites": merged_suites,
+        "unclassified": unclassified,
+        "entries": merged_entries,
+    }
+    return (0 if merged_ok else 1), merged, ""
+
+
+def _check_manifest_budgets(manifest: dict[str, Any], aot: int, thunk: int, hybrid: int) -> str:
+    budgets = manifest.get("budgets")
+    if not isinstance(budgets, dict):
+        return ""
+    min_aot = int(budgets.get("min_aot", 0))
+    max_thunk = int(budgets.get("max_hybrid_thunk", 0))
+    max_hybrid = int(budgets.get("max_hybrid", 0))
+    if aot < min_aot:
+        return f"budget regression: aot={aot} < min_aot={min_aot}"
+    if thunk > max_thunk:
+        return f"budget regression: hybrid_thunk={thunk} > max_hybrid_thunk={max_thunk}"
+    if hybrid > max_hybrid:
+        return f"budget regression: hybrid={hybrid} > max_hybrid={max_hybrid}"
+    if aot > min_aot:
+        return f"unrecorded budget improvement: aot={aot} > min_aot={min_aot} (tighten manifest.json or pass --allow-upgrades)"
+    if thunk < max_thunk:
+        return f"unrecorded budget improvement: hybrid_thunk={thunk} < max_hybrid_thunk={max_thunk} (tighten manifest.json or pass --allow-upgrades)"
+    if hybrid < max_hybrid:
+        return f"unrecorded budget improvement: hybrid={hybrid} < max_hybrid={max_hybrid} (tighten manifest.json or pass --allow-upgrades)"
+    return ""
+
+
+def _run_aot_sharded(
+    repo_root: Path,
+    manifest_rel: str,
+    extra_args: list[str],
+    jobs: int,
+) -> tuple[int, dict[str, Any], str]:
+    aot_bin = str(repo_root / ".cache" / "jam-aot-conformance")
+    manifest = _load_json(repo_root / manifest_rel)
+    total_cases = len(manifest.get("cases", []))
+    n_shards = min(jobs, max(1, total_cases))
+    if n_shards <= 1:
+        return _run_json_tool([aot_bin, *extra_args, "--json"])
+
+    def _run_shard(shard_idx: int) -> tuple[int, int, dict[str, Any], str]:
+        cmd = [aot_bin, *extra_args, "--shard", f"{shard_idx}/{n_shards}", "--json"]
+        rc, rep, err = _run_json_tool(cmd)
+        return shard_idx, rc, rep, err
+
+    shard_reports: dict[int, tuple[int, dict[str, Any], str]] = {}
+    with ThreadPoolExecutor(max_workers=n_shards) as executor:
+        for shard_idx, rc, rep, err in executor.map(_run_shard, range(n_shards)):
+            shard_reports[shard_idx] = (rc, rep, err)
+
+    passed = failed = target_failed = aot = thunk = hybrid = upgraded = 0
+    drift_error = ""
+    any_nonzero = False
+    ordered_results: list[dict[str, Any] | None] = [None] * total_cases
+    overflow_results: list[dict[str, Any]] = []
+
+    for shard_idx in range(n_shards):
+        rc, rep, err = shard_reports[shard_idx]
+        if not rep:
+            return rc or 1, {}, err
+        if rc != 0:
+            any_nonzero = True
+        passed += int(rep.get("passed", 0))
+        failed += int(rep.get("failed", 0))
+        if shard_idx == 0:
+            target_failed = int(rep.get("target_failed", 0))
+            drift_error = str(rep.get("drift_error", ""))
+        aot += int(rep.get("aot", 0))
+        thunk += int(rep.get("hybrid_thunk", 0))
+        hybrid += int(rep.get("hybrid", 0))
+        upgraded += int(rep.get("upgraded", 0))
+        for local_i, r in enumerate(rep.get("results", [])):
+            global_i = shard_idx + local_i * n_shards
+            if global_i < total_cases:
+                ordered_results[global_i] = r
+            else:
+                overflow_results.append(r)
+
+    results = [r for r in ordered_results if r is not None] + overflow_results
+    budget_error = _check_manifest_budgets(manifest, aot, thunk, hybrid)
+    has_err = any_nonzero or failed > 0 or target_failed > 0 or bool(drift_error) or bool(budget_error)
+    merged: dict[str, Any] = {
+        "passed": passed,
+        "failed": failed,
+        "target_failed": target_failed,
+        "aot": aot,
+        "hybrid_thunk": thunk,
+        "hybrid": hybrid,
+        "upgraded": upgraded,
+        "drift_error": drift_error,
+        "budget_error": budget_error,
+        "results": results,
+    }
+    return (1 if has_err else 0), merged, ""
 
 
 def _append_summary(summary_path: Path, markdown: str) -> None:
@@ -409,10 +581,12 @@ def _format_aot_summary_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check_wpt_ratchet(repo_root: Path, *, summary_path: Path | None = None) -> list[str]:
+def check_wpt_ratchet(
+    repo_root: Path, *, summary_path: Path | None = None, jobs: int = 1
+) -> list[str]:
     errors: list[str] = []
     ratchet = _load_json(repo_root / "tools" / "wpt" / "ratchet.json")
-    rc, report, stderr = _run_json_tool([str(repo_root / ".cache" / "jam-wpt"), "--json"])
+    rc, report, stderr = _run_wpt_parallel(repo_root, jobs)
     if not report:
         return [f"jam-wpt failed: {stderr}"]
     if summary_path is not None:
@@ -467,10 +641,14 @@ def check_wpt_ratchet(repo_root: Path, *, summary_path: Path | None = None) -> l
     return errors
 
 
-def check_aot_ratchet(repo_root: Path, *, summary_path: Path | None = None) -> list[str]:
+def check_aot_ratchet(
+    repo_root: Path, *, summary_path: Path | None = None, jobs: int = 1
+) -> list[str]:
     errors: list[str] = []
     ratchet = _load_json(repo_root / "tools" / "aot_conformance" / "ratchet.json")
-    rc, report, stderr = _run_json_tool([str(repo_root / ".cache" / "jam-aot-conformance"), "--json"])
+    rc, report, stderr = _run_aot_sharded(
+        repo_root, "tools/aot_conformance/manifest.json", [], jobs
+    )
     if not report:
         return [f"jam-aot-conformance failed: {stderr}"]
     if summary_path is not None:
@@ -555,18 +733,17 @@ def _format_test262_summary_markdown(report: dict[str, Any], expected_failures: 
     return "\n".join(lines) + "\n"
 
 
-def check_test262_ratchet(repo_root: Path, *, summary_path: Path | None = None) -> list[str]:
+def check_test262_ratchet(
+    repo_root: Path, *, summary_path: Path | None = None, jobs: int = 1
+) -> list[str]:
     errors: list[str] = []
     ratchet = _load_json(repo_root / "tools" / "aot_conformance" / "test262_ratchet.json")
     expected_failures = {str(p) for p in ratchet.get("expected_failures", [])}
-    rc, report, stderr = _run_json_tool(
-        [
-            str(repo_root / ".cache" / "jam-aot-conformance"),
-            "--manifest",
-            "tools/aot_conformance/test262_manifest.json",
-            "--no-drift",
-            "--json",
-        ]
+    rc, report, stderr = _run_aot_sharded(
+        repo_root,
+        "tools/aot_conformance/test262_manifest.json",
+        ["--manifest", "tools/aot_conformance/test262_manifest.json", "--no-drift"],
+        jobs,
     )
     if not report:
         return [f"jam-aot-conformance (test262) failed: {stderr}"]
@@ -711,6 +888,83 @@ def check_test262_builtins_ratchet(repo_root: Path, *, summary_path: Path | None
     return errors
 
 
+def run_aot_fuzz_parallel(
+    repo_root: Path,
+    *,
+    trials: int,
+    seed: int = 1,
+    include_unicode: bool = False,
+    jobs: int = 1,
+) -> list[str]:
+    if trials <= 0:
+        return []
+    aot_bin = str(repo_root / ".cache" / "jam-aot-conformance")
+    n_shards = min(max(1, jobs), trials)
+    base_cmd = [aot_bin, "--fuzz-trials", str(trials), "--seed", str(seed)]
+    if include_unicode:
+        base_cmd.append("--fuzz-unicode")
+
+    def _run_shard(shard_idx: int) -> tuple[int, int, dict[str, Any], str]:
+        cmd = [*base_cmd, "--json"]
+        if n_shards > 1:
+            cmd.extend(["--shard", f"{shard_idx}/{n_shards}"])
+        rc, rep, err = _run_json_tool(cmd)
+        return shard_idx, rc, rep, err
+
+    shard_reports: dict[int, tuple[int, dict[str, Any], str]] = {}
+    if n_shards == 1:
+        _, rc, rep, err = _run_shard(0)
+        shard_reports[0] = (rc, rep, err)
+    else:
+        with ThreadPoolExecutor(max_workers=n_shards) as executor:
+            for shard_idx, rc, rep, err in executor.map(_run_shard, range(n_shards)):
+                shard_reports[shard_idx] = (rc, rep, err)
+
+    passed = failed = aot = thunk = hybrid = err_cnt = omitted = 0
+    failures: list[dict[str, Any]] = []
+    any_nonzero = False
+    for shard_idx in range(n_shards):
+        rc, rep, err = shard_reports[shard_idx]
+        if not rep:
+            return [f"jam-aot-conformance fuzz shard {shard_idx}/{n_shards} failed: {err}"]
+        if rc != 0:
+            any_nonzero = True
+        passed += int(rep.get("passed", 0))
+        failed += int(rep.get("failed", 0))
+        aot += int(rep.get("aot", 0))
+        thunk += int(rep.get("hybrid_thunk", 0))
+        hybrid += int(rep.get("hybrid", 0))
+        err_cnt += int(rep.get("error", 0))
+        omitted += int(rep.get("omitted_failures", 0))
+        failures.extend(rep.get("failures", []))
+
+    failures.sort(key=lambda f: int(f.get("trial", 0)))
+    for f in failures:
+        print(
+            f"[FUZZ:FAIL] seed={f.get('seed')} trial={f.get('trial')} tier={f.get('tier')} "
+            f"variant={f.get('variant')} req={f.get('req')} fp_delta={f.get('fp_delta_bytes')}B :: {f.get('reason')}",
+            file=sys.stderr,
+        )
+        src = str(f.get("source", ""))
+        if src:
+            print(f"--- reproducer (seed={f.get('seed')}, trial={f.get('trial')}) ---", file=sys.stderr)
+            print(src, file=sys.stderr, end="" if src.endswith("\n") else "\n")
+            print("--- end reproducer ---", file=sys.stderr)
+    if omitted > 0:
+        print(f"[FUZZ:NOTE] omitted {omitted} additional failure reproducers", file=sys.stderr)
+
+    uni_tag = "unicode=on" if include_unicode else "unicode=off"
+    print(
+        f"fuzz summary: seed={seed} trials={passed + failed} {uni_tag} passed={passed} "
+        f"failed={failed} aot={aot} hybrid_thunk={thunk} hybrid={hybrid} error={err_cnt}"
+    )
+    if failed > 0 or any_nonzero or (passed + failed) != trials:
+        return [
+            f"AOT differential fuzz failed (passed={passed}, failed={failed}, expected_trials={trials})"
+        ]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Jam monotonic WPT and AOT ratchets.")
     parser.add_argument("--base", default=None, help="Git ref to enforce monotonic ratchet rules against")
@@ -728,11 +982,27 @@ def main() -> int:
         help="Only verify pinned Test262 built-ins ratchet via .cache/jam-test262",
     )
     parser.add_argument(
+        "--fuzz-trials",
+        type=int,
+        default=0,
+        help="Run N deterministic 3-way AOT differential fuzz trials in parallel",
+    )
+    parser.add_argument("--fuzz-seed", type=int, default=1, help="Seed for --fuzz-trials (default: 1)")
+    parser.add_argument("--fuzz-unicode", action="store_true", help="Include non-ASCII Unicode strings in fuzz trials")
+    parser.add_argument("--fuzz-only", action="store_true", help="Only run --fuzz-trials (skip WPT/AOT/Test262 ratchets)")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=_default_jobs(),
+        help="Max parallel shard workers for WPT, AOT conformance, Test262, and fuzzing",
+    )
+    parser.add_argument(
         "--summary",
         default=None,
         help="Optional Markdown summary path (e.g., $GITHUB_STEP_SUMMARY) for WPT & AOT reports",
     )
     args = parser.parse_args()
+    jobs = max(1, int(args.jobs))
 
     repo_root = Path.cwd()
     summary_path = Path(args.summary) if args.summary else None
@@ -745,17 +1015,37 @@ def main() -> int:
         errors.extend(mono_errors)
 
     if not args.monotonic_only:
-        if args.test262_only:
-            errors.extend(check_test262_ratchet(repo_root, summary_path=summary_path))
+        if args.fuzz_only:
+            errors.extend(
+                run_aot_fuzz_parallel(
+                    repo_root,
+                    trials=args.fuzz_trials,
+                    seed=args.fuzz_seed,
+                    include_unicode=args.fuzz_unicode,
+                    jobs=jobs,
+                )
+            )
+        elif args.test262_only:
+            errors.extend(check_test262_ratchet(repo_root, summary_path=summary_path, jobs=jobs))
         elif args.test262_builtins_only:
             errors.extend(check_test262_builtins_ratchet(repo_root, summary_path=summary_path))
         else:
-            errors.extend(check_wpt_ratchet(repo_root, summary_path=summary_path))
-            errors.extend(check_aot_ratchet(repo_root, summary_path=summary_path))
+            errors.extend(check_wpt_ratchet(repo_root, summary_path=summary_path, jobs=jobs))
+            errors.extend(check_aot_ratchet(repo_root, summary_path=summary_path, jobs=jobs))
             if args.test262:
-                errors.extend(check_test262_ratchet(repo_root, summary_path=summary_path))
+                errors.extend(check_test262_ratchet(repo_root, summary_path=summary_path, jobs=jobs))
             if args.test262_builtins:
                 errors.extend(check_test262_builtins_ratchet(repo_root, summary_path=summary_path))
+            if args.fuzz_trials > 0:
+                errors.extend(
+                    run_aot_fuzz_parallel(
+                        repo_root,
+                        trials=args.fuzz_trials,
+                        seed=args.fuzz_seed,
+                        include_unicode=args.fuzz_unicode,
+                        jobs=jobs,
+                    )
+                )
 
     if errors:
         for err in errors:
