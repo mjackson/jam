@@ -703,6 +703,127 @@ class FrameworkMicroAndBunAotTests(unittest.TestCase):
             self.assertTrue(proc.stdout.closed)
             self.assertTrue(proc.stderr.closed)
 
+    def test_holdout_manifest_suites_and_checksums(self) -> None:
+        bench_dir_path = Path(_BOX_DIR).resolve().parent
+        bench_dir_str = str(bench_dir_path)
+        if bench_dir_str not in sys.path:
+            sys.path.insert(0, bench_dir_str)
+        import compare  # noqa: E402
+
+        self.assertEqual(len(http_ab.HOLDOUT_WORKLOADS), 5)
+        self.assertEqual(http_ab.HOLDOUT_WORKLOADS, compare.HOLDOUT_WORKLOADS)
+        self.assertEqual(http_ab.EXPECTED_HOLDOUT_CHECKSUMS, compare.EXPECTED_HOLDOUT_CHECKSUMS)
+        for name in http_ab.HOLDOUT_WORKLOADS:
+            path = http_ab.micro_entry_path(name, bench_dir_path)
+            self.assertTrue(path.is_file(), f"missing holdout benchmark: {path}")
+            self.assertEqual(path.parent.name, "holdout")
+            self.assertEqual(compare.micro_path(name), str(path))
+            exp_iters, exp_sum = http_ab.EXPECTED_HOLDOUT_CHECKSUMS[name]
+            ok = http_ab.parse_micro_output(
+                json.dumps({"micro": name, "iters": exp_iters, "checksum": exp_sum, "elapsedMs": 0.5}),
+                name,
+            )
+            self.assertEqual(ok["checksum"], exp_sum)
+            with self.assertRaises(AssertionError):
+                http_ab.parse_micro_output(
+                    json.dumps(
+                        {"micro": name, "iters": exp_iters, "checksum": exp_sum + 1, "elapsedMs": 0.5}
+                    ),
+                    name,
+                )
+
+        core_opts = http_ab.micro_options(["--suite=core"])
+        self.assertEqual(core_opts["suite"], "core")
+        self.assertEqual(core_opts["micros"], list(http_ab.MICRO_WORKLOADS))
+
+        holdout_opts = http_ab.micro_options(["--suite", "holdout"])
+        self.assertEqual(holdout_opts["suite"], "holdout")
+        self.assertEqual(holdout_opts["micros"], list(http_ab.HOLDOUT_WORKLOADS))
+
+        all_opts = http_ab.micro_options(["--suite=all"])
+        self.assertEqual(all_opts["suite"], "all")
+        self.assertEqual(
+            all_opts["micros"],
+            list(http_ab.MICRO_WORKLOADS) + list(http_ab.HOLDOUT_WORKLOADS),
+        )
+
+        single_holdout = http_ab.micro_options(["--micros=ast_eval"])
+        self.assertEqual(single_holdout["micros"], ["ast_eval"])
+
+        with self.assertRaises(ValueError):
+            http_ab.micro_options(["--suite=bogus"])
+
+        self.assertEqual(compare._workloads_for_suite("core"), compare.MICRO_WORKLOADS)
+        self.assertEqual(compare._workloads_for_suite("holdout"), compare.HOLDOUT_WORKLOADS)
+        self.assertEqual(
+            compare._workloads_for_suite("all"),
+            compare.MICRO_WORKLOADS + compare.HOLDOUT_WORKLOADS,
+        )
+        with self.assertRaises(ValueError):
+            compare._workloads_for_suite("bogus")
+
+    def test_compare_main_holdout_and_suite_flags(self) -> None:
+        bench_dir = str(Path(_BOX_DIR).resolve().parent)
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+        import compare  # noqa: E402
+
+        with mock.patch.object(compare.os.path, "exists", return_value=True), \
+            mock.patch.object(compare, "collect_metadata", return_value={}), \
+            mock.patch.object(compare, "run_micros_local", return_value={}) as rm_mock:
+            with mock.patch.object(sys, "argv", ["compare.py", "--holdout", "--no-write"]):
+                self.assertEqual(compare.main(), 0)
+            rm_mock.assert_called_with(runs=3, suite="holdout")
+
+            with mock.patch.object(sys, "argv", ["compare.py", "--micros", "--suite", "all", "--micro-runs", "2", "--no-write"]):
+                self.assertEqual(compare.main(), 0)
+            rm_mock.assert_called_with(runs=2, suite="all")
+
+            with mock.patch.object(sys, "argv", ["compare.py", "--suite", "holdout", "--no-write"]):
+                self.assertEqual(compare.main(), 0)
+            rm_mock.assert_called_with(runs=3, suite="holdout")
+
+            with mock.patch.object(sys, "argv", ["compare.py", "--holdout", "--suite", "core", "--no-write"]):
+                with self.assertRaises(SystemExit):
+                    compare.main()
+
+    def test_micro_geomean_summary_row(self) -> None:
+        self.assertIsNone(http_report.geomean([]))
+        self.assertIsNone(http_report.geomean([None, 0.0, -2.0]))
+        self.assertAlmostEqual(http_report.geomean([1.0, 4.0]), 2.0)
+        self.assertAlmostEqual(http_report.geomean([1.0, 4.0, None, 0.0]), 2.0)
+
+        meta = {
+            "schema": 1,
+            "mode": "micros",
+            "cpu": "Test CPU",
+            "binaries": [
+                {"name": "base", "revision": "111111111111"},
+                {"name": "cand", "revision": "222222222222"},
+            ],
+            "comparator": {"name": "bun-aot", "label": "Bun 1.5.0 AOT"},
+            "options": {"micros": ["ast_eval", "raytrace_vec"], "runs": 1},
+        }
+        rows = [
+            # ast_eval: base/cand = 4.0x, base/comp = 2.0x, comp/cand = 2.0x
+            {"name": "base", "micro": "ast_eval", "iters": 150, "checksum": 1, "elapsedMs": 8.0},
+            {"name": "cand", "micro": "ast_eval", "iters": 150, "checksum": 1, "elapsedMs": 2.0},
+            {"name": "bun-aot", "micro": "ast_eval", "iters": 150, "checksum": 1, "elapsedMs": 4.0},
+            # raytrace_vec: base/cand = 1.0x, base/comp = 2.0x, comp/cand = 0.5x
+            {"name": "base", "micro": "raytrace_vec", "iters": 60, "checksum": 2, "elapsedMs": 4.0},
+            {"name": "cand", "micro": "raytrace_vec", "iters": 60, "checksum": 2, "elapsedMs": 4.0},
+            {"name": "bun-aot", "micro": "raytrace_vec", "iters": 60, "checksum": 2, "elapsedMs": 2.0},
+        ]
+        summary = http_report.summarize_micros(meta, rows)
+        geo = http_report.micro_geomean_ratios(summary)
+        # geomean(4.0, 1.0) = 2.0, geomean(2.0, 2.0) = 2.0, geomean(2.0, 0.5) = 1.0
+        self.assertAlmostEqual(geo["baseOverCandidateRatio"], 2.0)
+        self.assertAlmostEqual(geo["baseOverComparatorRatio"], 2.0)
+        self.assertAlmostEqual(geo["comparatorOverCandidateRatio"], 1.0)
+
+        rendered = http_report.micro_reports(meta, rows)
+        self.assertIn("| **Geomean** | — | — | — | — | — | 2.00x | — | 2.00x | 1.00x |", rendered["md"])
+
 
 if __name__ == "__main__":
     unittest.main()

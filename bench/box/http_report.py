@@ -48,6 +48,24 @@ def ratio(numerator: float | None, denominator: float | None) -> float | None:
     return float(numerator) / float(denominator)
 
 
+def geomean(values: list[float | None]) -> float | None:
+    positives = [float(v) for v in values if _is_finite_number(v) and float(v) > 0.0]
+    if not positives:
+        return None
+    return math.exp(sum(math.log(v) for v in positives) / len(positives))
+
+
+def micro_geomean_ratios(summary: list[dict[str, Any]]) -> dict[str, float | None]:
+    """Compute geometric-mean speedup ratios across completed microbenchmark rows."""
+    return {
+        "baseOverCandidateRatio": geomean([r.get("baseOverCandidateRatio") for r in summary]),
+        "baseOverComparatorRatio": geomean([r.get("baseOverComparatorRatio") for r in summary]),
+        "comparatorOverCandidateRatio": geomean(
+            [r.get("comparatorOverCandidateRatio") for r in summary]
+        ),
+    }
+
+
 def median(values: list[float]) -> float:
     if not values or not all(_is_finite_number(v) for v in values):
         raise ValueError("missing or invalid samples")
@@ -535,6 +553,25 @@ def micro_reports(
                 ]
             )
         md_lines.append("| " + " | ".join(cells) + " |")
+    geo = micro_geomean_ratios(summary)
+    geo_cells = [
+        "**Geomean**",
+        "—",
+        "—",
+        "—",
+        "—",
+        "—",
+        fmt_ratio(geo["baseOverCandidateRatio"]),
+    ]
+    if has_comp:
+        geo_cells.extend(
+            [
+                "—",
+                fmt_ratio(geo["baseOverComparatorRatio"]),
+                fmt_ratio(geo["comparatorOverCandidateRatio"]),
+            ]
+        )
+    md_lines.append("| " + " | ".join(geo_cells) + " |")
     md_lines.append("")
     return {"csv": csv_text, "md": "\n".join(md_lines)}
 

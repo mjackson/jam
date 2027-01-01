@@ -64,21 +64,28 @@ jq '{jam_rps: .jam.compute.req_per_sec, jam_fp_kb: .jam.density.avg_footprint_kb
 | [`compute.ts`](./compute.ts) | Typed `async`/`await` loop (`computeSum(1000)`) + JSON response worker used for AOT compute and HTTP/1.1 keep-alive measurements. |
 | [`qjs_bench.c`](./qjs_bench.c) | In-process C harness running the equivalent compute workload on vendored QuickJS-NG. |
 | [`micros/`](./micros/) | 7 deterministic pure-AOT CPU microbenchmarks (`numeric_loop`, `object_shape`, `json_serde`, `closure_hof`, `ssr_string`, `regex_route`, `dynamic_js`). |
-| [`box/http_ab.py`](./box/http_ab.py) | Isolated Linux paired HTTP A/B runner (12 workloads including `hono`, `zod`, `preact_ssr`) and `micros` runner with pinned Bun `1.5.0` AOT comparator. |
-| [`compare.py`](./compare.py) | Runs `jam-bench`, `jam serve`, QuickJS-NG, and Bun 1.5.x AOT (or `--micros`) locally for directional checks. |
+| [`holdout/`](./holdout/) | 5 unseen anti-overfitting holdout benchmarks (`ast_eval`, `constraint_solver`, `raytrace_vec`, `api_transform`, `component_ssr`). |
+| [`box/http_ab.py`](./box/http_ab.py) | Isolated Linux paired HTTP A/B runner (12 workloads including `hono`, `zod`, `preact_ssr`) and `micros` runner (`--suite core\|holdout\|all`) with pinned Bun `1.5.0` AOT comparator. |
+| [`compare.py`](./compare.py) | Runs `jam-bench`, `jam serve`, QuickJS-NG, and Bun 1.5.x AOT (or `--micros` / `--holdout`) locally for directional checks. |
 
-### Pure-AOT Microbenchmarks
+### Pure-AOT Microbenchmarks & Unseen Holdout Suite
 
-Run all 7 deterministic microbenchmarks (checksum-verified across Jam baseline, Jam candidate, and pinned Bun `1.5.0` AOT) on an isolated Linux benchbox:
+Run the 7 deterministic core microbenchmarks, the 5 unseen anti-overfitting holdout benchmarks under [`holdout/`](./holdout/), or both (checksum-verified across Jam baseline, Jam candidate, and pinned Bun `1.5.0` AOT) on an isolated Linux benchbox:
 
 ```sh
-bench/box/benchbox micros-ab <base> <candidate> --runs 5 --warmup 1 --comparator bun-aot
+bench/box/benchbox micros-ab <base> <candidate> --suite core --runs 5 --warmup 1 --comparator bun-aot
+bench/box/benchbox micros-ab <base> <candidate> --suite holdout --runs 5 --warmup 1 --comparator bun-aot
+bench/box/benchbox micros-ab <base> <candidate> --suite all --runs 5 --warmup 1 --comparator bun-aot
 ```
+
+The report includes a `Geomean` summary row covering `Base/Cand`, `Base/Comp`, and `Comp/Cand` geometric-mean speedups across completed rows.
 
 Or run them locally for quick directional checks (skips Bun if installed version is not `1.5.x`):
 
 ```sh
 python3 bench/compare.py --micros --micro-runs 3
+python3 bench/compare.py --holdout --micro-runs 3
+python3 bench/compare.py --micros --suite all --micro-runs 3
 ```
 
 ### Run Jam-Only Benchmarks
@@ -101,5 +108,7 @@ Options for `bench/compare.py`:
 
 - `--output <path>` — Write raw JSON results to a custom path instead of `bench/results.json`.
 - `--no-write` — Print results to stdout without writing a JSON file.
-- `--micros` — Run the 7 pure-AOT microbenchmarks under `bench/micros/` instead of the full suite.
-- `--micro-runs <N>` — Number of measured runs per microbenchmark when `--micros` is set (default: `3`).
+- `--micros` — Run the pure-AOT microbenchmarks (defaults to `--suite core`).
+- `--holdout` — Shorthand for `--micros --suite holdout` (runs the 5 unseen holdout benchmarks under `bench/holdout/`).
+- `--suite <core|holdout|all>` — Select core (`bench/micros/`), holdout (`bench/holdout/`), or all 12 benchmarks when running microbenchmarks (implies `--micros`).
+- `--micro-runs <N>` — Number of measured runs per microbenchmark when `--micros` or `--holdout` is set (default: `3`).

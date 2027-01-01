@@ -83,6 +83,13 @@ MICRO_WORKLOADS: tuple[str, ...] = (
     "regex_route",
     "dynamic_js",
 )
+HOLDOUT_WORKLOADS: tuple[str, ...] = (
+    "ast_eval",
+    "constraint_solver",
+    "raytrace_vec",
+    "api_transform",
+    "component_ssr",
+)
 EXPECTED_MICRO_CHECKSUMS: dict[str, tuple[int, int]] = {
     "numeric_loop": (2000, 1770420380),
     "object_shape": (5000, 3784547189),
@@ -92,8 +99,15 @@ EXPECTED_MICRO_CHECKSUMS: dict[str, tuple[int, int]] = {
     "regex_route": (2000, 567929972),
     "dynamic_js": (5000, 615339348),
 }
+EXPECTED_HOLDOUT_CHECKSUMS: dict[str, tuple[int, int]] = {
+    "ast_eval": (80, 3137887204),
+    "constraint_solver": (200, 3842431641),
+    "raytrace_vec": (15, 516307668),
+    "api_transform": (200, 1513662967),
+    "component_ssr": (15, 1398297894),
+}
 _MICRO_OPTION_KEYS: frozenset[str] = frozenset(
-    {"micros", "runs", "warmup", "comparator", "bun-bin"}
+    {"micros", "suite", "runs", "warmup", "comparator", "bun-bin"}
 )
 _JS_HEAVY_MSG = "jam-bench"
 _JS_HEAVY_SHA256 = hashlib.sha256(_JS_HEAVY_MSG.encode("utf-8")).hexdigest()
@@ -240,12 +254,24 @@ def workload_entry_path(
     raise ValueError(f"unknown workload: {name}")
 
 
+def _workloads_for_suite(suite: str) -> tuple[str, ...]:
+    if suite == "core":
+        return MICRO_WORKLOADS
+    if suite == "holdout":
+        return HOLDOUT_WORKLOADS
+    if suite == "all":
+        return MICRO_WORKLOADS + HOLDOUT_WORKLOADS
+    raise ValueError(f"unknown suite: {suite!r} (expected core, holdout, or all)")
+
+
 def micro_entry_path(name: str, bench_dir: Path) -> Path:
-    """Resolve the source file for a pure-AOT microbenchmark under bench/micros/."""
-    if name not in MICRO_WORKLOADS:
-        raise ValueError(f"unknown microbenchmark: {name}")
-    ext = ".js" if name == "dynamic_js" else ".ts"
-    return (bench_dir / "micros" / f"{name}{ext}").resolve()
+    """Resolve the source file for a pure-AOT benchmark under bench/micros/ or bench/holdout/."""
+    if name in HOLDOUT_WORKLOADS:
+        return (bench_dir / "holdout" / f"{name}.ts").resolve()
+    if name in MICRO_WORKLOADS:
+        ext = ".js" if name == "dynamic_js" else ".ts"
+        return (bench_dir / "micros" / f"{name}{ext}").resolve()
+    raise ValueError(f"unknown microbenchmark: {name}")
 
 
 def parse_micro_output(
@@ -280,8 +306,15 @@ def parse_micro_output(
         or elapsed < 0
     ):
         raise ValueError(f"invalid elapsedMs: {elapsed!r}")
-    if micro in EXPECTED_MICRO_CHECKSUMS:
-        exp_iters, exp_sum = EXPECTED_MICRO_CHECKSUMS[micro]
+    expected_map = (
+        EXPECTED_MICRO_CHECKSUMS
+        if micro in EXPECTED_MICRO_CHECKSUMS
+        else EXPECTED_HOLDOUT_CHECKSUMS
+        if micro in EXPECTED_HOLDOUT_CHECKSUMS
+        else None
+    )
+    if expected_map is not None:
+        exp_iters, exp_sum = expected_map[micro]
         if strict_iters and iters != exp_iters:
             raise ValueError(
                 f"microbenchmark {micro} expected iters={exp_iters}, got {iters}"
@@ -343,18 +376,22 @@ def _parse_cli_flags(
 
 def micro_options(args: list[str]) -> dict[str, Any]:
     values = _parse_cli_flags(args, _MICRO_OPTION_KEYS)
+    suite = values.get("suite", "core")
+    suite_workloads = _workloads_for_suite(suite)
+    all_workloads = MICRO_WORKLOADS + HOLDOUT_WORKLOADS
     selected = (
         unique(values["micros"].split(","))
         if "micros" in values
-        else list(MICRO_WORKLOADS)
+        else list(suite_workloads)
     )
     for m in selected:
-        if m not in MICRO_WORKLOADS:
+        if m not in all_workloads:
             raise ValueError(f"unknown microbenchmark: {m}")
     comparator = values.get("comparator", "bun-aot")
     if comparator not in ("none", "bun-aot"):
         raise ValueError(f"unknown comparator: {comparator!r} (expected none or bun-aot)")
     return {
+        "suite": suite,
         "micros": selected,
         "runs": _parse_int(values.get("runs", "5"), 100),
         "warmup": _parse_int(values.get("warmup", "1"), 20),
@@ -1250,6 +1287,7 @@ def run_micros(argv: list[str]) -> int:
         "comparator": comparator_meta,
         "harness": _read("revision"),
         "options": {
+            "suite": opts["suite"],
             "micros": opts["micros"],
             "runs": opts["runs"],
             "warmup": opts["warmup"],

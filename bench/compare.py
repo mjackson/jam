@@ -26,6 +26,7 @@ BUN_BIN = os.environ.get("BUN_BIN") or shutil.which("bun") or ""
 BUN_REQUIRED_MINOR = (1, 5)
 DEFAULT_OUTPUT = os.path.join(ROOT, "bench", "results.json")
 MICROS_DIR = os.path.join(ROOT, "bench", "micros")
+HOLDOUT_DIR = os.path.join(ROOT, "bench", "holdout")
 MICRO_WORKLOADS = (
     "numeric_loop",
     "object_shape",
@@ -35,6 +36,13 @@ MICRO_WORKLOADS = (
     "regex_route",
     "dynamic_js",
 )
+HOLDOUT_WORKLOADS = (
+    "ast_eval",
+    "constraint_solver",
+    "raytrace_vec",
+    "api_transform",
+    "component_ssr",
+)
 EXPECTED_MICRO_CHECKSUMS = {
     "numeric_loop": (2000, 1770420380),
     "object_shape": (5000, 3784547189),
@@ -43,6 +51,13 @@ EXPECTED_MICRO_CHECKSUMS = {
     "ssr_string": (400, 3279398394),
     "regex_route": (2000, 567929972),
     "dynamic_js": (5000, 615339348),
+}
+EXPECTED_HOLDOUT_CHECKSUMS = {
+    "ast_eval": (80, 3137887204),
+    "constraint_solver": (200, 3842431641),
+    "raytrace_vec": (15, 516307668),
+    "api_transform": (200, 1513662967),
+    "component_ssr": (15, 1398297894),
 }
 
 JAM_BATCH_REQUESTS = 10000
@@ -444,8 +459,30 @@ Bun.serve({
 
 
 def micro_path(name: str) -> str:
-    ext = ".js" if name == "dynamic_js" else ".ts"
-    return os.path.join(MICROS_DIR, f"{name}{ext}")
+    if name in HOLDOUT_WORKLOADS:
+        return os.path.join(HOLDOUT_DIR, f"{name}.ts")
+    if name in MICRO_WORKLOADS:
+        ext = ".js" if name == "dynamic_js" else ".ts"
+        return os.path.join(MICROS_DIR, f"{name}{ext}")
+    raise ValueError(f"unknown microbenchmark: {name}")
+
+
+def _workloads_for_suite(suite: str) -> tuple[str, ...]:
+    if suite == "core":
+        return MICRO_WORKLOADS
+    if suite == "holdout":
+        return HOLDOUT_WORKLOADS
+    if suite == "all":
+        return MICRO_WORKLOADS + HOLDOUT_WORKLOADS
+    raise ValueError(f"unknown suite: {suite!r} (expected core, holdout, or all)")
+
+
+def _expected_micro_entry(name: str) -> tuple[int, int]:
+    if name in EXPECTED_MICRO_CHECKSUMS:
+        return EXPECTED_MICRO_CHECKSUMS[name]
+    if name in EXPECTED_HOLDOUT_CHECKSUMS:
+        return EXPECTED_HOLDOUT_CHECKSUMS[name]
+    raise KeyError(f"missing expected checksum for {name}")
 
 
 def _median(values: list[float]) -> float:
@@ -456,13 +493,20 @@ def _median(values: list[float]) -> float:
     return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
+def _geomean(values: list[float]) -> float | None:
+    positives = [float(v) for v in values if math.isfinite(v) and v > 0.0]
+    if not positives:
+        return None
+    return math.exp(sum(math.log(v) for v in positives) / len(positives))
+
+
 def _validate_micro_payload(name: str, data: dict) -> tuple[int, float]:
     if not isinstance(data, dict) or data.get("micro") != name:
         raise RuntimeError(f"micro {name} unexpected payload: {data!r}")
     iters = data.get("iters")
     checksum = data.get("checksum")
     elapsed = data.get("elapsedMs")
-    exp_iters, exp_sum = EXPECTED_MICRO_CHECKSUMS[name]
+    exp_iters, exp_sum = _expected_micro_entry(name)
     if type(iters) is not int or iters != exp_iters:
         raise RuntimeError(f"micro {name} expected iters={exp_iters}, got {iters!r}")
     if type(checksum) is not int or checksum != exp_sum:
@@ -477,8 +521,9 @@ def _validate_micro_payload(name: str, data: dict) -> tuple[int, float]:
     return checksum, float(elapsed)
 
 
-def run_micros_local(runs: int = 3) -> dict:
-    """Directional local runner for bench/micros/* against jam and Bun 1.5 AOT."""
+def run_micros_local(runs: int = 3, suite: str = "core") -> dict:
+    """Directional local runner for bench/micros/* and bench/holdout/* against jam and Bun 1.5 AOT."""
+    workloads = _workloads_for_suite(suite)
     results: dict[str, dict] = {}
     bun_ver = run_text([BUN_BIN, "--version"]) if BUN_BIN and os.path.exists(BUN_BIN) else ""
     use_bun_aot = is_bun_1_5(bun_ver)
@@ -487,9 +532,11 @@ def run_micros_local(runs: int = 3) -> dict:
             f"Note: skipping Bun {bun_ver} for micros (requires Bun 1.5.x AOT)."
         )
 
-    print(f"\n=== Pure-AOT Microbenchmarks ({runs} runs each, directional local check) ===")
+    print(
+        f"\n=== Pure-AOT Microbenchmarks [{suite}] ({runs} runs each, directional local check) ==="
+    )
     with tempfile.TemporaryDirectory() as td:
-        for name in MICRO_WORKLOADS:
+        for name in workloads:
             entry = micro_path(name)
             jam_art = os.path.join(td, f"{name}.jam")
             subprocess.check_call(
@@ -500,7 +547,19 @@ def run_micros_local(runs: int = 3) -> dict:
             port = free_port()
             jam_samples: list[float] = []
             checksum = None
-            with ManagedProcess([JAM_BIN, "serve", jam_art, "--port", str(port)]) as srv:
+            with ManagedProcess(
+                [
+                    JAM_BIN,
+                    "serve",
+                    jam_art,
+                    "--port",
+                    str(port),
+                    "--max-memory",
+                    "64mb",
+                    "--max-cpu",
+                    "5s",
+                ]
+            ) as srv:
                 _status, _hdrs, body = srv.wait_for_http(
                     port, "/run", timeout=10.0, poll_interval=0.005, label=f"jam {name}"
                 )
@@ -568,7 +627,7 @@ def run_micros_local(runs: int = 3) -> dict:
 
             ratio_str = f" (bun/jam={bun_med / jam_med:.2f}x)" if bun_med and jam_med > 0 else ""
             bun_str = f" bun_aot={bun_med:.3f}ms" if bun_med is not None else ""
-            print(f"  [{name:12s}] checksum={checksum} jam={jam_med:.3f}ms{bun_str}{ratio_str}")
+            print(f"  [{name:17s}] checksum={checksum} jam={jam_med:.3f}ms{bun_str}{ratio_str}")
             results[name] = {
                 "checksum": checksum,
                 "jam_ms": jam_med,
@@ -576,6 +635,14 @@ def run_micros_local(runs: int = 3) -> dict:
                 "bun_aot_ms": bun_med,
                 "bun_over_jam_ratio": (bun_med / jam_med) if (bun_med is not None and jam_med > 0) else None,
             }
+    ratios = [
+        r["bun_over_jam_ratio"]
+        for r in results.values()
+        if r["bun_over_jam_ratio"] is not None
+    ]
+    geo = _geomean(ratios)
+    if geo is not None and len(ratios) > 1:
+        print(f"  [{'geomean':17s}] bun/jam={geo:.2f}x ({len(ratios)} workloads)")
     return results
 
 
@@ -596,20 +663,36 @@ def main():
     parser.add_argument(
         "--micros",
         action="store_true",
-        help="Run the 7 pure-AOT microbenchmarks under bench/micros/.",
+        help="Run pure-AOT microbenchmarks (defaults to --suite core).",
+    )
+    parser.add_argument(
+        "--holdout",
+        action="store_true",
+        help="Shorthand for --micros --suite holdout (runs bench/holdout/*).",
+    )
+    parser.add_argument(
+        "--suite",
+        choices=("core", "holdout", "all"),
+        default=None,
+        help="Microbenchmark suite to run: core, holdout, or all (implies --micros).",
     )
     parser.add_argument(
         "--micro-runs",
         type=int,
         default=3,
-        help="Measured runs per microbenchmark when --micros is set (default: 3).",
+        help="Measured runs per microbenchmark when --micros or --holdout is set (default: 3).",
     )
     args = parser.parse_args()
+
+    if args.holdout and args.suite not in (None, "holdout"):
+        parser.error("--holdout conflicts with --suite " + args.suite)
+    run_micros = args.micros or args.holdout or (args.suite is not None)
+    suite = "holdout" if args.holdout else (args.suite or "core")
 
     missing = []
     if not os.path.exists(JAM_BIN):
         missing.append(JAM_BIN)
-    if not args.micros and not os.path.exists(JAM_BENCH_BIN):
+    if not run_micros and not os.path.exists(JAM_BENCH_BIN):
         missing.append(JAM_BENCH_BIN)
     if missing:
         print(
@@ -620,9 +703,9 @@ def main():
         return 1
 
     metadata = collect_metadata()
-    if args.micros:
-        micro_res = run_micros_local(runs=max(1, args.micro_runs))
-        payload = {"schema_version": 2, "metadata": metadata, "micros": micro_res}
+    if run_micros:
+        micro_res = run_micros_local(runs=max(1, args.micro_runs), suite=suite)
+        payload = {"schema_version": 2, "suite": suite, "metadata": metadata, "micros": micro_res}
     else:
         jam_res = run_jam_benchmarks()
         qjs_res = run_qjs_benchmark()
