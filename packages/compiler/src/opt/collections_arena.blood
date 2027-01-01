@@ -1273,6 +1273,90 @@ priv fn opt_ag_write_val_ok(
     }
 }
 
+priv fn opt_ag_common_unboxed_tv(pairs: Vec<(i32, u8)>, has_missing: bool) -> Option<SsaTypedVal> {
+    if has_missing || pairs.is_empty() { return .None }
+    let kt0 = pairs[0].1
+    if kt0 > 3u8 { return .None }
+    for (fi, kt) in pairs {
+        if fi < 0 || kt != kt0 { return .None }
+    }
+    opt_col_shape_field_tv(kt0)
+}
+
+priv fn opt_ag_unboxed_dst_safe(
+    m: SsaModule,
+    f: SsaFunc,
+    bb_idx: Map<u64, u64>,
+    dst: u64,
+    utv: SsaTypedVal,
+) -> bool {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .RcFree { src } if src == dst => return false,
+                .RcDup { src, .. } if src == dst => return false,
+                .UnboxJsVal { src, .. } if src == dst => return false,
+                .FieldSet { shape_id, field_idx, val, .. } if val == dst => {
+                    if shape_id >= m.shapes.len() || field_idx.to_u64() >= m.shapes[shape_id].fields.len() {
+                        return false
+                    }
+                    let kt = m.shapes[shape_id].fields[field_idx.to_u64()].kind_tag
+                    if kt != 4u8 && !opt_col_field_kind_matches(kt, utv.ty) {
+                        return false
+                    }
+                },
+                .Narrow { src, guard, tv, .. } if src == dst => {
+                    if guard is .Some(_) && tv.ty != .Dynamic && tv.ty != utv.ty {
+                        return false
+                    }
+                },
+                _ => {},
+            }
+        }
+        match blk.term {
+            .Br { target, args } => {
+                if !opt_ag_edge_args_ok(f.blocks, bb_idx, target, args, dst, utv) { return false }
+            },
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                if !opt_ag_edge_args_ok(f.blocks, bb_idx, then_bb, then_args, dst, utv) { return false }
+                if !opt_ag_edge_args_ok(f.blocks, bb_idx, else_bb, else_args, dst, utv) { return false }
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    if !opt_ag_edge_args_ok(f.blocks, bb_idx, sc.target, sc.args, dst, utv) { return false }
+                }
+                if !opt_ag_edge_args_ok(f.blocks, bb_idx, default_bb, default_args, dst, utv) { return false }
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                if !opt_ag_edge_args_ok(f.blocks, bb_idx, normal_bb, normal_args, dst, utv) { return false }
+                if !opt_ag_edge_args_ok(f.blocks, bb_idx, unwind_bb, unwind_args, dst, utv) { return false }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn opt_ag_edge_args_ok(
+    blocks: Vec<SsaBlock>,
+    bb_idx: Map<u64, u64>,
+    target: u64,
+    args: Vec<u64>,
+    dst: u64,
+    utv: SsaTypedVal,
+) -> bool {
+    if bb_idx.lookup(target) is .Some(ti) {
+        let params = blocks[ti].params
+        let n = if args.len() < params.len() { args.len() } else { params.len() }
+        for k in 0u64..n {
+            if args[k] == dst && params[k].ty != .Dynamic && params[k].ty != utv.ty {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn opt_ag_resolve_subst(m: Map<u64, u64>, v: u64) -> u64 {
     let cur = v
     for _ in 0u64..16u64 {
@@ -1987,6 +2071,31 @@ fn opt_col_lower_arena_object_graph(
     }
     dup_subst = move flat_subst
 
+    // Precompute unboxed typed vals for homogeneous, non-missing SSA_INTR_ARENA_FIELD_GET sites
+    // while `f` is unmodified, before mutating blocks below.
+    let get_eff_tv: Map<u64, SsaTypedVal> = Map.new()
+    for bi in 0u64..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .IcGet { dst, obj, .. } | .FieldGet { dst, obj, .. } if surviving_vals.contains(obj) => {
+                    if get_rewrites.lookup(dst) is .Some((_, _, pairs, tv)) {
+                        let has_missing = for (fi, _) in pairs {
+                            if fi < 0 { break true }
+                        } else { false }
+                        if !has_missing && tv.ty == .Dynamic {
+                            if opt_ag_common_unboxed_tv(pairs, has_missing) is .Some(utv) {
+                                if opt_ag_unboxed_dst_safe(m, f, bb_idx, dst, utv) {
+                                    get_eff_tv.insert(dst, utv)
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
     // Atomically promote any surviving `.QuickJsHeap` (or `.RequestArena .Dynamic`) struct arrays
     // in the graph to `.RequestArena .Struct { shape_id: s0 }`.
     let promoted_heap_arrs: Set<u64> = Set.new()
@@ -2043,17 +2152,18 @@ fn opt_col_lower_arena_object_graph(
                 },
                 .IcGet { dst, obj, .. } | .FieldGet { dst, obj, .. } if surviving_vals.contains(obj) => {
                     if get_rewrites.lookup(dst) is .Some((robj, sids, pairs, tv)) {
+                        let eff_tv = get_eff_tv.lookup(dst) ?? tv
                         // Direct zero-branch FieldGet when obj is a promoted single-shape NewAotObject (`ptr`)
                         // and dst type satisfies `ssa_verify`'s FieldTypeMismatch check.
                         if sids.len() == 1u64 && pairs.len() == 1u64 && pairs[0].0 >= 0 && promoted_objs.contains(robj)
-                            && opt_col_field_kind_matches(pairs[0].1, tv.ty)
+                            && opt_col_field_kind_matches(pairs[0].1, eff_tv.ty)
                         {
                             out_insts.push(.FieldGet {
                                 dst,
                                 obj: robj,
                                 shape_id: sids[0],
                                 field_idx: pairs[0].0.to_u32(),
-                                tv,
+                                tv: eff_tv,
                             })
                         } else {
                             let args: Vec<u64> = [robj]
@@ -2065,7 +2175,7 @@ fn opt_col_lower_arena_object_graph(
                                 dst,
                                 intrinsic_id: SSA_INTR_ARENA_FIELD_GET,
                                 args: move args,
-                                tv,
+                                tv: eff_tv,
                             })
                         }
                         continue
