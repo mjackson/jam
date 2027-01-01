@@ -1745,6 +1745,7 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                 let param_aliases: Set<u64> = Set.new()
                 let slot_aliases: Set<u64> = Set.new()
                 param_aliases.insert(pval)
+                let converged = false
                 for _iter in 0..8 {
                     let changed = false
                     for b in f.blocks {
@@ -1766,16 +1767,20 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                             }
                         }
                     }
-                    if !changed { break }
+                    if !changed {
+                        converged = true
+                        break
+                    }
                 }
-                let escaped = false
+                let escaped = !converged
                 for b in f.blocks {
+                    if escaped { break }
                     for inst in b.insts {
                         match inst {
                             .CellSet { cell, val } => {
                                 if param_aliases.contains(cell) || param_aliases.contains(val) { escaped = true }
                             },
-                            .CallDirect { args, .. } => {
+                            .CallDirect { args, .. } | .IntrinsicCall { args, .. } => {
                                 for a in args { if param_aliases.contains(a) { escaped = true } }
                             },
                             .CallIndirect { callee, this_val, args, .. } => {
@@ -1787,7 +1792,7 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                                 for a in args { if param_aliases.contains(a) { escaped = true } }
                             },
                             .IcSet { val, .. } | .IcSetElem { val, .. } | .FieldSet { val, .. }
-                            | .ArrayPush { val, .. } | .ModuleSet { val, .. } => {
+                            | .ArrayPush { val, .. } | .ArraySet { val, .. } | .ModuleSet { val, .. } => {
                                 if param_aliases.contains(val) { escaped = true }
                             },
                             .MakeClosure { fn_id, captures, .. } | .MakeAsyncFrame { fn_id, captures, .. } => {
@@ -1955,10 +1960,13 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
         }
         init_fn_alias.insert(f.id, val_cell.clone())
 
+        let cell_set_loc: Map<u64, (u64, u64)> = Map.new()
+        let cid_in_init: Vec<u64> = []
         for bi in 0..f.blocks.len() {
             let b = f.blocks[bi]
             let in_loop = loop_blocks.contains(bi)
-            for inst in b.insts {
+            for ii in 0..b.insts.len() {
+                let inst = b.insts[ii]
                 match inst {
                     .CellSet { cell, val } => {
                         if val_cell.lookup(val) is .Some(vcid) { poisoned_cells.insert(vcid) }
@@ -1968,6 +1976,8 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                             if w > 1u64 || in_loop {
                                 poisoned_cells.insert(cid)
                             } else {
+                                cell_set_loc.insert(cid, (bi, ii))
+                                cid_in_init.push(cid)
                                 // Resolve refined Proven TypedArray tv through Narrow / single-edge copy chain.
                                 let cur = val
                                 let refined: Option<SsaTypedVal> = .None
@@ -2017,7 +2027,7 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                         }
                     },
                     .IcSet { val, .. } | .IcSetElem { val, .. } | .FieldSet { val, .. }
-                    | .ArrayPush { val, .. } | .ModuleSet { val, .. } => {
+                    | .ArrayPush { val, .. } | .ArraySet { val, .. } | .ModuleSet { val, .. } => {
                         if val_cell.lookup(val) is .Some(cid) { poisoned_cells.insert(cid) }
                     },
                     _ => {},
@@ -2034,6 +2044,51 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                 },
                 _ => {},
             }
+        }
+        // Defense-in-depth TDZ/re-entrancy guard: poison any init Cell whose single CellSet
+        // does not dominate every `Ret` in `init_fn`, or where a `CallDirect`/`CallIndirect`/
+        // `Construct`/`Invoke` can execute before that CellSet (other than pure leaf helpers
+        // containing no nested calls). Prevents hoisting across `f(); const CRC_TABLE = ...;`.
+        let leaf_fns: Set<u64> = Set.new()
+        for mf in m.functions {
+            let has_call = for mb in mf.blocks {
+                let hit = for mi in mb.insts {
+                    if mi is .CallDirect { .. } | .CallIndirect { .. } | .Construct { .. } { break true }
+                } else { false }
+                if hit || mb.term is .Invoke { .. } { break true }
+            } else { false }
+            if !has_call { leaf_fns.insert(mf.id) }
+        }
+        for cid in cid_in_init {
+            if poisoned_cells.contains(cid) { continue }
+            let (sbi, sii) = cell_set_loc.lookup(cid) ?? { poisoned_cells.insert(cid); continue }
+            let safe = true
+            for bi in 0..f.blocks.len() {
+                let b = f.blocks[bi]
+                if !init_cfg.reachable[bi] { continue }
+                if b.term is .Ret { .. } && !opt_cfg_dom_has(init_cfg, bi, sbi) {
+                    safe = false
+                    break
+                }
+                if bi == sbi || !opt_cfg_dom_has(init_cfg, bi, sbi) {
+                    if bi != sbi && b.term is .Invoke { .. } { safe = false; break }
+                    let lim = if bi == sbi { sii } else { b.insts.len() }
+                    for ii in 0..lim {
+                        match b.insts[ii] {
+                            .CallDirect { fn_id: callee, .. } => {
+                                if !leaf_fns.contains(callee) { safe = false; break }
+                            },
+                            .CallIndirect { .. } | .Construct { .. } => {
+                                safe = false
+                                break
+                            },
+                            _ => {},
+                        }
+                    }
+                    if !safe { break }
+                }
+            }
+            if !safe { poisoned_cells.insert(cid) }
         }
     }
 
