@@ -1343,6 +1343,7 @@ _Static_assert(sizeof(JSObject) == 72 &&
                offsetof(JSObject, u.array.u.ptr) == 56 &&
                offsetof(JSObject, u.array.count) == 64 &&
                offsetof(JSObject, u.array_buffer) == 48 &&
+               offsetof(JSObject, u.object_data) == 48 &&
                sizeof(JSProperty) == 16,
                "JSObject/JSProperty ABI layout lock");
 _Static_assert(JS_CLASS_ARRAY == 2 &&
@@ -1356,8 +1357,9 @@ _Static_assert(JS_CLASS_ARRAY == 2 &&
                JS_CLASS_UINT32_ARRAY == 28 &&
                JS_CLASS_FLOAT32_ARRAY == 32 &&
                JS_CLASS_FLOAT64_ARRAY == 33 &&
-               JS_CLASS_DATAVIEW == 34,
-               "JSObject TypedArray/ArrayBuffer class_id lock");
+               JS_CLASS_DATAVIEW == 34 &&
+               JS_CLASS_AOT_CELL == 67,
+               "JSObject TypedArray/ArrayBuffer/AotCell class_id lock");
 #endif
 #define JS_INLINE_PROP_COUNT 4
 
