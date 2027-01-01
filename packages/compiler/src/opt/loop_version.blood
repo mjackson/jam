@@ -1731,51 +1731,109 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
     let fn_cap_seen: Map<u64, u64> = Map.new()
     let poisoned_fns: Set<u64> = Set.new()
 
-    // First pass: record non-init closure captures and mark any CellSet inside non-init fns.
-    // Encode globally unique init cell keys as `(fi << 32) | val_id`.
-    let non_init_cap_cell_written = false
+    // First pass: record per-(fn_id, cap_idx) mutations or escapes in non-init functions.
+    // We match these against real init-allocated Cell cids below so non-cell value captures
+    // (like `fetch(req)` capturing function `runMicro`) never falsely poison unrelated Cells.
+    let bad_fn_caps: Map<u64, Set<u64>> = Map.new()
     for f in m.functions {
         if init_set.contains(f.id) { continue }
-        let local_param_slots: Set<u64> = Set.new()
-        let param_cells: Set<u64> = Set.new()
         if !f.blocks.is_empty() && f.capture_count > 0u64 && f.capture_count <= f.blocks[0].params.len() {
             let start = f.blocks[0].params.len() - f.capture_count
-            for pi in start..f.blocks[0].params.len() {
-                param_cells.insert(f.blocks[0].params[pi].val)
-            }
-        }
-        for b in f.blocks {
-            for inst in b.insts {
-                match inst {
-                    .StoreLocal { slot, src } => {
-                        if param_cells.contains(src) { local_param_slots.insert(slot) }
-                    },
-                    .LoadLocal { dst, slot, .. } => {
-                        if local_param_slots.contains(slot) { param_cells.insert(dst) }
-                    },
-                    .CellSet { cell, .. } => {
-                        // Any mutation of a captured cell param poisons conservatism for that fn's callers.
-                        if param_cells.contains(cell) {
-                            non_init_cap_cell_written = true
+            let f_bad: Set<u64> = Set.new()
+            for ci in 0..f.capture_count {
+                let pval = f.blocks[0].params[start + ci].val
+                let param_aliases: Set<u64> = Set.new()
+                let slot_aliases: Set<u64> = Set.new()
+                param_aliases.insert(pval)
+                for _iter in 0..8 {
+                    let changed = false
+                    for b in f.blocks {
+                        for inst in b.insts {
+                            match inst {
+                                .StoreLocal { slot, src } => {
+                                    if param_aliases.contains(src) && !slot_aliases.contains(slot) {
+                                        slot_aliases.insert(slot)
+                                        changed = true
+                                    }
+                                },
+                                .LoadLocal { dst, slot, .. } => {
+                                    if slot_aliases.contains(slot) && !param_aliases.contains(dst) {
+                                        param_aliases.insert(dst)
+                                        changed = true
+                                    }
+                                },
+                                _ => {},
+                            }
                         }
-                    },
-                    .MakeClosure { fn_id, .. } | .MakeAsyncFrame { fn_id, .. } => {
-                        poisoned_fns.insert(fn_id)
-                    },
-                    _ => {},
+                    }
+                    if !changed { break }
+                }
+                let escaped = false
+                for b in f.blocks {
+                    for inst in b.insts {
+                        match inst {
+                            .CellSet { cell, val } => {
+                                if param_aliases.contains(cell) || param_aliases.contains(val) { escaped = true }
+                            },
+                            .CallDirect { args, .. } => {
+                                for a in args { if param_aliases.contains(a) { escaped = true } }
+                            },
+                            .CallIndirect { callee, this_val, args, .. } => {
+                                if param_aliases.contains(callee) || param_aliases.contains(this_val) { escaped = true }
+                                for a in args { if param_aliases.contains(a) { escaped = true } }
+                            },
+                            .Construct { ctor, args, .. } => {
+                                if param_aliases.contains(ctor) { escaped = true }
+                                for a in args { if param_aliases.contains(a) { escaped = true } }
+                            },
+                            .IcSet { val, .. } | .IcSetElem { val, .. } | .FieldSet { val, .. }
+                            | .ArrayPush { val, .. } | .ModuleSet { val, .. } => {
+                                if param_aliases.contains(val) { escaped = true }
+                            },
+                            .MakeClosure { fn_id, captures, .. } | .MakeAsyncFrame { fn_id, captures, .. } => {
+                                poisoned_fns.insert(fn_id)
+                                for cv in captures { if param_aliases.contains(cv) { escaped = true } }
+                            },
+                            _ => {},
+                        }
+                    }
+                    match b.term {
+                        .Invoke { args, .. } => {
+                            for a in args { if param_aliases.contains(a) { escaped = true } }
+                        },
+                        .Ret { val: .Some(v) } | .Throw { val: v } => {
+                            if param_aliases.contains(v) { escaped = true }
+                        },
+                        _ => {},
+                    }
+                    if escaped { break }
+                }
+                if escaped { f_bad.insert(ci) }
+            }
+            if !f_bad.is_empty() { bad_fn_caps.insert(f.id, move f_bad) }
+        } else {
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .MakeClosure { fn_id, .. } | .MakeAsyncFrame { fn_id, .. } => {
+                            poisoned_fns.insert(fn_id)
+                        },
+                        _ => {},
+                    }
                 }
             }
         }
-    }
-    if non_init_cap_cell_written {
-        // Conservative: if any non-init function mutates a captured cell, fall back to
-        // checking per-function cell writes; bail fast for simplicity and soundness.
-        return out
     }
 
     for fi in 0..m.functions.len() {
         let f = m.functions[fi]
         if !init_set.contains(f.id) { continue }
+        let init_cfg = opt_cfg_build(f)
+        let init_loops = opt_cfg_find_natural_loops(init_cfg)
+        let loop_blocks: Set<u64> = Set.new()
+        for lp in init_loops {
+            for lbi in lp.body_idxs { loop_blocks.insert(lbi) }
+        }
         let fi_tag = (fi + 1u64) << 32u64
         let val_cell: Map<u64, u64> = Map.new()
         let slot_cell: Map<u64, u64> = Map.new()
@@ -1783,6 +1841,8 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
         let val_tv: Map<u64, SsaTypedVal> = Map.new()
         let val_narrow_src: Map<u64, u64> = Map.new()
         let param_incoming: Map<u64, Vec<u64>> = Map.new()
+        let bb_by_id: Map<u64, u64> = Map.new()
+        for bi in 0..f.blocks.len() { bb_by_id.insert(f.blocks[bi].id, bi) }
 
         for b in f.blocks {
             for inst in b.insts {
@@ -1798,38 +1858,41 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                         val_cell.insert(dst, cid)
                         cell_to_init.insert(cid, f.id)
                     },
-                    .StoreLocal { slot, src } => {
-                        match val_cell.lookup(src) {
-                            .Some(cid) => {
-                                if slot_cell.lookup(slot) is .Some(prev) {
-                                    if prev != cid { bad_slots.insert(slot) }
-                                } else {
-                                    slot_cell.insert(slot, cid)
-                                }
-                            },
-                            .None => { bad_slots.insert(slot) },
-                        }
-                    },
                     _ => {},
                 }
             }
-            if b.term is .Br { target, args } {
-                for tb in f.blocks {
-                    if tb.id == target {
-                        let n = if args.len() < tb.params.len() { args.len() } else { tb.params.len() }
-                        for k in 0..n {
-                            let pv = tb.params[k].val
-                            let list = param_incoming.lookup(pv) ?? []
-                            list.push(args[k])
-                            param_incoming.insert(pv, move list)
-                        }
-                        break
+            // Populate `param_incoming` from ALL terminator kinds so multi-pred merges are never misread.
+            let record_edge: Vec<(u64, Vec<u64>)> = []
+            match b.term {
+                .Br { target, args } => { record_edge.push((target, args.clone())) },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    record_edge.push((then_bb, then_args.clone()))
+                    record_edge.push((else_bb, else_args.clone()))
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for c in cases { record_edge.push((c.target, c.args.clone())) }
+                    record_edge.push((default_bb, default_args.clone()))
+                },
+                .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                    record_edge.push((normal_bb, normal_args.clone()))
+                    record_edge.push((unwind_bb, unwind_args.clone()))
+                },
+                _ => {},
+            }
+            for (target, args) in record_edge {
+                if bb_by_id.lookup(target) is .Some(ti) {
+                    let tb = f.blocks[ti]
+                    let n = if args.len() < tb.params.len() { args.len() } else { tb.params.len() }
+                    for k in 0..n {
+                        let pv = tb.params[k].val
+                        let list = param_incoming.lookup(pv) ?? []
+                        list.push(args[k])
+                        param_incoming.insert(pv, move list)
                     }
                 }
             }
         }
-        // Record unique single-predecessor Br copies in `val_narrow_src` so cell-write
-        // TypedArray refinement follows inlined function return blocks (`bb5 -> bb13`).
+        // Record unique single-incoming edge copies in `val_narrow_src`.
         for b in f.blocks {
             for p in b.params {
                 if param_incoming.lookup(p.val) is .Some(list) && list.len() == 1u64 {
@@ -1837,31 +1900,75 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                 }
             }
         }
-        // Propagate cell aliases through clean LoadLocals (fixed small pass).
-        for b in f.blocks {
-            for inst in b.insts {
-                if inst is .LoadLocal { dst, slot, .. } {
-                    if !bad_slots.contains(slot) {
-                        if slot_cell.lookup(slot) is .Some(cid) {
-                            val_cell.insert(dst, cid)
+        // Fixpoint cell alias propagation across StoreLocal/LoadLocal and single-incoming block params.
+        for _iter in 0..8 {
+            let changed = false
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .StoreLocal { slot, src } => {
+                            match val_cell.lookup(src) {
+                                .Some(cid) => {
+                                    if slot_cell.lookup(slot) is .Some(prev) {
+                                        if prev != cid && !bad_slots.contains(slot) {
+                                            bad_slots.insert(slot)
+                                            changed = true
+                                        }
+                                    } else {
+                                        slot_cell.insert(slot, cid)
+                                        changed = true
+                                    }
+                                },
+                                .None => {
+                                    if !bad_slots.contains(slot) {
+                                        bad_slots.insert(slot)
+                                        changed = true
+                                    }
+                                },
+                            }
+                        },
+                        .LoadLocal { dst, slot, .. } => {
+                            if !bad_slots.contains(slot) {
+                                if slot_cell.lookup(slot) is .Some(cid) {
+                                    if val_cell.lookup(dst) != .Some(cid) {
+                                        val_cell.insert(dst, cid)
+                                        changed = true
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                for p in b.params {
+                    if param_incoming.lookup(p.val) is .Some(list) && list.len() == 1u64 {
+                        if val_cell.lookup(list[0]) is .Some(cid) {
+                            if val_cell.lookup(p.val) != .Some(cid) {
+                                val_cell.insert(p.val, cid)
+                                changed = true
+                            }
                         }
                     }
                 }
             }
+            if !changed { break }
         }
         init_fn_alias.insert(f.id, val_cell.clone())
 
-        for b in f.blocks {
+        for bi in 0..f.blocks.len() {
+            let b = f.blocks[bi]
+            let in_loop = loop_blocks.contains(bi)
             for inst in b.insts {
                 match inst {
                     .CellSet { cell, val } => {
+                        if val_cell.lookup(val) is .Some(vcid) { poisoned_cells.insert(vcid) }
                         if val_cell.lookup(cell) is .Some(cid) {
                             let w = (cell_writes.lookup(cid) ?? 0u64) + 1u64
                             cell_writes.insert(cid, w)
-                            if w > 1u64 {
+                            if w > 1u64 || in_loop {
                                 poisoned_cells.insert(cid)
                             } else {
-                                // Resolve refined Proven TypedArray tv through Narrow chain.
+                                // Resolve refined Proven TypedArray tv through Narrow / single-edge copy chain.
                                 let cur = val
                                 let refined: Option<SsaTypedVal> = .None
                                 for _hop in 0..4 {
@@ -1891,7 +1998,20 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                         fn_closures.insert(fn_id, move list)
                         fn_cap_seen.insert(fn_id, (fn_cap_seen.lookup(fn_id) ?? 0u64) + 1u64)
                     },
-                    .CallDirect { args, .. } | .CallIndirect { args, .. } | .IntrinsicCall { args, .. } => {
+                    .CallDirect { args, .. } | .IntrinsicCall { args, .. } => {
+                        for a in args {
+                            if val_cell.lookup(a) is .Some(cid) { poisoned_cells.insert(cid) }
+                        }
+                    },
+                    .CallIndirect { callee, this_val, args, .. } => {
+                        if val_cell.lookup(callee) is .Some(cid) { poisoned_cells.insert(cid) }
+                        if val_cell.lookup(this_val) is .Some(cid) { poisoned_cells.insert(cid) }
+                        for a in args {
+                            if val_cell.lookup(a) is .Some(cid) { poisoned_cells.insert(cid) }
+                        }
+                    },
+                    .Construct { ctor, args, .. } => {
+                        if val_cell.lookup(ctor) is .Some(cid) { poisoned_cells.insert(cid) }
                         for a in args {
                             if val_cell.lookup(a) is .Some(cid) { poisoned_cells.insert(cid) }
                         }
@@ -1901,6 +2021,32 @@ priv fn opt_lv_collect_immut_cell_info(m: SsaModule) -> OptLvImmutCellInfo {
                         if val_cell.lookup(val) is .Some(cid) { poisoned_cells.insert(cid) }
                     },
                     _ => {},
+                }
+            }
+            match b.term {
+                .Invoke { args, .. } => {
+                    for a in args {
+                        if val_cell.lookup(a) is .Some(cid) { poisoned_cells.insert(cid) }
+                    }
+                },
+                .Ret { val: .Some(v) } | .Throw { val: v } => {
+                    if val_cell.lookup(v) is .Some(cid) { poisoned_cells.insert(cid) }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Poison any init Cell passed to a mutating/escaping capture param in ANY non-init function.
+    for f in m.functions {
+        if bad_fn_caps.lookup(f.id) is .Some(f_bad) {
+            if fn_closures.lookup(f.id) is .Some(sites) {
+                for (_, cids) in sites {
+                    for ci in 0..cids.len() {
+                        if f_bad.contains(ci) && cids[ci] != 0u64 {
+                            poisoned_cells.insert(cids[ci])
+                        }
+                    }
                 }
             }
         }
