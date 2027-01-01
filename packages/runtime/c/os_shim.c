@@ -1455,10 +1455,10 @@ int32_t jam_os_is_linux(void) {
 #endif
 }
 
-int32_t jam_os_compile_ll_rlimit_opt(
+static int32_t compile_ll_common(
     const uint8_t *ll_bytes, size_t ll_len,
     const uint8_t *out_path, size_t out_path_len,
-    uint8_t opt_level
+    uint8_t opt_level, int32_t mode
 ) {
     char *opt_flag;
     switch (opt_level) {
@@ -1523,12 +1523,27 @@ int32_t jam_os_compile_ll_rlimit_opt(
         lim.rlim_cur = 0;
         lim.rlim_max = 0;
         (void)setrlimit(RLIMIT_CORE, &lim);
-        char *argv[] = {
-            "clang", opt_flag, "-c", "-fPIC", "-fno-builtin",
-            "-fno-jump-tables", "-fno-asynchronous-unwind-tables",
-            "-fno-unwind-tables", "-Wno-override-module",
-            "-o", out_cstr, "--", ll_cstr, NULL
-        };
+        char *argv[16];
+        size_t ai = 0;
+        argv[ai++] = "clang";
+        argv[ai++] = opt_flag;
+        if (mode == 0) {
+            argv[ai++] = "-c";
+        } else {
+            argv[ai++] = "-S";
+            if (mode == 1) argv[ai++] = "-emit-llvm";
+        }
+        argv[ai++] = "-fPIC";
+        argv[ai++] = "-fno-builtin";
+        argv[ai++] = "-fno-jump-tables";
+        argv[ai++] = "-fno-asynchronous-unwind-tables";
+        argv[ai++] = "-fno-unwind-tables";
+        argv[ai++] = "-Wno-override-module";
+        argv[ai++] = "-o";
+        argv[ai++] = out_cstr;
+        argv[ai++] = "--";
+        argv[ai++] = ll_cstr;
+        argv[ai] = NULL;
         execvp("clang", argv);
         _exit(127);
     }
@@ -1545,4 +1560,20 @@ int32_t jam_os_compile_ll_rlimit_opt(
         return -6;
     }
     return 0;
+}
+
+int32_t jam_os_compile_ll_rlimit_opt(
+    const uint8_t *ll_bytes, size_t ll_len,
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t opt_level
+) {
+    return compile_ll_common(ll_bytes, ll_len, out_path, out_path_len, opt_level, 0);
+}
+
+int32_t jam_os_compile_ll_text(
+    const uint8_t *ll_bytes, size_t ll_len,
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t opt_level, int32_t emit_asm
+) {
+    return compile_ll_common(ll_bytes, ll_len, out_path, out_path_len, opt_level, emit_asm ? 2 : 1);
 }

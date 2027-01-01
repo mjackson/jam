@@ -4,8 +4,10 @@
 #include "web_ops.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct JamArenaChunk {
     struct JamArenaChunk *next;
@@ -979,53 +981,60 @@ static int32_t host_web_aot_op(JamRequestCtx *ctx, uint32_t op, double arg_num, 
     return run_blood_web_op(ctx ? ctx->arena : NULL, ctx, op, arg_num, a_ptr, a_len, b_ptr, b_len, c_ptr, c_len, out_ptr, out_len);
 }
 
+typedef struct JamAotProfileCounters {
+    uint64_t aot_ic_get, aot_ic_set, aot_ic_call_method, aot_obj_new, aot_closure_new;
+    uint64_t aot_jsval_dup, aot_jsval_free, aot_js_binop, aot_js_unop, aot_js_call;
+    uint64_t aot_rt_op_total, rt_op_counts[40], qjs_box_str, qjs_val_to_str, str_concat;
+    uint64_t web_aot_op_total, web_op_counts[64], arena_alloc;
+} JamAotProfileCounters;
+static int g_aot_profile_enabled = 0;
+static JamAotProfileCounters g_aot_prof;
+
+static void *prof_arena_alloc(JamArena *a, uint64_t sz, uint64_t al) { g_aot_prof.arena_alloc++; return host_arena_alloc(a, sz, al); }
+static void prof_str_concat(JamArena *a, const uint8_t *ap, uint64_t al, const uint8_t *bp, uint64_t bl, const uint8_t **op, uint64_t *ol) { g_aot_prof.str_concat++; host_str_concat(a, ap, al, bp, bl, op, ol); }
+static void prof_qjs_val_to_str(JamRequestCtx *c, uint64_t v, const uint8_t **op, uint64_t *ol) { g_aot_prof.qjs_val_to_str++; jam_qjs_bridge_val_to_str(c, v, op, ol); }
+static uint64_t prof_qjs_box_str(JamRequestCtx *c, const uint8_t *p, uint64_t l) { g_aot_prof.qjs_box_str++; return jam_qjs_bridge_box_str(c, p, l); }
+static int32_t prof_web_aot_op(JamRequestCtx *c, uint32_t op, double an, const uint8_t *ap, uint64_t al, const uint8_t *bp, uint64_t bl, const uint8_t *cp, uint64_t cl, const uint8_t **op2, uint64_t *ol) { g_aot_prof.web_aot_op_total++; if (op < 64u) g_aot_prof.web_op_counts[op]++; return host_web_aot_op(c, op, an, ap, al, bp, bl, cp, cl, op2, ol); }
+static uint64_t prof_aot_ic_get(JamRequestCtx *c, uint32_t s, uint64_t o, const uint8_t *n, uint64_t nl) { g_aot_prof.aot_ic_get++; return jam_qjs_bridge_aot_ic_get(c, s, o, n, nl); }
+static int32_t prof_aot_ic_set(JamRequestCtx *c, uint32_t s, uint64_t o, const uint8_t *n, uint64_t nl, uint64_t v) { g_aot_prof.aot_ic_set++; return jam_qjs_bridge_aot_ic_set(c, s, o, n, nl, v); }
+static uint64_t prof_aot_ic_call_method(JamRequestCtx *c, uint32_t s, uint64_t r, const uint8_t *n, uint64_t nl, uint32_t ac, const uint64_t *av) { g_aot_prof.aot_ic_call_method++; return jam_qjs_bridge_aot_ic_call_method(c, s, r, n, nl, ac, av); }
+static uint64_t prof_aot_obj_new(JamRequestCtx *c, uint32_t sh) { g_aot_prof.aot_obj_new++; return jam_qjs_bridge_aot_obj_new(c, sh); }
+static uint64_t prof_aot_closure_new(JamRequestCtx *c, void *fn, void *env, int32_t ar) { g_aot_prof.aot_closure_new++; return jam_qjs_bridge_aot_closure_new(c, fn, env, ar); }
+static uint64_t prof_aot_jsval_dup(JamRequestCtx *c, uint64_t v) { g_aot_prof.aot_jsval_dup++; return jam_qjs_bridge_aot_jsval_dup(c, v); }
+static void prof_aot_jsval_free(JamRequestCtx *c, uint64_t v) { g_aot_prof.aot_jsval_free++; jam_qjs_bridge_aot_jsval_free(c, v); }
+static uint64_t prof_aot_js_binop(JamRequestCtx *c, uint32_t op, uint64_t l, uint64_t r) { g_aot_prof.aot_js_binop++; return jam_qjs_bridge_aot_js_binop(c, op, l, r); }
+static uint64_t prof_aot_js_unop(JamRequestCtx *c, uint32_t op, uint64_t s) { g_aot_prof.aot_js_unop++; return jam_qjs_bridge_aot_js_unop(c, op, s); }
+static uint64_t prof_aot_js_call(JamRequestCtx *c, uint64_t fn, uint64_t tv, uint32_t ac, const uint64_t *av) { g_aot_prof.aot_js_call++; return jam_qjs_bridge_aot_js_call(c, fn, tv, ac, av); }
+static uint64_t prof_aot_rt_op(JamRequestCtx *c, uint32_t op, uint64_t a0, uint64_t a1, uint32_t ac, const uint64_t *av) { g_aot_prof.aot_rt_op_total++; if (op < 40u) g_aot_prof.rt_op_counts[op]++; return jam_qjs_bridge_aot_rt_op(c, op, a0, a1, ac, av); }
+
+#define JAM_HOST_API_COMMON_SLOTS \
+    .abi_version = JAM_AOT_ABI_VERSION, .reserved = 0, \
+    .f64_to_str = host_f64_to_str, .i64_to_str = host_i64_to_str, \
+    .response_set = host_response_set, .str_eq = host_str_eq, \
+    .schedule_resume = host_schedule_resume, .shadow_push = host_shadow_push, \
+    .shadow_pop = host_shadow_pop, .throw_error = host_throw_error, \
+    .qjs_guard_f64 = jam_qjs_bridge_guard_f64, .qjs_eval_val = jam_qjs_bridge_eval_val, \
+    .qjs_add_vals = jam_qjs_bridge_add_vals, .qjs_box_f64 = jam_qjs_bridge_box_f64, \
+    .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch, \
+    .throw_timeout = host_throw_timeout, .fmod_f64 = host_fmod_f64, \
+    .fill_random = host_fill_random, .crypto_random_uuid = host_crypto_random_uuid, \
+    .clock_monotonic_ns = host_clock_monotonic_ns, .clock_wall_ms = host_clock_wall_ms, \
+    .suspend_timer = host_suspend_timer, .cancel_op = host_cancel_op, \
+    .url_parse_path_and_query = host_url_parse_path_and_query, .urlsp_get = host_urlsp_get, \
+    .btoa_str = host_btoa_str, .atob_str = host_atob_str, \
+    .str_to_f64 = host_str_to_f64, .json_escape_str = host_json_escape_str, \
+    .math_op_f64 = host_math_op_f64, .str_index_of = host_str_index_of, \
+    .str_match = host_str_match, .str_slice = host_str_slice, \
+    .str_transform = host_str_transform, .str_split_arena = host_str_split_arena, \
+    .arena_array_push = host_arena_array_push, .qjs_guard_str = jam_qjs_bridge_guard_str, \
+    .qjs_guard_bool = jam_qjs_bridge_guard_bool, .qjs_box_bool = jam_qjs_bridge_box_bool, \
+    .qjs_call_export = jam_qjs_bridge_call_export, .suspend_fetch = host_suspend_fetch
+
 static const JamHostApi g_default_host_api = {
-    .abi_version = JAM_AOT_ABI_VERSION,
-    .reserved = 0,
-    .arena_alloc = host_arena_alloc,
-    .str_concat = host_str_concat,
-    .f64_to_str = host_f64_to_str,
-    .i64_to_str = host_i64_to_str,
-    .response_set = host_response_set,
-    .str_eq = host_str_eq,
-    .schedule_resume = host_schedule_resume,
-    .shadow_push = host_shadow_push,
-    .shadow_pop = host_shadow_pop,
-    .throw_error = host_throw_error,
-    .qjs_guard_f64 = jam_qjs_bridge_guard_f64,
-    .qjs_eval_val = jam_qjs_bridge_eval_val,
-    .qjs_add_vals = jam_qjs_bridge_add_vals,
-    .qjs_val_to_str = jam_qjs_bridge_val_to_str,
-    .qjs_box_f64 = jam_qjs_bridge_box_f64,
-    .qjs_box_str = jam_qjs_bridge_box_str,
-    .qjs_dispatch_fallback_fetch = jam_qjs_bridge_dispatch_fetch,
-    .throw_timeout = host_throw_timeout,
-    .fmod_f64 = host_fmod_f64,
-    .fill_random = host_fill_random,
-    .crypto_random_uuid = host_crypto_random_uuid,
-    .clock_monotonic_ns = host_clock_monotonic_ns,
-    .clock_wall_ms = host_clock_wall_ms,
-    .suspend_timer = host_suspend_timer,
-    .cancel_op = host_cancel_op,
-    .url_parse_path_and_query = host_url_parse_path_and_query,
-    .urlsp_get = host_urlsp_get,
-    .btoa_str = host_btoa_str,
-    .atob_str = host_atob_str,
-    .str_to_f64 = host_str_to_f64,
-    .json_escape_str = host_json_escape_str,
-    .math_op_f64 = host_math_op_f64,
-    .str_index_of = host_str_index_of,
-    .str_match = host_str_match,
-    .str_slice = host_str_slice,
-    .str_transform = host_str_transform,
-    .str_split_arena = host_str_split_arena,
-    .arena_array_push = host_arena_array_push,
-    .qjs_guard_str = jam_qjs_bridge_guard_str,
-    .qjs_guard_bool = jam_qjs_bridge_guard_bool,
-    .qjs_box_bool = jam_qjs_bridge_box_bool,
+    JAM_HOST_API_COMMON_SLOTS,
+    .arena_alloc = host_arena_alloc, .str_concat = host_str_concat,
+    .qjs_val_to_str = jam_qjs_bridge_val_to_str, .qjs_box_str = jam_qjs_bridge_box_str,
     .web_aot_op = host_web_aot_op,
-    .qjs_call_export = jam_qjs_bridge_call_export,
-    .suspend_fetch = host_suspend_fetch,
     .aot_ic_get = jam_qjs_bridge_aot_ic_get, .aot_ic_set = jam_qjs_bridge_aot_ic_set,
     .aot_ic_call_method = jam_qjs_bridge_aot_ic_call_method, .aot_obj_new = jam_qjs_bridge_aot_obj_new,
     .aot_closure_new = jam_qjs_bridge_aot_closure_new, .aot_jsval_dup = jam_qjs_bridge_aot_jsval_dup,
@@ -1034,8 +1043,79 @@ static const JamHostApi g_default_host_api = {
     .aot_rt_op = jam_qjs_bridge_aot_rt_op,
 };
 
+static const JamHostApi g_prof_host_api = {
+    JAM_HOST_API_COMMON_SLOTS,
+    .arena_alloc = prof_arena_alloc, .str_concat = prof_str_concat,
+    .qjs_val_to_str = prof_qjs_val_to_str, .qjs_box_str = prof_qjs_box_str,
+    .web_aot_op = prof_web_aot_op,
+    .aot_ic_get = prof_aot_ic_get, .aot_ic_set = prof_aot_ic_set,
+    .aot_ic_call_method = prof_aot_ic_call_method, .aot_obj_new = prof_aot_obj_new,
+    .aot_closure_new = prof_aot_closure_new, .aot_jsval_dup = prof_aot_jsval_dup,
+    .aot_jsval_free = prof_aot_jsval_free, .aot_js_binop = prof_aot_js_binop,
+    .aot_js_unop = prof_aot_js_unop, .aot_js_call = prof_aot_js_call,
+    .aot_rt_op = prof_aot_rt_op,
+};
+
 const JamHostApi *jam_host_api_default(void) {
-    return &g_default_host_api;
+    return g_aot_profile_enabled ? &g_prof_host_api : &g_default_host_api;
+}
+void jam_aot_profile_set(int32_t enabled) { g_aot_profile_enabled = enabled ? 1 : 0; if (!g_aot_profile_enabled) memset(&g_aot_prof, 0, sizeof(g_aot_prof)); }
+int32_t jam_aot_profile_is_enabled(void) { return g_aot_profile_enabled; }
+void jam_aot_profile_reset(void) { memset(&g_aot_prof, 0, sizeof(g_aot_prof)); }
+
+static void prof_append_u64(char *buf, size_t cap, size_t *pos, const char *k, uint64_t v) {
+    if (v == 0u || *pos >= cap - 1u) return;
+    int n = snprintf(buf + *pos, cap - *pos, ",\"%s\":%llu", k, (unsigned long long)v);
+    if (n > 0) { size_t sn = (size_t)n; *pos = (sn < cap - *pos) ? (*pos + sn) : (cap - 1u); }
+}
+
+static void prof_append_top_ops(char *buf, size_t cap, size_t *pos, const char *k, const uint64_t *arr, size_t len) {
+    if (*pos >= cap - 1u) return;
+    uint8_t used[64];
+    memset(used, 0, sizeof(used));
+    int n = snprintf(buf + *pos, cap - *pos, ",\"%s\":{", k);
+    if (n > 0) { size_t sn = (size_t)n; *pos = (sn < cap - *pos) ? (*pos + sn) : (cap - 1u); }
+    int first = 1;
+    for (int pick = 0; pick < 8; pick++) {
+        size_t best_i = len; uint64_t best_v = 0u;
+        for (size_t i = 0; i < len && i < 64u; i++) {
+            if (!used[i] && arr[i] > best_v) { best_v = arr[i]; best_i = i; }
+        }
+        if (best_i >= len || best_v == 0u) break;
+        used[best_i] = 1u;
+        n = snprintf(buf + *pos, cap - *pos, "%s\"%zu\":%llu", first ? "" : ",", best_i, (unsigned long long)best_v);
+        if (n > 0) { size_t sn = (size_t)n; *pos = (sn < cap - *pos) ? (*pos + sn) : (cap - 1u); }
+        first = 0;
+    }
+    if (*pos < cap - 1u) buf[(*pos)++] = '}';
+}
+
+void jam_aot_profile_dump_stderr(size_t arena_used, size_t req_handles_peak) {
+    char buf[2048];
+    int n = snprintf(buf, sizeof(buf), "__JAM_AOT_PROF__{\"arena_used\":%zu,\"req_handles_peak\":%zu", arena_used, req_handles_peak);
+    size_t pos = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : 0u;
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_ic_get", g_aot_prof.aot_ic_get);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_ic_set", g_aot_prof.aot_ic_set);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_ic_call_method", g_aot_prof.aot_ic_call_method);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_obj_new", g_aot_prof.aot_obj_new);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_closure_new", g_aot_prof.aot_closure_new);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_jsval_dup", g_aot_prof.aot_jsval_dup);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_jsval_free", g_aot_prof.aot_jsval_free);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_js_binop", g_aot_prof.aot_js_binop);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_js_unop", g_aot_prof.aot_js_unop);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_js_call", g_aot_prof.aot_js_call);
+    prof_append_u64(buf, sizeof(buf), &pos, "aot_rt_op_total", g_aot_prof.aot_rt_op_total);
+    if (g_aot_prof.aot_rt_op_total > 0u) prof_append_top_ops(buf, sizeof(buf), &pos, "rt_ops", g_aot_prof.rt_op_counts, 40u);
+    prof_append_u64(buf, sizeof(buf), &pos, "qjs_box_str", g_aot_prof.qjs_box_str);
+    prof_append_u64(buf, sizeof(buf), &pos, "qjs_val_to_str", g_aot_prof.qjs_val_to_str);
+    prof_append_u64(buf, sizeof(buf), &pos, "str_concat", g_aot_prof.str_concat);
+    prof_append_u64(buf, sizeof(buf), &pos, "web_aot_op_total", g_aot_prof.web_aot_op_total);
+    if (g_aot_prof.web_aot_op_total > 0u) prof_append_top_ops(buf, sizeof(buf), &pos, "web_ops", g_aot_prof.web_op_counts, 64u);
+    prof_append_u64(buf, sizeof(buf), &pos, "arena_alloc", g_aot_prof.arena_alloc);
+    if (pos < sizeof(buf) - 2u) { buf[pos++] = '}'; buf[pos++] = '\n'; }
+    ssize_t wn = write(STDERR_FILENO, buf, pos);
+    (void)wn;
+    jam_aot_profile_reset();
 }
 
 /* Compile-time ABI layout lock matching `%JamHostApi`, `%JamRequestCtx`,

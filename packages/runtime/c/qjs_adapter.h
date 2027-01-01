@@ -45,6 +45,7 @@ void jam_qjs_set_active_req(JamQjsContext *ctx, JamRequestCtx *req);
 void jam_qjs_release_request_handles(JamQjsContext *ctx);
 void jam_qjs_detach_awaits(JamQjsContext *ctx);
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx);
+size_t jam_qjs_req_handle_peak(const JamQjsContext *qctx);
 int32_t jam_qjs_oom_hit(const JamQjsContext *ctx);
 void jam_qjs_clear_oom_hit(JamQjsContext *ctx);
 

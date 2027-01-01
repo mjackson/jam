@@ -99,6 +99,11 @@ int32_t jam_os_compile_ll_rlimit_opt(
     const uint8_t *out_path, size_t out_path_len,
     uint8_t opt_level
 );
+int32_t jam_os_compile_ll_text(
+    const uint8_t *ll_bytes, size_t ll_len,
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t opt_level, int32_t emit_asm
+);
 
 /* Per-worker 64 KiB single-slot shared-memory IPC fast-path (Linux memfd + futex + eventfd). */
 #define JAM_SHM_SIZE           65536u

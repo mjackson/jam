@@ -91,7 +91,7 @@ struct JamQjsContext {
     JamRequestCtx *active_req;
     /* Request-scoped handle table: flat bag of owned JSValues (bit 0 marks aot_jsval_dup entries). */
     JSValue *req_handles;
-    size_t req_handle_count, req_handle_cap, req_handle_active;
+    size_t req_handle_count, req_handle_cap, req_handle_active, req_handle_peak;
     /* Push-based scheduler event outbox (borrowed from JamWorkerRt, or owned_outbox standalone). */
     JamSchedOutbox *owned_outbox, *outbox;
     /* Single active inbound async fetch() Promise & lazy timer callback payloads. */
@@ -252,6 +252,7 @@ static uint64_t track_jsval(JamQjsContext *qctx, JSValue v) {
     size_t idx = qctx->req_handle_count++;
     qctx->req_handles[idx] = v;
     qctx->req_handle_active++;
+    if (qctx->req_handle_active > qctx->req_handle_peak) qctx->req_handle_peak = qctx->req_handle_active;
     return (uint64_t)v;
 }
 
@@ -321,7 +322,7 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx) {
     if (!ctx || !ctx->ctx) return; JS_AotAwaitDetachAll(ctx->ctx);
     if (ctx->active_req && ctx->active_req->has_exception) aot_materialize_exc(ctx->active_req);
     for (size_t i = 0; i < ctx->req_handle_count; i++) { JS_FreeValue(ctx->ctx, ctx->req_handles[i] & ~1ULL); ctx->req_handles[i] = JS_UNDEFINED; }
-    ctx->req_handle_count = 0; ctx->req_handle_active = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
+    ctx->req_handle_count = 0; ctx->req_handle_active = 0; ctx->req_handle_peak = 0; JS_FreeValue(ctx->ctx, ctx->pending_aot_exc); ctx->pending_aot_exc = JS_UNDEFINED;
     JS_FreeValue(ctx->ctx, ctx->active_inbound_ctx); ctx->active_inbound_ctx = JS_UNDEFINED;
     clear_fast_res(ctx);
     if (ctx->req_handle_cap > 4096u) free_req_handles(ctx);
@@ -329,6 +330,10 @@ void jam_qjs_release_request_handles(JamQjsContext *ctx) {
 
 uint64_t jam_qjs_active_handle_count(const JamQjsContext *ctx) {
     return ctx ? (uint64_t)ctx->req_handle_active : 0;
+}
+
+size_t jam_qjs_req_handle_peak(const JamQjsContext *qctx) {
+    return qctx ? qctx->req_handle_peak : 0u;
 }
 
 int32_t jam_qjs_oom_hit(const JamQjsContext *ctx) {

@@ -402,6 +402,10 @@ void jam_sched_outbox_clear(JamSchedOutbox *box);
 
 /* Host API vtable passed to AOT flat worker images on load. */
 const JamHostApi *jam_host_api_default(void);
+void jam_aot_profile_set(int32_t enabled);
+int32_t jam_aot_profile_is_enabled(void);
+void jam_aot_profile_reset(void);
+void jam_aot_profile_dump_stderr(size_t arena_used, size_t req_handles_peak);
 
 #ifdef __cplusplus
 }

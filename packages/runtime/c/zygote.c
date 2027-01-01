@@ -380,8 +380,11 @@ int32_t jam_zygote_start_or_child(
     }
     (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    const char *prof_env = getenv("JAM_AOT_PROFILE");
+    int prof_from_env = (prof_env && prof_env[0] == '1' && prof_env[1] == '\0');
     char exe_path[1024];
-    int can_reexec = g_zygote_reexec_enabled && resolve_self_exe(exe_path, sizeof(exe_path)) == 0;
+    int can_reexec = g_zygote_reexec_enabled && !prof_from_env && !jam_aot_profile_is_enabled()
+        && resolve_self_exe(exe_path, sizeof(exe_path)) == 0;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -391,6 +394,7 @@ int32_t jam_zygote_start_or_child(
     }
     if (pid == 0) {
         close(fds[0]);
+        if (prof_from_env) jam_aot_profile_set(1);
         if (can_reexec) {
             if (fds[1] != JAM_ZYGOTE_INHERITED_FD) {
                 if (dup2(fds[1], JAM_ZYGOTE_INHERITED_FD) < 0) {
@@ -636,6 +640,7 @@ struct JamWorkerRt {
     JamQjsContext *qjs_ctx;
     JamArena *arena;
     size_t arena_max_bytes;
+    size_t req_handle_peak;
     uint32_t max_response_bytes;
     int32_t req_active;
     JamRequestCtx ctx;
@@ -1351,6 +1356,8 @@ int32_t jam_worker_slot_init(
     rt->ctx.shape_count = rt->desc->shape_count;
     rt->ctx.req_headers_ptr = (const uint8_t *)"";
     rt->req_active = 1;
+    rt->req_handle_peak = 0u;
+    if (jam_aot_profile_is_enabled()) jam_aot_profile_reset();
     return 0;
 }
 
@@ -1542,6 +1549,8 @@ int32_t jam_worker_slot_prepare_response(
         g_worker_interrupt_flag = 0;
     } else {
     if (rt->qjs_ctx && (poisoned || rt->ctx.has_exception || !jam_qjs_has_wait_until(rt->qjs_ctx, stream_id))) {
+        size_t pk = jam_qjs_req_handle_peak(rt->qjs_ctx);
+        if (pk > rt->req_handle_peak) rt->req_handle_peak = pk;
         jam_qjs_cancel_stream(rt->qjs_ctx, stream_id);
         if (jam_qjs_has_pending_jobs(rt->qjs_ctx)) poisoned = 1;
     }
@@ -1664,6 +1673,15 @@ uint64_t jam_worker_arena_stage_bytes(JamWorkerRt *rt, const uint8_t *data, size
 
 void jam_worker_slot_finish(JamWorkerRt *rt, uint32_t stream_id) {
     if (!rt) return;
+    if (jam_aot_profile_is_enabled()) {
+        size_t pk = rt->req_handle_peak;
+        if (rt->qjs_ctx) {
+            size_t pk2 = jam_qjs_req_handle_peak(rt->qjs_ctx);
+            if (pk2 > pk) pk = pk2;
+        }
+        jam_aot_profile_dump_stderr(rt->arena ? jam_arena_used(rt->arena) : 0u, pk);
+    }
+    rt->req_handle_peak = 0u;
     if (rt->qjs_ctx) {
         jam_qjs_detach_awaits(rt->qjs_ctx);
         jam_qjs_cancel_stream(rt->qjs_ctx, stream_id);
