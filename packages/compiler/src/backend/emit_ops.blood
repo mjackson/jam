@@ -166,18 +166,28 @@ priv fn ssa_ta_hoist_empty() -> SsaTaHoistPlan {
     SsaTaHoistPlan { pre_hoists: Map.new(), active_by_bb: Map.new(), allocas: [] }
 }
 
+priv fn ssa_ta_val_is_non_obj(v: u64, val_tv: Map<u64, SsaTypedVal>, ta_elem_vals: Set<u64>) -> bool {
+    if ta_elem_vals.contains(v) { return true }
+    match val_tv.lookup(v) {
+        .Some(tv) => tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64 || tv.ty == .Bool),
+        .None => false,
+    }
+}
+
 priv fn ssa_ta_inst_is_readonly_safe(
     inst: SsaInst,
     val_tv: Map<u64, SsaTypedVal>,
     ta_elem_vals: Set<u64>,
     cat: Option<IntrinsicCatalog>,
+    def_bb: Map<u64, u64>,
+    loop_body_set: Set<u64>,
 ) -> (bool, bool) {
     match inst {
         .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
         | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
         | .LoadLocal { .. } | .StoreLocal { .. } | .CellGet { .. } | .ModuleGet { .. }
         | .Narrow { .. } | .BoxJsVal { .. } | .UnboxJsVal { .. } | .TypeGuard { .. }
-        | .CheckInterrupt | .ArrayLen { .. } | .ArrayGet { .. } | .FieldGet { .. } => (true, false),
+        | .CheckInterrupt | .ArrayLen { .. } | .ArrayGet { .. } => (true, false),
         .IcGetElem { obj, key, .. } => {
             let ok_obj = match val_tv.lookup(obj) {
                 .Some(tv) => tv.prov == .Proven && tv.ty is .WebObj { kind: .Float64Array | .Float32Array | .Uint32Array | .Int32Array | .Uint16Array | .Int16Array | .Uint8Array | .Int8Array },
@@ -187,29 +197,20 @@ priv fn ssa_ta_inst_is_readonly_safe(
                 .Some(tv) => tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64),
                 .None => false,
             }
-            (ok_obj && ok_key, false)
-        },
-        .BinOp { lhs, rhs, tv, .. } => {
-            if tv.prov == .Proven && tv.rc == .Unboxed { return (true, false) }
-            let ok_l = ta_elem_vals.contains(lhs) || match val_tv.lookup(lhs) {
-                .Some(ltv) => ltv.prov == .Proven && (ltv.ty == .I32 || ltv.ty == .F64 || ltv.ty == .Bool),
+            let obj_outside = match def_bb.lookup(obj) {
+                .Some(dbi) => !loop_body_set.contains(dbi),
                 .None => false,
             }
-            let ok_r = ta_elem_vals.contains(rhs) || match val_tv.lookup(rhs) {
-                .Some(rtv) => rtv.prov == .Proven && (rtv.ty == .I32 || rtv.ty == .F64 || rtv.ty == .Bool),
-                .None => false,
-            }
-            (ok_l && ok_r, false)
+            (ok_obj && ok_key && obj_outside, false)
         },
-        .UnaryOp { src, tv, .. } => {
-            if tv.prov == .Proven && tv.rc == .Unboxed { return (true, false) }
-            let ok_s = ta_elem_vals.contains(src) || match val_tv.lookup(src) {
-                .Some(stv) => stv.prov == .Proven && (stv.ty == .I32 || stv.ty == .F64 || stv.ty == .Bool),
-                .None => false,
-            }
-            (ok_s, false)
+        .BinOp { lhs, rhs, .. } => {
+            // Never short-circuit on result `tv`: a Dynamic operand's `valueOf()` can detach buffers.
+            (ssa_ta_val_is_non_obj(lhs, val_tv, ta_elem_vals) && ssa_ta_val_is_non_obj(rhs, val_tv, ta_elem_vals), false)
         },
-        .IntrinsicCall { intrinsic_id, .. } => {
+        .UnaryOp { src, .. } => {
+            (ssa_ta_val_is_non_obj(src, val_tv, ta_elem_vals), false)
+        },
+        .IntrinsicCall { intrinsic_id, args, .. } => {
             if cat is .Some(c) {
                 if intrinsic_by_id(c, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
                     if desc.receiver == "Math" && desc.is_static
@@ -217,7 +218,12 @@ priv fn ssa_ta_inst_is_readonly_safe(
                             || desc.method == "sqrt" || desc.method == "floor" || desc.method == "ceil"
                             || desc.method == "trunc" || desc.method == "round")
                     {
-                        return (true, true)
+                        let args_safe = for a in args {
+                            if !ssa_ta_val_is_non_obj(a, val_tv, ta_elem_vals) {
+                                break false
+                            }
+                        } else { true }
+                        return (args_safe, args_safe)
                     }
                 }
             }
@@ -255,10 +261,10 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
 
     let plan = ssa_ta_hoist_empty()
     let obj_slots: Map<u64, (u16, str, str, str)> = Map.new()
-    let hoisted_pre_seen: Set<u64> = Set.new()
-    // Track `(obj, loop_idx)` for loops that already hoisted `obj` so inner loops
-    // strictly nested inside them reuse the outer preheader snapshot instead of re-checking.
-    let hoisted_in_loops: Vec<(u64, u64)> = []
+    let hoisted_pre_seen: Map<u64, Set<u64>> = Map.new()
+    // Track `(obj, loop_idx, needs_epoch)` for loops that already hoisted `obj` so inner loops
+    // reuse an outer preheader snapshot only when its `proto_epoch` guard is at least as strong.
+    let hoisted_in_loops: Vec<(u64, u64, bool)> = []
     for lpi in 0..loops.len() {
         let lp = loops[lpi]
         if !lp.is_reducible || !lp.has_outside_entry || !cfg.exc_preds[lp.header_idx].is_empty() {
@@ -293,7 +299,7 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
                                 if ta_elem_vals.insert(dst) { tchg = true }
                             }
                         },
-                        .IntrinsicCall { dst, intrinsic_id, .. } => {
+                        .IntrinsicCall { dst, intrinsic_id, args, .. } => {
                             if st.intr_catalog is .Some(c) {
                                 if intrinsic_by_id(c, IntrinsicId { id: intrinsic_id }) is .Some(desc) {
                                     if desc.receiver == "Math" && desc.is_static
@@ -301,7 +307,12 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
                                             || desc.method == "sqrt" || desc.method == "floor" || desc.method == "ceil"
                                             || desc.method == "trunc" || desc.method == "round")
                                     {
-                                        if ta_elem_vals.insert(dst) { tchg = true }
+                                        let args_safe = for a in args {
+                                            if !ssa_ta_val_is_non_obj(a, st.val_tv, ta_elem_vals) {
+                                                break false
+                                            }
+                                        } else { true }
+                                        if args_safe && ta_elem_vals.insert(dst) { tchg = true }
                                     }
                                 }
                             }
@@ -350,7 +361,7 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
             let term = f.blocks[bi].term
             if term is .Invoke { .. } { safe = false; break }
             for inst in f.blocks[bi].insts {
-                let (ok, ne) = ssa_ta_inst_is_readonly_safe(inst, st.val_tv, ta_elem_vals, st.intr_catalog)
+                let (ok, ne) = ssa_ta_inst_is_readonly_safe(inst, st.val_tv, ta_elem_vals, st.intr_catalog, def_bb, lp.body_set)
                 if !ok { safe = false; break }
                 if ne { needs_epoch = true }
                 if inst is .IcGetElem { obj, .. } {
@@ -382,16 +393,18 @@ pub fn ssa_analyze_ta_hoists(f: SsaFunc, st: SsaEmitFnState) -> SsaTaHoistPlan {
                 },
             }
             let covered_by_outer = for hl in hoisted_in_loops {
-                if hl.0 == obj && loops[hl.1].body_set.contains(pre_bi) {
+                if hl.0 == obj && loops[hl.1].body_set.contains(pre_bi) && (!needs_epoch || hl.2) {
                     break true
                 }
             } else { false }
-            let pkey = pre_bi * 1000000u64 + obj
-            if !covered_by_outer && hoisted_pre_seen.insert(pkey) {
+            let pre_set = hoisted_pre_seen.lookup(pre_bi) ?? Set.new()
+            let pre_is_new = pre_set.insert(obj)
+            hoisted_pre_seen.insert(pre_bi, move pre_set)
+            if !covered_by_outer && pre_is_new {
                 let list = plan.pre_hoists.lookup(pre_bi) ?? []
                 list.push((obj, kc, needs_epoch))
                 plan.pre_hoists.insert(pre_bi, move list)
-                hoisted_in_loops.push((obj, lpi))
+                hoisted_in_loops.push((obj, lpi, needs_epoch))
             }
             for bi in lp.body_idxs {
                 let blist = plan.active_by_bb.lookup(bi) ?? []
@@ -479,6 +492,7 @@ priv fn ssa_emit_ic_get_elem_hoisted(
     ok_slot: str,
     dp_slot: str,
     ln_slot: str,
+    inv_ok_slots: Vec<str>,
 ) {
     let kty = ssa_val_ty(st, key)
     let kn = ssa_ir_val_name(key)
@@ -530,6 +544,15 @@ priv fn ssa_emit_ic_get_elem_hoisted(
     ssa_ir_br(mut out, arm_lbl)
     let (fv, fend) = ssa_emit_ta_get_arm(mut out, kc, dp_v, i6, seq, j_lbl)
     ssa_ir_label(mut out, m_lbl); st.cur_lbl = m_lbl.clone()
+    // Invalidate all active hoisted slots on the cold OOB/slow path in case a
+    // prototype getter detaches an ArrayBuffer during `aot_rt_op(6)`.
+    if inv_ok_slots.is_empty() {
+        ssa_ir_store(mut out, "i1", "false", ok_slot)
+    } else {
+        for slot in inv_ok_slots {
+            ssa_ir_store(mut out, "i1", "false", slot)
+        }
+    }
     let obj_i64 = ssa_box_val(mut out, mut st, obj)
     let key_i64 = ssa_box_val(mut out, mut st, key)
     let mv = ssa_emit_rt_op(mut out, mut st, 6u32, obj_i64, key_i64, "0", "null")
@@ -541,11 +564,11 @@ priv fn ssa_emit_ic_get_elem_hoisted(
     ssa_assign_i64(mut out, mut st, dst, dst_ty, mg)
 }
 
-priv fn ssa_emit_ic_get_elem(mut out: str, mut st: SsaEmitFnState, dst: u64, obj: u64, key: u64, tv: SsaTypedVal, hoisted_ta: Option<(u16, str, str, str)> = .None) {
+priv fn ssa_emit_ic_get_elem(mut out: str, mut st: SsaEmitFnState, dst: u64, obj: u64, key: u64, tv: SsaTypedVal, hoisted_ta: Option<(u16, str, str, str)> = .None, inv_ok_slots: Vec<str> = []) {
     let dst_ty = ssa_record_dst(mut st, dst, tv)
     if st.rep == .NanBox64 {
         if hoisted_ta is .Some((kc, os, ds, ls)) {
-            ssa_emit_ic_get_elem_hoisted(mut out, mut st, dst, obj, key, dst_ty, kc, os, ds, ls)
+            ssa_emit_ic_get_elem_hoisted(mut out, mut st, dst, obj, key, dst_ty, kc, os, ds, ls, inv_ok_slots)
             return
         }
     }
@@ -1710,20 +1733,17 @@ pub fn ssa_emit_inst(mut out: str, mut st: SsaEmitFnState, f: SsaFunc, inst: Ssa
         },
         .IcSet { site_id, obj, name_id, val } => { ssa_emit_ic_set(mut out, mut st, site_id, obj, name_id, val) },
         .IcGetElem { dst, site_id: _, obj, key, tv } => {
-            let hta: Option<(u16, str, str, str)> = match active_tas {
-                .Some(list) => {
-                    let found: Option<(u16, str, str, str)> = .None
-                    for e in list {
-                        if e.0 == obj {
-                            found = .Some((e.1, e.2.clone(), e.3.clone(), e.4.clone()))
-                            break
-                        }
+            let hta: Option<(u16, str, str, str)> = .None
+            let inv_slots: Vec<str> = []
+            if active_tas is .Some(list) {
+                for e in list {
+                    inv_slots.push(e.2.clone())
+                    if e.0 == obj {
+                        hta = .Some((e.1, e.2.clone(), e.3.clone(), e.4.clone()))
                     }
-                    found
-                },
-                .None => .None,
+                }
             }
-            ssa_emit_ic_get_elem(mut out, mut st, dst, obj, key, tv, hta)
+            ssa_emit_ic_get_elem(mut out, mut st, dst, obj, key, tv, hta, inv_slots)
         },
         .IcSetElem { site_id: _, obj, key, val } => { ssa_emit_ic_set_elem(mut out, mut st, obj, key, val) },
         .IcCallMethod { dst, site_id, recv, name_id, args, tv } => { ssa_emit_ic_call_method(mut out, mut st, dst, site_id, recv, name_id, args, tv) },
