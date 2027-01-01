@@ -201,18 +201,17 @@ priv fn c_json_field_tv(kind_tag: u8) -> SsaTypedVal {
         0u8 => SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed },
         1u8 => SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed },
         2u8 => SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed },
-        3u8 => SsaTypedVal { ty: .Str, prov: .Proven, rc: .Owned },
-        _ => SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned },
+        3u8 => SsaTypedVal { ty: .Str, prov: .Proven, rc: .Borrowed },
+        _ => SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Borrowed },
     }
 }
 
-/// Build a compact shape serialization descriptor for `m.shapes[shape_id]`.
-/// Returns `None` if the shape is missing, has an own `toJSON` field, or exceeds limits.
-pub fn opt_codecs_build_json_desc(
+priv fn c_json_build_desc_inner(
     m: SsaModule,
     shape_id: u64,
     desc_id: u32,
     needs_shape_guard: bool,
+    allow_objref: bool,
 ) -> Option<OptJsonShapeDesc> {
     if shape_id >= m.shapes.len() { return .None }
     let sh = m.shapes[shape_id]
@@ -226,8 +225,8 @@ pub fn opt_codecs_build_json_desc(
         if fd.name_id >= m.strings.len() { return .None }
         let fname = m.strings[fd.name_id]
         if fname == "toJSON" { return .None }
-        if fd.kind_tag == 5u8 { return .None }
-        if fd.kind_tag == 4u8 { has_dyn = true }
+        if fd.kind_tag > 5u8 || (!allow_objref && fd.kind_tag == 5u8) { return .None }
+        if fd.kind_tag >= 4u8 { has_dyn = true }
         let key_lit = opt_codecs_escape_json_key(fname) ?? { return .None }
         key_lit.push(":")
         let kbytes = c_str_bytes_copy(key_lit)
@@ -255,6 +254,17 @@ pub fn opt_codecs_build_json_desc(
         needs_proto_guard: true,
         encoded: move encoded,
     })
+}
+
+/// Build a compact shape serialization descriptor for `m.shapes[shape_id]`.
+/// Returns `None` if the shape is missing, has an own `toJSON` field, or exceeds limits.
+pub fn opt_codecs_build_json_desc(
+    m: SsaModule,
+    shape_id: u64,
+    desc_id: u32,
+    needs_shape_guard: bool,
+) -> Option<OptJsonShapeDesc> {
+    c_json_build_desc_inner(m, shape_id, desc_id, needs_shape_guard, false)
 }
 
 // ---- 2. Compile-time RegExp parser & `.rodata` descriptor encoder ----
@@ -782,6 +792,43 @@ priv fn c_json_stringify_arg(
     }
 }
 
+priv fn c_json_calldirect_ret_shape(m: SsaModule, f: SsaFunc, obj: u64) -> Option<u64> {
+    let target_fn: Option<u64> = .None
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .CallDirect { dst, fn_id, .. } && dst == obj {
+                target_fn = .Some(fn_id)
+                break
+            }
+        }
+        if target_fn is .Some(_) { break }
+    }
+    let fid = target_fn ?? { return .None }
+    let callee_idx: Option<u64> = .None
+    for cfi in 0..m.functions.len() {
+        if m.functions[cfi].id == fid { callee_idx = .Some(cfi); break }
+    }
+    let ci = callee_idx ?? { return .None }
+    let cf = m.functions[ci]
+    let new_objs: Map<u64, u64> = Map.new()
+    for b in cf.blocks {
+        for inst in b.insts {
+            if inst is .NewAotObject { dst, shape_id, .. } {
+                new_objs.insert(dst, shape_id)
+            }
+        }
+    }
+    let found: Option<u64> = .None
+    for b in cf.blocks {
+        if b.term is .Ret { val: .Some(rv) } {
+            let sid = new_objs.lookup(rv) ?? { return .None }
+            if found is .Some(prev) && prev != sid { return .None }
+            found = .Some(sid)
+        }
+    }
+    found
+}
+
 priv fn opt_codecs_json_func(
     m: SsaModule,
     mut f: SsaFunc,
@@ -835,8 +882,15 @@ priv fn opt_codecs_json_func(
                             continue
                         }
                     } else if otv.prov == .Hinted {
+                        let guard_sid = c_json_calldirect_ret_shape(m, f, obj) ?? shape_id
+                        let use_objref = guard_sid != shape_id
                         let desc_id = plan.json_shapes.len().to_u32()
-                        if opt_codecs_build_json_desc(m, shape_id, desc_id, true) is .Some(desc) {
+                        let desc_opt = if use_objref {
+                            c_json_build_desc_inner(m, guard_sid, desc_id, true, true)
+                        } else {
+                            opt_codecs_build_json_desc(m, shape_id, desc_id, true)
+                        }
+                        if desc_opt is .Some(desc) {
                             // Cold-guarded diamond for Hinted shapes (preserves sound fallback).
                             let orig_term = f.blocks[bi].term.clone()
                             let unwind_t = f.blocks[bi].unwind_target
@@ -850,7 +904,7 @@ priv fn opt_codecs_json_func(
                             skip_bbs.insert(else_bb)
 
                             let gv = ssa_alloc_val(mut f)
-                            out_insts.push(.TypeGuard { dst: gv, src: obj, kind: .IsShape { shape_id } })
+                            out_insts.push(.TypeGuard { dst: gv, src: obj, kind: .IsShape { shape_id: guard_sid } })
                             f.blocks[bi].insts = out_insts.clone()
                             f.blocks[bi].term = .CondBr {
                                 cond: gv,
@@ -867,21 +921,23 @@ priv fn opt_codecs_json_func(
                                 dst: nobj,
                                 src: obj,
                                 guard: .Some(gv),
-                                tv: SsaTypedVal { ty: .Shape { shape_id }, prov: .Proven, rc: otv.rc },
+                                tv: SsaTypedVal { ty: .Shape { shape_id: guard_sid }, prov: .Proven, rc: otv.rc },
                             })
                             let did_v = ssa_alloc_val(mut f)
                             f.blocks[then_bb].insts.push(.ConstI32 { dst: did_v, val: desc.id.to_i32() })
                             let call_args: Vec<u64> = [did_v, nobj]
-                            for fd in desc.fields {
-                                let fv = ssa_alloc_val(mut f)
-                                f.blocks[then_bb].insts.push(.FieldGet {
-                                    dst: fv,
-                                    obj: nobj,
-                                    shape_id,
-                                    field_idx: fd.field_idx,
-                                    tv: c_json_field_tv(fd.kind_tag),
-                                })
-                                call_args.push(fv)
+                            if !use_objref {
+                                for fd in desc.fields {
+                                    let fv = ssa_alloc_val(mut f)
+                                    f.blocks[then_bb].insts.push(.FieldGet {
+                                        dst: fv,
+                                        obj: nobj,
+                                        shape_id: guard_sid,
+                                        field_idx: fd.field_idx,
+                                        tv: c_json_field_tv(fd.kind_tag),
+                                    })
+                                    call_args.push(fv)
+                                }
                             }
                             f.blocks[then_bb].insts.push(.IntrinsicCall {
                                 dst: fast_dst,
@@ -1937,6 +1993,26 @@ priv fn opt_codecs_str_func(mut f: SsaFunc, mut plan: OptCodecsPlan) {
 
 // ---- Module entrypoints ----
 
+priv fn c_json_collect_nested_shapes(m: SsaModule, mut plan: OptCodecsPlan) {
+    let seen: Set<u64> = Set.new()
+    for jd in plan.json_shapes {
+        seen.insert(jd.shape_id)
+    }
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .NewAotObject { shape_id, .. } && !seen.contains(shape_id) {
+                    seen.insert(shape_id)
+                    let desc_id = plan.json_shapes.len().to_u32()
+                    if c_json_build_desc_inner(m, shape_id, desc_id, true, true) is .Some(desc) {
+                        plan.json_shapes.push(move desc)
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaModule, OptCodecsPlan) {
     let out = m.clone()
     let plan = opt_codecs_empty_plan()
@@ -1961,6 +2037,9 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
         }
         opt_codecs_str_func(mut f, mut plan)
         out.functions[fi] = move f
+    }
+    if json_safe && plan.stats.json_specialized > 0u64 {
+        c_json_collect_nested_shapes(out, mut plan)
     }
     (move out, move plan)
 }
