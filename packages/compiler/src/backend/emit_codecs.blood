@@ -37,6 +37,17 @@ pub fn ssa_emit_codecs_rodata(mut out: str, plan: OptCodecsPlan, body_ir: str) {
             }
         }
     }
+    for jpd in plan.json_parse_descs {
+        if !jpd.encoded.is_empty() {
+            let sym = ".jp_desc."
+            ssa_ir_push_u32(mut sym, jpd.id)
+            let needle = "@"
+            needle.push(sym)
+            if body_ir.contains(needle) {
+                ssa_ir_emit_raw_bytes_const(mut out, sym, jpd.encoded)
+            }
+        }
+    }
     for rx in plan.regexes {
         if !rx.desc_bytes.is_empty() {
             let sym = ".rx_desc."
@@ -48,8 +59,11 @@ pub fn ssa_emit_codecs_rodata(mut out: str, plan: OptCodecsPlan, body_ir: str) {
             }
         }
     }
-    if body_ir.contains("@__jam_json_emit_val(") {
+    if body_ir.contains("@__jam_json_emit_val(") || body_ir.contains("@__jam_json_emit_arena_obj(") {
         ssa_emit_json_helpers(mut out, plan)
+    }
+    if body_ir.contains("@__jam_jp_build_") {
+        ssa_emit_jp_helpers(mut out, plan)
     }
     if body_ir.contains("@.rx_k_idx") {
         ssa_ir_emit_cstr(mut out, ".rx_k_idx", "index")
@@ -326,6 +340,20 @@ priv fn ssa_emit_codec_json_stringify(
         ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
         return
     }
+    // Check multiplexed negative descriptor ID for schema-directed `JSON.parse` (Task 2).
+    if ssa_codec_find_const_i32(f, ssa_codec_unwrap_val(f, args[0])) is .Some(raw_did) && raw_did < 0 {
+        let parse_id = (-(raw_did + 1)).to_u32()
+        if codecs_plan is .Some(cp) {
+            for jpd in cp.json_parse_descs {
+                if jpd.id == parse_id {
+                    ssa_emit_codec_json_parse(mut out, mut st, f, dst, args, dst_ty, jpd)
+                    return
+                }
+            }
+        }
+        ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+        return
+    }
     let shape_opt = ssa_codec_find_json_shape_id(f, st, args)
     let can_fast = false
     if shape_opt is .Some(sid) && sid < st.shapes.len() {
@@ -350,12 +378,13 @@ priv fn ssa_emit_codec_json_stringify(
     let fb_l = ssa_ir_lbl_seq("js_fb_", seq)
     let jn_l = ssa_ir_lbl_seq("js_jn_", seq)
     if !can_fast {
-        let has_nested = if st.rep == .NanBox64 && ssa_val_ty(st, args[1]) == "i64" {
-            match codecs_plan {
-                .Some(cp) => !cp.json_shapes.is_empty(),
-                .None => false,
-            }
-        } else { false }
+        let arg1_ty = ssa_val_ty(st, args[1])
+        let has_plan_shapes = match codecs_plan {
+            .Some(cp) => !cp.json_shapes.is_empty(),
+            .None => false,
+        }
+        let is_arena_ptr = arg1_ty == "ptr" && has_plan_shapes
+        let has_nested = (st.rep == .NanBox64 && arg1_ty == "i64" && has_plan_shapes) || is_arena_ptr
         if !has_nested {
             let raw = ssa_codec_json_fallback(mut out, mut st, args[1], shape_opt)
             let c = ssa_emit_coerce(mut out, mut st, raw, "i64", dst_ty)
@@ -368,8 +397,13 @@ priv fn ssa_emit_codec_json_stringify(
         ssa_ir_label(mut out, ok_l); st.cur_lbl = ok_l
         out.push("  store { ptr, i64, i64 } zeroinitializer, ptr "); out.push(sb_p); out.push(", align 8\n")
         let ev_ok = ssa_next_tmp(mut st, "js_eo")
-        out.push("  "); out.push(ev_ok); out.push(" = call i1 @__jam_json_emit_val(ptr %ctx, ptr "); out.push(sb_p)
-        out.push(", i64 "); out.push(ssa_ir_val_name(args[1])); out.push(", i32 0)\n")
+        if is_arena_ptr {
+            out.push("  "); out.push(ev_ok); out.push(" = call i1 @__jam_json_emit_arena_obj(ptr %ctx, ptr "); out.push(sb_p)
+            out.push(", ptr "); out.push(ssa_ir_val_name(args[1])); out.push(", i32 0)\n")
+        } else {
+            out.push("  "); out.push(ev_ok); out.push(" = call i1 @__jam_json_emit_val(ptr %ctx, ptr "); out.push(sb_p)
+            out.push(", i64 "); out.push(ssa_ir_val_name(args[1])); out.push(", i32 0)\n")
+        }
         let mat_l = ssa_ir_lbl_seq("js_mt_", seq)
         let rfb_l = ssa_ir_lbl_seq("js_rf_", seq)
         ssa_ir_cond_br(mut out, ev_ok, mat_l, rfb_l)
@@ -2839,9 +2873,73 @@ priv fn ssa_sb_emit_charat_append(
     } else {
         ssa_load_ctx_field_inv(mut out, mut st, REQ_CTX_F_PROTO_EPOCH_PTR, "ptr", 8u32)
     }
-    let recv_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(recv), ssa_val_ty(st, recv))
+    let recv_ty = ssa_val_ty(st, recv)
     let a0_ty = ssa_val_ty(st, arg0)
     let a0_nm = ssa_ir_val_name(arg0)
+    // Fast direct path when `recv` is already `{ ptr, i64 }` (str.P.U) — zero per-char JSString boxing!
+    if recv_ty == "{ ptr, i64 }" {
+        let (rp, rl) = ssa_emit_extract_str_parts(mut out, mut st, recv)
+        let r_ok_l = ssa_ir_lbl_seq("sbca_pk_", seq)
+        let r_wr_l = ssa_ir_lbl_seq("sbca_pw_", seq)
+        let r_sl_l = ssa_ir_lbl_seq("sbca_ps_", seq)
+        let r_jn_l = ssa_ir_lbl_seq("sbca_pj_", seq)
+        let idx_v = ""
+        let idx_ok = ""
+        if a0_ty == "i32" {
+            idx_v = a0_nm.clone()
+            idx_ok = ssa_icmp(mut out, mut st, "sbca_pg", "sge", "i32", idx_v, "0")
+        } else if a0_ty == "double" {
+            let fi = ssa_ir_cvt(mut out, mut st, "sbca_pf", "fptosi double", a0_nm, "i32")
+            let bf = ssa_ir_cvt(mut out, mut st, "sbca_pb", "sitofp i32", fi, "double")
+            let ex = ssa_ir_bop(mut out, mut st, "sbca_pe", "fcmp oeq double", bf, a0_nm)
+            let g0 = ssa_icmp(mut out, mut st, "sbca_p0", "sge", "i32", fi, "0")
+            idx_v = fi
+            idx_ok = ssa_ir_and1(mut out, mut st, "sbca_pa", ex, g0)
+        } else {
+            let bv = ssa_emit_box_expr(mut out, mut st, a0_nm, a0_ty)
+            let ihi = ssa_ir_lshr48(mut out, mut st, "sbca_ph", bv)
+            let is_i = ssa_icmp(mut out, mut st, "sbca_pi", "eq", "i64", ihi, "65528")
+            let it = ssa_ir_cvt(mut out, mut st, "sbca_pt", "trunc i64", bv, "i32")
+            let g0 = ssa_icmp(mut out, mut st, "sbca_pz", "sge", "i32", it, "0")
+            idx_v = it
+            idx_ok = ssa_ir_and1(mut out, mut st, "sbca_po", is_i, g0)
+        }
+        let idx64 = ssa_ir_cvt(mut out, mut st, "sbca_p6", "zext i32", idx_v, "i64")
+        let inb = ssa_icmp(mut out, mut st, "sbca_pl", "ult", "i64", idx64, rl)
+        let ok0 = ssa_ir_and1(mut out, mut st, "sbca_pk0", idx_ok, inb)
+        ssa_ir_cond_br(mut out, ok0, r_ok_l, r_sl_l)
+        ssa_ir_label(mut out, r_ok_l); st.cur_lbl = r_ok_l
+        let p8 = ssa_ir_gep_off(mut out, mut st, "sbca_p8", "i8", rp, idx64)
+        let c8 = ssa_ir_load(mut out, mut st, "sbca_c8", "i8", p8)
+        let is_asc = ssa_icmp(mut out, mut st, "sbca_ia", "sge", "i8", c8, "0")
+        ssa_ir_cond_br(mut out, is_asc, r_wr_l, r_sl_l)
+        ssa_ir_label(mut out, r_wr_l); st.cur_lbl = r_wr_l
+        let (buf, cur_l) = ssa_sb_emit_ensure_cap(mut out, mut st, sb_ptr, "1", seq)
+        let dst_p = ssa_ir_gep_off(mut out, mut st, "sbca_dp", "i8", buf, cur_l)
+        out.push("  store i8 "); out.push(c8); out.push(", ptr "); out.push(dst_p); out.push(", align 1\n")
+        let nl = ssa_ir_bop(mut out, mut st, "sbca_nl", "add i64", cur_l, "1")
+        let lp_p = ssa_next_tmp(mut st, "sbca_lp")
+        out.push("  "); out.push(lp_p); out.push(" = getelementptr inbounds { ptr, i64, i64 }, ptr "); out.push(sb_ptr); out.push(", i32 0, i32 1\n")
+        out.push("  store i64 "); out.push(nl); out.push(", ptr "); out.push(lp_p); out.push(", align 8\n")
+        ssa_ir_br(mut out, r_jn_l)
+        ssa_ir_label(mut out, r_sl_l); st.cur_lbl = r_sl_l
+        let recv_b = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(recv), recv_ty)
+        let (name_p, name_l) = ssa_emit_str_const_parts(mut out, mut st, name_id)
+        let argv_p = ssa_next_tmp(mut st, "sbca_av")
+        st.entry_allocas.push("  "); st.entry_allocas.push(argv_p); st.entry_allocas.push(" = alloca [1 x i64], align 8\n")
+        let a0_b = ssa_emit_box_expr(mut out, mut st, a0_nm, a0_ty)
+        out.push("  store i64 "); out.push(a0_b); out.push(", ptr "); out.push(argv_p); out.push(", align 8\n")
+        let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+        let sv = ssa_emit_ic_call_site_raw(mut out, mut st, "sbca_sv", hfn, ssa_ir_u32_str(site_id), recv_b, name_p, name_l, 1u64, argv_p)
+        ssa_emit_exc_check(mut out, mut st)
+        out.push("  call void @__jam_sb_append_jsval(ptr %ctx, ptr "); out.push(sb_ptr)
+        out.push(", i64 "); out.push(sv); out.push(")\n")
+        ssa_emit_exc_check(mut out, mut st)
+        ssa_ir_br(mut out, r_jn_l)
+        ssa_ir_label(mut out, r_jn_l); st.cur_lbl = r_jn_l
+        return
+    }
+    let recv_i64 = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(recv), recv_ty)
     let ep_l = ssa_ir_lbl_seq("sbca_e_", seq)
     let ok_l = ssa_ir_lbl_seq("sbca_o_", seq)
     let idx_l = ssa_ir_lbl_seq("sbca_x_", seq)
@@ -3163,4 +3261,565 @@ priv fn ssa_emit_json_helpers(mut out: str, plan: OptCodecsPlan) {
 
     // Recursive ECMA-262 JSON value emitter (depth cap 32 for cycle/stack safety).
     out.push("define internal i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %val, i32 %depth) #0 {\nentry:\n%hxp = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%hxv = load i32, ptr %hxp, align 4\n%hx = icmp ne i32 %hxv, 0\n%dp = icmp sge i32 %depth, 32\n%bail = or i1 %hx, %dp\nbr i1 %bail, label %fb, label %dt\ndt:\n%tag = lshr i64 %val, 48\n%is_f = icmp ult i64 %tag, 65521\nbr i1 %is_f, label %num_f, label %c_i\nnum_f:\n%ex = and i64 %val, 9218868437227405312\n%nf = icmp eq i64 %ex, 9218868437227405312\nbr i1 %nf, label %emit_n, label %f_fin\nf_fin:\n%fv = bitcast i64 %val to double\n%iz = fcmp oeq double %fv, 0.0\nbr i1 %iz, label %emit_z, label %f_nz\nemit_z:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_zero, i64 1)\nret i1 true\nf_nz:\n%ge_s = fcmp oge double %fv, -9007199254740992.0\n%le_s = fcmp ole double %fv, 9007199254740992.0\n%in_s = and i1 %ge_s, %le_s\nbr i1 %in_s, label %f_ic, label %f_slow\nf_ic:\n%fi = fptosi double %fv to i64\n%fbk = sitofp i64 %fi to double\n%feq = fcmp oeq double %fbk, %fv\nbr i1 %feq, label %f_ie, label %f_slow\nf_ie:\ncall void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %fi)\nret i1 true\nf_slow:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 4\n%fn = load ptr, ptr %fp, align 8\ncall void %fn(ptr %ar, double %fv, ptr %op, ptr %ol)\n%sp = load ptr, ptr %op, align 8\n%sl = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %sp, i64 %sl)\nret i1 true\nc_i:\n%is_i = icmp eq i64 %tag, 65528\nbr i1 %is_i, label %emit_i, label %c_b\nemit_i:\n%i32 = trunc i64 %val to i32\n%i64 = sext i32 %i32 to i64\ncall void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %i64)\nret i1 true\nc_b:\n%is_b = icmp eq i64 %tag, 65529\nbr i1 %is_b, label %emit_b, label %c_n\nemit_b:\n%bt = trunc i64 %val to i1\n%bp = select i1 %bt, ptr @.jl_true, ptr @.jl_false\n%bl = select i1 %bt, i64 4, i64 5\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %bp, i64 %bl)\nret i1 true\nc_n:\n%is_n = icmp eq i64 %tag, 65530\nbr i1 %is_n, label %emit_n, label %c_s\nemit_n:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_null, i64 4)\nret i1 true\nc_s:\n%is_s = icmp eq i64 %tag, 65523\nbr i1 %is_s, label %emit_s, label %c_o\nemit_s:\n%sr = call i1 @__jam_json_emit_str(ptr %ctx, ptr %sb, i64 %val)\nret i1 %sr\nc_o:\n%is_o = icmp eq i64 %tag, 65527\nbr i1 %is_o, label %obj, label %fb\nobj:\n%mp = and i64 %val, 281474976710655\n%p = inttoptr i64 %mp to ptr\n%flp = getelementptr inbounds i8, ptr %p, i64 16\n%fl = load i8, ptr %flp, align 1\n%exo = and i8 %fl, 8\n%nx = icmp eq i8 %exo, 0\n%shp = getelementptr inbounds i8, ptr %p, i64 24\n%sh = load ptr, ptr %shp, align 8\n%shn = icmp ne ptr %sh, null\n%ok0 = and i1 %nx, %shn\nbr i1 %ok0, label %obj_k, label %fb\nobj_k:\n%cip = getelementptr inbounds i8, ptr %p, i64 18\n%ci = load i16, ptr %cip, align 2\n%ia = icmp eq i16 %ci, 2\n%fa = and i8 %fl, 16\n%ifa = icmp ne i8 %fa, 0\n%darr = and i1 %ia, %ifa\nbr i1 %darr, label %arr, label %plain\narr:\n%pcp = getelementptr inbounds i8, ptr %sh, i64 32\n%pc = load i32, ptr %pcp, align 4\n%pc1 = icmp eq i32 %pc, 1\n%prp = getelementptr inbounds i8, ptr %p, i64 32\n%pr = load ptr, ptr %prp, align 8\n%prn = icmp ne ptr %pr, null\n%ao0 = and i1 %pc1, %prn\nbr i1 %ao0, label %arr_l, label %fb\narr_l:\n%ctp = getelementptr inbounds i8, ptr %p, i64 64\n%ct = load i32, ptr %ctp, align 4\n%c6 = zext i32 %ct to i64\n%el = or i64 %c6, -2251799813685248\n%p0 = load i64, ptr %pr, align 8\n%lq = icmp eq i64 %p0, %el\nbr i1 %lq, label %arr_b, label %fb\narr_b:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_lb, i64 1)\n%hne = icmp ugt i32 %ct, 0\nbr i1 %hne, label %arr_v, label %arr_dn\narr_v:\n%vlp = getelementptr inbounds i8, ptr %p, i64 56\n%vl = load ptr, ptr %vlp, align 8\n%vln = icmp ne ptr %vl, null\nbr i1 %vln, label %arr_p, label %fb\narr_p:\n%nd = add i32 %depth, 1\nbr label %arr_lp\narr_lp:\n%ai = phi i32 [ 0, %arr_p ], [ %ani, %arr_nx ]\n%an0 = icmp ne i32 %ai, 0\nbr i1 %an0, label %arr_cm, label %arr_el\narr_cm:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_cm, i64 1)\nbr label %arr_el\narr_el:\n%ai6 = zext i32 %ai to i64\n%aep = getelementptr inbounds i64, ptr %vl, i64 %ai6\n%aev = load i64, ptr %aep, align 8\n%aet = lshr i64 %aev, 48\n%ah = icmp eq i64 %aet, 65532\n%au = icmp eq i64 %aet, 65531\n%as = icmp eq i64 %aet, 65522\n%an1 = or i1 %ah, %au\n%an2 = or i1 %an1, %as\nbr i1 %an2, label %arr_nu, label %arr_ev\narr_nu:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_null, i64 4)\nbr label %arr_nx\narr_ev:\n%aok = call i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %aev, i32 %nd)\nbr i1 %aok, label %arr_nx, label %fb\narr_nx:\n%ani = add i32 %ai, 1\n%amo = icmp ult i32 %ani, %ct\nbr i1 %amo, label %arr_lp, label %arr_dn\narr_dn:\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_rb, i64 1)\nret i1 true\nplain:\n%po = call i1 @__jam_json_emit_obj(ptr %ctx, ptr %sb, i64 %val, ptr %sh, i32 %depth)\nret i1 %po\nfb:\nret i1 false\n}\n\n")
+
+    // Inline narrow-ASCII raw (ptr, len) JSON string escaper (zero QuickJS boxing).
+    out.push("define internal i1 @__jam_json_emit_raw_str(ptr %ctx, ptr %sb, ptr %src, i64 %sl) #0 {\nentry:\n%lim = icmp ule i64 %sl, 2796202\nbr i1 %lim, label %p1_i, label %fb\np1_i:\n%nz = icmp ne i64 %sl, 0\nbr i1 %nz, label %p1, label %cap\np1:\n%i = phi i64 [ 0, %p1_i ], [ %ni, %p1_ok ]\n%ex = phi i64 [ 0, %p1_i ], [ %nex, %p1_ok ]\n%cp = getelementptr inbounds i8, ptr %src, i64 %i\n%b = load i8, ptr %cp, align 1\n%asc = icmp sge i8 %b, 0\nbr i1 %asc, label %p1_ok, label %fb\np1_ok:\n%q = icmp eq i8 %b, 34\n%bs = icmp eq i8 %b, 92\n%c0 = icmp ult i8 %b, 32\n%es0 = or i1 %q, %bs\n%es = or i1 %es0, %c0\n%b8 = icmp eq i8 %b, 8\n%b12 = icmp eq i8 %b, 12\n%b10 = icmp eq i8 %b, 10\n%b13 = icmp eq i8 %b, 13\n%b9 = icmp eq i8 %b, 9\n%s1 = or i1 %es0, %b8\n%s2 = or i1 %s1, %b12\n%s3 = or i1 %s2, %b10\n%s4 = or i1 %s3, %b13\n%sh = or i1 %s4, %b9\n%ea = select i1 %sh, i64 1, i64 5\n%ad = select i1 %es, i64 %ea, i64 0\n%nex = add i64 %ex, %ad\n%ni = add i64 %i, 1\n%mo = icmp ult i64 %ni, %sl\nbr i1 %mo, label %p1, label %cap\ncap:\n%ext = phi i64 [ 0, %p1_i ], [ %nex, %p1_ok ]\n%t0 = add i64 %sl, %ext\n%tot = add i64 %t0, 2\n%bp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 0\n%lp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 1\n%cp_p = getelementptr inbounds { ptr, i64, i64 }, ptr %sb, i32 0, i32 2\n%clen = load i64, ptr %lp_p, align 8\n%ccap = load i64, ptr %cp_p, align 8\n%o0 = icmp ule i64 %clen, %ccap\n%rm = sub i64 %ccap, %clen\n%o1 = icmp ule i64 %tot, %rm\n%ft = and i1 %o0, %o1\n%fe = call i1 @llvm.expect.i1(i1 %ft, i1 true)\nbr i1 %fe, label %wr, label %gr\ngr:\n%gok = call i1 @__jam_sb_grow(ptr %ctx, ptr %sb, i64 %tot)\nbr i1 %gok, label %wr, label %fb\nwr:\n%buf = load ptr, ptr %bp_p, align 8\n%q0p = getelementptr inbounds i8, ptr %buf, i64 %clen\nstore i8 34, ptr %q0p, align 1\n%wp0 = add i64 %clen, 1\n%no_ex = icmp eq i64 %ext, 0\n%has_b = icmp ne i64 %sl, 0\nbr i1 %has_b, label %disp, label %end\ndisp:\nbr i1 %no_ex, label %cl, label %fb\ncl:\n%ci = phi i64 [ 0, %disp ], [ %cni, %cl ]\n%csp = getelementptr inbounds i8, ptr %src, i64 %ci\n%cb = load i8, ptr %csp, align 1\n%cdo = add i64 %wp0, %ci\n%cdp = getelementptr inbounds i8, ptr %buf, i64 %cdo\nstore i8 %cb, ptr %cdp, align 1\n%cni = add i64 %ci, 1\n%cm = icmp ult i64 %cni, %sl\nbr i1 %cm, label %cl, label %end\nend:\n%nl = add i64 %clen, %tot\n%q1o = sub i64 %nl, 1\n%q1p = getelementptr inbounds i8, ptr %buf, i64 %q1o\nstore i8 34, ptr %q1p, align 1\nstore i64 %nl, ptr %lp_p, align 8\nret i1 true\nfb:\n%op = alloca ptr, align 8\n%ol = alloca i64, align 8\n%ap = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 0\n%ar = load ptr, ptr %ap, align 8, !invariant.load !{}\n%api_p = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 1\n%api = load ptr, ptr %api_p, align 8, !invariant.load !{}\n%fp = getelementptr inbounds %JamHostApi, ptr %api, i32 0, i32 6\n%fn = load ptr, ptr %fp, align 8\n%rc = call i32 %fn(ptr %ar, ptr %src, i64 %sl, ptr %op, ptr %ol)\n%rok = icmp eq i32 %rc, 0\nbr i1 %rok, label %fok, label %ffail\nfok:\n%ep = load ptr, ptr %op, align 8\n%el = load i64, ptr %ol, align 8\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %ep, i64 %el)\nret i1 true\nffail:\nret i1 false\n}\n\n")
+
+    // Direct Tier-2 `.RequestArena` struct JSON serializer (`[u32 shape_id, u32 0]` + `+8 + fd.offset`).
+    out.push("define internal i1 @__jam_json_emit_arena_obj(ptr %ctx, ptr %sb, ptr %obj, i32 %depth) #0 {\nentry:\n%hxp = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n%hxv = load i32, ptr %hxp, align 4\n%hx = icmp ne i32 %hxv, 0\n%dp = icmp sge i32 %depth, 32\n%np = icmp eq ptr %obj, null\n%b0 = or i1 %hx, %dp\n%bail = or i1 %b0, %np\nbr i1 %bail, label %fb, label %disp\ndisp:\n%sid = load i32, ptr %obj, align 4\n%em = alloca i1, align 1\nstore i1 false, ptr %em, align 1\n%nd = add i32 %depth, 1\nswitch i32 %sid, label %fb [\n")
+    for ui in 0..uniq.len() {
+        let jd = plan.json_shapes[uniq[ui]]
+        let sid_s = ssa_ir_u64_str(jd.shape_id)
+        out.push("  i32 "); out.push(sid_s); out.push(", label %as_"); out.push(sid_s); out.push("\n")
+    }
+    out.push("]\n")
+    for ui in 0..uniq.len() {
+        let jd = plan.json_shapes[uniq[ui]]
+        let sid_s = ssa_ir_u64_str(jd.shape_id)
+        out.push("as_"); out.push(sid_s); out.push(":\n")
+        for fi in 0..jd.fields.len() {
+            let tag = ssa_ir_u64_str(jd.shape_id)
+            tag.push("_")
+            ssa_ir_push_u64(mut tag, fi)
+            let klen_s = ssa_ir_u64_str(jd.fields[fi].key_lit.len())
+            let kt = jd.fields[fi].kind_tag
+            out.push("%afp_"); out.push(tag); out.push(" = getelementptr inbounds i8, ptr %obj, i64 ")
+            ssa_ir_push_u32(mut out, 8u32 + jd.fields[fi].offset)
+            out.push("\n")
+            if kt == 4u8 {
+                out.push("%afv_"); out.push(tag); out.push(" = load i64, ptr %afp_"); out.push(tag); out.push(", align 8\n")
+                out.push("%aft_"); out.push(tag); out.push(" = lshr i64 %afv_"); out.push(tag); out.push(", 48\n")
+                out.push("%asu_"); out.push(tag); out.push(" = icmp eq i64 %aft_"); out.push(tag); out.push(", 65531\n")
+                out.push("%ass_"); out.push(tag); out.push(" = icmp eq i64 %aft_"); out.push(tag); out.push(", 65522\n")
+                out.push("%ask_"); out.push(tag); out.push(" = or i1 %asu_"); out.push(tag); out.push(", %ass_"); out.push(tag); out.push("\n")
+                out.push("br i1 %ask_"); out.push(tag); out.push(", label %anx_"); out.push(tag); out.push(", label %afe_"); out.push(tag); out.push("\n")
+            } else {
+                out.push("br label %afe_"); out.push(tag); out.push("\n")
+            }
+            out.push("afe_"); out.push(tag); out.push(":\n%ahe_"); out.push(tag); out.push(" = load i1, ptr %em, align 1\n")
+            out.push("%asep_"); out.push(tag); out.push(" = select i1 %ahe_"); out.push(tag); out.push(", ptr @.jl_cm, ptr @.jl_lc\n")
+            out.push("call void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %asep_"); out.push(tag); out.push(", i64 1)\nstore i1 true, ptr %em, align 1\n")
+            out.push("call void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jk_"); out.push(tag); out.push(", i64 "); out.push(klen_s); out.push(")\n")
+            if kt == 0u8 {
+                out.push("%abv_"); out.push(tag); out.push(" = load i1, ptr %afp_"); out.push(tag); out.push(", align 1\n")
+                out.push("%abp_"); out.push(tag); out.push(" = select i1 %abv_"); out.push(tag); out.push(", ptr @.jl_true, ptr @.jl_false\n")
+                out.push("%abl_"); out.push(tag); out.push(" = select i1 %abv_"); out.push(tag); out.push(", i64 4, i64 5\n")
+                out.push("call void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr %abp_"); out.push(tag); out.push(", i64 %abl_"); out.push(tag); out.push(")\n")
+                out.push("br label %anx_"); out.push(tag); out.push("\n")
+            } else if kt == 1u8 {
+                out.push("%aiv_"); out.push(tag); out.push(" = load i32, ptr %afp_"); out.push(tag); out.push(", align 4\n")
+                out.push("%ai6_"); out.push(tag); out.push(" = sext i32 %aiv_"); out.push(tag); out.push(" to i64\n")
+                out.push("call void @__jam_json_emit_i64(ptr %ctx, ptr %sb, i64 %ai6_"); out.push(tag); out.push(")\n")
+                out.push("br label %anx_"); out.push(tag); out.push("\n")
+            } else if kt == 2u8 {
+                out.push("%adv_"); out.push(tag); out.push(" = load double, ptr %afp_"); out.push(tag); out.push(", align 8\n")
+                out.push("%adb_"); out.push(tag); out.push(" = bitcast double %adv_"); out.push(tag); out.push(" to i64\n")
+                out.push("%adk_"); out.push(tag); out.push(" = call i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %adb_"); out.push(tag); out.push(", i32 %nd)\n")
+                out.push("br i1 %adk_"); out.push(tag); out.push(", label %anx_"); out.push(tag); out.push(", label %fb\n")
+            } else if kt == 3u8 {
+                out.push("%asp_"); out.push(tag); out.push(" = load ptr, ptr %afp_"); out.push(tag); out.push(", align 8\n")
+                out.push("%aslp_"); out.push(tag); out.push(" = getelementptr inbounds i8, ptr %afp_"); out.push(tag); out.push(", i64 8\n")
+                out.push("%asl_"); out.push(tag); out.push(" = load i64, ptr %aslp_"); out.push(tag); out.push(", align 8\n")
+                out.push("%asok_"); out.push(tag); out.push(" = call i1 @__jam_json_emit_raw_str(ptr %ctx, ptr %sb, ptr %asp_"); out.push(tag); out.push(", i64 %asl_"); out.push(tag); out.push(")\n")
+                out.push("br i1 %asok_"); out.push(tag); out.push(", label %anx_"); out.push(tag); out.push(", label %fb\n")
+            } else if kt == 5u8 {
+                out.push("%aop_"); out.push(tag); out.push(" = load ptr, ptr %afp_"); out.push(tag); out.push(", align 8\n")
+                out.push("%aok_"); out.push(tag); out.push(" = call i1 @__jam_json_emit_arena_obj(ptr %ctx, ptr %sb, ptr %aop_"); out.push(tag); out.push(", i32 %nd)\n")
+                out.push("br i1 %aok_"); out.push(tag); out.push(", label %anx_"); out.push(tag); out.push(", label %fb\n")
+            } else {
+                out.push("%aok_"); out.push(tag); out.push(" = call i1 @__jam_json_emit_val(ptr %ctx, ptr %sb, i64 %afv_"); out.push(tag); out.push(", i32 %nd)\n")
+                out.push("br i1 %aok_"); out.push(tag); out.push(", label %anx_"); out.push(tag); out.push(", label %fb\n")
+            }
+            out.push("anx_"); out.push(tag); out.push(":\n")
+        }
+        out.push("%aef_"); out.push(sid_s); out.push(" = load i1, ptr %em, align 1\nbr i1 %aef_"); out.push(sid_s); out.push(", label %acl_"); out.push(sid_s); out.push(", label %aoe_"); out.push(sid_s); out.push("\n")
+        out.push("aoe_"); out.push(sid_s); out.push(":\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_lc, i64 1)\nbr label %acl_"); out.push(sid_s); out.push("\n")
+        out.push("acl_"); out.push(sid_s); out.push(":\ncall void @__jam_sb_append_bytes(ptr %ctx, ptr %sb, ptr @.jl_rc, i64 1)\nret i1 true\n")
+    }
+    out.push("fb:\nret i1 false\n}\n\n")
+}
+
+// ---- Schema-directed pure-Blood `JSON.parse` -> Tier-2 `JamArena` emitter (Task 2) ----
+
+priv fn ssa_jp_slot_name(parse_id: u32, slot: u32) -> str {
+    let nm = "%jp_p_"
+    ssa_ir_push_u32(mut nm, parse_id)
+    nm.push("_")
+    ssa_ir_push_u32(mut nm, slot)
+    nm
+}
+
+priv fn ssa_jp_ensure_slots(mut st: SsaEmitFnState, jpd: OptJsonParseDesc) {
+    let n = if jpd.num_slots > 0u32 { jpd.num_slots } else { 1u32 }
+    for si in 0u32..n {
+        let nm = ssa_jp_slot_name(jpd.id, si)
+        let needle = nm.clone()
+        needle.push(" =")
+        if !st.entry_allocas.contains(needle) {
+            st.entry_allocas.push("  ")
+            st.entry_allocas.push(nm)
+            st.entry_allocas.push(" = alloca ptr, align 8\n  store ptr null, ptr ")
+            st.entry_allocas.push(nm)
+            st.entry_allocas.push(", align 8\n")
+        }
+    }
+}
+
+priv fn ssa_jp_qjs_parse_fallback(mut out: str, mut st: SsaEmitFnState, arg_v: u64) -> str {
+    let arg_b = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(arg_v), ssa_val_ty(st, arg_v))
+    let j_obj = ssa_emit_global_get_name(mut out, mut st, "JSON")
+    let (mp, ml) = ssa_emit_extra_str_parts(st, "parse")
+    let argv_p = ssa_ir_alloca_align(mut out, mut st, "jpfb_a", "i64, align 8")
+    ssa_ir_store(mut out, "i64", arg_b, argv_p)
+    let hfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_CALL_METHOD)
+    let sid = ssa_emit_alloc_ic_site(mut st)
+    let r = ssa_emit_ic_call_site_raw(mut out, mut st, "jpfb_r", hfn, sid, j_obj, mp, ml, 1u64, argv_p)
+    ssa_emit_exc_check(mut out, mut st)
+    r
+}
+
+priv fn ssa_jp_box_f64(mut out: str, mut st: SsaEmitFnState, fv: str) -> str {
+    let bits = ssa_ir_cvt(mut out, mut st, "jpf_b", "bitcast double", fv, "i64")
+    let is_nan = ssa_ir_bop(mut out, mut st, "jpf_n", "fcmp uno double", fv, fv)
+    ssa_ir_sel(mut out, mut st, "jpf_s", is_nan, "i64", "9221120237041090560", bits)
+}
+
+priv fn ssa_jp_box_i32(mut out: str, mut st: SsaEmitFnState, iv: str) -> str {
+    let z = ssa_ir_cvt(mut out, mut st, "jpi_z", "zext i32", iv, "i64")
+    ssa_ir_bop(mut out, mut st, "jpi_b", "or i64", z, "-2251799813685248")
+}
+
+priv fn ssa_emit_codec_json_parse(
+    mut out: str,
+    mut st: SsaEmitFnState,
+    f: SsaFunc,
+    dst: u64,
+    args: [u64],
+    dst_ty: str,
+    jpd: OptJsonParseDesc,
+) {
+    ssa_jp_ensure_slots(mut st, jpd)
+    let seq = st.tmp_seq; st.tmp_seq += 1
+
+    // Read op (`args.len() >= 3`): `[neg_id, read_op_id, parent_obj, (idx_arg)]`.
+    if args.len() >= 3u64 {
+        let rid = ssa_codec_find_const_i32(f, ssa_codec_unwrap_val(f, args[1])) ?? -1
+        if rid < 0 || rid.to_u64() >= jpd.read_ops.len() {
+            ssa_emit_assign_from(mut out, mut st, dst, dst_ty, ssa_llvm_zero(dst_ty))
+            return
+        }
+        let rop = jpd.read_ops[rid.to_u64()]
+        let pslot = ssa_jp_slot_name(jpd.id, rop.parent_slot)
+        let fast_l = ssa_ir_lbl_seq("jpr_f_", seq)
+        let fb_l = ssa_ir_lbl_seq("jpr_b_", seq)
+        let jn_l = ssa_ir_lbl_seq("jpr_j_", seq)
+        let pp = ssa_ir_load(mut out, mut st, "jpr_pp", "ptr", pslot)
+        let is_fast = ssa_icmp_ne_ptr(mut out, mut st, "jpr_ok", pp, "null")
+        let is_fe = ssa_expect_i1(mut out, mut st, "jpr_fe", is_fast, true)
+        ssa_ir_cond_br(mut out, is_fe, fast_l, fb_l)
+
+        ssa_ir_label(mut out, fast_l); st.cur_lbl = fast_l
+        let fast_v = ssa_valrep_undef(st.rep)
+        let oob_end = ""
+        if rop.step_kind == 0u8 { // field_get
+            let fp = ssa_gep_i8(mut out, mut st, "jpr_fp", pp, ssa_ir_u32_str(rop.arena_off))
+            if rop.val_kind == CODEC_JP_T_BOOL {
+                let bv = ssa_ir_load(mut out, mut st, "jpr_bv", "i1", fp)
+                let nb = ssa_ir_sel(mut out, mut st, "jpr_bs", bv, "i64", "-1970324836974591", "-1970324836974592")
+                fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+            } else if rop.val_kind == CODEC_JP_T_I32 {
+                let iv = ssa_ir_load(mut out, mut st, "jpr_iv", "i32", fp)
+                let nb = ssa_jp_box_i32(mut out, mut st, iv)
+                fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+            } else if rop.val_kind == CODEC_JP_T_F64 {
+                let fv = ssa_ir_load(mut out, mut st, "jpr_fv", "double", fp)
+                let nb = ssa_jp_box_f64(mut out, mut st, fv)
+                fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+            } else if rop.val_kind == CODEC_JP_T_STR {
+                let sp = ssa_ir_load(mut out, mut st, "jpr_sp", "ptr", fp)
+                let slp = ssa_gep_i8(mut out, mut st, "jpr_slp", fp, "8")
+                let sl = ssa_ir_load(mut out, mut st, "jpr_sl", "i64", slp)
+                if dst_ty == "{ ptr, i64 }" {
+                    fast_v = ssa_ir_insert_str(mut out, mut st, "jpr_st", sp, sl)
+                } else {
+                    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
+                    let bx = ssa_ir_call_ctx_str(mut out, mut st, "jpr_sb", bfn, sp, sl)
+                    fast_v = ssa_emit_coerce(mut out, mut st, bx, "i64", dst_ty)
+                }
+            } else { // obj or arr -> store ptr in dst_slot
+                let cp = ssa_ir_load(mut out, mut st, "jpr_cp", "ptr", fp)
+                let dslot = ssa_jp_slot_name(jpd.id, rop.dst_slot)
+                ssa_ir_store(mut out, "ptr", cp, dslot)
+                fast_v = ssa_llvm_zero(dst_ty)
+            }
+        } else if rop.step_kind == 1u8 { // arr_len
+            let lp = ssa_gep_i8(mut out, mut st, "jpr_lp", pp, "8")
+            let ln = ssa_ir_load(mut out, mut st, "jpr_ln", "i64", lp)
+            let l32 = ssa_ir_cvt(mut out, mut st, "jpr_l3", "trunc i64", ln, "i32")
+            let nb = ssa_jp_box_i32(mut out, mut st, l32)
+            fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+        } else { // arr_elem
+            let dp = ssa_ir_load(mut out, mut st, "jpr_dp", "ptr", pp)
+            let lp = ssa_gep_i8(mut out, mut st, "jpr_ap", pp, "8")
+            let ln = ssa_ir_load(mut out, mut st, "jpr_al", "i64", lp)
+            let idx_i64 = "0"
+            let idx_ok = "false"
+            if args.len() >= 4u64 {
+                let kt = ssa_val_ty(st, args[3])
+                let kn = ssa_ir_val_name(args[3])
+                if kt == "i32" {
+                    let g0 = ssa_icmp(mut out, mut st, "jpe_g0", "sge", "i32", kn, "0")
+                    idx_i64 = ssa_ir_cvt(mut out, mut st, "jpe_i6", "zext i32", kn, "i64")
+                    idx_ok = g0
+                } else if kt == "double" {
+                    let g0 = ssa_ir_bop(mut out, mut st, "jpe_fg", "fcmp oge double", kn, "0.0")
+                    let lt = ssa_ir_bop(mut out, mut st, "jpe_fl", "fcmp ole double", kn, "2147483647.0")
+                    let rg = ssa_ir_and1(mut out, mut st, "jpe_rg", g0, lt)
+                    let fi = ssa_ir_cvt(mut out, mut st, "jpe_fi", "fptosi double", kn, "i64")
+                    let bf = ssa_ir_cvt(mut out, mut st, "jpe_bf", "sitofp i64", fi, "double")
+                    let ex = ssa_ir_bop(mut out, mut st, "jpe_ex", "fcmp oeq double", bf, kn)
+                    idx_i64 = fi
+                    idx_ok = ssa_ir_and1(mut out, mut st, "jpe_ok", rg, ex)
+                } else {
+                    let kb = ssa_emit_box_expr(mut out, mut st, kn, kt)
+                    let hi = ssa_ir_lshr48(mut out, mut st, "jpe_kh", kb)
+                    let is_i = ssa_icmp(mut out, mut st, "jpe_ki", "eq", "i64", hi, "65528")
+                    let is_f = ssa_icmp(mut out, mut st, "jpe_kf", "ult", "i64", hi, "65521")
+                    let iv = ssa_ir_cvt(mut out, mut st, "jpe_iv", "trunc i64", kb, "i32")
+                    let ig0 = ssa_icmp(mut out, mut st, "jpe_ig", "sge", "i32", iv, "0")
+                    let iz6 = ssa_ir_cvt(mut out, mut st, "jpe_z6", "zext i32", iv, "i64")
+                    let ik = ssa_ir_and1(mut out, mut st, "jpe_ik", is_i, ig0)
+                    let fd = ssa_ir_cvt(mut out, mut st, "jpe_fd", "bitcast i64", kb, "double")
+                    let fg0 = ssa_ir_bop(mut out, mut st, "jpe_dg", "fcmp oge double", fd, "0.0")
+                    let flt = ssa_ir_bop(mut out, mut st, "jpe_dl", "fcmp ole double", fd, "2147483647.0")
+                    let frg = ssa_ir_and1(mut out, mut st, "jpe_dr", fg0, flt)
+                    let fi6 = ssa_ir_cvt(mut out, mut st, "jpe_di", "fptosi double", fd, "i64")
+                    let fbk = ssa_ir_cvt(mut out, mut st, "jpe_db", "sitofp i64", fi6, "double")
+                    let fex = ssa_ir_bop(mut out, mut st, "jpe_dx", "fcmp oeq double", fbk, fd)
+                    let fk0 = ssa_ir_and1(mut out, mut st, "jpe_d0", frg, fex)
+                    let fk = ssa_ir_and1(mut out, mut st, "jpe_dk", is_f, fk0)
+                    idx_i64 = ssa_ir_sel(mut out, mut st, "jpe_mx", is_i, "i64", iz6, fi6)
+                    idx_ok = ssa_ir_bop(mut out, mut st, "jpe_ok", "or i1", ik, fk)
+                }
+            }
+            let inb = ssa_icmp(mut out, mut st, "jpe_ib", "ult", "i64", idx_i64, ln)
+            let ok_el = ssa_ir_and1(mut out, mut st, "jpe_eo", idx_ok, inb)
+            let eo_e = ssa_expect_i1(mut out, mut st, "jpe_ee", ok_el, true)
+            let el_l = ssa_ir_lbl_seq("jpe_l_", seq)
+            let oob_l = ssa_ir_lbl_seq("jpe_o_", seq)
+            ssa_ir_cond_br(mut out, eo_e, el_l, oob_l)
+            ssa_ir_label(mut out, oob_l); st.cur_lbl = oob_l
+            if rop.dst_slot > 0u32 {
+                let dslot = ssa_jp_slot_name(jpd.id, rop.dst_slot)
+                ssa_ir_store(mut out, "ptr", "null", dslot)
+            }
+            oob_end = st.cur_lbl.clone()
+            ssa_ir_br(mut out, jn_l)
+            ssa_ir_label(mut out, el_l); st.cur_lbl = el_l
+            if rop.val_kind == CODEC_JP_T_OBJ {
+                let off = ssa_ir_bop(mut out, mut st, "jpe_of", "shl i64", idx_i64, "3")
+                let ep = ssa_gep_i8(mut out, mut st, "jpe_ep", dp, off)
+                let cp = ssa_ir_load(mut out, mut st, "jpe_cp", "ptr", ep)
+                let dslot = ssa_jp_slot_name(jpd.id, rop.dst_slot)
+                ssa_ir_store(mut out, "ptr", cp, dslot)
+                fast_v = ssa_llvm_zero(dst_ty)
+            } else if rop.val_kind == CODEC_JP_T_I32 {
+                let off = ssa_ir_bop(mut out, mut st, "jpe_of", "shl i64", idx_i64, "2")
+                let ep = ssa_gep_i8(mut out, mut st, "jpe_ep", dp, off)
+                let iv = ssa_ir_load(mut out, mut st, "jpe_ev", "i32", ep)
+                let nb = ssa_jp_box_i32(mut out, mut st, iv)
+                fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+            } else if rop.val_kind == CODEC_JP_T_F64 {
+                let off = ssa_ir_bop(mut out, mut st, "jpe_of", "shl i64", idx_i64, "3")
+                let ep = ssa_gep_i8(mut out, mut st, "jpe_ep", dp, off)
+                let fv = ssa_ir_load(mut out, mut st, "jpe_ev", "double", ep)
+                let nb = ssa_jp_box_f64(mut out, mut st, fv)
+                fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+            } else if rop.val_kind == CODEC_JP_T_BOOL {
+                let ep = ssa_gep_i8(mut out, mut st, "jpe_ep", dp, idx_i64)
+                let bv = ssa_ir_load(mut out, mut st, "jpe_ev", "i1", ep)
+                let nb = ssa_ir_sel(mut out, mut st, "jpe_bs", bv, "i64", "-1970324836974591", "-1970324836974592")
+                fast_v = ssa_emit_coerce(mut out, mut st, nb, "i64", dst_ty)
+            } else { // str
+                let off = ssa_ir_bop(mut out, mut st, "jpe_of", "shl i64", idx_i64, "4")
+                let ep = ssa_gep_i8(mut out, mut st, "jpe_ep", dp, off)
+                let sp = ssa_ir_load(mut out, mut st, "jpe_sp", "ptr", ep)
+                let slp = ssa_gep_i8(mut out, mut st, "jpe_sp8", ep, "8")
+                let sl = ssa_ir_load(mut out, mut st, "jpe_sl", "i64", slp)
+                if dst_ty == "{ ptr, i64 }" {
+                    fast_v = ssa_ir_insert_str(mut out, mut st, "jpe_st", sp, sl)
+                } else {
+                    let bfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_QJS_BOX_STR)
+                    let bx = ssa_ir_call_ctx_str(mut out, mut st, "jpe_sb", bfn, sp, sl)
+                    fast_v = ssa_emit_coerce(mut out, mut st, bx, "i64", dst_ty)
+                }
+            }
+        }
+        let fast_end = st.cur_lbl.clone()
+        ssa_ir_br(mut out, jn_l)
+
+        ssa_ir_label(mut out, fb_l); st.cur_lbl = fb_l
+        if rop.dst_slot > 0u32 {
+            let dslot = ssa_jp_slot_name(jpd.id, rop.dst_slot)
+            ssa_ir_store(mut out, "ptr", "null", dslot)
+        }
+        let fb_raw = ssa_valrep_undef(st.rep)
+        let pobj_b = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(args[2]), ssa_val_ty(st, args[2]))
+        if rop.is_elem && args.len() >= 4u64 {
+            let kb = ssa_emit_box_expr(mut out, mut st, ssa_ir_val_name(args[3]), ssa_val_ty(st, args[3]))
+            fb_raw = ssa_emit_rt_op(mut out, mut st, 6u32, pobj_b, kb, "0", "null")
+            ssa_emit_exc_check(mut out, mut st)
+        } else {
+            let (np, nl) = ssa_emit_str_const_parts(mut out, mut st, rop.name_id)
+            let gfn = ssa_load_api_fn(mut out, mut st, HOST_API_F_AOT_IC_GET)
+            let sid = ssa_emit_alloc_ic_site(mut st)
+            fb_raw = ssa_ir_call_ic_get(mut out, mut st, "jpr_fb", gfn, sid, pobj_b, np, nl)
+            ssa_emit_exc_check(mut out, mut st)
+        }
+        let fb_v = ssa_emit_coerce(mut out, mut st, fb_raw, "i64", dst_ty)
+        let fb_end = st.cur_lbl.clone()
+        ssa_ir_br(mut out, jn_l)
+
+        ssa_ir_label(mut out, jn_l); st.cur_lbl = jn_l
+        if !oob_end.is_empty() {
+            let un_v = ssa_llvm_zero(dst_ty)
+            ssa_ir_assign_t(mut out, ssa_ir_val_name(dst), "phi ")
+            out.push(dst_ty); out.push(" [ ")
+            out.push(fast_v); out.push(", %"); out.push(fast_end); out.push(" ], [ ")
+            out.push(un_v); out.push(", %"); out.push(oob_end); out.push(" ], [ ")
+            out.push(fb_v); out.push(", %"); out.push(fb_end); out.push(" ]\n")
+        } else {
+            ssa_ir_phi2_dst(mut out, dst, dst_ty, fast_v, fast_end, fb_v, fb_end)
+        }
+        return
+    }
+
+    // Parse site (`args.len() == 2`): `[neg_id, json_str]`.
+    let root_slot = ssa_jp_slot_name(jpd.id, 0u32)
+    let ok_l = ssa_ir_lbl_seq("jp_ok_", seq)
+    let call_l = ssa_ir_lbl_seq("jp_cl_", seq)
+    let bld_l = ssa_ir_lbl_seq("jp_bd_", seq)
+    let fb_l = ssa_ir_lbl_seq("jp_fb_", seq)
+    let jn_l = ssa_ir_lbl_seq("jp_jn_", seq)
+
+    ssa_codec_proto_guard(mut out, mut st, seq, ok_l, fb_l)
+    ssa_ir_label(mut out, ok_l); st.cur_lbl = ok_l
+    let (sp, sl) = ssa_emit_try_url_str_parts(mut out, mut st, args[1], fb_l)
+    ssa_ir_br(mut out, call_l)
+    ssa_ir_label(mut out, call_l); st.cur_lbl = call_l
+    let sym = "@.jp_desc."
+    ssa_ir_push_u32(mut sym, jpd.id)
+    let dlen = ssa_ir_u64_str(jpd.encoded.len())
+    let (opp, olp) = ssa_emit_out_str_allocs(mut out, mut st)
+    let rc = ssa_emit_call_web_aot_op(mut out, mut st, "jp_rc", "65", "0.0", sp, sl, sym, dlen, "null", "0", opp, olp)
+    let is_ok = ssa_icmp(mut out, mut st, "jp_is1", "eq", "i32", rc, "1")
+    let is_oke = ssa_expect_i1(mut out, mut st, "jp_e1", is_ok, true)
+    ssa_ir_cond_br(mut out, is_oke, bld_l, fb_l)
+
+    ssa_ir_label(mut out, bld_l); st.cur_lbl = bld_l
+    let blob_p = ssa_ir_load(mut out, mut st, "jp_bp", "ptr", opp)
+    let blob_l = ssa_ir_load(mut out, mut st, "jp_bl", "i64", olp)
+    let bfn_nm = "@__jam_jp_build_"
+    ssa_ir_push_u32(mut bfn_nm, jpd.id)
+    bfn_nm.push("_")
+    ssa_ir_push_u32(mut bfn_nm, jpd.root_shape_idx.to_u32())
+    let root_p = ssa_next_tmp(mut st, "jp_rp")
+    out.push("  "); out.push(root_p); out.push(" = call ptr "); out.push(bfn_nm)
+    out.push("(ptr %ctx, ptr "); out.push(blob_p); out.push(", i64 "); out.push(blob_l); out.push(", i32 0, i32 0)\n")
+    let rn_ok = ssa_icmp_ne_ptr(mut out, mut st, "jp_rn", root_p, "null")
+    let rn_e = ssa_expect_i1(mut out, mut st, "jp_re", rn_ok, true)
+    let ok2_l = ssa_ir_lbl_seq("jp_o2_", seq)
+    ssa_ir_cond_br(mut out, rn_e, ok2_l, fb_l)
+
+    ssa_ir_label(mut out, ok2_l); st.cur_lbl = ok2_l
+    ssa_ir_store(mut out, "ptr", root_p, root_slot)
+    let fast_v = ssa_llvm_zero(dst_ty)
+    let fast_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+
+    ssa_ir_label(mut out, fb_l); st.cur_lbl = fb_l
+    // Clear exception if `web_aot_op(65)` hit arena OOM (`rc < 0`).
+    let hx_p = ssa_next_tmp(mut st, "jp_hxp")
+    out.push("  "); out.push(hx_p); out.push(" = getelementptr inbounds %JamRequestCtx, ptr %ctx, i32 0, i32 25\n")
+    let hx_v = ssa_ir_load(mut out, mut st, "jp_hxv", "i32", hx_p)
+    let is_hx = ssa_icmp(mut out, mut st, "jp_hx", "ne", "i32", hx_v, "0")
+    let cl_l = ssa_ir_lbl_seq("jp_cx_", seq)
+    let f2_l = ssa_ir_lbl_seq("jp_f2_", seq)
+    ssa_ir_cond_br(mut out, is_hx, cl_l, f2_l)
+    ssa_ir_label(mut out, cl_l); st.cur_lbl = cl_l
+    ssa_emit_clear_exc(mut out, mut st)
+    ssa_ir_br(mut out, f2_l)
+    ssa_ir_label(mut out, f2_l); st.cur_lbl = f2_l
+    ssa_ir_store(mut out, "ptr", "null", root_slot)
+    let fb_raw = ssa_jp_qjs_parse_fallback(mut out, mut st, args[1])
+    let fb_v = ssa_emit_coerce(mut out, mut st, fb_raw, "i64", dst_ty)
+    let fb_end = st.cur_lbl.clone()
+    ssa_ir_br(mut out, jn_l)
+
+    ssa_ir_label(mut out, jn_l); st.cur_lbl = jn_l
+    ssa_ir_phi2_dst(mut out, dst, dst_ty, fast_v, fast_end, fb_v, fb_end)
+}
+
+priv fn ssa_emit_jp_helpers(mut out: str, plan: OptCodecsPlan) {
+    for jpd in plan.json_parse_descs {
+        for si in 0..jpd.shapes.len() {
+            let sh = jpd.shapes[si]
+            let fn_nm = "@__jam_jp_build_"
+            ssa_ir_push_u32(mut fn_nm, jpd.id)
+            fn_nm.push("_")
+            ssa_ir_push_u64(mut fn_nm, si)
+            out.push("define internal ptr "); out.push(fn_nm)
+            out.push("(ptr %ctx, ptr %blob, i64 %blen, i32 %off32, i32 %depth) #0 {\nentry:\n")
+            out.push("%dp = icmp sge i32 %depth, 32\n%off = zext i32 %off32 to i64\n")
+            let hdr_need = ssa_ir_u64_str(8 + sh.fields.len() * 8)
+            out.push("%b0 = icmp ugt i64 %off, %blen\n%rm = sub i64 %blen, %off\n%b1 = icmp ult i64 %rm, "); out.push(hdr_need)
+            out.push("\n%e0 = or i1 %dp, %b0\n%e1 = or i1 %e0, %b1\nbr i1 %e1, label %fail, label %alloc\nalloc:\n")
+            let obj_sz = ssa_ir_u32_str(sh.byte_size)
+            out.push("%obj = call ptr @__jam_arena_bump_alloc(ptr %ctx, i64 "); out.push(obj_sz); out.push(")\n")
+            out.push("%aok = icmp ne ptr %obj, null\nbr i1 %aok, label %hdr, label %fail\nhdr:\n")
+            out.push("store i32 "); ssa_ir_push_u32(mut out, sh.shape_id); out.push(", ptr %obj, align 4\n")
+            out.push("%flp = getelementptr inbounds i8, ptr %obj, i64 4\nstore i32 0, ptr %flp, align 4\n")
+            out.push("%nd = add i32 %depth, 1\n")
+            for fi in 0..sh.fields.len() {
+                let fld = sh.fields[fi]
+                let ftag = ssa_ir_u64_str(fi)
+                let src_off = ssa_ir_u64_str(8 + fi * 8)
+                let dst_off = ssa_ir_u32_str(fld.arena_off)
+                out.push("%sp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %blob, i64 %off\n")
+                out.push("%sf_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %sp_"); out.push(ftag); out.push(", i64 "); out.push(src_off); out.push("\n")
+                out.push("%df_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %obj, i64 "); out.push(dst_off); out.push("\n")
+                if fld.kind == CODEC_JP_T_BOOL {
+                    out.push("%bv_"); out.push(ftag); out.push(" = load i8, ptr %sf_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("%bi_"); out.push(ftag); out.push(" = icmp ne i8 %bv_"); out.push(ftag); out.push(", 0\n")
+                    out.push("store i1 %bi_"); out.push(ftag); out.push(", ptr %df_"); out.push(ftag); out.push(", align 1\n")
+                } else if fld.kind == CODEC_JP_T_I32 {
+                    out.push("%iv_"); out.push(ftag); out.push(" = load i32, ptr %sf_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("store i32 %iv_"); out.push(ftag); out.push(", ptr %df_"); out.push(ftag); out.push(", align 4\n")
+                } else if fld.kind == CODEC_JP_T_F64 {
+                    out.push("%fv_"); out.push(ftag); out.push(" = load double, ptr %sf_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("store double %fv_"); out.push(ftag); out.push(", ptr %df_"); out.push(ftag); out.push(", align 8\n")
+                } else if fld.kind == CODEC_JP_T_STR {
+                    out.push("%so32_"); out.push(ftag); out.push(" = load i32, ptr %sf_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("%slp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %sf_"); out.push(ftag); out.push(", i64 4\n")
+                    out.push("%sl32_"); out.push(ftag); out.push(" = load i32, ptr %slp_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("%so_"); out.push(ftag); out.push(" = zext i32 %so32_"); out.push(ftag); out.push(" to i64\n")
+                    out.push("%sl_"); out.push(ftag); out.push(" = zext i32 %sl32_"); out.push(ftag); out.push(" to i64\n")
+                    out.push("%sb0_"); out.push(ftag); out.push(" = icmp ule i64 %so_"); out.push(ftag); out.push(", %blen\n")
+                    out.push("%srm_"); out.push(ftag); out.push(" = sub i64 %blen, %so_"); out.push(ftag); out.push("\n")
+                    out.push("%sb1_"); out.push(ftag); out.push(" = icmp ule i64 %sl_"); out.push(ftag); out.push(", %srm_"); out.push(ftag); out.push("\n")
+                    out.push("%sok_"); out.push(ftag); out.push(" = and i1 %sb0_"); out.push(ftag); out.push(", %sb1_"); out.push(ftag); out.push("\n")
+                    out.push("br i1 %sok_"); out.push(ftag); out.push(", label %sw_"); out.push(ftag); out.push(", label %fail\nsw_"); out.push(ftag); out.push(":\n")
+                    out.push("%sptr_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %blob, i64 %so_"); out.push(ftag); out.push("\n")
+                    out.push("store ptr %sptr_"); out.push(ftag); out.push(", ptr %df_"); out.push(ftag); out.push(", align 8\n")
+                    out.push("%dlp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %df_"); out.push(ftag); out.push(", i64 8\n")
+                    out.push("store i64 %sl_"); out.push(ftag); out.push(", ptr %dlp_"); out.push(ftag); out.push(", align 8\n")
+                } else if fld.kind == CODEC_JP_T_OBJ {
+                    let cfn = "@__jam_jp_build_"
+                    ssa_ir_push_u32(mut cfn, jpd.id)
+                    cfn.push("_")
+                    ssa_ir_push_u32(mut cfn, fld.sub_id.to_u32())
+                    out.push("%co_"); out.push(ftag); out.push(" = load i32, ptr %sf_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("%cp_"); out.push(ftag); out.push(" = call ptr "); out.push(cfn)
+                    out.push("(ptr %ctx, ptr %blob, i64 %blen, i32 %co_"); out.push(ftag); out.push(", i32 %nd)\n")
+                    out.push("%cok_"); out.push(ftag); out.push(" = icmp ne ptr %cp_"); out.push(ftag); out.push(", null\n")
+                    out.push("br i1 %cok_"); out.push(ftag); out.push(", label %cw_"); out.push(ftag); out.push(", label %fail\ncw_"); out.push(ftag); out.push(":\n")
+                    out.push("store ptr %cp_"); out.push(ftag); out.push(", ptr %df_"); out.push(ftag); out.push(", align 8\n")
+                } else { // CODEC_JP_T_ARR
+                    let is_st = (fld.sub_id & CODEC_JP_FLAG_STRUCT_ARR) != 0u16
+                    let ekind = if is_st { CODEC_JP_T_OBJ } else { (fld.sub_id & 0xFFu16).to_u8() }
+                    let elem_sz: u64 = if ekind == CODEC_JP_T_BOOL { 1 }
+                        else if ekind == CODEC_JP_T_I32 { 4 }
+                        else if ekind == CODEC_JP_T_STR { 16 }
+                        else { 8 }
+                    out.push("%ao32_"); out.push(ftag); out.push(" = load i32, ptr %sf_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("%acp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %sf_"); out.push(ftag); out.push(", i64 4\n")
+                    out.push("%ac32_"); out.push(ftag); out.push(" = load i32, ptr %acp_"); out.push(ftag); out.push(", align 1\n")
+                    out.push("%ao_"); out.push(ftag); out.push(" = zext i32 %ao32_"); out.push(ftag); out.push(" to i64\n")
+                    out.push("%ac_"); out.push(ftag); out.push(" = zext i32 %ac32_"); out.push(ftag); out.push(" to i64\n")
+                    out.push("%al0_"); out.push(ftag); out.push(" = icmp ule i64 %ao_"); out.push(ftag); out.push(", %blen\n")
+                    out.push("%al1_"); out.push(ftag); out.push(" = icmp ule i64 %ac_"); out.push(ftag); out.push(", 1048576\n")
+                    out.push("%arm_"); out.push(ftag); out.push(" = sub i64 %blen, %ao_"); out.push(ftag); out.push("\n")
+                    out.push("%anb0_"); out.push(ftag); out.push(" = shl i64 %ac_"); out.push(ftag); out.push(", 3\n")
+                    out.push("%anb_"); out.push(ftag); out.push(" = add i64 %anb0_"); out.push(ftag); out.push(", 8\n")
+                    out.push("%al2_"); out.push(ftag); out.push(" = icmp ule i64 %anb_"); out.push(ftag); out.push(", %arm_"); out.push(ftag); out.push("\n")
+                    out.push("%aa0_"); out.push(ftag); out.push(" = and i1 %al0_"); out.push(ftag); out.push(", %al1_"); out.push(ftag); out.push("\n")
+                    out.push("%aa1_"); out.push(ftag); out.push(" = and i1 %aa0_"); out.push(ftag); out.push(", %al2_"); out.push(ftag); out.push("\n")
+                    out.push("br i1 %aa1_"); out.push(ftag); out.push(", label %aa_"); out.push(ftag); out.push(", label %fail\naa_"); out.push(ftag); out.push(":\n")
+                    out.push("%ah_"); out.push(ftag); out.push(" = call ptr @__jam_arena_bump_alloc(ptr %ctx, i64 24)\n")
+                    out.push("%aho_"); out.push(ftag); out.push(" = icmp ne ptr %ah_"); out.push(ftag); out.push(", null\n")
+                    out.push("br i1 %aho_"); out.push(ftag); out.push(", label %ad_"); out.push(ftag); out.push(", label %fail\nad_"); out.push(ftag); out.push(":\n")
+                    out.push("%anz_"); out.push(ftag); out.push(" = icmp ne i64 %ac_"); out.push(ftag); out.push(", 0\n")
+                    out.push("br i1 %anz_"); out.push(ftag); out.push(", label %am_"); out.push(ftag); out.push(", label %az_"); out.push(ftag); out.push("\n")
+                    out.push("az_"); out.push(ftag); out.push(":\nstore ptr null, ptr %ah_"); out.push(ftag); out.push(", align 8\nbr label %af_"); out.push(ftag); out.push("\n")
+                    out.push("am_"); out.push(ftag); out.push(":\n%asz_"); out.push(ftag); out.push(" = mul i64 %ac_"); out.push(ftag); out.push(", "); ssa_ir_push_u64(mut out, elem_sz); out.push("\n")
+                    out.push("%adp_"); out.push(ftag); out.push(" = call ptr @__jam_arena_bump_alloc(ptr %ctx, i64 %asz_"); out.push(ftag); out.push(")\n")
+                    out.push("%ado_"); out.push(ftag); out.push(" = icmp ne ptr %adp_"); out.push(ftag); out.push(", null\n")
+                    out.push("br i1 %ado_"); out.push(ftag); out.push(", label %al_"); out.push(ftag); out.push(", label %fail\n")
+                    out.push("al_"); out.push(ftag); out.push(":\n%ai_"); out.push(ftag); out.push(" = phi i64 [ 0, %am_"); out.push(ftag); out.push(" ], [ %ani_"); out.push(ftag); out.push(", %an_"); out.push(ftag); out.push(" ]\n")
+                    out.push("%aeo0_"); out.push(ftag); out.push(" = shl i64 %ai_"); out.push(ftag); out.push(", 3\n")
+                    out.push("%aeo1_"); out.push(ftag); out.push(" = add i64 %ao_"); out.push(ftag); out.push(", 8\n")
+                    out.push("%aeo_"); out.push(ftag); out.push(" = add i64 %aeo1_"); out.push(ftag); out.push(", %aeo0_"); out.push(ftag); out.push("\n")
+                    out.push("%aep_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %blob, i64 %aeo_"); out.push(ftag); out.push("\n")
+                    if ekind == CODEC_JP_T_OBJ {
+                        let efn = "@__jam_jp_build_"
+                        ssa_ir_push_u32(mut efn, jpd.id)
+                        efn.push("_")
+                        ssa_ir_push_u32(mut efn, (fld.sub_id & 0x7FFFu16).to_u32())
+                        out.push("%eco_"); out.push(ftag); out.push(" = load i32, ptr %aep_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("%ecp_"); out.push(ftag); out.push(" = call ptr "); out.push(efn)
+                        out.push("(ptr %ctx, ptr %blob, i64 %blen, i32 %eco_"); out.push(ftag); out.push(", i32 %nd)\n")
+                        out.push("%ecok_"); out.push(ftag); out.push(" = icmp ne ptr %ecp_"); out.push(ftag); out.push(", null\n")
+                        out.push("br i1 %ecok_"); out.push(ftag); out.push(", label %aw_"); out.push(ftag); out.push(", label %fail\naw_"); out.push(ftag); out.push(":\n")
+                        out.push("%edp_"); out.push(ftag); out.push(" = getelementptr inbounds ptr, ptr %adp_"); out.push(ftag); out.push(", i64 %ai_"); out.push(ftag); out.push("\n")
+                        out.push("store ptr %ecp_"); out.push(ftag); out.push(", ptr %edp_"); out.push(ftag); out.push(", align 8\n")
+                        out.push("br label %an_"); out.push(ftag); out.push("\n")
+                    } else if ekind == CODEC_JP_T_STR {
+                        out.push("%eso32_"); out.push(ftag); out.push(" = load i32, ptr %aep_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("%eslp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %aep_"); out.push(ftag); out.push(", i64 4\n")
+                        out.push("%esl32_"); out.push(ftag); out.push(" = load i32, ptr %eslp_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("%eso_"); out.push(ftag); out.push(" = zext i32 %eso32_"); out.push(ftag); out.push(" to i64\n")
+                        out.push("%esl_"); out.push(ftag); out.push(" = zext i32 %esl32_"); out.push(ftag); out.push(" to i64\n")
+                        out.push("%esb0_"); out.push(ftag); out.push(" = icmp ule i64 %eso_"); out.push(ftag); out.push(", %blen\n")
+                        out.push("%esrm_"); out.push(ftag); out.push(" = sub i64 %blen, %eso_"); out.push(ftag); out.push("\n")
+                        out.push("%esb1_"); out.push(ftag); out.push(" = icmp ule i64 %esl_"); out.push(ftag); out.push(", %esrm_"); out.push(ftag); out.push("\n")
+                        out.push("%esok_"); out.push(ftag); out.push(" = and i1 %esb0_"); out.push(ftag); out.push(", %esb1_"); out.push(ftag); out.push("\n")
+                        out.push("br i1 %esok_"); out.push(ftag); out.push(", label %aw_"); out.push(ftag); out.push(", label %fail\naw_"); out.push(ftag); out.push(":\n")
+                        out.push("%espt_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %blob, i64 %eso_"); out.push(ftag); out.push("\n")
+                        out.push("%edo_"); out.push(ftag); out.push(" = shl i64 %ai_"); out.push(ftag); out.push(", 4\n")
+                        out.push("%edp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %adp_"); out.push(ftag); out.push(", i64 %edo_"); out.push(ftag); out.push("\n")
+                        out.push("store ptr %espt_"); out.push(ftag); out.push(", ptr %edp_"); out.push(ftag); out.push(", align 8\n")
+                        out.push("%edp8_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %edp_"); out.push(ftag); out.push(", i64 8\n")
+                        out.push("store i64 %esl_"); out.push(ftag); out.push(", ptr %edp8_"); out.push(ftag); out.push(", align 8\n")
+                        out.push("br label %an_"); out.push(ftag); out.push("\n")
+                    } else if ekind == CODEC_JP_T_I32 {
+                        out.push("%eiv_"); out.push(ftag); out.push(" = load i32, ptr %aep_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("%edp_"); out.push(ftag); out.push(" = getelementptr inbounds i32, ptr %adp_"); out.push(ftag); out.push(", i64 %ai_"); out.push(ftag); out.push("\n")
+                        out.push("store i32 %eiv_"); out.push(ftag); out.push(", ptr %edp_"); out.push(ftag); out.push(", align 4\n")
+                        out.push("br label %an_"); out.push(ftag); out.push("\n")
+                    } else if ekind == CODEC_JP_T_F64 {
+                        out.push("%efv_"); out.push(ftag); out.push(" = load double, ptr %aep_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("%edp_"); out.push(ftag); out.push(" = getelementptr inbounds double, ptr %adp_"); out.push(ftag); out.push(", i64 %ai_"); out.push(ftag); out.push("\n")
+                        out.push("store double %efv_"); out.push(ftag); out.push(", ptr %edp_"); out.push(ftag); out.push(", align 8\n")
+                        out.push("br label %an_"); out.push(ftag); out.push("\n")
+                    } else { // bool
+                        out.push("%ebv_"); out.push(ftag); out.push(" = load i8, ptr %aep_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("%ebi_"); out.push(ftag); out.push(" = icmp ne i8 %ebv_"); out.push(ftag); out.push(", 0\n")
+                        out.push("%edp_"); out.push(ftag); out.push(" = getelementptr inbounds i8, ptr %adp_"); out.push(ftag); out.push(", i64 %ai_"); out.push(ftag); out.push("\n")
+                        out.push("store i1 %ebi_"); out.push(ftag); out.push(", ptr %edp_"); out.push(ftag); out.push(", align 1\n")
+                        out.push("br label %an_"); out.push(ftag); out.push("\n")
+                    }
+                    out.push("an_"); out.push(ftag); out.push(":\n%ani_"); out.push(ftag); out.push(" = add i64 %ai_"); out.push(ftag); out.push(", 1\n")
+                    out.push("%amo_"); out.push(ftag); out.push(" = icmp ult i64 %ani_"); out.push(ftag); out.push(", %ac_"); out.push(ftag); out.push("\n")
+                    out.push("br i1 %amo_"); out.push(ftag); out.push(", label %al_"); out.push(ftag); out.push(", label %as_"); out.push(ftag); out.push("\n")
+                    out.push("as_"); out.push(ftag); out.push(":\nstore ptr %adp_"); out.push(ftag); out.push(", ptr %ah_"); out.push(ftag); out.push(", align 8\nbr label %af_"); out.push(ftag); out.push("\n")
+                    out.push("af_"); out.push(ftag); out.push(":\n%ahlp_"); out.push(ftag); out.push(" = getelementptr inbounds %JamArray, ptr %ah_"); out.push(ftag); out.push(", i32 0, i32 1\n")
+                    out.push("store i64 %ac_"); out.push(ftag); out.push(", ptr %ahlp_"); out.push(ftag); out.push(", align 8\n")
+                    out.push("%ahcp_"); out.push(ftag); out.push(" = getelementptr inbounds %JamArray, ptr %ah_"); out.push(ftag); out.push(", i32 0, i32 2\n")
+                    out.push("store i64 %ac_"); out.push(ftag); out.push(", ptr %ahcp_"); out.push(ftag); out.push(", align 8\n")
+                    out.push("store ptr %ah_"); out.push(ftag); out.push(", ptr %df_"); out.push(ftag); out.push(", align 8\n")
+                }
+            }
+            out.push("ret ptr %obj\nfail:\nret ptr null\n}\n\n")
+        }
+    }
 }

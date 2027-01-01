@@ -1179,3 +1179,545 @@ pub fn jam_web_aot_json_stringify_shape(
     if overflow { return WEB_RC_BUF_TOO_SMALL }
     WEB_RC_OK
 }
+
+// ---- Strict RFC-8259 schema-directed JSON.parse -> flat relocatable binary blob ----
+// Dispatched via `jam_web_aot_op(65, ...)` — zero C edits, zero ABI changes.
+// Returns `1` on exact schema match, `0` on fail-closed fallback (never throws via `run_blood_web_op`),
+// and `WEB_RC_BUF_TOO_SMALL` (`-2`) with `out_len[0] = needed` when `out` must grow.
+
+pub const JP_MAGIC0: u8 = 0x4Au8 // 'J'
+pub const JP_MAGIC1: u8 = 0x50u8 // 'P'
+pub const JP_VERSION: u8 = 1u8
+pub const JP_MAX_DEPTH: u64 = 32
+pub const JP_MAX_SHAPES: u64 = 256
+pub const JP_MAX_FIELDS: u64 = 64
+
+pub const JP_T_BOOL: u8 = 0u8
+pub const JP_T_I32: u8 = 1u8
+pub const JP_T_F64: u8 = 2u8
+pub const JP_T_STR: u8 = 3u8
+pub const JP_T_ARR: u8 = 4u8
+pub const JP_T_OBJ: u8 = 5u8
+pub const JP_T_STRUCT: u8 = 6u8
+
+priv const JP_FLAG_STRUCT_ARR: u16 = 0x8000u16
+
+priv struct JpSchemaRef {
+    root_kind: u8
+    root_id: u16
+    num_shapes: u64
+    shape_offs: [u64; 64]
+}
+
+priv struct JpWriter {
+    cursor: u64
+    overflow: bool
+    oom: bool
+}
+
+priv fn jp_read_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1].to_u32() << 8)
+        | (bs[off + 2].to_u32() << 16)
+        | (bs[off + 3].to_u32() << 24)
+}
+
+priv fn jp_put_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    out[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn jp_put_u64_le(mut out: [u8], off: u64, v: u64) {
+    jp_put_u32_le(mut out, off, (v & 0xFFFFFFFFu64).to_u32())
+    jp_put_u32_le(mut out, off + 4, (v >> 32).to_u32())
+}
+
+priv fn jp_reserve(mut w: JpWriter, n: u64) -> Option<u64> {
+    if n > JSON_MAX_BYTES || w.cursor > JSON_MAX_BYTES - n {
+        w.oom = true
+        return .None
+    }
+    let start = w.cursor
+    let next = start + n
+    w.cursor = next
+    .Some(start)
+}
+
+priv fn jp_write_slot_u64(mut w: JpWriter, mut out: [u8], off: u64, lo: u32, hi: u32) {
+    if w.overflow || off > out.len() || out.len() - off < 8 {
+        w.overflow = true
+        return
+    }
+    jp_put_u32_le(mut out, off, lo)
+    jp_put_u32_le(mut out, off + 4, hi)
+}
+
+priv fn jp_write_slot_f64(mut w: JpWriter, mut out: [u8], off: u64, v: f64) {
+    if w.overflow || off > out.len() || out.len() - off < 8 {
+        w.overflow = true
+        return
+    }
+    jp_put_u64_le(mut out, off, std.f64.to_bits(v))
+}
+
+priv fn jp_write_byte(mut w: JpWriter, mut out: [u8], b: u8) -> bool {
+    let off = jp_reserve(mut w, 1) ?? { return false }
+    if !w.overflow && off < out.len() {
+        out[off] = b
+    } else {
+        w.overflow = true
+    }
+    true
+}
+
+priv fn jp_write_bytes_range(mut w: JpWriter, mut out: [u8], src: [u8], s: u64, e: u64) -> bool {
+    if e <= s { return true }
+    let len = e - s
+    let off = jp_reserve(mut w, len) ?? { return false }
+    if !w.overflow && off <= out.len() && len <= out.len() - off {
+        let i: u64 = 0
+        while i + 8 <= len {
+            out[off + i] = src[s + i]
+            out[off + i + 1] = src[s + i + 1]
+            out[off + i + 2] = src[s + i + 2]
+            out[off + i + 3] = src[s + i + 3]
+            out[off + i + 4] = src[s + i + 4]
+            out[off + i + 5] = src[s + i + 5]
+            out[off + i + 6] = src[s + i + 6]
+            out[off + i + 7] = src[s + i + 7]
+            i += 8
+        }
+        while i < len {
+            out[off + i] = src[s + i]
+            i += 1
+        }
+    } else {
+        w.overflow = true
+    }
+    true
+}
+
+priv fn jp_parse_schema(desc: [u8]) -> Option<JpSchemaRef> {
+    if desc.len() < 8 { return .None }
+    if desc[0] != JP_MAGIC0 || desc[1] != JP_MAGIC1 || desc[2] != JP_VERSION { return .None }
+    let root_kind = desc[3]
+    let root_id = j_read_u16_le(desc, 4)
+    let num_shapes = j_read_u16_le(desc, 6).to_u64()
+    if num_shapes == 0 || num_shapes > 64 || num_shapes > JP_MAX_SHAPES { return .None }
+    let shape_offs: [u64; 64] = [0; 64]
+    let pos: u64 = 8
+    for si in 0..num_shapes {
+        if desc.len() - pos < 8 { return .None }
+        shape_offs[si] = pos
+        let nfields = j_read_u16_le(desc, pos + 4).to_u64()
+        pos += 8
+        if nfields > JP_MAX_FIELDS { return .None }
+        for _ in 0..nfields {
+            if desc.len() - pos < 6 { return .None }
+            let kind = desc[pos]
+            let sub_id = j_read_u16_le(desc, pos + 2)
+            let klen = j_read_u16_le(desc, pos + 4).to_u64()
+            pos += 6
+            if kind > JP_T_OBJ || klen > 1024 || klen > desc.len() - pos { return .None }
+            if kind == JP_T_OBJ && sub_id.to_u64() >= num_shapes { return .None }
+            if kind == JP_T_ARR {
+                if (sub_id & JP_FLAG_STRUCT_ARR) != 0u16 {
+                    if (sub_id & 0x7FFFu16).to_u64() >= num_shapes { return .None }
+                } else if sub_id > 3u16 {
+                    return .None
+                }
+            }
+            for ki in 0..klen {
+                let kb = desc[pos + ki]
+                if kb < 0x20u8 || kb >= 0x80u8 || kb == 34u8 || kb == 92u8 { return .None }
+            }
+            pos += klen
+        }
+    }
+    if pos != desc.len() { return .None }
+    if root_kind == JP_T_STRUCT {
+        if root_id.to_u64() >= num_shapes { return .None }
+    } else if root_kind == JP_T_ARR {
+        if (root_id & JP_FLAG_STRUCT_ARR) != 0u16 {
+            if (root_id & 0x7FFFu16).to_u64() >= num_shapes { return .None }
+        } else if root_id > 3u16 {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    .Some(JpSchemaRef { root_kind, root_id, num_shapes, shape_offs })
+}
+
+priv fn jp_word_clean_ascii_json(w: u64) -> bool {
+    if (w & 0x8080808080808080u64) != 0u64 { return false }
+    aot_json_word_is_clean(w)
+}
+
+/// Strict ASCII JSON string parser with SWAR 8-byte fast scan.
+/// Rejects control chars < 0x20, non-ASCII bytes >= 0x80, and `\uXXXX` escapes (fail-closed).
+priv fn jp_parse_str(src: [u8], pos: u64, mut w: JpWriter, mut out: [u8]) -> Option<(u64, u32, u32)> {
+    let n = src.len()
+    if pos >= n || src[pos] != 34u8 { return .None }
+    let i = pos + 1
+    let str_start = w.cursor
+    let run_s = i
+    while i < n {
+        if i + 8 <= n {
+            let word = src[i].to_u64()
+                | (src[i + 1].to_u64() << 8)
+                | (src[i + 2].to_u64() << 16)
+                | (src[i + 3].to_u64() << 24)
+                | (src[i + 4].to_u64() << 32)
+                | (src[i + 5].to_u64() << 40)
+                | (src[i + 6].to_u64() << 48)
+                | (src[i + 7].to_u64() << 56)
+            if jp_word_clean_ascii_json(word) {
+                i += 8
+                continue
+            }
+        }
+        let b = src[i]
+        if b == 34u8 {
+            if !jp_write_bytes_range(mut w, mut out, src, run_s, i) { return .None }
+            let slen = w.cursor - str_start
+            if str_start > 0xFFFFFFFFu64 || slen > 0xFFFFFFFFu64 { return .None }
+            return .Some((i + 1, str_start.to_u32(), slen.to_u32()))
+        }
+        if b < 0x20u8 || b >= 0x80u8 { return .None }
+        if b == 92u8 {
+            if !jp_write_bytes_range(mut w, mut out, src, run_s, i) { return .None }
+            i += 1
+            if i >= n { return .None }
+            let e = src[i]
+            let dec: u8 = if e == 34u8 { 34u8 }
+                else if e == 92u8 { 92u8 }
+                else if e == 47u8 { 47u8 }
+                else if e == 98u8 { 8u8 }
+                else if e == 102u8 { 12u8 }
+                else if e == 110u8 { 10u8 }
+                else if e == 114u8 { 13u8 }
+                else if e == 116u8 { 9u8 }
+                else { return .None } // includes \uXXXX -> fail-closed to QuickJS
+            if !jp_write_byte(mut w, mut out, dec) { return .None }
+            i += 1
+            run_s = i
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Strict raw ASCII object key scanner (zero escapes allowed; fail-closed on `\`, `< 0x20`, `>= 0x80`).
+priv fn jp_scan_plain_key(src: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    let n = src.len()
+    if pos >= n || src[pos] != 34u8 { return .None }
+    let ks = pos + 1
+    let i = ks
+    while i < n {
+        let b = src[i]
+        if b == 34u8 { return .Some((i + 1, ks, i - ks)) }
+        if b < 0x20u8 || b >= 0x80u8 || b == 92u8 { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn jp_match_field_in_desc(desc: [u8], sh_off: u64, nfields: u64, src: [u8], ks: u64, klen: u64) -> (i64, u8, u16) {
+    let pos = sh_off + 8
+    let first_b: u8 = if klen > 0 { src[ks] } else { 0u8 }
+    for fi in 0..nfields {
+        let kind = desc[pos]
+        let sub_id = j_read_u16_le(desc, pos + 2)
+        let flen = j_read_u16_le(desc, pos + 4).to_u64()
+        let k_off = pos + 6
+        if flen == klen && (klen == 0 || desc[k_off] == first_b) {
+            let ok = for ki in 1..klen {
+                if src[ks + ki] != desc[k_off + ki] { break false }
+            } else {
+                true
+            }
+            if ok { return (fi.to_i64(), kind, sub_id) }
+        }
+        pos = k_off + flen
+    }
+    (-1, 0u8, 0u16)
+}
+
+/// Strict RFC-8259 signed 32-bit integer parser (rejects leading zeros, `+`, `-0`, `.`, `e`/`E`, overflow).
+priv fn jp_parse_i32(src: [u8], pos: u64) -> Option<(u64, i32)> {
+    let n = src.len()
+    if pos >= n { return .None }
+    let i = pos
+    let neg = false
+    if src[i] == 45u8 { neg = true; i += 1 }
+    if i >= n { return .None }
+    let b0 = src[i]
+    if b0 == 48u8 {
+        if neg { return .None } // preserve JS -0.0 semantics via fallback
+        i += 1
+        if i < n {
+            let nx = src[i]
+            if (nx >= 48u8 && nx <= 57u8) || nx == 46u8 || nx == 101u8 || nx == 69u8 { return .None }
+        }
+        return .Some((i, 0))
+    }
+    if b0 < 49u8 || b0 > 57u8 { return .None }
+    let acc: i64 = (b0 - 48u8).to_i64()
+    i += 1
+    while i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+        acc = acc * 10 + (src[i] - 48u8).to_i64()
+        if acc > 2147483648 { return .None }
+        i += 1
+    }
+    if i < n && (src[i] == 46u8 || src[i] == 101u8 || src[i] == 69u8) { return .None }
+    if neg {
+        if acc > 2147483648 { return .None }
+        .Some((i, (-acc).to_i32()))
+    } else {
+        if acc > 2147483647 { return .None }
+        .Some((i, acc.to_i32()))
+    }
+}
+
+/// Strict RFC-8259 IEEE-754 double parser (single-pass exact-int fast path + `aot_str_to_f64_impl`).
+priv fn jp_parse_f64(src: [u8], pos: u64) -> Option<(u64, f64)> {
+    let n = src.len()
+    if pos >= n { return .None }
+    let i = pos
+    let neg = false
+    if src[i] == 45u8 { neg = true; i += 1 }
+    if i >= n { return .None }
+    let b0 = src[i]
+    if b0 == 48u8 {
+        i += 1
+        if i >= n || (src[i] != 46u8 && src[i] != 101u8 && src[i] != 69u8 && (src[i] < 48u8 || src[i] > 57u8)) {
+            return .Some((i, if neg { -0.0 } else { 0.0 }))
+        }
+    } else if b0 >= 49u8 && b0 <= 57u8 {
+        let acc: i64 = (b0 - 48u8).to_i64()
+        let digits: u64 = 1
+        i += 1
+        while i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+            if digits >= 15 { break }
+            acc = acc * 10 + (src[i] - 48u8).to_i64()
+            digits += 1
+            i += 1
+        }
+        if i >= n || (src[i] != 46u8 && src[i] != 101u8 && src[i] != 69u8 && (src[i] < 48u8 || src[i] > 57u8)) {
+            let fv = if neg { (-acc).to_f64() } else { acc.to_f64() }
+            return .Some((i, fv))
+        }
+    } else {
+        return .None
+    }
+    // General RFC-8259 decimal / exponent path.
+    let end = j_scan_num_end(src, pos) ?? { return .None }
+    if end <= pos || end - pos > 128 { return .None }
+    let fv = aot_str_to_f64_impl(j_copy_range(src, pos, end))
+    let inf: f64 = 1.0 / 0.0
+    if fv != fv || fv == inf || fv == -inf { return .None }
+    .Some((end, fv))
+}
+
+priv fn jp_parse_bool(src: [u8], pos: u64) -> Option<(u64, u32)> {
+    if j_match_lit(src, pos, "true") { return .Some((pos + 4, 1u32)) }
+    if j_match_lit(src, pos, "false") { return .Some((pos + 5, 0u32)) }
+    .None
+}
+
+/// Strictly scan a JSON array starting at `[` to count its top-level elements without allocating.
+priv fn jp_count_arr_elems(src: [u8], pos: u64, depth: u64) -> Option<u64> {
+    if depth >= JP_MAX_DEPTH || pos >= src.len() || src[pos] != 91u8 { return .None }
+    let cur = j_skip_ws(src, pos + 1)
+    if cur >= src.len() { return .None }
+    if src[cur] == 93u8 { return .Some(0) }
+    let count: u64 = 0
+    loop {
+        cur = j_scan_val_end(src, cur, depth + 1) ?? { return .None }
+        count += 1
+        if count > 1048576 { return .None }
+        cur = j_skip_ws(src, cur)
+        if cur >= src.len() { return .None }
+        if src[cur] == 93u8 { return .Some(count) }
+        if src[cur] != 44u8 { return .None }
+        cur = j_skip_ws(src, cur + 1)
+    }
+}
+
+priv fn jp_parse_array(
+    src: [u8],
+    pos: u64,
+    elem_spec: u16,
+    sc: JpSchemaRef,
+    desc: [u8],
+    depth: u64,
+    mut w: JpWriter,
+    mut out: [u8],
+) -> Option<(u64, u32, u32)> {
+    if depth >= JP_MAX_DEPTH { return .None }
+    let p = j_skip_ws(src, pos)
+    if p >= src.len() || src[p] != 91u8 { return .None }
+    let count = jp_count_arr_elems(src, p, depth) ?? { return .None }
+    if count > 0xFFFFFFFFu64 { return .None }
+    let arr_hdr = jp_reserve(mut w, 8 + count * 8) ?? { return .None }
+    jp_write_slot_u64(mut w, mut out, arr_hdr, elem_spec.to_u32(), count.to_u32())
+    if arr_hdr > 0xFFFFFFFFu64 { return .None }
+    let cur = j_skip_ws(src, p + 1)
+    if count == 0 {
+        if cur >= src.len() || src[cur] != 93u8 { return .None }
+        return .Some((cur + 1, arr_hdr.to_u32(), 0u32))
+    }
+    let is_struct = (elem_spec & JP_FLAG_STRUCT_ARR) != 0u16
+    let struct_idx = (elem_spec & 0x7FFFu16).to_u64()
+    for ei in 0..count {
+        cur = j_skip_ws(src, cur)
+        let slot_off = arr_hdr + 8 + ei * 8
+        if is_struct {
+            let (np, child_off) = jp_parse_object(src, cur, struct_idx, sc, desc, depth + 1, mut w, mut out) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, child_off, 0u32)
+            cur = np
+        } else if elem_spec == JP_T_BOOL.to_u16() {
+            let (np, bv) = jp_parse_bool(src, cur) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, bv, 0u32)
+            cur = np
+        } else if elem_spec == JP_T_I32.to_u16() {
+            let (np, iv) = jp_parse_i32(src, cur) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, iv.to_u32(), 0u32)
+            cur = np
+        } else if elem_spec == JP_T_F64.to_u16() {
+            let (np, fv) = jp_parse_f64(src, cur) ?? { return .None }
+            jp_write_slot_f64(mut w, mut out, slot_off, fv)
+            cur = np
+        } else if elem_spec == JP_T_STR.to_u16() {
+            let (np, so, sl) = jp_parse_str(src, cur, mut w, mut out) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, so, sl)
+            cur = np
+        } else {
+            return .None
+        }
+        cur = j_skip_ws(src, cur)
+        if ei + 1 < count {
+            if cur >= src.len() || src[cur] != 44u8 { return .None }
+            cur += 1
+        }
+    }
+    if cur >= src.len() || src[cur] != 93u8 { return .None }
+    .Some((cur + 1, arr_hdr.to_u32(), count.to_u32()))
+}
+
+priv fn jp_parse_object(
+    src: [u8],
+    pos: u64,
+    shape_idx: u64,
+    sc: JpSchemaRef,
+    desc: [u8],
+    depth: u64,
+    mut w: JpWriter,
+    mut out: [u8],
+) -> Option<(u64, u32)> {
+    if depth >= JP_MAX_DEPTH || shape_idx >= sc.num_shapes { return .None }
+    let p = j_skip_ws(src, pos)
+    if p >= src.len() || src[p] != 123u8 { return .None }
+    let sh_off = sc.shape_offs[shape_idx]
+    let shape_id = jp_read_u32_le(desc, sh_off)
+    let nfields = j_read_u16_le(desc, sh_off + 4).to_u64()
+    let obj_off = jp_reserve(mut w, 8 + nfields * 8) ?? { return .None }
+    if obj_off > 0xFFFFFFFFu64 { return .None }
+    jp_write_slot_u64(mut w, mut out, obj_off, shape_id, nfields.to_u32())
+    let cur = j_skip_ws(src, p + 1)
+    if cur >= src.len() { return .None }
+    if src[cur] == 125u8 {
+        if nfields != 0 { return .None }
+        return .Some((cur + 1, obj_off.to_u32()))
+    }
+    let seen_mask: u64 = 0u64
+    loop {
+        if cur >= src.len() || src[cur] != 34u8 { return .None }
+        let (after_k, ks, klen) = jp_scan_plain_key(src, cur) ?? { return .None }
+        let (fi_i, fkind, fsub) = jp_match_field_in_desc(desc, sh_off, nfields, src, ks, klen)
+        if fi_i < 0 { return .None } // unknown key -> fail-closed
+        let fi = fi_i.to_u64()
+        let bit = 1u64 << fi.to_u32()
+        if (seen_mask & bit) != 0u64 { return .None } // duplicate key -> fail-closed
+        seen_mask = seen_mask | bit
+        cur = j_skip_ws(src, after_k)
+        if cur >= src.len() || src[cur] != 58u8 { return .None }
+        cur = j_skip_ws(src, cur + 1)
+        let slot_off = obj_off + 8 + fi * 8
+        if fkind == JP_T_BOOL {
+            let (np, bv) = jp_parse_bool(src, cur) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, bv, 0u32)
+            cur = np
+        } else if fkind == JP_T_I32 {
+            let (np, iv) = jp_parse_i32(src, cur) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, iv.to_u32(), 0u32)
+            cur = np
+        } else if fkind == JP_T_F64 {
+            let (np, fv) = jp_parse_f64(src, cur) ?? { return .None }
+            jp_write_slot_f64(mut w, mut out, slot_off, fv)
+            cur = np
+        } else if fkind == JP_T_STR {
+            let (np, so, sl) = jp_parse_str(src, cur, mut w, mut out) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, so, sl)
+            cur = np
+        } else if fkind == JP_T_ARR {
+            let (np, ao, al) = jp_parse_array(src, cur, fsub, sc, desc, depth + 1, mut w, mut out) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, ao, al)
+            cur = np
+        } else if fkind == JP_T_OBJ {
+            let (np, co) = jp_parse_object(src, cur, fsub.to_u64(), sc, desc, depth + 1, mut w, mut out) ?? { return .None }
+            jp_write_slot_u64(mut w, mut out, slot_off, co, 0u32)
+            cur = np
+        } else {
+            return .None
+        }
+        cur = j_skip_ws(src, cur)
+        if cur >= src.len() { return .None }
+        if src[cur] == 125u8 {
+            let full_mask = if nfields == 64 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << nfields.to_u32()) - 1u64 }
+            if seen_mask != full_mask { return .None } // missing field -> fail-closed
+            return .Some((cur + 1, obj_off.to_u32()))
+        }
+        if src[cur] != 44u8 { return .None }
+        cur = j_skip_ws(src, cur + 1)
+    }
+}
+
+/// Pure-Blood strict RFC-8259 schema-directed JSON parser.
+/// Returns `1` on exact match, `WEB_RC_BUF_TOO_SMALL` (`-2`) if `out` must grow,
+/// and `-1` on any syntax/schema/duplicate/unknown/type/surrogate/limit failure.
+@inline(never)
+pub fn aot_json_parse_schema_bytes(src: [u8], desc: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    if out_len.len() > 0 { out_len[0] = 0 }
+    if src.len() > JSON_MAX_BYTES { return -1 }
+    let sc = jp_parse_schema(desc) ?? { return -1 }
+    let w = JpWriter { cursor: 0, overflow: false, oom: false }
+    let end_pos: u64 = 0
+    if sc.root_kind == JP_T_STRUCT {
+        let (ep, _) = jp_parse_object(src, 0, sc.root_id.to_u64(), sc, desc, 0, mut w, mut out) ?? { return -1 }
+        end_pos = ep
+    } else if sc.root_kind == JP_T_ARR {
+        let (ep, _, _) = jp_parse_array(src, 0, sc.root_id, sc, desc, 0, mut w, mut out) ?? { return -1 }
+        end_pos = ep
+    } else {
+        return -1
+    }
+    if w.oom { return -1 }
+    if j_skip_ws(src, end_pos) != src.len() { return -1 } // trailing garbage -> fail-closed
+    if out_len.len() > 0 { out_len[0] = w.cursor }
+    if w.overflow { return WEB_RC_BUF_TOO_SMALL }
+    1
+}
+
+/// Dispatcher wrapper for `jam_web_aot_op(65)`: maps `-1` to `0` so `aot_abi.c:run_blood_web_op`
+/// falls back cleanly to QuickJS `JS_ParseJSON` without throwing a spurious JS exception.
+pub fn aot_json_parse_schema_op(src: [u8], desc: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    let rc = aot_json_parse_schema_bytes(src, desc, mut out, mut out_len)
+    if rc == 1 || rc == WEB_RC_BUF_TOO_SMALL { return rc }
+    if out_len.len() > 0 { out_len[0] = 0 }
+    0
+}

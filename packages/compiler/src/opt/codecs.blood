@@ -50,11 +50,26 @@ priv const CODEC_STR_CHAIN_MAX_TERMS: u64 = 64u64
 priv const CODEC_INTR_GLOBAL_GET: u32 = 0x10000u32
 priv const CODEC_INTR_GLOBAL_SET: u32 = 0x10001u32
 
+// ---- Shared schema-directed JSON.parse constants (matches `web_aot_json.blood`) ----
+pub const CODEC_JP_MAGIC0: u8 = 0x4Au8
+pub const CODEC_JP_MAGIC1: u8 = 0x50u8
+pub const CODEC_JP_VERSION: u8 = 1u8
+pub const CODEC_JP_T_BOOL: u8 = 0u8
+pub const CODEC_JP_T_I32: u8 = 1u8
+pub const CODEC_JP_T_F64: u8 = 2u8
+pub const CODEC_JP_T_STR: u8 = 3u8
+pub const CODEC_JP_T_ARR: u8 = 4u8
+pub const CODEC_JP_T_OBJ: u8 = 5u8
+pub const CODEC_JP_T_STRUCT: u8 = 6u8
+pub const CODEC_JP_T_ARR_LEN: u8 = 7u8
+pub const CODEC_JP_FLAG_STRUCT_ARR: u16 = 0x8000u16
+
 // ---- Public stats & descriptor API (consumed by `pipeline.blood` & `emit_codecs.blood`) ----
 
 @derive(Copy)
 pub struct OptCodecsStats {
     pub json_specialized: u64 = 0u64
+    pub json_parse_specialized: u64 = 0u64
     pub regex_compiled: u64 = 0u64
     pub str_chains_fused: u64 = 0u64
 }
@@ -69,6 +84,7 @@ pub struct OptJsonFieldDesc {
     pub field_idx: u32
     pub name_id: u64
     pub kind_tag: u8
+    pub offset: u32 = 0u32
 }
 
 pub struct OptJsonShapeDesc {
@@ -104,9 +120,46 @@ pub struct OptStrBuilderDesc {
     pub acc_param_val: u64
 }
 
+pub struct OptJsonParseField {
+    pub name: str
+    pub name_id: u64
+    pub kind: u8 // 0=bool,1=i32,2=f64,3=str,4=arr,5=obj
+    pub sub_id: u16 // shape_idx for obj, or elem_spec for arr
+    pub arena_off: u32 // byte offset from struct base (includes 8B header)
+}
+
+pub struct OptJsonParseShape {
+    pub shape_id: u32
+    pub byte_size: u32 // total bytes including 8B [u32 shape_id, u32 0] header
+    pub fields: Vec<OptJsonParseField>
+}
+
+pub struct OptJsonParseReadOp {
+    pub id: u32
+    pub parent_slot: u32 // 0 = root struct from JSON.parse
+    pub dst_slot: u32 // >0 if intermediate obj/arr (stored to %jp_p_<id>_<dst_slot>)
+    pub step_kind: u8 // 0=field_get, 1=arr_len, 2=arr_elem
+    pub val_kind: u8 // 0=bool,1=i32,2=f64,3=str,4=arr,5=obj,7=arr_len
+    pub sub_id: u16 // shape_idx for obj, elem_spec for arr
+    pub arena_off: u32 // byte offset including 8B header (for field_get)
+    pub is_elem: bool
+    pub name_id: u64
+}
+
+pub struct OptJsonParseDesc {
+    pub id: u32
+    pub fn_id: u64
+    pub root_shape_idx: u16
+    pub num_slots: u32 // slot 0 = root struct; 1..num_slots-1 = derived obj/arr slots
+    pub shapes: Vec<OptJsonParseShape>
+    pub encoded: Vec<u8>
+    pub read_ops: Vec<OptJsonParseReadOp>
+}
+
 pub struct OptCodecsPlan {
     pub stats: OptCodecsStats
     pub json_shapes: Vec<OptJsonShapeDesc>
+    pub json_parse_descs: Vec<OptJsonParseDesc>
     pub regexes: Vec<OptRegexDesc>
     pub str_builders: Vec<OptStrBuilderDesc>
 }
@@ -115,6 +168,7 @@ pub fn opt_codecs_empty_plan() -> OptCodecsPlan {
     OptCodecsPlan {
         stats: opt_codecs_empty_stats(),
         json_shapes: [],
+        json_parse_descs: [],
         regexes: [],
         str_builders: [],
     }
@@ -239,6 +293,7 @@ priv fn c_json_build_desc_inner(
             field_idx: fi.to_u32(),
             name_id: fd.name_id,
             kind_tag: fd.kind_tag,
+            offset: fd.offset,
         })
     }
     .Some(OptJsonShapeDesc {
@@ -970,6 +1025,732 @@ priv fn opt_codecs_json_func(
             val_tv = c_collect_val_tvs(f)
         }
         bi += 1
+    }
+}
+
+// ---- Pass 1b: Schema-directed pure-Blood `JSON.parse` -> Tier-2 `JamArena` ----
+
+priv fn c_jp_align_up(off: u32, align: u32) -> u32 {
+    let rem = off % align
+    if rem == 0u32 { off } else { off + (align - rem) }
+}
+
+priv fn c_jp_field_size_align(kind: u8) -> (u32, u32) {
+    if kind == CODEC_JP_T_BOOL { (1u32, 1u32) }
+    else if kind == CODEC_JP_T_I32 { (4u32, 4u32) }
+    else if kind == CODEC_JP_T_F64 { (8u32, 8u32) }
+    else if kind == CODEC_JP_T_STR { (16u32, 8u32) }
+    else { (8u32, 8u32) } // arr or obj -> ptr
+}
+
+priv fn c_jp_is_valid_ascii_key(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() > 1024 { return false }
+    for b in bs {
+        if b < 0x20u8 || b >= 0x80u8 || b == 34u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+/// Encode `shapes` (rooted at `root_shape_idx`) into immutable `.rodata` JP v1 bytes
+/// matching `jam_web`'s `jp_parse_schema` in `packages/web/src/web_aot_json.blood`.
+pub fn opt_codecs_encode_jp_desc(root_shape_idx: u16, shapes: [OptJsonParseShape]) -> Option<Vec<u8>> {
+    if shapes.is_empty() || shapes.len() > 256 || root_shape_idx.to_u64() >= shapes.len() {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push(CODEC_JP_MAGIC0)
+    out.push(CODEC_JP_MAGIC1)
+    out.push(CODEC_JP_VERSION)
+    out.push(CODEC_JP_T_STRUCT)
+    c_push_u16_le(mut out, root_shape_idx)
+    c_push_u16_le(mut out, shapes.len().to_u16())
+    for sh in shapes {
+        if sh.fields.len() > 64 { return .None }
+        c_push_u32_le(mut out, sh.shape_id)
+        c_push_u16_le(mut out, sh.fields.len().to_u16())
+        c_push_u16_le(mut out, 0u16)
+        let seen: Set<str> = Set.new()
+        for fld in sh.fields {
+            if fld.kind > CODEC_JP_T_OBJ || !c_jp_is_valid_ascii_key(fld.name) { return .None }
+            if !seen.insert(fld.name.clone()) { return .None }
+            if fld.kind == CODEC_JP_T_OBJ && fld.sub_id.to_u64() >= shapes.len() { return .None }
+            if fld.kind == CODEC_JP_T_ARR {
+                if (fld.sub_id & CODEC_JP_FLAG_STRUCT_ARR) != 0u16 {
+                    if (fld.sub_id & 0x7FFFu16).to_u64() >= shapes.len() { return .None }
+                } else if fld.sub_id > 3u16 {
+                    return .None
+                }
+            }
+            let kbs: [u8] = fld.name
+            out.push(fld.kind)
+            out.push(0u8) // flags: required
+            c_push_u16_le(mut out, fld.sub_id)
+            c_push_u16_le(mut out, kbs.len().to_u16())
+            for b in kbs { out.push(b) }
+        }
+    }
+    .Some(move out)
+}
+
+priv enum CJpInferTy {
+    Bool,
+    I32,
+    F64,
+    Str,
+    ArrScalar { elem_kind: u8 },
+    ArrObj { shape_idx: u16 },
+    Obj { shape_idx: u16 },
+}
+
+priv fn c_jp_join_ty(a: CJpInferTy, b: CJpInferTy) -> Option<CJpInferTy> {
+    match (a, b) {
+        (.Bool, .Bool) => .Some(.Bool),
+        (.I32, .I32) => .Some(.I32),
+        (.F64, .F64) | (.I32, .F64) | (.F64, .I32) => .Some(.F64),
+        (.Str, .Str) => .Some(.Str),
+        (.ArrScalar { elem_kind: e1 }, .ArrScalar { elem_kind: e2 }) => {
+            if e1 == e2 { .Some(.ArrScalar { elem_kind: e1 }) }
+            else if (e1 == CODEC_JP_T_I32 && e2 == CODEC_JP_T_F64) || (e1 == CODEC_JP_T_F64 && e2 == CODEC_JP_T_I32) {
+                .Some(.ArrScalar { elem_kind: CODEC_JP_T_F64 })
+            } else { .None }
+        },
+        (.ArrObj { shape_idx: s1 }, .ArrObj { shape_idx: s2 }) => {
+            if s1 == s2 { .Some(.ArrObj { shape_idx: s1 }) } else { .None }
+        },
+        (.Obj { shape_idx: s1 }, .Obj { shape_idx: s2 }) => {
+            if s1 == s2 { .Some(.Obj { shape_idx: s1 }) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn c_jp_infer_ty_to_kind_sub(ty: CJpInferTy) -> (u8, u16) {
+    match ty {
+        .Bool => (CODEC_JP_T_BOOL, 0u16),
+        .I32 => (CODEC_JP_T_I32, 0u16),
+        .F64 => (CODEC_JP_T_F64, 0u16),
+        .Str => (CODEC_JP_T_STR, 0u16),
+        .ArrScalar { elem_kind } => (CODEC_JP_T_ARR, elem_kind.to_u16()),
+        .ArrObj { shape_idx } => (CODEC_JP_T_ARR, shape_idx | CODEC_JP_FLAG_STRUCT_ARR),
+        .Obj { shape_idx } => (CODEC_JP_T_OBJ, shape_idx),
+    }
+}
+
+priv struct CJpCtx {
+    def_inst: Map<u64, SsaInst>
+    param_args: Map<u64, Vec<u64>>
+    new_objs: Map<u64, u64>
+    arr_elems: Map<u64, Vec<u64>>
+    obj_sets: Map<u64, Vec<(u64, u64)>>
+    val_tv: Map<u64, SsaTypedVal>
+    shapes: Vec<OptJsonParseShape>
+    shape_idx_by_sid: Map<u64, u16>
+}
+
+priv fn c_jp_infer_val_rec(m: SsaModule, mut ctx: CJpCtx, v: u64, depth: u32) -> Option<CJpInferTy> {
+    if depth > 12u32 { return .None }
+    if ctx.new_objs.lookup(v) is .Some(sid) {
+        let sidx = c_jp_infer_obj_rec(m, mut ctx, v, sid, depth + 1u32) ?? { return .None }
+        return .Some(.Obj { shape_idx: sidx })
+    }
+    if ctx.arr_elems.lookup(v) is .Some(elems) {
+        if elems.is_empty() { return .None }
+        let acc: Option<CJpInferTy> = .None
+        for ev in elems {
+            let et = c_jp_infer_val_rec(m, mut ctx, ev, depth + 1u32) ?? { return .None }
+            acc = match acc {
+                .None => .Some(et),
+                .Some(prev) => {
+                    let joined = c_jp_join_ty(prev, et) ?? { return .None }
+                    .Some(joined)
+                },
+            }
+        }
+        return match acc {
+            .Some(.Bool) => .Some(.ArrScalar { elem_kind: CODEC_JP_T_BOOL }),
+            .Some(.I32) => .Some(.ArrScalar { elem_kind: CODEC_JP_T_I32 }),
+            .Some(.F64) => .Some(.ArrScalar { elem_kind: CODEC_JP_T_F64 }),
+            .Some(.Str) => .Some(.ArrScalar { elem_kind: CODEC_JP_T_STR }),
+            .Some(.Obj { shape_idx }) => .Some(.ArrObj { shape_idx }),
+            _ => .None,
+        }
+    }
+    if ctx.def_inst.lookup(v) is .Some(inst) {
+        match inst {
+            .ConstBool { .. } => return .Some(.Bool),
+            .ConstI32 { .. } => return .Some(.I32),
+            .ConstF64 { .. } => return .Some(.F64),
+            .ConstStr { .. } => return .Some(.Str),
+            .BoxJsVal { src, .. } | .UnboxJsVal { src, .. } | .Narrow { src, .. } | .RcDup { src, .. } => {
+                return c_jp_infer_val_rec(m, mut ctx, src, depth + 1u32)
+            },
+            .BinOp { op, tv, .. } => {
+                match op {
+                    .StrictEq | .StrictNe | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => return .Some(.Bool),
+                    .BitAnd | .BitOr | .BitXor | .Shl | .Shr => return .Some(.I32),
+                    .UShr | .Sub | .Mul | .Div | .Mod | .Pow => return .Some(.F64),
+                    .Add => {
+                        if tv.ty == .Str { return .Some(.Str) }
+                        if tv.ty == .F64 || tv.ty == .I32 { return .Some(.F64) }
+                        return .None
+                    },
+                    _ => return .None,
+                }
+            },
+            _ => {},
+        }
+    }
+    if ctx.param_args.lookup(v) is .Some(pargs) && !pargs.is_empty() {
+        let acc: Option<CJpInferTy> = .None
+        for pa in pargs {
+            if pa == v { return .None }
+            let pt = c_jp_infer_val_rec(m, mut ctx, pa, depth + 1u32) ?? { return .None }
+            acc = match acc {
+                .None => .Some(pt),
+                .Some(prev) => {
+                    let joined = c_jp_join_ty(prev, pt) ?? { return .None }
+                    .Some(joined)
+                },
+            }
+        }
+        return acc
+    }
+    if ctx.val_tv.lookup(v) is .Some(tv) {
+        if tv.prov == .Proven {
+            if tv.ty == .Bool { return .Some(.Bool) }
+            if tv.ty == .I32 { return .Some(.I32) }
+            if tv.ty == .F64 { return .Some(.F64) }
+            if tv.ty == .Str { return .Some(.Str) }
+        }
+    }
+    .None
+}
+
+priv fn c_jp_infer_obj_rec(m: SsaModule, mut ctx: CJpCtx, obj_val: u64, shape_id: u64, depth: u32) -> Option<u16> {
+    if depth > 12u32 || shape_id >= m.shapes.len() || shape_id > 0xFFFFFFFFu64 { return .None }
+    let sh = m.shapes[shape_id]
+    if sh.fields.len() > 64 { return .None }
+    let sets = ctx.obj_sets.lookup(obj_val) ?? { return .None }
+    let field_tys: Map<u64, CJpInferTy> = Map.new()
+    for (nid, val_id) in sets {
+        let vt = c_jp_infer_val_rec(m, mut ctx, val_id, depth + 1u32) ?? { return .None }
+        let merged = match field_tys.lookup(nid) {
+            .None => vt,
+            .Some(prev) => c_jp_join_ty(prev, vt) ?? { return .None },
+        }
+        field_tys.insert(nid, merged)
+    }
+    // Require exact completeness: every field in `m.shapes[shape_id]` has an inferred type.
+    if field_tys.len() != sh.fields.len() { return .None }
+    let fields: Vec<OptJsonParseField> = []
+    let cur_off: u32 = 8u32 // 8-byte [u32 shape_id, u32 0] header
+    for fd in sh.fields {
+        if fd.name_id >= m.strings.len() { return .None }
+        let fname = m.strings[fd.name_id]
+        if !c_jp_is_valid_ascii_key(fname) { return .None }
+        let fty = field_tys.lookup(fd.name_id) ?? { return .None }
+        let (kind, sub_id) = c_jp_infer_ty_to_kind_sub(fty)
+        let (sz, al) = c_jp_field_size_align(kind)
+        cur_off = c_jp_align_up(cur_off, al)
+        fields.push(OptJsonParseField {
+            name: fname.clone(),
+            name_id: fd.name_id,
+            kind,
+            sub_id,
+            arena_off: cur_off,
+        })
+        cur_off += sz
+    }
+    let total_sz = c_jp_align_up(cur_off, 8u32)
+    // Reuse existing shape index if exact same shape_id & identical field kinds/sub_ids.
+    if ctx.shape_idx_by_sid.lookup(shape_id) is .Some(prev_idx) {
+        let prev = ctx.shapes[prev_idx.to_u64()]
+        if prev.fields.len() == fields.len() {
+            let match_all = true
+            for fi in 0..fields.len() {
+                if prev.fields[fi].name_id != fields[fi].name_id
+                    || prev.fields[fi].kind != fields[fi].kind
+                    || prev.fields[fi].sub_id != fields[fi].sub_id
+                {
+                    match_all = false
+                    break
+                }
+            }
+            if match_all { return .Some(prev_idx) }
+            return .None
+        }
+        return .None
+    }
+    if ctx.shapes.len() >= 256 { return .None }
+    let idx = ctx.shapes.len().to_u16()
+    ctx.shapes.push(OptJsonParseShape {
+        shape_id: shape_id.to_u32(),
+        byte_size: total_sz,
+        fields: move fields,
+    })
+    ctx.shape_idx_by_sid.insert(shape_id, idx)
+    .Some(idx)
+}
+
+priv fn c_jp_build_schema_from_func(m: SsaModule, cf: SsaFunc, root_val: u64, root_sid: u64) -> Option<(u16, Vec<OptJsonParseShape>)> {
+    let ctx = CJpCtx {
+        def_inst: Map.new(),
+        param_args: Map.new(),
+        new_objs: Map.new(),
+        arr_elems: Map.new(),
+        obj_sets: Map.new(),
+        val_tv: c_collect_val_tvs(cf),
+        shapes: [],
+        shape_idx_by_sid: Map.new(),
+    }
+    for b in cf.blocks {
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                ctx.def_inst.insert(d, inst.clone())
+            }
+            match inst {
+                .NewAotObject { dst, shape_id, .. } => { ctx.new_objs.insert(dst, shape_id) },
+                .ArrayNew { dst, .. } => { ctx.arr_elems.insert(dst, []) },
+                .ArrayPush { arr, val, .. } | .ArraySet { arr, val, .. } => {
+                    let lst = ctx.arr_elems.lookup(arr) ?? []
+                    lst.push(val)
+                    ctx.arr_elems.insert(arr, move lst)
+                },
+                .IcSet { obj, name_id, val, .. } => {
+                    let lst = ctx.obj_sets.lookup(obj) ?? []
+                    lst.push((name_id, val))
+                    ctx.obj_sets.insert(obj, move lst)
+                },
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    if shape_id < m.shapes.len() && field_idx.to_u64() < m.shapes[shape_id].fields.len() {
+                        let nid = m.shapes[shape_id].fields[field_idx.to_u64()].name_id
+                        let lst = ctx.obj_sets.lookup(obj) ?? []
+                        lst.push((nid, val))
+                        ctx.obj_sets.insert(obj, move lst)
+                    }
+                },
+                _ => {},
+            }
+        }
+        let edges: Vec<(u64, Vec<u64>)> = []
+        match b.term {
+            .Br { target, args } => edges.push((target, args.clone())),
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                edges.push((then_bb, then_args.clone()))
+                edges.push((else_bb, else_args.clone()))
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases { edges.push((sc.target, sc.args.clone())) }
+                edges.push((default_bb, default_args.clone()))
+            },
+            _ => {},
+        }
+        for (tid, targs) in edges {
+            for tb in cf.blocks {
+                if tb.id == tid {
+                    for pi in 0..tb.params.len() {
+                        if pi < targs.len() {
+                            let pv = tb.params[pi].val
+                            let lst = ctx.param_args.lookup(pv) ?? []
+                            lst.push(targs[pi])
+                            ctx.param_args.insert(pv, move lst)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let root_idx = c_jp_infer_obj_rec(m, mut ctx, root_val, root_sid, 0u32) ?? { return .None }
+    .Some((root_idx, move ctx.shapes))
+}
+
+priv fn c_jp_json_parse_arg(
+    m: SsaModule,
+    json_parse_intr_id: Option<u32>,
+    globals: Map<u64, str>,
+    ic_gets: Map<u64, (u64, str)>,
+    inst: SsaInst,
+) -> Option<(u64, u64, SsaTypedVal)> {
+    match inst {
+        .IntrinsicCall { dst, intrinsic_id, args, tv } => {
+            if json_parse_intr_id is .Some(jid) && intrinsic_id == jid && args.len() == 1 {
+                return .Some((dst, args[0], tv))
+            }
+            .None
+        },
+        .IcCallMethod { dst, recv, name_id, args, tv, .. } => {
+            if args.len() == 1 && name_id < m.strings.len() && m.strings[name_id] == "parse" {
+                if globals.lookup(recv) is .Some(gn) && gn == "JSON" {
+                    return .Some((dst, args[0], tv))
+                }
+            }
+            .None
+        },
+        .CallIndirect { dst, callee, args, tv, .. } => {
+            if args.len() == 1 {
+                if ic_gets.lookup(callee) is .Some((obj, prop)) && prop == "parse" {
+                    if globals.lookup(obj) is .Some(gn) && gn == "JSON" {
+                        return .Some((dst, args[0], tv))
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn c_jp_trace_stringify_obj(
+    f: SsaFunc,
+    json_str_intr_id: Option<u32>,
+    globals: Map<u64, str>,
+    ic_gets: Map<u64, (u64, str)>,
+    m: SsaModule,
+    arg: u64,
+    depth: u32,
+) -> Option<u64> {
+    if depth > 6u32 { return .None }
+    for b in f.blocks {
+        for inst in b.insts {
+            if ssa_inst_def(inst) == .Some(arg) {
+                match inst {
+                    .IntrinsicCall { intrinsic_id, args, .. } => {
+                        if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && args.len() >= 2 {
+                            let obj = args[1]
+                            for nb in f.blocks {
+                                for ni in nb.insts {
+                                    if ni is .Narrow { dst, src, .. } && dst == obj {
+                                        return .Some(src)
+                                    }
+                                }
+                            }
+                            return .Some(obj)
+                        }
+                        if json_str_intr_id is .Some(jid) && intrinsic_id == jid && args.len() == 1 {
+                            return .Some(args[0])
+                        }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        if args.len() == 1 && name_id < m.strings.len() && m.strings[name_id] == "stringify" {
+                            if globals.lookup(recv) is .Some(gn) && gn == "JSON" {
+                                return .Some(args[0])
+                            }
+                        }
+                    },
+                    .CallIndirect { callee, args, .. } => {
+                        if args.len() == 1 {
+                            if ic_gets.lookup(callee) is .Some((obj, prop)) && prop == "stringify" {
+                                if globals.lookup(obj) is .Some(gn) && gn == "JSON" {
+                                    return .Some(args[0])
+                                }
+                            }
+                        }
+                    },
+                    .Narrow { src, .. } | .RcDup { src, .. } => {
+                        return c_jp_trace_stringify_obj(f, json_str_intr_id, globals, ic_gets, m, src, depth + 1u32)
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    // Check BlockParam merged from fast/slow `JSON.stringify` diamond.
+    let incoming: Vec<u64> = []
+    for b in f.blocks {
+        for pi in 0..b.params.len() {
+            if b.params[pi].val == arg {
+                for pb in f.blocks {
+                    match pb.term {
+                        .Br { target, args } if target == b.id && pi < args.len() => incoming.push(args[pi]),
+                        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == b.id && pi < then_args.len() { incoming.push(then_args[pi]) }
+                            if else_bb == b.id && pi < else_args.len() { incoming.push(else_args[pi]) }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    if incoming.is_empty() { return .None }
+    let common: Option<u64> = .None
+    for inc in incoming {
+        let obj = c_jp_trace_stringify_obj(f, json_str_intr_id, globals, ic_gets, m, inc, depth + 1u32) ?? { return .None }
+        if common is .Some(prev) && prev != obj { return .None }
+        common = .Some(obj)
+    }
+    common
+}
+
+priv fn c_jp_resolve_producer(m: SsaModule, f: SsaFunc, obj: u64) -> Option<(u64, u64, u64)> {
+    // Returns (fn_idx_in_m, root_val, root_shape_id).
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .NewAotObject { dst, shape_id, .. } && dst == obj {
+                for fi in 0..m.functions.len() {
+                    if m.functions[fi].id == f.id {
+                        return .Some((fi, obj, shape_id))
+                    }
+                }
+            }
+            if inst is .CallDirect { dst, fn_id, .. } && dst == obj {
+                for fi in 0..m.functions.len() {
+                    if m.functions[fi].id == fn_id {
+                        let cf = m.functions[fi]
+                        let nobjs: Map<u64, u64> = Map.new()
+                        for cb in cf.blocks {
+                            for ci in cb.insts {
+                                if ci is .NewAotObject { dst: nd, shape_id, .. } { nobjs.insert(nd, shape_id) }
+                            }
+                        }
+                        let ret_v: Option<(u64, u64)> = .None
+                        for cb in cf.blocks {
+                            if cb.term is .Ret { val: .Some(rv) } {
+                                let sid = nobjs.lookup(rv) ?? { return .None }
+                                if ret_v is .Some((_, psid)) && psid != sid { return .None }
+                                if ret_v is .None { ret_v = .Some((rv, sid)) }
+                            }
+                        }
+                        if ret_v is .Some((rv, sid)) { return .Some((fi, rv, sid)) }
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct CJpDerived {
+    kind: u8 // 0..=5 (struct=5, arr=4, scalar/str=0..=3, arr_len=7)
+    sub_id: u16 // shape_idx for struct, elem_spec for arr
+}
+
+priv fn c_jp_find_field(sh: OptJsonParseShape, name_id: u64) -> Option<(u16, OptJsonParseField)> {
+    for fi in 0..sh.fields.len() {
+        if sh.fields[fi].name_id == name_id {
+            return .Some((fi.to_u16(), sh.fields[fi].clone()))
+        }
+    }
+    .None
+}
+
+/// Rewrite non-escaping `JSON.parse(str)` calls whose input producer schema is statically known.
+@inline(never)
+priv fn opt_codecs_json_parse_func(
+    m: SsaModule,
+    mut f: SsaFunc,
+    json_str_intr_id: Option<u32>,
+    json_parse_intr_id: Option<u32>,
+    mut plan: OptCodecsPlan,
+) {
+    let (_, globals, ic_gets) = c_collect_consts_and_globals(m, f)
+    // Only optimize one root parse per function if non-escaping; loop over candidates safely.
+    let targets: Vec<(u64, u64, u64, u64, SsaTypedVal)> = [] // (bi, ii, dst, arg, tv)
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if c_jp_json_parse_arg(m, json_parse_intr_id, globals, ic_gets, f.blocks[bi].insts[ii]) is .Some((dst, arg, tv)) {
+                targets.push((bi, ii, dst, arg, tv))
+            }
+        }
+    }
+    if targets.is_empty() { return }
+    // Collect reads for each parse target independently.
+    let used_in_fn = false
+    for (pbi, pii, pdst, parg, ptv) in targets {
+        if used_in_fn { break }
+        let src_obj = c_jp_trace_stringify_obj(f, json_str_intr_id, globals, ic_gets, m, parg, 0u32) ?? { continue }
+        let (cfi, root_val, root_sid) = c_jp_resolve_producer(m, f, src_obj) ?? { continue }
+        let (root_sidx, shapes) = c_jp_build_schema_from_func(m, m.functions[cfi], root_val, root_sid) ?? { continue }
+        let encoded = opt_codecs_encode_jp_desc(root_sidx, shapes) ?? { continue }
+
+        // Trace strictly non-escaping derived reads from `pdst`.
+        let derived: Map<u64, CJpDerived> = Map.new()
+        let derived_slot: Map<u64, u32> = Map.new()
+        let derived_set: Set<u64> = Set.new()
+        derived.insert(pdst, CJpDerived { kind: CODEC_JP_T_OBJ, sub_id: root_sidx })
+        derived_slot.insert(pdst, 0u32)
+        derived_set.insert(pdst)
+        let next_slot: u32 = 1u32
+
+        // Fixed-point propagate single-step `ic.get` / `ic.get_elem` over `derived_set`.
+        let read_rewrites: Map<(u64, u64), (u32, bool, u64, Option<u64>)> = Map.new() // (bi,ii) -> (read_op_id, is_elem, parent_obj, idx_opt)
+        let read_ops: Vec<OptJsonParseReadOp> = []
+        let ok = true
+        let changed = true
+        let iters: u32 = 0u32
+        while changed && ok && iters < 8u32 {
+            changed = false
+            iters += 1u32
+            for bi in 0..f.blocks.len() {
+                for ii in 0..f.blocks[bi].insts.len() {
+                    let inst = f.blocks[bi].insts[ii]
+                    match inst {
+                        .IcGet { dst, obj, name_id, .. } if derived_set.contains(obj) && !read_rewrites.lookup((bi, ii)).is_some() => {
+                            let dinfo = derived.lookup(obj) ?? { ok = false; break }
+                            let pslot = derived_slot.lookup(obj) ?? { ok = false; break }
+                            if dinfo.kind == CODEC_JP_T_OBJ {
+                                let sh = shapes[dinfo.sub_id.to_u64()]
+                                let (_, fld) = c_jp_find_field(sh, name_id) ?? { ok = false; break }
+                                let dst_slot: u32 = 0u32
+                                if fld.kind == CODEC_JP_T_OBJ || fld.kind == CODEC_JP_T_ARR {
+                                    dst_slot = next_slot
+                                    next_slot += 1u32
+                                    derived.insert(dst, CJpDerived { kind: fld.kind, sub_id: fld.sub_id })
+                                    derived_slot.insert(dst, dst_slot)
+                                    derived_set.insert(dst)
+                                    changed = true
+                                }
+                                let rid = read_ops.len().to_u32()
+                                read_ops.push(OptJsonParseReadOp {
+                                    id: rid,
+                                    parent_slot: pslot,
+                                    dst_slot,
+                                    step_kind: 0u8,
+                                    val_kind: fld.kind,
+                                    sub_id: fld.sub_id,
+                                    arena_off: fld.arena_off,
+                                    is_elem: false,
+                                    name_id,
+                                })
+                                read_rewrites.insert((bi, ii), (rid, false, obj, .None))
+                            } else if dinfo.kind == CODEC_JP_T_ARR && name_id < m.strings.len() && m.strings[name_id] == "length" {
+                                let rid = read_ops.len().to_u32()
+                                read_ops.push(OptJsonParseReadOp {
+                                    id: rid,
+                                    parent_slot: pslot,
+                                    dst_slot: 0u32,
+                                    step_kind: 1u8,
+                                    val_kind: CODEC_JP_T_ARR_LEN,
+                                    sub_id: dinfo.sub_id,
+                                    arena_off: 0u32,
+                                    is_elem: false,
+                                    name_id,
+                                })
+                                read_rewrites.insert((bi, ii), (rid, false, obj, .None))
+                            } else {
+                                ok = false
+                                break
+                            }
+                        },
+                        .IcGetElem { dst, obj, key, .. } if derived_set.contains(obj) && !read_rewrites.lookup((bi, ii)).is_some() => {
+                            let dinfo = derived.lookup(obj) ?? { ok = false; break }
+                            let pslot = derived_slot.lookup(obj) ?? { ok = false; break }
+                            if dinfo.kind != CODEC_JP_T_ARR { ok = false; break }
+                            let is_st = (dinfo.sub_id & CODEC_JP_FLAG_STRUCT_ARR) != 0u16
+                            let ekind = if is_st { CODEC_JP_T_OBJ } else { (dinfo.sub_id & 0xFFu16).to_u8() }
+                            let esub = if is_st { dinfo.sub_id & 0x7FFFu16 } else { 0u16 }
+                            let dst_slot: u32 = 0u32
+                            if ekind == CODEC_JP_T_OBJ {
+                                dst_slot = next_slot
+                                next_slot += 1u32
+                                derived.insert(dst, CJpDerived { kind: CODEC_JP_T_OBJ, sub_id: esub })
+                                derived_slot.insert(dst, dst_slot)
+                                derived_set.insert(dst)
+                                changed = true
+                            }
+                            let rid = read_ops.len().to_u32()
+                            read_ops.push(OptJsonParseReadOp {
+                                id: rid,
+                                parent_slot: pslot,
+                                dst_slot,
+                                step_kind: 2u8,
+                                val_kind: ekind,
+                                sub_id: dinfo.sub_id,
+                                arena_off: 0u32,
+                                is_elem: true,
+                                name_id: 0u64,
+                            })
+                            read_rewrites.insert((bi, ii), (rid, true, obj, .Some(key)))
+                        },
+                        _ => {},
+                    }
+                }
+                if !ok { break }
+            }
+        }
+        if !ok || read_ops.is_empty() { continue }
+
+        // Verify ZERO escaping uses of any value in `derived_set` (no calls, sets, returns, phi edges, etc.).
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                if read_rewrites.lookup((bi, ii)).is_some() { continue }
+                let uses: Vec<u64> = []
+                ssa_inst_uses(f.blocks[bi].insts[ii], mut uses)
+                for u in uses {
+                    if derived_set.contains(u) { ok = false; break }
+                }
+                if !ok { break }
+            }
+            if !ok { break }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(f.blocks[bi].term, mut tuses)
+            for u in tuses {
+                if derived_set.contains(u) { ok = false; break }
+            }
+            if !ok { break }
+        }
+        if !ok { continue }
+
+        // Commit rewrites!
+        let parse_id = plan.json_parse_descs.len().to_u32()
+        let neg_id = -(parse_id.to_i32() + 1)
+        let rebuild: Vec<Vec<SsaInst>> = []
+        for bi in 0..f.blocks.len() {
+            let next_insts: Vec<SsaInst> = []
+            for ii in 0..f.blocks[bi].insts.len() {
+                if bi == pbi && ii == pii {
+                    let did_v = ssa_alloc_val(mut f)
+                    next_insts.push(.ConstI32 { dst: did_v, val: neg_id })
+                    next_insts.push(.IntrinsicCall {
+                        dst: pdst,
+                        intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                        args: [did_v, parg],
+                        tv: ptv,
+                    })
+                    continue
+                }
+                if read_rewrites.lookup((bi, ii)) is .Some((rid, is_elem, parent_obj, idx_opt)) {
+                    let orig = f.blocks[bi].insts[ii]
+                    let odst = ssa_inst_def(orig) ?? 0u64
+                    let otv = ssa_inst_typed_val(orig)
+                    let did_v = ssa_alloc_val(mut f)
+                    let rid_v = ssa_alloc_val(mut f)
+                    next_insts.push(.ConstI32 { dst: did_v, val: neg_id })
+                    next_insts.push(.ConstI32 { dst: rid_v, val: rid.to_i32() })
+                    let rargs: Vec<u64> = [did_v, rid_v, parent_obj]
+                    if is_elem {
+                        if idx_opt is .Some(kv) { rargs.push(kv) }
+                    }
+                    next_insts.push(.IntrinsicCall {
+                        dst: odst,
+                        intrinsic_id: SSA_INTR_JSON_STRINGIFY_SHAPE,
+                        args: move rargs,
+                        tv: otv,
+                    })
+                    continue
+                }
+                next_insts.push(f.blocks[bi].insts[ii].clone())
+            }
+            rebuild.push(move next_insts)
+        }
+        for bi in 0..f.blocks.len() {
+            f.blocks[bi].insts = rebuild[bi].clone()
+        }
+        plan.json_parse_descs.push(OptJsonParseDesc {
+            id: parse_id,
+            fn_id: f.id,
+            root_shape_idx: root_sidx,
+            num_slots: next_slot,
+            shapes: move shapes,
+            encoded: move encoded,
+            read_ops: move read_ops,
+        })
+        plan.stats.json_parse_specialized += 1u64
+        used_in_fn = true
     }
 }
 
@@ -3931,6 +4712,10 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
         .Some(id) => .Some(id.id),
         .None => .None,
     }
+    let json_parse_intr_id: Option<u32> = match intrinsic_id_of(cat, "JSON", "parse") {
+        .Some(id) => .Some(id.id),
+        .None => .None,
+    }
     let str_len_id: Option<u32> = match intrinsic_id_of(cat, "String", "length") {
         .Some(id) => .Some(id.id),
         .None => .None,
@@ -3948,6 +4733,7 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
         let f = out.functions[fi].clone()
         if json_safe {
             opt_codecs_json_func(out, mut f, json_intr_id, mut plan)
+            opt_codecs_json_parse_func(out, mut f, json_intr_id, json_parse_intr_id, mut plan)
         }
         if regex_safe {
             let cap_re = cell_caps.lookup(f.id) ?? Map.new()
