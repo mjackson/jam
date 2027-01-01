@@ -1276,12 +1276,44 @@ priv fn opt_rc_inst_escapes_readonly_arr_elem(inst: SsaInst, target: u64) -> boo
     }
 }
 
+priv fn opt_rc_is_const_mask_lt(f: SsaFunc, info: OptRcFuncInfo, mv: u64, bound: u64) -> bool {
+    let mbi = info.val_def_bb.lookup(mv) ?? { return false }
+    let mpos = info.val_def_pos.lookup(mv) ?? { return false }
+    if mpos == OPT_RC_PARAM_POS || mpos == OPT_RC_INVOKE_POS { return false }
+    if mbi >= f.blocks.len() || mpos >= f.blocks[mbi].insts.len() { return false }
+    match f.blocks[mbi].insts[mpos] {
+        .ConstI32 { val, .. } => val >= 0 && val.to_u64() < bound,
+        _ => false,
+    }
+}
+
+/// Returns true if `key` is a proven unboxed `i32` mathematically guaranteed to be
+/// in `[0, bound)` (non-negative constant `< bound`, or `x & mask` with `0 <= mask < bound`).
+priv fn opt_rc_key_in_bounds(f: SsaFunc, info: OptRcFuncInfo, key: u64, bound: u64) -> bool {
+    if bound == 0u64 { return false }
+    let ktv = info.val_tv.lookup(key) ?? { return false }
+    if ktv.prov != .Proven || ktv.ty != .I32 || ktv.rc != .Unboxed { return false }
+    let def_bi = info.val_def_bb.lookup(key) ?? { return false }
+    let def_pos = info.val_def_pos.lookup(key) ?? { return false }
+    if def_pos == OPT_RC_PARAM_POS || def_pos == OPT_RC_INVOKE_POS { return false }
+    if def_bi >= f.blocks.len() || def_pos >= f.blocks[def_bi].insts.len() { return false }
+    match f.blocks[def_bi].insts[def_pos] {
+        .ConstI32 { val, .. } => val >= 0 && val.to_u64() < bound,
+        .BinOp { op: .BitAnd, lhs, rhs, .. } => {
+            opt_rc_is_const_mask_lt(f, info, rhs, bound) || opt_rc_is_const_mask_lt(f, info, lhs, bound)
+        },
+        _ => false,
+    }
+}
+
 /// Returns true if `arr` is a local `ArrayNew` proven `.NoEscape` whose only uses
-/// are `ArrayPush` (as receiver, never value), `IcGetElem`/`ArrayGet` (as receiver),
-/// and `ArrayLen` — never freed, mutated in place, stored, captured, or passed out.
-/// Because no external code can ever observe or mutate `arr`, elements read via
-/// `IcGetElem` remain alive for the entire remainder of the function as long as no
-/// `ArrayPush` on `arr` lies on the path from load to last use.
+/// are `ArrayPush` (all inside `arr`'s defining block before any read), `ArrayLen`,
+/// and `IcGetElem`/`ArrayGet` with **provably dense, non-hole, in-bounds unboxed
+/// `i32` keys** (`0 <= key < push_count`) — never freed, mutated after init, stored,
+/// captured, or passed out.
+/// Because every read hits an own dense slot and never enters `Array.prototype`
+/// getters, `arr` cannot leak via `JS_GetProperty` and borrowed elements stay live
+/// for the remainder of the function even across `IcGet`/`IcSet`/`CallIndirect`.
 priv fn opt_rc_is_noescape_readonly_array(
     f: SsaFunc,
     info: OptRcFuncInfo,
@@ -1291,17 +1323,31 @@ priv fn opt_rc_is_noescape_readonly_array(
     if !opt_rc_esc_db_allows(esc_db, f.id, info, arr) || info.freed_vals.contains(arr) {
         return false
     }
-    let is_arr_new = false
-    for b in f.blocks {
-        for inst in b.insts {
-            if inst is .ArrayNew { dst, .. } && dst == arr {
-                is_arr_new = true
-                continue
-            }
+    let arr_bi = info.val_def_bb.lookup(arr) ?? { return false }
+    let arr_pos = info.val_def_pos.lookup(arr) ?? { return false }
+    if arr_pos == OPT_RC_PARAM_POS || arr_pos == OPT_RC_INVOKE_POS { return false }
+    if arr_bi >= f.blocks.len() || arr_pos >= f.blocks[arr_bi].insts.len() { return false }
+    if !(f.blocks[arr_bi].insts[arr_pos] is .ArrayNew { dst, .. } && dst == arr) {
+        return false
+    }
+    // Count dense `ArrayPush` initializers strictly inside `arr_bi` after `ArrayNew`,
+    // rejecting any `ArrayPush` outside `arr_bi` or any other escape/mutation.
+    let push_count: u64 = 0u64
+    let last_push_pos: u64 = arr_pos
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for pos in 0u64..b.insts.len() {
+            let inst = b.insts[pos]
+            if bi == arr_bi && pos == arr_pos { continue }
             match inst {
                 .ArrayPush { arr: a, val, .. } => {
                     if val == arr { return false }
-                    if a == arr { continue }
+                    if a == arr {
+                        if bi != arr_bi || pos <= arr_pos { return false }
+                        push_count += 1u64
+                        last_push_pos = pos
+                        continue
+                    }
                 },
                 .IcGetElem { obj, key, .. } => {
                     if key == arr { return false }
@@ -1323,17 +1369,37 @@ priv fn opt_rc_is_noescape_readonly_array(
         ssa_term_uses(b.term, mut tuses)
         if opt_rc_vec_has(tuses, arr) { return false }
     }
-    is_arr_new
+    if push_count == 0u64 { return false }
+    // Verify EVERY read on `arr` occurs strictly after all pushes and uses a
+    // provably in-bounds unboxed `i32` key `[0, push_count)` (zero slow-path leak).
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for pos in 0u64..b.insts.len() {
+            match b.insts[pos] {
+                .IcGetElem { obj, key, .. } if obj == arr => {
+                    if bi == arr_bi && pos <= last_push_pos { return false }
+                    if !opt_rc_key_in_bounds(f, info, key, push_count) { return false }
+                },
+                .ArrayGet { arr: a, idx, .. } if a == arr => {
+                    if bi == arr_bi && pos <= last_push_pos { return false }
+                    if !opt_rc_key_in_bounds(f, info, idx, push_count) { return false }
+                },
+                _ => {},
+            }
+        }
+    }
+    true
 }
 
 /// Returns `Some(arr)` if `val` is defined by an `IcGetElem` on a proven
-/// non-escaping append-only local `ArrayNew` (never mutated along the use path).
+/// non-escaping append-only local `ArrayNew` with dense in-bounds unboxed keys.
 priv fn opt_rc_ro_arr_elem_owner(
     f: SsaFunc,
     info: OptRcFuncInfo,
     esc_db: EscapeDb,
     val: u64,
 ) -> Option<u64> {
+    if info.freed_vals.contains(val) { return .None }
     let arr = info.val_borrow_owner.lookup(val) ?? { return .None }
     let def_bi = info.val_def_bb.lookup(val) ?? { return .None }
     let def_pos = info.val_def_pos.lookup(val) ?? { return .None }
@@ -1630,6 +1696,12 @@ priv fn opt_rc_can_convert_block_param_borrow(
         if atv.rc == .Unboxed { return false }
         if all_ro_arr {
             let ro_arr = opt_rc_ro_arr_elem_owner(f, info, esc_db, a) ?? { return false }
+            let a_def_bi = info.val_def_bb.lookup(a) ?? { return false }
+            let a_def_pos = info.val_def_pos.lookup(a) ?? { return false }
+            if a_def_pos == OPT_RC_PARAM_POS || a_def_pos == OPT_RC_INVOKE_POS { return false }
+            if !opt_rc_ro_arr_path_safe(f, cfg, a, a_def_bi, a_def_pos + 1u64, ro_arr) {
+                return false
+            }
             if !opt_rc_ro_arr_path_safe(f, cfg, p.val, bi, 0, ro_arr) {
                 return false
             }
