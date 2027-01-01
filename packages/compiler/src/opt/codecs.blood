@@ -1262,25 +1262,86 @@ priv fn c_rx_fn_is_recursive(m: SsaModule, root_id: u64) -> bool {
 priv fn c_rx_is_safe_init_callee(m: SsaModule, fn_id: u64) -> bool {
     let fi = c_rx_find_fn_idx(m, fn_id) ?? { return false }
     let f = m.functions[fi]
+    let val_tv = c_collect_val_tvs(f)
     for b in f.blocks {
         for inst in b.insts {
             match inst {
-                .CallDirect { .. } | .CallIndirect { .. } | .IcCallMethod { .. }
-                | .EvalDynamic { .. } | .ModuleSet { .. } | .CellSet { .. } => {
-                    return false
-                },
-                .IntrinsicCall { intrinsic_id, .. } => {
-                    if intrinsic_id == CODEC_INTR_GLOBAL_SET { return false }
-                },
-                .IcSet { name_id, .. } => {
-                    if name_id < m.strings.len() && m.strings[name_id] == "RegExp" {
-                        return false
+                .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. }
+                | .ConstI32 { .. } | .ConstF64 { .. } | .ConstStr { .. }
+                | .NewObject { .. } | .NewAotObject { .. } | .ArrayNew { .. }
+                | .LoadLocal { .. } | .StoreLocal { .. }
+                | .MakeClosure { .. }
+                | .Narrow { .. } | .BoxJsVal { .. } | .UnboxJsVal { .. }
+                | .RcDup { .. } | .RcFree { .. } | .TypeGuard { .. } => {},
+                .BinOp { lhs, rhs, .. } => {
+                    let lok = match val_tv.lookup(lhs) {
+                        .Some(t) => t.prov == .Proven && (t.ty == .I32 || t.ty == .F64 || t.ty == .Bool || t.ty == .Str),
+                        .None => false,
                     }
+                    let rok = match val_tv.lookup(rhs) {
+                        .Some(t) => t.prov == .Proven && (t.ty == .I32 || t.ty == .F64 || t.ty == .Bool || t.ty == .Str),
+                        .None => false,
+                    }
+                    if !lok || !rok { return false }
                 },
-                _ => {},
+                .UnaryOp { src, .. } => {
+                    let sok = match val_tv.lookup(src) {
+                        .Some(t) => t.prov == .Proven && (t.ty == .I32 || t.ty == .F64 || t.ty == .Bool || t.ty == .Str),
+                        .None => false,
+                    }
+                    if !sok { return false }
+                },
+                _ => return false,
             }
         }
-        if b.term is .Invoke { .. } { return false }
+        match b.term {
+            .Ret { .. } | .Br { .. } | .CondBr { .. } | .Switch { .. } | .Unreachable => {},
+            .Throw { .. } | .Invoke { .. } => return false,
+        }
+    }
+    true
+}
+
+priv fn c_rx_all_inits_safe(m: SsaModule, init_ids: [u64], symbol_safe: bool) -> bool {
+    let init_set: Set<u64> = Set.new()
+    for iid in init_ids { init_set.insert(iid) }
+    for init_id in init_ids {
+        let init_fi = c_rx_find_fn_idx(m, init_id) ?? { continue }
+        let f = m.functions[init_fi]
+        let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .CallDirect { fn_id, .. } => {
+                        if !init_set.contains(fn_id) && !c_rx_is_safe_init_callee(m, fn_id) {
+                            return false
+                        }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        let is_sym_for = symbol_safe && args.len() == 1
+                            && (globals.lookup(recv) ?? "") == "Symbol"
+                            && name_id < m.strings.len() && m.strings[name_id] == "for"
+                            && str_consts.lookup(args[0]) is .Some(_)
+                        if !is_sym_for { return false }
+                    },
+                    .CallIndirect { .. } | .EvalDynamic { .. } => return false,
+                    .IcSet { obj, name_id, .. } => {
+                        let obj_g = globals.lookup(obj) ?? ""
+                        if obj_g == "Symbol" || obj_g == "globalThis" { return false }
+                        if name_id < m.strings.len() {
+                            let pn = m.strings[name_id]
+                            if pn == "RegExp" || pn == "Symbol" || pn == "for" { return false }
+                        }
+                    },
+                    .IcSetElem { obj, .. } => {
+                        let obj_g = globals.lookup(obj) ?? ""
+                        if obj_g == "Symbol" || obj_g == "globalThis" { return false }
+                    },
+                    _ => {},
+                }
+            }
+            if b.term is .Invoke { .. } { return false }
+        }
     }
     true
 }
@@ -1293,43 +1354,20 @@ priv fn c_rx_collect_cell_regex_caps(
     // Returns `(fn_id -> (cap_param_idx -> desc_id), single_fn_global_dids)`.
     let fn_caps: Map<u64, Map<u64, u32>> = Map.new()
     let single_fn_g: Set<u32> = Set.new()
-    let slot_did: Map<u64, u32> = Map.new()
     let did_use_fns: Map<u32, Set<u64>> = Map.new()
     let poisoned_dids: Set<u32> = Set.new()
+    let poisoned_fn_pidx: Map<u64, Set<u64>> = Map.new()
     let symbol_safe = !reassigned_globals.contains("Symbol")
+    let init_ids = c_rx_init_fn_ids(m)
+    if !c_rx_all_inits_safe(m, init_ids, symbol_safe) {
+        return (move fn_caps, move single_fn_g)
+    }
 
-    for init_id in c_rx_init_fn_ids(m) {
+    for init_id in init_ids {
         let init_fi = c_rx_find_fn_idx(m, init_id) ?? { continue }
         let f = m.functions[init_fi]
         let (str_consts, globals, _) = c_collect_consts_and_globals(m, f)
-        // Refuse propagation if init can invoke arbitrary code (outside safe pure built-ins/factories).
-        let init_has_calls = false
-        for b in f.blocks {
-            for inst in b.insts {
-                match inst {
-                    .CallDirect { fn_id, .. } => {
-                        if !c_rx_is_safe_init_callee(m, fn_id) { init_has_calls = true }
-                    },
-                    .IcCallMethod { recv, name_id, args, .. } => {
-                        let is_sym_for = symbol_safe && args.len() == 1
-                            && (globals.lookup(recv) ?? "") == "Symbol"
-                            && name_id < m.strings.len() && m.strings[name_id] == "for"
-                        if !is_sym_for { init_has_calls = true }
-                    },
-                    .CallIndirect { .. } | .EvalDynamic { .. } => {
-                        init_has_calls = true
-                    },
-                    .IcSet { name_id, .. } => {
-                        if name_id < m.strings.len() && m.strings[name_id] == "RegExp" {
-                            init_has_calls = true
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if b.term is .Invoke { .. } { init_has_calls = true }
-        }
-        if init_has_calls { continue }
+        let slot_did: Map<u64, u32> = Map.new()
 
         let local_re_pf: Map<u64, (str, str)> = Map.new()
         let cell_new_vals: Set<u64> = Set.new()
@@ -1460,7 +1498,6 @@ priv fn c_rx_collect_cell_regex_caps(
         }
         // Propagate clean regex cell slots into MakeClosure captures; poison any (fn_id, pidx)
         // where different MakeClosure sites pass different regex descriptors or non-regex values.
-        let poisoned_fn_pidx: Map<u64, Set<u64>> = Map.new()
         for b in f.blocks {
             for inst in b.insts {
                 if inst is .MakeClosure { fn_id, captures, .. } {
