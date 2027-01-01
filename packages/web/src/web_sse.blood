@@ -1,0 +1,562 @@
+namespace jam_web
+
+// Pure native Blood implementation of WHATWG HTML §9.2.6 Server-Sent Events
+// streaming parser (stateless serializable state buffer + streaming UTF-8 decoder).
+// Zero QuickJS dependency; 100% CoW-clean (no mutable globals).
+
+pub const WEB_SSE_MAX_BUFFER_BYTES: u64 = 16777216 // 16 MiB
+pub const WEB_SSE_MAX_EVENTS_PER_FEED: u64 = 4096
+const SSE_EVENT_WIRE_OVERHEAD: u64 = 12 // 3x u32 LE length prefixes (type, data, id)
+
+pub const WEB_SSE_RC_OK: i32 = 0
+pub const WEB_SSE_RC_BUF_TOO_SMALL: i32 = -2
+pub const WEB_SSE_RC_INVALID_STATE: i32 = -3
+pub const WEB_SSE_RC_OVERFLOW: i32 = -6
+
+pub const WEB_SSE_OP_INIT: u32 = 0
+pub const WEB_SSE_OP_FEED: u32 = 1
+pub const WEB_SSE_OP_FINISH: u32 = 2
+
+const SSE_MAGIC_0: u8 = 0x53u8 // 'S'
+const SSE_MAGIC_1: u8 = 0x53u8 // 'S'
+const SSE_MAGIC_2: u8 = 0x45u8 // 'E'
+const SSE_MAGIC_3: u8 = 0x31u8 // '1'
+const SSE_STATE_VERSION: u8 = 1u8
+
+pub struct SseEvent {
+    pub event_type: Vec<u8>
+    pub data: Vec<u8>
+    pub last_event_id: Vec<u8>
+    pub retry_ms: u64
+    pub has_retry: bool
+}
+
+pub struct SseParserState {
+    pub decoder: TextDecoderState
+    pub pending_cr: bool
+    pub has_retry: bool
+    pub overflowed: bool
+    pub retry_ms: u64
+    pub max_bytes: u64
+    pub line_buf: Vec<u8>
+    pub event_type: Vec<u8>
+    pub data_buf: Vec<u8>
+    pub last_event_id: Vec<u8>
+}
+
+priv fn sse_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn sse_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sse_contains_byte(bs: [u8], target: u8) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sse_checked_add(a: u64, b: u64) -> Option<u64> {
+    let max_u64: u64 = 18446744073709551615
+    if a > max_u64 - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn sse_can_grow(cur: u64, add: u64, limit: u64) -> bool {
+    if cur > limit {
+        return false
+    }
+    add <= limit - cur
+}
+
+priv fn sse_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn sse_push_u64_le(mut out: Vec<u8>, v: u64) {
+    sse_push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    sse_push_u32_le(mut out, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn sse_read_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1].to_u32() << 8)
+        | (bs[off + 2].to_u32() << 16)
+        | (bs[off + 3].to_u32() << 24)
+}
+
+priv fn sse_read_u64_le(bs: [u8], off: u64) -> u64 {
+    sse_read_u32_le(bs, off).to_u64() | (sse_read_u32_le(bs, off + 4).to_u64() << 32)
+}
+
+priv fn sse_push_lp(mut out: Vec<u8>, bs: [u8]) {
+    sse_push_u32_le(mut out, bs.len().to_u32())
+    for i in 0..bs.len() {
+        out.push(bs[i])
+    }
+}
+
+priv fn sse_read_lp(bs: [u8], pos: u64, limit: u64) -> Option<(Vec<u8>, u64)> {
+    if bs.len() < pos || bs.len() - pos < 4 {
+        return .None
+    }
+    let n = sse_read_u32_le(bs, pos).to_u64()
+    let start = pos + 4
+    if n > limit || bs.len() - start < n {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(bs[start + i])
+    }
+    .Some((move out, start + n))
+}
+
+priv fn sse_write_out(src: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    let n = src.len()
+    if out_len.len() > 0 {
+        out_len[0] = n
+    }
+    if n > out.len() {
+        return WEB_SSE_RC_BUF_TOO_SMALL
+    }
+    for i in 0..n {
+        out[i] = src[i]
+    }
+    WEB_SSE_RC_OK
+}
+
+priv fn sse_clamp_limit(max_bytes: u64) -> u64 {
+    if max_bytes == 0 || max_bytes > WEB_SSE_MAX_BUFFER_BYTES {
+        WEB_SSE_MAX_BUFFER_BYTES
+    } else {
+        max_bytes
+    }
+}
+
+pub fn web_sse_new() -> SseParserState {
+    web_sse_new_with_limit(WEB_SSE_MAX_BUFFER_BYTES)
+}
+
+pub fn web_sse_new_with_limit(max_bytes: u64) -> SseParserState {
+    SseParserState {
+        decoder: web_decoder_state_new(WEB_ENC_UTF8, TextDecoderOptions { fatal: false, ignore_bom: false }),
+        pending_cr: false,
+        has_retry: false,
+        overflowed: false,
+        retry_ms: 0u64,
+        max_bytes: sse_clamp_limit(max_bytes),
+        line_buf: Vec.new(),
+        event_type: Vec.new(),
+        data_buf: Vec.new(),
+        last_event_id: Vec.new(),
+    }
+}
+
+pub fn web_sse_reset(mut st: SseParserState) {
+    web_decoder_state_reset(mut st.decoder)
+    st.pending_cr = false
+    st.has_retry = false
+    st.overflowed = false
+    st.retry_ms = 0u64
+    st.line_buf.clear()
+    st.event_type.clear()
+    st.data_buf.clear()
+    st.last_event_id.clear()
+}
+
+pub fn web_sse_state_pack(st: SseParserState) -> Vec<u8> {
+    let total = 40u64 + st.line_buf.len() + st.event_type.len() + st.data_buf.len() + st.last_event_id.len() + 16u64
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push(SSE_MAGIC_0)
+    out.push(SSE_MAGIC_1)
+    out.push(SSE_MAGIC_2)
+    out.push(SSE_MAGIC_3)
+    out.push(SSE_STATE_VERSION)
+    let flags: u8 = (if st.pending_cr { 1u8 } else { 0u8 })
+        | (if st.has_retry { 2u8 } else { 0u8 })
+        | (if st.overflowed { 4u8 } else { 0u8 })
+    out.push(flags)
+    out.push(0u8)
+    out.push(0u8)
+    web_decoder_state_pack(st.decoder, mut out)
+    sse_push_u64_le(mut out, st.retry_ms)
+    sse_push_u64_le(mut out, st.max_bytes)
+    sse_push_lp(mut out, st.line_buf.view_of())
+    sse_push_lp(mut out, st.event_type.view_of())
+    sse_push_lp(mut out, st.data_buf.view_of())
+    sse_push_lp(mut out, st.last_event_id.view_of())
+    move out
+}
+
+pub fn web_sse_state_unpack(bs: [u8]) -> Option<SseParserState> {
+    if bs.len() < 56 {
+        return .None
+    }
+    if bs[0] != SSE_MAGIC_0 || bs[1] != SSE_MAGIC_1 || bs[2] != SSE_MAGIC_2 || bs[3] != SSE_MAGIC_3 {
+        return .None
+    }
+    if bs[4] != SSE_STATE_VERSION {
+        return .None
+    }
+    let flags = bs[5]
+    if (flags & 0xF8u8) != 0u8 || bs[6] != 0u8 || bs[7] != 0u8 {
+        return .None
+    }
+    let dec = web_decoder_state_unpack(bs[8..24])
+    if dec.enc_id != WEB_ENC_UTF8 || dec.fatal || dec.ignore_bom || !web_decoder_state_is_valid(dec) {
+        return .None
+    }
+    let retry_ms = sse_read_u64_le(bs, 24)
+    let max_bytes = sse_read_u64_le(bs, 32)
+    if max_bytes == 0 || max_bytes > WEB_SSE_MAX_BUFFER_BYTES {
+        return .None
+    }
+    let (line_buf, p1) = sse_read_lp(bs, 40, max_bytes) ?? { return .None }
+    let (event_type, p2) = sse_read_lp(bs, p1, max_bytes) ?? { return .None }
+    let (data_buf, p3) = sse_read_lp(bs, p2, max_bytes) ?? { return .None }
+    let (last_event_id, p4) = sse_read_lp(bs, p3, max_bytes) ?? { return .None }
+    if p4 != bs.len() {
+        return .None
+    }
+    if event_type.len() > max_bytes - data_buf.len() {
+        return .None
+    }
+    if last_event_id.len() > max_bytes - data_buf.len() - event_type.len() {
+        return .None
+    }
+    .Some(SseParserState {
+        decoder: dec,
+        pending_cr: (flags & 1u8) != 0u8,
+        has_retry: (flags & 2u8) != 0u8,
+        overflowed: (flags & 4u8) != 0u8,
+        retry_ms,
+        max_bytes,
+        line_buf: move line_buf,
+        event_type: move event_type,
+        data_buf: move data_buf,
+        last_event_id: move last_event_id,
+    })
+}
+
+priv fn sse_parse_retry_digits(value: [u8]) -> Option<u64> {
+    if value.is_empty() {
+        return .None
+    }
+    let max_u64: u64 = 18446744073709551615
+    let acc: u64 = 0
+    for i in 0..value.len() {
+        let b = value[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let digit = (b - 0x30u8).to_u64()
+        if acc > (max_u64 - digit) / 10u64 {
+            acc = max_u64
+        } else {
+            acc = acc * 10u64 + digit
+        }
+    }
+    .Some(acc)
+}
+
+priv fn sse_dispatch_event(
+    mut st: SseParserState,
+    mut out_events: Vec<SseEvent>,
+    mut batch_events: [u64; 1],
+    mut batch_bytes: [u64; 1],
+) -> i32 {
+    if st.data_buf.is_empty() {
+        st.event_type.clear()
+        return WEB_SSE_RC_OK
+    }
+    if batch_events[0] >= WEB_SSE_MAX_EVENTS_PER_FEED {
+        st.overflowed = true
+        return WEB_SSE_RC_OVERFLOW
+    }
+    let dlen = st.data_buf.len()
+    let emit_len = if st.data_buf[dlen - 1] == 0x0Au8 { dlen - 1 } else { dlen }
+    let type_len: u64 = if st.event_type.is_empty() { 7u64 } else { st.event_type.len() }
+    let ev_wire_bytes = sse_checked_add(SSE_EVENT_WIRE_OVERHEAD, type_len) ?? {
+        st.overflowed = true
+        return WEB_SSE_RC_OVERFLOW
+    }
+    let ev_wire_bytes2 = sse_checked_add(ev_wire_bytes, emit_len) ?? {
+        st.overflowed = true
+        return WEB_SSE_RC_OVERFLOW
+    }
+    let ev_wire_bytes3 = sse_checked_add(ev_wire_bytes2, st.last_event_id.len()) ?? {
+        st.overflowed = true
+        return WEB_SSE_RC_OVERFLOW
+    }
+    if !sse_can_grow(batch_bytes[0], ev_wire_bytes3, st.max_bytes) {
+        st.overflowed = true
+        return WEB_SSE_RC_OVERFLOW
+    }
+    batch_bytes[0] += ev_wire_bytes3
+    batch_events[0] += 1
+
+    let data_out: Vec<u8> = Vec.with_capacity(emit_len)
+    for i in 0..emit_len {
+        data_out.push(st.data_buf[i])
+    }
+    let ev_type = if st.event_type.is_empty() {
+        let msg: Vec<u8> = Vec.with_capacity(7)
+        msg.push(109u8) // 'm'
+        msg.push(101u8) // 'e'
+        msg.push(115u8) // 's'
+        msg.push(115u8) // 's'
+        msg.push(97u8)  // 'a'
+        msg.push(103u8) // 'g'
+        msg.push(101u8) // 'e'
+        move msg
+    } else {
+        sse_clone_bytes(st.event_type.view_of())
+    }
+    out_events.push(SseEvent {
+        event_type: move ev_type,
+        data: move data_out,
+        last_event_id: sse_clone_bytes(st.last_event_id.view_of()),
+        retry_ms: st.retry_ms,
+        has_retry: st.has_retry,
+    })
+    st.data_buf.clear()
+    st.event_type.clear()
+    WEB_SSE_RC_OK
+}
+
+priv fn sse_process_line(
+    mut st: SseParserState,
+    mut out_events: Vec<SseEvent>,
+    mut batch_events: [u64; 1],
+    mut batch_bytes: [u64; 1],
+) -> i32 {
+    let line = st.line_buf.view_of()
+    if line.is_empty() {
+        return sse_dispatch_event(mut st, mut out_events, mut batch_events, mut batch_bytes)
+    }
+    if line[0] == 0x3Au8 { // ':' comment line
+        return WEB_SSE_RC_OK
+    }
+    let colon: u64 = line.len()
+    for i in 0..line.len() {
+        if line[i] == 0x3Au8 {
+            colon = i
+            break
+        }
+    }
+    let field: [u8] = line[0..colon]
+    let val_start: u64 = if colon < line.len() { colon + 1 } else { line.len() }
+    if val_start < line.len() && line[val_start] == 0x20u8 {
+        val_start += 1
+    }
+    let value: [u8] = line[val_start..line.len()]
+
+    let f_event: [u8; 5] = [101u8, 118u8, 101u8, 110u8, 116u8]
+    let f_data: [u8; 4] = [100u8, 97u8, 116u8, 97u8]
+    let f_id: [u8; 2] = [105u8, 100u8]
+    let f_retry: [u8; 5] = [114u8, 101u8, 116u8, 114u8, 121u8]
+
+    if sse_bytes_eq(field, f_event) {
+        let other = st.data_buf.len() + st.last_event_id.len()
+        if !sse_can_grow(other, value.len(), st.max_bytes) {
+            st.overflowed = true
+            return WEB_SSE_RC_OVERFLOW
+        }
+        st.event_type.clear()
+        for i in 0..value.len() {
+            st.event_type.push(value[i])
+        }
+    } else if sse_bytes_eq(field, f_data) {
+        let cur_total = st.data_buf.len() + st.event_type.len() + st.last_event_id.len()
+        let need = sse_checked_add(value.len(), 1u64) ?? {
+            st.overflowed = true
+            return WEB_SSE_RC_OVERFLOW
+        }
+        if !sse_can_grow(cur_total, need, st.max_bytes) {
+            st.overflowed = true
+            return WEB_SSE_RC_OVERFLOW
+        }
+        for i in 0..value.len() {
+            st.data_buf.push(value[i])
+        }
+        st.data_buf.push(0x0Au8)
+    } else if sse_bytes_eq(field, f_id) {
+        if !sse_contains_byte(value, 0x00u8) {
+            let other = st.data_buf.len() + st.event_type.len()
+            if !sse_can_grow(other, value.len(), st.max_bytes) {
+                st.overflowed = true
+                return WEB_SSE_RC_OVERFLOW
+            }
+            st.last_event_id.clear()
+            for i in 0..value.len() {
+                st.last_event_id.push(value[i])
+            }
+        }
+    } else if sse_bytes_eq(field, f_retry) {
+        if sse_parse_retry_digits(value) is .Some(ms) {
+            st.retry_ms = ms
+            st.has_retry = true
+        }
+    }
+    WEB_SSE_RC_OK
+}
+
+/// Feeds a raw byte chunk into the WHATWG §9.2.6 SSE streaming parser.
+/// Handles split UTF-8 sequences, single leading UTF-8 BOM (including split byte-by-byte),
+/// and split CRLF/CR/LF line terminators across arbitrary chunk boundaries.
+/// Enforces per-state combined budget (`data + event + last_event_id <= max_bytes`, `line_buf <= max_bytes`)
+/// and per-call output amplification budget (`events <= WEB_SSE_MAX_EVENTS_PER_FEED`,
+/// serialized event bytes <= `max_bytes`), failing closed with `WEB_SSE_RC_OVERFLOW`.
+pub fn web_sse_feed(mut st: SseParserState, chunk: [u8], mut out_events: Vec<SseEvent>) -> i32 {
+    if st.overflowed {
+        return WEB_SSE_RC_OVERFLOW
+    }
+    if chunk.is_empty() {
+        return WEB_SSE_RC_OK
+    }
+    let decoded: Vec<u8> = Vec.with_capacity(chunk.len())
+    if !web_text_decode_chunk(mut st.decoder, chunk, true, mut decoded) {
+        return WEB_SSE_RC_INVALID_STATE
+    }
+    let batch_events: [u64; 1] = [0u64]
+    let batch_bytes: [u64; 1] = [0u64]
+    for i in 0..decoded.len() {
+        let b = decoded[i]
+        if b == 0x0Du8 { // '\r'
+            st.pending_cr = true
+            let rc = sse_process_line(mut st, mut out_events, mut batch_events, mut batch_bytes)
+            st.line_buf.clear()
+            if rc != WEB_SSE_RC_OK {
+                return rc
+            }
+        } else if b == 0x0Au8 { // '\n'
+            if st.pending_cr {
+                st.pending_cr = false
+            } else {
+                let rc = sse_process_line(mut st, mut out_events, mut batch_events, mut batch_bytes)
+                st.line_buf.clear()
+                if rc != WEB_SSE_RC_OK {
+                    return rc
+                }
+            }
+        } else {
+            st.pending_cr = false
+            if !sse_can_grow(st.line_buf.len(), 1, st.max_bytes) {
+                st.overflowed = true
+                return WEB_SSE_RC_OVERFLOW
+            }
+            st.line_buf.push(b)
+        }
+    }
+    WEB_SSE_RC_OK
+}
+
+/// Finalizes the stream: flushes/resets the UTF-8 decoder and discards any incomplete
+/// line or undispatched event per WHATWG §9.2.6, preserving `last_event_id` and `retry_ms`.
+pub fn web_sse_finish(mut st: SseParserState) -> i32 {
+    let tmp: Vec<u8> = Vec.new()
+    let empty: [u8] = []
+    let _ = web_text_decode_chunk(mut st.decoder, empty, false, mut tmp)
+    st.pending_cr = false
+    st.line_buf.clear()
+    st.event_type.clear()
+    st.data_buf.clear()
+    if st.overflowed {
+        return WEB_SSE_RC_OVERFLOW
+    }
+    WEB_SSE_RC_OK
+}
+
+/// Flat buffer-based dispatch entry point suitable for `@c_fn("jam_web_sse_dispatch")`.
+///
+/// Ops:
+///   - `WEB_SSE_OP_INIT`: optional 8-byte LE `max_bytes` in `chunk` -> `[state_len:u32][state]`
+///   - `WEB_SSE_OP_FEED`: `state_in` + `chunk` -> `[state_len:u32][state][flags:u8][retry_ms:u64][ev_count:u32][events...]`
+///   - `WEB_SSE_OP_FINISH`: `state_in` -> `[state_len:u32][state]`
+pub fn web_sse_dispatch_impl(
+    op: u32,
+    state_in: [u8],
+    chunk: [u8],
+    mut out: [u8],
+    mut out_len: [u64],
+) -> i32 {
+    if op == WEB_SSE_OP_INIT {
+        let limit = if chunk.len() == 8 {
+            sse_read_u64_le(chunk, 0)
+        } else if chunk.is_empty() {
+            WEB_SSE_MAX_BUFFER_BYTES
+        } else {
+            return WEB_SSE_RC_INVALID_STATE
+        }
+        let st = web_sse_new_with_limit(limit)
+        let packed = web_sse_state_pack(st)
+        let resp: Vec<u8> = Vec.with_capacity(4 + packed.len())
+        sse_push_lp(mut resp, packed.view_of())
+        return sse_write_out(resp.view_of(), mut out, mut out_len)
+    }
+    if op == WEB_SSE_OP_FEED {
+        let st = web_sse_state_unpack(state_in) ?? { return WEB_SSE_RC_INVALID_STATE }
+        let events: Vec<SseEvent> = Vec.new()
+        let rc = web_sse_feed(mut st, chunk, mut events)
+        if rc != WEB_SSE_RC_OK {
+            return rc
+        }
+        if events.len() > 0xFFFFFFFFu64 {
+            return WEB_SSE_RC_OVERFLOW
+        }
+        let packed = web_sse_state_pack(st)
+        let cap = sse_checked_add(17u64, packed.len()) ?? { return WEB_SSE_RC_OVERFLOW }
+        for i in 0..events.len() {
+            cap = sse_checked_add(cap, SSE_EVENT_WIRE_OVERHEAD) ?? { return WEB_SSE_RC_OVERFLOW }
+            cap = sse_checked_add(cap, events[i].event_type.len()) ?? { return WEB_SSE_RC_OVERFLOW }
+            cap = sse_checked_add(cap, events[i].data.len()) ?? { return WEB_SSE_RC_OVERFLOW }
+            cap = sse_checked_add(cap, events[i].last_event_id.len()) ?? { return WEB_SSE_RC_OVERFLOW }
+        }
+        let resp: Vec<u8> = Vec.with_capacity(cap)
+        sse_push_lp(mut resp, packed.view_of())
+        resp.push(if st.has_retry { 1u8 } else { 0u8 })
+        sse_push_u64_le(mut resp, st.retry_ms)
+        sse_push_u32_le(mut resp, events.len().to_u32())
+        for i in 0..events.len() {
+            sse_push_lp(mut resp, events[i].event_type.view_of())
+            sse_push_lp(mut resp, events[i].data.view_of())
+            sse_push_lp(mut resp, events[i].last_event_id.view_of())
+        }
+        return sse_write_out(resp.view_of(), mut out, mut out_len)
+    }
+    if op == WEB_SSE_OP_FINISH {
+        let st = web_sse_state_unpack(state_in) ?? { return WEB_SSE_RC_INVALID_STATE }
+        let rc = web_sse_finish(mut st)
+        if rc != WEB_SSE_RC_OK {
+            return rc
+        }
+        let packed = web_sse_state_pack(st)
+        let resp: Vec<u8> = Vec.with_capacity(4 + packed.len())
+        sse_push_lp(mut resp, packed.view_of())
+        return sse_write_out(resp.view_of(), mut out, mut out_len)
+    }
+    WEB_SSE_RC_INVALID_STATE
+}

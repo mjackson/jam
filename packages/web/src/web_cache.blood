@@ -1,0 +1,884 @@
+namespace jam_web
+
+// Pure native Blood implementation of WHATWG / W3C Service Worker Cache Storage
+// matching & bounded LRU engine (`CacheNamespace`, `CacheStore`).
+// Per-tenant isolated namespaces with strict byte & entry quotas, deterministic
+// LRU eviction, URL normalization (via `web_url_parse`), and RFC 9110 `Vary` matching.
+// Zero QuickJS dependency; 100% CoW-clean (no mutable globals).
+
+pub const WEB_CACHE_OK: i32 = 0
+pub const WEB_CACHE_ERR_NOT_FOUND: i32 = -1
+pub const WEB_CACHE_ERR_INVALID: i32 = -3
+pub const WEB_CACHE_ERR_QUOTA: i32 = -7 // QuotaExceededError
+
+pub const WEB_CACHE_DEFAULT_MAX_BYTES: u64 = 67108864 // 64 MiB
+pub const WEB_CACHE_DEFAULT_MAX_ENTRIES: u64 = 4096
+pub const WEB_CACHE_MAX_BUCKETS_HARD_CAP: u64 = 65536
+pub const CACHE_ENTRY_OVERHEAD_BYTES: u64 = 64
+pub const CACHE_HEADER_OVERHEAD_BYTES: u64 = 16
+
+pub struct CacheHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct CacheRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<CacheHeader>
+}
+
+pub struct CacheResponse {
+    pub status: u16
+    pub status_text: str
+    pub url: str
+    pub headers: Vec<CacheHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Copy)
+pub struct CacheMatchOptions {
+    pub ignore_search: bool
+    pub ignore_method: bool
+    pub ignore_vary: bool
+}
+
+pub struct CacheEntry {
+    pub request: CacheRequest
+    pub normalized_url: str
+    pub response: CacheResponse
+    pub size_bytes: u64
+    pub seq: u64
+    pub last_used: u64
+}
+
+pub struct CacheBucket {
+    pub name: str
+    pub entries: Vec<CacheEntry>
+}
+
+pub struct CacheNamespace {
+    pub tenant_id: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub used_bytes: u64
+    pub entry_count: u64
+    pub next_seq: u64
+    pub clock: u64
+    pub caches: Vec<CacheBucket>
+}
+
+pub struct CacheStore {
+    pub default_max_bytes: u64
+    pub default_max_entries: u64
+    pub namespaces: Vec<CacheNamespace>
+}
+
+pub fn web_cache_default_match_options() -> CacheMatchOptions {
+    CacheMatchOptions {
+        ignore_search: false,
+        ignore_method: false,
+        ignore_vary: false,
+    }
+}
+
+priv fn cache_checked_add(a: u64, b: u64) -> Option<u64> {
+    let max_u64: u64 = 18446744073709551615
+    if a > max_u64 - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn cache_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn cache_clone_headers(src: [CacheHeader]) -> Vec<CacheHeader> {
+    let out: Vec<CacheHeader> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(CacheHeader {
+            name: src[i].name.clone(),
+            value: src[i].value.clone(),
+        })
+    }
+    move out
+}
+
+priv fn cache_clone_request(req: CacheRequest) -> CacheRequest {
+    CacheRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: cache_clone_headers(req.headers.view_of()),
+    }
+}
+
+priv fn cache_clone_response(resp: CacheResponse) -> CacheResponse {
+    CacheResponse {
+        status: resp.status,
+        status_text: resp.status_text.clone(),
+        url: resp.url.clone(),
+        headers: cache_clone_headers(resp.headers.view_of()),
+        body: cache_clone_bytes(resp.body.view_of()),
+    }
+}
+
+priv fn cache_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn cache_is_ows(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+priv fn cache_ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if cache_ascii_lower_byte(ab[i]) != cache_ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cache_bytes_to_str(bs: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        out.push(bs[i])
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn cache_strip_fragment(s: str) -> str {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == 35u8 { // '#'
+            return cache_bytes_to_str(bs[0..i])
+        }
+    }
+    s.clone()
+}
+
+priv fn cache_strip_query(s: str) -> str {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == 63u8 { // '?'
+            return cache_bytes_to_str(bs[0..i])
+        }
+    }
+    s.clone()
+}
+
+/// Normalizes a request URL for cache matching via `web_url_parse` and strips any `#fragment`.
+pub fn web_cache_normalize_url(raw_url: str) -> str {
+    match web_url_parse(raw_url, .None) {
+        .Some(parts) => cache_strip_fragment(parts.href),
+        .None => cache_strip_fragment(raw_url),
+    }
+}
+
+priv fn cache_normalize_ows(src: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    let end = src.len()
+    while start < end && cache_is_ows(src[start]) {
+        start += 1
+    }
+    while end > start && cache_is_ows(src[end - 1]) {
+        end -= 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let in_ws = false
+    for i in start..end {
+        let b = src[i]
+        if cache_is_ows(b) {
+            if !in_ws {
+                out.push(0x20u8)
+                in_ws = true
+            }
+        } else {
+            out.push(b)
+            in_ws = false
+        }
+    }
+    move out
+}
+
+priv fn cache_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Combines all values for `name` (case-insensitive) using ", " per RFC 9110 §5.3,
+/// then trims leading/trailing OWS and collapses internal OWS runs.
+/// Returns `.None` if header is absent (distinguished from `.Some([])` empty header).
+priv fn cache_header_combined_normalized(headers: [CacheHeader], name: str) -> Option<Vec<u8>> {
+    let found = false
+    let buf: Vec<u8> = Vec.new()
+    for i in 0..headers.len() {
+        if cache_ascii_eq_ci(headers[i].name, name) {
+            if found {
+                buf.push(44u8) // ','
+                buf.push(32u8) // ' '
+            } else {
+                found = true
+            }
+            let vb: [u8] = headers[i].value
+            let s: u64 = 0
+            let e = vb.len()
+            while s < e && cache_is_ows(vb[s]) { s += 1 }
+            while e > s && cache_is_ows(vb[e - 1]) { e -= 1 }
+            for j in s..e {
+                buf.push(vb[j])
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    .Some(cache_normalize_ows(buf.view_of()))
+}
+
+/// RFC 9110 §4.1 `Vary` comparison between cached request/response and query request.
+/// `Vary: *` never matches unless `ignore_vary` is handled by the caller.
+priv fn cache_vary_matches(cached_req: CacheRequest, cached_resp: CacheResponse, query_req: CacheRequest) -> bool {
+    let vary_opt = cache_header_combined_normalized(cached_resp.headers.view_of(), "vary")
+    let vary_bytes = match vary_opt {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let bs = vary_bytes.view_of()
+    let i: u64 = 0
+    while i < bs.len() {
+        while i < bs.len() && (bs[i] == 44u8 || cache_is_ows(bs[i])) {
+            i += 1
+        }
+        let start = i
+        while i < bs.len() && bs[i] != 44u8 {
+            i += 1
+        }
+        let end = i
+        while end > start && cache_is_ows(bs[end - 1]) {
+            end -= 1
+        }
+        if end == start {
+            continue
+        }
+        if end - start == 1 && bs[start] == 42u8 { // '*'
+            return false
+        }
+        let field_name = cache_bytes_to_str(bs[start..end])
+        let c_val = cache_header_combined_normalized(cached_req.headers.view_of(), field_name)
+        let q_val = cache_header_combined_normalized(query_req.headers.view_of(), field_name)
+        match (c_val, q_val) {
+            (.None, .None) => {},
+            (.Some(cv), .Some(qv)) => {
+                if !cache_bytes_eq(cv.view_of(), qv.view_of()) {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn cache_entry_matches(entry: CacheEntry, query_req: CacheRequest, query_norm_url: str, opts: CacheMatchOptions) -> bool {
+    if !opts.ignore_method && entry.request.method != query_req.method {
+        return false
+    }
+    if opts.ignore_search {
+        if cache_strip_query(entry.normalized_url) != cache_strip_query(query_norm_url) {
+            return false
+        }
+    } else if entry.normalized_url != query_norm_url {
+        return false
+    }
+    if !opts.ignore_vary {
+        if !cache_vary_matches(entry.request, entry.response, query_req) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cache_compute_entry_size(req: CacheRequest, resp: CacheResponse) -> Option<u64> {
+    let total: u64 = CACHE_ENTRY_OVERHEAD_BYTES
+    total = cache_checked_add(total, req.method.len()) ?? { return .None }
+    total = cache_checked_add(total, req.url.len()) ?? { return .None }
+    for i in 0..req.headers.len() {
+        total = cache_checked_add(total, CACHE_HEADER_OVERHEAD_BYTES) ?? { return .None }
+        total = cache_checked_add(total, req.headers[i].name.len()) ?? { return .None }
+        total = cache_checked_add(total, req.headers[i].value.len()) ?? { return .None }
+    }
+    total = cache_checked_add(total, resp.status_text.len()) ?? { return .None }
+    total = cache_checked_add(total, resp.url.len()) ?? { return .None }
+    for i in 0..resp.headers.len() {
+        total = cache_checked_add(total, CACHE_HEADER_OVERHEAD_BYTES) ?? { return .None }
+        total = cache_checked_add(total, resp.headers[i].name.len()) ?? { return .None }
+        total = cache_checked_add(total, resp.headers[i].value.len()) ?? { return .None }
+    }
+    cache_checked_add(total, resp.body.len())
+}
+
+// ---- CacheNamespace API (single-tenant isolated cache storage) ----
+
+pub fn web_cache_namespace_new(tenant_id: u64, max_bytes: u64, max_entries: u64) -> CacheNamespace {
+    CacheNamespace {
+        tenant_id,
+        max_bytes,
+        max_entries,
+        used_bytes: 0u64,
+        entry_count: 0u64,
+        next_seq: 1u64,
+        clock: 1u64,
+        caches: Vec.new(),
+    }
+}
+
+priv fn cache_ns_find_bucket(ns: CacheNamespace, cache_name: str) -> Option<u64> {
+    for i in 0..ns.caches.len() {
+        if ns.caches[i].name == cache_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cache_ns_tick_clock(mut ns: CacheNamespace) -> u64 {
+    let t = ns.clock
+    let max_u64: u64 = 18446744073709551615
+    if ns.clock < max_u64 {
+        ns.clock += 1
+    }
+    t
+}
+
+priv fn cache_ns_next_seq(mut ns: CacheNamespace) -> u64 {
+    let s = ns.next_seq
+    let max_u64: u64 = 18446744073709551615
+    if ns.next_seq < max_u64 {
+        ns.next_seq += 1
+    }
+    s
+}
+
+priv fn cache_ns_sub_used(mut ns: CacheNamespace, bytes: u64) {
+    if bytes <= ns.used_bytes {
+        ns.used_bytes -= bytes
+    } else {
+        ns.used_bytes = 0u64
+    }
+    if ns.entry_count > 0 {
+        ns.entry_count -= 1
+    }
+}
+
+priv fn cache_ns_max_buckets(ns: CacheNamespace) -> u64 {
+    if ns.max_entries < WEB_CACHE_MAX_BUCKETS_HARD_CAP {
+        ns.max_entries
+    } else {
+        WEB_CACHE_MAX_BUCKETS_HARD_CAP
+    }
+}
+
+pub fn web_cache_ns_open(mut ns: CacheNamespace, cache_name: str) -> i32 {
+    if cache_ns_find_bucket(ns, cache_name) is .Some(idx) {
+        return idx.to_i32()
+    }
+    if ns.caches.len() >= cache_ns_max_buckets(ns) {
+        return WEB_CACHE_ERR_QUOTA
+    }
+    let idx = ns.caches.len()
+    ns.caches.push(CacheBucket {
+        name: cache_name.clone(),
+        entries: Vec.new(),
+    })
+    idx.to_i32()
+}
+
+pub fn web_cache_ns_has(ns: CacheNamespace, cache_name: str) -> bool {
+    cache_ns_find_bucket(ns, cache_name).is_some()
+}
+
+pub fn web_cache_ns_delete(mut ns: CacheNamespace, cache_name: str) -> bool {
+    let idx = cache_ns_find_bucket(ns, cache_name) ?? { return false }
+    let freed_entries = ns.caches[idx].entries.len()
+    let freed_bytes: u64 = 0
+    for i in 0..freed_entries {
+        let eb = ns.caches[idx].entries[i].size_bytes
+        freed_bytes = cache_checked_add(freed_bytes, eb) ?? ns.used_bytes
+    }
+    if freed_bytes <= ns.used_bytes {
+        ns.used_bytes -= freed_bytes
+    } else {
+        ns.used_bytes = 0u64
+    }
+    if freed_entries <= ns.entry_count {
+        ns.entry_count -= freed_entries
+    } else {
+        ns.entry_count = 0u64
+    }
+    try {
+        let _ = ns.caches.remove(idx)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    true
+}
+
+pub fn web_cache_ns_keys(ns: CacheNamespace) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ns.caches.len())
+    for i in 0..ns.caches.len() {
+        out.push(ns.caches[i].name.clone())
+    }
+    move out
+}
+
+@derive(Copy)
+priv struct EvictCandidate {
+    last_used: u64
+    seq: u64
+    bucket_idx: u64
+    entry_idx: u64
+    size_bytes: u64
+}
+
+priv fn evict_cand_less(a: EvictCandidate, b: EvictCandidate) -> bool {
+    a.last_used < b.last_used || (a.last_used == b.last_used && a.seq < b.seq)
+}
+
+priv fn evict_sift_down(mut cands: Vec<EvictCandidate>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2 + 1
+        if left >= end {
+            break
+        }
+        let swap_idx = root
+        if evict_cand_less(cands[swap_idx], cands[left]) {
+            swap_idx = left
+        }
+        let right = left + 1
+        if right < end && evict_cand_less(cands[swap_idx], cands[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = cands[root]
+        cands[root] = cands[swap_idx]
+        cands[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn evict_sort_asc(mut cands: Vec<EvictCandidate>) {
+    let n = cands.len()
+    if n < 2 {
+        return
+    }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        evict_sift_down(mut cands, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = cands[0]
+        cands[0] = cands[end]
+        cands[end] = tmp
+        evict_sift_down(mut cands, 0, end)
+    }
+}
+
+/// Single-pass O(len(entries)) compaction preserving ascending `seq` insertion order.
+priv fn cache_compact_bucket(mut entries: Vec<CacheEntry>, drop_flags: [bool]) -> u64 {
+    let rev: Vec<CacheEntry> = Vec.with_capacity(entries.len())
+    let dropped: u64 = 0
+    while !entries.is_empty() {
+        let idx = entries.len() - 1
+        let item = try {
+            entries.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        if drop_flags[idx] {
+            dropped += 1
+        } else {
+            rev.push(move item)
+        }
+    }
+    while !rev.is_empty() {
+        let item = try {
+            rev.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        entries.push(move item)
+    }
+    dropped
+}
+
+/// Evicts least-recently-used entries (tie-breaking on lowest `seq`) across all buckets
+/// in `O(E log E)` selection + single-pass `O(E)` per-bucket compaction until `ns` can fit
+/// an entry of `need_bytes` and `+1` entry count.
+priv fn cache_ns_evict_to_fit(mut ns: CacheNamespace, need_bytes: u64) -> bool {
+    let target_bytes = ns.max_bytes - need_bytes
+    if ns.used_bytes <= target_bytes && ns.entry_count < ns.max_entries {
+        return true
+    }
+    let n_buckets = ns.caches.len()
+    let offsets: Vec<u64> = Vec.with_capacity(n_buckets)
+    let total: u64 = 0
+    for bi in 0..n_buckets {
+        offsets.push(total)
+        total += ns.caches[bi].entries.len()
+    }
+    if total == 0 {
+        return false
+    }
+    let cands: Vec<EvictCandidate> = Vec.with_capacity(total)
+    for bi in 0..n_buckets {
+        for ei in 0..ns.caches[bi].entries.len() {
+            cands.push(EvictCandidate {
+                last_used: ns.caches[bi].entries[ei].last_used,
+                seq: ns.caches[bi].entries[ei].seq,
+                bucket_idx: bi,
+                entry_idx: ei,
+                size_bytes: ns.caches[bi].entries[ei].size_bytes,
+            })
+        }
+    }
+    evict_sort_asc(mut cands)
+
+    let drop_flags: Vec<bool> = Vec.with_capacity(total)
+    for _ in 0..total {
+        drop_flags.push(false)
+    }
+    let bucket_dirty: Vec<bool> = Vec.with_capacity(n_buckets)
+    for _ in 0..n_buckets {
+        bucket_dirty.push(false)
+    }
+
+    let rem_bytes = ns.used_bytes
+    let rem_count = ns.entry_count
+    let ci: u64 = 0
+    while ci < cands.len() && (rem_bytes > target_bytes || rem_count >= ns.max_entries) {
+        let c = cands[ci]
+        drop_flags[offsets[c.bucket_idx] + c.entry_idx] = true
+        bucket_dirty[c.bucket_idx] = true
+        if c.size_bytes <= rem_bytes {
+            rem_bytes -= c.size_bytes
+        } else {
+            rem_bytes = 0u64
+        }
+        if rem_count > 0 {
+            rem_count -= 1
+        }
+        ci += 1
+    }
+    if rem_bytes > target_bytes || rem_count >= ns.max_entries {
+        return false
+    }
+    for bi in 0..n_buckets {
+        if bucket_dirty[bi] {
+            let start = offsets[bi]
+            let end = start + ns.caches[bi].entries.len()
+            let _ = cache_compact_bucket(mut ns.caches[bi].entries, drop_flags[start..end])
+        }
+    }
+    ns.used_bytes = rem_bytes
+    ns.entry_count = rem_count
+    true
+}
+
+/// Inserts or replaces an entry in `cache_name`, enforcing `max_bytes` and `max_entries`
+/// via deterministic LRU eviction. Returns `WEB_CACHE_ERR_QUOTA` if the single entry
+/// exceeds `ns.max_bytes` (or `max_entries == 0` or bucket limit exceeded) without evicting existing entries.
+pub fn web_cache_ns_put(
+    mut ns: CacheNamespace,
+    cache_name: str,
+    req: CacheRequest,
+    resp: CacheResponse,
+) -> i32 {
+    if req.url.is_empty() || req.method.is_empty() {
+        return WEB_CACHE_ERR_INVALID
+    }
+    let entry_size = cache_compute_entry_size(req, resp) ?? { return WEB_CACHE_ERR_QUOTA }
+    if entry_size > ns.max_bytes || ns.max_entries == 0 {
+        return WEB_CACHE_ERR_QUOTA
+    }
+    let b_rc = web_cache_ns_open(mut ns, cache_name)
+    if b_rc < 0 {
+        return b_rc
+    }
+    let b_idx = b_rc.to_u64()
+    let norm_url = web_cache_normalize_url(req.url)
+
+    // Per W3C Service Workers §5.4 "put", replace existing entries matching
+    // (normalized_url, method) WITH Vary comparison (`ignore_vary: false`).
+    let replace_opts = CacheMatchOptions {
+        ignore_search: false,
+        ignore_method: false,
+        ignore_vary: false,
+    }
+    let elen = ns.caches[b_idx].entries.len()
+    if elen > 0 {
+        let drop_flags: Vec<bool> = Vec.with_capacity(elen)
+        let any_drop = false
+        for i in 0..elen {
+            if cache_entry_matches(ns.caches[b_idx].entries[i], req, norm_url, replace_opts) {
+                drop_flags.push(true)
+                any_drop = true
+                cache_ns_sub_used(mut ns, ns.caches[b_idx].entries[i].size_bytes)
+            } else {
+                drop_flags.push(false)
+            }
+        }
+        if any_drop {
+            let _ = cache_compact_bucket(mut ns.caches[b_idx].entries, drop_flags.view_of())
+        }
+    }
+
+    // Evict LRU entries until both byte and entry quotas accommodate the new entry.
+    if !cache_ns_evict_to_fit(mut ns, entry_size) {
+        return WEB_CACHE_ERR_QUOTA
+    }
+
+    let seq = cache_ns_next_seq(mut ns)
+    let tick = cache_ns_tick_clock(mut ns)
+    ns.caches[b_idx].entries.push(CacheEntry {
+        request: cache_clone_request(req),
+        normalized_url: move norm_url,
+        response: cache_clone_response(resp),
+        size_bytes: entry_size,
+        seq,
+        last_used: tick,
+    })
+    ns.used_bytes += entry_size
+    ns.entry_count += 1
+    WEB_CACHE_OK
+}
+
+pub fn web_cache_ns_match(
+    mut ns: CacheNamespace,
+    cache_name: str,
+    query_req: CacheRequest,
+    opts: CacheMatchOptions,
+) -> Option<CacheResponse> {
+    let b_idx = cache_ns_find_bucket(ns, cache_name) ?? { return .None }
+    let norm_url = web_cache_normalize_url(query_req.url)
+    for i in 0..ns.caches[b_idx].entries.len() {
+        if cache_entry_matches(ns.caches[b_idx].entries[i], query_req, norm_url, opts) {
+            let tick = cache_ns_tick_clock(mut ns)
+            ns.caches[b_idx].entries[i].last_used = tick
+            return .Some(cache_clone_response(ns.caches[b_idx].entries[i].response))
+        }
+    }
+    .None
+}
+
+pub fn web_cache_ns_match_all(
+    mut ns: CacheNamespace,
+    cache_name: str,
+    query_req: CacheRequest,
+    opts: CacheMatchOptions,
+) -> Vec<CacheResponse> {
+    let out: Vec<CacheResponse> = Vec.new()
+    let b_idx = cache_ns_find_bucket(ns, cache_name) ?? { return move out }
+    let norm_url = web_cache_normalize_url(query_req.url)
+    for i in 0..ns.caches[b_idx].entries.len() {
+        if cache_entry_matches(ns.caches[b_idx].entries[i], query_req, norm_url, opts) {
+            let tick = cache_ns_tick_clock(mut ns)
+            ns.caches[b_idx].entries[i].last_used = tick
+            out.push(cache_clone_response(ns.caches[b_idx].entries[i].response))
+        }
+    }
+    move out
+}
+
+/// Returns all stored requests in `cache_name` in deterministic insertion order.
+pub fn web_cache_ns_entry_keys(ns: CacheNamespace, cache_name: str) -> Vec<CacheRequest> {
+    let out: Vec<CacheRequest> = Vec.new()
+    let b_idx = cache_ns_find_bucket(ns, cache_name) ?? { return move out }
+    for i in 0..ns.caches[b_idx].entries.len() {
+        out.push(cache_clone_request(ns.caches[b_idx].entries[i].request))
+    }
+    move out
+}
+
+pub fn web_cache_ns_delete_entry(
+    mut ns: CacheNamespace,
+    cache_name: str,
+    query_req: CacheRequest,
+    opts: CacheMatchOptions,
+) -> bool {
+    let b_idx = cache_ns_find_bucket(ns, cache_name) ?? { return false }
+    let elen = ns.caches[b_idx].entries.len()
+    if elen == 0 {
+        return false
+    }
+    let norm_url = web_cache_normalize_url(query_req.url)
+    let drop_flags: Vec<bool> = Vec.with_capacity(elen)
+    let deleted = false
+    for i in 0..elen {
+        if cache_entry_matches(ns.caches[b_idx].entries[i], query_req, norm_url, opts) {
+            drop_flags.push(true)
+            deleted = true
+            cache_ns_sub_used(mut ns, ns.caches[b_idx].entries[i].size_bytes)
+        } else {
+            drop_flags.push(false)
+        }
+    }
+    if deleted {
+        let _ = cache_compact_bucket(mut ns.caches[b_idx].entries, drop_flags.view_of())
+    }
+    deleted
+}
+
+/// Checks namespace accounting, quota bounds, bucket limits/uniqueness, and insertion-order monotonicity.
+pub fn web_cache_invariants_hold(ns: CacheNamespace) -> bool {
+    if ns.used_bytes > ns.max_bytes || ns.entry_count > ns.max_entries {
+        return false
+    }
+    if ns.caches.len() > cache_ns_max_buckets(ns) {
+        return false
+    }
+    let counted_bytes: u64 = 0
+    let counted_entries: u64 = 0
+    for bi in 0..ns.caches.len() {
+        for bj in (bi + 1)..ns.caches.len() {
+            if ns.caches[bi].name == ns.caches[bj].name {
+                return false
+            }
+        }
+        let prev_seq: u64 = 0
+        for ei in 0..ns.caches[bi].entries.len() {
+            let e = ns.caches[bi].entries[ei]
+            if e.seq <= prev_seq {
+                return false
+            }
+            prev_seq = e.seq
+            let expected_size = cache_compute_entry_size(e.request, e.response) ?? { return false }
+            if e.size_bytes != expected_size {
+                return false
+            }
+            counted_bytes = cache_checked_add(counted_bytes, e.size_bytes) ?? { return false }
+            counted_entries = cache_checked_add(counted_entries, 1u64) ?? { return false }
+        }
+    }
+    counted_bytes == ns.used_bytes && counted_entries == ns.entry_count
+}
+
+// ---- CacheStore API (multi-tenant registry of isolated CacheNamespaces) ----
+
+pub fn web_cache_store_new(default_max_bytes: u64, default_max_entries: u64) -> CacheStore {
+    CacheStore {
+        default_max_bytes: if default_max_bytes == 0 { WEB_CACHE_DEFAULT_MAX_BYTES } else { default_max_bytes },
+        default_max_entries: if default_max_entries == 0 { WEB_CACHE_DEFAULT_MAX_ENTRIES } else { default_max_entries },
+        namespaces: Vec.new(),
+    }
+}
+
+priv fn cache_store_find_tenant(store: CacheStore, tenant_id: u64) -> Option<u64> {
+    for i in 0..store.namespaces.len() {
+        if store.namespaces[i].tenant_id == tenant_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cache_store_ensure_tenant(mut store: CacheStore, tenant_id: u64) -> u64 {
+    if cache_store_find_tenant(store, tenant_id) is .Some(idx) {
+        return idx
+    }
+    let idx = store.namespaces.len()
+    store.namespaces.push(web_cache_namespace_new(tenant_id, store.default_max_bytes, store.default_max_entries))
+    idx
+}
+
+pub fn web_cache_open(mut store: CacheStore, tenant_id: u64, cache_name: str) -> i32 {
+    let t_idx = cache_store_ensure_tenant(mut store, tenant_id)
+    web_cache_ns_open(mut store.namespaces[t_idx], cache_name)
+}
+
+pub fn web_cache_has(store: CacheStore, tenant_id: u64, cache_name: str) -> bool {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return false }
+    web_cache_ns_has(store.namespaces[t_idx], cache_name)
+}
+
+pub fn web_cache_delete(mut store: CacheStore, tenant_id: u64, cache_name: str) -> bool {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return false }
+    web_cache_ns_delete(mut store.namespaces[t_idx], cache_name)
+}
+
+pub fn web_cache_keys(store: CacheStore, tenant_id: u64) -> Vec<str> {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return Vec.new() }
+    web_cache_ns_keys(store.namespaces[t_idx])
+}
+
+pub fn web_cache_put(
+    mut store: CacheStore,
+    tenant_id: u64,
+    cache_name: str,
+    req: CacheRequest,
+    resp: CacheResponse,
+) -> i32 {
+    let t_idx = cache_store_ensure_tenant(mut store, tenant_id)
+    web_cache_ns_put(mut store.namespaces[t_idx], cache_name, req, resp)
+}
+
+pub fn web_cache_match(
+    mut store: CacheStore,
+    tenant_id: u64,
+    cache_name: str,
+    query_req: CacheRequest,
+    opts: CacheMatchOptions,
+) -> Option<CacheResponse> {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return .None }
+    web_cache_ns_match(mut store.namespaces[t_idx], cache_name, query_req, opts)
+}
+
+pub fn web_cache_match_all(
+    mut store: CacheStore,
+    tenant_id: u64,
+    cache_name: str,
+    query_req: CacheRequest,
+    opts: CacheMatchOptions,
+) -> Vec<CacheResponse> {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return Vec.new() }
+    web_cache_ns_match_all(mut store.namespaces[t_idx], cache_name, query_req, opts)
+}
+
+pub fn web_cache_entry_keys(store: CacheStore, tenant_id: u64, cache_name: str) -> Vec<CacheRequest> {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return Vec.new() }
+    web_cache_ns_entry_keys(store.namespaces[t_idx], cache_name)
+}
+
+pub fn web_cache_delete_entry(
+    mut store: CacheStore,
+    tenant_id: u64,
+    cache_name: str,
+    query_req: CacheRequest,
+    opts: CacheMatchOptions,
+) -> bool {
+    let t_idx = cache_store_find_tenant(store, tenant_id) ?? { return false }
+    web_cache_ns_delete_entry(mut store.namespaces[t_idx], cache_name, query_req, opts)
+}
