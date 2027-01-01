@@ -1865,9 +1865,9 @@ priv fn aopt_compute_sync_await_eligible_fns(m: SsaModule) -> Set<u64> {
 }
 
 /// Run async coroutine frame unboxing, dead-await pruning, frame tier lowering, and
-/// (when opted in via `opts.allow_sync_settled_await`) settled-await fast-path elision,
-/// inlined settled-promise diamond collapsing, and `await Promise.resolve(prim)` elision
-/// across every function in `m`.
+/// (when opted in via `opts.allow_sync_settled_await`) closed-world pure-sync `__sync`
+/// shadow lowering, settled-await fast-path elision, inlined settled-promise diamond
+/// collapsing, and `await Promise.resolve(prim)` elision across every function in `m`.
 pub fn opt_async_opt_module_with_opts(
     m: SsaModule,
     esc_db: EscapeDb,
@@ -1875,25 +1875,47 @@ pub fn opt_async_opt_module_with_opts(
 ) -> (SsaModule, OptAsyncStats) {
     let out = m.clone()
     let stats = OptAsyncStats {}
-    let eligible_fns: Set<u64> = if opts.allow_sync_settled_await && opts.require_non_escaping_context {
-        aopt_compute_sync_await_eligible_fns(out)
-    } else {
-        Set.new()
-    }
     let promise_immutable = if opts.allow_sync_settled_await {
         aopt_module_promise_immutable(out)
     } else {
         false
+    }
+    let math_immutable = if opts.allow_sync_settled_await {
+        aopt_module_math_immutable(out)
+    } else {
+        false
+    }
+    let math_imul_id: Option<u32> = if opts.allow_sync_settled_await && math_immutable {
+        let cat = build_intrinsic_catalog()
+        match intrinsic_id_of(cat, "Math", "imul") {
+            .Some(id) => .Some(id.id),
+            .None => .None,
+        }
+    } else {
+        .None
     }
     for fn_item in mut out.functions {
         aopt_prune_dead_awaits(mut fn_item)
         aopt_tier_async_frames(mut fn_item, esc_db, mut stats)
         aopt_unbox_frame_locals(mut out.type_table, mut fn_item, esc_db, mut stats)
         aopt_unbox_promoted_across_suspend(out.type_table, mut fn_item, mut stats)
-        if opts.allow_sync_settled_await {
+    }
+    if opts.allow_sync_settled_await {
+        for fn_item in mut out.functions {
+            aopt_elide_await_promise_resolve(out.strings, mut fn_item, promise_immutable, mut stats)
+        }
+        let sync_direct_fns = aopt_compute_sync_direct_fns(out, promise_immutable, math_immutable, math_imul_id)
+        if !sync_direct_fns.is_empty() {
+            aopt_materialize_sync_shadows(mut out, sync_direct_fns, promise_immutable, math_immutable, math_imul_id, mut stats)
+        }
+        let eligible_fns: Set<u64> = if opts.require_non_escaping_context {
+            aopt_compute_sync_await_eligible_fns(out)
+        } else {
+            Set.new()
+        }
+        for fn_item in mut out.functions {
             let is_eligible = !opts.require_non_escaping_context || eligible_fns.contains(fn_item.id)
             aopt_collapse_inlined_settled_promises(out.type_table, mut fn_item, is_eligible, mut stats)
-            aopt_elide_await_promise_resolve(out.strings, mut fn_item, promise_immutable, mut stats)
             if is_eligible {
                 aopt_opt_settled_awaits(out.type_table, mut fn_item, mut stats)
             }
@@ -1929,12 +1951,36 @@ priv fn aopt_is_global_alias_or_meta_name(name: str) -> bool {
     name == "globalThis" || name == "self" || name == "window" || name == "top"
         || name == "frames" || name == "global" || name == "Function"
         || name == "Reflect" || name == "Object" || name == "Proxy"
-        || name == "eval"
+        || name == "eval" || name == "Symbol" || name == "Array"
+        || name == "AsyncFunction"
 }
 
 priv fn aopt_is_promise_sensitive_prop(name: str) -> bool {
-    name == "Promise" || name == "resolve" || name == "then"
-        || name == "constructor" || name == "prototype"
+    name == "Promise" || name == "resolve" || name == "all"
+        || name == "allSettled" || name == "race" || name == "any"
+        || name == "then" || name == "constructor" || name == "prototype"
+        || name == "iterator" || name == "Symbol" || name == "Array"
+        || name == "species" || name == "defineProperty"
+        || name == "defineProperties" || name == "setPrototypeOf"
+}
+
+priv fn aopt_is_meta_mutate_method(name: str) -> bool {
+    name == "defineProperty" || name == "defineProperties" || name == "setPrototypeOf"
+}
+
+priv fn aopt_is_math_sensitive_prop(name: str) -> bool {
+    name == "Math" || name == "imul" || name == "constructor" || name == "prototype"
+        || name == "defineProperty" || name == "defineProperties" || name == "setPrototypeOf"
+}
+
+priv fn aopt_is_math_read_only_prop(name: str) -> bool {
+    name == "imul" || name == "min" || name == "max" || name == "floor"
+        || name == "ceil" || name == "round" || name == "trunc" || name == "abs"
+        || name == "sqrt" || name == "clz32" || name == "fround" || name == "pow"
+        || name == "sign" || name == "log" || name == "exp" || name == "sin"
+        || name == "cos" || name == "tan" || name == "hypot" || name == "cbrt"
+        || name == "PI" || name == "E" || name == "LN2" || name == "LN10"
+        || name == "LOG2E" || name == "LOG10E" || name == "SQRT2" || name == "SQRT1_2"
 }
 
 priv fn aopt_str_at(strings: Vec<str>, idx: u64) -> str {
@@ -2005,6 +2051,11 @@ priv fn aopt_module_promise_immutable(m: SsaModule) -> bool {
                                 }
                             },
                             .None => return false,
+                        }
+                    },
+                    .IcCallMethod { name_id, .. } => {
+                        if aopt_is_meta_mutate_method(aopt_str_at(m.strings, name_id)) {
+                            return false
                         }
                     },
                     .IcGet { dst, obj, name_id, .. } => {
@@ -2101,6 +2152,16 @@ priv fn aopt_collapse_inlined_settled_promises(
     tbl: SsaTypeTable,
     mut f: SsaFunc,
     is_eligible: bool,
+    mut stats: OptAsyncStats,
+) {
+    aopt_collapse_inlined_settled_promises_impl(tbl, mut f, is_eligible, false, mut stats)
+}
+
+priv fn aopt_collapse_inlined_settled_promises_impl(
+    tbl: SsaTypeTable,
+    mut f: SsaFunc,
+    is_eligible: bool,
+    force_full: bool,
     mut stats: OptAsyncStats,
 ) {
     if f.is_generator || aopt_has_any_yield(f) || f.blocks.is_empty() {
@@ -2307,8 +2368,7 @@ priv fn aopt_collapse_inlined_settled_promises(
         }
 
         let aw_rc_ok = !(aw_tv.rc == .Owned && r_tv.rc == .Borrowed) && !(aw_tv.rc == .Unboxed && r_tv.rc != .Unboxed)
-        let full_collapse = is_eligible
-            && aopt_tail_is_pure(f, cont_bi, 1u64, val_tv)
+        let full_collapse = (force_full || (is_eligible && aopt_tail_is_pure(f, cont_bi, 1u64, val_tv)))
             && aw_rc_ok
             && ssa_is_subtype(tbl, r_tv.ty, aw_tv.ty)
             && ssa_prov_at_least(r_tv.prov, aw_tv.prov)
@@ -2498,6 +2558,1673 @@ priv fn aopt_elide_await_promise_resolve(
 
     if did_any {
         aopt_sweep_dead_defs(mut f, dead_defs)
+    }
+}
+
+/// Conservative closed-world check proving `globalThis.Math` and `Math.imul`
+/// cannot be overwritten or deleted anywhere in `m`.
+priv fn aopt_module_math_immutable(m: SsaModule) -> bool {
+    for f in m.functions {
+        let const_strs: Map<u64, str> = Map.new()
+        let math_objs: Set<u64> = Set.new()
+        let math_methods: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ConstStr { dst, str_id } {
+                    const_strs.insert(dst, aopt_str_at(m.strings, str_id))
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .EvalDynamic { .. } => return false,
+                    .IcSetElem { .. } => return false,
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if intrinsic_id == SSA_INTR_GLOBAL_SET {
+                            if args.len() < 1u64 { return false }
+                            match const_strs.lookup(args[0]) {
+                                .Some(k) => {
+                                    if k == "Math" || aopt_is_global_alias_or_meta_name(k) {
+                                        return false
+                                    }
+                                },
+                                .None => return false,
+                            }
+                        } else if intrinsic_id == SSA_INTR_GLOBAL_GET && args.len() == 1u64 {
+                            if const_strs.lookup(args[0]) is .Some(k) {
+                                if aopt_is_global_alias_or_meta_name(k) {
+                                    return false
+                                }
+                                if k == "Math" {
+                                    math_objs.insert(dst)
+                                }
+                            }
+                        }
+                    },
+                    .IcSet { name_id, .. } => {
+                        if aopt_is_math_sensitive_prop(aopt_str_at(m.strings, name_id)) {
+                            return false
+                        }
+                    },
+                    .FieldSet { shape_id, field_idx, .. } => {
+                        if shape_id >= m.shapes.len() { return false }
+                        let sh = m.shapes[shape_id]
+                        if field_idx >= sh.fields.len() { return false }
+                        if aopt_is_math_sensitive_prop(aopt_str_at(m.strings, sh.fields[field_idx].name_id)) {
+                            return false
+                        }
+                    },
+                    .DeleteProp { key, .. } => {
+                        match const_strs.lookup(key) {
+                            .Some(k) => {
+                                if aopt_is_math_sensitive_prop(k) {
+                                    return false
+                                }
+                            },
+                            .None => return false,
+                        }
+                    },
+                    .IcCallMethod { name_id, .. } => {
+                        if aopt_is_meta_mutate_method(aopt_str_at(m.strings, name_id)) {
+                            return false
+                        }
+                    },
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if math_objs.contains(obj) {
+                            let nm = aopt_str_at(m.strings, name_id)
+                            if !aopt_is_math_read_only_prop(nm) {
+                                return false
+                            }
+                            math_methods.insert(dst)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !math_objs.is_empty() || !math_methods.is_empty() {
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .IcGet { obj, .. } if math_objs.contains(obj) => {},
+                        .CallIndirect { callee, this_val, args, .. } => {
+                            if math_objs.contains(callee) { return false }
+                            if math_objs.contains(this_val) && !math_methods.contains(callee) {
+                                return false
+                            }
+                            for a in args {
+                                if math_objs.contains(a) || math_methods.contains(a) {
+                                    return false
+                                }
+                            }
+                        },
+                        .RcDup { src, .. } | .RcFree { src } if math_objs.contains(src) || math_methods.contains(src) => {},
+                        _ => {
+                            let uses: Vec<u64> = []
+                            ssa_inst_uses(inst, mut uses)
+                            for u in uses {
+                                if math_objs.contains(u) || math_methods.contains(u) {
+                                    return false
+                                }
+                            }
+                        },
+                    }
+                }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(b.term, mut tuses)
+                for u in tuses {
+                    if math_objs.contains(u) || math_methods.contains(u) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv struct AoptSyncDiamond {
+    triple_v: u64
+    prom_v: u64
+    res_fn_v: u64
+    rej_fn_v: u64
+    res_call_dst: u64
+    rej_call_dst: u64
+    has_rej: bool
+    await_dst: u64
+}
+
+priv struct AoptSyncPromiseAll {
+    bi: u64
+    arr_ii: u64
+    arr_v: u64
+    call_ii: u64
+    call_dst: u64
+    callee_v: u64
+    prom_obj_v: u64
+    await_ii: u64
+    await_dst: u64
+    push_iis: Vec<u64>
+    push_dsts: Vec<u64>
+    elem_vals: Vec<u64>
+    elem_call_dsts: Vec<u64>
+}
+
+priv fn aopt_is_pure_prim_producing_binop(op: SsaBinOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .Div | .Mod | .Pow
+        | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr
+        | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => true,
+        .In | .InstanceOf => false,
+    }
+}
+
+/// Returns true if `v` is guaranteed to be a JS primitive at runtime (so `Math.imul`
+/// cannot trigger `valueOf()`/`toString()` callbacks on it).
+priv fn aopt_is_safe_sync_math_arg(
+    v: u64,
+    box_src: Map<u64, u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    prim_def_vals: Set<u64>,
+) -> bool {
+    if prim_def_vals.contains(v) { return true }
+    if aopt_proven_non_thenable_origin(v, box_src, val_tv).is_some() { return true }
+    let (inner, unwrapped) = aopt_unwrap_box(box_src, v)
+    if unwrapped && prim_def_vals.contains(inner) { return true }
+    false
+}
+
+/// Find canonical un-hoisted inlined settled-promise diamonds in `f` whose
+/// resolved value is a proven non-object primitive and whose Promise never escapes.
+priv fn aopt_find_sync_diamonds(
+    f: SsaFunc,
+    val_tv: Map<u64, SsaTypedVal>,
+    box_src: Map<u64, u64>,
+    uses: Map<u64, u64>,
+) -> Vec<AoptSyncDiamond> {
+    let out: Vec<AoptSyncDiamond> = []
+    let const_i32: Map<u64, i32> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstI32 { dst, val } { const_i32.insert(dst, val) }
+        }
+    }
+    let (bb_idx, succs) = aopt_build_bb_maps(f)
+    let pred_count: Vec<u64> = []
+    for _ in 0..f.blocks.len() { pred_count.push(0u64) }
+    for bi in 0..f.blocks.len() {
+        for s in succs[bi] {
+            if s < pred_count.len() { pred_count[s] += 1u64 }
+        }
+    }
+
+    for p_bi in 0..f.blocks.len() {
+        for _p_ii in 0..f.blocks[p_bi].insts.len() {
+            let triple_v = match f.blocks[p_bi].insts[_p_ii] {
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == SSA_INTR_MAKE_PROMISE
+                        && args.is_empty()
+                        && (uses.lookup(dst) ?? 0u64) == 3u64
+                    {
+                        dst
+                    } else {
+                        continue
+                    }
+                },
+                _ => continue,
+            }
+            let prom_opt: Option<u64> = .None
+            let res_fn_opt: Option<u64> = .None
+            let rej_fn_opt: Option<u64> = .None
+            let elems_ok = true
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .IcGetElem { dst, obj, key, .. } && obj == triple_v {
+                        match const_i32.lookup(key) {
+                            .Some(0) => { if prom_opt.is_some() { elems_ok = false } else { prom_opt = .Some(dst) } },
+                            .Some(1) => { if res_fn_opt.is_some() { elems_ok = false } else { res_fn_opt = .Some(dst) } },
+                            .Some(2) => { if rej_fn_opt.is_some() { elems_ok = false } else { rej_fn_opt = .Some(dst) } },
+                            _ => { elems_ok = false },
+                        }
+                    }
+                }
+            }
+            if !elems_ok { continue }
+            let prom_v = match prom_opt { .Some(v) => v, .None => continue }
+            let res_fn_v = match res_fn_opt { .Some(v) => v, .None => continue }
+            let rej_fn_v = match rej_fn_opt { .Some(v) => v, .None => continue }
+
+            let res_bi_opt: Option<u64> = .None
+            let res_call_ii: u64 = 0u64
+            let res_call_dst: u64 = 0u64
+            let res_arg_v: u64 = 0u64
+            let rej_bi_opt: Option<u64> = .None
+            let rej_call_ii: u64 = 0u64
+            let rej_call_dst: u64 = 0u64
+            let rej_err_v: u64 = 0u64
+            let calls_ok = true
+
+            for bi in 0..f.blocks.len() {
+                for ii in 0..f.blocks[bi].insts.len() {
+                    if f.blocks[bi].insts[ii] is .CallIndirect { dst: cdst, callee, args, .. } {
+                        if callee == res_fn_v {
+                            if res_bi_opt.is_some() || args.len() != 1u64 { calls_ok = false; break }
+                            res_bi_opt = .Some(bi)
+                            res_call_ii = ii
+                            res_call_dst = cdst
+                            res_arg_v = args[0]
+                        } else if callee == rej_fn_v {
+                            if rej_bi_opt.is_some() || args.len() != 1u64 { calls_ok = false; break }
+                            rej_bi_opt = .Some(bi)
+                            rej_call_ii = ii
+                            rej_call_dst = cdst
+                            rej_err_v = args[0]
+                        }
+                    }
+                }
+                if !calls_ok { break }
+            }
+            if !calls_ok { continue }
+            let res_bi = match res_bi_opt { .Some(v) => v, .None => continue }
+            if (uses.lookup(res_fn_v) ?? 0u64) != 1u64 { continue }
+            if (uses.lookup(res_call_dst) ?? 0u64) != 0u64 { continue }
+            let cont_id = match f.blocks[res_bi].term {
+                .Br { target, args } if args.len() == 1u64 && args[0] == prom_v => target,
+                _ => continue,
+            }
+            let res_ok = true
+            for ii in 0..f.blocks[res_bi].insts.len() {
+                if ii == res_call_ii { continue }
+                match f.blocks[res_bi].insts[ii] {
+                    .ConstUndef { .. } | .BoxJsVal { .. } => {},
+                    _ => { res_ok = false; break },
+                }
+            }
+            if !res_ok { continue }
+
+            let expected_prom_uses: u64 = 1u64
+            let has_rej = false
+            if rej_bi_opt is .Some(rej_bi) {
+                if rej_bi == res_bi { continue }
+                if (uses.lookup(rej_fn_v) ?? 0u64) != 1u64 { continue }
+                if (uses.lookup(rej_call_dst) ?? 0u64) != 0u64 { continue }
+                if !f.blocks[rej_bi].params.is_empty() { continue }
+                let rej_br_ok = match f.blocks[rej_bi].term {
+                    .Br { target, args } => target == cont_id && args.len() == 1u64 && args[0] == prom_v,
+                    _ => false,
+                }
+                if !rej_br_ok { continue }
+                expected_prom_uses = 2u64
+                let saw_catch = false
+                let rej_ok = true
+                for ii in 0..f.blocks[rej_bi].insts.len() {
+                    if ii == rej_call_ii { continue }
+                    match f.blocks[rej_bi].insts[ii] {
+                        .CatchVal { dst } => {
+                            if ii != 0u64 || dst != rej_err_v { rej_ok = false; break }
+                            saw_catch = true
+                        },
+                        .ConstUndef { .. } => {},
+                        _ => { rej_ok = false; break },
+                    }
+                }
+                if !rej_ok || !saw_catch { continue }
+                has_rej = true
+            } else {
+                if (uses.lookup(rej_fn_v) ?? 0u64) != 0u64 { continue }
+            }
+            if (uses.lookup(prom_v) ?? 0u64) != expected_prom_uses { continue }
+
+            let cont_bi = match bb_idx.lookup(cont_id) { .Some(v) => v, .None => continue }
+            if cont_bi == res_bi || cont_bi == p_bi { continue }
+            if pred_count[cont_bi] != expected_prom_uses { continue }
+            if f.blocks[cont_bi].params.len() != 1u64 || f.blocks[cont_bi].insts.is_empty() { continue }
+            if f.blocks[res_bi].unwind_target != f.blocks[cont_bi].unwind_target { continue }
+            if rej_bi_opt is .Some(rej_bi) {
+                if f.blocks[rej_bi].unwind_target != f.blocks[cont_bi].unwind_target { continue }
+            }
+            let p_param = f.blocks[cont_bi].params[0]
+            let aw_dst = match f.blocks[cont_bi].insts[0] {
+                .Await { dst, src, .. } => {
+                    if src == p_param.val && (uses.lookup(p_param.val) ?? 0u64) == 1u64 {
+                        dst
+                    } else {
+                        continue
+                    }
+                },
+                _ => continue,
+            }
+            if aopt_proven_non_thenable_origin(res_arg_v, box_src, val_tv).is_none() { continue }
+            out.push(AoptSyncDiamond {
+                triple_v,
+                prom_v,
+                res_fn_v,
+                rej_fn_v,
+                res_call_dst,
+                rej_call_dst,
+                has_rej,
+                await_dst: aw_dst,
+            })
+        }
+    }
+    out
+}
+
+/// Find valid single-block `await Promise.all([e0, ..., ek])` sites where every
+/// element is a `CallDirect` to a function in `sync_direct_fns` or a proven
+/// non-thenable primitive, and neither the input array nor the result array escapes.
+priv fn aopt_find_sync_promise_alls(
+    strings: Vec<str>,
+    f: SsaFunc,
+    promise_objs: Set<u64>,
+    all_fns: Map<u64, u64>,
+    sync_direct_fns: Set<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    box_src: Map<u64, u64>,
+    uses: Map<u64, u64>,
+    math_imul_id: Option<u32>,
+) -> Vec<AoptSyncPromiseAll> {
+    let out: Vec<AoptSyncPromiseAll> = []
+    if all_fns.is_empty() { return out }
+
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        let blen = b.insts.len()
+        for call_ii in 0..blen {
+            let (call_dst, callee_v, this_v, arr_v) = match b.insts[call_ii] {
+                .CallIndirect { dst, callee, this_val, args, .. } if args.len() == 1u64 => {
+                    (dst, callee, this_val, args[0])
+                },
+                _ => continue,
+            }
+            let p_obj = match all_fns.lookup(callee_v) { .Some(p) => p, .None => continue }
+            if !promise_objs.contains(p_obj) || this_v != p_obj { continue }
+            if (uses.lookup(call_dst) ?? 0u64) != 1u64 { continue }
+
+            // Locate matching `ArrayNew { dst: arr_v }` earlier in the same block.
+            let arr_ii_opt: Option<u64> = .None
+            for scan in 0..call_ii {
+                if b.insts[scan] is .ArrayNew { dst, .. } && dst == arr_v {
+                    arr_ii_opt = .Some(scan)
+                    break
+                }
+            }
+            let arr_ii = match arr_ii_opt { .Some(i) => i, .None => continue }
+
+            // Inspect every instruction between `arr_ii + 1` and `call_ii`.
+            let push_iis: Vec<u64> = []
+            let push_dsts: Vec<u64> = []
+            let elem_vals: Vec<u64> = []
+            let elem_call_dsts: Vec<u64> = []
+            let elem_call_set: Set<u64> = Set.new()
+            let seq_ok = true
+            let arr_uses_seen: u64 = 1u64 // this CallIndirect
+
+            for scan in (arr_ii + 1u64)..call_ii {
+                match b.insts[scan] {
+                    .ArrayPush { dst: pd, arr, val } => {
+                        if arr != arr_v || (uses.lookup(pd) ?? 0u64) != 0u64 {
+                            seq_ok = false
+                            break
+                        }
+                        let is_sync_cd = elem_call_set.contains(val) && (uses.lookup(val) ?? 0u64) == 1u64
+                        let is_prim = aopt_proven_non_thenable_origin(val, box_src, val_tv).is_some()
+                        if !is_sync_cd && !is_prim {
+                            seq_ok = false
+                            break
+                        }
+                        arr_uses_seen += 1u64
+                        push_iis.push(scan)
+                        push_dsts.push(pd)
+                        elem_vals.push(val)
+                    },
+                    .CallDirect { dst: cd, fn_id, .. } => {
+                        if !sync_direct_fns.contains(fn_id) || (uses.lookup(cd) ?? 0u64) != 1u64 {
+                            seq_ok = false
+                            break
+                        }
+                        elem_call_set.insert(cd)
+                        elem_call_dsts.push(cd)
+                    },
+                    .ConstUndef { .. }
+                    | .ConstNull { .. }
+                    | .ConstBool { .. }
+                    | .ConstI32 { .. }
+                    | .ConstF64 { .. }
+                    | .ConstStr { .. }
+                    | .BoxJsVal { .. }
+                    | .Narrow { .. }
+                    | .UnboxJsVal { .. }
+                    | .RcDup { .. }
+                    | .LoadLocal { .. }
+                    | .TypeGuard { .. } => {},
+                    .BinOp { op, .. } if aopt_is_pure_prim_producing_binop(op) => {},
+                    .UnaryOp { .. } => {},
+                    .IntrinsicCall { intrinsic_id, .. } if math_imul_id is .Some(imid) && intrinsic_id == imid => {},
+                    _ => {
+                        seq_ok = false
+                        break
+                    },
+                }
+            }
+            if !seq_ok { continue }
+            // Ensure input array literal never escapes or receives other pushes.
+            if (uses.lookup(arr_v) ?? 0u64) != arr_uses_seen { continue }
+            // Ensure every sync CallDirect in the range was actually pushed into `arr_v`.
+            if elem_call_dsts.len() > push_dsts.len() { continue }
+            let pushed_set: Set<u64> = Set.new()
+            for ev in elem_vals { pushed_set.insert(ev) }
+            let all_cds_pushed = true
+            for cd in elem_call_dsts {
+                if !pushed_set.contains(cd) { all_cds_pushed = false; break }
+            }
+            if !all_cds_pushed { continue }
+
+            // Find immediate `Await { src: call_dst }` in the same block.
+            let aw_opt: Option<(u64, u64)> = .None
+            let sc = call_ii + 1u64
+            while sc < blen {
+                let si = b.insts[sc]
+                if si is .Await { dst: ad, src, .. } && src == call_dst {
+                    aw_opt = .Some((sc, ad))
+                    break
+                }
+                if aopt_is_suspend(si) || si is .RcFree { .. } | .RcDup { .. } || !aopt_inst_is_pure(si, val_tv) {
+                    break
+                }
+                sc += 1u64
+            }
+            let (await_ii, await_dst) = match aw_opt { .Some(p) => p, .None => continue }
+
+            // Ensure `await_dst` (the resolved results array) never escapes `f`.
+            let res_ok = true
+            for bb in f.blocks {
+                for inst in bb.insts {
+                    match inst {
+                        .IcGet { obj, name_id, .. } if obj == await_dst => {
+                            if aopt_str_at(strings, name_id) != "length" {
+                                res_ok = false
+                                break
+                            }
+                        },
+                        .ArrayLen { arr, .. } if arr == await_dst => {},
+                        .IcGetElem { obj, key, .. } if obj == await_dst && key != await_dst => {},
+                        .ArrayGet { arr, idx, .. } if arr == await_dst && idx != await_dst => {},
+                        .RcFree { src } if src == await_dst => {},
+                        _ => {
+                            let iuses: Vec<u64> = []
+                            ssa_inst_uses(inst, mut iuses)
+                            for u in iuses {
+                                if u == await_dst { res_ok = false; break }
+                            }
+                            if !res_ok { break }
+                        },
+                    }
+                }
+                if !res_ok { break }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(bb.term, mut tuses)
+                for u in tuses {
+                    if u == await_dst { res_ok = false; break }
+                }
+                if !res_ok { break }
+            }
+            if !res_ok { continue }
+
+            out.push(AoptSyncPromiseAll {
+                bi,
+                arr_ii,
+                arr_v,
+                call_ii,
+                call_dst,
+                callee_v,
+                prom_obj_v: p_obj,
+                await_ii,
+                await_dst,
+                push_iis: move push_iis,
+                push_dsts: move push_dsts,
+                elem_vals: move elem_vals,
+                elem_call_dsts: move elem_call_dsts,
+            })
+        }
+    }
+    out
+}
+
+/// Trace single-use `Narrow`/`BoxJsVal`/`RcDup` forward from `start_ii` in `b`
+/// to see if `call_dst` is immediately awaited in the same basic block.
+priv fn aopt_find_imm_await_in_block(b: SsaBlock, start_ii: u64, call_dst: u64, uses: Map<u64, u64>) -> Option<(u64, u64)> {
+    if (uses.lookup(call_dst) ?? 0u64) != 1u64 { return .None }
+    let cur = call_dst
+    let scan = start_ii + 1u64
+    let hops: u64 = 0u64
+    while scan < b.insts.len() && hops < 4u64 {
+        match b.insts[scan] {
+            .Await { dst, src, .. } if src == cur => return .Some((scan, dst)),
+            .Narrow { dst: nd, src, .. }
+            | .BoxJsVal { dst: nd, src }
+            | .RcDup { dst: nd, src } => {
+                if src == cur && (uses.lookup(nd) ?? 0u64) == 1u64 {
+                    cur = nd
+                    hops += 1u64
+                    scan += 1u64
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Check if internal `async fn` `f` is pure-sync-direct relative to `sync_direct_fns`.
+priv fn aopt_fn_is_pure_sync_direct(
+    m: SsaModule,
+    f: SsaFunc,
+    sync_direct_fns: Set<u64>,
+    math_immutable: bool,
+    math_imul_id: Option<u32>,
+) -> bool {
+    if !f.is_async || f.is_generator || f.is_exported || f.blocks.is_empty() { return false }
+    if f.has_this || f.has_new_target || f.capture_count != 0u64 { return false }
+    if f.ret_ty != .Dynamic || f.ret_prov != .Dynamic || f.ret_rc != .Owned { return false }
+    if m.entry_fn_id == .Some(f.id) { return false }
+    if m.module_init_fn_id == .Some(f.id) { return false }
+    for mid in m.module_init_fn_ids {
+        if mid == f.id { return false }
+    }
+    if aopt_has_any_yield(f) { return false }
+
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let box_src: Map<u64, u64> = Map.new()
+    let narrow_src: Map<u64, u64> = Map.new()
+    aopt_collect_val_info(f, mut val_tv, mut box_src, mut narrow_src)
+    let uses = aopt_count_uses(f)
+
+    let const_strs: Map<u64, str> = Map.new()
+    let const_i32: Map<u64, i32> = Map.new()
+    let promise_objs: Set<u64> = Set.new()
+    let promise_obj_list: Vec<u64> = []
+    let promise_all_fns: Map<u64, u64> = Map.new()
+    let math_objs: Set<u64> = Set.new()
+    let math_obj_list: Vec<u64> = []
+    let math_imul_fns: Map<u64, u64> = Map.new()
+    let prim_def_vals: Set<u64> = Set.new()
+
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstStr { dst, str_id } => {
+                    const_strs.insert(dst, aopt_str_at(m.strings, str_id))
+                    prim_def_vals.insert(dst)
+                },
+                .ConstI32 { dst, val } => {
+                    const_i32.insert(dst, val)
+                    prim_def_vals.insert(dst)
+                },
+                .ConstUndef { dst } | .ConstNull { dst } | .ConstBool { dst, .. } | .ConstF64 { dst, .. } => {
+                    prim_def_vals.insert(dst)
+                },
+                .BinOp { dst, op, .. } if aopt_is_pure_prim_producing_binop(op) => {
+                    prim_def_vals.insert(dst)
+                },
+                .UnaryOp { dst, .. } | .TypeGuard { dst, .. } => {
+                    prim_def_vals.insert(dst)
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } if intrinsic_id == SSA_INTR_GLOBAL_GET && args.len() == 1u64 => {
+                    if const_strs.lookup(args[0]) is .Some(k) {
+                        if k == "Promise" {
+                            promise_objs.insert(dst)
+                            promise_obj_list.push(dst)
+                        } else if k == "Math" && math_immutable {
+                            math_objs.insert(dst)
+                            math_obj_list.push(dst)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IcGet { dst, obj, name_id, .. } {
+                let nm = aopt_str_at(m.strings, name_id)
+                if promise_objs.contains(obj) && nm == "all" {
+                    promise_all_fns.insert(dst, obj)
+                } else if math_objs.contains(obj) && nm == "imul" {
+                    math_imul_fns.insert(dst, obj)
+                }
+            }
+        }
+    }
+
+    // Also include results of `Math.imul` calls and `BinOp`s inside `prim_def_vals`,
+    // and propagate through `BoxJsVal`/`Narrow`/block params whose incoming args are all primitive.
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, .. } {
+                if math_imul_id is .Some(imid) && intrinsic_id == imid {
+                    prim_def_vals.insert(dst)
+                }
+            }
+            if inst is .CallIndirect { dst, callee, this_val, args, .. } {
+                if math_imul_fns.lookup(callee) is .Some(mo) && this_val == mo && args.len() == 2u64 {
+                    prim_def_vals.insert(dst)
+                }
+            }
+        }
+    }
+    let (p_bb_idx, _) = aopt_build_bb_maps(f)
+    let pv_changed = true
+    let pv_iter: u64 = 0u64
+    while pv_changed && pv_iter < 8u64 {
+        pv_changed = false
+        pv_iter += 1u64
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .BoxJsVal { dst, src } | .Narrow { dst, src, .. } | .UnboxJsVal { dst, src, .. } => {
+                        if prim_def_vals.contains(src) && !prim_def_vals.contains(dst) {
+                            prim_def_vals.insert(dst)
+                            pv_changed = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Propagate to non-entry block params when EVERY incoming edge provides a prim_def_val.
+        for bi in 1..f.blocks.len() {
+            let b = f.blocks[bi]
+            let nparams = b.params.len()
+            if nparams == 0u64 { continue }
+            for pi in 0..nparams {
+                let pv = b.params[pi].val
+                if prim_def_vals.contains(pv) { continue }
+                let saw_edge = false
+                let all_prim = true
+                for sb in f.blocks {
+                    match sb.term {
+                        .Br { target, args } => {
+                            if target == b.id && pi < args.len() {
+                                saw_edge = true
+                                if !prim_def_vals.contains(args[pi]) { all_prim = false }
+                            }
+                        },
+                        .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == b.id && pi < then_args.len() {
+                                saw_edge = true
+                                if !prim_def_vals.contains(then_args[pi]) { all_prim = false }
+                            }
+                            if else_bb == b.id && pi < else_args.len() {
+                                saw_edge = true
+                                if !prim_def_vals.contains(else_args[pi]) { all_prim = false }
+                            }
+                        },
+                        .Switch { cases, default_bb, default_args, .. } => {
+                            for c in cases {
+                                if c.target == b.id && pi < c.args.len() {
+                                    saw_edge = true
+                                    if !prim_def_vals.contains(c.args[pi]) { all_prim = false }
+                                }
+                            }
+                            if default_bb == b.id && pi < default_args.len() {
+                                saw_edge = true
+                                if !prim_def_vals.contains(default_args[pi]) { all_prim = false }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if saw_edge && all_prim {
+                    prim_def_vals.insert(pv)
+                    pv_changed = true
+                }
+            }
+        }
+    }
+    let _ = p_bb_idx
+
+    let diamonds = aopt_find_sync_diamonds(f, val_tv, box_src, uses)
+    let diamond_triples: Set<u64> = Set.new()
+    let diamond_methods: Set<u64> = Set.new()
+    let diamond_proms: Set<u64> = Set.new()
+    let diamond_call_dsts: Set<u64> = Set.new()
+    let diamond_await_dsts: Set<u64> = Set.new()
+    for d in diamonds {
+        diamond_triples.insert(d.triple_v)
+        diamond_proms.insert(d.prom_v)
+        diamond_methods.insert(d.res_fn_v)
+        diamond_methods.insert(d.rej_fn_v)
+        diamond_call_dsts.insert(d.res_call_dst)
+        if d.has_rej { diamond_call_dsts.insert(d.rej_call_dst) }
+        diamond_await_dsts.insert(d.await_dst)
+    }
+
+    let palls = aopt_find_sync_promise_alls(m.strings, f, promise_objs, promise_all_fns, sync_direct_fns, val_tv, box_src, uses, math_imul_id)
+    let pall_arrs: Set<u64> = Set.new()
+    let pall_push_dsts: Set<u64> = Set.new()
+    let pall_call_dsts: Set<u64> = Set.new()
+    let pall_await_dsts: Set<u64> = Set.new()
+    let pall_elem_call_dsts: Set<u64> = Set.new()
+    for pa in palls {
+        pall_arrs.insert(pa.arr_v)
+        for pd in pa.push_dsts { pall_push_dsts.insert(pd) }
+        pall_call_dsts.insert(pa.call_dst)
+        pall_await_dsts.insert(pa.await_dst)
+        for cd in pa.elem_call_dsts { pall_elem_call_dsts.insert(cd) }
+    }
+
+    let awaited_direct_call_dsts: Set<u64> = Set.new()
+    let awaited_direct_call_list: Vec<u64> = []
+    let awaited_direct_await_dsts: Set<u64> = Set.new()
+    for b in f.blocks {
+        for ii in 0..b.insts.len() {
+            if b.insts[ii] is .CallDirect { dst, fn_id, .. } && sync_direct_fns.contains(fn_id) {
+                if aopt_find_imm_await_in_block(b, ii, dst, uses) is .Some((_, aw_dst)) {
+                    awaited_direct_call_dsts.insert(dst)
+                    awaited_direct_call_list.push(dst)
+                    awaited_direct_await_dsts.insert(aw_dst)
+                }
+            }
+        }
+    }
+
+    // Validate every single instruction and terminator in `f`.
+    for b in f.blocks {
+        if b.term is .Invoke { .. } { return false }
+        for inst in b.insts {
+            match inst {
+                .ConstUndef { .. }
+                | .ConstNull { .. }
+                | .ConstBool { .. }
+                | .ConstI32 { .. }
+                | .ConstF64 { .. }
+                | .ConstStr { .. }
+                | .LoadLocal { .. }
+                | .StoreLocal { .. }
+                | .BinOp { .. }
+                | .UnaryOp { .. }
+                | .TypeGuard { .. }
+                | .Narrow { .. }
+                | .BoxJsVal { .. }
+                | .UnboxJsVal { .. }
+                | .RcDup { .. }
+                | .RcFree { .. }
+                | .CheckInterrupt
+                | .CatchVal { .. } => {},
+                .ArrayNew { dst, .. } => {
+                    if !pall_arrs.contains(dst) { return false }
+                },
+                .ArrayPush { dst, arr, .. } => {
+                    if !pall_arrs.contains(arr) || !pall_push_dsts.contains(dst) { return false }
+                },
+                .ArrayLen { arr, .. } => {
+                    if !pall_await_dsts.contains(arr) { return false }
+                },
+                .ArrayGet { arr, .. } => {
+                    if !pall_await_dsts.contains(arr) { return false }
+                },
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if intrinsic_id == SSA_INTR_GLOBAL_GET {
+                        if !promise_objs.contains(dst) && !math_objs.contains(dst) {
+                            return false
+                        }
+                    } else if intrinsic_id == SSA_INTR_MAKE_PROMISE {
+                        if !diamond_triples.contains(dst) { return false }
+                    } else if math_imul_id is .Some(imid) && intrinsic_id == imid {
+                        if args.len() != 2u64 { return false }
+                    } else {
+                        return false
+                    }
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    let nm = aopt_str_at(m.strings, name_id)
+                    if promise_objs.contains(obj) {
+                        if nm != "all" || !promise_all_fns.contains(dst) { return false }
+                    } else if math_objs.contains(obj) {
+                        if !math_immutable || nm != "imul" || !math_imul_fns.contains(dst) { return false }
+                    } else if pall_await_dsts.contains(obj) {
+                        if nm != "length" { return false }
+                    } else {
+                        return false
+                    }
+                },
+                .IcGetElem { obj, key, .. } => {
+                    if diamond_triples.contains(obj) {
+                        match const_i32.lookup(key) {
+                            .Some(0) | .Some(1) | .Some(2) => {},
+                            _ => return false,
+                        }
+                    } else if pall_await_dsts.contains(obj) {
+                        // Valid non-escaping Promise.all result element access.
+                    } else {
+                        return false
+                    }
+                },
+                .CallIndirect { dst, callee, this_val, args, .. } => {
+                    if diamond_call_dsts.contains(dst) {
+                        if !diamond_methods.contains(callee) { return false }
+                    } else if pall_call_dsts.contains(dst) {
+                        if !promise_all_fns.contains(callee) { return false }
+                    } else if math_imul_fns.lookup(callee) is .Some(mo) {
+                        if !math_immutable || this_val != mo || args.len() != 2u64 { return false }
+                        if !aopt_is_safe_sync_math_arg(args[0], box_src, val_tv, prim_def_vals) { return false }
+                        if !aopt_is_safe_sync_math_arg(args[1], box_src, val_tv, prim_def_vals) { return false }
+                    } else {
+                        return false
+                    }
+                },
+                .CallDirect { dst, fn_id, .. } => {
+                    if !sync_direct_fns.contains(fn_id) { return false }
+                    if !awaited_direct_call_dsts.contains(dst) && !pall_elem_call_dsts.contains(dst) {
+                        return false
+                    }
+                },
+                .Await { dst, src, .. } => {
+                    let ok_prim = aopt_proven_non_thenable_origin(src, box_src, val_tv).is_some()
+                    let ok_diamond = diamond_await_dsts.contains(dst)
+                    let ok_pall = pall_await_dsts.contains(dst)
+                    let ok_direct = awaited_direct_await_dsts.contains(dst)
+                    if !ok_prim && !ok_diamond && !ok_pall && !ok_direct { return false }
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    // Least-fixpoint check proving NO returned value can be a raw Promise, object, or
+    // unvalidated entry parameter (so callers can safely skip `await` unwrapping).
+    let may_thenable: Set<u64> = Set.new()
+    let may_thenable_slot: Set<u64> = Set.new()
+    for p in f.blocks[0].params { may_thenable.insert(p.val) }
+    for sl in 0..f.locals.len() {
+        if f.locals[sl].is_param { may_thenable_slot.insert(sl) }
+    }
+    for d in diamonds {
+        may_thenable.insert(d.triple_v)
+        may_thenable.insert(d.prom_v)
+        may_thenable.insert(d.res_fn_v)
+        may_thenable.insert(d.rej_fn_v)
+    }
+    for pa in palls {
+        may_thenable.insert(pa.arr_v)
+        may_thenable.insert(pa.await_dst)
+        may_thenable.insert(pa.call_dst)
+    }
+    for v in awaited_direct_call_list { may_thenable.insert(v) }
+    for v in promise_obj_list { may_thenable.insert(v) }
+    for v in math_obj_list { may_thenable.insert(v) }
+
+    let (bb_idx, _) = aopt_build_bb_maps(f)
+    let changed = true
+    let iter: u64 = 0u64
+    while changed && iter < 16u64 {
+        changed = false
+        iter += 1u64
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .StoreLocal { slot, src } => {
+                        if may_thenable.contains(src) && !may_thenable_slot.contains(slot) {
+                            may_thenable_slot.insert(slot)
+                            changed = true
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if may_thenable_slot.contains(slot) && !may_thenable.contains(dst) {
+                            may_thenable.insert(dst)
+                            changed = true
+                        }
+                    },
+                    .BoxJsVal { dst, src }
+                    | .Narrow { dst, src, .. }
+                    | .UnboxJsVal { dst, src, .. }
+                    | .RcDup { dst, src } => {
+                        if may_thenable.contains(src) && !may_thenable.contains(dst) {
+                            may_thenable.insert(dst)
+                            changed = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            match b.term {
+                .Br { target, args } => {
+                    if bb_idx.lookup(target) is .Some(ti) {
+                        for ai in 0..args.len() {
+                            if ai < f.blocks[ti].params.len() && may_thenable.contains(args[ai]) {
+                                let pv = f.blocks[ti].params[ai].val
+                                if !may_thenable.contains(pv) {
+                                    may_thenable.insert(pv)
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                },
+                .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                    if bb_idx.lookup(then_bb) is .Some(ti) {
+                        for ai in 0..then_args.len() {
+                            if ai < f.blocks[ti].params.len() && may_thenable.contains(then_args[ai]) {
+                                let pv = f.blocks[ti].params[ai].val
+                                if !may_thenable.contains(pv) {
+                                    may_thenable.insert(pv)
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    if bb_idx.lookup(else_bb) is .Some(ei) {
+                        for ai in 0..else_args.len() {
+                            if ai < f.blocks[ei].params.len() && may_thenable.contains(else_args[ai]) {
+                                let pv = f.blocks[ei].params[ai].val
+                                if !may_thenable.contains(pv) {
+                                    may_thenable.insert(pv)
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                },
+                .Switch { cases, default_bb, default_args, .. } => {
+                    for c in cases {
+                        if bb_idx.lookup(c.target) is .Some(ti) {
+                            for ai in 0..c.args.len() {
+                                if ai < f.blocks[ti].params.len() && may_thenable.contains(c.args[ai]) {
+                                    let pv = f.blocks[ti].params[ai].val
+                                    if !may_thenable.contains(pv) {
+                                        may_thenable.insert(pv)
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if bb_idx.lookup(default_bb) is .Some(di) {
+                        for ai in 0..default_args.len() {
+                            if ai < f.blocks[di].params.len() && may_thenable.contains(default_args[ai]) {
+                                let pv = f.blocks[di].params[ai].val
+                                if !may_thenable.contains(pv) {
+                                    may_thenable.insert(pv)
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if changed { return false }
+
+    for b in f.blocks {
+        if b.term is .Ret { val: .Some(rv) } {
+            if may_thenable.contains(rv) { return false }
+        }
+    }
+    true
+}
+
+/// Collect functions that have at least one non-awaited direct call site or `Invoke`
+/// (escaping raw Promise returned without immediate `await` / `Promise.all`).
+priv fn aopt_compute_non_awaited_fns(m: SsaModule) -> Set<u64> {
+    let bad: Set<u64> = Set.new()
+    for f in m.functions {
+        let uses = aopt_count_uses(f)
+        let const_strs: Map<u64, str> = Map.new()
+        let promise_objs: Set<u64> = Set.new()
+        let promise_all_fns: Map<u64, u64> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ConstStr { dst, str_id } {
+                    const_strs.insert(dst, aopt_str_at(m.strings, str_id))
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_GLOBAL_GET && args.len() == 1u64 {
+                    if const_strs.lookup(args[0]) is .Some(k) && k == "Promise" {
+                        promise_objs.insert(dst)
+                    }
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IcGet { dst, obj, name_id, .. } && promise_objs.contains(obj) && aopt_str_at(m.strings, name_id) == "all" {
+                    promise_all_fns.insert(dst, obj)
+                }
+            }
+        }
+        // Only treat an `ArrayPush` target as a `Promise.all` literal if every use of
+        // the array is either an unused `ArrayPush` or a single `Promise.all(arr)` call
+        // that is immediately awaited in the same basic block.
+        let pall_arrs: Set<u64> = Set.new()
+        for b in f.blocks {
+            for ii in 0..b.insts.len() {
+                if b.insts[ii] is .CallIndirect { dst: cd, callee, this_val, args, .. } && args.len() == 1u64 {
+                    if promise_all_fns.lookup(callee) is .Some(po) && this_val == po {
+                        if aopt_find_imm_await_in_block(b, ii, cd, uses).is_some() {
+                            let av = args[0]
+                            let push_cnt: u64 = 0u64
+                            for scan in 0..ii {
+                                if b.insts[scan] is .ArrayPush { dst: pd, arr, .. } && arr == av && (uses.lookup(pd) ?? 0u64) == 0u64 {
+                                    push_cnt += 1u64
+                                }
+                            }
+                            if (uses.lookup(av) ?? 0u64) == push_cnt + 1u64 {
+                                pall_arrs.insert(av)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pushed_to_pall: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ArrayPush { dst: pd, arr, val } && pall_arrs.contains(arr) && (uses.lookup(pd) ?? 0u64) == 0u64 {
+                    pushed_to_pall.insert(val)
+                }
+            }
+        }
+        for b in f.blocks {
+            if b.term is .Invoke { fn_id, .. } {
+                bad.insert(fn_id)
+            }
+            for ii in 0..b.insts.len() {
+                if b.insts[ii] is .CallDirect { dst, fn_id, .. } {
+                    let is_imm = aopt_find_imm_await_in_block(b, ii, dst, uses).is_some()
+                    let is_pall_elem = pushed_to_pall.contains(dst) && (uses.lookup(dst) ?? 0u64) == 1u64
+                    if !is_imm && !is_pall_elem {
+                        bad.insert(fn_id)
+                    }
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// Compute the closed-world bottom-up fixpoint of pure-sync-direct internal `async fn`s.
+priv fn aopt_compute_sync_direct_fns(
+    m: SsaModule,
+    promise_immutable: bool,
+    math_immutable: bool,
+    math_imul_id: Option<u32>,
+) -> Set<u64> {
+    let sync_fns: Set<u64> = Set.new()
+    if !promise_immutable { return sync_fns }
+    let non_awaited = aopt_compute_non_awaited_fns(m)
+    let changed = true
+    let iter: u64 = 0u64
+    while changed && iter < 64u64 {
+        changed = false
+        iter += 1u64
+        for f in m.functions {
+            if sync_fns.contains(f.id) { continue }
+            if non_awaited.contains(f.id) { continue }
+            if aopt_fn_is_pure_sync_direct(m, f, sync_fns, math_immutable, math_imul_id) {
+                sync_fns.insert(f.id)
+                changed = true
+            }
+        }
+    }
+    sync_fns
+}
+
+/// Replace `dst` with `src` throughout `f` (updating all instructions and terminators).
+priv fn aopt_replace_val_in_func(mut f: SsaFunc, repl: Map<u64, u64>) {
+    if repl.is_empty() { return }
+    for bi in 0..f.blocks.len() {
+        let new_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts {
+            new_insts.push(aopt_rw_inst(inst, repl))
+        }
+        f.blocks[bi].insts = move new_insts
+        f.blocks[bi].term = aopt_rw_term(f.blocks[bi].term.clone(), repl)
+    }
+}
+
+/// Lower `await Promise.all([e0, ..., ek])` inside a `__sync` shadow function:
+/// sequential `CallDirect(ci__sync, ...)` results with zero-allocation scalar
+/// dispatch for numeric indices (or `@heap` `ArrayNew` fallback for dynamic keys).
+priv fn aopt_rewrite_promise_all_in_sync(
+    strings: Vec<str>,
+    mut f: SsaFunc,
+    pa: AoptSyncPromiseAll,
+    sync_id_map: Map<u64, u64>,
+    mut stats: OptAsyncStats,
+) {
+    let k = pa.elem_vals.len()
+    let push_ii_set: Set<u64> = Set.new()
+    for pi in pa.push_iis { push_ii_set.insert(pi) }
+    let elem_cd_set: Set<u64> = Set.new()
+    for cd in pa.elem_call_dsts { elem_cd_set.insert(cd) }
+
+    let const_i32: Map<u64, i32> = Map.new()
+    let const_f64: Map<u64, f64> = Map.new()
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let box_src: Map<u64, u64> = Map.new()
+    let narrow_src: Map<u64, u64> = Map.new()
+    aopt_collect_val_info(f, mut val_tv, mut box_src, mut narrow_src)
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstI32 { dst, val } => const_i32.insert(dst, val),
+                .ConstF64 { dst, val } => const_f64.insert(dst, val),
+                _ => {},
+            }
+        }
+    }
+
+    // Decide whether we can fully scalar-replace `pa.await_dst` (zero alloc!).
+    let can_scalar_replace = k <= 16u64
+    if can_scalar_replace {
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .IcGetElem { obj, key, .. } if obj == pa.await_dst => {
+                        let ktv_opt = val_tv.lookup(key)
+                        let is_num = match ktv_opt {
+                            .Some(ktv) => ktv.prov == .Proven && (ktv.ty == .I32 || ktv.ty == .F64),
+                            .None => false,
+                        }
+                        if !is_num { can_scalar_replace = false; break }
+                    },
+                    .ArrayGet { arr, idx, .. } if arr == pa.await_dst => {
+                        let ktv_opt = val_tv.lookup(idx)
+                        let is_num = match ktv_opt {
+                            .Some(ktv) => ktv.prov == .Proven && (ktv.ty == .I32 || ktv.ty == .F64),
+                            .None => false,
+                        }
+                        if !is_num { can_scalar_replace = false; break }
+                    },
+                    _ => {},
+                }
+            }
+            if !can_scalar_replace { break }
+        }
+    }
+
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+
+    // Rewrite `pa.bi`: drop `arr.new`, `arr.push`, `call.indirect Promise.all`, and `await`.
+    let repl: Map<u64, u64> = Map.new()
+    let mat_arr_v: Option<u64> = .None
+    let new_insts: Vec<SsaInst> = []
+    for ii in 0..f.blocks[pa.bi].insts.len() {
+        if ii == pa.arr_ii || ii == pa.call_ii || push_ii_set.contains(ii) {
+            continue
+        }
+        if ii == pa.await_ii {
+            if !can_scalar_replace {
+                let arr_v = ssa_alloc_val(mut f)
+                new_insts.push(.ArrayNew { dst: arr_v, elem: .Dynamic, init_cap: k, tier: .QuickJsHeap })
+                for ev in pa.elem_vals {
+                    let pd = ssa_alloc_val(mut f)
+                    new_insts.push(.ArrayPush { dst: pd, arr: arr_v, val: ev })
+                }
+                mat_arr_v = .Some(arr_v)
+            }
+            continue
+        }
+        let cur = f.blocks[pa.bi].insts[ii]
+        if cur is .CallDirect { dst, fn_id, args, tv } && elem_cd_set.contains(dst) {
+            let sid = sync_id_map.lookup(fn_id) ?? fn_id
+            new_insts.push(.CallDirect { dst, fn_id: sid, args: args.clone(), tv })
+        } else {
+            new_insts.push(cur.clone())
+        }
+    }
+    f.blocks[pa.bi].insts = move new_insts
+
+    let dead_defs: Set<u64> = Set.new()
+    dead_defs.insert(pa.callee_v)
+    dead_defs.insert(pa.prom_obj_v)
+
+    if !can_scalar_replace {
+        if mat_arr_v is .Some(arr_v) {
+            repl.insert(pa.await_dst, arr_v)
+            aopt_replace_val_in_func(mut f, repl)
+        }
+        aopt_sweep_dead_defs(mut f, dead_defs)
+        stats.settled_await_fast_paths += 1u64
+        return
+    }
+
+    // Scalar-replace `pa.await_dst.length` and `pa.await_dst[idx]`.
+    for bi in 0..f.blocks.len() {
+        let out_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .IcGet { dst, obj, name_id, tv } if obj == pa.await_dst && aopt_str_at(strings, name_id) == "length" => {
+                    let cl = ssa_alloc_val(mut f)
+                    out_insts.push(.ConstI32 { dst: cl, val: k.to_i32() })
+                    if tv.ty == .Dynamic && tv.rc != .Unboxed {
+                        out_insts.push(.BoxJsVal { dst, src: cl })
+                    } else {
+                        out_insts.push(.Narrow { dst, src: cl, guard: .None, tv })
+                    }
+                },
+                .ArrayLen { dst, arr, tv } if arr == pa.await_dst => {
+                    let cl = ssa_alloc_val(mut f)
+                    out_insts.push(.ConstI32 { dst: cl, val: k.to_i32() })
+                    if tv.ty == .Dynamic && tv.rc != .Unboxed {
+                        out_insts.push(.BoxJsVal { dst, src: cl })
+                    } else {
+                        out_insts.push(.Narrow { dst, src: cl, guard: .None, tv })
+                    }
+                },
+                .RcFree { src } if src == pa.await_dst => {},
+                _ => out_insts.push(inst.clone()),
+            }
+        }
+        f.blocks[bi].insts = move out_insts
+    }
+
+    // Replace constant-key `IcGetElem`/`ArrayGet` directly; split dynamic numeric keys into `StrictEq` cascade.
+    let progressed = true
+    let guard_iters: u64 = 0u64
+    while progressed && guard_iters < 64u64 {
+        progressed = false
+        guard_iters += 1u64
+        let bi: u64 = 0u64
+        while bi < f.blocks.len() && !progressed {
+            let blen = f.blocks[bi].insts.len()
+            let ii: u64 = 0u64
+            while ii < blen {
+                let get_info: Option<(u64, u64, SsaTypedVal)> = match f.blocks[bi].insts[ii] {
+                    .IcGetElem { dst, obj, key, tv, .. } if obj == pa.await_dst => .Some((dst, key, tv)),
+                    .ArrayGet { dst, arr, idx, tv } if arr == pa.await_dst => .Some((dst, idx, tv)),
+                    _ => .None,
+                }
+                if get_info is .Some((dst, key, tv)) {
+                    // Check constant integer index first.
+                    let const_idx: Option<u64> = if const_i32.lookup(key) is .Some(iv) {
+                        if iv >= 0 && iv.to_u64() < k { .Some(iv.to_u64()) } else { .None }
+                    } else if const_f64.lookup(key) is .Some(fv) {
+                        let iv = fv.to_i32()
+                        if iv >= 0 && iv.to_f64() == fv && iv.to_u64() < k { .Some(iv.to_u64()) } else { .None }
+                    } else {
+                        .None
+                    }
+                    if const_idx is .Some(ci) {
+                        let ev = pa.elem_vals[ci]
+                        let etv = val_tv.lookup(ev) ?? dyn_tv
+                        if tv.ty == .Dynamic && etv.rc == .Unboxed {
+                            f.blocks[bi].insts[ii] = .BoxJsVal { dst, src: ev }
+                        } else {
+                            f.blocks[bi].insts[ii] = .Narrow { dst, src: ev, guard: .None, tv }
+                        }
+                        ii += 1u64
+                        continue
+                    }
+
+                    // Dynamic numeric index: emit inline `StrictEq` cascade with zero allocation.
+                    let orig_unwind = f.blocks[bi].unwind_target
+                    let orig_term = f.blocks[bi].term.clone()
+                    let pre_insts: Vec<SsaInst> = []
+                    let post_insts: Vec<SsaInst> = []
+                    for pi in 0..ii { pre_insts.push(f.blocks[bi].insts[pi].clone()) }
+                    for pi in (ii + 1u64)..blen { post_insts.push(f.blocks[bi].insts[pi].clone()) }
+
+                    let join_bb = ssa_add_block(mut f, "pall_get_join")
+                    f.blocks[join_bb].unwind_target = orig_unwind
+                    f.blocks[join_bb].params.push(SsaBlockParam { val: dst, ty: tv.ty, prov: tv.prov, rc: tv.rc })
+                    f.blocks[join_bb].insts = move post_insts
+                    f.blocks[join_bb].term = move orig_term
+
+                    if k == 0u64 {
+                        let cu = ssa_alloc_val(mut f)
+                        pre_insts.push(.ConstUndef { dst: cu })
+                        let arg_v = cu
+                        if tv.ty == .Dynamic && tv.rc != .Unboxed {
+                            let bu = ssa_alloc_val(mut f)
+                            pre_insts.push(.BoxJsVal { dst: bu, src: cu })
+                            arg_v = bu
+                        }
+                        f.blocks[bi].insts = move pre_insts
+                        f.blocks[bi].term = .Br { target: join_bb, args: [arg_v] }
+                    } else {
+                        let cur_bb = bi
+                        let cur_pre = move pre_insts
+                        for ei in 0..k {
+                            let ck = ssa_alloc_val(mut f)
+                            let cmp = ssa_alloc_val(mut f)
+                            cur_pre.push(.ConstI32 { dst: ck, val: ei.to_i32() })
+                            cur_pre.push(.BinOp { dst: cmp, op: .StrictEq, lhs: key, rhs: ck, tv: bool_tv })
+                            let hit_bb = ssa_add_block(mut f, "pall_hit")
+                            let next_bb = ssa_add_block(mut f, "pall_next")
+                            f.blocks[hit_bb].unwind_target = orig_unwind
+                            f.blocks[next_bb].unwind_target = orig_unwind
+                            f.blocks[cur_bb].insts = move cur_pre
+                            f.blocks[cur_bb].term = .CondBr {
+                                cond: cmp,
+                                then_bb: hit_bb,
+                                then_args: [],
+                                else_bb: next_bb,
+                                else_args: [],
+                            }
+                            let ev = pa.elem_vals[ei]
+                            let etv = val_tv.lookup(ev) ?? dyn_tv
+                            let hit_arg = ev
+                            if tv.ty == .Dynamic && etv.rc == .Unboxed {
+                                let bev = ssa_alloc_val(mut f)
+                                f.blocks[hit_bb].insts.push(.BoxJsVal { dst: bev, src: ev })
+                                hit_arg = bev
+                            }
+                            f.blocks[hit_bb].term = .Br { target: join_bb, args: [hit_arg] }
+                            cur_bb = next_bb
+                            cur_pre = []
+                        }
+                        let cu = ssa_alloc_val(mut f)
+                        cur_pre.push(.ConstUndef { dst: cu })
+                        let miss_arg = cu
+                        if tv.ty == .Dynamic && tv.rc != .Unboxed {
+                            let bu = ssa_alloc_val(mut f)
+                            cur_pre.push(.BoxJsVal { dst: bu, src: cu })
+                            miss_arg = bu
+                        }
+                        f.blocks[cur_bb].insts = move cur_pre
+                        f.blocks[cur_bb].term = .Br { target: join_bb, args: [miss_arg] }
+                    }
+                    progressed = true
+                    break
+                }
+                ii += 1u64
+            }
+            bi += 1u64
+        }
+    }
+
+    aopt_sweep_dead_defs(mut f, dead_defs)
+    stats.settled_await_fast_paths += 1u64
+}
+
+/// Rewrite `await callee(args)` (where `callee` is in `sync_id_map`) into
+/// `CallDirect(sync_id_map[callee], args)` with zero Promise/Await overhead.
+priv fn aopt_rewrite_awaited_sync_calls(
+    mut f: SsaFunc,
+    sync_id_map: Map<u64, u64>,
+    mut stats: OptAsyncStats,
+) -> bool {
+    let did_any = false
+    let uses = aopt_count_uses(f)
+    let repl: Map<u64, u64> = Map.new()
+    for bi in 0..f.blocks.len() {
+        let drop_aw_iis: Set<u64> = Set.new()
+        let len = f.blocks[bi].insts.len()
+        for ii in 0..len {
+            if f.blocks[bi].insts[ii] is .CallDirect { dst, fn_id, args, tv } {
+                let sync_id = match sync_id_map.lookup(fn_id) { .Some(s) => s, .None => continue }
+                if aopt_find_imm_await_in_block(f.blocks[bi], ii, dst, uses) is .Some((aw_ii, aw_dst)) {
+                    if f.blocks[bi].insts[aw_ii] is .Await { src: aw_src, tv: aw_tv, .. } {
+                        if aw_tv.ty == tv.ty && aw_tv.prov == tv.prov && aw_tv.rc == tv.rc {
+                            f.blocks[bi].insts[ii] = .CallDirect { dst, fn_id: sync_id, args: args.clone(), tv }
+                            drop_aw_iis.insert(aw_ii)
+                            repl.insert(aw_dst, aw_src)
+                            stats.settled_await_fast_paths += 1u64
+                            did_any = true
+                        }
+                    }
+                }
+            }
+        }
+        if !drop_aw_iis.is_empty() {
+            let new_insts: Vec<SsaInst> = []
+            for ii in 0..len {
+                if !drop_aw_iis.contains(ii) {
+                    new_insts.push(f.blocks[bi].insts[ii].clone())
+                }
+            }
+            f.blocks[bi].insts = move new_insts
+        }
+    }
+    if !repl.is_empty() {
+        aopt_replace_val_in_func(mut f, repl)
+    }
+    did_any
+}
+
+/// Replace `CallIndirect(Math.imul, [a, b])` inside a `__sync` function with the
+/// direct `Math.imul` intrinsic (guarded by `proto_epoch == 1` in `emit_ic.blood`).
+priv fn aopt_rewrite_math_imul_in_sync(
+    strings: Vec<str>,
+    mut f: SsaFunc,
+    math_imul_id: u32,
+) {
+    let const_strs: Map<u64, str> = Map.new()
+    let math_objs: Set<u64> = Set.new()
+    let imul_fns: Map<u64, u64> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstStr { dst, str_id } {
+                const_strs.insert(dst, aopt_str_at(strings, str_id))
+            }
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_GLOBAL_GET && args.len() == 1u64 {
+                if const_strs.lookup(args[0]) is .Some(k) && k == "Math" {
+                    math_objs.insert(dst)
+                }
+            }
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IcGet { dst, obj, name_id, .. } && math_objs.contains(obj) && aopt_str_at(strings, name_id) == "imul" {
+                imul_fns.insert(dst, obj)
+            }
+        }
+    }
+    if imul_fns.is_empty() { return }
+    let dead_defs: Set<u64> = Set.new()
+    let did = false
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .CallIndirect { dst, callee, this_val, args, tv } {
+                if imul_fns.lookup(callee) is .Some(mo) && this_val == mo && args.len() == 2u64 {
+                    f.blocks[bi].insts[ii] = .IntrinsicCall { dst, intrinsic_id: math_imul_id, args: args.clone(), tv }
+                    dead_defs.insert(callee)
+                    dead_defs.insert(mo)
+                    did = true
+                }
+            }
+        }
+    }
+    if did { aopt_sweep_dead_defs(mut f, dead_defs) }
+}
+
+/// Eliminate remaining proven non-thenable primitive `Await`s inside a `__sync` function.
+priv fn aopt_elide_prim_awaits_in_sync(tbl: SsaTypeTable, mut f: SsaFunc, mut stats: OptAsyncStats) {
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let box_src: Map<u64, u64> = Map.new()
+    let narrow_src: Map<u64, u64> = Map.new()
+    aopt_collect_val_info(f, mut val_tv, mut box_src, mut narrow_src)
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .Await { dst, src, tv } {
+                if aopt_proven_non_thenable_origin(src, box_src, val_tv).is_none() { continue }
+                let stv = val_tv.lookup(src) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                if tv.ty == .Dynamic && tv.prov == .Dynamic && tv.rc == .Owned && ssa_type_is_unboxed_scalar(stv.ty) {
+                    f.blocks[bi].insts[ii] = .BoxJsVal { dst, src }
+                    stats.settled_await_fast_paths += 1u64
+                } else {
+                    let rc_ok = !(tv.rc == .Owned && stv.rc == .Borrowed) && !(tv.rc == .Unboxed && stv.rc != .Unboxed)
+                    if rc_ok && ssa_is_subtype(tbl, stv.ty, tv.ty) && ssa_prov_at_least(stv.prov, tv.prov) {
+                        f.blocks[bi].insts[ii] = .Narrow { dst, src, guard: .None, tv }
+                        stats.settled_await_fast_paths += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Generate non-async `__sync` shadow functions for all `f` in `sync_direct_fns`,
+/// replace original `async fn` bodies with thin catch-boundary wrappers calling
+/// `f__sync` (resolved/rejected Promise via `rt_op 33`), and rewrite immediately-awaited
+/// calls in all async callers (e.g. `runMicro` / `fetch`).
+priv fn aopt_materialize_sync_shadows(
+    mut out: SsaModule,
+    sync_direct_fns: Set<u64>,
+    promise_immutable: bool,
+    math_immutable: bool,
+    math_imul_id: Option<u32>,
+    mut stats: OptAsyncStats,
+) {
+    let _ = promise_immutable
+    let max_id: u64 = 0u64
+    for f in out.functions {
+        if f.id > max_id { max_id = f.id }
+    }
+    let next_id = max_id + 1u64
+    let sync_id_map: Map<u64, u64> = Map.new()
+    for f in out.functions {
+        if sync_direct_fns.contains(f.id) {
+            sync_id_map.insert(f.id, next_id)
+            next_id += 1u64
+        }
+    }
+
+    let shadows: Vec<SsaFunc> = []
+    let verified_sync_map: Map<u64, u64> = Map.new()
+    let orig_count = out.functions.len()
+
+    for fi in 0..orig_count {
+        let orig = out.functions[fi]
+        let sid = match sync_id_map.lookup(orig.id) { .Some(s) => s, .None => continue }
+        let sname = orig.name.clone()
+        sname.push("__sync")
+        let fs = SsaFunc {
+            id: sid,
+            name: move sname,
+            param_count: orig.param_count,
+            ret_ty: orig.ret_ty,
+            ret_prov: orig.ret_prov,
+            ret_rc: orig.ret_rc,
+            is_async: false,
+            is_generator: false,
+            is_exported: false,
+            has_this: orig.has_this,
+            has_new_target: orig.has_new_target,
+            js_param_count: orig.js_param_count,
+            capture_count: orig.capture_count,
+            locals: orig.locals.clone(),
+            blocks: orig.blocks.clone(),
+            next_val: orig.next_val,
+        }
+
+        // 1. Force-collapse all inlined settled-promise diamonds (`rej_bb` -> `throw err`).
+        aopt_collapse_inlined_settled_promises_impl(out.type_table, mut fs, true, true, mut stats)
+
+        // 2. Rewrite `await Promise.all([...])` patterns (repeat if multiple in same fn).
+        let pa_iters: u64 = 0u64
+        while pa_iters < 16u64 {
+            pa_iters += 1u64
+            let val_tv: Map<u64, SsaTypedVal> = Map.new()
+            let box_src: Map<u64, u64> = Map.new()
+            let narrow_src: Map<u64, u64> = Map.new()
+            aopt_collect_val_info(fs, mut val_tv, mut box_src, mut narrow_src)
+            let uses = aopt_count_uses(fs)
+            let const_strs: Map<u64, str> = Map.new()
+            let promise_objs: Set<u64> = Set.new()
+            let promise_all_fns: Map<u64, u64> = Map.new()
+            for b in fs.blocks {
+                for inst in b.insts {
+                    if inst is .ConstStr { dst, str_id } {
+                        const_strs.insert(dst, aopt_str_at(out.strings, str_id))
+                    }
+                }
+            }
+            for b in fs.blocks {
+                for inst in b.insts {
+                    if inst is .IntrinsicCall { dst, intrinsic_id, args, .. } && intrinsic_id == SSA_INTR_GLOBAL_GET && args.len() == 1u64 {
+                        if const_strs.lookup(args[0]) is .Some(k) && k == "Promise" {
+                            promise_objs.insert(dst)
+                        }
+                    }
+                }
+            }
+            for b in fs.blocks {
+                for inst in b.insts {
+                    if inst is .IcGet { dst, obj, name_id, .. } && promise_objs.contains(obj) && aopt_str_at(out.strings, name_id) == "all" {
+                        promise_all_fns.insert(dst, obj)
+                    }
+                }
+            }
+            let palls = aopt_find_sync_promise_alls(out.strings, fs, promise_objs, promise_all_fns, sync_direct_fns, val_tv, box_src, uses, math_imul_id)
+            if palls.is_empty() { break }
+            aopt_rewrite_promise_all_in_sync(out.strings, mut fs, palls[0].clone(), sync_id_map, mut stats)
+        }
+
+        // 3. Rewrite `await callee(...)` -> `CallDirect(callee__sync, ...)`.
+        let _ = aopt_rewrite_awaited_sync_calls(mut fs, sync_id_map, mut stats)
+
+        // 4. Lower remaining proven primitive `await`s.
+        aopt_elide_prim_awaits_in_sync(out.type_table, mut fs, mut stats)
+
+        // 5. Lower `Math.imul` calls inside `__sync` to the direct intrinsic.
+        if math_immutable {
+            if math_imul_id is .Some(imid) {
+                aopt_rewrite_math_imul_in_sync(out.strings, mut fs, imid)
+            }
+        }
+
+        // Fail closed if any `Await` or `Yield` survived inside the shadow function.
+        if !ssa_func_has_await(fs) && !aopt_has_any_yield(fs) {
+            verified_sync_map.insert(orig.id, sid)
+            shadows.push(move fs)
+        }
+    }
+
+    if verified_sync_map.is_empty() { return }
+
+    // Append all verified `__sync` shadows to the module.
+    for sh in shadows {
+        out.functions.push(sh.clone())
+    }
+
+    // Replace each original `async fn` in `verified_sync_map` with a thin 1-block
+    // wrapper calling `f__sync` (so `emit_coro` emits `ssa_emit_async_sync_wrapper`,
+    // turning normal returns into resolved Promises and throws into rejected Promises!).
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    for fi in 0..orig_count {
+        let orig = out.functions[fi]
+        if verified_sync_map.lookup(orig.id) is .Some(sid) {
+            let entry_params = orig.blocks[0].params.clone()
+            let call_args: Vec<u64> = []
+            for p in entry_params { call_args.push(p.val) }
+            let next_v = orig.next_val
+            let ret_v = next_v
+            next_v += 1u64
+            let wb = SsaBlock {
+                id: 0u64,
+                label: "entry",
+                params: move entry_params,
+                insts: [.CallDirect { dst: ret_v, fn_id: sid, args: move call_args, tv: dyn_tv }],
+                term: .Ret { val: .Some(ret_v) },
+                unwind_target: .None,
+            }
+            out.functions[fi].locals = []
+            out.functions[fi].blocks = [move wb]
+            out.functions[fi].next_val = next_v
+        } else if orig.is_async && !orig.is_generator {
+            // Rewrite immediately-awaited calls to verified `sync_direct_fns` inside
+            // any non-generator async caller (e.g. `runMicro` / `fetch`).
+            let _ = aopt_rewrite_awaited_sync_calls(mut out.functions[fi], verified_sync_map, mut stats)
+        }
     }
 }
 
