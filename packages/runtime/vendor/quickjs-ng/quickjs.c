@@ -11258,7 +11258,8 @@ JSValue JS_GetPropertyStr(JSContext *ctx, JSValueConst this_obj,
 static inline bool js_aot_tracks_prop_mutation(JSContext *ctx, JSObject *p, JSAtom prop)
 {
     return p->is_prototype ||
-           (prop == JS_ATOM_Math && JS_IsObject(ctx->global_obj) &&
+           ((prop == JS_ATOM_Math || prop == JS_ATOM_Object) &&
+            JS_IsObject(ctx->global_obj) &&
             p == JS_VALUE_GET_OBJ(ctx->global_obj));
 }
 
@@ -13028,6 +13029,8 @@ static inline int JS_SetGlobalVar(JSContext *ctx, JSAtom prop, JSValue val,
         if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
                                   JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
             /* fast path */
+            if (unlikely(js_aot_tracks_prop_mutation(ctx, p, prop)))
+                js_aot_bump_proto_epoch(ctx->rt);
             set_value(ctx, &pr->u.value, val);
             return 0;
         }
@@ -20792,6 +20795,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
                                               JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
                         /* fast path */
+                        if (unlikely(js_aot_tracks_prop_mutation(ctx, p, atom)))
+                            js_aot_bump_proto_epoch(ctx->rt);
                         set_value(ctx, &pr->u.value, sp[-1]);
                     } else {
                         goto put_field_slow_path;
@@ -67804,6 +67809,11 @@ void JS_AotProtoEpochSeal(JSContext *ctx) {
             JS_VALUE_GET_OBJ(math_obj)->is_prototype = true;
         }
         JS_FreeValue(ctx, math_obj);
+        JSValue obj_ctor = JS_GetPropertyStr(ctx, ctx->global_obj, "Object");
+        if (JS_IsObject(obj_ctor)) {
+            JS_VALUE_GET_OBJ(obj_ctor)->is_prototype = true;
+        }
+        JS_FreeValue(ctx, obj_ctor);
         ctx->rt->aot_proto_epoch = 1u;
     }
 }
