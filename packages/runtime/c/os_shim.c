@@ -624,6 +624,12 @@ int32_t jam_os_shm_try_take_res(
     return 1;
 }
 
+static int32_t shm_consume_host_wake(JamShmSlot *s) {
+    uint32_t exp = JAM_SHM_STATE_HOST_WAKE;
+    if (__atomic_compare_exchange_n(&s->state, &exp, JAM_SHM_STATE_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 2;
+    return (exp == JAM_SHM_STATE_CLOSED) ? -1 : ((exp == JAM_SHM_STATE_REQ_READY) ? 1 : 2);
+}
+
 int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
     if (!ptr) return -1;
     JamShmSlot *s = (JamShmSlot *)ptr;
@@ -632,35 +638,17 @@ int32_t jam_os_shm_worker_wait(void *ptr, int32_t ipc_fd) {
     for (uint32_t i = 0u; i < spin; i++) {
         uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         if (st == JAM_SHM_STATE_REQ_READY) return 1;
-        if (st == JAM_SHM_STATE_HOST_WAKE) {
-            if (__atomic_compare_exchange_n(&s->state, &st, JAM_SHM_STATE_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                return 2;
-            }
-            if (st == JAM_SHM_STATE_CLOSED) return -1;
-            if (st == JAM_SHM_STATE_REQ_READY) return 1;
-            return 2;
-        }
+        if (st == JAM_SHM_STATE_HOST_WAKE) return shm_consume_host_wake(s);
         if (st == JAM_SHM_STATE_CLOSED) return -1;
         jam_shm_cpu_pause();
     }
 #if defined(__linux__)
-    struct pollfd pfd;
-    pfd.fd = (int)ipc_fd;
-    pfd.events = POLLIN;
-    struct timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 250000000L;
+    struct pollfd pfd = { .fd = (int)ipc_fd, .events = POLLIN, .revents = 0 };
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L };
     for (;;) {
         uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         if (st == JAM_SHM_STATE_REQ_READY) return 1;
-        if (st == JAM_SHM_STATE_HOST_WAKE) {
-            if (__atomic_compare_exchange_n(&s->state, &st, JAM_SHM_STATE_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                return 2;
-            }
-            if (st == JAM_SHM_STATE_CLOSED) return -1;
-            if (st == JAM_SHM_STATE_REQ_READY) return 1;
-            return 2;
-        }
+        if (st == JAM_SHM_STATE_HOST_WAKE) return shm_consume_host_wake(s);
         if (st == JAM_SHM_STATE_CLOSED) return -1;
         if (st != JAM_SHM_STATE_IDLE && st != JAM_SHM_STATE_RES_READY && st != JAM_SHM_STATE_WORKER_FALLBACK) return -1;
         __atomic_store_n(&s->worker_sleeping, 1u, __ATOMIC_RELEASE);

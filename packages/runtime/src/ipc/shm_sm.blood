@@ -1,0 +1,263 @@
+namespace jam_runtime
+
+// Pure-Blood formal state machine modeling the Linux 64 KiB SHM IPC slot
+// (`os_shim.c`), `hs_flush_worker` / `hs_wake_shm_fallback` (`http_host.blood`),
+// and `shm_worker_wait` / `poll(timeout_ms)` (`worker_loop.blood`).
+//
+// Models the exact concurrency bugs fixed in the SHM/AF_UNIX hybrid protocol:
+//   1. Host `signal_state(HOST_WAKE)` uses CAS `IDLE -> HOST_WAKE` so
+//      `REQ_READY`, `RES_READY`, `WORKER_FALLBACK`, and `CLOSED` are never clobbered.
+//   2. Worker `consume_host_wake` uses CAS `HOST_WAKE -> IDLE`; on CAS failure
+//      it returns `-1` on `CLOSED`, `1` on `REQ_READY`, else `2`.
+//   3. Host flushes `ipc_tx` bytes to the AF_UNIX socketpair *before* calling
+//      `signal_state(HOST_WAKE)`.
+//   4. Worker tracks `shm_woke` when `shm_worker_wait` returns `2` and passes
+//      `timeout_ms = 0` to `poll()`, preventing a stale `HOST_WAKE` from
+//      deadlocking the worker in `poll(ipc_fd, -1)` while `REQ_READY` arrives.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ShmSlotPhase {
+    Idle,
+    ReqReady,
+    ResReady,
+    HostWake,
+    Closed,
+    WorkerFallback,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ShmWorkerLoc {
+    LoopTop,
+    SleepingFutex,
+    WokeToPoll,
+    InPollWait,
+    ExecutingShm,
+    Exited,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ShmSlotSm {
+    pub state: ShmSlotPhase
+    pub worker_sleeping: bool
+    pub worker_loc: ShmWorkerLoc
+    pub shm_active: bool
+    pub ipc_tx_pending: bool
+    pub shm_woke: bool
+    pub clobbered: bool
+    pub lost_wakeup: bool
+}
+
+pub fn shm_sm_new() -> ShmSlotSm {
+    ShmSlotSm {
+        state: .Idle,
+        worker_sleeping: false,
+        worker_loc: .LoopTop,
+        shm_active: false,
+        ipc_tx_pending: false,
+        shm_woke: false,
+        clobbered: false,
+        lost_wakeup: false,
+    }
+}
+
+pub fn shm_sm_invariants_hold(s: ShmSlotSm) -> bool {
+    if s.clobbered || s.lost_wakeup { return false }
+    if s.worker_sleeping && s.worker_loc != .SleepingFutex { return false }
+    if !s.worker_sleeping && s.worker_loc == .SleepingFutex { return false }
+    if s.worker_loc == .SleepingFutex && (s.state == .ReqReady || s.state == .HostWake || s.state == .Closed) {
+        return false
+    }
+    if s.worker_loc == .InPollWait && (s.state == .ReqReady || s.ipc_tx_pending) {
+        return false
+    }
+    if s.shm_active && s.state == .HostWake { return false }
+    true
+}
+
+// Host submits a fast-path request when idle (mirrors `jam_os_shm_submit_req`).
+pub fn shm_sm_host_submit_req(mut s: ShmSlotSm) -> bool {
+    if s.state != .Idle || s.shm_active || s.ipc_tx_pending { return false }
+    s.state = .ReqReady
+    s.shm_active = true
+    if s.worker_sleeping {
+        // Dekker wake: host sees worker_sleeping == 1 after RELEASE store + SEQ_CST fence.
+        s.worker_sleeping = false
+        s.worker_loc = .LoopTop
+    }
+    true
+}
+
+// Host flushes AF_UNIX bytes first, then signals `HOST_WAKE` via CAS `IDLE -> HOST_WAKE`
+// (mirrors `hs_flush_worker` -> `hs_wake_shm_fallback` -> `jam_os_shm_signal_state`).
+// When `allow_race` is true, models a concurrent worker/host state update arriving
+// between checking `!shm_active` and executing `jam_os_shm_signal_state(HOST_WAKE)`.
+priv fn shm_sm_host_flush_and_wake_ex(mut s: ShmSlotSm, use_cas_wake: bool, allow_race: bool) -> bool {
+    if s.state == .Closed { return false }
+    s.ipc_tx_pending = true
+    if allow_race || !s.shm_active {
+        if use_cas_wake {
+            if s.state == .Idle {
+                s.state = .HostWake
+                if s.worker_sleeping {
+                    s.worker_sleeping = false
+                    s.worker_loc = .LoopTop
+                }
+            }
+        } else {
+            // Mutant: unconditional store clobbers REQ_READY / RES_READY / WORKER_FALLBACK / CLOSED.
+            if s.state != .Idle && s.state != .HostWake {
+                s.clobbered = true
+            }
+            s.state = .HostWake
+            if s.worker_sleeping {
+                s.worker_sleeping = false
+                s.worker_loc = .LoopTop
+            }
+        }
+    }
+    true
+}
+
+pub fn shm_sm_host_flush_and_wake(mut s: ShmSlotSm, use_cas_wake: bool) -> bool {
+    shm_sm_host_flush_and_wake_ex(mut s, use_cas_wake, false)
+}
+
+// Delayed/stale `HOST_WAKE` arriving after the worker already drained the AF_UNIX frame.
+pub fn shm_sm_stale_host_wake(mut s: ShmSlotSm) -> bool {
+    if s.state != .Idle || s.shm_active || s.ipc_tx_pending { return false }
+    s.state = .HostWake
+    if s.worker_sleeping {
+        s.worker_sleeping = false
+        s.worker_loc = .LoopTop
+    }
+    true
+}
+
+// Host closes the slot unconditionally (mirrors `hs_stop_worker_slot`).
+pub fn shm_sm_host_close(mut s: ShmSlotSm) -> bool {
+    if s.state == .Closed { return false }
+    s.state = .Closed
+    s.shm_active = false
+    if s.worker_sleeping {
+        s.worker_sleeping = false
+        s.worker_loc = .LoopTop
+    }
+    true
+}
+
+// Worker enters `jam_os_shm_worker_wait` from LoopTop.
+pub fn shm_sm_worker_wait_step(mut s: ShmSlotSm, use_cas_consume: bool) -> bool {
+    if s.worker_loc != .LoopTop { return false }
+    match s.state {
+        .ReqReady => {
+            s.worker_loc = .ExecutingShm
+            true
+        },
+        .HostWake => {
+            if use_cas_consume {
+                s.state = .Idle
+            } else {
+                // Mutant: unconditional IDLE store could clobber a concurrent CLOSED/REQ_READY.
+                s.state = .Idle
+            }
+            s.shm_woke = true
+            s.worker_loc = .WokeToPoll
+            true
+        },
+        .Closed => {
+            s.worker_loc = .Exited
+            true
+        },
+        .Idle | .ResReady | .WorkerFallback => {
+            s.worker_sleeping = true
+            s.worker_loc = .SleepingFutex
+            true
+        },
+    }
+}
+
+// Worker observes a concurrent transition to `CLOSED` or `REQ_READY` right as it
+// attempts to consume `HOST_WAKE` (models the race that unconditional store loses).
+pub fn shm_sm_worker_consume_race(mut s: ShmSlotSm, race_target: ShmSlotPhase, use_cas_consume: bool) -> bool {
+    if s.worker_loc != .LoopTop || s.state != .HostWake { return false }
+    if race_target != .Closed && race_target != .ReqReady { return false }
+    s.state = race_target
+    if use_cas_consume {
+        if s.state == .Closed {
+            s.shm_active = false
+            s.worker_loc = .Exited
+        } else {
+            s.worker_loc = .ExecutingShm
+        }
+    } else {
+        // Mutant: unconditional store overwrites CLOSED/REQ_READY with IDLE.
+        s.state = .Idle
+        s.clobbered = true
+        s.shm_woke = true
+        s.worker_loc = .WokeToPoll
+    }
+    true
+}
+
+// Worker executes fast-path SHM request and publishes `RES_READY`.
+pub fn shm_sm_worker_finish_shm(mut s: ShmSlotSm) -> bool {
+    if s.worker_loc != .ExecutingShm || s.state != .ReqReady { return false }
+    s.state = .ResReady
+    s.worker_loc = .LoopTop
+    true
+}
+
+// Worker executes fast-path SHM request and falls back to AF_UNIX (`WORKER_FALLBACK`).
+pub fn shm_sm_worker_fallback(mut s: ShmSlotSm) -> bool {
+    if s.worker_loc != .ExecutingShm || s.state != .ReqReady { return false }
+    s.state = .WorkerFallback
+    s.worker_loc = .LoopTop
+    true
+}
+
+// Host consumes `RES_READY` or `WORKER_FALLBACK` (mirrors `jam_os_shm_try_take_res`).
+pub fn shm_sm_host_take_res(mut s: ShmSlotSm) -> bool {
+    if s.state != .ResReady && s.state != .WorkerFallback { return false }
+    s.state = .Idle
+    s.shm_active = false
+    true
+}
+
+// Worker runs `poll(ipc_fd, timeout_ms)` after waking from `shm_worker_wait` with `2`.
+pub fn shm_sm_worker_poll_step(mut s: ShmSlotSm, respect_shm_woke: bool) -> bool {
+    if s.worker_loc != .WokeToPoll { return false }
+    if s.ipc_tx_pending {
+        s.ipc_tx_pending = false
+        s.shm_woke = false
+        s.worker_loc = .LoopTop
+        return true
+    }
+    if respect_shm_woke && s.shm_woke {
+        // timeout_ms == 0 returns immediately without sleeping.
+        s.shm_woke = false
+        s.worker_loc = .LoopTop
+        return true
+    }
+    // Mutant (or no shm_woke): blocks in poll(ipc_fd, -1).
+    s.shm_woke = false
+    s.worker_loc = .InPollWait
+    if s.state == .ReqReady {
+        s.lost_wakeup = true
+    }
+    true
+}
+
+// Worker blocked in `poll(ipc_fd, -1)` is woken when AF_UNIX becomes readable or slot closes.
+pub fn shm_sm_worker_poll_wake(mut s: ShmSlotSm) -> bool {
+    if s.worker_loc != .InPollWait { return false }
+    if s.state == .Closed {
+        s.worker_loc = .Exited
+        return true
+    }
+    if s.ipc_tx_pending {
+        s.ipc_tx_pending = false
+        s.worker_loc = .LoopTop
+        return true
+    }
+    false
+}
