@@ -1,0 +1,1216 @@
+namespace jam_web
+
+// Pure-Blood CoW-clean RFC 6455 WebSocket wire codec.
+// Designed for both outbound clients and future inbound host-held WebSocket hibernation.
+// Zero mutable globals; reuses std.crypto.sha1_into, std.crypto.ct_eq, and std.enc.base64_*.
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_MAX_CONTROL_BYTES: u64 = 125
+pub const WS_MAX_MESSAGE_BYTES: u64 = 16777216
+pub const WS_MAX_FRAME_HEADER_BYTES: u64 = 14
+pub const WS_MAX_HANDSHAKE_HEAD_BYTES: u64 = 16384
+pub const WS_MAX_HANDSHAKE_HEADERS: u64 = 128
+
+// RFC 6455 opcodes
+pub const WS_OP_CONT: u8 = 0x0u8
+pub const WS_OP_TEXT: u8 = 0x1u8
+pub const WS_OP_BINARY: u8 = 0x2u8
+pub const WS_OP_CLOSE: u8 = 0x8u8
+pub const WS_OP_PING: u8 = 0x9u8
+pub const WS_OP_PONG: u8 = 0xAu8
+
+// RFC 6455 close status codes
+pub const WS_CLOSE_NORMAL: u16 = 1000u16
+pub const WS_CLOSE_GOING_AWAY: u16 = 1001u16
+pub const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const WS_CLOSE_UNSUPPORTED_DATA: u16 = 1003u16
+pub const WS_CLOSE_NO_STATUS: u16 = 1005u16
+pub const WS_CLOSE_ABNORMAL: u16 = 1006u16
+pub const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007u16
+pub const WS_CLOSE_POLICY_VIOLATION: u16 = 1008u16
+pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+pub const WS_CLOSE_MANDATORY_EXT: u16 = 1010u16
+pub const WS_CLOSE_INTERNAL_ERROR: u16 = 1011u16
+pub const WS_CLOSE_TLS_HANDSHAKE: u16 = 1015u16
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WsRole {
+    Client,
+    Server,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WsError {
+    InvalidSubprotocol,
+    InvalidHandshakeHeader,
+    HandshakeStatus,
+    HandshakeUpgrade,
+    HandshakeConnection,
+    HandshakeAccept,
+    HandshakeProtocol,
+    HandshakeExtensions,
+    HandshakeTooLarge,
+    ProtocolError,
+    InvalidUtf8,
+    MessageTooBig,
+    InvalidCloseCode,
+    InvalidCloseReason,
+    HeaderInjection,
+    BufferOverflow,
+}
+
+pub fn ws_error_close_code(err: WsError) -> u16 {
+    match err {
+        .InvalidUtf8 | .InvalidCloseReason => WS_CLOSE_INVALID_PAYLOAD,
+        .MessageTooBig => WS_CLOSE_MESSAGE_TOO_BIG,
+        _ => WS_CLOSE_PROTOCOL_ERROR,
+    }
+}
+
+pub struct WsHandshakeHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct WsHandshakeResponse {
+    pub selected_protocol: Option<str>
+    pub header_end: u64
+}
+
+pub enum WsHandshakeCheck {
+    Incomplete,
+    Ok(WsHandshakeResponse),
+    Error(WsError),
+}
+
+pub enum WsHandshakeBuildResult {
+    Ok(Vec<u8>),
+    Error(WsError),
+}
+
+pub enum WsFrameEncodeResult {
+    Ok(Vec<u8>),
+    Error(WsError),
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WsMask {
+    Unmasked,
+    Masked([u8; 4]),
+}
+
+@derive(Copy)
+pub enum WsClosePayloadResult {
+    Empty,
+    Code { code: u16, reason_start: u64, reason_len: u64 },
+    Error(WsError),
+}
+
+pub enum WsEvent {
+    NeedMore,
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close { code: u16, reason: Vec<u8> },
+    Error(WsError),
+}
+
+pub struct WsStepResult {
+    pub event: WsEvent
+    pub consumed: u64
+}
+
+// ---- Low-level byte helpers ----
+
+priv fn ws_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ws_is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn ws_is_header_value_byte(b: u8) -> bool {
+    b == 9u8 || (b >= 32u8 && b != 127u8)
+}
+
+priv fn ws_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ws_slice_eq_ci(buf: [u8], lo: u64, hi: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if hi < lo || hi - lo != lb.len() || hi > buf.len() { return false }
+    for i in 0..lb.len() {
+        if ws_ascii_lower(buf[lo + i]) != ws_ascii_lower(lb[i]) { return false }
+    }
+    true
+}
+
+priv fn ws_slice_eq_exact(buf: [u8], lo: u64, hi: u64, lit: [u8]) -> bool {
+    if hi < lo || hi - lo != lit.len() || hi > buf.len() { return false }
+    for i in 0..lit.len() {
+        if buf[lo + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn ws_trim_slice(buf: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let a = lo
+    let b = hi
+    while a < b && ws_is_ows(buf[a]) { a += 1 }
+    while b > a && ws_is_ows(buf[b - 1]) { b -= 1 }
+    (a, b)
+}
+
+priv fn ws_push_bytes(mut out: Vec<u8>, bs: [u8]) {
+    for i in 0..bs.len() { out.push(bs[i]) }
+}
+
+priv fn ws_push_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    ws_push_bytes(mut out, bs)
+}
+
+priv fn ws_push_slice(mut out: Vec<u8>, bs: [u8], lo: u64, hi: u64) {
+    for i in lo..hi { out.push(bs[i]) }
+}
+
+priv fn ws_push_crlf(mut out: Vec<u8>) {
+    out.push(13u8)
+    out.push(10u8)
+}
+
+priv fn ws_read_u64_le(bs: [u8], off: u64) -> u64 {
+    bs[off].to_u64()
+        | (bs[off + 1].to_u64() << 8)
+        | (bs[off + 2].to_u64() << 16)
+        | (bs[off + 3].to_u64() << 24)
+        | (bs[off + 4].to_u64() << 32)
+        | (bs[off + 5].to_u64() << 40)
+        | (bs[off + 6].to_u64() << 48)
+        | (bs[off + 7].to_u64() << 56)
+}
+
+priv fn ws_copy_range_to_str(buf: [u8], lo: u64, hi: u64) -> Option<str> {
+    let v: Vec<u8> = Vec.with_capacity(hi - lo)
+    ws_push_slice(mut v, buf, lo, hi)
+    try { .Some(std.text.from_utf8(v)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn ws_encode_b64_std(raw: [u8]) -> str {
+    let out_len = std.enc.base64_encoded_len(raw.len(), .Standard)
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    for _ in 0..out_len { out.push(0u8) }
+    let written = std.enc.base64_encode_into(raw, .Standard, mut out)
+    let trimmed: Vec<u8> = if written == out_len {
+        move out
+    } else {
+        let r: Vec<u8> = Vec.with_capacity(written)
+        for j in 0..written { r.push(out[j]) }
+        move r
+    }
+    std.text.from_utf8(trimmed) ?? ""
+}
+
+// ---- RFC 7230 token & subprotocol validation (WHATWG WebSockets §9.3) ----
+
+pub fn ws_is_token_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true } // 0-9
+    if b >= 65u8 && b <= 90u8 { return true } // A-Z
+    if b >= 97u8 && b <= 122u8 { return true } // a-z
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8
+        || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8
+        || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+pub fn ws_is_valid_subprotocol(proto: [u8]) -> bool {
+    if proto.len() == 0 { return false }
+    for i in 0..proto.len() {
+        if !ws_is_token_byte(proto[i]) { return false }
+    }
+    true
+}
+
+priv fn ws_is_valid_subprotocol_slice(buf: [u8], lo: u64, hi: u64) -> bool {
+    if hi <= lo || hi > buf.len() { return false }
+    for i in lo..hi {
+        if !ws_is_token_byte(buf[i]) { return false }
+    }
+    true
+}
+
+pub fn ws_validate_subprotocols(protocols: [str]) -> bool {
+    for i in 0..protocols.len() {
+        let pi: [u8] = protocols[i]
+        if !ws_is_valid_subprotocol(pi) { return false }
+        for j in 0..i {
+            let pj: [u8] = protocols[j]
+            if ws_bytes_eq(pi, pj) { return false }
+        }
+    }
+    true
+}
+
+// ---- Zero-allocation streaming RFC 3629 UTF-8 validator ----
+// Matches `web_encoding.blood:decode_utf8_chunk` boundary rules exactly without
+// allocating a second copy of payloads up to WS_MAX_MESSAGE_BYTES (16 MiB).
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WsUtf8State {
+    pub bytes_needed: u8
+    pub lower_boundary: u8
+    pub upper_boundary: u8
+}
+
+pub fn ws_utf8_new() -> WsUtf8State {
+    WsUtf8State {
+        bytes_needed: 0u8,
+        lower_boundary: 0x80u8,
+        upper_boundary: 0xBFu8,
+    }
+}
+
+pub fn ws_utf8_reset(mut st: WsUtf8State) {
+    st.bytes_needed = 0u8
+    st.lower_boundary = 0x80u8
+    st.upper_boundary = 0xBFu8
+}
+
+pub fn ws_utf8_feed(mut st: WsUtf8State, input: [u8]) -> bool {
+    let i: u64 = 0
+    let n = input.len()
+    while i < n {
+        if st.bytes_needed == 0u8 && i + 8 <= n {
+            let w0 = ws_read_u64_le(input, i)
+            if (w0 & 0x8080808080808080u64) == 0u64 {
+                i += 8
+                while i + 8 <= n {
+                    let w = ws_read_u64_le(input, i)
+                    if (w & 0x8080808080808080u64) != 0u64 { break }
+                    i += 8
+                }
+                if i >= n { return true }
+            }
+        }
+        let b = input[i]
+        if st.bytes_needed == 0u8 {
+            if b <= 0x7Fu8 {
+                i += 1
+                continue
+            }
+            if b >= 0xC2u8 && b <= 0xDFu8 {
+                st.bytes_needed = 1u8
+                st.lower_boundary = 0x80u8
+                st.upper_boundary = 0xBFu8
+                i += 1
+                continue
+            }
+            if b >= 0xE0u8 && b <= 0xEFu8 {
+                st.lower_boundary = if b == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+                st.upper_boundary = if b == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+                st.bytes_needed = 2u8
+                i += 1
+                continue
+            }
+            if b >= 0xF0u8 && b <= 0xF4u8 {
+                st.lower_boundary = if b == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+                st.upper_boundary = if b == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+                st.bytes_needed = 3u8
+                i += 1
+                continue
+            }
+            return false
+        }
+        if b < st.lower_boundary || b > st.upper_boundary {
+            return false
+        }
+        st.lower_boundary = 0x80u8
+        st.upper_boundary = 0xBFu8
+        st.bytes_needed -= 1u8
+        i += 1
+    }
+    true
+}
+
+pub fn ws_utf8_finish(mut st: WsUtf8State) -> bool {
+    let ok = st.bytes_needed == 0u8
+    ws_utf8_reset(mut st)
+    ok
+}
+
+pub fn ws_is_valid_utf8(input: [u8]) -> bool {
+    let st = ws_utf8_new()
+    if !ws_utf8_feed(mut st, input) { return false }
+    ws_utf8_finish(mut st)
+}
+
+// ---- Close code & payload validation (RFC 6455 §7.4, WHATWG WebSockets §9.3) ----
+
+pub fn ws_is_valid_app_close_code(code: u16) -> bool {
+    code == WS_CLOSE_NORMAL || (code >= 3000u16 && code <= 4999u16)
+}
+
+pub fn ws_is_valid_wire_close_code(code: u16) -> bool {
+    code == 1000u16 || code == 1001u16 || code == 1002u16 || code == 1003u16
+        || (code >= 1007u16 && code <= 1014u16)
+        || (code >= 3000u16 && code <= 4999u16)
+}
+
+pub fn ws_parse_close_payload(payload: [u8]) -> WsClosePayloadResult {
+    let n = payload.len()
+    if n == 0 { return .Empty }
+    if n == 1 || n > WS_MAX_CONTROL_BYTES { return .Error(.ProtocolError) }
+    let code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+    if !ws_is_valid_wire_close_code(code) { return .Error(.InvalidCloseCode) }
+    if n > 2 {
+        let st = ws_utf8_new()
+        let reason_len = n - 2
+        let slice_ok = ws_utf8_feed_range(mut st, payload, 2, n) && ws_utf8_finish(mut st)
+        if !slice_ok { return .Error(.InvalidCloseReason) }
+        return .Code { code, reason_start: 2, reason_len }
+    }
+    .Code { code, reason_start: 2, reason_len: 0 }
+}
+
+priv fn ws_utf8_feed_range(mut st: WsUtf8State, input: [u8], lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        let b = input[i]
+        if st.bytes_needed == 0u8 {
+            if b <= 0x7Fu8 {
+                i += 1
+                continue
+            }
+            if b >= 0xC2u8 && b <= 0xDFu8 {
+                st.bytes_needed = 1u8
+                st.lower_boundary = 0x80u8
+                st.upper_boundary = 0xBFu8
+                i += 1
+                continue
+            }
+            if b >= 0xE0u8 && b <= 0xEFu8 {
+                st.lower_boundary = if b == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+                st.upper_boundary = if b == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+                st.bytes_needed = 2u8
+                i += 1
+                continue
+            }
+            if b >= 0xF0u8 && b <= 0xF4u8 {
+                st.lower_boundary = if b == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+                st.upper_boundary = if b == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+                st.bytes_needed = 3u8
+                i += 1
+                continue
+            }
+            return false
+        }
+        if b < st.lower_boundary || b > st.upper_boundary {
+            return false
+        }
+        st.lower_boundary = 0x80u8
+        st.upper_boundary = 0xBFu8
+        st.bytes_needed -= 1u8
+        i += 1
+    }
+    true
+}
+
+// ---- RFC 6455 opening handshake key / accept / builder / validator ----
+
+pub fn ws_generate_key(rand16: [u8]) -> Option<str> {
+    if rand16.len() < 16 { return .None }
+    let raw: [u8; 16] = [
+        rand16[0], rand16[1], rand16[2], rand16[3],
+        rand16[4], rand16[5], rand16[6], rand16[7],
+        rand16[8], rand16[9], rand16[10], rand16[11],
+        rand16[12], rand16[13], rand16[14], rand16[15],
+    ]
+    .Some(ws_encode_b64_std(raw))
+}
+
+pub fn ws_compute_accept(client_key: [u8]) -> Option<str> {
+    let guid: [u8] = WS_GUID
+    if client_key.len() == 0 || client_key.len() > 256 { return .None }
+    let combined: Vec<u8> = Vec.with_capacity(client_key.len() + guid.len())
+    ws_push_bytes(mut combined, client_key)
+    ws_push_bytes(mut combined, guid)
+    let digest: [u8; 20] = [0u8; 20]
+    std.crypto.sha1_into(combined, mut digest)
+    .Some(ws_encode_b64_std(digest))
+}
+
+pub fn ws_verify_accept(client_key: [u8], accept_header: [u8]) -> bool {
+    let expected = ws_compute_accept(client_key) ?? { return false }
+    let exp_b: [u8] = expected
+    std.crypto.ct_eq(exp_b, accept_header)
+}
+
+priv fn ws_is_valid_target(target: [u8]) -> bool {
+    if target.len() == 0 || target[0] != 47u8 { return false } // must start with '/'
+    for i in 0..target.len() {
+        let b = target[i]
+        if b <= 32u8 || b == 127u8 || b == 35u8 { return false } // no CTL/SP/'#'
+    }
+    true
+}
+
+priv fn ws_is_valid_host(host: [u8]) -> bool {
+    if host.len() == 0 { return false }
+    for i in 0..host.len() {
+        let b = host[i]
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn ws_is_valid_header_name(name: [u8]) -> bool {
+    ws_is_valid_subprotocol(name)
+}
+
+priv fn ws_is_valid_header_value(val: [u8]) -> bool {
+    for i in 0..val.len() {
+        if !ws_is_header_value_byte(val[i]) { return false }
+    }
+    true
+}
+
+priv fn ws_is_reserved_req_header(name: [u8]) -> bool {
+    let n = name.len()
+    ws_slice_eq_ci(name, 0, n, "host")
+        || ws_slice_eq_ci(name, 0, n, "upgrade")
+        || ws_slice_eq_ci(name, 0, n, "connection")
+        || ws_slice_eq_ci(name, 0, n, "sec-websocket-key")
+        || ws_slice_eq_ci(name, 0, n, "sec-websocket-version")
+        || ws_slice_eq_ci(name, 0, n, "sec-websocket-protocol")
+        || ws_slice_eq_ci(name, 0, n, "sec-websocket-extensions")
+}
+
+pub fn ws_build_client_handshake(
+    target: str,
+    host: str,
+    client_key: str,
+    origin: Option<str>,
+    protocols: [str],
+    extra_headers: [WsHandshakeHeader],
+) -> WsHandshakeBuildResult {
+    let tb: [u8] = target
+    let hb: [u8] = host
+    let kb: [u8] = client_key
+    if !ws_is_valid_target(tb) { return .Error(.HeaderInjection) }
+    if !ws_is_valid_host(hb) { return .Error(.HeaderInjection) }
+    if kb.len() != 24 || !ws_is_valid_host(kb) { return .Error(.InvalidHandshakeHeader) }
+    if protocols.len() > 0 && !ws_validate_subprotocols(protocols) {
+        return .Error(.InvalidSubprotocol)
+    }
+    match origin {
+        .Some(orig) => {
+            let ob: [u8] = orig
+            if ob.len() == 0 || !ws_is_valid_header_value(ob) { return .Error(.HeaderInjection) }
+        },
+        .None => {},
+    }
+    for i in 0..extra_headers.len() {
+        let nb: [u8] = extra_headers[i].name
+        let vb: [u8] = extra_headers[i].value
+        if !ws_is_valid_header_name(nb) { return .Error(.InvalidHandshakeHeader) }
+        if !ws_is_valid_header_value(vb) { return .Error(.HeaderInjection) }
+        if ws_is_reserved_req_header(nb) { return .Error(.InvalidHandshakeHeader) }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(256)
+    ws_push_str(mut out, "GET ")
+    ws_push_bytes(mut out, tb)
+    ws_push_str(mut out, " HTTP/1.1")
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Host: ")
+    ws_push_bytes(mut out, hb)
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Upgrade: websocket")
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Connection: Upgrade")
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Sec-WebSocket-Key: ")
+    ws_push_bytes(mut out, kb)
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Sec-WebSocket-Version: 13")
+    ws_push_crlf(mut out)
+
+    match origin {
+        .Some(orig) => {
+            ws_push_str(mut out, "Origin: ")
+            ws_push_str(mut out, orig)
+            ws_push_crlf(mut out)
+        },
+        .None => {},
+    }
+    if protocols.len() > 0 {
+        ws_push_str(mut out, "Sec-WebSocket-Protocol: ")
+        for i in 0..protocols.len() {
+            if i > 0 { ws_push_str(mut out, ", ") }
+            ws_push_str(mut out, protocols[i])
+        }
+        ws_push_crlf(mut out)
+    }
+    for i in 0..extra_headers.len() {
+        ws_push_str(mut out, extra_headers[i].name)
+        ws_push_str(mut out, ": ")
+        ws_push_str(mut out, extra_headers[i].value)
+        ws_push_crlf(mut out)
+    }
+    ws_push_crlf(mut out)
+    if out.len() > WS_MAX_HANDSHAKE_HEAD_BYTES { return .Error(.HandshakeTooLarge) }
+    .Ok(move out)
+}
+
+pub fn ws_build_server_handshake(
+    client_key: [u8],
+    selected_protocol: Option<str>,
+) -> WsHandshakeBuildResult {
+    let accept = ws_compute_accept(client_key) ?? { return .Error(.HandshakeAccept) }
+    match selected_protocol {
+        .Some(p) => {
+            let pb: [u8] = p
+            if !ws_is_valid_subprotocol(pb) { return .Error(.InvalidSubprotocol) }
+        },
+        .None => {},
+    }
+    let out: Vec<u8> = Vec.with_capacity(192)
+    ws_push_str(mut out, "HTTP/1.1 101 Switching Protocols")
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Upgrade: websocket")
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Connection: Upgrade")
+    ws_push_crlf(mut out)
+    ws_push_str(mut out, "Sec-WebSocket-Accept: ")
+    ws_push_str(mut out, accept)
+    ws_push_crlf(mut out)
+    match selected_protocol {
+        .Some(p) => {
+            ws_push_str(mut out, "Sec-WebSocket-Protocol: ")
+            ws_push_str(mut out, p)
+            ws_push_crlf(mut out)
+        },
+        .None => {},
+    }
+    ws_push_crlf(mut out)
+    .Ok(move out)
+}
+
+priv fn ws_find_head_end(raw: [u8]) -> Option<u64> {
+    let lim = if raw.len() < WS_MAX_HANDSHAKE_HEAD_BYTES { raw.len() } else { WS_MAX_HANDSHAKE_HEAD_BYTES }
+    if lim < 4 { return .None }
+    for i in 0..(lim - 3) {
+        if raw[i] == 13u8 && raw[i + 1] == 10u8 && raw[i + 2] == 13u8 && raw[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn ws_comma_list_contains_ci(raw: [u8], lo: u64, hi: u64, token_lit: str) -> bool {
+    let pos = lo
+    while pos <= hi {
+        let start = pos
+        while pos < hi && raw[pos] != 44u8 { pos += 1 }
+        let (ts, te) = ws_trim_slice(raw, start, pos)
+        if ws_slice_eq_ci(raw, ts, te, token_lit) { return true }
+        if pos == hi { break }
+        pos += 1
+    }
+    false
+}
+
+priv fn ws_parse_status_101(raw: [u8], lo: u64, hi: u64) -> bool {
+    // Expect "HTTP/1.1 101" optionally followed by SP and valid reason-phrase bytes.
+    if hi < lo || hi - lo < 12 { return false }
+    let prefix: [u8] = "HTTP/1.1 101"
+    if !ws_slice_eq_exact(raw, lo, lo + 12, prefix) { return false }
+    if hi - lo == 12 { return true }
+    if raw[lo + 12] != 32u8 { return false }
+    for i in (lo + 13)..hi {
+        if !ws_is_header_value_byte(raw[i]) { return false }
+    }
+    true
+}
+
+pub fn ws_validate_server_handshake(
+    raw: [u8],
+    client_key: [u8],
+    requested_protocols: [str],
+) -> WsHandshakeCheck {
+    let head_end = match ws_find_head_end(raw) {
+        .Some(e) => e,
+        .None => {
+            if raw.len() >= WS_MAX_HANDSHAKE_HEAD_BYTES {
+                return .Error(.HandshakeTooLarge)
+            }
+            return .Incomplete
+        },
+    }
+    // Reject bare CR or bare LF anywhere in the head block.
+    let scan: u64 = 0
+    while scan < head_end {
+        if raw[scan] == 13u8 {
+            if scan + 1 >= head_end || raw[scan + 1] != 10u8 {
+                return .Error(.InvalidHandshakeHeader)
+            }
+            scan += 2
+        } else if raw[scan] == 10u8 {
+            return .Error(.InvalidHandshakeHeader)
+        } else {
+            scan += 1
+        }
+    }
+
+    // Status line ends at first CRLF.
+    let pos: u64 = 0
+    while pos + 1 < head_end && !(raw[pos] == 13u8 && raw[pos + 1] == 10u8) {
+        pos += 1
+    }
+    if !ws_parse_status_101(raw, 0, pos) {
+        return .Error(.HandshakeStatus)
+    }
+    pos += 2
+
+    let seen_upgrade = false
+    let upgrade_ok = false
+    let connection_ok = false
+    let seen_accept = false
+    let accept_ok = false
+    let seen_protocol = false
+    let proto_lo: u64 = 0
+    let proto_hi: u64 = 0
+    let header_count: u64 = 0
+
+    let body_end = head_end - 2
+    while pos < body_end {
+        let line_start = pos
+        while pos + 1 < head_end && !(raw[pos] == 13u8 && raw[pos + 1] == 10u8) {
+            pos += 1
+        }
+        let line_end = pos
+        pos += 2
+        if line_start == line_end { break }
+        if header_count >= WS_MAX_HANDSHAKE_HEADERS {
+            return .Error(.HandshakeTooLarge)
+        }
+        header_count += 1
+        // Reject obs-fold (leading SP/HTAB)
+        if ws_is_ows(raw[line_start]) {
+            return .Error(.InvalidHandshakeHeader)
+        }
+        let colon = line_start
+        while colon < line_end && raw[colon] != 58u8 { colon += 1 }
+        if colon == line_end || colon == line_start {
+            return .Error(.InvalidHandshakeHeader)
+        }
+        // Validate header name (strict RFC 7230 token; rejects whitespace before colon)
+        if !ws_is_valid_subprotocol_slice(raw, line_start, colon) {
+            return .Error(.InvalidHandshakeHeader)
+        }
+        for i in (colon + 1)..line_end {
+            if !ws_is_header_value_byte(raw[i]) {
+                return .Error(.InvalidHandshakeHeader)
+            }
+        }
+        let (vlo, vhi) = ws_trim_slice(raw, colon + 1, line_end)
+
+        if ws_slice_eq_ci(raw, line_start, colon, "upgrade") {
+            if seen_upgrade { return .Error(.HandshakeUpgrade) }
+            seen_upgrade = true
+            upgrade_ok = ws_slice_eq_ci(raw, vlo, vhi, "websocket")
+        } else if ws_slice_eq_ci(raw, line_start, colon, "connection") {
+            if ws_comma_list_contains_ci(raw, vlo, vhi, "upgrade") {
+                connection_ok = true
+            }
+        } else if ws_slice_eq_ci(raw, line_start, colon, "sec-websocket-accept") {
+            if seen_accept { return .Error(.HandshakeAccept) }
+            seen_accept = true
+            let accept_slice: Vec<u8> = Vec.with_capacity(vhi - vlo)
+            ws_push_slice(mut accept_slice, raw, vlo, vhi)
+            accept_ok = ws_verify_accept(client_key, accept_slice)
+        } else if ws_slice_eq_ci(raw, line_start, colon, "sec-websocket-extensions") {
+            if vhi > vlo {
+                return .Error(.HandshakeExtensions)
+            }
+        } else if ws_slice_eq_ci(raw, line_start, colon, "sec-websocket-protocol") {
+            if seen_protocol { return .Error(.HandshakeProtocol) }
+            seen_protocol = true
+            proto_lo = vlo
+            proto_hi = vhi
+        }
+    }
+
+    if !seen_upgrade || !upgrade_ok { return .Error(.HandshakeUpgrade) }
+    if !connection_ok { return .Error(.HandshakeConnection) }
+    if !seen_accept || !accept_ok { return .Error(.HandshakeAccept) }
+
+    let selected: Option<str> = .None
+    if seen_protocol {
+        if !ws_is_valid_subprotocol_slice(raw, proto_lo, proto_hi) {
+            return .Error(.HandshakeProtocol)
+        }
+        let matched = false
+        for i in 0..requested_protocols.len() {
+            let rp: [u8] = requested_protocols[i]
+            if ws_slice_eq_exact(raw, proto_lo, proto_hi, rp) {
+                matched = true
+                selected = .Some(requested_protocols[i].clone())
+                break
+            }
+        }
+        if !matched {
+            return .Error(.HandshakeProtocol)
+        }
+    }
+    .Ok(WsHandshakeResponse { selected_protocol: selected, header_end: head_end })
+}
+
+// ---- Frame encoder (RFC 6455 §5.2) ----
+
+pub fn ws_is_control_opcode(opcode: u8) -> bool {
+    (opcode & 0x08u8) != 0u8
+}
+
+pub fn ws_is_valid_opcode(opcode: u8) -> bool {
+    opcode == WS_OP_CONT || opcode == WS_OP_TEXT || opcode == WS_OP_BINARY
+        || opcode == WS_OP_CLOSE || opcode == WS_OP_PING || opcode == WS_OP_PONG
+}
+
+pub fn ws_encode_frame(
+    opcode: u8,
+    fin: bool,
+    payload: [u8],
+    mask: WsMask,
+) -> WsFrameEncodeResult {
+    if !ws_is_valid_opcode(opcode) { return .Error(.ProtocolError) }
+    let plen = payload.len()
+    if ws_is_control_opcode(opcode) {
+        if !fin || plen > WS_MAX_CONTROL_BYTES { return .Error(.ProtocolError) }
+    } else if plen > WS_MAX_MESSAGE_BYTES {
+        return .Error(.MessageTooBig)
+    }
+
+    let hdr_extra: u64 = if plen <= 125 { 0 } else if plen <= 65535 { 2 } else { 8 }
+    let masked = match mask { .Masked(_) => true, .Unmasked => false }
+    let mask_extra: u64 = if masked { 4 } else { 0 }
+    let out: Vec<u8> = Vec.with_capacity(2 + hdr_extra + mask_extra + plen)
+
+    let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | (opcode & 0x0Fu8)
+    out.push(b0)
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0u8 }
+    if plen <= 125 {
+        out.push(mask_bit | plen.to_u8())
+    } else if plen <= 65535 {
+        out.push(mask_bit | 126u8)
+        out.push(((plen >> 8) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    } else {
+        out.push(mask_bit | 127u8)
+        out.push(((plen >> 56) & 0xFFu64).to_u8())
+        out.push(((plen >> 48) & 0xFFu64).to_u8())
+        out.push(((plen >> 40) & 0xFFu64).to_u8())
+        out.push(((plen >> 32) & 0xFFu64).to_u8())
+        out.push(((plen >> 24) & 0xFFu64).to_u8())
+        out.push(((plen >> 16) & 0xFFu64).to_u8())
+        out.push(((plen >> 8) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    }
+    match mask {
+        .Masked(mask_key) => {
+            out.push(mask_key[0])
+            out.push(mask_key[1])
+            out.push(mask_key[2])
+            out.push(mask_key[3])
+            for i in 0..plen {
+                out.push(payload[i] ^ mask_key[i & 3])
+            }
+        },
+        .Unmasked => {
+            ws_push_bytes(mut out, payload)
+        },
+    }
+    .Ok(move out)
+}
+
+pub fn ws_encode_text_frame(payload: [u8], mask: WsMask) -> WsFrameEncodeResult {
+    if !ws_is_valid_utf8(payload) { return .Error(.InvalidUtf8) }
+    ws_encode_frame(WS_OP_TEXT, true, payload, mask)
+}
+
+pub fn ws_encode_binary_frame(payload: [u8], mask: WsMask) -> WsFrameEncodeResult {
+    ws_encode_frame(WS_OP_BINARY, true, payload, mask)
+}
+
+pub fn ws_encode_ping_frame(payload: [u8], mask: WsMask) -> WsFrameEncodeResult {
+    ws_encode_frame(WS_OP_PING, true, payload, mask)
+}
+
+pub fn ws_encode_pong_frame(payload: [u8], mask: WsMask) -> WsFrameEncodeResult {
+    ws_encode_frame(WS_OP_PONG, true, payload, mask)
+}
+
+pub fn ws_encode_empty_close_frame(mask: WsMask) -> WsFrameEncodeResult {
+    let empty: [u8; 0] = []
+    ws_encode_frame(WS_OP_CLOSE, true, empty, mask)
+}
+
+pub fn ws_encode_close_frame(
+    code: u16,
+    reason: [u8],
+    mask: WsMask,
+) -> WsFrameEncodeResult {
+    if !ws_is_valid_wire_close_code(code) { return .Error(.InvalidCloseCode) }
+    if reason.len() > WS_MAX_CONTROL_BYTES - 2 { return .Error(.ProtocolError) }
+    if !ws_is_valid_utf8(reason) { return .Error(.InvalidCloseReason) }
+    let payload: Vec<u8> = Vec.with_capacity(2 + reason.len())
+    payload.push(((code >> 8) & 0xFFu16).to_u8())
+    payload.push((code & 0xFFu16).to_u8())
+    ws_push_bytes(mut payload, reason)
+    ws_encode_frame(WS_OP_CLOSE, true, payload, mask)
+}
+
+pub fn ws_encode_app_close_frame(
+    code: u16,
+    reason: [u8],
+    mask: WsMask,
+) -> WsFrameEncodeResult {
+    if !ws_is_valid_app_close_code(code) { return .Error(.InvalidCloseCode) }
+    ws_encode_close_frame(code, reason, mask)
+}
+
+// ---- Streaming RFC 6455 frame decoder ----
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WsDecodePhase {
+    Header,
+    Payload,
+    Failed,
+}
+
+pub struct WsFrameDecoder {
+    role: WsRole
+    max_message_bytes: u64
+    phase: WsDecodePhase
+    header_buf: [u8; 14]
+    header_len: u64
+    header_needed: u64
+    cur_fin: bool
+    cur_opcode: u8
+    cur_masked: bool
+    mask_key: [u8; 4]
+    mask_pos: u64
+    payload_remaining: u64
+    frag_active: bool
+    frag_opcode: u8
+    frag_bytes: Vec<u8>
+    frag_utf8: WsUtf8State
+    ctrl_bytes: Vec<u8>
+    close_received: bool
+}
+
+pub fn ws_decoder_new(role: WsRole) -> WsFrameDecoder {
+    ws_decoder_with_limit(role, WS_MAX_MESSAGE_BYTES)
+}
+
+pub fn ws_decoder_with_limit(role: WsRole, max_message_bytes: u64) -> WsFrameDecoder {
+    WsFrameDecoder {
+        role,
+        max_message_bytes,
+        phase: .Header,
+        header_buf: [0u8; 14],
+        header_len: 0,
+        header_needed: 2,
+        cur_fin: false,
+        cur_opcode: 0u8,
+        cur_masked: false,
+        mask_key: [0u8; 4],
+        mask_pos: 0,
+        payload_remaining: 0,
+        frag_active: false,
+        frag_opcode: 0u8,
+        frag_bytes: Vec.new(),
+        frag_utf8: ws_utf8_new(),
+        ctrl_bytes: Vec.new(),
+        close_received: false,
+    }
+}
+
+priv fn ws_dec_fail(mut dec: WsFrameDecoder, err: WsError, consumed: u64) -> WsStepResult {
+    dec.phase = .Failed
+    WsStepResult { event: .Error(err), consumed }
+}
+
+priv fn ws_dec_reset_header(mut dec: WsFrameDecoder) {
+    dec.phase = .Header
+    dec.header_len = 0
+    dec.header_needed = 2
+    dec.mask_pos = 0
+    dec.payload_remaining = 0
+}
+
+priv fn ws_dec_take_frag(mut dec: WsFrameDecoder) -> Vec<u8> {
+    let out: Vec<u8> = move dec.frag_bytes
+    dec.frag_bytes = Vec.new()
+    dec.frag_active = false
+    dec.frag_opcode = 0u8
+    ws_utf8_reset(mut dec.frag_utf8)
+    move out
+}
+
+priv fn ws_dec_take_ctrl(mut dec: WsFrameDecoder) -> Vec<u8> {
+    let out: Vec<u8> = move dec.ctrl_bytes
+    dec.ctrl_bytes = Vec.new()
+    move out
+}
+
+priv fn ws_dec_finish_frame(mut dec: WsFrameDecoder, consumed: u64) -> WsStepResult {
+    let op = dec.cur_opcode
+    let fin = dec.cur_fin
+    ws_dec_reset_header(mut dec)
+
+    if ws_is_control_opcode(op) {
+        let payload = ws_dec_take_ctrl(mut dec)
+        if op == WS_OP_PING {
+            return WsStepResult { event: .Ping(move payload), consumed }
+        }
+        if op == WS_OP_PONG {
+            return WsStepResult { event: .Pong(move payload), consumed }
+        }
+        // WS_OP_CLOSE
+        dec.close_received = true
+        match ws_parse_close_payload(payload) {
+            .Empty => {
+                return WsStepResult {
+                    event: .Close { code: WS_CLOSE_NO_STATUS, reason: Vec.new() },
+                    consumed,
+                }
+            },
+            .Code { code, reason_start, reason_len } => {
+                let reason: Vec<u8> = Vec.with_capacity(reason_len)
+                ws_push_slice(mut reason, payload, reason_start, reason_start + reason_len)
+                return WsStepResult {
+                    event: .Close { code, reason: move reason },
+                    consumed,
+                }
+            },
+            .Error(err) => return ws_dec_fail(mut dec, err, consumed),
+        }
+    }
+
+    if !fin {
+        // Non-final data or continuation frame: stay ready for next frame (incl. interleaved control).
+        return WsStepResult { event: .NeedMore, consumed }
+    }
+
+    let msg_op = if op == WS_OP_CONT { dec.frag_opcode } else { op }
+    if msg_op == WS_OP_TEXT {
+        if !ws_utf8_finish(mut dec.frag_utf8) {
+            dec.frag_bytes = Vec.new()
+            dec.frag_active = false
+            return ws_dec_fail(mut dec, .InvalidUtf8, consumed)
+        }
+        let msg = ws_dec_take_frag(mut dec)
+        return WsStepResult { event: .Text(move msg), consumed }
+    }
+    let msg = ws_dec_take_frag(mut dec)
+    WsStepResult { event: .Binary(move msg), consumed }
+}
+
+priv fn ws_dec_validate_header(mut dec: WsFrameDecoder) -> Option<WsError> {
+    let b0 = dec.header_buf[0]
+    let b1 = dec.header_buf[1]
+
+    // RSV1/RSV2/RSV3 must be 0 when no extensions are negotiated.
+    if (b0 & 0x70u8) != 0u8 { return .Some(.ProtocolError) }
+
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    if !ws_is_valid_opcode(opcode) { return .Some(.ProtocolError) }
+
+    let masked = (b1 & 0x80u8) != 0u8
+    let expect_masked = dec.role == .Server
+    if masked != expect_masked { return .Some(.ProtocolError) }
+
+    let len7 = b1 & 0x7Fu8
+    let is_ctrl = ws_is_control_opcode(opcode)
+    if is_ctrl {
+        if !fin || len7 > 125u8 { return .Some(.ProtocolError) }
+    } else {
+        if opcode == WS_OP_CONT && !dec.frag_active { return .Some(.ProtocolError) }
+        if opcode != WS_OP_CONT && dec.frag_active { return .Some(.ProtocolError) }
+    }
+
+    let needed: u64 = 2
+    if len7 == 126u8 { needed += 2 } else if len7 == 127u8 { needed += 8 }
+    if masked { needed += 4 }
+
+    dec.header_needed = needed
+    dec.cur_fin = fin
+    dec.cur_opcode = opcode
+    dec.cur_masked = masked
+    .None
+}
+
+priv fn ws_dec_finalize_header(mut dec: WsFrameDecoder) -> Option<WsError> {
+    let len7 = dec.header_buf[1] & 0x7Fu8
+    let plen: u64 = 0
+    let off: u64 = 2
+    if len7 <= 125u8 {
+        plen = len7.to_u64()
+    } else if len7 == 126u8 {
+        plen = (dec.header_buf[2].to_u64() << 8) | dec.header_buf[3].to_u64()
+        if plen < 126 { return .Some(.ProtocolError) }
+        off = 4
+    } else {
+        if (dec.header_buf[2] & 0x80u8) != 0u8 { return .Some(.ProtocolError) }
+        plen = (dec.header_buf[2].to_u64() << 56)
+            | (dec.header_buf[3].to_u64() << 48)
+            | (dec.header_buf[4].to_u64() << 40)
+            | (dec.header_buf[5].to_u64() << 32)
+            | (dec.header_buf[6].to_u64() << 24)
+            | (dec.header_buf[7].to_u64() << 16)
+            | (dec.header_buf[8].to_u64() << 8)
+            | dec.header_buf[9].to_u64()
+        if plen < 65536 { return .Some(.ProtocolError) }
+        off = 10
+    }
+
+    if dec.cur_masked {
+        dec.mask_key[0] = dec.header_buf[off]
+        dec.mask_key[1] = dec.header_buf[off + 1]
+        dec.mask_key[2] = dec.header_buf[off + 2]
+        dec.mask_key[3] = dec.header_buf[off + 3]
+        dec.mask_pos = 0
+    }
+
+    if ws_is_control_opcode(dec.cur_opcode) {
+        if plen > WS_MAX_CONTROL_BYTES { return .Some(.ProtocolError) }
+        dec.ctrl_bytes = Vec.with_capacity(plen)
+    } else {
+        if dec.cur_opcode != WS_OP_CONT {
+            dec.frag_active = true
+            dec.frag_opcode = dec.cur_opcode
+            dec.frag_bytes = Vec.new()
+            ws_utf8_reset(mut dec.frag_utf8)
+        }
+        if dec.frag_bytes.len() > dec.max_message_bytes { return .Some(.MessageTooBig) }
+        if plen > dec.max_message_bytes - dec.frag_bytes.len() {
+            return .Some(.MessageTooBig)
+        }
+    }
+
+    dec.payload_remaining = plen
+    dec.phase = .Payload
+    .None
+}
+
+pub fn ws_decoder_feed(mut dec: WsFrameDecoder, input: [u8]) -> WsStepResult {
+    if dec.phase == .Failed {
+        return WsStepResult { event: .Error(.ProtocolError), consumed: 0 }
+    }
+    let pos: u64 = 0
+    let n = input.len()
+
+    while pos < n {
+        if dec.phase == .Header {
+            while pos < n && dec.header_len < dec.header_needed {
+                dec.header_buf[dec.header_len] = input[pos]
+                dec.header_len += 1
+                pos += 1
+                if dec.header_len == 2 {
+                    match ws_dec_validate_header(mut dec) {
+                        .Some(err) => return ws_dec_fail(mut dec, err, pos),
+                        .None => {},
+                    }
+                }
+            }
+            if dec.header_len < dec.header_needed {
+                return WsStepResult { event: .NeedMore, consumed: pos }
+            }
+            match ws_dec_finalize_header(mut dec) {
+                .Some(err) => return ws_dec_fail(mut dec, err, pos),
+                .None => {},
+            }
+            if dec.payload_remaining == 0 {
+                let res = ws_dec_finish_frame(mut dec, pos)
+                match res.event {
+                    .NeedMore => {},
+                    _ => return res,
+                }
+            }
+            continue
+        }
+
+        // dec.phase == .Payload
+        let avail = n - pos
+        let take = if avail < dec.payload_remaining { avail } else { dec.payload_remaining }
+        let is_ctrl = ws_is_control_opcode(dec.cur_opcode)
+        let is_text = !is_ctrl && dec.frag_opcode == WS_OP_TEXT
+
+        if is_ctrl {
+            if dec.cur_masked {
+                for j in 0..take {
+                    let b = input[pos + j] ^ dec.mask_key[dec.mask_pos & 3]
+                    dec.mask_pos += 1
+                    dec.ctrl_bytes.push(b)
+                }
+            } else {
+                for j in 0..take {
+                    dec.ctrl_bytes.push(input[pos + j])
+                }
+            }
+        } else {
+            let start_idx = dec.frag_bytes.len()
+            if dec.cur_masked {
+                for j in 0..take {
+                    let b = input[pos + j] ^ dec.mask_key[dec.mask_pos & 3]
+                    dec.mask_pos += 1
+                    dec.frag_bytes.push(b)
+                }
+            } else {
+                for j in 0..take {
+                    dec.frag_bytes.push(input[pos + j])
+                }
+            }
+            if is_text {
+                if !ws_utf8_feed_range(mut dec.frag_utf8, dec.frag_bytes, start_idx, start_idx + take) {
+                    dec.frag_bytes = Vec.new()
+                    dec.frag_active = false
+                    return ws_dec_fail(mut dec, .InvalidUtf8, pos + take)
+                }
+            }
+        }
+
+        pos += take
+        dec.payload_remaining -= take
+
+        if dec.payload_remaining == 0 {
+            let res = ws_dec_finish_frame(mut dec, pos)
+            match res.event {
+                .NeedMore => {},
+                _ => return res,
+            }
+        }
+    }
+
+    WsStepResult { event: .NeedMore, consumed: pos }
+}
+
+pub fn ws_decoder_is_in_fragment(dec: WsFrameDecoder) -> bool {
+    dec.frag_active
+}
+
+pub fn ws_decoder_close_received(dec: WsFrameDecoder) -> bool {
+    dec.close_received
+}
+
+pub fn ws_decoder_is_failed(dec: WsFrameDecoder) -> bool {
+    dec.phase == .Failed
+}

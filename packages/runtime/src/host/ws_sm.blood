@@ -1,0 +1,395 @@
+namespace jam_runtime
+
+// Pure-Blood finite state machine for outbound WebSocket connections (RFC 6455).
+// Models lifecycle phases, generational kqueue/epoll ConnToken identity
+// (`TOKEN_KIND_WS = 9u8`), bidirectional send/recv backpressure credit windows,
+// clean vs unclean close handshake tracking (`close_sent`, `close_recvd`,
+// `was_clean`), and cancel-from-any-state teardown.
+//
+// Phase transitions:
+//   Idle         -> Resolving
+//   Resolving    -> Connecting
+//   Connecting   -> TlsHandshake  (when is_tls)
+//   Connecting   -> Handshaking   (when !is_tls)
+//   TlsHandshake -> Handshaking
+//   Handshaking  -> Open
+//   Open         -> Closing       (on send_close or recv_close)
+//   Closing      -> Closed        (when both close_sent && close_recvd -> was_clean = true)
+//   non-terminal -> Closed        (ws_conn_sm_cancel from any non-terminal state -> was_clean = false)
+//   active       -> Failed        (ws_conn_sm_fail from any active state -> was_clean = false)
+//
+// Terminal states (`Closed | Failed`) are strictly absorbing for a single
+// connection lifecycle; reusing a slot requires explicit `ws_conn_sm_recycle` which
+// bumps the non-zero 24-bit generation counter.
+
+pub const TOKEN_KIND_WS: u8 = 9u8
+
+pub const WS_REASON_NONE: u32 = 0u32
+pub const WS_REASON_CANCELLED: u32 = 1u32
+pub const WS_REASON_TIMEOUT: u32 = 2u32
+pub const WS_REASON_ABORTED: u32 = 3u32
+
+pub const WS_ERR_NONE: u32 = 0u32
+pub const WS_ERR_DNS: u32 = 1u32
+pub const WS_ERR_CONNECT: u32 = 2u32
+pub const WS_ERR_TLS: u32 = 3u32
+pub const WS_ERR_HANDSHAKE: u32 = 4u32
+pub const WS_ERR_SEND: u32 = 5u32
+pub const WS_ERR_RECV: u32 = 6u32
+pub const WS_ERR_PROTOCOL: u32 = 7u32
+pub const WS_ERR_EOF: u32 = 8u32
+pub const WS_ERR_POOL_RESET: u32 = 9u32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WsPhase {
+    Idle,
+    Resolving,
+    Connecting,
+    TlsHandshake,
+    Handshaking,
+    Open,
+    Closing,
+    Closed,
+    Failed,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WsConnSpec {
+    pub is_tls: bool
+    pub initial_send_credit: u32
+    pub initial_recv_credit: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WsConnSm {
+    pub slot: u32
+    pub gen: u32
+    pub phase: WsPhase
+    pub is_tls: bool
+    pub send_credit: u32
+    pub recv_credit: u32
+    pub active: bool
+    pub dns_inflight: bool
+    pub conn_open: bool
+    pub tls_active: bool
+    pub close_sent: bool
+    pub close_recvd: bool
+    pub was_clean: bool
+    pub close_code: u16
+    pub cancel_reason: u32
+    pub error_code: u32
+}
+
+// ---- Generational TOKEN_KIND_WS helpers (matching http_host.blood layout) ----
+
+pub fn ws_next_nonzero_gen(g: u32) -> u32 {
+    let n = ((g & 0xFFFFFFu32) + 1u32) & 0xFFFFFFu32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+pub fn ws_token_pack(gen: u32, slot: u32) -> u64
+    requires (gen & 0xFFFFFFu32) != 0u32
+{
+    conn_token_pack(TOKEN_KIND_WS, gen, slot)
+}
+
+pub fn ws_token_is_ws(tok: u64) -> bool {
+    conn_token_kind(tok) == TOKEN_KIND_WS
+}
+
+pub fn ws_token_gen(tok: u64) -> u32 {
+    conn_token_gen(tok)
+}
+
+pub fn ws_token_slot(tok: u64) -> u32 {
+    conn_token_slot(tok)
+}
+
+pub fn ws_token_matches(sm: WsConnSm, tok: u64) -> bool {
+    let g = sm.gen & 0xFFFFFFu32
+    if g == 0u32 { return false }
+    ws_token_is_ws(tok)
+        && conn_token_gen(tok) == g
+        && conn_token_slot(tok) == sm.slot
+}
+
+pub fn ws_conn_sm_matches_live_token(sm: WsConnSm, tok: u64) -> bool {
+    ws_conn_sm_is_active(sm) && ws_token_matches(sm, tok)
+}
+
+// ---- Phase predicates & state helpers ----
+
+pub fn ws_conn_sm_is_terminal(phase: WsPhase) -> bool {
+    phase == .Closed || phase == .Failed
+}
+
+pub fn ws_conn_sm_is_active(sm: WsConnSm) -> bool {
+    sm.phase != .Idle && !ws_conn_sm_is_terminal(sm.phase)
+}
+
+priv fn ws_conn_sm_clear_active_and_credits(mut sm: WsConnSm) {
+    sm.send_credit = 0u32
+    sm.recv_credit = 0u32
+    sm.active = false
+    sm.dns_inflight = false
+    sm.conn_open = false
+    sm.tls_active = false
+}
+
+priv fn ws_saturating_add_u32(a: u32, b: u32) -> u32 {
+    let max_u32 = 0xFFFFFFFFu32
+    if b > max_u32 - a { max_u32 } else { a + b }
+}
+
+pub fn ws_conn_sm_new(slot: u32, gen: u32) -> WsConnSm
+    requires (gen & 0xFFFFFFu32) != 0u32
+{
+    WsConnSm {
+        slot,
+        gen: gen & 0xFFFFFFu32,
+        phase: .Idle,
+        is_tls: false,
+        send_credit: 0u32,
+        recv_credit: 0u32,
+        active: false,
+        dns_inflight: false,
+        conn_open: false,
+        tls_active: false,
+        close_sent: false,
+        close_recvd: false,
+        was_clean: false,
+        close_code: 0u16,
+        cancel_reason: WS_REASON_NONE,
+        error_code: WS_ERR_NONE,
+    }
+}
+
+pub fn ws_conn_sm_token(sm: WsConnSm) -> u64
+    requires (sm.gen & 0xFFFFFFu32) != 0u32
+{
+    ws_token_pack(sm.gen, sm.slot)
+}
+
+pub fn ws_conn_sm_invariants_hold(sm: WsConnSm) -> bool {
+    if (sm.gen & 0xFFFFFFu32) == 0u32 { return false }
+    if sm.gen != (sm.gen & 0xFFFFFFu32) { return false }
+    match sm.phase {
+        .Idle => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && !sm.close_sent && !sm.close_recvd && !sm.was_clean
+                && sm.send_credit == 0u32 && sm.recv_credit == 0u32
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .Resolving => {
+            sm.active && sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && !sm.close_sent && !sm.close_recvd && !sm.was_clean
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .Connecting => {
+            sm.active && !sm.dns_inflight && sm.conn_open && !sm.tls_active
+                && !sm.close_sent && !sm.close_recvd && !sm.was_clean
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .TlsHandshake => {
+            sm.active && !sm.dns_inflight && sm.conn_open && sm.tls_active && sm.is_tls
+                && !sm.close_sent && !sm.close_recvd && !sm.was_clean
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .Handshaking => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && !sm.close_sent && !sm.close_recvd && !sm.was_clean
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .Open => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && !sm.close_sent && !sm.close_recvd && !sm.was_clean
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .Closing => {
+            sm.active && !sm.dns_inflight && sm.conn_open && (sm.tls_active == sm.is_tls)
+                && (sm.close_sent != sm.close_recvd) && !sm.was_clean
+                && (!sm.close_sent || sm.send_credit == 0u32)
+                && (!sm.close_recvd || sm.recv_credit == 0u32)
+                && sm.cancel_reason == WS_REASON_NONE && sm.error_code == WS_ERR_NONE
+        },
+        .Closed => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && sm.send_credit == 0u32 && sm.recv_credit == 0u32
+                && sm.error_code == WS_ERR_NONE
+                && (sm.was_clean == (sm.close_sent && sm.close_recvd && sm.cancel_reason == WS_REASON_NONE))
+        },
+        .Failed => {
+            !sm.active && !sm.dns_inflight && !sm.conn_open && !sm.tls_active
+                && sm.send_credit == 0u32 && sm.recv_credit == 0u32
+                && !sm.was_clean && sm.cancel_reason == WS_REASON_NONE
+                && sm.error_code != WS_ERR_NONE
+        },
+    }
+}
+
+// ---- Lifecycle Transitions ----
+
+pub fn ws_conn_sm_start(mut sm: WsConnSm, spec: WsConnSpec) -> bool {
+    if sm.phase != .Idle { return false }
+    sm.phase = .Resolving
+    sm.is_tls = spec.is_tls
+    sm.send_credit = spec.initial_send_credit
+    sm.recv_credit = spec.initial_recv_credit
+    sm.active = true
+    sm.dns_inflight = true
+    sm.conn_open = false
+    sm.tls_active = false
+    sm.close_sent = false
+    sm.close_recvd = false
+    sm.was_clean = false
+    sm.close_code = 0u16
+    sm.cancel_reason = WS_REASON_NONE
+    sm.error_code = WS_ERR_NONE
+    true
+}
+
+pub fn ws_conn_sm_resolved(mut sm: WsConnSm) -> bool {
+    if sm.phase != .Resolving { return false }
+    sm.phase = .Connecting
+    sm.dns_inflight = false
+    sm.conn_open = true
+    true
+}
+
+pub fn ws_conn_sm_connected(mut sm: WsConnSm) -> bool {
+    if sm.phase != .Connecting { return false }
+    if sm.is_tls {
+        sm.phase = .TlsHandshake
+        sm.tls_active = true
+    } else {
+        sm.phase = .Handshaking
+        sm.tls_active = false
+    }
+    true
+}
+
+pub fn ws_conn_sm_tls_established(mut sm: WsConnSm) -> bool {
+    if sm.phase != .TlsHandshake || !sm.is_tls { return false }
+    sm.phase = .Handshaking
+    true
+}
+
+pub fn ws_conn_sm_handshake_ok(mut sm: WsConnSm) -> bool {
+    if sm.phase != .Handshaking { return false }
+    sm.phase = .Open
+    true
+}
+
+pub fn ws_conn_sm_grant_send_credit(mut sm: WsConnSm, delta: u32) -> bool
+    requires delta > 0u32
+{
+    let can_send = sm.phase == .Open || (sm.phase == .Closing && !sm.close_sent)
+    if !can_send { return false }
+    sm.send_credit = ws_saturating_add_u32(sm.send_credit, delta)
+    true
+}
+
+pub fn ws_conn_sm_send_frame(mut sm: WsConnSm, bytes: u32) -> bool {
+    let can_send = sm.phase == .Open || (sm.phase == .Closing && !sm.close_sent)
+    if !can_send { return false }
+    if bytes == 0u32 || bytes > sm.send_credit { return false }
+    sm.send_credit -= bytes
+    true
+}
+
+pub fn ws_conn_sm_grant_recv_credit(mut sm: WsConnSm, delta: u32) -> bool
+    requires delta > 0u32
+{
+    let can_recv = sm.phase == .Open || (sm.phase == .Closing && !sm.close_recvd)
+    if !can_recv { return false }
+    sm.recv_credit = ws_saturating_add_u32(sm.recv_credit, delta)
+    true
+}
+
+pub fn ws_conn_sm_recv_frame(mut sm: WsConnSm, bytes: u32) -> bool {
+    let can_recv = sm.phase == .Open || (sm.phase == .Closing && !sm.close_recvd)
+    if !can_recv { return false }
+    if bytes == 0u32 || bytes > sm.recv_credit { return false }
+    sm.recv_credit -= bytes
+    true
+}
+
+// Sending a Close frame is always permitted even when `send_credit == 0` so the
+// closing handshake can never deadlock under backpressure.
+pub fn ws_conn_sm_send_close(mut sm: WsConnSm, code: u16) -> bool {
+    if sm.phase == .Open {
+        sm.phase = .Closing
+        sm.close_sent = true
+        sm.send_credit = 0u32
+        if sm.close_code == 0u16 { sm.close_code = code }
+        return true
+    }
+    if sm.phase == .Closing && !sm.close_sent {
+        sm.close_sent = true
+        if sm.close_code == 0u16 { sm.close_code = code }
+        if sm.close_recvd {
+            sm.phase = .Closed
+            sm.was_clean = true
+            ws_conn_sm_clear_active_and_credits(mut sm)
+        } else {
+            sm.send_credit = 0u32
+        }
+        return true
+    }
+    false
+}
+
+// Receiving a Close frame is always permitted even when `recv_credit == 0` so the
+// closing handshake can never deadlock under backpressure.
+pub fn ws_conn_sm_recv_close(mut sm: WsConnSm, code: u16) -> bool {
+    if sm.phase == .Open {
+        sm.phase = .Closing
+        sm.close_recvd = true
+        sm.recv_credit = 0u32
+        sm.close_code = code
+        return true
+    }
+    if sm.phase == .Closing && !sm.close_recvd {
+        sm.close_recvd = true
+        if sm.close_code == 0u16 || code != 0u16 { sm.close_code = code }
+        if sm.close_sent {
+            sm.phase = .Closed
+            sm.was_clean = true
+            ws_conn_sm_clear_active_and_credits(mut sm)
+        } else {
+            sm.recv_credit = 0u32
+        }
+        return true
+    }
+    false
+}
+
+pub fn ws_conn_sm_cancel(mut sm: WsConnSm, reason: u32) -> bool {
+    if ws_conn_sm_is_terminal(sm.phase) { return false }
+    sm.phase = .Closed
+    sm.was_clean = false
+    sm.cancel_reason = if reason == WS_REASON_NONE { WS_REASON_CANCELLED } else { reason }
+    sm.error_code = WS_ERR_NONE
+    ws_conn_sm_clear_active_and_credits(mut sm)
+    true
+}
+
+pub fn ws_conn_sm_fail(mut sm: WsConnSm, err_code: u32) -> bool {
+    if sm.phase == .Idle || ws_conn_sm_is_terminal(sm.phase) { return false }
+    sm.phase = .Failed
+    sm.was_clean = false
+    sm.cancel_reason = WS_REASON_NONE
+    sm.error_code = if err_code == WS_ERR_NONE { WS_ERR_PROTOCOL } else { err_code }
+    ws_conn_sm_clear_active_and_credits(mut sm)
+    true
+}
+
+// Explicit slot-reuse transition after a connection has reached a terminal state.
+// Increments the non-zero 24-bit generation so stale tokens from prior connections
+// can never match the recycled slot.
+pub fn ws_conn_sm_recycle(mut sm: WsConnSm) -> bool {
+    if !ws_conn_sm_is_terminal(sm.phase) { return false }
+    let next_gen = ws_next_nonzero_gen(sm.gen)
+    sm = ws_conn_sm_new(sm.slot, next_gen)
+    true
+}
