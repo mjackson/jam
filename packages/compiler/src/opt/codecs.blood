@@ -871,7 +871,7 @@ priv fn c_json_calldirect_ret_shape(m: SsaModule, f: SsaFunc, obj: u64) -> Optio
                     match inst {
                         .NewAotObject { shape_id, .. } => return .Some(shape_id),
                         .CallDirect { fn_id, .. } => { target_fn = .Some(fn_id); stepped = true; break },
-                        .Narrow { src, .. } | .RcDup { src, .. } => { cur = src; stepped = true; break },
+                        .Narrow { src, guard: .None, .. } | .RcDup { src, .. } => { cur = src; stepped = true; break },
                         _ => return .None,
                     }
                 }
@@ -906,14 +906,48 @@ priv fn c_json_calldirect_ret_shape(m: SsaModule, f: SsaFunc, obj: u64) -> Optio
     found
 }
 
+priv fn c_record_json_global_for_inst(
+    const_strs: Map<u64, str>,
+    ic_gets: Map<u64, (u64, str)>,
+    insts: [SsaInst],
+    ii: u64,
+    inst: SsaInst,
+    mut consumed: Set<u64>,
+) {
+    match inst {
+        .IcCallMethod { recv, .. } => { let _ = consumed.insert(recv) },
+        .CallIndirect { callee, .. } => {
+            if ic_gets.lookup(callee) is .Some((obj, _)) { let _ = consumed.insert(obj) }
+        },
+        .IntrinsicCall { .. } => {
+            // `lower_fn_expr` emits `global_get("JSON")` right before `intr.JSON.stringify/parse`.
+            let k = ii
+            while k > 0u64 {
+                k -= 1u64
+                match insts[k] {
+                    .ConstStr { .. } | .ConstUndef { .. } | .Narrow { .. } => continue,
+                    .IntrinsicCall { dst, intrinsic_id, args, .. }
+                        if intrinsic_id == CODEC_INTR_GLOBAL_GET && args.len() == 1u64 && const_strs.lookup(args[0]) == .Some("JSON") => {
+                        consumed.insert(dst)
+                        break
+                    },
+                    _ => break,
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 @inline(never)
 priv fn opt_codecs_json_func(
     m: SsaModule,
     mut f: SsaFunc,
     json_intr_id: Option<u32>,
     mut plan: OptCodecsPlan,
+    mut consumed_json_globals: Set<u64>,
 ) {
-    let (_, globals, ic_gets) = c_collect_consts_and_globals(m, f)
+    let (const_strs, globals, ic_gets) = c_collect_consts_and_globals(m, f)
     let (_, rc_touched) = c_count_uses(f)
     let skip_bbs: Set<u64> = Set.new()
     let val_tv = c_collect_val_tvs(f)
@@ -931,6 +965,7 @@ priv fn opt_codecs_json_func(
                     if otv.prov == .Proven {
                         let desc_id = plan.json_shapes.len().to_u32()
                         if opt_codecs_build_json_desc(m, shape_id, desc_id, false) is .Some(desc) {
+                            c_record_json_global_for_inst(const_strs, ic_gets, insts, ii, inst, mut consumed_json_globals)
                             let res_tv = if rc_touched.contains(dst) { orig_tv } else {
                                 SsaTypedVal { ty: .Str, prov: .Proven, rc: .Owned }
                             }
@@ -958,6 +993,7 @@ priv fn opt_codecs_json_func(
                             opt_codecs_build_json_desc(m, shape_id, desc_id, true)
                         }
                         if desc_opt is .Some(desc) {
+                            c_record_json_global_for_inst(const_strs, ic_gets, insts, ii, inst, mut consumed_json_globals)
                             // Cold-guarded diamond for Hinted shapes (preserves sound fallback).
                             let orig_term = f.blocks[bi].term.clone()
                             let unwind_t = f.blocks[bi].unwind_target
@@ -1506,7 +1542,7 @@ priv fn c_jp_resolve_producer(m: SsaModule, f: SsaFunc, obj: u64) -> Option<(u64
             for inst in b.insts {
                 if ssa_inst_def(inst) == .Some(cur) {
                     match inst {
-                        .Narrow { src, .. } | .RcDup { src, .. } => {
+                        .Narrow { src, guard: .None, .. } | .RcDup { src, .. } => {
                             cur = src
                             stepped = true
                             break
@@ -1577,8 +1613,9 @@ priv fn opt_codecs_json_parse_func(
     json_str_intr_id: Option<u32>,
     json_parse_intr_id: Option<u32>,
     mut plan: OptCodecsPlan,
+    mut consumed_json_globals: Set<u64>,
 ) {
-    let (_, globals, ic_gets) = c_collect_consts_and_globals(m, f)
+    let (const_strs, globals, ic_gets) = c_collect_consts_and_globals(m, f)
     // Only optimize one root parse per function if non-escaping; loop over candidates safely.
     let targets: Vec<(u64, u64, u64, u64, SsaTypedVal)> = [] // (bi, ii, dst, arg, tv)
     for bi in 0..f.blocks.len() {
@@ -1727,6 +1764,7 @@ priv fn opt_codecs_json_parse_func(
         if !ok { continue }
 
         // Commit rewrites!
+        c_record_json_global_for_inst(const_strs, ic_gets, f.blocks[pbi].insts, pii, f.blocks[pbi].insts[pii], mut consumed_json_globals)
         let parse_id = plan.json_parse_descs.len().to_u32()
         let neg_id = -(parse_id.to_i32() + 1)
         let rebuild: Vec<Vec<SsaInst>> = []
@@ -4763,12 +4801,12 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
     for fi in 0..out.functions.len() {
         let f = out.functions[fi].clone()
         if json_safe {
-            let prev_js = plan.stats.json_specialized
-            let prev_jp = plan.stats.json_parse_specialized
-            opt_codecs_json_func(out, mut f, json_intr_id, mut plan)
-            opt_codecs_json_parse_func(out, mut f, json_intr_id, json_parse_intr_id, mut plan)
-            if plan.stats.json_specialized > prev_js || plan.stats.json_parse_specialized > prev_jp {
-                // Drop zero-use `global_get("JSON")` left dead by JSON.stringify/parse rewrites.
+            let consumed_json_globals: Set<u64> = Set.new()
+            opt_codecs_json_func(out, mut f, json_intr_id, mut plan, mut consumed_json_globals)
+            opt_codecs_json_parse_func(out, mut f, json_intr_id, json_parse_intr_id, mut plan, mut consumed_json_globals)
+            if !consumed_json_globals.is_empty() {
+                // Only drop zero-use `global_get("JSON")` specifically consumed by a rewritten
+                // `JSON.stringify`/`JSON.parse` call (preserve standalone `JSON;` side effects).
                 let (use_counts, _) = c_count_uses(f)
                 let (const_strs, _, _) = c_collect_consts_and_globals(out, f)
                 for bi in 0..f.blocks.len() {
@@ -4779,6 +4817,7 @@ pub fn opt_codecs_module_with_plan(m: SsaModule, cat: IntrinsicCatalog) -> (SsaM
                         if inst is .IntrinsicCall { dst, intrinsic_id, args, .. }
                             && intrinsic_id == CODEC_INTR_GLOBAL_GET
                             && args.len() == 1u64
+                            && consumed_json_globals.contains(dst)
                             && (use_counts.lookup(dst) ?? 0u64) == 0u64
                             && const_strs.lookup(args[0]) == .Some("JSON")
                         {
