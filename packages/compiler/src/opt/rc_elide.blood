@@ -2460,6 +2460,639 @@ priv fn opt_rc_convert_bp_group(
     converted
 }
 
+/// Returns true if `inst` uses `target` strictly in a non-consuming, read-only
+/// position (does not free, store, capture, return, or create an escaping alias).
+priv fn opt_rc_inst_is_non_consuming_read(inst: SsaInst, target: u64) -> bool {
+    match inst {
+        .IcGet { obj, .. } => obj == target,
+        .IcGetElem { obj, key, .. } => obj == target || key == target,
+        .FieldGet { obj, .. } => obj == target,
+        .ArrayGet { arr, idx, .. } => arr == target || idx == target,
+        .ArrayLen { arr, .. } => arr == target,
+        .CallIndirect { callee, this_val, args, .. } => {
+            callee == target || this_val == target || opt_rc_vec_has(args, target)
+        },
+        .IcCallMethod { recv, args, .. } => recv == target || opt_rc_vec_has(args, target),
+        .BinOp { lhs, rhs, .. } => lhs == target || rhs == target,
+        .UnaryOp { src, .. } => src == target,
+        .TypeGuard { src, .. } => src == target,
+        _ => false,
+    }
+}
+
+priv fn opt_rc_cell_val_is_unused(f: SsaFunc, info: OptRcFuncInfo, dst: u64) -> bool {
+    if info.freed_vals.contains(dst) || info.edge_arg_to_owned_param.contains(dst) {
+        return false
+    }
+    match info.val_use_blocks.lookup(dst) {
+        .None => true,
+        .Some(ub) => {
+            if ub.is_empty() { return true }
+            for ubi in ub {
+                let b = f.blocks[ubi]
+                for inst in b.insts {
+                    if opt_rc_inst_uses_val(inst, dst, true) { return false }
+                }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(b.term, mut tuses)
+                if opt_rc_vec_has(tuses, dst) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn opt_rc_borrow_immutable_cells(mut m: SsaModule, mut stats: OptRcStats) {
+    // 1. Always safe: any CellGet whose dst has zero uses can skip dup (`do_dup = false`).
+    for fi in 0..m.functions.len() {
+        let cfg = opt_cfg_build(m.functions[fi])
+        let info = opt_rc_build_func_info(m.functions[fi], cfg)
+        for bi in 0..m.functions[fi].blocks.len() {
+            if !cfg.reachable[bi] { continue }
+            for pos in 0..m.functions[fi].blocks[bi].insts.len() {
+                if m.functions[fi].blocks[bi].insts[pos] is .CellGet { dst, cell, tv } && tv.rc == .Owned {
+                    if opt_rc_cell_val_is_unused(m.functions[fi], info, dst) {
+                        m.functions[fi].blocks[bi].insts[pos] = .CellGet {
+                            dst,
+                            cell,
+                            tv: SsaTypedVal { ty: tv.ty, prov: tv.prov, rc: .Borrowed },
+                        }
+                        stats.borrowed_converted += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Module-init-immutable cells: if module_init_fn_id exists, prove which
+    //    module-init CellNew allocations can NEVER be mutated after init finishes.
+    let init_id = m.module_init_fn_id ?? { return }
+    let init_fi_opt: Option<u64> = .None
+    for fi in 0..m.functions.len() {
+        if m.functions[fi].id == init_id {
+            init_fi_opt = .Some(fi)
+            break
+        }
+    }
+    let init_fi = init_fi_opt ?? { return }
+    let init_fn = m.functions[init_fi]
+
+    // Collect every CellNew in module_init_fn_id and track which init locals only hold those cells.
+    let init_cell_vals: Set<u64> = Set.new()
+    let init_cell_pairs: Vec<(u64, u64)> = []
+    let next_cid: u64 = 0u64
+    let init_slot_tainted: Set<u64> = Set.new()
+    let init_slot_cells: Map<u64, Vec<u64>> = Map.new()
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            if inst is .CellNew { dst, .. } {
+                init_cell_vals.insert(dst)
+                init_cell_pairs.push((dst, next_cid))
+                next_cid += 1u64
+            }
+        }
+    }
+    if init_cell_vals.is_empty() { return }
+
+    // Fixpoint inside module_init_fn_id to map values and local slots to init cell IDs.
+    let val_cids: Map<u64, Vec<u64>> = Map.new()
+    for (v, cid) in init_cell_pairs {
+        val_cids.insert(v, [cid])
+    }
+    let changed = true
+    let iter: u32 = 0u32
+    while changed && iter < 8u32 {
+        changed = false
+        iter += 1u32
+        for b in init_fn.blocks {
+            for inst in b.insts {
+                match inst {
+                    .StoreLocal { slot, src } => {
+                        match val_cids.lookup(src) {
+                            .Some(scids) => {
+                                if !init_slot_tainted.contains(slot) {
+                                    let cur = match init_slot_cells.lookup(slot) {
+                                        .Some(xs) => xs.clone(),
+                                        .None => [],
+                                    }
+                                    for c in scids {
+                                        if !opt_rc_vec_has(cur, c) {
+                                            cur.push(c)
+                                            changed = true
+                                        }
+                                    }
+                                    init_slot_cells.insert(slot, move cur)
+                                }
+                            },
+                            .None => {
+                                if init_slot_tainted.insert(slot) {
+                                    changed = true
+                                }
+                            },
+                        }
+                    },
+                    .LoadLocal { dst, slot, .. } => {
+                        if !init_slot_tainted.contains(slot) {
+                            if init_slot_cells.lookup(slot) is .Some(scids) && !val_cids.contains(dst) {
+                                val_cids.insert(dst, scids.clone())
+                                changed = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    // Track whether any function could be invoked during module_init_fn_id.
+    // Closures stored only into init cells or `entry_obj.fetch` are NOT called during init.
+    let init_fn_called: Set<u64> = Set.new()
+    let init_closure_owner: Map<u64, u64> = Map.new()
+    let entry_obj_vals: Set<u64> = Set.new()
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            match inst {
+                .MakeClosure { dst, fn_id, .. } | .MakeAsyncFrame { dst, fn_id, .. } => {
+                    init_closure_owner.insert(dst, fn_id)
+                },
+                .IntrinsicCall { intrinsic_id, args, .. } => {
+                    // set_entry_obj marks the exported worker object whose handlers run post-init.
+                    if intrinsic_id == 0x10014u32 {
+                        for a in args { entry_obj_vals.insert(a) }
+                    }
+                },
+                .CallDirect { fn_id, .. } => { init_fn_called.insert(fn_id) },
+                _ => {},
+            }
+        }
+        if b.term is .Invoke { fn_id, .. } {
+            init_fn_called.insert(fn_id)
+        }
+    }
+    // Check if any closure value escapes to anything other than CellSet(val) or IcSet(entry_obj, val).
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            match inst {
+                .CellSet { val, .. } => { let _ = val },
+                .IcSet { obj, val, .. } => {
+                    if !entry_obj_vals.contains(obj) {
+                        if init_closure_owner.lookup(val) is .Some(fid) {
+                            init_fn_called.insert(fid)
+                        }
+                    }
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if init_closure_owner.lookup(u) is .Some(fid) {
+                            init_fn_called.insert(fid)
+                        }
+                    }
+                },
+            }
+        }
+    }
+    // Also detect any init cell that escapes to anything other than StoreLocal/LoadLocal/CellGet/CellSet.cell/MakeClosure/MakeAsyncFrame.
+    let mutable_cids: Set<u64> = Set.new()
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            match inst {
+                .StoreLocal { .. }
+                | .LoadLocal { .. }
+                | .CellNew { .. }
+                | .CellGet { .. }
+                | .MakeClosure { .. }
+                | .MakeAsyncFrame { .. } => {},
+                .CellSet { cell, val } => {
+                    let _ = cell
+                    if val_cids.lookup(val) is .Some(scids) {
+                        for c in scids { mutable_cids.insert(c) }
+                    }
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if val_cids.lookup(u) is .Some(scids) {
+                            for c in scids { mutable_cids.insert(c) }
+                        }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if val_cids.lookup(u) is .Some(scids) {
+                for c in scids { mutable_cids.insert(c) }
+            }
+        }
+    }
+
+    // Check if ANY non-init function mutates ANY cell outside locally-allocated non-escaping CellNew.
+    // Conservative & fast: collect functions that have any CellSet not provably targeting a fresh local CellNew.
+    let fn_has_nonlocal_cell_set = false
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        if f.id == init_id { continue }
+        let local_cells: Set<u64> = Set.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CellNew { dst, .. } { local_cells.insert(dst) }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .CellSet { cell, .. } {
+                    if !local_cells.contains(cell) {
+                        fn_has_nonlocal_cell_set = true
+                        break
+                    }
+                }
+            }
+            if fn_has_nonlocal_cell_set { break }
+        }
+        if fn_has_nonlocal_cell_set { break }
+    }
+    if fn_has_nonlocal_cell_set { return }
+
+    // Map each `(callee_fn_id, cap_idx)` to whether all captures passed to it are immutable init cells.
+    let fn_cap_all_imm: Map<u64, Vec<bool>> = Map.new()
+    let fn_cap_seen: Set<u64> = Set.new()
+    let fn_by_id: Map<u64, u64> = Map.new()
+    for fi in 0..m.functions.len() {
+        fn_by_id.insert(m.functions[fi].id, fi)
+    }
+    // Check if ANY non-init function constructs closures passing cells (if so, be conservative for those callees).
+    let init_cap_ok = true
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .MakeClosure { fn_id: callee_id, captures, .. }
+                    | .MakeAsyncFrame { fn_id: callee_id, captures, .. } => {
+                        let is_init = f.id == init_id
+                        let flags: Vec<bool> = match fn_cap_all_imm.lookup(callee_id) {
+                            .Some(existing) => existing.clone(),
+                            .None => {
+                                let v: Vec<bool> = []
+                                for _ in 0..captures.len() { v.push(true) }
+                                v
+                            },
+                        }
+                        if flags.len() != captures.len() {
+                            for k in 0..flags.len() { flags[k] = false }
+                        } else {
+                            for k in 0..captures.len() {
+                                let is_imm = is_init && match val_cids.lookup(captures[k]) {
+                                    .Some(scids) => {
+                                        let all_clean = !scids.is_empty()
+                                        for c in scids {
+                                            if mutable_cids.contains(c) { all_clean = false; break }
+                                        }
+                                        all_clean
+                                    },
+                                    .None => false,
+                                }
+                                if !is_imm { flags[k] = false }
+                            }
+                        }
+                        fn_cap_all_imm.insert(callee_id, move flags)
+                        fn_cap_seen.insert(callee_id)
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let _ = init_cap_ok
+
+    // Collect init_cells initialized strictly to a fresh, non-escaping, push-only ArrayNew
+    // inside module_init_fn_id (so we can borrow elements from read-only `const ARR = [...]`).
+    let init_arr_defs: Set<u64> = Set.new()
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            if inst is .ArrayNew { dst, .. } { init_arr_defs.insert(dst) }
+        }
+    }
+    let init_arr_tainted: Set<u64> = Set.new()
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            match inst {
+                .ArrayPush { arr, val, .. } => {
+                    if init_arr_defs.contains(val) { init_arr_tainted.insert(val) }
+                    let _ = arr
+                },
+                .CellSet { val, .. } => { let _ = val },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if init_arr_defs.contains(u) { init_arr_tainted.insert(u) }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if init_arr_defs.contains(u) { init_arr_tainted.insert(u) }
+        }
+    }
+    let cid_has_arr_set: Set<u64> = Set.new()
+    let cid_non_arr_set: Set<u64> = Set.new()
+    for b in init_fn.blocks {
+        for inst in b.insts {
+            if inst is .CellSet { cell, val } {
+                if val_cids.lookup(cell) is .Some(scids) {
+                    let is_clean_arr = init_arr_defs.contains(val) && !init_arr_tainted.contains(val)
+                    for c in scids {
+                        if is_clean_arr { cid_has_arr_set.insert(c) }
+                        else { cid_non_arr_set.insert(c) }
+                    }
+                }
+            }
+        }
+    }
+    let cid_is_imm_arr: Set<u64> = Set.new()
+    for (_, cid) in init_cell_pairs {
+        if !mutable_cids.contains(cid) && cid_has_arr_set.contains(cid) && !cid_non_arr_set.contains(cid) {
+            cid_is_imm_arr.insert(cid)
+        }
+    }
+
+    // Track per-(callee_fn_id, cap_idx) whether all captures passed are immutable arrays.
+    let fn_cap_all_imm_arr: Map<u64, Vec<bool>> = Map.new()
+    if !cid_is_imm_arr.is_empty() {
+        for fi in 0..m.functions.len() {
+            let f = m.functions[fi]
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .MakeClosure { fn_id: callee_id, captures, .. }
+                        | .MakeAsyncFrame { fn_id: callee_id, captures, .. } => {
+                            let is_init = f.id == init_id
+                            let flags: Vec<bool> = match fn_cap_all_imm_arr.lookup(callee_id) {
+                                .Some(existing) => existing.clone(),
+                                .None => {
+                                    let v: Vec<bool> = []
+                                    for _ in 0..captures.len() { v.push(true) }
+                                    v
+                                },
+                            }
+                            if flags.len() != captures.len() {
+                                for k in 0..flags.len() { flags[k] = false }
+                            } else {
+                                for k in 0..captures.len() {
+                                    let is_ia = is_init && match val_cids.lookup(captures[k]) {
+                                        .Some(scids) => {
+                                            let all_ok = !scids.is_empty()
+                                            for c in scids {
+                                                if !cid_is_imm_arr.contains(c) { all_ok = false; break }
+                                            }
+                                            all_ok
+                                        },
+                                        .None => false,
+                                    }
+                                    if !is_ia { flags[k] = false }
+                                }
+                            }
+                            fn_cap_all_imm_arr.insert(callee_id, move flags)
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    // Now in every non-init function not called during init, identify local slots
+    // holding strictly immutable init-cell captures and borrow non-consuming CellGets from them.
+    // Also verify read-only array cells are never mutated/escaped before borrowing IcGetElem from them.
+    let imm_arr_elem_candidates: Vec<(u64, u64, u64)> = []
+    let imm_arr_globally_ro = !cid_is_imm_arr.is_empty()
+    for fi in 0..m.functions.len() {
+        let f = m.functions[fi]
+        if f.id == init_id || init_fn_called.contains(f.id) { continue }
+        if !fn_cap_seen.contains(f.id) || f.blocks.is_empty() || f.capture_count == 0u64 { continue }
+        let flags = match fn_cap_all_imm.lookup(f.id) {
+            .Some(fl) => fl,
+            .None => continue,
+        }
+        if flags.len() != f.capture_count { continue }
+        let entry = f.blocks[0]
+        if entry.params.len() < f.capture_count { continue }
+        let cap_start = entry.params.len() - f.capture_count
+
+        let imm_vals: Set<u64> = Set.new()
+        let slot_writes: Map<u64, u64> = Map.new()
+        let slot_imm: Set<u64> = Set.new()
+        let imm_arr_cell_vals: Set<u64> = Set.new()
+        let slot_imm_arr: Set<u64> = Set.new()
+        let arr_flags = fn_cap_all_imm_arr.lookup(f.id)
+        for ci in 0..f.capture_count {
+            if flags[ci] {
+                let pv = entry.params[cap_start + ci].val
+                imm_vals.insert(pv)
+                if arr_flags is .Some(af) && ci < af.len() && af[ci] {
+                    imm_arr_cell_vals.insert(pv)
+                }
+            }
+        }
+        if imm_vals.is_empty() { continue }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .StoreLocal { slot, src } {
+                    let prev = slot_writes.lookup(slot) ?? 0u64
+                    slot_writes.insert(slot, prev + 1u64)
+                    if imm_vals.contains(src) {
+                        slot_imm.insert(slot)
+                    }
+                    if imm_arr_cell_vals.contains(src) {
+                        slot_imm_arr.insert(slot)
+                    }
+                }
+            }
+        }
+        // Only keep slots written exactly once with an immutable cell param.
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .StoreLocal { slot, src } {
+                    if !imm_vals.contains(src) || (slot_writes.lookup(slot) ?? 0u64) != 1u64 {
+                        slot_imm.remove(slot)
+                        slot_imm_arr.remove(slot)
+                    }
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .LoadLocal { dst, slot, .. } {
+                    if slot_imm.contains(slot) { imm_vals.insert(dst) }
+                    if slot_imm_arr.contains(slot) { imm_arr_cell_vals.insert(dst) }
+                }
+            }
+        }
+
+        let cfg = opt_cfg_build(m.functions[fi])
+        let info = opt_rc_build_func_info(m.functions[fi], cfg)
+        let imm_arr_loaded: Set<u64> = Set.new()
+        for bi in 0..m.functions[fi].blocks.len() {
+            if !cfg.reachable[bi] { continue }
+            for pos in 0..m.functions[fi].blocks[bi].insts.len() {
+                if m.functions[fi].blocks[bi].insts[pos] is .CellGet { dst, cell, tv }
+                    && imm_vals.contains(cell)
+                {
+                    if imm_arr_cell_vals.contains(cell) {
+                        imm_arr_loaded.insert(dst)
+                    }
+                    if tv.rc != .Owned { continue }
+                    if info.freed_vals.contains(dst) || info.edge_arg_to_owned_param.contains(dst) {
+                        continue
+                    }
+                    let cell_bi = match info.val_def_bb.lookup(cell) {
+                        .Some(cb) => cb,
+                        .None => continue,
+                    }
+                    let ublocks = match info.val_use_blocks.lookup(dst) {
+                        .Some(ub) => ub,
+                        .None => continue,
+                    }
+                    let safe = true
+                    for ubi in ublocks {
+                        if !opt_cfg_dom_has(cfg, ubi, cell_bi) {
+                            safe = false
+                            break
+                        }
+                        let ub = m.functions[fi].blocks[ubi]
+                        for uinst in ub.insts {
+                            if opt_rc_inst_uses_val(uinst, dst, true)
+                                && !opt_rc_inst_is_non_consuming_read(uinst, dst)
+                            {
+                                safe = false
+                                break
+                            }
+                        }
+                        if !safe { break }
+                        let tuses: Vec<u64> = []
+                        ssa_term_uses(ub.term, mut tuses)
+                        if opt_rc_vec_has(tuses, dst) {
+                            match ub.term {
+                                .CondBr { cond, then_args, else_args, .. } => {
+                                    if opt_rc_vec_has(then_args, dst) || opt_rc_vec_has(else_args, dst)
+                                        || (cond == dst && tv.ty != .Bool && tv.ty != .Dynamic)
+                                    {
+                                        safe = false
+                                    }
+                                },
+                                _ => { safe = false },
+                            }
+                        }
+                        if !safe { break }
+                    }
+                    if safe {
+                        m.functions[fi].blocks[bi].insts[pos] = .CellGet {
+                            dst,
+                            cell,
+                            tv: SsaTypedVal { ty: tv.ty, prov: tv.prov, rc: .Borrowed },
+                        }
+                        stats.borrowed_converted += 1
+                    }
+                }
+            }
+        }
+        // Check whether every loaded immutable array value in `f` is ONLY used in `IcGet("length")` or `IcGetElem.obj`.
+        if imm_arr_globally_ro && !imm_arr_loaded.is_empty() {
+            for b in m.functions[fi].blocks {
+                for inst in b.insts {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if imm_arr_loaded.contains(u) {
+                            let ok = match inst {
+                                .IcGet { obj, name_id, .. } => {
+                                    obj == u && name_id < m.strings.len() && m.strings[name_id] == "length"
+                                },
+                                .IcGetElem { obj, key, .. } => obj == u && key != u,
+                                _ => false,
+                            }
+                            if !ok { imm_arr_globally_ro = false; break }
+                        }
+                    }
+                    if !imm_arr_globally_ro { break }
+                }
+                let tuses: Vec<u64> = []
+                ssa_term_uses(b.term, mut tuses)
+                for u in tuses {
+                    if imm_arr_loaded.contains(u) { imm_arr_globally_ro = false; break }
+                }
+                if !imm_arr_globally_ro { break }
+            }
+            if imm_arr_globally_ro {
+                for bi in 0..m.functions[fi].blocks.len() {
+                    if !cfg.reachable[bi] { continue }
+                    for pos in 0..m.functions[fi].blocks[bi].insts.len() {
+                        if m.functions[fi].blocks[bi].insts[pos] is .IcGetElem { dst, obj, tv, .. }
+                            && tv.rc == .Owned && imm_arr_loaded.contains(obj)
+                        {
+                            imm_arr_elem_candidates.push((fi, bi, pos))
+                            let _ = dst
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if imm_arr_globally_ro && !imm_arr_elem_candidates.is_empty() {
+        for (fi, bi, pos) in imm_arr_elem_candidates {
+            let cfg = opt_cfg_build(m.functions[fi])
+            let info = opt_rc_build_func_info(m.functions[fi], cfg)
+            if m.functions[fi].blocks[bi].insts[pos] is .IcGetElem { dst, site_id, obj, key, tv } && tv.rc == .Owned {
+                if info.freed_vals.contains(dst) || info.edge_arg_to_owned_param.contains(dst) {
+                    continue
+                }
+                let ublocks = match info.val_use_blocks.lookup(dst) {
+                    .Some(ub) => ub,
+                    .None => continue,
+                }
+                let safe = true
+                for ubi in ublocks {
+                    let ub = m.functions[fi].blocks[ubi]
+                    for uinst in ub.insts {
+                        if opt_rc_inst_uses_val(uinst, dst, true)
+                            && !opt_rc_inst_is_non_consuming_read(uinst, dst)
+                        {
+                            safe = false
+                            break
+                        }
+                    }
+                    if !safe { break }
+                    let tuses: Vec<u64> = []
+                    ssa_term_uses(ub.term, mut tuses)
+                    if opt_rc_vec_has(tuses, dst) {
+                        safe = false
+                        break
+                    }
+                }
+                if safe {
+                    m.functions[fi].blocks[bi].insts[pos] = .IcGetElem {
+                        dst,
+                        site_id,
+                        obj,
+                        key,
+                        tv: SsaTypedVal { ty: tv.ty, prov: tv.prov, rc: .Borrowed },
+                    }
+                    stats.borrowed_converted += 1
+                }
+            }
+        }
+    }
+}
+
 /// Run SSA borrow/owned reference-count elision across every function in `m`.
 pub fn opt_rc_elide_module(m: SsaModule, esc_db: EscapeDb) -> (SsaModule, OptRcStats) {
     let stats = OptRcStats {
@@ -2485,5 +3118,6 @@ pub fn opt_rc_elide_module(m: SsaModule, esc_db: EscapeDb) -> (SsaModule, OptRcS
         entry_fn_id: m.entry_fn_id,
         module_init_fn_id: m.module_init_fn_id,
     }
+    opt_rc_borrow_immutable_cells(mut out, mut stats)
     (out, stats)
 }
