@@ -772,34 +772,20 @@ static JSValue op_sse_dispatch(JSContext *ctx, JSValueConst this_val, int argc, 
     return res;
 }
 
-#if defined(__clang__) || defined(__GNUC__)
-__attribute__((noinline))
-#endif
-static JSValue read_global_bytecode(JSContext *ctx, uint32_t idx) {
-    uint8_t stack[WEB_OPS_STACK_CAP * 4u];
-    uint8_t *bc = stack;
-    size_t cap = sizeof(stack);
-    uint64_t olen = 0u;
-    int32_t rc = jam_web_global_bytecode(idx, bc, cap, &olen, 1u);
-    if (rc == -2 && olen > cap && olen <= WEB_OPS_MAX_BYTES) {
-        bc = (uint8_t *)js_malloc(ctx, (size_t)olen);
-        if (!bc) {
-            return JS_EXCEPTION;
-        }
-        cap = (size_t)olen;
-        rc = jam_web_global_bytecode(idx, bc, cap, &olen, 1u);
-    }
-    if (rc != 0 || olen == 0u || olen > cap) {
-        if (bc != stack) js_free(ctx, bc);
-        return JS_UNDEFINED;
-    }
-    JSValue obj = JS_ReadObject(ctx, bc, (size_t)olen, JS_READ_OBJ_BYTECODE);
-    if (bc != stack) js_free(ctx, bc);
-    return obj;
+static uint32_t rd_u32_le_buf(const uint8_t *p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
 }
 
-static int eval_global_bytecode(JSContext *ctx, uint32_t idx, JSValueConst ops) {
-    JSValue obj = read_global_bytecode(ctx, idx);
+static int eval_global_bytecode_slice(
+    JSContext *ctx,
+    const uint8_t *bc,
+    size_t bc_len,
+    JSValueConst ops
+) {
+    JSValue obj = JS_ReadObject(ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj) || JS_IsUndefined(obj)) {
         return -1;
     }
@@ -816,6 +802,52 @@ static int eval_global_bytecode(JSContext *ctx, uint32_t idx, JSValueConst ops) 
     }
     JS_FreeValue(ctx, res);
     return 0;
+}
+
+static int eval_all_global_bytecodes(JSContext *ctx, JSValueConst ops) {
+    uint32_t expected_count = jam_web_global_count();
+    uint64_t total_u64 = jam_web_globals_uncompressed_size();
+    if (total_u64 < 4u || total_u64 > WEB_OPS_MAX_BYTES) {
+        return -1;
+    }
+    size_t total = (size_t)total_u64;
+    uint8_t *buf = (uint8_t *)js_malloc(ctx, total);
+    if (!buf) {
+        return -1;
+    }
+    int status = -1;
+    uint64_t olen = 0u;
+    int32_t rc = jam_web_globals_bundle(buf, total, &olen, 1u);
+    if (rc != 0 || olen != total_u64) {
+        goto cleanup;
+    }
+    uint32_t count = rd_u32_le_buf(buf);
+    if (count != expected_count) {
+        goto cleanup;
+    }
+    if ((size_t)count > (total - 4u) / 4u) {
+        goto cleanup;
+    }
+    size_t header_end = 4u + (size_t)count * 4u;
+    size_t offset = header_end;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t blen = rd_u32_le_buf(buf + 4u + (size_t)i * 4u);
+        if (blen == 0u || (size_t)blen > total - offset) {
+            goto cleanup;
+        }
+        if (eval_global_bytecode_slice(ctx, buf + offset, (size_t)blen, ops) != 0) {
+            goto cleanup;
+        }
+        offset += (size_t)blen;
+    }
+    if (offset != total) {
+        goto cleanup;
+    }
+    status = 0;
+
+cleanup:
+    js_free(ctx, buf);
+    return status;
 }
 
 static JSValue op_is_ctx(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -1092,13 +1124,10 @@ int jam_qjs_install_web_globals(JSContext *ctx) {
     }
     JS_FreeValue(ctx, math_obj);
 
-    uint32_t count = jam_web_global_count();
-    for (uint32_t i = 0u; i < count; i++) {
-        if (eval_global_bytecode(ctx, i, ops) != 0) {
-            drain_pending_exc(ctx);
-            JS_FreeValue(ctx, ops);
-            return -1;
-        }
+    if (eval_all_global_bytecodes(ctx, ops) != 0) {
+        drain_pending_exc(ctx);
+        JS_FreeValue(ctx, ops);
+        return -1;
     }
     JS_FreeValue(ctx, ops);
     return 0;

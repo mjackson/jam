@@ -1722,3 +1722,213 @@ pub fn web_compress_dispatch(
 ) -> i32 {
     web_compress_dispatch_impl(op, req, mut out, mut out_len)
 }
+
+priv const INFLATE_FAST_BITS: u32 = 9u32
+priv const INFLATE_FAST_SIZE: u64 = 512u64
+priv const INFLATE_FAST_MASK: u64 = 511u64
+
+// Build a 9-bit LSB-first lookup table from canonical `lengths`.
+// Entry encoding: (code_len << 9) | sym when 1 <= code_len <= 9; 0 otherwise (slow path).
+priv fn huff_build_fast9(lengths: [u8], tbl: HuffTable) -> Vec<u16> {
+    let fast: Vec<u16> = Vec.with_capacity(INFLATE_FAST_SIZE)
+    for _ in 0..INFLATE_FAST_SIZE { fast.push(0u16) }
+    if tbl.max_bits == 0u32 { return move fast }
+    let next_code: [u32; 16] = [0u32; 16]
+    let code: u32 = 0u32
+    for bits in 1..16 {
+        code = (code + tbl.count[bits - 1]) << 1
+        next_code[bits] = code
+    }
+    let lim = if tbl.max_bits < INFLATE_FAST_BITS { tbl.max_bits } else { INFLATE_FAST_BITS }
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u32()
+        if l == 0u32 || l > lim { continue }
+        let c = next_code[l.to_u64()]
+        next_code[l.to_u64()] = c + 1u32
+        // Reverse bits of `c` (length `l`) into LSB-first index.
+        let rc: u64 = 0u64
+        let tmp = c
+        for _ in 0..l {
+            rc = (rc << 1) | (tmp & 1u32).to_u64()
+            tmp = tmp >> 1
+        }
+        let entry = ((l << 9) | sym.to_u32()).to_u16()
+        let step = 1u64 << l
+        let idx = rc
+        while idx < INFLATE_FAST_SIZE {
+            fast[idx] = entry
+            idx += step
+        }
+    }
+    move fast
+}
+
+priv fn br_fill56(mut br: BitReader) {
+    let n = br.data.len()
+    while br.bit_cnt <= 56u32 && br.pos < n {
+        br.bit_buf = br.bit_buf | (br.data[br.pos].to_u64() << br.bit_cnt)
+        br.bit_cnt += 8u32
+        br.pos += 1u64
+    }
+}
+
+/// Fast one-shot RFC 1951 raw DEFLATE inflate directly into caller buffer `out`.
+/// Zero intermediate output/window copies; uses 9-bit canonical lookup tables.
+pub fn web_inflate_raw_into(data: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    let br = br_new(data, 0u64)
+    let opos: u64 = 0u64
+    let ocap = out.len()
+    let bfinal: u32 = 0u32
+    let lit_tbl = HuffTable { count: Vec.new(), symbol: Vec.new(), max_bits: 0u32 }
+    let dist_tbl = HuffTable { count: Vec.new(), symbol: Vec.new(), max_bits: 0u32 }
+    let lit_fast: Vec<u16> = Vec.new()
+    let dist_fast: Vec<u16> = Vec.new()
+
+    while bfinal == 0u32 {
+        bfinal = br_read(mut br, 1u32) ?? { return WEB_RC_TYPE_ERROR }
+        let btype = br_read(mut br, 2u32) ?? { return WEB_RC_TYPE_ERROR }
+        if btype == 0u32 {
+            br_align_reader(mut br)
+            let b0 = br_read_byte_aligned(mut br) ?? { return WEB_RC_TYPE_ERROR }
+            let b1 = br_read_byte_aligned(mut br) ?? { return WEB_RC_TYPE_ERROR }
+            let b2 = br_read_byte_aligned(mut br) ?? { return WEB_RC_TYPE_ERROR }
+            let b3 = br_read_byte_aligned(mut br) ?? { return WEB_RC_TYPE_ERROR }
+            let blen = b0.to_u32() | (b1.to_u32() << 8)
+            let nlen = b2.to_u32() | (b3.to_u32() << 8)
+            if (blen ^ 0xFFFFu32) != nlen { return WEB_RC_TYPE_ERROR }
+            let ncopy = blen.to_u64()
+            if ncopy > ocap - opos { return WEB_RC_BUF_TOO_SMALL }
+            for _ in 0..ncopy {
+                let b = br_read_byte_aligned(mut br) ?? { return WEB_RC_TYPE_ERROR }
+                out[opos] = b
+                opos += 1u64
+            }
+            continue
+        }
+        if btype == 3u32 { return WEB_RC_TYPE_ERROR }
+        let is_fixed = btype == 1u32
+        if !is_fixed {
+            let hlit = (br_read(mut br, 5u32) ?? { return WEB_RC_TYPE_ERROR }).to_u64() + 257u64
+            let hdist = (br_read(mut br, 5u32) ?? { return WEB_RC_TYPE_ERROR }).to_u64() + 1u64
+            let hclen = (br_read(mut br, 4u32) ?? { return WEB_RC_TYPE_ERROR }).to_u64() + 4u64
+            if hlit > 286u64 || hdist > 30u64 { return WEB_RC_TYPE_ERROR }
+            let cl_lens: Vec<u8> = Vec.with_capacity(19)
+            for _ in 0..19 { cl_lens.push(0u8) }
+            for i in 0..hclen {
+                let v = br_read(mut br, 3u32) ?? { return WEB_RC_TYPE_ERROR }
+                cl_lens[CL_ORDER[i]] = v.to_u8()
+            }
+            let cl_tbl = huff_build(cl_lens.view_of()) ?? { return WEB_RC_TYPE_ERROR }
+            let total = hlit + hdist
+            let all_lens: Vec<u8> = Vec.with_capacity(total)
+            while all_lens.len() < total {
+                let sym = huff_decode(mut br, cl_tbl)
+                if sym < 0 { return WEB_RC_TYPE_ERROR }
+                if sym < 16 {
+                    all_lens.push(sym.to_u8())
+                } else if sym == 16 {
+                    if all_lens.len() == 0u64 { return WEB_RC_TYPE_ERROR }
+                    let rep = (br_read(mut br, 2u32) ?? { return WEB_RC_TYPE_ERROR }).to_u64() + 3u64
+                    let prev = all_lens[all_lens.len() - 1u64]
+                    if all_lens.len() + rep > total { return WEB_RC_TYPE_ERROR }
+                    for _ in 0..rep { all_lens.push(prev) }
+                } else if sym == 17 {
+                    let rep = (br_read(mut br, 3u32) ?? { return WEB_RC_TYPE_ERROR }).to_u64() + 3u64
+                    if all_lens.len() + rep > total { return WEB_RC_TYPE_ERROR }
+                    for _ in 0..rep { all_lens.push(0u8) }
+                } else if sym == 18 {
+                    let rep = (br_read(mut br, 7u32) ?? { return WEB_RC_TYPE_ERROR }).to_u64() + 11u64
+                    if all_lens.len() + rep > total { return WEB_RC_TYPE_ERROR }
+                    for _ in 0..rep { all_lens.push(0u8) }
+                } else {
+                    return WEB_RC_TYPE_ERROR
+                }
+            }
+            if all_lens[256] == 0u8 { return WEB_RC_TYPE_ERROR }
+            let lslice = all_lens[0..hlit]
+            let dslice = all_lens[hlit..total]
+            lit_tbl = huff_build(lslice) ?? { return WEB_RC_TYPE_ERROR }
+            dist_tbl = huff_build(dslice) ?? { return WEB_RC_TYPE_ERROR }
+            lit_fast = huff_build_fast9(lslice, lit_tbl)
+            dist_fast = huff_build_fast9(dslice, dist_tbl)
+        }
+
+        while true {
+            let sym: i32 = -1
+            if is_fixed {
+                sym = huff_decode_fixed_lit(mut br)
+            } else {
+                if br.bit_cnt < 15u32 { br_fill56(mut br) }
+                let e = lit_fast[br.bit_buf & INFLATE_FAST_MASK]
+                if e != 0u16 && (e >> 9).to_u32() <= br.bit_cnt {
+                    let l = (e >> 9).to_u32()
+                    br.bit_buf = br.bit_buf >> l
+                    br.bit_cnt -= l
+                    sym = (e & 0x1FFu16).to_i32()
+                } else {
+                    sym = huff_decode(mut br, lit_tbl)
+                }
+            }
+            if sym < 0 { return WEB_RC_TYPE_ERROR }
+            if sym < 256 {
+                if opos >= ocap { return WEB_RC_BUF_TOO_SMALL }
+                out[opos] = sym.to_u8()
+                opos += 1u64
+            } else if sym == 256 {
+                break
+            } else {
+                let lidx = (sym - 257).to_u64()
+                if lidx >= 29u64 { return WEB_RC_TYPE_ERROR }
+                let lex = LEN_EXTRA[lidx]
+                let lexv: u32 = 0u32
+                if lex > 0u32 {
+                    if br.bit_cnt < lex { br_fill56(mut br) }
+                    if br.bit_cnt < lex { return WEB_RC_TYPE_ERROR }
+                    lexv = (br.bit_buf & ((1u64 << lex) - 1u64)).to_u32()
+                    br.bit_buf = br.bit_buf >> lex
+                    br.bit_cnt -= lex
+                }
+                let mlen = (LEN_BASE[lidx] + lexv).to_u64()
+
+                let dsym: i32 = -1
+                if is_fixed {
+                    dsym = huff_decode_fixed_dist(mut br)
+                } else {
+                    if br.bit_cnt < 15u32 { br_fill56(mut br) }
+                    let de = dist_fast[br.bit_buf & INFLATE_FAST_MASK]
+                    if de != 0u16 && (de >> 9).to_u32() <= br.bit_cnt {
+                        let dl = (de >> 9).to_u32()
+                        br.bit_buf = br.bit_buf >> dl
+                        br.bit_cnt -= dl
+                        dsym = (de & 0x1FFu16).to_i32()
+                    } else {
+                        dsym = huff_decode(mut br, dist_tbl)
+                    }
+                }
+                if dsym < 0 { return WEB_RC_TYPE_ERROR }
+                let didx = dsym.to_u64()
+                if didx >= 30u64 { return WEB_RC_TYPE_ERROR }
+                let dex = DIST_EXTRA[didx]
+                let dexv: u32 = 0u32
+                if dex > 0u32 {
+                    if br.bit_cnt < dex { br_fill56(mut br) }
+                    if br.bit_cnt < dex { return WEB_RC_TYPE_ERROR }
+                    dexv = (br.bit_buf & ((1u64 << dex) - 1u64)).to_u32()
+                    br.bit_buf = br.bit_buf >> dex
+                    br.bit_cnt -= dex
+                }
+                let dist = (DIST_BASE[didx] + dexv).to_u64()
+                if dist == 0u64 || dist > WIN_CAP || dist > opos { return WEB_RC_TYPE_ERROR }
+                if mlen > ocap - opos { return WEB_RC_BUF_TOO_SMALL }
+                let src_idx = opos - dist
+                for _ in 0..mlen {
+                    out[opos] = out[src_idx]
+                    opos += 1u64
+                    src_idx += 1u64
+                }
+            }
+        }
+    }
+    if out_len.len() > 0 { out_len[0] = opos }
+    WEB_RC_OK
+}

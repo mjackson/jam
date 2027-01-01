@@ -1,0 +1,561 @@
+namespace jam_gen_builtins
+
+// Pure-Blood deterministic RFC 1951 dynamic-Huffman raw DEFLATE encoder.
+// Build-time only (`tools/gen_builtins`) — adds zero bytes to `bin/jam`.
+// Uses a 32 KiB LZ77 sliding window with hash chains + lazy matching and
+// package-merge-free length-limited canonical Huffman trees (max 15 bits,
+// CL max 7 bits) so generated bundles are small, reproducible, and fast to
+// inflate via `jam_web.web_inflate_raw_into`.
+
+priv const DEF_WIN_CAP: u64 = 32768u64
+priv const DEF_WIN_MASK: u64 = 32767u64
+priv const DEF_HASH_BITS: u64 = 15u64
+priv const DEF_HASH_SIZE: u64 = 32768u64
+priv const DEF_HASH_MASK: u64 = 32767u64
+priv const DEF_MAX_CHAIN: u64 = 256u64
+priv const DEF_NICE_LEN: u64 = 128u64
+priv const DEF_MAX_MATCH: u64 = 258u64
+priv const DEF_MIN_MATCH: u64 = 3u64
+priv const DEF_BLOCK_MAX_SYMS: u64 = 32768u64
+priv const DEF_NONE: u32 = 0xFFFFFFFFu32
+
+priv const DEF_LEN_BASE: [u32; 29] = [
+    3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32,
+    11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32,
+    35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32,
+    131u32, 163u32, 195u32, 227u32, 258u32,
+]
+
+priv const DEF_LEN_EXTRA: [u32; 29] = [
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+    3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+    5u32, 5u32, 5u32, 5u32, 0u32,
+]
+
+priv const DEF_DIST_BASE: [u32; 30] = [
+    1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32,
+    17u32, 25u32, 33u32, 49u32, 65u32, 97u32, 129u32, 193u32,
+    257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32, 2049u32, 3073u32,
+    4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32,
+]
+
+priv const DEF_DIST_EXTRA: [u32; 30] = [
+    0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+    3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+    7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+    11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+]
+
+priv const DEF_CL_ORDER: [u64; 19] = [
+    16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64,
+    5u64, 11u64, 4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64,
+]
+
+priv struct DefBitWriter {
+    pub out: Vec<u8>
+    pub acc: u64
+    pub nbits: u32
+}
+
+priv fn dbw_put(mut bw: DefBitWriter, val: u32, n: u32) {
+    if n == 0u32 { return }
+    let mask = (1u64 << n) - 1u64
+    bw.acc = bw.acc | ((val.to_u64() & mask) << bw.nbits)
+    bw.nbits += n
+    while bw.nbits >= 8u32 {
+        bw.out.push((bw.acc & 0xFFu64).to_u8())
+        bw.acc = bw.acc >> 8
+        bw.nbits -= 8u32
+    }
+}
+
+priv fn dbw_flush(mut bw: DefBitWriter) {
+    if bw.nbits > 0u32 {
+        bw.out.push((bw.acc & 0xFFu64).to_u8())
+        bw.acc = 0u64
+        bw.nbits = 0u32
+    }
+}
+
+priv fn def_rev_bits(code: u32, len: u32) -> u32 {
+    let r: u32 = 0u32
+    let c = code
+    for _ in 0..len {
+        r = (r << 1) | (c & 1u32)
+        c = c >> 1
+    }
+    r
+}
+
+priv fn def_hash3(inp: [u8], pos: u64) -> u64 {
+    let v = inp[pos].to_u64() | (inp[pos + 1].to_u64() << 8) | (inp[pos + 2].to_u64() << 16)
+    ((v * 0x9E3779B1u64) >> (32u64 - DEF_HASH_BITS)) & DEF_HASH_MASK
+}
+
+priv fn def_len_sym(mlen: u32) -> (u32, u32, u32) {
+    let i: u64 = 28u64
+    while i > 0u64 && mlen < DEF_LEN_BASE[i] {
+        i -= 1u64
+    }
+    (257u32 + i.to_u32(), mlen - DEF_LEN_BASE[i], DEF_LEN_EXTRA[i])
+}
+
+priv fn def_dist_sym(dist: u32) -> (u32, u32, u32) {
+    let i: u64 = 29u64
+    while i > 0u64 && dist < DEF_DIST_BASE[i] {
+        i -= 1u64
+    }
+    (i.to_u32(), dist - DEF_DIST_BASE[i], DEF_DIST_EXTRA[i])
+}
+
+// Compute canonical LSB-first codes from bit lengths.
+priv fn def_build_codes(lens: [u8]) -> Vec<u32> {
+    let bl_count: [u32; 16] = [0u32; 16]
+    let max_len: u64 = 0u64
+    for i in 0..lens.len() {
+        let l = lens[i].to_u64()
+        if l > 0u64 {
+            bl_count[l] += 1u32
+            if l > max_len { max_len = l }
+        }
+    }
+    let next_code: [u32; 16] = [0u32; 16]
+    let code: u32 = 0u32
+    for bits in 1..(max_len + 1u64) {
+        code = (code + bl_count[bits - 1u64]) << 1
+        next_code[bits] = code
+    }
+    let codes: Vec<u32> = Vec.with_capacity(lens.len())
+    for i in 0..lens.len() {
+        let l = lens[i].to_u64()
+        if l == 0u64 {
+            codes.push(0u32)
+        } else {
+            let c = next_code[l]
+            next_code[l] = c + 1u32
+            codes.push(def_rev_bits(c, l.to_u32()))
+        }
+    }
+    move codes
+}
+
+// Build length-limited Huffman bit lengths (max_bits <= 15) from frequencies.
+// Uses Kraft-clamping after standard Huffman tree construction, which is simple,
+// deterministic, and guarantees exact Kraft sum <= 2^max_bits.
+priv fn def_build_lengths(freqs: [u64], max_bits: u32) -> Vec<u8> {
+    let n = freqs.len()
+    let lens: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { lens.push(0u8) }
+
+    let active_syms: Vec<u32> = Vec.new()
+    let active_freq: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if freqs[i] > 0u64 {
+            active_syms.push(i.to_u32())
+            active_freq.push(freqs[i])
+        }
+    }
+    let k = active_syms.len()
+    if k == 0u64 {
+        return move lens
+    }
+    if k == 1u64 {
+        lens[active_syms[0].to_u64()] = 1u8
+        return move lens
+    }
+
+    // Build full Huffman tree in arena arrays (max 2*k - 1 nodes).
+    let max_nodes = k * 2u64
+    let node_freq: Vec<u64> = Vec.with_capacity(max_nodes)
+    let node_left: Vec<u32> = Vec.with_capacity(max_nodes)
+    let node_right: Vec<u32> = Vec.with_capacity(max_nodes)
+    let node_sym: Vec<u32> = Vec.with_capacity(max_nodes)
+    let node_used: Vec<bool> = Vec.with_capacity(max_nodes)
+    for i in 0..k {
+        node_freq.push(active_freq[i])
+        node_left.push(DEF_NONE)
+        node_right.push(DEF_NONE)
+        node_sym.push(active_syms[i])
+        node_used.push(false)
+    }
+
+    let num_nodes = k
+    let remaining = k
+    while remaining > 1u64 {
+        let a = DEF_NONE
+        let b = DEF_NONE
+        let af: u64 = 0xFFFFFFFFFFFFFFFFu64
+        let bf: u64 = 0xFFFFFFFFFFFFFFFFu64
+        for i in 0..num_nodes {
+            if node_used[i] { continue }
+            let f = node_freq[i]
+            if f < af {
+                bf = af
+                b = a
+                af = f
+                a = i.to_u32()
+            } else if f < bf {
+                bf = f
+                b = i.to_u32()
+            }
+        }
+        node_used[a.to_u64()] = true
+        node_used[b.to_u64()] = true
+        node_freq.push(af + bf)
+        node_left.push(a)
+        node_right.push(b)
+        node_sym.push(DEF_NONE)
+        node_used.push(false)
+        num_nodes += 1u64
+        remaining -= 1u64
+    }
+
+    // Iterative DFS to compute depths.
+    let stack_node: Vec<u32> = Vec.with_capacity(max_nodes)
+    let stack_depth: Vec<u32> = Vec.with_capacity(max_nodes)
+    stack_node.push((num_nodes - 1u64).to_u32())
+    stack_depth.push(0u32)
+    let overflow: bool = false
+    while stack_node.len() > 0u64 {
+        let ni = (stack_node.pop() ?? 0u32).to_u64()
+        let dp = stack_depth.pop() ?? 0u32
+        if node_left[ni] == DEF_NONE {
+            let eff = if dp > max_bits {
+                overflow = true
+                max_bits
+            } else {
+                dp
+            }
+            lens[node_sym[ni].to_u64()] = eff.to_u8()
+        } else {
+            stack_node.push(node_left[ni])
+            stack_depth.push(dp + 1u32)
+            stack_node.push(node_right[ni])
+            stack_depth.push(dp + 1u32)
+        }
+    }
+
+    if overflow {
+        // Rebalance lengths to satisfy Kraft inequality <= 2^max_bits (RFC 1951 / zlib algorithm).
+        let bl_count: [i64; 16] = [0; 16]
+        let mb = max_bits.to_u64()
+        for i in 0..k {
+            let l = lens[active_syms[i].to_u64()].to_u64()
+            bl_count[l] += 1
+        }
+        let overflow_cnt: i64 = 0
+        let total_max: i64 = 1i64 << max_bits.to_i64()
+        let kraft: i64 = 0
+        for bits in 1..(mb + 1u64) {
+            kraft += bl_count[bits] << (mb - bits).to_i64()
+        }
+        while kraft > total_max {
+            let bits = mb - 1u64
+            while bits > 0u64 && bl_count[bits] == 0 {
+                bits -= 1u64
+            }
+            if bits == 0u64 { break }
+            bl_count[bits] -= 1
+            bl_count[bits + 1u64] += 2
+            bl_count[mb] -= 1
+            kraft -= 1
+            overflow_cnt += 1
+        }
+        let _ = overflow_cnt
+        // Sort active symbols by descending frequency (deterministic tie-break by symbol id).
+        let order: Vec<u32> = Vec.with_capacity(k)
+        for i in 0..k { order.push(active_syms[i]) }
+        for i in 1..k {
+            let key = order[i]
+            let kf = freqs[key.to_u64()]
+            let j = i
+            while j > 0u64 {
+                let prev = order[j - 1u64]
+                let pf = freqs[prev.to_u64()]
+                if pf < kf || (pf == kf && prev > key) {
+                    order[j] = prev
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            order[j] = key
+        }
+        let idx: u64 = 0u64
+        for bits in 1..(mb + 1u64) {
+            let cnt = bl_count[bits]
+            for _ in 0..cnt.to_u64() {
+                if idx < k {
+                    lens[order[idx].to_u64()] = bits.to_u8()
+                    idx += 1u64
+                }
+            }
+        }
+    }
+    move lens
+}
+
+priv fn def_rle_lengths(lens: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let syms: Vec<u8> = Vec.new()
+    let extras: Vec<u8> = Vec.new()
+    let n = lens.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cur = lens[i]
+        let run: u64 = 1u64
+        while i + run < n && lens[i + run] == cur {
+            run += 1u64
+        }
+        if cur == 0u8 {
+            let rem = run
+            while rem > 0u64 {
+                if rem >= 11u64 {
+                    let take = if rem > 138u64 { 138u64 } else { rem }
+                    syms.push(18u8)
+                    extras.push((take - 11u64).to_u8())
+                    rem -= take
+                } else if rem >= 3u64 {
+                    syms.push(17u8)
+                    extras.push((rem - 3u64).to_u8())
+                    rem = 0u64
+                } else {
+                    syms.push(0u8)
+                    extras.push(0u8)
+                    rem -= 1u64
+                }
+            }
+        } else {
+            syms.push(cur)
+            extras.push(0u8)
+            let rem = run - 1u64
+            while rem > 0u64 {
+                if rem >= 3u64 {
+                    let take = if rem > 6u64 { 6u64 } else { rem }
+                    syms.push(16u8)
+                    extras.push((take - 3u64).to_u8())
+                    rem -= take
+                } else {
+                    syms.push(cur)
+                    extras.push(0u8)
+                    rem -= 1u64
+                }
+            }
+        }
+        i += run
+    }
+    (move syms, move extras)
+}
+
+priv fn def_emit_dynamic_block(
+    mut bw: DefBitWriter,
+    is_final: bool,
+    tok_lit: [u16],
+    tok_dist: [u16],
+) {
+    let lit_freq: Vec<u64> = Vec.with_capacity(286)
+    for _ in 0..286 { lit_freq.push(0u64) }
+    let dist_freq: Vec<u64> = Vec.with_capacity(30)
+    for _ in 0..30 { dist_freq.push(0u64) }
+
+    for i in 0..tok_lit.len() {
+        let d = tok_dist[i]
+        if d == 0u16 {
+            let s = tok_lit[i].to_u64()
+            lit_freq[s] += 1u64
+        } else {
+            let (lsym, _, _) = def_len_sym(tok_lit[i].to_u32())
+            let (dsym, _, _) = def_dist_sym(d.to_u32())
+            lit_freq[lsym.to_u64()] += 1u64
+            dist_freq[dsym.to_u64()] += 1u64
+        }
+    }
+    lit_freq[256] = 1u64 // end-of-block
+
+    let lit_lens = def_build_lengths(lit_freq.view_of(), 15u32)
+    let dist_lens = def_build_lengths(dist_freq.view_of(), 15u32)
+
+    // Guarantee at least one distance code exists (RFC 1951 §3.2.7).
+    let has_dist = false
+    for i in 0..30 {
+        if dist_lens[i] > 0u8 { has_dist = true }
+    }
+    if !has_dist {
+        dist_lens[0] = 1u8
+    }
+
+    let hlit: u64 = 286u64
+    while hlit > 257u64 && lit_lens[hlit - 1u64] == 0u8 {
+        hlit -= 1u64
+    }
+    let hdist: u64 = 30u64
+    while hdist > 1u64 && dist_lens[hdist - 1u64] == 0u8 {
+        hdist -= 1u64
+    }
+
+    let combined: Vec<u8> = Vec.with_capacity(hlit + hdist)
+    for i in 0..hlit { combined.push(lit_lens[i]) }
+    for i in 0..hdist { combined.push(dist_lens[i]) }
+    let (cl_syms, cl_extras) = def_rle_lengths(combined.view_of())
+
+    let cl_freq: Vec<u64> = Vec.with_capacity(19)
+    for _ in 0..19 { cl_freq.push(0u64) }
+    for i in 0..cl_syms.len() {
+        cl_freq[cl_syms[i].to_u64()] += 1u64
+    }
+    let cl_lens = def_build_lengths(cl_freq.view_of(), 7u32)
+    let cl_codes = def_build_codes(cl_lens.view_of())
+
+    let hclen: u64 = 19u64
+    while hclen > 4u64 && cl_lens[DEF_CL_ORDER[hclen - 1u64]] == 0u8 {
+        hclen -= 1u64
+    }
+
+    let lit_codes = def_build_codes(lit_lens.view_of())
+    let dist_codes = def_build_codes(dist_lens.view_of())
+
+    dbw_put(mut bw, if is_final { 1u32 } else { 0u32 }, 1u32)
+    dbw_put(mut bw, 2u32, 2u32) // BTYPE = 10 (dynamic Huffman)
+    dbw_put(mut bw, (hlit - 257u64).to_u32(), 5u32)
+    dbw_put(mut bw, (hdist - 1u64).to_u32(), 5u32)
+    dbw_put(mut bw, (hclen - 4u64).to_u32(), 4u32)
+    for i in 0..hclen {
+        dbw_put(mut bw, cl_lens[DEF_CL_ORDER[i]].to_u32(), 3u32)
+    }
+    for i in 0..cl_syms.len() {
+        let s = cl_syms[i].to_u64()
+        dbw_put(mut bw, cl_codes[s], cl_lens[s].to_u32())
+        if s == 16u64 {
+            dbw_put(mut bw, cl_extras[i].to_u32(), 2u32)
+        } else if s == 17u64 {
+            dbw_put(mut bw, cl_extras[i].to_u32(), 3u32)
+        } else if s == 18u64 {
+            dbw_put(mut bw, cl_extras[i].to_u32(), 7u32)
+        }
+    }
+
+    for i in 0..tok_lit.len() {
+        let d = tok_dist[i]
+        if d == 0u16 {
+            let s = tok_lit[i].to_u64()
+            dbw_put(mut bw, lit_codes[s], lit_lens[s].to_u32())
+        } else {
+            let (lsym, lex, lbits) = def_len_sym(tok_lit[i].to_u32())
+            let (dsym, dex, dbits) = def_dist_sym(d.to_u32())
+            dbw_put(mut bw, lit_codes[lsym.to_u64()], lit_lens[lsym.to_u64()].to_u32())
+            dbw_put(mut bw, lex, lbits)
+            dbw_put(mut bw, dist_codes[dsym.to_u64()], dist_lens[dsym.to_u64()].to_u32())
+            dbw_put(mut bw, dex, dbits)
+        }
+    }
+    dbw_put(mut bw, lit_codes[256], lit_lens[256].to_u32())
+}
+
+priv fn def_find_best_match(
+    inp: [u8],
+    pos: u64,
+    head: [u32],
+    prev: [u32],
+) -> (u64, u64) {
+    let n = inp.len()
+    if pos + DEF_MIN_MATCH > n { return (0u64, 0u64) }
+    let max_m = if n - pos < DEF_MAX_MATCH { n - pos } else { DEF_MAX_MATCH }
+    let h = def_hash3(inp, pos)
+    let cur = head[h]
+    let best_len: u64 = 0u64
+    let best_dist: u64 = 0u64
+    let min_pos = if pos > DEF_WIN_CAP { pos - DEF_WIN_CAP } else { 0u64 }
+    let steps: u64 = 0u64
+    while cur != DEF_NONE && steps < DEF_MAX_CHAIN {
+        let p = cur.to_u64()
+        if p < min_pos || p >= pos { break }
+        if best_len == 0u64 || (best_len < max_m && inp[p + best_len] == inp[pos + best_len]) {
+            let m: u64 = 0u64
+            while m < max_m && inp[p + m] == inp[pos + m] {
+                m += 1u64
+            }
+            if m >= DEF_MIN_MATCH && m > best_len {
+                best_len = m
+                best_dist = pos - p
+                if best_len >= DEF_NICE_LEN || best_len >= max_m { break }
+            }
+        }
+        cur = prev[p & DEF_WIN_MASK]
+        steps += 1u64
+    }
+    (best_len, best_dist)
+}
+
+priv fn def_insert_pos(inp: [u8], pos: u64, mut head: [u32], mut prev: [u32]) {
+    if pos + DEF_MIN_MATCH <= inp.len() {
+        let h = def_hash3(inp, pos)
+        prev[pos & DEF_WIN_MASK] = head[h]
+        head[h] = pos.to_u32()
+    }
+}
+
+/// Deterministically compresses `inp` into a raw RFC 1951 DEFLATE stream
+/// using dynamic Huffman blocks, a 32 KiB LZ77 hash-chain window, and lazy matching.
+pub fn deflate_compress_raw(inp: [u8]) -> Vec<u8> {
+    let n = inp.len()
+    let bw = DefBitWriter { out: Vec.with_capacity(n / 2u64 + 64u64), acc: 0u64, nbits: 0u32 }
+    if n == 0u64 {
+        let empty_l: Vec<u16> = Vec.new()
+        let empty_d: Vec<u16> = Vec.new()
+        def_emit_dynamic_block(mut bw, true, empty_l.view_of(), empty_d.view_of())
+        dbw_flush(mut bw)
+        return move bw.out
+    }
+
+    let head: Vec<u32> = Vec.with_capacity(DEF_HASH_SIZE)
+    for _ in 0..DEF_HASH_SIZE { head.push(DEF_NONE) }
+    let prev: Vec<u32> = Vec.with_capacity(DEF_WIN_CAP)
+    for _ in 0..DEF_WIN_CAP { prev.push(DEF_NONE) }
+
+    let tok_lit: Vec<u16> = Vec.with_capacity(DEF_BLOCK_MAX_SYMS)
+    let tok_dist: Vec<u16> = Vec.with_capacity(DEF_BLOCK_MAX_SYMS)
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let (mlen, mdist) = def_find_best_match(inp, pos, head.view_of(), prev.view_of())
+        if mlen >= DEF_MIN_MATCH {
+            // Lazy matching: check if pos + 1 yields a strictly better match.
+            let lazy_better = false
+            if mlen < DEF_NICE_LEN && pos + 1u64 + DEF_MIN_MATCH <= n {
+                def_insert_pos(inp, pos, mut head, mut prev)
+                let (next_len, _) = def_find_best_match(inp, pos + 1u64, head.view_of(), prev.view_of())
+                if next_len > mlen {
+                    lazy_better = true
+                }
+            }
+            if lazy_better {
+                tok_lit.push(inp[pos].to_u16())
+                tok_dist.push(0u16)
+                pos += 1u64
+            } else {
+                tok_lit.push(mlen.to_u16())
+                tok_dist.push(mdist.to_u16())
+                let start = if mlen < DEF_NICE_LEN && pos + 1u64 + DEF_MIN_MATCH <= n { 1u64 } else { 0u64 }
+                for k in start..mlen {
+                    def_insert_pos(inp, pos + k, mut head, mut prev)
+                }
+                pos += mlen
+            }
+        } else {
+            def_insert_pos(inp, pos, mut head, mut prev)
+            tok_lit.push(inp[pos].to_u16())
+            tok_dist.push(0u16)
+            pos += 1u64
+        }
+
+        if tok_lit.len() >= DEF_BLOCK_MAX_SYMS && pos < n {
+            def_emit_dynamic_block(mut bw, false, tok_lit.view_of(), tok_dist.view_of())
+            tok_lit.clear()
+            tok_dist.clear()
+        }
+    }
+
+    def_emit_dynamic_block(mut bw, true, tok_lit.view_of(), tok_dist.view_of())
+    dbw_flush(mut bw)
+    move bw.out
+}

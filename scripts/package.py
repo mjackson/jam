@@ -365,8 +365,8 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
                 "set -euo pipefail",
                 "HAS_LC=0",
                 'for a in "$@"; do if [ "$a" = "-lcrypto" ]; then HAS_LC=1; break; fi; done',
-                f'if [ "$HAS_LC" = "1" ]; then exec /usr/bin/ld "-L"{q_lib} "$@"; fi',
-                'exec /usr/bin/ld "$@"',
+                f'if [ "$HAS_LC" = "1" ]; then exec /usr/bin/ld -dead_strip "-L"{q_lib} "$@"; fi',
+                'exec /usr/bin/ld -dead_strip "$@"',
                 "",
             ]
         ),
@@ -378,6 +378,21 @@ def _setup_macos_static_openssl(temp: Path, build_env: dict[str, str]) -> None:
     build_env.pop("LIBRARY_PATH", None)
     build_env["BLOOD_CC"] = str(cc_wrap)
     build_env["BLOOD_LD"] = str(ld_wrap)
+
+
+def _strip_release_binary(bin_path: Path) -> None:
+    strip_bin = _which("strip")
+    if sys.platform == "darwin":
+        if strip_bin:
+            subprocess.run([strip_bin, str(bin_path)], check=True)
+        codesign_bin = _which("codesign")
+        if codesign_bin:
+            subprocess.run(
+                [codesign_bin, "--force", "--sign", "-", str(bin_path)], check=True
+            )
+    elif sys.platform.startswith("linux"):
+        if strip_bin:
+            subprocess.run([strip_bin, "--strip-all", str(bin_path)], check=True)
 
 
 def main(argv: list[str]) -> int:
@@ -471,6 +486,8 @@ def main(argv: list[str]) -> int:
             timeout=BUILD_TIMEOUT_SEC,
             check=True,
         )
+
+        _strip_release_binary(bin_path)
 
         if sys.platform == "darwin":
             otool_out = subprocess.check_output(["otool", "-L", str(bin_path)], text=True)

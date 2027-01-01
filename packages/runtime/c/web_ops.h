@@ -61,10 +61,10 @@ uint32_t jam_qjs_push_cache_cmd(
 int32_t jam_qjs_set_cache_deliver(JSContext *js_ctx, JSValueConst fn);
 int32_t jam_qjs_push_wait_until(JSContext *js_ctx, int is_reg, uint32_t token);
 
-/* Precompiled Web global bytecode (`packages/web/src/web_builtins_gen.blood`). */
+/* Precompiled Web global bytecode bundle (`packages/web/src/web_builtins_gen.blood`). */
 uint32_t jam_web_global_count(void);
-int32_t jam_web_global_bytecode(
-    uint32_t idx,
+uint64_t jam_web_globals_uncompressed_size(void);
+int32_t jam_web_globals_bundle(
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
 
