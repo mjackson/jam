@@ -1258,6 +1258,146 @@ priv fn opt_rc_borrow_path_safe(
     true
 }
 
+priv fn opt_rc_term_escapes_non_edge(term: SsaTerm, target: u64, src_ty: SsaType) -> bool {
+    match term {
+        .Unreachable | .Br { .. } | .Switch { .. } => false,
+        .CondBr { cond, .. } => cond == target && src_ty != .Bool && src_ty != .Dynamic,
+        .Invoke { args, .. } => opt_rc_vec_has(args, target),
+        .Ret { val } => val is .Some(v) && v == target,
+        .Throw { val } => val == target,
+    }
+}
+
+priv fn opt_rc_inst_escapes_readonly_arr_elem(inst: SsaInst, target: u64) -> bool {
+    match inst {
+        .IcSet { obj, val, .. } => val == target || (obj != target && opt_rc_inst_escapes_val(inst, target)),
+        .FieldSet { obj, val, .. } => val == target || (obj != target && opt_rc_inst_escapes_val(inst, target)),
+        _ => opt_rc_inst_escapes_val(inst, target),
+    }
+}
+
+/// Returns true if `arr` is a local `ArrayNew` proven `.NoEscape` whose only uses
+/// are `ArrayPush` (as receiver, never value), `IcGetElem`/`ArrayGet` (as receiver),
+/// and `ArrayLen` — never freed, mutated in place, stored, captured, or passed out.
+/// Because no external code can ever observe or mutate `arr`, elements read via
+/// `IcGetElem` remain alive for the entire remainder of the function as long as no
+/// `ArrayPush` on `arr` lies on the path from load to last use.
+priv fn opt_rc_is_noescape_readonly_array(
+    f: SsaFunc,
+    info: OptRcFuncInfo,
+    esc_db: EscapeDb,
+    arr: u64,
+) -> bool {
+    if !opt_rc_esc_db_allows(esc_db, f.id, info, arr) || info.freed_vals.contains(arr) {
+        return false
+    }
+    let is_arr_new = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ArrayNew { dst, .. } && dst == arr {
+                is_arr_new = true
+                continue
+            }
+            match inst {
+                .ArrayPush { arr: a, val, .. } => {
+                    if val == arr { return false }
+                    if a == arr { continue }
+                },
+                .IcGetElem { obj, key, .. } => {
+                    if key == arr { return false }
+                    if obj == arr { continue }
+                },
+                .ArrayGet { arr: a, idx, .. } => {
+                    if idx == arr { return false }
+                    if a == arr { continue }
+                },
+                .ArrayLen { arr: a, .. } => {
+                    if a == arr { continue }
+                },
+                _ => {
+                    if opt_rc_inst_uses_val(inst, arr, true) { return false }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        if opt_rc_vec_has(tuses, arr) { return false }
+    }
+    is_arr_new
+}
+
+/// Returns `Some(arr)` if `val` is defined by an `IcGetElem` on a proven
+/// non-escaping append-only local `ArrayNew` (never mutated along the use path).
+priv fn opt_rc_ro_arr_elem_owner(
+    f: SsaFunc,
+    info: OptRcFuncInfo,
+    esc_db: EscapeDb,
+    val: u64,
+) -> Option<u64> {
+    let arr = info.val_borrow_owner.lookup(val) ?? { return .None }
+    let def_bi = info.val_def_bb.lookup(val) ?? { return .None }
+    let def_pos = info.val_def_pos.lookup(val) ?? { return .None }
+    if def_pos == OPT_RC_PARAM_POS || def_pos == OPT_RC_INVOKE_POS { return .None }
+    if def_bi >= f.blocks.len() || def_pos >= f.blocks[def_bi].insts.len() { return .None }
+    match f.blocks[def_bi].insts[def_pos] {
+        .IcGetElem { obj, .. } if obj == arr => {
+            if opt_rc_is_noescape_readonly_array(f, info, esc_db, arr) {
+                .Some(arr)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Verify no `ArrayPush` on `arr` is reachable on any path from `(def_bi, start_pos)`
+/// to any use of `dst`.
+priv fn opt_rc_ro_arr_path_safe(
+    f: SsaFunc,
+    cfg: OptCfg,
+    dst: u64,
+    def_bi: u64,
+    init_start_pos: u64,
+    arr: u64,
+) -> bool {
+    let can_reach = opt_rc_compute_can_reach_use(f, cfg, dst)
+    let seen: Vec<bool> = []
+    for _ in 0..cfg.n { seen.push(false) }
+    let work: Vec<(u64, u64)> = [(def_bi, init_start_pos)]
+    seen[def_bi] = true
+    while !work.is_empty() {
+        let (bi, start_pos) = work.pop() ?? (0, 0)
+        let b = f.blocks[bi]
+        let succ_reaches = for s in cfg.succs[bi] {
+            if cfg.reachable[s] && can_reach[s] { break true }
+        } else { false }
+        let limit: u64 = if succ_reaches {
+            b.insts.len()
+        } else {
+            match opt_rc_last_use_pos_in_block(b, dst, start_pos) {
+                .Some(lp) => lp,
+                .None => start_pos,
+            }
+        }
+        let eff = if limit > b.insts.len() { b.insts.len() } else { limit }
+        for k in start_pos..eff {
+            let inst = b.insts[k]
+            if inst is .ArrayPush { arr: a, .. } && a == arr { return false }
+            if inst is .RcFree { src } && src == arr { return false }
+        }
+        if succ_reaches {
+            for s in cfg.succs[bi] {
+                if cfg.reachable[s] && can_reach[s] && !seen[s] {
+                    seen[s] = true
+                    work.push((s, 0))
+                }
+            }
+        }
+    }
+    true
+}
+
 priv fn opt_rc_can_convert_inst_borrow(
     f: SsaFunc,
     cfg: OptCfg,
@@ -1293,15 +1433,38 @@ priv fn opt_rc_can_convert_inst_borrow(
         .None => return false,
     }
 
+    // Check fast-path exception: `IcGetElem` on a strictly non-escaping local
+    // append-only `ArrayNew` may borrow even across `IcGet`/`IcSet`/`CallIndirect`
+    // because external code can never observe or mutate the backing array.
+    let ro_arr_opt: Option<u64> = if inst is .IcGetElem { obj, .. } {
+        if opt_rc_is_noescape_readonly_array(f, info, esc_db, obj) {
+            .Some(obj)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
     // Must not escape, be returned/thrown, or flow into mutating/capturing/aliasing ops.
     for ubi in ublocks {
         let ub = f.blocks[ubi]
         for uinst in ub.insts {
-            if opt_rc_inst_escapes_val(uinst, dst) {
+            let esc = if ro_arr_opt is .Some(_) {
+                opt_rc_inst_escapes_readonly_arr_elem(uinst, dst)
+            } else {
+                opt_rc_inst_escapes_val(uinst, dst)
+            }
+            if esc {
                 return false
             }
         }
-        if opt_rc_term_escapes_val(ub.term, dst, dst_tv.ty) {
+        let tesc = if ro_arr_opt is .Some(_) {
+            opt_rc_term_escapes_non_edge(ub.term, dst, dst_tv.ty)
+        } else {
+            opt_rc_term_escapes_val(ub.term, dst, dst_tv.ty)
+        }
+        if tesc {
             return false
         }
     }
@@ -1311,7 +1474,22 @@ priv fn opt_rc_can_convert_inst_borrow(
             // Check backing slot is not overwritten or freed before any use of dst.
             opt_rc_borrow_path_safe(f, cfg, info, dst, bi, pos + 1, .Some(slot), .None, false, false)
         },
-        .FieldGet { obj, .. } | .IcGet { obj, .. } | .IcGetElem { obj, .. } => {
+        .IcGetElem { obj, .. } => {
+            if !opt_rc_esc_db_allows(esc_db, f.id, info, obj) { return false }
+            let obj_bi = match info.val_def_bb.lookup(obj) {
+                .Some(b) => b,
+                .None => return false,
+            }
+            for ubi in ublocks {
+                if !opt_cfg_dom_has(cfg, ubi, obj_bi) { return false }
+            }
+            if ro_arr_opt is .Some(arr) {
+                opt_rc_ro_arr_path_safe(f, cfg, dst, bi, pos + 1, arr)
+            } else {
+                opt_rc_borrow_path_safe(f, cfg, info, dst, bi, pos + 1, .None, .Some(obj), true, true)
+            }
+        },
+        .FieldGet { obj, .. } | .IcGet { obj, .. } => {
             if !opt_rc_esc_db_allows(esc_db, f.id, info, obj) { return false }
             let obj_bi = match info.val_def_bb.lookup(obj) {
                 .Some(b) => b,
@@ -1413,15 +1591,30 @@ priv fn opt_rc_can_convert_block_param_borrow(
     }
     if ublocks.is_empty() { return false }
     if !opt_rc_esc_db_allows(esc_db, f.id, info, p.val) { return false }
+    let inc = opt_rc_collect_incoming_args(f, f.blocks[bi].id, pi)
+    if inc.is_empty() { return false }
+    // Allow `IcSet`/`FieldSet` receiver uses ONLY when every incoming arg is an
+    // `IcGetElem` from a proven non-escaping read-only local `ArrayNew`.
+    let all_ro_arr = true
+    for a in inc {
+        if a == p.val { continue }
+        if opt_rc_ro_arr_elem_owner(f, info, esc_db, a) is .None {
+            all_ro_arr = false
+            break
+        }
+    }
     for ubi in ublocks {
         let ub = f.blocks[ubi]
         for uinst in ub.insts {
-            if opt_rc_inst_escapes_val(uinst, p.val) { return false }
+            let esc = if all_ro_arr {
+                opt_rc_inst_escapes_readonly_arr_elem(uinst, p.val)
+            } else {
+                opt_rc_inst_escapes_val(uinst, p.val)
+            }
+            if esc { return false }
         }
         if opt_rc_term_escapes_val(ub.term, p.val, p.ty) { return false }
     }
-    let inc = opt_rc_collect_incoming_args(f, f.blocks[bi].id, pi)
-    if inc.is_empty() { return false }
     for a in inc {
         if a == p.val { continue }
         let a_root = opt_rc_trace_root(info, a)
@@ -1435,6 +1628,13 @@ priv fn opt_rc_can_convert_block_param_borrow(
             .None => return false,
         }
         if atv.rc == .Unboxed { return false }
+        if all_ro_arr {
+            let ro_arr = opt_rc_ro_arr_elem_owner(f, info, esc_db, a) ?? { return false }
+            if !opt_rc_ro_arr_path_safe(f, cfg, p.val, bi, 0, ro_arr) {
+                return false
+            }
+            continue
+        }
         let a_root_borrowed = match info.val_tv.lookup(a_root) {
             .Some(rtv) => rtv.rc == .Borrowed,
             .None => false,
@@ -1749,16 +1949,39 @@ priv fn opt_rc_elide_func(f_in: SsaFunc, esc_db: EscapeDb, mut stats: OptRcStats
         }
     }
 
-    // Phase 2: Short-lived Owned -> Borrowed conversion (instructions, then non-entry block params).
+    // Phase 2: Short-lived Owned -> Borrowed conversion.
+    // Convert non-entry block params FIRST when they only borrow from a proven
+    // non-escaping read-only ArrayNew element, so that the defining `IcGetElem`
+    // immediately sees zero `.Owned` block-param targets and drops its dup.
+    let bp_round_pre: u64 = 0u64
+    while bp_round_pre < 4u64 {
+        bp_round_pre += 1u64
+        let info_pre = opt_rc_build_func_info(f, cfg_post)
+        let pre_changed = false
+        for bi in 1..f.blocks.len() {
+            if !cfg_post.reachable[bi] { continue }
+            for pi in 0..f.blocks[bi].params.len() {
+                if opt_rc_can_convert_block_param_borrow(f, cfg_post, info_pre, esc_db, bi, pi) {
+                    let p = f.blocks[bi].params[pi]
+                    f.blocks[bi].params[pi] = SsaBlockParam { val: p.val, ty: p.ty, prov: p.prov, rc: .Borrowed }
+                    info_pre.val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: .Borrowed })
+                    stats.borrowed_converted += 1
+                    pre_changed = true
+                }
+            }
+        }
+        if !pre_changed { break }
+    }
+    let info_post2 = opt_rc_build_func_info(f, cfg_post)
     for bi in 0..f.blocks.len() {
         if !cfg_post.reachable[bi] { continue }
         for pos in 0..f.blocks[bi].insts.len() {
             let inst = f.blocks[bi].insts[pos]
-            if opt_rc_can_convert_inst_borrow(f, cfg_post, info_post, esc_db, bi, pos, inst) {
+            if opt_rc_can_convert_inst_borrow(f, cfg_post, info_post2, esc_db, bi, pos, inst) {
                 let (new_inst, changed) = opt_rc_inst_set_borrowed(inst)
                 if changed {
                     if ssa_inst_def(new_inst) is .Some(d) {
-                        info_post.val_tv.insert(d, ssa_inst_typed_val(new_inst))
+                        info_post2.val_tv.insert(d, ssa_inst_typed_val(new_inst))
                     }
                     f.blocks[bi].insts[pos] = new_inst
                     stats.borrowed_converted += 1
