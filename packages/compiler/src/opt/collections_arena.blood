@@ -1253,11 +1253,47 @@ priv fn opt_ag_i32_range(
     .None
 }
 
+priv fn opt_ag_is_proven_num(
+    val: u64,
+    val_tv: Map<u64, SsaTypedVal>,
+    const_i32: Map<u64, i32>,
+    const_f64: Set<u64>,
+    nonneg_ivs: Set<u64>,
+    binops: Map<u64, (SsaBinOp, u64, u64)>,
+    narrows: Map<u64, u64>,
+    depth: u64,
+) -> bool {
+    if depth > 6u64 { return false }
+    if const_i32.lookup(val) is .Some(_) || const_f64.contains(val) || nonneg_ivs.contains(val) {
+        return true
+    }
+    if val_tv.lookup(val) is .Some(tv) && tv.prov == .Proven && (tv.ty == .F64 || tv.ty == .I32) {
+        return true
+    }
+    if narrows.lookup(val) is .Some(src) {
+        if opt_ag_is_proven_num(src, val_tv, const_i32, const_f64, nonneg_ivs, binops, narrows, depth + 1u64) {
+            return true
+        }
+    }
+    if binops.lookup(val) is .Some((op, lhs, rhs)) {
+        match op {
+            .Add | .Sub | .Mul | .Div | .Mod => {
+                return opt_ag_is_proven_num(lhs, val_tv, const_i32, const_f64, nonneg_ivs, binops, narrows, depth + 1u64)
+                    && opt_ag_is_proven_num(rhs, val_tv, const_i32, const_f64, nonneg_ivs, binops, narrows, depth + 1u64)
+            },
+            .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
 priv fn opt_ag_write_val_ok(
     kind_tag: u8,
     val: u64,
     val_tv: Map<u64, SsaTypedVal>,
     const_i32: Map<u64, i32>,
+    const_f64: Set<u64>,
     nonneg_ivs: Set<u64>,
     binops: Map<u64, (SsaBinOp, u64, u64)>,
     narrows: Map<u64, u64>,
@@ -1267,10 +1303,171 @@ priv fn opt_ag_write_val_ok(
     match kind_tag {
         0u8 => vtv.prov == .Proven && vtv.ty == .Bool,
         1u8 => opt_ag_i32_range(val, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) is .Some(_),
-        2u8 => vtv.prov == .Proven && (vtv.ty == .F64 || vtv.ty == .I32),
+        2u8 => opt_ag_is_proven_num(val, val_tv, const_i32, const_f64, nonneg_ivs, binops, narrows, 0u64),
         3u8 => vtv.prov == .Proven && vtv.ty == .Str,
         _ => false,
     }
+}
+
+priv fn opt_ag_unwrap_guard_cond(v: u64, truthy_guards: Map<u64, u64>) -> u64 {
+    let cur = v
+    for _ in 0u64..4u64 {
+        match truthy_guards.lookup(cur) {
+            .Some(src) if src != cur => { cur = src },
+            _ => break,
+        }
+    }
+    cur
+}
+
+// Record incoming `(pred_bi, arg_val)` edges for every non-entry block param.
+priv fn opt_ag_collect_bp_edges(f: SsaFunc, bb_idx: Map<u64, u64>) -> Map<u64, Vec<(u64, u64)>> {
+    let out: Map<u64, Vec<(u64, u64)>> = Map.new()
+    for pbi in 0u64..f.blocks.len() {
+        let term = f.blocks[pbi].term
+        match term {
+            .Br { target, args } => opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, target, args),
+            .CondBr { then_bb, then_args, else_bb, else_args, .. } => {
+                opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, then_bb, then_args)
+                opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, else_bb, else_args)
+            },
+            .Switch { cases, default_bb, default_args, .. } => {
+                for sc in cases {
+                    opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, sc.target, sc.args)
+                }
+                opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, default_bb, default_args)
+            },
+            .Invoke { normal_bb, normal_args, unwind_bb, unwind_args, .. } => {
+                opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, normal_bb, normal_args)
+                opt_ag_rec_bp_edge(mut out, f.blocks, bb_idx, pbi, unwind_bb, unwind_args)
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+    out
+}
+
+priv fn opt_ag_rec_bp_edge(
+    mut out: Map<u64, Vec<(u64, u64)>>,
+    blocks: Vec<SsaBlock>,
+    bb_idx: Map<u64, u64>,
+    pred_bi: u64,
+    target_id: u64,
+    args: Vec<u64>,
+) {
+    let ti = match bb_idx.lookup(target_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let lim = if args.len() < blocks[ti].params.len() { args.len() } else { blocks[ti].params.len() }
+    for k in 0u64..lim {
+        let pval = blocks[ti].params[k].val
+        let cur = out.lookup(pval) ?? []
+        cur.push((pred_bi, args[k]))
+        out.insert(pval, move cur)
+    }
+}
+
+// Prove whether `val` at block `at_bi` is strictly in `[0, arr.length)` via:
+//   (a) a `nonneg_iv` dominated by `cond_br (iv < arr.length) ? then_bb : _`, OR
+//   (b) a block param whose incoming edges are transitively ONLY `const.i32 -1` or
+//       a proven `[0, arr.length)` value at the edge block, strictly dominated by
+//       `cond_br (val >= 0) ? then_bb : _` (e.g. `hitIdx` in `raytrace_vec`).
+priv fn opt_ag_is_dom_lt_len(
+    cfg: OptCfg,
+    arr: u64,
+    idx: u64,
+    use_bi: u64,
+    lt_guards: Vec<(u64, u64, u64)>, // (then_bi, iv, arr)
+) -> bool {
+    for (then_bi, giv, garr) in lt_guards {
+        if garr == arr && giv == idx && opt_cfg_dom_has(cfg, use_bi, then_bi) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_ag_is_neg1_or_bounded(
+    cfg: OptCfg,
+    arr: u64,
+    val: u64,
+    edge_bi: u64,
+    const_i32: Map<u64, i32>,
+    bp_edges: Map<u64, Vec<(u64, u64)>>,
+    lt_guards: Vec<(u64, u64, u64)>,
+    mut visited: Set<u64>,
+) -> bool {
+    if const_i32.lookup(val) == .Some(-1) { return true }
+    if opt_ag_is_dom_lt_len(cfg, arr, val, edge_bi, lt_guards) { return true }
+    if visited.contains(val) { return true }
+    let edges = match bp_edges.lookup(val) {
+        .Some(es) if !es.is_empty() => es,
+        _ => return false,
+    }
+    visited.insert(val)
+    for (pbi, arg_v) in edges {
+        if arg_v == val { continue }
+        if !opt_ag_is_neg1_or_bounded(cfg, arr, arg_v, pbi, const_i32, bp_edges, lt_guards, mut visited) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_ag_idx_in_bounds(
+    arr: u64,
+    mlen: u64,
+    idx: u64,
+    use_bi: u64,
+    cfg: OptCfg,
+    val_tv: Map<u64, SsaTypedVal>,
+    const_i32: Map<u64, i32>,
+    nonneg_ivs: Set<u64>,
+    binops: Map<u64, (SsaBinOp, u64, u64)>,
+    narrows: Map<u64, u64>,
+    bp_incoming: Map<u64, Vec<u64>>,
+    bp_edges: Map<u64, Vec<(u64, u64)>>,
+    lt_guards: Vec<(u64, u64, u64)>,
+    ge0_guards: Vec<(u64, u64)>, // (then_bi, val)
+    fixed_len_arrs: Set<u64>,
+) -> bool {
+    match opt_ag_i32_range(idx, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) {
+        .Some((lo, hi)) => {
+            if lo >= 0 && hi.to_u64() < mlen { return true }
+        },
+        _ => {},
+    }
+    if !fixed_len_arrs.contains(arr) { return false }
+    if opt_ag_is_dom_lt_len(cfg, arr, idx, use_bi, lt_guards) {
+        return true
+    }
+    let has_ge0 = for (then_bi, gval) in ge0_guards {
+        if gval == idx && opt_cfg_dom_has(cfg, use_bi, then_bi) { break true }
+    } else { false }
+    if has_ge0 {
+        let visited: Set<u64> = Set.new()
+        if opt_ag_is_neg1_or_bounded(cfg, arr, idx, use_bi, const_i32, bp_edges, lt_guards, mut visited) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_ag_traces_to_obj_def(
+    val: u64,
+    obj_defs: Map<u64, (u64, u64, u64)>,
+    copy_src: Map<u64, u64>,
+) -> bool {
+    let cur = val
+    for _ in 0u64..8u64 {
+        if obj_defs.lookup(cur) is .Some(_) { return true }
+        match copy_src.lookup(cur) {
+            .Some(prev) if prev != cur => { cur = prev },
+            _ => return false,
+        }
+    }
+    false
 }
 
 priv fn opt_ag_common_unboxed_tv(pairs: Vec<(i32, u8)>, has_missing: bool) -> Option<SsaTypedVal> {
@@ -1429,9 +1626,12 @@ fn opt_col_lower_arena_object_graph(
     // 1. Gather basic value facts.
     let val_tv: Map<u64, SsaTypedVal> = Map.new()
     let const_i32: Map<u64, i32> = Map.new()
+    let const_f64: Set<u64> = Set.new()
     let const_i32_by_val: Map<i32, u64> = Map.new()
     let binops: Map<u64, (SsaBinOp, u64, u64)> = Map.new()
     let narrows: Map<u64, u64> = Map.new()
+    let truthy_guards: Map<u64, u64> = Map.new()
+    let direct_copies: Map<u64, u64> = Map.new()
     let bb_idx: Map<u64, u64> = Map.new()
     let next_val = f.next_val
     for bi in 0u64..f.blocks.len() {
@@ -1453,11 +1653,24 @@ fn opt_col_lower_arena_object_graph(
                         const_i32_by_val.insert(val, dst)
                     }
                 },
+                .ConstF64 { dst, .. } => {
+                    const_f64.insert(dst)
+                },
                 .BinOp { dst, op, lhs, rhs, .. } => {
                     binops.insert(dst, (op, lhs, rhs))
                 },
-                .Narrow { dst, src, guard: .None, .. } | .BoxJsVal { dst, src } => {
+                .Narrow { dst, src, guard, .. } => {
+                    if guard is .None { narrows.insert(dst, src) }
+                    direct_copies.insert(dst, src)
+                },
+                .BoxJsVal { dst, src } => {
                     narrows.insert(dst, src)
+                },
+                .RcDup { dst, src } => {
+                    direct_copies.insert(dst, src)
+                },
+                .TypeGuard { dst, src, kind: .IsTruthy } => {
+                    truthy_guards.insert(dst, src)
                 },
                 _ => {},
             }
@@ -1468,11 +1681,21 @@ fn opt_col_lower_arena_object_graph(
         }
     }
 
+    let cfg = opt_cfg_build(f)
+    let loops = opt_cfg_find_natural_loops(cfg)
+    let loop_blocks: Set<u64> = Set.new()
+    for lp in loops {
+        for lb in lp.body_set.items_view() {
+            loop_blocks.insert(lb)
+        }
+    }
+
     // 2. Seed `.NoEscape` NewAotObject roots (plain scalar/str fields only: kind_tag <= 3)
-    //    and `.RequestArena` `.Struct` arrays defined in entry block 0.
+    //    and `.RequestArena`/`.QuickJsHeap` candidate arrays defined outside any natural loop.
     let obj_defs: Map<u64, (u64, u64, u64)> = Map.new() // dst -> (bi, ii, shape_id)
     let obj_list: Vec<u64> = []
     let arr_min_len: Map<u64, u64> = Map.new()
+    let arr_def_bi: Map<u64, u64> = Map.new()
     let arr_list: Vec<u64> = []
     let arr_elem_shapes: Map<u64, Vec<u64>> = Map.new()
     let val_shapes: Map<u64, Vec<u64>> = Map.new()
@@ -1511,11 +1734,12 @@ fn opt_col_lower_arena_object_graph(
                 },
                 .ArrayNew { dst, elem, tier, .. } => {
                     // Track both `.RequestArena` and `.QuickJsHeap` arrays (`.Struct` or `.Dynamic`)
-                    // in entry block 0 so closed-world object+array graphs promote atomically.
+                    // defined outside any natural loop so closed-world object+array graphs promote atomically.
                     let is_cand_arr = (tier == .RequestArena || tier == .QuickJsHeap)
                         && (elem == .Dynamic || elem is .Struct { .. })
-                    if bi == 0u64 && is_cand_arr {
+                    if !loop_blocks.contains(bi) && is_cand_arr {
                         arr_min_len.insert(dst, 0u64)
+                        arr_def_bi.insert(dst, bi)
                         arr_list.push(dst)
                         arr_elem_shapes.insert(dst, [])
                         uf.insert(dst, dst)
@@ -1527,13 +1751,49 @@ fn opt_col_lower_arena_object_graph(
     }
     if !any_heap_root { return }
 
-    // Count guaranteed entry-block pushes for each candidate arena struct array.
-    if !arr_min_len.is_empty() && !f.blocks.is_empty() {
-        for inst in f.blocks[0].insts {
-            if inst is .ArrayPush { arr, .. } {
-                if arr_min_len.lookup(arr) is .Some(n) {
-                    arr_min_len.insert(arr, n + 1u64)
+    // Count guaranteed defining-block pushes for each candidate array, and determine
+    // `fixed_len_arrs` (arrays with ZERO ArrayPush/ArraySet outside their defining block).
+    let fixed_len_arrs: Set<u64> = Set.new()
+    let arr_len_mutated_outside: Set<u64> = Set.new()
+    for arr in arr_list {
+        if arr_def_bi.lookup(arr) is .Some(dbi) {
+            let n: u64 = 0u64
+            for inst in f.blocks[dbi].insts {
+                if inst is .ArrayPush { arr: pa, .. } && pa == arr {
+                    n += 1u64
                 }
+            }
+            arr_min_len.insert(arr, n)
+        }
+    }
+    for bi in 0u64..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst is .ArrayPush { arr, .. } {
+                if arr_def_bi.lookup(arr) is .Some(dbi) && bi != dbi {
+                    arr_len_mutated_outside.insert(arr)
+                }
+            }
+        }
+    }
+    for arr in arr_list {
+        if !arr_len_mutated_outside.contains(arr) {
+            fixed_len_arrs.insert(arr)
+        }
+    }
+
+    // Collect `arr.length` reads (both `ArrayLen` and `IcGet(..., "length")`) for loop-bound proofs.
+    let arr_len_vals: Map<u64, u64> = Map.new() // len_dst -> arr
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .ArrayLen { dst, arr, .. } if arr_min_len.lookup(arr) is .Some(_) => {
+                    arr_len_vals.insert(dst, arr)
+                },
+                .IcGet { dst, obj, name_id, .. }
+                    if arr_min_len.lookup(obj) is .Some(_) && name_id < m.strings.len() && m.strings[name_id] == "length" => {
+                    arr_len_vals.insert(dst, obj)
+                },
+                _ => {},
             }
         }
     }
@@ -1542,6 +1802,50 @@ fn opt_col_lower_arena_object_graph(
 
     // Collect incoming args for all non-entry block params across ALL terminator edge kinds.
     let bp_incoming = opt_col_collect_bp_incoming(f)
+    let bp_edges = opt_ag_collect_bp_edges(f, bb_idx)
+
+    // Collect single-predecessor `cond_br` guards proving `0 <= i < arr.length` and `hitIdx >= 0`.
+    let lt_guards: Vec<(u64, u64, u64)> = []
+    let ge0_guards: Vec<(u64, u64)> = []
+    for bi in 0u64..f.blocks.len() {
+        if f.blocks[bi].term is .CondBr { cond, then_bb, .. } {
+            let tbi = match bb_idx.lookup(then_bb) {
+                .Some(i) => i,
+                .None => continue,
+            }
+            if cfg.norm_preds[tbi].len() != 1u64 || !cfg.exc_preds[tbi].is_empty() { continue }
+            let raw_c = opt_ag_unwrap_guard_cond(cond, truthy_guards)
+            if binops.lookup(raw_c) is .Some((op, lhs, rhs)) {
+                match op {
+                    .Lt => {
+                        if nonneg_ivs.contains(lhs) {
+                            if arr_len_vals.lookup(rhs) is .Some(arr) {
+                                lt_guards.push((tbi, lhs, arr))
+                            }
+                        }
+                    },
+                    .Ge => {
+                        if const_i32.lookup(rhs) is .Some(cv) && cv >= 0 {
+                            ge0_guards.push((tbi, lhs))
+                        }
+                    },
+                    .Gt => {
+                        if const_i32.lookup(rhs) is .Some(cv) && cv >= -1 {
+                            ge0_guards.push((tbi, lhs))
+                        }
+                    },
+                    .Ne | .StrictNe => {
+                        if const_i32.lookup(rhs) == .Some(-1) {
+                            ge0_guards.push((tbi, lhs))
+                        } else if const_i32.lookup(lhs) == .Some(-1) {
+                            ge0_guards.push((tbi, rhs))
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
 
     // Track guarded `IsShape` checks & their `Narrow` aliases (for single-shape arena structs
     // where `opt_shapes` already ran after `opt_inline` merged blocks).
@@ -1563,7 +1867,8 @@ fn opt_col_lower_arena_object_graph(
     let fold_true_guards: Set<u64> = Set.new()
     for _iter in 0u64..16u64 {
         let changed = false
-        for blk in f.blocks {
+        for cur_bi in 0u64..f.blocks.len() {
+            let blk = f.blocks[cur_bi]
             for p in blk.params {
                 if bp_incoming.lookup(p.val) is .Some(args) && !args.is_empty() {
                     let any_in = for a in args {
@@ -1635,10 +1940,10 @@ fn opt_col_lower_arena_object_graph(
                         if arr_min_len.lookup(arr) is .Some(mlen) {
                             let es = arr_elem_shapes.lookup(arr) ?? []
                             if !es.is_empty() {
-                                let ib = match opt_ag_i32_range(idx, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) {
-                                    .Some((lo, hi)) => lo >= 0 && hi.to_u64() < mlen,
-                                    .None => false,
-                                }
+                                let ib = opt_ag_idx_in_bounds(
+                                    arr, mlen, idx, cur_bi, cfg, val_tv, const_i32, nonneg_ivs,
+                                    binops, narrows, bp_incoming, bp_edges, lt_guards, ge0_guards, fixed_len_arrs,
+                                )
                                 if !ib {
                                     bad_nodes.insert(arr)
                                     continue
@@ -1659,10 +1964,10 @@ fn opt_col_lower_arena_object_graph(
                         if arr_min_len.lookup(arr) is .Some(mlen) {
                             let es = arr_elem_shapes.lookup(arr) ?? []
                             if !es.is_empty() {
-                                let ib = match opt_ag_i32_range(idx, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) {
-                                    .Some((lo, hi)) => lo >= 0 && hi.to_u64() < mlen,
-                                    .None => false,
-                                }
+                                let ib = opt_ag_idx_in_bounds(
+                                    arr, mlen, idx, cur_bi, cfg, val_tv, const_i32, nonneg_ivs,
+                                    binops, narrows, bp_incoming, bp_edges, lt_guards, ge0_guards, fixed_len_arrs,
+                                )
                                 if !ib {
                                     bad_nodes.insert(arr)
                                     continue
@@ -1789,14 +2094,22 @@ fn opt_col_lower_arena_object_graph(
                     if val_shapes.lookup(key) is .Some(_) { bad_nodes.insert(key) }
                     if arr_min_len.lookup(key) is .Some(_) { bad_nodes.insert(key) }
                     if arr_min_len.lookup(obj) is .Some(mlen) {
-                        let ib = match opt_ag_i32_range(key, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming, 0u64) {
-                            .Some((lo, hi)) => lo >= 0 && hi.to_u64() < mlen,
-                            .None => false,
-                        }
+                        let ib = opt_ag_idx_in_bounds(
+                            obj, mlen, key, bi, cfg, val_tv, const_i32, nonneg_ivs,
+                            binops, narrows, bp_incoming, bp_edges, lt_guards, ge0_guards, fixed_len_arrs,
+                        )
                         if !ib { bad_nodes.insert(obj) }
                     }
                 },
+                .ArrayLen { arr, .. } => {
+                    if val_shapes.lookup(arr) is .Some(_) { bad_nodes.insert(arr) }
+                },
                 .IcGet { dst, obj, name_id, tv, .. } => {
+                    if arr_min_len.lookup(obj) is .Some(_) {
+                        if !(name_id < m.strings.len() && m.strings[name_id] == "length") {
+                            bad_nodes.insert(obj)
+                        }
+                    }
                     if val_shapes.lookup(obj) is .Some(sids) {
                         if name_id >= m.strings.len() || sids.is_empty() {
                             bad_nodes.insert(obj)
@@ -1908,7 +2221,7 @@ fn opt_col_lower_arena_object_graph(
                             continue
                         }
                         let write_ok = for (_, kt) in matched_pairs {
-                            if !opt_ag_write_val_ok(kt, val, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming) {
+                            if !opt_ag_write_val_ok(kt, val, val_tv, const_i32, const_f64, nonneg_ivs, binops, narrows, bp_incoming) {
                                 break false
                             }
                         } else { true }
@@ -1946,7 +2259,7 @@ fn opt_col_lower_arena_object_graph(
                             continue
                         }
                         let write_ok = for (_, kt) in matched_pairs {
-                            if !opt_ag_write_val_ok(kt, val, val_tv, const_i32, nonneg_ivs, binops, narrows, bp_incoming) {
+                            if !opt_ag_write_val_ok(kt, val, val_tv, const_i32, const_f64, nonneg_ivs, binops, narrows, bp_incoming) {
                                 break false
                             }
                         } else { true }
@@ -1983,6 +2296,21 @@ fn opt_col_lower_arena_object_graph(
                 .RcDup { src, .. } => {
                     if arr_min_len.lookup(src) is .Some(_) {
                         bad_nodes.insert(src)
+                    }
+                },
+                .IntrinsicCall { intrinsic_id, args, .. }
+                    if intrinsic_id == SSA_INTR_JSON_STRINGIFY_SHAPE && args.len() == 2u64 => {
+                    let desc_ok = match const_i32.lookup(args[0]) {
+                        .Some(did) => did >= 0,
+                        .None => false,
+                    }
+                    if val_shapes.lookup(args[0]) is .Some(_) { bad_nodes.insert(args[0]) }
+                    if arr_min_len.lookup(args[0]) is .Some(_) { bad_nodes.insert(args[0]) }
+                    if arr_min_len.lookup(args[1]) is .Some(_) { bad_nodes.insert(args[1]) }
+                    if val_shapes.lookup(args[1]) is .Some(_) {
+                        if !desc_ok || !opt_ag_traces_to_obj_def(args[1], obj_defs, direct_copies) {
+                            bad_nodes.insert(args[1])
+                        }
                     }
                 },
                 .RcFree { .. } => {},
@@ -2131,19 +2459,21 @@ fn opt_col_lower_arena_object_graph(
         let r = opt_ag_uf_find(mut uf, arr)
         if !bad_roots.contains(r) {
             if arr_elem_shapes.lookup(arr) is .Some(es) && !es.is_empty() {
-                for ii in 0u64..f.blocks[0].insts.len() {
-                    match f.blocks[0].insts[ii] {
-                        .ArrayNew { dst, init_cap, tier: .QuickJsHeap, .. } if dst == arr => {
-                            f.blocks[0].insts[ii] = .ArrayNew { dst, elem: .Struct { shape_id: es[0] }, init_cap, tier: .RequestArena }
-                            promoted_heap_arrs.insert(arr)
-                            stats.arrays_tiered_arena += 1u64
-                        },
-                        .ArrayNew { dst, elem: .Dynamic, init_cap, tier: .RequestArena } if dst == arr => {
-                            f.blocks[0].insts[ii] = .ArrayNew { dst, elem: .Struct { shape_id: es[0] }, init_cap, tier: .RequestArena }
-                            promoted_heap_arrs.insert(arr)
-                            stats.array_ops_specialized += 1u64
-                        },
-                        _ => {},
+                if arr_def_bi.lookup(arr) is .Some(dbi) {
+                    for ii in 0u64..f.blocks[dbi].insts.len() {
+                        match f.blocks[dbi].insts[ii] {
+                            .ArrayNew { dst, init_cap, tier: .QuickJsHeap, .. } if dst == arr => {
+                                f.blocks[dbi].insts[ii] = .ArrayNew { dst, elem: .Struct { shape_id: es[0] }, init_cap, tier: .RequestArena }
+                                promoted_heap_arrs.insert(arr)
+                                stats.arrays_tiered_arena += 1u64
+                            },
+                            .ArrayNew { dst, elem: .Dynamic, init_cap, tier: .RequestArena } if dst == arr => {
+                                f.blocks[dbi].insts[ii] = .ArrayNew { dst, elem: .Struct { shape_id: es[0] }, init_cap, tier: .RequestArena }
+                                promoted_heap_arrs.insert(arr)
+                                stats.array_ops_specialized += 1u64
+                            },
+                            _ => {},
+                        }
                     }
                 }
             }
@@ -2176,6 +2506,11 @@ fn opt_col_lower_arena_object_graph(
                 .IcGetElem { dst, obj: arr, key: idx, tv, .. } if promoted_heap_arrs.contains(arr) => {
                     let btv = if tv.rc == .Owned { SsaTypedVal { ty: tv.ty, prov: tv.prov, rc: .Borrowed } } else { tv }
                     out_insts.push(.ArrayGet { dst, arr, idx, tv: btv })
+                    continue
+                },
+                .IcGet { dst, obj: arr, name_id, tv, .. }
+                    if promoted_heap_arrs.contains(arr) && name_id < m.strings.len() && m.strings[name_id] == "length" => {
+                    out_insts.push(.ArrayLen { dst, arr, tv })
                     continue
                 },
                 .IcGet { dst, obj, .. } | .FieldGet { dst, obj, .. } if surviving_vals.contains(obj) => {

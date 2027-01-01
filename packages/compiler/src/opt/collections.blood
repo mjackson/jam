@@ -1340,23 +1340,63 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
     for f in m.functions {
         let strs: Map<u64, str> = Map.new()
         let safe_prim_keys: Set<u64> = Set.new()
+        let safe_num_keys: Set<u64> = Set.new()
+        let proven_ta_vals: Set<u64> = Set.new()
         let arr_roots: Set<u64> = Set.new()
         let safe_root_fns: Set<u64> = Set.new()
-        // Pre-pass: collect primitive constants, ToInt32 BitOp results, and
-        // propagate safe_prim_keys through non-entry block params whose incoming
-        // edges are ALL safe primitive keys (e.g. `i & 3` across shape diamonds).
+        // Pre-pass: collect primitive constants, ToInt32 BitOp results, strictly proven TypedArrays,
+        // numeric loop IVs, and propagate safe_prim_keys / safe_num_keys through phis and arithmetic.
         let bb_idx_ps: Map<u64, u64> = Map.new()
+        let const_i32_ps: Map<u64, i32> = Map.new()
+        let num_binops_ps: Vec<(u64, u64, u64)> = []
+        let add_defs_ps: Map<u64, (u64, u64, SsaType)> = Map.new()
         for bi in 0u64..f.blocks.len() {
             bb_idx_ps.insert(f.blocks[bi].id, bi)
+            for p in f.blocks[bi].params {
+                if p.prov == .Proven && opt_col_is_proven_typed_array_ty(p.ty) {
+                    proven_ta_vals.insert(p.val)
+                }
+                if p.prov == .Proven && (p.ty == .I32 || p.ty == .F64) {
+                    safe_num_keys.insert(p.val)
+                    safe_prim_keys.insert(p.val)
+                }
+            }
             for inst in f.blocks[bi].insts {
+                if ssa_inst_def(inst) is .Some(d) {
+                    let dtv = ssa_inst_typed_val(inst)
+                    if dtv.prov == .Proven && opt_col_is_proven_typed_array_ty(dtv.ty) {
+                        proven_ta_vals.insert(d)
+                    }
+                    if dtv.prov == .Proven && (dtv.ty == .I32 || dtv.ty == .F64) {
+                        safe_num_keys.insert(d)
+                        safe_prim_keys.insert(d)
+                    }
+                }
                 match inst {
-                    .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstBool { dst, .. } => {
+                    .ConstI32 { dst, val } => {
+                        const_i32_ps.insert(dst, val)
+                        safe_num_keys.insert(dst)
                         safe_prim_keys.insert(dst)
                     },
-                    .BinOp { dst, op, .. } => {
+                    .ConstF64 { dst, .. } => {
+                        safe_num_keys.insert(dst)
+                        safe_prim_keys.insert(dst)
+                    },
+                    .ConstBool { dst, .. } => {
+                        safe_prim_keys.insert(dst)
+                    },
+                    .BinOp { dst, op, lhs, rhs, tv } => {
                         match op {
                             .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+                                safe_num_keys.insert(dst)
                                 safe_prim_keys.insert(dst)
+                            },
+                            .Add => {
+                                add_defs_ps.insert(dst, (lhs, rhs, tv.ty))
+                                num_binops_ps.push((dst, lhs, rhs))
+                            },
+                            .Sub | .Mul | .Div | .Mod => {
+                                num_binops_ps.push((dst, lhs, rhs))
                             },
                             _ => {},
                         }
@@ -1366,12 +1406,50 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
             }
         }
         let bp_inc_ps = opt_col_collect_bp_incoming(f)
-        for _ in 0u64..4u64 {
+        // Seed proven numeric induction variables: init = ConstI32, step = iv + ConstI32.
+        for bi in 1u64..f.blocks.len() {
+            for p in f.blocks[bi].params {
+                if p.ty != .Dynamic && p.ty != .F64 && p.ty != .I32 { continue }
+                let args = bp_inc_ps.lookup(p.val) ?? []
+                if args.len() != 2u64 { continue }
+                for slot in 0u64..2u64 {
+                    let init_v = args[slot]
+                    let step_v = args[1u64 - slot]
+                    if const_i32_ps.lookup(init_v) is .Some(_) {
+                        if add_defs_ps.lookup(step_v) is .Some((a, b, _)) {
+                            if (a == p.val && const_i32_ps.lookup(b) is .Some(_))
+                                || (b == p.val && const_i32_ps.lookup(a) is .Some(_))
+                            {
+                                safe_num_keys.insert(p.val)
+                                safe_prim_keys.insert(p.val)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Coinductive greatest-fixpoint over non-entry block params: a param cycle
+        // (e.g. `hitIdx = phi(-1, phi(hitIdx, i))`) is a guaranteed number iff every
+        // external incoming arg is a guaranteed number (cannot introduce a string key).
+        let gfp_num_bps: Set<u64> = Set.new()
+        for bi in 1u64..f.blocks.len() {
+            for p in f.blocks[bi].params {
+                if !safe_num_keys.contains(p.val) && bp_inc_ps.lookup(p.val) is .Some(inc) && !inc.is_empty() {
+                    gfp_num_bps.insert(p.val)
+                }
+            }
+        }
+        let gfp_converged = false
+        for _ in 0u64..8u64 {
             let p_chg = false
             for blk in f.blocks {
                 for inst in blk.insts {
                     match inst {
                         .BoxJsVal { dst, src } | .Narrow { dst, src, .. } => {
+                            if safe_num_keys.contains(src) && !safe_num_keys.contains(dst) {
+                                safe_num_keys.insert(dst)
+                                p_chg = true
+                            }
                             if safe_prim_keys.contains(src) && !safe_prim_keys.contains(dst) {
                                 safe_prim_keys.insert(dst)
                                 p_chg = true
@@ -1381,21 +1459,56 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
                     }
                 }
             }
+            for (dst, lhs, rhs) in num_binops_ps {
+                if !safe_num_keys.contains(dst) && safe_num_keys.contains(lhs) && safe_num_keys.contains(rhs) {
+                    safe_num_keys.insert(dst)
+                    safe_prim_keys.insert(dst)
+                    p_chg = true
+                }
+            }
             for bi in 1u64..f.blocks.len() {
                 for p in f.blocks[bi].params {
-                    if safe_prim_keys.contains(p.val) { continue }
-                    if bp_inc_ps.lookup(p.val) is .Some(inc) && !inc.is_empty() {
-                        let all_sp = for a in inc {
-                            if !safe_prim_keys.contains(a) { break false }
-                        } else { true }
-                        if all_sp {
-                            safe_prim_keys.insert(p.val)
+                    if gfp_num_bps.contains(p.val) {
+                        if bp_inc_ps.lookup(p.val) is .Some(inc) && !inc.is_empty() {
+                            let all_ok = for a in inc {
+                                if !safe_num_keys.contains(a) && !gfp_num_bps.contains(a) {
+                                    break false
+                                }
+                            } else { true }
+                            if !all_ok {
+                                let _ = gfp_num_bps.remove(p.val)
+                                p_chg = true
+                            }
+                        } else {
+                            let _ = gfp_num_bps.remove(p.val)
                             p_chg = true
+                        }
+                    }
+                    if !safe_prim_keys.contains(p.val) {
+                        if bp_inc_ps.lookup(p.val) is .Some(inc) && !inc.is_empty() {
+                            let all_sp = for a in inc {
+                                if a == p.val { continue }
+                                if !safe_prim_keys.contains(a) { break false }
+                            } else { true }
+                            if all_sp {
+                                safe_prim_keys.insert(p.val)
+                                p_chg = true
+                            }
                         }
                     }
                 }
             }
-            if !p_chg { break }
+            if !p_chg {
+                gfp_converged = true
+                break
+            }
+        }
+        // Only commit GFP params once the removal fixpoint stabilized.
+        if gfp_converged {
+            for pv in gfp_num_bps.items_view() {
+                safe_num_keys.insert(pv)
+                safe_prim_keys.insert(pv)
+            }
         }
         for blk in f.blocks {
             for inst in blk.insts {
@@ -1517,13 +1630,17 @@ priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
                         {
                             return false
                         }
-                        match strs.lookup(key) {
-                            .Some(p) => {
-                                if opt_col_is_proto_danger_prop(p) { return false }
-                            },
-                            .None => {
-                                if !safe_prim_keys.contains(key) { return false }
-                            },
+                        if proven_ta_vals.contains(obj) {
+                            // Writing an element on a strictly proven TypedArray cannot mutate Array/Object prototypes.
+                        } else {
+                            match strs.lookup(key) {
+                                .Some(p) => {
+                                    if opt_col_is_proto_danger_prop(p) { return false }
+                                },
+                                .None => {
+                                    if !safe_prim_keys.contains(key) { return false }
+                                },
+                            }
                         }
                     },
                     .DeleteProp { obj, key, .. } => {
@@ -1760,6 +1877,291 @@ priv fn opt_col_pick_array_get_tv(
 // infer homogeneous `ArrayNew.elem` when proven safe, and rewrite convertible
 // IC ops (`IcGetElem`/`IcSetElem`/`IcGet("length")`/`IcCallMethod("push", 1)`)
 // in-place when ALL uses of a `.NoEscape` `.RequestArena` array stay pure.
+priv fn opt_col_push_gap_safe(inst: SsaInst) -> bool {
+    match inst {
+        .ConstUndef { .. }
+        | .ConstNull { .. }
+        | .ConstBool { .. }
+        | .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .ConstStr { .. }
+        | .LoadLocal { .. }
+        | .CellGet { .. }
+        | .BinOp { .. }
+        | .UnaryOp { .. }
+        | .Narrow { .. }
+        | .BoxJsVal { .. }
+        | .UnboxJsVal { .. }
+        | .RcDup { .. }
+        | .TypeGuard { .. }
+        | .ArrayLen { .. } => true,
+        _ => false,
+    }
+}
+
+// Prove `i` and `i + C` as strictly `.I32` inside counted loops
+// `for (let i = 0; i < K; i += 1)` where `0 < K <= 2147483647`.
+priv fn opt_col_find_counted_i32_vals(f: SsaFunc, const_i32: Map<u64, i32>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if f.blocks.is_empty() { return out }
+    let cfg = opt_cfg_build(f)
+    let bb_idx = cfg.bb_idx
+    let bp_inc = opt_col_collect_bp_incoming(f)
+    let adds: Map<u64, (u64, u64)> = Map.new()
+    let lts: Map<u64, (u64, u64)> = Map.new()
+    let truthy: Map<u64, u64> = Map.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst {
+                .BinOp { dst, op: .Add, lhs, rhs, .. } => { adds.insert(dst, (lhs, rhs)) },
+                .BinOp { dst, op: .Lt, lhs, rhs, .. } => { lts.insert(dst, (lhs, rhs)) },
+                .TypeGuard { dst, src, kind: .IsTruthy } => { truthy.insert(dst, src) },
+                _ => {},
+            }
+        }
+    }
+    let bounded_ivs: Vec<(u64, u64, i32)> = [] // (body_bi, iv_val, upper_exclusive)
+    for bi in 1u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        if blk.term is .CondBr { cond, then_bb, .. } {
+            let tbi = match bb_idx.lookup(then_bb) {
+                .Some(i) => i,
+                .None => continue,
+            }
+            if cfg.norm_preds[tbi].len() != 1u64 || !cfg.exc_preds[tbi].is_empty() { continue }
+            let raw_c = truthy.lookup(cond) ?? cond
+            let (lhs, rhs) = match lts.lookup(raw_c) {
+                .Some(p) => p,
+                .None => continue,
+            }
+            let bound_k = match const_i32.lookup(rhs) {
+                .Some(k) if k > 0 => k,
+                _ => continue,
+            }
+            let is_iv = false
+            for p in blk.params {
+                if p.val == lhs {
+                    let inc = bp_inc.lookup(p.val) ?? []
+                    if inc.len() == 2u64 {
+                        for slot in 0u64..2u64 {
+                            let iv0 = inc[slot]
+                            let step_v = inc[1u64 - slot]
+                            if const_i32.lookup(iv0) == .Some(0) {
+                                if adds.lookup(step_v) is .Some((a, b)) {
+                                    if (a == p.val && const_i32.lookup(b) == .Some(1))
+                                        || (b == p.val && const_i32.lookup(a) == .Some(1))
+                                    {
+                                        is_iv = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_iv {
+                bounded_ivs.push((tbi, lhs, bound_k))
+            }
+        }
+    }
+    if bounded_ivs.is_empty() { return out }
+    for bi in 0u64..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst is .BinOp { dst, op: .Add, lhs, rhs, .. } {
+                for (body_bi, iv_val, bound_k) in bounded_ivs {
+                    if !opt_cfg_dom_has(cfg, bi, body_bi) { continue }
+                    let c_opt: Option<i32> = if lhs == iv_val {
+                        const_i32.lookup(rhs)
+                    } else if rhs == iv_val {
+                        const_i32.lookup(lhs)
+                    } else {
+                        .None
+                    }
+                    if c_opt is .Some(cv) && cv >= 0 {
+                        let hi = (bound_k.to_i64() - 1) + cv.to_i64()
+                        if hi <= 2147483647 {
+                            out.insert(dst)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn opt_col_hof_cb_is_readonly_no_arr(
+    m: SsaModule,
+    mg: OptColModGlobals,
+    fn_id: u64,
+    arr_val: u64,
+    caps: Vec<u64>,
+    is_reduce: bool,
+) -> bool {
+    for cv in caps {
+        if cv == arr_val { return false }
+    }
+    let callee_idx: Option<u64> = for fi in 0u64..m.functions.len() {
+        if m.functions[fi].id == fn_id { break .Some(fi) }
+    } else { .None }
+    let cf = match callee_idx {
+        .Some(fi) => m.functions[fi],
+        .None => return false,
+    }
+    if cf.blocks.is_empty() || cf.is_async || cf.is_generator || cf.has_this { return false }
+    let math_ok = opt_col_global_is_stable(mg, "Math")
+    let arr_param_idx: u64 = if is_reduce { 3u64 } else { 2u64 }
+    let js_n = if cf.js_param_count > 0u64 { cf.js_param_count } else if cf.param_count >= cf.capture_count { cf.param_count - cf.capture_count } else { 0u64 }
+    let arr_pv: Option<u64> = if js_n > arr_param_idx && arr_param_idx < cf.blocks[0].params.len() {
+        .Some(cf.blocks[0].params[arr_param_idx].val)
+    } else {
+        .None
+    }
+    let cstrs: Map<u64, str> = Map.new()
+    let math_objs: Set<u64> = Set.new()
+    let math_fns: Map<u64, u64> = Map.new() // fn_v -> math_obj
+    for b in cf.blocks {
+        for inst in b.insts {
+            if arr_pv is .Some(pv) {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if u == pv { return false }
+                }
+            }
+            match inst {
+                .ConstStr { dst, str_id } => {
+                    if str_id < m.strings.len() { cstrs.insert(dst, m.strings[str_id].clone()) }
+                },
+                .ConstUndef { .. } | .ConstNull { .. } | .ConstBool { .. } | .ConstI32 { .. }
+                | .ConstF64 { .. } | .LoadLocal { .. } | .StoreLocal { .. }
+                | .CellGet { .. } | .FieldGet { .. } | .BinOp { .. } | .UnaryOp { .. }
+                | .TypeGuard { .. } | .Narrow { .. } | .BoxJsVal { .. } | .UnboxJsVal { .. }
+                | .RcDup { .. } => {},
+                .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                    if math_ok && intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64
+                        && cstrs.lookup(args[0]) == .Some("Math")
+                    {
+                        math_objs.insert(dst)
+                    } else if intrinsic_id >= OPT_COL_INTR_GLOBAL_GET {
+                        return false
+                    }
+                },
+                .IcGet { dst, obj, name_id, .. } => {
+                    if math_ok && math_objs.contains(obj) && name_id < m.strings.len()
+                        && opt_col_is_pure_math_method(m.strings[name_id])
+                    {
+                        math_fns.insert(dst, obj)
+                    } else {
+                        return false
+                    }
+                },
+                .CallIndirect { callee, this_val, .. } => {
+                    if !math_ok || math_fns.lookup(callee) != .Some(this_val) {
+                        return false
+                    }
+                },
+                _ => return false,
+            }
+        }
+        if arr_pv is .Some(pv) {
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if u == pv { return false }
+            }
+        }
+        if b.term is .Throw { .. } | .Invoke { .. } { return false }
+    }
+    true
+}
+
+priv fn opt_col_is_pure_hof_slow_block(
+    m: SsaModule,
+    mg: OptColModGlobals,
+    f: SsaFunc,
+    cfg: OptCfg,
+    sbi: u64,
+    arr_val: u64,
+    use_counts: Map<u64, u64>,
+    rc_touched: Set<u64>,
+) -> bool {
+    let blk = f.blocks[sbi]
+    if blk.label != "hof_slow" || !blk.params.is_empty() { return false }
+    if cfg.norm_preds[sbi].len() != 1u64 || !cfg.exc_preds[sbi].is_empty() { return false }
+    let pbi = cfg.norm_preds[sbi][0]
+    let pterm = f.blocks[pbi].term
+    let then_bb = match pterm {
+        .CondBr { then_bb, else_bb, .. } if else_bb == blk.id => then_bb,
+        _ => return false,
+    }
+    let tbi = match cfg.bb_idx.lookup(then_bb) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if f.blocks[tbi].label != "hof_fast_entry" { return false }
+
+    let tuses: Vec<u64> = []
+    ssa_term_uses(blk.term, mut tuses)
+    for u in tuses {
+        if u == arr_val { return false }
+    }
+
+    let cl_defs: Map<u64, (u64, Vec<u64>)> = Map.new()
+    let get_hof: Map<u64, bool> = Map.new() // fn_v -> is_reduce
+    let has_use = false
+    for inst in blk.insts {
+        match inst {
+            .MakeClosure { dst, fn_id, captures, .. } => {
+                for cv in captures {
+                    if cv == arr_val { return false }
+                }
+                cl_defs.insert(dst, (fn_id, captures.clone()))
+            },
+            .IcGet { dst, obj, name_id, .. } if obj == arr_val => {
+                has_use = true
+                if name_id >= m.strings.len() || rc_touched.contains(dst) || (use_counts.lookup(dst) ?? 0u64) != 1u64 {
+                    return false
+                }
+                let nm = m.strings[name_id]
+                if nm == "map" || nm == "filter" {
+                    get_hof.insert(dst, false)
+                } else if nm == "reduce" {
+                    get_hof.insert(dst, true)
+                } else {
+                    return false
+                }
+            },
+            .CallIndirect { callee, this_val, args, .. } if this_val == arr_val => {
+                let is_red = match get_hof.lookup(callee) {
+                    .Some(b) => b,
+                    .None => return false,
+                }
+                let expected_min: u64 = if is_red { 2u64 } else { 1u64 }
+                if args.len() != expected_min { return false }
+                for a in args {
+                    if a == arr_val { return false }
+                }
+                let (fn_id, caps) = match cl_defs.lookup(args[0]) {
+                    .Some(p) => p,
+                    .None => return false,
+                }
+                if !opt_col_hof_cb_is_readonly_no_arr(m, mg, fn_id, arr_val, caps, is_red) {
+                    return false
+                }
+            },
+            _ => {
+                let uses: Vec<u64> = []
+                ssa_inst_uses(inst, mut uses)
+                for u in uses {
+                    if u == arr_val { return false }
+                }
+            },
+        }
+    }
+    has_use
+}
+
 priv fn opt_col_tier_and_refine_arrays(
     m: SsaModule,
     mut f: SsaFunc,
@@ -1785,8 +2187,10 @@ priv fn opt_col_tier_and_refine_arrays(
     let arr_struct_shapes: Map<u64, Vec<u64>> = Map.new()
     let arr_struct_bad: Set<u64> = Set.new()
     let arr_struct_cand: Set<u64> = Set.new()
+    let use_counts: Map<u64, u64> = Map.new()
+    let rc_touched: Set<u64> = Set.new()
 
-    // Pre-pass: gather all ConstI32 values first so dominating masks in any block order are seen.
+    // Pre-pass: gather all ConstI32 values, use counts, and rc-touched values.
     for blk in f.blocks {
         for inst in blk.insts {
             if inst is .ConstI32 { dst, val } {
@@ -1796,8 +2200,67 @@ priv fn opt_col_tier_and_refine_arrays(
                     masked_i32_upper.insert(dst, val)
                 }
             }
+            match inst {
+                .RcDup { src, .. } | .RcFree { src } => { rc_touched.insert(src) },
+                _ => {},
+            }
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(blk.term, mut tuses)
+        for u in tuses {
+            use_counts.insert(u, (use_counts.lookup(u) ?? 0u64) + 1u64)
         }
     }
+    let counted_i32_vals = opt_col_find_counted_i32_vals(f, const_i32_vals)
+
+    // Recognize single-use `ic.get(arr, "push") + call.indirect(fn_v, this=arr, val)` pairs
+    // with zero intervening side effects when `arr_proto_safe` holds.
+    let ic_push_get_drop: Set<u64> = Set.new() // (bi << 32) | get_ii
+    let ic_push_call_map: Map<u64, (u64, u64)> = Map.new() // (bi << 32) | call_ii -> (arr, val)
+    let ic_push_fn_vals: Set<u64> = Set.new()
+    if arr_proto_safe {
+        for bi in 0u64..f.blocks.len() {
+            let insts = f.blocks[bi].insts
+            let push_gets: Map<u64, (u64, u64)> = Map.new() // fn_v -> (get_ii, arr)
+            for ii in 0u64..insts.len() {
+                match insts[ii] {
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if name_id < m.strings.len() && m.strings[name_id] == "push"
+                            && !rc_touched.contains(dst) && (use_counts.lookup(dst) ?? 0u64) == 1u64
+                        {
+                            push_gets.insert(dst, (ii, obj))
+                        }
+                    },
+                    .CallIndirect { callee, this_val, args, .. } if args.len() == 1u64 && args[0] != this_val => {
+                        if push_gets.lookup(callee) is .Some((gii, arr)) && arr == this_val {
+                            let gap_ok = true
+                            for gi in (gii + 1u64)..ii {
+                                if !opt_col_push_gap_safe(insts[gi]) {
+                                    gap_ok = false
+                                    break
+                                }
+                            }
+                            if gap_ok {
+                                ic_push_get_drop.insert((bi << 32u64) | gii)
+                                ic_push_call_map.insert((bi << 32u64) | ii, (arr, args[0]))
+                                ic_push_fn_vals.insert(callee)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    let cfg_opt: Option<OptCfg> = .None
+    let hof_slow_ok_cache: Map<u64, bool> = Map.new() // (arr << 16) | sbi -> ok
+    let arr_fast_guard_mode: Map<u64, i32> = Map.new()
 
     for blk in f.blocks {
         for inst in blk.insts {
@@ -1829,10 +2292,16 @@ priv fn opt_col_tier_and_refine_arrays(
             if inst is .ArrayNew { dst, elem, tier, .. } {
                 all_arr_defs.insert(dst, elem)
                 if has_fn_summary {
+                    if elem == .Dynamic {
+                        // Track all `.Dynamic` arrays in `cand_arrays` so dense `.I32`/`.F64`
+                        // arrays whose only escape is a pure `hof_slow` block can be refined
+                        // and materialized on the cold path. Escape safety is still enforced
+                        // by `esc_ok || hof_only_ok` below.
+                        cand_arrays.insert(dst)
+                    }
                     if opt_col_lookup_esc_alloc(esc_db, f.id, dst) is .Some(ainfo) {
                         if ainfo.state == .NoEscape || ainfo.state == .ArgEscape {
                             if elem == .Dynamic {
-                                cand_arrays.insert(dst)
                                 arr_struct_cand.insert(dst)
                             } else if elem is .Struct { shape_id } && shape_id < m.shapes.len() {
                                 arr_struct_cand.insert(dst)
@@ -1936,8 +2405,44 @@ priv fn opt_col_tier_and_refine_arrays(
     }
 
     if !cand_arrays.is_empty() {
-        for blk in f.blocks {
-            for inst in blk.insts {
+        for bi in 0u64..f.blocks.len() {
+            let blk = f.blocks[bi]
+            for ii in 0u64..blk.insts.len() {
+                let inst = blk.insts[ii]
+                let pk = (bi << 32u64) | ii
+                if ic_push_get_drop.contains(pk) { continue }
+                if ic_push_call_map.lookup(pk) is .Some((arr, val)) {
+                    if cand_arrays.contains(arr) {
+                        if cand_arrays.contains(val) {
+                            array_disqualified.insert(arr)
+                        } else if counted_i32_vals.contains(val) {
+                            let next_e: SsaArrayElem = match array_elem_acc.lookup(arr) {
+                                .Some(prev) => opt_col_join_array_elem(prev, .I32),
+                                .None => .I32,
+                            }
+                            array_elem_acc.insert(arr, next_e)
+                            array_has_write.insert(arr)
+                        } else {
+                            let vtv = info.val_tv.lookup(val) ?? SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+                            if vtv.prov == .Proven {
+                                if opt_col_elem_from_proven_ty(vtv.ty) is .Some(ve) && !(ve is .Struct { .. }) {
+                                    let next_e = match array_elem_acc.lookup(arr) {
+                                        .Some(prev) => opt_col_join_array_elem(prev, ve),
+                                        .None => ve,
+                                    }
+                                    array_elem_acc.insert(arr, next_e)
+                                    array_has_write.insert(arr)
+                                } else {
+                                    array_disqualified.insert(arr)
+                                }
+                            } else {
+                                array_disqualified.insert(arr)
+                            }
+                        }
+                    }
+                    if cand_arrays.contains(val) { array_disqualified.insert(val) }
+                    continue
+                }
                 match inst {
                     .ArraySet { arr, idx, val } => {
                         if cand_arrays.contains(arr) {
@@ -2054,11 +2559,48 @@ priv fn opt_col_tier_and_refine_arrays(
                         if cand_arrays.contains(key) { array_disqualified.insert(key) }
                     },
                     .ArrayLen { .. } | .RcFree { .. } => {},
+                    .IntrinsicCall { intrinsic_id, args, .. }
+                        if intrinsic_id == SSA_INTR_ARRAY_FAST_GUARD
+                            || intrinsic_id == SSA_INTR_ARRAY_FAST_LEN
+                            || intrinsic_id == SSA_INTR_ARRAY_FAST_GET => {
+                        if args.is_empty() {
+                            // leave alone
+                        } else if intrinsic_id == SSA_INTR_ARRAY_FAST_GUARD {
+                            for ai in 1u64..args.len() {
+                                if cand_arrays.contains(args[ai]) { array_disqualified.insert(args[ai]) }
+                            }
+                            if cand_arrays.contains(args[0]) {
+                                let mode: i32 = if args.len() >= 2u64 {
+                                    const_i32_vals.lookup(args[1]) ?? 99
+                                } else { 0 }
+                                if mode < 0 || mode > 2 {
+                                    array_disqualified.insert(args[0])
+                                } else {
+                                    let prev_m = arr_fast_guard_mode.lookup(args[0]) ?? 0
+                                    if mode > prev_m { arr_fast_guard_mode.insert(args[0], mode) }
+                                }
+                            }
+                        } else if intrinsic_id == SSA_INTR_ARRAY_FAST_GET {
+                            if args.len() >= 2u64 && cand_arrays.contains(args[1]) {
+                                array_disqualified.insert(args[1])
+                            }
+                        }
+                    },
                     .IcGet { obj, name_id, .. } => {
                         if cand_arrays.contains(obj) {
-                            if !(name_id < m.strings.len() && m.strings[name_id] == "length") {
-                                array_disqualified.insert(obj)
+                            let is_len = name_id < m.strings.len() && m.strings[name_id] == "length"
+                            if !is_len {
+                                let is_hof = blk.label == "hof_slow" && name_id < m.strings.len()
+                                    && (m.strings[name_id] == "map" || m.strings[name_id] == "filter" || m.strings[name_id] == "reduce")
+                                if !is_hof {
+                                    array_disqualified.insert(obj)
+                                }
                             }
+                        }
+                    },
+                    .CallIndirect { this_val, args, .. } if blk.label == "hof_slow" && cand_arrays.contains(this_val) => {
+                        for a in args {
+                            if cand_arrays.contains(a) { array_disqualified.insert(a) }
                         }
                     },
                     _ => {
@@ -2091,10 +2633,28 @@ priv fn opt_col_tier_and_refine_arrays(
     let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
     let chosen_len_tvs: Map<u64, SsaTypedVal> = Map.new()
     let chosen_get_tvs: Map<u64, SsaTypedVal> = Map.new()
+    let hof_slow_mat_arrs: Map<u64, Set<u64>> = Map.new() // arr -> set of hof_slow bi needing materialization
+    let hof_slow_only_arrs: Set<u64> = Set.new()
     for bi in 0u64..f.blocks.len() {
         let blk = f.blocks[bi]
         for ii in 0u64..blk.insts.len() {
             let inst = blk.insts[ii]
+            let pk = (bi << 32u64) | ii
+            if ic_push_get_drop.contains(pk) { continue }
+            if ic_push_call_map.lookup(pk) is .Some((recv, val)) {
+                heap_only_arrays.insert(val)
+                if all_arr_defs.lookup(recv) is .Some(aelem) {
+                    let vtv = info.val_tv.lookup(val) ?? dyn_tv
+                    let val_ok = (aelem == .Dynamic)
+                        || (aelem == .I32 && counted_i32_vals.contains(val))
+                        || opt_col_val_matches_elem(vtv, aelem)
+                    let ok = arr_proto_safe && val != recv && val_ok
+                    if !ok { heap_only_arrays.insert(recv) }
+                } else {
+                    heap_only_arrays.insert(recv)
+                }
+                continue
+            }
             match inst {
                 .ArrayGet { idx, .. } => { heap_only_arrays.insert(idx) },
                 .ArraySet { idx, val, .. } => {
@@ -2103,6 +2663,38 @@ priv fn opt_col_tier_and_refine_arrays(
                 },
                 .ArrayPush { val, .. } => { heap_only_arrays.insert(val) },
                 .ArrayLen { .. } => {},
+                .IntrinsicCall { intrinsic_id, args, .. }
+                    if intrinsic_id == SSA_INTR_ARRAY_FAST_GUARD
+                        || intrinsic_id == SSA_INTR_ARRAY_FAST_LEN
+                        || intrinsic_id == SSA_INTR_ARRAY_FAST_GET => {
+                    if !args.is_empty() {
+                        if intrinsic_id == SSA_INTR_ARRAY_FAST_GUARD {
+                            for ai in 1u64..args.len() { heap_only_arrays.insert(args[ai]) }
+                            if all_arr_defs.lookup(args[0]) is .Some(_) {
+                                let mode: i32 = if args.len() >= 2u64 {
+                                    const_i32_vals.lookup(args[1]) ?? 99
+                                } else { 0 }
+                                if mode < 0 || mode > 2 {
+                                    heap_only_arrays.insert(args[0])
+                                } else {
+                                    let prev_m = arr_fast_guard_mode.lookup(args[0]) ?? 0
+                                    if mode > prev_m { arr_fast_guard_mode.insert(args[0], mode) }
+                                }
+                            } else {
+                                heap_only_arrays.insert(args[0])
+                            }
+                        } else if intrinsic_id == SSA_INTR_ARRAY_FAST_GET {
+                            if args.len() >= 2u64 { heap_only_arrays.insert(args[1]) }
+                            if all_arr_defs.lookup(args[0]) is .None {
+                                heap_only_arrays.insert(args[0])
+                            }
+                        } else {
+                            if all_arr_defs.lookup(args[0]) is .None {
+                                heap_only_arrays.insert(args[0])
+                            }
+                        }
+                    }
+                },
                 .RcFree { src } => {
                     let ok_free = if has_fn_summary && all_arr_defs.lookup(src) is .Some(_) {
                         match opt_col_lookup_esc_alloc(esc_db, f.id, src) {
@@ -2178,18 +2770,71 @@ priv fn opt_col_tier_and_refine_arrays(
                 .IcGet { dst, obj, name_id, .. } => {
                     if all_arr_defs.lookup(obj) is .Some(_) {
                         let is_len = name_id < m.strings.len() && m.strings[name_id] == "length"
-                        let tv_opt: Option<SsaTypedVal> = if arr_proto_safe && is_len {
-                            opt_col_pick_array_len_tv(m, f, dst, info.constraints)
+                        if is_len {
+                            let tv_opt: Option<SsaTypedVal> = if arr_proto_safe {
+                                opt_col_pick_array_len_tv(m, f, dst, info.constraints)
+                            } else {
+                                .None
+                            }
+                            match tv_opt {
+                                .Some(ltv) => { chosen_len_tvs.insert(dst, ltv) },
+                                .None => { heap_only_arrays.insert(obj) },
+                            }
+                        } else if blk.label == "hof_slow" && arr_proto_safe {
+                            let ck = (obj << 16u64) | bi
+                            let ok = match hof_slow_ok_cache.lookup(ck) {
+                                .Some(b) => b,
+                                .None => {
+                                    let cfg = match cfg_opt {
+                                        .Some(cc) => cc,
+                                        .None => {
+                                            let cc = opt_cfg_build(f)
+                                            cfg_opt = .Some(cc.clone())
+                                            cc
+                                        },
+                                    }
+                                    let b = opt_col_is_pure_hof_slow_block(m, mg, f, cfg, bi, obj, use_counts, rc_touched)
+                                    hof_slow_ok_cache.insert(ck, b)
+                                    b
+                                },
+                            }
+                            if ok {
+                                let ss = hof_slow_mat_arrs.lookup(obj) ?? Set.new()
+                                ss.insert(bi)
+                                hof_slow_mat_arrs.insert(obj, move ss)
+                                hof_slow_only_arrs.insert(obj)
+                            } else {
+                                heap_only_arrays.insert(obj)
+                            }
                         } else {
-                            .None
-                        }
-                        match tv_opt {
-                            .Some(ltv) => { chosen_len_tvs.insert(dst, ltv) },
-                            .None => { heap_only_arrays.insert(obj) },
+                            heap_only_arrays.insert(obj)
                         }
                     } else {
                         heap_only_arrays.insert(obj)
                     }
+                },
+                .CallIndirect { callee, this_val, args, .. }
+                    if blk.label == "hof_slow" && all_arr_defs.lookup(this_val) is .Some(_) => {
+                    for a in args { heap_only_arrays.insert(a) }
+                    heap_only_arrays.insert(callee)
+                    let ck = (this_val << 16u64) | bi
+                    let ok = match hof_slow_ok_cache.lookup(ck) {
+                        .Some(b) => b,
+                        .None => {
+                            let cfg = match cfg_opt {
+                                .Some(cc) => cc,
+                                .None => {
+                                    let cc = opt_cfg_build(f)
+                                    cfg_opt = .Some(cc.clone())
+                                    cc
+                                },
+                            }
+                            let b = opt_col_is_pure_hof_slow_block(m, mg, f, cfg, bi, this_val, use_counts, rc_touched)
+                            hof_slow_ok_cache.insert(ck, b)
+                            b
+                        },
+                    }
+                    if !ok { heap_only_arrays.insert(this_val) }
                 },
                 .IcCallMethod { dst, recv, name_id, args, .. } => {
                     for a in args { heap_only_arrays.insert(a) }
@@ -2240,18 +2885,44 @@ priv fn opt_col_tier_and_refine_arrays(
                     if !has_fn_summary || heap_only_arrays.contains(dst) || info.constraints.rc_dup_vals.contains(dst) {
                         stats.skipped_unproven += 1u64
                     } else {
-                        match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
-                            .Some(ainfo) => {
-                                if ainfo.state == .NoEscape && ainfo.tier == .RequestArena {
-                                    new_tier = .RequestArena
-                                    stats.arrays_tiered_arena += 1u64
-                                } else {
-                                    stats.skipped_unproven += 1u64
-                                }
+                        let inf_for_guard: Option<SsaArrayElem> = if elem == .Dynamic && cand_arrays.contains(dst)
+                            && array_has_write.contains(dst) && !array_disqualified.contains(dst)
+                        {
+                            array_elem_acc.lookup(dst)
+                        } else if elem != .Dynamic {
+                            .Some(elem)
+                        } else {
+                            .None
+                        }
+                        let req_m = arr_fast_guard_mode.lookup(dst) ?? 0
+                        let guard_ok = match req_m {
+                            0 => true,
+                            1 => match inf_for_guard {
+                                .Some(.I32) | .Some(.F64) => true,
+                                _ => false,
                             },
-                            .None => {
-                                stats.skipped_unproven += 1u64
+                            2 => match inf_for_guard {
+                                .Some(.I32) => true,
+                                _ => false,
                             },
+                            _ => false,
+                        }
+                        let esc_ok = match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
+                            .Some(ainfo) => ainfo.state == .NoEscape && ainfo.tier == .RequestArena,
+                            .None => false,
+                        }
+                        // Allow promoting a dense scalar array whose ONLY escape is cold pure `hof_slow`
+                        // blocks (materialized on the cold path below) or read-only `SSA_INTR_ARRAY_FAST_*`
+                        // intrinsics (which IPA conservatively treats as opaque escapes).
+                        let hof_only_ok = (hof_slow_only_arrs.contains(dst) || arr_fast_guard_mode.lookup(dst) is .Some(_)) && match inf_for_guard {
+                            .Some(.I32) | .Some(.F64) => true,
+                            _ => false,
+                        }
+                        if guard_ok && (esc_ok || hof_only_ok) {
+                            new_tier = .RequestArena
+                            stats.arrays_tiered_arena += 1u64
+                        } else {
+                            stats.skipped_unproven += 1u64
                         }
                     }
                 }
@@ -2297,14 +2968,55 @@ priv fn opt_col_tier_and_refine_arrays(
 
     // Rewrite convertible IC ops in-place and remove RcFree on promoted `.RequestArena` arrays.
     if !promoted_arrays.is_empty() {
+        let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+        let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
         for bi in 0u64..f.blocks.len() {
             let n = f.blocks[bi].insts.len()
             let rebuilt: Vec<SsaInst> = []
             let changed_blk = false
             for ii in 0u64..n {
                 let inst = f.blocks[bi].insts[ii]
+                let pk = (bi << 32u64) | ii
+                if ic_push_get_drop.contains(pk) {
+                    if inst is .IcGet { obj, .. } && promoted_arrays.contains(obj) {
+                        changed_blk = true
+                        continue
+                    }
+                }
+                if ic_push_call_map.lookup(pk) is .Some((arr, val)) && promoted_arrays.contains(arr) {
+                    let cdst = ssa_inst_def(inst) ?? 0u64
+                    info.val_tv.insert(cdst, push_tv)
+                    stats.array_ops_specialized += 1u64
+                    rebuilt.push(.ArrayPush { dst: cdst, arr, val })
+                    changed_blk = true
+                    continue
+                }
                 match inst {
                     .RcFree { src } if promoted_arrays.contains(src) => {
+                        changed_blk = true
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, tv }
+                        if !args.is_empty() && promoted_arrays.contains(args[0])
+                            && (intrinsic_id == SSA_INTR_ARRAY_FAST_GUARD
+                                || intrinsic_id == SSA_INTR_ARRAY_FAST_LEN
+                                || intrinsic_id == SSA_INTR_ARRAY_FAST_GET) => {
+                        if intrinsic_id == SSA_INTR_ARRAY_FAST_GUARD {
+                            info.val_tv.insert(dst, bool_tv)
+                            rebuilt.push(.ConstBool { dst, val: true })
+                        } else if intrinsic_id == SSA_INTR_ARRAY_FAST_LEN {
+                            info.val_tv.insert(dst, tv)
+                            rebuilt.push(.ArrayLen { dst, arr: args[0], tv })
+                        } else {
+                            let arr_e = promoted_arrays.lookup(args[0]) ?? .Dynamic
+                            let gtv = if arr_e == .I32 && tv.ty == .I32 && tv.prov == .Proven {
+                                i32_tv
+                            } else {
+                                tv
+                            }
+                            info.val_tv.insert(dst, gtv)
+                            rebuilt.push(.ArrayGet { dst, arr: args[0], idx: args[1], tv: gtv })
+                        }
+                        stats.array_ops_specialized += 1u64
                         changed_blk = true
                     },
                     .IcGetElem { dst, obj, key, tv, .. } if promoted_arrays.contains(obj) => {
@@ -2319,8 +3031,7 @@ priv fn opt_col_tier_and_refine_arrays(
                         rebuilt.push(.ArraySet { arr: obj, idx: key, val })
                         changed_blk = true
                     },
-                    .IcGet { dst, obj, name_id, .. } if promoted_arrays.contains(obj) => {
-                        let _ = name_id
+                    .IcGet { dst, obj, name_id, .. } if promoted_arrays.contains(obj) && name_id < m.strings.len() && m.strings[name_id] == "length" => {
                         let chosen = chosen_len_tvs.lookup(dst) ?? SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
                         info.val_tv.insert(dst, chosen)
                         stats.array_ops_specialized += 1u64
@@ -2341,6 +3052,99 @@ priv fn opt_col_tier_and_refine_arrays(
             if changed_blk {
                 f.blocks[bi].insts = move rebuilt
             }
+        }
+
+        // Materialize cold copies of promoted `.RequestArena` dense arrays on entry to pure `hof_slow` blocks.
+        let mat_entries: Vec<(u64, u64, SsaArrayElem)> = [] // (arr, sbi, elem)
+        for arr in hof_slow_only_arrs.items_view() {
+            if promoted_arrays.lookup(arr) is .Some(elem) {
+                if hof_slow_mat_arrs.lookup(arr) is .Some(sbis) {
+                    for sbi in sbis.items_view() {
+                        mat_entries.push((arr, sbi, elem))
+                    }
+                }
+            }
+        }
+        if !mat_entries.is_empty() {
+            let max_bb_id: u64 = 0u64
+            for bb in f.blocks {
+                if bb.id >= max_bb_id { max_bb_id = bb.id + 1u64 }
+            }
+            let next_bb = max_bb_id
+            let next_v = f.next_val
+            for bb in f.blocks {
+                for p in bb.params { if p.val >= next_v { next_v = p.val + 1u64 } }
+                for inst in bb.insts {
+                    if ssa_inst_def(inst) is .Some(d) && d >= next_v { next_v = d + 1u64 }
+                }
+                if bb.term is .Invoke { dst, .. } && dst >= next_v { next_v = dst + 1u64 }
+            }
+            for (arr, sbi, elem) in mat_entries {
+                let uw = f.blocks[sbi].unwind_target
+                let len_v = next_v; next_v += 1u64
+                let mat_v = next_v; next_v += 1u64
+                let i0_v = next_v; next_v += 1u64
+                let ip_v = next_v; next_v += 1u64
+                let cmp_v = next_v; next_v += 1u64
+                let ev_v = next_v; next_v += 1u64
+                let pd_v = next_v; next_v += 1u64
+                let one_v = next_v; next_v += 1u64
+                let inx_v = next_v; next_v += 1u64
+                let hdr_id = next_bb; next_bb += 1u64
+                let body_id = next_bb; next_bb += 1u64
+                let run_id = next_bb; next_bb += 1u64
+                let elem_ty = opt_col_elem_ssa_type(elem)
+                let elem_tv = SsaTypedVal { ty: elem_ty, prov: .Proven, rc: .Unboxed }
+                let orig_insts = f.blocks[sbi].insts.clone()
+                let orig_term = f.blocks[sbi].term.clone()
+                f.blocks[sbi].insts = [
+                    .ArrayLen { dst: len_v, arr, tv: i32_tv },
+                    .ArrayNew { dst: mat_v, elem: .Dynamic, init_cap: 0u64, tier: .QuickJsHeap },
+                    .ConstI32 { dst: i0_v, val: 0 },
+                ]
+                f.blocks[sbi].term = .Br { target: hdr_id, args: [i0_v] }
+                f.blocks.push(SsaBlock {
+                    id: hdr_id,
+                    label: "hof_mat_hdr",
+                    params: [SsaBlockParam { val: ip_v, ty: .I32, prov: .Proven, rc: .Unboxed }],
+                    insts: [
+                        .CheckInterrupt,
+                        .BinOp { dst: cmp_v, op: .Lt, lhs: ip_v, rhs: len_v, tv: bool_tv },
+                    ],
+                    term: .CondBr { cond: cmp_v, then_bb: body_id, then_args: [], else_bb: run_id, else_args: [] },
+                    unwind_target: uw,
+                })
+                f.blocks.push(SsaBlock {
+                    id: body_id,
+                    label: "hof_mat_body",
+                    params: [],
+                    insts: [
+                        .ArrayGet { dst: ev_v, arr, idx: ip_v, tv: elem_tv },
+                        .ArrayPush { dst: pd_v, arr: mat_v, val: ev_v },
+                        .ConstI32 { dst: one_v, val: 1 },
+                        .BinOp { dst: inx_v, op: .Add, lhs: ip_v, rhs: one_v, tv: i32_tv },
+                    ],
+                    term: .Br { target: hdr_id, args: [inx_v] },
+                    unwind_target: uw,
+                })
+                let subst: Map<u64, u64> = Map.new()
+                subst.insert(arr, mat_v)
+                let empty_nm: Map<u64, u64> = Map.new()
+                let empty_bm: Map<u64, u64> = Map.new()
+                let run_insts: Vec<SsaInst> = []
+                for oi in orig_insts {
+                    run_insts.push(opt_remap_inst(oi, subst, empty_nm, .None, 0u64))
+                }
+                f.blocks.push(SsaBlock {
+                    id: run_id,
+                    label: "hof_slow_run",
+                    params: [],
+                    insts: move run_insts,
+                    term: opt_remap_term(orig_term, subst, empty_nm, empty_bm, false),
+                    unwind_target: uw,
+                })
+            }
+            f.next_val = next_v
         }
     }
 }
@@ -3795,15 +4599,326 @@ priv fn opt_col_dv_method_info(name: str) -> Option<(u32, bool)> {
     }
 }
 
+priv fn opt_col_dv_merge_fn_sets(mut target: Map<u64, Set<u64>>, key: u64, src: Set<u64>) -> bool {
+    if src.is_empty() { return false }
+    let cur = target.lookup(key) ?? Set.new()
+    let chg = false
+    for x in src.items_view() {
+        if !cur.contains(x) {
+            cur.insert(x)
+            chg = true
+        }
+    }
+    if chg { target.insert(key, move cur) }
+    chg
+}
+
+// Compute non-exported, non-escaping functions that are either dead (0 call sites)
+// or have parameters strictly proven to be `TypedArray` across ALL call sites.
+priv fn opt_col_dv_proven_ta_params(m: SsaModule) -> (Set<u64>, Map<u64, Set<u64>>) {
+    let fn_by_id: Map<u64, u64> = Map.new()
+    let non_exp: Set<u64> = Set.new()
+    let root_fns: Set<u64> = Set.new()
+    if m.entry_fn_id is .Some(eid) { root_fns.insert(eid) }
+    if m.module_init_fn_id is .Some(mid) { root_fns.insert(mid) }
+    for id in m.module_init_fn_ids { root_fns.insert(id) }
+    for fi in 0u64..m.functions.len() {
+        let f = m.functions[fi]
+        fn_by_id.insert(f.id, fi)
+        if !f.is_exported && !root_fns.contains(f.id) {
+            non_exp.insert(f.id)
+        }
+    }
+
+    // Track closure flow through locals, cells, and closure captures (per function).
+    // Keys pack `(fn_id << 32) | id`.
+    let val_fns: Map<u64, Set<u64>> = Map.new()
+    let loc_fns: Map<u64, Set<u64>> = Map.new()
+    let cell_fns: Map<u64, Set<u64>> = Map.new()
+    let cap_fns: Map<u64, Set<u64>> = Map.new()
+    let escaped_fns: Set<u64> = Set.new()
+
+    for _iter in 0u64..8u64 {
+        let chg = false
+        for f in m.functions {
+            let fsh = f.id << 32u64
+            // Seed capture params from callers.
+            if !f.blocks.is_empty() && f.capture_count > 0u64 {
+                let cstart = f.param_count - f.capture_count
+                for ck in 0u64..f.capture_count {
+                    let pv = f.blocks[0].params[cstart + ck].val
+                    if cap_fns.lookup(fsh | ck) is .Some(cs) {
+                        if opt_col_dv_merge_fn_sets(mut val_fns, fsh | pv, cs) { chg = true }
+                    }
+                }
+            }
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst {
+                        .MakeClosure { dst, fn_id, captures, .. } => {
+                            let s: Set<u64> = Set.new()
+                            s.insert(fn_id)
+                            if opt_col_dv_merge_fn_sets(mut val_fns, fsh | dst, s) { chg = true }
+                            for ck in 0u64..captures.len() {
+                                if val_fns.lookup(fsh | captures[ck]) is .Some(cs) {
+                                    if opt_col_dv_merge_fn_sets(mut cap_fns, (fn_id << 32u64) | ck, cs) { chg = true }
+                                }
+                            }
+                        },
+                        .StoreLocal { slot, src } => {
+                            if val_fns.lookup(fsh | src) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut loc_fns, fsh | slot, cs) { chg = true }
+                            }
+                        },
+                        .LoadLocal { dst, slot, .. } => {
+                            if loc_fns.lookup(fsh | slot) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut val_fns, fsh | dst, cs) { chg = true }
+                            }
+                        },
+                        .CellNew { dst, init, .. } => {
+                            if val_fns.lookup(fsh | init) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut cell_fns, fsh | dst, cs) { chg = true }
+                            }
+                        },
+                        .CellSet { cell, val } => {
+                            if val_fns.lookup(fsh | val) is .Some(cs) {
+                                // Propagate into the cell's origin values.
+                                if opt_col_dv_merge_fn_sets(mut cell_fns, fsh | cell, cs) { chg = true }
+                            }
+                        },
+                        .CellGet { dst, cell, .. } => {
+                            if cell_fns.lookup(fsh | cell) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut val_fns, fsh | dst, cs) { chg = true }
+                            }
+                        },
+                        .RcDup { dst, src } => {
+                            if val_fns.lookup(fsh | src) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut val_fns, fsh | dst, cs) { chg = true }
+                            }
+                        },
+                        .Narrow { dst, src, .. } => {
+                            if val_fns.lookup(fsh | src) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut val_fns, fsh | dst, cs) { chg = true }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            // Propagate cell_fns through LoadLocal -> CellSet aliases in the same fn.
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .LoadLocal { dst, slot, .. } {
+                        if cell_fns.lookup(fsh | dst) is .Some(cs) {
+                            if opt_col_dv_merge_fn_sets(mut cell_fns, fsh | slot, cs) { chg = true }
+                        }
+                        if cell_fns.lookup(fsh | slot) is .Some(cs) {
+                            if opt_col_dv_merge_fn_sets(mut cell_fns, fsh | dst, cs) { chg = true }
+                        }
+                    }
+                }
+            }
+        }
+        // Propagate cell_fns back from callee capture params? No need for local-cell -> capture-cell
+        // if we also copy cell_fns into cap_fns for CellNew captured into MakeClosure:
+        for f in m.functions {
+            let fsh = f.id << 32u64
+            let cell_slots: Map<u64, u64> = Map.new() // dst -> slot
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst is .LoadLocal { dst, slot, .. } { cell_slots.insert(dst, slot) }
+                    if inst is .MakeClosure { fn_id, captures, .. } {
+                        for ck in 0u64..captures.len() {
+                            let cv = captures[ck]
+                            if cell_fns.lookup(fsh | cv) is .Some(cs) {
+                                if opt_col_dv_merge_fn_sets(mut cap_fns, (fn_id << 32u64) | ck, cs) { chg = true }
+                            }
+                            if cell_slots.lookup(cv) is .Some(sl) {
+                                if cell_fns.lookup(fsh | sl) is .Some(cs) {
+                                    if opt_col_dv_merge_fn_sets(mut cap_fns, (fn_id << 32u64) | ck, cs) { chg = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !f.blocks.is_empty() && f.capture_count > 0u64 {
+                let cstart = f.param_count - f.capture_count
+                let slot_of_p: Map<u64, u64> = Map.new()
+                for b in f.blocks {
+                    for inst in b.insts {
+                        if inst is .StoreLocal { slot, src } { slot_of_p.insert(src, slot) }
+                    }
+                }
+                for ck in 0u64..f.capture_count {
+                    let pv = f.blocks[0].params[cstart + ck].val
+                    if cap_fns.lookup(fsh | ck) is .Some(cs) {
+                        if opt_col_dv_merge_fn_sets(mut cell_fns, fsh | pv, cs) { chg = true }
+                        if slot_of_p.lookup(pv) is .Some(sl) {
+                            if opt_col_dv_merge_fn_sets(mut cell_fns, fsh | sl, cs) { chg = true }
+                        }
+                    }
+                }
+            }
+        }
+        if !chg { break }
+    }
+
+    // Check escapes & intersect strictly-proven TypedArray arguments across ALL call sites.
+    let call_counts: Map<u64, u64> = Map.new()
+    let ta_params: Map<u64, Set<u64>> = Map.new()
+    let ta_inited: Set<u64> = Set.new()
+    for f in m.functions {
+        let fsh = f.id << 32u64
+        let vtv: Map<u64, SsaTypedVal> = Map.new()
+        for b in f.blocks {
+            for p in b.params { vtv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }) }
+            for inst in b.insts {
+                if ssa_inst_def(inst) is .Some(d) { vtv.insert(d, ssa_inst_typed_val(inst)) }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .MakeClosure { .. } | .StoreLocal { .. } | .LoadLocal { .. }
+                    | .CellNew { .. } | .CellSet { .. } | .CellGet { .. }
+                    | .RcDup { .. } | .RcFree { .. } | .Narrow { .. } => {},
+                    .CallDirect { fn_id, args, .. } => {
+                        call_counts.insert(fn_id, (call_counts.lookup(fn_id) ?? 0u64) + 1u64)
+                        for a in args {
+                            if val_fns.lookup(fsh | a) is .Some(cs) {
+                                for x in cs.items_view() { escaped_fns.insert(x) }
+                            }
+                            if cell_fns.lookup(fsh | a) is .Some(cs) {
+                                for x in cs.items_view() { escaped_fns.insert(x) }
+                            }
+                        }
+                        if fn_by_id.lookup(fn_id) is .Some(tfi) {
+                            let tf = m.functions[tfi]
+                            let base: u64 = if tf.has_this { 1u64 } else { 0u64 }
+                            let cur: Set<u64> = Set.new()
+                            for k in 0u64..args.len() {
+                                if vtv.lookup(args[k]) is .Some(atv) && atv.prov == .Proven && opt_col_is_proven_typed_array_ty(atv.ty) {
+                                    cur.insert(base + k)
+                                }
+                            }
+                            if !ta_inited.contains(fn_id) {
+                                ta_inited.insert(fn_id)
+                                ta_params.insert(fn_id, move cur)
+                            } else {
+                                let prev = ta_params.lookup(fn_id) ?? Set.new()
+                                let next: Set<u64> = Set.new()
+                                for x in prev.items_view() {
+                                    if cur.contains(x) { next.insert(x) }
+                                }
+                                ta_params.insert(fn_id, move next)
+                            }
+                        }
+                    },
+                    .CallIndirect { callee, this_val, args, .. } => {
+                        if val_fns.lookup(fsh | this_val) is .Some(cs) {
+                            for x in cs.items_view() { escaped_fns.insert(x) }
+                        }
+                        for a in args {
+                            if val_fns.lookup(fsh | a) is .Some(cs) {
+                                for x in cs.items_view() { escaped_fns.insert(x) }
+                            }
+                            if cell_fns.lookup(fsh | a) is .Some(cs) {
+                                for x in cs.items_view() { escaped_fns.insert(x) }
+                            }
+                        }
+                        if val_fns.lookup(fsh | callee) is .Some(cs) {
+                            for fn_id in cs.items_view() {
+                                call_counts.insert(fn_id, (call_counts.lookup(fn_id) ?? 0u64) + 1u64)
+                                if fn_by_id.lookup(fn_id) is .Some(tfi) {
+                                    let tf = m.functions[tfi]
+                                    let base: u64 = if tf.has_this { 1u64 } else { 0u64 }
+                                    let cur: Set<u64> = Set.new()
+                                    for k in 0u64..args.len() {
+                                        if vtv.lookup(args[k]) is .Some(atv) && atv.prov == .Proven && opt_col_is_proven_typed_array_ty(atv.ty) {
+                                            cur.insert(base + k)
+                                        }
+                                    }
+                                    if !ta_inited.contains(fn_id) {
+                                        ta_inited.insert(fn_id)
+                                        ta_params.insert(fn_id, move cur)
+                                    } else {
+                                        let prev = ta_params.lookup(fn_id) ?? Set.new()
+                                        let next: Set<u64> = Set.new()
+                                        for x in prev.items_view() {
+                                            if cur.contains(x) { next.insert(x) }
+                                        }
+                                        ta_params.insert(fn_id, move next)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {
+                        let uses: Vec<u64> = []
+                        ssa_inst_uses(inst, mut uses)
+                        for u in uses {
+                            if val_fns.lookup(fsh | u) is .Some(cs) {
+                                for x in cs.items_view() { escaped_fns.insert(x) }
+                            }
+                            if cell_fns.lookup(fsh | u) is .Some(cs) {
+                                for x in cs.items_view() { escaped_fns.insert(x) }
+                            }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            for u in tuses {
+                if val_fns.lookup(fsh | u) is .Some(cs) {
+                    for x in cs.items_view() { escaped_fns.insert(x) }
+                }
+                if cell_fns.lookup(fsh | u) is .Some(cs) {
+                    for x in cs.items_view() { escaped_fns.insert(x) }
+                }
+            }
+        }
+    }
+
+    let dead_fns: Set<u64> = Set.new()
+    let safe_ta_params: Map<u64, Set<u64>> = Map.new()
+    for fid in non_exp.items_view() {
+        if escaped_fns.contains(fid) { continue }
+        let cc = call_counts.lookup(fid) ?? 0u64
+        if cc == 0u64 {
+            dead_fns.insert(fid)
+        } else if ta_params.lookup(fid) is .Some(ps) && !ps.is_empty() {
+            safe_ta_params.insert(fid, ps.clone())
+        }
+    }
+    (move dead_fns, move safe_ta_params)
+}
+
 priv fn opt_col_dataview_proto_safe(m: SsaModule, mg: OptColModGlobals, catalog: IntrinsicCatalog) -> bool {
     if !opt_col_global_is_stable(mg, "DataView") { return false }
+    let (dead_fns, safe_ta_params) = opt_col_dv_proven_ta_params(m)
     for f in m.functions {
+        if dead_fns.contains(f.id) { continue }
         let cstrs: Map<u64, str> = Map.new()
         let num_vals: Set<u64> = Set.new()
+        let ta_vals: Set<u64> = Set.new()
+        if !f.blocks.is_empty() {
+            if safe_ta_params.lookup(f.id) is .Some(ps) {
+                for pidx in ps.items_view() {
+                    if pidx < f.blocks[0].params.len() {
+                        ta_vals.insert(f.blocks[0].params[pidx].val)
+                    }
+                }
+            }
+        }
         for blk in f.blocks {
             for p in blk.params {
                 if p.prov == .Proven && (p.ty == .I32 || p.ty == .F64) {
                     num_vals.insert(p.val)
+                }
+                if p.prov == .Proven && opt_col_is_proven_typed_array_ty(p.ty) {
+                    ta_vals.insert(p.val)
                 }
             }
             for inst in blk.insts {
@@ -3811,6 +4926,9 @@ priv fn opt_col_dataview_proto_safe(m: SsaModule, mg: OptColModGlobals, catalog:
                     let tv = ssa_inst_typed_val(inst)
                     if tv.prov == .Proven && (tv.ty == .I32 || tv.ty == .F64) {
                         num_vals.insert(d)
+                    }
+                    if tv.prov == .Proven && opt_col_is_proven_typed_array_ty(tv.ty) {
+                        ta_vals.insert(d)
                     }
                 }
                 match inst {
@@ -3853,8 +4971,10 @@ priv fn opt_col_dataview_proto_safe(m: SsaModule, mg: OptColModGlobals, catalog:
                             }
                         }
                     },
-                    .IcSetElem { key, .. } => {
-                        if cstrs.lookup(key) is .Some(pn) {
+                    .IcSetElem { obj, key, .. } => {
+                        if ta_vals.contains(obj) {
+                            // Writing an element on a strictly proven TypedArray cannot mutate DataView.prototype.
+                        } else if cstrs.lookup(key) is .Some(pn) {
                             if pn == "prototype" || pn == "__proto__" || pn == "constructor"
                                 || pn == "DataView" || opt_col_dv_method_info(pn) is .Some(_)
                                 || pn == "buffer" || pn == "byteOffset" || pn == "byteLength"
