@@ -1264,36 +1264,102 @@ fn opt_col_lookup_esc_alloc(esc_db: EscapeDb, fn_id: u64, val_id: u64) -> Option
     .None
 }
 
+// Closed-world check: returns true only when `Array.prototype` and `push`/`length`
+// cannot have been monkey-patched or observed via dynamic code execution.
+priv fn opt_col_array_proto_safe(m: SsaModule, mg: OptColModGlobals) -> bool {
+    if !opt_col_global_is_stable(mg, "Array") { return false }
+    for f in m.functions {
+        let strs: Map<u64, str> = Map.new()
+        let arr_roots: Set<u64> = Set.new()
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            strs.insert(dst, m.strings[str_id].clone())
+                        }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if intrinsic_id == OPT_COL_INTR_GLOBAL_GET && args.len() == 1u64 {
+                            if (strs.lookup(args[0]) ?? "") == "Array" {
+                                arr_roots.insert(dst)
+                            }
+                        }
+                    },
+                    .IcGet { obj, name_id, .. } => {
+                        if arr_roots.contains(obj) {
+                            if name_id >= m.strings.len() { return false }
+                            let p = m.strings[name_id]
+                            if p != "isArray" && p != "from" && p != "of" { return false }
+                        }
+                    },
+                    .IcGetElem { obj, key, .. } => {
+                        if arr_roots.contains(obj) {
+                            match strs.lookup(key) {
+                                .Some(p) => { if p != "isArray" && p != "from" && p != "of" { return false } },
+                                .None => { return false },
+                            }
+                        }
+                    },
+                    .IcSet { name_id, .. } => {
+                        if name_id < m.strings.len() {
+                            let p = m.strings[name_id]
+                            if p == "push" || p == "prototype" || p == "__proto__" { return false }
+                        }
+                    },
+                    .IcSetElem { key, .. } => {
+                        if strs.lookup(key) is .Some(p) {
+                            if p == "push" || p == "prototype" || p == "__proto__" { return false }
+                        }
+                    },
+                    .DeleteProp { key, .. } => {
+                        if strs.lookup(key) is .Some(p) {
+                            if p == "push" || p == "prototype" || p == "__proto__" { return false }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    true
+}
+
 // Step 1: Tier non-escaping `ArrayNew` from `.QuickJsHeap` -> `.RequestArena`
-// (strictly gated on `esc_db.fn_summaries.lookup(f.id)` — never fails open!)
-// and infer homogeneous `ArrayNew.elem` when proven safe.
+// (strictly gated on `esc_db.fn_summaries.lookup(f.id)` — never fails open!),
+// infer homogeneous `ArrayNew.elem` when proven safe, and rewrite convertible
+// IC ops (`IcGetElem`/`IcSetElem`/`IcGet("length")`/`IcCallMethod("push", 1)`)
+// in-place when ALL uses of a `.NoEscape` `.RequestArena` array stay pure.
 priv fn opt_col_tier_and_refine_arrays(
     m: SsaModule,
     mut f: SsaFunc,
     mut info: OptColFnInfo,
     esc_db: EscapeDb,
+    mg: OptColModGlobals,
     mut stats: OptCollectionsStats,
 ) {
     let has_fn_summary = esc_db.fn_summaries.lookup(f.id) is .Some(_)
+    let arr_proto_safe = opt_col_array_proto_safe(m, mg)
 
     // Collect candidate `.Dynamic` arrays for homogeneous element inference.
     let cand_arrays: Set<u64> = Set.new()
     let array_elem_acc: Map<u64, SsaArrayElem> = Map.new()
     let array_has_write: Set<u64> = Set.new()
     let array_disqualified: Set<u64> = Set.new()
+    let all_arr_defs: Map<u64, SsaArrayElem> = Map.new()
 
-    if has_fn_summary {
-        for blk in f.blocks {
-            for inst in blk.insts {
-                if inst is .ArrayNew { dst, elem, .. } {
-                    if elem == .Dynamic {
-                        if opt_col_lookup_esc_alloc(esc_db, f.id, dst) is .Some(ainfo) {
-                            if ainfo.state == .NoEscape || ainfo.state == .ArgEscape {
-                                cand_arrays.insert(dst)
-                            }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst is .ArrayNew { dst, elem, tier, .. } {
+                all_arr_defs.insert(dst, elem)
+                if has_fn_summary && elem == .Dynamic {
+                    if opt_col_lookup_esc_alloc(esc_db, f.id, dst) is .Some(ainfo) {
+                        if ainfo.state == .NoEscape || ainfo.state == .ArgEscape {
+                            cand_arrays.insert(dst)
                         }
                     }
                 }
+                let _ = tier
             }
         }
     }
@@ -1446,8 +1512,13 @@ priv fn opt_col_tier_and_refine_arrays(
     }
 
     // Any QuickJsHeap ArrayNew whose result flows into ANY op other than pure %JamArray ops
-    // (ArrayGet/ArraySet/ArrayLen/ArrayPush) MUST stay on QuickJsHeap so lookup_jsval succeeds!
+    // (ArrayGet/ArraySet/ArrayLen/ArrayPush), convertible IC ops (when `arr_proto_safe` and
+    // proven .NoEscape/.RequestArena with zero RcDup), or RcFree (removed upon promotion)
+    // MUST stay on QuickJsHeap so lookup_jsval succeeds!
     let heap_only_arrays: Set<u64> = Set.new()
+    let push_tv = SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }
+    let len_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
     for blk in f.blocks {
         for inst in blk.insts {
             match inst {
@@ -1458,6 +1529,88 @@ priv fn opt_col_tier_and_refine_arrays(
                 },
                 .ArrayPush { val, .. } => { heap_only_arrays.insert(val) },
                 .ArrayLen { .. } => {},
+                .RcFree { src } => {
+                    let ok_free = if has_fn_summary && all_arr_defs.lookup(src) is .Some(_) {
+                        match opt_col_lookup_esc_alloc(esc_db, f.id, src) {
+                            .Some(ainfo) => ainfo.state == .NoEscape && ainfo.tier == .RequestArena && !info.constraints.rc_dup_vals.contains(src),
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if !ok_free {
+                        heap_only_arrays.insert(src)
+                    }
+                },
+                .IcGetElem { dst, obj, key, tv, .. } => {
+                    heap_only_arrays.insert(key)
+                    if all_arr_defs.lookup(obj) is .Some(aelem) {
+                        let ktv = info.val_tv.lookup(key) ?? dyn_tv
+                        let desired = opt_col_try_array_get_elem_tv(aelem, tv)
+                        // ArrayGet does not rc_dup elements, so reject if element dst is RcFree'd.
+                        let ok = arr_proto_safe
+                            && key != obj
+                            && opt_col_is_proven_numeric(ktv)
+                            && !info.constraints.rc_free_vals.contains(dst)
+                            && (opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) is .Some(_))
+                        if !ok {
+                            heap_only_arrays.insert(obj)
+                        }
+                    } else {
+                        heap_only_arrays.insert(obj)
+                    }
+                },
+                .IcSetElem { obj, key, val, .. } => {
+                    heap_only_arrays.insert(key)
+                    heap_only_arrays.insert(val)
+                    if all_arr_defs.lookup(obj) is .Some(aelem) {
+                        let ktv = info.val_tv.lookup(key) ?? dyn_tv
+                        let vtv = info.val_tv.lookup(val) ?? dyn_tv
+                        let ok = arr_proto_safe
+                            && key != obj
+                            && val != obj
+                            && opt_col_is_proven_numeric(ktv)
+                            && (aelem == .Dynamic || opt_col_val_matches_elem(vtv, aelem))
+                        if !ok {
+                            heap_only_arrays.insert(obj)
+                        }
+                    } else {
+                        heap_only_arrays.insert(obj)
+                    }
+                },
+                .IcGet { dst, obj, name_id, tv, .. } => {
+                    if all_arr_defs.lookup(obj) is .Some(_) {
+                        let ok = arr_proto_safe
+                            && name_id < m.strings.len()
+                            && m.strings[name_id] == "length"
+                            && (opt_col_choose_ret_tv(m, f, dst, tv, len_tv, info.constraints) is .Some(_))
+                        if !ok {
+                            heap_only_arrays.insert(obj)
+                        }
+                    } else {
+                        heap_only_arrays.insert(obj)
+                    }
+                },
+                .IcCallMethod { dst, recv, name_id, args, .. } => {
+                    for a in args { heap_only_arrays.insert(a) }
+                    if all_arr_defs.lookup(recv) is .Some(aelem) {
+                        let is_push = name_id < m.strings.len() && m.strings[name_id] == "push" && args.len() == 1u64
+                        let ok = if is_push {
+                            let vtv = info.val_tv.lookup(args[0]) ?? dyn_tv
+                            arr_proto_safe
+                                && args[0] != recv
+                                && (aelem == .Dynamic || opt_col_val_matches_elem(vtv, aelem))
+                                && opt_col_dst_compatible(m, f, dst, push_tv, info.constraints)
+                        } else {
+                            false
+                        }
+                        if !ok {
+                            heap_only_arrays.insert(recv)
+                        }
+                    } else {
+                        heap_only_arrays.insert(recv)
+                    }
+                },
                 _ => {
                     let uses: Vec<u64> = []
                     ssa_inst_uses(inst, mut uses)
@@ -1475,6 +1628,7 @@ priv fn opt_col_tier_and_refine_arrays(
     }
 
     // Apply tiering and homogeneous element refinement on `ArrayNew`.
+    let promoted_arrays: Map<u64, SsaArrayElem> = Map.new()
     for bi in 0u64..f.blocks.len() {
         for ii in 0u64..f.blocks[bi].insts.len() {
             let inst = f.blocks[bi].insts[ii]
@@ -1483,12 +1637,12 @@ priv fn opt_col_tier_and_refine_arrays(
                 let new_elem = elem
 
                 if tier == .QuickJsHeap {
-                    if !has_fn_summary || heap_only_arrays.contains(dst) {
+                    if !has_fn_summary || heap_only_arrays.contains(dst) || info.constraints.rc_dup_vals.contains(dst) {
                         stats.skipped_unproven += 1u64
                     } else {
                         match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
                             .Some(ainfo) => {
-                                if (ainfo.state == .NoEscape || ainfo.state == .ArgEscape) && ainfo.tier == .RequestArena {
+                                if ainfo.state == .NoEscape && ainfo.tier == .RequestArena {
                                     new_tier = .RequestArena
                                     stats.arrays_tiered_arena += 1u64
                                 } else {
@@ -1517,10 +1671,65 @@ priv fn opt_col_tier_and_refine_arrays(
 
                 if new_tier == .RequestArena {
                     info.arena_array_vals.insert(dst)
+                    if tier == .QuickJsHeap {
+                        promoted_arrays.insert(dst, new_elem)
+                        let _ = info.constraints.rc_free_vals.remove(dst)
+                    }
                 }
                 if new_tier != tier || new_elem != elem {
                     f.blocks[bi].insts[ii] = .ArrayNew { dst, elem: new_elem, init_cap, tier: new_tier }
                 }
+            }
+        }
+    }
+
+    // Rewrite convertible IC ops in-place and remove RcFree on promoted `.RequestArena` arrays.
+    if !promoted_arrays.is_empty() {
+        for bi in 0u64..f.blocks.len() {
+            let n = f.blocks[bi].insts.len()
+            let rebuilt: Vec<SsaInst> = []
+            let changed_blk = false
+            for ii in 0u64..n {
+                let inst = f.blocks[bi].insts[ii]
+                match inst {
+                    .RcFree { src } if promoted_arrays.contains(src) => {
+                        changed_blk = true
+                    },
+                    .IcGetElem { dst, obj, key, tv, .. } if promoted_arrays.contains(obj) => {
+                        let aelem = promoted_arrays.lookup(obj) ?? .Dynamic
+                        let desired = opt_col_try_array_get_elem_tv(aelem, tv)
+                        let chosen = opt_col_choose_ret_tv(m, f, dst, tv, desired, info.constraints) ?? tv
+                        info.val_tv.insert(dst, chosen)
+                        stats.array_ops_specialized += 1u64
+                        rebuilt.push(.ArrayGet { dst, arr: obj, idx: key, tv: chosen })
+                        changed_blk = true
+                    },
+                    .IcSetElem { obj, key, val, .. } if promoted_arrays.contains(obj) => {
+                        stats.array_ops_specialized += 1u64
+                        rebuilt.push(.ArraySet { arr: obj, idx: key, val })
+                        changed_blk = true
+                    },
+                    .IcGet { dst, obj, name_id, tv, .. } if promoted_arrays.contains(obj) => {
+                        let _ = name_id
+                        let chosen = opt_col_choose_ret_tv(m, f, dst, tv, len_tv, info.constraints) ?? tv
+                        info.val_tv.insert(dst, chosen)
+                        stats.array_ops_specialized += 1u64
+                        rebuilt.push(.ArrayLen { dst, arr: obj, tv: chosen })
+                        changed_blk = true
+                    },
+                    .IcCallMethod { dst, recv, args, .. } if promoted_arrays.contains(recv) => {
+                        info.val_tv.insert(dst, push_tv)
+                        stats.array_ops_specialized += 1u64
+                        rebuilt.push(.ArrayPush { dst, arr: recv, val: args[0] })
+                        changed_blk = true
+                    },
+                    _ => {
+                        rebuilt.push(inst.clone())
+                    },
+                }
+            }
+            if changed_blk {
+                f.blocks[bi].insts = move rebuilt
             }
         }
     }
@@ -2046,7 +2255,7 @@ priv fn opt_col_transform_func(
     info.next_ic_site = next_ic_site
 
     // Pass 1: Tier non-escaping `ArrayNew` to `.RequestArena` and infer homogeneous `elem`.
-    opt_col_tier_and_refine_arrays(m, mut f, mut info, esc_db, mut stats)
+    opt_col_tier_and_refine_arrays(m, mut f, mut info, esc_db, mg, mut stats)
 
     // Pass 1.5: Recover eval-order-safe `IcGet(recv, name_id) + CallIndirect(fn_v, recv, args)`
     // pairs into `IntrinsicCall` (static `Math.*` / proven `String.{charCodeAt,charAt}`) or

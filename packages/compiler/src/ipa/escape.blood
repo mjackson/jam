@@ -194,6 +194,13 @@ priv struct EscClosureSite {
     captures: Vec<u64>
 }
 
+@derive(Copy)
+priv struct EscPushCall {
+    recv_idx: u64
+    val_idx: u64
+    dst_idx: u64
+}
+
 priv struct EscFnWork {
     fn_id: u64
     param_count: u64
@@ -206,6 +213,9 @@ priv struct EscFnWork {
     content_esc: Vec<u8>
     loaded_esc: Vec<u8>
     reason_tag: Vec<u8>
+    is_arr: Vec<bool>
+    non_arr: Vec<bool>
+    arr_ok_defs: Set<u64>
     param_val_idx: Vec<Option<u64>>
     ret_val_idx: Vec<u64>
     ret_val_esc: u8
@@ -233,6 +243,7 @@ priv struct EscFnWork {
     load_edges: Vec<EscEdge>
     calls: Vec<EscCallSite>
     closures: Vec<EscClosureSite>
+    push_calls: Vec<EscPushCall>
 }
 
 /// Deterministic key packing `(fn_id, val_id)` for `EscapeDb.allocs`.
@@ -316,6 +327,8 @@ priv fn ipa_esc_new_node(mut w: EscFnWork) -> u64 {
     w.content_esc.push(0u8)
     w.loaded_esc.push(0u8)
     w.reason_tag.push(ESC_RSN_NONE)
+    w.is_arr.push(false)
+    w.non_arr.push(false)
     idx
 }
 
@@ -572,7 +585,154 @@ priv fn ipa_esc_handle_intrinsic(mut w: EscFnWork, catalog: Option<IntrinsicCata
     }
 }
 
-priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<IntrinsicCatalog>) -> EscFnWork {
+priv fn ipa_esc_is_proto_unsafe_global(name: str) -> bool {
+    name == "Function" || name == "eval" || name == "Proxy" || name == "Reflect"
+        || name == "globalThis" || name == "window" || name == "self"
+        || name == "Array" || name == "Object"
+}
+
+// Conservative closed-world check: returns true only when `Array.prototype.push` and
+// `arr.push` cannot have been patched, shadowed, or observed via dynamic code execution.
+priv fn ipa_esc_array_proto_safe(m: SsaModule) -> bool {
+    for f in m.functions {
+        let local_strs: Map<u64, str> = Map.new()
+        let root_vals: Set<u64> = Set.new()
+        let safe_root_fns: Set<u64> = Set.new()
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .EvalDynamic { .. } => { return false },
+                    .ConstStr { dst, str_id } => {
+                        if str_id < m.strings.len() {
+                            local_strs.insert(dst, m.strings[str_id].clone())
+                        }
+                    },
+                    .IntrinsicCall { dst, intrinsic_id, args, .. } => {
+                        if intrinsic_id == IPA_ESC_INTR_GLOBAL_GET {
+                            if args.len() != 1u64 { return false }
+                            match local_strs.lookup(args[0]) {
+                                .Some(nm) => {
+                                    if ipa_esc_is_proto_unsafe_global(nm) {
+                                        if nm == "Array" || nm == "Object" {
+                                            root_vals.insert(dst)
+                                        } else {
+                                            return false
+                                        }
+                                    }
+                                },
+                                .None => { return false },
+                            }
+                        } else if intrinsic_id == IPA_ESC_INTR_GLOBAL_SET {
+                            if args.len() >= 1u64 {
+                                match local_strs.lookup(args[0]) {
+                                    .Some(nm) => {
+                                        if ipa_esc_is_proto_unsafe_global(nm) { return false }
+                                    },
+                                    .None => { return false },
+                                }
+                            } else {
+                                return false
+                            }
+                        } else {
+                            for a in args {
+                                if root_vals.contains(a) { return false }
+                            }
+                        }
+                    },
+                    .IcSet { obj, name_id, val, .. } => {
+                        if root_vals.contains(obj) || root_vals.contains(val) { return false }
+                        if name_id < m.strings.len() {
+                            let prop = m.strings[name_id]
+                            if prop == "push" || prop == "prototype" || prop == "__proto__" {
+                                return false
+                            }
+                        } else {
+                            return false
+                        }
+                    },
+                    .IcSetElem { obj, key, val, .. } => {
+                        if root_vals.contains(obj) || root_vals.contains(val) { return false }
+                        match local_strs.lookup(key) {
+                            .Some(prop) => {
+                                if prop == "push" || prop == "prototype" || prop == "__proto__" {
+                                    return false
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .DeleteProp { obj, key, .. } => {
+                        if root_vals.contains(obj) { return false }
+                        if local_strs.lookup(key) is .Some(prop) {
+                            if prop == "push" || prop == "prototype" || prop == "__proto__" {
+                                return false
+                            }
+                        }
+                    },
+                    .IcGet { dst, obj, name_id, .. } => {
+                        if root_vals.contains(obj) {
+                            if name_id < m.strings.len() {
+                                let prop = m.strings[name_id]
+                                if prop == "isArray" || prop == "from" || prop == "of"
+                                    || prop == "keys" || prop == "values" || prop == "entries"
+                                    || prop == "is" || prop == "hasOwn"
+                                {
+                                    safe_root_fns.insert(dst)
+                                } else {
+                                    return false
+                                }
+                            } else {
+                                return false
+                            }
+                        }
+                    },
+                    .IcCallMethod { recv, name_id, args, .. } => {
+                        for a in args {
+                            if root_vals.contains(a) { return false }
+                        }
+                        if root_vals.contains(recv) {
+                            if name_id < m.strings.len() {
+                                let prop = m.strings[name_id]
+                                if !(prop == "isArray" || prop == "from" || prop == "of"
+                                    || prop == "keys" || prop == "values" || prop == "entries"
+                                    || prop == "is" || prop == "hasOwn")
+                                {
+                                    return false
+                                }
+                            } else {
+                                return false
+                            }
+                        }
+                    },
+                    .CallIndirect { callee, this_val, args, .. } => {
+                        for a in args {
+                            if root_vals.contains(a) { return false }
+                        }
+                        if root_vals.contains(callee) { return false }
+                        if root_vals.contains(this_val) && !safe_root_fns.contains(callee) {
+                            return false
+                        }
+                    },
+                    other => {
+                        let uses: Vec<u64> = []
+                        ssa_inst_uses(other, mut uses)
+                        for u in uses {
+                            if root_vals.contains(u) { return false }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(blk.term, mut tuses)
+            for u in tuses {
+                if root_vals.contains(u) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<IntrinsicCatalog>, array_proto_safe: bool) -> EscFnWork {
     let is_ext = ipa_esc_is_extern_entry(m, f)
     let w = EscFnWork {
         fn_id: f.id,
@@ -586,6 +746,9 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
         content_esc: [],
         loaded_esc: [],
         reason_tag: [],
+        is_arr: [],
+        non_arr: [],
+        arr_ok_defs: Set.new(),
         param_val_idx: [],
         ret_val_idx: [],
         ret_val_esc: if is_ext { 2u8 } else { 1u8 },
@@ -607,13 +770,17 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
         load_edges: [],
         calls: [],
         closures: [],
+        push_calls: [],
     }
 
     let block_to_idx: Map<u64, u64> = Map.new()
     for bi in 0..f.blocks.len() {
         block_to_idx.insert(f.blocks[bi].id, bi)
         for p in f.blocks[bi].params {
-            let _ = ipa_esc_ensure_val(mut w, p.val)
+            let pidx = ipa_esc_ensure_val(mut w, p.val)
+            if bi > 0 {
+                w.arr_ok_defs.insert(pidx)
+            }
         }
     }
 
@@ -653,11 +820,16 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                 .LoadLocal { dst, slot, .. } => {
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     let sidx = ipa_esc_ensure_slot(mut w, slot)
+                    w.arr_ok_defs.insert(didx)
+                    let is_param_slot = slot < f.param_count || (slot < f.locals.len() && f.locals[slot].is_param)
+                    if !is_param_slot { w.arr_ok_defs.insert(sidx) }
                     w.alias_edges.push(EscEdge { from: sidx, to: didx })
                 },
                 .StoreLocal { slot, src } => {
                     let sidx = ipa_esc_ensure_slot(mut w, slot)
                     let vidx = ipa_esc_ensure_val(mut w, src)
+                    let is_param_slot = slot < f.param_count || (slot < f.locals.len() && f.locals[slot].is_param)
+                    if !is_param_slot { w.arr_ok_defs.insert(sidx) }
                     w.alias_edges.push(EscEdge { from: vidx, to: sidx })
                 },
                 .CellNew { dst, init, .. } => {
@@ -697,6 +869,8 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                 },
                 .ArrayNew { dst, .. } => {
                     let didx = ipa_esc_ensure_val(mut w, dst)
+                    w.is_arr[didx] = true
+                    w.arr_ok_defs.insert(didx)
                     w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .Array, shape_id: .None })
                 },
                 .FieldGet { dst, obj, shape_id, field_idx, tv } => {
@@ -753,6 +927,7 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                 | .RcDup { dst, src } => {
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     let sidx = ipa_esc_ensure_val(mut w, src)
+                    w.arr_ok_defs.insert(didx)
                     w.alias_edges.push(EscEdge { from: sidx, to: didx })
                 },
                 .RcFree { src } => {
@@ -779,8 +954,19 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                     ipa_esc_raise_all(mut w, args, 0u64, ESC_RSN_INDIRECT_CALL)
                     let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INDIRECT_CALL)
                 },
-                .IcCallMethod { dst, recv, args, .. }
-                | .Construct { dst, ctor: recv, args, .. }
+                .IcCallMethod { dst, recv, name_id, args, .. } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let ridx = ipa_esc_ensure_val(mut w, recv)
+                    if array_proto_safe && name_id < m.strings.len() && m.strings[name_id] == "push" && args.len() == 1u64 {
+                        let vidx = ipa_esc_ensure_val(mut w, args[0])
+                        w.push_calls.push(EscPushCall { recv_idx: ridx, val_idx: vidx, dst_idx: didx })
+                    } else {
+                        let _ = ipa_esc_raise_val(mut w, ridx, 2u8, ESC_RSN_INDIRECT_CALL)
+                        ipa_esc_raise_all(mut w, args, 0u64, ESC_RSN_INDIRECT_CALL)
+                        let _ = ipa_esc_raise_val(mut w, didx, 2u8, ESC_RSN_INDIRECT_CALL)
+                    }
+                },
+                .Construct { dst, ctor: recv, args, .. }
                 | .SuperCall { dst, super_ctor: recv, args, .. } => {
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     let ridx = ipa_esc_ensure_val(mut w, recv)
@@ -899,7 +1085,44 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
         }
     }
 
+    ipa_esc_finalize_push_calls(mut w)
     w
+}
+
+priv fn ipa_esc_finalize_push_calls(mut w: EscFnWork) {
+    if w.push_calls.is_empty() { return }
+    let n = w.val_esc.len()
+    for i in 0u64..n {
+        if !w.arr_ok_defs.contains(i) {
+            w.non_arr[i] = true
+        }
+    }
+    let ch = true
+    let it: u64 = 0u64
+    while ch && it < IPA_ESC_MAX_ITERS {
+        ch = false
+        it += 1u64
+        for e in w.alias_edges {
+            if w.is_arr[e.from] && !w.is_arr[e.to] {
+                w.is_arr[e.to] = true
+                ch = true
+            }
+            if w.non_arr[e.from] && !w.non_arr[e.to] {
+                w.non_arr[e.to] = true
+                ch = true
+            }
+        }
+    }
+    for pc in w.push_calls {
+        if !ch && w.is_arr[pc.recv_idx] && !w.non_arr[pc.recv_idx] {
+            ipa_esc_mark_dyn(mut w, pc.recv_idx)
+            w.store_edges.push(EscEdge { from: pc.recv_idx, to: pc.val_idx })
+        } else {
+            let _ = ipa_esc_raise_val(mut w, pc.recv_idx, 2u8, ESC_RSN_INDIRECT_CALL)
+            let _ = ipa_esc_raise_val(mut w, pc.val_idx, 2u8, ESC_RSN_INDIRECT_CALL)
+            let _ = ipa_esc_raise_val(mut w, pc.dst_idx, 2u8, ESC_RSN_INDIRECT_CALL)
+        }
+    }
 }
 
 priv fn ipa_esc_add_edge_args(mut w: EscFnWork, f: SsaFunc, block_to_idx: Map<u64, u64>, target: u64, args: Vec<u64>) {
@@ -1305,11 +1528,12 @@ priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
 pub fn ipa_analyze_escape_with_catalog(m: SsaModule, catalog: Option<IntrinsicCatalog>) -> EscapeDb {
     let works: Vec<EscFnWork> = []
     let fn_to_idx: Map<u64, u64> = Map.new()
+    let array_proto_safe = ipa_esc_array_proto_safe(m)
 
     for fi in 0..m.functions.len() {
         let f = m.functions[fi]
         fn_to_idx.insert(f.id, fi)
-        works.push(ipa_esc_build_fn_work(m, f, catalog))
+        works.push(ipa_esc_build_fn_work(m, f, catalog, array_proto_safe))
     }
 
     // Compute intra-procedural `ret_escapes_arg` once (depends only on SSA structure).
