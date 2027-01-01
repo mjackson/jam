@@ -1,0 +1,1709 @@
+namespace jam_compiler
+
+// Array HOF SSA-Loop Lowering, Callback Inlining & `map`/`filter`/`reduce` Deforestation/Fusion.
+//
+// Pure, sound, verifier-enforced `SsaModule -> SsaModule` pass run right after `inline`
+// (and before `shapes`/`sra`/`collections`/`codecs`/`loop_version`/`unbox`).
+//
+// Soundness invariants (ECMA-262):
+//   - Guards every fast path ONCE with `SSA_INTR_ARRAY_FAST_GUARD(arr)` checking:
+//       proto_epoch == 1, tag == OBJECT, class_id == JS_CLASS_ARRAY(2), fast_array(0x10),
+//       shape->prop_count == 1 (no own method/index shadow), prop[0] == count,
+//       values != null, and zero holes (elem_tag != JS_TAG_UNINITIALIZED(65532)).
+//   - On guard miss, runs the exact unmodified original HOF call sequence.
+//   - Multi-stage fusion (`k >= 2`) requires EVERY callback in the chain to be provably
+//     pure/non-throwing/non-mutating (strict allowlist; only `Math.*` pure static calls
+//     permitted when `Math` is module-stable).
+//   - Single-HOF lowering (`k == 1`) rejects callbacks that may mutate arrays/objects/globals.
+//   - `reduce` requires an explicit initial value (2 args); `map`/`filter`/`forEach` reject `thisArg`.
+//   - Chained callbacks after stage 0 cannot take the intermediate `arr` parameter.
+//   - Emits `CheckInterrupt` in every fused loop header (P2 preemption).
+
+pub const SSA_INTR_ARRAY_FAST_GUARD: u32 = 0x1004Fu32
+pub const SSA_INTR_ARRAY_FAST_LEN: u32 = 0x10050u32
+pub const SSA_INTR_ARRAY_FAST_GET: u32 = 0x10051u32
+
+priv const OPT_HOF_INTR_GLOBAL_GET: u32 = 0x10000u32
+priv const OPT_HOF_INTR_GLOBAL_SET: u32 = 0x10001u32
+priv const OPT_HOF_MAX_CB_INSTS: u64 = 96u64
+priv const OPT_HOF_MAX_CB_BLOCKS: u64 = 16u64
+priv const OPT_HOF_MAX_CHAIN_LEN: u64 = 6u64
+
+@derive(Copy)
+pub struct OptHofFuseStats {
+    pub chains_fused: u64 = 0u64
+    pub single_loops_lowered: u64 = 0u64
+    pub stages_fused: u64 = 0u64
+    pub callbacks_inlined: u64 = 0u64
+    pub closures_elided: u64 = 0u64
+    pub skipped_impure: u64 = 0u64
+    pub skipped_unsupported: u64 = 0u64
+}
+
+pub fn opt_hof_fuse_empty_stats() -> OptHofFuseStats {
+    OptHofFuseStats {}
+}
+
+@derive(Copy, Eq)
+priv enum HofKind {
+    Map,
+    Filter,
+    Reduce,
+    ForEach,
+}
+
+priv struct HofStage {
+    kind: HofKind
+    get_ii: Option<u64>
+    call_ii: u64
+    dst: u64
+    recv: u64
+    cb_val: u64
+    cb_fn_id: u64
+    cb_captures: Vec<u64>
+    init_val: Option<u64>
+    tv: SsaTypedVal
+}
+
+priv struct HofModInfo {
+    fn_to_idx: Map<u64, u64>
+    math_stable: bool
+    math_ids: Map<str, u32>
+    math_id_set: Set<u32>
+}
+
+priv struct HofTraceCtx {
+    copy_src: Map<u64, u64>
+    make_cl: Map<u64, (u64, Vec<u64>)>
+    val_tv: Map<u64, SsaTypedVal>
+    val_def_inst: Map<u64, (u64, u64)>
+    val_uses: Map<u64, u64>
+}
+
+// ---- Small generic helpers ----
+
+priv fn opt_hof_kind_of(name: str) -> Option<HofKind> {
+    if name == "map" { return .Some(.Map) }
+    if name == "filter" { return .Some(.Filter) }
+    if name == "reduce" { return .Some(.Reduce) }
+    if name == "forEach" { return .Some(.ForEach) }
+    .None
+}
+
+priv fn opt_hof_is_pure_math_method(name: str) -> bool {
+    name == "imul" || name == "floor" || name == "ceil" || name == "trunc"
+        || name == "abs" || name == "sqrt" || name == "min" || name == "max"
+        || name == "clz32" || name == "round"
+}
+
+priv fn opt_hof_dyn_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+}
+
+priv fn opt_hof_i32_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_hof_bool_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_hof_undef_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
+}
+
+priv fn opt_hof_arr_dyn_tv() -> SsaTypedVal {
+    SsaTypedVal { ty: .Array { elem: .Dynamic }, prov: .Proven, rc: .Owned }
+}
+
+priv fn opt_hof_tv_compat(tbl: SsaTypeTable, actual: SsaTypedVal, expected: SsaTypedVal) -> bool {
+    ssa_prov_at_least(actual.prov, expected.prov)
+        && ssa_is_subtype(tbl, actual.ty, expected.ty)
+        && !(expected.rc == .Owned && actual.rc == .Borrowed)
+        && !(expected.rc == .Unboxed && actual.rc != .Unboxed)
+}
+
+priv fn opt_hof_has_special_abi(callee: SsaFunc) -> bool {
+    if callee.blocks.is_empty() { return true }
+    let lbl = callee.blocks[0].label
+    lbl.starts_with("entry.rest_") || lbl.ends_with(".args") || lbl == "entry.derived_default_ctor"
+}
+
+priv fn opt_hof_js_param_count(callee: SsaFunc) -> Option<u64> {
+    let overhead = (if callee.has_this { 1u64 } else { 0u64 }) + callee.capture_count
+    if callee.js_param_count > 0u64 {
+        if overhead + callee.js_param_count != callee.param_count { return .None }
+        return .Some(callee.js_param_count)
+    }
+    if callee.param_count < overhead { return .None }
+    .Some(callee.param_count - overhead)
+}
+
+priv fn opt_hof_fn_inst_count(f: SsaFunc) -> u64 {
+    let n: u64 = 0u64
+    for b in f.blocks { n += b.insts.len() }
+    n
+}
+
+priv fn opt_hof_next_bb_id(f: SsaFunc) -> u64 {
+    let mx: u64 = 0u64
+    for b in f.blocks {
+        if b.id >= mx { mx = b.id + 1u64 }
+    }
+    if f.blocks.len() > mx { f.blocks.len() } else { mx }
+}
+
+priv fn opt_hof_ensure_next_val(mut f: SsaFunc) {
+    let mx: u64 = 0u64
+    for b in f.blocks {
+        for p in b.params {
+            if p.val > mx { mx = p.val }
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) && d > mx { mx = d }
+        }
+        if b.term is .Invoke { dst, .. } && dst > mx { mx = dst }
+    }
+    if f.next_val <= mx { f.next_val = mx + 1u64 }
+}
+
+priv fn opt_hof_clone_inst(inst: SsaInst) -> SsaInst {
+    let ev: Map<u64, u64> = Map.new()
+    let en: Map<u64, u64> = Map.new()
+    opt_remap_inst(inst, ev, en, .None, 0u64)
+}
+
+priv fn opt_hof_clone_term(t: SsaTerm) -> SsaTerm {
+    let ev: Map<u64, u64> = Map.new()
+    let en: Map<u64, u64> = Map.new()
+    let eb: Map<u64, u64> = Map.new()
+    opt_remap_term(t, ev, en, eb, true)
+}
+
+priv fn opt_hof_clone_block(b: SsaBlock) -> SsaBlock {
+    let params: Vec<SsaBlockParam> = []
+    for p in b.params { params.push(p) }
+    let insts: Vec<SsaInst> = []
+    for inst in b.insts { insts.push(opt_hof_clone_inst(inst)) }
+    SsaBlock {
+        id: b.id,
+        label: b.label.clone(),
+        params: move params,
+        insts: move insts,
+        term: opt_hof_clone_term(b.term),
+        unwind_target: b.unwind_target,
+    }
+}
+
+priv fn opt_hof_clone_func(f: SsaFunc) -> SsaFunc {
+    let locals: Vec<SsaLocal> = []
+    for loc in f.locals {
+        locals.push(SsaLocal {
+            name: loc.name.clone(),
+            ty: loc.ty,
+            prov: loc.prov,
+            rc: loc.rc,
+            tier: loc.tier,
+            is_param: loc.is_param,
+        })
+    }
+    let blocks: Vec<SsaBlock> = []
+    for b in f.blocks { blocks.push(opt_hof_clone_block(b)) }
+    SsaFunc {
+        id: f.id,
+        name: f.name.clone(),
+        param_count: f.param_count,
+        ret_ty: f.ret_ty,
+        ret_prov: f.ret_prov,
+        ret_rc: f.ret_rc,
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        is_ctor: f.is_ctor,
+        is_exported: f.is_exported,
+        has_this: f.has_this,
+        has_new_target: f.has_new_target,
+        js_param_count: f.js_param_count,
+        capture_count: f.capture_count,
+        frame_id: f.frame_id,
+        locals: move locals,
+        blocks: move blocks,
+        next_val: f.next_val,
+    }
+}
+
+priv fn opt_hof_clone_module(m: SsaModule) -> SsaModule {
+    let unions: Vec<SsaUnionDef> = []
+    for u in m.type_table.unions {
+        unions.push(SsaUnionDef { id: u.id, members: u.members.clone() })
+    }
+    let shapes: Vec<SsaShapeDesc> = []
+    for sh in m.shapes {
+        shapes.push(SsaShapeDesc {
+            id: sh.id,
+            name: sh.name.clone(),
+            fields: sh.fields.clone(),
+            byte_size: sh.byte_size,
+            is_sealed: sh.is_sealed,
+        })
+    }
+    let strings: Vec<str> = []
+    let string_index: Map<str, u64> = Map.new()
+    for i in 0..m.strings.len() {
+        let s = m.strings[i].clone()
+        string_index.insert(s.clone(), i)
+        strings.push(move s)
+    }
+    let functions: Vec<SsaFunc> = []
+    for f in m.functions { functions.push(opt_hof_clone_func(f)) }
+    let frames: Vec<SsaFrameMeta> = []
+    for fr in m.frames {
+        frames.push(SsaFrameMeta {
+            frame_id: fr.frame_id,
+            file_id: fr.file_id,
+            line: fr.line,
+            col: fr.col,
+            fn_name: fr.fn_name.clone(),
+        })
+    }
+    SsaModule {
+        file_name: m.file_name.clone(),
+        type_table: SsaTypeTable { unions: move unions },
+        shapes: move shapes,
+        strings: move strings,
+        string_index: move string_index,
+        functions: move functions,
+        frames: move frames,
+        ic_site_count: m.ic_site_count,
+        entry_fn_id: m.entry_fn_id,
+        module_init_fn_id: m.module_init_fn_id,
+        module_init_fn_ids: m.module_init_fn_ids.clone(),
+    }
+}
+
+priv fn opt_hof_build_mod_info(m: SsaModule) -> HofModInfo {
+    let fn_to_idx: Map<u64, u64> = Map.new()
+    for i in 0..m.functions.len() {
+        fn_to_idx.insert(m.functions[i].id, i)
+    }
+    let math_stable = true
+    for f in m.functions {
+        let const_strs: Map<u64, str> = Map.new()
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .ConstStr { dst, str_id } && str_id < m.strings.len() {
+                    const_strs.insert(dst, m.strings[str_id].clone())
+                }
+            }
+        }
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .EvalDynamic { .. } { math_stable = false }
+                if inst is .IntrinsicCall { intrinsic_id, args, .. } && intrinsic_id == OPT_HOF_INTR_GLOBAL_SET {
+                    if args.is_empty() {
+                        math_stable = false
+                    } else if const_strs.lookup(args[0]) is .Some(nm) {
+                        if nm == "Math" { math_stable = false }
+                    } else {
+                        math_stable = false
+                    }
+                }
+            }
+        }
+    }
+    let math_ids: Map<str, u32> = Map.new()
+    let math_id_set: Set<u32> = Set.new()
+    let cat = build_intrinsic_catalog()
+    let names: [str] = ["imul", "floor", "ceil", "trunc", "abs", "sqrt", "min", "max", "clz32", "round"]
+    for nm in names {
+        if intrinsic_lookup(cat, "Math", nm) is .Some(desc) {
+            math_ids.insert(nm.clone(), desc.id.id)
+            math_id_set.insert(desc.id.id)
+        }
+    }
+    HofModInfo { fn_to_idx, math_stable, math_ids, math_id_set }
+}
+
+// ---- Value tracing & use counting ----
+
+priv fn opt_hof_build_trace_ctx(f: SsaFunc) -> HofTraceCtx {
+    let copy_src: Map<u64, u64> = Map.new()
+    let make_cl: Map<u64, (u64, Vec<u64>)> = Map.new()
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let val_def_inst: Map<u64, (u64, u64)> = Map.new()
+    let val_uses: Map<u64, u64> = Map.new()
+    let bb_idx: Map<u64, u64> = Map.new()
+    let pred_count: Vec<u64> = []
+    for i in 0..f.blocks.len() {
+        bb_idx.insert(f.blocks[i].id, i)
+        pred_count.push(0u64)
+    }
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for p in b.params {
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for ii in 0..b.insts.len() {
+            let inst = b.insts[ii]
+            if ssa_inst_def(inst) is .Some(d) {
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+                val_def_inst.insert(d, (bi, ii))
+            }
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                val_uses.insert(u, (val_uses.lookup(u) ?? 0u64) + 1u64)
+            }
+            match inst {
+                .MakeClosure { dst, fn_id, captures, .. } => {
+                    make_cl.insert(dst, (fn_id, captures.clone()))
+                },
+                .Narrow { dst, src, .. }
+                | .BoxJsVal { dst, src }
+                | .UnboxJsVal { dst, src, .. }
+                | .RcDup { dst, src } => {
+                    copy_src.insert(dst, src)
+                },
+                _ => {},
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            val_tv.insert(dst, tv)
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            val_uses.insert(u, (val_uses.lookup(u) ?? 0u64) + 1u64)
+        }
+        match b.term {
+            .Br { target, .. } => {
+                if bb_idx.lookup(target) is .Some(ti) { pred_count[ti] += 1u64 }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx.lookup(then_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+                if bb_idx.lookup(else_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx.lookup(c.target) is .Some(ti) { pred_count[ti] += 1u64 }
+                }
+                if bb_idx.lookup(default_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+            },
+            .Invoke { normal_bb, .. } => {
+                if bb_idx.lookup(normal_bb) is .Some(ti) { pred_count[ti] += 1u64 }
+            },
+            .Ret { .. } | .Throw { .. } | .Unreachable => {},
+        }
+    }
+    for b in f.blocks {
+        if b.term is .Br { target, args } {
+            if bb_idx.lookup(target) is .Some(ti) && ti != 0u64 && pred_count[ti] == 1u64 {
+                let lim = if args.len() < f.blocks[ti].params.len() { args.len() } else { f.blocks[ti].params.len() }
+                for k in 0..lim {
+                    copy_src.insert(f.blocks[ti].params[k].val, args[k])
+                }
+            }
+        }
+    }
+    HofTraceCtx { copy_src, make_cl, val_tv, val_def_inst, val_uses }
+}
+
+priv fn opt_hof_trace_closure(tc: HofTraceCtx, start: u64) -> Option<(u64, Vec<u64>)> {
+    let cur = start
+    for _step in 0..16 {
+        if tc.make_cl.lookup(cur) is .Some(pair) {
+            return .Some((pair.0, pair.1.clone()))
+        }
+        if tc.copy_src.lookup(cur) is .Some(prev) && prev != cur {
+            cur = prev
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+// Conservative check: can `inst` mutate prototypes, arrays, properties, or globals,
+// or throw / transfer control out of order between an `IcGet` and `CallIndirect` (or
+// between two HOF chain stages)?
+priv fn opt_hof_inst_is_chain_gap_safe(inst: SsaInst) -> bool {
+    match inst {
+        .ConstUndef { .. }
+        | .ConstNull { .. }
+        | .ConstBool { .. }
+        | .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .ConstStr { .. }
+        | .LoadLocal { .. }
+        | .CellGet { .. }
+        | .Narrow { .. }
+        | .BoxJsVal { .. }
+        | .UnboxJsVal { .. }
+        | .RcDup { .. }
+        | .TypeGuard { .. }
+        | .MakeClosure { .. }
+        | .ArrayLen { .. } => true,
+        .IntrinsicCall { intrinsic_id, .. } => intrinsic_id == OPT_HOF_INTR_GLOBAL_GET,
+        _ => false,
+    }
+}
+
+priv fn opt_hof_inst_may_mutate(inst: SsaInst) -> bool {
+    match inst {
+        .ConstUndef { .. }
+        | .ConstNull { .. }
+        | .ConstBool { .. }
+        | .ConstI32 { .. }
+        | .ConstF64 { .. }
+        | .ConstStr { .. }
+        | .LoadLocal { .. }
+        | .StoreLocal { .. }
+        | .CellGet { .. }
+        | .ModuleGet { .. }
+        | .BinOp { .. }
+        | .UnaryOp { .. }
+        | .FieldGet { .. }
+        | .ArrayLen { .. }
+        | .TypeGuard { .. }
+        | .Narrow { .. }
+        | .BoxJsVal { .. }
+        | .UnboxJsVal { .. }
+        | .RcDup { .. }
+        | .RcFree { .. }
+        | .CheckInterrupt => false,
+        _ => true,
+    }
+}
+
+// ---- Callback purity & Math.* recognition ----
+
+priv fn opt_hof_analyze_math_in_fn(
+    m: SsaModule,
+    f: SsaFunc,
+    mi: HofModInfo,
+) -> (Set<u64>, Set<u64>, Map<u64, (u32, Vec<u64>)>) {
+    // Returns: (math_obj_vals, math_fn_get_vals, math_call_rewrites: dst -> (intr_id, args))
+    let math_objs: Set<u64> = Set.new()
+    let math_gets: Set<u64> = Set.new()
+    let rewrites: Map<u64, (u32, Vec<u64>)> = Map.new()
+    if !mi.math_stable { return (move math_objs, move math_gets, move rewrites) }
+
+    let const_strs: Map<u64, str> = Map.new()
+    let get_method: Map<u64, (u64, str)> = Map.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .ConstStr { dst, str_id } && str_id < m.strings.len() {
+                const_strs.insert(dst, m.strings[str_id].clone())
+            } else if inst is .IntrinsicCall { dst, intrinsic_id, args, .. }
+                && intrinsic_id == OPT_HOF_INTR_GLOBAL_GET && args.len() == 1u64
+            {
+                if const_strs.lookup(args[0]) is .Some(nm) && nm == "Math" {
+                    math_objs.insert(dst)
+                }
+            } else if inst is .IcGet { dst, obj, name_id, .. } && name_id < m.strings.len() {
+                if math_objs.contains(obj) {
+                    let mname = m.strings[name_id].clone()
+                    if opt_hof_is_pure_math_method(mname) && mi.math_ids.lookup(mname) is .Some(_) {
+                        math_gets.insert(dst)
+                        get_method.insert(dst, (obj, move mname))
+                    }
+                }
+            }
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .IcCallMethod { dst, recv, name_id, args, .. } && name_id < m.strings.len() {
+                if math_objs.contains(recv) {
+                    let mname = m.strings[name_id]
+                    if opt_hof_is_pure_math_method(mname) {
+                        if mi.math_ids.lookup(mname) is .Some(iid) {
+                            rewrites.insert(dst, (iid, args.clone()))
+                        }
+                    }
+                }
+            } else if inst is .CallIndirect { dst, callee, this_val, args, .. } {
+                if get_method.lookup(callee) is .Some((mobj, mname)) && this_val == mobj {
+                    if mi.math_ids.lookup(mname) is .Some(iid) {
+                        rewrites.insert(dst, (iid, args.clone()))
+                    }
+                }
+            }
+        }
+    }
+    (move math_objs, move math_gets, move rewrites)
+}
+
+priv fn opt_hof_cb_is_pure(m: SsaModule, callee: SsaFunc, mi: HofModInfo) -> bool {
+    if callee.blocks.is_empty() || callee.blocks.len() > OPT_HOF_MAX_CB_BLOCKS { return false }
+    if opt_hof_fn_inst_count(callee) > OPT_HOF_MAX_CB_INSTS { return false }
+    if callee.is_async || callee.is_generator || callee.has_this || callee.has_new_target { return false }
+    if opt_hof_has_special_abi(callee) { return false }
+
+    let (math_objs, math_gets, math_rewrites) = opt_hof_analyze_math_in_fn(m, callee, mi)
+    let ret_count: u64 = 0u64
+    for b in callee.blocks {
+        if b.unwind_target is .Some(_) { return false }
+        for inst in b.insts {
+            match inst {
+                .ConstUndef { .. }
+                | .ConstNull { .. }
+                | .ConstBool { .. }
+                | .ConstI32 { .. }
+                | .ConstF64 { .. }
+                | .ConstStr { .. }
+                | .LoadLocal { .. }
+                | .StoreLocal { .. }
+                | .CellGet { .. }
+                | .FieldGet { .. }
+                | .TypeGuard { .. }
+                | .Narrow { .. }
+                | .BoxJsVal { .. }
+                | .UnboxJsVal { .. }
+                | .RcDup { .. }
+                | .RcFree { .. }
+                | .UnaryOp { .. } => {},
+                .BinOp { op, .. } => {
+                    if op == .In || op == .InstanceOf { return false }
+                },
+                .IntrinsicCall { dst, intrinsic_id, .. } => {
+                    if intrinsic_id == OPT_HOF_INTR_GLOBAL_GET && math_objs.contains(dst) {
+                        // Allowed pure Math namespace read when `mi.math_stable`.
+                    } else if !mi.math_id_set.contains(intrinsic_id) {
+                        return false
+                    }
+                },
+                .IcGet { dst, .. } => {
+                    if !math_gets.contains(dst) { return false }
+                },
+                .IcCallMethod { dst, .. } | .CallIndirect { dst, .. } => {
+                    if math_rewrites.lookup(dst) is .None { return false }
+                },
+                _ => return false,
+            }
+        }
+        match b.term {
+            .Br { .. } | .CondBr { .. } | .Switch { .. } | .Unreachable => {},
+            .Ret { .. } => { ret_count += 1u64 },
+            .Throw { .. } | .Invoke { .. } => return false,
+        }
+    }
+    ret_count > 0u64
+}
+
+priv fn opt_hof_cb_may_mutate(callee: SsaFunc) -> bool {
+    if callee.blocks.is_empty() || callee.blocks.len() > OPT_HOF_MAX_CB_BLOCKS { return true }
+    if opt_hof_fn_inst_count(callee) > OPT_HOF_MAX_CB_INSTS { return true }
+    for b in callee.blocks {
+        if b.unwind_target is .Some(_) { return true }
+        for inst in b.insts {
+            if opt_hof_inst_may_mutate(inst) { return true }
+        }
+        match b.term {
+            .Invoke { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn opt_hof_cb_uses_param(callee: SsaFunc, param_idx: u64) -> bool {
+    if callee.blocks.is_empty() || param_idx >= callee.blocks[0].params.len() { return false }
+    let pv = callee.blocks[0].params[param_idx].val
+    for b in callee.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses { if u == pv { return true } }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses { if u == pv { return true } }
+    }
+    false
+}
+
+priv fn opt_hof_check_cb_compat(
+    m: SsaModule,
+    f: SsaFunc,
+    tc: HofTraceCtx,
+    mi: HofModInfo,
+    st: HofStage,
+    stage_idx: u64,
+) -> bool {
+    let tfi = mi.fn_to_idx.lookup(st.cb_fn_id) ?? { return false }
+    let callee = m.functions[tfi]
+    if callee.id != st.cb_fn_id || callee.is_async || callee.is_generator { return false }
+    if callee.has_this || callee.has_new_target || opt_hof_has_special_abi(callee) { return false }
+    if callee.blocks.is_empty() || callee.blocks[0].params.len() != callee.param_count { return false }
+    if callee.capture_count != st.cb_captures.len() || callee.capture_count > 4u64 { return false }
+    let js_n = opt_hof_js_param_count(callee) ?? { return false }
+    let max_js: u64 = match st.kind {
+        .Reduce => if stage_idx == 0u64 { 4u64 } else { 3u64 },
+        _ => if stage_idx == 0u64 { 3u64 } else { 2u64 },
+    }
+    if js_n > max_js { return false }
+    if stage_idx > 0u64 {
+        let arr_idx: u64 = if st.kind == .Reduce { 3u64 } else { 2u64 }
+        if opt_hof_cb_uses_param(callee, arr_idx) { return false }
+    }
+    // Check captures are available & compatible with callee's capture entry params.
+    let cap_start = callee.param_count - callee.capture_count
+    let dyn_tv = opt_hof_dyn_tv()
+    for k in 0..st.cb_captures.len() {
+        let cv = st.cb_captures[k]
+        let ctv = tc.val_tv.lookup(cv) ?? dyn_tv
+        let p = callee.blocks[0].params[cap_start + k]
+        let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        let can_narrow = ptv.prov != .Proven && ptv.rc != .Unboxed
+        if !opt_hof_tv_compat(m.type_table, ctv, ptv) && !can_narrow {
+            // Also allow Unboxed -> Owned via BoxJsVal!
+            if !(ctv.rc == .Unboxed && ptv.rc == .Owned) {
+                return false
+            }
+        }
+    }
+    let _ = f
+    true
+}
+
+priv fn opt_hof_captures_dominate(f: SsaFunc, tc: HofTraceCtx, cfg: OptCfg, st: HofStage, call_bi: u64) -> bool {
+    for cv in st.cb_captures {
+        match tc.val_def_inst.lookup(cv) {
+            .Some((dbi, dii)) => {
+                if dbi == call_bi {
+                    if dii >= st.call_ii { return false }
+                } else if dbi != 0u64 && !opt_cfg_dom_has(cfg, call_bi, dbi) {
+                    return false
+                }
+            },
+            .None => {
+                // Must be a block param of entry block 0 or dominating block.
+                let found = false
+                for bi in 0..f.blocks.len() {
+                    for p in f.blocks[bi].params {
+                        if p.val == cv {
+                            if bi == 0u64 || bi == call_bi || opt_cfg_dom_has(cfg, call_bi, bi) {
+                                found = true
+                            }
+                            break
+                        }
+                    }
+                    if found { break }
+                }
+                if !found { return false }
+            },
+        }
+    }
+    true
+}
+
+// ---- Stage extraction inside a single basic block ----
+
+priv fn opt_hof_match_stage(
+    m: SsaModule,
+    f: SsaFunc,
+    tc: HofTraceCtx,
+    bi: u64,
+    ii: u64,
+) -> Option<HofStage> {
+    let insts = f.blocks[bi].insts
+    match insts[ii] {
+        .IcCallMethod { dst, recv, name_id, args, tv, .. } => {
+            if name_id >= m.strings.len() { return .None }
+            let kind = opt_hof_kind_of(m.strings[name_id]) ?? { return .None }
+            let init_val: Option<u64> = match kind {
+                .Reduce => {
+                    if args.len() != 2u64 { return .None }
+                    .Some(args[1])
+                },
+                _ => {
+                    if args.len() != 1u64 { return .None }
+                    .None
+                },
+            }
+            let (cb_fn_id, cb_caps) = opt_hof_trace_closure(tc, args[0]) ?? { return .None }
+            .Some(HofStage {
+                kind,
+                get_ii: .None,
+                call_ii: ii,
+                dst,
+                recv,
+                cb_val: args[0],
+                cb_fn_id,
+                cb_captures: move cb_caps,
+                init_val,
+                tv,
+            })
+        },
+        .CallIndirect { dst, callee, this_val, args, tv } => {
+            let (gbi, gii) = tc.val_def_inst.lookup(callee) ?? { return .None }
+            if gbi != bi || gii >= ii { return .None }
+            if (tc.val_uses.lookup(callee) ?? 0u64) != 1u64 { return .None }
+            let (recv, name_id) = match insts[gii] {
+                .IcGet { obj, name_id: nid, .. } => (obj, nid),
+                _ => return .None,
+            }
+            if this_val != recv || name_id >= m.strings.len() { return .None }
+            let kind = opt_hof_kind_of(m.strings[name_id]) ?? { return .None }
+            for k in (gii + 1u64)..ii {
+                if !opt_hof_inst_is_chain_gap_safe(insts[k]) { return .None }
+            }
+            let init_val: Option<u64> = match kind {
+                .Reduce => {
+                    if args.len() != 2u64 { return .None }
+                    .Some(args[1])
+                },
+                _ => {
+                    if args.len() != 1u64 { return .None }
+                    .None
+                },
+            }
+            let (cb_fn_id, cb_caps) = opt_hof_trace_closure(tc, args[0]) ?? { return .None }
+            .Some(HofStage {
+                kind,
+                get_ii: .Some(gii),
+                call_ii: ii,
+                dst,
+                recv,
+                cb_val: args[0],
+                cb_fn_id,
+                cb_captures: move cb_caps,
+                init_val,
+                tv,
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_hof_find_first_chain(
+    m: SsaModule,
+    f: SsaFunc,
+    tc: HofTraceCtx,
+    mi: HofModInfo,
+    bi: u64,
+    cfg: OptCfg,
+    skip_calls: Set<u64>,
+    mut stats: OptHofFuseStats,
+) -> Option<Vec<HofStage>> {
+    let insts = f.blocks[bi].insts
+    let stages: Vec<HofStage> = []
+    for ii in 0..insts.len() {
+        let key = (bi << 32) | (ii & 0xFFFFFFFFu64)
+        if skip_calls.contains(key) { continue }
+        if opt_hof_match_stage(m, f, tc, bi, ii) is .Some(st) {
+            stages.push(move st)
+        }
+    }
+    if stages.is_empty() { return .None }
+
+    // Try maximal chains starting at each stage with a Proven/Hinted Array receiver
+    // (tracing through single-pred Br params / Narrow / BoxJsVal / RcDup, e.g. inlined factory calls).
+    for si in 0..stages.len() {
+        let root_v = stages[si].recv
+        let root_ok = false
+        let cur_r = root_v
+        for _st in 0..16 {
+            let tv_r = tc.val_tv.lookup(cur_r) ?? opt_hof_dyn_tv()
+            if tv_r.ty is .Array { .. } && tv_r.prov != .Dynamic {
+                root_ok = true
+                break
+            }
+            if tc.copy_src.lookup(cur_r) is .Some(prev) && prev != cur_r {
+                cur_r = prev
+            } else {
+                break
+            }
+        }
+        if !root_ok {
+            continue
+        }
+        let chain: Vec<HofStage> = []
+        chain.push(HofStage {
+            kind: stages[si].kind,
+            get_ii: stages[si].get_ii,
+            call_ii: stages[si].call_ii,
+            dst: stages[si].dst,
+            recv: stages[si].recv,
+            cb_val: stages[si].cb_val,
+            cb_fn_id: stages[si].cb_fn_id,
+            cb_captures: stages[si].cb_captures.clone(),
+            init_val: stages[si].init_val,
+            tv: stages[si].tv,
+        })
+        let cur_idx = si
+        while chain.len() < OPT_HOF_MAX_CHAIN_LEN {
+            let last = chain[chain.len() - 1u64]
+            if last.kind != .Map && last.kind != .Filter { break }
+            if cur_idx + 1u64 >= stages.len() { break }
+            let nxt = stages[cur_idx + 1u64]
+            if nxt.recv != last.dst { break }
+            // `IcGet + CallIndirect` reads `last.dst` twice (as `IcGet.obj` and `CallIndirect.this_val`);
+            // `IcCallMethod` reads `last.dst` once (as `IcCallMethod.recv`).
+            let expected_uses: u64 = if nxt.get_ii is .Some(_) { 2u64 } else { 1u64 }
+            if (tc.val_uses.lookup(last.dst) ?? 0u64) != expected_uses { break }
+            let gap_ok = true
+            for k in (last.call_ii + 1u64)..nxt.call_ii {
+                if nxt.get_ii is .Some(ng) && k == ng { continue }
+                if !opt_hof_inst_is_chain_gap_safe(insts[k]) {
+                    gap_ok = false
+                    break
+                }
+            }
+            if !gap_ok { break }
+            chain.push(HofStage {
+                kind: nxt.kind,
+                get_ii: nxt.get_ii,
+                call_ii: nxt.call_ii,
+                dst: nxt.dst,
+                recv: nxt.recv,
+                cb_val: nxt.cb_val,
+                cb_fn_id: nxt.cb_fn_id,
+                cb_captures: nxt.cb_captures.clone(),
+                init_val: nxt.init_val,
+                tv: nxt.tv,
+            })
+            cur_idx += 1u64
+        }
+
+        // Verify callback compatibility & captures dominance for the whole chain.
+        let callees_ok = true
+        for k in 0..chain.len() {
+            if !opt_hof_captures_dominate(f, tc, cfg, chain[k], bi) {
+                callees_ok = false
+                break
+            }
+            if !opt_hof_check_cb_compat(m, f, tc, mi, chain[k], k) {
+                callees_ok = false
+                break
+            }
+        }
+        if !callees_ok {
+            stats.skipped_unsupported += 1u64
+            continue
+        }
+
+        if chain.len() >= 2u64 {
+            // CRITICAL ECMA-262 SOUNDNESS: every stage in a multi-stage chain MUST be pure!
+            let all_pure = true
+            for k in 0..chain.len() {
+                let tfi = mi.fn_to_idx.lookup(chain[k].cb_fn_id) ?? { all_pure = false; break }
+                if !opt_hof_cb_is_pure(m, m.functions[tfi], mi) {
+                    all_pure = false
+                    break
+                }
+            }
+            if all_pure {
+                return .Some(move chain)
+            }
+            stats.skipped_impure += 1u64
+            // Do NOT partially fuse across impure boundaries — skip this whole chain!
+            return .None
+        }
+
+        // Single HOF (`k == 1`): allow non-mutating callbacks.
+        let tfi0 = mi.fn_to_idx.lookup(chain[0].cb_fn_id) ?? continue
+        if opt_hof_cb_may_mutate(m.functions[tfi0]) {
+            stats.skipped_impure += 1u64
+            continue
+        }
+        return .Some(move chain)
+    }
+    .None
+}
+
+// ---- Inline multi-block callback splicer (rewrites pure Math.* calls to catalog intrinsics) ----
+
+priv fn opt_hof_coerce_arg(
+    mut caller: SsaFunc,
+    mut insts: Vec<SsaInst>,
+    mut tv_map: Map<u64, SsaTypedVal>,
+    val: u64,
+    expected: SsaTypedVal,
+) -> u64 {
+    let dyn_tv = opt_hof_dyn_tv()
+    let act = tv_map.lookup(val) ?? dyn_tv
+    if act.ty == expected.ty && act.prov == expected.prov && act.rc == expected.rc {
+        return val
+    }
+    let src_v = val
+    if act.rc == .Unboxed {
+        let bv = ssa_alloc_val(mut caller)
+        insts.push(.BoxJsVal { dst: bv, src: val })
+        tv_map.insert(bv, dyn_tv)
+        src_v = bv
+    }
+    if expected.ty == .Dynamic && expected.prov == .Dynamic && expected.rc == .Owned {
+        return src_v
+    }
+    let nv = ssa_alloc_val(mut caller)
+    insts.push(.Narrow { dst: nv, src: src_v, guard: .None, tv: expected })
+    tv_map.insert(nv, expected)
+    nv
+}
+
+priv fn opt_hof_splice_cb_blocks(
+    m: SsaModule,
+    mi: HofModInfo,
+    mut caller: SsaFunc,
+    mut tv_map: Map<u64, SsaTypedVal>,
+    callee: SsaFunc,
+    raw_args: Vec<u64>,
+    caps: Vec<u64>,
+    cont_bb: u64,
+    want_ret: bool,
+    caller_unwind: Option<u64>,
+    next_bb_id_in: u64,
+) -> (u64, u64, Vec<SsaInst>) {
+    let next_bb_id = next_bb_id_in
+    // Returns: (entry_bb_id, updated_next_bb_id, prep_insts_for_caller_block)
+    let prep: Vec<SsaInst> = []
+    let dyn_tv = opt_hof_dyn_tv()
+    let js_n = opt_hof_js_param_count(callee) ?? 0u64
+    let final_args: Vec<u64> = []
+    for k in 0..js_n {
+        let p = callee.blocks[0].params[k]
+        let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        let av = if k < raw_args.len() {
+            raw_args[k]
+        } else {
+            let uv = ssa_alloc_val(mut caller)
+            prep.push(.ConstUndef { dst: uv })
+            tv_map.insert(uv, opt_hof_undef_tv())
+            uv
+        }
+        final_args.push(opt_hof_coerce_arg(mut caller, mut prep, mut tv_map, av, ptv))
+    }
+    for k in 0..caps.len() {
+        let p = callee.blocks[0].params[js_n + k]
+        let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        final_args.push(opt_hof_coerce_arg(mut caller, mut prep, mut tv_map, caps[k], ptv))
+    }
+
+    let slot_base = caller.locals.len()
+    for loc in callee.locals {
+        caller.locals.push(SsaLocal {
+            name: loc.name.clone(),
+            ty: loc.ty,
+            prov: loc.prov,
+            rc: loc.rc,
+            tier: loc.tier,
+            is_param: false,
+        })
+    }
+
+    let bb_map: Map<u64, u64> = Map.new()
+    for cb in callee.blocks {
+        bb_map.insert(cb.id, next_bb_id)
+        next_bb_id += 1u64
+    }
+    let val_map: Map<u64, u64> = Map.new()
+    let callee_tv: Map<u64, SsaTypedVal> = Map.new()
+    for cb in callee.blocks {
+        for p in cb.params {
+            let nv = ssa_alloc_val(mut caller)
+            val_map.insert(p.val, nv)
+            let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+            tv_map.insert(nv, ptv)
+            callee_tv.insert(p.val, ptv)
+        }
+        for inst in cb.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                let nv = ssa_alloc_val(mut caller)
+                val_map.insert(d, nv)
+                let itv = ssa_inst_typed_val(inst)
+                tv_map.insert(nv, itv)
+                callee_tv.insert(d, itv)
+            }
+        }
+    }
+
+    let (math_objs, math_gets, math_rewrites) = opt_hof_analyze_math_in_fn(m, callee, mi)
+    let empty_nm: Map<u64, u64> = Map.new()
+    let entry_id = bb_map.lookup(callee.blocks[0].id) ?? next_bb_id
+
+    for cbi in 0..callee.blocks.len() {
+        let cb = callee.blocks[cbi]
+        let new_id = bb_map.lookup(cb.id) ?? 0u64
+        let new_params: Vec<SsaBlockParam> = []
+        for p in cb.params {
+            new_params.push(SsaBlockParam {
+                val: val_map.lookup(p.val) ?? p.val,
+                ty: p.ty,
+                prov: p.prov,
+                rc: p.rc,
+            })
+        }
+        let new_insts: Vec<SsaInst> = []
+        for inst in cb.insts {
+            if inst is .IntrinsicCall { dst, intrinsic_id, .. }
+                && intrinsic_id == OPT_HOF_INTR_GLOBAL_GET && math_objs.contains(dst)
+            {
+                // Rewrite dead/Math-only GLOBAL_GET("Math") to ConstUndef placeholder (still pure, zero host call!).
+                new_insts.push(.ConstUndef { dst: val_map.lookup(dst) ?? dst })
+                continue
+            }
+            if inst is .IcGet { dst, .. } && math_gets.contains(dst) {
+                new_insts.push(.ConstUndef { dst: val_map.lookup(dst) ?? dst })
+                continue
+            }
+            if inst is .IcCallMethod { dst, tv, .. } {
+                if math_rewrites.lookup(dst) is .Some((iid, margs)) {
+                    let mapped_args: Vec<u64> = []
+                    for a in margs { mapped_args.push(val_map.lookup(a) ?? a) }
+                    new_insts.push(.IntrinsicCall {
+                        dst: val_map.lookup(dst) ?? dst,
+                        intrinsic_id: iid,
+                        args: move mapped_args,
+                        tv,
+                    })
+                    continue
+                }
+            }
+            if inst is .CallIndirect { dst, tv, .. } {
+                if math_rewrites.lookup(dst) is .Some((iid, margs)) {
+                    let mapped_args: Vec<u64> = []
+                    for a in margs { mapped_args.push(val_map.lookup(a) ?? a) }
+                    new_insts.push(.IntrinsicCall {
+                        dst: val_map.lookup(dst) ?? dst,
+                        intrinsic_id: iid,
+                        args: move mapped_args,
+                        tv,
+                    })
+                    continue
+                }
+            }
+            new_insts.push(opt_remap_inst(inst, val_map, empty_nm, .None, slot_base))
+        }
+        let new_term: SsaTerm = match cb.term {
+            .Ret { val } => {
+                if !want_ret {
+                    .Br { target: cont_bb, args: [] }
+                } else {
+                    match val {
+                        .Some(rv) => {
+                            let mrv = val_map.lookup(rv) ?? rv
+                            let rtv = callee_tv.lookup(rv) ?? dyn_tv
+                            let boxed = if rtv.rc == .Unboxed {
+                                let bv = ssa_alloc_val(mut caller)
+                                new_insts.push(.BoxJsVal { dst: bv, src: mrv })
+                                tv_map.insert(bv, dyn_tv)
+                                bv
+                            } else {
+                                mrv
+                            }
+                            .Br { target: cont_bb, args: [boxed] }
+                        },
+                        .None => {
+                            let uv = ssa_alloc_val(mut caller)
+                            let bv = ssa_alloc_val(mut caller)
+                            new_insts.push(.ConstUndef { dst: uv })
+                            new_insts.push(.BoxJsVal { dst: bv, src: uv })
+                            tv_map.insert(uv, opt_hof_undef_tv())
+                            tv_map.insert(bv, dyn_tv)
+                            .Br { target: cont_bb, args: [bv] }
+                        },
+                    }
+                }
+            },
+            _ => opt_remap_term(cb.term, val_map, empty_nm, bb_map, true),
+        }
+        caller.blocks.push(SsaBlock {
+            id: new_id,
+            label: cb.label.clone(),
+            params: move new_params,
+            insts: move new_insts,
+            term: move new_term,
+            unwind_target: caller_unwind,
+        })
+    }
+
+    // Wrap entry block with an extra trampoline if caller passed args.
+    let tramp_id = next_bb_id
+    next_bb_id += 1u64
+    caller.blocks.push(SsaBlock {
+        id: tramp_id,
+        label: "hof_cb_tramp",
+        params: [],
+        insts: [],
+        term: .Br { target: entry_id, args: move final_args },
+        unwind_target: caller_unwind,
+    })
+    (tramp_id, next_bb_id, move prep)
+}
+
+// ---- Fused chain lowering ----
+
+priv fn opt_hof_collect_chain_indices(chain: Vec<HofStage>) -> Set<u64> {
+    let s: Set<u64> = Set.new()
+    for st in chain {
+        s.insert(st.call_ii)
+        if st.get_ii is .Some(gii) { s.insert(gii) }
+    }
+    s
+}
+
+priv fn opt_hof_inst_with_dst(inst: SsaInst, new_dst: u64) -> SsaInst {
+    match inst {
+        .IcCallMethod { dst: _, site_id, recv, name_id, args, tv } => {
+            .IcCallMethod { dst: new_dst, site_id, recv, name_id, args: args.clone(), tv }
+        },
+        .CallIndirect { dst: _, callee, this_val, args, tv } => {
+            .CallIndirect { dst: new_dst, callee, this_val, args: args.clone(), tv }
+        },
+        _ => opt_hof_clone_inst(inst),
+    }
+}
+
+priv fn opt_hof_lower_chain(
+    m: SsaModule,
+    mi: HofModInfo,
+    mut f: SsaFunc,
+    bi: u64,
+    chain: Vec<HofStage>,
+    next_bb_id_in: u64,
+    mut stats: OptHofFuseStats,
+) -> (u64, bool) {
+    let next_bb_id = next_bb_id_in
+    if chain.is_empty() { return (next_bb_id, false) }
+    let orig_bb = opt_hof_clone_block(f.blocks[bi])
+    let caller_unwind = orig_bb.unwind_target
+    let chain_iis = opt_hof_collect_chain_indices(chain)
+    let first_ii = chain[0].call_ii
+    if chain[0].get_ii is .Some(gii) && gii < first_ii { first_ii = gii }
+    let last_stage = chain[chain.len() - 1u64]
+    let last_ii = last_stage.call_ii
+    let final_dst = last_stage.dst
+    let final_tv = last_stage.tv
+    let root_recv = chain[0].recv
+
+    let tv_map: Map<u64, SsaTypedVal> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            tv_map.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) { tv_map.insert(d, ssa_inst_typed_val(inst)) }
+        }
+        if b.term is .Invoke { dst, tv, .. } { tv_map.insert(dst, tv) }
+    }
+
+    let dyn_tv = opt_hof_dyn_tv()
+    let i32_tv = opt_hof_i32_tv()
+    let bool_tv = opt_hof_bool_tv()
+
+    // Partition original block instructions:
+    //   prefix: [0 .. first_ii) + non-chain pure gap instructions (dominates both fast & slow paths!)
+    //   slow_insts: unmodified original chain instructions only (zero duplicate SSA defs!)
+    //   suffix: (last_ii .. len)
+    let prefix: Vec<SsaInst> = []
+    for k in 0..first_ii {
+        prefix.push(opt_hof_clone_inst(orig_bb.insts[k]))
+    }
+    let slow_dst = ssa_alloc_val(mut f)
+    let slow_insts: Vec<SsaInst> = []
+    for k in first_ii..(last_ii + 1u64) {
+        if chain_iis.contains(k) {
+            if k == last_ii {
+                slow_insts.push(opt_hof_inst_with_dst(orig_bb.insts[k], slow_dst))
+            } else {
+                slow_insts.push(opt_hof_clone_inst(orig_bb.insts[k]))
+            }
+        } else {
+            prefix.push(opt_hof_clone_inst(orig_bb.insts[k]))
+        }
+    }
+    let suffix: Vec<SsaInst> = []
+    for k in (last_ii + 1u64)..orig_bb.insts.len() {
+        suffix.push(opt_hof_clone_inst(orig_bb.insts[k]))
+    }
+
+    // Emit guard in `f.blocks[bi]`.
+    let g_val = ssa_alloc_val(mut f)
+    prefix.push(.IntrinsicCall {
+        dst: g_val,
+        intrinsic_id: SSA_INTR_ARRAY_FAST_GUARD,
+        args: [root_recv],
+        tv: bool_tv,
+    })
+    tv_map.insert(g_val, bool_tv)
+
+    let fast_entry_id = next_bb_id; next_bb_id += 1u64
+    let slow_id = next_bb_id; next_bb_id += 1u64
+    let cont_id = next_bb_id; next_bb_id += 1u64
+    let hdr_id = next_bb_id; next_bb_id += 1u64
+    let body_id = next_bb_id; next_bb_id += 1u64
+    let latch_id = next_bb_id; next_bb_id += 1u64
+    let exit_id = next_bb_id; next_bb_id += 1u64
+
+    f.blocks[bi].insts = move prefix
+    f.blocks[bi].term = .CondBr {
+        cond: g_val,
+        then_bb: fast_entry_id,
+        then_args: [],
+        else_bb: slow_id,
+        else_args: [],
+    }
+
+    // Slow path: exact unmodified original HOF chain (with fresh `slow_dst` feeding `cont_id`).
+    f.blocks.push(SsaBlock {
+        id: slow_id,
+        label: "hof_slow",
+        params: [],
+        insts: move slow_insts,
+        term: .Br { target: cont_id, args: [slow_dst] },
+        unwind_target: caller_unwind,
+    })
+
+    // Determine loop-carried state:
+    let ends_reduce = last_stage.kind == .Reduce
+    let ends_arr = last_stage.kind == .Map || last_stage.kind == .Filter
+    let has_filter_before_next = false
+    for k in 0..(chain.len() - 1u64) {
+        if chain[k].kind == .Filter { has_filter_before_next = true }
+    }
+    let track_out_idx = false
+    if has_filter_before_next {
+        for k in 1..chain.len() {
+            let tfi = mi.fn_to_idx.lookup(chain[k].cb_fn_id) ?? continue
+            let idx_param: u64 = if chain[k].kind == .Reduce { 2u64 } else { 1u64 }
+            if opt_hof_cb_uses_param(m.functions[tfi], idx_param) {
+                track_out_idx = true
+                break
+            }
+        }
+    }
+
+    // Fast entry: snapshot len, allocate result array (if map/filter) or box init (if reduce).
+    let fe_insts: Vec<SsaInst> = []
+    let len_v = ssa_alloc_val(mut f)
+    fe_insts.push(.IntrinsicCall {
+        dst: len_v,
+        intrinsic_id: SSA_INTR_ARRAY_FAST_LEN,
+        args: [root_recv],
+        tv: i32_tv,
+    })
+    tv_map.insert(len_v, i32_tv)
+    let c0_v = ssa_alloc_val(mut f)
+    fe_insts.push(.ConstI32 { dst: c0_v, val: 0 })
+    tv_map.insert(c0_v, i32_tv)
+
+    let out_arr_v: u64 = 0u64
+    let init_boxed_v: u64 = 0u64
+    let hdr_init_args: Vec<u64> = [c0_v]
+    let hdr_params: Vec<SsaBlockParam> = []
+    let i_param = ssa_alloc_val(mut f)
+    hdr_params.push(SsaBlockParam { val: i_param, ty: .I32, prov: .Proven, rc: .Unboxed })
+    tv_map.insert(i_param, i32_tv)
+
+    let acc_param: u64 = 0u64
+    if ends_reduce {
+        let raw_init = last_stage.init_val ?? c0_v
+        init_boxed_v = opt_hof_coerce_arg(mut f, mut fe_insts, mut tv_map, raw_init, dyn_tv)
+        acc_param = ssa_alloc_val(mut f)
+        hdr_params.push(SsaBlockParam { val: acc_param, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+        tv_map.insert(acc_param, dyn_tv)
+        hdr_init_args.push(init_boxed_v)
+    } else if ends_arr {
+        out_arr_v = ssa_alloc_val(mut f)
+        fe_insts.push(.ArrayNew { dst: out_arr_v, elem: .Dynamic, init_cap: 0u64, tier: .QuickJsHeap })
+        tv_map.insert(out_arr_v, opt_hof_arr_dyn_tv())
+    }
+
+    let out_idx_param: u64 = 0u64
+    if track_out_idx {
+        let c0_oid = ssa_alloc_val(mut f)
+        fe_insts.push(.ConstI32 { dst: c0_oid, val: 0 })
+        tv_map.insert(c0_oid, i32_tv)
+        out_idx_param = ssa_alloc_val(mut f)
+        hdr_params.push(SsaBlockParam { val: out_idx_param, ty: .I32, prov: .Proven, rc: .Unboxed })
+        tv_map.insert(out_idx_param, i32_tv)
+        hdr_init_args.push(c0_oid)
+    }
+
+    f.blocks.push(SsaBlock {
+        id: fast_entry_id,
+        label: "hof_fast_entry",
+        params: [],
+        insts: move fe_insts,
+        term: .Br { target: hdr_id, args: move hdr_init_args },
+        unwind_target: caller_unwind,
+    })
+
+    // Loop header: mandatory CheckInterrupt (P2) + i < len.
+    let cmp_v = ssa_alloc_val(mut f)
+    f.blocks.push(SsaBlock {
+        id: hdr_id,
+        label: "hof_hdr",
+        params: move hdr_params,
+        insts: [
+            .CheckInterrupt,
+            .BinOp { dst: cmp_v, op: .Lt, lhs: i_param, rhs: len_v, tv: bool_tv },
+        ],
+        term: .CondBr {
+            cond: cmp_v,
+            then_bb: body_id,
+            then_args: [],
+            else_bb: exit_id,
+            else_args: [],
+        },
+        unwind_target: caller_unwind,
+    })
+
+    // Latch block: receives (maybe_updated_acc, maybe_updated_out_idx), increments i, loops back.
+    let latch_params: Vec<SsaBlockParam> = []
+    let latch_back_args: Vec<u64> = []
+    let ni_v = ssa_alloc_val(mut f)
+    let c1_v = ssa_alloc_val(mut f)
+    let l_acc_p: u64 = 0u64
+    let l_oid_p: u64 = 0u64
+    latch_back_args.push(ni_v)
+    if ends_reduce {
+        l_acc_p = ssa_alloc_val(mut f)
+        latch_params.push(SsaBlockParam { val: l_acc_p, ty: .Dynamic, prov: .Dynamic, rc: .Owned })
+        latch_back_args.push(l_acc_p)
+    }
+    if track_out_idx {
+        l_oid_p = ssa_alloc_val(mut f)
+        latch_params.push(SsaBlockParam { val: l_oid_p, ty: .I32, prov: .Proven, rc: .Unboxed })
+        latch_back_args.push(l_oid_p)
+    }
+    f.blocks.push(SsaBlock {
+        id: latch_id,
+        label: "hof_latch",
+        params: move latch_params,
+        insts: [
+            .ConstI32 { dst: c1_v, val: 1 },
+            .BinOp { dst: ni_v, op: .Add, lhs: i_param, rhs: c1_v, tv: i32_tv },
+        ],
+        term: .Br { target: hdr_id, args: move latch_back_args },
+        unwind_target: caller_unwind,
+    })
+
+    // Skip-to-latch args (when a filter rejects the element — acc and out_idx stay unchanged).
+    let skip_latch_args: Vec<u64> = []
+    if ends_reduce { skip_latch_args.push(acc_param) }
+    if track_out_idx { skip_latch_args.push(out_idx_param) }
+
+    // Loop body: load elem via SSA_INTR_ARRAY_FAST_GET, then chain stages inline!
+    let elem_v = ssa_alloc_val(mut f)
+    let cur_bb_id = body_id
+    let cur_insts: Vec<SsaInst> = [
+        .IntrinsicCall {
+            dst: elem_v,
+            intrinsic_id: SSA_INTR_ARRAY_FAST_GET,
+            args: [root_recv, i_param],
+            tv: dyn_tv,
+        },
+    ]
+    tv_map.insert(elem_v, dyn_tv)
+    let cur_val = elem_v
+    let cur_idx_val = i_param
+    let cur_has_filter = false
+
+    for si in 0..chain.len() {
+        let st = chain[si]
+        let tfi = mi.fn_to_idx.lookup(st.cb_fn_id) ?? return (next_bb_id, false)
+        let callee = m.functions[tfi]
+        let is_last = si + 1u64 == chain.len()
+        let stage_idx_arg = if cur_has_filter && track_out_idx { out_idx_param } else { cur_idx_val }
+
+        match st.kind {
+            .Map => {
+                let raw_args: Vec<u64> = if si == 0u64 { [cur_val, stage_idx_arg, root_recv] } else { [cur_val, stage_idx_arg] }
+                let after_id = next_bb_id; next_bb_id += 1u64
+                let mapped_p = ssa_alloc_val(mut f)
+                let (tramp_id, nbb, prep) = opt_hof_splice_cb_blocks(
+                    m, mi, mut f, mut tv_map, callee, raw_args, st.cb_captures,
+                    after_id, true, caller_unwind, next_bb_id,
+                )
+                next_bb_id = nbb
+                for pi in prep { cur_insts.push(opt_hof_clone_inst(pi)) }
+                f.blocks.push(SsaBlock {
+                    id: cur_bb_id,
+                    label: "hof_stage",
+                    params: [],
+                    insts: move cur_insts,
+                    term: .Br { target: tramp_id, args: [] },
+                    unwind_target: caller_unwind,
+                })
+                tv_map.insert(mapped_p, dyn_tv)
+                cur_bb_id = after_id
+                cur_insts = []
+                cur_val = mapped_p
+                if is_last {
+                    let pd = ssa_alloc_val(mut f)
+                    let la: Vec<u64> = []
+                    if track_out_idx { la.push(out_idx_param) }
+                    f.blocks.push(SsaBlock {
+                        id: cur_bb_id,
+                        label: "hof_map_push",
+                        params: [SsaBlockParam { val: mapped_p, ty: .Dynamic, prov: .Dynamic, rc: .Owned }],
+                        insts: [.ArrayPush { dst: pd, arr: out_arr_v, val: cur_val }],
+                        term: .Br { target: latch_id, args: move la },
+                        unwind_target: caller_unwind,
+                    })
+                } else {
+                    // Create join block param host by opening a block with `mapped_p`.
+                    let next_stage_body = next_bb_id; next_bb_id += 1u64
+                    f.blocks.push(SsaBlock {
+                        id: cur_bb_id,
+                        label: "hof_map_out",
+                        params: [SsaBlockParam { val: mapped_p, ty: .Dynamic, prov: .Dynamic, rc: .Owned }],
+                        insts: [],
+                        term: .Br { target: next_stage_body, args: [] },
+                        unwind_target: caller_unwind,
+                    })
+                    cur_bb_id = next_stage_body
+                    cur_insts = []
+                }
+            },
+            .Filter => {
+                let raw_args: Vec<u64> = if si == 0u64 { [cur_val, stage_idx_arg, root_recv] } else { [cur_val, stage_idx_arg] }
+                let test_id = next_bb_id; next_bb_id += 1u64
+                let keep_id = next_bb_id; next_bb_id += 1u64
+                let pred_p = ssa_alloc_val(mut f)
+                let (tramp_id, nbb, prep) = opt_hof_splice_cb_blocks(
+                    m, mi, mut f, mut tv_map, callee, raw_args, st.cb_captures,
+                    test_id, true, caller_unwind, next_bb_id,
+                )
+                next_bb_id = nbb
+                for pi in prep { cur_insts.push(opt_hof_clone_inst(pi)) }
+                f.blocks.push(SsaBlock {
+                    id: cur_bb_id,
+                    label: "hof_flt_call",
+                    params: [],
+                    insts: move cur_insts,
+                    term: .Br { target: tramp_id, args: [] },
+                    unwind_target: caller_unwind,
+                })
+                tv_map.insert(pred_p, dyn_tv)
+                let truthy_v = ssa_alloc_val(mut f)
+                f.blocks.push(SsaBlock {
+                    id: test_id,
+                    label: "hof_flt_chk",
+                    params: [SsaBlockParam { val: pred_p, ty: .Dynamic, prov: .Dynamic, rc: .Owned }],
+                    insts: [.TypeGuard { dst: truthy_v, src: pred_p, kind: .IsTruthy }],
+                    term: .CondBr {
+                        cond: truthy_v,
+                        then_bb: keep_id,
+                        then_args: [],
+                        else_bb: latch_id,
+                        else_args: skip_latch_args.clone(),
+                    },
+                    unwind_target: caller_unwind,
+                })
+                cur_has_filter = true
+                cur_bb_id = keep_id
+                cur_insts = []
+                if is_last {
+                    let pd = ssa_alloc_val(mut f)
+                    let la: Vec<u64> = []
+                    if track_out_idx { la.push(out_idx_param) }
+                    f.blocks.push(SsaBlock {
+                        id: cur_bb_id,
+                        label: "hof_flt_push",
+                        params: [],
+                        insts: [.ArrayPush { dst: pd, arr: out_arr_v, val: cur_val }],
+                        term: .Br { target: latch_id, args: move la },
+                        unwind_target: caller_unwind,
+                    })
+                }
+            },
+            .Reduce => {
+                let raw_args: Vec<u64> = if si == 0u64 { [acc_param, cur_val, stage_idx_arg, root_recv] } else { [acc_param, cur_val, stage_idx_arg] }
+                let after_id = next_bb_id; next_bb_id += 1u64
+                let new_acc_p = ssa_alloc_val(mut f)
+                let (tramp_id, nbb, prep) = opt_hof_splice_cb_blocks(
+                    m, mi, mut f, mut tv_map, callee, raw_args, st.cb_captures,
+                    after_id, true, caller_unwind, next_bb_id,
+                )
+                next_bb_id = nbb
+                for pi in prep { cur_insts.push(opt_hof_clone_inst(pi)) }
+                f.blocks.push(SsaBlock {
+                    id: cur_bb_id,
+                    label: "hof_red_call",
+                    params: [],
+                    insts: move cur_insts,
+                    term: .Br { target: tramp_id, args: [] },
+                    unwind_target: caller_unwind,
+                })
+                tv_map.insert(new_acc_p, dyn_tv)
+                let after_insts: Vec<SsaInst> = []
+                let la: Vec<u64> = [new_acc_p]
+                if track_out_idx {
+                    let c1_o = ssa_alloc_val(mut f)
+                    let next_oid = ssa_alloc_val(mut f)
+                    after_insts.push(.ConstI32 { dst: c1_o, val: 1 })
+                    after_insts.push(.BinOp { dst: next_oid, op: .Add, lhs: out_idx_param, rhs: c1_o, tv: i32_tv })
+                    la.push(next_oid)
+                }
+                f.blocks.push(SsaBlock {
+                    id: after_id,
+                    label: "hof_red_done",
+                    params: [SsaBlockParam { val: new_acc_p, ty: .Dynamic, prov: .Dynamic, rc: .Owned }],
+                    insts: move after_insts,
+                    term: .Br { target: latch_id, args: move la },
+                    unwind_target: caller_unwind,
+                })
+                cur_insts = []
+            },
+            .ForEach => {
+                let raw_args: Vec<u64> = if si == 0u64 { [cur_val, stage_idx_arg, root_recv] } else { [cur_val, stage_idx_arg] }
+                let after_id = next_bb_id; next_bb_id += 1u64
+                let (tramp_id, nbb, prep) = opt_hof_splice_cb_blocks(
+                    m, mi, mut f, mut tv_map, callee, raw_args, st.cb_captures,
+                    after_id, false, caller_unwind, next_bb_id,
+                )
+                next_bb_id = nbb
+                for pi in prep { cur_insts.push(opt_hof_clone_inst(pi)) }
+                f.blocks.push(SsaBlock {
+                    id: cur_bb_id,
+                    label: "hof_fe_call",
+                    params: [],
+                    insts: move cur_insts,
+                    term: .Br { target: tramp_id, args: [] },
+                    unwind_target: caller_unwind,
+                })
+                let la: Vec<u64> = []
+                if track_out_idx { la.push(out_idx_param) }
+                f.blocks.push(SsaBlock {
+                    id: after_id,
+                    label: "hof_fe_done",
+                    params: [],
+                    insts: [],
+                    term: .Br { target: latch_id, args: move la },
+                    unwind_target: caller_unwind,
+                })
+                cur_insts = []
+            },
+        }
+        stats.callbacks_inlined += 1u64
+    }
+
+    // Exit block: coerce loop result to `final_tv` and branch to `cont_id`.
+    let exit_insts: Vec<SsaInst> = []
+    let raw_exit: u64 = if ends_reduce {
+        acc_param
+    } else if ends_arr {
+        out_arr_v
+    } else {
+        let uv = ssa_alloc_val(mut f)
+        exit_insts.push(.ConstUndef { dst: uv })
+        tv_map.insert(uv, opt_hof_undef_tv())
+        uv
+    }
+    let exit_val = opt_hof_coerce_arg(mut f, mut exit_insts, mut tv_map, raw_exit, final_tv)
+    f.blocks.push(SsaBlock {
+        id: exit_id,
+        label: "hof_exit",
+        params: [],
+        insts: move exit_insts,
+        term: .Br { target: cont_id, args: [exit_val] },
+        unwind_target: caller_unwind,
+    })
+
+    // Continuation block receiving `final_dst`.
+    f.blocks.push(SsaBlock {
+        id: cont_id,
+        label: "hof_cont",
+        params: [SsaBlockParam { val: final_dst, ty: final_tv.ty, prov: final_tv.prov, rc: final_tv.rc }],
+        insts: move suffix,
+        term: orig_bb.term,
+        unwind_target: caller_unwind,
+    })
+
+    if chain.len() >= 2u64 {
+        stats.chains_fused += 1u64
+        stats.stages_fused += chain.len()
+    } else {
+        stats.single_loops_lowered += 1u64
+    }
+    (next_bb_id, true)
+}
+
+// ---- Dead closure sweep (for closures whose only remaining use was eliminated) ----
+
+priv fn opt_hof_sweep_dead_closures(mut f: SsaFunc, mut stats: OptHofFuseStats) {
+    let used: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses { used.insert(u) }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses { used.insert(u) }
+    }
+    for bi in 0..f.blocks.len() {
+        let new_insts: Vec<SsaInst> = []
+        let chg = false
+        for inst in f.blocks[bi].insts {
+            if inst is .MakeClosure { dst, .. } && !used.contains(dst) {
+                stats.closures_elided += 1u64
+                chg = true
+                continue
+            }
+            new_insts.push(opt_hof_clone_inst(inst))
+        }
+        if chg {
+            f.blocks[bi].insts = move new_insts
+        }
+    }
+}
+
+/// Run Array HOF SSA-loop lowering, callback inlining, and pure `map`/`filter`/`reduce`
+/// deforestation/fusion across `m`. Preserves `verify_ssa_module(out).is_empty()`.
+pub fn opt_hof_fuse_module(m: SsaModule) -> (SsaModule, OptHofFuseStats) {
+    let out = opt_hof_clone_module(m)
+    let stats = opt_hof_fuse_empty_stats()
+    let mi = opt_hof_build_mod_info(out)
+
+    for fi in 0..out.functions.len() {
+        opt_hof_ensure_next_val(mut out.functions[fi])
+        let next_bb_id = opt_hof_next_bb_id(out.functions[fi])
+        let skip_calls: Set<u64> = Set.new()
+        let fn_changed = false
+        let bi: u64 = 0u64
+        while bi < out.functions[fi].blocks.len() {
+            let f_snap = opt_hof_clone_func(out.functions[fi])
+            let tc = opt_hof_build_trace_ctx(f_snap)
+            let cfg = opt_cfg_build(f_snap)
+            match opt_hof_find_first_chain(out, f_snap, tc, mi, bi, cfg, skip_calls, mut stats) {
+                .Some(chain) => {
+                    // Remember original call index in `slow_bb` won't be re-scanned since
+                    // we track `slow_bb` by adding its block/inst keys (and never re-visiting
+                    // newly generated `hof_*` blocks).
+                    let old_len = f_snap.blocks.len()
+                    let (nbb, ok) = opt_hof_lower_chain(
+                        out, mi, mut f_snap, bi, chain, next_bb_id, mut stats,
+                    )
+                    next_bb_id = nbb
+                    if ok {
+                        out.functions[fi] = move f_snap
+                        fn_changed = true
+                        for nbi in old_len..out.functions[fi].blocks.len() {
+                            if out.functions[fi].blocks[nbi].label != "hof_cont" {
+                                for nii in 0..out.functions[fi].blocks[nbi].insts.len() {
+                                    skip_calls.insert((nbi << 32) | (nii & 0xFFFFFFFFu64))
+                                }
+                            }
+                        }
+                    } else {
+                        for st in chain {
+                            skip_calls.insert((bi << 32) | (st.call_ii & 0xFFFFFFFFu64))
+                        }
+                    }
+                },
+                .None => {},
+            }
+            bi += 1u64
+        }
+        if fn_changed {
+            opt_hof_sweep_dead_closures(mut out.functions[fi], mut stats)
+        }
+    }
+
+    (move out, stats)
+}
