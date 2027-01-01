@@ -507,3 +507,574 @@ fn opt_col_lower_arena_web_collections(
     }
     f.next_val = next_val
 }
+
+// ---- Pass 4: Tier-2 packed unboxed JamArena structs (`NewAotObject`) ----
+
+fn opt_col_module_has_heap_aot_obj(m: SsaModule) -> bool {
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .NewAotObject { tier: .QuickJsHeap, .. } {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_col_has_suspend_or_eval(f: SsaFunc) -> bool {
+    if f.is_async || f.is_generator { return true }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } | .EvalDynamic { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_col_shape_field_tv(kind_tag: u8) -> Option<SsaTypedVal> {
+    match kind_tag {
+        0u8 => .Some(SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }),
+        1u8 => .Some(SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }),
+        2u8 => .Some(SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }),
+        3u8 => .Some(SsaTypedVal { ty: .Str, prov: .Proven, rc: .Unboxed }),
+        4u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
+        5u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
+        _ => .None,
+    }
+}
+
+priv fn opt_col_obj_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>, Vec<u64>) {
+    let aliases: Set<u64> = Set.new()
+    let alias_list: Vec<u64> = [obj_dst]
+    aliases.insert(obj_dst)
+    let expected: SsaType = .Shape { shape_id }
+    let changed = true
+    while changed {
+        changed = false
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .Narrow { dst, src, guard, tv } {
+                    if guard is .None && tv.prov == .Proven && tv.ty == expected
+                        && aliases.contains(src) && !aliases.contains(dst)
+                    {
+                        aliases.insert(dst)
+                        alias_list.push(dst)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    (move aliases, move alias_list)
+}
+
+fn opt_col_lower_arena_objects(
+    m: SsaModule,
+    mut f: SsaFunc,
+    esc_db: EscapeDb,
+    mut stats: OptCollectionsStats,
+) {
+    if opt_col_has_suspend_or_eval(f) { return }
+    let cands: Vec<(u64, u64, u64, u64)> = [] // (def_bi, def_ii, dst, shape_id)
+    for bi in 0u64..f.blocks.len() {
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .NewAotObject { dst, shape_id, tier: .QuickJsHeap } {
+                if shape_id >= m.shapes.len() || m.shapes[shape_id].byte_size == 0u32 { continue }
+                let ainfo = match opt_col_lookup_esc_alloc(esc_db, f.id, dst) {
+                    .Some(ai) => ai,
+                    .None => continue,
+                }
+                if ainfo.state != .NoEscape && ainfo.state != .ArgEscape { continue }
+                cands.push((bi, ii, dst, shape_id))
+            }
+        }
+    }
+    if cands.is_empty() { return }
+
+    let cfg: Option<OptCfg> = .None
+    let next_val = f.next_val
+    for b in f.blocks {
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) && d >= next_val { next_val = d + 1u64 }
+        }
+    }
+
+    for (def_bi, def_ii, obj_dst, shape_id) in cands {
+        let sh = m.shapes[shape_id]
+        let nfields = sh.fields.len()
+        let layout_ok = for fd in sh.fields {
+            if fd.kind_tag > 5u8 { break false }
+        } else { true }
+        if !layout_ok { continue }
+
+        let (aliases, alias_list) = opt_col_obj_alias_set(f, obj_dst, shape_id)
+        let pure_ok = true
+        let field_ops: u64 = 0u64
+        let mat_sites: Vec<(u64, u64)> = [] // (bi, ii) of conditional boundary uses
+        let mat_term_ok = true
+        let def_written: Set<u32> = Set.new()
+
+        for ii in (def_ii + 1u64)..f.blocks[def_bi].insts.len() {
+            if f.blocks[def_bi].insts[ii] is .FieldSet { obj, shape_id: fsid, field_idx, .. } {
+                if aliases.contains(obj) && fsid == shape_id {
+                    def_written.insert(field_idx)
+                }
+            }
+        }
+
+        for bi in 0u64..f.blocks.len() {
+            let b = f.blocks[bi]
+            for ii in 0u64..b.insts.len() {
+                let inst = b.insts[ii]
+                match inst {
+                    .FieldGet { obj, shape_id: fsid, field_idx, .. } if aliases.contains(obj) => {
+                        if fsid != shape_id || field_idx.to_u64() >= nfields {
+                            pure_ok = false
+                            mat_term_ok = false
+                        } else {
+                            field_ops += 1u64
+                        }
+                    },
+                    .FieldSet { obj, shape_id: fsid, field_idx, val } => {
+                        if aliases.contains(val) {
+                            pure_ok = false
+                            mat_term_ok = false
+                        } else if aliases.contains(obj) {
+                            if fsid != shape_id || field_idx.to_u64() >= nfields {
+                                pure_ok = false
+                                mat_term_ok = false
+                            } else {
+                                field_ops += 1u64
+                            }
+                        }
+                    },
+                    .Narrow { src, guard, tv, .. } if aliases.contains(src) => {
+                        let exp: SsaType = .Shape { shape_id }
+                        if !(guard is .None && tv.prov == .Proven && tv.ty == exp) {
+                            pure_ok = false
+                            mat_term_ok = false
+                        }
+                    },
+                    .RcDup { src, .. } | .RcFree { src } if aliases.contains(src) => {
+                        pure_ok = false
+                        mat_term_ok = false
+                    },
+                    _ => {
+                        let uses: Vec<u64> = []
+                        ssa_inst_uses(inst, mut uses)
+                        let hits = for u in uses {
+                            if aliases.contains(u) { break true }
+                        } else { false }
+                        if hits {
+                            pure_ok = false
+                            // Only allow lazy materialization in a strictly conditional branch block.
+                            if bi == def_bi || !mat_term_ok {
+                                mat_term_ok = false
+                            } else {
+                                mat_sites.push((bi, ii))
+                            }
+                        }
+                    },
+                }
+            }
+            let tuses: Vec<u64> = []
+            ssa_term_uses(b.term, mut tuses)
+            let thit = for u in tuses {
+                if aliases.contains(u) { break true }
+            } else { false }
+            if thit {
+                pure_ok = false
+                if b.term is .Ret { val: .Some(rv) } && aliases.contains(rv) && bi != def_bi {
+                    // Sentinel ii == len means materialize right before terminator.
+                    mat_sites.push((bi, b.insts.len()))
+                } else {
+                    mat_term_ok = false
+                }
+            }
+        }
+
+        if pure_ok && field_ops > 0u64 {
+            f.blocks[def_bi].insts[def_ii] = .NewAotObject { dst: obj_dst, shape_id, tier: .RequestArena }
+            stats.objects_tiered_arena += 1u64
+            continue
+        }
+
+        // Lazy materialization: only when all fields are definitely initialized in def_bi,
+        // there is hot field traffic, and exactly 1 conditional boundary block outside any loop.
+        if !pure_ok && mat_term_ok && field_ops > 0u64 && mat_sites.len() == 1u64
+            && def_written.len() == nfields && nfields <= 8u64
+        {
+            let all_plain = for fd in sh.fields {
+                if fd.kind_tag == 5u8 { break false }
+            } else { true }
+            if !all_plain { continue }
+            let (mbi, mii) = mat_sites[0]
+            let c = match cfg {
+                .Some(cc) => cc,
+                .None => {
+                    let cc = opt_cfg_build(f)
+                    cfg = .Some(cc.clone())
+                    cc
+                },
+            }
+            // Reject if mbi is unreachable, doesn't have def_bi as strict dom, or is a loop header/latch.
+            if !c.reachable[mbi] || !opt_cfg_sdom_has(c, mbi, def_bi) || !c.exc_preds[mbi].is_empty() {
+                continue
+            }
+            let in_cycle = for s in c.succs[mbi] {
+                if opt_cfg_dom_has(c, mbi, s) { break true }
+            } else { false }
+            if in_cycle { continue }
+            // Require def_bi to terminate with a CondBr so mbi is strictly conditional.
+            if !(f.blocks[def_bi].term is .CondBr { .. }) { continue }
+
+            let mat_insts: Vec<SsaInst> = []
+            let heap_obj = next_val; next_val += 1u64
+            mat_insts.push(.NewAotObject { dst: heap_obj, shape_id, tier: .QuickJsHeap })
+            for fi in 0u64..nfields {
+                let ftv = opt_col_shape_field_tv(sh.fields[fi].kind_tag) ?? {
+                    mat_term_ok = false
+                    break
+                }
+                let fv = next_val; next_val += 1u64
+                mat_insts.push(.FieldGet { dst: fv, obj: obj_dst, shape_id, field_idx: fi.to_u32(), tv: ftv })
+                mat_insts.push(.FieldSet { obj: heap_obj, shape_id, field_idx: fi.to_u32(), val: fv })
+            }
+            if !mat_term_ok { continue }
+
+            let subst: Map<u64, u64> = Map.new()
+            for al in alias_list { subst.insert(al, heap_obj) }
+            let empty_n: Map<u64, u64> = Map.new()
+            let empty_bb: Map<u64, u64> = Map.new()
+            let rebuilt: Vec<SsaInst> = []
+            for pi in 0u64..mii {
+                rebuilt.push(f.blocks[mbi].insts[pi].clone())
+            }
+            for mi in mat_insts {
+                rebuilt.push(mi.clone())
+            }
+            if mii < f.blocks[mbi].insts.len() {
+                rebuilt.push(opt_remap_inst(f.blocks[mbi].insts[mii], subst, empty_n, .None, 0u64))
+                for si in (mii + 1u64)..f.blocks[mbi].insts.len() {
+                    rebuilt.push(f.blocks[mbi].insts[si].clone())
+                }
+            } else {
+                f.blocks[mbi].term = opt_remap_term(f.blocks[mbi].term, subst, empty_n, empty_bb, false)
+            }
+            f.blocks[mbi].insts = move rebuilt
+            f.blocks[def_bi].insts[def_ii] = .NewAotObject { dst: obj_dst, shape_id, tier: .RequestArena }
+            stats.objects_tiered_arena += 1u64
+        }
+    }
+    f.next_val = next_val
+}
+
+// ---- Pass 5: Guarded `for..of` iterator elimination on `.Array` receivers ----
+
+fn opt_col_module_has_iter_init(m: SsaModule) -> bool {
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .IterInit { is_async: false, .. } { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_col_val_use_count(f: SsaFunc, target: u64) -> u64 {
+    let n: u64 = 0u64
+    for b in f.blocks {
+        for inst in b.insts {
+            let uses: Vec<u64> = []
+            ssa_inst_uses(inst, mut uses)
+            for u in uses {
+                if u == target { n += 1u64 }
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if u == target { n += 1u64 }
+        }
+    }
+    n
+}
+
+priv fn opt_col_slot_counts(f: SsaFunc, target_slot: u64) -> (u64, u64) {
+    let loads: u64 = 0u64
+    let stores: u64 = 0u64
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .LoadLocal { slot, .. } && slot == target_slot { loads += 1u64 }
+            if inst is .StoreLocal { slot, .. } && slot == target_slot { stores += 1u64 }
+        }
+    }
+    (loads, stores)
+}
+
+priv fn opt_col_rewrite_edge_args(
+    mut term: SsaTerm,
+    hdr_bb_id: u64,
+    pre_bb_id: u64,
+    cur_bb_id: u64,
+    idx_init: u64,
+    idx_next: u64,
+) {
+    let arg = if cur_bb_id == pre_bb_id { idx_init } else { idx_next }
+    match term {
+        .Br { target, args } if target == hdr_bb_id => {
+            let next = args.clone()
+            next.push(arg)
+            term = .Br { target, args: move next }
+        },
+        .CondBr { cond, then_bb, then_args, else_bb, else_args } => {
+            let ta = then_args.clone()
+            let ea = else_args.clone()
+            if then_bb == hdr_bb_id { ta.push(arg) }
+            if else_bb == hdr_bb_id { ea.push(arg) }
+            term = .CondBr { cond, then_bb, then_args: move ta, else_bb, else_args: move ea }
+        },
+        .Switch { val, cases, default_bb, default_args } => {
+            let ncases: Vec<SsaSwitchCase> = []
+            for sc in cases {
+                let ca = sc.args.clone()
+                if sc.target == hdr_bb_id { ca.push(arg) }
+                ncases.push(SsaSwitchCase { val: sc.val, target: sc.target, args: move ca })
+            }
+            let da = default_args.clone()
+            if default_bb == hdr_bb_id { da.push(arg) }
+            term = .Switch { val, cases: move ncases, default_bb, default_args: move da }
+        },
+        .Invoke { dst, fn_id, args, normal_bb, normal_args, unwind_bb, unwind_args, tv } => {
+            let na = normal_args.clone()
+            if normal_bb == hdr_bb_id { na.push(arg) }
+            term = .Invoke { dst, fn_id, args: args.clone(), normal_bb, normal_args: move na, unwind_bb, unwind_args: unwind_args.clone(), tv }
+        },
+        _ => {},
+    }
+}
+
+fn opt_col_eliminate_for_of(
+    m: SsaModule,
+    mut f: SsaFunc,
+    len_nid: u64,
+    al: AlwaysLockedBuiltins,
+    mut stats: OptCollectionsStats,
+) {
+    if opt_col_has_suspend_or_eval(f) { return }
+    let arr_proto_locked = ipa_is_builtin_always_locked(al, "Array.prototype")
+
+    let val_tv: Map<u64, SsaTypedVal> = Map.new()
+    let arena_arrays: Set<u64> = Set.new()
+    let next_val = f.next_val
+    for b in f.blocks {
+        for p in b.params {
+            if p.val >= next_val { next_val = p.val + 1u64 }
+            val_tv.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                if d >= next_val { next_val = d + 1u64 }
+                val_tv.insert(d, ssa_inst_typed_val(inst))
+            }
+            if inst is .ArrayNew { dst, tier: .RequestArena, .. } {
+                arena_arrays.insert(dst)
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            if dst >= next_val { next_val = dst + 1u64 }
+            val_tv.insert(dst, tv)
+        }
+    }
+
+    let cfg = opt_cfg_build(f)
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+    let i32_tv = SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }
+    let bool_tv = SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }
+
+    for pre_bi in 0u64..f.blocks.len() {
+        let pre_term = f.blocks[pre_bi].term
+        let hdr_bb_id = match pre_term {
+            .Br { target, args } if args.is_empty() => target,
+            _ => continue,
+        }
+        let hdr_bi = match cfg.bb_idx.lookup(hdr_bb_id) {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        if hdr_bi == pre_bi || !f.blocks[hdr_bi].params.is_empty() || !cfg.exc_preds[hdr_bi].is_empty() {
+            continue
+        }
+
+        // Find IterInit { is_async: false } at the end of pre_bi (optionally followed by StoreLocal).
+        let plen = f.blocks[pre_bi].insts.len()
+        if plen == 0u64 { continue }
+        let iter_ii: u64 = plen
+        let iter_slot: Option<u64> = .None
+        let iter_store_ii: Option<u64> = .None
+        if plen >= 2u64 {
+            if f.blocks[pre_bi].insts[plen - 1u64] is .StoreLocal { slot, src } {
+                if f.blocks[pre_bi].insts[plen - 2u64] is .IterInit { dst, is_async: false, .. } && dst == src {
+                    iter_ii = plen - 2u64
+                    iter_store_ii = .Some(plen - 1u64)
+                    iter_slot = .Some(slot)
+                }
+            }
+        }
+        if iter_ii == plen {
+            if f.blocks[pre_bi].insts[plen - 1u64] is .IterInit { is_async: false, .. } {
+                iter_ii = plen - 1u64
+            }
+        }
+        if iter_ii == plen { continue }
+        let (iter_val, iterable) = match f.blocks[pre_bi].insts[iter_ii] {
+            .IterInit { dst, src, is_async: false } => (dst, src),
+            _ => continue,
+        }
+
+        // Receiver must be a proven RequestArena Array OR a proven boxed Array under AlwaysLockedBuiltins.
+        let is_arena = arena_arrays.contains(iterable)
+        let itv = val_tv.lookup(iterable) ?? dyn_tv
+        if !is_arena {
+            if !(arr_proto_locked && itv.prov == .Proven && itv.ty is .Array { .. }) {
+                continue
+            }
+        }
+
+        // Match header block pattern: [CheckInterrupt], [LoadLocal(iter_slot)], IterNext, IcGet("done"), TypeGuard(.IsTruthy), CondBr.
+        let hinsts = f.blocks[hdr_bi].insts
+        let hi: u64 = 0u64
+        let has_chk = false
+        if hi < hinsts.len() && hinsts[hi] is .CheckInterrupt {
+            has_chk = true
+            hi += 1u64
+        }
+        let iter_load_val = iter_val
+        if iter_slot is .Some(sl) {
+            let (nl, ns) = opt_col_slot_counts(f, sl)
+            if nl != 1u64 || ns != 1u64 || opt_col_val_use_count(f, iter_val) != 1u64 { continue }
+            if hi >= hinsts.len() { continue }
+            if hinsts[hi] is .LoadLocal { dst, slot, .. } && slot == sl {
+                iter_load_val = dst
+                hi += 1u64
+            } else { continue }
+        }
+        if opt_col_val_use_count(f, iter_load_val) != 1u64 { continue }
+        if hi + 2u64 >= hinsts.len() { continue }
+        let raw_step = match hinsts[hi] {
+            .IterNext { dst, iter } if iter == iter_load_val => dst,
+            _ => continue,
+        }
+        hi += 1u64
+        let (done_val, done_site) = match hinsts[hi] {
+            .IcGet { dst, site_id, obj, name_id, .. } if obj == raw_step && name_id < m.strings.len() && m.strings[name_id] == "done" => (dst, site_id),
+            _ => continue,
+        }
+        hi += 1u64
+        let is_done = match hinsts[hi] {
+            .TypeGuard { dst, src, kind: .IsTruthy } if src == done_val => dst,
+            _ => continue,
+        }
+        hi += 1u64
+        if hi != hinsts.len() { continue }
+
+        let (exit_bb_id, body_bb_id) = match f.blocks[hdr_bi].term {
+            .CondBr { cond, then_bb, then_args, else_bb, else_args }
+                if cond == is_done && then_args.is_empty() && else_args.is_empty() => (then_bb, else_bb),
+            _ => continue,
+        }
+        let body_bi = match cfg.bb_idx.lookup(body_bb_id) {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        if body_bi == pre_bi || body_bi == hdr_bi || f.blocks[body_bi].insts.is_empty() { continue }
+        let (bound_v, val_site, bound_tv) = match f.blocks[body_bi].insts[0] {
+            .IcGet { dst, site_id, obj, name_id, tv }
+                if obj == raw_step && name_id < m.strings.len() && m.strings[name_id] == "value" => (dst, site_id, tv),
+            _ => continue,
+        }
+
+        // Verify raw_step, done_val, and is_done have no extra uses.
+        if opt_col_val_use_count(f, raw_step) != 2u64
+            || opt_col_val_use_count(f, done_val) != 1u64
+            || opt_col_val_use_count(f, is_done) != 1u64
+        {
+            continue
+        }
+
+        // Verify every predecessor of hdr_bi is either pre_bi or dominated by body_bi.
+        if !cfg.exc_preds[hdr_bi].is_empty() { continue }
+        let preds_ok = for pbi in cfg.norm_preds[hdr_bi] {
+            if pbi != pre_bi && !opt_cfg_dom_has(cfg, pbi, body_bi) { break false }
+        } else { true }
+        if !preds_ok { continue }
+
+        // Rewrite into indexed i32 loop (preserving CheckInterrupt (P2)!).
+        let idx_init = next_val; next_val += 1u64
+        let idx_param = next_val; next_val += 1u64
+        let len_val = next_val; next_val += 1u64
+        let cond_val = next_val; next_val += 1u64
+        let one_val = next_val; next_val += 1u64
+        let idx_next = next_val; next_val += 1u64
+
+        // 1. Preheader: replace IterInit (+ optional StoreLocal) with ConstI32 0.
+        let new_pre: Vec<SsaInst> = []
+        for ii in 0u64..f.blocks[pre_bi].insts.len() {
+            if ii == iter_ii {
+                new_pre.push(.ConstI32 { dst: idx_init, val: 0 })
+            } else if iter_store_ii is .Some(si) && ii == si {
+                // dropped
+            } else {
+                new_pre.push(f.blocks[pre_bi].insts[ii].clone())
+            }
+        }
+        f.blocks[pre_bi].insts = move new_pre
+
+        // 2. Header: always preserve CheckInterrupt (P2 preemption guard), add idx param, test idx < len.
+        let _ = has_chk
+        let new_hdr: Vec<SsaInst> = [.CheckInterrupt]
+        let loop_cond = cond_val
+        if is_arena {
+            new_hdr.push(.ArrayLen { dst: len_val, arr: iterable, tv: i32_tv })
+            new_hdr.push(.BinOp { dst: cond_val, op: .Lt, lhs: idx_param, rhs: len_val, tv: bool_tv })
+        } else {
+            new_hdr.push(.IcGet { dst: len_val, site_id: done_site, obj: iterable, name_id: len_nid, tv: dyn_tv })
+            let cmp_v = next_val; next_val += 1u64
+            new_hdr.push(.BinOp { dst: cmp_v, op: .Lt, lhs: idx_param, rhs: len_val, tv: dyn_tv })
+            new_hdr.push(.TypeGuard { dst: cond_val, src: cmp_v, kind: .IsTruthy })
+        }
+        f.blocks[hdr_bi].params.push(SsaBlockParam { val: idx_param, ty: .I32, prov: .Proven, rc: .Unboxed })
+        f.blocks[hdr_bi].insts = move new_hdr
+        f.blocks[hdr_bi].term = .CondBr { cond: loop_cond, then_bb: body_bb_id, then_args: [], else_bb: exit_bb_id, else_args: [] }
+
+        // 3. Body: replace IcGet("value") with ArrayGet/IcGetElem and compute idx_next before user code.
+        let new_body: Vec<SsaInst> = []
+        if is_arena {
+            new_body.push(.ArrayGet { dst: bound_v, arr: iterable, idx: idx_param, tv: bound_tv })
+        } else {
+            new_body.push(.IcGetElem { dst: bound_v, site_id: val_site, obj: iterable, key: idx_param, tv: bound_tv })
+        }
+        new_body.push(.ConstI32 { dst: one_val, val: 1 })
+        new_body.push(.BinOp { dst: idx_next, op: .Add, lhs: idx_param, rhs: one_val, tv: i32_tv })
+        for ii in 1u64..f.blocks[body_bi].insts.len() {
+            new_body.push(f.blocks[body_bi].insts[ii].clone())
+        }
+        f.blocks[body_bi].insts = move new_body
+
+        // 4. Thread idx_init (from preheader) and idx_next (from back-edges) to hdr_bb.
+        let pre_bb_id = f.blocks[pre_bi].id
+        for pbi in cfg.norm_preds[hdr_bi] {
+            let pbb_id = f.blocks[pbi].id
+            opt_col_rewrite_edge_args(mut f.blocks[pbi].term, hdr_bb_id, pre_bb_id, pbb_id, idx_init, idx_next)
+        }
+        stats.for_of_loops_eliminated += 1u64
+        // Rebuild CFG? Break after first rewrite per function to keep loop indices trivially valid.
+        break
+    }
+    f.next_val = next_val
+}

@@ -169,6 +169,14 @@ priv struct EscEdge {
     to: u64
 }
 
+@derive(Copy)
+priv struct EscFieldSlot {
+    field_idx: u32
+    node: u64
+}
+
+priv const IPA_ESC_MAX_FIELDS_PER_OBJ: u64 = 16u64
+
 priv struct EscCallSite {
     callee_fn_id: u64
     args: Vec<u64>
@@ -199,6 +207,14 @@ priv struct EscFnWork {
     ret_content_esc: u8
     ret_loaded_esc: u8
     ret_escapes_arg: Vec<u32>
+    ret_direct_args: Vec<u32>
+    ret_field_args: Vec<u64>
+    ret_store_args: Vec<u32>
+    field_map: Map<u64, u64>
+    obj_fields: Map<u64, Vec<EscFieldSlot>>
+    field_objs: Vec<u64>
+    node_shape: Map<u64, u64>
+    dyn_container: Set<u64>
     allocs: Vec<EscAllocSite>
     alias_edges: Vec<EscEdge>
     // store_edges: (container -> stored_val)
@@ -313,6 +329,56 @@ priv fn ipa_esc_ensure_slot(mut w: EscFnWork, slot: u64) -> u64 {
     let idx = ipa_esc_new_node(mut w)
     w.slot_to_idx.insert(slot, idx)
     idx
+}
+
+priv fn ipa_esc_field_key(obj: u64, field_idx: u32) -> u64 {
+    (obj << 32) | field_idx.to_u64()
+}
+
+priv fn ipa_esc_mark_dyn(mut w: EscFnWork, obj: u64) {
+    let _ = w.dyn_container.insert(obj)
+}
+
+priv fn ipa_esc_ensure_field(mut w: EscFnWork, obj: u64, field_idx: u32) -> u64 {
+    if obj >= 0xFFFFFFFFu64 || field_idx == 0xFFFFFFFFu32 || w.dyn_container.contains(obj) {
+        w.dyn_container.insert(obj)
+        return obj
+    }
+    let key = ipa_esc_field_key(obj, field_idx)
+    if w.field_map.lookup(key) is .Some(n) {
+        return n
+    }
+    let slots = w.obj_fields.lookup(obj) ?? []
+    if slots.len() >= IPA_ESC_MAX_FIELDS_PER_OBJ {
+        w.dyn_container.insert(obj)
+        return obj
+    }
+    let n = ipa_esc_new_node(mut w)
+    w.field_map.insert(key, n)
+    if slots.is_empty() {
+        w.field_objs.push(obj)
+    }
+    let next = slots.clone()
+    next.push(EscFieldSlot { field_idx, node: n })
+    w.obj_fields.insert(obj, move next)
+    n
+}
+
+priv fn ipa_esc_record_shape(mut w: EscFnWork, obj: u64, shape_id: u64) {
+    match w.node_shape.lookup(obj) {
+        .Some(prev) => {
+            if prev != shape_id {
+                let _ = w.dyn_container.insert(obj)
+            }
+        },
+        .None => w.node_shape.insert(obj, shape_id),
+    }
+}
+
+priv fn ipa_esc_is_scalar_field_tv(tv: SsaTypedVal) -> bool {
+    tv.prov == .Proven && (
+        tv.ty == .I32 || tv.ty == .F64 || tv.ty == .Bool || tv.ty == .Undefined || tv.ty == .Null
+    )
 }
 
 priv fn ipa_esc_raise_val(mut w: EscFnWork, idx: u64, rank: u8, tag: u8) -> bool {
@@ -457,17 +523,20 @@ priv fn ipa_esc_handle_intrinsic(mut w: EscFnWork, catalog: Option<IntrinsicCata
         let ridx = ipa_esc_ensure_val(mut w, args[0])
         let kidx = ipa_esc_ensure_val(mut w, args[1])
         let _ = ipa_esc_raise_val(mut w, kidx, 2u8, ESC_RSN_INTRINSIC)
+        ipa_esc_mark_dyn(mut w, ridx)
         w.load_edges.push(EscEdge { from: ridx, to: didx })
     } else if cls == 5u8 && args.len() >= 3u64 {
         let ridx = ipa_esc_ensure_val(mut w, args[0])
         let kidx = ipa_esc_ensure_val(mut w, args[1])
         let vidx = ipa_esc_ensure_val(mut w, args[2])
+        ipa_esc_mark_dyn(mut w, ridx)
         w.store_edges.push(EscEdge { from: ridx, to: kidx })
         w.store_edges.push(EscEdge { from: ridx, to: vidx })
         w.alias_edges.push(EscEdge { from: ridx, to: didx })
     } else if cls == 6u8 && args.len() >= 2u64 {
         let ridx = ipa_esc_ensure_val(mut w, args[0])
         let vidx = ipa_esc_ensure_val(mut w, args[1])
+        ipa_esc_mark_dyn(mut w, ridx)
         w.store_edges.push(EscEdge { from: ridx, to: vidx })
         w.alias_edges.push(EscEdge { from: ridx, to: didx })
     } else {
@@ -496,6 +565,14 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
         ret_content_esc: if is_ext { 2u8 } else { 0u8 },
         ret_loaded_esc: if is_ext { 2u8 } else { 0u8 },
         ret_escapes_arg: [],
+        ret_direct_args: [],
+        ret_field_args: [],
+        ret_store_args: [],
+        field_map: Map.new(),
+        obj_fields: Map.new(),
+        field_objs: [],
+        node_shape: Map.new(),
+        dyn_container: Set.new(),
         allocs: [],
         alias_edges: [],
         store_edges: [],
@@ -533,9 +610,13 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                 | .ConstF64 { dst, .. }
                 | .ConstStr { dst, .. }
                 | .TypeGuard { dst, .. }
-                | .ArrayLen { dst, .. }
-                | .DeleteProp { dst, .. } => {
+                | .ArrayLen { dst, .. } => {
                     let _ = ipa_esc_ensure_val(mut w, dst)
+                },
+                .DeleteProp { dst, obj, .. } => {
+                    let _ = ipa_esc_ensure_val(mut w, dst)
+                    let oidx = ipa_esc_ensure_val(mut w, obj)
+                    ipa_esc_mark_dyn(mut w, oidx)
                 },
                 .CheckInterrupt => {},
                 .BinOp { dst, .. } | .UnaryOp { dst, .. } => {
@@ -555,16 +636,19 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     let iidx = ipa_esc_ensure_val(mut w, init)
                     w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .Cell, shape_id: .None })
+                    ipa_esc_mark_dyn(mut w, didx)
                     w.store_edges.push(EscEdge { from: didx, to: iidx })
                 },
                 .CellGet { dst, cell, .. } => {
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     let cidx = ipa_esc_ensure_val(mut w, cell)
+                    ipa_esc_mark_dyn(mut w, cidx)
                     w.load_edges.push(EscEdge { from: cidx, to: didx })
                 },
                 .CellSet { cell, val } => {
                     let cidx = ipa_esc_ensure_val(mut w, cell)
                     let vidx = ipa_esc_ensure_val(mut w, val)
+                    ipa_esc_mark_dyn(mut w, cidx)
                     w.store_edges.push(EscEdge { from: cidx, to: vidx })
                 },
                 .ModuleGet { dst, .. } => {
@@ -587,26 +671,43 @@ priv fn ipa_esc_build_fn_work(m: SsaModule, f: SsaFunc, catalog: Option<Intrinsi
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     w.allocs.push(EscAllocSite { val_id: dst, val_idx: didx, kind: .Array, shape_id: .None })
                 },
-                .FieldGet { dst, obj, .. }
-                | .IcGet { dst, obj, .. }
+                .FieldGet { dst, obj, shape_id, field_idx, tv } => {
+                    let didx = ipa_esc_ensure_val(mut w, dst)
+                    let oidx = ipa_esc_ensure_val(mut w, obj)
+                    ipa_esc_record_shape(mut w, oidx, shape_id)
+                    if !ipa_esc_is_scalar_field_tv(tv) {
+                        let fnode = ipa_esc_ensure_field(mut w, oidx, field_idx)
+                        w.load_edges.push(EscEdge { from: fnode, to: didx })
+                    }
+                },
+                .IcGet { dst, obj, .. }
                 | .IcGetElem { dst, obj, .. }
                 | .ArrayGet { dst, arr: obj, .. } => {
                     let didx = ipa_esc_ensure_val(mut w, dst)
                     let oidx = ipa_esc_ensure_val(mut w, obj)
+                    ipa_esc_mark_dyn(mut w, oidx)
                     w.load_edges.push(EscEdge { from: oidx, to: didx })
                 },
-                .FieldSet { obj, val, .. }
-                | .IcSet { obj, val, .. }
+                .FieldSet { obj, shape_id, field_idx, val } => {
+                    let oidx = ipa_esc_ensure_val(mut w, obj)
+                    let vidx = ipa_esc_ensure_val(mut w, val)
+                    ipa_esc_record_shape(mut w, oidx, shape_id)
+                    let fnode = ipa_esc_ensure_field(mut w, oidx, field_idx)
+                    w.store_edges.push(EscEdge { from: fnode, to: vidx })
+                },
+                .IcSet { obj, val, .. }
                 | .IcSetElem { obj, val, .. }
                 | .ArraySet { arr: obj, val, .. } => {
                     let oidx = ipa_esc_ensure_val(mut w, obj)
                     let vidx = ipa_esc_ensure_val(mut w, val)
+                    ipa_esc_mark_dyn(mut w, oidx)
                     w.store_edges.push(EscEdge { from: oidx, to: vidx })
                 },
                 .ArrayPush { dst, arr, val } => {
                     let _ = ipa_esc_ensure_val(mut w, dst)
                     let aidx = ipa_esc_ensure_val(mut w, arr)
                     let vidx = ipa_esc_ensure_val(mut w, val)
+                    ipa_esc_mark_dyn(mut w, aidx)
                     w.store_edges.push(EscEdge { from: aidx, to: vidx })
                 },
                 .ArraySpread { dst, dst_arr, src_iter } => {
@@ -804,6 +905,64 @@ priv fn ipa_esc_add_unique_edge(mut es: Vec<EscEdge>, from: u64, to: u64) -> boo
     true
 }
 
+priv fn ipa_esc_add_unique_dir_edge(mut es: Vec<EscEdge>, from: u64, to: u64) -> bool {
+    if from == to { return false }
+    for e in es {
+        if e.from == from && e.to == to { return false }
+    }
+    es.push(EscEdge { from, to })
+    true
+}
+
+priv fn ipa_esc_add_unique_u64(mut xs: Vec<u64>, v: u64) -> bool {
+    for x in xs {
+        if x == v { return false }
+    }
+    xs.push(v)
+    true
+}
+
+priv fn ipa_esc_sync_field_pair(mut w: EscFnWork, a: u64, b: u64) -> bool {
+    if a == b { return false }
+    let changed = false
+    let r_val = if w.val_esc[a] > w.val_esc[b] { w.val_esc[a] } else { w.val_esc[b] }
+    let r_cnt = if w.content_esc[a] > w.content_esc[b] { w.content_esc[a] } else { w.content_esc[b] }
+    let r_lod = if w.loaded_esc[a] > w.loaded_esc[b] { w.loaded_esc[a] } else { w.loaded_esc[b] }
+    let ptag = if w.val_esc[a] >= w.val_esc[b] { w.reason_tag[a] } else { w.reason_tag[b] }
+    if ipa_esc_raise_val(mut w, a, r_val, ptag) { changed = true }
+    if ipa_esc_raise_val(mut w, b, r_val, ptag) { changed = true }
+    if ipa_esc_raise_content(mut w, a, r_cnt) { changed = true }
+    if ipa_esc_raise_content(mut w, b, r_cnt) { changed = true }
+    if ipa_esc_raise_loaded(mut w, a, r_lod) { changed = true }
+    if ipa_esc_raise_loaded(mut w, b, r_lod) { changed = true }
+    changed
+}
+
+priv fn ipa_esc_link_alias_fields(mut w: EscFnWork, src: u64, dst: u64) -> bool {
+    let changed = false
+    if w.dyn_container.contains(src) && !w.dyn_container.contains(dst) {
+        w.dyn_container.insert(dst)
+        changed = true
+    }
+    if w.obj_fields.lookup(src) is .Some(slots) {
+        let sc = slots.clone()
+        for sl in sc {
+            let fn_s = sl.node
+            let dst_has = w.field_map.lookup(ipa_esc_field_key(dst, sl.field_idx)) is .Some(_)
+            let active = w.val_esc[fn_s] > 0u8 || w.content_esc[fn_s] > 0u8 || w.loaded_esc[fn_s] > 0u8
+            if dst_has || active {
+                if w.dyn_container.contains(dst) {
+                    if ipa_esc_sync_field_pair(mut w, fn_s, dst) { changed = true }
+                } else {
+                    let fn_d = ipa_esc_ensure_field(mut w, dst, sl.field_idx)
+                    if ipa_esc_sync_field_pair(mut w, fn_s, fn_d) { changed = true }
+                }
+            }
+        }
+    }
+    changed
+}
+
 priv fn ipa_esc_propagate_intra(mut w: EscFnWork) -> bool {
     let any_changed = false
     let local_changed = true
@@ -837,18 +996,39 @@ priv fn ipa_esc_propagate_intra(mut w: EscFnWork) -> bool {
 
         // 2. Symmetric alias edges (copies, narrows, boxes, locals, block params).
         for e in w.alias_edges {
-            let r_val = if w.val_esc[e.from] > w.val_esc[e.to] { w.val_esc[e.from] } else { w.val_esc[e.to] }
-            let r_cnt = if w.content_esc[e.from] > w.content_esc[e.to] { w.content_esc[e.from] } else { w.content_esc[e.to] }
-            let r_lod = if w.loaded_esc[e.from] > w.loaded_esc[e.to] { w.loaded_esc[e.from] } else { w.loaded_esc[e.to] }
-            let tag_from = w.reason_tag[e.from]
-            let tag_to = w.reason_tag[e.to]
-            let prop_tag = if w.val_esc[e.from] >= w.val_esc[e.to] { tag_from } else { tag_to }
-            if ipa_esc_raise_val(mut w, e.from, r_val, prop_tag) { local_changed = true }
-            if ipa_esc_raise_val(mut w, e.to, r_val, prop_tag) { local_changed = true }
-            if ipa_esc_raise_content(mut w, e.from, r_cnt) { local_changed = true }
-            if ipa_esc_raise_content(mut w, e.to, r_cnt) { local_changed = true }
-            if ipa_esc_raise_loaded(mut w, e.from, r_lod) { local_changed = true }
-            if ipa_esc_raise_loaded(mut w, e.to, r_lod) { local_changed = true }
+            if ipa_esc_sync_field_pair(mut w, e.from, e.to) { local_changed = true }
+            if ipa_esc_link_alias_fields(mut w, e.from, e.to) { local_changed = true }
+            if ipa_esc_link_alias_fields(mut w, e.to, e.from) { local_changed = true }
+        }
+
+        // 2b. Field-sensitive object -> field propagation.
+        //     - If an object reference itself escapes, ALL of its fields escape.
+        //     - If an object also has dynamic/coarse access, link its coarse
+        //       content_esc/loaded_esc symmetrically with all of its fields.
+        let n_fobjs = w.field_objs.len()
+        for oi in 0..n_fobjs {
+            let obj = w.field_objs[oi]
+            let o_val = w.val_esc[obj]
+            let is_dyn = w.dyn_container.contains(obj)
+            if w.obj_fields.lookup(obj) is .Some(slots) {
+                let sc = slots.clone()
+                for sl in sc {
+                    let fn_idx = sl.node
+                    if o_val > 0u8 {
+                        if ipa_esc_raise_val(mut w, fn_idx, o_val, w.reason_tag[obj]) {
+                            local_changed = true
+                        }
+                    }
+                    if is_dyn {
+                        let c_max = if w.content_esc[obj] > w.content_esc[fn_idx] { w.content_esc[obj] } else { w.content_esc[fn_idx] }
+                        let l_max = if w.loaded_esc[obj] > w.loaded_esc[fn_idx] { w.loaded_esc[obj] } else { w.loaded_esc[fn_idx] }
+                        if ipa_esc_raise_content(mut w, obj, c_max) { local_changed = true }
+                        if ipa_esc_raise_content(mut w, fn_idx, c_max) { local_changed = true }
+                        if ipa_esc_raise_loaded(mut w, obj, l_max) { local_changed = true }
+                        if ipa_esc_raise_loaded(mut w, fn_idx, l_max) { local_changed = true }
+                    }
+                }
+            }
         }
 
         // 3. Store edges (container -> stored_val).
@@ -910,6 +1090,36 @@ priv fn ipa_esc_propagate_intra(mut w: EscFnWork) -> bool {
     any_changed
 }
 
+priv fn ipa_esc_alias_closure(w: EscFnWork, start: u64) -> Vec<bool> {
+    let n = w.val_esc.len()
+    let seen: Vec<bool> = []
+    for _ in 0..n { seen.push(false) }
+    let queue: Vec<u64> = [start]
+    seen[start] = true
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for e in w.alias_edges {
+            if e.from == cur && !seen[e.to] {
+                seen[e.to] = true
+                queue.push(e.to)
+            } else if e.to == cur && !seen[e.from] {
+                seen[e.from] = true
+                queue.push(e.from)
+            }
+        }
+    }
+    seen
+}
+
+priv fn ipa_esc_hits_ret(w: EscFnWork, seen: Vec<bool>) -> bool {
+    for rv in w.ret_val_idx {
+        if rv < seen.len() && seen[rv] { return true }
+    }
+    false
+}
+
 priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
     if w.ret_val_idx.is_empty() || w.param_val_idx.is_empty() {
         return false
@@ -917,11 +1127,56 @@ priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
     let n = w.val_esc.len()
     let changed = false
 
-    // For each parameter i, check if it can reach any return value through
-    // alias edges (bidirectional), store/load edges (param stored in returned
-    // container, or container returned after loading from param).
     for pi in 0..w.param_val_idx.len() {
         if w.param_val_idx[pi] is .Some(start) {
+            let p_u32 = pi.to_u32()
+            // 1. Direct alias reachability (pure alias_edges).
+            let alias_seen = ipa_esc_alias_closure(w, start)
+            if ipa_esc_hits_ret(w, alias_seen) {
+                if ipa_esc_add_unique_u32(mut w.ret_direct_args, p_u32) { changed = true }
+                if ipa_esc_add_unique_u32(mut w.ret_escapes_arg, p_u32) { changed = true }
+                continue
+            }
+
+            // 2. Field-sensitive single-load reachability: p.field -> ret.
+            let saw_field_ret = false
+            let has_dyn_p = false
+            for ni in 0..alias_seen.len() {
+                if !alias_seen[ni] { continue }
+                if w.dyn_container.contains(ni) { has_dyn_p = true }
+                if w.obj_fields.lookup(ni) is .Some(slots) {
+                    for sl in slots {
+                        let fseen = ipa_esc_alias_closure(w, sl.node)
+                        let fhit = false
+                        let f_multihop = false
+                        for e in w.load_edges {
+                            if e.from < fseen.len() && fseen[e.from] {
+                                let lseen = ipa_esc_alias_closure(w, e.to)
+                                if ipa_esc_hits_ret(w, lseen) {
+                                    fhit = true
+                                } else {
+                                    // Check if loaded value enters another load/store edge reaching ret.
+                                    for e2 in w.load_edges {
+                                        if e2.from < lseen.len() && lseen[e2.from] { f_multihop = true }
+                                    }
+                                    for e2 in w.store_edges {
+                                        if e2.to < lseen.len() && lseen[e2.to] { f_multihop = true }
+                                    }
+                                }
+                            }
+                        }
+                        if f_multihop { has_dyn_p = true }
+                        if fhit {
+                            let pk = ipa_esc_field_key(pi, sl.field_idx)
+                            if ipa_esc_add_unique_u64(mut w.ret_field_args, pk) { changed = true }
+                            if ipa_esc_add_unique_u32(mut w.ret_escapes_arg, p_u32) { changed = true }
+                            saw_field_ret = true
+                        }
+                    }
+                }
+            }
+
+            // 3. Full coarse BFS for multi-hop loads, stores, and dynamic containers.
             let seen: Vec<bool> = []
             for _ in 0..n { seen.push(false) }
             let queue: Vec<u64> = [start]
@@ -940,26 +1195,46 @@ priv fn ipa_esc_compute_ret_args(mut w: EscFnWork) -> bool {
                     }
                 }
                 for e in w.store_edges {
-                    // stored value `to` flows into container `from`
                     if e.to == cur && !seen[e.from] {
                         seen[e.from] = true
                         queue.push(e.from)
                     }
                 }
                 for e in w.load_edges {
-                    // container `from` flows into loaded value `to`
                     if e.from == cur && !seen[e.to] {
                         seen[e.to] = true
                         queue.push(e.to)
                     }
                 }
-            }
-            for rv in w.ret_val_idx {
-                if seen[rv] {
-                    if ipa_esc_add_unique_u32(mut w.ret_escapes_arg, pi.to_u32()) {
-                        changed = true
+                if w.obj_fields.lookup(cur) is .Some(slots) {
+                    for sl in slots {
+                        if !seen[sl.node] {
+                            seen[sl.node] = true
+                            queue.push(sl.node)
+                        }
                     }
-                    break
+                }
+            }
+            if ipa_esc_hits_ret(w, seen) {
+                if ipa_esc_add_unique_u32(mut w.ret_escapes_arg, p_u32) {
+                    changed = true
+                }
+                // Check whether `start` reaches ret purely by being stored into a returned container
+                // vs a dynamic/multi-hop load (conservative fallback to ret_direct_args).
+                if has_dyn_p || !saw_field_ret {
+                    let stored_only = !has_dyn_p && for e in w.store_edges {
+                        if e.to < alias_seen.len() && alias_seen[e.to] {
+                            let cseen = ipa_esc_alias_closure(w, e.from)
+                            if ipa_esc_hits_ret(w, cseen) {
+                                break true
+                            }
+                        }
+                    } else { false }
+                    if stored_only {
+                        if ipa_esc_add_unique_u32(mut w.ret_store_args, p_u32) { changed = true }
+                    } else {
+                        if ipa_esc_add_unique_u32(mut w.ret_direct_args, p_u32) { changed = true }
+                    }
                 }
             }
         }
@@ -1074,6 +1349,43 @@ pub fn ipa_analyze_escape_with_catalog(m: SsaModule, catalog: Option<IntrinsicCa
                                         changed = true
                                     }
                                 }
+                                // Field-sensitive arg <-> param propagation.
+                                if works[cfi].dyn_container.contains(pidx) {
+                                    if !works[fi].dyn_container.contains(aidx) {
+                                        works[fi].dyn_container.insert(aidx)
+                                        changed = true
+                                    }
+                                }
+                                if works[fi].dyn_container.contains(aidx) {
+                                    if !works[cfi].dyn_container.contains(pidx) {
+                                        works[cfi].dyn_container.insert(pidx)
+                                        changed = true
+                                    }
+                                }
+                                if works[cfi].obj_fields.lookup(pidx) is .Some(pslots) {
+                                    let psc = pslots.clone()
+                                    for sl in psc {
+                                        let pv = works[cfi].val_esc[sl.node]
+                                        let pc = works[cfi].content_esc[sl.node]
+                                        let pl = works[cfi].loaded_esc[sl.node]
+                                        let afn = ipa_esc_ensure_field(mut works[fi], aidx, sl.field_idx)
+                                        if pv > 0u8 && ipa_esc_raise_val(mut works[fi], afn, pv, ESC_RSN_CALL_PARAM) { changed = true }
+                                        if pc > 0u8 && ipa_esc_raise_content(mut works[fi], afn, pc) { changed = true }
+                                        if pl > 0u8 && ipa_esc_raise_loaded(mut works[fi], afn, pl) { changed = true }
+                                    }
+                                }
+                                if works[fi].obj_fields.lookup(aidx) is .Some(aslots) {
+                                    let asc = aslots.clone()
+                                    for sl in asc {
+                                        let ac = works[fi].content_esc[sl.node]
+                                        let al = works[fi].loaded_esc[sl.node]
+                                        if ac > 0u8 || al > 0u8 {
+                                            let pfn = ipa_esc_ensure_field(mut works[cfi], pidx, sl.field_idx)
+                                            if ac > 0u8 && ipa_esc_raise_content(mut works[cfi], pfn, ac) { changed = true }
+                                            if al > 0u8 && ipa_esc_raise_loaded(mut works[cfi], pfn, al) { changed = true }
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             // Extra argument beyond callee's declared param_count: escape globally.
@@ -1107,40 +1419,42 @@ pub fn ipa_analyze_escape_with_catalog(m: SsaModule, catalog: Option<IntrinsicCa
                             }
                         }
 
-                        let ret_args = works[cfi].ret_escapes_arg
-                        for rai in ret_args {
+                        let direct_args = works[cfi].ret_direct_args
+                        for rai in direct_args {
                             let ra = rai.to_u64()
                             if ra < args.len() {
                                 let aidx = args[ra]
                                 if ipa_esc_add_unique_edge(mut works[fi].alias_edges, aidx, didx) {
                                     changed = true
                                 }
-                                let r_v = if works[fi].val_esc[didx] > works[fi].val_esc[aidx] {
-                                    works[fi].val_esc[didx]
-                                } else {
-                                    works[fi].val_esc[aidx]
+                                if ipa_esc_sync_field_pair(mut works[fi], aidx, didx) {
+                                    changed = true
                                 }
-                                let r_c = if works[fi].content_esc[didx] > works[fi].content_esc[aidx] {
-                                    works[fi].content_esc[didx]
-                                } else {
-                                    works[fi].content_esc[aidx]
+                            }
+                        }
+                        let field_args = works[cfi].ret_field_args
+                        for fpk in field_args {
+                            let ra = fpk >> 32
+                            let fidx = (fpk & 0xFFFFFFFFu64).to_u32()
+                            if ra < args.len() {
+                                let aidx = args[ra]
+                                let afn = ipa_esc_ensure_field(mut works[fi], aidx, fidx)
+                                if ipa_esc_add_unique_edge(mut works[fi].alias_edges, afn, didx) {
+                                    changed = true
                                 }
-                                let r_l = if works[fi].loaded_esc[didx] > works[fi].loaded_esc[aidx] {
-                                    works[fi].loaded_esc[didx]
-                                } else {
-                                    works[fi].loaded_esc[aidx]
+                                if ipa_esc_sync_field_pair(mut works[fi], afn, didx) {
+                                    changed = true
                                 }
-                                let rtag = if works[fi].val_esc[didx] >= works[fi].val_esc[aidx] {
-                                    works[fi].reason_tag[didx]
-                                } else {
-                                    works[fi].reason_tag[aidx]
+                            }
+                        }
+                        let store_args = works[cfi].ret_store_args
+                        for rai in store_args {
+                            let ra = rai.to_u64()
+                            if ra < args.len() {
+                                let aidx = args[ra]
+                                if ipa_esc_add_unique_dir_edge(mut works[fi].store_edges, didx, aidx) {
+                                    changed = true
                                 }
-                                if ipa_esc_raise_val(mut works[fi], aidx, r_v, rtag) { changed = true }
-                                if ipa_esc_raise_val(mut works[fi], didx, r_v, rtag) { changed = true }
-                                if ipa_esc_raise_content(mut works[fi], aidx, r_c) { changed = true }
-                                if ipa_esc_raise_content(mut works[fi], didx, r_c) { changed = true }
-                                if ipa_esc_raise_loaded(mut works[fi], aidx, r_l) { changed = true }
-                                if ipa_esc_raise_loaded(mut works[fi], didx, r_l) { changed = true }
                             }
                         }
                     }

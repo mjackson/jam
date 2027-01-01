@@ -1,0 +1,575 @@
+namespace jam_compiler
+
+// Tier-1 Scalar Replacement of Aggregates (SRA) — Task 4.1.
+// Decomposes strictly `.NoEscape` fixed-shape `NewAotObject` allocations
+// (`<= 8` fields, no dynamic key access, no identity/prototype escape, no
+// `delete`/`defineProperty`, no re-entrant alias escape, no cross-suspension
+// escape) directly into local SSA scalar values (zero heap allocation, zero
+// arena bytes, zero RC ops).
+//
+// Soundness invariants:
+//   - Strictly gated on `esc_db.fn_summaries.lookup(f.id)` (never fails open).
+//   - Strictly requires `EscapeState.NoEscape` (never `.ArgEscape` / `.GlobalEscape`).
+//   - Skips async/generator/suspending functions and functions with `EvalDynamic`.
+//   - Preserves `f.is_ctor`, `CheckInterrupt` (P2), `-0.0`, `NaN`, `i32` overflow,
+//     and exact RC pairing across all surviving paths.
+
+@derive(Copy, Eq)
+pub struct OptSraStats {
+    pub objects_scalarized: u64
+    pub fields_promoted: u64
+    pub loads_eliminated: u64
+    pub stores_eliminated: u64
+}
+
+pub fn opt_sra_empty_stats() -> OptSraStats {
+    OptSraStats {
+        objects_scalarized: 0u64,
+        fields_promoted: 0u64,
+        loads_eliminated: 0u64,
+        stores_eliminated: 0u64,
+    }
+}
+
+priv const OPT_SRA_MAX_FIELDS: u64 = 8u64
+
+priv fn opt_sra_has_suspend_or_eval(f: SsaFunc) -> bool {
+    if f.is_async || f.is_generator { return true }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .Await { .. } | .Yield { .. } | .YieldStar { .. } | .EvalDynamic { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_sra_lookup_esc(esc_db: EscapeDb, fn_id: u64, val_id: u64) -> Option<AllocEscapeInfo> {
+    if esc_db.allocs.lookup(ipa_esc_key(fn_id, val_id)) is .Some(info) {
+        if info.fn_id == fn_id && info.val_id == val_id {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+priv fn opt_sra_tv_compat(tbl: SsaTypeTable, src: SsaTypedVal, dst: SsaTypedVal) -> bool {
+    if !ssa_prov_at_least(src.prov, dst.prov) { return false }
+    if !ssa_is_subtype(tbl, src.ty, dst.ty) { return false }
+    if dst.rc == .Owned && src.rc == .Borrowed { return false }
+    if dst.rc == .Unboxed && src.rc != .Unboxed { return false }
+    true
+}
+
+priv fn opt_sra_collect_val_tv(f: SsaFunc) -> Map<u64, SsaTypedVal> {
+    let vt: Map<u64, SsaTypedVal> = Map.new()
+    for b in f.blocks {
+        for p in b.params {
+            vt.insert(p.val, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+        }
+        for inst in b.insts {
+            if ssa_inst_def(inst) is .Some(d) {
+                vt.insert(d, ssa_inst_typed_val(inst))
+            }
+        }
+        if b.term is .Invoke { dst, tv, .. } {
+            vt.insert(dst, tv)
+        }
+    }
+    vt
+}
+
+priv fn opt_sra_collect_rc_uses(f: SsaFunc) -> (Set<u64>, Set<u64>) {
+    let frees: Set<u64> = Set.new()
+    let dups: Set<u64> = Set.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst is .RcFree { src } { frees.insert(src) }
+            if inst is .RcDup { src, .. } { dups.insert(src) }
+        }
+    }
+    (move frees, move dups)
+}
+
+/// Build the pure same-shape `Narrow` alias set rooted at `obj_dst`.
+/// Returns `(aliases, pure_narrow_defs)`.
+priv fn opt_sra_alias_set(f: SsaFunc, obj_dst: u64, shape_id: u64) -> (Set<u64>, Set<u64>) {
+    let aliases: Set<u64> = Set.new()
+    let narrows: Set<u64> = Set.new()
+    aliases.insert(obj_dst)
+    let expected: SsaType = .Shape { shape_id }
+    let changed = true
+    while changed {
+        changed = false
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .Narrow { dst, src, guard, tv } {
+                    if guard is .None && tv.prov == .Proven && tv.ty == expected
+                        && aliases.contains(src) && !aliases.contains(dst)
+                    {
+                        aliases.insert(dst)
+                        narrows.insert(dst)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    (move aliases, move narrows)
+}
+
+/// Verify that EVERY use of any value in `aliases` is strictly a matching
+/// `FieldGet`, `FieldSet.obj` (with `val` not in `aliases`), or pure same-shape `Narrow`.
+/// Returns `(ok, single_block_idx, field_set_count, field_get_count, touched_fields)`.
+priv fn opt_sra_check_uses(
+    m: SsaModule,
+    f: SsaFunc,
+    def_bi: u64,
+    shape_id: u64,
+    aliases: Set<u64>,
+    narrows: Set<u64>,
+) -> (bool, bool, u64, u64, Set<u32>) {
+    let nfields = m.shapes[shape_id].fields.len()
+    let all_in_def_bb = true
+    let n_sets: u64 = 0u64
+    let n_gets: u64 = 0u64
+    let touched: Set<u32> = Set.new()
+
+    for bi in 0u64..f.blocks.len() {
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            match inst {
+                .FieldGet { obj, shape_id: fsid, field_idx, .. } => {
+                    if aliases.contains(obj) {
+                        if fsid != shape_id || field_idx.to_u64() >= nfields {
+                            return (false, false, 0u64, 0u64, move touched)
+                        }
+                        if bi != def_bi { all_in_def_bb = false }
+                        n_gets += 1u64
+                        touched.insert(field_idx)
+                    }
+                },
+                .FieldSet { obj, shape_id: fsid, field_idx, val } => {
+                    if aliases.contains(val) {
+                        // Object stored into any field -> escapes or self-references.
+                        return (false, false, 0u64, 0u64, move touched)
+                    }
+                    if aliases.contains(obj) {
+                        if fsid != shape_id || field_idx.to_u64() >= nfields {
+                            return (false, false, 0u64, 0u64, move touched)
+                        }
+                        if bi != def_bi { all_in_def_bb = false }
+                        n_sets += 1u64
+                        touched.insert(field_idx)
+                    }
+                },
+                .Narrow { dst, src, .. } => {
+                    if aliases.contains(src) {
+                        if !narrows.contains(dst) {
+                            return (false, false, 0u64, 0u64, move touched)
+                        }
+                        if bi != def_bi { all_in_def_bb = false }
+                    }
+                },
+                _ => {
+                    let uses: Vec<u64> = []
+                    ssa_inst_uses(inst, mut uses)
+                    for u in uses {
+                        if aliases.contains(u) {
+                            return (false, false, 0u64, 0u64, move touched)
+                        }
+                    }
+                },
+            }
+        }
+        let tuses: Vec<u64> = []
+        ssa_term_uses(b.term, mut tuses)
+        for u in tuses {
+            if aliases.contains(u) {
+                return (false, false, 0u64, 0u64, move touched)
+            }
+        }
+    }
+    (true, all_in_def_bb, n_sets, n_gets, move touched)
+}
+
+priv fn opt_sra_rewrite_val(val_subst: Map<u64, u64>, v: u64) -> u64 {
+    let cur = v
+    let steps: u64 = 0u64
+    while steps < 16u64 {
+        match val_subst.lookup(cur) {
+            .Some(next) => {
+                if next == cur { break }
+                cur = next
+                steps += 1u64
+            },
+            .None => break,
+        }
+    }
+    cur
+}
+
+priv fn opt_sra_rewrite_inst(inst: SsaInst, val_subst: Map<u64, u64>) -> SsaInst {
+    let empty_n: Map<u64, u64> = Map.new()
+    opt_remap_inst(inst, val_subst, empty_n, .None, 0u64)
+}
+
+priv fn opt_sra_rewrite_term(term: SsaTerm, val_subst: Map<u64, u64>) -> SsaTerm {
+    let empty_n: Map<u64, u64> = Map.new()
+    let empty_bb: Map<u64, u64> = Map.new()
+    opt_remap_term(term, val_subst, empty_n, empty_bb, false)
+}
+
+priv fn opt_sra_try_single_block(
+    m: SsaModule,
+    mut f: SsaFunc,
+    def_bi: u64,
+    obj_dst: u64,
+    shape_id: u64,
+    aliases: Set<u64>,
+    narrows: Set<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    rc_frees: Set<u64>,
+    rc_dups: Set<u64>,
+    touched: Set<u32>,
+    mut stats: OptSraStats,
+) -> bool {
+    let tbl = m.type_table
+    let insts = f.blocks[def_bi].insts
+    let cur_val: Map<u32, u64> = Map.new()
+    let subst: Map<u64, u64> = Map.new()
+    let owned_freed_once: Set<u64> = Set.new()
+    let out_insts: Vec<SsaInst> = []
+    let n_sets: u64 = 0u64
+    let n_gets: u64 = 0u64
+    let started = false
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+
+    // Dry-run & build rewritten instruction stream in one pass; abort cleanly on any incompatibility.
+    for inst in insts {
+        match inst {
+            .NewAotObject { dst, .. } if dst == obj_dst => {
+                started = true
+            },
+            .Narrow { dst, .. } if narrows.contains(dst) => {},
+            .FieldSet { obj, field_idx, val, .. } if aliases.contains(obj) => {
+                if !started { return false }
+                let rv = opt_sra_rewrite_val(subst, val)
+                cur_val.insert(field_idx, rv)
+                n_sets += 1u64
+            },
+            .FieldGet { dst, obj, field_idx, tv, .. } if aliases.contains(obj) => {
+                if !started { return false }
+                let sv = match cur_val.lookup(field_idx) {
+                    .Some(v) => v,
+                    .None => return false,
+                }
+                let stv = val_tv.lookup(sv) ?? dyn_tv
+                if stv.rc == .Unboxed && rc_frees.contains(dst) { return false }
+                if stv.rc == .Unboxed && rc_dups.contains(dst) { return false }
+                if stv.rc == .Owned && rc_frees.contains(dst) {
+                    if owned_freed_once.contains(sv) || rc_frees.contains(sv) {
+                        return false
+                    }
+                    owned_freed_once.insert(sv)
+                }
+                if opt_sra_tv_compat(tbl, stv, tv) {
+                    subst.insert(dst, sv)
+                    n_gets += 1u64
+                } else if stv.rc == .Unboxed && tv.ty == .Dynamic && tv.rc == .Owned {
+                    // Box scalar into Dynamic/Owned to preserve exact -0.0/NaN/JSValue semantics.
+                    out_insts.push(.BoxJsVal { dst, src: sv })
+                    n_gets += 1u64
+                } else {
+                    return false
+                }
+            },
+            _ => {
+                out_insts.push(opt_sra_rewrite_inst(inst, subst))
+            },
+        }
+    }
+
+    // Apply substitution to all remaining blocks' instructions and terminators.
+    f.blocks[def_bi].insts = move out_insts
+    f.blocks[def_bi].term = opt_sra_rewrite_term(f.blocks[def_bi].term, subst)
+    if !subst.is_empty() {
+        for bi in 0u64..f.blocks.len() {
+            if bi == def_bi { continue }
+            for ii in 0u64..f.blocks[bi].insts.len() {
+                f.blocks[bi].insts[ii] = opt_sra_rewrite_inst(f.blocks[bi].insts[ii], subst)
+            }
+            f.blocks[bi].term = opt_sra_rewrite_term(f.blocks[bi].term, subst)
+        }
+    }
+    let _ = shape_id
+    stats.objects_scalarized += 1u64
+    stats.fields_promoted += touched.len()
+    stats.loads_eliminated += n_gets
+    stats.stores_eliminated += n_sets
+    true
+}
+
+priv fn opt_sra_field_default_tv(kind_tag: u8) -> Option<SsaTypedVal> {
+    match kind_tag {
+        0u8 => .Some(SsaTypedVal { ty: .Bool, prov: .Proven, rc: .Unboxed }),
+        1u8 => .Some(SsaTypedVal { ty: .I32, prov: .Proven, rc: .Unboxed }),
+        2u8 => .Some(SsaTypedVal { ty: .F64, prov: .Proven, rc: .Unboxed }),
+        4u8 => .Some(SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }),
+        _ => .None,
+    }
+}
+
+priv fn opt_sra_emit_default_const(mut f: SsaFunc, mut out: Vec<SsaInst>, kind_tag: u8) -> Option<u64> {
+    let v = ssa_alloc_val(mut f)
+    match kind_tag {
+        0u8 => out.push(.ConstBool { dst: v, val: false }),
+        1u8 => out.push(.ConstI32 { dst: v, val: 0 }),
+        2u8 => out.push(.ConstF64 { dst: v, val: 0.0 }),
+        4u8 => out.push(.ConstUndef { dst: v }),
+        _ => return .None,
+    }
+    .Some(v)
+}
+
+/// Multi-block SRA: lower each promoted field to a typed `.Stack` local slot
+/// (which `opt_mem2reg_module` lifts into SSA block parameters).
+priv fn opt_sra_try_multi_block(
+    m: SsaModule,
+    mut f: SsaFunc,
+    cfg: OptCfg,
+    def_bi: u64,
+    obj_dst: u64,
+    shape_id: u64,
+    aliases: Set<u64>,
+    narrows: Set<u64>,
+    val_tv: Map<u64, SsaTypedVal>,
+    rc_frees: Set<u64>,
+    touched: Set<u32>,
+    mut stats: OptSraStats,
+) -> bool {
+    let sh = m.shapes[shape_id]
+    let tbl = m.type_table
+    let dyn_tv = SsaTypedVal { ty: .Dynamic, prov: .Dynamic, rc: .Owned }
+
+    // Reject if def_bi or any FieldGet/FieldSet crosses an unwind-edge block to preserve exact catch/finally state.
+    if !cfg.exc_preds[def_bi].is_empty() || cfg.in_unwind_region[def_bi] { return false }
+    let set_bbs: Map<u32, Vec<u64>> = Map.new()
+    for bi in 0u64..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst is .FieldSet { obj, field_idx, val, .. } && aliases.contains(obj) {
+                if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return false }
+                let ftv = opt_sra_field_default_tv(sh.fields[field_idx.to_u64()].kind_tag) ?? { return false }
+                let vtv = val_tv.lookup(val) ?? dyn_tv
+                if !opt_sra_tv_compat(tbl, vtv, ftv) { return false }
+                let prev = set_bbs.lookup(field_idx) ?? []
+                let nxt = prev.clone()
+                nxt.push(bi)
+                set_bbs.insert(field_idx, move nxt)
+            }
+            if inst is .FieldGet { dst, obj, field_idx, tv, .. } && aliases.contains(obj) {
+                if !cfg.exc_preds[bi].is_empty() || cfg.in_unwind_region[bi] { return false }
+                let ftv = opt_sra_field_default_tv(sh.fields[field_idx.to_u64()].kind_tag) ?? { return false }
+                if !opt_sra_tv_compat(tbl, ftv, tv) { return false }
+                if rc_frees.contains(dst) && ftv.rc != .Owned { return false }
+            }
+        }
+    }
+    // Validate every touched field has a supported scalar/dynamic default before mutating `f.locals`.
+    for fi in 0u32..sh.fields.len().to_u32() {
+        if !touched.contains(fi) { continue }
+        let ktag = sh.fields[fi.to_u64()].kind_tag
+        if opt_sra_field_default_tv(ktag) is .None { return false }
+    }
+    let fi_to_slot: Map<u32, u64> = Map.new()
+    for fi in 0u32..sh.fields.len().to_u32() {
+        if !touched.contains(fi) { continue }
+        let ktag = sh.fields[fi.to_u64()].kind_tag
+        let ftv = opt_sra_field_default_tv(ktag) ?? { return false }
+        let slot = f.locals.len()
+        f.locals.push(SsaLocal {
+            name: "sra_f",
+            ty: ftv.ty,
+            prov: ftv.prov,
+            rc: ftv.rc,
+            tier: .Stack,
+            is_param: false,
+        })
+        fi_to_slot.insert(fi, slot)
+    }
+
+    // Rewrite blocks: remove NewAotObject + pure narrows, lower FieldSet -> StoreLocal, FieldGet -> LoadLocal.
+    let n_sets: u64 = 0u64
+    let n_gets: u64 = 0u64
+    for bi in 0u64..f.blocks.len() {
+        let out_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .NewAotObject { dst, .. } if dst == obj_dst => {
+                    for fi in 0u32..sh.fields.len().to_u32() {
+                        if fi_to_slot.lookup(fi) is .Some(slot) {
+                            let ktag = sh.fields[fi.to_u64()].kind_tag
+                            if opt_sra_emit_default_const(mut f, mut out_insts, ktag) is .Some(zv) {
+                                out_insts.push(.StoreLocal { slot, src: zv })
+                            }
+                        }
+                    }
+                },
+                .Narrow { dst, .. } if narrows.contains(dst) => {},
+                .FieldSet { obj, field_idx, val, .. } if aliases.contains(obj) => {
+                    let slot = fi_to_slot.lookup(field_idx) ?? { return false }
+                    out_insts.push(.StoreLocal { slot, src: val })
+                    n_sets += 1u64
+                },
+                .FieldGet { dst, obj, field_idx, tv, .. } if aliases.contains(obj) => {
+                    let slot = fi_to_slot.lookup(field_idx) ?? { return false }
+                    out_insts.push(.LoadLocal { dst, slot, tv })
+                    n_gets += 1u64
+                },
+                _ => out_insts.push(inst.clone()),
+            }
+        }
+        f.blocks[bi].insts = move out_insts
+    }
+    let _ = def_bi
+    let _ = set_bbs
+    stats.objects_scalarized += 1u64
+    stats.fields_promoted += touched.len()
+    stats.loads_eliminated += n_gets
+    stats.stores_eliminated += n_sets
+    true
+}
+
+priv fn opt_sra_clone_func(f_in: SsaFunc) -> SsaFunc {
+    let copied_blocks: Vec<SsaBlock> = []
+    for b in f_in.blocks {
+        copied_blocks.push(SsaBlock {
+            id: b.id,
+            label: b.label.clone(),
+            params: b.params.clone(),
+            insts: b.insts.clone(),
+            term: b.term.clone(),
+            unwind_target: b.unwind_target,
+        })
+    }
+    SsaFunc {
+        id: f_in.id,
+        name: f_in.name.clone(),
+        param_count: f_in.param_count,
+        ret_ty: f_in.ret_ty,
+        ret_prov: f_in.ret_prov,
+        ret_rc: f_in.ret_rc,
+        is_async: f_in.is_async,
+        is_generator: f_in.is_generator,
+        is_ctor: f_in.is_ctor,
+        is_exported: f_in.is_exported,
+        has_this: f_in.has_this,
+        has_new_target: f_in.has_new_target,
+        js_param_count: f_in.js_param_count,
+        capture_count: f_in.capture_count,
+        frame_id: f_in.frame_id,
+        locals: f_in.locals.clone(),
+        blocks: move copied_blocks,
+        next_val: f_in.next_val,
+    }
+}
+
+priv fn opt_sra_transform_func(
+    m: SsaModule,
+    f_in: SsaFunc,
+    esc_db: EscapeDb,
+    mut stats: OptSraStats,
+) -> (SsaFunc, bool) {
+    let f = opt_sra_clone_func(f_in)
+    if esc_db.fn_summaries.lookup(f.id) is .None {
+        return (move f, false)
+    }
+    if opt_sra_has_suspend_or_eval(f) {
+        return (move f, false)
+    }
+
+    let used_multi_block = false
+    let iter: u64 = 0u64
+    let changed = true
+    while changed && iter < 4u64 {
+        changed = false
+        iter += 1u64
+        let cands: Vec<(u64, u64, u64)> = []
+        for bi in 0u64..f.blocks.len() {
+            for inst in f.blocks[bi].insts {
+                if inst is .NewAotObject { dst, shape_id, .. } {
+                    if shape_id < m.shapes.len() && m.shapes[shape_id].fields.len() <= OPT_SRA_MAX_FIELDS {
+                        if opt_sra_lookup_esc(esc_db, f.id, dst) is .Some(ai) {
+                            if ai.state == .NoEscape {
+                                cands.push((bi, dst, shape_id))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cands.is_empty() { break }
+        let val_tv = opt_sra_collect_val_tv(f)
+        let (rc_frees, rc_dups) = opt_sra_collect_rc_uses(f)
+        let cfg_opt: Option<OptCfg> = .None
+        for (def_bi, dst, shape_id) in cands {
+            let (aliases, narrows) = opt_sra_alias_set(f, dst, shape_id)
+            let (ok, single_bb, _, _, touched) = opt_sra_check_uses(m, f, def_bi, shape_id, aliases, narrows)
+            if !ok { continue }
+            if single_bb {
+                if opt_sra_try_single_block(m, mut f, def_bi, dst, shape_id, aliases, narrows, val_tv, rc_frees, rc_dups, touched, mut stats) {
+                    changed = true
+                    break
+                }
+            } else {
+                let cfg = match cfg_opt {
+                    .Some(c) => c,
+                    .None => {
+                        let c = opt_cfg_build(f)
+                        cfg_opt = .Some(c.clone())
+                        c
+                    },
+                }
+                if opt_sra_try_multi_block(m, mut f, cfg, def_bi, dst, shape_id, aliases, narrows, val_tv, rc_frees, touched, mut stats) {
+                    used_multi_block = true
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    (move f, used_multi_block)
+}
+
+/// Tier-1 Scalar Replacement of Aggregates pass (`SsaModule -> SsaModule`).
+/// Requires an `EscapeDb` from `ipa_analyze_escape*`; missing function summaries
+/// fail conservatively (no objects scalarized).
+pub fn opt_sra_module(m: SsaModule, esc_db: EscapeDb) -> (SsaModule, OptSraStats) {
+    let stats = opt_sra_empty_stats()
+    let out_fns: Vec<SsaFunc> = []
+    let any_multi = false
+    for f in m.functions {
+        let (nf, multi) = opt_sra_transform_func(m, f, esc_db, mut stats)
+        if multi { any_multi = true }
+        out_fns.push(move nf)
+    }
+    let out = SsaModule {
+        file_name: m.file_name.clone(),
+        type_table: m.type_table.clone(),
+        shapes: m.shapes.clone(),
+        strings: m.strings.clone(),
+        string_index: m.string_index.clone(),
+        functions: move out_fns,
+        frames: m.frames.clone(),
+        ic_site_count: m.ic_site_count,
+        entry_fn_id: m.entry_fn_id,
+        module_init_fn_id: m.module_init_fn_id,
+        module_init_fn_ids: m.module_init_fn_ids.clone(),
+    }
+    if any_multi {
+        let (promoted, _) = opt_mem2reg_module(out)
+        return (move promoted, stats)
+    }
+    (move out, stats)
+}
