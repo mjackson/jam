@@ -113,6 +113,9 @@ pub struct WsEgressConn {
     pub pending_error: Option<(u32, str)>
     pub pending_eof: bool
     pub close_frame_queued: bool
+    pub close_reply_pending: bool
+    pub close_reply_code: u16
+    pub active_counted: bool
     pub tls_hs_want_write: bool
     pub tls_want_read_for_write: bool
     pub tls_want_write_for_read: bool
@@ -413,7 +416,7 @@ pub fn ws_egress_parse_url(raw: str) -> Option<ParsedEgressUrl> {
                 if end > 1 && hb[end - 1] == 0x2Eu8 { end -= 1 }
                 if wem_is_obfuscated_v4(hb[0..end]) { return .None }
                 if !wem_is_dns_name(hb[0..end]) { return .None }
-                norm_host = wem_slice_lower_str(hb, 0, hb.len())
+                norm_host = wem_slice_lower_str(hb, 0, end)
                 auth_host = norm_host.clone()
             },
         }
@@ -664,6 +667,7 @@ pub fn ws_egress_mgr_free(mut mgr: HostWsEgressMgr) needs { JamRuntimeApi, TlsSh
     let dummy: Vec<WsEgressOutEvent> = Vec.new()
     for conn in mut mgr.conns {
         wem_conn_release_io(mut conn, -1, mut dummy)
+        conn.active_counted = false
         let _ = ws_conn_sm_cancel(mut conn.sm, WS_REASON_CANCELLED)
     }
     mgr.conns.clear()
@@ -779,6 +783,14 @@ priv fn wem_dec_tenant_active(mut mgr: HostWsEgressMgr, tenant_idx: u64) {
     }
 }
 
+priv fn wem_dec_tenant_active_for_conn(mut mgr: HostWsEgressMgr, slot: u64) {
+    if mgr.conns[slot].active_counted {
+        mgr.conns[slot].active_counted = false
+        let tidx = mgr.conns[slot].tenant_idx
+        wem_dec_tenant_active(mut mgr, tidx)
+    }
+}
+
 priv fn wem_emit_error_event(conn: WsEgressConn, error_code: u32, reason: str, mut out: Vec<WsEgressOutEvent>) {
     out.push(.Event {
         worker_slot: conn.worker_slot,
@@ -823,11 +835,11 @@ priv fn wem_fail_conn(
     reason: str,
     mut out: Vec<WsEgressOutEvent>,
 ) needs { JamRuntimeApi, TlsShim } {
-    let was_active = ws_conn_sm_is_active(mgr.conns[slot].sm)
     wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    mgr.conns[slot].close_reply_pending = false
+    mgr.conns[slot].pending_close = .None
     let _ = ws_conn_sm_fail(mut mgr.conns[slot].sm, sm_err)
-    let tidx = mgr.conns[slot].tenant_idx
-    if was_active { wem_dec_tenant_active(mut mgr, tidx) }
+    wem_dec_tenant_active_for_conn(mut mgr, slot)
     wem_emit_error_event(mgr.conns[slot], out_err, reason, mut out)
 }
 
@@ -842,9 +854,10 @@ priv fn wem_cancel_conn_internal(
 ) needs { JamRuntimeApi, TlsShim } {
     if !ws_conn_sm_is_active(mgr.conns[slot].sm) { return }
     wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
+    mgr.conns[slot].close_reply_pending = false
+    mgr.conns[slot].pending_close = .None
     let _ = ws_conn_sm_cancel(mut mgr.conns[slot].sm, reason_code)
-    let tidx = mgr.conns[slot].tenant_idx
-    wem_dec_tenant_active(mut mgr, tidx)
+    wem_dec_tenant_active_for_conn(mut mgr, slot)
     if emit_event {
         if reason_code == WS_REASON_TIMEOUT {
             wem_emit_error_event(mgr.conns[slot], WS_MGR_ERR_TIMEOUT, reason, mut out)
@@ -860,10 +873,10 @@ priv fn wem_finish_clean(
     ev_fd: i32,
     mut out: Vec<WsEgressOutEvent>,
 ) needs { JamRuntimeApi, TlsShim } {
-    let was_active = ws_conn_sm_is_active(mgr.conns[slot].sm)
     wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
-    let tidx = mgr.conns[slot].tenant_idx
-    if was_active { wem_dec_tenant_active(mut mgr, tidx) }
+    mgr.conns[slot].close_reply_pending = false
+    mgr.conns[slot].pending_close = .None
+    wem_dec_tenant_active_for_conn(mut mgr, slot)
 }
 
 priv fn wem_sync_ev_ctl_or_fail(
@@ -879,13 +892,25 @@ priv fn wem_sync_ev_ctl_or_fail(
     true
 }
 
-priv fn wem_alloc_slot(mut mgr: HostWsEgressMgr) -> u64 {
+priv fn wem_alloc_slot(
+    mut mgr: HostWsEgressMgr,
+    ev_fd: i32,
+    mut out: Vec<WsEgressOutEvent>,
+) -> u64 needs { JamRuntimeApi, TlsShim } {
     for i in 0..mgr.conns.len() {
         let ph = mgr.conns[i].sm.phase
         if ph == .Idle {
+            if mgr.conns[i].fd >= 0 || mgr.conns[i].tls_conn.is_some() {
+                wem_conn_release_io(mut mgr.conns[i], ev_fd, mut out)
+            }
+            wem_dec_tenant_active_for_conn(mut mgr, i)
             return i
         }
         if ws_conn_sm_is_terminal(ph) {
+            if mgr.conns[i].fd >= 0 || mgr.conns[i].tls_conn.is_some() {
+                wem_conn_release_io(mut mgr.conns[i], ev_fd, mut out)
+            }
+            wem_dec_tenant_active_for_conn(mut mgr, i)
             let _ = ws_conn_sm_recycle(mut mgr.conns[i].sm)
             return i
         }
@@ -923,6 +948,9 @@ priv fn wem_alloc_slot(mut mgr: HostWsEgressMgr) -> u64 {
         pending_error: .None,
         pending_eof: false,
         close_frame_queued: false,
+        close_reply_pending: false,
+        close_reply_code: 0u16,
+        active_counted: false,
         tls_hs_want_write: false,
         tls_want_read_for_write: false,
         tls_want_write_for_read: false,
@@ -1235,6 +1263,12 @@ priv fn wem_drive_tx(
                 return wem_drive_tx(mut mgr, slot, ev_fd, mut out)
             }
         }
+        // Complete any pending peer-initiated close only AFTER tx_buf has fully flushed.
+        if mgr.conns[slot].pending_close.is_some() && mgr.conns[slot].pending_events.is_empty() {
+            if !wem_drain_pending(mut mgr, slot, ev_fd, mut out) {
+                return false
+            }
+        }
         // Clean close finishes only after the Close reply frame is flushed AND pending events drained.
         if mgr.conns[slot].sm.phase == .Closed
             && mgr.conns[slot].sm.was_clean
@@ -1339,22 +1373,39 @@ priv fn wem_drain_pending(
     }
 
     // Only emit Close / Error / EOF once EVERY preceding decoded message has been emitted.
+    // Deferring ws_conn_sm_recv_close / ws_conn_sm_send_close until here preserves recv_credit
+    // for queued coalesced frames AND keeps the connection active across EAGAIN on Close reply.
     match mgr.conns[slot].pending_close {
         .Some(cl) => {
             let code = cl.code
             let reason = wem_copy_bytes(cl.reason)
+            if !mgr.conns[slot].sm.close_sent && !mgr.conns[slot].close_frame_queued {
+                let reply_code = if code == jam_web.WS_CLOSE_NO_STATUS { jam_web.WS_CLOSE_NORMAL } else { code }
+                let empty_r: [u8; 0] = []
+                if !wem_queue_close_frame(mut mgr.conns[slot], reply_code, empty_r) {
+                    wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_SEND, WS_ERR_SEND, "failed to encode WebSocket close frame", mut out)
+                    return false
+                }
+                mgr.conns[slot].close_reply_pending = true
+                mgr.conns[slot].close_reply_code = reply_code
+            }
+            if mgr.conns[slot].tx_off < mgr.conns[slot].tx_buf.len() {
+                // Keep pending_close (and any pending_eof) armed until the Close reply flushes.
+                return true
+            }
             mgr.conns[slot].pending_close = .None
+            if mgr.conns[slot].close_reply_pending {
+                mgr.conns[slot].close_reply_pending = false
+                let _ = ws_conn_sm_send_close(mut mgr.conns[slot].sm, mgr.conns[slot].close_reply_code)
+            }
+            if !mgr.conns[slot].sm.close_recvd {
+                let _ = ws_conn_sm_recv_close(mut mgr.conns[slot].sm, code)
+            }
             mgr.conns[slot].pending_close_emitted = true
             let was_clean = mgr.conns[slot].sm.phase == .Closed && mgr.conns[slot].sm.was_clean
             wem_emit_close_event(mgr.conns[slot], code, was_clean, reason, mut out)
-            if was_clean && mgr.conns[slot].tx_off >= mgr.conns[slot].tx_buf.len() {
-                wem_finish_clean(mut mgr, slot, ev_fd, mut out)
-                return false
-            }
-            if !was_clean && mgr.conns[slot].pending_eof {
-                wem_fail_conn(mut mgr, slot, ev_fd, WS_ERR_EOF, WS_ERR_EOF, "peer closed before close handshake completed", mut out)
-                return false
-            }
+            wem_finish_clean(mut mgr, slot, ev_fd, mut out)
+            return false
         },
         .None => {},
     }
@@ -1375,11 +1426,9 @@ priv fn wem_drain_pending(
             wem_finish_clean(mut mgr, slot, ev_fd, mut out)
             return false
         }
-        let was_active = ws_conn_sm_is_active(mgr.conns[slot].sm)
         wem_conn_release_io(mut mgr.conns[slot], ev_fd, mut out)
         let _ = ws_conn_sm_fail(mut mgr.conns[slot].sm, WS_ERR_EOF)
-        let tidx = mgr.conns[slot].tenant_idx
-        if was_active { wem_dec_tenant_active(mut mgr, tidx) }
+        wem_dec_tenant_active_for_conn(mut mgr, slot)
         wem_emit_close_event(mgr.conns[slot], jam_web.WS_CLOSE_ABNORMAL, false, wem_str_to_bytes("unexpected EOF"), mut out)
         return false
     }
@@ -1479,14 +1528,7 @@ priv fn wem_decode_rx_frames(
                 }
             },
             .Close { code, reason } => {
-                let was_sent = mgr.conns[slot].sm.close_sent
-                let _ = ws_conn_sm_recv_close(mut mgr.conns[slot].sm, code)
-                if !was_sent {
-                    let reply_code = if code == jam_web.WS_CLOSE_NO_STATUS { jam_web.WS_CLOSE_NORMAL } else { code }
-                    let empty_r: [u8; 0] = []
-                    let _ = wem_queue_close_frame(mut mgr.conns[slot], reply_code, empty_r)
-                    let _ = ws_conn_sm_send_close(mut mgr.conns[slot].sm, reply_code)
-                }
+                // Defer ws_conn_sm_recv_close / Close-reply queueing until pending_events drains.
                 mgr.conns[slot].pending_close = .Some(WsPendingClose { code, reason: move reason })
                 break
             },
@@ -1599,7 +1641,9 @@ priv fn wem_drive_rx(
 
     // Flush any queued PONG or Close reply generated while decoding frames.
     if mgr.conns[slot].close_frame_queued || !mgr.conns[slot].pong_queue.is_empty() {
-        let _ = wem_drive_tx(mut mgr, slot, ev_fd, mut out)
+        if !wem_drive_tx(mut mgr, slot, ev_fd, mut out) {
+            return false
+        }
     }
 
     // CRITICAL TCP-coalescing invariant: drain any remaining decoded frames BEFORE handling EOF.
@@ -1819,13 +1863,14 @@ pub fn ws_egress_mgr_open(
     }
 
     let is_tls = parsed_url.scheme == "wss"
-    let slot = wem_alloc_slot(mut mgr)
+    let slot = wem_alloc_slot(mut mgr, ev_fd, mut out)
     let _ = ws_conn_sm_start(mut mgr.conns[slot].sm, WsConnSpec {
         is_tls,
         initial_send_credit: WS_EGRESS_INITIAL_SEND_CREDIT,
         initial_recv_credit: WS_EGRESS_INITIAL_RECV_CREDIT,
     })
     mgr.tenants[tidx].active_count += 1u32
+    mgr.conns[slot].active_counted = true
 
     mgr.conns[slot].worker_slot = worker_slot
     mgr.conns[slot].worker_gen = worker_gen
@@ -1856,6 +1901,8 @@ pub fn ws_egress_mgr_open(
     mgr.conns[slot].pending_error = .None
     mgr.conns[slot].pending_eof = false
     mgr.conns[slot].close_frame_queued = false
+    mgr.conns[slot].close_reply_pending = false
+    mgr.conns[slot].close_reply_code = 0u16
     mgr.conns[slot].tls_hs_want_write = false
     mgr.conns[slot].tls_want_read_for_write = false
     mgr.conns[slot].tls_want_write_for_read = false
@@ -2011,6 +2058,11 @@ pub fn ws_egress_mgr_add_credit(
     }
     if !wem_drain_pending(mut mgr, slot, ev_fd, mut out) {
         return move out
+    }
+    if mgr.conns[slot].close_frame_queued || !mgr.conns[slot].pong_queue.is_empty() {
+        if !wem_drive_tx(mut mgr, slot, ev_fd, mut out) {
+            return move out
+        }
     }
     if ws_conn_sm_is_active(mgr.conns[slot].sm) {
         let _ = wem_drive_rx(mut mgr, slot, ev_fd, mut out)

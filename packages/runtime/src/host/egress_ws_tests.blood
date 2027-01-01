@@ -306,6 +306,12 @@ test "egress_ws parses ws/wss URLs and enforces SSRF, concurrency, and wss-only 
     assert ws_egress_parse_url("ws://user@example.com/ws").is_none()
     assert ws_egress_parse_url("ws://127.1/ws").is_none()
     assert ws_egress_parse_url("ws://0177.0.0.1/ws").is_none()
+    match ws_egress_parse_url("wss://Example.COM./ws") {
+        .Some(u) => {
+            assert u.scheme == "wss" && u.host == "example.com" && u.host_header == "example.com"
+        },
+        .None => assert false,
+    }
 
     provide { JamRuntimeApi, TlsShim } {
         let mgr = ws_egress_mgr_new()
@@ -581,6 +587,196 @@ test "egress_ws verified wss TLS loopback shares SSL_CTX and injects wss-only he
         // Caller still owns shared_cctx (ws_egress_mgr_free did not double-free it).
         TlsShim.ctx_free(shared_cctx)
         TlsShim.ctx_free(sctx)
+        JamRuntimeApi.fd_close(ev_fd)
+    }
+}
+
+test "egress_ws sequential clean closes decrement active_count past max_concurrent" {
+    provide { JamRuntimeApi, TlsShim } {
+        let ev_fd = JamRuntimeApi.ev_create()
+        assert ev_fd >= 0
+        let (lfd, port) = wt_listen_ephemeral()
+
+        let mgr = ws_egress_mgr_new()
+        let pol = wt_make_policy_loopback(port)
+        pol.max_concurrent = 1u32
+        ws_egress_mgr_register_shared_tenant(mut mgr, "seq", pol, .None, 0)
+
+        for iter in 0..3 {
+            let events: Vec<IpcWsEvent> = Vec.new()
+            let id = (iter + 1).to_u32()
+            wt_collect_events(mut events, ws_egress_mgr_open(mut mgr, ev_fd, "seq", 0u32, id, wt_make_open(id, "ws://127.0.0.1:${port}/seq"), 0u64))
+
+            assert wt_poll_in(lfd, 2000) == 1
+            let afd = JamRuntimeApi.tcp_accept(lfd)
+            assert afd >= 0
+            let srv_rx: Vec<u8> = Vec.new()
+            let steps: i32 = 0
+            while wt_find_crlfcrlf(srv_rx) < 0 && steps < 64 {
+                steps += 1
+                wt_step_ev(mut mgr, ev_fd, mut events, 10)
+                let _ = wt_srv_read(afd, .None, mut srv_rx)
+            }
+            let key = wt_extract_header_val(wt_str(srv_rx), "Sec-WebSocket-Key")
+            let hs = match jam_web.ws_build_server_handshake(wt_bytes(key), .None) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+            let cl = match jam_web.ws_encode_close_frame(1000u16, wt_bytes("ok"), .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+            let pkt: Vec<u8> = Vec.new()
+            for i in 0..hs.len() { pkt.push(hs[i]) }
+            for i in 0..cl.len() { pkt.push(cl[i]) }
+            wt_srv_write_all(afd, .None, pkt)
+            JamRuntimeApi.fd_close(afd)
+
+            steps = 0
+            while events.len() < 2 && steps < 100 {
+                steps += 1
+                wt_step_ev(mut mgr, ev_fd, mut events, 10)
+            }
+            assert events.len() == 2
+            assert events[0].kind == WS_EVENT_OPEN
+            assert events[1].kind == WS_EVENT_CLOSE && (events[1].flags & WS_EVENT_FLAG_WAS_CLEAN) != 0u16
+            assert ws_egress_mgr_active_count(mgr) == 0u32
+            assert mgr.tenants[0].active_count == 0u32
+        }
+
+        ws_egress_mgr_free(mut mgr)
+        JamRuntimeApi.fd_close(lfd)
+        JamRuntimeApi.fd_close(ev_fd)
+    }
+}
+
+test "egress_ws coalesced data and close under low recv_credit drains via add_credit before clean close" {
+    provide { JamRuntimeApi, TlsShim } {
+        let ev_fd = JamRuntimeApi.ev_create()
+        assert ev_fd >= 0
+        let (lfd, port) = wt_listen_ephemeral()
+
+        let mgr = ws_egress_mgr_new()
+        ws_egress_mgr_register_shared_tenant(mut mgr, "bp", wt_make_policy_loopback(port), .None, 0)
+        let events: Vec<IpcWsEvent> = Vec.new()
+        wt_collect_events(mut events, ws_egress_mgr_open(mut mgr, ev_fd, "bp", 0u32, 1u32, wt_make_open(31u32, "ws://127.0.0.1:${port}/bp"), 0u64))
+
+        assert wt_poll_in(lfd, 2000) == 1
+        let afd = JamRuntimeApi.tcp_accept(lfd)
+        assert afd >= 0
+        let srv_rx: Vec<u8> = Vec.new()
+        let steps: i32 = 0
+        while wt_find_crlfcrlf(srv_rx) < 0 && steps < 64 {
+            steps += 1
+            wt_step_ev(mut mgr, ev_fd, mut events, 10)
+            let _ = wt_srv_read(afd, .None, mut srv_rx)
+        }
+        let key = wt_extract_header_val(wt_str(srv_rx), "Sec-WebSocket-Key")
+        let hs = match jam_web.ws_build_server_handshake(wt_bytes(key), .None) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+        wt_srv_write_all(afd, .None, hs)
+
+        steps = 0
+        while events.len() < 1 && steps < 100 {
+            steps += 1
+            wt_step_ev(mut mgr, ev_fd, mut events, 10)
+        }
+        assert events.len() == 1 && events[0].kind == WS_EVENT_OPEN
+
+        // Shrink recv_credit below incoming message size before coalesced [TEXT("hello"), CLOSE(1000)].
+        mgr.conns[0].sm.recv_credit = 2u32
+        let t_f = match jam_web.ws_encode_text_frame(wt_bytes("hello"), .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+        let c_f = match jam_web.ws_encode_close_frame(1000u16, wt_bytes("bye"), .Unmasked) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+        let burst: Vec<u8> = Vec.new()
+        for i in 0..t_f.len() { burst.push(t_f[i]) }
+        for i in 0..c_f.len() { burst.push(c_f[i]) }
+        wt_srv_write_all(afd, .None, burst)
+
+        steps = 0
+        while mgr.conns[0].pending_close.is_none() && steps < 100 {
+            steps += 1
+            wt_step_ev(mut mgr, ev_fd, mut events, 10)
+        }
+        // Data frame MUST be staged and close deferred so recv_credit is NOT zeroed!
+        assert events.len() == 1
+        assert mgr.conns[0].pending_events.len() == 1
+        assert mgr.conns[0].pending_close.is_some()
+        assert mgr.conns[0].sm.recv_credit == 2u32
+        assert !mgr.conns[0].sm.close_recvd
+        assert ws_egress_mgr_active_count(mgr) == 1u32
+
+        // Grant enough credit: TEXT("hello") MUST arrive BEFORE clean CLOSE(1000,"bye").
+        let drained = ws_egress_mgr_add_credit(mut mgr, ev_fd, 0u32, 1u32, 31u32, 10u32)
+        wt_collect_events(mut events, drained)
+        steps = 0
+        while events.len() < 3 && steps < 100 {
+            steps += 1
+            wt_step_ev(mut mgr, ev_fd, mut events, 10)
+        }
+        assert events.len() == 3
+        assert events[1].kind == WS_EVENT_TEXT && wt_str(events[1].data) == "hello"
+        assert events[2].kind == WS_EVENT_CLOSE && events[2].code == 1000u16 && wt_str(events[2].data) == "bye"
+        assert (events[2].flags & WS_EVENT_FLAG_WAS_CLEAN) != 0u16
+        assert mgr.conns[0].fd < 0
+        assert mgr.tenants[0].active_count == 0u32
+        assert ws_egress_mgr_active_count(mgr) == 0u32
+
+        JamRuntimeApi.fd_close(afd)
+        ws_egress_mgr_free(mut mgr)
+        JamRuntimeApi.fd_close(lfd)
+        JamRuntimeApi.fd_close(ev_fd)
+    }
+}
+
+test "egress_ws partial close reply flush keeps connection active until TX drains and frees resources" {
+    provide { JamRuntimeApi, TlsShim } {
+        let ev_fd = JamRuntimeApi.ev_create()
+        assert ev_fd >= 0
+        let (lfd, port) = wt_listen_ephemeral()
+
+        let mgr = ws_egress_mgr_new()
+        ws_egress_mgr_register_shared_tenant(mut mgr, "pclose", wt_make_policy_loopback(port), .None, 0)
+        let events: Vec<IpcWsEvent> = Vec.new()
+        wt_collect_events(mut events, ws_egress_mgr_open(mut mgr, ev_fd, "pclose", 0u32, 1u32, wt_make_open(41u32, "ws://127.0.0.1:${port}/pc"), 0u64))
+
+        assert wt_poll_in(lfd, 2000) == 1
+        let afd = JamRuntimeApi.tcp_accept(lfd)
+        assert afd >= 0
+        let srv_rx: Vec<u8> = Vec.new()
+        let steps: i32 = 0
+        while wt_find_crlfcrlf(srv_rx) < 0 && steps < 64 {
+            steps += 1
+            wt_step_ev(mut mgr, ev_fd, mut events, 10)
+            let _ = wt_srv_read(afd, .None, mut srv_rx)
+        }
+        let key = wt_extract_header_val(wt_str(srv_rx), "Sec-WebSocket-Key")
+        let hs = match jam_web.ws_build_server_handshake(wt_bytes(key), .None) { .Ok(b) => move b, .Error(_) => { assert false; return } }
+        wt_srv_write_all(afd, .None, hs)
+        steps = 0
+        while events.len() < 1 && steps < 100 {
+            steps += 1
+            wt_step_ev(mut mgr, ev_fd, mut events, 10)
+        }
+        assert events.len() == 1 && events[0].kind == WS_EVENT_OPEN
+
+        // Simulate peer Close queued while an earlier outbound frame is partially flushed (tx_off < tx_buf.len()).
+        mgr.conns[0].tx_buf = wt_bytes("")
+        let dummy_bin = match jam_web.ws_encode_binary_frame(wt_bytes("xy"), .Masked([1u8, 2u8, 3u8, 4u8])) {
+            .Ok(b) => move b,
+            .Error(_) => { assert false; return },
+        }
+        for i in 0..dummy_bin.len() { mgr.conns[0].tx_buf.push(dummy_bin[i]) }
+        mgr.conns[0].tx_off = 0u64
+        mgr.conns[0].pending_close = .Some(WsPendingClose { code: 1000u16, reason: wt_bytes("flush") })
+        let dummy_out: Vec<WsEgressOutEvent> = Vec.new()
+        let keep_open = wem_drain_pending(mut mgr, 0, ev_fd, mut dummy_out)
+        assert keep_open
+        assert mgr.conns[0].close_reply_pending
+        assert ws_conn_sm_is_active(mgr.conns[0].sm)
+        assert mgr.conns[0].fd >= 0
+        assert mgr.tenants[0].active_count == 1u32
+        // Cancel while close reply is pending MUST release FD & active_count (no leak!).
+        let _ = ws_egress_mgr_cancel(mut mgr, ev_fd, 0u32, 1u32, 41u32, WS_REASON_CANCELLED)
+        assert mgr.conns[0].fd < 0
+        assert mgr.tenants[0].active_count == 0u32
+        assert ws_egress_mgr_active_count(mgr) == 0u32
+
+        JamRuntimeApi.fd_close(afd)
+        ws_egress_mgr_free(mut mgr)
+        JamRuntimeApi.fd_close(lfd)
         JamRuntimeApi.fd_close(ev_fd)
     }
 }
