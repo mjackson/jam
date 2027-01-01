@@ -1081,6 +1081,111 @@ priv fn expr_has_optional_chain(tree: jam_ts.SyntaxTree, node: jam_ts.NodeId) ->
     }
 }
 
+priv fn ssa_slot_is_js_param(ctx: SsaLowerCtx, slot: u64) -> bool {
+    if slot >= ctx.fn_out.locals.len() || !ctx.fn_out.locals[slot].is_param {
+        return false
+    }
+    let param_lo = ctx.fn_out.capture_count
+        + (if ctx.fn_out.has_this { 1u64 } else { 0u64 })
+        + (if ctx.fn_out.has_new_target { 1u64 } else { 0u64 })
+    let param_hi = param_lo + ctx.fn_out.js_param_count
+    slot >= param_lo && slot < param_hi
+}
+
+priv fn ssa_expr_is_pure_prim(ctx: SsaLowerCtx, node: jam_ts.NodeId, allow_local_ident: bool) -> bool {
+    let k = jam_ts.node_kind(ctx.tree, node)
+    match k {
+        // Exclude BigIntLiteral: BigInt +x / /0n / %0n / **-1n can throw TypeError/RangeError.
+        .NumericLiteral | .StringLiteral | .NoSubstitutionTemplateLiteral
+        | .TrueKeyword | .FalseKeyword | .NullKeyword | .RegularExpressionLiteral => true,
+        .Identifier => {
+            if !allow_local_ident { return false }
+            let nm = ssa_node_name(ctx, node)
+            if nm == "arguments" { return false }
+            if ssa_lookup_local(ctx, nm) is .Some(slot) {
+                if !ssa_slot_is_js_param(ctx, slot) { return false }
+                let ti = sema_expr_type(ctx.sema, ctx.module_id, node.raw)
+                return ti.prov == .Proven && ti.ty is .Bool | .I32 | .F64 | .Str
+            }
+            false
+        },
+        .ParenthesizedExpression | .AsExpression | .NonNullExpression
+        | .TypeAssertionExpression | .SatisfiesExpression => {
+            jam_ts.node_child_count(ctx.tree, node) > 0u64
+                && ssa_expr_is_pure_prim(ctx, jam_ts.node_child(ctx.tree, node, 0u64), allow_local_ident)
+        },
+        .PrefixUnaryExpression => {
+            let op = jam_ts.node_op(ctx.tree, node)
+            !(op is .Increment | .Decrement)
+                && jam_ts.node_child_count(ctx.tree, node) > 0u64
+                && ssa_expr_is_pure_prim(ctx, jam_ts.node_child(ctx.tree, node, 0u64), allow_local_ident)
+        },
+        .TypeOfExpression | .VoidExpression => {
+            jam_ts.node_child_count(ctx.tree, node) > 0u64
+                && ssa_expr_is_pure_arg(ctx, jam_ts.node_child(ctx.tree, node, 0u64), allow_local_ident)
+        },
+        .BinaryExpression => {
+            if fn_bin_parts(ctx.tree, node) is .Some((lhs, op, rhs)) {
+                !fn_is_assign_op(op)
+                    && !(op is .InKeyword | .InstanceOfKeyword)
+                    && ssa_expr_is_pure_prim(ctx, lhs, allow_local_ident)
+                    && ssa_expr_is_pure_prim(ctx, rhs, allow_local_ident)
+            } else {
+                false
+            }
+        },
+        .ConditionalExpression => {
+            jam_ts.node_child_count(ctx.tree, node) >= 3u64
+                && ssa_expr_is_pure_prim(ctx, jam_ts.node_child(ctx.tree, node, 0u64), allow_local_ident)
+                && ssa_expr_is_pure_prim(ctx, jam_ts.node_child(ctx.tree, node, 1u64), allow_local_ident)
+                && ssa_expr_is_pure_prim(ctx, jam_ts.node_child(ctx.tree, node, 2u64), allow_local_ident)
+        },
+        _ => false,
+    }
+}
+
+priv fn ssa_expr_is_pure_arg(ctx: SsaLowerCtx, node: jam_ts.NodeId, allow_local_ident: bool) -> bool {
+    let k = jam_ts.node_kind(ctx.tree, node)
+    match k {
+        .Identifier => {
+            if !allow_local_ident { return false }
+            let nm = ssa_node_name(ctx, node)
+            if nm == "arguments" || nm == "undefined" { return false }
+            if ssa_lookup_local(ctx, nm) is .Some(slot) {
+                return ssa_slot_is_js_param(ctx, slot)
+            }
+            false
+        },
+        .ParenthesizedExpression | .AsExpression | .NonNullExpression
+        | .TypeAssertionExpression | .SatisfiesExpression => {
+            jam_ts.node_child_count(ctx.tree, node) > 0u64
+                && ssa_expr_is_pure_arg(ctx, jam_ts.node_child(ctx.tree, node, 0u64), allow_local_ident)
+        },
+        _ => ssa_expr_is_pure_prim(ctx, node, allow_local_ident),
+    }
+}
+
+/// True when every argument in a `CallExpression` (starting at `start_idx`) is
+/// provably pure/side-effect-free (no spread, assignments, calls, member gets,
+/// or coercions that could invoke user code and mutate `recv[prop]` per ECMA-262 §13.3.6.1).
+fn ssa_call_args_are_pure(ctx: SsaLowerCtx, call_node: jam_ts.NodeId, start_idx: u64, allow_local_ident: bool) -> bool {
+    let count = jam_ts.node_child_count(ctx.tree, call_node)
+    for i in start_idx..count {
+        let ch = jam_ts.node_child(ctx.tree, call_node, i)
+        let ck = jam_ts.node_kind(ctx.tree, ch)
+        if ck == .QuestionDotToken || jam_ts.annotation_node(ck) {
+            continue
+        }
+        if ck == .SpreadElement {
+            return false
+        }
+        if !ssa_expr_is_pure_arg(ctx, ch, allow_local_ident) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn expr_emit_invoke_with_args(
     mut ctx: SsaLowerCtx,
     callee: u64,
@@ -1143,13 +1248,16 @@ priv fn expr_lower_optional_chain(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hoo
             let prop_name = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, step, sc - 1))
             let next_is_direct_call = si + 1 < steps.len() &&
                 jam_ts.node_kind(ctx.tree, steps[si + 1]) == .CallExpression &&
-                !expr_has_question_dot(ctx.tree, steps[si + 1])
+                !expr_has_question_dot(ctx.tree, steps[si + 1]) &&
+                ssa_call_args_are_pure(ctx, steps[si + 1], 1, false)
             prev_recv = .Some(cur)
-            prev_prop_name = .Some(prop_name.clone())
             if !next_is_direct_call {
+                // ECMA-262 §13.3.6.1: load method property before evaluating impure call args.
+                prev_prop_name = .None
                 cur = expr_emit_prop_get(mut ctx, cur, prop_name)
             } else {
                 // Defer property lookup until the call step so IcCallMethod can fire.
+                prev_prop_name = .Some(prop_name.clone())
                 cur = cur
             }
         } else if sk == .ElementAccessExpression && sc >= 2 {
@@ -1160,7 +1268,7 @@ priv fn expr_lower_optional_chain(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hoo
         } else if sk == .CallExpression {
             let (args, has_spread) = expr_collect_call_args(mut ctx, step, 1, hooks)
             if prev_prop_name is .Some(mname) && prev_recv is .Some(recv) {
-                if !is_opt && !has_spread {
+                if !is_opt && !has_spread && ssa_call_args_are_pure(ctx, step, 1, false) {
                     cur = expr_emit_method_call(mut ctx, recv, mname, move args)
                 } else {
                     let callee = if is_opt { cur } else { expr_emit_prop_get(mut ctx, recv, mname) }
@@ -1227,12 +1335,14 @@ priv fn expr_lower_call(mut ctx: SsaLowerCtx, node: jam_ts.NodeId, hooks: SsaExp
         if pc >= 2 {
             let recv = ssa_lower_expr_with_hooks(mut ctx, jam_ts.node_child(ctx.tree, callee_node, 0), hooks)
             let prop_name = ssa_node_name(ctx, jam_ts.node_child(ctx.tree, callee_node, pc - 1))
-            let (args, has_spread) = expr_collect_call_args(mut ctx, node, 1, hooks)
-            if has_spread {
-                let fn_v = expr_emit_prop_get(mut ctx, recv, prop_name)
-                return expr_emit_method_call(mut ctx, fn_v, "apply", [recv, args[0]])
+            if ssa_call_args_are_pure(ctx, node, 1, false) {
+                let (args, _) = expr_collect_call_args(mut ctx, node, 1, hooks)
+                return expr_emit_method_call(mut ctx, recv, prop_name, move args)
             }
-            return expr_emit_method_call(mut ctx, recv, prop_name, move args)
+            // ECMA-262 §13.3.6.1: evaluate callee property before impure arguments.
+            let fn_v = expr_emit_prop_get(mut ctx, recv, prop_name)
+            let (args, has_spread) = expr_collect_call_args(mut ctx, node, 1, hooks)
+            return expr_emit_invoke_with_args(mut ctx, fn_v, recv, move args, has_spread)
         }
     }
     if ck == .ElementAccessExpression {

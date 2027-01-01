@@ -23,6 +23,7 @@ pub struct SsaCapturePlan {
     pub uses_new_target: bool = false
     pub uses_super: bool = false
     pub uses_eval: bool = false
+    pub uses_with: bool = false
     pub param_names: Vec<str> = []
 }
 
@@ -99,6 +100,7 @@ struct FnAnalysisState {
     uses_new_target: bool = false
     uses_super: bool = false
     uses_eval: bool = false
+    uses_with: bool = false
     any_eval: bool = false
     param_names: Vec<str> = []
 }
@@ -510,6 +512,14 @@ priv fn fn_scan_node(
         .MetaProperty => {
             if !lex_blocked && fn_is_meta_new_target(text, tree, node) {
                 st.uses_new_target = true
+            }
+        },
+        .WithStatement => {
+            st.any_eval = true
+            st.uses_with = true
+            let n = jam_ts.node_child_count(tree, node)
+            for i in 0..n {
+                fn_scan_node(text, tree, jam_ts.node_child(tree, node, i), mut st, in_child, lex_blocked, shadowed)
             }
         },
         .CallExpression => {
@@ -996,10 +1006,11 @@ pub fn ssa_analyze_captures_with_fields(
     }
 
     // Locals declared in THIS function that are captured by a nested fn are cell-boxed
-    // so both mutations and post-hoisting initializations stay visible to closures.
+    // unless provably immutable and initialized before any closure can capture them.
+    let safe_immut = fn_collect_unboxed_immutable_locals(ctx.text, ctx.tree, param_nodes, preamble_fields, body_node, st, false)
     let mutable_locals: Vec<str> = []
     for d in st.local_decl_list {
-        if st.child_refs.contains(d) {
+        if st.child_refs.contains(d) && !safe_immut.contains(d) {
             mutable_locals.push(d.clone())
         }
     }
@@ -1012,6 +1023,7 @@ pub fn ssa_analyze_captures_with_fields(
         uses_new_target: st.uses_new_target,
         uses_super: st.uses_super,
         uses_eval: st.uses_eval,
+        uses_with: st.uses_with,
         param_names: move st.param_names,
     }
 }
@@ -1107,6 +1119,147 @@ priv fn fn_collect_unboxed_hoisted_fns(
     safe
 }
 
+/// Identify captured variables that are provably immutable and initialized
+/// strictly before any nested closure can capture them (safe to pass by value
+/// without a heap `CellNew`/`CellGet` box).
+priv fn fn_collect_unboxed_immutable_locals(
+    text: str,
+    tree: jam_ts.SyntaxTree,
+    param_nodes: Vec<jam_ts.NodeId>,
+    preamble_fields: Vec<jam_ts.NodeId>,
+    body_node: Option<jam_ts.NodeId>,
+    st: FnAnalysisState,
+    include_exported: bool,
+) -> Set<str> {
+    let safe: Set<str> = Set.new()
+    if st.any_eval {
+        return safe
+    }
+    let early_st = FnAnalysisState {}
+    let empty_sh: Set<str> = Set.new()
+    for pnode in param_nodes {
+        let pc = jam_ts.node_child_count(tree, pnode)
+        let pos: u64 = 0
+        while pos < pc && fn_is_modifier_kind(jam_ts.node_kind(tree, jam_ts.node_child(tree, pnode, pos))) {
+            pos += 1
+        }
+        if pos < pc && jam_ts.node_kind(tree, jam_ts.node_child(tree, pnode, pos)) == .DotDotDotToken {
+            pos += 1
+        }
+        if pos < pc {
+            let ppat = jam_ts.node_child(tree, pnode, pos)
+            fn_scan_pattern_defaults(text, tree, ppat, mut early_st, false, false, empty_sh)
+            if jam_ts.node_op(tree, pnode) == .Equals && pc > pos + 1 {
+                let def_expr = jam_ts.node_child(tree, pnode, pc - 1)
+                if !jam_ts.annotation_node(jam_ts.node_kind(tree, def_expr)) {
+                    fn_scan_node(text, tree, def_expr, mut early_st, false, false, empty_sh)
+                }
+            }
+        }
+    }
+    if !preamble_fields.is_empty() {
+        fn_scan_preamble_fields(text, tree, preamble_fields, mut early_st, empty_sh)
+    }
+    if body_node is .Some(b) {
+        let bk = jam_ts.node_kind(tree, b)
+        if bk is .Block | .SourceFile {
+            let cc = jam_ts.node_child_count(tree, b)
+            for i in 0u64..cc {
+                let ch = jam_ts.node_child(tree, b, i)
+                let ck = jam_ts.node_kind(tree, ch)
+                if ck == .FunctionDeclaration {
+                    fn_scan_nested_fn(text, tree, ch, false, mut early_st, false, empty_sh)
+                } else if include_exported && ck == .ExportDeclaration {
+                    let ec = jam_ts.node_child_count(tree, ch)
+                    for ei in 0u64..ec {
+                        let ech = jam_ts.node_child(tree, ch, ei)
+                        if jam_ts.node_kind(tree, ech) == .FunctionDeclaration {
+                            fn_scan_nested_fn(text, tree, ech, false, mut early_st, false, empty_sh)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Simple unmutated parameters not captured inside param defaults, class field
+    // initializers, or hoisted function declarations are always initialized first.
+    // Skip when `uses_arguments` is true because sloppy-mode `arguments[i] = ...`
+    // can alias and mutate the parameter binding.
+    if !st.uses_arguments {
+        for pname in st.param_names {
+            let cnt = st.decl_counts.lookup(pname) ?? 0u64
+            if cnt == 1u64 && !st.mutated.contains(pname) && !early_st.child_refs.contains(pname) {
+                safe.insert(pname.clone())
+            }
+        }
+    }
+
+    // Direct top-level `const`/`let` bindings in a Block/SourceFile with an initializer,
+    // unique declaration, zero mutations, and no capture in hoisted fns, param defaults,
+    // field initializers, or any statement at or before their own statement index.
+    if body_node is .Some(b) {
+        let bk = jam_ts.node_kind(tree, b)
+        if bk is .Block | .SourceFile {
+            let seen_child_refs: Set<str> = Set.new()
+            let cc = jam_ts.node_child_count(tree, b)
+            for i in 0u64..cc {
+                let stmt = jam_ts.node_child(tree, b, i)
+                let sk = jam_ts.node_kind(tree, stmt)
+                if sk == .FunctionDeclaration {
+                    continue
+                }
+                let stmt_st = FnAnalysisState {}
+                fn_scan_node(text, tree, stmt, mut stmt_st, false, false, empty_sh)
+                for r in stmt_st.ref_list {
+                    if stmt_st.child_refs.contains(r) {
+                        seen_child_refs.insert(r.clone())
+                    }
+                }
+                if sk == .VariableStatement {
+                    let vc = jam_ts.node_child_count(tree, stmt)
+                    for vi in 0u64..vc {
+                        let vl = jam_ts.node_child(tree, stmt, vi)
+                        if jam_ts.node_kind(tree, vl) != .VariableDeclarationList {
+                            continue
+                        }
+                        if !(jam_ts.node_op(tree, vl) is .Const | .Let) {
+                            continue
+                        }
+                        let dc = jam_ts.node_child_count(tree, vl)
+                        for di in 0u64..dc {
+                            let decl = jam_ts.node_child(tree, vl, di)
+                            if jam_ts.node_kind(tree, decl) != .VariableDeclaration {
+                                continue
+                            }
+                            if jam_ts.node_op(tree, decl) != .Equals {
+                                continue
+                            }
+                            if jam_ts.node_child_count(tree, decl) < 2u64 {
+                                continue
+                            }
+                            let pat = jam_ts.node_child(tree, decl, 0u64)
+                            if jam_ts.node_kind(tree, pat) != .Identifier {
+                                continue
+                            }
+                            let nm = jam_ts.node_spelling(text, tree, pat)
+                            let cnt = st.decl_counts.lookup(nm) ?? 0u64
+                            if cnt <= 2u64
+                                && !st.mutated.contains(nm)
+                                && !early_st.child_refs.contains(nm)
+                                && !seen_child_refs.contains(nm)
+                            {
+                                safe.insert(nm.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    safe
+}
+
 /// Analyze which locals declared inside a body (e.g. module top-level) must be boxed
 /// into heap cells because a nested closure captures and mutates (or observes mutations to) them.
 pub fn fn_analyze_top_level_mutable_locals(text: str, tree: jam_ts.SyntaxTree, root: jam_ts.NodeId) -> Vec<str> {
@@ -1115,9 +1268,10 @@ pub fn fn_analyze_top_level_mutable_locals(text: str, tree: jam_ts.SyntaxTree, r
     fn_precollect_body_decls(text, tree, root, mut st)
     fn_scan_node(text, tree, root, mut st, false, false, sh)
     let safe_hoisted = fn_collect_unboxed_hoisted_fns(text, tree, root, st, true)
+    let safe_immut = fn_collect_unboxed_immutable_locals(text, tree, [], [], .Some(root), st, true)
     let out: Vec<str> = []
     for d in st.local_decl_list {
-        if st.child_refs.contains(d) && !safe_hoisted.contains(d) {
+        if st.child_refs.contains(d) && !safe_hoisted.contains(d) && !safe_immut.contains(d) {
             out.push(d.clone())
         }
     }
