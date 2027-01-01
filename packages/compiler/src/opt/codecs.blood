@@ -1148,6 +1148,13 @@ priv fn c_rx_is_str_val(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
     }
 }
 
+priv fn c_rx_is_proven_str_val(val_tv: Map<u64, SsaTypedVal>, v: u64) -> bool {
+    match val_tv.lookup(v) {
+        .Some(tv) => tv.ty == .Str && tv.prov == .Proven,
+        .None => false,
+    }
+}
+
 priv fn c_rx_inc_use(mut uses: Map<u64, u64>, v: u64) {
     uses.insert(v, (uses.lookup(v) ?? 0u64) + 1u64)
 }
@@ -1232,12 +1239,30 @@ priv fn c_rx_find_fn_idx(m: SsaModule, fn_id: u64) -> Option<u64> {
     .None
 }
 
-priv fn c_rx_fn_is_self_recursive(f: SsaFunc) -> bool {
-    for b in f.blocks {
+// Reject direct or mutual recursion over CallDirect/Invoke edges so per-frame `%rx_li_<did>`
+// shadow storage can never be observed stale by a re-entrant call to the owning function.
+priv fn c_rx_fn_is_recursive(m: SsaModule, root_id: u64) -> bool {
+    let visited: Set<u64> = Set.new()
+    let stack: Vec<u64> = []
+    let rfi = c_rx_find_fn_idx(m, root_id) ?? { return true }
+    for b in m.functions[rfi].blocks {
         for inst in b.insts {
-            if inst is .CallDirect { fn_id, .. } && fn_id == f.id { return true }
+            if inst is .CallDirect { fn_id, .. } { stack.push(fn_id) }
         }
-        if b.term is .Invoke { fn_id, .. } && fn_id == f.id { return true }
+        if b.term is .Invoke { fn_id, .. } { stack.push(fn_id) }
+    }
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? { break }
+        if cur == root_id { return true }
+        if visited.contains(cur) { continue }
+        visited.insert(cur)
+        let cfi = c_rx_find_fn_idx(m, cur) ?? { continue }
+        for b in m.functions[cfi].blocks {
+            for inst in b.insts {
+                if inst is .CallDirect { fn_id, .. } { stack.push(fn_id) }
+            }
+            if b.term is .Invoke { fn_id, .. } { stack.push(fn_id) }
+        }
     }
     false
 }
@@ -1312,39 +1337,73 @@ priv fn c_rx_collect_cell_regex_caps(
                 }
             }
         }
-        // Check CellSets and non-MakeClosure escapes of cells in init_f.
+        // Check CellSets, StoreLocal aliasing, RegExp-object escapes, terminators,
+        // and non-MakeClosure escapes of cells in init_f.
+        let rhs_sets: Map<u64, u64> = Map.new()
+        let poisoned_re_vals: Set<u64> = Set.new()
         for b in f.blocks {
             for inst in b.insts {
                 match inst {
-                    .CellNew { .. } | .StoreLocal { .. } | .LoadLocal { .. } | .MakeClosure { .. } => {},
+                    .CellNew { .. } | .MakeClosure { .. } => {},
+                    .StoreLocal { slot, src } => {
+                        // Reject StoreLocal aliasing a cell load or RegExp value into another local.
+                        if !cell_new_vals.contains(src) {
+                            if val_to_slot.lookup(src) is .Some(s) { slot_poison.insert(s); slot_poison.insert(slot) }
+                            if local_re_pf.lookup(src) is .Some(_) { poisoned_re_vals.insert(src) }
+                        }
+                    },
+                    .LoadLocal { .. } => {},
                     .CellSet { cell, val } => {
                         if val_to_slot.lookup(cell) is .Some(slot) {
                             slot_sets.insert(slot, (slot_sets.lookup(slot) ?? 0u64) + 1u64)
                             slot_rhs.insert(slot, val)
+                            if local_re_pf.lookup(val) is .Some(_) {
+                                rhs_sets.insert(val, (rhs_sets.lookup(val) ?? 0u64) + 1u64)
+                            }
+                        } else if local_re_pf.lookup(val) is .Some(_) {
+                            poisoned_re_vals.insert(val)
+                        }
+                    },
+                    .Construct { .. } => {
+                        let cesc: Set<u64> = Set.new()
+                        c_mark_inst_escapes(m, inst, mut cesc)
+                        for s in val_to_slot.keys() {
+                            if cesc.contains(s) { slot_poison.insert(val_to_slot.lookup(s) ?? 0u64) }
+                        }
+                        for rv in local_re_pf.keys() {
+                            if cesc.contains(rv) { poisoned_re_vals.insert(rv) }
                         }
                     },
                     .MakeAsyncFrame { captures, .. } => {
                         for cv in captures {
                             if val_to_slot.lookup(cv) is .Some(s) { slot_poison.insert(s) }
+                            if local_re_pf.lookup(cv) is .Some(_) { poisoned_re_vals.insert(cv) }
                         }
-                    },
-                    .IcSet { obj, val, .. } => {
-                        if val_to_slot.lookup(obj) is .Some(s) { slot_poison.insert(s) }
-                        if val_to_slot.lookup(val) is .Some(s) { slot_poison.insert(s) }
-                    },
-                    .IcSetElem { obj, key, val, .. } => {
-                        if val_to_slot.lookup(obj) is .Some(s) { slot_poison.insert(s) }
-                        if val_to_slot.lookup(key) is .Some(s) { slot_poison.insert(s) }
-                        if val_to_slot.lookup(val) is .Some(s) { slot_poison.insert(s) }
-                    },
-                    .ModuleSet { val, .. } | .FieldSet { val, .. } | .ArraySet { val, .. } | .ArrayPush { val, .. } => {
-                        if val_to_slot.lookup(val) is .Some(s) { slot_poison.insert(s) }
                     },
                     .CellGet { cell, .. } => {
                         if val_to_slot.lookup(cell) is .Some(s) { slot_poison.insert(s) }
                     },
-                    _ => {},
+                    _ => {
+                        let iesc: Set<u64> = Set.new()
+                        c_mark_inst_escapes(m, inst, mut iesc)
+                        for cv in val_to_slot.keys() {
+                            if iesc.contains(cv) {
+                                slot_poison.insert(val_to_slot.lookup(cv) ?? 0u64)
+                            }
+                        }
+                        for rv in local_re_pf.keys() {
+                            if iesc.contains(rv) { poisoned_re_vals.insert(rv) }
+                        }
+                    },
                 }
+            }
+            let tesc: Set<u64> = Set.new()
+            c_mark_term_escapes(b.term, mut tesc)
+            for cv in val_to_slot.keys() {
+                if tesc.contains(cv) { slot_poison.insert(val_to_slot.lookup(cv) ?? 0u64) }
+            }
+            for rv in local_re_pf.keys() {
+                if tesc.contains(rv) { poisoned_re_vals.insert(rv) }
             }
         }
         // Identify and compile ONLY clean regex cell slots (never duplicating ModuleSet regexes).
@@ -1353,6 +1412,8 @@ priv fn c_rx_collect_cell_regex_caps(
             if (slot_cell_count.lookup(slot) ?? 0u64) != 1u64 { continue }
             if (slot_sets.lookup(slot) ?? 0u64) != 1u64 { continue }
             let rhs = slot_rhs.lookup(slot) ?? { continue }
+            if poisoned_re_vals.contains(rhs) { continue }
+            if (rhs_sets.lookup(rhs) ?? 0u64) != 1u64 { continue }
             if local_re_pf.lookup(rhs) is .Some((pat, flg)) {
                 if opt_codecs_compile_regex_desc(pat, flg) is .Some(desc) {
                     let did = plan.regexes.len().to_u32()
@@ -1363,7 +1424,9 @@ priv fn c_rx_collect_cell_regex_caps(
                 }
             }
         }
-        // Propagate clean regex cell slots into MakeClosure captures.
+        // Propagate clean regex cell slots into MakeClosure captures; poison any (fn_id, pidx)
+        // where different MakeClosure sites pass different regex descriptors or non-regex values.
+        let poisoned_fn_pidx: Map<u64, Set<u64>> = Map.new()
         for b in f.blocks {
             for inst in b.insts {
                 if inst is .MakeClosure { fn_id, captures, .. } {
@@ -1372,17 +1435,41 @@ priv fn c_rx_collect_cell_regex_caps(
                     if tf.blocks.is_empty() || captures.len() > tf.blocks[0].params.len() { continue }
                     let cap_base = tf.blocks[0].params.len() - captures.len()
                     for ci in 0..captures.len() {
-                        if val_to_slot.lookup(captures[ci]) is .Some(slot) {
-                            if slot_did.lookup(slot) is .Some(did) {
-                                let pidx = cap_base + ci
-                                let fmap = fn_caps.lookup(fn_id) ?? Map.new()
-                                fmap.insert(pidx, did)
-                                fn_caps.insert(fn_id, move fmap)
-                                let uf = did_use_fns.lookup(did) ?? Set.new()
-                                uf.insert(fn_id)
-                                did_use_fns.insert(did, move uf)
-                            }
+                        let pidx = cap_base + ci
+                        let cur_did: Option<u32> = match val_to_slot.lookup(captures[ci]) {
+                            .Some(slot) => slot_did.lookup(slot),
+                            .None => .None,
                         }
+                        let fmap = fn_caps.lookup(fn_id) ?? Map.new()
+                        let pf = poisoned_fn_pidx.lookup(fn_id) ?? Set.new()
+                        match cur_did {
+                            .Some(did) => {
+                                if pf.contains(pidx) {
+                                    poisoned_dids.insert(did)
+                                } else if fmap.lookup(pidx) is .Some(prev_did) {
+                                    if prev_did != did {
+                                        pf.insert(pidx)
+                                        fmap.remove(pidx)
+                                        poisoned_dids.insert(prev_did)
+                                        poisoned_dids.insert(did)
+                                    }
+                                } else {
+                                    fmap.insert(pidx, did)
+                                    let uf = did_use_fns.lookup(did) ?? Set.new()
+                                    uf.insert(fn_id)
+                                    did_use_fns.insert(did, move uf)
+                                }
+                            },
+                            .None => {
+                                pf.insert(pidx)
+                                if fmap.lookup(pidx) is .Some(prev_did) {
+                                    poisoned_dids.insert(prev_did)
+                                    fmap.remove(pidx)
+                                }
+                            },
+                        }
+                        poisoned_fn_pidx.insert(fn_id, move pf)
+                        fn_caps.insert(fn_id, move fmap)
                     }
                 }
             }
@@ -1402,14 +1489,20 @@ priv fn c_rx_collect_cell_regex_caps(
                 cell_vals.insert(tf.blocks[0].params[pidx].val, cmap.lookup(pidx) ?? 0u32)
             }
         }
-        // Track single-write local slots storing a captured cell parameter.
+        // Track single-write local slots storing a captured cell parameter; poison if overwritten.
         for b in tf.blocks {
             for inst in b.insts {
                 if inst is .StoreLocal { slot, src } {
                     slot_writes.insert(slot, (slot_writes.lookup(slot) ?? 0u64) + 1u64)
                     if cell_vals.lookup(src) is .Some(did) {
-                        cell_slots.insert(slot, did)
-                    } else {
+                        if cell_slots.lookup(slot) is .Some(prev_did) {
+                            poisoned_dids.insert(prev_did)
+                            poisoned_dids.insert(did)
+                        } else {
+                            cell_slots.insert(slot, did)
+                        }
+                    } else if cell_slots.lookup(slot) is .Some(prev_did) {
+                        poisoned_dids.insert(prev_did)
                         cell_slots.remove(slot)
                     }
                 }
@@ -1469,10 +1562,8 @@ priv fn c_rx_collect_cell_regex_caps(
                 if did.to_u64() < plan.regexes.len() && plan.regexes[did.to_u64()].is_global {
                     if did_use_fns.lookup(did) is .Some(uf) {
                         if uf.len() == 1u64 {
-                            if c_rx_find_fn_idx(m, fn_id) is .Some(tfi) {
-                                if !c_rx_fn_is_self_recursive(m.functions[tfi]) {
-                                    single_fn_g.insert(did)
-                                }
+                            if !c_rx_fn_is_recursive(m, fn_id) {
+                                single_fn_g.insert(did)
                             }
                         }
                     }
@@ -1648,7 +1739,7 @@ priv fn opt_codecs_regex_func(
                     last_li0_did = .None
                 },
                 .IcCallMethod { recv, name_id, args, .. } => {
-                    if name_id < m.strings.len() && m.strings[name_id] == "match" && args.len() == 1 && c_rx_is_str_val(val_tv, recv) {
+                    if name_id < m.strings.len() && m.strings[name_id] == "match" && args.len() == 1 && c_rx_is_proven_str_val(val_tv, recv) {
                         if re_origin.lookup(args[0]) is .Some(did) && did.to_u64() < plan.regexes.len() && !plan.regexes[did.to_u64()].is_global {
                             match_arg_clean_ok.insert((bi << 32) | ii)
                             continue
@@ -1696,16 +1787,24 @@ priv fn opt_codecs_regex_func(
         }
     }
 
-    // Also verify global regexes have no un-dominated continuing exec calls.
+    // Verify global regexes have no un-dominated continuing exec calls AND pair each
+    // `re.lastIndex = 0` strictly with a following `re.exec(...)` in the same basic block
+    // before any call/branch/escape (never dropping a cross-block reset).
     let global_exec_ok: Set<u32> = Set.new()
+    let paired_reset_sites: Set<u64> = Set.new()
+    let paired_exec_sites: Set<u64> = Set.new()
     for bi in 0..f.blocks.len() {
         let insts = f.blocks[bi].insts
         let saw_reset: Set<u32> = Set.new()
+        let pending_li_key: Map<u32, u64> = Map.new()
         for ii in 0..insts.len() {
             let inst = insts[ii]
             let key = (bi << 32) | ii
             if inst is .IcSet { obj, name_id, .. } && li_zero_set_sites.contains(key) {
-                if re_origin.lookup(obj) is .Some(did) { saw_reset.insert(did) }
+                if re_origin.lookup(obj) is .Some(did) {
+                    saw_reset.insert(did)
+                    pending_li_key.insert(did, key)
+                }
                 continue
             }
             let call_did: Option<u32> = match inst {
@@ -1726,14 +1825,36 @@ priv fn opt_codecs_regex_func(
             }
             if call_did is .Some(did) && did.to_u64() < plan.regexes.len() && plan.regexes[did.to_u64()].is_global {
                 if single_fn_g.contains(did) && !poisoned_global_dids.contains(did) {
-                    if !saw_reset.contains(did) {
-                        let rb = reset_bbs_by_did.lookup(did) ?? Set.new()
-                        if !c_rx_dominated_by_reset(f, bi, rb) {
+                    if pending_li_key.lookup(did) is .Some(rkey) {
+                        paired_reset_sites.insert(rkey)
+                        paired_exec_sites.insert(key)
+                        pending_li_key.remove(did)
+                    } else if !saw_reset.contains(did) {
+                        // Exclude `bi` itself so a later reset in the same block cannot dominate an earlier exec.
+                        let rb_prev = reset_bbs_by_did.lookup(did) ?? Set.new()
+                        let rb_strict: Set<u64> = Set.new()
+                        for rbi in 0..f.blocks.len() {
+                            if rbi != bi && rb_prev.contains(rbi) { rb_strict.insert(rbi) }
+                        }
+                        if !c_rx_dominated_by_reset(f, bi, rb_strict) {
                             poisoned_global_dids.insert(did)
                         }
                     }
                 }
+            } else {
+                // Any intervening call/side-effect invalidates same-block reset pairing.
+                match inst {
+                    .CallDirect { .. } | .CallIndirect { .. } | .IcCallMethod { .. } | .EvalDynamic { .. } | .Construct { .. } | .IcSet { .. } | .IcSetElem { .. } => {
+                        for pdid in pending_li_key.keys() { poisoned_global_dids.insert(pdid) }
+                        pending_li_key = Map.new()
+                    },
+                    _ => {},
+                }
             }
+        }
+        // Any `re.lastIndex = 0` NOT consumed in the same basic block poisons `did` (keeps original IcSet intact!).
+        for pdid in pending_li_key.keys() {
+            poisoned_global_dids.insert(pdid)
         }
     }
     for rv in re_origin.keys() {
@@ -1747,7 +1868,6 @@ priv fn opt_codecs_regex_func(
     for bi in 0..f.blocks.len() {
         let old_insts = f.blocks[bi].insts.clone()
         let new_insts: Vec<SsaInst> = []
-        let pending_reset: Set<u32> = Set.new()
         for ii in 0..old_insts.len() {
             let inst = old_insts[ii]
             let key = (bi << 32) | ii
@@ -1759,10 +1879,9 @@ priv fn opt_codecs_regex_func(
                     if can_rw { continue }
                 }
             }
-            // Drop `re.lastIndex = 0` when absorbed into the following mode-0 exec intrinsic.
-            if inst is .IcSet { obj, .. } && li_zero_set_sites.contains(key) {
+            // Drop `re.lastIndex = 0` ONLY when strictly paired with a same-block mode-0 exec intrinsic.
+            if inst is .IcSet { obj, .. } && paired_reset_sites.contains(key) {
                 if re_origin.lookup(obj) is .Some(did) && global_exec_ok.contains(did) {
-                    pending_reset.insert(did)
                     continue
                 }
             }
@@ -1776,7 +1895,7 @@ priv fn opt_codecs_regex_func(
                 .IcCallMethod { dst, recv, name_id, args, tv, .. } => {
                     if args.len() == 1 && name_id < m.strings.len() {
                         let mn = m.strings[name_id]
-                        if match_arg_clean_ok.contains(key) && c_rx_is_str_val(val_tv, recv) {
+                        if match_arg_clean_ok.contains(key) && c_rx_is_proven_str_val(val_tv, recv) {
                             if re_origin.lookup(args[0]) is .Some(did) && !escaped.contains(args[0]) {
                                 rw_kind = 2u8; rw_did = did; rw_dst = dst; rw_text = recv; rw_tv = tv
                             }
@@ -1840,8 +1959,7 @@ priv fn opt_codecs_regex_func(
                     })
                 } else {
                     let mode_v = ssa_alloc_val(mut f)
-                    let is_reset = pending_reset.contains(rw_did)
-                    if is_reset { pending_reset.remove(rw_did) }
+                    let is_reset = paired_exec_sites.contains(key)
                     new_insts.push(.ConstI32 { dst: mode_v, val: if is_reset { 0 } else { 1 } })
                     new_insts.push(.IntrinsicCall {
                         dst: rw_dst,
@@ -1965,6 +2083,87 @@ priv fn c_rx_val_only_match_uses(
     true
 }
 
+// Return `true` if any incoming exec `sv` can run while `phi_v` is still live
+// (stopping backwards liveness at `hdr_bi` entry so next-iteration execs don't conflict).
+priv fn c_rx_phi_overlaps_exec(
+    f: SsaFunc,
+    hdr_bi: u64,
+    phi_v: u64,
+    srcs: [u64],
+    exec_loc: Map<u64, (u64, u64)>,
+) -> bool {
+    let bb_idx_by_id: Map<u64, u64> = Map.new()
+    let preds: Vec<Vec<u64>> = []
+    for bi in 0..f.blocks.len() {
+        bb_idx_by_id.insert(f.blocks[bi].id, bi)
+        preds.push([])
+    }
+    for bi in 0..f.blocks.len() {
+        match f.blocks[bi].term {
+            .Br { target, .. } => {
+                if bb_idx_by_id.lookup(target) is .Some(ni) { preds[ni].push(bi) }
+            },
+            .CondBr { then_bb, else_bb, .. } => {
+                if bb_idx_by_id.lookup(then_bb) is .Some(ni) { preds[ni].push(bi) }
+                if bb_idx_by_id.lookup(else_bb) is .Some(ni) { preds[ni].push(bi) }
+            },
+            .Switch { cases, default_bb, .. } => {
+                for c in cases {
+                    if bb_idx_by_id.lookup(c.target) is .Some(ni) { preds[ni].push(bi) }
+                }
+                if bb_idx_by_id.lookup(default_bb) is .Some(ni) { preds[ni].push(bi) }
+            },
+            .Invoke { normal_bb, unwind_bb, .. } => {
+                if bb_idx_by_id.lookup(normal_bb) is .Some(ni) { preds[ni].push(bi) }
+                if bb_idx_by_id.lookup(unwind_bb) is .Some(ni) { preds[ni].push(bi) }
+            },
+            _ => {},
+        }
+    }
+    let live_in: Set<u64> = Set.new()
+    let live_out: Set<u64> = Set.new()
+    let work: Vec<u64> = []
+    for bi in 0..f.blocks.len() {
+        let uses_phi = for inst in f.blocks[bi].insts {
+            let uv: Vec<u64> = []
+            ssa_inst_uses(inst, mut uv)
+            let hit = for u in uv { if u == phi_v { break true } } else { false }
+            if hit { break true }
+        } else { false }
+        if uses_phi && bi != hdr_bi {
+            live_in.insert(bi)
+            work.push(bi)
+        }
+    }
+    while !work.is_empty() {
+        let cur = work.pop() ?? { break }
+        for p in preds[cur] {
+            if !live_out.contains(p) { live_out.insert(p) }
+            if p != hdr_bi && !live_in.contains(p) {
+                live_in.insert(p)
+                work.push(p)
+            }
+        }
+    }
+    for sv in srcs {
+        if exec_loc.lookup(sv) is .Some((s_bi, s_ii)) {
+            if live_out.contains(s_bi) { return true }
+            let ii = f.blocks[s_bi].insts.len()
+            while ii > s_ii + 1 {
+                ii -= 1
+                let uv: Vec<u64> = []
+                ssa_inst_uses(f.blocks[s_bi].insts[ii], mut uv)
+                for u in uv {
+                    if u == phi_v { return true }
+                }
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
 priv fn c_rx_scalarize_matches(mut f: SsaFunc, plan: OptCodecsPlan) {
     let i32s = c_rx_find_const_i32_map(f)
     let nulls = c_rx_find_null_set(f)
@@ -2057,6 +2256,7 @@ priv fn c_rx_scalarize_matches(mut f: SsaFunc, plan: OptCodecsPlan) {
                 }
             }
             if !srcs_ok { continue }
+            if c_rx_phi_overlaps_exec(f, bi, phi_v, srcs, exec_loc) { continue }
             let sid = next_slot; next_slot += 1
             val_to_slot.insert(phi_v, sid)
             for sv in srcs {
