@@ -708,6 +708,21 @@ static JSValue op_compress_dispatch(JSContext *ctx, JSValueConst this_val, int a
     return call_dispatch_op(ctx, argc, argv, jam_web_compress_dispatch);
 }
 
+static JSValue op_tz_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return call_dispatch_op(ctx, argc, argv, jam_web_tz_dispatch);
+}
+
+static JSValue op_temporal_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return call_dispatch_op(ctx, argc, argv, jam_web_temporal_dispatch);
+}
+
+static JSValue op_intl_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    return call_dispatch_op(ctx, argc, argv, jam_web_intl_dispatch);
+}
+
 /* req wire format: [state_len:u32 LE][state_bytes][chunk_bytes]. */
 static JSValue op_sse_dispatch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
@@ -1032,6 +1047,9 @@ static const JSCFunctionListEntry kOpsFuncs[] = {
     JS_CFUNC_DEF("cryptoDispatch", 2, op_crypto_dispatch),
     JS_CFUNC_DEF("compressDispatch", 2, op_compress_dispatch),
     JS_CFUNC_DEF("sseDispatch", 2, op_sse_dispatch),
+    JS_CFUNC_DEF("tzDispatch", 2, op_tz_dispatch),
+    JS_CFUNC_DEF("temporalDispatch", 2, op_temporal_dispatch),
+    JS_CFUNC_DEF("intlDispatch", 2, op_intl_dispatch),
 };
 
 JSValue jam_web_ops_new_object(JSContext *ctx) {

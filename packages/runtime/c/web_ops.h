@@ -140,6 +140,21 @@ int32_t jam_web_compress_dispatch(
     const uint8_t *req, size_t req_len,
     uint8_t *out, size_t out_cap,
     uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_tz_dispatch(
+    uint32_t op,
+    const uint8_t *req, size_t req_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_temporal_dispatch(
+    uint32_t op,
+    const uint8_t *req, size_t req_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
+int32_t jam_web_intl_dispatch(
+    uint32_t op,
+    const uint8_t *req, size_t req_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len, size_t out_len_cap);
 int32_t jam_web_sse_dispatch(
     uint32_t op,
     const uint8_t *state_in, size_t state_in_len,
