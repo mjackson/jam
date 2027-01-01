@@ -23,6 +23,8 @@ pub const OPT_INLINE_SINGLE_USE_INSTS: u64 = 64u64
 pub const OPT_INLINE_SINGLE_USE_BLOCKS: u64 = 12u64
 pub const OPT_INLINE_CALLBACK_WRAPPER_INSTS: u64 = 80u64
 pub const OPT_INLINE_CALLBACK_WRAPPER_BLOCKS: u64 = 16u64
+pub const OPT_INLINE_SHAPE_HELPER_INSTS: u64 = 80u64
+pub const OPT_INLINE_SHAPE_HELPER_BLOCKS: u64 = 12u64
 pub const OPT_INLINE_LOOP_MAX_INSTS: u64 = 96u64
 pub const OPT_INLINE_LOOP_MAX_BLOCKS: u64 = 16u64
 pub const OPT_INLINE_MAX_DEPTH: u64 = 3u64
@@ -699,9 +701,50 @@ priv fn opt_inline_can_hint_narrow(act: SsaTypedVal, exp: SsaTypedVal) -> bool {
         return false
     }
     if act.rc == .Unboxed {
-        return act.prov == .Proven && ssa_type_is_unboxed_scalar(act.ty) && exp.rc == .Owned
+        return false
     }
     !(exp.rc == .Owned && act.rc == .Borrowed)
+}
+
+priv fn opt_inline_can_preserve_scalar_param(
+    act: SsaTypedVal,
+    ptv: SsaTypedVal,
+    used_in_rc: bool,
+) -> bool {
+    if used_in_rc {
+        return false
+    }
+    if act.prov != .Proven || act.rc != .Unboxed || !ssa_type_is_unboxed_scalar(act.ty) {
+        return false
+    }
+    if ptv.rc != .Owned || ptv.prov == .Proven {
+        return false
+    }
+    act.ty == ptv.ty || ptv.ty == .Dynamic
+}
+
+priv fn opt_inline_callee_is_shape_helper(callee: SsaFunc) -> bool {
+    if callee.is_async || callee.is_generator || callee.has_this || callee.has_new_target {
+        return false
+    }
+    let touches_shape = false
+    for b in callee.blocks {
+        if b.unwind_target.is_some() { return false }
+        for inst in b.insts {
+            match inst {
+                .NewAotObject { .. } | .FieldGet { .. } | .FieldSet { .. }
+                | .IcGet { .. } | .IcSet { .. } => {
+                    touches_shape = true
+                },
+                .CallDirect { .. } | .CallIndirect { .. } | .IcCallMethod { .. }
+                | .MakeClosure { .. } | .EvalDynamic { .. } | .Construct { .. } => {
+                    return false
+                },
+                _ => {},
+            }
+        }
+    }
+    touches_shape
 }
 
 priv fn opt_inline_can_devirt(
@@ -1423,6 +1466,10 @@ priv fn opt_inline_check_callee(
         if OPT_INLINE_SINGLE_USE_INSTS > max_insts { max_insts = OPT_INLINE_SINGLE_USE_INSTS }
         if OPT_INLINE_SINGLE_USE_BLOCKS > max_blocks { max_blocks = OPT_INLINE_SINGLE_USE_BLOCKS }
     }
+    if opt_inline_callee_is_shape_helper(callee) {
+        if OPT_INLINE_SHAPE_HELPER_INSTS > max_insts { max_insts = OPT_INLINE_SHAPE_HELPER_INSTS }
+        if OPT_INLINE_SHAPE_HELPER_BLOCKS > max_blocks { max_blocks = OPT_INLINE_SHAPE_HELPER_BLOCKS }
+    }
     if callee.blocks.len() > max_blocks {
         return .SkipBudget
     }
@@ -1461,6 +1508,14 @@ priv fn opt_inline_check_callee(
         for _ in 0..callee.blocks.len() { all_r.push(true) }
         let empty_cb: Map<u64, bool> = Map.new()
         (move all_r, move empty_cb)
+    }
+    let (ret_reach, _): (Vec<bool>, Map<u64, bool>) = if is_async_sync {
+        let copy_r: Vec<bool> = []
+        for rv in reach { copy_r.push(rv) }
+        let empty_cb2: Map<u64, bool> = Map.new()
+        (move copy_r, move empty_cb2)
+    } else {
+        ssa_fn_reachable_blocks(callee)
     }
     let callee_tv = opt_inline_val_tv_map(callee)
     let ret_count: u64 = 0u64
@@ -1506,21 +1561,23 @@ priv fn opt_inline_check_callee(
                 throw_count += 1u64
             },
             .Ret { val } => {
-                ret_count += 1u64
-                if !is_async_sync {
-                    match val {
-                        .None => {
-                            let utv = SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
-                            if !opt_inline_tv_compat(tbl, utv, call_tv) && !opt_inline_can_hint_narrow(utv, call_tv) {
-                                return .SkipEffects
-                            }
-                        },
-                        .Some(rv) => {
-                            let rtv = callee_tv.lookup(rv) ?? { return .SkipEffects }
-                            if !opt_inline_tv_compat(tbl, rtv, call_tv) && !opt_inline_can_hint_narrow(rtv, call_tv) {
-                                return .SkipEffects
-                            }
-                        },
+                if ret_reach[cbi] {
+                    ret_count += 1u64
+                    if !is_async_sync {
+                        match val {
+                            .None => {
+                                let utv = SsaTypedVal { ty: .Undefined, prov: .Proven, rc: .Unboxed }
+                                if !opt_inline_tv_compat(tbl, utv, call_tv) && !opt_inline_can_hint_narrow(utv, call_tv) {
+                                    return .SkipEffects
+                                }
+                            },
+                            .Some(rv) => {
+                                let rtv = callee_tv.lookup(rv) ?? { return .SkipEffects }
+                                if !opt_inline_tv_compat(tbl, rtv, call_tv) && !opt_inline_can_hint_narrow(rtv, call_tv) {
+                                    return .SkipEffects
+                                }
+                            },
+                        }
                     }
                 }
             },
@@ -1569,12 +1626,48 @@ priv fn opt_inline_splice_callee(
     next_bb_id += 1u64
 
     // 3. Allocate fresh SSA value IDs for all values defined in callee.
-    let val_map: Map<u64, u64> = Map.new()
+    let rc_used_vals: Set<u64> = Set.new()
     for cb in callee.blocks {
-        for p in cb.params {
+        for inst in cb.insts {
+            match inst {
+                .RcDup { src, .. } | .RcFree { src } => { rc_used_vals.insert(src) },
+                _ => {},
+            }
+        }
+    }
+    let entry_param_tvs: Vec<SsaTypedVal> = []
+    let entry_params = callee.blocks[0].params
+    for pi in 0..entry_params.len() {
+        let p = entry_params[pi]
+        let ptv = SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+        let kept_tv = if pi < args.len() {
+            if caller_tv.lookup(args[pi]) is .Some(act) {
+                if opt_inline_can_preserve_scalar_param(act, ptv, rc_used_vals.contains(p.val)) {
+                    act
+                } else {
+                    ptv
+                }
+            } else {
+                ptv
+            }
+        } else {
+            ptv
+        }
+        entry_param_tvs.push(kept_tv)
+    }
+    let val_map: Map<u64, u64> = Map.new()
+    for cbi in 0..callee.blocks.len() {
+        let cb = callee.blocks[cbi]
+        for pi in 0..cb.params.len() {
+            let p = cb.params[pi]
             let nv = ssa_alloc_val(mut caller)
             val_map.insert(p.val, nv)
-            caller_tv.insert(nv, SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc })
+            let p_tv = if cbi == 0u64 && pi < entry_param_tvs.len() {
+                entry_param_tvs[pi]
+            } else {
+                SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+            }
+            caller_tv.insert(nv, p_tv)
         }
         for inst in cb.insts {
             if ssa_inst_def(inst) is .Some(d) {
@@ -1614,15 +1707,22 @@ priv fn opt_inline_splice_callee(
     let callee_tv = opt_inline_val_tv_map(callee)
     // 5. Append cloned callee blocks with `Ret` lowered to `Br cont_id`.
     let added_insts: u64 = 0u64
-    for cb in callee.blocks {
+    for cbi in 0..callee.blocks.len() {
+        let cb = callee.blocks[cbi]
         let new_id = opt_inline_map_bb(bb_map, cb.id)
         let new_params: Vec<SsaBlockParam> = []
-        for p in cb.params {
+        for pi in 0..cb.params.len() {
+            let p = cb.params[pi]
+            let p_tv = if cbi == 0u64 && pi < entry_param_tvs.len() {
+                entry_param_tvs[pi]
+            } else {
+                SsaTypedVal { ty: p.ty, prov: p.prov, rc: p.rc }
+            }
             new_params.push(SsaBlockParam {
                 val: opt_inline_map_val(val_map, p.val),
-                ty: p.ty,
-                prov: p.prov,
-                rc: p.rc,
+                ty: p_tv.ty,
+                prov: p_tv.prov,
+                rc: p_tv.rc,
             })
         }
         let new_insts: Vec<SsaInst> = []

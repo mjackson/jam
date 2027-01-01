@@ -567,6 +567,376 @@ fn sp_shape_id_in_range(planner: ShapePlanner, sid: u64) -> bool {
     false
 }
 
+/// Compute canonical shared physical field offsets across `layouts` (2+ shapes
+/// with consistent `FieldSlotKind` for every shared field name and no duplicate
+/// fields inside any layout), while preserving **exact JS declaration/insertion
+/// order** in each output layout's `fields`.
+pub fn sp_layout_group_shared_offsets(layouts: [ShapeLayout]) -> Option<(Vec<ShapeLayout>, u32, u32)> {
+    let n = layouts.len()
+    if n < 2u64 { return .None }
+    let kind_by_name: Map<str, FieldSlotKind> = Map.new()
+    let all_defs: Vec<(str, FieldSlotKind)> = []
+    for li in 0..n {
+        let sh = layouts[li]
+        if sh.fields.is_empty() || sp_layout_has_dup_fields(sh) { return .None }
+        for f in sh.fields {
+            if kind_by_name.lookup(f.name) is .Some(prev_k) {
+                if prev_k != f.kind { return .None }
+            } else {
+                kind_by_name.insert(f.name.clone(), f.kind)
+                all_defs.push((f.name.clone(), f.kind))
+            }
+        }
+    }
+    sp_sort_field_defs(mut all_defs)
+    let canon = sema_layout_shape(0u64, "", all_defs, true)
+    let offset_by_name: Map<str, u32> = Map.new()
+    for cf in canon.fields {
+        offset_by_name.insert(cf.name.clone(), cf.offset)
+    }
+    let out: Vec<ShapeLayout> = []
+    for li in 0..n {
+        let sh = layouts[li]
+        let new_fields: Vec<FieldSlot> = []
+        for f in sh.fields {
+            let off = offset_by_name.lookup(f.name) ?? { return .None }
+            new_fields.push(FieldSlot {
+                name: f.name.clone(),
+                kind: f.kind,
+                offset: off,
+                size: f.size,
+                align: f.align,
+            })
+        }
+        out.push(ShapeLayout {
+            id: sh.id,
+            name: sh.name.clone(),
+            fields: move new_fields,
+            byte_size: canon.byte_size,
+            align: canon.align,
+            is_sealed: sh.is_sealed,
+        })
+    }
+    .Some((move out, canon.byte_size, canon.align))
+}
+
+/// Assign a fresh contiguous `shape_id` range `[lo_shape_id, hi_shape_id]` for
+/// `2..=8` multi-order shape layouts sharing a consistent field-type union,
+/// giving every field name a single canonical physical offset across the group
+/// while preserving **exact JS declaration/insertion order** in `sh.fields`.
+pub fn plan_shared_offset_interface_shapes(
+    mut planner: ShapePlanner,
+    name_prefix: str,
+    variant_layouts: [ShapeLayout],
+) -> Option<PrefixShapeUnionPlan> {
+    let n = variant_layouts.len()
+    if n < 2u64 || n > SHAPE_UNION_RANGE_MAX_VARIANTS {
+        return .None
+    }
+    let (canon_layouts, _, _) = sp_layout_group_shared_offsets(variant_layouts) ?? { return .None }
+    let common_count: u64 = 0u64
+    for f in canon_layouts[0u64].fields {
+        let in_all = true
+        for i in 1..n {
+            let found = false
+            for vf in canon_layouts[i].fields {
+                if vf.name == f.name && vf.kind == f.kind {
+                    found = true
+                    break
+                }
+            }
+            if !found { in_all = false; break }
+        }
+        if in_all { common_count += 1u64 }
+    }
+    let lo = planner.shapes.len()
+    let variant_shape_ids: Vec<u64> = []
+    for i in 0..n {
+        let sid = planner.shapes.len()
+        let src = canon_layouts[i]
+        let nm = if !src.name.is_empty() { src.name.clone() } else { "${name_prefix}_${i}" }
+        planner.shapes.push(ShapeLayout {
+            id: sid,
+            name: move nm,
+            fields: src.fields.clone(),
+            byte_size: src.byte_size,
+            align: src.align,
+            is_sealed: src.is_sealed,
+        })
+        variant_shape_ids.push(sid)
+    }
+    let hi = planner.shapes.len() - 1u64
+    let union_id = planner.union_ranges.len()
+    while planner.union_ranges.contains(union_id) {
+        union_id += 1u64
+    }
+    let range = UnionRange { union_id, lo_shape_id: lo, hi_shape_id: hi }
+    planner.union_ranges.insert(union_id, range)
+    .Some(PrefixShapeUnionPlan {
+        union_id,
+        range,
+        shared_prefix_len: common_count,
+        variant_shape_ids: move variant_shape_ids,
+    })
+}
+
+priv fn sp_shapes_same_field_set(a: ShapeLayout, b: ShapeLayout) -> bool {
+    if a.fields.len() != b.fields.len() || a.fields.is_empty() { return false }
+    for fa in a.fields {
+        let found = false
+        for fb in b.fields {
+            if fa.name == fb.name {
+                if fa.kind != fb.kind { return false }
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn sp_shapes_kinds_compatible(a: ShapeLayout, b: ShapeLayout) -> (bool, u64) {
+    let shared: u64 = 0u64
+    for fa in a.fields {
+        for fb in b.fields {
+            if fa.name == fb.name {
+                if fa.kind != fb.kind { return (false, 0u64) }
+                shared += 1u64
+                break
+            }
+        }
+    }
+    (true, shared)
+}
+
+priv fn sp_shape_fields_subset_of(sh: ShapeLayout, superset: Set<str>) -> bool {
+    if sh.fields.is_empty() { return false }
+    for f in sh.fields {
+        if !superset.contains(f.name) { return false }
+    }
+    true
+}
+
+priv fn sp_remap_ssa_type(ty: SsaType, remap: Map<u64, u64>) -> SsaType {
+    match ty {
+        .Shape { shape_id } => .Shape { shape_id: remap.lookup(shape_id) ?? shape_id },
+        _ => ty,
+    }
+}
+
+priv fn sp_canonicalize_multi_order_shapes(planner: ShapePlanner, mut db: SemaDb) {
+    let n = db.shapes.len()
+    if n < 2u64 { return }
+
+    // Never reorder or alter shapes belonging to existing union or class ranges.
+    let pinned: Set<u64> = Set.new()
+    for r in db.union_ranges.values() {
+        let s = r.lo_shape_id
+        while s <= r.hi_shape_id && s < n {
+            pinned.insert(s)
+            s += 1u64
+        }
+    }
+    for r in planner.class_ranges.values() {
+        let s = r.lo_shape_id
+        while s <= r.hi_shape_id && s < n {
+            pinned.insert(s)
+            s += 1u64
+        }
+    }
+
+    // Build interface field-name supersets from declared non-sealed shapes (e.g. `PolyBase`).
+    let iface_sets: Vec<Set<str>> = []
+    for sh in db.shapes {
+        if !sh.is_sealed && sh.fields.len() >= 2u64 && !sp_layout_has_dup_fields(sh) {
+            let fs: Set<str> = Set.new()
+            for f in sh.fields { fs.insert(f.name.clone()) }
+            iface_sets.push(move fs)
+        }
+    }
+
+    let eligible: Vec<u64> = []
+    for i in 0..n {
+        let sh = db.shapes[i]
+        if !pinned.contains(i) && sh.is_sealed && !sh.fields.is_empty() && !sp_layout_has_dup_fields(sh) {
+            eligible.push(i)
+        }
+    }
+    if eligible.len() < 2u64 { return }
+
+    let assigned: Set<u64> = Set.new()
+    let groups: Vec<Vec<u64>> = []
+
+    // Pass 1: exact same (name, kind) field sets with different property insertion orders.
+    for ei in 0..eligible.len() {
+        let seed_id = eligible[ei]
+        if assigned.contains(seed_id) { continue }
+        let grp: Vec<u64> = [seed_id]
+        for ej in (ei + 1u64)..eligible.len() {
+            let cand_id = eligible[ej]
+            if assigned.contains(cand_id) || grp.len() >= SHAPE_UNION_RANGE_MAX_VARIANTS { continue }
+            if sp_shapes_same_field_set(db.shapes[seed_id], db.shapes[cand_id]) {
+                grp.push(cand_id)
+            }
+        }
+        if grp.len() >= 2u64 {
+            for gid in grp { assigned.insert(gid) }
+            groups.push(move grp)
+        }
+    }
+
+    // Pass 2: shapes belonging to the same declared interface field-name family
+    // (e.g. `object_shape.ts`'s `poly[]` matching `PolyBase`) with consistent kinds
+    // and at least 2 shared fields across the group.
+    for iface_set in iface_sets {
+        let grp: Vec<u64> = []
+        for sid in eligible {
+            if assigned.contains(sid) || grp.len() >= SHAPE_UNION_RANGE_MAX_VARIANTS { continue }
+            if !sp_shape_fields_subset_of(db.shapes[sid], iface_set) { continue }
+            let ok = true
+            for gid in grp {
+                let (compat, shared) = sp_shapes_kinds_compatible(db.shapes[gid], db.shapes[sid])
+                if !compat || shared < 2u64 { ok = false; break }
+            }
+            if ok { grp.push(sid) }
+        }
+        if grp.len() >= 2u64 {
+            let layouts: Vec<ShapeLayout> = []
+            for gid in grp { layouts.push(db.shapes[gid].clone()) }
+            if sp_layout_group_shared_offsets(layouts).is_some() {
+                for gid in grp { assigned.insert(gid) }
+                groups.push(move grp)
+            }
+        }
+    }
+
+    if groups.is_empty() { return }
+
+    // Apply canonical shared physical offsets while preserving exact JS insertion order.
+    let updated_shapes: Vec<ShapeLayout> = []
+    for sh in db.shapes { updated_shapes.push(sh.clone()) }
+    for grp in groups {
+        let layouts: Vec<ShapeLayout> = []
+        for gid in grp { layouts.push(updated_shapes[gid].clone()) }
+        if sp_layout_group_shared_offsets(layouts) is .Some((canon_layouts, _, _)) {
+            for k in 0..grp.len() {
+                updated_shapes[grp[k]] = canon_layouts[k].clone()
+            }
+        }
+    }
+
+    // Check if every group already has consecutive shape IDs; if not, reorder
+    // `db.shapes` keeping each existing `union_range` contiguous as a single block.
+    let need_reorder = false
+    for grp in groups {
+        for k in 1..grp.len() {
+            if grp[k] != grp[0u64] + k {
+                need_reorder = true
+                break
+            }
+        }
+        if need_reorder { break }
+    }
+
+    if !need_reorder {
+        db.shapes = move updated_shapes
+        for grp in groups {
+            let lo = grp[0u64]
+            let hi = grp[grp.len() - 1u64]
+            let uid = db.union_ranges.len()
+            while db.union_ranges.contains(uid) { uid += 1u64 }
+            if sema_union_range_valid(UnionRange { union_id: uid, lo_shape_id: lo, hi_shape_id: hi }, db.shapes.len()) {
+                sema_register_union_range(mut db, uid, lo, hi)
+            }
+        }
+        return
+    }
+
+    let emitted: Set<u64> = Set.new()
+    let grp_by_first: Map<u64, u64> = Map.new()
+    let grp_member: Set<u64> = Set.new()
+    for gi in 0..groups.len() {
+        grp_by_first.insert(groups[gi][0u64], gi)
+        for gid in groups[gi] { grp_member.insert(gid) }
+    }
+    let old_to_new: Map<u64, u64> = Map.new()
+    let new_shapes: Vec<ShapeLayout> = []
+    for i in 0..n {
+        if emitted.contains(i) { continue }
+        if grp_by_first.lookup(i) is .Some(gi) {
+            for gid in groups[gi] {
+                if !emitted.contains(gid) {
+                    let nid = new_shapes.len()
+                    old_to_new.insert(gid, nid)
+                    emitted.insert(gid)
+                    let sh = updated_shapes[gid].clone()
+                    sh.id = nid
+                    new_shapes.push(move sh)
+                }
+            }
+        } else if !grp_member.contains(i) {
+            let nid = new_shapes.len()
+            old_to_new.insert(i, nid)
+            emitted.insert(i)
+            let sh = updated_shapes[i].clone()
+            sh.id = nid
+            new_shapes.push(move sh)
+        }
+    }
+
+    // Rewrite ObjRef shape IDs inside the reordered shape table.
+    for si in 0..new_shapes.len() {
+        let fields = new_shapes[si].fields.clone()
+        for fi in 0..fields.len() {
+            if fields[fi].kind is .ObjRef { shape_id } {
+                fields[fi].kind = .ObjRef { shape_id: old_to_new.lookup(shape_id) ?? shape_id }
+            }
+        }
+        new_shapes[si].fields = move fields
+    }
+    db.shapes = move new_shapes
+
+    // Rewrite all shape_id references in `db`.
+    for (k, sid) in db.expr_shapes.entries() {
+        db.expr_shapes.insert(k, old_to_new.lookup(sid) ?? sid)
+    }
+    for (k, info) in db.expr_types.entries() {
+        db.expr_types.insert(k, SemaTypeInfo { ty: sp_remap_ssa_type(info.ty, old_to_new), prov: info.prov })
+    }
+    for (k, info) in db.symbol_types.entries() {
+        db.symbol_types.insert(k, SemaTypeInfo { ty: sp_remap_ssa_type(info.ty, old_to_new), prov: info.prov })
+    }
+    for (k, info) in db.dts_hints.entries() {
+        db.dts_hints.insert(k.clone(), SemaTypeInfo { ty: sp_remap_ssa_type(info.ty, old_to_new), prov: info.prov })
+    }
+    for ui in 0..db.type_table.unions.len() {
+        let mems: Vec<SsaType> = []
+        for m in db.type_table.unions[ui].members {
+            mems.push(sp_remap_ssa_type(m, old_to_new))
+        }
+        db.type_table.unions[ui].members = move mems
+    }
+    let new_ur: Map<u64, UnionRange> = Map.new()
+    for r in db.union_ranges.values() {
+        let nlo = old_to_new.lookup(r.lo_shape_id) ?? r.lo_shape_id
+        let nhi = old_to_new.lookup(r.hi_shape_id) ?? r.hi_shape_id
+        if nlo <= nhi && nhi < db.shapes.len() {
+            new_ur.insert(r.union_id, UnionRange { union_id: r.union_id, lo_shape_id: nlo, hi_shape_id: nhi })
+        }
+    }
+    db.union_ranges = move new_ur
+    for grp in groups {
+        let nlo = old_to_new.lookup(grp[0u64]) ?? grp[0u64]
+        let nhi = old_to_new.lookup(grp[grp.len() - 1u64]) ?? grp[grp.len() - 1u64]
+        if nlo <= nhi && nhi < db.shapes.len() {
+            let uid = db.union_ranges.len()
+            while db.union_ranges.contains(uid) { uid += 1u64 }
+            sema_register_union_range(mut db, uid, nlo, nhi)
+        }
+    }
+}
+
 /// Commit all planned shapes and union ranges into a non-stub `SemaDb`.
 pub fn shape_planner_commit(planner: ShapePlanner, mut db: SemaDb) {
     assert(!db.is_dynamic_stub)
@@ -582,4 +952,5 @@ pub fn shape_planner_commit(planner: ShapePlanner, mut db: SemaDb) {
             sema_register_union_range(mut db, r.union_id, r.lo_shape_id, r.hi_shape_id)
         }
     }
+    sp_canonicalize_multi_order_shapes(planner, mut db)
 }
